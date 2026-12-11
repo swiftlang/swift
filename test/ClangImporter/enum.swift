@@ -1,4 +1,4 @@
-// RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -typecheck %s -verify -compiler-assertions
+// RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -typecheck %s -verify -verify-ignore-unrelated -compiler-assertions
 // RUN: not %target-swift-frontend(mock-sdk: %clang-importer-sdk) -typecheck %s -compiler-assertions 2>&1 | %FileCheck %s
 // -- Check that we can successfully round-trip.
 // RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -D IRGEN -emit-ir -primary-file %s -compiler-assertions | %FileCheck -check-prefix=CHECK-IR %s
@@ -7,7 +7,7 @@
 
 // At one point we diagnosed enum case aliases that referred to unavailable 
 // cases in their (synthesized) implementation.
-// CHECK-NOT: unknown
+// CHECK-NOT: <unknown>
 
 import Foundation
 import user_objc
@@ -68,7 +68,8 @@ var alias2 = NSAliasesEnum.byEquivalentValue
 var alias3 = NSAliasesEnum.byName
 var aliasOriginal = NSAliasesEnum.original
 
-switch aliasOriginal {
+switch aliasOriginal { // expected-warning {{switch covers known cases, but 'NSAliasesEnum' may have additional unknown values}}
+// expected-note@-1 {{handle unknown values using "@unknown default"}}
 case .original:
   break
 case .differentValue:
@@ -173,7 +174,7 @@ _ = NSSwiftNameBad.`class`
 
 #if !IRGEN
 var qualifiedName = NSRuncingMode.mince
-var topLevelCaseName = RuncingMince // expected-error{{}}
+var topLevelCaseName = RuncingMince // expected-error{{cannot find 'RuncingMince' in scope}}
 #endif
 
 let _: EnumViaAttribute = .first

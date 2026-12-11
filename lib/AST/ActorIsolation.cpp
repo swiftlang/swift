@@ -19,8 +19,7 @@
 using namespace swift;
 
 ActorIsolation ActorIsolation::forMainActor(ASTContext &ctx) {
-  return ActorIsolation::forGlobalActor(
-      ctx.getMainActorType()->mapTypeOutOfContext());
+  return ActorIsolation::forGlobalActor(ctx.getMainActorType());
 }
 
 // These constructors are defined out-of-line so that including ActorIsolation.h
@@ -108,9 +107,9 @@ NominalTypeDecl *ActorIsolation::getActor() const {
 
   Type actorType;
 
-  if (auto *instance = actorInstance.dyn_cast<VarDecl *>()) {
+  if (auto *instance = dyn_cast_if_present<VarDecl *>(actorInstance)) {
     actorType = instance->getTypeInContext();
-  } else if (auto *expr = actorInstance.dyn_cast<Expr *>()) {
+  } else if (auto *expr = dyn_cast_if_present<Expr *>(actorInstance)) {
     actorType = expr->getType()->getRValueType();
   }
 
@@ -121,7 +120,7 @@ NominalTypeDecl *ActorIsolation::getActor() const {
     return actorType->getReferenceStorageReferent()->getAnyActor();
   }
 
-  return actorInstance.get<NominalTypeDecl *>();
+  return cast<NominalTypeDecl *>(actorInstance);
 }
 
 VarDecl *ActorIsolation::getActorInstance() const {
@@ -130,7 +129,7 @@ VarDecl *ActorIsolation::getActorInstance() const {
   if (silParsed)
     return nullptr;
 
-  return actorInstance.dyn_cast<VarDecl *>();
+  return dyn_cast_if_present<VarDecl *>(actorInstance);
 }
 
 Expr *ActorIsolation::getActorInstanceExpr() const {
@@ -139,7 +138,7 @@ Expr *ActorIsolation::getActorInstanceExpr() const {
   if (silParsed)
     return nullptr;
 
-  return actorInstance.dyn_cast<Expr *>();
+  return dyn_cast_if_present<Expr *>(actorInstance);
 }
 
 bool ActorIsolation::isMainActor() const {
@@ -171,6 +170,7 @@ bool ActorIsolation::isEqual(const ActorIsolation &lhs,
 
   switch (lhs.getKind()) {
   case Nonisolated:
+  case NonisolatedConcurrent:
   case NonisolatedUnsafe:
   case Unspecified:
     return true;
@@ -182,7 +182,7 @@ bool ActorIsolation::isEqual(const ActorIsolation &lhs,
     // to answer.
     return false;
 
-  case CallerIsolationInheriting:
+  case NonisolatedNonsending:
     // This returns false for the same reason as erased. The caller has to check
     // against the actual caller isolation.
     return false;
@@ -210,4 +210,5 @@ bool ActorIsolation::isEqual(const ActorIsolation &lhs,
   case GlobalActor:
     return areTypesEqual(lhs.globalActor, rhs.globalActor);
   }
+  llvm_unreachable("covered switch");
 }

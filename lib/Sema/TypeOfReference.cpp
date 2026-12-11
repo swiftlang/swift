@@ -22,46 +22,54 @@
 #include "TypeCheckType.h"
 #include "TypeChecker.h"
 #include "swift/AST/ConformanceLookup.h"
-#include "swift/AST/GenericEnvironment.h"
+#include "swift/AST/Decl.h"
 #include "swift/AST/Effects.h"
+#include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/MacroDefinition.h"
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/ProtocolConformance.h"
+#include "swift/AST/Type.h"
 #include "swift/AST/TypeTransform.h"
-#include "swift/Sema/ConstraintSystem.h"
+#include "swift/AST/Types.h"
 #include "swift/Basic/Assertions.h"
+#include "swift/Basic/Defer.h"
 #include "swift/Basic/Statistic.h"
+#include "swift/ClangImporter/ClangModule.h"
+#include "swift/Sema/ConstraintSystem.h"
+#include "swift/Sema/PreparedOverload.h"
+#include "swift/Sema/TypeVariableType.h"
 
 using namespace swift;
 using namespace constraints;
 using namespace inference;
 
-#define DEBUG_TYPE "ConstraintSystem"
-
-
+#define DEBUG_TYPE "TypeOfReference"
 
 Type ConstraintSystem::openUnboundGenericType(GenericTypeDecl *decl,
                                               Type parentTy,
                                               ConstraintLocatorBuilder locator,
-                                              bool isTypeResolution) {
+                                              bool isTypeResolution,
+                                              PreparedOverloadBuilder *preparedOverload) {
   if (parentTy) {
-    parentTy = replaceInferableTypesWithTypeVars(parentTy, locator);
+    parentTy = replaceInferableTypesWithTypeVars(
+        parentTy, locator, preparedOverload);
   }
 
   // Open up the generic type.
   SmallVector<OpenedType, 4> replacements;
   openGeneric(decl->getDeclContext(), decl->getGenericSignature(), locator,
-              replacements);
+              replacements, preparedOverload);
 
   // FIXME: Get rid of fixmeAllowDuplicates.
-  recordOpenedTypes(locator, replacements, /*fixmeAllowDuplicates=*/true);
+  recordOpenedTypes(locator, replacements, preparedOverload,
+                    /*fixmeAllowDuplicates=*/true);
 
   if (parentTy) {
     const auto parentTyInContext =
         isTypeResolution
             // Type resolution produces interface types, so we have to map
             // the parent type into context before binding type variables.
-            ? DC->mapTypeIntoContext(parentTy)
+            ? DC->mapTypeIntoEnvironment(parentTy)
             : parentTy;
 
     const auto subs =
@@ -81,7 +89,7 @@ Type ConstraintSystem::openUnboundGenericType(GenericTypeDecl *decl,
         continue;
 
       addConstraint(ConstraintKind::Bind, pair.second, found->second,
-                    locator);
+                    locator, /*isFavored=*/false, preparedOverload);
     }
   }
 
@@ -99,23 +107,25 @@ Type ConstraintSystem::openUnboundGenericType(GenericTypeDecl *decl,
   // FIXME: For some reason we can end up with unbound->getDecl()
   // pointing at a generic TypeAliasDecl here. If we find a way to
   // handle generic TypeAliases elsewhere, this can just become a
-  // call to BoundGenericType::get().
+  // call to NominalType::get().
   auto result =
       TypeResolution::forInterface(
           DC, std::nullopt,
           [](auto) -> Type { llvm_unreachable("should not be used"); },
           [](auto &, auto) -> Type { llvm_unreachable("should not be used"); },
-          [](auto, auto) -> Type { llvm_unreachable("should not be used"); })
+          [](auto, auto) -> Type { llvm_unreachable("should not be used"); },
+          [](auto, auto) { /*will be called, but we already handled reqs*/ })
           .applyUnboundGenericArguments(decl, parentTy, SourceLoc(), arguments);
   if (!parentTy && !isTypeResolution) {
-    result = DC->mapTypeIntoContext(result);
+    result = DC->mapTypeIntoEnvironment(result);
   }
 
   return result;
 }
 
 static void checkNestedTypeConstraints(ConstraintSystem &cs, Type type,
-                                       ConstraintLocatorBuilder locator) {
+                                       ConstraintLocatorBuilder locator,
+                                       PreparedOverloadBuilder *preparedOverload) {
   // If this is a type defined inside of constrained extension, let's add all
   // of the generic requirements to the constraint system to make sure that it's
   // something we can use.
@@ -140,7 +150,7 @@ static void checkNestedTypeConstraints(ConstraintSystem &cs, Type type,
   // If this decl is generic, the constraints are handled when the generic
   // parameters are applied, so we don't have to handle them here (which makes
   // getting the right substitution maps easier).
-  if (!decl || decl->isGeneric())
+  if (!decl || decl->hasGenericParamList())
     return;
 
   // struct A<T> {
@@ -171,7 +181,7 @@ static void checkNestedTypeConstraints(ConstraintSystem &cs, Type type,
 
     if (auto signature = decl->getGenericSignature()) {
       cs.openGenericRequirements(
-          extension, signature, /*skipProtocolSelfConstraint*/ true, locator,
+          extension, signature, /*skipProtocolSelfConstraint=*/false, locator,
           [&](Type type) {
             // Why do we look in two substitution maps? We have to use the
             // context substitution map to find types, because we need to
@@ -184,54 +194,157 @@ static void checkNestedTypeConstraints(ConstraintSystem &cs, Type type,
             // U is an associated type of protocol P.
             return type.subst(QuerySubstitutionMap{contextSubMap},
                               LookUpConformanceInSubstitutionMap(subMap));
-          });
+          }, preparedOverload);
     }
   }
 
   // And now make sure the parent is okay, for things like X<T>.Y.Z.
-  checkNestedTypeConstraints(cs, parentTy, locator);
+  checkNestedTypeConstraints(cs, parentTy, locator, preparedOverload);
 }
 
-Type ConstraintSystem::replaceInferableTypesWithTypeVars(
-    Type type, ConstraintLocatorBuilder locator) {
-  if (!type->hasUnboundGenericType() && !type->hasPlaceholder())
-    return type;
+namespace {
+class InferableTypeOpener final {
+  ConstraintSystem &cs;
+  ConstraintLocatorBuilder locator;
+  PreparedOverloadBuilder *preparedOverload;
 
-  type = type.transformRec([&](Type type) -> std::optional<Type> {
-      if (auto unbound = type->getAs<UnboundGenericType>()) {
-        return openUnboundGenericType(unbound->getDecl(), unbound->getParent(),
-                                      locator, /*isTypeResolution=*/false);
-      } else if (auto *placeholderTy = type->getAs<PlaceholderType>()) {
-        if (auto *typeRepr =
-                placeholderTy->getOriginator().dyn_cast<TypeRepr *>()) {
-          if (isa<PlaceholderTypeRepr>(typeRepr)) {
-            return Type(createTypeVariable(
-                getConstraintLocator(locator,
-                                     LocatorPathElt::PlaceholderType(typeRepr)),
-                TVO_CanBindToNoEscape | TVO_PrefersSubtypeBinding |
-                    TVO_CanBindToHole));
-          }
-        } else if (auto *var =
-                       placeholderTy->getOriginator().dyn_cast<VarDecl *>()) {
-          if (var->getName().hasDollarPrefix()) {
-            auto *repr =
-                new (type->getASTContext()) PlaceholderTypeRepr(var->getLoc());
-            return Type(createTypeVariable(
-                getConstraintLocator(locator,
-                                     LocatorPathElt::PlaceholderType(repr)),
-                TVO_CanBindToNoEscape | TVO_PrefersSubtypeBinding |
-                    TVO_CanBindToHole));
-          }
-        }
+public:
+  InferableTypeOpener(ConstraintSystem &cs, ConstraintLocatorBuilder locator,
+                      PreparedOverloadBuilder *preparedOverload)
+      : cs(cs), locator(locator), preparedOverload(preparedOverload) {}
+
+  TypeVariableType *createTypeVariable(ConstraintLocator *loc) {
+    auto flags =
+        TVO_CanBindToNoEscape | TVO_PrefersSubtypeBinding | TVO_CanBindToHole;
+    return cs.createTypeVariable(loc, flags, preparedOverload);
+  }
+
+  Type transformUnboundGenericType(UnboundGenericType *unbound) {
+    return cs.openUnboundGenericType(unbound->getDecl(), unbound->getParent(),
+                                     locator, /*isTypeResolution=*/false,
+                                     preparedOverload);
+  }
+
+  Type transformPlaceholderType(PlaceholderType *placeholderTy) {
+    SmallVector<LocatorPathElt, 1> elts;
+    if (auto *typeRepr = placeholderTy->getRepr()) {
+      elts.push_back(LocatorPathElt::PlaceholderType(typeRepr));
+    }
+    return createTypeVariable(cs.getConstraintLocator(locator, elts));
+  }
+
+  void openGenericTypeRequirements(GenericTypeDecl *D, SubstitutionMap subs) {
+    OpenGenericTypeRequirements openReqs(cs, locator, preparedOverload);
+    openReqs(D, QuerySubstitutionMap{subs});
+  }
+
+  Type transformGenericType(NominalType *genericTy) {
+    assert(genericTy->hasGenericArgs());
+
+    SmallVector<Type, 4> genericArgs;
+    for (auto arg : genericTy->getGenericArgs())
+      genericArgs.push_back(transform(arg));
+
+    auto substTy = NominalType::get(
+        genericTy->getDecl(), transform(genericTy->getParent()), genericArgs,
+        cs.getASTContext());
+
+    openGenericTypeRequirements(substTy->getDecl(),
+                                substTy->getContextSubstitutionMap());
+    return substTy;
+  }
+
+  Type transformTypeAliasType(TypeAliasType *aliasTy) {
+    auto *TAD = aliasTy->getDecl();
+
+    // For a non-generic typealias, we can simply recurse into the underlying
+    // type. The constraint system doesn't properly handle opened types in
+    // the underlying type of a typealias (e.g TypeWalker won't visit them),
+    // so we don't preserve the sugar.
+    if (!TAD->getGenericSignature())
+      return transform(aliasTy->getSinglyDesugaredType());
+
+    // Otherwise we have a generic typealias, or typealias in a generic context,
+    // and need to open any requirements introduced. Then we need to
+    // re-substitute any opened types into the underlying type. Like the
+    // non-generic codepath we also don't want to preserve sugar.
+    SmallVector<Type, 4> genericArgs;
+    for (auto arg : aliasTy->getDirectGenericArgs())
+      genericArgs.push_back(transform(arg));
+
+    auto parentTy = transform(aliasTy->getParent());
+    auto subMap = TypeAliasType::get(TAD, parentTy, genericArgs,
+                                     aliasTy->getSinglyDesugaredType())
+                      ->getSubstitutionMap(/*wantContextualType*/ true);
+
+    openGenericTypeRequirements(TAD, subMap);
+    return transform(TAD->getUnderlyingType().subst(subMap));
+  }
+
+  Type transformErrorType(ErrorType *errTy) {
+    // For ErrorTypes we want to eagerly produce a hole since we know this is
+    // where the issue is.
+    return HoleType::get(errTy);
+  }
+
+  Type transformDependentMemberType(DependentMemberType *DMT) {
+    auto assocTy = DMT->getAssocType();
+    ASSERT(assocTy && "Should not have structural type here");
+
+    // If the new base is a hole, propagate it to cover the entire
+    // DependentMemberType.
+    auto newBase = transform(DMT->getBase());
+    if (newBase->is<HoleType>())
+      return HoleType::get(DMT);
+
+    return DependentMemberType::get(newBase, assocTy);
+  }
+
+  Type transform(Type type) {
+    if (!type)
+      return type;
+    if (!type->hasUnboundGenericType() && !type->hasPlaceholder() &&
+        !type->hasError()) {
+      return type;
+    }
+    // If the type has an error, we can't apply the solution. Record a fix for
+    // an invalid AST node.
+    if (type->hasError()) {
+      cs.recordFix(
+          IgnoreInvalidASTNode::create(cs, cs.getConstraintLocator(locator)),
+          /*impact=*/FixImpact::Mismatch, preparedOverload);
+    }
+    return type.transformRec([&](Type type) -> std::optional<Type> {
+      if (!type->hasUnboundGenericType() && !type->hasPlaceholder() &&
+          !type->hasError()) {
+        return type;
       }
+      auto *tyPtr = type.getPointer();
+      if (auto unbound = dyn_cast<UnboundGenericType>(tyPtr))
+        return transformUnboundGenericType(unbound);
+      if (auto *placeholderTy = dyn_cast<PlaceholderType>(tyPtr))
+        return transformPlaceholderType(placeholderTy);
+      if (auto *genericTy = dyn_cast<NominalType>(tyPtr);
+          genericTy && genericTy->hasGenericArgs())
+        return transformGenericType(genericTy);
+      if (auto *aliasTy = dyn_cast<TypeAliasType>(tyPtr))
+        return transformTypeAliasType(aliasTy);
+      if (auto *errTy = dyn_cast<ErrorType>(tyPtr))
+        return transformErrorType(errTy);
+      if (auto *DMT = dyn_cast<DependentMemberType>(tyPtr))
+        return transformDependentMemberType(DMT);
 
       return std::nullopt;
     });
+  }
+};
+} // end anonymous namespace
 
-  if (!type)
-    return ErrorType::get(getASTContext());
-
-  return type;
+Type ConstraintSystem::replaceInferableTypesWithTypeVars(
+    Type type, ConstraintLocatorBuilder locator,
+    PreparedOverloadBuilder *preparedOverload) {
+  InferableTypeOpener opener(*this, locator, preparedOverload);
+  return opener.transform(type);
 }
 
 namespace {
@@ -239,13 +352,16 @@ namespace {
 struct TypeOpener : public TypeTransform<TypeOpener> {
   ArrayRef<OpenedType> replacements;
   ConstraintLocatorBuilder locator;
+  PreparedOverloadBuilder *preparedOverload;
   ConstraintSystem &cs;
 
   TypeOpener(ArrayRef<OpenedType> replacements,
              ConstraintLocatorBuilder locator,
+             PreparedOverloadBuilder *preparedOverload,
              ConstraintSystem &cs)
       : TypeTransform<TypeOpener>(cs.getASTContext()),
-        replacements(replacements), locator(locator), cs(cs) {}
+        replacements(replacements), locator(locator),
+        preparedOverload(preparedOverload), cs(cs) {}
 
   std::optional<Type> transform(TypeBase *type, TypePosition pos) {
     if (!type->hasTypeParameter())
@@ -268,11 +384,8 @@ struct TypeOpener : public TypeTransform<TypeOpener> {
 
   Type transformPackExpansionType(PackExpansionType *expansion,
                                   TypePosition pos) {
-    return cs.openPackExpansionType(expansion, replacements, locator);
-  }
-
-  bool shouldUnwrapVanishingTuples() const {
-    return false;
+    return cs.openPackExpansionType(expansion, replacements, locator,
+                                    preparedOverload);
   }
 
   bool shouldDesugarTypeAliases() const {
@@ -283,47 +396,80 @@ struct TypeOpener : public TypeTransform<TypeOpener> {
 }
 
 Type ConstraintSystem::openType(Type type, ArrayRef<OpenedType> replacements,
-                                ConstraintLocatorBuilder locator) {
+                                ConstraintLocatorBuilder locator,
+                                PreparedOverloadBuilder *preparedOverload) {
   assert(!type->hasUnboundGenericType());
 
   if (!type->hasTypeParameter())
     return type;
 
-  return TypeOpener(replacements, locator, *this)
+  return TypeOpener(replacements, locator, preparedOverload, *this)
       .doIt(type, TypePosition::Invariant);
 }
 
 Type ConstraintSystem::openPackExpansionType(PackExpansionType *expansion,
                                              ArrayRef<OpenedType> replacements,
-                                             ConstraintLocatorBuilder locator) {
+                                             ConstraintLocatorBuilder locator,
+                                             PreparedOverloadBuilder *preparedOverload) {
   auto patternType =
-      openType(expansion->getPatternType(), replacements, locator);
-  auto shapeType = openType(expansion->getCountType(), replacements, locator);
+      openType(expansion->getPatternType(), replacements, locator,
+               preparedOverload);
+  auto shapeType = openType(expansion->getCountType(), replacements, locator,
+                            preparedOverload);
 
   auto openedPackExpansion = PackExpansionType::get(patternType, shapeType);
 
-  auto known = OpenedPackExpansionTypes.find(openedPackExpansion);
-  if (known != OpenedPackExpansionTypes.end())
-    return known->second;
+  // FIXME: It's silly that we need to do this. The whole concept of
+  // "opening" pack expansions is broken.
+  {
+    if (preparedOverload) {
+      for (auto &change : preparedOverload->Changes) {
+        if (auto openedExpansion =
+              change.dyn_cast<PreparedOverloadChange::Kind::OpenedPackExpansionType>())
+          if (openedExpansion->TheExpansion == openedPackExpansion)
+            return openedExpansion->TypeVar;
+      }
+    }
+
+    auto known = OpenedPackExpansionTypes.find(openedPackExpansion);
+    if (known != OpenedPackExpansionTypes.end())
+      return known->second;
+  }
 
   auto *expansionLoc = getConstraintLocator(locator.withPathElement(
       LocatorPathElt::PackExpansionType(openedPackExpansion)));
 
-  auto *expansionVar = createTypeVariable(expansionLoc, TVO_PackExpansion);
+  auto *expansionVar = createTypeVariable(
+      expansionLoc, TVO_PackExpansion | TVO_CanBindToNoEscape,
+      preparedOverload);
 
   // This constraint is important to make sure that pack expansion always
   // has a binding and connect pack expansion var to any type variables
   // that appear in pattern and shape types.
-  addUnsolvedConstraint(Constraint::create(*this, ConstraintKind::FallbackType,
-                                           expansionVar, openedPackExpansion,
-                                           expansionLoc));
+  auto *c = Constraint::create(*this, ConstraintKind::FallbackType,
+                               expansionVar, openedPackExpansion,
+                               expansionLoc);
+  if (preparedOverload)
+    preparedOverload->addedConstraint(c);
+  else
+    addUnsolvedConstraint(c);
 
-  recordOpenedPackExpansionType(openedPackExpansion, expansionVar);
+  recordOpenedPackExpansionType(openedPackExpansion, expansionVar,
+                                preparedOverload);
   return expansionVar;
 }
 
 void ConstraintSystem::recordOpenedPackExpansionType(PackExpansionType *expansion,
-                                                     TypeVariableType *expansionVar) {
+                                                     TypeVariableType *expansionVar,
+                                                     PreparedOverloadBuilder *preparedOverload) {
+  if (preparedOverload) {
+    ASSERT(PreparingOverload);
+    preparedOverload->openedPackExpansionType(expansion, expansionVar);
+    return;
+  }
+
+  ASSERT(!PreparingOverload);
+
   bool inserted = OpenedPackExpansionTypes.insert({expansion, expansionVar}).second;
   ASSERT(inserted);
 
@@ -359,11 +505,13 @@ Type ConstraintSystem::openOpaqueType(OpaqueTypeArchetypeType *opaque,
 
   SmallVector<OpenedType, 4> replacements;
   openGeneric(DC, opaqueDecl->getOpaqueInterfaceGenericSignature(),
-              opaqueLocator, replacements);
+              opaqueLocator, replacements, /*preparedOverload=*/nullptr);
 
-  recordOpenedTypes(opaqueLocatorKey, replacements);
+  recordOpenedTypes(opaqueLocatorKey, replacements,
+                    /*preparedOverload=*/nullptr);
 
-  return openType(opaque->getInterfaceType(), replacements, locator);
+  return openType(opaque->getInterfaceType(), replacements, locator,
+                  /*preparedOverload=*/nullptr);
 }
 
 Type ConstraintSystem::openOpaqueType(Type type, ContextualTypePurpose context,
@@ -416,6 +564,13 @@ static FunctionType *substGenericArgs(
                     return param.withType(substFn(param.getPlainType()));
                   });
 
+  llvm::SmallVector<AnyFunctionType::Yield, 1> yields;
+  llvm::transform(funcTy->getYields(), std::back_inserter(yields),
+                  [&](const AnyFunctionType::Yield &yield) {
+                    return AnyFunctionType::Yield(substFn(yield.getType()),
+                                                  yield.getFlags());
+                  });
+
   auto resultTy = substFn(funcTy->getResult());
 
   Type thrownError = funcTy->getThrownError();
@@ -423,28 +578,33 @@ static FunctionType *substGenericArgs(
     thrownError = substFn(thrownError);
 
   // Build the resulting (non-generic) function type.
-  return FunctionType::get(params, resultTy,
-                           funcTy->getExtInfo().withThrows(
-                              funcTy->isThrowing(), thrownError));
+  return FunctionType::get(
+      params, yields, resultTy,
+      funcTy->getExtInfo().withThrows(funcTy->isThrowing(), thrownError));
 }
 
 FunctionType *ConstraintSystem::openFunctionType(
        AnyFunctionType *funcType,
        ConstraintLocatorBuilder locator,
        SmallVectorImpl<OpenedType> &replacements,
-       DeclContext *outerDC) {
+       DeclContext *outerDC,
+       PreparedOverloadBuilder *preparedOverload) {
   if (auto *genericFn = funcType->getAs<GenericFunctionType>()) {
     auto signature = genericFn->getGenericSignature();
-    openGenericParameters(outerDC, signature, replacements, locator);
+    openGenericParameters(outerDC, signature, replacements, locator,
+                          preparedOverload);
 
     openGenericRequirements(outerDC, signature,
                             /*skipProtocolSelfConstraint=*/false, locator,
                             [&](Type type) -> Type {
-                              return openType(type, replacements, locator);
-                            });
+                              return openType(type, replacements, locator,
+                                              preparedOverload);
+                            }, preparedOverload);
 
     funcType = substGenericArgs(genericFn,
-        [&](Type type) { return openType(type, replacements, locator); });
+        [&](Type type) {
+          return openType(type, replacements, locator, preparedOverload);
+        });
   }
 
   return funcType->castTo<FunctionType>();
@@ -602,8 +762,7 @@ ClosureIsolatedByPreconcurrency::operator()(const ClosureExpr *expr) const {
 
 Type ConstraintSystem::getUnopenedTypeOfReference(
     VarDecl *value, Type baseType, DeclContext *UseDC,
-    ConstraintLocator *locator, bool wantInterfaceType,
-    bool adjustForPreconcurrency) {
+    ConstraintLocator *locator, bool wantInterfaceType) {
   Type requestedType;
   if (Type type = getTypeIfAvailable(value)) {
     requestedType = type;
@@ -622,21 +781,13 @@ Type ConstraintSystem::getUnopenedTypeOfReference(
   if (auto *expansion = requestedType->getAs<PackExpansionType>())
     requestedType = expansion->getPatternType();
 
-  // Adjust the type for concurrency if requested.
-  if (adjustForPreconcurrency) {
-    requestedType = adjustVarTypeForConcurrency(
-        requestedType, value, UseDC,
-        GetClosureType{*this},
-        ClosureIsolatedByPreconcurrency{*this});
-  }
-
   // If we're dealing with contextual types, and we referenced this type from
   // a different context, map the type.
   if (!wantInterfaceType && requestedType->hasArchetype()) {
     auto valueDC = value->getDeclContext();
     if (valueDC != UseDC) {
-      Type mapped = requestedType->mapTypeOutOfContext();
-      requestedType = UseDC->mapTypeIntoContext(mapped);
+      Type mapped = requestedType->mapTypeOutOfEnvironment();
+      requestedType = UseDC->mapTypeIntoEnvironment(mapped);
     }
   }
 
@@ -651,8 +802,17 @@ Type ConstraintSystem::getUnopenedTypeOfReference(
 }
 
 void ConstraintSystem::recordOpenedType(
-    ConstraintLocator *locator, ArrayRef<OpenedType> openedTypes) {
-  bool inserted = OpenedTypes.insert({locator, openedTypes}).second;
+    ConstraintLocator *locator, ArrayRef<OpenedType> replacements,
+    PreparedOverloadBuilder *preparedOverload) {
+  if (preparedOverload) {
+    ASSERT(PreparingOverload);
+    preparedOverload->openedTypes(replacements);
+    return;
+  }
+
+  ASSERT(!PreparingOverload);
+
+  bool inserted = OpenedTypes.insert({locator, replacements}).second;
   ASSERT(inserted);
 
   if (solverState)
@@ -661,33 +821,32 @@ void ConstraintSystem::recordOpenedType(
 
 void ConstraintSystem::recordOpenedTypes(
        ConstraintLocatorBuilder locator,
-       SmallVectorImpl<OpenedType> &replacements,
+       const SmallVectorImpl<OpenedType> &replacements,
+       PreparedOverloadBuilder *preparedOverload,
        bool fixmeAllowDuplicates) {
   if (replacements.empty())
     return;
 
   // If the last path element is an archetype or associated type, ignore it.
   SmallVector<LocatorPathElt, 2> pathElts;
-  auto anchor = locator.getLocatorParts(pathElts);
+  (void) locator.getLocatorParts(pathElts);
   if (!pathElts.empty() &&
       pathElts.back().getKind() == ConstraintLocator::GenericParameter)
-    return;
-
-  // If the locator is empty, ignore it.
-  if (!anchor && pathElts.empty())
     return;
 
   ConstraintLocator *locatorPtr = getConstraintLocator(locator);
   assert(locatorPtr && "No locator for opened types?");
 
-  OpenedType* openedTypes
-    = Allocator.Allocate<OpenedType>(replacements.size());
-  std::copy(replacements.begin(), replacements.end(), openedTypes);
-
   // FIXME: Get rid of fixmeAllowDuplicates.
-  if (!fixmeAllowDuplicates || OpenedTypes.count(locatorPtr) == 0)
+  if (!fixmeAllowDuplicates || OpenedTypes.count(locatorPtr) == 0) {
+    OpenedType *openedTypes
+      = Allocator.Allocate<OpenedType>(replacements.size());
+    std::copy(replacements.begin(), replacements.end(), openedTypes);
+
     recordOpenedType(
-      locatorPtr, llvm::ArrayRef(openedTypes, replacements.size()));
+      locatorPtr, llvm::ArrayRef(openedTypes, replacements.size()),
+      preparedOverload);
+  }
 }
 
 /// Determine how many levels of argument labels should be removed from the
@@ -745,9 +904,12 @@ unsigned constraints::getNumApplications(bool hasAppliedSelf,
 /// Replaces property wrapper types in the parameter list of the given function type
 /// with the wrapped-value or projected-value types (depending on argument label).
 static FunctionType *
-unwrapPropertyWrapperParameterTypes(ConstraintSystem &cs, AbstractFunctionDecl *funcDecl,
-                                    FunctionRefInfo functionRefInfo, FunctionType *functionType,
-                                    ConstraintLocatorBuilder locator) {
+unwrapPropertyWrapperParameterTypes(ConstraintSystem &cs,
+                                    AbstractFunctionDecl *funcDecl,
+                                    FunctionRefInfo functionRefInfo,
+                                    FunctionType *functionType,
+                                    ConstraintLocatorBuilder locator,
+                                    PreparedOverloadBuilder *preparedOverload) {
   // Only apply property wrappers to unapplied references to functions.
   if (!functionRefInfo.isUnapplied())
     return functionType;
@@ -783,17 +945,19 @@ unwrapPropertyWrapperParameterTypes(ConstraintSystem &cs, AbstractFunctionDecl *
     }
 
     auto *loc = cs.getConstraintLocator(locator);
-    auto *wrappedType = cs.createTypeVariable(loc, 0);
+    auto *wrappedType = cs.createTypeVariable(loc, 0, preparedOverload);
     auto paramType = paramTypes[i].getParameterType();
     auto paramLabel = paramTypes[i].getLabel();
     auto paramInternalLabel = paramTypes[i].getInternalLabel();
-    adjustedParamTypes.push_back(AnyFunctionType::Param(
+    adjustedParamTypes.push_back(AnyFunctionType::Param::bodyAccess(
         wrappedType, paramLabel, ParameterTypeFlags(), paramInternalLabel));
-    cs.applyPropertyWrapperToParameter(paramType, wrappedType, paramDecl, argLabel,
-                                       ConstraintKind::Equal, loc, loc);
+    cs.applyPropertyWrapperToParameter(
+        paramType, wrappedType, paramDecl, argLabel, ConstraintKind::Equal,
+        loc, loc, preparedOverload);
   }
 
-  return FunctionType::get(adjustedParamTypes, functionType->getResult(),
+  return FunctionType::get(adjustedParamTypes, functionType->getYields(),
+                           functionType->getResult(),
                            functionType->getExtInfo());
 }
 
@@ -805,16 +969,22 @@ static bool isRequirementOrWitness(const ConstraintLocatorBuilder &locator) {
 
 FunctionType *ConstraintSystem::adjustFunctionTypeForConcurrency(
     FunctionType *fnType, Type baseType, ValueDecl *decl, DeclContext *dc,
-    unsigned numApplies, bool isMainDispatchQueue, ArrayRef<OpenedType> replacements,
+    unsigned numApplies, bool isMainDispatchQueue, bool openGlobalActorType,
     ConstraintLocatorBuilder locator) {
 
   auto *adjustedTy = swift::adjustFunctionTypeForConcurrency(
       fnType, decl, dc, numApplies, isMainDispatchQueue, GetClosureType{*this},
       ClosureIsolatedByPreconcurrency{*this}, [&](Type type) {
-        if (replacements.empty())
+        if (!type->hasTypeParameter())
           return type;
 
-        return openType(type, replacements, locator);
+        // FIXME: This should be handled elsewhere.
+        if (!openGlobalActorType)
+          return type;
+
+        auto replacements = getOpenedTypes(getConstraintLocator(locator));
+        ASSERT(!replacements.empty());
+        return openType(type, replacements, locator, /*preparedOverload=*/nullptr);
       });
 
   // Infer @Sendable for global actor isolated function types under the
@@ -848,42 +1018,50 @@ FunctionType *ConstraintSystem::adjustFunctionTypeForConcurrency(
         }
       } else if (numApplies < decl->getNumCurryLevels() &&
                  decl->hasCurriedSelf() ) {
-        auto shouldMarkMemberTypeSendable = [&]() {
-          Type capturedBaseType = baseType;
+        Type sendableDepTy = baseType;
+        if (!decl->isInstanceMember()) {
+          // Static member types are Sendable when the metatype of their
+          // base type is Sendable, because they capture that metatype.
+          // For example, `(S.Type) -> () -> Void`.
+          if (!sendableDepTy)
+            sendableDepTy = decl->getDeclContext()->getSelfTypeInContext();
 
-          if (!decl->isInstanceMember()) {
-            // Static member types are Sendable when the metatype of their
-            // base type is Sendable, because they capture that metatype.
-            // For example, `(S.Type) -> () -> Void`.
-            if (!capturedBaseType)
-              capturedBaseType = decl->getDeclContext()->getSelfTypeInContext();
+          if (!sendableDepTy->is<AnyMetatypeType>())
+            sendableDepTy = MetatypeType::get(sendableDepTy);
+        } else if (sendableDepTy) {
+          // For instance members we need to check whether instance type
+          // is Sendable because @Sendable function values cannot capture
+          // non-Sendable values (base instance type in this case).
+          // For example, `(C) -> () -> Void` where `C` should be Sendable
+          // for the inner function type to be Sendable as well.
+          sendableDepTy = sendableDepTy->getMetatypeInstanceType();
 
-            if (!capturedBaseType->is<AnyMetatypeType>())
-              capturedBaseType = MetatypeType::get(capturedBaseType);
-          } else if (capturedBaseType) {
-            // For instance members we need to check whether instance type
-            // is Sendable because @Sendable function values cannot capture
-            // non-Sendable values (base instance type in this case).
-            // For example, `(C) -> () -> Void` where `C` should be Sendable
-            // for the inner function type to be Sendable as well.
-            capturedBaseType = capturedBaseType->getMetatypeInstanceType();
-          }
-
-          return capturedBaseType && capturedBaseType->isSendableType();
-        };
+          // Partially applied actor instance methods cannot cross isolation
+          // boundary unless they are asynchronous otherwise it would be
+          // possible to escape the actor context and access actor-isolated
+          // storage from different isolation.
+          if (sendableDepTy->isAnyActorType() && !decl->isAsync())
+            sendableDepTy = Type();
+        }
 
         auto referenceTy = adjustedTy->getResult()->castTo<FunctionType>();
-        if (shouldMarkMemberTypeSendable()) {
+        if (sendableDepTy && !referenceTy->isSendable()) {
+          sendableDepTy = simplifyType(sendableDepTy);
+          auto extInfo = referenceTy->getExtInfo();
+          if (sendableDepTy->hasTypeVariable()) {
+            extInfo = extInfo.withTypeDependency(TypeDependenceKind::Sendable,
+                                                 sendableDepTy);
+          } else {
+            extInfo = extInfo.withSendable(isSendableCapture(sendableDepTy));
+          }
           referenceTy =
-              referenceTy
-                  ->withExtInfo(referenceTy->getExtInfo().withSendable())
-                  ->getAs<FunctionType>();
+              referenceTy->withExtInfo(extInfo)->castTo<FunctionType>();
         }
 
         // @Sendable since fully uncurried type doesn't capture anything.
-        adjustedTy =
-            FunctionType::get(adjustedTy->getParams(), referenceTy,
-                              adjustedTy->getExtInfo().withSendable());
+        adjustedTy = FunctionType::get(adjustedTy->getParams(), /* yields */ {},
+                                       referenceTy,
+                                       adjustedTy->getExtInfo().withSendable());
       }
     }
   }
@@ -892,88 +1070,60 @@ FunctionType *ConstraintSystem::adjustFunctionTypeForConcurrency(
 }
 
 /// For every parameter in \p type that has an error type, replace that
-/// parameter's type by a placeholder type, where \p value is the declaration
-/// that declared \p type. This is useful for code completion so we can match
-/// the types we do know instead of bailing out completely because \p type
-/// contains an error type.
-static Type replaceParamErrorTypeByPlaceholder(Type type, ValueDecl *value, bool hasAppliedSelf) {
-  if (!type->is<AnyFunctionType>() || !isa<AbstractFunctionDecl>(value)) {
+/// parameter's type by a hole type. This is useful for code completion so we
+/// can match the types we do know instead of bailing out completely because
+/// \p type contains an error type.
+static Type replaceParamErrorTypeByHole(Type type) {
+  auto funcType = type->getAs<AnyFunctionType>();
+  if (!funcType)
     return type;
-  }
-  auto funcType = type->castTo<AnyFunctionType>();
-  auto funcDecl = cast<AbstractFunctionDecl>(value);
 
-  SmallVector<ParamDecl *> declParams;
-  if (hasAppliedSelf) {
-    declParams.append(funcDecl->getParameters()->begin(), funcDecl->getParameters()->end());
-  } else {
-    declParams.push_back(funcDecl->getImplicitSelfDecl());
-  }
-  auto typeParams = funcType->getParams();
-  assert(declParams.size() == typeParams.size());
+  auto funcParams = funcType->getParams();
   SmallVector<AnyFunctionType::Param, 4> newParams;
-  newParams.reserve(declParams.size());
-  for (auto i : indices(typeParams)) {
-    AnyFunctionType::Param param = typeParams[i];
+  newParams.reserve(funcParams.size());
+  for (auto &param : funcParams) {
     if (param.getPlainType()->is<ErrorType>()) {
-      auto paramDecl = declParams[i];
-      auto placeholder =
-          PlaceholderType::get(paramDecl->getASTContext(), paramDecl);
-      newParams.push_back(param.withType(placeholder));
+      newParams.push_back(param.withType(HoleType::get(param.getPlainType())));
     } else {
       newParams.push_back(param);
     }
   }
-  assert(newParams.size() == declParams.size());
-  return FunctionType::get(newParams, funcType->getResult());
+  return FunctionType::get(newParams, funcType->getYields(),
+                           funcType->getResult(), funcType->getExtInfo());
 }
 
-DeclReferenceType
-ConstraintSystem::getTypeOfReference(ValueDecl *value,
-                                     FunctionRefInfo functionRefInfo,
-                                     ConstraintLocatorBuilder locator,
-                                     DeclContext *useDC) {
+std::pair<Type, Type>
+ConstraintSystem::getTypeOfReferencePre(OverloadChoice choice,
+                                        DeclContext *useDC,
+                                        ConstraintLocatorBuilder locator,
+                                        PreparedOverloadBuilder *preparedOverload) {
+  auto *value = choice.getDecl();
+
+  ASSERT(!!preparedOverload == PreparingOverload);
+
   if (value->getDeclContext()->isTypeContext() && isa<FuncDecl>(value)) {
     // Unqualified lookup can find operator names within nominal types.
     auto func = cast<FuncDecl>(value);
     assert(func->isOperator() && "Lookup should only find operators");
 
-    SmallVector<OpenedType, 4> replacements;
+    SmallVector<OpenedType, 2> replacements;
 
     AnyFunctionType *funcType = func->getInterfaceType()
         ->castTo<AnyFunctionType>();
     auto openedType = openFunctionType(
-        funcType, locator, replacements, func->getDeclContext());
+        funcType, locator, replacements, func->getDeclContext(),
+        preparedOverload);
 
     // If we opened up any type variables, record the replacements.
-    recordOpenedTypes(locator, replacements);
+    recordOpenedTypes(locator, replacements, preparedOverload);
 
-    // If this is a method whose result type is dynamic Self, replace
-    // DynamicSelf with the actual object type.
-    if (func->getResultInterfaceType()->hasDynamicSelfType()) {
-      auto params = openedType->getParams();
-      assert(params.size() == 1);
-      Type selfTy = params.front().getPlainType()->getMetatypeInstanceType();
-      openedType = openedType->replaceCovariantResultType(selfTy, 2)
-                        ->castTo<FunctionType>();
-    }
-
-    auto origOpenedType = openedType;
-    if (!isRequirementOrWitness(locator)) {
-      unsigned numApplies = getNumApplications(/*hasAppliedSelf*/ false,
-                                               functionRefInfo);
-      openedType = adjustFunctionTypeForConcurrency(
-          origOpenedType, /*baseType=*/Type(), func, useDC, numApplies, false,
-          replacements, locator);
-    }
-
-    // The reference implicitly binds 'self'.
-    return {origOpenedType, openedType,
-            origOpenedType->getResult(), openedType->getResult(), Type()};
+    return {openedType, Type()};
   }
 
   // Unqualified reference to a local or global function.
   if (auto funcDecl = dyn_cast<AbstractFunctionDecl>(value)) {
+    auto functionRefInfo = choice.getFunctionRefInfo();
+
     SmallVector<OpenedType, 4> replacements;
 
     auto funcType = funcDecl->getInterfaceType()->castTo<AnyFunctionType>();
@@ -981,58 +1131,51 @@ ConstraintSystem::getTypeOfReference(ValueDecl *value,
         funcDecl, /*isCurriedInstanceReference=*/false, functionRefInfo);
 
     auto openedType = openFunctionType(funcType, locator, replacements,
-                                       funcDecl->getDeclContext())
+                                       funcDecl->getDeclContext(),
+                                       preparedOverload)
                           ->removeArgumentLabels(numLabelsToRemove);
     openedType = unwrapPropertyWrapperParameterTypes(
         *this, funcDecl, functionRefInfo, openedType->castTo<FunctionType>(),
-        locator);
-
-    auto origOpenedType = openedType;
-    if (!isRequirementOrWitness(locator)) {
-      unsigned numApplies = getNumApplications(/*hasAppliedSelf*/ false,
-                                               functionRefInfo);
-      openedType = adjustFunctionTypeForConcurrency(
-          origOpenedType->castTo<FunctionType>(), /*baseType=*/Type(), funcDecl,
-          useDC, numApplies, false, replacements, locator);
-    }
+        locator, preparedOverload);
 
     if (isForCodeCompletion() && openedType->hasError()) {
-      // In code completion, replace error types by placeholder types so we can
+      // In code completion, replace error types by hole types so we can
       // match the types we know instead of bailing out completely.
-      openedType = replaceParamErrorTypeByPlaceholder(
-          openedType, value, /*hasAppliedSelf=*/true);
+      openedType = replaceParamErrorTypeByHole(openedType);
     }
 
     // If we opened up any type variables, record the replacements.
-    recordOpenedTypes(locator, replacements);
+    recordOpenedTypes(locator, replacements, preparedOverload);
 
-    return { origOpenedType, openedType, origOpenedType, openedType, Type() };
+    return {openedType, Type()};
   }
 
   // Unqualified reference to a type.
   if (auto typeDecl = dyn_cast<TypeDecl>(value)) {
     // Resolve the reference to this type declaration in our current context.
+    TypeResolutionOptions opts = TypeResolverContext::InExpression;
+    if (choice.getFunctionRefInfo().hasModuleSelector())
+      opts |= TypeResolutionFlags::HasModuleSelector;
     auto type =
-        TypeResolution::forInterface(useDC, TypeResolverContext::InExpression,
-                                     /*unboundTyOpener*/ nullptr,
+        TypeResolution::forInterface(useDC, opts, /*unboundTyOpener*/ nullptr,
                                      /*placeholderHandler*/ nullptr,
                                      /*packElementOpener*/ nullptr)
             .resolveTypeInContext(typeDecl, /*foundDC*/ nullptr,
                                   /*isSpecialized=*/false);
-    type = useDC->mapTypeIntoContext(type);
+    type = useDC->mapTypeIntoEnvironment(type);
 
-    checkNestedTypeConstraints(*this, type, locator);
+    checkNestedTypeConstraints(*this, type, locator, preparedOverload);
 
     // Convert any placeholder types and open generics.
-    type = replaceInferableTypesWithTypeVars(type, locator);
+    type = replaceInferableTypesWithTypeVars(type, locator, preparedOverload);
 
     // Module types are not wrapped in metatypes.
     if (type->is<ModuleType>())
-      return { type, type, type, type, Type() };
+      return { type, Type() };
 
     // If it's a value reference, refer to the metatype.
     type = MetatypeType::get(type);
-    return { type, type, type, type, Type() };
+    return {type, Type()};
   }
 
   // Unqualified reference to a macro.
@@ -1043,26 +1186,29 @@ ConstraintSystem::getTypeOfReference(ValueDecl *value,
     SmallVector<OpenedType, 4> replacements;
     Type openedType = openFunctionType(
         macroType->castTo<AnyFunctionType>(), locator, replacements,
-        macro->getDeclContext());
+        macro->getDeclContext(),
+        preparedOverload);
 
     // If we opened up any type variables, record the replacements.
-    recordOpenedTypes(locator, replacements);
+    recordOpenedTypes(locator, replacements, preparedOverload);
 
-    // FIXME: Should we use replaceParamErrorTypeByPlaceholder() here?
+    // FIXME: Should we use replaceParamErrorTypeByHole() here?
 
-    return { openedType, openedType, openedType, openedType, Type() };
+    return {openedType, Type()};
   }
 
   // Only remaining case: unqualified reference to a property.
   auto *varDecl = cast<VarDecl>(value);
 
   // Determine the type of the value, opening up that type if necessary.
-  // FIXME: @preconcurrency
   bool wantInterfaceType = !varDecl->getDeclContext()->isLocalContext();
   Type valueType =
       getUnopenedTypeOfReference(varDecl, Type(), useDC, 
                                  getConstraintLocator(locator),
                                  wantInterfaceType);
+
+  ASSERT(!valueType->hasUnboundGenericType() &&
+         !valueType->hasTypeParameter());
 
   Type thrownErrorType;
   if (auto accessor = varDecl->getEffectfulGetAccessor()) {
@@ -1070,9 +1216,116 @@ ConstraintSystem::getTypeOfReference(ValueDecl *value,
         accessor->getEffectiveThrownErrorType().value_or(Type());
   }
 
-  assert(!valueType->hasUnboundGenericType() &&
-         !valueType->hasTypeParameter());
-  return { valueType, valueType, valueType, valueType, thrownErrorType };
+  return {valueType, thrownErrorType};
+}
+
+DeclReferenceType
+ConstraintSystem::getTypeOfReferencePost(OverloadChoice choice,
+                                         DeclContext *useDC,
+                                         ConstraintLocatorBuilder locator,
+                                         Type openedType, Type thrownErrorType) {
+  auto *value = choice.getDecl();
+
+  if (value->getDeclContext()->isTypeContext() && isa<FuncDecl>(value)) {
+    // Unqualified lookup can find operator names within nominal types.
+    auto func = cast<FuncDecl>(value);
+    assert(func->isOperator() && "Lookup should only find operators");
+
+    auto functionRefInfo = choice.getFunctionRefInfo();
+
+    auto origOpenedType = openedType;
+    if (!isRequirementOrWitness(locator)) {
+      unsigned numApplies = getNumApplications(/*hasAppliedSelf*/ false,
+                                               functionRefInfo);
+      openedType = adjustFunctionTypeForConcurrency(
+          origOpenedType->castTo<FunctionType>(), /*baseType=*/Type(),
+          func, useDC, numApplies, /*isMainDispatchQueue=*/false,
+          /*openGlobalActorType=*/true, locator);
+    }
+
+    // If this is a method whose result type is dynamic Self, replace
+    // DynamicSelf with the actual object type. Repeat the adjustment
+    // for the original and adjusted types.
+    auto type = openedType;
+    if (openedType->hasDynamicSelfType()) {
+      auto params = openedType->castTo<FunctionType>()->getParams();
+      assert(params.size() == 1);
+      Type selfTy = params.front().getPlainType()->getMetatypeInstanceType();
+      type = openedType->replaceDynamicSelfType(selfTy)
+          ->castTo<FunctionType>();
+    }
+
+    auto origType = origOpenedType;
+    if (origOpenedType->hasDynamicSelfType()) {
+      auto params = origOpenedType->castTo<FunctionType>()->getParams();
+      assert(params.size() == 1);
+      Type selfTy = params.front().getPlainType()->getMetatypeInstanceType();
+      origType = origOpenedType->replaceDynamicSelfType(selfTy)
+          ->castTo<FunctionType>();
+    }
+
+    // The reference implicitly binds 'self'.
+    return {origOpenedType, openedType,
+            origType->castTo<FunctionType>()->getResult(),
+            type->castTo<FunctionType>()->getResult(), Type()};
+  }
+
+  // Unqualified reference to a local or global function.
+  if (auto funcDecl = dyn_cast<AbstractFunctionDecl>(value)) {
+    auto origOpenedType = openedType;
+    if (!isRequirementOrWitness(locator)) {
+      unsigned numApplies = getNumApplications(/*hasAppliedSelf*/ false,
+                                               choice.getFunctionRefInfo());
+      openedType = adjustFunctionTypeForConcurrency(
+          origOpenedType->castTo<FunctionType>(), /*baseType=*/Type(), funcDecl,
+          useDC, numApplies, /*isMainDispatchQueue=*/false,
+          /*openGlobalActorType=*/true, locator);
+    }
+
+    return { origOpenedType, openedType, origOpenedType, openedType, Type() };
+  }
+
+  // Unqualified reference to a type.
+  if (isa<TypeDecl>(value)) {
+    return { openedType, openedType, openedType, openedType, Type() };
+  }
+
+  // Unqualified reference to a macro.
+  if (isa<MacroDecl>(value)) {
+    return { openedType, openedType, openedType, openedType, Type() };
+  }
+
+  // Only remaining case: unqualified reference to a property.
+  auto *varDecl = cast<VarDecl>(value);
+
+  // Adjust the type for concurrency.
+  auto origOpenedType = openedType;
+
+  if (!isRequirementOrWitness(locator)) {
+    openedType = adjustVarTypeForConcurrency(
+        openedType, varDecl, useDC,
+        GetClosureType{*this},
+        ClosureIsolatedByPreconcurrency{*this});
+  }
+
+  return { origOpenedType, openedType,
+           origOpenedType, openedType,
+           thrownErrorType };
+}
+
+DeclReferenceType
+ConstraintSystem::getTypeOfReference(OverloadChoice choice,
+                                     DeclContext *useDC,
+                                     ConstraintLocatorBuilder locator,
+                                     PreparedOverloadBuilder *preparedOverload) {
+  ASSERT(!!preparedOverload == PreparingOverload);
+
+  Type openedType, thrownErrorType;
+  std::tie(openedType, thrownErrorType) = getTypeOfReferencePre(
+      choice, useDC, locator, preparedOverload);
+
+  return getTypeOfReferencePost(choice, useDC, locator,
+                                openedType, thrownErrorType);
 }
 
 /// Bind type variables for archetypes that are determined from
@@ -1110,7 +1363,8 @@ static void bindArchetypesFromContext(
     ConstraintSystem &cs,
     DeclContext *outerDC,
     ConstraintLocator *locatorPtr,
-    ArrayRef<OpenedType> replacements) {
+    ArrayRef<OpenedType> replacements,
+    PreparedOverloadBuilder *preparedOverload) {
 
   auto bindPrimaryArchetype = [&](Type paramTy, Type contextTy) {
     // We might not have a type variable for this generic parameter
@@ -1121,7 +1375,7 @@ static void bindArchetypesFromContext(
     for (auto pair : replacements) {
       if (pair.first->isEqual(paramTy)) {
         cs.addConstraint(ConstraintKind::Bind, pair.second, contextTy,
-                         locatorPtr);
+                         locatorPtr, /*isFavored=*/false, preparedOverload);
         return;
       }
     }
@@ -1141,7 +1395,7 @@ static void bindArchetypesFromContext(
 
     auto genericSig = parentDC->getGenericSignatureOfContext();
     for (auto *paramTy : genericSig.getGenericParams()) {
-      Type contextTy = cs.DC->mapTypeIntoContext(paramTy);
+      Type contextTy = cs.DC->mapTypeIntoEnvironment(paramTy);
       if (paramTy->isParameterPack())
         contextTy = PackType::getSingletonPackExpansion(contextTy);
       bindPrimaryArchetype(paramTy, contextTy);
@@ -1155,39 +1409,44 @@ void ConstraintSystem::openGeneric(
        DeclContext *outerDC,
        GenericSignature sig,
        ConstraintLocatorBuilder locator,
-       SmallVectorImpl<OpenedType> &replacements) {
+       SmallVectorImpl<OpenedType> &replacements,
+       PreparedOverloadBuilder *preparedOverload) {
   if (!sig)
     return;
 
-  openGenericParameters(outerDC, sig, replacements, locator);
+  openGenericParameters(outerDC, sig, replacements, locator, preparedOverload);
 
   // Add the requirements as constraints.
   openGenericRequirements(
       outerDC, sig, /*skipProtocolSelfConstraint=*/false, locator,
-      [&](Type type) { return openType(type, replacements, locator); });
+      [&](Type type) {
+        return openType(type, replacements, locator, preparedOverload);
+      }, preparedOverload);
 }
 
 void ConstraintSystem::openGenericParameters(DeclContext *outerDC,
                                              GenericSignature sig,
                                              SmallVectorImpl<OpenedType> &replacements,
-                                             ConstraintLocatorBuilder locator) {
+                                             ConstraintLocatorBuilder locator,
+                                             PreparedOverloadBuilder *preparedOverload) {
   ASSERT(sig);
   ASSERT(replacements.empty());
 
   // Create the type variables for the generic parameters.
   for (auto gp : sig.getGenericParams()) {
-    auto *typeVar = openGenericParameter(gp, locator);
+    auto *typeVar = openGenericParameter(gp, locator, preparedOverload);
     replacements.emplace_back(gp, typeVar);
   }
 
   auto *baseLocator = getConstraintLocator(
       locator.withPathElement(LocatorPathElt::OpenedGeneric(sig)));
 
-  bindArchetypesFromContext(*this, outerDC, baseLocator, replacements);
+  bindArchetypesFromContext(*this, outerDC, baseLocator, replacements, preparedOverload);
 }
 
 TypeVariableType *ConstraintSystem::openGenericParameter(GenericTypeParamType *parameter,
-                                                         ConstraintLocatorBuilder locator) {
+                                                         ConstraintLocatorBuilder locator,
+                                                         PreparedOverloadBuilder *preparedOverload) {
   auto *paramLocator = getConstraintLocator(
       locator.withPathElement(LocatorPathElt::GenericParameter(parameter)));
 
@@ -1199,65 +1458,179 @@ TypeVariableType *ConstraintSystem::openGenericParameter(GenericTypeParamType *p
   if (shouldAttemptFixes())
     options |= TVO_CanBindToHole;
 
-  return createTypeVariable(paramLocator, options);
+  return createTypeVariable(paramLocator, options, preparedOverload);
 }
 
 void ConstraintSystem::openGenericRequirements(
     DeclContext *outerDC, GenericSignature signature,
     bool skipProtocolSelfConstraint, ConstraintLocatorBuilder locator,
-    llvm::function_ref<Type(Type)> substFn) {
+    llvm::function_ref<Type(Type)> substFn,
+    PreparedOverloadBuilder *preparedOverload) {
   auto requirements = signature.getRequirements();
   for (unsigned pos = 0, n = requirements.size(); pos != n; ++pos) {
+    auto req = requirements[pos];
+    auto kind = req.getKind();
+
+    // Determine whether this is the protocol 'Self' requirement we should skip.
+    //
+    // NOTE: At first glance it seems like this is just an optimization to avoid
+    // adding a redundant constraint, but it is in fact load bearing for
+    // DistributedActor since we can form a conformance to Actor in
+    // GetDistributedActorAsActorConformanceRequest despite the fact that
+    // DistributedActor does not require Actor conformance (although conforming
+    // types are guaranteed to have the witnesses). So a conformance check in
+    // that case would fail.
+    //
+    // We also skip the protocol 'Self' requirement for dynamic AnyObject lookup,
+    // because the base type there is AnyObject which does not conform to any
+    // @objc protocols.
+    if (skipProtocolSelfConstraint &&
+        kind == RequirementKind::Conformance &&
+        req.getProtocolDecl() == outerDC &&
+        req.getFirstType()->isEqual(getASTContext().TheSelfType)) {
+      continue;
+    }
+
     auto openedGenericLoc =
       locator.withPathElement(LocatorPathElt::OpenedGeneric(signature));
     openGenericRequirement(outerDC, signature, pos, requirements[pos],
-                           skipProtocolSelfConstraint, openedGenericLoc,
-                           substFn);
+                           openedGenericLoc, substFn, preparedOverload);
   }
 }
 
 void ConstraintSystem::openGenericRequirement(
-    DeclContext *outerDC, GenericSignature signature,
-    unsigned index, const Requirement &req,
-    bool skipProtocolSelfConstraint, ConstraintLocatorBuilder locator,
-    llvm::function_ref<Type(Type)> substFn) {
-  std::optional<Requirement> openedReq;
-  auto openedFirst = substFn(req.getFirstType());
+    DeclContext *outerDC, GenericSignature signature, unsigned index,
+    Requirement req, ConstraintLocatorBuilder locator,
+    llvm::function_ref<Type(Type)> substFn,
+    PreparedOverloadBuilder *preparedOverload) {
 
   bool prohibitIsolatedConformance = false;
   auto kind = req.getKind();
-  switch (kind) {
-  case RequirementKind::Conformance: {
-    auto protoDecl = req.getProtocolDecl();
-    // Determine whether this is the protocol 'Self' constraint we should
-    // skip.
-    if (skipProtocolSelfConstraint && protoDecl == outerDC &&
-        protoDecl->getSelfInterfaceType()->isEqual(req.getFirstType()))
-      return;
-
+  if (kind == RequirementKind::Conformance && signature) {
     // Check whether the given type parameter has requirements that
     // prohibit it from using an isolated conformance.
-    if (signature &&
-        signature->prohibitsIsolatedConformance(req.getFirstType()))
-      prohibitIsolatedConformance = true;
-
-    openedReq = Requirement(kind, openedFirst, req.getSecondType());
-    break;
-  }
-  case RequirementKind::Superclass:
-  case RequirementKind::SameType:
-  case RequirementKind::SameShape:
-    openedReq = Requirement(kind, openedFirst, substFn(req.getSecondType()));
-    break;
-  case RequirementKind::Layout:
-    openedReq = Requirement(kind, openedFirst, req.getLayoutConstraint());
-    break;
+    prohibitIsolatedConformance =
+        signature->prohibitsIsolatedConformance(req.getFirstType()).has_value();
   }
 
-  addConstraint(*openedReq,
+  // Open the requirement's subject type, replacing ErrorTypes with holes if
+  // needed in case of substitution failure.
+  auto openedReq = req.tranformSubjectTypes([&](Type ty) {
+    return replaceInferableTypesWithTypeVars(substFn(ty), locator,
+                                             preparedOverload);
+  });
+
+  addConstraint(openedReq,
                 locator.withPathElement(
                     LocatorPathElt::TypeParameterRequirement(index, kind)),
-                /*isFavored=*/false, prohibitIsolatedConformance);
+                /*isFavored=*/false, prohibitIsolatedConformance,
+                preparedOverload);
+}
+
+Type ConstraintSystem::getTypeOfMemberTypeReference(
+    Type baseObjTy, TypeDecl *typeDecl, ConstraintLocator *locator,
+    PreparedOverloadBuilder *preparedOverload) {
+  ASSERT(!isa<ModuleDecl>(typeDecl) && "Nested module?");
+
+  auto memberTy = TypeChecker::substMemberTypeWithBase(typeDecl, baseObjTy);
+
+  // If the member type is a constraint, e.g. because the
+  // reference is to a typealias with an underlying protocol
+  // or composition type, the member reference has existential
+  // type.
+  if (memberTy->isConstraintType())
+    memberTy = ExistentialType::get(memberTy);
+
+  checkNestedTypeConstraints(*this, memberTy, locator, preparedOverload);
+
+  // Convert any placeholders and open any generics.
+  memberTy = replaceInferableTypesWithTypeVars(
+      memberTy, locator, preparedOverload);
+
+  // Wrap it in a metatype, unless this is a value generic.
+  // 'substMemberTypeWithBase' returns the underlying value type
+  // of the value generic (e.g. 'Int').
+  if (!isa<GenericTypeParamDecl>(typeDecl) ||
+      !cast<GenericTypeParamDecl>(typeDecl)->isValue()) {
+    memberTy = MetatypeType::get(memberTy);
+  }
+
+  auto baseObjParam = FunctionType::Param::bodyAccess(baseObjTy);
+  return FunctionType::get({baseObjParam}, /* yields */ {}, memberTy);
+}
+
+std::pair<Type, Type> ConstraintSystem::getOpenedStorageType(
+    Type baseTy, AbstractStorageDecl *value, DeclContext *useDC,
+    bool hasAppliedSelf, ArrayRef<OpenedType> replacements,
+    ConstraintLocator *locator, PreparedOverloadBuilder *preparedOverload) {
+  Type thrownErrorType;
+
+  if (auto accessor = value->getEffectfulGetAccessor()) {
+    thrownErrorType = accessor->getEffectiveThrownErrorType().value_or(Type());
+  }
+
+  // For a property, build a type (Self) -> PropType.
+  // For a subscript, build a type (Self) -> (Indices...) throws(?) -> ElementType.
+  //
+  // If the access is mutating, wrap the storage type in an lvalue type.
+  Type refType;
+  if (auto *subscript = dyn_cast<SubscriptDecl>(value)) {
+    auto *funcTy = subscript->getInterfaceType()->castTo<AnyFunctionType>();
+
+    auto indices = funcTy->getParams();
+
+    auto elementTy = funcTy->getResult();
+    if (doesStorageProduceLValue(subscript, baseTy, useDC, *this, locator))
+      elementTy = LValueType::get(elementTy);
+
+    // Transfer the thrown error type into the subscript reference type,
+    // which will be used in the application.
+    auto info = funcTy->getExtInfo();
+    if (thrownErrorType) {
+      info = info.withThrows(true, thrownErrorType);
+      thrownErrorType = Type();
+    }
+
+    refType = FunctionType::get(indices, /* yields */ {}, elementTy, info);
+  } else {
+    // Delay the adjustment for preconcurrency until after we've formed
+    // the function type for this kind of reference. Otherwise we will lose
+    // track of the adjustment in the formed function's return type.
+
+    refType = getUnopenedTypeOfReference(cast<VarDecl>(value), baseTy, useDC,
+                                         locator,
+                                         /*wantInterfaceType=*/true);
+  }
+
+  auto *outerDC = value->getDeclContext();
+  auto selfTy = outerDC->getSelfInterfaceType();
+
+  // If this is a reference to an instance member that applies self,
+  // where self is a value type and the base type is an lvalue, wrap it in an
+  // inout type.
+  auto selfFlags = ParameterTypeFlags();
+  if (value->isInstanceMember() && hasAppliedSelf &&
+      !outerDC->getDeclaredInterfaceType()->hasReferenceSemantics() &&
+      baseTy->is<LValueType>() &&
+      !selfTy->hasError())
+    selfFlags = selfFlags.withInOut(true);
+
+  // If the storage is generic, open the self and ref types.
+  selfTy = openType(selfTy, replacements, locator, preparedOverload);
+  refType = openType(refType, replacements, locator, preparedOverload);
+
+  if (thrownErrorType) {
+    thrownErrorType = openType(thrownErrorType, replacements, locator,
+                               preparedOverload);
+  }
+
+  auto selfParam =
+      FunctionType::Param::bodyAccess(selfTy, Identifier(), selfFlags);
+
+  FunctionType::ExtInfo info;
+  return std::make_pair(
+      FunctionType::get({selfParam}, /* yields */ {}, refType, info),
+      thrownErrorType);
 }
 
 /// Add the constraint on the type used for the 'Self' type for a member
@@ -1271,19 +1644,23 @@ void ConstraintSystem::openGenericRequirement(
 /// \param selfTy The instance type of the context in which the member is
 /// declared.
 static void addSelfConstraint(ConstraintSystem &cs, Type objectTy, Type selfTy,
-                              ConstraintLocatorBuilder locator){
+                              ConstraintLocatorBuilder locator,
+                              PreparedOverloadBuilder *preparedOverload) {
   assert(!selfTy->is<ProtocolType>());
 
-  // Otherwise, use a subtype constraint for classes to cope with inheritance.
-  if (selfTy->getClassOrBoundGenericClass()) {
+  // Otherwise, use a subtype constraint for classes to cope with
+  // inheritance.
+  if (selfTy->getClassDecl()) {
     cs.addConstraint(ConstraintKind::Subtype, objectTy, selfTy,
-                     cs.getConstraintLocator(locator));
+                     cs.getConstraintLocator(locator),
+                     /*isFavored=*/false, preparedOverload);
     return;
   }
 
   // Otherwise, the types must be equivalent.
   cs.addConstraint(ConstraintKind::Bind, objectTy, selfTy,
-                   cs.getConstraintLocator(locator));
+                   cs.getConstraintLocator(locator), /*isFavored=*/false,
+                   preparedOverload);
 }
 
 Type constraints::getDynamicSelfReplacementType(
@@ -1312,7 +1689,7 @@ Type constraints::getDynamicSelfReplacementType(
   const auto *selfDecl = SuperExpr->getSelf();
   return selfDecl->getDeclContext()
       ->getInnermostTypeContext()
-      ->mapTypeIntoContext(selfDecl->getInterfaceType())
+      ->mapTypeIntoEnvironment(selfDecl->getInterfaceType())
       ->getMetatypeInstanceType();
 }
 
@@ -1326,7 +1703,7 @@ static bool isMainDispatchQueueMember(ConstraintLocator *locator) {
       !locator->isLastElement<LocatorPathElt::Member>())
     return false;
 
-  auto expr = locator->getAnchor().dyn_cast<Expr *>();
+  auto expr = dyn_cast_if_present<Expr *>(locator->getAnchor());
   if (!expr)
     return false;
 
@@ -1382,61 +1759,20 @@ static bool isExistentialMemberAccessWithExplicitBaseExpression(
 }
 
 Type ConstraintSystem::getMemberReferenceTypeFromOpenedType(
-    Type &openedType, Type baseObjTy, ValueDecl *value, DeclContext *outerDC,
-    ConstraintLocator *locator, bool hasAppliedSelf, bool isDynamicLookup,
-    ArrayRef<OpenedType> replacements) {
-  Type type = openedType;
+    Type type, Type baseObjTy, ValueDecl *value,
+    ConstraintLocator *locator, bool hasAppliedSelf, bool isDynamicLookup) {
+  if (isa<MacroDecl>(value) || type->is<ErrorType>())
+    return ErrorType::get(getASTContext());
+
+  auto *outerDC = value->getDeclContext();
 
   // Cope with dynamic 'Self'.
-  if (!outerDC->getSelfProtocolDecl()) {
-    const auto replacementTy =
-        getDynamicSelfReplacementType(baseObjTy, value, locator);
+  if (outerDC->getSelfClassDecl()) {
+    if (type->hasDynamicSelfType()) {
+      auto replacementTy = getDynamicSelfReplacementType(
+          baseObjTy, value, locator);
 
-    if (auto func = dyn_cast<AbstractFunctionDecl>(value)) {
-      if (func->hasDynamicSelfResult() &&
-          !baseObjTy->getOptionalObjectType()) {
-        type = type->replaceCovariantResultType(replacementTy, 2);
-      }
-    } else if (auto *decl = dyn_cast<SubscriptDecl>(value)) {
-      if (decl->getElementInterfaceType()->hasDynamicSelfType()) {
-        type = type->replaceCovariantResultType(replacementTy, 2);
-      }
-    } else if (auto *decl = dyn_cast<VarDecl>(value)) {
-      if (decl->getValueInterfaceType()->hasDynamicSelfType()) {
-        type = type->replaceCovariantResultType(replacementTy, 1);
-      }
-    }
-  }
-
-  // Check if we need to apply a layer of optionality to the uncurried type.
-  if (!isRequirementOrWitness(locator)) {
-    if (isDynamicLookup || value->getAttrs().hasAttribute<OptionalAttr>()) {
-      const auto applyOptionality = [&](FunctionType *fnTy) -> Type {
-        Type resultTy;
-        // Optional and dynamic subscripts are a special case, because the
-        // optionality is applied to the result type and not the type of the
-        // reference.
-        if (isa<SubscriptDecl>(value)) {
-          auto *innerFn = fnTy->getResult()->castTo<FunctionType>();
-          resultTy = FunctionType::get(
-              innerFn->getParams(),
-              OptionalType::get(innerFn->getResult()->getRValueType()),
-              innerFn->getExtInfo());
-        } else {
-          resultTy = OptionalType::get(fnTy->getResult()->getRValueType());
-        }
-
-        return FunctionType::get(fnTy->getParams(), resultTy,
-                                 fnTy->getExtInfo());
-      };
-
-      // FIXME: Refactor 'replaceCovariantResultType' not to rely on the passed
-      // uncurry level.
-      //
-      // This is done after handling dynamic 'Self' to make
-      // 'replaceCovariantResultType' work, so we have to transform both types.
-      openedType = applyOptionality(openedType->castTo<FunctionType>());
-      type = applyOptionality(type->castTo<FunctionType>());
+      type = type->replaceDynamicSelfType(replacementTy);
     }
   }
 
@@ -1459,8 +1795,8 @@ Type ConstraintSystem::getMemberReferenceTypeFromOpenedType(
           baseObjTy, value, locator, isDynamicLookup) &&
       // If there are no type variables, there were no references to 'Self'.
       type->hasTypeVariable()) {
-    auto selfGP = outerDC->getSelfInterfaceType();
-    ASSERT(selfGP->isEqual(replacements[0].first));
+    auto replacements = getOpenedTypes(locator);
+    ASSERT(replacements[0].first->isEqual(getASTContext().TheSelfType));
     auto openedTypeVar = replacements[0].second;
 
     type = typeEraseOpenedExistentialReference(type, baseObjTy, openedTypeVar,
@@ -1490,224 +1826,225 @@ Type ConstraintSystem::getMemberReferenceTypeFromOpenedType(
         break;
       }
 
-      type =
-          FunctionType::get(params, fnType->getResult(), fnType->getExtInfo());
+      type = FunctionType::get(params, fnType->getYields(), fnType->getResult(),
+                               fnType->getExtInfo());
     }
   }
 
-  if (isForCodeCompletion() && type->hasError()) {
-    // In code completion, replace error types by placeholder types so we can
+  if (isForCodeCompletion() && type->hasError() &&
+      isa<AbstractFunctionDecl>(value)) {
+    // In code completion, replace error types by hole types so we can
     // match the types we know instead of bailing out completely.
-    type = replaceParamErrorTypeByPlaceholder(type, value, hasAppliedSelf);
+    type = replaceParamErrorTypeByHole(type);
   }
 
   return type;
 }
 
-DeclReferenceType ConstraintSystem::getTypeOfMemberReference(
-    Type baseTy, ValueDecl *value, DeclContext *useDC, bool isDynamicLookup,
-    FunctionRefInfo functionRefInfo, ConstraintLocator *locator,
-    SmallVectorImpl<OpenedType> *replacementsPtr) {
+static FunctionType *applyOptionality(ValueDecl *value, FunctionType *fnTy) {
+  Type resultTy;
+
+  // Optional and dynamic subscripts are a special case, because the
+  // optionality is applied to the result type and not the type of the
+  // reference.
+  if (isa<SubscriptDecl>(value)) {
+    auto *innerFn = fnTy->getResult()->castTo<FunctionType>();
+    resultTy = FunctionType::get(
+        innerFn->getParams(), innerFn->getYields(),
+        OptionalType::get(innerFn->getResult()->getRValueType()),
+        innerFn->getExtInfo());
+  } else {
+    resultTy = OptionalType::get(fnTy->getResult()->getRValueType());
+  }
+
+  return FunctionType::get(fnTy->getParams(), fnTy->getYields(), resultTy,
+                           fnTy->getExtInfo());
+}
+
+std::pair<Type, Type>
+ConstraintSystem::getTypeOfMemberReferencePre(
+    OverloadChoice choice, DeclContext *useDC,
+    ConstraintLocator *locator,
+    PreparedOverloadBuilder *preparedOverload) {
+  ASSERT(!!preparedOverload == PreparingOverload);
+
+  auto *value = choice.getDecl();
+  auto functionRefInfo = choice.getFunctionRefInfo();
+
   // Figure out the instance type used for the base.
-  Type resolvedBaseTy = getFixedTypeRecursive(baseTy, /*wantRValue=*/true);
+  auto baseTy = choice.getBaseType();
+  Type baseRValueTy = baseTy->getRValueType();
+  auto baseObjTy = baseRValueTy->getMetatypeInstanceType();
 
-  // If the base is a module type, just use the type of the decl.
-  if (resolvedBaseTy->is<ModuleType>()) {
-    return getTypeOfReference(value, functionRefInfo, locator, useDC);
+  if (baseObjTy->is<ModuleType>()) {
+    return getTypeOfReferencePre(choice, useDC, locator, preparedOverload);
   }
 
-  // Check to see if the self parameter is applied, in which case we'll want to
-  // strip it off later.
-  auto hasAppliedSelf = doesMemberRefApplyCurriedSelf(resolvedBaseTy, value);
-
-  auto baseObjTy = resolvedBaseTy->getMetatypeInstanceType();
-  FunctionType::Param baseObjParam(baseObjTy);
-
-  // Indicates whether this is a valid reference to a static member on a
-  // protocol metatype. Such a reference is only valid if performed through
-  // leading dot syntax e.g. `foo(.bar)` where implicit base is a protocol
-  // metatype and `bar` is static member declared in a protocol  or its
-  // extension.
-  bool isStaticMemberRefOnProtocol = false;
-  if (baseObjTy->isExistentialType() && value->isStatic() &&
-      locator->isLastElement<LocatorPathElt::UnresolvedMember>()) {
-    assert(resolvedBaseTy->is<MetatypeType>() &&
-           "Assumed base of unresolved member access must be a metatype");
-    isStaticMemberRefOnProtocol = true;
-  }
+  Type openedType;
+  Type thrownErrorType;
 
   if (auto *typeDecl = dyn_cast<TypeDecl>(value)) {
-    assert(!isa<ModuleDecl>(typeDecl) && "Nested module?");
-
-    auto memberTy = TypeChecker::substMemberTypeWithBase(typeDecl, baseObjTy);
-
-    // If the member type is a constraint, e.g. because the
-    // reference is to a typealias with an underlying protocol
-    // or composition type, the member reference has existential
-    // type.
-    if (memberTy->isConstraintType())
-      memberTy = ExistentialType::get(memberTy);
-
-    checkNestedTypeConstraints(*this, memberTy, locator);
-
-    // Convert any placeholders and open any generics.
-    memberTy = replaceInferableTypesWithTypeVars(memberTy, locator);
-
-    // Wrap it in a metatype.
-    memberTy = MetatypeType::get(memberTy);
-
-    // If this is a value generic, undo the wrapping. 'substMemberTypeWithBase'
-    // returns the underlying value type of the value generic (e.g. 'Int').
-    if (isa<GenericTypeParamDecl>(value) &&
-        cast<GenericTypeParamDecl>(value)->isValue()) {
-      memberTy = memberTy->castTo<MetatypeType>()->getInstanceType();
-    }
-
-    auto openedType = FunctionType::get({baseObjParam}, memberTy);
-    return { openedType, openedType, memberTy, memberTy, Type() };
-  }
-
-  if (isa<AbstractFunctionDecl>(value) || isa<EnumElementDecl>(value)) {
-    if (value->getInterfaceType()->is<ErrorType>()) {
-      auto genericErrorTy = ErrorType::get(getASTContext());
-      return { genericErrorTy, genericErrorTy, genericErrorTy, genericErrorTy, Type() };
-    }
+    openedType = getTypeOfMemberTypeReference(baseObjTy, typeDecl,
+                                              locator, preparedOverload);
+    return {openedType, thrownErrorType};
   }
 
   // Figure out the declaration context to use when opening this type.
   DeclContext *innerDC = value->getInnermostDeclContext();
   DeclContext *outerDC = value->getDeclContext();
 
+  auto genericSig = innerDC->getGenericSignatureOfContext();
+
   // Open the type of the generic function or member of a generic type.
-  Type openedType;
-  SmallVector<OpenedType, 4> localReplacements;
-  auto &replacements = replacementsPtr ? *replacementsPtr : localReplacements;
+  SmallVector<OpenedType, 4> replacements;
 
   // If we have a generic signature, open the parameters. We delay opening
   // requirements to allow contextual types to affect the situation.
-  auto genericSig = innerDC->getGenericSignatureOfContext();
-  if (genericSig)
-    openGenericParameters(outerDC, genericSig, replacements, locator);
+  if (genericSig) {
+    openGenericParameters(outerDC, genericSig, replacements, locator,
+                          preparedOverload);
+  }
 
-  Type thrownErrorType;
-  if (isa<AbstractFunctionDecl>(value) || isa<EnumElementDecl>(value)) {
+  // If we opened up any type variables, record the replacements. We do this
+  // up-front to allow requirement fix coalescing logic to work correctly with
+  // requirements imposed on base type (since that relies on being able to
+  // find the recorded opened type). We then make the array immutable for the
+  // following logic to ensure they don't attempt to add any additional opened
+  // types.
+  recordOpenedTypes(locator, replacements, preparedOverload);
+
+  // Check to see if the self parameter is applied, in which case we'll want to
+  // strip it off later.
+  auto hasAppliedSelf = doesMemberRefApplyCurriedSelf(baseRValueTy, value);
+
+  if (isa<AbstractFunctionDecl>(value) ||
+      isa<EnumElementDecl>(value) ||
+      isa<MacroDecl>(value)) {
+    auto interfaceType = value->getInterfaceType();
+    if (interfaceType->is<ErrorType>() || isa<MacroDecl>(value))
+      return { interfaceType, Type() };
+
+    if (outerDC->getSelfClassDecl()) {
+      if (isa<ConstructorDecl>(value)) {
+        interfaceType = interfaceType->withCovariantResultType();
+      }
+    }
+
     // This is the easy case.
-    openedType = value->getInterfaceType()->castTo<AnyFunctionType>();
+    openedType = interfaceType->castTo<AnyFunctionType>();
 
     if (auto *genericFn = openedType->getAs<GenericFunctionType>()) {
       openedType = substGenericArgs(genericFn,
-          [&](Type type) { return openType(type, replacements, locator); });
+          [&](Type type) {
+            return openType(type, replacements, locator, preparedOverload);
+          });
     }
   } else {
-    // If the storage has a throwing getter, save the thrown error type..
-    auto storage = cast<AbstractStorageDecl>(value);
-    if (auto accessor = storage->getEffectfulGetAccessor()) {
-      thrownErrorType = accessor->getEffectiveThrownErrorType().value_or(Type());
-    }
+    auto *storage = cast<AbstractStorageDecl>(value);
 
-    // For a property, build a type (Self) -> PropType.
-    // For a subscript, build a type (Self) -> (Indices...) throws(?) -> ElementType.
-    //
-    // If the access is mutating, wrap the storage type in an lvalue type.
-    Type refType;
-    if (auto *subscript = dyn_cast<SubscriptDecl>(value)) {
-      auto elementTy = subscript->getElementInterfaceType();
-
-      if (doesStorageProduceLValue(subscript, baseTy, useDC, *this, locator))
-        elementTy = LValueType::get(elementTy);
-
-      auto indices = subscript->getInterfaceType()
-                              ->castTo<AnyFunctionType>()->getParams();
-
-      // Transfer the thrown error type into the subscript reference type,
-      // which will be used in the application.
-      FunctionType::ExtInfo info;
-      if (thrownErrorType) {
-        info = info.withThrows(true, thrownErrorType);
-        thrownErrorType = Type();
-      }
-
-      refType = FunctionType::get(indices, elementTy, info);
-    } else {
-      // Delay the adjustment for preconcurrency until after we've formed
-      // the function type for this kind of reference. Otherwise we will lose
-      // track of the adjustment in the formed function's return type.
-
-      refType = getUnopenedTypeOfReference(cast<VarDecl>(value), baseTy, useDC,
-                                           locator,
-                                           /*wantInterfaceType=*/true,
-                                           /*adjustForPreconcurrency=*/false);
-    }
-
-    auto selfTy = outerDC->getSelfInterfaceType();
-
-    // If this is a reference to an instance member that applies self,
-    // where self is a value type and the base type is an lvalue, wrap it in an
-    // inout type.
-    auto selfFlags = ParameterTypeFlags();
-    if (value->isInstanceMember() && hasAppliedSelf &&
-        !outerDC->getDeclaredInterfaceType()->hasReferenceSemantics() &&
-        baseTy->is<LValueType>() &&
-        !selfTy->hasError())
-      selfFlags = selfFlags.withInOut(true);
-
-    // If the storage is generic, open the self and ref types.
-    if (genericSig) {
-      selfTy = openType(selfTy, replacements, locator);
-      refType = openType(refType, replacements, locator);
-
-      if (thrownErrorType)
-        thrownErrorType = openType(thrownErrorType, replacements, locator);
-    }
-    FunctionType::Param selfParam(selfTy, Identifier(), selfFlags);
-
-    FunctionType::ExtInfo info;
-    openedType = FunctionType::get({selfParam}, refType, info);
+    std::tie(openedType, thrownErrorType) = getOpenedStorageType(
+        baseTy, storage, useDC, hasAppliedSelf, replacements, locator,
+        preparedOverload);
   }
-  assert(!openedType->hasTypeParameter());
 
+  ASSERT(!openedType->hasTypeParameter());
+
+  // Remove argument labels if this is an unapplied reference.
   unsigned numRemovedArgumentLabels = getNumRemovedArgumentLabels(
       value, /*isCurriedInstanceReference*/ !hasAppliedSelf, functionRefInfo);
-
   openedType = openedType->removeArgumentLabels(numRemovedArgumentLabels);
 
-  // If we are looking at a member of an existential, open the existential.
+  // Adjust for C++ inline namespaces.
+  if (const auto *FT = openedType->getAs<FunctionType>()) {
+    auto openedParams = FT->getParams();
+    assert(openedParams.size() == 1);
+    auto param = openedParams.front();
+
+    Type selfObjTy = param.getPlainType();
+    bool wasMetaType = false;
+    if (param.getPlainType()->is<MetatypeType>()) {
+      selfObjTy = param.getPlainType()->getMetatypeInstanceType();
+      wasMetaType = true;
+    }
+    if (auto *objectTyNominal = baseObjTy->getAs<NominalType>()) {
+      if (auto *selfTyNominal = selfObjTy->getAs<NominalType>())
+        if (auto newSelfTy =
+                swift::stripInlineNamespaces(objectTyNominal, selfTyNominal))
+          openedType = FunctionType::get(
+              param.withType(wasMetaType ? Type(MetatypeType::get(newSelfTy))
+                                         : Type(newSelfTy)),
+              /* yields */ {}, FT->getResult(), FT->getExtInfo());
+    }
+  }
+
   Type baseOpenedTy = baseObjTy;
 
-  if (isStaticMemberRefOnProtocol) {
-    // In diagnostic mode, let's not try to replace base type
-    // if there is already a known issue associated with this
-    // reference e.g. it might be incorrect initializer call
-    // or result type is invalid.
-    if (!(shouldAttemptFixes() && hasFixFor(getConstraintLocator(locator)))) {
-      if (auto concreteSelf =
-              getConcreteReplacementForProtocolSelfType(value)) {
-        // Concrete type replacing `Self` could be generic, so we need
-        // to make sure that it's opened before use.
-        baseOpenedTy = openType(concreteSelf, replacements, locator);
-        baseObjTy = baseOpenedTy;
+  // If we are looking at a member of an existential, open the existential.
+  if (baseObjTy->isExistentialType()) {
+    if (value->isStatic() &&
+        locator->isLastElement<LocatorPathElt::UnresolvedMember>()) {
+      // Indicates whether this is a valid reference to a static member on a
+      // protocol metatype. Such a reference is only valid if performed through
+      // leading dot syntax e.g. `foo(.bar)` where implicit base is a protocol
+      // metatype and `bar` is static member declared in a protocol  or its
+      // extension.
+      assert(baseRValueTy->is<MetatypeType>() &&
+             "Assumed base of unresolved member access must be a metatype");
+
+      // In diagnostic mode, let's not try to replace base type
+      // if there is already a known issue associated with this
+      // reference e.g. it might be incorrect initializer call
+      // or result type is invalid.
+      if (!(shouldAttemptFixes() && hasFixFor(getConstraintLocator(locator)))) {
+        if (auto concreteSelf =
+                getConcreteReplacementForProtocolSelfType(value)) {
+          // Concrete type replacing `Self` could be generic, so we need
+          // to make sure that it's opened before use.
+          baseOpenedTy = openType(concreteSelf, replacements, locator,
+                                  preparedOverload);
+        }
       }
+    } else if (outerDC->isMetatypeExtension()) {
+      // Metatype extension members do not require existential opening.
+      // The member belongs to the protocol metatype itself, not a
+      // conforming type.
+    } else {
+      // Open the existential.
+      auto openedArchetype =
+          ExistentialArchetypeType::get(baseObjTy->getCanonicalType());
+      recordOpenedExistentialType(getConstraintLocator(locator), openedArchetype,
+                                  preparedOverload);
+      baseOpenedTy = openedArchetype;
     }
-  } else if (baseObjTy->isExistentialType()) {
-    auto openedArchetype =
-        ExistentialArchetypeType::get(baseObjTy->getCanonicalType());
-    recordOpenedExistentialType(getConstraintLocator(locator), openedArchetype);
-    baseOpenedTy = openedArchetype;
   }
 
   // Constrain the 'self' object type.
   auto openedParams = openedType->castTo<FunctionType>()->getParams();
   assert(openedParams.size() == 1);
 
+  bool isDynamicLookup = (choice.getKind() == OverloadChoiceKind::DeclViaDynamic);
+  bool skipProtocolSelfConstraint =
+      isDynamicLookup || isRequirementOrWitness(locator);
+
+  // This candidate is only selected in diagnostic mode. Its self type is the
+  // protocol existential, which cannot be bound to a conforming archetype;
+  // suppress that constraint so the recorded fix can diagnose the reference.
+  bool isInvalidMetatypeExtensionMemberRef =
+      outerDC->isMetatypeExtension() && !baseObjTy->isExistentialType() &&
+      hasFixFor(locator,
+                FixKind::AllowMetatypeExtensionMemberOnConformingType);
+
   Type selfObjTy = openedParams.front().getPlainType()->getMetatypeInstanceType();
-  if (outerDC->getSelfProtocolDecl()) {
+  if (outerDC->getSelfProtocolDecl() &&
+      !isInvalidMetatypeExtensionMemberRef) {
     // For a protocol, substitute the base object directly. We don't need a
     // conformance constraint because we wouldn't have found the declaration
     // if it didn't conform.
     addConstraint(ConstraintKind::Bind, baseOpenedTy, selfObjTy,
-                  getConstraintLocator(locator));
-  } else if (!isDynamicLookup) {
-    addSelfConstraint(*this, baseOpenedTy, selfObjTy, locator);
+                  getConstraintLocator(locator), /*isFavored=*/false,
+                  preparedOverload);
+  } else if (!isDynamicLookup && !isInvalidMetatypeExtensionMemberRef) {
+    addSelfConstraint(*this, baseOpenedTy, selfObjTy, locator, preparedOverload);
   }
 
   // Open generic requirements after self constraint has been
@@ -1718,44 +2055,92 @@ DeclReferenceType ConstraintSystem::getTypeOfMemberReference(
   // easier to diagnose.
   if (genericSig) {
     openGenericRequirements(
-        outerDC, genericSig,
-        /*skipProtocolSelfConstraint=*/true, locator,
-        [&](Type type) { return openType(type, replacements, locator); });
+        outerDC, genericSig, skipProtocolSelfConstraint, locator,
+        [&](Type type) {
+          return openType(type, replacements, locator, preparedOverload);
+        }, preparedOverload);
   }
 
+  // Unwrap property wrappers if this is an unapplied reference.
   if (auto *funcDecl = dyn_cast<AbstractFunctionDecl>(value)) {
-    auto *fullFunctionType = openedType->getAs<AnyFunctionType>();
+    if (functionRefInfo.isUnapplied()) {
+      auto *fullFunctionType = openedType->getAs<AnyFunctionType>();
 
-    // Strip off the 'self' parameter
-    auto *functionType = fullFunctionType->getResult()->getAs<FunctionType>();
-    functionType = unwrapPropertyWrapperParameterTypes(*this, funcDecl, functionRefInfo,
-                                                       functionType, locator);
-    // FIXME: Verify ExtInfo state is correct, not working by accident.
-    FunctionType::ExtInfo info;
-
-    // We'll do other adjustment later, but we need to handle parameter
-    // isolation to avoid assertions.
-    if (fullFunctionType->getIsolation().isParameter())
-      info = info.withIsolation(FunctionTypeIsolation::forParameter());
-
-    openedType =
-        FunctionType::get(fullFunctionType->getParams(), functionType, info);
+      auto *functionType = fullFunctionType->getResult()->getAs<FunctionType>();
+      functionType = unwrapPropertyWrapperParameterTypes(
+          *this, funcDecl, functionRefInfo, functionType,
+          locator, preparedOverload);
+      openedType =
+          FunctionType::get(fullFunctionType->getParams(), /* yields */ {},
+                            functionType, fullFunctionType->getExtInfo());
+    }
   }
+
+  // Member type could be at-most-once or exactly-once if the method is
+  // consuming and base is non-Copyable.
+  if (Context.LangOpts.hasFeature(Feature::OnceFunctions)) {
+    if (auto *method = dyn_cast<FuncDecl>(value);
+        method && method->isInstanceMethod() && method->getSelfAccessKind() == SelfAccessKind::Consuming) {
+      auto *fullTy = openedType->castTo<FunctionType>();
+      auto *methodTy = fullTy->getResult()->castTo<FunctionType>();
+
+      std::optional<AnyFunctionType::ExtInfo> newExtInfo;
+      if (baseObjTy->hasTypeVariable())
+        newExtInfo = methodTy->getExtInfo().withTypeDependency(
+            TypeDependenceKind::ExecutionSemantics, baseObjTy);
+      else if (auto semantics =
+                   getUnappliedConsumingMethodExecutionSemantics(baseObjTy))
+        newExtInfo = methodTy->getExtInfo().withExecutionSemantics(semantics);
+
+      if (newExtInfo) {
+        auto *newMethodTy = methodTy->withExtInfo(*newExtInfo);
+        openedType = FunctionType::get(fullTy->getParams(), /* yields */ {},
+                                       newMethodTy, fullTy->getExtInfo());
+      }
+    }
+  }
+
+  return { openedType, thrownErrorType };
+}
+
+DeclReferenceType ConstraintSystem::getTypeOfMemberReferencePost(
+    OverloadChoice choice, DeclContext *useDC, ConstraintLocator *locator,
+    Type openedType, Type thrownErrorType) {
+  auto *value = choice.getDecl();
+
+  // Figure out the instance type used for the base.
+  Type baseTy = choice.getBaseType();
+  Type baseRValueTy = baseTy->getRValueType();
+  Type baseObjTy = baseRValueTy->getMetatypeInstanceType();
+
+  if (baseObjTy->is<ModuleType>()) {
+    return getTypeOfReferencePost(choice, useDC, locator,
+                                  openedType, thrownErrorType);
+  }
+
+  if (isa<TypeDecl>(value)) {
+    auto type = openedType->castTo<FunctionType>()->getResult();
+    return { openedType, openedType, type, type, Type() };
+  }
+
+  auto hasAppliedSelf = doesMemberRefApplyCurriedSelf(baseRValueTy, value);
 
   // Adjust the opened type for concurrency.
   Type origOpenedType = openedType;
   if (isRequirementOrWitness(locator)) {
     // Don't adjust when doing witness matching, because that can cause cycles.
   } else if (isa<AbstractFunctionDecl>(value) || isa<EnumElementDecl>(value)) {
-    unsigned numApplies = getNumApplications(hasAppliedSelf, functionRefInfo);
+    unsigned numApplies = getNumApplications(
+        hasAppliedSelf, choice.getFunctionRefInfo());
     openedType = adjustFunctionTypeForConcurrency(
-        origOpenedType->castTo<FunctionType>(), resolvedBaseTy, value, useDC,
-        numApplies, isMainDispatchQueueMember(locator), replacements, locator);
+        origOpenedType->castTo<FunctionType>(), baseObjTy, value, useDC,
+        numApplies, isMainDispatchQueueMember(locator),
+        /*openGlobalActorType=*/true, locator);
   } else if (auto subscript = dyn_cast<SubscriptDecl>(value)) {
     openedType = adjustFunctionTypeForConcurrency(
-        origOpenedType->castTo<FunctionType>(), resolvedBaseTy, subscript,
-        useDC,
-        /*numApplies=*/2, /*isMainDispatchQueue=*/false, replacements, locator);
+        origOpenedType->castTo<FunctionType>(), baseObjTy, subscript, useDC,
+        /*numApplies=*/2, /*isMainDispatchQueue=*/false,
+        /*openGlobalActorType=*/true, locator);
   } else if (auto var = dyn_cast<VarDecl>(value)) {
     // Adjust the function's result type, since that's the Var's actual type.
     auto origFnType = origOpenedType->castTo<AnyFunctionType>();
@@ -1764,32 +2149,51 @@ DeclReferenceType ConstraintSystem::getTypeOfMemberReference(
           origFnType->getResult(), var, useDC, GetClosureType{*this},
           ClosureIsolatedByPreconcurrency{*this});
 
-    openedType = FunctionType::get(
-                  origFnType->getParams(), resultTy, origFnType->getExtInfo());
+    openedType = FunctionType::get(origFnType->getParams(), /* yields */ {},
+                                   resultTy, origFnType->getExtInfo());
   }
 
-  // Compute the type of the reference.
+  bool isDynamicLookup = (choice.getKind() == OverloadChoiceKind::DeclViaDynamic);
+
+  // Check if we need to apply a layer of optionality to the type.
+  if (!isRequirementOrWitness(locator)) {
+    if (isDynamicLookup || value->getAttrs().hasAttribute<OptionalAttr>()) {
+      openedType = applyOptionality(value, openedType->castTo<FunctionType>());
+      origOpenedType = applyOptionality(value, origOpenedType->castTo<FunctionType>());
+    }
+  }
+
+  // Handle DynamicSelfType and a couple of other things.
   Type type = getMemberReferenceTypeFromOpenedType(
-      openedType, baseObjTy, value, outerDC, locator, hasAppliedSelf,
-      isDynamicLookup, replacements);
+      openedType, baseObjTy, value, locator, hasAppliedSelf,
+      isDynamicLookup);
 
   // Do the same thing for the original type, if there can be any difference.
   Type origType = type;
   if (openedType.getPointer() != origOpenedType.getPointer()) {
     origType = getMemberReferenceTypeFromOpenedType(
-        origOpenedType, baseObjTy, value, outerDC, locator, hasAppliedSelf,
-        isDynamicLookup, replacements);
+        origOpenedType, baseObjTy, value, locator, hasAppliedSelf,
+        isDynamicLookup);
   }
-
-  // If we opened up any type variables, record the replacements.
-  recordOpenedTypes(locator, replacements);
 
   return { origOpenedType, openedType, origType, type, thrownErrorType };
 }
 
+DeclReferenceType ConstraintSystem::getTypeOfMemberReference(
+    OverloadChoice choice, DeclContext *useDC, ConstraintLocator *locator,
+    PreparedOverloadBuilder *preparedOverload) {
+  ASSERT(!!preparedOverload == PreparingOverload);
+
+  Type openedType, thrownErrorType;
+  std::tie(openedType, thrownErrorType)
+      = getTypeOfMemberReferencePre(choice, useDC, locator, preparedOverload);
+
+  return getTypeOfMemberReferencePost(
+      choice, useDC, locator, openedType, thrownErrorType);
+}
+
 Type ConstraintSystem::getEffectiveOverloadType(ConstraintLocator *locator,
                                                 const OverloadChoice &overload,
-                                                bool allowMembers,
                                                 DeclContext *useDC) {
   switch (overload.getKind()) {
   case OverloadChoiceKind::Decl:
@@ -1838,39 +2242,34 @@ Type ConstraintSystem::getEffectiveOverloadType(ConstraintLocator *locator,
   // If we have a generic function type, drop the generic signature; we don't
   // need it for this comparison.
   if (auto genericFn = type->getAs<GenericFunctionType>()) {
-    type = FunctionType::get(genericFn->getParams(),
-                             genericFn->getResult(),
-                             genericFn->getExtInfo());
+    type = FunctionType::get(genericFn->getParams(), genericFn->getYields(),
+                             genericFn->getResult(), genericFn->getExtInfo());
   }
 
   // If this declaration is within a type context, we might not be able
   // to handle it.
   if (decl->getDeclContext()->isTypeContext()) {
-    if (!allowMembers)
-      return Type();
+    auto withDynamicSelfResultReplaced = [&](Type type) {
+      auto baseObjectType = overload.getBaseType()
+          ->getRValueType()
+          ->getMetatypeInstanceType()
+          ->lookThroughAllOptionalTypes();
 
-    const auto withDynamicSelfResultReplaced = [&](Type type,
-                                                   unsigned uncurryLevel) {
-      const Type baseObjTy = overload.getBaseType()
-                                 ->getRValueType()
-                                 ->getMetatypeInstanceType()
-                                 ->lookThroughAllOptionalTypes();
-
-      return type->replaceCovariantResultType(
-          getDynamicSelfReplacementType(baseObjTy, decl, locator),
-          uncurryLevel);
+      return type->replaceDynamicSelfType(
+        getDynamicSelfReplacementType(
+          baseObjectType, decl, locator));
     };
 
-    SmallVector<OpenedType, 4> emptyReplacements;
     if (auto subscript = dyn_cast<SubscriptDecl>(decl)) {
-      auto elementTy = subscript->getElementInterfaceType();
+      auto *funcTy = type->castTo<AnyFunctionType>();
+      auto indices = funcTy->getParams();
 
+      auto elementTy = funcTy->getResult();
       if (doesStorageProduceLValue(subscript, overload.getBaseType(),
-                                   useDC, *this, locator))
+                                   useDC, *this, locator)) {
         elementTy = LValueType::get(elementTy);
-      else if (elementTy->hasDynamicSelfType()) {
-        elementTy = withDynamicSelfResultReplaced(elementTy,
-                                                  /*uncurryLevel=*/0);
+      } else if (elementTy->hasDynamicSelfType()) {
+        elementTy = withDynamicSelfResultReplaced(elementTy);
       }
 
       // See ConstraintSystem::resolveOverload() -- optional and dynamic
@@ -1879,22 +2278,19 @@ Type ConstraintSystem::getEffectiveOverloadType(ConstraintLocator *locator,
       if (subscript->getAttrs().hasAttribute<OptionalAttr>())
         elementTy = OptionalType::get(elementTy->getRValueType());
 
-      auto indices = subscript->getInterfaceType()
-                       ->castTo<AnyFunctionType>()->getParams();
-      // FIXME: Verify ExtInfo state is correct, not working by accident.
-      FunctionType::ExtInfo info;
+      auto info = funcTy->getExtInfo();
       type = adjustFunctionTypeForConcurrency(
-          FunctionType::get(indices, elementTy, info), overload.getBaseType(),
-          subscript, useDC,
-          /*numApplies=*/1, /*isMainDispatchQueue=*/false, emptyReplacements,
-          locator);
+          FunctionType::get(indices, /* yields */ {}, elementTy, info),
+          overload.getBaseType(), subscript, useDC, /*numApplies=*/1,
+          /*isMainDispatchQueue=*/false,
+          /*openGlobalActorType=*/false, locator);
     } else if (auto var = dyn_cast<VarDecl>(decl)) {
       type = var->getValueInterfaceType();
       if (doesStorageProduceLValue(
               var, overload.getBaseType(), useDC, *this, locator)) {
         type = LValueType::get(type);
       } else if (type->hasDynamicSelfType()) {
-        type = withDynamicSelfResultReplaced(type, /*uncurryLevel=*/0);
+        type = withDynamicSelfResultReplaced(type);
       }
       type = adjustVarTypeForConcurrency(
           type, var, useDC, GetClosureType{*this},
@@ -1902,35 +2298,27 @@ Type ConstraintSystem::getEffectiveOverloadType(ConstraintLocator *locator,
     } else if (isa<AbstractFunctionDecl>(decl) || isa<EnumElementDecl>(decl)) {
       if (decl->isInstanceMember()) {
         auto baseTy = overload.getBaseType();
-        if (!baseTy)
-          return Type();
 
-        baseTy = baseTy->getRValueType();
-        if (!baseTy->getAnyNominal() && !baseTy->is<ExistentialType>() &&
-            !baseTy->is<OpaqueTypeArchetypeType>())
+        // Unapplied instance member references are not supported here
+        // for now.
+        if (!baseTy || baseTy->getRValueType()->is<AnyMetatypeType>())
           return Type();
       }
 
-      // Cope with 'Self' returns.
-      if (!decl->getDeclContext()->getSelfProtocolDecl()) {
-        if (isa<AbstractFunctionDecl>(decl) &&
-            cast<AbstractFunctionDecl>(decl)->hasDynamicSelfResult()) {
-          if (!overload.getBaseType())
-            return Type();
+      // Insert a dynamic 'Self' if this is a class constructor, to work around
+      // the fact that the interface type doesn't have one, which sadly is a
+      // difficult assumption to unwind right now.
+      if (isa<ConstructorDecl>(decl) &&
+          decl->getDeclContext()->getSelfClassDecl()) {
+        type = type->withCovariantResultType();
+      }
 
-          if (!overload.getBaseType()->getOptionalObjectType()) {
-            // `Int??(0)` if we look through all optional types for `Self`
-            // we'll end up with incorrect type `Int?` for result because
-            // the actual result type is `Int??`.
-            if (isa<ConstructorDecl>(decl) && overload.getBaseType()
-                                                  ->getRValueType()
-                                                  ->getMetatypeInstanceType()
-                                                  ->getOptionalObjectType())
-              return Type();
-
-            type = withDynamicSelfResultReplaced(type, /*uncurryLevel=*/2);
-          }
-        }
+      // Replace any occurrences of dynamic 'Self' with the actual base type
+      // for the call. This handles constructors too, as per the above.
+      if (type->hasDynamicSelfType()) {
+        if (!overload.getBaseType())
+          return Type();
+        type = withDynamicSelfResultReplaced(type);
       }
 
       auto hasAppliedSelf =
@@ -1940,9 +2328,9 @@ Type ConstraintSystem::getEffectiveOverloadType(ConstraintLocator *locator,
 
       type = adjustFunctionTypeForConcurrency(
                  type->castTo<FunctionType>(), overload.getBaseType(), decl,
-                 useDC, numApplies,
-                 /*isMainDispatchQueue=*/false, emptyReplacements, locator)
-                 ->getResult();
+                 useDC, numApplies, /*isMainDispatchQueue=*/false,
+                 /*openGlobalActorType=*/false, locator)
+                    ->getResult();
     }
   }
 
@@ -1950,6 +2338,16 @@ Type ConstraintSystem::getEffectiveOverloadType(ConstraintLocator *locator,
   if (decl->getAttrs().hasAttribute<OptionalAttr>() &&
       !isa<SubscriptDecl>(decl))
     type = OptionalType::get(type->getRValueType());
+
+  GenericSignature genericSig;
+  if (auto *GF = dyn_cast<AbstractFunctionDecl>(decl)) {
+    genericSig = GF->getGenericSignature();
+  } else if (auto *SD = dyn_cast<SubscriptDecl>(decl)) {
+    genericSig = SD->getGenericSignature();
+  }
+
+  if (genericSig)
+    type = type->getReducedType(genericSig);
 
   return type;
 }
@@ -1973,17 +2371,17 @@ void ConstraintSystem::bindOverloadType(const SelectedOverload &overload,
     }
   };
   auto addDynamicMemberSubscriptConstraints = [&](Type argTy, Type resultTy) {
-    // DynamicMemberLookup results are always a (dynamicMember: T1) -> T2
+    // DynamicMemberLookup results are always a `(dynamicMember: T1, ...) -> T2`
     // subscript.
     auto *fnTy = openedType->castTo<FunctionType>();
-    assert(fnTy->getParams().size() == 1 &&
-           "subscript always has one argument");
+    assert(fnTy->getParams().size() > 0 &&
+           "subscript always has at least one argument");
 
     auto *callLoc = getConstraintLocator(
         locator, LocatorPathElt::ImplicitDynamicMemberSubscript());
 
-    // Associate an argument list for the implicit x[dynamicMember:] subscript
-    // if we haven't already.
+    // Associate an argument list for the implicit `x[dynamicMember:...]`
+    // subscript if we haven't already.
     auto *argLoc = getArgumentInfoLocator(callLoc);
     if (ArgumentLists.find(argLoc) == ArgumentLists.end()) {
       auto *argList = ArgumentList::createImplicit(
@@ -1994,7 +2392,8 @@ void ConstraintSystem::bindOverloadType(const SelectedOverload &overload,
     }
 
     auto *callerTy = FunctionType::get(
-        {FunctionType::Param(argTy, ctx.Id_dynamicMember)}, resultTy);
+        {FunctionType::Param::bodyAccess(argTy, ctx.Id_dynamicMember)},
+        /* yields */ {}, resultTy);
 
     ConstraintLocatorBuilder builder(callLoc);
     addApplicationConstraint(
@@ -2048,9 +2447,9 @@ void ConstraintSystem::bindOverloadType(const SelectedOverload &overload,
     if (!stringLiteral)
       return;
 
-    // Form constraints for a x[dynamicMember:] subscript with a string literal
-    // argument, where the overload type is bound to the result to model the
-    // fact that this a property access in the source.
+    // Form constraints for a `x[dynamicMember:...]` subscript with a string
+    // literal argument, where the overload type is bound to the result to model
+    // the fact that this a property access in the source.
     auto argTy = createTypeVariable(locator, /*options*/ 0);
     addConstraint(ConstraintKind::LiteralConformsTo, argTy,
                   stringLiteral->getDeclaredInterfaceType(), locator);
@@ -2059,21 +2458,21 @@ void ConstraintSystem::bindOverloadType(const SelectedOverload &overload,
   }
   case OverloadChoiceKind::KeyPathDynamicMemberLookup: {
     auto *fnType = openedType->castTo<FunctionType>();
-    assert(fnType->getParams().size() == 1 &&
-           "subscript always has one argument");
+    assert(fnType->getParams().size() > 0 &&
+           "subscript always has at least one argument");
     // Parameter type is KeyPath<T, U> where `T` is a root type
     // and U is a leaf type (aka member type).
     auto paramTy = fnType->getParams()[0].getPlainType();
 
     if (auto *existential = paramTy->getAs<ExistentialType>()) {
       paramTy = existential->getSuperclass();
-      assert(isKnownKeyPathType(paramTy));
+      assert(paramTy->isKnownKeyPathType());
     }
 
-    auto keyPathTy = paramTy->castTo<BoundGenericType>();
+    auto keyPathTy = paramTy->castTo<NominalType>();
 
-    auto *keyPathDecl = keyPathTy->getAnyNominal();
-    assert(isKnownKeyPathType(keyPathTy) &&
+    auto *keyPathDecl = keyPathTy->getDecl();
+    assert(keyPathTy->isKnownKeyPathType() &&
            "parameter is supposed to be a keypath");
 
     auto *keyPathLoc = getConstraintLocator(
@@ -2086,19 +2485,59 @@ void ConstraintSystem::bindOverloadType(const SelectedOverload &overload,
     // don't which at the moment, so let's allow its type to be l-value.
     auto memberTy = createTypeVariable(keyPathLoc, TVO_CanBindToLValue |
                                                        TVO_CanBindToNoEscape);
-    // Attempt to lookup a member with a give name in the root type and
-    // assign result to the leaf type of the keypath.
-    bool isSubscriptRef = locator->isSubscriptMemberRef();
-    DeclNameRef memberName = isSubscriptRef
-                           ? DeclNameRef::createSubscript()
-                           // FIXME: Should propagate name-as-written through.
-                           : DeclNameRef(choice.getName());
 
-    addValueMemberConstraint(
-        LValueType::get(rootTy), memberName, memberTy, useDC,
-        isSubscriptRef ? FunctionRefInfo::doubleBaseNameApply()
-                       : FunctionRefInfo::unappliedBaseName(),
-        /*outerAlternatives=*/{}, keyPathLoc);
+    bool isSubscriptRef = locator->isSubscriptMemberRef();
+    auto addMemberConstraint = [&]() {
+      // Attempt to lookup a member with a give name in the root type and
+      // assign result to the leaf type of the keypath.
+      DeclNameRef memberName =
+          isSubscriptRef ? DeclNameRef::createSubscript()
+                         // FIXME: Should propagate name-as-written through.
+                         : DeclNameRef(choice.getName());
+
+      // Check the current depth of applied dynamic member lookups, if we've
+      // exceeded the limit then record a fix and set a hole for the member.
+      unsigned lookupDepth = [&]() {
+        auto path = keyPathLoc->getPath();
+        auto iter = path.begin();
+        (void)keyPathLoc->findFirst<LocatorPathElt::KeyPathDynamicMember>(iter);
+        return path.end() - iter;
+      }();
+      if (lookupDepth > ctx.TypeCheckerOpts.DynamicMemberLookupDepthLimit) {
+        (void)recordFix(TooManyDynamicMemberLookups::create(
+                            *this, DeclNameRef(choice.getName()), locator),
+                        FixImpact::InvalidReference);
+        recordTypeVariablesAsHoles(memberTy);
+      } else {
+        addValueMemberConstraint(
+            LValueType::get(rootTy), memberName, memberTy, useDC,
+            isSubscriptRef ? FunctionRefInfo::doubleBaseNameApply()
+                           : FunctionRefInfo::unappliedBaseName(),
+            /*outerAlternatives=*/{}, keyPathLoc);
+      }
+    };
+
+    // If we're doing a subscript lookup and have a dynamic member base we need
+    // to add the applicable function first since solving the member constraint
+    // requires the constraint to be available for recursive cases since it may
+    // retire it. We can't yet do this in the general case since the simplifying
+    // of the applicable fn in CSGen is currently load-bearing for existential
+    // opening.
+    // FIXME: Once existential opening is no longer sensitive to solving
+    // order, we ought to be able to just always record the applicable fn as
+    // an unsolved constraint before the member.
+    auto delayMemberConstraint =
+        isSubscriptRef && simplifyType(rootTy)
+                              ->getRValueType()
+                              ->getMetatypeInstanceType()
+                              ->eraseDynamicSelfType()
+                              ->hasDynamicMemberLookupAttribute();
+    if (!delayMemberConstraint)
+      addMemberConstraint();
+    SWIFT_DEFER {
+      if (delayMemberConstraint)
+        addMemberConstraint();
+    };
 
     // In case of subscript things are more complicated comparing to "dot"
     // syntax, because we have to get "applicable function" constraint
@@ -2116,7 +2555,7 @@ void ConstraintSystem::bindOverloadType(const SelectedOverload &overload,
             return constraint->getKind() == ConstraintKind::ApplicableFunction;
           });
 
-      assert(constraints.size() == 1);
+      ASSERT(constraints.size() == 1);
       auto *applicableFn = constraints.front();
       retireConstraint(applicableFn);
 
@@ -2148,8 +2587,9 @@ void ConstraintSystem::bindOverloadType(const SelectedOverload &overload,
 
       // FIXME: Verify ExtInfo state is correct, not working by accident.
       FunctionType::ExtInfo info;
-      auto adjustedFnTy = FunctionType::get(originalCallerTy->getParams(),
-                                            subscriptResultTy, info);
+      auto adjustedFnTy =
+          FunctionType::get(originalCallerTy->getParams(),
+                            /* yields */ {}, subscriptResultTy, info);
 
       // Add a constraint for the inner application that uses the args of the
       // original call-site, and a fresh type var result equal to the leaf type.
@@ -2175,7 +2615,7 @@ void ConstraintSystem::bindOverloadType(const SelectedOverload &overload,
       // type into "leaf" directly.
       addConstraint(ConstraintKind::Equal, memberTy, leafTy, keyPathLoc);
 
-      // Form constraints for a x[dynamicMember:] subscript with a key path
+      // Form constraints for a `x[dynamicMember:...]` subscript with a key path
       // argument, where the overload type is bound to the result to model the
       // fact that this a property access in the source.
       addDynamicMemberSubscriptConstraints(/*argTy*/ paramTy, boundType);
@@ -2213,13 +2653,6 @@ static std::pair<bool, unsigned>
 isInvalidPartialApplication(ConstraintSystem &cs,
                             const AbstractFunctionDecl *member,
                             ConstraintLocator *locator) {
-  // If this is a compiler synthesized implicit conversion, let's skip
-  // the check because the base of `UDE` is not the base of the injected
-  // initializer.
-  if (locator->isLastElement<LocatorPathElt::ConstructorMember>() &&
-      locator->findFirst<LocatorPathElt::ImplicitConversion>())
-    return {false, 0};
-
   auto *UDE = getAsExpr<UnresolvedDotExpr>(locator->getAnchor());
   if (UDE == nullptr)
     return {false,0};
@@ -2273,13 +2706,25 @@ isInvalidPartialApplication(ConstraintSystem &cs,
   return {true, getApplicationLevel(cs, baseTy, UDE)};
 }
 
+/// The isolation of the function types that the special type checking
+/// semantics build: nonisolated, or nonisolated(nonsending) when that is the
+/// default.
+static FunctionTypeIsolation
+getDefaultFunctionTypeIsolation(ConstraintSystem &CS) {
+  if (CS.getASTContext().LangOpts.hasFeature(
+          Feature::NonisolatedNonsendingByDefault))
+    return FunctionTypeIsolation::forNonisolatedNonsending();
+  return FunctionTypeIsolation::forNonIsolated();
+}
+
 /// If we're resolving an overload set with a decl that has special type
 /// checking semantics, compute the type of the reference.  For now, follow
 /// the lead of \c getTypeOfMemberReference and return a pair of
 /// the full opened type and the reference's type.
-static DeclReferenceType getTypeOfReferenceWithSpecialTypeCheckingSemantics(
+static Type getTypeOfReferenceWithSpecialTypeCheckingSemantics(
     ConstraintSystem &CS, ConstraintLocator *locator,
-    DeclTypeCheckingSemantics semantics) {
+    DeclTypeCheckingSemantics semantics,
+    PreparedOverloadBuilder *preparedOverload) {
   switch (semantics) {
   case DeclTypeCheckingSemantics::Normal:
     llvm_unreachable("Decl does not have special type checking semantics!");
@@ -2291,21 +2736,21 @@ static DeclReferenceType getTypeOfReferenceWithSpecialTypeCheckingSemantics(
     // be expressed in the type system currently.
     auto input = CS.createTypeVariable(
         CS.getConstraintLocator(locator, ConstraintLocator::FunctionArgument),
-        TVO_CanBindToNoEscape);
+        TVO_CanBindToNoEscape, preparedOverload);
     auto output = CS.createTypeVariable(
         CS.getConstraintLocator(locator, ConstraintLocator::FunctionResult),
-        TVO_CanBindToNoEscape);
+        TVO_CanBindToNoEscape, preparedOverload);
 
-    FunctionType::Param inputArg(input,
-                                 CS.getASTContext().getIdentifier("of"));
+    auto inputArg = FunctionType::Param::bodyAccess(
+        input, CS.getASTContext().getIdentifier("of"));
 
     CS.addConstraint(
         ConstraintKind::DynamicTypeOf, output, input,
-        CS.getConstraintLocator(locator, ConstraintLocator::DynamicType));
+        CS.getConstraintLocator(locator, ConstraintLocator::DynamicType),
+        /*isFavored=*/false, preparedOverload);
     // FIXME: Verify ExtInfo state is correct, not working by accident.
     FunctionType::ExtInfo info;
-    auto refType = FunctionType::get({inputArg}, output, info);
-    return {refType, refType, refType, refType, Type()};
+    return FunctionType::get({inputArg}, /* yields */ {}, output, info);
   }
   case DeclTypeCheckingSemantics::WithoutActuallyEscaping: {
     // Proceed with a "WithoutActuallyEscaping" operation. The body closure
@@ -2313,73 +2758,141 @@ static DeclReferenceType getTypeOfReferenceWithSpecialTypeCheckingSemantics(
     // @escaping.
     auto noescapeClosure = CS.createTypeVariable(
         CS.getConstraintLocator(locator, ConstraintLocator::FunctionArgument),
-        TVO_CanBindToNoEscape);
+        TVO_CanBindToNoEscape, preparedOverload);
     auto escapeClosure = CS.createTypeVariable(
         CS.getConstraintLocator(locator, ConstraintLocator::FunctionArgument),
-        TVO_CanBindToNoEscape);
+        TVO_CanBindToNoEscape, preparedOverload);
     CS.addConstraint(ConstraintKind::EscapableFunctionOf, escapeClosure,
-                     noescapeClosure, CS.getConstraintLocator(locator));
+                     noescapeClosure, CS.getConstraintLocator(locator),
+                     /*isFavored=*/false, preparedOverload);
     auto result = CS.createTypeVariable(
         CS.getConstraintLocator(locator, ConstraintLocator::FunctionResult),
-        TVO_CanBindToNoEscape);
+        TVO_CanBindToNoEscape, preparedOverload);
     auto thrownError = CS.createTypeVariable(
         CS.getConstraintLocator(locator, ConstraintLocator::ThrownErrorType),
-        0);
-    FunctionType::Param arg(escapeClosure);
-    auto bodyClosure = FunctionType::get(arg, result,
+        0, preparedOverload);
+    auto arg = FunctionType::Param::bodyAccess(escapeClosure);
+
+    auto bodyParamIsolation = getDefaultFunctionTypeIsolation(CS);
+
+    auto bodyClosure = FunctionType::get(arg, /* yields */ {}, result,
                                          FunctionType::ExtInfoBuilder()
                                              .withNoEscape(true)
+                                             .withIsolation(bodyParamIsolation)
                                              .withAsync(true)
                                              .withThrows(true, thrownError)
                                              .build());
     FunctionType::Param args[] = {
-      FunctionType::Param(noescapeClosure),
-      FunctionType::Param(bodyClosure, CS.getASTContext().getIdentifier("do")),
+      FunctionType::Param::bodyAccess(noescapeClosure),
+      FunctionType::Param::bodyAccess(bodyClosure,
+                                      CS.getASTContext().getIdentifier("do")),
     };
 
-    auto refType = FunctionType::get(args, result,
-                                     FunctionType::ExtInfoBuilder()
-                                         .withNoEscape(false)
-                                         .withAsync(true)
-                                         .withThrows(true, thrownError)
-                                         .build());
-    return {refType, refType, refType, refType, Type()};
+    auto withoutEscapingIsolation = getDefaultFunctionTypeIsolation(CS);
+
+    return FunctionType::get(args, /* yields */ {}, result,
+                             FunctionType::ExtInfoBuilder()
+                                 .withNoEscape(false)
+                                 .withIsolation(withoutEscapingIsolation)
+                                 .withAsync(true)
+                                 .withThrows(true, thrownError)
+                                 .build());
+  }
+  case DeclTypeCheckingSemantics::WithoutActuallyDeiniting: {
+    // Proceed with a "WithoutActuallyDeiniting" operation. The body closure
+    // receives the exactly-once argument converted to an at-most-once
+    // function. The body parameter is escaping if the argument is.
+    auto exactlyOnceClosure = CS.createTypeVariable(
+        CS.getConstraintLocator(locator, ConstraintLocator::FunctionArgument),
+        TVO_CanBindToNoEscape, preparedOverload);
+    auto atMostOnceClosure = CS.createTypeVariable(
+        CS.getConstraintLocator(locator, ConstraintLocator::FunctionArgument),
+        TVO_CanBindToNoEscape, preparedOverload);
+    CS.addConstraint(ConstraintKind::DeinitableFunctionOf, atMostOnceClosure,
+                     exactlyOnceClosure, CS.getConstraintLocator(locator),
+                     /*isFavored=*/false, preparedOverload);
+    auto result = CS.createTypeVariable(
+        CS.getConstraintLocator(locator, ConstraintLocator::FunctionResult),
+        TVO_CanBindToNoEscape, preparedOverload);
+    auto thrownError = CS.createTypeVariable(
+        CS.getConstraintLocator(locator, ConstraintLocator::ThrownErrorType), 0,
+        preparedOverload);
+    auto consuming =
+        ParameterTypeFlags().withOwnershipSpecifier(ParamSpecifier::Consuming);
+    auto arg = FunctionType::Param::bodyAccess(atMostOnceClosure, Identifier(),
+                                               consuming);
+
+    auto bodyParamIsolation = getDefaultFunctionTypeIsolation(CS);
+
+    auto bodyClosure = FunctionType::get(arg, /* yields */ {}, result,
+                                         FunctionType::ExtInfoBuilder()
+                                             .withNoEscape(true)
+                                             .withIsolation(bodyParamIsolation)
+                                             .withAsync(true)
+                                             .withThrows(true, thrownError)
+                                             .build());
+    FunctionType::Param args[] = {
+        FunctionType::Param::bodyAccess(exactlyOnceClosure, Identifier(),
+                                        consuming),
+        FunctionType::Param::bodyAccess(bodyClosure,
+                                        CS.getASTContext().getIdentifier("do")),
+    };
+
+    auto withoutDeinitingIsolation = getDefaultFunctionTypeIsolation(CS);
+
+    return FunctionType::get(args, /* yields */ {}, result,
+                             FunctionType::ExtInfoBuilder()
+                                 .withNoEscape(false)
+                                 .withIsolation(withoutDeinitingIsolation)
+                                 .withAsync(true)
+                                 .withThrows(true, thrownError)
+                                 .build());
   }
   case DeclTypeCheckingSemantics::OpenExistential: {
     // The body closure receives a freshly-opened archetype constrained by the
     // existential type as its input.
     auto openedTy = CS.createTypeVariable(
         CS.getConstraintLocator(locator, ConstraintLocator::FunctionArgument),
-        TVO_CanBindToNoEscape);
+        TVO_CanBindToNoEscape, preparedOverload);
     auto existentialTy = CS.createTypeVariable(
         CS.getConstraintLocator(locator, ConstraintLocator::FunctionArgument),
-        TVO_CanBindToNoEscape);
+        TVO_CanBindToNoEscape, preparedOverload);
     CS.addConstraint(ConstraintKind::OpenedExistentialOf, openedTy,
-                     existentialTy, CS.getConstraintLocator(locator));
+                     existentialTy, CS.getConstraintLocator(locator),
+                     /*isFavored=*/false, preparedOverload);
     auto result = CS.createTypeVariable(
         CS.getConstraintLocator(locator, ConstraintLocator::FunctionResult),
-        TVO_CanBindToNoEscape);
+        TVO_CanBindToNoEscape, preparedOverload);
     auto thrownError = CS.createTypeVariable(
         CS.getConstraintLocator(locator, ConstraintLocator::ThrownErrorType),
-        0);
-    FunctionType::Param bodyArgs[] = {FunctionType::Param(openedTy)};
-    auto bodyClosure = FunctionType::get(bodyArgs, result,
+        0, preparedOverload);
+    FunctionType::Param bodyArgs[] = {
+        FunctionType::Param::bodyAccess(openedTy)};
+
+    auto bodyParamIsolation = getDefaultFunctionTypeIsolation(CS);
+
+    auto bodyClosure = FunctionType::get(bodyArgs, /* yields */ {}, result,
                                          FunctionType::ExtInfoBuilder()
                                              .withNoEscape(true)
                                              .withThrows(true, thrownError)
+                                             .withIsolation(bodyParamIsolation)
                                              .withAsync(true)
                                              .build());
     FunctionType::Param args[] = {
-      FunctionType::Param(existentialTy),
-      FunctionType::Param(bodyClosure, CS.getASTContext().getIdentifier("do")),
+      FunctionType::Param::bodyAccess(existentialTy),
+      FunctionType::Param::bodyAccess(bodyClosure,
+                                      CS.getASTContext().getIdentifier("do")),
     };
-    auto refType = FunctionType::get(args, result,
-                                     FunctionType::ExtInfoBuilder()
-                                         .withNoEscape(false)
-                                         .withThrows(true, thrownError)
-                                         .withAsync(true)
-                                         .build());
-    return {refType, refType, refType, refType, Type()};
+
+    auto openExistentialIsolation = getDefaultFunctionTypeIsolation(CS);
+
+    return FunctionType::get(args, /* yields */ {}, result,
+                             FunctionType::ExtInfoBuilder()
+                                 .withNoEscape(false)
+                                 .withThrows(true, thrownError)
+                                 .withIsolation(openExistentialIsolation)
+                                 .withAsync(true)
+                                 .build());
   }
   }
 
@@ -2395,49 +2908,165 @@ void ConstraintSystem::recordResolvedOverload(ConstraintLocator *locator,
     recordChange(SolverTrail::Change::ResolvedOverload(locator));
 }
 
-void ConstraintSystem::resolveOverload(ConstraintLocator *locator,
-                                       Type boundType, OverloadChoice choice,
-                                       DeclContext *useDC) {
-  // Determine the type to which we'll bind the overload set's type.
-  Type openedType;
-  Type adjustedOpenedType;
-  Type refType;
-  Type adjustedRefType;
-  Type thrownErrorTypeOnAccess;
+void ConstraintSystem::replayChanges(
+    ConstraintLocator *locator,
+    PreparedOverload *preparedOverload) {
+  struct Visitor {
+    void visitAddedTypeVariable(TypeVariableType *typeVar) {
+      cs.addTypeVariable(typeVar);
+    }
 
-  switch (auto kind = choice.getKind()) {
+    void visitAddedConstraint(Constraint *constraint) {
+      cs.simplifyDisjunctionChoice(constraint);
+    }
+
+    void visitAddedBindConstraint(Type firstType, Type secondType) {
+      cs.addConstraint(ConstraintKind::Bind,
+                       firstType,
+                       secondType,
+                       locator,
+                       /*isFavored=*/false);
+    }
+
+    void visitOpenedTypes(ArrayRef<OpenedType> replacements) {
+      // FIXME: Get rid of this conditional.
+      if (cs.getOpenedTypes(locator).empty())
+        cs.recordOpenedType(locator, replacements);
+    }
+
+    void visitOpenedExistentialType(ExistentialArchetypeType *existential) {
+      cs.recordOpenedExistentialType(locator, existential);
+    }
+
+    void visitOpenedPackExpansionType(PackExpansionType *expansion,
+                                      TypeVariableType *typeVar) {
+      cs.recordOpenedPackExpansionType(expansion, typeVar);
+    }
+
+    void visitAppliedPropertyWrapper(Type wrapperType,
+                                     PropertyWrapperInitKind initKind) {
+      Expr *anchor = getAsExpr(locator->getAnchor());
+      cs.applyPropertyWrapper(anchor, {wrapperType, initKind});
+    }
+
+    void visitAddedFix(ConstraintFix *fix, FixImpact impact) {
+      cs.recordFix(fix, impact);
+    }
+
+    void visitRecordedNodeType(ASTNode node, Type type) {
+      cs.setType(node, type);
+    }
+
+    ConstraintSystem &cs;
+    ConstraintLocator *locator;
+    PreparedOverload *preparedOverload;
+  } visitor{*this, locator, preparedOverload};
+
+  for (auto &change : preparedOverload->getChanges()) {
+    change.visit(visitor);
+  }
+}
+
+/// Populate the prepared overload with all type variables and constraints
+/// that are to be introduced into the constraint system when this choice
+/// is taken.
+///
+/// Returns a pair consisting of the opened type, and the thrown error type.
+///
+/// FIXME: As a transitional mechanism, if preparedOverload is nullptr, this
+/// immediately performs all operations.
+std::pair<Type, Type>
+ConstraintSystem::prepareOverloadImpl(OverloadChoice choice,
+                                      DeclContext *useDC,
+                                      ConstraintLocator *locator,
+                                      PreparedOverloadBuilder *preparedOverload) {
+  // If we refer to a top-level decl with special type-checking semantics,
+  // handle it now.
+  auto semantics =
+      TypeChecker::getDeclTypeCheckingSemantics(choice.getDecl());
+  if (semantics != DeclTypeCheckingSemantics::Normal) {
+    auto openedType = getTypeOfReferenceWithSpecialTypeCheckingSemantics(
+        *this, locator, semantics, preparedOverload);
+    return {openedType, Type()};
+  } else if (choice.getBaseType()) {
+    return getTypeOfMemberReferencePre(choice, useDC, locator, preparedOverload);
+  } else {
+    return getTypeOfReferencePre(choice, useDC, locator, preparedOverload);
+  }
+}
+
+PreparedOverload *ConstraintSystem::prepareOverload(OverloadChoice choice,
+                                                    DeclContext *useDC,
+                                                    ConstraintLocator *locator,
+                                                    bool forDiagnostics) {
+  ASSERT(!PreparingOverload);
+  PreparingOverload = true;
+
+  PreparedOverloadBuilder builder(locator);
+  Type openedType;
+  Type thrownErrorType;
+  std::tie(openedType, thrownErrorType) = prepareOverloadImpl(
+      choice, useDC, locator, &builder);
+
+  LLVM_DEBUG(
+    llvm::dbgs() << "------------\n";
+    builder.dump(llvm::dbgs(), *this);
+    llvm::dbgs() << "------------\n");
+
+  ASSERT(PreparingOverload);
+  PreparingOverload = false;
+
+  size_t count = builder.Changes.size();
+  auto size = PreparedOverload::totalSizeToAlloc<PreparedOverload::Change>(count);
+  auto mem = Allocator.Allocate(size, alignof(PreparedOverload));
+
+  return new (mem) PreparedOverload(openedType, thrownErrorType, builder.Changes,
+                                    forDiagnostics);
+}
+
+void ConstraintSystem::resolveOverload(OverloadChoice choice, DeclContext *useDC,
+                                       ConstraintLocator *locator, Type boundType,
+                                       PreparedOverload *preparedOverload) {
+  // Determine the type to which we'll bind the overload set's type.
+  DeclReferenceType declRefType;
+
+  switch (choice.getKind()) {
   case OverloadChoiceKind::Decl:
   case OverloadChoiceKind::DeclViaBridge:
   case OverloadChoiceKind::DeclViaDynamic:
   case OverloadChoiceKind::DeclViaUnwrappedOptional:
   case OverloadChoiceKind::DynamicMemberLookup:
   case OverloadChoiceKind::KeyPathDynamicMemberLookup: {
-    // If we refer to a top-level decl with special type-checking semantics,
-    // handle it now.
-    const auto semantics =
-        TypeChecker::getDeclTypeCheckingSemantics(choice.getDecl());
-    DeclReferenceType declRefType;
-    if (semantics != DeclTypeCheckingSemantics::Normal) {
-      declRefType = getTypeOfReferenceWithSpecialTypeCheckingSemantics(
-          *this, locator, semantics);
-    } else if (auto baseTy = choice.getBaseType()) {
-      // Retrieve the type of a reference to the specific declaration choice.
-      assert(!baseTy->hasTypeParameter());
+    Type openedType, thrownErrorType;
 
-      declRefType = getTypeOfMemberReference(
-          baseTy, choice.getDecl(), useDC,
-          (kind == OverloadChoiceKind::DeclViaDynamic),
-          choice.getFunctionRefInfo(), locator, nullptr);
+    if (preparedOverload) {
+      replayChanges(locator, preparedOverload);
+
+      openedType = preparedOverload->getOpenedType();
+      thrownErrorType = preparedOverload->getThrownErrorType();
     } else {
-      declRefType = getTypeOfReference(
-          choice.getDecl(), choice.getFunctionRefInfo(), locator, useDC);
+      std::tie(openedType, thrownErrorType) = prepareOverloadImpl(
+          choice, useDC, locator, nullptr);
     }
 
-    openedType = declRefType.openedType;
-    adjustedOpenedType = declRefType.adjustedOpenedType;
-    refType = declRefType.referenceType;
-    adjustedRefType = declRefType.adjustedReferenceType;
-    thrownErrorTypeOnAccess = declRefType.thrownErrorTypeOnAccess;
+    auto semantics =
+        TypeChecker::getDeclTypeCheckingSemantics(choice.getDecl());
+    if (semantics != DeclTypeCheckingSemantics::Normal) {
+      declRefType.openedType = openedType;
+      declRefType.adjustedOpenedType = openedType;
+      declRefType.referenceType = openedType;
+      declRefType.adjustedReferenceType = openedType;
+      declRefType.thrownErrorTypeOnAccess = thrownErrorType;
+    } else {
+      if (choice.getBaseType()) {
+        declRefType = getTypeOfMemberReferencePost(
+            choice, useDC, locator, openedType, thrownErrorType);
+      } else {
+        declRefType = getTypeOfReferencePost(
+            choice, useDC, locator, openedType, thrownErrorType);
+      }
+    }
+
     break;
   }
 
@@ -2445,14 +3074,16 @@ void ConstraintSystem::resolveOverload(ConstraintLocator *locator,
     if (auto lvalueTy = choice.getBaseType()->getAs<LValueType>()) {
       // When the base of a tuple lvalue, the member is always an lvalue.
       auto tuple = lvalueTy->getObjectType()->castTo<TupleType>();
-      adjustedRefType = tuple->getElementType(choice.getTupleIndex())->getRValueType();
-      adjustedRefType = LValueType::get(adjustedRefType);
+      declRefType.adjustedReferenceType =
+          LValueType::get(
+              tuple->getElementType(choice.getTupleIndex())->getRValueType());
     } else {
       // When the base is a tuple rvalue, the member is always an rvalue.
       auto tuple = choice.getBaseType()->castTo<TupleType>();
-      adjustedRefType = tuple->getElementType(choice.getTupleIndex())->getRValueType();
+      declRefType.adjustedReferenceType =
+          tuple->getElementType(choice.getTupleIndex())->getRValueType();
     }
-    refType = adjustedRefType;
+    declRefType.referenceType = declRefType.adjustedReferenceType;
     break;
 
   case OverloadChoiceKind::MaterializePack: {
@@ -2462,18 +3093,18 @@ void ConstraintSystem::resolveOverload(ConstraintLocator *locator,
     // In the future, _if_ the syntax allows for multiple expansions
     // this code would have to be adjusted to project l-value from the
     // base type just like TupleIndex does.
-    adjustedRefType =
+    declRefType.adjustedReferenceType =
         getPatternTypeOfSingleUnlabeledPackExpansionTuple(choice.getBaseType());
-    refType = adjustedRefType;
+    declRefType.referenceType = declRefType.adjustedReferenceType;
     break;
   }
 
   case OverloadChoiceKind::ExtractFunctionIsolation: {
     // The type of `.isolation` is `(any Actor)?`
     auto actor = getASTContext().getProtocol(KnownProtocolKind::Actor);
-    adjustedRefType =
+    declRefType.adjustedReferenceType =
         OptionalType::get(actor->getDeclaredExistentialType());
-    refType = adjustedRefType;
+    declRefType.referenceType = declRefType.adjustedReferenceType;
     break;
   }
 
@@ -2494,21 +3125,24 @@ void ConstraintSystem::resolveOverload(ConstraintLocator *locator,
                   keyPathIndexTy, choice.getBaseType(), elementTy, locator);
 
     FunctionType::Param indices[] = {
-      FunctionType::Param(keyPathIndexTy, getASTContext().Id_keyPath),
+      FunctionType::Param::bodyAccess(keyPathIndexTy,
+                                      getASTContext().Id_keyPath),
     };
     // FIXME: Verify ExtInfo state is correct, not working by accident.
     FunctionType::ExtInfo subscriptInfo;
-    auto subscriptTy = FunctionType::get(indices, elementTy, subscriptInfo);
+    auto subscriptTy =
+        FunctionType::get(indices, /* yields */ {}, elementTy, subscriptInfo);
 
-    FunctionType::Param baseParam(choice.getBaseType());
+    auto baseParam = FunctionType::Param::bodyAccess(choice.getBaseType());
     // FIXME: Verify ExtInfo state is correct, not working by accident.
     FunctionType::ExtInfo fullInfo;
-    auto fullTy = FunctionType::get({baseParam}, subscriptTy, fullInfo);
-    openedType = fullTy;
-    adjustedOpenedType = fullTy;
+    auto fullTy =
+        FunctionType::get({baseParam}, /* yields */ {}, subscriptTy, fullInfo);
+    declRefType.openedType = fullTy;
+    declRefType.adjustedOpenedType = fullTy;
     // FIXME: @preconcurrency
-    refType = subscriptTy;
-    adjustedRefType = subscriptTy;
+    declRefType.referenceType = subscriptTy;
+    declRefType.adjustedReferenceType = subscriptTy;
 
     // Increase the score so that actual subscripts get preference.
     // ...except if we're solving for code completion and the index expression
@@ -2521,8 +3155,9 @@ void ConstraintSystem::resolveOverload(ConstraintLocator *locator,
     break;
   }
   }
-  assert(!refType->hasTypeParameter() && "Cannot have a dependent type here");
-  assert(!adjustedRefType->hasTypeParameter() &&
+  assert(!declRefType.referenceType->hasTypeParameter() &&
+         "Cannot have a dependent type here");
+  assert(!declRefType.adjustedReferenceType->hasTypeParameter() &&
          "Cannot have a dependent type here");
 
   if (auto *decl = choice.getDeclOrNull()) {
@@ -2542,7 +3177,7 @@ void ConstraintSystem::resolveOverload(ConstraintLocator *locator,
       if (locator->isResultOfKeyPathDynamicMemberLookup() ||
           locator->isKeyPathSubscriptComponent()) {
         // Subscript type has a format of (Self[.Type) -> (Arg...) -> Result
-        auto declTy = adjustedOpenedType->castTo<FunctionType>();
+        auto declTy = declRefType.adjustedOpenedType->castTo<FunctionType>();
         auto subscriptTy = declTy->getResult()->castTo<FunctionType>();
         // If we have subscript, each of the arguments has to conform to
         // Hashable, because it would be used as a component inside key path.
@@ -2589,7 +3224,8 @@ void ConstraintSystem::resolveOverload(ConstraintLocator *locator,
           // method without any applications at all, which would get
           // miscompiled into a function with undefined behavior. Warn for
           // source compatibility.
-          bool isWarning = !getASTContext().isSwiftVersionAtLeast(5);
+          bool isWarning =
+              !getASTContext().isLanguageModeAtLeast(LanguageMode::v5);
           (void)recordFix(
               AllowInvalidPartialApplication::create(isWarning, *this, locator));
         } else if (level == 1) {
@@ -2614,7 +3250,7 @@ void ConstraintSystem::resolveOverload(ConstraintLocator *locator,
 
       // The default type of the #isolation builtin macro is `(any Actor)?`
       if (macro->getBuiltinKind() == BuiltinMacroKind::IsolationMacro) {
-        auto *fnType = openedType->getAs<FunctionType>();
+        auto *fnType = declRefType.openedType->getAs<FunctionType>();
         auto actor = getASTContext().getProtocol(KnownProtocolKind::Actor);
         addConstraint(
             ConstraintKind::Defaultable, fnType->getResult(),
@@ -2626,14 +3262,20 @@ void ConstraintSystem::resolveOverload(ConstraintLocator *locator,
 
   // If accessing this declaration could throw an error, record this as a
   // potential throw site.
-  if (thrownErrorTypeOnAccess) {
+  if (declRefType.thrownErrorTypeOnAccess) {
     recordPotentialThrowSite(
-        PotentialThrowSite::PropertyAccess, thrownErrorTypeOnAccess, locator);
+        PotentialThrowSite::PropertyAccess,
+        declRefType.thrownErrorTypeOnAccess,
+        locator);
   }
 
   // Note that we have resolved this overload.
   auto overload = SelectedOverload{
-      choice, openedType, adjustedOpenedType, refType, adjustedRefType,
+      choice,
+      declRefType.openedType,
+      declRefType.adjustedOpenedType,
+      declRefType.referenceType,
+      declRefType.adjustedReferenceType,
       boundType};
   recordResolvedOverload(locator, overload);
 
@@ -2641,15 +3283,14 @@ void ConstraintSystem::resolveOverload(ConstraintLocator *locator,
   bindOverloadType(overload, boundType, locator, useDC);
 
   if (isDebugMode()) {
-    PrintOptions PO;
-    PO.PrintTypesForDebugging = true;
+    PrintOptions PO = PrintOptions::forDebugging();
 
     auto &log = llvm::errs();
     log.indent(solverState ? solverState->getCurrentIndent() : 2);
     log << "(overload set choice binding ";
     boundType->print(log, PO);
     log << " := ";
-    adjustedRefType->print(log, PO);
+    declRefType.adjustedReferenceType->print(log, PO);
 
     auto openedAtLoc = getOpenedTypes(locator);
     if (!openedAtLoc.empty()) {
@@ -2681,8 +3322,9 @@ void ConstraintSystem::resolveOverload(ConstraintLocator *locator,
                   OverloadChoiceKind::DeclViaDynamic)) {
 
         // Strip curried 'self' parameters.
-        auto fromTy = openedType->castTo<AnyFunctionType>()->getResult();
-        auto toTy = refType;
+        auto fromTy = declRefType.openedType
+            ->castTo<AnyFunctionType>()->getResult();
+        auto toTy = declRefType.referenceType;
         if (!doesMemberRefApplyCurriedSelf(baseTy, decl)) {
           toTy = toTy->castTo<AnyFunctionType>()->getResult();
         }
@@ -2728,5 +3370,99 @@ void ConstraintSystem::verifyThatArgumentIsHashable(unsigned index,
         ConstraintKind::ConformsTo, argType,
         hashable->getDeclaredInterfaceType(),
         getConstraintLocator(locator, LocatorPathElt::TupleElement(index)));
+  }
+}
+
+void PreparedOverloadChange::dump(llvm::raw_ostream &out,
+                                  ConstraintSystem &cs,
+                                  unsigned indent) const {
+  PrintOptions PO = PrintOptions::forDebugging();
+  out.indent(indent);
+
+  struct Visitor {
+    void visitAddedTypeVariable(TypeVariableType *typeVar) {
+      out << "(AddedTypeVariable ";
+      typeVar->print(out, PO);
+      out << ")\n";
+    }
+
+    void visitAddedConstraint(Constraint *constraint) {
+      out << "(AddedConstraint ";
+      constraint->print(out, &cs.getASTContext().SourceMgr,
+                        indent + 2);
+      out << ")\n";
+    }
+
+    void visitAddedBindConstraint(Type firstType, Type secondType) {
+      out << "(AddedBindConstraint ";
+      firstType->print(out, PO);
+      out << " ";
+      secondType->print(out, PO);
+      out << ")\n";
+    }
+
+    void visitOpenedTypes(ArrayRef<OpenedType> replacements) {
+      out << "(OpenedTypes";
+      for (auto openedType: replacements) {
+        out << " ";
+        openedType.first->print(out, PO);
+        out << " -> ";
+        openedType.second->print(out, PO);
+      }
+      out << ")\n";
+    }
+
+    void visitOpenedExistentialType(ExistentialArchetypeType *existential) {
+      out << "(OpenedExistentialType ";
+      existential->print(out, PO);
+      out << ")\n";
+    }
+
+    void visitOpenedPackExpansionType(PackExpansionType *expansion,
+                                      TypeVariableType *typeVar) {
+      out << "(OpenedPackExpansionType ";
+      expansion->print(out, PO);
+      out << " ";
+      typeVar->print(out, PO);
+      out << ")\n";
+    }
+
+    void visitAppliedPropertyWrapper(Type wrapperType,
+                                     PropertyWrapperInitKind initKind) {
+      out << "(AppliedPropertyWrapper ";
+      wrapperType->print(out, PO);
+      out << " ";
+      out << unsigned(initKind);
+      out << ")\n";
+    }
+
+    void visitAddedFix(ConstraintFix *fix, FixImpact impact) {
+      out << "(AddedFix ";
+      fix->print(out);
+      out << ")\n";
+    }
+
+    void visitRecordedNodeType(ASTNode node, Type type) {
+      out << "(RecordedNodeType at ";
+      node.getStartLoc().print(out, cs.getASTContext().SourceMgr);
+      out << " ";
+      type->print(out, PO);
+      out << ")\n";
+    }
+
+    llvm::raw_ostream &out;
+    ConstraintSystem &cs;
+    unsigned indent;
+    const PrintOptions &PO;
+  };
+
+  visit(Visitor{out, cs, indent, PO});
+}
+
+void PreparedOverloadBuilder::dump(llvm::raw_ostream &out,
+                                  ConstraintSystem &cs,
+                                  unsigned indent) const {
+  for (const auto &change : Changes) {
+    change.dump(out, cs, indent);
   }
 }

@@ -11,7 +11,6 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift/IDE/SyntaxModel.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/Defer.h"
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTWalker.h"
@@ -27,11 +26,9 @@
 #include "swift/Basic/SourceManager.h"
 #include "swift/Parse/Lexer.h"
 #include "swift/Parse/Token.h"
-#include "swift/Config.h"
 #include "swift/Subsystems.h"
 #include "clang/Basic/CharInfo.h"
 #include "llvm/ADT/StringSwitch.h"
-#include "llvm/Support/MemoryBuffer.h"
 #include <vector>
 #include <regex>
 
@@ -717,7 +714,7 @@ ASTWalker::PreWalkResult<Stmt *> ModelASTWalker::walkToStmtPre(Stmt *S) {
                                  charSourceRangeFromSourceRange(SM, ElemRange));
       }
     }
-    if (auto *S = ForEachS->getParsedSequence())
+    if (auto *S = ForEachS->getSequence())
       addExprElem(SyntaxStructureElementKind::Expr, S, SN);
     pushStructureNode(SN, S);
 
@@ -1193,10 +1190,10 @@ bool ModelASTWalker::handleAttrs(const ParsedDeclAttributes &Attrs) {
 bool ModelASTWalker::handleAttrs(ArrayRef<TypeOrCustomAttr> Attrs) {
   SmallVector<DeclAttributeAndRange, 4> DeclRanges;
   for (auto Attr : Attrs) {
-    if (auto CA = Attr.dyn_cast<CustomAttr*>()) {
+    if (auto CA = dyn_cast<CustomAttr *>(Attr)) {
       DeclRanges.push_back(std::make_pair(CA, CA->getRangeWithAt()));
     } else {
-      auto TA = Attr.get<TypeAttribute*>();
+      auto TA = cast<TypeAttribute *>(Attr);
       // TODO: Use the structure in the TypeAttribute
       DeclRanges.push_back(std::make_pair(nullptr, SourceRange(TA->getStartLoc())));
     }

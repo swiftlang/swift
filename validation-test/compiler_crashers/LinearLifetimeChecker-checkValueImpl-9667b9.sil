@@ -1,0 +1,42 @@
+// RUN: not --crash %target-sil-opt -enable-sil-verify-all -simplify-cfg %s
+
+// SimplifyCFG replaces a switch_enum whose cases all trampoline to the same
+// block with a br, which leaks the switch's owned operand.
+
+sil_stage canonical
+
+import Builtin
+import Swift
+
+public enum NC: ~Copyable {
+  case b
+  case c
+  case d
+}
+
+sil [ossa] @test : $@convention(thin) (@owned NC, Bool) -> Int {
+bb0(%0 : @owned $NC, %1 : $Bool):
+  %2 = struct_extract %1 : $Bool, #Bool._value
+  cond_br %2, bb1, bb5
+
+bb1:
+  switch_enum %0 : $NC, case #NC.b!enumelt: bb2, case #NC.c!enumelt: bb3, case #NC.d!enumelt: bb4
+
+bb2:
+  br bb6
+
+bb3:
+  br bb6
+
+bb4:
+  br bb6
+
+bb5:
+  destroy_value %0 : $NC
+  br bb6
+
+bb6:
+  %3 = integer_literal $Builtin.Int64, 2
+  %4 = struct $Int (%3 : $Builtin.Int64)
+  return %4 : $Int
+}

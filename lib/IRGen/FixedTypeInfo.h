@@ -21,8 +21,13 @@
 
 #include "Address.h"
 #include "TypeInfo.h"
-#include "swift/Basic/ClusteredBitVector.h"
 #include "swift/SIL/SILType.h"
+#include "swift/Basic/ClusteredBitVector.h"
+#include "llvm/Support/ErrorHandling.h"
+
+#include <limits>
+#include <optional>
+
 
 namespace llvm {
   class ConstantInt;
@@ -38,8 +43,28 @@ private:
   /// The spare bit mask for this type. SpareBits[0] is the LSB of the first
   /// byte. This may be empty if the type has no spare bits.
   SpareBitVector SpareBits;
-  
+
+  /// Store the given size into the 32-bit size bitfield, failing closed if it
+  /// does not fit. The size field is only 32 bits wide, so a larger size would
+  /// be silently truncated, producing a miscompile in which layouts and
+  /// allocations disagree. We enforce this in all build configurations rather
+  /// than relying on a debug-only assert.
+  void setFixedSize(Size size) {
+    if (size.getValue() > std::numeric_limits<uint32_t>::max()) {
+      llvm::report_fatal_error(
+          "fixed-layout type size exceeds 32-bit representable maximum");
+    }
+    Bits.FixedTypeInfo.Size = size.getValue();
+  }
+
 protected:
+  FixedTypeInfo(IRGenModule &IGM,
+                const SerializableFixedTypeInfoRepresentation &representation);
+
+  void populateSerializableHiddenTypeInfoRepresentation(
+      IRGenModule &IGM,
+      SerializableFixedTypeInfoRepresentation &representation) const;
+
   FixedTypeInfo(llvm::Type *type, Size size,
                 const SpareBitVector &spareBits,
                 Alignment align, IsTriviallyDestroyable_t pod,
@@ -52,8 +77,7 @@ protected:
         SpareBits(spareBits) {
     assert(SpareBits.size() == size.getValueInBits());
     assert(isFixedSize());
-    Bits.FixedTypeInfo.Size = size.getValue();
-    assert(Bits.FixedTypeInfo.Size == size.getValue() && "truncation");
+    setFixedSize(size);
   }
 
   FixedTypeInfo(llvm::Type *type, Size size,
@@ -66,10 +90,10 @@ protected:
                 SpecialTypeInfoKind stik = SpecialTypeInfoKind::Fixed)
       : TypeInfo(type, align, pod, bt, copy, alwaysFixedSize, isABIAccessible, stik),
         SpareBits(std::move(spareBits)) {
-    assert(SpareBits.size() == size.getValueInBits());
+    // SpareBits implementation is limited to 32bits.
+    assert(SpareBits.size() == (size.getValueInBits() & 0xFFFFFFFF));
     assert(isFixedSize());
-    Bits.FixedTypeInfo.Size = size.getValue();
-    assert(Bits.FixedTypeInfo.Size == size.getValue() && "truncation");
+    setFixedSize(size);
   }
 
 public:
@@ -82,8 +106,11 @@ public:
   }
 
   StackAddress allocateStack(IRGenFunction &IGF, SILType T,
-                             const llvm::Twine &name) const override;
-  void deallocateStack(IRGenFunction &IGF, StackAddress addr, SILType T) const override;
+                             const llvm::Twine &name,
+                             StackAllocationIsNested_t isNested =
+                                 StackAllocationIsNested) const override;
+  void deallocateStack(IRGenFunction &IGF, StackAddress addr,
+                       SILType T) const override;
   void destroyStack(IRGenFunction &IGF, StackAddress addr, SILType T,
                     bool isOutlined) const override;
 
@@ -98,6 +125,8 @@ public:
   llvm::Value *getStride(IRGenFunction &IGF, SILType T) const override;
   llvm::Value *getIsTriviallyDestroyable(IRGenFunction &IGF, SILType T) const override;
   llvm::Value *getIsBitwiseTakable(IRGenFunction &IGF, SILType T) const override;
+  llvm::Value *getIsBitwiseBorrowable(IRGenFunction &IGF, SILType T) const override;
+  llvm::Value *getIsAddressableForDependencies(IRGenFunction &IGF, SILType T) const override;
   llvm::Value *isDynamicallyPackedInline(IRGenFunction &IGF,
                                          SILType T) const override;
 
@@ -106,8 +135,7 @@ public:
   llvm::Constant *getStaticStride(IRGenModule &IGM) const override;
 
   void completeFixed(Size size, Alignment alignment) {
-    Bits.FixedTypeInfo.Size = size.getValue();
-    assert(Bits.FixedTypeInfo.Size == size.getValue() && "truncation");
+    setFixedSize(size);
     setStorageAlignment(alignment);
   }
 
@@ -245,23 +273,29 @@ public:
   static bool classof(const TypeInfo *type) { return type->isFixedSize(); }
 };
 
+/// Get the tag of a single-payload enum with the given payload type.
+/// \p extraTagByteCount gives the number of extra tag bytes after the payload
+/// when the enum has some. If it is not given, it is computed the way the
+/// runtime computes it.
 llvm::Value *getFixedTypeEnumTagSinglePayload(
     IRGenFunction &IGF, llvm::Value *numEmptyCases, Address enumAddr,
     llvm::Value *size, Size fixedSize, unsigned fixedExtraInhabitantCount,
     llvm::function_ref<llvm::Value *(Address)> getExtraInhabitantIndex,
-    bool isOutlined);
+    bool isOutlined, std::optional<unsigned> extraTagByteCount = std::nullopt);
 
-llvm::Value *getFixedTypeEnumTagSinglePayload(IRGenFunction &IGF,
-                                              const FixedTypeInfo &fixedTI,
-                                              llvm::Value *numEmptyCases,
-                                              Address enumAddr,
-                                              SILType T, bool isOutlined);
+llvm::Value *getFixedTypeEnumTagSinglePayload(
+    IRGenFunction &IGF, const FixedTypeInfo &fixedTI,
+    llvm::Value *numEmptyCases, Address enumAddr, SILType T, bool isOutlined,
+    std::optional<unsigned> extraTagByteCount = std::nullopt);
+
+/// Store the tag of a single-payload enum with the given payload type.
+/// \p extraTagByteCount is as for getFixedTypeEnumTagSinglePayload.
 void storeFixedTypeEnumTagSinglePayload(
     IRGenFunction &IGF, llvm::Value *whichCase, llvm::Value *numEmptyCases,
     Address enumAddr, llvm::Value *size, Size fixedSize,
     unsigned fixedExtraInhabitantCount,
     llvm::function_ref<void(llvm::Value *, Address)> storeExtraInhabitant,
-    bool isOutlined);
+    bool isOutlined, std::optional<unsigned> extraTagByteCount = std::nullopt);
 
 llvm::Value *emitLoad1to4Bytes(IRGenFunction &IGF, Address from,
                                llvm::Value *size);
@@ -272,12 +306,10 @@ llvm::Value *emitGetTag(IRGenFunction &IGF, Address from, llvm::Value *size);
 void emitSetTag(IRGenFunction &IGF, Address to, llvm::Value *val,
                 llvm::Value *size);
 
-void storeFixedTypeEnumTagSinglePayload(IRGenFunction &IGF,
-                                        const FixedTypeInfo &fixedTI,
-                                        llvm::Value *index,
-                                        llvm::Value *numEmptyCases,
-                                        Address enumAddr,
-                                        SILType T, bool isOutlined);
+void storeFixedTypeEnumTagSinglePayload(
+    IRGenFunction &IGF, const FixedTypeInfo &fixedTI, llvm::Value *index,
+    llvm::Value *numEmptyCases, Address enumAddr, SILType T, bool isOutlined,
+    std::optional<unsigned> extraTagByteCount = std::nullopt);
 
 }
 }

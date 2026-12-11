@@ -15,6 +15,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift/AST/Expr.h"
+#include "swift/AST/DeclContext.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/Statistic.h"
 #include "swift/Basic/Unicode.h"
@@ -23,7 +24,6 @@
 #include "swift/AST/ASTVisitor.h"
 #include "swift/AST/Decl.h" // FIXME: Bad dependency
 #include "swift/AST/ExistentialLayout.h"
-#include "swift/AST/MacroDiscriminatorContext.h"
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/Stmt.h"
 #include "swift/AST/ASTWalker.h"
@@ -33,7 +33,6 @@
 #include "swift/AST/TypeLoc.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/PointerUnion.h"
-#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/Twine.h"
 using namespace swift;
 
@@ -109,7 +108,12 @@ namespace {
 } // end anonymous namespace
 
 void Expr::setType(Type T) {
-  assert(!T || !T->hasTypeVariable() || !T->hasPlaceholder());
+  if (T) {
+    // TypeJoinExpr is only present during solving and so can use type variables
+    ASSERT(isa<TypeJoinExpr>(this) || !T->hasTypeVariableOrHole());
+    // TypeExprs can have placeholder types, they get opened in CSGen.
+    ASSERT(isa<TypeExpr>(this) || !T->hasPlaceholder());
+  }
   Ty = T;
 }
 
@@ -299,7 +303,9 @@ DeclRefExpr *Expr::getMemberOperatorRef() {
   return operatorRef;
 }
 
-ConcreteDeclRef Expr::getReferencedDecl(bool stopAtParenExpr) const {
+ConcreteDeclRef
+Expr::getReferencedDecl(ReferencedDeclLookThrough lookThrough) const {
+  // clang-format off
   switch (getKind()) {
   // No declaration reference.
   #define NO_REFERENCE(Id) case ExprKind::Id: return ConcreteDeclRef()
@@ -308,8 +314,10 @@ ConcreteDeclRef Expr::getReferencedDecl(bool stopAtParenExpr) const {
       return cast<Id##Expr>(this)->Getter()
   #define PASS_THROUGH_REFERENCE(Id, GetSubExpr)                      \
     case ExprKind::Id:                                                \
+      if (lookThrough == ReferencedDeclLookThrough::None)             \
+        return ConcreteDeclRef();                                     \
       if (auto sub = cast<Id##Expr>(this)->GetSubExpr())              \
-        return sub->getReferencedDecl(stopAtParenExpr);               \
+        return sub->getReferencedDecl(lookThrough);                   \
       return ConcreteDeclRef();
 
   NO_REFERENCE(Error);
@@ -352,9 +360,9 @@ ConcreteDeclRef Expr::getReferencedDecl(bool stopAtParenExpr) const {
   NO_REFERENCE(Sequence);
 
   case ExprKind::Paren:
-    if (stopAtParenExpr) return ConcreteDeclRef();
-    return cast<ParenExpr>(this)
-               ->getSubExpr()->getReferencedDecl(stopAtParenExpr);
+    if (lookThrough != ReferencedDeclLookThrough::All)
+      return ConcreteDeclRef();
+    return cast<ParenExpr>(this)->getSubExpr()->getReferencedDecl(lookThrough);
 
   PASS_THROUGH_REFERENCE(UnresolvedMemberChainResult, getSubExpr);
   PASS_THROUGH_REFERENCE(DotSelf, getSubExpr);
@@ -414,7 +422,6 @@ ConcreteDeclRef Expr::getReferencedDecl(bool stopAtParenExpr) const {
 
   PASS_THROUGH_REFERENCE(Load, getSubExpr);
   NO_REFERENCE(DestructureTuple);
-  NO_REFERENCE(UnresolvedTypeConversion);
   PASS_THROUGH_REFERENCE(ABISafeConversion, getSubExpr);
   PASS_THROUGH_REFERENCE(FunctionConversion, getSubExpr);
   PASS_THROUGH_REFERENCE(CovariantFunctionConversion, getSubExpr);
@@ -472,6 +479,7 @@ ConcreteDeclRef Expr::getReferencedDecl(bool stopAtParenExpr) const {
 #undef NO_REFERENCE
 #undef PASS_THROUGH_REFERENCE
   }
+  // clang-format on
 
   return ConcreteDeclRef();
 }
@@ -783,7 +791,6 @@ bool Expr::canAppendPostfixExpression(bool appendingPostfixOperator) const {
   case ExprKind::Load:
   case ExprKind::ABISafeConversion:
   case ExprKind::DestructureTuple:
-  case ExprKind::UnresolvedTypeConversion:
   case ExprKind::FunctionConversion:
   case ExprKind::CovariantFunctionConversion:
   case ExprKind::CovariantReturnConversion:
@@ -993,7 +1000,6 @@ bool Expr::isValidParentOfTypeExpr(Expr *typeExpr) const {
   case ExprKind::Binary:
   case ExprKind::Load:
   case ExprKind::DestructureTuple:
-  case ExprKind::UnresolvedTypeConversion:
   case ExprKind::ABISafeConversion:
   case ExprKind::FunctionConversion:
   case ExprKind::CovariantFunctionConversion:
@@ -1370,15 +1376,18 @@ CaptureListEntry::CaptureListEntry(PatternBindingDecl *PBD) : PBD(PBD) {
 
 CaptureListEntry CaptureListEntry::createParsed(
     ASTContext &Ctx, ReferenceOwnership ownershipKind,
-    SourceRange ownershipRange, Identifier name, SourceLoc nameLoc,
-    SourceLoc equalLoc, Expr *initializer, DeclContext *DC) {
+    SourceRange ownershipRange, bool isSending, Identifier name,
+    SourceLoc nameLoc, SourceLoc equalLoc, Expr *initializer, DeclContext *DC) {
 
+  bool forceVar = ownershipKind == ReferenceOwnership::Weak &&
+                  !Ctx.LangOpts.hasFeature(Feature::ImmutableWeakCaptures);
+  auto introducer = forceVar ? VarDecl::Introducer::Var : VarDecl::Introducer::Let;
   auto *VD =
-      new (Ctx) VarDecl(/*isStatic==*/false, VarDecl::Introducer::Let, nameLoc, name, DC);
+      new (Ctx) VarDecl(/*isStatic==*/false, introducer, nameLoc, name, DC);
 
   if (ownershipKind != ReferenceOwnership::Strong)
-    VD->getAttrs().add(
-        new (Ctx) ReferenceOwnershipAttr(ownershipRange, ownershipKind));
+    VD->addAttribute(new (Ctx)
+                         ReferenceOwnershipAttr(ownershipRange, ownershipKind));
 
   auto *pattern = NamedPattern::createImplicit(Ctx, VD);
 
@@ -1389,6 +1398,9 @@ CaptureListEntry CaptureListEntry::createParsed(
 
   if (CLE.isSimpleSelfCapture())
     VD->setIsSelfParamCapture();
+
+  if (isSending)
+    VD->setIsSendingCapture();
 
   return CLE;
 }
@@ -1625,7 +1637,14 @@ static ValueDecl *getCalledValue(Expr *E, bool skipFunctionConversions) {
                             skipFunctionConversions);
   }
 
+  if (auto *DSBI = dyn_cast<DotSyntaxBaseIgnoredExpr>(E))
+    return getCalledValue(DSBI->getRHS(), skipFunctionConversions);
+
   Expr *E2 = E->getValueProvidingExpr();
+
+  if (auto *L = dyn_cast<LoadExpr>(E2))
+    E2 = L->getSubExpr()->getValueProvidingExpr();
+
   if (E != E2)
     return getCalledValue(E2, skipFunctionConversions);
 
@@ -1970,9 +1989,7 @@ unsigned AbstractClosureExpr::getDiscriminator() const {
   if (raw != InvalidDiscriminator)
     return raw;
 
-  ASTContext &ctx = getASTContext();
-  evaluateOrDefault(
-      ctx.evaluator, LocalDiscriminatorsRequest{getParent()}, 0);
+  getParent()->assignLocalDiscriminators();
 
 #if NDEBUG
   static constexpr bool useFallbackDiscriminator = true;
@@ -1986,6 +2003,7 @@ unsigned AbstractClosureExpr::getDiscriminator() const {
   //   3. We are within top-level code where there's nothing to anchor to
   //
   // then assign the next discriminator now.
+  ASTContext &ctx = getASTContext();
   if (getRawDiscriminator() == InvalidDiscriminator &&
       (ctx.Diags.hadAnyError() ||
        getParentSourceFile()->getFulfilledMacroRole() != std::nullopt ||
@@ -2037,7 +2055,7 @@ BraceStmt *ClosureExpr::getExpandedBody() {
     auto macroSourceFile = module->getSourceFileContainingLocation(bufferStart);
 
     if (macroSourceFile->getTopLevelItems().size() == 1) {
-      auto stmt = macroSourceFile->getTopLevelItems()[0].dyn_cast<Stmt *>();
+      auto stmt = dyn_cast<Stmt *>(macroSourceFile->getTopLevelItems()[0]);
       macroExpandedBody = dyn_cast<BraceStmt>(stmt);
     }
   }
@@ -2073,52 +2091,42 @@ std::optional<Type> AbstractClosureExpr::getEffectiveThrownType() const {
   return std::nullopt;
 }
 
-bool AbstractClosureExpr::isBodyThrowing() const {
-  if (!getType() || getType()->hasError()) {
+static FunctionType::ExtInfo
+getOrComputeExtInfo(const AbstractClosureExpr *closure) {
+  auto closureType = closure->getType();
+  if (!closureType || closureType->hasError()) {
     // Scan the closure body to infer effects.
-    if (auto closure = dyn_cast<ClosureExpr>(this)) {
+    if (auto explicitClosure = dyn_cast<ClosureExpr>(closure)) {
       return evaluateOrDefault(
-          getASTContext().evaluator,
-          ClosureEffectsRequest{const_cast<ClosureExpr *>(closure)},
-          FunctionType::ExtInfo()).isThrowing();
+          closure->getASTContext().evaluator,
+          ClosureEffectsRequest{const_cast<ClosureExpr *>(explicitClosure)},
+          FunctionType::ExtInfo());
     }
 
-    return false;
+    return {};
   }
-  
-  return getType()->castTo<FunctionType>()->getExtInfo().isThrowing();
+
+  return closureType->castTo<FunctionType>()->getExtInfo();
+}
+
+bool AbstractClosureExpr::isBodyThrowing() const {
+  return getOrComputeExtInfo(this).isThrowing();
 }
 
 bool AbstractClosureExpr::isSendable() const {
-  if (!getType() || getType()->hasError()) {
-    // Scan the closure body to infer effects.
-    if (auto closure = dyn_cast<ClosureExpr>(this)) {
-      return evaluateOrDefault(
-          getASTContext().evaluator,
-          ClosureEffectsRequest{const_cast<ClosureExpr *>(closure)},
-          FunctionType::ExtInfo()).isSendable();
-    }
-
-    return false;
-  }
-
-  return getType()->castTo<FunctionType>()->getExtInfo().isSendable();
+  return getOrComputeExtInfo(this).isSendable();
 }
 
 bool AbstractClosureExpr::isBodyAsync() const {
-  if (!getType() || getType()->hasError()) {
-    // Scan the closure body to infer effects.
-    if (auto closure = dyn_cast<ClosureExpr>(this)) {
-      return evaluateOrDefault(
-          getASTContext().evaluator,
-          ClosureEffectsRequest{const_cast<ClosureExpr *>(closure)},
-          FunctionType::ExtInfo()).isAsync();
-    }
+  return getOrComputeExtInfo(this).isAsync();
+}
 
-    return false;
-  }
+bool AbstractClosureExpr::hasCalledAtMostOnceSemantics() const {
+  return getOrComputeExtInfo(this).hasCalledAtMostOnceSemantics();
+}
 
-  return getType()->castTo<FunctionType>()->getExtInfo().isAsync();
+bool AbstractClosureExpr::isCallConsuming() const {
+  return getOrComputeExtInfo(this).isCallConsuming();
 }
 
 bool AbstractClosureExpr::hasSingleExpressionBody() const {
@@ -2126,6 +2134,11 @@ bool AbstractClosureExpr::hasSingleExpressionBody() const {
     return closure->hasSingleExpressionBody();
 
   return true;
+}
+
+std::optional<StringRef> AbstractClosureExpr::getSection() const {
+  return evaluateOrDefault(getASTContext().evaluator,
+                           SectionForDeclRequest{this}, std::nullopt);
 }
 
 Expr *AbstractClosureExpr::getSingleExpressionBody() const {
@@ -2199,20 +2212,9 @@ Type ClosureExpr::getExplicitThrownType() const {
 }
 
 void ClosureExpr::setExplicitResultType(Type ty) {
-  assert(ty && !ty->hasTypeVariable() && !ty->hasPlaceholder());
+  assert(ty && !ty->hasTypeVariableOrHole() && !ty->hasPlaceholder());
   ExplicitResultTypeAndBodyState.getPointer()
       ->setType(MetatypeType::get(ty));
-}
-
-MacroDecl *
-ClosureExpr::getResolvedMacro(CustomAttr *customAttr) {
-  auto &ctx = getASTContext();
-  auto declRef = evaluateOrDefault(
-      ctx.evaluator,
-      ResolveMacroRequest{customAttr, this},
-      ConcreteDeclRef());
-
-  return dyn_cast_or_null<MacroDecl>(declRef.getDecl());
 }
 
 FORWARD_SOURCE_LOCS_TO(AutoClosureExpr, Body)
@@ -2224,7 +2226,7 @@ void AutoClosureExpr::setBody(Expr *E) {
 }
 
 Expr *AutoClosureExpr::getSingleExpressionBody() const {
-  return cast<ReturnStmt>(Body->getLastElement().get<Stmt *>())->getResult();
+  return cast<ReturnStmt>(cast<Stmt *>(Body->getLastElement()))->getResult();
 }
 
 Expr *AutoClosureExpr::getUnwrappedCurryThunkExpr() const {
@@ -2558,7 +2560,7 @@ std::optional<unsigned> KeyPathExpr::findComponentWithSubscriptArg(Expr *arg) {
   return std::nullopt;
 }
 
-BoundGenericType *KeyPathExpr::getKeyPathType() const {
+NominalType *KeyPathExpr::getKeyPathType() const {
   auto type = getType();
   if (!type)
     return nullptr;
@@ -2572,7 +2574,7 @@ BoundGenericType *KeyPathExpr::getKeyPathType() const {
            type->isReferenceWritableKeyPath());
   }
 
-  return type->castTo<BoundGenericType>();
+  return type->castTo<NominalType>();
 }
 
 Type KeyPathExpr::getRootType() const {
@@ -2589,9 +2591,10 @@ Type KeyPathExpr::getValueType() const {
 
 KeyPathExpr::Component KeyPathExpr::Component::forSubscript(
     ASTContext &ctx, ConcreteDeclRef subscript, ArgumentList *argList,
-    Type elementType, ArrayRef<ProtocolConformanceRef> indexHashables) {
+    Type elementType, ArrayRef<ProtocolConformanceRef> indexHashables,
+    SourceLoc loc) {
   return Component(subscript, argList, indexHashables, Kind::Subscript,
-                   elementType, argList->getLParenLoc());
+                   elementType, loc);
 }
 
 KeyPathExpr::Component
@@ -2638,15 +2641,15 @@ SingleValueStmtExpr *SingleValueStmtExpr::createWithWrappedBranches(
       continue;
 
     auto &result = BS->getElements().back();
-    assert(result.is<Expr *>() || result.is<Stmt *>());
+    assert(isa<Expr *>(result) || isa<Stmt *>(result));
 
     // Wrap a statement in a SingleValueStmtExpr.
-    if (auto *S = result.dyn_cast<Stmt *>()) {
+    if (auto *S = dyn_cast<Stmt *>(result)) {
       result = SingleValueStmtExpr::createWithWrappedBranches(ctx, S, DC,
                                                               mustBeExpr);
     }
     // Wrap an expression in an implicit 'then <expr>'.
-    if (auto *E = result.dyn_cast<Expr *>())
+    if (auto *E = dyn_cast<Expr *>(result))
       result = ThenStmt::createImplicit(ctx, E);
   }
   return SVE;
@@ -2711,10 +2714,10 @@ bool SingleValueStmtExpr::isLastElementImplicitResult(
   auto elt = BS->getLastElement();
 
   // Expressions are always valid.
-  if (elt.is<Expr *>())
+  if (isa<Expr *>(elt))
     return true;
 
-  if (auto *S = elt.dyn_cast<Stmt *>()) {
+  if (auto *S = dyn_cast<Stmt *>(elt)) {
     if (mustBeSingleValueStmt) {
       // If this must be a SingleValueStmtExpr, we can eagerly take any
       // exhaustive if, switch, and do statement.
@@ -2746,7 +2749,7 @@ ThenStmt *SingleValueStmtExpr::getThenStmtFrom(BraceStmt *BS) {
    return nullptr;
 
   // Must be the last statement in the brace.
-  return dyn_cast_or_null<ThenStmt>(BS->getLastElement().dyn_cast<Stmt *>());
+  return dyn_cast_or_null<ThenStmt>(dyn_cast<Stmt *>(BS->getLastElement()));
 }
 
 SourceRange SingleValueStmtExpr::getSourceRange() const {
@@ -2763,6 +2766,8 @@ SingleValueStmtExpr::Kind SingleValueStmtExpr::getStmtKind() const {
     return Kind::Do;
   case StmtKind::DoCatch:
     return Kind::DoCatch;
+  case StmtKind::ForEach:
+    return Kind::For;
   default:
     llvm_unreachable("Unhandled kind!");
   }
@@ -2781,6 +2786,9 @@ SingleValueStmtExpr::getBranches(SmallVectorImpl<Stmt *> &scratch) const {
     return scratch;
   case Kind::DoCatch:
     return cast<DoCatchStmt>(getStmt())->getBranches(scratch);
+  case Kind::For:
+    scratch.push_back(cast<ForEachStmt>(getStmt())->getBody());
+    return scratch;
   }
   llvm_unreachable("Unhandled case in switch!");
 }
@@ -2813,7 +2821,7 @@ void InterpolatedStringLiteralExpr::forEachSegment(ASTContext &Ctx,
     llvm::function_ref<void(bool, CallExpr *)> callback) {
   auto appendingExpr = getAppendingExpr();
   for (auto stmt : appendingExpr->getBody()->getElements()) {
-    if (auto expr = stmt.dyn_cast<Expr*>()) {
+    if (auto expr = dyn_cast<Expr *>(stmt)) {
       if (auto call = dyn_cast<CallExpr>(expr)) {
         DeclName name;
         if (auto fn = call->getCalledValue()) {
@@ -2842,7 +2850,7 @@ TapExpr::TapExpr(Expr * SubExpr, BraceStmt *Body)
 }
 
 VarDecl * TapExpr::getVar() const {
-  return dyn_cast<VarDecl>(Body->getFirstElement().dyn_cast<Decl *>());
+  return dyn_cast<VarDecl>(dyn_cast<Decl *>(Body->getFirstElement()));
 }
 
 SourceRange TapExpr::getSourceRange() const {
@@ -2903,11 +2911,11 @@ TypeJoinExpr::TypeJoinExpr(llvm::PointerUnion<DeclRefExpr *, TypeBase *> result,
     : Expr(ExprKind::TypeJoin, /*implicit=*/true, Type()), Var(nullptr),
       SVE(SVE) {
 
-  if (auto *varRef = result.dyn_cast<DeclRefExpr *>()) {
+  if (auto *varRef = dyn_cast<DeclRefExpr *>(result)) {
     assert(varRef);
     Var = varRef;
   } else {
-    auto joinType = Type(result.get<TypeBase *>());
+    auto joinType = Type(cast<TypeBase *>(result));
     assert(joinType && "expected non-null type");
     setType(joinType);
   }
@@ -2915,7 +2923,7 @@ TypeJoinExpr::TypeJoinExpr(llvm::PointerUnion<DeclRefExpr *, TypeBase *> result,
   Bits.TypeJoinExpr.NumElements = elements.size();
   // Copy elements.
   std::uninitialized_copy(elements.begin(), elements.end(),
-                          getTrailingObjects<Expr *>());
+                          getTrailingObjects());
 }
 
 TypeJoinExpr *TypeJoinExpr::createImpl(
@@ -2997,11 +3005,25 @@ void swift::simple_display(llvm::raw_ostream &out,
   out << "expression";
 }
 
+void swift::simple_display(llvm::raw_ostream &out,
+                           const AbstractClosureExpr *CE) {
+  if (!CE) {
+    out << "(null)";
+    return;
+  }
+
+  out << "closure";
+}
+
 SourceLoc swift::extractNearestSourceLoc(const ClosureExpr *expr) {
   return expr->getLoc();
 }
 
 SourceLoc swift::extractNearestSourceLoc(const Expr *expr) {
+  return expr->getLoc();
+}
+
+SourceLoc swift::extractNearestSourceLoc(const AbstractClosureExpr *expr) {
   return expr->getLoc();
 }
 
@@ -3075,6 +3097,10 @@ Type Expr::findOriginalType() const {
   return expr->getType()->getRValueType();
 }
 
+bool Expr::isFromSyntheticMacroExpansion(const DeclContext *DC) const {
+  return ::isFromSyntheticMacroExpansion(DC->getParentModule(), getStartLoc());
+}
+
 ThrownErrorDestination
 ThrownErrorDestination::forConversion(OpaqueValueExpr *thrownError,
                                       Expr *conversion) {
@@ -3090,10 +3116,10 @@ Type ThrownErrorDestination::getThrownErrorType() const {
   if (!*this)
     return Type();
 
-  if (auto type = storage.dyn_cast<TypeBase *>())
+  if (auto type = dyn_cast<TypeBase *>(storage))
     return Type(type);
 
-  auto conversion = storage.get<Conversion *>();
+  auto conversion = cast<Conversion *>(storage);
   return conversion->thrownError->getType();
 }
 
@@ -3101,10 +3127,10 @@ Type ThrownErrorDestination::getContextErrorType() const {
   if (!*this)
     return Type();
 
-  if (auto type = storage.dyn_cast<TypeBase *>())
+  if (auto type = dyn_cast<TypeBase *>(storage))
     return Type(type);
 
-  auto conversion = storage.get<Conversion *>();
+  auto conversion = cast<Conversion *>(storage);
   return conversion->conversion->getType();
 }
 

@@ -24,7 +24,6 @@
 #include "swift/AST/Types.h"
 #include "llvm/ADT/PointerEmbeddedInt.h"
 #include "llvm/Bitcode/BitcodeConvenience.h"
-#include "llvm/Bitstream/BitCodes.h"
 
 namespace swift {
 class ModuleFile;
@@ -58,7 +57,7 @@ const uint16_t SWIFTMODULE_VERSION_MAJOR = 0;
 /// describe what change you made. The content of this comment isn't important;
 /// it just ensures a conflict if two people change the module format.
 /// Don't worry about adhering to the 80-column limit for this line.
-const uint16_t SWIFTMODULE_VERSION_MINOR = 955; // Lifetime dependencies on enum element
+const uint16_t SWIFTMODULE_VERSION_MINOR = 1054; // conditional requirements for BuiltinProtocolConformances
 
 /// A standard hash seed used for all string hashes in a serialized module.
 ///
@@ -194,7 +193,8 @@ using FileHashField = BCVBR<16>;
 // the module version.
 enum class OpaqueReadOwnership : uint8_t {
   Owned,
-  Borrowed,
+  YieldingBorrow,
+  Borrow,
   OwnedOrBorrowed,
 };
 using OpaqueReadOwnershipField = BCFixed<2>;
@@ -207,8 +207,12 @@ enum class ReadImplKind : uint8_t {
   Inherited,
   Address,
   Read,
-  Read2,
+  YieldingBorrow,
+  Borrow,
+  LastReadImplKind = Borrow,
 };
+static_assert(countBitsUsed(static_cast<unsigned>(
+                  ReadImplKind::LastReadImplKind)) <= 3);
 using ReadImplKindField = BCFixed<3>;
 
 // These IDs must \em not be renumbered or reordered without incrementing
@@ -221,9 +225,13 @@ enum class WriteImplKind : uint8_t {
   Set,
   MutableAddress,
   Modify,
-  Modify2,
+  YieldingMutate,
+  Mutate,
+  LastWriteImplKind = Mutate,
 };
-using WriteImplKindField = BCFixed<3>;
+static_assert(countBitsUsed(static_cast<unsigned>(
+                  WriteImplKind::LastWriteImplKind)) <= 4);
+using WriteImplKindField = BCFixed<4>;
 
 // These IDs must \em not be renumbered or reordered without incrementing
 // the module version.
@@ -233,11 +241,15 @@ enum class ReadWriteImplKind : uint8_t {
   MutableAddress,
   MaterializeToTemporary,
   Modify,
-  Modify2,
+  YieldingMutate,
   StoredWithDidSet,
   InheritedWithDidSet,
+  Mutate,
+  LastReadWriteImplKind = Mutate,
 };
-using ReadWriteImplKindField = BCFixed<3>;
+static_assert(countBitsUsed(static_cast<unsigned>(
+                  ReadWriteImplKind::LastReadWriteImplKind)) <= 4);
+using ReadWriteImplKindField = BCFixed<4>;
 
 // These IDs must \em not be renumbered or reordered without incrementing
 // the module version.
@@ -268,6 +280,15 @@ enum class DifferentiabilityKind : uint8_t {
   Linear,
 };
 using DifferentiabilityKindField = BCFixed<3>;
+
+// These IDs must \em not be renumbered or reordered without incrementing
+// the module version.
+enum class FunctionTypeExecutionSemantics : uint8_t {
+  None = 0,
+  AtMostOnce,
+  Once,
+};
+using FunctionTypeExecutionSemanticsField = BCFixed<2>;
 
 // These IDs must \em not be renumbered or reordered without incrementing the
 // module version.
@@ -305,6 +326,7 @@ enum class SILFunctionTypeRepresentation : uint8_t {
   KeyPathAccessorSetter,
   KeyPathAccessorEquals,
   KeyPathAccessorHash,
+  COMMethod,
 };
 using SILFunctionTypeRepresentationField = BCFixed<5>;
 
@@ -339,11 +361,13 @@ enum AccessorKind : uint8_t {
   Address,
   MutableAddress,
   Read,
-  Read2,
+  YieldingBorrow,
   Modify,
-  Modify2,
+  YieldingMutate,
   Init,
   DistributedGet,
+  Borrow,
+  Mutate,
 };
 using AccessorKindField = BCFixed<4>;
 
@@ -428,8 +452,11 @@ enum class ResultConvention : uint8_t {
   UnownedInnerPointer,
   Autoreleased,
   Pack,
+  GuaranteedAddress,
+  Guaranteed,
+  Inout
 };
-using ResultConventionField = BCFixed<3>;
+using ResultConventionField = BCFixed<4>;
 
 /// These IDs must \em not be renumbered or reordered without incrementing the
 /// module version.
@@ -457,6 +484,13 @@ enum class SelfAccessKind : uint8_t {
   Borrowing,
 };
 using SelfAccessKindField = BCFixed<3>;
+
+enum class YieldListKind : uint8_t {
+  None = 0,
+  YieldsClause,
+  YieldResult,
+};
+using YieldListKindField = BCFixed<2>;
   
 /// Translates an operator decl fixity to a Serialization fixity, whose values
 /// are guaranteed to be stable.
@@ -560,14 +594,15 @@ using DefaultArgumentField = BCFixed<4>;
 enum class ActorIsolation : uint8_t {
   Unspecified = 0,
   ActorInstance,
-  Nonisolated,
+  NonisolatedConcurrent,
   NonisolatedUnsafe,
   GlobalActor,
   GlobalActorUnsafe,
   Erased,
-  CallerIsolationInheriting,
+  NonisolatedNonsending,
+  Nonisolated,
 };
-using ActorIsolationField = BCFixed<3>;
+using ActorIsolationField = BCFixed<4>;
 
 // These IDs must \em not be renumbered or reordered without incrementing
 // the module version.
@@ -707,10 +742,19 @@ enum class FunctionTypeIsolation : uint8_t {
   NonIsolated,
   Parameter,
   Erased,
+  NonIsolatedNonsending,
+  // NOTE: All of the new kinds should be added above.
   GlobalActorOffset, // Add this to the global actor type ID
-  NonIsolatedCaller,
 };
 using FunctionTypeIsolationField = TypeIDField;
+
+enum class SILFunctionTypeIsolation : uint8_t {
+  Unknown,
+  NonisolatedNonsending,
+  Erased,
+};
+// An extra bit here to future-proof.
+using SILFunctionTypeIsolationField = BCFixed<3>;
 
 // These IDs must \em not be renumbered or reordered without incrementing
 // the module version.
@@ -763,11 +807,12 @@ using GenericParamKindField = BCFixed<2>;
 // the module version.
 enum class AvailabilityDomainKind : uint8_t {
   Universal = 0,
-  SwiftLanguage,
+  SwiftLanguageMode,
   PackageDescription,
   Embedded,
   Platform,
   Custom,
+  StandaloneSwiftRuntime,
 };
 using AvailabilityDomainKindField = BCFixed<3>;
 
@@ -897,7 +942,6 @@ namespace control_block {
     TARGET,
     SDK_NAME,
     REVISION,
-    IS_OSSA,
     ALLOWABLE_CLIENT_NAME,
     CHANNEL,
     SDK_VERSION,
@@ -913,6 +957,7 @@ namespace control_block {
     BCVBR<17>, // User module format minor version
     BCVBR<17>, // User module format sub-minor version
     BCVBR<17>, // User module format build version
+    BCVBR<17>, // User module format sub-build version
     BCBlob // misc. version information
   >;
 
@@ -934,11 +979,6 @@ namespace control_block {
   using RevisionLayout = BCRecordLayout<
     REVISION,
     BCBlob
-  >;
-
-  using IsOSSALayout = BCRecordLayout<
-    IS_OSSA,
-    BCFixed<1>
   >;
 
   using AllowableClientLayout = BCRecordLayout<
@@ -986,7 +1026,17 @@ namespace options_block {
     CXX_STDLIB_KIND,
     PUBLIC_MODULE_NAME,
     SWIFT_INTERFACE_COMPILER_VERSION,
-    STRICT_MEMORY_SAFETY
+    STRICT_MEMORY_SAFETY,
+    CODE_GENERATION_MODEL,
+    OSLOG_STRING_SECTION_NAME,
+    AGGRESSIVE_CMO,
+    LIBRARY_LEVEL,
+    // Internal sentinel. MUST remain the last enumerator in this block.
+    // Equal to one past the last real record kind. Used by
+    // Serialization.cpp to statically assert that OPTIONS_BLOCK's
+    // abbreviation-code width is wide enough for every possible
+    // BCRecordLayout declared in the block.
+    LAST_RECORD_KIND_MARKER,
   };
 
   using SDKPathLayout = BCRecordLayout<
@@ -1087,8 +1137,22 @@ namespace options_block {
     STRICT_MEMORY_SAFETY
   >;
 
+  using CodeGenerationModelLayout = BCRecordLayout<
+    CODE_GENERATION_MODEL,
+    BCFixed<2>
+  >;
+
+  using AggressiveCMOEnabledLayout = BCRecordLayout<
+    AGGRESSIVE_CMO
+  >;
+
   using PublicModuleNameLayout = BCRecordLayout<
     PUBLIC_MODULE_NAME,
+    BCBlob
+  >;
+
+  using OSLogStringSectionNameLayout = BCRecordLayout<
+    OSLOG_STRING_SECTION_NAME,
     BCBlob
   >;
 
@@ -1096,96 +1160,111 @@ namespace options_block {
     SWIFT_INTERFACE_COMPILER_VERSION,
     BCBlob // version tuple
   >;
+
+  using LibraryLevelLayout = BCRecordLayout<
+    LIBRARY_LEVEL,
+    BCFixed<2>
+  >;
 }
 
 /// The record types within the input block.
 ///
 /// \sa INPUT_BLOCK_ID
 namespace input_block {
-  enum {
-    IMPORTED_MODULE = 1,
-    LINK_LIBRARY,
-    IMPORTED_HEADER,
-    IMPORTED_HEADER_CONTENTS,
-    MODULE_FLAGS, // [unused]
-    SEARCH_PATH,
-    FILE_DEPENDENCY,
-    DEPENDENCY_DIRECTORY,
-    MODULE_INTERFACE_PATH,
-    IMPORTED_MODULE_SPIS,
-    EXTERNAL_MACRO,
-  };
+enum {
+  IMPORTED_MODULE = 1,
+  LINK_LIBRARY,
+  IMPORTED_HEADER,
+  IMPORTED_HEADER_CONTENTS,
+  MODULE_FLAGS, // [unused]
+  SEARCH_PATH,
+  FILE_DEPENDENCY,
+  DEPENDENCY_DIRECTORY,
+  MODULE_INTERFACE_PATH,
+  IMPORTED_MODULE_SPIS,
+  EXPLICIT_MODULE_MAP_ENTRY,
+  EXTERNAL_MACRO,
+};
 
-  using ImportedModuleLayout = BCRecordLayout<
-    IMPORTED_MODULE,
-    ImportControlField, // import kind
-    BCFixed<1>,         // scoped?
-    BCFixed<1>,         // has spis?
-    BCBlob // module name, with submodule path pieces separated by \0s.
-           // If the 'scoped' flag is set, the final path piece is an access
-           // path within the module.
-  >;
+using ImportedModuleLayout =
+    BCRecordLayout<IMPORTED_MODULE,
+                   ImportControlField, // import kind
+                   BCFixed<1>,         // scoped?
+                   BCFixed<1>,         // has spis?
+                   BCBlob //  module name, with submodule path pieces separated
+                          //  by \0s.  If the
+                          // 'scoped' flag is set, the final path piece is an
+                          // access path within the module.
+                   >;
 
-  using ImportedModuleLayoutSPI = BCRecordLayout<
-    IMPORTED_MODULE_SPIS,
-    BCBlob // SPI names, separated by \0s
-  >;
+using ImportedModuleSPILayout =
+    BCRecordLayout<IMPORTED_MODULE_SPIS,
+                   BCBlob // SPI names, separated by \0s
+                   >;
 
-  using ExternalMacroLayout = BCRecordLayout<
-    EXTERNAL_MACRO,
-    ImportControlField, // import kind
-    BCBlob // ModuleName, Library Path, Executable Path, separated by \0s
-  >;
+using ExplicitModuleMapEntryLayout =
+    BCRecordLayout<EXPLICIT_MODULE_MAP_ENTRY,
+                   BCFixed<1>, // framework
+                   BCFixed<1>, // system
+                   BCFixed<1>, // bridgedheader dependency
+                   BCVBR<16>,  // module directory
+                   BCVBR<16>,  // module doc directory
+                   BCVBR<16>,  // module source info directory
+                   BCVBR<16>,  // clang module map directory
+                   BCBlob // \0 separated: moduleName, modulePath, moduleAlias
+                          // moduleDocPath, moduleSourceInfoPath,
+                          // moduleCacheKey, clangModuleMapPath,
+                          // headerDependencyPaths
+                   >;
 
-  using LinkLibraryLayout = BCRecordLayout<
-    LINK_LIBRARY,
-    LibraryKindField, // kind
-    BCFixed<1>, // static
-    BCFixed<1>, // forced?
-    BCBlob // library name
-  >;
+using ExternalMacroLayout =
+    BCRecordLayout<EXTERNAL_MACRO,
+                   ImportControlField, // import kind
+                   BCBlob // ModuleName, Library Path, Executable Path,
+                          // separated by \0s
+                   >;
 
-  using ImportedHeaderLayout = BCRecordLayout<
-    IMPORTED_HEADER,
-    BCFixed<1>, // exported?
-    FileSizeField, // file size (for validation)
-    FileHashField, // file hash (for validation)
-    BCBlob // file path
-  >;
+using LinkLibraryLayout = BCRecordLayout<LINK_LIBRARY,
+                                         LibraryKindField, // kind
+                                         BCFixed<1>,       // static
+                                         BCFixed<1>,       // forced?
+                                         BCBlob            // library name
+                                         >;
 
-  using ImportedHeaderContentsLayout = BCRecordLayout<
-    IMPORTED_HEADER_CONTENTS,
-    BCBlob
-  >;
+using ImportedHeaderLayout =
+    BCRecordLayout<IMPORTED_HEADER,
+                   BCFixed<1>,    // exported?
+                   FileSizeField, // file size (for validation)
+                   FileHashField, // file hash (for validation)
+                   BCBlob         // file path
+                   >;
 
-  using SearchPathLayout = BCRecordLayout<
-    SEARCH_PATH,
-    BCFixed<1>, // framework?
-    BCFixed<1>, // system?
-    BCBlob      // path
-  >;
+using ImportedHeaderContentsLayout =
+    BCRecordLayout<IMPORTED_HEADER_CONTENTS, BCBlob>;
 
-  using FileDependencyLayout = BCRecordLayout<
-    FILE_DEPENDENCY,
-    FileSizeField,                 // file size (for validation)
-    FileModTimeOrContentHashField, // mtime or content hash (for validation)
-    BCFixed<1>,                    // are we reading mtime (0) or hash (1)?
-    BCFixed<1>,                    // SDK-relative?
-    BCVBR<8>,                      // subpath-relative index (0=none)
-    BCBlob                         // path
-  >;
+using SearchPathLayout = BCRecordLayout<SEARCH_PATH,
+                                        BCFixed<1>, // framework?
+                                        BCFixed<1>, // system?
+                                        BCBlob      // path
+                                        >;
 
-  using DependencyDirectoryLayout = BCRecordLayout<
-    DEPENDENCY_DIRECTORY,
-    BCBlob
-  >;
+using FileDependencyLayout =
+    BCRecordLayout<FILE_DEPENDENCY,
+                   FileSizeField,                 // file size (for validation)
+                   FileModTimeOrContentHashField, // mtime or content hash (for
+                                                  // validation)
+                   BCFixed<1>, // are we reading mtime (0) or hash (1)?
+                   BCFixed<1>, // SDK-relative?
+                   BCVBR<8>,   // subpath-relative index (0=none)
+                   BCBlob      // path
+                   >;
 
-  using ModuleInterfaceLayout = BCRecordLayout<
-    MODULE_INTERFACE_PATH,
-    BCFixed<1>, // SDK-relative?
-    BCBlob      // file path
-  >;
+using DependencyDirectoryLayout = BCRecordLayout<DEPENDENCY_DIRECTORY, BCBlob>;
 
+using ModuleInterfaceLayout = BCRecordLayout<MODULE_INTERFACE_PATH,
+                                             BCFixed<1>, // SDK-relative?
+                                             BCBlob      // file path
+                                             >;
 }
 
 /// The record types within the "decls-and-types" block.
@@ -1285,6 +1364,11 @@ namespace decls_block {
     TypeIDField  // element type
   );
 
+  TYPE_LAYOUT(BuiltinBorrowTypeLayout,
+    BUILTIN_BORROW_TYPE,
+    TypeIDField // referent type
+  );
+
   TYPE_LAYOUT(TypeAliasTypeLayout,
     NAME_ALIAS_TYPE,
     DeclIDField,           // typealias decl
@@ -1338,7 +1422,9 @@ namespace decls_block {
     TypeIDField,                     // thrown error
     DifferentiabilityKindField,      // differentiability kind
     FunctionTypeIsolationField,      // isolation
-    BCFixed<1>                       // has sending result
+    BCFixed<1>,                      // has sending result
+    FunctionTypeExecutionSemanticsField, // execution semantics
+    BCFixed<1>                       // coroutine?
     // trailed by parameters
     // Optionally lifetime dependence info
   );
@@ -1358,6 +1444,12 @@ namespace decls_block {
                      BCFixed<1>,              // constValue
                      BCFixed<1>,              // sending
                      BCFixed<1>               // addressable
+                     >;
+
+  using FunctionYieldLayout =
+      BCRecordLayout<FUNCTION_YIELD,
+                     TypeIDField,             // type
+                     ParamDeclSpecifierField // inout, shared or owned?
                      >;
 
   TYPE_LAYOUT(MetatypeTypeLayout,
@@ -1413,6 +1505,7 @@ namespace decls_block {
     BCFixed<1>,          // has AnyObject constraint
     BCFixed<1>,          // has ~Copyable constraint
     BCFixed<1>,          // has ~Escapable constraint
+    BCFixed<1>,          // has ~Deinitable constraint
     BCArray<TypeIDField> // protocols
   );
 
@@ -1439,7 +1532,9 @@ namespace decls_block {
     TypeIDField,                     // thrown error
     DifferentiabilityKindField,      // differentiability kind
     FunctionTypeIsolationField,      // isolation
-    BCFixed<1>,                      // has sending result
+    BCFixed<1>,                      // has sending result,
+    FunctionTypeExecutionSemanticsField, // execution semantics
+    BCFixed<1>,                      // coroutine?
     GenericSignatureIDField          // generic signature
 
     // trailed by parameters
@@ -1456,7 +1551,8 @@ namespace decls_block {
     BCFixed<1>,                         // pseudogeneric?
     BCFixed<1>,                         // noescape?
     BCFixed<1>,                         // unimplementable?
-    BCFixed<1>,                         // erased isolation?
+    FunctionTypeExecutionSemanticsField, // execution semantics
+    SILFunctionTypeIsolationField,      // isolation
     DifferentiabilityKindField,         // differentiability kind
     BCFixed<1>,                         // error result?
     BCVBR<6>,                           // number of parameters
@@ -1705,7 +1801,6 @@ namespace decls_block {
     VarDeclIntroducerField,   // introducer
     BCFixed<1>,   // is getter mutating?
     BCFixed<1>,   // is setter mutating?
-    BCFixed<1>,   // is this the backing storage for a lazy property?
     BCFixed<1>,   // top level global?
     DeclIDField,  // if this is a lazy property, this is the backing storage
     OpaqueReadOwnershipField,   // opaque read ownership
@@ -1738,7 +1833,7 @@ namespace decls_block {
     BCFixed<1>,              // isCompileTimeLiteral?
     BCFixed<1>,              // isConst?
     BCFixed<1>,              // isSending?
-    BCFixed<1>,              // isCallerIsolated?
+    BCFixed<1>,              // isAddressable?
     DefaultArgumentField,    // default argument kind
     TypeIDField,             // default argument type
     ActorIsolationField,     // default argument isolation
@@ -1772,6 +1867,7 @@ namespace decls_block {
     BCFixed<1>,   // isUserAccessible?
     BCFixed<1>,   // is distributed thunk
     BCFixed<1>,   // has sending result
+    YieldListKindField, // kind of the yield list, if any
     BCArray<IdentifierIDField> // name components,
                                // followed by TypeID dependencies
     // The record is trailed by:
@@ -1780,6 +1876,26 @@ namespace decls_block {
     // - body parameter patterns
     // - the foreign error convention, if any
     // - inlinable body text, if any
+  >;
+
+  using OpaqueTypeLayout = BCRecordLayout<
+    OPAQUE_TYPE_DECL,
+    DeclContextIDField, // decl context
+    DeclIDField, // naming decl
+    GenericSignatureIDField, // interface generic signature
+    TypeIDField, // interface type for opaque type
+    GenericSignatureIDField, // generic environment
+    AccessLevelField, // access level
+    BCFixed<1>, // has underlying substitutions?
+    BCFixed<1> // export underlying substitutions?
+    // trailed by generic parameters
+    // trailed by opaque type underlying substitutions (if has underlying substitutions)
+    // trailed by conditional substitutions (if has underlying substitutions)
+  >;
+
+  using UnderlyingSubstitutionLayout = BCRecordLayout<
+    UNDERLYING_SUBSTITUTION,
+    SubstitutionMapIDField // the substitution map
   >;
 
   using ConditionalSubstitutionConditionLayout = BCRecordLayout<
@@ -1793,20 +1909,6 @@ namespace decls_block {
     SubstitutionMapIDField
     // Trailed by N conditions that include a version and
     // unavailability indicator.
-  >;
-
-  using OpaqueTypeLayout = BCRecordLayout<
-    OPAQUE_TYPE_DECL,
-    DeclContextIDField, // decl context
-    DeclIDField, // naming decl
-    GenericSignatureIDField, // interface generic signature
-    TypeIDField, // interface type for opaque type
-    GenericSignatureIDField, // generic environment
-    SubstitutionMapIDField, // optional substitution map for underlying type
-    AccessLevelField, // access level
-    BCFixed<1> // export underlying type details
-    // trailed by generic parameters
-    // trailed by conditional substitutions
   >;
 
   // TODO: remove the unnecessary FuncDecl components here
@@ -2143,7 +2245,8 @@ namespace decls_block {
     BUILTIN_PROTOCOL_CONFORMANCE,
     TypeIDField, // the conforming type
     DeclIDField, // the protocol
-    BCFixed<2>  // the builtin conformance kind
+    BCFixed<2>,  // the builtin conformance kind
+    BCArray<TypeIDField>  // conditional requirements
   >;
 
   using AbstractConformanceLayout = BCRecordLayout<
@@ -2237,6 +2340,7 @@ namespace decls_block {
   using SectionDeclAttrLayout = BCRecordLayout<
     Section_DECL_ATTR,
     BCFixed<1>, // implicit flag
+    BCFixed<1>, // default flag
     BCBlob      // _section
   >;
 
@@ -2245,6 +2349,12 @@ namespace decls_block {
     BCFixed<1>, // implicit flag
     BCFixed<1>, // underscored flag
     BCBlob      // cname
+  >;
+
+  using CxxDeclDeclAttrLayout = BCRecordLayout<
+    CxxDecl_DECL_ATTR,
+    BCFixed<1>, // implicit flag
+    BCBlob      // cxx name
   >;
 
   using ImplementsDeclAttrLayout = BCRecordLayout<
@@ -2295,6 +2405,12 @@ namespace decls_block {
     BCBlob      // semantics value
   >;
 
+  using TargetDeclAttrLayout = BCRecordLayout<
+    Target_DECL_ATTR,
+    BCFixed<1>, // implicit flag
+    BCBlob      // target string
+  >;
+
   using EffectsDeclAttrLayout = BCRecordLayout<
     Effects_DECL_ATTR,
     BCFixed<3>,   // EffectKind
@@ -2311,6 +2427,11 @@ namespace decls_block {
     TypeIDField                       // result type
   >;
 
+  using DiagnoseDeclAttrLayout = BCRecordLayout<
+    Diagnose_DECL_ATTR,
+    BCFixed<1> // implicit flag
+  >;
+
   using ForeignAsyncConventionLayout = BCRecordLayout<
     FOREIGN_ASYNC_CONVENTION,
     TypeIDField, // completion handler type
@@ -2324,10 +2445,13 @@ namespace decls_block {
       BCRecordLayout<LIFETIME_DEPENDENCE,
                      BCVBR<4>,           // targetIndex
                      BCVBR<4>,           // paramIndicesLength
-                     BCFixed<1>,         // isImmortal
+                     BCFixed<1>,         // hasImmortalSpecifier
+                     BCFixed<1>,         // isFromAnnotation
+                     BCFixed<1>,         // hasCaptures
                      BCFixed<1>,         // hasInheritLifetimeParamIndices
                      BCFixed<1>,         // hasScopeLifetimeParamIndices
                      BCFixed<1>,         // hasAddressableParamIndices
+                     BCFixed<1>,         // hasConditionallyAddressableParamIndices
                      BCArray<BCFixed<1>> // concatenated param indices
                      >;
 
@@ -2372,6 +2496,8 @@ namespace decls_block {
     = BCRecordLayout<RestatedObjCConformance_DECL_ATTR>;
   using ClangImporterSynthesizedTypeDeclAttrLayout
     = BCRecordLayout<ClangImporterSynthesizedType_DECL_ATTR>;
+  using CArrayProjectionDeclAttrLayout
+    = BCRecordLayout<CArrayProjection_DECL_ATTR>;
   using PrivateImportDeclAttrLayout = BCRecordLayout<PrivateImport_DECL_ATTR>;
   using AllowFeatureSuppressionDeclAttrLayout =
       BCRecordLayout<AllowFeatureSuppression_DECL_ATTR>;
@@ -2384,6 +2510,11 @@ namespace decls_block {
   using InlineDeclAttrLayout = BCRecordLayout<
     Inline_DECL_ATTR,
     BCFixed<2>  // inline value
+  >;
+
+  using ExportDeclAttrLayout = BCRecordLayout<
+    Export_DECL_ATTR,
+    BCFixed<1>  // export kind value
   >;
 
   using NonSendableDeclAttrLayout = BCRecordLayout<
@@ -2469,12 +2600,17 @@ namespace decls_block {
       BCArray<IdentifierIDField> // properties
   >;
 
+  using DifferentiationParamIndicesLayout = BCRecordLayout<
+    DIFF_PARAM_INDICES,
+    BCArray<BCFixed<1>> // Differentiation parameter indices' bitvector.
+  >;
+
   using DifferentiableDeclAttrLayout = BCRecordLayout<
     Differentiable_DECL_ATTR,
     BCFixed<1>, // Implicit flag.
     DifferentiabilityKindField, // Differentiability kind.
-    GenericSignatureIDField, // Derivative generic signature.
-    BCArray<BCFixed<1>> // Differentiation parameter indices' bitvector.
+    GenericSignatureIDField // Derivative generic signature.
+    // Trailed by differentiation parameter indices' bitvector.
   >;
 
   using DerivativeDeclAttrLayout = BCRecordLayout<
@@ -2482,16 +2618,16 @@ namespace decls_block {
     BCFixed<1>, // Implicit flag.
     BCFixed<1>, // Has original accessor kind?
     AccessorKindField, // Original accessor kind.
-    DeclIDField, // Original function declaration.
     AutoDiffDerivativeFunctionKindField, // Derivative function kind.
-    BCArray<BCFixed<1>> // Differentiation parameter indices' bitvector.
+    BCArray<DeclIDField> // Original function declarations
+    // Trailed by differentiation parameter indices' bitvector.
   >;
 
   using TransposeDeclAttrLayout = BCRecordLayout<
     Transpose_DECL_ATTR,
     BCFixed<1>, // Implicit flag.
-    DeclIDField, // Original function declaration.
-    BCArray<BCFixed<1>> // Transposed parameter indices' bitvector.
+    DeclIDField // Original function declaration.
+    // Trailed by transposed parameter indices' bitvector.
   >;
 
 #define SIMPLE_DECL_ATTR(X, CLASS, ...)         \
@@ -2501,10 +2637,24 @@ namespace decls_block {
   >;
 #include "swift/AST/DeclAttr.def"
 
+  using PreInverseGenericsDeclAttrLayout = BCRecordLayout<
+    PreInverseGenerics_DECL_ATTR,
+    BCFixed<1>, // implicit
+    TypeIDField // except type
+  >;
+
   using DynamicReplacementDeclAttrLayout = BCRecordLayout<
     DynamicReplacement_DECL_ATTR,
     BCFixed<1>, // implicit flag
     DeclIDField // replaced function
+  >;
+
+  using TailAllocatedDeclAttrLayout = BCRecordLayout<
+    TailAllocated_DECL_ATTR,
+    BCFixed<1>,          // implicit flag
+    IdentifierIDField,   // counts property name
+    DeclIDField,         // counts property
+    BCArray<TypeIDField> // element types
   >;
 
   using TypeEraserDeclAttrLayout = BCRecordLayout<
@@ -2534,7 +2684,7 @@ namespace decls_block {
   >;
 
   using ExposeDeclAttrLayout = BCRecordLayout<Expose_DECL_ATTR,
-                                              BCFixed<1>, // exposure kind
+                                              BCFixed<2>, // exposure kind
                                               BCFixed<1>, // implicit flag
                                               BCBlob      // declaration name
                                               >;
@@ -2567,6 +2717,12 @@ namespace decls_block {
                      BCFixed<1>  // implicit flag
                      >;
 
+  using UnsafeDeclAttrLayout =
+      BCRecordLayout<Unsafe_DECL_ATTR,
+                     BCFixed<1>, // whether this is '@unsafe(always)'
+                     BCFixed<1>  // implicit flag
+                     >;
+
   using MacroRoleDeclAttrLayout = BCRecordLayout<
     MacroRole_DECL_ATTR,
     BCFixed<1>,                // implicit flag
@@ -2590,6 +2746,101 @@ namespace decls_block {
                      BCFixed<1>,         // hasScopeLifetimeParamIndices
                      BCArray<BCFixed<1>> // concatenated param indices
                      >;
+
+  using NonexhaustiveDeclAttrLayout = BCRecordLayout<
+    Nonexhaustive_DECL_ATTR,
+    BCFixed<2>  // mode
+  >;
+
+  using COMDeclAttrLayout = BCRecordLayout<COM_DECL_ATTR,
+                                           BCFixed<1>,  // implicit flag
+                                           BCFixed<1>,  // interface
+                                           BCFixed<3>,  // threading model
+                                           BCBlob>;     // IID/CLSID
+
+  using CallableDeclAttrLayout = BCRecordLayout<
+    Callable_DECL_ATTR,
+    BCFixed<1> // implicit flag
+  >;
+
+  using ScopeParamsDeclAttrLayout = BCRecordLayout<ScopeParams_DECL_ATTR>;
+
+  constexpr uint8_t NoReferenceCounting =
+      static_cast<uint8_t>(ReferenceCounting::Error) + 1;
+
+  using HiddenTypeLayoutInfoLayout = BCRecordLayout<
+    HIDDEN_TYPE_LAYOUT_INFO,
+    IdentifierIDField, // mangled identity of the hidden type
+    DeclIDField,       // parent type declaration, if any
+    BCFixed<4>         // ReferenceCounting, or NoReferenceCounting
+  >;
+
+  using SerializableSILTypePropertiesLayout = BCRecordLayout<
+    SIL_TYPE_PROPERTIES,
+    BCFixed<17> // SILTypeProperties::Flags
+  >;
+
+  using SerializableTypeInfoLayout = BCRecordLayout<
+    TYPE_INFO,
+    BCFixed<3>, // SerializableHiddenTypeInfoKind
+    BCVBR<8>    // TypeInfoBitfields::OpaqueBits
+  >;
+
+  using SerializableLLVMTypeLayout = BCRecordLayout<
+    LLVM_TYPE,
+    BCFixed<5>, // llvm::Type::TypeID
+    BCVBR<16>,  // integer width, address space, or element count
+    BCFixed<1>, // packed struct
+    BCVBR<8>    // child count
+  >;
+
+  using SerializableFixedTypeInfoLayout = BCRecordLayout<
+    FIXED_TYPE_INFO,
+    BCVBR<32>,           // spare-bit count
+    BCArray<BCVBR<16>>   // spare-bit words
+  >;
+
+  using SerializableLoadableTypeInfoLayout = BCRecordLayout<
+    LOADABLE_TYPE_INFO,
+    BCVBR<16> // explosion-schema element count
+  >;
+
+  using SerializableExplosionSchemaElementLayout = BCRecordLayout<
+    EXPLOSION_SCHEMA_ELEMENT,
+    BCVBR<8> // aggregate alignment, or zero for a scalar
+  >;
+
+  using SerializableRecordTypeInfoLayout = BCRecordLayout<
+    RECORD_TYPE_INFO,
+    BCFixed<1>, // fields are ABI accessible
+    BCVBR<16>,  // explosion size
+    BCVBR<16>   // field count
+  >;
+
+  using SerializableRecordFieldLayout = BCRecordLayout<
+    RECORD_FIELD,
+    TypeIDField, // Swift field type, or zero if it has no Swift representation
+    BCVBR<32>,  // byte offset
+    BCVBR<32>,  // byte offset used during layout
+    BCVBR<16>,  // LLVM struct or non-fixed element index
+    BCFixed<1>, // trivially destroyable
+    BCFixed<3>, // ElementLayoutKind
+    BCVBR<16>,  // explosion range begin
+    BCVBR<16>   // explosion range end
+  >;
+
+  using SerializableLoadableClangRecordTypeInfoLayout = BCRecordLayout<
+    LOADABLE_CLANG_RECORD_TYPE_INFO,
+    BCFixed<1>, // has a reference field
+    BCVBR<16>   // aggregate-lowering input count
+  >;
+
+  using SerializableAggLoweringInputLayout = BCRecordLayout<
+    AGG_LOWERING_INPUT,
+    BCVBR<32>,  // byte range begin
+    BCVBR<32>,  // byte range end
+    BCFixed<1>  // has an LLVM type
+  >;
 
   // clang-format on
 
@@ -2693,7 +2944,9 @@ namespace index_block {
     SUBSTITUTION_MAP_OFFSETS,
     CLANG_TYPE_OFFSETS,
     EXPORTED_PRESPECIALIZATION_DECLS,
-    LastRecordKind = EXPORTED_PRESPECIALIZATION_DECLS,
+    HIDDEN_TYPE_LAYOUT_INFORMATION_RECORD_OFFSETS,
+    HIDDEN_TYPE_FALLBACK_TABLE,
+    LastRecordKind = HIDDEN_TYPE_FALLBACK_TABLE,
   };
 
   constexpr const unsigned RecordIDFieldWidth = 5;

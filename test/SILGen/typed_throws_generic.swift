@@ -1,3 +1,6 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values -Xllvm -sil-print-types %s -enable-experimental-feature FullTypedThrows
+// RUN: %target-swift-emit-sil -sil-verify-all -enable-sil-opaque-values %s -enable-experimental-feature FullTypedThrows -o /dev/null
+
 // RUN: %target-swift-emit-silgen -Xllvm -sil-print-types %s -enable-experimental-feature FullTypedThrows | %FileCheck %s
 
 // REQUIRES: swift_feature_FullTypedThrows
@@ -206,7 +209,7 @@ func reabstractClosureAsNonthrowing() -> Int {
   // CHECK: [[ERROR_BB]]:
   // CHECK-NEXT: unreachable
 
-  // CHECK-LABEL: sil private [ossa] @$s20typed_throws_generic30reabstractClosureAsNonthrowingSiyFSiyXEfU_ : $@convention(thin) @substituted <τ_0_0, τ_0_1> () -> (@out τ_0_1, @error_indirect τ_0_0) for <Never, Int>
+  // CHECK-LABEL: sil private [closure] [ossa] @$s20typed_throws_generic30reabstractClosureAsNonthrowingSiyFSiyXEfU_ : $@convention(thin) @substituted <τ_0_0, τ_0_1> () -> (@out τ_0_1, @error_indirect τ_0_0) for <Never, Int>
 }
 
 func reabstractClosureAsThrowing(b: Bool) throws -> Int {
@@ -234,12 +237,14 @@ func reabstractClosureAsTypedThrowing(b: Bool) throws(MyError) -> Int {
   // CHECK-NEXT: dealloc_stack [[ERROR_BOX]] : $*MyError
   // CHECK: [[RESULT:%.*]] = load [trivial] [[INT_BOX]] : $*Int
   // CHECK-NEXT: dealloc_stack [[INT_BOX]] : $*Int
+  // CHECK-NEXT: end_formal_scope
   // CHECK-NEXT: return [[RESULT]] : $Int
 
   // CHECK: [[ERROR_BB]]:
   // CHECK-NEXT: [[ERROR:%.*]] = load [trivial] [[ERROR_BOX]] : $*MyError
   // CHECK-NEXT: dealloc_stack [[ERROR_BOX]] : $*MyError
   // CHECK: dealloc_stack [[INT_BOX]] : $*Int
+  // CHECK-NEXT: end_formal_scope
   // CHECK-NEXT: throw [[ERROR]] : $MyError
 }
 
@@ -254,16 +259,21 @@ extension Collection {
   }
 }
 
-// CHECK-LABEL: sil private [ossa] @$s20typed_throws_generic9forcedMapySayq_GSayxGr0_lFq_xXEfU_ : $@convention(thin) <T, U> (@in_guaranteed T) -> (@out U, @error_indirect Never)
+// CHECK-LABEL: sil private [closure] [ossa] @$s20typed_throws_generic9forcedMapySayq_GSayxGr0_lFq_xXEfU_ : $@convention(thin) <T, U> (@in_guaranteed T) -> (@out U, @error_indirect Never)
 func forcedMap<T, U>(_ source: [T]) -> [U] {
   // CHECK: bb0(%0 : $*U, %1 : $*Never, %2 : $*T)
   return source.typedMap { $0 as! U }
 }
 
 // Witness thunks
+struct WrappedError<E: Error>: Error {
+  let wrapped: E
+}
+
 protocol P {
   associatedtype E: Error
   func f() throws(E)
+  func g() throws(WrappedError<E>)
 }
 
 struct Res<Success, Failure: Error>: P {
@@ -280,6 +290,9 @@ struct Res<Success, Failure: Error>: P {
   // CHECK: [[ERROR_BB]]:
   // CHECK: throw_addr
   func f() throws(Failure) { }
+
+  // CHECK: sil private [transparent] [thunk] [ossa] @$s20typed_throws_generic3ResVyxq_GAA1PA2aEP1gyyAA12WrappedErrorVy1EQzGYKFTW : $@convention(witness_method: P) <τ_0_0, τ_0_1 where τ_0_1 : Error> (@in_guaranteed Res<τ_0_0, τ_0_1>) -> @error_indirect WrappedError<τ_0_1>
+  func g() throws(WrappedError<Failure>) { }
 }
 
 struct TypedRes<Success>: P {
@@ -296,6 +309,9 @@ struct TypedRes<Success>: P {
   // CHECK-NEXT: store [[ERROR]] to [trivial] %0 : $*MyError
   // CHECK-NEXT: throw_addr
   func f() throws(MyError) { }
+
+  // CHECK-LABEL: sil private [transparent] [thunk] [ossa] @$s20typed_throws_generic8TypedResVyxGAA1PA2aEP1gyyAA12WrappedErrorVy1EQzGYKFTW : $@convention(witness_method: P) <τ_0_0> (@in_guaranteed TypedRes<τ_0_0>) -> @error_indirect WrappedError<MyError>
+  func g() throws(WrappedError<MyError>) { }
 }
 
 struct UntypedRes<Success>: P {
@@ -312,6 +328,9 @@ struct UntypedRes<Success>: P {
   // CHECK-NEXT: store [[ERROR]] to [init] %0 : $*any Error
   // CHECK-NEXT: throw_addr
   func f() throws { }
+
+  // CHECK-LABEL: sil private [transparent] [thunk] [ossa] @$s20typed_throws_generic10UntypedResVyxGAA1PA2aEP1gyyAA12WrappedErrorVy1EQzGYKFTW : $@convention(witness_method: P) <τ_0_0> (@in_guaranteed UntypedRes<τ_0_0>) -> @error_indirect WrappedError<any Error> {
+  func g() throws(WrappedError<any Error>) { }
 }
 
 struct InfallibleRes<Success>: P {
@@ -321,6 +340,9 @@ struct InfallibleRes<Success>: P {
   // CHECK: [[WITNESS:%.*]] = function_ref @$s20typed_throws_generic13InfallibleResV1fyyF : $@convention(method) <τ_0_0> (InfallibleRes<τ_0_0>) -> ()
   // CHECK: = apply [[WITNESS]]<τ_0_0>([[SELF]]) : $@convention(method) <τ_0_0> (InfallibleRes<τ_0_0>)
   func f() { }
+
+  // CHECK-LABEL: sil private [transparent] [thunk] [ossa] @$s20typed_throws_generic13InfallibleResVyxGAA1PA2aEP1gyyAA12WrappedErrorVy1EQzGYKFTW : $@convention(witness_method: P) <τ_0_0> (@in_guaranteed InfallibleRes<τ_0_0>) -> @error_indirect WrappedError<Never> {
+  func g() throws(WrappedError<Never>) { }
 }
 
 // Protocol with a default implementation of its function with a
@@ -340,7 +362,7 @@ public func withUnsafeRawBuffer<T, E>(
   fatalError("boom")
 }
 
-// CHECK-LABEL: sil private [ossa] @$s20typed_throws_generic16withUnsafeBufferyxySryxGq_YKXEq_YKs5ErrorR_r0_lFySwq_YKXEfU_ : $@convention(thin) <T, E where E : Error> (UnsafeMutableRawBufferPointer, @guaranteed @noescape @callee_guaranteed @substituted <τ_0_0, τ_0_1> (UnsafeMutableBufferPointer<τ_0_0>) -> @error_indirect τ_0_1 for <T, E>) -> @error_indirect E {
+// CHECK-LABEL: sil private [closure] [ossa] @$s20typed_throws_generic16withUnsafeBufferyxySryxGq_YKXEq_YKs5ErrorR_r0_lFySwq_YKXEfU_ : $@convention(thin) <T, E where E : Error> (UnsafeMutableRawBufferPointer, @guaranteed @noescape @callee_guaranteed @substituted <τ_0_0, τ_0_1> (UnsafeMutableBufferPointer<τ_0_0>) -> @error_indirect τ_0_1 for <T, E>) -> @error_indirect E {
 // CHECK: try_apply{{.*}}@error_indirect τ_0_1 for <T, E>
 public func withUnsafeBuffer<T, E>(
     _ body: (UnsafeMutableBufferPointer<T>) throws(E) -> Void
@@ -389,8 +411,30 @@ extension ReducedError where T == MyError {
 }
 
 // https://github.com/swiftlang/swift/issues/74289
-struct LoadableGeneric<E>: Error {}
+struct LoadableGenericError<E>: Error {}
 
-func throwsLoadableGeneric<E>(_: E) throws(LoadableGeneric<E>) {
-  throw LoadableGeneric<E>()
+func throwsLoadableGeneric<E>(_ b: Bool, _: E) throws(LoadableGenericError<E>) {
+  if b {
+    throw LoadableGenericError<E>()
+  }
+}
+
+// https://github.com/swiftlang/swift/issues/86347
+func asyncThrowsLoadableGeneric<E>(_ b: Bool, _: E) async throws(LoadableGenericError<E>) {
+  if b {
+    throw LoadableGenericError<E>()
+  }
+}
+
+// CHECK-LABEL: sil {{.*}} @$sSci20typed_throws_genericE5first7ElementQzSgyYaF
+// CHECK:         try_apply {{.*}} error [[ERROR_BB:bb[0-9]+]]
+//
+// CHECK:         [[ERROR_BB]]([[ERROR:%.*]] : @owned $any Error):
+// CHECK:           destroy_value [[ERROR]] : $any Error
+extension AsyncSequence {
+    func first() async -> Element? {
+        try? await self.first { _ in
+            return true
+        }
+    }
 }

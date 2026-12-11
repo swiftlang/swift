@@ -1,4 +1,4 @@
-// RUN: %target-swift-frontend -disable-availability-checking -typecheck -verify %s
+// RUN: %target-swift-frontend -target %target-swift-5.1-abi-triple -typecheck -verify %s
 
 protocol P {
   func paul()
@@ -85,14 +85,14 @@ typealias Foo = some P // expected-error{{'some' types are only permitted}}
 
 func blibble(blobble: some P) {}
 func blib() -> P & some Q { return 1 } // expected-error{{'some' should appear at the beginning}}
-func blab() -> some P? { return 1 } // expected-error{{must specify only}} expected-note{{did you mean to write an optional of an 'some' type?}}
+func blab() -> some P? { return 1 }
 func blorb<T: some P>(_: T) { } // expected-error{{'some' types are only permitted}}
 func blub<T>() -> T where T == some P { return 1 } // expected-error{{'some' types are only permitted}}
 
 protocol OP: some P {} // expected-error{{'some' types are only permitted}}
 
 func foo() -> some P {
-  let x = (some P).self // expected-error*{{}}
+  let x = (some P).self // expected-error*{{'some' types are only permitted in properties, subscripts, and functions}}
   return 1
 }
 
@@ -113,40 +113,40 @@ func typeIdentity() {
   do {
     var a = alice()
     a = alice()
-    a = bob() // expected-error{{}}
-    a = grace(1) // expected-error{{}}
-    a = grace("two") // expected-error{{}}
+    a = bob() // expected-error{{cannot assign value of type 'some P' (result of 'bob()') to type 'some P' (result of 'alice()')}}
+    a = grace(1) // expected-error{{cannot assign value of type 'some P' (result of 'grace') to type 'some P' (result of 'alice()')}}
+    a = grace("two") // expected-error{{cannot assign value of type 'some P' (result of 'grace') to type 'some P' (result of 'alice()')}}
   }
 
   do {
     var af = alice
     af = alice
-    af = bob // expected-error{{}}
+    af = bob // expected-error{{cannot assign value of type '() -> some opaque.P' to type '() -> some opaque.P'}}
     af = grace // expected-error{{generic parameter 'T' could not be inferred}}
     // expected-error@-1 {{cannot assign value of type '(T) -> some P' to type '() -> some P'}}
   }
 
   do {
     var b = bob()
-    b = alice() // expected-error{{}}
+    b = alice() // expected-error{{cannot assign value of type 'some P' (result of 'alice()') to type 'some P' (result of 'bob()')}}
     b = bob()
-    b = grace(1) // expected-error{{}}
-    b = grace("two") // expected-error{{}}
+    b = grace(1) // expected-error{{cannot assign value of type 'some P' (result of 'grace') to type 'some P' (result of 'bob()')}}
+    b = grace("two") // expected-error{{cannot assign value of type 'some P' (result of 'grace') to type 'some P' (result of 'bob()')}}
   }
 
   do {
     var gi = grace(1)
-    gi = alice() // expected-error{{}}
-    gi = bob() // expected-error{{}}
+    gi = alice() // expected-error{{cannot assign value of type 'some P' (result of 'alice()') to type 'some P' (result of 'grace')}}
+    gi = bob() // expected-error{{cannot assign value of type 'some P' (result of 'bob()') to type 'some P' (result of 'grace')}}
     gi = grace(2)
-    gi = grace("three") // expected-error{{}}
+    gi = grace("three") // expected-error{{cannot convert value of type 'String' to expected argument type 'Int'}}
   }
 
   do {
     var gs = grace("one")
-    gs = alice() // expected-error{{}}
-    gs = bob() // expected-error{{}}
-    gs = grace(2) // expected-error{{}}
+    gs = alice() // expected-error{{cannot assign value of type 'some P' (result of 'alice()') to type 'some P' (result of 'grace')}}
+    gs = bob() // expected-error{{cannot assign value of type 'some P' (result of 'bob()') to type 'some P' (result of 'grace')}}
+    gs = grace(2) // expected-error{{cannot convert value of type 'Int' to expected argument type 'String'}}
     gs = grace("three")
   }
 
@@ -205,15 +205,8 @@ struct MismatchedReturnTypesSubscript {
   }
 }
 
-func jan() -> some P {
-  return [marcia(), marcia(), marcia()]
-}
-func marcia() -> some P {
-  return [marcia(), marcia(), marcia()] // expected-error{{defines the opaque type in terms of itself}} {{documentation-file=opaque-type-inference}}
-}
-
 protocol R {
-  associatedtype S: P, Q // expected-note*{{}}
+  associatedtype S: P, Q // expected-note*{{associated type 'S' of protocol 'R' declared here}}
 
   func r_out() -> S
   func r_in(_: S)
@@ -245,19 +238,19 @@ func associatedTypeIdentity() {
 
   var cr = c.r_out()
   cr = candace().r_out()
-  cr = doug().r_out() // expected-error{{}}
+  cr = doug().r_out() // expected-error{{cannot assign value of type '(some opaque.R).S' to type '(some opaque.R).S'}}
 
   var dr = d.r_out()
-  dr = candace().r_out() // expected-error{{}}
+  dr = candace().r_out() // expected-error{{cannot assign value of type '(some opaque.R).S' to type '(some opaque.R).S'}}
   dr = doug().r_out()
 
   c.r_in(cr)
   c.r_in(c.r_out())
-  c.r_in(dr) // expected-error{{}}
-  c.r_in(d.r_out()) // expected-error{{}}
+  c.r_in(dr) // expected-error{{cannot convert value of type '(some opaque.R).S' (associated type of protocol 'R') to expected argument type '(some opaque.R).S' (associated type of protocol 'R')}}
+  c.r_in(d.r_out()) // expected-error{{cannot convert value of type '(some opaque.R).S' (associated type of protocol 'R') to expected argument type '(some opaque.R).S' (associated type of protocol 'R')}}
 
-  d.r_in(cr) // expected-error{{}}
-  d.r_in(c.r_out()) // expected-error{{}}
+  d.r_in(cr) // expected-error{{cannot convert value of type '(some opaque.R).S' (associated type of protocol 'R') to expected argument type '(some opaque.R).S' (associated type of protocol 'R')}}
+  d.r_in(c.r_out()) // expected-error{{cannot convert value of type '(some opaque.R).S' (associated type of protocol 'R') to expected argument type '(some opaque.R).S' (associated type of protocol 'R')}}
   d.r_in(dr)
   d.r_in(d.r_out())
 
@@ -614,5 +607,31 @@ do {
   func test3() -> some P1 & A { // expected-note {{opaque return type declared here}}
     S()
     // expected-error@-1 {{return type of local function 'test3()' requires that 'S' inherit from 'A'}}
+  }
+}
+
+// https://github.com/swiftlang/swift/issues/89853 - Make sure we don't emit a
+// second spurious diagnostic in the below cases:
+do {
+  func f1() -> some P3<Int, String> {}
+  // expected-error@-1 {{protocol type 'P3' specialized with too many type arguments (got 2, but expected 1)}}
+
+  func f2() -> some P33333 {}
+  // expected-error@-1 {{cannot find type 'P33333' in scope}}
+}
+
+do {
+  struct MyV : Proto {
+    func scaled() -> some Proto { MyV() }
+  }
+
+  struct Test<T: Proto> {
+    let v1: T?
+    let v2: T?
+  }
+
+  func test() {
+    Test(v1: MyV().scaled(), v2: MyV())
+    // expected-error@-1 {{conflicting arguments to generic parameter 'T' ('some Proto' (result type of 'scaled') vs. 'MyV')}}
   }
 }

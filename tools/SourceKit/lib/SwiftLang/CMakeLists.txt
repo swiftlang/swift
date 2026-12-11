@@ -4,6 +4,7 @@ add_sourcekit_library(SourceKitSwiftLang
   SwiftCompile.cpp
   SwiftCompletion.cpp
   SwiftConformingMethodList.cpp
+  SwiftSignatureHelp.cpp
   SwiftDocSupport.cpp
   SwiftEditor.cpp
   SwiftEditorInterfaceGen.cpp
@@ -48,7 +49,7 @@ target_link_libraries(SourceKitSwiftLang PRIVATE
   swiftSymbolGraphGen
   swiftRefactoring
   # Clang dependencies.
-  clangIndex
+  clangUnifiedSymbolResolution
   clangFormat
   clangToolingCore
   clangFrontendTool

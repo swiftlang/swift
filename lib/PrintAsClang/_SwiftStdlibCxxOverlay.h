@@ -38,18 +38,30 @@ SWIFT_INLINE_THUNK T_0_0 get() const
 /// Constructs a Swift string from a C string.
 SWIFT_INLINE_THUNK String(const char *cString) noexcept {
   if (!cString) {
+#ifdef __EmbeddedSwift__
+    auto res = _impl::$eS2SycfC();
+#else
     auto res = _impl::$sS2SycfC();
-    memcpy(_getOpaquePointer(), &res, sizeof(res));
+#endif
+    memcpy(_storage, &res, sizeof(res));
     return;
   }
+#ifdef __EmbeddedSwift__
+  auto res = _impl::$eSS7cStringSSSPys4Int8VG_tcfC(cString);
+#else
   auto res = _impl::$sSS7cStringSSSPys4Int8VG_tcfC(cString);
-  memcpy(_getOpaquePointer(), &res, sizeof(res));
+#endif
+  memcpy(_storage, &res, sizeof(res));
 }
 
 /// Constructs a Swift string from a C++ string.
 SWIFT_INLINE_THUNK String(const std::string &str) noexcept {
+#ifdef __EmbeddedSwift__
+  auto res = _impl::$eSS7cStringSSSPys4Int8VG_tcfC(str.c_str());
+#else
   auto res = _impl::$sSS7cStringSSSPys4Int8VG_tcfC(str.c_str());
-  memcpy(_getOpaquePointer(), &res, sizeof(res));
+#endif
+  memcpy(_storage, &res, sizeof(res));
 }
 
 /// Casts the Swift String value to a C++ std::string.
@@ -70,13 +82,14 @@ static_assert(sizeof(_impl::_impl_String) >= 0,
 SWIFT_INLINE_THUNK String::operator std::string() const {
   auto u = getUtf8();
   std::string result;
-  result.reserve(u.getCount() + 1);
-  using IndexType = decltype(u.getStartIndex());
-  for (auto s = u.getStartIndex().getEncodedOffset(),
-            e = u.getEndIndex().getEncodedOffset();
-       s != e; s = u.indexOffsetBy(IndexType::init(s), 1).getEncodedOffset()) {
-    result.push_back(u[IndexType::init(s)]);
+  result.reserve(u.getCount());
+
+  auto end_offset = u.getEndIndex().getEncodedOffset();
+  for (auto idx = u.getStartIndex(); idx.getEncodedOffset() < end_offset;
+       idx = u.indexAfter(idx)) {
+    result.push_back(static_cast<char>(u[idx]));
   }
+
   return result;
 }
 
@@ -166,8 +179,13 @@ struct SymbolicP {
 } __attribute__((packed));
 
 SWIFT_INLINE_THUNK const void *_Nullable getErrorMetadata() {
+// We do not care about these symbols being duplicated across multiple shared
+// libraries for now.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunique-object-duplication"
   static SymbolicP errorSymbol;
   static int *_Nonnull got_ss5ErrorMp = &$ss5ErrorMp;
+#pragma clang diagnostic pop
   errorSymbol._1 = 2;
   errorSymbol._2 =
       static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&got_ss5ErrorMp) -
@@ -354,11 +372,8 @@ private:
 template<>
 class Expected<void> {
 public:
-  /// Default
-  Expected() noexcept {
-    new (&buffer) Error();
-    has_val = false;
-  }
+  /// Default: a successful `void` result.
+  Expected() noexcept { has_val = true; }
 
   Expected(const swift::Error &error_val) noexcept {
     new (&buffer) Error(error_val);
@@ -367,9 +382,7 @@ public:
 
   /// Copy
   Expected(Expected const& other) noexcept {
-    if (other.has_value())
-      abort();
-    else
+    if (!other.has_value())
       new (&buffer) Error(other.error());
 
     has_val = other.has_value();
@@ -379,7 +392,10 @@ public:
   // FIXME: Implement move semantics when move swift values is possible
   [[noreturn]] Expected(Expected&&) noexcept { abort(); }
 
-  ~Expected() noexcept { reinterpret_cast<swift::Error *>(buffer)->~Error(); }
+  ~Expected() noexcept {
+    if (!has_value())
+      reinterpret_cast<swift::Error *>(buffer)->~Error();
+  }
 
   /// assignment
   constexpr auto operator=(Expected&& other) noexcept = delete;

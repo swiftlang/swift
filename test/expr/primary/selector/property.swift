@@ -217,7 +217,7 @@ let otherObjCInstance = OtherObjCClass()
 
 let v11 = #selector(getter: OtherObjCClass.privateVar) // expected-error{{'privateVar' is inaccessible due to 'private' protection level}}
 let v12 = #selector(setter: OtherObjCClass.privateVar) // expected-error{{'privateVar' is inaccessible due to 'private' protection level}}
-let v13 = #selector(getter: otherObjCInstance.privateVar) // expected-error{{}}
+let v13 = #selector(getter: otherObjCInstance.privateVar) // expected-error{{'privateVar' is inaccessible due to 'private' protection level}}
 let v14 = #selector(setter: otherObjCInstance.privateVar) // expected-error{{privateVar' is inaccessible due to 'private' protection level}}
 
 let v21 = #selector(getter: OtherObjCClass.privateSetVar)

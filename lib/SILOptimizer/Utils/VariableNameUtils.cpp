@@ -12,8 +12,8 @@
 
 #define DEBUG_TYPE "sil-variable-name-inference"
 
-#include "swift/Basic/Assertions.h"
 #include "swift/SILOptimizer/Utils/VariableNameUtils.h"
+#include "swift/AST/Expr.h"
 #include "swift/SIL/AddressWalker.h"
 #include "swift/SIL/Test.h"
 
@@ -308,6 +308,10 @@ SILValue VariableNameInferrer::findDebugInfoProvidingValuePhiArg(
              variableNamePath.print(llvm::dbgs()));
 
   unsigned oldSnapShotIndex = variableNamePath.pushSnapShot();
+  // Also save firstNameProvidingLoc so we can restore it on failure --
+  // otherwise a failed phi branch could leave us pointing at a loc that
+  // never contributed to the final name path.
+  SourceLoc oldFirstNameProvidingLoc = firstNameProvidingLoc;
   LLVM_DEBUG(llvm::dbgs() << "After pushing a snap shot!\n";
              variableNamePath.print(llvm::dbgs()));
 
@@ -319,6 +323,7 @@ SILValue VariableNameInferrer::findDebugInfoProvidingValuePhiArg(
   }
 
   variableNamePath.popSnapShot(oldSnapShotIndex);
+  firstNameProvidingLoc = oldFirstNameProvidingLoc;
   LLVM_DEBUG(llvm::dbgs() << "After popping a snap shot!\n";
              variableNamePath.print(llvm::dbgs()));
   return SILValue();
@@ -351,9 +356,156 @@ constexpr StringLiteral UnknownDeclString = "<unknown decl>";
 
 } // namespace
 
+/// Helper that names the result of a call. Looks through partial_apply and
+/// closure-forming / conversion instructions on the callee to recover the
+/// underlying function reference, and recovers the call's self value (directly
+/// or as captured by a partial_apply) so the result can be named 'self.member'.
+///
+/// Holds a back-reference to its owning inferrer so it can push path components
+/// and (in the future) stash state across queries.
+struct VariableNameInferrer::CallResultNamer {
+  VariableNameInferrer &owner;
+
+  explicit CallResultNamer(VariableNameInferrer &owner) : owner(owner) {}
+
+  /// The call (apply / try_apply / begin_apply) that produces \p value, if
+  /// any. 'apply' and 'begin_apply' produce their result as the defining
+  /// instruction; a 'try_apply' delivers its result as the normal successor's
+  /// block argument, so look through the terminator in that case.
+  static FullApplySite getCallProducing(SILValue value) {
+    if (auto *inst = value->getDefiningInstruction())
+      return FullApplySite::isa(inst);
+    if (auto *arg = dyn_cast<SILArgument>(value))
+      if (auto *term = arg->getTerminatorForResult())
+        return FullApplySite::isa(term);
+    return FullApplySite();
+  }
+
+  /// Strip closure-forming / conversion / ownership-forwarding instructions
+  /// from a callee value (everything except partial_apply itself).
+  static SILValue stripCalleeConversions(SILValue v) {
+    while (isa<ThinToThickFunctionInst>(v) || isa<ConvertFunctionInst>(v) ||
+           isa<ConvertEscapeToNoEscapeInst>(v) || isa<CopyValueInst>(v) ||
+           isa<BeginBorrowInst>(v) || isa<MoveValueInst>(v)) {
+      v = cast<SingleValueInstruction>(v)->getOperand(0);
+    }
+    return v;
+  }
+
+  /// The variable (or parameter) holding the function value that \p call
+  /// invokes in source, if one exists. This is recovered from the call
+  /// expression since the compiler may have already rewritten a call through a
+  /// closure value into a direct call of the closure's function.
+  static VarDecl *getCalledVariable(FullApplySite call) {
+    if (auto *apply = call.getLoc().getAsASTNode<ApplyExpr>())
+      return dyn_cast_or_null<VarDecl>(
+          apply->getCalledValue(/*skipFunctionConversions=*/true));
+
+    return nullptr;
+  }
+
+  /// User-facing name of the function/method invoked by \p call. Returns
+  /// the name's textual rendering and (when one can be determined) the
+  /// invoked \c ValueDecl, so callers can push the decl directly through
+  /// \c pushPathComponent and preserve decl-kind-aware rendering. Returns
+  /// an empty \c StringRef if no name can be determined; \c decl is null
+  /// when only a SIL function name (with no AST decl) is available.
+  /// Looks through an immediately-invoked partial_apply to the underlying
+  /// function reference.
+  struct CalleeNameAndDecl {
+    StringRef name;
+    ValueDecl *decl = nullptr;
+  };
+  CalleeNameAndDecl getCalleeNameAndDecl(FullApplySite call) const {
+    // A call through a function value (e.g. a 'let'-bound closure or a parameter):
+    // use the variable's name, since it's what the user wrote at the call site.
+    if (auto *var = getCalledVariable(call))
+      return {getNameFromDecl(var), var};
+
+    SILValue callee = stripCalleeConversions(call.getCallee());
+    while (auto *pai = dyn_cast<PartialApplyInst>(callee))
+      callee = stripCalleeConversions(pai->getCallee());
+
+    // A dynamically dispatched method (class_method, witness_method, ...): use
+    // the referenced member's name (which also handles accessors).
+    if (auto *mi = dyn_cast<MethodInst>(callee)) {
+      auto *decl = mi->getMember().getDecl();
+      if (auto *vd = dyn_cast_or_null<ValueDecl>(decl))
+        return {getNameFromDecl(decl), vd};
+      return {getNameFromDecl(decl), nullptr};
+    }
+
+    // A direct call: prefer the referenced function's own decl name.
+    if (auto *f = dyn_cast<FunctionRefBaseInst>(callee)) {
+      auto *fn = f->getInitiallyReferencedFunction();
+      auto declRef = fn->getDeclRef();
+
+      // If there's a corresponding declaration, we'll get its name.
+      if (auto *decl = declRef.getDecl())
+          return {getNameFromDecl(decl), decl};
+
+      // A specialization of a function, such as the one that
+      // MandatoryAllocBoxToStack creates for a closure or local function whose
+      // box it promotes, has no SILDeclRef. It keeps the original function's
+      // location, which names the same decl.
+      if (fn->hasLocation())
+        if (auto *decl = fn->getLocation().getAsASTNode<ValueDecl>())
+          return {getNameFromDecl(decl), decl};
+
+      // Immediately-invoked closures and thunks do not have a
+      // user-facing name, so we shouldn't leak their mangled SIL name.
+      if (declRef.getAbstractClosureExpr() || fn->isThunk())
+        return {};
+
+      // SIL-only tests will otherwise fallback to the name from the SILFunction
+      // to maintain easier to work with diagnostics in those tests.
+      return {fn->getName(), nullptr};
+    }
+
+    return {};
+  }
+
+  /// The self value associated with \p call, if any: either the call's own
+  /// self argument (a direct method call) or, when the callee is a
+  /// partial_apply that captured self, that captured self. Self is always the
+  /// last parameter, so a non-empty partial_apply of a method captures it as
+  /// its last applied argument.
+  SILValue getCalleeSelfValue(FullApplySite call) const {
+    if (call.hasSelfArgument())
+      return call.getSelfArgument();
+    SILValue callee = stripCalleeConversions(call.getCallee());
+    if (auto *pai = dyn_cast<PartialApplyInst>(callee)) {
+      ApplySite site(pai);
+      if (site.getSubstCalleeType()->hasSelfParam() &&
+          site.getNumArguments() >= 1)
+        return site.getArgument(site.getNumArguments() - 1);
+    }
+    return SILValue();
+  }
+
+  /// If \p call can be named, push the callee (member) name and return its
+  /// self value so the walk continues into it -- producing 'self.member'.
+  /// Returns SILValue() if there is no name or no self.
+  SILValue nameThroughSelf(FullApplySite call) {
+    auto cnd = getCalleeNameAndDecl(call);
+    if (cnd.name.empty())
+      return SILValue();
+    auto self = getCalleeSelfValue(call);
+    if (!self)
+      return SILValue();
+    if (cnd.decl)
+      owner.pushPathComponent(cnd.decl, call.getLoc());
+    else
+      owner.pushPathComponent(cnd.name, call.getLoc());
+    return self;
+  }
+};
+
 SILValue VariableNameInferrer::findDebugInfoProvidingValueHelper(
     SILValue searchValue, ValueSet &visitedValues) {
   assert(searchValue);
+
+  CallResultNamer namer(*this);
 
   while (true) {
     assert(searchValue);
@@ -371,7 +523,7 @@ SILValue VariableNameInferrer::findDebugInfoProvidingValueHelper(
     if (auto *use = getAnyDebugUse(searchValue)) {
       if (auto debugVar = DebugVarCarryingInst(use->getUser())) {
         assert(debugVar.getKind() == DebugVarCarryingInst::Kind::DebugValue);
-        variableNamePath.push_back(debugVar.getName());
+        pushPathComponent(debugVar.getName(), searchValue.getLoc());
 
         // We return the value, not the debug_info.
         return searchValue;
@@ -394,7 +546,59 @@ SILValue VariableNameInferrer::findDebugInfoProvidingValueHelper(
             if (auto debugVar = DebugVarCarryingInst(debugUse->getUser())) {
               assert(debugVar.getKind() ==
                      DebugVarCarryingInst::Kind::DebugValue);
-              variableNamePath.push_back(debugVar.getName());
+
+              // The variable being initialized is normally the better name,
+              // since it is what the user wrote for this value. A client that
+              // needs to explain where the value came from asks for the callee
+              // instead. Only override when this really is a call result whose
+              // callee can be named; otherwise there is nothing better to say.
+              if (options.contains(Flag::NameCallResultAfterCallee)) {
+                if (auto fas = CallResultNamer::getCallProducing(searchValue)) {
+                  auto cnd = namer.getCalleeNameAndDecl(fas);
+
+                  // An accessor's name is its storage's name, because in source
+                  // the user writes the property rather than a call. Spelling
+                  // that as 'slot()' would name something they never wrote, so
+                  // leave property reads to the normal naming path.
+                  bool calleeIsAccessor =
+                      cnd.decl && isa<AccessorDecl>(cnd.decl);
+
+                  if (!cnd.name.empty() && !calleeIsAccessor) {
+                    // Spell the component as a call, so the name reads as the
+                    // result of calling the function rather than as a value
+                    // that happens to share the function's name. Push it as
+                    // text rather than as the decl: the decl overload renders
+                    // the bare base name, which is exactly the ambiguity the
+                    // parens resolve. Interning keeps the StringRef alive past
+                    // this scope.
+                    SmallString<64> calleeCall;
+                    llvm::raw_svector_ostream calleeCallStream(calleeCall);
+
+                    // An initializer's base name is 'init', which names nothing
+                    // the reader can look for, and a type can have several
+                    // initializers. Qualify it with the type and keep the
+                    // argument labels -- 'KlassPair.init(_:_:)' -- so the
+                    // component names the initializer that actually ran.
+                    auto *ctor = dyn_cast_or_null<ConstructorDecl>(cnd.decl);
+                    auto *nominal =
+                        ctor ? ctor->getDeclContext()->getSelfNominalTypeDecl()
+                             : nullptr;
+                    if (ctor && nominal)
+                      calleeCallStream << nominal->getName() << '.'
+                                       << ctor->getName();
+                    else
+                      calleeCallStream << cnd.name << "()";
+
+                    pushPathComponent(
+                        astContext.getIdentifier(calleeCall).str(),
+                        fas.getLoc());
+                    nameIsCallResult = true;
+                    return searchValue;
+                  }
+                }
+              }
+
+              pushPathComponent(debugVar.getName(), searchValue.getLoc());
 
               // We return the value, not the debug_info.
               return searchValue;
@@ -408,7 +612,7 @@ SILValue VariableNameInferrer::findDebugInfoProvidingValueHelper(
       if (auto *debugUse = getAnyDebugUse(bbi)) {
         if (auto debugVar = DebugVarCarryingInst(debugUse->getUser())) {
           assert(debugVar.getKind() == DebugVarCarryingInst::Kind::DebugValue);
-          variableNamePath.push_back(debugVar.getName());
+          pushPathComponent(debugVar.getName(), searchValue.getLoc());
 
           // We return the value, not the debug_info.
           return searchValue;
@@ -435,12 +639,13 @@ SILValue VariableNameInferrer::findDebugInfoProvidingValueHelper(
         return SILValue();
       }
 
-      variableNamePath.push_back(DebugVarCarryingInst(allocInst).getName());
+      pushPathComponent(DebugVarCarryingInst(allocInst).getName(),
+                        allocInst->getLoc());
       return allocInst;
     }
 
     if (auto *abi = dyn_cast<AllocBoxInst>(searchValue)) {
-      variableNamePath.push_back(DebugVarCarryingInst(abi).getName());
+      pushPathComponent(DebugVarCarryingInst(abi).getName(), abi->getLoc());
       return abi;
     }
 
@@ -452,7 +657,8 @@ SILValue VariableNameInferrer::findDebugInfoProvidingValueHelper(
     }
 
     if (auto *globalAddrInst = dyn_cast<GlobalAddrInst>(searchValue)) {
-      variableNamePath.push_back(VarDeclCarryingInst(globalAddrInst).getName());
+      pushPathComponent(VarDeclCarryingInst(globalAddrInst).getName(),
+                        globalAddrInst->getLoc());
       return globalAddrInst;
     }
 
@@ -462,44 +668,46 @@ SILValue VariableNameInferrer::findDebugInfoProvidingValueHelper(
     }
 
     if (auto *rei = dyn_cast<RefElementAddrInst>(searchValue)) {
-      variableNamePath.push_back(VarDeclCarryingInst(rei).getName());
+      pushPathComponent(rei->getField(), rei->getLoc());
       searchValue = rei->getOperand();
       continue;
     }
 
     if (auto *sei = dyn_cast<StructExtractInst>(searchValue)) {
-      variableNamePath.push_back(getNameFromDecl(sei->getField()));
+      pushPathComponent(sei->getField(), sei->getLoc());
       searchValue = sei->getOperand();
       continue;
     }
 
     if (auto *uedi = dyn_cast<UncheckedEnumDataInst>(searchValue)) {
-      variableNamePath.push_back(getNameFromDecl(uedi->getElement()));
+      pushPathComponent(uedi->getElement(), uedi->getLoc());
       searchValue = uedi->getOperand();
       continue;
     }
 
     if (auto *tei = dyn_cast<TupleExtractInst>(searchValue)) {
-      variableNamePath.push_back(getStringRefForIndex(tei->getFieldIndex()));
+      pushPathComponent(getStringRefForIndex(tei->getFieldIndex()),
+                        tei->getLoc());
       searchValue = tei->getOperand();
       continue;
     }
 
     if (auto *sei = dyn_cast<StructElementAddrInst>(searchValue)) {
-      variableNamePath.push_back(getNameFromDecl(sei->getField()));
+      pushPathComponent(sei->getField(), sei->getLoc());
       searchValue = sei->getOperand();
       continue;
     }
 
     if (auto *tei = dyn_cast<TupleElementAddrInst>(searchValue)) {
-      variableNamePath.push_back(getStringRefForIndex(tei->getFieldIndex()));
+      pushPathComponent(getStringRefForIndex(tei->getFieldIndex()),
+                        tei->getLoc());
       searchValue = tei->getOperand();
       continue;
     }
 
-    if (auto *utedai = dyn_cast<UncheckedTakeEnumDataAddrInst>(searchValue)) {
-      variableNamePath.push_back(getNameFromDecl(utedai->getElement()));
-      searchValue = utedai->getOperand();
+    if (auto *utedai = dyn_cast<UncheckedEnumDataAddrInstBase>(searchValue)) {
+      pushPathComponent(utedai->getElement(), utedai->getLoc());
+      searchValue = utedai->getEnum();
       continue;
     }
 
@@ -508,7 +716,12 @@ SILValue VariableNameInferrer::findDebugInfoProvidingValueHelper(
     // them and add the case to the variableNamePath.
     if (auto *e = dyn_cast<EnumInst>(searchValue)) {
       if (e->hasOperand()) {
-        variableNamePath.push_back(getNameFromDecl(e->getElement()));
+        // Do not push a path component for Optional.some wrapping — the
+        // programmer never writes 'x.some' in source, so adding '.some' to the
+        // inferred name produces confusing diagnostics like
+        // "'negotiator.some' cannot be returned".
+        if (!e->getType().getOptionalObjectType())
+          pushPathComponent(e->getElement(), e->getLoc());
         searchValue = e->getOperand();
         continue;
       }
@@ -516,8 +729,9 @@ SILValue VariableNameInferrer::findDebugInfoProvidingValueHelper(
 
     if (auto *dti = dyn_cast_or_null<DestructureTupleInst>(
             searchValue->getDefiningInstruction())) {
-      variableNamePath.push_back(
-          getStringRefForIndex(*dti->getIndexOfResult(searchValue)));
+      pushPathComponent(
+          getStringRefForIndex(*dti->getIndexOfResult(searchValue)),
+          dti->getLoc());
       searchValue = dti->getOperand();
       continue;
     }
@@ -525,15 +739,15 @@ SILValue VariableNameInferrer::findDebugInfoProvidingValueHelper(
     if (auto *dsi = dyn_cast_or_null<DestructureStructInst>(
             searchValue->getDefiningInstruction())) {
       unsigned index = *dsi->getIndexOfResult(searchValue);
-      variableNamePath.push_back(
-          getNameFromDecl(dsi->getStructDecl()->getStoredProperties()[index]));
+      pushPathComponent(dsi->getStructDecl()->getStoredProperties()[index],
+                        dsi->getLoc());
       searchValue = dsi->getOperand();
       continue;
     }
 
     if (auto *fArg = dyn_cast<SILFunctionArgument>(searchValue)) {
       if (auto *decl = fArg->getDecl()) {
-        variableNamePath.push_back(decl->getBaseName().userFacingName());
+        pushPathComponent(decl, decl->getLoc());
         return fArg;
       }
     }
@@ -559,42 +773,40 @@ SILValue VariableNameInferrer::findDebugInfoProvidingValueHelper(
       }
     }
 
-    auto getNamePathComponentFromCallee = [&](FullApplySite call) -> SILValue {
-      // Use the name of the property being accessed if we can get to it.
-      if (call.getSubstCalleeType()->hasSelfParam()) {
-        if (auto *f = dyn_cast<FunctionRefBaseInst>(call.getCallee())) {
-          if (auto dc = f->getInitiallyReferencedFunction()->getDeclContext()) {
-            variableNamePath.push_back(getNameFromDecl(dc->getAsDecl()));
-            return call.getSelfArgument();
+    // Name a call result (apply / try_apply / begin_apply). Read/modify
+    // (begin_apply) accessors are always looked through; other calls only when
+    // InferSelfThroughAllAccessors is set.
+    if (auto fas = CallResultNamer::getCallProducing(searchValue)) {
+      bool isBeginApply = isa<BeginApplyInst>(fas.getInstruction());
+      if (isBeginApply ||
+          options.contains(Flag::InferSelfThroughAllAccessors)) {
+        if (auto cnd = namer.getCalleeNameAndDecl(fas); !cnd.name.empty()) {
+          if (cnd.decl)
+            pushPathComponent(cnd.decl, fas.getLoc());
+          else
+            pushPathComponent(cnd.name, fas.getLoc());
+
+          // If there is a self value (directly, or captured by a
+          // partial_apply), continue into it to produce 'self.member'.
+          if (auto self = namer.getCalleeSelfValue(fas)) {
+            searchValue = self;
+            continue;
           }
+
+          // Otherwise treat the result as the root, naming it after the
+          // callee.
+          return searchValue;
         }
-
-        if (auto *mi = dyn_cast<MethodInst>(call.getCallee())) {
-          variableNamePath.push_back(
-              getNameFromDecl(mi->getMember().getDecl()));
-          return call.getSelfArgument();
-        }
-      }
-
-      return SILValue();
-    };
-
-    // Read or modify accessor.
-    if (auto bai = dyn_cast_or_null<BeginApplyInst>(
-            searchValue->getDefiningInstruction())) {
-      if (auto selfParam = getNamePathComponentFromCallee(bai)) {
-        searchValue = selfParam;
-        continue;
       }
     }
 
-    if (options.contains(Flag::InferSelfThroughAllAccessors)) {
-      if (auto *inst = searchValue->getDefiningInstruction()) {
-        if (auto fas = FullApplySite::isa(inst)) {
-          if (auto selfParam = getNamePathComponentFromCallee(fas)) {
-            searchValue = selfParam;
-            continue;
-          }
+    // Borrow/mutate accessor
+    if (searchValue->isBorrowAccessorResult()) {
+      if (auto fas =
+              FullApplySite::isa(searchValue->getDefiningInstruction())) {
+        if (auto selfParam = namer.nameThroughSelf(fas)) {
+          searchValue = selfParam;
+          continue;
         }
       }
     }
@@ -613,10 +825,20 @@ SILValue VariableNameInferrer::findDebugInfoProvidingValueHelper(
       }
 
       if (addressorInvocation) {
-        if (auto selfParam =
-                getNamePathComponentFromCallee(addressorInvocation)) {
+        if (auto selfParam = namer.nameThroughSelf(addressorInvocation)) {
           searchValue = selfParam;
           continue;
+        }
+        // For a top-level global addressor there is no self, but we can still
+        // recover the global variable's name from the callee (the addressor's
+        // AccessorDecl points back to the VarDecl via getStorage()).
+        auto fas = FullApplySite(addressorInvocation);
+        if (auto cnd = namer.getCalleeNameAndDecl(fas); !cnd.name.empty()) {
+          if (cnd.decl)
+            pushPathComponent(cnd.decl, fas.getLoc());
+          else
+            pushPathComponent(cnd.name, fas.getLoc());
+          return searchValue;
         }
       }
     }
@@ -640,6 +862,7 @@ SILValue VariableNameInferrer::findDebugInfoProvidingValueHelper(
         isa<LoadBorrowInst>(searchValue) || isa<BeginAccessInst>(searchValue) ||
         isa<MarkUnresolvedNonCopyableValueInst>(searchValue) ||
         isa<ProjectBoxInst>(searchValue) || isa<CopyValueInst>(searchValue) ||
+        isa<ExplicitCopyValueInst>(searchValue) ||
         isa<ConvertFunctionInst>(searchValue) ||
         isa<MarkUninitializedInst>(searchValue) ||
         isa<MarkDependenceInst>(searchValue) ||
@@ -649,7 +872,23 @@ SILValue VariableNameInferrer::findDebugInfoProvidingValueHelper(
         isa<CopyableToMoveOnlyWrapperValueInst>(searchValue) ||
         isa<EndInitLetRefInst>(searchValue) ||
         isa<ConvertEscapeToNoEscapeInst>(searchValue) ||
-        isa<ConvertFunctionInst>(searchValue)) {
+        isa<ConvertFunctionInst>(searchValue) ||
+        // Look through existential type-erasure wrappers so that name inference
+        // can reach the concrete value underneath. For example, when a named
+        // variable of a concrete class type is wrapped in `any Protocol` before
+        // being stored into an indirect return slot, init_existential_ref sits
+        // between the concrete copy_value and the enum wrapping. Without
+        // looking through it the inferrer gives up and the diagnostic falls
+        // back to the generic "unknown pattern" catch-all.
+        isa<InitExistentialRefInst>(searchValue) ||
+        isa<InitExistentialAddrInst>(searchValue) ||
+        // A `move_value [var_decl]` with no attached debug_value means the
+        // debug info for this var decl was never emitted (e.g. a capture-list
+        // entry synthesized directly from a member-access initializer, as in
+        // `[sending ns]` capturing `self.ns`). Fall through to the value's
+        // initializer instead of giving up, so e.g. a getter call underneath
+        // can still be named via the call-result path below.
+        isa<MoveValueInst>(searchValue)) {
       searchValue = cast<SingleValueInstruction>(searchValue)->getOperand(0);
       continue;
     }
@@ -673,13 +912,27 @@ StringRef VariableNameInferrer::getNameFromDecl(Decl *d) {
   return UnknownDeclString;
 }
 
+StringRef VariableNameInferrer::InferredNameComponent::getStringRef() const {
+  if (auto *str = std::get_if<StringRef>(&subject))
+    return *str;
+  return VariableNameInferrer::getNameFromDecl(std::get<ValueDecl *>(subject));
+}
+
 void VariableNameInferrer::drainVariableNamePath() {
   if (variableNamePath.empty())
     return;
 
+  // The leaf-most component is the first one pushed during the walk (the
+  // deepest projection / the access we started from). Stash its decl so a
+  // post-walk consumer can recover decl-kind-aware info (e.g. to feed
+  // %kind in a diagnostic when the leaf is a function called inline).
+  auto components = variableNamePath.getData();
+  if (auto *d = std::get_if<ValueDecl *>(&components.front().subject))
+    leafDecl = *d;
+
   // Walk backwards, constructing our string.
   while (true) {
-    resultingString += variableNamePath.pop_back_val();
+    resultingString += variableNamePath.pop_back_val().getStringRef();
 
     if (variableNamePath.empty())
       return;
@@ -716,6 +969,42 @@ VariableNameInferrer::inferNameAndRoot(SILValue value) {
   return {{fn->getASTContext().getIdentifier(resultingName), rootValue}};
 }
 
+std::optional<std::pair<Identifier, SourceLoc>>
+VariableNameInferrer::inferNameAndFirstPathComponent(SILValue value,
+                                                     Options extraOptions,
+                                                     bool *nameIsCallResult) {
+  auto *fn = value->getFunction();
+  if (!fn)
+    return {};
+  VariableNameInferrer::Options options;
+  options |= VariableNameInferrer::Flag::InferSelfThroughAllAccessors;
+  options |= extraOptions;
+  SmallString<64> resultingName;
+  VariableNameInferrer inferrer(fn, options, resultingName);
+  if (!inferrer.inferByWalkingUsesToDefs(value))
+    return {};
+  if (nameIsCallResult)
+    *nameIsCallResult = inferrer.isNameACallResult();
+  return {{fn->getASTContext().getIdentifier(resultingName),
+           inferrer.getFirstNameProvidingLoc()}};
+}
+
+std::optional<VariableNameInferrer::InferredNameAndLeafDecl>
+VariableNameInferrer::inferNameAndLeafDecl(SILValue value) {
+  auto *fn = value->getFunction();
+  if (!fn)
+    return {};
+  VariableNameInferrer::Options options;
+  options |= VariableNameInferrer::Flag::InferSelfThroughAllAccessors;
+  SmallString<64> resultingName;
+  VariableNameInferrer inferrer(fn, options, resultingName);
+  if (!inferrer.inferByWalkingUsesToDefs(value))
+    return {};
+  return InferredNameAndLeafDecl{
+      fn->getASTContext().getIdentifier(resultingName),
+      inferrer.getFirstNameProvidingLoc(), inferrer.getLeafDecl()};
+}
+
 //===----------------------------------------------------------------------===//
 //                                MARK: Tests
 //===----------------------------------------------------------------------===//
@@ -742,5 +1031,34 @@ static FunctionTest VariableNameInferrerTests(
         return;
       }
       llvm::outs() << "Name: '" << finalString << "'\nRoot: " << rootValue;
+    });
+
+// Arguments:
+// - SILValue: value to emit a name + leaf decl for.
+// Dumps:
+// - The inferred name
+// - The leaf-most ValueDecl's user-facing base name and descriptive kind,
+//   or "<none>" when the walk landed on a StringRef-only leaf (e.g. a
+//   debug_value's name attribute that didn't carry a decl).
+static FunctionTest VariableNameInferrerLeafDeclTests(
+    "variable_name_inference_leaf_decl",
+    [](auto &function, auto &arguments, auto &test) {
+      auto value = arguments.takeValue();
+      llvm::outs() << "Input Value: " << *value;
+      auto result = VariableNameInferrer::inferNameAndLeafDecl(value);
+      if (!result) {
+        llvm::outs() << "Name: 'unknown'\nLeaf decl: <none>\n";
+        return;
+      }
+      llvm::outs() << "Name: '" << result->name.str() << "'\n";
+      if (result->leafDecl) {
+        auto kind = Decl::getDescriptiveKindName(
+            result->leafDecl->getDescriptiveKind());
+        llvm::outs() << "Leaf decl: '"
+                     << VariableNameInferrer::getNameFromDecl(result->leafDecl)
+                     << "' kind: '" << kind << "'\n";
+      } else {
+        llvm::outs() << "Leaf decl: <none>\n";
+      }
     });
 } // namespace swift::test

@@ -11,6 +11,7 @@ struct OptionsStruct {
 + (nonnull instancetype)consumerWithOptions:(const OptionsStruct &)options;
 + (int)doThingWithOptions:(const OptionsStruct &)options;
 - (float)doOtherThingWithOptions:(const OptionsStruct &)options;
+- (void)consumeOptions:(OptionsStruct &&)options;
 
 @end
 
@@ -19,4 +20,5 @@ struct OptionsConsumerCxx {
   static OptionsConsumerCxx build(const OptionsStruct &options);
   static int doThing(const OptionsStruct &options);
   float doOtherThing(const OptionsStruct &options);
+  void consumeOptions(OptionsStruct &&options);
 };

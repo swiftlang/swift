@@ -21,7 +21,6 @@
 #include "swift/SIL/SILValue.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallBitVector.h"
-#include "llvm/Support/raw_ostream.h"
 
 namespace swift {
 
@@ -139,10 +138,23 @@ public:
     /// \endcode
     int parentIdx;
 
+    /// True if this location should be trated as "trivial" location.
+    /// This may differ from the location's type `isTrivial` property:
+    /// Conservatively treat enums, functions and opened existentials as trivial
+    /// (even if their types are not trivial). Memory locations of such types
+    /// can be missing destroys in case the enum is in fact a trivial case (like
+    /// `Optional.none`) or the concrete type of the opened existential is
+    /// trivial.
+    bool isTrivial;
+
     /// Returns true if the location with index \p idx is this location or a
     /// sub location of this location.
     bool isSubLocation(unsigned idx) const {
       return idx < subLocations.size() && subLocations.test(idx);
+    }
+
+    bool selfBitRepresentsUnknownSubFields() const {
+      return numFieldsNotCoveredBySubfields > 0;
     }
 
   private:
@@ -159,9 +171,9 @@ public:
     /// -1 means: not yet initialized.
     int numNonTrivialFieldsNotCovered = -1;
 
-    Location(SILValue val, unsigned index, int parentIdx = -1);
+    Location(SILValue val, bool isTrivial, unsigned index, int parentIdx = -1);
 
-    void updateFieldCounters(SILType ty, int increment);
+    void updateFieldCounters(SILType ty, int increment, MemoryLocations *locations);
   };
 
 private:
@@ -184,17 +196,11 @@ private:
   /// The bit-set of locations for which numNonTrivialFieldsNotCovered is > 0.
   Bits nonTrivialLocations;
 
-  /// If true, support init_enum_data_addr, unchecked_take_enum_data_addr,
-  /// init_existential_addr and open_existential_addr.
-  bool handleNonTrivialProjections;
-
-  /// If true, also analyze trivial memory locations.
-  bool handleTrivialLocations;
+  /// Cache for the `isTrivial` flags.
+  llvm::DenseMap<SILType, bool> trivialTypes;
 
 public:
-  MemoryLocations(bool handleNonTrivialProjections, bool handleTrivialLocations) :
-    handleNonTrivialProjections(handleNonTrivialProjections),
-    handleTrivialLocations(handleTrivialLocations) {}
+  MemoryLocations() {}
 
   MemoryLocations(const MemoryLocations &) = delete;
   MemoryLocations &operator=(const MemoryLocations &) = delete;
@@ -222,6 +228,16 @@ public:
   
   /// Returns the root location of \p index.
   const Location *getRootLocation(unsigned index) const;
+
+  /// Returns true if the location with a given \p index has any tracked
+  /// sub-locations.
+  bool hasSubLocations(unsigned index) const {
+    const Location &loc = locations[index];
+    // Either the location has sub-locations in addition to its "self" bit, or
+    // it's completely covered by its sub-locations, in which case the "self"
+    // bit is not set.
+    return loc.subLocations.count() > 1 || !loc.subLocations.test(index);
+  }
 
   /// Registers an address projection instruction for a location.
   void registerProjection(SILValue projection, unsigned locIdx) {
@@ -302,8 +318,17 @@ private:
     SingleValueInstruction *projection, unsigned parentLocIdx,unsigned fieldNr,
     SmallVectorImpl<SILValue> &collectedVals, SubLocationMap &subLocationMap);
 
+  unsigned addSubLocation(SingleValueInstruction *projection,
+                          unsigned parentLocIdx);
+
   /// Calculates Location::numFieldsNotCoveredBySubfields
   void initFieldsCounter(Location &loc);
+
+  /// Returns true if the `type` should be treated as trivial type.
+  /// See `Location::isTrivial`.
+  bool isTrivial(SILType type, SILFunction *inFunction);
+
+  bool computeIsTrivial(SILType type, SILFunction *inFunction);
 };
 
 } // end swift namespace

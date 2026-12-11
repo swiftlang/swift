@@ -32,8 +32,9 @@ struct Options {
     _bridged.enableSimplificationFor(inst.bridged)
   }
 
-  func enableAddressDependencies() -> Bool {
-    _bridged.enableAddressDependencies()
+  /// False if the mandatory verification is disabled for `function`, e.g. with `-sil-verify-none`.
+  func enableMandatoryVerification(for function: Function) -> Bool {
+    _bridged.enableMandatoryVerification(function.bridged)
   }
 
   var noAllocations: Bool {
@@ -50,6 +51,10 @@ struct Options {
 
   func hasFeature(_ feature: BridgedFeature) -> Bool {
     _bridged.hasFeature(feature)
+  }
+
+  func shouldRemoveCondFail(withMessage message: StringRef, inFunction: StringRef) -> Bool {
+    _bridged.shouldRemoveCondFail(message._bridged, inFunction._bridged)
   }
 
   // The values for the assert_configuration call are:

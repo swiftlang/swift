@@ -21,7 +21,7 @@ import _Concurrency
 
 class Klass {}
 
-class NonSendableKlass { // expected-note 4{{}}
+class NonSendableKlass { // expected-note 4{{class 'NonSendableKlass' does not conform to the 'Sendable' protocol}}
   var klass: Klass
 
   func asyncCall() async
@@ -86,7 +86,6 @@ case some(T)
 }
 
 sil @swift_asyncLet_get : $@convention(thin) @async (Builtin.RawPointer, Builtin.RawPointer) -> ()
-sil @swift_asyncLet_finish : $@convention(thin) @async (Builtin.RawPointer, Builtin.RawPointer) -> ()
 
 @MainActor
 struct MainActorIsolatedStruct {
@@ -101,6 +100,18 @@ enum MainActorIsolatedEnum {
 
 actor MyActor {
   var klass: NonSendableKlass { get set }
+}
+
+actor CustomActorInstance {}
+
+@globalActor
+struct CustomActor {
+  static let shared: CustomActorInstance
+}
+
+class NonisolatedClassWithMixedFields {
+  @MainActor var mainField: NonSendableKlass
+  @CustomActor var customField: NonSendableKlass
 }
 
 sil @beginApplyMultipleResultCallee : $@yield_once @convention(thin) () -> (@yields @guaranteed NonSendableKlass, @yields @guaranteed NonSendableKlass)
@@ -118,8 +129,8 @@ bb0(%0 : $*{ var NonSendableKlass }):
 
   %f = function_ref @transferIndirect : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f<NonSendableKlass>(%3) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing races in between code in the current isolation context and global actor '<null>'-isolated uses}}
   destroy_value %1 : ${ var NonSendableKlass }
 
   %9999 = tuple ()
@@ -134,7 +145,7 @@ bb0:
 
   %1 = alloc_stack $NonSendableKlass
   %f = function_ref @transferIndirectWithOutResult : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> @out τ_0_0
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f<NonSendableKlass>(%1, %0) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> @out τ_0_0 // expected-warning {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f<NonSendableKlass>(%1, %0) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> @out τ_0_0 // expected-warning {{non-Sendable 'NonSendableKlass'-typed result can not be returned from global actor '<null>'-isolated function to nonisolated context; this is an error in the Swift 6 language mode}}
 
   %useIndirect = function_ref @useIndirect : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
   apply %useIndirect<NonSendableKlass>(%1) : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
@@ -156,7 +167,7 @@ bb0:
 
   %1 = alloc_stack $NonSendableKlass
   %f = function_ref @transferIndirectWithOutResult : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> @out τ_0_0
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f<NonSendableKlass>(%1, %0) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> @out τ_0_0 // expected-warning {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f<NonSendableKlass>(%1, %0) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> @out τ_0_0 // expected-warning {{non-Sendable 'NonSendableKlass'-typed result can not be returned from global actor '<null>'-isolated function to nonisolated context; this is an error in the Swift 6 language mode}}
 
   // We do not error here on use after send since %1 is already isolated to the
   // same global actor as transferIndirect which is not considered to be a
@@ -194,36 +205,12 @@ bb0:
   hop_to_executor %0 : $Optional<Builtin.Executor>
   %12 = load [copy] %2 : $*NonSendableKlass
   destroy_value %12 : $NonSendableKlass
-  %14 = function_ref @swift_asyncLet_finish : $@convention(thin) @async (Builtin.RawPointer, Builtin.RawPointer) -> ()
-  %15 = apply %14(%8, %3) : $@convention(thin) @async (Builtin.RawPointer, Builtin.RawPointer) -> ()
+  %15 = builtin "finishAsyncLet"(%8, %3) : $()
   hop_to_executor %0 : $Optional<Builtin.Executor>
   %17 = builtin "endAsyncLetLifetime"(%8 : $Builtin.RawPointer) : $()
   dealloc_stack %2 : $*NonSendableKlass
   %19 = tuple ()
   return %19 : $()
-}
-
-// Dead block crasher
-//
-// We used to crash here since we attempted to process /all/ blocks for
-// diagnostic even for non-dead blocks. This is a problem since the dataflow
-// uses a reverse post order traversal to get quick convergence and that skips
-// dead blocks.
-sil [ossa] @dead_block_crasher : $@convention(thin) @async () -> () {
-bb0:
-  %0 = function_ref @constructNonSendableKlass : $@convention(thin) () -> @owned NonSendableKlass
-  %1 = apply %0() : $@convention(thin) () -> @owned NonSendableKlass
-  br bb1
-
-bbDeadBlock:
-  %transfer = function_ref @transferNonSendableKlass : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transfer(%1) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  br bb1
-
-bb1:
-  destroy_value %1 : $NonSendableKlass
-  %9999 = tuple ()
-  return %9999 : $()
 }
 
 sil [ossa] @synchronous_returns_transferring : $@convention(method) (@guaranteed NonSendableStruct) -> @sil_sending @owned NonSendableKlass {
@@ -232,7 +219,7 @@ bb0(%0 : @guaranteed $NonSendableStruct):
   %2 = struct_extract %0 : $NonSendableStruct, #NonSendableStruct.ns
   %3 = copy_value %2 : $NonSendableKlass
   return %3 : $NonSendableKlass // expected-warning {{sending 'myname.ns' risks causing data races}}
-  // expected-note @-1 {{task-isolated 'myname.ns' cannot be a 'sending' result. task-isolated uses may race with caller uses}}
+  // expected-note @-1 {{'myname.ns' cannot be a 'sending' result. Code in the current task may race with caller uses}}
 }
 
 sil [ossa] @synchronous_returns_transferring_globalactor_struct_structextract : $@convention(method) (@guaranteed MainActorIsolatedStruct) -> @sil_sending @owned NonSendableKlass {
@@ -246,7 +233,7 @@ bb0(%0 : @guaranteed $MainActorIsolatedStruct):
 
 sil [ossa] @synchronous_returns_transferring_globalactor_struct_structelementaddr : $@convention(method) (@in_guaranteed MainActorIsolatedStruct) -> @sil_sending @owned NonSendableKlass {
 bb0(%0 : $*MainActorIsolatedStruct):
-  debug_value %0 : $*MainActorIsolatedStruct, var, name "myname"
+  debug_value %0 : $*MainActorIsolatedStruct, var, name "myname", expr op_deref
   %2 = struct_element_addr %0 : $*MainActorIsolatedStruct, #MainActorIsolatedStruct.ns
   %3 = load [copy] %2 : $*NonSendableKlass
   return %3 : $NonSendableKlass // expected-warning {{sending 'myname.ns' risks causing data races}}
@@ -264,7 +251,7 @@ bb0(%0 : @guaranteed $MainActorIsolatedEnum):
 
 sil [ossa] @synchronous_returns_transferring_globalactor_enum_uncheckedtakeenumdataaddr : $@convention(method) (@in MainActorIsolatedEnum) -> @sil_sending @owned NonSendableKlass {
 bb0(%0 : $*MainActorIsolatedEnum):
-  debug_value %0 : $*MainActorIsolatedEnum, var, name "myname"
+  debug_value %0 : $*MainActorIsolatedEnum, var, name "myname", expr op_deref
   %2 = unchecked_take_enum_data_addr %0 : $*MainActorIsolatedEnum, #MainActorIsolatedEnum.second!enumelt
   %3 = load [take] %2 : $*NonSendableKlass
   return %3 : $NonSendableKlass // expected-warning {{sending 'myname.second' risks causing data races}}
@@ -297,8 +284,8 @@ bb0(%0 : @guaranteed $MyActor):
   %3 = class_method %0 : $MyActor, #MyActor.klass!getter : (isolated MyActor) -> () -> NonSendableKlass, $@convention(method) (@sil_isolated @guaranteed MyActor) -> @owned NonSendableKlass
   %4 = apply %3(%0) : $@convention(method) (@sil_isolated @guaranteed MyActor) -> @owned NonSendableKlass
   %5 = class_method %4 : $NonSendableKlass, #NonSendableKlass.asyncCall : (NonSendableKlass) -> () async -> (), $@convention(method) @async (@guaranteed NonSendableKlass) -> ()
-  %6 = apply [caller_isolation=nonisolated] [callee_isolation=actor_instance] %5(%4) : $@convention(method) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  %6 = apply [caller_isolation=nonisolated] [callee_isolation=actor_instance] %5(%4) : $@convention(method) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending 'self'-isolated value of non-Sendable type 'NonSendableKlass' to actor-isolated instance method 'asyncCall()' risks causing races in between 'self'-isolated and actor-isolated uses}}
   destroy_value %4 : $NonSendableKlass
   hop_to_executor %0 : $MyActor
   %9 = tuple ()
@@ -319,8 +306,8 @@ bb0(%0 : @guaranteed $MyActor):
   %11 = alloc_stack $NonSendableKlass
   %12 = store_borrow %6 to %11 : $*NonSendableKlass
   %13 = function_ref @transferIndirect : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
-  %14 = apply [caller_isolation=actor_instance] [callee_isolation=global_actor] %13<NonSendableKlass>(%12) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  %14 = apply [caller_isolation=actor_instance] [callee_isolation=global_actor] %13<NonSendableKlass>(%12) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending 'self'-isolated value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing races in between 'self'-isolated and global actor '<null>'-isolated uses}}
   end_borrow %12 : $*NonSendableKlass
   dealloc_stack %11 : $*NonSendableKlass
   hop_to_executor %0 : $MyActor
@@ -353,8 +340,7 @@ bb0:
   %26 = function_ref @swift_asyncLet_get : $@convention(thin) @async (Builtin.RawPointer, Builtin.RawPointer) -> ()
   %27 = apply %26(%15, %8) : $@convention(thin) @async (Builtin.RawPointer, Builtin.RawPointer) -> ()
   %29 = load [trivial] %7 : $*Int
-  %30 = function_ref @swift_asyncLet_finish : $@convention(thin) @async (Builtin.RawPointer, Builtin.RawPointer) -> ()
-  %31 = apply %30(%15, %8) : $@convention(thin) @async (Builtin.RawPointer, Builtin.RawPointer) -> ()
+  %31 = builtin "finishAsyncLet"(%15, %8) : $()
   %33 = builtin "endAsyncLetLifetime"(%15 : $Builtin.RawPointer) : $()
   destroy_value %14 : $@noescape @async @callee_guaranteed @substituted <τ_0_0> () -> (@out τ_0_0, @error any Error) for <Int>
   destroy_value %13 : $@async @callee_guaranteed @substituted <τ_0_0> () -> (@out τ_0_0, @error any Error) for <Int>
@@ -398,7 +384,7 @@ bb0:
 
   apply [caller_isolation=nonisolated] [callee_isolation=actor_instance] %useValue(%3) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
   // expected-warning @-1 {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races}}
-  // expected-note @-2 {{}}
+  // expected-note @-2 {{sending global actor '<null>'-isolated value of non-Sendable type 'NonSendableKlass' to actor-isolated callee risks causing races in between global actor '<null>'-isolated and actor-isolated uses}}
 
   destroy_value %3
 
@@ -422,7 +408,7 @@ bb0:
 
   apply [caller_isolation=global_actor] [callee_isolation=actor_instance] %useValue(%3) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
   // expected-warning @-1 {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races}}
-  // expected-note @-2 {{}}
+  // expected-note @-2 {{sending global actor '<null>'-isolated value of non-Sendable type 'NonSendableKlass' to actor-isolated callee risks causing races in between global actor '<null>'-isolated and actor-isolated uses}}
 
   destroy_value %3
 
@@ -465,6 +451,17 @@ bb0:
   %0 = function_ref @beginApplyMultipleResultCallee : $@yield_once @convention(thin) () -> (@yields @guaranteed NonSendableKlass, @yields @guaranteed NonSendableKlass)
   (%1, %2, %3) = begin_apply %0() : $@yield_once @convention(thin) () -> (@yields @guaranteed NonSendableKlass, @yields @guaranteed NonSendableKlass)
   end_apply %3 as $()
+  %9999 = tuple ()
+  return %9999 : $()
+}
+
+sil [ossa] @regionMergeAssignMismerge : $@convention(thin) (@guaranteed NonisolatedClassWithMixedFields) -> () {
+bb0(%0 : @guaranteed $NonisolatedClassWithMixedFields):
+  debug_value %0 : $NonisolatedClassWithMixedFields, var, name "self"
+  %1 = ref_element_addr %0 : $NonisolatedClassWithMixedFields, #NonisolatedClassWithMixedFields.mainField // expected-note {{'self.mainField' is exposed to main actor-isolated code}}
+  %2 = load [copy] %1
+  %3 = ref_element_addr %0 : $NonisolatedClassWithMixedFields, #NonisolatedClassWithMixedFields.customField // expected-note {{'self.customField' is exposed to global actor 'CustomActor'-isolated code}}
+  store %2 to [assign] %3 // expected-warning {{assignment could allow for references between values exposed to main actor-isolated code and global actor 'CustomActor'-isolated code risking data races}}
   %9999 = tuple ()
   return %9999 : $()
 }

@@ -23,10 +23,28 @@ extension LoadInst : OnoneSimplifiable, SILCombineSimplifiable {
     if optimizeLoadFromEmptyCollection(context) {
       return
     }
+    if optimizeLoadFromStoreBorrow(context) {
+      return
+    }
     if replaceLoadOfGlobalLet(context) {
       return
     }
-    removeIfDead(context)
+    if replaceLoadOfEmptyType(context) {
+      return
+    }
+    if replaceTrivialLoadOfAddrCast(context) {
+      return
+    }
+    if replaceReferenceLoadOfMetatypeAddrCast(context) {
+      return
+    }
+    if tryRemoveAddressCast(context) {
+      return
+    }
+    if removeIfDead(context) {
+      return
+    }
+    _ = tryConvertToDestroyAddr(context)
   }
 
   /// ```
@@ -41,9 +59,14 @@ extension LoadInst : OnoneSimplifiable, SILCombineSimplifiable {
   private func optimizeLoadOfAddrUpcast(_ context: SimplifyContext) -> Bool {
     if let uac = address as? UncheckedAddrCastInst,
        uac.type.isExactSuperclass(of: uac.fromAddress.type),
-       uac.type != uac.fromAddress.type {
+       uac.type != uac.fromAddress.type,
+       // Skip if triviality differs (e.g. archetype bound by a trivial C++
+       // foreign reference type): the load's ownership wouldn't match the
+       // source type.
+       uac.fromAddress.type.isTrivial(in: parentFunction) ==
+         uac.type.isTrivial(in: parentFunction) {
 
-      operand.set(to: uac.fromAddress, context)
+      addressOperand.set(to: uac.fromAddress, context)
       let builder = Builder(before: self, context)
       let newLoad = builder.createLoad(fromAddress: uac.fromAddress, ownership: loadOwnership)
       let cast = builder.createUpcast(from: newLoad, to: type)
@@ -75,7 +98,7 @@ extension LoadInst : OnoneSimplifiable, SILCombineSimplifiable {
        index < stringLiteral.value.count {
 
       let builder = Builder(before: self, context)
-      let charLiteral = builder.createIntegerLiteral(Int(stringLiteral.value[index]), type: type)
+      let charLiteral = builder.createIntegerLiteral(stringLiteral.value[index], type: type)
       uses.replaceAll(with: charLiteral, context)
       context.erase(instruction: self)
       return true
@@ -96,6 +119,32 @@ extension LoadInst : OnoneSimplifiable, SILCombineSimplifiable {
     return false
   }
 
+  /// Replaces a `load` of a `store_borrow`:
+  /// ```
+  ///   %1 = alloc_stack $T
+  ///   %2 = store_borrow %0 to %1
+  ///   %3 = load [copy] %2
+  /// ```
+  /// ->
+  /// ```
+  ///   %1 = alloc_stack $T
+  ///   %2 = store_borrow %0 to %1
+  ///   %3 = copy_value %0
+  /// ```
+  private func optimizeLoadFromStoreBorrow(_ context: SimplifyContext) -> Bool {
+    let accessPath = address.accessPath
+    guard case .storeBorrow(let storeBorrow) = accessPath.base,
+          accessPath.projectionPath.isMaterializable
+    else {
+      return false
+    }
+
+    let builder = Builder(before: self, context)
+    let v = storeBorrow.source.createProjectionAndCopy(path: accessPath.projectionPath, builder: builder)
+    replace(with: v, context)
+    return true
+  }
+
   /// The load of a global let variable is replaced by its static initializer value.
   private func replaceLoadOfGlobalLet(_ context: SimplifyContext) -> Bool {
     guard let globalInitVal = getGlobalInitValue(address: address, context) else {
@@ -104,15 +153,133 @@ extension LoadInst : OnoneSimplifiable, SILCombineSimplifiable {
     if !globalInitVal.canBeCopied(into: parentFunction, context) {
       return false
     }
-    var cloner = StaticInitCloner(cloneBefore: self, context)
+    var cloner = Cloner(cloneBefore: self, context)
     defer { cloner.deinitialize() }
 
-    let initVal = cloner.clone(globalInitVal)
+    let initVal = cloner.cloneRecursively(globalInitValue: globalInitVal)
 
     uses.replaceAll(with: initVal, context)
     // Also erases a builtin "once" on which the global_addr depends on. This is fine
     // because we only replace the load if the global init function doesn't have any side effect.
     transitivelyErase(load: self, context)
+    return true
+  }
+
+  /// Replaces a `load` of an "empty" type, e.g. an empty tuple:
+  /// ```
+  ///   %1 = load [trivial %0 : $*()
+  /// ```
+  /// ->
+  /// ```
+  ///   %1 = tuple ()
+  /// ```
+  private func replaceLoadOfEmptyType(_ context: SimplifyContext) -> Bool {
+    guard type.isEmpty(in: parentFunction),
+          // Avoid generating a `struct`, using e.g. an open pack element type, before the type is defined.
+          !type.hasLocalArchetype,
+          // We cannot remove a `load [take]` of an empty non-copyable type, because that would
+          // violate memory lifetime. Note that a non-copyable empty type is not trivial.
+          !type.isMoveOnly
+    else {
+      return false
+    }
+
+    let emptyValue = createEmptyAggregate(ofType: type, before: self, context)
+    replace(with: emptyValue, context)
+    return true
+  }
+
+  /// Replaces a `load [trivial]` from an `unchecked_addr_cast` between two trivial types:
+  /// ```
+  ///   %1 = unchecked_addr_cast %0 : $*SrcType to $*DstType
+  ///   %2 = load [trivial] %1
+  /// ```
+  /// with a load from the original address followed by a value cast:
+  /// ```
+  ///   %1 = load [trivial] %0 : $*SrcType
+  ///   %2 = unchecked_trivial_bit_cast %1 to $DstType
+  /// ```
+  private func replaceTrivialLoadOfAddrCast(_ context: SimplifyContext) -> Bool {
+    guard loadOwnership == .trivial,
+          let addrCast = address as? UncheckedAddrCastInst,
+          addrCast.type != addrCast.fromAddress.type,
+          addrCast.fromAddress.type.objectType.isTrivial(in: parentFunction),
+          let fromSize = addrCast.fromAddress.type.objectType.getStaticSize(context: context),
+          let toSize = addrCast.type.objectType.getStaticSize(context: context),
+          fromSize == toSize,
+          let fromAlignment = addrCast.fromAddress.type.objectType.getStaticAlignment(context: context),
+          let toAlignment = addrCast.type.objectType.getStaticAlignment(context: context),
+          fromAlignment == toAlignment
+    else {
+      return false
+    }
+    let builder = Builder(before: self, context)
+    let newLoad = builder.createLoad(fromAddress: addrCast.fromAddress, ownership: .trivial)
+    let cast = builder.createUncheckedTrivialBitCast(from: newLoad, to: type)
+    replace(with: cast, context)
+    return true
+  }
+
+  /// Replaces a load of a reference from an `unchecked_addr_cast` of a metatype address:
+  /// ```
+  ///   %1 = unchecked_addr_cast %0 : $*@thick AnyObject.Type to $*AnyObject
+  ///   %2 = load [copy] %1
+  /// ```
+  /// with a trivial load of the metatype followed by a value cast:
+  /// ```
+  ///   %1 = load [trivial] %0 : $*@thick AnyObject.Type
+  ///   %2 = unchecked_value_cast %1 to $AnyObject     // ownership: none
+  /// ```
+  /// Such code results from `unsafeBitCast(someClass.self, to: SomeRef.self)`.
+  /// This cast is only meaningful for Objective-C classes, whose class object is itself an
+  /// Objective-C object. The metatype of a native Swift class is _not_ a class instance.
+  /// The reference points to class metadata, which is immortal. Therefore the reference
+  /// doesn't need to be retained and released, which is expressed by the "none" ownership
+  /// of the forwarding `unchecked_value_cast`.
+  private func replaceReferenceLoadOfMetatypeAddrCast(_ context: SimplifyContext) -> Bool {
+    guard loadOwnership == .copy || loadOwnership == .take,
+          let addrCast = address as? UncheckedAddrCastInst,
+          addrCast.fromAddress.type.canonicalType.isMetatype ||
+            addrCast.fromAddress.type.canonicalType.isExistentialMetatype,
+          type.isReferenceCounted(in: parentFunction),
+          let fromSize = addrCast.fromAddress.type.objectType.getStaticSize(context: context),
+          let toSize = type.getStaticSize(context: context),
+          fromSize == toSize
+    else {
+      return false
+    }
+    let builder = Builder(before: self, context)
+    let newLoad = builder.createLoad(fromAddress: addrCast.fromAddress, ownership: .trivial)
+    let cast = builder.createUncheckedValueCast(from: newLoad, to: type)
+    replace(with: cast, context)
+    return true
+  }
+
+  /// Replaces address casts of heap objects
+  /// ```
+  ///   %1 = unchecked_addr_cast %0 : $*SomeClass to $*OtherClass
+  ///   %2 = load [copy] %1
+  /// ```
+  /// with ref-casts of the loaded value
+  /// ```
+  ///   %1 = load [copy] %0
+  ///   %2 = unchecked_ref_cast %1 : $SomeClass to $OtherClass
+  /// ```
+  private func tryRemoveAddressCast(_ context: SimplifyContext) -> Bool {
+    guard let addrCast = address.isAddressCastOfHeapObjects else {
+      return false
+    }
+    // Skip if triviality differs (e.g. archetype bound by a trivial C++
+    // foreign reference type): the load's ownership wouldn't match the
+    // source type.
+    if addrCast.fromAddress.type.isTrivial(in: parentFunction) !=
+       addrCast.type.isTrivial(in: parentFunction) {
+      return false
+    }
+    let builder = Builder(before: self, context)
+    let newLoad = builder.createLoad(fromAddress: addrCast.fromAddress, ownership: loadOwnership)
+    let cast = builder.createUncheckedRefCast(from: newLoad, to: addrCast.type.objectType)
+    replace(with: cast, context)
     return true
   }
 
@@ -122,8 +289,40 @@ extension LoadInst : OnoneSimplifiable, SILCombineSimplifiable {
     }
     var addr = address
 
+    // The `struct_extract`s which are not matched with a `struct`, yet.
+    var structExtractPath = SmallProjectionPath()
+
     // Find the root object of the load-address.
     while true {
+      switch addr {
+      case let loadBorrow as LoadBorrowInst:
+        // The loaded value is the same as the value hint, e.g.
+        //   store %1 to [init] %0
+        //   %2 = load_borrow %0, value_hint %1
+        guard let valueHint = loadBorrow.valueHint else {
+          return false
+        }
+        addr = valueHint
+        continue
+      case let uo as UncheckedOwnershipInst:
+        addr = uo.operand.value
+        continue
+      case let se as StructExtractInst:
+        structExtractPath = structExtractPath.push(.structField, index: se.fieldIndex)
+        addr = se.struct
+        continue
+      case let si as StructInst:
+        guard let (fieldIndex, remainingPath) = structExtractPath.pop(kind: .structField) else {
+          return false
+        }
+        structExtractPath = remainingPath
+        addr = si.operands[fieldIndex].value
+        continue
+      default:
+        if !structExtractPath.isEmpty {
+          return false
+        }
+      }
       switch addr {
       case let ga as GlobalAddrInst:
         switch ga.global.name {
@@ -191,27 +390,39 @@ extension LoadInst : OnoneSimplifiable, SILCombineSimplifiable {
   }
 
   /// Removes the `load [copy]` if the loaded value is just destroyed.
-  private func removeIfDead(_ context: SimplifyContext) {
+  private func removeIfDead(_ context: SimplifyContext) -> Bool {
     if loadOwnership == .copy,
-       loadedValueIsDead(context) {
-      for use in uses {
-        context.erase(instruction: use.instruction)
-      }
-      context.erase(instruction: self)
+       let destroy = next as? DestroyValueInst,
+       uses.singleUse?.instruction == destroy
+    {
+      context.erase(instructionIncludingAllUsers: self)
+      return true
     }
+    return false
   }
 
-  private func loadedValueIsDead(_ context: SimplifyContext) -> Bool {
-    if context.preserveDebugInfo {
-      return !uses.contains { !($0.instruction is DestroyValueInst) }
-    } else {
-      return !uses.ignoreDebugUses.contains { !($0.instruction is DestroyValueInst) }
+  private func tryConvertToDestroyAddr(_ context: SimplifyContext) -> Bool {
+    if loadOwnership == .take,
+       let destroy = next as? DestroyValueInst,
+       uses.singleUse?.instruction == destroy
+    {
+      Builder(before: self, context).createDestroyAddr(address: address)
+      context.erase(instructionIncludingAllUsers: self)
+      return true
     }
+    return false
+  }
+}
+
+extension LoadInst : DebugReconstructionBlockSimplifiable {
+  /// Only fold `load undef` to `undef`.
+  func simplifyForDebugReconstructionBlock(_ context: SimplifyContext) {
+    foldUndefOperands(context)
   }
 }
 
 /// Returns the init value of a global which is loaded from `address`.
-private func getGlobalInitValue(address: Value, _ context: SimplifyContext) -> Value? {
+func getGlobalInitValue(address: Value, _ context: SimplifyContext) -> Value? {
   switch address {
   case let gai as GlobalAddrInst:
     if gai.global.isLet {
@@ -291,14 +502,21 @@ private func globalLoadedViaAddressor(pointer: Value) -> GlobalVariable? {
   return nil
 }
 
-private func transitivelyErase(load: LoadInst, _ context: SimplifyContext) {
+func transitivelyErase(load: SingleValueInstruction, _ context: SimplifyContext) {
   var inst: SingleValueInstruction = load
   while inst.uses.isEmpty {
-    if inst.operands.count != 1 {
+    let operand: Value
+    if let loadBorrow = inst as? LoadBorrowInst {
+      // Ignore the optional value hint operand.
+      operand = loadBorrow.address
+    } else if inst.operands.count == 1 {
+      operand = inst.operands[0].value
+    } else {
       context.erase(instruction: inst)
       return
     }
-    guard let operandInst = inst.operands[0].value as? SingleValueInstruction else {
+    guard let operandInst = operand as? SingleValueInstruction else {
+      context.erase(instruction: inst)
       return
     }
     context.erase(instruction: inst)
@@ -306,7 +524,7 @@ private func transitivelyErase(load: LoadInst, _ context: SimplifyContext) {
   }
 }
 
-private extension Value {
+extension Value {
   func canBeCopied(into function: Function, _ context: SimplifyContext) -> Bool {
     // Can't use `ValueSet` because the this value is inside a global initializer and
     // not inside a function.
@@ -323,7 +541,7 @@ private extension Value {
         return false
       }
       if let fri = value as? FunctionRefInst {
-        if function.isAnySerialized, 
+        if function.isAnySerialized,
            !fri.referencedFunction.hasValidLinkageForFragileRef(function.serializedKind)
         {
           return false
@@ -359,6 +577,18 @@ private extension Value {
        let object = initval as? ObjectInst
     {
       return object
+    }
+    return nil
+  }
+}
+
+extension Value {
+  var isAddressCastOfHeapObjects: UncheckedAddrCastInst? {
+    if let addrCast = self as? UncheckedAddrCastInst,
+       addrCast.fromAddress.type.isHeapObjectReferenceType,
+       addrCast.type.isHeapObjectReferenceType
+    {
+      return addrCast
     }
     return nil
   }
@@ -448,3 +678,22 @@ private func getGlobalInitialization(
   return nil
 }
 
+private func createEmptyAggregate(ofType type: Type, before instruction: Instruction, _ context: SimplifyContext) -> Value {
+  if type.isTuple {
+    let elements = type.tupleElements.map { elementType in
+      createEmptyAggregate(ofType: elementType, before: instruction, context)
+    }
+    return Builder(before: instruction, context).createTuple(type: type, elements: elements)
+  }
+  if type.isStruct,
+     let fields = type.getNominalFields(in: instruction.parentFunction)
+  {
+    let elements = fields.map { elementType in
+      createEmptyAggregate(ofType: elementType, before: instruction, context)
+    }
+    return Builder(before: instruction, context).createStruct(type: type, elements: elements)
+  }
+  // This shouldn't happen because there are no other possibilities than empty tuples and empty structs.
+  // However, let's handle this case to be on the safe side.
+  return Undef.get(type: type, context)
+}

@@ -1,4 +1,4 @@
-@unsafe public struct PointerType { } // expected-note{{'PointerType' declared here}}
+@unsafe public struct PointerType { }
 
 public typealias UnsafeTypeAlias = PointerType
 

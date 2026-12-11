@@ -17,10 +17,10 @@
 // RUN: %FileCheck --check-prefix=INTERFACE %s < %t/Inherited.swiftinterface
 //
 // INTERFACE: public class Base {
-// INTERFACE:   public init(x: Swift.Int = 45, y: Swift.Int = 98)
+// INTERFACE:   public init(x: Swift::Int = 45, y: Swift::Int = 98)
 // INTERFACE: }
-// INTERFACE: public class Derived : Inherited.Base {
-// INTERFACE:   override public init(x: Swift.Int = super, y: Swift.Int = super)
+// INTERFACE: public class Derived : Inherited::Base {
+// INTERFACE:   override public init(x: Swift::Int = super, y: Swift::Int = super)
 // INTERFACE: }
 
 // 4) Generate a main.swift file that uses the 'Inherited' library and makes use
@@ -33,7 +33,7 @@
 // 5) Build and run the executable, checking the defaulted arguments resulted in
 //    the correct values being stored
 //
-// RUN: %target-build-swift -I%t -L%t -lInherited -o %t/main %target-rpath(%t) %t/main.swift -swift-version 5
+// RUN: %target-build-swift -I%t -L%t -lInherited -o %t/main %target-rpath(%t) %t/main.swift
 // RUN: %target-codesign %t/main %t/%target-library-name(Inherited)
 // RUN: %target-run %t/main %t/%target-library-name(Inherited) | %FileCheck --check-prefix=OUTPUT %s
 //

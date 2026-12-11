@@ -23,7 +23,6 @@
 #include "swift/AST/ASTWalker.h"
 #include "swift/AST/NameLookup.h"
 #include "swift/AST/NameLookupRequests.h"
-#include "swift/AST/ParameterList.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Sema/ConstraintSystem.h"
@@ -31,9 +30,6 @@
 #include "swift/Sema/SolutionResult.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
-#include <iterator>
-#include <map>
-#include <memory>
 #include <tuple>
 #include <utility>
 
@@ -120,13 +116,19 @@ protected:
     return recordVar(PB, container);
   }
 
+  Type makePlaceholderVarType(VarDecl *var) {
+    auto *repr = new (ctx) PlaceholderTypeRepr(var->getLoc());
+    return PlaceholderType::get(ctx, repr);
+  }
+
   VarDecl *buildPlaceholderVar(SourceLoc loc,
                                SmallVectorImpl<ASTNode> &container,
                                Type type = Type(), Expr *initExpr = nullptr) {
     auto *var = builder.buildVar(loc);
+    if (!type)
+      type = makePlaceholderVarType(var);
     Pattern *placeholder = TypedPattern::createImplicit(
-        ctx, NamedPattern::createImplicit(ctx, var),
-        type ? type : PlaceholderType::get(ctx, var));
+        ctx, NamedPattern::createImplicit(ctx, var), type);
     auto *PB = PatternBindingDecl::createImplicit(
         ctx, StaticSpellingKind::None, placeholder, /*init=*/initExpr, dc,
         var->getStartLoc());
@@ -173,7 +175,7 @@ protected:
         element = thenStmt->getResult();
     }
 
-    if (auto *decl = element.dyn_cast<Decl *>()) {
+    if (auto *decl = dyn_cast<Decl *>(element)) {
       switch (decl->getKind()) {
       case DeclKind::PatternBinding:
       case DeclKind::Var:
@@ -187,7 +189,7 @@ protected:
       llvm_unreachable("Unhandled case in switch!");
     }
 
-    if (auto *stmt = element.dyn_cast<Stmt *>()) {
+    if (auto *stmt = dyn_cast<Stmt *>(element)) {
       // Throw is allowed as is.
       if (auto *throwStmt = dyn_cast<ThrowStmt>(stmt)) {
         newBody.push_back(throwStmt);
@@ -216,7 +218,7 @@ protected:
       return std::nullopt;
     }
 
-    auto *expr = element.get<Expr *>();
+    auto *expr = cast<Expr *>(element);
     if (auto *SVE = dyn_cast<SingleValueStmtExpr>(expr)) {
       // This should never be treated as an expression in a result builder, it
       // should have statement semantics.
@@ -269,12 +271,7 @@ protected:
     for (auto element : braceStmt->getElements()) {
       if (auto unsupported =
               transformBraceElement(element, newBody, buildBlockArguments)) {
-        // When in code completion mode, simply ignore unsported constructs to
-        // get results for anything that's unrelated to the unsupported
-        // constructs.
-        if (!ctx.CompletionCallback) {
-          return failTransform(*unsupported);
-        }
+        return failTransform(*unsupported);
       }
     }
 
@@ -368,7 +365,7 @@ protected:
     } else {
       Expr *buildBlockResult = buildBlockVarRef.get();
       // Otherwise, it's a top-level brace and we need to synthesize
-      // a call to `buildFialBlock` if supported.
+      // a call to `buildFinalBlock` if supported.
       if (builder.supports(ctx.Id_buildFinalResult, {Identifier()})) {
         buildBlockResult =
             builder.buildCall(resultLoc, ctx.Id_buildFinalResult,
@@ -655,7 +652,7 @@ protected:
         caseStmt->getCaseLabelItems(),
         caseStmt->hasUnknownAttr() ? caseStmt->getStartLoc() : SourceLoc(),
         caseStmt->getItemTerminatorLoc(), cloneBraceWith(body, newBody),
-        caseStmt->getCaseBodyVariablesOrEmptyArray(), caseStmt->isImplicit(),
+        caseStmt->getCaseBodyVariables(), caseStmt->isImplicit(),
         caseStmt->getFallthroughStmt());
 
     return std::make_pair(caseVarRef.get(), newCase);
@@ -700,7 +697,7 @@ protected:
     // only when a solution is found.
     VarDecl *arrayVar = buildPlaceholderVar(
         startLoc, doBody,
-        ArraySliceType::get(PlaceholderType::get(ctx, forEachVar.get())),
+        ArraySliceType::get(makePlaceholderVarType(forEachVar.get())),
         ArrayExpr::create(ctx, /*LBrace=*/startLoc, /*Elements=*/{},
                           /*Commas=*/{}, /*RBrace=*/startLoc));
 
@@ -735,12 +732,11 @@ protected:
     auto *newForEach = new (ctx)
         ForEachStmt(forEachStmt->getLabelInfo(), forEachStmt->getForLoc(),
                     forEachStmt->getTryLoc(), forEachStmt->getAwaitLoc(),
-                    forEachStmt->getUnsafeLoc(),
-                    forEachStmt->getPattern(), forEachStmt->getInLoc(),
-                    forEachStmt->getParsedSequence(),
+                    forEachStmt->getUnsafeLoc(), forEachStmt->getPattern(),
+                    forEachStmt->getInLoc(), forEachStmt->getSequence(),
                     forEachStmt->getWhereLoc(), forEachStmt->getWhere(),
                     cloneBraceWith(forEachStmt->getBody(), newBody),
-                    forEachStmt->isImplicit());
+                    forEachStmt->getDeclContext(), forEachStmt->isImplicit());
 
     // For a body of new `do` statement that holds updated `for-in` loop
     // and epilog that consists of a call to `buildArray` that forms the
@@ -776,12 +772,14 @@ protected:
   UNSUPPORTED_STMT(Fail)
   UNSUPPORTED_STMT(PoundAssert)
   UNSUPPORTED_STMT(Case)
+  UNSUPPORTED_STMT(Opaque)
 
 #undef UNSUPPORTED_STMT
 
 private:
-  static bool isBuildableIfChainRecursive(IfStmt *ifStmt, unsigned &numPayloads,
-                                          bool &isOptional) {
+  static void checkBuildableIfChainRecursive(IfStmt *ifStmt,
+                                             unsigned &numPayloads,
+                                             bool &isOptional) {
     // The 'then' clause contributes a payload.
     ++numPayloads;
 
@@ -789,7 +787,7 @@ private:
     if (auto elseStmt = ifStmt->getElseStmt()) {
       // If it's 'else if', it contributes payloads recursively.
       if (auto elseIfStmt = dyn_cast<IfStmt>(elseStmt)) {
-        return isBuildableIfChainRecursive(elseIfStmt, numPayloads, isOptional);
+        checkBuildableIfChainRecursive(elseIfStmt, numPayloads, isOptional);
         // Otherwise it's just the one.
       } else {
         ++numPayloads;
@@ -799,8 +797,6 @@ private:
     } else {
       isOptional = true;
     }
-
-    return true;
   }
 
   static bool hasUnconditionalElse(IfStmt *ifStmt) {
@@ -815,8 +811,7 @@ private:
 
   bool isBuildableIfChain(IfStmt *ifStmt, unsigned &numPayloads,
                           bool &isOptional) {
-    if (!isBuildableIfChainRecursive(ifStmt, numPayloads, isOptional))
-      return false;
+    checkBuildableIfChainRecursive(ifStmt, numPayloads, isOptional);
 
     // If there's a missing 'else', we need 'buildOptional' to exist.
     if (isOptional && !builder.supportsOptional())
@@ -963,7 +958,7 @@ TypeChecker::applyResultBuilderBodyTransform(FuncDecl *func, Type builderType) {
     options |= ConstraintSystemFlags::DebugConstraints;
 
   auto resultInterfaceTy = func->getResultInterfaceType();
-  auto resultContextType = func->mapTypeIntoContext(resultInterfaceTy);
+  auto resultContextType = func->mapTypeIntoEnvironment(resultInterfaceTy);
 
   // Determine whether we're inferring the underlying type for the opaque
   // result type of this function.
@@ -989,13 +984,13 @@ TypeChecker::applyResultBuilderBodyTransform(FuncDecl *func, Type builderType) {
   // parameters to appear in the result builder type, because
   // the result builder type will only be used inside the body
   // of this decl; it's not part of the interface type.
-  builderType = func->mapTypeIntoContext(builderType);
+  builderType = func->mapTypeIntoEnvironment(builderType);
 
-  if (auto result = cs.matchResultBuilder(
-          func, builderType, resultContextType, resultConstraintKind,
-          /*contextualType=*/Type(),
-          cs.getConstraintLocator(func->getBody()))) {
-    if (result->isFailure())
+  {
+    auto result = cs.matchResultBuilder(
+        func, builderType, resultContextType, resultConstraintKind,
+        /*contextualType=*/Type(), cs.getConstraintLocator(func->getBody()));
+    if (!result || (*result == ConstraintSystem::SolutionKind::Error))
       return nullptr;
   }
 
@@ -1007,7 +1002,7 @@ TypeChecker::applyResultBuilderBodyTransform(FuncDecl *func, Type builderType) {
     cs.Options |= ConstraintSystemFlags::ForCodeCompletion;
     cs.solveForCodeCompletion(solutions);
 
-    CompletionContextFinder analyzer(target, func->getDeclContext());
+    CompletionContextFinder analyzer(target);
     if (analyzer.hasCompletion()) {
       filterSolutionsForCodeCompletion(solutions, analyzer);
       for (const auto &solution : solutions) {
@@ -1054,15 +1049,13 @@ TypeChecker::applyResultBuilderBodyTransform(FuncDecl *func, Type builderType) {
 
     case SolutionResult::Kind::UndiagnosedError:
       reportSolutionsToSolutionCallback(salvagedResult);
-      cs.diagnoseFailureFor(target);
+      cs.produceFallbackDiagnostic(target.getLoc());
       salvagedResult.markAsDiagnosed();
       return nullptr;
 
     case SolutionResult::Kind::TooComplex:
       reportSolutionsToSolutionCallback(salvagedResult);
-      func->diagnose(diag::expression_too_complex)
-        .highlight(func->getBodySourceRange());
-      salvagedResult.markAsDiagnosed();
+      cs.diagnoseTooComplex(func->getLoc(), salvagedResult);
       return nullptr;
     }
 
@@ -1106,7 +1099,7 @@ TypeChecker::applyResultBuilderBodyTransform(FuncDecl *func, Type builderType) {
   return nullptr;
 }
 
-std::optional<ConstraintSystem::TypeMatchResult>
+std::optional<ConstraintSystem::SolutionKind>
 ConstraintSystem::matchResultBuilder(AnyFunctionRef fn, Type builderType,
                                      Type bodyResultType,
                                      ConstraintKind bodyResultConstraintKind,
@@ -1119,9 +1112,11 @@ ConstraintSystem::matchResultBuilder(AnyFunctionRef fn, Type builderType,
   assert(!builderType->hasTypeParameter());
 
   if (InvalidResultBuilderBodies.count(fn)) {
-    (void)recordFix(IgnoreInvalidResultBuilderBody::create(
-        *this, getConstraintLocator(fn.getAbstractClosureExpr())));
-    return getTypeMatchSuccess();
+    (void)recordFix(
+        IgnoreInvalidResultBuilderBody::create(
+            *this, getConstraintLocator(fn.getAbstractClosureExpr())),
+        FixImpact::InvalidAST);
+    return SolutionKind::Solved;
   }
 
   // We have already pre-checked the result builder body. Technically, we
@@ -1132,14 +1127,16 @@ ConstraintSystem::matchResultBuilder(AnyFunctionRef fn, Type builderType,
   if (fn.bodyHasExplicitReturnStmt()) {
     // Diagnostic mode means that solver couldn't reach any viable
     // solution, so let's diagnose presence of a `return` statement
-    // in the closure body.
-    if (shouldAttemptFixes()) {
+    // in the closure body. Avoid doing this for completion since we need to
+    // continue solving the body.
+    if (shouldAttemptFixes() && !isForCodeCompletion()) {
       if (recordFix(IgnoreResultBuilderWithReturnStmts::create(
-              *this, builderType,
-              getConstraintLocator(fn.getAbstractClosureExpr()))))
-        return getTypeMatchFailure(locator);
+                        *this, builderType,
+                        getConstraintLocator(fn.getAbstractClosureExpr())),
+                    FixImpact::InvalidAST))
+        return SolutionKind::Error;
 
-      return getTypeMatchSuccess();
+      return SolutionKind::Solved;
     }
 
     // If the body has a return statement, suppress the transform but
@@ -1157,27 +1154,26 @@ ConstraintSystem::matchResultBuilder(AnyFunctionRef fn, Type builderType,
     auto *body = transform.apply(fn.getBody());
 
     if (auto unsupported = transform.getUnsupportedElement()) {
-      assert(!body || getASTContext().CompletionCallback);
+      assert(!body);
 
       // If we aren't supposed to attempt fixes, fail.
       if (!shouldAttemptFixes()) {
-        return getTypeMatchFailure(locator);
-      }
-
-      // If we're solving for code completion and the body contains the code
-      // completion location, skipping it won't get us to a useful solution so
-      // just bail.
-      if (isForCodeCompletion() &&
-          containsIDEInspectionTarget(fn.getBody())) {
-        return getTypeMatchFailure(locator);
+        return SolutionKind::Error;
       }
 
       // Record the first unhandled construct as a fix.
       if (recordFix(
               SkipUnhandledConstructInResultBuilder::create(
                   *this, unsupported, builder, getConstraintLocator(locator)),
-              /*impact=*/100)) {
-        return getTypeMatchFailure(locator);
+              /*impact=*/FixImpact::InvalidAST * 10)) {
+        return SolutionKind::Error;
+      }
+
+      // If we're solving for code completion and the body contains the code
+      // completion location, fall back to solving as a regular function body.
+      if (isForCodeCompletion() &&
+          containsIDEInspectionTarget(fn.getBody())) {
+        return std::nullopt;
       }
 
       if (auto *closure =
@@ -1185,7 +1181,7 @@ ConstraintSystem::matchResultBuilder(AnyFunctionRef fn, Type builderType,
         recordTypeVariablesAsHoles(getClosureType(closure));
       }
 
-      return getTypeMatchSuccess();
+      return SolutionKind::Solved;
     }
 
     transformedBody = std::make_pair(transform.getBuilderSelf(), body);
@@ -1216,9 +1212,9 @@ ConstraintSystem::matchResultBuilder(AnyFunctionRef fn, Type builderType,
   recordResultBuilderTransform(fn, std::move(transformInfo));
 
   if (generateConstraints(fn, transformInfo.transformedBody))
-    return getTypeMatchFailure(locator);
+    return SolutionKind::Error;
 
-  return getTypeMatchSuccess();
+  return SolutionKind::Solved;
 }
 
 void ConstraintSystem::recordResultBuilderTransform(AnyFunctionRef fn,
@@ -1296,9 +1292,7 @@ bool AnyFunctionRef::bodyHasExplicitReturnStmt() const {
     return false;
   }
 
-  auto &ctx = getAsDeclContext()->getASTContext();
-  return evaluateOrDefault(ctx.evaluator,
-                           BraceHasExplicitReturnStmtRequest{body}, false);
+  return body->hasExplicitReturnStmt(getAsDeclContext()->getASTContext());
 }
 
 void AnyFunctionRef::getExplicitReturnStmts(
@@ -1319,7 +1313,7 @@ ResultBuilderOpSupport TypeChecker::checkBuilderOpSupport(
 
   auto isUnavailable = [&](Decl *D) -> bool {
     auto loc = extractNearestSourceLoc(dc);
-    return getUnsatisfiedAvailabilityConstraint(D, dc, loc).has_value();
+    return getUnsatisfiedAvailabilityRestriction(D, dc, loc).has_value();
   };
 
   bool foundMatch = false;
@@ -1329,7 +1323,7 @@ ResultBuilderOpSupport TypeChecker::checkBuilderOpSupport(
   dc->lookupQualified(
       builderType, DeclNameRef(fnName),
       builderType->getAnyNominal()->getLoc(),
-      NL_QualifiedDefault | NL_ProtocolMembers | NL_IgnoreMissingImports,
+      {NLFlags::QualifiedDefault, NLFlags::ProtocolMembers, NLFlags::IgnoreMissingImports},
       foundDecls);
   for (auto decl : foundDecls) {
     if (auto func = dyn_cast<FuncDecl>(decl)) {

@@ -33,39 +33,12 @@
 SWIFT_BEGIN_NULLABILITY_ANNOTATIONS
 
 //===----------------------------------------------------------------------===//
-// MARK: BridgedIdentifier
-//===----------------------------------------------------------------------===//
-
-BridgedIdentifier::BridgedIdentifier(swift::Identifier ident)
-    : Raw(ident.getAsOpaquePointer()) {}
-
-swift::Identifier BridgedIdentifier::unbridged() const {
-  return swift::Identifier::getFromOpaquePointer(Raw);
-}
-
-bool BridgedIdentifier::getIsOperator() const {
-  return unbridged().isOperator();
-}
-
-//===----------------------------------------------------------------------===//
-// MARK: BridgedDeclBaseName
-//===----------------------------------------------------------------------===//
-
-BridgedDeclBaseName::BridgedDeclBaseName(swift::DeclBaseName baseName)
-  : Ident(baseName.Ident) {}
-
-swift::DeclBaseName BridgedDeclBaseName::unbridged() const {
-  return swift::DeclBaseName(Ident.unbridged());
-}
-
-//===----------------------------------------------------------------------===//
-// MARK: BridgedDeclBaseName
+// MARK: BridgedConsumedLookupResult
 //===----------------------------------------------------------------------===//
 
 BridgedConsumedLookupResult::BridgedConsumedLookupResult(
     swift::Identifier name, swift::SourceLoc sourceLoc, SwiftInt flag)
-    : Name(BridgedIdentifier(name)), NameLoc(BridgedSourceLoc(sourceLoc)),
-      Flag(flag) {}
+    : Name(name), NameLoc(swift::SourceLoc(sourceLoc)), Flag(flag) {}
 
 //===----------------------------------------------------------------------===//
 // MARK: BridgedDeclNameRef
@@ -87,10 +60,23 @@ swift::DeclNameRef BridgedDeclNameRef::unbridged() const {
 
 BridgedDeclNameLoc::BridgedDeclNameLoc(swift::DeclNameLoc loc)
     : LocationInfo(loc.LocationInfo),
-      NumArgumentLabels(loc.NumArgumentLabels) {}
+      NumArgumentLabels(loc.NumArgumentLabels),
+      HasModuleSelectorLoc(loc.HasModuleSelectorLoc) {}
 
 swift::DeclNameLoc BridgedDeclNameLoc::unbridged() const {
-  return swift::DeclNameLoc(LocationInfo, NumArgumentLabels);
+  return swift::DeclNameLoc(LocationInfo, NumArgumentLabels,
+                            HasModuleSelectorLoc);
+}
+
+//===----------------------------------------------------------------------===//
+// MARK: BridgedLangOptions
+//===----------------------------------------------------------------------===//
+
+BridgedLangOptions::BridgedLangOptions(const swift::LangOptions &langOpts)
+  : LangOpts(&langOpts) { }
+
+const swift::LangOptions &BridgedLangOptions::unbridged() const {
+  return *LangOpts;
 }
 
 //===----------------------------------------------------------------------===//
@@ -115,10 +101,10 @@ BridgedStringRef BridgedASTContext_allocateCopyString(BridgedASTContext bridged,
   return bridged.unbridged().AllocateCopy(cStr.unbridged());
 }
 
-#define IDENTIFIER_WITH_NAME(Name, _) \
-BridgedIdentifier BridgedASTContext_id_##Name(BridgedASTContext bridged) { \
-return bridged.unbridged().Id_##Name; \
-}
+#define IDENTIFIER_WITH_NAME(Name, _)                                          \
+  swift::Identifier BridgedASTContext_id_##Name(BridgedASTContext bridged) {   \
+    return bridged.unbridged().Id_##Name;                                      \
+  }
 #include "swift/AST/KnownIdentifiers.def"
 
 //===----------------------------------------------------------------------===//
@@ -164,13 +150,26 @@ bool BridgedSourceFile_isScriptMode(BridgedSourceFile sf) {
   return sf.unbridged()->isScriptMode();
 }
 
+void BridgedSourceFile_addTopLevelDecl(BridgedSourceFile sf, BridgedDecl decl) {
+  auto &file = sf.unbridged()->getOrCreateSynthesizedFile();
+  file.addTopLevelDecl(decl.unbridged());
+  file.getParentModule()->clearLookupCache();
+}
+
+BridgedNullableSourceFile
+BridgedFileUnit_castToSourceFile(BridgedFileUnit fileUnit) {
+  return llvm::dyn_cast<swift::SourceFile>(fileUnit.unbridged());
+}
+
 //===----------------------------------------------------------------------===//
 // MARK: BridgedDeclObj
 //===----------------------------------------------------------------------===//
 
-BridgedSourceLoc BridgedDeclObj::getLoc() const {
-  swift::SourceLoc sourceLoc = unbridged()->getLoc();
-  return BridgedSourceLoc(sourceLoc.getOpaquePointerValue());
+BridgedDeclObj::BridgedDeclObj(BridgedDecl decl)
+    : obj(static_cast<SwiftObject>(decl.unbridged())) {}
+
+swift::SourceLoc BridgedDeclObj::getLoc() const {
+  return unbridged()->getLoc();
 }
 
 BridgedDeclObj BridgedDeclObj::getModuleContext() const {
@@ -181,6 +180,26 @@ OptionalBridgedDeclObj BridgedDeclObj::getParent() const {
   return {unbridged()->getDeclContext()->getAsDecl()};
 }
 
+BridgedNullableDeclContext BridgedDeclObj::getDeclContext() const {
+  return {unbridged()->getDeclContext()};
+}
+
+BridgedDeclContext BridgedDeclObj::asGenericContext() const {
+  return {static_cast<swift::DeclContext *>(getAs<swift::GenericContext>())};
+}
+
+BridgedDeclContext BridgedDeclObj::asTopLevelCodeDecl() const {
+  return {static_cast<swift::DeclContext *>(getAs<swift::TopLevelCodeDecl>())};
+}
+
+BridgedDeclContext BridgedDeclObj::asModuleDecl() const {
+  return {static_cast<swift::DeclContext *>(getAs<swift::ModuleDecl>())};
+}
+
+void BridgedDeclObj::setImplicit() const {
+  unbridged()->setImplicit();
+}
+
 BridgedStringRef BridgedDeclObj::Type_getName() const {
   return getAs<swift::TypeDecl>()->getName().str();
 }
@@ -189,8 +208,12 @@ BridgedStringRef BridgedDeclObj::Value_getUserFacingName() const {
   return getAs<swift::ValueDecl>()->getBaseName().userFacingName();
 }
 
-BridgedSourceLoc BridgedDeclObj::Value_getNameLoc() const {
-  return BridgedSourceLoc(getAs<swift::ValueDecl>()->getNameLoc().getOpaquePointerValue());
+swift::SourceLoc BridgedDeclObj::Value_getNameLoc() const {
+  return getAs<swift::ValueDecl>()->getNameLoc();
+}
+
+swift::Identifier BridgedDeclObj::Value_getBaseIdentifier() const {
+  return getAs<swift::ValueDecl>()->getBaseIdentifier();
 }
 
 bool BridgedDeclObj::hasClangNode() const {
@@ -205,6 +228,18 @@ bool BridgedDeclObj::AbstractStorage_isConst() const {
   return getAs<swift::AbstractStorageDecl>()->isConstValue();
 }
 
+bool BridgedDeclObj::Var_isLet() const {
+  return getAs<swift::VarDecl>()->isLet();
+}
+
+bool BridgedDeclObj::Var_hasInitialValue() const {
+  return getAs<swift::VarDecl>()->getParentExecutableInitializer() != nullptr;
+}
+
+void BridgedDeclObj::Var_emitLetToVarNoteIfSimple() const {
+  getAs<swift::VarDecl>()->emitLetToVarNoteIfSimple(nullptr);
+}
+
 bool BridgedDeclObj::GenericType_isGenericAtAnyLevel() const {
   return getAs<swift::GenericTypeDecl>()->isGenericContext();
 }
@@ -213,12 +248,31 @@ bool BridgedDeclObj::NominalType_isGlobalActor() const {
   return getAs<swift::NominalTypeDecl>()->isGlobalActor();
 }
 
+bool BridgedDeclObj::NominalType_hasNonUniqueDefinition() const {
+  return getAs<swift::NominalTypeDecl>()->hasNonUniqueDefinition();
+}
+
 OptionalBridgedDeclObj BridgedDeclObj::NominalType_getValueTypeDestructor() const {
   return {getAs<swift::NominalTypeDecl>()->getValueTypeDestructor()};
 }
 
-bool BridgedDeclObj::Enum_hasRawType() const {
-  return getAs<swift::EnumDecl>()->hasRawType();
+SwiftInt BridgedDeclObj::NominalType_getNumStoredProperties() const {
+  return (SwiftInt)getAs<swift::NominalTypeDecl>()->getStoredProperties().size();
+}
+
+BridgedDeclObj BridgedDeclObj::NominalType_getStoredProperty(SwiftInt index) const {
+  return {getAs<swift::NominalTypeDecl>()->getStoredProperties()[index]};
+}
+
+BridgedASTType BridgedDeclObj::Enum_getRawType() const {
+  swift::Type rawTy = getAs<swift::EnumDecl>()->getRawType();
+  if (rawTy)
+    return {rawTy.getPointer()};
+  return {nullptr};
+}
+
+bool BridgedDeclObj::Enum_hasCasesUnavailableDuringLowering() const {
+  return getAs<swift::EnumDecl>()->hasCasesUnavailableDuringLowering();
 }
 
 bool BridgedDeclObj::Struct_hasUnreferenceableStorage() const {
@@ -229,22 +283,123 @@ BridgedASTType BridgedDeclObj::Class_getSuperclass() const {
   return {getAs<swift::ClassDecl>()->getSuperclass().getPointer()};
 }
 
+OptionalBridgedDeclObj BridgedDeclObj::Class_getSuperclassDecl() const {
+  return {getAs<swift::ClassDecl>()->getSuperclassDecl()};
+}
+
 BridgedDeclObj BridgedDeclObj::Class_getDestructor() const {
   return {getAs<swift::ClassDecl>()->getDestructor()};
+}
+
+BridgedDeclObj BridgedDeclObj::Accessor_getStorage() const {
+  return {getAs<swift::AccessorDecl>()->getStorage()};
+}
+
+bool BridgedDeclObj::Class_isForeign() const {
+  return getAs<swift::ClassDecl>()->isForeign();
 }
 
 bool BridgedDeclObj::ProtocolDecl_requiresClass() const {
   return getAs<swift::ProtocolDecl>()->requiresClass();
 }
 
+bool BridgedDeclObj::ProtocolDecl_isMarkerProtocol() const {
+  return getAs<swift::ProtocolDecl>()->isMarkerProtocol();
+}
+
+bool BridgedDeclObj::ProtocolDecl_isEligibleForFastCasting() const {
+  return getAs<swift::ProtocolDecl>()->isEligibleForFastCasting();
+}
+
+OptionalBridgedDeclObj BridgedDeclObj::ProtocolDecl_getSuperClassDecl() const {
+  return {getAs<swift::ProtocolDecl>()->getSuperclassDecl()};
+}
+
+SwiftInt BridgedDeclObj::ProtocolDecl_getNumInheritedProtocols() const {
+  auto *protocolDecl = getAs<swift::ProtocolDecl>();
+  return (SwiftInt)protocolDecl->getAllInheritedProtocols().size();
+}
+
+BridgedDeclObj BridgedDeclObj::ProtocolDecl_getInheritedProtocols(SwiftInt index) const {
+  auto *protocolDecl = getAs<swift::ProtocolDecl>();
+  return {protocolDecl->getAllInheritedProtocols()[index]};
+}
+
 bool BridgedDeclObj::AbstractFunction_isOverridden() const {
   return getAs<swift::AbstractFunctionDecl>()->isOverridden();
+}
+
+bool BridgedDeclObj::AbstractFunction_isDistributedWitnessWithAdHocSerializationRequirement() const {
+  return getAs<swift::AbstractFunctionDecl>()
+      ->isDistributedWitnessWithAdHocSerializationRequirement();
+}
+
+BridgedParameterList BridgedDeclObj::AbstractFunction_getParameterList() const {
+  return getAs<swift::AbstractFunctionDecl>()->getParameters();
+}
+
+bool BridgedDeclObj::Constructor_isInheritable() const {
+  return getAs<swift::ConstructorDecl>()->isInheritable();
+}
+
+bool BridgedDeclObj::Constructor_isFailable() const {
+  return getAs<swift::ConstructorDecl>()->isFailable();
 }
 
 bool BridgedDeclObj::Destructor_isIsolated() const {
   auto dd = getAs<swift::DestructorDecl>();
   auto ai = swift::getActorIsolation(dd);
   return ai.isActorIsolated();
+}
+
+bool BridgedDeclObj::EnumElementDecl_hasAssociatedValues() const {
+  return getAs<swift::EnumElementDecl>()->hasAssociatedValues();
+}
+
+BridgedParameterList BridgedDeclObj::EnumElementDecl_getParameterList() const {
+  return getAs<swift::EnumElementDecl>()->getParameterList();
+}
+
+BridgedStringRef BridgedDeclObj::EnumElementDecl_getNameStr() const {
+  return getAs<swift::EnumElementDecl>()->getNameStr();
+}
+
+BridgedASTType BridgedDeclObj::NominalType_getDeclaredInterfaceType() const {
+  return {
+      getAs<swift::NominalTypeDecl>()->getDeclaredInterfaceType().getPointer()};
+}
+
+BridgedASTType BridgedDeclObj::NominalType_getSelfInterfaceType() const {
+  return { getAs<swift::NominalTypeDecl>()->getSelfInterfaceType().getPointer()};
+}
+
+void BridgedDeclObj::NominalType_getAllProtocols(
+        void * _Nonnull resultArray,
+        void (* _Nonnull appendFn)(void * _Nonnull resultArray, BridgedDeclObj protocol)) const {
+  auto allProtocols = getAs<swift::NominalTypeDecl>()->getAllProtocols(/*sorted=*/ false);
+  for (auto *protoDecl : allProtocols) {
+    appendFn(resultArray, {protoDecl});
+  }
+}
+
+void BridgedDeclObj::GenericContext_setGenericSignature(BridgedGenericSignature genericSignature) const {
+  getAs<swift::GenericContext>()->setGenericSignature(genericSignature.unbridged());
+}
+
+void BridgedDeclObj::ValueDecl_setAccess(swift::AccessLevel accessLevel) const {
+  getAs<swift::ValueDecl>()->setAccess(accessLevel);
+}
+
+bool BridgedDeclObj::ValueDecl_hasOpenAccess(BridgedDeclContext useDC) const {
+  return getAs<swift::ValueDecl>()->hasOpenAccess(useDC.unbridged());
+}
+
+bool BridgedDeclObj::ValueDecl_hasOpenAccess() const {
+  return getAs<swift::ValueDecl>()->hasOpenAccess(/*useDC=*/ nullptr);
+}
+
+void BridgedDeclObj::NominalTypeDecl_addMember(BridgedDeclObj member) const {
+  getAs<swift::NominalTypeDecl>()->addMember(member.unbridged());
 }
 
 //===----------------------------------------------------------------------===//
@@ -278,6 +433,7 @@ swift::ASTNode BridgedASTNode::unbridged() const {
   case BridgedASTNodeKindDecl:
     return castToDecl().unbridged();
   }
+  llvm_unreachable("covered switch");
 }
 
 //===----------------------------------------------------------------------===//
@@ -290,6 +446,10 @@ BridgedDiagnosticArgument::BridgedDiagnosticArgument(const swift::DiagnosticArgu
 
 const swift::DiagnosticArgument &BridgedDiagnosticArgument::unbridged() const {
   return *reinterpret_cast<const swift::DiagnosticArgument *>(&storage);
+}
+
+BridgedDiagnosticArgument BridgedDeclObj::Value_asDiagnosticArgument() const {
+  return swift::DiagnosticArgument(getAs<swift::ValueDecl>()->getName());
 }
 
 //===----------------------------------------------------------------------===//
@@ -323,7 +483,7 @@ bool BridgedAvailabilityDomainOrIdentifier_isDomain(
   return cVal.unbridged().isDomain();
 }
 
-BridgedIdentifier BridgedAvailabilityDomainOrIdentifier_getAsIdentifier(
+swift::Identifier BridgedAvailabilityDomainOrIdentifier_getAsIdentifier(
     BridgedAvailabilityDomainOrIdentifier cVal) {
   if (auto ident = cVal.unbridged().getAsIdentifier())
     return *ident;
@@ -348,11 +508,22 @@ swift::ParamSpecifier unbridge(BridgedParamSpecifier specifier) {
     CASE(ImplicitlyCopyableConsuming)
 #undef CASE
   }
+  llvm_unreachable("covered switch");
+}
+
+BridgedParamDecl BridgedParamDecl_cloneWithoutType(BridgedParamDecl cDecl) {
+  return swift::ParamDecl::cloneWithoutType(cDecl.unbridged()->getASTContext(),
+                                            cDecl.unbridged());
 }
 
 void BridgedParamDecl_setTypeRepr(BridgedParamDecl cDecl,
                                   BridgedTypeRepr cType) {
   cDecl.unbridged()->setTypeRepr(cType.unbridged());
+}
+
+void BridgedParamDecl_setInterfaceType(BridgedParamDecl cDecl,
+                                       BridgedASTType cType) {
+  cDecl.unbridged()->setInterfaceType(cType.unbridged());
 }
 
 void BridgedParamDecl_setSpecifier(BridgedParamDecl cDecl,
@@ -387,8 +558,7 @@ BridgedVarDecl_asAbstractStorageDecl(BridgedVarDecl decl) {
 //===----------------------------------------------------------------------===//
 
 swift::Argument BridgedCallArgument::unbridged() const {
-  return swift::Argument(labelLoc.unbridged(), label.unbridged(),
-                         argExpr.unbridged());
+  return swift::Argument(labelLoc, label, argExpr.unbridged());
 }
 
 //===----------------------------------------------------------------------===//
@@ -396,7 +566,7 @@ swift::Argument BridgedCallArgument::unbridged() const {
 //===----------------------------------------------------------------------===//
 
 swift::LabeledStmtInfo BridgedLabeledStmtInfo::unbridged() const {
-  return {Name.unbridged(), Loc.unbridged()};
+  return {Name, Loc};
 }
 
 //===----------------------------------------------------------------------===//
@@ -434,6 +604,18 @@ bool BridgedASTType::hasTypeParameter() const {
 
 bool BridgedASTType::hasLocalArchetype() const {
   return unbridged()->hasLocalArchetype();
+}
+
+bool BridgedASTType::hasOpaqueArchetype() const {
+  return unbridged()->hasOpaqueArchetype();
+}
+
+bool BridgedASTType::hasExistentialArchetype() const {
+  return unbridged()->hasOpenedExistential();
+}
+
+bool BridgedASTType::hasPrimaryArchetype() const {
+  return unbridged()->hasPrimaryArchetype();
 }
 
 bool BridgedASTType::hasDynamicSelf() const {
@@ -546,8 +728,24 @@ bool BridgedASTType::isBuiltinFixedArray() const {
   return unbridged()->is<swift::BuiltinFixedArrayType>();
 }
 
+bool BridgedASTType::isBuiltinBridgeObject() const {
+  return unbridged()->is<swift::BuiltinBridgeObjectType>();
+}
+
 bool BridgedASTType::isBox() const {
   return unbridged()->is<swift::SILBoxType>();
+}
+
+bool BridgedASTType::isPack() const {
+  return unbridged()->is<swift::PackType>();
+}
+
+bool BridgedASTType::isPackExpansion() const {
+  return unbridged()->is<swift::PackExpansionType>();
+}
+
+bool BridgedASTType::isSILPack() const {
+  return unbridged()->is<swift::SILPackType>();
 }
 
 BridgedASTType BridgedASTType::getBuiltinVectorElementType() const {
@@ -562,6 +760,10 @@ BridgedCanType BridgedASTType::getBuiltinFixedArraySizeType() const {
   return unbridged()->castTo<swift::BuiltinFixedArrayType>()->getSize();
 }
 
+BridgedASTType BridgedASTType::getOptionalType() const {
+  return {swift::OptionalType::get(unbridged())};
+}
+
 bool BridgedASTType::isBuiltinFixedWidthInteger(SwiftInt width) const {
   if (auto *intTy = unbridged()->getAs<swift::BuiltinIntegerType>())
     return intTy->isFixedWidth((unsigned)width);
@@ -572,16 +774,44 @@ bool BridgedASTType::isOptional() const {
   return unbridged()->getCanonicalType()->isOptional();
 }
 
+bool BridgedASTType::isStructurallyUninhabited() const {
+  return unbridged()->isStructurallyUninhabited();
+}
+
 bool BridgedASTType::isUnownedStorageType() const {
   return unbridged()->is<swift::UnownedStorageType>();
+}
+
+bool BridgedASTType::isReferenceStorageType() const {
+  return unbridged()->is<swift::ReferenceStorageType>();
 }
 
 bool BridgedASTType::isBuiltinType() const {
   return unbridged()->isBuiltinType();
 }
 
-OptionalBridgedDeclObj BridgedASTType::getNominalOrBoundGenericNominal() const {
-  return {unbridged()->getNominalOrBoundGenericNominal()};
+BridgedASTType BridgedASTType::getAnyPointerElementType() const {
+  return {unbridged()->getCanonicalType()->getAnyPointerElementType().getPointer()};
+}
+
+bool BridgedASTType::isUnsafeBufferPointerType() const {
+  return unbridged()->isUnsafeBufferPointer();
+}
+
+bool BridgedASTType::isUnsafeMutableBufferPointerType() const {
+  return unbridged()->isUnsafeMutableBufferPointer();
+}
+
+bool BridgedASTType::isUnsafeRawBufferPointerType() const {
+  return unbridged()->isUnsafeRawBufferPointer();
+}
+
+bool BridgedASTType::isUnsafeMutableRawBufferPointerType() const {
+  return unbridged()->isUnsafeMutableRawBufferPointer();
+}
+
+OptionalBridgedDeclObj BridgedASTType::getNominalDecl() const {
+  return {unbridged()->getNominalDecl()};
 }
 
 BridgedASTType::TraitResult BridgedASTType::canBeClass() const {
@@ -600,6 +830,10 @@ BridgedASTType BridgedASTType::getStaticTypeOfDynamicSelf() const {
   return {unbridged()->getAs<swift::DynamicSelfType>()->getSelfType().getPointer()};
 }
 
+BridgedASTType BridgedASTType::getInterfaceTypeOfArchetype() const {
+  return {unbridged()->getAs<swift::ArchetypeType>()->getInterfaceType().getPointer()};
+}
+
 BridgedASTType BridgedASTType::getSuperClassType() const {
   return {unbridged()->getSuperclass().getPointer()};
 }
@@ -609,7 +843,9 @@ BridgedASTType::MetatypeRepresentation BridgedASTType::getRepresentationOfMetaty
 }
 
 BridgedOptionalInt BridgedASTType::getValueOfIntegerType() const {
-  return getFromAPInt(unbridged()->getAs<swift::IntegerType>()->getValue());
+  if (auto *intType = unbridged()->getAs<swift::IntegerType>())
+    return getFromAPInt(intType->getValue());
+  return BridgedOptionalInt();
 }
 
 BridgedSubstitutionMap BridgedASTType::getContextSubstitutionMap() const {
@@ -620,13 +856,84 @@ BridgedGenericSignature BridgedASTType::getInvocationGenericSignatureOfFunctionT
   return {unbridged()->castTo<swift::SILFunctionType>()->getInvocationGenericSignature().getPointer()};
 }
 
+BridgedASTType::FunctionTypeRepresentation BridgedASTType::getFunctionTypeRepresentation() const {
+  static_assert((int)FunctionTypeRepresentation::Thick == (int)swift::SILFunctionTypeRepresentation::Thick);
+  static_assert((int)FunctionTypeRepresentation::Block == (int)swift::SILFunctionTypeRepresentation::Block);
+  static_assert((int)FunctionTypeRepresentation::Thin == (int)swift::SILFunctionTypeRepresentation::Thin);
+  static_assert((int)FunctionTypeRepresentation::CFunctionPointer == (int)swift::SILFunctionTypeRepresentation::CFunctionPointer);
+  static_assert((int)FunctionTypeRepresentation::Method == (int)swift::SILFunctionTypeRepresentation::Method);
+  static_assert((int)FunctionTypeRepresentation::ObjCMethod == (int)swift::SILFunctionTypeRepresentation::ObjCMethod);
+  static_assert((int)FunctionTypeRepresentation::WitnessMethod == (int)swift::SILFunctionTypeRepresentation::WitnessMethod);
+  static_assert((int)FunctionTypeRepresentation::Closure == (int)swift::SILFunctionTypeRepresentation::Closure);
+  static_assert((int)FunctionTypeRepresentation::CXXMethod == (int)swift::SILFunctionTypeRepresentation::CXXMethod);
+  static_assert((int)FunctionTypeRepresentation::KeyPathAccessorGetter == (int)swift::SILFunctionTypeRepresentation::KeyPathAccessorGetter);
+  static_assert((int)FunctionTypeRepresentation::KeyPathAccessorSetter == (int)swift::SILFunctionTypeRepresentation::KeyPathAccessorSetter);
+  static_assert((int)FunctionTypeRepresentation::KeyPathAccessorEquals == (int)swift::SILFunctionTypeRepresentation::KeyPathAccessorEquals);
+  static_assert((int)FunctionTypeRepresentation::KeyPathAccessorHash == (int)swift::SILFunctionTypeRepresentation::KeyPathAccessorHash);
+  static_assert((int)FunctionTypeRepresentation::COMMethod ==
+                (int)swift::SILFunctionTypeRepresentation::COMMethod);
+
+  auto fnType = unbridged()->castTo<swift::SILFunctionType>();
+  return (FunctionTypeRepresentation)(fnType->getRepresentation());
+}
+
 BridgedASTType BridgedASTType::subst(BridgedSubstitutionMap substMap) const {
   return {unbridged().subst(substMap.unbridged()).getPointer()};
 }
 
 BridgedConformance BridgedASTType::checkConformance(BridgedDeclObj proto) const {
   return swift::checkConformance(unbridged(), proto.getAs<swift::ProtocolDecl>(), /*allowMissing=*/ false);
-}  
+}
+
+bool BridgedASTType::containsSILPackExpansionType() const {
+  return unbridged()->castTo<swift::SILPackType>()->containsPackExpansionType();
+}
+
+bool BridgedASTType::isSILPackElementAddress() const {
+  return unbridged()->castTo<swift::SILPackType>()->isElementAddress();
+}
+
+BridgedASTType BridgedASTType::mapOutOfEnvironment() const {
+  return {unbridged()->mapTypeOutOfEnvironment().getPointer()};
+}
+
+BridgedCanType
+BridgedASTType::getReducedType(BridgedGenericSignature sig) const {
+  return {unbridged()->getReducedType(sig.unbridged())};
+}
+
+swift::Identifier BridgedASTType::GenericTypeParam_getName() const {
+  return llvm::cast<swift::GenericTypeParamType>(type)->getName();
+}
+
+SwiftInt BridgedASTType::GenericTypeParam_getDepth() const {
+  return llvm::cast<swift::GenericTypeParamType>(type)->getDepth();
+}
+
+SwiftInt BridgedASTType::GenericTypeParam_getIndex() const {
+  return llvm::cast<swift::GenericTypeParamType>(type)->getIndex();
+}
+
+swift::GenericTypeParamKind
+BridgedASTType::GenericTypeParam_getParamKind() const {
+  return llvm::cast<swift::GenericTypeParamType>(type)->getParamKind();
+}
+
+bool BridgedASTType::Tuple_containsPackExpansionType() const {
+  return llvm::cast<swift::TupleType>(type)->containsPackExpansionType();
+}
+
+BridgedASTTypeArray BridgedASTType::NominalType_getGenericArgs() const {
+  return {llvm::cast<swift::NominalType>(type)->getGenericArgs()};
+}
+
+BridgedASTTypeArray BridgedASTType::PackType_getElementTypes() const {
+  return {llvm::cast<swift::PackType>(type)->getElementTypes()};
+}
+
+BridgedASTType BridgedASTType::getTypeOfMember(BridgedDeclObj varDecl) const {
+  return {unbridged()->getTypeOfMember(varDecl.getAs<swift::VarDecl>()).getPointer()};
+}
 
 static_assert((int)BridgedASTType::TraitResult::IsNot == (int)swift::TypeTraitResult::IsNot);
 static_assert((int)BridgedASTType::TraitResult::CanBe == (int)swift::TypeTraitResult::CanBe);
@@ -652,6 +959,24 @@ swift::CanType BridgedCanType::unbridged() const {
 
 BridgedASTType BridgedCanType::getRawType() const {
   return {type};
+}
+
+bool BridgedCanType::hasLocalArchetypeFromEnvironment(BridgedGenericEnvironment env) const {
+  return unbridged()->hasLocalArchetypeFromEnvironment(env.unbridged());
+}
+
+BridgedCanGenericSignature
+BridgedCanType::SILFunctionType_getSubstGenericSignature() const {
+  return {swift::CanSILFunctionType(llvm::cast<swift::SILFunctionType>(type))
+              ->getSubstGenericSignature()
+              .getPointer()};
+}
+
+BridgedConformanceArray
+BridgedCanType::collectExistentialConformances(BridgedCanType existential) const {
+  return {swift::collectExistentialConformances(unbridged(),
+                                                existential.unbridged(),
+                                                /*allowMissing=*/ false)};
 }
 
 //===----------------------------------------------------------------------===//
@@ -703,6 +1028,10 @@ BridgedDeclObj BridgedConformance::getRequirement() const {
 BridgedConformance BridgedConformance::getGenericConformance() const {
   auto *specPC = swift::cast<swift::SpecializedProtocolConformance>(unbridged().getConcrete());
   return {swift::ProtocolConformanceRef(specPC->getGenericConformance())};
+}
+
+BridgedConformance BridgedConformance::getCanonicalConformance() const {
+  return {unbridged().getCanonicalConformanceRef()};
 }
 
 BridgedConformance BridgedConformance::getInheritedConformance() const {
@@ -778,6 +1107,7 @@ unbridge(BridgedMacroIntroducedDeclNameKind kind) {
     CASE(Arbitrary)
 #undef CASE
   }
+  llvm_unreachable("covered switch");
 }
 
 bool BridgedMacroRole_isAttached(BridgedMacroRole role) {
@@ -813,8 +1143,13 @@ bool BridgedSubstitutionMap::isEqualTo(BridgedSubstitutionMap rhs) const {
   return unbridged() == rhs.unbridged();
 }
 
-bool BridgedSubstitutionMap::hasAnySubstitutableParams() const {
-  return unbridged().hasAnySubstitutableParams();
+bool BridgedSubstitutionMap::isEffectivelyGeneric() const {
+  return unbridged().isEffectivelyGeneric();
+}
+
+BridgedSubstitutionMap
+BridgedSubstitutionMap::subst(BridgedSubstitutionMap subMap) const {
+  return unbridged().subst(subMap.unbridged());
 }
 
 SwiftInt BridgedSubstitutionMap::getNumConformances() const {
@@ -841,8 +1176,42 @@ BridgedASTTypeArray BridgedGenericSignature::getGenericParams() const {
   return {unbridged().getGenericParams()};
 }
 
-BridgedASTType BridgedGenericSignature::mapTypeIntoContext(BridgedASTType type) const {
-  return {unbridged().getGenericEnvironment()->mapTypeIntoContext(type.unbridged()).getPointer()};
+BridgedASTType BridgedGenericSignature::mapTypeIntoEnvironment(BridgedASTType type) const {
+  return {unbridged().getGenericEnvironment()->mapTypeIntoEnvironment(type.unbridged()).getPointer()};
+}
+
+BridgedCanGenericSignature
+BridgedGenericSignature::getCanonicalSignature() const {
+  return BridgedCanGenericSignature{impl};
+}
+
+bool BridgedGenericSignature::isEffectivelyGeneric() const {
+  return unbridged().isEffectivelyGeneric();
+}
+
+bool BridgedGenericSignature::canBeEmittedInEmbeddedSwift() const {
+  return unbridged()->canBeEmittedInEmbeddedSwift();
+}
+
+swift::CanGenericSignature BridgedCanGenericSignature::unbridged() const {
+  return swift::GenericSignature(impl).getCanonicalSignature();
+}
+
+BridgedGenericSignature
+BridgedCanGenericSignature::getGenericSignature() const {
+  return BridgedGenericSignature{impl};
+}
+
+//===----------------------------------------------------------------------===//
+// MARK: BridgedGenericEnvironment
+//===----------------------------------------------------------------------===//
+
+swift::GenericEnvironment * _Nonnull BridgedGenericEnvironment::unbridged() const {
+  return env;
+}
+
+BridgedGenericSignature BridgedGenericEnvironment::getGenericSignature() const {
+  return {unbridged()->getGenericSignature().getPointer()};
 }
 
 //===----------------------------------------------------------------------===//
@@ -873,9 +1242,7 @@ swift::IfConfigClauseRangeInfo BridgedIfConfigClauseRangeInfo::unbridged() const
     break;
   }
 
-  return swift::IfConfigClauseRangeInfo(directiveLoc.unbridged(),
-                                        bodyLoc.unbridged(),
-                                        endLoc.unbridged(),
+  return swift::IfConfigClauseRangeInfo(directiveLoc, bodyLoc, endLoc,
                                         clauseKind);
 }
 
@@ -905,7 +1272,7 @@ BridgedRegexLiteralPatternFeature::BridgedRegexLiteralPatternFeature(
 
 BridgedRegexLiteralPatternFeature::UnbridgedTy
 BridgedRegexLiteralPatternFeature::unbridged() const {
-  return UnbridgedTy(Kind.unbridged(), Range.unbridged());
+  return UnbridgedTy(Kind.unbridged(), Range);
 }
 
 BridgedRegexLiteralPatternFeatures::UnbridgedTy
@@ -944,13 +1311,13 @@ BridgedVarDecl BridgedCaptureListEntry::getVarDecl() const {
 //===----------------------------------------------------------------------===//
 
 void BridgedFloatLiteralExpr_setNegative(BridgedFloatLiteralExpr cExpr,
-                                         BridgedSourceLoc cLoc) {
-  cExpr.unbridged()->setNegative(cLoc.unbridged());
+                                         swift::SourceLoc loc) {
+  cExpr.unbridged()->setNegative(loc);
 }
 
 void BridgedIntegerLiteralExpr_setNegative(BridgedIntegerLiteralExpr cExpr,
-                                           BridgedSourceLoc cLoc) {
-  cExpr.unbridged()->setNegative(cLoc.unbridged());
+                                           swift::SourceLoc loc) {
+  cExpr.unbridged()->setNegative(loc);
 }
 
 //===----------------------------------------------------------------------===//

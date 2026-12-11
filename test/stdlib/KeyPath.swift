@@ -1,5 +1,6 @@
 // RUN: %empty-directory(%t)
-// RUN: %target-build-swift -import-objc-header %S/Inputs/tail_allocated_c_array.h -swift-version 5 -g %s -o %t/a.out
+// RUN: %target-swift-frontend -typecheck %s -solver-disable-enumerate-supertypes -import-objc-header %S/Inputs/tail_allocated_c_array.h
+// RUN: %target-build-swift -import-objc-header %S/Inputs/tail_allocated_c_array.h -g %s -o %t/a.out %if !legacy_swift_driver && !CPU=wasm32 %{ -explicit-module-build %}
 // RUN: %target-codesign %t/a.out
 // RUN: %target-run %t/a.out
 // REQUIRES: executable_test
@@ -442,16 +443,15 @@ keyPath.test("optional force-unwrapping") {
   expectTrue(value.questionableCanary === newCanary)
 }
 
-#if !os(WASI)
-// Trap tests aren't available on WASI.
-keyPath.test("optional force-unwrapping trap") {
+keyPath.test("optional force-unwrapping trap")
+.require(.crashTesting)
+.code {
   let origin_x = \TestOptional.origin!.x
   var value = TestOptional(origin: nil)
 
   expectCrashLater()
   _ = value[keyPath: origin_x]
 }
-#endif
 
 struct TestOptional2 {
   var optional: TestOptional?
@@ -1091,34 +1091,6 @@ class Cat {
   }
 }
 
-if #available(SwiftStdlib 5.9, *) {
-  keyPath.test("_createOffsetBasedKeyPath") {
-    let dogAgeKp = _createOffsetBasedKeyPath(
-      root: Dog.self,
-      value: Int.self,
-      offset: MemoryLayout<String>.size
-    ) as? KeyPath<Dog, Int>
-
-    expectNotNil(dogAgeKp)
-
-    let sparky = Dog(name: "Sparky", age: 7)
-
-    expectEqual(sparky[keyPath: dogAgeKp!], 7)
-
-    let catNameKp = _createOffsetBasedKeyPath(
-      root: Cat.self,
-      value: String.self,
-      offset: 2 * MemoryLayout<UnsafeRawPointer>.size
-    ) as? KeyPath<Cat, String>
-
-    expectNotNil(catNameKp)
-
-    let chloe = Cat(name: "Chloe", age: 4)
-
-    expectEqual(chloe[keyPath: catNameKp!], "Chloe")
-  }
-}
-
 class RerootedSuper {
   var x = "hello world"
 }
@@ -1159,5 +1131,138 @@ if #available(SwiftStdlib 5.9, *) {
   }
 }
 
-runAllTests()
+@_alignment(8)
+struct EightAligned {
+  let x = 0
+}
 
+extension EightAligned: Equatable {}
+extension EightAligned: Hashable {}
+
+@_alignment(16)
+struct SixteenAligned {
+  let x = 0
+}
+
+extension SixteenAligned: Equatable {}
+extension SixteenAligned: Hashable {}
+
+struct OveralignedForEight {
+  subscript(getter getter: EightAligned) -> Int {
+    128
+  }
+
+  subscript(setter setter: EightAligned) -> Int {
+    get {
+      128
+    }
+
+    set {
+      fatalError()
+    }
+  }
+}
+
+struct OveralignedForSixteen {
+  subscript(getter getter: SixteenAligned) -> Int {
+    128
+  }
+
+  subscript(setter setter: SixteenAligned) -> Int {
+    get {
+      128
+    }
+
+    set {
+      fatalError()
+    }
+  }
+}
+
+struct SimpleEight {
+  let oa = OveralignedForEight()
+}
+
+struct SimpleSixteen {
+  let oa = OveralignedForSixteen()
+}
+
+#if _pointerBitWidth(_32)
+if #available(SwiftStdlib 6.3, *) {
+  keyPath.test("eight byte overaligned arguments") {
+    let oa = OveralignedForEight()
+    let kp = \OveralignedForEight.[getter: EightAligned()]
+
+    let value = oa[keyPath: kp]
+    expectEqual(value, 128)
+
+    // Test that appends where the argument is no longer overaligned work
+    let simple = SimpleEight()
+    let kp11 = \SimpleEight.oa
+    let kp12 = \OveralignedForEight.[getter: EightAligned()]
+    let kp1 = kp11.appending(path: kp12)
+
+    let value1 = simple[keyPath: kp1]
+    expectEqual(value1, 128)
+
+    // Test that appends where the argument is still overaligned works
+    let kp21 = \SimpleEight.oa
+    let kp22 = \OveralignedForEight.[setter: EightAligned()]
+    let kp2 = kp21.appending(path: kp22)
+
+    let value2 = simple[keyPath: kp2]
+    expectEqual(value2, 128)
+  }
+}
+#endif
+
+if #available(SwiftStdlib 6.3, *) {
+  keyPath.test("sixteen byte overaligned arguments") {
+    let oa = OveralignedForSixteen()
+    let kp = \OveralignedForSixteen.[getter: SixteenAligned()]
+
+    let value = oa[keyPath: kp]
+    expectEqual(value, 128)
+
+    // Test that appends where the argument is no longer overaligned work
+    let simple = SimpleSixteen()
+    let kp11 = \SimpleSixteen.oa
+    let kp12 = \OveralignedForSixteen.[getter: SixteenAligned()]
+    let kp1 = kp11.appending(path: kp12)
+
+    let value1 = simple[keyPath: kp1]
+    expectEqual(value1, 128)
+
+    // Test that appends where the argument is still overaligned works
+    let kp21 = \SimpleSixteen.oa
+    let kp22 = \OveralignedForSixteen.[setter: SixteenAligned()]
+    let kp2 = kp21.appending(path: kp22)
+
+    let value2 = simple[keyPath: kp2]
+    expectEqual(value2, 128)
+  }
+}
+
+struct Thingy {
+  var thingy: Thingy { self }
+
+  var a = 42
+}
+
+extension Int {
+  var subscripty: Thingy {
+    Thingy(a: 67)
+  }
+}
+
+keyPath.test("appending keypath with multiple components") {
+  var kp: KeyPath = \Thingy.self
+  kp = kp.appending(path: \.thingy)
+  kp = kp.appending(path: \.a.subscripty)
+
+  let t = Thingy()
+  let value = t[keyPath: kp]
+  expectEqual(value.a, 67)
+}
+
+runAllTests()

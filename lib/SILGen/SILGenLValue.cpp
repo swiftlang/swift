@@ -26,21 +26,23 @@
 #include "SILGen.h"
 #include "SILGenFunction.h"
 #include "Scope.h"
+#include "swift/AST/Builtins.h"
+#include "swift/AST/Decl.h"
 #include "swift/AST/DiagnosticsCommon.h"
 #include "swift/AST/DiagnosticsSIL.h"
+#include "swift/AST/Expr.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/PropertyWrappers.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/SIL/Consumption.h"
 #include "swift/SIL/InstructionUtils.h"
-#include "swift/SIL/MemAccessUtils.h"
+#include "swift/SIL/SILGenUtils.h"
 #include "swift/SIL/PrettyStackTrace.h"
 #include "swift/SIL/SILArgument.h"
 #include "swift/SIL/SILInstruction.h"
 #include "swift/SIL/SILUndef.h"
 #include "swift/SIL/TypeLowering.h"
-#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/raw_ostream.h"
 using namespace swift;
 using namespace Lowering;
@@ -331,6 +333,8 @@ public:
                               LValueOptions options);
   LValue visitPackElementExpr(PackElementExpr *e, SGFAccessKind accessKind,
                               LValueOptions options);
+  LValue visitApplyExpr(ApplyExpr *e, SGFAccessKind accessKind,
+                        LValueOptions options);
 
   // Nodes that make up components of lvalue paths
   
@@ -424,6 +428,16 @@ ManagedValue LogicalPathComponent::project(SILGenFunction &SGF,
   if (isReadAccess(accessKind))
     return std::move(*this).projectForRead(SGF, loc, base, accessKind);
 
+  // A consuming access reads the component exactly once to produce an
+  // owned result; unlike Write/ReadWrite, there's no new value to write
+  // back afterward.
+  if (isConsumeAccess(accessKind))
+    return std::move(*this).projectForRead(
+        SGF, loc, base,
+        accessKind == SGFAccessKind::OwnedAddressConsume
+            ? SGFAccessKind::OwnedAddressRead
+            : SGFAccessKind::OwnedObjectRead);
+
   // AccessKind is Write or ReadWrite. We need to emit a get and set.
   assert(SGF.isInFormalEvaluationScope() &&
          "materializing l-value for modification without writeback scope");
@@ -463,8 +477,7 @@ void LogicalPathComponent::writeback(SILGenFunction &SGF, SILLocation loc,
 
   assert(temporary.getType().isAddress());
   auto &tempTL = SGF.getTypeLowering(temporary.getType());
-  if (!tempTL.isAddressOnly() || !isFinal ||
-      !SGF.silConv.useLoweredAddresses()) {
+  if (tempTL.isLoadableOrOpaque(SGF.F) || !isFinal) {
     if (isFinal) temporary.forward(SGF);
     temporary = SGF.emitLoad(loc, temporary.getValue(), tempTL,
                              SGFContext(), IsTake_t(isFinal));
@@ -563,12 +576,12 @@ static ManagedValue getPayloadOfOptionalValue(SILGenFunction &SGF,
     isOwned = false;
   }
 
-  // UncheckedTakeEnumDataAddr is safe to apply to Optional, because it is
-  // a single-payload enum. There will (currently) never be spare bits
-  // embedded in the payload.
+  // UncheckedInPlaceEnumDataAddr is safe to apply to Optional, because it
+  // is a single-payload enum. There will never be spare bits embedded in the
+  // payload.
   SILValue payload;
   if (optBase.getType().isAddress()) {
-    payload = SGF.B.createUncheckedTakeEnumDataAddr(loc, value, someDecl,
+    payload = SGF.B.createUncheckedInPlaceEnumDataAddr(loc, value, someDecl,
                                           SILType::getPrimitiveAddressType(
                                               valueTypeData.TypeOfRValue));
   } else {
@@ -707,9 +720,7 @@ SILValue UnenforcedAccess::beginAccess(SILGenFunction &SGF, SILLocation loc,
   if (!SGF.getOptions().VerifyExclusivity)
     return address;
 
-  auto storage = AccessStorage::compute(address);
-  // Unsafe access may have invalid storage (e.g. a RawPointer).
-  if (storage && !isPossibleFormalAccessStorage(storage, &SGF.F))
+  if (isPossibleUnsafeAccessInvalidStorage(address, &SGF.F))
     return address;
 
   auto BAI =
@@ -894,7 +905,10 @@ namespace {
                          ManagedValue base) && override {
       assert(base && "invalid value for element base");
       if (base.getType().isObject()) {
-        return SGF.B.createTupleExtract(loc, base, ElementIndex);
+        // Like a struct element, borrow the base for the formal access, which
+        // ends before the formal-access cleanup of an owned base destroys it.
+        return SGF.B.createTupleExtract(loc, base.formalAccessBorrow(SGF, loc),
+                                        ElementIndex);
       }
 
       // TODO: if the base is +1, break apart its cleanup.
@@ -908,6 +922,20 @@ namespace {
       OS.indent(indent) << "TupleElementComponent(" << ElementIndex << ")\n";
     }
   };
+
+  /// Whether \p addr is, or projects from, an address that the move checker
+  /// already checks.
+  static bool isWithinCheckedAddress(SILValue addr) {
+    while (true) {
+      if (addr->getType().isMoveOnly() ||
+          isa<MarkUnresolvedNonCopyableValueInst>(addr))
+        return true;
+      if (!isa<StructElementAddrInst, TupleElementAddrInst, BeginAccessInst,
+               MoveOnlyWrapperToCopyableAddrInst>(addr))
+        return false;
+      addr = cast<SingleValueInstruction>(addr)->getOperand(0);
+    }
+  }
 
   class StructElementComponent : public PhysicalPathComponent {
     VarDecl *Field;
@@ -937,24 +965,72 @@ namespace {
       }
 
       // TODO: if the base is +1, break apart its cleanup.
-      auto Res = SGF.B.createStructElementAddr(loc, base.getValue(),
-                                               Field, SubstFieldType);
+      SILValue Res = SGF.B.createStructElementAddr(loc, base.getValue(),
+                                                   Field, SubstFieldType);
 
-      if (!Field->getPointerAuthQualifier().isPresent() ||
-          !SGF.getOptions().EnableImportPtrauthFieldFunctionPointers) {
-        return ManagedValue::forFormalAccessedAddress(Res,
-                                                      getAccessKind());
+      if (Field->getPointerAuthQualifier().isPresent() &&
+          SGF.getOptions().EnableImportPtrauthFieldFunctionPointers) {
+        Res = enterAccessScope(SGF, loc, base, Res, getTypeData(),
+                               getAccessKind(), SILAccessEnforcement::Signed,
+                               takeActorIsolation());
       }
-      auto beginAccess =
-          enterAccessScope(SGF, loc, base, Res, getTypeData(), getAccessKind(),
-                           SILAccessEnforcement::Signed, takeActorIsolation());
-      return ManagedValue::forFormalAccessedAddress(beginAccess,
-                                                    getAccessKind());
+
+      // A copyable C++ record can have a noncopyable field. Check it like a
+      // class's stored property, since nothing checks the base.
+      if (Res->getType().isMoveOnly(/*orWrapped=*/false) &&
+          !isWithinCheckedAddress(base.getValue())) {
+        auto checkKind = isReadAccess(getAccessKind())
+                             ? MarkUnresolvedNonCopyableValueInst::CheckKind::
+                                   NoConsumeOrAssign
+                             : MarkUnresolvedNonCopyableValueInst::CheckKind::
+                                   AssignableButNotConsumable;
+        Res = SGF.B.createMarkUnresolvedNonCopyableValueInst(loc, Res,
+                                                             checkKind);
+      }
+
+      return ManagedValue::forFormalAccessedAddress(Res, getAccessKind());
     }
 
     void dump(raw_ostream &OS, unsigned indent) const override {
       OS.indent(indent) << "StructElementComponent("
                         << Field->getName() << ")\n";
+    }
+  };
+
+  /// A physical path component which reinterprets the address (or value) of the
+  /// previous physical component as a layout-compatible type with an
+  /// \c unchecked_addr_cast (or \c unchecked_bitcast ).
+  ///
+  /// Unlike UncheckedConversionComponent, this cannot follow a logical
+  /// component, since it must be projected even when assigning.
+  class UncheckedAddressCastComponent : public PhysicalPathComponent {
+  public:
+    UncheckedAddressCastComponent(LValueTypeData typeData)
+        : PhysicalPathComponent(typeData, UncheckedAddressCastKind,
+                                /*actorIsolation=*/std::nullopt) {}
+
+    virtual bool isLoadingPure() const override { return true; }
+
+    ManagedValue project(SILGenFunction &SGF, SILLocation loc,
+                         ManagedValue base) && override {
+      assert(base && "invalid value for cast base");
+      auto toType = getTypeOfRValue();
+      if (base.getType().isObject()) {
+        if (base.getType() == toType)
+          return base;
+        return SGF.B.createUncheckedBitCast(loc, base, toType);
+      }
+
+      auto toAddrType = toType.getAddressType();
+      if (base.getType() == toAddrType)
+        return base;
+      auto Res = SGF.B.createUncheckedAddrCast(loc, base.getValue(),
+                                               toAddrType);
+      return ManagedValue::forFormalAccessedAddress(Res, getAccessKind());
+    }
+
+    void dump(raw_ostream &OS, unsigned indent) const override {
+      OS.indent(indent) << "UncheckedAddressCastComponent\n";
     }
   };
 
@@ -983,13 +1059,39 @@ namespace {
     }
   };
 
+  /// A physical path component which force-projects the address of
+  /// the value of an optional address l-value. Always pure.
+  class ForceOptionalAddressComponent : public PhysicalPathComponent {
+    bool isImplicitUnwrap;
+
+  public:
+    ForceOptionalAddressComponent(LValueTypeData typeData,
+                                  bool isImplicitUnwrap)
+        : PhysicalPathComponent(typeData, OptionalAddressKind,
+                                /*actorIsolation=*/std::nullopt),
+          isImplicitUnwrap(isImplicitUnwrap) {}
+
+    virtual bool isLoadingPure() const override { return true; }
+
+    ManagedValue project(SILGenFunction &SGF, SILLocation loc,
+                         ManagedValue base) &&
+        override {
+      return SGF.emitPreconditionOptionalHasValue(loc, base, isImplicitUnwrap);
+    }
+
+    void dump(raw_ostream &OS, unsigned indent) const override {
+      OS.indent(indent) << "ForceOptionalAddressComponent(" << isImplicitUnwrap
+                        << ")\n";
+    }
+  };
+
   /// A physical path component which projects out an opened archetype
   /// from an existential.
-  class OpenOpaqueExistentialComponent : public PhysicalPathComponent {
+  class OpenAddressExistentialComponent : public PhysicalPathComponent {
   public:
-    OpenOpaqueExistentialComponent(CanArchetypeType openedArchetype,
-                                   LValueTypeData typeData)
-        : PhysicalPathComponent(typeData, OpenOpaqueExistentialKind,
+    OpenAddressExistentialComponent(CanArchetypeType openedArchetype,
+                                    LValueTypeData typeData)
+        : PhysicalPathComponent(typeData, OpenAddressExistentialKind,
                                 /*actorIsolation=*/std::nullopt) {
       assert(getSubstFormalType() == openedArchetype);
     }
@@ -1010,8 +1112,11 @@ namespace {
 
       auto rep = base.getType().getPreferredExistentialRepresentation();
       switch (rep) {
+      case ExistentialRepresentation::COM:
       case ExistentialRepresentation::Opaque:
         if (!base.getValue()->getType().isAddress()) {
+          assert(rep == ExistentialRepresentation::Opaque &&
+                 "COM existential lvalue must be an address");
           assert(!SGF.useLoweredAddresses());
           auto borrow = SGF.B.createBeginBorrow(
               loc, base.getValue(), IsNotLexical, DoesNotHavePointerEscape);
@@ -1053,7 +1158,7 @@ namespace {
     }
 
     void dump(raw_ostream &OS, unsigned indent) const override {
-      OS.indent(indent) << "OpenOpaqueExistentialComponent("
+      OS.indent(indent) << "OpenAddressExistentialComponent("
                         << getSubstFormalType() << ")\n";
     }
   };
@@ -1122,7 +1227,6 @@ namespace {
                 base.getType().getObjectType(),
                 SGF.getASTContext().AllocateCopy(conformances));
       } else {
-        assert(getSubstFormalType()->isBridgeableObjectType());
         ref = SGF.B.createInitExistentialRef(
                 loc,
                 base.getType().getObjectType(),
@@ -1171,6 +1275,18 @@ namespace {
 
     virtual bool isLoadingPure() const override { return true; }
 
+    /// Re-form an l-value referring to the same value, without projecting it.
+    /// See `LValue::copyOfValueReference`.
+    LValue copyAsLValue() const {
+      assert(!hasActorIsolation() &&
+             "projecting an actor-isolated component twice would hop twice");
+      LValue lv;
+      lv.add<ValueComponent>(Value, Enforcement, getTypeData(), IsRValue,
+                             /*actorIso=*/std::nullopt,
+                             IsLazyInitializedGlobal);
+      return lv;
+    }
+
     ManagedValue project(SILGenFunction &SGF, SILLocation loc,
                          ManagedValue base) && override {
       assert(!base && "value component must be root of lvalue path");
@@ -1194,11 +1310,19 @@ namespace {
           // mark_unresolved_non_copyable_value to allow for DI to properly
           // handle delayed initialization of the boxes and convert those to
           // initable_but_not_consumable.
+          //
+          // Function values whose call consumes them are always consumed by
+          // whatever uses them, so a non-read access to one must permit
+          // consuming it, unlike an ordinary noncopyable var/let box, which
+          // only permits being fully reassigned.
           addr = SGF.B.createMarkUnresolvedNonCopyableValueInst(
               loc, addr,
               isReadAccess(getAccessKind())
                   ? MarkUnresolvedNonCopyableValueInst::CheckKind::
                         NoConsumeOrAssign
+              : Value.getType().isCallConsuming()
+                  ? MarkUnresolvedNonCopyableValueInst::CheckKind::
+                        ConsumableAndAssignable
                   : MarkUnresolvedNonCopyableValueInst::CheckKind::
                         AssignableButNotConsumable);
           return ManagedValue::forFormalAccessedAddress(addr, getAccessKind());
@@ -1255,6 +1379,11 @@ namespace {
       if (!base.getType().isLoadable(SGF.F)) {
         return base;
       }
+
+      if (base.getValue()->getType().isTrivial(SGF.F)) {
+        return SGF.B.createLoadTrivial(loc, base);
+      }
+
       auto result = SGF.B.createLoadBorrow(loc, base.getValue());
       // Mark the load_borrow as unchecked. We can't stop the source code from
       // trying to mutate or consume the same lvalue during this borrow, so
@@ -1270,6 +1399,24 @@ namespace {
     }
   };
 } // end anonymous namespace
+
+void LValue::addUncheckedAddressCast(LValueTypeData typeData) {
+  assert(isLastComponentPhysical() &&
+         "address cast must follow a physical component");
+  add<UncheckedAddressCastComponent>(typeData);
+}
+
+void LValue::addForceValueComponent(bool isObject, bool isImplicitOptional) {
+  auto substFormalType = getSubstFormalType();
+  LValueTypeData typeData = {
+      getAccessKind(), AbstractionPattern(substFormalType), substFormalType,
+      substFormalType.getOptionalObjectType()};
+
+  if (isObject)
+    add<ForceOptionalObjectComponent>(typeData, isImplicitOptional);
+  else
+    add<ForceOptionalAddressComponent>(typeData, isImplicitOptional);
+}
 
 static bool isReadNoneFunction(const Expr *e) {
   // If this is a curried call to an integer literal conversion operations, then
@@ -1428,9 +1575,21 @@ namespace {
     {
       AccessorArgs result;
       if (base) {
-        result.base = SGF.prepareAccessorBaseArgForFormalAccess(loc, base,
-                                                                BaseFormalType,
-                                                                accessor);
+        auto selfParam = SGF.SGM.Types.getConstantSelfParameter(SGF.getTypeExpansionContext(), accessor);
+        
+        // If this is a consuming accessor and the value is already +1, move it directly
+        // instead of making base a borrow and copying later.
+        bool shouldMoveDirectly = selfParam.isConsumedInCaller()
+                                  && base.isPlusOne(SGF)
+                                  && base.getType().isMoveOnly();
+        
+        if (shouldMoveDirectly) {
+          result.base = SGF.prepareAccessorBaseArg(loc, base, BaseFormalType, accessor);
+        } else {
+          result.base = SGF.prepareAccessorBaseArgForFormalAccess(loc, base,
+                                                                  BaseFormalType,
+                                                                  accessor);
+        }
       }
 
       if (!Indices.isNull())
@@ -1520,11 +1679,18 @@ namespace {
         ActorIso(copied.ActorIso) {}
 
     AccessorDecl *getAccessorDecl() const {
-      return cast<AccessorDecl>(Accessor.getFuncDecl());
+      auto *fd = cast<AccessorDecl>(Accessor.getFuncDecl());
+      // For a distributed thunk, `fd` is the synthesized `DistributedGet`
+      // accessor; the LValue path needs the original getter (Get / Set / ...).
+      if (fd->getAccessorKind() == AccessorKind::DistributedGet)
+        fd = fd->getStorage()->getAccessor(AccessorKind::Get);
+      return fd;
     }
 
-    ManagedValue emitValue(SILGenFunction &SGF, SILLocation loc, VarDecl *field,
-                           ArgumentSource &&value, AccessorKind accessorKind) {
+    ManagedValue emitValueForAssignOrInit(SILGenFunction &SGF, SILLocation loc,
+                                          VarDecl *field,
+                                          ArgumentSource &&value,
+                                          AccessorKind accessorKind) {
       auto accessorInfo = SGF.getConstantInfo(
           SGF.getTypeExpansionContext(),
           SILDeclRef(field->getOpaqueAccessor(accessorKind)));
@@ -1541,14 +1707,16 @@ namespace {
             SGF.SGM.M, Substitutions, SGF.getTypeExpansionContext());
       }
 
-      SILFunctionConventions accessorConv(accessorTy, SGF.SGM.M);
+      SILFunctionConventions accessorConv(
+          accessorTy, SILAddressConventions::forFunction(SGF.F));
 
       // FIXME: This should use CallEmission instead of doing everything
       // manually.
       assert(value.isRValue());
       ManagedValue Mval =
           std::move(value).asKnownRValue(SGF).getAsSingleValue(SGF, loc);
-      auto param = accessorTy->getParameters()[0];
+      auto paramIdx = accessorConv.getSILArgIndexOfFirstParam();
+      auto param = accessorConv.getParamInfoForSILArg(paramIdx);
       SILType loweredSubstArgType = Mval.getType();
       if (param.isIndirectInOut()) {
         loweredSubstArgType =
@@ -1567,11 +1735,8 @@ namespace {
             fieldTy->getCanonicalType());
       }
 
-      auto newValueArgIdx = accessorConv.getNumIndirectSILResults();
       // If we need the argument in memory, materialize an address.
-      if (accessorConv.getSILArgumentConvention(newValueArgIdx)
-              .isIndirectConvention() &&
-          !Mval.getType().isAddress()) {
+      if (accessorConv.isSILIndirect(param) && !Mval.getType().isAddress()) {
         Mval = Mval.materialize(SGF, loc);
       }
 
@@ -1605,7 +1770,7 @@ namespace {
         override {
       VarDecl *field = cast<VarDecl>(Storage);
       auto Mval =
-          emitValue(SGF, loc, field, std::move(value), AccessorKind::Init);
+          emitValueForAssignOrInit(SGF, loc, field, std::move(value), AccessorKind::Init);
       SGF.emitAssignOrInit(loc, base, field, Mval, Substitutions);
     }
 
@@ -1823,71 +1988,58 @@ namespace {
           isBackingVarVisible(cast<VarDecl>(Storage),
                               SGF.FunctionDC)) {
         // This is wrapped property. Instead of emitting a setter, emit an
-        // assign_by_wrapper with the allocating initializer function and the
-        // setter function as arguments. DefiniteInitialization will then decide
-        // between the two functions, depending if it's an initialization or a
-        // re-assignment.
-        //
+        // assign_or_init instruction with the allocating initializer function
+        // and the setter function as arguments. DefiniteInitialization will
+        // then decide between the two functions, depending if it's an
+        // initialization or a re-assignment.
+
         VarDecl *field = cast<VarDecl>(Storage);
         VarDecl *backingVar = field->getPropertyWrapperBackingProperty();
         assert(backingVar);
-        auto FieldType = field->getValueInterfaceType();
-        auto ValType = backingVar->getValueInterfaceType();
-        if (!Substitutions.empty()) {
-          FieldType = FieldType.subst(Substitutions);
-          ValType = ValType.subst(Substitutions);
-        }
 
-        auto typeData = getLogicalStorageTypeData(
-            SGF.getTypeExpansionContext(), SGF.SGM, getTypeData().AccessKind,
-            ValType->getCanonicalType());
-
-        // Stores the address of the storage property.
-        ManagedValue proj;
-
-        // TODO: revist minimal
-        SILType varStorageType = SGF.SGM.Types.getSubstitutedStorageType(
-            TypeExpansionContext::minimal(), backingVar,
-            ValType->getCanonicalType());
-
-        if (!BaseFormalType) {
-          proj =
-              SGF.maybeEmitValueOfLocalVarDecl(backingVar, AccessKind::Write);
-        } else if (BaseFormalType->mayHaveSuperclass()) {
-          RefElementComponent REC(backingVar, LValueOptions(), varStorageType,
-                                  typeData, /*actorIsolation=*/std::nullopt);
-          proj = std::move(REC).project(SGF, loc, base);
-        } else {
-          assert(BaseFormalType->getStructOrBoundGenericStruct());
-          StructElementComponent SEC(backingVar, varStorageType, typeData,
-                                     /*actorIsolation=*/std::nullopt);
-          proj = std::move(SEC).project(SGF, loc, base);
-        }
-
-        // The property wrapper backing initializer forms an instance of
-        // the backing storage type from a wrapped value.
+        // Create the init accessor thunk
         SILDeclRef initConstant(
-            field, SILDeclRef::Kind::PropertyWrapperBackingInitializer);
+            field, SILDeclRef::Kind::PropertyWrappedFieldInitAccessor);
         SILValue initFRef = SGF.emitGlobalFunctionRef(loc, initConstant);
 
+        // For nominal contexts, compute the self metatype
+        SILValue selfMetatype;
+        ManagedValue proj;
+        if (BaseFormalType) {
+          auto selfTy = base.getType().getASTType();
+          auto metatypeTy = MetatypeType::get(selfTy);
+          if (selfTy->getClassDecl()) {
+            selfMetatype = SGF.B
+                               .createValueMetatype(
+                                   loc, SGF.getLoweredType(metatypeTy), base)
+                               .getValue();
+          } else {
+            assert(BaseFormalType->getStructDecl());
+            selfMetatype =
+                SGF.B.createMetatype(loc, SGF.getLoweredType(metatypeTy));
+          }
+        } else { // Dealing with a local context
+          proj =
+              SGF.maybeEmitValueOfLocalVarDecl(backingVar, AccessKind::Write);
+        }
+
+        auto argsPAI = BaseFormalType ? selfMetatype : ArrayRef<SILValue>();
         PartialApplyInst *initPAI =
-          SGF.B.createPartialApply(loc, initFRef,
-                                   Substitutions, ArrayRef<SILValue>(),
-                                   ParameterConvention::Direct_Guaranteed);
+            SGF.B.createPartialApply(loc, initFRef, Substitutions, argsPAI,
+                                     ParameterConvention::Direct_Guaranteed);
         ManagedValue initFn = SGF.emitManagedRValueWithCleanup(initPAI);
 
         // Create the allocating setter function. It captures the base address.
         SILValue setterFn =
             SGF.emitApplyOfSetterToBase(loc, Accessor, base, Substitutions);
 
-        // Create the assign_by_wrapper with the initializer and setter.
-
+        // Create the assign_or_init SIL instruction
         auto Mval =
-            emitValue(SGF, loc, field, std::move(value), AccessorKind::Set);
-
-        SGF.B.createAssignByWrapper(loc, Mval.forward(SGF), proj.forward(SGF),
-                                    initFn.getValue(), setterFn,
-                                    AssignByWrapperInst::Unknown);
+            emitValueForAssignOrInit(SGF, loc, field, std::move(value), AccessorKind::Set);
+        auto selfOrLocal = selfMetatype ? base.getValue() : proj.forward(SGF);
+        SGF.B.createAssignOrInit(loc, field, selfOrLocal, Mval.forward(SGF),
+                                 initFn.getValue(), setterFn,
+                                 AssignOrInitInst::Unknown);
         return;
       }
 
@@ -2296,6 +2448,47 @@ namespace {
   };
 }
 
+namespace {
+
+/// A physical component which involves calling borrow accessors.
+class BorrowMutateAccessorComponent
+    : public AccessorBasedComponent<PhysicalPathComponent> {
+public:
+  BorrowMutateAccessorComponent(AbstractStorageDecl *decl, SILDeclRef accessor,
+                                bool isSuper, bool isDirectAccessorUse,
+                                SubstitutionMap substitutions,
+                                CanType baseFormalType, LValueTypeData typeData,
+                                ArgumentList *argListForDiagnostics,
+                                PreparedArguments &&indices,
+                                bool isOnSelfParameter)
+      : AccessorBasedComponent(BorrowMutateKind, decl, accessor, isSuper,
+                               isDirectAccessorUse, substitutions,
+                               baseFormalType, typeData, argListForDiagnostics,
+                               std::move(indices), isOnSelfParameter) {}
+
+  using AccessorBasedComponent::AccessorBasedComponent;
+
+  ManagedValue project(SILGenFunction &SGF, SILLocation loc,
+                       ManagedValue base) &&
+      override {
+    assert(SGF.isInFormalEvaluationScope() &&
+           "offsetting l-value for modification without writeback scope");
+
+    ManagedValue result;
+
+    auto args = std::move(*this).prepareAccessorArgs(SGF, loc, base, Accessor);
+    auto value = SGF.emitBorrowMutateAccessor(
+        loc, Accessor, Substitutions, std::move(args.base), IsSuper,
+        IsDirectAccessorUse, std::move(args.Indices), IsOnSelfParameter);
+    return value;
+  }
+
+  void dump(raw_ostream &OS, unsigned indent) const override {
+    printBase(OS, indent, "BorrowMutateAccessorComponent");
+  }
+};
+} // namespace
+
 static ManagedValue
 makeBaseConsumableMaterializedRValue(SILGenFunction &SGF,
                                      SILLocation loc, ManagedValue base) {
@@ -2347,10 +2540,11 @@ emitUpcastToKeyPath(SILGenFunction &SGF, SILLocation loc,
   assert(typeKind == KPTK_WritableKeyPath ||
          typeKind == KPTK_ReferenceWritableKeyPath);
 
-  auto derivedKeyPathTy = keyPath.getType().castTo<BoundGenericType>();
+  auto &ctx = SGF.getASTContext();
+  auto derivedKeyPathTy = keyPath.getType().castTo<NominalType>();
   auto baseKeyPathTy =
-    BoundGenericType::get(SGF.getASTContext().getKeyPathDecl(),
-                          Type(), derivedKeyPathTy->getGenericArgs())
+    NominalType::get(ctx.getKeyPathDecl(), Type(),
+                     derivedKeyPathTy->getGenericArgs(), ctx)
       ->getCanonicalType();
   return SGF.B.createUpcast(loc, keyPath,
                             SILType::getPrimitiveObjectType(baseKeyPathTy));
@@ -2398,7 +2592,7 @@ namespace {
         projectFn = SGF.getASTContext().getGetAtKeyPath();
         sig = projectFn->getGenericSignature();
 
-        auto keyPathTy = keyPathValue.getType().castTo<BoundGenericType>();
+        auto keyPathTy = keyPathValue.getType().castTo<NominalType>();
         assert(keyPathTy->getGenericArgs().size() == 2);
         assert(keyPathTy->getGenericArgs()[0]->getCanonicalType() ==
                BaseFormalType->getCanonicalType());
@@ -2435,7 +2629,7 @@ namespace {
         llvm_unreachable("bad writable type kind");
       }
 
-      auto keyPathTy = keyPathValue.getType().castTo<BoundGenericType>();
+      auto keyPathTy = keyPathValue.getType().castTo<NominalType>();
       auto subs = keyPathTy->getContextSubstitutionMap();
 
       auto origType = AbstractionPattern::getOpaque();
@@ -2509,7 +2703,7 @@ namespace {
       auto projectFnRef = SGF.B.createManagedFunctionRef(loc, projectFn);
       auto projectFnType = projectFn->getLoweredFunctionType();
 
-      auto keyPathTy = keyPathValue.getType().castTo<BoundGenericType>();
+      auto keyPathTy = keyPathValue.getType().castTo<NominalType>();
       auto subs = keyPathTy->getContextSubstitutionMap();
 
       auto substFnType = projectFnType->substGenericArgs(
@@ -2812,6 +3006,24 @@ LValue LValue::forAddress(SGFAccessKind accessKind, ManagedValue address,
   return lv;
 }
 
+LValue LValue::copyOfValueReference() const {
+  assert(isValid());
+  if (Path.size() != 1)
+    return LValue();
+
+  auto &component = *Path.front();
+  if (component.getKind() != PathComponent::ValueKind)
+    return LValue();
+
+  // An actor-isolated component would hop to that actor's isolation domain
+  // every time it is projected, so it must not be projected more than once.
+  auto &valueComponent = static_cast<ValueComponent &>(component);
+  if (valueComponent.hasActorIsolation())
+    return LValue();
+
+  return valueComponent.copyAsLValue();
+}
+
 void LValue::addMemberComponent(SILGenFunction &SGF, SILLocation loc,
                                 AbstractStorageDecl *storage,
                                 SubstitutionMap subs,
@@ -2918,6 +3130,7 @@ LValue SILGenFunction::emitLValue(Expr *e, SGFAccessKind accessKind,
     assert(r.isLastComponentPhysical());
     r.addOrigToSubstComponent(loweredSubstType);
   }
+
   return r;
 }
 
@@ -2989,7 +3202,7 @@ static ManagedValue visitRecNonInOutBase(SILGenLValue &SGL, Expr *e,
       // All let values are guaranteed to be held alive across their lifetime,
       // and won't change once initialized.  Any loaded value is good for the
       // duration of this expression evaluation.
-      if (VD->isLet()) {
+      if (VD->isImmutable()) {
         ctx = SGFContext::AllowGuaranteedPlusZero;
       }
     }
@@ -3026,27 +3239,43 @@ public:
   SILGenLValue &SGL;
   SILGenFunction &SGF;
   AbstractionPattern Orig;
+  bool forGuaranteedReturn;
+  bool forGuaranteedAddressReturn;
 
-  SILGenBorrowedBaseVisitor(SILGenLValue &SGL,
-                            SILGenFunction &SGF,
-                            AbstractionPattern Orig)
-      : SGL(SGL), SGF(SGF), Orig(Orig) {}
+  SILGenBorrowedBaseVisitor(SILGenLValue &SGL, SILGenFunction &SGF,
+                            AbstractionPattern Orig,
+                            bool forGuaranteedReturn = false,
+                            bool forGuaranteedAddressReturn = false)
+      : SGL(SGL), SGF(SGF), Orig(Orig),
+        forGuaranteedReturn(forGuaranteedReturn),
+        forGuaranteedAddressReturn(forGuaranteedAddressReturn) {}
 
-  static bool isNonCopyableBaseBorrow(SILGenFunction &SGF, Expr *e) {
-    if (auto *m = dyn_cast<MemberRefExpr>(e)) {
+  static bool isNonCopyableBaseBorrow(SILGenFunction &SGF, Expr *e,
+                                      LValueOptions options) {
+    if (LookupExpr *le;
+        (le = dyn_cast<MemberRefExpr>(e)) || (le = dyn_cast<SubscriptExpr>(e))) {
       // If our m is a pure noncopyable type or our base is, we need to perform
       // a noncopyable base borrow.
       //
       // DISCUSSION: We can have a noncopyable member_ref_expr with a copyable
       // base if the noncopyable member_ref_expr is from a computed method. In
       // such a case, we want to ensure that we wrap things the right way.
-      return m->getType()->isNoncopyable() ||
-          m->getBase()->getType()->isNoncopyable();
+      if (le->getType()->isNoncopyable() ||
+          le->getBase()->getType()->isNoncopyable()) {
+        return true;
+      }
+
+      if (options.ForGuaranteedAddressReturn || options.ForGuaranteedReturn) {
+        return true;
+      }
     }
 
     if (auto *le = dyn_cast<LoadExpr>(e)) {
       // Noncopyable type is obviously noncopyable.
       if (le->getType()->isNoncopyable()) {
+        return true;
+      }
+      if (options.ForGuaranteedAddressReturn || options.ForGuaranteedReturn) {
         return true;
       }
       // Otherwise, check if the thing we're loading from is a noncopyable
@@ -3058,6 +3287,9 @@ public:
     if (auto *de = dyn_cast<DeclRefExpr>(e)) {
       // Noncopyable type is obviously noncopyable.
       if (de->getType()->isNoncopyable()) {
+        return true;
+      }
+      if (options.ForGuaranteedAddressReturn || options.ForGuaranteedReturn) {
         return true;
       }
       // If the decl ref refers to a parameter with an explicit ownership
@@ -3083,24 +3315,23 @@ public:
   /// define a visitor stub, defer back to SILGenLValue's visitRec as it is
   /// most-likely a non-lvalue root expression.
   LValue visitExpr(Expr *e, SGFAccessKind accessKind, LValueOptions options) {
-    assert(!isNonCopyableBaseBorrow(SGF, e)
+    assert(!isNonCopyableBaseBorrow(SGF, e, options)
             && "unexpected recursion in SILGenLValue::visitRec!");
 
     return SGL.visitRec(e, accessKind, options, Orig);
   }
 
-  LValue visitMemberRefExpr(MemberRefExpr *e, SGFAccessKind accessKind,
-                            LValueOptions options) {
-    // If we have a member_ref_expr, we create a component that will when we
-    // evaluate the lvalue,
-    VarDecl *var = cast<VarDecl>(e->getMember().getDecl());
-
+  LValue getLookupExprBaseLValue(LookupExpr *e, AccessSemantics accessSemantics,
+                                 SGFAccessKind accessKind,
+                                 LValueOptions options,
+                                 AccessStrategy &strategy) {
+    auto storage = cast<AbstractStorageDecl>(e->getMember().getDecl());
+    
     assert(!e->getType()->is<LValueType>());
 
     auto pair = std::make_pair<>(e->getSourceRange(), SGF.FunctionDC);
 
-    auto accessSemantics = e->getAccessSemantics();
-    AccessStrategy strategy = var->getAccessStrategy(
+    strategy = storage->getAccessStrategy(
         accessSemantics, getFormalAccessKind(accessKind),
         SGF.SGM.M.getSwiftModule(), SGF.F.getResilienceExpansion(), pair,
         /*useOldABI=*/false);
@@ -3112,28 +3343,59 @@ public:
     // If the access produces a dependent value, and the base is addressable,
     // then
     if (!formalRValueType->isEscapable()
-        && SGF.getTypeLowering(baseFormalType)
-              .getRecursiveProperties()
-              .isAddressableForDependencies()) {
+        && SGF.getTypeProperties(baseFormalType).isAddressableForDependencies()) {
       addressable = true;
       orig = AbstractionPattern::getOpaque();
     }
 
-    LValue lv = visit(
+    return visit(
         e->getBase(),
-        getBaseAccessKind(SGF.SGM, var, accessKind, strategy, baseFormalType,
+        getBaseAccessKind(SGF.SGM, storage, accessKind, strategy, baseFormalType,
                           /*for borrow*/ true),
         getBaseOptions(options, strategy, addressable));
+  }
+
+  LValue visitSubscriptExpr(SubscriptExpr *e, SGFAccessKind accessKind,
+                            LValueOptions options) {
+    AccessStrategy strategy = AccessStrategy::getStorage();
+    LValue lv = getLookupExprBaseLValue(e, e->getAccessSemantics(),
+                                        accessKind, options,
+                                        strategy);
+    auto subs = e->getMember().getSubstitutions();
+
+    auto subscript = cast<SubscriptDecl>(e->getMember().getDecl());
+
+    auto storageCanType = SGF.prepareStorageType(subscript, subs);
+    auto indices = SGF.prepareIndices(e, storageCanType, strategy, e->getArgs());
+  
+    lv.addMemberSubscriptComponent(SGF, e, subscript, subs,
+                                   options, e->isSuper(), accessKind, strategy,
+                                   getSubstFormalRValueType(e),
+                                   std::move(indices),
+                                   e->getArgs());
+    return lv;
+  }
+
+  LValue visitMemberRefExpr(MemberRefExpr *e, SGFAccessKind accessKind,
+                            LValueOptions options) {
+    AccessStrategy strategy = AccessStrategy::getStorage();
+    LValue lv = getLookupExprBaseLValue(e, e->getAccessSemantics(),
+                                        accessKind, options,
+                                        strategy);
+    
+    auto var = cast<VarDecl>(e->getMember().getDecl());
+
     std::optional<ActorIsolation> actorIso;
     if (e->isImplicitlyAsync())
       actorIso = getActorIsolation(var);
-    lv.addMemberVarComponent(SGF, e, var, e->getMember().getSubstitutions(),
+
+    lv.addMemberVarComponent(SGF, e, var,
+                             e->getMember().getSubstitutions(),
                              options, e->isSuper(), accessKind, strategy,
-                             formalRValueType,
+                             getSubstFormalRValueType(e),
                              false /*is on self parameter*/, actorIso);
 
     SGF.SGM.noteMemberRefExpr(e);
-
     return lv;
   }
 
@@ -3141,6 +3403,26 @@ public:
     // We are going to immediately use this base value, so we want to borrow it.
     ManagedValue mv =
         SGF.emitRValueAsSingleValue(e, SGFContext::AllowImmediatePlusZero);
+
+    if (forGuaranteedReturn && mv.getValue()->getType().isMoveOnly()) {
+      // SILGen eagerly generates copy_value +
+      // mark_unresolved_non_copyable_value for ~Copyable base values. The
+      // generated mark_unresolved_non_copyable_value instructions drive
+      // move-only checker diagnostics ensuring there are no consuming uses of
+      // this value. However, the copy_value +
+      // mark_unresolved_non_copyable_value pair creates an artifical scope out
+      // of which we cannot legally return a
+      // @guaranteed value.
+      // We have already diagosed borrow accessor returns, ensuring they return
+      // only projections, since projections don't create any consuming used we
+      // can safely look through copy_value + mark_unresolved_non_copyable_value + begin_borrow
+      // instructions while emitting the base value.
+      auto baseValue = lookThroughMoveOnlyCheckerPattern(mv.getValue());
+      assert(cast<SILArgument>(baseValue) ==
+             SGF.getFunction().getSelfArgument());
+      return ManagedValue::forBorrowedObjectRValue(baseValue);
+    }
+
     if (mv.isPlusZeroRValueOrTrivial())
       return mv;
 
@@ -3235,9 +3517,14 @@ LValue SILGenLValue::visitRec(Expr *e, SGFAccessKind accessKind,
   // a `borrow x` operator, the operator is used on the base here), we want to
   // apply the lvalue within a formal access to the original value instead of
   // an actual loaded copy.
-  if (SILGenBorrowedBaseVisitor::isNonCopyableBaseBorrow(SGF, e)) {
-    SILGenBorrowedBaseVisitor visitor(*this, SGF, orig);
+  if (SILGenBorrowedBaseVisitor::isNonCopyableBaseBorrow(SGF, e, options)) {
+    SILGenBorrowedBaseVisitor visitor(*this, SGF, orig,
+                                      options.ForGuaranteedReturn,
+                                      options.ForGuaranteedAddressReturn);
     auto accessKind = SGFAccessKind::BorrowedObjectRead;
+    if (options.ForGuaranteedAddressReturn) {
+      accessKind = SGFAccessKind::BorrowedAddressRead;
+    }
     assert(!e->getType()->is<LValueType>()
         && "maybe need SGFAccessKind::BorrowedAddressRead ?");
     return visitor.visit(e, accessKind, options);
@@ -3252,6 +3539,107 @@ LValue SILGenLValue::visitRec(Expr *e, SGFAccessKind accessKind,
   LValue lv;
   lv.add<ValueComponent>(rv, std::nullopt, typeData, /*isRValue=*/true);
   return lv;
+}
+
+LValue SILGenLValue::visitApplyExpr(ApplyExpr *e, SGFAccessKind accessKind,
+                                    LValueOptions options) {
+  // Some builtins serve to produce borrowable values as special cases.
+  auto builtin = e->getFn()->getReferencedDecl();
+  ASSERT(builtin && builtin.getDecl()->getModuleContext()->isBuiltinModule()
+         && "not a builtin call");
+  auto &builtinInfo = SGF.SGM.M
+    .getBuiltinInfo(builtin.getDecl()->getBaseIdentifier());
+
+  switch (builtinInfo.ID) {
+  case BuiltinValueKind::DereferenceBorrow: {
+    // The `Builtin.Borrow` argument is evaluated as a +0 rvalue.
+    auto borrowExpr = e->getArgs()->getExpr(0);
+
+    // If the `Builtin.Borrow` is address-only in its current form, then try to
+    // get its addressable representation. The projected address of the
+    // borrowed value may be the same as the `Builtin.Borrow` in cases where
+    // `Builtin.Borrow` uses the inline representation, so a temporary copy may
+    // unnecessarily limit its lifetime.
+    auto borrowValue = ManagedValue();
+    if (SGF.getLoweredType(borrowExpr->getType()).isAddressOnly(SGF.F)) {
+      borrowValue = SGF.tryEmitAddressableParameterAsAddress(borrowExpr,
+                                                       ValueOwnership::Shared);
+    }
+    if (!borrowValue) {
+      borrowValue = SGF.emitRValue(e->getArgs()->getExpr(0),
+                                   SGFContext::AllowGuaranteedPlusZero)
+        .getAsSingleValue(SGF, e);
+    }
+    
+    ManagedValue deref;
+    // Project the borrow of the value from there.
+    if (borrowValue.getType().isAddress()) {
+      // If `Builtin.Borrow` is address-only, then the referent must be.
+      deref = ManagedValue::forBorrowedAddressRValue(
+                 SGF.B.createDereferenceBorrowAddr(e, borrowValue.getValue()));
+    } else {
+      auto loweredReferentTy = SGF.getLoweredType(e->getType());
+
+      bool addressReferent;
+
+      if (loweredReferentTy.isAddressableForDeps(SGF.F)) {
+        addressReferent = true;
+      } else {
+        addressReferent = SGF.useLoweredAddresses()
+          && loweredReferentTy.isAddressOnly(SGF.F);
+      }
+
+      if (addressReferent) {
+        deref = ManagedValue::forBorrowedAddressRValue(
+                 SGF.B.createDereferenceAddrBorrow(e, borrowValue.getValue()));
+      } else {
+        deref = SGF.emitManagedBorrowedRValueWithCleanup(
+            SGF.B.createDereferenceBorrow(e, borrowValue.getValue()));
+        // TODO: For borrow accessors, we form the proper borrow scope during
+        // SILGenCleanup. Leave the returned result unchecked until that
+        // cleanup occurs.
+        deref = SGF.B.createUncheckedOwnership(e, deref);
+      }
+    }
+
+    auto typeData = getValueTypeData(accessKind, getSubstFormalRValueType(e),
+                                     deref.getValue());
+    LValue lv;
+    lv.add<ValueComponent>(deref, std::nullopt, typeData, /*isRValue*/ true);
+    return lv;
+  }
+  case BuiltinValueKind::BorrowAt: {
+    ManagedValue borrowedValue = SGF.emitRValueAsSingleValue(e);
+    // Emitting the call to Builtin.borrowAt requires the usual emitRValue
+    // pathways. So the result follows RValue rules: an address for address-only
+    // types, a load_borrow value for loadable types. If the borrowedValue is
+    // addressable-for-dependencies, then strip off the load_borrow to get back
+    // to the original address required for an LValue.
+    if (!borrowedValue.getType().isAddress()) {
+      if (borrowedValue.getType().isAddressableForDeps(SGF.F)) {
+        // RValue construction is expected to emit load_borrow.
+        auto *load = cast<SingleValueInstruction>(borrowedValue.getValue());
+        ASSERT(isa<LoadInst>(load) || isa<LoadBorrowInst>(load));
+        SILValue addr = load->getOperand(0);
+        // Replace the borrowed value with an address. Borrowed values have no
+        // cleanups. The dead borrow will be removed by Onone simplification.
+        borrowedValue = ManagedValue::forRValueWithoutOwnership(addr);
+      } else {
+        // Allow this LValue to be used in a return expression, which violates
+        // end_borrow ownership.
+        borrowedValue = SGF.B.createUncheckedOwnership(e, borrowedValue);
+      }
+    }
+    auto typeData = getValueTypeData(SGF, accessKind, e);
+    LValue lv;
+    lv.add<ValueComponent>(borrowedValue, std::nullopt, typeData,
+                           /*isRValue*/ true);
+    return lv;
+  }
+
+  default:
+    llvm_unreachable("not an lvalue builtin");
+  }
 }
 
 LValue SILGenLValue::visitExpr(Expr *e, SGFAccessKind accessKind,
@@ -3280,6 +3668,25 @@ namespace {
         FormalRValueType(formalRValueType), AccessKind(accessKind) {}
 
     void emitUsingStrategy(AccessStrategy strategy) {
+      // Foreign COM interfaces provide getters and setters, not Swift
+      // coroutine accessors. Materialize read-write accesses through them.
+      if (AccessKind == SGFAccessKind::ReadWrite &&
+          strategy.getKind() == AccessStrategy::DispatchToAccessor) {
+        auto *protocol = dyn_cast<ProtocolDecl>(Storage->getDeclContext());
+        if (protocol && protocol->isCOMInterface()) {
+          strategy = AccessStrategy::getMaterializeToTemporary(
+              AccessStrategy::getAccessor(AccessorKind::Get,
+                                          /*dispatched=*/true),
+              AccessStrategy::getAccessor(AccessorKind::Set,
+                                          /*dispatched=*/true));
+        }
+      }
+
+      // Peephole the (technically computed) modern projection of a stored C
+      // array property so that it behaves like a stored property.
+      if (auto *stored = SILGenModule::findStoredCArrayCounterpart(Storage))
+        return asImpl().emitUsingUncheckedAddressCastOfStorage(stored);
+
       switch (strategy.getKind()) {
       case AccessStrategy::Storage: {
         auto typeData =
@@ -3312,6 +3719,28 @@ namespace {
       llvm_unreachable("unknown kind");
     }
 
+    /// Project \p stored, the stored property that holds the same value as
+    /// `Storage`, and reinterpret its address as `Storage`'s type.
+    void emitUsingUncheckedAddressCastOfStorage(VarDecl *stored) {
+      if constexpr (std::is_same_v<StorageType, VarDecl>) {
+        // Access the stored property.
+        {
+          llvm::SaveAndRestore<StorageType *> tempStorage(Storage, stored);
+          llvm::SaveAndRestore<CanType> tempFormalRValueType(
+              FormalRValueType, stored->getInterfaceType()->getCanonicalType());
+
+          emitUsingStrategy(AccessStrategy::getStorage());
+        }
+
+        // Bitcast it to the type of the computed property.
+        asImpl().LV.addUncheckedAddressCast(getLogicalStorageTypeData(
+            SGF.getTypeExpansionContext(), SGF.SGM, AccessKind,
+            FormalRValueType));
+      } else {
+        llvm_unreachable("only variables have C array projections");
+      }
+    }
+
     void emitUsingAccessor(AccessorKind accessorKind,
                            bool isDirect) {
       auto accessor =
@@ -3338,9 +3767,9 @@ namespace {
       }
 
       case AccessorKind::Read:
-      case AccessorKind::Read2:
+      case AccessorKind::YieldingBorrow:
       case AccessorKind::Modify:
-      case AccessorKind::Modify2: {
+      case AccessorKind::YieldingMutate: {
         auto typeData =
             getPhysicalStorageTypeData(SGF.getTypeExpansionContext(), SGF.SGM,
                                        AccessKind, Storage, Subs,
@@ -3359,8 +3788,15 @@ namespace {
                                       AccessKind, FormalRValueType);
         return asImpl().emitUsingInitAccessor(accessor, isDirect, typeData);
       }
+      case AccessorKind::Borrow:
+      case AccessorKind::Mutate: {
+        auto typeData = getPhysicalStorageTypeData(
+            SGF.getTypeExpansionContext(), SGF.SGM, AccessKind, Storage, Subs,
+            FormalRValueType);
+        return asImpl().emitUsingBorrowMutateAccessor(accessor, isDirect,
+                                                      typeData);
       }
-
+      }
       llvm_unreachable("bad kind");
     }
   };
@@ -3380,7 +3816,9 @@ static LValue emitLValueForNonMemberVarDecl(
   auto access = getFormalAccessKind(accessKind);
   auto strategy = var->getAccessStrategy(
       semantics, access, SGF.SGM.M.getSwiftModule(),
-      SGF.F.getResilienceExpansion(), std::nullopt, /*useOldABI=*/false);
+      SGF.F.getResilienceExpansion(),
+      std::make_pair(loc.getSourceRange(), SGF.FunctionDC),
+      /*useOldABI=*/false);
 
   lv.addNonMemberVarComponent(SGF, loc, var, subs, options, accessKind,
                               strategy, formalRValueType, actorIso);
@@ -3450,6 +3888,11 @@ void LValue::addNonMemberVarComponent(
           PreparedArguments(), /*isOnSelfParameter*/ false);
     }
 
+    void emitUsingBorrowMutateAccessor(SILDeclRef accessor, bool isDirect,
+                                       LValueTypeData typeData) {
+      llvm_unreachable("borrow/mutate accessor is not implemented");
+    }
+
     void emitUsingGetterSetter(SILDeclRef accessor,
                                bool isDirect,
                                LValueTypeData typeData) {
@@ -3492,18 +3935,34 @@ void LValue::addNonMemberVarComponent(
       }
 
       if (!address.isLValue()) {
-        assert((AccessKind == SGFAccessKind::BorrowedObjectRead
-                || AccessKind == SGFAccessKind::BorrowedAddressRead)
-               && "non-borrow component requires an address base");
-        LV.add<ValueComponent>(address, std::nullopt, typeData,
-                               /*rvalue*/ true);
-        LV.add<BorrowValueComponent>(typeData);
-        return;
+        switch (AccessKind) {
+        case SGFAccessKind::BorrowedObjectRead:
+        case SGFAccessKind::BorrowedAddressRead:
+        case SGFAccessKind::OwnedAddressRead:
+        case SGFAccessKind::OwnedObjectRead:
+          LV.add<ValueComponent>(address, std::nullopt, typeData,
+                                /*rvalue*/ true);
+          LV.add<BorrowValueComponent>(typeData);
+          return;
+        case SGFAccessKind::OwnedObjectConsume:
+        case SGFAccessKind::OwnedAddressConsume:
+          LV.add<ValueComponent>(address, std::nullopt, typeData,
+                                /*rvalue*/ true);
+          return;
+        
+        case SGFAccessKind::IgnoredRead:
+          llvm_unreachable("should not appear as an lvalue component");
+        case SGFAccessKind::Write:
+        case SGFAccessKind::ReadWrite:
+          // Should be ruled out by the `!isLValue` check above.
+          llvm_unreachable("would have been an lvalue");
+        }
       }
 
       std::optional<SILAccessEnforcement> enforcement;
       if (!Storage->isLet()) {
-        if (Options.IsNonAccessing) {
+        if (Options.IsNonAccessing || Options.ForGuaranteedReturn ||
+            Options.ForGuaranteedAddressReturn) {
           enforcement = std::nullopt;
         } else if (Storage->getDeclContext()->isLocalContext()) {
           enforcement = SGF.getUnknownEnforcement(Storage);
@@ -3612,7 +4071,7 @@ RValue SILGenFunction::emitRValueForNonMemberVarDecl(SILLocation loc,
     // i.e. ones whose lifetime is assured for the duration of the evaluation.
     // Therefore, if the variable is a constant, the value is guaranteed
     // valid as well.
-    if (var->isLet())
+    if (var->isImmutable())
       guaranteedValid = true;
 
     // Protect the lvalue read with access markers. The !is<LValueType> assert
@@ -3662,8 +4121,7 @@ RValue SILGenFunction::emitRValueForNonMemberVarDecl(SILLocation loc,
     // If we have self, see if we are in an 'init' delegation sequence. If so,
     // call out to the special delegation init routine. Otherwise, use the
     // normal RValue emission logic.
-    if (var->getName() == getASTContext().Id_self &&
-        SelfInitDelegationState != NormalSelf) {
+    if (var->isSelfParameter() && SelfInitDelegationState != NormalSelf) {
       auto rvalue =
         emitRValueForSelfInDelegationInit(loc, formalRValueType, accessAddr, C);
       return propagateRValuePastAccess(std::move(rvalue));
@@ -4046,15 +4504,24 @@ LValue SILGenLValue::visitMemberRefExpr(MemberRefExpr *e,
   CanType substFormalRValueType = getSubstFormalRValueType(e);
   CanType baseTy = getBaseFormalType(e->getBase());
   AbstractionPattern orig = AbstractionPattern::getInvalid();
+
+  AccessorDecl *calleeAccessor = strategy.hasAccessor()
+    ? var->getAccessor(strategy.getAccessor())
+    : nullptr;
+  ParamDecl *calleeAccessorSelfParam = calleeAccessor
+    ? calleeAccessor->getImplicitSelfDecl()
+    : nullptr;
+  
   bool addressable = false;
-  // If the access produces a dependent value, and the base is addressable-for-
-  // dependencies, then request an addressable base.
-  if (!substFormalRValueType->isEscapable()
-      && SGF.getTypeLowering(baseTy)
-            .getRecursiveProperties()
-            .isAddressableForDependencies()) {
-    addressable = true;
-    orig = AbstractionPattern::getOpaque();
+  // If the access produces a dependent value, and the base is addressable,
+  // then request an addressable base.
+  if (!substFormalRValueType->isEscapable()) {
+    addressable = SGF.getTypeProperties(baseTy).isAddressableForDependencies()
+      || (calleeAccessorSelfParam && calleeAccessorSelfParam->isAddressable());
+      
+    if (addressable) {
+      orig = AbstractionPattern::getOpaque();
+    }
   }
   
   LValue lv = visitRec(e->getBase(),
@@ -4133,6 +4600,14 @@ struct MemberStorageAccessEmitter : AccessEmitter<Impl, StorageType> {
         ArgListForDiagnostics, std::move(Indices), IsOnSelfParameter);
   }
 
+  void emitUsingBorrowMutateAccessor(SILDeclRef accessor, bool isDirect,
+                                     LValueTypeData typeData) {
+    assert(!ActorIso);
+    LV.add<BorrowMutateAccessorComponent>(
+        Storage, accessor, IsSuper, isDirect, Subs, BaseFormalType, typeData,
+        ArgListForDiagnostics, std::move(Indices), IsOnSelfParameter);
+  }
+
   void emitUsingGetterSetter(SILDeclRef accessor,
                              bool isDirect,
                              LValueTypeData typeData) {
@@ -4196,7 +4671,7 @@ void LValue::addMemberVarComponent(
         LV.add<RefElementComponent>(Storage, Options, varStorageType,
                                     typeData, ActorIso);
       } else {
-        assert(BaseFormalType->getStructOrBoundGenericStruct());
+        assert(BaseFormalType->getStructDecl());
         LV.add<StructElementComponent>(Storage, varStorageType, typeData,
                                        ActorIso);
       }
@@ -4209,9 +4684,9 @@ void LValue::addMemberVarComponent(
 
     void emitUsingDistributedThunk() {
       auto *var = cast<VarDecl>(Storage);
-      SILDeclRef accessor(var->getAccessor(AccessorKind::Get),
-                          SILDeclRef::Kind::Func,
-                          /*isForeign=*/false, /*isDistributed=*/true);
+      SILDeclRef accessor(var->getDistributedThunk(),
+                          SILDeclRef::Kind::DistributedThunk,
+                          /*isForeign=*/false);
 
       auto typeData = getLogicalStorageTypeData(
           SGF.getTypeExpansionContext(), SGF.SGM, AccessKind, FormalRValueType);
@@ -4273,9 +4748,7 @@ LValue SILGenLValue::visitSubscriptExpr(SubscriptExpr *e,
   // If the access produces a dependent value, and the base is addressable,
   // then
   if (!formalRValueType->isEscapable()
-      && SGF.getTypeLowering(baseTy)
-            .getRecursiveProperties()
-            .isAddressableForDependencies()) {
+      && SGF.getTypeProperties(baseTy).isAddressableForDependencies()) {
     addressable = true;
     orig = AbstractionPattern::getOpaque();
   }
@@ -4323,10 +4796,13 @@ LValue SILGenLValue::visitKeyPathApplicationExpr(KeyPathApplicationExpr *e,
                     ? SGFAccessKind::BorrowedAddressRead
                     : SGFAccessKind::ReadWrite);
   } else {
+    // Under opaque values, the object form is chosen because the
+    // intrinsic's base parameter is non-indirect.
     // For all the other kinds, we want the emit the base as an address
     // r-value; we don't support key paths for storage with mutating read
     // operations.
-    subAccess = SGFAccessKind::BorrowedAddressRead;
+    subAccess = SGF.F.hasLoweredAddresses() ? SGFAccessKind::BorrowedAddressRead
+                                            : SGFAccessKind::BorrowedObjectRead;
   }
 
   // For now, just ignore any options we were given.
@@ -4499,12 +4975,14 @@ LValue SILGenLValue::visitForceValueExpr(ForceValueExpr *e,
     assert((isBorrowAccess(accessKind) || isConsumeAccess(accessKind))
            && "should only see a (force_value (load)) lvalue as part of a "
               "borrow or consume");
-    subExpr = load->getSubExpr();
+    // Borrow the storage in place.
+    if (isBorrowAccess(accessKind))
+      subExpr = load->getSubExpr();
   }
                                          
   // Like BindOptional, this is a read even if we only write to the result.
   // (But it's unnecessary to use a force this way!)
-  LValue lv = visitRec(e->getSubExpr(),
+  LValue lv = visitRec(subExpr,
                        getBaseAccessKindForStorage(accessKind),
                        options.forComputedBaseLValue());
   LValueTypeData typeData =
@@ -4641,6 +5119,17 @@ LValue SILGenLValue::visitLoadExpr(LoadExpr *e, SGFAccessKind accessKind,
 
 LValue SILGenLValue::visitConsumeExpr(ConsumeExpr *e, SGFAccessKind accessKind,
                                       LValueOptions options) {
+
+  // When using lifetime resolution, the consume expr just overrides the access
+  // kind under which we visit the sub expression.
+  if (SGF.getASTContext().SILOpts.EnableLifetimeResolution) {
+    auto loweredTy = SGF.getLoweredType(e->getSubExpr()->getType());
+    auto consumingAccess = loweredTy.isAddress()
+                               ? SGFAccessKind::OwnedAddressConsume
+                               : SGFAccessKind::OwnedObjectConsume;
+    return visitRec(e->getSubExpr(), consumingAccess, options);
+  }
+
   // Do formal evaluation of the base l-value.
   LValue baseLV = visitRec(e->getSubExpr(), SGFAccessKind::ReadWrite,
                            options.forComputedBaseLValue());
@@ -4732,7 +5221,8 @@ LValue SILGenFunction::emitPropertyLValue(SILLocation loc, ManagedValue base,
 
   AccessStrategy strategy = ivar->getAccessStrategy(
       semantics, getFormalAccessKind(accessKind), SGM.M.getSwiftModule(),
-      F.getResilienceExpansion(), std::nullopt, /*useOldABI=*/false);
+      F.getResilienceExpansion(),
+      std::make_pair(loc.getSourceRange(), FunctionDC), /*useOldABI=*/false);
 
   auto baseAccessKind =
     getBaseAccessKind(SGM, ivar, accessKind, strategy, baseFormalType,
@@ -4809,7 +5299,7 @@ ManagedValue SILGenFunction::emitLoad(SILLocation loc, SILValue addr,
                        (isAddrGuaranteed ? C.isGuaranteedPlusZeroOk()
                                           : C.isImmediatePlusZeroOk()));
 
-  if (rvalueTL.isAddressOnly() && silConv.useLoweredAddresses()) {
+  if (!rvalueTL.isLoadableOrOpaque(F)) {
     // If the client is cool with a +0 rvalue, the decl has an address-only
     // type, and there are no conversions, then we can return this as a +0
     // address RValue.
@@ -4876,7 +5366,7 @@ ManagedValue SILGenFunction::emitFormalAccessLoad(SILLocation loc,
       (isTake == IsNotTake && (isAddressGuaranteed ? C.isGuaranteedPlusZeroOk()
                                                  : C.isImmediatePlusZeroOk()));
 
-  if (rvalueTL.isAddressOnly() && silConv.useLoweredAddresses()) {
+  if (!rvalueTL.isLoadableOrOpaque(F)) {
     // If the client is cool with a +0 rvalue, the decl has an address-only
     // type, and there are no conversions, then we can return this as a +0
     // address RValue.
@@ -5120,7 +5610,7 @@ SILValue SILGenFunction::emitSemanticLoad(SILLocation loc,
                                           const TypeLowering &rvalueTL,
                                           IsTake_t isTake) {
   assert(srcTL.getLoweredType().getAddressType() == src->getType());
-  assert(rvalueTL.isLoadable() || !silConv.useLoweredAddresses());
+  assert(rvalueTL.isLoadableOrOpaque(F));
 
   SILType srcType = srcTL.getLoweredType();
   SILType rvalueType = rvalueTL.getLoweredType();
@@ -5227,12 +5717,22 @@ void SILGenFunction::emitSemanticStore(SILLocation loc,
     dest = B.createMoveOnlyWrapperToCopyableAddr(loc, dest);
   }
 
+  // If the dest type differs only in concurrency annotations, we can cast them
+  // off.
+  if (dest->getType().getObjectType() != rvalue->getType().getObjectType()
+      && dest->getType().stripConcurrency(/*recursive*/true, /*dropGlobal*/true)
+        == rvalue->getType().stripConcurrency(true, true)) {
+    dest = B.createUncheckedAddrCast(loc, dest, rvalue->getType().getAddressType());
+  }
+
   // Easy case: the types match.
   if (rvalue->getType().getObjectType() == dest->getType().getObjectType()) {
     assert(!silConv.useLoweredAddresses() ||
            (dest->getType().isAddressOnly(F) == rvalue->getType().isAddress()));
     if (rvalue->getType().isAddress()) {
-      B.createCopyAddr(loc, rvalue, dest, IsTake, isInit);
+      B.createCopyAddr(loc, rvalue, dest,
+                       rvalue->getType().isTrivial(F) ? IsNotTake : IsTake,
+                       isInit);
     } else {
       emitUnloweredStoreOfCopy(B, loc, rvalue, dest, isInit);
     }
@@ -5329,7 +5829,8 @@ static ManagedValue drillIntoComponent(SILGenFunction &SGF,
   ManagedValue addr = std::move(component).project(SGF, loc, base);
 
   if ((SGF.getModule().getOptions().Sanitizers & SanitizerKind::Thread) &&
-      tsanKind == TSanKind::InoutAccess && !isRValue) {
+      tsanKind == TSanKind::InoutAccess && !isRValue &&
+      addr.getType().isAddress()) {
     emitTsanInoutAccess(SGF, loc, addr);
   }
 
@@ -5396,28 +5897,65 @@ RValue SILGenFunction::emitLoadOfLValue(SILLocation loc, LValue &&src,
         projection =
             emitLoad(loc, projection.getValue(), origFormalType,
                      substFormalType, rvalueTL, C, IsNotTake, isBaseGuaranteed);
-      } else if (isReadAccessResultOwned(src.getAccessKind()) &&
-          !projection.isPlusOneOrTrivial(*this)) {
+      } else {
+        bool isPlusZeroOk = isBaseGuaranteed ? C.isGuaranteedPlusZeroOk()
+                                             : C.isImmediatePlusZeroOk();
+        if (!projection.isPlusOneOrTrivial(*this) &&
+            (isReadAccessResultOwned(src.getAccessKind()) ||
+             (src.getAccessKind() == SGFAccessKind::BorrowedAddressRead &&
+              !isPlusZeroOk))) {
+          // Before we copy, if we have a move only wrapped value, unwrap the
+          // value using a guaranteed moveonlywrapper_to_copyable.
+          if (projection.getType().isMoveOnlyWrapped()) {
+            // We are assuming we always get a guaranteed value here.
+            assert(projection.getValue()->getOwnershipKind() ==
+                   OwnershipKind::Guaranteed);
+            // We use SILValues here to ensure we get a tight scope around our
+            // copy.
+            projection = B.createGuaranteedMoveOnlyWrapperToCopyableValue(
+                loc, projection);
+          }
 
-        // Before we copy, if we have a move only wrapped value, unwrap the
-        // value using a guaranteed moveonlywrapper_to_copyable.
-        if (projection.getType().isMoveOnlyWrapped()) {
-          // We are assuming we always get a guaranteed value here.
-          assert(projection.getValue()->getOwnershipKind() ==
-                 OwnershipKind::Guaranteed);
-          // We use SILValues here to ensure we get a tight scope around our
-          // copy.
-          projection =
-              B.createGuaranteedMoveOnlyWrapperToCopyableValue(loc, projection);
+          projection = projection.copy(*this, loc);
         }
-
-        projection = projection.copy(*this, loc);
       }
 
       result = RValue(*this, loc, substFormalType, projection);
     } else {
       // If the last component is logical, emit a get.
       result = std::move(component.asLogical()).get(*this, loc, addr, C);
+    }
+
+    // Check if we have an ignored read. If we do, insert the relevant uses to
+    // end the lifetime (if noncopyable) and or ignored_use to provide a use for
+    // diagnostic passes and set result to be an empty RValue. We do not want to
+    // allow for our caller to use the RValue since the RValue could contain
+    // things whose lifetimes are scoped to within the formal evaluation scope.
+    if (src.getAccessKind() == SGFAccessKind::IgnoredRead && !result.isNull()) {
+      SmallVector<ManagedValue, 16> values;
+      std::move(result).getAll(values);
+
+      for (auto mv : values) {
+        // If we have a move only type, we need to perform a move on each
+        // element to ensure we consume our arguments as part of the
+        // assignment.
+        if (mv.getType().isMoveOnly()) {
+          mv = mv.ensurePlusOne(*this, loc);
+          // If we have an address, then ensure plus one will create a temporary
+          // copy which will act as a consume of the address value. If we have
+          // an object, we need to insert our own move though.
+          if (mv.getType().isObject())
+            mv = B.createMoveValue(loc, mv);
+        }
+
+        // Then regardless if we are noncopyable or copyable, then we insert
+        // an ignored_use for diagnostics.
+        B.createIgnoredUse(loc, mv.getValue());
+      }
+
+      // Then set result to be an empty RValue so that our caller cannot use the
+      // RValue.
+      result = RValue();
     }
   } // End the evaluation scope before any hop back to the current executor.
 
@@ -5447,7 +5985,8 @@ RValue SILGenFunction::emitRValueForStorageLoad(
     bool isBaseGuaranteed) {
   AccessStrategy strategy = storage->getAccessStrategy(
       semantics, AccessKind::Read, SGM.M.getSwiftModule(),
-      F.getResilienceExpansion(), std::nullopt, /*useOldABI=*/false);
+      F.getResilienceExpansion(),
+      std::make_pair(loc.getSourceRange(), FunctionDC), /*useOldABI=*/false);
 
   // If we should call an accessor of some kind, do so.
   if (strategy.getKind() != AccessStrategy::Storage) {
@@ -5483,7 +6022,7 @@ RValue SILGenFunction::emitRValueForStorageLoad(
   if (field->isStatic()) {
     auto baseMeta = base.getType().castTo<MetatypeType>().getInstanceType();
     (void)baseMeta;
-    assert(!baseMeta->is<BoundGenericType>() &&
+    assert(!baseMeta->hasArchetype() &&
            "generic static stored properties not implemented");
     if (field->getDeclContext()->getSelfClassDecl() &&
         field->hasStorage())
@@ -5563,8 +6102,19 @@ RValue SILGenFunction::emitRValueForStorageLoad(
     // rvalue.
     SILValue ElementPtr = B.createStructElementAddr(loc, accessAddress, field);
 
-    result = emitLoad(loc, ElementPtr, abstractedTL,
-                      hasAbstractionChange ? SGFContext() : C, IsNotTake);
+    // Read __ptrauth fields through a signed access.
+    if (getOptions().EnableImportPtrauthFieldFunctionPointers &&
+        field->getPointerAuthQualifier().isPresent()) {
+      auto *signedAccess = B.createBeginAccess(
+          loc, ElementPtr, SILAccessKind::Read, SILAccessEnforcement::Signed,
+          /*noNestedConflict*/ false, /*fromBuiltin*/ false);
+      result = emitLoad(loc, signedAccess, abstractedTL, SGFContext(),
+                        IsNotTake);
+      B.createEndAccess(loc, signedAccess, /*aborted*/ false);
+    } else {
+      result = emitLoad(loc, ElementPtr, abstractedTL,
+                        hasAbstractionChange ? SGFContext() : C, IsNotTake);
+    }
     access.endAccess(*this);
   }
 
@@ -5585,11 +6135,8 @@ ManagedValue SILGenFunction::emitAddressOfLValue(SILLocation loc,
          src.getAccessKind() == SGFAccessKind::OwnedAddressConsume ||
          src.getAccessKind() == SGFAccessKind::ReadWrite);
 
-  ManagedValue addr;
-  PathComponent &&component =
-    drillToLastComponent(loc, std::move(src), addr, tsanKind);
+  ManagedValue addr = emitRawProjectedLValue(loc, std::move(src), tsanKind);
 
-  addr = drillIntoComponent(*this, loc, std::move(component), addr, tsanKind);
   assert(addr.getType().isAddress() &&
          "resolving lvalue did not give an address");
   return ManagedValue::forLValue(addr.getValue());
@@ -5603,12 +6150,7 @@ ManagedValue SILGenFunction::emitBorrowedLValue(SILLocation loc,
          src.getAccessKind() == SGFAccessKind::BorrowedObjectRead);
   bool isIgnored = src.getAccessKind() == SGFAccessKind::IgnoredRead;
 
-  ManagedValue base;
-  PathComponent &&component =
-    drillToLastComponent(loc, std::move(src), base, tsanKind);
-
-  auto value =
-    drillIntoComponent(*this, loc, std::move(component), base, tsanKind);
+  auto value = emitRawProjectedLValue(loc, std::move(src), tsanKind);
 
   // If project() returned an owned value, and the caller cares, borrow it.
   if (value.hasCleanup() && !isIgnored)
@@ -5616,9 +6158,29 @@ ManagedValue SILGenFunction::emitBorrowedLValue(SILLocation loc,
   return value;
 }
 
-ManagedValue SILGenFunction::emitConsumedLValue(SILLocation loc, LValue &&src,
-                                                TSanKind tsanKind) {
-  assert(isConsumeAccess(src.getAccessKind()));
+static bool isLetRefElementComponent(PathComponent *component) {
+  if (component->getKind() != PathComponent::RefElementKind)
+    return false;
+
+  return static_cast<RefElementComponent *>(component)->getField()->isLet();
+}
+
+std::optional<ManagedValue>
+SILGenFunction::tryEmitProjectedLValue(SILLocation loc, LValue &&src,
+                                       TSanKind tsanKind) {
+  assert(src.getAccessKind() == SGFAccessKind::BorrowedAddressRead ||
+         src.getAccessKind() == SGFAccessKind::BorrowedObjectRead ||
+         src.getAccessKind() == SGFAccessKind::Write);
+
+  for (auto component = src.begin(); component != src.end(); component++) {
+    if (component->get()->getKind() != PathComponent::BorrowMutateKind &&
+        component->get()->getKind() != PathComponent::StructElementKind &&
+        !isLetRefElementComponent(component->get()) &&
+        component->get()->getKind() != PathComponent::TupleElementKind &&
+        component->get()->getKind() != PathComponent::ValueKind) {
+      return std::nullopt;
+    }
+  }
 
   ManagedValue base;
   PathComponent &&component =
@@ -5626,8 +6188,27 @@ ManagedValue SILGenFunction::emitConsumedLValue(SILLocation loc, LValue &&src,
 
   auto value =
       drillIntoComponent(*this, loc, std::move(component), base, tsanKind);
-
+  ASSERT(!value.hasCleanup());
   return value;
+}
+
+ManagedValue SILGenFunction::emitConsumedLValue(SILLocation loc, LValue &&src,
+                                                TSanKind tsanKind) {
+  assert(isConsumeAccess(src.getAccessKind()));
+  return emitRawProjectedLValue(loc, std::move(src), tsanKind);
+}
+
+ManagedValue SILGenFunction::emitRawProjectedLValue(SILLocation loc,
+                                                LValue &&src,
+                                                TSanKind tsanKind) {
+  ManagedValue base;
+  PathComponent &&component =
+    drillToLastComponent(loc, std::move(src), base, tsanKind);
+
+  ManagedValue result =
+    drillIntoComponent(*this, loc, std::move(component), base, tsanKind);
+
+  return result;
 }
 
 LValue
@@ -5646,9 +6227,10 @@ SILGenFunction::emitOpenExistentialLValue(SILLocation loc,
   auto rep = lv.getTypeOfRValue()
     .getPreferredExistentialRepresentation();
   switch (rep) {
+  case ExistentialRepresentation::COM:
   case ExistentialRepresentation::Opaque:
   case ExistentialRepresentation::Boxed: {
-    lv.add<OpenOpaqueExistentialComponent>(openedArchetype, typeData);
+    lv.add<OpenAddressExistentialComponent>(openedArchetype, typeData);
     break;
   }
   case ExistentialRepresentation::Metatype:
@@ -5697,10 +6279,6 @@ void SILGenFunction::emitAssignToLValue(SILLocation loc, RValue &&src,
                                         LValue &&dest) {
   emitAssignToLValue(loc, ArgumentSource(loc, std::move(src)), std::move(dest));
 }
-
-namespace {
-
-} // end anonymous namespace
 
 /// Checks if the last component of the LValue refers to the given var decl.
 static bool referencesVar(PathComponent const& comp, VarDecl *var) {

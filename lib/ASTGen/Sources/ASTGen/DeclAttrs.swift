@@ -21,17 +21,17 @@ extension ASTGenVisitor {
   struct DeclAttributesResult {
     var attributes: BridgedDeclAttributes
     var staticSpelling: BridgedStaticSpelling
-    var staticLoc: BridgedSourceLoc
+    var staticLoc: SourceLoc
   }
 
   func generateDeclAttributes(_ node: some WithAttributesSyntax & WithModifiersSyntax, allowStatic: Bool) -> DeclAttributesResult {
     var attrs = BridgedDeclAttributes()
     var staticSpelling: BridgedStaticSpelling = .none
-    var staticLoc: BridgedSourceLoc = nil
+    var staticLoc: SourceLoc = nil
 
     // Comments.
     COMMENT: if
-      self.ctx.langOptsAttachCommentsToDecls,
+      self.ctx.langOpts.attachCommentsToDecls,
       let firstTok = node.firstToken(viewMode: .sourceAccurate)
     {
       var pos = firstTok.position
@@ -118,7 +118,7 @@ extension ASTGenVisitor {
       let attrKind: swift.DeclAttrKind?
       do {
         let bridgedOptional = BridgedOptionalDeclAttrKind(from: attrName.bridged)
-        attrKind = if bridgedOptional.hasValue {
+        attrKind = if identTy.moduleSelector == nil && bridgedOptional.hasValue {
           bridgedOptional.value
         } else {
           nil
@@ -138,6 +138,10 @@ extension ASTGenVisitor {
         return self.generateBackDeployedAttr(attribute: node).forEach { handle($0.asDeclAttribute) }
       case .CDecl:
         return handle(self.generateCDeclAttr(attribute: node)?.asDeclAttribute)
+      case .COM:
+        return handle(self.generateCOMAttr(attribute: node)?.asDeclAttribute)
+      case .CxxDecl:
+        return handle(self.generateCxxDeclAttr(attribute: node)?.asDeclAttribute)
       case .Derivative:
         return handle(self.generateDerivativeAttr(attribute: node)?.asDeclAttribute)
       case .Differentiable:
@@ -150,6 +154,8 @@ extension ASTGenVisitor {
         return handle(self.generateEffectsAttr(attribute: node)?.asDeclAttribute)
       case .Exclusivity:
         return handle(self.generateExclusivityAttr(attribute: node)?.asDeclAttribute)
+      case .Export:
+        return handle(self.generateExportAttr(attribute: node)?.asDeclAttribute)
       case .Expose:
         return handle(self.generateExposeAttr(attribute: node)?.asDeclAttribute)
       case .Extern:
@@ -174,6 +180,8 @@ extension ASTGenVisitor {
         return handle(self.generateOptimizeAttr(attribute: node)?.asDeclAttribute)
       case .OriginallyDefinedIn:
         return self.generateOriginallyDefinedInAttr(attribute: node).forEach { handle($0.asDeclAttribute) }
+      case .PreInverseGenerics:
+        return handle(self.generatePreInverseGenericsAttr(attribute: node)?.asDeclAttribute)
       case .PrivateImport:
         return handle(self.generatePrivateImportAttr(attribute: node)?.asDeclAttribute)
       case .ProjectedValueProperty:
@@ -196,18 +204,34 @@ extension ASTGenVisitor {
         return handle(self.generateStorageRestrictionAttr(attribute: node)?.asDeclAttribute)
       case .SwiftNativeObjCRuntimeBase:
         return handle(self.generateSwiftNativeObjCRuntimeBaseAttr(attribute: node)?.asDeclAttribute)
+      case .Diagnose:
+        return handle(self.generateDiagnoseAttr(attribute: node)?.asDeclAttribute)
+      case .TailAllocated:
+        return handle(self.generateTailAllocatedAttr(attribute: node)?.asDeclAttribute)
+      case .Target:
+        return handle(self.generateTargetAttr(attribute: node)?.asDeclAttribute)
       case .Transpose:
         return handle(self.generateTransposeAttr(attribute: node)?.asDeclAttribute)
       case .TypeEraser:
         return handle(self.generateTypeEraserAttr(attribute: node)?.asDeclAttribute)
       case .UnavailableFromAsync:
         return handle(self.generateUnavailableFromAsyncAttr(attribute: node)?.asDeclAttribute)
+      case .Unsafe:
+        return handle(self.generateUnsafeAttr(attribute: node)?.asDeclAttribute)
       case .Reasync:
         return handle(self.generateSimpleDeclAttr(attribute: node, kind: .AtReasync))
       case .Rethrows:
         return handle(self.generateSimpleDeclAttr(attribute: node, kind: .AtRethrows))
       case .Concurrent:
         return handle(self.generateSimpleDeclAttr(attribute: node, kind: .Concurrent))
+      case .Once:
+        return handle(self.generateSimpleDeclAttr(attribute: node, kind: .Once))
+      case .Callable:
+        return handle(self.generateCallableAttr(attribute: node)?.asDeclAttribute)
+      case .ScopeParams:
+        return handle(self.generateScopeParamsAttr(attribute: node)?.asDeclAttribute)
+      case .Coroutine:
+        return handle(self.generateSimpleDeclAttr(attribute: node, kind: .Coroutine))
       case nil where attrName == "_unavailableInEmbedded":
         return handle(self.generateUnavailableInEmbeddedAttr(attribute: node)?.asDeclAttribute)
 
@@ -224,6 +248,9 @@ extension ASTGenVisitor {
       case nil where attrName == "_versioned":
         // TODO: Diagnose.
         return handle(self.generateSimpleDeclAttr(attribute: node, kind: .UsableFromInline))
+      case nil where attrName == "warn":
+        // TODO: Diagnose. 'warn' is renamed to 'diagnose'
+        return handle(self.generateDiagnoseAttr(attribute: node)?.asDeclAttribute)
 
       // Simple attributes.
       case .AddressableSelf,
@@ -239,8 +266,7 @@ extension ASTGenVisitor {
         .DynamicCallable,
         .EagerMove,
         .Exported,
-        .Extensible,
-        .PreEnumExtensibility,
+        .Nonexhaustive,
         .DiscardableResult,
         .DisfavoredOverload,
         .DynamicMemberLookup,
@@ -268,6 +294,7 @@ extension ASTGenVisitor {
         .MainType,
         .Marker,
         .MoveOnly,
+        .NeverEmitIntoClient,
         .NoAllocation,
         .NoDerivative,
         .NoEagerMove,
@@ -275,6 +302,7 @@ extension ASTGenVisitor {
         .NoRuntime,
         .NoImplicitCopy,
         .NoLocks,
+        .NoManualOwnership,
         .NoMetadata,
         .NoObjCBridging,
         .NonEphemeral,
@@ -286,9 +314,10 @@ extension ASTGenVisitor {
         .NSManaged,
         .ObjCMembers,
         .ObjCNonLazyRealization,
+        .Owned,
         .Preconcurrency,
-        .PreInverseGenerics,
         .PropertyWrapper,
+        .Reparentable,
         .RequiresStoredPropertyInits,
         .ResultBuilder,
         .Safe,
@@ -301,14 +330,15 @@ extension ASTGenVisitor {
         .Testable,
         .Transparent,
         .UIApplicationMain,
-        .Unsafe,
         .UnsafeInheritExecutor,
         .UnsafeNoObjCTaggedPointer,
         .UnsafeNonEscapableResult,
         .UsableFromInline,
         .Used,
+        .CArrayProjection,
         .WarnUnqualifiedAccess,
-        .WeakLinked:
+        .WeakLinked,
+        .UnsafeSelfDependentResult:
 
         return handle(self.generateSimpleDeclAttr(attribute: node, kind: attrKind!))
 
@@ -365,12 +395,44 @@ extension ASTGenVisitor {
         break
 
       case .none:
+        // '@_accessorBlock' is a parser only disambiguation marker, ignore.
+        if attrName == "_accessorBlock" {
+          return
+        }
+
         // Fall back to CustomAttr.
         break
       }
     }
 
     return handle(self.generateCustomAttr(attribute: node)?.asDeclAttribute)
+  }
+
+  /// Diagnose an attribute that requires an argument clause but has none at
+  /// all, i.e. `node.arguments == nil`.
+  ///
+  /// By default this points at the attribute name rather than at the `@`, as
+  /// most of the C++ parser does; pass `loc` for the attributes where it
+  /// points elsewhere.
+  func diagnoseExpectedAttributeLParen(_ node: AttributeSyntax, at loc: SourceLoc? = nil) {
+    self.diagnose(
+      .attrExpectedLparen(node.attributeName.trimmedDescription, /*isModifier=*/false),
+      at: loc ?? self.generateSourceLoc(node.attributeName)
+    )
+  }
+
+  /// Diagnose an attribute whose arguments are missing or unusable.
+  ///
+  /// A missing argument clause gets the C++ parser's `attr_expected_lparen`.
+  /// An argument clause that is present but unusable gets a generic
+  /// diagnostic, because what the C++ parser emits for it depends on the
+  /// attribute.
+  func diagnoseExpectedAttributeArguments(_ node: AttributeSyntax) {
+    if node.arguments == nil {
+      self.diagnoseExpectedAttributeLParen(node)
+    } else {
+      self.diagnose(.expectedArgumentsInAttribute(node))
+    }
   }
 
   /// E.g.:
@@ -402,7 +464,7 @@ extension ASTGenVisitor {
     case .typeAlias(let typealiasDecl):
       abiDecl = self.generate(typeAliasDecl: typealiasDecl)?.asDecl
     case .variable(let varDecl):
-      abiDecl = self.generate(variableDecl: varDecl)
+      abiDecl = self.generate(variableDecl: varDecl, isABIOnly: true)
     case .missing(_):
       // This error condition will have been diagnosed in SwiftSyntax.
       abiDecl = nil
@@ -466,10 +528,11 @@ extension ASTGenVisitor {
       return nil
     }
 
-    let features = args.compactMap(in: self) { arg -> BridgedIdentifier? in
+    let features = args.compactMap(in: self) { arg -> Identifier? in
       guard arg.label == nil,
             let declNameExpr = arg.expression.as(DeclReferenceExprSyntax.self),
-            declNameExpr.argumentNames == nil
+            declNameExpr.argumentNames == nil,
+            declNameExpr.moduleSelector == nil
       else {
         // TODO: Diagnose.
         return nil
@@ -493,7 +556,7 @@ extension ASTGenVisitor {
   ///   ```
   func generateAvailableAttr(attribute node: AttributeSyntax, attrName: SyntaxText) -> [BridgedAvailableAttr] {
     guard let args = node.arguments else {
-      self.diagnose(.expectedArgumentsInAttribute(node))
+      self.diagnoseExpectedAttributeLParen(node)
       return []
     }
     guard let args = args.as(AvailabilityArgumentListSyntax.self) else {
@@ -515,7 +578,7 @@ extension ASTGenVisitor {
   ///   ```
   func generateBackDeployedAttr(attribute node: AttributeSyntax) -> [BridgedBackDeployedAttr] {
     guard let args = node.arguments else {
-      self.diagnose(.expectedArgumentsInAttribute(node))
+      self.diagnoseExpectedAttributeLParen(node)
       return []
     }
     guard let args = args.as(BackDeployedAttributeArgumentsSyntax.self) else {
@@ -574,6 +637,33 @@ extension ASTGenVisitor {
       range: self.generateAttrSourceRange(node),
       name: name ?? "",
       underscored: underscored
+    )
+  }
+
+  func generateCxxDeclAttr(attribute node: AttributeSyntax) -> BridgedCxxDeclAttr? {
+    // The optional identifier argument is the C++ function name the importer
+    // matches against.
+    var name: BridgedStringRef = ""
+    if node.arguments != nil {
+      guard let parsed = self.generateWithLabeledExprListArguments(attribute: node, { args in
+        self.generateConsumingPlainIdentifierAttrOption(args: &args) { (token) -> BridgedStringRef? in
+          var text = token.rawText
+          if text.count > 2 && text.hasPrefix("`") && text.hasSuffix("`") {
+            text = .init(rebasing: text.dropFirst().dropLast())
+          }
+          return text.bridged
+        }
+      }) else {
+        return nil
+      }
+      name = parsed
+    }
+
+    return .createParsed(
+      self.ctx,
+      atLoc: self.generateSourceLoc(node.atSign),
+      range: self.generateAttrSourceRange(node),
+      name: name
     )
   }
 
@@ -657,6 +747,85 @@ extension ASTGenVisitor {
     }
   }
 
+  /// E.g.:
+  ///   ```
+  ///   @com
+  ///   @com(interface: "...")
+  ///   @com(implementation: "...")
+  ///   @com(implementation: "...", threading: "...")
+  ///   ```
+  func generateCOMAttr(attribute node: AttributeSyntax) -> BridgedCOMAttr? {
+    let location = generateSourceLoc(node.atSign)
+    let range = generateAttrSourceRange(node)
+
+    if node.arguments == nil {
+      return .createParsed(ctx, atLoc: location, range: range, interface: "",
+                           implementation: BridgedStringRef(), threading:
+                           .apartment)
+    }
+
+    typealias Result =
+        (interface: BridgedStringRef,
+         implementation: BridgedStringRef,
+         threading: BridgedCOMThreadingModel)
+
+    guard let parsed =
+        generateWithLabeledExprListArguments(attribute: node, { arguments -> Result? in
+          var interface: BridgedStringRef = ""
+          var implementation: BridgedStringRef = BridgedStringRef()
+          var threading: BridgedCOMThreadingModel? = .apartment
+
+          for argument in arguments {
+            switch argument.label?.rawText {
+            case let label where label == "interface":
+              guard let value =
+                  generateConsumingSimpleStringLiteralAttrOption(args: &arguments,
+                                                                 label: label) else {
+                    // TODO: diagnose
+                    return nil
+                  }
+              interface = value
+            case let label where label == "implementation":
+              guard let value =
+                  generateConsumingSimpleStringLiteralAttrOption(args: &arguments,
+                                                                 label: label) else {
+                    // TODO: diagnose
+                    return nil
+                  }
+              implementation = value
+            case "threading":
+              // Consume the labelled argument manually.
+              arguments.removeFirst()
+              threading =
+                  switch argument.expression.as(MemberAccessExprSyntax.self)?
+                            .declName.baseName.rawText {
+                  case "single"?: .single
+                  case "apartment"?, "sta"?: .apartment
+                  case "free"?, "mta"?: .free
+                  case "both"?: .both
+                  case "neutral"?: .neutral
+                  default: nil
+                  }
+            default:
+              // TODO: diagnose
+              return nil
+            }
+          }
+
+          // TODO: diagnose
+          guard let threading else { return nil }
+          return Result(interface: interface, implementation: implementation,
+                        threading: threading)
+        }) else {
+      return nil
+    }
+
+    return .createParsed(ctx, atLoc: location, range: range,
+                         interface: parsed.interface,
+                         implementation: parsed.implementation,
+                         threading: parsed.threading)
+  }
+
   /// E.g.
   ///   ```
   ///   @derivative(of: foo(arg:), wrt: self)
@@ -671,7 +840,10 @@ extension ASTGenVisitor {
 
     let accessorKind: swift.AccessorKind?
     if let accessorToken = args.accessorSpecifier {
-      accessorKind = self.generate(accessorSpecifier: accessorToken)
+      accessorKind = self.generate(
+        accessorSpecifier: accessorToken,
+        modifiers: []
+      )
     } else {
       accessorKind = nil
     }
@@ -768,6 +940,7 @@ extension ASTGenVisitor {
       attrNameLoc: self.generateSourceLoc(node.attributeName),
       lParenLoc: self.generateSourceLoc(node.leftParen),
       replacedFunction: replacedFunction.name,
+      replacedFunctionLoc: replacedFunction.loc,
       rParenLoc: self.generateSourceLoc(node.rightParen)
     )
   }
@@ -1015,21 +1188,36 @@ extension ASTGenVisitor {
 
   /// E.g.
   ///   ```
-  ///   @_section("__TEXT,__mysection")
+  ///   @section("__TEXT,__mysection")
+  ///   @section(default)
   ///   ```
   func generateSectionAttr(attribute node: AttributeSyntax) -> BridgedSectionAttr? {
-    return self.generateWithLabeledExprListArguments(attribute: node) { args in
-      guard let name = self.generateConsumingSimpleStringLiteralAttrOption(args: &args) else {
+    guard let arg = node.arguments?.as(SectionAttributeArgumentSyntax.self) else {
+      self.diagnoseExpectedAttributeArguments(node)
+      return nil
+    }
+
+    let isDefault: Bool
+    let name: BridgedStringRef
+    switch arg.section {
+    case .defaultKeyword:
+      isDefault = true
+      name = ""
+    case .expression(let expr):
+      guard let sectionName = self.generateStringLiteralTextIfNotInterpolated(expr: expr) else {
         return nil
       }
-
-      return .createParsed(
-        self.ctx,
-        atLoc: self.generateSourceLoc(node.atSign),
-        range: self.generateAttrSourceRange(node),
-        name: name
-      )
+      isDefault = false
+      name = sectionName
     }
+
+    return .createParsed(
+      self.ctx,
+      atLoc: self.generateSourceLoc(node.atSign),
+      range: self.generateAttrSourceRange(node),
+      isDefault: isDefault,
+      name: name
+    )
   }
 
   /// E.g.:
@@ -1043,6 +1231,10 @@ extension ASTGenVisitor {
     else {
       // TODO: Diagnose
       return nil
+    }
+
+    if arg.declName.moduleSelector != nil {
+      // TODO: Diagnose; module selector is meaningless at this position.
     }
 
     let type = self.generate(type: arg.type)
@@ -1060,8 +1252,36 @@ extension ASTGenVisitor {
 
   /// E.g.:
   ///   ```
+  ///   @export(interface)
+  ///   @export(implementation)
+  ///   ```
+  func generateExportAttr(attribute node: AttributeSyntax) -> BridgedExportAttr? {
+    let kind: swift.ExportKind? = self.generateSingleAttrOption(
+      attribute: node,
+      {
+        switch $0.rawText {
+        case "interface": return .interface
+        case "implementation": return .implementation
+        default: return nil
+        }
+      }
+    )
+    guard let kind else {
+      return nil
+    }
+    return .createParsed(
+      self.ctx,
+      atLoc: self.generateSourceLoc(node.atSign),
+      range: self.generateAttrSourceRange(node),
+      kind: kind
+    )
+  }
+
+  /// E.g.:
+  ///   ```
   ///   @inline(never)
   ///   @inline(__always)
+  ///   @inline(always)
   ///   ```
   func generateInlineAttr(attribute node: AttributeSyntax) -> BridgedInlineAttr? {
     let kind: swift.InlineKind? = self.generateSingleAttrOption(
@@ -1069,7 +1289,8 @@ extension ASTGenVisitor {
       {
         switch $0.rawText {
         case "never": return .never
-        case "__always": return .always
+        case "__always": return .alwaysUnderscored
+        case "always": return .always
         default: return nil
         }
       }
@@ -1122,7 +1343,8 @@ extension ASTGenVisitor {
     let loc = self.generateSourceLoc(descriptorExpr)
     if
       let declRefExpr = descriptorExpr.as(DeclReferenceExprSyntax.self),
-      declRefExpr.argumentNames == nil
+      declRefExpr.argumentNames == nil,
+      declRefExpr.moduleSelector == nil
     {
       return generateLifetimeDescriptor(
         nameToken: declRefExpr.baseName,
@@ -1139,14 +1361,14 @@ extension ASTGenVisitor {
     }
 
     // TODO: Diangose
-    fatalError("expected identifier, 'self', or integer in @lifetime")
+    fatalError("expected identifier, 'self', or integer in @_lifetime")
   }
 
   func generateLifetimeEntry(attribute node: AttributeSyntax) -> BridgedLifetimeEntry? {
     self.generateWithLabeledExprListArguments(attribute: node) { args in
       guard !args.isEmpty else {
         // TODO: Diagnose
-        fatalError("expected arguments in @lifetime attribute")
+        fatalError("expected arguments in @_lifetime attribute")
       }
 
       var target: BridgedLifetimeDescriptor? = nil
@@ -1161,7 +1383,7 @@ extension ASTGenVisitor {
         } else {
           if arg.label != nil {
             // TODO: Diagnose.
-            fatalError("invalid argument label in @lifetime attribute")
+            fatalError("invalid argument label in @_lifetime attribute")
           }
         }
 
@@ -1189,10 +1411,10 @@ extension ASTGenVisitor {
 
   /// E.g.
   ///   ```
-  ///   @lifetime(src1, src2)
-  ///   @lifetime(target: borrow src1, copy src2)
-  ///   @lifetime(2)
-  ///   @lifetime(self)
+  ///   @_lifetime(src1, src2)
+  ///   @_lifetime(target: borrow src1, copy src2)
+  ///   @_lifetime(2)
+  ///   @_lifetime(self)
   ///   ```
   func generateLifetimeAttr(attribute node: AttributeSyntax) -> BridgedLifetimeAttr? {
     guard let entry = self.generateLifetimeEntry(attribute: node) else {
@@ -1213,7 +1435,10 @@ extension ASTGenVisitor {
     if node.argumentNames != nil {
       // TODO: Diagnose
     }
-    guard node.argumentNames == nil else {
+    if node.moduleSelector != nil {
+      // TODO: Diagnose
+    }
+    guard node.argumentNames == nil && node.moduleSelector == nil else {
       return nil
     }
     switch node.baseName.rawText {
@@ -1273,7 +1498,11 @@ extension ASTGenVisitor {
       if let arg = arg.as(DeclReferenceExprSyntax.self) {
         name = self.generateDeclNameRef(declReferenceExpr: arg).name
       } else if arg.is(DiscardAssignmentExprSyntax.self) {
-        name = BridgedDeclNameRef.createParsed(.createIdentifier(self.ctx.getIdentifier("_")))
+        name = BridgedDeclNameRef.createParsed(
+          self.ctx,
+          moduleSelector: nil,
+          baseName: .init(self.ctx.getIdentifier("_"))
+        )
       } else {
         // TODO: Diagnose
         fatalError("expected name")
@@ -1524,10 +1753,10 @@ extension ASTGenVisitor {
   ///   @_objcImplementation(CategoryName)
   ///   ```
   func generateObjCImplementationAttr(attribute node: AttributeSyntax) -> BridgedObjCImplementationAttr? {
-    let name: BridgedIdentifier? = self.generateSingleAttrOption(
+    let name: Identifier? = self.generateSingleAttrOption(
       attribute: node,
       self.generateIdentifier,
-      valueIfOmitted: BridgedIdentifier()
+      valueIfOmitted: Identifier()
     )
     guard let name else {
       // Should be diagnosed by `generateSingleAttrOption`.
@@ -1551,7 +1780,7 @@ extension ASTGenVisitor {
   ///   @_objcRuntimeName(RenamedClass)
   ///   ```
   func generateObjCRuntimeNameAttr(attribute node: AttributeSyntax) -> BridgedObjCRuntimeNameAttr? {
-    let name: BridgedIdentifier? = self.generateSingleAttrOption(attribute: node) {
+    let name: Identifier? = self.generateSingleAttrOption(attribute: node) {
       self.generateIdentifier($0)
     }
     guard let name else {
@@ -1656,7 +1885,7 @@ extension ASTGenVisitor {
   ///   ```
   func generateProjectedValuePropertyAttr(attribute node: AttributeSyntax) -> BridgedProjectedValuePropertyAttr? {
     // `@_dynamicReplacement` has special argument list syntax
-    let name = self.generateSingleAttrOption(attribute: node, { self.generateIdentifier($0) }, valueIfOmitted: BridgedIdentifier())
+    let name = self.generateSingleAttrOption(attribute: node, { self.generateIdentifier($0) }, valueIfOmitted: Identifier())
     guard let name else {
       // TODO: Diagnose.
       return nil
@@ -1670,30 +1899,21 @@ extension ASTGenVisitor {
     )
   }
 
-  func generateValueOrType(expr node: ExprSyntax) -> BridgedTypeRepr? {
-    var node = node
-
-    // Try value first.
-    let minusLoc: BridgedSourceLoc
-    if let prefixExpr = node.as(PrefixOperatorExprSyntax.self),
-      prefixExpr.operator.rawText == "-",
-      prefixExpr.expression.is(IntegerLiteralExprSyntax.self) {
-      minusLoc = self.generateSourceLoc(prefixExpr.operator)
-      node = prefixExpr.expression
-    } else {
-      minusLoc = nil
+  func generatePreInverseGenericsAttr(attribute node: AttributeSyntax) -> BridgedPreInverseGenericsAttr? {
+    self.generateWithLabeledExprListArguments(attribute: node) { args in
+      switch args.first?.label?.rawText {
+        case "except":
+          fatalError("ASTGen does not yet support the except: argument")
+        default:
+          // TODO: Diagnose.
+          fatalError("invalid argument for @_preInverseGenerics attribute")
+      }
+      return .createParsed(
+          self.ctx,
+          atLoc: self.generateSourceLoc(node.atSign),
+          range: self.generateAttrSourceRange(node)
+      )
     }
-    if let integerExpr = node.as(IntegerLiteralExprSyntax.self) {
-      let value = self.copyAndStripUnderscores(text: integerExpr.literal.rawText)
-      return BridgedIntegerTypeRepr.createParsed(
-        self.ctx,
-        string: value,
-        loc: self.generateSourceLoc(node), minusLoc: minusLoc
-      ).asTypeRepr
-    }
-
-    assert(!minusLoc.isValid)
-    return self.generateTypeRepr(expr: node)
   }
 
   func generateRawLayoutAttr(attribute node: AttributeSyntax) -> BridgedRawLayoutAttr? {
@@ -1759,7 +1979,7 @@ extension ASTGenVisitor {
 
         // 'count:' can be integer literal or a generic parameter.
         let count = self.generateConsumingAttrOption(args: &args, label: "count") {
-          self.generateValueOrType(expr: $0)
+          self.generateValueOrType(expr: $0).asTypeRepr
         }
         guard let count else {
           return nil
@@ -1858,6 +2078,61 @@ extension ASTGenVisitor {
 
   /// E.g.:
   ///   ```
+  ///   @_tailAllocated(counts: _tailCounts, types: _HashTable.Word, Key, Value)
+  ///   ```
+  func generateTailAllocatedAttr(attribute node: AttributeSyntax) -> BridgedTailAllocatedAttr? {
+    self.generateWithLabeledExprListArguments(attribute: node) { args in
+      guard let countsArg = args.popFirst(), countsArg.label?.rawText == "counts",
+        let declRef = countsArg.expression.as(DeclReferenceExprSyntax.self),
+        declRef.argumentNames == nil, declRef.moduleSelector == nil,
+        !args.isEmpty
+      else {
+        // TODO: Diagnose.
+        return nil
+      }
+      var types: [BridgedTypeRepr] = []
+      while let arg = args.popFirst() {
+        guard types.isEmpty ? arg.label?.rawText == "types" : arg.label == nil,
+          let type = self.generateTypeRepr(expr: arg.expression)
+        else {
+          // TODO: Diagnose.
+          return nil
+        }
+        types.append(type)
+      }
+      let (countsName, countsNameLoc) = self.generateIdentifierAndSourceLoc(declRef.baseName)
+      return .createParsed(
+        self.ctx,
+        atLoc: self.generateSourceLoc(node.atSign),
+        range: self.generateAttrSourceRange(node),
+        countsName: countsName,
+        countsNameLoc: countsNameLoc,
+        types: types.lazy.bridgedArray(in: self)
+      )
+    }
+  }
+
+  /// E.g.:
+  ///   ```
+  ///   @_target("avx2")
+  ///   ```
+  func generateTargetAttr(attribute node: AttributeSyntax) -> BridgedTargetAttr? {
+    self.generateWithLabeledExprListArguments(attribute: node) { args in
+      guard let value = self.generateConsumingSimpleStringLiteralAttrOption(args: &args) else {
+        return nil
+      }
+
+      return .createParsed(
+        self.ctx,
+        atLoc: self.generateSourceLoc(node.atSign),
+        range: self.generateAttrSourceRange(node),
+        value: value
+      )
+    }
+  }
+
+  /// E.g.:
+  ///   ```
   ///   @_silgen_name("external_func")
   ///   ```
   func generateSILGenNameAttr(attribute node: AttributeSyntax) -> BridgedSILGenNameAttr? {
@@ -1897,7 +2172,7 @@ extension ASTGenVisitor {
 
   /// E.g.:
   ///   ```
-  ///   @specialized(T == Int)
+  ///   @specialized(exported: true, where T == Int)
   ///   ```
   func generateSpecializedAttr(attribute node: AttributeSyntax, attrName: SyntaxText) -> BridgedSpecializedAttr? {
     guard
@@ -1906,11 +2181,19 @@ extension ASTGenVisitor {
       // TODO: Diagnose
       return nil
     }
-    let exported: Bool? = nil
+    let exported: Bool? = arg.exportedArgument.map {
+      // The argument reuses '@_specialize's labeled argument node, but the
+      // parser only builds it with the 'exported' label.
+      precondition(
+        $0.label.rawText == "exported",
+        "(compiler bug) '@specialized' argument should only be parsed with the 'exported' label"
+      )
+      return $0.value.rawText == "true"
+    }
     let kind: BridgedSpecializationKind? = nil
     var whereClause: BridgedTrailingWhereClause? = nil
-    let targetFunction: BridgedDeclNameRef? = nil
-    let spiGroups: [BridgedIdentifier] = []
+    let targetFunction: (name: BridgedDeclNameRef, loc: BridgedDeclNameLoc)? = nil
+    let spiGroups: [Identifier] = []
     let availableAttrs: [BridgedAvailableAttr] = []
 
     whereClause = self.generate(genericWhereClause: arg.genericWhereClause)
@@ -1922,7 +2205,8 @@ extension ASTGenVisitor {
       whereClause: whereClause.asNullable,
       exported: exported ?? false,
       kind: kind ?? .full,
-      taretFunction: targetFunction ?? BridgedDeclNameRef(),
+      targetFunction: targetFunction?.name ?? BridgedDeclNameRef(),
+      targetFunctionLoc: targetFunction?.loc ?? BridgedDeclNameLoc(),
       spiGroups: spiGroups.lazy.bridgedArray(in: self),
       availableAttrs: availableAttrs.lazy.bridgedArray(in: self)
     )
@@ -1942,8 +2226,8 @@ extension ASTGenVisitor {
     var exported: Bool?
     var kind: BridgedSpecializationKind? = nil
     var whereClause: BridgedTrailingWhereClause? = nil
-    var targetFunction: BridgedDeclNameRef? = nil
-    var spiGroups: [BridgedIdentifier] = []
+    var targetFunction: (name: BridgedDeclNameRef, loc: BridgedDeclNameLoc)?
+    var spiGroups: [Identifier] = []
     var availableAttrs: [BridgedAvailableAttr] = []
 
     while let arg = args.popFirst() {
@@ -1954,7 +2238,7 @@ extension ASTGenVisitor {
         if targetFunction != nil {
           // TODO: Diangose.
         }
-        targetFunction = self.generateDeclNameRef(declReferenceExpr: arg.declName).name
+        targetFunction = self.generateDeclNameRef(declReferenceExpr: arg.declName)
       case .specializeAvailabilityArgument(let arg):
         availableAttrs = self.generateAvailableAttr(
           atLoc: self.generateSourceLoc(arg.availabilityLabel),
@@ -2018,7 +2302,8 @@ extension ASTGenVisitor {
       whereClause: whereClause.asNullable,
       exported: exported ?? false,
       kind: kind ?? .full,
-      taretFunction: targetFunction ?? BridgedDeclNameRef(),
+      targetFunction: targetFunction?.name ?? BridgedDeclNameRef(),
+      targetFunctionLoc: targetFunction?.loc ?? BridgedDeclNameLoc(),
       spiGroups: spiGroups.lazy.bridgedArray(in: self),
       availableAttrs: availableAttrs.lazy.bridgedArray(in: self)
     )
@@ -2029,7 +2314,7 @@ extension ASTGenVisitor {
   ///   @_spi(GroupName)
   ///   ```
   func generateSPIAccessControlAttr(attribute node: AttributeSyntax) -> BridgedSPIAccessControlAttr? {
-    let spiName: BridgedIdentifier? = self.generateSingleAttrOption(attribute: node) {
+    let spiName: Identifier? = self.generateSingleAttrOption(attribute: node) {
       self.generateIdentifier($0)
     }
     guard let spiName else {
@@ -2063,8 +2348,8 @@ extension ASTGenVisitor {
         case invalid
       }
       var argState = AttrArgumentState<Argument, UInt8>(.invalid)
-      var initializesProperties: [BridgedIdentifier] = []
-      var accessesProperties: [BridgedIdentifier] = []
+      var initializesProperties: [Identifier] = []
+      var accessesProperties: [Identifier] = []
 
       while let arg = args.popFirst() {
         // Label.
@@ -2089,10 +2374,11 @@ extension ASTGenVisitor {
         }
 
         // Value.
-        func generatePropertyName(expr node: ExprSyntax) -> BridgedIdentifier? {
+        func generatePropertyName(expr node: ExprSyntax) -> Identifier? {
           guard
             let node = node.as(DeclReferenceExprSyntax.self),
-            node.argumentNames == nil
+            node.argumentNames == nil,
+            node.moduleSelector == nil
           else {
             // TODO: Diagnose.
             return nil
@@ -2130,7 +2416,7 @@ extension ASTGenVisitor {
   ///   @_swift_native_objc_runtime_base(FooBase)
   ///   ```
   func generateSwiftNativeObjCRuntimeBaseAttr(attribute node: AttributeSyntax) -> BridgedSwiftNativeObjCRuntimeBaseAttr? {
-    let name: BridgedIdentifier? = self.generateSingleAttrOption(attribute: node) {
+    let name: Identifier? = self.generateSingleAttrOption(attribute: node) {
       self.generateIdentifier($0)
     }
     guard let name else {
@@ -2142,6 +2428,59 @@ extension ASTGenVisitor {
       range: self.generateAttrSourceRange(node),
       name: name
     )
+  }
+  
+  /// E.g.:
+  ///   ```
+  ///   @diagnose(DiagGroupID, as: Behavior, reason: String?)
+  ///   ```
+  func generateDiagnoseAttr(attribute node: AttributeSyntax) -> BridgedDiagnoseAttr? {
+    return self.generateWithLabeledExprListArguments(attribute: node) { args in
+      guard let diagGroupIdentifier: swift.Identifier =
+          self.generateConsumingAttrOption(args: &args, label: nil, { expr in
+            guard let declRefExpr = expr.as(DeclReferenceExprSyntax.self) else {
+              return nil
+            }
+            return self.generateIdentifier(declRefExpr.baseName)
+          })
+      else {
+        return nil
+      }
+
+      guard let behavior: swift.WarningGroupBehavior =
+          self.generateConsumingAttrOption(args: &args, label: "as", { expr in
+            guard let declRefExpr = expr.as(DeclReferenceExprSyntax.self) else {
+              return nil
+            }
+            switch declRefExpr.baseName.text {
+            case "error": return swift.WarningGroupBehavior.error
+            case "warning": return swift.WarningGroupBehavior.warning
+            case "ignored": return swift.WarningGroupBehavior.ignored
+            default: return nil
+            }
+          })
+      else {
+        return nil
+      }
+
+      let reason: BridgedStringRef
+      if let userSpecifiedReason = self.generateConsumingSimpleStringLiteralAttrOption(
+        args: &args, label: "reason")
+      {
+        reason = userSpecifiedReason
+      } else {
+        reason = allocateBridgedString("")
+      }
+
+      return .createParsed(
+        self.ctx,
+        atLoc: self.generateSourceLoc(node.atSign),
+        range: self.generateAttrSourceRange(node),
+        diagGroupName: diagGroupIdentifier,
+        behavior: behavior,
+        reason: reason
+      )
+    }
   }
 
   /// E.g.:
@@ -2183,11 +2522,12 @@ extension ASTGenVisitor {
     // FIXME: Should be normal LabeledExprListSyntax arguments.
     // FIXME: Error handling
     let type: BridgedTypeRepr? = self.generateSingleAttrOption(attribute: node, { token in
-      let nameLoc = self.generateIdentifierAndSourceLoc(token)
+      // FIXME: Module selector?
+      let nameRef = self.generateDeclNameRef(moduleSelector: nil, baseName: token)
       return BridgedUnqualifiedIdentTypeRepr.createParsed(
         self.ctx,
-        loc: nameLoc.sourceLoc,
-        name: nameLoc.identifier
+        name: nameRef.name,
+        loc: nameRef.loc
       ).asTypeRepr
     })
     guard let type else {
@@ -2226,8 +2566,35 @@ extension ASTGenVisitor {
     )
   }
 
+  /// E.g.
+  ///   ```
+  ///   @unsafe
+  ///   @unsafe(always)
+  ///   ```
+  func generateUnsafeAttr(attribute node: AttributeSyntax) -> BridgedUnsafeAttr? {
+    let isAlways: Bool? = self.generateSingleAttrOption(
+      attribute: node,
+      {
+        switch $0.rawText {
+        case "always": return true
+        default: return nil
+        }
+      },
+      valueIfOmitted: false
+    )
+    guard let isAlways else {
+      return nil
+    }
+    return .createParsed(
+      self.ctx,
+      atLoc: self.generateSourceLoc(node.atSign),
+      range: self.generateAttrSourceRange(node),
+      isAlways: isAlways
+    )
+  }
+
   func generateUnavailableInEmbeddedAttr(attribute node: AttributeSyntax) -> BridgedAvailableAttr? {
-    if ctx.langOptsHasFeature(.Embedded) {
+    if ctx.langOpts.hasFeature(.Embedded) {
       return BridgedAvailableAttr.createUnavailableInEmbedded(
         self.ctx,
         atLoc: self.generateSourceLoc(node.atSign),
@@ -2281,17 +2648,17 @@ extension ASTGenVisitor {
     }
 
     return .createParsed(
-      self.ctx,
       atLoc: self.generateSourceLoc(node.atSign),
       type: type,
+      declContext: declContext,
       initContext: initContext.asNullable,
       argumentList: argList.asNullable
     )
   }
 
-  func generateAttrSourceRange(_ node: AttributeSyntax) -> BridgedSourceRange {
+  func generateAttrSourceRange(_ node: AttributeSyntax) -> SourceRange {
     guard let firstNameTok = node.attributeName.firstToken(viewMode: .sourceAccurate) else {
-      return BridgedSourceRange()
+      return .init()
     }
     return self.generateSourceRange(start: firstNameTok, end: node.lastToken(viewMode: .sourceAccurate)!)
   }
@@ -2299,14 +2666,15 @@ extension ASTGenVisitor {
   func generateStringLiteralTextIfNotInterpolated(expr node: some ExprSyntaxProtocol) -> BridgedStringRef? {
     if let segments = node.as(SimpleStringLiteralExprSyntax.self)?.segments {
       return extractRawText(segments).bridged
-    } else if let segments = node.as(StringLiteralExprSyntax.self)?.segments,
-      segments.allSatisfy({ $0.is(StringSegmentSyntax.self) })
-    {
+    } else if let segments = node.as(StringLiteralExprSyntax.self)?.segments {
+      guard segments.allSatisfy({ $0.is(StringSegmentSyntax.self) }) else {
+        self.diagnose(.forbiddenInterpolatedStringArgument(node))
+        return nil
+      }
       return extractRawText(segments).bridged
     }
-    // TODO: Diagnose.
-    fatalError("expected string literal without interpolation")
-    // return nil
+    self.diagnose(.expectedStringLiteralArgument(node))
+    return nil
   }
 
   /// Convenient method for processing an attribute with `LabeledExprListSyntax`.
@@ -2321,7 +2689,7 @@ extension ASTGenVisitor {
     _ generatorFunction: (inout Slice<LabeledExprListSyntax>) throws -> T?
   ) rethrows -> T? {
     guard var args = node.arguments?.as(LabeledExprListSyntax.self)?[...] else {
-      self.diagnose(.expectedArgumentsInAttribute(node))
+      self.diagnoseExpectedAttributeArguments(node)
       return nil
     }
     guard let result = try generatorFunction(&args) else {
@@ -2357,7 +2725,7 @@ extension ASTGenVisitor {
     _ valueGeneratorFunction: (TokenSyntax) -> R?
   ) -> R? {
     return generateConsumingAttrOption(args: &args, label: nil) {
-      if let declRefExpr = $0.as(DeclReferenceExprSyntax.self), declRefExpr.argumentNames == nil {
+      if let declRefExpr = $0.as(DeclReferenceExprSyntax.self), declRefExpr.argumentNames == nil, declRefExpr.moduleSelector == nil {
         return valueGeneratorFunction(declRefExpr.baseName)
       } else if let discardExpr = $0.as(DiscardAssignmentExprSyntax.self) {
         return valueGeneratorFunction(discardExpr.wildcard)
@@ -2392,7 +2760,7 @@ extension ASTGenVisitor {
       if let valueIfOmitted {
         return valueIfOmitted
       }
-      self.diagnose(.expectedArgumentsInAttribute(node))
+      self.diagnoseExpectedAttributeLParen(node)
       return nil
     }
 
@@ -2522,6 +2890,62 @@ extension ASTGenVisitor {
       kind: kind
     )
   }
+
+  /// E.g.:
+  ///   ```
+  ///   @_scopeParams(a, b)
+  ///   ```
+  func generateScopeParamsAttr(attribute node: AttributeSyntax) -> BridgedScopeParamsAttr? {
+    guard let params = self.generateScopeParams(attribute: node) else {
+      return nil
+    }
+    return .createParsed(
+      self.ctx,
+      atLoc: self.generateSourceLoc(node.atSign),
+      range: self.generateAttrSourceRange(node),
+      params: params.lazy.bridgedArray(in: self)
+    )
+  }
+
+  func generateCallableAttr(attribute node: AttributeSyntax) -> BridgedCallableAttr? {
+    guard self.generateCallableAttrArgument(attribute: node) else {
+      return nil
+    }
+    return .createParsed(
+      self.ctx,
+      atLoc: self.generateSourceLoc(node.atSign),
+      range: self.generateAttrSourceRange(node)
+    )
+  }
+
+  /// Checks that the argument of a `@callable` attribute in either form is
+  /// `once`, which is the only argument. Diagnoses and returns `false`
+  /// otherwise.
+  func generateCallableAttrArgument(attribute node: AttributeSyntax) -> Bool {
+    guard node.arguments != nil else {
+      self.diagnose(.expectedLParenInCallableAttribute(node))
+      return false
+    }
+    let isOnce: Bool? = self.generateWithLabeledExprListArguments(attribute: node) { args in
+      guard let arg = args.first else {
+        self.diagnose(.expectedOnceInCallableAttribute(node))
+        return nil
+      }
+      guard arg.label == nil,
+        let declRef = arg.expression.as(DeclReferenceExprSyntax.self),
+        declRef.argumentNames == nil, declRef.moduleSelector == nil,
+        declRef.baseName.rawText == "once"
+      else {
+        self.diagnose(.expectedOnceInCallableAttribute(arg))
+        return nil
+      }
+      args = args.dropFirst()
+      return true
+    }
+    return isOnce ?? false
+  }
+
+
 
   func generateSimpleDeclAttr(declModifier node: DeclModifierSyntax, kind: swift.DeclAttrKind) -> BridgedDeclAttribute? {
     // TODO: Diagnose non-modifier kind? Parser shouldn't accept them, though.

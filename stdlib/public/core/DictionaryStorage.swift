@@ -223,7 +223,7 @@ extension __RawDictionaryStorage {
       Builtin.addressof(&_swiftEmptyDictionarySingleton))
   }
   
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(__always)
   internal final func uncheckedKey<Key: Hashable>(at bucket: _HashTable.Bucket) -> Key {
     defer { unsafe _fixLifetime(self) }
@@ -233,14 +233,14 @@ extension __RawDictionaryStorage {
   }
 
   @safe
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(never)
   internal final func find<Key: Hashable>(_ key: Key) -> (bucket: _HashTable.Bucket, found: Bool) {
     return unsafe find(key, hashValue: key._rawHashValue(seed: _seed))
   }
 
   @safe
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(never)
   internal final func find<Key: Hashable>(_ key: Key, hashValue: Int) -> (bucket: _HashTable.Bucket, found: Bool) {
       let hashTable = unsafe _hashTable
@@ -249,13 +249,16 @@ extension __RawDictionaryStorage {
         if unsafe uncheckedKey(at: bucket) == key {
           return (bucket, true)
         }
-        unsafe bucket = unsafe hashTable.bucket(wrappedAfter: bucket)
+        bucket = unsafe hashTable.bucket(wrappedAfter: bucket)
       }
       return (bucket, false)
   }
 }
 
 @unsafe @usableFromInline
+#if hasFeature(TailAllocatedAttribute)
+@_tailAllocated(counts: _tailCounts, types: _HashTable.Word, Key, Value)
+#endif
 final internal class _DictionaryStorage<Key: Hashable, Value>
   : __RawDictionaryStorage, @unsafe _NSDictionaryCore {
   // This type is made with allocWithTailElems, so no init is ever called.
@@ -264,6 +267,19 @@ final internal class _DictionaryStorage<Key: Hashable, Value>
   override internal init(_doNotCallMe: ()) {
     _internalInvariantFailure("This class cannot be directly initialized")
   }
+
+#if hasFeature(TailAllocatedAttribute)
+  /// The numbers of bitmap words, keys and values allocated, for typed
+  /// deallocation. (The word count is `_UnsafeBitset.wordCount`, without its
+  /// checks, so the deinit stays free of traps.)
+  @export(implementation)
+  internal final var _tailCounts: (Int, Int, Int) {
+    let bucketCount = unsafe _bucketCount
+    let wordCount = (bucketCount &+ (Int.bitWidth &- 1))
+      &>> Int.bitWidth.trailingZeroBitCount
+    return (wordCount, bucketCount, bucketCount)
+  }
+#endif
 
   deinit {
     guard unsafe _count > 0 else { return }
@@ -364,7 +380,7 @@ final internal class _DictionaryStorage<Key: Hashable, Value>
       unsafe unmanagedObjects[i] = _bridgeAnythingToObjectiveC(key)
 
       stored += 1
-      unsafe bucket = unsafe hashTable.occupiedBucket(after: bucket)
+      bucket = unsafe hashTable.occupiedBucket(after: bucket)
     }
     unsafe theState.extra.0 = CUnsignedLong(bucket.offset)
     unsafe state.pointee = theState
@@ -437,14 +453,14 @@ extension _DictionaryStorage {
     capacity: Int,
     move: Bool
   ) -> _DictionaryStorage {
-    let scale = unsafe _HashTable.scale(forCapacity: capacity)
+    let scale = _HashTable.scale(forCapacity: capacity)
     return unsafe allocate(scale: scale, age: nil, seed: nil)
   }
 
   @usableFromInline
   @_effects(releasenone)
   static internal func allocate(capacity: Int) -> _DictionaryStorage {
-    let scale = unsafe _HashTable.scale(forCapacity: capacity)
+    let scale = _HashTable.scale(forCapacity: capacity)
     return unsafe allocate(scale: scale, age: nil, seed: nil)
   }
 
@@ -455,8 +471,8 @@ extension _DictionaryStorage {
     _ cocoa: __CocoaDictionary,
     capacity: Int
   ) -> _DictionaryStorage {
-    let scale = unsafe _HashTable.scale(forCapacity: capacity)
-    let age = unsafe _HashTable.age(for: cocoa.object)
+    let scale = _HashTable.scale(forCapacity: capacity)
+    let age = _HashTable.age(for: cocoa.object)
     return unsafe allocate(scale: scale, age: age, seed: nil)
   }
 #endif
@@ -471,7 +487,7 @@ extension _DictionaryStorage {
     _internalInvariant(scale >= 0 && scale < Int.bitWidth - 1)
 
     let bucketCount = (1 as Int) &<< scale
-    let wordCount = unsafe _UnsafeBitset.wordCount(forCapacity: bucketCount)
+    let wordCount = _UnsafeBitset.wordCount(forCapacity: bucketCount)
     let storage = unsafe Builtin.allocWithTailElems_3(
       _DictionaryStorage<Key, Value>.self,
       wordCount._builtinWordValue, _HashTable.Word.self,
@@ -486,7 +502,7 @@ extension _DictionaryStorage {
       keysAddr, bucketCount._builtinWordValue, Key.self,
       Value.self)
     unsafe storage._count = 0
-    unsafe storage._capacity = unsafe _HashTable.capacity(forScale: scale)
+    unsafe storage._capacity = _HashTable.capacity(forScale: scale)
     unsafe storage._scale = scale
     unsafe storage._reservedScale = 0
     unsafe storage._extra = 0

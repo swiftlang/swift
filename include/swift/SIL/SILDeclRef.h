@@ -38,6 +38,7 @@ namespace swift {
   enum class EffectsKind : uint8_t;
   class AbstractFunctionDecl;
   class AbstractClosureExpr;
+  class ActorIsolation;
   class ValueDecl;
   class FuncDecl;
   class ClosureExpr;
@@ -167,6 +168,14 @@ struct SILDeclRef {
 
     /// The asynchronous main entry-point function.
     AsyncEntryPoint,
+
+    /// An init accessor that calls a property wrapped field's
+    /// backing storage initializer
+    PropertyWrappedFieldInitAccessor,
+
+    /// A `distributed_thunk` for a distributed func or distributed computed
+    /// property.
+    DistributedThunk
   };
 
   /// Represents the variants of a back deployable function.
@@ -190,8 +199,6 @@ struct SILDeclRef {
   Kind kind : 5;
   /// True if this references a foreign entry point for the referenced decl.
   unsigned isForeign : 1;
-  /// True if this references a distributed function.
-  unsigned distributedThunk : 1;
   /// True if this references a distributed function, but it is known to be local
   unsigned isKnownToBeLocal : 1;
   /// True is this reference to function that could be looked up via a special
@@ -210,32 +217,32 @@ struct SILDeclRef {
 
   /// Returns the type of AST node location being stored by the SILDeclRef.
   LocKind getLocKind() const {
-    if (loc.is<ValueDecl *>())
+    if (isa<ValueDecl *>(loc))
       return LocKind::Decl;
-    if (loc.is<AbstractClosureExpr *>())
+    if (isa<AbstractClosureExpr *>(loc))
       return LocKind::Closure;
-    if (loc.is<FileUnit *>())
+    if (isa<FileUnit *>(loc))
       return LocKind::File;
     llvm_unreachable("Unhandled location kind!");
   }
 
   /// The derivative function identifier.
   AutoDiffDerivativeFunctionIdentifier * getDerivativeFunctionIdentifier() const {
-    if (!pointer.is<AutoDiffDerivativeFunctionIdentifier *>())
+    if (!isa<AutoDiffDerivativeFunctionIdentifier *>(pointer))
       return nullptr;
-    return pointer.get<AutoDiffDerivativeFunctionIdentifier *>();
+    return cast<AutoDiffDerivativeFunctionIdentifier *>(pointer);
   }
 
   GenericSignature getSpecializedSignature() const {
-    if (!pointer.is<const GenericSignatureImpl *>())
+    if (!isa<const GenericSignatureImpl *>(pointer))
       return GenericSignature();
     else
-      return GenericSignature(pointer.get<const GenericSignatureImpl *>());
+      return GenericSignature(cast<const GenericSignatureImpl *>(pointer));
   }
 
   /// Produces a null SILDeclRef.
   SILDeclRef()
-      : loc(), kind(Kind::Func), isForeign(0), distributedThunk(0),
+      : loc(), kind(Kind::Func), isForeign(0),
         isKnownToBeLocal(0), isRuntimeAccessible(0),
         backDeploymentKind(BackDeploymentKind::None), defaultArgIndex(0),
         isAsyncLetClosure(0) {}
@@ -244,7 +251,6 @@ struct SILDeclRef {
   explicit SILDeclRef(
       ValueDecl *decl, Kind kind,
       bool isForeign = false,
-      bool isDistributed = false,
       bool isDistributedKnownToBeLocal = false,
       bool isRuntimeAccessible = false,
       BackDeploymentKind backDeploymentKind = BackDeploymentKind::None,
@@ -264,7 +270,6 @@ struct SILDeclRef {
   explicit SILDeclRef(
       Loc loc,
       bool isForeign = false,
-      bool isDistributed = false,
       bool isDistributedLocal = false);
 
   /// See above put produces a prespecialization according to the signature.
@@ -288,23 +293,24 @@ struct SILDeclRef {
   bool isNull() const { return loc.isNull(); }
   explicit operator bool() const { return !isNull(); }
 
-  bool hasDecl() const { return loc.is<ValueDecl *>(); }
-  bool hasFileUnit() const { return loc.is<FileUnit *>(); }
+  bool hasDecl() const { return isa<ValueDecl *>(loc); }
+  bool hasFileUnit() const { return isa<FileUnit *>(loc); }
   bool hasClosureExpr() const;
   bool hasAutoClosureExpr() const;
   bool hasFuncDecl() const;
 
-  ValueDecl *getDecl() const { return loc.dyn_cast<ValueDecl *>(); }
+  ValueDecl *getDecl() const;
   AbstractClosureExpr *getAbstractClosureExpr() const {
-    return loc.dyn_cast<AbstractClosureExpr *>();
+    return dyn_cast_if_present<AbstractClosureExpr *>(loc);
   }
   ClosureExpr *getClosureExpr() const;
   AutoClosureExpr *getAutoClosureExpr() const;
   FuncDecl *getFuncDecl() const;
+  /// If this is a 'defer' body, get the function decl representing its body
+  FuncDecl *getDeferBodyFuncDecl() const;
   AbstractFunctionDecl *getAbstractFunctionDecl() const;
-  FileUnit *getFileUnit() const {
-    return loc.get<FileUnit *>();
-  }
+  AccessorDecl *getAccessorDecl() const;
+  FileUnit *getFileUnit() const { return cast<FileUnit *>(loc); }
 
   /// Get ModuleDecl that contains the SILDeclRef
   ModuleDecl *getModuleContext() const;
@@ -328,6 +334,10 @@ struct SILDeclRef {
 
   /// Produce a mangled form of this constant.
   std::string mangle(ManglingKind MKind = ManglingKind::Default) const;
+
+  /// If the symbol has a specific name for use at the LLVM IR level,
+  /// produce that name. This may be different than the mangled name in SIL.
+  std::optional<std::string> getAsmName() const;
 
   /// True if the SILDeclRef references a function.
   bool isFunc() const {
@@ -385,6 +395,10 @@ struct SILDeclRef {
 
   /// True if the SILDeclRef references an init accessor declaration.
   bool isInitAccessor() const;
+  /// True if the SILDeclRef references an borrow accessor declaration.
+  bool isBorrowAccessor() const;
+  /// True if the SILDeclRef references an mutate accessor declaration.
+  bool isMutateAccessor() const;
 
   /// True if the function should be treated as transparent.
   bool isTransparent() const;
@@ -396,10 +410,32 @@ struct SILDeclRef {
   SerializedKind_t getSerializedKind() const;
   /// True if the function has noinline attribute.
   bool isNoinline() const;
-  /// True if the function has __always inline attribute.
+  /// True if the function has always inline attribute.
   bool isAlwaysInline() const;
+  /// True if the function has __always inline attribute.
+  bool isUnderscoredAlwaysInline() const;
   /// True if the function has the @backDeployed attribute.
   bool isBackDeployed() const;
+
+  /// True if this entity should have a non-unique definition based on the
+  /// embedded linkage model.
+  bool hasNonUniqueDefinition() const;
+
+  /// True if the declaration is explicitly marked as being exposed to a
+  /// foreign language or environment,
+  static bool declExposedToForeignLanguage(const ValueDecl *decl);
+
+  /// True if the generated C++ header for \p M may print the declaration, so
+  /// that the header can reference it.
+  static bool declMayBePrintedInCxxHeader(const ValueDecl *decl,
+                                          const SILModule &M);
+
+  /// True if the generated C++ header for \p M may call this entry point.
+  bool mayBeCalledFromCxxHeader(const SILModule &M) const;
+
+  /// True if the declaration should have a non-unique definition based on the
+  /// embedded linkage model.
+  static bool declHasNonUniqueDefinition(const ValueDecl *decl);
 
   /// Return the expected linkage for a definition of this declaration.
   SILLinkage getDefinitionLinkage() const;
@@ -410,7 +446,6 @@ struct SILDeclRef {
   bool operator==(SILDeclRef rhs) const {
     return loc.getOpaqueValue() == rhs.loc.getOpaqueValue() &&
            kind == rhs.kind && isForeign == rhs.isForeign &&
-           distributedThunk == rhs.distributedThunk &&
            backDeploymentKind == rhs.backDeploymentKind &&
            defaultArgIndex == rhs.defaultArgIndex && pointer == rhs.pointer &&
            isAsyncLetClosure == rhs.isAsyncLetClosure;
@@ -429,32 +464,23 @@ struct SILDeclRef {
   SILDeclRef asForeign(bool foreign = true) const {
     return SILDeclRef(loc.getOpaqueValue(), kind,
                       /*foreign=*/foreign,
-                      /*distributed=*/false,
                       /*knownToBeLocal=*/false,
                       /*runtimeAccessible=*/false, backDeploymentKind,
                       defaultArgIndex, isAsyncLetClosure,
-                      pointer.get<AutoDiffDerivativeFunctionIdentifier *>());
+                      cast<AutoDiffDerivativeFunctionIdentifier *>(pointer));
   }
-  /// Returns the distributed entry point corresponding to the same decl.
-  SILDeclRef asDistributed(bool distributed = true) const {
-    return SILDeclRef(loc.getOpaqueValue(), kind,
-                      /*foreign=*/false,
-                      /*distributed=*/distributed,
-                      /*knownToBeLocal=*/false, isRuntimeAccessible,
-                      backDeploymentKind, defaultArgIndex, isAsyncLetClosure,
-                      pointer.get<AutoDiffDerivativeFunctionIdentifier *>());
-  }
+  /// Returns a SILDeclRef pointing to the corresponding 'distributed_thunk' of the current loc.
+  SILDeclRef getDistributedThunkDeclRef() const;
 
   /// Returns the distributed known-to-be-local entry point corresponding to
   /// the same decl.
   SILDeclRef asDistributedKnownToBeLocal(bool isLocal = true) const {
     return SILDeclRef(loc.getOpaqueValue(), kind,
                       /*foreign=*/false,
-                      /*distributed=*/false,
                       /*distributedKnownToBeLocal=*/isLocal,
                       isRuntimeAccessible, backDeploymentKind, defaultArgIndex,
                       isAsyncLetClosure,
-                      pointer.get<AutoDiffDerivativeFunctionIdentifier *>());
+                      cast<AutoDiffDerivativeFunctionIdentifier *>(pointer));
   }
 
   /// Returns the runtime accessible entry point corresponding to the same decl.
@@ -466,10 +492,10 @@ struct SILDeclRef {
 
   /// Returns a copy of the decl with the given back deployment kind.
   SILDeclRef asBackDeploymentKind(BackDeploymentKind backDeploymentKind) const {
-    return SILDeclRef(loc.getOpaqueValue(), kind, isForeign, distributedThunk,
+    return SILDeclRef(loc.getOpaqueValue(), kind, isForeign,
                       isKnownToBeLocal, isRuntimeAccessible, backDeploymentKind,
                       defaultArgIndex, isAsyncLetClosure,
-                      pointer.get<AutoDiffDerivativeFunctionIdentifier *>());
+                      cast<AutoDiffDerivativeFunctionIdentifier *>(pointer));
   }
 
   /// Returns the entry point for the corresponding autodiff derivative
@@ -485,7 +511,7 @@ struct SILDeclRef {
   /// Returns the entry point for the original function corresponding to an
   /// autodiff derivative function.
   SILDeclRef asAutoDiffOriginalFunction() const {
-    assert(pointer.get<AutoDiffDerivativeFunctionIdentifier *>());
+    assert(cast<AutoDiffDerivativeFunctionIdentifier *>(pointer));
     SILDeclRef declRef = *this;
     declRef.pointer = (AutoDiffDerivativeFunctionIdentifier *)nullptr;
     return declRef;
@@ -498,6 +524,8 @@ struct SILDeclRef {
     return result;
   }
 
+  ActorIsolation getActorIsolation() const;
+
   /// True if the decl ref references a thunk from a natively foreign
   /// declaration to Swift calling convention.
   bool isForeignToNativeThunk() const;
@@ -509,7 +537,15 @@ struct SILDeclRef {
   /// True if the decl ref references a thunk handling potentially distributed actor functions
   bool isDistributedThunk() const;
 
+  /// True if the decl ref references a C++ constructor of an already allocated
+  /// instance of C++ foreign reference type.
+  bool isCXXForeignReferenceInitializer() const;
+
+  /// If this is a distributed-thunk decl ref, return its distributed thunk.
+  FuncDecl *getDistributedThunk() const;
+
   /// True if the decl references a 'distributed' function.
+  /// A distributed thunk is NOT 'distributed', it's just a normal nonisolated func.
   bool isDistributed() const;
 
   /// True if the decl ref references a thunk handling a call to a function that
@@ -594,14 +630,14 @@ struct SILDeclRef {
   bool canBeDynamicReplacement() const;
 
   bool isAutoDiffDerivativeFunction() const {
-    return pointer.is<AutoDiffDerivativeFunctionIdentifier *>() &&
-           pointer.get<AutoDiffDerivativeFunctionIdentifier *>() != nullptr;
+    return isa<AutoDiffDerivativeFunctionIdentifier *>(pointer) &&
+           cast<AutoDiffDerivativeFunctionIdentifier *>(pointer) != nullptr;
   }
 
   AutoDiffDerivativeFunctionIdentifier *
   getAutoDiffDerivativeFunctionIdentifier() const {
     assert(isAutoDiffDerivativeFunction());
-    return pointer.get<AutoDiffDerivativeFunctionIdentifier *>();
+    return cast<AutoDiffDerivativeFunctionIdentifier *>(pointer);
   }
   
   bool hasAsync() const;
@@ -618,7 +654,6 @@ struct SILDeclRef {
                 : 0),
         llvm::hash_value(ref.isForeign),
         llvm::hash_value(ref.pointer.getOpaqueValue()),
-        llvm::hash_value(ref.distributedThunk),
         llvm::hash_value(unsigned(ref.backDeploymentKind)),
         llvm::hash_value(ref.isKnownToBeLocal),
         llvm::hash_value(ref.isRuntimeAccessible),
@@ -627,20 +662,12 @@ struct SILDeclRef {
 
 private:
   friend struct llvm::DenseMapInfo<swift::SILDeclRef>;
-  /// Produces a SILDeclRef from an opaque value.
   explicit SILDeclRef(void *opaqueLoc, Kind kind, bool isForeign,
-                      bool isDistributedThunk, bool isKnownToBeLocal,
+                      bool isKnownToBeLocal,
                       bool isRuntimeAccessible,
                       BackDeploymentKind backDeploymentKind,
                       unsigned defaultArgIndex, bool isAsyncLetClosure,
-                      AutoDiffDerivativeFunctionIdentifier *derivativeId)
-      : loc(Loc::getFromOpaqueValue(opaqueLoc)), kind(kind),
-        isForeign(isForeign), distributedThunk(isDistributedThunk),
-        isKnownToBeLocal(isKnownToBeLocal),
-        isRuntimeAccessible(isRuntimeAccessible),
-        backDeploymentKind(backDeploymentKind),
-        defaultArgIndex(defaultArgIndex), isAsyncLetClosure(isAsyncLetClosure),
-        pointer(derivativeId) {}
+                      AutoDiffDerivativeFunctionIdentifier *derivativeId);
 };
 
 inline llvm::raw_ostream &operator<<(llvm::raw_ostream &OS, SILDeclRef C) {
@@ -661,16 +688,6 @@ template<> struct DenseMapInfo<swift::SILDeclRef> {
   using PointerInfo = DenseMapInfo<void*>;
   using UnsignedInfo = DenseMapInfo<unsigned>;
 
-  static SILDeclRef getEmptyKey() {
-    return SILDeclRef(PointerInfo::getEmptyKey(), Kind::Func, false, false,
-                      false, false, BackDeploymentKind::None, 0, false,
-                      nullptr);
-  }
-  static SILDeclRef getTombstoneKey() {
-    return SILDeclRef(PointerInfo::getTombstoneKey(), Kind::Func, false, false,
-                      false, false, BackDeploymentKind::None, 0, false,
-                      nullptr);
-  }
   static unsigned getHashValue(swift::SILDeclRef Val) {
     return hash_value(Val);
   }

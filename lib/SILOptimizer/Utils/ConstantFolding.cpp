@@ -12,10 +12,10 @@
 
 #include "swift/SILOptimizer/Utils/ConstantFolding.h"
 
+#include "swift/AST/AvailabilityQuery.h"
 #include "swift/AST/DiagnosticsSIL.h"
 #include "swift/AST/Expr.h"
 #include "swift/AST/SemanticAttrs.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/SIL/InstructionUtils.h"
 #include "swift/SIL/PatternMatch.h"
 #include "swift/SIL/SILBuilder.h"
@@ -150,7 +150,6 @@ APInt swift::constantFoldCast(APInt val, const BuiltinInfo &BI) {
   uint32_t DestBitWidth =
   DestTy->castTo<BuiltinIntegerType>()->getGreatestWidth();
 
-  APInt CastResV;
   if (SrcBitWidth == DestBitWidth) {
     return val;
   } else switch (BI.ID) {
@@ -746,9 +745,12 @@ static SILValue constantFoldBinary(BuiltinInst *BI, BuiltinValueKind ID,
     return B.createIntegerLiteral(BI->getLoc(), BI->getType(), ResI);
   }
   case BuiltinValueKind::FAdd:
+  case BuiltinValueKind::FAddRelaxed:
   case BuiltinValueKind::FDiv:
   case BuiltinValueKind::FMul:
-  case BuiltinValueKind::FSub: {
+  case BuiltinValueKind::FMulRelaxed:
+  case BuiltinValueKind::FSub:
+  case BuiltinValueKind::FSubRelaxed: {
     OperandValueArrayRef Args = BI->getArguments();
     auto *LHS = dyn_cast<FloatLiteralInst>(Args[0]);
     auto *RHS = dyn_cast<FloatLiteralInst>(Args[1]);
@@ -759,15 +761,18 @@ static SILValue constantFoldBinary(BuiltinInst *BI, BuiltinValueKind ID,
     switch (ID) {
     default: llvm_unreachable("Not all cases are covered!");
     case BuiltinValueKind::FAdd:
+    case BuiltinValueKind::FAddRelaxed:
       LHSF.add(RHSF, APFloat::rmNearestTiesToEven);
       break;
     case BuiltinValueKind::FDiv:
       LHSF.divide(RHSF, APFloat::rmNearestTiesToEven);
       break;
     case BuiltinValueKind::FMul:
+    case BuiltinValueKind::FMulRelaxed:
       LHSF.multiply(RHSF, APFloat::rmNearestTiesToEven);
       break;
     case BuiltinValueKind::FSub:
+    case BuiltinValueKind::FSubRelaxed:
       LHSF.subtract(RHSF, APFloat::rmNearestTiesToEven);
       break;
     }
@@ -862,8 +867,8 @@ constantFoldAndCheckIntegerConversions(BuiltinInst *BI,
         UserSrcTy = unaryArg->getType();
         UserDstTy = CE->getType();
       }
-    } else if (auto *ILE = Loc.getAsASTNode<IntegerLiteralExpr>()) {
-      UserDstTy = ILE->getType();
+    } else if (auto *E = Loc.getAsASTNode<Expr>()) {
+      UserDstTy = E->getType();
     }
 
     // Assume that we're converting from a literal if the source type is
@@ -1543,17 +1548,6 @@ static bool constantFoldInstruction(Operand *Op,
       return true;
     }
   }
-
-  // Constant fold indexing insts of a 0 integer literal.
-  if (auto *II = dyn_cast<IndexingInst>(User)) {
-    if (auto *IntLiteral = dyn_cast<IntegerLiteralInst>(II->getIndex())) {
-      if (!IntLiteral->getValue()) {
-        Results.push_back(II->getBase());
-        return true;
-      }
-    }
-  }
-
   return false;
 }
 
@@ -1562,6 +1556,23 @@ static bool isApplyOfBuiltin(SILInstruction &I, BuiltinValueKind kind) {
     if (BI->getBuiltinInfo().ID == kind)
       return true;
   return false;
+}
+
+/// Returns the kind of OS version query function that `callee` is, or
+/// `std::nullopt` if `callee` is not one of those functions.
+///
+/// The type checker adds the kind to the `availability.osversion` semantics
+/// attribute of the standard library's query functions, e.g.,
+/// `availability.osversion(isOSVersionAtLeast)`. Because the kind is part of
+/// the attribute, it is also found on clones and specializations of those
+/// functions.
+static std::optional<OSVersionQueryKind>
+getOSVersionQueryKind(SILFunction *callee) {
+  for (const auto &attr : callee->getSemanticsAttrs()) {
+    if (auto kind = parseOSVersionQuerySemanticsAttr(attr))
+      return kind;
+  }
+  return std::nullopt;
 }
 
 static bool isApplyOfKnownAvailability(SILInstruction &I) {
@@ -1576,28 +1587,28 @@ static bool isApplyOfKnownAvailability(SILInstruction &I) {
   auto callee = apply.getReferencedFunctionOrNull();
   if (!callee)
     return false;
-  if (!callee->hasSemanticsAttr("availability.osversion"))
-    return false;
-  auto &context = I.getFunction()->getASTContext();
-  auto deploymentAvailability = AvailabilityRange::forDeploymentTarget(context);
-  if (apply.getNumArguments() != 3)
-    return false;
-  auto arg0 = dyn_cast<IntegerLiteralInst>(apply.getArgument(0));
-  if (!arg0)
-    return false;
-  auto arg1 = dyn_cast<IntegerLiteralInst>(apply.getArgument(1));
-  if (!arg1)
-    return false;
-  auto arg2 = dyn_cast<IntegerLiteralInst>(apply.getArgument(2));
-  if (!arg2)
+
+  auto queryKind = getOSVersionQueryKind(callee);
+  if (!queryKind)
     return false;
 
-  auto version = VersionRange::allGTE(llvm::VersionTuple(
-      arg0->getValue().getLimitedValue(), arg1->getValue().getLimitedValue(),
-      arg2->getValue().getLimitedValue()));
+  // Give up unless the arguments are all integer literals. Each argument is one
+  // component of one of the versions that the query tests.
+  SmallVector<unsigned, 6> arguments;
+  for (auto argument : apply.getArguments()) {
+    auto *literal = dyn_cast<IntegerLiteralInst>(argument);
+    if (!literal)
+      return false;
+    arguments.push_back(literal->getValue().getLimitedValue());
+  }
 
-  auto callAvailability = AvailabilityRange(version);
-  return deploymentAvailability.isContainedIn(callAvailability);
+  auto &ctx = I.getFunction()->getASTContext();
+  auto query =
+      AvailabilityQuery::forOSVersionQueryCall(*queryKind, arguments, ctx);
+  if (!query)
+    return false;
+
+  return query->isAlwaysTrueForDeploymentTargets(ctx);
 }
 
 static bool isApplyOfStringConcat(SILInstruction &I) {
@@ -1809,6 +1820,8 @@ ConstantFolder::processWorkList() {
                           WorkList.remove(I);
                           I->eraseFromParent();
                         });
+  if (EnableDiagnostics)
+    CastOpt.setPreserveDebugInfo();
 
   auto callbacks =
       InstModCallbacks().onDelete([&](SILInstruction *instToDelete) {
@@ -1816,7 +1829,7 @@ ConstantFolder::processWorkList() {
         InvalidateInstructions = true;
         instToDelete->eraseFromParent();
       });
-  InstructionDeleter deleter(std::move(callbacks));
+  InstructionDeleter deleter(std::move(callbacks), /*assumeFixedLifetimes=*/ !EnableDiagnostics);
 
   // An out parameter array that we use to return new simplified results from
   // constantFoldInstruction.
@@ -1840,7 +1853,8 @@ ConstantFolder::processWorkList() {
           // Schedule users for constant folding.
           WorkList.insert(AssertConfInt);
           // Delete the call.
-          eliminateDeadInstruction(BI, deleter.getCallbacks());
+          eliminateDeadInstruction(BI, deleter.getCallbacks(),
+                                   /*assumeFixedLifetimes=*/ !EnableDiagnostics);
           continue;
         }
 
@@ -1861,7 +1875,8 @@ ConstantFolder::processWorkList() {
         SILBuilderWithScope B(I);
         auto tru = B.createIntegerLiteral(apply->getLoc(), apply->getType(), 1);
         apply->replaceAllUsesWith(tru);
-        eliminateDeadInstruction(I, deleter.getCallbacks());
+        eliminateDeadInstruction(I, deleter.getCallbacks(),
+                                 /*assumeFixedLifetimes=*/ !EnableDiagnostics);
         WorkList.insert(tru);
         InvalidateInstructions = true;
       }
@@ -1910,7 +1925,8 @@ ConstantFolder::processWorkList() {
       if (constantFoldGlobalStringTablePointerBuiltin(cast<BuiltinInst>(I),
                                                       EnableDiagnostics)) {
         // Here, the builtin instruction got folded, so clean it up.
-        eliminateDeadInstruction(I, deleter.getCallbacks());
+        eliminateDeadInstruction(I, deleter.getCallbacks(),
+                                 /*assumeFixedLifetimes=*/ !EnableDiagnostics);
       }
       continue;
     }
@@ -1959,7 +1975,8 @@ ConstantFolder::processWorkList() {
             SILType::getBuiltinIntegerType(1, builder.getASTContext()), val);
         BI->replaceAllUsesWith(inst);
 
-        eliminateDeadInstruction(I, deleter.getCallbacks());
+        eliminateDeadInstruction(I, deleter.getCallbacks(),
+                                 /*assumeFixedLifetimes=*/ !EnableDiagnostics);
         continue;
       }
     }

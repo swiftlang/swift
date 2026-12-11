@@ -21,11 +21,8 @@
 #include "swift/AST/Attr.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/DeclContext.h"
-#include "swift/AST/Initializer.h"
 #include "swift/AST/ProtocolConformance.h"
 #include "swift/AST/SourceFile.h"
-#include "swift/AST/TypeDeclFinder.h"
-#include "swift/Basic/Assertions.h"
 
 using namespace swift;
 
@@ -48,6 +45,31 @@ static bool addMissingImport(SourceLoc loc, const Decl *D,
   SF->addImplicitImportForModuleInterface(missingImport);
   ctx.Diags.diagnose(loc, diag::missing_import_inserted, M->getName());
   return true;
+}
+
+/// A layout exposed to clients of a non-resilient module can only reference
+/// modules that clients load, which excludes modules reached only through the
+/// internal bridging header. Suggest importing the module that declares \p D,
+/// unless \p D is declared by the bridging header itself, where no import can
+/// help.
+static void noteImportForInternalBridgingHeaderOrigin(
+    const Decl *D, const ExportContext &where,
+    DisallowedOriginKind originKind) {
+  if (originKind != DisallowedOriginKind::InternalBridgingHeaderImport ||
+      where.getExportedLevel() != ExportedLevel::ImplicitlyExported)
+    return;
+
+  auto *SF = where.getDeclContext()->getOutermostParentSourceFile();
+  if (!SF)
+    return;
+
+  ModuleDecl *M = D->getModuleContext();
+  if (M->isClangBridgingHeaderImportModule())
+    return;
+
+  // Name the Swift overlay, if any, as that is what `import` resolves to.
+  noteAddImportOfModule(*SF, M->getTopLevelModule(/*overlay=*/true),
+                        AccessLevel::Internal);
 }
 
 bool TypeChecker::diagnoseInlinableDeclRefAccess(SourceLoc loc,
@@ -76,53 +98,71 @@ bool TypeChecker::diagnoseInlinableDeclRefAccess(SourceLoc loc,
   }
 
   // Remember that the module defining the decl must be imported publicly.
-  recordRequiredImportAccessLevelForDecl(
-      D, DC, AccessLevel::Public,
-      [&](AttributedImport<ImportedModule> attributedImport) {
-        ModuleDecl *importedVia = attributedImport.module.importedModule,
-                   *sourceModule = D->getModuleContext();
-        Context.Diags.diagnose(loc, diag::module_api_import, D, importedVia,
-                               sourceModule, importedVia == sourceModule,
-                               /*isImplicit*/ false);
-      });
+  recordRequiredImportAccessLevelForDecl(D, DC, AccessLevel::Public, loc);
 
   // General check on access-level of the decl.
   auto declAccessScope =
       D->getFormalAccessScope(/*useDC=*/DC,
                               /*allowUsableFromInline=*/true);
 
-  // Public declarations are OK, even if they're SPI or came from an
-  // implementation-only import. We'll diagnose exportability violations
-  // from diagnoseDeclRefExportability().
-  if (declAccessScope.isPublic())
+  if (declAccessScope.isPublic()) {
+    // Diagnose private setters accessed from inlinable functions
+    if (auto *accessor = dyn_cast<AccessorDecl>(D)) {
+      if (accessor->getAccessorKind() == AccessorKind::Set) {
+        auto storage = accessor->getStorage();
+        if (accessor->getFormalAccess() < storage->getFormalAccess()) {
+          auto diagID = diag::resilience_decl_unavailable;
+          Context.Diags
+              .diagnose(loc, diagID, D, accessor->getFormalAccess(),
+                        fragileKind.getSelector())
+              .warnUntilLanguageModeIf(
+                  !Context.LangOpts.hasFeature(Feature::StrictAccessControl),
+                  LanguageMode::future);
+          Context.Diags.diagnose(D, diag::resilience_decl_declared_here, D);
+        }
+      }
+    }
+    // Public declarations are OK, even if they're SPI or came from an
+    // implementation-only import. We'll diagnose exportability violations
+    // from diagnoseDeclRefExportability().
     return false;
+  }
 
   // Dynamic declarations were mistakenly not checked in Swift 4.2.
   // Do enforce the restriction even in pre-Swift-5 modes if the module we're
   // building is resilient, though.
-  if (D->shouldUseObjCDispatch() && !Context.isSwiftVersionAtLeast(5) &&
+  if (D->shouldUseObjCDispatch() &&
+      !Context.isLanguageModeAtLeast(LanguageMode::v5) &&
       !DC->getParentModule()->isResilient()) {
     return false;
   }
+
+  // Embedded functions can reference non-public decls as they are visible
+  // to clients.
+  if (fragileKind.kind == FragileFunctionKind::EmbeddedAlwaysEmitIntoClient)
+    return false;
 
   DowngradeToWarning downgradeToWarning = DowngradeToWarning::No;
 
   // Swift 4.2 did not perform any checks for type aliases.
   if (isa<TypeAliasDecl>(D)) {
-    if (!Context.isSwiftVersionAtLeast(4, 2))
+    if (!Context.isLanguageModeAtLeast(LanguageMode::v4_2))
       return false;
-    if (!Context.isSwiftVersionAtLeast(5))
+    if (!Context.isLanguageModeAtLeast(LanguageMode::v5))
       downgradeToWarning = DowngradeToWarning::Yes;
   }
 
   // Swift 4.2 did not check accessor accessibility.
   if (auto accessor = dyn_cast<AccessorDecl>(D)) {
-    if (!accessor->isInitAccessor() && !Context.isSwiftVersionAtLeast(5))
+    if (!accessor->isInitAccessor() &&
+        !Context.isLanguageModeAtLeast(LanguageMode::v5))
       downgradeToWarning = DowngradeToWarning::Yes;
   }
 
   // Swift 5.0 did not check the underlying types of local typealiases.
-  if (isa<TypeAliasDecl>(DC) && !Context.isSwiftVersionAtLeast(6))
+  if (isa<TypeAliasDecl>(DC) &&
+      !Context.LangOpts.hasFeature(Feature::StrictAccessControl) &&
+      !Context.isLanguageModeAtLeast(LanguageMode::v6))
     downgradeToWarning = DowngradeToWarning::Yes;
 
   auto diagID = diag::resilience_decl_unavailable;
@@ -135,13 +175,29 @@ bool TypeChecker::diagnoseInlinableDeclRefAccess(SourceLoc loc,
 
   Context.Diags.diagnose(D, diag::resilience_decl_declared_here, D);
 
+  // An internal '@inline(always)' declaration can't be '@usableFromInline'
+  // (SE-0496); point at '@inlinable' instead, which is what's needed.
+  if (D->getFormalAccess() == AccessLevel::Internal &&
+      D->getModuleContext() == DC->getParentModule()) {
+    auto *inlineAttr = D->getAttrs().getAttribute<InlineAttr>();
+    if (inlineAttr && inlineAttr->getKind() == InlineKind::Always) {
+      auto note =
+          Context.Diags.diagnose(D, diag::attr_inline_always_mark_inlinable, D);
+      SourceLoc insertLoc = D->getAttributeInsertionLoc(/*forModifier=*/false);
+      if (insertLoc.isValid())
+        note.fixItInsert(insertLoc, "@inlinable ");
+    }
+  }
+
   ImportAccessLevel problematicImport = D->getImportAccessFrom(DC);
   if (problematicImport.has_value() &&
       problematicImport->accessLevel < D->getFormalAccess()) {
     Context.Diags.diagnose(problematicImport->importLoc,
                            diag::decl_import_via_here, D,
                            problematicImport->accessLevel,
-                           problematicImport->module.importedModule);
+                           problematicImport->module.importedModule,
+                           problematicImport->module.importedModule
+                             ->isClangBridgingHeaderImportModule());
   }
 
   return (downgradeToWarning == DowngradeToWarning::No);
@@ -166,7 +222,7 @@ static bool diagnoseTypeAliasDeclRefExportability(SourceLoc loc,
       D, DC, AccessLevel::Public,
       [&](AttributedImport<ImportedModule> attributedImport) {
         ModuleDecl *importedVia = attributedImport.module.importedModule,
-                   *sourceModule = D->getModuleContext();
+                   *sourceModule = D->getModuleContextForImportAccess();
         ctx.Diags.diagnose(loc, diag::module_api_import_aliases, D, importedVia,
                            sourceModule, importedVia == sourceModule);
       });
@@ -174,7 +230,8 @@ static bool diagnoseTypeAliasDeclRefExportability(SourceLoc loc,
   auto ignoredDowngradeToWarning = DowngradeToWarning::No;
   auto originKind =
       getDisallowedOriginKind(D, where, ignoredDowngradeToWarning);
-  if (originKind == DisallowedOriginKind::None)
+  auto commonBehavior = where.behaviorForReferenceToOrigin(D, originKind);
+  if (commonBehavior == DiagnosticBehavior::Ignore)
     return false;
 
   // As an exception, if the import of the module that defines the desugared
@@ -185,7 +242,7 @@ static bool diagnoseTypeAliasDeclRefExportability(SourceLoc loc,
       !exportingModule->isResilient())
     return false;
 
-  auto definingModule = D->getModuleContext();
+  auto definingModule = D->getModuleContextForImportAccess();
   auto fragileKind = where.getFragileFunctionKind();
   bool warnPreSwift6 = originKind != DisallowedOriginKind::SPIOnly &&
                        originKind != DisallowedOriginKind::NonPublicImport;
@@ -196,7 +253,8 @@ static bool diagnoseTypeAliasDeclRefExportability(SourceLoc loc,
                   TAD, definingModule->getNameStr(), D->getNameStr(),
                   static_cast<unsigned>(*reason), definingModule->getName(),
                   static_cast<unsigned>(originKind))
-        .warnUntilSwiftVersionIf(warnPreSwift6, 6);
+        .warnUntilLanguageModeIf(warnPreSwift6, LanguageMode::v6)
+        .limitBehaviorIfMorePermissive(commonBehavior);
   } else {
     ctx.Diags
         .diagnose(loc,
@@ -204,12 +262,14 @@ static bool diagnoseTypeAliasDeclRefExportability(SourceLoc loc,
                   TAD, definingModule->getNameStr(), D->getNameStr(),
                   fragileKind.getSelector(), definingModule->getName(),
                   static_cast<unsigned>(originKind))
-        .warnUntilSwiftVersionIf(warnPreSwift6, 6);
+        .warnUntilLanguageModeIf(warnPreSwift6, LanguageMode::v6)
+        .limitBehaviorIfMorePermissive(commonBehavior);
   }
   D->diagnose(diag::kind_declared_here, DescriptiveDeclKind::Type);
 
-  if (originKind == DisallowedOriginKind::MissingImport &&
-      !ctx.LangOpts.isSwiftVersionAtLeast(6))
+  if (!ctx.LangOpts.hasFeature(Feature::StrictAccessControl) &&
+      originKind == DisallowedOriginKind::MissingImport &&
+      !ctx.isLanguageModeAtLeast(LanguageMode::v6))
     addMissingImport(loc, D, where);
 
   // If limited by an import, note which one.
@@ -221,17 +281,75 @@ static bool diagnoseTypeAliasDeclRefExportability(SourceLoc loc,
     ctx.Diags.diagnose(limitImport->importLoc,
                        diag::decl_import_via_here, D,
                        limitImport->accessLevel,
-                       limitImport->module.importedModule);
+                       limitImport->module.importedModule,
+                       limitImport->module.importedModule
+                         ->isClangBridgingHeaderImportModule());
   }
+  noteImportForInternalBridgingHeaderOrigin(D, where, originKind);
 
   return true;
+}
+
+/// Returns true if access to \p D should be diagnosed during exportability
+/// checking. These diagnostics would typically be handled by the access
+/// checker, and therefore should be suppressed to avoid duplicate diagnostics.
+/// However, extensions are special because they do not have an intrinsic access
+/// level and therefore the access checker does not currently handle them.
+/// Instead, diagnostics for decls referenced in extension signatures are
+/// deferred to exportability checking. An exportable extension is effectively a
+/// public extension.
+static bool shouldDiagnoseDeclAccess(const ValueDecl *D,
+                                     const ExportContext &where,
+                                     bool isInternalBridgingHeader) {
+  auto reason = where.getExportabilityReason();
+  auto DC = where.getDeclContext();
+  if (!reason)
+    return false;
+
+  switch (*reason) {
+  case ExportabilityReason::ExtensionWithPublicMembers:
+  case ExportabilityReason::ExtensionWithConditionalConformances:
+    // Allow public members in extensions of implicitly exported types.
+    // Extensions cannot define stored variables avoiding the memory layout
+    // concerns and we don't print swiftinterfaces in non-library-evolution
+    // mode.
+    // We should be able to always allow this if it's correctly guarded
+    // at generating module interfaces and generated headers.
+    return where.getExportedLevel() == ExportedLevel::Exported;
+  case ExportabilityReason::Inheritance:
+  case ExportabilityReason::ImplicitlyPublicInheritance:
+    return isa<ProtocolDecl>(D);
+  case ExportabilityReason::AvailableAttribute:
+    // If the context is an extension and that extension has an explicit
+    // access level then availability domains access has already been
+    // diagnosed.
+    if (auto *ED = dyn_cast_or_null<ExtensionDecl>(DC->getAsDecl()))
+      return !ED->getAttrs().getAttribute<AccessControlAttr>();
+    return false;
+
+  case ExportabilityReason::PublicVarDecl:
+  case ExportabilityReason::AssociatedValue:
+    return false;
+  case ExportabilityReason::General:
+  case ExportabilityReason::ResultBuilder:
+  case ExportabilityReason::PropertyWrapper:
+  case ExportabilityReason::ImplicitlyPublicVarDecl:
+  case ExportabilityReason::ImplicitlyPublicVarDeclOpenClass:
+  case ExportabilityReason::ImplicitlyPublicVarDeclMissingAttribute:
+  case ExportabilityReason::ImplicitlyPublicVarDeclMissingDeinit:
+  case ExportabilityReason::ImplicitlyPublicVarDeclMissingAttributeAndDeinit:
+  case ExportabilityReason::ImplicitlyPublicAssociatedValue:
+    return isInternalBridgingHeader &&
+           where.getExportedLevel() == ExportedLevel::ImplicitlyExported;
+  }
+  llvm_unreachable("covered switch");
 }
 
 static bool diagnoseValueDeclRefExportability(SourceLoc loc, const ValueDecl *D,
                                               const ExportContext &where) {
   assert(where.mustOnlyReferenceExportedDecls());
 
-  auto definingModule = D->getModuleContext();
+  auto definingModule = D->getModuleContextForImportAccess();
   auto downgradeToWarning = DowngradeToWarning::No;
 
   auto reason = where.getExportabilityReason();
@@ -245,44 +363,63 @@ static bool diagnoseValueDeclRefExportability(SourceLoc loc, const ValueDecl *D,
       D, DC, AccessLevel::Public,
       [&](AttributedImport<ImportedModule> attributedImport) {
         if (where.isExported() && reason != ExportabilityReason::General &&
-            originKind != DisallowedOriginKind::NonPublicImport) {
+            originKind != DisallowedOriginKind::NonPublicImport &&
+            originKind != DisallowedOriginKind::InternalBridgingHeaderImport) {
           // These may be reported twice, for the Type and for the TypeRepr.
           ModuleDecl *importedVia = attributedImport.module.importedModule,
-                     *sourceModule = D->getModuleContext();
+                     *sourceModule = D->getModuleContextForImportAccess();
           ctx.Diags.diagnose(loc, diag::module_api_import, D, importedVia,
                              sourceModule, importedVia == sourceModule,
                              /*isImplicit*/ false);
         }
       });
 
-  // Access levels from imports are reported with the others access levels.
-  // Except for extensions and protocol conformances, we report them here.
-  if (originKind == DisallowedOriginKind::NonPublicImport) {
-    bool reportHere = [&] {
-      switch (*reason) {
-        case ExportabilityReason::ExtensionWithPublicMembers:
-        case ExportabilityReason::ExtensionWithConditionalConformances:
-          return true;
-        case ExportabilityReason::Inheritance:
-          return isa<ProtocolDecl>(D);
-        default:
-          return false;
-      }
-    }();
-    if (!reportHere)
+  auto commonBehavior = where.behaviorForReferenceToOrigin(D, originKind);
+  if (commonBehavior == DiagnosticBehavior::Ignore)
+    return false;
+
+  auto fragileKind = where.getFragileFunctionKind();
+  switch (originKind) {
+  case DisallowedOriginKind::None:
+    // The decl does not come from a source that needs to be checked for
+    // exportability.
+    return false;
+
+  case DisallowedOriginKind::NonPublicImport:
+  case DisallowedOriginKind::InternalBridgingHeaderImport:
+    // With a few exceptions, access levels from imports are diagnosed during
+    // access checking and should be skipped here.
+    if (!shouldDiagnoseDeclAccess(D, where,
+          originKind == DisallowedOriginKind::InternalBridgingHeaderImport))
       return false;
+    break;
+
+  case DisallowedOriginKind::MissingImport:
+    // Some diagnostics emitted with the `MemberImportVisibility` feature
+    // enabled subsume these diagnostics.
+    if (ctx.LangOpts.hasFeature(Feature::MemberImportVisibility,
+                                /*allowMigration=*/true) &&
+        SF)
+      return false;
+    break;
+
+  case DisallowedOriginKind::SPIOnly:
+    // Availability attributes referring to availability domains from modules
+    // that are imported @_spiOnly in a -library-level=api will not be printed
+    // in the public swiftinterface of the module and should therefore not be
+    // diagnosed for exportability.
+    if (reason && reason == ExportabilityReason::AvailableAttribute &&
+        ctx.LangOpts.LibraryLevel == LibraryLevel::API)
+      return false;
+    break;
+
+  case DisallowedOriginKind::SPIImported:
+  case DisallowedOriginKind::SPILocal:
+  case DisallowedOriginKind::ImplementationOnly:
+  case DisallowedOriginKind::FragileCxxAPI:
+  case DisallowedOriginKind::ImplementationOnlyMemoryLayout:
+    break;
   }
-
-  if (originKind == DisallowedOriginKind::None)
-    return false;
-
-  // Some diagnostics emitted with the `MemberImportVisibility` feature enabled
-  // subsume these diagnostics.
-  if (originKind == DisallowedOriginKind::MissingImport &&
-      ctx.LangOpts.hasFeature(Feature::MemberImportVisibility,
-                              /*allowMigration=*/true) &&
-      SF)
-    return false;
 
   if (auto accessor = dyn_cast<AccessorDecl>(D)) {
     // Only diagnose accessors if their disallowed origin kind differs from
@@ -291,7 +428,6 @@ static bool diagnoseValueDeclRefExportability(SourceLoc loc, const ValueDecl *D,
       return false;
   }
 
-  auto fragileKind = where.getFragileFunctionKind();
   if (fragileKind.kind == FragileFunctionKind::None) {
     DiagnosticBehavior limit = downgradeToWarning == DowngradeToWarning::Yes
                              ? DiagnosticBehavior::Warning
@@ -300,21 +436,45 @@ static bool diagnoseValueDeclRefExportability(SourceLoc loc, const ValueDecl *D,
                        static_cast<unsigned>(*reason),
                        definingModule->getName(),
                        static_cast<unsigned>(originKind))
-        .limitBehavior(limit);
+        .limitBehavior(limit.merge(commonBehavior));
 
     D->diagnose(diag::kind_declared_here, D->getDescriptiveKind());
-  } else {
-    // Only implicitly imported decls should be reported as a warning,
-    // and only for language versions below Swift 6.
-    assert(downgradeToWarning == DowngradeToWarning::No ||
-           originKind == DisallowedOriginKind::MissingImport &&
-           "Only implicitly imported decls should be reported as a warning.");
 
+    // Suggest fixes for references from class properties in embedded mode.
+    if (reason == ExportabilityReason::
+            ImplicitlyPublicVarDeclMissingAttribute ||
+        reason == ExportabilityReason::
+            ImplicitlyPublicVarDeclMissingAttributeAndDeinit) {
+      // Require @_implementationOnly on the property.
+      ctx.Diags.diagnose(loc,
+          diag::embedded_class_property_requires_implementation_only);
+    }
+
+    if (reason == ExportabilityReason::
+            ImplicitlyPublicVarDeclMissingDeinit ||
+        reason == ExportabilityReason::
+            ImplicitlyPublicVarDeclMissingAttributeAndDeinit) {
+      // Require @export(interface) deinit on the class.
+      auto *parentClass = dyn_cast_or_null<ClassDecl>(DC->getAsDecl());
+      if (parentClass) {
+        auto inFlight = parentClass->diagnose(
+            diag::embedded_classes_require_export_interface_deinit);
+
+        auto insertLoc = parentClass->getBraces().End;
+        StringRef insertIndent =
+          Lexer::getIndentationForLine(ctx.SourceMgr, insertLoc);
+        std::string fixit = (insertIndent + "@export(interface)\n" +
+                             insertIndent + "deinit {}\n").str();
+        inFlight.fixItInsert(insertLoc, fixit);
+      }
+    }
+  } else {
     ctx.Diags.diagnose(loc, diag::inlinable_decl_ref_from_hidden_module, D,
                        fragileKind.getSelector(), definingModule->getName(),
                        static_cast<unsigned>(originKind))
-        .warnUntilSwiftVersionIf(downgradeToWarning == DowngradeToWarning::Yes,
-                                 6);
+        .warnUntilLanguageModeIf(downgradeToWarning == DowngradeToWarning::Yes,
+                                 LanguageMode::v6)
+        .limitBehaviorIfMorePermissive(commonBehavior);
 
     if (originKind == DisallowedOriginKind::MissingImport &&
         downgradeToWarning == DowngradeToWarning::Yes)
@@ -330,8 +490,11 @@ static bool diagnoseValueDeclRefExportability(SourceLoc loc, const ValueDecl *D,
     ctx.Diags.diagnose(import->importLoc,
                        diag::decl_import_via_here, D,
                        import->accessLevel,
-                       import->module.importedModule);
+                       import->module.importedModule,
+                       import->module.importedModule
+                         ->isClangBridgingHeaderImportModule());
   }
+  noteImportForInternalBridgingHeaderOrigin(D, where, originKind);
 
   return true;
 }
@@ -384,27 +547,31 @@ TypeChecker::diagnoseConformanceExportability(SourceLoc loc,
       });
 
   auto originKind = getDisallowedOriginKind(ext, where);
-  if (originKind == DisallowedOriginKind::None)
+  auto commonBehavior =
+      where.behaviorForReferenceToOrigin(/*D=*/nullptr, originKind);
+  if (commonBehavior == DiagnosticBehavior::Ignore)
     return false;
 
   auto reason = where.getExportabilityReason();
   if (!reason.has_value())
     reason = ExportabilityReason::General;
 
-  ctx.Diags.diagnose(loc, diag::conformance_from_implementation_only_module,
-                     rootConf->getType(),
-                     rootConf->getProtocol()->getName(),
-                     static_cast<unsigned>(*reason),
-                     M->getName(),
-                     static_cast<unsigned>(originKind))
-      .warnUntilSwiftVersionIf((warnIfConformanceUnavailablePreSwift6 &&
-                                originKind != DisallowedOriginKind::SPIOnly &&
-                                originKind != DisallowedOriginKind::NonPublicImport) ||
-                               originKind == DisallowedOriginKind::MissingImport,
-                               6);
+  ctx.Diags
+      .diagnose(loc, diag::conformance_from_implementation_only_module,
+                rootConf->getType(), rootConf->getProtocol()->getName(),
+                static_cast<unsigned>(*reason), M->getName(),
+                static_cast<unsigned>(originKind))
+      .warnUntilLanguageModeIf(
+          (warnIfConformanceUnavailablePreSwift6 &&
+           originKind != DisallowedOriginKind::SPIOnly &&
+           originKind != DisallowedOriginKind::NonPublicImport) ||
+              originKind == DisallowedOriginKind::MissingImport,
+          LanguageMode::v6)
+      .limitBehaviorIfMorePermissive(commonBehavior);
 
-  if (originKind == DisallowedOriginKind::MissingImport &&
-      !ctx.LangOpts.isSwiftVersionAtLeast(6))
+  if (!ctx.LangOpts.hasFeature(Feature::StrictAccessControl) &&
+      originKind == DisallowedOriginKind::MissingImport &&
+      !ctx.isLanguageModeAtLeast(LanguageMode::v6))
     addMissingImport(loc, ext, where);
 
   // If limited by an import, note which one.
@@ -416,8 +583,11 @@ TypeChecker::diagnoseConformanceExportability(SourceLoc loc,
     ctx.Diags.diagnose(limitImport->importLoc,
                        diag::decl_import_via_here, ext,
                        limitImport->accessLevel,
-                       limitImport->module.importedModule);
+                       limitImport->module.importedModule,
+                       limitImport->module.importedModule
+                         ->isClangBridgingHeaderImportModule());
   }
+  noteImportForInternalBridgingHeaderOrigin(ext, where, originKind);
 
   return true;
 }

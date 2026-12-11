@@ -230,10 +230,23 @@ public:
   Demangle::NodePointer getDemangling(Demangle::Demangler &Dem) const;
 
   /// Build the mangled name from this TypeRef.
-  std::optional<std::string> mangle(Demangle::Demangler &Dem) const;
+  std::optional<std::string>
+  mangle(Demangle::Demangler &Dem,
+         Mangle::ManglingFlavor Flavor = Mangle::ManglingFlavor::Default) const;
 
   bool isConcrete() const;
   bool isConcreteAfterSubstitutions(const GenericArgumentMap &Subs) const;
+
+  /// Compare this TypeRef to \p Other structurally, recursing into their
+  /// operands rather than comparing pointers. TypeRefs allocated by the same
+  /// TypeRefBuilder are already uniqued (see FIND_OR_CREATE_TYPEREF), so
+  /// pointer equality is sufficient for those; this is for comparing
+  /// TypeRefs coming from different builders, e.g. in tests.
+  bool deepEquals(const TypeRef &Other) const;
+
+  /// Equivalent to lhs->deepEquals(*rhs), except either argument may
+  /// be null; two null pointers compare equal.
+  static bool deepEquals(const TypeRef *lhs, const TypeRef *rhs);
 
   const TypeRef *subst(TypeRefBuilder &Builder,
                        const GenericArgumentMap &Subs) const;
@@ -731,6 +744,64 @@ public:
   }
 };
 
+class SymbolicExtendedExistentialTypeRef final : public TypeRef {
+  const ProtocolCompositionTypeRef *Protocol;
+  std::vector<TypeRefRequirement> Requirements;
+  std::vector<const TypeRef *> Arguments;
+  ExtendedExistentialTypeShapeFlags Flags;
+
+  static TypeRefID Profile(const ProtocolCompositionTypeRef *Protocol,
+                           llvm::ArrayRef<TypeRefRequirement> Requirements,
+                           llvm::ArrayRef<const TypeRef *> Arguments,
+                           ExtendedExistentialTypeShapeFlags Flags) {
+    TypeRefID ID;
+    ID.addPointer(Protocol);
+    for (auto reqt : Requirements) {
+      ID.addPointer(reqt.getFirstType());
+      if (reqt.getKind() != RequirementKind::Layout)
+        ID.addPointer(reqt.getSecondType());
+      else
+        ID.addInteger(
+            unsigned(0)); // FIXME: Layout constraints aren't implemented yet
+      ID.addInteger(unsigned(reqt.getKind()));
+    }
+
+    for (auto &Arg : Arguments)
+      ID.addPointer(Arg);
+    return ID;
+  }
+
+public:
+  SymbolicExtendedExistentialTypeRef(
+      const ProtocolCompositionTypeRef *Protocol,
+      llvm::ArrayRef<TypeRefRequirement> Requirements,
+      llvm::ArrayRef<const TypeRef *> Args,
+      ExtendedExistentialTypeShapeFlags Flags)
+      : TypeRef(TypeRefKind::SymbolicExtendedExistential), Protocol(Protocol),
+        Requirements(Requirements), Arguments(Args), Flags(Flags) {}
+
+  template <typename Allocator>
+  static const SymbolicExtendedExistentialTypeRef *
+  create(Allocator &A, const ProtocolCompositionTypeRef *Protocol,
+         llvm::ArrayRef<TypeRefRequirement> Requirements,
+         llvm::ArrayRef<const TypeRef *> Args,
+         ExtendedExistentialTypeShapeFlags Flags) {
+    FIND_OR_CREATE_TYPEREF(A, SymbolicExtendedExistentialTypeRef, Protocol,
+                           Requirements, Args, Flags);
+  }
+
+  const ProtocolCompositionTypeRef *getProtocol() const { return Protocol; }
+  llvm::ArrayRef<TypeRefRequirement> getRequirements() const {
+    return Requirements;
+  }
+  llvm::ArrayRef<const TypeRef *> getArguments() const { return Arguments; }
+  ExtendedExistentialTypeShapeFlags getFlags() const { return Flags; }
+
+  static bool classof(const TypeRef *TR) {
+    return TR->getKind() == TypeRefKind::SymbolicExtendedExistential;
+  }
+};
+
 class MetatypeTypeRef final : public TypeRef {
   const TypeRef *InstanceType;
   bool WasAbstract;
@@ -1209,6 +1280,34 @@ public:
 
   static bool classof(const TypeRef *TR) {
     return TR->getKind() == TypeRefKind::BuiltinFixedArray;
+  }
+};
+
+class BuiltinBorrowTypeRef final : public TypeRef {
+  const TypeRef *Referent;
+
+  static TypeRefID Profile(const TypeRef *Referent) {
+    TypeRefID ID;
+    ID.addPointer(Referent);
+    return ID;
+  }
+
+public:
+  BuiltinBorrowTypeRef(const TypeRef *Referent)
+    : TypeRef(TypeRefKind::BuiltinBorrow), Referent(Referent) {}
+
+  template <typename Allocator>
+  static const BuiltinBorrowTypeRef *create(Allocator &A,
+                                                const TypeRef *Referent) {
+    FIND_OR_CREATE_TYPEREF(A, BuiltinBorrowTypeRef, Referent);
+  }
+
+  const TypeRef *getReferentType() const {
+    return Referent;
+  }
+
+  static bool classof(const TypeRef *TR) {
+    return TR->getKind() == TypeRefKind::BuiltinBorrow;
   }
 };
 

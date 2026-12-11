@@ -18,6 +18,7 @@
 #ifndef SWIFT_AST_SILOPTIONS_H
 #define SWIFT_AST_SILOPTIONS_H
 
+#include "swift/AST/AttrKind.h"
 #include "swift/Basic/FunctionBodySkipping.h"
 #include "swift/Basic/OptimizationMode.h"
 #include "swift/Basic/OptionSet.h"
@@ -26,6 +27,7 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Remarks/RemarkFormat.h"
 #include <climits>
+#include <optional>
 #include <string>
 
 namespace swift {
@@ -45,14 +47,17 @@ enum class CopyPropagationOption : uint8_t {
   // Do not add any copy propagation passes.
   Off = 0,
 
-  // Only add the copy propagation passes requested by other flags, currently
-  // just -enable-ossa-modules.
+  // Only add the copy propagation passes requested by other flags.
   RequestedPassesOnly,
 
-  // Add all relevant copy propagation passes.  If a setting, e.g.
-  // -enable-ossa-modules, requests to add copy propagation to the pipeline, do
-  // so.
-  On
+  // Run copy propagation during optimized builds only.
+  //
+  // If a setting, requests to add copy propagation
+  // to the performance pipeline, do so.
+  Optimizing,
+
+  // Run copy propagation during all builds and whenever requested.
+  Always
 };
 
 enum class DestroyHoistingOption : uint8_t {
@@ -90,11 +95,8 @@ public:
   /// observable end of lexical scope.
   LexicalLifetimesOption LexicalLifetimes = LexicalLifetimesOption::On;
 
-  /// Whether to run SIL copy propagation to shorten object lifetime in whatever
-  /// optimization pipeline is currently used.
-  ///
-  /// When this is 'On' the pipeline has default behavior.
-  CopyPropagationOption CopyPropagation = CopyPropagationOption::On;
+  /// Controls when to run SIL copy propagation, which shortens object lifetimes
+  CopyPropagationOption CopyPropagation = CopyPropagationOption::Optimizing;
 
   /// Whether to run the DestroyAddrHoisting pass.
   ///
@@ -107,10 +109,6 @@ public:
   /// Controls whether specific OSSA optimizations are run. For benchmarking
   /// purposes.
   bool EnableOSSAOptimizations = true;
-
-  /// Controls whether to turn on speculative devirtualization.
-  /// It is turned off by default.
-  bool EnableSpeculativeDevirtualization = false;
 
   /// Controls whether to emit actor data-race checks.
   bool EnableActorDataRaceChecks = false;
@@ -153,6 +151,9 @@ public:
   /// Enables SIL-level diagnostics for NonescapableTypes.
   bool EnableLifetimeDependenceDiagnostics = true;
 
+  /// Enables the LifetimeResolution passes and infrastructure.
+  bool EnableLifetimeResolution = false;
+
   /// Enable diagnostics requiring WMO (for @noLocks, @noAllocation
   /// annotations, Embedded Swift, and class specialization). SourceKit is the
   /// only consumer that has this disabled today (as it disables WMO
@@ -161,9 +162,6 @@ public:
 
   /// Controls whether or not paranoid verification checks are run.
   bool VerifyAll = false;
-
-  /// Verify ownership after every pass.
-  bool VerifyOwnershipAll = false;
 
   /// If true, no SIL verification is done at all.
   bool VerifyNone = false;
@@ -188,23 +186,12 @@ public:
   /// and go from OSSA to non-ownership SIL.
   bool StopOptimizationBeforeLoweringOwnership = false;
 
-  /// Do we always serialize SIL in OSSA form?
-  ///
-  /// If this is disabled we do not serialize in OSSA form when optimizing.
-  bool EnableOSSAModules = true;
-
   /// Allow recompilation of a non-OSSA module to an OSSA module when imported
   /// from another OSSA module.
   bool EnableRecompilationToOSSAModule = false;
 
   /// If set to true, compile with the SIL Opaque Values enabled.
   bool EnableSILOpaqueValues = false;
-
-  /// Introduce linear OSSA lifetimes after SILGen
-  bool OSSACompleteLifetimes = true;
-
-  /// Verify linear OSSA lifetimes throughout OSSA pipeline.
-  bool OSSAVerifyComplete = false;
 
   /// Enable pack metadata stack "promotion".
   ///
@@ -217,6 +204,15 @@ public:
 
   /// Whether to skip declarations that are internal to the module.
   bool SkipNonExportableDecls = false;
+
+  /// The minimum access level of declarations printed into the generated C++
+  /// header, if it is set and the header has C++ content. The members that
+  /// the header references must be kept even when nothing in Swift uses them.
+  std::optional<AccessLevel> CxxHeaderMinAccess;
+
+  /// Whether the generated C++ header only prints declarations that are
+  /// '@_expose(Cxx)' or are members of such types.
+  bool CxxHeaderRequiresExposeAttr = false;
 
   /// Optimization mode being used.
   OptimizationMode OptMode = OptimizationMode::NotSet;
@@ -262,9 +258,6 @@ public:
   /// (-sil-based-debuginfo).
   std::string SILOutputFileNameForDebugging;
 
-  /// If set to true, compile with the SIL Ownership Model enabled.
-  bool VerifySILOwnership = true;
-
   /// Assume that code will be executed in a single-threaded environment.
   bool AssumeSingleThreaded = false;
 
@@ -308,13 +301,13 @@ public:
   /// Are we building in embedded Swift + -no-allocations?
   bool NoAllocations = false;
 
-  /// Should we use the experimental Swift based closure-specialization
-  /// optimization pass instead of the existing C++ one.
-  bool EnableExperimentalSwiftBasedClosureSpecialization = false;
-
   /// The name of the file to which the backend should save optimization
   /// records.
   std::string OptRecordFile;
+
+  /// The names of the auxiliar files to which the backend should save optimization
+  /// records for the remaining (other than the main one) LLVMModules.
+  std::vector<std::string> AuxOptRecordFiles;
 
   /// The regex that filters the passes that should be saved to the optimization
   /// records.
@@ -322,6 +315,9 @@ public:
 
   /// The format used for serializing remarks (default: YAML)
   llvm::remarks::Format OptRecordFormat = llvm::remarks::Format::YAML;
+
+  /// Whether to apply _assemblyVision to all functions.
+  bool EnableGlobalAssemblyVision = false;
 
   /// Are there any options that indicate that functions should not be preserved
   /// for the debugger?
@@ -331,16 +327,23 @@ public:
   /// optimizer.
   bool UseAggressiveReg2MemForCodeSize = true;
 
-  /// Enable enforcement of lifetime dependencies on addressable arguments.
-  /// Temporarily used to bootstrap the AddressableParameters feature.
-  bool EnableAddressDependencies = true;
-
   // Whether to allow merging traps and cond_fails.
   bool MergeableTraps = false;
 
   /// Whether the @yield_once_2 convention is used by accessors added with the
-  /// CoroutineAccessors feature (i.e. read2/modify2).
+  /// CoroutineAccessors feature (i.e. yielding borrow/mutate).
   bool CoroutineAccessorsUseYieldOnce2 = false;
+
+  /// Abort if SIL region isolation detects an unknown pattern.
+  /// For compiler developers only.
+  bool AbortOnUnknownRegionIsolationPatternError = false;
+
+  /// Emit notes explaining why a disconnected value ended up in an isolated
+  /// region, for the SendNonSendable diagnostic. When true, isolation-history
+  /// is enabled for every function in the module; when false, only functions
+  /// carrying @diagnose(RegionIsolationIsolationHistory, as: <not ignored>)
+  /// participate. Defaults to false.
+  bool EmitIsolationHistory = false;
 
   SILOptions() {}
 

@@ -12,7 +12,6 @@
 
 #include "AsyncRefactoring.h"
 #include "Utils.h"
-#include "swift/Basic/Assertions.h"
 
 using namespace swift;
 using namespace swift::refactoring::asyncrefactorings;
@@ -54,7 +53,7 @@ void CallbackClassifier::classifyInto(
 }
 
 bool CallbackClassifier::tryClassifyNode(ASTNode Node) {
-  auto *Statement = Node.dyn_cast<Stmt *>();
+  auto *Statement = dyn_cast<Stmt *>(Node);
   if (!Statement)
     return false;
 
@@ -178,9 +177,10 @@ CallbackClassifier::classifyCallbackCondition(const CallbackCondition &Cond,
 
   // If the condition involves a refutable pattern, we can't currently handle
   // it.
-  if (Cond.BindPattern && Cond.BindPattern->isRefutablePattern())
+  if (Cond.BindPattern &&
+      Cond.BindPattern->isRefutablePattern(/*allowIsPatternCoercion*/ true)) {
     return std::nullopt;
-
+  }
   auto *SubjectParam = dyn_cast<ParamDecl>(Cond.Subject);
   if (!SubjectParam)
     return std::nullopt;

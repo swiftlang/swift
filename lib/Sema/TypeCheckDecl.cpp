@@ -17,12 +17,13 @@
 #include "TypeCheckDecl.h"
 #include "CodeSynthesis.h"
 #include "DerivedConformance/DerivedConformance.h"
+#include "LiteralExpressionFolding.h"
 #include "MiscDiagnostics.h"
 #include "TypeCheckAccess.h"
 #include "TypeCheckAvailability.h"
 #include "TypeCheckBitwise.h"
+#include "TypeCheckCOM.h"
 #include "TypeCheckConcurrency.h"
-#include "TypeCheckInvertible.h"
 #include "TypeCheckObjC.h"
 #include "TypeCheckType.h"
 #include "TypeChecker.h"
@@ -32,14 +33,12 @@
 #include "swift/AST/ASTWalker.h"
 #include "swift/AST/AccessScope.h"
 #include "swift/AST/Attr.h"
-#include "swift/AST/AvailabilityInference.h"
 #include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/DiagnosticsParse.h"
 #include "swift/AST/ExistentialLayout.h"
 #include "swift/AST/Expr.h"
-#include "swift/AST/ForeignErrorConvention.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/Initializer.h"
 #include "swift/AST/NameLookup.h"
@@ -52,13 +51,12 @@
 #include "swift/AST/Type.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/AST/TypeWalker.h"
+#include "swift/AST/Types.h"
+#include "swift/AST/YieldList.h"
 #include "swift/Basic/Assertions.h"
-#include "swift/Basic/Defer.h"
 #include "swift/Bridging/ASTGen.h"
 #include "swift/ClangImporter/ClangModule.h"
 #include "swift/Sema/IDETypeChecking.h"
-#include "swift/Serialization/SerializedModuleLoader.h"
-#include "swift/Strings.h"
 #include "swift/Subsystems.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APInt.h"
@@ -67,14 +65,21 @@
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/Twine.h"
-#include "llvm/Support/Compiler.h"
-#include "llvm/Support/DJB.h"
 
 using namespace swift;
 
 #define DEBUG_TYPE "TypeCheckDecl"
 
 namespace {
+
+/// Whether expr is a literal of a kind that can serve as an enum raw value
+/// (i.e. one handled by RawValueKey). This excludes literals such as `#file`
+/// and other magic identifiers and regex literals, which are not valid raw
+/// values.
+static bool isValidEnumRawValueLiteral(const LiteralExpr *expr) {
+  return isa<IntegerLiteralExpr>(expr) || isa<FloatLiteralExpr>(expr) ||
+         isa<StringLiteralExpr>(expr) || isa<BooleanLiteralExpr>(expr);
+}
 
 /// Used during enum raw value checking to identify duplicate raw values.
 /// Character, string, float, and integer literals are all keyed by value.
@@ -83,7 +88,7 @@ struct RawValueKey {
   enum class Kind : uint8_t {
     String, Float, Int, Bool, Tombstone, Empty
   } kind;
-  
+
   struct IntValueTy {
     uint64_t v0;
     uint64_t v1;
@@ -109,7 +114,7 @@ struct RawValueKey {
     FloatValueTy floatValue;
     bool boolValue;
   };
-  
+
   explicit RawValueKey(LiteralExpr *expr) {
     switch (expr->getKind()) {
     case ExprKind::IntegerLiteral:
@@ -153,13 +158,13 @@ struct RawValueKey {
       llvm_unreachable("not a valid literal expr for raw value");
     }
   }
-  
+
   explicit RawValueKey(Kind k) : kind(k) {
     assert((k == Kind::Tombstone || k == Kind::Empty)
            && "this ctor is only for creating DenseMap special values");
   }
 };
-  
+
 /// Used during enum raw value checking to identify the source of a raw value,
 /// which may have been derived by auto-incrementing, for diagnostic purposes.
 struct RawValueSource {
@@ -229,7 +234,7 @@ public:
     llvm_unreachable("Unhandled RawValueKey in switch.");
   }
 };
-  
+
 } // namespace llvm
 
 static bool canSkipCircularityCheck(NominalTypeDecl *decl) {
@@ -267,7 +272,7 @@ HasCircularRawValueRequest::evaluate(Evaluator &evaluator,
   if (canSkipCircularityCheck(decl) || !decl->hasRawType())
     return false;
 
-  auto *inherited = decl->getRawType()->getEnumOrBoundGenericEnum();
+  auto *inherited = decl->getRawType()->getEnumDecl();
   if (!inherited)
     return false;
 
@@ -315,7 +320,7 @@ static bool inferFinalAndDiagnoseIfNeeded(ValueDecl *D, ClassDecl *cls,
   if (D->getFormalAccess() == AccessLevel::Open) {
     auto &context = D->getASTContext();
     auto diagID = diag::implicitly_final_cannot_be_open;
-    if (!context.isSwiftVersionAtLeast(5))
+    if (!context.isLanguageModeAtLeast(LanguageMode::v5))
       diagID = diag::implicitly_final_cannot_be_open_swift4;
     auto inFlightDiag = context.Diags.diagnose(D, diagID,
                                     static_cast<unsigned>(reason.value()));
@@ -337,7 +342,7 @@ static bool doesAccessorNeedDynamicAttribute(AccessorDecl *accessor) {
   case AccessorKind::Get: {
     auto readImpl = storage->getReadImpl();
     if (!isObjC &&
-        (readImpl == ReadImplKind::Read || readImpl == ReadImplKind::Read2 ||
+        (readImpl == ReadImplKind::Read || readImpl == ReadImplKind::YieldingBorrow ||
          readImpl == ReadImplKind::Address))
       return false;
     return storage->isDynamic();
@@ -348,7 +353,7 @@ static bool doesAccessorNeedDynamicAttribute(AccessorDecl *accessor) {
   case AccessorKind::Set: {
     auto writeImpl = storage->getWriteImpl();
     if (!isObjC && (writeImpl == WriteImplKind::Modify ||
-                    writeImpl == WriteImplKind::Modify2 ||
+                    writeImpl == WriteImplKind::YieldingMutate ||
                     writeImpl == WriteImplKind::MutableAddress ||
                     writeImpl == WriteImplKind::StoredWithObservers))
       return false;
@@ -358,8 +363,8 @@ static bool doesAccessorNeedDynamicAttribute(AccessorDecl *accessor) {
     if (!isObjC && storage->getReadImpl() == ReadImplKind::Read)
       return storage->isDynamic();
     return false;
-  case AccessorKind::Read2:
-    if (!isObjC && storage->getReadImpl() == ReadImplKind::Read2)
+  case AccessorKind::YieldingBorrow:
+    if (!isObjC && storage->getReadImpl() == ReadImplKind::YieldingBorrow)
       return storage->isDynamic();
     return false;
   case AccessorKind::Modify: {
@@ -367,8 +372,8 @@ static bool doesAccessorNeedDynamicAttribute(AccessorDecl *accessor) {
       return storage->isDynamic();
     return false;
   }
-  case AccessorKind::Modify2: {
-    if (!isObjC && storage->getWriteImpl() == WriteImplKind::Modify2)
+  case AccessorKind::YieldingMutate: {
+    if (!isObjC && storage->getWriteImpl() == WriteImplKind::YieldingMutate)
       return storage->isDynamic();
     return false;
   }
@@ -390,6 +395,9 @@ static bool doesAccessorNeedDynamicAttribute(AccessorDecl *accessor) {
     return false;
   case AccessorKind::Init:
     return false;
+  case AccessorKind::Borrow:
+  case AccessorKind::Mutate:
+    return false;
   }
   llvm_unreachable("covered switch");
 }
@@ -406,11 +414,12 @@ InitKindRequest::evaluate(Evaluator &evaluator, ConstructorDecl *decl) const {
       if (auto classDecl = dyn_cast<ClassDecl>(nominal)) {
         if (classDecl->isAnyActor()) {
           // For an actor "convenience" is not required, but we'll honor it.
-          diags.diagnose(decl->getLoc(),
-                diag::no_convenience_keyword_init, "actors")
-            .fixItRemove(convenAttr->getLocation())
-            .warnInSwiftInterface(dc)
-            .warnUntilSwiftVersion(6);
+          diags
+              .diagnose(decl->getLoc(), diag::no_convenience_keyword_init,
+                        "actors")
+              .fixItRemove(convenAttr->getLocation())
+              .warnInSwiftInterface(dc)
+              .warnUntilLanguageMode(LanguageMode::v6);
 
         } else { // not an actor
           // Forbid convenience inits on Foreign CF types, as Swift does not yet
@@ -525,7 +534,7 @@ BodyInitKindRequest::evaluate(Evaluator &evaluator,
       // Don't walk into further nominal decls.
       return Action::SkipNodeIf(isa<NominalTypeDecl>(D));
     }
-    
+
     PreWalkResult<Expr *> walkToExprPre(Expr *E) override {
       // Don't walk into closures.
       if (isa<ClosureExpr>(E))
@@ -538,7 +547,7 @@ BodyInitKindRequest::evaluate(Evaluator &evaluator,
 
       auto *argList = apply->getArgs();
       auto Callee = apply->getSemanticFn();
-      
+
       Expr *arg;
 
       if (isa<OtherConstructorDeclRefExpr>(Callee)) {
@@ -574,13 +583,13 @@ BodyInitKindRequest::evaluate(Evaluator &evaluator,
         auto loc = declRef->getLoc();
         if (name.isSimpleName(ctx.Id_self)) {
           auto *otherSelfDecl =
-            ASTScope::lookupSingleLocalDecl(Decl->getParentSourceFile(),
-                                            name.getFullName(), loc);
+            ASTScope::lookupSingleLocalDecl(Decl->getParentSourceFile(), name,
+                                            loc);
           if (otherSelfDecl == Decl->getImplicitSelfDecl())
             myKind = BodyInitKind::Delegating;
         }
       }
-      
+
       if (myKind == BodyInitKind::None)
         return Action::Continue(E);
 
@@ -638,7 +647,7 @@ BodyInitKindRequest::evaluate(Evaluator &evaluator,
       // be delegating because, well, we don't know the layout.
       // A dynamic replacement is permitted to be non-delegating.
       if (NTD->isResilient() ||
-          (ctx.isSwiftVersionAtLeast(5) &&
+          (ctx.isLanguageModeAtLeast(LanguageMode::v5) &&
            !decl->getAttrs().getAttribute<DynamicReplacementAttr>())) {
         if (decl->getParentModule() != NTD->getParentModule())
           Kind = BodyInitKind::Delegating;
@@ -767,7 +776,7 @@ PrimaryAssociatedTypesRequest::evaluate(Evaluator &evaluator,
 
     decl->lookupQualified(ArrayRef<NominalTypeDecl *>(decl),
                           DeclNameRef(pair.first), decl->getLoc(),
-                          NL_QualifiedDefault | NL_OnlyTypes,
+                          {NLFlags::QualifiedDefault, NLFlags::OnlyTypes},
                           result);
 
     AssociatedTypeDecl *bestAssocType = nullptr;
@@ -840,7 +849,7 @@ IsFinalRequest::evaluate(Evaluator &evaluator, ValueDecl *decl) const {
           if (VD->getFormalAccess() == AccessLevel::Open) {
             auto &context = decl->getASTContext();
             auto diagID = diag::implicitly_final_cannot_be_open;
-            if (!context.isSwiftVersionAtLeast(5))
+            if (!context.isLanguageModeAtLeast(LanguageMode::v5))
               diagID = diag::implicitly_final_cannot_be_open_swift4;
             auto inFlightDiag =
               context.Diags.diagnose(decl, diagID,
@@ -856,8 +865,16 @@ IsFinalRequest::evaluate(Evaluator &evaluator, ValueDecl *decl) const {
     }
 
     case DeclKind::Func: {
+      auto *FD = cast<FuncDecl>(decl);
+
+      // Distributed actor methods are effectively final because actors don't allow subclassing.
+      // We enable this inference just in Embedded for now, but could enable globally perhaps.
+      if (cls->isDistributedActor() &&
+          decl->getASTContext().LangOpts.hasFeature(Feature::Embedded))
+        return true;
+
       // Methods declared 'static' are final.
-      auto staticSpelling = cast<FuncDecl>(decl)->getStaticSpelling();
+      auto staticSpelling = FD->getStaticSpelling();
       if (inferFinalAndDiagnoseIfNeeded(decl, cls, explicitFinalAttr,
                                         staticSpelling))
         return true;
@@ -874,9 +891,13 @@ IsFinalRequest::evaluate(Evaluator &evaluator, ValueDecl *decl) const {
 
           case AccessorKind::Read:
           case AccessorKind::Modify:
+          case AccessorKind::YieldingBorrow:
+          case AccessorKind::YieldingMutate:
           case AccessorKind::Get:
           case AccessorKind::DistributedGet:
-          case AccessorKind::Set: {
+          case AccessorKind::Set:
+          case AccessorKind::Borrow:
+          case AccessorKind::Mutate: {
             // Coroutines and accessors are final if their storage is.
             auto storage = accessor->getStorage();
             if (storage->isFinal())
@@ -939,12 +960,16 @@ IsStaticRequest::evaluate(Evaluator &evaluator, FuncDecl *decl) const {
 bool
 IsDynamicRequest::evaluate(Evaluator &evaluator, ValueDecl *decl) const {
   // ABI-only decls get this from their API decl.
-  auto abiRole = ABIRoleInfo(decl);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return abiRole.getCounterpart()->isDynamic();
+  if (auto *api = ABIRoleInfo(decl).getAPICounterpart())
+    return api->isDynamic();
 
   // If we can't infer dynamic here, don't.
   if (!DeclAttribute::canAttributeAppearOnDecl(DeclAttrKind::Dynamic, decl))
+    return false;
+
+  // Embedded Swift does not support dynamic replacement, so nothing is
+  // 'dynamic'. An explicit 'dynamic' is diagnosed and ignored.
+  if (decl->getASTContext().LangOpts.hasFeature(Feature::Embedded))
     return false;
 
   // Add dynamic if -enable-implicit-dynamic was requested.
@@ -1037,12 +1062,18 @@ NeedsNewVTableEntryRequest::evaluate(Evaluator &evaluator,
   // Destructors always use a fixed vtable entry.
   if (isa<DestructorDecl>(decl))
     return false;
-  
+
   assert(isa<FuncDecl>(decl) || isa<ConstructorDecl>(decl));
 
   // Final members are always be called directly.
   // Dynamic methods are always accessed by objc_msgSend().
   if (decl->isFinal() || decl->shouldUseObjCDispatch() || decl->hasClangNode())
+    return false;
+
+  // Embedded Swift has no unspecialized generic code, so there is no single
+  // implementation to put in a vtable slot for a generic method. Such methods
+  // are dispatched statically instead.
+  if (decl->mustBeStaticallyDispatchedInEmbedded())
     return false;
 
   auto &ctx = dc->getASTContext();
@@ -1113,6 +1144,9 @@ NeedsNewVTableEntryRequest::evaluate(Evaluator &evaluator,
 /// Given the raw value literal expression for an enum case, produces the
 /// auto-incremented raw value for the subsequent case, or returns null if
 /// the value is not auto-incrementable.
+///
+/// The literal is implicit, but takes the case's location, so that a
+/// diagnostic about the value has somewhere to point.
 static LiteralExpr *getAutomaticRawValueExpr(AutomaticEnumValueKind valueKind,
                                              EnumElementDecl *forElt,
                                              LiteralExpr *prevValue) {
@@ -1124,13 +1158,13 @@ static LiteralExpr *getAutomaticRawValueExpr(AutomaticEnumValueKind valueKind,
     return nullptr;
 
   case AutomaticEnumValueKind::String:
-    return new (Ctx) StringLiteralExpr(forElt->getNameStr(), SourceLoc(),
+    return new (Ctx) StringLiteralExpr(forElt->getNameStr(), forElt->getLoc(),
                                               /*Implicit=*/true);
 
   case AutomaticEnumValueKind::Integer:
     // If there was no previous value, start from zero.
     if (!prevValue) {
-      return new (Ctx) IntegerLiteralExpr("0", SourceLoc(),
+      return new (Ctx) IntegerLiteralExpr("0", forElt->getLoc(),
                                                  /*Implicit=*/true);
     }
 
@@ -1165,9 +1199,9 @@ std::optional<AutomaticEnumValueKind>
 swift::computeAutomaticEnumValueKind(EnumDecl *ED) {
   Type rawTy = ED->getRawType();
   assert(rawTy && "Cannot compute value kind without raw type!");
-  
+
   if (ED->getGenericEnvironmentOfContext() != nullptr)
-    rawTy = ED->mapTypeIntoContext(rawTy);
+    rawTy = ED->mapTypeIntoEnvironment(rawTy);
 
   // Swift enums require that the raw type is convertible from one of the
   // primitive literal protocols.
@@ -1180,7 +1214,7 @@ swift::computeAutomaticEnumValueKind(EnumDecl *ED) {
     KnownProtocolKind::ExpressibleByUnicodeScalarLiteral,
     KnownProtocolKind::ExpressibleByExtendedGraphemeClusterLiteral,
   };
-  
+
   if (conformsToProtocol(KnownProtocolKind::ExpressibleByIntegerLiteral)) {
     return AutomaticEnumValueKind::Integer;
   } else if (conformsToProtocol(KnownProtocolKind::ExpressibleByStringLiteral)){
@@ -1194,14 +1228,114 @@ swift::computeAutomaticEnumValueKind(EnumDecl *ED) {
   }
 }
 
+static void
+diagnoseDuplicateRawValue(EnumDecl *ED, EnumElementDecl *elt,
+                          const RawValueSource &prevSource,
+                          EnumElementDecl *lastExplicitValueElt,
+                          std::optional<AutomaticEnumValueKind> valueKind) {
+  auto &Diags = ED->getASTContext().Diags;
+  const bool counting = valueKind == AutomaticEnumValueKind::Integer;
+
+  Diags.diagnose(elt->getRawValueUnchecked()->getLoc(),
+                 diag::enum_raw_value_not_unique);
+  if (lastExplicitValueElt != elt && counting)
+    Diags.diagnose(lastExplicitValueElt->getRawValueUnchecked()->getLoc(),
+                   diag::enum_raw_value_incrementing_from_here);
+
+  auto *foundElt = prevSource.sourceElt;
+  Diags.diagnose(foundElt->getRawValueUnchecked()->getLoc(),
+                 diag::enum_raw_value_used_here);
+  if (foundElt != prevSource.lastExplicitValueElt && counting) {
+    if (prevSource.lastExplicitValueElt)
+      Diags.diagnose(
+          prevSource.lastExplicitValueElt->getRawValueUnchecked()->getLoc(),
+          diag::enum_raw_value_incrementing_from_here);
+    else
+      Diags.diagnose(ED->getAllElements().front()->getLoc(),
+                     diag::enum_raw_value_incrementing_from_zero);
+  }
+}
+
+/// Drop a written raw value whose literal kind can never be one: a regex
+/// literal, a magic identifier such as #file, or an object literal. Diagnosing
+/// before type checking avoids a spurious conversion error, and clearing it
+/// lets the case fall back to an automatic value.
+static void dropUnusableRawValueLiteral(EnumElementDecl *elt) {
+  auto *litExpr = dyn_cast_or_null<LiteralExpr>(elt->getRawValueUnchecked());
+  if (!litExpr || isValidEnumRawValueLiteral(litExpr) ||
+      isa<NilLiteralExpr>(litExpr))
+    return;
+
+  elt->getASTContext().Diags.diagnose(litExpr->getLoc(),
+                                      diag::nonliteral_enum_case_raw_value);
+  elt->setRawValueExpr(nullptr);
+}
+
+/// Type-check an enum case's raw value expression against rawTy, installing the
+/// checked expression on the element when it succeeds.
+///
+/// Returns the type-checked expression to the caller.
+static Expr *typeCheckRawValueExpr(EnumDecl *ED, EnumElementDecl *elt,
+                                   Type rawTy) {
+  Expr *value = elt->getRawValueUnchecked();
+  if (TypeChecker::typeCheckExpression(
+          value, ED, /*contextualInfo=*/{rawTy, CTP_EnumCaseRawValue})) {
+    checkEnumElementActorIsolation(elt, value);
+    TypeChecker::checkEnumElementEffects(elt, value);
+    if (auto *seqExpr = dyn_cast<SequenceExpr>(value))
+      value = TypeChecker::foldSequence(seqExpr, ED);
+    elt->setRawValueExpr(value);
+  }
+  return value;
+}
+
+/// Reduce a type-checked raw value to a single literal, folding a
+/// constant integer expression like '1 + 1' down to '2'.
+///
+/// Takes the expression because the element must keep the original raw value as
+/// written.
+static LiteralExpr *reduceRawValueToLiteral(Expr *value, ASTContext &ctx,
+                                            bool foldIntegerRawValue) {
+  if (!foldIntegerRawValue)
+    return dyn_cast<LiteralExpr>(value);
+  return dyn_cast<LiteralExpr>(foldLiteralExpression(value, &ctx));
+}
+
+/// Synthesise the automatic value the case would have had, keeping the enum
+/// conforming. Null means none is available, and the caller must invalidate.
+static LiteralExpr *
+recoverWithAutomaticRawValue(EnumDecl *ED, EnumElementDecl *elt, Type rawTy,
+                             LiteralExpr *prevValue,
+                             std::optional<AutomaticEnumValueKind> &valueKind) {
+  if (!valueKind)
+    valueKind = computeAutomaticEnumValueKind(ED);
+  if (!valueKind)
+    return nullptr;
+
+  // getAutomaticRawValueExpr diagnoses and fails on a non-integer seed under
+  // integer numbering, so drop an unusable one rather than pass it on.
+  LiteralExpr *seed = prevValue;
+  if (*valueKind == AutomaticEnumValueKind::Integer &&
+      !isa_and_nonnull<IntegerLiteralExpr>(seed))
+    seed = nullptr;
+
+  Expr *automatic = getAutomaticRawValueExpr(*valueKind, elt, seed);
+  if (!automatic ||
+      !TypeChecker::typeCheckExpression(
+          automatic, ED, /*contextualInfo=*/{rawTy, CTP_EnumCaseRawValue}))
+    return nullptr;
+
+  elt->setRawValueExpr(automatic);
+  return dyn_cast<LiteralExpr>(automatic);
+}
+
 evaluator::SideEffect
-EnumRawValuesRequest::evaluate(Evaluator &eval, EnumDecl *ED,
-                               TypeResolutionStage stage) const {
+EnumRawValuesRequest::evaluate(Evaluator &eval, EnumDecl *ED) const {
   Type rawTy = ED->getRawType();
   if (!rawTy) {
     return std::make_tuple<>();
   }
-  
+
   // Avoid computing raw values for enum cases in swiftinterface files since raw
   // values are intentionally omitted from them (unless the enum is @objc).
   // Without bailing here, incorrect raw values can be automatically generated
@@ -1214,30 +1348,48 @@ EnumRawValuesRequest::evaluate(Evaluator &eval, EnumDecl *ED,
   }
 
   if (ED->getGenericEnvironmentOfContext() != nullptr)
-    rawTy = ED->mapTypeIntoContext(rawTy);
+    rawTy = ED->mapTypeIntoEnvironment(rawTy);
   if (rawTy->hasError())
     return std::make_tuple<>();
 
-  // Check the raw values of the cases.
+  // The sequence cursor until the assignment near the end of the body, and this
+  // element's own literal after it. The early continues leave it untouched, so
+  // it can predate the immediately preceding element.
   LiteralExpr *prevValue = nullptr;
+
+  // Snapshotted into uniqueRawValues and read back later for a different
+  // element, so it cannot be recomputed from the current one.
   EnumElementDecl *lastExplicitValueElt = nullptr;
 
   // Keep a map we can use to check for duplicate case values.
   llvm::SmallDenseMap<RawValueKey, RawValueSource, 8> uniqueRawValues;
 
-  // Make the raw member accesses explicit.
-  auto uncheckedRawValueOf = [](EnumElementDecl *EED) -> LiteralExpr * {
-    return EED->RawValueExpr;
-  };
+  // Queries that do not vary across elements. rawTy is fixed above, and the
+  // language option cannot change mid-request.
+  auto &ctx = ED->getASTContext();
+  auto &Diags = ctx.Diags;
+  const bool literalExprEnabled =
+      ctx.LangOpts.hasFeature(Feature::LiteralExpressions);
+  // Literal expressions are folded only for integer raw types; other raw types
+  // use the written literal directly.
+  const bool foldIntegerRawValue =
+      literalExprEnabled && rawTy->isStdlibInteger();
 
+  // Left empty until an element needs an automatic value. Emptiness gates the
+  // provenance notes on a duplicate, so do not compute this eagerly.
   std::optional<AutomaticEnumValueKind> valueKind;
   for (auto elt : ED->getAllElements()) {
     // If the element has been diagnosed up to now, skip it.
     if (elt->isInvalid())
       continue;
 
-    if (uncheckedRawValueOf(elt)) {
-      if (!uncheckedRawValueOf(elt)->isImplicit())
+    // Restored below if this element's written value turns out to be unusable.
+    auto *lastExplicitValueEltOnEntry = lastExplicitValueElt;
+
+    dropUnusableRawValueLiteral(elt);
+
+    if (elt->getRawValueUnchecked()) {
+      if (!elt->getRawValueUnchecked()->isImplicit())
         lastExplicitValueElt = elt;
     } else if (!ED->SemanticFlags.contains(EnumDecl::HasFixedRawValues)) {
       // Try to pull out the automatic enum value kind.  If that fails, bail.
@@ -1248,7 +1400,7 @@ EnumRawValuesRequest::evaluate(Evaluator &eval, EnumDecl *ED,
           return std::make_tuple<>();
         }
       }
-      
+
       // If the enum element has no explicit raw value, try to
       // autoincrement from the previous value, or start from zero if this
       // is the first element.
@@ -1259,29 +1411,40 @@ EnumRawValuesRequest::evaluate(Evaluator &eval, EnumDecl *ED,
       }
       elt->setRawValueExpr(nextValue);
     }
-    prevValue = uncheckedRawValueOf(elt);
-    assert(prevValue && "continued without setting raw value of enum case");
 
-    switch (stage) {
-    case TypeResolutionStage::Structural:
-      // We're only interested in computing the complete set of raw values,
-      // so we can skip type checking.
-      continue;
-    default:
-      // Continue on to type check the raw value.
-      break;
-    }
+    Expr *value = typeCheckRawValueExpr(ED, elt, rawTy);
 
-    
-    {
-      Expr *exprToCheck = prevValue;
-      if (TypeChecker::typeCheckExpression(
-              exprToCheck, ED,
-              /*contextualInfo=*/{rawTy, CTP_EnumCaseRawValue})) {
-        checkEnumElementActorIsolation(elt, exprToCheck);
-        TypeChecker::checkEnumElementEffects(elt, exprToCheck);
+    // Into a local, not prevValue: this can fail, and the recovery below needs
+    // prevValue intact so the automatic value continues the sequence.
+    LiteralExpr *reduced =
+        reduceRawValueToLiteral(value, ctx, foldIntegerRawValue);
+    if (!reduced) {
+      // The parser only screens out values that are syntactically non-literal,
+      // so it cannot catch a literal that stops being one during type checking.
+      // Diagnose those here.
+      if (value)
+        Diags.diagnose(
+            value->getLoc(), foldIntegerRawValue
+                                 ? diag::nonliteral_int_expr_enum_case_raw_value
+                                 : diag::nonliteral_enum_case_raw_value);
+
+      // The automatic-value path above ran before this element's raw value was
+      // known to be unusable, so recover by assigning an automatic value here.
+      reduced =
+          recoverWithAutomaticRawValue(ED, elt, rawTy, prevValue, valueKind);
+      if (!reduced) {
+        elt->setInvalid();
+        continue;
       }
+
+      // The written value was discarded, so this element is not what the
+      // sequence counts from.
+      lastExplicitValueElt = lastExplicitValueEltOnEntry;
+
+      // Fall through, so the recovered value is checked and registered for
+      // uniqueness like any other value.
     }
+    prevValue = reduced;
 
     // If we didn't find a valid initializer (maybe the initial value was
     // incompatible with the raw value type) mark the entry as being erroneous.
@@ -1290,7 +1453,6 @@ EnumRawValuesRequest::evaluate(Evaluator &eval, EnumDecl *ED,
       continue;
     }
 
-
     // If the raw values of the enum case are fixed, then we trust our callers
     // to have set things up correctly.  This comes up with imported enums
     // and deserialized @objc enums which always have their raw values setup
@@ -1298,45 +1460,24 @@ EnumRawValuesRequest::evaluate(Evaluator &eval, EnumDecl *ED,
     if (ED->SemanticFlags.contains(EnumDecl::HasFixedRawValues))
       continue;
 
-    // Using magic literals like #file as raw value is not supported right now.
+    // Only Integer/Float/String/Bool have a RawValueKey arm, so reject the rest
+    // before the uniqueness check below. 'nil' is exempt from the screen above
+    // and also ends up here.
     // TODO: We could potentially support #file, #function, #line and #column.
-    auto &Diags = ED->getASTContext().Diags;
-    SourceLoc diagLoc = uncheckedRawValueOf(elt)->isImplicit()
-                            ? elt->getLoc()
-                            : uncheckedRawValueOf(elt)->getLoc();
-    // Check that the raw value is unique.
-    RawValueKey key{prevValue};
-    RawValueSource source{elt, lastExplicitValueElt};
-
-    auto insertIterPair = uniqueRawValues.insert({key, source});
-    if (insertIterPair.second)
+    if (!isValidEnumRawValueLiteral(prevValue)) {
+      Diags.diagnose(elt->getRawValueUnchecked()->getLoc(),
+                     diag::nonliteral_enum_case_raw_value);
+      prevValue = nullptr;
+      elt->setInvalid();
       continue;
-
-    // Diagnose the duplicate value.
-    Diags.diagnose(diagLoc, diag::enum_raw_value_not_unique);
-    
-    if (lastExplicitValueElt != elt &&
-        valueKind == AutomaticEnumValueKind::Integer) {
-      Diags.diagnose(uncheckedRawValueOf(lastExplicitValueElt)->getLoc(),
-                     diag::enum_raw_value_incrementing_from_here);
     }
 
-    RawValueSource prevSource = insertIterPair.first->second;
-    auto foundElt = prevSource.sourceElt;
-    diagLoc = uncheckedRawValueOf(foundElt)->isImplicit()
-        ? foundElt->getLoc() : uncheckedRawValueOf(foundElt)->getLoc();
-    Diags.diagnose(diagLoc, diag::enum_raw_value_used_here);
-    
-    if (foundElt != prevSource.lastExplicitValueElt &&
-        valueKind == AutomaticEnumValueKind::Integer) {
-      if (prevSource.lastExplicitValueElt)
-        Diags.diagnose(uncheckedRawValueOf(prevSource.lastExplicitValueElt)
-                         ->getLoc(),
-                       diag::enum_raw_value_incrementing_from_here);
-      else
-        Diags.diagnose(ED->getAllElements().front()->getLoc(),
-                       diag::enum_raw_value_incrementing_from_zero);
-    }
+    // Check that the raw value is unique.
+    auto insertIterPair = uniqueRawValues.insert(
+        {RawValueKey{prevValue}, RawValueSource{elt, lastExplicitValueElt}});
+    if (!insertIterPair.second)
+      diagnoseDuplicateRawValue(ED, elt, insertIterPair.first->second,
+                                lastExplicitValueElt, valueKind);
   }
   return std::make_tuple<>();
 }
@@ -1597,16 +1738,7 @@ OperatorPrecedenceGroupRequest::evaluate(Evaluator &evaluator,
     auto loc = IOD->getPrecedenceGroupLoc();
     auto groups = TypeChecker::lookupPrecedenceGroup(dc, name, loc);
 
-    if (groups.hasResults() ||
-        !ctx.TypeCheckerOpts.EnableOperatorDesignatedTypes)
-      return groups.getSingleOrDiagnose(loc);
-
-    // We didn't find the named precedence group and designated types are
-    // enabled, so we will assume that it was actually a designated type. Warn
-    // and fall through as though `PrecedenceGroupName` had never been set.
-    ctx.Diags.diagnose(IOD->getColonLoc(),
-                       diag::operator_decl_remove_designated_types)
-        .fixItRemove({IOD->getColonLoc(), loc});
+    return groups.getSingleOrDiagnose(loc);
   }
 
   auto groups = TypeChecker::lookupPrecedenceGroup(
@@ -1644,14 +1776,16 @@ SelfAccessKindRequest::evaluate(Evaluator &evaluator, FuncDecl *FD) const {
     case AccessorKind::Get:
     case AccessorKind::DistributedGet:
     case AccessorKind::Read:
-    case AccessorKind::Read2:
+    case AccessorKind::YieldingBorrow:
+    case AccessorKind::Borrow:
       break;
 
     case AccessorKind::Init:
     case AccessorKind::MutableAddress:
     case AccessorKind::Set:
     case AccessorKind::Modify:
-    case AccessorKind::Modify2:
+    case AccessorKind::YieldingMutate:
+    case AccessorKind::Mutate:
       if (AD->isInstanceMember() && AD->getDeclContext()->hasValueSemantics())
         return SelfAccessKind::Mutating;
       break;
@@ -1668,72 +1802,6 @@ SelfAccessKindRequest::evaluate(Evaluator &evaluator, FuncDecl *FD) const {
   }
 
   return SelfAccessKind::NonMutating;
-}
-
-bool TypeChecker::isAvailabilitySafeForConformance(
-    const ProtocolDecl *proto, const ValueDecl *requirement,
-    const ValueDecl *witness, const DeclContext *dc,
-    AvailabilityRange &requirementInfo) {
-
-  // We assume conformances in
-  // non-SourceFiles have already been checked for availability.
-  if (!dc->getParentSourceFile())
-    return true;
-
-  auto &Context = proto->getASTContext();
-  assert(dc->getSelfNominalTypeDecl() &&
-         "Must have a nominal or extension context");
-
-  auto contextForConformingDecl =
-      AvailabilityContext::forDeclSignature(dc->getAsDecl());
-
-  // If the conformance is unavailable then it's irrelevant whether the witness
-  // is potentially unavailable.
-  if (contextForConformingDecl.isUnavailable())
-    return true;
-
-  // Make sure that any access of the witness through the protocol
-  // can only occur when the witness is available. That is, make sure that
-  // on every version where the conforming declaration is available, if the
-  // requirement is available then the witness is available as well.
-  // We do this by checking that (an over-approximation of) the intersection of
-  // the requirement's available range with both the conforming declaration's
-  // available range and the protocol's available range is fully contained in
-  // (an over-approximation of) the intersection of the witnesses's available
-  // range with both the conforming type's available range and the protocol
-  // declaration's available range.
-  AvailabilityRange witnessInfo =
-      AvailabilityInference::availableRange(witness);
-  requirementInfo = AvailabilityInference::availableRange(requirement);
-
-  AvailabilityRange infoForConformingDecl =
-      contextForConformingDecl.getPlatformRange();
-
-  // Relax the requirements for @_spi witnesses by treating the requirement as
-  // if it were introduced at the deployment target. This is not strictly sound
-  // since clients of SPI do not necessarily have the same deployment target as
-  // the module declaring the requirement. However, now that the public
-  // declarations in API libraries are checked according to the minimum possible
-  // deployment target of their clients this relaxation is needed for source
-  // compatibility with some existing code and is reasonably safe for the
-  // majority of cases.
-  if (witness->isSPI()) {
-    AvailabilityRange deploymentTarget =
-        AvailabilityRange::forDeploymentTarget(Context);
-    requirementInfo.constrainWith(deploymentTarget);
-  }
-
-  // Constrain over-approximates intersection of version ranges.
-  witnessInfo.constrainWith(infoForConformingDecl);
-  requirementInfo.constrainWith(infoForConformingDecl);
-
-  AvailabilityRange infoForProtocolDecl =
-      AvailabilityContext::forDeclSignature(proto).getPlatformRange();
-
-  witnessInfo.constrainWith(infoForProtocolDecl);
-  requirementInfo.constrainWith(infoForProtocolDecl);
-
-  return requirementInfo.isContainedIn(witnessInfo);
 }
 
 // Returns 'nullptr' if this is the 'newValue' or 'oldValue' parameter;
@@ -1868,6 +1936,11 @@ IsImplicitlyUnwrappedOptionalRequest::evaluate(Evaluator &evaluator,
 Type
 UnderlyingTypeRequest::evaluate(Evaluator &evaluator,
                                 TypeAliasDecl *typeAlias) const {
+  auto errorResult = [&]() -> Type {
+    typeAlias->setInvalid();
+    return ErrorType::get(typeAlias->getASTContext());
+  };
+
   TypeResolutionOptions options((typeAlias->getGenericParams()
                                      ? TypeResolverContext::GenericTypeAliasDecl
                                      : TypeResolverContext::TypeAliasDecl));
@@ -1877,10 +1950,8 @@ UnderlyingTypeRequest::evaluate(Evaluator &evaluator,
   // This can happen when code completion is attempted inside
   // of typealias underlying type e.g. `typealias F = () -> Int#^TOK^#`
   auto *underlyingRepr = typeAlias->getUnderlyingTypeRepr();
-  if (!underlyingRepr) {
-    typeAlias->setInvalid();
-    return ErrorType::get(typeAlias->getASTContext());
-  }
+  if (!underlyingRepr)
+    return errorResult();
 
   const auto result =
       TypeResolution::forInterface(typeAlias, options,
@@ -1889,17 +1960,62 @@ UnderlyingTypeRequest::evaluate(Evaluator &evaluator,
                                    /*packElementOpener*/ nullptr)
           .resolveType(underlyingRepr);
 
-  if (result->hasError()) {
-    typeAlias->setInvalid();
-    return ErrorType::get(typeAlias->getASTContext());
+  if (result->hasError())
+    return errorResult();
+
+  auto &ctx = typeAlias->getASTContext();
+  if (ctx.LangOpts.hasFeature(Feature::ScopeRestrictions) &&
+      hasScopeUnsaturatedType(result)) {
+    ctx.Diags.diagnose(underlyingRepr->getStartLoc(),
+                       diag::scoped_nonescapable_in_typealias);
+    return errorResult();
   }
   return result;
+}
+
+Type StructuralTypeRequest::evaluate(Evaluator &evaluator,
+                                     TypeAliasDecl *typeAlias) const {
+  auto errorResult = [&]() -> Type {
+    typeAlias->setInvalid();
+    return ErrorType::get(typeAlias->getASTContext());
+  };
+
+  TypeResolutionOptions options((typeAlias->hasParsedGenericParamList()
+                                     ? TypeResolverContext::GenericTypeAliasDecl
+                                     : TypeResolverContext::TypeAliasDecl));
+
+  auto underlyingTypeRepr = typeAlias->getUnderlyingTypeRepr();
+
+  // This can happen when code completion is attempted inside
+  // of typealias underlying type e.g. `typealias F = () -> Int#^TOK^#`
+  if (!underlyingTypeRepr)
+    return errorResult();
+
+  auto result = TypeResolution::forStructural(typeAlias, options,
+                                              /*unboundTyOpener*/ nullptr,
+                                              /*placeholderHandler*/ nullptr,
+                                              /*packElementOpener*/ nullptr)
+                    .resolveType(underlyingTypeRepr);
+
+  Type parent;
+  auto parentDC = typeAlias->getDeclContext();
+  if (parentDC->isTypeContext())
+    parent = parentDC->getSelfInterfaceType();
+
+  SmallVector<Type, 2> genericArgs;
+  if (auto *params = typeAlias->getGenericParams()) {
+    for (auto *param : *params) {
+      genericArgs.push_back(param->getDeclaredInterfaceType());
+    }
+  }
+
+  return TypeAliasType::get(typeAlias, parent, genericArgs, result);
 }
 
 /// Bind the given function declaration, which declares an operator, to the
 /// corresponding operator declaration.
 OperatorDecl *
-FunctionOperatorRequest::evaluate(Evaluator &evaluator, FuncDecl *FD) const {  
+FunctionOperatorRequest::evaluate(Evaluator &evaluator, FuncDecl *FD) const {
   auto &C = FD->getASTContext();
   auto &diags = C.Diags;
   const auto operatorName = FD->getBaseIdentifier();
@@ -1916,7 +2032,7 @@ FunctionOperatorRequest::evaluate(Evaluator &evaluator, FuncDecl *FD) const {
                      operatorName, dc->getDeclaredInterfaceType())
           .fixItInsert(FD->getAttributeInsertionLoc(/*forModifier=*/true),
                        "final ");
-        FD->getAttrs().add(new (C) FinalAttr(/*IsImplicit=*/true));
+        FD->addAttribute(new (C) FinalAttr(/*IsImplicit=*/true));
       }
     }
   } else if (!dc->isModuleScopeContext()) {
@@ -1965,11 +2081,11 @@ FunctionOperatorRequest::evaluate(Evaluator &evaluator, FuncDecl *FD) const {
       if (isPostfix) {
         insertionText = "postfix ";
         op = postfixOp;
-        FD->getAttrs().add(new (C) PostfixAttr(/*implicit*/false));
+        FD->addAttribute(new (C) PostfixAttr(/*implicit*/ false));
       } else {
         insertionText = "prefix ";
         op = prefixOp;
-        FD->getAttrs().add(new (C) PrefixAttr(/*implicit*/false));
+        FD->addAttribute(new (C) PrefixAttr(/*implicit*/ false));
       }
 
       // Emit diagnostic with the Fix-It.
@@ -2103,10 +2219,12 @@ ResultTypeRequest::evaluate(Evaluator &evaluator, ValueDecl *decl) const {
   if (auto *accessor = dyn_cast<AccessorDecl>(decl)) {
     auto *storage = accessor->getStorage();
 
-    switch (accessor->getAccessorKind()) {
+    auto kind = accessor->getAccessorKind();
+    switch (kind) {
     // For getters, set the result type to the value type.
     case AccessorKind::Get:
     case AccessorKind::DistributedGet:
+    case AccessorKind::Borrow:
       return storage->getValueInterfaceType();
 
     // For setters and observers, set the old/new value parameter's type
@@ -2117,17 +2235,19 @@ ResultTypeRequest::evaluate(Evaluator &evaluator, ValueDecl *decl) const {
     case AccessorKind::Init:
       return TupleType::getEmpty(ctx);
 
+    case AccessorKind::Mutate:
+      return storage->getValueInterfaceType();
+
     // Addressor result types can get complicated because of the owner.
     case AccessorKind::Address:
     case AccessorKind::MutableAddress:
       return buildAddressorResultType(accessor, storage->getValueInterfaceType());
 
-    // Coroutine accessors don't mention the value type directly.
-    // If we add yield types to the function type, we'll need to update this.
+    // Coroutine accessors yield their storage value type
     case AccessorKind::Read:
-    case AccessorKind::Read2:
+    case AccessorKind::YieldingBorrow:
     case AccessorKind::Modify:
-    case AccessorKind::Modify2:
+    case AccessorKind::YieldingMutate:
       return TupleType::getEmpty(ctx);
     }
   }
@@ -2148,16 +2268,6 @@ ResultTypeRequest::evaluate(Evaluator &evaluator, ValueDecl *decl) const {
         clangFn, decl->getDeclContext());
     if (returnType)
       return *returnType;
-    // Mark the imported Swift function as unavailable.
-    // That will ensure that the function will not be
-    // usable from Swift, even though it is imported.
-    if (!decl->isUnavailable()) {
-      StringRef unavailabilityMsgRef = "return type is unavailable in Swift";
-      auto ua = AvailableAttr::createUniversallyUnavailable(
-          ctx, unavailabilityMsgRef);
-      decl->getAttrs().add(ua);
-    }
-
     return ctx.getNeverType();
   }
 
@@ -2165,22 +2275,113 @@ ResultTypeRequest::evaluate(Evaluator &evaluator, ValueDecl *decl) const {
   if (resultTyRepr == nullptr)
     return TupleType::getEmpty(ctx);
 
+  auto *func = dyn_cast<FuncDecl>(decl);
+  bool appliesScopes = func && resolvesScopesInSignature(func);
+
   // Handle opaque types.
   if (auto *opaqueDecl = decl->getOpaqueResultTypeDecl()) {
-      return opaqueDecl->getDeclaredInterfaceType();
+    auto resultTy = opaqueDecl->getDeclaredInterfaceType();
+    if (appliesScopes)
+      return checkOpaqueResultScopes(func, resultTyRepr, resultTy);
+    return resultTy;
   }
 
   auto options =
       TypeResolutionOptions(TypeResolverContext::FunctionResult);
   if (decl->preconcurrency())
     options |= TypeResolutionFlags::Preconcurrency;
+  if (const auto *const funcDecl = dyn_cast<FuncDecl>(decl))
+    if (funcDecl->isCoroutine())
+      options |= TypeResolutionFlags::Coroutine;
+
+  // An opaque result type isn't resolved with scopes. That's decided from
+  // syntax, as `ParamAccessScopesRequest` decides it, since the syntax can have
+  // an opaque type that doesn't declare one, like within a variadic parameter.
+  std::optional<ScopeBinder> scopeBinder;
+  if (appliesScopes && !decl->getOpaqueResultTypeRepr()) {
+    scopeBinder.emplace(func);
+    options.setScopeBinder(&*scopeBinder);
+  }
 
   auto *const dc = decl->getInnermostDeclContext();
-  return TypeResolution::forInterface(dc, options,
-                                      /*unboundTyOpener*/ nullptr,
-                                      PlaceholderType::get,
-                                      /*packElementOpener*/ nullptr)
-      .resolveType(resultTyRepr);
+  auto resultTy = TypeResolution::forInterface(dc, options,
+                                               /*unboundTyOpener*/ nullptr,
+                                               /*placeholderOpener*/ nullptr,
+                                               /*packElementOpener*/ nullptr)
+                      .resolveType(resultTyRepr);
+  if (scopeBinder)
+    return checkScopeSaturated(func, resultTyRepr, resultTy);
+  if (appliesScopes)
+    return checkOpaqueResultScopes(func, resultTyRepr, resultTy);
+  return resultTy;
+}
+
+Type YieldsTypeRequest::evaluate(Evaluator &evaluator, FuncDecl *decl,
+                                 unsigned idx) const {
+  auto &ctx = decl->getASTContext();
+
+  //  Accessors always inherit their yield type from their storage.
+  if (auto *accessor = dyn_cast<AccessorDecl>(decl)) {
+    ASSERT(idx == 0 && "invalid accessor decl yield");
+
+    auto *storage = accessor->getStorage();
+
+    auto kind = accessor->getAccessorKind();
+    switch (kind) {
+    case AccessorKind::Get:
+    case AccessorKind::DistributedGet:
+    case AccessorKind::Borrow:
+    case AccessorKind::DidSet:
+    case AccessorKind::WillSet:
+    case AccessorKind::Set:
+    case AccessorKind::Init:
+    case AccessorKind::Mutate:
+    case AccessorKind::Address:
+    case AccessorKind::MutableAddress:
+      return TupleType::getEmpty(ctx);
+
+    // Coroutine accessors yield storage value types
+    case AccessorKind::Read:
+    case AccessorKind::YieldingBorrow:
+      return storage->getValueInterfaceType();
+
+    case AccessorKind::Modify:
+    case AccessorKind::YieldingMutate:
+      return InOutType::get(storage->getValueInterfaceType());
+    }
+  }
+
+  if (auto *const funcDecl = dyn_cast<FuncDecl>(decl)) {
+    YieldList *YL = funcDecl->getYields();
+
+    if (!funcDecl->isCoroutine() || !YL || idx >= YL->size())
+      return ErrorType::get(ctx);
+
+    TypeRepr *yieldTyRepr = YL->get(idx).getTypeRepr();
+    assert(funcDecl->isCoroutine() && yieldTyRepr);
+    auto *yieldRepr = dyn_cast<YieldTypeRepr>(yieldTyRepr);
+    if (yieldRepr) {
+      yieldTyRepr = yieldRepr->getBase();
+    }
+
+    auto options = TypeResolutionOptions(TypeResolverContext::FunctionResult);
+    if (funcDecl->isCoroutine())
+      options |= TypeResolutionFlags::Coroutine;
+
+    auto *const dc = decl->getInnermostDeclContext();
+    auto yieldTy = TypeResolution::forInterface(dc, options,
+                                                /*unboundTyOpener*/ nullptr,
+                                                /*placeholderOpener*/ nullptr,
+                                                /*packElementOpener*/ nullptr)
+                       .resolveType(yieldTyRepr);
+    if (yieldRepr && yieldRepr->getSpecifier() == ParamSpecifier::InOut) {
+      return InOutType::get(yieldTy);
+    }
+    return yieldTy;
+  }
+
+  ASSERT(false && "unexpected coroutine decl");
+  return ErrorType::get(ctx); // TupleType::getEmpty(ctx);
 }
 
 ParamSpecifier
@@ -2193,25 +2394,7 @@ ParamSpecifierRequest::evaluate(Evaluator &evaluator,
     auto selfParam = computeSelfParam(afd,
                                       /*isInitializingCtor*/true,
                                       /*wantDynamicSelf*/false);
-    if (auto fd = dyn_cast<FuncDecl>(afd)) {
-      switch (fd->getSelfAccessKind()) {
-      case SelfAccessKind::LegacyConsuming:
-        return ParamSpecifier::LegacyOwned;
-      case SelfAccessKind::Consuming:
-        return ParamSpecifier::Consuming;
-      case SelfAccessKind::Borrowing:
-        return ParamSpecifier::Borrowing;
-      case SelfAccessKind::Mutating:
-        return ParamSpecifier::InOut;
-      case SelfAccessKind::NonMutating:
-        return ParamSpecifier::Default;
-      }
-      llvm_unreachable("nonexhaustive switch");
-    } else {
-      return (selfParam.getParameterFlags().isInOut()
-              ? ParamSpecifier::InOut
-              : ParamSpecifier::Default);
-    }
+    return selfParam.getParameterFlags().getOwnershipSpecifier();
   }
 
   if (auto *accessor = dyn_cast<AccessorDecl>(dc)) {
@@ -2270,7 +2453,7 @@ ParamSpecifierRequest::evaluate(Evaluator &evaluator,
     nestedRepr = lifetime->getBase();
   }
 
-  if (auto callerIsolated = dyn_cast<CallerIsolatedTypeRepr>(nestedRepr)) {
+  if (auto callerIsolated = dyn_cast<NonisolatedNonsendingTypeRepr>(nestedRepr)) {
     nestedRepr = callerIsolated->getBase();
   }
 
@@ -2297,6 +2480,13 @@ ParamSpecifierRequest::evaluate(Evaluator &evaluator,
     return ownershipRepr->getSpecifier();
   }
 
+  // A function type with execution semantics implies `consuming`.
+  if (auto *attributedTy = dyn_cast<AttributedTypeRepr>(nestedRepr)) {
+    if (attributedTy->has(TypeAttrKind::Once) ||
+        attributedTy->has(TypeAttrKind::Callable))
+      return ParamSpecifier::Consuming;
+  }
+
   return ParamSpecifier::Default;
 }
 
@@ -2306,16 +2496,14 @@ static Type validateParameterType(ParamDecl *decl) {
 
   TypeResolutionOptions options(std::nullopt);
   OpenUnboundGenericTypeFn unboundTyOpener = nullptr;
+  HandlePlaceholderTypeReprFn placeholderOpener = nullptr;
   if (isa<AbstractClosureExpr>(dc)) {
     options = TypeResolutionOptions(TypeResolverContext::ClosureExpr);
     options |= TypeResolutionFlags::AllowUnspecifiedTypes;
-    unboundTyOpener = [](auto unboundTy) {
-      // FIXME: Don't let unbound generic types escape type resolution.
-      // For now, just return the unbound generic type.
-      return unboundTy;
-    };
-    // FIXME: Don't let placeholder types escape type resolution.
-    // For now, just return the placeholder type.
+    unboundTyOpener = TypeResolution::defaultUnboundTypeOpener;
+    // FIXME: Don't let placeholder types escape type resolution. For now, just
+    // return the placeholder type, which we open in `inferClosureType`.
+    placeholderOpener = PlaceholderType::get;
   } else if (isa<AbstractFunctionDecl>(dc)) {
     options = TypeResolutionOptions(TypeResolverContext::AbstractFunctionDecl);
   } else if (isa<SubscriptDecl>(dc)) {
@@ -2336,6 +2524,15 @@ static Type validateParameterType(ParamDecl *decl) {
 
   if (dc->isInSpecializeExtensionContext())
     options |= TypeResolutionFlags::AllowUsableFromInline;
+
+  // The scopes written in the signature of a function that supports them are
+  // applied as its types are resolved.
+  std::optional<ScopeBinder> scopeBinder;
+  if (auto *fn = dyn_cast<AbstractFunctionDecl>(dc);
+      fn && resolvesScopesInSignature(fn)) {
+    scopeBinder.emplace(fn);
+    options.setScopeBinder(&*scopeBinder);
+  }
 
   Type Ty;
 
@@ -2366,7 +2563,7 @@ static Type validateParameterType(ParamDecl *decl) {
 
   const auto resolution =
       TypeResolution::forInterface(dc, options, unboundTyOpener,
-                                   PlaceholderType::get,
+                                   placeholderOpener,
                                    /*packElementOpener*/ nullptr);
 
   if (isa<VarargTypeRepr>(nestedRepr)) {
@@ -2386,9 +2583,28 @@ static Type validateParameterType(ParamDecl *decl) {
     Ty = resolution.resolveType(decl->getTypeRepr());
   }
 
+  if (scopeBinder) {
+    Ty = checkScopeSaturated(scopeBinder->getFunction(), decl->getTypeRepr(),
+                             Ty);
+  } else if (ctx.LangOpts.hasFeature(Feature::ScopeRestrictions) &&
+             !Ty->hasError() && hasScopeUnsaturatedType(Ty)) {
+    // TODO: Support accessors, closures, subscripts, and enum elements.
+    ctx.Diags.diagnose(decl->getTypeRepr()->getStartLoc(),
+                       diag::scoped_nonescapable_param_context);
+    Ty = ErrorType::get(ctx);
+  }
+
   if (Ty->hasError()) {
     decl->setInvalid();
     return ErrorType::get(ctx);
+  }
+
+  // An at-most-once function parameter is consuming by default, and we don't
+  // require that to be written explicitly. An explicit 'borrowing', 'inout',
+  // or 'consuming' specifier is still honored.
+  if (auto *F = Ty->getAs<AnyFunctionType>()) {
+    if (F->isCallConsuming() && ownership == ParamSpecifier::Default)
+      ownership = ParamSpecifier::Consuming;
   }
 
   // Validate the presence of ownership for a parameter with an inverse applied.
@@ -2435,9 +2651,20 @@ InterfaceTypeRequest::evaluate(Evaluator &eval, ValueDecl *D) const {
   case DeclKind::Module:
   case DeclKind::OpaqueType:
   case DeclKind::MacroExpansion:
-  case DeclKind::Using:
+  case DeclKind::FileDefault:
     llvm_unreachable("should not get here");
     return Type();
+
+  case DeclKind::HiddenTypeLayoutInfo: {
+    auto *hiddenDecl = cast<HiddenTypeLayoutInfoDecl>(D);
+    CanType parent;
+    if (auto *parentDecl = hiddenDecl->ParentDecl)
+      parent = parentDecl->getDeclaredInterfaceType()->getCanonicalType();
+
+    auto hiddenType =
+        HiddenType::get(Context, hiddenDecl->MangledName, hiddenDecl, parent);
+    return MetatypeType::get(hiddenType, Context);
+  }
 
   case DeclKind::GenericTypeParam: {
     auto *paramDecl = cast<GenericTypeParamDecl>(D);
@@ -2524,12 +2751,8 @@ InterfaceTypeRequest::evaluate(Evaluator &eval, ValueDecl *D) const {
   case DeclKind::Var: {
     auto *VD = cast<VarDecl>(D);
 
-    if (auto clangDecl = VD->getClangDecl()) {
-      auto clangVarDecl = cast<clang::VarDecl>(clangDecl);
-
-      return VD->getASTContext().getClangModuleLoader()->importVarDeclType(
-          clangVarDecl, VD, VD->getDeclContext());
-    }
+    if (VD->getClangDecl())
+      return VD->getASTContext().getClangModuleLoader()->importVarDeclType(VD);
 
     auto *namingPattern = VD->getNamingPattern();
     if (!namingPattern) {
@@ -2538,7 +2761,7 @@ InterfaceTypeRequest::evaluate(Evaluator &eval, ValueDecl *D) const {
 
     Type interfaceType = namingPattern->getType();
     if (interfaceType->hasArchetype())
-      interfaceType = interfaceType->mapTypeOutOfContext();
+      interfaceType = interfaceType->mapTypeOutOfEnvironment();
 
     // In SIL mode, VarDecls are written as having reference storage types.
     if (!interfaceType->is<ReferenceStorageType>()) {
@@ -2565,6 +2788,7 @@ InterfaceTypeRequest::evaluate(Evaluator &eval, ValueDecl *D) const {
 
     auto sig = AFD->getGenericSignature();
     bool hasSelf = AFD->hasImplicitSelfDecl();
+    bool isInstanceMethod = AFD->isInstanceMethod();
 
     AnyFunctionType::ExtInfoBuilder infoBuilder;
 
@@ -2574,7 +2798,7 @@ InterfaceTypeRequest::evaluate(Evaluator &eval, ValueDecl *D) const {
       thrownTy = AFD->getThrownInterfaceType();
       ProtocolDecl *errorProto = Context.getErrorDecl();
       if (thrownTy && !thrownTy->hasError() && errorProto) {
-        Type thrownTyInContext = AFD->mapTypeIntoContext(thrownTy);
+        Type thrownTyInContext = AFD->mapTypeIntoEnvironment(thrownTy);
         if (!checkConformance(thrownTyInContext, errorProto)) {
           SourceLoc loc;
           if (auto thrownTypeRepr = AFD->getThrownTypeRepr())
@@ -2597,6 +2821,11 @@ InterfaceTypeRequest::evaluate(Evaluator &eval, ValueDecl *D) const {
       resultTy = TupleType::getEmpty(AFD->getASTContext());
     }
 
+    // Yields
+    SmallVector<AnyFunctionType::Yield, 1> yields;
+    if (auto fn = dyn_cast<FuncDecl>(D); fn && fn->isCoroutine())
+      fn->getYieldInterfaceTypes(yields);
+
     auto lifetimeDependenceInfo = AFD->getLifetimeDependencies();
 
     // (Args...) -> Result
@@ -2605,6 +2834,17 @@ InterfaceTypeRequest::evaluate(Evaluator &eval, ValueDecl *D) const {
     {
       SmallVector<AnyFunctionType::Param, 4> argTy;
       AFD->getParameters()->getParams(argTy);
+      addScopes(AFD, infoBuilder, argTy, resultTy);
+
+      // If we don't have the concurrency library, reject the use of 'async'.
+      ASTContext &ctx = AFD->getASTContext();
+      if (AFD->hasAsync() &&
+          AFD->getLoc(/*SerializedOK=*/false).isValid() &&
+          !ctx.getLoadedModule(ctx.Id_Concurrency) &&
+          !ctx.SILOpts.ParseStdlib) {
+        ctx.Diags.diagnose(
+            AFD->getAsyncLoc(), diag::no_concurrency_module, "async");
+      }
 
       maybeAddParameterIsolation(infoBuilder, argTy);
       infoBuilder = infoBuilder.withAsync(AFD->hasAsync());
@@ -2616,10 +2856,12 @@ InterfaceTypeRequest::evaluate(Evaluator &eval, ValueDecl *D) const {
         infoBuilder = infoBuilder.withNoEscape(fd->isDeferBody());
         if (fd->hasSendingResult())
           infoBuilder = infoBuilder.withSendingResult();
+        infoBuilder = infoBuilder.withCoroutine(fd->isCoroutine());
       }
 
-      // Lifetime dependencies only apply to the outer function type.
-      if (!hasSelf && lifetimeDependenceInfo.has_value()) {
+      // Lifetime dependencies only apply to the outer function type for
+      // instance methods.
+      if (lifetimeDependenceInfo.has_value() && !isInstanceMethod) {
         infoBuilder =
             infoBuilder.withLifetimeDependencies(*lifetimeDependenceInfo);
       }
@@ -2627,9 +2869,9 @@ InterfaceTypeRequest::evaluate(Evaluator &eval, ValueDecl *D) const {
       auto info = infoBuilder.build();
 
       if (sig && !hasSelf) {
-        funcTy = GenericFunctionType::get(sig, argTy, resultTy, info);
+        funcTy = GenericFunctionType::get(sig, argTy, yields, resultTy, info);
       } else {
-        funcTy = FunctionType::get(argTy, resultTy, info);
+        funcTy = FunctionType::get(argTy, yields, resultTy, info);
       }
     }
 
@@ -2638,18 +2880,24 @@ InterfaceTypeRequest::evaluate(Evaluator &eval, ValueDecl *D) const {
       // Substitute in our own 'self' parameter.
       auto selfParam = computeSelfParam(AFD);
       AnyFunctionType::ExtInfoBuilder selfInfoBuilder;
+      addSelfScopes(AFD, selfInfoBuilder, selfParam);
       maybeAddParameterIsolation(selfInfoBuilder, {selfParam});
-      if (lifetimeDependenceInfo.has_value()) {
+      if (lifetimeDependenceInfo.has_value() && isInstanceMethod) {
         selfInfoBuilder =
             selfInfoBuilder.withLifetimeDependencies(*lifetimeDependenceInfo);
       }
-
+      auto *accessor = dyn_cast<AccessorDecl>(AFD);
+      if (accessor && accessor->isMutateAccessor()) {
+        selfInfoBuilder = selfInfoBuilder.withHasInOutResult();
+      }
       // FIXME: Verify ExtInfo state is correct, not working by accident.
       auto selfInfo = selfInfoBuilder.build();
       if (sig) {
-        funcTy = GenericFunctionType::get(sig, {selfParam}, funcTy, selfInfo);
+        funcTy = GenericFunctionType::get(sig, {selfParam}, /* yields */ {},
+                                          funcTy, selfInfo);
       } else {
-        funcTy = FunctionType::get({selfParam}, funcTy, selfInfo);
+        funcTy =
+            FunctionType::get({selfParam}, /* yields */ {}, funcTy, selfInfo);
       }
     }
 
@@ -2675,9 +2923,10 @@ InterfaceTypeRequest::evaluate(Evaluator &eval, ValueDecl *D) const {
     // FIXME: Verify ExtInfo state is correct, not working by accident.
     auto info = infoBuilder.build();
     if (auto sig = SD->getGenericSignature()) {
-      funcTy = GenericFunctionType::get(sig, argTy, elementTy, info);
+      funcTy = GenericFunctionType::get(sig, argTy, /* yields */ {}, elementTy,
+                                        info);
     } else {
-      funcTy = FunctionType::get(argTy, elementTy, info);
+      funcTy = FunctionType::get(argTy, /* yields */ {}, elementTy, info);
     }
 
     return funcTy;
@@ -2692,7 +2941,8 @@ InterfaceTypeRequest::evaluate(Evaluator &eval, ValueDecl *D) const {
     // or (Self.Type) -> (Args...) -> Self.
     auto resultTy = ED->getDeclaredInterfaceType();
 
-    AnyFunctionType::Param selfTy(MetatypeType::get(resultTy, Context));
+    auto selfTy = AnyFunctionType::Param::bodyAccess(
+        MetatypeType::get(resultTy, Context));
 
     if (auto *PL = EED->getParameterList()) {
       SmallVector<AnyFunctionType::Param, 4> argTy;
@@ -2700,7 +2950,7 @@ InterfaceTypeRequest::evaluate(Evaluator &eval, ValueDecl *D) const {
 
       // FIXME: Verify ExtInfo state is correct, not working by accident.
       FunctionType::ExtInfo info;
-      resultTy = FunctionType::get(argTy, resultTy, info);
+      resultTy = FunctionType::get(argTy, /* yields */ {}, resultTy, info);
     }
 
     auto lifetimeDependenceInfo = getLifetimeDependencies(Context, EED);
@@ -2712,8 +2962,8 @@ InterfaceTypeRequest::evaluate(Evaluator &eval, ValueDecl *D) const {
         infoBuilder =
             infoBuilder.withLifetimeDependencies(*lifetimeDependenceInfo);
       }
-      resultTy = GenericFunctionType::get(genericSig, {selfTy}, resultTy,
-                                          infoBuilder.build());
+      resultTy = GenericFunctionType::get(genericSig, {selfTy}, /* yields */ {},
+                                          resultTy, infoBuilder.build());
 
     } else {
       FunctionType::ExtInfoBuilder infoBuilder;
@@ -2721,7 +2971,8 @@ InterfaceTypeRequest::evaluate(Evaluator &eval, ValueDecl *D) const {
         infoBuilder =
             infoBuilder.withLifetimeDependencies(*lifetimeDependenceInfo);
       }
-      resultTy = FunctionType::get({selfTy}, resultTy, infoBuilder.build());
+      resultTy = FunctionType::get({selfTy}, /* yields */ {}, resultTy,
+                                   infoBuilder.build());
     }
 
     return resultTy;
@@ -2738,11 +2989,11 @@ InterfaceTypeRequest::evaluate(Evaluator &eval, ValueDecl *D) const {
 
     if (auto genericSig = macro->getGenericSignature()) {
       GenericFunctionType::ExtInfo info;
-      return GenericFunctionType::get(
-          genericSig, paramTypes, resultType, info);
+      return GenericFunctionType::get(genericSig, paramTypes, /* yields */ {},
+                                      resultType, info);
     } else {
       FunctionType::ExtInfo info;
-      return FunctionType::get(paramTypes, resultType, info);
+      return FunctionType::get(paramTypes, /* yields */ {}, resultType, info);
     }
   }
   }
@@ -2781,7 +3032,33 @@ NamingPatternRequest::evaluate(Evaluator &evaluator, VarDecl *VD) const {
   }
 
   if (!namingPattern) {
-    if (auto parentStmt = VD->getParentPatternStmt()) {
+    if (auto parentStmt = VD->getRecursiveParentPatternStmt()) {
+      // We have a parent stmt. This should only ever be the case for completion
+      // or lazy type-checking, regular type-checking should go through the
+      // StmtChecker and assign types before querying this, otherwise we could
+      // end up double-type-checking.
+      // FIXME: The check for 'IsForSourceKit' is a hack to workaround cases
+      // where we're doing cursor info in an invalid extension, we ought to
+      // still be type-checking decls in invalid extensions.
+      auto inSecondaryScriptFile = [&]() -> bool {
+        // FIXME: We can hit this when lazily type-checking decls in a
+        // main.swift when it's a secondary file, avoid asserting since the
+        // DeclChecker won't be run on the file. We only need to handle the
+        // secondary case since main files are always type-checked first when
+        // primary.
+        //
+        // Once we fix script variables to either be consistently local or
+        // global we can remove this.
+        auto *SF = VD->getDeclContext()->getOutermostParentSourceFile();
+        return SF && SF->isScriptMode() && !SF->isPrimary() &&
+          !SF->getParentModule()->getPrimarySourceFiles().empty();
+      };
+      ASSERT(Context.SourceMgr.hasIDEInspectionTargetBuffer() ||
+             Context.LangOpts.IsForSourceKit ||
+             Context.TypeCheckerOpts.EnableLazyTypecheck ||
+             inSecondaryScriptFile() &&
+             "Querying VarDecl's type before type-checking parent stmt");
+
       // Try type checking parent control statement.
       if (auto condStmt = dyn_cast<LabeledConditionalStmt>(parentStmt)) {
         // The VarDecl is defined inside a condition of a `if` or `while` stmt.
@@ -2807,18 +3084,20 @@ NamingPatternRequest::evaluate(Evaluator &evaluator, VarDecl *VD) const {
         assert(foundVarDecl && "VarDecl not declared in its parent?");
         (void) foundVarDecl;
       } else {
-        // We have some other parent stmt. Type check it completely.
+        // We have some other statement, e.g a switch or some kind of loop. We
+        // need to type-check it to get the type of the bound variable. We
+        // generally want to skip type-checking any BraceStmts, the only
+        // exception being do-catch bodies since we need to compute the thrown
+        // error type for catch clauses.
+        // FIXME: Rather than going through `typeCheckASTNode` and trying to
+        // exclude type-checker work, we ought to do more granular requests.
+        auto braceCheck = BraceStmtChecking::OnlyDoCatchBody;
+
         if (auto CS = dyn_cast<CaseStmt>(parentStmt))
           parentStmt = CS->getParentStmt();
 
-        bool LeaveBodyUnchecked = true;
-        // type-checking 'catch' patterns depends on the type checked body.
-        if (isa<DoCatchStmt>(parentStmt))
-          LeaveBodyUnchecked = false;
-
         ASTNode node(parentStmt);
-        TypeChecker::typeCheckASTNode(node, VD->getDeclContext(),
-                                      LeaveBodyUnchecked);
+        TypeChecker::typeCheckASTNode(node, VD->getDeclContext(), braceCheck);
       }
       namingPattern = VD->getCanonicalVarDecl()->NamingPattern;
     }
@@ -2960,6 +3239,29 @@ static ArrayRef<Decl *> evaluateMembersRequest(
       ResolveImplicitMemberRequest{nominal,
                  ImplicitMemberAction::ResolveCodingKeys},
       {});
+
+    // Synthesize distributed actor 'id' and 'actorSystem' if needed.
+    (void)nominal->getDistributedActorIDProperty();
+    (void)nominal->getDistributedActorSystemProperty();
+  }
+
+  // Synthesize the COM identity members:
+  //  - a @com protocol's IID
+  //  - under Microsoft's model, a @com class's CLSID
+  //
+  // so they are always present in getAllMembers/getABIMembers for vtable
+  // emission, code completion, and ABI, not only when name lookup forces them.
+  // For imported types the request finds the deserialized member.
+  if (ctx.LangOpts.EnableCOMInterop) {
+    if (auto *PD = dyn_cast_or_null<ProtocolDecl>(nominal)) {
+      if (PD->isCOMInterface())
+        (void)evaluateOrDefault(ctx.evaluator,
+                                SynthesizeCOMInterfaceIDRequest{PD}, nullptr);
+    } else if (auto *CD = dyn_cast_or_null<ClassDecl>(nominal)) {
+      if (CD->isCOMImplementation())
+        (void)evaluateOrDefault(ctx.evaluator, SynthesizeCOMCLSIDRequest{CD},
+                                nullptr);
+    }
   }
 
   // Expand synthesized member macros.
@@ -2995,14 +3297,11 @@ static ArrayRef<Decl *> evaluateMembersRequest(
     if (auto *vd = dyn_cast<ValueDecl>(member)) {
       // Add synthesized members to a side table and sort them by their mangled
       // name, since they could have been added to the class in any order.
-      if (vd->isSynthesized() &&
-          // FIXME: IRGen requires the distributed actor synthesized
-          // properties to be in a specific order that is different
-          // from ordering by their mangled name, so preserve the order
-          // they were added in.
-          !(nominal &&
-            (vd == nominal->getDistributedActorIDProperty() ||
-             vd == nominal->getDistributedActorSystemProperty()))) {
+      // FIXME: IRGen requires the distributed actor synthesized properties to
+      // be in a specific order that is different from ordering by their
+      // mangled name, so preserve the order
+      // they were added in.
+      if (vd->isSynthesized() && !vd->isSpecialDistributedActorProperty()) {
         synthesizedMembers.add(vd);
         return;
       }
@@ -3043,7 +3342,7 @@ bool TypeChecker::isPassThroughTypealias(TypeAliasDecl *typealias,
 
   // Check that the nominal type and the typealias are either both generic
   // at this level or neither are.
-  if (nominal->isGeneric() != typealias->isGeneric())
+  if (nominal->hasGenericParamList() != typealias->hasGenericParamList())
     return false;
 
   // Make sure either both have generic signatures or neither do.
@@ -3068,7 +3367,8 @@ bool TypeChecker::isPassThroughTypealias(TypeAliasDecl *typealias,
     return false;
 
   // If neither is generic at this level, we have a pass-through typealias.
-  if (!typealias->isGeneric()) return true;
+  if (!typealias->hasGenericParamList())
+    return true;
 
   if (typealias->getUnderlyingType()->isEqual(
         nominal->getSelfInterfaceType())) {
@@ -3080,9 +3380,11 @@ bool TypeChecker::isPassThroughTypealias(TypeAliasDecl *typealias,
 
 Type
 ExtendedTypeRequest::evaluate(Evaluator &eval, ExtensionDecl *ext) const {
-  auto error = [&ext]() {
+  auto &ctx = ext->getASTContext();
+
+  auto error = [&]() {
     ext->setInvalid();
-    return ErrorType::get(ext->getASTContext());
+    return ErrorType::get(ctx);
   };
 
   // If we didn't parse a type, fill in an error type and bail out.
@@ -3094,7 +3396,7 @@ ExtendedTypeRequest::evaluate(Evaluator &eval, ExtensionDecl *ext) const {
   TypeResolutionOptions options(TypeResolverContext::ExtensionBinding);
   if (ext->isInSpecializeExtensionContext())
     options |= TypeResolutionFlags::AllowUsableFromInline;
-  const auto resolution = TypeResolution::forStructural(
+  const auto resolution = TypeResolution::forInterface(
       ext->getDeclContext(), options, nullptr,
       // FIXME: Don't let placeholder types escape type resolution.
       // For now, just return the placeholder type.
@@ -3105,6 +3407,25 @@ ExtendedTypeRequest::evaluate(Evaluator &eval, ExtensionDecl *ext) const {
 
   if (extendedType->hasError())
     return error();
+
+  auto &diags = ctx.Diags;
+
+  // Cannot extend types who contain placeholders.
+  if (extendedType->hasPlaceholder()) {
+    diags.diagnose(ext->getLoc(), diag::extension_placeholder)
+      .highlight(extendedRepr->getSourceRange());
+    return error();
+  }
+
+  // A protocol metatype extension `extension P.Protocol` extends the metatype
+  // of a protocol existential.  Accept it here — the metatype and non-nominal
+  // checks below would otherwise reject it — leaving the extended nominal (the
+  // protocol `P`) to be resolved separately.  Whether such an extension is
+  // permitted (only for `@com` protocols) is enforced during extension
+  // validation.
+  if (auto *metatype = extendedType->getAs<MetatypeType>())
+    if (metatype->getInstanceType()->isExistentialType())
+      return extendedType;
 
   // Hack to allow extending a generic typealias.
   if (auto *unboundGeneric = extendedType->getAs<UnboundGenericType>()) {
@@ -3123,12 +3444,17 @@ ExtendedTypeRequest::evaluate(Evaluator &eval, ExtensionDecl *ext) const {
     }
   }
 
-  auto &diags = ext->getASTContext().Diags;
-
   // Cannot extend a metatype.
   if (extendedType->is<AnyMetatypeType>()) {
     diags.diagnose(ext->getLoc(), diag::extension_metatype, extendedType)
          .highlight(extendedRepr->getSourceRange());
+    return error();
+  }
+
+  // Tuple extensions are experimental.
+  if (extendedType->is<TupleType>() &&
+      !ctx.LangOpts.hasFeature(Feature::TupleConformances)) {
+    diags.diagnose(ext, diag::experimental_tuple_extension);
     return error();
   }
 
@@ -3138,13 +3464,6 @@ ExtendedTypeRequest::evaluate(Evaluator &eval, ExtensionDecl *ext) const {
       !extendedType->is<ParameterizedProtocolType>()) {
     diags.diagnose(ext->getLoc(), diag::non_nominal_extension, extendedType)
          .highlight(extendedRepr->getSourceRange());
-    return error();
-  }
-
-  // Cannot extend types who contain placeholders.
-  if (extendedType->hasPlaceholder()) {
-    diags.diagnose(ext->getLoc(), diag::extension_placeholder)
-      .highlight(extendedRepr->getSourceRange());
     return error();
   }
 
@@ -3163,14 +3482,111 @@ ImplicitKnownProtocolConformanceRequest::evaluate(Evaluator &evaluator,
     return deriveImplicitSendableConformance(evaluator, nominal);
   case KnownProtocolKind::BitwiseCopyable:
     return deriveImplicitBitwiseCopyableConformance(nominal);
+  case KnownProtocolKind::IUnknown:
+  case KnownProtocolKind::ISwiftObject:
+    return com::deriveImplicitConformance(nominal, kp);
   default:
     llvm_unreachable("non-implicitly derived KnownProtocol");
   }
 }
 
+/// Give \p decl the dependencies of the declaration \p source that it forwards
+/// to. Two kinds of forwarding declarations differ in shape from their source,
+/// which shifts the source's dependence indices:
+/// - a member operator becomes a static function that takes 'self' as its
+///   leading parameter;
+/// - the thunk around a C++ function template specialization takes a trailing
+///   metatype parameter for each template parameter the signature does not
+///   mention.
+/// Every other forwarding declaration has the same shape as its source.
+static std::optional<llvm::ArrayRef<LifetimeDependenceInfo>>
+forwardLifetimeDependencies(Evaluator &evaluator, ValueDecl *decl,
+                            ValueDecl *source) {
+  auto dependencies = evaluateOrDefault(
+      evaluator, LifetimeDependenceInfoRequest{source}, std::nullopt);
+  if (!dependencies)
+    return std::nullopt;
+
+  auto *forwarding = dyn_cast<AbstractFunctionDecl>(decl);
+  auto *forwarded = dyn_cast<AbstractFunctionDecl>(source);
+  if (!forwarding || !forwarded)
+    return dependencies;
+
+  unsigned sourceParamCount = forwarded->getParameters()->size();
+  unsigned paramCount = forwarding->getParameters()->size();
+  bool selfMovedToFront = forwarding->hasSelfInLifetimeDependenceIndices() !=
+                          forwarded->hasSelfInLifetimeDependenceIndices();
+  if (!selfMovedToFront && paramCount <= sourceParamCount)
+    return dependencies;
+  ASSERT((!selfMovedToFront || paramCount == sourceParamCount + 1) &&
+         "a forwarding declaration that takes 'self' as its first parameter "
+         "must otherwise have the source's parameters");
+  ASSERT((selfMovedToFront ||
+          llvm::all_of(
+              forwarding->getParameters()->getArray().drop_front(
+                  sourceParamCount),
+              [](ParamDecl *param) {
+                return param->getInterfaceType()->is<MetatypeType>();
+              })) &&
+         "a forwarding declaration can only add trailing metatypes");
+
+  // Move the source's parameters, 'self' and result to where they are here.
+  unsigned sourceResultIndex = forwarded->getLifetimeDependenceResultIndex();
+  unsigned resultIndex = forwarding->getLifetimeDependenceResultIndex();
+  unsigned selfIndex = selfMovedToFront ? 0 : paramCount;
+  auto mapIndex = [&](unsigned index) -> unsigned {
+    if (index < sourceParamCount)
+      return index + selfMovedToFront;
+    if (index == sourceResultIndex)
+      return resultIndex;
+    return selfIndex;
+  };
+
+  auto &ctx = decl->getASTContext();
+  auto mapIndices = [&](IndexSubset *indices) -> IndexSubset * {
+    if (!indices)
+      return nullptr;
+    SmallBitVector mapped(resultIndex);
+    for (unsigned index : indices->getIndices())
+      mapped.set(mapIndex(index));
+    return IndexSubset::get(ctx, mapped);
+  };
+
+  SmallVector<LifetimeDependenceInfo, 1> mappedDependencies;
+  for (auto &dependence : *dependencies)
+    mappedDependencies.emplace_back(
+        mapIndices(dependence.getInheritIndices()),
+        mapIndices(dependence.getScopeIndices()),
+        mapIndex(dependence.getTargetIndex()),
+        mapIndices(dependence.getAddressableIndices()),
+        mapIndices(dependence.getConditionallyAddressableIndices()),
+        dependence.getFlags());
+  return ctx.AllocateCopy(mappedDependencies);
+}
+
 std::optional<llvm::ArrayRef<LifetimeDependenceInfo>>
 LifetimeDependenceInfoRequest::evaluate(Evaluator &evaluator,
                                         ValueDecl *decl) const {
+  // FIXME: Without lifetime dependencies, nothing restricts the result of an
+  // initializer or a non-escapable type without scope parameters, like `Span`.
+  if (scopeRestrictionsEnabled(decl->getDeclContext()))
+    return std::nullopt;
+
+  // A declaration the C++ importer synthesized around another one -- a member
+  // cloned into a derived class, an accessor, an operator function, a thunk
+  // around a function template specialization -- hands back the value that
+  // declaration produces, so it depends on the same things. Only the original
+  // carries the C++ annotations, so inferring dependencies here instead would
+  // give a different, and possibly wider, answer.
+  if (auto *loader = decl->getASTContext().getClangModuleLoader()) {
+    if (auto *source = loader->getForwardingSource(decl)) {
+      // The source may have nothing to forward even when this declaration needs
+      // a dependency: an accessor unwraps a pointer, so its ~Escapable result
+      // comes from a source that returns an Escapable one. Infer as usual then.
+      if (auto forwarded = forwardLifetimeDependencies(evaluator, decl, source))
+        return forwarded;
+    }
+  }
   return LifetimeDependenceInfo::get(decl);
 }
 
@@ -3422,4 +3838,209 @@ SourceLoc PrettyPrintDeclRequest::evaluate(Evaluator &eval, const Decl *decl) co
   sourceFile->setImports({ });
 
   return memBufferStartLoc.getAdvancedLoc(targetDeclOffsetInBuffer);
+}
+
+bool DynamicMemberLookupSubscriptEligibility::diagnose(SubscriptDecl *decl) const {
+  auto &diags = decl->getASTContext().Diags;
+  auto *params = decl->getParameterList();
+  if (isEligibleForArgumentLabelFixIt()) {
+    auto *param = const_cast<ParamDecl *>(params->get(0));
+    diags
+        .diagnose(param,
+                  diag::invalid_dynamic_member_subscript_invalid_arg_label,
+                  param)
+        .highlight(param->getSourceRange())
+        .fixItInsert(param->getParameterNameLoc(), "dynamicMember ");
+    return true;
+  }
+
+  bool diagnosed = false;
+  for (auto idx : indices(*params)) {
+    auto flags = ParamFlags[idx];
+    if (!flags) {
+      continue;
+    }
+
+    // This is handled specially above; if it is set, we either should have
+    // diagnosed something already, or we'll diagnose something for a subsequent
+    // parameter, so just skip this one.
+    if (flags.containsOnly(
+        InvalidParameterFlag::DynamicMemberMissingArgumentLabel)) {
+      continue;
+    }
+
+    auto *param = const_cast<ParamDecl *>(params->get(idx));
+    if (flags & InvalidParameterFlag::DynamicMemberMissingParameterLabel) {
+      // Technically, a `ParamDecl` can't have an argument label without a
+      // parameter label, but we treat `dynamicMember:` as if it were an
+      // argument label and offer to insert a new "parameter" label.
+      diags
+          .diagnose(param,
+                    diag::invalid_dynamic_member_subscript_missing_param_label,
+                    param)
+          .highlight(param->getSourceRange())
+          .fixItInsertAfter(param->getParameterNameLoc(), " <#label#>");
+      diagnosed = true;
+    }
+
+    if (flags & InvalidParameterFlag::DynamicMemberInvalidArgumentLabel) {
+      auto diag = diags.diagnose(
+          param, diag::invalid_dynamic_member_subscript_invalid_arg_label,
+          param);
+      if (param->getArgumentName().is("_")) {
+        diag.highlight(param->getSourceRange())
+            .fixItReplace(param->getArgumentNameLoc(), "dynamicMember");
+      }
+      diagnosed = true;
+    }
+
+    if (flags & InvalidParameterFlag::DynamicMemberInvalidOrder) {
+      diags.diagnose(
+          param, diag::invalid_dynamic_member_subscript_invalid_order, param);
+      diagnosed = true;
+    }
+
+    if (flags & InvalidParameterFlag::DynamicMemberInvalidType) {
+      diags.diagnose(param, diag::invalid_dynamic_member_subscript_invalid_type,
+                     param);
+      diagnosed = true;
+    }
+
+    if (flags & InvalidParameterFlag::ParameterMissingDefaultValue) {
+      diags
+          .diagnose(param,
+                    diag::invalid_dynamic_member_subscript_missing_default,
+                    param)
+          .highlight(param->getSourceRange())
+          .fixItInsertAfter(param->getEndLoc(), " = <#Default#>");
+      diagnosed = true;
+    }
+
+    // At least one flag has been set (or else we would have continued early);
+    // light-weight sanity check that we'll be reporting we've diagnosed at
+    // least once.
+    ASSERT(diagnosed);
+  }
+
+  return diagnosed;
+}
+
+DynamicMemberLookupSubscriptEligibility
+DynamicMemberLookupSubscriptRequest::evaluate(Evaluator &evaluator,
+                                              const SubscriptDecl *SD) const {
+  using DynamicMemberKind =
+      DynamicMemberLookupSubscriptEligibility::DynamicMemberKind;
+  using InvalidParameterFlag =
+      DynamicMemberLookupSubscriptEligibility::InvalidParameterFlag;
+  using InvalidParameterFlags =
+      DynamicMemberLookupSubscriptEligibility::InvalidParameterFlags;
+
+  auto &ctx = SD->getASTContext();
+  auto *params = SD->getParameterList();
+  bool isSourceFile = SD->getParentSourceFile() != nullptr;
+
+  // We want to check for the presence of a `dynamicMember` label to determine
+  // intent so we can offer fix-its for invalid types; this is inherently
+  // ambiguous, but we'll go by the following rules:
+  //
+  //  1. The first parameter with an explicit `dynamicMember` argument label (or
+  //     parameter label, with no argument label) will be considered "the"
+  //     `dynamicMember` parameter, regardless of other labels (e.g.,
+  //     `subscript(dynamicMember member: String)` or
+  //     `subscript(dynamicMember: String)`)
+  //  2. If (1) does not exist, the first parameter with an explicit
+  //     `dynamicMember` parameter label (with any argument label) will be
+  //     considered an attempt at writing (1), and worth diagnosing with a
+  //     fix-it (e.g., `subscript(_ dynamicMember: String)`)
+  //  3. If no `dynamicMember` parameter exists at all, we'll treat the first
+  //     subscript parameter as a candidate for a `dynamicMember` argument label
+  //     fix-it if it would otherwise be valid (e.g.,
+  //     `subscript(member: String)`)
+  auto seenDynamicMemberLabel = false;
+  std::optional<unsigned> dynamicMemberIdx = std::nullopt;
+  for (auto idx : indices(*params)) {
+    auto *param = params->get(idx);
+
+    auto argLabel = param->getArgumentName();
+    auto paramLabel = param->getParameterName();
+    if (argLabel == ctx.Id_dynamicMember ||
+        (isSourceFile &&
+         param->getArgumentNameLoc().isInvalid() &&
+         paramLabel == ctx.Id_dynamicMember)) {
+      seenDynamicMemberLabel = true;
+      dynamicMemberIdx = idx;
+      break;
+    }
+
+    if (paramLabel == ctx.Id_dynamicMember) {
+      seenDynamicMemberLabel = true;
+    }
+  }
+
+  auto seenDynamicMemberParamLabel = false;
+  std::optional<DynamicMemberKind> kind = std::nullopt;
+  SmallVector<InvalidParameterFlags> paramFlags;
+  for (auto idx : indices(*params)) {
+    auto *param = params->get(idx);
+    InvalidParameterFlags flags;
+
+    auto isDynamicMemberParam = false;
+    if (idx == dynamicMemberIdx) {
+      isDynamicMemberParam = true;
+
+      // We only diagnose "the" `dynamicMember` parameter. Technically,
+      // multiple parameters can have the `dynamicMember` argument label (if
+      // they have different parameter labels), but only one of them can be
+      // first in the parameter list.
+      if (idx != 0) {
+        flags |= InvalidParameterFlag::DynamicMemberInvalidOrder;
+      }
+
+      if (isSourceFile && param->getArgumentNameLoc().isInvalid()) {
+        flags |= InvalidParameterFlag::DynamicMemberMissingParameterLabel;
+      }
+    } else if (param->getParameterName() == ctx.Id_dynamicMember) {
+      // We'll only consider the first parameter with an explicit
+      // `dynamicMember` parameter label to be eligible for checking. (Repeated
+      // parameter labels are invalid for methods anyway.)
+      isDynamicMemberParam = !dynamicMemberIdx && !seenDynamicMemberParamLabel;
+      seenDynamicMemberParamLabel = true;
+      if (isDynamicMemberParam) {
+        flags |= InvalidParameterFlag::DynamicMemberInvalidArgumentLabel;
+      }
+    } else if (!seenDynamicMemberLabel && idx == 0) {
+      // We don't have any `dynamicMember` parameters at all, so we can check
+      // this one for potential validity.
+      isDynamicMemberParam = true;
+    }
+
+    if (isDynamicMemberParam) {
+      if (SubscriptDecl::getDynamicMemberParamTypeAsKeyPathType(
+              param->getInterfaceType())) {
+        kind = DynamicMemberKind::KeyPath;
+      } else if (TypeChecker::conformsToKnownProtocol(
+                     param->getTypeInContext(),
+                     KnownProtocolKind::ExpressibleByStringLiteral)) {
+        kind = DynamicMemberKind::String;
+      }
+
+      if (kind && !seenDynamicMemberLabel) {
+        // We can offer a fix-it if the rest of the subscript is valid.
+        flags |= InvalidParameterFlag::DynamicMemberMissingArgumentLabel;
+      } else if (!kind && seenDynamicMemberLabel) {
+        // We only want to flags this on a "real" `dynamicMember` parameter,
+        // since a subscript like `subscript(foo: Foo)` just isn't applicable
+        // for `@dynamicMemberLookup` checking at all.
+        flags |= InvalidParameterFlag::DynamicMemberInvalidType;
+      }
+    } else if (!param->isDefaultArgument() && !param->isVariadic() &&
+               !param->getInterfaceType()->is<PackExpansionType>()) {
+      flags |= InvalidParameterFlag::ParameterMissingDefaultValue;
+    }
+
+    paramFlags.push_back(flags);
+  }
+
+  return DynamicMemberLookupSubscriptEligibility(
+      dynamicMemberIdx, kind, paramFlags);
 }

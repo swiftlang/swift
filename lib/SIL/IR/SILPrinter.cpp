@@ -16,19 +16,24 @@
 ///
 //===----------------------------------------------------------------------===//
 
+#include "swift/AST/ASTPrinter.h"
 #include "swift/AST/Decl.h"
+#include "swift/AST/ExtInfo.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/PrintOptions.h"
 #include "swift/AST/ProtocolConformance.h"
 #include "swift/AST/Types.h"
 #include "swift/Basic/Assertions.h"
+#include "swift/Basic/CodeGenerationModel.h"
 #include "swift/Basic/QuotedString.h"
 #include "swift/Basic/STLExtras.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/Demangling/Demangle.h"
 #include "swift/SIL/ApplySite.h"
+#include "swift/SIL/BasicBlockUtils.h"
 #include "swift/SIL/CFG.h"
+#include "swift/SIL/DebugUtils.h"
 #include "swift/SIL/InstructionUtils.h"
 #include "swift/SIL/SILArgument.h"
 #include "swift/SIL/SILCoverageMap.h"
@@ -56,7 +61,6 @@
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FormattedStream.h"
-#include <set>
 
 using namespace swift;
 using ID = SILPrintContext::ID;
@@ -74,6 +78,10 @@ SILPrintDebugInfo("sil-print-debuginfo", llvm::cl::init(false),
                 llvm::cl::desc("Include debug info in SIL output"));
 
 llvm::cl::opt<bool>
+SILPrintTransformBlocks("sil-print-transform-blocks", llvm::cl::init(true),
+                llvm::cl::desc("Print transform blocks in debug_value SIL output"));
+
+llvm::cl::opt<bool>
     SILPrintDebugInfoVerbose("sil-print-debuginfo-verbose",
                              llvm::cl::init(false),
                              llvm::cl::desc("Print verbose debug info output"));
@@ -87,6 +95,10 @@ SILPrintTypes("sil-print-types", llvm::cl::init(false),
                    llvm::cl::desc("always print type annotations for instruction operands in SIL output"));
 
 llvm::cl::opt<bool>
+SILPrintOwnership("sil-print-ownership", llvm::cl::init(false),
+                   llvm::cl::desc("print ownership of instruction results in SIL output"));
+
+llvm::cl::opt<bool>
 SILPrintNoUses("sil-print-no-uses", llvm::cl::init(false),
                    llvm::cl::desc("omit use comments in SIL output"));
 
@@ -94,6 +106,15 @@ llvm::cl::opt<bool> SILPrintGenericSpecializationInfo(
     "sil-print-generic-specialization-info", llvm::cl::init(false),
     llvm::cl::desc("Include generic specialization"
                    "information info in SIL output"));
+
+llvm::cl::opt<bool> SILPrintFunctionIsolationInfo(
+    "sil-print-function-isolation-info", llvm::cl::init(false),
+    llvm::cl::desc("Print out isolation info on functions in a manner that SIL "
+                   "understands [e.x.: not in comments]"));
+
+llvm::cl::opt<bool> SILPrintLoopHeaders(
+    "sil-print-loopheaders", llvm::cl::init(true),
+    llvm::cl::desc("Print a comment on basic blocks that are loop headers"));
 
 static std::string demangleSymbol(StringRef Name) {
   if (SILFullDemangle)
@@ -136,7 +157,7 @@ public:
     OS.resetColor();
     OS.changeColor(Color);
   }
-  
+
   ~SILColor() {
     if (!OS.has_colors() || SILPrintNoColor)
       return;
@@ -178,6 +199,7 @@ struct SILValuePrinterInfo {
   bool IsCapture = false;
   bool IsReborrow = false;
   bool IsEscaping = false;
+  bool IsInferredImmutable = false;
   bool needPrintType = false;
 
   SILValuePrinterInfo(ID ValueID) : ValueID(ValueID), Type(), OwnershipKind() {}
@@ -189,18 +211,22 @@ struct SILValuePrinterInfo {
   SILValuePrinterInfo(ID ValueID, SILType Type,
                       ValueOwnershipKind OwnershipKind, bool IsNoImplicitCopy,
                       LifetimeAnnotation Lifetime, bool IsCapture,
-                      bool IsReborrow, bool IsEscaping, bool needPrintType)
+                      bool IsReborrow, bool IsEscaping,
+                      bool IsInferredImmutable, bool needPrintType)
       : ValueID(ValueID), Type(Type), OwnershipKind(OwnershipKind),
         IsNoImplicitCopy(IsNoImplicitCopy), Lifetime(Lifetime),
         IsCapture(IsCapture), IsReborrow(IsReborrow), IsEscaping(IsEscaping),
-        needPrintType(needPrintType){}
+        IsInferredImmutable(IsInferredImmutable), needPrintType(needPrintType) {
+  }
   SILValuePrinterInfo(ID ValueID, SILType Type, bool IsNoImplicitCopy,
                       LifetimeAnnotation Lifetime, bool IsCapture,
-                      bool IsReborrow, bool IsEscaping, bool needPrintType)
+                      bool IsReborrow, bool IsEscaping,
+                      bool IsInferredImmutable, bool needPrintType)
       : ValueID(ValueID), Type(Type), OwnershipKind(),
         IsNoImplicitCopy(IsNoImplicitCopy), Lifetime(Lifetime),
         IsCapture(IsCapture), IsReborrow(IsReborrow), IsEscaping(IsEscaping),
-        needPrintType(needPrintType) {}
+        IsInferredImmutable(IsInferredImmutable), needPrintType(needPrintType) {
+  }
   SILValuePrinterInfo(ID ValueID, SILType Type,
                       ValueOwnershipKind OwnershipKind, bool IsReborrow,
                       bool IsEscaping, bool needPrintType)
@@ -255,7 +281,7 @@ static void printFullContext(const DeclContext *Context, raw_ostream &Buffer) {
     Buffer << ExtNominal->getName() << ".";
     return;
   }
-  
+
   case DeclContextKind::TopLevelCodeDecl:
   case DeclContextKind::SerializedTopLevelCodeDecl:
     // FIXME
@@ -324,7 +350,7 @@ void SILDeclRef::print(raw_ostream &OS) const {
     OS << "<file>";
     break;
   case LocKind::Decl: {
-    if (kind != Kind::Func) {
+    if (kind != Kind::Func && kind != Kind::DistributedThunk) {
       printValueDecl(getDecl(), OS);
       break;
     }
@@ -334,11 +360,9 @@ void SILDeclRef::print(raw_ostream &OS) const {
       printValueDecl(getDecl(), OS);
       if (isDistributed()) {
         OS << "!distributed";
-        OS << "(" << getDecl() << ")";
       }
       if (isDistributedThunk()) {
         OS << "!distributed_thunk";
-        OS << "(" << getDecl() << ")";
       }
       isDot = false;
       break;
@@ -347,11 +371,9 @@ void SILDeclRef::print(raw_ostream &OS) const {
     printValueDecl(accessor->getStorage(), OS);
     if (isDistributed()) {
       OS << "!distributed";
-      OS << "(" << getDecl() << ")";
     }
     if (isDistributedThunk()) {
       OS << "!distributed_thunk";
-      OS << "(" << getDecl() << ")";
     }
     switch (accessor->getAccessorKind()) {
     case AccessorKind::WillSet:
@@ -384,11 +406,17 @@ void SILDeclRef::print(raw_ostream &OS) const {
     case AccessorKind::Init:
       OS << "!init";
       break;
-    case AccessorKind::Read2:
-      OS << "!read2";
+    case AccessorKind::YieldingBorrow:
+      OS << "!yielding_borrow";
       break;
-    case AccessorKind::Modify2:
-      OS << "!modify2";
+    case AccessorKind::YieldingMutate:
+      OS << "!yielding_mutate";
+      break;
+    case AccessorKind::Borrow:
+      OS << "!borrow";
+      break;
+    case AccessorKind::Mutate:
+      OS << "!mutate";
       break;
     }
     break;
@@ -436,8 +464,14 @@ void SILDeclRef::print(raw_ostream &OS) const {
   case SILDeclRef::Kind::PropertyWrapperBackingInitializer:
     OS << "!backinginit";
     break;
+  case SILDeclRef::Kind::PropertyWrappedFieldInitAccessor:
+    OS << "!wrappedfieldinitaccessor";
+    break;
   case SILDeclRef::Kind::PropertyWrapperInitFromProjectedValue:
     OS << "!projectedvalueinit";
+    break;
+  case SILDeclRef::Kind::DistributedThunk:
+    // Already handled in the LocKind::Decl branch above.
     break;
   }
 
@@ -524,6 +558,7 @@ static StringRef getCastConsumptionKindName(CastConsumptionKind kind) {
   case CastConsumptionKind::TakeOnSuccess: return "take_on_success";
   case CastConsumptionKind::CopyOnSuccess: return "copy_on_success";
   case CastConsumptionKind::BorrowAlways: return "borrow_always";
+  case CastConsumptionKind::TestOnly: return "test_only";
   }
   llvm_unreachable("bad cast consumption kind");
 }
@@ -531,7 +566,7 @@ static StringRef getCastConsumptionKindName(CastConsumptionKind kind) {
 static void printSILTypeColorAndSigil(raw_ostream &OS, SILType t) {
   SILColor C(OS, SC_Type);
   OS << '$';
-  
+
   // Potentially add a leading sigil for the value category.
   ::print(OS, t.getCategory());
 }
@@ -596,7 +631,7 @@ static void printSILFunctionNameAndType(
       // defined).
       sugaredTypeNames[paramTy->getCanonicalType()] = name;
       if (auto *archetypeTy =
-              genEnv->mapTypeIntoContext(paramTy)->getAs<ArchetypeType>())
+              genEnv->mapTypeIntoEnvironment(paramTy)->getAs<ArchetypeType>())
         sugaredTypeNames[archetypeTy->getCanonicalType()] = name;
     }
   }
@@ -679,9 +714,48 @@ protected:
   }
 };
 
+static bool hasNonAddressResults(const SILInstruction *inst) {
+  for (SILValue result : inst->getResults()) {
+    if (result->getType().isObject())
+      return true;
+  }
+  return false;
+}
+
+/// Returns true if the ownership of a result of `inst` mismatches with its type.
+/// That can happen e.g. for non-trivial enums which are constructed with a trivial case:
+/// ```
+/// enum E {
+///   case A
+///   case B(AnyObject)
+/// }
+///
+///   %1 = enum $E, #E.A!enumelt  // type of %1 is non trivial, but ownership is "none"
+/// ```
+static bool hasUnusualResultOwnership(const SILInstruction *inst) {
+  for (SILValue result : inst->getResults()) {
+    if (result->getType().isObject() &&
+        result->getOwnershipKind() == OwnershipKind::None &&
+        !result->getType().isTrivial(*inst->getFunction())) {
+      return true;
+    }
+  }
+  return false;
+}
+
 } // namespace
 
 namespace swift {
+
+static bool hasValidControlFlow(const SILFunction *f) {
+  for (auto &block : *f) {
+    if (block.empty())
+      return false;
+    if (!isa<TermInst>(&block.back()))
+      return false;
+  }
+  return true;
+}
 
 /// SILPrinter class - This holds the internal implementation details of
 /// printing SIL structures.
@@ -693,7 +767,12 @@ class SILPrinter : public SILInstructionVisitor<SILPrinter> {
   } PrintState;
   LineComments lineComments;
   unsigned LastBufferID;
+
+  /// Number of spaces to indent every line this printer emits, used when
+  /// printing a block nested inside another instruction.
+  unsigned BaseIndent = 0;
   llvm::DenseSet<const SILBasicBlock *> printedBlocks;
+  llvm::SmallPtrSet<SILBasicBlock *, 32> loopHeaders;
 
   // Printers for the underlying stream.
 #define SIMPLE_PRINTER(TYPE) \
@@ -712,7 +791,6 @@ class SILPrinter : public SILInstructionVisitor<SILPrinter> {
   SIMPLE_PRINTER(SILDeclRef)
   SIMPLE_PRINTER(APInt)
   SIMPLE_PRINTER(ValueOwnershipKind)
-  SIMPLE_PRINTER(UUID)
   SIMPLE_PRINTER(GenericSignature)
   SIMPLE_PRINTER(ActorIsolation)
 #undef SIMPLE_PRINTER
@@ -751,6 +829,10 @@ class SILPrinter : public SILInstructionVisitor<SILPrinter> {
       *this << separator << "@pointer_escape";
       separator = " ";
     }
+    if (i.IsInferredImmutable) {
+      *this << separator << "@inferredImmutable";
+      separator = " ";
+    }
     if (!i.IsReborrow && i.OwnershipKind && *i.OwnershipKind != OwnershipKind::None) {
       *this << separator << "@" << i.OwnershipKind.value();
       separator = " ";
@@ -780,13 +862,15 @@ class SILPrinter : public SILInstructionVisitor<SILPrinter> {
     t.print(PrintState.OS, PrintState.ASTOptions);
     return *this;
   }
-  
+
   SILPrinter &operator<<(SILType t) {
     printSILTypeColorAndSigil(PrintState.OS, t);
     t.getRawASTType().print(PrintState.OS, PrintState.ASTOptions);
     return *this;
   }
-  
+
+  void printIndent() { PrintState.OS.indent(BaseIndent); }
+
 public:
   SILPrinter(
       SILPrintContext &PrintCtx,
@@ -809,7 +893,8 @@ public:
     return {Ctx.getID(arg),          arg->getType(),
             arg->isNoImplicitCopy(), arg->getLifetimeAnnotation(),
             arg->isClosureCapture(), arg->isReborrow(),
-            arg->hasPointerEscape(), /*needPrintType=*/true};
+            arg->hasPointerEscape(), arg->isInferredImmutable(),
+            /*needPrintType=*/true};
   }
   SILValuePrinterInfo getIDAndType(SILArgument *arg) {
     return {Ctx.getID(arg), arg->getType(), /*needPrintType=*/true};
@@ -827,6 +912,7 @@ public:
             arg->isClosureCapture(),
             arg->isReborrow(),
             arg->hasPointerEscape(),
+            arg->isInferredImmutable(),
             /*needPrintType=*/true};
   }
   SILValuePrinterInfo getIDAndTypeAndOwnership(SILArgument *arg) {
@@ -842,12 +928,15 @@ public:
   //===--------------------------------------------------------------------===//
   // Big entrypoints.
   void print(const SILFunction *F) {
+    if (SILPrintLoopHeaders && hasValidControlFlow(F)) {
+      findLoopHeaders(*const_cast<SILFunction *>(F), loopHeaders);
+    }
+
     // If we are asked to emit sorted SIL, print out our BBs in RPOT order.
     if (Ctx.sortSIL()) {
       std::vector<SILBasicBlock *> RPOT;
       auto *UnsafeF = const_cast<SILFunction *>(F);
-      std::copy(po_begin(UnsafeF), po_end(UnsafeF),
-                std::back_inserter(RPOT));
+      llvm::copy(post_order(UnsafeF), std::back_inserter(RPOT));
       std::reverse(RPOT.begin(), RPOT.end());
       Ctx.initBlockIDs(RPOT);
       interleave(RPOT,
@@ -876,6 +965,7 @@ public:
       if (arg->use_empty() && name.empty())
         continue;
 
+      printIndent();
       *this << "// " << Ctx.getID(arg);
       if (!name.empty()) {
         *this << " \"" << name << '\"';
@@ -971,17 +1061,25 @@ public:
     // If the basic block has a name available, print it as well
     auto debugName = BB->getDebugName();
     if (debugName.has_value()) {
+      printIndent();
       *this << "// " << debugName.value() << '\n';
     }
 
+    if (SILPrintLoopHeaders &&
+        loopHeaders.count(const_cast<SILBasicBlock *>(BB))) {
+      printIndent();
+      *this << "// Loop header\n";
+    }
+
     // Then print the name of our block, the arguments, and the block colon.
+    printIndent();
     *this << Ctx.getID(BB);
     printBlockArguments(BB);
     *this << ":";
 
     if (!BB->pred_empty() && !SILPrintNoUses) {
       PrintState.OS.PadToColumn(50);
-      
+
       *this << "// Preds:";
 
       llvm::SmallVector<ID, 32> PredIDs;
@@ -999,8 +1097,8 @@ public:
       for (auto Id : PredIDs)
         *this << ' ' << Id;
     }
-    *this << '\n';
 
+    *this << '\n';
     const auto &SM = BB->getModule().getASTContext().SourceMgr;
     std::optional<SILLocation> PrevLoc;
     for (const SILInstruction &I : *BB) {
@@ -1013,6 +1111,7 @@ public:
             auto Buffer = SM.findBufferContainingLoc(CurSourceLoc);
             auto Line = SM.getLineAndColumnInBuffer(CurSourceLoc).first;
             auto LineLength = SM.getLineLength(Buffer, Line);
+            printIndent();
             PrintState.OS << "  // "
                           << SM.extractText(
                                  {SM.getLocForLineCol(Buffer, Line, 0),
@@ -1076,6 +1175,28 @@ public:
     llvm::copy(inst->getResults(), std::back_inserter(values));
     printUserList(values, inst);
     printBranchTargets(inst);
+  }
+
+  void printOwnershipOfInstruction(const SILInstruction *inst) {
+
+    if (!inst->isStaticInitializerInst() &&
+        inst->getFunction()->hasOwnership() &&
+        hasNonAddressResults(inst) &&
+        (SILPrintOwnership || hasUnusualResultOwnership(inst)))
+    {
+      lineComments.delim();
+
+      *this << "ownership: ";
+      llvm::interleave(inst->getResults(),
+        [&](SILValue result) {
+          if (result->getType().isAddress()) {
+            *this << '-';
+          } else {
+            *this << result->getOwnershipKind();
+          }
+        },
+        [&] { *this << ", "; });
+    }
   }
 
   void printUserList(ArrayRef<SILValue> values, SILNodePointer node) {
@@ -1160,30 +1281,37 @@ public:
   void printDebugLocRef(SILLocation Loc, const SourceManager &SM,
                         bool PrintComma = true) {
     auto DL = Loc.decodeForDebugging(SM);
-    if (!DL.filename.empty()) {
-      if (PrintComma)
-        *this << ", ";
-      *this << "loc ";
+    if (PrintComma)
+      *this << ", ";
+    *this << "loc ";
+    if (Loc.isAutoGenerated())
+      *this << "* ";
+    if (DL.filename.empty()) {
+      *this << "null";
+      return;
+    }
+    *this << QuotedString(DL.filename) << ':' << DL.line << ':'
+          << (unsigned)DL.column;
+    if (SILPrintDebugInfoVerbose) {
+      if (Loc.isImplicit())
+        *this << " isImplicit: " << "true";
+      else
+        *this << " isImplicit: " << "false";
+
       if (Loc.isAutoGenerated())
-        *this << "* ";
-      *this << QuotedString(DL.filename) << ':' << DL.line << ':'
-            << (unsigned)DL.column;
-      if (SILPrintDebugInfoVerbose) {
-        if (Loc.isImplicit())
-          *this << " isImplicit: " << "true";
-        else
-          *this << " isImplicit: " << "false";
+        *this << ", isAutoGenerated: " << "true";
+      else
+        *this << ", isAutoGenerated: " << "false";
 
-        if (Loc.isAutoGenerated())
-          *this << ", isAutoGenerated: " << "true";
-        else
-          *this << ", isAutoGenerated: " << "false";
+      if (Loc.isHiddenFromDebugInfo())
+        *this << ", isHiddenFromDebugInfo: " << "true";
+      else
+        *this << ", isHiddenFromDebugInfo: " << "false";
 
-        if (Loc.isHiddenFromDebugInfo())
-          *this << ", isHiddenFromDebugInfo: " << "true";
-        else
-          *this << ", isHiddenFromDebugInfo: " << "false";
-      }
+      if (Loc.isInPrologue())
+        *this << ", isInPrologue: " << "true";
+      else
+        *this << ", isInPrologue: " << "false";
     }
   }
 
@@ -1192,22 +1320,30 @@ public:
       return;
 
     if (!Ctx.hasScopeID(DS)) {
-      printDebugScope(DS->Parent.dyn_cast<const SILDebugScope *>(), SM);
+      printDebugScope(dyn_cast<const SILDebugScope *>(DS->Parent), SM);
       printDebugScope(DS->InlinedCallSite, SM);
       unsigned ID = Ctx.assignScopeID(DS);
       *this << "sil_scope " << ID << " { ";
       printDebugLocRef(DS->Loc, SM, false);
       *this << " parent ";
-      if (auto *F = DS->Parent.dyn_cast<SILFunction *>())
+      if (auto *F = dyn_cast<SILFunction *>(DS->Parent))
         *this << "@" << F->getName() << " : $" << F->getLoweredFunctionType();
       else {
-        auto *PS = DS->Parent.get<const SILDebugScope *>();
+        auto *PS = cast<const SILDebugScope *>(DS->Parent);
         *this << Ctx.getScopeID(PS);
       }
       if (auto *CS = DS->InlinedCallSite)
         *this << " inlined_at " << Ctx.getScopeID(CS);
       *this << " }\n";
     }
+  }
+
+  /// Print the scopes referenced by \p I, including its debug variable's scope.
+  void printDebugScopes(const SILInstruction &I, const SourceManager &SM) {
+    printDebugScope(I.getDebugScope(), SM);
+    if (auto DVI = DebugVarCarryingInst(const_cast<SILInstruction *>(&I)))
+      if (auto Var = DVI.getVarInfo(/* complete = */ false))
+        printDebugScope(Var->Scope, SM);
   }
 
   void printDebugScopeRef(const SILDebugScope *DS, const SourceManager &SM,
@@ -1291,6 +1427,9 @@ public:
   }
 
   void print(const SILInstruction *I) {
+    if (isa<FunctionRefInst>(I) || isa<DynamicFunctionRefInst>(I) ||
+        isa<PreviousDynamicFunctionRefInst>(I))
+      printIndent();
     if (auto *FRI = dyn_cast<FunctionRefInst>(I))
       *this << "  // function_ref "
             << demangleSymbol(FRI->getReferencedFunction()->getName())
@@ -1304,6 +1443,7 @@ public:
             << demangleSymbol(FRI->getInitiallyReferencedFunction()->getName())
             << "\n";
 
+    printIndent();
     *this << "  ";
 
     // Print results.
@@ -1349,6 +1489,8 @@ public:
 
     // Print users, or id for valueless instructions.
     printUsersOfInstruction(I);
+
+    printOwnershipOfInstruction(I);
 
     // Print SIL location.
     if (Ctx.printVerbose()) {
@@ -1449,11 +1591,11 @@ public:
         print(operand);
       }
     }
-    
+
     *this << "-> ";
     print(node);
 
-    if (auto V = dyn_cast<ValueBase>(node)) {    
+    if (auto V = dyn_cast<ValueBase>(node)) {
       auto users = map<SmallVector<const SILInstruction*,4>>(V->getUses(),
                                                        [](Operand *o) {
                                                          return o->getUser();
@@ -1503,10 +1645,7 @@ public:
         }
         case SILDIExprElement::ConstIntKind: {
           uint64_t V = *Arg.getAsConstInt();
-          if (Op == SILDIExprOperator::ConstSInt)
-            *this << static_cast<int64_t>(V);
-          else
-            *this << V;
+          *this << V;
           break;
         }
         case SILDIExprElement::TypeKind: {
@@ -1554,7 +1693,17 @@ public:
       printDebugInfoExpression(Var->DIExpr);
   }
 
+  template <class T>
+  void printNonNested(T *inst) {
+    static_assert(&T::isStackAllocationNested !=
+                      &SILInstruction::isStackAllocationNested,
+                  "Type doesn't override isStackAllocationNested");
+    if (inst->isStackAllocationNested() == StackAllocationIsNotNested)
+      *this << "[non_nested] ";
+  }
+
   void visitAllocStackInst(AllocStackInst *AVI) {
+    printNonNested(AVI);
     if (AVI->hasDynamicLifetime())
       *this << "[dynamic_lifetime] ";
     if (AVI->isLexical())
@@ -1571,6 +1720,7 @@ public:
     *this << API->getType().getObjectType();
   }
   void visitAllocPackMetadataInst(AllocPackMetadataInst *APMI) {
+    printNonNested(APMI);
     *this << APMI->getType().getObjectType();
   }
 
@@ -1579,8 +1729,12 @@ public:
       *this << "[objc] ";
     if (ARI->canAllocOnStack())
       *this << "[stack] ";
-    auto Types = ARI->getTailAllocatedTypes();
-    auto Counts = ARI->getTailAllocatedCounts();
+    if (!ARI->isStackAllocationNested())
+      *this << "[non_nested] ";
+    printTailElems(ARI->getTailAllocatedTypes(), ARI->getTailAllocatedCounts());
+  }
+
+  void printTailElems(ArrayRef<SILType> Types, ArrayRef<Operand> Counts) {
     for (unsigned Idx = 0, NumTypes = Types.size(); Idx < NumTypes; ++Idx) {
       *this << "[tail_elems " << Types[Idx] << " * "
             << getIDAndType(Counts[Idx].get()) << "] ";
@@ -1603,13 +1757,17 @@ public:
   void visitAllocBoxInst(AllocBoxInst *ABI) {
     if (ABI->hasDynamicLifetime())
       *this << "[dynamic_lifetime] ";
-    
+
     if (ABI->emitReflectionMetadata()) {
       *this << "[reflection] ";
     }
 
     if (ABI->hasPointerEscape()) {
       *this << "[pointer_escape] ";
+    }
+
+    if (ABI->isInferredImmutable()) {
+      *this << "[inferred_immutable] ";
     }
 
     if (ABI->usesMoveableValueDebugInfo() &&
@@ -1624,7 +1782,7 @@ public:
 
   void printSubstitutions(SubstitutionMap Subs,
                           GenericSignature Sig = GenericSignature()) {
-    if (!Subs.hasAnySubstitutableParams()) return;
+    if (!Subs.isEffectivelyGeneric()) return;
 
     // FIXME: This is a hack to cope with cases where the substitution map uses
     // a generic signature that's close-to-but-not-the-same-as expected.
@@ -1683,6 +1841,8 @@ public:
   void visitBeginApplyInst(BeginApplyInst *AI) {
     if (AI->isNonThrowing())
       *this << "[nothrow] ";
+    if (AI->isUnresolved())
+      *this << "[unresolved] ";
     visitApplyInstBase(AI);
   }
 
@@ -1707,7 +1867,7 @@ public:
     case ParameterConvention::Direct_Guaranteed:
       *this << "[callee_guaranteed] ";
       break;
-    
+
     // Should not apply to callees.
     case ParameterConvention::Direct_Unowned:
     case ParameterConvention::Indirect_In:
@@ -1723,12 +1883,28 @@ public:
     switch (fnType->getIsolation().getKind()) {
     case SILFunctionTypeIsolation::Unknown:
       break;
+    case SILFunctionTypeIsolation::NonisolatedNonsending:
+      *this << "[nonisolated_nonsending] ";
+      break;
     case SILFunctionTypeIsolation::Erased:
       *this << "[isolated_any] ";
       break;
     }
-    if (CI->isOnStack())
+    if (CI->isOnStack()) {
       *this << "[on_stack] ";
+      if (!CI->isStackAllocationNested())
+        *this << "[non_nested] ";
+    }
+    if (auto semantics = CI->getExecutionSemantics()) {
+      switch (*semantics) {
+      case ExecutionSemantics::AtMostOnce:
+        *this << "[called_at_most_once] ";
+        break;
+      case ExecutionSemantics::Once:
+        *this << "[called_once] ";
+        break;
+      }
+    }
     visitApplyInstBase(CI);
   }
 
@@ -1758,13 +1934,13 @@ public:
     *this << QuotedString(BI->getName().str());
     printSubstitutions(BI->getSubstitutions());
     *this << "(";
-    
+
     llvm::interleave(BI->getArguments(), [&](SILValue v) {
       *this << getIDAndType(v);
     }, [&]{
       *this << ", ";
     });
-    
+
     *this << ") : ";
     *this << BI->getType();
   }
@@ -1782,7 +1958,7 @@ public:
       *this << "<<placeholder>>";
     }
   }
-  
+
   void visitGlobalAddrInst(GlobalAddrInst *GAI) {
     if (GAI->getReferencedGlobal()) {
       GAI->getReferencedGlobal()->printName(PrintState.OS);
@@ -1842,6 +2018,30 @@ public:
     *this << '"' << llvm::toHex(SLI->getValue()) << '"';
   }
 
+  void visitMakeBorrowInst(MakeBorrowInst *I) {
+    *this << getIDAndType(I->getOperand());
+  }
+
+  void visitDereferenceBorrowInst(DereferenceBorrowInst *I) {
+    *this << getIDAndType(I->getOperand());
+  }
+
+  void visitMakeAddrBorrowInst(MakeAddrBorrowInst *I) {
+    *this << getIDAndType(I->getOperand());
+  }
+
+  void visitDereferenceAddrBorrowInst(DereferenceAddrBorrowInst *I) {
+    *this << getIDAndType(I->getOperand());
+  }
+
+  void visitDereferenceBorrowAddrInst(DereferenceBorrowAddrInst *I) {
+    *this << getIDAndType(I->getOperand());
+  }
+
+  void visitInitBorrowAddrInst(InitBorrowAddrInst *I) {
+    *this << getIDAndType(I->getDest()) << " with " << getIDAndType(I->getReferent());
+  }
+
   void printLoadOwnershipQualifier(LoadOwnershipQualifier Qualifier) {
     switch (Qualifier) {
     case LoadOwnershipQualifier::Unqualified:
@@ -1867,7 +2067,10 @@ public:
     if (LBI->isUnchecked()) {
       *this << "[unchecked] ";
     }
-    *this << getIDAndType(LBI->getOperand());
+    *this << getIDAndType(LBI->getAddress());
+    if (LBI->hasValueHint()) {
+      *this << ", value_hint " << getIDAndType(LBI->getValueHint());
+    }
   }
 
   void visitBeginBorrowInst(BeginBorrowInst *BBI) {
@@ -1941,6 +2144,23 @@ public:
     }
   }
 
+  template <typename Inst>
+  void printForwardingOwnershipKind(Inst *inst) {
+    if (inst->getNumRealOperands() == 0) {
+      return;
+    }
+    bool matching = false;
+    for (Operand *op : inst->getRealOperands()) {
+      if (inst->getForwardingOwnershipKind() == op->get()->getOwnershipKind()) {
+        matching = true;
+        break;
+      }
+    }
+    if (!matching) {
+      *this << ", forwarding: @" << inst->getForwardingOwnershipKind();
+    }
+  }
+
   void visitStoreInst(StoreInst *SI) {
     *this << Ctx.getID(SI->getSrc()) << " to ";
     printStoreOwnershipQualifier(SI->getOwnershipQualifier());
@@ -1960,27 +2180,6 @@ public:
     *this << Ctx.getID(AI->getSrc()) << " to ";
     printAssignOwnershipQualifier(AI->getOwnershipQualifier());
     *this << getIDAndType(AI->getDest());
-  }
-
-  void visitAssignByWrapperInst(AssignByWrapperInst *AI) {
-    *this << getIDAndType(AI->getSrc()) << " to ";
-    switch (AI->getMode()) {
-    case AssignByWrapperInst::Unknown:
-      break;
-    case AssignByWrapperInst::Initialization:
-      *this << "[init] ";
-      break;
-    case AssignByWrapperInst::Assign:
-      *this << "[assign] ";
-      break;
-    case AssignByWrapperInst::AssignWrappedValue:
-      *this << "[assign_wrapped_value] ";
-      break;
-    }
-
-    *this << getIDAndType(AI->getDest())
-          << ", init " << getIDAndType(AI->getInitializer())
-          << ", set " << getIDAndType(AI->getSetter());
   }
 
   void visitAssignOrInitInst(AssignOrInitInst *AI) {
@@ -2003,10 +2202,15 @@ public:
     }
 
     *this << "#";
-    printFullContext(AI->getProperty()->getDeclContext(), PrintState.OS);
-    *this << AI->getPropertyName();
+    auto declContext = AI->getProperty()->getDeclContext();
 
-    *this << ", self " << getIDAndType(AI->getSelf());
+    if (!declContext->isLocalContext()) {
+      printFullContext(declContext, PrintState.OS);
+      *this << AI->getPropertyName() << ", self ";
+    } else {
+      *this << AI->getPropertyName() << ", local ";
+    }
+    *this << getIDAndType(AI->getSelfOrLocalOperand());
     *this << ", value " << getIDAndType(AI->getSrc());
     *this << ", init " << getIDAndType(AI->getInitializer())
           << ", set " << getIDAndType(AI->getSetter());
@@ -2042,16 +2246,51 @@ public:
   }
 
   void visitDebugValueInst(DebugValueInst *DVI) {
-    if (DVI->poisonRefs())
-      *this << "[poison] ";
     if (DVI->usesMoveableValueDebugInfo() &&
-        !DVI->getOperand()->getType().isMoveOnly())
+        DVI->getAllOperands().size() == 1 &&
+        !DVI->getAllOperands()[0].get()->getType().isMoveOnly())
       *this << "[moveable_value_debuginfo] ";
     if (DVI->hasTrace())
       *this << "[trace] ";
-    *this << getIDAndType(DVI->getOperand());
+    auto operands = DVI->getAllOperands();
+    if (operands.size() == 1) {
+      *this << getIDAndType(operands[0].get());
+    } else {
+      *this << "(";
+      llvm::interleave(
+          operands, [&](const Operand &op) { *this << getIDAndType(op.get()); },
+          [&] { *this << ", "; });
+      *this << ")";
+    }
     printDebugVar(DVI->getVarInfo(false),
                   &DVI->getModule().getASTContext().SourceMgr);
+    if (auto *DebugBB = DVI->getDebugReconstructionBlock()) {
+      if (!SILPrintTransformBlocks) {
+        // If disabled, don't print the content of transform blocks, but
+        // still indicate that one is present.
+        *this << ", transform { ... }";
+        return;
+      }
+      // Create a new print context for the debug basic block to reset
+      // SILValue numbering.
+      // The print context has its own buffering output stream that can
+      // conflict with the parent one, so print it to a string first.
+      // The block nests one level (2 spaces) inside the instruction's own
+      // 2-space indentation.
+      unsigned BlockIndent = BaseIndent + 4;
+      std::string blockStr;
+      {
+        llvm::raw_string_ostream blockOS(blockStr);
+        SILPrintContext DebugCtx(blockOS, Ctx.printVerbose(), Ctx.sortSIL(),
+                                 Ctx.printDebugInfo(), Ctx.printFullConvention());
+        SILPrinter DebugPrinter(DebugCtx);
+        DebugPrinter.BaseIndent = BlockIndent;
+        DebugPrinter.print(DebugBB);
+      }
+      *this << ", transform {\n" << blockStr;
+      PrintState.OS.indent(BlockIndent);
+      *this << "}";
+    }
   }
 
   void visitDebugStepInst(DebugStepInst *dsi) {
@@ -2111,7 +2350,7 @@ public:
     *this << getIDAndType(CI->getOperand()) << " to " << CI->getTargetFormalType();
     printForwardingOwnershipKind(CI, CI->getOperand());
   }
-  
+
   void visitCheckedCastBranchInst(CheckedCastBranchInst *CI) {
     printCheckedCastInstOptions(CI->getCheckedCastOptions());
     if (CI->isExact())
@@ -2129,6 +2368,8 @@ public:
 
   void visitUnconditionalCheckedCastAddrInst(UnconditionalCheckedCastAddrInst *CI) {
     printCheckedCastInstOptions(CI->getCheckedCastOptions());
+    if (CI->isCopy())
+      *this << "[copy] ";
     *this << CI->getSourceFormalType() << " in " << getIDAndType(CI->getSrc())
           << " to " << CI->getTargetFormalType() << " in "
           << getIDAndType(CI->getDest());
@@ -2138,9 +2379,11 @@ public:
     printCheckedCastInstOptions(CI->getCheckedCastOptions());
     *this << getCastConsumptionKindName(CI->getConsumptionKind()) << ' '
           << CI->getSourceFormalType() << " in " << getIDAndType(CI->getSrc())
-          << " to " << CI->getTargetFormalType() << " in "
-          << getIDAndType(CI->getDest()) << ", "
-          << Ctx.getID(CI->getSuccessBB()) << ", "
+          << " to " << CI->getTargetFormalType();
+    // A test_only cast produces no value, so it has no destination operand.
+    if (CI->hasDest())
+      *this << " in " << getIDAndType(CI->getDest());
+    *this << ", " << Ctx.getID(CI->getSuccessBB()) << ", "
           << Ctx.getID(CI->getFailureBB());
     if (CI->getTrueBBCount())
       *this << " !true_count(" << CI->getTrueBBCount().getValue() << ")";
@@ -2162,10 +2405,17 @@ public:
           << "@" << UOCI->getConversionOwnershipKind();
   }
 
+  void visitImplicitActorToOpaqueIsolationCastInst(
+      ImplicitActorToOpaqueIsolationCastInst *inst) {
+    *this << getIDAndType(inst->getValue());
+  }
+
   void visitConvertFunctionInst(ConvertFunctionInst *CI) {
     *this << getIDAndType(CI->getOperand()) << " to ";
     if (CI->withoutActuallyEscaping())
       *this << "[without_actually_escaping] ";
+    if (CI->withoutActuallyDeiniting())
+      *this << "[without_actually_deiniting] ";
     *this << CI->getType();
     printForwardingOwnershipKind(CI, CI->getOperand());
   }
@@ -2231,6 +2481,8 @@ public:
     printUncheckedConversionInst(ConversionOperation(CI), CI->getOperand());
   }
   void visitRawPointerToRefInst(RawPointerToRefInst *CI) {
+    if (CI->isImmortal())
+      *this << "[immortal] ";
     printUncheckedConversionInst(ConversionOperation(CI), CI->getOperand());
   }
 
@@ -2261,7 +2513,7 @@ public:
   void visitObjCProtocolInst(ObjCProtocolInst *CI) {
     *this << "#" << CI->getProtocol()->getName() << " : " << CI->getType();
   }
-  
+
   void visitRefToBridgeObjectInst(RefToBridgeObjectInst *I) {
     *this << getIDAndType(I->getOperand(0)) << ", "
           << getIDAndType(I->getBitsOperand());
@@ -2364,6 +2616,15 @@ public:
     *this << getIDAndType(I->getOperand());
   }
 
+  void visitUncheckedOwnershipInst(UncheckedOwnershipInst *I) {
+    *this << getIDAndType(I->getOperand());
+    printForwardingOwnershipKind(I);
+  }
+
+  void visitValueToAddressInst(ValueToAddressInst *I) {
+    *this << getIDAndType(I->getOperand());
+  }
+
   void visitUnownedCopyValueInst(UnownedCopyValueInst *I) {
     *this << getIDAndType(I->getOperand());
   }
@@ -2379,8 +2640,6 @@ public:
 #include "swift/AST/ReferenceStorage.def"
 
   void visitDestroyValueInst(DestroyValueInst *I) {
-    if (I->poisonRefs())
-      *this << "[poison] ";
     if (I->isDeadEnd())
       *this << "[dead_end] ";
     *this << getIDAndType(I->getOperand());
@@ -2392,6 +2651,7 @@ public:
         SI->getElements(), [&](const SILValue &V) { *this << getIDAndType(V); },
         [&] { *this << ", "; });
     *this << ')';
+    printForwardingOwnershipKind(SI);
   }
 
   void visitObjectInst(ObjectInst *OI) {
@@ -2420,7 +2680,7 @@ public:
   }
 
   void visitTupleInst(TupleInst *TI) {
-    
+
     // Check to see if the type of the tuple can be inferred accurately from the
     // elements.
     bool SimpleType = true;
@@ -2430,7 +2690,7 @@ public:
         break;
       }
     }
-    
+
     // If the type is simple, just print the tuple elements.
     if (SimpleType) {
       *this << '(';
@@ -2447,6 +2707,7 @@ public:
           [&] { *this << ", "; });
       *this << ')';
     }
+    printForwardingOwnershipKind(TI);
   }
 
   void visitTupleAddrConstructorInst(TupleAddrConstructorInst *TI) {
@@ -2480,23 +2741,35 @@ public:
     *this << getIDAndType(UDAI->getOperand()) << ", "
           << SILDeclRef(UDAI->getElement(), SILDeclRef::Kind::EnumElement);
   }
-  
+
   void visitUncheckedEnumDataInst(UncheckedEnumDataInst *UDAI) {
     *this << getIDAndType(UDAI->getOperand()) << ", "
           << SILDeclRef(UDAI->getElement(), SILDeclRef::Kind::EnumElement);
     printForwardingOwnershipKind(UDAI, UDAI->getOperand());
   }
-  
+
   void visitUncheckedTakeEnumDataAddrInst(UncheckedTakeEnumDataAddrInst *UDAI) {
     *this << getIDAndType(UDAI->getOperand()) << ", "
           << SILDeclRef(UDAI->getElement(), SILDeclRef::Kind::EnumElement);
   }
-  
+
+  void visitUncheckedBorrowEnumDataAddrInst(UncheckedBorrowEnumDataAddrInst *UDAI) {
+    *this << getIDAndType(UDAI->getEnum()) << ", "
+          << SILDeclRef(UDAI->getElement(), SILDeclRef::Kind::EnumElement)
+          << " in "
+          << getIDAndType(UDAI->getScratch());
+  }
+
+  void visitUncheckedInPlaceEnumDataAddrInst(UncheckedInPlaceEnumDataAddrInst *UDAI) {
+    *this << getIDAndType(UDAI->getOperand()) << ", "
+          << SILDeclRef(UDAI->getElement(), SILDeclRef::Kind::EnumElement);
+  }
+
   void visitInjectEnumAddrInst(InjectEnumAddrInst *IUAI) {
     *this << getIDAndType(IUAI->getOperand()) << ", "
           << SILDeclRef(IUAI->getElement(), SILDeclRef::Kind::EnumElement);
   }
-  
+
   void visitTupleExtractInst(TupleExtractInst *EI) {
     *this << getIDAndType(EI->getOperand()) << ", " << EI->getFieldIndex();
     printForwardingOwnershipKind(EI, EI->getOperand());
@@ -2544,7 +2817,7 @@ public:
   void printMethodInst(MethodInst *I, SILValue Operand) {
     *this << getIDAndType(Operand) << ", " << I->getMember();
   }
-  
+
   void visitClassMethodInst(ClassMethodInst *AMI) {
     printMethodInst(AMI, AMI->getOperand());
     *this << " : " << AMI->getMember().getDecl()->getInterfaceType();
@@ -2562,6 +2835,12 @@ public:
     *this << " : " << AMI->getMember().getDecl()->getInterfaceType();
     *this << ", ";
     *this << AMI->getType();
+  }
+  void visitCOMMethodInst(COMMethodInst *CMI) {
+    printMethodInst(CMI, CMI->getOperand());
+    *this << " : " << CMI->getMember().getDecl()->getInterfaceType();
+    *this << ", ";
+    *this << CMI->getType();
   }
   void visitObjCSuperMethodInst(ObjCSuperMethodInst *AMI) {
     printMethodInst(AMI, AMI->getOperand());
@@ -2592,6 +2871,10 @@ public:
     *this << getIDAndType(OI->getOperand()) << " to " << OI->getType();
   }
   void visitOpenExistentialRefInst(OpenExistentialRefInst *OI) {
+    *this << getIDAndType(OI->getOperand()) << " to " << OI->getType();
+    printForwardingOwnershipKind(OI, OI->getOperand());
+  }
+  void visitOpenCOMExistentialInst(OpenCOMExistentialInst *OI) {
     *this << getIDAndType(OI->getOperand()) << " to " << OI->getType();
     printForwardingOwnershipKind(OI, OI->getOperand());
   }
@@ -2675,7 +2958,7 @@ public:
       subs.getGenericSignature()->getSugaredType(
         env->getOpenedElementShapeClass());
     *this << ", shape $" << sugaredShapeClass
-          << ", uuid \"" << env->getOpenedElementUUID() << "\"";
+          << ", id " << env->getOpenedElementID();
   }
   void visitPackElementGetInst(PackElementGetInst *I) {
     *this << Ctx.getID(I->getIndex()) << " of "
@@ -2716,6 +2999,24 @@ public:
 
   void visitFixLifetimeInst(FixLifetimeInst *RI) {
     *this << getIDAndType(RI->getOperand());
+  }
+
+  void visitDiagnoseInst(DiagnoseInst *I) {
+    using DiagnoseKind = DiagnoseInst::DiagnoseKind;
+    switch (I->getKind()) {
+    case DiagnoseKind::Invalid:
+      llvm::report_fatal_error("Invalid?!");
+    case DiagnoseKind::UnpermittedCopy:
+      *this << "[unpermitted_copy] ";
+      break;
+    case DiagnoseKind::LetReinit:
+      *this << "[let_reinit] ";
+      break;
+    case DiagnoseKind::MissingSuperInit:
+      *this << "[missing_super_init] ";
+      break;
+    }
+    *this << getIDAndType(I->getOperand());
   }
 
   void visitTypeValueInst(TypeValueInst *tvi) {
@@ -2785,6 +3086,9 @@ public:
   void visitEndCOWMutationAddrInst(EndCOWMutationAddrInst *ECMI) {
     *this << getIDAndType(ECMI->getOperand());
   }
+  void visitEndFormalScopeInst(EndFormalScopeInst *ECMI) {
+    *this << getIDAndType(ECMI->getOperand());
+  }
   void visitEndInitLetRefInst(EndInitLetRefInst *I) {
     *this << getIDAndType(I->getOperand());
   }
@@ -2810,6 +3114,7 @@ public:
     *this << getIDAndType(ESRL->getOperand());
   }
   void visitDeallocRefInst(DeallocRefInst *DI) {
+    printTailElems(DI->getTailAllocatedTypes(), DI->getTailAllocatedCounts());
     *this << getIDAndType(DI->getOperand());
   }
   void visitDeallocPartialRefInst(DeallocPartialRefInst *DPI) {
@@ -2837,6 +3142,7 @@ public:
           << getSILAccessEnforcementName(BAI->getEnforcement()) << "] "
           << (BAI->hasNoNestedConflict() ? "[no_nested_conflict] " : "")
           << (BAI->isFromBuiltin() ? "[builtin] " : "")
+          << (BAI->isUnresolved() ? "[unresolved] " : "")
           << getIDAndType(BAI->getOperand());
   }
   void visitMoveOnlyWrapperToCopyableAddrInst(
@@ -2860,7 +3166,7 @@ public:
           << getSILAccessEnforcementName(BAI->getEnforcement()) << "] "
           << (BAI->hasNoNestedConflict() ? "[no_nested_conflict] " : "")
           << (BAI->isFromBuiltin() ? "[builtin] " : "")
-          << getIDAndType(BAI->getSource()) << ", " 
+          << getIDAndType(BAI->getSource()) << ", "
           << getIDAndType(BAI->getBuffer());
   }
   void visitEndUnpairedAccessInst(EndUnpairedAccessInst *EAI) {
@@ -2884,6 +3190,7 @@ public:
 
   void visitIndexAddrInst(IndexAddrInst *IAI) {
     *this << (IAI->needsStackProtection() ? "[stack_protection] " : "")
+          << (IAI->isProjection() ? "[projection] " : "")
           << getIDAndType(IAI->getBase()) << ", "
           << getIDAndType(IAI->getIndex());
   }
@@ -2902,6 +3209,21 @@ public:
 
   void visitReturnInst(ReturnInst *RI) {
     *this << getIDAndType(RI->getOperand());
+  }
+
+  void visitReturnBorrowInst(ReturnBorrowInst *rbi) {
+    *this << getIDAndType(rbi->getReturnValue());
+
+    *this << " from_scopes (";
+    bool first = true;
+    for (SILValue ev : rbi->getEnclosingValues()) {
+      if (!first) {
+        *this << ", ";
+      }
+      first = false;
+      *this << getIDAndType(ev);
+    }
+    *this << ")";
   }
 
   void visitSpecifyTestInst(SpecifyTestInst *TSI) {
@@ -2930,7 +3252,7 @@ public:
     *this << ", resume " << Ctx.getID(YI->getResumeBB())
           << ", unwind " << Ctx.getID(YI->getUnwindBB());
   }
-  
+
   void visitGetAsyncContinuationInst(GetAsyncContinuationInst *GI) {
     if (GI->throws())
       *this << "[throws] ";
@@ -2947,11 +3269,11 @@ public:
     *this << GI->getFormalResumeType()
           << ", " << getIDAndType(GI->getOperand());
   }
-  
+
   void visitAwaitAsyncContinuationInst(AwaitAsyncContinuationInst *AI) {
     *this << getIDAndType(AI->getOperand())
           << ", resume " << Ctx.getID(AI->getResumeBB());
-    
+
     if (auto errorBB = AI->getErrorBB()) {
       *this << ", error " << Ctx.getID(errorBB);
     }
@@ -3056,7 +3378,7 @@ public:
         [&] { *this << ", "; });
     *this << ')';
   }
-  
+
   void visitBranchInst(BranchInst *UBI) {
     *this << Ctx.getID(UBI->getDestBB());
     printBranchArgs(UBI->getArgs());
@@ -3065,32 +3387,30 @@ public:
   void visitCondBranchInst(CondBranchInst *CBI) {
     *this << Ctx.getID(CBI->getCondition()) << ", "
           << Ctx.getID(CBI->getTrueBB());
-    printBranchArgs(CBI->getTrueArgs());
     *this << ", " << Ctx.getID(CBI->getFalseBB());
-    printBranchArgs(CBI->getFalseArgs());
     if (CBI->getTrueBBCount())
       *this << " !true_count(" << CBI->getTrueBBCount().getValue() << ")";
     if (CBI->getFalseBBCount())
       *this << " !false_count(" << CBI->getFalseBBCount().getValue() << ")";
   }
-  
+
   void visitKeyPathInst(KeyPathInst *KPI) {
     *this << KPI->getType() << ", ";
-    
+
     auto pattern = KPI->getPattern();
-    
+
     if (pattern->getGenericSignature()) {
       PrintOptions Opts;
       Opts.PrintInverseRequirements = true;
       pattern->getGenericSignature()->print(PrintState.OS, Opts);
       *this << ' ';
     }
-    
+
     *this << "(";
-    
+
     if (!pattern->getObjCString().empty())
       *this << "objc \"" << pattern->getObjCString() << "\"; ";
-    
+
     *this << "root $" << KPI->getPattern()->getRootType();
 
     for (auto &component : pattern->getComponents()) {
@@ -3098,7 +3418,7 @@ public:
 
       printKeyPathPatternComponent(component);
     }
-    
+
     *this << ')';
     if (!KPI->getSubstitutions().empty()) {
       *this << ' ';
@@ -3106,18 +3426,18 @@ public:
     }
     if (!KPI->getPatternOperands().empty()) {
       *this << " (";
-      
+
       interleave(KPI->getPatternOperands(),
         [&](const Operand &operand) {
           *this << Ctx.getID(operand.get());
         }, [&]{
           *this << ", ";
         });
-      
+
       *this << ")";
     }
   }
-  
+
   void
   printKeyPathPatternComponent(const KeyPathPatternComponent &component) {
     auto printComponentIndices =
@@ -3198,7 +3518,7 @@ public:
           printSubstitutions(subs);
         }
       }
-      
+
       break;
     }
     case KeyPathPatternComponent::Kind::OptionalWrap:
@@ -3374,6 +3694,9 @@ void SILNode::dump() const {
 
 void SILNode::print(raw_ostream &OS) const {
   SILPrintContext Ctx(OS);
+  print(Ctx);
+}
+void SILNode::print(SILPrintContext &Ctx) const {
   SILPrinter(Ctx).print(this);
 }
 
@@ -3393,6 +3716,9 @@ void SingleValueInstruction::dump() const {
 
 void SILInstruction::print(raw_ostream &OS) const {
   SILPrintContext Ctx(OS);
+  print(Ctx);
+}
+void SILInstruction::print(SILPrintContext &Ctx) const {
   SILPrinter(Ctx).print(this);
 }
 
@@ -3415,18 +3741,16 @@ void SILBasicBlock::dump(bool DebugInfo) const {
 /// Pretty-print the SILBasicBlock to the designated stream.
 void SILBasicBlock::print(raw_ostream &OS) const {
   SILPrintContext Ctx(OS);
-
+  print(Ctx);
+}
+void SILBasicBlock::print(SILPrintContext &Ctx) const {
   // Print the debug scope (and compute if we didn't do it already).
   auto &SM = this->getParent()->getModule().getASTContext().SourceMgr;
   for (auto &I : *this) {
     SILPrinter P(Ctx);
-    P.printDebugScope(I.getDebugScope(), SM);
+    P.printDebugScopes(I, SM);
   }
 
-  SILPrinter(Ctx).print(this);
-}
-
-void SILBasicBlock::print(SILPrintContext &Ctx) const {
   SILPrinter(Ctx).print(this);
 }
 
@@ -3479,18 +3803,18 @@ void SILFunction::dump(const char *FileName) const {
   print(os);
 }
 
-static StringRef getLinkageString(SILLinkage linkage) {
+StringRef swift::getLinkageString(SILLinkage linkage) {
   switch (linkage) {
-  case SILLinkage::Public: return "public ";
-  case SILLinkage::PublicNonABI: return "non_abi ";
-  case SILLinkage::Package: return "package ";
-  case SILLinkage::PackageNonABI: return "package_non_abi ";
-  case SILLinkage::Hidden: return "hidden ";
-  case SILLinkage::Shared: return "shared ";
-  case SILLinkage::Private: return "private ";
-  case SILLinkage::PublicExternal: return "public_external ";
-  case SILLinkage::PackageExternal: return "package_external ";
-  case SILLinkage::HiddenExternal: return "hidden_external ";
+  case SILLinkage::Public: return "public";
+  case SILLinkage::PublicNonABI: return "non_abi";
+  case SILLinkage::Package: return "package";
+  case SILLinkage::PackageNonABI: return "package_non_abi";
+  case SILLinkage::Hidden: return "hidden";
+  case SILLinkage::Shared: return "shared";
+  case SILLinkage::Private: return "private";
+  case SILLinkage::PublicExternal: return "public_external";
+  case SILLinkage::PackageExternal: return "package_external";
+  case SILLinkage::HiddenExternal: return "hidden_external";
   }
   llvm_unreachable("bad linkage");
 }
@@ -3501,7 +3825,7 @@ static void printLinkage(llvm::raw_ostream &OS, SILLinkage linkage,
       (!isDefinition && linkage == SILLinkage::DefaultForDeclaration))
     return;
 
-  OS << getLinkageString(linkage);
+  OS << getLinkageString(linkage) << ' ';
 }
 
 
@@ -3537,7 +3861,7 @@ void SILFunction::print(SILPrintContext &PrintCtx) const {
     for (auto &BB : *this)
       for (auto &I : BB) {
         SILPrinter P(PrintCtx);
-        P.printDebugScope(I.getDebugScope(), SM);
+        P.printDebugScopes(I, SM);
       }
     OS << "\n";
   }
@@ -3558,11 +3882,9 @@ void SILFunction::print(SILPrintContext &PrintCtx) const {
   }
   OS << '\n';
 
-  if (auto functionIsolation = getActorIsolation()) {
-    OS << "// Isolation: ";
-    functionIsolation->print(OS);
-    OS << '\n';
-  }
+  OS << "// Isolation: ";
+  getActorIsolation().print(OS);
+  OS << '\n';
 
   printClangQualifiedNameCommentIfPresent(OS, getClangDecl());
 
@@ -3584,7 +3906,11 @@ void SILFunction::print(SILPrintContext &PrintCtx) const {
     OS << "[signature_optimized_thunk] ";
     break;
   case IsReabstractionThunk: OS << "[reabstraction_thunk] "; break;
+  case IsDistributedThunk: OS << "[distributed_thunk] "; break;
+  case IsDistributedProxyAdapterThunk: OS << "[distributed_proxy_adapter_thunk] "; break;
   }
+  if (isClosure())
+    OS << "[closure] ";
   if (isDynamicallyReplaceable()) {
     OS << "[dynamically_replacable] ";
   }
@@ -3603,12 +3929,15 @@ void SILFunction::print(SILPrintContext &PrintCtx) const {
   if (hasUnsafeNonEscapableResult()) {
     OS << "[unsafe_nonescapable_result] ";
   }
-
   if (isExactSelfClass()) {
     OS << "[exact_self_class] ";
   }
-  if (isWithoutActuallyEscapingThunk())
+  if (isWithoutActuallyEscapingThunk()) {
     OS << "[without_actually_escaping] ";
+  }
+  if (hasOwnershipForTrivialValues()) {
+    OS << "[ownership_for_trivial] ";
+  }
 
   switch (getSpecialPurpose()) {
   case SILFunction::Purpose::None:
@@ -3625,13 +3954,37 @@ void SILFunction::print(SILPrintContext &PrintCtx) const {
   }
   if (isAlwaysWeakImported())
     OS << "[weak_imported] ";
+  if (auto cgModel = codeGenerationModel()) {
+    switch (*cgModel) {
+    case CodeGenerationModel::Interface:
+      OS << "[export_interface] ";
+      break;
+
+    case CodeGenerationModel::Implementation:
+      OS << "[export_implementation] ";
+      break;
+
+    case CodeGenerationModel::Inlinable:
+      break;
+    }
+  }
+
   auto availability = getAvailabilityForLinkage();
   if (!availability.isAlwaysAvailable()) {
     OS << "[available " << availability.getVersionString() << "] ";
   }
 
+  if (auto isolation = getActorIsolation()) {
+    if (isolation.isSILParsed() || SILPrintFunctionIsolationInfo) {
+      OS << "[isolation \"";
+      isolation.printForSIL(OS);
+      OS << "\"] ";
+    }
+  }
+
   switch (getInlineStrategy()) {
     case NoInline: OS << "[noinline] "; break;
+    case HeuristicAlwaysInline: OS << "[heuristic_always_inline] "; break;
     case AlwaysInline: OS << "[always_inline] "; break;
     case InlineDefault: break;
   }
@@ -3651,6 +4004,7 @@ void SILFunction::print(SILPrintContext &PrintCtx) const {
     case PerformanceConstraints::NoRuntime:      OS << "[no_runtime] "; break;
     case PerformanceConstraints::NoExistentials: OS << "[no_existentials] "; break;
     case PerformanceConstraints::NoObjCBridging: OS << "[no_objc_bridging] "; break;
+    case PerformanceConstraints::ManualOwnership: OS << "[manual_ownership] "; break;
   }
 
   if (isPerformanceConstraint())
@@ -3687,7 +4041,9 @@ void SILFunction::print(SILPrintContext &PrintCtx) const {
     OS << "[_semantics \"" << Attr << "\"] ";
 
   for (auto *Attr : getSpecializeAttrs()) {
-    OS << "[_specialize "; Attr->print(OS); OS << "] ";
+    OS << (Attr->isSpecializedSpelling() ? "[specialized " : "[_specialize ");
+    Attr->print(OS);
+    OS << "] ";
   }
 
   if (markedAsUsed())
@@ -3695,6 +4051,9 @@ void SILFunction::print(SILPrintContext &PrintCtx) const {
 
   if (!section().empty())
     OS << "[section \"" << section() << "\"] ";
+
+  if (!asmName().empty())
+    OS << "[asmname \"" << asmName() << "\"] ";
 
   // TODO: Handle clang node owners which don't have a name.
   if (hasClangNode() && getClangNodeOwner()->hasName()) {
@@ -3709,13 +4068,27 @@ void SILFunction::print(SILPrintContext &PrintCtx) const {
   // SIB) after importing canonical SIL from another module. If the imported
   // functions are reserialized (e.g. shared linkage), then we must preserve
   // this attribute.
-  if (WasDeserializedCanonical && getModule().getStage() == SILStage::Raw)
+  if (WasDeserializedCanonical && getModule().getStageFloor() == SILStage::Raw)
     OS << "[canonical] ";
+
+  // A function that is ahead of the module's stage floor carries its own stage.
+  // A function at the floor prints nothing: the module `sil_stage` line already
+  // captures this.
+  if (getFunctionStage() > getModule().getStageFloor())
+    OS << "[stage=" << getSILStageName(getFunctionStage()) << "] ";
 
   // If this function is not an external declaration /and/ is in ownership ssa
   // form, print [ossa].
   if (!isExternalDeclaration() && hasOwnership())
     OS << "[ossa] ";
+
+  // If this function is not yet address-lowered in an opaque values build,
+  // indicate this with [opaque].
+  if (!hasLoweredAddresses())
+    OS << "[opaque] ";
+
+  if (hasUnresolvedLifetimes())
+    OS << "[unresolved] ";
 
   if (needsStackProtection())
     OS << "[stack_protection] ";
@@ -3728,7 +4101,7 @@ void SILFunction::print(SILPrintContext &PrintCtx) const {
       OS << " !function_entry_count(" << eCount.getValue() << ")";
     }
     OS << " {\n";
-    
+
     writeEffects(OS);
 
     SILPrinter(PrintCtx, sugaredTypeNames.empty() ? nullptr : &sugaredTypeNames)
@@ -3742,7 +4115,7 @@ void SILFunction::print(SILPrintContext &PrintCtx) const {
 
   OS << "\n\n";
 }
-      
+
 /// Pretty-print the SILFunction's name using SIL syntax,
 /// '@function_mangled_name'.
 void SILFunction::printName(raw_ostream &OS) const { OS << "@" << Name; }
@@ -3760,6 +4133,30 @@ void SILGlobalVariable::print(llvm::raw_ostream &OS, bool Verbose) const {
 
   if (isLet())
     OS << "[let] ";
+
+  if (markedAsUsed())
+    OS << "[used] ";
+
+  if (auto cgModel = codeGenerationModel()) {
+    switch (*cgModel) {
+    case CodeGenerationModel::Interface:
+      OS << "[export_interface] ";
+      break;
+
+    case CodeGenerationModel::Implementation:
+      OS << "[export_implementation] ";
+      break;
+
+    case CodeGenerationModel::Inlinable:
+      break;
+    }
+  }
+
+  if (!asmName().empty())
+    OS << "[asmname \"" << asmName() << "\"] ";
+
+  if (!section().empty())
+    OS << "[section \"" << section() << "\"] ";
 
   printName(OS);
   OS << " : " << LoweredType;
@@ -3790,7 +4187,7 @@ void SILGlobalVariable::dump() const {
 void SILGlobalVariable::printName(raw_ostream &OS) const {
   OS << "@" << Name;
 }
-      
+
 /// Pretty-print the SILModule to errs.
 void SILModule::dump(bool Verbose) const {
   SILPrintContext Ctx(llvm::errs(), Verbose);
@@ -3895,7 +4292,12 @@ static void printSILMoveOnlyDeinits(
       [](const SILMoveOnlyDeinit *v1, const SILMoveOnlyDeinit *v2) -> bool {
         StringRef name1 = v1->getNominalDecl()->getName().str();
         StringRef name2 = v2->getNominalDecl()->getName().str();
-        return name1.compare(name2) == -1;
+        if (int cmp = name1.compare(name2))
+          return cmp == -1;
+        // A nominal decl can have several specialized deinits, so fall back to
+        // the implementation name to get a deterministic order.
+        return v1->getImplementation()->getName() <
+               v2->getImplementation()->getName();
       });
   for (const auto *tbl : sortedTables)
     tbl->print(printCtx.OS(), printCtx.printVerbose());
@@ -4007,7 +4409,7 @@ static void printSILLinearMapTypes(SILPrintContext &Ctx,
   Options.PrintInSILBody = false;
 
   SmallVector<Decl *, 32> topLevelDecls;
-  M->getTopLevelDecls(topLevelDecls);
+  M->getTopLevelDeclsWithAuxiliaryDecls(topLevelDecls);
   for (const Decl *D : topLevelDecls) {
     if (D->getDeclContext() == M)
       continue;
@@ -4141,19 +4543,8 @@ static void printExternallyVisibleDecls(SILPrintContext &Ctx,
 void SILModule::print(SILPrintContext &PrintCtx, ModuleDecl *M,
                       bool PrintASTDecls) const {
   llvm::raw_ostream &OS = PrintCtx.OS();
-  OS << "sil_stage ";
-  switch (Stage) {
-  case SILStage::Raw:
-    OS << "raw";
-    break;
-  case SILStage::Canonical:
-    OS << "canonical";
-    break;
-  case SILStage::Lowered:
-    OS << "lowered";
-    break;
-  }
-  
+  OS << "sil_stage " << getSILStageName(StageFloor);
+
   OS << "\n\nimport " << BUILTIN_NAME
      << "\nimport " << STDLIB_NAME
      << "\nimport " << SWIFT_SHIMS_NAME << "\n\n";
@@ -4172,7 +4563,7 @@ void SILModule::print(SILPrintContext &PrintCtx, ModuleDecl *M,
     bool WholeModuleMode = (M == AssociatedDeclContext);
 
     SmallVector<Decl *, 32> topLevelDecls;
-    M->getTopLevelDecls(topLevelDecls);
+    M->getTopLevelDeclsWithAuxiliaryDecls(topLevelDecls);
     for (const Decl *D : topLevelDecls) {
       if (!WholeModuleMode && !(D->getDeclContext() == AssociatedDeclContext))
           continue;
@@ -4222,6 +4613,9 @@ void SILNode::dumpInContext() const {
 }
 void SILNode::printInContext(llvm::raw_ostream &OS) const {
   SILPrintContext Ctx(OS);
+  printInContext(Ctx);
+}
+void SILNode::printInContext(SILPrintContext &Ctx) const {
   SILPrinter(Ctx).printInContext(this);
 }
 
@@ -4230,6 +4624,9 @@ void SILInstruction::dumpInContext() const {
 }
 void SILInstruction::printInContext(llvm::raw_ostream &OS) const {
   SILPrintContext Ctx(OS);
+  printInContext(Ctx);
+}
+void SILInstruction::printInContext(SILPrintContext &Ctx) const {
   SILPrinter(Ctx).printInContext(asSILNode());
 }
 
@@ -4278,13 +4675,27 @@ void SILVTableEntry::print(llvm::raw_ostream &OS) const {
 void SILVTable::print(llvm::raw_ostream &OS, bool Verbose) const {
   OS << "sil_vtable ";
   printSerializedKind(OS, getSerializedKind());
-  
+
   if (SILType classTy = getClassType()) {
     OS << classTy;
   } else {
     OS << getClass()->getName();
   }
   OS << " {\n";
+
+  PrintOptions options = PrintOptions::printSIL();
+
+  for (auto confEntry : getConformances()) {
+    if (confEntry.hasConformance()) {
+      OS << "  conformance ";
+      confEntry.getConformance()->printName(OS, options);
+      OS << '\n';
+    } else {
+      OS << "  no_conformance ";
+      printValueDecl(confEntry.getProtocol(), OS);
+      OS << '\n';
+    }
+  }
 
   for (auto &entry : getEntries()) {
     OS << "  ";
@@ -4299,7 +4710,12 @@ void SILVTable::dump() const { print(llvm::errs()); }
 void SILMoveOnlyDeinit::print(llvm::raw_ostream &OS, bool verbose) const {
   OS << "sil_moveonlydeinit ";
   printSerializedKind(OS, getSerializedKind());
-  OS << getNominalDecl()->getName() << " {\n";
+  if (SILType nominalTy = getNominalType()) {
+    OS << nominalTy;
+  } else {
+    OS << getNominalDecl()->getName();
+  }
+  OS << " {\n";
   OS << "  @" << getImplementation()->getName();
   OS << "\t// " << demangleSymbol(getImplementation()->getName());
   OS << "\n";
@@ -4409,7 +4825,7 @@ void SILWitnessTable::print(llvm::raw_ostream &OS, bool Verbose) const {
   }
 
   OS << " {\n";
-  
+
   for (auto &witness : getEntries()) {
     witness.print(OS, Verbose, Options);
   }
@@ -4450,14 +4866,14 @@ void SILDefaultWitnessTable::print(llvm::raw_ostream &OS, bool Verbose) const {
   OS << "sil_default_witness_table ";
   printLinkage(OS, getLinkage(), ForDefinition);
   OS << getProtocol()->getName() << " {\n";
-  
+
   PrintOptions options = PrintOptions::printSIL();
   options.GenericSig = Protocol->getGenericSignatureOfContext().getPointer();
 
   for (auto &witness : getEntries()) {
     witness.print(OS, Verbose, options);
   }
-  
+
   OS << "}\n\n";
 }
 
@@ -4519,6 +4935,9 @@ void SILDifferentiabilityWitness::print(llvm::raw_ostream &OS,
   // ([serialized])?
   if (isSerialized())
     OS << "[serialized] ";
+  // ([default])?
+  if (isDefault())
+    OS << "[default] ";
   // Kind
   OS << '[';
   switch (getKind()) {
@@ -4632,11 +5051,10 @@ void SILDebugScope::print(SourceManager &SM, llvm::raw_ostream &OS,
   OS << "\n";
   OS.indent(Indent + 2);
   OS << " parent: ";
-  if (auto *P = Parent.dyn_cast<const SILDebugScope *>()) {
+  if (auto *P = dyn_cast_if_present<const SILDebugScope *>(Parent)) {
     P->print(SM, OS, Indent + 2);
     OS.indent(Indent + 2);
-  }
-  else if (auto *F = Parent.dyn_cast<SILFunction *>())
+  } else if (auto *F = dyn_cast_if_present<SILFunction *>(Parent))
     OS << "@" << F->getName();
   else
     OS << "nullptr";
@@ -4792,7 +5210,7 @@ ID SILPrintContext::getID(const SILBasicBlock *Block) {
     if (sortSIL()) {
       std::vector<SILBasicBlock *> RPOT;
       auto *UnsafeF = const_cast<SILFunction *>(Block->getParent());
-      std::copy(po_begin(UnsafeF), po_end(UnsafeF), std::back_inserter(RPOT));
+      llvm::copy(post_order(UnsafeF), std::back_inserter(RPOT));
       std::reverse(RPOT.begin(), RPOT.end());
       // Initialize IDs so our IDs are in RPOT as well. This is a hack.
       for (unsigned Index : indices(RPOT))
@@ -4813,18 +5231,22 @@ ID SILPrintContext::getID(SILNodePointer node) {
 
   if (isa<SILUndef>(node.get()))
     return {ID::SILUndef, 0};
-  
+
   SILBasicBlock *BB = node->getParentBlock();
   if (!BB) {
     return { ID::Null, 0 };
   }
   if (SILFunction *F = BB->getParent()) {
-    setContext(F);
-    // Lazily initialize the instruction -> ID mapping.
-    if (ValueToIDMap.empty())
-      F->numberValues(ValueToIDMap);
-    ID R = {ID::SSAValue, ValueToIDMap[node]};
-    return R;
+    // Debug-only blocks use a locally-scoped numbering rather than the
+    // function-wide numbering.
+    if (!BB->isDebugReconstructionBlock()) {
+      setContext(F);
+      // Lazily initialize the instruction -> ID mapping.
+      if (ValueToIDMap.empty())
+        F->numberValues(ValueToIDMap);
+      ID R = {ID::SSAValue, ValueToIDMap[node]};
+      return R;
+    }
   }
 
   setContext(BB);
@@ -4838,6 +5260,9 @@ ID SILPrintContext::getID(SILNodePointer node) {
 
   // Otherwise, initialize the instruction -> ID mapping cache.
   unsigned idx = 0;
+  // Number block arguments first (used for debug-only blocks).
+  for (auto *arg : BB->getArguments())
+    ValueToIDMap[arg] = idx++;
   for (auto &I : *BB) {
     // Give the instruction itself the next ID.
     ValueToIDMap[I.asSILNode()] = idx;

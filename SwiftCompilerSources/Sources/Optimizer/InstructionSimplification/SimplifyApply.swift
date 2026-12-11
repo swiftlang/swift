@@ -19,6 +19,11 @@ extension ApplyInst : OnoneSimplifiable, SILCombineSimplifiable {
       return
     }
     if context.tryOptimizeKeypath(apply: self) {
+      for arg in arguments {
+        if let keypath = arg.getRootKeypath() {
+          context.notifyInstructionChanged(keypath)
+        }
+      }
       context.erase(instruction: self)
       return
     }
@@ -39,6 +44,12 @@ extension ApplyInst : OnoneSimplifiable, SILCombineSimplifiable {
 
 extension TryApplyInst : OnoneSimplifiable, SILCombineSimplifiable {
   func simplify(_ context: SimplifyContext) {
+    if tryTransformThickToThinCallee(of: self, context) {
+      return
+    }
+    if tryRemoveUninhabitedErrorEdge(of: self, context) {
+      return
+    }
     if context.tryDevirtualize(apply: self, isMandatory: false) != nil {
       return
     }
@@ -62,18 +73,16 @@ extension BeginApplyInst : OnoneSimplifiable {
 ///   %2 = thin_to_thick_function %1
 ///   %3 = apply %1(...): @convention(thin)
 ///
-private func tryTransformThickToThinCallee(of apply: ApplyInst, _ context: SimplifyContext) -> Bool {
+/// The same applies to a `try_apply`.
+///
+/// A consumed callee is only rewritten if it is noncopyable, because a copyable one might have a
+/// retain that the call balances.
+///
+private func tryTransformThickToThinCallee(of apply: FullApplySite, _ context: SimplifyContext) -> Bool {
   if let tttf = apply.callee as? ThinToThickFunctionInst,
-     !apply.callee.type.isCalleeConsumedFunction
+     !apply.callee.type.isCalleeConsumedFunction || apply.callee.type.isMoveOnly
   {
-    let builder = Builder(before: apply, context)
-    let newApply = builder.createApply(function: tttf.operand.value,
-                                       apply.substitutionMap,
-                                       arguments: Array(apply.arguments),
-                                       isNonThrowing: apply.isNonThrowing,
-                                       isNonAsync: apply.isNonAsync,
-                                       specializationInfo: apply.specializationInfo)
-    apply.replace(with: newApply, context)
+    apply.replace(withCallee: tttf.operand.value, arguments: Array(apply.arguments), context)
     return true
   }
   return false
@@ -95,7 +104,7 @@ private func tryRemoveArrayCast(apply: ApplyInst, _ context: SimplifyContext) ->
           // Check if the cast function has the expected calling convention
         apply.arguments.count == 1,
         apply.convention(of: apply.argumentOperands[0]) == .directGuaranteed,
-        apply.functionConvention.results[0].convention == .owned,
+        apply.functionConvention.resultsWithError[0].convention == .owned,
         apply.type.isOptional,
 
         // Check if the source and target type of the cast is identical.
@@ -135,7 +144,9 @@ private func tryOptimizeEnumComparison(apply: ApplyInst, _ context: SimplifyCont
   let lhs = apply.arguments[0]
   let rhs = apply.arguments[1]
   guard let enumDecl = lhs.type.nominal as? EnumDecl,
-        enumDecl.hasRawType,
+        // A custom raw type can implement the case comparison in a way that comparing different cases
+        // will return `true`. Therefore only do the optimization for known stdlib raw value types.
+        enumDecl.hasKnownRawType(context),
         !enumDecl.isResilient(in: apply.parentFunction),
         !enumDecl.hasClangNode,
         lhs.type.isAddress,
@@ -173,12 +184,14 @@ private func tryReplaceExistentialArchetype(of apply: ApplyInst, _ context: Simp
   if let concreteType = apply.concreteTypeOfDependentExistentialArchetype,
      apply.canReplaceExistentialArchetype()
   {
+    let newArgs = apply.replaceExistentialArchetypeInArguments(withConcreteType: concreteType, context)
+
     let builder = Builder(after: apply, context)
 
     let newApply = builder.createApply(
       function: apply.callee,
       apply.replaceOpenedArchetypeInSubstitutions(withConcreteType: concreteType, context),
-      arguments: apply.replaceExistentialArchetypeInArguments(withConcreteType: concreteType, context),
+      arguments: newArgs,
       isNonThrowing: apply.isNonThrowing, isNonAsync: apply.isNonAsync,
       specializationInfo: apply.specializationInfo)
     apply.replace(with: newApply, context)
@@ -188,17 +201,51 @@ private func tryReplaceExistentialArchetype(of apply: ApplyInst, _ context: Simp
   return false
 }
 
+/// If the callee cannot construct its error - because the error type is uninhabited - the error
+/// branch of a `try_apply` is dead. This happens when a `throws(E)` function is specialized for
+/// `E == Never`.
+///
+///   try_apply %0() : $@convention(thin) () -> (Int, @error Never), normal bb1, error bb2
+/// ->
+///   %1 = apply [nothrow] %0() : $@convention(thin) () -> (Int, @error Never)
+///   br bb1(%1)
+///
+/// Without this, the rethrow in the error block survives to IRGen, which has to emit it as an
+/// unconditional trap - together with the (equally dead) test of the error result which reaches it.
+private func tryRemoveUninhabitedErrorEdge(of tryApply: TryApplyInst, _ context: SimplifyContext) -> Bool {
+  guard tryApply.functionConvention.hasUninhabitedErrorResult(in: tryApply.parentFunction) else {
+    return false
+  }
+
+  let builder = Builder(before: tryApply, context)
+  let apply = builder.createApply(function: tryApply.callee,
+                                  tryApply.substitutionMap,
+                                  arguments: Array(tryApply.arguments),
+                                  isNonThrowing: true,
+                                  isNonAsync: tryApply.isNonAsync,
+                                  specializationInfo: tryApply.specializationInfo,
+                                  argumentLocationsFrom: tryApply)
+  builder.createBranch(to: tryApply.normalBlock, arguments: [apply])
+  context.erase(instruction: tryApply)
+
+  // The error block is now unreachable and gets removed by the dead-block cleanup of the
+  // simplification pass.
+  return true
+}
+
 // The same as the previous function, just for try_apply instructions.
 private func tryReplaceExistentialArchetype(of tryApply: TryApplyInst, _ context: SimplifyContext) -> Bool {
   if let concreteType = tryApply.concreteTypeOfDependentExistentialArchetype,
      tryApply.canReplaceExistentialArchetype()
   {
+    let newArgs = tryApply.replaceExistentialArchetypeInArguments(withConcreteType: concreteType, context)
+
     let builder = Builder(before: tryApply, context)
 
     builder.createTryApply(
       function: tryApply.callee,
       tryApply.replaceOpenedArchetypeInSubstitutions(withConcreteType: concreteType, context),
-      arguments: tryApply.replaceExistentialArchetypeInArguments(withConcreteType: concreteType, context),
+      arguments: newArgs,
       normalBlock: tryApply.normalBlock, errorBlock: tryApply.errorBlock,
       isNonAsync: tryApply.isNonAsync,
       specializationInfo: tryApply.specializationInfo)
@@ -216,8 +263,9 @@ private extension FullApplySite {
     // Make sure that existential archetype _is_ a replacement type and not e.g. _contained_ in a
     // replacement type, like
     //    apply %1<Array<@opened("...")>()
-    guard substitutionMap.replacementTypes.contains(where: { $0.isExistentialArchetype }),
-          substitutionMap.replacementTypes.allSatisfy({ $0.isExistentialArchetype || !$0.hasLocalArchetype })
+    // TODO: support non-root existential archetypes
+    guard substitutionMap.replacementTypes.contains(where: { $0.isRootExistentialArchetype }),
+          substitutionMap.replacementTypes.allSatisfy({ $0.isRootExistentialArchetype || !$0.hasLocalArchetype })
     else {
       return false
     }
@@ -237,9 +285,9 @@ private extension FullApplySite {
       let type = value.type
       // Allow three cases:
              // case 1. the argument _is_ the existential archetype
-      return type.isExistentialArchetype ||
+      return type.isRootExistentialArchetype ||
              // case 2. the argument _is_ a metatype of the existential archetype
-             (type.isMetatype && type.canonicalType.instanceTypeOfMetatype.isExistentialArchetype) ||
+             (type.isMetatype && type.canonicalType.instanceTypeOfMetatype.isRootExistentialArchetype) ||
              // case 3. the argument has nothing to do with the existential archetype (or any other local archetype)
              !type.hasLocalArchetype
     }
@@ -249,13 +297,26 @@ private extension FullApplySite {
     withConcreteType concreteType: CanonicalType,
     _ context: SimplifyContext
   ) -> [Value] {
-    let newArgs = arguments.map { (arg) -> Value in
+    let newArgs = argumentOperands.map { (argOp) -> Value in
+      let arg = argOp.value
       if arg.type.isExistentialArchetype {
         // case 1. the argument _is_ the existential archetype:
         //         just insert an address cast to satisfy type equivalence.
         let builder = Builder(before: self, context)
         let concreteSILType = concreteType.loweredType(in: self.parentFunction)
-        return builder.createUncheckedAddrCast(from: arg, to: concreteSILType.addressType)
+        if arg.type.isAddress {
+          return builder.createUncheckedAddrCast(from: arg, to: concreteSILType.addressType)
+        } else {
+          if convention(of: argOp) == .directGuaranteed, arg.ownership == .owned {
+            let beginBorrow = builder.createBeginBorrow(of: arg)
+            Builder.insert(after: self, location: self.location, context) { endBuilder in
+              endBuilder.createEndBorrow(of: beginBorrow)
+            }
+            return builder.createUncheckedRefCast(from: beginBorrow, to: concreteSILType)
+          } else {
+            return builder.createUncheckedRefCast(from: arg, to: concreteSILType)
+          }
+        }
       }
       if arg.type.isMetatype, arg.type.canonicalType.instanceTypeOfMetatype.isExistentialArchetype {
         // case 2. the argument _is_ a metatype of the existential archetype:
@@ -287,5 +348,44 @@ private extension Type {
   func optionalPayloadType(in function: Function) -> Type {
     let subs = contextSubstitutionMap
     return subs.replacementTypes[0].loweredType(in: function)
+  }
+}
+
+private extension EnumDecl {
+  func hasKnownRawType(_ context: SimplifyContext) -> Bool {
+    guard let rawType,
+          let rawTypeDecl = rawType.nominal
+    else {
+      return false
+    }
+    switch rawTypeDecl {
+    case context.swiftIntDecl,
+         context.swiftInt64Decl,
+         context.swiftInt32Decl,
+         context.swiftInt16Decl,
+         context.swiftInt8Decl,
+         context.swiftUIntDecl,
+         context.swiftUInt64Decl,
+         context.swiftUInt32Decl,
+         context.swiftUInt16Decl,
+         context.swiftUInt8Decl,
+         context.swiftStringDecl:
+      return true
+    default:
+      return false
+    }
+  }
+}
+
+private extension Value {
+  func getRootKeypath() -> KeyPathInst? {
+    switch self {
+    case let keypath as KeyPathInst:
+      return keypath
+    case is UpcastInst, is BeginBorrowInst, is MoveValueInst, is CopyValueInst:
+      return (self as! UnaryInstruction).operand.value.getRootKeypath()
+    default:
+      return nil
+    }
   }
 }

@@ -22,22 +22,51 @@
 #include "swift/AST/AvailabilityRange.h"
 #include "swift/AST/Identifier.h"
 #include "swift/AST/PlatformKindUtils.h"
+#include "swift/AST/TypeAlignments.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/LLVM.h"
 #include "swift/Basic/SourceLoc.h"
 #include "llvm/ADT/FoldingSet.h"
 #include "llvm/ADT/PointerEmbeddedInt.h"
 #include "llvm/ADT/PointerUnion.h"
+#include "llvm/Support/raw_ostream.h"
 
 namespace swift {
 class ASTContext;
+class AvailabilityDomainAndRange;
 class CustomAvailabilityDomain;
-class Decl;
 class DeclContext;
+class FuncDecl;
 class ModuleDecl;
+class ValueDecl;
+
+/// Discriminates whether a version tuple represents the `introduced:`,
+/// `deprecated:`, or `obsoleted:` version of an `@available` attribute.
+enum class AvailabilityVersionKind {
+  Introduced,
+  Deprecated,
+  Obsoleted,
+};
 
 /// Represents a dimension of availability (e.g. macOS platform or Swift
-/// language mode).
+/// language mode). The `Swift` domain is the bottom element of a lattice
+/// containing the platform domains representing ABI stable platforms like
+/// `macOS` and `iOS`:
+///
+///      *────────Swift──────SwiftLang──────Windows──...
+///  (universal)    │           Mode
+///                 │
+///             anyAppleOS
+///        ┌──────┬─┴──┬──────────────┐
+///        │      │    │              │
+///     watchOS macOS tvOS           iOS
+///        │      │    │       ┌──────┼───────────┐
+///     watchOS macOS tvOS     │      │           │
+///     AppExt AppExt AppExt iOS   visionOS   macCatalyst
+///                         AppExt    │           │
+///                                visionOS   macCatalyst
+///                                 AppExt      AppExt
+///
 class AvailabilityDomain final {
 public:
   enum class Kind : uint8_t {
@@ -46,7 +75,11 @@ public:
     Universal,
 
     /// Represents availability with respect to Swift language mode.
-    SwiftLanguage,
+    SwiftLanguageMode,
+
+    /// Represents availability with respect to the Swift runtime when it is not
+    /// built-in to the target platform.
+    StandaloneSwiftRuntime,
 
     /// Represents PackageDescription availability.
     PackageDescription,
@@ -70,6 +103,9 @@ private:
   /// domain can be encapsulated inline in this class.
   class InlineDomain {
     Kind kind;
+    /// The platform of a `Kind::Platform` domain. Every other kind stores a
+    /// placeholder that `getPlatform()` never hands out, since `kind`
+    /// discriminates whether this field is meaningful.
     PlatformKind platform;
 
   public:
@@ -81,8 +117,13 @@ private:
       PlatformShift = KindShift - sizeof(PlatformKind) * CHAR_BIT,
     };
 
-    InlineDomain(Kind kind, PlatformKind platform)
-        : kind(kind), platform(platform) {};
+    InlineDomain(Kind kind, std::optional<PlatformKind> platform)
+        : kind(kind),
+          // A placeholder is needed for the kinds that have no platform. Any
+          // valid enumerator will do, since `getPlatform()` gates on `kind`.
+          platform(platform.value_or(PlatformKind{})) {
+      DEBUG_ASSERT(platform.has_value() == (kind == Kind::Platform));
+    };
     InlineDomain(IntReprType value)
         : kind(static_cast<Kind>(value >> KindShift)),
           platform(static_cast<PlatformKind>(value >> PlatformShift)) {}
@@ -95,7 +136,13 @@ private:
     }
 
     Kind getKind() const { return kind; }
-    PlatformKind getPlatform() { return platform; }
+
+    std::optional<PlatformKind> getPlatform() const {
+      if (kind != Kind::Platform)
+        return std::nullopt;
+
+      return platform;
+    }
   };
 
   using InlineDomainPtr =
@@ -105,7 +152,7 @@ private:
   Storage storage;
 
   AvailabilityDomain(Kind kind)
-      : storage(InlineDomain(kind, PlatformKind::none).asInteger()) {
+      : storage(InlineDomain(kind, std::nullopt).asInteger()) {
     DEBUG_ASSERT(kind != Kind::Platform);
   };
 
@@ -118,11 +165,19 @@ private:
   AvailabilityDomain(Storage storage) : storage(storage) {};
 
   std::optional<InlineDomain> getInlineDomain() const {
-    return storage.is<InlineDomainPtr>()
+    return isa<InlineDomainPtr>(storage)
                ? static_cast<std::optional<InlineDomain>>(
-                     storage.get<InlineDomainPtr>())
+                     cast<InlineDomainPtr>(storage))
                : std::nullopt;
   }
+
+  std::optional<AvailabilityDomain>
+  getRemappedDomainOrNull(const ASTContext &ctx) const;
+
+  AvailabilityRange getRemappedRange(AvailabilityDomain toDomain,
+                                     const llvm::VersionTuple &version,
+                                     AvailabilityVersionKind versionKind,
+                                     const ASTContext &ctx) const;
 
 public:
   AvailabilityDomain() {}
@@ -132,13 +187,15 @@ public:
   }
 
   static AvailabilityDomain forPlatform(PlatformKind platformKind) {
-    bool isPlatform = platformKind != PlatformKind::none;
-    ASSERT(isPlatform);
     return AvailabilityDomain(platformKind);
   }
 
-  static AvailabilityDomain forSwiftLanguage() {
-    return AvailabilityDomain(Kind::SwiftLanguage);
+  static AvailabilityDomain forSwiftLanguageMode() {
+    return AvailabilityDomain(Kind::SwiftLanguageMode);
+  }
+
+  static AvailabilityDomain forStandaloneSwiftRuntime() {
+    return AvailabilityDomain(Kind::StandaloneSwiftRuntime);
   }
 
   static AvailabilityDomain forPackageDescription() {
@@ -151,8 +208,7 @@ public:
 
   /// If `decl` represents an availability domain, returns the corresponding
   /// `AvailabilityDomain` value. Otherwise, returns `std::nullopt`.
-  static std::optional<AvailabilityDomain> forCustom(Decl *decl,
-                                                     const ASTContext &ctx);
+  static std::optional<AvailabilityDomain> forCustom(ValueDecl *decl);
 
   static AvailabilityDomain forCustom(const CustomAvailabilityDomain *domain) {
     return AvailabilityDomain(domain);
@@ -179,7 +235,13 @@ public:
 
   bool isPlatform() const { return getKind() == Kind::Platform; }
 
-  bool isSwiftLanguage() const { return getKind() == Kind::SwiftLanguage; }
+  bool isSwiftLanguageMode() const {
+    return getKind() == Kind::SwiftLanguageMode;
+  }
+
+  bool isStandaloneSwiftRuntime() const {
+    return getKind() == Kind::StandaloneSwiftRuntime;
+  }
 
   bool isPackageDescription() const {
     return getKind() == Kind::PackageDescription;
@@ -189,19 +251,20 @@ public:
 
   bool isCustom() const { return getKind() == Kind::Custom; }
 
-  /// Returns the platform kind for this domain if applicable.
-  PlatformKind getPlatformKind() const {
+  /// Returns the platform for this domain, or `nullopt` if this is not a
+  /// platform domain.
+  std::optional<PlatformKind> getPlatformKind() const {
     if (auto inlineDomain = getInlineDomain())
       return inlineDomain->getPlatform();
 
-    return PlatformKind::none;
+    return std::nullopt;
   }
 
   /// If the domain represents a user-defined domain, returns the metadata for
   /// the domain. Returns `nullptr` otherwise.
   const CustomAvailabilityDomain *getCustomDomain() const {
     if (isCustom())
-      return storage.get<const CustomAvailabilityDomain *>();
+      return cast<const CustomAvailabilityDomain *>(storage);
     return nullptr;
   }
 
@@ -225,11 +288,16 @@ public:
 
   /// Returns true if this domain is considered active in the current
   /// compilation context.
-  bool isActive(const ASTContext &ctx) const;
+  bool isActive(const ASTContext &ctx, bool forTargetVariant = false) const;
 
   /// Returns true if this domain is a platform domain and is considered active
   /// in the current compilation context.
-  bool isActivePlatform(const ASTContext &ctx) const;
+  bool isActivePlatform(const ASTContext &ctx,
+                        bool forTargetVariant = false) const;
+
+  /// Returns true if availability in this domain must be specified alone in
+  /// `@available` attributes and `if #available` queries.
+  bool mustBeSpecifiedAlone() const;
 
   /// Returns the domain's minimum available range for type checking. For
   /// example, for the domain of the platform that compilation is targeting,
@@ -248,15 +316,22 @@ public:
 
   /// Returns the decl that represents the domain, or `nullptr` if the domain
   /// does not have a decl.
-  Decl *getDecl() const;
+  ValueDecl *getDecl() const;
 
   /// Returns the module that the domain belongs to, if it is a custom domain.
   ModuleDecl *getModule() const;
 
   /// Returns true if availability in `other` is a subset of availability in
-  /// this domain. The set of all availability domains form a lattice where the
-  /// universal domain (`*`) is the bottom element.
+  /// this domain or `this == other`.
   bool contains(const AvailabilityDomain &other) const;
+
+  /// Returns true if availability in `other` is a subset of availability in
+  /// this domain and `this != other`.
+  bool isSupersetOf(const AvailabilityDomain &other) const;
+
+  /// Returns true if availability in `other` is a subset of availability in
+  /// this domain or vice-versa, or `this == other`.
+  bool isRelated(const AvailabilityDomain &other) const;
 
   /// Returns true for domains that are not contained by any domain other than
   /// the universal domain.
@@ -269,17 +344,32 @@ public:
 
   /// Returns the canonical domain that versions in this domain must be remapped
   /// to before making availability comparisons in the current compilation
-  /// context. Sets \p didRemap to `true` if a remap was required.
-  const AvailabilityDomain getRemappedDomain(const ASTContext &ctx,
-                                             bool &didRemap) const;
-
-  /// Returns the canonical domain that versions in this domain must be remapped
-  /// to before making availability comparisons in the current compilation
   /// context.
   const AvailabilityDomain getRemappedDomain(const ASTContext &ctx) const {
-    bool unused;
-    return getRemappedDomain(ctx, unused);
+    auto remappedDomain = getRemappedDomainOrNull(ctx);
+    return remappedDomain ? *remappedDomain : *this;
   }
+
+  /// Converts the domain and the given version into a canonical domain and
+  /// range that can be used for availability comparisons in the current current
+  /// compilation context. If no conversion is necessary or possible, the domain
+  /// and range are returned unmodified.
+  AvailabilityDomainAndRange
+  getRemappedDomainAndRange(const llvm::VersionTuple &version,
+                            AvailabilityVersionKind versionKind,
+                            const ASTContext &ctx) const;
+
+  /// Returns true if \p version in this domain must be remapped to be
+  /// compared with versions in \p toDomain, which must be contained by this
+  /// domain.
+  bool requiresVersionRemapping(AvailabilityDomain toDomain,
+                                const llvm::VersionTuple &version) const;
+
+  /// Returns true for a domain that is permanently always available, and
+  /// therefore availability restrictions in the domain are effectively the same
+  /// as restrictions in the `*` domain. This is used to diagnose unnecessary
+  /// `@available` attributes and `if #available` statements.
+  bool isPermanentlyAlwaysEnabled() const;
 
   bool operator==(const AvailabilityDomain &other) const {
     return storage.getOpaqueValue() == other.storage.getOpaqueValue();
@@ -320,11 +410,15 @@ struct StableAvailabilityDomainComparator {
 };
 
 /// Represents an availability domain that has been defined in a module.
-class CustomAvailabilityDomain : public llvm::FoldingSetNode {
+class alignas(1 << CustomAvailabilityDomainAlignInBits) CustomAvailabilityDomain
+    : public llvm::FoldingSetNode {
 public:
-  enum class Kind {
+  enum class Kind : uint8_t {
     /// A domain that is known to be enabled at compile time.
     Enabled,
+    /// A domain that is known to be enabled at compile time and is also assumed
+    /// to be enabled for all deployments.
+    AlwaysEnabled,
     /// A domain that is known to be disabled at compile time.
     Disabled,
     /// A domain with an enablement state that must be queried at runtime.
@@ -333,22 +427,39 @@ public:
 
 private:
   Identifier name;
-  Kind kind;
   ModuleDecl *mod;
-  Decl *decl;
+  ValueDecl *decl;
+  FuncDecl *predicateFunc;
+  Kind kind;
+
+  struct {
+    /// Whether the "isPermanentlyEnabled" bit has been computed yet.
+    unsigned isPermanentlyEnabledComputed : 1;
+    /// Whether the domain is permanently enabled, which makes constraints in
+    /// the domain equivalent to those in the `*` domain.
+    unsigned isPermanentlyEnabled : 1;
+  } flags = {};
+
+  friend class IsCustomAvailabilityDomainPermanentlyEnabled;
 
   CustomAvailabilityDomain(Identifier name, Kind kind, ModuleDecl *mod,
-                           Decl *decl);
+                           ValueDecl *decl, FuncDecl *predicateFunc);
 
 public:
   static const CustomAvailabilityDomain *get(StringRef name, Kind kind,
-                                             ModuleDecl *mod, Decl *decl,
+                                             ModuleDecl *mod, ValueDecl *decl,
+                                             FuncDecl *predicateFunc,
                                              const ASTContext &ctx);
 
   Identifier getName() const { return name; }
   Kind getKind() const { return kind; }
   ModuleDecl *getModule() const { return mod; }
-  Decl *getDecl() const { return decl; }
+  ValueDecl *getDecl() const { return decl; }
+
+  /// Returns the function that should be called at runtime to determine whether
+  /// the domain is available, or `nullptr` if the domain's availability is not
+  /// determined at runtime.
+  FuncDecl *getPredicateFunc() const { return predicateFunc; }
 
   /// Uniquing for `ASTContext`.
   static void Profile(llvm::FoldingSetNodeID &ID, Identifier name,
@@ -356,6 +467,11 @@ public:
 
   void Profile(llvm::FoldingSetNodeID &ID) const { Profile(ID, name, mod); }
 };
+
+inline void simple_display(llvm::raw_ostream &os,
+                           const CustomAvailabilityDomain *domain) {
+  os << domain->getName();
+}
 
 /// Represents either a resolved availability domain or an identifier written
 /// in source that has not yet been resolved to a domain.
@@ -386,9 +502,9 @@ public:
       : storage(domain) {};
 
   bool isDomain() const {
-    return storage.getPointer().is<AvailabilityDomain>();
+    return isa<AvailabilityDomain>(storage.getPointer());
   }
-  bool isIdentifier() const { return storage.getPointer().is<Identifier>(); }
+  bool isIdentifier() const { return isa<Identifier>(storage.getPointer()); }
 
   /// Overwrites the existing domain or identifier with the given domain.
   void setDomain(AvailabilityDomain domain) { storage = Storage(domain); }
@@ -396,7 +512,7 @@ public:
   /// Returns the resolved domain, or `std::nullopt` if there isn't one.
   std::optional<AvailabilityDomain> getAsDomain() const {
     if (isDomain())
-      return storage.getPointer().get<AvailabilityDomain>();
+      return cast<AvailabilityDomain>(storage.getPointer());
     return std::nullopt;
   }
 
@@ -404,7 +520,7 @@ public:
   /// been resolved.
   std::optional<Identifier> getAsIdentifier() const {
     if (isIdentifier())
-      return storage.getPointer().get<Identifier>();
+      return cast<Identifier>(storage.getPointer());
     return std::nullopt;
   }
 
@@ -478,12 +594,6 @@ public:
 
 template <>
 struct DenseMapInfo<AvailabilityDomain> {
-  static inline AvailabilityDomain getEmptyKey() {
-    return DenseMapInfo<AvailabilityDomain::Storage>::getEmptyKey();
-  }
-  static inline AvailabilityDomain getTombstoneKey() {
-    return DenseMapInfo<AvailabilityDomain::Storage>::getTombstoneKey();
-  }
   static inline unsigned getHashValue(AvailabilityDomain domain) {
     return DenseMapInfo<AvailabilityDomain::Storage>::getHashValue(
         domain.storage);
@@ -512,6 +622,12 @@ public:
         AvailabilityDomainOrIdentifier::Storage>::NumLowBitsAvailable
   };
 };
+
+inline llvm::raw_ostream &operator<<(llvm::raw_ostream &os,
+                                     const swift::AvailabilityDomain &domain) {
+  domain.print(os);
+  return os;
+}
 
 } // end namespace llvm
 

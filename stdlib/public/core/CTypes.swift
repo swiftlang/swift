@@ -41,6 +41,10 @@ public typealias CUnsignedLong = UInt
 /// The C 'unsigned long long' type.
 public typealias CUnsignedLongLong = UInt64
 
+/// The C 'unsigned __int128' type.
+@available(SwiftStdlib 6.0, *)
+public typealias CUnsignedInt128 = UInt128
+
 /// The C 'signed char' type.
 public typealias CSignedChar = Int8
 
@@ -64,6 +68,10 @@ public typealias CLong = Int
 /// The C 'long long' type.
 public typealias CLongLong = Int64
 
+/// The C '__int128' type.
+@available(SwiftStdlib 6.0, *)
+public typealias CInt128 = Int128
+
 #if !((os(macOS) || targetEnvironment(macCatalyst)) && arch(x86_64))
 /// The C '_Float16' type.
 @available(SwiftStdlib 5.3, *)
@@ -76,16 +84,63 @@ public typealias CFloat = Float
 /// The C 'double' type.
 public typealias CDouble = Double
 
-/// The C 'long double' type.
-#if os(macOS) || os(iOS) || os(watchOS) || os(tvOS) || os(visionOS)
+// Because CLongDouble varies by platform, its documentation comments are
+// repeated so they appear before each declaration.  The documentation can't
+// appear just once here, before the #if.  (rdar://128616139)
+#if os(anyAppleOS)
 // On Darwin, long double is Float80 on x86, and Double otherwise.
 #if arch(x86_64) || arch(i386)
+/// The C 'long double' type.
+///
+/// This type's definition varies by platform
+/// to match the variable definition of the C `long double` type.
+/// `CLongDouble` is a type alias for `Double` (`Float64`)
+/// on Apple silicon,
+/// on Windows,
+/// on Linux running on IBM System/390,
+/// on Android running on ARM,
+/// and on OpenBSD running on 64-bit ARM.
+/// `CLongDouble` is a type alias for `Float80`
+/// on Apple platforms running on Intel-based processors,
+/// on Linux running on Intel-based processors,
+/// on OpenBSD running on 64-bit Intel-based processors,
+/// and on FreeBSD running on Intel-based processors.
 public typealias CLongDouble = Float80
 #else
+/// The C 'long double' type.
+///
+/// This type's definition varies by platform
+/// to match the variable definition of the C `long double` type.
+/// `CLongDouble` is a type alias for `Double` (`Float64`)
+/// on Apple silicon,
+/// on Windows,
+/// on Linux running on IBM System/390,
+/// on Android running on ARM,
+/// and on OpenBSD running on 64-bit ARM.
+/// `CLongDouble` is a type alias for `Float80`
+/// on Apple platforms running on Intel-based processors,
+/// on Linux running on Intel-based processors,
+/// on OpenBSD running on 64-bit Intel-based processors,
+/// and on FreeBSD running on Intel-based processors.
 public typealias CLongDouble = Double
 #endif
 #elseif os(Windows)
 // On Windows, long double is always Double.
+/// The C 'long double' type.
+///
+/// This type's definition varies by platform
+/// to match the variable definition of the C `long double` type.
+/// `CLongDouble` is a type alias for `Double` (`Float64`)
+/// on Apple silicon,
+/// on Windows,
+/// on Linux running on IBM System/390,
+/// on Android running on ARM,
+/// and on OpenBSD running on 64-bit ARM.
+/// `CLongDouble` is a type alias for `Float80`
+/// on Apple platforms running on Intel-based processors,
+/// on Linux running on Intel-based processors,
+/// on OpenBSD running on 64-bit Intel-based processors,
+/// and on FreeBSD running on Intel-based processors.
 public typealias CLongDouble = Double
 #elseif os(Linux)
 // On Linux/x86, long double is Float80.
@@ -93,22 +148,97 @@ public typealias CLongDouble = Double
 // armv7 should map to Double, but arm64 and ppc64le should map to Float128,
 // which we don't yet have in Swift.
 #if arch(x86_64) || arch(i386)
+/// The C 'long double' type.
+///
+/// This type's definition varies by platform
+/// to match the variable definition of the C `long double` type.
+/// `CLongDouble` is a type alias for `Double` (`Float64`)
+/// on Apple silicon,
+/// on Windows,
+/// on Linux running on IBM System/390,
+/// on Android running on ARM,
+/// and on OpenBSD running on 64-bit ARM.
+/// `CLongDouble` is a type alias for `Float80`
+/// on Apple platforms running on Intel-based processors,
+/// on Linux running on Intel-based processors,
+/// on OpenBSD running on 64-bit Intel-based processors,
+/// and on FreeBSD running on Intel-based processors.
 public typealias CLongDouble = Float80
 #elseif arch(s390x)
 // On s390x '-mlong-double-64' option with size of 64-bits makes the
 // Long Double type equivalent to Double type.
+/// The C 'long double' type.
+///
+/// This type's definition varies by platform
+/// to match the variable definition of the C `long double` type.
+/// `CLongDouble` is a type alias for `Double` (`Float64`)
+/// on Apple silicon,
+/// on Windows,
+/// on Linux running on IBM System/390,
+/// on Android running on ARM,
+/// and on OpenBSD running on 64-bit ARM.
+/// `CLongDouble` is a type alias for `Float80`
+/// on Apple platforms running on Intel-based processors,
+/// on Linux running on Intel-based processors,
+/// on OpenBSD running on 64-bit Intel-based processors,
+/// and on FreeBSD running on Intel-based processors.
 public typealias CLongDouble = Double
 #endif
 #elseif os(Android)
 // On Android, long double is Float128 for AAPCS64, which we don't have yet in
 // Swift (https://github.com/apple/swift/issues/51573); and Double for ARMv7.
 #if arch(arm)
+/// The C 'long double' type.
+///
+/// This type's definition varies by platform
+/// to match the variable definition of the C `long double` type.
+/// `CLongDouble` is a type alias for `Double` (`Float64`)
+/// on Apple silicon,
+/// on Windows,
+/// on Linux running on IBM System/390,
+/// on Android running on ARM,
+/// and on OpenBSD running on 64-bit ARM.
+/// `CLongDouble` is a type alias for `Float80`
+/// on Apple platforms running on Intel-based processors,
+/// on Linux running on Intel-based processors,
+/// on OpenBSD running on 64-bit Intel-based processors,
+/// and on FreeBSD running on Intel-based processors.
 public typealias CLongDouble = Double
 #endif
 #elseif os(OpenBSD)
 #if arch(x86_64)
+/// The C 'long double' type.
+///
+/// This type's definition varies by platform
+/// to match the variable definition of the C `long double` type.
+/// `CLongDouble` is a type alias for `Double` (`Float64`)
+/// on Apple silicon,
+/// on Windows,
+/// on Linux running on IBM System/390,
+/// on Android running on ARM,
+/// and on OpenBSD running on 64-bit ARM.
+/// `CLongDouble` is a type alias for `Float80`
+/// on Apple platforms running on Intel-based processors,
+/// on Linux running on Intel-based processors,
+/// on OpenBSD running on 64-bit Intel-based processors,
+/// and on FreeBSD running on Intel-based processors.
 public typealias CLongDouble = Float80
 #elseif arch(arm64)
+/// The C 'long double' type.
+///
+/// This type's definition varies by platform
+/// to match the variable definition of the C `long double` type.
+/// `CLongDouble` is a type alias for `Double` (`Float64`)
+/// on Apple silicon,
+/// on Windows,
+/// on Linux running on IBM System/390,
+/// on Android running on ARM,
+/// and on OpenBSD running on 64-bit ARM.
+/// `CLongDouble` is a type alias for `Float80`
+/// on Apple platforms running on Intel-based processors,
+/// on Linux running on Intel-based processors,
+/// on OpenBSD running on 64-bit Intel-based processors,
+/// and on FreeBSD running on Intel-based processors.
 public typealias CLongDouble = Double
 #else
 #error("CLongDouble needs to be defined for this OpenBSD architecture")
@@ -117,10 +247,40 @@ public typealias CLongDouble = Double
 // On FreeBSD, long double is Float128 for arm64, which we don't have yet in
 // Swift
 #if arch(x86_64) || arch(i386)
+/// The C 'long double' type.
+///
+/// This type's definition varies by platform
+/// to match the variable definition of the C `long double` type.
+/// `CLongDouble` is a type alias for `Double` (`Float64`)
+/// on Apple silicon,
+/// on Windows,
+/// on Linux running on IBM System/390,
+/// on Android running on ARM,
+/// and on OpenBSD running on 64-bit ARM.
+/// `CLongDouble` is a type alias for `Float80`
+/// on Apple platforms running on Intel-based processors,
+/// on Linux running on Intel-based processors,
+/// on OpenBSD running on 64-bit Intel-based processors,
+/// and on FreeBSD running on Intel-based processors.
 public typealias CLongDouble = Float80
 #endif
 #elseif $Embedded
 #if arch(x86_64) || arch(i386)
+/// The C 'long double' type.
+///
+/// This type's definition varies by platform
+/// to match the variable definition of the C `long double` type.
+/// `CLongDouble` is a type alias for `Double` (`Float64`)
+/// on Apple silicon,
+/// on Windows,
+/// on Linux running on IBM System/390,
+/// on Android running on ARM,
+/// and on OpenBSD running on 64-bit ARM.
+/// `CLongDouble` is a type alias for `Float80`
+/// on Apple platforms running on Intel-based processors,
+/// on Linux running on Intel-based processors,
+/// on OpenBSD running on 64-bit Intel-based processors,
+/// and on FreeBSD running on Intel-based processors.
 public typealias CLongDouble = Double
 #endif
 #else
@@ -136,16 +296,14 @@ public typealias CWideChar = UInt16
 public typealias CWideChar = Unicode.Scalar
 #endif
 
-/// The C++20 'char8_t' type, which has UTF-8 encoding.
+/// The C++20 'char8_t' type.
 public typealias CChar8 = UInt8
 
-// FIXME: Swift should probably have a UTF-16 type other than UInt16.
-//
-/// The C++11 'char16_t' type, which has UTF-16 encoding.
+/// The C++11 'char16_t' type.
 public typealias CChar16 = UInt16
 
-/// The C++11 'char32_t' type, which has UTF-32 encoding.
-public typealias CChar32 = Unicode.Scalar
+/// The C++11 'char32_t' type.
+public typealias CChar32 = UInt32
 
 /// The C '_Bool' and C++ 'bool' type.
 public typealias CBool = Bool
@@ -168,6 +326,8 @@ public struct OpaquePointer {
 
 @available(*, unavailable)
 extension OpaquePointer: Sendable {}
+
+extension OpaquePointer: ConvertibleToBytes {}
 
 extension OpaquePointer {
   /// Creates a new `OpaquePointer` from the given address, specified as a bit
@@ -296,7 +456,7 @@ extension UInt {
 }
 
 /// A wrapper around a C `va_list` pointer.
-#if arch(arm64) && !(os(macOS) || os(iOS) || os(tvOS) || os(watchOS) || os(visionOS) ||  os(Windows))
+#if arch(arm64) && !(os(anyAppleOS) || os(Windows))
 @frozen
 @unsafe
 public struct CVaListPointer {

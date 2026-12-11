@@ -163,14 +163,14 @@ def pushd(path, dry_run=None, echo=True):
         os.chdir(old_dir)
 
 
-def makedirs(path, dry_run=None, echo=True):
+def makedirs(path, dry_run=None, echo=True, exist_ok=False):
     dry_run = _coerce_dry_run(dry_run)
     if dry_run or echo:
         _echo_command(dry_run, ['mkdir', '-p', path])
     if dry_run:
         return
     if not os.path.isdir(path):
-        os.makedirs(path)
+        os.makedirs(path, exist_ok=exist_ok)
 
 
 def rmtree(path, dry_run=None, echo=True):
@@ -193,6 +193,15 @@ def copytree(src, dest, dry_run=None, ignore_pattern=None, echo=True):
     shutil.copytree(src, dest, ignore=ignore)
 
 
+def copy(src, dest, dry_run=None, echo=True):
+    dry_run = _coerce_dry_run(dry_run)
+    if dry_run or echo:
+        _echo_command(dry_run, ['cp', src, dest])
+    if dry_run:
+        return
+    shutil.copy(src, dest)
+
+
 def symlink(source, dest, dry_run=None, echo=True):
     dry_run = _coerce_dry_run(dry_run)
     if dry_run or echo:
@@ -209,50 +218,3 @@ def remove(path, dry_run=None, echo=True):
     if dry_run:
         return
     os.remove(path)
-
-
-# Initialized later
-lock = None
-
-
-def run(*args, **kwargs):
-    repo_path = os.getcwd()
-    echo_output = kwargs.pop('echo', False)
-    dry_run = kwargs.pop('dry_run', False)
-    env = kwargs.get('env', None)
-    prefix = kwargs.pop('prefix', '')
-    if dry_run:
-        _echo_command(dry_run, *args, env=env, prompt="{0}+ ".format(prefix))
-        return (None, 0, args)
-
-    my_pipe = subprocess.Popen(
-        *args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        universal_newlines=True,
-        encoding='utf-8',
-        **kwargs)
-    (output, _) = my_pipe.communicate()
-    output = output.encode(encoding='ascii', errors='replace')
-    ret = my_pipe.wait()
-
-    if lock:
-        lock.acquire()
-    if echo_output:
-        sys.stdout.flush()
-        sys.stderr.flush()
-        _echo_command(dry_run, *args, env=env, prompt="{0}+ ".format(prefix))
-        if output:
-            for line in output.splitlines():
-                print("{0}{1}".format(prefix, line.decode('utf-8', errors='replace')))
-        sys.stdout.flush()
-        sys.stderr.flush()
-    if lock:
-        lock.release()
-
-    if ret != 0:
-        eout = Exception()
-        eout.ret = ret
-        eout.args = args
-        eout.repo_path = repo_path
-        eout.stderr = output
-        raise eout
-    return (output, 0, args)

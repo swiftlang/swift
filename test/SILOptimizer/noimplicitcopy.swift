@@ -1976,7 +1976,7 @@ public func closureClassUseAfterConsumeArg(_ argX: Klass) {
 }
 
 public func closureCaptureClassUseAfterConsume(_ x: Klass) {
-    @_noImplicitCopy let x2 = x // expected-error{{}}
+    @_noImplicitCopy let x2 = x // expected-error{{'x2' is borrowed and cannot be consumed}}
     let f = {
         classUseMoveOnlyWithoutEscaping(x2)
         classConsume(x2) // expected-note{{consumed here}}

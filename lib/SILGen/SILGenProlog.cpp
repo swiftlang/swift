@@ -10,20 +10,18 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "ArgumentSource.h"
 #include "ExecutorBreadcrumb.h"
 #include "FunctionInputGenerator.h"
 #include "Initialization.h"
 #include "ManagedValue.h"
 #include "SILGenFunction.h"
 #include "Scope.h"
+#include "TupleGenerators.h"
 
-#include "swift/AST/CanTypeVisitor.h"
 #include "swift/AST/DiagnosticsSIL.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/PropertyWrappers.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/Defer.h"
 #include "swift/Basic/Generators.h"
 #include "swift/SIL/SILArgument.h"
@@ -39,47 +37,76 @@ static void diagnose(ASTContext &Context, SourceLoc loc, Diag<T...> diag,
   Context.Diags.diagnose(loc, diag, std::forward<U>(args)...);
 }
 
-SILValue SILGenFunction::emitSelfDeclForDestructor(VarDecl *selfDecl) {
+SILValue SILGenFunction::emitSelfDeclForClassDeinit(VarDecl *selfDecl) {
   SILFunctionConventions conventions = F.getConventionsInContext();
 
   // Emit the implicit 'self' argument.
   SILType selfType = conventions.getSILArgumentType(
       conventions.getNumSILArguments() - 1, F.getTypeExpansionContext());
-  selfType = F.mapTypeIntoContext(selfType);
+  selfType = F.mapTypeIntoEnvironment(selfType);
   SILValue selfValue = F.begin()->createFunctionArgument(selfType, selfDecl);
 
   uint16_t ArgNo = 1; // Hardcoded for destructors.
   auto dv = SILDebugVariable(selfDecl->isLet(), ArgNo);
 
-  // If we have a move only type, then mark it with
-  // mark_unresolved_non_copyable_value so we can't escape it.
-  //
-  // For now, we do not handle move only class deinits. This is because we need
-  // to do a bit more refactoring to handle the weird way that it deals with
-  // ownership. But for simple move only deinits (like struct/enum), that are
-  // owned, lets mark them as needing to be no implicit copy checked so they
-  // cannot escape.
-  if (selfType.isMoveOnly() && !selfType.isAnyClassReferenceType()) {
-    SILValue addr = B.createAllocStack(selfDecl, selfValue->getType(), dv);
+  VarLocs[selfDecl] = VarLoc(selfValue, SILAccessEnforcement::Unknown);
+  SILLocation PrologueLoc(selfDecl);
+  PrologueLoc.markAsPrologue();
+  enterFormalScopeCleanup(PrologueLoc, selfValue);
+  B.emitDebugDescription(PrologueLoc, selfValue, dv);
+  return selfValue;
+}
+
+SILValue SILGenFunction::emitSelfDeclForMoveOnlyDeinit(VarDecl *selfDecl) {
+  SILFunctionConventions conventions = F.getConventionsInContext();
+
+  // Emit the implicit 'self' argument.
+  SILType selfType = conventions.getSILArgumentType(
+      conventions.getNumSILArguments() - 1, F.getTypeExpansionContext());
+  selfType = F.mapTypeIntoEnvironment(selfType);
+  SILValue selfValue = F.begin()->createFunctionArgument(selfType, selfDecl);
+
+  uint16_t ArgNo = 1; // Hardcoded for destructors.
+  auto dv = SILDebugVariable(selfDecl->isLet(), ArgNo);
+
+  // Mark the value with mark_unresolved_non_copyable_value so we can't escape
+  // it.
+  SILValue addr;
+  if (selfValue->getType().isObject()) {
+    addr = B.createAllocStack(selfDecl, selfValue->getType(), dv);
     addr = B.createMarkUnresolvedNonCopyableValueInst(
         selfDecl, addr,
         MarkUnresolvedNonCopyableValueInst::CheckKind::ConsumableAndAssignable);
-    if (selfValue->getType().isObject()) {
-      B.createStore(selfDecl, selfValue, addr, StoreOwnershipQualifier::Init);
-    } else {
-      B.createCopyAddr(selfDecl, selfValue, addr, IsTake, IsInitialization);
-    }
-    // drop_deinit invalidates any user-defined struct/enum deinit
-    // before the individual members are destroyed.
-    addr = B.createDropDeinit(selfDecl, addr);
-    selfValue = addr;
+    B.createStore(selfDecl, selfValue, addr, StoreOwnershipQualifier::Init);
+  } else {
+    // An address-only self is passed @in, so the deinit owns its memory and
+    // can use it in place, like any other consumed @in parameter.
+    addr = B.createMarkUnresolvedNonCopyableValueInst(
+        selfDecl, selfValue,
+        MarkUnresolvedNonCopyableValueInst::CheckKind::ConsumableAndAssignable);
   }
+  // drop_deinit invalidates any user-defined struct/enum deinit
+  // before the individual members are destroyed.
+  addr = B.createDropDeinit(selfDecl, addr);
+  selfValue = addr;
 
   VarLocs[selfDecl] = VarLoc(selfValue, SILAccessEnforcement::Unknown);
   SILLocation PrologueLoc(selfDecl);
   PrologueLoc.markAsPrologue();
+  enterFormalScopeCleanup(PrologueLoc, selfValue);
   B.emitDebugDescription(PrologueLoc, selfValue, dv);
   return selfValue;
+}
+
+/// Binds an owned noncopyable value as a value, which the move checker checks
+/// like an owned noncopyable `let`.
+static ManagedValue bindOwnedNoncopyableValue(SILGenFunction &SGF,
+                                              SILLocation loc,
+                                              ManagedValue value) {
+  value = SGF.B.createMoveValue(loc, value, IsLexical);
+  return SGF.B.createMarkUnresolvedNonCopyableValueInst(
+      loc, value,
+      MarkUnresolvedNonCopyableValueInst::CheckKind::ConsumableAndAssignable);
 }
 
 namespace {
@@ -92,13 +119,15 @@ struct LoweredParamGenerator {
                         unsigned numIgnoredTrailingParameters)
     : SGF(SGF), fnTy(SGF.F.getLoweredFunctionType()),
       parameterTypes(
-          SGF.F.getLoweredFunctionTypeInContext(SGF.B.getTypeExpansionContext())
+          SGF.F.getLoweredFunctionTypeInContext()
               ->getParameters().drop_back(numIgnoredTrailingParameters)) {}
 
   ParamDecl *paramDecl = nullptr;
   bool isNoImplicitCopy = false;
   LifetimeAnnotation lifetimeAnnotation = LifetimeAnnotation::None;
   bool isImplicitParameter = false;
+  SILArgumentConvention currentConvention
+    = SILArgumentConvention::Direct_Guaranteed; // will be overwritten
 
   void configureParamData(ParamDecl *paramDecl, bool isNoImplicitCopy,
                           LifetimeAnnotation lifetimeAnnotation) {
@@ -127,11 +156,23 @@ struct LoweredParamGenerator {
     assert(!isFormalParameterPack || parameterInfo.isPack());
 
     auto paramType =
-        SGF.F.mapTypeIntoContext(SGF.getSILType(parameterInfo, fnTy));
+        SGF.F.mapTypeIntoEnvironment(SGF.getSILType(parameterInfo, fnTy));
     ManagedValue mv = SGF.B.createInputFunctionArgument(
         paramType, paramDecl, isNoImplicitCopy, lifetimeAnnotation,
         /*isClosureCapture*/ false, isFormalParameterPack, isImplicitParameter);
+    currentConvention =
+      cast<SILFunctionArgument>(SGF.F.begin()->getArguments().back())
+        ->getArgumentConvention();
     return mv;
+  }
+
+  SILArgumentConvention getCurrentConvention() const {
+    // This is only actually called after building a pack parameter.
+    assert(currentConvention.isPackParameter());
+    return currentConvention;
+  }
+  void finishCurrent(ManagedValue packAddr) {
+    // Ignore: we don't care about residual cleanups on the pack.
   }
 
   std::optional<SILParameterInfo> peek() const {
@@ -186,11 +227,7 @@ struct WritebackReabstractedInoutCleanup final : Cleanup {
   }
 };
 
-class EmitBBArguments : public CanTypeVisitor<EmitBBArguments,
-                                              /*RetTy*/ ManagedValue,
-                                              /*ArgTys...*/ AbstractionPattern,
-                                              Initialization *>
-{
+class EmitBBArguments {
 public:
   SILGenFunction &SGF;
   SILLocation loc;
@@ -216,7 +253,26 @@ public:
                           /*emitInto*/ nullptr,
                           /*inout*/ false, /*addressable*/ true);
     }
-    return visit(substType, origType, /*emitInto*/ nullptr);
+    // The client handles pack expansions when there's a meaningful
+    // abstraction pattern, but for now, at least, we can also end up
+    // here when there's an unabstracted pack expansion type. Fortunately,
+    // the lack of abstraction means we can just bind the parameter pack
+    // directly as the argument value.
+    if (isa<PackExpansionType>(substType)) {
+      return handleScalar(origType,
+                          CanPackType::get(SGF.getASTContext(), {substType}),
+                          /*emitInto*/ nullptr);
+    }
+
+    return handleValue(origType, substType, /*emitInto*/ nullptr);
+  }
+
+  ManagedValue handleValue(AbstractionPattern origType, CanType substType,
+                           Initialization *emitInto) {
+    if (origType.isTuple()) {
+      return handleExpansion(origType, substType, emitInto);
+    }
+    return handleScalar(origType, substType, emitInto);
   }
 
   ManagedValue handlePackComponent(FunctionInputGenerator &formalParam) {
@@ -287,8 +343,8 @@ public:
     });
   }
 
-  ManagedValue visitType(CanType t, AbstractionPattern orig,
-                         Initialization *emitInto) {
+  ManagedValue handleScalar(AbstractionPattern orig, CanType t,
+                            Initialization *emitInto) {
     auto mv = claimNextParameter();
     return handleScalar(mv, orig, t, emitInto,
                         /*inout*/ false,
@@ -321,6 +377,20 @@ public:
           assert(argSelfTy.getSelfType()
                    == mv.getType().castTo<MetatypeType>().getInstanceType());
           mv = SGF.B.createUncheckedBitCast(loc, mv, argType);
+        }
+      }
+
+      // Inverse of the @c/@_extern(c) epilog bridging: the C entry point
+      // receives an ObjC metatype ('Class') but the native body expects a thick
+      // metatype (e.g. AnyClass). No-op for every other parameter.
+      if (auto argMetaTy = argType.getAs<AnyMetatypeType>()) {
+        if (auto mvMetaTy = mv.getType().getAs<AnyMetatypeType>()) {
+          if (argMetaTy->hasRepresentation() && mvMetaTy->hasRepresentation() &&
+              argMetaTy->getRepresentation() == MetatypeRepresentation::Thick &&
+              mvMetaTy->getRepresentation() == MetatypeRepresentation::ObjC) {
+            mv = ManagedValue::forObjectRValueWithoutOwnership(
+                SGF.B.createObjCToThickMetatype(loc, mv.getValue(), argType));
+          }
         }
       }
     }
@@ -406,217 +476,234 @@ public:
     return mv;
   }
 
-  ManagedValue visitPackExpansionType(CanPackExpansionType t,
-                                      AbstractionPattern orig,
-                                      Initialization *emitInto) {
-    // Pack expansions in the formal parameter list are made
-    // concrete as packs.
-    return visitType(PackType::get(SGF.getASTContext(), {t})
-                       ->getCanonicalType(),
-                     orig, emitInto);
+  static bool shouldForceIntoTemporary(const TypeLowering &tl) {
+    // If the type is loadable, we never need this.
+    if (tl.isLoadable()) return false;
+
+
+    // Otherwise, we have an address-only type.
+    return false;
   }
 
-  ManagedValue visitTupleType(CanTupleType t, AbstractionPattern orig,
-                              Initialization *emitInto) {
-    // Only destructure if the abstraction pattern is also a tuple.
-    if (!orig.isTuple())
-      return visitType(t, orig, emitInto);
+  ManagedValue handleExpansion(AbstractionPattern origType, CanType substType,
+                               Initialization *init) {
+    assert(origType.isTuple());
 
-    auto &tl = SGF.SGM.Types.getTypeLowering(t, SGF.getTypeExpansionContext());
+    auto &substTL =
+      SGF.SGM.Types.getTypeLowering(substType, SGF.getTypeExpansionContext());
 
-    // If the tuple contains pack expansions, and we're not emitting
-    // into an initialization already, create a temporary so that we're
-    // always emitting into an initialization.
-    if (t.containsPackExpansionType() && !emitInto) {
-      auto temporary = SGF.emitTemporary(loc, tl);
+    ExpandedTupleInputGenerator expansion(SGF.getASTContext(), parameters,
+                                          origType, substType);
 
-      auto result = expandTuple(orig, t, tl, temporary.get());
-      assert(result.isInContext()); (void) result;
+    // If the original tuple vanishes, the type lowering and initialization
+    // are actually for its surviving element.
+    bool tupleVanishes = expansion.doesOrigTupleVanish();
 
-      return temporary->getManagedAddress();
+    // If we're not already emitting into an initialization, there are
+    // several situations where we want to do so.
+    bool emitIntoTemporary = [&] {
+      if (init) return false;
+
+      // We don't need to do this if the orig tuple vanishes. (It may end up
+      // being a tuple in the substituted type, but we should defer the decision
+      // to create a temporary; the tuple might end up being passed as a single
+      // pack element.)
+      if (tupleVanishes) return false;
+
+      // All of the situations that want a temporary are exclusive with
+      // having a loadable tuple.
+      if (substTL.isLoadable()) return false;
+
+      // If the substituted type contains pack expansions, we always need a
+      // a temporary (even with SIL opaque values) because we currently have
+      // no way of directly generating scalar tuples that contain expansions.
+      if (auto tupleTy = substTL.getLoweredType().getAs<TupleType>()) {
+        if (tupleTy.containsPackExpansionType())
+          return true;
+      }
+
+      // If SIL opaque values are disabled, we always need a temporary to
+      // reconstitute an address-only tuple.
+      if (SGF.silConv.useLoweredAddresses())
+        return true;
+
+      // Otherwise, we don't need a temporary.
+      return false;
+    }();
+
+    TemporaryInitializationPtr temporary;
+    if (emitIntoTemporary) {
+      temporary = SGF.emitTemporary(loc, substTL);
+      init = temporary.get();
     }
 
-    return expandTuple(orig, t, tl, emitInto);
-  }
-
-  ManagedValue expandTuple(AbstractionPattern orig, CanTupleType t,
-                           const TypeLowering &tl, Initialization *init) {
-    assert((!t.containsPackExpansionType() || init) &&
-           "should always have an emission context when expanding "
-           "a tuple containing pack expansions");
-
-    bool canBeGuaranteed = tl.isLoadable();
-
-    // We only use specific initializations here that can always be split.
+    // If we're emitting into an initialization, and the tuple doesn't
+    // vanish, split the tuple initialization. We're only ever given
+    // specific kinds of initialization that can always be split.
     SmallVector<InitializationPtr, 8> eltInitsBuffer;
     MutableArrayRef<InitializationPtr> eltInits;
-    if (init) {
+    if (init && !tupleVanishes) {
       assert(init->canSplitIntoTupleElements());
-      eltInits = init->splitIntoTupleElements(SGF, loc, t, eltInitsBuffer);
+      eltInits = init->splitIntoTupleElements(SGF, loc, substType,
+                                              eltInitsBuffer);
     }
 
-    // Collect the exploded elements.
-    //
-    // Reabstraction can give us original types that are pack
-    // expansions without having pack expansions in the result.
-    // In this case, we do not need to force emission into a pack
-    // expansion.
-    SmallVector<ManagedValue, 4> elements;
-    orig.forEachTupleElement(t, [&](TupleElementGenerator &elt) {
-      auto origEltType = elt.getOrigType();
-      auto substEltTypes = elt.getSubstTypes();
-      if (!elt.isOrigPackExpansion()) {
-        auto eltValue =
-          visit(substEltTypes[0], origEltType,
-                init ? eltInits[elt.getSubstIndex()].get() : nullptr);
-        assert((init != nullptr) == (eltValue.isInContext()));
-        if (!eltValue.isInContext())
-          elements.push_back(eltValue);
+    // Iterate over the elements in order, either emitting them into the
+    // initialization or collecting scalar values from them.
+    auto expectedNumElts = (init ? 0 :
+                            tupleVanishes ? 1 :
+                            cast<TupleType>(substType)->getNumElements());
+    SmallVector<ManagedValue, 4> eltMVs;
+    eltMVs.reserve(expectedNumElts);
 
-        if (eltValue.hasCleanup())
-          canBeGuaranteed = false;
-      } else {
-        assert(init);
-        expandPack(origEltType, substEltTypes, elt.getSubstIndex(),
-                   eltInits.slice(elt.getSubstIndex(), substEltTypes.size()),
-                   elements);
-      }
-    });
+    // Remember if we saw anything that would force us to copy in order to
+    // form the tuple:
+    // - if any of the scalar components have cleanups, since we can't mix
+    //   owned and guaranteed values in the tuple, or
+    // - if the tuple overall is address-only, since that's a representation
+    //   change that the address lowering can't reliably eliminate without
+    //   ownership.
+    // This is only used in the path where we construct a tuple.
+    bool tupleValueCanBeGuaranteed = substTL.isLoadable();
 
-    // If we emitted into a context, we're done.
-    if (init) {
-      init->finishInitialization(SGF);
-      return ManagedValue::forInContext();
-    }
-
-    if (tl.isLoadable() || !SGF.silConv.useLoweredAddresses()) {
-      SmallVector<SILValue, 4> elementValues;
-      if (canBeGuaranteed) {
-        // If all of the elements were guaranteed, we can form a guaranteed tuple.
-        for (auto element : elements)
-          elementValues.push_back(element.getUnmanagedValue());
-      } else {
-        // Otherwise, we need to move or copy values into a +1 tuple.
-        for (auto element : elements) {
-          SILValue value = element.hasCleanup()
-            ? element.forward(SGF)
-            : element.copyUnmanaged(SGF, loc).forward(SGF);
-          elementValues.push_back(value);
+    for (; !expansion.isFinished(); expansion.advance()) {
+      Initialization *componentInit = nullptr;
+      if (init) {
+        if (tupleVanishes) {
+          componentInit = init;
+        } else {
+          componentInit = eltInits[expansion.getSubstElementIndex()].get();
         }
       }
-      auto tupleValue = SGF.B.createTuple(loc, tl.getLoweredType(),
-                                          elementValues);
-      if (tupleValue->getOwnershipKind() == OwnershipKind::None)
-        return ManagedValue::forObjectRValueWithoutOwnership(tupleValue);
-      return canBeGuaranteed ? ManagedValue::forBorrowedObjectRValue(tupleValue)
-                             : SGF.emitManagedRValueWithCleanup(tupleValue);
-    } else {
-      // If the type is address-only, we need to move or copy the elements into
-      // a tuple in memory.
-      // TODO: It would be a bit more efficient to use a preallocated buffer
-      // in this case.
-      auto buffer = SGF.emitTemporaryAllocation(loc, tl.getLoweredType());
-      for (auto i : indices(elements)) {
-        auto element = elements[i];
-        auto elementBuffer = SGF.B.createTupleElementAddr(loc, buffer,
-                                        i, element.getType().getAddressType());
-        if (element.hasCleanup())
-          element.forwardInto(SGF, loc, elementBuffer);
-        else
-          element.copyInto(SGF, loc, elementBuffer);
-      }
-      return SGF.emitManagedRValueWithCleanup(buffer);
-    }
-  }
 
-  void expandPack(AbstractionPattern origExpansionType,
-                  CanTupleEltTypeArrayRef substEltTypes,
-                  size_t firstSubstEltIndex,
-                  MutableArrayRef<InitializationPtr> eltInits,
-                  SmallVectorImpl<ManagedValue> &eltMVs) {
-    assert(substEltTypes.size() == eltInits.size());
+      // If the original element is not from a pack expansion, just
+      // recursively collect it.
+      if (!expansion.isOrigPackExpansion()) {
+        auto eltResult =
+          handleValue(expansion.getOrigType(), expansion.getSubstType(),
+                      componentInit);
+        assert((init != nullptr) == (eltResult.isInContext()));
 
-    // The next parameter is a pack which corresponds to some number of
-    // components in the tuple.  Some of them may be pack expansions.
-    // Either copy/move them into the tuple (necessary if there are any
-    // pack expansions) or collect them in eltMVs.
+        if (!eltResult.isInContext()) {
+          eltMVs.push_back(eltResult);
+          if (eltResult.hasCleanup())
+            tupleValueCanBeGuaranteed = false;
+        }
 
-    // Claim the next parameter, remember whether it was +1, and forward
-    // the cleanup.  We can get away with just forwarding the cleanup
-    // up front, not destructuring it, because we assume that the work
-    // we're doing here won't ever unwind.
-    ManagedValue packAddrMV = claimNextParameter();
-    CleanupCloner cloner(SGF, packAddrMV);
-    SILValue packAddr = packAddrMV.forward(SGF);
-    auto packTy = packAddr->getType().castTo<SILPackType>();
-
-    auto origPatternType = origExpansionType.getPackExpansionPatternType();
-
-    auto inducedPackType =
-      CanPackType::get(SGF.getASTContext(), substEltTypes);
-
-    for (auto packComponentIndex : indices(substEltTypes)) {
-      CanType substComponentType = substEltTypes[packComponentIndex];
-      Initialization *componentInit =
-        eltInits.empty() ? nullptr : eltInits[packComponentIndex].get();
-      auto packComponentTy = packTy->getSILElementType(packComponentIndex);
-
-      auto substExpansionType =
-        dyn_cast<PackExpansionType>(substComponentType);
-
-      // In the scalar case, project out the element address from the
-      // pack and use the normal scalar path to trigger initialization.
-      if (!substExpansionType) {
-        auto packIndex =
-          SGF.B.createScalarPackIndex(loc, packComponentIndex, inducedPackType);
-        auto eltAddr =
-          SGF.B.createPackElementGet(loc, packIndex, packAddr,
-                                     packComponentTy);
-        auto eltAddrMV = cloner.clone(eltAddr);
-        auto result = handleScalar(eltAddrMV, origPatternType,
-                                   substComponentType, componentInit,
-                                   /*inout*/ false,
-                                   /*addressable*/ false);
-        assert(result.isInContext() == (componentInit != nullptr));
-        if (!result.isInContext())
-          eltMVs.push_back(result);
         continue;
       }
 
-      // In the pack-expansion case, do the exact same thing,
-      // but in a pack loop.
+      // Otherwise, we're starting with a pack parameter. Project out
+      // the substituted component.
+      auto componentMV = expansion.projectPackComponent(SGF, loc);
+
+      // If the substituted element type is not a pack expansion,
+      // we can just use the substituted component in the scalar path.
+      if (!expansion.isSubstPackExpansion()) {
+        auto eltResult = handleScalar(componentMV, expansion.getOrigType(),
+                                      expansion.getSubstType(), componentInit,
+                                      /*inout*/ false,
+                                      /*addressable*/ false);
+        assert((init != nullptr) == (eltResult.isInContext()));
+
+        if (!eltResult.isInContext()) {
+          eltMVs.push_back(eltResult);
+          if (eltResult.hasCleanup())
+            tupleValueCanBeGuaranteed = false;
+        }
+
+        continue;
+      }
+
+      // Otherwise, we need to emit a pack loop over the expansion
+      // component. Since the substituted type always contains a pack
+      // expansion, we should've forced the existence of an init earlier.
       assert(componentInit);
       assert(componentInit->canPerformPackExpansionInitialization());
+
+      auto packComponentIndex = expansion.getPackComponentIndex();
+      auto packComponentTy = expansion.getPackComponentType();
+      auto substComponentType = expansion.getSubstType();
 
       SILType eltTy;
       CanType substEltType;
       auto openedEnv =
         SGF.createOpenedElementValueEnvironment({packComponentTy},
                                                 {&eltTy},
-                                                {substExpansionType},
+                                                {substComponentType},
                                                 {&substEltType});
 
-      SGF.emitDynamicPackLoop(loc, inducedPackType, packComponentIndex,
-                              openedEnv, [&](SILValue indexWithinComponent,
-                                             SILValue expansionPackIndex,
-                                             SILValue packIndex) {
+      auto inducedPackType = expansion.getFormalPackType();
+
+      SGF.emitPackForEach(loc, componentMV, inducedPackType,
+                          packComponentIndex, openedEnv, eltTy,
+                          [&](SILValue indexWithinComponent,
+                              SILValue expansionPackIndex,
+                              ManagedValue eltAddrMV) {
         componentInit->performPackExpansionInitialization(SGF, loc,
                                             indexWithinComponent,
                                             [&](Initialization *eltInit) {
-          // Project out the pack element and enter a managed value for it.
-          auto eltAddr =
-            SGF.B.createPackElementGet(loc, packIndex, packAddr, eltTy);
-          auto eltAddrMV = cloner.clone(eltAddr);
-
-          auto result = handleScalar(eltAddrMV, origPatternType, substEltType,
-                                     eltInit,
-                                     /*inout*/ false,
-                                     /*addressable*/ false);
-          assert(result.isInContext()); (void) result;
+          auto eltResult = handleScalar(eltAddrMV, expansion.getOrigType(),
+                                        substEltType, eltInit,
+                                        /*inout*/ false,
+                                        /*addressable*/ false);
+          assert(eltResult.isInContext()); (void) eltResult;
         });
       });
       componentInit->finishInitialization(SGF);
     }
+    expansion.finish();
+
+    // If we emitted into an initialization, we're done.
+    if (init) {
+      // Make sure we finish the tuple initialization if we split it before.
+      if (!tupleVanishes)
+        init->finishInitialization(SGF);
+
+      // If we created the initialization ourselves, return the managed
+      // address.
+      if (emitIntoTemporary)
+        return temporary->getManagedAddress();
+
+      // Otherwise, signal that we emitted into the provided intialization.
+      return ManagedValue::forInContext();
+    }
+
+    // Okay, there's no initialization, so we have to return a scalar value.
+
+    // If the tuple pattern vanishes, the loop above should have produced a
+    // single "element".
+    if (tupleVanishes) {
+      assert(eltMVs.size() == 1);
+      return eltMVs[0];
+    }
+
+    // If the tuple doesn't vanish, we need to build the scalar element
+    // values into a scalar tuple values.
+    SmallVector<SILValue, 4> eltValues;
+    eltValues.reserve(eltMVs.size());
+
+    // If all of the elements were guaranteed, we can form a guaranteed tuple.
+    if (tupleValueCanBeGuaranteed) {
+      for (auto element : eltMVs) {
+        eltValues.push_back(element.getUnmanagedValue());
+      }
+
+    // Otherwise, we need to move or copy values into a +1 tuple.
+    } else {
+      for (auto element : eltMVs) {
+        SILValue value = element.hasCleanup()
+          ? element.forward(SGF)
+          : element.copyUnmanaged(SGF, loc).forward(SGF);
+        eltValues.push_back(value);
+      }
+    }
+    auto tupleValue = SGF.B.createTuple(loc, substTL.getLoweredType(), eltValues);
+    if (tupleValue->getOwnershipKind() == OwnershipKind::None)
+      return ManagedValue::forObjectRValueWithoutOwnership(tupleValue);
+    return tupleValueCanBeGuaranteed
+             ? ManagedValue::forBorrowedObjectRValue(tupleValue)
+             : SGF.emitManagedRValueWithCleanup(tupleValue);
   }
 };
 
@@ -631,7 +718,6 @@ class ArgumentInitHelper {
   std::optional<FunctionInputGenerator> FormalParamTypes;
 
   SmallPtrSet<ParamDecl *, 2> ScopedDependencies;
-  SmallPtrSet<ParamDecl *, 2> AddressableParams;
 
 public:
   ArgumentInitHelper(SILGenFunction &SGF,
@@ -692,7 +778,26 @@ public:
 
     // The self parameter follows the formal parameters.
     if (selfParam) {
-      emitParam(selfParam);
+      // A `@cxx @implementation` function in an extension of a C++ namespace
+      // is emitted directly under its C++ entry point, and its lowered type
+      // drops the formal metatype self parameter. There is no SIL argument to
+      // claim, so materialize the metatype and bind it.
+      auto *afd = dyn_cast_or_null<AbstractFunctionDecl>(SGF.FunctionDC);
+      if (afd && afd->getAttrs().hasAttribute<CxxDeclAttr>() &&
+          loweredParams.isFinished() &&
+          selfParam->getTypeInContext()->is<AnyMetatypeType>()) {
+        SILLocation loc(selfParam);
+        loc.markAsPrologue();
+        ++ArgNo;
+        auto ty = SGF.getLoweredType(selfParam->getTypeInContext());
+        SILValue metatype = SGF.B.createMetatype(loc, ty);
+        SILDebugVariable DebugVar(selfParam->isLet(), ArgNo);
+        SGF.B.emitDebugDescription(loc, metatype, DebugVar);
+        SGF.VarLocs[selfParam] =
+            SILGenFunction::VarLoc(metatype, SILAccessEnforcement::Unknown);
+      } else {
+        emitParam(selfParam);
+      }
     }
 
     if (FormalParamTypes) FormalParamTypes->finish();
@@ -729,16 +834,15 @@ private:
                                         : AbstractionPattern(substType));
 
       // A parameter can be directly marked as addressable, or its
-      // addressability can be implied by a scoped dependency.
-      bool isAddressable = false;
-      
-      isAddressable = pd->isAddressable()
-        || (ScopedDependencies.contains(pd)
-            && SGF.getTypeLowering(origType, substType)
-                  .getRecursiveProperties().isAddressableForDependencies());
-      if (isAddressable) {
-        AddressableParams.insert(pd);
-      }
+      // addressability can be implied by a scoped dependency or a borrow
+      // dependency.
+      bool isAddressable =
+          pd->isAddressable() ||
+          (ScopedDependencies.contains(pd) &&
+           SGF.getTypeProperties(origType, substType)
+               .isAddressableForDependencies()) ||
+          SGF.getFunction().getConventions().hasAddressResult() ||
+          SGF.getFunction().getConventions().hasGuaranteedResult();
       paramValue = argEmitter.handleParam(origType, substType, pd,
                                           isAddressable);
     }
@@ -794,6 +898,10 @@ private:
       }
     }
 
+    // Do we actually need the wrapper type?
+    if (!SGF.usingWrapperTypeImplicitCopyEnforcement())
+      isNoImplicitCopy = false;
+
     // If we have a no implicit copy argument and the argument is trivial,
     // we need to use copyable to move only to convert it to its move only
     // form.
@@ -802,6 +910,13 @@ private:
         // Follow the normal path.  The value's lifetime will be enforced based
         // on its ownership.
         return completeUpdate(argrv);
+      }
+
+      // Some owned noncopyable parameters are bound as a value instead of in a
+      // box.
+      if (argrv.getOwnershipKind() == OwnershipKind::Owned &&
+          isNoncopyableBoundAsValue(pd)) {
+        return completeUpdate(bindOwnedNoncopyableValue(SGF, loc, argrv));
       }
 
       // At this point, we have a noncopyable type. If it is owned, create an
@@ -824,10 +939,11 @@ private:
         // We manually set calledCompletedUpdate to true since we want to use
         // the debug info from the box rather than insert a custom debug_value.
         calledCompletedUpdate = true;
-        SGF.VarLocs[pd] = SILGenFunction::VarLoc(destAddr,
-           pd->isImmutableInFunctionBody() ? SILAccessEnforcement::Unknown
-                                           : SILAccessEnforcement::Dynamic,
-           box);
+        SGF.VarLocs[pd] = SILGenFunction::VarLoc(
+            destAddr,
+            pd->isImmutable() ? SILAccessEnforcement::Unknown
+                              : SILAccessEnforcement::Dynamic,
+            box);
         return;
       }
 
@@ -902,24 +1018,36 @@ private:
     ManagedValue argrv = makeArgument(loc, pd);
     if (pd->isInOut()) {
       assert(argrv.getType().isAddress() && "expected inout to be address");
-    } else if (!pd->isImmutableInFunctionBody()) {
+    } else if (argrv.getType().is<SILPackType>()) {
+      assert(argrv.getType().isAddress() && "expected pack to be address");
+    } else if (!pd->isImmutable()) {
       // If it's a locally mutable parameter, then we need to move the argument
       // value into a local box to hold the mutated value.
       // We don't need to mark_uninitialized since we immediately initialize.
       auto mutableBox =
           SGF.emitLocalVariableWithCleanup(pd,
-                                           /*uninitialized kind*/ std::nullopt);
+                                           /*uninitialized kind*/ std::nullopt,
+                                           ArgNo);
       argrv.ensurePlusOne(SGF, loc).forwardInto(SGF, loc, mutableBox.get());
       return;
     }
-    
+
     // If the variable is immutable, we can bind the value as is.
     // Leave the cleanup on the argument, if any, in place to consume the
     // argument if we're responsible for it.
-    SILDebugVariable varinfo(pd->isImmutableInFunctionBody(), ArgNo);
+    SILDebugVariable varinfo(pd->isImmutable(), ArgNo);
     if (!argrv.getType().isAddress()) {
+      // Under opaque values, an argument that the caller passes by address is a
+      // guaranteed object. The binding below can be a copy of it, so remember
+      // the argument itself: its address is the one the caller passed.
+      if (auto *arg = dyn_cast<SILFunctionArgument>(argrv.getValue());
+          arg && arg->getArgumentConvention() ==
+                     SILArgumentConvention::Indirect_In_Guaranteed) {
+        SGF.GuaranteedIndirectArguments[pd] = arg;
+      }
       // NOTE: We setup SGF.VarLocs[pd] in updateArgumentValueForBinding.
       updateArgumentValueForBinding(argrv, loc, pd, varinfo);
+      SGF.enterFormalScopeCleanup(loc, argrv.getValue());
       SGF.enterLocalVariableAddressableBufferScope(pd);
       return;
     }
@@ -934,6 +1062,7 @@ private:
       }
       SGF.VarLocs[pd] = SILGenFunction::VarLoc(allocStack,
         SILAccessEnforcement::Unknown);
+      SGF.enterFormalScopeCleanup(pd, allocStack);
       SGF.enterLocalVariableAddressableBufferScope(pd);
       return;
     }
@@ -1054,13 +1183,14 @@ private:
     }
     
     SGF.VarLocs[pd] = SILGenFunction::VarLoc(argrv.getValue(), access);
+    SGF.enterFormalScopeCleanup(pd, argrv.getValue());
     SGF.enterLocalVariableAddressableBufferScope(pd);
   }
 
   void emitParam(ParamDecl *PD) {
     // Register any auxiliary declarations for the parameter to be
     // visited later.
-    PD->visitAuxiliaryDecls([&](VarDecl *localVar) {
+    PD->visitAuxiliaryVars(/*forNameLookup*/ false, [&](VarDecl *localVar) {
       SGF.LocalAuxiliaryDecls.push_back(localVar);
     });
 
@@ -1120,7 +1250,8 @@ static void makeArgument(Type ty, ParamDecl *decl,
   }
 
   auto loweredTy = SGF.getLoweredTypeForFunctionArgument(ty);
-  if (decl->isInOut())
+  // FIXME: Drop the pack case once packs are opaque values.
+  if (decl->isInOut() || loweredTy.is<SILPackType>())
     loweredTy = SILType::getPrimitiveAddressType(loweredTy.getASTType());
   auto arg = SGF.F.begin()->createFunctionArgument(loweredTy, decl);
   args.push_back(arg);
@@ -1149,9 +1280,9 @@ static void emitCaptureArguments(SILGenFunction &SGF,
     SILLocation Loc(expr);
     Loc.markAsPrologue();
 
-    auto interfaceType = expr->getType()->mapTypeOutOfContext();
+    auto interfaceType = expr->getType()->mapTypeOutOfEnvironment();
 
-    auto type = SGF.F.mapTypeIntoContext(interfaceType);
+    auto type = SGF.F.mapTypeIntoEnvironment(interfaceType);
     auto &lowering = SGF.getTypeLowering(type);
     SILType ty = lowering.getLoweredType();
 
@@ -1176,6 +1307,7 @@ static void emitCaptureArguments(SILGenFunction &SGF,
       break;
     }
 
+    case CaptureKind::Consuming:
     case CaptureKind::ImmutableBox:
     case CaptureKind::Box:
       llvm_unreachable("should be impossible");
@@ -1209,12 +1341,12 @@ static void emitCaptureArguments(SILGenFunction &SGF,
     isPack = true;
   }
 
-  auto type = SGF.F.mapTypeIntoContext(interfaceType);
+  auto type = SGF.F.mapTypeIntoEnvironment(interfaceType);
   auto &lowering = SGF.getTypeLowering(type);
   SILType ty = lowering.getLoweredType();
 
   bool isNoImplicitCopy;
-  
+
   if (ty.isTrivial(SGF.F) || ty.isMoveOnly()) {
     isNoImplicitCopy = false;
   } else if (VD->isNoImplicitCopy()) {
@@ -1236,7 +1368,9 @@ static void emitCaptureArguments(SILGenFunction &SGF,
   } else {
     isNoImplicitCopy = false;
   }
-    
+  bool useWrapper =
+      isNoImplicitCopy && SGF.usingWrapperTypeImplicitCopyEnforcement();
+
   SILValue arg;
   SILFunctionArgument *box = nullptr;
 
@@ -1250,6 +1384,7 @@ static void emitCaptureArguments(SILGenFunction &SGF,
     // Constant decls are captured by value.
     auto *fArg = SGF.F.begin()->createFunctionArgument(ty, VD);
     fArg->setClosureCapture(true);
+    fArg->setNoImplicitCopy(isNoImplicitCopy && !useWrapper);
 
     ManagedValue val = ManagedValue::forBorrowedRValue(fArg);
 
@@ -1258,7 +1393,7 @@ static void emitCaptureArguments(SILGenFunction &SGF,
     // allow formation of the address for this captured value.  Create a
     // temporary within the closure to provide this address.
     if (VD->isSettable(VD->getDeclContext())) {
-      auto addr = SGF.emitTemporary(VD, lowering);
+      auto addr = SGF.emitTemporary(Loc, lowering);
       // We have created a copy that needs to be destroyed.
       val = SGF.B.emitCopyValueOperation(Loc, val);
       // We use the SILValue version of this because the SILGenBuilder version
@@ -1267,14 +1402,14 @@ static void emitCaptureArguments(SILGenFunction &SGF,
       //
       // MG: Is this the right semantics for createStore? Seems like that
       // should be potentially a different API.
-      SGF.B.emitStoreValueOperation(VD, val.forward(SGF), addr->getAddress(),
+      SGF.B.emitStoreValueOperation(Loc, val.forward(SGF), addr->getAddress(),
                                     StoreOwnershipQualifier::Init);
       addr->finishInitialization(SGF);
       val = addr->getManagedAddress();
     }
     
-    if (isNoImplicitCopy && !val.getType().isMoveOnly()) {
-      val = SGF.B.createGuaranteedCopyableToMoveOnlyWrapperValue(VD, val);
+    if (useWrapper && !val.getType().isMoveOnly()) {
+      val = SGF.B.createGuaranteedCopyableToMoveOnlyWrapperValue(Loc, val);
     }
 
     // If this constant is a move only type, we need to add no_consume_or_assign checking to
@@ -1286,6 +1421,52 @@ static void emitCaptureArguments(SILGenFunction &SGF,
       val = SGF.B.createMarkUnresolvedNonCopyableValueInst(
           Loc, val,
           MarkUnresolvedNonCopyableValueInst::CheckKind::NoConsumeOrAssign);
+    }
+
+    arg = val.getValue();
+    enforcement = SILAccessEnforcement::Unknown;
+    break;
+  }
+
+  case CaptureKind::Consuming: {
+    assert(!isPack);
+
+    auto argIndex = SGF.F.begin()->getNumArguments();
+    auto fnConv = SGF.F.getConventions();
+    bool isIndirect =
+        fnConv.isSILIndirect(fnConv.getParamInfoForSILArg(argIndex));
+    if (isIndirect)
+      ty = ty.getAddressType();
+
+    auto *fArg = SGF.F.begin()->createFunctionArgument(ty, VD);
+    fArg->setClosureCapture(true);
+    ManagedValue val = SGF.emitManagedRValueWithCleanup(fArg);
+
+    if (isIndirect) {
+      // The incoming address is already an owned, use it directly instead of
+      // materializing and storing into a separate temporary.
+      val = SGF.B.createMarkUnresolvedNonCopyableValueInst(
+          Loc, val,
+          MarkUnresolvedNonCopyableValueInst::CheckKind::
+              ConsumableAndAssignable);
+    } else if (isNoncopyableBoundAsValue(VD)) {
+      // Some consumed captures are bound as a value instead of in storage.
+      val = bindOwnedNoncopyableValue(SGF, Loc, val);
+    } else {
+      // Sema treats the captured decl as an lvalue since it's `Var`-introduced;
+      // materialize an address for it, moving (not copying) the incoming
+      // owned value in, since it can't be copied.
+      auto addr = SGF.emitTemporary(Loc, lowering);
+      SGF.B.emitStoreValueOperation(Loc, val.forward(SGF), addr->getAddress(),
+                                    StoreOwnershipQualifier::Init);
+      addr->finishInitialization(SGF);
+      val = addr->getManagedAddress();
+
+      val = val.ensurePlusOne(SGF, Loc);
+      val = SGF.B.createMarkUnresolvedNonCopyableValueInst(
+          Loc, val,
+          MarkUnresolvedNonCopyableValueInst::CheckKind::
+              ConsumableAndAssignable);
     }
 
     arg = val.getValue();
@@ -1309,9 +1490,10 @@ static void emitCaptureArguments(SILGenFunction &SGF,
     box = SGF.F.begin()->createFunctionArgument(
         SILType::getPrimitiveObjectType(boxTy), VD);
     box->setClosureCapture(true);
-    arg = SGF.B.createProjectBox(VD, box, 0);
-    if (isNoImplicitCopy && !arg->getType().isMoveOnly()) {
-      arg = SGF.B.createCopyableToMoveOnlyWrapperAddr(VD, arg);
+    box->setNoImplicitCopy(isNoImplicitCopy && !useWrapper);
+    arg = SGF.B.createProjectBox(Loc, box, 0);
+    if (useWrapper && !arg->getType().isMoveOnly()) {
+      arg = SGF.B.createCopyableToMoveOnlyWrapperAddr(Loc, arg);
     }
     enforcement = isMutable
       ? SILAccessEnforcement::Dynamic
@@ -1326,42 +1508,37 @@ static void emitCaptureArguments(SILGenFunction &SGF,
   case CaptureKind::Immutable: {
     auto argIndex = SGF.F.begin()->getNumArguments();
     // Non-escaping stored decls are captured as the address of the value.
-    auto argConv = SGF.F.getConventions().getSILArgumentConvention(argIndex);
-    bool isInOut = (argConv == SILArgumentConvention::Indirect_Inout ||
-                    argConv == SILArgumentConvention::Indirect_InoutAliasable);
-    auto param = SGF.F.getConventions().getParamInfoForSILArg(argIndex);
-    if (SGF.F.getConventions().isSILIndirect(param)) {
+    auto fnConv = SGF.F.getConventions();
+    auto paramInfo = fnConv.getParamInfoForSILArg(argIndex);
+    if (fnConv.isSILIndirect(paramInfo)) {
       ty = ty.getAddressType();
     }
     auto *fArg = SGF.F.begin()->createFunctionArgument(ty, VD);
     fArg->setClosureCapture(true);
+    fArg->setNoImplicitCopy(isNoImplicitCopy && !useWrapper);
     arg = SILValue(fArg);
     
-    if (isNoImplicitCopy && !arg->getType().isMoveOnly()) {
-      switch (argConv) {
-      case SILArgumentConvention::Indirect_Inout:
-      case SILArgumentConvention::Indirect_InoutAliasable:
-      case SILArgumentConvention::Indirect_In:
-      case SILArgumentConvention::Indirect_In_Guaranteed:
-      case SILArgumentConvention::Indirect_In_CXX:
-      case SILArgumentConvention::Pack_Inout:
-      case SILArgumentConvention::Pack_Owned:
-      case SILArgumentConvention::Pack_Guaranteed:
-        arg = SGF.B.createCopyableToMoveOnlyWrapperAddr(VD, arg);
-        break;
-        
-      case SILArgumentConvention::Direct_Owned:
-        arg = SGF.B.createOwnedCopyableToMoveOnlyWrapperValue(VD, arg);
-        break;
-      
-      case SILArgumentConvention::Direct_Guaranteed:
-        arg = SGF.B.createGuaranteedCopyableToMoveOnlyWrapperValue(VD, arg);
-        break;
-      
-      case SILArgumentConvention::Direct_Unowned:
-      case SILArgumentConvention::Indirect_Out:
-      case SILArgumentConvention::Pack_Out:
-        llvm_unreachable("should be impossible");
+    // With opaque values the capture is an object. A noncopyable one must not
+    // be consumed, since the closure can be invoked more than once.
+    if (!arg->getType().isAddress() && arg->getType().isMoveOnly()) {
+      auto val = ManagedValue::forBorrowedRValue(arg).ensurePlusOne(SGF, Loc);
+      arg = SGF.B
+                .createMarkUnresolvedNonCopyableValueInst(
+                    Loc, val,
+                    MarkUnresolvedNonCopyableValueInst::CheckKind::
+                        NoConsumeOrAssign)
+                .getValue();
+    }
+
+    if (useWrapper && !arg->getType().isMoveOnly()) {
+      if (fnConv.isSILIndirect(paramInfo)) {
+        arg = SGF.B.createCopyableToMoveOnlyWrapperAddr(Loc, arg);
+
+      } else if (paramInfo.isGuaranteedInCallee()) {
+        arg = SGF.B.createGuaranteedCopyableToMoveOnlyWrapperValue(Loc, arg);
+
+      } else {
+        arg = SGF.B.createOwnedCopyableToMoveOnlyWrapperValue(Loc, arg);
       }
     }
 
@@ -1372,6 +1549,7 @@ static void emitCaptureArguments(SILGenFunction &SGF,
     // in SIL since it is illegal to capture an inout value in an escaping
     // closure. The later code knows how to handle that we have the
     // mark_unresolved_non_copyable_value here.
+    bool isInOut = paramInfo.isIndirectMutating();
     if (isInOut && arg->getType().isMoveOnly()) {
       arg = SGF.B.createMarkUnresolvedNonCopyableValueInst(
           Loc, arg,
@@ -1406,6 +1584,7 @@ static void emitCaptureArguments(SILGenFunction &SGF,
   }
 
   SGF.VarLocs[VD] = SILGenFunction::VarLoc(arg, enforcement, box);
+  SGF.enterFormalScopeCleanup(VD, arg);
   SGF.enterLocalVariableAddressableBufferScope(VD);
   SILDebugVariable DbgVar(VD->isLet(), ArgNo);
   if (auto *AllocStack = dyn_cast<AllocStackInst>(arg)) {
@@ -1453,8 +1632,8 @@ void SILGenFunction::emitProlog(
 
     if (capture.isOpaqueValue()) {
       OpaqueValueExpr *opaqueValue = capture.getOpaqueValue();
-      Type type = opaqueValue->getType()->mapTypeOutOfContext();
-      type = F.mapTypeIntoContext(type);
+      Type type = opaqueValue->getType()->mapTypeOutOfEnvironment();
+      type = F.mapTypeIntoEnvironment(type);
       auto &lowering = getTypeLowering(type);
       SILType ty = lowering.getLoweredType();
       SILValue val = F.begin()->createFunctionArgument(ty);
@@ -1462,11 +1641,11 @@ void SILGenFunction::emitProlog(
       // Opaque values are always passed 'owned', so add a clean up if needed.
       //
       // TODO: Should this be tied to the mv?
-      if (!lowering.isTrivial())
+      if (!lowering.isTrivial(&F))
         enterDestroyCleanup(val);
 
       ManagedValue mv;
-      if (lowering.isTrivial())
+      if (lowering.isTrivial(&F))
         mv = ManagedValue::forObjectRValueWithoutOwnership(val);
       else
         mv = ManagedValue::forUnmanagedOwnedValue(val);
@@ -1535,8 +1714,15 @@ static void emitIndirectResultParameters(SILGenFunction &SGF,
                                          Type resultType,
                                          AbstractionPattern origResultType,
                                          DeclContext *DC) {
+  // Borrow and mutate accessors do not return indirectly.
+  if (auto *accessor = dyn_cast<AccessorDecl>(DC)) {
+    if (accessor->isBorrowAccessor() || accessor->isMutateAccessor()) {
+      return;
+    }
+  }
+
   CanType resultTypeInContext =
-    DC->mapTypeIntoContext(resultType)->getCanonicalType();
+    DC->mapTypeIntoEnvironment(resultType)->getCanonicalType();
 
   // Tuples in the original result type are expanded.
   if (origResultType.isTuple()) {
@@ -1574,9 +1760,9 @@ static void emitIndirectResultParameters(SILGenFunction &SGF,
 
   // And the abstraction pattern may force an indirect return even if the
   // concrete type wouldn't normally be returned indirectly.
-  if (!SILModuleConventions::isReturnedIndirectlyInSIL(resultConvType,
-                                                       SGF.SGM.M)) {
-    if (!SILModuleConventions(SGF.SGM.M).useLoweredAddresses()
+  if (!SILAddressConventions::isReturnedIndirectlyInSIL(resultConvType,
+                                                       SGF.F)) {
+    if (SGF.SGM.M.usesOpaqueValues()
         || origResultType.getResultConvention(SGF.SGM.Types) != AbstractionPattern::Indirect)
       return;
   }
@@ -1601,7 +1787,7 @@ static void emitIndirectErrorParameter(SILGenFunction &SGF,
                                        AbstractionPattern origErrorType,
                                        DeclContext *DC) {
   CanType errorTypeInContext =
-    DC->mapTypeIntoContext(errorType)->getCanonicalType();
+    DC->mapTypeIntoEnvironment(errorType)->getCanonicalType();
 
   // If the error type is address-only, emit the indirect error argument.
 
@@ -1611,19 +1797,19 @@ static void emitIndirectErrorParameter(SILGenFunction &SGF,
 
   // And the abstraction pattern may force an indirect return even if the
   // concrete type wouldn't normally be returned indirectly.
-  if (!SILModuleConventions::isThrownIndirectlyInSIL(errorConvType,
-                                                     SGF.SGM.M)) {
-    if (!SILModuleConventions(SGF.SGM.M).useLoweredAddresses()
+  if (!SILAddressConventions::isThrownIndirectlyInSIL(errorConvType,
+                                                     SGF.F)) {
+    if (SGF.SGM.M.usesOpaqueValues()
         || origErrorType.getErrorConvention(SGF.SGM.Types)
             != AbstractionPattern::Indirect)
       return;
   }
 
   auto &ctx = SGF.getASTContext();
-  auto var = new (ctx) ParamDecl(SourceLoc(), SourceLoc(),
-                                 ctx.getIdentifier("$error"), SourceLoc(),
-                                 ctx.getIdentifier("$error"),
-                                 DC);
+  auto var = new (ctx) ParamDecl(
+      SourceLoc(), SourceLoc(),
+      ctx.getIdentifier(SILDebugVariable::ErrorVariableName), SourceLoc(),
+      ctx.getIdentifier(SILDebugVariable::ErrorVariableName), DC);
   var->setSpecifier(ParamSpecifier::InOut);
   var->setInterfaceType(errorType);
 
@@ -1656,7 +1842,8 @@ uint16_t SILGenFunction::emitBasicProlog(
   emitIndirectResultParameters(*this, resultType, origResultType, DC);
 
   std::optional<AbstractionPattern> origErrorType;
-  if (origClosureType && !origClosureType->isTypeParameterOrOpaqueArchetype()) {
+  if (origClosureType && !origClosureType->isTypeParameterOrOpaqueArchetype() &&
+      !origClosureType->isClangType()) {
     origErrorType = origClosureType->getFunctionThrownErrorType();
     if (origErrorType && !errorType)
       errorType = origErrorType->getEffectiveThrownErrorType();
@@ -1700,13 +1887,25 @@ uint16_t SILGenFunction::emitBasicProlog(
                        std::move(scopedDependencyParams))
       .emitParams(origClosureType, paramList, selfParam);
 
-  // Record the ArgNo of the artificial $error inout argument. 
-  if (errorType && IndirectErrorResult == nullptr) {
+  // Record the ArgNo of the artificial $error inout argument.
+  //
+  // The abstraction pattern's `errorType` can describe a throwing closure
+  // while the emitted SIL function is non-throwing — this happens when a
+  // non-throwing literal is stored into a `throws(E)` position and the
+  // outer conversion adds the error result externally. The indirect error
+  // parameter emission above already guards on the lowered SIL function's
+  // conventions; do the same for the `$error` debug placeholder, which
+  // must only appear in a function whose SIL type has an error result
+  // (SIL verifier enforces this invariant).
+  if (errorType && !(*errorType)->isNever() &&
+      F.getLoweredFunctionType()->hasErrorResult() &&
+      !F.getLoweredFunctionType()->hasIndirectErrorResult()) {
     CanType errorTypeInContext =
-      DC->mapTypeIntoContext(*errorType)->getCanonicalType();
+      DC->mapTypeIntoEnvironment(*errorType)->getCanonicalType();
     auto loweredErrorTy = getLoweredType(*origErrorType, errorTypeInContext);
     ManagedValue undef = emitUndef(loweredErrorTy);
-    SILDebugVariable dbgVar("$error", /*Constant*/ false, ++ArgNo);
+    SILDebugVariable dbgVar(SILDebugVariable::ErrorVariableName,
+                            /*Constant*/ false, ++ArgNo);
     RegularLocation loc = RegularLocation::getAutoGeneratedLocation();
     if (throwsLoc.isValid())
       loc = throwsLoc;

@@ -1,4 +1,5 @@
 // RUN: %target-swift-frontend -emit-sil -verify %s
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify %s
 
 @propertyWrapper
 final class ClassWrapper<T> {
@@ -113,7 +114,7 @@ func local() {
     }
   }
 
-  value = 15 // expected-error {{variable 'anotherVar' used by function definition before being initialized}}
+  value = 15 // expected-error {{variable 'anotherVar' passed by reference before being initialized}}
 
   anotherVar = "hello!"
   _ = anotherVar

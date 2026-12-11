@@ -1,18 +1,15 @@
-// RUN: %target-run-simple-swift(-I %S/Inputs -Xfrontend -enable-experimental-cxx-interop)
-// RUN: %target-run-simple-swift(-I %S/Inputs -cxx-interoperability-mode=swift-6)
-// RUN: %target-run-simple-swift(-I %S/Inputs -cxx-interoperability-mode=upcoming-swift)
+// RUN: %target-run-simple-swift(-I %S/Inputs -cxx-interoperability-mode=default)
 
 // Also test this with a bridging header instead of the StdVector module.
 // RUN: %empty-directory(%t2)
 // RUN: cp %S/Inputs/std-vector.h %t2/std-vector-bridging-header.h
-// RUN: %target-run-simple-swift(-D BRIDGING_HEADER -import-objc-header %t2/std-vector-bridging-header.h -Xfrontend -enable-experimental-cxx-interop)
-// RUN: %target-run-simple-swift(-D BRIDGING_HEADER -import-objc-header %t2/std-vector-bridging-header.h -cxx-interoperability-mode=swift-6)
-// RUN: %target-run-simple-swift(-D BRIDGING_HEADER -import-objc-header %t2/std-vector-bridging-header.h -cxx-interoperability-mode=upcoming-swift)
+// RUN: %target-run-simple-swift(-D BRIDGING_HEADER -import-objc-header %t2/std-vector-bridging-header.h -cxx-interoperability-mode=default)
 
 // FIXME: also run in C++20 mode when conformance works properly on UBI platform (rdar://109366764):
 // %target-run-simple-swift(-I %S/Inputs -Xfrontend -enable-experimental-cxx-interop -Xcc -std=gnu++20)
 //
 // REQUIRES: executable_test
+// XFAIL: swift_test_mode_optimize_none_with_opaque_values
 
 import StdlibUnittest
 #if !BRIDGING_HEADER
@@ -200,6 +197,134 @@ StdVectorTestSuite.test("VectorOfInt to span").require(.stdlib_6_2).code {
   expectEqual(s[0], 1)
   expectEqual(s[1], 2)
   expectEqual(s[2], 3)
+}
+
+StdVectorTestSuite.test("VectorOfImmortalRefPtr").require(.stdlib_5_8).code {
+    guard #available(SwiftStdlib 5.8, *) else { return }
+
+    var v = VectorOfImmortalRefPtr()
+    let i = ImmortalRef.create(123)
+    v.push_back(i)
+    expectEqual(v[0]?.value, 123)
+}
+
+StdVectorTestSuite.test("Subscript of VectorOfNonCopyable") {
+    var v = makeVectorOfNonCopyable()
+    expectEqual(v.size(), 3)
+    expectFalse(v.empty())
+
+    func getNumber(_ x: borrowing NonCopyable) -> Int32 {
+        return x.number
+    }
+
+    expectEqual(getNumber(v[0]), 1)
+    expectEqual(getNumber(v[1]), 2)
+    expectEqual(getNumber(v[2]), 3)
+
+    v[0] = NonCopyable(3)
+    v[1] = NonCopyable(4)
+
+    expectEqual(getNumber(v[0]), 3)
+    expectEqual(getNumber(v[1]), 4)
+    expectEqual(getNumber(v[2]), 3)
+}
+
+StdVectorTestSuite.test("VectorOfInt.underestimatedCount via existential") {
+    var v = Vector()
+    fill(vector: &v)
+
+    let s: any Sequence = v
+    expectEqual(s.underestimatedCount, 3)
+
+    let z = zip(v, [4, 5, 6])
+    expectEqual(z.underestimatedCount, 3)
+    expectEqual(z.map { $0.0 + CInt($0.1) }, [5, 7, 9])
+}
+
+@inline(never)
+func genericUnderestimatedCount<S: Sequence>(_ s: S) -> Int {
+    return s.underestimatedCount
+}
+
+@inline(never)
+func genericContains<S: Sequence>(_ s: S, _ e: S.Element) -> Bool
+    where S.Element: Equatable {
+    return s.contains(e)
+}
+
+StdVectorTestSuite.test("VectorOfInt.contains") {
+    var v = Vector()
+    fill(vector: &v)
+
+    expectEqual(genericUnderestimatedCount(v), 3)
+
+    expectTrue(genericContains(v, 2))
+    expectFalse(genericContains(v, 4))
+}
+
+StdVectorTestSuite.test("VectorOfInt borrowing for loop").require(.stdlib_6_4).code {
+    guard #available(SwiftStdlib 6.4, *) else { return }
+    let constArr : [Int32] = [1, 2, 3]
+    let constVec = Vector(constArr)
+    expectEqual(constVec.size(), constArr.count)
+    var counter = 0
+    for el in constVec {
+        expectEqual(el, constArr[counter])
+        counter += 1
+    }
+    expectEqual(counter, 3)
+
+    var mutArr : [Int32] = [4, 5, 6, 7]
+    var mutVec = Vector(mutArr)
+    expectEqual(mutVec.size(), mutArr.count)
+    counter = 0
+    for el in mutVec {
+        expectEqual(el, mutArr[counter])
+        counter += 1
+    }
+    expectEqual(counter, 4)
+}
+
+StdVectorTestSuite.test("VectorOfNonCopyable borrowing for loop").require(.stdlib_6_4).code {
+    guard #available(SwiftStdlib 6.4, *) else { return }
+    let constVec = makeVectorOfNonCopyable()
+    let arr : [Int32] = [1, 2, 3]
+    expectEqual(constVec.size(), arr.count)
+    var counter = 0
+    for el in constVec {
+        expectEqual(el.number, arr[counter])
+        counter += 1
+    }
+    expectEqual(counter, 3)
+
+    var mutVec = makeVectorOfNonCopyable()
+    expectEqual(mutVec.size(), arr.count)
+    counter = 0
+    for el in mutVec {
+        expectEqual(el.number, arr[counter])
+        counter += 1
+    }
+    expectEqual(counter, 3)
+}
+
+@available(SwiftStdlib 6.4, *)
+@inline(never)
+func genericIterableUnderestimatedCount<T: Iterable & ~Copyable>(_ s: borrowing T) -> Int where T.Element: ~Copyable {
+    return s.underestimatedCount
+}
+
+StdVectorTestSuite.test("VectorOfNonCopyable.underestimatedCount").require(.stdlib_6_4).code {
+    guard #available(SwiftStdlib 6.4, *) else { return }
+
+    let v1 = makeVectorOfNonCopyable()
+    expectEqual(v1.underestimatedCount, 3)
+
+    let v2 : any Iterable & ~Copyable = makeVectorOfNonCopyable()
+    expectEqual(v2.underestimatedCount, 3)
+
+    var v3 = Vector()
+    fill(vector: &v3)
+    expectEqual(genericIterableUnderestimatedCount(v3), 3)
 }
 
 runAllTests()

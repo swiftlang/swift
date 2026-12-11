@@ -27,10 +27,9 @@
 #include "LocalTypeDataKind.h"
 #include "MetadataRequest.h"
 #include "swift/AST/GenericEnvironment.h"
-#include "swift/AST/IRGenOptions.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/IRGen/GenericRequirement.h"
 #include "swift/IRGen/Linking.h"
+#include "swift/SIL/FormalLinkage.h"
 #include "swift/SIL/SILModule.h"
 
 using namespace swift;
@@ -68,7 +67,7 @@ void OutliningMetadataCollector::collectTypeMetadata(SILType ty) {
   }
 
   // Substitute opaque types if allowed.
-  ty = IGF.IGM.substOpaqueTypesWithUnderlyingTypes(ty, CanGenericSignature());
+  ty = IGF.IGM.substOpaqueTypesWithUnderlyingTypes(ty);
 
   collectTypeMetadataForLayout(ty);
   collectTypeMetadataForDeinit(ty);
@@ -88,6 +87,19 @@ void OutliningMetadataCollector::collectTypeMetadataForLayout(SILType ty) {
     return;
   }
 
+  // A file-private/private nominal's metadata is only accessible from its
+  // defining file, so this outlined function's collected signature (and body)
+  // differs between that file -- which inlines the value operation using the
+  // type's metadata, collected here -- and any other file, which falls back to
+  // the enclosing type's value witness. Record that so the function is emitted
+  // with per-file private linkage instead of shared linkonce_odr, otherwise the
+  // two signatures would merge under one mangled name.  See
+  // getOrCreateOutlined{Destroy,CopyAddrHelper}Function.
+  if (auto *nominal = astType->getAnyNominal()) {
+    if (getDeclLinkage(nominal) == FormalLinkage::Private)
+      SignatureDependsOnFilePrivateType = true;
+  }
+
   // If the type is a legal formal type, add it as a formal type.
   // FIXME: does this force us to emit a more expensive metadata than we need
   // to?
@@ -105,7 +117,7 @@ void OutliningMetadataCollector::collectTypeMetadataForDeinit(SILType ty) {
   auto *nominal = ty.getASTType()->getAnyNominal();
   if (!nominal)
     return;
-  if (!nominal->getValueTypeDestructor())
+  if (!nominal->hasValueTypeDestructor())
     return;
   assert(ty.isMoveOnly());
 
@@ -276,7 +288,7 @@ irgen::getTypeAndGenericSignatureForManglingOutlineFunction(SILType type) {
   GenericEnvironment *env = digOutGenericEnvironment(loweredType);
 
   assert(env && "has archetype but no archetype?!");
-  return {loweredType->mapTypeOutOfContext()->getCanonicalType(),
+  return {loweredType->mapTypeOutOfEnvironment()->getCanonicalType(),
           env->getGenericSignature().getCanonicalSignature()};
 }
 
@@ -287,7 +299,10 @@ bool TypeInfo::withWitnessableMetadataCollector(
   bool needsCollector = false;
   LayoutIsNeeded_t needsLayout = LayoutIsNotNeeded;
   if (!T.hasLocalArchetype() &&
-      !IGF.outliningCanCallValueWitnesses()) {
+      (!IGF.outliningCanCallValueWitnesses() ||
+       // We can't call T's value witnesses if T's metadata isn't accessible
+       // here, e.g. for another module's private type.
+       !IGF.IGM.getSILModule().isTypeMetadataForLayoutAccessible(T))) {
     needsCollector = true;
     if (T.hasArchetype()) {
       needsLayout = LayoutIsNeeded;
@@ -487,11 +502,10 @@ llvm::Constant *IRGenModule::getOrCreateOutlinedCopyAddrHelperFunction(
                               StringRef funcName,
                               CopyAddrHelperGenerator generator) {
   assert(collector.hasFinished());
-  auto ptrTy = ti.getStorageType()->getPointerTo();
 
   llvm::SmallVector<llvm::Type *, 4> paramTys;
-  paramTys.push_back(ptrTy);
-  paramTys.push_back(ptrTy);
+  paramTys.push_back(PtrTy);
+  paramTys.push_back(PtrTy);
   collector.addPolymorphicParameterTypes(paramTys);
 
   IRLinkage *linkage = nullptr;
@@ -500,17 +514,25 @@ llvm::Constant *IRGenModule::getOrCreateOutlinedCopyAddrHelperFunction(
     llvm::GlobalValue::DefaultVisibility,
     llvm::GlobalValue::DefaultStorageClass,
   };
-  auto &TL =
-    getSILModule().Types.getTypeLowering(T, TypeExpansionContext::minimal());
+
   // Opaque result types might lead to different expansions in different files.
   // The default hidden linkonce_odr might lead to linking an implementation
   // from another file that head a different expansion/different
   // signature/different implementation.
-  if (TL.getRecursiveProperties().isTypeExpansionSensitive()) {
+  //
+  // Likewise, a file-private/private type in the layout is only metadata-
+  // accessible from its defining file, so the collected metadata signature (and
+  // body) differs between that file and any other, which would otherwise merge
+  // under the shared mangled name. In both cases, fall back to per-file private
+  // linkage so each file gets its own self-consistent copy.
+  if (getTypeProperties(T, TypeExpansionContext::minimal())
+          .isTypeExpansionSensitive() ||
+      collector.signatureDependsOnFilePrivateType()) {
     linkage = &privateLinkage;
   }
 
-  return getOrCreateHelperFunction(funcName, ptrTy, paramTys,
+  return getOrCreateHelperFunction(
+      funcName, PtrTy, paramTys,
       [&](IRGenFunction &IGF) {
         auto params = IGF.collectParameters();
         Address src = ti.getAddressForPointer(params.claimNext());
@@ -528,7 +550,7 @@ llvm::Constant *IRGenModule::getOrCreateOutlinedCopyAddrHelperFunction(
 void TypeInfo::callOutlinedDestroy(IRGenFunction &IGF,
                                    Address addr, SILType T) const {
   // Short-cut destruction of trivial values.
-  if (IGF.IGM.getTypeLowering(T).isTrivial())
+  if (IGF.IGM.getTypeProperties(T).isTrivial())
     return;
 
   if (withWitnessableMetadataCollector(
@@ -572,22 +594,29 @@ llvm::Constant *IRGenModule::getOrCreateOutlinedDestroyFunction(
     llvm::GlobalValue::DefaultVisibility,
     llvm::GlobalValue::DefaultStorageClass,
   };
-  auto &TL =
-    getSILModule().Types.getTypeLowering(T, TypeExpansionContext::minimal());
+
   // Opaque result types might lead to different expansions in different files.
   // The default hidden linkonce_odr might lead to linking an implementation
   // from another file that head a different expansion/different
   // signature/different implementation.
-  if (TL.getRecursiveProperties().isTypeExpansionSensitive()) {
+  //
+  // Likewise, a file-private/private type in the layout is only metadata-
+  // accessible from its defining file, so the collected metadata signature (and
+  // body) differs between that file and any other, which would otherwise merge
+  // under the shared mangled name. In both cases, fall back to per-file
+  // private linkage so each file gets its own self-consistent copy.
+  if (getTypeProperties(T, TypeExpansionContext::minimal())
+          .isTypeExpansionSensitive() ||
+      collector.signatureDependsOnFilePrivateType()) {
     linkage = &privateLinkage;
   }
 
-  auto ptrTy = ti.getStorageType()->getPointerTo();
   llvm::SmallVector<llvm::Type *, 4> paramTys;
-  paramTys.push_back(ptrTy);
+  paramTys.push_back(PtrTy);
   collector.addPolymorphicParameterTypes(paramTys);
 
-  return getOrCreateHelperFunction(funcName, ptrTy, paramTys,
+  return getOrCreateHelperFunction(
+      funcName, PtrTy, paramTys,
       [&](IRGenFunction &IGF) {
         Explosion params = IGF.collectParameters();
         Address addr = ti.getAddressForPointer(params.claimNext());

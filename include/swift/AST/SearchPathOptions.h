@@ -13,7 +13,6 @@
 #ifndef SWIFT_AST_SEARCHPATHOPTIONS_H
 #define SWIFT_AST_SEARCHPATHOPTIONS_H
 
-#include "swift/Basic/ArrayRefView.h"
 #include "swift/Basic/ExternalUnion.h"
 #include "swift/Basic/PathRemapper.h"
 #include "llvm/ADT/Hashing.h"
@@ -45,7 +44,7 @@ enum class ModuleLoadingMode {
   PreferInterface,
   PreferSerialized,
   OnlyInterface,
-  OnlySerialized
+  OnlySerialized,
 };
 
 /// A single module search path that can come from different sources, e.g.
@@ -245,6 +244,7 @@ private:
     case Kind::ResolvedPluginConfig:
       return Members::indexOf<ResolvedPluginConfig>();
     }
+    llvm_unreachable("covered switch");
   };
   using Storage = ExternalUnion<Kind, Members, getIndexForKind>;
 
@@ -492,6 +492,10 @@ public:
   /// Path to in-process plugin server shared library.
   std::string InProcessPluginServerPath;
 
+  /// Path to in-process plugin server shared library resolved by the
+  /// dependency scanner. Overrides 'InProcessPluginServerPath'.
+  std::string ResolvedInProcessPluginServerPath;
+
   /// Don't automatically add any import paths.
   bool SkipAllImplicitImportPaths = false;
 
@@ -518,18 +522,11 @@ public:
   std::string ExplicitSwiftModuleMapPath;
 
   /// Module inputs specified with -swift-module-input,
-  /// <ModuleName, Path to .swiftmodule file>
-  std::vector<std::pair<std::string, std::string>> ExplicitSwiftModuleInputs;
-
-  /// A map of placeholder Swift module dependency information.
-  std::string PlaceholderDependencyModuleMap;
+  /// ModuleName: Path to .swiftmodule file
+  llvm::StringMap<std::string> ExplicitSwiftModuleInputs;
 
   /// A file containing a list of protocols whose conformances require const value extraction.
   std::string ConstGatherProtocolListFilePath;
-
-  /// Path to the file that defines platform mapping for availability
-  /// version inheritance.
-  std::optional<std::string> PlatformAvailabilityInheritanceMapPath;
 
   /// Cross import module information. Map from module name to the list of cross
   /// import overlay files that associate with that module.
@@ -574,6 +571,9 @@ public:
   /// Enable auto bridging header chaining.
   bool BridgingHeaderChaining = false;
 
+  /// The module names for dependecy only imports.
+  std::vector<std::string> DependencyOnlyModuleImports;
+
   /// Return all module search paths that (non-recursively) contain a file whose
   /// name is in \p Filenames.
   SmallVector<const ModuleSearchPath *, 4>
@@ -585,10 +585,13 @@ public:
   /// Creates a filesystem taking into account any overlays specified in
   /// \c VFSOverlayFiles. Returns \p BaseFS if there were no overlays and
   /// \c FileError(s) if any error occurred while attempting to parse the
-  /// overlay files.
+  /// overlay files. The overlay files are read from \p BaseFS, and the files
+  /// they redirect to are read from \p ExternalFS, or from the real file
+  /// system if \p ExternalFS is null.
   llvm::Expected<llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem>>
-  makeOverlayFileSystem(
-      llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> BaseFS) const;
+  makeOverlayFileSystem(llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> BaseFS,
+                        llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem>
+                            ExternalFS = nullptr) const;
 
 public:
   /// Return a hash code of any components from these options that should
@@ -596,21 +599,23 @@ public:
   llvm::hash_code getPCHHashComponents() const {
     using llvm::hash_combine;
     using llvm::hash_combine_range;
-    return hash_combine(SDKPath,
-                        hash_combine_range(ImportSearchPaths.begin(), ImportSearchPaths.end()),
-                        hash_combine_range(VFSOverlayFiles.begin(), VFSOverlayFiles.end()),
-                        hash_combine_range(FrameworkSearchPaths.begin(),
-                                           FrameworkSearchPaths.end()),
-                        hash_combine_range(LibrarySearchPaths.begin(),
-                                           LibrarySearchPaths.end()),
-                        RuntimeResourcePath,
-                        hash_combine_range(RuntimeLibraryImportPaths.begin(),
-                                           RuntimeLibraryImportPaths.end()),
-                        hash_combine_range(ImplicitFrameworkSearchPaths.begin(),
-                                           ImplicitFrameworkSearchPaths.end()),
-                        DisableModulesValidateSystemDependencies,
-                        ScannerModuleValidation,
-                        ModuleLoadMode);
+    return hash_combine(
+        SDKPath,
+        hash_combine_range(ImportSearchPaths.begin(), ImportSearchPaths.end()),
+        hash_combine_range(VFSOverlayFiles.begin(), VFSOverlayFiles.end()),
+        hash_combine_range(FrameworkSearchPaths.begin(),
+                           FrameworkSearchPaths.end()),
+        hash_combine_range(LibrarySearchPaths.begin(),
+                           LibrarySearchPaths.end()),
+        RuntimeResourcePath,
+        hash_combine_range(RuntimeLibraryImportPaths.begin(),
+                           RuntimeLibraryImportPaths.end()),
+        hash_combine_range(ImplicitFrameworkSearchPaths.begin(),
+                           ImplicitFrameworkSearchPaths.end()),
+        hash_combine_range(DependencyOnlyModuleImports.begin(),
+                           DependencyOnlyModuleImports.end()),
+        DisableModulesValidateSystemDependencies, ScannerModuleValidation,
+        ModuleLoadMode);
   }
 
   /// Return a hash code of any components from these options that should

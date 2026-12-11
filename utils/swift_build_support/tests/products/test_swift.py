@@ -41,6 +41,7 @@ class SwiftTestCase(unittest.TestCase):
 
         # Setup args
         self.args = argparse.Namespace(
+            swift_pedantic_diagnostics=True,
             enable_tsan_runtime=False,
             compiler_vendor='none',
             swift_compiler_version=None,
@@ -57,11 +58,11 @@ class SwiftTestCase(unittest.TestCase):
             enable_experimental_differentiable_programming=False,
             enable_experimental_concurrency=False,
             enable_experimental_cxx_interop=False,
-            enable_cxx_interop_swift_bridging_header=False,
             enable_experimental_distributed=False,
             enable_experimental_observation=False,
             enable_experimental_parser_validation=False,
             swift_enable_backtracing=False,
+            swift_enable_wasm_plugins=False,
             enable_synchronization=False,
             enable_volatile=False,
             enable_runtime_module=False,
@@ -74,7 +75,13 @@ class SwiftTestCase(unittest.TestCase):
             build_swift_private_stdlib=True,
             swift_tools_ld64_lto_codegen_only_for_supporting_targets=False,
             build_stdlib_docs=False,
-            enable_new_runtime_build=False)
+            enable_caching=False,
+            enable_new_runtime_build=False,
+            darwin_test_deployment_version_osx="10.9",
+            darwin_test_deployment_version_ios="15.0",
+            darwin_test_deployment_version_tvos="14.0",
+            darwin_test_deployment_version_watchos="6.0",
+            darwin_test_deployment_version_xros="1.0")
 
         # Setup shell
         shell.dry_run = True
@@ -108,7 +115,6 @@ class SwiftTestCase(unittest.TestCase):
             '-DSWIFT_ENABLE_EXPERIMENTAL_DIFFERENTIABLE_PROGRAMMING:BOOL=FALSE',
             '-DSWIFT_ENABLE_EXPERIMENTAL_CONCURRENCY:BOOL=FALSE',
             '-DSWIFT_ENABLE_EXPERIMENTAL_CXX_INTEROP:BOOL=FALSE',
-            '-DSWIFT_ENABLE_CXX_INTEROP_SWIFT_BRIDGING_HEADER:BOOL=FALSE',
             '-DSWIFT_ENABLE_EXPERIMENTAL_DISTRIBUTED:BOOL=FALSE',
             '-DSWIFT_ENABLE_EXPERIMENTAL_OBSERVATION:BOOL=FALSE',
             '-DSWIFT_ENABLE_EXPERIMENTAL_PARSER_VALIDATION:BOOL=FALSE',
@@ -124,9 +130,16 @@ class SwiftTestCase(unittest.TestCase):
             '-DSWIFT_SHOULD_BUILD_EMBEDDED_STDLIB_CROSS_COMPILING=FALSE',
             '-DSWIFT_TOOLS_LD64_LTO_CODEGEN_ONLY_FOR_SUPPORTING_TARGETS:BOOL=FALSE',
             '-USWIFT_DEBUGINFO_NON_LTO_ARGS',
+            '-DSWIFT_ENABLE_WASM_PLUGINS:BOOL=FALSE',
             '-DSWIFT_STDLIB_BUILD_SYMBOL_GRAPHS:BOOL=FALSE',
             '-DSWIFT_ENABLE_NEW_RUNTIME_BUILD:BOOL=FALSE',
+            '-DSWIFT_DARWIN_TEST_DEPLOYMENT_VERSION_OSX:STRING=10.9',
+            '-DSWIFT_DARWIN_TEST_DEPLOYMENT_VERSION_IOS:STRING=15.0',
+            '-DSWIFT_DARWIN_TEST_DEPLOYMENT_VERSION_TVOS:STRING=14.0',
+            '-DSWIFT_DARWIN_TEST_DEPLOYMENT_VERSION_WATCHOS:STRING=6.0',
+            '-DSWIFT_DARWIN_TEST_DEPLOYMENT_VERSION_XROS:STRING=1.0',
             '-DHELLO=YES',
+            '-DSWIFT_PEDANTIC_DIAGNOSTICS:BOOL=TRUE',
         ]
         self.assertEqual(set(swift.cmake_options), set(expected))
 
@@ -145,7 +158,6 @@ class SwiftTestCase(unittest.TestCase):
             '-DSWIFT_ENABLE_EXPERIMENTAL_DIFFERENTIABLE_PROGRAMMING:BOOL=FALSE',
             '-DSWIFT_ENABLE_EXPERIMENTAL_CONCURRENCY:BOOL=FALSE',
             '-DSWIFT_ENABLE_EXPERIMENTAL_CXX_INTEROP:BOOL=FALSE',
-            '-DSWIFT_ENABLE_CXX_INTEROP_SWIFT_BRIDGING_HEADER:BOOL=FALSE',
             '-DSWIFT_ENABLE_EXPERIMENTAL_DISTRIBUTED:BOOL=FALSE',
             '-DSWIFT_ENABLE_EXPERIMENTAL_OBSERVATION:BOOL=FALSE',
             '-DSWIFT_ENABLE_EXPERIMENTAL_PARSER_VALIDATION:BOOL=FALSE',
@@ -161,9 +173,16 @@ class SwiftTestCase(unittest.TestCase):
             '-DSWIFT_SHOULD_BUILD_EMBEDDED_STDLIB_CROSS_COMPILING=FALSE',
             '-DSWIFT_TOOLS_LD64_LTO_CODEGEN_ONLY_FOR_SUPPORTING_TARGETS:BOOL=FALSE',
             '-USWIFT_DEBUGINFO_NON_LTO_ARGS',
+            '-DSWIFT_ENABLE_WASM_PLUGINS:BOOL=FALSE',
             '-DSWIFT_STDLIB_BUILD_SYMBOL_GRAPHS:BOOL=FALSE',
             '-DSWIFT_ENABLE_NEW_RUNTIME_BUILD:BOOL=FALSE',
+            '-DSWIFT_DARWIN_TEST_DEPLOYMENT_VERSION_OSX:STRING=10.9',
+            '-DSWIFT_DARWIN_TEST_DEPLOYMENT_VERSION_IOS:STRING=15.0',
+            '-DSWIFT_DARWIN_TEST_DEPLOYMENT_VERSION_TVOS:STRING=14.0',
+            '-DSWIFT_DARWIN_TEST_DEPLOYMENT_VERSION_WATCHOS:STRING=6.0',
+            '-DSWIFT_DARWIN_TEST_DEPLOYMENT_VERSION_XROS:STRING=1.0',
             '-DHELLO=YES',
+            '-DSWIFT_PEDANTIC_DIAGNOSTICS:BOOL=TRUE',
         ]
         self.assertEqual(set(swift.cmake_options), set(flags_set))
 
@@ -402,18 +421,6 @@ class SwiftTestCase(unittest.TestCase):
             [option for option in swift.cmake_options
              if 'DSWIFT_ENABLE_EXPERIMENTAL_CXX_INTEROP' in option])
 
-    def test_experimental_cxx_interop_bridging_header_flags(self):
-        self.args.enable_cxx_interop_swift_bridging_header = True
-        swift = Swift(
-            args=self.args,
-            toolchain=self.toolchain,
-            source_dir='/path/to/src',
-            build_dir='/path/to/build')
-        self.assertEqual(
-            ['-DSWIFT_ENABLE_CXX_INTEROP_SWIFT_BRIDGING_HEADER:BOOL=TRUE'],
-            [option for option in swift.cmake_options
-             if 'DSWIFT_ENABLE_CXX_INTEROP_SWIFT_BRIDGING_HEADER' in option])
-
     def test_experimental_distributed_flags(self):
         self.args.enable_experimental_distributed = True
         swift = Swift(
@@ -577,6 +584,29 @@ class SwiftTestCase(unittest.TestCase):
             [x for x in swift.cmake_options
                 if 'SWIFT_DEBUGINFO_NON_LTO_ARGS' in x])
 
+    def test_wasm_plugins_flags(self):
+        self.args.swift_enable_wasm_plugins = True
+        swift = Swift(
+            args=self.args,
+            toolchain=self.toolchain,
+            source_dir='/path/to/src',
+            build_dir='/path/to/build')
+        self.assertEqual(
+            ['-DSWIFT_ENABLE_WASM_PLUGINS:BOOL=TRUE'],
+            [x for x in swift.cmake_options
+                if 'SWIFT_ENABLE_WASM_PLUGINS' in x])
+
+        self.args.swift_enable_wasm_plugins = False
+        swift = Swift(
+            args=self.args,
+            toolchain=self.toolchain,
+            source_dir='/path/to/src',
+            build_dir='/path/to/build')
+        self.assertEqual(
+            ['-DSWIFT_ENABLE_WASM_PLUGINS:BOOL=FALSE'],
+            [x for x in swift.cmake_options
+                if 'SWIFT_ENABLE_WASM_PLUGINS' in x])
+
     def test_stdlib_docs_flags(self):
         self.args.build_stdlib_docs = True
         swift = Swift(
@@ -589,3 +619,73 @@ class SwiftTestCase(unittest.TestCase):
              'TRUE'],
             [x for x in swift.cmake_options
              if 'DSWIFT_STDLIB_BUILD_SYMBOL_GRAPHS' in x])
+
+    def test_swift_pedantic_diagnostics(self):
+        self.args.swift_pedantic_diagnostics = True
+        swift = Swift(
+            args=self.args,
+            toolchain=self.toolchain,
+            source_dir='/path/to/src',
+            build_dir='/path/to/build')
+        self.assertIn(
+            '-DSWIFT_PEDANTIC_DIAGNOSTICS:BOOL=TRUE',
+            swift.cmake_options)
+
+        self.args.swift_pedantic_diagnostics = False
+        swift = Swift(
+            args=self.args,
+            toolchain=self.toolchain,
+            source_dir='/path/to/src',
+            build_dir='/path/to/build')
+        self.assertIn(
+            '-DSWIFT_PEDANTIC_DIAGNOSTICS:BOOL=FALSE',
+            swift.cmake_options)
+
+    def test_caching_flags(self):
+        self.args.enable_caching = True
+        self.args.caching_cas_path = '/path/to/cas'
+        self.args.caching_plugin_path = None
+        self.args.caching_plugin_option = None
+        self.args.caching_prefix_map = False
+        # The default bootstrapping mode (None) as well as explicit modes
+        # should enable caching; CMake decides which targets use it.
+        for mode in [None, 'hosttools', 'bootstrapping']:
+            self.args.bootstrapping_mode = mode
+            swift = Swift(
+                args=self.args,
+                toolchain=self.toolchain,
+                source_dir='/path/to/src',
+                build_dir='/path/to/build')
+            self.assertIn('-DSWIFT_CACHING_BUILD:BOOL=TRUE',
+                          swift.cmake_options)
+            self.assertIn('-DSWIFT_CACHING_BUILD_CAS_PATH:PATH=/path/to/cas',
+                          swift.cmake_options)
+
+    def test_caching_prefix_map_developer_dir(self):
+        self.args.enable_caching = True
+        self.args.caching_cas_path = '/path/to/cas'
+        self.args.caching_plugin_path = None
+        self.args.caching_plugin_option = None
+        self.args.caching_prefix_map = True
+
+        # No developer dir (e.g. non-Darwin hosts): nothing to map.
+        swift = Swift(
+            args=self.args,
+            toolchain=self.toolchain,
+            source_dir='/path/to/src',
+            build_dir='/path/to/build')
+        self.assertIn('-DSWIFT_CACHING_BUILD_PREFIX_MAP:BOOL=TRUE',
+                      swift.cmake_options)
+        self.assertEqual(
+            [], [x for x in swift.cmake_options
+                 if 'SWIFT_CACHING_BUILD_DEVELOPER_DIR' in x])
+
+        self.args.caching_developer_dir = '/path/to/developer'
+        swift = Swift(
+            args=self.args,
+            toolchain=self.toolchain,
+            source_dir='/path/to/src',
+            build_dir='/path/to/build')
+        self.assertIn(
+            '-DSWIFT_CACHING_BUILD_DEVELOPER_DIR:PATH=/path/to/developer',
+            swift.cmake_options)

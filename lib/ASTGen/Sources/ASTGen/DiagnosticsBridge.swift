@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2022-2023 Apple Inc. and the Swift project authors
+// Copyright (c) 2022-2025 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -33,15 +33,15 @@ fileprivate func emitDiagnosticParts(
   // Map severity
   let bridgedSeverity = severity.bridged
 
-  func bridgedSourceLoc(at position: AbsolutePosition) -> BridgedSourceLoc {
-    return BridgedSourceLoc(at: position.advanced(by: offset), in: sourceFileBuffer)
+  func sourceLoc(at position: AbsolutePosition) -> SourceLoc {
+    return SourceLoc(at: position.advanced(by: offset), in: sourceFileBuffer)
   }
 
   // Emit the diagnostic
   var mutableMessage = message
   let diag = mutableMessage.withBridgedString { bridgedMessage in
     BridgedDiagnostic(
-      at: bridgedSourceLoc(at: position),
+      at: sourceLoc(at: position),
       message: bridgedMessage,
       severity: bridgedSeverity,
       engine: diagnosticEngine
@@ -51,8 +51,8 @@ fileprivate func emitDiagnosticParts(
   // Emit highlights
   for highlight in highlights {
     diag.highlight(
-      start: bridgedSourceLoc(at: highlight.positionAfterSkippingLeadingTrivia),
-      end: bridgedSourceLoc(at: highlight.endPositionBeforeTrailingTrivia)
+      start: sourceLoc(at: highlight.positionAfterSkippingLeadingTrivia),
+      end: sourceLoc(at: highlight.endPositionBeforeTrailingTrivia)
     )
   }
 
@@ -61,8 +61,8 @@ fileprivate func emitDiagnosticParts(
     var newText: String = edit.replacement
     newText.withBridgedString { bridgedMessage in
       diag.fixItReplace(
-        start: bridgedSourceLoc(at: edit.range.lowerBound),
-        end: bridgedSourceLoc(at: edit.range.upperBound),
+        start: sourceLoc(at: edit.range.lowerBound),
+        end: sourceLoc(at: edit.range.upperBound),
         replacement: bridgedMessage
       )
     }
@@ -139,6 +139,11 @@ struct QueuedDiagnostics {
 
   /// The known source files
   var sourceFiles: [ExportedSourceFile] = []
+
+  /// Diagnostics raised without a source location.
+  ///
+  /// 'grouped' does not hold them since they have no matching source.
+  var unlocated: [SimpleDiagnostic] = []
 }
 
 /// Create a grouped diagnostics structure in which we can add osou
@@ -165,15 +170,30 @@ public func destroyQueuedDiagnostics(
 }
 
 /// Diagnostic message used for thrown errors.
-fileprivate struct SimpleDiagnostic: DiagnosticMessage {
+struct SimpleDiagnostic: DiagnosticMessage {
+  let diagnosticID: MessageID
+
   let message: String
 
   let severity: DiagnosticSeverity
 
   let category: DiagnosticCategory?
 
-  var diagnosticID: MessageID {
-    .init(domain: "SwiftCompiler", id: "SimpleDiagnostic")
+  /// Full category chain (leaf-first).
+  let categoryChain: [DiagnosticCategory]
+
+  init(
+    id: String,
+    message: String,
+    severity: DiagnosticSeverity,
+    category: DiagnosticCategory?,
+    categoryChain: [DiagnosticCategory]
+  ) {
+    self.diagnosticID = MessageID(domain: "SwiftCompiler", id: id)
+    self.message = message
+    self.severity = severity
+    self.category = category
+    self.categoryChain = categoryChain
   }
 }
 
@@ -194,7 +214,7 @@ extension swift.DiagnosticKind {
 public func addQueuedSourceFile(
   queuedDiagnosticsPtr: UnsafeMutableRawPointer,
   bufferID: Int,
-  sourceFilePtr: UnsafeRawPointer,
+  sourceFilePtr: UnsafeMutableRawPointer,
   displayNamePtr: UnsafePointer<UInt8>,
   displayNameLength: Int,
   parentID: Int,
@@ -243,6 +263,25 @@ private struct BridgedFixItMessage: FixItMessage {
   }
 }
 
+/// Convert a bridged category chain array to [DiagnosticCategory].
+private func convertCategoryChain(
+  _ ptr: UnsafePointer<BridgedDiagnosticCategoryEntry>?,
+  count: Int
+) -> [DiagnosticCategory] {
+  guard count > 0, let ptr = ptr else { return [] }
+  return (0..<count).map { i in
+    let entry = ptr[i]
+    let name = String(bridged: entry.name)
+    let docPath = String(bridged: entry.documentationPath)
+    let url: String? = if !docPath.isEmpty {
+        docPath.looksLikeURL ? docPath : "file://\(docPath)"
+      } else {
+        nil
+      }
+    return DiagnosticCategory(name: name, documentationURL: url)
+  }
+}
+
 /// Add a new diagnostic to the queue.
 @_cdecl("swift_ASTGen_addQueuedDiagnostic")
 public func addQueuedDiagnostic(
@@ -250,10 +289,11 @@ public func addQueuedDiagnostic(
   perFrontendDiagnosticStatePtr: UnsafeMutableRawPointer,
   text: BridgedStringRef,
   severity: swift.DiagnosticKind,
-  cLoc: BridgedSourceLoc,
-  categoryName: BridgedStringRef,
-  documentationPath: BridgedStringRef,
-  highlightRangesPtr: UnsafePointer<BridgedCharSourceRange>?,
+  loc: SourceLoc,
+  diagnosticID: BridgedStringRef,
+  categoryChainPtr: UnsafePointer<BridgedDiagnosticCategoryEntry>?,
+  numCategoryChainEntries: Int,
+  highlightRangesPtr: UnsafePointer<CharSourceRange>?,
   numHighlightRanges: Int,
   fixItsUntyped: BridgedArrayRef
 ) {
@@ -265,22 +305,42 @@ public func addQueuedDiagnostic(
     to: PerFrontendDiagnosticState.self
   )
 
-  guard let rawPosition = cLoc.getOpaquePointerValue() else {
+  let categoryChain = convertCategoryChain(categoryChainPtr, count: numCategoryChainEntries)
+  let category: DiagnosticCategory? = categoryChain.first
+
+  // Register all groups for footnote generation.
+  for category in categoryChain {
+    diagnosticState.pointee.referencedCategories.insert(category)
+  }
+
+  guard let rawPosition = loc.raw else {
+    // A diagnostic raised without a source location has nothing to render it
+    // against, so it is added to `unlocated`.
+    queuedDiagnostics.pointee.unlocated.append(
+      SimpleDiagnostic(
+        id: String(bridged: diagnosticID),
+        message: String(bridged: text),
+        severity: severity.asSeverity,
+        category: category,
+        categoryChain: categoryChain
+      )
+    )
     return
   }
 
   // Find the source file that contains this location.
-  let sourceFile = queuedDiagnostics.pointee.sourceFiles.first { sf in
+  let sourceFileIndex = queuedDiagnostics.pointee.sourceFiles.firstIndex { sf in
     guard let baseAddress = sf.buffer.baseAddress else {
       return false
     }
 
     return rawPosition >= baseAddress && rawPosition <= baseAddress + sf.buffer.count
   }
-  guard let sourceFile = sourceFile else {
+  guard let sourceFileIndex = sourceFileIndex else {
     // FIXME: Hard to report an error here...
     return
   }
+  let sourceFile = queuedDiagnostics.pointee.sourceFiles[sourceFileIndex]
 
   let sourceFileBaseAddress = UnsafeRawPointer(sourceFile.buffer.baseAddress!)
   let sourceFileEndAddress = sourceFileBaseAddress + sourceFile.buffer.count
@@ -307,7 +367,7 @@ public func addQueuedDiagnostic(
 
   // Map the highlights.
   var highlights: [Syntax] = []
-  let highlightRanges = UnsafeBufferPointer<BridgedCharSourceRange>(
+  let highlightRanges = UnsafeBufferPointer<CharSourceRange>(
     start: highlightRangesPtr,
     count: numHighlightRanges
   )
@@ -315,9 +375,7 @@ public func addQueuedDiagnostic(
     let range = highlightRanges[index]
 
     // Make sure both the start and the end land within this source file.
-    guard let start = range.start.getOpaquePointerValue(),
-      let end = range.start.advanced(by: range.byteLength).getOpaquePointerValue()
-    else {
+    guard let start = range.start.raw, let end = range.end.raw else {
       continue
     }
 
@@ -356,39 +414,11 @@ public func addQueuedDiagnostic(
     }
   }
 
-  let documentationPath = String(bridged: documentationPath)
-  let documentationURL: String? = if !documentationPath.isEmpty {
-      // If this looks doesn't look like a URL, prepend file://.
-      documentationPath.looksLikeURL ? documentationPath : "file://\(documentationPath)"
-    } else {
-      nil
-    }
-
-  let categoryName = String(bridged: categoryName)
-  // If the data comes from serialized diagnostics, it's possible that
-  // the category name is empty because StringRef() is serialized into
-  // an empty string.
-  let category: DiagnosticCategory? = if !categoryName.isEmpty {
-      DiagnosticCategory(
-        name: categoryName,
-        documentationURL: documentationURL
-      )
-    } else {
-      nil
-    }
-
-  // Note that we referenced this category.
-  if let category {
-    diagnosticState.pointee.referencedCategories.insert(category)
-  }
-
   // Map the Fix-Its
   let fixItChanges: [FixIt.Change] = fixItsUntyped.withElements(ofType: BridgedFixIt.self) { fixIts in
     fixIts.compactMap { fixIt in
       guard let startPos = sourceFile.position(of: fixIt.replacementRange.start),
-            let endPos = sourceFile.position(
-              of: fixIt.replacementRange.start.advanced(
-                by: fixIt.replacementRange.byteLength)) else {
+            let endPos = sourceFile.position(of: fixIt.replacementRange.end) else {
         return nil
       }
 
@@ -413,9 +443,11 @@ public func addQueuedDiagnostic(
     node: node,
     position: position,
     message: SimpleDiagnostic(
+      id: String(bridged: diagnosticID),
       message: String(bridged: text),
       severity: severity.asSeverity,
-      category: category
+      category: category,
+      categoryChain: categoryChain
     ),
     highlights: highlights,
     fixIts: fixIts
@@ -430,8 +462,8 @@ public func renderSingleDiagnostic(
   perFrontendDiagnosticStatePtr: UnsafeMutableRawPointer,
   text: BridgedStringRef,
   severity: swift.DiagnosticKind,
-  categoryName: BridgedStringRef,
-  documentationPath: BridgedStringRef,
+  categoryChainPtr: UnsafePointer<BridgedDiagnosticCategoryEntry>?,
+  numCategoryChainEntries: Int,
   colorize: Int,
   renderedStringOutPtr: UnsafeMutablePointer<BridgedStringRef>
 ) {
@@ -439,29 +471,12 @@ public func renderSingleDiagnostic(
     to: PerFrontendDiagnosticState.self
   )
 
-  let documentationPath = String(bridged: documentationPath)
-  let documentationURL: String? = if !documentationPath.isEmpty {
-      // If this looks doesn't look like a URL, prepend file://.
-      documentationPath.looksLikeURL ? documentationPath : "file://\(documentationPath)"
-    } else {
-      nil
-    }
+  // Convert the category chain from bridged data.
+  let categoryChain = convertCategoryChain(categoryChainPtr, count: numCategoryChainEntries)
+  let category: DiagnosticCategory? = categoryChain.first
 
-  let categoryName = String(bridged: categoryName)
-  // If the data comes from serialized diagnostics, it's possible that
-  // the category name is empty because StringRef() is serialized into
-  // an empty string.
-  let category: DiagnosticCategory? = if !categoryName.isEmpty {
-      DiagnosticCategory(
-        name: categoryName,
-        documentationURL: documentationURL
-      )
-    } else {
-      nil
-    }
-
-  // Note that we referenced this category.
-  if let category {
+  // Register all groups for footnote generation.
+  for category in categoryChain {
     diagnosticState.pointee.referencedCategories.insert(category)
   }
 
@@ -469,9 +484,12 @@ public func renderSingleDiagnostic(
 
   let renderedStr = formatter.formattedMessage(
     SimpleDiagnostic(
+      // This path only renders; nothing reads the identifier.
+      id: "SimpleDiagnostic",
       message: String(bridged: text),
       severity: severity.asSeverity,
-      category: category
+      category: category,
+      categoryChain: categoryChain
     )
   )
 

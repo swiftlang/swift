@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2014 - 2018 Apple Inc. and the Swift project authors
+// Copyright (c) 2014 - 2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -1043,7 +1043,7 @@ extension Collection {
   // runtime the generic implementation would call itself
   // in an infinite recursion because of the absence of a better option.
   @available(*, unavailable)
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public subscript(bounds: Range<Index>) -> SubSequence { fatalError() }
 }
 
@@ -1188,8 +1188,7 @@ extension Collection {
   ///   value of the same or of a different type.
   /// - Returns: An array containing the transformed elements of this
   ///   sequence.
-  @inlinable
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func map<T, E>(
     _ transform: (Element) throws(E) -> T
   ) throws(E) -> [T] {
@@ -1201,18 +1200,28 @@ extension Collection {
 
     var result = ContiguousArray<T>()
     result.reserveCapacity(n)
-
+    result._makeMutableAndUnique()
+    let base = unsafe result._buffer.firstElementAddress
+    var written = 0
     var i = self.startIndex
-
-    for _ in 0..<n {
-      result.append(try transform(self[i]))
-      formIndex(after: &i)
+    do throws(E) {
+      for _ in 0..<n {
+        unsafe (base + written).initialize(to: try transform(self[i]))
+        written &+= 1
+        formIndex(after: &i)
+      }
+    } catch {
+      result._buffer.mutableCount = written
+      result._endMutation()
+      throw error
     }
-
     _expectEnd(of: self, is: i)
+    result._buffer.mutableCount = n
+    result._endMutation()
     return Array(result)
   }
 
+#if !$Embedded
   // ABI-only entrypoint for the rethrows version of map, which has been
   // superseded by the typed-throws version. Expressed as "throws", which is
   // ABI-compatible with "rethrows".
@@ -1224,6 +1233,7 @@ extension Collection {
   ) throws -> [T] {
     try map(transform)
   }
+#endif
 
   /// Returns a subsequence containing all but the given number of initial
   /// elements.

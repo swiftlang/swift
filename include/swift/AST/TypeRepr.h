@@ -19,7 +19,6 @@
 
 #include "swift/AST/Attr.h"
 #include "swift/AST/DeclContext.h"
-#include "swift/AST/DiagnosticEngine.h"
 #include "swift/AST/GenericSignature.h"
 #include "swift/AST/Identifier.h"
 #include "swift/AST/LifetimeDependence.h"
@@ -27,7 +26,6 @@
 #include "swift/AST/TypeAlignments.h"
 #include "swift/Basic/Debug.h"
 #include "swift/Basic/InlineBitfield.h"
-#include "swift/Basic/Located.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/PointerUnion.h"
 #include "llvm/ADT/STLExtras.h"
@@ -41,6 +39,7 @@ namespace swift {
   class DeclRefTypeRepr;
   class TupleTypeRepr;
   class TypeDecl;
+  class IntegerLiteralExpr;
 
 enum class ParamSpecifier : uint8_t;
 
@@ -87,23 +86,21 @@ protected:
   SWIFT_INLINE_BITFIELD_FULL(DeclRefTypeRepr, TypeRepr, 1+32,
     /// Whether this instance has a valid angle bracket source range.
     HasAngleBrackets: 1,
-    : NumPadBits,
 
     NumGenericArgs : 32
   );
 
   SWIFT_INLINE_BITFIELD_FULL(CompositionTypeRepr, TypeRepr, 32,
-    : NumPadBits,
     NumTypes : 32
   );
 
-  SWIFT_INLINE_BITFIELD_FULL(SILBoxTypeRepr, TypeRepr, 32,
-    NumGenericArgs : NumPadBits,
+  SWIFT_INLINE_BITFIELD_FULL(SILBoxTypeRepr, TypeRepr,
+                             32 + (32 - NumberOfTypeReprBits),
+    NumGenericArgs : 32 - NumberOfTypeReprBits,
     NumFields : 32
   );
 
   SWIFT_INLINE_BITFIELD_FULL(AttributedTypeRepr, TypeRepr, 32,
-    : NumPadBits,
     NumAttributes : 32
   );
 
@@ -177,7 +174,8 @@ public:
   ///
   /// \returns true if the predicate returns true for the given type or any of
   /// its children.
-  bool findIf(llvm::function_ref<bool(TypeRepr *)> pred);
+  bool findIf(llvm::function_ref<bool(TypeRepr *)> pred,
+              bool walkIntoGenericArgumentExprs = false);
 
   /// Check recursively whether this type repr or any of its descendants are
   /// opaque return type reprs.
@@ -216,35 +214,29 @@ public:
 /// A TypeRepr for a type with a syntax error.  Can be used both as a
 /// top-level TypeRepr and as a part of other TypeRepr.
 ///
-/// The client can either emit a detailed diagnostic at the construction time
-/// (in the parser) or store a zero-arg diagnostic in this TypeRepr to be
-/// emitted after parsing, during type resolution.
-///
 /// All uses of this type should be ignored and not re-diagnosed.
 class ErrorTypeRepr : public TypeRepr {
   SourceRange Range;
-  std::optional<ZeroArgDiagnostic> DelayedDiag;
 
-  ErrorTypeRepr(SourceRange Range, std::optional<ZeroArgDiagnostic> Diag)
-      : TypeRepr(TypeReprKind::Error), Range(Range), DelayedDiag(Diag) {}
+  /// The original expression that failed to be resolved as a TypeRepr. Like
+  /// ErrorExpr's original expr, this exists to ensure that semantic
+  /// functionality can still work correctly, and is used to ensure we don't
+  /// drop nodes from the AST.
+  Expr *OriginalExpr;
+
+  ErrorTypeRepr(SourceRange Range, Expr *OriginalExpr)
+      : TypeRepr(TypeReprKind::Error), Range(Range),
+        OriginalExpr(OriginalExpr) {}
 
 public:
-  static ErrorTypeRepr *
-  create(ASTContext &Context, SourceRange Range,
-         std::optional<ZeroArgDiagnostic> DelayedDiag = std::nullopt) {
-    assert((!DelayedDiag || Range) && "diagnostic needs a location");
-    return new (Context) ErrorTypeRepr(Range, DelayedDiag);
+  static ErrorTypeRepr *create(ASTContext &Context, SourceRange Range,
+                               Expr *OriginalExpr = nullptr) {
+    return new (Context) ErrorTypeRepr(Range, OriginalExpr);
   }
 
-  static ErrorTypeRepr *
-  create(ASTContext &Context, SourceLoc Loc = SourceLoc(),
-         std::optional<ZeroArgDiagnostic> DelayedDiag = std::nullopt) {
-    return create(Context, SourceRange(Loc), DelayedDiag);
-  }
-
-  /// If there is a delayed diagnostic stored in this TypeRepr, consumes and
-  /// emits that diagnostic.
-  void dischargeDiagnostic(ASTContext &Context);
+  /// Retrieve the original expression that failed to be resolved as a TypeRepr.
+  Expr *getOriginalExpr() const { return OriginalExpr; }
+  void setOriginalExpr(Expr *newExpr) { OriginalExpr = newExpr; }
 
   static bool classof(const TypeRepr *T) {
     return T->getKind() == TypeReprKind::Error;
@@ -272,9 +264,7 @@ class AttributedTypeRepr final
       : TypeRepr(TypeReprKind::Attributed), Ty(Ty) {
     assert(!attrs.empty());
     Bits.AttributedTypeRepr.NumAttributes = attrs.size();
-    std::uninitialized_copy(attrs.begin(), attrs.end(),
-                            getTrailingObjects<TypeOrCustomAttr>());
-
+    std::uninitialized_copy(attrs.begin(), attrs.end(), getTrailingObjects());
   }
 
   friend TrailingObjects;
@@ -285,8 +275,7 @@ public:
                                     TypeRepr *ty);
 
   ArrayRef<TypeOrCustomAttr> getAttrs() const {
-    return llvm::ArrayRef(getTrailingObjects<TypeOrCustomAttr>(),
-                          Bits.AttributedTypeRepr.NumAttributes);
+    return getTrailingObjects(Bits.AttributedTypeRepr.NumAttributes);
   }
 
   TypeAttribute *get(TypeAttrKind kind) const;
@@ -316,10 +305,10 @@ public:
 private:
   SourceLoc getStartLocImpl() const {
     auto attr = getAttrs().front();
-    if (auto customAttr = attr.dyn_cast<CustomAttr*>()) {
+    if (auto customAttr = dyn_cast<CustomAttr *>(attr)) {
       return customAttr->getStartLoc();
     } else {
-      return attr.get<TypeAttribute*>()->getStartLoc();
+      return cast<TypeAttribute *>(attr)->getStartLoc();
     }
   }
   SourceLoc getEndLocImpl() const { return Ty->getEndLoc(); }
@@ -546,6 +535,7 @@ class FunctionTypeRepr : public TypeRepr {
   ArrayRef<TypeRepr *> PatternSubs;
 
   TupleTypeRepr *ArgsTy;
+  TupleTypeRepr *YieldsTy;
   TypeRepr *RetTy;
   TypeRepr *ThrownTy;
   SourceLoc AsyncLoc;
@@ -554,21 +544,16 @@ class FunctionTypeRepr : public TypeRepr {
 
 public:
   FunctionTypeRepr(GenericParamList *genericParams, TupleTypeRepr *argsTy,
-                   SourceLoc asyncLoc, SourceLoc throwsLoc, 
-                   TypeRepr *thrownTy,
-                   SourceLoc arrowLoc,
-                   TypeRepr *retTy,
+                   SourceLoc asyncLoc, SourceLoc throwsLoc, TypeRepr *thrownTy,
+                   TupleTypeRepr *yieldsTy, SourceLoc arrowLoc, TypeRepr *retTy,
                    GenericParamList *patternGenericParams = nullptr,
                    ArrayRef<TypeRepr *> patternSubs = {},
                    ArrayRef<TypeRepr *> invocationSubs = {})
-    : TypeRepr(TypeReprKind::Function),
-      GenericParams(genericParams),
-      InvocationSubs(invocationSubs),
-      PatternGenericParams(patternGenericParams),
-      PatternSubs(patternSubs),
-      ArgsTy(argsTy), RetTy(retTy), ThrownTy(thrownTy),
-      AsyncLoc(asyncLoc), ThrowsLoc(throwsLoc), ArrowLoc(arrowLoc) {
-  }
+      : TypeRepr(TypeReprKind::Function), GenericParams(genericParams),
+        InvocationSubs(invocationSubs),
+        PatternGenericParams(patternGenericParams), PatternSubs(patternSubs),
+        ArgsTy(argsTy), YieldsTy(yieldsTy), RetTy(retTy), ThrownTy(thrownTy),
+        AsyncLoc(asyncLoc), ThrowsLoc(throwsLoc), ArrowLoc(arrowLoc) {}
 
   GenericParamList *getGenericParams() const { return GenericParams; }
   GenericSignature getGenericSignature() const { return GenericSig; }
@@ -597,9 +582,11 @@ public:
 
   TupleTypeRepr *getArgsTypeRepr() const { return ArgsTy; }
   TypeRepr *getThrownTypeRepr() const { return ThrownTy; }
+  TupleTypeRepr *getYieldsTypeRepr() const { return YieldsTy; }
   TypeRepr *getResultTypeRepr() const { return RetTy; }
   bool isAsync() const { return AsyncLoc.isValid(); }
   bool isThrowing() const { return ThrowsLoc.isValid(); }
+  bool isCoroutine() const;
 
   SourceLoc getAsyncLoc() const { return AsyncLoc; }
   SourceLoc getThrowsLoc() const { return ThrowsLoc; }
@@ -809,7 +796,7 @@ public:
   static bool classof(const VarargTypeRepr *T) { return true; }
 
 private:
-  SourceLoc getStartLocImpl() const { return Element->getEndLoc(); }
+  SourceLoc getStartLocImpl() const { return Element->getStartLoc(); }
   SourceLoc getEndLocImpl() const { return EllipsisLoc; }
   SourceLoc getLocImpl() const { return EllipsisLoc; }
   void printImpl(ASTPrinter &Printer, const PrintOptions &opts,
@@ -876,12 +863,10 @@ public:
   SourceRange getBracesRange() const { return BraceLocs; }
 
   MutableArrayRef<TypeRepr*> getMutableElements() {
-    return llvm::MutableArrayRef(getTrailingObjects<TypeRepr *>(),
-                                 Bits.PackTypeRepr.NumElements);
+    return getTrailingObjects(Bits.PackTypeRepr.NumElements);
   }
   ArrayRef<TypeRepr*> getElements() const {
-    return llvm::ArrayRef(getTrailingObjects<TypeRepr *>(),
-                          Bits.PackTypeRepr.NumElements);
+    return getTrailingObjects(Bits.PackTypeRepr.NumElements);
   }
 
   static bool classof(const TypeRepr *T) {
@@ -964,8 +949,8 @@ public:
   }
 
   ArrayRef<TupleTypeReprElement> getElements() const {
-    return { getTrailingObjects<TupleTypeReprElement>(),
-             static_cast<size_t>(Bits.TupleTypeRepr.NumElements) };
+    return getTrailingObjects(
+        static_cast<size_t>(Bits.TupleTypeRepr.NumElements));
   }
 
   void getElementTypes(SmallVectorImpl<TypeRepr *> &Types) const {
@@ -1046,13 +1031,13 @@ class CompositionTypeRepr final : public TypeRepr,
       : TypeRepr(TypeReprKind::Composition), FirstTypeLoc(FirstTypeLoc),
         CompositionRange(CompositionRange) {
     Bits.CompositionTypeRepr.NumTypes = Types.size();
-    std::uninitialized_copy(Types.begin(), Types.end(),
-                            getTrailingObjects<TypeRepr*>());
+    std::uninitialized_copy(Types.begin(), Types.end(), getTrailingObjects());
   }
 
 public:
   ArrayRef<TypeRepr *> getTypes() const {
-    return {getTrailingObjects<TypeRepr*>(), static_cast<size_t>(Bits.CompositionTypeRepr.NumTypes)};
+    return getTrailingObjects(
+        static_cast<size_t>(Bits.CompositionTypeRepr.NumTypes));
   }
   SourceLoc getSourceLoc() const { return FirstTypeLoc; }
   SourceRange getCompositionRange() const { return CompositionRange; }
@@ -1167,7 +1152,8 @@ public:
            T->getKind() == TypeReprKind::CompileTimeLiteral ||
            T->getKind() == TypeReprKind::ConstValue ||
            T->getKind() == TypeReprKind::LifetimeDependent ||
-           T->getKind() == TypeReprKind::Sending;
+           T->getKind() == TypeReprKind::Sending ||
+           T->getKind() == TypeReprKind::Yield;
   }
   static bool classof(const SpecifierTypeRepr *T) { return true; }
   
@@ -1273,22 +1259,22 @@ public:
 /// \code
 ///   x : nonisolated(nonsending) () async -> Int
 /// \endcode
-class CallerIsolatedTypeRepr : public TypeRepr {
+class NonisolatedNonsendingTypeRepr : public TypeRepr {
   TypeRepr *Base;
   SourceLoc Loc;
 
 public:
-  CallerIsolatedTypeRepr(TypeRepr *Base, SourceLoc Loc)
-      : TypeRepr(TypeReprKind::CallerIsolated), Base(Base), Loc(Loc) {
+  NonisolatedNonsendingTypeRepr(TypeRepr *Base, SourceLoc Loc)
+      : TypeRepr(TypeReprKind::NonisolatedNonsending), Base(Base), Loc(Loc) {
     assert(Base);
   }
 
   TypeRepr *getBase() const { return Base; }
 
   static bool classof(const TypeRepr *T) {
-    return T->getKind() == TypeReprKind::CallerIsolated;
+    return T->getKind() == TypeReprKind::NonisolatedNonsending;
   }
-  static bool classof(const CallerIsolatedTypeRepr *T) { return true; }
+  static bool classof(const NonisolatedNonsendingTypeRepr *T) { return true; }
 
 private:
   SourceLoc getStartLocImpl() const { return Loc; }
@@ -1414,42 +1400,6 @@ private:
   SourceLoc getStartLocImpl() const { return OpaqueLoc; }
   SourceLoc getEndLocImpl() const { return Constraint->getEndLoc(); }
   SourceLoc getLocImpl() const { return OpaqueLoc; }
-  void printImpl(ASTPrinter &Printer, const PrintOptions &opts,
-                 NonRecursivePrintOptions nrOpts) const;
-  friend class TypeRepr;
-};
-
-/// A TypeRepr for a type with a generic parameter list of named opaque return
-/// types.
-///
-/// This can occur only as the return type of a function declaration, or the
-/// type of a property, to specify types which should be abstracted from
-/// callers, given a set of generic constraints that the concrete types satisfy:
-///
-/// func foo() -> <T: Collection> T { return [1] }
-class NamedOpaqueReturnTypeRepr : public TypeRepr {
-  TypeRepr *Base;
-  GenericParamList *GenericParams;
-
-public:
-  NamedOpaqueReturnTypeRepr(TypeRepr *Base, GenericParamList *GenericParams)
-      : TypeRepr(TypeReprKind::NamedOpaqueReturn), Base(Base),
-        GenericParams(GenericParams) {
-    assert(Base && GenericParams);
-  }
-
-  TypeRepr *getBase() const { return Base; }
-  GenericParamList *getGenericParams() const { return GenericParams; }
-
-  static bool classof(const TypeRepr *T) {
-    return T->getKind() == TypeReprKind::NamedOpaqueReturn;
-  }
-  static bool classof(const NamedOpaqueReturnTypeRepr *T) { return true; }
-
-private:
-  SourceLoc getStartLocImpl() const;
-  SourceLoc getEndLocImpl() const;
-  SourceLoc getLocImpl() const;
   void printImpl(ASTPrinter &Printer, const PrintOptions &opts,
                  NonRecursivePrintOptions nrOpts) const;
   friend class TypeRepr;
@@ -1661,43 +1611,75 @@ private:
   friend class TypeRepr;
 };
 
-/// A TypeRepr for an integer appearing in a type position.
-class IntegerTypeRepr final : public TypeRepr {
-  StringRef Value;
-  SourceLoc Loc;
-  SourceLoc MinusLoc;
+/// The yielded type of a single-yield function, written in the result
+/// position.
+/// \code
+///   func f() -> yield T
+///   func f() -> yield borrow T
+///   func f() -> yield inout T
+/// \endcode
+class YieldTypeRepr final : public SpecifierTypeRepr {
+  ParamSpecifier Specifier;
 
 public:
-  IntegerTypeRepr(StringRef value, SourceLoc loc, SourceLoc minusLoc)
-    : TypeRepr(TypeReprKind::Integer), Value(value), Loc(loc),
-      MinusLoc(minusLoc) {}
+  YieldTypeRepr(TypeRepr *base, SourceLoc yieldLoc, ParamSpecifier specifier)
+      : SpecifierTypeRepr(TypeReprKind::Yield, base, yieldLoc),
+        Specifier(specifier) {}
 
-  StringRef getValue() const {
-    return Value;
-  }
+  SourceLoc getYieldLoc() const { return getSpecifierLoc(); }
 
-  SourceLoc getLoc() const {
-    return Loc;
-  }
-
-  SourceLoc getMinusLoc() const {
-    return MinusLoc;
-  }
+  /// `Consuming` for `yield T`, `Borrowing` for `yield borrow T` and `InOut`
+  /// for `yield inout T`.
+  ParamSpecifier getSpecifier() const { return Specifier; }
 
   static bool classof(const TypeRepr *T) {
-    return T->getKind() == TypeReprKind::Integer;
+    return T->getKind() == TypeReprKind::Yield;
+  }
+  static bool classof(const YieldTypeRepr *T) { return true; }
+
+private:
+  void printImpl(ASTPrinter &Printer, const PrintOptions &opts,
+                 NonRecursivePrintOptions nrOpts) const;
+  friend class TypeRepr;
+};
+
+class GenericArgumentExprTypeRepr final : public TypeRepr {
+  /// Exactly the expr the programmer wrote
+  Expr *originalArgExpr;
+
+  /// Generic argument resolved to either a `TypeExpr`, `IntegerLiteralExpr`,
+  /// or `ErrorExpr`
+  Expr *resolvedExpr;
+
+  /// Required for being able to render the extracted text
+  /// of the original expression
+  ASTContext *Ctx;
+
+public:
+  GenericArgumentExprTypeRepr(Expr *E, ASTContext *Ctx)
+      : TypeRepr(TypeReprKind::GenericArgumentExpr), originalArgExpr(E),
+        resolvedExpr(nullptr), Ctx(Ctx) {}
+
+  // TODO: Use in indexing
+  Expr *getOriginalArgExpr() const { return originalArgExpr; }
+  Expr *getArgExpr() const { return resolvedExpr; }
+  void setArgExpr(Expr *E);
+
+  TypeExpr *getAsResolvedTypeExpr() const;
+  IntegerLiteralExpr *getAsResolvedIntegerLiteralExpr() const;
+  bool failedToResolve() const;
+
+  SourceLoc getLoc() const;
+
+  static bool classof(const TypeRepr *T) {
+    return T->getKind() == TypeReprKind::GenericArgumentExpr;
   }
 
 private:
-  SourceLoc getStartLocImpl() const {
-    if (MinusLoc)
-      return MinusLoc;
-
-    return Loc;
-  }
-
-  SourceLoc getEndLocImpl() const { return Loc; }
-  SourceLoc getLocImpl() const { return Loc; }
+  SourceLoc getStartLocImpl() const;
+  SourceLoc getEndLocImpl() const;
+  SourceLoc getLocImpl() const { return getLoc(); }
+  StringRef getExprText(SmallVectorImpl<char> &scratch) const;
   void printImpl(ASTPrinter &Printer, const PrintOptions &opts,
                  NonRecursivePrintOptions nrOpts) const;
   friend class TypeRepr;
@@ -1712,7 +1694,6 @@ inline bool TypeRepr::isSimple() const {
   case TypeReprKind::Ownership:
   case TypeReprKind::Composition:
   case TypeReprKind::OpaqueReturn:
-  case TypeReprKind::NamedOpaqueReturn:
   case TypeReprKind::Existential:
   case TypeReprKind::PackElement:
     return false;
@@ -1739,8 +1720,9 @@ inline bool TypeRepr::isSimple() const {
   case TypeReprKind::CompileTimeLiteral:
   case TypeReprKind::ConstValue:
   case TypeReprKind::LifetimeDependent:
-  case TypeReprKind::Integer:
-  case TypeReprKind::CallerIsolated:
+  case TypeReprKind::Yield:
+  case TypeReprKind::GenericArgumentExpr:
+  case TypeReprKind::NonisolatedNonsending:
     return true;
   }
   llvm_unreachable("bad TypeRepr kind");

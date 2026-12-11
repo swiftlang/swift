@@ -13,6 +13,7 @@
 import ASTBridging
 import BasicBridging
 import SwiftDiagnostics
+@_spi(Diagnostics) import SwiftParser
 @_spi(ExperimentalLanguageFeatures) @_spi(RawSyntax) import SwiftSyntax
 
 extension ASTGenVisitor {
@@ -57,12 +58,14 @@ extension ASTGenVisitor {
         .Async,
         .Sendable,
         .Retroactive,
+        .Reparented,
         .Unchecked,
         .Unsafe,
         .Preconcurrency,
         .Local,
         .NoMetadata,
         .Nonisolated,
+        .Once,
         .PackGuaranteed,
         .PackInout,
         .PackOut,
@@ -84,11 +87,27 @@ extension ASTGenVisitor {
       case .Differentiable:
         return (self.generateDifferentiableTypeAttr(attribute: node)?.asTypeAttribute)
           .map(BridgedTypeOrCustomAttr.typeAttr(_:))
+      case .Lifetime:
+        return (self.generateLifetimeTypeAttr(attribute: node)?.asTypeAttribute)
+          .map(BridgedTypeOrCustomAttr.typeAttr(_:))
       case .OpaqueReturnTypeOf:
         return (self.generateOpaqueReturnTypeOfTypeAttr(attribute: node)?.asTypeAttribute)
           .map(BridgedTypeOrCustomAttr.typeAttr(_:))
       case .Isolated:
         return (self.generateIsolatedTypeAttr(attribute: node)?.asTypeAttribute)
+          .map(BridgedTypeOrCustomAttr.typeAttr(_:))
+      case .Callable:
+        return (self.generateCallableTypeAttr(attribute: node)?.asTypeAttribute)
+          .map(BridgedTypeOrCustomAttr.typeAttr(_:))
+
+      case .Scoped:
+        return (self.generateScopedTypeAttr(attribute: node)?.asTypeAttribute)
+          .map(BridgedTypeOrCustomAttr.typeAttr(_:))
+      case .ScopeParams:
+        return (self.generateScopeParamsTypeAttr(attribute: node)?.asTypeAttribute)
+          .map(BridgedTypeOrCustomAttr.typeAttr(_:))
+      case .AccessScope:
+        return (self.generateAccessScopeTypeAttr(attribute: node)?.asTypeAttribute)
           .map(BridgedTypeOrCustomAttr.typeAttr(_:))
 
       // SIL type attributes are not supported.
@@ -104,6 +123,7 @@ extension ASTGenVisitor {
         .ErrorIndirect,
         .ErrorUnowned,
         .Guaranteed,
+        .GuaranteedAddress,
         .In,
         .InConstant,
         .InGuaranteed,
@@ -122,6 +142,7 @@ extension ASTGenVisitor {
         .SILWeak,
         .SILSending,
         .SILImplicitLeadingParam,
+        .CallerIsolated,
         .UnownedInnerPointer:
         // TODO: Diagnose or fallback to CustomAttr?
         fatalError("SIL type attributes are not supported")
@@ -163,16 +184,16 @@ extension ASTGenVisitor {
         return nil
       }
 
-      let cTypeNameLoc: BridgedSourceLoc?
+      let typeNameLoc: SourceLoc
       let cTypeName: BridgedStringRef?
       if !args.isEmpty {
-        cTypeNameLoc = self.generateSourceLoc(args.first?.expression)
+        typeNameLoc = self.generateSourceLoc(args.first?.expression)
         cTypeName = self.generateConsumingSimpleStringLiteralAttrOption(args: &args, label: "cType")
         guard cTypeName != nil else {
           return nil
         }
       } else {
-        cTypeNameLoc = nil
+        typeNameLoc = nil
         cTypeName = nil
       }
 
@@ -188,14 +209,14 @@ extension ASTGenVisitor {
         nameLoc: nameAndLoc.loc,
         witnessMethodProtocol: witnessMethodProtocol,
         clangType: cTypeName ?? BridgedStringRef(),
-        clangTypeLoc: cTypeNameLoc ?? BridgedSourceLoc()
+        clangTypeLoc: typeNameLoc
       )
     }
   }
 
   func generateDifferentiableTypeAttr(attribute node: AttributeSyntax) -> BridgedDifferentiableTypeAttr? {
     let differentiability: BridgedDifferentiabilityKind
-    let differentiabilityLoc: BridgedSourceLoc
+    let differentiabilityLoc: SourceLoc
     if let args = node.arguments {
       guard let args = args.as(DifferentiableAttributeArgumentsSyntax.self) else {
         fatalError("(compiler bug) invalid arguments for @differentiable attribute")
@@ -245,6 +266,20 @@ extension ASTGenVisitor {
       kindLoc: differentiabilityLoc
     )
   }
+
+  func generateLifetimeTypeAttr(attribute node: AttributeSyntax) -> BridgedLifetimeTypeAttr? {
+    guard let entry = self.generateLifetimeEntry(attribute: node) else {
+      return nil
+    }
+
+    return .createParsed(
+      self.ctx,
+      atLoc: self.generateSourceLoc(node.atSign),
+      nameLoc: self.generateSourceLoc(node.attributeName),
+      parensRange: self.generateAttrParensRange(attribute: node),
+      entry: entry
+    )
+  }
   
   func generateIsolatedTypeAttr(attribute node: AttributeSyntax) -> BridgedIsolatedTypeAttr? {
     let isolationKindLoc = self.generateSourceLoc(node.arguments)
@@ -271,6 +306,222 @@ extension ASTGenVisitor {
       isolationKind: isolationKind,
       isolationKindLoc: isolationKindLoc
     )
+  }
+
+  func generateCallableTypeAttr(attribute node: AttributeSyntax) -> BridgedCallableTypeAttr? {
+    guard self.generateCallableAttrArgument(attribute: node) else {
+      return nil
+    }
+
+    return .createParsed(
+      self.ctx,
+      atLoc: self.generateSourceLoc(node.atSign),
+      nameLoc: self.generateSourceLoc(node.attributeName),
+      parensRange: self.generateAttrParensRange(attribute: node)
+    )
+  }
+
+
+
+  /// E.g.
+  ///   ```
+  ///   @_scoped(a)
+  ///   @_scoped(left: &a, right: self)
+  ///   @_scoped(immortal)
+  ///   ```
+  // TODO: If this feature will be available in production compilers with this
+  // syntax, give '@_scoped' dedicated syntax in SwiftParser. This is icky.
+  func generateScopedTypeAttr(attribute node: AttributeSyntax) -> BridgedScopedTypeAttr? {
+    // SwiftParser has already diagnosed it.
+    if node.hasError {
+      return nil
+    }
+    guard let args = self.generateScopeAttrArguments(node, ifEmpty: .expectedScope("_scoped")) else {
+      return nil
+    }
+    if let trailingComma = args.last?.trailingComma {
+      self.diagnose(.invalidArgumentInAttribute(node, trailingComma))
+      return nil
+    }
+
+    var restrictions: [BridgedScopeRestrictionRepr] = []
+    for arg in args {
+      guard let restriction = self.generateScopeRestriction(arg) else {
+        self.diagnose(.invalidArgumentInAttribute(node, arg))
+        return nil
+      }
+      restrictions.append(restriction)
+    }
+
+    return .createParsed(
+      self.ctx,
+      atLoc: self.generateSourceLoc(node.atSign),
+      nameLoc: self.generateSourceLoc(node.attributeName),
+      parensRange: self.generateAttrParensRange(attribute: node),
+      restrictions: restrictions.lazy.bridgedArray(in: self)
+    )
+  }
+
+  func generateScopeRestriction(_ arg: LabeledExprSyntax) -> BridgedScopeRestrictionRepr? {
+    var label: Identifier = nil
+    var labelLoc = SourceLoc()
+    if let labelToken = arg.label {
+      // SwiftParser remaps keyword labels to identifiers, but here they must be
+      // escaped.
+      let isKeyword = Keyword(labelToken.rawText).map { TokenKind.keyword($0).isLexerClassifiedKeyword } ?? false
+      guard labelToken.rawTokenKind == .identifier, !isKeyword else {
+        return nil
+      }
+      label = self.generateIdentifier(labelToken)
+      labelLoc = self.generateSourceLoc(labelToken)
+    }
+
+    guard let scope = self.generateScope(arg.expression) else {
+      return nil
+    }
+    return .create(label: label, labelLoc: labelLoc, scope: scope)
+  }
+
+  func generateScope(_ expr: ExprSyntax) -> BridgedScopeRepr? {
+    var expr = expr
+    var isAccess = false
+    if let inOutExpr = expr.as(InOutExprSyntax.self) {
+      isAccess = true
+      expr = inOutExpr.expression
+    }
+
+    guard
+      let declRefExpr = expr.as(DeclReferenceExprSyntax.self),
+      declRefExpr.argumentNames == nil,
+      declRefExpr.moduleSelector == nil
+    else {
+      return nil
+    }
+
+    let loc = self.generateSourceLoc(declRefExpr)
+    let scope: BridgedScopeRepr
+    switch declRefExpr.baseName.tokenKind {
+    case .keyword(.`self`):
+      scope = .forSelf(loc: loc, isAccess: isAccess)
+    case .identifier("immortal"):
+      guard !isAccess else {
+        return nil
+      }
+      scope = .forImmortal(loc: loc)
+    case .identifier:
+      let name = self.generateIdentifier(declRefExpr.baseName)
+      scope = isAccess ? .forAccessedValue(name, loc: loc) : .forScopeName(name, loc: loc)
+    default:
+      return nil
+    }
+    return scope
+  }
+
+  /// E.g.
+  ///   ```
+  ///   @_accessScope(s)
+  ///   @_accessScope(&self)
+  ///   ```
+  func generateAccessScopeTypeAttr(attribute node: AttributeSyntax) -> BridgedAccessScopeTypeAttr? {
+    // SwiftParser has already diagnosed it.
+    if node.hasError {
+      return nil
+    }
+    guard let args = self.generateScopeAttrArguments(node, ifEmpty: .expectedScope("_accessScope")),
+      let arg = args.first
+    else {
+      return nil
+    }
+    guard args.count == 1, arg.label == nil, arg.trailingComma == nil,
+      let scope = self.generateScope(arg.expression)
+    else {
+      self.diagnose(.invalidArgumentInAttribute(node, arg))
+      return nil
+    }
+    return .createParsed(
+      self.ctx,
+      atLoc: self.generateSourceLoc(node.atSign),
+      nameLoc: self.generateSourceLoc(node.attributeName),
+      parensRange: self.generateAttrParensRange(attribute: node),
+      scope: scope
+    )
+  }
+
+  /// E.g.
+  ///   ```
+  ///   @_scopeParams(a, b) (@_scoped(a) Ref) -> @_scoped(a) Ref
+  ///   ```
+  func generateScopeParamsTypeAttr(attribute node: AttributeSyntax) -> BridgedScopeParamsTypeAttr? {
+    guard let params = self.generateScopeParams(attribute: node) else {
+      return nil
+    }
+    return .createParsed(
+      self.ctx,
+      atLoc: self.generateSourceLoc(node.atSign),
+      nameLoc: self.generateSourceLoc(node.attributeName),
+      parensRange: self.generateAttrParensRange(attribute: node),
+      params: params.lazy.bridgedArray(in: self)
+    )
+  }
+
+  /// The argument list of a `@_scoped`, `@_accessScope`, or `@_scopeParams`
+  /// attribute, or nil after diagnosing it as missing or empty.
+  ///
+  /// The diagnostics match the C++ parser, which points at the token where it
+  /// expected the '(' when the argument clause is missing, and reports
+  /// `emptyDiagnostic` at the ')' when it's empty.
+  func generateScopeAttrArguments(
+    _ node: AttributeSyntax,
+    ifEmpty emptyDiagnostic: CompilerDiagnostic
+  ) -> LabeledExprListSyntax? {
+    switch node.arguments {
+    case nil:
+      self.diagnoseExpectedAttributeLParen(
+        node,
+        at: self.generateSourceLoc(node.attributeName.nextToken(viewMode: .sourceAccurate))
+      )
+      return nil
+    case .argumentList(let args) where args.isEmpty:
+      self.diagnose(emptyDiagnostic, at: self.generateSourceLoc(node.rightParen))
+      return nil
+    case .argumentList(let args):
+      return args
+    default:
+      self.diagnose(.expectedArgumentsInAttribute(node))
+      return nil
+    }
+  }
+
+  /// The arguments of the `@_scopeParams` decl and type attributes.
+  func generateScopeParams(attribute node: AttributeSyntax) -> [BridgedLocatedIdentifier]? {
+    // SwiftParser has already diagnosed it.
+    if node.hasError {
+      return nil
+    }
+    guard let args = self.generateScopeAttrArguments(node, ifEmpty: .expectedScopeParam) else {
+      return nil
+    }
+    if let trailingComma = args.last?.trailingComma {
+      self.diagnose(.invalidArgumentInAttribute(node, trailingComma))
+      return nil
+    }
+
+    var params: [BridgedLocatedIdentifier] = []
+    for arg in args {
+      guard
+        arg.label == nil,
+        let declRefExpr = arg.expression.as(DeclReferenceExprSyntax.self),
+        declRefExpr.argumentNames == nil,
+        declRefExpr.moduleSelector == nil,
+        case .identifier(let text) = declRefExpr.baseName.tokenKind,
+        text != "immortal"
+      else {
+        self.diagnose(.invalidArgumentInAttribute(node, arg))
+        return nil
+      }
+      params.append(self.generateLocatedIdentifier(declRefExpr.baseName))
+    }
+    return params
   }
 
   /// E.g.
@@ -312,9 +563,9 @@ extension ASTGenVisitor {
 
   }
   
-  func generateAttrParensRange(attribute node: AttributeSyntax) -> BridgedSourceRange {
+  func generateAttrParensRange(attribute node: AttributeSyntax) -> SourceRange {
     guard let lParen = node.leftParen else {
-      return BridgedSourceRange()
+      return .init()
     }
     return self.generateSourceRange(start: lParen, end: node.lastToken(viewMode: .sourceAccurate)!)
   }

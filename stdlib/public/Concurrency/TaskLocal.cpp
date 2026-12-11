@@ -20,10 +20,10 @@
 #include "swift/Runtime/Casting.h"
 #include "swift/Runtime/Concurrency.h"
 #include "swift/Runtime/Heap.h"
+#include "swift/Runtime/SmallPtrSet.h"
 #include "swift/Threading/ThreadLocalStorage.h"
 #include "llvm/ADT/PointerIntPair.h"
 #include <new>
-#include <set>
 
 #if SWIFT_STDLIB_HAS_ASL
 #include <asl.h>
@@ -96,7 +96,7 @@ static void swift_task_localValuePushImpl(const HeapObject *key,
   if (auto storage = FallbackTaskLocalStorage::get()) {
     Local = storage;
   } else {
-    void *allocation = malloc(sizeof(TaskLocal::Storage));
+    void *allocation = swift_slowAlloc(sizeof(TaskLocal::Storage), alignof(TaskLocal::Storage) - 1);
     auto *freshStorage = new(allocation) TaskLocal::Storage();
 
     FallbackTaskLocalStorage::set(freshStorage);
@@ -140,7 +140,7 @@ static void swift_task_localValuePopImpl() {
       // We clean up eagerly, it may be that this non-swift-concurrency thread
       // never again will use task-locals, and as such we better remove the storage.
       FallbackTaskLocalStorage::set(nullptr);
-      free(Local);
+      swift_slowDealloc(Local, sizeof(TaskLocal::Storage), alignof(TaskLocal::Storage) - 1);
     }
     return;
   }
@@ -189,9 +189,7 @@ void TaskLocal::Storage::initializeLinkParent(AsyncTask* task,
   // because it is the most "specific"/"recent" binding and any other binding
   // of a key does not matter for the target task as it will never be able to
   // observe it.
-    std::set<const HeapObject *,
-               std::less<const HeapObject *>,
-               swift::cxx_allocator<const HeapObject *>> copied = {};
+  swift::runtime::SmallPtrSet<const HeapObject *, 8> copied;
 
   // If we are a child task in a task group, it may happen that we are calling
   // addTask specifically in such shape:
@@ -214,7 +212,8 @@ void TaskLocal::Storage::initializeLinkParent(AsyncTask* task,
     auto valueItem = cast<ValueItem>(item);
     // we only have to copy an item if it is the most recent binding of a key.
     // i.e. if we've already seen an item for this key, we can skip it.
-    if (copied.emplace(valueItem->key).second) {
+    bool alreadyCopied = !copied.insert(valueItem->key);
+    if (!alreadyCopied) {
       valueItem->copyTo(task);
     } else {
       SWIFT_TASK_LOCAL_DEBUG_LOG(
@@ -250,7 +249,12 @@ void TaskLocal::Storage::initializeLinkParent(AsyncTask* task,
 TaskLocal::MarkerItem *TaskLocal::MarkerItem::create(AsyncTask *task,
                                                      Item *next, Kind kind) {
   size_t amountToAllocate = sizeof(MarkerItem);
-  void *allocation = _swift_task_alloc_specific(task, amountToAllocate);
+  void *allocation;
+
+  // If we have a task, allocate from that task. If not, use malloc. This must
+  // mirror the corresponding dealloc/free call in Item::destroy.
+  if (task) allocation = _swift_task_alloc_specific(task, amountToAllocate);
+  else allocation = swift_slowAlloc(amountToAllocate, alignof(MarkerItem) - 1);
   return new (allocation) MarkerItem(next, kind);
 }
 
@@ -263,7 +267,7 @@ TaskLocal::ValueItem *TaskLocal::ValueItem::create(AsyncTask *task,
 
   size_t amountToAllocate = ValueItem::itemSize(valueType);
   void *allocation = task ? _swift_task_alloc_specific(task, amountToAllocate)
-                          : malloc(amountToAllocate);
+                          : swift_slowAlloc(amountToAllocate, alignof(ValueItem) - 1);
   return ::new (allocation) ValueItem(next, key, valueType, inTaskGroupBody);
 }
 
@@ -280,6 +284,7 @@ void TaskLocal::ValueItem::copyTo(AsyncTask *target) {
   target->_private().Local.head = item;
 }
 
+#if !SWIFT_CONCURRENCY_EMBEDDED
 // =============================================================================
 // ==== checks -----------------------------------------------------------------
 
@@ -332,6 +337,7 @@ static void swift_task_reportIllegalTaskLocalBindingWithinWithTaskGroupImpl(
       (int)fileLength, file,
       (int)line);
 
+#if !SWIFT_CONCURRENCY_EMBEDDED
   if (_swift_shouldReportFatalErrorsToDebugger()) {
     RuntimeErrorDetails details = {
         .version = RuntimeErrorDetails::currentVersion,
@@ -348,6 +354,7 @@ static void swift_task_reportIllegalTaskLocalBindingWithinWithTaskGroupImpl(
     };
     _swift_reportToDebugger(RuntimeErrorFlagFatal, message, &details);
   }
+#endif
 
 #if defined(_WIN32)
   #define STDERR_FILENO 2
@@ -368,6 +375,7 @@ static void swift_task_reportIllegalTaskLocalBindingWithinWithTaskGroupImpl(
   free(message);
   abort();
 }
+#endif
 
 // =============================================================================
 // ==== destroy ----------------------------------------------------------------
@@ -390,9 +398,9 @@ bool TaskLocal::Item::destroy(AsyncTask *task) {
   }
 
   // if task is available, we must have used the task allocator to allocate this item,
-  // so we must deallocate it using the same. Otherwise, we must have used malloc.
+  // so we must deallocate it using the same. Otherwise, we must have used swift_slowAlloc.
   if (task) _swift_task_dealloc_specific(task, this);
-  else free(this);
+  else swift_slowDealloc(this, 0, alignof(TaskLocal::Item) - 1);
 
   return stop;
 }
@@ -496,22 +504,36 @@ void TaskLocal::Storage::copyTo(AsyncTask *target) {
   assert(!(target->_private().Local.head) &&
       "Task must not have any task-local values bound before copying into it");
 
+  forEachValueItemToCopy(
+      [&](ValueItem *valueItem) { valueItem->copyTo(target); });
+}
+
+size_t TaskLocal::Storage::copyToSlabCapacity() const {
+  size_t capacity = 0;
+  forEachValueItemToCopy([&](ValueItem *valueItem) {
+    capacity += TaskAllocator::slabCapacityForAllocation(
+        ValueItem::itemSize(valueItem->valueType));
+  });
+  return capacity;
+}
+
+void TaskLocal::Storage::forEachValueItemToCopy(
+    llvm::function_ref<void(ValueItem *)> body) const {
   // Set of keys for which we already have copied to the new task.
   // We only ever need to copy the *first* encounter of any given key,
   // because it is the most "specific"/"recent" binding and any other binding
   // of a key does not matter for the target task as it will never be able to
   // observe it.
-  std::set<const HeapObject *,
-           std::less<const HeapObject *>,
-           swift::cxx_allocator<const HeapObject *>> copied = {};
+  swift::runtime::SmallPtrSet<const HeapObject *, 8> copied;
 
   auto item = head;
   while (item) {
     if (auto valueItem = dyn_cast<ValueItem>(item)) {
       // we only have to copy an item if it is the most recent binding of a key.
       // i.e. if we've already seen an item for this key, we can skip it.
-      if (copied.emplace(valueItem->key).second) {
-        valueItem->copyTo(target);
+      bool alreadyCopied = !copied.insert(valueItem->key);
+      if (!alreadyCopied) {
+        body(valueItem);
       } else {
         SWIFT_TASK_LOCAL_DEBUG_LOG(
             valueItem->key,

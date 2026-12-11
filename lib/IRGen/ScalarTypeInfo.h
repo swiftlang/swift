@@ -128,8 +128,7 @@ public:
       auto nextByteSizedIntTy =
           llvm::IntegerType::get(IGM.getLLVMContext(), nextByteSize);
       auto newAddr =
-          Address(Builder.CreatePointerCast(addr.getAddress(),
-                                            nextByteSizedIntTy->getPointerTo()),
+          Address(Builder.CreatePointerCast(addr.getAddress(), IGF.IGM.PtrTy),
                   nextByteSizedIntTy, addr.getAlignment());
       auto newValue = Builder.CreateZExt(src.claimNext(), nextByteSizedIntTy);
       Builder.CreateStore(newValue, newAddr);
@@ -272,6 +271,11 @@ private:
 template <class Derived, class Base>
 class PODSingleScalarTypeInfo : public SingleScalarTypeInfo<Derived, Base> {
 protected:
+  PODSingleScalarTypeInfo(
+      IRGenModule &IGM,
+      const SerializableLoadableTypeInfoRepresentation &representation)
+      : SingleScalarTypeInfo<Derived, Base>(IGM, representation) {}
+
   template <class StorageType, class... T> 
   PODSingleScalarTypeInfo(StorageType *storage, Size size,
                           SpareBitVector spareBits,

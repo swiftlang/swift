@@ -1,7 +1,5 @@
-// RUN: %target-typecheck-verify-swift -import-objc-header %S/Inputs/objc_implementation.h -enable-experimental-feature ObjCImplementation -enable-experimental-feature CImplementation -target %target-stable-abi-triple
+// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated -import-objc-header %S/Inputs/objc_implementation.h -target %target-stable-abi-triple
 // REQUIRES: objc_interop
-// REQUIRES: swift_feature_CImplementation
-// REQUIRES: swift_feature_ObjCImplementation
 
 protocol EmptySwiftProto {}
 
@@ -17,7 +15,8 @@ protocol EmptySwiftProto {}
   // FIXME: give better diagnostic expected-note@-8 {{missing instance method 'method(fromHeader3:)'}} {{none}}
   // expected-note@-9 {{missing instance method 'extensionMethod(fromHeader2:)'}} {{none}}
   // expected-note@-10 {{missing property 'readonlyPropertyFromHeader7'}}
-  // expected-note@-11 {{add stubs for missing '@implementation' requirements}} {{76-76=\n    @objc(methodFromHeader3:)\n    open func method(fromHeader3 param: Int32) {\n        <#code#>\n    \}\n\n    @objc(methodFromHeader4:)\n    open func method(fromHeader4 param: Int32) {\n        <#code#>\n    \}\n\n    @objc(propertyFromHeader7)\n    open var propertyFromHeader7: Int32\n\n    @objc(propertyFromHeader8)\n    open var propertyFromHeader8: Int32\n\n    @objc(propertyFromHeader9)\n    open var propertyFromHeader9: Int32\n\n    @objc(readonlyPropertyFromHeader7)\n    open let readonlyPropertyFromHeader7: Int32\n\n    @objc(extensionMethodFromHeader2:)\n    open func extensionMethod(fromHeader2 param: Int32) {\n        <#code#>\n    \}\n}}
+  // expected-note@-11 {{add stubs for missing '@implementation' requirements}} {{76-76=\n    @objc(methodFromHeader3:)\n    open func method(fromHeader3 param: CInt) {\n        <#code#>\n    \}\n\n    @objc(methodFromHeader4:)\n    open func method(fromHeader4 param: CInt) {\n        <#code#>\n    \}\n\n    @objc(propertyFromHeader7)\n    open var propertyFromHeader7: CInt\n\n    @objc(propertyFromHeader8)\n    open var propertyFromHeader8: CInt\n\n    @objc(propertyFromHeader9)\n    open var propertyFromHeader9: CInt\n\n    @objc(readonlyPropertyFromHeader7)\n    open let readonlyPropertyFromHeader7: CInt\n\n    @objc(extensionMethodFromHeader2:)\n    open func extensionMethod(fromHeader2 param: CInt) {\n        <#code#>\n    \}\n}}
+  // expected-warning@-12 {{'@objc @implementation' extension does not implement initializer 'init(fromSuperclass2:)' inherited from its superclass; invoking it from Objective-C will trap at runtime}}
 
   func method(fromHeader1: CInt) {
     // OK, provides an implementation for the header's method.
@@ -52,7 +51,7 @@ protocol EmptySwiftProto {}
   // expected-warning@-1 {{property 'methodFromHeader5' does not match the instance method declared by the header}}
 
   func method(fromHeader6: Double) {
-    // expected-warning@-1 {{instance method 'method(fromHeader6:)' of type '(Double) -> ()' does not match type '(Int32) -> Void' declared by the header}}
+    // expected-warning@-1 {{instance method 'method(fromHeader6:)' of type '(Double) -> ()' does not match type '(CInt) -> Void' (aka '(Int32) -> ()') declared by the header; this will become an error after adopting '@implementation'}}
   }
 
   var propertyFromHeader1: CInt
@@ -90,7 +89,7 @@ protocol EmptySwiftProto {}
   }
 
   var propertyFromHeader11: Float
-  // expected-warning@-1 {{property 'propertyFromHeader11' of type 'Float' does not match type 'Int32' declared by the header}}
+  // expected-warning@-1 {{property 'propertyFromHeader11' of type 'Float' does not match type 'CInt' (aka 'Int32') declared by the header; this will become an error after adopting '@implementation'}}
 
   var readonlyPropertyFromHeader1: CInt
   // OK, provides an implementation with a stored property that's nonpublicly settable
@@ -179,7 +178,7 @@ protocol EmptySwiftProto {}
   }
 
   class func classMethod3(_: Float) {
-    // expected-warning@-1 {{class method 'classMethod3' of type '(Float) -> ()' does not match type '(Int32) -> Void' declared by the header}}
+    // expected-warning@-1 {{class method 'classMethod3' of type '(Float) -> ()' does not match type '(CInt) -> Void' (aka '(Int32) -> ()') declared by the header; this will become an error after adopting '@implementation'}}
   }
 
   func instanceMethod1(_: CInt) {
@@ -243,7 +242,7 @@ protocol EmptySwiftProto {}
   // FIXME: give better diagnostic expected-note@-3 {{missing instance method 'categoryMethod(fromHeader3:)'}} {{none}}
   // expected-note@-4 {{missing property 'categoryPropertyFromHeader5'}} {{none}}
   // expected-note@-5 {{missing property 'categoryReadonlyPropertyFromHeader1'}} {{none}}
-  // expected-note@-6 {{add stubs for missing '@implementation' requirements}} {{61-61=\n    @objc(categoryMethodFromHeader3:)\n    open func categoryMethod(fromHeader3 param: Int32) {\n        <#code#>\n    \}\n\n    @objc(categoryMethodFromHeader4:)\n    open func categoryMethod(fromHeader4 param: Int32) {\n        <#code#>\n    \}\n\n    @objc(categoryPropertyFromHeader5)\n    open var categoryPropertyFromHeader5: Int32 {\n        get {\n            <#code#>\n        \}\n        set {\n            <#code#>\n        \}\n    \}\n\n    @objc(categoryReadonlyPropertyFromHeader1)\n    open var categoryReadonlyPropertyFromHeader1: Int32 {\n        <#code#>\n    \}\n}}
+  // expected-note@-6 {{add stubs for missing '@implementation' requirements}} {{61-61=\n    @objc(categoryMethodFromHeader3:)\n    open func categoryMethod(fromHeader3 param: CInt) {\n        <#code#>\n    \}\n\n    @objc(categoryMethodFromHeader4:)\n    open func categoryMethod(fromHeader4 param: CInt) {\n        <#code#>\n    \}\n\n    @objc(categoryPropertyFromHeader5)\n    open var categoryPropertyFromHeader5: CInt {\n        get {\n            <#code#>\n        \}\n        set {\n            <#code#>\n        \}\n    \}\n\n    @objc(categoryReadonlyPropertyFromHeader1)\n    open var categoryReadonlyPropertyFromHeader1: CInt {\n        <#code#>\n    \}\n}}
 
   func method(fromHeader3: CInt) {
     // FIXME: should emit expected-DISABLED-error@-1 {{instance method 'method(fromHeader3:)' should be implemented in extension for main class interface, not category 'PresentAdditions'}}
@@ -507,7 +506,7 @@ protocol EmptySwiftProto {}
 // expected-warning@-1 {{extension with Objective-C category name 'PresentAdditions' conflicts with previous extension with the same category name; this is an error in the Swift 6 language mode}}
 
 @_objcImplementation(MissingAdditions) extension ObjCClass {}
-// expected-error@-1 {{could not find category 'MissingAdditions' on Objective-C class 'ObjCClass'; make sure your umbrella or bridging header imports the header that declares it}}
+// expected-error@-1 {{could not find category 'MissingAdditions' on Objective-C class 'ObjCClass'; make sure you import the module or header that declares it}}
 // expected-note@-2 {{remove arguments to implement the main '@interface' for this class}} {{21-39=}}
 
 @_objcImplementation extension ObjCStruct {}
@@ -537,32 +536,32 @@ protocol EmptySwiftProto {}
 // @_cdecl for global functions
 //
 
-@_objcImplementation @_cdecl("CImplFunc1")
+@implementation @_cdecl("CImplFunc1")
 func CImplFunc1(_: Int32) {
   // OK
 }
 
-@_objcImplementation(BadCategory) @_cdecl("CImplFunc2")
+@implementation(BadCategory) @_cdecl("CImplFunc2")
 func CImplFunc2(_: Int32) {
-  // expected-error@-2 {{global function 'CImplFunc2' does not belong to an Objective-C category; remove the category name from this attribute}} {{21-34=}}
+  // expected-error@-2 {{global function 'CImplFunc2' does not belong to an Objective-C category; remove the category name from this attribute}} {{16-29=}}
 }
 
 @_objcImplementation @_cdecl("CImplFuncMissing")
 func CImplFuncMissing(_: Int32) {
-  // expected-error@-2 {{could not find imported function 'CImplFuncMissing' matching global function 'CImplFuncMissing'; make sure your umbrella or bridging header imports the header that declares it}}
+  // expected-error@-2 {{could not find imported function 'CImplFuncMissing' matching global function 'CImplFuncMissing'; make sure you import the module or header that declares it}}
 }
 
 @_objcImplementation @_cdecl("CImplFuncMismatch1")
 func CImplFuncMismatch1(_: Float) {
-  // expected-warning@-1 {{global function 'CImplFuncMismatch1' of type '(Float) -> ()' does not match type '(Int32) -> Void' declared by the header}}
+  // expected-warning@-1 {{global function 'CImplFuncMismatch1' of type '(Float) -> ()' does not match type '(CInt) -> Void' (aka '(Int32) -> ()') declared by the header; this will become an error after adopting '@implementation'}}
 }
 
-@_objcImplementation @_cdecl("CImplFuncMismatch2")
+@implementation @_cdecl("CImplFuncMismatch2")
 func CImplFuncMismatch2(_: Int32) -> Float {
-  // expected-warning@-1 {{global function 'CImplFuncMismatch2' of type '(Int32) -> Float' does not match type '(Int32) -> Void' declared by the header}}
+  // expected-error@-1 {{global function 'CImplFuncMismatch2' of type '(Int32) -> Float' does not match type '(CInt) -> Void' (aka '(Int32) -> ()') declared by the header}}
 }
 
-@_objcImplementation @_cdecl("CImplFuncMismatch3")
+@implementation @_cdecl("CImplFuncMismatch3")
 func CImplFuncMismatch3(_: Any?) {
   // OK
 }
@@ -572,46 +571,46 @@ func CImplFuncMismatch4(_: Any) {
   // expected-warning@-1 {{global function 'CImplFuncMismatch4' of type '(Any) -> ()' does not match type '(Any?) -> Void' declared by the header}}
 }
 
-@_objcImplementation @_cdecl("CImplFuncMismatch5")
+@implementation @_cdecl("CImplFuncMismatch5")
 func CImplFuncMismatch5(_: Any) {
   // OK
 }
 
-@_objcImplementation @_cdecl("CImplFuncMismatch6")
+@implementation @_cdecl("CImplFuncMismatch6")
 func CImplFuncMismatch6(_: Any!) {
   // OK, mismatch allowed
 }
 
 
-@_objcImplementation @_cdecl("CImplFuncMismatch3a")
+@implementation @_cdecl("CImplFuncMismatch3a")
 func CImplFuncMismatch3a(_: Int32) -> Any? {
   // OK
 }
 
 @_objcImplementation @_cdecl("CImplFuncMismatch4a")
 func CImplFuncMismatch4a(_: Int32) -> Any {
-  // expected-warning@-1 {{global function 'CImplFuncMismatch4a' of type '(Int32) -> Any' does not match type '(Int32) -> Any?' declared by the header}}
+  // expected-warning@-1 {{global function 'CImplFuncMismatch4a' of type '(Int32) -> Any' does not match type '(CInt) -> Any?' (aka '(Int32) -> Optional<Any>') declared by the header; this will become an error after adopting '@implementation'}}
 }
 
-@_objcImplementation @_cdecl("CImplFuncMismatch5a")
+@implementation @_cdecl("CImplFuncMismatch5a")
 func CImplFuncMismatch5a(_: Int32) -> Any {
   // OK
 }
 
-@_objcImplementation @_cdecl("CImplFuncMismatch6a")
+@implementation @_cdecl("CImplFuncMismatch6a")
 func CImplFuncMismatch6a(_: Int32) -> Any! {
   // OK, mismatch allowed
 }
 
-@_objcImplementation @_cdecl("CImplFuncNameMismatch1")
+@implementation @_cdecl("CImplFuncNameMismatch1")
 func mismatchedName1(_: Int32) {
-  // expected-error@-2 {{could not find imported function 'CImplFuncNameMismatch1' matching global function 'mismatchedName1'; make sure your umbrella or bridging header imports the header that declares it}}
+  // expected-error@-2 {{could not find imported function 'CImplFuncNameMismatch1' matching global function 'mismatchedName1'; make sure you import the module or header that declares it}}
   // FIXME: Improve diagnostic for a partial match.
 }
 
-@_objcImplementation @_cdecl("mismatchedName2")
+@implementation @_cdecl("mismatchedName2")
 func CImplFuncNameMismatch2(_: Int32) {
-  // expected-error@-2 {{could not find imported function 'mismatchedName2' matching global function 'CImplFuncNameMismatch2'; make sure your umbrella or bridging header imports the header that declares it}}
+  // expected-error@-2 {{could not find imported function 'mismatchedName2' matching global function 'CImplFuncNameMismatch2'; make sure you import the module or header that declares it}}
   // FIXME: Improve diagnostic for a partial match.
 }
 
@@ -619,17 +618,17 @@ func CImplFuncNameMismatch2(_: Int32) {
 // TODO: @_cdecl for global functions imported as computed vars
 //
 var cImplComputedGlobal1: Int32 {
-  @_objcImplementation @_cdecl("CImplGetComputedGlobal1")
+  @implementation @_cdecl("CImplGetComputedGlobal1")
   get {
     // FIXME: Lookup for vars isn't working yet
-    // expected-error@-3 {{could not find imported function 'CImplGetComputedGlobal1' matching getter for var 'cImplComputedGlobal1'; make sure your umbrella or bridging header imports the header that declares it}}
+    // expected-error@-3 {{could not find imported function 'CImplGetComputedGlobal1' matching getter for var 'cImplComputedGlobal1'; make sure you import the module or header that declares it}}
     return 0
   }
 
-  @_objcImplementation @_cdecl("CImplSetComputedGlobal1")
+  @implementation @_cdecl("CImplSetComputedGlobal1")
   set {
     // FIXME: Lookup for vars isn't working yet
-    // expected-error@-3 {{could not find imported function 'CImplSetComputedGlobal1' matching setter for var 'cImplComputedGlobal1'; make sure your umbrella or bridging header imports the header that declares it}}
+    // expected-error@-3 {{could not find imported function 'CImplSetComputedGlobal1' matching setter for var 'cImplComputedGlobal1'; make sure you import the module or header that declares it}}
     print(newValue)
   }
 }
@@ -638,12 +637,12 @@ var cImplComputedGlobal1: Int32 {
 // TODO: @_cdecl for import-as-member functions
 //
 extension CImplStruct {
-  @_objcImplementation @_cdecl("CImplStructStaticFunc1")
+  @implementation @_cdecl("CImplStructStaticFunc1")
   static func staticFunc1(_: Int32) {
     // FIXME: Add underlying support for this
-    // expected-error@-3 {{@_cdecl can only be applied to global functions}}
+    // expected-error@-3 {{'@_cdecl' can only be applied to global functions}}
     // FIXME: Lookup in an enclosing type is not working yet
-    // expected-error@-5 {{could not find imported function 'CImplStructStaticFunc1' matching static method 'staticFunc1'; make sure your umbrella or bridging header imports the header that declares it}}
+    // expected-error@-5 {{could not find imported function 'CImplStructStaticFunc1' matching static method 'staticFunc1'; make sure you import the module or header that declares it}}
   }
 }
 

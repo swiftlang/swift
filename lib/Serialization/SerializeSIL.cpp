@@ -15,12 +15,11 @@
 #include "SILFormat.h"
 #include "Serialization.h"
 #include "swift/AST/ASTMangler.h"
+#include "swift/AST/DistributedDecl.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/GenericSignature.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/ProtocolConformance.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/SIL/CFG.h"
 #include "swift/SIL/PrettyStackTrace.h"
 #include "swift/SIL/SILArgument.h"
 #include "swift/SIL/SILInstruction.h"
@@ -28,14 +27,12 @@
 #include "swift/SIL/SILUndef.h"
 #include "swift/SIL/TerminatorUtils.h"
 #include "swift/SILOptimizer/Utils/Generics.h"
-#include "swift/Strings.h"
 
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
-#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/DJB.h"
 #include "llvm/Support/EndianStream.h"
@@ -94,6 +91,8 @@ static unsigned toStableCastConsumptionKind(CastConsumptionKind kind) {
     return SIL_CAST_CONSUMPTION_COPY_ON_SUCCESS;
   case CastConsumptionKind::BorrowAlways:
     return SIL_CAST_CONSUMPTION_BORROW_ALWAYS;
+  case CastConsumptionKind::TestOnly:
+    return SIL_CAST_CONSUMPTION_TEST_ONLY;
   }
   llvm_unreachable("bad cast consumption kind");
 }
@@ -157,6 +156,42 @@ namespace {
     }
   };
 
+  class StringTableInfo {
+  public:
+    using key_type = StringRef;
+    using key_type_ref = key_type;
+    using data_type = StringRef;
+    using data_type_ref = const data_type &;
+    using hash_value_type = uint32_t;
+    using offset_type = uint32_t;
+
+    hash_value_type ComputeHash(key_type_ref key) {
+      assert(!key.empty());
+      return llvm::djbHash(key, SWIFTMODULE_HASH_SEED);
+    }
+
+    std::pair<unsigned, unsigned> EmitKeyDataLength(raw_ostream &out,
+                                                    key_type_ref key,
+                                                    data_type_ref data) {
+      offset_type keyLength = static_cast<offset_type>(key.size());
+      llvm::support::endian::write<offset_type>(out, keyLength,
+                                                llvm::endianness::little);
+      offset_type dataLength = static_cast<offset_type>(data.size());
+      llvm::support::endian::write<offset_type>(out, dataLength,
+                                                llvm::endianness::little);
+      return {keyLength, dataLength};
+    }
+
+    void EmitKey(raw_ostream &out, key_type_ref key, unsigned len) {
+      out << key;
+    }
+
+    void EmitData(raw_ostream &out, key_type_ref key, data_type_ref data,
+                  unsigned len) {
+      out << data;
+    }
+  };
+
   class SILSerializer {
     using TypeID = serialization::TypeID;
     using DebugScopeID = DeclID;
@@ -181,6 +216,7 @@ namespace {
   public:
     using TableData = FuncTableInfo::data_type;
     using Table = llvm::MapVector<FuncTableInfo::key_type, TableData>;
+    using StringMapTable = llvm::MapVector<StringRef, std::string>;
   private:
     /// FuncTable maps function name to an ID.
     Table FuncTable;
@@ -233,9 +269,13 @@ namespace {
     std::vector<BitOffset> DifferentiabilityWitnessOffset;
     uint32_t /*DeclID*/ NextDifferentiabilityWitnessID = 1;
 
+    /// Maps asmname of SIL functions and global variables to their SIL names,
+    /// which will generally be mangled names.
+    StringMapTable AsmNameTable;
+
     llvm::DenseMap<PointerUnion<const SILDebugScope *, SILFunction *>, DeclID>
         DebugScopeMap;
-    llvm::DenseMap<const void *, unsigned> SourceLocMap;  
+    llvm::DenseMap<const void *, unsigned> SourceLocMap;
 
     /// Give each SILBasicBlock a unique ID.
     llvm::DenseMap<const SILBasicBlock *, unsigned> BasicBlockMap;
@@ -259,6 +299,15 @@ namespace {
 
     llvm::SmallVector<const SILGlobalVariable *, 16> globalWorklist;
 
+    /// DebugValueInsts with reconstruction blocks found during serialization.
+    /// After all regular blocks are written, these are used to emit the
+    /// trailing SIL_DEBUG_RECONSTRUCTION_BLOCK records.
+    std::vector<DebugValueInst *> DebugBBWorklist;
+
+    /// Results of instructions in the current debug reconstruction block that
+    /// aren't serialized; references to them are serialized as undef.
+    llvm::SmallPtrSet<const ValueBase *, 2> DroppedDebugBlockValues;
+
     /// String storage for temporarily created strings which are referenced from
     /// the tables.
     llvm::BumpPtrAllocator StringTable;
@@ -274,8 +323,7 @@ namespace {
                               << " for layout " << Layout::Code << "\n");
     }
 
-    bool ShouldSerializeAll;
-    bool SerializeDebugInfoSIL;
+    const SerializationOptions &Options;
 
     void addMandatorySILFunction(const SILFunction *F,
                                  bool emitDeclarationsForOnoneSupport);
@@ -292,6 +340,9 @@ namespace {
 
     void writeSILFunction(const SILFunction &F, bool DeclOnly = false);
     void writeSILBasicBlock(const SILBasicBlock &BB);
+    void writeBlockArgs(const SILBasicBlock &BB, SmallVectorImpl<DeclID> &Args);
+    void writeDebugReconstructionBlock(const SILBasicBlock &DebugBB);
+    bool isDroppedDebugBlockReference(const SILInstruction &SI);
     void writeSILInstruction(const SILInstruction &SI);
     void writeSILVTable(const SILVTable &vt);
     void writeSILMoveOnlyDeinit(const SILMoveOnlyDeinit &deinit);
@@ -311,9 +362,25 @@ namespace {
     void writeSILBlock(const SILModule *SILMod);
     void writeIndexTables();
 
+    /// Write an extra-string record if the string itself is non-empty.
+    void writeExtraStringIfNonEmpty(ExtraStringFlavor flavor, StringRef string);
+
     /// Serialize and write SILDebugScope graph in post order.
     void writeDebugScopes(const SILDebugScope *Scope, const SourceManager &SM);
+    /// The line, column and filename of a serialized location.
+    struct EncodedLoc {
+      unsigned Line, Column;
+      IdentifierID FNameID;
+    };
+    /// Encode \p Loc's position.
+    EncodedLoc encodeLoc(SILLocation Loc, const SourceManager &SM);
+    /// Write a SIL_DEBUG_VALUE record: \p ListOfValues followed by \p Var.
+    void writeDebugVariable(const SILInstruction &SI,
+                            std::optional<SILDebugVariable> Var,
+                            unsigned attrs,
+                            SmallVectorImpl<uint64_t> &ListOfValues);
     void writeSourceLoc(SILLocation SLoc, const SourceManager &SM);
+    void writeApplyArgLocs(ApplySite AS, const SourceManager &SM);
 
     void writeNoOperandLayout(const SILInstruction *I) {
       unsigned abbrCode = SILAbbrCodes[SILInstNoOperandLayout::Code];
@@ -355,10 +422,9 @@ namespace {
     IdentifierID addSILFunctionRef(SILFunction *F);
 
   public:
-    SILSerializer(Serializer &S, llvm::BitstreamWriter &Out, bool serializeAll,
-                  bool serializeDebugInfo)
-        : S(S), Out(Out), ShouldSerializeAll(serializeAll),
-          SerializeDebugInfoSIL(serializeDebugInfo) {}
+    SILSerializer(Serializer &S, llvm::BitstreamWriter &Out,
+                  const SerializationOptions &options)
+        : S(S), Out(Out), Options(options) {}
 
     void writeSILModule(const SILModule *SILMod);
   };
@@ -454,6 +520,8 @@ ValueID SILSerializer::addValueRef(const ValueBase *Val) {
     assert(Undef->getOwnershipKind() == OwnershipKind::Owned);
     return 1;
   }
+  if (DroppedDebugBlockValues.count(Val))
+    return 0;
   ValueID id = ValueIDs[Val];
   assert(id != 0 && "We should have assigned a value ID to each value.");
   return id;
@@ -461,6 +529,8 @@ ValueID SILSerializer::addValueRef(const ValueBase *Val) {
 
 void SILSerializer::writeSILFunction(const SILFunction &F, bool DeclOnly) {
   PrettyStackTraceSILFunction stackTrace("Serializing", &F);
+  ASSERT(!F.hasUnresolvedLifetimes() &&
+         "serializing a function whose lifetimes are unresolved");
 
   ValueIDs.clear();
   InstID = 0;
@@ -500,7 +570,7 @@ void SILSerializer::writeSILFunction(const SILFunction &F, bool DeclOnly) {
   // Otherwise, the generic specializer fails to remap references to functions
   // in debug scopes to their specialized versions which breaks IRGen.
   // TODO: add an assertion in IRGen when the specializer fails to remap.
-  if (!NoBody || SerializeDebugInfoSIL)
+  if (!NoBody || Options.SerializeDebugInfoSIL)
     if (auto *genericEnv = F.getGenericEnvironment())
       genericSigID = S.addGenericSignatureRef(genericEnv->getGenericSignature());
 
@@ -527,7 +597,7 @@ void SILSerializer::writeSILFunction(const SILFunction &F, bool DeclOnly) {
     usedAdHocWitnessFunctionID = S.addUniquedStringRef(fun->getName());
   }
 
-  unsigned numAttrs = NoBody ? 0 : F.getSpecializeAttrs().size();
+  unsigned numTrailingRecords = NoBody ? 0 : F.getSpecializeAttrs().size();
   auto resilience = F.getModule().getSwiftModule()->getResilienceStrategy();
   bool serializeDerivedEffects =
     // We must not serialize computed effects if library evolution is turned on,
@@ -544,7 +614,7 @@ void SILSerializer::writeSILFunction(const SILFunction &F, bool DeclOnly) {
     [&](int effectIdx, int argumentIndex, bool isDerived) {
       if (isDerived && !serializeDerivedEffects)
         return;
-      numAttrs++;
+      numTrailingRecords++;
     });
 
   std::optional<llvm::VersionTuple> available;
@@ -554,19 +624,41 @@ void SILSerializer::writeSILFunction(const SILFunction &F, bool DeclOnly) {
   }
   ENCODE_VER_TUPLE(available, available)
 
+  // Each extra string emitted below needs to update the trailing record
+  // count here.
+  if (!F.asmName().empty()) {
+    ++numTrailingRecords;
+
+    // Record asmname mapping.
+    if (F.asmName() != F.getName()) {
+      AsmNameTable[F.asmName()] = F.getName();
+    }
+  }
+  if (!F.section().empty())
+    ++numTrailingRecords;
+  if (!F.wasmImportModuleName().empty())
+    ++numTrailingRecords;
+  if (!F.wasmImportFieldName().empty())
+    ++numTrailingRecords;
+
   SILFunctionLayout::emitRecord(
       Out, ScratchRecord, abbrCode, toStableSILLinkage(Linkage),
       (unsigned)F.isTransparent(), (unsigned)F.getSerializedKind(),
       (unsigned)F.isThunk(), (unsigned)F.isWithoutActuallyEscapingThunk(),
+      (unsigned)F.isClosure(),
       (unsigned)F.getSpecialPurpose(), (unsigned)F.getInlineStrategy(),
       (unsigned)F.getOptimizationMode(), (unsigned)F.getPerfConstraints(),
       (unsigned)F.getClassSubclassScope(), (unsigned)F.hasCReferences(),
-      (unsigned)F.getEffectsKind(), (unsigned)numAttrs,
-      (unsigned)F.hasOwnership(), F.isAlwaysWeakImported(),
+      (unsigned)F.markedAsUsed(), (unsigned)F.getEffectsKind(),
+      (unsigned)numTrailingRecords, (unsigned)F.hasOwnership(),
+      F.isAlwaysWeakImported(),
+      F.codeGenerationModel() ? (static_cast<unsigned>(*F.codeGenerationModel()) + 1) : 0,
       LIST_VER_TUPLE_PIECES(available), (unsigned)F.isDynamicallyReplaceable(),
       (unsigned)F.isExactSelfClass(), (unsigned)F.isDistributed(),
       (unsigned)F.isRuntimeAccessible(),
       (unsigned)F.forceEnableLexicalLifetimes(), OnlyReferencedByDebugInfo,
+      (unsigned)F.getFunctionStage(),
+      (unsigned)F.hasOwnershipForTrivialValues(),
       FnID, replacedFunctionID, usedAdHocWitnessFunctionID, genericSigID,
       clangNodeOwnerID, parentModuleID, SemanticsIDs);
 
@@ -588,6 +680,17 @@ void SILSerializer::writeSILFunction(const SILFunction &F, bool DeclOnly) {
           Out, ScratchRecord, abbrCode, effectsStrID,
           argIdx, (unsigned)isGlobalSideEffects, (unsigned)isDerived);
     });
+
+  // Each extra string emitted here needs to be reflected in the trailing
+  // record count above.
+  writeExtraStringIfNonEmpty(ExtraStringFlavor::AsmName, F.asmName());
+  writeExtraStringIfNonEmpty(ExtraStringFlavor::Section, F.section());
+  writeExtraStringIfNonEmpty(ExtraStringFlavor::TargetFeatures,
+                             F.targetFeatures());
+  writeExtraStringIfNonEmpty(ExtraStringFlavor::WasmImportModule,
+                             F.wasmImportModuleName());
+  writeExtraStringIfNonEmpty(ExtraStringFlavor::WasmImportName,
+                             F.wasmImportFieldName());
 
   if (NoBody)
     return;
@@ -619,6 +722,7 @@ void SILSerializer::writeSILFunction(const SILFunction &F, bool DeclOnly) {
 
     SILSpecializeAttrLayout::emitRecord(
         Out, ScratchRecord, specAttrAbbrCode, (unsigned)SA->isExported(),
+        (unsigned)SA->isSpecializedSpelling(),
         (unsigned)SA->getSpecializationKind(),
         S.addGenericSignatureRef(SA->getSpecializedSignature()),
         targetFunctionNameID, spiGroupID, spiModuleDeclID,
@@ -629,7 +733,7 @@ void SILSerializer::writeSILFunction(const SILFunction &F, bool DeclOnly) {
   DebugScopeMap.clear();
   SourceLocMap.clear();
 
-  if (SerializeDebugInfoSIL)
+  if (Options.SerializeDebugInfoSIL)
     writeDebugScopes(F.getDebugScope(), F.getModule().getSourceManager());
   // Assign a unique ID to each basic block of the SILFunction.
   unsigned BasicID = 0;
@@ -668,10 +772,17 @@ void SILSerializer::writeSILFunction(const SILFunction &F, bool DeclOnly) {
     SerializedBBNum++;
   }
   assert(BasicID == SerializedBBNum && "Wrong number of BBs was serialized");
+
+  // Write debug reconstruction blocks after all regular blocks.
+  for (auto *DVI : DebugBBWorklist) {
+    auto *DebugBB = DVI->getDebugReconstructionBlock();
+    writeDebugReconstructionBlock(*DebugBB);
+  }
+  DebugBBWorklist.clear();
 }
 
-void SILSerializer::writeSILBasicBlock(const SILBasicBlock &BB) {
-  SmallVector<DeclID, 4> Args;
+void SILSerializer::writeBlockArgs(const SILBasicBlock &BB,
+                                   SmallVectorImpl<DeclID> &Args) {
   for (auto I = BB.args_begin(), E = BB.args_end(); I != E; ++I) {
     SILArgument *SA = *I;
     DeclID tId = S.addTypeRef(SA->getType().getRawASTType());
@@ -704,14 +815,20 @@ void SILSerializer::writeSILBasicBlock(const SILBasicBlock &BB) {
       packedMetadata |= unsigned(SFA->getLifetimeAnnotation()) << 14; // 2 bits
       packedMetadata |= unsigned(SFA->isClosureCapture()) << 16;      // 1 bit
       packedMetadata |= unsigned(SFA->isFormalParameterPack()) << 17; // 1 bit
+      packedMetadata |= unsigned(SFA->isInferredImmutable()) << 18;   // 1 bit
     }
-    // Used: 17 bits. Free: 15.
+    // Used: 18 bits. Free: 14.
     //
     // TODO: We should be able to shrink the packed metadata of the first two.
     Args.push_back(packedMetadata);
 
     Args.push_back(vId);
   }
+}
+
+void SILSerializer::writeSILBasicBlock(const SILBasicBlock &BB) {
+  SmallVector<DeclID, 4> Args;
+  writeBlockArgs(BB, Args);
 
   unsigned abbrCode = SILAbbrCodes[SILBasicBlockLayout::Code];
   SILBasicBlockLayout::emitRecord(Out, ScratchRecord, abbrCode, Args);
@@ -719,13 +836,13 @@ void SILSerializer::writeSILBasicBlock(const SILBasicBlock &BB) {
   const SILDebugScope *Prev = nullptr;
   auto &SM = BB.getParent()->getModule().getSourceManager();
   for (const SILInstruction &SI : BB) {
-    if (SerializeDebugInfoSIL) {
+    if (Options.SerializeDebugInfoSIL) {
       if (SI.getDebugScope() != Prev) {
         Prev = SI.getDebugScope();
         writeDebugScopes(Prev, SM);
       }
     }
-    if (SerializeDebugInfoSIL) {
+    if (Options.SerializeDebugInfoSIL) {
       writeSourceLoc(SI.getLoc(), SM);
     }
 
@@ -733,11 +850,81 @@ void SILSerializer::writeSILBasicBlock(const SILBasicBlock &BB) {
   }
 }
 
+/// Determine whether \p SI, in a debug reconstruction block, refers to a
+/// shared function whose body isn't serialized.
+///
+/// A debug reconstruction block doesn't keep the functions it refers to alive,
+/// as dead function elimination treats it: a client would drop a reference to
+/// a function whose body it doesn't have. Such a reference is serialized as
+/// undef instead.
+bool SILSerializer::isDroppedDebugBlockReference(const SILInstruction &SI) {
+  auto *FRI = dyn_cast<FunctionRefInst>(&SI);
+  if (!FRI)
+    return false;
+  const SILFunction *F = FRI->getReferencedFunction();
+  return !shouldEmitFunctionBody(F) && F->getLinkage() == SILLinkage::Shared &&
+         !F->isAnySerialized() && !F->hasForeignBody();
+}
+
+void SILSerializer::writeDebugReconstructionBlock(const SILBasicBlock &DebugBB) {
+  // Set up fresh ValueIDs for the debug BB's local values.
+  ValueIDs.clear();
+  DroppedDebugBlockValues.clear();
+  InstID = 0;
+  unsigned ValueID = 2; // 0 and 1 reserved for SILUndef.
+
+  // Assign IDs to block arguments.
+  for (auto *Arg : DebugBB.getArguments())
+    ValueIDs.insert({static_cast<const ValueBase *>(Arg), ValueID++});
+
+  // Assign IDs to instruction results.
+  for (const SILInstruction &SI : DebugBB) {
+    if (isDroppedDebugBlockReference(SI)) {
+      for (auto result : SI.getResults())
+        DroppedDebugBlockValues.insert(result);
+      continue;
+    }
+    for (auto result : SI.getResults())
+      ValueIDs[result] = ValueID++;
+  }
+
+  // Emit the debug reconstruction block header with block args.
+  SmallVector<DeclID, 4> Args;
+  writeBlockArgs(DebugBB, Args);
+
+  unsigned abbrCode = SILAbbrCodes[SILDebugReconstructionBlockLayout::Code];
+  SILDebugReconstructionBlockLayout::emitRecord(Out, ScratchRecord, abbrCode,
+                                                Args);
+
+  // Emit each instruction in the debug BB, with source locations.
+  auto &SM = DebugBB.getParent()->getModule().getSourceManager();
+  for (const SILInstruction &SI : DebugBB) {
+    if (isDroppedDebugBlockReference(SI))
+      continue;
+
+    // Although source locations within a debug reconstruction block are not
+    // useful, the deserializer will use the last valid SourceLoc for
+    // instructions. If not serialized, the last valid SourceLoc is usually
+    // the return statement, which has a ReturnKind location incompatible
+    // with regular instructions.
+    writeSourceLoc(SI.getLoc(), SM);
+    writeSILInstruction(SI);
+  }
+  DroppedDebugBlockValues.clear();
+}
+
 /// Add SILDeclRef to ListOfValues, so we can reconstruct it at
 /// deserialization.
 static void handleSILDeclRef(Serializer &S, const SILDeclRef &Ref,
                              SmallVectorImpl<uint64_t> &ListOfValues) {
-  ListOfValues.push_back(S.addDeclRef(Ref.getDecl()));
+  ValueDecl *decl = Ref.getDecl();
+  // A distributed thunk cannot be found by cross-reference lookup, so
+  // serialize the decl it was synthesized for; the reader re-derives it.
+  if (auto *thunk = Ref.getDistributedThunk())
+    if (thunk->isDistributedThunk())
+      if (auto *original = getDistributedThunkOriginalDecl(thunk))
+        decl = original;
+  ListOfValues.push_back(S.addDeclRef(decl));
   ListOfValues.push_back((unsigned)Ref.kind);
   ListOfValues.push_back(Ref.isForeign);
 }
@@ -873,7 +1060,7 @@ void
 SILSerializer::writeKeyPathPatternComponent(
                    const KeyPathPatternComponent &component,
                    SmallVectorImpl<uint64_t> &ListOfValues) {
-  
+
   auto handleComponentCommon = [&](KeyPathComponentKindEncoding kind) {
     ListOfValues.push_back((unsigned)kind);
     ListOfValues.push_back(S.addTypeRef(component.getComponentType()));
@@ -998,108 +1185,38 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
   }
 
   case SILInstructionKind::DebugValueInst: {
-    if (!SerializeDebugInfoSIL)
+    if (!Options.SerializeDebugInfoSIL)
      return;
     auto DVI = cast<DebugValueInst>(&SI);
-    unsigned attrs = unsigned(DVI->poisonRefs() & 0x1);
+    unsigned attrs = 0;
+    bool hasReconstructionBlock = DVI->getDebugReconstructionBlock() != nullptr;
+    attrs |= unsigned(hasReconstructionBlock);
     attrs |= unsigned(DVI->usesMoveableValueDebugInfo()) << 1;
     attrs |= unsigned(DVI->hasTrace()) << 2;
 
-    auto Operand = DVI->getOperand();
-    auto Type = Operand->getType();
+    if (hasReconstructionBlock)
+      DebugBBWorklist.push_back(const_cast<DebugValueInst *>(DVI));
 
-    unsigned DebugVarTypeCategory = 0;
-    auto DebugVar = DVI->getVarInfo();
-    const SILDebugScope *ScopeToWrite = nullptr;
-
-    auto &SM = SI.getFunction()->getModule().getSourceManager();
+    auto operands = DVI->getAllOperands();
 
     SmallVector<uint64_t, 8> ListOfValues;
-    ListOfValues.push_back(addValueRef(Operand));
-    ListOfValues.push_back(S.addTypeRef(Type.getRawASTType()));
 
-    if (DebugVar) {
-      // Is a DebugVariable being serialized.
-      attrs |= 1 << 3;
-      attrs |= DebugVar->isLet() << 4;
+    // Encode operand count only when there's a reconstruction block
+    // (otherwise it's implicitly 1).
+    if (hasReconstructionBlock)
+      ListOfValues.push_back(operands.size());
+    else
+      ASSERT(operands.size() == 1);
 
-      // isDenseMapSingleton needs two bits.
-      attrs |= DebugVar->isDenseMapSingleton << 5;
-
-      ListOfValues.push_back(S.addUniquedStringRef(DebugVar->Name));
-      ListOfValues.push_back(DebugVar->ArgNo);
-
-      if (DebugVar->Type.has_value()) {
-        attrs |= 1 << 7;
-        ListOfValues.push_back(S.addTypeRef(DebugVar->Type->getRawASTType()));
-        DebugVarTypeCategory = (unsigned)DebugVar->Type->getCategory();
-      }
-
-      if (DebugVar->Scope) {
-        attrs |= 1 << 8;
-        ScopeToWrite = DebugVar->Scope;
-      }
-
-      if (DebugVar->Loc) {
-        auto RawLoc = DebugVar->Loc.value();
-        SourceLoc Loc = RawLoc.getSourceLoc();
-        if (Loc.isValid()) {
-          attrs |= 1 << 9;
-          auto LC = SM.getPresumedLineAndColumnForLoc(Loc);
-          auto FName = SM.getDisplayNameForLoc(Loc);
-          auto FNameID = S.addUniquedStringRef(FName);
-
-          ListOfValues.push_back(LC.first);
-          ListOfValues.push_back(LC.second);
-          ListOfValues.push_back(FNameID);
-        } else if (RawLoc.isFilenameAndLocation()) {
-          // getSourceLoc produces an empty SourceLoc for FilenameAndLocation,
-          // so this needs to be handled separately. rdar://25225083.
-          attrs |= 1 << 9;
-          auto FNameLoc = RawLoc.getFilenameAndLocation();
-          ListOfValues.push_back(FNameLoc->line);
-          ListOfValues.push_back(FNameLoc->column);
-          ListOfValues.push_back(S.addUniquedStringRef(FNameLoc->filename));
-        }
-      }
-
-      for (auto &Expr : DebugVar->DIExpr.elements()) {
-        attrs |= 1 << 10;
-        ListOfValues.push_back(Expr.getKind());
-        switch (Expr.getKind()) {
-        case SILDIExprElement::Kind::OperatorKind:
-          ListOfValues.push_back((unsigned)Expr.getAsOperator());
-          break;
-        case SILDIExprElement::Kind::DeclKind:
-          ListOfValues.push_back(S.addDeclRef(Expr.getAsDecl()));
-          break;
-        case SILDIExprElement::Kind::ConstIntKind: {
-          llvm::SmallString<10> Str;
-          APInt(64, Expr.getAsConstInt().value()).toStringUnsigned(Str);
-          ListOfValues.push_back(S.addUniquedStringRef(Str));
-          break;
-        }
-        case SILDIExprElement::Kind::TypeKind:
-          ListOfValues.push_back(S.addTypeRef(Expr.getAsType()));
-        }
-      }
+    // Encode each operand as (ValueRef, TypeRef, TypeCategory).
+    for (auto &op : operands) {
+      ListOfValues.push_back(addValueRef(op.get()));
+      ListOfValues.push_back(S.addTypeRef(op.get()->getType().getRawASTType()));
+      ListOfValues.push_back((unsigned)op.get()->getType().getCategory());
     }
-    SILDebugValueLayout::emitRecord(
-        Out, ScratchRecord, SILAbbrCodes[SILDebugValueLayout::Code],
-        (unsigned)Type.getCategory(), DebugVarTypeCategory, attrs,
-    ListOfValues);
 
-    if (ScopeToWrite) {
-      assert(DebugVar->Scope->getInlinedFunction() == DVI->getDebugScope()->getInlinedFunction());
-      writeDebugScopes(ScopeToWrite, SM);
-      // Add a delimiter record since debug scope records are read by the
-      // deserializer in a loop until the first non debug scope record is
-      // found. As a result, the deserializer might read debug scopes of
-      // subsequent instructions while deserializing scopes for the current
-      // DebugValue instruction.
-      // TODO: Maybe add a bit to the debug scope layout to mark the ending.
-      DebugValueDelimiterLayout::emitRecord(Out, ScratchRecord, SILAbbrCodes[DebugValueDelimiterLayout::Code]);
-    }
+    writeDebugVariable(SI, DVI->getVarInfo(/*includeLoc=*/ false), attrs,
+                       ListOfValues);
     break;
   }
   case SILInstructionKind::DebugStepInst:
@@ -1233,9 +1350,18 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
     flags |= unsigned(ABI->emitReflectionMetadata()) << 1;
     flags |= unsigned(ABI->usesMoveableValueDebugInfo()) << 2;
     flags |= unsigned(ABI->hasPointerEscape()) << 3;
+    flags |= unsigned(ABI->isInferredImmutable()) << 4;
+    auto DebugVar = Options.SerializeDebugInfoSIL
+                        ? ABI->getVarInfo(/*complete=*/ false)
+                        : std::nullopt;
+    flags |= unsigned(DebugVar.has_value()) << 5;
     writeOneTypeLayout(ABI->getKind(),
                        flags,
                        ABI->getType());
+    if (DebugVar) {
+      SmallVector<uint64_t, 8> ListOfValues;
+      writeDebugVariable(SI, DebugVar, 0, ListOfValues);
+    }
     break;
   }
   case SILInstructionKind::AllocRefInst:
@@ -1248,7 +1374,8 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
       isBare = ar->isBare();
     Args.push_back((unsigned)ARI->isObjC() |
                    ((unsigned)ARI->canAllocOnStack() << 1) |
-                   ((unsigned)isBare << 2));
+                   ((unsigned)isBare << 2) |
+                   ((unsigned)ARI->isStackAllocationNested() << 3));
     ArrayRef<SILType> TailTypes = ARI->getTailAllocatedTypes();
     ArrayRef<Operand> AllOps = ARI->getAllOperands();
     unsigned NumTailAllocs = TailTypes.size();
@@ -1272,6 +1399,29 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
         (unsigned)ARI->getType().getCategory(), Args);
     break;
   }
+  case SILInstructionKind::DeallocRefInst:
+    if (cast<DeallocRefInst>(&SI)->getNumTailTypes() != 0) {
+      // [instance, (tail type, count, count type)...], like alloc_ref.
+      const auto *DRI = cast<DeallocRefInst>(&SI);
+      SILValue Instance = DRI->getOperand();
+      SmallVector<ValueID, 4> Args;
+      Args.push_back(addValueRef(Instance));
+      for (auto [TailType, Count] : llvm::zip(DRI->getTailAllocatedTypes(),
+                                              DRI->getTailAllocatedCounts())) {
+        assert(TailType.isObject());
+        Args.push_back(S.addTypeRef(TailType.getRawASTType()));
+        Args.push_back(addValueRef(Count.get()));
+        Args.push_back(S.addTypeRef(Count.get()->getType().getRawASTType()));
+      }
+      SILOneTypeValuesLayout::emitRecord(
+          Out, ScratchRecord, SILAbbrCodes[SILOneTypeValuesLayout::Code],
+          (unsigned)SI.getKind(),
+          S.addTypeRef(Instance->getType().getRawASTType()),
+          (unsigned)Instance->getType().getCategory(), Args);
+      break;
+    }
+    writeOneOperandLayout(SI.getKind(), /*attrs=*/0, SI.getOperand(0));
+    break;
   case SILInstructionKind::AllocStackInst: {
     const AllocStackInst *ASI = cast<AllocStackInst>(&SI);
     unsigned attr = 0;
@@ -1279,7 +1429,16 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
     attr |= unsigned(ASI->isLexical()) << 1;
     attr |= unsigned(ASI->isFromVarDecl()) << 2;
     attr |= unsigned(ASI->usesMoveableValueDebugInfo()) << 3;
+    attr |= unsigned(ASI->isStackAllocationNested()) << 4;
+    auto DebugVar = Options.SerializeDebugInfoSIL
+                        ? ASI->getVarInfo(/*complete*/ false)
+                        : std::nullopt;
+    attr |= unsigned(DebugVar.has_value()) << 5;
     writeOneTypeLayout(ASI->getKind(), attr, ASI->getElementType());
+    if (DebugVar) {
+      SmallVector<uint64_t, 8> ListOfValues;
+      writeDebugVariable(SI, DebugVar, 0, ListOfValues);
+    }
     break;
   }
   case SILInstructionKind::AllocPackInst: {
@@ -1294,13 +1453,13 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
   }
   case SILInstructionKind::ProjectBoxInst: {
     auto PBI = cast<ProjectBoxInst>(&SI);
-    
+
     // Use SILOneTypeOneOperandLayout with the field index crammed in the TypeID
     auto boxOperand = PBI->getOperand();
     auto boxRef = addValueRef(boxOperand);
     auto boxType = boxOperand->getType();
     auto boxTypeRef = S.addTypeRef(boxType.getRawASTType());
-    
+
     SILOneTypeOneOperandLayout::emitRecord(Out, ScratchRecord,
           SILAbbrCodes[SILOneTypeOneOperandLayout::Code],
           unsigned(PBI->getKind()), 0,
@@ -1331,12 +1490,14 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
     }
     SILInstApplyLayout::emitRecord(
         Out, ScratchRecord, SILAbbrCodes[SILInstApplyLayout::Code], SIL_BUILTIN,
-        0, S.addSubstitutionMapRef(BI->getSubstitutions()),
+        0, /*HasArgumentLocs=*/0,
+        S.addSubstitutionMapRef(BI->getSubstitutions()),
         S.addTypeRef(BI->getType().getRawASTType()),
         (unsigned)BI->getType().getCategory(),
         S.addDeclBaseNameRef(BI->getName()),
         unsigned(swift::ActorIsolation::Unspecified),
-        unsigned(swift::ActorIsolation::Unspecified), Args);
+        unsigned(swift::ActorIsolation::Unspecified),
+        /*unresolved*/ unsigned(false), Args);
     break;
   }
   case SILInstructionKind::ApplyInst: {
@@ -1361,10 +1522,14 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
     SILInstApplyLayout::emitRecord(
         Out, ScratchRecord, SILAbbrCodes[SILInstApplyLayout::Code], SIL_APPLY,
         unsigned(AI->getApplyOptions().toRaw()),
+        unsigned(AI->getArgumentLocs().has_value()),
         S.addSubstitutionMapRef(AI->getSubstitutionMap()),
         S.addTypeRef(AI->getCallee()->getType().getRawASTType()),
         S.addTypeRef(AI->getSubstCalleeType()), addValueRef(AI->getCallee()),
-        unsigned(callerIsolation), unsigned(calleeIsolation), Args);
+        unsigned(callerIsolation), unsigned(calleeIsolation),
+        /*unresolved*/ unsigned(false), Args);
+    writeApplyArgLocs(ApplySite(const_cast<ApplyInst *>(AI)),
+                      SI.getModule().getSourceManager());
     break;
   }
   case SILInstructionKind::BeginApplyInst: {
@@ -1389,10 +1554,14 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
     SILInstApplyLayout::emitRecord(
         Out, ScratchRecord, SILAbbrCodes[SILInstApplyLayout::Code],
         SIL_BEGIN_APPLY, unsigned(AI->getApplyOptions().toRaw()),
+        unsigned(AI->getArgumentLocs().has_value()),
         S.addSubstitutionMapRef(AI->getSubstitutionMap()),
         S.addTypeRef(AI->getCallee()->getType().getRawASTType()),
         S.addTypeRef(AI->getSubstCalleeType()), addValueRef(AI->getCallee()),
-        unsigned(callerIsolation), unsigned(calleeIsolation), Args);
+        unsigned(callerIsolation), unsigned(calleeIsolation),
+        unsigned(AI->isUnresolved()), Args);
+    writeApplyArgLocs(ApplySite(const_cast<BeginApplyInst *>(AI)),
+                      SI.getModule().getSourceManager());
     break;
   }
   case SILInstructionKind::TryApplyInst: {
@@ -1420,10 +1589,14 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
     SILInstApplyLayout::emitRecord(
         Out, ScratchRecord, SILAbbrCodes[SILInstApplyLayout::Code],
         SIL_TRY_APPLY, unsigned(AI->getApplyOptions().toRaw()),
+        unsigned(AI->getArgumentLocs().has_value()),
         S.addSubstitutionMapRef(AI->getSubstitutionMap()),
         S.addTypeRef(AI->getCallee()->getType().getRawASTType()),
         S.addTypeRef(AI->getSubstCalleeType()), addValueRef(AI->getCallee()),
-        unsigned(callerIsolation), unsigned(calleeIsolation), Args);
+        unsigned(callerIsolation), unsigned(calleeIsolation),
+        /*unresolved*/ unsigned(false), Args);
+    writeApplyArgLocs(ApplySite(const_cast<TryApplyInst *>(AI)),
+                      SI.getModule().getSourceManager());
     break;
   }
   case SILInstructionKind::PartialApplyInst: {
@@ -1432,15 +1605,21 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
     for (auto Arg: PAI->getArguments()) {
       Args.push_back(addValueRef(Arg));
     }
+    unsigned flags = 0;
+    flags |= unsigned(PAI->isStackAllocationNested()
+                        ? IsNestedEncoding::IsNested
+                        : IsNestedEncoding::IsNotNested) << 0;
     SILInstApplyLayout::emitRecord(
         Out, ScratchRecord, SILAbbrCodes[SILInstApplyLayout::Code],
-        SIL_PARTIAL_APPLY, 0,
+        SIL_PARTIAL_APPLY, 0, unsigned(PAI->getArgumentLocs().has_value()),
         S.addSubstitutionMapRef(PAI->getSubstitutionMap()),
         S.addTypeRef(PAI->getCallee()->getType().getRawASTType()),
         S.addTypeRef(PAI->getType().getRawASTType()),
-        addValueRef(PAI->getCallee()),
+        addValueRef(PAI->getCallee()), flags,
         unsigned(swift::ActorIsolation::Unspecified),
-        unsigned(swift::ActorIsolation::Unspecified), Args);
+        /*unresolved*/unsigned(false), Args);
+    writeApplyArgLocs(ApplySite(const_cast<PartialApplyInst *>(PAI)),
+                      SI.getModule().getSourceManager());
     break;
   }
   case SILInstructionKind::AllocGlobalInst: {
@@ -1505,27 +1684,15 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
     break;
   }
   case SILInstructionKind::CondBranchInst: {
-    // Format: condition, true basic block ID, a list of arguments, false basic
-    // block ID, a list of arguments. Use SILOneTypeValuesLayout: the type is
-    // for condition, the list has value for condition, true basic block ID,
-    // false basic block ID, number of true arguments, and a list of true|false
-    // arguments.
+    // Format: condition, true basic block ID, false basic block ID, and a
+    // (now always zero) count of true arguments. A cond_br never passes branch
+    // arguments because SIL does not contain critical edges.
     const CondBranchInst *CBI = cast<CondBranchInst>(&SI);
     SmallVector<ValueID, 4> ListOfValues;
     ListOfValues.push_back(addValueRef(CBI->getCondition()));
     ListOfValues.push_back(BasicBlockMap[CBI->getTrueBB()]);
     ListOfValues.push_back(BasicBlockMap[CBI->getFalseBB()]);
-    ListOfValues.push_back(CBI->getTrueArgs().size());
-    for (auto Elt : CBI->getTrueArgs()) {
-      ListOfValues.push_back(S.addTypeRef(Elt->getType().getRawASTType()));
-      ListOfValues.push_back((unsigned)Elt->getType().getCategory());
-      ListOfValues.push_back(addValueRef(Elt));
-    }
-    for (auto Elt : CBI->getFalseArgs()) {
-      ListOfValues.push_back(S.addTypeRef(Elt->getType().getRawASTType()));
-      ListOfValues.push_back((unsigned)Elt->getType().getCategory());
-      ListOfValues.push_back(addValueRef(Elt));
-    }
+    ListOfValues.push_back(0);
 
     SILOneTypeValuesLayout::emitRecord(
         Out, ScratchRecord, SILAbbrCodes[SILOneTypeValuesLayout::Code],
@@ -1540,7 +1707,7 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
 
     // Format: continuation, resume block ID, error block ID if given
     SmallVector<ValueID, 3> ListOfValues;
-    
+
     ListOfValues.push_back(addValueRef(AACI->getOperand()));
     ListOfValues.push_back(BasicBlockMap[AACI->getResumeBB()]);
     if (auto errorBB = AACI->getErrorBB()) {
@@ -1696,12 +1863,10 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
   case SILInstructionKind::DeallocStackInst:
   case SILInstructionKind::DeallocStackRefInst:
   case SILInstructionKind::DeallocPackInst:
-  case SILInstructionKind::DeallocRefInst:
   case SILInstructionKind::DeinitExistentialAddrInst:
   case SILInstructionKind::DeinitExistentialValueInst:
   case SILInstructionKind::DestroyAddrInst:
   case SILInstructionKind::LoadInst:
-  case SILInstructionKind::LoadBorrowInst:
   case SILInstructionKind::BeginBorrowInst:
   case SILInstructionKind::ClassifyBridgeObjectInst:
   case SILInstructionKind::ValueToBridgeObjectInst:
@@ -1715,6 +1880,7 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
   case SILInstructionKind::BeginCOWMutationInst:
   case SILInstructionKind::EndCOWMutationInst:
   case SILInstructionKind::EndCOWMutationAddrInst:
+  case SILInstructionKind::EndFormalScopeInst:
   case SILInstructionKind::EndInitLetRefInst:
   case SILInstructionKind::HopToExecutorInst:
   case SILInstructionKind::ExtractExecutorInst:
@@ -1722,8 +1888,14 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
   case SILInstructionKind::AbortApplyInst:
   case SILInstructionKind::ReturnInst:
   case SILInstructionKind::UncheckedOwnershipConversionInst:
+  case SILInstructionKind::UncheckedOwnershipInst:
   case SILInstructionKind::DestroyNotEscapedClosureInst:
-  case SILInstructionKind::ThrowInst: {
+  case SILInstructionKind::ThrowInst:
+  case SILInstructionKind::MakeBorrowInst:
+  case SILInstructionKind::MakeAddrBorrowInst:
+  case SILInstructionKind::DereferenceBorrowInst:
+  case SILInstructionKind::DereferenceAddrBorrowInst:
+  case SILInstructionKind::DereferenceBorrowAddrInst: {
     unsigned Attr = 0;
     if (auto *LI = dyn_cast<LoadInst>(&SI))
       Attr = unsigned(LI->getOwnershipQualifier());
@@ -1735,12 +1907,14 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
       Attr = RCI->isNonAtomic();
     else if (auto *UOCI = dyn_cast<UncheckedOwnershipConversionInst>(&SI)) {
       Attr = encodeValueOwnership(UOCI->getOwnershipKind());
+    } else if (auto *UOI = dyn_cast<UncheckedOwnershipInst>(&SI)) {
+      Attr = encodeValueOwnership(UOI->getOwnershipKind());
     } else if (auto *IEC = dyn_cast<DestroyNotEscapedClosureInst>(&SI)) {
       Attr = IEC->getVerificationType();
     } else if (auto *HTE = dyn_cast<HopToExecutorInst>(&SI)) {
       Attr = HTE->isMandatory();
     } else if (auto *DVI = dyn_cast<DestroyValueInst>(&SI)) {
-      Attr = unsigned(DVI->poisonRefs()) | (unsigned(DVI->isDeadEnd()) << 1);
+      Attr = unsigned(DVI->isDeadEnd());
     } else if (auto *BCMI = dyn_cast<BeginCOWMutationInst>(&SI)) {
       Attr = BCMI->isNative();
     } else if (auto *ECMI = dyn_cast<EndCOWMutationInst>(&SI)) {
@@ -1767,10 +1941,27 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
     } else if (auto *I = dyn_cast<CopyableToMoveOnlyWrapperValueInst>(&SI)) {
       Attr = I->getForwardingOwnershipKind() == OwnershipKind::Owned ? true
                                                                      : false;
-    } else if (auto *LB = dyn_cast<LoadBorrowInst>(&SI)) {
-      Attr = LB->isUnchecked();
     }
     writeOneOperandLayout(SI.getKind(), Attr, SI.getOperand(0));
+    break;
+  }
+  case SILInstructionKind::LoadBorrowInst: {
+    auto *LB = cast<LoadBorrowInst>(&SI);
+    unsigned attr = LB->isUnchecked();
+    if (LB->hasValueHint()) {
+      SILValue address = LB->getAddress();
+      SILValue hint = LB->getValueHint();
+      SILTwoOperandsExtraAttributeLayout::emitRecord(
+          Out, ScratchRecord,
+          SILAbbrCodes[SILTwoOperandsExtraAttributeLayout::Code],
+          (unsigned)SI.getKind(), attr,
+          S.addTypeRef(address->getType().getRawASTType()),
+          (unsigned)address->getType().getCategory(), addValueRef(address),
+          S.addTypeRef(hint->getType().getRawASTType()),
+          (unsigned)hint->getType().getCategory(), addValueRef(hint));
+    } else {
+      writeOneOperandLayout(SI.getKind(), attr, LB->getAddress());
+    }
     break;
   }
   case SILInstructionKind::EndApplyInst: {
@@ -1788,6 +1979,11 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
   case SILInstructionKind::MarkUninitializedInst: {
     unsigned Attr =
         (unsigned)cast<MarkUninitializedInst>(&SI)->getMarkUninitializedKind();
+    writeOneOperandExtraAttributeLayout(SI.getKind(), Attr, SI.getOperand(0));
+    break;
+  }
+  case SILInstructionKind::DiagnoseInst: {
+    unsigned Attr = unsigned(cast<DiagnoseInst>(&SI)->getKind());
     writeOneOperandExtraAttributeLayout(SI.getKind(), Attr, SI.getOperand(0));
     break;
   }
@@ -1898,7 +2094,7 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
       const IndexAddrInst *IAI = cast<IndexAddrInst>(&SI);
       operand = IAI->getBase();
       operand2 = IAI->getIndex();
-      Attr = (IAI->needsStackProtection() ? 1 : 0);
+      Attr = (IAI->needsStackProtection() ? 1 : 0) | (IAI->isProjection() ? 2 : 0);
     }
     SILTwoOperandsLayout::emitRecord(Out, ScratchRecord,
         SILAbbrCodes[SILTwoOperandsLayout::Code],
@@ -2168,6 +2364,7 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
   case SILInstructionKind::Name##ToRefInst:
 #include "swift/AST/ReferenceStorage.def"
   case SILInstructionKind::OpenExistentialRefInst:
+  case SILInstructionKind::OpenCOMExistentialInst:
   case SILInstructionKind::OpenExistentialMetatypeInst:
   case SILInstructionKind::OpenExistentialBoxInst:
   case SILInstructionKind::OpenExistentialValueInst:
@@ -2198,12 +2395,15 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
         attrs |= 0x01;
     }
     if (SI.getKind() == SILInstructionKind::ConvertFunctionInst) {
-      if (cast<ConvertFunctionInst>(SI).withoutActuallyEscaping())
-        attrs |= 0x01;
+      attrs |= unsigned(cast<ConvertFunctionInst>(SI).getConversionKind());
     } else if (auto *refCast = dyn_cast<UncheckedRefCastInst>(&SI)) {
       attrs = encodeValueOwnership(refCast->getOwnershipKind());
+    } else if (auto *opening = dyn_cast<OpenCOMExistentialInst>(&SI)) {
+      attrs = encodeValueOwnership(opening->getForwardingOwnershipKind());
     } else if (auto *atp = dyn_cast<AddressToPointerInst>(&SI)) {
       attrs = atp->needsStackProtection() ? 1 : 0;
+    } else if (auto *rptr = dyn_cast<RawPointerToRefInst>(&SI)) {
+      attrs = rptr->isImmortal() ? 1 : 0;
     }
     writeConversionLikeInstruction(cast<SingleValueInstruction>(&SI), attrs);
     break;
@@ -2255,7 +2455,8 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
   }
   case SILInstructionKind::UnconditionalCheckedCastAddrInst: {
     auto CI = cast<UnconditionalCheckedCastAddrInst>(&SI);
-    unsigned flags = CI->getCheckedCastOptions().getStorage();
+    unsigned flags = CI->getCheckedCastOptions().getStorage() |
+                     (unsigned(CI->isCopy()) << 8);
     ValueID listOfValues[] = {
       S.addTypeRef(CI->getSourceFormalType()),
       addValueRef(CI->getSrc()),
@@ -2298,7 +2499,8 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
     unsigned attr = unsigned(BAI->getAccessKind())
                     + (unsigned(BAI->getEnforcement()) << 2)
                     + (BAI->hasNoNestedConflict() << 5)
-                    + (BAI->isFromBuiltin() << 6);
+                    + (BAI->isFromBuiltin() << 6)
+                    + (BAI->isUnresolved() << 7);
     SILValue operand = BAI->getOperand();
 
     SILOneOperandExtraAttributeLayout::emitRecord(
@@ -2342,6 +2544,10 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
         (unsigned)operand->getType().getCategory(), addValueRef(operand));
     break;
   }
+  case SILInstructionKind::ValueToAddressInst:
+    // Only valid with opaque values, before AddressLowering, and SIL with
+    // opaque values is not serialized.
+    llvm_unreachable("not supported");
 
   case SILInstructionKind::EndAccessInst: {
     unsigned abbrCode = SILAbbrCodes[SILOneOperandLayout::Code];
@@ -2354,6 +2560,16 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
         S.addTypeRef(operand->getType().getRawASTType()),
         (unsigned)operand->getType().getCategory(),
         addValueRef(operand));
+    break;
+  }
+  case SILInstructionKind::ImplicitActorToOpaqueIsolationCastInst: {
+    unsigned abbrCode = SILAbbrCodes[SILOneOperandLayout::Code];
+    auto operand =
+        cast<ImplicitActorToOpaqueIsolationCastInst>(&SI)->getOperand();
+    SILOneOperandLayout::emitRecord(
+        Out, ScratchRecord, abbrCode, (unsigned)SI.getKind(), 0 /*attr*/,
+        S.addTypeRef(operand->getType().getRawASTType()),
+        (unsigned)operand->getType().getCategory(), addValueRef(operand));
     break;
   }
 
@@ -2402,7 +2618,8 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
   case SILInstructionKind::ExplicitCopyAddrInst:
   case SILInstructionKind::MarkUnresolvedMoveAddrInst:
   case SILInstructionKind::StoreInst:
-  case SILInstructionKind::StoreBorrowInst: {
+  case SILInstructionKind::StoreBorrowInst:
+  case SILInstructionKind::InitBorrowAddrInst: {
     SILValue operand, value;
     unsigned Attr = 0;
     if (SI.getKind() == SILInstructionKind::StoreInst) {
@@ -2436,6 +2653,9 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
     } else if (auto *SBI = dyn_cast<StoreBorrowInst>(&SI)) {
       operand = SBI->getDest();
       value = SBI->getSrc();
+    } else if (auto *IBA = dyn_cast<InitBorrowAddrInst>(&SI)) {
+      operand = IBA->getDest();
+      value = IBA->getReferent();
     } else {
       llvm_unreachable("switch out of sync");
     }
@@ -2448,7 +2668,6 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
                   addValueRef(operand));
     break;
   }
-  case SILInstructionKind::AssignByWrapperInst:
   case SILInstructionKind::AssignOrInitInst:
     llvm_unreachable("not supported");
   case SILInstructionKind::BindMemoryInst: {
@@ -2493,6 +2712,7 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
   case SILInstructionKind::InitEnumDataAddrInst:
   case SILInstructionKind::UncheckedEnumDataInst:
   case SILInstructionKind::UncheckedTakeEnumDataAddrInst:
+  case SILInstructionKind::UncheckedInPlaceEnumDataAddrInst:
   case SILInstructionKind::InjectEnumAddrInst: {
     // Has a typed valueref and a field decl. We use SILOneValueOneOperandLayout
     // where the field decl is streamed as a ValueID.
@@ -2523,8 +2743,9 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
       tDecl = cast<UncheckedEnumDataInst>(&SI)->getElement();
       break;
     case SILInstructionKind::UncheckedTakeEnumDataAddrInst:
-      operand = cast<UncheckedTakeEnumDataAddrInst>(&SI)->getOperand();
-      tDecl = cast<UncheckedTakeEnumDataAddrInst>(&SI)->getElement();
+    case SILInstructionKind::UncheckedInPlaceEnumDataAddrInst:
+      operand = cast<UncheckedEnumDataAddrInstBase>(&SI)->getEnum();
+      tDecl = cast<UncheckedEnumDataAddrInstBase>(&SI)->getElement();
       break;
     case SILInstructionKind::InjectEnumAddrInst:
       operand = cast<InjectEnumAddrInst>(&SI)->getOperand();
@@ -2537,6 +2758,25 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
         S.addTypeRef(operand->getType().getRawASTType()),
         (unsigned)operand->getType().getCategory(),
         addValueRef(operand));
+    break;
+  }
+  case SILInstructionKind::UncheckedBorrowEnumDataAddrInst: {
+    auto UEI = cast<UncheckedBorrowEnumDataAddrInst>(&SI);
+    // Compared to the other enum instructions, this variant has an additional
+    // operand for the scratch buffer, so uses a different encoding layout.
+    SmallVector<ValueID, 7> ListOfValues;
+    ListOfValues.push_back(S.addDeclRef(UEI->getElement()));
+    ListOfValues.push_back(S.addTypeRef(UEI->getEnum()->getType().getRawASTType()));
+    ListOfValues.push_back(unsigned(UEI->getEnum()->getType().getCategory()));
+    ListOfValues.push_back(addValueRef(UEI->getEnum()));
+    ListOfValues.push_back(S.addTypeRef(UEI->getScratch()->getType().getRawASTType()));
+    ListOfValues.push_back(unsigned(UEI->getScratch()->getType().getCategory()));
+    ListOfValues.push_back(addValueRef(UEI->getScratch()));
+    SILOneTypeValuesLayout::emitRecord(Out, ScratchRecord,
+        SILAbbrCodes[SILOneTypeValuesLayout::Code],
+        (unsigned)UEI->getKind(), S.addTypeRef(UEI->getType().getRawASTType()),
+        (unsigned)UEI->getType().getCategory(),
+        ListOfValues);
     break;
   }
   case SILInstructionKind::RefTailAddrInst: {
@@ -2564,6 +2804,24 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
         (unsigned)svi->getType().getCategory(), ListOfValues);
     break;
   }
+
+  case SILInstructionKind::ReturnBorrowInst: {
+    // Format: a type followed by a list of typed values. A typed value is
+    // expressed by 4 IDs: TypeID, TypeCategory, ValueID, ValueResultNumber.
+    const auto *rbi = cast<ReturnBorrowInst>(&SI);
+    SmallVector<ValueID, 4> ListOfValues;
+    for (auto Elt : rbi->getOperandValues()) {
+      ListOfValues.push_back(S.addTypeRef(Elt->getType().getRawASTType()));
+      ListOfValues.push_back((unsigned)Elt->getType().getCategory());
+      ListOfValues.push_back(addValueRef(Elt));
+    }
+
+    SILValuesLayout::emitRecord(Out, ScratchRecord,
+                                SILAbbrCodes[SILValuesLayout::Code],
+                                (unsigned)SI.getKind(), ListOfValues);
+    break;
+  }
+
   case SILInstructionKind::TupleElementAddrInst:
   case SILInstructionKind::TupleExtractInst: {
     SILValue operand;
@@ -2739,6 +2997,18 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
         (unsigned)Ty.getCategory(), ListOfValues);
     break;
   }
+  case SILInstructionKind::COMMethodInst: {
+    const COMMethodInst *CMI = cast<COMMethodInst>(&SI);
+    SILType Ty = CMI->getType();
+    SmallVector<uint64_t, 8> ListOfValues;
+    handleMethodInst(CMI, CMI->getOperand(), ListOfValues);
+
+    SILOneTypeValuesLayout::emitRecord(
+        Out, ScratchRecord, SILAbbrCodes[SILOneTypeValuesLayout::Code],
+        static_cast<unsigned>(SI.getKind()), S.addTypeRef(Ty.getRawASTType()),
+        static_cast<unsigned>(Ty.getCategory()), ListOfValues);
+    break;
+  }
   case SILInstructionKind::ObjCSuperMethodInst: {
     // Format: a type, an operand and a SILDeclRef. Use SILOneTypeValuesLayout:
     // type, Attr, SILDeclRef (DeclID, Kind, uncurryLevel),
@@ -2828,7 +3098,7 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
     ListOfValues.push_back(
          S.addTypeRef(IBSHI->getBlockStorage()->getType().getRawASTType()));
     // Always an address, don't need to save category
-    
+
     ListOfValues.push_back(addValueRef(IBSHI->getInvokeFunction()));
     ListOfValues.push_back(
        S.addTypeRef(IBSHI->getInvokeFunction()->getType().getRawASTType()));
@@ -2869,7 +3139,7 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
     for (auto &component : pattern->getComponents()) {
       writeKeyPathPatternComponent(component, ListOfValues);
     }
-    
+
     for (auto &operand : KPI->getPatternOperands()) {
       auto value = operand.get();
       ListOfValues.push_back(addValueRef(value));
@@ -3041,8 +3311,31 @@ static void writeIndexTable(Serializer &S,
   List.emit(scratch, kind, tableOffset, hashTableBlob);
 }
 
+static void writeStringTable(Serializer &S,
+                             const sil_index_block::ListLayout &List,
+                             sil_index_block::RecordKind kind,
+                             const SILSerializer::StringMapTable &table) {
+  assert((kind == sil_index_block::SIL_ASM_NAMES) &&
+         "Only SIL asm names table is supported");
+  llvm::SmallString<4096> hashTableBlob;
+  uint32_t tableOffset;
+  {
+    llvm::OnDiskChainedHashTableGenerator<StringTableInfo> generator;
+    StringTableInfo tableInfo;
+    for (auto &entry : table)
+      generator.insert(entry.first, entry.second, tableInfo);
+
+    llvm::raw_svector_ostream blobStream(hashTableBlob);
+    // Make sure that no bucket is at offset 0.
+    endian::write<uint32_t>(blobStream, 0, llvm::endianness::little);
+    tableOffset = generator.Emit(blobStream, tableInfo);
+  }
+  SmallVector<uint64_t, 8> scratch;
+  List.emit(scratch, kind, tableOffset, hashTableBlob);
+}
+
 void SILSerializer::writeIndexTables() {
-  BCBlockRAII restoreBlock(Out, SIL_INDEX_BLOCK_ID, 4);
+  BCBlockRAII restoreBlock(Out, SIL_INDEX_BLOCK_ID, 5);
 
   sil_index_block::ListLayout List(Out);
   sil_index_block::OffsetLayout Offset(Out);
@@ -3077,7 +3370,7 @@ void SILSerializer::writeIndexTables() {
     Offset.emit(ScratchRecord, sil_index_block::SIL_WITNESS_TABLE_OFFSETS,
                 WitnessTableOffset);
   }
-  
+
   if (!DefaultWitnessTableList.empty()) {
     writeIndexTable(S, List, sil_index_block::SIL_DEFAULT_WITNESS_TABLE_NAMES,
                     DefaultWitnessTableList);
@@ -3108,6 +3401,9 @@ void SILSerializer::writeIndexTables() {
                 DifferentiabilityWitnessOffset);
   }
 
+  if (!AsmNameTable.empty()) {
+    writeStringTable(S, List, sil_index_block::SIL_ASM_NAMES, AsmNameTable);
+  }
 }
 
 void SILSerializer::writeSILGlobalVar(const SILGlobalVariable &g) {
@@ -3115,13 +3411,41 @@ void SILSerializer::writeSILGlobalVar(const SILGlobalVariable &g) {
   GlobalVarOffset.push_back(Out.GetCurrentBitNo());
   TypeID TyID = S.addTypeRef(g.getLoweredType().getRawASTType());
   DeclID dID = S.addDeclRef(g.getDecl());
+
+  ModuleID parentModuleID;
+  if (auto *parentModule = g.getParentModule())
+    parentModuleID = S.addModuleRef(parentModule);
+
+  unsigned numTrailingRecords = 0;
+
+  // Each extra string emitted below needs to update the trailing record
+  // count here.
+  if (!g.asmName().empty()) {
+    ++numTrailingRecords;
+
+    // Record asmname mapping.
+    if (g.asmName() != g.getName()) {
+      AsmNameTable[g.asmName()] = g.getName();
+    }
+  }
+  if (!g.section().empty())
+    ++numTrailingRecords;
+
   SILGlobalVarLayout::emitRecord(Out, ScratchRecord,
                                  SILAbbrCodes[SILGlobalVarLayout::Code],
                                  toStableSILLinkage(g.getLinkage()),
                                  (unsigned)g.getSerializedKind(),
                                  (unsigned)!g.isDefinition(),
                                  (unsigned)g.isLet(),
-                                 TyID, dID);
+                                 (unsigned)g.markedAsUsed(),
+                                 g.codeGenerationModel()
+                                     ? (static_cast<unsigned>(*g.codeGenerationModel()) + 1)
+                                     : 0,
+                                 numTrailingRecords,
+                                 TyID, dID, parentModuleID);
+
+  writeExtraStringIfNonEmpty(ExtraStringFlavor::AsmName, g.asmName());
+  writeExtraStringIfNonEmpty(ExtraStringFlavor::Section, g.section());
 
   // Don't emit the initializer instructions if not marked as "serialized".
   if (!g.isAnySerialized())
@@ -3142,9 +3466,12 @@ void SILSerializer::writeSILGlobalVar(const SILGlobalVariable &g) {
 }
 
 void SILSerializer::writeSILVTable(const SILVTable &vt) {
+  auto &astContext = vt.getClass()->getASTContext();
   // Do not emit vtables for non-public classes unless everything has to be
   // serialized.
-  if (!ShouldSerializeAll &&
+  if (!Options.SerializeAllSIL &&
+      // In Embedded we should serialize everything.
+      !astContext.LangOpts.hasFeature(Feature::Embedded) &&
       vt.getClass()->getEffectiveAccess() < swift::AccessLevel::Package)
     return;
 
@@ -3153,7 +3480,7 @@ void SILSerializer::writeSILVTable(const SILVTable &vt) {
 
   // Use the mangled name of the class as a key to distinguish between classes
   // which have the same name (but are in different contexts).
-  Mangle::ASTMangler mangler(vt.getClass()->getASTContext());
+  Mangle::ASTMangler mangler(astContext);
   std::string mangledClassName = mangler.mangleNominalType(vt.getClass());
   size_t nameLength = mangledClassName.size();
   char *stringStorage = (char *)StringTable.Allocate(nameLength, 1);
@@ -3166,11 +3493,27 @@ void SILSerializer::writeSILVTable(const SILVTable &vt) {
                            S.addDeclRef(vt.getClass()),
                            (unsigned)vt.getSerializedKind());
 
+  for (auto confEntry : vt.getConformances()) {
+    if (confEntry.hasConformance()) {
+      auto confID = S.addConformanceRef(confEntry.getConformance());
+      VTableConformanceEntry::emitRecord(
+        Out, ScratchRecord,
+        SILAbbrCodes[VTableConformanceEntry::Code],
+        confID);
+    } else {
+      auto protoID = S.addDeclRef(confEntry.getProtocol());
+      VTableNoConformanceEntry::emitRecord(
+        Out, ScratchRecord,
+        SILAbbrCodes[VTableNoConformanceEntry::Code],
+        protoID);
+    }
+  }
+
   for (auto &entry : vt.getEntries()) {
     SmallVector<uint64_t, 4> ListOfValues;
     SILFunction *impl = entry.getImplementation();
 
-    if (ShouldSerializeAll ||
+    if (Options.SerializeAllSIL ||
         (vt.isAnySerialized() &&
          impl->hasValidLinkageForFragileRef(vt.getSerializedKind()))) {
       handleSILDeclRef(S, entry.getMethod(), ListOfValues);
@@ -3188,18 +3531,15 @@ void SILSerializer::writeSILVTable(const SILVTable &vt) {
 }
 
 void SILSerializer::writeSILMoveOnlyDeinit(const SILMoveOnlyDeinit &deinit) {
-  // Do not emit deinit for non-public nominal types unless everything has to be
-  // serialized.
-  if (!ShouldSerializeAll && deinit.getNominalDecl()->getEffectiveAccess() <
-                                 swift::AccessLevel::Package)
-    return;
-
   SILFunction *impl = deinit.getImplementation();
-  if (!ShouldSerializeAll &&
+  if (!Options.SerializeAllSIL &&
       // Package CMO for MoveOnlyDeinit is not supported so
       // pass the IsSerialized argument to keep the behavior
       // consistent with or without the optimization.
       !impl->hasValidLinkageForFragileRef(IsSerialized))
+    return;
+
+  if (deinit.isSpecialized())
     return;
 
   // Use the mangled name of the class as a key to distinguish between classes
@@ -3225,15 +3565,15 @@ void SILSerializer::writeSILMoveOnlyDeinit(const SILMoveOnlyDeinit &deinit) {
 
 void SILSerializer::writeSILProperty(const SILProperty &prop) {
   PropertyOffset.push_back(Out.GetCurrentBitNo());
-  
+
   SmallVector<uint64_t, 4> componentValues;
-  
+
   if (auto component = prop.getComponent()) {
     writeKeyPathPatternComponent(*component, componentValues);
   } else {
     componentValues.push_back((unsigned)KeyPathComponentKindEncoding::Trivial);
   }
-  
+
   PropertyLayout::emitRecord(
     Out, ScratchRecord,
     SILAbbrCodes[PropertyLayout::Code],
@@ -3243,8 +3583,6 @@ void SILSerializer::writeSILProperty(const SILProperty &prop) {
 }
 
 void SILSerializer::writeSourceLoc(SILLocation Loc, const SourceManager &SM) {
-  auto SLoc = Loc.getSourceLoc();
-  auto OpaquePtr = SLoc.getOpaquePointerValue();
   uint8_t LocationKind;
   switch(Loc.getKind()) {
     case SILLocation::ReturnKind:
@@ -3262,6 +3600,14 @@ void SILSerializer::writeSourceLoc(SILLocation Loc, const SourceManager &SM) {
       break;
   }
 
+  const void *OpaquePtr = Loc.isFilenameAndLocation()
+                              ? Loc.getFilenameAndLocation()
+                              : Loc.getSourceLoc().getOpaquePointerValue();
+  if (!OpaquePtr) {
+    // Emit an empty source loc reference.
+    SourceLocRefLayout::emitRecord(Out, ScratchRecord, SILAbbrCodes[SourceLocRefLayout::Code], 0, 0, (unsigned)0);
+    return;
+  }
   if (SourceLocMap.find(OpaquePtr) != SourceLocMap.end()) {
     SourceLocRefLayout::emitRecord(Out, ScratchRecord,
                                    SILAbbrCodes[SourceLocRefLayout::Code],
@@ -3269,22 +3615,138 @@ void SILSerializer::writeSourceLoc(SILLocation Loc, const SourceManager &SM) {
     return;
   }
 
-  ValueID Row = 0;
-  ValueID Column = 0;
-  ValueID FNameID = 0;
-
-  if (!SLoc.isValid()) {
-    //emit empty source loc
-    SourceLocRefLayout::emitRecord(Out, ScratchRecord, SILAbbrCodes[SourceLocRefLayout::Code], 0, 0, (unsigned)0);
-    return;
-  }
-
-  std::tie(Row, Column) = SM.getPresumedLineAndColumnForLoc(SLoc);
-  FNameID = S.addUniquedStringRef(SM.getDisplayNameForLoc(SLoc));
+  auto Encoded = encodeLoc(Loc, SM);
   SourceLocMap.insert({OpaquePtr, SourceLocMap.size() + 1});
   SourceLocLayout::emitRecord(Out, ScratchRecord,
-                              SILAbbrCodes[SourceLocLayout::Code], Row, Column,
-                              FNameID, LocationKind, (unsigned)Loc.isImplicit());
+                              SILAbbrCodes[SourceLocLayout::Code],
+                              Encoded.Line, Encoded.Column, Encoded.FNameID,
+                              LocationKind, (unsigned)Loc.isImplicit());
+}
+
+SILSerializer::EncodedLoc
+SILSerializer::encodeLoc(SILLocation Loc, const SourceManager &SM) {
+  SourceLoc SLoc = Loc.getSourceLoc();
+  if (SLoc.isValid()) {
+    auto LC = SM.getPresumedLineAndColumnForLoc(SLoc);
+    return EncodedLoc{LC.first, LC.second,
+                      S.addUniquedStringRef(SM.getDisplayNameForLoc(SLoc))};
+  }
+  // getSourceLoc produces an empty SourceLoc for FilenameAndLocation, so this
+  // needs to be handled separately. rdar://25225083.
+  if (Loc.isFilenameAndLocation()) {
+    auto FNameLoc = Loc.getFilenameAndLocation();
+    return EncodedLoc{FNameLoc->line, FNameLoc->column,
+                      S.addUniquedStringRef(FNameLoc->filename)};
+  }
+  return EncodedLoc{0, 0, 0};
+}
+
+void SILSerializer::writeApplyArgLocs(ApplySite AS, const SourceManager &SM) {
+  if (!Options.SerializeDebugInfoSIL)
+    return;
+
+  // Per the in-memory invariant, an apply either has trailing per-argument
+  // location storage (every slot a valid SILLocation) or none at all. The
+  // SILInstApplyLayout HasArgumentLocs bit captures which case applies; we
+  // only emit the trailing records when storage is present.
+  auto argLocs = AS.getArgumentLocs();
+  if (!argLocs)
+    return;
+
+  assert(argLocs->size() == AS.getNumArguments() &&
+         "argLocs storage must be parallel to args when present");
+
+  // Emit one SIL_SOURCE_LOC / SIL_SOURCE_LOC_REF record per argument, in
+  // argument order. The SILInstApplyLayout HasArgumentLocs bit on the
+  // preceding apply record signals the deserializer to consume exactly
+  // NumCallArguments such records inline. Reuses writeSourceLoc so per-
+  // argument locations share the same encoding (and OpaquePtr-based
+  // cache) as instruction debug-loc overrides.
+  for (auto loc : *argLocs)
+    writeSourceLoc(loc, SM);
+}
+
+void SILSerializer::writeExtraStringIfNonEmpty(
+    ExtraStringFlavor flavor, StringRef string) {
+  if (string.empty())
+    return;
+
+  SILExtraStringLayout::emitRecord(
+      Out, ScratchRecord, SILAbbrCodes[SILExtraStringLayout::Code],
+      static_cast<uint8_t>(flavor), string);
+}
+
+void SILSerializer::writeDebugVariable(const SILInstruction &SI,
+                                       std::optional<SILDebugVariable> DebugVar,
+                                       unsigned attrs,
+                                       SmallVectorImpl<uint64_t> &ListOfValues) {
+  unsigned DebugVarTypeCategory = 0;
+  const SILDebugScope *ScopeToWrite = nullptr;
+  auto &SM = SI.getFunction()->getModule().getSourceManager();
+
+  if (DebugVar) {
+    // Is a DebugVariable being serialized.
+    attrs |= 1 << 3;
+    attrs |= DebugVar->isLet() << 4;
+
+    ListOfValues.push_back(S.addUniquedStringRef(DebugVar->Name));
+    ListOfValues.push_back(DebugVar->ArgNo);
+
+    if (DebugVar->Type.has_value()) {
+      attrs |= 1 << 5;
+      ListOfValues.push_back(S.addTypeRef(DebugVar->Type->getRawASTType()));
+      DebugVarTypeCategory = (unsigned)DebugVar->Type->getCategory();
+    }
+
+    if (DebugVar->Scope) {
+      attrs |= 1 << 6;
+      ScopeToWrite = DebugVar->Scope;
+    }
+
+    if (DebugVar->Loc) {
+      auto Encoded = encodeLoc(*DebugVar->Loc, SM);
+      attrs |= 1 << 7;
+      ListOfValues.push_back(Encoded.Line);
+      ListOfValues.push_back(Encoded.Column);
+      ListOfValues.push_back(Encoded.FNameID);
+    }
+
+    for (auto &Expr : DebugVar->DIExpr.elements()) {
+      attrs |= 1 << 8;
+      ListOfValues.push_back(Expr.getKind());
+      switch (Expr.getKind()) {
+      case SILDIExprElement::Kind::OperatorKind:
+        ListOfValues.push_back((unsigned)Expr.getAsOperator());
+        break;
+      case SILDIExprElement::Kind::DeclKind:
+        ListOfValues.push_back(S.addDeclRef(Expr.getAsDecl()));
+        break;
+      case SILDIExprElement::Kind::ConstIntKind: {
+        llvm::SmallString<10> Str;
+        APInt(64, Expr.getAsConstInt().value()).toStringUnsigned(Str);
+        ListOfValues.push_back(S.addUniquedStringRef(Str));
+        break;
+      }
+      case SILDIExprElement::Kind::TypeKind:
+        ListOfValues.push_back(S.addTypeRef(Expr.getAsType()));
+      }
+    }
+  }
+  SILDebugValueLayout::emitRecord(
+      Out, ScratchRecord, SILAbbrCodes[SILDebugValueLayout::Code],
+      DebugVarTypeCategory, attrs, ListOfValues);
+
+  if (ScopeToWrite) {
+    writeDebugScopes(ScopeToWrite, SM);
+    // Add a delimiter record since debug scope records are read by the
+    // deserializer in a loop until the first non debug scope record is
+    // found. As a result, the deserializer might read debug scopes of
+    // subsequent instructions while deserializing scopes for the current
+    // instruction.
+    // TODO: Maybe add a bit to the debug scope layout to mark the ending.
+    DebugValueDelimiterLayout::emitRecord(
+        Out, ScratchRecord, SILAbbrCodes[DebugValueDelimiterLayout::Code]);
+  }
 }
 
 void SILSerializer::writeDebugScopes(const SILDebugScope *Scope,
@@ -3310,13 +3772,13 @@ void SILSerializer::writeDebugScopes(const SILDebugScope *Scope,
 
   // A debug scope's parent can either be a function or a debug scope.
   // Handle both cases appropriately.
-  if (Scope->Parent.is<const SILDebugScope *>()) {
-    auto Parent = Scope->Parent.get<const SILDebugScope *>();
+  if (isa<const SILDebugScope *>(Scope->Parent)) {
+    auto Parent = cast<const SILDebugScope *>(Scope->Parent);
     if (DebugScopeMap.find(Parent) == DebugScopeMap.end())
       writeDebugScopes(Parent, SM);
     ParentID = DebugScopeMap[Parent];
   } else {
-    const SILFunction *ParentFn = Scope->Parent.get<SILFunction *>();
+    const SILFunction *ParentFn = cast<SILFunction *>(Scope->Parent);
     assert(ParentFn);
     isFuncParent = true;
     FuncsToEmitDebug.insert(ParentFn);
@@ -3330,33 +3792,27 @@ void SILSerializer::writeDebugScopes(const SILDebugScope *Scope,
     InlinedID = DebugScopeMap[Inlined];
   }
 
-  SourceLoc SLoc = Scope->getLoc().getSourceLoc();
-
-  ValueID Row = 0;
-  ValueID Column = 0;
-  ValueID FNameID = 0;
   // TODO: we can emit SourceLocRef here
-  if (SLoc.isValid()) {
-    std::tie(Row, Column) = SM.getPresumedLineAndColumnForLoc(SLoc);
-    FNameID = S.addUniquedStringRef(SM.getDisplayNameForLoc(SLoc));
-  } else if (Scope->Loc.isFilenameAndLocation()) {
-    // getSourceLoc produces an empty SourceLoc for FilenameAndLocation, so
-    // this needs to be handled separately. rdar://25225083.
-    auto FNameLoc = Scope->Loc.getFilenameAndLocation();
-    Row = FNameLoc->line;
-    Column = FNameLoc->column;
-    FNameID = S.addUniquedStringRef(FNameLoc->filename);
-  }
+  auto Encoded = encodeLoc(Scope->getLoc(), SM);
+  ValueID Line = Encoded.Line;
+  ValueID Column = Encoded.Column;
+  ValueID FNameID = Encoded.FNameID;
 
   DebugScopeMap.insert({Scope, DebugScopeMap.size() + 1});
 
   SILDebugScopeLayout::emitRecord(
       Out, ScratchRecord, SILAbbrCodes[SILDebugScopeLayout::Code], isFuncParent,
-      ParentID, InlinedID, Row, Column, FNameID, ParentType,
+      ParentID, InlinedID, Line, Column, FNameID, ParentType,
       (unsigned)ParentCat);
 }
 
 void SILSerializer::writeSILWitnessTable(const SILWitnessTable &wt) {
+  if (Options.SkipImplementationOnlyDecls &&
+      wt.getConformingNominal()->getAttrs().hasAttribute<
+        ImplementationOnlyAttr>()) {
+    return;
+  }
+
   WitnessTableList[wt.getName()] = NextWitnessTableID++;
   WitnessTableOffset.push_back(Out.GetCurrentBitNo());
 
@@ -3554,7 +4010,7 @@ void SILSerializer::writeSILDifferentiabilityWitness(
   DifferentiabilityWitnessLayout::emitRecord(
       Out, ScratchRecord, SILAbbrCodes[DifferentiabilityWitnessLayout::Code],
       addSILFunctionRef(original), toStableSILLinkage(dw.getLinkage()),
-      dw.isDeclaration(), dw.isSerialized(),
+      dw.isDeclaration(), dw.isSerialized(), dw.isDefault(),
       toStableDifferentiabilityKind(dw.getKind()),
       S.addGenericSignatureRef(dw.getDerivativeGenericSignature()), jvpID,
       vjpID, dw.getParameterIndices()->getNumIndices(),
@@ -3574,8 +4030,12 @@ bool SILSerializer::shouldEmitFunctionBody(const SILFunction *F,
   if (F->isAvailableExternally())
     return false;
 
+  // Don't serialize the body if the client can never see it.
+  if (F->isNeverEmitIntoClient())
+    return false;
+
   // If we are asked to serialize everything, go ahead and do it.
-  if (ShouldSerializeAll)
+  if (Options.SerializeAllSIL)
     return true;
 
   // If F is serialized, we should always emit its body.
@@ -3627,6 +4087,8 @@ void SILSerializer::writeSILBlock(const SILModule *SILMod) {
 
   registerSILAbbr<VTableLayout>();
   registerSILAbbr<VTableEntryLayout>();
+  registerSILAbbr<VTableConformanceEntry>();
+  registerSILAbbr<VTableNoConformanceEntry>();
   registerSILAbbr<MoveOnlyDeinitLayout>();
   registerSILAbbr<SILGlobalVarLayout>();
   registerSILAbbr<WitnessTableLayout>();
@@ -3647,6 +4109,18 @@ void SILSerializer::writeSILBlock(const SILModule *SILMod) {
   registerSILAbbr<SourceLocLayout>();
   registerSILAbbr<SourceLocRefLayout>();
   registerSILAbbr<DebugValueDelimiterLayout>();
+  registerSILAbbr<SILDebugReconstructionBlockLayout>();
+  registerSILAbbr<SILExtraStringLayout>();
+
+  // The stage floor must lead the block. The deserializer reads it straight
+  // after the abbrevs, before it jumps to any per-entity offset.
+  //
+  // Emit it unabbreviated. The block declares a 6-bit abbrev width, and the
+  // registrations above already reach ID 63, so a further abbrev would not
+  // encode. One record per module gains nothing from one anyway.
+  ScratchRecord.clear();
+  ScratchRecord.push_back(unsigned(SILMod->getStageFloor()));
+  Out.EmitRecord(unsigned(SIL_STAGE), ScratchRecord);
 
   // Write out VTables first because it may require serializations of
   // non-transparent SILFunctions (body is not needed).
@@ -3654,13 +4128,13 @@ void SILSerializer::writeSILBlock(const SILModule *SILMod) {
   // serialize everything.
   // FIXME: Resilience: could write out vtable for fragile classes.
   for (const auto &vt : SILMod->getVTables()) {
-    if ((ShouldSerializeAll || vt->isAnySerialized()) &&
+    if ((Options.SerializeAllSIL || vt->isAnySerialized()) &&
         SILMod->shouldSerializeEntitiesAssociatedWithDeclContext(vt->getClass()))
       writeSILVTable(*vt);
   }
 
   for (const auto &deinit : SILMod->getMoveOnlyDeinits()) {
-    if ((ShouldSerializeAll || deinit->isAnySerialized()) &&
+    if ((Options.SerializeAllSIL || deinit->isAnySerialized()) &&
         SILMod->shouldSerializeEntitiesAssociatedWithDeclContext(
             deinit->getNominalDecl()))
       writeSILMoveOnlyDeinit(*deinit);
@@ -3668,7 +4142,7 @@ void SILSerializer::writeSILBlock(const SILModule *SILMod) {
 
   // Write out property descriptors.
   for (const SILProperty &prop : SILMod->getPropertyList()) {
-    if ((ShouldSerializeAll || prop.isAnySerialized()) &&
+    if ((Options.SerializeAllSIL || prop.isAnySerialized()) &&
         SILMod->shouldSerializeEntitiesAssociatedWithDeclContext(
                                      prop.getDecl()->getInnermostDeclContext()))
       writeSILProperty(prop);
@@ -3676,7 +4150,7 @@ void SILSerializer::writeSILBlock(const SILModule *SILMod) {
 
   // Write out fragile WitnessTables.
   for (const SILWitnessTable &wt : SILMod->getWitnessTables()) {
-    if ((ShouldSerializeAll || wt.isAnySerialized()) &&
+    if ((Options.SerializeAllSIL || wt.isAnySerialized()) &&
         SILMod->shouldSerializeEntitiesAssociatedWithDeclContext(
                                          wt.getConformance()->getDeclContext()))
       writeSILWitnessTable(wt);
@@ -3700,7 +4174,7 @@ void SILSerializer::writeSILBlock(const SILModule *SILMod) {
 
   // Add global variables that must be emitted to the list.
   for (const SILGlobalVariable &g : SILMod->getSILGlobals()) {
-    if (g.isAnySerialized() || ShouldSerializeAll)
+    if (g.isAnySerialized() || Options.SerializeAllSIL)
       addReferencedGlobalVariable(&g);
   }
 
@@ -3734,7 +4208,7 @@ void SILSerializer::writeSILBlock(const SILModule *SILMod) {
     // TODO(TF-893): Consider checking
     // `SILMod->shouldSerializeEntitiesAssociatedWithDeclContext` on the JVP/VJP
     // functions.
-    if ((ShouldSerializeAll || diffWitness.isSerialized()))
+    if ((Options.SerializeAllSIL || diffWitness.isSerialized()))
       DifferentiabilityWitnessesToEmit.insert(&diffWitness);
   }
   for (auto *diffWitness : DifferentiabilityWitnessesToEmit)
@@ -3747,6 +4221,8 @@ void SILSerializer::writeSILBlock(const SILModule *SILMod) {
   // Now write function declarations for every function we've
   // emitted a reference to without emitting a function body for.
   auto resilience = SILMod->getSwiftModule()->getResilienceStrategy();
+  bool isEmbedded =
+      SILMod->getASTContext().LangOpts.hasFeature(Feature::Embedded);
   for (const SILFunction &F : *SILMod) {
     auto iter = FuncsToEmit.find(&F);
     if (iter != FuncsToEmit.end()) {
@@ -3758,7 +4234,9 @@ void SILSerializer::writeSILBlock(const SILModule *SILMod) {
       }
     } else if (F.getLinkage() == SILLinkage::Public &&
                resilience != ResilienceStrategy::Resilient &&
-               F.hasArgumentEffects()) {
+               F.hasArgumentEffects() &&
+               !(isEmbedded && F.isSpecialization() &&
+                 !F.isExportedSpecialization())) {
       writeSILFunction(F, true);
     }
   }
@@ -3785,11 +4263,10 @@ void SILSerializer::writeSILModule(const SILModule *SILMod) {
   writeIndexTables();
 }
 
-void Serializer::writeSIL(const SILModule *SILMod, bool serializeAllSIL,
-                          bool serializeDebugInfo) {
+void Serializer::writeSIL(const SILModule *SILMod) {
   if (!SILMod)
     return;
 
-  SILSerializer SILSer(*this, Out, serializeAllSIL, serializeDebugInfo);
+  SILSerializer SILSer(*this, Out, Options);
   SILSer.writeSILModule(SILMod);
 }

@@ -1,5 +1,5 @@
 // REQUIRES: no_asan
-// UNSUPPORTED: OS=linux-android, OS=linux-androideabi
+// UNSUPPORTED: OS=wasip1, OS=emscripten
 // RUN: %empty-directory(%t)
 import _Differentiation
 
@@ -14,4 +14,3 @@ import _Differentiation
 // CHECK: TypesToReflect.HasAutoDiffTypes
 // CHECK: aFunction: @differentiable(reverse) (Swift.Float) -> Swift.Float
 // CHECK: (function differentiable=reverse
-

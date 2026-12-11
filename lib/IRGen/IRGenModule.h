@@ -29,7 +29,6 @@
 #include "swift/AST/ReferenceCounting.h"
 #include "swift/AST/SourceFile.h"
 #include "swift/AST/SynthesizedFileUnit.h"
-#include "swift/Basic/ClusteredBitVector.h"
 #include "swift/Basic/LLVM.h"
 #include "swift/Basic/OptimizationMode.h"
 #include "swift/Basic/SuccessorMap.h"
@@ -40,7 +39,6 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/Hashing.h"
-#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -53,6 +51,7 @@
 #include "llvm/Target/TargetMachine.h"
 
 #include <atomic>
+#include "swift/Basic/ClusteredBitVector.h"
 
 namespace llvm {
   class Constant;
@@ -228,6 +227,10 @@ private:
   // It is used if a function has no source-file association.
   llvm::DenseMap<SILFunction *, IRGenModule *> DefaultIGMForFunction;
 
+  // Stores the IGM from which a global variable is referenced the first time.
+  // It is used if a global variable has no source-file association.
+  llvm::DenseMap<SILGlobalVariable *, IRGenModule *> DefaultIGMForGlobalVariable;
+
   // The IGMs where specializations of functions are emitted. The key is the
   // non-specialized function.
   // Storing all specializations of a function in the same IGM increases the
@@ -245,6 +248,10 @@ private:
 
   /// A map recording if metadata can be emitted lazily for each nominal type.
   llvm::DenseMap<TypeDecl *, bool> HasLazyMetadata;
+
+  /// The class methods that introduce a vtable slot that the generated C++
+  /// header may dispatch through, computed on first use.
+  std::optional<llvm::DenseSet<SILDeclRef>> CxxHeaderDispatchedMethods;
 
   struct LazyTypeGlobalsInfo {
     /// Is there a use of the type metadata?
@@ -314,6 +321,17 @@ private:
 public:
   /// The set of eagerly emitted opaque types.
   llvm::SmallPtrSet<OpaqueTypeDecl *, 4> EmittedNonLazyOpaqueTypeDecls;
+
+  /// Opaque types to be emitted into a different IGM; see emitOpaqueTypeDecl.
+  /// emitLazyDefinitions() emits them with getGenModuleForOpaqueType() current.
+  llvm::SmallVector<OpaqueTypeDecl *, 4> DeferredOpaqueTypeDecls;
+
+  /// A record of all ExtensionDescriptors emitted for protocol-to-protocol
+  /// conformances, as two such LinkEntity's can be unequal
+  /// (point to different extensions of the same protocol) but name the same
+  /// symbol ultimately, because the two extensions may have the same
+  /// generic signature, etc.
+  llvm::DenseSet<ExtensionDecl*> AllConformanceOfProtocolExtensionDescriptors;
 private:
 
   /// The queue of lazy field metadata records to emit.
@@ -327,6 +345,13 @@ private:
   /// The queue of SIL functions to emit.
   llvm::SmallVector<SILFunction *, 4> LazyFunctionDefinitions;
 
+  /// SIL global variables that have already been lazily emitted, or are
+  /// queued up.
+  llvm::SmallPtrSet<SILGlobalVariable *, 4> LazilyEmittedGlobalVariables;
+
+  /// The queue of SIL global variables to emit.
+  llvm::SmallVector<SILGlobalVariable *, 4> LazyGlobalVariables;
+
   /// Witness tables that have already been lazily emitted, or are queued up.
   llvm::SmallPtrSet<SILWitnessTable *, 4> LazilyEmittedWitnessTables;
 
@@ -338,8 +363,9 @@ private:
   llvm::SmallPtrSet<TypeBase *, 4> LazilyEmittedClassMetadata;
 
   llvm::SmallVector<CanType, 4> LazySpecializedClassMetadata;
+  llvm::SmallVector<CanType, 4> LazySpecializedValueMetadata;
 
-  llvm::SmallPtrSet<TypeBase *, 4> LazilyEmittedSpecializedClassMetadata;
+  llvm::SmallPtrSet<TypeBase *, 4> LazilyEmittedSpecializedMetadata;
 
   llvm::SmallVector<ClassDecl *, 4> ClassesForEagerInitialization;
 
@@ -351,12 +377,16 @@ private:
 
   /// The queue of IRGenModules for multi-threaded compilation.
   SmallVector<IRGenModule *, 8> Queue;
+
+  /// ObjectStore for MCCAS backend if used.
+  std::shared_ptr<llvm::cas::ObjectStore> CAS;
   
   std::atomic<int> QueueIndex;
   
   friend class CurrentIGMPtr;
 public:
-  explicit IRGenerator(const IRGenOptions &opts, SILModule &module);
+  explicit IRGenerator(const IRGenOptions &opts, SILModule &module,
+                       std::shared_ptr<llvm::cas::ObjectStore> CAS = nullptr);
 
   /// Attempt to create an llvm::TargetMachine for the current target.
   std::unique_ptr<llvm::TargetMachine> createTargetMachine();
@@ -382,11 +412,21 @@ public:
   /// be determined, returns the primary IRGenModule.
   IRGenModule *getGenModule(DeclContext *ctxt);
 
+  /// Get the IRGenModule into which an opaque type's descriptor and descriptor
+  /// accessor are emitted.
+  IRGenModule *getGenModuleForOpaqueType(const OpaqueTypeDecl *opaque);
+
   /// Get an IRGenModule for a function.
   /// Returns the IRGenModule of the containing source file, or if this cannot
   /// be determined, returns the IGM from which the function is referenced the
   /// first time.
   IRGenModule *getGenModule(SILFunction *f);
+
+  /// Get an IRGenModule for a global variable.
+  /// Returns the IRGenModule of the containing source file, or if this cannot
+  /// be determined, returns the IGM from which the global variable is
+  /// referenced the first time.
+  IRGenModule *getGenModule(SILGlobalVariable *v);
 
   /// Returns the primary IRGenModule. This is the first added IRGenModule.
   /// It is used for everything which cannot be correlated to a specific source
@@ -449,12 +489,19 @@ public:
   /// protocols which are always emitted eagerly.
   bool hasLazyMetadata(TypeDecl *type);
 
+  /// Whether the generated C++ header may dispatch through the vtable slot
+  /// that \p method introduces, because it may call the method or one of its
+  /// overrides.
+  bool mayDispatchFromCxxHeader(SILDeclRef method);
+
   /// Emit everything which is reachable from already emitted IR.
   void emitLazyDefinitions();
 
   void addLazyFunction(SILFunction *f);
 
-  void addDynamicReplacement(SILFunction *f) { DynamicReplacements.insert(f); }
+  void addLazyGlobalVariable(SILGlobalVariable *v);
+
+  void addDynamicReplacement(SILFunction *f);
 
   void forceLocalEmitOfLazyFunction(SILFunction *f) {
     DefaultIGMForFunction[f] = CurrentIGM;
@@ -490,6 +537,7 @@ public:
 
   void noteUseOfClassMetadata(CanType classType);
   void noteUseOfSpecializedClassMetadata(CanType classType);
+  void noteUseOfSpecializedValueMetadata(CanType valueType);
 
   void noteUseOfTypeMetadata(NominalTypeDecl *type) {
     noteUseOfTypeGlobals(type, true, RequireMetadata);
@@ -623,15 +671,22 @@ private:
   std::string FunctionName;
 
   bool IsDistributed: 1;
+  bool HasLeadingImplicitActorIsolationParameter : 1;
 
   CanSILFunctionType Type;
   llvm::Constant *Address;
 
   explicit AccessibleFunction(std::string recordName, std::string funcName,
-                              bool isDistributed, CanSILFunctionType type,
-                              llvm::Constant *addr)
+                              bool isDistributed,
+                              bool hasLeadingImplicitActorIsolationParameter,
+                              CanSILFunctionType type, llvm::Constant *addr)
       : RecordName(recordName), FunctionName(funcName),
-        IsDistributed(isDistributed), Type(type), Address(addr) {}
+        IsDistributed(isDistributed),
+        HasLeadingImplicitActorIsolationParameter(hasLeadingImplicitActorIsolationParameter),
+        Type(type), Address(addr) {
+    assert((!hasLeadingImplicitActorIsolationParameter || isDistributed) &&
+           "currently only distributed accessors can take an isolated actor parameter");
+  }
 
 public:
   StringRef getRecordName() const { return RecordName; }
@@ -639,15 +694,31 @@ public:
 
   bool isDistributed() const { return IsDistributed; }
 
+  bool hasLeadingImplicitActorIsolationParameter() const {
+    return HasLeadingImplicitActorIsolationParameter;
+  }
+
   CanSILFunctionType getType() const { return Type; }
 
   llvm::Constant *getAddress() const { return Address; }
 
   static AccessibleFunction forSILFunction(IRGenModule &IGM, SILFunction *func);
-  static AccessibleFunction forDistributed(std::string recordName,
-                                           std::string accessorName,
-                                           CanSILFunctionType type,
-                                           llvm::Constant *address);
+  static AccessibleFunction
+  forDistributed(std::string recordName, std::string accessorName,
+                 bool hasLeadingImplicitActorIsolationParameter,
+                 CanSILFunctionType type, llvm::Constant *address);
+};
+
+enum class CStringSectionType {
+  Default,
+  ObjCClassName,
+  ObjCMethodName,
+  ObjCMethodType,
+  OSLogString,
+  // Place all new section types above this line
+  NumTypes,
+  // Place all alias below this line
+  ObjCPropertyName = ObjCMethodName,
 };
 
 /// IRGenModule - Primary class for emitting IR for global declarations.
@@ -671,14 +742,14 @@ public:
   Lowering::TypeConverter &getSILTypes() const;
   SILModule &getSILModule() const { return IRGen.SIL; }
   const IRGenOptions &getOptions() const { return IRGen.Opts; }
-  SILModuleConventions silConv;
+  const SILAddressConventions silConv;
   ModuleDecl *ObjCModule = nullptr;
   ModuleDecl *ClangImporterModule = nullptr;
-  std::unique_ptr<llvm::raw_fd_ostream> RemarkStream;
 
   llvm::StringMap<ModuleDecl*> OriginalModules;
   llvm::SmallString<128> OutputFilename;
   llvm::SmallString<128> MainInputFilenameForDebugInfo;
+  llvm::SmallString<128> CacheKeyForJob;
 
   /// Order dependency -- TargetInfo must be initialized after Opts.
   const SwiftTargetInfo TargetInfo;
@@ -704,14 +775,11 @@ public:
   bool ShouldUseSwiftError;
 
   llvm::Type *VoidTy;                  /// void (usually {})
-  llvm::PointerType *PtrTy;            /// ptr
   llvm::IntegerType *Int1Ty;           /// i1
   llvm::IntegerType *Int8Ty;           /// i8
   llvm::IntegerType *Int16Ty;          /// i16
   llvm::IntegerType *Int32Ty;          /// i32
-  llvm::PointerType *Int32PtrTy;       /// i32 *
   llvm::IntegerType *RelativeAddressTy;
-  llvm::PointerType *RelativeAddressPtrTy;
   llvm::IntegerType *Int64Ty;          /// i64
   union {
     llvm::IntegerType *SizeTy;         /// usually i32 or i64
@@ -722,31 +790,77 @@ public:
     llvm::IntegerType *ProtocolDescriptorRefTy;
   };
   llvm::IntegerType *ObjCBoolTy;       /// i8 or i1
+
   union {
-    llvm::PointerType *Int8PtrTy;      /// i8*
-    llvm::PointerType *WitnessTableTy;
-    llvm::PointerType *ObjCSELTy;
-    llvm::PointerType *FunctionPtrTy;
+    llvm::PointerType *PtrTy; /// ptr
+
+    llvm::PointerType *BridgeObjectPtrTy; /// %swift.bridge*
     llvm::PointerType *CaptureDescriptorPtrTy;
+    llvm::PointerType *ContinuationAsyncContextPtrTy;
+    llvm::PointerType *CoroAllocationTy;
+    llvm::PointerType *CoroAllocatorPtrTy;
+    llvm::PointerType *CoroFunctionPointerPtrTy;
+    llvm::PointerType *DynamicReplacementLinkEntryPtrTy; /// %link_entry*
+    llvm::PointerType *DynamicReplacementsPtrTy;         /// { i8**, i8* }*
+    llvm::PointerType *ErrorPtrTy;                       /// %swift.error*
+    llvm::PointerType *FieldDescriptorPtrTy;
+    llvm::PointerType *FieldDescriptorPtrPtrTy;
+    llvm::PointerType *FullBoxMetadataPtrTy;  /// %swift.full_boxmetadata*
+    llvm::PointerType *FullHeapMetadataPtrTy; /// %swift.full_heapmetadata*
+    llvm::PointerType *FullTypeMetadataPtrTy; /// %swift.full_type*
+    llvm::PointerType *Int8PtrTy;      /// i8*
+    llvm::PointerType *Int8PtrPtrTy;   /// i8**
+    llvm::PointerType *Int32PtrTy;     /// i32 *
+    llvm::PointerType *ObjCBlockPtrTy; /// %objc_block*
+    llvm::PointerType *ObjCClassPtrTy; /// %objc_class*
+    llvm::PointerType *ObjCPtrTy;      /// %objc_object*
+    llvm::PointerType *ObjCSELTy;
+    llvm::PointerType *ObjCSuperPtrTy; /// %objc_super*
+    llvm::PointerType *OpaquePtrTy;    /// %swift.opaque*
+    llvm::PointerType *OpaqueTypeDescriptorPtrTy;
+    llvm::PointerType
+        *OpenedErrorTriplePtrTy; /// { %swift.opaque*, %swift.type*, i8** }*
+    llvm::PointerType *ProtocolConformanceDescriptorPtrTy;
+    llvm::PointerType *ProtocolDescriptorPtrTy; /// %swift.protocol*
+    llvm::PointerType *ProtocolRecordPtrTy;
+    llvm::PointerType *RelativeAddressPtrTy;
+    llvm::PointerType *RefCountedPtrTy; /// %swift.refcounted*
+#define CHECKED_REF_STORAGE(Name, ...)                                         \
+  llvm::PointerType *Name##ReferencePtrTy; /// %swift. #name _reference*
+#include "swift/AST/ReferenceStorage.def"
+    llvm::PointerType *SwiftAsyncLetPtrTy;
+    llvm::PointerType *SwiftContextPtrTy;
+    llvm::PointerType *SwiftJobPtrTy;
+    llvm::PointerType *SwiftTaskGroupPtrTy;
+    llvm::PointerType *SwiftTaskOptionRecordPtrTy;
+    llvm::PointerType *SwiftTaskPtrTy;
+    llvm::PointerType *AsyncFunctionPointerPtrTy;
+    llvm::PointerType *TaskContinuationFunctionPtrTy;
+    llvm::PointerType *TupleTypeMetadataPtrTy; /// %swift.tuple_type*
+    llvm::PointerType *TypeContextDescriptorPtrTy;
+    llvm::PointerType *TypeMetadataPtrTy;    /// %swift.type*
+    llvm::PointerType *TypeMetadataPtrPtrTy; /// %swift.type**
+    llvm::PointerType *TypeMetadataRecordPtrTy;
+    llvm::PointerType *UnknownRefCountedPtrTy;
+    llvm::PointerType *WitnessTablePtrTy;
+    llvm::PointerType *WitnessTablePtrPtrTy; /// i8***
+    llvm::PointerType *WitnessTableTy;
   };
   union {
-    llvm::PointerType *Int8PtrPtrTy;   /// i8**
-    llvm::PointerType *WitnessTablePtrTy;
+    llvm::PointerType *FunctionPtrTy;
+    llvm::PointerType *Int8ProgramSpacePtrTy; /// i8* in same address space as programs
   };
+
   llvm::StructType *RefCountedStructTy;/// %swift.refcounted = type { ... }
   Size RefCountedStructSize;           /// sizeof(%swift.refcounted)
-  llvm::PointerType *RefCountedPtrTy;  /// %swift.refcounted*
 #define CHECKED_REF_STORAGE(Name, ...)                                         \
-  llvm::StructType *Name##ReferenceStructTy;                                   \
-  llvm::PointerType *Name##ReferencePtrTy; /// %swift. #name _reference*
+  llvm::StructType *Name##ReferenceStructTy; /// %swift. #name _reference
 #include "swift/AST/ReferenceStorage.def"
   llvm::Constant *RefCountedNull;      /// %swift.refcounted* null
   llvm::StructType *FunctionPairTy;    /// { i8*, %swift.refcounted* }
   llvm::StructType *NoEscapeFunctionPairTy;    /// { i8*, %swift.opaque* }
   llvm::FunctionType *DeallocatingDtorTy; /// void (%swift.refcounted*)
   llvm::StructType *TypeMetadataStructTy; /// %swift.type = type { ... }
-  llvm::PointerType *TypeMetadataPtrTy;/// %swift.type*
-  llvm::PointerType *TypeMetadataPtrPtrTy; /// %swift.type**
   union {
     llvm::StructType *TypeMetadataResponseTy;   /// { %swift.type*, iSize }
     llvm::StructType *TypeMetadataDependencyTy; /// { %swift.type*, iSize }
@@ -755,63 +869,37 @@ public:
   llvm::StructType *FullTypeLayoutTy;  /// %swift.full_type_layout = { ... }
   llvm::StructType *TypeLayoutTy;  /// %swift.type_layout = { ... }
   llvm::StructType *TupleTypeMetadataTy;     /// %swift.tuple_type
-  llvm::PointerType *TupleTypeMetadataPtrTy; /// %swift.tuple_type*
   llvm::StructType *FullHeapMetadataStructTy; /// %swift.full_heapmetadata = type { ... }
-  llvm::PointerType *FullHeapMetadataPtrTy;/// %swift.full_heapmetadata*
   llvm::StructType *FullBoxMetadataStructTy; /// %swift.full_boxmetadata = type { ... }
-  llvm::PointerType *FullBoxMetadataPtrTy;/// %swift.full_boxmetadata*
+  llvm::StructType *EmbeddedExistentialsMetadataStructTy;
   llvm::StructType *FullTypeMetadataStructTy; /// %swift.full_type = type { ... }
   llvm::StructType *FullExistentialTypeMetadataStructTy; /// %swift.full_existential_type = type { ... }
-  llvm::PointerType *FullTypeMetadataPtrTy;/// %swift.full_type*
   llvm::StructType *FullForeignTypeMetadataStructTy; /// %swift.full_foreign_type = type { ... }
   llvm::StructType *ProtocolDescriptorStructTy; /// %swift.protocol = type { ... }
-  llvm::PointerType *ProtocolDescriptorPtrTy; /// %swift.protocol*
   llvm::StructType *ProtocolRequirementStructTy; /// %swift.protocol_requirement
-  union {
-    llvm::PointerType *ObjCPtrTy;      /// %objc_object*
-    llvm::PointerType *UnknownRefCountedPtrTy;
-  };
-  llvm::PointerType *BridgeObjectPtrTy;/// %swift.bridge*
   llvm::StructType *OpaqueTy;          /// %swift.opaque
-  llvm::PointerType *OpaquePtrTy;      /// %swift.opaque*
   llvm::StructType *ObjCClassStructTy; /// %objc_class
-  llvm::PointerType *ObjCClassPtrTy;   /// %objc_class*
   llvm::StructType *ObjCSuperStructTy; /// %objc_super
-  llvm::PointerType *ObjCSuperPtrTy;   /// %objc_super*
   llvm::StructType *ObjCBlockStructTy; /// %objc_block
-  llvm::PointerType *ObjCBlockPtrTy;   /// %objc_block*
   llvm::FunctionType *ObjCUpdateCallbackTy;
   llvm::StructType *ObjCFullResilientClassStubTy;   /// %objc_full_class_stub
   llvm::StructType *ObjCResilientClassStubTy;   /// %objc_class_stub
   llvm::StructType *ProtocolRecordTy;
-  llvm::PointerType *ProtocolRecordPtrTy;
   llvm::StructType *ProtocolConformanceDescriptorTy;
-  llvm::PointerType *ProtocolConformanceDescriptorPtrTy;
   llvm::StructType *TypeContextDescriptorTy;
-  llvm::PointerType *TypeContextDescriptorPtrTy;
   llvm::StructType *ClassContextDescriptorTy;
   llvm::StructType *MethodDescriptorStructTy; /// %swift.method_descriptor
   llvm::StructType *MethodOverrideDescriptorStructTy; /// %swift.method_override_descriptor
   llvm::StructType *MethodDefaultOverrideDescriptorStructTy; /// %swift.method_default_override_descriptor
   llvm::StructType *TypeMetadataRecordTy;
-  llvm::PointerType *TypeMetadataRecordPtrTy;
   llvm::StructType *FieldDescriptorTy;
-  llvm::PointerType *FieldDescriptorPtrTy;
-  llvm::PointerType *FieldDescriptorPtrPtrTy;
-  llvm::PointerType *ErrorPtrTy;       /// %swift.error*
   llvm::StructType *OpenedErrorTripleTy; /// { %swift.opaque*, %swift.type*, i8** }
-  llvm::PointerType *OpenedErrorTriplePtrTy; /// { %swift.opaque*, %swift.type*, i8** }*
-  llvm::PointerType *WitnessTablePtrPtrTy;   /// i8***
   llvm::StructType *OpaqueTypeDescriptorTy;
-  llvm::PointerType *OpaqueTypeDescriptorPtrTy;
   llvm::Type *FloatTy;
   llvm::Type *DoubleTy;
   llvm::StructType *DynamicReplacementsTy; // { i8**, i8* }
-  llvm::PointerType *DynamicReplacementsPtrTy;
 
   llvm::StructType *DynamicReplacementLinkEntryTy; // %link_entry = { i8*, %link_entry*}
-  llvm::PointerType
-      *DynamicReplacementLinkEntryPtrTy; // %link_entry*
   llvm::StructType *DynamicReplacementKeyTy; // { i32, i32}
 
   llvm::StructType *AccessibleFunctionRecordTy; // { i32*, i32*, i32*, i32}
@@ -822,12 +910,6 @@ public:
   llvm::StructType *SwiftTaskTy;
   llvm::StructType *SwiftJobTy;
   llvm::StructType *SwiftExecutorTy;
-  llvm::PointerType *AsyncFunctionPointerPtrTy;
-  llvm::PointerType *SwiftContextPtrTy;
-  llvm::PointerType *SwiftTaskPtrTy;
-  llvm::PointerType *SwiftAsyncLetPtrTy;
-  llvm::PointerType *SwiftTaskOptionRecordPtrTy;
-  llvm::PointerType *SwiftTaskGroupPtrTy;
   llvm::StructType  *SwiftTaskOptionRecordTy;
   llvm::StructType  *SwiftInitialSerialExecutorTaskOptionRecordTy;
   llvm::StructType  *SwiftTaskGroupTaskOptionRecordTy;
@@ -835,31 +917,35 @@ public:
   llvm::StructType  *SwiftInitialTaskExecutorOwnedPreferenceTaskOptionRecordTy;
   llvm::StructType  *SwiftInitialTaskNameTaskOptionRecordTy;
   llvm::StructType  *SwiftResultTypeInfoTaskOptionRecordTy;
-  llvm::PointerType *SwiftJobPtrTy;
   llvm::IntegerType *ExecutorFirstTy;
   llvm::IntegerType *ExecutorSecondTy;
   llvm::FunctionType *TaskContinuationFunctionTy;
-  llvm::PointerType *TaskContinuationFunctionPtrTy;
   llvm::StructType *AsyncTaskAndContextTy;
   llvm::StructType *ContinuationAsyncContextTy;
-  llvm::PointerType *ContinuationAsyncContextPtrTy;
   llvm::StructType *ClassMetadataBaseOffsetTy;
   llvm::StructType *DifferentiabilityWitnessTy; // { i8*, i8* }
   // clang-format on
 
-  llvm::StructType *CoroFunctionPointerTy; // { i32, i32 }
-  llvm::PointerType *CoroFunctionPointerPtrTy;
-  llvm::PointerType *CoroAllocationTy;
+  llvm::StructType *CoroFunctionPointerTy; // { i32, i32, i64 }
   llvm::FunctionType *CoroAllocateFnTy;
   llvm::FunctionType *CoroDeallocateFnTy;
   llvm::IntegerType *CoroAllocatorFlagsTy;
   llvm::StructType *CoroAllocatorTy;
-  llvm::PointerType *CoroAllocatorPtrTy;
+
+  llvm::StructType *SwiftImplicitActorType; // { %swift.refcounted, i8* }
 
   llvm::GlobalVariable *TheTrivialPropertyDescriptor = nullptr;
 
   llvm::Constant *swiftImmortalRefCount = nullptr;
   llvm::Constant *swiftStaticArrayMetadata = nullptr;
+
+  /// The address of the context that every captureless exactly-once closure in
+  /// this module shares. See getAddrOfExactlyOnceSharedContext().
+  llvm::Constant *ExactlyOnceSharedContext = nullptr;
+
+  /// The destructor of every exactly-once closure context in this module. See
+  /// getExactlyOnceClosureDestructor().
+  llvm::Function *ExactlyOnceClosureDestructor = nullptr;
 
   llvm::StructType *
   createTransientStructType(StringRef name,
@@ -887,6 +973,7 @@ public:
   llvm::CallingConv::ID SwiftCC;       /// swift calling convention
   llvm::CallingConv::ID SwiftAsyncCC;  /// swift calling convention for async
   llvm::CallingConv::ID SwiftCoroCC;   /// swift calling convention for callee-allocated coroutines
+  llvm::CallingConv::ID SwiftDirectRR_CC; /// swift direct retain/release calling convention
 
   /// What kind of tail call should be used for async->async calls.
   llvm::CallInst::TailCallKind AsyncTailCallKind;
@@ -930,6 +1017,8 @@ public:
 
   llvm::Type *getReferenceType(ReferenceCounting style);
 
+  llvm::PointerType *getOpaquePointerType(unsigned AddressSpace) const;
+
   static bool isLoadableReferenceAddressOnly(ReferenceCounting style) {
     switch (style) {
     case ReferenceCounting::Native:
@@ -969,7 +1058,6 @@ public:
                                                ReferenceCounting style) const;
 
   llvm::Type *getFixedBufferTy();
-  llvm::PointerType *getExistentialPtrTy(unsigned numTables);
   llvm::Type *getExistentialType(unsigned numTables);
   llvm::Type *getValueWitnessTy(ValueWitness index);
   Signature getValueWitnessSignature(ValueWitness index);
@@ -978,8 +1066,6 @@ public:
 
   llvm::StructType *getValueWitnessTableTy();
   llvm::StructType *getEnumValueWitnessTableTy();
-  llvm::PointerType *getValueWitnessTablePtrTy();
-  llvm::PointerType *getEnumValueWitnessTablePtrTy();
 
   llvm::IntegerType *getTypeMetadataRequestParamTy();
   llvm::StructType *getTypeMetadataResponseTy();
@@ -1075,6 +1161,12 @@ public:
   SILType getLoweredType(AbstractionPattern orig, Type subst) const;
   SILType getLoweredType(Type subst) const;
   const Lowering::TypeLowering &getTypeLowering(SILType type) const;
+  SILTypeProperties getTypeProperties(SILType type) const;
+  SILTypeProperties getTypeProperties(SILType type,
+                                      TypeExpansionContext forExpansion) const;
+  SILTypeProperties getTypeProperties(AbstractionPattern origType,
+                                      Type substType,
+                                      TypeExpansionContext forExpansion) const;
   bool isTypeABIAccessible(SILType type) const;
 
   const TypeInfo &getTypeInfoForUnlowered(AbstractionPattern orig,
@@ -1084,6 +1176,10 @@ public:
   const TypeInfo &getTypeInfoForUnlowered(Type subst);
   const TypeInfo &getTypeInfoForLowered(CanType T);
   const TypeInfo &getTypeInfo(SILType T);
+  const TypeInfo &adoptTypeInfo(std::unique_ptr<TypeInfo> typeInfo);
+
+  void dumpAbstractTypeLayoutInfo(CanType type, StringRef mangledName,
+                                  StringRef origin);
   const TypeInfo &getWitnessTablePtrTypeInfo();
   const TypeInfo &getTypeMetadataPtrTypeInfo();
   const TypeInfo &getSwiftContextPtrTypeInfo();
@@ -1094,6 +1190,7 @@ public:
   const LoadableTypeInfo &
   getReferenceObjectTypeInfo(ReferenceCounting refcounting);
   const LoadableTypeInfo &getNativeObjectTypeInfo();
+  const LoadableTypeInfo &getImplicitActorTypeInfo();
   const LoadableTypeInfo &getUnknownObjectTypeInfo();
   const LoadableTypeInfo &getBridgeObjectTypeInfo();
   const LoadableTypeInfo &getRawPointerTypeInfo();
@@ -1101,9 +1198,6 @@ public:
   llvm::Type *getStorageTypeForUnlowered(Type T);
   llvm::Type *getStorageTypeForLowered(CanType T);
   llvm::Type *getStorageType(SILType T);
-  llvm::PointerType *getStoragePointerTypeForUnlowered(Type T);
-  llvm::PointerType *getStoragePointerTypeForLowered(CanType T);
-  llvm::PointerType *getStoragePointerType(SILType T);
   llvm::StructType *createNominalType(CanType type);
   llvm::StructType *createNominalType(ProtocolCompositionType *T);
   clang::CanQual<clang::Type> getClangType(CanType type);
@@ -1125,10 +1219,9 @@ public:
   CanType getRuntimeReifiedType(CanType type);
   Type substOpaqueTypesWithUnderlyingTypes(Type type);
   CanType substOpaqueTypesWithUnderlyingTypes(CanType type);
-  SILType substOpaqueTypesWithUnderlyingTypes(SILType type, CanGenericSignature genericSig);
-  std::pair<CanType, ProtocolConformanceRef>
-  substOpaqueTypesWithUnderlyingTypes(CanType type,
-                                      ProtocolConformanceRef conformance);
+  SILType substOpaqueTypesWithUnderlyingTypes(SILType type);
+  ProtocolConformanceRef
+  substOpaqueTypesWithUnderlyingTypes(ProtocolConformanceRef conformance);
 
   bool isResilient(NominalTypeDecl *decl, ResilienceExpansion expansion,
                    ClassDecl *asViewedFromRootClass = nullptr);
@@ -1146,6 +1239,10 @@ public:
                               bool disableOptimizations = false);
   bool isDependentConformance(const RootProtocolConformance *conformance);
 
+  /// Whether the specialized witness table \p wt can be emitted as a static
+  /// witness table, which is directly referenced.
+  bool canEmitStaticSpecializedWitnessTable(SILWitnessTable *wt);
+
   Alignment getCappedAlignment(Alignment alignment);
 
   SpareBitVector getSpareBitsForType(llvm::Type *scalarTy, Size size);
@@ -1159,7 +1256,7 @@ public:
 
   ClassMetadataStrategy getClassMetadataStrategy(const ClassDecl *theClass);
 
-  bool IsWellKnownBuiltinOrStructralType(CanType type) const;
+  bool isWellKnownBuiltinOrStructuralType(CanType type) const;
 
 private:
   TypeConverter &Types;
@@ -1173,6 +1270,9 @@ private:
   llvm::DenseMap<const ProtocolConformance *,
                  std::unique_ptr<const ConformanceInfo>> Conformances;
 
+  /// Caches the results of canEmitStaticSpecializedWitnessTable.
+  llvm::DenseMap<SILWitnessTable *, bool> StaticSpecializedWitnessTables;
+
   friend class GenericContextScope;
   friend class LoweringModeScope;
   
@@ -1181,10 +1281,14 @@ public:
   std::pair<llvm::GlobalVariable *, llvm::Constant *> createStringConstant(
       StringRef Str, bool willBeRelativelyAddressed = false,
       StringRef sectionName = "", StringRef name = "");
-  llvm::Constant *getAddrOfGlobalString(StringRef utf8,
-                                        bool willBeRelativelyAddressed = false,
-                                        bool useOSLogSection = false);
+  llvm::Constant *getAddrOfGlobalString(
+      StringRef utf8,
+      CStringSectionType sectionType = CStringSectionType::Default,
+      bool willBeRelativelyAddressed = false);
   llvm::Constant *getAddrOfGlobalUTF16String(StringRef utf8);
+  /// The \c #fileID string of the file of this module whose \c #filePath
+  /// string is \p filePath.
+  std::string getFileIDString(StringRef filePath);
   llvm::Constant *
   getAddrOfGlobalIdentifierString(StringRef utf8,
                                   bool willBeRelativelyAddressed = false);
@@ -1198,6 +1302,26 @@ public:
                                    ForDefinition_t forDefinition);
   llvm::Constant *getAddrOfKeyPathPattern(KeyPathPattern *pattern,
                                           SILLocation diagLoc);
+  /// In embedded Swift, describe a key path object at compile time instead of
+  /// calling `swift_getKeyPath` at runtime.  Returns a bitcast pointer to the
+  /// key path class, or null if this instruction's pattern can't be described
+  /// this way.
+  ///
+  /// If the key path captures values, the result is a *template*: its argument
+  /// areas are zeroed and the caller must allocate a copy and fill them in (see
+  /// `KeyPathInst::needsRuntimeInstantiation`).  Passing `argDataOffsets`
+  /// collects the byte offset of each capturing component's argument data
+  /// within the object, in component order.
+  llvm::Constant *
+  emitStaticKeyPathInstance(KeyPathInst *KPI,
+                            SmallVectorImpl<uint32_t> *argDataOffsets = nullptr);
+  /// True if `KPI` can be described at compile time in the current
+  /// compilation, rather than instantiated by `swift_getKeyPath`.  Currently
+  /// limited to Embedded Swift; `KeyPathInst::getStaticInstanceClassType` is
+  /// the single policy point for which patterns qualify.  Note that qualifying
+  /// does not imply the result is an immortal constant: see
+  /// `emitStaticKeyPathInstance` for capturing key paths.
+  bool canEmitStaticKeyPathInstance(KeyPathInst *KPI);
   llvm::Constant *getAddrOfOpaqueTypeDescriptor(OpaqueTypeDecl *opaqueType,
                                                 ConstantInit forDefinition);
   llvm::Constant *
@@ -1287,6 +1411,17 @@ public:
   llvm::Constant *getAddrOfClangGlobalDecl(clang::GlobalDecl global,
                                            ForDefinition_t forDefinition);
 
+  /// Override the linkage computed by Clang for \p global with \p linkage if
+  /// \p declModule, the module that the corresponding declaration belongs to,
+  /// is imported @_weakLinked.
+  void overrideLinkageForWeakLinkedClangDecl(
+      llvm::GlobalValue *global, const ModuleDecl *declModule,
+      llvm::GlobalValue::LinkageTypes linkage);
+
+  /// Global blocks, keyed by their invoke function and constant capture.
+  llvm::DenseMap<std::pair<llvm::Constant *, llvm::Constant *>,
+                 llvm::Constant *> GlobalBlocks;
+
 private:
   using CopyAddrHelperGenerator =
     llvm::function_ref<void(IRGenFunction &IGF, Address dest, Address src,
@@ -1307,16 +1442,21 @@ private:
   llvm::DenseMap<LinkEntity, llvm::Constant*> GlobalGOTEquivalents;
   llvm::DenseMap<LinkEntity, llvm::Function*> GlobalFuncs;
   llvm::DenseSet<const clang::Decl *> GlobalClangDecls;
-  llvm::StringMap<std::pair<llvm::GlobalVariable*, llvm::Constant*>>
-    GlobalStrings;
-  llvm::StringMap<std::pair<llvm::GlobalVariable*, llvm::Constant*>>
-    GlobalOSLogStrings;
+  // Maps sectionName -> string data -> constant
+  std::array<
+      llvm::StringMap<std::pair<llvm::GlobalVariable *, llvm::Constant *>>,
+      static_cast<size_t>(CStringSectionType::NumTypes)>
+      GlobalStrings;
   llvm::StringMap<llvm::Constant*> GlobalUTF16Strings;
   llvm::StringMap<std::pair<llvm::GlobalVariable*, llvm::Constant*>>
     StringsForTypeRef;
   llvm::StringMap<std::pair<llvm::GlobalVariable*, llvm::Constant*>> FieldNames;
   llvm::StringMap<llvm::Constant*> ObjCSelectorRefs;
   llvm::StringMap<llvm::Constant*> ObjCMethodNames;
+  /// The \c #fileID strings of this module's files by their \c #filePath
+  /// strings, computed when first needed.
+  std::optional<llvm::StringMap<std::pair<std::string, /*isWinner=*/bool>>>
+      FileIDsByFilePath;
 
   std::unique_ptr<ConstantIntegerLiteralMap> ConstantIntegerLiterals;
 
@@ -1364,6 +1504,10 @@ private:
   SmallVector<ProtocolDecl *, 4> SwiftProtocols;
   /// List of protocol conformances to generate descriptors for.
   std::vector<ConformanceDescription> ProtocolConformances;
+
+  /// Additional conformance descriptors, for the conformances of
+  /// back-deployed types, that refer to the defining module's type descriptor.
+  std::vector<llvm::Constant *> BackDeploymentCanonicalConformances;
   /// List of types to generate runtime-resolvable metadata records for that
   /// are consumable for any Swift runtime.
   SmallVector<GenericTypeDecl *, 4> RuntimeResolvableTypes;
@@ -1392,6 +1536,16 @@ private:
   llvm::DenseMap<ProtocolDecl *, llvm::Constant *> ObjCProtocolSymRefs;
   llvm::SmallVector<ProtocolDecl*, 4> LazyObjCProtocolDefinitions;
   llvm::DenseMap<KeyPathPattern*, llvm::GlobalVariable*> KeyPathPatterns;
+  /// Cache of statically-instantiated key path objects (embedded Swift).
+  /// Keyed by the (uniqued) `KeyPathPattern *` so multiple `keypath_inst`s
+  /// referring to the same pattern share one immortal global.  Also records
+  /// the argument data offsets of capturing components.
+  struct StaticKeyPathInstance {
+    llvm::Constant *Instance;
+    SmallVector<uint32_t, 2> ArgDataOffsets;
+  };
+  llvm::DenseMap<KeyPathPattern*, StaticKeyPathInstance>
+      StaticKeyPathInstances;
 
   /// Uniquing key for a fixed type layout record.
   struct FixedLayoutKey {
@@ -1400,12 +1554,19 @@ private:
     unsigned align: 16;
     unsigned pod: 1;
     unsigned bitwiseTakable: 2;
+    unsigned addressableForDependencies: 1;
   };
   friend struct ::llvm::DenseMapInfo<swift::irgen::IRGenModule::FixedLayoutKey>;
   llvm::DenseMap<FixedLayoutKey, llvm::Constant *> PrivateFixedLayouts;
 
+  /// Captures a static object layout.
+  struct StaticObjectLayout {
+    std::unique_ptr<StructLayout> layout;
+    llvm::StructType *containerTy = nullptr;
+  };
+
   /// A cache for layouts of statically initialized objects.
-  llvm::DenseMap<SILGlobalVariable *, std::unique_ptr<StructLayout>>
+  llvm::DenseMap<SILGlobalVariable *, StaticObjectLayout>
     StaticObjectLayouts;
 
   /// A mapping from order numbers to the LLVM functions which we
@@ -1420,6 +1581,11 @@ private:
   SmallVector<llvm::MDNode *> UsedConditionals;
   void emitUsedConditionals();
 
+  /// The static initializers to add to the global constructors in
+  /// emitGlobalLists(). See addStaticInitializer().
+  SmallVector<llvm::Function *, 2> StaticInitializers;
+  bool EmittedStaticInitializers = false;
+
   void emitGlobalLists();
   void emitAutolinkInfo();
   void cleanupClangCodeGenMetadata();
@@ -1433,7 +1599,6 @@ public:
   std::string CaptureDescriptorSection;
   std::string ReflectionStringsSection;
   std::string ReflectionTypeRefSection;
-  std::string MultiPayloadEnumDescriptorSection;
 
   /// Builtin types referenced by types in this module when emitting
   /// reflection metadata.
@@ -1481,6 +1646,14 @@ public:
       llvm::function_ref<ConstantInitFuture(ConstantInitBuilder &)> body);
 
   llvm::Constant *getAddrOfFieldName(StringRef Name);
+
+  /// Returns the context that every captureless exactly-once closure shares.
+  llvm::Constant *getAddrOfExactlyOnceSharedContext();
+
+  /// Returns the destructor that terminates the program, which every
+  /// exactly-once closure context in this module has.
+  llvm::Function *getExactlyOnceClosureDestructor();
+
   llvm::Constant *getAddrOfCaptureDescriptor(SILFunction &caller,
                                              CanSILFunctionType origCalleeType,
                                              CanSILFunctionType substCalleeType,
@@ -1513,7 +1686,13 @@ public:
   const char *getCaptureDescriptorMetadataSectionName();
   const char *getReflectionStringsSectionName();
   const char *getReflectionTypeRefSectionName();
-  const char *getMultiPayloadEnumDescriptorSectionName();
+
+  static constexpr const char ObjCClassNameSectionName[] =
+      "__TEXT,__objc_classname,cstring_literals";
+  static constexpr const char ObjCMethodNameSectionName[] =
+      "__TEXT,__objc_methname,cstring_literals";
+  static constexpr const char ObjCMethodTypeSectionName[] =
+      "__TEXT,__objc_methtype,cstring_literals";
 
   /// Returns the special builtin types that should be emitted in the stdlib
   /// module.
@@ -1536,9 +1715,20 @@ public:
   ClassDecl *getSwiftNativeNSObjectDecl();
   llvm::Module *getModule() const;
   llvm::AttributeList getAllocAttrs();
-  llvm::Constant *getDeletedAsyncMethodErrorAsyncFunctionPointer();
   llvm::Constant *
   getDeletedCalleeAllocatedCoroutineMethodErrorCoroFunctionPointer();
+
+  /// Get (creating if necessary) a single shared local stub function which
+  /// calls swift_deletedMethodError(). Used to fill function-pointer slots
+  /// whose witness can never be reached, so that reaching one traps instead of
+  /// requiring us to emit a real (dead) implementation.
+  llvm::Function *getOrCreateDeadMethodErrorStub();
+
+  /// Like getOrCreateDeadMethodErrorStub(), but async.
+  llvm::Function *getOrCreateDeadMethodErrorAsyncStub();
+
+  /// AsyncFunctionPointer wrapping getOrCreateDeadMethodErrorAsyncStub().
+  llvm::Constant *getOrCreateDeadAsyncMethodErrorFunctionPointer();
 
 private:
   llvm::Constant *EmptyTupleMetadata = nullptr;
@@ -1565,6 +1755,18 @@ private:                                                                       \
 
   llvm::Constant *FixLifetimeFn = nullptr;
 
+  /// A local stub function that simply calls swift_deletedMethodError(),
+  /// used to fill dead-method vtable/witness slots (see emitVTableStubs()).
+  llvm::Function *DeadMethodErrorStub = nullptr;
+  /// Like DeadMethodErrorStub, but async.
+  llvm::Function *DeadMethodErrorAsyncStub = nullptr;
+  /// A local AsyncFunctionPointer wrapping DeadMethodErrorAsyncStub.
+  llvm::Constant *DeadAsyncMethodErrorFunctionPointer = nullptr;
+  /// A Coroutine Function Pointer wrapping the above, suited for
+  /// filling vtable/witness slots that point to "callee-allocated"
+  /// (new ABI) coroutines.
+  llvm::Constant *DeletedCalleeAllocatedCoroutineMethodErrorCoroFP = nullptr;
+
   mutable std::optional<SpareBitVector> HeapPointerSpareBits;
 
   //--- Generic ---------------------------------------------------------------
@@ -1573,6 +1775,7 @@ public:
 
   FunctionPointer getFixedClassInitializationFn();
   llvm::Function *getAwaitAsyncContinuationFn();
+  llvm::Function *getAwaitSplitContinuationFn();
 
   /// The constructor used when generating code.
   ///
@@ -1582,13 +1785,14 @@ public:
               SourceFile *SF,
               StringRef ModuleName, StringRef OutputFilename,
               StringRef MainInputFilenameForDebugInfo,
-              StringRef PrivateDiscriminator);
+              StringRef PrivateDiscriminator,
+              StringRef CacheKeyForJob);
 
   /// The constructor used when we just need an IRGenModule for type lowering.
   IRGenModule(IRGenerator &irgen, std::unique_ptr<llvm::TargetMachine> &&target)
     : IRGenModule(irgen, std::move(target), /*SF=*/nullptr,
                   "<fake module name>", "<fake output filename>",
-                  "<fake main input filename>", "") {}
+                  "<fake main input filename>", "", "") {}
 
   ~IRGenModule();
 
@@ -1597,6 +1801,9 @@ public:
 
 public:
   llvm::LLVMContext &getLLVMContext() const { return *LLVMContext; }
+
+  /// Form the target-native bytes for a COM identity.
+  llvm::Constant *getCOMIdentityConstant(llvm::StringRef identity);
 
   void emitSourceFile(SourceFile &SF);
   void emitSynthesizedFileUnit(SynthesizedFileUnit &SFU);
@@ -1610,6 +1817,14 @@ public:
   /// invalid.
   bool finalize();
 
+  /// Adds \p fn to the module's static initializers. They run before the C++
+  /// global constructors that Clang emits into the same module.
+  void addStaticInitializer(llvm::Function *fn) {
+    assert(!EmittedStaticInitializers &&
+           "static initializer added after emitting global constructors");
+    StaticInitializers.push_back(fn);
+  }
+
   void constructInitialFnAttributes(
       llvm::AttrBuilder &Attrs,
       OptimizationMode FuncOptMode = OptimizationMode::NotSet,
@@ -1619,6 +1834,11 @@ public:
   void setMustHaveFramePointer(llvm::Function *F);
   llvm::AttributeList constructInitialAttributes();
   StackProtectorMode shouldEmitStackProtector(SILFunction *f);
+
+  void addTargetAttrFunctionAttributes(llvm::Function *fn,
+                                       StringRef targetString);
+
+  llvm::ConstantInt *getMallocTypeId(llvm::Function *fn);
 
   void emitProtocolDecl(ProtocolDecl *D);
   void emitEnumDecl(EnumDecl *D);
@@ -1638,8 +1858,17 @@ public:
   void emitSILDifferentiabilityWitness(SILDifferentiabilityWitness *dw);
   llvm::Constant *emitFixedTypeLayout(CanType t, const FixedTypeInfo &ti);
   void emitProtocolConformance(const ConformanceDescription &record);
+  /// Get a slot holding a weak reference to the type context descriptor of a
+  /// back-deployed type in its defining module, as opposed to this module's
+  /// copy of it. The slot is null when that module doesn't provide the type at
+  /// runtime.
+  llvm::Constant *getAddrOfDefiningModuleTypeDescriptorSlot(
+      NominalTypeDecl *decl);
+  llvm::Constant *
+  emitCanonicalTypeProtocolConformance(const ConformanceDescription &record);
   void emitNestedTypeDecls(DeclRange members);
   void emitClangDecl(const clang::Decl *decl);
+  void emitClangModuleInitializers();
 
   void finalizeClangCodeGen();
   void finishEmitAfterTopLevel();
@@ -1662,7 +1891,7 @@ public:
   llvm::ConstantInt *getInt32(uint32_t value);
   llvm::ConstantInt *getSize(Size size);
   llvm::Constant *getAlignment(Alignment align);
-  llvm::Constant *getBool(bool condition);
+  llvm::ConstantInt *getBool(bool condition);
 
   /// Cast the given constant to i8*.
   llvm::Constant *getOpaquePtr(llvm::Constant *pointer);
@@ -1680,6 +1909,7 @@ public:
   SILFunction *getSILFunctionForCoroFunctionPointer(llvm::Constant *cfp);
 
   llvm::Constant *getAddrOfGlobalCoroMallocAllocator();
+  llvm::Constant *getAddrOfGlobalCoroTypedMallocAllocator();
   llvm::Constant *getAddrOfGlobalCoroAsyncTaskAllocator();
 
   llvm::Function *getAddrOfDispatchThunk(SILDeclRef declRef,
@@ -1731,7 +1961,8 @@ public:
   llvm::GlobalValue *defineTypeMetadata(
       CanType concreteType, bool isPattern, bool isConstant,
       ConstantInitFuture init, llvm::StringRef section = {},
-      SmallVector<std::pair<Size, SILDeclRef>, 8> vtableEntries = {});
+      SmallVector<std::pair<Size, SILDeclRef>, 8> vtableEntries = {},
+      unsigned numConformanceEntries = 0);
 
   TypeEntityReference
   getContextDescriptorEntityReference(const LinkEntity &entity);
@@ -1779,6 +2010,8 @@ public:
   llvm::Constant *getAddrOfTypeMetadataLazyCacheVariable(CanType type);
   llvm::Constant *getAddrOfTypeMetadataDemanglingCacheVariable(CanType type,
                                                        ConstantInit definition);
+  llvm::Constant *getAddrOfTypeMetadataMangledNameRef(CanType type,
+                                                      ConstantInit definition);
   llvm::Constant *getAddrOfCanonicalPrespecializedGenericTypeCachingOnceToken(
       NominalTypeDecl *decl);
   llvm::Constant *getAddrOfNoncanonicalSpecializedGenericTypeMetadataCacheVariable(CanType type);
@@ -1871,7 +2104,8 @@ public:
 
   void emitDynamicReplacementOriginalFunctionThunk(SILFunction *f);
 
-  llvm::Function *getAddrOfContinuationPrototype(CanSILFunctionType fnType);
+  llvm::Function *getAddrOfContinuationPrototype(CanSILFunctionType fnType,
+                                                 CanGenericSignature sig);
   Address getAddrOfSILGlobalVariable(SILGlobalVariable *var,
                                      const TypeInfo &ti,
                                      ForDefinition_t forDefinition);
@@ -1910,7 +2144,8 @@ public:
 
   llvm::Function *
   getAddrOfDistributedTargetAccessor(LinkEntity accessor,
-                                     ForDefinition_t forDefinition);
+                                     ForDefinition_t forDefinition,
+                                     bool hasIsolatedActorParameter);
 
   /// Emit a distributed accessor function for the given distributed thunk or
   /// protocol requirement.
@@ -1996,6 +2231,8 @@ public:
   /// Returns true if the given Clang function does not throw exceptions.
   bool isCxxNoThrow(clang::FunctionDecl *fd, bool defaultNoThrow = false);
 
+  bool isEmbeddedWithExistentials() const;
+
 private:
   llvm::Constant *
   getAddrOfSharedContextDescriptor(LinkEntity entity,
@@ -2024,6 +2261,12 @@ private:
   void emitSwiftAsyncExtendedFrameInfoWeakRef();
 public:
   bool isConcurrencyAvailable();
+
+  /// Whether the runtime support for `Builtin.Borrow` of a non-fixed referent
+  /// (swift_getBorrowTypeMetadata and friends) is guaranteed to exist at the
+  /// deployment target. If not, IRGen computes that layout inline.
+  bool isBorrowRuntimeAvailable();
+  bool isTypedAllocationAvailable();
   void noteSwiftAsyncFunctionDef() {
     hasSwiftAsyncFunctionDef = true;
   }
@@ -2086,23 +2329,25 @@ struct DenseMapInfo<swift::irgen::IRGenModule::FixedLayoutKey> {
   using FixedLayoutKey = swift::irgen::IRGenModule::FixedLayoutKey;
 
   static inline FixedLayoutKey getEmptyKey() {
-    return {0, 0xFFFFFFFFu, 0, 0, 0};
+    return {0, 0xFFFFFFFFu, 0, 0, 0, 0};
   }
 
   static inline FixedLayoutKey getTombstoneKey() {
-    return {0, 0xFFFFFFFEu, 0, 0, 0};
+    return {0, 0xFFFFFFFEu, 0, 0, 0, 0};
   }
 
   static unsigned getHashValue(const FixedLayoutKey &key) {
     return hash_combine(key.size, key.numExtraInhabitants, key.align,
-                        (bool)key.pod, (bool)key.bitwiseTakable);
+                        (bool)key.pod, (bool)key.bitwiseTakable,
+                        (bool)key.addressableForDependencies);
   }
   static bool isEqual(const FixedLayoutKey &a, const FixedLayoutKey &b) {
     return a.size == b.size
       && a.numExtraInhabitants == b.numExtraInhabitants
       && a.align == b.align
       && a.pod == b.pod
-      && a.bitwiseTakable == b.bitwiseTakable;
+      && a.bitwiseTakable == b.bitwiseTakable
+      && a.addressableForDependencies == b.addressableForDependencies;
   }
 };
 

@@ -15,7 +15,6 @@
 #include "swift/AST/Module.h"
 #include "swift/AST/FileUnit.h"
 #include "swift/AST/SourceFile.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/SIL/SILModule.h"
 #include "swift/Subsystems.h"
 
@@ -32,8 +31,8 @@ namespace swift {
 
 void swift::simple_display(llvm::raw_ostream &out,
                            const ASTLoweringDescriptor &desc) {
-  auto *MD = desc.context.dyn_cast<ModuleDecl *>();
-  auto *unit = desc.context.dyn_cast<FileUnit *>();
+  auto *MD = dyn_cast<ModuleDecl *>(desc.context);
+  auto *unit = dyn_cast<FileUnit *>(desc.context);
   if (MD) {
     out << "Lowering AST to SIL for module " << MD->getName();
   } else {
@@ -52,12 +51,12 @@ evaluator::DependencySource ASTLoweringRequest::readDependencySource(
   auto &desc = std::get<0>(getStorage());
 
   // We don't track dependencies in whole-module mode.
-  if (desc.context.is<ModuleDecl *>()) {
+  if (isa<ModuleDecl *>(desc.context)) {
     return nullptr;
   }
 
   // If we have a single source file, it's the source of dependencies.
-  return dyn_cast<SourceFile>(desc.context.get<FileUnit *>());
+  return dyn_cast<SourceFile>(cast<FileUnit *>(desc.context));
 }
 
 ArrayRef<FileUnit *> ASTLoweringDescriptor::getFilesToEmit() const {
@@ -66,7 +65,7 @@ ArrayRef<FileUnit *> ASTLoweringDescriptor::getFilesToEmit() const {
   if (SourcesToEmit)
     return {};
 
-  if (auto *mod = context.dyn_cast<ModuleDecl *>())
+  if (auto *mod = dyn_cast<ModuleDecl *>(context))
     return mod->getFiles();
 
   // For a single file, we can form an ArrayRef that points at its storage in

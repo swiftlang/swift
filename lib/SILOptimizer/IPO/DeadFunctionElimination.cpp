@@ -12,18 +12,14 @@
 
 #define DEBUG_TYPE "sil-dead-function-elimination"
 #include "swift/AST/ProtocolConformance.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/SIL/InstructionUtils.h"
 #include "swift/SIL/PatternMatch.h"
 #include "swift/SIL/SILBuilder.h"
-#include "swift/SIL/SILVisitor.h"
 #include "swift/SILOptimizer/PassManager/Passes.h"
 #include "swift/SILOptimizer/PassManager/Transforms.h"
 #include "swift/SILOptimizer/Utils/InstOptUtils.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
-#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 using namespace swift;
 
@@ -89,6 +85,8 @@ class DeadFunctionAndGlobalElimination {
 
   llvm::SmallPtrSet<void *, 32> AliveFunctionsAndTables;
 
+  llvm::SmallVector<SingleValueInstruction *, 16> DebugBlockRefs;
+
   bool keepExternalWitnessTablesAlive;
   bool keepStringSwitchIntrinsicAlive;
 
@@ -104,6 +102,19 @@ class DeadFunctionAndGlobalElimination {
 
     // Functions that may be used externally cannot be removed.
     if (F->isPossiblyUsedExternally())
+      return true;
+
+    // Distributed functions are looked up by name at runtime via the
+    // accessible-function registry. Distributed thunks (TWTE) are dispatched
+    // through the witness table by the distributed accessor. Neither kind
+    // is necessarily referenced from SIL, so both must be kept alive.
+    if (F->isDistributed() || F->isThunk() == IsDistributedThunk)
+      return true;
+
+    // The recipient-side `$distributedProxyAdapter$<base>` thunk is
+    // referenced by name from the IRGen-only distributed-target accessor;
+    // it has no SIL caller. DFE must not remove it.
+    if (F->isThunk() == IsDistributedProxyAdapterThunk)
       return true;
 
     if (F->getDynamicallyReplacedFunction())
@@ -196,8 +207,19 @@ class DeadFunctionAndGlobalElimination {
           SILFunction *F = methodWitness.Witness;
           if (F) {
             MethodInfo *MI = getMethodInfo(fd, /*isWitnessMethod*/ true);
-            if (MI->methodIsCalled || !F->isDefinition())
+            if (MI->methodIsCalled || !F->isDefinition()) {
               ensureAlive(F);
+            } else if (fd->isDistributed()
+                       || F->isDistributed()
+                       || F->isThunk() == IsDistributedThunk) {
+              // Distributed method witnesses must be kept alive.
+              // Distributed function accessors dispatch through the witness
+              // table at runtime, which is invisible to static call-site
+              // analysis. So if we wouldn't keep alive the func explicitly here,
+              // the witness thunk can be eliminated (especially with -O + WMO),
+              // and IRGen replaces it with swift_deletedAsyncMethodError.
+              ensureAlive(F);
+            }
           }
         } break;
 
@@ -299,7 +321,7 @@ class DeadFunctionAndGlobalElimination {
     for (FuncImpl &FImpl : mi->implementingFunctions) {
       if (!isAlive(FImpl.F) &&
           canHaveSameImplementation(FD, MethodCl,
-                                    FImpl.Impl.get<ClassDecl *>())) {
+                                    cast<ClassDecl *>(FImpl.Impl))) {
         ensureAlive(FImpl.F);
       } else {
         allImplsAreCalled = false;
@@ -316,7 +338,7 @@ class DeadFunctionAndGlobalElimination {
       return;
     mi->methodIsCalled = true;
     for (FuncImpl &FImpl : mi->implementingFunctions) {
-      if (auto Conf = FImpl.Impl.dyn_cast<ProtocolConformance *>()) {
+      if (auto Conf = dyn_cast_if_present<ProtocolConformance *>(FImpl.Impl)) {
         SILWitnessTable *WT = Module->lookUpWitnessTable(Conf);
         if (!WT || isAlive(WT))
           ensureAlive(FImpl.F);
@@ -351,7 +373,7 @@ class DeadFunctionAndGlobalElimination {
           assert(MI->getNumOperands() - MI->getNumTypeDependentOperands() == 1
                  && "method insts except witness_method must have 1 operand");
           ClassDecl *MethodCl = MI->getOperand(0)->getType().
-                                  getClassOrBoundGenericClass();
+                                  getClassDecl();
           MethodInfo *mi = getMethodInfo(funcDecl, /*isWitnessTable*/ false);
           ensureAliveClassMethod(mi, dyn_cast<FuncDecl>(funcDecl), MethodCl);
         } else if (auto *FRI = dyn_cast<FunctionRefInst>(&I)) {
@@ -374,6 +396,16 @@ class DeadFunctionAndGlobalElimination {
           HSI->getReferencedFunctions(fns);
           for (auto fn : fns) {
             ensureAlive(fn);
+          }
+        } else if (auto *DVI = dyn_cast<DebugValueInst>(&I)) {
+          // Reconstruction blocks don't keep anything alive.
+          // References to globals are added to DebugBlockRefs and will be
+          // dropped if they are dead.
+          if (SILBasicBlock *debugBB = DVI->getDebugReconstructionBlock()) {
+            for (SILInstruction &DI : *debugBB) {
+              if (isa<FunctionRefInst>(&DI) || isa<GlobalAddrInst>(&DI))
+                DebugBlockRefs.push_back(cast<SingleValueInstruction>(&DI));
+            }
           }
         }
       }
@@ -559,7 +591,10 @@ class DeadFunctionAndGlobalElimination {
             isVisibleExternally(fd)
             || Module->isExternallyVisibleDecl(fd)
             // Declarations are always accessible externally, so they are alive.
-            || !F->isDefinition()) {
+            || !F->isDefinition()
+            // The generated C++ header may call the method through the vtable.
+            || entry.getMethod().mayBeCalledFromCxxHeader(*Module)
+            || F->getDeclRef().mayBeCalledFromCxxHeader(*Module)) {
           MethodInfo *mi = getMethodInfo(fd, /*isWitnessTable*/ false);
           ensureAliveClassMethod(mi, nullptr, nullptr);
         }
@@ -677,6 +712,18 @@ class DeadFunctionAndGlobalElimination {
       WT->clearMethods_if([this, &changedTable]
                           (const SILWitnessTable::MethodWitness &MW) -> bool {
         if (!isAlive(MW.Witness)) {
+          auto *fd = cast<AbstractFunctionDecl>(MW.Requirement.getDecl());
+          // Distributed method witnesses must never be cleared: the
+          // distributed accessor dispatches through the witness table at
+          // runtime. This is a safety net; makeAlive() should already have
+          // kept the witness alive. rdar://168881945
+          if (fd->isDistributed()
+              || MW.Witness->isDistributed()
+              || MW.Witness->isThunk() == IsDistributedThunk) {
+            LLVM_DEBUG(llvm::dbgs() << "  prevent dead code elimination for distributed/distributed_thunk "
+                                    << MW.Witness->getName() << "\n");
+            return false;
+          }
           LLVM_DEBUG(llvm::dbgs() << "  erase dead witness method "
                                   << MW.Witness->getName() << "\n");
           changedTable = true;
@@ -715,6 +762,23 @@ public:
     keepExternalWitnessTablesAlive(keepExternalWitnessTablesAlive),
     keepStringSwitchIntrinsicAlive(keepStringSwitchIntrinsicAlive) {}
 
+  /// Replaces references to dead globals within debug reconstruction blocks
+  /// with undef.
+  void dropDeadDebugBlockReferences() {
+    for (SingleValueInstruction *ref : DebugBlockRefs) {
+      bool refersToDead;
+      if (auto *FRI = dyn_cast<FunctionRefInst>(ref))
+        refersToDead = !isAlive(FRI->getReferencedFunction());
+      else
+        refersToDead =
+            !isAlive(cast<GlobalAddrInst>(ref)->getReferencedGlobal());
+      if (!refersToDead)
+        continue;
+      ref->replaceAllUsesWithUndef();
+      ref->eraseFromParent();
+    }
+  }
+
   /// The main entry point of the optimization.
   void eliminateFunctionsAndGlobals(SILModuleTransform *DFEPass) {
 
@@ -727,6 +791,8 @@ public:
     // reference counts of dead functions.
     llvm::SmallVector<SILFunction *, 16> DeadFunctions;
     llvm::SmallVector<SILGlobalVariable *, 16> DeadGlobals;
+
+    dropDeadDebugBlockReferences();
     for (SILFunction &F : *Module) {
       if (!isAlive(&F)) {
         F.dropAllReferences();

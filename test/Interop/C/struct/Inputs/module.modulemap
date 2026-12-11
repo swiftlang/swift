@@ -6,3 +6,31 @@ module StructDeclContext {
 module ForeignReference {
   header "foreign-reference.h"
 }
+
+module StructAsOptionSet {
+  header "struct-as-option-set.h"
+}
+
+module NoncopyableStructs {
+  header "noncopyable-struct.h"
+}
+
+module NoncopyableDestroyRenamed {
+  header "noncopyable-destroy-renamed.h"
+}
+
+module NoncopyableMethod {
+  header "noncopyable-method.h"
+}
+
+module ReturnForeignReference {
+  header "return-foreign-reference.h"
+}
+
+module OpaquePointerImport {
+  header "opaque-pointer-import.h"
+}
+
+module OpaquePointerImportAPINotes {
+  header "opaque-pointer-import-apinotes.h"
+}

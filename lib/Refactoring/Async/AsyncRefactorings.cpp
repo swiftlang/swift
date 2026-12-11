@@ -13,14 +13,13 @@
 #include "AsyncRefactoring.h"
 #include "RefactoringActions.h"
 #include "swift/AST/Stmt.h"
-#include "swift/Basic/Assertions.h"
 
 using namespace swift::refactoring;
 
 /// Find the outermost call of the given location
 static CallExpr *findOuterCall(ResolvedCursorInfoPtr CursorInfo) {
   auto IncludeInContext = [](ASTNode N) {
-    if (auto *E = N.dyn_cast<Expr *>())
+    if (auto *E = dyn_cast<Expr *>(N))
       return !E->isImplicit();
     return false;
   };
@@ -35,7 +34,7 @@ static CallExpr *findOuterCall(ResolvedCursorInfoPtr CursorInfo) {
   if (Contexts.empty())
     return nullptr;
 
-  CallExpr *CE = dyn_cast<CallExpr>(Contexts[0].get<Expr *>());
+  CallExpr *CE = dyn_cast<CallExpr>(cast<Expr *>(Contexts[0]));
   if (!CE)
     return nullptr;
 
@@ -49,7 +48,7 @@ static CallExpr *findOuterCall(ResolvedCursorInfoPtr CursorInfo) {
 /// either has a body or is a member of a protocol
 static FuncDecl *findFunction(ResolvedCursorInfoPtr CursorInfo) {
   auto IncludeInContext = [](ASTNode N) {
-    if (auto *D = N.dyn_cast<Decl *>())
+    if (auto *D = dyn_cast<Decl *>(N))
       return !D->isImplicit();
     return false;
   };
@@ -65,7 +64,7 @@ static FuncDecl *findFunction(ResolvedCursorInfoPtr CursorInfo) {
   if (Contexts.back().isDecl(DeclKind::Param))
     Contexts = Contexts.drop_back();
 
-  auto *FD = dyn_cast_or_null<FuncDecl>(Contexts.back().get<Decl *>());
+  auto *FD = dyn_cast_or_null<FuncDecl>(cast<Decl *>(Contexts.back()));
   if (!FD || isa<AccessorDecl>(FD))
     return nullptr;
 
@@ -121,7 +120,7 @@ bool RefactoringActionConvertCallToAsyncAlternative::performChange() {
   auto Scopes = Finder.getContexts();
   BraceStmt *Scope = nullptr;
   if (!Scopes.empty())
-    Scope = cast<BraceStmt>(Scopes.back().get<Stmt *>());
+    Scope = cast<BraceStmt>(cast<Stmt *>(Scopes.back()));
 
   AsyncConverter Converter(TheFile, SM, DiagEngine, CE, Scope);
   if (!Converter.convert())

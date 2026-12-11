@@ -22,14 +22,12 @@
 
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/GlobalDecl.h"
-#include "clang/Basic/CharInfo.h"
 #include "clang/CodeGen/CGFunctionInfo.h"
 #include "clang/CodeGen/CodeGenABITypes.h"
 
 #include "swift/AST/Decl.h"
 #include "swift/AST/IRGenOptions.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/ClangImporter/ClangImporter.h"
 #include "swift/Demangling/ManglingMacros.h"
 #include "swift/IRGen/Linking.h"
@@ -54,7 +52,6 @@
 #include "IRGenModule.h"
 #include "MetadataRequest.h"
 #include "NativeConventionSchema.h"
-#include "ScalarTypeInfo.h"
 #include "StructLayout.h"
 
 #include "GenObjC.h"
@@ -199,6 +196,18 @@ namespace {
                      align) {
     }
 
+    void printForAbstractTypeLayoutInfo(
+        IRGenModule &IGM, llvm::raw_ostream &OS,
+        unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this);
+    }
+
+    std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+    createSerializableHiddenTypeInfoRepresentation(
+        IRGenModule &) const override {
+      unsupportedSerializableHiddenTypeInfoRepresentation();
+    }
+
     /// AnyObject requires ObjC reference-counting.
     ReferenceCounting getReferenceCounting() const {
       return ReferenceCounting::Unknown;
@@ -227,6 +236,18 @@ namespace {
                  SpareBitVector spareBits, Alignment align)
       : HeapTypeInfo(ReferenceCounting::Bridge, storageType, size, spareBits,
                      align) {}
+
+    void printForAbstractTypeLayoutInfo(
+        IRGenModule &IGM, llvm::raw_ostream &OS,
+        unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this);
+    }
+
+    std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+    createSerializableHiddenTypeInfoRepresentation(
+        IRGenModule &) const override {
+      unsupportedSerializableHiddenTypeInfoRepresentation();
+    }
 
     /// Builtin.BridgeObject uses its own specialized refcounting implementation.
     ReferenceCounting getReferenceCounting() const {
@@ -661,6 +682,7 @@ namespace {
       case SILDeclRef::Kind::EnumElement:
       case SILDeclRef::Kind::GlobalAccessor:
       case SILDeclRef::Kind::PropertyWrapperBackingInitializer:
+      case SILDeclRef::Kind::PropertyWrappedFieldInitAccessor:
       case SILDeclRef::Kind::PropertyWrapperInitFromProjectedValue:
       case SILDeclRef::Kind::EntryPoint:
       case SILDeclRef::Kind::AsyncEntryPoint:
@@ -671,8 +693,9 @@ namespace {
       case SILDeclRef::Kind::Deallocator:
         Text = "dealloc";
         break;
-          
+
       case SILDeclRef::Kind::Func:
+      case SILDeclRef::Kind::DistributedThunk:
         Text = cast<FuncDecl>(ref.getDecl())->getObjCSelector()
                  .getString(Buffer);
         break;
@@ -730,7 +753,7 @@ static llvm::Value *emitSuperArgument(IRGenFunction &IGF,
                                            /*allow uninitialized*/ true);
   } else {
     searchClass = cast<MetatypeType>(searchClass).getInstanceType();
-    ClassDecl *searchClassDecl = searchClass.getClassOrBoundGenericClass();
+    ClassDecl *searchClassDecl = searchClass.getClassDecl();
     switch (IGF.IGM.getClassMetadataStrategy(searchClassDecl)) {
     case ClassMetadataStrategy::Resilient:
     case ClassMetadataStrategy::Singleton:
@@ -830,8 +853,7 @@ Callee irgen::getObjCMethodCallee(IRGenFunction &IGF,
     }
   }();
 
-  messenger = llvm::ConstantExpr::getBitCast(messenger,
-                                             sig.getType()->getPointerTo());
+  messenger = llvm::ConstantExpr::getBitCast(messenger, IGF.IGM.PtrTy);
 
   // super.constructor references an instance method (even though the
   // decl is really a 'static' member). Similarly, destructors refer
@@ -877,7 +899,7 @@ llvm::Value *irgen::emitObjCAllocObjectCall(IRGenFunction &IGF,
 
   if (self->getType() != IGF.IGM.ObjCClassPtrTy) {
     fnType = llvm::FunctionType::get(self->getType(), self->getType(), false);
-    fn = llvm::ConstantExpr::getBitCast(fn, fnType->getPointerTo());
+    fn = llvm::ConstantExpr::getBitCast(fn, IGF.IGM.PtrTy);
   }
 
   auto call = IGF.Builder.CreateCall(fnType, fn, self);
@@ -935,6 +957,9 @@ static llvm::Function *emitObjCPartialApplicationForwarder(IRGenModule &IGM,
     case ResultConvention::Owned:
     case ResultConvention::Autoreleased:
     case ResultConvention::Pack:
+    case ResultConvention::GuaranteedAddress:
+    case ResultConvention::Guaranteed:
+    case ResultConvention::Inout:
       lifetimeExtendsSelf = false;
       break;
     }
@@ -987,11 +1012,15 @@ static llvm::Function *emitObjCPartialApplicationForwarder(IRGenModule &IGM,
     formalIndirectResult = params.claimNext();
   } else {
     SILType appliedResultTy = origMethodType->getDirectFormalResultsType(
-        IGM.getSILModule(), IGM.getMaximalTypeExpansionContext());
+        IGM.getSILModule(), IGM.getMaximalTypeExpansionContext(),
+        /*loweredAddresses=*/true);
     indirectedResultTI =
       &cast<LoadableTypeInfo>(IGM.getTypeInfo(appliedResultTy));
     auto &nativeSchema = indirectedResultTI->nativeReturnValueSchema(IGM);
-    if (nativeSchema.requiresIndirect()) {
+    // The partial application's result may have been rewritten to be returned
+    // indirectly by LoadableByAddress.
+    if (resultType->hasIndirectFormalResults() ||
+        nativeSchema.requiresIndirect()) {
       indirectedDirectResult = params.claimNext();
     }
   }
@@ -1007,8 +1036,10 @@ static llvm::Function *emitObjCPartialApplicationForwarder(IRGenModule &IGM,
   assert(origMethodType->hasSelfParam());
   auto origParamInfos = origMethodType->getParameters();
   origParamInfos = origParamInfos.drop_back();
+  auto resultParamInfos = resultType->getParameters();
+  assert(origParamInfos.size() == resultParamInfos.size());
 
-  for (auto info : origParamInfos) {
+  for (auto [info, resultInfo] : llvm::zip(origParamInfos, resultParamInfos)) {
     // Addresses consist of a single pointer argument.
     if (isIndirectFormalParameter(info.getConvention())) {
       translatedParams.add(params.claimNext());
@@ -1024,9 +1055,12 @@ static llvm::Function *emitObjCPartialApplicationForwarder(IRGenModule &IGM,
                                IGM.getMaximalTypeExpansionContext());
     auto &ti = cast<LoadableTypeInfo>(IGM.getTypeInfo(curSILType));
 
-    // Load the indirectly passed parameter.
+    // Load the indirectly passed parameter. The partial application's
+    // parameter may have been rewritten to be passed indirectly by
+    // LoadableByAddress.
     auto &nativeSchema = ti.nativeParameterValueSchema(IGM);
-    if (nativeSchema.requiresIndirect()) {
+    if (isIndirectFormalParameter(resultInfo.getConvention()) ||
+        nativeSchema.requiresIndirect()) {
       Address paramAddr = ti.getAddressForPointer(params.claimNext());
       ti.loadAsTake(subIGF, paramAddr, translatedParams);
       continue;
@@ -1079,9 +1113,13 @@ static llvm::Function *emitObjCPartialApplicationForwarder(IRGenModule &IGM,
     cleanup();
     auto &callee = emission->getCallee();
     auto resultType = callee.getOrigFunctionType()->getDirectFormalResultsType(
-        IGM.getSILModule(), IGM.getMaximalTypeExpansionContext());
+        IGM.getSILModule(), IGM.getMaximalTypeExpansionContext(),
+        /*loweredAddresses=*/true);
     subIGF.emitScalarReturn(resultType, resultType, result,
-                            true /*isSwiftCCReturn*/, false);
+                            /*isSwiftCCReturn=*/true,
+                            /*isOutlined=*/false,
+                            /*mayPeepholeLoad=*/false,
+                            /*errorType=*/SILType());
   }
   
   return fwd;
@@ -1262,8 +1300,10 @@ void irgen::getObjCEncodingForPropertyType(IRGenModule &IGM,
                                            VarDecl *property, std::string &s) {
   // FIXME: Property encoding differs in slight ways that aren't publicly
   // exposed from Clang.
-  IGM.getClangASTContext()
-    .getObjCEncodingForPropertyType(getObjCPropertyType(IGM, property), s);
+  auto clangType = getObjCPropertyType(IGM, property);
+  if (clangType.isNull())
+    return;
+  IGM.getClangASTContext().getObjCEncodingForPropertyType(clangType, s);
 }
 
 static void
@@ -1316,7 +1356,8 @@ static llvm::Constant *getObjCEncodingForTypes(IRGenModule &IGM,
   encodingString += llvm::itostr(parmOffset);
   encodingString += fixedParamsString;
   encodingString += paramsString;
-  return IGM.getAddrOfGlobalString(encodingString);
+  return IGM.getAddrOfGlobalString(encodingString,
+                                   CStringSectionType::ObjCMethodType);
 }
 
 static llvm::Constant *
@@ -1327,16 +1368,19 @@ getObjectEncodingFromClangNode(IRGenModule &IGM, Decl *d,
     auto clangDecl = d->getClangNode().castAsDecl();
     auto &clangASTContext = IGM.getClangASTContext();
     std::string typeStr;
+    CStringSectionType sectionType = CStringSectionType::Default;
     if (auto objcMethodDecl = dyn_cast<clang::ObjCMethodDecl>(clangDecl)) {
       typeStr = clangASTContext.getObjCEncodingForMethodDecl(
           objcMethodDecl, useExtendedEncoding /*extended*/);
+      sectionType = CStringSectionType::ObjCMethodType;
     }
     if (auto objcPropertyDecl = dyn_cast<clang::ObjCPropertyDecl>(clangDecl)) {
       typeStr = clangASTContext.getObjCEncodingForPropertyDecl(objcPropertyDecl,
                                                                nullptr);
+      sectionType = CStringSectionType::ObjCPropertyName;
     }
     if (!typeStr.empty()) {
-      return IGM.getAddrOfGlobalString(typeStr.c_str());
+      return IGM.getAddrOfGlobalString(typeStr.c_str(), sectionType);
     }
   }
   return nullptr;
@@ -1418,6 +1462,7 @@ irgen::emitObjCGetterDescriptorParts(IRGenModule &IGM, VarDecl *property) {
   auto clangType = getObjCPropertyType(IGM, property);
   if (clangType.isNull()) {
     descriptor.typeEncoding = llvm::ConstantPointerNull::get(IGM.Int8PtrTy);
+    descriptor.impl = llvm::ConstantPointerNull::get(IGM.Int8PtrTy);
     descriptor.silFunction = nullptr;
     return descriptor;
   }
@@ -1432,7 +1477,8 @@ irgen::emitObjCGetterDescriptorParts(IRGenModule &IGM, VarDecl *property) {
   TypeStr += llvm::itostr(ParmOffset);
   TypeStr += "@0:";
   TypeStr += llvm::itostr(PtrSize.getValue());
-  descriptor.typeEncoding = IGM.getAddrOfGlobalString(TypeStr.c_str());
+  descriptor.typeEncoding = IGM.getAddrOfGlobalString(
+      TypeStr.c_str(), CStringSectionType::ObjCMethodType);
   descriptor.silFunction = nullptr;
   descriptor.impl = getObjCGetterPointer(IGM, property, descriptor.silFunction);
   return descriptor;
@@ -1497,6 +1543,7 @@ irgen::emitObjCSetterDescriptorParts(IRGenModule &IGM,
   clangType = getObjCPropertyType(IGM, property);
   if (clangType.isNull()) {
     descriptor.typeEncoding = llvm::ConstantPointerNull::get(IGM.Int8PtrTy);
+    descriptor.impl = llvm::ConstantPointerNull::get(IGM.Int8PtrTy);
     descriptor.silFunction = nullptr;
     return descriptor;
   }
@@ -1509,7 +1556,8 @@ irgen::emitObjCSetterDescriptorParts(IRGenModule &IGM,
   ParmOffset = 2 * PtrSize.getValue();
   clangASTContext.getObjCEncodingForType(clangType, TypeStr);
   TypeStr += llvm::itostr(ParmOffset);
-  descriptor.typeEncoding = IGM.getAddrOfGlobalString(TypeStr.c_str());
+  descriptor.typeEncoding = IGM.getAddrOfGlobalString(
+      TypeStr.c_str(), CStringSectionType::ObjCMethodType);
   descriptor.silFunction = nullptr;
   descriptor.impl = getObjCSetterPointer(IGM, property, descriptor.silFunction);
   return descriptor;
@@ -1615,7 +1663,8 @@ void irgen::emitObjCIVarInitDestroyDescriptor(IRGenModule &IGM,
   auto ptrSize = IGM.getPointerSize().getValue();
   llvm::SmallString<8> signature;
   signature = "v" + llvm::itostr(ptrSize * 2) + "@0:" + llvm::itostr(ptrSize);
-  descriptor.typeEncoding = IGM.getAddrOfGlobalString(signature);
+  descriptor.typeEncoding =
+      IGM.getAddrOfGlobalString(signature, CStringSectionType::ObjCMethodType);
 
   /// The third element is the method implementation pointer.
   descriptor.impl = llvm::ConstantExpr::getBitCast(objcImpl, IGM.Int8PtrTy);
@@ -1701,7 +1750,7 @@ llvm::Value *IRGenFunction::emitBlockCopyCall(llvm::Value *value) {
 
   if (value->getType() != IGM.ObjCBlockPtrTy) {
     fnType = llvm::FunctionType::get(value->getType(), value->getType(), false);
-    fn = llvm::ConstantExpr::getBitCast(fn, fnType->getPointerTo());
+    fn = llvm::ConstantExpr::getBitCast(fn, IGM.PtrTy);
   }
 
   auto call = Builder.CreateCall(fnType, fn, value);
@@ -1714,17 +1763,23 @@ void IRGenFunction::emitBlockRelease(llvm::Value *value) {
   auto fnType = IGM.getBlockReleaseFnType();
   if (value->getType() != IGM.ObjCBlockPtrTy) {
     fnType = llvm::FunctionType::get(IGM.VoidTy, value->getType(), false);
-    fn = llvm::ConstantExpr::getBitCast(fn, fnType->getPointerTo());
+    fn = llvm::ConstantExpr::getBitCast(fn, IGM.PtrTy);
   }
   auto call = Builder.CreateCall(fnType, fn, value);
   call->setDoesNotThrow();
 }
 
 void IRGenFunction::emitForeignReferenceTypeLifetimeOperation(
-    ValueDecl *fn, llvm::Value *value, bool needsNullCheck) {
-  assert(fn->getClangDecl() && isa<clang::FunctionDecl>(fn->getClangDecl()));
+    const clang::FunctionDecl *clangFn, llvm::Value *value,
+    bool needsNullCheck) {
+  if (!clangFn) {
+    // A shared foreign reference type might have no retain/release operations
+    // if the importer could not resolve them.
+    IGM.error(SourceLoc(), "foreign reference type has no retain/release "
+                           "operation; please file a bug");
+    return;
+  }
 
-  auto clangFn = cast<clang::FunctionDecl>(fn->getClangDecl());
   auto llvmFn = cast<llvm::Function>(
       IGM.getAddrOfClangGlobalDecl(clangFn, ForDefinition));
 

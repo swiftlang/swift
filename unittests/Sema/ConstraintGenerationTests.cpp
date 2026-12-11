@@ -12,7 +12,6 @@
 
 #include "SemaFixture.h"
 #include "swift/AST/Expr.h"
-#include "llvm/Support/Casting.h"
 
 using namespace swift;
 using namespace swift::unittest;
@@ -20,8 +19,7 @@ using namespace swift::constraints;
 
 static Expr *applySolution(ConstraintSystem &cs, Expr *expr,
                            Solution &solution) {
-  SyntacticElementTarget target(expr, cs.DC, CTP_Unused, Type(),
-                                /*isDiscarded=*/false);
+  SyntacticElementTarget target(expr, cs.DC, CTP_Unused, Type());
   auto result = cs.applySolution(solution, target);
   return result ? result->getAsExpr() : nullptr;
 }
@@ -170,10 +168,11 @@ TEST_F(SemaTest, TestCaptureListIsNotOpenedEarly) {
   auto *closureType = cs.getType(closure)->castTo<TypeVariableType>();
 
   ASTExtInfo extInfo;
-  ASSERT_TRUE(cs.resolveClosure(
-      closureType,
-      FunctionType::get(/*params*/ {}, Context.TheEmptyTupleType, extInfo),
-      cs.getConstraintLocator(closure)));
+  ASSERT_TRUE(
+      cs.resolveClosure(closureType,
+                        FunctionType::get(/*params*/ {}, /*yields*/ {},
+                                          Context.TheEmptyTupleType, extInfo),
+                        cs.getConstraintLocator(closure)));
 
   for (const auto &capture : captureList->getCaptureList()) {
     ASSERT_TRUE(cs.hasType(capture.getVar()));
@@ -205,8 +204,7 @@ TEST_F(SemaTest, TestMultiStmtClosureBodyParentAndDepth) {
     TupleExpr::createImplicit(Context, {}, {}), RS
   }));
 
-  SyntacticElementTarget target(closure, DC, ContextualTypeInfo(),
-                                /*isDiscarded*/ true);
+  SyntacticElementTarget target(closure, DC, ContextualTypeInfo());
 
   ConstraintSystem cs(DC, ConstraintSystemOptions());
   cs.solve(target);
@@ -238,8 +236,7 @@ TEST_F(SemaTest, TestIfExprLocator) {
   auto *ifExpr = SingleValueStmtExpr::createWithWrappedBranches(
       Context, ifStmt, DC, /*mustBeExpr*/ true);
 
-  SyntacticElementTarget target(ifExpr, DC, ContextualTypeInfo(),
-                                /*isDiscarded*/ true);
+  SyntacticElementTarget target(ifExpr, DC, ContextualTypeInfo());
 
   ConstraintSystem cs(DC, ConstraintSystemOptions());
   auto hadError = cs.generateConstraints(target);
@@ -286,10 +283,8 @@ TEST_F(SemaTest, TestSwitchExprLocator) {
       {IntegerLiteralExpr::createFromUnsigned(Context, 1, SourceLoc())});
   auto *truePattern = ExprPattern::createImplicit(
       Context, new (Context) BooleanLiteralExpr(true, SourceLoc()), DC);
-  auto *trueCase =
-      CaseStmt::create(Context, CaseParentKind::Switch, SourceLoc(),
-                       {CaseLabelItem(truePattern)}, SourceLoc(), SourceLoc(),
-                       trueBrace, /*caseBodyVars*/ std::nullopt);
+  auto *trueCase = CaseStmt::createImplicit(
+      Context, CaseParentKind::Switch, {CaseLabelItem(truePattern)}, trueBrace);
 
   // case false: 2
   auto *falseBrace = BraceStmt::createImplicit(
@@ -298,9 +293,8 @@ TEST_F(SemaTest, TestSwitchExprLocator) {
   auto *falsePattern = ExprPattern::createImplicit(
       Context, new (Context) BooleanLiteralExpr(false, SourceLoc()), DC);
   auto *falseCase =
-      CaseStmt::create(Context, CaseParentKind::Switch, SourceLoc(),
-                       {CaseLabelItem(falsePattern)}, SourceLoc(), SourceLoc(),
-                       falseBrace, /*caseBodyVars*/ std::nullopt);
+      CaseStmt::createImplicit(Context, CaseParentKind::Switch,
+                               {CaseLabelItem(falsePattern)}, falseBrace);
 
   auto *subject = new (Context) BooleanLiteralExpr(true, SourceLoc());
 
@@ -311,8 +305,7 @@ TEST_F(SemaTest, TestSwitchExprLocator) {
   auto *switchExpr = SingleValueStmtExpr::createWithWrappedBranches(
       Context, switchStmt, DC, /*mustBeExpr*/ true);
 
-  SyntacticElementTarget target(switchExpr, DC, ContextualTypeInfo(),
-                                /*isDiscarded*/ true);
+  SyntacticElementTarget target(switchExpr, DC, ContextualTypeInfo());
 
   ConstraintSystem cs(DC, ConstraintSystemOptions());
   auto hadError = cs.generateConstraints(target);

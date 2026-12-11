@@ -1,4 +1,5 @@
 // RUN: %target-typecheck-verify-swift -swift-version 6
+// RUN: %target-typecheck-verify-swift -swift-version 6 -enable-upcoming-feature NonisolatedNonsendingByDefault
 
 // READ THIS! This file only contains tests that validate that the relevant
 // function subtyping rules for sending work. Please do not put other tests in
@@ -6,6 +7,7 @@
 
 // REQUIRES: concurrency
 // REQUIRES: asserts
+// REQUIRES: swift_feature_NonisolatedNonsendingByDefault
 
 ////////////////////////
 // MARK: Declarations //
@@ -14,12 +16,12 @@
 class NonSendableKlass {}
 
 protocol ProtocolWithSendingReqs {
-  func sendingResult() -> sending NonSendableKlass // expected-note {{}}
-  func nonSendingParam(_ x: NonSendableKlass) // expected-note {{}}
+  func sendingResult() -> sending NonSendableKlass // expected-note {{protocol requires function 'sendingResult()' with type '() -> sending NonSendableKlass'}}
+  func nonSendingParam(_ x: NonSendableKlass) // expected-note {{protocol requires function 'nonSendingParam' with type '(NonSendableKlass) -> ()'}}
 }
 
 protocol ProtocolWithMixedReqs {
-  func nonSendingParamAndSendingResult(_ x: NonSendableKlass) -> sending NonSendableKlass // expected-note 4{{}}
+  func nonSendingParamAndSendingResult(_ x: NonSendableKlass) -> sending NonSendableKlass // expected-note 4{{protocol requires function 'nonSendingParamAndSendingResult' with type '(NonSendableKlass) -> sending NonSendableKlass'}}
 }
 
 /////////////////////////////////

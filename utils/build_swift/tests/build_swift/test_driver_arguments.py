@@ -268,22 +268,6 @@ class TestDriverArgumentParserMeta(type):
         return test
 
     @classmethod
-    def _generate_build_script_impl_option_test(cls, option):
-        def test(self):
-            namespace, unknown_args = self.parse_args_and_unknown_args([])
-            self.assertFalse(hasattr(namespace, option.dest))
-            self.assertEqual(unknown_args, [])
-
-            namespace, unknown_args = self.parse_args_and_unknown_args(
-                [option.option_string])
-            # The argument should never show up in the namespace
-            self.assertFalse(hasattr(namespace, option.dest))
-            # It should instead be forwarded to unknown_args
-            self.assertEqual(unknown_args, [option.option_string])
-
-        return test
-
-    @classmethod
     def generate_option_test(cls, option):
         generate_test_funcs = {
             eo.HelpOption: cls._generate_help_option_test,
@@ -298,8 +282,6 @@ class TestDriverArgumentParserMeta(type):
             eo.PathOption: cls._generate_path_option_test,
             eo.AppendOption: cls._generate_append_option_test,
             eo.UnsupportedOption: cls._generate_unsupported_option_test,
-            eo.BuildScriptImplOption:
-                cls._generate_build_script_impl_option_test,
 
             # IgnoreOptions should be manually tested
             eo.IgnoreOption: lambda self: None,
@@ -358,9 +340,6 @@ class TestDriverArgumentParser(
                 namespace, unknown_args = (
                     super(self.parser.__class__, self.parser).parse_known_args(
                         args, namespace))
-                namespace, unknown_args = (
-                    migration._process_disambiguation_arguments(
-                        namespace, unknown_args))
             except (SystemExit, argparse.ArgumentError) as e:
                 raise ParserError('failed to parse arguments: {} {}'.format(
                     str(args), e))
@@ -420,7 +399,6 @@ class TestDriverArgumentParser(
             eo.HelpOption,
             eo.IgnoreOption,
             eo.UnsupportedOption,
-            eo.BuildScriptImplOption,
         ]
 
         missing_defaults = set()
@@ -519,6 +497,36 @@ class TestDriverArgumentParser(
         self.parse_default_args('--swift-stdlib-strict-availability')
         self.parse_default_args('--no-swift-stdlib-strict-availability')
 
+    def test_swift_pedantic_diagnostics(self):
+        def expectation(args, expected_value):
+            namespace = self.parse_default_args(args)
+            self.assertEqual(expected_value, namespace.swift_pedantic_diagnostics)
+
+        expectation(
+            ['--no-swift-pedantic-diagnostics', '--swift-pedantic-diagnostics'],
+            True)
+        expectation(
+            ['--swift-pedantic-diagnostics', '--no-swift-pedantic-diagnostics'],
+            False)
+        expectation(
+            ['--swift-assertions'],
+            True)
+        expectation(
+            ['--swift-assertions', '--swift-pedantic-diagnostics'],
+            True)
+        expectation(
+            ['--swift-assertions', '--no-swift-pedantic-diagnostics'],
+            False)
+        expectation(
+            ['--no-swift-assertions'],
+            False)
+        expectation(
+            ['--no-swift-assertions', '--swift-pedantic-diagnostics'],
+            True)
+        expectation(
+            [ '--no-swift-assertions', '--no-swift-pedantic-diagnostics'],
+            False)
+
     # -------------------------------------------------------------------------
     # Implied defaults tests
 
@@ -540,6 +548,16 @@ class TestDriverArgumentParser(
 
         namespace = self.parse_default_args(['--lldb-assertions'])
         self.assertTrue(namespace.build_lldb)
+
+    def test_implied_defaults_lldb_compiler_dylib(self):
+        namespace = self.parse_default_args(
+            ['--lldb-link-against-compiler-dylib-at-path', sys.executable])
+        self.assertTrue(namespace.build_lldb)
+        self.assertEqual(namespace.lldb_link_against_compiler_dylib_at_path,
+                         sys.executable)
+
+        namespace = self.parse_default_args(['--lldb'])
+        self.assertIsNone(namespace.lldb_link_against_compiler_dylib_at_path)
 
     def test_implied_defaults_build_variant(self):
         namespace = self.parse_default_args(['--debug'])
@@ -583,6 +601,12 @@ class TestDriverArgumentParser(
     def test_implied_defaults_validation_test(self):
         namespace = self.parse_default_args(['--validation-test'])
         self.assertTrue(namespace.test)
+        self.assertTrue(namespace.test_swift)
+
+    def test_implied_defaults_long_test(self):
+        namespace = self.parse_default_args(['--long-test'])
+        self.assertFalse(namespace.test)
+        self.assertTrue(namespace.test_swift)
 
     def test_implied_defaults_test_optimized(self):
         namespace = self.parse_default_args(['--test-optimized'])
@@ -592,9 +616,10 @@ class TestDriverArgumentParser(
         namespace = self.parse_default_args(['--test-optimize-for-size'])
         self.assertTrue(namespace.test)
 
-    def test_implied_defaults_test_early_swift_driver(self):
+    def test_implied_defaults_test(self):
         namespace = self.parse_default_args(['--test'])
         self.assertTrue(namespace.test_early_swift_driver)
+        self.assertTrue(namespace.test_swift)
 
     def test_implied_defaults_test_no_early_swift_driver(self):
         namespace = self.parse_default_args(['--test --skip-early-swift-driver'])
@@ -603,6 +628,16 @@ class TestDriverArgumentParser(
     def test_implied_defaults_test_optimize_none_with_implicit_dynamic(self):
         namespace = self.parse_default_args(
             ['--test-optimize-none-with-implicit-dynamic'])
+        self.assertTrue(namespace.test)
+
+    def test_implied_defaults_test_optimize_none_with_opaque_values(self):
+        namespace = self.parse_default_args(
+            ['--test-optimize-none-with-opaque-values'])
+        self.assertTrue(namespace.test)
+
+    def test_implied_defaults_test_optimize_none_with_lifetime_resolution(self):
+        namespace = self.parse_default_args(
+            ['--test-optimize-none-with-lifetime-resolution'])
         self.assertTrue(namespace.test)
 
     def test_implied_defaults_skip_all_tests(self):

@@ -14,14 +14,17 @@ enum Maybe1<T : Equatable> {
   case nope
   case yep(T)
   // CHECK-LABEL: sil hidden @maybe1_compare {{.*}} {
-  // CHECK:         [[LHS_ADDR:%[^,]+]] = alloc_stack [lexical] $Maybe1
+  // CHECK:         [[TUPLE:%[^,]+]] = alloc_stack $(Maybe1<T>, Maybe1<T>)
+  // CHECK:         copy_addr {{%[^,]+}} to [init] {{%[^,]+}} : $*Maybe1<T>
+  // CHECK:         copy_addr {{%[^,]+}} to [init] {{%[^,]+}} : $*Maybe1<T>
+  // CHECK-NEXT:    [[RHS_ADDR:%[^,]+]] = tuple_element_addr [[TUPLE]] : $*(Maybe1<T>, Maybe1<T>), 1
+  // CHECK-NEXT:    [[LHS_ADDR:%[^,]+]] = tuple_element_addr [[TUPLE]] : $*(Maybe1<T>, Maybe1<T>), 0
   // CHECK:         switch_enum_addr [[LHS_ADDR]] : $*Maybe1<T>, case #Maybe1.yep!enumelt: [[L_YEP:bb[0-9]+]], case #Maybe1.nope!enumelt: {{bb[0-9]+}}
   // CHECK:       [[L_YEP]]:
-  // CHECK:         [[RHS_ADDR:%[^,]+]] = alloc_stack [lexical] $Maybe1
-  // CHECK:         unchecked_take_enum_data_addr [[LHS_ADDR]] : $*Maybe1<T>, #Maybe1.yep!enumelt
+  // CHECK:         unchecked_inplace_enum_data_addr [[LHS_ADDR]] : $*Maybe1<T>, #Maybe1.yep!enumelt
   // CHECK:         switch_enum_addr [[RHS_ADDR]] : $*Maybe1<T>, case #Maybe1.yep!enumelt: [[L_AND_R_YEP:bb[0-9]+]], default {{bb[0-9]+}}
   // CHECK:       [[L_AND_R_YEP]]:
-  // CHECK:         unchecked_take_enum_data_addr [[RHS_ADDR]] : $*Maybe1<T>, #Maybe1.yep!enumelt
+  // CHECK:         unchecked_inplace_enum_data_addr [[RHS_ADDR]] : $*Maybe1<T>, #Maybe1.yep!enumelt
   // CHECK-LABEL: } // end sil function 'maybe1_compare'
   @_silgen_name("maybe1_compare")
   static func compare(_ lhs: Maybe1, _ rhs: Maybe1) -> Bool {
@@ -41,14 +44,17 @@ enum Maybe2<T : Equatable> {
   case yep(T, T)
 
   // CHECK-LABEL: sil hidden @maybe2_compare {{.*}} {
-  // CHECK:         [[LHS_ADDR:%[^,]+]] = alloc_stack [lexical] $Maybe2<T>
+  // CHECK:         [[TUPLE:%[^,]+]] = alloc_stack $(Maybe2<T>, Maybe2<T>)
+  // CHECK:         copy_addr {{%[^,]+}} to [init] {{%[^,]+}} : $*Maybe2<T>
+  // CHECK:         copy_addr {{%[^,]+}} to [init] {{%[^,]+}} : $*Maybe2<T>
+  // CHECK-NEXT:    [[RHS_ADDR:%[^,]+]] = tuple_element_addr [[TUPLE]] : $*(Maybe2<T>, Maybe2<T>), 1
+  // CHECK-NEXT:    [[LHS_ADDR:%[^,]+]] = tuple_element_addr [[TUPLE]] : $*(Maybe2<T>, Maybe2<T>), 0
   // CHECK:         switch_enum_addr [[LHS_ADDR]] : $*Maybe2<T>, case #Maybe2.yep!enumelt: [[L_YEP:bb[0-9]+]], case #Maybe2.nope!enumelt: {{bb[0-9]+}}
   // CHECK:       [[L_YEP]]:
-  // CHECK:         [[RHS_ADDR:%[^,]+]] = alloc_stack [lexical] $Maybe2<T>
-  // CHECK:         unchecked_take_enum_data_addr [[LHS_ADDR]] : $*Maybe2<T>, #Maybe2.yep!enumelt
+  // CHECK:         unchecked_inplace_enum_data_addr [[LHS_ADDR]] : $*Maybe2<T>, #Maybe2.yep!enumelt
   // CHECK:         switch_enum_addr [[RHS_ADDR]] : $*Maybe2<T>, case #Maybe2.yep!enumelt: [[R_YEP:bb[0-9]+]], default {{bb[0-9]+}}
   // CHECK:       [[L_AND_R_YEP]]:
-  // CHECK:         unchecked_take_enum_data_addr [[RHS_ADDR]] : $*Maybe2<T>, #Maybe2.yep!enumelt
+  // CHECK:         unchecked_inplace_enum_data_addr [[RHS_ADDR]] : $*Maybe2<T>, #Maybe2.yep!enumelt
   // CHECK-LABEL: } // end sil function 'maybe2_compare'
   @_silgen_name("maybe2_compare")
   static func compare(_ lhs: Maybe2, _ rhs: Maybe2) -> Bool {
@@ -75,7 +81,7 @@ func doit<T>(_ f: () -> T) -> T {
 // CHECK:         [[CONVERTED:%[^,]+]] = convert_function [[DEPENDENCY]]
 // CHECK:         apply {{%[^,]+}}<(Value, Value)>([[OUTPUT_TUPLE_ADDR]], [[CONVERTED]])
 // CHECK-LABEL: } // end sil function 'duplicate1'
-// CHECK-LABEL: sil private @$s19opaque_values_Onone10duplicate15valuex_xtx_tlFx_xtyXEfU_ : {{.*}} {
+// CHECK-LABEL: sil private [closure] @$s19opaque_values_Onone10duplicate15valuex_xtx_tlFx_xtyXEfU_ : {{.*}} {
 // CHECK:       {{bb[0-9]+}}([[TUPLE_ADDR:%[^,]+]] : $*(Value, Value), [[VALUE_ADDR:%[^,]+]] :
 // CHECK:         [[ELT_1_ADDR:%[^,]+]] = tuple_element_addr [[TUPLE_ADDR]]{{.*}}, 0
 // CHECK:         copy_addr [[VALUE_ADDR]] to [init] [[ELT_1_ADDR]]
@@ -97,7 +103,7 @@ func duplicate1<Value>(value: Value) -> (Value, Value) {
 // CHECK:         [[CONVERTED:%[^,]+]] = convert_function [[DEPENDENCY]]
 // CHECK:         apply {{%[^,]+}}<(one: Value, two: Value)>([[OUTPUT_TUPLE_ADDR]], [[CONVERTED]])
 // CHECK-LABEL: } // end sil function 'duplicate2'
-// CHECK-LABEL: sil private @$s19opaque_values_Onone10duplicate25valuex3one_x3twotx_tlFxAD_xAEtyXEfU_ : {{.*}} {
+// CHECK-LABEL: sil private [closure] @$s19opaque_values_Onone10duplicate25valuex3one_x3twotx_tlFxAD_xAEtyXEfU_ : {{.*}} {
 // CHECK:       {{bb[0-9]+}}([[TUPLE_ADDR:%[^,]+]] : $*(one: Value, two: Value), [[VALUE_ADDR:%[^,]+]] :
 // CHECK:         [[ELT_1_ADDR:%[^,]+]] = tuple_element_addr [[TUPLE_ADDR]]{{.*}}, 0
 // CHECK:         copy_addr [[VALUE_ADDR]] to [init] [[ELT_1_ADDR]]
@@ -131,8 +137,8 @@ func duplicate_with_int2<Value>(value: Value) -> ((Value, Value), Int) {
 // CHECK:         [[CONVERTED:%[^,]+]] = convert_function [[DEPENDENCY]]
 // CHECK:         apply {{%[^,]+}}<(Int, (Value, (Value, (Value, Int), Value)), Int)>({{%[^,]+}}, [[CONVERTED]])
 // CHECK-LABEL: } // end sil function 'duplicate_with_int3'
-// CHECK-LABEL: sil private @$s19opaque_values_Onone19duplicate_with_int35valueSi_x_x_x_SitxttSitx_tlFSi_x_x_x_SitxttSityXEfU_ {{.*}} {
-// CHECK:       {{bb[0-9]+}}([[OUT_ADDR:%[^,]+]] : $*(Int, (Value, (Value, (Value, Int), Value)), Int), [[IN_ADDR:%[^,]+]] : $*Value):
+// CHECK-LABEL: sil private [closure] @$s19opaque_values_Onone19duplicate_with_int35valueSi_x_x_x_SitxttSitx_tlFSi_x_x_x_SitxttSityXEfU_ {{.*}} {
+// CHECK:       {{bb[0-9]+}}([[OUT_ADDR:%[^,]+]] : $*(Int, (Value, (Value, (Value, Int), Value)), Int), [[IN_ADDR:%[^,]+]] : @closureCapture $*Value):
 // CHECK:         [[OUT_1_ADDR:%[^,]+]] = tuple_element_addr [[OUT_ADDR]] : $*(Int, (Value, (Value, (Value, Int), Value)), Int), 1
 // CHECK:         [[OUT_1_0_ADDR:%[^,]+]] = tuple_element_addr [[OUT_1_ADDR]] : $*(Value, (Value, (Value, Int), Value)), 0
 // CHECK:         copy_addr [[IN_ADDR]] to [init] [[OUT_1_0_ADDR]]
@@ -180,7 +186,7 @@ func get_a_generic_tuple<This>(ty: This.Type) {
 // CHECK:         [[SRC_ADDR:%[^,]+]] = alloc_stack $AnyObject
 // CHECK:         store [[SRC]] to [[SRC_ADDR]]
 // CHECK:         [[DEST_ADDR:%[^,]+]] = alloc_stack $@thick any AnyObject.Type
-// CHECK:         unconditional_checked_cast_addr AnyObject in [[SRC_ADDR]] {{.*}} to @thick any AnyObject.Type in [[DEST_ADDR]]
+// CHECK:         unconditional_checked_cast_addr AnyObject in [[SRC_ADDR]] {{.*}} to any AnyObject.Type in [[DEST_ADDR]]
 // CHECK:         [[DEST:%[^,]+]] = load [[DEST_ADDR]]
 // CHECK:         dealloc_stack [[DEST_ADDR]]
 // CHECK:         dealloc_stack [[SRC_ADDR]]
@@ -196,7 +202,7 @@ func castAnyObjectToMeta(_ ao: any AnyObject) -> AnyObject.Type {
 // CHECK:         [[SRC_ADDR:%[^,]+]] = alloc_stack $T
 // CHECK:         copy_addr [[SRC]] to [init] [[SRC_ADDR]]
 // CHECK:         [[DEST_ADDR:%[^,]+]] = alloc_stack $@thick any AnyObject.Type
-// CHECK:         unconditional_checked_cast_addr T in [[SRC_ADDR]] {{.*}} to @thick any AnyObject.Type in [[DEST_ADDR]]
+// CHECK:         unconditional_checked_cast_addr T in [[SRC_ADDR]] {{.*}} to any AnyObject.Type in [[DEST_ADDR]]
 // CHECK:         [[DEST:%[^,]+]] = load [[DEST_ADDR]]
 // CHECK:         dealloc_stack [[DEST_ADDR]]
 // CHECK:         dealloc_stack [[SRC_ADDR]]

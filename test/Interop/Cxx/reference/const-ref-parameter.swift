@@ -14,6 +14,9 @@ func testFunction() {
     _ = cxx.doOtherThing(a)
     _ = OptionsConsumerCxx.build(a)
     _ = OptionsConsumerCxx.doThing(a)
+
+    objc.consumeOptions(a)
+    cxx.consumeOptions(consuming: a)
 }
 
 // RUN: %target-swift-ide-test -print-module -module-to-print=ConstRefParameter -I %S/Inputs -source-filename=x -enable-experimental-cxx-interop -enable-objc-interop | %FileCheck -check-prefix=CHECK-IDE-TEST %s
@@ -23,15 +26,15 @@ func testFunction() {
 // COM: FIXME: should it be consumer(options:)?
 // CHECK-IDE-TEST: class func consumer(withOptions options: OptionsStruct) -> Self
 // COM: FIXME: should it be doThing(options:)?
-// CHECK-IDE-TEST: class func doThing(withOptions options: OptionsStruct) -> Int32
+// CHECK-IDE-TEST: class func doThing(withOptions options: OptionsStruct) -> CInt
 // COM: FIXME: should it be doOtherThing(options:)?
-// CHECK-IDE-TEST: func doOtherThing(withOptions options: OptionsStruct) -> Float
+// CHECK-IDE-TEST: func doOtherThing(withOptions options: OptionsStruct) -> CFloat
 
 // CHECK-IDE-TEST: struct OptionsConsumerCxx
 // CHECK-IDE-TEST: init(_ options: OptionsStruct)
 // CHECK-IDE-TEST: static func build(_ options: OptionsStruct) -> OptionsConsumerCxx
-// CHECK-IDE-TEST: static func doThing(_ options: OptionsStruct) -> Int32
-// CHECK-IDE-TEST: mutating func doOtherThing(_ options: OptionsStruct) -> Float
+// CHECK-IDE-TEST: static func doThing(_ options: OptionsStruct) -> CInt
+// CHECK-IDE-TEST: mutating func doOtherThing(_ options: OptionsStruct) -> CFloat
 
 
 // RUN: %target-swift-frontend -c -enable-experimental-cxx-interop -enable-objc-interop -I %S/Inputs %s -Xllvm -sil-print-types -emit-silgen -o - | %FileCheck %s
@@ -52,18 +55,23 @@ func testFunction() {
 // CHECK-NEXT: apply [[FN4]]
 // CHECK-SAME: : $@convention(objc_method) (@in_guaranteed OptionsStruct, @objc_metatype OptionsConsumerObjC.Type) -> Int32
 
-// CHECK: [[FN5:%[0-9]+]] = function_ref @_ZN18OptionsConsumerCxxC1ERK13OptionsStruct : $@convention(c) (@in_guaranteed OptionsStruct) -> @out OptionsConsumerCxx
+// CHECK: [[FN5:%[0-9]+]] = function_ref @$sSo18OptionsConsumerCxxVyABSo0A6StructVcfCTo : $@convention(c) (@in_guaranteed OptionsStruct) -> @out OptionsConsumerCxx
 // CHECK-NEXT: apply [[FN5]]
 // CHECK-SAME: : $@convention(c) (@in_guaranteed OptionsStruct) -> @out OptionsConsumerCxx
 
-// CHECK: [[FN6:%[0-9]+]] = function_ref @_ZN18OptionsConsumerCxx12doOtherThingERK13OptionsStruct : $@convention(cxx_method) (@in_guaranteed OptionsStruct, @inout OptionsConsumerCxx) -> Float
+// CHECK: [[FN6:%[0-9]+]] = function_ref @$sSo18OptionsConsumerCxxV12doOtherThingySfSo0A6StructVFTo : $@convention(cxx_method) (@in_guaranteed OptionsStruct, @inout OptionsConsumerCxx) -> Float
 // CHECK-NEXT: apply [[FN6]]
 // CHECK-SAME: : $@convention(cxx_method) (@in_guaranteed OptionsStruct, @inout OptionsConsumerCxx) -> Float
 
-// CHECK: [[FN6:%[0-9]+]] = function_ref @_ZN18OptionsConsumerCxx5buildERK13OptionsStruct : $@convention(c) (@in_guaranteed OptionsStruct) -> OptionsConsumerCxx
+// CHECK: [[FN6:%[0-9]+]] = function_ref @$sSo18OptionsConsumerCxxV5buildyABSo0A6StructVFZTo : $@convention(c) (@in_guaranteed OptionsStruct) -> OptionsConsumerCxx
 // CHECK-NEXT: apply [[FN6]]
 // CHECK-SAME: : $@convention(c) (@in_guaranteed OptionsStruct) -> OptionsConsumerCxx
 
-// CHECK: [[FN7:%[0-9]+]] = function_ref @_ZN18OptionsConsumerCxx7doThingERK13OptionsStruct : $@convention(c) (@in_guaranteed OptionsStruct) -> Int32
+// CHECK: [[FN7:%[0-9]+]] = function_ref @$sSo18OptionsConsumerCxxV7doThingys5Int32VSo0A6StructVFZTo : $@convention(c) (@in_guaranteed OptionsStruct) -> Int32
 // CHECK-NEXT: apply [[FN7]]
 // CHECK-SAME: : $@convention(c) (@in_guaranteed OptionsStruct) -> Int32
+
+// An rvalue reference is destroyed by the caller, whether the callee is an
+// Objective-C or a C++ method.
+// CHECK: objc_method {{%[0-9]+}} : $OptionsConsumerObjC, #OptionsConsumerObjC.consumeOptions!foreign : {{.*}}, $@convention(objc_method) (@in_cxx OptionsStruct, OptionsConsumerObjC) -> ()
+// CHECK: function_ref @$sSo18OptionsConsumerCxxV07consumeA09consumingySo0A6StructVn_tFTo : $@convention(cxx_method) (@in_cxx OptionsStruct, @inout OptionsConsumerCxx) -> ()

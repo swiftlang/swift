@@ -14,20 +14,24 @@
 
 #include "MoveOnlyDiagnostics.h"
 
+#include "swift/AST/Attr.h"
+#include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/DiagnosticsSIL.h"
 #include "swift/AST/Stmt.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/Defer.h"
-#include "swift/SIL/BasicBlockBits.h"
+#include "swift/ClangImporter/ClangImporter.h"
+#include "swift/SIL/ApplySite.h"
 #include "swift/SIL/BasicBlockDatastructures.h"
 #include "swift/SIL/DebugUtils.h"
 #include "swift/SIL/FieldSensitivePrunedLiveness.h"
 #include "swift/SIL/SILArgument.h"
+#include "swift/SIL/SILInstruction.h"
 #include "swift/SILOptimizer/Utils/VariableNameUtils.h"
+#include "clang/AST/DeclCXX.h"
 #include "llvm/Support/Debug.h"
 
 #include "MoveOnlyTypeUtils.h"
+#include "MoveOnlyUtils.h"
 using namespace swift;
 using namespace swift::siloptimizer;
 
@@ -81,11 +85,148 @@ static void diagnose(ASTContext &context, SourceLoc loc, Diag<T...> diag,
   context.Diags.diagnose(loc, diag, std::forward<U>(args)...);
 }
 
+/// If \p value is only used as the callee of a call, return that call.
+static FullApplySite getCallOfCallee(SILValue value) {
+  auto *user = getSingleNonDebugUser(value);
+  if (!user)
+    return FullApplySite();
+  auto apply = FullApplySite::isa(user);
+  if (!apply || apply.getCallee() != value)
+    return FullApplySite();
+  return apply;
+}
+
+/// If \p user consumes \p markedValue, or a function value projected from it,
+/// by calling it, return the type of the function that it calls. Looks through
+/// a copy or a load whose only use is the callee of the call, and through a
+/// destructure, which the object checker forms to call a stored function value
+/// of a borrowed aggregate.
+static CanSILFunctionType
+getConsumingCalleeType(MarkUnresolvedNonCopyableValueInst *markedValue,
+                       SILInstruction *user) {
+  FullApplySite apply;
+  if (isa<CopyValueInst, LoadInst>(user)) {
+    apply = getCallOfCallee(cast<SingleValueInstruction>(user));
+  } else if (isa<DestructureStructInst, DestructureTupleInst>(user)) {
+    // Every other element must only be destroyed, so that the call is the
+    // only reason for the destructure.
+    for (auto result : user->getResults()) {
+      if (auto call = getCallOfCallee(result)) {
+        if (apply)
+          return CanSILFunctionType();
+        apply = call;
+        continue;
+      }
+      if (!result->getType().isTrivial(*user->getFunction()) &&
+          !llvm::all_of(getNonDebugUses(result), [](Operand *use) {
+            return isa<DestroyValueInst>(use->getUser());
+          }))
+        return CanSILFunctionType();
+    }
+  } else if ((apply = FullApplySite::isa(user))) {
+    // The consumed value must be the callee. If the callee is the marked
+    // value, a consumed argument must be some other value. Otherwise, the call
+    // only consumes the callee if it consumes no argument.
+    auto isMarkedValue = [&](SILValue value) {
+      return lookThroughOwnershipInsts(value) == markedValue;
+    };
+    bool calleeIsMarkedValue = isMarkedValue(apply.getCallee());
+    for (auto &op : apply.getArgumentOperands()) {
+      if (!apply.getArgumentConvention(op).isOwnedConventionInCaller())
+        continue;
+      if (!calleeIsMarkedValue || isMarkedValue(op.get()))
+        return CanSILFunctionType();
+    }
+  }
+  if (!apply)
+    return CanSILFunctionType();
+
+  auto calleeTy = apply.getCallee()->getType().getAs<SILFunctionType>();
+  if (!calleeTy || !calleeTy->isCallConsuming())
+    return CanSILFunctionType();
+  return calleeTy;
+}
+
+/// Emit \p note at \p user, which consumes \p markedValue. If \p user consumes
+/// it by calling a function, emit \p callNote instead, which explains that
+/// the call consumes the function.
+static void diagnoseConsumingUse(
+    ASTContext &context, MarkUnresolvedNonCopyableValueInst *markedValue,
+    SILInstruction *user,
+    Diag<> note = diag::sil_movechecking_consuming_use_here,
+    Diag<StringRef> callNote = diag::sil_movechecking_consumed_by_call_here) {
+  if (auto calleeTy = getConsumingCalleeType(markedValue, user)) {
+    diagnose(
+        context, user, callNote,
+        getExecutionSemanticsAttrSpelling(*calleeTy->getExecutionSemantics()));
+    return;
+  }
+  diagnose(context, user, note);
+}
+
+/// Returns true if \p user consumes \p markedValue itself by calling it, as
+/// opposed to consuming a value that is projected from it.
+static bool isCallOfMarkedValue(MarkUnresolvedNonCopyableValueInst *markedValue,
+                                SILInstruction *user) {
+  auto calleeTy = getConsumingCalleeType(markedValue, user);
+  if (!calleeTy)
+    return false;
+  auto markedTy = markedValue->getType().getObjectType();
+  return markedTy.getASTType() == calleeTy;
+}
+
+/// Emit an error that \p markedValue is consumed by both \p firstUser and
+/// \p secondUser. If both of them call \p markedValue, say that it is called
+/// more than once instead.
+static void diagnoseConsumedMoreThanOnce(
+    ASTContext &context, MarkUnresolvedNonCopyableValueInst *markedValue,
+    StringRef varName, SILInstruction *firstUser, SILInstruction *secondUser) {
+  if (isCallOfMarkedValue(markedValue, firstUser) &&
+      isCallOfMarkedValue(markedValue, secondUser)) {
+    diagnose(context, markedValue,
+             diag::sil_movechecking_value_called_more_than_once, varName);
+    diagnose(context, firstUser, diag::sil_movechecking_called_here);
+    diagnose(context, secondUser, diag::sil_movechecking_called_again_here);
+    return;
+  }
+
+  diagnose(context, markedValue,
+           diag::sil_movechecking_owned_value_consumed_more_than_once, varName);
+  diagnoseConsumingUse(context, markedValue, firstUser);
+  diagnoseConsumingUse(context, markedValue, secondUser,
+                       diag::sil_movechecking_consumed_again_here,
+                       diag::sil_movechecking_consumed_again_by_call_here);
+}
+
+/// Emit an error that \p markedValue is consumed by \p user in a loop, with
+/// \p consumedNote at \p user if \p user doesn't call \p markedValue.
+static void diagnoseConsumedInALoop(
+    ASTContext &context, MarkUnresolvedNonCopyableValueInst *markedValue,
+    StringRef varName, SILInstruction *user, Diag<> consumedNote) {
+  if (isCallOfMarkedValue(markedValue, user)) {
+    diagnose(context, markedValue,
+             diag::sil_movechecking_value_called_in_a_loop, varName);
+    diagnose(context, user, diag::sil_movechecking_called_in_loop_here);
+    return;
+  }
+  diagnose(context, markedValue,
+           diag::sil_movechecking_value_consumed_in_a_loop, varName);
+  diagnose(context, user, consumedNote);
+}
+
 static void getVariableNameForValue(MarkUnresolvedNonCopyableValueInst *mmci,
                                     SmallString<64> &resultingString) {
   VariableNameInferrer inferrer(mmci->getFunction(), resultingString);
   if (inferrer.tryInferNameFromUses(mmci))
     return;
+  // A field of a copyable struct may be projected from a temporary or another
+  // unnamed value, in which case the field is named on its own.
+  if (auto *sea = noncopyable::getFieldOfCopyableStruct(
+          stripAccessMarkers(mmci->getOperand()))) {
+    if (!inferrer.inferByWalkingUsesToDefsReturningRoot(mmci->getOperand()))
+      resultingString += sea->getField()->getName().str();
+    return;
+  }
   inferrer.inferByWalkingUsesToDefs(mmci->getOperand());
 }
 
@@ -187,6 +328,7 @@ void DiagnosticEmitter::emitMissingConsumeInDiscardingContext(
       case StmtKind::Case:
       case StmtKind::Fallthrough:
       case StmtKind::Discard:
+      case StmtKind::Opaque:
         return false;
       };
     }
@@ -196,7 +338,8 @@ void DiagnosticEmitter::emitMissingConsumeInDiscardingContext(
     case SILLocation::CleanupKind:
     case SILLocation::ArtificialUnreachableKind:
       return false;
-    };
+    }
+    llvm_unreachable("covered switch");
   };
 
   // An instruction corresponding to the logical place where the value is
@@ -284,16 +427,28 @@ void DiagnosticEmitter::emitObjectGuaranteedDiagnostic(
                diag::sil_movechecking_capture_consumed,
                varName);
       emitObjectDiagnosticsForGuaranteedUses(
-          true /*ignore partial apply uses*/);
+          markedValue, true /*ignore partial apply uses*/);
       registerDiagnosticEmitted(markedValue);
       return;
     }
   }
 
-  diagnose(astContext, markedValue,
-           diag::sil_movechecking_guaranteed_value_consumed, varName);
+  // If every consume is a call of the borrowed function value, say so.
+  auto isCall = [&](SILInstruction *user) {
+    return OSSACanonicalizer::isPartialApplyUser(user) ||
+           isCallOfMarkedValue(markedValue, user);
+  };
+  if (llvm::all_of(getCanonicalizer().consumingUsesNeedingCopy, isCall) &&
+      llvm::all_of(getCanonicalizer().consumingBoundaryUsers, isCall)) {
+    diagnose(astContext, markedValue,
+             diag::sil_movechecking_guaranteed_value_called, varName);
+  } else {
+    diagnose(astContext, markedValue,
+             diag::sil_movechecking_guaranteed_value_consumed, varName);
+  }
 
-  emitObjectDiagnosticsForGuaranteedUses(true /*ignore partial apply uses*/);
+  emitObjectDiagnosticsForGuaranteedUses(markedValue,
+                                         true /*ignore partial apply uses*/);
 }
 
 void DiagnosticEmitter::emitObjectOwnedDiagnostic(
@@ -339,13 +494,8 @@ void DiagnosticEmitter::emitObjectOwnedDiagnostic(
          ii != ie; ++ii) {
       if (consumingUserSet.contains(&*ii)) {
         foundSingleBlockError = true;
-        diagnose(astContext, markedValue,
-                 diag::sil_movechecking_owned_value_consumed_more_than_once,
-                 varName);
-        diagnose(astContext, user,
-                 diag::sil_movechecking_consuming_use_here);
-        diagnose(astContext, &*ii,
-                 diag::sil_movechecking_consumed_again_here);
+        diagnoseConsumedMoreThanOnce(astContext, markedValue, varName, user,
+                                     &*ii);
         break;
       }
 
@@ -353,8 +503,7 @@ void DiagnosticEmitter::emitObjectOwnedDiagnostic(
         foundSingleBlockError = true;
         diagnose(astContext, markedValue,
                  diag::sil_movechecking_value_used_after_consume, varName);
-        diagnose(astContext, user,
-                 diag::sil_movechecking_consuming_use_here);
+        diagnoseConsumingUse(astContext, markedValue, user);
         diagnose(astContext, &*ii,
                  diag::sil_movechecking_nonconsuming_use_here);
         break;
@@ -374,11 +523,8 @@ void DiagnosticEmitter::emitObjectOwnedDiagnostic(
       // First, check if we are visiting the same block as our user block. In
       // such a case, we found a consuming use within a loop.
       if (nextBlock == user->getParent()) {
-        diagnose(astContext, markedValue,
-                 diag::sil_movechecking_value_consumed_in_a_loop, varName);
-        auto d =
-            diag::sil_movechecking_consumed_in_loop_here;
-        diagnose(astContext, user, d);
+        diagnoseConsumedInALoop(astContext, markedValue, varName, user,
+                                diag::sil_movechecking_consumed_in_loop_here);
         break;
       }
 
@@ -386,14 +532,8 @@ void DiagnosticEmitter::emitObjectOwnedDiagnostic(
         auto iter = consumingBlockToUserMap.find(nextBlock);
         if (iter != consumingBlockToUserMap.end()) {
           // We found it... emit the error and break.
-          diagnose(
-              astContext, markedValue,
-              diag::sil_movechecking_owned_value_consumed_more_than_once,
-              varName);
-          diagnose(astContext, user,
-                   diag::sil_movechecking_consuming_use_here);
-          diagnose(astContext, iter->second,
-                   diag::sil_movechecking_consumed_again_here);
+          diagnoseConsumedMoreThanOnce(astContext, markedValue, varName, user,
+                                       iter->second);
           break;
         }
       }
@@ -404,8 +544,7 @@ void DiagnosticEmitter::emitObjectOwnedDiagnostic(
           // We found it... emit the error and break.
           diagnose(astContext, markedValue,
                    diag::sil_movechecking_value_used_after_consume, varName);
-          diagnose(astContext, user,
-                   diag::sil_movechecking_consuming_use_here);
+          diagnoseConsumingUse(astContext, markedValue, user);
           diagnose(astContext, iter->second,
                    diag::sil_movechecking_nonconsuming_use_here);
           break;
@@ -421,6 +560,7 @@ void DiagnosticEmitter::emitObjectOwnedDiagnostic(
 }
 
 void DiagnosticEmitter::emitObjectDiagnosticsForGuaranteedUses(
+    MarkUnresolvedNonCopyableValueInst *markedValue,
     bool ignorePartialApplyUses) const {
   auto &astContext = fn->getASTContext();
 
@@ -428,15 +568,14 @@ void DiagnosticEmitter::emitObjectDiagnosticsForGuaranteedUses(
     if (ignorePartialApplyUses &&
         OSSACanonicalizer::isPartialApplyUser(consumingUser))
       continue;
-    diagnose(astContext, consumingUser,
-             diag::sil_movechecking_consuming_use_here);
+    diagnoseConsumingUse(astContext, markedValue, consumingUser);
   }
 
   for (auto *user : getCanonicalizer().consumingBoundaryUsers) {
     if (ignorePartialApplyUses && OSSACanonicalizer::isPartialApplyUser(user))
       continue;
 
-    diagnose(astContext, user, diag::sil_movechecking_consuming_use_here);
+    diagnoseConsumingUse(astContext, markedValue, user);
   }
 }
 
@@ -527,10 +666,8 @@ void DiagnosticEmitter::emitAddressDiagnostic(
   // If our liveness use is the same as our violating use, then we know that we
   // had a loop. Give a better diagnostic.
   if (lastLiveUser == violatingUser) {
-    diagnose(astContext, markedValue,
-             diag::sil_movechecking_value_consumed_in_a_loop, varName);
-    diagnose(astContext, violatingUser,
-             diag::sil_movechecking_consuming_use_here);
+    diagnoseConsumedInALoop(astContext, markedValue, varName, violatingUser,
+                            diag::sil_movechecking_consuming_use_here);
     return;
   }
 
@@ -552,28 +689,41 @@ void DiagnosticEmitter::emitAddressDiagnostic(
                varName, isClosureCapture(markedValue));
       break;
     }
-    diagnose(astContext, violatingUser,
-             diag::sil_movechecking_consuming_use_here);
+    diagnoseConsumingUse(astContext, markedValue, violatingUser);
     return;
+  }
+
+  // In a `deinit`, the `self` value is implicitly consumed, marked by an
+  // implicit `drop_deinit` instruction. In this situation, it isn't helpful to
+  // point at the `drop_deinit` itself as a "consuming use" as if the developer
+  // had written it, so instead explain the limitation more directly.
+  auto violatingLoc = violatingUser->getLoc();
+  if (violatingLoc.isImplicit()) {
+    auto violatingParam = violatingLoc.getAsASTNode<ParamDecl>();
+    if (isa<DropDeinitInst>(violatingUser)
+        && violatingParam
+        && violatingParam->isSelfParameter()
+        && isa<DestructorDecl>(violatingParam->getDeclContext())) {
+      diagnose(astContext, lastLiveUser,
+               isUseConsuming
+                 ? diag::sil_movechecking_consume_entire_self_in_deinit
+                 : diag::sil_movechecking_mutate_entire_self_in_deinit,
+               violatingParam->getTypeInContext());
+      return;
+    }
   }
 
   // First if we are consuming emit an error for no implicit copy semantics.
   if (isUseConsuming) {
-    diagnose(astContext, markedValue,
-             diag::sil_movechecking_owned_value_consumed_more_than_once,
-             varName);
-    diagnose(astContext, violatingUser,
-             diag::sil_movechecking_consuming_use_here);
-    diagnose(astContext, lastLiveUser,
-             diag::sil_movechecking_consumed_again_here);
+    diagnoseConsumedMoreThanOnce(astContext, markedValue, varName,
+                                 violatingUser, lastLiveUser);
     return;
   }
 
   // Otherwise, use the "used after consuming use" error.
   diagnose(astContext, markedValue,
            diag::sil_movechecking_value_used_after_consume, varName);
-  diagnose(astContext, violatingUser,
-           diag::sil_movechecking_consuming_use_here);
+  diagnoseConsumingUse(astContext, markedValue, violatingUser);
   diagnose(astContext, lastLiveUser,
            diag::sil_movechecking_nonconsuming_use_here);
 }
@@ -604,8 +754,7 @@ void DiagnosticEmitter::emitInOutEndOfFunctionDiagnostic(
       astContext, markedValue,
       diag::sil_movechecking_not_reinitialized_before_end_of_function,
       varName, isClosureCapture(markedValue));
-  diagnose(astContext, violatingUser,
-           diag::sil_movechecking_consuming_use_here);
+  diagnoseConsumingUse(astContext, markedValue, violatingUser);
 }
 
 void DiagnosticEmitter::emitAddressDiagnosticNoCopy(
@@ -625,9 +774,11 @@ void DiagnosticEmitter::emitAddressDiagnosticNoCopy(
   // Otherwise, we need to do no implicit copy semantics. If our last use was
   // consuming message:
   diagnose(astContext, markedValue,
-           diag::sil_movechecking_guaranteed_value_consumed, varName);
-  diagnose(astContext, consumingUser,
-           diag::sil_movechecking_consuming_use_here);
+           isCallOfMarkedValue(markedValue, consumingUser)
+               ? diag::sil_movechecking_guaranteed_value_called
+               : diag::sil_movechecking_guaranteed_value_consumed,
+           varName);
+  diagnoseConsumingUse(astContext, markedValue, consumingUser);
   registerDiagnosticEmitted(markedValue);
 }
 
@@ -718,6 +869,23 @@ void DiagnosticEmitter::emitObjectInstConsumesAndUsesValue(
   registerDiagnosticEmitted(markedValue);
 }
 
+void DiagnosticEmitter::emitAddressInstConsumesAndUsesValue(
+    MarkUnresolvedNonCopyableValueInst *markedValue, SILInstruction *user) {
+  LLVM_DEBUG(llvm::dbgs() << "Emitting address consumed and used error!\n");
+  LLVM_DEBUG(llvm::dbgs() << "    Mark: " << *markedValue);
+  LLVM_DEBUG(llvm::dbgs() << "    User: " << *user);
+
+  auto &astContext = markedValue->getModule().getASTContext();
+  SmallString<64> varName;
+  getVariableNameForValue(markedValue, varName);
+  diagnose(astContext, markedValue,
+           diag::sil_movechecking_owned_value_consumed_and_used_at_same_time,
+           varName);
+  diagnose(astContext, user,
+           diag::sil_movechecking_consuming_and_non_consuming_uses_here);
+  registerDiagnosticEmitted(markedValue);
+}
+
 bool DiagnosticEmitter::emitGlobalOrClassFieldLoadedAndConsumed(
     MarkUnresolvedNonCopyableValueInst *markedValue) {
   SmallString<64> varName;
@@ -730,22 +898,43 @@ bool DiagnosticEmitter::emitGlobalOrClassFieldLoadedAndConsumed(
     diagnose(markedValue->getModule().getASTContext(),
              markedValue,
              diag::sil_movechecking_notconsumable_but_assignable_was_consumed,
-             varName, /*isGlobal=*/false);
+             varName, /*class*/ 0);
     registerDiagnosticEmitted(markedValue);
     return true;
   }
 
-  // is it a global?
-  if (isa<GlobalAddrInst>(operand)) {
+  // is it a field of a copyable struct?
+  if (noncopyable::getFieldOfCopyableStruct(operand)) {
+    diagnose(markedValue->getModule().getASTContext(), markedValue,
+             diag::sil_movechecking_notconsumable_but_assignable_was_consumed,
+             varName, /*copyable struct*/ 2);
+    registerDiagnosticEmitted(markedValue);
+    return true;
+  }
+
+  // is it a global? A lazily initialized global (or a static property) is
+  // reached through its addressor rather than a global_addr.
+  bool isGlobal = isa<GlobalAddrInst>(operand);
+  if (auto *ptrToAddr = dyn_cast<PointerToAddressInst>(operand))
+    if (auto *apply = dyn_cast<ApplyInst>(ptrToAddr->getOperand()))
+      if (auto *callee = apply->getReferencedFunctionOrNull())
+        isGlobal = callee->isGlobalInit();
+  if (isGlobal) {
     diagnose(markedValue->getModule().getASTContext(),
              markedValue,
              diag::sil_movechecking_notconsumable_but_assignable_was_consumed,
-             varName, /*isGlobal=*/true);
+             varName, /*global*/ 1);
     registerDiagnosticEmitted(markedValue);
     return true;
   }
 
   return false;
+}
+
+void DiagnosticEmitter::emitNonConsumableStorageConsumed(
+    MarkUnresolvedNonCopyableValueInst *markedValue) {
+  if (!emitGlobalOrClassFieldLoadedAndConsumed(markedValue))
+    emitAddressEscapingClosureCaptureLoadedAndConsumed(markedValue);
 }
 
 void DiagnosticEmitter::emitAddressEscapingClosureCaptureLoadedAndConsumed(
@@ -775,11 +964,11 @@ void DiagnosticEmitter::emitPromotedBoxArgumentError(
 
   // Now for each consuming use that needs a copy...
   for (auto *user : getCanonicalizer().consumingUsesNeedingCopy) {
-    diagnose(astContext, user, diag::sil_movechecking_consuming_use_here);
+    diagnoseConsumingUse(astContext, markedValue, user);
   }
 
   for (auto *user : getCanonicalizer().consumingBoundaryUsers) {
-    diagnose(astContext, user, diag::sil_movechecking_consuming_use_here);
+    diagnoseConsumingUse(astContext, markedValue, user);
   }
 }
 
@@ -828,10 +1017,6 @@ void DiagnosticEmitter::emitCannotPartiallyMutateError(
     return;
   }
   case PartialMutationError::Kind::HasDeinit: {
-    assert(
-        astContext.LangOpts.hasFeature(Feature::MoveOnlyPartialConsumption) ||
-        astContext.LangOpts.hasFeature(
-            Feature::MoveOnlyPartialReinitialization));
     auto diagnostic = [&]() {
       switch (kind) {
       case PartialMutation::Kind::Consume:
@@ -839,22 +1024,26 @@ void DiagnosticEmitter::emitCannotPartiallyMutateError(
       case PartialMutation::Kind::Reinit:
         return diag::sil_movechecking_cannot_partially_reinit_has_deinit;
       }
+      llvm_unreachable("covered switch");
     }();
     diagnose(astContext, user, diagnostic, varName);
     registerDiagnosticEmitted(address);
-    auto deinitLoc =
-        error.getDeinitingNominal().getValueTypeDestructor()->getLoc(
-            /*SerializedOK=*/false);
+    auto &nominal = error.getDeinitingNominal();
+    SourceLoc deinitLoc;
+    if (auto *deinit = nominal.getValueTypeDestructor()) {
+      deinitLoc = deinit->getLoc(/*SerializedOK=*/false);
+    } else if (auto *record = dyn_cast_or_null<clang::CXXRecordDecl>(
+                   nominal.getClangDecl())) {
+      if (auto *destructor = importer::findNonTrivialDestructor(record))
+        deinitLoc = astContext.getClangModuleLoader()->importSourceLocation(
+            destructor->getLocation());
+    }
     if (!deinitLoc)
       return;
     astContext.Diags.diagnose(deinitLoc, diag::sil_movechecking_deinit_here);
     return;
   }
   case PartialMutationError::Kind::NonfrozenImportedType: {
-    assert(
-        astContext.LangOpts.hasFeature(Feature::MoveOnlyPartialConsumption) ||
-        astContext.LangOpts.hasFeature(
-            Feature::MoveOnlyPartialReinitialization));
     auto &nominal = error.getNonfrozenImportedNominal();
     auto diagnostic = [&]() {
       switch (kind) {
@@ -863,6 +1052,7 @@ void DiagnosticEmitter::emitCannotPartiallyMutateError(
       case PartialMutation::Kind::Reinit:
         return diag::sil_movechecking_cannot_partially_reinit_nonfrozen;
       }
+      llvm_unreachable("covered switch");
     }();
     diagnose(astContext, user, diagnostic, varName,
              nominal.getDeclaredInterfaceType(), nominal.getModuleContext());
@@ -870,10 +1060,6 @@ void DiagnosticEmitter::emitCannotPartiallyMutateError(
     return;
   }
   case PartialMutationError::Kind::NonfrozenUsableFromInlineType: {
-    assert(
-        astContext.LangOpts.hasFeature(Feature::MoveOnlyPartialConsumption) ||
-        astContext.LangOpts.hasFeature(
-            Feature::MoveOnlyPartialReinitialization));
     auto &nominal = error.getNonfrozenUsableFromInlineNominal();
     auto diagnostic = [&]() {
       switch (kind) {
@@ -884,6 +1070,7 @@ void DiagnosticEmitter::emitCannotPartiallyMutateError(
         return diag::
             sil_movechecking_cannot_partially_reinit_exported_usableFromInline_alwaysEmitIntoClient;
       }
+      llvm_unreachable("covered switch");
     }();
     diagnose(astContext, user, diagnostic, varName,
              nominal.getDeclaredInterfaceType());

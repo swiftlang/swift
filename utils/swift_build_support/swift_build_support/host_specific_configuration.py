@@ -215,6 +215,24 @@ class HostSpecificConfiguration(object):
                     self.swift_test_run_targets.append(
                         "check-swift{}-optimize_none_with_implicit_dynamic-{}"
                         .format(subset_suffix, name))
+                # TODO: restricted to the major platforms during opaque values
+                # bring-up; widen as coverage stabilizes.
+                if args.test_optimize_none_with_opaque_values and \
+                        not test_host_only and \
+                        deployment_platform in [
+                            StdlibDeploymentTarget.OSX,
+                            StdlibDeploymentTarget.Linux,
+                            StdlibDeploymentTarget.Windows]:
+                    self.swift_test_run_targets.append(
+                        "check-swift{}-optimize_none_with_opaque_values-{}"
+                        .format(subset_suffix, name))
+                # TODO: restricted to macOS during LifetimeResolution bring-up.
+                if args.test_optimize_none_with_lifetime_resolution and \
+                        not test_host_only and \
+                        deployment_platform == StdlibDeploymentTarget.OSX:
+                    self.swift_test_run_targets.append(
+                        "check-swift{}-optimize_none_with_lifetime_resolution-{}"
+                        .format(subset_suffix, name))
 
             # Only pull in these flags when cross-compiling with
             # --cross-compile-hosts.

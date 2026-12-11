@@ -35,16 +35,11 @@ public protocol Executor: AnyObject, Sendable {
   @available(StdlibDeploymentTarget 5.9, *)
   func enqueue(_ job: consuming ExecutorJob)
   #endif // !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
-
-  #if !$Embedded
-  /// `true` if this is the main executor.
-  @available(StdlibDeploymentTarget 6.2, *)
-  var isMainExecutor: Bool { get }
-  #endif
 }
 
-@available(StdlibDeploymentTarget 6.2, *)
-public protocol SchedulableExecutor: Executor {
+@_spi(ExperimentalScheduling)
+@available(StdlibDeploymentTarget 6.3, *)
+public protocol SchedulingExecutor: Executor {
 
   #if !$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
 
@@ -63,7 +58,7 @@ public protocol SchedulableExecutor: Executor {
   /// - tolerance: The maximum additional delay permissible before the
   ///              job is executed.  `nil` means no limit.
   /// - clock:     The clock used for the delay.
-  @available(StdlibDeploymentTarget 6.2, *)
+  @available(StdlibDeploymentTarget 6.3, *)
   func enqueue<C: Clock>(_ job: consuming ExecutorJob,
                          after delay: C.Duration,
                          tolerance: C.Duration?,
@@ -82,8 +77,8 @@ public protocol SchedulableExecutor: Executor {
   ///              will not be executed before this time.
   /// - tolerance: The maximum additional delay permissible before the
   ///              job is executed.  `nil` means no limit.
-  /// - clock:     The clock used for the delay..
-  @available(StdlibDeploymentTarget 6.2, *)
+  /// - clock:     The clock used for the delay.
+  @available(StdlibDeploymentTarget 6.3, *)
   func enqueue<C: Clock>(_ job: consuming ExecutorJob,
                          at instant: C.Instant,
                          tolerance: C.Duration?,
@@ -100,7 +95,7 @@ extension Actor {
   /// This converts the actor's ``Actor/unownedExecutor`` to a ``SerialExecutor`` while
   /// retaining the actor for the duration of the operation. This is to ensure the lifetime
   /// of the executor while performing the operation.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @available(SwiftStdlib 5.1, *)
   public nonisolated func withSerialExecutor<T: ~Copyable, E: Error>(_ operation: (any SerialExecutor) throws(E) -> T) throws(E) -> T {
     try operation(unsafe unsafeBitCast(self.unownedExecutor, to: (any SerialExecutor).self))
@@ -111,7 +106,7 @@ extension Actor {
   /// This converts the actor's ``Actor/unownedExecutor`` to a ``SerialExecutor`` while
   /// retaining the actor for the duration of the operation. This is to ensure the lifetime
   /// of the executor while performing the operation.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @available(SwiftStdlib 5.1, *)
   public nonisolated func withSerialExecutor<T: ~Copyable, E: Error>(_ operation: nonisolated(nonsending) (any SerialExecutor) async throws(E) -> T) async throws(E) -> T {
     try await operation(unsafe unsafeBitCast(self.unownedExecutor, to: (any SerialExecutor).self))
@@ -119,16 +114,23 @@ extension Actor {
 }
 
 extension Executor {
-  /// Return this executable as a SchedulableExecutor, or nil if that is
+
+  #if !$Embedded
+  /// Return this executor as a SchedulingExecutor, or nil if that is
   /// unsupported.
   ///
-  /// Executors that implement SchedulableExecutor should provide their
+  /// Executors that implement SchedulingExecutor should provide their
   /// own copy of this method, which will allow the compiler to avoid a
   /// potentially expensive runtime cast.
-  @available(StdlibDeploymentTarget 6.2, *)
-  var asSchedulable: SchedulableExecutor? {
-    return self as? SchedulableExecutor
+  #if !os(Windows)
+  @_weakLinked
+  #endif
+  @available(StdlibDeploymentTarget 6.3, *)
+  internal var asSchedulingExecutor: (any SchedulingExecutor)? {
+    return self as? SchedulingExecutor
   }
+  #endif
+
 }
 
 extension Executor {
@@ -145,22 +147,32 @@ extension Executor where Self: Equatable {
 
 extension Executor {
 
-  #if !$Embedded
+  #if os(WASI) || os(Emscripten) || !$Embedded
   // This defaults to `false` so that existing third-party Executor
   // implementations will work as expected.
-  @available(StdlibDeploymentTarget 6.2, *)
-  public var isMainExecutor: Bool { false }
+  #if !os(Windows)
+  @_weakLinked
   #endif
+  @available(StdlibDeploymentTarget 6.3, *)
+  internal var isMainExecutor: Bool {
+    #if !$Embedded
+    return self is any MainExecutor
+    #else
+    return false
+    #endif
+  }
+  #endif // os(WASI) || os(Emscripten) || !$Embedded
 
 }
 
 // Delay support
-@available(StdlibDeploymentTarget 6.2, *)
-extension SchedulableExecutor {
+@_spi(ExperimentalScheduling)
+@available(StdlibDeploymentTarget 6.3, *)
+extension SchedulingExecutor {
 
   #if !$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
 
-  @available(StdlibDeploymentTarget 6.2, *)
+  @available(StdlibDeploymentTarget 6.3, *)
   public func enqueue<C: Clock>(_ job: consuming ExecutorJob,
                                 after delay: C.Duration,
                                 tolerance: C.Duration? = nil,
@@ -171,7 +183,7 @@ extension SchedulableExecutor {
             tolerance: tolerance, clock: clock)
   }
 
-  @available(StdlibDeploymentTarget 6.2, *)
+  @available(StdlibDeploymentTarget 6.3, *)
   public func enqueue<C: Clock>(_ job: consuming ExecutorJob,
                                 at instant: C.Instant,
                                 tolerance: C.Duration? = nil,
@@ -201,7 +213,7 @@ extension SchedulableExecutor {
 /// shared pool, as blocking it may prevent other actors from being responsive.
 ///
 /// You can implement a custom executor, by conforming a type to the
-/// ``SerialExecutor`` protocol, and implementing the ``enqueue(_:)`` method.
+/// ``SerialExecutor`` protocol, and implementing the ``enqueue(_:)-7sypu`` method.
 ///
 /// Once implemented, you can configure an actor to use such executor by
 /// implementing the actor's ``Actor/unownedExecutor`` computed property.
@@ -309,9 +321,10 @@ public protocol SerialExecutor: Executor {
   ///
   /// This check is not used when performing executor switching.
   ///
-  /// This check is used when performing ``Actor/assertIsolated()``,
-  /// ``Actor/preconditionIsolated()``, ``Actor/assumeIsolated()`` and similar
-  /// APIs which assert about the same "exclusive serial execution context".
+  /// This check is used when performing ``Actor/assertIsolated(_:file:line:)``,
+  /// ``Actor/preconditionIsolated(_:file:line:)``,
+  /// ``Actor/assumeIsolated(_:file:line:)`` and similar APIs which assert about
+  /// the same "exclusive serial execution context".
   ///
   /// - Parameter other: the executor to compare with.
   /// - Returns: `true`, if `self` and the `other` executor actually are
@@ -321,8 +334,9 @@ public protocol SerialExecutor: Executor {
   func isSameExclusiveExecutionContext(other: Self) -> Bool
 
   /// Last resort "fallback" isolation check, called when the concurrency runtime
-  /// is comparing executors e.g. during ``assumeIsolated()`` and is unable to prove
-  /// serial equivalence between the expected (this object), and the current executor.
+  /// is comparing executors e.g. during ``Actor/assumeIsolated(_:file:line:)``
+  /// and is unable to prove serial equivalence between the expected
+  /// (this object), and the current executor.
   ///
   /// During executor comparison, the Swift concurrency runtime attempts to compare
   /// current and expected executors in a few ways (including "complex" equality
@@ -368,10 +382,10 @@ public protocol SerialExecutor: Executor {
 @available(StdlibDeploymentTarget 6.0, *)
 extension SerialExecutor {
 
-  #if !$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
-  @available(StdlibDeploymentTarget 6.2, *)
+  #if os(WASI) || os(Emscripten) || (!$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY)
+  @available(StdlibDeploymentTarget 6.3, *)
   public var isMainExecutor: Bool { return MainActor.executor._isSameExecutor(self) }
-  #endif
+  #endif // os(WASI) || os(Emscripten) || (!$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY)
 
   @available(StdlibDeploymentTarget 6.0, *)
   public func checkIsolated() {
@@ -383,13 +397,13 @@ extension SerialExecutor {
   }
 
   #if SWIFT_CONCURRENCY_USES_DISPATCH
-  @available(StdlibDeploymentTarget 6.2, *)
+  @available(StdlibDeploymentTarget 6.3, *)
   private var _dispatchQueue: OpaquePointer? {
     return unsafe _getDispatchQueueForExecutor(self.asUnownedSerialExecutor())
   }
   #endif
 
-  @available(StdlibDeploymentTarget 6.2, *)
+  @available(StdlibDeploymentTarget 6.3, *)
   internal func _isSameExecutor(_ rhs: some SerialExecutor) -> Bool {
     if rhs === self {
       return true
@@ -429,9 +443,10 @@ extension SerialExecutor {
 /// requirements.
 ///
 /// By setting a task executor preference, either with a
-/// ``withTaskExecutorPreference(_:operation:)``, creating a task with a preference
-/// (`Task(executorPreference:)`, or `group.addTask(executorPreference:)`), the task and all of its child
-/// tasks (unless a new preference is set) will be preferring to execute on
+/// ``withTaskExecutorPreference(_:isolation:operation:)`` or creating a task
+/// with a preference -- using `Task(executorPreference:)` or
+/// `group.addTask(executorPreference:)` -- the task and all of its child tasks
+/// (unless a new preference is set) will be preferring to execute on
 /// the provided task executor.
 ///
 /// Unstructured tasks do not inherit the task executor.
@@ -480,14 +495,19 @@ extension Executor {
   // Delegation goes like this:
   // Unowned Job -> Executor Job -> Job -> ---||---
 
+  @inlinable
   public func enqueue(_ job: UnownedJob) {
     self.enqueue(ExecutorJob(job))
   }
 
+  @inlinable
+  @diagnose(DeprecatedDeclaration, as: ignored)
   public func enqueue(_ job: consuming ExecutorJob) {
     self.enqueue(Job(job))
   }
 
+  @inlinable
+  @diagnose(DeprecatedDeclaration, as: ignored)
   public func enqueue(_ job: consuming Job) {
     self.enqueue(UnownedJob(job))
   }
@@ -512,10 +532,10 @@ extension SerialExecutor {
 
 }
 
-@available(StdlibDeploymentTarget 6.2, *)
+@available(StdlibDeploymentTarget 6.3, *)
 extension SerialExecutor where Self: Equatable {
 
-  @available(StdlibDeploymentTarget 6.2, *)
+  @available(StdlibDeploymentTarget 6.3, *)
   public func isSameExclusiveExecutionContext(other: Self) -> Bool {
     return self == other
   }
@@ -527,7 +547,8 @@ extension SerialExecutor where Self: Equatable {
 /// The idea here is that some executors may work by running a loop
 /// that processes events of some sort; we want a way to enter that loop,
 /// and we would also like a way to trigger the loop to exit.
-@available(StdlibDeploymentTarget 6.2, *)
+@_spi(ExperimentalCustomExecutors)
+@available(StdlibDeploymentTarget 6.3, *)
 public protocol RunLoopExecutor: Executor {
   /// Run the executor's run loop.
   ///
@@ -558,7 +579,8 @@ public protocol RunLoopExecutor: Executor {
   func stop()
 }
 
-@available(StdlibDeploymentTarget 6.2, *)
+@_spi(ExperimentalCustomExecutors)
+@available(StdlibDeploymentTarget 6.3, *)
 extension RunLoopExecutor {
 
   public func runUntil(_ condition: () -> Bool) throws {
@@ -568,41 +590,44 @@ extension RunLoopExecutor {
 }
 
 
-/// The main executor must conform to these three protocols; we have to
+/// The main executor must conform to these two protocols; we have to
 /// make this a protocol for compatibility with Embedded Swift.
-@available(StdlibDeploymentTarget 6.2, *)
+@_spi(ExperimentalCustomExecutors)
+@available(StdlibDeploymentTarget 6.3, *)
 public protocol MainExecutor: RunLoopExecutor, SerialExecutor {
 }
 
 
 /// An ExecutorFactory is used to create the default main and task
 /// executors.
-@available(StdlibDeploymentTarget 6.2, *)
+@_spi(ExperimentalCustomExecutors)
+@available(StdlibDeploymentTarget 6.3, *)
 public protocol ExecutorFactory {
-  #if !$Embedded
+  #if os(WASI) || os(Emscripten) || !$Embedded
   /// Constructs and returns the main executor, which is started implicitly
   /// by the `async main` entry point and owns the "main" thread.
   static var mainExecutor: any MainExecutor { get }
-  #endif
+  #endif // os(WASI) || os(Emscripten) || !$Embedded
 
   /// Constructs and returns the default or global executor, which is the
   /// default place in which we run tasks.
   static var defaultExecutor: any TaskExecutor { get }
 }
 
-@available(StdlibDeploymentTarget 6.2, *)
+@available(StdlibDeploymentTarget 6.3, *)
 typealias DefaultExecutorFactory = PlatformExecutorFactory
 
-@available(StdlibDeploymentTarget 6.2, *)
+@_spi(ExperimentalCustomExecutors)
+@available(StdlibDeploymentTarget 6.3, *)
 @_silgen_name("swift_createExecutors")
 public func _createExecutors<F: ExecutorFactory>(factory: F.Type) {
-  #if !$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
+  #if os(WASI) || os(Emscripten) || (!$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY)
   MainActor._executor = factory.mainExecutor
-  #endif
+  #endif // os(WASI) || os(Emscripten) || (!$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY)
   Task._defaultExecutor = factory.defaultExecutor
 }
 
-@available(SwiftStdlib 6.2, *)
+@available(SwiftStdlib 6.3, *)
 @_silgen_name("swift_createDefaultExecutors")
 func _createDefaultExecutors() {
   if Task._defaultExecutor == nil {
@@ -610,9 +635,9 @@ func _createDefaultExecutors() {
   }
 }
 
-#if !$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
+#if os(WASI) || os(Emscripten) || (!$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY)
 extension MainActor {
-  @available(StdlibDeploymentTarget 6.2, *)
+  @available(StdlibDeploymentTarget 6.3, *)
   static var _executor: (any MainExecutor)? = nil
 
   /// The main executor, which is started implicitly by the `async main`
@@ -620,17 +645,25 @@ extension MainActor {
   ///
   /// Attempting to set this after the first `enqueue` on the main
   /// executor is a fatal error.
-  @available(StdlibDeploymentTarget 6.2, *)
+  @_spi(ExperimentalCustomExecutors)
+  @available(StdlibDeploymentTarget 6.3, *)
   public static var executor: any MainExecutor {
     // It would be good if there was a Swift way to do this
     _createDefaultExecutorsOnce()
     return _executor!
   }
+
+  /// An unowned version of the above, for performance
+  @available(StdlibDeploymentTarget 6.3, *)
+  static var unownedExecutor: UnownedSerialExecutor {
+    _createDefaultExecutorsOnce()
+    return unsafe UnownedSerialExecutor(ordinary: _executor!)
+  }
 }
-#endif // !$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
+#endif // os(WASI) || os(Emscripten) || (!$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY)
 
 extension Task where Success == Never, Failure == Never {
-  @available(StdlibDeploymentTarget 6.2, *)
+  @available(StdlibDeploymentTarget 6.3, *)
   static var _defaultExecutor: (any TaskExecutor)? = nil
 
   /// The default or global executor, which is the default place in which
@@ -638,11 +671,19 @@ extension Task where Success == Never, Failure == Never {
   ///
   /// Attempting to set this after the first `enqueue` on the global
   /// executor is a fatal error.
-  @available(StdlibDeploymentTarget 6.2, *)
+  @_spi(ExperimentalCustomExecutors)
+  @available(StdlibDeploymentTarget 6.3, *)
   public static var defaultExecutor: any TaskExecutor {
     // It would be good if there was a Swift way to do this
     _createDefaultExecutorsOnce()
     return _defaultExecutor!
+  }
+
+  /// An unowned version of the above, for performance
+  @available(StdlibDeploymentTarget 6.3, *)
+  static var unownedDefaultExecutor: UnownedTaskExecutor {
+    _createDefaultExecutorsOnce()
+    return unsafe UnownedTaskExecutor(Builtin.buildOrdinaryTaskExecutorRef(_defaultExecutor!))
   }
 }
 
@@ -658,9 +699,9 @@ extension Task where Success == Never, Failure == Never {
   ///   3. The task executor for the current thread
   ///
   ///  If none of these exist, returns the default executor.
-  @available(StdlibDeploymentTarget 6.2, *)
+  @available(StdlibDeploymentTarget 6.3, *)
   @_unavailableInEmbedded
-  public static var currentExecutor: any Executor {
+  static var currentExecutor: any Executor {
     if let activeExecutor = unsafe _getActiveExecutor().asSerialExecutor() {
       return activeExecutor
     } else if let taskExecutor = unsafe _getPreferredTaskExecutor().asTaskExecutor() {
@@ -672,38 +713,40 @@ extension Task where Success == Never, Failure == Never {
   }
 
   /// Get the preferred executor for the current `Task`, if any.
-  @available(StdlibDeploymentTarget 6.2, *)
-  public static var preferredExecutor: (any TaskExecutor)? {
+  @available(StdlibDeploymentTarget 6.3, *)
+  static var preferredExecutor: (any TaskExecutor)? {
     if let taskExecutor = unsafe _getPreferredTaskExecutor().asTaskExecutor() {
       return taskExecutor
     }
     return nil
   }
 
-  /// Get the current *schedulable* executor, if any.
+  #if !$Embedded
+  /// Get the current *scheduling* executor, if any.
   ///
   /// This follows the same logic as `currentExecutor`, except that it ignores
-  /// any executor that isn't a `SchedulableExecutor`.
-  @available(StdlibDeploymentTarget 6.2, *)
-  @_unavailableInEmbedded
-  public static var currentSchedulableExecutor: (any SchedulableExecutor)? {
+  /// any executor that isn't a `SchedulingExecutor`.
+  @available(StdlibDeploymentTarget 6.3, *)
+  static var currentSchedulingExecutor: (any SchedulingExecutor)? {
     if let activeExecutor = unsafe _getActiveExecutor().asSerialExecutor(),
-       let schedulable = activeExecutor.asSchedulable {
-      return schedulable
+       let scheduling = activeExecutor.asSchedulingExecutor {
+      return scheduling
     }
     if let taskExecutor = unsafe _getPreferredTaskExecutor().asTaskExecutor(),
-       let schedulable = taskExecutor.asSchedulable {
-      return schedulable
+       let scheduling = taskExecutor.asSchedulingExecutor {
+      return scheduling
     }
     if let taskExecutor = unsafe _getCurrentTaskExecutor().asTaskExecutor(),
-       let schedulable = taskExecutor.asSchedulable {
-      return schedulable
+       let scheduling = taskExecutor.asSchedulingExecutor {
+      return scheduling
     }
-    if let schedulable = defaultExecutor.asSchedulable {
-      return schedulable
+    if let scheduling = defaultExecutor.asSchedulingExecutor {
+      return scheduling
     }
     return nil
   }
+  #endif
+
 }
 
 
@@ -760,7 +803,7 @@ public struct UnownedSerialExecutor: Sendable {
 
   /// Automatically opt-in to complex equality semantics if the Executor
   /// implements `Equatable`.
-  @available(SwiftStdlib 6.2, *)
+  @available(SwiftStdlib 6.3, *)
   @inlinable
   public init<E: SerialExecutor>(_ executor: __shared E) {
     if executor._isComplexEquality {
@@ -776,9 +819,15 @@ public struct UnownedSerialExecutor: Sendable {
     unsafe _executor_isComplexEquality(self)
   }
 
-  @available(StdlibDeploymentTarget 6.2, *)
+  @available(StdlibDeploymentTarget 6.3, *)
   public func asSerialExecutor() -> (any SerialExecutor)? {
-    return unsafe unsafeBitCast(executor, to: (any SerialExecutor)?.self)
+    // The low bits of the witness table are used to encode the executor kind.
+    // any SerialExecutor needs a raw witness table pointer, so mask off the low
+    // bits, knowing the witness table pointer is aligned to the pointer size.
+    let rawExecutorData = unsafe unsafeBitCast(executor, to: (UInt, UInt).self)
+    let mask = unsafe ~(UInt(MemoryLayout<UnsafeRawPointer>.alignment) - 1)
+    let alignedExecutor = (rawExecutorData.0, rawExecutorData.1 & mask)
+    return unsafe unsafeBitCast(alignedExecutor, to: (any SerialExecutor)?.self)
   }
 }
 
@@ -807,13 +856,13 @@ public struct UnownedTaskExecutor: Sendable {
     unsafe self.executor = Builtin.buildOrdinaryTaskExecutorRef(executor)
   }
 
-  @available(SwiftStdlib 6.2, *)
+  @available(StdlibDeploymentTarget 6.3, *)
   @inlinable
   public init<E: TaskExecutor>(_ executor: __shared E) {
     unsafe self.executor = Builtin.buildOrdinaryTaskExecutorRef(executor)
   }
 
-  @available(StdlibDeploymentTarget 6.2, *)
+  @available(StdlibDeploymentTarget 6.3, *)
   public func asTaskExecutor() -> (any TaskExecutor)? {
     return unsafe unsafeBitCast(executor, to: (any TaskExecutor)?.self)
   }
@@ -826,6 +875,26 @@ extension UnownedTaskExecutor: Equatable {
     unsafe unsafeBitCast(lhs.executor, to: (Int, Int).self) == unsafeBitCast(rhs.executor, to: (Int, Int).self)
   }
 }
+
+@_unavailableInEmbedded
+@available(SwiftStdlib 6.0, *)
+extension UnownedTaskExecutor {
+  /// Hash the executor identity into the given hasher.
+  ///
+  /// This function is available independently from the `Hashable` conformance,
+  /// allowing back-deployment to older runtimes when implementing `Hashable`
+  /// in user code
+  @export(implementation)
+  public func hash(into hasher: inout Hasher) {
+    let (ident, impl) = unsafe unsafeBitCast(self.executor, to: (Int, Int).self)
+    hasher.combine(ident)
+    hasher.combine(impl)
+  }
+}
+
+@_unavailableInEmbedded
+@available(SwiftStdlib 6.4, *)
+extension UnownedTaskExecutor: Hashable {}
 
 /// Returns either `true` or will CRASH if called from a different executor
 /// than the passed `executor`.
@@ -877,8 +946,16 @@ func _checkExpectedExecutor(_filenameStart: Builtin.RawPointer,
 ///
 /// - Returns: the Id stored in this ExecutorJob or Task, for purposes of debug printing
 @available(StdlibDeploymentTarget 5.9, *)
+@usableFromInline
 @_silgen_name("swift_task_getJobTaskId")
 internal func _getJobTaskId(_ job: UnownedJob) -> UInt64
+
+/// Returns the 64-bit TaskID of the currently-executing task, or 0 if there
+/// is no current task.
+@available(StdlibDeploymentTarget 6.5, *)
+@usableFromInline
+@_silgen_name("swift_task_getCurrentTaskId")
+internal func _getCurrentTaskId() -> UInt64
 
 @available(SwiftStdlib 5.9, *)
 @_silgen_name("_task_serialExecutor_isSameExclusiveExecutionContext")
@@ -887,14 +964,18 @@ internal func _task_serialExecutor_isSameExclusiveExecutionContext<E>(current cu
   currentExecutor.isSameExclusiveExecutionContext(other: executor)
 }
 
+#if !$Embedded
 @available(SwiftStdlib 6.0, *)
+#endif
 @_silgen_name("_task_serialExecutor_checkIsolated")
 internal func _task_serialExecutor_checkIsolated<E>(executor: E)
     where E: SerialExecutor {
   executor.checkIsolated()
 }
 
+#if !$Embedded
 @available(SwiftStdlib 6.2, *)
+#endif
 @_silgen_name("_task_serialExecutor_isIsolatingCurrentContext")
 internal func _task_serialExecutor_isIsolatingCurrentContext<E>(executor: E) -> Int8
   where E: SerialExecutor {
@@ -907,7 +988,9 @@ internal func _task_serialExecutor_isIsolatingCurrentContext<E>(executor: E) -> 
 
 /// Obtain the executor ref by calling the executor's `asUnownedSerialExecutor()`.
 /// The obtained executor ref will have all the user-defined flags set on the executor.
+#if !$Embedded
 @available(SwiftStdlib 5.9, *)
+#endif
 @_silgen_name("_task_serialExecutor_getExecutorRef")
 internal func _task_serialExecutor_getExecutorRef<E>(_ executor: E) -> Builtin.Executor
     where E: SerialExecutor {
@@ -916,14 +999,29 @@ internal func _task_serialExecutor_getExecutorRef<E>(_ executor: E) -> Builtin.E
 
 /// Obtain the executor ref by calling the executor's `asUnownedTaskExecutor()`.
 /// The obtained executor ref will have all the user-defined flags set on the executor.
-@_unavailableInEmbedded
+#if !$Embedded
 @available(SwiftStdlib 6.0, *)
+#endif
 @_silgen_name("_task_taskExecutor_getTaskExecutorRef")
 internal func _task_taskExecutor_getTaskExecutorRef<E>(_ taskExecutor: E) -> Builtin.Executor
     where E: TaskExecutor {
-  return taskExecutor.asUnownedTaskExecutor().executor
+  return unsafe taskExecutor.asUnownedTaskExecutor().executor
 }
 
+#if $Embedded
+@_silgen_name("_swift_task_enqueueOnExecutor")
+internal func _enqueueOnExecutor(job unownedJob: UnownedJob, executor: any SerialExecutor) {
+  #if !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
+  if #available(StdlibDeploymentTarget 5.9, *) {
+    executor.enqueue(ExecutorJob(context: unownedJob._context))
+  } else {
+    fatalError("we shouldn't get here; if we have, availability is broken")
+  }
+  #else // SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
+  executor.enqueue(unownedJob)
+  #endif // !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
+}
+#else
 // Used by the concurrency runtime
 @available(SwiftStdlib 5.1, *)
 @_silgen_name("_swift_task_enqueueOnExecutor")
@@ -939,6 +1037,7 @@ where E: SerialExecutor {
   executor.enqueue(unownedJob)
   #endif // !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
 }
+#endif // #if $Embedded
 
 @_unavailableInEmbedded
 @available(SwiftStdlib 6.0, *)

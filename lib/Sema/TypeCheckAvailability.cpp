@@ -16,20 +16,22 @@
 
 #include "TypeCheckAvailability.h"
 #include "MiscDiagnostics.h"
+#include "TypeCheckAccess.h"
 #include "TypeCheckConcurrency.h"
 #include "TypeCheckObjC.h"
 #include "TypeCheckType.h"
 #include "TypeCheckUnsafe.h"
 #include "TypeChecker.h"
+#include "swift/AST/ASTPrinter.h"
 #include "swift/AST/ASTWalker.h"
-#include "swift/AST/AvailabilityConstraint.h"
 #include "swift/AST/AvailabilityDomain.h"
-#include "swift/AST/AvailabilityInference.h"
 #include "swift/AST/AvailabilityScope.h"
 #include "swift/AST/AvailabilitySpec.h"
 #include "swift/AST/ClangModuleLoader.h"
+#include "swift/AST/ConformanceLookup.h"
+#include "swift/AST/DeclContext.h"
 #include "swift/AST/DeclExportabilityVisitor.h"
-#include "swift/AST/DiagnosticsParse.h"
+#include "swift/AST/ExistentialLayout.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/Initializer.h"
 #include "swift/AST/NameLookup.h"
@@ -41,21 +43,17 @@
 #include "swift/AST/TypeDeclFinder.h"
 #include "swift/AST/UnsafeUse.h"
 #include "swift/Basic/Assertions.h"
-#include "swift/Basic/Defer.h"
 #include "swift/Basic/SourceManager.h"
-#include "swift/Basic/StringExtras.h"
 #include "swift/Parse/Lexer.h"
 #include "swift/Parse/ParseDeclName.h"
 #include "swift/Sema/IDETypeChecking.h"
-#include "llvm/ADT/MapVector.h"
-#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/SaveAndRestore.h"
 using namespace swift;
 
 /// Emit a diagnostic for references to declarations that have been
 /// marked as unavailable, either through "unavailable" or "obsoleted:".
 static bool diagnoseExplicitUnavailability(
-    SourceLoc loc, const AvailabilityConstraint &constraint,
+    SourceLoc loc, const AvailabilityRestriction &restriction,
     const RootProtocolConformance *rootConf, const ExtensionDecl *ext,
     const ExportContext &where,
     bool warnIfConformanceUnavailablePreSwift6 = false,
@@ -64,8 +62,9 @@ static bool diagnoseExplicitUnavailability(
 /// Emit a diagnostic for references to declarations that have been
 /// marked as unavailable, either through "unavailable" or "obsoleted:".
 static bool diagnoseExplicitUnavailability(
-    const ValueDecl *D, SourceRange R, const AvailabilityConstraint &constraint,
-    const ExportContext &Where, DeclAvailabilityFlags Flags,
+    const ValueDecl *D, SourceRange R,
+    const AvailabilityRestriction &restriction, const ExportContext &Where,
+    DeclAvailabilityFlags Flags,
     llvm::function_ref<void(InFlightDiagnostic &, StringRef)>
         attachRenameFixIts);
 
@@ -85,12 +84,12 @@ ExportContext::ExportContext(DeclContext *DC,
                              AvailabilityContext availability,
                              FragileFunctionKind kind,
                              llvm::SmallVectorImpl<UnsafeUse> *unsafeUses,
-                             bool spi, bool exported,
+                             bool spi, ExportedLevel exported,
                              bool implicit)
     : DC(DC), Availability(availability), FragileKind(kind),
       UnsafeUses(unsafeUses) {
   SPI = spi;
-  Exported = exported;
+  Exported = unsigned(exported);
   Implicit = implicit;
   Reason = unsigned(ExportabilityReason::General);
 }
@@ -177,7 +176,7 @@ ExportContext ExportContext::forDeclSignature(Decl *D) {
     computeExportContextBits(Ctx, D, &spi, &implicit);
   });
 
-  bool exported = ::isExported(D);
+  ExportedLevel exported = ::isExported(D);
 
   return ExportContext(DC, availabilityContext, fragileKind, nullptr,
                        spi, exported, implicit);
@@ -193,7 +192,7 @@ ExportContext ExportContext::forFunctionBody(DeclContext *DC, SourceLoc loc) {
   forEachOuterDecl(
       DC, [&](Decl *D) { computeExportContextBits(Ctx, D, &spi, &implicit); });
 
-  bool exported = false;
+  ExportedLevel exported = ExportedLevel::None;
 
   return ExportContext(DC, availabilityContext, fragileKind, nullptr,
                        spi, exported, implicit);
@@ -204,8 +203,9 @@ ExportContext ExportContext::forConformance(DeclContext *DC,
   assert(isa<ExtensionDecl>(DC) || isa<NominalTypeDecl>(DC));
   auto where = forDeclSignature(DC->getInnermostDeclarationDeclContext());
 
-  where.Exported &= proto->getFormalAccessScope(
-      DC, /*usableFromInlineAsPublic*/true).isPublic();
+  if (!proto->getFormalAccessScope(
+        DC, /*usableFromInlineAsPublic*/true).isPublic())
+    where.Exported = unsigned(ExportedLevel::None);
 
   return where;
 }
@@ -218,7 +218,7 @@ ExportContext ExportContext::withReason(ExportabilityReason reason) const {
 
 ExportContext ExportContext::withExported(bool exported) const {
   auto copy = *this;
-  copy.Exported = isExported() && exported;
+  copy.Exported = exported ? Exported : unsigned(ExportedLevel::None);
   return copy;
 }
 
@@ -234,25 +234,115 @@ bool ExportContext::mustOnlyReferenceExportedDecls() const {
   return Exported || FragileKind.kind != FragileFunctionKind::None;
 }
 
+static bool shouldSuppressExportabilityDiagnosticsForHiddenTypes(
+    const ASTContext &ctx, DisallowedOriginKind originKind,
+    ExportedLevel exportedLevel) {
+
+  // Without library evolution, hidden types that do not participate in the
+  // public API of a module may still affect its ABI. These diagnostics warn
+  // about scenarios where a hidden type affects module ABI. However, having
+  // differing diagnostics depending on whether library evolution is enabled is
+  // not a long term solution, and SerializeAbstractTypeLayoutForHiddenTypes is
+  // intended to replace these diagnostics. When enabled, we will detect when a
+  // hidden type contributes to module ABI and encode information about the type
+  // in the module interface, rather than diagnosing the leak.
+
+  if (!ctx.LangOpts.hasFeature(
+          Feature::SerializeAbstractTypeLayoutForHiddenTypes))
+    return false;
+
+  if (exportedLevel != ExportedLevel::ImplicitlyExported)
+    return false;
+
+  switch (originKind) {
+    case DisallowedOriginKind::ImplementationOnly:
+    case DisallowedOriginKind::ImplementationOnlyMemoryLayout:
+    case DisallowedOriginKind::InternalBridgingHeaderImport:
+      return true;
+    case DisallowedOriginKind::None:
+    case DisallowedOriginKind::NonPublicImport:
+    case DisallowedOriginKind::SPIOnly:
+    case DisallowedOriginKind::SPIImported:
+    case DisallowedOriginKind::SPILocal:
+    case DisallowedOriginKind::MissingImport:
+    case DisallowedOriginKind::FragileCxxAPI:
+      return false;
+  }
+  llvm_unreachable("covered switch");
+}
+
+DiagnosticBehavior
+ExportContext::behaviorForReferenceToOrigin(const ValueDecl *D,
+                                            DisallowedOriginKind originKind)
+const {
+  if (originKind == DisallowedOriginKind::None)
+    return DiagnosticBehavior::Ignore;
+
+  auto &ctx = DC->getASTContext();
+
+  if (shouldSuppressExportabilityDiagnosticsForHiddenTypes(
+          ctx, originKind, getExportedLevel()))
+    return DiagnosticBehavior::Ignore;
+
+  // Exportability checks for non-library-evolution mode have less restrictions
+  // than the library-evolution ones. Implicitly always emit into client code
+  // in embedded mode and implicitly exported layouts in non-library-evolution
+  // mode can reference SPIs and non-public dependencies.
+  if (getFragileFunctionKind().kind ==
+        FragileFunctionKind::EmbeddedAlwaysEmitIntoClient ||
+      getExportedLevel() == ExportedLevel::ImplicitlyExported) {
+    switch (originKind) {
+    case DisallowedOriginKind::None:
+    case DisallowedOriginKind::NonPublicImport:
+    case DisallowedOriginKind::SPIOnly:
+    case DisallowedOriginKind::SPIImported:
+    case DisallowedOriginKind::SPILocal:
+      return DiagnosticBehavior::Ignore;
+    case DisallowedOriginKind::MissingImport:
+    case DisallowedOriginKind::ImplementationOnly:
+    case DisallowedOriginKind::FragileCxxAPI:
+    case DisallowedOriginKind::ImplementationOnlyMemoryLayout:
+      break;
+    case DisallowedOriginKind::InternalBridgingHeaderImport:
+      break;
+    }
+  }
+
+  // Allow references to hidden dependencies from `@c/objc @implementation`
+  // decl signatures.
+  if (getDeclContext()->isInObjCImplementationContext()) {
+    switch (originKind) {
+    case DisallowedOriginKind::None:
+    case DisallowedOriginKind::NonPublicImport:
+    case DisallowedOriginKind::InternalBridgingHeaderImport:
+    case DisallowedOriginKind::ImplementationOnly:
+    case DisallowedOriginKind::SPIOnly:
+      return DiagnosticBehavior::Ignore;
+    case DisallowedOriginKind::SPIImported:
+    case DisallowedOriginKind::SPILocal:
+    case DisallowedOriginKind::MissingImport:
+    case DisallowedOriginKind::FragileCxxAPI:
+    case DisallowedOriginKind::ImplementationOnlyMemoryLayout:
+      break;
+    }
+  }
+
+  // Exportability checking for non-library-evolution was introduced late,
+  // downgrade errors to warnings by default.
+  if (getExportedLevel() == ExportedLevel::ImplicitlyExported &&
+      originKind != DisallowedOriginKind::ImplementationOnlyMemoryLayout &&
+      !ctx.LangOpts.hasFeature(Feature::CheckImplementationOnly) &&
+      !ctx.isLanguageModeAtLeast(LanguageMode::future))
+    return DiagnosticBehavior::Warning;
+
+  return DiagnosticBehavior::Error;
+}
+
 std::optional<ExportabilityReason>
 ExportContext::getExportabilityReason() const {
   if (Exported)
     return ExportabilityReason(Reason);
   return std::nullopt;
-}
-
-/// Returns true if there is any availability attribute on the declaration
-/// that is active.
-// FIXME: [availability] De-duplicate this with AvailabilityScopeBuilder.cpp.
-static bool hasActiveAvailableAttribute(const Decl *D, ASTContext &ctx) {
-  D = D->getAbstractSyntaxDeclForAttributes();
-
-  for (auto Attr : D->getSemanticAvailableAttrs()) {
-    if (Attr.isActive(ctx))
-      return true;
-  }
-
-  return false;
 }
 
 static bool shouldAllowReferenceToUnavailableInSwiftDeclaration(
@@ -482,10 +572,9 @@ static const Decl *relatedDeclForAvailabilityFixit(const Decl *D) {
     D = accessor->getStorage();
   }
 
-  auto abiRole = ABIRoleInfo(D);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart()) {
+  if (auto *api = ABIRoleInfo(D).getAPICounterpart()) {
     // ABI-only decls can't have @available attributes of their own.
-    D = abiRole.getCounterpart();
+    D = api;
   }
 
   return D->getAbstractSyntaxDeclForAttributes();
@@ -634,20 +723,25 @@ static void findAvailabilityFixItNodes(
 
 /// Emit a diagnostic note and Fix-It to add an @available attribute
 /// on the given declaration for the given version range.
-static void fixAvailabilityForDecl(
-    SourceRange ReferenceRange, const Decl *D, AvailabilityDomain Domain,
-    const AvailabilityRange &RequiredAvailability, ASTContext &Context) {
+static void fixAvailabilityForDecl(SourceRange ReferenceRange, const Decl *D,
+                                   const AvailabilityDomainAndRange &DomainAndRange,
+                                   ASTContext &Context) {
+  AvailabilityDomain Domain = DomainAndRange.getDomain();
+  const AvailabilityRange &RequiredAvailability = DomainAndRange.getRange();
   assert(D);
 
-  // Don't suggest adding an @available() to a declaration where we would
+  // Don't suggest adding an @available to a declaration where we would
   // emit a diagnostic saying it is not allowed.
   if (TypeChecker::diagnosticIfDeclCannotBePotentiallyUnavailable(D).has_value())
     return;
 
-  if (hasActiveAvailableAttribute(D, Context)) {
-    // For QoI, in future should emit a fixit to update the existing attribute.
+  // Don't suggest adding an @available attribute to a declaration that already
+  // has one that is active for the given domain.
+  // FIXME: Emit a fix-it to adjust the existing attribute instead.
+  if (D->hasAnyMatchingActiveAvailableAttr([&](SemanticAvailableAttr attr) {
+        return attr.getDomain().isRelated(Domain);
+      }))
     return;
-  }
 
   // For some declarations (variables, enum elements), the location in concrete
   // syntax to suggest the Fix-It may differ from the declaration to which
@@ -670,10 +764,18 @@ static void fixAvailabilityForDecl(
   StringRef OriginalIndent =
       Lexer::getIndentationForLine(Context.SourceMgr, InsertLoc);
 
+  llvm::SmallString<64> FixItBuffer;
+  llvm::raw_svector_ostream FixIt(FixItBuffer);
+
+  FixIt << "@available(" << Domain.getNameForAttributePrinting();
+  if (Domain.isVersioned())
+    FixIt << " " <<  RequiredAvailability.getVersionString();
+  if (Domain.isPlatform())
+    FixIt << ", *";
+  FixIt << ")\n" << OriginalIndent;
+
   D->diagnose(diag::availability_add_attribute, DeclForDiagnostic)
-      .fixItInsert(InsertLoc, diag::insert_available_attr,
-                   Domain.getNameForAttributePrinting(),
-                   RequiredAvailability.getVersionString(), OriginalIndent);
+      .fixItInsert(InsertLoc, FixIt.str());
 }
 
 /// In the special case of being in an existing, nontrivial availability scope
@@ -689,14 +791,39 @@ static bool fixAvailabilityByNarrowingNearbyVersionCheck(
   if (!Domain.isPlatform())
     return false;
 
+  // Find the innermost enclosing scope that specifies an availability range for
+  // the domain in source. Scopes that don't specify one (such as the
+  // placeholder scopes of declarations in local contexts) are skipped.
+  auto loc = ReferenceRange.Start;
+  if (loc.isInvalid())
+    return false;
+
+  auto *sf =
+      ReferenceDC->getParentModule()->getSourceFileContainingLocation(loc);
+  if (!sf)
+    return false;
+
+  auto *rootScope = AvailabilityScope::getOrBuildForSourceFile(*sf);
+  if (!rootScope)
+    return false;
+
+  llvm::SmallVector<AvailabilityScope *, 8> scopeStack;
+  if (!rootScope->findMostRefinedSubContext(loc, Context, scopeStack))
+    return false;
+
   const AvailabilityScope *scope = nullptr;
-  (void)AvailabilityContext::forLocation(ReferenceRange.Start, ReferenceDC,
-                                         &scope);
+  std::optional<AvailabilityRange> ExplicitAvailability;
+  for (auto candidate : llvm::reverse(scopeStack)) {
+    if (auto range = candidate->getExplicitAvailabilityRange(Domain, Context)) {
+      ExplicitAvailability.emplace(*range);
+      scope = candidate;
+      break;
+    }
+  }
+
   if (!scope)
     return false;
 
-  // FIXME: [availability] Support fixing availability for versionless domains.
-  auto ExplicitAvailability = scope->getExplicitAvailabilityRange();
   if (ExplicitAvailability && !RequiredAvailability.isAlwaysAvailable() &&
       scope->getReason() != AvailabilityScope::Reason::Root &&
       RequiredAvailability.isContainedIn(*ExplicitAvailability)) {
@@ -706,7 +833,11 @@ static bool fixAvailabilityByNarrowingNearbyVersionCheck(
     // macOS 10.x.y).
     auto RunningVers = ExplicitAvailability->getRawMinimumVersion();
     auto RequiredVers = RequiredAvailability.getRawMinimumVersion();
-    auto Platform = targetPlatform(Context.LangOpts);
+    auto MaybePlatform = targetPlatform(Context.LangOpts);
+    if (!MaybePlatform)
+      return false;
+
+    auto Platform = *MaybePlatform;
     if (RunningVers.getMajor() != RequiredVers.getMajor())
       return false;
     if ((Platform == PlatformKind::macOS ||
@@ -732,13 +863,13 @@ static bool fixAvailabilityByNarrowingNearbyVersionCheck(
 /// Emit a diagnostic note and Fix-It to add an if #available(...) { } guard
 /// that checks for the given version range around the given node.
 static void fixAvailabilityByAddingVersionCheck(
-    ASTNode NodeToWrap, const AvailabilityRange &RequiredAvailability,
+    ASTNode NodeToWrap, const AvailabilityDomainAndRange &DomainAndRange,
     SourceRange ReferenceRange, ASTContext &Context) {
   // If this is an implicit variable that wraps an expression,
   // let's point to it's initializer. For example, result builder
   // transform captures expressions into implicit variables.
   if (auto *PB =
-          dyn_cast_or_null<PatternBindingDecl>(NodeToWrap.dyn_cast<Decl *>())) {
+          dyn_cast_or_null<PatternBindingDecl>(dyn_cast<Decl *>(NodeToWrap))) {
     if (PB->isImplicit() && PB->getSingleVar()) {
       if (auto *init = PB->getInit(0))
         NodeToWrap = init;
@@ -778,24 +909,35 @@ static void fixAvailabilityByAddingVersionCheck(
       StartAt += NewLine.length();
     }
 
-    PlatformKind Target = targetPlatform(Context.LangOpts);
+    AvailabilityDomain QueryDomain = DomainAndRange.getDomain();
+    const AvailabilityRange &RequiredAvailability = DomainAndRange.getRange();
 
     // Runtime availability checks that specify app extension platforms don't
     // work, so only suggest checks against the base platform.
-    if (auto TargetRemovingAppExtension =
-            basePlatformForExtensionPlatform(Target))
-      Target = *TargetRemovingAppExtension;
+    if (auto QueryPlatform = QueryDomain.getPlatformKind()) {
+      if (auto CanonicalPlatform =
+              basePlatformForExtensionPlatform(*QueryPlatform)) {
+        QueryDomain = AvailabilityDomain::forPlatform(*CanonicalPlatform);
+      }
+    }
 
-    Out << "if #available(" << platformString(Target) << " "
-        << RequiredAvailability.getVersionString() << ", *) {\n";
+    Out << "if #available(" << QueryDomain.getNameForAttributePrinting();
+    if (QueryDomain.isVersioned())
+      Out << " " << RequiredAvailability.getVersionString();
+    if (QueryDomain.isPlatform())
+      Out << ", *";
+
+    Out << ") {\n";
 
     Out << OriginalIndent << ExtraIndent << GuardedText << "\n";
 
     // We emit an empty fallback case with a comment to encourage the developer
     // to think explicitly about whether fallback on earlier versions is needed.
     Out << OriginalIndent << "} else {\n";
-    Out << OriginalIndent << ExtraIndent << "// Fallback on earlier versions\n";
-    Out << OriginalIndent << "}";
+    Out << OriginalIndent << ExtraIndent << "// Fallback";
+    if (QueryDomain.isVersioned())
+      Out << " on earlier versions";
+    Out << "\n" << OriginalIndent << "}";
   }
 
   Context.Diags.diagnose(
@@ -803,18 +945,11 @@ static void fixAvailabilityByAddingVersionCheck(
       .fixItReplace(RangeToWrap, IfText);
 }
 
-/// Emit suggested Fix-Its for a reference with to an unavailable symbol
-/// requiting the given OS version range.
-static void fixAvailability(SourceRange ReferenceRange,
+void swift::fixAvailability(SourceRange ReferenceRange,
                             const DeclContext *ReferenceDC,
-                            AvailabilityDomain Domain,
-                            const AvailabilityRange &RequiredAvailability,
+                            const AvailabilityDomainAndRange &DomainAndRange,
                             ASTContext &Context) {
   if (ReferenceRange.isInvalid())
-    return;
-
-  // FIXME: [availability] Support non-platform domains.
-  if (!Domain.isPlatform())
     return;
 
   std::optional<ASTNode> NodeToWrapInVersionCheck;
@@ -828,19 +963,19 @@ static void fixAvailability(SourceRange ReferenceRange,
   // Suggest wrapping in if #available(...) { ... } if possible.
   if (NodeToWrapInVersionCheck.has_value()) {
     fixAvailabilityByAddingVersionCheck(NodeToWrapInVersionCheck.value(),
-                                        RequiredAvailability, ReferenceRange,
+                                        DomainAndRange, ReferenceRange,
                                         Context);
   }
 
   // Suggest adding availability attributes.
   if (FoundMemberDecl) {
-    fixAvailabilityForDecl(ReferenceRange, FoundMemberDecl, Domain,
-                           RequiredAvailability, Context);
+    fixAvailabilityForDecl(ReferenceRange, FoundMemberDecl, DomainAndRange,
+                           Context);
   }
 
   if (FoundTypeLevelDecl) {
-    fixAvailabilityForDecl(ReferenceRange, FoundTypeLevelDecl, Domain,
-                           RequiredAvailability, Context);
+    fixAvailabilityForDecl(ReferenceRange, FoundTypeLevelDecl, DomainAndRange,
+                           Context);
   }
 }
 
@@ -849,9 +984,10 @@ static void diagnosePotentialUnavailability(
     llvm::function_ref<InFlightDiagnostic(AvailabilityDomain,
                                           AvailabilityRange)>
         Diagnose,
-    const DeclContext *ReferenceDC, AvailabilityDomain Domain,
-    const AvailabilityRange &Availability) {
+    const DeclContext *ReferenceDC, const AvailabilityDomainAndRange &DomainAndRange) {
   ASTContext &Context = ReferenceDC->getASTContext();
+  AvailabilityDomain Domain = DomainAndRange.getDomain();
+  const AvailabilityRange &Availability = DomainAndRange.getRange();
 
   {
     auto Err = Diagnose(Domain, Availability);
@@ -861,7 +997,7 @@ static void diagnosePotentialUnavailability(
             ReferenceRange, ReferenceDC, Domain, Availability, Context, Err))
       return;
   }
-  fixAvailability(ReferenceRange, ReferenceDC, Domain, Availability, Context);
+  fixAvailability(ReferenceRange, ReferenceDC, DomainAndRange, Context);
 }
 
 // FIXME: [availability] Should this take an AvailabilityContext instead of
@@ -886,7 +1022,8 @@ bool TypeChecker::checkAvailability(SourceRange ReferenceRange,
 
   if (!availabilityAtLocation.isContainedIn(PlatformRange)) {
     diagnosePotentialUnavailability(ReferenceRange, Diagnose, ReferenceDC,
-                                    domain, PlatformRange);
+                                    AvailabilityDomainAndRange(domain,
+                                                               PlatformRange));
     return true;
   }
 
@@ -923,12 +1060,16 @@ requiresDeploymentTargetOrEarlier(AvailabilityDomain domain,
 }
 
 /// Returns the diagnostic to emit for the potentially unavailable decl and sets
-/// \p IsError accordingly.
+/// \p IsError accordingly. The returned diagnostic may refer to \p scratch,
+/// so \p scratch must outlive it.
 static Diagnostic getPotentialUnavailabilityDiagnostic(
     const ValueDecl *D, const DeclContext *ReferenceDC,
-    AvailabilityDomain Domain, const AvailabilityRange &Availability,
+    const AvailabilityRestriction &Restriction, llvm::SmallString<64> &scratch,
     bool WarnBeforeDeploymentTarget, bool &IsError) {
   ASTContext &Context = ReferenceDC->getASTContext();
+  auto DomainAndRange = Restriction.getDomainAndRange(Context);
+  AvailabilityDomain Domain = DomainAndRange.getDomain();
+  const AvailabilityRange &Availability = DomainAndRange.getRange();
 
   if (requiresDeploymentTargetOrEarlier(Domain, Availability, Context)) {
     // The required OS version is at or before the deployment target so this
@@ -945,8 +1086,8 @@ static Diagnostic getPotentialUnavailabilityDiagnostic(
   }
 
   IsError = true;
-  return Diagnostic(diag::availability_decl_only_in, D, Domain,
-                    Availability.hasMinimumVersion(), Availability);
+  return Diagnostic(diag::availability_decl_only_in, D,
+                    Restriction.getDiagnosticDescription(scratch, Context));
 }
 
 // Emits a diagnostic for a reference to a declaration that is potentially
@@ -955,18 +1096,21 @@ static Diagnostic getPotentialUnavailabilityDiagnostic(
 static bool
 diagnosePotentialUnavailability(const ValueDecl *D, SourceRange ReferenceRange,
                                 const DeclContext *ReferenceDC,
-                                AvailabilityDomain Domain,
-                                const AvailabilityRange &Availability,
+                                const AvailabilityRestriction &Restriction,
                                 bool WarnBeforeDeploymentTarget = false) {
   ASTContext &Context = ReferenceDC->getASTContext();
+  auto DomainAndRange = Restriction.getDomainAndRange(Context);
+  AvailabilityDomain Domain = DomainAndRange.getDomain();
+  const AvailabilityRange &Availability = DomainAndRange.getRange();
   if (Context.LangOpts.DisableAvailabilityChecking)
     return false;
 
   bool IsError;
   {
+    llvm::SmallString<64> scratch;
     auto Diag = Context.Diags.diagnose(
         ReferenceRange.Start, getPotentialUnavailabilityDiagnostic(
-                                  D, ReferenceDC, Domain, Availability,
+                                  D, ReferenceDC, Restriction, scratch,
                                   WarnBeforeDeploymentTarget, IsError));
 
     // Direct a fixit to the error if an existing guard is nearly-correct
@@ -975,7 +1119,8 @@ diagnosePotentialUnavailability(const ValueDecl *D, SourceRange ReferenceRange,
       return IsError;
   }
 
-  fixAvailability(ReferenceRange, ReferenceDC, Domain, Availability, Context);
+  fixAvailability(ReferenceRange, ReferenceDC,
+                  Restriction.getFixItDomainAndRange(Context), Context);
   return IsError;
 }
 
@@ -983,9 +1128,12 @@ diagnosePotentialUnavailability(const ValueDecl *D, SourceRange ReferenceRange,
 /// potentially unavailable.
 static void diagnosePotentialAccessorUnavailability(
     const AccessorDecl *Accessor, SourceRange ReferenceRange,
-    const DeclContext *ReferenceDC, AvailabilityDomain Domain,
-    const AvailabilityRange &Availability, bool ForInout) {
+    const DeclContext *ReferenceDC, const AvailabilityRestriction &Restriction,
+    bool ForInout) {
   ASTContext &Context = ReferenceDC->getASTContext();
+  auto DomainAndRange = Restriction.getDomainAndRange(Context);
+  AvailabilityDomain Domain = DomainAndRange.getDomain();
+  const AvailabilityRange &Availability = DomainAndRange.getRange();
 
   assert(Accessor->isGetterOrSetter());
 
@@ -993,10 +1141,10 @@ static void diagnosePotentialAccessorUnavailability(
                         : diag::availability_decl_only_in;
 
   {
-    auto Err =
-        Context.Diags.diagnose(ReferenceRange.Start, diag, Accessor,
-                               Context.getTargetAvailabilityDomain(),
-                               Availability.hasMinimumVersion(), Availability);
+    llvm::SmallString<64> scratch;
+    auto Err = Context.Diags.diagnose(
+        ReferenceRange.Start, diag, Accessor,
+        Restriction.getDiagnosticDescription(scratch, Context));
 
     // Direct a fixit to the error if an existing guard is nearly-correct
     if (fixAvailabilityByNarrowingNearbyVersionCheck(
@@ -1004,7 +1152,8 @@ static void diagnosePotentialAccessorUnavailability(
       return;
   }
 
-  fixAvailability(ReferenceRange, ReferenceDC, Domain, Availability, Context);
+  fixAvailability(ReferenceRange, ReferenceDC,
+                  Restriction.getFixItDomainAndRange(Context), Context);
 }
 
 static DiagnosticBehavior
@@ -1028,26 +1177,35 @@ behaviorLimitForExplicitUnavailability(
 
 /// Emits a diagnostic for a protocol conformance that is potentially
 /// unavailable at the given source location.
-static bool diagnosePotentialUnavailability(
-    const RootProtocolConformance *rootConf, const ExtensionDecl *ext,
-    SourceLoc loc, const DeclContext *dc, AvailabilityDomain domain,
-    const AvailabilityRange &availability) {
+static bool
+diagnosePotentialUnavailability(const RootProtocolConformance *rootConf,
+                                const ExtensionDecl *ext, SourceLoc loc,
+                                const DeclContext *dc,
+                                const AvailabilityRestriction &restriction) {
   ASTContext &ctx = dc->getASTContext();
   if (ctx.LangOpts.DisableAvailabilityChecking)
     return false;
 
+  auto domainAndRange = restriction.getDomainAndRange(ctx);
+  AvailabilityDomain domain = domainAndRange.getDomain();
+  const AvailabilityRange &availability = domainAndRange.getRange();
+
   {
     auto type = rootConf->getType();
     auto proto = rootConf->getProtocol()->getDeclaredInterfaceType();
+    llvm::SmallString<64> scratch;
     auto err = ctx.Diags.diagnose(
-        loc, diag::conformance_availability_only_version_newer, type, proto,
-        domain, availability);
+        loc, diag::conformance_availability_unavailable, type, proto,
+        restriction.getDiagnosticDescription(scratch, ctx));
 
     auto behaviorLimit = behaviorLimitForExplicitUnavailability(rootConf, dc);
-    if (behaviorLimit >= DiagnosticBehavior::Warning)
+    if (!availability.hasMinimumVersion()) {
+      // Don't downgrade
+    } else if (behaviorLimit >= DiagnosticBehavior::Warning) {
       err.limitBehavior(behaviorLimit);
-    else
-      err.warnUntilSwiftVersion(6);
+    } else if (!ctx.LangOpts.hasFeature(Feature::StrictAccessControl)) {
+      err.warnUntilLanguageMode(LanguageMode::v6);
+    }
 
     // Direct a fixit to the error if an existing guard is nearly-correct
     if (fixAvailabilityByNarrowingNearbyVersionCheck(loc, dc, domain,
@@ -1055,32 +1213,8 @@ static bool diagnosePotentialUnavailability(
       return true;
   }
 
-  fixAvailability(loc, dc, domain, availability, ctx);
+  fixAvailability(loc, dc, restriction.getFixItDomainAndRange(ctx), ctx);
   return true;
-}
-
-/// Returns the availability attribute indicating deprecation of the
-/// declaration is deprecated or null otherwise.
-static std::optional<SemanticAvailableAttr> getDeprecated(const Decl *D) {
-  auto &Ctx = D->getASTContext();
-  if (auto Attr = D->getDeprecatedAttr())
-    return Attr;
-
-  if (Ctx.LangOpts.WarnSoftDeprecated) {
-    // When -warn-soft-deprecated is specified, treat any declaration that is
-    // deprecated in the future as deprecated.
-    if (auto Attr = D->getSoftDeprecatedAttr())
-      return Attr;
-  }
-
-  // Treat extensions methods as deprecated if their extension
-  // is deprecated.
-  DeclContext *DC = D->getDeclContext();
-  if (auto *ED = dyn_cast<ExtensionDecl>(DC)) {
-    return getDeprecated(ED);
-  }
-
-  return std::nullopt;
 }
 
 static void fixItAvailableAttrRename(InFlightDiagnostic &diag,
@@ -1216,7 +1350,7 @@ static void fixItAvailableAttrRename(InFlightDiagnostic &diag,
       selfReplace.push_back(')');
 
     selfReplace.push_back('.');
-    selfReplace += parsed.BaseName;
+    selfReplace += parsed.baseNameSpelling(PrintNameContext::TypeMember);
 
     diag.fixItReplace(CE->getFn()->getSourceRange(), selfReplace);
 
@@ -1225,14 +1359,16 @@ static void fixItAvailableAttrRename(InFlightDiagnostic &diag,
 
     // Continue on to diagnose any argument label renames.
 
-  } else if (parsed.BaseName == "init" && isa_and_nonnull<CallExpr>(call)) {
+  } else if (parsed.BaseNameKind == DeclBaseName::Kind::Constructor &&
+             isa_and_nonnull<CallExpr>(call)) {
     auto *CE = cast<CallExpr>(call);
 
     // If it is a call to an initializer (rather than a first-class reference):
 
     if (parsed.isMember()) {
       // replace with a "call" to the type (instead of writing `.init`)
-      diag.fixItReplace(CE->getFn()->getSourceRange(), parsed.ContextName);
+      diag.fixItReplace(CE->getFn()->getSourceRange(),
+                        parsed.fullContextName());
     } else if (auto *dotCall = dyn_cast<DotSyntaxCallExpr>(CE->getFn())) {
       // if it's a dot call, and the left side is a type (and not `self` or 
       // `super`, for example), just remove the dot and the right side, again 
@@ -1269,11 +1405,11 @@ static void fixItAvailableAttrRename(InFlightDiagnostic &diag,
     // Just replace the base name.
     SmallString<64> baseReplace;
 
-    if (!parsed.ContextName.empty()) {
-      baseReplace += parsed.ContextName;
+    if (parsed.isMember()) {
+      baseReplace += parsed.fullContextName();
       baseReplace += '.';
     }
-    baseReplace += parsed.BaseName;
+    baseReplace += parsed.baseNameSpelling(PrintNameContext::Normal);
 
     if (parsed.IsFunctionName && isa_and_nonnull<SubscriptExpr>(call)) {
       auto *SE = cast<SubscriptExpr>(call);
@@ -1291,7 +1427,7 @@ static void fixItAvailableAttrRename(InFlightDiagnostic &diag,
         if (auto *DCE = dyn_cast<DotSyntaxCallExpr>(CE->getDirectCallee())) {
           if (auto *TE = dyn_cast<TypeExpr>(DCE->getBase())) {
             TE->getTypeRepr()->print(name);
-            if (!parsed.ContextName.empty()) {
+            if (parsed.isMember()) {
               // If there is a context in rename function e.g.
               // `Context.function()` and call context is a `DotSyntaxCallExpr`
               // adjust the range so it replaces the base as well.
@@ -1303,8 +1439,8 @@ static void fixItAvailableAttrRename(InFlightDiagnostic &diag,
         // Function names are the same (including context if applicable), so
         // renaming fix-it doesn't need do be produced.
         auto calledValue = CE->getCalledValue(/*skipFunctionConversions=*/true);
-        if ((parsed.ContextName.empty() ||
-             parsed.ContextName == callContextName) &&
+        if ((!parsed.isMember() ||
+             parsed.fullContextName() == callContextName.str()) &&
             calledValue && calledValue->getBaseName() == parsed.BaseName) {
           shouldEmitRenameFixit = false;
         }
@@ -1446,6 +1582,36 @@ namespace {
   };
 } // end anonymous namespace
 
+static std::string formatEscapedRename(ASTContext &ctx, StringRef renameStr,
+                                       const ValueDecl *D) {
+  ParsedDeclName parsed = swift::parseDeclName(renameStr);
+  if (!parsed)
+    return renameStr.str();
+
+  std::string result;
+  llvm::raw_string_ostream os(result);
+  if (parsed.isMember()) {
+    os << parsed.fullContextName() << '.';
+  }
+  if (parsed.IsFunctionName) {
+    os << parsed.baseNameSpelling(PrintNameContext::Normal);
+    os << '(';
+    for (auto label : parsed.ArgumentLabels) {
+      if (label.empty()) {
+        os << "_:";
+      } else {
+        printIdentifierEscapingIfNeeded(
+            label, os, PrintNameContext::FunctionParameterExternal);
+        os << ":";
+      }
+    }
+    os << ')';
+  } else {
+    os << parsed.baseNameSpelling(PrintNameContext::Normal);
+  }
+  return result;
+}
+
 static std::optional<ReplacementDeclKind>
 describeRename(ASTContext &ctx, StringRef newName, const ValueDecl *D,
                SmallVectorImpl<char> &nameBuf) {
@@ -1462,21 +1628,13 @@ describeRename(ASTContext &ctx, StringRef newName, const ValueDecl *D,
   // and bindings to member types and class/static properties.
   if (!(parsed.isInstanceMember() || parsed.isPropertyAccessor() ||
         (parsed.isMember() && parsed.IsFunctionName) ||
-        (parsed.BaseName == "init" &&
+        (parsed.BaseNameKind == DeclBaseName::Kind::Constructor &&
          !dyn_cast_or_null<ConstructorDecl>(D)))) {
     return std::nullopt;
   }
 
-  llvm::raw_svector_ostream name(nameBuf);
-
-  if (!parsed.ContextName.empty())
-    name << parsed.ContextName << '.';
-
-  if (parsed.IsFunctionName) {
-    name << parsed.formDeclName(ctx, (D && isa<SubscriptDecl>(D)));
-  } else {
-    name << parsed.BaseName;
-  }
+  std::string formatted = formatEscapedRename(ctx, newName, D);
+  nameBuf.append(formatted.begin(), formatted.end());
 
   if (parsed.isMember() && parsed.isPropertyAccessor())
     return ReplacementDeclKind::Property;
@@ -1488,82 +1646,64 @@ describeRename(ASTContext &ctx, StringRef newName, const ValueDecl *D,
 }
 
 /// Emits a diagnostic for a reference to a declaration that is deprecated.
-static void diagnoseIfDeprecated(SourceRange ReferenceRange,
-                                 const ExportContext &Where,
-                                 const ValueDecl *DeprecatedDecl,
-                                 const Expr *Call) {
-  auto Attr = getDeprecated(DeprecatedDecl);
-  if (!Attr)
+static void diagnoseIfDeprecated(SourceRange referenceRange,
+                                 const ExportContext &where,
+                                 const ValueDecl *decl,
+                                 const AvailabilityRestriction &restriction,
+                                 const Expr *call) {
+  if (!restriction.isDeprecated())
     return;
 
-  auto Availability = Where.getAvailability();
+  auto *referenceDC = where.getDeclContext();
+  auto &ctx = referenceDC->getASTContext();
 
-  // We match the behavior of clang to not report deprecation warnings
-  // inside declarations that are themselves deprecated on all deployment
-  // targets.
-  if (Availability.isDeprecated()) {
-    return;
-  }
-
-  auto *ReferenceDC = Where.getDeclContext();
-  auto &Context = ReferenceDC->getASTContext();
-  if (!Context.LangOpts.DisableAvailabilityChecking) {
-    if (Availability.getPlatformRange().isKnownUnreachable()) {
-      // Suppress a deprecation warning if the availability checking machinery
-      // thinks the reference program location will not execute on any
-      // deployment target for the current platform.
-      return;
-    }
-  }
-
-  if (shouldIgnoreDeprecationOfConcurrencyDecl(DeprecatedDecl, ReferenceDC))
-    return;
-
-  auto Domain = Attr->getDomain();
-  auto DeprecatedRange = Attr->getDeprecatedRange(Context).value();
-  auto Message = Attr->getMessage();
-  auto NewName = Attr->getRename();
-  if (Message.empty() && NewName.empty()) {
-    Context.Diags
-        .diagnose(ReferenceRange.Start, diag::availability_deprecated,
-                  DeprecatedDecl, Attr->isPlatformSpecific(), Domain,
-                  DeprecatedRange.hasMinimumVersion(), DeprecatedRange,
+  auto attr = restriction.getAttr();
+  auto domainAndRange = restriction.getDomainAndRange(ctx);
+  auto domain = domainAndRange.getDomain();
+  auto deprecatedRange = domainAndRange.getRange();
+  auto message = attr.getMessage();
+  auto rawRename = attr.getRename();
+  if (message.empty() && rawRename.empty()) {
+    ctx.Diags
+        .diagnose(referenceRange.Start, diag::availability_deprecated,
+                  decl, attr.isPlatformSpecific(), domain,
+                  deprecatedRange.hasMinimumVersion(), deprecatedRange,
                   /*message*/ StringRef())
-        .highlight(Attr->getParsedAttr()->getRange());
+        .highlight(attr.getParsedAttr()->getRangeWithAt());
     return;
   }
 
   SmallString<32> newNameBuf;
   std::optional<ReplacementDeclKind> replacementDeclKind =
-      describeRename(Context, NewName, /*decl*/ nullptr, newNameBuf);
-  StringRef newName = replacementDeclKind ? newNameBuf.str() : NewName;
+      describeRename(ctx, rawRename, decl, newNameBuf);
+  std::string escapedFallback = formatEscapedRename(ctx, rawRename, decl);
+  StringRef newName = replacementDeclKind ? newNameBuf.str() : escapedFallback;
 
-  if (!Message.empty()) {
-    EncodedDiagnosticMessage EncodedMessage(Message);
-    Context.Diags
-        .diagnose(ReferenceRange.Start, diag::availability_deprecated,
-                  DeprecatedDecl, Attr->isPlatformSpecific(), Domain,
-                  DeprecatedRange.hasMinimumVersion(), DeprecatedRange,
+  if (!message.empty()) {
+    EncodedDiagnosticMessage EncodedMessage(message);
+    ctx.Diags
+        .diagnose(referenceRange.Start, diag::availability_deprecated,
+                  decl, attr.isPlatformSpecific(), domain,
+                  deprecatedRange.hasMinimumVersion(), deprecatedRange,
                   EncodedMessage.Message)
-        .highlight(Attr->getParsedAttr()->getRange());
+        .highlight(attr.getParsedAttr()->getRangeWithAt());
   } else {
     unsigned rawReplaceKind = static_cast<unsigned>(
         replacementDeclKind.value_or(ReplacementDeclKind::None));
-    Context.Diags
-        .diagnose(ReferenceRange.Start, diag::availability_deprecated_rename,
-                  DeprecatedDecl, Attr->isPlatformSpecific(), Domain,
-                  DeprecatedRange.hasMinimumVersion(), DeprecatedRange,
+    ctx.Diags
+        .diagnose(referenceRange.Start, diag::availability_deprecated_rename,
+                  decl, attr.isPlatformSpecific(), domain,
+                  deprecatedRange.hasMinimumVersion(), deprecatedRange,
                   replacementDeclKind.has_value(), rawReplaceKind, newName)
-        .highlight(Attr->getParsedAttr()->getRange());
+        .highlight(attr.getParsedAttr()->getRangeWithAt());
   }
 
-  if (!NewName.empty() && !isa<AccessorDecl>(DeprecatedDecl)) {
-    auto renameDiag = Context.Diags.diagnose(
-                               ReferenceRange.Start,
+  if (!rawRename.empty() && !isa<AccessorDecl>(decl)) {
+    auto renameDiag = ctx.Diags.diagnose(
+                               referenceRange.Start,
                                diag::note_deprecated_rename,
                                newName);
-    fixItAvailableAttrRename(renameDiag, ReferenceRange, DeprecatedDecl,
-                             NewName, Call);
+    fixItAvailableAttrRename(renameDiag, referenceRange, decl, rawRename, call);
   }
 }
 
@@ -1571,54 +1711,39 @@ static void diagnoseIfDeprecated(SourceRange ReferenceRange,
 static bool diagnoseIfDeprecated(SourceLoc loc,
                                  const RootProtocolConformance *rootConf,
                                  const ExtensionDecl *ext,
+                                 const AvailabilityRestriction &restriction,
                                  const ExportContext &where) {
-  auto attr = getDeprecated(ext);
-  if (!attr)
+  if (!restriction.isDeprecated())
     return false;
-
-  auto availability = where.getAvailability();
-
-  // We match the behavior of clang to not report deprecation warnings
-  // inside declarations that are themselves deprecated on all deployment
-  // targets.
-  if (availability.isDeprecated()) {
-    return false;
-  }
 
   auto *dc = where.getDeclContext();
   auto &ctx = dc->getASTContext();
-  if (!ctx.LangOpts.DisableAvailabilityChecking) {
-    if (availability.getPlatformRange().isKnownUnreachable()) {
-      // Suppress a deprecation warning if the availability checking machinery
-      // thinks the reference program location will not execute on any
-      // deployment target for the current platform.
-      return false;
-    }
-  }
 
   auto type = rootConf->getType();
   auto proto = rootConf->getProtocol()->getDeclaredInterfaceType();
 
-  auto domain = attr->getDomain();
-  auto deprecatedRange = attr->getDeprecatedRange(ctx).value();
-  auto message = attr->getMessage();
+  auto attr = restriction.getAttr();
+  auto domainAndRange = restriction.getDomainAndRange(ctx);
+  auto domain = domainAndRange.getDomain();
+  auto deprecatedRange = domainAndRange.getRange();
+  auto message = attr.getMessage();
   if (message.empty()) {
     ctx.Diags
         .diagnose(loc, diag::conformance_availability_deprecated, type, proto,
-                  attr->isPlatformSpecific(), domain,
+                  attr.isPlatformSpecific(), domain,
                   deprecatedRange.hasMinimumVersion(), deprecatedRange,
                   /*message*/ StringRef())
-        .highlight(attr->getParsedAttr()->getRange());
+        .highlight(attr.getParsedAttr()->getRangeWithAt());
     return true;
   }
 
   EncodedDiagnosticMessage encodedMessage(message);
   ctx.Diags
       .diagnose(loc, diag::conformance_availability_deprecated, type, proto,
-                attr->isPlatformSpecific(), domain,
+                attr.isPlatformSpecific(), domain,
                 deprecatedRange.hasMinimumVersion(), deprecatedRange,
                 encodedMessage.Message)
-      .highlight(attr->getParsedAttr()->getRange());
+      .highlight(attr.getParsedAttr()->getRangeWithAt());
   return true;
 }
 
@@ -1629,24 +1754,22 @@ void swift::diagnoseOverrideOfUnavailableDecl(ValueDecl *override,
   auto &diags = ctx.Diags;
   if (attr.getRename().empty()) {
     EncodedDiagnosticMessage EncodedMessage(attr.getMessage());
-    diags.diagnose(override, diag::override_unavailable,
-                   override->getBaseName(), EncodedMessage.Message);
+    diags.diagnose(override, diag::cannot_override_unavailable,
+                   override, EncodedMessage.Message);
 
     diags.diagnose(base, diag::availability_marked_unavailable, base);
     return;
   }
 
-  // FIXME: [availability] Take an unsatisfied constraint as input instead of
+  // FIXME: [availability] Take an unsatisfied restriction as input instead of
   // recomputing it.
   ExportContext where = ExportContext::forDeclSignature(override);
-  auto constraint =
-      getAvailabilityConstraintsForDecl(base, where.getAvailability())
-          .getPrimaryConstraint();
-  if (!constraint)
+  auto restriction = where.getAvailability().unsatisfiedRestrictionForDecl(base);
+  if (!restriction)
     return;
 
   diagnoseExplicitUnavailability(
-      base, override->getLoc(), *constraint, where,
+      base, override->getLoc(), *restriction, where,
       /*Flags*/ std::nullopt,
       [&override, &ctx](InFlightDiagnostic &diag, StringRef rename) {
         ParsedDeclName parsedName = parseDeclName(rename);
@@ -1656,12 +1779,15 @@ void swift::diagnoseOverrideOfUnavailableDecl(ValueDecl *override,
         }
 
         // Only initializers should be named 'init'.
-        if (isa<ConstructorDecl>(override) ^ (parsedName.BaseName == "init")) {
+        if (isa<ConstructorDecl>(override) ^
+            (parsedName.BaseNameKind == DeclBaseName::Kind::Constructor)) {
           return;
         }
 
         if (!parsedName.IsFunctionName) {
-          diag.fixItReplace(override->getNameLoc(), parsedName.BaseName);
+          diag.fixItReplace(
+              override->getNameLoc(),
+              parsedName.baseNameSpelling(PrintNameContext::Normal));
           return;
         }
 
@@ -1676,46 +1802,26 @@ void swift::diagnoseOverrideOfUnavailableDecl(ValueDecl *override,
 
 /// Emit a diagnostic for references to declarations that have been
 /// marked as unavailable, either through "unavailable" or "obsoleted:".
-static bool diagnoseExplicitUnavailability(
-    const ValueDecl *D, SourceRange R, const AvailabilityConstraint &constraint,
-    const ExportContext &Where, const Expr *call, DeclAvailabilityFlags Flags) {
+static bool
+diagnoseExplicitUnavailability(const ValueDecl *D, SourceRange R,
+                               const AvailabilityRestriction &restriction,
+                               const ExportContext &Where, const Expr *call,
+                               DeclAvailabilityFlags Flags) {
   return diagnoseExplicitUnavailability(
-      D, R, constraint, Where, Flags,
+      D, R, restriction, Where, Flags,
       [=](InFlightDiagnostic &diag, StringRef rename) {
         fixItAvailableAttrRename(diag, R, D, rename, call);
       });
 }
 
-bool shouldHideDomainNameForConstraintDiagnostic(
-    const AvailabilityConstraint &constraint) {
-  switch (constraint.getDomain().getKind()) {
-  case AvailabilityDomain::Kind::Universal:
-  case AvailabilityDomain::Kind::Embedded:
-  case AvailabilityDomain::Kind::Custom:
-  case AvailabilityDomain::Kind::PackageDescription:
-    return true;
-  case AvailabilityDomain::Kind::Platform:
-    return false;
-  case AvailabilityDomain::Kind::SwiftLanguage:
-    switch (constraint.getReason()) {
-    case AvailabilityConstraint::Reason::UnconditionallyUnavailable:
-    case AvailabilityConstraint::Reason::UnavailableForDeployment:
-      return false;
-    case AvailabilityConstraint::Reason::PotentiallyUnavailable:
-    case AvailabilityConstraint::Reason::Obsoleted:
-      return true;
-    }
-  }
-}
-
 bool diagnoseExplicitUnavailability(SourceLoc loc,
-                                    const AvailabilityConstraint &constraint,
+                                    const AvailabilityRestriction &restriction,
                                     const RootProtocolConformance *rootConf,
                                     const ExtensionDecl *ext,
                                     const ExportContext &where,
                                     bool warnIfConformanceUnavailablePreSwift6,
                                     bool preconcurrency) {
-  if (!constraint.isUnavailable())
+  if (!restriction.isUnavailable())
     return false;
 
   // Invertible protocols are never unavailable.
@@ -1727,113 +1833,38 @@ bool diagnoseExplicitUnavailability(SourceLoc loc,
 
   auto type = rootConf->getType();
   auto proto = rootConf->getProtocol()->getDeclaredInterfaceType();
-  auto domainAndRange = constraint.getDomainAndRange(ctx);
-  auto attr = constraint.getAttr();
 
   // Downgrade unavailable Sendable conformance diagnostics where
   // appropriate.
   auto behavior =
       behaviorLimitForExplicitUnavailability(rootConf, where.getDeclContext());
 
-  EncodedDiagnosticMessage EncodedMessage(attr.getMessage());
+  llvm::SmallString<64> scratch;
   diags
       .diagnose(loc, diag::conformance_availability_unavailable, type, proto,
-                shouldHideDomainNameForConstraintDiagnostic(constraint),
-                domainAndRange.getDomain(), EncodedMessage.Message)
+                restriction.getDiagnosticDescription(scratch, ctx))
       .limitBehaviorWithPreconcurrency(behavior, preconcurrency)
-      .warnUntilSwiftVersionIf(warnIfConformanceUnavailablePreSwift6, 6);
+      .warnUntilLanguageModeIf(warnIfConformanceUnavailablePreSwift6,
+                               LanguageMode::v6);
 
-  switch (constraint.getReason()) {
-  case AvailabilityConstraint::Reason::UnconditionallyUnavailable:
-    diags
-        .diagnose(ext, diag::conformance_availability_marked_unavailable, type,
-                  proto)
-        .highlight(attr.getParsedAttr()->getRange());
-    break;
-  case AvailabilityConstraint::Reason::UnavailableForDeployment:
-    diags.diagnose(ext, diag::conformance_availability_introduced_in_version,
-                   type, proto, domainAndRange.getDomain(),
-                   domainAndRange.getRange());
-    break;
-  case AvailabilityConstraint::Reason::Obsoleted:
-    diags
-        .diagnose(ext, diag::conformance_availability_obsoleted, type, proto,
-                  domainAndRange.getDomain(), domainAndRange.getRange())
-        .highlight(attr.getParsedAttr()->getRange());
-    break;
-  case AvailabilityConstraint::Reason::PotentiallyUnavailable:
-    llvm_unreachable("unexpected constraint");
-  }
+  restriction.emitNoteForConformance(ext, rootConf);
   return true;
 }
 
-std::optional<AvailabilityConstraint>
-swift::getUnsatisfiedAvailabilityConstraint(const Decl *decl,
-                                            const DeclContext *referenceDC,
-                                            SourceLoc referenceLoc) {
-  return getAvailabilityConstraintsForDecl(
-             decl, AvailabilityContext::forLocation(referenceLoc, referenceDC))
-      .getPrimaryConstraint();
-}
+std::optional<AvailabilityRestriction>
+swift::getUnsatisfiedAvailabilityRestriction(const Decl *decl,
+                                             const DeclContext *referenceDC,
+                                             SourceLoc referenceLoc) {
+  AvailabilityRestrictionFlags flags;
 
-/// Check if this is a subscript declaration inside String or
-/// Substring that returns String, and if so return true.
-bool isSubscriptReturningString(const ValueDecl *D, ASTContext &Context) {
-  // Is this a subscript?
-  if (!isa<SubscriptDecl>(D))
-    return false;
+  // In implicit code, allow references to universally unavailable declarations
+  // as long as the context is also universally unavailable.
+  if (referenceLoc.isInvalid())
+    flags |= AvailabilityRestrictionFlag::
+        AllowUniversallyUnavailableInCompatibleContexts;
 
-  // Is the subscript declared in String or Substring?
-  auto *declContext = D->getDeclContext();
-  assert(declContext && "Expected decl context!");
-
-  auto *stringDecl = Context.getStringDecl();
-  auto *substringDecl = Context.getSubstringDecl();
-
-  auto *typeDecl = declContext->getSelfNominalTypeDecl();
-  if (!typeDecl)
-    return false;
-
-  if (typeDecl != stringDecl && typeDecl != substringDecl)
-    return false;
-
-  // Is the subscript index one we want to emit a special diagnostic
-  // for, and the return type String?
-  auto fnTy = D->getInterfaceType()->getAs<AnyFunctionType>();
-  assert(fnTy && "Expected function type for subscript decl!");
-
-  // We're only going to warn for BoundGenericStructType with a single
-  // type argument that is not Int!
-  auto params = fnTy->getParams();
-  if (params.size() != 1)
-    return false;
-
-  const auto &param = params.front();
-  if (param.hasLabel() || param.isVariadic() || param.isInOut())
-    return false;
-
-  auto inputTy = param.getPlainType()->getAs<BoundGenericStructType>();
-  if (!inputTy)
-    return false;
-
-  auto genericArgs = inputTy->getGenericArgs();
-  if (genericArgs.size() != 1)
-    return false;
-
-  // The subscripts taking T<Int> do not return Substring, and our
-  // special fixit does not help here.
-  auto nominalTypeParam = genericArgs[0]->getAs<NominalType>();
-  if (!nominalTypeParam)
-    return false;
-
-  if (nominalTypeParam->isInt())
-    return false;
-
-  auto resultTy = fnTy->getResult()->getAs<NominalType>();
-  if (!resultTy)
-    return false;
-
-  return resultTy->isString();
+  return AvailabilityContext::forLocation(referenceLoc, referenceDC)
+      .unsatisfiedRestrictionForDecl(decl, flags);
 }
 
 static bool diagnoseParameterizedProtocolAvailability(
@@ -1885,7 +1916,7 @@ static bool diagnoseTypedThrowsAvailability(
 ///          one of the generic arguments, or none if all are present for
 ///          every generic argument.
 static std::optional<InvertibleProtocolKind> checkGenericArgsForInvertibleReqs(
-    BoundGenericType *boundTy) {
+    NominalType *boundTy) {
   for (auto arg : boundTy->getGenericArgs()) {
     for (auto ip : InvertibleProtocolSet::allKnown()) {
       switch (ip) {
@@ -1896,7 +1927,35 @@ static std::optional<InvertibleProtocolKind> checkGenericArgsForInvertibleReqs(
       case InvertibleProtocolKind::Escapable:
         if (!arg->isEscapable())
           return ip;
+        break;
+      case InvertibleProtocolKind::Deinitable:
+        // Nothing can suppress Deinitable, so no generic argument lacks it.
+        break;
       }
+    }
+  }
+  return std::nullopt;
+}
+
+/// Which invertible protocol, if any, an existential's own layout suppresses.
+static std::optional<InvertibleProtocolKind>
+checkExistentialForInvertibleReqs(CanType type) {
+  if (!type.isExistentialType())
+    return std::nullopt;
+
+  for (auto ip : InvertibleProtocolSet::allKnown()) {
+    switch (ip) {
+    case InvertibleProtocolKind::Copyable:
+      if (type->isNoncopyable())
+        return ip;
+      break;
+    case InvertibleProtocolKind::Escapable:
+      if (!type->isEscapable())
+        return ip;
+      break;
+    case InvertibleProtocolKind::Deinitable:
+      // Nothing can suppress Deinitable, so no existential lacks it.
+      break;
     }
   }
   return std::nullopt;
@@ -1916,29 +1975,93 @@ static bool checkInverseGenericsCastingAvailability(Type srcType,
 
   auto type = srcType->getCanonicalType();
 
-  if (auto boundTy = dyn_cast<BoundGenericType>(type)) {
-    if (auto missing = checkGenericArgsForInvertibleReqs(boundTy)) {
-      std::optional<Diag<AvailabilityDomain, AvailabilityRange>> diag;
-      switch (*missing) {
-      case InvertibleProtocolKind::Copyable:
-        diag =
-            diag::availability_copyable_generics_casting_only_version_newer;
-        break;
-      case InvertibleProtocolKind::Escapable:
-        diag =
-            diag::availability_escapable_generics_casting_only_version_newer;
-        break;
-      }
+  // Either a generic argument that suppresses a requirement (`Wrapper<NC>`) or
+  // an existential that suppresses one in its own layout (`any P & ~Copyable`).
+  // Both need a runtime that understands `InvertedProtocols` requirements.
+  std::optional<InvertibleProtocolKind> missing;
+  bool fromExistential = false;
+  if (auto boundTy = dyn_cast<NominalType>(type);
+      boundTy && boundTy->hasGenericArgs())
+    missing = checkGenericArgsForInvertibleReqs(boundTy);
+  if (!missing) {
+    missing = checkExistentialForInvertibleReqs(type);
+    fromExistential = missing.has_value();
+  }
 
-      // Enforce the availability restriction.
-      return TypeChecker::checkAvailability(
-          refLoc,
-          refDC->getASTContext().getNoncopyableGenericsAvailability(),
-          *diag,
-          refDC);
+  if (missing) {
+    std::optional<Diag<AvailabilityDomain, AvailabilityRange>> diag;
+    switch (*missing) {
+    case InvertibleProtocolKind::Copyable:
+      diag = fromExistential
+          ? diag::availability_copyable_existential_casting_only_version_newer
+          : diag::availability_copyable_generics_casting_only_version_newer;
+      break;
+    case InvertibleProtocolKind::Escapable:
+      diag = fromExistential
+          ? diag::availability_escapable_existential_casting_only_version_newer
+          : diag::availability_escapable_generics_casting_only_version_newer;
+      break;
+    case InvertibleProtocolKind::Deinitable:
+      llvm_unreachable("nothing can suppress Deinitable");
     }
+
+    // Enforce the availability restriction.
+    return TypeChecker::checkAvailability(
+        refLoc,
+        fromExistential
+            ? refDC->getASTContext().getParameterizedExistentialAvailability()
+            : refDC->getASTContext().getNoncopyableGenericsAvailability(),
+        *diag,
+        refDC);
   }
   return false;
+}
+
+/// Emit a suitable diagnostic if this cast would require new runtime
+/// support that's not available on the target.
+///
+/// \param srcType the source type of the cast
+/// \param targetType the target type of the cast
+/// \param refLoc source location of the cast
+/// \param refDC decl context in which the cast occurs
+/// \return true if diagnosed
+static bool
+checkNoncopyableCastingAvailability(Type srcType, Type targetType,
+                                    SourceRange refLoc,
+                                    const DeclContext *refDC) {
+  if (!srcType || !targetType)
+    return false;
+
+  // Copyable types are supported in the old runtime
+  if (!srcType->getCanonicalType()->isNoncopyable())
+    return false;
+
+  // A cast that can never succeed never copies anything, and is already
+  // diagnosed as always failing.
+  if (TypeChecker::isStaticallyImpossibleNoncopyableCast(srcType, targetType))
+    return false;
+
+  // If the target is a concrete (non-existential) `Copyable`,
+  // then older runtimes work: It will only try to copy if the
+  // cast is successful, which can only happen if the type is `Copyable`.
+  // (This logic doesn't work for existential targets which might
+  // legitimately try to box the source by copying.)
+  auto target = targetType->getCanonicalType();
+  if (!target->isNoncopyable() && !target->isAnyExistentialType())
+    return false;
+
+  // Without NoncopyableCasting, we can't reach casts that
+  // aren't supported in old runtimes
+  auto &ctx = refDC->getASTContext();
+  if (!ctx.LangOpts.hasFeature(Feature::NoncopyableCasting))
+    return false;
+
+  // Check whether the new runtime support is present
+  return TypeChecker::checkAvailability(
+      refLoc,
+      ctx.getDynamicCastTestAvailability(),
+      diag::availability_noncopyable_casting_only_version_newer,
+      refDC);
 }
 
 static bool checkTypeMetadataAvailabilityInternal(CanType type,
@@ -1977,6 +2100,11 @@ static bool checkTypeMetadataAvailabilityForConverted(Type refType,
 
   auto type = refType->getCanonicalType();
 
+  // For casts, we do need the extended existential shape metadata,
+  // since casts do not open the existential.
+  if (checkInverseGenericsCastingAvailability(type, refLoc, refDC))
+    return true;
+
   // SILGen emits these conversions by opening the outermost level of
   // existential, so we never need to emit type metadata for an
   // existential in such a position.  We necessarily have type metadata
@@ -1985,9 +2113,6 @@ static bool checkTypeMetadataAvailabilityForConverted(Type refType,
   if (type.isAnyExistentialType()) return false;
 
   if (checkTypeMetadataAvailabilityInternal(type, refLoc, refDC))
-    return true;
-
-  if (checkInverseGenericsCastingAvailability(type, refLoc, refDC))
     return true;
 
   return false;
@@ -2100,15 +2225,16 @@ static void checkFunctionConversionAvailability(Type srcType, Type destType,
 }
 
 bool diagnoseExplicitUnavailability(
-    const ValueDecl *D, SourceRange R, const AvailabilityConstraint &constraint,
-    const ExportContext &Where, DeclAvailabilityFlags Flags,
+    const ValueDecl *D, SourceRange R,
+    const AvailabilityRestriction &restriction, const ExportContext &Where,
+    DeclAvailabilityFlags Flags,
     llvm::function_ref<void(InFlightDiagnostic &, StringRef)>
         attachRenameFixIts) {
-  if (!constraint.isUnavailable())
+  if (!restriction.isUnavailable())
     return false;
 
-  auto Attr = constraint.getAttr();
-  if (Attr.getDomain().isSwiftLanguage() && !Attr.isVersionSpecific()) {
+  auto Attr = restriction.getAttr();
+  if (Attr.getDomain().isSwiftLanguageMode() && !Attr.isVersionSpecific()) {
     if (shouldAllowReferenceToUnavailableInSwiftDeclaration(D, Where))
       return false;
   }
@@ -2116,7 +2242,6 @@ bool diagnoseExplicitUnavailability(
   SourceLoc Loc = R.Start;
   ASTContext &ctx = D->getASTContext();
   auto &diags = ctx.Diags;
-  auto domainAndRange = constraint.getDomainAndRange(ctx);
 
   // TODO: Consider removing this.
   // ObjC keypaths components weren't checked previously, so errors are demoted
@@ -2124,7 +2249,8 @@ bool diagnoseExplicitUnavailability(
   // obsolete decls still map to valid ObjC runtime names, so behave correctly
   // at runtime, even though their use would produce an error outside of a
   // #keyPath expression.
-  auto limit = Flags.contains(DeclAvailabilityFlag::ForObjCKeyPath)
+  auto limit = (!ctx.LangOpts.hasFeature(Feature::StrictAccessControl) &&
+                Flags.contains(DeclAvailabilityFlag::ForObjCKeyPath))
                   ? DiagnosticBehavior::Warning
                   : DiagnosticBehavior::Unspecified;
 
@@ -2136,53 +2262,24 @@ bool diagnoseExplicitUnavailability(
         describeRename(ctx, Attr.getRename(), D, newNameBuf);
     unsigned rawReplaceKind = static_cast<unsigned>(
         replaceKind.value_or(ReplacementDeclKind::None));
-    StringRef newName = replaceKind ? newNameBuf.str() : rename;
+    std::string escapedFallback = formatEscapedRename(ctx, rename, D);
+    StringRef newName = replaceKind ? newNameBuf.str() : escapedFallback;
     EncodedDiagnosticMessage EncodedMessage(message);
     auto diag = diags.diagnose(Loc, diag::availability_decl_unavailable_rename,
                                D, replaceKind.has_value(), rawReplaceKind,
                                newName, EncodedMessage.Message);
     diag.limitBehavior(limit);
     attachRenameFixIts(diag, rename);
-  } else if (isSubscriptReturningString(D, ctx)) {
-    diags.diagnose(Loc, diag::availability_string_subscript_migration)
-      .highlight(R)
-      .fixItInsert(R.Start, "String(")
-      .fixItInsertAfter(R.End, ")");
-
-    // Skip the note emitted below.
-    return true;
   } else {
-    EncodedDiagnosticMessage EncodedMessage(message);
+    llvm::SmallString<64> scratch;
     diags
         .diagnose(Loc, diag::availability_decl_unavailable, D,
-                  shouldHideDomainNameForConstraintDiagnostic(constraint),
-                  domainAndRange.getDomain(), EncodedMessage.Message)
+                  restriction.getDiagnosticDescription(scratch, ctx))
         .highlight(R)
         .limitBehavior(limit);
   }
 
-  auto sourceRange = Attr.getParsedAttr()->getRange();
-  switch (constraint.getReason()) {
-  case AvailabilityConstraint::Reason::UnconditionallyUnavailable:
-    diags.diagnose(D, diag::availability_marked_unavailable, D)
-        .highlight(sourceRange);
-    break;
-  case AvailabilityConstraint::Reason::UnavailableForDeployment:
-    diags
-        .diagnose(D, diag::availability_introduced_in_version, D,
-                  domainAndRange.getDomain(), domainAndRange.getRange())
-        .highlight(sourceRange);
-    break;
-  case AvailabilityConstraint::Reason::Obsoleted:
-    diags
-        .diagnose(D, diag::availability_obsoleted, D,
-                  domainAndRange.getDomain(), domainAndRange.getRange())
-        .highlight(sourceRange);
-    break;
-  case AvailabilityConstraint::Reason::PotentiallyUnavailable:
-    llvm_unreachable("unexpected constraint");
-    break;
-  }
+  restriction.emitNoteForDecl(D);
   return true;
 }
 
@@ -2191,7 +2288,7 @@ class ExprAvailabilityWalker : public BaseDiagnosticWalker {
   /// Models how member references will translate to accessor usage. This is
   /// used to diagnose the availability of individual accessors that may be
   /// called by the expression being checked.
-  enum class MemberAccessContext : unsigned {
+  enum class MemberAccessContext : uint8_t {
     /// The starting access context for the root of any expression tree. In this
     /// context, a member access will call the get accessor only.
     Default,
@@ -2212,11 +2309,46 @@ class ExprAvailabilityWalker : public BaseDiagnosticWalker {
     Writeback
   };
 
+  /// Models how key path references will translate to accessor usage. This is
+  /// used to diagnose the availability of individual accessors that may be
+  /// called by the expression being checked.
+  enum class KeyPathAccessContext : uint8_t {
+    /// The context does not involve a key path access.
+    None,
+
+    /// The context is a key path application (`x[keyPath: \.member]`).
+    Application,
+  };
+
   ASTContext &Context;
-  MemberAccessContext AccessContext = MemberAccessContext::Default;
   SmallVector<const Expr *, 16> ExprStack;
   SmallVector<bool, 4> PreconcurrencyCalleeStack;
   const ExportContext &Where;
+  MemberAccessContext MemberAccess = MemberAccessContext::Default;
+  KeyPathAccessContext KeyPathAccess = KeyPathAccessContext::None;
+  bool InInOutExpr = false;
+
+  /// A categorization of which accessors are used by a given storage access.
+  enum class StorageAccessKind {
+    Get,
+    Set,
+    GetSet,
+  };
+
+  /// Returns the storage access kind as indicated by the current member access
+  /// context.
+  StorageAccessKind getMemberStorageAccessKind() const {
+    switch (MemberAccess) {
+    case MemberAccessContext::Default:
+    case MemberAccessContext::Load:
+      return StorageAccessKind::Get;
+    case MemberAccessContext::Assignment:
+      return StorageAccessKind::Set;
+    case MemberAccessContext::Writeback:
+      return StorageAccessKind::GetSet;
+    }
+    llvm_unreachable("covered switch");
+  }
 
 public:
   explicit ExprAvailabilityWalker(const ExportContext &Where)
@@ -2225,7 +2357,7 @@ public:
   PreWalkAction walkToArgumentPre(const Argument &Arg) override {
     // Arguments should be walked in their own member access context which
     // starts out read-only by default.
-    walkInContext(Arg.getExpr(), MemberAccessContext::Default);
+    walkInMemberAccessContext(Arg.getExpr(), MemberAccessContext::Default);
     return Action::SkipChildren();
   }
 
@@ -2242,7 +2374,8 @@ public:
     if (auto DR = dyn_cast<DeclRefExpr>(E)) {
       diagnoseDeclRefAvailability(DR->getDeclRef(), DR->getSourceRange(),
                                   getEnclosingApplyExpr(), std::nullopt);
-      maybeDiagStorageAccess(DR->getDecl(), DR->getSourceRange(), DC);
+      maybeDiagStorageAccess(DR->getDecl(), getMemberStorageAccessKind(),
+                             DR->getSourceRange(), DC);
     }
     if (auto MR = dyn_cast<MemberRefExpr>(E)) {
       walkMemberRef(MR);
@@ -2261,7 +2394,9 @@ public:
     if (auto S = dyn_cast<SubscriptExpr>(E)) {
       if (S->hasDecl()) {
         diagnoseDeclRefAvailability(S->getDecl(), S->getSourceRange(), S);
-        maybeDiagStorageAccess(S->getDecl().getDecl(), S->getSourceRange(), DC);
+        maybeDiagStorageAccess(S->getDecl().getDecl(),
+                               getMemberStorageAccessKind(),
+                               S->getSourceRange(), DC);
         PreconcurrencyCalleeStack.push_back(
             hasReferenceToPreconcurrencyDecl(S));
       }
@@ -2311,6 +2446,12 @@ public:
     if (auto KP = dyn_cast<KeyPathExpr>(E)) {
       maybeDiagKeyPath(KP);
     }
+    if (auto KPAE = dyn_cast<KeyPathApplicationExpr>(E)) {
+      KPAE->getBase()->walk(*this);
+      walkInKeyPathAccessContext(KPAE->getKeyPath(),
+                                 KeyPathAccessContext::Application);
+      return Action::SkipChildren(E);
+    }
     if (auto A = dyn_cast<AssignExpr>(E)) {
       // Attempting to assign to a @preconcurrency declaration should
       // downgrade Sendable conformance mismatches to warnings.
@@ -2353,6 +2494,12 @@ public:
                                       Where.getDeclContext());
         checkTypeMetadataAvailabilityForConverted(CE->getSubExpr()->getType(),
                                                   loc, Where.getDeclContext());
+        auto *checked = dyn_cast<CheckedCastExpr>(CE);
+        if (!checked || checked->getCastKind() != CheckedCastKind::Coercion) {
+          checkNoncopyableCastingAvailability(
+              CE->getSubExpr()->getType(), CE->getCastType(), loc,
+              Where.getDeclContext());
+        }
       }
 
       diagnoseTypeAvailability(CE->getCastTypeRepr(), CE->getCastType(),
@@ -2389,7 +2536,7 @@ public:
     }
 
     if (auto LE = dyn_cast<LoadExpr>(E)) {
-      walkLoadExpr(LE);
+      walkInMemberAccessContext(LE->getSubExpr(), MemberAccessContext::Load);
       return Action::SkipChildren(E);
     }
 
@@ -2433,11 +2580,6 @@ public:
                               DeclAvailabilityFlags flags = std::nullopt) const;
 
 private:
-  bool diagnoseIncDecRemoval(const ValueDecl *D, SourceRange R) const;
-  bool diagnoseMemoryLayoutMigration(const ValueDecl *D, SourceRange R,
-                                     SemanticAvailableAttr,
-                                     const ApplyExpr *call) const;
-
   /// Walks up from a potential callee to the enclosing ApplyExpr.
   const ApplyExpr *getEnclosingApplyExpr() const {
     ArrayRef<const Expr *> parents = ExprStack;
@@ -2476,19 +2618,14 @@ private:
     // encountered walking (pre-order) is the Dest is the destination of the
     // write. For the moment this is fine -- but future syntax might violate
     // this assumption.
-    walkInContext(Dest, MemberAccessContext::Assignment);
+    walkInMemberAccessContext(Dest, MemberAccessContext::Assignment);
 
     // Check RHS in getter context
     Expr *Source = E->getSrc();
     if (!Source) {
       return;
     }
-    walkInContext(Source, MemberAccessContext::Default);
-  }
-
-  /// Walk a load expression, checking for availability.
-  void walkLoadExpr(LoadExpr *E) {
-    walkInContext(E->getSubExpr(), MemberAccessContext::Load);
+    walkInMemberAccessContext(Source, MemberAccessContext::Default);
   }
 
   /// Walk a member reference expression, checking for availability.
@@ -2504,10 +2641,10 @@ private:
     //           ╰─── MemberAccessContext::Writeback
     //
     MemberAccessContext accessContext =
-        (AccessContext == MemberAccessContext::Assignment)
+        (MemberAccess == MemberAccessContext::Assignment)
             ? MemberAccessContext::Writeback
-            : AccessContext;
-    walkInContext(E->getBase(), accessContext);
+            : MemberAccess;
+    walkInMemberAccessContext(E->getBase(), accessContext);
 
     ConcreteDeclRef DR = E->getMember();
     // Diagnose for the member declaration itself.
@@ -2517,7 +2654,64 @@ private:
 
     // Diagnose for appropriate accessors, given the access context.
     auto *DC = Where.getDeclContext();
-    maybeDiagStorageAccess(DR.getDecl(), E->getSourceRange(), DC);
+    maybeDiagStorageAccess(DR.getDecl(), getMemberStorageAccessKind(),
+                           E->getSourceRange(), DC);
+  }
+
+  StorageAccessKind getStorageAccessKindForKeyPath(KeyPathExpr *KP) const {
+    switch (KeyPathAccess) {
+    case KeyPathAccessContext::None: {
+      // Obj-C key paths are always considered mutable.
+      if (KP->isObjC())
+        return StorageAccessKind::GetSet;
+
+      // Check whether key path type indicates immutability, in which case only
+      // the getter will be used.
+      if (auto keyPathType = KP->getKeyPathType())
+        if (keyPathType->isKnownImmutableKeyPathType())
+          return StorageAccessKind::Get;
+
+      // Check if there's a conversion expression containing this one directly
+      // above it in the stack. If so, and that conversion is to an immutable
+      // key path type, then we should infer that use of the key path only
+      // implies use of the getter.
+      ArrayRef<const Expr *> exprs = ExprStack;
+      // Must be called while visiting the given key path expression.
+      ASSERT(exprs.back() == KP);
+
+      for (auto *expr : llvm::reverse(exprs.drop_back())) {
+        // Only traverse through conversions on the stack.
+        if (!isa<ImplicitConversionExpr>(expr) &&
+            !isa<OpenExistentialExpr>(expr))
+          break;
+
+        if (auto ty = expr->getType()) {
+          if (ty->isKnownImmutableKeyPathType())
+            return StorageAccessKind::Get;
+
+          if (auto *existential = ty->getAs<ExistentialType>()) {
+            if (auto superclass =
+                    existential->getExistentialLayout()
+                      .getExplicitSuperclassOrProtocolSuperclass()) {
+              if (superclass->isKnownImmutableKeyPathType())
+                return StorageAccessKind::Get;
+            }
+          }
+        }
+      }
+
+      // We failed to prove that the key path is only used immutably,
+      // so diagnose both get and set access.
+      return StorageAccessKind::GetSet;
+    }
+
+    case KeyPathAccessContext::Application:
+      // The key path is being applied directly to a base so treat it as if it
+      // were a direct access to the member in the current member access
+      // context.
+      return getMemberStorageAccessKind();
+    }
+    llvm_unreachable("covered switch");
   }
 
   /// Walk a keypath expression, checking all of its components for
@@ -2528,6 +2722,8 @@ private:
     if (KP->isObjC())
       flags = DeclAvailabilityFlag::ForObjCKeyPath;
 
+    auto accessKind = getStorageAccessKindForKeyPath(KP);
+
     for (auto &component : KP->getComponents()) {
       switch (component.getKind()) {
       case KeyPathExpr::Component::Kind::Member:
@@ -2537,7 +2733,7 @@ private:
         auto range = component.getSourceRange();
         if (diagnoseDeclRefAvailability(decl, loc, nullptr, flags))
           break;
-        maybeDiagStorageAccess(decl.getDecl(), range, declContext);
+        maybeDiagStorageAccess(decl.getDecl(), accessKind, range, declContext);
         break;
       }
 
@@ -2562,13 +2758,15 @@ private:
 
   /// Walk an inout expression, checking for availability.
   void walkInOutExpr(InOutExpr *E) {
+    llvm::SaveAndRestore<bool> S(this->InInOutExpr, true);
+
     // Typically an InOutExpr should begin a `Writeback` context. However,
     // inside a LoadExpr this transition is suppressed since the entire
     // expression is being coerced to an r-value.
-    auto accessContext = AccessContext != MemberAccessContext::Load
+    auto accessContext = MemberAccess != MemberAccessContext::Load
                              ? MemberAccessContext::Writeback
-                             : AccessContext;
-    walkInContext(E->getSubExpr(), accessContext);
+                             : MemberAccess;
+    walkInMemberAccessContext(E->getSubExpr(), accessContext);
   }
 
   /// Walk an abstract closure expression, checking for availability
@@ -2585,16 +2783,23 @@ private:
     return;
   }
 
-  /// Walk the given expression in the member access context.
-  void walkInContext(Expr *E, MemberAccessContext AccessContext) {
-    llvm::SaveAndRestore<MemberAccessContext>
-      C(this->AccessContext, AccessContext);
+  /// Walk the given expression in a specific member access context.
+  void walkInMemberAccessContext(Expr *E, MemberAccessContext AccessContext) {
+    llvm::SaveAndRestore<MemberAccessContext> C(this->MemberAccess,
+                                                AccessContext);
+    E->walk(*this);
+  }
+
+  /// Walk the given expression in a specific key path access context.
+  void walkInKeyPathAccessContext(Expr *E, KeyPathAccessContext AccessContext) {
+    llvm::SaveAndRestore<KeyPathAccessContext> C(this->KeyPathAccess,
+                                                 AccessContext);
     E->walk(*this);
   }
 
   /// Emit diagnostics, if necessary, for accesses to storage where
   /// the accessor for the AccessContext is not available.
-  void maybeDiagStorageAccess(const ValueDecl *VD,
+  void maybeDiagStorageAccess(const ValueDecl *VD, StorageAccessKind accessKind,
                               SourceRange ReferenceRange,
                               const DeclContext *ReferenceDC) const {
     if (Context.LangOpts.DisableAvailabilityChecking)
@@ -2608,30 +2813,47 @@ private:
       return;
     }
 
+    // Avoid checking lazy property accessors if they haven't been
+    // synthesized yet, their availability is going to match the
+    // property itself. This is a workaround for lazy type-checking
+    // because synthesis of accessors for such properties requires
+    // a reference to `self` which won't be available because pattern
+    // binding for the variable was skipped.
+    //
+    // TODO: To fix this properly `getParentPatternBinding()`
+    // has to be refactored into a request to help establish association
+    // between a variable declaration and its pattern binding on demand
+    // instead of by using `typeCheckPatternBinding` called from the
+    // declaration checker.
+    if (D->getAttrs().hasAttribute<LazyAttr>()) {
+      auto *DC = D->getDeclContext();
+      if (DC->isTypeContext() && !(D->getAccessor(AccessorKind::Get) &&
+                                   D->getAccessor(AccessorKind::Set)))
+        return;
+    }
+
+    DeclAvailabilityFlags flags;
+    if (InInOutExpr)
+      flags |= DeclAvailabilityFlag::ForInout;
+
     // Check availability of accessor functions.
     // TODO: if we're talking about an inlineable storage declaration,
     // this probably needs to be refined to not assume that the accesses are
     // specifically using the getter/setter.
-    switch (AccessContext) {
-    case MemberAccessContext::Default:
-    case MemberAccessContext::Load:
+    switch (accessKind) {
+    case StorageAccessKind::Get:
       diagAccessorAvailability(D->getOpaqueAccessor(AccessorKind::Get),
-                               ReferenceRange, ReferenceDC, std::nullopt);
+                               ReferenceRange, ReferenceDC, flags);
       break;
-
-    case MemberAccessContext::Assignment:
+    case StorageAccessKind::Set:
       diagAccessorAvailability(D->getOpaqueAccessor(AccessorKind::Set),
-                               ReferenceRange, ReferenceDC, std::nullopt);
+                               ReferenceRange, ReferenceDC, flags);
       break;
-
-    case MemberAccessContext::Writeback:
+    case StorageAccessKind::GetSet:
       diagAccessorAvailability(D->getOpaqueAccessor(AccessorKind::Get),
-                               ReferenceRange, ReferenceDC,
-                               DeclAvailabilityFlag::ForInout);
-
+                               ReferenceRange, ReferenceDC, flags);
       diagAccessorAvailability(D->getOpaqueAccessor(AccessorKind::Set),
-                               ReferenceRange, ReferenceDC,
-                               DeclAvailabilityFlag::ForInout);
+                               ReferenceRange, ReferenceDC, flags);
       break;
     }
   }
@@ -2724,14 +2946,6 @@ bool ExprAvailabilityWalker::diagnoseDeclRefAvailability(
   if (D->getModuleContext()->isBuiltinModule())
     return false;
 
-  if (auto attr = D->getUnavailableAttr()) {
-    if (diagnoseIncDecRemoval(D, R))
-      return true;
-    if (isa_and_nonnull<ApplyExpr>(call) &&
-        diagnoseMemoryLayoutMigration(D, R, *attr, cast<ApplyExpr>(call)))
-      return true;
-  }
-
   if (diagnoseDeclAvailability(
           D, R, call, Where,
           Flags | DeclAvailabilityFlag::DisableUnsafeChecking))
@@ -2792,10 +3006,12 @@ diagnoseDeclAsyncAvailability(const ValueDecl *D, SourceRange R,
                                    attr->getMessage());
     if (D->preconcurrency()) {
       diag.limitBehavior(DiagnosticBehavior::Warning);
-    } else if (shouldWarnUntilFutureVersion()) {
-      diag.warnUntilFutureSwiftVersion();
-    } else {
-      diag.warnUntilSwiftVersion(6);
+    } else if (!ctx.LangOpts.hasFeature(Feature::StrictAccessControl)) {
+      if (shouldWarnUntilFutureVersion()) {
+        diag.warnUntilLanguageMode(LanguageMode::future);
+      } else {
+        diag.warnUntilLanguageMode(LanguageMode::v6);
+      }
     }
 
     if (!attr->getRename().empty()) {
@@ -2816,10 +3032,12 @@ diagnoseDeclAsyncAvailability(const ValueDecl *D, SourceRange R,
     SourceLoc diagLoc = call ? call->getLoc() : R.Start;
     auto diag = ctx.Diags.diagnose(diagLoc, diag::async_unavailable_decl, D,
                                    attr->Message);
-    if (shouldWarnUntilFutureVersion()) {
-      diag.warnUntilFutureSwiftVersion();
-    } else {
-      diag.warnUntilSwiftVersion(6);
+    if (!ctx.LangOpts.hasFeature(Feature::StrictAccessControl)) {
+      if (shouldWarnUntilFutureVersion()) {
+        diag.warnUntilLanguageMode(LanguageMode::future);
+      } else {
+        diag.warnUntilLanguageMode(LanguageMode::v6);
+      }
     }
   }
   D->diagnose(diag::decl_declared_here, D);
@@ -2844,27 +3062,8 @@ bool swift::diagnoseDeclAvailability(const ValueDecl *D, SourceRange R,
       return true;
   }
 
-  // Keep track if this is an accessor.
-  auto accessor = dyn_cast<AccessorDecl>(D);
-
-  if (accessor) {
-    // If the property/subscript is unconditionally unavailable, don't bother
-    // with any of the rest of this.
-    if (accessor->getStorage()->isUnavailable())
-      return false;
-  }
-
   auto *DC = Where.getDeclContext();
   auto &ctx = DC->getASTContext();
-
-  auto constraint =
-      getAvailabilityConstraintsForDecl(D, Where.getAvailability())
-          .getPrimaryConstraint();
-
-  if (constraint) {
-    if (diagnoseExplicitUnavailability(D, R, *constraint, Where, call, Flags))
-      return true;
-  }
 
   if (diagnoseDeclAsyncAvailability(D, R, call, Where))
     return true;
@@ -2872,42 +3071,72 @@ bool swift::diagnoseDeclAvailability(const ValueDecl *D, SourceRange R,
   if (!Flags.contains(DeclAvailabilityFlag::DisableUnsafeChecking))
     diagnoseDeclUnsafe(const_cast<ValueDecl *>(D), R, call, Where);
 
-  // Make sure not to diagnose an accessor's deprecation if we already
-  // complained about the property/subscript.
-  bool isAccessorWithDeprecatedStorage =
-      accessor && getDeprecated(accessor->getStorage());
+  // A reference to a compatibility memberwise initializer should be diagnosed
+  // as if it were deprecated if DeprecateCompatMemberwiseInit is enabled.
+  if (ctx.LangOpts.hasFeature(Feature::DeprecateCompatMemberwiseInit)) {
+    if (auto *init = dyn_cast<ConstructorDecl>(D)) {
+      if (init->isMemberwiseInitializer() == MemberwiseInitKind::Compatibility)
+        TypeChecker::diagnoseCompatMemberwiseInitIfNeeded(init, R.Start);
+    }
+  }
 
-  // Diagnose for deprecation
-  if (!isAccessorWithDeprecatedStorage)
-    diagnoseIfDeprecated(R, Where, D, call);
-
-  if (Flags.contains(DeclAvailabilityFlag::AllowPotentiallyUnavailableProtocol)
-        && isa<ProtocolDecl>(D))
-    return false;
-
-  if (!constraint)
-    return false;
-
-  // Diagnose (and possibly signal) for potential unavailability
-  if (!constraint->isPotentiallyAvailable())
-    return false;
-
-  auto domainAndRange = constraint->getDomainAndRange(ctx);
-  auto domain = domainAndRange.getDomain();
-  auto requiredRange = domainAndRange.getRange();
+  auto accessor = dyn_cast<AccessorDecl>(D);
+  AvailabilityRestrictionFlags restrictionFlags;
+  if (ctx.LangOpts.WarnSoftDeprecated)
+    restrictionFlags |= AvailabilityRestrictionFlag::IncludeSoftDeprecation;
 
   if (Flags.contains(
-          DeclAvailabilityFlag::
-              AllowPotentiallyUnavailableAtOrBelowDeploymentTarget) &&
-      requiresDeploymentTargetOrEarlier(domain, requiredRange, ctx))
+          DeclAvailabilityFlag::AllowPotentiallyUnavailableProtocol) &&
+      isa<ProtocolDecl>(D))
+    restrictionFlags |=
+        AvailabilityRestrictionFlag::AllowUnintroducedInPlatformDomains;
+
+  if (Flags.contains(DeclAvailabilityFlag::
+                         AllowPotentiallyUnavailableAtOrBelowDeploymentTarget))
+    restrictionFlags |=
+        AvailabilityRestrictionFlag::AllowUnintroducedAtOrBelowDeploymentRange;
+
+  auto getAvailabilityRestriction = [&](const Decl *decl) {
+    return Where.getAvailability().restrictionForDecl(decl, restrictionFlags);
+  };
+  auto restriction = getAvailabilityRestriction(D);
+  if (!restriction)
     return false;
 
+  if (restriction->isUnavailable()) {
+    if (accessor) {
+      // Make sure not to diagnose an accessor's deprecation if we already
+      // complained about the property/subscript.
+      if (auto parentRestriction =
+              getAvailabilityRestriction(accessor->getStorage()))
+        if (parentRestriction->isUnavailable())
+          return false;
+    }
+    return diagnoseExplicitUnavailability(D, R, *restriction, Where, call,
+                                          Flags);
+  }
+
+  if (restriction->isDeprecated()) {
+    // Make sure not to diagnose an accessor's deprecation if we already
+    // complained about the property/subscript.
+    if (accessor) {
+      if (auto parentRestriction =
+              getAvailabilityRestriction(accessor->getStorage()))
+        if (parentRestriction->isDeprecated())
+          return false;
+    }
+
+    diagnoseIfDeprecated(R, Where, D, *restriction, call);
+    return false;
+  }
+
+  // Diagnose (and possibly signal) for potential unavailability
   if (accessor) {
     bool forInout = Flags.contains(DeclAvailabilityFlag::ForInout);
-    diagnosePotentialAccessorUnavailability(accessor, R, DC, domain,
-                                            requiredRange, forInout);
+    diagnosePotentialAccessorUnavailability(accessor, R, DC, *restriction,
+                                            forInout);
   } else {
-    if (!diagnosePotentialUnavailability(D, R, DC, domain, requiredRange))
+    if (!diagnosePotentialUnavailability(D, R, DC, *restriction))
       return false;
   }
 
@@ -2915,149 +3144,20 @@ bool swift::diagnoseDeclAvailability(const ValueDecl *D, SourceRange R,
       DeclAvailabilityFlag::ContinueOnPotentialUnavailability);
 }
 
-/// Return true if the specified type looks like an integer of floating point
-/// type.
-static bool isIntegerOrFloatingPointType(Type ty) {
-  return (TypeChecker::conformsToKnownProtocol(
-            ty, KnownProtocolKind::ExpressibleByIntegerLiteral) ||
-          TypeChecker::conformsToKnownProtocol(
-            ty, KnownProtocolKind::ExpressibleByFloatLiteral));
-}
-
-
-/// If this is a call to an unavailable ++ / -- operator, try to diagnose it
-/// with a fixit hint and return true.  If not, or if we fail, return false.
-bool
-ExprAvailabilityWalker::diagnoseIncDecRemoval(const ValueDecl *D, SourceRange R) const {
-  // We can only produce a fixit if we're talking about ++ or --.
-  bool isInc = D->getBaseName() == "++";
-  if (!isInc && D->getBaseName() != "--")
-    return false;
-
-  // We can only handle the simple cases of lvalue++ and ++lvalue.  This is
-  // always modeled as:
-  //   (postfix_unary_expr (declrefexpr ++), (inoutexpr (lvalue)))
-  // if not, bail out.
-  if (ExprStack.size() != 2 ||
-      !isa<DeclRefExpr>(ExprStack[1]) ||
-      !(isa<PostfixUnaryExpr>(ExprStack[0]) ||
-        isa<PrefixUnaryExpr>(ExprStack[0])))
-    return false;
-
-  auto call = cast<ApplyExpr>(ExprStack[0]);
-
-  // If the expression type is integer or floating point, then we can rewrite it
-  // to "lvalue += 1".
-  std::string replacement;
-  if (isIntegerOrFloatingPointType(call->getType()))
-    replacement = isInc ? " += 1" : " -= 1";
-  else {
-    // Otherwise, it must be an index type.  Rewrite to:
-    // "lvalue = lvalue.successor()".
-    auto &SM = Context.SourceMgr;
-    auto CSR = Lexer::getCharSourceRangeFromSourceRange(
-        SM, call->getArgs()->getSourceRange());
-    replacement = " = " + SM.extractText(CSR).str();
-    replacement += isInc ? ".successor()" : ".predecessor()";
-  }
-  
-  if (!replacement.empty()) {
-    // If we emit a deprecation diagnostic, produce a fixit hint as well.
-    auto diag =
-        Context.Diags.diagnose(R.Start, diag::availability_decl_unavailable, D,
-                               true, AvailabilityDomain::forSwiftLanguage(),
-                               "it has been removed in Swift 3");
-    if (isa<PrefixUnaryExpr>(call)) {
-      // Prefix: remove the ++ or --.
-      diag.fixItRemove(call->getFn()->getSourceRange());
-      diag.fixItInsertAfter(call->getArgs()->getEndLoc(), replacement);
-    } else {
-      // Postfix: replace the ++ or --.
-      diag.fixItReplace(call->getFn()->getSourceRange(), replacement);
-    }
-
-    return true;
-  }
-
-
-  return false;
-}
-
-/// If this is a call to an unavailable sizeof family function, diagnose it
-/// with a fixit hint and return true. If not, or if we fail, return false.
-bool
-ExprAvailabilityWalker::diagnoseMemoryLayoutMigration(const ValueDecl *D,
-                                                      SourceRange R,
-                                                      SemanticAvailableAttr Attr,
-                                                      const ApplyExpr *call) const {
-
-  if (!D->getModuleContext()->isStdlibModule())
-    return false;
-
-  StringRef Property;
-  if (D->getBaseName() == "sizeof") {
-    Property = "size";
-  } else if (D->getBaseName() == "alignof") {
-    Property = "alignment";
-  } else if (D->getBaseName() == "strideof") {
-    Property = "stride";
-  }
-
-  if (Property.empty())
-    return false;
-
-  auto *args = call->getArgs();
-  auto *subject = args->getUnlabeledUnaryExpr();
-  if (!subject)
-    return false;
-
-  EncodedDiagnosticMessage EncodedMessage(Attr.getMessage());
-  auto diag = Context.Diags.diagnose(
-      R.Start, diag::availability_decl_unavailable, D, true,
-      AvailabilityDomain::forSwiftLanguage(), EncodedMessage.Message);
-  diag.highlight(R);
-
-  StringRef Prefix = "MemoryLayout<";
-  StringRef Suffix = ">.";
-
-  if (auto DTE = dyn_cast<DynamicTypeExpr>(subject)) {
-    // Replace `sizeof(type(of: x))` with `MemoryLayout<X>.size`, where `X` is
-    // the static type of `x`. The previous spelling misleadingly hinted that
-    // `sizeof(_:)` might return the size of the *dynamic* type of `x`, when
-    // it is not the case.
-    auto valueType = DTE->getBase()->getType()->getRValueType();
-    if (!valueType || valueType->hasError()) {
-      // If we don't have a suitable argument, we can't emit a fixit.
-      return true;
-    }
-    // Note that in rare circumstances we may be destructively replacing the
-    // source text. For example, we'd replace `sizeof(type(of: doSomething()))`
-    // with `MemoryLayout<T>.size`, if T is the return type of `doSomething()`.
-    diag.fixItReplace(call->getSourceRange(),
-                   (Prefix + valueType->getString() + Suffix + Property).str());
-  } else {
-    SourceRange PrefixRange(call->getStartLoc(), args->getLParenLoc());
-    SourceRange SuffixRange(args->getRParenLoc());
-
-    // We must remove `.self`.
-    if (auto *DSE = dyn_cast<DotSelfExpr>(subject))
-      SuffixRange.Start = DSE->getDotLoc();
-
-    diag
-      .fixItReplace(PrefixRange, Prefix)
-      .fixItReplace(SuffixRange, (Suffix + Property).str());
-  }
-
-  return true;
-}
-
 /// Diagnose uses of unavailable declarations.
 void swift::diagnoseExprAvailability(const Expr *E, DeclContext *DC) {
   auto where = ExportContext::forFunctionBody(DC, E->getStartLoc());
-  if (where.isImplicit())
+  // FIXME: We skip availability checking for expressions in synthesized
+  // derivation macros to match the behavior of the old built-in conformance
+  // synthesis, whose implicit members are skipped. This is unsound: it lets a
+  // derived conformance reference a member conformance that is unavailable,
+  // which crashes at runtime under -unavailable-decl-optimization=stub. We
+  // ought to diagnose this (likely staged in as a warning first). See
+  // https://github.com/swiftlang/swift/issues/77589.
+  if (where.isImplicit() || E->isFromSyntheticMacroExpansion(DC))
     return;
   ExprAvailabilityWalker walker(where);
-  const_cast<Expr*>(E)->walk(walker);
+  const_cast<Expr *>(E)->walk(walker);
 }
 
 namespace {
@@ -3097,6 +3197,12 @@ public:
       auto where = ExportContext::forFunctionBody(DC, P->getLoc());
       diagnoseTypeAvailability(IP->getCastTypeRepr(), IP->getCastType(),
                                P->getLoc(), where, std::nullopt);
+      // The subject type is absent when the pattern is malformed, as in
+      // `x is _`, where the placeholder is diagnosed on its own.
+      if (IP->hasType() && IP->getCastKind() != CheckedCastKind::Coercion) {
+        checkNoncopyableCastingAvailability(
+            IP->getType(), IP->getCastType(), P->getLoc(), DC);
+      }
     }
 
     return Action::Continue(P);
@@ -3254,14 +3360,6 @@ public:
       return Action::Continue;
 
     auto subs = ty->getContextSubstitutionMap();
-    (void) diagnoseSubstitutionMapAvailability(Loc, subs, Where);
-    return Action::Continue;
-  }
-
-  Action visitBoundGenericType(BoundGenericType *ty) override {
-    visitTypeDecl(ty->getDecl());
-
-    auto subs = ty->getContextSubstitutionMap();
     (void)diagnoseSubstitutionMapAvailability(
         Loc, subs, Where,
         /*depTy=*/Type(),
@@ -3269,6 +3367,7 @@ public:
         /*warnIfConformanceUnavailablePreSwift6=*/false,
         /*suppressParameterizationCheckForOptional=*/ty->isOptional(),
         /*preconcurrency*/ty->getAnyNominal()->preconcurrency());
+
     return Action::Continue;
   }
 
@@ -3280,12 +3379,20 @@ public:
     return Action::Continue;
   }
 
-  // We diagnose unserializable Clang function types in the
-  // post-visitor so that we diagnose any unexportable component
-  // types first.
   Action walkToTypePost(Type T) override {
-    if (Where.mustOnlyReferenceExportedDecls()) {
-      if (auto fnType = T->getAs<AnyFunctionType>()) {
+    if (auto fnType = T->getAs<AnyFunctionType>()) {
+      // A typed throws clause requires the thrown error type to conform to
+      // 'Error', so that conformance must be available too.
+      if (auto thrownError = fnType->getThrownError()) {
+        auto &ctx = Where.getDeclContext()->getASTContext();
+        (void)diagnoseConformanceAvailability(Loc, thrownError,
+                                              ctx.getErrorDecl(), Where);
+      }
+
+      // We diagnose unserializable Clang function types here in the
+      // post-visitor so that we diagnose any unexportable component
+      // types first.
+      if (Where.mustOnlyReferenceExportedDecls()) {
         if (auto clangType = fnType->getClangTypeInfo().getType()) {
           auto *DC = Where.getDeclContext();
           auto &ctx = DC->getASTContext();
@@ -3293,7 +3400,8 @@ public:
           // Serialization will serialize the sugared type if it can,
           // but we need the canonical type to be serializable or else
           // canonicalization (e.g. in SIL) might break things.
-          if (!loader->isSerializable(clangType, /*check canonical*/ true)) {
+          if (!loader->isSerializable(clangType, /*check canonical*/ true)
+                   .Serializable) {
             ctx.Diags.diagnose(Loc, diag::unexportable_clang_function_type, T);
           }
         }
@@ -3306,15 +3414,16 @@ public:
 
 }
 
-void swift::diagnoseTypeAvailability(const TypeRepr *TR, Type T, SourceLoc loc,
+bool swift::diagnoseTypeAvailability(const TypeRepr *TR, Type T, SourceLoc loc,
                                      const ExportContext &where,
                                      DeclAvailabilityFlags flags) {
   if (diagnoseTypeReprAvailability(TR, where, flags))
-    return;
+    return true;
 
   if (!T)
-    return;
+    return false;
   T.walk(ProblematicTypeFinder(loc, where, flags));
+  return false;
 }
 
 static void diagnoseMissingConformance(
@@ -3331,6 +3440,37 @@ static void diagnoseMissingConformance(
                                                preconcurrency);
 }
 
+static bool diagnoseConformanceAvailabilityRestriction(
+    SourceLoc loc, const RootProtocolConformance *rootConf, ExtensionDecl *ext,
+    const AvailabilityRestriction &restriction, const ExportContext &where,
+    bool warnIfConformanceUnavailablePreSwift6, bool preconcurrency,
+    std::function<void(void)> maybeEmitAssociatedTypeNote) {
+  auto *DC = where.getDeclContext();
+
+  if (restriction.isUnavailable()) {
+    if (diagnoseExplicitUnavailability(loc, restriction, rootConf, ext, where,
+                                       warnIfConformanceUnavailablePreSwift6,
+                                       preconcurrency)) {
+      maybeEmitAssociatedTypeNote();
+      return true;
+    }
+  }
+
+  if (restriction.isDeprecated()) {
+    if (diagnoseIfDeprecated(loc, rootConf, ext, restriction, where))
+      maybeEmitAssociatedTypeNote();
+    return false;
+  }
+
+  // Diagnose (and possibly signal) for potential unavailability
+  if (diagnosePotentialUnavailability(rootConf, ext, loc, DC, restriction)) {
+    maybeEmitAssociatedTypeNote();
+    return true;
+  }
+
+  return false;
+}
+
 bool
 swift::diagnoseConformanceAvailability(SourceLoc loc,
                                        ProtocolConformanceRef conformance,
@@ -3340,6 +3480,8 @@ swift::diagnoseConformanceAvailability(SourceLoc loc,
                                        bool preconcurrency) {
   assert(!where.isImplicit());
 
+  // FIXME: Shares a lot with
+  // AvailabilityContext::enumerateUnsatisfiedRestrictionsForConformance().
   if (conformance.isInvalid() || conformance.isAbstract())
     return false;
 
@@ -3407,36 +3549,17 @@ swift::diagnoseConformanceAvailability(SourceLoc loc,
       return true;
     }
 
-    auto constraint =
-        getAvailabilityConstraintsForDecl(ext, where.getAvailability())
-            .getPrimaryConstraint();
-    if (constraint) {
-      if (diagnoseExplicitUnavailability(loc, *constraint, rootConf, ext, where,
-                                         warnIfConformanceUnavailablePreSwift6,
-                                         preconcurrency)) {
-        maybeEmitAssociatedTypeNote();
-        return true;
-      }
+    AvailabilityRestrictionFlags restrictionFlags;
+    if (ctx.LangOpts.WarnSoftDeprecated)
+      restrictionFlags |= AvailabilityRestrictionFlag::IncludeSoftDeprecation;
 
-      // Diagnose (and possibly signal) for potential unavailability
-      if (constraint->isPotentiallyAvailable()) {
-        auto domainAndRange = constraint->getDomainAndRange(ctx);
-        if (diagnosePotentialUnavailability(rootConf, ext, loc, DC,
-                                            domainAndRange.getDomain(),
-                                            domainAndRange.getRange())) {
-          maybeEmitAssociatedTypeNote();
-          return true;
-        }
-      }
-    }
-
-    // Diagnose for deprecation
-    if (diagnoseIfDeprecated(loc, rootConf, ext, where)) {
-      maybeEmitAssociatedTypeNote();
-
-      // Deprecation is just a warning, so keep going with checking the
-      // substitution map below.
-    }
+    auto restriction =
+        where.getAvailability().restrictionForDecl(ext, restrictionFlags);
+    if (restriction && diagnoseConformanceAvailabilityRestriction(
+                           loc, rootConf, ext, *restriction, where,
+                           warnIfConformanceUnavailablePreSwift6, preconcurrency,
+                           maybeEmitAssociatedTypeNote))
+      return true;
   }
 
   // Now, check associated conformances.
@@ -3448,6 +3571,34 @@ swift::diagnoseConformanceAvailability(SourceLoc loc,
     return true;
 
   return false;
+}
+
+bool swift::diagnoseConformanceAvailability(SourceLoc loc, Type type,
+                                            ProtocolDecl *proto,
+                                            const ExportContext &where) {
+  if (!type || type->hasError() || !proto)
+    return false;
+
+  auto *DC = where.getDeclContext();
+
+  // Resolving the conformance requires a contextual type. Conditional
+  // conformances, in particular, can only be established once the requirements
+  // of the enclosing generic signature are known.
+  if (type->hasTypeParameter()) {
+    // Without a generic environment the conformance is unknowable here. It is
+    // checked at the point where the generic parameters are substituted.
+    auto *env = DC->getGenericEnvironmentOfContext();
+    if (!env)
+      return false;
+
+    type = env->mapTypeIntoEnvironment(type);
+  }
+
+  auto conformance = checkConformance(type, proto, /*allowMissing=*/false);
+  if (conformance.isInvalid())
+    return false;
+
+  return diagnoseConformanceAvailability(loc, conformance, where);
 }
 
 bool diagnoseSubstitutionMapAvailability(
@@ -3492,28 +3643,40 @@ static bool declNeedsExplicitAvailability(const Decl *decl) {
   if (decl->getDeclContext()->isInSwiftinterface())
     return false;
 
-  // Skip non-public decls.
   if (auto valueDecl = dyn_cast<const ValueDecl>(decl)) {
     AccessScope scope =
       valueDecl->getFormalAccessScope(/*useDC*/nullptr,
                                       /*treatUsableFromInlineAsPublic*/true);
+    // Skip non-public decls.
     if (!scope.isPublic())
+      return false;
+
+    // Skip implementations of members of Obj-C decls since their availability
+    // would be declared in a header.
+    if (valueDecl->isObjCMemberImplementation())
       return false;
   }
 
+  // Skip @implementation decls since their availability would be declared in
+  // a header.
+  if (decl->isObjCImplementation())
+    return false;
+
   // Skip functions emitted into clients, SPI or implicit.
-  if (decl->getAttrs().hasAttribute<AlwaysEmitIntoClientAttr>() ||
-      decl->isSPI() ||
-      decl->isImplicit())
+  if (decl->isAlwaysEmittedIntoClient() || decl->isSPI() || decl->isImplicit())
     return false;
 
   // Skip unavailable decls.
   if (decl->isUnavailable())
     return false;
 
-  // Warn on decls without an introduction version.
-  auto safeRangeUnderApprox = AvailabilityInference::availableRange(decl);
-  return safeRangeUnderApprox.isAlwaysAvailable();
+  // Skip @_implementationOnly decls since they are hidden from the module's
+  // interface.
+  if (decl->getAttrs().hasAttribute<ImplementationOnlyAttr>())
+    return false;
+
+  // Warn on decls without a platform introduction version.
+  return !decl->getAvailableAttrForPlatformIntroduction();
 }
 
 void swift::checkExplicitAvailability(Decl *decl) {
@@ -3594,4 +3757,26 @@ void swift::checkExplicitAvailability(Decl *decl) {
       diag.fixItInsert(InsertLoc, AttrText);
     }
   }
+}
+
+std::optional<AvailabilityRestriction>
+swift::getRequirementMatchAvailabilityRestriction(
+    const Decl *requirement, const Decl *candidate,
+    AvailabilityRestrictionFlags flags,
+    std::optional<AvailabilityContext> baseAvailability) {
+  auto &ctx = requirement->getASTContext();
+  auto availability = AvailabilityContext::forDeclSignature(requirement);
+
+  if (auto *parent = candidate->parentDeclForAvailability()) {
+    // The candidate cannot be any more available than the decl it is contained
+    // by so only report availability restrictions that are unmet beyond the
+    // parent's availability.
+    auto parentAvailability = AvailabilityContext::forDeclSignature(parent);
+    availability.constrainWithContext(parentAvailability, ctx);
+  }
+
+  if (baseAvailability)
+    availability.constrainWithContext(*baseAvailability, ctx);
+
+  return availability.unsatisfiedRestrictionForDecl(candidate, flags);
 }

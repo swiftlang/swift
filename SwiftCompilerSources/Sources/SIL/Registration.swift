@@ -13,6 +13,11 @@
 import Basic
 import SILBridging
 
+public func registerSIL() {
+  registerSILClasses()
+  registerUtilities()
+}
+
 private func register<T: AnyObject>(_ cl: T.Type) {
   "\(cl)"._withBridgedStringRef { nameStr in
     let metatype = unsafeBitCast(cl, to: SwiftMetatype.self)
@@ -20,7 +25,7 @@ private func register<T: AnyObject>(_ cl: T.Type) {
   }
 }
 
-public func registerSILClasses() {
+private func registerSILClasses() {
   Function.register()
   register(BasicBlock.self)
   register(GlobalVariable.self)
@@ -38,7 +43,6 @@ public func registerSILClasses() {
   register(StoreUnownedInst.self)
   register(StoreBorrowInst.self)
   register(AssignInst.self)
-  register(AssignByWrapperInst.self)
   register(AssignOrInitInst.self)
   register(CopyAddrInst.self)
   register(ExplicitCopyAddrInst.self)
@@ -52,6 +56,7 @@ public func registerSILClasses() {
   register(HopToExecutorInst.self)
   register(MarkUninitializedInst.self)
   register(FixLifetimeInst.self)
+  register(DiagnoseInst.self)
   register(DebugValueInst.self)
   register(DebugStepInst.self)
   register(SpecifyTestInst.self)
@@ -116,6 +121,7 @@ public func registerSILClasses() {
   register(MoveOnlyWrapperToCopyableBoxInst.self)
   register(CopyableToMoveOnlyWrapperAddrInst.self)
   register(MoveOnlyWrapperToCopyableAddrInst.self)
+  register(UncheckedOwnershipInst.self) 
   register(ObjectInst.self)
   register(VectorInst.self)
   register(VectorBaseAddrInst.self)
@@ -133,11 +139,13 @@ public func registerSILClasses() {
   register(RawPointerToRefInst.self)
   register(AddressToPointerInst.self)
   register(PointerToAddressInst.self)
+  register(ValueToAddressInst.self)
   register(IndexAddrInst.self)
   register(IndexRawPointerInst.self)
   register(TailAddrInst.self)
   register(InitExistentialRefInst.self)
   register(OpenExistentialRefInst.self)
+  register(OpenCOMExistentialInst.self)
   register(InitExistentialValueInst.self)
   register(DeinitExistentialValueInst.self)
   register(OpenExistentialValueInst.self)
@@ -180,6 +188,8 @@ public func registerSILClasses() {
   register(UncheckedEnumDataInst.self)
   register(InitEnumDataAddrInst.self)
   register(UncheckedTakeEnumDataAddrInst.self)
+  register(UncheckedInPlaceEnumDataAddrInst.self)
+  register(UncheckedBorrowEnumDataAddrInst.self)
   register(SelectEnumInst.self)
   register(RefElementAddrInst.self)
   register(RefTailAddrInst.self)
@@ -217,6 +227,7 @@ public func registerSILClasses() {
   register(DropDeinitInst.self)
   register(EndCOWMutationInst.self)
   register(EndCOWMutationAddrInst.self)
+  register(EndFormalScopeInst.self)
   register(ClassifyBridgeObjectInst.self)
   register(PartialApplyInst.self)
   register(ApplyInst.self)
@@ -224,6 +235,7 @@ public func registerSILClasses() {
   register(ClassMethodInst.self)
   register(SuperMethodInst.self)
   register(ObjCMethodInst.self)
+  register(COMMethodInst.self)
   register(ObjCSuperMethodInst.self)
   register(WitnessMethodInst.self)
   register(IsUniqueInst.self)
@@ -243,6 +255,7 @@ public func registerSILClasses() {
 
   register(UnreachableInst.self)
   register(ReturnInst.self)
+  register(ReturnBorrowInst.self)
   register(ThrowInst.self)
   register(ThrowAddrInst.self)
   register(YieldInst.self)
@@ -261,4 +274,17 @@ public func registerSILClasses() {
   register(ThunkInst.self)
   register(MergeIsolationRegionInst.self)
   register(IgnoredUseInst.self)
+  register(ImplicitActorToOpaqueIsolationCastInst.self)
+
+  register(MakeBorrowInst.self)
+  register(DereferenceBorrowInst.self)
+  register(MakeAddrBorrowInst.self)
+  register(DereferenceAddrBorrowInst.self)
+  register(InitBorrowAddrInst.self)
+  register(DereferenceBorrowAddrInst.self)
+}
+
+private func registerUtilities() {
+  registerVerifier()
+  registerPhiUpdater()
 }

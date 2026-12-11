@@ -226,6 +226,10 @@ struct SymbolGraph {
       const Decl *D,
       llvm::function_ref<bool(const Decl *)> IgnoreContext = nullptr) const;
 
+  /// Returns `true` if the declaration is a projection of an imported C array
+  /// that isn't visible in this compilation. Such declarations never print.
+  static bool isHiddenCArrayProjection(const Decl *D);
+
   /// Returns `true` if the declaration has an availability attribute
   /// that marks it as unconditionally unavailable on all platforms (i.e., where
   /// the platform is marked '*').

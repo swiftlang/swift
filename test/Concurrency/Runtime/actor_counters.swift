@@ -1,4 +1,6 @@
 // RUN: %target-run-simple-swift( -Xfrontend -sil-verify-all -target %target-swift-5.1-abi-triple %import-libdispatch -parse-as-library)
+// RUN: %target-run-simple-swift( -Xfrontend -sil-verify-all -target %target-swift-5.1-abi-triple %import-libdispatch -parse-as-library -strict-concurrency=complete -enable-upcoming-feature NonisolatedNonsendingByDefault)
+// REQUIRES: swift_feature_NonisolatedNonsendingByDefault
 
 // REQUIRES: executable_test
 // REQUIRES: concurrency
@@ -8,10 +10,18 @@
 // REQUIRES: concurrency_runtime
 // UNSUPPORTED: back_deployment_runtime
 
+// Embedded's arc4random_buf dependency is unavailable in some Linux environments.
+// RUN: %if embedded_cooperative_executor && !OS_FAMILY=linux %{ %target-run-embedded-cooperative-swift() %}
+// RUN: %if embedded_dispatch_executor && !OS_FAMILY=linux %{ %target-run-embedded-dispatch-swift() %}
+
+import _Concurrency
+
+let printCounters = false
+
 @available(SwiftStdlib 5.1, *)
 actor Counter {
   private var value = 0
-  private let scratchBuffer: UnsafeMutableBufferPointer<Int>
+  nonisolated(unsafe) private let scratchBuffer: UnsafeMutableBufferPointer<Int>
 
   init(maxCount: Int) {
     scratchBuffer = .allocate(capacity: maxCount)
@@ -48,7 +58,9 @@ func worker(identity: Int, counters: [Counter], numIterations: Int) async {
     let counterIndex = Int.random(in: 0 ..< counters.count)
     let counter = counters[counterIndex]
     let nextValue = await counter.next()
-    print("Worker \(identity) calling counter \(counterIndex) produced \(nextValue)")
+    if printCounters {
+      print("Worker \(identity) calling counter \(counterIndex) produced \(nextValue)")
+    }
   }
 }
 
@@ -65,7 +77,11 @@ func runTest(numCounters: Int, numWorkers: Int, numIterations: Int) async {
   for i in 0..<numWorkers {
     workers.append(
       Task.detached(priority: randomPriority) { [counters] in
+#if $Embedded
+        await Task.yield()
+#else
         try! await Task.sleep(nanoseconds: UInt64.random(in: 0..<100) * 1_000_000)
+#endif
         await worker(identity: i, counters: counters, numIterations: numIterations)
       }
     )
@@ -82,11 +98,17 @@ func runTest(numCounters: Int, numWorkers: Int, numIterations: Int) async {
 @available(SwiftStdlib 5.1, *)
 @main struct Main {
   static func main() async {
+#if $Embedded
+    let counters = 10
+    let workers = 100
+    let iterations = 1000
+#else
     // Useful for debugging: specify counter/worker/iteration counts
     let args = CommandLine.arguments
     let counters = args.count >= 2 ? Int(args[1])! : 10
     let workers = args.count >= 3 ? Int(args[2])! : 100
     let iterations = args.count >= 4 ? Int(args[3])! : 1000
+#endif
     print("counters: \(counters), workers: \(workers), iterations: \(iterations)")
     await runTest(numCounters: counters, numWorkers: workers, numIterations: iterations)
   }

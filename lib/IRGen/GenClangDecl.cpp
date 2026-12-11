@@ -13,20 +13,25 @@
 #include "IRGenModule.h"
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ClangModuleLoader.h"
+#include "swift/AST/DiagnosticsIRGen.h"
 #include "swift/AST/Expr.h"
 #include "swift/AST/IRGenOptions.h"
+#include "swift/AST/ImportCache.h"
 #include "swift/AST/Stmt.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/DeclGroup.h"
+#include "clang/AST/DeclTemplate.h"
 #include "clang/AST/Expr.h"
 #include "clang/AST/ExprCXX.h"
+#include "clang/AST/ExternalASTSource.h"
 #include "clang/AST/GlobalDecl.h"
 #include "clang/AST/RecordLayout.h"
 #include "clang/AST/RecursiveASTVisitor.h"
+#include "clang/Basic/Module.h"
 #include "clang/CodeGen/ModuleBuilder.h"
 #include "clang/Sema/Sema.h"
-#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/IR/Module.h"
 
 using namespace swift;
 using namespace irgen;
@@ -70,7 +75,7 @@ public:
           // underlying Clang function that was also synthesized.
           BraceStmt *body = defaultArgGenerator->getTypecheckedBody();
           auto returnStmt =
-              cast<ReturnStmt>(body->getSingleActiveElement().get<Stmt *>());
+              cast<ReturnStmt>(cast<Stmt *>(body->getSingleActiveElement()));
           auto callExpr = cast<CallExpr>(returnStmt->getResult());
           auto calledFuncDecl = cast<FuncDecl>(callExpr->getCalledValue());
           auto calledClangFuncDecl =
@@ -84,6 +89,12 @@ public:
   }
 
   bool VisitCXXConstructorDecl(clang::CXXConstructorDecl *CXXCD) {
+    // Clang only defines a defaulted constructor, such as the copy constructor
+    // of a lambda's closure type, once it is used. Until then there is no body
+    // to walk, and recording it here would keep us from walking it after Clang
+    // defines it. The expression that uses it records it instead.
+    if (CXXCD->isDefaulted() && !CXXCD->hasBody())
+      return true;
     callback(CXXCD);
     for (clang::CXXCtorInitializer *CXXCI : CXXCD->inits()) {
       if (clang::FieldDecl *FD = CXXCI->getMember()) {
@@ -112,6 +123,8 @@ public:
     if (auto cxxRecord = deleteExpr->getDestroyedType()->getAsCXXRecordDecl())
       if (auto dtor = cxxRecord->getDestructor())
         callback(dtor);
+    if (auto operatorDelete = deleteExpr->getOperatorDelete())
+      callback(operatorDelete);
     return true;
   }
 
@@ -164,18 +177,46 @@ public:
 
   // Do not traverse type locs, as they might contain expressions that reference
   // code that should not be instantiated and/or emitted.
-  bool TraverseTypeLoc(clang::TypeLoc TL) { return true; }
+  bool TraverseTypeLoc(clang::TypeLoc TL, bool TraverseQualifier = true) {
+    return true;
+  }
+
+  // IRGen only ever emits concrete declarations, never templates. We must not
+  // descend into a template declaration at all.
+  bool TraverseFunctionTemplateDecl(clang::FunctionTemplateDecl *) {
+    return true;
+  }
+  bool TraverseClassTemplateDecl(clang::ClassTemplateDecl *) { return true; }
+  bool TraverseVarTemplateDecl(clang::VarTemplateDecl *) { return true; }
 
   bool shouldVisitTemplateInstantiations() const { return true; }
   bool shouldVisitImplicitCode() const { return true; }
 };
+
+// Define \p decl if it is an inline C++ constructor that Clang has declared but
+// not defined, such as a defaulted or inheriting constructor, so that its body
+// can be emitted. Diagnoses errors in that definition.
+void defineConstructorIfNeeded(IRGenModule &IGM, const clang::Decl *decl) {
+  auto *ctor = dyn_cast<clang::CXXConstructorDecl>(decl);
+  if (!ctor || ctor->hasBody() || !ctor->isInlined())
+    return;
+
+  auto *loader = IGM.Context.getClangModuleLoader();
+  clang::DiagnosticErrorTrap trap(loader->getClangSema().getDiagnostics());
+  loader->defineConstructorIfNeeded(ctor);
+  if (trap.hasErrorOccurred())
+    IGM.Context.Diags.diagnose(
+        loader->importSourceLocation(ctor->getLocation()),
+        diag::failed_emit_cxx_constructor, ctor->getParent());
+}
 
 // If any (re)declaration of `decl` contains executable code, returns that
 // redeclaration; otherwise, returns nullptr.
 // In the case of a function, executable code is contained in the function
 // definition. In the case of a variable, executable code can be contained in
 // the initializer of the variable.
-clang::Decl *getDeclWithExecutableCode(clang::Decl *decl) {
+clang::Decl *getDeclWithExecutableCode(clang::Sema &clangSema,
+                                       clang::Decl *decl) {
   if (auto fd = dyn_cast<clang::FunctionDecl>(decl)) {
     const clang::FunctionDecl *definition;
     if (fd->hasBody(definition)) {
@@ -185,6 +226,13 @@ clang::Decl *getDeclWithExecutableCode(clang::Decl *decl) {
     // If this is a potentially not-yet-instantiated template, we might
     // still have a body.
     if (fd->getTemplateInstantiationPattern())
+      return fd;
+
+    // If this is a defaulted comparison op, we will have body once we define
+    // it.
+    if (fd->isDefaulted() && !fd->isDeleted() &&
+        fd->getDefaultedComparisonKind() !=
+            clang::DefaultedComparisonKind::None)
       return fd;
   } else if (auto vd = dyn_cast<clang::VarDecl>(decl)) {
     clang::VarDecl *initializingDecl = vd->getInitializingDeclaration();
@@ -206,9 +254,15 @@ void IRGenModule::emitClangDecl(const clang::Decl *decl) {
   if (!GlobalClangDecls.insert(decl->getCanonicalDecl()).second)
     return;
 
+  ClangModuleLoader *clangModuleLoader = Context.getClangModuleLoader();
+  auto &clangSema = clangModuleLoader->getClangSema();
+
+  defineConstructorIfNeeded(*this, decl);
+
   // Fast path for the case where `decl` doesn't contain executable code, so it
   // can't reference any other declarations that we would need to emit.
-  if (getDeclWithExecutableCode(const_cast<clang::Decl *>(decl)) == nullptr) {
+  if (getDeclWithExecutableCode(clangSema, const_cast<clang::Decl *>(decl)) ==
+      nullptr) {
     ClangCodeGen->HandleTopLevelDecl(
                           clang::DeclGroupRef(const_cast<clang::Decl*>(decl)));
     return;
@@ -241,10 +295,7 @@ void IRGenModule::emitClangDecl(const clang::Decl *decl) {
     stack.push_back(D);
   };
 
-  ClangModuleLoader *clangModuleLoader = Context.getClangModuleLoader();
   ClangDeclFinder refFinder(callback, clangModuleLoader);
-
-  auto &clangSema = clangModuleLoader->getClangSema();
 
   while (!stack.empty()) {
     auto *next = const_cast<clang::Decl *>(stack.pop_back_val());
@@ -265,11 +316,23 @@ void IRGenModule::emitClangDecl(const clang::Decl *decl) {
       // Make sure that this method is part of a class template specialization.
       if (fn->getTemplateInstantiationPattern())
         clangSema.InstantiateFunctionDefinition(fn->getLocation(), fn);
+
+      // Defaulted comparison operators (e.g. `operator== ... = default`) don't
+      // have a body until explicitly defined. Define them here.
+      if (fn->isDefaulted() && !fn->isDeleted() &&
+          !fn->doesThisDeclarationHaveABody()) {
+        auto DCK = fn->getDefaultedComparisonKind();
+        if (DCK != clang::DefaultedComparisonKind::None)
+          clangSema.DefineDefaultedComparison(fn->getLocation(), fn, DCK);
+      }
+
+      defineConstructorIfNeeded(*this, fn);
     }
 
-    if (clang::Decl *executableDecl = getDeclWithExecutableCode(next)) {
-        refFinder.TraverseDecl(executableDecl);
-        next = executableDecl;
+    if (clang::Decl *executableDecl =
+            getDeclWithExecutableCode(clangSema, next)) {
+      refFinder.TraverseDecl(executableDecl);
+      next = executableDecl;
     }
 
     // Unfortunately, implicitly defined CXXDestructorDecls don't have a real
@@ -324,6 +387,58 @@ void IRGenModule::emitClangDecl(const clang::Decl *decl) {
   }
 }
 
+void IRGenModule::emitClangModuleInitializers() {
+  if (!Context.LangOpts.EnableCXXInterop)
+    return;
+
+  auto &clangContext = *const_cast<clang::ASTContext *>(ClangASTContext);
+  bool emitStrongExternal =
+      Context.LangOpts.hasFeature(Feature::EmitAllClangModuleInitializers);
+
+  llvm::SmallPtrSet<clang::Module *, 16> visited;
+
+  // Like Clang CodeGen, emit each module's initializers in order and visit an
+  // imported module at its ImportDecl, so initializers run in the order they
+  // would if the headers were included textually.
+  std::function<void(clang::Module *)> visit = [&](auto *mod) {
+    if (!mod || !visited.insert(mod).second)
+      return;
+
+    for (clang::Decl *init : clangContext.getModuleInitializers(mod)) {
+      if (auto *importDecl = dyn_cast<clang::ImportDecl>(init)) {
+        visit(importDecl->getImportedModule());
+        continue;
+      }
+
+      // Clang lists strong external definitions because another TU might
+      // need the symbol, not for their initializers. Emitting them would
+      // duplicate the definition in the library that owns the header.
+      if (auto *var = dyn_cast<clang::VarDecl>(init);
+          var && !emitStrongExternal &&
+          !clang::isDiscardableGVALinkage(
+              clangContext.GetGVALinkageForVariable(var))) {
+        continue;
+      }
+
+      emitClangDecl(init);
+    }
+
+    // Like Clang, skip explicit submodules; they must be imported explicitly.
+    for (clang::Module *submodule : mod->submodules()) {
+      if (!submodule->IsExplicit)
+        visit(submodule);
+    }
+  };
+
+  SmallVector<ImportedModule, 8> imports;
+  getSwiftModule()->getImportedModules(imports,
+                                       ModuleDecl::getImportFilterLocal());
+  for (auto &import : imports) {
+    visit(const_cast<clang::Module *>(
+        import.importedModule->findUnderlyingClangModule()));
+  }
+}
+
 llvm::Constant *
 IRGenModule::getAddrOfClangGlobalDecl(clang::GlobalDecl global,
                                       ForDefinition_t forDefinition) {
@@ -334,10 +449,44 @@ IRGenModule::getAddrOfClangGlobalDecl(clang::GlobalDecl global,
   return ClangCodeGen->GetAddrOfGlobal(global, (bool) forDefinition);
 }
 
+/// Clang declares the symbols referenced by the bodies of inline functions
+/// from headers itself, so IRGen never gets to give them weak linkage. Weakly
+/// link any of those that are declared in a module imported @_weakLinked.
+static void weakLinkClangDeclsFromWeakLinkedModules(IRGenModule &IGM) {
+  // Clang submodules are represented by their top-level module.
+  llvm::SmallPtrSet<const clang::Module *, 4> weakLinkedModules;
+  auto &ctx = IGM.Context;
+  for (auto *module : ctx.getImportCache().getWeakImports(IGM.getSwiftModule()))
+    if (auto *clangModule = module->findUnderlyingClangModule())
+      weakLinkedModules.insert(clangModule);
+
+  if (weakLinkedModules.empty())
+    return;
+
+  for (llvm::GlobalValue &global : IGM.Module.global_values()) {
+    // Only strong references to symbols defined elsewhere can become weak.
+    if (!global.isDeclaration() || !global.hasExternalLinkage())
+      continue;
+
+    // Null for symbols that were not emitted for a Clang declaration.
+    auto *decl = IGM.ClangCodeGen->GetDeclForMangledName(global.getName());
+    if (!decl)
+      continue;
+
+    // Check every redeclaration so that the result doesn't depend on which
+    // one Clang deserialized first.
+    // Weak is safe when also declared by a strong module; it binds if present.
+    if (llvm::any_of(decl->redecls(), [&](const clang::Decl *redecl) {
+          auto *module =
+              ctx.getClangModuleLoader()->getClangOwningModule(redecl);
+          return module &&
+                 weakLinkedModules.contains(module->getTopLevelModule());
+        }))
+      global.setLinkage(llvm::GlobalValue::ExternalWeakLinkage);
+  }
+}
+
 void IRGenModule::finalizeClangCodeGen() {
-  // FIXME: We try to avoid looking for PragmaCommentDecls unless we need to,
-  // since clang::DeclContext::decls_begin() can trigger expensive
-  // de-serialization.
   if (Triple.isWindowsMSVCEnvironment() || Triple.isWindowsItaniumEnvironment() ||
       IRGen.Opts.LLVMLTOKind != IRGenLLVMLTOKind::None) {
     // Ensure that code is emitted for any `PragmaCommentDecl`s. (These are
@@ -345,7 +494,33 @@ void IRGenModule::finalizeClangCodeGen() {
     // In Clang, this happens automatically during the Sema phase, but here we
     // need to take care of it manually because our Clang CodeGenerator is not
     // attached to Clang Sema as an ASTConsumer.
-    for (const auto *D : ClangASTContext->getTranslationUnitDecl()->decls()) {
+    const auto *TU = ClangASTContext->getTranslationUnitDecl();
+
+    // Avoid iterating TU->decls(): it's expensive (it deserializes every
+    // top-level decl of every loaded clang module).  Rely on the fact that
+    // module files record the kind of each top-level decl, instead, and
+    // deserialize only those we are interested in.  Note that the order below
+    // matches the order obtained from TU->decls().
+
+    // First, emit the `PragmaCommentDecl`s from serialized AST files.
+    if (auto *source = ClangASTContext->getExternalSource();
+        source && TU->hasExternalLexicalStorage()) {
+      SmallVector<clang::Decl *, 16> fromModuleFiles;
+      {
+        clang::ExternalASTSource::Deserializing deserializing(source);
+        source->FindExternalLexicalDecls(
+            TU,
+            [](clang::Decl::Kind kind) {
+              return clang::PragmaCommentDecl::classofKind(kind);
+            },
+            fromModuleFiles);
+      }
+      for (const auto *D : fromModuleFiles)
+        emitClangDecl(D);
+    }
+
+    // Then emit the `PragmaCommentDecl`s from parsed files.
+    for (const auto *D : TU->noload_decls()) {
       if (const auto *PCD = dyn_cast<clang::PragmaCommentDecl>(D)) {
         emitClangDecl(PCD);
       }
@@ -354,6 +529,9 @@ void IRGenModule::finalizeClangCodeGen() {
 
   ClangCodeGen->HandleTranslationUnit(
       *const_cast<clang::ASTContext *>(ClangASTContext));
+
+  if (ClangCodeGen->GetModule())
+    weakLinkClangDeclsFromWeakLinkedModules(*this);
 }
 
 void IRGenModule::ensureImplicitCXXDestructorBodyIsDefined(

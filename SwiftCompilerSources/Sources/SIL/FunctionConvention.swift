@@ -36,9 +36,17 @@ public struct FunctionConvention : CustomStringConvertible {
     self.hasLoweredAddresses = hasLoweredAddresses
   }
 
-  /// All results including the error.
-  public var results: Results {
+  /// All results including the error. Most callers want `formalResults`;
+  /// reach for this only when the error result should be processed alongside
+  /// the formal ones.
+  public var resultsWithError: Results {
     Results(bridged: SILFunctionType_getResultsWithError(functionType.bridged),
+      hasLoweredAddresses: hasLoweredAddresses)
+  }
+
+  /// The formal results, excluding the error result.
+  public var formalResults: Results {
+    Results(bridged: SILFunctionType_getResults(functionType.bridged),
       hasLoweredAddresses: hasLoweredAddresses)
   }
 
@@ -46,6 +54,24 @@ public struct FunctionConvention : CustomStringConvertible {
     return ResultInfo(
       bridged: SILFunctionType_getErrorResult(functionType.bridged),
       hasLoweredAddresses: hasLoweredAddresses)
+  }
+
+  /// True if there is an error result which can never hold a value, e.g. `Never`, so that the
+  /// function cannot actually throw.
+  public func hasUninhabitedErrorResult(in function: Function) -> Bool {
+    guard let errorResult else {
+      return false
+    }
+    let errorType = errorResult.getReturnValueType(ofFunctionType: functionType, in: function)
+    guard errorType.isStructurallyUninhabited else {
+      return false
+    }
+    if let enumDecl = errorType.nominal as? EnumDecl {
+      // Being case-less today is not enough: a resilient enum can gain cases in a future version of
+      // its module, and cases which are unavailable during lowering can still exist at runtime.
+      return !enumDecl.hasCasesUnavailableDuringLowering && enumDecl.isEffectivelyExhaustive(in: function)
+    }
+    return true
   }
 
   /// Number of indirect results including the error.
@@ -57,9 +83,17 @@ public struct FunctionConvention : CustomStringConvertible {
     : SILFunctionType_getNumPackResults(functionType.bridged)
   }
 
+  /// Number of results returned directly, excluding the error.
+  /// Matches SILFunctionConventions::getNumDirectSILResults.
+  public var directSILResultCount: Int {
+    return hasLoweredAddresses
+    ? SILFunctionType_getNumDirectFormalResults(functionType.bridged)
+    : formalResults.count - SILFunctionType_getNumPackResults(functionType.bridged)
+  }
+
   /// Returns the indirect result - including the error - at `index`.
   public func indirectSILResult(at index: Int) -> ResultInfo {
-    let indirectResults = results.lazy.filter {
+    let indirectResults = resultsWithError.lazy.filter {
       hasLoweredAddresses ? $0.isSILIndirect : $0.convention == .pack
     }
     // Note that subscripting a LazyFilterCollection (with the base index, e.g. `Int`) does not work
@@ -98,6 +132,36 @@ public struct FunctionConvention : CustomStringConvertible {
     return SILFunctionType_getLifetimeDependencies(functionType.bridged).count() != 0
   }
 
+  public var hasGuaranteedResult: Bool {
+    if resultsWithError.count != 1 {
+      return false
+    }
+    if hasLoweredAddresses {
+      return resultsWithError[0].convention == .guaranteed
+    }
+    return resultsWithError[0].convention == .guaranteed || resultsWithError[0].convention == .guaranteedAddress
+  }
+
+  public var hasGuaranteedAddressResult: Bool {
+    if resultsWithError.count != 1 {
+      return false
+    }
+    if hasLoweredAddresses {
+      return resultsWithError[0].convention == .guaranteedAddress
+    }
+    return false
+  }
+
+  public var hasAddressResult: Bool {
+    if resultsWithError.count != 1 {
+      return false
+    }
+    if hasLoweredAddresses {
+      return resultsWithError[0].convention == .guaranteedAddress || resultsWithError[0].convention == .inout
+    }
+    return resultsWithError[0].convention == .inout
+  }
+
   public var description: String {
     var str = functionType.description
     for paramIdx in 0..<parameters.count {
@@ -106,7 +170,7 @@ public struct FunctionConvention : CustomStringConvertible {
         str += "\n lifetime: \(deps)"
       }
     }
-    results.forEach { str += "\n   result: " + $0.description }
+    resultsWithError.forEach { str += "\n   result: " + $0.description }
     if let deps = resultDependencies {
       str += "\n lifetime: \(deps)"
     }
@@ -120,9 +184,23 @@ public struct ResultInfo : CustomStringConvertible {
   /// calling convention of the parameter.
   ///
   /// TODO: For most purposes, you probably want \c returnValueType.
-  public let type: BridgedASTType
+  public let type: CanonicalType
   public let convention: ResultConvention
+  public let options: UInt8
   public let hasLoweredAddresses: Bool
+
+  // Must be kept consistent with 'SILResultInfo::Flag'
+  public enum Flag : UInt8 {
+    case notDifferentiable = 0x1
+    case isSending = 0x2
+  };
+
+  public init(type: CanonicalType, convention: ResultConvention, options: UInt8, hasLoweredAddresses: Bool) {
+    self.type = type
+    self.convention = convention
+    self.options = options
+    self.hasLoweredAddresses = hasLoweredAddresses
+  }
 
   /// Is this result returned indirectly in SIL? Most formally
   /// indirect results can be returned directly in SIL. This depends
@@ -130,17 +208,31 @@ public struct ResultInfo : CustomStringConvertible {
   public var isSILIndirect: Bool {
     switch convention {
     case .indirect:
-      return hasLoweredAddresses || type.isExistentialArchetypeWithError()
+      return hasLoweredAddresses || type.isExistentialArchetypeWithError
     case .pack:
       return true
-    case .owned, .unowned, .unownedInnerPointer, .autoreleased:
+    case .owned, .unowned, .unownedInnerPointer, .autoreleased, .guaranteed, .guaranteedAddress, .inout:
       return false
     }
   }
 
   public var description: String {
-    convention.description + ": "
-    + String(taking: type.getDebugDescription())
+    convention.description + ": " + type.description
+  }
+
+  /// The type of the value returned for this result. Unlike `type`, which is the unsubstituted
+  /// interface type, this has the pattern substitutions of `functionType` applied. For example, for
+  ///   `@substituted <τ_0_0, τ_0_1> () -> (@out τ_0_0, @error_indirect τ_0_1) for <Int, Never>`
+  /// the error result's `type` is `τ_0_1` whereas its return value type is `Never`.
+  ///
+  /// `functionType` must be the function type this result belongs to.
+  public func getReturnValueType(ofFunctionType functionType: CanonicalType,
+                                 in function: Function) -> CanonicalType {
+    CanonicalType(bridged: self._bridged.getReturnValueType(functionType.bridged, function.bridged))
+  }
+
+  public func getReturnValueType(of function: Function) -> CanonicalType {
+    return getReturnValueType(ofFunctionType: function.convention.functionType, in: function)
   }
 }
 
@@ -213,6 +305,10 @@ public struct ParameterInfo : CustomStringConvertible {
   
   public func hasOption(_ flag: Flag) -> Bool {
     return options & flag.rawValue != 0
+  }
+
+  public func getArgumentType(function: Function) -> CanonicalType {
+    CanonicalType(bridged: self._bridged.getArgumentType(function.bridged))
   }
 }
 
@@ -308,6 +404,7 @@ extension FunctionConvention {
     let bridged: BridgedLifetimeDependenceInfo
     let paramCount: Int
     let hasSelfParam: Bool
+    let hasCaptures: Bool
 
     init(bridged: BridgedLifetimeDependenceInfo, parameterCount: Int,
          hasSelfParameter: Bool) {
@@ -315,6 +412,7 @@ extension FunctionConvention {
       self.bridged = bridged
       self.paramCount = parameterCount
       self.hasSelfParam = hasSelfParameter
+      self.hasCaptures = bridged.hasCaptures
     }
 
     public var startIndex: Int { 0 }
@@ -345,8 +443,10 @@ extension FunctionConvention {
     }
 
     public var description: String {
-      String(taking: bridged.getDebugDescription()) +
-        "\nparamCount: \(paramCount) self: \(hasSelfParam)"
+      String(taking: bridged.getDebugDescription()) + """
+        paramCount: \(paramCount) self: \(hasSelfParam) \
+        hasCaptures: \(hasCaptures)
+        """
     }
   }
 }
@@ -357,6 +457,18 @@ public enum ResultConvention : CustomStringConvertible {
 
   /// The caller is responsible for destroying this return value.  Its type is non-trivial.
   case owned
+
+  /// The caller is responsible for using the returned address within a valid
+  /// scope. This is valid only for borrow accessors.
+  case guaranteedAddress
+
+  /// The caller is responsible for using the returned value within a valid
+  /// scope. This is valid only for borrow accessors.
+  case guaranteed
+
+  /// The caller is responsible for mutating the returned address within a valid
+  /// scope. This is valid only for mutate accessors.
+  case `inout`
 
   /// The caller is not responsible for destroying this return value.  Its type may be trivial, or it may simply be offered unsafely.  It is valid at the instant of the return, but further operations may invalidate it.
   case unowned
@@ -397,6 +509,12 @@ public enum ResultConvention : CustomStringConvertible {
       return "autoreleased"
     case .pack:
       return "pack"
+    case .guaranteed:
+      return "guaranteed"
+    case .guaranteedAddress:
+      return "guaranteedAddress"
+    case .inout:
+      return "inout"      
     }
   }
 }
@@ -405,14 +523,22 @@ public enum ResultConvention : CustomStringConvertible {
 
 extension ResultInfo {
   init(bridged: BridgedResultInfo, hasLoweredAddresses: Bool) {
-    self.type = BridgedASTType(type: bridged.type)
+    self.type = CanonicalType(bridged: bridged.type)
     self.convention = ResultConvention(bridged: bridged.convention)
     self.hasLoweredAddresses = hasLoweredAddresses
+    self.options = bridged.options
   }
-  init(bridged: OptionalBridgedResultInfo, hasLoweredAddresses: Bool) {
-    self.type = BridgedASTType(type: bridged.type!)
+  init?(bridged: OptionalBridgedResultInfo, hasLoweredAddresses: Bool) {
+    if bridged.type.getRawType().type == nil {
+      return nil
+    }
+    self.type = CanonicalType(bridged: bridged.type)
     self.convention = ResultConvention(bridged: bridged.convention)
     self.hasLoweredAddresses = hasLoweredAddresses
+    self.options = bridged.options
+  }
+  public var _bridged: BridgedResultInfo {
+    BridgedResultInfo(type.bridged, convention.bridged, options)
   }
 }
 
@@ -425,8 +551,25 @@ extension ResultConvention {
       case .UnownedInnerPointer: self = .unownedInnerPointer
       case .Autoreleased:        self = .autoreleased
       case .Pack:                self = .pack
+      case .Guaranteed:          self = .guaranteed
+      case .GuaranteedAddress:   self = .guaranteedAddress
+      case .Inout:               self = .inout
       default:
         fatalError("unsupported result convention")
+    }
+  }
+
+  var bridged: BridgedResultConvention {
+    switch self {
+    case .indirect:            return .Indirect
+    case .owned:               return .Owned
+    case .unowned:             return .Unowned
+    case .unownedInnerPointer: return .UnownedInnerPointer
+    case .autoreleased:        return .Autoreleased
+    case .pack:                return .Pack
+    case .guaranteed:          return .Guaranteed
+    case .guaranteedAddress:   return .GuaranteedAddress
+    case .inout:               return .Inout
     }
   }
 }

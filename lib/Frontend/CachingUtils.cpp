@@ -14,14 +14,12 @@
 
 #include "swift/AST/DiagnosticEngine.h"
 #include "swift/AST/DiagnosticsFrontend.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/Defer.h"
 #include "swift/Basic/FileTypes.h"
 #include "swift/Basic/LLVM.h"
+#include "swift/ConstExtract/ConstExtract.h"
 #include "swift/Frontend/CASOutputBackends.h"
 #include "swift/Frontend/CompileJobCacheKey.h"
 #include "swift/Frontend/CompileJobCacheResult.h"
-#include "swift/Frontend/DiagnosticHelper.h"
 #include "swift/Frontend/FrontendOptions.h"
 #include "swift/Frontend/MakeStyleDependencies.h"
 #include "swift/Option/Options.h"
@@ -29,10 +27,13 @@
 #include "clang/CAS/IncludeTree.h"
 #include "clang/Frontend/CompileJobCacheResult.h"
 #include "llvm/CAS/BuiltinUnifiedCASDatabases.h"
+#include "llvm/CAS/CASExportingOutputBackend.h"
 #include "llvm/CAS/CASFileSystem.h"
 #include "llvm/CAS/HierarchicalTreeBuilder.h"
 #include "llvm/CAS/ObjectStore.h"
 #include "llvm/CAS/TreeEntry.h"
+#include "llvm/CASUtil/Utils.h"
+#include "llvm/Config/llvm-config.h"
 #include "llvm/MCCAS/MCCASObjectV1.h"
 #include "llvm/Option/ArgList.h"
 #include "llvm/Option/OptTable.h"
@@ -45,6 +46,7 @@
 #include "llvm/Support/VirtualOutputBackend.h"
 #include "llvm/Support/VirtualOutputBackends.h"
 #include <memory>
+#include <optional>
 
 #define DEBUG_TYPE "cache-util"
 
@@ -60,9 +62,11 @@ llvm::IntrusiveRefCntPtr<SwiftCASOutputBackend> createSwiftCachingOutputBackend(
     llvm::cas::ObjectStore &CAS, llvm::cas::ActionCache &Cache,
     llvm::cas::ObjectRef BaseKey,
     const FrontendInputsAndOutputs &InputsAndOutputs,
-    const FrontendOptions &Opts, FrontendOptions::ActionType Action) {
+    const FrontendOptions &Opts, FrontendOptions::ActionType Action,
+    bool WriteOutputHashXAttr, bool UseCASBackend) {
   return makeIntrusiveRefCnt<SwiftCASOutputBackend>(
-      CAS, Cache, BaseKey, InputsAndOutputs, Opts, Action);
+      CAS, Cache, BaseKey, InputsAndOutputs, Opts, Action, WriteOutputHashXAttr,
+      UseCASBackend);
 }
 
 Error cas::CachedResultLoader::replay(CallbackTy Callback) {
@@ -87,9 +91,12 @@ Error cas::CachedResultLoader::replay(CallbackTy Callback) {
     }
   }
   {
-    clang::cas::CompileJobResultSchema Schema(CAS);
-    if (Schema.isRootNode(*ResultProxy)) {
-      auto Result = Schema.load(OutputRef);
+    auto Schema = clang::cas::CompileJobResultSchema::create(CAS);
+    if (!Schema)
+      return Schema.takeError();
+
+    if (Schema->isRootNode(*ResultProxy)) {
+      auto Result = Schema->load(OutputRef);
       if (!Result)
         return Result.takeError();
       if (auto Err = Result->forEachOutput(
@@ -122,10 +129,11 @@ Error cas::CachedResultLoader::replay(CallbackTy Callback) {
 }
 
 static Expected<std::optional<ObjectRef>>
-lookupCacheKey(ObjectStore &CAS, ActionCache &Cache, ObjectRef CacheKey) {
+lookupCacheKey(ObjectStore &CAS, ActionCache &Cache, ObjectRef CacheKey,
+               bool CanBeDistributed) {
   // Lookup the cache key for the input file.
   auto OutID = CAS.getID(CacheKey);
-  auto Lookup = Cache.get(OutID);
+  auto Lookup = Cache.get(OutID, CanBeDistributed);
   if (!Lookup)
     return Lookup.takeError();
 
@@ -143,11 +151,25 @@ struct CacheInputEntry {
 };
 } // namespace
 
+// Get the output config type from the output file type.
+static llvm::vfs::OutputConfig getOutputConfig(file_types::ID Type) {
+  llvm::vfs::OutputConfig Config;
+  switch(Type) {
+    case file_types::ID::TY_ModuleTrace:
+      // ModuleTrace always appends.
+      return Config.setAtomicWrite().setAppend();
+    default:
+      // By default, only write to the output file when different. This matches
+      // the behavior in `swift::withOutputPath()`.
+      return Config.setAtomicWrite().setOnlyIfDifferent();
+  }
+}
+
 static bool replayCachedCompilerOutputsImpl(
     ArrayRef<CacheInputEntry> Inputs, ObjectStore &CAS, DiagnosticEngine &Diag,
     const FrontendOptions &Opts, CachingDiagnosticsProcessor &CDP,
-    DiagnosticHelper *DiagHelper, OutputBackend &Backend, bool CacheRemarks,
-    bool UseCASBackend) {
+    OutputBackend &Backend, bool CacheRemarks,
+    bool UseCASBackend, bool WriteOutputHashXAttr) {
   bool CanReplayAllOutput = true;
   struct OutputEntry {
     std::string Path;
@@ -263,74 +285,92 @@ static bool replayCachedCompilerOutputsImpl(
   if (!CanReplayAllOutput)
     return false;
 
-  auto failedReplay = [DiagHelper]() {
-    if (DiagHelper)
-      DiagHelper->endMessage(/*retCode=*/1);
-    return false;
-  };
-
   // Replay Diagnostics first so the output failures comes after.
   // Also if the diagnostics replay failed, proceed to re-compile.
   if (DiagnosticsOutput) {
-    // Only starts message if there are diagnostics.
-    if (DiagHelper)
-      DiagHelper->beginMessage();
     if (auto E =
             CDP.replayCachedDiagnostics(DiagnosticsOutput->Proxy.getData())) {
       Diag.diagnose(SourceLoc(), diag::error_replay_cached_diag,
                     toString(std::move(E)));
-      return failedReplay();
+      return false;
     }
-  }
 
-  if (CacheRemarks)
-    Diag.diagnose(SourceLoc(), diag::replay_output, "<cached-diagnostics>",
-                  DiagnosticsOutput->Key.toString());
+    if (CacheRemarks)
+      Diag.diagnose(SourceLoc(), diag::replay_output, "<cached-diagnostics>",
+                    DiagnosticsOutput->Proxy.getID().toString());
+  }
 
   // Replay the result only when everything is resolved.
   for (auto &Output : OutputProxies) {
-    auto File = Backend.createFile(Output.Path);
-    if (!File) {
-      Diag.diagnose(SourceLoc(), diag::error_opening_output, Output.Path,
-                    toString(File.takeError()));
-      continue;
+    // Export the outputs that are replayed as-is from the CAS, which can clone
+    // the files backing them, except for stdout.
+    bool IsReplayedAsIs =
+        !(UseCASBackend && Output.Kind == file_types::ID::TY_Object) &&
+        Output.Kind != file_types::ID::TY_Dependencies &&
+        Output.Kind != file_types::ID::TY_ConstValues;
+    if (IsReplayedAsIs && Output.Path != "-") {
+      if (auto E = CASExportingOutputBackend::writeObject(
+              Output.Path, Output.Proxy, getOutputConfig(Output.Kind))) {
+        Diag.diagnose(SourceLoc(), diag::error_closing_output, Output.Path,
+                      toString(std::move(E)));
+        continue;
+      }
+    } else {
+      auto File = Backend.createFile(Output.Path, getOutputConfig(Output.Kind));
+      if (!File) {
+        Diag.diagnose(SourceLoc(), diag::error_opening_output, Output.Path,
+                      toString(File.takeError()));
+        continue;
+      }
+
+      if (UseCASBackend && Output.Kind == file_types::ID::TY_Object) {
+        auto Schema = std::make_unique<llvm::mccasformats::v1::MCSchema>(CAS);
+        if (auto E = Schema->serializeObjectFile(Output.Proxy, *File)) {
+          Diag.diagnose(SourceLoc(), diag::error_mccas, toString(std::move(E)));
+          return false;
+        }
+      } else if (Output.Kind == file_types::ID::TY_Dependencies) {
+        if (emitMakeDependenciesFromSerializedBuffer(
+                Output.Proxy.getData(), *File, Opts, Output.Input, Diag)) {
+          Diag.diagnose(SourceLoc(), diag::cache_replay_failed,
+                        "failed to emit dependency file");
+          return false;
+        }
+      } else if (Output.Kind == file_types::ID::TY_ConstValues) {
+        if (remapConstValuesJSON(Output.Proxy.getData(), *File,
+                                 Opts.CacheReplayPrefixMap)) {
+          Diag.diagnose(SourceLoc(), diag::cache_replay_failed,
+                        "failed to remap const values file");
+          return false;
+        }
+      } else
+        *File << Output.Proxy.getData();
+
+      if (auto E = File->keep()) {
+        Diag.diagnose(SourceLoc(), diag::error_closing_output, Output.Path,
+                      toString(std::move(E)));
+        continue;
+      }
     }
-
-    if (UseCASBackend && Output.Kind == file_types::ID::TY_Object) {
-      auto Schema = std::make_unique<llvm::mccasformats::v1::MCSchema>(CAS);
-      if (auto E = Schema->serializeObjectFile(Output.Proxy, *File)) {
-        Diag.diagnose(SourceLoc(), diag::error_mccas, toString(std::move(E)));
-        return failedReplay();
-      }
-    } else if (Output.Kind == file_types::ID::TY_Dependencies) {
-      if (emitMakeDependenciesFromSerializedBuffer(
-            Output.Proxy.getData(), *File, Opts, Output.Input, Diag)) {
-        Diag.diagnose(SourceLoc(), diag::cache_replay_failed,
-                      "failed to emit dependency file");
-        return failedReplay();
-      }
-    } else
-      *File << Output.Proxy.getData();
-
-    if (auto E = File->keep()) {
-      Diag.diagnose(SourceLoc(), diag::error_closing_output, Output.Path,
-                    toString(std::move(E)));
-      continue;
+    if (WriteOutputHashXAttr && Output.Kind == file_types::ID::TY_Object) {
+      if (auto E = llvm::cas::writeCASHashXAttr(
+              CAS.getID(Output.Proxy.getRef()), Output.Path))
+        Diag.diagnose(SourceLoc(), diag::error_cas, "writing output hash xattr",
+                      toString(std::move(E)));
     }
     if (CacheRemarks)
       Diag.diagnose(SourceLoc(), diag::replay_output, Output.Path,
-                    Output.Key.toString());
+                    Output.Proxy.getID().toString());
   }
 
-  if (DiagHelper)
-    DiagHelper->endMessage(/*retCode=*/0);
   return true;
 }
 
 bool replayCachedCompilerOutputs(
     ObjectStore &CAS, ActionCache &Cache, ObjectRef BaseKey,
     DiagnosticEngine &Diag, const FrontendOptions &Opts,
-    CachingDiagnosticsProcessor &CDP, bool CacheRemarks, bool UseCASBackend) {
+    CachingDiagnosticsProcessor &CDP, bool CacheRemarks, bool UseCASBackend,
+    bool WriteOutputHashXAttr) {
   // Compute all the inputs need replay.
   llvm::SmallVector<CacheInputEntry> Inputs;
   auto AllInputs = Opts.InputsAndOutputs.getAllInputs();
@@ -346,7 +386,8 @@ bool replayCachedCompilerOutputs(
     }
 
     auto OutID = CAS.getID(*OutputKey);
-    auto OutputRef = lookupCacheKey(CAS, Cache, *OutputKey);
+    auto OutputRef =
+        lookupCacheKey(CAS, Cache, *OutputKey, /*CanBeDistributed=*/true);
     if (!OutputRef) {
       Diag.diagnose(SourceLoc(), diag::error_cas, "cache key lookup",
                     toString(OutputRef.takeError()));
@@ -359,6 +400,10 @@ bool replayCachedCompilerOutputs(
                       OutID.toString());
       return std::nullopt;
     }
+
+    if (CacheRemarks)
+      Diag.diagnose(SourceLoc(), diag::output_cache_hit, InputPath,
+                    OutID.toString());
 
     return *OutputRef;
   };
@@ -383,20 +428,21 @@ bool replayCachedCompilerOutputs(
 
   // Use on disk output backend directly here to write to disk.
   llvm::vfs::OnDiskOutputBackend Backend;
-  return replayCachedCompilerOutputsImpl(Inputs, CAS, Diag, Opts, CDP,
-                                         /*DiagHelper=*/nullptr, Backend,
-                                         CacheRemarks, UseCASBackend);
+  return replayCachedCompilerOutputsImpl(Inputs, CAS, Diag, Opts, CDP, Backend,
+                                         CacheRemarks, UseCASBackend,
+                                         WriteOutputHashXAttr);
 }
 
 bool replayCachedCompilerOutputsForInput(
     ObjectStore &CAS, ObjectRef OutputRef, const InputFile &Input,
-    unsigned InputIndex, DiagnosticEngine &Diag, DiagnosticHelper &DiagHelper,
+    unsigned InputIndex, DiagnosticEngine &Diag,
     OutputBackend &OutBackend, const FrontendOptions &Opts,
-    CachingDiagnosticsProcessor &CDP, bool CacheRemarks, bool UseCASBackend) {
+    CachingDiagnosticsProcessor &CDP, bool CacheRemarks, bool UseCASBackend,
+    bool WriteOutputHashXAttr) {
   llvm::SmallVector<CacheInputEntry> Inputs = {{Input, InputIndex, OutputRef}};
   return replayCachedCompilerOutputsImpl(Inputs, CAS, Diag, Opts, CDP,
-                                         &DiagHelper, OutBackend, CacheRemarks,
-                                         UseCASBackend);
+                                         OutBackend, CacheRemarks,
+                                         UseCASBackend, WriteOutputHashXAttr);
 }
 
 std::unique_ptr<llvm::MemoryBuffer>
@@ -418,7 +464,10 @@ loadCachedCompileResultFromCacheKey(ObjectStore &CAS, ActionCache &Cache,
   if (!Ref)
     return nullptr;
 
-  auto OutputRef = lookupCacheKey(CAS, Cache, *Ref);
+  // This function is used to load compiler inputs like swift module or swift
+  // interface file produced by previous commands. Those should be available
+  // locally.
+  auto OutputRef = lookupCacheKey(CAS, Cache, *Ref, /*CanBeDistributed=*/false);
   if (!OutputRef)
     return failure("lookup cache key", OutputRef.takeError());
 
@@ -444,12 +493,53 @@ loadCachedCompileResultFromCacheKey(ObjectStore &CAS, ActionCache &Cache,
   return Buffer;
 }
 
+llvm::Expected<std::optional<llvm::cas::ObjectProxy>>
+loadCachedCompileResultProxy(llvm::cas::ObjectStore &CAS,
+                             llvm::cas::ActionCache &Cache,
+                             llvm::StringRef CacheKey, file_types::ID Kind) {
+
+  auto ID = CAS.parseID(CacheKey);
+  if (!ID)
+    return ID.takeError();
+
+  auto Ref = CAS.getReference(*ID);
+  if (!Ref)
+    return std::nullopt;
+
+  // This function is used to load compiler inputs like pch files. The result
+  // should be available locally.
+  auto OutputRef = lookupCacheKey(CAS, Cache, *Ref, /*CanBeDistributed=*/false);
+  if (!OutputRef)
+    return OutputRef.takeError();
+
+  if (!*OutputRef)
+    return std::nullopt;
+
+  CachedResultLoader Loader(CAS, **OutputRef);
+  std::optional<llvm::cas::ObjectProxy> Result;
+  if (auto Err =
+          Loader.replay([&](file_types::ID Type, ObjectRef Ref) -> Error {
+            if (Kind != Type)
+              return Error::success();
+
+            auto Proxy = CAS.getProxy(Ref);
+            if (!Proxy)
+              return Proxy.takeError();
+
+            Result = std::move(*Proxy);
+            return Error::success();
+          }))
+    return std::move(Err);
+
+  return Result;
+}
+
 static llvm::Error createCASObjectNotFoundError(const llvm::cas::CASID &ID) {
   return createStringError(llvm::inconvertibleErrorCode(),
                            "CASID missing from Object Store " + ID.toString());
 }
 
-Expected<IntrusiveRefCntPtr<vfs::FileSystem>>
+Expected<IntrusiveRefCntPtr<llvm::vfs::FileSystem>>
 createCASFileSystem(ObjectStore &CAS, const std::string &IncludeTree,
                     const std::string &IncludeTreeFileList) {
   assert(!IncludeTree.empty() ||
@@ -498,6 +588,43 @@ createCASFileSystem(ObjectStore &CAS, const std::string &IncludeTree,
   }
 
   return nullptr;
+}
+
+llvm::Expected<llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem>>
+createCASFileSystemFromCacheKey(ObjectStore &CAS, ObjectRef CacheKey) {
+  auto Key = CAS.getProxy(CacheKey);
+  if (!Key)
+    return Key.takeError();
+  if (Key->getNumReferences() != 1)
+    return createStringError("invalid cache key");
+  auto Base = CAS.getProxy(Key->getReference(0));
+  if (!Base)
+    return Base.takeError();
+  if (Base->getNumReferences() <
+      static_cast<unsigned>(CompileJobBaseKeyRef::NumFixedRefs))
+    return createStringError("invalid base cache key");
+
+  // The include tree that is not used is an empty blob.
+  auto getIncludeTree =
+      [&](CompileJobBaseKeyRef Ref) -> llvm::Expected<std::string> {
+    auto IncludeTree =
+        CAS.getProxy(Base->getReference(static_cast<unsigned>(Ref)));
+    if (!IncludeTree)
+      return IncludeTree.takeError();
+    if (!IncludeTree->getNumReferences() && IncludeTree->getData().empty())
+      return std::string();
+    return IncludeTree->getID().toString();
+  };
+  auto IncludeTreeRoot = getIncludeTree(CompileJobBaseKeyRef::IncludeTreeRoot);
+  if (!IncludeTreeRoot)
+    return IncludeTreeRoot.takeError();
+  auto IncludeTreeFileList =
+      getIncludeTree(CompileJobBaseKeyRef::IncludeTreeFileList);
+  if (!IncludeTreeFileList)
+    return IncludeTreeFileList.takeError();
+  if (IncludeTreeRoot->empty() && IncludeTreeFileList->empty())
+    return createStringError("no clang include tree in cache key");
+  return createCASFileSystem(CAS, *IncludeTreeRoot, *IncludeTreeFileList);
 }
 
 std::vector<std::string> remapPathsFromCommandLine(

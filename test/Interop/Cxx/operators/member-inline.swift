@@ -1,6 +1,5 @@
-// RUN: %target-run-simple-swift(-I %S/Inputs -Xfrontend -cxx-interoperability-mode=swift-5.9)
-// RUN: %target-run-simple-swift(-I %S/Inputs -Xfrontend -cxx-interoperability-mode=swift-6)
-// RUN: %target-run-simple-swift(-I %S/Inputs -Xfrontend -cxx-interoperability-mode=upcoming-swift)
+// RUN: %target-run-simple-swift(-I %S/Inputs -Xfrontend -cxx-interoperability-mode=default)
+// RUN: %target-run-simple-swift(-I %S/Inputs -Xfrontend -cxx-interoperability-mode=default -Xcc -std=c++23 -D CPP23)
 //
 // REQUIRES: executable_test
 
@@ -167,10 +166,12 @@ OperatorsTestSuite.test("DerivedFromAddressOnlyIntWrapper.call (inline, base cla
   let resultNoArgs = wrapper()
   let resultOneArg = wrapper(23)
   let resultTwoArgs = wrapper(3, 5)
+  let resultConstRefArg = wrapper(AddressOnlyIntWrapper(8))
 
   expectEqual(42, resultNoArgs)
   expectEqual(65, resultOneArg)
   expectEqual(57, resultTwoArgs)
+  expectEqual(50, resultConstRefArg)
 }
 
 OperatorsTestSuite.test("ReadWriteIntArray.subscript (inline)") {
@@ -184,6 +185,20 @@ OperatorsTestSuite.test("ReadWriteIntArray.subscript (inline)") {
   let resultAfter = arr[1]
   expectEqual(234, resultAfter)
 }
+
+#if CPP23
+OperatorsTestSuite.test("Subscript operators with parameter number != 1") {
+  var ns = NullarySubscript()
+  expectEqual(42, ns[])
+  ns[] = 5
+  expectEqual(5, ns.field)
+
+  var bs = BinarySubscript()
+  expectEqual(10, bs[3, 7])
+  bs[1, 2] = 6
+  expectEqual(6, bs.field)
+}
+#endif
 
 OperatorsTestSuite.test("DerivedFromReadWriteIntArray.subscript (inline, base class)") {
   var arr = DerivedFromReadWriteIntArray()
@@ -371,6 +386,22 @@ OperatorsTestSuite.test("ConstIteratorByVal.pointee") {
   expectEqual(456, res)
 }
 
+OperatorsTestSuite.test("AllStar.*") {
+  var a = AllStar()
+  var b = a
+  b.pointee = 9
+
+  expectEqual(111, a.pointee)
+  expectEqual(9, b.pointee)
+
+  var c = a * b
+  c.pointee += 1000
+
+  expectEqual(111, a.pointee)
+  expectEqual(9, b.pointee)
+  expectEqual(1999, c.pointee)
+}
+
 OperatorsTestSuite.test("AmbiguousOperatorStar.pointee") {
   let stars = AmbiguousOperatorStar()
   let res = stars.pointee
@@ -454,6 +485,11 @@ OperatorsTestSuite.test("HasStaticOperatorCallDerived.call") {
   let h = HasStaticOperatorCallDerived()
   let res = h(0)
   expectEqual(42, res)
+}
+
+OperatorsTestSuite.test("DerivedFromHasOperatorCallConstRefParam.call") {
+  let d = DerivedFromHasOperatorCallConstRefParam()
+  expectEqual(43, d(AddressOnlyIntWrapper(42)))
 }
 
 OperatorsTestSuite.test("HasStaticOperatorCallWithConstOperator.call") {

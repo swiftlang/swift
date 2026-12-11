@@ -14,12 +14,14 @@
 #define SWIFT_SILGEN_FORMALEVALUATION_H
 
 #include "Cleanup.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/DiverseStack.h"
 #include "swift/SIL/SILValue.h"
 #include <optional>
 
 namespace swift {
+
+class ValueDecl;
+
 namespace Lowering {
 
 class SILGenFunction;
@@ -28,7 +30,7 @@ class FormalEvaluationScope;
 
 class FormalAccess {
 public:
-  enum Kind { Shared, Exclusive, Owned, Unenforced };
+  enum Kind { Shared, Exclusive, Owned, Unenforced, AddressableBuffer };
 
 private:
   unsigned allocatedSize;
@@ -103,6 +105,26 @@ public:
         value(value) {}
 
   SILValue getValue() const { return value; }
+
+private:
+  void finishImpl(SILGenFunction &SGF) override;
+};
+
+/// Ends the addressable buffer of a variable whose own scope ends with a formal
+/// access. See SILGenFunction::enterLocalVariableAddressableBufferScope.
+///
+/// The cleanup handle is the buffer's ordinary cleanup, which covers early
+/// exits. It is deactivated, and popped if it is on top of the stack, before
+/// this access is finished, so finishing must not refer to it.
+class AddressableBufferFormalAccess : public FormalAccess {
+  ValueDecl *decl;
+
+public:
+  AddressableBufferFormalAccess(SILLocation loc, CleanupHandle cleanup,
+                                ValueDecl *decl)
+      : FormalAccess(sizeof(*this), FormalAccess::AddressableBuffer, loc,
+                     cleanup),
+        decl(decl) {}
 
 private:
   void finishImpl(SILGenFunction &SGF) override;
@@ -223,6 +245,14 @@ public:
     popImpl();
     savedDepth.reset();
   }
+
+  /// Defers the emission of clean-ups in this scope until the
+  /// immediate outer evaluation scope is popped.
+  ///
+  /// This is useful for getting-around tightly-nested formal
+  /// access scopes, when a borrow of a value needs to be
+  /// returned and copying the value is not an option.
+  void deferPop() &&;
 
   FormalEvaluationScope(const FormalEvaluationScope &) = delete;
   FormalEvaluationScope &operator=(const FormalEvaluationScope &) = delete;

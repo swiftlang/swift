@@ -18,17 +18,15 @@
 #include "TypeChecker.h"
 #include "TypeCheckAvailability.h"
 #include "TypeCheckType.h"
+#include "swift/AST/Ownership.h"
 #include "swift/Basic/Assertions.h"
-#include "swift/Basic/StringExtras.h"
 #include "swift/AST/ASTWalker.h"
 #include "swift/AST/ASTVisitor.h"
-#include "swift/AST/SourceFile.h"
+#include "swift/AST/LookupKinds.h"
 #include "swift/AST/NameLookup.h"
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/PropertyWrappers.h"
 #include "swift/AST/TypeCheckRequests.h"
-#include "llvm/Support/SaveAndRestore.h"
-#include <utility>
 using namespace swift;
 
 /// If the given VarDecl is a computed property whose getter always returns a
@@ -38,10 +36,10 @@ using namespace swift;
 /// be kept in sync with importEnumCaseAlias in the ClangImporter library.
 static EnumElementDecl *extractEnumElement(DeclContext *DC, SourceLoc UseLoc,
                                            const VarDecl *constant) {
-  if (auto constraint =
-          getUnsatisfiedAvailabilityConstraint(constant, DC, UseLoc)) {
+  if (auto restriction =
+          getUnsatisfiedAvailabilityRestriction(constant, DC, UseLoc)) {
     // Only diagnose explicit unavailability.
-    if (constraint->isUnavailable())
+    if (restriction->isUnavailable())
       diagnoseDeclAvailability(constant, UseLoc, nullptr,
                                ExportContext::forFunctionBody(DC, UseLoc));
   }
@@ -54,7 +52,7 @@ static EnumElementDecl *extractEnumElement(DeclContext *DC, SourceLoc UseLoc,
   if (!body || body->getNumElements() != 1)
     return nullptr;
 
-  auto *retStmtRaw = body->getFirstElement().dyn_cast<Stmt *>();
+  auto *retStmtRaw = dyn_cast<Stmt *>(body->getFirstElement());
   auto *retStmt = dyn_cast_or_null<ReturnStmt>(retStmtRaw);
   if (!retStmt)
     return nullptr;
@@ -157,7 +155,7 @@ static LookupResult lookupMembers(DeclContext *DC, Type ty, DeclNameRef name,
 
   // Look up the case inside the enum.
   // FIXME: We should be able to tell if this is a private lookup.
-  NameLookupOptions lookupOptions = defaultMemberLookupOptions;
+  NLOptions lookupOptions = defaultMemberLookupOptions;
   return TypeChecker::lookupMember(DC, ty, name, UseLoc, lookupOptions);
 }
 
@@ -310,6 +308,8 @@ public:
   ALWAYS_RESOLVED_PATTERN(Bool)
 #undef ALWAYS_RESOLVED_PATTERN
 
+  Pattern *visitOpaquePattern(OpaquePattern *P) { return P; }
+
   Pattern *visitBindingPattern(BindingPattern *P) {
     // Keep track of the fact that we're inside of a var/let pattern.  This
     // affects how unqualified identifiers are processed.
@@ -447,16 +447,14 @@ public:
     }
 
     const auto options = TypeResolutionOptions(std::nullopt) |
-                         TypeResolutionFlags::SilenceErrors;
+                         TypeResolutionFlags::SilenceDiagnostics;
 
     // See if the repr resolves to a type.
     const auto ty = TypeResolution::resolveContextualType(
         repr, DC, options,
-        [](auto unboundTy) {
-          // FIXME: Don't let unbound generic types escape type resolution.
-          // For now, just return the unbound generic type.
-          return unboundTy;
-        },
+        // FIXME: Don't let unbound generic types escape type resolution.
+        // For now, just return the unbound generic type.
+        TypeResolution::defaultUnboundTypeOpener,
         // FIXME: Don't let placeholder types escape type resolution.
         // For now, just return the placeholder type.
         PlaceholderType::get,
@@ -471,9 +469,22 @@ public:
     if (!referencedElement)
       return nullptr;
 
-    auto *base =
-        TypeExpr::createForMemberDecl(repr, ude->getNameLoc(), enumDecl);
-    base->setType(MetatypeType::get(ty));
+    // Re-resolve the base type to produce diagnostics. CSGen and
+    // `coercePatternToType` will handle unbound generics, placeholders are not
+    // currently handled correctly so are rejected for now.
+    // FIXME: Once we properly sink patterns into the constraint system we
+    // should aim to handle the EnumElementPattern resolution there instead of
+    // here.
+    auto baseTy = TypeResolution::resolveContextualType(
+        repr, DC, TypeResolverContext::InExpression,
+        // FIXME: Don't let unbound generic types escape type resolution.
+        // For now, just return the unbound generic type.
+        TypeResolution::defaultUnboundTypeOpener,
+        /*placeholderOpener*/ nullptr,
+        /*packElementOpener*/ nullptr);
+
+    auto *base = new (Context) TypeExpr(repr);
+    base->setType(MetatypeType::get(baseTy));
     return EnumElementPattern::create(base, ude->getDotLoc(), ude->getNameLoc(),
                                       ude->getName(), referencedElement,
                                       /*subPattern*/ nullptr, DC);
@@ -566,16 +577,15 @@ public:
       auto *qualIdentTR = cast<QualifiedIdentTypeRepr>(repr);
 
       const auto options = TypeResolutionOptions(std::nullopt) |
-                           TypeResolutionFlags::SilenceErrors;
+                           TypeResolutionFlags::SilenceDiagnostics;
 
       // See first if the entire repr resolves to a type.
+      auto *baseRepr = qualIdentTR->getBase();
       const Type enumTy = TypeResolution::resolveContextualType(
-          qualIdentTR->getBase(), DC, options,
-          [](auto unboundTy) {
-            // FIXME: Don't let unbound generic types escape type
-            // resolution. For now, just return the unbound generic type.
-            return unboundTy;
-          },
+          baseRepr, DC, options,
+          // FIXME: Don't let unbound generic types escape type resolution.
+          // For now, just return the unbound generic type.
+          TypeResolution::defaultUnboundTypeOpener,
           // FIXME: Don't let placeholder types escape type resolution.
           // For now, just return the placeholder type.
           PlaceholderType::get,
@@ -590,9 +600,22 @@ public:
       if (!referencedElement)
         return nullptr;
 
-      baseTE = TypeExpr::createForMemberDecl(
-          qualIdentTR->getBase(), qualIdentTR->getNameLoc(), enumDecl);
-      baseTE->setType(MetatypeType::get(enumTy));
+      // Re-resolve the base type to produce diagnostics. CSGen and
+      // `coercePatternToType` will handle unbound generics, placeholders are
+      // not currently handled correctly so are rejected for now.
+      // FIXME: Once we properly sink patterns into the constraint system we
+      // should aim to handle the EnumElementPattern resolution there instead of
+      // here.
+      auto baseTy = TypeResolution::resolveContextualType(
+          baseRepr, DC, TypeResolverContext::InExpression,
+          // FIXME: Don't let unbound generic types escape type resolution.
+          // For now, just return the unbound generic type.
+          TypeResolution::defaultUnboundTypeOpener,
+          /*placeholderOpener*/ nullptr,
+          /*packElementOpener*/ nullptr);
+
+      baseTE = new (Context) TypeExpr(baseRepr);
+      baseTE->setType(MetatypeType::get(baseTy));
     }
 
     assert(baseTE && baseTE->getType() && "Didn't initialize base expression?");
@@ -644,7 +667,8 @@ Pattern *ResolvePatternRequest::evaluate(Evaluator &evaluator, Pattern *P,
     // If they wrote a "x?" pattern, they probably meant "if let x".
     // Check for this and recover nicely if they wrote that.
     if (auto *OSP = dyn_cast<OptionalSomePattern>(Body)) {
-      if (!OSP->getSubPattern()->isRefutablePattern()) {
+      if (!OSP->getSubPattern()->isRefutablePattern(
+              /*allowIsPatternCoercion*/ false)) {
         Context.Diags.diagnose(OSP->getStartLoc(),
                                diag::iflet_implicitly_unwraps)
           .highlight(OSP->getSourceRange())
@@ -656,7 +680,7 @@ Pattern *ResolvePatternRequest::evaluate(Evaluator &evaluator, Pattern *P,
     // If the pattern bound is some other refutable pattern, then they
     // probably meant:
     //   if case let <pattern> =
-    if (Body->isRefutablePattern()) {
+    if (Body->isRefutablePattern(/*allowIsPatternCoercion*/ false)) {
       Context.Diags.diagnose(P->getLoc(), diag::iflet_pattern_matching)
         .fixItInsert(P->getLoc(), "case ");
       return P;
@@ -714,7 +738,7 @@ validateTypedPattern(TypedPattern *TP, DeclContext *dc,
       return ErrorType::get(Context);
     }
 
-    return named->getDecl()->getDeclContext()->mapTypeIntoContext(opaqueTy);
+    return named->getDecl()->getDeclContext()->mapTypeIntoEnvironment(opaqueTy);
   }
 
   const auto ty = TypeResolution::resolveContextualType(
@@ -791,7 +815,7 @@ ExprPatternMatchRequest::evaluate(Evaluator &evaluator,
 
   // If there was an "unsafe", put it outside of the match call.
   if (unsafeExpr) {
-    matchCall = UnsafeExpr::createImplicit(ctx, unsafeExpr->getLoc(), matchCall);
+    matchCall = new (ctx) UnsafeExpr(unsafeExpr->getLoc(), matchCall);
   }
 
   return {matchVar, matchCall};
@@ -838,6 +862,10 @@ Type PatternTypeRequest::evaluate(Evaluator &evaluator,
     return subType;
   }
 
+  case PatternKind::Opaque:
+    // Opaque patterns already have an assigned type.
+    return cast<OpaquePattern>(P)->getSubPattern()->getType();
+
   // If we see an explicit type annotation, coerce the sub-pattern to
   // that type.
   case PatternKind::Typed: {
@@ -845,11 +873,7 @@ Type PatternTypeRequest::evaluate(Evaluator &evaluator,
     HandlePlaceholderTypeReprFn placeholderHandler = nullptr;
     OpenPackElementFn packElementOpener = nullptr;
     if (pattern.allowsInference()) {
-      unboundTyOpener = [](auto unboundTy) {
-        // FIXME: Don't let unbound generic types escape type resolution.
-        // For now, just return the unbound generic type.
-        return unboundTy;
-      };
+      unboundTyOpener = TypeResolution::defaultUnboundTypeOpener;
       // FIXME: Don't let placeholder types escape type resolution.
       // For now, just return the placeholder type.
       placeholderHandler = PlaceholderType::get;
@@ -866,7 +890,7 @@ Type PatternTypeRequest::evaluate(Evaluator &evaluator,
     // If we're type checking this pattern in a context that can provide type
     // information, then the lack of type information is not an error.
     if (options & TypeResolutionFlags::AllowUnspecifiedTypes)
-      return Context.TheUnresolvedType;
+      return PlaceholderType::get(Context, /*repr*/ nullptr);
 
     Context.Diags.diagnose(P->getLoc(), diag::cannot_infer_type_for_pattern);
     if (auto named = dyn_cast<NamedPattern>(P)) {
@@ -913,11 +937,7 @@ Type PatternTypeRequest::evaluate(Evaluator &evaluator,
       HandlePlaceholderTypeReprFn placeholderHandler = nullptr;
       OpenPackElementFn packElementOpener = nullptr;
       if (pattern.allowsInference()) {
-        unboundTyOpener = [](auto unboundTy) {
-          // FIXME: Don't let unbound generic types escape type resolution.
-          // For now, just return the unbound generic type.
-          return unboundTy;
-        };
+        unboundTyOpener = TypeResolution::defaultUnboundTypeOpener;
         // FIXME: Don't let placeholder types escape type resolution.
         // For now, just return the placeholder type.
         placeholderHandler = PlaceholderType::get;
@@ -945,8 +965,7 @@ Type PatternTypeRequest::evaluate(Evaluator &evaluator,
                              diag::refutable_pattern_requires_initializer);
       return ErrorType::get(Context);
     }
-
-    return Context.TheUnresolvedType;
+    return PlaceholderType::get(Context, /*repr*/ nullptr);
   }
   llvm_unreachable("bad pattern kind!");
 }
@@ -1010,7 +1029,6 @@ void repairTupleOrAssociatedValuePatternIfApplicable(
         auto trailingParen = SourceRange(enumElementInnerPat->getEndLoc());
         diag.fixItRemove(leadingParen).fixItRemove(trailingParen);
       }
-      diag.flush();
       addDeclNote();
       enumElementInnerPat = semantic;
     } else {
@@ -1087,9 +1105,9 @@ NullablePtr<Pattern> TypeChecker::trySimplifyExprPattern(ExprPattern *EP,
       ctx.Diags
           .diagnose(NLE->getLoc(), diag::value_type_comparison_with_nil_illegal,
                     patternTy)
-          .warnUntilSwiftVersion(6);
+          .warnUntilLanguageMode(LanguageMode::v6);
 
-      if (ctx.isSwiftVersionAtLeast(6))
+      if (ctx.isLanguageModeAtLeast(LanguageMode::v6))
         return nullptr;
     }
   }
@@ -1100,6 +1118,28 @@ NullablePtr<Pattern> TypeChecker::trySimplifyExprPattern(ExprPattern *EP,
     return nullptr;
 
   return simplifyToBoolPattern(ctx, EP, BLE, patternTy);
+}
+
+/// Whether an `is` pattern over \p type, an Optional of a non-`Copyable`
+/// type, should cast the Optional as it stands rather than be consumed to
+/// produce a `.some` pattern.  Keep `.some` when:
+/// - a statically-true cast of the payload binds it (\p subPattern):
+///   matching `.some` and binding the payload needs no cast at all;
+/// - the Optional itself conforms to \p castType: that cast is a coercion,
+///   which would match `nil`.
+static bool isPatternCastsNoncopyableOptional(Type type, Type castType,
+                                              Pattern *subPattern,
+                                              DeclContext *dc) {
+  auto needsCheck = [](CheckedCastKind kind) {
+    return kind == CheckedCastKind::ValueCast ||
+           kind == CheckedCastKind::Unresolved;
+  };
+  auto payloadCastKind =
+      TypeChecker::noncopyableOptionalPayloadCastKind(type, castType, dc);
+  if (!payloadCastKind || (!needsCheck(*payloadCastKind) && subPattern))
+    return false;
+  return needsCheck(TypeChecker::typeCheckCheckedCast(
+      type, castType, CheckedCastContextKind::IsPattern, dc));
 }
 
 /// Perform top-down type coercion on the given pattern.
@@ -1159,6 +1199,14 @@ Pattern *TypeChecker::coercePatternToType(
     PP->setType(sub->getType());
     return P;
   }
+
+  case PatternKind::Opaque: {
+    auto *OP = cast<OpaquePattern>(P);
+    OP->setType(OP->getSubPattern()->getType());
+    ASSERT(OP->getType()->isEqual(type) && "Opaque pattern changed type?");
+    return OP;
+  }
+
   case PatternKind::Binding: {
     auto VP = cast<BindingPattern>(P);
 
@@ -1239,7 +1287,11 @@ Pattern *TypeChecker::coercePatternToType(
       // If the whole pattern is implicit, the user didn't write it.
       // Assume the compiler knows what it's doing.
     } else if (diagTy->isEqual(Context.TheEmptyTupleType)) {
-      shouldRequireType = true;
+      // Async-let bindings are commonly used to run a Void-returning
+      // synchronous function in an async context. As a policy choice, don't
+      // diagnose an inferred Void type (or optional thereof) on such bindings
+      // as potentially unexpected.
+      shouldRequireType = !var->isAsyncLet();
     } else if (auto MTT = diagTy->getAs<AnyMetatypeType>()) {
       if (MTT->getInstanceType()->isAnyObject())
         shouldRequireType = true;
@@ -1254,10 +1306,10 @@ Pattern *TypeChecker::coercePatternToType(
         diag = isOptional ? diag::type_inferred_to_undesirable_type
                           : diag::type_inferred_to_uninhabited_tuple_type;
       } else {
-        assert((diagTy->is<EnumType>() || diagTy->is<BoundGenericEnumType>()) &&
-          "unknown structurally uninhabited type");
+        assert(diagTy->is<EnumType>() &&
+               "unknown structurally uninhabited type");
       }
-    } else if (auto *BST = diagTy->getAs<BoundGenericStructType>()) {
+    } else if (auto *BST = diagTy->getAs<NominalType>()) {
       if (BST->isArray())
         shouldRequireType = BST->getGenericArgs()[0]->isVoid();
     }
@@ -1403,10 +1455,16 @@ Pattern *TypeChecker::coercePatternToType(
     SmallVector<Type, 2> castTypeOptionals;
     castType->lookThroughAllOptionalTypes(castTypeOptionals);
 
+    // An Optional of a non-`Copyable` type may be cast as it stands.
+    bool castsOptionalOfNC =
+        !type->hasError() &&
+        isPatternCastsNoncopyableOptional(type, castType, IP->getSubPattern(),
+                                          dc);
+
     // If we have extra optionals on the input type. Create ".some" patterns
     // wrapping the is pattern to balance out the optionals.
     int numExtraOptionals = inputTypeOptionals.size()-castTypeOptionals.size();
-    if (numExtraOptionals > 0) {
+    if (numExtraOptionals > 0 && !castsOptionalOfNC) {
       Pattern *sub = IP;
       auto extraOpts =
           llvm::drop_end(inputTypeOptionals, castTypeOptionals.size());
@@ -1419,7 +1477,8 @@ Pattern *TypeChecker::coercePatternToType(
 
       P = sub;
       return coercePatternToType(
-          pattern.forSubPattern(P, /*retainTopLevel=*/true), type, options,
+          pattern.forSubPattern(P, /*retainTopLevel=*/true), type,
+          options | TypeResolutionFlags::ImplicitlyUnwrappedIsPattern,
           tryRewritePattern);
     }
 
@@ -1436,8 +1495,10 @@ Pattern *TypeChecker::coercePatternToType(
 
       if (!(options.contains(TypeResolutionFlags::SilenceNeverWarnings) &&
             type->isNever())) {
+        // Name the payload, as for the `.some` pattern this stands for.
         diags
-            .diagnose(IP->getLoc(), diag::downcast_to_unrelated, type,
+            .diagnose(IP->getLoc(), diag::downcast_to_unrelated,
+                      castsOptionalOfNC ? type->getOptionalObjectType() : type,
                       IP->getCastType())
             .highlight(IP->getLoc())
             .highlight(IP->getCastTypeRepr()->getSourceRange());
@@ -1450,8 +1511,10 @@ Pattern *TypeChecker::coercePatternToType(
       // If this is an 'as' pattern coercing between two different types, then
       // it is "useful" because it is providing a different type to the
       // sub-pattern.  If this is an 'is' pattern or an 'as' pattern where the
-      // types are the same, then produce a warning.
-      if (!IP->getSubPattern() || type->isEqual(IP->getCastType())) {
+      // types are the same, then produce a warning, unless optionals were
+      // implicitly unwrapped to get here, in which case the test can fail.
+      if (!options.contains(TypeResolutionFlags::ImplicitlyUnwrappedIsPattern) &&
+          (!IP->getSubPattern() || type->isEqual(IP->getCastType()))) {
         diags.diagnose(IP->getLoc(), diag::isa_is_always_true,
                        IP->getSubPattern() ? "as" : "is");
       }
@@ -1470,6 +1533,7 @@ Pattern *TypeChecker::coercePatternToType(
     
     // Coerce the subpattern to the destination type.
     if (Pattern *sub = IP->getSubPattern()) {
+      subOptions -= TypeResolutionFlags::ImplicitlyUnwrappedIsPattern;
       sub = coercePatternToType(
           pattern.forSubPattern(sub, /*retainTopLevel=*/false),
           IP->getCastType(),
@@ -1578,9 +1642,12 @@ Pattern *TypeChecker::coercePatternToType(
     } else {
       // Check if the explicitly-written enum type matches the type we're
       // coercing to.
-      assert(!EEP->getParentType().isNull()
-             && "enum with resolved element doesn't specify parent type?!");
       auto parentTy = EEP->getParentType();
+      ASSERT(parentTy &&
+             "enum with resolved element doesn't specify parent type?!");
+      if (parentTy->hasError())
+        return nullptr;
+
       // If the type matches exactly, use it.
       if (parentTy->isEqual(type)) {
         enumTy = type;
@@ -1592,8 +1659,9 @@ Pattern *TypeChecker::coercePatternToType(
             parentTy->getAnyNominal() == type->getAnyNominal()) {
           enumTy = type;
         } else {
-          diags.diagnose(EEP->getLoc(), diag::ambiguous_enum_pattern_type,
-                         parentTy, type);
+          if (!type->hasError())
+            diags.diagnose(EEP->getLoc(), diag::ambiguous_enum_pattern_type,
+                           parentTy, type);
           return nullptr;
         }
       }
@@ -1699,15 +1767,17 @@ Pattern *TypeChecker::coercePatternToType(
     Type elementType = type->getOptionalObjectType();
 
     if (elementType.isNull()) {
-      auto diagID = diag::optional_element_pattern_not_valid_type;
-      SourceLoc loc = OP->getQuestionLoc();
-      // Produce tailored diagnostic for if/let and other conditions.
-      if (OP->isImplicit()) {
-        diagID = diag::condition_optional_element_pattern_not_valid_type;
-        loc = OP->getLoc();
-      }
+      if (!type->hasError()) {
+        auto diagID = diag::optional_element_pattern_not_valid_type;
+        SourceLoc loc = OP->getQuestionLoc();
+        // Produce tailored diagnostic for if/let and other conditions.
+        if (OP->isImplicit()) {
+          diagID = diag::condition_binding_non_optional_type;
+          loc = OP->getLoc();
+        }
 
-      diags.diagnose(loc, diagID, type);
+        diags.diagnose(loc, diagID, type);
+      }
       return nullptr;
     }
 
@@ -1737,41 +1807,38 @@ Pattern *TypeChecker::coercePatternToType(
 /// contextual type.
 void TypeChecker::coerceParameterListToType(ParameterList *P,
                                             AnyFunctionType *FN) {
-
-  // Local function to check if the given type is valid e.g. doesn't have
-  // errors, type variables or unresolved types related to it.
-  auto isValidType = [](Type type) -> bool {
-    return !(type->hasError() || type->hasUnresolvedType());
-  };
-
-  // Local function to check whether type of given parameter
-  // should be coerced to a given contextual type or not.
-  auto shouldOverwriteParam = [&](ParamDecl *param) -> bool {
-    return !isValidType(param->getTypeInContext());
-  };
-
-  auto handleParameter = [&](ParamDecl *param, Type ty, bool forceMutable) {
-    if (forceMutable)
-      param->setSpecifier(ParamDecl::Specifier::InOut);
-
-    // If contextual type is invalid and we have a valid argument type
-    // trying to coerce argument to contextual type would mean erasing
-    // valuable diagnostic information.
-    if (isValidType(ty) || shouldOverwriteParam(param)) {
-      param->setInterfaceType(ty->mapTypeOutOfContext());
-    }
-  };
-
   // Coerce each parameter to the respective type.
   ArrayRef<AnyFunctionType::Param> params = FN->getParams();
   for (unsigned i = 0, e = P->size(); i != e; ++i) {
     auto &param = P->get(i);
     assert(param->getArgumentName().empty() &&
            "Closures cannot have API names");
-    
-    handleParameter(param,
-                    params[i].getParameterType(),
-                    params[i].isInOut());
     assert(!param->isDefaultArgument() && "Closures cannot have default args");
+
+    if (params[i].isInOut())
+      param->setSpecifier(ParamDecl::Specifier::InOut);
+    
+    // For noncopyable parameters, the parameter always needs an ownership
+    // specifier.
+    if (!params[i].getParameterType()->isCopyable()) {
+      switch (params[i].getValueOwnership()) {
+      case ValueOwnership::Default:
+        // Not valid for a noncopyable parameter to lack an ownership
+        // specifier, but we have to gracefully handle invalid code.
+        break;
+      case ValueOwnership::InOut:
+        // Handled above.
+        break;
+      case ValueOwnership::Shared:
+        param->setSpecifier(ParamDecl::Specifier::Borrowing);
+        break;
+      case ValueOwnership::Owned:
+        param->setSpecifier(ParamDecl::Specifier::Consuming);
+        break;
+      }
+    }
+
+    param->setInterfaceType(
+        params[i].getParameterType()->mapTypeOutOfEnvironment());
   }
 }

@@ -15,8 +15,11 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "swift/AST/Types.h"
+#include "llvm/ADT/SmallVector.h"
 #define DEBUG_TYPE "libsil"
 #include "swift/AST/ASTContext.h"
+#include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/ForeignAsyncConvention.h"
@@ -26,7 +29,6 @@
 #include "swift/AST/ModuleLoader.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/AST/CanTypeVisitor.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/Defer.h"
 #include "swift/SIL/TypeLowering.h"
 #include "swift/SIL/AbstractionPatternGenerators.h"
@@ -34,7 +36,6 @@
 #include "clang/AST/Attr.h"
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/DeclObjC.h"
-#include "clang/AST/PrettyPrinter.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
 
@@ -95,7 +96,22 @@ TypeConverter::getAbstractionPattern(VarDecl *var, bool isNonObjC) {
 
   if (auto clangDecl = var->getClangDecl()) {
     auto clangType = getClangType(clangDecl);
-    auto contextType = var->getDeclContext()->mapTypeIntoContext(swiftType);
+    auto contextType = var->getDeclContext()->mapTypeIntoEnvironment(swiftType);
+
+    // If this is a Swift closure that is being deconstructed into an instance
+    // of __swift_interop_closure, which stores a pair of two pointers, extract
+    // the Clang type from the C++ functional type. This is used to support
+    // interop between std::function and Swift closures. This kind of assignment
+    // will only exist in compiler-generated code.
+    auto clangImporter = var->getASTContext().getClangModuleLoader();
+    if (clangImporter->isDeconstructedSwiftClosure(clangType)) {
+      auto functionWrapperDecl = cast<clang::CXXRecordDecl>(
+          var->getDeclContext()->getAsDecl()->getClangDecl());
+      auto clangFunctionType =
+          clangImporter->extractCXXFunctionType(functionWrapperDecl);
+      return AbstractionPattern(sig, swiftType, clangFunctionType);
+    }
+
     swiftType =
         getLoweredBridgedType(AbstractionPattern(sig, swiftType, clangType),
                               contextType, getClangDeclBridgeability(clangDecl),
@@ -178,6 +194,25 @@ AbstractionPattern::getCurriedCXXMethod(CanType origType,
   return getCurriedCXXMethod(origType, clangMethod, function->getImportAsMemberStatus());
 }
 
+AbstractionPattern AbstractionPattern::getCXXFunctionalConstructor(
+    CanType origType, const clang::CXXRecordDecl *functionalTypeDecl) {
+  auto &ctx = origType->getASTContext();
+  auto &clangCtx = functionalTypeDecl->getASTContext();
+  auto clangImporter = ctx.getClangModuleLoader();
+  auto clangFunctionType =
+      clangImporter->extractCXXFunctionType(functionalTypeDecl);
+  auto ctorClangType =
+      clangCtx
+          .getFunctionType(clangCtx.getCanonicalTagType(functionalTypeDecl),
+                           {clang::QualType(clangFunctionType, 0)},
+                           clang::FunctionProtoType::ExtProtoInfo())
+          .getTypePtr();
+  AbstractionPattern pattern;
+  pattern.initClangType(SubstitutionMap(), CanGenericSignature(), origType,
+                        ctorClangType, Kind::CXXFunctionalConstructorType);
+  return pattern;
+}
+
 AbstractionPattern
 AbstractionPattern::getOptional(AbstractionPattern object) {
   switch (object.getKind()) {
@@ -193,6 +228,7 @@ AbstractionPattern::getOptional(AbstractionPattern object) {
   case Kind::CXXMethodType:
   case Kind::CurriedCXXMethodType:
   case Kind::PartialCurriedCXXMethodType:
+  case Kind::CXXFunctionalConstructorType:
   case Kind::OpaqueFunction:
   case Kind::OpaqueDerivativeFunction:
   case Kind::ObjCCompletionHandlerArgumentsType:
@@ -227,6 +263,24 @@ bool AbstractionPattern::isConcreteType() const {
           GenericSig->isConcreteType(getType()));
 }
 
+// COM-constrained parameters need their value witnesses even with an AnyObject
+// constraint. A concrete superclass establishes the reference representation;
+// an opened existential already has its interface pointer representation.
+static bool hasOpaqueCOMRepresentation(CanType type,
+                                       CanGenericSignature signature) {
+  if (auto element = dyn_cast<PackElementType>(type))
+    type = element.getPackType();
+  if (auto archetype = dyn_cast<ArchetypeType>(type))
+    return !isa<ExistentialArchetypeType>(archetype) &&
+           !archetype->getSuperclass() &&
+           archetype->hasCOMInterfaceConstraint();
+  return type->isTypeParameter() && signature &&
+         !signature->getSuperclassBound(type) &&
+         llvm::any_of(
+             signature->getRequiredProtocols(type),
+             [](ProtocolDecl *protocol) { return protocol->isCOMInterface(); });
+}
+
 bool AbstractionPattern::requiresClass() const {
   switch (getKind()) {
   case Kind::Opaque:
@@ -235,6 +289,8 @@ bool AbstractionPattern::requiresClass() const {
   case Kind::Discard:
   case Kind::ClangType: {
     auto type = getType();
+    if (hasOpaqueCOMRepresentation(type, getGenericSignatureOrNull()))
+      return false;
     if (auto element = dyn_cast<PackElementType>(type))
       type = element.getPackType();
     if (auto archetype = dyn_cast<ArchetypeType>(type))
@@ -251,7 +307,7 @@ bool AbstractionPattern::requiresClass() const {
     }
     return false;
   }
-    
+
   default:
     return false;
   }
@@ -265,6 +321,8 @@ LayoutConstraint AbstractionPattern::getLayoutConstraint() const {
   case Kind::Discard:
   case Kind::ClangType: {
     auto type = getType();
+    if (hasOpaqueCOMRepresentation(type, getGenericSignatureOrNull()))
+      return LayoutConstraint();
     if (auto archetype = dyn_cast<ArchetypeType>(type)) {
       return archetype->getLayoutConstraint();
     } else if (isa<DependentMemberType>(type) ||
@@ -322,7 +380,7 @@ bool AbstractionPattern::conformsToKnownProtocol(
     // that ensures the type conforms.
     auto type = getType();
     if (hasGenericSignature() && getType()->hasTypeParameter()) {
-      type = GenericEnvironment::mapTypeIntoContext(
+      type = GenericEnvironment::mapTypeIntoEnvironment(
         getGenericSignature().getGenericEnvironment(), getType())
         ->getReducedType(getGenericSignature());
     }
@@ -356,6 +414,7 @@ bool AbstractionPattern::conformsToKnownProtocol(
   case Kind::CXXMethodType:
   case Kind::CurriedCXXMethodType:
   case Kind::PartialCurriedCXXMethodType:
+  case Kind::CXXFunctionalConstructorType:
   case Kind::OpaqueFunction:
   case Kind::OpaqueDerivativeFunction:
     return true;
@@ -363,6 +422,7 @@ bool AbstractionPattern::conformsToKnownProtocol(
   case Kind::Invalid:
     llvm_unreachable("asking invalid abstraction pattern");
   }
+  llvm_unreachable("covered switch");
 }
 
 bool AbstractionPattern::isNoncopyable(CanType substTy) const {
@@ -386,6 +446,7 @@ bool AbstractionPattern::matchesTuple(CanType substType) const {
   case Kind::CXXMethodType:
   case Kind::CurriedCXXMethodType:
   case Kind::PartialCurriedCXXMethodType:
+  case Kind::CXXFunctionalConstructorType:
   case Kind::OpaqueFunction:
   case Kind::OpaqueDerivativeFunction:
     return false;
@@ -463,6 +524,10 @@ const clang::Type *getClangFunctionParameterType(const clang::Type *ty,
 static
 const clang::Type *getClangArrayElementType(const clang::Type *ty,
                                             unsigned index) {
+  // A fixed-size array can be imported as a tuple either directly or through
+  // a C++ reference to it. In the latter case strip the reference.
+  if (ty->isReferenceType())
+    ty = ty->getPointeeType().getTypePtr();
   return ty->castAsArrayTypeUnsafe()->getElementType().getTypePtr();
 }
 
@@ -488,6 +553,7 @@ AbstractionPattern::getTupleElementType(unsigned index) const {
   case Kind::CXXMethodType:
   case Kind::CurriedCXXMethodType:
   case Kind::PartialCurriedCXXMethodType:
+  case Kind::CXXFunctionalConstructorType:
   case Kind::OpaqueFunction:
   case Kind::OpaqueDerivativeFunction:
     llvm_unreachable("function types are not tuples");
@@ -547,6 +613,7 @@ bool AbstractionPattern::doesTupleContainPackExpansionType() const {
   case Kind::CXXMethodType:
   case Kind::CurriedCXXMethodType:
   case Kind::PartialCurriedCXXMethodType:
+  case Kind::CXXFunctionalConstructorType:
   case Kind::OpaqueFunction:
   case Kind::OpaqueDerivativeFunction:
     llvm_unreachable("pattern is not a tuple");
@@ -727,6 +794,7 @@ AbstractionPattern::getPackElementPackType() const {
   case Kind::CXXMethodType:
   case Kind::CurriedCXXMethodType:
   case Kind::PartialCurriedCXXMethodType:
+  case Kind::CXXFunctionalConstructorType:
   case Kind::OpaqueFunction:
   case Kind::OpaqueDerivativeFunction:
   case Kind::ClangType:
@@ -776,6 +844,7 @@ AbstractionPattern::getPackElementType(unsigned index) const {
   case Kind::CXXMethodType:
   case Kind::CurriedCXXMethodType:
   case Kind::PartialCurriedCXXMethodType:
+  case Kind::CXXFunctionalConstructorType:
   case Kind::OpaqueFunction:
   case Kind::OpaqueDerivativeFunction:
   case Kind::ClangType:
@@ -809,6 +878,7 @@ bool AbstractionPattern::matchesPack(CanPackType substType) const {
   case Kind::CXXMethodType:
   case Kind::CurriedCXXMethodType:
   case Kind::PartialCurriedCXXMethodType:
+  case Kind::CXXFunctionalConstructorType:
   case Kind::OpaqueFunction:
   case Kind::OpaqueDerivativeFunction:
   case Kind::Tuple:
@@ -924,6 +994,7 @@ AbstractionPattern AbstractionPattern::getPackExpansionPatternType() const {
   case Kind::CXXMethodType:
   case Kind::CurriedCXXMethodType:
   case Kind::PartialCurriedCXXMethodType:
+  case Kind::CXXFunctionalConstructorType:
   case Kind::Tuple:
   case Kind::OpaqueFunction:
   case Kind::OpaqueDerivativeFunction:
@@ -967,6 +1038,7 @@ AbstractionPattern AbstractionPattern::getPackExpansionCountType() const {
   case Kind::CXXMethodType:
   case Kind::CurriedCXXMethodType:
   case Kind::PartialCurriedCXXMethodType:
+  case Kind::CXXFunctionalConstructorType:
   case Kind::Tuple:
   case Kind::OpaqueFunction:
   case Kind::OpaqueDerivativeFunction:
@@ -1051,6 +1123,7 @@ AbstractionPattern AbstractionPattern::removingMoveOnlyWrapper() const {
   case Kind::CXXMethodType:
   case Kind::CurriedCXXMethodType:
   case Kind::PartialCurriedCXXMethodType:
+  case Kind::CXXFunctionalConstructorType:
   case Kind::OpaqueFunction:
   case Kind::OpaqueDerivativeFunction:
     llvm_unreachable("function types can not be move only");
@@ -1089,6 +1162,7 @@ AbstractionPattern AbstractionPattern::addingMoveOnlyWrapper() const {
   case Kind::CXXMethodType:
   case Kind::CurriedCXXMethodType:
   case Kind::PartialCurriedCXXMethodType:
+  case Kind::CXXFunctionalConstructorType:
   case Kind::OpaqueFunction:
   case Kind::OpaqueDerivativeFunction:
     llvm_unreachable("function types can not be move only");
@@ -1193,39 +1267,32 @@ AbstractionPattern AbstractionPattern::getFunctionResultType() const {
   case Kind::Discard:
     llvm_unreachable("don't need to discard function abstractions yet");
   case Kind::ClangType:
+  case Kind::CXXFunctionalConstructorType:
   case Kind::CFunctionAsMethodType:
   case Kind::PartialCurriedCFunctionAsMethodType: {
     auto clangFunctionType = getClangFunctionType(getClangType());
     return AbstractionPattern(getGenericSubstitutions(),
                               getGenericSignatureForFunctionComponent(),
                               getResultType(getType()),
-                              clangFunctionType->getReturnType().getTypePtr());    
+                              clangFunctionType->getReturnType().getTypePtr());
   }
   case Kind::CXXMethodType:
   case Kind::PartialCurriedCXXMethodType:
-    return AbstractionPattern(getGenericSubstitutions(),
-                              getGenericSignatureForFunctionComponent(),
-                              getResultType(getType()),
-                              getCXXMethod()->getReturnType().getTypePtr());
+    return AbstractionPattern(
+        getGenericSubstitutions(), getGenericSignatureForFunctionComponent(),
+        getResultType(getType()), getCXXMethod()->getReturnType().getTypePtr());
   case Kind::CurriedObjCMethodType:
     return getPartialCurriedObjCMethod(
-                              getGenericSubstitutions(),
-                              getGenericSignatureForFunctionComponent(),
-                              getResultType(getType()),
-                              getObjCMethod(),
-                              getEncodedForeignInfo());
+        getGenericSubstitutions(), getGenericSignatureForFunctionComponent(),
+        getResultType(getType()), getObjCMethod(), getEncodedForeignInfo());
   case Kind::CurriedCFunctionAsMethodType:
     return getPartialCurriedCFunctionAsMethod(
-                                      getGenericSubstitutions(),
-                                      getGenericSignatureForFunctionComponent(),
-                                      getResultType(getType()),
-                                      getClangType(),
-                                      getImportAsMemberStatus());
+        getGenericSubstitutions(), getGenericSignatureForFunctionComponent(),
+        getResultType(getType()), getClangType(), getImportAsMemberStatus());
   case Kind::CurriedCXXMethodType:
-    return getPartialCurriedCXXMethod(getGenericSubstitutions(),
-                                      getGenericSignatureForFunctionComponent(),
-                                      getResultType(getType()), getCXXMethod(),
-                                      getImportAsMemberStatus());
+    return getPartialCurriedCXXMethod(
+        getGenericSubstitutions(), getGenericSignatureForFunctionComponent(),
+        getResultType(getType()), getCXXMethod(), getImportAsMemberStatus());
   case Kind::PartialCurriedObjCMethodType:
   case Kind::ObjCMethodType: {
     // If this is a foreign async function, the result type comes from the
@@ -1278,7 +1345,7 @@ AbstractionPattern AbstractionPattern::getFunctionResultType() const {
         auto clangResultType = callbackParamTy
           ->getParamType(callbackResultIndex)
           .getTypePtr();
-        
+
         return AbstractionPattern(getGenericSubstitutions(),
                                   getGenericSignatureForFunctionComponent(),
                                   getResultType(getType()), clangResultType);
@@ -1289,13 +1356,12 @@ AbstractionPattern AbstractionPattern::getFunctionResultType() const {
         // form to represent the mapping from block parameters to tuple elements
         // in the return type.
         return AbstractionPattern::getObjCCompletionHandlerArgumentsType(
-                      getGenericSubstitutions(),
-                      getGenericSignatureForFunctionComponent(),
-                      getResultType(getType()), callbackParamTy,
-                      getEncodedForeignInfo());
+            getGenericSubstitutions(),
+            getGenericSignatureForFunctionComponent(), getResultType(getType()),
+            callbackParamTy, getEncodedForeignInfo());
       }
     }
-    
+
     return AbstractionPattern(getGenericSubstitutions(),
                               getGenericSignatureForFunctionComponent(),
                               getResultType(getType()),
@@ -1340,6 +1406,7 @@ AbstractionPattern::getFunctionThrownErrorType() const {
   case Kind::PartialCurriedCFunctionAsMethodType:
   case Kind::CXXMethodType:
   case Kind::PartialCurriedCXXMethodType:
+  case Kind::CXXFunctionalConstructorType:
   case Kind::CurriedObjCMethodType:
   case Kind::CurriedCFunctionAsMethodType:
   case Kind::CurriedCXXMethodType:
@@ -1366,11 +1433,23 @@ AbstractionPattern::getFunctionThrownErrorType(
     if (!substErrorType)
       return std::nullopt;
 
-    return std::make_pair(AbstractionPattern(*substErrorType),
+    // FIXME: This is actually unsound. The most opaque form of
+    // `(T) throws(U) -> V` should actually be
+    // `(T) throws(any Error) -> V`.
+    auto pattern = ((*substErrorType)->isErrorExistentialType()
+                    ? AbstractionPattern(*substErrorType)
+                    : AbstractionPattern::getOpaque());
+
+    return std::make_pair(pattern,
                           (*substErrorType)->getCanonicalType());
   }
 
-  if (!substErrorType) {
+  // An existential error pattern erases the substituted error type.
+  if (!optOrigErrorType->isTypeParameterOrOpaqueArchetype() &&
+      !optOrigErrorType->isTuple() &&
+      optOrigErrorType->getType()->isExistentialType()) {
+    substErrorType = optOrigErrorType->getType();
+  } else if (!substErrorType) {
     substErrorType = optOrigErrorType->getEffectiveThrownErrorType();
   }
 
@@ -1423,6 +1502,7 @@ AbstractionPattern::getObjCMethodAsyncCompletionHandlerType(
   case Kind::PartialCurriedCFunctionAsMethodType:
   case Kind::CXXMethodType:
   case Kind::PartialCurriedCXXMethodType:
+  case Kind::CXXFunctionalConstructorType:
   case Kind::CurriedObjCMethodType:
   case Kind::CurriedCFunctionAsMethodType:
   case Kind::CurriedCXXMethodType:
@@ -1487,6 +1567,11 @@ unsigned AbstractionPattern::getLoweredParamIndex(unsigned formalIndex) const {
 }
 
 unsigned AbstractionPattern::getFlattenedValueCount() const {
+  // A C++ reference to an array that is imported as a tuple is passed as a
+  // single indirect value, not exploded into its elements.
+  if (isClangType() && getClangType()->isReferenceType())
+    return 1;
+
   // The count is always 1 unless the original type is a tuple.
   if (!isTuple())
     return 1;
@@ -1504,6 +1589,31 @@ unsigned AbstractionPattern::getFlattenedValueCount() const {
     }
   }
   return count;
+}
+
+AbstractionPattern
+AbstractionPattern::getFunctionYieldType(unsigned index) const {
+  switch (getKind()) {
+  case Kind::Opaque:
+    return *this;
+  case Kind::Type: {
+    if (isTypeParameterOrOpaqueArchetype())
+      return getOpaque();
+
+    auto yieldType =
+        cast<AnyFunctionType>(getType()).getYields()[index].getType();
+    return AbstractionPattern(getGenericSubstitutions(),
+                              getGenericSignatureForFunctionComponent(),
+                              yieldType->getCanonicalType());
+  }
+  case Kind::OpaqueFunction:
+  case Kind::OpaqueDerivativeFunction:
+    return getOpaque();
+  default:
+    llvm_unreachable("does not have function yields");
+  }
+
+  llvm_unreachable("bad kind");
 }
 
 AbstractionPattern
@@ -1627,6 +1737,18 @@ AbstractionPattern::getFunctionParamType(unsigned index) const {
                               paramType,
                       method->parameters()[paramIndex]->getType().getTypePtr());
   }
+  case Kind::CXXFunctionalConstructorType:
+    // If this is the last parameter of the Swift function type, it represents
+    // Self. The Clang type will not have this parameter.
+    if (index == getClangFunctionType(getClangType())
+                     ->castAs<clang::FunctionProtoType>()
+                     ->getNumParams()) {
+      auto params = cast<AnyFunctionType>(getType()).getParams();
+      return AbstractionPattern(getGenericSubstitutions(),
+                                getGenericSignatureForFunctionComponent(),
+                                params[index].getParameterType());
+    }
+    LLVM_FALLTHROUGH;
   case Kind::ClangType: {
     auto params = cast<AnyFunctionType>(getType()).getParams();
     return AbstractionPattern(getGenericSubstitutions(),
@@ -1647,6 +1769,10 @@ ParameterTypeFlags
 AbstractionPattern::getFunctionParamFlags(unsigned index) const {
   return cast<AnyFunctionType>(getType()).getParams()[index]
            .getParameterFlags();
+}
+
+YieldTypeFlags AbstractionPattern::getFunctionYieldFlags(unsigned index) const {
+  return cast<AnyFunctionType>(getType()).getYields()[index].getFlags();
 }
 
 bool
@@ -1673,6 +1799,7 @@ AbstractionPattern::isFunctionParamAddressable(unsigned index) const {
   case Kind::CXXMethodType:
   case Kind::CurriedCXXMethodType:
   case Kind::PartialCurriedCXXMethodType:
+  case Kind::CXXFunctionalConstructorType:
   case Kind::Type:
   case Kind::Discard: {
     auto type = getType();
@@ -1714,6 +1841,7 @@ AbstractionPattern::getLifetimeDependencies() const {
   case Kind::CXXMethodType:
   case Kind::CurriedCXXMethodType:
   case Kind::PartialCurriedCXXMethodType:
+  case Kind::CXXFunctionalConstructorType:
   case Kind::Type:
   case Kind::Discard: {
     auto type = getType();
@@ -1784,6 +1912,7 @@ AbstractionPattern AbstractionPattern::getOptionalObjectType() const {
   case Kind::CXXMethodType:
   case Kind::CurriedCXXMethodType:
   case Kind::PartialCurriedCXXMethodType:
+  case Kind::CXXFunctionalConstructorType:
   case Kind::Tuple:
   case Kind::OpaqueFunction:
   case Kind::OpaqueDerivativeFunction:
@@ -1829,6 +1958,7 @@ AbstractionPattern AbstractionPattern::getReferenceStorageReferentType() const {
   case Kind::CXXMethodType:
   case Kind::CurriedCXXMethodType:
   case Kind::PartialCurriedCXXMethodType:
+  case Kind::CXXFunctionalConstructorType:
   case Kind::Tuple:
   case Kind::OpaqueFunction:
   case Kind::OpaqueDerivativeFunction:
@@ -1873,6 +2003,7 @@ AbstractionPattern AbstractionPattern::getExistentialConstraintType() const {
   case Kind::CXXMethodType:
   case Kind::CurriedCXXMethodType:
   case Kind::PartialCurriedCXXMethodType:
+  case Kind::CXXFunctionalConstructorType:
   case Kind::Tuple:
   case Kind::OpaqueFunction:
   case Kind::OpaqueDerivativeFunction:
@@ -1963,12 +2094,15 @@ void AbstractionPattern::print(raw_ostream &out) const {
     out << ")";
     return;
   case Kind::ClangType:
+  case Kind::CXXFunctionalConstructorType:
   case Kind::CurriedCFunctionAsMethodType:
   case Kind::PartialCurriedCFunctionAsMethodType:
   case Kind::CFunctionAsMethodType:
   case Kind::ObjCCompletionHandlerArgumentsType:
     out << (getKind() == Kind::ClangType
               ? "AP::ClangType(" :
+            getKind() == Kind::CXXFunctionalConstructorType
+              ? "AP::CXXFunctionalConstructorType(" :
             getKind() == Kind::CurriedCFunctionAsMethodType
               ? "AP::CurriedCFunctionAsMethodType(" :
             getKind() == Kind::PartialCurriedCFunctionAsMethodType
@@ -2153,6 +2287,7 @@ const {
   case Kind::CXXMethodType:
   case Kind::CurriedCXXMethodType:
   case Kind::PartialCurriedCXXMethodType:
+  case Kind::CXXFunctionalConstructorType:
   case Kind::ClangType:
   case Kind::Type:
   case Kind::Discard:
@@ -2213,6 +2348,7 @@ AbstractionPattern::getResultConvention(TypeConverter &TC) const {
   case Kind::CXXMethodType:
   case Kind::CurriedCXXMethodType:
   case Kind::PartialCurriedCXXMethodType:
+  case Kind::CXXFunctionalConstructorType:
     // Function types are always passed directly
     return Direct;
       
@@ -2230,6 +2366,7 @@ AbstractionPattern::getResultConvention(TypeConverter &TC) const {
   case Kind::ObjCCompletionHandlerArgumentsType:
     llvm_unreachable("should not get here");
   }
+  llvm_unreachable("covered switch");
 }
 
 AbstractionPattern::CallingConventionKind
@@ -2254,6 +2391,7 @@ AbstractionPattern::getParameterConvention(TypeConverter &TC) const {
   case Kind::CXXMethodType:
   case Kind::CurriedCXXMethodType:
   case Kind::PartialCurriedCXXMethodType:
+  case Kind::CXXFunctionalConstructorType:
     // Function types are always passed directly
     return Direct;
 
@@ -2271,6 +2409,7 @@ AbstractionPattern::getParameterConvention(TypeConverter &TC) const {
   case Kind::ObjCCompletionHandlerArgumentsType:
     llvm_unreachable("should not get here");
   }
+  llvm_unreachable("covered switch");
 }
 
 AbstractionPattern::CallingConventionKind
@@ -2281,6 +2420,7 @@ AbstractionPattern::getErrorConvention(TypeConverter &TC) const {
     return Indirect;
 
   case Kind::ClangType:
+  case Kind::CXXFunctionalConstructorType:
   case Kind::Type:
   case Kind::Discard:
     // Pass according to the formal type.
@@ -2305,6 +2445,7 @@ AbstractionPattern::getErrorConvention(TypeConverter &TC) const {
   case Kind::ObjCCompletionHandlerArgumentsType:
     llvm_unreachable("should not get here");
   }
+  llvm_unreachable("covered switch");
 }
 
 bool AbstractionPattern::arePackElementsPassedIndirectly(TypeConverter &TC) const {
@@ -2353,6 +2494,7 @@ AbstractionPattern::operator==(const AbstractionPattern &other) const {
       && GenericSig == other.GenericSig;
       
   case Kind::ClangType:
+  case Kind::CXXFunctionalConstructorType:
     return OrigType == other.OrigType
       && GenericSig == other.GenericSig
       && ClangType == other.ClangType;
@@ -2382,6 +2524,7 @@ AbstractionPattern::operator==(const AbstractionPattern &other) const {
       && CXXMethod == other.CXXMethod
       && OtherData == other.OtherData;
   }
+  llvm_unreachable("covered switch");
 }
 
 namespace {
@@ -2587,8 +2730,8 @@ public:
       if (auto dynB = origInstance->getAs<DynamicSelfType>()) {
         origInstance = dynB->getSelfType();
       }
-      if (auto aClass = substInstance->getClassOrBoundGenericClass()) {
-        if (auto bClass = origInstance->getClassOrBoundGenericClass()) {
+      if (auto aClass = substInstance->getClassDecl()) {
+        if (auto bClass = origInstance->getClassDecl()) {
           if (aClass != bClass) {
             return bClass;
           }
@@ -2666,35 +2809,36 @@ public:
     // Otherwise, there are no structural type parameters to visit.
     return nom;
   }
-  
-  CanType visitBuiltinFixedArrayType(CanBuiltinFixedArrayType bfa,
-                                     AbstractionPattern pattern) {
-    auto orig = pattern.getAs<BuiltinFixedArrayType>();
+
+  CanType visitBuiltinGenericType(CanBuiltinGenericType bga,
+                                  AbstractionPattern pattern) {
+    auto orig = pattern.getAs<BuiltinGenericType>();
 
     // If there are no loose type parameters in the pattern here, we don't need
     // to do a recursive visit at all.
     if (!orig->hasTypeParameter()
         && !orig->hasArchetype()
         && !orig->hasOpaqueArchetype()) {
-      return bfa;
+      return bga;
     }
-    
-    CanType newSize = visit(bfa->getSize(),
-                         AbstractionPattern(pattern.getGenericSubstitutions(),
-                                            pattern.getGenericSignatureOrNull(),
-                                            orig->getSize()));
-    CanType newElement = visit(bfa->getElementType(),
-                         AbstractionPattern(pattern.getGenericSubstitutions(),
-                                            pattern.getGenericSignatureOrNull(),
-                                            orig->getElementType()));
-                                
-    return BuiltinFixedArrayType::get(newSize, newElement)
-      ->getCanonicalType();
-  }
-  
-  CanType visitBoundGenericType(CanBoundGenericType bgt,
-                                AbstractionPattern pattern) {
-    return handleGenericNominalType(pattern, bgt);
+
+    SmallVector<Type, 2> newReplacements;
+
+    for (unsigned i : indices(bga->getSubstitutions().getReplacementTypes())) {
+      CanType newReplacement
+        = visit(CanType(bga->getSubstitutions().getReplacementTypes()[i]),
+                AbstractionPattern(pattern.getGenericSubstitutions(),
+                 pattern.getGenericSignatureOrNull(),
+                 CanType(orig->getSubstitutions().getReplacementTypes()[i])));
+      newReplacements.push_back(newReplacement);
+    }
+
+    // TODO: handle conformances. no generic builtins currently have protocol
+    // requirements.
+    auto newSubs = SubstitutionMap::get(bga->getGenericSignature(),
+                                        newReplacements,
+                                        ArrayRef<ProtocolConformanceRef>{});
+    return bga->getWithSubstitutions(newSubs);
   }
 
   CanType visitPackType(CanPackType pack, AbstractionPattern pattern) {
@@ -2802,8 +2946,16 @@ public:
   CanType visitExistentialType(CanExistentialType exist,
                                AbstractionPattern pattern) {
     // Avoid walking into the constraint type if we can help it.
+    // This must also take the abstraction pattern into account. If the
+    // pattern contains type parameters, e.g. `any P<A, C>`, we must walk into
+    // the constraint type even if the substituted type is concrete, e.g.
+    // `any P<Int, Int>`. Otherwise lowering the concrete type would produce a
+    // different SIL type than substituting the lowered generic type.
+    CanType origType = pattern.getType();
     if (!exist->hasTypeParameter() && !exist->hasArchetype() &&
-        !exist->hasOpaqueArchetype()) {
+        !exist->hasOpaqueArchetype() &&
+        !origType->hasTypeParameter() && !origType->hasArchetype() &&
+        !origType->hasOpaqueArchetype()) {
       return CanType(exist);
     }
 
@@ -2883,7 +3035,7 @@ public:
                                          AbstractionPattern yieldPattern) {
     SmallVector<FunctionType::Param, 4> newParams;
     auto addParam = [&](ParameterTypeFlags oldFlags, CanType newType) {
-      newParams.push_back(FunctionType::Param(
+      newParams.push_back(FunctionType::Param::bodyAccess(
           newType, /*label*/ Identifier(), oldFlags.withVariadic(false),
           /*internal label*/ Identifier()));
     };
@@ -2907,7 +3059,7 @@ public:
         addParam(param.getOrigFlags(), expansionType);
       }
     });
-    
+
     if (yieldType) {
       substYieldType = visit(yieldType, yieldPattern);
     }
@@ -2933,8 +3085,12 @@ public:
       extInfo = extInfo->withThrows(true, newErrorType);
     }
 
+    // Yields were substituted separately
+    if (extInfo)
+      extInfo = extInfo->withCoroutine(false);
+
     return CanFunctionType::get(FunctionType::CanParamArrayRef(newParams),
-                                newResultTy, extInfo);
+                                /* yields */ {}, newResultTy, extInfo);
   }
   
   CanType visitFunctionType(CanFunctionType func,
@@ -2977,7 +3133,7 @@ const {
   auto substSig = buildGenericSignature(TC.Context, GenericSignature(),
                                         std::move(visitor.substGenericParams),
                                         std::move(visitor.substRequirements),
-                                        /*allowInverses=*/false)
+                                        DefaultRequirementOptions())
     .getCanonicalSignature();
   
   auto subMap = SubstitutionMap::get(substSig,

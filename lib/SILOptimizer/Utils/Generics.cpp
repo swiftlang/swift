@@ -20,8 +20,6 @@
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/SemanticAttrs.h"
 #include "swift/AST/TypeCheckRequests.h"
-#include "swift/AST/TypeMatcher.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/Defer.h"
 #include "swift/Basic/Statistic.h"
 #include "swift/Demangling/ManglingMacros.h"
@@ -30,10 +28,10 @@
 #include "swift/SIL/OptimizationRemark.h"
 #include "swift/SIL/PrettyStackTrace.h"
 #include "swift/SILOptimizer/Utils/GenericCloner.h"
+#include "swift/SILOptimizer/Utils/OwnershipOptUtils.h"
 #include "swift/SILOptimizer/Utils/SILOptFunctionBuilder.h"
 #include "swift/SILOptimizer/Utils/SpecializationMangler.h"
 #include "swift/Serialization/SerializedSILLoader.h"
-#include "swift/Strings.h"
 
 using namespace swift;
 
@@ -139,50 +137,6 @@ static bool isTypeTooComplex(Type t) {
 }
 
 namespace {
-
-/// A helper class used to check whether one type is structurally contained
-/// the other type either completely or partially.
-class TypeComparator : public TypeMatcher<TypeComparator> {
-  bool IsContained = false;
-
-public:
-  bool isEqual(CanType T1, CanType T2) { return T1 == T2; }
-  /// Check whether the type T1 is different from T2 and contained in the type
-  /// T2.
-  bool isStrictlyContainedIn(CanType T1, CanType T2) {
-    if (isEqual(T1, T2))
-      return false;
-    return T2.findIf([&T1, this](Type T) -> bool {
-      return isEqual(T->getCanonicalType(), T1);
-    });
-  }
-
-  /// Check whether the type T1 is strictly or partially contained in the type
-  /// T2.
-  /// Partially contained means that if you drop the common structural "prefix"
-  /// of T1 and T2 and get T1' and T2' then T1' is strictly contained in T2'.
-  bool isPartiallyContainedIn(CanType T1, CanType T2) {
-    if (isStrictlyContainedIn(T1, T2))
-      return true;
-    match(T1, T2);
-    return IsContained;
-  }
-
-  /// This method is invoked aftre skipping a common prefix of two types,
-  /// when a structural difference is found.
-  bool mismatch(TypeBase *firstType, TypeBase *secondType,
-                Type sugaredFirstType) {
-    auto firstCanType = firstType->getCanonicalType();
-    auto secondCanType = secondType->getCanonicalType();
-    if (isEqual(firstCanType, secondCanType))
-      return false;
-    if (isStrictlyContainedIn(firstCanType, secondCanType)) {
-      IsContained = true;
-      return false;
-    }
-    return false;
-  }
-};
 
 class SpecializedFunction {
 private:
@@ -300,41 +254,24 @@ void SpecializedFunction::computeTypeReplacements(const ApplySite &apply) {
   }
 }
 
-/// Checks if a second substitution map is an expanded version of
-/// the first substitution map.
-/// This is the case if at least one of the substitution type in Subs2 is
-/// "bigger" than the corresponding substitution type in Subs1.
-/// Type T2 is "smaller" than type T1 if T2 is structurally contained in T1.
-static bool growingSubstitutions(SubstitutionMap Subs1,
-                                 SubstitutionMap Subs2) {
-  auto Replacements1 = Subs1.getReplacementTypes();
-  auto Replacements2 = Subs2.getReplacementTypes();
-  assert(Replacements1.size() == Replacements2.size());
-  TypeComparator TypeCmp;
-  // Perform component-wise comparisons for substitutions.
-  for (unsigned idx : indices(Replacements1)) {
-    auto Type1 = Replacements1[idx]->getCanonicalType();
-    auto Type2 = Replacements2[idx]->getCanonicalType();
-    // If types are the same, the substitution type does not grow.
-    if (TypeCmp.isEqual(Type2, Type1))
-      continue;
-    // If the new substitution type is getting smaller, the
-    // substitution type does not grow.
-    if (TypeCmp.isPartiallyContainedIn(Type2, Type1))
-      continue;
-    if (TypeCmp.isPartiallyContainedIn(Type1, Type2)) {
-      LLVM_DEBUG(llvm::dbgs() << "Type:\n"; Type1.dump(llvm::dbgs());
-                 llvm::dbgs() << "is (partially) contained in type:\n";
-                 Type2.dump(llvm::dbgs());
-                 llvm::dbgs() << "Replacements[" << idx
-                              << "] has got bigger since last time.\n");
+/// Returns true if at least one replacement type of \p newSubs is strictly
+/// contained in the corresponding replacement type of \p oldSubs.
+/// A chain of specializations in which such a replacement type shrinks at each
+/// step is finite, even if other replacement types are growing.
+static bool shrinkingSubstitutions(SubstitutionMap oldSubs,
+                                   SubstitutionMap newSubs) {
+  auto oldReplacements = oldSubs.getReplacementTypes();
+  auto newReplacements = newSubs.getReplacementTypes();
+  assert(oldReplacements.size() == newReplacements.size());
+  for (unsigned idx : indices(oldReplacements)) {
+    CanType oldTy = oldReplacements[idx]->getCanonicalType();
+    CanType newTy = newReplacements[idx]->getCanonicalType();
+    if (oldTy != newTy && oldTy.findIf([newTy](Type t) {
+          return t->getCanonicalType() == newTy;
+        })) {
       return true;
     }
-    // None of the types is contained in the other type.
-    // They are not comparable in this sense.
   }
-
-  // The substitution list is not growing.
   return false;
 }
 
@@ -345,13 +282,19 @@ static bool growingSubstitutions(SubstitutionMap Subs1,
 /// The specialization graph is represented by means of SpecializationInformation.
 /// We use this meta-information about specializations to detect cycles in this
 /// graph.
-static bool createsInfiniteSpecializationLoop(ApplySite Apply) {
+static bool createsInfiniteSpecializationLoop(ApplySite Apply, bool isMandatory) {
   if (!Apply)
     return false;
   auto *Callee = Apply.getCalleeFunction();
   SILFunction *Caller = nullptr;
   Caller = Apply.getFunction();
-  int numAcceptedCycles = 1;
+
+  // If there is a specialization loop and it is not infinite, we should allow this in embedded swift.
+  // Still, there is a hard coded limit, but 10 should be good enough for real world scenarios.
+  // The limit applies to each call chain separately. If a function contains multiple growing call
+  // sites, the number of specializations grows exponentially with the limit. Therefore, once the
+  // limit is reached for a function, no more growing specializations of it are accepted at all.
+  int numAcceptedCycles = isMandatory ? (Callee->hasInfiniteSpecializationLoop() ? 0 : 10) : 1;
 
   // Name of the function to be specialized.
   auto GenericFunc = Callee;
@@ -396,15 +339,24 @@ static bool createsInfiniteSpecializationLoop(ApplySite Apply) {
                                  "substitutions\n");
       // Consider if components of the substitution list gets bigger compared to
       // the previously seen specialization of the same generic function.
+      // In mandatory mode, don't count the cycle if a replacement type strictly
+      // shrinks, e.g. when recursing into the type's structure.
+      // Such a chain is bounded by the size of the shrinking type.
       if (growingSubstitutions(CurSpecializationInfo->getSubstitutions(),
-                               Apply.getSubstitutionMap())) {
+                               Apply.getSubstitutionMap()) &&
+          !(isMandatory &&
+            shrinkingSubstitutions(CurSpecializationInfo->getSubstitutions(),
+                                   Apply.getSubstitutionMap()))) {
         LLVM_DEBUG(llvm::dbgs() << "Found a generic specialization loop!\n");
 
         // Accept a cycles up to a limit. This is necessary to generate
         // efficient code for some library functions, like compactMap, which
         // contain small specialization cycles.
-        if (numAcceptedCycles == 0)
+        if (numAcceptedCycles == 0) {
+          if (isMandatory)
+            Callee->setHasInfiniteSpecializationLoop();
           return true;
+        }
         --numAcceptedCycles;
       }
     }
@@ -448,19 +400,35 @@ static bool shouldNotSpecialize(SILFunction *Callee, SILFunction *Caller,
   }
 
 
-  if (Subs.hasAnySubstitutableParams() &&
+  if (Subs.isEffectivelyGeneric() &&
       Callee->hasSemanticsAttr(semantics::OPTIMIZE_SIL_SPECIALIZE_GENERIC_PARTIAL_NEVER))
     return true;
 
   return false;
 }
 
-// Addressable parameters cannot be dropped because the address may
-// escape. They also can't be promoted to direct convention, so there
-// is no danger in preserving them.
 static bool canConvertArg(CanSILFunctionType substType, unsigned paramIdx,
                           SILFunction *caller) {
+  // The `self` parameter of a borrow accessor cannot be promoted, since the
+  // returned address might point into the parameter, or the returned value
+  // might borrow from the parameter's memory location.
+  //
+  // TODO: It may be possible to promote `self` and the result if and only
+  // if both the parameter and result do or do not get promoted in unison.
+  if (substType->getNumResults() == 1
+      && (substType->getSingleResult().getConvention()
+            == ResultConvention::GuaranteedAddress
+          || substType->getSingleResult().getConvention()
+            == ResultConvention::Guaranteed)
+      && substType->getSelfParameterIndex() == paramIdx) {
+    return false;
+  }
+  
+  // Addressable parameters cannot be dropped because the address may
+  // escape. They also can't be promoted to direct convention, so there
+  // is no danger in preserving them.
   return !substType->isAddressable(paramIdx, caller);
+
 }
 
 // If there is no read from an indirect argument, this argument has to be
@@ -501,12 +469,16 @@ static bool canDropMetatypeArg(ApplySite apply, SILFunction *callee,
   if (isUsedAsDynamicSelf(calleeArg))
     return false;
 
+  // TODO: Adjust LifetimeDependencInfo when dropping the argument.
+  if (apply.getOrigCalleeType()->hasLifetimeDependencies())
+    return false;
+
   if (calleeArg->getType().getASTType()->hasDynamicSelfType())
     return false;
 
   // We don't drop metatype arguments of not applied arguments (in case of
   // `partial_apply`).
-  unsigned firstAppliedArgIdx = apply.getCalleeArgIndexOfFirstAppliedArg();
+  unsigned firstAppliedArgIdx = apply.getSubstCalleeArgIndexOfFirstAppliedArg();
   if (firstAppliedArgIdx > calleeArgIdx)
       return false;
 
@@ -537,8 +509,9 @@ static bool canDropMetatypeArg(ApplySite apply, SILFunction *callee,
 /// Returns true otherwise.
 bool ReabstractionInfo::prepareAndCheck(ApplySite Apply, SILFunction *Callee,
                                         SubstitutionMap ParamSubs,
+                                        bool isMandatory,
                                         OptRemark::Emitter *ORE) {
-  assert(ParamSubs.hasAnySubstitutableParams());
+  assert(ParamSubs.isEffectivelyGeneric());
 
   if (shouldNotSpecialize(Callee, Apply ? Apply.getFunction() : nullptr))
     return false;
@@ -614,7 +587,7 @@ bool ReabstractionInfo::prepareAndCheck(ApplySite Apply, SILFunction *Callee,
       if (CalleeGenericEnv) {
         if (auto Archetype = Replacement->getAs<ArchetypeType>()) {
           auto OrigArchetype =
-              CalleeGenericEnv->mapTypeIntoContext(GP)->castTo<ArchetypeType>();
+              CalleeGenericEnv->mapTypeIntoEnvironment(GP)->castTo<ArchetypeType>();
           if (Archetype->requiresClass() && !OrigArchetype->requiresClass())
             HasNonArchetypeGenericParams = true;
           if (Archetype->getLayoutConstraint() &&
@@ -655,7 +628,7 @@ bool ReabstractionInfo::prepareAndCheck(ApplySite Apply, SILFunction *Callee,
 
   // Check if specializing this call site would create in an infinite generic
   // specialization loop.
-  if (createsInfiniteSpecializationLoop(Apply)) {
+  if (createsInfiniteSpecializationLoop(Apply, isMandatory)) {
     REMARK_OR_DEBUG(ORE, [&]() {
       return RemarkMissed("SpecializationLoop", *Apply.getInstruction())
              << IndentDebug(4)
@@ -678,19 +651,20 @@ bool ReabstractionInfo::prepareAndCheck(ApplySite Apply, SILFunction *Callee,
 bool ReabstractionInfo::canBeSpecialized(ApplySite Apply, SILFunction *Callee,
                                          SubstitutionMap ParamSubs) {
   ReabstractionInfo ReInfo(Callee->getModule());
-  return ReInfo.prepareAndCheck(Apply, Callee, ParamSubs);
+  return ReInfo.prepareAndCheck(Apply, Callee, ParamSubs, /*isMandatory=*/ false);
 }
 
 ReabstractionInfo::ReabstractionInfo(
     ModuleDecl *targetModule, bool isWholeModule, ApplySite Apply,
     SILFunction *Callee, SubstitutionMap ParamSubs, SerializedKind_t Serialized,
     bool ConvertIndirectToDirect, bool dropUnusedArguments,
+    bool isMandatory,
     OptRemark::Emitter *ORE)
     : ConvertIndirectToDirect(ConvertIndirectToDirect),
       dropUnusedArguments(dropUnusedArguments), M(&Callee->getModule()),
       TargetModule(targetModule), isWholeModule(isWholeModule),
       Serialized(Serialized) {
-  if (!prepareAndCheck(Apply, Callee, ParamSubs, ORE))
+  if (!prepareAndCheck(Apply, Callee, ParamSubs, isMandatory, ORE))
     return;
 
   SILFunction *Caller = nullptr;
@@ -844,12 +818,14 @@ void ReabstractionInfo::createSubstitutedAndSpecializedTypes() {
 
   // Try to convert indirect incoming parameters to direct parameters.
   unsigned i = 0;
+  SILFunctionConventions substConv(
+      SubstitutedType, SILAddressConventions::forFunctionOrRawSIL(
+                           getNonSpecializedFunction(), getModule()));
   for (SILParameterInfo PI : SubstitutedType->getParameters()) {
     auto IdxToInsert = IdxForParam;
     ++IdxForParam;
     unsigned paramIdx = i++;
 
-    SILFunctionConventions substConv(SubstitutedType, getModule());
     TypeCategory tc = getParamTypeCategory(PI, substConv, getResilienceExpansion());
     if (tc == NotLoadable)
       continue;
@@ -910,7 +886,7 @@ getReturnTypeCategory(const SILResultInfo &RI,
                   const SILFunctionConventions &substConv,
                   TypeExpansionContext typeExpansion) {
   auto ResultTy = substConv.getSILType(RI, typeExpansion);
-  ResultTy = mapTypeIntoContext(ResultTy);
+  ResultTy = mapTypeIntoEnvironment(ResultTy);
   auto &TL = getModule().Types.getTypeLowering(ResultTy, typeExpansion);
 
   if (!TL.isLoadable())
@@ -931,7 +907,7 @@ getParamTypeCategory(const SILParameterInfo &PI,
                   const SILFunctionConventions &substConv,
                   TypeExpansionContext typeExpansion) {
   auto ParamTy = substConv.getSILType(PI, typeExpansion);
-  ParamTy = mapTypeIntoContext(ParamTy);
+  ParamTy = mapTypeIntoEnvironment(ParamTy);
   auto &TL = getModule().Types.getTypeLowering(ParamTy, typeExpansion);
 
   if (!TL.isLoadable())
@@ -945,8 +921,7 @@ CanSILFunctionType
 ReabstractionInfo::createSubstitutedType(SILFunction *OrigF,
                                          SubstitutionMap SubstMap,
                                          bool HasUnboundGenericParams) {
-  if ((SpecializedGenericSig &&
-       SpecializedGenericSig->areAllParamsConcrete()) ||
+  if (!SpecializedGenericSig.isEffectivelyGeneric() ||
       !HasUnboundGenericParams) {
     SpecializedGenericSig = nullptr;
     SpecializedGenericEnv = nullptr;
@@ -1008,13 +983,13 @@ CanSILFunctionType ReabstractionInfo::createThunkType(PartialApplyInst *forPAI) 
   return newFnTy;
 }
 
-SILType ReabstractionInfo::mapTypeIntoContext(SILType type) const {
+SILType ReabstractionInfo::mapTypeIntoEnvironment(SILType type) const {
   if (Callee) {
-    return Callee->mapTypeIntoContext(type);
+    return Callee->mapTypeIntoEnvironment(type);
   }
   assert(!methodDecl.isNull());
   if (auto *genericEnv = M->Types.getConstantGenericEnvironment(methodDecl))
-    return genericEnv->mapTypeIntoContext(getModule(), type);
+    return genericEnv->mapTypeIntoEnvironment(getModule(), type);
   return type;
 }
 
@@ -1125,7 +1100,7 @@ getGenericEnvironmentAndSignatureWithRequirements(
   auto NewGenSig = buildGenericSignature(M.getASTContext(),
                                          OrigGenSig, { },
                                          std::move(RequirementsCopy),
-                                         /*allowInverses=*/false);
+                                         DefaultRequirementOptions());
   auto NewGenEnv = NewGenSig.getGenericEnvironment();
   return { NewGenEnv, NewGenSig };
 }
@@ -1494,7 +1469,7 @@ public:
       SubstitutionMap::get(
         SpecializedGenericSig,
         [&](SubstitutableType *type) -> Type {
-          return GenericEnvironment::mapTypeIntoContext(
+          return GenericEnvironment::mapTypeIntoEnvironment(
               CalleeGenericEnv,
               SpecializedGenericSig.getReducedType(type));
         },
@@ -1711,7 +1686,7 @@ void FunctionSignaturePartialSpecializer::
 
     // Add a same type requirement based on the provided generic parameter
     // substitutions.
-    auto ReplacementCallerInterfaceTy = Replacement->mapTypeOutOfContext();
+    auto ReplacementCallerInterfaceTy = Replacement->mapTypeOutOfEnvironment();
 
     auto SpecializedReplacementCallerInterfaceTy =
         ReplacementCallerInterfaceTy.subst(
@@ -1803,7 +1778,7 @@ FunctionSignaturePartialSpecializer::
   // Finalize the archetype builder.
   auto GenSig = buildGenericSignature(Ctx, GenericSignature(),
                                       AllGenericParams, AllRequirements,
-                                      /*allowInverses=*/false);
+                                      DefaultRequirementOptions());
   auto *GenEnv = GenSig.getGenericEnvironment();
   return { GenEnv, GenSig };
 }
@@ -1818,7 +1793,7 @@ SubstitutionMap FunctionSignaturePartialSpecializer::computeClonerParamSubs() {
                  CalleeGenericSig->print(llvm::dbgs()));
       auto SpecializedInterfaceTy =
           Type(type).subst(CalleeInterfaceToSpecializedInterfaceMap);
-      return SpecializedGenericEnv->mapTypeIntoContext(
+      return SpecializedGenericEnv->mapTypeIntoEnvironment(
           SpecializedInterfaceTy);
     },
     LookUpConformanceInModule());
@@ -1836,8 +1811,8 @@ void FunctionSignaturePartialSpecializer::computeCallerInterfaceSubs(
       // First, map callee's interface type to specialized interface type.
       auto Ty = Type(type).subst(CalleeInterfaceToSpecializedInterfaceMap);
       Type SpecializedInterfaceTy =
-        SpecializedGenericEnv->mapTypeIntoContext(Ty)
-          ->mapTypeOutOfContext();
+        SpecializedGenericEnv->mapTypeIntoEnvironment(Ty)
+          ->mapTypeOutOfEnvironment();
       assert(!SpecializedInterfaceTy->hasError());
       return SpecializedInterfaceTy;
     },
@@ -2007,8 +1982,7 @@ void ReabstractionInfo::finishPartialSpecializationPreparation(
     CalleeParamSubMap = CallerParamSubMap;
   }
 
-  HasUnboundGenericParams =
-      SpecializedGenericSig && !SpecializedGenericSig->areAllParamsConcrete();
+  HasUnboundGenericParams = SpecializedGenericSig.isEffectivelyGeneric();
 
   createSubstitutedAndSpecializedTypes();
 
@@ -2022,7 +1996,9 @@ void ReabstractionInfo::finishPartialSpecializationPreparation(
 ReabstractionInfo::TypeCategory ReabstractionInfo::handleReturnAndError(SILResultInfo RI, unsigned argIdx) {
   assert(RI.isFormalIndirect());
 
-  SILFunctionConventions substConv(SubstitutedType, getModule());
+  SILFunctionConventions substConv(
+      SubstitutedType, SILAddressConventions::forFunctionOrRawSIL(
+                           getNonSpecializedFunction(), getModule()));
   TypeCategory tc = getReturnTypeCategory(RI, substConv, getResilienceExpansion());
   if (tc != NotLoadable) {
     Conversions.set(argIdx);
@@ -2093,6 +2069,9 @@ GenericFuncSpecializer::GenericFuncSpecializer(
         GenericFunc, ReInfo.getSerializedKind());
     if (ReInfo.isPrespecialized()) {
       ClonedName = Mangler.manglePrespecialized(ParamSubs);
+    } else if (ReInfo.isNotReabstracted()) {
+      ClonedName = Mangler.mangleNotReabstracted(ParamSubs,
+                                                 ReInfo.getDroppedArgs());
     } else {
       ClonedName = Mangler.mangleReabstracted(ParamSubs,
                                               ReInfo.needAlternativeMangling(),
@@ -2245,7 +2224,7 @@ prepareCallArguments(ApplySite AI, SILBuilder &Builder,
   /// SIL function conventions for the original apply site with substitutions.
   SILLocation Loc = AI.getLoc();
   auto substConv = AI.getSubstCalleeConv();
-  unsigned ArgIdx = AI.getCalleeArgIndexOfFirstAppliedArg();
+  unsigned ArgIdx = AI.getSubstCalleeArgIndexOfFirstAppliedArg();
 
   auto handleConversion = [&](SILValue InputValue) {
     // Rewriting SIL arguments is only for lowered addresses.
@@ -2394,6 +2373,178 @@ cleanupCallArguments(SILBuilder &builder, SILLocation loc,
   }
 }
 
+/// Specialize \p thunk for \p subs, returning nullptr if that isn't possible.
+static SILFunction *specializeAccessorThunk(SILFunction *thunk,
+                                            SubstitutionMap subs,
+                                            SILOptFunctionBuilder &fb) {
+  if (!thunk->isGeneric())
+    return thunk;
+
+  SILModule &m = thunk->getModule();
+  // Key path accessor thunks have unusual conventions (indirect result plus a
+  // trailing argument-buffer pair). Never convert indirect parameters to direct
+  // ones: IRGen and the runtime walker both call these through the convention
+  // recorded in the pattern.
+  ReabstractionInfo reInfo(m.getSwiftModule(), m.isWholeModule(), ApplySite(),
+                           thunk, subs, thunk->getSerializedKind(),
+                           /*convertIndirectToDirect=*/false,
+                           /*dropUnusedArguments=*/false,
+                           /*isMandatory=*/true);
+  if (!reInfo.canBeSpecialized())
+    return nullptr;
+
+  GenericFuncSpecializer specializer(fb, thunk,
+                                     reInfo.getClonerParamSubstitutionMap(),
+                                     reInfo, /*isMandatory=*/true);
+  SILFunction *specialized = specializer.lookupSpecialization();
+  if (!specialized)
+    specialized = specializer.tryCreateSpecialization();
+  if (!specialized || specialized->getLoweredFunctionType()->hasError())
+    return nullptr;
+  return specialized;
+}
+
+bool swift::specializeKeyPathInst(KeyPathInst *kpi, SILTransform *transform) {
+  SubstitutionMap subs = kpi->getSubstitutions();
+  if (!subs.isEffectivelyGeneric())
+    return false;
+  // Partial specialization would leave generic thunks behind, which is exactly
+  // what we're trying to avoid.
+  if (subs.getRecursiveProperties().hasArchetype())
+    return false;
+
+  KeyPathPattern *pattern = kpi->getPattern();
+  if (!pattern)
+    return false;
+
+  SILModule &m = kpi->getModule();
+  SILOptFunctionBuilder fb(*transform);
+
+  // Rebuild every component with the substitutions applied. Bail out entirely
+  // if any thunk resists specialization, so we never produce a pattern that is
+  // half-substituted.
+  SmallVector<KeyPathPatternComponent, 4> newComponents;
+  for (auto &comp : pattern->getComponents()) {
+    CanType newComponentTy =
+        comp.getComponentType().subst(subs)->getCanonicalType();
+
+    switch (comp.getKind()) {
+    case KeyPathPatternComponent::Kind::StoredProperty:
+      newComponents.push_back(KeyPathPatternComponent::forStoredProperty(
+          cast<VarDecl>(comp.getStoredPropertyDecl()), newComponentTy));
+      break;
+
+    case KeyPathPatternComponent::Kind::TupleElement:
+      newComponents.push_back(KeyPathPatternComponent::forTupleElement(
+          comp.getTupleIndex(), newComponentTy));
+      break;
+
+    case KeyPathPatternComponent::Kind::OptionalChain:
+    case KeyPathPatternComponent::Kind::OptionalForce:
+    case KeyPathPatternComponent::Kind::OptionalWrap:
+      newComponents.push_back(
+          KeyPathPatternComponent::forOptional(comp.getKind(), newComponentTy));
+      break;
+
+    case KeyPathPatternComponent::Kind::GettableProperty:
+    case KeyPathPatternComponent::Kind::SettableProperty:
+    case KeyPathPatternComponent::Kind::Method: {
+      SILFunction *getter =
+          specializeAccessorThunk(comp.getComputedPropertyForGettable(), subs, fb);
+      if (!getter)
+        return false;
+
+      SILFunction *setter = nullptr;
+      if (comp.getKind() == KeyPathPatternComponent::Kind::SettableProperty) {
+        setter = specializeAccessorThunk(comp.getComputedPropertyForSettable(),
+                                         subs, fb);
+        if (!setter)
+          return false;
+      }
+
+      // Captured subscript arguments are described against the *pattern's*
+      // generic signature, the same one `subs` replaces, so they substitute
+      // with the same map as the accessors. This matters because the
+      // specialized pattern has no signature at all: leaving a `τ_0_0` behind
+      // in an index would make the verifier's `index.LoweredType.subst(M,
+      // patternSubs)` substitute through an empty map and produce a null type.
+      //
+      // The equals/hash thunks are generic over the same signature too, and
+      // are ordinary key path accessor thunks, so they specialize the same way
+      // the getter and setter do.
+      SmallVector<KeyPathPatternComponent::Index, 4> newIndices;
+      SILFunction *indicesEquals = nullptr;
+      SILFunction *indicesHash = nullptr;
+      if (!comp.getArguments().empty()) {
+        for (auto &index : comp.getArguments()) {
+          KeyPathPatternComponent::Index newIndex;
+          newIndex.Operand = index.Operand;
+          newIndex.FormalType =
+              index.FormalType.subst(subs)->getCanonicalType();
+          newIndex.LoweredType = index.LoweredType.subst(m, subs);
+          newIndex.Hashable = index.Hashable.subst(subs);
+          if (newIndex.Hashable.isInvalid())
+            return false;
+          newIndices.push_back(newIndex);
+        }
+
+        indicesEquals = specializeAccessorThunk(comp.getIndexEquals(), subs, fb);
+        if (!indicesEquals)
+          return false;
+        indicesHash = specializeAccessorThunk(comp.getIndexHash(), subs, fb);
+        if (!indicesHash)
+          return false;
+      }
+      // `Index`es are held by reference, and the pattern only copies the
+      // component structs, so this needs to outlive the local vector.
+      ArrayRef<KeyPathPatternComponent::Index> indices =
+          m.allocateCopy(llvm::ArrayRef(newIndices));
+
+      auto id = comp.getComputedPropertyId();
+      if (comp.getKind() == KeyPathPatternComponent::Kind::Method) {
+        newComponents.push_back(KeyPathPatternComponent::forMethod(
+            id, getter, indices, indicesEquals, indicesHash,
+            cast_or_null<AbstractFunctionDecl>(comp.getExternalDecl()),
+            comp.getExternalSubstitutions(), newComponentTy));
+      } else if (setter) {
+        newComponents.push_back(
+            KeyPathPatternComponent::forComputedSettableProperty(
+                id, getter, setter, indices, indicesEquals, indicesHash,
+                cast_or_null<AbstractStorageDecl>(comp.getExternalDecl()),
+                comp.getExternalSubstitutions(), newComponentTy));
+      } else {
+        newComponents.push_back(
+            KeyPathPatternComponent::forComputedGettableProperty(
+                id, getter, indices, indicesEquals, indicesHash,
+                cast_or_null<AbstractStorageDecl>(comp.getExternalDecl()),
+                comp.getExternalSubstitutions(), newComponentTy));
+      }
+      break;
+    }
+    }
+  }
+
+  // The new pattern is fully concrete, so it carries no generic signature and
+  // the instruction needs no substitutions.
+  auto *newPattern = KeyPathPattern::get(
+      m, /*signature=*/CanGenericSignature(),
+      pattern->getRootType().subst(subs)->getCanonicalType(),
+      pattern->getValueType().subst(subs)->getCanonicalType(), newComponents,
+      pattern->getObjCString());
+
+  SmallVector<SILValue, 4> operands;
+  for (Operand *op : kpi->getRealOperands())
+    operands.push_back(op->get());
+
+  SILBuilderWithScope builder(kpi);
+  auto *newKPI = builder.createKeyPath(kpi->getLoc(), newPattern,
+                                       SubstitutionMap(), operands,
+                                       kpi->getType());
+  kpi->replaceAllUsesWith(newKPI);
+  kpi->eraseFromParent();
+  return true;
+}
+
 bool swift::specializeClassMethodInst(ClassMethodInst *cm) {
   SILFunction *f = cm->getFunction();
   SILModule &m = f->getModule();
@@ -2404,7 +2555,7 @@ bool swift::specializeClassMethodInst(ClassMethodInst *cm) {
     classTy = classTy.getLoweredInstanceTypeOfMetatype(cm->getFunction());
 
   CanType astType = classTy.getASTType();
-  if (!astType->isSpecialized())
+  if (!astType->isSpecialized() || astType->hasPrimaryArchetype())
     return false;
 
   SubstitutionMap subs = astType->getContextSubstitutionMap();
@@ -2413,12 +2564,13 @@ bool swift::specializeClassMethodInst(ClassMethodInst *cm) {
   SILType substitutedType =
       funcTy.substGenericArgs(m, subs, TypeExpansionContext::minimal());
 
-  ReabstractionInfo reInfo(substitutedType.getAs<SILFunctionType>(), cm->getMember(), m);
+  ReabstractionInfo reInfo(substitutedType.getAs<SILFunctionType>(), cm->getMember(),
+                           /*convertIndirectToDirect=*/ true, m);
   reInfo.createSubstitutedAndSpecializedTypes();
   CanSILFunctionType finalFuncTy = reInfo.getSpecializedType();
   SILType finalSILTy = SILType::getPrimitiveObjectType(finalFuncTy);
 
-  SILBuilder builder(cm);
+  SILBuilder builder(cm, cm->getDebugScope());
   auto *newCM = builder.createClassMethod(cm->getLoc(), cm->getOperand(),
                                           cm->getMember(), finalSILTy);
 
@@ -2455,6 +2607,16 @@ bool swift::specializeWitnessMethodInst(WitnessMethodInst *wm) {
   if (wm->use_empty())
     return false;
 
+  // In Embedded Swift, refuse to specialize when the requirement is more
+  // generic than the protocol itself. Such calls required unspecialized
+  // generics, which are not permitted in Embedded Swift. They are diagnosed
+  // in the type checker, but only with a warning in some configurations.
+  auto requirementSig =
+      wm->getType().castTo<SILFunctionType>()->getInvocationGenericSignature();
+  auto protocolSig = wm->getConformance().getProtocol()->getGenericSignature();
+  if (requirementSig.isABIMoreGenericThan(protocolSig))
+    return false;
+
   Operand *firstUse = *wm->use_begin();
   ApplySite AI = ApplySite::isa(firstUse->getUser());
   assert(AI && AI.getCalleeOperand() == firstUse && "wrong use of witness_method instruction");
@@ -2465,12 +2627,13 @@ bool swift::specializeWitnessMethodInst(WitnessMethodInst *wm) {
   SILType substitutedType =
       funcTy.substGenericArgs(m, subs, TypeExpansionContext::minimal());
 
-  ReabstractionInfo reInfo(substitutedType.getAs<SILFunctionType>(), wm->getMember(), m);
+  ReabstractionInfo reInfo(substitutedType.getAs<SILFunctionType>(), wm->getMember(),
+                           /*convertIndirectToDirect=*/ false, m);
   reInfo.createSubstitutedAndSpecializedTypes();
   CanSILFunctionType finalFuncTy = reInfo.getSpecializedType();
   SILType finalSILTy = SILType::getPrimitiveObjectType(finalFuncTy);
 
-  SILBuilder builder(wm);
+  SILBuilder builder(wm, wm->getDebugScope());
   auto *newWM = builder.createWitnessMethod(wm->getLoc(), wm->getLookupType(),
                                             wm->getConformance(), wm->getMember(), finalSILTy);
 
@@ -2490,6 +2653,34 @@ bool swift::specializeWitnessMethodInst(WitnessMethodInst *wm) {
   }
 
   return true;
+}
+
+/// Fixes up the uses of \p closure, which replaced a closure of type
+/// \p oldType, and of its copies: kills the operands of debug uses whose
+/// variable type can't follow the new type, and replaces each copy, which still
+/// has the old type, with a copy that has the new type.
+///
+/// No other uses need fixing up. trySpecializeApplyOfGeneric only lets a
+/// partial_apply change type if each use, through copies, is an apply of the
+/// partial_apply itself or a re-abstraction, which the caller replaces, or a
+/// use that doesn't depend on the type, such as a destroy_value. Any other use,
+/// such as a return or an apply that takes a copy, gets a thunk that keeps the
+/// old type instead.
+static void fixUpUsesOfRetypedClosure(SILValue closure, SILType oldType) {
+  SmallVector<Operand *, 8> uses(closure->getUses());
+  for (Operand *use : uses) {
+    SILInstruction *user = use->getUser();
+    if (auto *dvi = dyn_cast<DebugValueInst>(user)) {
+      if (!dvi->varTypeFollowsOperand())
+        dvi->killOperand(use->getOperandNumber(), oldType);
+    } else if (auto *cvi = dyn_cast<CopyValueInst>(user)) {
+      auto *newCVI =
+          SILBuilderWithScope(cvi).createCopyValue(cvi->getLoc(), closure);
+      cvi->replaceAllUsesWith(newCVI);
+      cvi->eraseFromParent();
+      fixUpUsesOfRetypedClosure(newCVI, oldType);
+    }
+  }
 }
 
 /// Create a new apply based on an old one, but with a different
@@ -2524,7 +2715,9 @@ swift::replaceWithSpecializedCallee(ApplySite applySite, SILValue callee,
   auto calleeSubstFnTy = canFnTy->substGenericArgs(
       *callee->getModule(), subs, reInfo.getResilienceExpansion());
   auto calleeSILSubstFnTy = SILType::getPrimitiveObjectType(calleeSubstFnTy);
-  SILFunctionConventions substConv(calleeSubstFnTy, builder.getModule());
+  SILFunctionConventions substConv(
+      calleeSubstFnTy,
+      SILAddressConventions::forFunction(*applySite.getFunction()));
 
   switch (applySite.getKind()) {
   case ApplySiteKind::TryApplyInst: {
@@ -2641,16 +2834,32 @@ swift::replaceWithSpecializedCallee(ApplySite applySite, SILValue callee,
     // Let go of borrows introduced for stack closures.
     if (pai->isOnStack() && pai->getFunction()->hasOwnership()) {
       pai->visitOnStackLifetimeEnds([&](Operand *op) -> bool {
+        // An at-most-once closure's context can be consumed directly by
+        // a `try_apply`, a terminator with no single "next instruction" to
+        // insert after -- the cleanup has to be duplicated at the start of
+        // every successor block instead.
+        if (auto *term = dyn_cast<TermInst>(op->getUser())) {
+          for (auto *successor : term->getSuccessorBlocks()) {
+            SILBuilderWithScope successorBuilder(successor->begin());
+            cleanupCallArguments(successorBuilder, loc, arguments,
+                                 argsNeedingEndBorrow);
+          }
+          return true;
+        }
         SILBuilderWithScope argBuilder(op->getUser()->getNextInstruction());
         cleanupCallArguments(argBuilder, loc, arguments, argsNeedingEndBorrow);
         return true;
       });
     }
     auto *newPAI = builder.createPartialApply(
-        loc, callee, subs, arguments,
-        pai->getCalleeConvention(), pai->getResultIsolation(),
-        pai->isOnStack());
+        loc, callee, subs, arguments, pai->getCalleeConvention(),
+        pai->getResultIsolation(), pai->getExecutionSemantics(),
+        pai->isOnStack(), pai->isStackAllocationNested());
     pai->replaceAllUsesWith(newPAI);
+    // The specialized closure can have different conventions, such as a direct
+    // result instead of an indirect one.
+    if (newPAI->getType() != pai->getType())
+      fixUpUsesOfRetypedClosure(newPAI, pai->getType());
     return newPAI;
   }
   }
@@ -2740,9 +2949,9 @@ protected:
 SILFunction *ReabstractionThunkGenerator::createThunk() {
   CanSILFunctionType thunkType = ReInfo.createThunkType(OrigPAI);
   SILFunction *Thunk = FunctionBuilder.getOrCreateSharedFunction(
-      Loc, ThunkName, thunkType, IsBare, IsTransparent,
-      ReInfo.getSerializedKind(), ProfileCounter(), IsThunk, IsNotDynamic,
-      IsNotDistributed, IsNotRuntimeAccessible);
+      Loc, ThunkName, thunkType, ActorIsolation::forUnspecified(), IsBare,
+      IsTransparent, ReInfo.getSerializedKind(), ProfileCounter(), IsThunk,
+      IsNotDynamic, IsNotDistributed, IsNotRuntimeAccessible);
   // Re-use an existing thunk.
   if (!Thunk->empty())
     return Thunk;
@@ -2764,7 +2973,9 @@ SILFunction *ReabstractionThunkGenerator::createThunk() {
     Thunk->setOwnershipEliminated();
   }
 
-  if (!SILModuleConventions(M).useLoweredAddresses()) {
+  Thunk->inheritDerivedFrom(SpecializedFunc);
+
+  if (!Thunk->hasLoweredAddresses()) {
     for (auto SpecArg : SpecializedFunc->getArguments()) {
       auto *NewArg = EntryBB->createFunctionArgument(SpecArg->getType(),
                                                      SpecArg->getDecl());
@@ -2814,7 +3025,7 @@ FullApplySite ReabstractionThunkGenerator::createApplyAndReturn(
       Builder.createThrowAddr(Loc);
     } else {
       SILValue errorValue = ErrorBB->createPhiArgument(
-          SpecializedFunc->mapTypeIntoContext(
+          SpecializedFunc->mapTypeIntoEnvironment(
               specConv.getSILErrorType(Builder.getTypeExpansionContext())),
           OwnershipKind::Owned);
       if (resultAddr.errorAddress) {
@@ -2827,7 +3038,7 @@ FullApplySite ReabstractionThunkGenerator::createApplyAndReturn(
       }
     }
     returnValue = NormalBB->createPhiArgument(
-        SpecializedFunc->mapTypeIntoContext(
+        SpecializedFunc->mapTypeIntoEnvironment(
             specConv.getSILResultType(Builder.getTypeExpansionContext())),
         OwnershipKind::Owned);
     Builder.setInsertionPoint(NormalBB);
@@ -2837,11 +3048,12 @@ FullApplySite ReabstractionThunkGenerator::createApplyAndReturn(
     Builder.emitStoreValueOperation(Loc, returnValue, resultAddr.returnAddress,
                                     StoreOwnershipQualifier::Init);
     SILType VoidTy = OrigPAI->getSubstCalleeType()->getDirectFormalResultsType(
-        M, Builder.getTypeExpansionContext());
+        M, Builder.getTypeExpansionContext(),
+        Builder.getFunction().hasLoweredAddresses());
     assert(VoidTy.isVoid());
     returnValue = Builder.createTuple(Loc, VoidTy, {});
   }
-  Builder.createReturn(Loc, returnValue);
+  createThunkReturn(Builder, Loc, returnValue);
 
   return as;
 }
@@ -2858,9 +3070,9 @@ static SILFunctionArgument *addFunctionArgument(SILFunction *function,
   return arg;
 }
 
-/// Create SIL arguments for a reabstraction thunk with lowered addresses. This
-/// may involve replacing indirect arguments with loads and stores. Return the
-/// SILArgument for the address of an indirect result, or nullptr.
+/// Create SIL arguments for a reabstraction thunk with lowered addresses,
+/// replacing indirect arguments with loads and stores as needed. Return the
+/// SILArgument for an indirect result's address, or nullptr.
 ///
 /// FIXME: Remove this if we don't need to create reabstraction thunks after
 /// address lowering.
@@ -2873,7 +3085,8 @@ ReabstractionThunkGenerator::convertReabstractionThunkArguments(
   CanSILFunctionType SpecType = SpecializedFunc->getLoweredFunctionType();
   auto specConv = SpecializedFunc->getConventions();
   (void)specConv;
-  SILFunctionConventions substConv(thunkType, M);
+  SILFunctionConventions substConv(
+      thunkType, SILAddressConventions::forFunction(*Thunk));
 
   assert(specConv.useLoweredAddresses());
 
@@ -2896,7 +3109,7 @@ ReabstractionThunkGenerator::convertReabstractionThunkArguments(
       // Store the result later.
       // FIXME: This only handles a single result! Partial specialization could
       // induce some combination of direct and indirect results.
-      SILType ResultTy = SpecializedFunc->mapTypeIntoContext(
+      SILType ResultTy = SpecializedFunc->mapTypeIntoEnvironment(
           substConv.getSILType(substRI, Builder.getTypeExpansionContext()));
       assert(ResultTy.isAddress());
       assert(!resultAddr.returnAddress);
@@ -2913,7 +3126,7 @@ ReabstractionThunkGenerator::convertReabstractionThunkArguments(
   if (thunkType->hasIndirectErrorResult()) {
     if (ReInfo.isErrorResultConverted()) {
       SILResultInfo substRI = thunkType->getErrorResult();
-      SILType errorTy = SpecializedFunc->mapTypeIntoContext(
+      SILType errorTy = SpecializedFunc->mapTypeIntoEnvironment(
           substConv.getSILType(substRI, Builder.getTypeExpansionContext()));
       assert(errorTy.isAddress());
       assert(!resultAddr.errorAddress);
@@ -2931,7 +3144,7 @@ ReabstractionThunkGenerator::convertReabstractionThunkArguments(
   for (unsigned origParamIdx = 0, specArgIdx = 0; origParamIdx < numParams; ++origParamIdx) {
     unsigned origArgIdx = ReInfo.param2ArgIndex(origParamIdx);
     if (ReInfo.isDroppedArgument(origArgIdx)) {
-      assert(origArgIdx >= ApplySite(OrigPAI).getCalleeArgIndexOfFirstAppliedArg() &&
+      assert(origArgIdx >= ApplySite(OrigPAI).getSubstCalleeArgIndexOfFirstAppliedArg() &&
              "cannot drop metatype argument of not applied argument");
       continue;
     }
@@ -2940,7 +3153,7 @@ ReabstractionThunkGenerator::convertReabstractionThunkArguments(
       // Convert an originally indirect to direct specialized parameter.
       assert(!specConv.isSILIndirect(SpecType->getParameters()[specArgIdx]));
       // Instead of passing the address, pass the loaded value.
-      SILType ParamTy = SpecializedFunc->mapTypeIntoContext(
+      SILType ParamTy = SpecializedFunc->mapTypeIntoEnvironment(
           substConv.getSILType(thunkType->getParameters()[specArgIdx],
                                Builder.getTypeExpansionContext()));
       assert(ParamTy.isAddress());
@@ -3055,6 +3268,41 @@ lookupOrCreatePrespecialization(SILOptFunctionBuilder &funcBuilder,
   return declaration;
 }
 
+SILFunction *
+swift::lookupExportedSpecialization(SILOptFunctionBuilder &funcBuilder,
+                                    SILFunction *origF, SubstitutionMap subs,
+                                    CanSILFunctionType specializedType) {
+  SILModule &M = funcBuilder.getModule();
+  auto genericSig =
+      origF->getLoweredFunctionType()->getInvocationGenericSignature();
+  for (auto *SA : origF->getSpecializeAttrs()) {
+    // Only exported '@specialized' attributes.
+    if (!SA->isExported() || !SA->isSpecializedSpelling())
+      continue;
+    // Its concrete types must be the ones 'subs' gives, e.g. 'T == Int'.
+    auto specializedSig = SA->getSpecializedSignature();
+    if (!llvm::all_of(genericSig.getGenericParams(), [&](auto param) {
+          return specializedSig.getReducedType(param) ==
+                 Type(param).subst(subs)->getCanonicalType();
+        }))
+      continue;
+    // Its function type must be the one the caller expects, or the calling
+    // convention would differ.
+    ReabstractionInfo reInfo(M.getSwiftModule(), M.isWholeModule(), origF,
+                             specializedSig, /*isPrespecialization=*/true);
+    if (reInfo.getSpecializedType() != specializedType)
+      continue;
+    // The definition if this module has it, otherwise an external declaration.
+    Mangle::GenericSpecializationMangler mangler(
+        origF->getASTContext(), origF, reInfo.getSerializedKind());
+    return lookupOrCreatePrespecialization(
+        funcBuilder, origF,
+        mangler.manglePrespecialized(reInfo.getCalleeParamSubstitutionMap()),
+        reInfo);
+  }
+  return nullptr;
+}
+
 static bool usePrespecialized(
     SILOptFunctionBuilder &funcBuilder, ApplySite apply, SILFunction *refF,
     ReabstractionInfo &prespecializedReInfo, SpecializedFunction &result) {
@@ -3081,6 +3329,17 @@ static bool usePrespecialized(
   for (auto *SA : refF->getSpecializeAttrs()) {
     if (!SA->isExported())
       continue;
+    // A body that another module asked for exists only if this function's body
+    // can be specialized (see SILGenModule::prepareExportedSpecialization).
+    if (auto *decl = refF->getDeclRef().getDecl())
+      if (SA->isSpecializedSpelling() && SA->getSPIModule() &&
+          SA->getSPIModule() != decl->getModuleContext()) {
+        if (!refF->isDefinition())
+          funcBuilder.getModule().loadFunction(
+              refF, SILModule::LinkingMode::LinkNormal);
+        if (!refF->hasBodyForImportedSpecialization())
+          continue;
+      }
     // Check whether SPI allows using this function.
     auto spiGroup = SA->getSPIGroup();
     if (!spiGroup.empty()) {
@@ -3129,7 +3388,7 @@ static bool usePrespecialized(
           SA->getUnerasedSpecializedSignature().withoutMarkerProtocols();
 
       auto erasedParams = SA->getTypeErasedParams();
-      if(!ctxt.LangOpts.hasFeature(Feature::LayoutPrespecialization) || erasedParams.empty()) {
+      if (erasedParams.empty()) {
         continue;
       }
 
@@ -3163,7 +3422,15 @@ static bool usePrespecialized(
 
         if (lowered.isBuiltinBridgeObject() && layout->isBridgeObject()) {
           newSubs.push_back(genericParam->getASTContext().TheBridgeObjectType);
-        } else if (lowered.hasRetainablePointerRepresentation()) {
+        } else if (layout->isClass() &&
+                   entry.value()->satisfiesClassConstraint() &&
+                   lowered.hasRetainablePointerRepresentation()) {
+          // Only apply a _Class pre-specialization if the type is really a
+          // class type. A struct wrapping a single reference or an Optional
+          // reference has the same layout, but is not a class type. The
+          // pre-specialized code may depend on the type being a class, e.g. the
+          // array implementation uses `_ContiguousArrayStorage<AnyObject>`
+          // only for class element types.
           if (layout->isNativeClass()) {
             newSubs.push_back(
                 genericParam->getASTContext().TheNativeObjectType);
@@ -3221,7 +3488,7 @@ static bool usePrespecialized(
           funcBuilder.getModule().isWholeModule(), apply, refF, newSubstMap,
           apply.getFunction()->getSerializedKind(),
           /*ConvertIndirectToDirect=*/ true,
-          /*dropUnusedArguments=*/ false, nullptr);
+          /*dropUnusedArguments=*/ false);
 
       if (layoutReInfo.getSpecializedType() == reInfo.getSpecializedType()) {
         layoutMatches.push_back(
@@ -3334,6 +3601,7 @@ void swift::trySpecializeApplyOfGeneric(
                            Apply.getSubstitutionMap(), serializedKind,
                            /*ConvertIndirectToDirect=*/ true,
                            /*dropUnusedArguments=*/ true,
+                           isMandatory,
                            &ORE);
   if (!ReInfo.canBeSpecialized())
     return;
@@ -3392,6 +3660,9 @@ void swift::trySpecializeApplyOfGeneric(
       if (FAS && FAS.getCallee() == PAI)
         continue;
 
+      // FIXME: Only a re-abstraction of the partial_apply itself is replaced
+      // below, not a re-abstraction of a copy, which then captures a closure of
+      // the new type.
       auto *PAIUser = dyn_cast<PartialApplyInst>(User);
       if (PAIUser && isPartialApplyOfReabstractionThunk(PAIUser)) {
         CanSILFunctionType NewPAType =
@@ -3500,7 +3771,7 @@ void swift::trySpecializeApplyOfGeneric(
     auto *FRI = Builder.createFunctionRef(PAI->getLoc(), Thunk);
     SmallVector<SILValue, 4> Arguments;
     for (auto &Op : PAI->getArgumentOperands()) {
-      unsigned calleeArgIdx = ApplySite(PAI).getCalleeArgIndex(Op);
+      unsigned calleeArgIdx = ApplySite(PAI).getSubstCalleeArgIndex(Op);
       if (ReInfo.isDroppedArgument(calleeArgIdx))
         continue;
       Arguments.push_back(Op.get());
@@ -3509,9 +3780,9 @@ void swift::trySpecializeApplyOfGeneric(
     auto FnTy = Thunk->getLoweredFunctionType();
     Subs = SubstitutionMap::get(FnTy->getSubstGenericSignature(), Subs);
     SingleValueInstruction *newPAI = Builder.createPartialApply(
-      PAI->getLoc(), FRI, Subs, Arguments,
-      PAI->getCalleeConvention(), PAI->getResultIsolation(),
-      PAI->isOnStack());
+        PAI->getLoc(), FRI, Subs, Arguments, PAI->getCalleeConvention(),
+        PAI->getResultIsolation(), PAI->getExecutionSemantics(),
+        PAI->isOnStack(), PAI->isStackAllocationNested());
     PAI->replaceAllUsesWith(newPAI);
     DeadApplies.insert(PAI);
     return;
@@ -3545,8 +3816,7 @@ void swift::trySpecializeApplyOfGeneric(
           SILBuilderWithScope builder(Apply.getInstruction());
           auto fnType = PAI->getType();
           result =
-              builder.createConvertFunction(Apply.getLoc(), NewPAI, fnType,
-                                            /*withoutActuallyEscaping*/ false);
+              builder.createConvertFunction(Apply.getLoc(), NewPAI, fnType);
         }
         // This is a partial_apply of a re-abstraction thunk. Just skip this.
         assert(PAI->getType() == result->getType());

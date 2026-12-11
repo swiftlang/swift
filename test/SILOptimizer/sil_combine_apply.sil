@@ -1,6 +1,5 @@
 // RUN: %target-sil-opt -sil-print-types -enable-sil-verify-all %s -sil-combine -sil-combine-disable-alloc-stack-opts | %FileCheck %s
 
-// REQUIRES: swift_in_compiler
 
 import Swift
 import Builtin
@@ -22,6 +21,10 @@ protocol SwiftP {
 }
 
 class Klass {}
+
+struct NonCopyableStruct: ~Copyable {
+  var k: Klass
+}
 
 protocol FakeProtocol {
   func requirement()
@@ -265,11 +268,11 @@ bb6(%5 : $Error):
 sil @sil_combine_dead_partial_apply_with_opened_existential : $@convention(thin) () -> ((), @error Error) {
 bb0:
   %0b = alloc_stack $SwiftP
-  %1 = open_existential_addr mutable_access %0b : $*SwiftP to $*@opened("3305E696-5685-11E5-9393-B8E856428C60", SwiftP) Self
-  %2 = witness_method $@opened("3305E696-5685-11E5-9393-B8E856428C60", SwiftP) Self, #SwiftP.foo, %1 : $*@opened("3305E696-5685-11E5-9393-B8E856428C60", SwiftP) Self : $@convention(witness_method: SwiftP) <τ_0_0 where τ_0_0 : SwiftP> (@in_guaranteed τ_0_0) -> ()
-  %0c = alloc_stack $@opened("3305E696-5685-11E5-9393-B8E856428C60", SwiftP) Self
-  %3 = partial_apply %2<@opened("3305E696-5685-11E5-9393-B8E856428C60", SwiftP) Self>(%0c) : $@convention(witness_method: SwiftP) <τ_0_0 where τ_0_0 : SwiftP> (@in_guaranteed τ_0_0) -> ()
-  dealloc_stack %0c : $*@opened("3305E696-5685-11E5-9393-B8E856428C60", SwiftP) Self
+  %1 = open_existential_addr mutable_access %0b : $*SwiftP to $*@opened(1, SwiftP) Self
+  %2 = witness_method $@opened(1, SwiftP) Self, #SwiftP.foo, %1 : $*@opened(1, SwiftP) Self : $@convention(witness_method: SwiftP) <τ_0_0 where τ_0_0 : SwiftP> (@in_guaranteed τ_0_0) -> ()
+  %0c = alloc_stack $@opened(1, SwiftP) Self
+  %3 = partial_apply %2<@opened(1, SwiftP) Self>(%0c) : $@convention(witness_method: SwiftP) <τ_0_0 where τ_0_0 : SwiftP> (@in_guaranteed τ_0_0) -> ()
+  dealloc_stack %0c : $*@opened(1, SwiftP) Self
   strong_release %3 : $@callee_owned () -> ()
   dealloc_stack %0b : $*SwiftP
   %9999 = tuple()
@@ -296,11 +299,13 @@ bb0(%0 : $*T, %1 : $*T):
   br bb1
 bb1:
   %a1 = apply %pa(%0) : $@callee_guaranteed (@in T) -> ()
-  cond_br undef, bb1, bb2
+  cond_br undef, bb3, bb2
 bb2:
   strong_release %pa : $@callee_guaranteed (@in T) -> ()
   %r = tuple ()
   return %r : $()
+bb3:
+  br bb1
 }
 
 // Now check that we handle the in_guaranteed case.
@@ -337,12 +342,12 @@ bb0(%0 : $*T, %1 : $*T):
 // CHECK: } // end sil function 'sil_combine_applied_partialapply_to_apply_with_dependent_type'
 sil @sil_combine_applied_partialapply_to_apply_with_dependent_type : $@convention(thin) (@in_guaranteed SwiftP) -> () {
 bb0(%0 : $*SwiftP):
-  %1 = open_existential_addr immutable_access %0 : $*SwiftP to $*@opened("4305E696-5685-11E5-9393-B8E856428C60", SwiftP) Self
-  %2 = witness_method $@opened("4305E696-5685-11E5-9393-B8E856428C60", SwiftP) Self, #SwiftP.foo, %1 : $*@opened("4305E696-5685-11E5-9393-B8E856428C60", SwiftP) Self : $@convention(witness_method: SwiftP) <τ_0_0 where τ_0_0 : SwiftP> (@in_guaranteed τ_0_0) -> ()
-  %0c = alloc_stack $@opened("4305E696-5685-11E5-9393-B8E856428C60", SwiftP) Self
-  copy_addr %1 to [init] %0c : $*@opened("4305E696-5685-11E5-9393-B8E856428C60", SwiftP) Self
-  %3 = partial_apply %2<@opened("4305E696-5685-11E5-9393-B8E856428C60", SwiftP) Self>(%0c) : $@convention(witness_method: SwiftP) <τ_0_0 where τ_0_0 : SwiftP> (@in_guaranteed τ_0_0) -> ()
-  dealloc_stack %0c : $*@opened("4305E696-5685-11E5-9393-B8E856428C60", SwiftP) Self
+  %1 = open_existential_addr immutable_access %0 : $*SwiftP to $*@opened(2, SwiftP) Self
+  %2 = witness_method $@opened(2, SwiftP) Self, #SwiftP.foo, %1 : $*@opened(2, SwiftP) Self : $@convention(witness_method: SwiftP) <τ_0_0 where τ_0_0 : SwiftP> (@in_guaranteed τ_0_0) -> ()
+  %0c = alloc_stack $@opened(2, SwiftP) Self
+  copy_addr %1 to [init] %0c : $*@opened(2, SwiftP) Self
+  %3 = partial_apply %2<@opened(2, SwiftP) Self>(%0c) : $@convention(witness_method: SwiftP) <τ_0_0 where τ_0_0 : SwiftP> (@in_guaranteed τ_0_0) -> ()
+  dealloc_stack %0c : $*@opened(2, SwiftP) Self
   %4 = apply %3() : $@callee_owned () -> ()
   %9999 = tuple()
   return %9999 : $()
@@ -368,12 +373,12 @@ bb0(%0 : $*MutatingProto, %1 : $MStruct):
   %9 = alloc_stack $MutatingProto
   copy_addr %2 to [init] %9 : $*MutatingProto
   // CHECK: [[E:%[0-9]+]] = open_existential_addr
-  %11 = open_existential_addr mutable_access %9 : $*MutatingProto to $*@opened("FC5F3CFA-A7A4-11E7-911F-685B35C48C83", MutatingProto) Self
+  %11 = open_existential_addr mutable_access %9 : $*MutatingProto to $*@opened(3, MutatingProto) Self
   // CHECK: [[M:%[0-9]+]] = witness_method $MStruct,
-  %12 = witness_method $@opened("FC5F3CFA-A7A4-11E7-911F-685B35C48C83", MutatingProto) Self, #MutatingProto.mutatingMethod : <Self where Self : MutatingProto> (inout Self) -> () -> (), %11 : $*@opened("FC5F3CFA-A7A4-11E7-911F-685B35C48C83", MutatingProto) Self : $@convention(witness_method: MutatingProto) <τ_0_0 where τ_0_0 : MutatingProto> (@inout τ_0_0) -> ()
-  // CHECK:  [[C:%[0-9]+]] = unchecked_addr_cast [[E]] : $*@opened("FC5F3CFA-A7A4-11E7-911F-685B35C48C83", any MutatingProto) Self to $*MStruct
+  %12 = witness_method $@opened(3, MutatingProto) Self, #MutatingProto.mutatingMethod : <Self where Self : MutatingProto> (inout Self) -> () -> (), %11 : $*@opened(3, MutatingProto) Self : $@convention(witness_method: MutatingProto) <τ_0_0 where τ_0_0 : MutatingProto> (@inout τ_0_0) -> ()
+  // CHECK:  [[C:%[0-9]+]] = unchecked_addr_cast [[E]] : $*@opened(3, any MutatingProto) Self to $*MStruct
   // CHECK: apply [[M]]<MStruct>([[C]]) :
-  %13 = apply %12<@opened("FC5F3CFA-A7A4-11E7-911F-685B35C48C83", MutatingProto) Self>(%11) : $@convention(witness_method: MutatingProto) <τ_0_0 where τ_0_0 : MutatingProto> (@inout τ_0_0) -> ()
+  %13 = apply %12<@opened(3, MutatingProto) Self>(%11) : $@convention(witness_method: MutatingProto) <τ_0_0 where τ_0_0 : MutatingProto> (@inout τ_0_0) -> ()
   copy_addr [take] %9 to [init] %0 : $*MutatingProto
   dealloc_stack %9 : $*MutatingProto
   destroy_addr %2 : $*MutatingProto
@@ -386,14 +391,14 @@ bb0(%0 : $*MutatingProto, %1 : $MStruct):
 sil @dont_replace_copied_self_in_mutating_method_call2 : $@convention(thin) (@thick MutatingProto.Type) -> (@out MutatingProto) {
 bb0(%0 : $*MutatingProto, %1 : $@thick MutatingProto.Type):
   %alloc1 = alloc_stack $MutatingProto, let, name "p"
-  %openType = open_existential_metatype %1 : $@thick MutatingProto.Type to $@thick (@opened("66A6DAFC-AF78-11E7-8F3B-28CFE9213F4F", MutatingProto) Self).Type
-  %initType =  init_existential_addr %alloc1 : $*MutatingProto, $@opened("66A6DAFC-AF78-11E7-8F3B-28CFE9213F4F", MutatingProto) Self
+  %openType = open_existential_metatype %1 : $@thick MutatingProto.Type to $@thick (@opened(4, MutatingProto) Self).Type
+  %initType =  init_existential_addr %alloc1 : $*MutatingProto, $@opened(4, MutatingProto) Self
   %alloc2 = alloc_stack $MutatingProto
   copy_addr %alloc1 to [init] %alloc2 : $*MutatingProto
-  %oeaddr = open_existential_addr mutable_access %alloc2 : $*MutatingProto to $*@opened("6E02DCF6-AF78-11E7-8F3B-28CFE9213F4F", MutatingProto) Self
-  %witmethod = witness_method $@opened("66A6DAFC-AF78-11E7-8F3B-28CFE9213F4F", MutatingProto) Self, #MutatingProto.mutatingMethod : <Self where Self : MutatingProto> (inout Self) -> () -> (), %openType : $@thick (@opened("66A6DAFC-AF78-11E7-8F3B-28CFE9213F4F", MutatingProto) Self).Type : $@convention(witness_method: MutatingProto) <τ_0_0 where τ_0_0 : MutatingProto> (@inout τ_0_0) -> ()
-  // CHECK: apply {{%.*}}<@opened("6E02DCF6-AF78-11E7-8F3B-28CFE9213F4F", any MutatingProto) Self>({{%.*}}) : $@convention(witness_method: MutatingProto) <τ_0_0 where τ_0_0 : MutatingProto> (@inout τ_0_0) -> () // type-defs
-  %apply = apply %witmethod<@opened("6E02DCF6-AF78-11E7-8F3B-28CFE9213F4F", MutatingProto) Self>(%oeaddr) : $@convention(witness_method: MutatingProto) <τ_0_0 where τ_0_0 : MutatingProto> (@inout τ_0_0) -> ()
+  %oeaddr = open_existential_addr mutable_access %alloc2 : $*MutatingProto to $*@opened(5, MutatingProto) Self
+  %witmethod = witness_method $@opened(4, MutatingProto) Self, #MutatingProto.mutatingMethod : <Self where Self : MutatingProto> (inout Self) -> () -> (), %openType : $@thick (@opened(4, MutatingProto) Self).Type : $@convention(witness_method: MutatingProto) <τ_0_0 where τ_0_0 : MutatingProto> (@inout τ_0_0) -> ()
+  // CHECK: apply {{%.*}}<@opened(5, any MutatingProto) Self>({{%.*}}) : $@convention(witness_method: MutatingProto) <τ_0_0 where τ_0_0 : MutatingProto> (@inout τ_0_0) -> () // type-defs
+  %apply = apply %witmethod<@opened(5, MutatingProto) Self>(%oeaddr) : $@convention(witness_method: MutatingProto) <τ_0_0 where τ_0_0 : MutatingProto> (@inout τ_0_0) -> ()
   dealloc_stack %alloc2 : $*MutatingProto
   dealloc_stack %alloc1 : $*MutatingProto
   %27 = tuple ()
@@ -568,6 +573,24 @@ bb0:
   %result = apply %converted(%metatype) : $@convention(thin) (@thick Derived.Type) -> ()
   %return = tuple ()
   return %return : $()
+}
+
+class GenC<T> {
+}
+
+sil @takeGenC : $@convention(thin) <τ_0_0> (@owned GenC<τ_0_0>) -> ()
+
+// CHECK-LABEL: sil [ossa] @convert_function_with_generic_arg :
+// CHECK:         [[C:%.*]] = convert_function
+// CHECK:         apply [[C]]
+// CHECK:       } // end sil function 'convert_function_with_generic_arg'
+sil [ossa] @convert_function_with_generic_arg : $@convention(thin) (@owned AnyObject) -> () {
+bb0(%0 : @owned $AnyObject):
+  %2 = function_ref @takeGenC : $@convention(thin) <τ_0_0> (@owned GenC<τ_0_0>) -> ()
+  %9 = convert_function %2 to $@convention(thin) (@owned AnyObject) -> ()
+  %30 = apply %9(%0) : $@convention(thin) (@owned AnyObject) -> ()
+  %r = tuple ()
+  return %r
 }
 
 sil shared [transparent] [thunk] @genericClosure : $@convention(thin) <T> (@in T) -> @out T {
@@ -963,15 +986,15 @@ bb2:
 // CHECK: bb0(%0 : $*any FakeProtocol):
 // CHECK-NEXT: [[OPEN:%.*]] = open_existential_addr immutable_access
 // CHECK-NEXT: [[FN:%.*]] = witness_method
-// CHECK-NEXT: apply [[FN]]<@opened("5DD6F3D0-808A-11E6-93A0-34363BD08DA0", any FakeProtocol) Self>([[OPEN]])
+// CHECK-NEXT: apply [[FN]]<@opened(6, any FakeProtocol) Self>([[OPEN]])
 // CHECK-NEXT: tuple
 // CHECK-NEXT: return
 sil @test_existential_partial_apply_apply : $@convention(thin) (@in any FakeProtocol) -> () {
 bb0(%0: $*FakeProtocol):
-  %o = open_existential_addr immutable_access %0 : $*any FakeProtocol to $*@opened("5DD6F3D0-808A-11E6-93A0-34363BD08DA0", any FakeProtocol) Self
-  %f1 = witness_method $@opened("5DD6F3D0-808A-11E6-93A0-34363BD08DA0", any FakeProtocol) Self, #FakeProtocol.requirement, %o : $*@opened("5DD6F3D0-808A-11E6-93A0-34363BD08DA0", any FakeProtocol) Self : $@convention(witness_method: FakeProtocol) <T where T : FakeProtocol> (@in_guaranteed T) -> ()
-  %pa = partial_apply %f1<@opened("5DD6F3D0-808A-11E6-93A0-34363BD08DA0", any FakeProtocol) Self>() : $@convention(witness_method: FakeProtocol) <T where T : FakeProtocol> (@in_guaranteed T) -> ()
-  %a1 = apply %pa(%o) : $@callee_owned (@in_guaranteed @opened("5DD6F3D0-808A-11E6-93A0-34363BD08DA0", any FakeProtocol) Self) -> ()
+  %o = open_existential_addr immutable_access %0 : $*any FakeProtocol to $*@opened(6, any FakeProtocol) Self
+  %f1 = witness_method $@opened(6, any FakeProtocol) Self, #FakeProtocol.requirement, %o : $*@opened(6, any FakeProtocol) Self : $@convention(witness_method: FakeProtocol) <T where T : FakeProtocol> (@in_guaranteed T) -> ()
+  %pa = partial_apply %f1<@opened(6, any FakeProtocol) Self>() : $@convention(witness_method: FakeProtocol) <T where T : FakeProtocol> (@in_guaranteed T) -> ()
+  %a1 = apply %pa(%o) : $@callee_owned (@in_guaranteed @opened(6, any FakeProtocol) Self) -> ()
 
   %r = tuple ()
   return %r : $()
@@ -1018,4 +1041,371 @@ bb3:
   strong_release %0 : ${ var Int64 }
   %rv = tuple()
   return %rv : $()
+}
+
+
+sil [_semantics "array.uninitialized"] [ossa] @adoptStorage : $@convention(thin) (@owned _ContiguousArrayStorage<Any>, Int) -> (@owned Array<Any>, UnsafeMutablePointer<Any>)
+
+// CHECK-LABEL: sil [ossa] @dont_remove_dead_adopt_storage :
+// CHECK-NOT:     destroy_value %
+// CHECK-LABEL: } // end sil function 'dont_remove_dead_adopt_storage'
+sil [ossa] @dont_remove_dead_adopt_storage : $@convention(thin) (Int) -> () {
+bb0(%0 : $Int):
+  %1 = integer_literal $Builtin.Word, 1
+  %2 = alloc_ref [tail_elems $Any * %1] $_ContiguousArrayStorage<Any>
+  %3 = function_ref @adoptStorage : $@convention(thin) (@owned _ContiguousArrayStorage<Any>, Int) -> (@owned Array<Any>, UnsafeMutablePointer<Any>)
+  %4 = apply %3(%2, %0) : $@convention(thin) (@owned _ContiguousArrayStorage<Any>, Int) -> (@owned Array<Any>, UnsafeMutablePointer<Any>)
+  // Array buffer is not initialized due to dead-end loop -> will lead to crash if buffer is destroyed here
+  br bb1
+bb1:
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb1
+
+bb3:
+  destroy_value [dead_end] %4
+  unreachable
+}
+
+sil @callOnceCapture : $@convention(thin) (Int, @owned @noescape @once @callee_owned (Int) -> ()) -> ()
+
+// Every apply of an on-stack closure that's called on more than one path is
+// combined with the closure's capture, which it consumes.
+//
+// CHECK-LABEL: sil @combine_once_closure_called_on_two_paths :
+// CHECK:         [[F:%.*]] = function_ref @callOnceCapture
+// CHECK-NOT:     partial_apply
+// CHECK:       bb1:
+// CHECK-NEXT:    apply [[F]](%2, %1)
+// CHECK:       bb2:
+// CHECK-NEXT:    apply [[F]](%2, %1)
+// CHECK-NOT:     dealloc_stack
+// CHECK-LABEL: } // end sil function 'combine_once_closure_called_on_two_paths'
+sil @combine_once_closure_called_on_two_paths : $@convention(thin) (Builtin.Int1, @owned @noescape @once @callee_owned (Int) -> (), Int) -> () {
+bb0(%0 : $Builtin.Int1, %1 : $@noescape @once @callee_owned (Int) -> (), %2 : $Int):
+  %3 = function_ref @callOnceCapture : $@convention(thin) (Int, @owned @noescape @once @callee_owned (Int) -> ()) -> ()
+  %4 = partial_apply [on_stack] [called_once] %3(%1) : $@convention(thin) (Int, @owned @noescape @once @callee_owned (Int) -> ()) -> ()
+  cond_br %0, bb1, bb2
+
+bb1:
+  %6 = apply %4(%2) : $@noescape @once @callee_owned (Int) -> ()
+  br bb3
+
+bb2:
+  %8 = apply %4(%2) : $@noescape @once @callee_owned (Int) -> ()
+  br bb3
+
+bb3:
+  dealloc_stack %4 : $@noescape @once @callee_owned (Int) -> ()
+  %11 = tuple ()
+  return %11 : $()
+}
+
+sil @callNoncopyableCapture : $@convention(thin) (Int, @owned NonCopyableStruct) -> ()
+
+// The same for an at-most-once closure, which is deleted with its release once
+// both of its applies are combined.
+//
+// CHECK-LABEL: sil @combine_at_most_once_closure_called_on_two_paths :
+// CHECK:         [[F:%.*]] = function_ref @callNoncopyableCapture
+// CHECK-NOT:     partial_apply
+// CHECK:       bb1:
+// CHECK-NEXT:    apply [[F]](%2, %1)
+// CHECK:       bb2:
+// CHECK-NEXT:    apply [[F]](%2, %1)
+// CHECK-NOT:     {{strong_release|release_value|dealloc_stack}}
+// CHECK-LABEL: } // end sil function 'combine_at_most_once_closure_called_on_two_paths'
+sil @combine_at_most_once_closure_called_on_two_paths : $@convention(thin) (Builtin.Int1, @owned NonCopyableStruct, Int) -> () {
+bb0(%0 : $Builtin.Int1, %1 : $NonCopyableStruct, %2 : $Int):
+  %3 = function_ref @callNoncopyableCapture : $@convention(thin) (Int, @owned NonCopyableStruct) -> ()
+  %4 = partial_apply [callee_guaranteed] [on_stack] [called_at_most_once] %3(%1) : $@convention(thin) (Int, @owned NonCopyableStruct) -> ()
+  cond_br %0, bb1, bb2
+
+bb1:
+  %6 = apply %4(%2) : $@noescape @callable(once) @callee_guaranteed (Int) -> ()
+  br bb3
+
+bb2:
+  %8 = apply %4(%2) : $@noescape @callable(once) @callee_guaranteed (Int) -> ()
+  br bb3
+
+bb3:
+  strong_release %4 : $@noescape @callable(once) @callee_guaranteed (Int) -> ()
+  dealloc_stack %4 : $@noescape @callable(once) @callee_guaranteed (Int) -> ()
+  %12 = tuple ()
+  return %12 : $()
+}
+
+// The same, except that the second apply is behind a conversion that
+// SILCombine only removes later. Both applies need the noncopyable capture, so
+// neither is combined until both can be.
+//
+// CHECK-LABEL: sil @combine_at_most_once_closure_called_on_two_paths_one_converted :
+// CHECK:         [[F:%.*]] = function_ref @callNoncopyableCapture
+// CHECK-NOT:     partial_apply
+// CHECK:       bb1:
+// CHECK-NEXT:    apply [[F]](%2, %1)
+// CHECK:       bb2:
+// CHECK-NEXT:    apply [[F]](%2, %1)
+// CHECK-NOT:     undef
+// CHECK-LABEL: } // end sil function 'combine_at_most_once_closure_called_on_two_paths_one_converted'
+sil @combine_at_most_once_closure_called_on_two_paths_one_converted : $@convention(thin) (Builtin.Int1, @owned NonCopyableStruct, Int) -> () {
+bb0(%0 : $Builtin.Int1, %1 : $NonCopyableStruct, %2 : $Int):
+  %3 = function_ref @callNoncopyableCapture : $@convention(thin) (Int, @owned NonCopyableStruct) -> ()
+  %4 = partial_apply [callee_guaranteed] [on_stack] [called_at_most_once] %3(%1) : $@convention(thin) (Int, @owned NonCopyableStruct) -> ()
+  cond_br %0, bb1, bb2
+
+bb1:
+  %6 = apply %4(%2) : $@noescape @callable(once) @callee_guaranteed (Int) -> ()
+  br bb3
+
+bb2:
+  %8 = convert_function %4 : $@noescape @callable(once) @callee_guaranteed (Int) -> () to $@noescape @callable(once) @callee_guaranteed @substituted <τ_0_0> (τ_0_0) -> () for <Int>
+  %9 = apply %8(%2) : $@noescape @callable(once) @callee_guaranteed @substituted <τ_0_0> (τ_0_0) -> () for <Int>
+  br bb3
+
+bb3:
+  strong_release %4 : $@noescape @callable(once) @callee_guaranteed (Int) -> ()
+  dealloc_stack %4 : $@noescape @callable(once) @callee_guaranteed (Int) -> ()
+  %12 = tuple ()
+  return %12 : $()
+}
+
+// A callee-guaranteed closure that another function takes isn't deleted, so
+// its call isn't combined, because the combined call would take the
+// noncopyable capture from it.
+//
+// CHECK-LABEL: sil @dont_combine_at_most_once_guaranteed_closure_called_or_forwarded :
+// CHECK:         [[CLOSURE:%.*]] = partial_apply [callee_guaranteed] [on_stack] [called_at_most_once]
+// CHECK:       bb1:
+// CHECK-NEXT:    apply [[CLOSURE]](%2)
+// CHECK:       bb2:
+// CHECK:         apply {{%.*}}([[CLOSURE]])
+// CHECK-NOT:     undef
+// CHECK-LABEL: } // end sil function 'dont_combine_at_most_once_guaranteed_closure_called_or_forwarded'
+sil @dont_combine_at_most_once_guaranteed_closure_called_or_forwarded : $@convention(thin) (Builtin.Int1, @owned NonCopyableStruct, Int) -> () {
+bb0(%0 : $Builtin.Int1, %1 : $NonCopyableStruct, %2 : $Int):
+  %3 = function_ref @callNoncopyableCapture : $@convention(thin) (Int, @owned NonCopyableStruct) -> ()
+  %4 = partial_apply [callee_guaranteed] [on_stack] [called_at_most_once] %3(%1) : $@convention(thin) (Int, @owned NonCopyableStruct) -> ()
+  cond_br %0, bb1, bb2
+
+bb1:
+  %6 = apply %4(%2) : $@noescape @callable(once) @callee_guaranteed (Int) -> ()
+  br bb3
+
+bb2:
+  %8 = function_ref @takeGuaranteedAtMostOnceClosure : $@convention(thin) (@guaranteed @noescape @callable(once) @callee_guaranteed (Int) -> ()) -> ()
+  %9 = apply %8(%4) : $@convention(thin) (@guaranteed @noescape @callable(once) @callee_guaranteed (Int) -> ()) -> ()
+  br bb3
+
+bb3:
+  strong_release %4 : $@noescape @callable(once) @callee_guaranteed (Int) -> ()
+  dealloc_stack %4 : $@noescape @callable(once) @callee_guaranteed (Int) -> ()
+  %13 = tuple ()
+  return %13 : $()
+}
+
+sil @takeGuaranteedAtMostOnceClosure : $@convention(thin) (@guaranteed @noescape @callable(once) @callee_guaranteed (Int) -> ()) -> ()
+
+sil @callAtMostOnceKlassCapture : $@convention(thin) (Int, @owned Klass) -> ()
+
+// The context of an on-stack at-most-once closure owns a copyable capture that
+// the closure consumes, so the combined apply consumes a copy of it, and the
+// context's reference is released when the closure is deleted.
+//
+// CHECK-LABEL: sil @combine_at_most_once_closure_owned_capture :
+// CHECK-NOT:     strong_release
+// CHECK:         [[F:%.*]] = function_ref @callAtMostOnceKlassCapture
+// CHECK-NEXT:    strong_retain %0
+// CHECK-NEXT:    apply [[F]](%1, %0)
+// CHECK-NEXT:    strong_release %0
+// CHECK-NEXT:    tuple ()
+// CHECK-LABEL: } // end sil function 'combine_at_most_once_closure_owned_capture'
+sil @combine_at_most_once_closure_owned_capture : $@convention(thin) (@owned Klass, Int) -> () {
+bb0(%0 : $Klass, %1 : $Int):
+  %2 = function_ref @callAtMostOnceKlassCapture : $@convention(thin) (Int, @owned Klass) -> ()
+  %3 = partial_apply [callee_guaranteed] [on_stack] [called_at_most_once] %2(%0) : $@convention(thin) (Int, @owned Klass) -> ()
+  %4 = apply %3(%1) : $@noescape @callable(once) @callee_guaranteed (Int) -> ()
+  strong_release %3 : $@noescape @callable(once) @callee_guaranteed (Int) -> ()
+  dealloc_stack %3 : $@noescape @callable(once) @callee_guaranteed (Int) -> ()
+  %8 = tuple ()
+  return %8 : $()
+}
+
+sil @callOnceKlassCapture : $@convention(thin) (Int, @owned Klass) -> ()
+
+// The same for an exactly-once closure.
+//
+// CHECK-LABEL: sil @combine_once_closure_owned_capture :
+// CHECK-NOT:     strong_release
+// CHECK:         [[F:%.*]] = function_ref @callOnceKlassCapture
+// CHECK-NEXT:    strong_retain %0
+// CHECK-NEXT:    apply [[F]](%1, %0)
+// CHECK-NEXT:    strong_release %0
+// CHECK-NEXT:    tuple ()
+// CHECK-LABEL: } // end sil function 'combine_once_closure_owned_capture'
+sil @combine_once_closure_owned_capture : $@convention(thin) (@owned Klass, Int) -> () {
+bb0(%0 : $Klass, %1 : $Int):
+  %2 = function_ref @callOnceKlassCapture : $@convention(thin) (Int, @owned Klass) -> ()
+  %3 = partial_apply [callee_guaranteed] [on_stack] [called_once] %2(%0) : $@convention(thin) (Int, @owned Klass) -> ()
+  %4 = apply %3(%1) : $@noescape @once @callee_guaranteed (Int) -> ()
+  strong_release %3 : $@noescape @once @callee_guaranteed (Int) -> ()
+  dealloc_stack %3 : $@noescape @once @callee_guaranteed (Int) -> ()
+  %8 = tuple ()
+  return %8 : $()
+}
+
+sil @atMostOnceClosureFun : $@convention(thin) (Int) -> Int
+sil @atMostOnceResultThunk : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> Int) -> @out Int
+
+// The thunk, which its call consumes, is released through a
+// convert_escape_to_noescape on the other path. The call is combined, and the
+// thunk's capture is released on that path instead.
+//
+// CHECK-LABEL: sil @combine_consumed_closure_released_through_noescape_conversion :
+// CHECK:         [[NOESCAPE:%.*]] = convert_escape_to_noescape
+// CHECK-NOT:     partial_apply
+// CHECK:         [[THUNK:%.*]] = function_ref @atMostOnceResultThunk
+// CHECK-NOT:     partial_apply
+// CHECK:       bb1:
+// CHECK:         apply [[THUNK]]({{%.*}}, [[NOESCAPE]])
+// CHECK:       bb2:
+// CHECK-NEXT:    strong_release [[NOESCAPE]]
+// CHECK:       } // end sil function 'combine_consumed_closure_released_through_noescape_conversion'
+sil @combine_consumed_closure_released_through_noescape_conversion : $@convention(thin) (Int, Builtin.Int1) -> () {
+bb0(%0 : $Int, %1 : $Builtin.Int1):
+  %2 = function_ref @atMostOnceClosureFun : $@convention(thin) (Int) -> Int
+  %3 = partial_apply [called_at_most_once] %2(%0) : $@convention(thin) (Int) -> Int
+  %4 = convert_escape_to_noescape %3 : $@callable(once) @callee_owned () -> Int to $@noescape @callable(once) @callee_owned () -> Int
+  %5 = function_ref @atMostOnceResultThunk : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> Int) -> @out Int
+  %6 = partial_apply [called_at_most_once] %5(%4) : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> Int) -> @out Int
+  cond_br %1, bb1, bb2
+
+bb1:
+  %8 = alloc_stack $Int
+  %9 = apply %6(%8) : $@callable(once) @callee_owned () -> @out Int
+  dealloc_stack %8 : $*Int
+  br bb3
+
+bb2:
+  %12 = convert_escape_to_noescape %6 : $@callable(once) @callee_owned () -> @out Int to $@noescape @callable(once) @callee_owned () -> @out Int
+  strong_release %12 : $@noescape @callable(once) @callee_owned () -> @out Int
+  br bb3
+
+bb3:
+  %15 = tuple ()
+  return %15 : $()
+}
+
+sil @callOnceBorrowedKlassCapture : $@convention(thin) (Int, @guaranteed Klass) -> ()
+
+// The context of an exactly-once closure borrows a capture that the closure
+// doesn't consume, so the combined apply uses the capture directly, without a
+// copy or a release.
+//
+// CHECK-LABEL: sil @combine_once_closure_borrowed_capture :
+// CHECK:         [[F:%.*]] = function_ref @callOnceBorrowedKlassCapture
+// CHECK-NEXT:    apply [[F]](%1, %0)
+// CHECK-NEXT:    tuple ()
+// CHECK-LABEL: } // end sil function 'combine_once_closure_borrowed_capture'
+sil @combine_once_closure_borrowed_capture : $@convention(thin) (@guaranteed Klass, Int) -> () {
+bb0(%0 : $Klass, %1 : $Int):
+  %2 = function_ref @callOnceBorrowedKlassCapture : $@convention(thin) (Int, @guaranteed Klass) -> ()
+  %3 = partial_apply [callee_guaranteed] [on_stack] [called_once] %2(%0) : $@convention(thin) (Int, @guaranteed Klass) -> ()
+  %4 = apply %3(%1) : $@noescape @once @callee_guaranteed (Int) -> ()
+  strong_release %3 : $@noescape @once @callee_guaranteed (Int) -> ()
+  dealloc_stack %3 : $@noescape @once @callee_guaranteed (Int) -> ()
+  %8 = tuple ()
+  return %8 : $()
+}
+
+sil @consumeNoncopyableCapture : $@convention(thin) (@owned NonCopyableStruct) -> ()
+sil @borrowKlassCapture : $@convention(thin) (@guaranteed Klass) -> ()
+sil @takeAtMostOnceClosure : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> ()) -> ()
+
+// The call of an at-most-once closure consumes it, so after its call is
+// combined, the closure is deleted, and the path that dropped the closure
+// releases the capture instead.
+//
+// CHECK-LABEL: sil @combine_at_most_once_closure_called_or_dropped :
+// CHECK:         [[F:%.*]] = function_ref @consumeNoncopyableCapture
+// CHECK-NOT:     partial_apply
+// CHECK:       bb1:
+// CHECK-NEXT:    apply [[F]](%1)
+// CHECK:       bb2:
+// CHECK-NEXT:    release_value %1
+// CHECK-NOT:     {{strong_release|dealloc_stack}}
+// CHECK-LABEL: } // end sil function 'combine_at_most_once_closure_called_or_dropped'
+sil @combine_at_most_once_closure_called_or_dropped : $@convention(thin) (Builtin.Int1, @owned NonCopyableStruct) -> () {
+bb0(%0 : $Builtin.Int1, %1 : $NonCopyableStruct):
+  %2 = function_ref @consumeNoncopyableCapture : $@convention(thin) (@owned NonCopyableStruct) -> ()
+  %3 = partial_apply [on_stack] [called_at_most_once] %2(%1) : $@convention(thin) (@owned NonCopyableStruct) -> ()
+  cond_br %0, bb1, bb2
+
+bb1:
+  %5 = apply %3() : $@noescape @callable(once) @callee_owned () -> ()
+  br bb3
+
+bb2:
+  strong_release %3 : $@noescape @callable(once) @callee_owned () -> ()
+  br bb3
+
+bb3:
+  dealloc_stack %3 : $@noescape @callable(once) @callee_owned () -> ()
+  %10 = tuple ()
+  return %10 : $()
+}
+
+// The closure outlives a combined call if another function takes it, so its
+// call isn't combined, because the call would need a copy of the noncopyable
+// capture.
+//
+// CHECK-LABEL: sil @dont_combine_at_most_once_closure_called_or_forwarded :
+// CHECK:         [[CLOSURE:%.*]] = partial_apply [on_stack] [called_at_most_once]
+// CHECK:       bb1:
+// CHECK-NEXT:    apply [[CLOSURE]]()
+// CHECK:       bb2:
+// CHECK:         apply {{%.*}}([[CLOSURE]])
+// CHECK-LABEL: } // end sil function 'dont_combine_at_most_once_closure_called_or_forwarded'
+sil @dont_combine_at_most_once_closure_called_or_forwarded : $@convention(thin) (Builtin.Int1, @owned NonCopyableStruct) -> () {
+bb0(%0 : $Builtin.Int1, %1 : $NonCopyableStruct):
+  %2 = function_ref @consumeNoncopyableCapture : $@convention(thin) (@owned NonCopyableStruct) -> ()
+  %3 = partial_apply [on_stack] [called_at_most_once] %2(%1) : $@convention(thin) (@owned NonCopyableStruct) -> ()
+  cond_br %0, bb1, bb2
+
+bb1:
+  %5 = apply %3() : $@noescape @callable(once) @callee_owned () -> ()
+  br bb3
+
+bb2:
+  %7 = function_ref @takeAtMostOnceClosure : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> ()) -> ()
+  %8 = apply %7(%3) : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> ()) -> ()
+  br bb3
+
+bb3:
+  dealloc_stack %3 : $@noescape @callable(once) @callee_owned () -> ()
+  %11 = tuple ()
+  return %11 : $()
+}
+
+// An escaping closure's context owns each capture. The combined call only
+// borrows the capture, so it's released after the call, where the call would
+// release it with the closure, and it needs no copy.
+//
+// CHECK-LABEL: sil @combine_escaping_at_most_once_closure :
+// CHECK:         [[F:%.*]] = function_ref @borrowKlassCapture
+// CHECK-NOT:     partial_apply
+// CHECK-NOT:     strong_retain
+// CHECK:         apply [[F]](%0)
+// CHECK-NEXT:    strong_release %0
+// CHECK-NEXT:    tuple ()
+// CHECK-LABEL: } // end sil function 'combine_escaping_at_most_once_closure'
+sil @combine_escaping_at_most_once_closure : $@convention(thin) (@owned Klass) -> () {
+bb0(%0 : $Klass):
+  %1 = function_ref @borrowKlassCapture : $@convention(thin) (@guaranteed Klass) -> ()
+  %2 = partial_apply [called_at_most_once] %1(%0) : $@convention(thin) (@guaranteed Klass) -> ()
+  %3 = apply %2() : $@callable(once) @callee_owned () -> ()
+  %4 = tuple ()
+  return %4 : $()
 }

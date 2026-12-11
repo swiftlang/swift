@@ -17,7 +17,6 @@
 #define SWIFT_SEMA_TYPECHECKMACROS_H
 
 #include "swift/AST/Attr.h"
-#include "swift/AST/ConcreteDeclRef.h"
 #include "swift/AST/Type.h"
 
 /// Prefix used for the names of macro expansion buffers, to replace the
@@ -93,6 +92,17 @@ bool accessorMacroIntroducesInitAccessor(
 /// to the declaration kind of \c attachedTo.
 bool isInvalidAttachedMacro(MacroRole role,
                             Decl *attachedTo);
+
+/// If \p decl is a safe-interop `@c @implementation` (its signature uses
+/// safe-interop types), run the safe-mode processing: match the imported C
+/// declaration, synthesize and attach the `@_AddSafeFFImplPeer` peer macro
+/// invocation, and disable the corresponding `@_SwiftifyImport`-generated peer
+/// overload.
+///
+/// The sole caller is `ExpandPeerMacroRequest::evaluate`, whose cached result
+/// makes this run exactly once per decl (before peer-macro lookup inspects the
+/// attached macros), so no separate run-once guard is required.
+void attachSafeFFImplPeerMacroIfNeeded(Decl *decl);
 
 } // end namespace swift
 

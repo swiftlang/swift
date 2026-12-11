@@ -21,7 +21,6 @@
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/GenericEnvironment.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/ClangImporter/ClangImporter.h"
 
 using namespace swift;
@@ -138,6 +137,19 @@ static void checkInvertibleConformanceCommon(DeclContext *dc,
 
   bool hasExplicitInverse = inverses.contains(ip);
 
+  // If Copyable implies Deinitable, then `~Deinitable` requires `~Copyable`.
+  if (ip == InvertibleProtocolKind::Copyable &&
+      ctx.LangOpts.hasFeature(Feature::NondeinitableTypes) &&
+      isa<StructDecl, EnumDecl>(nominalDecl) &&
+      inverses.contains(InvertibleProtocolKind::Deinitable) &&
+      !hasExplicitInverse &&
+      InverseRequirement::copyableImpliesDeinitable(ctx)) {
+    ctx.Diags.diagnose(nominalDecl->getLoc(),
+                       diag::deinitable_nominal_inverse_requires_noncopyable,
+                       nominalDecl);
+    return;
+  }
+
   bool hasUnconditionalConformance = conformance.isAbstract();
   SourceLoc conformanceLoc = nominalDecl->getLoc();
 
@@ -154,6 +166,10 @@ static void checkInvertibleConformanceCommon(DeclContext *dc,
           ctx.Diags.diagnose(conformanceLoc,
                              diag::invertible_conformance_other_source_file,
                              getInvertibleProtocolKindName(ip), nominalDecl);
+
+          // Skip further work to avoid asking for stored properties of
+          // resilient types.
+          return;
         }
       }
 
@@ -203,10 +219,10 @@ static void checkInvertibleConformanceCommon(DeclContext *dc,
   }
   assert(!conformance.isPack() && "not handled");
 
-  if (!isa<ClassDecl>(nominalDecl) ||
-      ctx.LangOpts.hasFeature(Feature::MoveOnlyClasses)) {
-    // If the inheritance clause contains ~Copyable, reject an unconditional
-    // conformance to Copyable.
+  auto *classDecl = dyn_cast<ClassDecl>(nominalDecl);
+  if (!classDecl || classDecl->canSuppressInvertible(ip)) {
+    // If the inheritance clause contains ~IP, reject an unconditional
+    // conformance to IP.
     if (hasExplicitInverse && hasUnconditionalConformance) {
       ctx.Diags.diagnose(conformanceLoc,
                          diag::inverse_but_also_conforms,
@@ -214,11 +230,14 @@ static void checkInvertibleConformanceCommon(DeclContext *dc,
     }
   }
 
-  // All classes can store noncopyable/nonescaping values.
-  if (isa<ClassDecl>(nominalDecl))
+  // All classes can store noncopyable/nonescaping values, but a class destroys
+  // its stored properties implicitly, so they must be Deinitable.
+  if (classDecl && ip != InvertibleProtocolKind::Deinitable)
     return;
 
-  bool canAddInverse = !hasExplicitInverse && !hasUnconditionalConformance;
+  // Nothing can suppress Deinitable yet.
+  bool canAddInverse = !hasExplicitInverse && !hasUnconditionalConformance &&
+                       ip != InvertibleProtocolKind::Deinitable;
 
   // A deinit prevents a struct or enum from conforming to Copyable.
   if (ip == InvertibleProtocolKind::Copyable) {
@@ -253,11 +272,15 @@ static void checkInvertibleConformanceCommon(DeclContext *dc,
       // For a type conforming to IP, ensure that the storage conforms to IP.
       switch (IP) {
       case InvertibleProtocolKind::Copyable:
-        if (!type->isNoncopyable())
+        if (type->isCopyable())
           return false;
         break;
       case InvertibleProtocolKind::Escapable:
         if (type->isEscapable())
+          return false;
+        break;
+      case InvertibleProtocolKind::Deinitable:
+        if (type->isDeinitable())
           return false;
         break;
       }
@@ -294,6 +317,12 @@ void swift::checkEscapableConformance(DeclContext *dc,
                                    InvertibleProtocolKind::Escapable);
 }
 
+void swift::checkDeinitableConformance(DeclContext *dc,
+                                       ProtocolConformanceRef conformance) {
+  checkInvertibleConformanceCommon(dc, conformance,
+                                   InvertibleProtocolKind::Deinitable);
+}
+
 void swift::checkCopyableConformance(DeclContext *dc,
                                      ProtocolConformanceRef conformance) {
   checkInvertibleConformanceCommon(dc, conformance,
@@ -306,7 +335,7 @@ bool StorageVisitor::visit(NominalTypeDecl *nominal, DeclContext *dc) {
   // Walk the stored properties of classes and structs.
   if (isa<StructDecl>(nominal) || isa<ClassDecl>(nominal)) {
     for (auto property : nominal->getStoredProperties()) {
-      auto propertyType = dc->mapTypeIntoContext(
+      auto propertyType = dc->mapTypeIntoEnvironment(
           property->getValueInterfaceType());
       if ((*this)(property, propertyType))
         return true;
@@ -343,7 +372,7 @@ bool StorageVisitor::visit(NominalTypeDecl *nominal, DeclContext *dc) {
           continue;
 
         // Check that the associated value type is Sendable.
-        auto elementType = dc->mapTypeIntoContext(
+        auto elementType = dc->mapTypeIntoEnvironment(
             element->getPayloadInterfaceType());
         if ((*this)(element, elementType))
           return true;
@@ -355,4 +384,26 @@ bool StorageVisitor::visit(NominalTypeDecl *nominal, DeclContext *dc) {
 
   assert(!isa<ProtocolDecl>(nominal) || !isa<BuiltinTupleDecl>(nominal));
   return false;
+}
+
+bool swift::diagnoseUnsupportedTupleElement(Type eltTy, SourceLoc loc,
+                                           ASTContext &ctx) {
+  // Tuples with noncopyable elements aren't supported yet.
+  if (!ctx.LangOpts.hasFeature(Feature::MoveOnlyTuples)) {
+    if (eltTy->isNoncopyable()) {
+      ctx.Diags.diagnose(loc, diag::tuple_move_only_not_supported, eltTy);
+      return true;
+    }
+
+    // If Copyable implies Deinitable, then a Copyable element is Deinitable.
+    if (InverseRequirement::copyableImpliesDeinitable(ctx))
+      return false;
+  }
+
+  // A tuple destroys its elements implicitly, so they must be Deinitable.
+  if (eltTy->isDeinitable())
+    return false;
+
+  ctx.Diags.diagnose(loc, diag::tuple_nondeinitable_element, eltTy);
+  return true;
 }

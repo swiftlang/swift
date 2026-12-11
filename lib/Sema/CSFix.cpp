@@ -23,8 +23,6 @@
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/Type.h"
 #include "swift/AST/Types.h"
-#include "swift/AST/ExistentialLayout.h"
-#include "swift/AST/RequirementSignature.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/Basic/Version.h"
@@ -32,6 +30,7 @@
 #include "swift/Sema/ConstraintSystem.h"
 #include "swift/Sema/CSFix.h"
 #include "swift/Sema/OverloadChoice.h"
+#include "swift/Sema/TypeVariableType.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/Support/raw_ostream.h"
 #include <string>
@@ -55,6 +54,7 @@ std::optional<ScoreKind> ConstraintFix::impact() const {
   case FixBehavior::Suppress:
     return std::nullopt;
   }
+  llvm_unreachable("covered switch");
 }
 
 ASTNode ConstraintFix::getAnchor() const { return getLocator()->getAnchor(); }
@@ -142,27 +142,28 @@ bool TreatRValueAsLValue::diagnose(const Solution &solution,
   return failure.diagnose(asNote);
 }
 
-unsigned TreatRValueAsLValue::assessImpact(ConstraintSystem &cs,
-                                           ConstraintLocator *atLoc) {
-    // Results of calls can never be l-value.
-    unsigned impact = isExpr<CallExpr>(atLoc->getAnchor()) ? 2 : 1;
-    // An overload choice that isn't settable is least interesting for
-    // diagnosis.
-    auto *calleeLoc = cs.getCalleeLocator(atLoc, /*lookThroughApply=*/false);
-    if (auto overload = cs.findSelectedOverloadFor(calleeLoc)) {
-      if (auto *var = dyn_cast_or_null<AbstractStorageDecl>(
-              overload->choice.getDeclOrNull())) {
-        impact += !var->isSettableInSwift(cs.DC) ? 1 : 0;
-      } else {
-        impact += 1;
-      }
+FixImpact TreatRValueAsLValue::assessImpact(ConstraintSystem &cs,
+                                            ConstraintLocator *atLoc) {
+  // Results of calls can never be l-value.
+  auto impact = isExpr<CallExpr>(atLoc->getAnchor()) ? FixImpact::TypeMismatch
+                                                     : FixImpact::Mismatch;
+  // An overload choice that isn't settable is least interesting for
+  // diagnosis.
+  auto *calleeLoc = cs.getCalleeLocator(atLoc, /*lookThroughApply=*/false);
+  if (auto overload = cs.findSelectedOverloadFor(calleeLoc)) {
+    if (auto *var = dyn_cast_or_null<AbstractStorageDecl>(
+            overload->choice.getDeclOrNull())) {
+      impact += !var->isSettableInSwift(cs.DC) ? 1 : 0;
+    } else {
+      impact += 1;
     }
+  }
 
-    // This is extra impactful if location has other issues.
-    if (cs.hasFixFor(atLoc) || cs.hasFixFor(calleeLoc))
-      impact += 2;
+  // This is extra impactful if location has other issues.
+  if (cs.hasFixFor(atLoc) || cs.hasFixFor(calleeLoc))
+    impact += FixImpact::TypeMismatch;
 
-    return impact;
+  return impact;
 }
 
 TreatRValueAsLValue *TreatRValueAsLValue::create(ConstraintSystem &cs,
@@ -184,15 +185,28 @@ bool CoerceToCheckedCast::diagnose(const Solution &solution,
 CoerceToCheckedCast *CoerceToCheckedCast::attempt(ConstraintSystem &cs,
                                                   Type fromType, Type toType,
                                                   bool useConditionalCast,
-                                                  ConstraintLocator *locator) {
-  // If any of the types have type variables or placeholders, don't add the fix.
+                                                  ConstraintLocatorBuilder locator) {
+  // If any of the types have type variables or holes, don't add the fix.
   // `typeCheckCheckedCast` doesn't support checking such types.
-  if (fromType->hasTypeVariableOrPlaceholder() ||
-      toType->hasTypeVariableOrPlaceholder()) {
+  if (fromType->hasTypeVariableOrHole() || toType->hasTypeVariableOrHole()) {
     return nullptr;
   }
 
-  auto anchor = locator->getAnchor();
+  // FIXME: Is there a better way of doing this? trySimplifyToExpr() returns
+  // the operand, not the CoerceExpr itself.
+  SmallVector<LocatorPathElt, 4> pathBuffer;
+  auto anchor = locator.getLocatorParts(pathBuffer);
+
+  if (!pathBuffer.empty() &&
+      pathBuffer.back().is<LocatorPathElt::CoercionOperand>()) {
+    pathBuffer.pop_back();
+  }
+
+  ArrayRef<LocatorPathElt> path = pathBuffer;
+
+  SourceRange range;
+  simplifyLocator(anchor, path, range);
+
   if (auto *assignExpr = getAsExpr<AssignExpr>(anchor))
     anchor = assignExpr->getSrc();
   auto *coerceExpr = getAsExpr<CoerceExpr>(anchor);
@@ -207,7 +221,8 @@ CoerceToCheckedCast *CoerceToCheckedCast::attempt(ConstraintSystem &cs,
     return nullptr;
 
   return new (cs.getAllocator())
-      CoerceToCheckedCast(cs, fromType, toType, useConditionalCast, locator);
+      CoerceToCheckedCast(cs, fromType, toType, useConditionalCast,
+                          cs.getConstraintLocator(locator));
 }
 
 bool TreatArrayLiteralAsDictionary::diagnose(const Solution &solution,
@@ -253,6 +268,123 @@ TreatArrayLiteralAsDictionary::attempt(ConstraintSystem &cs, Type dictionaryTy,
       TreatArrayLiteralAsDictionary(cs, dictionaryTy, arrayTy, arrayLoc);
 }
 
+bool TreatArrayLiteralAsTuple::diagnose(const Solution &solution,
+                                             bool asNote) const {
+  ArrayLiteralToTupleConversionFailure failure(solution,
+                                               getToType(), getFromType(),
+                                               getLocator());
+  return failure.diagnose(asNote);
+}
+
+TreatArrayLiteralAsTuple *
+TreatArrayLiteralAsTuple::attempt(ConstraintSystem &cs, Type tupleTy,
+                                  Type arrayTy,
+                                  ConstraintLocator *locator) {
+  if (!arrayTy->isArray())
+    return nullptr;
+
+  // Determine the ArrayExpr from the locator.
+  auto *expr = getAsExpr(simplifyLocatorToAnchor(locator));
+  if (!expr)
+    return nullptr;
+
+  if (auto *AE = dyn_cast<AssignExpr>(expr))
+    expr = AE->getSrc();
+
+  auto *arrayExpr = dyn_cast<ArrayExpr>(expr);
+  if (!arrayExpr)
+    return nullptr;
+
+  // This fix only applies if the array is used as a correctly-sized
+  // homogeneous tuple.
+  auto unwrappedTuple = tupleTy->lookThroughAllOptionalTypes();
+  if (unwrappedTuple->isTypeVariableOrMember())
+    return nullptr;
+
+  auto castedTupleTy = unwrappedTuple->getAs<TupleType>();
+  if (!castedTupleTy || !castedTupleTy->isHomogeneous() ||
+        castedTupleTy->getNumElements() != arrayExpr->getNumElements())
+    return nullptr;
+
+  auto arrayLoc = cs.getConstraintLocator(arrayExpr);
+  return new (cs.getAllocator())
+      TreatArrayLiteralAsTuple(cs, tupleTy, arrayTy, arrayLoc);
+}
+
+bool TreatTupleAsArrayLiteral::diagnose(const Solution &solution,
+                                             bool asNote) const {
+  TupleToArrayConversionFailure failure(solution, getToType(), getFromType(),
+                                        getLocator());
+  return failure.diagnose(asNote);
+}
+
+static std::optional<std::pair<Type, std::optional<uint64_t>>>
+getArrayLiteralInfo(CanType arrayTy) {
+  // Special-case InlineArray
+  if (auto arraySize = arrayTy->getInlineArrayCount())
+    return std::make_pair(arrayTy->getInlineArrayElementType(),
+                          arraySize->getLimitedValue());
+
+  ASTContext &ctx = arrayTy->getASTContext();
+
+  auto *proto = ctx.getProtocol(KnownProtocolKind::ExpressibleByArrayLiteral);
+  if (!proto)
+    return std::nullopt;
+
+  auto conformance = swift::lookupConformance(arrayTy, proto);
+  if (!conformance)
+    return std::nullopt;
+
+  auto elemTy = conformance.getTypeWitnessByName(ctx.Id_ArrayLiteralElement);
+  return std::make_pair(elemTy, std::nullopt);
+}
+
+TreatTupleAsArrayLiteral *
+TreatTupleAsArrayLiteral::attempt(ConstraintSystem &cs, Type arrayTy,
+                                  Type tupleTy,
+                                  ConstraintLocator *locator) {
+  // The tuple produced must be homogeneous.
+  auto castedTupleTy = tupleTy->getAs<TupleType>();
+  if (!castedTupleTy || !castedTupleTy->isHomogeneous())
+    return nullptr;
+
+  // Determine the ArrayExpr from the locator.
+  auto *expr = getAsExpr(simplifyLocatorToAnchor(locator));
+  if (!expr)
+    return nullptr;
+
+  if (auto *AE = dyn_cast<AssignExpr>(expr))
+    expr = AE->getSrc();
+
+  auto *tupleExpr = dyn_cast<TupleExpr>(expr);
+  if (!tupleExpr)
+    return nullptr;
+
+  // The fix only applies if the tuple is used as an array.
+  auto unwrappedArray = arrayTy->lookThroughAllOptionalTypes();
+  if (unwrappedArray->isTypeVariableOrMember() || arrayTy->is<HoleType>())
+    return nullptr;
+
+  auto arrayInfo = getArrayLiteralInfo(unwrappedArray->getCanonicalType());
+  if (!arrayInfo)
+    return nullptr;
+
+  // If we expected `[(T, T)]` and got `(T, T)` instead, the fix might be to
+  // wrap the tuple in a collection, not to turn the tuple into an array
+  // literal. Bail out so we can choose a more general fix.
+  if (auto elemTupleTy = arrayInfo->first->getAs<TupleType>())
+    if (elemTupleTy->getNumElements() == castedTupleTy->getNumElements())
+      return nullptr;
+
+  // If the array is fixed-size, its count must match the tuple's arity.
+  if (arrayInfo->second && arrayInfo->second != castedTupleTy->getNumElements())
+    return nullptr;
+
+  auto tupleLoc = cs.getConstraintLocator(tupleExpr);
+  return new (cs.getAllocator())
+      TreatTupleAsArrayLiteral(cs, arrayTy, tupleTy, tupleLoc);
+}
+
 bool MarkExplicitlyEscaping::diagnose(const Solution &solution,
                                       bool asNote) const {
   AttributedFuncToTypeConversionFailure failure(
@@ -295,7 +427,7 @@ getConcurrencyFixBehavior(ConstraintSystem &cs, ConstraintKind constraintKind,
     // Passing a static member reference as an argument needs to be downgraded
     // to a warning until future major mode to maintain source compatibility for
     // code with non-Sendable metatypes.
-    if (!cs.getASTContext().LangOpts.isSwiftVersionAtLeast(7)) {
+    if (!cs.getASTContext().isLanguageModeAtLeast(LanguageMode::future)) {
       auto *argLoc = cs.getConstraintLocator(locator);
       if (auto *argument = getAsExpr(simplifyLocatorToAnchor(argLoc))) {
         if (auto overload = cs.findSelectedOverloadFor(
@@ -330,7 +462,7 @@ getConcurrencyFixBehavior(ConstraintSystem &cs, ConstraintKind constraintKind,
   }
 
   // Otherwise, warn until Swift 6.
-  if (!cs.getASTContext().LangOpts.isSwiftVersionAtLeast(6))
+  if (!cs.getASTContext().isLanguageModeAtLeast(LanguageMode::v6))
     return FixBehavior::DowngradeToWarning;
 
   return FixBehavior::Error;
@@ -363,6 +495,17 @@ bool MarkGlobalActorFunction::attempt(ConstraintSystem &cs,
       *fixBehavior);
 
   return cs.recordFix(fix);
+}
+
+AddSendableAttribute::AddSendableAttribute(ConstraintSystem &cs,
+                                           FunctionType *fromType,
+                                           FunctionType *toType,
+                                           ConstraintLocator *locator,
+                                           FixBehavior fixBehavior)
+    : ContextualMismatch(cs, FixKind::AddSendableAttribute, fromType, toType,
+                         locator, fixBehavior) {
+  DEBUG_ASSERT(cs.simplifyType(fromType)->isSendableType() !=
+               cs.simplifyType(toType)->isSendableType());
 }
 
 bool AddSendableAttribute::diagnose(const Solution &solution,
@@ -939,7 +1082,11 @@ DefineMemberBasedOnUse::diagnoseForAmbiguity(CommonFixesArray commonFixes) const
     const auto *solution = solutionAndFix.first;
     const auto *fix = solutionAndFix.second->getAs<DefineMemberBasedOnUse>();
 
-    auto baseType = solution->simplifyType(fix->BaseType);
+    // Ignore differences in optionality since we can look through an optional
+    // to resolve an implicit member `.foo`.
+    auto baseType = solution->simplifyType(fix->BaseType)
+                        ->getMetatypeInstanceType()
+                        ->lookThroughAllOptionalTypes();
     if (!concreteBaseType)
       concreteBaseType = baseType;
 
@@ -1022,6 +1169,22 @@ AllowTypeOrInstanceMember::create(ConstraintSystem &cs, Type baseType,
                                   ConstraintLocator *locator) {
   return new (cs.getAllocator())
       AllowTypeOrInstanceMember(cs, baseType, member, usedName, locator);
+}
+
+bool AllowMetatypeExtensionMemberOnConformingType::diagnose(
+    const Solution &solution, bool asNote) const {
+  InvalidMetatypeExtensionMemberRefFailure failure(
+      solution, getBaseType(), getMember(), getLocator());
+  return failure.diagnose(asNote);
+}
+
+AllowMetatypeExtensionMemberOnConformingType *
+AllowMetatypeExtensionMemberOnConformingType::create(
+    ConstraintSystem &cs, Type baseType, ValueDecl *member,
+    DeclNameRef usedName, ConstraintLocator *locator) {
+  return new (cs.getAllocator())
+      AllowMetatypeExtensionMemberOnConformingType(
+          cs, baseType, member, usedName, locator);
 }
 
 bool AllowInvalidPartialApplication::diagnose(const Solution &solution,
@@ -1210,6 +1373,21 @@ AllowInaccessibleMember::create(ConstraintSystem &cs, Type baseType,
       AllowInaccessibleMember(cs, baseType, member, name, locator);
 }
 
+bool AllowMemberFromWrongModule::diagnose(const Solution &solution,
+                                          bool asNote) const {
+  MemberFromWrongModuleFailure failure(solution, getMemberName(), getMember(),
+                                       getLocator());
+  return failure.diagnose(asNote);
+}
+
+AllowMemberFromWrongModule *
+AllowMemberFromWrongModule::create(ConstraintSystem &cs, Type baseType,
+                                   ValueDecl *member, DeclNameRef name,
+                                   ConstraintLocator *locator) {
+  return new (cs.getAllocator())
+      AllowMemberFromWrongModule(cs, baseType, member, name, locator);
+}
+
 bool AllowAnyObjectKeyPathRoot::diagnose(const Solution &solution,
                                          bool asNote) const {
   AnyObjectKeyPathRootFailure failure(solution, getLocator());
@@ -1224,15 +1402,18 @@ AllowAnyObjectKeyPathRoot::create(ConstraintSystem &cs,
 
 bool AllowMultiArgFuncKeyPathMismatch::diagnose(const Solution &solution,
                                                 bool asNote) const {
-  MultiArgFuncKeyPathFailure failure(solution, functionType, getLocator());
+  MultiArgFuncKeyPathFailure failure(solution, functionType, expectedType,
+                                     getLocator());
   return failure.diagnose(asNote);
 }
 
 AllowMultiArgFuncKeyPathMismatch *
-AllowMultiArgFuncKeyPathMismatch::create(ConstraintSystem &cs, Type fnType,
+AllowMultiArgFuncKeyPathMismatch::create(ConstraintSystem &cs,
+                                         Type fnType,
+                                         Type expectedType,
                                          ConstraintLocator *locator) {
   return new (cs.getAllocator())
-  AllowMultiArgFuncKeyPathMismatch(cs, fnType, locator);
+      AllowMultiArgFuncKeyPathMismatch(cs, fnType, expectedType, locator);
 }
 
 bool TreatKeyPathSubscriptIndexAsHashable::diagnose(const Solution &solution,
@@ -1243,7 +1424,8 @@ bool TreatKeyPathSubscriptIndexAsHashable::diagnose(const Solution &solution,
 }
 
 TreatKeyPathSubscriptIndexAsHashable *
-TreatKeyPathSubscriptIndexAsHashable::create(ConstraintSystem &cs, Type type,
+TreatKeyPathSubscriptIndexAsHashable::create(ConstraintSystem &cs,
+                                             Type type,
                                              ConstraintLocator *locator) {
   return new (cs.getAllocator())
       TreatKeyPathSubscriptIndexAsHashable(cs, type, locator);
@@ -1255,6 +1437,12 @@ bool AllowInvalidRefInKeyPath::diagnose(const Solution &solution,
   case RefKind::StaticMember: {
     InvalidStaticMemberRefInKeyPath failure(solution, BaseType, Member,
                                             getLocator());
+    return failure.diagnose(asNote);
+  }
+
+  case RefKind::ProtocolMetatypeStaticMember: {
+    InvalidProtocolMetatypeStaticMemberRefInKeyPath failure(
+        solution, BaseType, Member, getLocator());
     return failure.diagnose(asNote);
   }
 
@@ -1286,6 +1474,10 @@ bool AllowInvalidRefInKeyPath::diagnose(const Solution &solution,
   case RefKind::AsyncOrThrowsMethod: {
     InvalidAsyncOrThrowsMethodRefInKeyPath failure(solution, Member,
                                                    getLocator());
+    return failure.diagnose(asNote);
+  }
+  case RefKind::TypeReference: {
+    InvalidTypeRefInKeyPath failure(solution, Member, getLocator());
     return failure.diagnose(asNote);
   }
   }
@@ -1332,9 +1524,17 @@ AllowInvalidRefInKeyPath::forRef(ConstraintSystem &cs, Type baseType,
       }
     }
 
-    if (!baseType->getRValueType()->is<AnyMetatypeType>())
+    auto baseRValueType = baseType->getRValueType();
+    if (auto *metatype = baseRValueType->getAs<AnyMetatypeType>()) {
+      if (metatype->getInstanceType()->isExistentialType()) {
+        return AllowInvalidRefInKeyPath::create(
+            cs, baseType, RefKind::ProtocolMetatypeStaticMember, member,
+            locator);
+      }
+    } else {
       return AllowInvalidRefInKeyPath::create(
           cs, baseType, RefKind::StaticMember, member, locator);
+    }
   }
 
   // Referencing enum cases in key path is not currently allowed.
@@ -1384,6 +1584,11 @@ AllowInvalidRefInKeyPath::forRef(ConstraintSystem &cs, Type baseType,
   // Referencing initializers in key path is not currently allowed.
   if (isa<ConstructorDecl>(member))
     return AllowInvalidRefInKeyPath::create(cs, baseType, RefKind::Initializer,
+                                            member, locator);
+
+  // Referencing types in key path is not currently allowed.
+  if (isa<TypeDecl>(member))
+    return AllowInvalidRefInKeyPath::create(cs, baseType, RefKind::TypeReference,
                                             member, locator);
 
   return nullptr;
@@ -1671,7 +1876,8 @@ bool AllowTupleSplatForSingleParameter::attempt(
   auto newArgType = TupleType::get(argElts, cs.getASTContext());
 
   args.clear();
-  args.push_back(AnyFunctionType::Param(newArgType, param.getLabel()));
+  args.push_back(
+      AnyFunctionType::Param::bodyAccess(newArgType, param.getLabel()));
 
   auto *fix = new (cs.getAllocator()) AllowTupleSplatForSingleParameter(
       cs, paramTy, cs.getConstraintLocator(locator));
@@ -1787,7 +1993,10 @@ bool IgnoreAssignmentDestinationType::diagnoseForAmbiguity(
   if (!overload)
     return false;
 
-  auto memberName = overload->choice.getName().getBaseName();
+  auto declName = overload->choice.getName();
+  if (!declName)
+    return false;
+
   auto destType = solution.getType(assignment->getDest());
 
   auto &DE = cs.getASTContext().Diags;
@@ -1795,7 +2004,7 @@ bool IgnoreAssignmentDestinationType::diagnoseForAmbiguity(
   // for cases like this instead of using "contextual" one.
   DE.diagnose(assignment->getSrc()->getLoc(),
               diag::no_candidates_match_result_type,
-              memberName.userFacingName(),
+              declName.getBaseName().userFacingName(),
               solution.simplifyType(destType)->getRValueType());
 
   for (auto &entry : commonFixes) {
@@ -1811,6 +2020,21 @@ IgnoreAssignmentDestinationType::create(ConstraintSystem &cs, Type sourceTy,
                                         ConstraintLocator *locator) {
   return new (cs.getAllocator())
       IgnoreAssignmentDestinationType(cs, sourceTy, destTy, locator);
+}
+
+IgnoreNonMetatypeDynamicType *
+IgnoreNonMetatypeDynamicType::create(ConstraintSystem &cs, Type instanceTy,
+                                     Type metatypeTy,
+                                     ConstraintLocator *locator) {
+  return new (cs.getAllocator())
+      IgnoreNonMetatypeDynamicType(cs, instanceTy, metatypeTy, locator);
+}
+
+bool IgnoreNonMetatypeDynamicType::diagnose(const Solution &solution,
+                                            bool asNote) const {
+  NonMetatypeDynamicTypeFailure failure(solution, getFromType(), getToType(),
+                                        getLocator());
+  return failure.diagnose(asNote);
 }
 
 bool AllowInOutConversion::diagnose(const Solution &solution,
@@ -1848,7 +2072,7 @@ ExpandArrayIntoVarargs::attempt(ConstraintSystem &cs, Type argType,
   auto result = cs.matchTypes(elementType, paramType, ConstraintKind::Subtype,
                               options, builder);
 
-  if (result.isFailure())
+  if (result == ConstraintSystem::SolutionKind::Error)
     return nullptr;
 
   return new (cs.getAllocator())
@@ -1898,9 +2122,12 @@ unsigned AllowArgumentMismatch::getParamIdx() const {
 
 bool AllowArgumentMismatch::diagnose(const Solution &solution,
                                      bool asNote) const {
-  ArgumentMismatchFailure failure(solution, getFromType(), getToType(),
-                                  getLocator());
-  return failure.diagnose(asNote);
+  std::optional<ArgumentMismatchFailure> failure =
+      ArgumentMismatchFailure::create(solution, getFromType(), getToType(),
+                                      getLocator());
+  if (!failure)
+    return false;
+  return failure.value().diagnose(asNote);
 }
 
 AllowArgumentMismatch *
@@ -1922,10 +2149,14 @@ RemoveInvalidCall *RemoveInvalidCall::create(ConstraintSystem &cs,
 
 bool TreatEphemeralAsNonEphemeral::diagnose(const Solution &solution,
                                             bool asNote) const {
-  NonEphemeralConversionFailure failure(solution, getLocator(), getFromType(),
-                                        getToType(), ConversionKind,
-                                        fixBehavior);
-  return failure.diagnose(asNote);
+
+  std::optional<NonEphemeralConversionFailure> failure =
+      NonEphemeralConversionFailure::create(solution, getLocator(),
+                                            getFromType(), getToType(),
+                                            ConversionKind, fixBehavior);
+  if (failure.has_value())
+    return failure.value().diagnose(asNote);
+  return false;
 }
 
 TreatEphemeralAsNonEphemeral *TreatEphemeralAsNonEphemeral::create(
@@ -1955,7 +2186,7 @@ bool AllowSendingMismatch::diagnose(const Solution &solution,
 AllowSendingMismatch *AllowSendingMismatch::create(ConstraintSystem &cs,
                                                    Type srcType, Type dstType,
                                                    ConstraintLocator *locator) {
-  auto fixBehavior = cs.getASTContext().LangOpts.isSwiftVersionAtLeast(6)
+  auto fixBehavior = cs.getASTContext().isLanguageModeAtLeast(LanguageMode::v6)
                          ? FixBehavior::Error
                          : FixBehavior::DowngradeToWarning;
   return new (cs.getAllocator())
@@ -2144,7 +2375,7 @@ UnwrapOptionalBaseKeyPathApplication::attempt(ConstraintSystem &cs, Type baseTy,
   auto result =
       cs.matchTypes(nonOptionalTy, rootTy, ConstraintKind::Subtype,
                     ConstraintSystem::TypeMatchFlags::TMF_ApplyingFix, locator);
-  if (result.isFailure())
+  if (result == ConstraintSystem::SolutionKind::Error)
     return nullptr;
 
   return new (cs.getAllocator())
@@ -2178,7 +2409,10 @@ AllowKeyPathWithoutComponents::create(ConstraintSystem &cs,
 
 bool IgnoreInvalidResultBuilderBody::diagnose(const Solution &solution,
                                               bool asNote) const {
-  return true; // Already diagnosed by `matchResultBuilder`.
+  // This should already be diagnosed by `matchResultBuilder`, emit a fallback
+  // diagnostic if not.
+  FallbackDiagnostic diag(solution, getLocator());
+  return diag.diagnose(asNote);
 }
 
 IgnoreInvalidResultBuilderBody *
@@ -2189,7 +2423,10 @@ IgnoreInvalidResultBuilderBody::create(ConstraintSystem &cs,
 
 bool IgnoreInvalidASTNode::diagnose(const Solution &solution,
                                     bool asNote) const {
-  return true; // Already diagnosed by the producer of ErrorExpr or ErrorType.
+  // This should already be diagnosed by the producer of ErrorExpr or ErrorType,
+  // emit a fallback diagnostic if not.
+  FallbackDiagnostic diag(solution, getLocator());
+  return diag.diagnose(asNote);
 }
 
 IgnoreInvalidASTNode *IgnoreInvalidASTNode::create(ConstraintSystem &cs,
@@ -2320,7 +2557,7 @@ SpecifyBaseTypeForOptionalUnresolvedMember::attempt(
     return nullptr;
 
   Type underlyingBaseType = baseTy->getMetatypeInstanceType();
-  if (!underlyingBaseType->getNominalOrBoundGenericNominal())
+  if (!underlyingBaseType->getNominalDecl())
     return nullptr;
 
   if (!underlyingBaseType->getOptionalObjectType())
@@ -2731,7 +2968,7 @@ bool AllowFunctionSpecialization::diagnose(const Solution &solution,
 AllowFunctionSpecialization *
 AllowFunctionSpecialization::create(ConstraintSystem &cs, ValueDecl *decl,
                                     ConstraintLocator *locator) {
-  auto fixBehavior = cs.getASTContext().isSwiftVersionAtLeast(6)
+  auto fixBehavior = cs.getASTContext().isLanguageModeAtLeast(LanguageMode::v6)
                          ? FixBehavior::Error
                          : FixBehavior::DowngradeToWarning;
   return new (cs.getAllocator())
@@ -2748,6 +2985,19 @@ IgnoreOutOfPlaceThenStmt *
 IgnoreOutOfPlaceThenStmt::create(ConstraintSystem &cs,
                                  ConstraintLocator *locator) {
   return new (cs.getAllocator()) IgnoreOutOfPlaceThenStmt(cs, locator);
+}
+
+bool AllowNonExactlyOnceDeinitArgument::diagnose(const Solution &solution,
+                                                 bool asNote) const {
+  NonExactlyOnceDeinitArgumentFailure failure(solution, ArgType, getLocator());
+  return failure.diagnose(asNote);
+}
+
+AllowNonExactlyOnceDeinitArgument *
+AllowNonExactlyOnceDeinitArgument::create(ConstraintSystem &cs, Type argType,
+                                          ConstraintLocator *locator) {
+  return new (cs.getAllocator())
+      AllowNonExactlyOnceDeinitArgument(cs, argType, locator);
 }
 
 bool IgnoreGenericSpecializationArityMismatch::diagnose(
@@ -2782,8 +3032,9 @@ IgnoreKeyPathSubscriptIndexMismatch::create(ConstraintSystem &cs, Type argType,
 }
 
 AllowInlineArrayLiteralCountMismatch *
-AllowInlineArrayLiteralCountMismatch::create(ConstraintSystem &cs, Type lhsCount,
-                                             Type rhsCount,
+AllowInlineArrayLiteralCountMismatch::create(ConstraintSystem &cs,
+                                             IntegerType *lhsCount,
+                                             unsigned rhsCount,
                                              ConstraintLocator *locator) {
   return new (cs.getAllocator())
       AllowInlineArrayLiteralCountMismatch(cs, lhsCount, rhsCount, locator);
@@ -2793,6 +3044,18 @@ bool AllowInlineArrayLiteralCountMismatch::diagnose(const Solution &solution,
                                                     bool asNote) const {
   IncorrectInlineArrayLiteralCount failure(solution, lhsCount, rhsCount,
                                            getLocator());
+  return failure.diagnose(asNote);
+}
+
+TooManyDynamicMemberLookups *
+TooManyDynamicMemberLookups::create(ConstraintSystem &cs, DeclNameRef name,
+                                    ConstraintLocator *locator) {
+  return new (cs.getAllocator()) TooManyDynamicMemberLookups(cs, name, locator);
+}
+
+bool TooManyDynamicMemberLookups::diagnose(const Solution &solution,
+                                           bool asNote) const {
+  TooManyDynamicMemberLookupsFailure failure(solution, Name, getLocator());
   return failure.diagnose(asNote);
 }
 
@@ -2807,5 +3070,35 @@ IgnoreIsolatedConformance::create(ConstraintSystem &cs,
 bool IgnoreIsolatedConformance::diagnose(const Solution &solution,
                                          bool asNote) const {
   DisallowedIsolatedConformance failure(solution, conformance, getLocator());
+  return failure.diagnose(asNote);
+}
+
+IgnoreClassRequirementForDynamicMemberLookup *
+IgnoreClassRequirementForDynamicMemberLookup::create(
+    ConstraintSystem &cs, Type baseTy, ValueDecl *member,
+    ConstraintLocator *locator) {
+  return new (cs.getAllocator())
+      IgnoreClassRequirementForDynamicMemberLookup(cs, baseTy, member, locator);
+}
+
+bool IgnoreClassRequirementForDynamicMemberLookup::diagnose(
+    const Solution &solution, bool asNote) const {
+  NonClassBaseInDynamicMemberLookup failure(solution, BaseType, Member,
+                                            getLocator());
+  return failure.diagnose(asNote);
+}
+
+ExecutionSemanticsMismatch *
+ExecutionSemanticsMismatch::create(ConstraintSystem &cs, FunctionType *fromType,
+                                   FunctionType *toType,
+                                   ConstraintLocator *locator) {
+  return new (cs.getAllocator())
+      ExecutionSemanticsMismatch(cs, fromType, toType, locator);
+}
+
+bool ExecutionSemanticsMismatch::diagnose(const Solution &solution,
+                                          bool asNote) const {
+  ConversionBetweenFunctionsWithDifferentExecutionSemantics failure(
+      solution, getFromType(), getToType(), getLocator());
   return failure.diagnose(asNote);
 }

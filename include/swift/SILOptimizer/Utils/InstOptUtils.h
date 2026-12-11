@@ -89,7 +89,8 @@ unsigned getNumInOutArguments(FullApplySite applySite);
 ///
 /// \p callbacks.onDelete() is invoked to delete each instruction.
 void eliminateDeadInstruction(SILInstruction *inst,
-                              InstModCallbacks callbacks = InstModCallbacks());
+                              InstModCallbacks callbacks = InstModCallbacks(),
+                              bool assumeFixedLifetimes = true);
 
 /// For each of the given instructions, if they are dead delete them
 /// along with their dead operands. Note this utility must be phased out and
@@ -131,27 +132,23 @@ bool isInstructionTriviallyDead(SILInstruction *inst);
 
 bool canTriviallyDeleteOSSAEndScopeInst(SILInstruction *inst);
 
+/// Return true if \p inst is a forwarding operation that destructures an owned
+/// move-only value. Such instructions must not be deleted because they end
+/// the lifetime of their operand.
+bool canDeleteDeadMoveOnlyOwnedDestructureInst(SILInstruction *inst);
+
 /// Return true if this is a release instruction that's not going to
 /// free the object.
 bool isIntermediateRelease(SILInstruction *inst, EpilogueARCFunctionInfo *erfi);
-
-/// Recursively collect all the uses and transitive uses of the
-/// instruction.
-void collectUsesOfValue(SILValue V,
-                        llvm::SmallPtrSetImpl<SILInstruction *> &Insts);
 
 /// Recursively erase all of the uses of the value (but not the
 /// value itself)
 void eraseUsesOfValue(SILValue value);
 
-/// Return true if \p type is a value type (struct/enum) that requires
-/// deinitialization beyond destruction of its members.
-bool hasValueDeinit(SILType type);
-
 /// Return true if \p value has a value type (struct/enum) that requires
 /// deinitialization beyond destruction of its members.
 inline bool hasValueDeinit(SILValue value) {
-  return hasValueDeinit(value->getType());
+  return value->getType().isValueTypeWithDeinit();
 }
 
 /// Gets the concrete value which is stored in an existential box.
@@ -189,16 +186,10 @@ SILValue getConcreteValueOfExistentialBoxAddr(SILValue addr,
 /// - a type of the return value is a subclass of the expected return type.
 /// - actual return type and expected return type differ in optionality.
 /// - both types are tuple-types and some of the elements need to be casted.
-///
-/// \p usePoints is required when \p value has guaranteed ownership. It must be
-/// the last users of the returned, casted value. A usePoint cannot be a
-/// BranchInst (a phi is never the last guaranteed user). \p builder's current
-/// insertion point must dominate all \p usePoints.
 std::pair<SILValue, bool /* changedCFG */>
 castValueToABICompatibleType(SILBuilder *builder, SILPassManager *pm,
-                             SILLocation Loc,
-                             SILValue value, SILType srcTy, SILType destTy,
-                             ArrayRef<SILInstruction *> usePoints);
+                             SILLocation Loc, SILValue value, SILType srcTy,
+                             SILType destTy);
 
 /// Returns true if the layout of a generic nominal type is dependent on its generic parameters.
 /// This is usually the case. Some examples, where they layout is _not_ dependent:
@@ -212,14 +203,6 @@ castValueToABICompatibleType(SILBuilder *builder, SILPassManager *pm,
 ///    }
 /// ```
 bool layoutIsTypeDependent(NominalTypeDecl *decl);
-
-/// Peek through trivial Enum initialization, typically for pointless
-/// Optionals.
-///
-/// The returned InitEnumDataAddr dominates the given
-/// UncheckedTakeEnumDataAddrInst.
-InitEnumDataAddrInst *
-findInitAddressForTrivialEnum(UncheckedTakeEnumDataAddrInst *utedai);
 
 /// Returns a project_box if it is the next instruction after \p ABI and
 /// and has \p ABI as operand. Otherwise it creates a new project_box right
@@ -265,8 +248,10 @@ void getConsumedPartialApplyArgs(PartialApplyInst *pai,
 
 /// Emit destroy operation for \p operand, and call appropriate functions from
 /// \p callbacks for newly created instructions and deleted instructions.
+/// \p isDeadEnd marks an OSSA destroy_value as [dead_end].
 void emitDestroyOperation(SILBuilder &builder, SILLocation loc,
-                          SILValue operand, InstModCallbacks callbacks);
+                          SILValue operand, InstModCallbacks callbacks,
+                          IsDeadEnd_t isDeadEnd = IsntDeadEnd);
 
 /// Collect all (transitive) users of \p inst which just copy or destroy \p
 /// inst.
@@ -277,6 +262,11 @@ void emitDestroyOperation(SILBuilder &builder, SILLocation loc,
 /// destroys, i.e. if \p inst can be considered as "dead".
 bool collectDestroys(SingleValueInstruction *inst,
                      SmallVectorImpl<Operand *> &destroys);
+
+/// Returns true if the context of a noncopyable on-stack closure owns the
+/// capture \p argOp of its partial_apply, so destroying the closure destroys
+/// the capture.
+bool isCaptureOwnedByOnStackClosure(Operand &argOp);
 
 /// If Closure is a partial_apply or thin_to_thick_function with only local
 /// ref count users and a set of post-dominating releases:
@@ -291,13 +281,93 @@ bool tryDeleteDeadClosure(SingleValueInstruction *closure,
                           InstModCallbacks callbacks = InstModCallbacks(),
                           bool needKeepArgsAlive = true);
 
+/// Returns true if tryDeleteDeadClosure() can delete \p closure once the
+/// users for which \p isRemoved returns true are gone.
+bool canDeleteDeadClosure(SingleValueInstruction *closure,
+                          function_ref<bool(SILInstruction *)> isRemoved);
+
+/// Returns true if the context of the closure that the partial_apply of
+/// \p argOp forms owns the capture \p argOp, so destroying the closure
+/// destroys the capture.
+bool isCaptureOwnedByClosure(Operand &argOp);
+
+/// Emits a destroy of each capture that the context of the closure \p pai
+/// owns, except for a capture that is undef. A dead end doesn't destroy a
+/// capture in memory.
+void emitDestroysOfCapturesOwnedByClosure(PartialApplyInst *pai,
+                                          SILBuilder &builder, SILLocation loc,
+                                          InstModCallbacks callbacks,
+                                          IsDeadEnd_t isDeadEnd = IsntDeadEnd);
+
+/// Returns true if the closure \p pai has a lexical lifetime, which a
+/// `move_value [lexical]` of it, or of a value that forwards it, introduces.
+bool isLexicalPartialApply(PartialApplyInst *pai);
+
+/// Returns true if calling the closure \p pai consumes it, which is true for
+/// an at-most-once or exactly-once closure that is `@callee_owned`.
+///
+/// Replacing a call of such a closure, either by inlining the call or by
+/// calling the closure's function directly, ends the closure's lifetime
+/// without consuming it, and the replacement consumes the captures that the
+/// closure consumes instead. To keep the closure and its captures balanced:
+///
+/// 1. Check canReplaceCallsOfConsumedClosure().
+/// 2. Call makeCapturesOwnedByClosureLexical().
+/// 3. Call destroyUnconsumedCapturesAfterCall() for each call, and replace it.
+/// 4. Call deleteClosureOfReplacedCalls().
+///
+/// If the closure can't be deleted, the calls can still be replaced like
+/// those of any other closure if canCopyCapturesOfConsumedClosure() is true.
+bool isClosureConsumedByCall(PartialApplyInst *pai);
+
+/// Returns true if the closure \p pai, which its call consumes, can be deleted
+/// after its calls \p calls are replaced, and collects its other uses, except
+/// for debug uses, in \p closureUses. \p closureUses is complete only if this
+/// returns true.
+///
+/// Each other use must go away with the closure. An exactly-once closure's
+/// destructor traps, so it may be destroyed only in a dead end. Each capture
+/// must be available to the replaced calls without a copy.
+bool canReplaceCallsOfConsumedClosure(
+    PartialApplyInst *pai, ArrayRef<FullApplySite> calls,
+    SmallVectorImpl<SILInstruction *> &closureUses);
+
+/// Returns true if the calls of the closure \p pai, which its call consumes,
+/// can be replaced without deleting the closure, by copying its captures for
+/// them. The closure's destructor then runs after them, so it must not trap,
+/// and the captures that the closure owns must be copyable.
+bool canCopyCapturesOfConsumedClosure(PartialApplyInst *pai);
+
+/// Makes each capture that the context of the closure \p pai owns lexical if
+/// the closure is lexical. Deleting the closure after replacing its calls
+/// leaves the captures to live until the closure's destroys, which its
+/// lexical lifetime kept in place.
+void makeCapturesOwnedByClosureLexical(PartialApplyInst *pai,
+                                       InstModCallbacks callbacks);
+
+/// Destroys the captures that the context of the closure \p pai owns but that
+/// its function doesn't consume, after its call \p call. The call would
+/// destroy them when it consumes the closure. Call this before replacing
+/// \p call.
+void destroyUnconsumedCapturesAfterCall(PartialApplyInst *pai,
+                                        FullApplySite call,
+                                        InstModCallbacks callbacks);
+
+/// After the calls of the closure \p pai are replaced, deletes the closure
+/// and its other uses \p closureUses, and salvages its debug uses. Where a use
+/// destroyed the closure, destroys the captures that its context owns instead.
+void deleteClosureOfReplacedCalls(PartialApplyInst *pai,
+                                  ArrayRef<SILInstruction *> closureUses,
+                                  InstModCallbacks callbacks);
+
 /// Given a SILValue argument to a partial apply \p Arg and the associated
 /// parameter info for that argument, perform the necessary cleanups to Arg when
 /// one is attempting to delete the partial apply.
 void releasePartialApplyCapturedArg(
     SILBuilder &builder, SILLocation loc, SILValue arg,
     SILParameterInfo paramInfo,
-    InstModCallbacks callbacks = InstModCallbacks());
+    InstModCallbacks callbacks = InstModCallbacks(),
+    IsDeadEnd_t isDeadEnd = IsntDeadEnd);
 
 /// Insert destroys of captured arguments of partial_apply [stack]. \p builder
 /// indicates a position at which the closure's lifetime ends.
@@ -307,11 +377,16 @@ void releasePartialApplyCapturedArg(
 /// scopes for captured arguments; each getValueToDestroy callback then inserts
 /// the corresponding end_borrow and returns the owned operand of the borrow,
 /// which will then be destroyed as usual.
+///
+/// \p isDeadEnd must be IsDeadEnd if the closure's lifetime ends in a dead-end
+/// block (e.g. at a destroy_value [dead_end]), so that the destroys of the
+/// captured arguments are also [dead_end].
 void insertDestroyOfCapturedArguments(
     PartialApplyInst *pai, SILBuilder &builder,
     llvm::function_ref<SILValue(SILValue)> getValueToDestroy =
         [](SILValue arg) -> SILValue { return arg; },
-    SILLocation loc = RegularLocation::getAutoGeneratedLocation());
+    SILLocation loc = RegularLocation::getAutoGeneratedLocation(),
+    IsDeadEnd_t isDeadEnd = IsntDeadEnd);
 
 void insertDeallocOfCapturedArguments(PartialApplyInst *pai,
     DominanceInfo *domInfo,
@@ -506,6 +581,10 @@ findLocalApplySites(FunctionRefBaseInst *fri);
 /// Gets the base implementation of a method.
 AbstractFunctionDecl *getBaseMethod(AbstractFunctionDecl *FD);
 
+/// Replaces each apply of \p pai with an apply of its function that takes the
+/// captures as arguments. Returns true if the applies are replaced and the
+/// captures are kept alive for them. This deletes \p pai if its call consumes
+/// it (see isClosureConsumedByCall()).
 bool tryOptimizeApplyOfPartialApply(
     PartialApplyInst *pai, SILBuilderContext &builderCtxt,
     InstModCallbacks callbacks = InstModCallbacks());
@@ -592,13 +671,22 @@ bool tryEliminateOnlyOwnershipUsedForwardingInst(
 IntegerLiteralInst *optimizeBuiltinCanBeObjCClass(BuiltinInst *bi,
                                                   SILBuilder &builder);
 
-/// Performs "predictable" dead allocation optimizations.
-///
-/// See the PredictableDeadAllocationElimination pass.
-bool eliminateDeadAllocations(SILFunction *fn, DominanceInfo *domInfo);
-
 bool specializeClassMethodInst(ClassMethodInst *cm);
 bool specializeWitnessMethodInst(WitnessMethodInst *wm);
+
+/// Rewrite \p kpi so that its pattern no longer depends on the key path's
+/// substitution map: specialize the accessor thunks referenced by any computed
+/// component and rebuild the pattern with the substitutions applied.
+///
+/// This is what lets Embedded Swift emit a key path formed in a generic context
+/// as a static instance. IRGen takes the address of a pattern's accessor thunks
+/// directly, and every function it emits must be fully specialized, so a
+/// pattern that still names generic thunks cannot be statically instantiated.
+///
+/// Does nothing and returns false if \p kpi has no substitutions, if the
+/// substitutions still contain archetypes, or if any referenced thunk could not
+/// be specialized.
+bool specializeKeyPathInst(KeyPathInst *kpi, SILTransform *transform);
 
 bool specializeAppliesInFunction(SILFunction &F,
                                  SILTransform *transform,
@@ -625,6 +713,15 @@ SILValue getInitOfTemporaryAllocStack(AllocStackInst *asi);
 
 bool isDestructorSideEffectFree(SILInstruction *mayRelease,
                                 DestructorAnalysis *DA);
+
+bool shouldRemoveCondFail(StringRef withMessage, StringRef functionName);
+
+/// Returns the convert_escape_to_noescape that ClosureLifetimeFixup would use
+/// to promote \p pai to a partial_apply [on_stack] given the current SIL, or
+/// nullptr. Prior to ClosureLifetimeFixup, this identifies a non-escaping
+/// closure.
+ConvertEscapeToNoEscapeInst *
+getNonEscapingClosureConversion(PartialApplyInst *pai);
 
 } // end namespace swift
 

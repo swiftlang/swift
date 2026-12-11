@@ -14,12 +14,12 @@
 //
 //===----------------------------------------------------------------------===//
 
-#if os(macOS) || os(iOS) || os(watchOS) || os(tvOS)
+#if os(anyAppleOS)
 
 import Swift
 
 internal import Darwin
-internal import BacktracingImpl.OS.Darwin
+@_implementationOnly import BacktracingImpl.OS.Darwin
 
 fileprivate func getSysCtlString(_ name: String) -> String? {
   return withUnsafeTemporaryAllocation(byteCount: 256, alignment: 16) {
@@ -38,6 +38,7 @@ fileprivate func getSysCtlString(_ name: String) -> String? {
   }
 }
 
+@available(BacktracingDT 6.2, *)
 extension ImageMap {
 
   private static let platform = {
@@ -128,4 +129,4 @@ extension ImageMap {
 
 }
 
-#endif // os(macOS) || os(iOS) || os(watchOS) || os(tvOS)
+#endif // os(anyAppleOS)

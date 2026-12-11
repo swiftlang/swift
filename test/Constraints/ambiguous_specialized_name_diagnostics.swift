@@ -3,15 +3,15 @@
 // RUN: split-file %s %t/src
 
 // RUN: %target-swift-frontend -emit-module %t/src/A.swift \
-// RUN:   -module-name A -swift-version 5 -enable-library-evolution \
+// RUN:   -module-name A -enable-library-evolution \
 // RUN:   -emit-module-path %t/A.swiftmodule
 
 // RUN: %target-swift-frontend -emit-module %t/src/B.swift \
-// RUN:   -I %t -module-name B -swift-version 5 -enable-library-evolution \
+// RUN:   -I %t -module-name B -enable-library-evolution \
 // RUN:   -emit-module-path %t/B.swiftmodule
 
 // RUN: %target-swift-frontend -typecheck %t/src/main.swift \
-// RUN:   -module-name main -I %t -verify
+// RUN:   -module-name main -I %t -verify -verify-ignore-unrelated
 
 // https://github.com/apple/swift/issues/67799
 
@@ -38,10 +38,10 @@ import A
 import B
 
 func test() {
-  _ = S<Int>(t: 42) // expected-error {{ambiguous use of 'init(t:)'}}
+  _ = S<Int>(t: 42) // expected-error {{ambiguous use of 'S'}}
 
-  S<Int>(t: 42).test() // expected-error {{ambiguous use of 'init(t:)'}}
+  S<Int>(t: 42).test() // expected-error {{ambiguous use of 'S'}}
 
   S<Int>.staticFn()
-  // expected-error@-1 {{ambiguous use of 'staticFn()'}}
+  // expected-error@-1 {{ambiguous use of 'S'}}
 }

@@ -16,7 +16,6 @@
 #include "Scope.h"
 #include "swift/AST/ASTMangler.h"
 #include "swift/AST/GenericSignature.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/SIL/FormalLinkage.h"
 
 using namespace swift;
@@ -50,9 +49,12 @@ SILGlobalVariable *SILGenModule::getSILGlobalVariable(VarDecl *gDecl,
     formalLinkage = getDeclLinkage(gDecl);
   auto silLinkage = getSILLinkage(formalLinkage, forDef);
 
-  if (gDecl->getAttrs().hasAttribute<SILGenNameAttr>()) {
-    silLinkage = SILLinkage::DefaultForDeclaration;
-    if (! gDecl->hasInitialValue()) {
+  auto cExternAttr = ExternAttr::find(gDecl->getAttrs(), ExternKind::C);
+  if (gDecl->getAttrs().hasAttribute<SILGenNameAttr>() || cExternAttr) {
+    // `@_extern(c)` and body-less `@_silgen_name` declarations name a symbol
+    // defined elsewhere; the SIL global is just a forward declaration.
+    if (!gDecl->hasInitialValue()) {
+      silLinkage = SILLinkage::DefaultForDeclaration;
       forDef = NotForDefinition;
     }
   }
@@ -73,6 +75,13 @@ SILGlobalVariable *SILGenModule::getSILGlobalVariable(VarDecl *gDecl,
   auto *silGlobal = SILGlobalVariable::create(
       M, silLinkage, IsNotSerialized, mangledName, silTy, std::nullopt, gDecl);
   silGlobal->setDeclaration(!forDef);
+
+  if (auto sectionName = gDecl->getSection())
+    silGlobal->setSection(*sectionName);
+
+  if (cExternAttr) {
+    silGlobal->setAsmName(cExternAttr->getCName(gDecl));
+  }
 
   return silGlobal;
 }
@@ -179,6 +188,9 @@ struct GenGlobalAccessors : public PatternVisitor<GenGlobalAccessors>
   void visitBindingPattern(BindingPattern *P) {
     return visit(P->getSubPattern());
   }
+  void visitOpaquePattern(OpaquePattern *P) {
+    return visit(P->getSubPattern());
+  }
   void visitTuplePattern(TuplePattern *P) {
     for (auto &elt : P->getElements())
       visit(elt.getPattern());
@@ -202,21 +214,37 @@ struct GenGlobalAccessors : public PatternVisitor<GenGlobalAccessors>
 
 } // end anonymous namespace
 
+/// Whether any variable bound by the given pattern binding entry must be
+/// initialized statically. Mirrors
+/// SILGlobalVariable::mustBeInitializedStatically() for a global definition.
+static bool mustBeInitializedStatically(PatternBindingDecl *pd,
+                                        unsigned pbdEntry) {
+  SmallVector<VarDecl *, 4> vars;
+  pd->getPattern(pbdEntry)->collectVariables(vars);
+  return llvm::any_of(vars, [](VarDecl *var) {
+    auto &attrs = var->getAttrs();
+    return var->getSection() || attrs.hasAttribute<SILGenNameAttr>() ||
+           attrs.hasAttribute<ConstValAttr>() ||
+           attrs.hasAttribute<ConstInitializedAttr>();
+  });
+}
+
 /// Emit a global initialization.
 void SILGenModule::emitGlobalInitialization(PatternBindingDecl *pd,
                                             unsigned pbdEntry) {
-  // The SIL emitted for global initialization is never needed clients of
+  // The SIL emitted for global initialization is never needed by clients of
   // resilient modules, so skip it if -experimental-skip-non-exportable-decls
-  // is specified.
-  if (M.getOptions().SkipNonExportableDecls)
+  // is specified. A global that must be initialized statically is the
+  // exception: its static initializer is formed from this SIL, and mandatory
+  // diagnostics reject the global if it has none.
+  if (M.getOptions().SkipNonExportableDecls &&
+      !mustBeInitializedStatically(pd, pbdEntry))
     return;
 
   // Generic and dynamic static properties require lazy initialization, which
   // isn't implemented yet.
   if (pd->isStatic()) {
-    assert(!pd->getDeclContext()->isGenericContext()
-           || pd->getDeclContext()->getGenericSignatureOfContext()
-                ->areAllParamsConcrete());
+    assert(!pd->getDeclContext()->isEffectivelyGenericContext());
   }
 
   // Force the executable init to be type checked before emission.
@@ -231,12 +259,11 @@ void SILGenModule::emitGlobalInitialization(PatternBindingDecl *pd,
   auto onceSILTy
     = SILType::getPrimitiveObjectType(onceTy->getCanonicalType());
 
-  // TODO: include the module in the onceToken's name mangling.
-  // Then we can make it fragile.
   auto onceToken = SILGlobalVariable::create(M, SILLinkage::Private,
                                              IsNotSerialized,
                                              onceTokenBuffer, onceSILTy);
   onceToken->setDeclaration(false);
+  onceToken->setDeclContext(pd->getDeclContext());
 
   // Emit the initialization code into a function.
   Mangle::ASTMangler FuncMangler(pd->getASTContext());

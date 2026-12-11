@@ -106,7 +106,7 @@ struct _RuntimeFunctionCounters {
   public static let runtimeFunctionNames =
     getRuntimeFunctionNames()
   public static let runtimeFunctionCountersOffsets =
-    _RuntimeFunctionCounters.getRuntimeFunctionCountersOffsets()
+    unsafe _RuntimeFunctionCounters.getRuntimeFunctionCountersOffsets()
   public static let numRuntimeFunctionCounters =
     Int(_RuntimeFunctionCounters.getNumRuntimeFunctionCounters())
   public static let runtimeFunctionNameToIndex: [String: Int] =
@@ -119,7 +119,7 @@ struct _RuntimeFunctionCounters {
     UnsafePointer<UnsafePointer<CChar>>
 
   public static func getRuntimeFunctionNames() -> [String] {
-    let names = _RuntimeFunctionCounters._getRuntimeFunctionNames()
+    let names = unsafe _RuntimeFunctionCounters._getRuntimeFunctionNames()
     let numRuntimeFunctionCounters =
       Int(_RuntimeFunctionCounters.getNumRuntimeFunctionCounters())
     var functionNames: [String] = []
@@ -292,7 +292,7 @@ internal struct _RuntimeFunctionCountersState: _RuntimeFunctionCountersStats {
           "0..<\(_RuntimeFunctionCounters.numRuntimeFunctionCounters)")
       }
       var tmpCounters = counters
-      let counter: UInt32 = unsafe withUnsafePointer(to: &tmpCounters) { ptr in
+      let counter: UInt32 = withUnsafePointer(to: &tmpCounters) { ptr in
         return unsafe ptr.withMemoryRebound(to: UInt32.self, capacity: 64) { buf in
           return unsafe buf[index]
         }
@@ -306,7 +306,7 @@ internal struct _RuntimeFunctionCountersState: _RuntimeFunctionCountersStats {
         fatalError("Counter index should be in the range " +
           "0..<\(_RuntimeFunctionCounters.numRuntimeFunctionCounters)")
       }
-      unsafe withUnsafeMutablePointer(to: &counters) {
+      withUnsafeMutablePointer(to: &counters) {
         unsafe $0.withMemoryRebound(to: UInt32.self, capacity: 64) {
           unsafe $0[index] = newValue
         }
@@ -504,7 +504,7 @@ public // @testable
 func _collectReferencesInsideObject(_ value: Any) -> [UnsafeRawPointer] {
   let savedMode = _RuntimeFunctionCounters.disableRuntimeFunctionCountersUpdates()
   // Collect all references inside the object
-  let refs = _RuntimeFunctionCounters.collectAllReferencesInsideObject(value)
+  let refs = unsafe _RuntimeFunctionCounters.collectAllReferencesInsideObject(value)
   _RuntimeFunctionCounters.enableRuntimeFunctionCountersUpdates(mode: savedMode)
   return unsafe refs
 }

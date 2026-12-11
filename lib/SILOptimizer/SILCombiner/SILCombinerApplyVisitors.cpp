@@ -18,25 +18,18 @@
 #include "swift/AST/Module.h"
 #include "swift/AST/SemanticAttrs.h"
 #include "swift/AST/SubstitutionMap.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/Range.h"
 #include "swift/SIL/DebugUtils.h"
 #include "swift/SIL/DynamicCasts.h"
 #include "swift/SIL/InstructionUtils.h"
 #include "swift/SIL/NodeBits.h"
 #include "swift/SIL/PatternMatch.h"
 #include "swift/SIL/SILBuilder.h"
-#include "swift/SIL/SILVisitor.h"
 #include "swift/SILOptimizer/Analysis/ARCAnalysis.h"
-#include "swift/SILOptimizer/Analysis/AliasAnalysis.h"
-#include "swift/SILOptimizer/Analysis/ValueTracking.h"
 #include "swift/SILOptimizer/Utils/CFGOptUtils.h"
 #include "swift/SILOptimizer/Utils/Existential.h"
 #include "swift/SILOptimizer/Utils/KeyPathProjector.h"
-#include "swift/SILOptimizer/Utils/OwnershipOptUtils.h"
 #include "swift/SILOptimizer/Utils/ValueLifetime.h"
 #include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
 #include <utility>
@@ -83,29 +76,8 @@ static bool foldInverseReabstractionThunks(PartialApplyInst *PAI,
   return true;
 }
 
-SILInstruction *SILCombiner::visitPartialApplyInst(PartialApplyInst *pai) {
-  // partial_apply without any substitutions or arguments is just a
-  // thin_to_thick_function. thin_to_thick_function supports only thin operands.
-  if (!pai->hasSubstitutions() && (pai->getNumArguments() == 0) &&
-      pai->getSubstCalleeType()->getRepresentation() ==
-          SILFunctionTypeRepresentation::Thin) {
-    if (!pai->isOnStack())
-      return Builder.createThinToThickFunction(pai->getLoc(), pai->getCallee(),
-                                               pai->getType());
-
-    // Remove dealloc_stack of partial_apply [stack].
-    // Iterating while delete use a copy.
-    SmallVector<Operand *, 8> uses(pai->getUses());
-    for (auto *use : uses)
-      if (auto *dealloc = dyn_cast<DeallocStackInst>(use->getUser()))
-        eraseInstFromFunction(*dealloc);
-    auto *thinToThick = Builder.createThinToThickFunction(
-        pai->getLoc(), pai->getCallee(), pai->getType());
-    replaceInstUsesWith(*pai, thinToThick);
-    eraseInstFromFunction(*pai);
-    return nullptr;
-  }
-
+SILInstruction *
+SILCombiner::legacyVisitPartialApplyInst(PartialApplyInst *pai) {
   // partial_apply %reabstraction_thunk_typeAtoB(
   //    partial_apply %reabstraction_thunk_typeBtoA %closure_typeB))
   // -> %closure_typeB
@@ -117,14 +89,51 @@ SILInstruction *SILCombiner::visitPartialApplyInst(PartialApplyInst *pai) {
   if (argsAreKeptAlive)
     invalidatedStackNesting = true;
 
-  // Try to delete the partial_apply.
+  // Try to delete the partial_apply, unless tryOptimizeApplyOfPartialApply
+  // already did.
   // In case it became dead because of tryOptimizeApplyOfPartialApply, we don't
   // need to copy all arguments again (to extend their lifetimes), because it
   // was already done in tryOptimizeApplyOfPartialApply.
-  if (tryDeleteDeadClosure(pai, getInstModCallbacks(), !argsAreKeptAlive))
+  if (!pai->isDeleted() &&
+      tryDeleteDeadClosure(pai, getInstModCallbacks(), !argsAreKeptAlive))
     invalidatedStackNesting = true;
 
   return nullptr;
+}
+
+/// If \p callee is a conversion that an apply looks through to find a
+/// convert_function, returns the converted value. Otherwise, returns a null
+/// value.
+static SILValue lookThroughCalleeConversion(SILValue callee) {
+  if (auto *cee = dyn_cast<ConvertEscapeToNoEscapeInst>(callee))
+    return cee->getOperand();
+  if (auto *mdi = dyn_cast<MarkDependenceInst>(callee))
+    return mdi->getValue();
+  if (auto *cvi = dyn_cast<CopyValueInst>(callee))
+    return cvi->getOperand();
+  return SILValue();
+}
+
+/// Returns true if \p AI is the only non-debug user of \p CFI and of each
+/// conversion between \p CFI and the callee of \p AI.
+static bool isOnlyUsedByApply(ConvertFunctionInst *CFI, FullApplySite AI) {
+  for (SILValue value = AI.getCallee(); value && hasOneNonDebugUse(value);
+       value = lookThroughCalleeConversion(value)) {
+    if (value == CFI)
+      return true;
+  }
+  return false;
+}
+
+/// Returns true if \p pai consumes a noncopyable argument, either as a value
+/// or as an address that the closure's context owns.
+static bool consumesNoncopyableArgument(PartialApplyInst *pai) {
+  ApplySite site(pai);
+  return llvm::any_of(pai->getArgumentOperands(), [&](Operand &argOp) {
+    return (argOp.isConsuming() ||
+            site.hasContextOwnedAddressArgument(argOp)) &&
+           argOp.get()->getType().isMoveOnly();
+  });
 }
 
 SILInstruction *
@@ -132,9 +141,45 @@ SILCombiner::optimizeApplyOfConvertFunctionInst(FullApplySite AI,
                                                 ConvertFunctionInst *CFI) {
   // We only handle simplification of static function references. If we don't
   // have one, bail.
+  //
+  // In OSSA the function value can be wrapped in several conversions and
+  // ownership instructions before it reaches the apply, e.g.
+  //   %1 = function_ref @f
+  //   %2 = thin_to_thick_function %1
+  //   %3 = convert_function %2, forwarding: @owned
+  //   %4 = begin_borrow %3
+  //   %5 = convert_function %4
+  //   apply %5(...)
+  // Look through all of them to find the underlying function reference.
   SILValue funcOper = CFI->getOperand();
-  if (auto *TTI = dyn_cast<ThinToThickFunctionInst>(funcOper))
-    funcOper = TTI->getOperand();
+  bool strippedOwnershipInst = false;
+  for (;;) {
+    if (auto *TTI = dyn_cast<ThinToThickFunctionInst>(funcOper)) {
+      funcOper = TTI->getOperand();
+      continue;
+    }
+    if (auto *subCFI = dyn_cast<ConvertFunctionInst>(funcOper)) {
+      // Bypassing a withoutActuallyEscaping conversion would loose the
+      // guarantee that the closure does not escape.
+      if (subCFI->withoutActuallyEscaping())
+        break;
+      funcOper = subCFI->getOperand();
+      continue;
+    }
+    if (isa<BeginBorrowInst>(funcOper) || isa<CopyValueInst>(funcOper) ||
+        isa<MoveValueInst>(funcOper) || isa<BorrowedFromInst>(funcOper)) {
+      funcOper = cast<SingleValueInstruction>(funcOper)->getOperand(0);
+      strippedOwnershipInst = true;
+      continue;
+    }
+    break;
+  }
+
+  // If we looked through an ownership instruction, the underlying value's
+  // lifetime does not necessarily cover the apply. This is only guaranteed if
+  // the value has no ownership at all, which is the case for a function_ref.
+  if (strippedOwnershipInst && !isa<FunctionRefInst>(funcOper))
+    return nullptr;
 
   if (!isa<FunctionRefInst>(funcOper) &&
       // Optimizing partial_apply will then enable the partial_apply -> apply peephole.
@@ -156,12 +201,30 @@ SILCombiner::optimizeApplyOfConvertFunctionInst(FullApplySite AI,
     return nullptr;
   }
 
+  // The new apply uses the closure directly, but the convert_function still
+  // consumes it unless the old apply is the only user of each conversion
+  // between them, so that they're deleted along with the old apply. Later
+  // combines fix that up, but not when the new apply consumes a closure that
+  // the conversions make noncopyable, because they forward its ownership, or
+  // when the closure consumes a noncopyable argument, because combining the
+  // new apply with the partial_apply has to copy it.
+  if (AI.getFunction()->hasOwnership() && !isOnlyUsedByApply(CFI, AI)) {
+    if (auto *pai = dyn_cast<PartialApplyInst>(funcOper)) {
+      if ((ConvertCalleeTy->isCalleeConsumed() &&
+           CFI->getType().isMoveOnly()) ||
+          consumesNoncopyableArgument(pai))
+        return nullptr;
+    }
+  }
+
   // Ok, we can now perform our transformation. Grab AI's operands and the
   // relevant types from the ConvertFunction function type and AI.
   Builder.setCurrentDebugScope(AI.getDebugScope());
   OperandValueArrayRef Ops = AI.getArguments();
-  SILFunctionConventions substConventions(SubstCalleeTy, CFI->getModule());
-  SILFunctionConventions convertConventions(ConvertCalleeTy, CFI->getModule());
+  SILAddressConventions silConv =
+      SILAddressConventions::forFunction(*CFI->getFunction());
+  SILFunctionConventions substConventions(SubstCalleeTy, silConv);
+  SILFunctionConventions convertConventions(ConvertCalleeTy, silConv);
   auto context = AI.getFunction()->getTypeExpansionContext();
   auto oldOpRetTypes = substConventions.getIndirectSILResultTypes(context);
   auto newOpRetTypes = convertConventions.getIndirectSILResultTypes(context);
@@ -171,6 +234,18 @@ SILCombiner::optimizeApplyOfConvertFunctionInst(FullApplySite AI,
       convertConventions.getIndirectErrorResultType(context);
   auto oldOpParamTypes = substConventions.getParameterSILTypes(context);
   auto newOpParamTypes = convertConventions.getParameterSILTypes(context);
+
+  // Currently we cannot deal with generic arguments/returns. Bail in this case.
+  for (auto newRetTy : newOpRetTypes) {
+    if (newRetTy.hasTypeParameter())
+      return nullptr;
+  }
+  for (auto newParamTy : newOpParamTypes) {
+    if (newParamTy.hasTypeParameter())
+      return nullptr;
+  }
+  if (newIndirectErrorResultType && newIndirectErrorResultType.hasTypeParameter())
+    return nullptr;
 
   llvm::SmallVector<SILValue, 8> Args;
   llvm::SmallVector<BeginBorrowInst *, 8> Borrows;
@@ -231,10 +306,12 @@ SILCombiner::optimizeApplyOfConvertFunctionInst(FullApplySite AI,
   // Convert the direct results if they changed.
   auto oldResultTy = SubstCalleeTy
     ->getDirectFormalResultsType(AI.getModule(),
-                                 AI.getFunction()->getTypeExpansionContext());
+                                 AI.getFunction()->getTypeExpansionContext(),
+                                 AI.getFunction()->hasLoweredAddresses());
   auto newResultTy = ConvertCalleeTy
     ->getDirectFormalResultsType(AI.getModule(),
-                                 AI.getFunction()->getTypeExpansionContext());
+                                 AI.getFunction()->getTypeExpansionContext(),
+                                 AI.getFunction()->hasLoweredAddresses());
   
   // Create the new apply inst.
   if (auto *TAI = dyn_cast<TryApplyInst>(AI)) {
@@ -415,7 +492,7 @@ bool swift::tryOptimizeKeypathOffsetOf(ApplyInst *AI,
       if (propDecl->hasClangNode() && propDecl->getInterfaceType()->isVoid())
         return false;
 
-      if (!parentTy.getStructOrBoundGenericStruct())
+      if (!parentTy.getStructDecl())
         hasOffset = false;
       break;
     }
@@ -465,7 +542,7 @@ bool swift::tryOptimizeKeypathOffsetOf(ApplyInst *AI,
     SILType intType = AI->getType().getOptionalObjectType();
     if (!intType)
       return false;
-    StructDecl *intDecl = intType.getStructOrBoundGenericStruct();
+    StructDecl *intDecl = intType.getStructDecl();
     if (!intDecl || intDecl->getStoredProperties().size() != 1)
       return false;
     VarDecl *member = intDecl->getStoredProperties()[0];
@@ -599,10 +676,6 @@ bool swift::tryOptimizeKeypath(ApplyInst *AI, SILBuilder Builder) {
 ///   %addr = struct_element_addr/ref_element_addr %root_object
 ///   // use %inout_addr
 bool SILCombiner::tryOptimizeInoutKeypath(BeginApplyInst *AI) {
-  // Disable in OSSA because KeyPathProjector is not fully ported
-  if (AI->getFunction()->hasOwnership())
-    return false;
-
   SILFunction *callee = AI->getReferencedFunctionOrNull();
   if (!callee)
     return false;
@@ -666,8 +739,11 @@ SILCombiner::recursivelyCollectARCUsers(UserListTy &Uses, ValueBase *Value) {
 
   for (auto *Use : Value->getUses()) {
     SILInstruction *Inst = Use->getUser();
+    // Debug uses are rewritten during salvage and shouldn't extend lifetimes.
+    if (isa<DebugValueInst>(Inst))
+      continue;
     if (isa<RefCountingInst>(Inst) || isa<DestroyValueInst>(Inst) ||
-        isa<DebugValueInst>(Inst) || isa<EndBorrowInst>(Inst)) {
+        isa<EndBorrowInst>(Inst)) {
       Uses.push_back(Inst);
       continue;
     }
@@ -810,7 +886,7 @@ SILCombiner::buildConcreteOpenedExistentialInfoFromSoleConformingType(
     /// If the argtype is an opened existential conforming to a protocol type
     /// and that the protocol type has a sole conformance, then we can propagate
     /// concrete type for it as well.
-    ArchetypeType *archetypeTy;
+    ArchetypeType *archetypeTy = nullptr;
     if (isa<ExistentialArchetypeType>(SwiftArgType) &&
         (archetypeTy = dyn_cast<ArchetypeType>(SwiftArgType)) &&
         (archetypeTy->getConformsTo().size() == 1)) {
@@ -854,12 +930,38 @@ SILCombiner::buildConcreteOpenedExistentialInfoFromSoleConformingType(
       return std::nullopt;
     }
 
-    SILBuilderWithScope b(std::next(OER->getIterator()), Builder);
-    auto loc = RegularLocation::getAutoGeneratedLocation();
-    SoleCEI.ConcreteValue = b.createUncheckedRefCast(loc, OER, concreteSILType);
-    if (F->hasOwnership() &&
-        SoleCEI.ConcreteValue->getOwnershipKind() == OwnershipKind::Owned) {
+    if (OER->getOwnershipKind() == OwnershipKind::Owned &&
+        !ArgOperand.isConsuming()) {
+      // See buildConcreteOpenedExistentialInfo: neither casting `OER` directly
+      // nor casting a borrow of it works when `ConcreteType` is itself an
+      // opened archetype rather than a genuinely concrete type.
+      if (isa<ExistentialArchetypeType>(ConcreteType))
+        return std::nullopt;
+
+      // Casting `OER` directly would consume it, leaving any other uses of
+      // `OER` (e.g. a sibling `store_borrow` when CSE has merged multiple
+      // opens of the same existential, or `OER`'s own `destroy_value`) without
+      // a valid value to reference. We'd rather cast a borrow instead, so
+      // `OER` itself stays alive and correctly typed for its other uses,
+      // without paying for a retain/release -- but defer actually building
+      // that borrow+cast until createApplyWithConcreteType confirms this
+      // argument is rewritable. Building it eagerly here risks leaving a
+      // `begin_borrow` with no matching `end_borrow` (and no use at all) if
+      // the apply turns out not to be rewritable, e.g. because its result type
+      // also refers to the opened archetype (a method returning `Self`).
       SoleCEI.ConcreteValueNeedsFixup = true;
+    } else {
+      // Either `OER` isn't owned, so casting it directly can't consume
+      // anything it shouldn't; or the apply consumes this argument (@owned),
+      // so casting `OER` directly at the apply site consumes it exactly as
+      // the original, unspecialized apply would have — a borrow can't
+      // satisfy an @owned parameter, and a borrow scope opened here wouldn't
+      // have a destroy to close it against (see the sibling-fixup loop in
+      // createApplyWithConcreteType).
+      auto loc = RegularLocation::getAutoGeneratedLocation();
+      SILBuilderWithScope b(ArgOperand.getUser(), Builder);
+      SoleCEI.ConcreteValue =
+          b.createUncheckedRefCast(loc, OER, concreteSILType);
     }
     return COAI;
   }
@@ -892,20 +994,93 @@ SILCombiner::buildConcreteOpenedExistentialInfo(Operand &ArgOperand) {
   // ArgOperand through the open_existential backward to an init_existential.
   ConcreteOpenedExistentialInfo COEI(ArgOperand);
   if (COEI.CEI) {
+    // An owned concrete value is consumed by the init_existential_ref, e.g.
+    //   %e = init_existential_ref %concrete     // %concrete is owned
+    //   %b = begin_borrow %e
+    //   %o = open_existential_ref %b
+    //   apply %f(%o)
+    // In this case, `%concrete` cannot be used at the apply.
+    bool concreteValueIsConsumed =
+        COEI.CEI->ConcreteValue &&
+        COEI.CEI->ConcreteValue->getOwnershipKind() == OwnershipKind::Owned;
+    // A guaranteed concrete value is not available at the apply if the
+    // existential is copied out of its borrow scope, e.g.
+    //   %b = begin_borrow %c
+    //   %e = init_existential_ref %b             // %b is guaranteed
+    //   %copy = copy_value %e
+    //   end_borrow %b
+    //   %o = open_existential_ref %copy
+    //   apply %f(%o)
+    bool concreteValueIsOutOfScope =
+        COEI.OAI.isExistentialValueCopied && COEI.CEI->ConcreteValue &&
+        COEI.CEI->ConcreteValue->getOwnershipKind() ==
+            OwnershipKind::Guaranteed;
+    if ((COEI.OAI.isExistentialValueFromValueHint || concreteValueIsConsumed ||
+         concreteValueIsOutOfScope) &&
+        COEI.OAI.OpenedArchetypeValue->getOwnershipKind() !=
+            OwnershipKind::Owned) {
+      // The init_existential_ref was found via the value hint of a
+      // `load_borrow` or its concrete operand is not available at the apply.
+      // But we know the concrete type and can just cast the opened value. An
+      // owned opened value is handled below.
+      if (isa<ExistentialArchetypeType>(COEI.CEI->ConcreteType))
+        return std::nullopt;
+      SILBuilderWithScope b(ArgOperand.getUser(), Builder);
+      COEI.CEI->ConcreteValue = b.createUncheckedRefCast(
+          RegularLocation::getAutoGeneratedLocation(),
+          COEI.OAI.OpenedArchetypeValue,
+          COEI.CEI->ConcreteValue->getType());
+      return COEI;
+    }
     auto ConcreteValue = COEI.CEI->ConcreteValue;
     if (ConcreteValue->getFunction()->hasOwnership() &&
-        ConcreteValue->getOwnershipKind() == OwnershipKind::Owned) {
+        COEI.OAI.OpenedArchetypeValue->getOwnershipKind() ==
+            OwnershipKind::Owned) {
       // Make sure that the existential value outlives the apply. This is the case
       // if the apply uses it as argument operand.
       if (!hasUse(COEI.OAI.OpenedArchetypeValue, &ArgOperand))
         return std::nullopt;
 
-      SILBuilderWithScope b(COEI.OAI.OpenedArchetypeValue->getNextInstruction(),
-                            Builder);
       auto loc = RegularLocation::getAutoGeneratedLocation();
-      COEI.CEI->ConcreteValue = b.createUncheckedRefCast(
-          loc, COEI.OAI.OpenedArchetypeValue, ConcreteValue->getType());
-      COEI.CEI->ConcreteValueNeedsFixup = true;
+      if (!ArgOperand.isConsuming()) {
+        // `ConcreteType` can itself be an opened archetype -- a
+        // forwarding/recursive existential, e.g. an already-opened existential
+        // re-wrapped into a less specific protocol -- rather than a genuinely
+        // concrete type. Neither strategy below works in that case: the
+        // deferred borrow+cast never reaches a fixed point because SILCombine
+        // keeps re-simplifying the cast away, and casting
+        // `OpenedArchetypeValue` directly would consume it even though this
+        // argument doesn't, over-consuming it against its own `destroy_value`.
+        // So don't propagate.
+        if (isa<ExistentialArchetypeType>(COEI.CEI->ConcreteType))
+          return std::nullopt;
+
+        // We'd rather cast a borrow of `OpenedArchetypeValue` than
+        // `OpenedArchetypeValue` itself, so that value stays alive and
+        // correctly typed for any of its other uses -- including its own
+        // `destroy_value` (it's owned, so casting it directly would consume
+        // it) -- but defer actually building that borrow+cast until
+        // createApplyWithConcreteType confirms this argument is rewritable.
+        // `ConcreteValue` currently refers to the pre-existential value
+        // already consumed by `init_existential`,
+        // which cannot be reused directly; it's a placeholder that will be
+        // overwritten once we know the borrow+cast will actually be used
+        // (building it eagerly here risks leaving an unused `begin_borrow`
+        // with no matching `end_borrow` if the apply turns out not to be
+        // rewritable, e.g. because its result type also refers to the opened
+        // archetype -- a method returning `Self`).
+        // See `buildConcreteOpenedExistentialInfoFromSoleConformingType`.
+        COEI.CEI->ConcreteValueNeedsFixup = true;
+      } else {
+        // The apply consumes this argument (@owned), so a borrow can't
+        // satisfy that and a borrow scope opened here wouldn't have a destroy
+        // to close it against. Cast `OpenedArchetypeValue` directly at the
+        // apply site instead, consuming it exactly as the original
+        // unspecialized apply would have.
+        SILBuilderWithScope b(ArgOperand.getUser(), Builder);
+        COEI.CEI->ConcreteValue = b.createUncheckedRefCast(
+            loc, COEI.OAI.OpenedArchetypeValue, ConcreteValue->getType());
+      }
     }
     return COEI;
   }
@@ -982,6 +1157,39 @@ static bool canReplaceCopiedArg(FullApplySite Apply, SILValue Arg,
     if (isDestroy(use)) {
       if (!DT->properlyDominates(AI, user))
         return false;
+    } else if (auto *open = dyn_cast<OpenExistentialAddrInst>(user)) {
+      // The concrete value can also be destroyed or moved out through the
+      // opened address, e.g. by
+      //   copy_addr [take] %opened to [init] %temp
+      // before the call. Then the existential's memory no longer holds the
+      // value, and copying it for the call would copy a dead value.
+      for (auto *openUse : open->getUses()) {
+        SILInstruction *openUser = openUse->getUser();
+        // The call itself consuming the opened value is fine: the copy is
+        // made before the call. So is anything after the call.
+        if (openUser == AI || DT->properlyDominates(AI, openUser))
+          continue;
+        if (openUse->isTypeDependent() || openUser->isDebugInstruction())
+          continue;
+        // Otherwise, only allow uses that are known to leave the value in
+        // place.
+        if (auto *copy = dyn_cast<CopyAddrInst>(openUser)) {
+          if (copy->getSrc() == openUse->get() && !copy->isTakeOfSrc())
+            continue;
+        } else if (auto *load = dyn_cast<LoadInst>(openUser)) {
+          if (load->getOwnershipQualifier() != LoadOwnershipQualifier::Take)
+            continue;
+        } else if (isa<LoadBorrowInst>(openUser)) {
+          continue;
+        } else if (auto apply = FullApplySite::isa(openUser)) {
+          if (apply.isArgumentOperand(*openUse) &&
+              !apply.getArgumentConvention(*openUse)
+                   .isOwnedConventionInCaller() &&
+              !apply.getArgumentConvention(*openUse).isInoutConvention())
+            continue;
+        }
+        return false;
+      }
     } else {
       // The caller has to guarantee that there are no other instructions which
       // use the address. This is done in findInitExistential called from
@@ -1113,6 +1321,15 @@ struct ConcreteArgumentCopy {
     if (!paramInfo.isFormalIndirect())
       return std::nullopt;
 
+    // A move-only concrete value can't be copied into a temporary.
+    // Decline the substitution; the caller falls back to
+    // passing existentialInfo.ConcreteValue directly, which is exactly a
+    // take (the callee's parameter convention is still formally indirect
+    // and consumed at this point).
+    if (existentialInfo.ConcreteValue->getType().isAddress() &&
+        existentialInfo.ConcreteValue->getType().isMoveOnly())
+      return std::nullopt;
+
     SILBuilderWithScope builder(apply.getInstruction(), builderCtx);
     auto loc = apply.getLoc();
     auto *asi =
@@ -1187,7 +1404,7 @@ SILValue SILCombiner::canCastArg(FullApplySite Apply,
 /// SSA uses in those cases. Currently we bail out on methods that return Self.
 SILInstruction *SILCombiner::createApplyWithConcreteType(
     FullApplySite Apply,
-    const llvm::SmallDenseMap<unsigned, ConcreteOpenedExistentialInfo> &COAIs,
+    llvm::SmallDenseMap<unsigned, ConcreteOpenedExistentialInfo> &COAIs,
     SILBuilderContext &BuilderCtx) {
 
   // Create the new set of arguments to apply including their substitutions.
@@ -1202,7 +1419,7 @@ SILInstruction *SILCombiner::createApplyWithConcreteType(
 
   // Transform the parameter arguments.
   SmallVector<ConcreteArgumentCopy, 4> concreteArgCopies;
-  llvm::SmallMapVector<SILValue, SILValue, 4> valuesToReplace;
+  llvm::SmallMapVector<SILValue, const ConcreteExistentialInfo*, 4> valuesToReplace;
   for (unsigned EndIdx = Apply.getNumArguments(); ArgIdx < EndIdx; ++ArgIdx) {
     auto ArgIt = COAIs.find(ArgIdx);
     if (ArgIt == COAIs.end()) {
@@ -1211,7 +1428,7 @@ SILInstruction *SILCombiner::createApplyWithConcreteType(
       continue;
     }
     const OpenedArchetypeInfo &OAI = ArgIt->second.OAI;
-    const ConcreteExistentialInfo &CEI = *ArgIt->second.CEI;
+    ConcreteExistentialInfo &CEI = *ArgIt->second.CEI;
     assert(CEI.isValid());
 
     // Check for Arg's concrete type propagation legality.
@@ -1234,6 +1451,18 @@ SILInstruction *SILCombiner::createApplyWithConcreteType(
       continue;
     }
 
+    // We know this argument is rewritable. If buildConcreteOpenedExistentialInfo(*)
+    // deferred building the borrowed cast (to avoid leaving an unused,
+    // unclosed begin_borrow if this point was never reached), build it now.
+    if (CEI.ConcreteValueNeedsFixup) {
+      auto loc = RegularLocation::getAutoGeneratedLocation();
+      SILBuilderWithScope b(OAI.OpenedArchetypeValue->getNextInstruction(),
+                            BuilderCtx);
+      SILValue castOperand = b.createBeginBorrow(loc, OAI.OpenedArchetypeValue);
+      CEI.ConcreteValue = b.createUncheckedRefCast(
+          loc, castOperand, Apply.getFunction()->getLoweredType(CEI.ConcreteType));
+    }
+
     // Ensure that we have a concrete value to propagate.
     assert(CEI.ConcreteValue);
 
@@ -1244,7 +1473,7 @@ SILInstruction *SILCombiner::createApplyWithConcreteType(
       NewArgs.push_back(argSub->tempArg);
     } else {
       if (CEI.ConcreteValueNeedsFixup) {
-        valuesToReplace[OAI.OpenedArchetypeValue] = CEI.ConcreteValue;
+        valuesToReplace[OAI.OpenedArchetypeValue] = {&CEI};
       }
       NewArgs.push_back(CEI.ConcreteValue);
     }
@@ -1266,8 +1495,8 @@ SILInstruction *SILCombiner::createApplyWithConcreteType(
                      ->getType()
                      .substGenericArgs(Apply.getModule(), NewCallSubs, context)
                      .getAs<SILFunctionType>();
-  SILFunctionConventions conv(substTy,
-                              SILModuleConventions(Apply.getModule()));
+  SILFunctionConventions conv(
+      substTy, SILAddressConventions::forFunction(*Apply.getFunction()));
   bool canUpdateArgs = true;
   bool madeUpdate = false;
   for (unsigned index = 0; index < conv.getNumSILArguments(); ++index) {
@@ -1339,17 +1568,87 @@ SILInstruction *SILCombiner::createApplyWithConcreteType(
     }
   }
   // Replace all uses of the opened existential with the unconditional cast to
-  // concrete type.
+  // concrete type. Another `apply` may share this opened existential (e.g.
+  // when CSE has merged multiple opens of the same existential) and call a
+  // `witness_method` that also depends on it. Redirecting such an instruction's
+  // operand without updating its callee would desynchronize the two: the
+  // callee's generic signature would still expect the abstract opened
+  // archetype while its operand now provides the concrete type. So
+  // devirtualize the sibling's `witness_method` with its operand.
   for (auto &valuePair : valuesToReplace) {
     auto openedExistential = valuePair.first;
-    auto uncheckedCast = valuePair.second;
+    auto uncheckedCast = valuePair.second->ConcreteValue;
+    const ConcreteExistentialInfo &CEI = *valuePair.second;
+    // `uncheckedCast` is a forwarded view of the borrow scope opened on
+    // `openedExistential` (see buildConcreteOpenedExistentialInfo*), so
+    // `openedExistential` itself was never consumed by devirtualization and
+    // remains live and correctly typed for uses that can't be redirected to
+    // the concrete type below (e.g. `store_borrow`, which requires its
+    // operand to exactly match a fixed destination type) — those are simply
+    // left unchanged.
+    auto *borrow = cast<BeginBorrowInst>(
+        cast<UncheckedRefCastInst>(uncheckedCast)->getOperand());
     SmallVector<Operand *> uses(openedExistential->getNonTypeDependentUses());
+    SmallVector<Operand *, 4> consumingUses;
     for (auto use : uses) {
       auto *user = use->getUser();
-      if (user == cast<SingleValueInstruction>(uncheckedCast)) {
+      if (user == borrow) {
         continue;
       }
-      use->set(uncheckedCast);
+      if (auto AI = FullApplySite::isa(user)) {
+        if (auto *WMI = dyn_cast<WitnessMethodInst>(AI.getCallee())) {
+          if (WMI->getLookupType() ==
+              openedExistential->getType().getASTType()) {
+            ProtocolConformanceRef conformance =
+                CEI.lookupExistentialConformance(WMI->getLookupProtocol());
+            if (!conformance) {
+              // Can't prove the concrete type satisfies this apply's
+              // requirement.
+              continue;
+            }
+            if (CEI.ConcreteType != WMI->getLookupType() ||
+                conformance != WMI->getConformance()) {
+              replaceWitnessMethodInst(WMI, BuilderCtx, CEI.ConcreteType,
+                                       conformance);
+            }
+          }
+        } else if (llvm::any_of(
+                       AI.getSubstitutionMap().getReplacementTypes(),
+                       [&](Type replacementTy) {
+                         return replacementTy->getCanonicalType() ==
+                                openedExistential->getType().getASTType();
+                       })) {
+          // Unlike the witness_method case above, this sibling `apply` is
+          // generic over the opened existential's type (e.g. calling a
+          // function constrained on the existential's protocol) rather than
+          // dispatching through a witness table. There's no follow-up
+          // devirtualization that will resolve its generic signature to the
+          // concrete type, so redirecting this operand to the concrete cast
+          // would leave the apply's substitution map referring to the
+          // abstract archetype while its operand provides the concrete
+          // type.
+          if (use->isConsuming())
+            consumingUses.push_back(use);
+          continue;
+        }
+        use->set(uncheckedCast);
+        continue;
+      }
+      if (isa<DestroyValueInst>(user) || use->isConsuming()) {
+        consumingUses.push_back(use);
+        continue;
+      }
+      // Any other use (e.g. `store_borrow`) needs `openedExistential`'s
+      // original type; it's still live and correctly typed, so leave it
+      // unchanged.
+    }
+    // The borrow scope must close before `openedExistential` is destroyed;
+    // end it right where `openedExistential`'s own destroys are, which by
+    // construction already occur after every one of its uses.
+    for (auto *use : consumingUses) {
+      SILBuilderWithScope endBorrowBuilder(use->getUser(), BuilderCtx);
+      endBorrowBuilder.createEndBorrow(
+          RegularLocation::getAutoGeneratedLocation(), borrow);
     }
   }
   return NewApply.getInstruction();
@@ -1394,7 +1693,7 @@ SILCombiner::propagateConcreteTypeOfInitExistential(FullApplySite Apply,
     return nullptr;
 
   auto SelfCOEIIt =
-      COEIs.find(Apply.getCalleeArgIndex(Apply.getSelfArgumentOperand()));
+      COEIs.find(Apply.getSubstCalleeArgIndex(Apply.getSelfArgumentOperand()));
 
   // If no SelfCOEI is found, then just update the Apply with new COEIs for
   // other arguments.
@@ -1484,7 +1783,7 @@ static bool shouldReplaceCallByMetadataConstructor(CanType storageMetaTy) {
   if (!storageTy->is_ContiguousArrayStorage())
     return false;
 
-  auto boundGenericTy = dyn_cast<BoundGenericType>(storageTy);
+  auto boundGenericTy = dyn_cast<NominalType>(storageTy);
   if (!boundGenericTy)
     return false;
 
@@ -1492,7 +1791,7 @@ static bool shouldReplaceCallByMetadataConstructor(CanType storageMetaTy) {
   if (genericArgs.size() != 1)
     return false;
   auto ty = genericArgs[0]->getCanonicalType();
-  if (ty->getStructOrBoundGenericStruct() || ty->getEnumOrBoundGenericEnum() ||
+  if (ty->getStructDecl() || ty->getEnumDecl() ||
       isa<BuiltinVectorType>(ty) || isa<BuiltinIntegerType>(ty) ||
       isa<BuiltinFloatType>(ty) || isa<TupleType>(ty) ||
       isa<AnyFunctionType>(ty) || ty->isForeignReferenceType() ||
@@ -1520,15 +1819,8 @@ SILInstruction *SILCombiner::legacyVisitApplyInst(ApplyInst *AI) {
     return nullptr;
 
   SILValue callee = AI->getCallee();
-  for (;;) {
-    if (auto *cee = dyn_cast<ConvertEscapeToNoEscapeInst>(callee)) {
-      callee = cee->getOperand();
-    } else if (auto *mdi = dyn_cast<MarkDependenceInst>(callee)) {
-      callee = mdi->getValue();
-    } else {
-      break;
-    }
-  }
+  while (SILValue converted = lookThroughCalleeConversion(callee))
+    callee = converted;
   if (auto *CFI = dyn_cast<ConvertFunctionInst>(callee))
     return optimizeApplyOfConvertFunctionInst(AI, CFI);
 
@@ -1549,14 +1841,6 @@ SILInstruction *SILCombiner::legacyVisitApplyInst(ApplyInst *AI) {
   }
 
   if (SF) {
-    if (SF->hasSemanticsAttr(semantics::ARRAY_UNINITIALIZED)) {
-      UserListTy Users;
-      // If the uninitialized array is only written into then it can be removed.
-      if (recursivelyCollectARCUsers(Users, AI)) {
-        if (eraseApply(AI, Users))
-          return nullptr;
-      }
-    }
     if (SF->hasSemanticsAttr(semantics::ARRAY_GET_CONTIGUOUSARRAYSTORAGETYPE)) {
       auto silTy = AI->getType();
       auto storageTy = AI->getType().getASTType();
@@ -1576,17 +1860,6 @@ SILInstruction *SILCombiner::legacyVisitApplyInst(ApplyInst *AI) {
     return cloneFullApplySiteReplacingCallee(AI, DFI->getOperand(0),
                                              Builder.getBuilderContext())
       .getInstruction();
-  }
-
-  // (apply (thin_to_thick_function f)) to (apply f)
-  if (auto *TTTFI = dyn_cast<ThinToThickFunctionInst>(AI->getCallee())) {
-    // We currently don't remove any possible retain associated with the thick
-    // function when rewriting the callsite. This should be ok because the
-    // ABI normally expects a guaranteed callee.
-    if (!AI->getOrigCalleeType()->isCalleeConsumed())
-      return cloneFullApplySiteReplacingCallee(AI, TTTFI->getOperand(),
-                                               Builder.getBuilderContext())
-          .getInstruction();
   }
 
   // (apply (witness_method)) -> propagate information about
@@ -1699,17 +1972,6 @@ SILInstruction *SILCombiner::legacyVisitTryApplyInst(TryApplyInst *AI) {
       }
     }
     // We found a user that we can't handle.
-  }
-
-  // (try_apply (thin_to_thick_function f)) to (try_apply f)
-  if (auto *TTTFI = dyn_cast<ThinToThickFunctionInst>(AI->getCallee())) {
-    // We currently don't remove any possible retain associated with the thick
-    // function when rewriting the callsite. This should be ok because the
-    // ABI normally expects a guaranteed callee.
-    if (!AI->getOrigCalleeType()->isCalleeConsumed())
-      return cloneFullApplySiteReplacingCallee(AI, TTTFI->getOperand(),
-                                               Builder.getBuilderContext())
-          .getInstruction();
   }
 
   // (apply (witness_method)) -> propagate information about

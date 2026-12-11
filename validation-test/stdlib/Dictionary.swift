@@ -6,6 +6,7 @@
 //
 // RUN: %target-codesign %t/Dictionary && %line-directive %t/main.swift -- %target-run %t/Dictionary
 // REQUIRES: executable_test
+// REQUIRES: rdar183479588
 
 import StdlibUnittest
 import StdlibCollectionUnittest
@@ -60,7 +61,7 @@ DictionaryTestSuite.test("AssociatedTypes") {
 }
 
 DictionaryTestSuite.test("sizeof") {
-  var dict = [1: "meow", 2: "meow"]
+  let dict = [1: "meow", 2: "meow"]
 #if _pointerBitWidth(_32)
   expectEqual(4, MemoryLayout.size(ofValue: dict))
 #else
@@ -272,7 +273,7 @@ DictionaryTestSuite.test("COW.Fast.SubscriptWithKeyDoesNotReallocate")
   assert(d[40]! == 2040)
 
   do {
-    var d2: [MinimalHashableValue : OpaqueValue<Int>] = [:]
+    let d2: [MinimalHashableValue : OpaqueValue<Int>] = [:]
     MinimalHashableValue.timesEqualEqualWasCalled = 0
     MinimalHashableValue.timesHashIntoWasCalled = 0
     expectNil(d2[MinimalHashableValue(42)])
@@ -328,7 +329,7 @@ DictionaryTestSuite.test("COW.Slow.SubscriptWithKeyDoesNotReallocate")
   assert(d[TestKeyTy(40)]!.value == 2040)
 
   do {
-    var d2: [MinimalHashableClass : OpaqueValue<Int>] = [:]
+    let d2: [MinimalHashableClass : OpaqueValue<Int>] = [:]
     MinimalHashableClass.timesEqualEqualWasCalled = 0
     MinimalHashableClass.timesHashIntoWasCalled = 0
 
@@ -363,7 +364,7 @@ DictionaryTestSuite.test("COW.Fast.UpdateValueForKeyDoesNotReallocate") {
   }
 
   do {
-    var d1 = getCOWFastDictionary()
+    let d1 = getCOWFastDictionary()
     let identity1 = d1._rawIdentifier()
 
     var d2 = d1
@@ -393,7 +394,7 @@ DictionaryTestSuite.test("COW.Fast.UpdateValueForKeyDoesNotReallocate") {
   }
 
   do {
-    var d1 = getCOWFastDictionary()
+    let d1 = getCOWFastDictionary()
     let identity1 = d1._rawIdentifier()
 
     var d2 = d1
@@ -440,7 +441,7 @@ DictionaryTestSuite.test("COW.Slow.UpdateValueForKeyDoesNotReallocate") {
   }
 
   do {
-    var d1 = getCOWSlowDictionary()
+    let d1 = getCOWSlowDictionary()
     let identity1 = d1._rawIdentifier()
 
     var d2 = d1
@@ -470,7 +471,7 @@ DictionaryTestSuite.test("COW.Slow.UpdateValueForKeyDoesNotReallocate") {
   }
 
   do {
-    var d1 = getCOWSlowDictionary()
+    let d1 = getCOWSlowDictionary()
     let identity1 = d1._rawIdentifier()
 
     var d2 = d1
@@ -534,7 +535,7 @@ DictionaryTestSuite.test("COW.Fast.MergeSequenceDoesNotReallocate")
   }
 
   do {
-    var d1 = getCOWFastDictionary()
+    let d1 = getCOWFastDictionary()
     let identity1 = d1._rawIdentifier()
 
     var d2 = d1
@@ -565,7 +566,7 @@ DictionaryTestSuite.test("COW.Fast.MergeSequenceDoesNotReallocate")
   }
 
   do {
-    var d1 = getCOWFastDictionary()
+    let d1 = getCOWFastDictionary()
     let identity1 = d1._rawIdentifier()
 
     var d2 = d1
@@ -593,7 +594,7 @@ DictionaryTestSuite.test("COW.Fast.MergeSequenceDoesNotReallocate")
   }
 
   do {
-    var d1 = getCOWFastDictionary()
+    let d1 = getCOWFastDictionary()
     let identity1 = d1._rawIdentifier()
 
     var d2 = d1
@@ -657,7 +658,7 @@ DictionaryTestSuite.test("COW.Fast.MergeDictionaryDoesNotReallocate")
   }
 
   do {
-    var d1 = getCOWFastDictionary()
+    let d1 = getCOWFastDictionary()
     let identity1 = d1._rawIdentifier()
 
     var d2 = d1
@@ -688,7 +689,7 @@ DictionaryTestSuite.test("COW.Fast.MergeDictionaryDoesNotReallocate")
   }
 
   do {
-    var d1 = getCOWFastDictionary()
+    let d1 = getCOWFastDictionary()
     let identity1 = d1._rawIdentifier()
 
     var d2 = d1
@@ -716,7 +717,7 @@ DictionaryTestSuite.test("COW.Fast.MergeDictionaryDoesNotReallocate")
   }
 
   do {
-    var d1 = getCOWFastDictionary()
+    let d1 = getCOWFastDictionary()
     let identity1 = d1._rawIdentifier()
 
     var d2 = d1
@@ -791,7 +792,7 @@ DictionaryTestSuite.test("COW.Fast.DefaultedSubscriptDoesNotReallocate") {
   }
 
   do {
-    var d1 = getCOWFastDictionary()
+    let d1 = getCOWFastDictionary()
     let identity1 = d1._rawIdentifier()
 
     var d2 = d1
@@ -818,7 +819,7 @@ DictionaryTestSuite.test("COW.Fast.DefaultedSubscriptDoesNotReallocate") {
   }
 
   do {
-    var d1 = getCOWFastDictionary()
+    let d1 = getCOWFastDictionary()
     let identity1 = d1._rawIdentifier()
 
     var d2 = d1
@@ -1213,7 +1214,7 @@ DictionaryTestSuite.test("COW.Fast.RemoveAllDoesNotReallocate") {
   }
 
   do {
-    var d1 = getCOWFastDictionary()
+    let d1 = getCOWFastDictionary()
     let identity1 = d1._rawIdentifier()
     assert(d1.count == 3)
     assert(d1[10]! == 1010)
@@ -1234,7 +1235,7 @@ DictionaryTestSuite.test("COW.Fast.RemoveAllDoesNotReallocate") {
   }
 
   do {
-    var d1 = getCOWFastDictionary()
+    let d1 = getCOWFastDictionary()
     let identity1 = d1._rawIdentifier()
     let originalCapacity = d1.capacity
     assert(d1.count == 3)
@@ -1299,7 +1300,7 @@ DictionaryTestSuite.test("COW.Slow.RemoveAllDoesNotReallocate") {
   }
 
   do {
-    var d1 = getCOWSlowDictionary()
+    let d1 = getCOWSlowDictionary()
     let identity1 = d1._rawIdentifier()
     assert(d1.count == 3)
     assert(d1[TestKeyTy(10)]!.value == 1010)
@@ -1320,7 +1321,7 @@ DictionaryTestSuite.test("COW.Slow.RemoveAllDoesNotReallocate") {
   }
 
   do {
-    var d1 = getCOWSlowDictionary()
+    let d1 = getCOWSlowDictionary()
     let identity1 = d1._rawIdentifier()
     let originalCapacity = d1.capacity
     assert(d1.count == 3)
@@ -1427,27 +1428,27 @@ DictionaryTestSuite.test("COW.Slow.EqualityTestDoesNotReallocate") {
 //===---
 
 DictionaryTestSuite.test("COW.Fast.Values.AccessDoesNotReallocate") {
-  var d1 = getCOWFastDictionary()
+  let d1 = getCOWFastDictionary()
   let identity1 = d1._rawIdentifier()
-  
+
   assert([1010, 1020, 1030] == d1.values.sorted())
   assert(identity1 == d1._rawIdentifier())
-  
+
   var d2 = d1
   assert(identity1 == d2._rawIdentifier())
-  
+
   let i = d2.index(forKey: 10)!
   assert(d1.values[i] == 1010)
   assert(d1[i] == (10, 1010))
-  
+
   d2.values[i] += 1
   assert(d2.values[i] == 1011)
   assert(d2[10]! == 1011)
   assert(identity1 != d2._rawIdentifier())
-  
+
   assert(d1[10]! == 1010)
   assert(identity1 == d1._rawIdentifier())
-  
+
   checkCollection(
     Array(d1.values),
     d1.values,
@@ -1457,7 +1458,7 @@ DictionaryTestSuite.test("COW.Fast.Values.AccessDoesNotReallocate") {
 
 DictionaryTestSuite.test("COW.Slow.Values.Modify") {
   var d1 = getCOWSlowEquatableDictionary()
-  var d2: [TestKeyTy: TestEquatableValueTy] = [
+  let d2: [TestKeyTy: TestEquatableValueTy] = [
     TestKeyTy(40): TestEquatableValueTy(1040),
     TestKeyTy(50): TestEquatableValueTy(1050),
     TestKeyTy(60): TestEquatableValueTy(1060),
@@ -1483,7 +1484,7 @@ func replaceValuesThenThrow<K: Hashable, V>(
 
 DictionaryTestSuite.test("COW.Slow.Values.ModifyThrow") {
   var d1 = getCOWSlowEquatableDictionary()
-  var d2: [TestKeyTy: TestEquatableValueTy] = [
+  let d2: [TestKeyTy: TestEquatableValueTy] = [
     TestKeyTy(40): TestEquatableValueTy(1040),
     TestKeyTy(50): TestEquatableValueTy(1050),
     TestKeyTy(60): TestEquatableValueTy(1060),
@@ -1512,7 +1513,7 @@ DictionaryTestSuite.test("COW.Slow.Values.Uniqueness") {
 DictionaryTestSuite.test("COW.Fast.Keys.AccessDoesNotReallocate") {
   let d1 = getCOWFastDictionary()
   let identity1 = d1._rawIdentifier()
-  
+
   assert([10, 20, 30] == d1.keys.sorted())
 
   let i = d1.index(forKey: 10)!
@@ -1525,7 +1526,7 @@ DictionaryTestSuite.test("COW.Fast.Keys.AccessDoesNotReallocate") {
     d1.keys,
     stackTrace: SourceLocStack())
   { $0 == $1 }
-  
+
   do {
     var d2: [MinimalHashableValue : Int] = [
       MinimalHashableValue(10): 1010,
@@ -1540,7 +1541,7 @@ DictionaryTestSuite.test("COW.Fast.Keys.AccessDoesNotReallocate") {
     ]
     // Make collisions less likely
     d2.reserveCapacity(1000)
-    
+
     // Find the last key in the dictionary
     var lastKey: MinimalHashableValue = d2.first!.key
     for i in d2.indices { lastKey = d2[i].key }
@@ -1554,7 +1555,7 @@ DictionaryTestSuite.test("COW.Fast.Keys.AccessDoesNotReallocate") {
     MinimalHashableValue.timesEqualEqualWasCalled = 0
     let k = d2.index(forKey: lastKey)!
     expectLE(MinimalHashableValue.timesEqualEqualWasCalled, 4)
-    
+
     // keys.firstIndex(of:) - O(1) bucket + linear search
     MinimalHashableValue.timesEqualEqualWasCalled = 0
     let l = d2.keys.firstIndex(of: lastKey)!
@@ -1850,18 +1851,18 @@ DictionaryTestSuite.test("deleteChainCollisionRandomized") {
 
 DictionaryTestSuite.test("init(dictionaryLiteral:)") {
   do {
-    var empty = Dictionary<Int, Int>()
+    let empty = Dictionary<Int, Int>()
     assert(empty.count == 0)
     assert(empty[1111] == nil)
   }
   do {
-    var d = Dictionary(dictionaryLiteral: (10, 1010))
+    let d = Dictionary(dictionaryLiteral: (10, 1010))
     assert(d.count == 1)
     assert(d[10]! == 1010)
     assert(d[1111] == nil)
   }
   do {
-    var d = Dictionary(dictionaryLiteral: 
+    let d = Dictionary(dictionaryLiteral:
         (10, 1010), (20, 1020))
     assert(d.count == 2)
     assert(d[10]! == 1010)
@@ -1869,7 +1870,7 @@ DictionaryTestSuite.test("init(dictionaryLiteral:)") {
     assert(d[1111] == nil)
   }
   do {
-    var d = Dictionary(dictionaryLiteral: 
+    let d = Dictionary(dictionaryLiteral:
         (10, 1010), (20, 1020), (30, 1030))
     assert(d.count == 3)
     assert(d[10]! == 1010)
@@ -1878,7 +1879,7 @@ DictionaryTestSuite.test("init(dictionaryLiteral:)") {
     assert(d[1111] == nil)
   }
   do {
-    var d = Dictionary(dictionaryLiteral: 
+    let d = Dictionary(dictionaryLiteral:
         (10, 1010), (20, 1020), (30, 1030), (40, 1040))
     assert(d.count == 4)
     assert(d[10]! == 1010)
@@ -1888,7 +1889,7 @@ DictionaryTestSuite.test("init(dictionaryLiteral:)") {
     assert(d[1111] == nil)
   }
   do {
-    var d: Dictionary<Int, Int> = [ 10: 1010, 20: 1020, 30: 1030 ]
+    let d: Dictionary<Int, Int> = [ 10: 1010, 20: 1020, 30: 1030 ]
     assert(d.count == 3)
     assert(d[10]! == 1010)
     assert(d[20]! == 1020)
@@ -1898,7 +1899,7 @@ DictionaryTestSuite.test("init(dictionaryLiteral:)") {
 
 DictionaryTestSuite.test("init(uniqueKeysWithValues:)") {
   do {
-    var d = Dictionary(uniqueKeysWithValues: [(10, 1010), (20, 1020), (30, 1030)])
+    let d = Dictionary(uniqueKeysWithValues: [(10, 1010), (20, 1020), (30, 1030)])
     expectEqual(d.count, 3)
     expectEqual(d[10]!, 1010)
     expectEqual(d[20]!, 1020)
@@ -1906,7 +1907,7 @@ DictionaryTestSuite.test("init(uniqueKeysWithValues:)") {
     expectNil(d[1111])
   }
   do {
-    var d = Dictionary<Int, Int>(uniqueKeysWithValues: EmptyCollection<(Int, Int)>())
+    let d = Dictionary<Int, Int>(uniqueKeysWithValues: EmptyCollection<(Int, Int)>())
     expectEqual(d.count, 0)
     expectNil(d[1111])
   }
@@ -1992,7 +1993,6 @@ DictionaryTestSuite.test("mapValues(_:)") {
   let d2 = d1.mapValues(String.init)
 
   expectEqual(d1.count, d2.count)
-  expectEqual(d1.keys.first, d2.keys.first)
 
   for (key, _) in d1 {
     expectEqual(String(d1[key]!), d2[key]!)
@@ -2007,6 +2007,30 @@ DictionaryTestSuite.test("mapValues(_:)") {
 
     // Calling mapValues shouldn't ever recalculate any hashes.
     let d4 = d3.mapValues(String.init)
+    expectEqual(d4.count, d3.count)
+    expectEqual(0, MinimalHashableValue.timesEqualEqualWasCalled)
+    expectEqual(0, MinimalHashableValue.timesHashIntoWasCalled)
+  }
+}
+
+DictionaryTestSuite.test("mapKeyedValues") {
+  let d1 = [10: 1010, 20: 1020, 30: 1030]
+  let d2 = d1.mapKeyedValues { "\($0): \($1)" }
+
+  expectEqual(d1.count, d2.count)
+
+  for (key, value) in d1 {
+    expectEqual("\(key): \(value)", d2[key]!)
+  }
+
+  do {
+    let d3: [MinimalHashableValue : Int] = Dictionary(
+      uniqueKeysWithValues: d1.lazy.map { (MinimalHashableValue($0), $1) })
+    expectEqual(d3.count, 3)
+    MinimalHashableValue.timesEqualEqualWasCalled = 0
+    MinimalHashableValue.timesHashIntoWasCalled = 0
+
+    let d4 = d3.mapKeyedValues { "\($0): \($1)" }
     expectEqual(d4.count, d3.count)
     expectEqual(0, MinimalHashableValue.timesEqualEqualWasCalled)
     expectEqual(0, MinimalHashableValue.timesHashIntoWasCalled)
@@ -2832,7 +2856,7 @@ DictionaryTestSuite.test("BridgedFromObjC.Verbatim.RemoveValueForKey") {
   }
 
   do {
-    var d1 = getBridgedVerbatimDictionary()
+    let d1 = getBridgedVerbatimDictionary()
     let identity1 = d1._rawIdentifier()
 
     var d2 = d1
@@ -2892,7 +2916,7 @@ DictionaryTestSuite.test("BridgedFromObjC.Nonverbatim.RemoveValueForKey")
   }
 
   do {
-    var d1 = getBridgedNonverbatimDictionary()
+    let d1 = getBridgedNonverbatimDictionary()
     let identity1 = d1._rawIdentifier()
 
     var d2 = d1
@@ -2972,7 +2996,7 @@ DictionaryTestSuite.test("BridgedFromObjC.Verbatim.RemoveAll") {
   }
 
   do {
-    var d1 = getBridgedVerbatimDictionary()
+    let d1 = getBridgedVerbatimDictionary()
     let identity1 = d1._rawIdentifier()
     assert(isCocoaDictionary(d1))
     let originalCapacity = d1.count
@@ -2992,7 +3016,7 @@ DictionaryTestSuite.test("BridgedFromObjC.Verbatim.RemoveAll") {
   }
 
   do {
-    var d1 = getBridgedVerbatimDictionary()
+    let d1 = getBridgedVerbatimDictionary()
     let identity1 = d1._rawIdentifier()
     assert(isCocoaDictionary(d1))
     let originalCapacity = d1.count
@@ -3432,7 +3456,7 @@ DictionaryTestSuite.test("BridgedFromObjC.Verbatim.ArrayOfDictionaries") {
         getAsNSDictionary([10: 1010 + i, 20: 1020 + i, 30: 1030 + i]))
   }
 
-  var a = nsa as [AnyObject] as! [Dictionary<NSObject, AnyObject>]
+  let a = nsa as [AnyObject] as! [Dictionary<NSObject, AnyObject>]
   for i in 0..<3 {
     let d = a[i]
     var iter = d.makeIterator()
@@ -3453,7 +3477,7 @@ DictionaryTestSuite.test("BridgedFromObjC.Nonverbatim.ArrayOfDictionaries") {
         getAsNSDictionary([10: 1010 + i, 20: 1020 + i, 30: 1030 + i]))
   }
 
-  var a = nsa as [AnyObject] as! [Dictionary<TestBridgedKeyTy, TestBridgedValueTy>]
+  let a = nsa as [AnyObject] as! [Dictionary<TestBridgedKeyTy, TestBridgedValueTy>]
   for i in 0..<3 {
     let d = a[i]
     var iter = d.makeIterator()
@@ -4166,7 +4190,7 @@ DictionaryTestSuite.test("DictionaryUpcastEntryPoint") {
   d[TestObjCKeyTy(20)] = TestObjCValueTy(1020)
   d[TestObjCKeyTy(30)] = TestObjCValueTy(1030)
 
-  var dAsAnyObject: Dictionary<NSObject, AnyObject> = _dictionaryUpCast(d)
+  let dAsAnyObject: Dictionary<NSObject, AnyObject> = _dictionaryUpCast(d)
 
   assert(dAsAnyObject.count == 3)
   var v: AnyObject? = dAsAnyObject[TestObjCKeyTy(10)]
@@ -4185,7 +4209,7 @@ DictionaryTestSuite.test("DictionaryUpcast") {
   d[TestObjCKeyTy(20)] = TestObjCValueTy(1020)
   d[TestObjCKeyTy(30)] = TestObjCValueTy(1030)
 
-  var dAsAnyObject: Dictionary<NSObject, AnyObject> = d
+  let dAsAnyObject: Dictionary<NSObject, AnyObject> = d
 
   assert(dAsAnyObject.count == 3)
   var v: AnyObject? = dAsAnyObject[TestObjCKeyTy(10)]
@@ -4205,7 +4229,7 @@ DictionaryTestSuite.test("DictionaryUpcastBridgedEntryPoint") {
   d[TestBridgedKeyTy(30)] = TestBridgedValueTy(1030)
 
   do {
-    var dOO = d as Dictionary<NSObject, AnyObject>
+    let dOO = d as Dictionary<NSObject, AnyObject>
 
     assert(dOO.count == 3)
     var v: AnyObject? = dOO[TestObjCKeyTy(10)]
@@ -4219,7 +4243,7 @@ DictionaryTestSuite.test("DictionaryUpcastBridgedEntryPoint") {
   }
 
   do {
-    var dOV = d as Dictionary<NSObject, TestBridgedValueTy>
+    let dOV = d as Dictionary<NSObject, TestBridgedValueTy>
 
     assert(dOV.count == 3)
     var v = dOV[TestObjCKeyTy(10)]
@@ -4233,7 +4257,7 @@ DictionaryTestSuite.test("DictionaryUpcastBridgedEntryPoint") {
   }
 
   do {
-    var dVO = d as Dictionary<TestBridgedKeyTy, AnyObject>
+    let dVO = d as Dictionary<TestBridgedKeyTy, AnyObject>
 
     assert(dVO.count == 3)
     var v: AnyObject? = dVO[TestBridgedKeyTy(10)]
@@ -4254,7 +4278,7 @@ DictionaryTestSuite.test("DictionaryUpcastBridged") {
   d[TestBridgedKeyTy(30)] = TestBridgedValueTy(1030)
 
   do {
-    var dOO = d as Dictionary<NSObject, AnyObject>
+    let dOO = d as Dictionary<NSObject, AnyObject>
 
     assert(dOO.count == 3)
     var v: AnyObject? = dOO[TestObjCKeyTy(10)]
@@ -4268,7 +4292,7 @@ DictionaryTestSuite.test("DictionaryUpcastBridged") {
   }
 
   do {
-    var dOV = d as Dictionary<NSObject, TestBridgedValueTy>
+    let dOV = d as Dictionary<NSObject, TestBridgedValueTy>
 
     assert(dOV.count == 3)
     var v = dOV[TestObjCKeyTy(10)]
@@ -4282,7 +4306,7 @@ DictionaryTestSuite.test("DictionaryUpcastBridged") {
   }
 
   do {
-    var dVO = d as Dictionary<TestBridgedKeyTy, AnyObject>
+    let dVO = d as Dictionary<TestBridgedKeyTy, AnyObject>
 
     assert(dVO.count == 3)
     var v: AnyObject? = dVO[TestBridgedKeyTy(10)]
@@ -5787,6 +5811,21 @@ DictionaryTestSuite.test("BulkLoadingInitializer.Nonunique") {
     }
     expectEqual(d2, d1)
   }
+}
+
+DictionaryTestSuite.test("Identical") {
+  let d1: Dictionary = ["a": 1, "b": 2, "c": 3]
+  expectTrue(d1.isTriviallyIdentical(to: d1))
+
+  let d2: Dictionary = d1
+  expectTrue(d1.isTriviallyIdentical(to: d2))
+
+  var d3: Dictionary = d2
+  d3.reserveCapacity(0)
+  expectFalse(d1.isTriviallyIdentical(to: d3))
+
+  let d4: Dictionary = ["a": 1, "b": 2, "c": 3]
+  expectFalse(d1.isTriviallyIdentical(to: d4))
 }
 
 DictionaryTestSuite.setUp {

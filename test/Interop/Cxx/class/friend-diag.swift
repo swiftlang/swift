@@ -1,6 +1,6 @@
 // RUN: rm -rf %t
 // RUN: split-file %s %t
-// RUN: %target-swiftxx-frontend -typecheck -I %t/Inputs %t/test.swift -verify
+// RUN: %target-swiftxx-frontend -typecheck -I %t/Inputs %t/test.swift -verify -verify-ignore-unrelated
 
 //--- Inputs/module.modulemap
 module FriendClass {
@@ -16,7 +16,7 @@ class B {
   ~B() = delete;
 };
 
-class D : public B<D> { // expected-note {{record 'D' is not automatically available}}
+class D : public B<D> {
   friend class B<D>;
 };
 

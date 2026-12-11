@@ -19,7 +19,7 @@ import Swift
 public // SPI Distributed
 func _getParameterCount(mangledMethodName name: String) -> Int32 {
   let nameUTF8 = Array(name.utf8)
-  return unsafe nameUTF8.withUnsafeBufferPointer { nameUTF8 in
+  return nameUTF8.withUnsafeBufferPointer { nameUTF8 in
     return unsafe __getParameterCount(
         nameUTF8.baseAddress!, UInt(nameUTF8.endIndex))
   }
@@ -47,7 +47,7 @@ func _getParameterTypeInfo(
   into typesBuffer: Builtin.RawPointer, length typesLength: Int
 ) -> Int32 {
   let nameUTF8 = Array(name.utf8)
-  return unsafe nameUTF8.withUnsafeBufferPointer { nameUTF8 in
+  return nameUTF8.withUnsafeBufferPointer { nameUTF8 in
     return unsafe __getParameterTypeInfo(
         nameUTF8.baseAddress!, UInt(nameUTF8.endIndex),
         genericEnv, genericArguments, typesBuffer, typesLength)
@@ -75,7 +75,7 @@ func _getReturnTypeInfo(
   genericArguments: UnsafeRawPointer?
 ) -> Any.Type? {
   let nameUTF8 = Array(name.utf8)
-  return unsafe nameUTF8.withUnsafeBufferPointer { nameUTF8 in
+  return nameUTF8.withUnsafeBufferPointer { nameUTF8 in
     return unsafe __getReturnTypeInfo(nameUTF8.baseAddress!, UInt(nameUTF8.endIndex),
                                genericEnv, genericArguments)
   }
@@ -111,6 +111,22 @@ func _getWitnessTablesFor(
   environment: UnsafeRawPointer,
   genericArguments: UnsafeRawPointer
 ) -> (UnsafeRawPointer, Int)
+
+@available(SwiftStdlib 6.5, *)
+@_silgen_name("swift_distributed_getGenericEnvironmentKeyArgumentCount")
+internal
+func _getGenericEnvironmentKeyArgumentCount(
+  _ environment: UnsafeRawPointer? // GenericEnvironmentDescriptor *
+) -> Int
+
+@available(StdlibDeploymentTarget 6.5, *)
+@usableFromInline
+@_silgen_name("swift_distributed_getAccessibleRecord")
+internal func _getDistributedAccessibleRecord(
+  _ targetNameStart: UnsafePointer<UInt8>,
+  _ targetNameLength: UInt
+) -> UnsafeRawPointer?
+
 
 @available(SwiftStdlib 5.7, *)
 @_silgen_name("swift_distributed_makeDistributedTargetAccessorNotFoundError")

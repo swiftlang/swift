@@ -16,12 +16,14 @@
 
 #define DEBUG_TYPE "differentiation"
 
-#include "swift/SIL/ApplySite.h"
 #include "swift/SILOptimizer/Differentiation/LinearMapInfo.h"
+#include "swift/SIL/ApplySite.h"
+#include "swift/SILOptimizer/Analysis/ArraySemantic.h"
 #include "swift/SILOptimizer/Differentiation/ADContext.h"
 
 #include "swift/AST/DeclContext.h"
 #include "swift/AST/ParameterList.h"
+#include "swift/AST/SemanticAttrs.h"
 #include "swift/AST/SourceFile.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/SIL/LoopInfo.h"
@@ -67,8 +69,8 @@ LinearMapInfo::LinearMapInfo(ADContext &context, AutoDiffLinearMapKind kind,
 
 SILType LinearMapInfo::remapTypeInDerivative(SILType ty) {
   if (ty.hasArchetype())
-    return derivative->mapTypeIntoContext(ty.mapTypeOutOfContext());
-  return derivative->mapTypeIntoContext(ty);
+    return derivative->mapTypeIntoEnvironment(ty.mapTypeOutOfEnvironment());
+  return derivative->mapTypeIntoEnvironment(ty);
 }
 
 EnumDecl *
@@ -100,8 +102,10 @@ LinearMapInfo::createBranchingTraceDecl(SILBasicBlock *originalBB,
   case swift::SILLinkage::Public:
   case swift::SILLinkage::PublicNonABI:
     // Branching trace enums shall not be resilient.
-    branchingTraceDecl->getAttrs().add(new (astCtx) FrozenAttr(/*implicit*/ true));
-    branchingTraceDecl->getAttrs().add(new (astCtx) UsableFromInlineAttr(/*Implicit*/ true));
+    branchingTraceDecl->addAttribute(new (astCtx)
+                                         FrozenAttr(/*implicit*/ true));
+    branchingTraceDecl->addAttribute(
+        new (astCtx) UsableFromInlineAttr(/*Implicit*/ true));
     LLVM_FALLTHROUGH;
   case swift::SILLinkage::Hidden:
   case swift::SILLinkage::Shared:
@@ -144,14 +148,15 @@ void LinearMapInfo::populateBranchingTraceDecl(SILBasicBlock *originalBB,
       heapAllocatedContext = true;
       decl->setInterfaceType(astCtx.TheRawPointerType);
     } else { // Otherwise the payload is the linear map tuple.
-      auto *linearMapStructTy = getLinearMapTupleType(predBB);
+      auto *linearMapTupleTy = getLinearMapTupleType(predBB);
       // Do not create entries for unreachable predecessors
-      if (!linearMapStructTy)
+      if (!linearMapTupleTy)
         continue;
-      auto canLinearMapStructTy = linearMapStructTy->getCanonicalType();
-      decl->setInterfaceType(
-          canLinearMapStructTy->hasArchetype()
-              ? canLinearMapStructTy->mapTypeOutOfContext() : canLinearMapStructTy);
+
+      auto canLinearMapTupleTy = linearMapTupleTy->getCanonicalType();
+      decl->setInterfaceType(canLinearMapTupleTy->hasArchetype()
+                                 ? canLinearMapTupleTy->mapTypeOutOfEnvironment()
+                                 : canLinearMapTupleTy);
     }
     // Create enum element and enum case declarations.
     auto *paramList = ParameterList::create(astCtx, {decl});
@@ -183,15 +188,19 @@ Type LinearMapInfo::getLinearMapType(ADContext &context, FullApplySite fai) {
   auto hasActiveResults = llvm::any_of(allResults, [&](SILValue res) {
     return activityInfo.isActive(res, config);
   });
+
   bool hasActiveSemanticResultArgument = false;
   bool hasActiveArguments = false;
-  auto numIndirectResults = fai.getNumIndirectSILResults();
+  // `getArgumentsWithoutIndirectResults()` skips the indirect results and the
+  // indirect error results, so the parameters start at
+  // `getSILArgIndexOfFirstParam()` in SIL argument order.
+  auto firstParamArgIdx = fai.getSubstCalleeConv().getSILArgIndexOfFirstParam();
   for (auto argIdx : range(fai.getSubstCalleeConv().getNumParameters())) {
     auto arg = fai.getArgumentsWithoutIndirectResults()[argIdx];
     if (activityInfo.isActive(arg, config)) {
       hasActiveArguments = true;
       auto paramInfo = fai.getSubstCalleeConv().getParamInfoForSILArg(
-          numIndirectResults + argIdx);
+          firstParamArgIdx + argIdx);
       if (paramInfo.isAutoDiffSemanticResult())
         hasActiveSemanticResultArgument = true;
     }
@@ -201,23 +210,17 @@ Type LinearMapInfo::getLinearMapType(ADContext &context, FullApplySite fai) {
   if (!hasActiveResults && !hasActiveSemanticResultArgument)
     return {};
 
-  // Compute differentiability parameters.
-  // - If the callee has `@differentiable` function type, use differentiation
-  //   parameters from the function type.
-  // - Otherwise, use the active parameters.
-  IndexSubset *parameters;
+  // Compute differentiability parameters. Always use active parameters here.
+  // If the callee has `@differentiable` function type, then vjp cloner is
+  // responsible for subset parameter thunks if necessary.
   auto origFnSubstTy = fai.getSubstCalleeType();
   auto remappedOrigFnSubstTy =
       remapTypeInDerivative(SILType::getPrimitiveObjectType(origFnSubstTy))
           .castTo<SILFunctionType>()
           ->getUnsubstitutedType(original->getModule());
-  if (remappedOrigFnSubstTy->isDifferentiable()) {
-    parameters = remappedOrigFnSubstTy->getDifferentiabilityParameterIndices();
-  } else {
-    parameters = IndexSubset::get(
-        original->getASTContext(),
-        fai.getArgumentsWithoutIndirectResults().size(), activeParamIndices);
-  }
+  auto *parameters = IndexSubset::get(
+      original->getASTContext(),
+      fai.getArgumentsWithoutIndirectResults().size(), activeParamIndices);
   // Compute differentiability results.
   auto *results = IndexSubset::get(original->getASTContext(),
                                    remappedOrigFnSubstTy->getNumAutoDiffSemanticResults(),
@@ -294,27 +297,39 @@ Type LinearMapInfo::getLinearMapType(ADContext &context, FullApplySite fai) {
     if (param.isAutoDiffSemanticResult())
       flags = flags.withInOut(true);
 
-    params.push_back(
-        AnyFunctionType::Param(param.getInterfaceType(), Identifier(), flags));
+    params.push_back(AnyFunctionType::Param::bodyAccess(
+        param.getInterfaceType(), Identifier(), flags));
+  }
+  SmallVector<AnyFunctionType::Yield, 1> yields;
+  for (auto &yield : silFnTy->getYields()) {
+    YieldTypeFlags flags;
+    if (yield.isAutoDiffSemanticResult())
+      flags = flags.withInOut(true);
+    yields.push_back(AnyFunctionType::Yield(yield.getInterfaceType(), flags));
   }
 
   AnyFunctionType *astFnTy;
   if (auto genSig = silFnTy->getSubstGenericSignature()) {
     // FIXME: Verify ExtInfo state is correct, not working by accident.
     GenericFunctionType::ExtInfo info;
+    info = info.withCoroutine(silFnTy->isCoroutine());
     astFnTy = GenericFunctionType::get(
-        genSig, params, silFnTy->getAllResultsInterfaceType().getASTType(),
-        info);
+        genSig, params, yields,
+        silFnTy->getAllResultsInterfaceType().getASTType(), info);
   } else {
     FunctionType::ExtInfo info;
+    info = info.withCoroutine(silFnTy->isCoroutine());
     astFnTy = FunctionType::get(
-        params, silFnTy->getAllResultsInterfaceType().getASTType(), info);
+        params, yields, silFnTy->getAllResultsInterfaceType().getASTType(),
+        info);
   }
 
-  if (astFnTy->hasArchetype())
-    return astFnTy->mapTypeOutOfContext();
+  Type resultType =
+      astFnTy->hasArchetype() ? astFnTy->mapTypeOutOfEnvironment() : astFnTy;
+  if (fai.getKind() == FullApplySiteKind::TryApplyInst)
+    resultType = resultType->wrapInOptionalType();
 
-  return astFnTy;
+  return resultType;
 }
 
 void LinearMapInfo::generateDifferentiationDataStructures(
@@ -549,6 +564,16 @@ bool LinearMapInfo::shouldDifferentiateInstruction(SILInstruction *inst) {
   if (auto inject = dyn_cast<InjectEnumAddrInst>(inst))
     if (shouldDifferentiateInjectEnumAddr(*inject, activityInfo, config))
       return true;
+
+  // Should differentiate `startAsyncLetWithLocalBuffer` with
+  // active result buffer
+  if (auto *bi = dyn_cast<BuiltinInst>(inst);
+      bi &&
+      bi->getBuiltinKind() == BuiltinValueKind::StartAsyncLetWithLocalBuffer) {
+    auto resultBuf = bi->getArguments().back();
+    if (activityInfo.isActive(resultBuf, config))
+      return true;
+  }
 
   return false;
 }

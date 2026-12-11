@@ -17,30 +17,23 @@
 #define DEBUG_TYPE "cowarray-opts"
 
 #include "ArrayOpt.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/SIL/CFG.h"
 #include "swift/SIL/DebugUtils.h"
 #include "swift/SIL/InstructionUtils.h"
 #include "swift/SIL/LoopInfo.h"
 #include "swift/SIL/Projection.h"
 #include "swift/SIL/SILArgument.h"
-#include "swift/SIL/SILBuilder.h"
 #include "swift/SIL/SILInstruction.h"
 #include "swift/SIL/BasicBlockBits.h"
 #include "swift/SILOptimizer/Analysis/ARCAnalysis.h"
-#include "swift/SILOptimizer/Analysis/AliasAnalysis.h"
 #include "swift/SILOptimizer/Analysis/ArraySemantic.h"
 #include "swift/SILOptimizer/Analysis/ColdBlockInfo.h"
 #include "swift/SILOptimizer/Analysis/DominanceAnalysis.h"
 #include "swift/SILOptimizer/Analysis/LoopAnalysis.h"
 #include "swift/SILOptimizer/Analysis/RCIdentityAnalysis.h"
-#include "swift/SILOptimizer/Analysis/ValueTracking.h"
 #include "swift/SILOptimizer/PassManager/Passes.h"
 #include "swift/SILOptimizer/PassManager/Transforms.h"
 #include "swift/SILOptimizer/Utils/InstOptUtils.h"
-#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/StringExtras.h"
-#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 using namespace swift;
 
@@ -112,7 +105,7 @@ class COWArrayOpt {
   bool HasChanged = false;
 
   // Keep track of cold blocks.
-  ColdBlockInfo ColdBlocks;
+  ColdBlockInfo *ColdBlocks;
 
   // Cache of the analysis whether a loop is safe wrt.std::make_unique hoisting by
   // looking at the operations (no uniquely identified objects).
@@ -155,11 +148,10 @@ class COWArrayOpt {
   SILValue CurrentArrayAddr;
 public:
   COWArrayOpt(RCIdentityFunctionInfo *RCIA, SILLoop *L, DominanceAnalysis *DA,
-              PostDominanceAnalysis *PDA)
+              ColdBlockAnalysis *CBA)
       : RCIA(RCIA), Function(L->getHeader()->getParent()), Loop(L),
         Preheader(L->getLoopPreheader()), DomTree(DA->get(Function)),
-        ColdBlocks(DA, PDA), CachedSafeLoop(false, false), ReachingBlocks(Function) {
-    ColdBlocks.analyze(Function);
+        ColdBlocks(CBA->get(Function)), CachedSafeLoop(false, false), ReachingBlocks(Function) {
   }
 
   bool run();
@@ -452,7 +444,7 @@ bool COWArrayOpt::checkSafeArrayAddressUses(UserList &AddressUsers) {
         return false;
       }
 
-      SILValue InitArray = StInst->getSrc();
+      SILValue InitArray = lookThroughOwnershipInsts(StInst->getSrc());
       if (isa<SILArgument>(InitArray) || isa<ApplyInst>(InitArray))
         continue;
 
@@ -466,8 +458,9 @@ bool COWArrayOpt::checkSafeArrayAddressUses(UserList &AddressUsers) {
       continue;
     }
 
-    if (isa<DeallocStackInst>(UseInst)) {
+    if (isa<DeallocStackInst>(UseInst) || isa<DestroyAddrInst>(UseInst)) {
       // Handle destruction of a local array.
+      // A `destroy_addr` is equivalent to a `load [take]` + `destroy_value`.
       continue;
     }
 
@@ -515,6 +508,7 @@ isTransitiveSafeUser(SILInstruction *I) {
   case SILInstructionKind::UncheckedRefCastInst:
   case SILInstructionKind::UncheckedBitwiseCastInst:
   case SILInstructionKind::BeginBorrowInst:
+  case SILInstructionKind::UncheckedOwnershipInst:
     return I->getResults();
   default:
     return std::nullopt;
@@ -645,6 +639,13 @@ bool COWArrayOpt::checkSafeArrayElementUse(SILInstruction *UseInst,
 
   if (isa<EndBorrowInst>(UseInst))
     return true;
+
+  // The value hint of a `load_borrow` (inserted by RedundantLoadElimination)
+  // is not a real use.
+  if (auto *lbi = dyn_cast<LoadBorrowInst>(UseInst)) {
+    if (lbi->hasValueHint() && lbi->getValueHint() == ArrayVal)
+      return true;
+  }
 
   if (UseInst->isDebugInstruction())
     return true;
@@ -880,7 +881,9 @@ void COWArrayOpt::hoistAddressProjections(Operand &ArrayOp) {
       case ValueKind::UncheckedRefCastInst:
       case ValueKind::StructExtractInst:
       case ValueKind::IndexAddrInst:
-      case ValueKind::UncheckedTakeEnumDataAddrInst: {
+      case ValueKind::UncheckedTakeEnumDataAddrInst:
+      case ValueKind::UncheckedBorrowEnumDataAddrInst:
+      case ValueKind::UncheckedInPlaceEnumDataAddrInst: {
         auto *Inst = cast<SingleValueInstruction>(V);
         // We are done once the current projection dominates the insert point.
         if (DomTree->dominates(Inst->getParent(), Preheader))
@@ -1038,7 +1041,7 @@ bool COWArrayOpt::run() {
   llvm::SmallVector<ArraySemanticsCall, 8> makeMutableCalls;
   
   for (auto *BB : Loop->getBlocks()) {
-    if (ColdBlocks.isCold(BB))
+    if (ColdBlocks->isCold(BB))
       continue;
       
     // Instructions are getting moved around. To not mess with iterator
@@ -1074,7 +1077,7 @@ class COWArrayOptPass : public SILFunctionTransform {
                             << getFunction()->getName() << "\n");
 
     auto *DA = PM->getAnalysis<DominanceAnalysis>();
-    auto *PDA = PM->getAnalysis<PostDominanceAnalysis>();
+    auto *CBA = PM->getAnalysis<ColdBlockAnalysis>();
     auto *LA = PM->getAnalysis<SILLoopAnalysis>();
     auto *RCIA =
       PM->getAnalysis<RCIdentityAnalysis>()->get(getFunction());
@@ -1096,7 +1099,7 @@ class COWArrayOptPass : public SILFunctionTransform {
 
     bool HasChanged = false;
     for (auto *L : Loops)
-      HasChanged |= COWArrayOpt(RCIA, L, DA, PDA).run();
+      HasChanged |= COWArrayOpt(RCIA, L, DA, CBA).run();
 
     if (HasChanged)
       invalidateAnalysis(SILAnalysis::InvalidationKind::CallsAndInstructions);

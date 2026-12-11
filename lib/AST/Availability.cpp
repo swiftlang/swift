@@ -16,21 +16,20 @@
 
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/Attr.h"
-#include "swift/AST/AvailabilityConstraint.h"
 #include "swift/AST/AvailabilityContext.h"
 #include "swift/AST/AvailabilityDomain.h"
 #include "swift/AST/AvailabilityInference.h"
 #include "swift/AST/AvailabilityRange.h"
+#include "swift/AST/AvailabilityScope.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/DeclExportabilityVisitor.h"
-// FIXME: [availability] Remove this when possible
-#include "swift/AST/DiagnosticsParse.h"
 #include "swift/AST/DiagnosticsSema.h"
+#include "swift/AST/Module.h"
 #include "swift/AST/PlatformKindUtils.h"
+#include "swift/AST/SourceFile.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/AST/TypeWalker.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/Platform.h"
 #include "swift/ClangImporter/ClangModule.h"
 #include <map>
@@ -143,10 +142,12 @@ static AvailableAttr *createAvailableAttr(AvailabilityDomain Domain,
                                           const InferredAvailability &Inferred,
                                           ASTContext &Context) {
   // If there is no information that would go into the availability attribute,
-  // don't create one.
-  if (Inferred.Kind == AvailableAttr::Kind::Default && !Inferred.Introduced &&
-      !Inferred.Deprecated && !Inferred.Obsoleted && Inferred.Message.empty() &&
-      Inferred.Rename.empty())
+  // don't create one. An attribute for an unversioned domain doesn't need any
+  // additional information, though, since it's valid without a version (e.g.
+  // `@available(SomeCustomDomain)`).
+  if (Domain.isVersioned() && Inferred.Kind == AvailableAttr::Kind::Default &&
+      !Inferred.Introduced && !Inferred.Deprecated && !Inferred.Obsoleted &&
+      Inferred.Message.empty() && Inferred.Rename.empty())
     return nullptr;
 
   llvm::VersionTuple Introduced =
@@ -163,222 +164,151 @@ static AvailableAttr *createAvailableAttr(AvailabilityDomain Domain,
       Inferred.IsSPI);
 }
 
+/// Returns true if any version of \p Attr must be remapped to be compared with
+/// versions in \p Domain.
+static bool requiresVersionRemapping(SemanticAvailableAttr Attr,
+                                     AvailabilityDomain Domain) {
+  for (auto Version :
+       {Attr.getIntroduced(), Attr.getDeprecated(), Attr.getObsoleted()}) {
+    if (Version && Attr.getDomain().requiresVersionRemapping(Domain, *Version))
+      return true;
+  }
+  return false;
+}
+
 void AvailabilityInference::applyInferredAvailableAttrs(
     Decl *ToDecl, ArrayRef<const Decl *> InferredFromDecls) {
   auto &Context = ToDecl->getASTContext();
 
-  // Iterate over the declarations and infer required availability on
-  // a per-domain basis.
+  // Collect the attributes of the declarations and of the declarations that
+  // enclose them, since each of them constrains the required availability.
+  llvm::SmallPtrSet<const Decl *, 8> VisitedDecls;
+  llvm::SmallVector<llvm::SmallVector<SemanticAvailableAttr, 4>, 8>
+      AttrsPerDecl;
+  for (const Decl *D : InferredFromDecls) {
+    // Stop at a declaration that was already visited since the declarations
+    // enclosing it were visited, too.
+    for (; D && VisitedDecls.insert(D).second;
+         D = D->parentDeclForAvailability()) {
+      auto &Attrs = AttrsPerDecl.emplace_back();
+      for (auto Attr : D->getSemanticAvailableAttrs())
+        Attrs.push_back(Attr);
+    }
+  }
+
+  // Infer required availability on a per-domain basis.
   std::map<AvailabilityDomain, InferredAvailability,
            StableAvailabilityDomainComparator>
       Inferred;
-  for (const Decl *D : InferredFromDecls) {
-    llvm::SmallVector<SemanticAvailableAttr, 8> MergedAttrs;
-
-    do {
-      llvm::SmallVector<SemanticAvailableAttr, 8> PendingAttrs;
-
-      for (auto AvAttr : D->getSemanticAvailableAttrs()) {
-        // Skip an attribute from an outer declaration if it is for a platform
-        // that was already handled implicitly by an attribute from an inner
-        // declaration.
-        if (llvm::any_of(MergedAttrs,
-                         [&AvAttr](SemanticAvailableAttr MergedAttr) {
-                           return inheritsAvailabilityFromPlatform(
-                               AvAttr.getPlatform(), MergedAttr.getPlatform());
-                         }))
-          continue;
-
-        mergeWithInferredAvailability(AvAttr, Inferred[AvAttr.getDomain()]);
-        PendingAttrs.push_back(AvAttr);
-      }
-
-      MergedAttrs.append(PendingAttrs);
-
-      // Walk up the enclosing declaration hierarchy to make sure we aren't
-      // missing any inherited attributes.
-      D = AvailabilityInference::parentDeclForInferredAvailability(D);
-    } while (D);
+  for (auto &Attrs : AttrsPerDecl) {
+    for (auto Attr : Attrs)
+      mergeWithInferredAvailability(Attr, Inferred[Attr.getDomain()]);
   }
 
-  DeclAttributes &Attrs = ToDecl->getAttrs();
+  // When a platform domain has availability attributes, attributes for its
+  // ancestor domains are ignored. So a declaration without an attribute for
+  // one of the inferred domains has the availability specified by its
+  // attributes for the closest ancestor domain instead. For example, a
+  // declaration that is only annotated `@available(anyAppleOS 26, *)` is
+  // introduced in macOS 26, so it must still constrain the inferred
+  // availability for macOS when another declaration is annotated
+  // `@available(macOS 10.15, *)`.
+  for (auto &Pair : Inferred) {
+    auto Domain = Pair.first;
+    for (auto &Attrs : AttrsPerDecl) {
+      // Find the most specific domain containing Domain with attributes on
+      // this declaration. Like activePlatformDomainForDecl(), the last of
+      // several unrelated domains wins.
+      std::optional<AvailabilityDomain> MostSpecific;
+      for (auto Attr : Attrs) {
+        auto AttrDomain = Attr.getDomain();
+        if (!AttrDomain.contains(Domain))
+          continue;
+        if (MostSpecific && AttrDomain.contains(*MostSpecific))
+          continue;
+        MostSpecific = AttrDomain;
+      }
+
+      // Attributes for Domain itself were already merged above.
+      if (!MostSpecific || *MostSpecific == Domain)
+        continue;
+
+      auto AncestorAttrs = llvm::make_filter_range(
+          Attrs, [&](auto Attr) { return Attr.getDomain() == *MostSpecific; });
+
+      // FIXME: [availability] Versions for the ancestor domain can't be
+      // inherited if they must be remapped (iOS versions before 26 for
+      // visionOS) since the remapping data is only available when compiling
+      // for the target domain and the inferred attributes must not depend on
+      // the target.
+      if (llvm::any_of(AncestorAttrs, [&](auto Attr) {
+            return requiresVersionRemapping(Attr, Domain);
+          }))
+        continue;
+
+      for (auto Attr : AncestorAttrs)
+        mergeWithInferredAvailability(Attr, Pair.second);
+    }
+  }
 
   // Create an availability attribute for each observed platform and add
   // to ToDecl.
   for (auto &Pair : Inferred) {
     if (auto Attr = createAvailableAttr(Pair.first, Pair.second, Context))
-      Attrs.add(Attr);
+      ToDecl->addAttribute(Attr);
   }
 }
 
 /// Returns the decl that should be considered the parent decl of the given decl
 /// when looking for inherited availability annotations.
-const Decl *
-AvailabilityInference::parentDeclForInferredAvailability(const Decl *D) {
-  if (auto *AD = dyn_cast<AccessorDecl>(D))
+const Decl *Decl::parentDeclForAvailability() const {
+  if (auto *AD = dyn_cast<AccessorDecl>(this))
     return AD->getStorage();
 
-  if (auto *ED = dyn_cast<ExtensionDecl>(D)) {
+  if (auto *ED = dyn_cast<ExtensionDecl>(this)) {
     if (auto *NTD = ED->getExtendedNominal())
       return NTD;
   }
 
-  if (auto *PBD = dyn_cast<PatternBindingDecl>(D)) {
+  if (auto *PBD = dyn_cast<PatternBindingDecl>(this)) {
     if (PBD->getNumPatternEntries() < 1)
       return nullptr;
 
     return PBD->getAnchoringVarDecl(0);
   }
 
-  if (auto *OTD = dyn_cast<OpaqueTypeDecl>(D))
+  if (auto *OTD = dyn_cast<OpaqueTypeDecl>(this))
     return OTD->getNamingDecl();
 
   // Clang decls may be inaccurately parented rdar://53956555
-  if (D->hasClangNode())
+  if (hasClangNode())
     return nullptr;
 
   // Availability is inherited from the enclosing context.
-  return D->getDeclContext()->getInnermostDeclarationDeclContext();
+  return getDeclContext()->getInnermostDeclarationDeclContext();
 }
 
 /// Returns true if the introduced version in \p newAttr should be used instead
 /// of the introduced version in \p prevAttr when both are attached to the same
 /// declaration and refer to the active platform.
+///
+/// Both attributes must be platform specific.
 static bool isBetterThan(const SemanticAvailableAttr &newAttr,
                          const std::optional<SemanticAvailableAttr> &prevAttr) {
   // If there is no prevAttr, newAttr of course wins.
   if (!prevAttr)
     return true;
 
+  DEBUG_ASSERT(newAttr.isPlatformSpecific());
+  DEBUG_ASSERT(prevAttr->isPlatformSpecific());
+
   // If they belong to the same platform, the one that introduces later wins.
   if (prevAttr->getPlatform() == newAttr.getPlatform())
     return prevAttr->getIntroduced().value() < newAttr.getIntroduced().value();
 
   // If the new attribute's platform inherits from the old one, it wins.
-  return inheritsAvailabilityFromPlatform(newAttr.getPlatform(),
-                                          prevAttr->getPlatform());
-}
-
-static const clang::DarwinSDKInfo::RelatedTargetVersionMapping *
-getFallbackVersionMapping(const ASTContext &Ctx,
-                          clang::DarwinSDKInfo::OSEnvPair Kind) {
-  auto *SDKInfo = Ctx.getDarwinSDKInfo();
-  if (SDKInfo)
-    return SDKInfo->getVersionMapping(Kind);
-
-  return Ctx.getAuxiliaryDarwinPlatformRemapInfo(Kind);
-}
-
-static std::optional<clang::VersionTuple>
-getRemappedIntroducedVersionForFallbackPlatform(
-    const ASTContext &Ctx, const llvm::VersionTuple &Version) {
-  const auto *Mapping = getFallbackVersionMapping(
-      Ctx, clang::DarwinSDKInfo::OSEnvPair(
-               llvm::Triple::IOS, llvm::Triple::UnknownEnvironment,
-               llvm::Triple::XROS, llvm::Triple::UnknownEnvironment));
-  if (!Mapping)
-    return std::nullopt;
-  return Mapping->mapIntroducedAvailabilityVersion(Version);
-}
-
-static std::optional<clang::VersionTuple>
-getRemappedDeprecatedObsoletedVersionForFallbackPlatform(
-    const ASTContext &Ctx, const llvm::VersionTuple &Version) {
-  const auto *Mapping = getFallbackVersionMapping(
-      Ctx, clang::DarwinSDKInfo::OSEnvPair(
-               llvm::Triple::IOS, llvm::Triple::UnknownEnvironment,
-               llvm::Triple::XROS, llvm::Triple::UnknownEnvironment));
-  if (!Mapping)
-    return std::nullopt;
-  return Mapping->mapDeprecatedObsoletedAvailabilityVersion(Version);
-}
-
-bool AvailabilityInference::updateIntroducedAvailabilityDomainForFallback(
-    const SemanticAvailableAttr &attr, const ASTContext &ctx,
-    AvailabilityDomain &domain, llvm::VersionTuple &platformVer) {
-  std::optional<llvm::VersionTuple> introducedVersion = attr.getIntroduced();
-  if (!introducedVersion.has_value())
-    return false;
-
-  bool hasRemap = false;
-  auto remappedDomain = attr.getDomain().getRemappedDomain(ctx, hasRemap);
-  if (!hasRemap)
-    return false;
-
-  auto potentiallyRemappedIntroducedVersion =
-      getRemappedIntroducedVersionForFallbackPlatform(ctx, *introducedVersion);
-  if (potentiallyRemappedIntroducedVersion.has_value()) {
-    domain = remappedDomain;
-    platformVer = potentiallyRemappedIntroducedVersion.value();
-    return true;
-  }
-  return false;
-}
-
-bool AvailabilityInference::updateDeprecatedAvailabilityDomainForFallback(
-    const SemanticAvailableAttr &attr, const ASTContext &ctx,
-    AvailabilityDomain &domain, llvm::VersionTuple &platformVer) {
-  std::optional<llvm::VersionTuple> deprecatedVersion = attr.getDeprecated();
-  if (!deprecatedVersion.has_value())
-    return false;
-
-  bool hasRemap = false;
-  auto remappedDomain = attr.getDomain().getRemappedDomain(ctx, hasRemap);
-  if (!hasRemap)
-    return false;
-
-  auto potentiallyRemappedDeprecatedVersion =
-      getRemappedDeprecatedObsoletedVersionForFallbackPlatform(
-          ctx, *deprecatedVersion);
-  if (potentiallyRemappedDeprecatedVersion.has_value()) {
-    domain = remappedDomain;
-    platformVer = potentiallyRemappedDeprecatedVersion.value();
-    return true;
-  }
-  return false;
-}
-
-bool AvailabilityInference::updateObsoletedAvailabilityDomainForFallback(
-    const SemanticAvailableAttr &attr, const ASTContext &ctx,
-    AvailabilityDomain &domain, llvm::VersionTuple &platformVer) {
-  std::optional<llvm::VersionTuple> obsoletedVersion = attr.getObsoleted();
-  if (!obsoletedVersion.has_value())
-    return false;
-
-  bool hasRemap = false;
-  auto remappedDomain = attr.getDomain().getRemappedDomain(ctx, hasRemap);
-  if (!hasRemap)
-    return false;
-
-  auto potentiallyRemappedObsoletedVersion =
-      getRemappedDeprecatedObsoletedVersionForFallbackPlatform(
-          ctx, *obsoletedVersion);
-  if (potentiallyRemappedObsoletedVersion.has_value()) {
-    domain = remappedDomain;
-    platformVer = potentiallyRemappedObsoletedVersion.value();
-    return true;
-  }
-  return false;
-}
-
-bool AvailabilityInference::updateBeforeAvailabilityDomainForFallback(
-    const BackDeployedAttr *attr, const ASTContext &ctx,
-    AvailabilityDomain &domain, llvm::VersionTuple &platformVer) {
-  bool hasRemap = false;
-  auto remappedDomain = AvailabilityDomain::forPlatform(attr->Platform)
-                            .getRemappedDomain(ctx, hasRemap);
-  if (!hasRemap)
-    return false;
-
-  auto beforeVersion = attr->Version;
-  auto potentiallyRemappedIntroducedVersion =
-      getRemappedIntroducedVersionForFallbackPlatform(ctx, beforeVersion);
-  if (potentiallyRemappedIntroducedVersion.has_value()) {
-    domain = remappedDomain;
-    platformVer = potentiallyRemappedIntroducedVersion.value();
-    return true;
-  }
-  return false;
+  return inheritsAvailabilityFromPlatform(*newAttr.getPlatform(),
+                                          *prevAttr->getPlatform());
 }
 
 static std::optional<SemanticAvailableAttr>
@@ -408,16 +338,121 @@ AvailabilityInference::annotatedAvailableRange(const Decl *D) {
 }
 
 bool Decl::isAvailableAsSPI() const {
-  return AvailabilityInference::isAvailableAsSPI(this);
+  if (auto attr = getAvailableAttrForPlatformIntroduction())
+    return attr->isSPI();
+
+  return false;
+}
+
+bool SynthesizeLocalAvailableAttrsRequest::appliesTo(const Decl *decl) {
+  // Only a declaration in a local context can be covered by an availability
+  // scope that isn't already accounted for by the availability of a parent
+  // declaration.
+  if (!decl->getDeclContext()->isLocalContext())
+    return false;
+
+  // The storage for a local variable is emitted as part of its enclosing
+  // function, and a use of the variable that precedes its declaration is
+  // rejected, so every reference to it is already inside the region that the
+  // attributes would describe.
+  if (isa<AbstractStorageDecl>(decl) || isa<PatternBindingDecl>(decl))
+    return false;
+
+  // The accessors for local variables, on the other hand, need implicit
+  // availability to control whether they get emitted as independent functions
+  // by SILGen.
+  if (isa<AccessorDecl>(decl))
+    return true;
+
+  // Implicit declarations should generally be synthesized with appropriate
+  // availability.
+  return !decl->isImplicit();
+}
+
+evaluator::SideEffect
+SynthesizeLocalAvailableAttrsRequest::evaluate(Evaluator &evaluator,
+                                               Decl *decl) const {
+  DEBUG_ASSERT(appliesTo(decl));
+
+  auto loc = decl->getSourceRangeIncludingAttrs().Start;
+  if (loc.isInvalid())
+    return {};
+
+  auto &ctx = decl->getASTContext();
+  auto *sf = decl->getDeclContext()
+                 ->getParentModule()
+                 ->getSourceFileContainingLocation(loc);
+  if (!sf)
+    return {};
+
+  auto *rootScope = AvailabilityScope::getOrBuildForSourceFile(*sf);
+  if (!rootScope)
+    return {};
+
+  // Find the scope that describes the availability of the position that the
+  // declaration appears in. Scopes introduced by the declaration itself are
+  // excluded since the restrictions they describe are the ones that are already
+  // written on the declaration.
+  ASTNode stopAtNode =
+      const_cast<Decl *>(decl->getConcreteSyntaxDeclForAttributes());
+  llvm::SmallVector<AvailabilityScope *, 8> scopeStack;
+  auto *scope =
+      rootScope->findMostRefinedSubContext(loc, ctx, scopeStack, stopAtNode);
+  if (!scope)
+    return {};
+
+  // Find the innermost enclosing scope that a declaration introduced. The
+  // restrictions that it and the scopes above it describe are already inherited
+  // from that declaration.
+  AvailabilityScope *declScope = scopeStack.front();
+  for (auto [parent, candidate] :
+       llvm::zip_first(llvm::drop_begin(llvm::reverse(scopeStack)),
+                       llvm::reverse(scopeStack))) {
+    // A scope that does not refine the availability of its parent, like the
+    // placeholder that lazy expansion leaves behind for a declaration, does not
+    // describe a restriction of its own.
+    if (candidate->getAvailabilityContext() == parent->getAvailabilityContext())
+      continue;
+
+    if (!candidate->isIntroducedByStmt()) {
+      declScope = candidate;
+      break;
+    }
+  }
+
+  if (declScope == scope)
+    return {};
+
+  llvm::SmallVector<AvailableAttr *, 4> attrs;
+  scope->getAvailabilityContext().createImplicitAvailableAttrs(
+      declScope->getAvailabilityContext(), ctx, attrs);
+
+  for (auto *attr : attrs)
+    decl->getAttrs().add(attr);
+
+  return {};
 }
 
 SemanticAvailableAttributes
 Decl::getSemanticAvailableAttrs(bool includeInactive) const {
   // A decl in an @abi gets its availability from the decl it's attached to.
-  auto abiRole = ABIRoleInfo(this);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return abiRole.getCounterpart()->getSemanticAvailableAttrs(includeInactive);
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->getSemanticAvailableAttrs(includeInactive);
 
+  // Apply file defaults for availability attributes.
+  const_cast<Decl *>(this)->applyFileDefaults();
+
+  // Synthesize the attributes that are implied by the availability scopes
+  // containing a declaration in a local context.
+  if (SynthesizeLocalAvailableAttrsRequest::appliesTo(this)) {
+    evaluateOrDefault(
+        getASTContext().evaluator,
+        SynthesizeLocalAvailableAttrsRequest{const_cast<Decl *>(this)}, {});
+  }
+
+  // We assume all requests that add attributes as a side effect have been made.
+  // Requesting ExpandMemberAttributeMacros or similar would be a cycle though,
+  // since it inspects availability as part of the request
   return SemanticAvailableAttributes(getAttrs(), this, includeInactive);
 }
 
@@ -439,7 +474,7 @@ Decl::getActiveAvailableAttrForCurrentPlatform() const {
     // We have an attribute that is active for the platform, but is it more
     // specific than our current best?
     if (!bestAttr || inheritsAvailabilityFromPlatform(
-                         attr.getPlatform(), bestAttr->getPlatform())) {
+                         *attr.getPlatform(), *bestAttr->getPlatform())) {
       bestAttr.emplace(attr);
     }
   }
@@ -448,51 +483,24 @@ Decl::getActiveAvailableAttrForCurrentPlatform() const {
 }
 
 std::optional<SemanticAvailableAttr> Decl::getDeprecatedAttr() const {
-  auto &ctx = getASTContext();
-  std::optional<SemanticAvailableAttr> result;
-  auto bestActive = getActiveAvailableAttrForCurrentPlatform();
-
-  for (auto attr : getSemanticAvailableAttrs(/*includingInactive=*/false)) {
-    if (attr.isPlatformSpecific() && (!bestActive || attr != bestActive))
-      continue;
-
-    // Unconditional deprecated.
-    if (attr.isUnconditionallyDeprecated())
-      return attr;
-
-    auto deprecatedRange = attr.getDeprecatedRange(ctx);
-    if (!deprecatedRange)
-      continue;
-
-    // We treat the declaration as deprecated if it is deprecated on
-    // all deployment targets.
-    auto deploymentRange = attr.getDomain().getDeploymentRange(ctx);
-    if (deploymentRange && deploymentRange->isContainedIn(*deprecatedRange))
-      result.emplace(attr);
+  auto context = AvailabilityContext::forDeploymentTarget(getASTContext());
+  if (auto restriction = context.restrictionForDecl(this)) {
+    if (restriction->isDeprecated())
+      return restriction->getAttr();
   }
-  return result;
+
+  return std::nullopt;
 }
 
 std::optional<SemanticAvailableAttr> Decl::getSoftDeprecatedAttr() const {
-  auto &ctx = getASTContext();
-  std::optional<SemanticAvailableAttr> result;
-  auto bestActive = getActiveAvailableAttrForCurrentPlatform();
-
-  for (auto attr : getSemanticAvailableAttrs(/*includingInactive=*/false)) {
-    if (attr.isPlatformSpecific() && (!bestActive || attr != bestActive))
-      continue;
-
-    auto deprecatedRange = attr.getDeprecatedRange(ctx);
-    if (!deprecatedRange)
-      continue;
-
-    // We treat the declaration as soft-deprecated if it is deprecated in a
-    // future version.
-    auto deploymentRange = attr.getDomain().getDeploymentRange(ctx);
-    if (!deploymentRange || !deploymentRange->isContainedIn(*deprecatedRange))
-      result.emplace(attr);
+  auto context = AvailabilityContext::forDeploymentTarget(getASTContext());
+  if (auto restriction = context.restrictionForDecl(
+          this, AvailabilityRestrictionFlag::IncludeSoftDeprecation)) {
+    if (restriction->isDeprecated())
+      return restriction->getAttr();
   }
-  return result;
+
+  return std::nullopt;
 }
 
 std::optional<SemanticAvailableAttr> Decl::getNoAsyncAttr() const {
@@ -508,8 +516,8 @@ std::optional<SemanticAvailableAttr> Decl::getNoAsyncAttr() const {
       bestAttr.emplace(attr);
     } else if (bestAttr && attr.isPlatformSpecific() &&
                bestAttr->isPlatformSpecific() &&
-               inheritsAvailabilityFromPlatform(attr.getPlatform(),
-                                                bestAttr->getPlatform())) {
+               inheritsAvailabilityFromPlatform(*attr.getPlatform(),
+                                                *bestAttr->getPlatform())) {
       // if they both have a viable platform, use the better one
       bestAttr.emplace(attr);
     } else if (attr.isPlatformSpecific() && !bestAttr->isPlatformSpecific()) {
@@ -539,10 +547,9 @@ bool Decl::isUnavailableInCurrentSwiftVersion() const {
 
 std::optional<SemanticAvailableAttr> Decl::getUnavailableAttr() const {
   auto context = AvailabilityContext::forDeploymentTarget(getASTContext());
-  if (auto constraint = getAvailabilityConstraintsForDecl(this, context)
-                            .getPrimaryConstraint()) {
-    if (constraint->isUnavailable())
-      return constraint->getAttr();
+  if (auto restriction = context.restrictionForDecl(this)) {
+    if (restriction->isUnavailable())
+      return restriction->getAttr();
   }
 
   return std::nullopt;
@@ -559,38 +566,15 @@ getRootTargetDomains(const ASTContext &ctx) {
   if (ctx.LangOpts.hasFeature(Feature::Embedded))
     return domains;
 
-  auto targetPlatform = swift::targetPlatform(ctx.LangOpts);
-  if (targetPlatform != PlatformKind::none)
+  if (auto targetPlatform = swift::targetPlatform(ctx.LangOpts))
     domains.insert(
-        AvailabilityDomain::forPlatform(targetPlatform).getRootDomain());
+        AvailabilityDomain::forPlatform(*targetPlatform).getRootDomain());
 
-  auto targetVariantPlatform = swift::targetVariantPlatform(ctx.LangOpts);
-  if (targetVariantPlatform != PlatformKind::none)
+  if (auto targetVariantPlatform = swift::targetVariantPlatform(ctx.LangOpts))
     domains.insert(
-        AvailabilityDomain::forPlatform(targetVariantPlatform).getRootDomain());
+        AvailabilityDomain::forPlatform(*targetVariantPlatform).getRootDomain());
 
   return domains;
-}
-
-static bool constraintIndicatesRuntimeUnavailability(
-    const AvailabilityConstraint &constraint, const ASTContext &ctx) {
-  std::optional<CustomAvailabilityDomain::Kind> customDomainKind;
-  if (auto customDomain = constraint.getDomain().getCustomDomain())
-    customDomainKind = customDomain->getKind();
-
-  switch (constraint.getReason()) {
-  case AvailabilityConstraint::Reason::UnconditionallyUnavailable:
-    if (customDomainKind)
-      return customDomainKind == CustomAvailabilityDomain::Kind::Enabled;
-    return true;
-  case AvailabilityConstraint::Reason::Obsoleted:
-  case AvailabilityConstraint::Reason::UnavailableForDeployment:
-    return false;
-  case AvailabilityConstraint::Reason::PotentiallyUnavailable:
-    if (customDomainKind)
-      return customDomainKind == CustomAvailabilityDomain::Kind::Disabled;
-    return false;
-  }
 }
 
 /// Returns true if a decl that is unavailable in the given domain must still be
@@ -607,40 +591,57 @@ domainRequiresABICompatibleUnavailableDecls(AvailabilityDomain domain,
 /// Computes the `DeclRuntimeAvailability` value for `decl` in isolation.
 static DeclRuntimeAvailability
 computeDeclRuntimeAvailability(const Decl *decl) {
-  // Don't trust unavailability on declarations from Clang modules.
-  if (isa<ClangModuleUnit>(decl->getDeclContext()->getModuleScopeContext()))
+  // Don't trust unavailability on declarations from Clang modules, unless the
+  // unavailability is in a custom availability domain.
+  bool isClangDecl =
+      isa<ClangModuleUnit>(decl->getDeclContext()->getModuleScopeContext());
+  if (isClangDecl && !decl->hasAnyMatchingActiveAvailableAttr([](auto attr) {
+        return attr.getDomain().isCustom();
+      }))
     return DeclRuntimeAvailability::PotentiallyAvailable;
 
   auto &ctx = decl->getASTContext();
   auto rootTargetDomains = getRootTargetDomains(ctx);
   auto remainingTargetDomains = rootTargetDomains;
 
-  AvailabilityConstraintFlags flags;
+  AvailabilityRestrictionFlags flags;
 
   // Semantic availability was already computed separately for any enclosing
   // extension.
-  flags |= AvailabilityConstraintFlag::SkipEnclosingExtension;
+  flags |= AvailabilityRestrictionFlag::SkipEnclosingExtension;
 
   // FIXME: [availability] Replace IncludeAllDomains with a RuntimeAvailability
-  // flag that includes the target variant constraints and keeps all constraints
-  // from active platforms.
-  flags |= AvailabilityConstraintFlag::IncludeAllDomains;
+  // flag that includes the target variant restrictions and keeps all
+  // restrictions from active platforms.
+  flags |= AvailabilityRestrictionFlag::IncludeAllDomains;
 
-  auto constraints = getAvailabilityConstraintsForDecl(
-      decl, AvailabilityContext::forInliningTarget(ctx), flags);
+  auto restrictions =
+      AvailabilityContext::forInliningTarget(ctx).allRestrictionsForDecl(decl,
+                                                                         flags);
 
-  // First, collect the unavailable domains from the constraints.
+  // First, collect the unavailable domains from the restrictions.
   llvm::SmallVector<AvailabilityDomain, 8> unavailableDomains;
-  for (auto constraint : constraints) {
-    if (constraintIndicatesRuntimeUnavailability(constraint, ctx))
-      unavailableDomains.push_back(constraint.getDomain());
-  }
+  getRuntimeUnavailableDomains(restrictions, unavailableDomains, ctx);
+
+  if (isClangDecl)
+    llvm::erase_if(unavailableDomains,
+                   [](auto domain) { return !domain.isCustom(); });
 
   // Check whether there are any available attributes that would make the
-  // decl available in descendants of the unavailable domains.
+  // decl available in descendants of the unavailable domains. The attributes
+  // of a pattern binding are attached to its variables, so look them up on the
+  // same decl that the restrictions were computed from. When building a
+  // zippered binary, attributes that are only active for the target variant
+  // are also relevant.
+  auto *attrDecl = decl->getAbstractSyntaxDeclForAttributes();
+  bool hasTargetVariant = ctx.LangOpts.TargetVariant.has_value();
   for (auto attr :
-       decl->getSemanticAvailableAttrs(/*includingInactive=*/false)) {
+       attrDecl->getSemanticAvailableAttrs(/*includingInactive=*/true)) {
     auto domain = attr.getDomain();
+    if (!domain.isActive(ctx) &&
+        !(hasTargetVariant && domain.isActive(ctx, /*forTargetVariant=*/true)))
+      continue;
+
     if (llvm::is_contained(unavailableDomains, domain))
       continue;
 
@@ -658,6 +659,7 @@ computeDeclRuntimeAvailability(const Decl *decl) {
     if (!domain.isActive(ctx) && !isTargetDomain)
       continue;
 
+    // FIXME: [runtime availability] Update this?
     if (!domain.isRoot())
       continue;
 
@@ -696,10 +698,8 @@ DeclRuntimeAvailability
 DeclRuntimeAvailabilityRequest::evaluate(Evaluator &evaluator,
                                          const Decl *decl) const {
   auto inherited = DeclRuntimeAvailability::PotentiallyAvailable;
-  if (auto *parent =
-          AvailabilityInference::parentDeclForInferredAvailability(decl)) {
+  if (auto *parent = decl->parentDeclForAvailability())
     inherited = getDeclRuntimeAvailability(parent);
-  }
 
   // If the inherited runtime availability is already maximally unavailable
   // then skip computing unavailability for this declaration.
@@ -785,8 +785,7 @@ Decl::getAvailableAttrForPlatformIntroduction(bool checkExtension) const {
   if (!checkExtension)
     return std::nullopt;
 
-  if (auto parent =
-          AvailabilityInference::parentDeclForInferredAvailability(this)) {
+  if (auto parent = parentDeclForAvailability()) {
     if (auto *ED = dyn_cast<ExtensionDecl>(parent)) {
       if (auto attr = getDeclAvailableAttrForPlatformIntroduction(ED))
         return attr;
@@ -802,13 +801,6 @@ AvailabilityRange AvailabilityInference::availableRange(const Decl *D) {
         .value_or(AvailabilityRange::alwaysAvailable());
 
   return AvailabilityRange::alwaysAvailable();
-}
-
-bool AvailabilityInference::isAvailableAsSPI(const Decl *D) {
-  if (auto attr = D->getAvailableAttrForPlatformIntroduction())
-    return attr->isSPI();
-
-  return false;
 }
 
 std::optional<SemanticAvailableAttr>
@@ -835,9 +827,10 @@ SemanticAvailableAttrRequest::evaluate(swift::Evaluator &evaluator,
     if (!version)
       return false;
 
+    auto diagLoc = sourceRange.isValid() ? sourceRange.Start : attrLoc;
     if (!VersionRange::isValidVersion(*version)) {
       diags
-          .diagnose(attrLoc, diag::availability_unsupported_version_number,
+          .diagnose(diagLoc, diag::availability_unsupported_version_number,
                     *version)
           .highlight(sourceRange);
       return true;
@@ -847,7 +840,7 @@ SemanticAvailableAttrRequest::evaluate(swift::Evaluator &evaluator,
     // 17 will never exist.
     if (domain->isVersioned() && !domain->isVersionValid(*version)) {
       diags
-          .diagnose(attrLoc,
+          .diagnose(diagLoc,
                     diag::availability_invalid_version_number_for_domain,
                     *version, *domain)
           .highlight(sourceRange);
@@ -883,7 +876,21 @@ SemanticAvailableAttrRequest::evaluate(swift::Evaluator &evaluator,
     return std::nullopt;
   }
 
-  if (domain->isSwiftLanguage() || domain->isPackageDescription()) {
+  // Diagnose unsupported unconditional availability (deprecated, unavailable,
+  // noasync).
+  switch (domain->getKind()) {
+  case AvailabilityDomain::Kind::Universal:
+  case AvailabilityDomain::Kind::Embedded:
+  case AvailabilityDomain::Kind::Custom:
+    break;
+
+  case AvailabilityDomain::Kind::Platform:
+    // FIXME: [runtime availability] Diagnose Swift runtime platform, too.
+    break;
+
+  case AvailabilityDomain::Kind::SwiftLanguageMode:
+  case AvailabilityDomain::Kind::StandaloneSwiftRuntime:
+  case AvailabilityDomain::Kind::PackageDescription:
     switch (attr->getKind()) {
     case AvailableAttr::Kind::Deprecated:
       diags.diagnose(attrLoc,
@@ -904,6 +911,7 @@ SemanticAvailableAttrRequest::evaluate(swift::Evaluator &evaluator,
     case AvailableAttr::Kind::Default:
       break;
     }
+    break;
   }
 
   if (!hasVersionSpec && domain->isVersioned()) {
@@ -931,37 +939,32 @@ std::optional<llvm::VersionTuple> SemanticAvailableAttr::getIntroduced() const {
 std::optional<AvailabilityDomainAndRange>
 SemanticAvailableAttr::getIntroducedDomainAndRange(
     const ASTContext &Ctx) const {
-  auto *attr = getParsedAttr();
   auto domain = getDomain();
+  if (domain.isUniversal())
+    return std::nullopt;
 
-  if (!attr->getRawIntroduced().has_value()) {
-    // For versioned domains, an "introduced:" version is always required to
-    // indicate introduction.
-    if (domain.isVersioned())
-      return std::nullopt;
+  if (auto introduced = getIntroduced())
+    return domain.getRemappedDomainAndRange(
+        *introduced, AvailabilityVersionKind::Introduced, Ctx);
 
-    // For version-less domains, an attribute that does not indicate some other
-    // kind of unconditional availability constraint implicitly specifies that
-    // the decl is available in all versions of the domain.
-    switch (attr->getKind()) {
-    case AvailableAttr::Kind::Default:
-      return AvailabilityDomainAndRange(domain.getRemappedDomain(Ctx),
-                                        AvailabilityRange::alwaysAvailable());
-    case AvailableAttr::Kind::Deprecated:
-    case AvailableAttr::Kind::Unavailable:
-    case AvailableAttr::Kind::NoAsync:
-      return std::nullopt;
-    }
+  // For versioned domains, an "introduced:" version is always required to
+  // indicate introduction.
+  if (domain.isVersioned())
+    return std::nullopt;
+
+  // For version-less domains, an attribute that does not indicate some other
+  // kind of unconditional availability restriction implicitly specifies that
+  // the decl is available in all versions of the domain.
+  switch (attr->getKind()) {
+  case AvailableAttr::Kind::Default:
+    return AvailabilityDomainAndRange(domain.getRemappedDomain(Ctx),
+                                      AvailabilityRange::alwaysAvailable());
+  case AvailableAttr::Kind::Deprecated:
+  case AvailableAttr::Kind::Unavailable:
+  case AvailableAttr::Kind::NoAsync:
+    return std::nullopt;
   }
-
-  llvm::VersionTuple introducedVersion = getIntroduced().value();
-  llvm::VersionTuple remappedVersion;
-  if (AvailabilityInference::updateIntroducedAvailabilityDomainForFallback(
-          *this, Ctx, domain, remappedVersion))
-    introducedVersion = remappedVersion;
-
-  return AvailabilityDomainAndRange(domain,
-                                    AvailabilityRange{introducedVersion});
+  llvm_unreachable("covered switch");
 }
 
 std::optional<llvm::VersionTuple> SemanticAvailableAttr::getDeprecated() const {
@@ -973,28 +976,18 @@ std::optional<llvm::VersionTuple> SemanticAvailableAttr::getDeprecated() const {
 std::optional<AvailabilityDomainAndRange>
 SemanticAvailableAttr::getDeprecatedDomainAndRange(
     const ASTContext &Ctx) const {
-  auto *attr = getParsedAttr();
-  AvailabilityDomain domain = getDomain();
+  if (auto deprecated = getDeprecated())
+    return getDomain().getRemappedDomainAndRange(
+        *deprecated, AvailabilityVersionKind::Deprecated, Ctx);
 
-  if (!attr->getRawDeprecated().has_value()) {
-    // Regardless of the whether the domain supports versions or not, an
-    // unconditional deprecation attribute indicates the decl is always
-    // deprecated.
-    if (isUnconditionallyDeprecated())
-      return AvailabilityDomainAndRange(domain.getRemappedDomain(Ctx),
-                                        AvailabilityRange::alwaysAvailable());
+  // Regardless of the whether the domain supports versions or not, an
+  // unconditional deprecation attribute indicates the decl is always
+  // deprecated.
+  if (isUnconditionallyDeprecated())
+    return AvailabilityDomainAndRange(getDomain().getRemappedDomain(Ctx),
+                                      AvailabilityRange::alwaysAvailable());
 
-    return std::nullopt;
-  }
-
-  llvm::VersionTuple deprecatedVersion = getDeprecated().value();
-  llvm::VersionTuple remappedVersion;
-  if (AvailabilityInference::updateDeprecatedAvailabilityDomainForFallback(
-          *this, Ctx, domain, remappedVersion))
-    deprecatedVersion = remappedVersion;
-
-  return AvailabilityDomainAndRange(domain,
-                                    AvailabilityRange{deprecatedVersion});
+  return std::nullopt;
 }
 
 std::optional<llvm::VersionTuple> SemanticAvailableAttr::getObsoleted() const {
@@ -1005,21 +998,16 @@ std::optional<llvm::VersionTuple> SemanticAvailableAttr::getObsoleted() const {
 
 std::optional<AvailabilityDomainAndRange>
 SemanticAvailableAttr::getObsoletedDomainAndRange(const ASTContext &Ctx) const {
-  auto *attr = getParsedAttr();
+  if (auto obsoleted = getObsoleted())
+    return getDomain().getRemappedDomainAndRange(
+        *obsoleted, AvailabilityVersionKind::Obsoleted, Ctx);
 
-  // Obsoletion always requires a version.
-  if (!attr->getRawObsoleted().has_value())
-    return std::nullopt;
+  // An "unavailable" attribute effectively means obsolete in all versions.
+  if (isUnconditionallyUnavailable())
+    return AvailabilityDomainAndRange(getDomain().getRemappedDomain(Ctx),
+                                      AvailabilityRange::alwaysAvailable());
 
-  llvm::VersionTuple obsoletedVersion = getObsoleted().value();
-  AvailabilityDomain domain = getDomain();
-  llvm::VersionTuple remappedVersion;
-  if (AvailabilityInference::updateObsoletedAvailabilityDomainForFallback(
-          *this, Ctx, domain, remappedVersion))
-    obsoletedVersion = remappedVersion;
-
-  return AvailabilityDomainAndRange(domain,
-                                    AvailabilityRange{obsoletedVersion});
+  return std::nullopt;
 }
 
 namespace {
@@ -1066,11 +1054,12 @@ AvailabilityRange ASTContext::getSwiftFutureAvailability() const {
 }
 
 AvailabilityRange ASTContext::getSwiftAvailability(unsigned major,
-                                                   unsigned minor) const {
+                                                   unsigned minor,
+                                                   bool ignoreMinOS) const {
   auto target = LangOpts.Target;
 
   // Deal with special cases for Swift 5.3 and lower
-  if (major == 5 && minor <= 3) {
+  if (major == 5 && minor <= 3 && !ignoreMinOS) {
     if (target.getArchName() == "arm64e")
       return AvailabilityRange::alwaysAvailable();
     if (target.isMacOSX() && target.isAArch64())
@@ -1128,7 +1117,7 @@ bool ASTContext::supportsVersionedAvailability() const {
   return minimumAvailableOSVersionForTriple(LangOpts.Target).has_value();
 }
 
-bool swift::isExported(const Decl *D) {
+ExportedLevel swift::isExported(const Decl *D) {
   if (auto *VD = dyn_cast<ValueDecl>(D)) {
     return isExported(VD);
   }
@@ -1138,34 +1127,49 @@ bool swift::isExported(const Decl *D) {
         return isExported(VD);
     }
 
-    return false;
+    return ExportedLevel::None;
   }
   if (auto *ED = dyn_cast<ExtensionDecl>(D)) {
     return isExported(ED);
   }
 
-  return true;
+  return ExportedLevel::Exported;
 }
 
-bool swift::isExported(const ValueDecl *VD) {
-  if (VD->getAttrs().hasAttribute<ImplementationOnlyAttr>())
-    return false;
+ExportedLevel swift::isExported(const ValueDecl *VD) {
+  if (VD->getAttrs().hasAttribute<ImplementationOnlyAttr>()) {
+    // Special case stored properties of classes to avoid the short-circuit.
+    auto varDecl = dyn_cast<VarDecl>(VD);
+    if (!varDecl || !varDecl->hasStorage() ||
+        !isa<ClassDecl>(varDecl->getDeclContext()))
+      return ExportedLevel::None;
+  }
   if (VD->isObjCMemberImplementation())
-    return false;
+    return ExportedLevel::None;
 
   // Is this part of the module's API or ABI?
   AccessScope accessScope =
       VD->getFormalAccessScope(nullptr,
                                /*treatUsableFromInlineAsPublic*/ true);
   if (accessScope.isPublic())
-    return true;
+    return ExportedLevel::Exported;
 
   // Is this a stored property in a @frozen struct or class?
   if (auto *property = dyn_cast<VarDecl>(VD))
-    if (property->isLayoutExposedToClients())
-      return true;
+    return property->isLayoutExposedToClients();
 
-  return false;
+  // Case of an enum not marked @_implementationOnly in a non-resilient module?
+  if (auto *EED = dyn_cast<EnumElementDecl>(VD))
+    return isExported(EED->getParentEnum());
+
+  // Is this a type exposed by default in a non-resilient module?
+  if (isa<NominalTypeDecl>(VD) &&
+      VD->getDeclContext()->getParentModule()->getResilienceStrategy() !=
+          ResilienceStrategy::Resilient &&
+      !VD->getAttrs().hasAttribute<ImplementationOnlyAttr>())
+    return ExportedLevel::ImplicitlyExported;
+
+  return ExportedLevel::None;
 }
 
 bool swift::hasConformancesToPublicProtocols(const ExtensionDecl *ED) {
@@ -1189,23 +1193,24 @@ bool swift::hasConformancesToPublicProtocols(const ExtensionDecl *ED) {
   return false;
 }
 
-bool swift::isExported(const ExtensionDecl *ED) {
+ExportedLevel swift::isExported(const ExtensionDecl *ED) {
   // An extension can only be exported if it extends an exported type.
+  ExportedLevel exported = ExportedLevel::None;
   if (auto *NTD = ED->getExtendedNominal()) {
-    if (!isExported(NTD))
-      return false;
-  }
-
-  // If there are any exported members then the extension is exported.
-  for (const Decl *D : ED->getMembers()) {
-    if (isExported(D))
-      return true;
+    exported = isExported(NTD);
+    if (exported == ExportedLevel::None)
+      return exported;
   }
 
   // If the extension declares a conformance to a public protocol then the
   // extension is exported.
   if (hasConformancesToPublicProtocols(ED))
-    return true;
+    return exported;
 
-  return false;
+  // If there are any exported members then the extension is exported.
+  ExportedLevel membersExported = ExportedLevel::None;
+  for (const Decl *D : ED->getMembers())
+    membersExported = std::max(membersExported, isExported(D));
+
+  return std::min(exported, membersExported);
 }

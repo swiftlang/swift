@@ -15,13 +15,10 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift/AST/ASTContext.h"
-#include "swift/AST/ASTVisitor.h"
 #include "swift/AST/Types.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/GenericEnvironment.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/SIL/SILInstruction.h"
-#include "swift/SIL/SILModule.h"
 #include "swift/SIL/SILType.h"
 #include "llvm/IR/DerivedTypes.h"
 
@@ -29,7 +26,6 @@
 #include "IRGenFunction.h"
 #include "IRGenModule.h"
 #include "LoadableTypeInfo.h"
-#include "TypeVisitor.h"
 #include "GenTuple.h"
 #include "GenPoly.h"
 #include "GenType.h"
@@ -44,7 +40,7 @@ static SILType applyPrimaryArchetypes(IRGenFunction &IGF,
   }
 
   auto substType =
-    IGF.IGM.getGenericEnvironment()->mapTypeIntoContext(type.getASTType())
+    IGF.IGM.getGenericEnvironment()->mapTypeIntoEnvironment(type.getASTType())
       ->getCanonicalType();
   return SILType::getPrimitiveType(substType, type.getCategory());
 }

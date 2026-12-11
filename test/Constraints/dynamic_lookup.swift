@@ -1,7 +1,9 @@
 // RUN: %empty-directory(%t)
 // RUN: %target-swift-frontend -emit-module %S/Inputs/PrivateObjC.swift -o %t
-// RUN: %target-typecheck-verify-swift -swift-version 4 -I %t -verify-ignore-unknown
-// RUN: %target-typecheck-verify-swift -swift-version 5 -I %t -verify-ignore-unknown
+// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated -I %t -verify-ignore-unknown -swift-version 4 \
+// RUN:   %if OS=macosx %{ -verify-additional-prefix macos- %} %else %{ -verify-additional-prefix non-macos- %}
+// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated -I %t -verify-ignore-unknown \
+// RUN:   %if OS=macosx %{ -verify-additional-prefix macos- %} %else %{ -verify-additional-prefix non-macos- %}
 
 // REQUIRES: objc_interop
 
@@ -350,7 +352,8 @@ func dynamicInitCrash(ao: AnyObject.Type) {
   // This is going to produce difference results on macOS/iOS due to
   // different availability of `init(...)` overloads attached to `AnyObject`
   let sdk = ao.init(blahblah: ())
-  // expected-error@-1 {{}}
+  // expected-macos-error@-1 {{no exact matches in call to initializer}}
+  // expected-non-macos-error@-2 {{incorrect argument label in call (have 'blahblah:', expected 'toMemory:')}}
 }
 
 // Test that we correctly diagnose ambiguity for different typed members available
@@ -454,11 +457,11 @@ func test_dynamic_subscript_accepts_type_name_argument() {
   }
 
   func test(a: AnyObject, optA: AnyObject?) {
-    let _ = a[A] // expected-warning {{expected member name or initializer call after type name; this will be an error in Swift 6}}
+    let _ = a[A] // expected-warning {{expected member name or initializer call after type name; this is an error in the Swift 6 language mode}}
     // expected-note@-1 {{add arguments after the type to construct a value of the type}} {{16-16=()}}
     // expected-note@-2 {{use '.self' to reference the type object}} {{16-16=.self}}
 
-    let _ = optA?[A] // expected-warning {{expected member name or initializer call after type name; this will be an error in Swift 6}}
+    let _ = optA?[A] // expected-warning {{expected member name or initializer call after type name; this is an error in the Swift 6 language mode}}
     // expected-note@-1 {{add arguments after the type to construct a value of the type}} {{20-20=()}}
     // expected-note@-2 {{use '.self' to reference the type object}} {{20-20=.self}}
   }

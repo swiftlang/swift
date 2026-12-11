@@ -32,8 +32,9 @@ public typealias AnyActor = AnyObject & Sendable
 
 /// Common protocol to which all actors conform.
 ///
-/// The `Actor` protocol generalizes over all `actor` types. Actor types
-/// implicitly conform to this protocol.
+/// The `Actor` protocol generalizes over all `actor` types.
+/// Define a new actor with the `actor` keyword.
+/// Only types declared with the `actor` keyword conform to the `Actor` protocol.
 ///
 /// ### Actors and SerialExecutors
 /// By default, actors execute tasks on a shared global concurrency thread pool.
@@ -46,6 +47,12 @@ public typealias AnyActor = AnyObject & Sendable
 ///
 /// - SeeAlso: ``SerialExecutor``
 /// - SeeAlso: ``TaskExecutor``
+///
+/// For information about the language-level concurrency model that `Actor` is part of,
+/// see [Concurrency][concurrency] in [The Swift Programming Language][tspl].
+///
+/// [concurrency]: https://docs.swift.org/swift-book/documentation/the-swift-programming-language/concurrency#Actors
+/// [tspl]: https://docs.swift.org/swift-book/documentation/the-swift-programming-language/
 @available(SwiftStdlib 5.1, *)
 public protocol Actor: AnyObject, Sendable {
 
@@ -67,22 +74,6 @@ public protocol Actor: AnyObject, Sendable {
   nonisolated var unownedExecutor: UnownedSerialExecutor { get }
 }
 
-/// Called to initialize the default actor instance in an actor.
-/// The implementation will call this within the actor's initializer.
-@available(SwiftStdlib 5.1, *)
-@_silgen_name("swift_defaultActor_initialize")
-public func _defaultActorInitialize(_ actor: AnyObject)
-
-@available(SwiftStdlib 5.9, *)
-@_silgen_name("swift_nonDefaultDistributedActor_initialize")
-public func _nonDefaultDistributedActorInitialize(_ actor: AnyObject)
-
-/// Called to destroy the default actor instance in an actor.
-/// The implementation will call this within the actor's deinit.
-@available(SwiftStdlib 5.1, *)
-@_silgen_name("swift_defaultActor_destroy")
-public func _defaultActorDestroy(_ actor: AnyObject)
-
 @available(SwiftStdlib 5.1, *)
 @_silgen_name("swift_task_enqueueMainExecutor")
 @usableFromInline
@@ -99,31 +90,10 @@ internal func _enqueueOnMain(_ job: UnownedJob)
 @freestanding(expression)
 public macro isolation<T>() -> T = Builtin.IsolationMacro
 
-/// Wrap the function body in a new top-level task on behalf of the
-/// given actor.
-@available(SwiftStdlib 5.1, *)
-@attached(body)
-public macro Task(
-  on actor: any GlobalActor,
-  name: String? = nil,
-  priority: TaskPriority? = nil
-) =
-  #externalMacro(module: "SwiftMacros", type: "TaskMacro")
-
-/// Wrap the function body in a new top-level task on behalf of the
-/// current actor.
-@available(SwiftStdlib 5.1, *)
-@attached(body)
-public macro Task(
-  name: String? = nil,
-  priority: TaskPriority? = nil
-) =
-  #externalMacro(module: "SwiftMacros", type: "TaskMacro")
-
 #endif
 
 #if $IsolatedAny
-@_alwaysEmitIntoClient
+@export(implementation)
 @available(SwiftStdlib 5.1, *)
 @available(*, deprecated, message: "Use `.isolation` on @isolated(any) closure values instead.")
 public func extractIsolation<each Arg, Result>(

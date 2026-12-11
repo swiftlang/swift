@@ -366,22 +366,14 @@ RequirementSignatureRequest::evaluate(Evaluator &evaluator,
     std::unique_ptr<RequirementMachine> machine(new RequirementMachine(
         rewriteCtx));
 
-    auto status = machine->initWithProtocolWrittenRequirements(component, protos);
+    auto result = machine->initWithProtocolWrittenRequirements(component, protos);
 
     // If completion failed, diagnose an error and return a dummy signature.
-    if (status.first != CompletionResult::Success) {
+    if (result) {
       // All we can do at this point is diagnose and give each protocol an empty
       // requirement signature.
       for (const auto *otherProto : component) {
-        ctx.Diags.diagnose(otherProto->getLoc(),
-                           diag::requirement_machine_completion_failed,
-                           /*protocol=*/1,
-                           unsigned(status.first));
-
-        auto rule = machine->getRuleAsStringForDiagnostics(status.second);
-        ctx.Diags.diagnose(otherProto->getLoc(),
-                           diag::requirement_machine_completion_rule,
-                           rule);
+        result->diagnose(ctx, CompletionError::Protocol, otherProto->getLoc());
 
         if (otherProto != proto) {
           ctx.evaluator.cacheOutput(
@@ -413,7 +405,7 @@ RequirementSignatureRequest::evaluate(Evaluator &evaluator,
 
     // The requirement signature for the actual protocol that the result
     // was kicked off with.
-    std::optional<RequirementSignature> result;
+    std::optional<RequirementSignature> reqSig;
 
     if (debug) {
       llvm::dbgs() << "\nRequirement signatures:\n";
@@ -442,7 +434,7 @@ RequirementSignatureRequest::evaluate(Evaluator &evaluator,
       // Don't call setRequirementSignature() on the original proto; the
       // request evaluator will do it for us.
       if (otherProto == proto)
-        result = reqs;
+        reqSig = reqs;
       else {
         auto temp = reqs;
         ctx.evaluator.cacheOutput(
@@ -451,7 +443,9 @@ RequirementSignatureRequest::evaluate(Evaluator &evaluator,
       }
     }
 
-    // FIXME: We don't have the inverses from desugaring available here!
+    // FIXME: We should pass proto->getInverseRequirements() instead of
+    //        an empty vector, but this makes the requirement machine angry.
+    //        For now, we check them in `checkProtocolRefinementRequirements`.
     SmallVector<InverseRequirement, 2> missingInverses;
 
     // Diagnose redundant requirements and conflicting requirements.
@@ -480,8 +474,9 @@ RequirementSignatureRequest::evaluate(Evaluator &evaluator,
       rewriteCtx.installRequirementMachine(proto, std::move(machine));
     }
 
-    // Return the result for the specific protocol this request was kicked off on.
-    return *result;
+    // Return the requirement signature for the specific protocol this
+    // request was kicked off with.
+    return *reqSig;
   }
 }
 
@@ -549,12 +544,12 @@ AbstractGenericSignatureRequest::evaluate(
          const GenericSignatureImpl *baseSignatureImpl,
          SmallVector<GenericTypeParamType *, 2> addedParameters,
          SmallVector<Requirement, 2> addedRequirements,
-         bool allowInverses) const {
+         DefaultRequirementOptions options) const {
   GenericSignature baseSignature = GenericSignature{baseSignatureImpl};
   // If nothing is added to the base signature, just return the base
   // signature.
   if (addedParameters.empty() && addedRequirements.empty())
-    return GenericSignatureWithError(baseSignature, GenericSignatureErrors());
+    return GenericSignatureWithError(baseSignature);
 
   ASTContext &ctx = addedParameters.empty()
       ? addedRequirements.front().getFirstType()->getASTContext()
@@ -569,10 +564,10 @@ AbstractGenericSignatureRequest::evaluate(
 
   // If there are no added requirements, we can form the signature directly
   // with the added parameters.
-  if (addedRequirements.empty() && !allowInverses) {
-    auto result = GenericSignature::get(genericParams,
-                                        baseSignature.getRequirements());
-    return GenericSignatureWithError(result, GenericSignatureErrors());
+  if (addedRequirements.empty() && !options.contains(ExpandDefaults)) {
+    auto genericSig = GenericSignature::get(genericParams,
+                                            baseSignature.getRequirements());
+    return GenericSignatureWithError(genericSig);
   }
 
   // If the request is non-canonical, we won't need to build our own
@@ -600,14 +595,14 @@ AbstractGenericSignatureRequest::evaluate(
         AbstractGenericSignatureRequest{
           canBaseSignature.getPointer(), std::move(canAddedParameters),
           std::move(canAddedRequirements),
-          allowInverses},
+          options},
         GenericSignatureWithError());
-    if (!canSignatureResult.getPointer())
-      return GenericSignatureWithError();
+    if (!canSignatureResult.getGenericSignatureUnchecked())
+      return canSignatureResult;
 
     // Substitute in the original generic parameters to form the sugared
     // result the original request wanted.
-    auto canSignature = canSignatureResult.getPointer();
+    auto canSignature = canSignatureResult.getGenericSignatureUnchecked();
     SmallVector<GenericTypeParamType *, 2> resugaredParameters;
     resugaredParameters.reserve(canSignature.getGenericParams().size());
     if (baseSignature) {
@@ -629,14 +624,15 @@ AbstractGenericSignatureRequest::evaluate(
             }
             return Type(type);
           },
-          MakeAbstractConformanceForGenericType(),
+          LookUpConformanceInModule(),
           SubstFlags::PreservePackExpansionLevel);
       resugaredRequirements.push_back(resugaredReq);
     }
 
     return GenericSignatureWithError(
         GenericSignature::get(resugaredParameters, resugaredRequirements),
-        canSignatureResult.getInt());
+        canSignatureResult.Errors,
+        canSignatureResult.CompletionResult);
   }
 
   // Convert the input Requirements into StructuralRequirements by adding
@@ -665,15 +661,17 @@ AbstractGenericSignatureRequest::evaluate(
 
   /// Next, we need to expand default requirements and then apply inverses.
   SmallVector<Type, 2> paramsAsTypes;
-  if (allowInverses) {
+  if (options.contains(ExpandDefaults)) {
     for (auto *gtpt : addedParameters)
       paramsAsTypes.push_back(gtpt);
   }
 
   SmallVector<StructuralRequirement, 2> defaults;
-  InverseRequirement::expandDefaults(ctx, paramsAsTypes, defaults);
-  applyInverses(ctx, paramsAsTypes, inverses, requirements,
-                defaults, errors);
+  SmallVector<Type, 2> expandedGPs;
+  InverseRequirement::expandDefaults(ctx, paramsAsTypes, requirements, defaults,
+                                     expandedGPs);
+  applyInverses(ctx, expandedGPs, inverses, requirements, options, defaults,
+                errors);
   requirements.append(defaults);
 
   auto &rewriteCtx = ctx.getRewriteContext();
@@ -701,26 +699,29 @@ AbstractGenericSignatureRequest::evaluate(
     std::unique_ptr<RequirementMachine> machine(new RequirementMachine(
         rewriteCtx));
 
-    auto status =
+    auto result =
         machine->initWithWrittenRequirements(genericParams, requirements);
-    machine->checkCompletionResult(status.first);
+    if (result) {
+      return GenericSignatureWithError(
+          GenericSignature::forInvalid(genericParams), *result);
+    }
 
     // We pass reconstituteSugar=false to ensure that if the original
     // requirements were canonical, the final signature remains canonical.
-    auto result = machine->computeMinimalGenericSignature(
+    auto genericSig = machine->computeMinimalGenericSignature(
           /*reconstituteSugar=*/false);
     auto errorFlags = machine->getErrors();
 
     // Don't bother splitting concrete equivalence classes if there were invalid
     // requirements, because the signature is not going to be ABI anyway.
     if (!errorFlags.contains(GenericSignatureErrorFlags::HasInvalidRequirements)) {
-      if (shouldSplitConcreteEquivalenceClasses(result.getRequirements(),
+      if (shouldSplitConcreteEquivalenceClasses(genericSig.getRequirements(),
                                                 /*proto=*/nullptr,
                                                 machine.get())) {
         ++attempt;
-        splitConcreteEquivalenceClasses(ctx, result.getRequirements(),
+        splitConcreteEquivalenceClasses(ctx, genericSig.getRequirements(),
                                         /*proto=*/nullptr, machine.get(),
-                                        result.getGenericParams(),
+                                        genericSig.getGenericParams(),
                                         requirements, attempt);
         continue;
       }
@@ -732,45 +733,25 @@ AbstractGenericSignatureRequest::evaluate(
       // subsequent queries, instead of building a new requirement machine
       // from the minimized signature. Do this before verify(), which
       // performs queries.
-      rewriteCtx.installRequirementMachine(result.getCanonicalSignature(),
+      rewriteCtx.installRequirementMachine(genericSig.getCanonicalSignature(),
                                            std::move(machine));
     }
 
     if (!errorFlags.contains(GenericSignatureErrorFlags::HasInvalidRequirements)) {
       // Check invariants.
-      result.verify();
+      genericSig.verify();
     }
 
     if (rewriteCtx.getDebugOptions().contains(DebugFlags::Timers)) {
       rewriteCtx.endTimer("AbstractGenericSignatureRequest");
-      llvm::dbgs() << result << "\n";
+      llvm::dbgs() << genericSig << "\n";
     }
 
-    return GenericSignatureWithError(result, errorFlags);
+    return GenericSignatureWithError(genericSig, errorFlags);
   }
 }
 
-/// If completion fails, build a dummy generic signature where everything is
-/// Copyable and Escapable, to avoid spurious downstream diagnostics
-/// concerning move-only types.
-static GenericSignature getPlaceholderGenericSignature(
-    ASTContext &ctx, ArrayRef<GenericTypeParamType *> genericParams) {
-  SmallVector<Requirement, 2> requirements;
-  for (auto param : genericParams) {
-    if (param->isValue())
-      continue;
-
-    for (auto ip : InvertibleProtocolSet::allKnown()) {
-      auto proto = ctx.getProtocol(getKnownProtocolKind(ip));
-      requirements.emplace_back(RequirementKind::Conformance, param,
-                                proto->getDeclaredInterfaceType());
-    }
-  }
-
-  return GenericSignature::get(genericParams, requirements);
-}
-
-GenericSignatureWithError
+GenericSignature
 InferredGenericSignatureRequest::evaluate(
         Evaluator &evaluator,
         const GenericSignatureImpl *parentSigImpl,
@@ -778,7 +759,8 @@ InferredGenericSignatureRequest::evaluate(
         WhereClauseOwner whereClause,
         SmallVector<Requirement, 2> addedRequirements,
         SmallVector<TypeBase *, 2> inferenceSources,
-        SourceLoc loc, ExtensionDecl *forExtension, bool allowInverses) const {
+        SourceLoc loc, ExtensionDecl *forExtension,
+        DefaultRequirementOptions options) const {
   GenericSignature parentSig(parentSigImpl);
 
   SmallVector<GenericTypeParamType *, 4> genericParams(
@@ -879,29 +861,22 @@ InferredGenericSignatureRequest::evaluate(
   // After realizing requirements, expand default requirements only for local
   // generic parameters, as the outer parameters have already been expanded.
   SmallVector<Type, 4> paramTypes;
-  if (allowInverses) {
+  if (options.contains(ExpandDefaults)) {
     paramTypes.append(genericParams.begin() + numOuterParams,
                       genericParams.end());
   }
 
   SmallVector<StructuralRequirement, 2> defaults;
-  InverseRequirement::expandDefaults(ctx, paramTypes, defaults);
-  applyInverses(ctx, paramTypes, inverses, requirements,
-                defaults, errors);
+  SmallVector<Type, 2> expandedGPs;
+  InverseRequirement::expandDefaults(ctx, paramTypes, requirements,
+                                     defaults, expandedGPs);
+  applyInverses(ctx, expandedGPs, inverses, requirements, options, defaults,
+                errors);
   
   // Any remaining implicit defaults in a conditional inverse requirement
   // extension must be made explicit.
   if (forExtension) {
     auto invertibleProtocol = forExtension->isAddingConformanceToInvertible();
-    // FIXME: to workaround a reverse condfail, always infer the requirements if
-    //  the extension is in a swiftinterface file. This is temporary and should
-    //  be removed soon. (rdar://130424971)
-    if (auto *sf = forExtension->getOutermostParentSourceFile()) {
-      if (sf->Kind == SourceFileKind::Interface
-          && !ctx.LangOpts.hasFeature(Feature::SE427NoInferenceOnExtension)) {
-        invertibleProtocol = std::nullopt;
-      }
-    }
     if (invertibleProtocol) {
       for (auto &def : defaults) {
         // Check whether a corresponding explicit requirement was provided.
@@ -981,33 +956,24 @@ InferredGenericSignatureRequest::evaluate(
     std::unique_ptr<RequirementMachine> machine(new RequirementMachine(
         rewriteCtx));
 
-    auto status =
+    auto result =
         machine->initWithWrittenRequirements(genericParams, requirements);
 
     // If completion failed, diagnose an error and return a dummy signature.
-    if (status.first != CompletionResult::Success) {
-      ctx.Diags.diagnose(loc,
-                         diag::requirement_machine_completion_failed,
-                         /*protocol=*/0,
-                         unsigned(status.first));
+    if (result) {
+      result->diagnose(ctx, CompletionError::GenericSignature, loc);
 
-      auto rule = machine->getRuleAsStringForDiagnostics(status.second);
-      ctx.Diags.diagnose(loc,
-                         diag::requirement_machine_completion_rule,
-                         rule);
-
-      auto result = getPlaceholderGenericSignature(ctx, genericParams);
+      auto genericSig = GenericSignature::forInvalid(genericParams);
 
       if (rewriteCtx.getDebugOptions().contains(DebugFlags::Timers)) {
         rewriteCtx.endTimer("InferredGenericSignatureRequest");
-        llvm::dbgs() << result << "\n";
+        llvm::dbgs() << genericSig << "\n";
       }
 
-      return GenericSignatureWithError(
-          result, GenericSignatureErrorFlags::CompletionFailed);
+      return genericSig;
     }
 
-    auto result = machine->computeMinimalGenericSignature(
+    auto genericSig = machine->computeMinimalGenericSignature(
           /*reconstituteSugar=*/true);
     auto errorFlags = machine->getErrors();
 
@@ -1024,13 +990,13 @@ InferredGenericSignatureRequest::evaluate(
     // requirements, because the signature is not going to be ABI anyway.
     if (!errorFlags.contains(GenericSignatureErrorFlags::HasInvalidRequirements)) {
       // Check if we need to rebuild the signature.
-      if (shouldSplitConcreteEquivalenceClasses(result.getRequirements(),
+      if (shouldSplitConcreteEquivalenceClasses(genericSig.getRequirements(),
                                                 /*proto=*/nullptr,
                                                 machine.get())) {
         ++attempt;
-        splitConcreteEquivalenceClasses(ctx, result.getRequirements(),
+        splitConcreteEquivalenceClasses(ctx, genericSig.getRequirements(),
                                         /*proto=*/nullptr, machine.get(),
-                                        result.getGenericParams(),
+                                        genericSig.getGenericParams(),
                                         requirements, attempt);
         continue;
       }
@@ -1042,13 +1008,13 @@ InferredGenericSignatureRequest::evaluate(
       // subsequent queries, instead of building a new requirement machine
       // from the minimized signature. Do this before verify(), which
       // performs queries.
-      rewriteCtx.installRequirementMachine(result.getCanonicalSignature(),
+      rewriteCtx.installRequirementMachine(genericSig.getCanonicalSignature(),
                                            std::move(machine));
     }
 
     if (genericParamList && !forExtension) {
-      for (auto genericParam : result.getInnermostGenericParams()) {
-        auto reduced = result.getReducedType(genericParam);
+      for (auto genericParam : genericSig.getInnermostGenericParams()) {
+        auto reduced = genericSig.getReducedType(genericParam);
 
         if (reduced->hasError() || reduced->isEqual(genericParam))
           continue;
@@ -1060,28 +1026,30 @@ InferredGenericSignatureRequest::evaluate(
           continue;
 
         if (reduced->isTypeParameter()) {
-          ctx.Diags.diagnose(loc, diag::requires_generic_params_made_equal,
-                             genericParam, result->getSugaredType(reduced))
-            .warnUntilSwiftVersion(6);
+          ctx.Diags
+              .diagnose(loc, diag::requires_generic_params_made_equal,
+                        genericParam, genericSig->getSugaredType(reduced))
+              .warnUntilLanguageMode(LanguageMode::v6);
         } else {
-          ctx.Diags.diagnose(loc,
-                             diag::requires_generic_param_made_equal_to_concrete,
-                             genericParam)
-            .warnUntilSwiftVersion(6);
+          ctx.Diags
+              .diagnose(loc,
+                        diag::requires_generic_param_made_equal_to_concrete,
+                        genericParam)
+              .warnUntilLanguageMode(LanguageMode::v6);
         }
       }
     }
 
     if (!errorFlags.contains(GenericSignatureErrorFlags::HasInvalidRequirements)) {
       // Check invariants.
-      result.verify();
+      genericSig.verify();
     }
 
     if (rewriteCtx.getDebugOptions().contains(DebugFlags::Timers)) {
       rewriteCtx.endTimer("InferredGenericSignatureRequest");
-      llvm::dbgs() << result << "\n";
+      llvm::dbgs() << genericSig << "\n";
     }
 
-    return GenericSignatureWithError(result, errorFlags);
+    return genericSig;
   }
 }

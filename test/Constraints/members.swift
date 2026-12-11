@@ -1,4 +1,4 @@
-// RUN: %target-typecheck-verify-swift -swift-version 5
+// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated
 
 ////
 // Members of structs
@@ -217,8 +217,8 @@ extension ExtendedWithMutatingMethods {
 class ClassExtendedWithMutatingMethods: ExtendedWithMutatingMethods {}
 class SubclassExtendedWithMutatingMethods: ClassExtendedWithMutatingMethods {}
 
-func testClassExtendedWithMutatingMethods(_ c: ClassExtendedWithMutatingMethods, // expected-note* {{}}
-                                     sub: SubclassExtendedWithMutatingMethods) { // expected-note* {{}}
+func testClassExtendedWithMutatingMethods(_ c: ClassExtendedWithMutatingMethods,
+                                     sub: SubclassExtendedWithMutatingMethods) {
   c.mutatingMethod() // expected-error{{cannot use mutating member on immutable value: 'c' is a 'let' constant}}
   c.mutableProperty = Foo(foo: 0) // expected-error{{cannot assign to property}}
   c.mutableProperty.foo = 0 // expected-error{{cannot assign to property}}
@@ -300,8 +300,8 @@ func test15117741(_ s: r15117741S) {
 
 // <rdar://problem/22491394> References to unavailable decls sometimes diagnosed as ambiguous
 struct UnavailMember {
-  @available(*, unavailable)
-  static var XYZ : UnavailMember { get {} } // expected-note {{'XYZ' has been explicitly marked unavailable here}}
+  @available(*, unavailable) // expected-note {{'XYZ' has been explicitly marked unavailable here}}
+  static var XYZ : UnavailMember { get {} }
 }
 
 let _ : [UnavailMember] = [.XYZ] // expected-error {{'XYZ' is unavailable}}
@@ -325,9 +325,6 @@ enum r23942743 {
   case Tomato(cloud: String)
 }
 let _ = .Tomato(cloud: .none)  // expected-error {{reference to member 'Tomato' cannot be resolved without a contextual type}}
-// expected-error@-1 {{cannot infer contextual base in reference to member 'none'}}
-
-
 
 // https://github.com/apple/swift/issues/43267
 // REGRESSION: Assertion failed: (baseTy && "Couldn't find appropriate context"), function getMemberSubstitutions
@@ -633,7 +630,7 @@ func rdar_50467583_and_50909555() {
     // expected-error@-1 {{no exact matches in call to subscript}}
     // expected-note@-2 {{found candidate with type '(Int) -> Int'}}
     // expected-note@-3 {{found candidate with type '(Range<Int>) -> ArraySlice<Int>'}}
-    // expected-note@-4 {{found candidate with type '((UnboundedRange_) -> ()) -> ArraySlice<Int>'}}
+    // expected-note@-4 {{found candidate with type '(UnboundedRange) -> ArraySlice<Int>' (aka '((UnboundedRange_) -> ()) -> ArraySlice<Int>')}}
     // expected-note@-5 * {{found candidate with type '(RangeSet<Array<Int>.Index>) -> DiscontiguousSlice<[Int]>' (aka '(RangeSet<Int>) -> DiscontiguousSlice<Array<Int>>')}}
   }
   
@@ -846,4 +843,11 @@ func testCompoundLeadingDot() {
   // Make sure we correctly strip the argument label.
   let _: S = .foo(x:)(0)
   let _: S = .foo(x:)(x: 0) // expected-error {{extraneous argument label 'x:' in call}}
+}
+
+/// Make sure that anyObject is handled correctly on .init member lookup
+class E {}
+
+func foofoo() -> some E {
+  return .init() //ok
 }

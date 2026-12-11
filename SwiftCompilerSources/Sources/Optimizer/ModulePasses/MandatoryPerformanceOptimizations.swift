@@ -31,15 +31,55 @@ let mandatoryPerformanceOptimizations = ModulePass(name: "mandatory-performance-
   (moduleContext: ModulePassContext) in
 
   var worklist = FunctionWorklist()
+  // Types whose deinits have already been specialized, shared across the whole
+  // pass so that no aggregate is walked twice.
+  var handledDeinitTypes = Set<Type>()
+  var specializationHistory = SpecializationHistory()
   // For embedded Swift, optimize all the functions (there cannot be any
   // generics, type metadata, etc.)
   if moduleContext.options.enableEmbeddedSwift {
-    worklist.addAllNonGenericFunctions(of: moduleContext)
+    worklist.addAllNonGenericFunctionsAndEmbeddedThunks(of: moduleContext)
+
+    // IRGen emits the value witnesses of a type's metadata, and the destroy
+    // witness calls the deinits of the type and its members. Those deinits must
+    // be fully specialized, because unspecialized generic functions take type
+    // metadata, which doesn't exist in embedded Swift. Seed the worklist with
+    // the specializations so that they get optimized like any other function.
+    //
+    // This covers types which are `@export(interface)`, whose metadata is
+    // emitted eagerly. The other things IRGen emits metadata for -- boxes and
+    // existentials -- are handled in `optimize` when their instructions are
+    // visited.
+    specializeDeinitsOfEmittedMetadata(moduleContext, &handledDeinitTypes, &worklist)
+
+    // IRGen also emits the metadata of exported type specializations eagerly,
+    // even if nothing in this module uses them. A class's metadata contains
+    // its vtable, whose entries must be specialized. Usually an instruction
+    // using the class triggers that (see `optimize`), but an exported class
+    // specialization may have no such use, so specialize its vtable here.
+    for type in moduleContext.typesWithEmittedMetadata where type.isClass {
+      Optimizer.specializeVTable(forClassType: type, errorLocation: .artificialUnreachableLocation,
+                                 history: &specializationHistory, moduleContext) {
+        worklist.pushIfNotVisited($0)
+      }
+    }
+
+    // Likewise, IRGen emits the witness tables of `@export(interface)`
+    // conformances eagerly. Their base-protocol and associated conformance
+    // entries point directly to the witness tables of the nested
+    // conformances, which must be specialized if they are generic (e.g. the
+    // `SubSequence: Collection` conformance `Slice<Self>: Collection`).
+    for conformance in moduleContext.conformancesWithEagerlyEmittedWitnessTables {
+      if specializeWitnessTable(for: conformance, errorLocation: .artificialUnreachableLocation,
+                                history: &specializationHistory, moduleContext) {
+        worklist.addWitnessMethods(of: conformance, moduleContext)
+      }
+    }
   } else {
     worklist.addAllMandatoryRequiredFunctions(of: moduleContext)
   }
 
-  optimizeFunctionsTopDown(using: &worklist, moduleContext)
+  optimizeFunctionsTopDown(using: &worklist, &handledDeinitTypes, &specializationHistory, moduleContext)
 
   // It's not required to set the perf_constraint flag on all functions in embedded mode.
   // Embedded mode already implies that flag.
@@ -49,11 +89,14 @@ let mandatoryPerformanceOptimizations = ModulePass(name: "mandatory-performance-
 }
 
 private func optimizeFunctionsTopDown(using worklist: inout FunctionWorklist,
+                                      _ handledDeinitTypes: inout Set<Type>,
+                                      _ specializationHistory: inout SpecializationHistory,
                                       _ moduleContext: ModulePassContext) {
   while let f = worklist.pop() {
     moduleContext.transform(function: f) { context in
       if context.loadFunction(function: f, loadCalleesRecursively: true) {
-        optimize(function: f, context, moduleContext, &worklist)
+        optimize(function: f, context, moduleContext, &worklist, &handledDeinitTypes,
+                 &specializationHistory)
       }
     }
 
@@ -63,6 +106,43 @@ private func optimizeFunctionsTopDown(using worklist: inout FunctionWorklist,
     removeMetatypeArgumentsInCallees(of: f, moduleContext)
 
     worklist.addCallees(of: f, moduleContext)
+  }
+}
+
+/// Creates specialized deinits for the non-copyable types whose metadata IRGen
+/// may emit, so that the destroy value witness can call a concrete deinit.
+private func specializeDeinitsOfEmittedMetadata(_ moduleContext: ModulePassContext,
+                                                _ handled: inout Set<Type>,
+                                                _ worklist: inout FunctionWorklist) {
+  // Any function works to answer type-lowering queries about these types; the
+  // types are fully concrete, so the answers don't depend on the context.
+  // Prefer a definition, but a declaration is enough to lower a concrete type.
+  guard let anyFunction = moduleContext.functions.first(where: { $0.isDefinition })
+                          ?? moduleContext.functions.first(where: { _ in true }) else {
+    return
+  }
+  for type in moduleContext.typesWithEmittedMetadata {
+    Optimizer.specializeDeinits(forType: type, in: anyFunction, handled: &handled,
+                                moduleContext) {
+      worklist.pushIfNotVisited($0)
+    }
+  }
+}
+
+/// Specializes the deinits of the non-copyable `type`, and of its stored
+/// properties and enum payloads, because IRGen is about to emit metadata for it.
+private func specializeDeinits(ofType type: Type,
+                               in function: Function,
+                               _ handled: inout Set<Type>,
+                               _ moduleContext: ModulePassContext,
+                               _ worklist: inout FunctionWorklist) {
+  let objectType = type.objectType
+  guard objectType.isMoveOnly, !handled.contains(objectType) else {
+    return
+  }
+  Optimizer.specializeDeinits(forType: objectType, in: function, handled: &handled,
+                              moduleContext) {
+    worklist.pushIfNotVisited($0)
   }
 }
 
@@ -82,7 +162,9 @@ fileprivate struct PathFunctionTuple: Hashable {
   var function: Function
 }
 
-private func optimize(function: Function, _ context: FunctionPassContext, _ moduleContext: ModulePassContext, _ worklist: inout FunctionWorklist) {
+private func optimize(function: Function, _ context: FunctionPassContext, _ moduleContext: ModulePassContext,
+                      _ worklist: inout FunctionWorklist, _ handledDeinitTypes: inout Set<Type>,
+                      _ specializationHistory: inout SpecializationHistory) {
   var alreadyInlinedFunctions: Set<PathFunctionTuple> = Set()
 
   // ObjectOutliner replaces calls to findStringSwitchCase with _findStringSwitchCaseWithCache, but this happens as a late SIL optimization,
@@ -95,7 +177,48 @@ private func optimize(function: Function, _ context: FunctionPassContext, _ modu
       worklist.pushIfNotVisited(f)
     }
   }
-  
+
+  func specializeVTable(for type: Type, instruction: Instruction) {
+    // A class type containing archetypes can appear in the unspecialized code
+    // of a class-bound generic function (e.g. a witness thunk). There is
+    // nothing to specialize the vtable with, so don't.
+    if context.options.enableEmbeddedSwift,
+       type.isClass,
+       !type.hasArchetype
+    {
+      Optimizer.specializeVTable(forClassType: type, errorLocation: instruction.location,
+                                 history: &specializationHistory, moduleContext) {
+        worklist.pushIfNotVisited($0)
+      }
+    }
+  }
+
+  // IRGen emits type metadata for a boxed or existential value, and for the
+  // destination of a checked cast. The destroy value witness of that metadata
+  // calls the type's deinit, which in embedded Swift has to be fully
+  // specialized first.
+  func specializeDeinitsOfMetadata(for type: Type) {
+    if context.options.enableEmbeddedSwift {
+      specializeDeinits(ofType: type, in: function, &handledDeinitTypes, moduleContext,
+                        &worklist)
+    }
+  }
+
+  func specializeDeinitsOfMetadata(forFormalType type: CanonicalType) {
+    specializeDeinitsOfMetadata(for: type.loweredType(in: function))
+  }
+
+  // In embedded Swift there is no runtime which can instantiate witness tables. Therefore the
+  // witness tables of the conformances of an existential must be specialized.
+  func specializeWitnessTables(of initExistential: some InitExistentialInstruction) {
+    for c in initExistential.conformances where c.isConcrete && !c.protocol.isMarkerProtocol {
+      if specializeWitnessTable(for: c, errorLocation: initExistential.location,
+                                history: &specializationHistory, moduleContext) {
+        worklist.addWitnessMethods(of: c, moduleContext)
+      }
+    }
+  }
+
   var changed = true
   while changed {
     changed = runSimplification(on: function, context, preserveDebugInfo: true) { instruction, simplifyCtxt in
@@ -111,19 +234,42 @@ private func optimize(function: Function, _ context: FunctionPassContext, _ modu
 
       // Embedded Swift specific transformations
       case let alloc as AllocRefInst:
-        if context.options.enableEmbeddedSwift {
-          specializeVTable(forClassType: alloc.type, errorLocation: alloc.location, moduleContext) {
-            worklist.pushIfNotVisited($0)
-          }
-        }
+        specializeVTable(for: alloc.type, instruction: alloc)
       case let metatype as MetatypeInst:
-        if context.options.enableEmbeddedSwift {
-          let instanceType = metatype.type.loweredInstanceTypeOfMetatype(in: function)
-          if instanceType.isClass {
-            specializeVTable(forClassType: instanceType, errorLocation: metatype.location, moduleContext) {
-              worklist.pushIfNotVisited($0)
-            }
-          }
+        if metatype.type.representationOfMetatype == .thick {
+          specializeVTable(for: metatype.type.loweredInstanceTypeOfMetatype(in: function), instruction: metatype)
+        }
+      case let cast as UnconditionalCheckedCastInst:
+        specializeVTable(for: cast.type, instruction: cast)
+        specializeDeinitsOfMetadata(forFormalType: cast.targetFormalType)
+      case let cast as UncheckedRefCastInst:
+        specializeVTable(for: cast.type, instruction: cast)
+
+      // The destination of a checked cast needs metadata for the runtime check.
+      case let cast as UnconditionalCheckedCastAddrInst:
+        specializeDeinitsOfMetadata(forFormalType: cast.targetFormalType)
+      case let cast as CheckedCastBranchInst:
+        specializeDeinitsOfMetadata(forFormalType: cast.targetFormalType)
+      case let cast as CheckedCastAddrBranchInst:
+        specializeDeinitsOfMetadata(forFormalType: cast.targetFormalType)
+
+      case let kpi as KeyPathInst:
+        // In Embedded Swift, specialize the functions that are referenced
+        // by the key path.
+        if context.options.enableEmbeddedSwift,
+           let specialized = context.specializeKeyPathInst(kpi) {
+          // `kpi` has been replaced and erased. Add it to the worklist so
+          // the vtable of the static instance class is specialized.
+          simplifyCtxt.notifyInstructionChanged(specialized)
+          return
+        }
+        // In embedded Swift, IRGen may emit a `keypath` inst as an immortal
+        // static object of a specific concrete `KeyPath` subclass (chosen
+        // per the pattern's mutability/root kind).  IRGen requests the
+        // class's metadata when emitting the object, which requires a
+        // specialized vtable — force it here before IRGen runs.
+        if let classType = kpi.staticInstanceClassType {
+          specializeVTable(for: classType, instruction: kpi)
         }
       case let classMethod as ClassMethodInst:
         if context.options.enableEmbeddedSwift {
@@ -136,10 +282,22 @@ private func optimize(function: Function, _ context: FunctionPassContext, _ modu
 
       case let initExRef as InitExistentialRefInst:
         if context.options.enableEmbeddedSwift {
-          for c in initExRef.conformances where c.isConcrete {
-            specializeWitnessTable(for: c, moduleContext) {
-              worklist.addWitnessMethods(of: $0)
-            }
+          specializeDeinitsOfMetadata(for: initExRef.instance.type)
+          specializeWitnessTables(of: initExRef)
+        }
+
+      case let initExAddr as InitExistentialAddrInst:
+        if context.options.enableEmbeddedSwift {
+          specializeDeinitsOfMetadata(for: initExAddr.formalConcreteType.loweredType(in: function))
+          specializeWitnessTables(of: initExAddr)
+        }
+
+      case let allocBox as AllocBoxInst:
+        // Metadata is emitted for the boxed type, and its destroy value witness
+        // calls that type's deinit.
+        if context.options.enableEmbeddedSwift {
+          for field in allocBox.type.getBoxFields(in: function) {
+            specializeDeinitsOfMetadata(for: field)
           }
         }
 
@@ -148,34 +306,28 @@ private func optimize(function: Function, _ context: FunctionPassContext, _ modu
         case .BuildOrdinaryTaskExecutorRef,
              .BuildOrdinarySerialExecutorRef,
              .BuildComplexEqualitySerialExecutorRef:
-          specializeWitnessTable(for: bi.substitutionMap.conformances[0], moduleContext) {
-            worklist.addWitnessMethods(of: $0)
+          let conformance = bi.substitutionMap.conformances[0]
+          if specializeWitnessTable(for: conformance, errorLocation: bi.location,
+                                    history: &specializationHistory, moduleContext) {
+            worklist.addWitnessMethods(of: conformance, moduleContext)
           }
 
         default:
-          break
+          _ = devirtualizeDeinits(of: bi, isMandatory: true, simplifyCtxt)
         }
-
 
       // We need to de-virtualize deinits of non-copyable types to be able to specialize the deinitializers.
       case let destroyValue as DestroyValueInst:
-        if !devirtualizeDeinits(of: destroyValue, simplifyCtxt) {
-          // If invoked from SourceKit avoid reporting false positives when WMO is turned off for indexing purposes.
-          if moduleContext.enableWMORequiredDiagnostics {
-            context.diagnosticEngine.diagnose(.deinit_not_visible, at: destroyValue.location)
-          }
-        }
+        _ = devirtualizeDeinits(of: destroyValue, isMandatory: true, simplifyCtxt)
+
       case let destroyAddr as DestroyAddrInst:
-        if !devirtualizeDeinits(of: destroyAddr, simplifyCtxt) {
-          // If invoked from SourceKit avoid reporting false positives when WMO is turned off for indexing purposes.
-          if moduleContext.enableWMORequiredDiagnostics {
-            context.diagnosticEngine.diagnose(.deinit_not_visible, at: destroyAddr.location)
-          }
-        }
+        _ = devirtualizeDeinits(of: destroyAddr, isMandatory: true, simplifyCtxt)
 
       case let iem as InitExistentialMetatypeInst:
         if iem.uses.ignoreDebugUses.isEmpty {
-          context.erase(instructionIncludingDebugUses: iem)
+          context.erase(instruction: iem)
+        } else if context.options.enableEmbeddedSwift {
+          specializeWitnessTables(of: iem)
         }
 
       case let fri as FunctionRefInst:
@@ -201,6 +353,15 @@ private func optimize(function: Function, _ context: FunctionPassContext, _ modu
       }
     }
 
+    if context.unrollPackLoops(in: function) {
+      changed = true
+    }
+
+    // Eliminate @pack_element types here to allow any applies that use them to be specialized.
+    if tryEliminateOpenedPackElementTypes(in: function, context) {
+      changed = true
+    }
+
     _ = context.specializeApplies(in: function, isMandatory: true)
 
     removeUnusedMetatypeInstructions(in: function, context)
@@ -213,7 +374,23 @@ private func optimize(function: Function, _ context: FunctionPassContext, _ modu
       changed = true
     }
 
-    changed = context.eliminateDeadAllocations(in: function) || changed
+    changed = removeDeadStackAllocations(in: function, context) || changed
+  }
+
+  if function.isGlobalInitOnceFunction {
+    // Cleanup leftovers from simplification. The InitializeStaticGlobals pass cannot deal with dead
+    // stores in global init functions.
+    eliminateDeadStores(in: function, context)
+  }
+
+  // This cleanup is already done in `runSimplification`. However, `specializeApplies`, which runs
+  // afterwards, can create unreachable blocks and incomplete lifetimes, again.
+  _ = context.removeDeadBlocks(in: function)
+  if context.needBreakInfiniteLoops {
+    breakInfiniteLoops(in: function, context)
+  }
+  if context.needCompleteLifetimes {
+    completeLifetimes(in: function, context)
   }
 }
 
@@ -234,7 +411,8 @@ private func inlineAndDevirtualize(apply: FullApplySite, alreadyInlinedFunctions
     return
   }
 
-  if shouldInline(apply: apply, callee: callee, alreadyInlinedFunctions: &alreadyInlinedFunctions) {
+  if shouldInline(apply: apply, callee: callee, alreadyInlinedFunctions: &alreadyInlinedFunctions,
+                  context) {
     if apply.inliningCanInvalidateStackNesting  {
       simplifyCtxt.notifyInvalidatedStackNesting()
     }
@@ -255,22 +433,36 @@ private func removeUnusedMetatypeInstructions(in function: Function, _ context: 
   for inst in function.instructions {
     if let mt = inst as? MetatypeInst,
        mt.isTriviallyDeadIgnoringDebugUses {
-      context.erase(instructionIncludingDebugUses: mt)
+      context.erase(instruction: mt)
     }
   }
 }
 
-private func shouldInline(apply: FullApplySite, callee: Function, alreadyInlinedFunctions: inout Set<PathFunctionTuple>) -> Bool {
+private func shouldInline(apply: FullApplySite, callee: Function, alreadyInlinedFunctions: inout Set<PathFunctionTuple>,
+                          _ context: FunctionPassContext) -> Bool {
   if let beginApply = apply as? BeginApplyInst,
      !beginApply.canInline
   {
     return false
   }
 
+  // In embedded Swift, a non-final class conforming to a protocol via a
+  // protocol-extension default implementation gets a witness thunk that is
+  // generic over its (class-constrained) conforming type — the covariant-Self
+  // pattern, `<τ : ConcreteClass>`. We want to inline the default impl into
+  // such a thunk to strip the thunk's dependence on the still-generic default
+  // implementation. See the corresponding `return true` below.
+  let isEmbeddedGenericThunkCaller = context.options.enableEmbeddedSwift &&
+                                     apply.parentFunction.thunkKind == .thunk &&
+                                     apply.parentFunction.isGeneric
+
   guard callee.canBeInlinedIntoCaller(withSerializedKind: apply.parentFunction.serializedKind) ||
         // Even if the serialization kind doesn't match, we need to make sure to inline witness method thunks
         // in embedded swift.
         callee.thunkKind == .thunk ||
+        // Likewise, the default implementation we fold into an embedded generic
+        // witness thunk may not share the thunk's serialization kind.
+        isEmbeddedGenericThunkCaller ||
         // Force inlining transparent co-routines. This might be necessary if `-enable-testing` is turned on.
         (apply is BeginApplyInst && callee.isTransparent)
   else {
@@ -287,18 +479,21 @@ private func shouldInline(apply: FullApplySite, callee: Function, alreadyInlined
     return true
   }
 
+  if callee.mayBindDynamicSelf {
+    // We don't support inlining a function that binds dynamic self, e.g. into a
+    // global-init function, because the caller cannot provide the self metadata
+    // for the cloner to rewrite the callee's references to.
+    return false
+  }
+
   if apply is BeginApplyInst {
     // Avoid co-routines because they might allocate (their context).
     return true
   }
 
-  if callee.mayBindDynamicSelf {
-    // We don't support inlining a function that binds dynamic self into a global-init function
-    // because the global-init function cannot provide the self metadata.
-    return false
-  }
-
-  if apply.parentFunction.isGlobalInitOnceFunction && callee.inlineStrategy == .always {
+  if apply.parentFunction.isGlobalInitOnceFunction && (
+      callee.inlineStrategy == .heuristicAlways ||
+      callee.inlineStrategy == .always) {
     // Some arithmetic operations, like integer conversions, are not transparent but `inline(__always)`.
     // Force inlining them in global initializers so that it's possible to statically initialize the global.
     return true
@@ -307,6 +502,20 @@ private func shouldInline(apply: FullApplySite, callee: Function, alreadyInlined
   if apply.substitutionMap.isEmpty,
      let pathIntoGlobal = apply.resultIsUsedInGlobalInitialization(),
      alreadyInlinedFunctions.insert(PathFunctionTuple(path: pathIntoGlobal, function: callee)).inserted {
+    return true
+  }
+
+  // In Embedded Swift, inline the protocol-extension default implementation
+  // that a generic witness thunk dispatches to, when that default impl's
+  // own generic signature cannot be emitted in embedded Swift (e.g. it is
+  // generic over `<Self : Protocol>`).
+  // Folding it into the thunk removes the reference to the un-emittable generic
+  // callee; the thunk itself stays generic over the class-constrained type,
+  // which IRGen can emit.
+  if isEmbeddedGenericThunkCaller,
+     !callee.genericSignature.isEmpty,
+     !callee.genericSignature.canBeEmittedInEmbeddedSwift,
+     alreadyInlinedFunctions.insert(PathFunctionTuple(path: SmallProjectionPath(), function: callee)).inserted {
     return true
   }
 
@@ -400,7 +609,7 @@ private extension Value {
       //   var p = Point(x: 10, y: 20)
       //   let o = UnsafePointer(&p)
       // Therefore ignore the `end_access` use of a `begin_access`.
-      let relevantUses = singleUseValue.uses.ignoreDebugUses.ignoreUsers(ofType: EndAccessInst.self)
+      let relevantUses = singleUseValue.uses.ignoreDebugUses.ignore(usersOfType: EndAccessInst.self)
 
       guard let use = relevantUses.singleUse else {
         return nil
@@ -462,6 +671,24 @@ extension FunctionWorklist {
     return
   }
 
+  /// Like `addAllNonGenericFunctions`, but also pulls in generic protocol
+  /// witness thunks whose signature satisfies the embedded-Swift rules.
+  /// These thunks aren't reachable via the usual "specialize callees of
+  /// non-generic functions" traversal, but their bodies may contain calls to
+  /// generic protocol-extension default implementations that MUST be inlined
+  /// away before IRGen sees them (otherwise the still-generic callee trips
+  /// `hasValidSignatureForEmbedded` in IRGen). Optimizing the thunk itself
+  /// gives the inliner a chance to fold in those default-impl calls.
+  mutating func addAllNonGenericFunctionsAndEmbeddedThunks(of moduleContext: ModulePassContext) {
+    for f in moduleContext.functions {
+      if !f.isGeneric {
+        pushIfNotVisited(f)
+      } else if f.thunkKind == .thunk && f.genericSignature.canBeEmittedInEmbeddedSwift {
+        pushIfNotVisited(f)
+      }
+    }
+  }
+
   mutating func addCallees(of function: Function, _ context: ModulePassContext) {
     for inst in function.instructions {
       switch inst {
@@ -474,6 +701,21 @@ extension FunctionWorklist {
       case let apply as ApplySite:
         if let callee = apply.referencedFunction {
           pushIfNotVisited(callee)
+        }
+      case let thinToThick as ThinToThickFunctionInst:
+        // A closure without a context.
+        if let fri = thinToThick.operand.value as? FunctionRefInst {
+          pushIfNotVisited(fri.referencedFunction)
+        }
+      case let kpi as KeyPathInst:
+        // A key path pattern's accessor thunks are referenced by the pattern
+        // rather than by a `function_ref`, so they are invisible to the cases
+        // above. In embedded Swift they must still be optimized: after
+        // `specializeKeyPathInst` folds the substitutions into the pattern, the
+        // specialized thunk bodies can contain calls to the still-generic
+        // accessors they wrap, and those have to be specialized before IRGen.
+        if context.options.enableEmbeddedSwift {
+          kpi.visitReferencedFunctions { pushIfNotVisited($0) }
         }
       case let bi as BuiltinInst:
         switch bi.id {
@@ -514,15 +756,48 @@ extension FunctionWorklist {
     }
   }
 
-  mutating func addWitnessMethods(of witnessTable: WitnessTable) {
+  mutating func addWitnessMethods(of conformance: Conformance, _ context: ModulePassContext) {
+    var visited = Set<Conformance>()
+    addWitnessMethodsRecursively(of: conformance, visited: &visited, context)
+  }
+
+  private mutating func addWitnessMethodsRecursively(of conformance: Conformance,
+                                                     visited: inout Set<Conformance>,
+                                                     _ context: ModulePassContext)
+  {
+    // If an associated type is an opaque result type the conformance is abstract. The witness
+    // methods of the underlying type's conformance still need to be optimized, because IRGen
+    // looks through the opaque type when it emits the witness table entry.
+    let conformance = conformance.lookingThroughOpaqueTypes(context)
+    guard conformance.isConcrete,
+          visited.insert(conformance).inserted
+    else {
+      return
+    }
+    let witnessTable: WitnessTable
+    if let wt = context.lookupWitnessTable(for: conformance) {
+      witnessTable = wt
+    } else if let wt = context.lookupWitnessTable(for: conformance.rootConformance) {
+      witnessTable = wt
+    } else {
+      return
+    }
     for entry in witnessTable.entries {
-      if case .method(_, let witness) = entry,
-         let method = witness,
-         // A new witness table can still contain a generic function if the method couldn't be specialized for
-         // some reason and an error has been printed. Exclude generic functions to not run into an assert later.
-         !method.isGeneric
-      {
-        pushIfNotVisited(method)
+      switch entry {
+      case .invalid, .associatedType:
+        break
+      case .method(_, let witness):
+        if let method = witness,
+           // A witness table can still contain a generic function, even though it's not actually
+           // callable through the witness table.
+           !method.isGeneric
+        {
+          pushIfNotVisited(method)
+        }
+      case .baseProtocol(_, let baseConf):
+        addWitnessMethodsRecursively(of: baseConf, visited: &visited, context)
+      case .associatedConformance(_, let assocConf):
+        addWitnessMethodsRecursively(of: assocConf, visited: &visited, context)
       }
     }
   }

@@ -14,13 +14,14 @@
 // aspects of declarations.
 //
 //===----------------------------------------------------------------------===//
+#include "TypeCheckAvailability.h"
 #include "TypeCheckConcurrency.h"
 #include "TypeCheckObjC.h"
 #include "TypeCheckProtocol.h"
 #include "TypeChecker.h"
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTPrinter.h"
-#include "swift/AST/AvailabilityInference.h"
+#include "swift/AST/AvailabilityRestriction.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/ExistentialLayout.h"
 #include "swift/AST/ForeignErrorConvention.h"
@@ -31,7 +32,10 @@
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/StringExtras.h"
+#include "swift/ClangImporter/ClangImporter.h"
+#include "swift/Parse/Lexer.h"
 
+#include "clang/AST/DeclCXX.h"
 #include "clang/AST/DeclObjC.h"
 
 using namespace swift;
@@ -49,6 +53,7 @@ swift::behaviorLimitForObjCReason(ObjCReason reason, ASTContext &ctx) {
     LLVM_FALLTHROUGH;
 
   case ObjCReason::ExplicitlyCDecl:
+  case ObjCReason::ExplicitlyCxxDecl:
   case ObjCReason::ExplicitlyUnderscoreCDecl:
   case ObjCReason::ExplicitlyDynamic:
   case ObjCReason::ExplicitlyObjC:
@@ -83,6 +88,7 @@ swift::behaviorLimitForObjCReason(ObjCReason reason, ASTContext &ctx) {
 unsigned swift::getObjCDiagnosticAttrKind(ObjCReason reason) {
   switch (reason) {
   case ObjCReason::ExplicitlyCDecl:
+  case ObjCReason::ExplicitlyCxxDecl:
   case ObjCReason::ExplicitlyUnderscoreCDecl:
   case ObjCReason::ExplicitlyDynamic:
   case ObjCReason::ExplicitlyObjC:
@@ -135,6 +141,7 @@ void ObjCReason::describe(const Decl *D) const {
 
   case ObjCReason::ExplicitlyObjCByAccessNote:
   case ObjCReason::ExplicitlyCDecl:
+  case ObjCReason::ExplicitlyCxxDecl:
   case ObjCReason::ExplicitlyUnderscoreCDecl:
   case ObjCReason::ExplicitlyDynamic:
   case ObjCReason::ExplicitlyObjC:
@@ -189,7 +196,7 @@ static void diagnoseTypeNotRepresentableInObjC(const DeclContext *DC,
   }
 
   // Special diagnostic for classes.
-  if (auto *CD = T->getClassOrBoundGenericClass()) {
+  if (auto *CD = T->getClassDecl()) {
     if (language == ForeignLanguage::C) {
       diags.diagnose(TypeRange.Start, diag::cdecl_incompatible_with_classes)
           .highlight(TypeRange)
@@ -205,7 +212,7 @@ static void diagnoseTypeNotRepresentableInObjC(const DeclContext *DC,
   }
 
   // Special diagnostic for structs.
-  if (auto *SD = T->getStructOrBoundGenericStruct()) {
+  if (auto *SD = T->getStructDecl()) {
     if (isa_and_nonnull<clang::CXXRecordDecl>(SD->getClangDecl())) {
       // This can be a non-trivial C++ record.
       diags.diagnose(TypeRange.Start, diag::not_objc_non_trivial_cxx_class,
@@ -221,19 +228,14 @@ static void diagnoseTypeNotRepresentableInObjC(const DeclContext *DC,
     return;
   }
 
-  // Special diagnostic for enums.
-  if (T->is<EnumType>()) {
-    if (DC->getASTContext().LangOpts.hasFeature(Feature::CDecl)) {
-      // New dialog mentioning @cdecl.
-      diags.diagnose(TypeRange.Start, diag::not_cdecl_or_objc_swift_enum,
-                     language)
-          .highlight(TypeRange)
-          .limitBehavior(behavior);
-    } else {
-      diags.diagnose(TypeRange.Start, diag::not_objc_swift_enum)
-          .highlight(TypeRange)
-          .limitBehavior(behavior);
-    }
+  // Special diagnostic for non-generic enums.
+  if (auto enumTy = T->getAs<EnumType>();
+      enumTy && !enumTy->hasGenericArgs()) {
+    // New dialog mentioning @c.
+    diags.diagnose(TypeRange.Start, diag::not_cdecl_or_objc_swift_enum,
+                   language)
+        .highlight(TypeRange)
+        .limitBehavior(behavior);
     return;
   }
 
@@ -259,7 +261,7 @@ static void diagnoseTypeNotRepresentableInObjC(const DeclContext *DC,
 
     // See if the superclass is not @objc.
     if (auto superclass = layout.explicitSuperclass) {
-      if (!superclass->getClassOrBoundGenericClass()->isObjC()) {
+      if (!superclass->getClassDecl()->isObjC()) {
         diags.diagnose(TypeRange.Start, diag::not_objc_class_constraint,
                        superclass)
             .limitBehavior(behavior);
@@ -385,8 +387,9 @@ static bool isParamListRepresentableInLanguage(const AbstractFunctionDecl *AFD,
       return false;
     }
 
-    // Swift inout parameters are not representable in Objective-C.
-    if (param->isInOut()) {
+    // Swift inout parameters are not representable in Objective-C or C. In
+    // C++, an inout parameter is representable as a mutable reference.
+    if (param->isInOut() && language != ForeignLanguage::Cxx) {
       softenIfAccessNote(AFD, Reason.getAttr(),
         diags.diagnose(param->getStartLoc(), diag::objc_invalid_on_func_inout,
                        AFD, getObjCDiagnosticAttrKind(Reason),
@@ -409,13 +412,21 @@ static bool isParamListRepresentableInLanguage(const AbstractFunctionDecl *AFD,
     } else if (param->getTypeInContext()->isRepresentableIn(
           language,
           const_cast<AbstractFunctionDecl *>(AFD))) {
+      // Warn about Unicode.Scalar parameters in C/Objective-C-bound decl,
+      // which is exposed as 'char32_t' and can hold invalid Unicode values.
+      if (param->getTypeInContext()->getCanonicalType()->isUnicodeScalar()) {
+        param->diagnose(diag::c_unicode_scalar_param_unsound, param->getName());
+        auto note = param->diagnose(diag::c_unicode_scalar_param_unsound_fixit);
+        if (auto *typeRepr = param->getTypeRepr())
+          note.fixItReplace(typeRepr->getSourceRange(), "UInt32");
+      }
       continue;
     }
 
     // Permit '()' when this method overrides a method with a
     // foreign error convention that replaces NSErrorPointer with ()
     // and this is the replaced parameter.
-    AbstractFunctionDecl *overridden;
+    AbstractFunctionDecl *overridden = nullptr;
     if (param->getTypeInContext()->isVoid() && AFD->hasThrows() &&
         (overridden = AFD->getOverriddenDecl())) {
       auto foreignError = overridden->getForeignErrorConvention();
@@ -474,7 +485,7 @@ static bool checkObjCInForeignClassContext(const ValueDecl *VD,
   if (!type)
     return false;
 
-  auto clazz = type->getClassOrBoundGenericClass();
+  auto clazz = type->getClassDecl();
   if (!clazz)
     return false;
 
@@ -546,39 +557,41 @@ static bool checkObjCActorIsolation(const ValueDecl *VD, ObjCReason Reason) {
     llvm_unreachable("decl cannot have dynamic isolation");
 
   case ActorIsolation::Nonisolated:
-  case ActorIsolation::CallerIsolationInheriting:
+  case ActorIsolation::NonisolatedConcurrent:
+  case ActorIsolation::NonisolatedNonsending:
   case ActorIsolation::NonisolatedUnsafe:
   case ActorIsolation::Unspecified:
     return false;
   }
-}
-
-static VersionRange getMinOSVersionForClassStubs(const llvm::Triple &target) {
-  if (target.isMacOSX())
-    return VersionRange::allGTE(llvm::VersionTuple(10, 15, 0));
-  if (target.isiOS()) // also returns true on tvOS
-    return VersionRange::allGTE(llvm::VersionTuple(13, 0, 0));
-  if (target.isWatchOS())
-    return VersionRange::allGTE(llvm::VersionTuple(6, 0, 0));
-  if (target.isXROS())
-    return VersionRange::allGTE(llvm::VersionTuple(1, 0, 0));
-  return VersionRange::all();
+  llvm_unreachable("covered switch");
 }
 
 static AvailabilityRange getObjCClassStubAvailability(ASTContext &ctx) {
   // FIXME: This should just be ctx.getSwift51Availability(), but that breaks
   // tests on arm64 arches.
-  return AvailabilityRange(getMinOSVersionForClassStubs(ctx.LangOpts.Target));
+  const llvm::Triple &target = ctx.LangOpts.Target;
+  if (target.isMacOSX())
+    return AvailabilityRange(llvm::VersionTuple(10, 15, 0));
+  if (target.isiOS()) // also returns true on tvOS
+    return AvailabilityRange(llvm::VersionTuple(13, 0, 0));
+  if (target.isWatchOS())
+    return AvailabilityRange(llvm::VersionTuple(6, 0, 0));
+  if (target.isXROS())
+    return AvailabilityRange(llvm::VersionTuple(1, 0, 0));
+  if (target.isAppleFirmware())
+    return AvailabilityRange(llvm::VersionTuple(1, 0, 0));
+  return AvailabilityRange::alwaysAvailable();
 }
 
 static bool checkObjCClassStubAvailability(ASTContext &ctx, const Decl *decl) {
-  auto stubAvailability = getObjCClassStubAvailability(ctx);
+  auto stubAvailability = AvailabilityContext::forPlatformRange(
+      getObjCClassStubAvailability(ctx), ctx);
 
-  auto deploymentTarget = AvailabilityRange::forDeploymentTarget(ctx);
+  auto deploymentTarget = AvailabilityContext::forDeploymentTarget(ctx);
   if (deploymentTarget.isContainedIn(stubAvailability))
     return true;
 
-  auto declAvailability = AvailabilityInference::availableRange(decl);
+  auto declAvailability = AvailabilityContext::forDeclSignature(decl);
   return declAvailability.isContainedIn(stubAvailability);
 }
 
@@ -647,9 +660,10 @@ static bool checkObjCInExtensionContext(const ValueDecl *value,
           return false;
         if (!classDecl->isTypeErasedGenericClass()) {
           softenIfAccessNote(value, reason.getAttr(),
-            value->diagnose(diag::objc_in_generic_extension,
-                            classDecl->isGeneric())
-                .limitBehavior(behavior));
+                             value
+                                 ->diagnose(diag::objc_in_generic_extension,
+                                            classDecl->hasGenericParamList())
+                                 .limitBehavior(behavior));
           reason.describe(value);
           return true;
         }
@@ -669,10 +683,8 @@ static bool isValidObjectiveCErrorResultType(DeclContext *dc, Type type) {
   case ForeignRepresentableKind::None:
     // Special case: If the type is Unmanaged<T>, then return true, because
     // Unmanaged<T> can be represented in Objective-C (if T can be).
-    if (auto BGT = type->getAs<BoundGenericType>()) {
-      if (BGT->isUnmanaged()) {
-        return true;
-      }
+    if (type->isUnmanaged()) {
+      return true;
     }
     return false;
 
@@ -686,14 +698,48 @@ static bool isValidObjectiveCErrorResultType(DeclContext *dc, Type type) {
   llvm_unreachable("Unhandled ForeignRepresentableKind in switch.");
 }
 
+/// Check if \p AFD is a top-level \c @c function that would be valid if
+/// switched to \c @objc , and if so, emit a note and fix-it suggesting it.
+static void suggestObjCForCFunction(const AbstractFunctionDecl *AFD,
+                                    ObjCReason reason) {
+  auto &ctx = AFD->getASTContext();
+  auto *cdeclAttr = dyn_cast_or_null<CDeclAttr>(reason.getAttr());
+  if (reason != ObjCReason::ExplicitlyCDecl || !cdeclAttr ||
+      cdeclAttr->Underscored ||
+      !AFD->getDeclContext()->isModuleScopeContext() ||
+      !ctx.LangOpts.EnableObjCInterop ||
+      AFD->getAttrs().hasAttribute<ObjCImplementationAttr>())
+    return;
+
+  // Probe ObjC representability without emitting diagnostics.
+  DiagnosticTransaction transaction(ctx.Diags);
+  auto objcReason = ObjCReason(ObjCReason::ExplicitlyUnderscoreCDecl,
+                               cdeclAttr);
+  std::optional<ForeignAsyncConvention> asyncConv;
+  std::optional<ForeignErrorConvention> errorConv;
+  bool validInObjC =
+      isRepresentableInLanguage(AFD, objcReason, asyncConv, errorConv);
+  transaction.abort();
+  if (!validInObjC)
+    return;
+
+  // Build the replacement text: @objc or @objc(name).
+  std::string replacement;
+  if (cdeclAttr->Name.empty())
+    replacement = "@objc";
+  else
+    replacement = ("@objc(" + cdeclAttr->Name + ")").str();
+  ctx.Diags.diagnose(cdeclAttr->getLocation(), diag::cdecl_suggest_objc)
+      .fixItReplace(cdeclAttr->getRangeWithAt(), replacement);
+}
+
 bool swift::isRepresentableInLanguage(
     const AbstractFunctionDecl *AFD, ObjCReason Reason,
     std::optional<ForeignAsyncConvention> &asyncConvention,
     std::optional<ForeignErrorConvention> &errorConvention) {
-  auto abiRole = ABIRoleInfo(AFD);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return isRepresentableInLanguage(abiRole.getCounterpart(), Reason,
-                                     asyncConvention, errorConvention);
+  if (auto *api = ABIRoleInfo(AFD).getAPICounterpart())
+    return isRepresentableInLanguage(api, Reason, asyncConvention,
+                                     errorConvention);
 
   // Clear out the async and error conventions. They will be added later if
   // needed.
@@ -702,25 +748,35 @@ bool swift::isRepresentableInLanguage(
 
   // If you change this function, you must add or modify a test in PrintAsClang.
   ASTContext &ctx = AFD->getASTContext();
-  DiagnosticStateRAII diagState(ctx.Diags);
   auto language = Reason.getForeignLanguage();
 
+  DiagnosticStateRAII diagState(ctx.Diags);
+
+  /// Emit general notes for a failure and return \c false . Call this instead
+  /// of returning \c false directly.
+  auto failure = [&]() -> bool {
+    // Must be emitted in the scope of `diagState`.
+    suggestObjCForCFunction(AFD, Reason);
+    return false;
+  };
+
   if (checkObjCInForeignClassContext(AFD, Reason))
-    return false;
+    return failure();
   if (checkObjCWithGenericParams(AFD, Reason))
-    return false;
+    return failure();
   if (checkObjCInExtensionContext(AFD, Reason))
-    return false;
+    return failure();
   if (checkObjCActorIsolation(AFD, Reason))
-    return false;
+    return failure();
 
   auto behavior = behaviorLimitForObjCReason(Reason, ctx);
-  if (AFD->isOperator()) {
+  // A `@cxx` implementation of a C++ operator may be a Swift operator.
+  if (AFD->isOperator() && language != ForeignLanguage::Cxx) {
     AFD->diagnose((isa<ProtocolDecl>(AFD->getDeclContext())
                     ? diag::objc_operator_proto
                     : diag::objc_operator))
         .limitBehavior(behavior);
-    return false;
+    return failure();
   }
 
   if (auto accessor = dyn_cast<AccessorDecl>(AFD)) {
@@ -742,7 +798,7 @@ bool swift::isRepresentableInLanguage(
                             diag::objc_observing_accessor, accessor)
           .limitBehavior(behavior);
       Reason.describe(accessor);
-      return false;
+      return failure();
     }
 
     case AccessorKind::Get:
@@ -754,11 +810,11 @@ bool swift::isRepresentableInLanguage(
         diagnoseAndRemoveAttr(accessor, Reason.getAttr(), error)
             .limitBehavior(behavior);
         Reason.describe(accessor);
-        return false;
+        return failure();
       }
       return true;
     case AccessorKind::DistributedGet:
-      return false;
+      return failure();
 
     case AccessorKind::Set:
       if (!storageIsObjC) {
@@ -769,7 +825,7 @@ bool swift::isRepresentableInLanguage(
         diagnoseAndRemoveAttr(accessor, Reason.getAttr(), error)
             .limitBehavior(behavior);
         Reason.describe(accessor);
-        return false;
+        return failure();
       }
       return true;
 
@@ -778,26 +834,51 @@ bool swift::isRepresentableInLanguage(
       diagnoseAndRemoveAttr(accessor, Reason.getAttr(), diag::objc_addressor)
           .limitBehavior(behavior);
       Reason.describe(accessor);
-      return false;
-
+      return failure();
+    case AccessorKind::Borrow:
+    case AccessorKind::Mutate:
+      diagnoseAndRemoveAttr(accessor, Reason.getAttr(),
+                            diag::objc_borrow_mutate_accessor)
+          .limitBehavior(behavior);
+      Reason.describe(accessor);
+      return failure();
     case AccessorKind::Read:
-    case AccessorKind::Read2:
+    case AccessorKind::YieldingBorrow:
     case AccessorKind::Modify:
-    case AccessorKind::Modify2:
+    case AccessorKind::YieldingMutate:
       diagnoseAndRemoveAttr(accessor, Reason.getAttr(),
                             diag::objc_coroutine_accessor)
           .limitBehavior(behavior);
       Reason.describe(accessor);
-      return false;
+      return failure();
 
     case AccessorKind::Init:
       diagnoseAndRemoveAttr(accessor, Reason.getAttr(),
                             diag::objc_init_accessor)
           .limitBehavior(behavior);
       Reason.describe(accessor);
-      return false;
+      return failure();
     }
     llvm_unreachable("bad kind");
+  }
+
+  // A C++ method receives `this` from its caller, so a `@cxx` implementation
+  // takes `self` with default ownership: `mutating` for a non-const method
+  // and nothing for a const one.
+  if (language == ForeignLanguage::Cxx) {
+    if (auto *FD = dyn_cast<FuncDecl>(AFD); FD && FD->isInstanceMember()) {
+      auto selfAccess = FD->getSelfAccessKind();
+      bool isConsuming = selfAccess == SelfAccessKind::Consuming ||
+                         selfAccess == SelfAccessKind::LegacyConsuming;
+      if (isConsuming || selfAccess == SelfAccessKind::Borrowing) {
+        softenIfAccessNote(AFD, Reason.getAttr(),
+                           AFD->diagnose(diag::cxx_self_ownership_unsupported,
+                                         AFD, isConsuming)
+                               .limitBehavior(behavior));
+        Reason.describe(AFD);
+        return failure();
+      }
+    }
   }
 
   // As a special case, an initializer with a single, named parameter of type
@@ -818,11 +899,11 @@ bool swift::isRepresentableInLanguage(
       !isParamListRepresentableInLanguage(AFD,
                                           AFD->getParameters(),
                                           Reason)) {
-    return false;
+    return failure();
   }
 
   if (auto FD = dyn_cast<FuncDecl>(AFD)) {
-    Type ResultType = FD->mapTypeIntoContext(FD->getResultInterfaceType());
+    Type ResultType = FD->mapTypeIntoEnvironment(FD->getResultInterfaceType());
     if (!FD->hasAsync() &&
         !ResultType->hasError() &&
         !ResultType->isVoid() &&
@@ -838,7 +919,24 @@ bool swift::isRepresentableInLanguage(
                                          FD->getResultTypeSourceRange(),
                                          behavior, Reason);
       Reason.describe(FD);
-      return false;
+      return failure();
+    }
+  }
+
+  // Check that @objc functions can't have typed throw.
+  if (!AFD->getDeclContext()->isInSwiftinterface() && AFD->hasThrows()) {
+    Type thrownType = AFD->getThrownInterfaceType();
+    // TODO: only `throws(Error)` is allowed.
+    // Throwing `any MyError` that confronts `Error` is not implemented yet.
+    // Shall we allow `any MyError` in the future, we should check against
+    // `isExistentialType` instead, and other type checks will make sure it
+    // confrons to `Error`.
+    if (thrownType && !thrownType->isErrorExistentialType()) {
+      softenIfAccessNote(AFD, Reason.getAttr(),
+                         AFD->diagnose(diag::typed_throw_in_objc_forbidden, AFD)
+                             .limitBehavior(behavior));
+      Reason.describe(AFD);
+      return failure();
     }
   }
 
@@ -853,18 +951,18 @@ bool swift::isRepresentableInLanguage(
                              .limitBehavior(behavior));
       Reason.describe(AFD);
 
-      return false;
+      return failure();
     }
 
     // The completion handler transformation cannot properly represent a
     // dynamic 'Self' type, so disallow @objc for such methods.
-    if (FD->hasDynamicSelfResult()) {
+    if (FD->getResultInterfaceType()->hasDynamicSelfType()) {
       AFD->diagnose(diag::async_objc_dynamic_self)
           .highlight(AFD->getAsyncLoc())
           .limitBehavior(behavior);
       Reason.describe(AFD);
 
-      return false;
+      return failure();
     }
 
     // The completion handler parameter always goes at the end.
@@ -882,7 +980,8 @@ bool swift::isRepresentableInLanguage(
         type = OptionalType::get(type);
       }
 
-      completionHandlerParams.push_back(AnyFunctionType::Param(type));
+      completionHandlerParams.push_back(
+          AnyFunctionType::Param::bodyAccess(type));
 
       // Make sure that the parameter type is representable in Objective-C.
       if (!type->isRepresentableIn(language, const_cast<FuncDecl *>(FD))) {
@@ -904,15 +1003,15 @@ bool swift::isRepresentableInLanguage(
 
     // Translate the result type of the function into parameters for the
     // completion handler parameter, exploding one level of tuple if needed.
-    Type resultType = FD->mapTypeIntoContext(FD->getResultInterfaceType());
+    Type resultType = FD->mapTypeIntoEnvironment(FD->getResultInterfaceType());
     if (auto tupleType = resultType->getAs<TupleType>()) {
       for (const auto &tupleElt : tupleType->getElements()) {
         if (addCompletionHandlerParam(tupleElt.getType()))
-          return false;
+          return failure();
       }
     } else {
       if (addCompletionHandlerParam(resultType))
-        return false;
+        return failure();
     }
 
     // For a throwing asynchronous function, an Error? parameter is added
@@ -926,9 +1025,9 @@ bool swift::isRepresentableInLanguage(
     }
 
     Type completionHandlerType = FunctionType::get(
-        completionHandlerParams, TupleType::getEmpty(ctx),
+        completionHandlerParams, {}, TupleType::getEmpty(ctx),
         ASTExtInfoBuilder(FunctionTypeRepresentation::Block, false, Type())
-          .build());
+            .build());
 
     // @objcImpl member implementations need to allow a nil completion handler.
     if (AFD->isObjCMemberImplementation())
@@ -969,7 +1068,7 @@ bool swift::isRepresentableInLanguage(
             .limitBehavior(behavior));
         Reason.describe(AFD);
 
-        return false;
+        return failure();
       }
     } else if (resultType->isVoid()) {
       // Functions that return nothing (void) can be throwing; they indicate
@@ -984,7 +1083,7 @@ bool swift::isRepresentableInLanguage(
 
       if (boolDecl == nullptr) {
         AFD->diagnose(diag::broken_stdlib_type, "Bool");
-        return false;
+        return failure();
       }
 
       errorResultType = boolDecl->getDeclaredInterfaceType()->getCanonicalType();
@@ -1004,7 +1103,7 @@ bool swift::isRepresentableInLanguage(
           .highlight(throwsLoc)
           .limitBehavior(behavior));
       Reason.describe(AFD);
-      return false;
+      return failure();
     } else {
       // Other result types are not permitted.
       softenIfAccessNote(AFD, Reason.getAttr(),
@@ -1013,7 +1112,7 @@ bool swift::isRepresentableInLanguage(
           .highlight(throwsLoc)
           .limitBehavior(behavior));
       Reason.describe(AFD);
-      return false;
+      return failure();
     }
 
     // The error type is always 'AutoreleasingUnsafeMutablePointer<NSError?>?'.
@@ -1022,16 +1121,15 @@ bool swift::isRepresentableInLanguage(
     if (nsErrorTy) {
       errorParameterType = OptionalType::get(nsErrorTy);
       errorParameterType
-        = BoundGenericType::get(
+        = NominalType::get(
             ctx.getAutoreleasingUnsafeMutablePointerDecl(),
             nullptr,
-            errorParameterType);
+            errorParameterType, ctx);
       errorParameterType = OptionalType::get(errorParameterType);
     }
 
     // Determine the parameter index at which the error will go.
-    unsigned errorParameterIndex;
-    bool foundErrorParameterIndex = false;
+    std::optional<unsigned> errorParameterIndex;
 
     // If there is an explicit @objc attribute with a name, look for
     // the "error" selector piece.
@@ -1043,15 +1141,13 @@ bool swift::isRepresentableInLanguage(
           // the error parameter.
           auto piece = selectorPieces[i-1];
           if (piece == ctx.Id_error) {
-            errorParameterIndex = i-1;
-            foundErrorParameterIndex = true;
+            errorParameterIndex = i - 1;
             break;
           }
 
           // If the first selector piece ends with "Error", it's here.
           if (i == 1 && camel_case::getLastWord(piece.str()) == "Error") {
-            errorParameterIndex = i-1;
-            foundErrorParameterIndex = true;
+            errorParameterIndex = i - 1;
             break;
           }
         }
@@ -1060,7 +1156,7 @@ bool swift::isRepresentableInLanguage(
 
     // If the selector did not provide an index for the error, find
     // the last parameter that is not a trailing closure.
-    if (!foundErrorParameterIndex) {
+    if (!errorParameterIndex) {
       auto *paramList = AFD->getParameters();
       errorParameterIndex = paramList->size();
 
@@ -1072,11 +1168,12 @@ bool swift::isRepresentableInLanguage(
       // 'initFoo'.
       if (auto *CD = dyn_cast<ConstructorDecl>(AFD))
         if (CD->isObjCZeroParameterWithLongSelector())
-          --errorParameterIndex;
+          --errorParameterIndex.value();
 
       while (errorParameterIndex > 0) {
         // Skip over trailing closures.
-        auto type = paramList->get(errorParameterIndex - 1)->getTypeInContext();
+        auto type =
+            paramList->get(errorParameterIndex.value() - 1)->getTypeInContext();
 
         // It can't be a trailing closure unless it has a specific form.
         // Only consider the rvalue type.
@@ -1088,7 +1185,7 @@ bool swift::isRepresentableInLanguage(
 
         // Is it a function type?
         if (!type->is<AnyFunctionType>()) break;
-        --errorParameterIndex;
+        --errorParameterIndex.value();
       }
     }
 
@@ -1099,7 +1196,7 @@ bool swift::isRepresentableInLanguage(
     switch (kind) {
     case ForeignErrorConvention::ZeroResult:
       errorConvention = ForeignErrorConvention::getZeroResult(
-                          errorParameterIndex,
+                          errorParameterIndex.value(),
                           ForeignErrorConvention::IsNotOwned,
                           ForeignErrorConvention::IsNotReplaced,
                           canErrorParameterType,
@@ -1108,7 +1205,7 @@ bool swift::isRepresentableInLanguage(
 
     case ForeignErrorConvention::NonZeroResult:
       errorConvention = ForeignErrorConvention::getNonZeroResult(
-                          errorParameterIndex,
+                          errorParameterIndex.value(),
                           ForeignErrorConvention::IsNotOwned,
                           ForeignErrorConvention::IsNotReplaced,
                           canErrorParameterType,
@@ -1117,7 +1214,7 @@ bool swift::isRepresentableInLanguage(
 
     case ForeignErrorConvention::ZeroPreservedResult:
       errorConvention = ForeignErrorConvention::getZeroPreservedResult(
-                          errorParameterIndex,
+                          errorParameterIndex.value(),
                           ForeignErrorConvention::IsNotOwned,
                           ForeignErrorConvention::IsNotReplaced,
                           canErrorParameterType);
@@ -1125,7 +1222,7 @@ bool swift::isRepresentableInLanguage(
 
     case ForeignErrorConvention::NilResult:
       errorConvention = ForeignErrorConvention::getNilResult(
-                          errorParameterIndex,
+                          errorParameterIndex.value(),
                           ForeignErrorConvention::IsNotOwned,
                           ForeignErrorConvention::IsNotReplaced,
                           canErrorParameterType);
@@ -1133,7 +1230,7 @@ bool swift::isRepresentableInLanguage(
 
     case ForeignErrorConvention::NonNilError:
       errorConvention = ForeignErrorConvention::getNilResult(
-                          errorParameterIndex,
+                          errorParameterIndex.value(),
                           ForeignErrorConvention::IsNotOwned,
                           ForeignErrorConvention::IsNotReplaced,
                           canErrorParameterType);
@@ -1144,17 +1241,46 @@ bool swift::isRepresentableInLanguage(
   return true;
 }
 
+/// Check whether the given declaration lacks an Objective-C-representable
+/// accessor -- Objective-C reaches storage through a getter, and a setter when
+/// it is mutable, so storage read through a 'borrow'/'yielding borrow' accessor
+/// (which has no getter) or written only through a 'mutate' accessor (which has
+/// no setter) has no Objective-C entry point and is not representable.
+/// ('_read'/'_modify' and 'yielding mutate' synthesize an ordinary
+/// getter/setter, and '@_borrowed' keeps its explicit getter, so those remain
+/// representable.)  Note: a missing getter always comes from a 'borrow'/
+/// 'yielding borrow' accessor (the only no-setter case, 'mutate', requires a
+/// 'borrow'), so the diagnostic names those; revisit its wording if another
+/// non-representable accessor is ever added.
+static bool
+checkObjCWithNoRepresentableAccessor(const AbstractStorageDecl *storage,
+                                     ObjCReason Reason) {
+  bool hasGetter = storage->requiresOpaqueGetter() ||
+                   storage->getParsedAccessor(AccessorKind::Get);
+  bool hasSetterIfNeeded = !storage->supportsMutation() ||
+                           storage->requiresOpaqueSetter() ||
+                           storage->getParsedAccessor(AccessorKind::Set);
+  if (hasGetter && hasSetterIfNeeded)
+    return false;
+
+  auto behavior = behaviorLimitForObjCReason(Reason, storage->getASTContext());
+  softenIfAccessNote(storage, Reason.getAttr(),
+                     storage->diagnose(diag::objc_borrowing_accessor)
+                         .limitBehavior(behavior));
+  Reason.describe(storage);
+  return true;
+}
+
 bool swift::isRepresentableInObjC(const VarDecl *VD, ObjCReason Reason) {
   // If you change this function, you must add or modify a test in PrintAsClang.
   
   if (VD->isInvalid())
     return false;
 
-  auto abiRole = ABIRoleInfo(VD);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return isRepresentableInObjC(abiRole.getCounterpart(), Reason);
+  if (auto *api = ABIRoleInfo(VD).getAPICounterpart())
+    return isRepresentableInObjC(api, Reason);
 
-  Type T = VD->getDeclContext()->mapTypeIntoContext(VD->getInterfaceType());
+  Type T = VD->getDeclContext()->mapTypeIntoEnvironment(VD->getInterfaceType());
   if (auto *RST = T->getAs<ReferenceStorageType>()) {
     // In-memory layout of @weak and @unowned does not correspond to anything
     // in Objective-C, but this does not really matter here, since Objective-C
@@ -1188,6 +1314,9 @@ bool swift::isRepresentableInObjC(const VarDecl *VD, ObjCReason Reason) {
     return false;
   }
 
+  if (checkObjCWithNoRepresentableAccessor(VD, Reason))
+    return false;
+
   if (!Result) {
     SourceRange TypeRange = VD->getTypeSourceRangeForDiagnostics();
     // TypeRange can be invalid; e.g. '@objc let foo = SwiftType()'
@@ -1209,9 +1338,8 @@ bool swift::isRepresentableInObjC(const VarDecl *VD, ObjCReason Reason) {
 
 bool swift::isRepresentableInObjC(const SubscriptDecl *SD, ObjCReason Reason) {
   // If you change this function, you must add or modify a test in PrintAsClang.
-  auto abiRole = ABIRoleInfo(SD);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return isRepresentableInObjC(abiRole.getCounterpart(), Reason);
+  if (auto *api = ABIRoleInfo(SD).getAPICounterpart())
+    return isRepresentableInObjC(api, Reason);
 
   ASTContext &ctx = SD->getASTContext();
   DiagnosticStateRAII diagState(ctx.Diags);
@@ -1234,6 +1362,9 @@ bool swift::isRepresentableInObjC(const SubscriptDecl *SD, ObjCReason Reason) {
     return false;
   }
 
+  if (checkObjCWithNoRepresentableAccessor(SD, Reason))
+    return false;
+
   // ObjC doesn't support class subscripts.
   if (!SD->isInstanceMember()) {
     softenIfAccessNote(
@@ -1254,8 +1385,20 @@ bool swift::isRepresentableInObjC(const SubscriptDecl *SD, ObjCReason Reason) {
     return false;
 
   auto IndexParam = SubscriptType->getParams()[0];
-  if (IndexParam.isInOut())
+
+  // Swift inout parameters are not representable in Objective-C.
+  if (IndexParam.isInOut()) {
+    auto *indexDecl = SD->getIndices()->get(0);
+    softenIfAccessNote(
+        SD, Reason.getAttr(),
+        SD->diagnose(diag::objc_invalid_on_func_inout, SD,
+                     getObjCDiagnosticAttrKind(Reason),
+                     ForeignLanguage::ObjectiveC)
+            .highlight(indexDecl->getSourceRange())
+            .limitBehavior(behavior));
+    Reason.describe(SD);
     return false;
+  }
 
   Type IndexType = SubscriptType->getParams()[0].getParameterType();
   if (IndexType->hasError())
@@ -1385,8 +1528,8 @@ static std::optional<ObjCReason> shouldMarkClassAsObjC(const ClassDecl *CD) {
       if (attr->hasName() && !CD->isGenericContext()) {
         // @objc with a name on a non-generic subclass of a generic class is
         // just controlling the runtime name. Don't diagnose this case.
-        const_cast<ClassDecl *>(CD)->getAttrs().add(
-          new (ctx) ObjCRuntimeNameAttr(*attr));
+        const_cast<ClassDecl *>(CD)->addAttribute(
+            new (ctx) ObjCRuntimeNameAttr(*attr));
         return std::nullopt;
       }
 
@@ -1401,8 +1544,8 @@ static std::optional<ObjCReason> shouldMarkClassAsObjC(const ClassDecl *CD) {
     if (ancestry.contains(AncestryFlags::ResilientOther) &&
         !checkObjCClassStubAvailability(ctx, CD)) {
       if (attr->hasName()) {
-        const_cast<ClassDecl *>(CD)->getAttrs().add(
-          new (ctx) ObjCRuntimeNameAttr(*attr));
+        const_cast<ClassDecl *>(CD)->addAttribute(
+            new (ctx) ObjCRuntimeNameAttr(*attr));
         return std::nullopt;
       }
 
@@ -1516,12 +1659,14 @@ shouldMarkAsObjC(const ValueDecl *VD, bool allowImplicit,
       switch (accessor->getAccessorKind()) {
       case AccessorKind::DidSet:
       case AccessorKind::Modify:
-      case AccessorKind::Modify2:
+      case AccessorKind::YieldingMutate:
       case AccessorKind::Read:
-      case AccessorKind::Read2:
+      case AccessorKind::YieldingBorrow:
       case AccessorKind::WillSet:
       case AccessorKind::Init:
       case AccessorKind::DistributedGet:
+      case AccessorKind::Borrow:
+      case AccessorKind::Mutate:
         return false;
 
       case AccessorKind::MutableAddress:
@@ -1777,13 +1922,13 @@ static bool isCIntegerType(Type type) {
 static bool isEnumObjC(EnumDecl *enumDecl, DeclAttribute *attr) {
   // FIXME: Use shouldMarkAsObjC once it loses it's TypeChecker argument.
 
-  // If there is no @objc or @cdecl attribute, skip it.
+  // If there is no @objc or @c attribute, skip it.
   if (!attr)
     return false;
 
   Type rawType = enumDecl->getRawType();
 
-  // @objc/@cdecl enums must have a raw type.
+  // @objc/@c enums must have a raw type.
   if (!rawType) {
     enumDecl->diagnose(diag::objc_enum_no_raw_type, attr);
     return false;
@@ -1798,8 +1943,9 @@ static bool isEnumObjC(EnumDecl *enumDecl, DeclAttribute *attr) {
     SourceRange errorRange;
     if (!enumDecl->getInherited().empty())
       errorRange = enumDecl->getInherited().getEntry(0).getSourceRange();
-    enumDecl->diagnose(diag::objc_enum_raw_type_not_integer, attr, rawType)
-      .highlight(errorRange);
+    auto languageName = dyn_cast<ObjCAttr>(attr) ? "Objective-C" : "C";
+    enumDecl->diagnose(diag::objc_enum_raw_type_not_integer, attr, rawType,
+      languageName).highlight(errorRange);
     return false;
   }
 
@@ -1822,9 +1968,8 @@ bool IsObjCRequest::evaluate(Evaluator &evaluator, ValueDecl *VD) const {
   DiagnosticStateRAII diagState(VD->getASTContext().Diags);
 
   // ABI-only decls inherit objc-ness from their API.
-  auto abiRole = ABIRoleInfo(VD);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return abiRole.getCounterpart()->isObjC();
+  if (auto *api = ABIRoleInfo(VD).getAPICounterpart())
+    return api->isObjC();
 
   // Access notes may add attributes that affect this calculus.
   TypeChecker::applyAccessNote(VD);
@@ -1887,6 +2032,10 @@ bool IsObjCRequest::evaluate(Evaluator &evaluator, ValueDecl *VD) const {
     isObjC = shouldMarkAsObjC(VD, isa<ConstructorDecl>(VD));
   } else {
     // Cannot be @objc.
+    //
+    // Note: a top-level @objc function (SE-0495) is intentionally not marked
+    // @objc here; like @c/@_cdecl it is a plain C entry point validated by
+    // TypeCheckForeignFunctionRequest and identified via getCDeclKind().
   }
 
   // If this declaration should not be exposed to Objective-C, we're done.
@@ -1942,7 +2091,7 @@ static ObjCSelector inferObjCName(ValueDecl *decl) {
 
     // Create an @objc attribute with the implicit name.
     attr = ObjCAttr::create(ctx, selector, /*implicitName=*/true);
-    decl->getAttrs().add(attr);
+    decl->addAttribute(attr);
   };
 
   // If this declaration overrides an @objc declaration, use its name.
@@ -2525,6 +2674,9 @@ namespace {
         auto opposite = (*this)(rightDecl, leftDecl);
         if (normal != opposite)
           return normal;
+
+        leftContext = leftContext->getParent();
+        rightContext = rightContext->getParent();
       }
 
       // Final tiebreaker: Kind
@@ -2860,11 +3012,11 @@ bool swift::diagnoseObjCMethodConflicts(SourceFile &sf) {
       // conflict checking and have to be diagnosed as warnings in Swift 5:
 
       // * Selectors for imported methods with async variants.
-      bool breakingInSwift5 = originalIsImportedAsync;
-      
+      bool breakingPreSwift6 = originalIsImportedAsync;
+
       // * Protocol requirements
       if (!isa<ClassDecl>(conflict.typeDecl))
-        breakingInSwift5 = true;
+        breakingPreSwift6 = true;
 
       bool redeclSame = (diagInfo == origDiagInfo);
       auto diag = Ctx.Diags.diagnose(conflictingDecl,
@@ -2873,7 +3025,7 @@ bool swift::diagnoseObjCMethodConflicts(SourceFile &sf) {
                                      diagInfo.first, diagInfo.second,
                                      origDiagInfo.first, origDiagInfo.second,
                                      conflict.selector);
-      diag.warnUntilSwiftVersionIf(breakingInSwift5, 6);
+      diag.warnUntilLanguageModeIf(breakingPreSwift6, LanguageMode::v6);
 
       // Temporarily soften selector conflicts in objcImpl extensions; we're
       // seeing some that are caused by ObjCImplementationChecker improvements.
@@ -3032,10 +3184,11 @@ bool swift::diagnoseObjCCategoryConflicts(SourceFile &sf) {
           if (implCat != catToCheck)
             bestCat = implCat;
 
-        Ctx.Diags.diagnose(catToCheck, diag::objc_redecl_category_name,
-                           catToCheck->hasClangNode(),
-                           bestCat->hasClangNode(), catName)
-          .warnUntilSwiftVersion(6);
+        Ctx.Diags
+            .diagnose(catToCheck, diag::objc_redecl_category_name,
+                      catToCheck->hasClangNode(), bestCat->hasClangNode(),
+                      catName)
+            .warnUntilLanguageMode(LanguageMode::v6);
 
         Ctx.Diags.diagnose(bestCat, diag::invalid_redecl_prev_name, catName);
       }
@@ -3312,6 +3465,13 @@ class ObjCImplementationChecker {
                             .getAttribute<ObjCAttr>(/*AllowInvalid=*/true))
       return objc->isInvalid();
 
+    // A failed C++ representability check marks the candidate's CxxDeclAttr
+    // invalid.
+    if (auto cxx =
+            cand->getAttrs().getAttribute<CxxDeclAttr>(/*AllowInvalid=*/true))
+      if (cxx->isInvalid())
+        return true;
+
     return getAttr()->hasInvalidImplicitLangAttrs() || getAttr()->isInvalid();
   }
 
@@ -3322,8 +3482,22 @@ public:
     assert(!D->hasClangNode() && "passed interface, not impl, to checker");
 
     if (isa<AbstractFunctionDecl>(D)) {
+      // An `@implementation` function whose foreign name resolves to several
+      // overloads with the same Swift signature has nothing definite to match
+      // against; the attribute checker diagnoses the ambiguity.
+      if (D->getAllImplementedObjCDecls().size() > 1)
+        return;
+
       addCandidate(D);
-      addRequirement(D->getImplementedObjCDecl());
+
+      // Unlike the members of an imported interface, which are discovered by
+      // scanning it, the requirement implemented by a function is named by its
+      // attribute, so the filtering that `addRequirement()` performs to weed
+      // out members that cannot be implemented does not apply to it. Add it
+      // directly so that a mismatch is diagnosed instead of leaving the
+      // function unmatched.
+      if (auto *req = dyn_cast<ValueDecl>(D->getImplementedObjCDecl()))
+        unmatchedRequirements.insert(req);
 
       return;
     }
@@ -3348,6 +3522,8 @@ public:
     auto interfaceDecls = ext->getAllImplementedObjCDecls();
     if (interfaceDecls.empty())
       return;
+
+    diagnoseExtensionAvailability(ext, interfaceDecls);
 
     // Add the @_objcImplementation extension's members as candidates.
     addCandidates(ext);
@@ -3418,9 +3594,149 @@ private:
     diagnose(afd, diag::objc_implementation_member_requires_vtable, afd);
   }
 
+  /// Adds a fix-it to \p diag inserting the `@available` attribute that would
+  /// impose \p restriction on \p decl.
+  static void addAvailabilityFixIt(InFlightDiagnostic &diag,
+                                   const ValueDecl *decl,
+                                   const AvailabilityRestriction &restriction) {
+    // FIXME: [availability] Consolidate with TypeCheckAvailability.cpp fix-its
+    auto &ctx = decl->getASTContext();
+    auto domainAndRange = restriction.getFixItDomainAndRange(ctx);
+    auto domain = domainAndRange.getDomain();
+
+    llvm::SmallString<64> attrText;
+    llvm::raw_svector_ostream out(attrText);
+    out << "@available(" << domain.getNameForAttributePrinting();
+
+    switch (restriction.getReason()) {
+    case AvailabilityRestriction::Reason::UnavailableUnconditionally:
+      // Don't suggest adding an attribute that we would then diagnose.
+      if (TypeChecker::diagnosticIfDeclCannotBeUnavailable(
+              decl, restriction.getAttr()))
+        return;
+
+      // Likewise, some domains cannot be spelled 'unavailable' at all.
+      switch (domain.getKind()) {
+      case AvailabilityDomain::Kind::SwiftLanguageMode:
+      case AvailabilityDomain::Kind::StandaloneSwiftRuntime:
+      case AvailabilityDomain::Kind::PackageDescription:
+        return;
+
+      case AvailabilityDomain::Kind::Universal:
+      case AvailabilityDomain::Kind::Platform:
+      case AvailabilityDomain::Kind::Custom:
+      case AvailabilityDomain::Kind::Embedded:
+        break;
+      }
+
+      out << ", unavailable";
+      break;
+
+    case AvailabilityRestriction::Reason::Unintroduced:
+    case AvailabilityRestriction::Reason::UnavailableUnintroduced:
+      // Don't suggest adding an attribute that we would then diagnose.
+      if (TypeChecker::diagnosticIfDeclCannotBePotentiallyUnavailable(decl))
+        return;
+
+      if (domain.isVersioned())
+        out << " " << domainAndRange.getRange().getVersionString();
+      if (domain.isPlatform())
+        out << ", *";
+      break;
+
+    case AvailabilityRestriction::Reason::UnavailableObsolete:
+    case AvailabilityRestriction::Reason::Deprecated:
+      // There isn't an attribute that would make the declaration obsolete in
+      // exactly the same way, and deprecation is never unsatisfied.
+      return;
+    }
+
+    auto insertionLoc = decl->getAttributeInsertionLoc(/*forModifier=*/false);
+    if (insertionLoc.isInvalid())
+      return;
+
+    out << ")\n" << Lexer::getIndentationForLine(ctx.SourceMgr, insertionLoc);
+
+    diag.fixItInsert(insertionLoc, attrText);
+  }
+
+  /// Returns true if an availability mismatch in \p domain between an
+  /// `@objc @implementation` declaration and the Objective-C declaration it
+  /// implements should be a warning until a future language mode.
+  ///
+  /// \p implIsLessAvailable indicates which of the two declarations the
+  /// restriction applies to.
+  static bool
+  shouldDowngradeAvailabilityMismatchDiag(AvailabilityDomain domain,
+                                          bool implIsLessAvailable) {
+    // Platform availability mismatches were not diagnosed before this check
+    // was introduced, so existing code depends on them being allowed.
+    if (domain.isPlatform())
+      return true;
+
+    // A restriction in the Swift language mode domain only prevents references
+    // from Swift source, so an implementation that is restricted this way is
+    // still reachable through the declaration in the header.
+    return implIsLessAvailable && domain.isSwiftLanguageMode();
+  }
+
+  /// If \p ext is less available than the Objective-C declarations in
+  /// \p interfaceDecls that it implements, diagnoses the availability
+  /// restriction that makes it so.
+  void diagnoseExtensionAvailability(ExtensionDecl *ext,
+                                     ArrayRef<Decl *> interfaceDecls) {
+    auto &ctx = ext->getASTContext();
+    if (ctx.LangOpts.DisableAvailabilityChecking)
+      return;
+
+    // Compute the availability of the interface. Imported categories and class
+    // extensions don't carry the availability of the class they extend, so
+    // start from the class; their members are only reachable in contexts where
+    // it is available.
+    auto *nominal = ext->getSelfNominalTypeDecl();
+    auto availability = AvailabilityContext::forDeclSignature(nominal);
+    for (auto interfaceDecl : interfaceDecls)
+      availability.constrainWithContext(
+          AvailabilityContext::forDeclSignature(interfaceDecl), ctx);
+
+    auto restriction = availability.unsatisfiedRestrictionForDecl(ext);
+    if (!restriction)
+      return;
+
+    auto domain = restriction->getDomainAndRange(ctx).getDomain();
+
+    // The extension implements the class rather than using it, so the
+    // `message:` from the `@available` attribute does not apply here.
+    llvm::SmallString<64> scratch;
+    diagnose(ext, diag::objc_implementation_extension_restricted, nominal,
+             restriction->getDiagnosticDescription(scratch, ctx,
+                                                   /*includeMessage=*/false))
+        .warnUntilLanguageModeIf(shouldDowngradeAvailabilityMismatchDiag(
+                                     domain, /*implIsLessAvailable=*/true),
+                                 LanguageMode::future);
+
+    restriction->emitNoteForDecl(ext);
+  }
+
+  /// Is this member hidden because it doesn't match the visible C array
+  /// projection (e.g. it's a legacy projection and we're in modern mode)?
+  static bool isHiddenCArrayProjection(const ValueDecl *VD) {
+    auto *attr = VD->getAttrs().getAttribute<CArrayProjectionAttr>();
+    if (!attr)
+      return false;
+
+    auto *clangLoader = VD->getASTContext().getClangModuleLoader();
+    return clangLoader->getVisibleCArrayProjection() != attr->getProjection();
+  }
+
   void addRequirement(Decl *D) {
     auto VD = dyn_cast<ValueDecl>(D);
     if (!VD)
+      return;
+
+    // Skip the hidden projections of members with C array pointers in their
+    // signatures.
+    if (isHiddenCArrayProjection(VD))
       return;
 
     // Also skip overrides, unless they override an unavailable decl, which
@@ -3428,9 +3744,24 @@ private:
     if (VD->getOverriddenDecl() && !VD->getOverriddenDecl()->isUnavailable())
       return;
 
-    // Skip alternate Swift names for other language modes.
-    if (VD->isUnavailable())
-      return;
+    // Skip members that Swift can never use, like alternate Swift names for
+    // other language modes. Members that are unavailable in a platform or
+    // custom domain, on the other hand, still exist in Objective-C and can be
+    // implemented by an equally unavailable member of the extension.
+    if (auto unavailableAttr = VD->getUnavailableAttr()) {
+      switch (unavailableAttr->getDomain().getKind()) {
+      case AvailabilityDomain::Kind::Universal:
+      case AvailabilityDomain::Kind::SwiftLanguageMode:
+      case AvailabilityDomain::Kind::StandaloneSwiftRuntime:
+      case AvailabilityDomain::Kind::PackageDescription:
+      case AvailabilityDomain::Kind::Embedded:
+        return;
+
+      case AvailabilityDomain::Kind::Platform:
+      case AvailabilityDomain::Kind::Custom:
+        break;
+      }
+    }
 
     // Skip async versions of members. We'll match against the completion
     // handler versions, hopping over to `getAsyncAlternative()` if needed.
@@ -3494,6 +3825,12 @@ private:
       auto ident = VD->getASTContext().getIdentifier(cdeclAttr->Name);
       return ObjCSelector(VD->getASTContext(), 0, { ident });
     }
+    if (auto cxxAttr = VD->getAttrs().getAttribute<CxxDeclAttr>()) {
+      if (!cxxAttr->Name.empty()) {
+        auto ident = VD->getASTContext().getIdentifier(cxxAttr->Name);
+        return ObjCSelector(VD->getASTContext(), 0, {ident});
+      }
+    }
     if (auto objcAttr = VD->getAttrs().getAttribute<ObjCAttr>())
       if (!objcAttr->isNameImplicit())
         return objcAttr->getName().value_or(ObjCSelector());
@@ -3501,6 +3838,13 @@ private:
   }
 
   static ObjCSelector getObjCName(ValueDecl *VD) {
+    // A virtual method of a foreign reference type is imported as a
+    // synthesized `__synthesizedVirtualCall_` dynamic-dispatch thunk; it is
+    // known by the name of the virtual method it forwards to.
+    if (auto *thunk = dyn_cast<FuncDecl>(VD))
+      if (auto *original = VD->getASTContext().getClangModuleLoader()
+                               ->getOriginalForVirtualThunk(thunk))
+        VD = original;
     if (!VD->getCDeclName().empty()) {
       auto ident = VD->getASTContext().getIdentifier(VD->getCDeclName());
       return ObjCSelector(VD->getASTContext(), 0, { ident });
@@ -3542,7 +3886,9 @@ private:
     WrongWritability,
     WrongRequiredAttr,
     WrongForeignErrorConvention,
+    WrongParameterOwnership,
     WrongSendability,
+    WrongAvailability,
 
     Match,
     MatchWithExplicitObjCName,
@@ -3757,6 +4103,34 @@ private:
     return MatchOutcome::WrongType;
   }
 
+  /// The result of an '@c @implementation' function can be written as
+  /// 'Unmanaged<T>' (or 'Unmanaged<T>?') when the header's result type imports
+  /// as 'T' (or 'T?'). This lets the implementer take over the ownership
+  /// transfer for the result, and is the only way to implement an unretained
+  /// return for CF types.
+  static bool matchesUnmanagedCResult(Type reqTy, Type implTy,
+                                      ValueDecl *implDecl) {
+    if (!implDecl || !implDecl->getAttrs().hasAttribute<CDeclAttr>())
+      return false;
+
+    if (auto reqObjectTy = reqTy->getOptionalObjectType()) {
+      auto implObjectTy = implTy->getOptionalObjectType();
+      if (!implObjectTy)
+        return false;
+      reqTy = reqObjectTy;
+      implTy = implObjectTy;
+    }
+
+    if (!implTy->isUnmanaged() || !reqTy->isAnyClassReferenceType())
+      return false;
+
+    auto boundGenericType = implTy->getAs<NominalType>();
+    if (!boundGenericType || boundGenericType->getGenericArgs().size() != 1)
+      return false;
+
+    return reqTy->matches(boundGenericType->getGenericArgs()[0], {});
+  }
+
   static MatchOutcome matchTypes(Type reqTy, Type implTy, ValueDecl *implDecl) {
     TypeMatchOptions matchOpts = {};
 
@@ -3802,6 +4176,10 @@ private:
                   return false;
               }
 
+              if (matchesUnmanagedCResult(funcReqTy->getResult(),
+                                          funcImplTy->getResult(), implDecl))
+                return true;
+
               return matchTypes(funcReqTy->getResult(), funcImplTy->getResult(),
                                 implDecl) == MatchOutcome::Match;
             });
@@ -3818,12 +4196,112 @@ private:
     return MatchOutcome::WrongType;
   }
 
+  /// The importer drops the `T &` result of e.g. `operator+=`, but the
+  /// implementation must still return it, as a pointer. Returns \p type, the
+  /// imported type of \p decl, with that result restored.
+  static Type restoreCxxOperatorResult(const ValueDecl *decl, Type type) {
+    const auto *clangFD =
+        dyn_cast_or_null<clang::FunctionDecl>(decl->getClangDecl());
+    if (!clangFD || !clangFD->isOverloadedOperator() ||
+        !clangFD->getReturnType()->isLValueReferenceType())
+      return type;
+    const auto *fnTy = type->getAs<AnyFunctionType>();
+    if (!fnTy || !fnTy->getResult()->isVoid())
+      return type;
+    const auto *record = clangFD->getReturnType()->getPointeeCXXRecordDecl();
+    if (!record)
+      return type;
+    const auto *referent = dyn_cast_or_null<NominalTypeDecl>(
+        decl->getASTContext().getClangModuleLoader()->importDeclDirectly(
+            record));
+    if (!referent)
+      return type;
+    // A reference to a foreign reference type is the type itself.
+    Type result = referent->getDeclaredInterfaceType();
+    if (!result->isForeignReferenceType()) {
+      auto kind = clangFD->getReturnType()->getPointeeType().isConstQualified()
+                      ? PTK_UnsafePointer
+                      : PTK_UnsafeMutablePointer;
+      result = result->wrapInPointer(kind);
+      if (!result)
+        return type;
+    }
+    return FunctionType::get(fnTy->getParams(), {}, result, fnTy->getExtInfo());
+  }
+
   static Type getMemberType(ValueDecl *decl) {
+    Type type;
     if (auto fn = dyn_cast<AbstractFunctionDecl>(decl))
       if (fn->hasImplicitSelfDecl())
         // Strip off the uncurried `self` parameter.
-        return fn->getMethodInterfaceType();
-    return decl->getInterfaceType();
+        type = fn->getMethodInterfaceType();
+    if (!type)
+      type = decl->getInterfaceType();
+    return restoreCxxOperatorResult(decl, type);
+  }
+
+  /// Describes an availability mismatch between a requirement and a candidate
+  /// that implements it.
+  struct AvailabilityMismatch {
+    /// The restriction that makes one of the two declarations unusable in
+    /// contexts where the other one is usable.
+    AvailabilityRestriction restriction;
+
+    /// True if \c restriction applies to the candidate, false if it applies to
+    /// the requirement.
+    bool candidateIsLessAvailable;
+  };
+
+  /// Returns a description of the availability mismatch between \p req and
+  /// \p cand, if there is one. The two must be equally available since the
+  /// Swift declaration is reachable via calls to the Obj-C decl it implements.
+  static std::optional<AvailabilityMismatch>
+  getAvailabilityMismatch(ValueDecl *req, ValueDecl *cand) {
+    auto &ctx = cand->getASTContext();
+    if (ctx.LangOpts.DisableAvailabilityChecking)
+      return std::nullopt;
+
+    if (const auto *clangFD =
+            dyn_cast_or_null<clang::FunctionDecl>(req->getClangDecl())) {
+      // Member operators are imported unavailable in favor of synthesized Swift
+      // operators; that doesn't apply to the C++ operator.
+      if (clangFD->isOverloadedOperator() && req->isUnavailable())
+        return std::nullopt;
+
+      // A pure virtual method of a value type is imported unavailable, as it
+      // has no implementation to call. Implementing it is diagnosed as such
+      // once it matches.
+      if (const auto *method = dyn_cast<clang::CXXMethodDecl>(clangFD))
+        if (method->isPureVirtual() && req->isUnavailable())
+          return std::nullopt;
+    }
+
+    std::optional<AvailabilityContext> baseRequirementAvailability;
+
+    // Async functions cannot be any less available than Swift concurrency
+    // support.
+    if (cand->isAsync())
+      baseRequirementAvailability = AvailabilityContext::forPlatformRange(
+          ctx.getBackDeployedConcurrencyAvailability(/*ignoreMinOS=*/true),
+          ctx);
+
+    // A universally unavailable declaration may implement a universally
+    // unavailable requirement.
+    AvailabilityRestrictionFlags flags;
+    flags |= AvailabilityRestrictionFlag::
+        AllowUniversallyUnavailableInCompatibleContexts;
+
+    if (auto restriction = getRequirementMatchAvailabilityRestriction(
+            req, cand, flags, baseRequirementAvailability))
+      return AvailabilityMismatch{*restriction,
+                                  /*candidateIsLessAvailable=*/true};
+
+    if (auto restriction =
+            getRequirementMatchAvailabilityRestriction(cand, req, flags))
+      return AvailabilityMismatch{*restriction,
+                                  /*candidateIsLessAvailable=*/false};
+
+    return std::nullopt;
   }
 
   MatchOutcome matchesImpl(ValueDecl *req, ValueDecl *cand,
@@ -3841,8 +4319,13 @@ private:
     if (explicitObjCName && getObjCName(req) != explicitObjCName)
       return MatchOutcome::WrongExplicitObjCName;
 
-    if (!hasSwiftNameMatch)
-      return MatchOutcome::WrongSwiftName;
+    if (!hasSwiftNameMatch) {
+      // A `@cxx` implementation is matched by its C++ name (given explicitly,
+      // or its Swift base name), so its Swift name may differ from that of the
+      // imported declaration, which the importer may have renamed.
+      if (!cand->getAttrs().hasAttribute<CxxDeclAttr>())
+        return MatchOutcome::WrongSwiftName;
+    }
 
     if (!hasObjCNameMatch)
       return MatchOutcome::WrongImplicitObjCName;
@@ -3874,10 +4357,23 @@ private:
       if (reqCtor->isRequired() != cast<ConstructorDecl>(cand)->isRequired())
         return MatchOutcome::WrongRequiredAttr;
 
-    if (auto reqAFD = dyn_cast<AbstractFunctionDecl>(req))
+    if (auto reqAFD = dyn_cast<AbstractFunctionDecl>(req)) {
+      auto candAFD = cast<AbstractFunctionDecl>(cand);
       if (reqAFD->getForeignErrorConvention() !=
-              cast<AbstractFunctionDecl>(cand)->getForeignErrorConvention())
+          candAFD->getForeignErrorConvention())
         return MatchOutcome::WrongForeignErrorConvention;
+      for (auto [reqParam, candParam] :
+           llvm::zip(*reqAFD->getParameters(), *candAFD->getParameters())) {
+        // In case the ObjC owership is unowned and the swift is owned, the ObjC
+        // thunk will make the necessary adjustment.
+        if (reqParam->getValueOwnership() != candParam->getValueOwnership() &&
+            reqParam->getValueOwnership() != ValueOwnership::Default)
+          return MatchOutcome::WrongParameterOwnership;
+      }
+    }
+
+    if (getAvailabilityMismatch(req, cand))
+      return MatchOutcome::WrongAvailability;
 
     // If we got here, everything matched. But at what quality?
     if (explicitObjCName)
@@ -3906,6 +4402,272 @@ private:
     return matchesImpl(req, cand, explicitObjCName);
   }
 
+  /// A virtual method of a foreign reference type imports as a synthesized
+  /// `__synthesizedVirtualCall_` thunk. Returns the underlying virtual method
+  /// for such a thunk, and \p decl otherwise.
+  static const ValueDecl *getCxxInterface(const ValueDecl *decl) {
+    if (const auto *thunk = dyn_cast<FuncDecl>(decl))
+      if (const auto *original = decl->getASTContext()
+                                     .getClangModuleLoader()
+                                     ->getOriginalForVirtualThunk(thunk))
+        return original;
+    return decl;
+  }
+
+  /// Extra validity checks for a successfully matched `@cxx @implementation`
+  /// pair. Returns true if an error was diagnosed (the match is invalid).
+  bool diagnoseInvalidCxxMatch(ValueDecl *req, ValueDecl *cand) {
+    if (!cand->getAttrs().hasAttribute<CxxDeclAttr>())
+      return false;
+
+    // Every check below is about the underlying virtual method the
+    // implementation will provide the body of.
+    const Decl *interface = getCxxInterface(req);
+    const auto *clangFD =
+        dyn_cast_or_null<clang::FunctionDecl>(interface->getClangDecl());
+    if (!clangFD)
+      return false;
+    StringRef cxxName = cast<ValueDecl>(interface)->getCDeclName();
+
+    // A @cxx implementation must be the C++ function's one and only
+    // definition. Reject a match to a function that is already defined in the
+    // imported module (e.g. an inline definition in the header): the Swift
+    // body would be a second definition of the same symbol, violating the ODR.
+    //
+    // A function merely declared inline is rejected too: C++ requires an
+    // inline function to be defined in every TU that uses it, which a single
+    // external definition can never satisfy.
+    //
+    // constexpr implies inline and is called out by name.
+    if (clangFD->isDefined() || clangFD->isInlined()) {
+      unsigned reason = clangFD->isDefined()     ? 0
+                        : clangFD->isConstexpr() ? 2
+                                                 : 1;
+      diagnose(cand, diag::cxx_func_defined, cand, cxxName, reason);
+      return true;
+    }
+
+    if (const auto *method = dyn_cast<clang::CXXMethodDecl>(clangFD)) {
+      // A pure virtual method's vtable slot never names its definition.
+      if (method->isPureVirtual()) {
+        diagnose(cand, diag::cxx_pure_virtual_unsupported, cand, method);
+        auto *loader = req->getASTContext().getClangModuleLoader();
+        diagnose(interface, diag::cxx_pure_virtual_declared_here, method)
+            .highlight({loader->importSourceLocation(method->getBeginLoc()),
+                        loader->importSourceLocation(method->getEndLoc())});
+        return true;
+      }
+
+      // The importer maps a const method to a non-mutating Swift method and a
+      // non-const one to a `mutating` method (of a value type; the methods of
+      // a foreign reference type, a class, are never `mutating`). The
+      // implementation must agree with the imported declaration on this as on
+      // the rest of the signature.
+      auto *reqFD = dyn_cast<FuncDecl>(req);
+      auto *candFD = dyn_cast<FuncDecl>(cand);
+      if (method->isInstance() && reqFD && candFD &&
+          reqFD->isMutating() != candFD->isMutating()) {
+        unsigned which = candFD->isMutating() ? 2 : method->isConst() ? 1 : 0;
+        diagnose(cand, diag::cxx_mutating_mismatch, cand, which, req);
+        return true;
+      }
+    }
+
+    // RValue references are not supported: a `T &&` parameter imports as
+    // `consuming`, but the C++ caller destroys the referent after the call
+    // anyway, so a Swift body consuming the value would double-destroy it.
+    bool usesRValueReferences =
+        clangFD->getReturnType()->isRValueReferenceType() ||
+        llvm::any_of(clangFD->parameters(), [](const auto *param) {
+          return param->getType()->isRValueReferenceType();
+        });
+    if (usesRValueReferences) {
+      diagnose(cand, diag::cxx_rvalue_references_unsupported, cand, cxxName);
+      return true;
+    }
+
+    auto *params = cast<AbstractFunctionDecl>(cand)->getParameters();
+
+    // Check value ownership.
+    for (unsigned i = 0, n = params->size(); i != n; ++i) {
+      auto *param = params->get(i);
+      auto ownership = param->getValueOwnership();
+      clang::QualType clangType = clangFD->getParamDecl(i)->getType();
+
+      // A `const T &` parameter is borrowed for the call, so the implementation
+      // must spell it `borrowing`.
+      if (clangType->isLValueReferenceType() &&
+          clangType->getPointeeType().isConstQualified()) {
+        if (ownership == ValueOwnership::Shared)
+          continue;
+        auto diag = diagnose(param->getStartLoc(),
+                             diag::cxx_const_ref_param_requires_borrowing, cand,
+                             cxxName, param);
+        diag.highlight(param->getSourceRange());
+        if (const auto *repr = param->getTypeRepr()) {
+          if (const auto *ownershipRepr = dyn_cast<OwnershipTypeRepr>(repr))
+            diag.fixItReplace(ownershipRepr->getSpecifierLoc(), "borrowing");
+          else
+            diag.fixItInsert(repr->getStartLoc(), "borrowing ");
+        }
+        return true;
+      }
+
+      // The C++ ABI decides whether the callee owns a non-trivial class passed
+      // by value (it does not under Itanium, it does under Microsoft), so
+      // `borrowing` and `consuming` each contradict one ABI.
+      if ((ownership == ValueOwnership::Shared ||
+           ownership == ValueOwnership::Owned) &&
+          importer::isNonTrivialCxxRecord(param->getTypeInContext())) {
+        diagnose(param->getStartLoc(), diag::cxx_param_ownership_unsupported,
+                 cand, cxxName, param, ownership == ValueOwnership::Owned)
+            .highlight(param->getSourceRange());
+        return true;
+      }
+    }
+
+    // An lvalue reference parameter is implemented by an `inout` or a
+    // `borrowing` parameter, and the `this` of a method of a C++ value type
+    // by `self`. The optimizer assumes nothing else accesses them during the
+    // call, but C++ code may, e.g. through an aliasing reference or from a
+    // callback, so the implementation must be marked `@unsafe`. Foreign
+    // reference types are exempt: the parameter or `self` is the object
+    // itself.
+    if (cand->getExplicitSafety() != ExplicitSafety::Unsafe) {
+      bool diagnosed = false;
+      auto diagnoseMissingUnsafe = [&] {
+        if (diagnosed)
+          return;
+        diagnose(cand, diag::cxx_references_require_unsafe, cand, cxxName)
+            .fixItInsert(cand->getAttributeInsertionLoc(/*forModifier=*/false),
+                         "@unsafe ");
+        diagnosed = true;
+      };
+
+      const auto *method = dyn_cast<clang::CXXMethodDecl>(clangFD);
+      if (method && method->isInstance() &&
+          !isa<clang::CXXConstructorDecl>(method) && cand->isInstanceMember() &&
+          !cand->getDeclContext()
+               ->getSelfInterfaceType()
+               ->isForeignReferenceType()) {
+        diagnoseMissingUnsafe();
+        const auto *fn = dyn_cast<FuncDecl>(cand);
+        diagnose(cand, diag::cxx_self_aliasing, fn && fn->isMutating());
+      }
+
+      auto *loader = cand->getASTContext().getClangModuleLoader();
+      for (unsigned i = 0, n = clangFD->getNumParams(); i != n; ++i) {
+        const auto *clangParam = clangFD->getParamDecl(i);
+        const auto *refType =
+            clangParam->getType()->getAs<clang::LValueReferenceType>();
+        if (!refType)
+          continue;
+        auto *param = params->get(i);
+        if (refType->getPointeeType()->isRecordType() &&
+            param->getInterfaceType()->isForeignReferenceType())
+          continue;
+
+        diagnoseMissingUnsafe();
+        diagnose(param, diag::cxx_reference_param_aliasing, param,
+                 param->isInOut());
+        diagnose(loader->importSourceLocation(clangParam->getLocation()),
+                 diag::cxx_reference_param_declared_here,
+                 clangParam->getIdentifier() != nullptr, clangParam)
+            .highlight(SourceRange(
+                loader->importSourceLocation(clangParam->getBeginLoc()),
+                loader->importSourceLocation(clangParam->getEndLoc())));
+      }
+
+      if (diagnosed)
+        return true;
+    }
+
+    // The symbol this implementation will be emitted under must not be one the
+    // Swift runtime reserves (swift_retain etc.). Compute it the same way
+    // SILDeclRef's lowering will: ClangImporter::getMangledName yields asm
+    // labels (with a \01 literal symbol prefix), plain extern "C" names, and
+    // mangled symbols.
+    // Emit a warning only.
+    llvm::SmallString<64> symbolBuf;
+    llvm::raw_svector_ostream os(symbolBuf);
+    const auto *importer = static_cast<const ClangImporter *>(
+        cand->getASTContext().getClangModuleLoader());
+    importer->getMangledName(os, clangFD);
+    StringRef symbol = os.str().ltrim('\01');
+    if (!canDeclareSymbolName(symbol, cand->getModuleContext()))
+      diagnose(cand, diag::reserved_runtime_symbol_name, symbol);
+
+    return false;
+  }
+
+  /// A matched `@cxx @implementation` is marked `override` exactly when the
+  /// C++ method it implements overrides a method of a Swift superclass.
+  void diagnoseCxxOverrideKeyword(ValueDecl *req, ValueDecl *cand) {
+    if (!cand->getAttrs().hasAttribute<CxxDeclAttr>())
+      return;
+
+    auto *loader = cand->getASTContext().getClangModuleLoader();
+    auto *overridden = loader->getOverriddenSuperclassMember(req);
+    auto *overrideAttr = cand->getAttrs().getAttribute<OverrideAttr>();
+
+    if (overridden && !overrideAttr) {
+      diagnose(cand, diag::missing_override)
+          .fixItInsert(cand->getStartLoc(), "override ");
+      diagnose(getCxxInterface(overridden), diag::overridden_here);
+      return;
+    }
+
+    if (!overridden && overrideAttr) {
+      const auto *method = dyn_cast_or_null<clang::CXXMethodDecl>(
+          getCxxInterface(req)->getClangDecl());
+      if (method && method->size_overridden_methods() > 0)
+        diagnose(cand, diag::cxx_override_attr_not_superclass, cand,
+                 (*method->begin_overridden_methods())->getParent(),
+                 cand->getDeclContext()->getSelfNominalTypeDecl())
+            .fixItRemove(overrideAttr->getRange());
+      else
+        diagnose(cand, diag::cxx_override_attr_not_override, cand)
+            .fixItRemove(overrideAttr->getRange());
+      overrideAttr->setInvalid();
+    }
+  }
+
+  /// Reject a matched `@c` or `@cxx @implementation` pair whose C or C++
+  /// declaration returns a reference-counted foreign reference type at +0.
+  /// Returns true if an error was diagnosed (the match is invalid).
+  bool diagnoseUnretainedForeignResult(ValueDecl *req, ValueDecl *cand) {
+    // The check is about the underlying virtual method.
+    const Decl *interface = getCxxInterface(req);
+    const auto *clangFD =
+        dyn_cast_or_null<clang::FunctionDecl>(interface->getClangDecl());
+    const auto *candFD = dyn_cast<FuncDecl>(cand);
+    if (!clangFD || !candFD)
+      return false;
+
+    // The implementation is lowered with the result convention of the C or
+    // C++ declaration (see getSILFunctionTypeForClangDecl), but its Swift
+    // body always produces an owned (+1) value, which would leak against an
+    // unretained (+0) result, or no annotation.
+    // An immortal foreign reference type is never retained or released, so
+    // its result convention does not matter.
+    // TODO: Support returning a foreign reference type unretained.
+    const auto *resultClass = candFD->getResultInterfaceType()
+                                  ->lookThroughAllOptionalTypes()
+                                  ->getClassDecl();
+    if (!resultClass || !resultClass->hasRefCountingAnnotations())
+      return false;
+    if (importer::getOwnershipOfReturnedFRT(clangFD, cand->getASTContext()) ==
+        ResultConvention::Owned)
+      return false;
+
+    bool isCxx = cand->getAttrs().hasAttribute<CxxDeclAttr>();
+    unsigned reason =
+        importer::ReturnOwnershipInfo(clangFD).hasReturnsUnretained ? 1 : 0;
+    diagnose(cand, diag::cdecl_unretained_result_unsupported, cand, isCxx,
+             cast<ValueDecl>(interface)->getCDeclName(), reason);
+    return true;
+  }
+
   void diagnoseOutcome(MatchOutcome outcome, ValueDecl *req, ValueDecl *cand,
                        ObjCSelector explicitObjCName) {
     // If the candidate was invalid, we've already diagnosed the likely cause of
@@ -3913,6 +4675,29 @@ private:
     if (hasInvalidLangAttr(cand)) {
       hasDiagnosed = true;
       return;
+    }
+
+    // `@c @implementation` originals intentionally have a different
+    // signature from the C header declaration (safe Swift types vs. unsafe C
+    // ones). The macro-expanded peer is what actually satisfies the header.
+    // Suppress mismatch diagnostics on the safe original so the user only
+    // sees real problems.
+    if (auto *candAFD = dyn_cast<AbstractFunctionDecl>(cand);
+        candAFD && candAFD->isSafeFFImpl()) {
+      switch (outcome) {
+      case MatchOutcome::WrongType:
+      case MatchOutcome::WrongSendability:
+      case MatchOutcome::WrongParameterOwnership:
+      case MatchOutcome::WrongWritability:
+      case MatchOutcome::WrongForeignErrorConvention:
+      case MatchOutcome::WrongSwiftName:
+      case MatchOutcome::WrongImplicitObjCName:
+      case MatchOutcome::WrongExplicitObjCName:
+        hasDiagnosed = true;
+        return;
+      default:
+        break;
+      }
     }
 
     auto reqObjCName = getObjCName(req);
@@ -3925,8 +4710,14 @@ private:
     case MatchOutcome::Match:
     case MatchOutcome::MatchWithExplicitObjCName:
       // Successful outcomes!
+      if (diagnoseInvalidCxxMatch(req, cand) ||
+          diagnoseUnretainedForeignResult(req, cand))
+        return;
+      diagnoseCxxOverrideKeyword(req, cand);
       // If this member will require a vtable entry, diagnose that now.
       diagnoseVTableUse(cand);
+      // The storage matched, but its accessors may not have.
+      diagnoseAccessorAvailability(req, cand);
       return;
 
     case MatchOutcome::WrongSendability: {
@@ -3996,6 +4787,10 @@ private:
                cand, getMemberType(cand), getMemberType(req));
       return;
 
+    case MatchOutcome::WrongParameterOwnership:
+      diagnose(cand, diag::objc_implementation_ownership_mismatch, cand);
+      return;
+
     case MatchOutcome::WrongWritability:
       diagnose(cand, diag::objc_implementation_must_be_settable, cand, req);
       return;
@@ -4056,9 +4851,92 @@ private:
 
       return;
     }
+
+    case MatchOutcome::WrongAvailability: {
+      auto mismatch = getAvailabilityMismatch(req, cand);
+      ASSERT(mismatch);
+
+      diagnoseAvailabilityMismatch(req, cand, *mismatch);
+      return;
+    }
     }
 
     llvm_unreachable("Unknown MatchOutcome");
+  }
+
+  /// Diagnoses \p mismatch, an availability mismatch between the requirement
+  /// \p req and the candidate \p cand that implements it.
+  void diagnoseAvailabilityMismatch(ValueDecl *req, ValueDecl *cand,
+                                    const AvailabilityMismatch &mismatch) {
+    auto &ctx = cand->getASTContext();
+    auto restriction = mismatch.restriction;
+    auto domainAndRange = restriction.getDomainAndRange(ctx);
+    auto domain = domainAndRange.getDomain();
+
+    // If the candidate is the less available of the two, describe how it is
+    // restricted; otherwise, describe how it must be restricted to match the
+    // header.
+    bool mustBe = !mismatch.candidateIsLessAvailable;
+
+    bool hideDomainName = mustBe
+                              ? domain.isUniversal()
+                              : restriction.shouldHideDomainNameInDiagnostics();
+
+    auto emit = [&]() -> InFlightDiagnostic {
+      if (restriction.isUnavailable())
+        return diagnose(
+            cand, diag::objc_implementation_availability_mismatch_unavailable,
+            cand, mustBe, hideDomainName, domain);
+
+      return diagnose(
+          cand,
+          diag::objc_implementation_availability_mismatch_only_available_in,
+          cand, mustBe, domain, domain.isVersioned(),
+          domainAndRange.getRange());
+    };
+
+    {
+      auto diag = emit();
+      diag.warnUntilLanguageModeIf(
+          shouldDowngradeAvailabilityMismatchDiag(
+              domain, mismatch.candidateIsLessAvailable),
+          LanguageMode::future);
+
+      if (mustBe)
+        addAvailabilityFixIt(diag, cand, restriction);
+    }
+
+    if (!mustBe)
+      restriction.emitNoteForDecl(req);
+  }
+
+  /// Diagnoses the explicitly written accessors of \p cand whose availability
+  /// does not match the corresponding accessor of the storage requirement
+  /// \p req that it implements.
+  ///
+  /// Accessors are not matched against the header individually, but callers
+  /// reach them through the declaration in the header, so the availability of
+  /// the accessors must match.
+  void diagnoseAccessorAvailability(ValueDecl *req, ValueDecl *cand) {
+    auto *reqStorage = dyn_cast<AbstractStorageDecl>(req);
+    auto *candStorage = dyn_cast<AbstractStorageDecl>(cand);
+    if (!reqStorage || !candStorage)
+      return;
+
+    for (auto *candAccessor : candStorage->getAllAccessors()) {
+      // Implicit accessors are synthesized with the availability of their
+      // storage, so they can never mismatch on their own.
+      if (candAccessor->isImplicit())
+        continue;
+
+      auto *reqAccessor =
+          reqStorage->getAccessor(candAccessor->getAccessorKind());
+      if (!reqAccessor)
+        continue;
+
+      if (auto mismatch = getAvailabilityMismatch(reqAccessor, candAccessor))
+        diagnoseAvailabilityMismatch(reqAccessor, candAccessor, *mismatch);
+    }
   }
 
   static Identifier getCategoryName(DeclContext *dc) {
@@ -4094,6 +4972,33 @@ public:
       // Ignore `@optional` protocol requirements.
       if (isOptionalObjCProtocolRequirement(req))
         continue;
+
+      if (auto unavailableAttr = req->getUnavailableAttr()) {
+        switch (unavailableAttr->getDomain().getKind()) {
+        case AvailabilityDomain::Kind::Universal:
+        case AvailabilityDomain::Kind::PackageDescription:
+        case AvailabilityDomain::Kind::Embedded:
+          // Requirements in these domains are either dropped entirely or
+          // never expected to be seen.
+          llvm_unreachable("bad domain kind");
+
+        case AvailabilityDomain::Kind::SwiftLanguageMode:
+        case AvailabilityDomain::Kind::StandaloneSwiftRuntime:
+        case AvailabilityDomain::Kind::Platform:
+          // Requirements that are unavailable on the current platform or in the
+          // current language mode do not have to be implemented.
+          // FIXME: [availability] Be stricter about these requirements.
+          // Just because these requirements are unavailable to *this* Swift
+          // module does not mean that the declaration is unreachable at
+          // runtime.
+          continue;
+
+        case AvailabilityDomain::Kind::Custom:
+          // A requirement that is unavailable in a custom domain can be
+          // dynamically reachable at runtime.
+          break;
+        }
+      }
 
       if (numEmitted == 0) {
         // Emit overall diagnostic for all the notes to attach to.
@@ -4166,20 +5071,6 @@ public:
           || getAttr()->hasInvalidImplicitLangAttrs())
       return;
 
-    // Only encourage adoption if the corresponding language feature is enabled.
-    if (isa<ExtensionDecl>(decl) &&
-        !decl->getASTContext().LangOpts.hasFeature(Feature::ObjCImplementation))
-      return;
-
-    if (isa<AbstractFunctionDecl>(decl) &&
-        !decl->getASTContext().LangOpts.hasFeature(Feature::CImplementation))
-      return;
-
-    // Only encourage @_objcImplementation *extension* adopters to adopt
-    // @implementation; @_objcImplementation @_cdecl hasn't been stabilized yet.
-    if (!isa<ExtensionDecl>(decl))
-      return;
-
     auto diag = diagnose(getAttr()->getLocation(),
                          diag::objc_implementation_early_spelling_deprecated);
     diag.fixItReplace(getAttr()->getRangeWithAt(), "@implementation");
@@ -4215,18 +5106,96 @@ evaluate(Evaluator &evaluator, Decl *D) const {
   return evaluator::SideEffect();
 }
 
+/// Diagnose a '@c' or '@cxx' function that would define the retain or release
+/// operation of a foreign reference type it also takes as a parameter or as
+/// the receiver.
+///
+/// The C entry point retains and releases its foreign reference type
+/// parameters and receiver, so such a function would call itself.
+static void diagnoseForeignRefCountingOperation(FuncDecl *FD,
+                                                DeclAttribute *attr) {
+  auto cName = FD->getCDeclName();
+  if (cName.empty())
+    return;
+
+  auto *loader = FD->getASTContext().getClangModuleLoader();
+  if (!loader)
+    return;
+
+  SmallVector<std::pair<Type, bool>, 4> operands;
+  if (FD->isInstanceMember())
+    operands.emplace_back(FD->getDeclContext()->getSelfInterfaceType(),
+                          /*isReceiver=*/true);
+  for (auto *param : *FD->getParameters())
+    operands.emplace_back(
+        param->getInterfaceType()->lookThroughAllOptionalTypes(),
+        /*isReceiver=*/false);
+
+  for (auto [paramTy, isReceiver] : operands) {
+    auto *classDecl = paramTy->getClassDecl();
+
+    // Immortal foreign reference types have no retain/release to implement.
+    if (!classDecl || !classDecl->hasRefCountingAnnotations())
+      continue;
+
+    auto *record =
+        dyn_cast_or_null<clang::RecordDecl>(classDecl->getClangDecl());
+    if (!record)
+      continue;
+
+    auto ops = loader->getForeignReferenceTypeOperations(record);
+    for (auto [op, isRelease] : {std::make_pair(ops.first, false),
+                                 std::make_pair(ops.second, true)}) {
+      if (!op || !op->getIdentifier() || op->getName() != cName)
+        continue;
+
+      FD->diagnose(diag::cdecl_ref_counting_operation, attr, isRelease,
+                   paramTy, isReceiver);
+      return;
+    }
+  }
+}
+
 evaluator::SideEffect
-TypeCheckCDeclFunctionRequest::evaluate(Evaluator &evaluator,
+TypeCheckForeignFunctionRequest::evaluate(Evaluator &evaluator,
                                         FuncDecl *FD,
-                                        CDeclAttr *attr) const {
+                                        DeclAttribute *attr) const {
   auto &ctx = FD->getASTContext();
 
+  // `@c @implementation` keeps the Swift function as a Swift symbol
+  // and produces the C entry point through an `@_AddSafeFFImplPeer` peer macro
+  // expansion. The peer (not this decl) is the one that must satisfy C
+  // representability, so skip the full representability check on the safe
+  // original to avoid spurious "cannot be marked '@c'" errors on intentionally
+  // safe types like `Span`.
+  //
+  // The generated peer is nonetheless a plain `@c` function and cannot be
+  // `async` or `throws`, so diagnose those here at the safe original's source
+  // location -- otherwise the only error would surface inside the synthesized
+  // peer buffer with no pointer back to the user's code.
+  if (FD->isSafeFFImpl()) {
+    if (FD->hasAsync())
+      ctx.Diags.diagnose(attr->getLocation(), diag::attr_decl_async, attr, FD);
+    else if (FD->hasThrows())
+      ctx.Diags.diagnose(attr->getLocation(), diag::cdecl_throws, attr);
+    return {};
+  }
+
   auto lang = FD->getCDeclKind();
-  assert(lang && "missing @cdecl?");
-  auto kind = lang == ForeignLanguage::ObjectiveC
-                      ? ObjCReason::ExplicitlyUnderscoreCDecl
-                      : ObjCReason::ExplicitlyCDecl;
-  ObjCReason reason(kind, attr);
+  assert(lang && "missing @c/@cxx/@objc?");
+  // Diagnose with the spelling that requested the export. @objc on a
+  // top-level function (SE-0495) checks Objective-C representability like
+  // @_cdecl.
+  ObjCReason reason = [&] {
+    if (auto objcAttr = dyn_cast<ObjCAttr>(attr))
+      return objCReasonForObjCAttr(objcAttr);
+    if (*lang == ForeignLanguage::Cxx)
+      return ObjCReason(ObjCReason::ExplicitlyCxxDecl, attr);
+    auto kind = lang == ForeignLanguage::ObjectiveC
+                        ? ObjCReason::ExplicitlyUnderscoreCDecl
+                        : ObjCReason::ExplicitlyCDecl;
+    return ObjCReason(kind, attr);
+  }();
 
   std::optional<ForeignAsyncConvention> asyncConvention;
   std::optional<ForeignErrorConvention> errorConvention;
@@ -4239,6 +5208,16 @@ TypeCheckCDeclFunctionRequest::evaluate(Evaluator &evaluator,
       FD->setForeignErrorConvention(*errorConvention);
       ctx.Diags.diagnose(attr->getLocation(), diag::cdecl_throws,
                          attr);
+    }
+
+    // For @cxx, async/throws are hard errors that also invalidate the
+    // attribute so downstream matching diagnostics do not pile on.
+    if (*lang == ForeignLanguage::Cxx && (FD->hasAsync() || FD->hasThrows())) {
+      reason.setAttrInvalid();
+    } else {
+      // Check whether this is an infinitely-recursive foreign reference
+      // counting operation.
+      diagnoseForeignRefCountingOperation(FD, attr);
     }
   } else {
     reason.setAttrInvalid();

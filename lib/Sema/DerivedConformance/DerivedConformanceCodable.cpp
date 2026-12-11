@@ -25,8 +25,9 @@
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/Pattern.h"
 #include "swift/AST/Stmt.h"
+#include "swift/AST/SynthesizedDeclBuilder.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Assertions.h"
+#include "swift/Basic/SourceLoc.h"
 #include "swift/Basic/StringExtras.h"
 #include "llvm/ADT/STLExtras.h"
 
@@ -149,23 +150,12 @@ addImplicitCodingKeys(NominalTypeDecl *target,
     InheritedEntry(TypeLoc::withoutLoc(codingKeyType))};
   ArrayRef<InheritedEntry> inherited = C.AllocateCopy(protoTypeLoc);
 
-  auto *enumDecl = new (C) EnumDecl(SourceLoc(), codingKeysEnumIdentifier,
+  auto anchorLoc = target->getStartLoc();
+  auto *enumDecl = new (C) EnumDecl(anchorLoc, codingKeysEnumIdentifier,
                                     SourceLoc(), inherited, nullptr, target);
   enumDecl->setImplicit();
   enumDecl->setSynthesized();
   enumDecl->setAccess(AccessLevel::Private);
-
-  if (!C.LangOpts.hasFeature(Feature::SendableProhibitsMainActorInference)) {
-    switch (C.LangOpts.DefaultIsolationBehavior) {
-    case DefaultIsolation::MainActor:
-      enumDecl->getAttrs().add(NonisolatedAttr::createImplicit(C));
-      break;
-
-    case DefaultIsolation::Nonisolated:
-      // Nothing to do.
-      break;
-    }
-  }
 
   // For classes which inherit from something Encodable or Decodable, we
   // provide case `super` as the first key (to be used in encoding super).
@@ -347,7 +337,7 @@ static bool validateCodingKeysEnum(const DerivedConformance &derived,
     }
 
     // We have a property to map to. Ensure it's {En,De}codable.
-    auto target = derived.getConformanceContext()->mapTypeIntoContext(
+    auto target = derived.getConformanceContext()->mapTypeIntoEnvironment(
          it->second->getValueInterfaceType());
     if (checkConformance(target, derived.Protocol).isInvalid()) {
       TypeLoc typeLoc = {
@@ -575,16 +565,13 @@ static VarDecl *createKeyedContainer(ASTContext &C, DeclContext *DC,
                                      VarDecl::Introducer introducer,
                                      Identifier identifier) {
   // Bind Keyed*Container to Keyed*Container<KeyType>
-  Type boundType[1] = {keyType};
-  auto containerType = BoundGenericType::get(keyedContainerDecl, Type(),
-                                             C.AllocateCopy(boundType));
+  auto containerType = NominalType::get(keyedContainerDecl, Type(),
+                                        {keyType}, C);
 
   // let container : Keyed*Container<KeyType>
-  auto *containerDecl = new (C) VarDecl(/*IsStatic=*/false, introducer,
-                                        SourceLoc(), identifier, DC);
-  containerDecl->setImplicit();
-  containerDecl->setSynthesized();
-  containerDecl->setInterfaceType(containerType);
+  VarDecl *containerDecl = VarDeclBuilder(DC, identifier)
+                               .introducer(introducer)
+                               .type(containerType);
   return containerDecl;
 }
 
@@ -644,7 +631,7 @@ static CallExpr *createContainerKeyedByCall(ASTContext &C, DeclContext *DC,
   // CodingKeys.self expr
   auto *codingKeysExpr = TypeExpr::createImplicitForDecl(
       DeclNameLoc(), param, param->getDeclContext(),
-      DC->mapTypeIntoContext(param->getInterfaceType()));
+      DC->mapTypeIntoEnvironment(param->getInterfaceType()));
   auto *codingKeysMetaTypeExpr = new (C) DotSelfExpr(codingKeysExpr,
                                                      SourceLoc(), SourceLoc());
 
@@ -664,13 +651,13 @@ static CallExpr *createNestedContainerKeyedByForKeyCall(
   // CodingKeys.self expr
   auto *codingKeysExpr = TypeExpr::createImplicitForDecl(
       DeclNameLoc(), codingKeysType, codingKeysType->getDeclContext(),
-      DC->mapTypeIntoContext(codingKeysType->getInterfaceType()));
+      DC->mapTypeIntoEnvironment(codingKeysType->getInterfaceType()));
   auto *codingKeysMetaTypeExpr =
       new (C) DotSelfExpr(codingKeysExpr, SourceLoc(), SourceLoc());
 
   // key expr
   auto *metaTyRef = TypeExpr::createImplicit(
-      DC->mapTypeIntoContext(key->getParentEnum()->getDeclaredInterfaceType()),
+      DC->mapTypeIntoEnvironment(key->getParentEnum()->getDeclaredInterfaceType()),
       C);
   auto *keyExpr = new (C) MemberRefExpr(metaTyRef, SourceLoc(), key,
                                         DeclNameLoc(), /*Implicit=*/true);
@@ -755,7 +742,7 @@ lookupVarDeclForCodingKeysCase(DeclContext *conformanceDC,
         // This is the VarDecl we're looking for.
 
         auto varType =
-            conformanceDC->mapTypeIntoContext(vd->getValueInterfaceType());
+            conformanceDC->mapTypeIntoEnvironment(vd->getValueInterfaceType());
 
         bool useIfPresentVariant = false;
 
@@ -772,10 +759,14 @@ lookupVarDeclForCodingKeysCase(DeclContext *conformanceDC,
   llvm_unreachable("Should have found at least 1 var decl");
 }
 
-static TryExpr *createEncodeCall(ASTContext &C, Type codingKeysType,
-                                 EnumElementDecl *codingKey,
-                                 Expr *containerExpr, Expr *varExpr,
-                                 bool useIfPresentVariant) {
+static Expr *wrapInUnsafe(ASTContext &ctx, Expr *expr) {
+  return UnsafeExpr::createImplicit(ctx, expr->getStartLoc(), expr);
+}
+
+static Expr *createEncodeCall(ASTContext &C, Type codingKeysType,
+                              EnumElementDecl *codingKey,
+                              Expr *containerExpr, Expr *varExpr,
+                              bool useIfPresentVariant) {
   // CodingKeys.x
   auto *metaTyRef = TypeExpr::createImplicit(codingKeysType, C);
   auto *keyExpr = new (C) MemberRefExpr(metaTyRef, SourceLoc(), codingKey,
@@ -794,7 +785,7 @@ static TryExpr *createEncodeCall(ASTContext &C, Type codingKeysType,
   // try container.encode(x, forKey: CodingKeys.x)
   auto *tryExpr = new (C) TryExpr(SourceLoc(), callExpr, Type(),
                                   /*Implicit=*/true);
-  return tryExpr;
+  return wrapInUnsafe(C, tryExpr);
 }
 
 /// Synthesizes the body for `func encode(to encoder: Encoder) throws`.
@@ -929,7 +920,7 @@ deriveBodyEncodable_encode(AbstractFunctionDecl *encodeDecl, void *) {
     // try super.encode(to: container.superEncoder())
     auto *tryExpr = new (C) TryExpr(SourceLoc(), callExpr, Type(),
                                     /*Implicit=*/true);
-    statements.push_back(tryExpr);
+    statements.push_back(wrapInUnsafe(C, tryExpr));
   }
 
   auto *body = BraceStmt::create(C, SourceLoc(), statements, SourceLoc(),
@@ -948,27 +939,10 @@ createEnumSwitch(ASTContext &C, DeclContext *DC, Expr *expr, EnumDecl *enumDecl,
     // .<elt>(let a0, let a1, ...)
     SmallVector<VarDecl *, 3> payloadVars;
     Pattern *subpattern = nullptr;
-    std::optional<MutableArrayRef<VarDecl *>> caseBodyVarDecls;
 
     if (createSubpattern) {
       subpattern = DerivedConformance::enumElementPayloadSubpattern(
           elt, 'a', DC, payloadVars, /* useLabels */ true);
-
-      auto hasBoundDecls = !payloadVars.empty();
-      if (hasBoundDecls) {
-        // We allocated a direct copy of our var decls for the case
-        // body.
-        auto copy = C.Allocate<VarDecl *>(payloadVars.size());
-        for (unsigned i : indices(payloadVars)) {
-          auto *vOld = payloadVars[i];
-          auto *vNew = new (C) VarDecl(
-              /*IsStatic*/ false, vOld->getIntroducer(), vOld->getNameLoc(),
-              vOld->getName(), vOld->getDeclContext());
-          vNew->setImplicit();
-          copy[i] = vNew;
-        }
-        caseBodyVarDecls.emplace(copy);
-      }
     }
 
     // CodingKeys.x
@@ -981,17 +955,14 @@ createEnumSwitch(ASTContext &C, DeclContext *DC, Expr *expr, EnumDecl *enumDecl,
 
     if (caseBody) {
       // generate: case .<Case>:
-      auto parentTy = DC->mapTypeIntoContext(
+      auto parentTy = DC->mapTypeIntoEnvironment(
           targetElt->getParentEnum()->getDeclaredInterfaceType());
       auto *pat = EnumElementPattern::createImplicit(parentTy, targetElt,
                                                      subpattern, DC);
 
       auto labelItem = CaseLabelItem(pat);
-      auto stmt =
-          CaseStmt::create(C, CaseParentKind::Switch, SourceLoc(), labelItem,
-                           SourceLoc(), SourceLoc(), caseBody,
-                           /*case body vardecls*/
-                           createSubpattern ? caseBodyVarDecls : std::nullopt);
+      auto stmt = CaseStmt::createImplicit(C, CaseParentKind::Switch, labelItem,
+                                           caseBody);
       cases.push_back(stmt);
     }
   }
@@ -1111,9 +1082,9 @@ deriveBodyEncodable_enum_encode(AbstractFunctionDecl *encodeDecl, void *) {
   auto *selfRef = encodeDecl->getImplicitSelfDecl();
 
   // generate: switch self { }
-  auto enumRef =
-      new (C) DeclRefExpr(ConcreteDeclRef(selfRef), DeclNameLoc(),
-                          /*implicit*/ true, AccessSemantics::Ordinary);
+  auto enumRef = wrapInUnsafe(
+      C, new (C) DeclRefExpr(ConcreteDeclRef(selfRef), DeclNameLoc(),
+                             /*implicit*/ true, AccessSemantics::Ordinary));
   auto switchStmt = createEnumSwitch(
       C, funcDC, enumRef, enumDecl, codingKeysEnum,
       /*createSubpattern*/ true,
@@ -1182,7 +1153,7 @@ deriveBodyEncodable_enum_encode(AbstractFunctionDecl *encodeDecl, void *) {
             if (!caseCodingKey)
               continue;
 
-            auto varType = conformanceDC->mapTypeIntoContext(
+            auto varType = conformanceDC->mapTypeIntoEnvironment(
                 payloadVar->getValueInterfaceType());
 
             bool useIfPresentVariant = false;
@@ -1263,7 +1234,7 @@ static FuncDecl *deriveEncodable_encode(DerivedConformance &derived) {
   if (superclassConformsTo(dyn_cast<ClassDecl>(derived.Nominal),
                            KnownProtocolKind::Encodable)) {
     auto *attr = new (C) OverrideAttr(/*IsImplicit=*/true);
-    encodeDecl->getAttrs().add(attr);
+    encodeDecl->addAttribute(attr);
   }
 
   addNonIsolatedToSynthesized(derived, encodeDecl);
@@ -1276,11 +1247,11 @@ static FuncDecl *deriveEncodable_encode(DerivedConformance &derived) {
   return encodeDecl;
 }
 
-static TryExpr *createDecodeCall(ASTContext &C, Type resultType,
-                                 Type codingKeysType,
-                                 EnumElementDecl *codingKey,
-                                 Expr *containerExpr,
-                                 bool useIfPresentVariant) {
+static Expr *createDecodeCall(ASTContext &C, Type resultType,
+                              Type codingKeysType,
+                              EnumElementDecl *codingKey,
+                              Expr *containerExpr,
+                              bool useIfPresentVariant) {
   auto methodName = useIfPresentVariant ? C.Id_decodeIfPresent : C.Id_decode;
 
   // Type.self
@@ -1470,7 +1441,7 @@ deriveBodyDecodable_init(AbstractFunctionDecl *initDecl, void *) {
                                                         varDecl->getName());
       auto *assignExpr = new (C) AssignExpr(varExpr, SourceLoc(), tryExpr,
                                             /*Implicit=*/true);
-      statements.push_back(assignExpr);
+      statements.push_back(wrapInUnsafe(C, assignExpr));
     }
   }
 
@@ -1506,7 +1477,7 @@ deriveBodyDecodable_init(AbstractFunctionDecl *initDecl, void *) {
         // try super.init(from: container.superDecoder())
         auto *tryExpr = new (C) TryExpr(SourceLoc(), callExpr, Type(),
                                         /*Implicit=*/true);
-        statements.push_back(tryExpr);
+        statements.push_back(wrapInUnsafe(C, tryExpr));
       } else {
         // The explicit constructor name is a compound name taking no arguments.
         DeclName initName(C, DeclBaseName::createConstructor(),
@@ -1538,7 +1509,7 @@ deriveBodyDecodable_init(AbstractFunctionDecl *initDecl, void *) {
           callExpr = new (C) TryExpr(SourceLoc(), callExpr, Type(),
                                      /*Implicit=*/true);
 
-        statements.push_back(callExpr);
+        statements.push_back(wrapInUnsafe(C, callExpr));
       }
     }
   }
@@ -1632,11 +1603,8 @@ deriveBodyDecodable_enum_init(AbstractFunctionDecl *initDecl, void *) {
         /*throws*/ true);
 
     // generate: var allKeys = ArraySlice(container.allKeys);
-    auto *allKeysDecl =
-        new (C) VarDecl(/*IsStatic=*/false, VarDecl::Introducer::Var,
-                        SourceLoc(), C.Id_allKeys, funcDC);
-    allKeysDecl->setImplicit();
-    allKeysDecl->setSynthesized();
+    VarDecl *allKeysDecl = VarDeclBuilder(funcDC, C.Id_allKeys)
+                               .introducer(VarDecl::Introducer::Var);
     {
       auto *arraySliceRef =
           new (C) DeclRefExpr(ConcreteDeclRef(C.getArraySliceDecl()),
@@ -1663,11 +1631,8 @@ deriveBodyDecodable_enum_init(AbstractFunctionDecl *initDecl, void *) {
     //            one.")
     //    throw DecodingError.typeMismatch(Foo.self, context)
     //  }
-    auto *theKeyDecl =
-        new (C) VarDecl(/*IsStatic=*/false, VarDecl::Introducer::Let,
-                        SourceLoc(), C.getIdentifier("onlyKey"), funcDC);
-    theKeyDecl->setImplicit();
-    theKeyDecl->setSynthesized();
+    VarDecl *theKeyDecl = VarDeclBuilder(funcDC, C.getIdentifier("onlyKey"))
+                              .introducer(VarDecl::Introducer::Let);
 
     SmallVector<StmtConditionElement, 2> guardElements;
     {
@@ -1694,7 +1659,7 @@ deriveBodyDecodable_enum_init(AbstractFunctionDecl *initDecl, void *) {
     }
 
     auto *targetType = TypeExpr::createImplicit(
-        funcDC->mapTypeIntoContext(targetEnum->getDeclaredInterfaceType()), C);
+        funcDC->mapTypeIntoEnvironment(targetEnum->getDeclaredInterfaceType()), C);
     auto *targetTypeExpr =
         new (C) DotSelfExpr(targetType, SourceLoc(), SourceLoc());
 
@@ -1789,7 +1754,7 @@ deriveBodyDecodable_enum_init(AbstractFunctionDecl *initDecl, void *) {
                 continue;
               }
 
-              auto varType = conformanceDC->mapTypeIntoContext(
+              auto varType = conformanceDC->mapTypeIntoEnvironment(
                   paramDecl->getValueInterfaceType());
 
               bool useIfPresentVariant = false;
@@ -1827,7 +1792,7 @@ deriveBodyDecodable_enum_init(AbstractFunctionDecl *initDecl, void *) {
                 new (C) AssignExpr(selfRef, SourceLoc(), selfCaseExpr,
                                    /*Implicit=*/true);
 
-            caseStatements.push_back(assignExpr);
+            caseStatements.push_back(wrapInUnsafe(C, assignExpr));
           } else {
             // Foo.bar(x:)
             SmallVector<Identifier, 3> scratch;
@@ -1845,7 +1810,7 @@ deriveBodyDecodable_enum_init(AbstractFunctionDecl *initDecl, void *) {
                 new (C) AssignExpr(selfRef, SourceLoc(), caseCallExpr,
                                    /*Implicit=*/true);
 
-            caseStatements.push_back(assignExpr);
+            caseStatements.push_back(wrapInUnsafe(C, assignExpr));
           }
 
           auto body =
@@ -1883,12 +1848,9 @@ static ValueDecl *deriveDecodable_init(DerivedConformance &derived) {
 
   // Params: (Decoder)
   auto decoderType = ExistentialType::get(C.getDecoderType());
-  auto *decoderParamDecl = new (C) ParamDecl(
-      SourceLoc(), SourceLoc(), C.Id_from,
-      SourceLoc(), C.Id_decoder, conformanceDC);
-  decoderParamDecl->setImplicit();
-  decoderParamDecl->setSpecifier(ParamSpecifier::Default);
-  decoderParamDecl->setInterfaceType(decoderType);
+  ParamDecl *decoderParamDecl =
+      ParamDecl::createImplicit(C, C.Id_from, C.Id_decoder, decoderType,
+                                conformanceDC, ParamSpecifier::Default);
 
   auto *paramList = ParameterList::createWithoutLoc(decoderParamDecl);
 
@@ -1914,7 +1876,7 @@ static ValueDecl *deriveDecodable_init(DerivedConformance &derived) {
   // This constructor should be marked as `required` for non-final classes.
   if (classDecl && !classDecl->isSemanticallyFinal()) {
     auto *reqAttr = new (C) RequiredAttr(/*IsImplicit=*/true);
-    initDecl->getAttrs().add(reqAttr);
+    initDecl->addAttribute(reqAttr);
   }
 
   addNonIsolatedToSynthesized(derived, initDecl);

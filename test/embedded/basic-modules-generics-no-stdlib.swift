@@ -4,7 +4,6 @@
 // RUN: %target-swift-frontend -emit-module -o %t/MyModule.swiftmodule %t/MyModule.swift -parse-stdlib -enable-experimental-feature Embedded
 // RUN: %target-swift-frontend -emit-ir     -I %t                      %t/Main.swift     -parse-stdlib -enable-experimental-feature Embedded | %FileCheck %s
 
-// REQUIRES: swift_in_compiler
 // REQUIRES: swift_feature_Embedded
 
 // BEGIN MyModule.swift
@@ -52,7 +51,7 @@ public func main() {
   protocolBoundFunc(GenericType<Bool>(Bool()))
 }
 
-// CHECK: define {{.*}}i32 @main(i32 %0, ptr %1)
+// CHECK: define {{.*}}i32 @{{_*}}main{{.*}}(i32 %0, ptr %1)
 // CHECK: define {{.*}}void @"$e4Main4BoolVACycfC"()
 // CHECK: define {{.*}}void @"$e4Main4mainyyF"()
 // CHECK: define {{.*}}void @"$e8MyModule14nonGenericFuncyyF"()

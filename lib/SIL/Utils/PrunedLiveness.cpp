@@ -11,9 +11,6 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift/SIL/PrunedLiveness.h"
-#include "swift/AST/TypeExpansionContext.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/Defer.h"
 #include "swift/SIL/BasicBlockDatastructures.h"
 #include "swift/SIL/BasicBlockUtils.h"
 #include "swift/SIL/OwnershipUtils.h"
@@ -65,6 +62,7 @@ llvm::StringRef PrunedLiveBlocks::getStringRef(IsLive isLive) const {
   case LiveOut:
     return "LiveOut";
   }
+  llvm_unreachable("covered switch");
 }
 
 void PrunedLiveBlocks::print(llvm::raw_ostream &OS) const {
@@ -211,6 +209,7 @@ branchMeet(PrunedLiveness::LifetimeEnding const lhs,
     case PrunedLiveness::LifetimeEnding::Value::NonUse:
       return NonUse;
     }
+    llvm_unreachable("covered switch");
   };
   auto toRegular =
       [](BranchLifetimeEnding const ending) -> PrunedLiveness::LifetimeEnding {
@@ -222,6 +221,7 @@ branchMeet(PrunedLiveness::LifetimeEnding const lhs,
     case NonUse:
       return PrunedLiveness::LifetimeEnding::Value::NonUse;
     }
+    llvm_unreachable("covered switch");
   };
   return toRegular(std::min(toBranch(lhs), toBranch(rhs)));
 }
@@ -249,7 +249,7 @@ void PrunedLiveRange<LivenessWithDefs>::updateForUse(
   // argument must be copied.
   auto iterAndSuccess = users.insert({user, lifetimeEnding});
   if (!iterAndSuccess.second) {
-    if (isa<BranchInst>(user)) {
+    if (isa<BranchInst>(user) || isa<ReturnBorrowInst>(user)) {
       branchMeetInPlace(iterAndSuccess.first->second, lifetimeEnding);
     } else {
       iterAndSuccess.first->second.meetInPlace(lifetimeEnding);
@@ -311,6 +311,8 @@ AddressUseKind PrunedLiveRange<LivenessWithDefs>::checkAndUpdateInteriorPointer(
   SmallVector<Operand *, 8> uses;
   auto useKind = InteriorPointerOperand(operand).findTransitiveUses(&uses);
   for (auto *use : uses) {
+    if (use->getOperandOwnership() == OperandOwnership::DebugUse)
+      continue;
     updateForUse(use->getUser(), /*lifetimeEnding*/ false);
   }
   if (uses.empty()) {
@@ -354,6 +356,10 @@ LiveRangeSummary PrunedLiveRange<LivenessWithDefs>::recursivelyUpdateForDef(
   for (Operand *use : value->getUses()) {
     switch (use->getOperandOwnership()) {
     case OperandOwnership::NonUse:
+      break;
+    case OperandOwnership::DebugUse:
+      // A debug_value is allowed to be outside the lifetime of its operand,
+      // don't extend liveness for it.
       break;
     case OperandOwnership::Borrow:
       summary.meet(updateForBorrowingOperand(use));
@@ -574,12 +580,8 @@ bool PrunedLiveRange<LivenessWithDefs>::isInstructionAvailable(
 
 template <typename LivenessWithDefs>
 bool PrunedLiveRange<LivenessWithDefs>::isWithinBoundary(
-    SILInstruction *inst, DeadEndBlocks *deadEndBlocks) const {
-  if (deadEndBlocks) {
-    return asImpl().isWithinExtendedBoundary(inst, *deadEndBlocks);
-  } else {
-    return asImpl().isWithinLivenessBoundary(inst);
-  }
+    SILInstruction *inst) const {
+  return asImpl().isWithinLivenessBoundary(inst);
 }
 
 template <typename LivenessWithDefs>
@@ -786,7 +788,7 @@ static FunctionTest SSAPrunedLiveness__areUsesWithinBoundary(
       }
 
       auto result =
-          liveness.areUsesWithinBoundary(operands, test.getDeadEndBlocks());
+          liveness.areUsesWithinBoundary(operands);
 
       llvm::outs() << "RESULT: " << StringRef(result ? "true" : "false")
                    << "\n";
@@ -794,26 +796,18 @@ static FunctionTest SSAPrunedLiveness__areUsesWithinBoundary(
 } // end namespace swift::test
 
 template <typename LivenessWithDefs>
-bool PrunedLiveRange<LivenessWithDefs>::areUsesWithinBoundary(
-    ArrayRef<Operand *> uses, DeadEndBlocks *deadEndBlocks) const {
-  assert(asImpl().isInitialized());
-
-  for (auto *use : uses) {
-    auto *user = use->getUser();
-    if (!isWithinBoundary(user, deadEndBlocks))
-      return false;
-  }
-  return true;
+bool PrunedLiveRange<LivenessWithDefs>::areUsesWithinBoundary(ArrayRef<Operand *> uses) const {
+  SILInstruction::OperandUserRange users(uses, SILInstruction::OperandToUser());
+  return areWithinBoundary(users);
 }
 
 template <typename LivenessWithDefs>
-bool PrunedLiveRange<LivenessWithDefs>::areUsesOutsideBoundary(
-    ArrayRef<Operand *> uses, DeadEndBlocks *deadEndBlocks) const {
+bool PrunedLiveRange<LivenessWithDefs>::areUsesOutsideBoundary(ArrayRef<Operand *> uses) const {
   assert(asImpl().isInitialized());
 
   for (auto *use : uses) {
     auto *user = use->getUser();
-    if (isWithinBoundary(user, deadEndBlocks))
+    if (isWithinBoundary(user))
       return false;
   }
   return true;

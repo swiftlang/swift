@@ -23,6 +23,7 @@
 #include "swift/AST/Decl.h"
 #include "swift/AST/ForeignAsyncConvention.h"
 #include "swift/AST/ForeignErrorConvention.h"
+#include "swift/Basic/Debug.h"
 #include "swift/Basic/StringExtras.h"
 #include "swift/Basic/Version.h"
 #include "swift/ClangImporter/ClangImporter.h"
@@ -46,18 +47,24 @@ enum { NumImportedAccessorKindBits = 3 };
 
 /// The name version
 class ImportNameVersion : public RelationalOperationsBase<ImportNameVersion> {
-  unsigned rawValue : 31;
+  unsigned rawValue : 29;
   unsigned concurrency : 1;
+  unsigned cArrayProjection : 2;
 
   friend llvm::DenseMapInfo<ImportNameVersion>;
 
   enum AsConstExpr_t { AsConstExpr };
 
-  constexpr ImportNameVersion() : rawValue(0), concurrency(false) {}
+  static constexpr unsigned ModernBits =
+      static_cast<unsigned>(CArrayProjection::Modern);
+
+  constexpr ImportNameVersion()
+      : rawValue(0), concurrency(false), cArrayProjection(ModernBits) {}
   constexpr ImportNameVersion(unsigned version, AsConstExpr_t)
-      : rawValue(version), concurrency(false) {}
+      : rawValue(version), concurrency(false), cArrayProjection(ModernBits) {}
   explicit ImportNameVersion(unsigned version, bool concurrency = false)
-      : rawValue(version), concurrency(concurrency) {
+      : rawValue(version), concurrency(concurrency),
+        cArrayProjection(ModernBits) {
     assert(version >= 2 && "only Swift 2 and later are supported");
   }
 public:
@@ -78,21 +85,21 @@ public:
   }
 
   unsigned majorVersionNumber() const {
-    assert(*this != ImportNameVersion::raw());
-    if (*this == ImportNameVersion::swift4_2())
+    assert(withoutCArrayProjection() != ImportNameVersion::raw());
+    if (withoutCArrayProjection() == ImportNameVersion::swift4_2())
       return 4;
     return rawValue < 5 ? rawValue : rawValue - 1;
   }
 
   unsigned minorVersionNumber() const {
-    assert(*this != ImportNameVersion::raw());
-    if (*this == ImportNameVersion::swift4_2())
+    assert(withoutCArrayProjection() != ImportNameVersion::raw());
+    if (withoutCArrayProjection() == ImportNameVersion::swift4_2())
       return 2;
     return 0;
   }
 
   llvm::VersionTuple asClangVersionTuple() const {
-    assert(*this != ImportNameVersion::raw());
+    assert(withoutCArrayProjection() != ImportNameVersion::raw());
     return llvm::VersionTuple(majorVersionNumber(), minorVersionNumber());
   }
 
@@ -105,12 +112,32 @@ public:
     return result;
   }
 
+  /// Which projection of C arrays this version imports.
+  CArrayProjection getCArrayProjection() const {
+    return static_cast<CArrayProjection>(cArrayProjection);
+  }
+
+  /// Returns a version that imports C arrays with \p projection.
+  ImportNameVersion withCArrayProjection(CArrayProjection projection) const {
+    ImportNameVersion result = *this;
+    result.cArrayProjection = static_cast<unsigned>(projection);
+    return result;
+  }
+
+  ImportNameVersion withoutCArrayProjection() const {
+    return withCArrayProjection(CArrayProjection::Modern);
+  }
+
   bool operator==(ImportNameVersion other) const {
-    return rawValue == other.rawValue && concurrency == other.concurrency;
+    return rawValue == other.rawValue && concurrency == other.concurrency &&
+           cArrayProjection == other.cArrayProjection;
   }
   bool operator<(ImportNameVersion other) const {
-    return rawValue < other.rawValue ||
-        (rawValue == other.rawValue && concurrency < other.concurrency);
+    if (rawValue != other.rawValue)
+      return rawValue < other.rawValue;
+    if (concurrency != other.concurrency)
+      return concurrency < other.concurrency;
+    return cArrayProjection < other.cArrayProjection;
   }
 
   /// Calls \p action for each name version other than this one, first going
@@ -118,6 +145,8 @@ public:
   /// ImportNameVersion::maxVersion().
   ///
   /// This is the most useful order for importing compatibility stubs.
+  ///
+  /// \note This does not handle C array projections, which are driven by type.
   void forEachOtherImportNameVersion(
       llvm::function_ref<void(ImportNameVersion)> action) const {
     assert(*this >= ImportNameVersion::swift2());
@@ -173,6 +202,9 @@ public:
   static constexpr inline ImportNameVersion forTypes() {
     return ImportNameVersion::maxVersion();
   }
+
+  void dump(llvm::raw_ostream &out) const;
+  SWIFT_DEBUG_DUMP;
 };
 
 /// Describes a name that was imported from Clang.
@@ -206,7 +238,7 @@ class ImportedName {
     unsigned selfIndex;
 
     /// For an initializer, the kind of initializer to import.
-    CtorInitializerKind initKind;
+    unsigned initKind : 2;
 
     /// What kind of accessor this name refers to, if any.
     ImportedAccessorKind accessorKind : NumImportedAccessorKindBits;
@@ -236,11 +268,20 @@ class ImportedName {
     unsigned hasInvalidCustomName : 1;
 
     Info()
-        : errorInfo(), selfIndex(), initKind(CtorInitializerKind::Designated),
+        : errorInfo(), selfIndex(),
+          initKind(unsigned(CtorInitializerKind::Designated)),
           accessorKind(ImportedAccessorKind::None), hasCustomName(false),
           droppedVariadic(false), importAsMember(false), hasSelfIndex(false),
           hasErrorInfo(false), hasAsyncInfo(false),
           hasAsyncAlternateInfo(false), hasInvalidCustomName(false) {}
+
+    CtorInitializerKind getInitKind() const {
+      return CtorInitializerKind(initKind);
+    }
+    void setInitKind(CtorInitializerKind kind) {
+      initKind = unsigned(kind);
+      assert(getInitKind() == kind && "initKind bit-field too narrow");
+    }
   } info;
 
 public:
@@ -261,7 +302,7 @@ public:
   }
 
   /// For an initializer, the kind of initializer to import.
-  CtorInitializerKind getInitKind() const { return info.initKind; }
+  CtorInitializerKind getInitKind() const { return info.getInitKind(); }
 
   /// What kind of accessor this name refers to, if any.
   ImportedAccessorKind getAccessorKind() const { return info.accessorKind; }
@@ -366,23 +407,6 @@ public:
 
     llvm_unreachable("Invalid ImportedAccessorKind.");
   }
-
-  bool isDereferenceAccessor() const {
-    switch (getAccessorKind()) {
-    case ImportedAccessorKind::None:
-    case ImportedAccessorKind::PropertyGetter:
-    case ImportedAccessorKind::PropertySetter:
-    case ImportedAccessorKind::SubscriptGetter:
-    case ImportedAccessorKind::SubscriptSetter:
-      return false;
-
-    case ImportedAccessorKind::DereferenceGetter:
-    case ImportedAccessorKind::DereferenceSetter:
-      return true;
-    }
-
-    llvm_unreachable("Invalid ImportedAccessorKind.");
-  }
 };
 
 /// Strips a trailing "Notification", if present. Returns {} if name doesn't end
@@ -401,8 +425,8 @@ enum class CustomAsyncName {
 };
 
 /// Class to determine the Swift name of foreign entities. Currently fairly
-/// stateless and borrows from the ClangImporter::Implementation, but in the
-/// future will be more self-contained and encapsulated.
+/// stateless and borrows from the ClangImporter, but in the future will be
+/// more self-contained and encapsulated.
 class NameImporter {
   ASTContext &swiftCtx;
   const PlatformAvailability &availability;
@@ -423,14 +447,11 @@ class NameImporter {
   llvm::DenseMap<std::pair<const clang::ObjCInterfaceDecl *, char>,
                  std::unique_ptr<InheritedNameSet>> allProperties;
 
-  ClangImporter::Implementation *importerImpl;
-
 public:
   NameImporter(ASTContext &ctx, const PlatformAvailability &avail,
-               clang::Sema &cSema, ClangImporter::Implementation *importerImpl)
+               clang::Sema &cSema)
       : swiftCtx(ctx), availability(avail), clangSema(cSema),
-        enumInfos(clangSema.getPreprocessor()),
-        importerImpl(importerImpl) {}
+        enumInfos(clangSema.getPreprocessor(), ctx.Stats) {}
 
   /// Determine the Swift name for a Clang decl
   ImportedName importName(const clang::NamedDecl *decl,
@@ -461,12 +482,19 @@ public:
       llvm::function_ref<bool(ImportedName, ImportNameVersion)> action);
 
   /// Imports the name of the given Clang macro into Swift.
-  Identifier importMacroName(const clang::IdentifierInfo *clangIdentifier,
-                             const clang::MacroInfo *macro);
+  ///
+  /// If APINotes provides a 'SwiftName:' for the macro, that name is used;
+  /// \p M allows module APINotes sidecars to be consulted in addition to
+  /// location-based notes. If the provided name is not valid for a macro
+  /// constant, it is returned in \p invalidCustomName and the original C name
+  /// is used instead.
+  Identifier importMacroName(const clang::IdentifierInfo *II,
+                             const clang::MacroInfo *MI,
+                             const clang::Module *M = nullptr,
+                             Identifier *invalidCustomName = nullptr);
 
   ASTContext &getContext() { return swiftCtx; }
   const LangOptions &getLangOpts() const { return swiftCtx.LangOpts; }
-  ClangImporter::Implementation *getImporterImpl() { return importerImpl; }
 
   Identifier getIdentifier(StringRef name) {
     return swiftCtx.getIdentifier(name);
@@ -521,7 +549,7 @@ private:
                       ArrayRef<const clang::ParmVarDecl *> params,
                       bool isInitializer, bool hasCustomName);
 
-  std::optional<ForeignAsyncConvention::Info> considerAsyncImport(
+  static std::optional<ForeignAsyncConvention::Info> considerAsyncImport(
       const clang::ObjCMethodDecl *clangDecl, StringRef baseName,
       SmallVectorImpl<StringRef> &paramNames,
       ArrayRef<const clang::ParmVarDecl *> params, bool isInitializer,
@@ -540,28 +568,23 @@ private:
                               clang::DeclarationName);
 };
 
-}
-}
+} // namespace importer
+} // namespace swift
 
 namespace llvm {
 // Provide DenseMapInfo for ImportNameVersion.
 template <> struct DenseMapInfo<swift::importer::ImportNameVersion> {
   using ImportNameVersion = swift::importer::ImportNameVersion;
   using DMIU = DenseMapInfo<unsigned>;
-  static inline ImportNameVersion getEmptyKey() {
-    return (ImportNameVersion)DMIU::getEmptyKey();
-  }
-  static inline ImportNameVersion getTombstoneKey() {
-    return (ImportNameVersion)DMIU::getTombstoneKey();
-  }
   static unsigned getHashValue(const ImportNameVersion &Val) {
-    return DMIU::getHashValue(Val.rawValue);
+    return DMIU::getHashValue(Val.rawValue) ^ Val.cArrayProjection ^
+           (Val.concurrency << 2);
   }
   static bool isEqual(const ImportNameVersion &LHS,
                       const ImportNameVersion &RHS) {
     return LHS == RHS;
   }
 };
-}
+} // namespace llvm
 
 #endif

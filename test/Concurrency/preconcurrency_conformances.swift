@@ -1,4 +1,4 @@
-// RUN: %target-swift-frontend -swift-version 5 -target %target-swift-5.1-abi-triple %s -emit-sil -o /dev/null -verify -enable-upcoming-feature DynamicActorIsolation -strict-concurrency=complete -verify-additional-prefix complete-tns-
+// RUN: %target-swift-frontend -target %target-swift-5.1-abi-triple %s -emit-sil -o /dev/null -verify -enable-upcoming-feature DynamicActorIsolation -strict-concurrency=complete -verify-additional-prefix complete-tns-
 
 // REQUIRES: concurrency
 // REQUIRES: swift_feature_DynamicActorIsolation
@@ -88,7 +88,7 @@ extension MyActor : @preconcurrency TestSendability {
 
   func test_ref_diagnostics() {
     _ = value?.x
-    // expected-error@-1 {{main actor-isolated property 'x' can not be referenced on a nonisolated actor instance}}
+    // expected-error@-1 {{main actor-isolated property 'x' can not be referenced on a different actor instance}}
     _ = value?.test(nil)
     // expected-error@-1 {{call to main actor-isolated instance method 'test' in a synchronous actor-isolated context}}
   }
@@ -107,9 +107,9 @@ final class K : @preconcurrency Initializable {
 @MainActor
 final class MainActorK: Initializable {
   // expected-note@-1{{turn data races into runtime errors with '@preconcurrency'}}{{25-25=@preconcurrency }}
-  // expected-note@-2{{mark all declarations used in the conformance 'nonisolated'}}
-  // expected-note@-3{{isolate this conformance to the main actor with '@MainActor'}}
+  // expected-note@-2{{isolate this conformance to the main actor with '@MainActor'}}
   init() { } // expected-note{{main actor-isolated initializer 'init()' cannot satisfy nonisolated requirement}}
+  // expected-note@-1{{mark initializer 'init()' 'nonisolated'}}{{3-3=nonisolated }}
 }
 
 protocol WithAssoc {
@@ -236,19 +236,19 @@ do {
   @MainActor struct S4: @preconcurrency P3, P2 {
     // expected-warning@-1:21 {{'@preconcurrency' on conformance to 'P3' has no effect}}
     // expected-note@-2:45 {{turn data races into runtime errors with '@preconcurrency'}}
-    // expected-note@-3{{mark all declarations used in the conformance 'nonisolated'}}
-    // expected-note@-4{{isolate this conformance to the main actor with '@MainActor'}}
+    // expected-note@-3{{isolate this conformance to the main actor with '@MainActor'}}
     func foo() {}
     // expected-note@-1 {{main actor-isolated instance method 'foo()' cannot satisfy nonisolated requirement}}
+    // expected-note@-2{{mark instance method 'foo()' 'nonisolated'}}{{5-5=nonisolated }}
   }
   // expected-warning@+1{{conformance of 'S5' to protocol 'P2' crosses into main actor-isolated code and can cause data races; this is an error in the Swift 6 language mode}}
   @MainActor struct S5: P2, @preconcurrency P3 {
     // expected-warning@-1:21 {{'@preconcurrency' on conformance to 'P3' has no effect}}
     // expected-note@-2:25 {{turn data races into runtime errors with '@preconcurrency'}}
-    // expected-note@-3{{mark all declarations used in the conformance 'nonisolated'}}
-    // expected-note@-4{{isolate this conformance to the main actor with '@MainActor'}}
+    // expected-note@-3{{isolate this conformance to the main actor with '@MainActor'}}
     func foo() {}
     // expected-note@-1 {{main actor-isolated instance method 'foo()' cannot satisfy nonisolated requirement}}
+    // expected-note@-2{{mark instance method 'foo()' 'nonisolated'}}{{5-5=nonisolated }}
   }
   // expected-warning@+1 {{'@preconcurrency' on conformance to 'P3' has no effect}}
   @MainActor struct S6: @preconcurrency P2, @preconcurrency P3 {
@@ -306,10 +306,10 @@ do {
   @MainActor struct S4: P6, @preconcurrency P5 {
     // expected-warning@-1:21 {{'@preconcurrency' on conformance to 'P5' has no effect}}
     // expected-note@-2{{turn data races into runtime errors with '@preconcurrency'}}
-    // expected-note@-3{{mark all declarations used in the conformance 'nonisolated'}}
-    // expected-note@-4{{isolate this conformance to the main actor with '@MainActor'}}
+    // expected-note@-3{{isolate this conformance to the main actor with '@MainActor'}}
     func foo() {}
     // expected-note@-1 {{main actor-isolated instance method 'foo()' cannot satisfy nonisolated requirement}}
+    // expected-note@-2{{mark instance method 'foo()' 'nonisolated'}}{{5-5=nonisolated }}
   }
 }
 

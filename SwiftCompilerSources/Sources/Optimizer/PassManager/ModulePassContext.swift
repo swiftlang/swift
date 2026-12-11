@@ -20,7 +20,7 @@ import OptimizerBridging
 /// but it doesn't provide any APIs to modify functions.
 /// In order to modify a function, a module pass must use `transform(function:)`.
 struct ModulePassContext : Context, CustomStringConvertible {
-  let _bridged: BridgedPassContext
+  let _bridged: BridgedContext
 
   var description: String {
     return String(taking: _bridged.getModuleDescription())
@@ -95,31 +95,33 @@ struct ModulePassContext : Context, CustomStringConvertible {
   }
 
   var functions: FunctionList {
-    FunctionList(first: _bridged.getFirstFunctionInModule().function)
+    FunctionList(first: bridgedPassContext.getFirstFunctionInModule().function)
   }
   
   var globalVariables: GlobalVariableList {
-    GlobalVariableList(first: _bridged.getFirstGlobalInModule().globalVar)
+    GlobalVariableList(first: bridgedPassContext.getFirstGlobalInModule().globalVar)
   }
 
-  var vTables: VTableArray { VTableArray(bridgedCtxt: _bridged) }
+  var vTables: VTableArray { VTableArray(bridgedCtxt: bridgedPassContext) }
   
   var witnessTables: WitnessTableList {
-    WitnessTableList(first: _bridged.getFirstWitnessTableInModule().witnessTable)
+    WitnessTableList(first: bridgedPassContext.getFirstWitnessTableInModule().witnessTable)
   }
 
   var defaultWitnessTables: DefaultWitnessTableList {
-    DefaultWitnessTableList(first: _bridged.getFirstDefaultWitnessTableInModule().defaultWitnessTable)
+    DefaultWitnessTableList(first: bridgedPassContext.getFirstDefaultWitnessTableInModule().defaultWitnessTable)
   }
 
   /// Run a closure with a `PassContext` for a function, which allows to modify that function.
   ///
   /// Only a single `transform` can be alive at the same time, i.e. it's not allowed to nest
   /// calls to `transform`.
-  func transform(function: Function, _ runOnFunction: (FunctionPassContext) -> ()) {
-    _bridged.beginTransformFunction(function.bridged)
-    runOnFunction(FunctionPassContext(_bridged: _bridged))
-    _bridged.endTransformFunction();
+  func transform<T>(function: Function, _ runOnFunction: (FunctionPassContext) -> T) -> T {
+    let nestedBridgedContext = bridgedPassContext.initializeNestedPassContext(function.bridged)
+    let nestedContext = FunctionPassContext(_bridged: nestedBridgedContext)
+    let r = runOnFunction(nestedContext)
+    bridgedPassContext.deinitializedNestedPassContext()
+    return r
   }
 
   func loadFunction(function: Function, loadCalleesRecursively: Bool) -> Bool {
@@ -130,8 +132,13 @@ struct ModulePassContext : Context, CustomStringConvertible {
     return function.isDefinition
   }
 
-  func specialize(function: Function, for substitutions: SubstitutionMap) -> Function? {
-    return _bridged.specializeFunction(function.bridged, substitutions.bridged).function
+  func specialize(function: Function,
+                  for substitutions: SubstitutionMap,
+                  convertIndirectToDirect: Bool,
+                  isMandatory: Bool
+  ) -> Function? {
+    return bridgedPassContext.specializeFunction(function.bridged, substitutions.bridged,
+                                                 convertIndirectToDirect, isMandatory).function
   }
 
   enum DeserializationMode {
@@ -140,7 +147,7 @@ struct ModulePassContext : Context, CustomStringConvertible {
   }
 
   func deserializeAllCallees(of function: Function, mode: DeserializationMode) {
-    _bridged.deserializeAllCallees(function.bridged, mode == .allFunctions ? true : false)
+    bridgedPassContext.deserializeAllCallees(function.bridged, mode == .allFunctions ? true : false)
   }
 
   @discardableResult
@@ -176,6 +183,34 @@ struct ModulePassContext : Context, CustomStringConvertible {
     notifyFunctionTablesChanged()
   }
 
+  /// The types of all non-copyable nominal types declared in this module for
+  /// which IRGen may emit type metadata.
+  /// Also all exported type specializations.
+  var typesWithEmittedMetadata: [Type] {
+    var types: [Type] = []
+    withUnsafeMutablePointer(to: &types) { typesPtr in
+      bridgedPassContext.visitTypesWithEmittedMetadata(typesPtr) { (typesPtr, bridgedType) in
+        typesPtr.assumingMemoryBound(to: [Type].self).pointee.append(bridgedType.type)
+      }
+    }
+    return types
+  }
+
+  /// The conformances of all non-generic witness tables in this module which
+  /// IRGen emits eagerly, i.e. the ones of `@export(interface)` conformances.
+  /// Also the conformances of exported type specializations.
+  var conformancesWithEagerlyEmittedWitnessTables: [Conformance] {
+    var conformances: [Conformance] = []
+    withUnsafeMutablePointer(to: &conformances) { conformancesPtr in
+      bridgedPassContext.visitConformancesWithEagerlyEmittedWitnessTables(conformancesPtr) {
+        (conformancesPtr, bridgedConformance) in
+        conformancesPtr.assumingMemoryBound(to: [Conformance].self).pointee.append(
+          Conformance(bridged: bridgedConformance))
+      }
+    }
+    return conformances
+  }
+
   func createEmptyFunction(
     name: String,
     parameters: [ParameterInfo],
@@ -197,21 +232,15 @@ struct ModulePassContext : Context, CustomStringConvertible {
   }
 
   func mangleAsyncRemoved(from function: Function) -> String {
-    return String(taking: _bridged.mangleAsyncRemoved(function.bridged))
-  }
-
-  func mangle(withDeadArguments: [Int], from function: Function) -> String {
-    withDeadArguments.withBridgedArrayRef { bridgedArgIndices in
-      String(taking: _bridged.mangleWithDeadArgs(bridgedArgIndices, function.bridged))
-    }
+    return String(taking: bridgedPassContext.mangleAsyncRemoved(function.bridged))
   }
 
   func erase(function: Function) {
-    _bridged.eraseFunction(function.bridged)
+    bridgedPassContext.eraseFunction(function.bridged)
   }
 
   func notifyFunctionTablesChanged() {
-    _bridged.asNotificationHandler().notifyChanges(.functionTablesChanged)
+    _bridged.notifyChanges(.FunctionTables)
   }
 }
 
@@ -228,5 +257,13 @@ extension Function {
 
   func set(isSerialized: Bool, _ context: ModulePassContext) {
     bridged.setIsSerialized(isSerialized)
+  }
+}
+
+extension ClassDecl {
+  /// True if the class has a fixed metadata layout. This means that IRGen generates the
+  /// full class metadata at compile time.
+  func hasFixedMetadataLayout(_ context: ModulePassContext) -> Bool {
+    context.bridgedPassContext.hasClassFixedMetadataLayout(self.bridged)
   }
 }

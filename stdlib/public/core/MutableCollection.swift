@@ -234,6 +234,7 @@ where SubSequence: MutableCollection
   /// - Returns: The value returned from `body`, unless the collection doesn't
   ///   support contiguous storage, in which case the method ignores `body` and
   ///   returns `nil`.
+  @safe
   mutating func withContiguousMutableStorageIfAvailable<R>(
     _ body: (_ buffer: inout UnsafeMutableBufferPointer<Element>) throws -> R
   ) rethrows -> R?
@@ -250,6 +251,7 @@ extension MutableCollection {
   }
 
   @inlinable
+  @safe
   public mutating func withContiguousMutableStorageIfAvailable<R>(
     _ body: (inout UnsafeMutableBufferPointer<Element>) throws -> R
   ) rethrows -> R? {
@@ -299,7 +301,7 @@ extension MutableCollection {
   // runtime the generic implementation would call itself
   // in an infinite recursion due to the absence of a better option.
   @available(*, unavailable)
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public subscript(bounds: Range<Index>) -> SubSequence {
     get { fatalError() }
     set { fatalError() }
@@ -351,8 +353,7 @@ extension MutableCollection where SubSequence == Slice<Self> {
   ///   the range must be valid indices of the collection.
   ///
   /// - Complexity: O(1)
-  @inlinable
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public subscript(bounds: Range<Index>) -> Slice<Self> {
     get {
       _failEarlyRangeCheck(bounds, bounds: startIndex..<endIndex)
@@ -379,8 +380,8 @@ extension MutableCollection {
   ///     var letters = Array("ABCdeFGhijkLMNOp")
   ///     let uppercaseRanges = letters.indices(where: { $0.isUppercase })
   ///     let rangeOfUppercase = letters.moveSubranges(uppercaseRanges, to: 10)
-  ///     // String(letters) == "dehiABCFGLMNOjkp"
-  ///     // rangeOfUppercase == 4..<13
+  ///     // String(letters) == "dehijABCFGLMNOkp"
+  ///     // rangeOfUppercase == 5..<14
   ///
   /// - Parameters:
   ///   - subranges: The subranges of the elements to move.
@@ -541,7 +542,7 @@ public func swap<T: ~Copyable>(_ a: inout T, _ b: inout T) {
 ///   - item: A mutable binding.
 ///   - newValue: The new value of `item`.
 /// - Returns: The original value of `item`.
-@_alwaysEmitIntoClient
+@export(implementation)
 public func exchange<T: ~Copyable>(
   _ item: inout T,
   with newValue: consuming T

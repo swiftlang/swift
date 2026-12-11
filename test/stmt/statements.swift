@@ -179,6 +179,8 @@ return 42 // expected-error {{return invalid outside of a func}}
 
 return // expected-error {{return invalid outside of a func}}
 
+return VoidReturn1() // expected-error {{return invalid outside of a func}}
+
 func NonVoidReturn1() -> Int {
   _ = 0
   return // expected-error {{non-void function should return a value}}
@@ -437,7 +439,7 @@ func testThrowNil() throws {
 // condition may have contained a SequenceExpr.
 func r23684220(_ b: Any) {
   if let _ = b ?? b {} // expected-warning {{left side of nil coalescing operator '??' has non-optional type 'Any', so the right side is never used}}
-  // expected-error@-1 {{initializer for conditional binding must have Optional type, not 'Any'}}
+  // expected-warning@-1 {{initializer for conditional binding has non-optional type 'Any'}}
 }
 
 
@@ -496,9 +498,7 @@ func r25178926(_ a : Type) {
   }
 
   switch a { // expected-error {{switch must be exhaustive}}
-  // expected-note@-1 {{missing case: '.Foo'}}
-  // expected-note@-2 {{missing case: '.Bar'}}
-  // expected-note@-3 {{add missing cases}}
+  // expected-note@-1 {{add missing cases: '.Foo', '.Bar'}}
   case .Foo where 1 != 100, .Bar where 1 != 100:
     break
   }
@@ -560,6 +560,9 @@ func bad_if() {
   if (x: false) {} // expected-error {{cannot convert value of type '(x: Bool)' to expected condition type 'Bool'}}
   if (x: 1) {} // expected-error {{cannot convert value of type '(x: Int)' to expected condition type 'Bool'}}
   if nil {} // expected-error {{'nil' is not compatible with expected condition type 'Bool'}}
+  if undefined {} // expected-error {{cannot find 'undefined' in scope}}
+  if [undefined] {} // expected-error {{cannot find 'undefined' in scope}}
+  // expected-error@-1 {{cannot convert value of type '[Element]' to expected condition type 'Bool'}}
 }
 
 // Typo correction for loop labels

@@ -14,25 +14,16 @@
 
 #include "swift/AST/DiagnosticsDriver.h"
 #include "swift/AST/PlatformKindUtils.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/LLVM.h"
 #include "swift/Basic/Platform.h"
-#include "swift/Basic/Range.h"
-#include "swift/Basic/STLExtras.h"
 #include "swift/Basic/TaskQueue.h"
-#include "swift/Config.h"
 #include "swift/Driver/Compilation.h"
 #include "swift/Driver/Driver.h"
 #include "swift/Driver/Job.h"
-#include "swift/IDETool/CompilerInvocation.h"
 #include "swift/Option/Options.h"
 #include "clang/Basic/DarwinSDKInfo.h"
-#include "clang/Basic/Version.h"
-#include "clang/Driver/Util.h"
-#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Option/Arg.h"
 #include "llvm/Option/ArgList.h"
-#include "llvm/ProfileData/InstrProf.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Process.h"
@@ -42,6 +33,7 @@
 using namespace swift;
 using namespace swift::driver;
 using namespace llvm::opt;
+using namespace swift::driver::toolchains;
 
 std::string
 toolchains::Darwin::findProgramRelativeToSwiftImpl(StringRef name) const {
@@ -117,6 +109,8 @@ getDarwinLibraryNameSuffixForTriple(const llvm::Triple &triple) {
     return "xros";
   case DarwinPlatformKind::VisionOSSimulator:
     return "xrossim";
+  default:
+    break;
   }
   llvm_unreachable("Unsupported Darwin platform");
 }
@@ -186,7 +180,7 @@ static bool findXcodeClangPath(llvm::SmallVectorImpl<char> &path) {
     // included with an open-source toolchain.
     const char *args[] = {"-toolchain", "default", "-f", "clang", nullptr};
     sys::TaskQueue queue;
-    queue.addTask(xcrunPath->c_str(), args, /*Env=*/std::nullopt,
+    queue.addTask(xcrunPath->c_str(), args, /*Env=*/{},
                   /*Context=*/nullptr,
                   /*SeparateErrors=*/true);
     queue.execute(nullptr,
@@ -366,6 +360,8 @@ toolchains::Darwin::addArgsToLinkStdlib(ArgStringList &Arguments,
       runtimeCompatibilityVersion = llvm::VersionTuple(5, 8);
     } else if (value == "6.0") {
       runtimeCompatibilityVersion = llvm::VersionTuple(6, 0);
+    } else if (value == "6.2") {
+      runtimeCompatibilityVersion = llvm::VersionTuple(6, 2);
     } else if (value == "none") {
       runtimeCompatibilityVersion = std::nullopt;
     } else {
@@ -470,7 +466,7 @@ void
 toolchains::Darwin::addProfileGenerationArgs(ArgStringList &Arguments,
                                              const JobContext &context) const {
   const llvm::Triple &Triple = getTriple();
-  if (context.Args.hasArg(options::OPT_profile_generate)) {
+  if (needsInstrProfileRuntime(context.Args)) {
     SmallString<128> LibProfile;
     getClangLibraryPath(context.Args, LibProfile);
 
@@ -551,6 +547,8 @@ toolchains::Darwin::addDeploymentTargetArgs(ArgStringList &Arguments,
       case DarwinPlatformKind::VisionOSSimulator:
         platformName = "xros-simulator";
         break;
+      case DarwinPlatformKind::Firmware:
+        return;
       }
     }
 
@@ -611,6 +609,13 @@ toolchains::Darwin::addDeploymentTargetArgs(ArgStringList &Arguments,
         }
 
         break;
+      case DarwinPlatformKind::Firmware:
+        osVersion = triple.getOSVersion();
+        // Firmware is not versioned; (always version 1.0.0).
+        if (osVersion.getMajor() == 0) {
+          osVersion = llvm::VersionTuple(/*Major=*/1, /*Minor=*/0);
+        }
+        break;
       }
     }
 
@@ -666,6 +671,8 @@ static unsigned getDWARFVersionForTriple(const llvm::Triple &triple) {
     osVersion = triple.getOSVersion();
     if (osVersion < llvm::VersionTuple(2))
       return 4;
+    return 5;
+  case DarwinPlatformKind::Firmware:
     return 5;
   }
   llvm_unreachable("unsupported platform kind");
@@ -1007,7 +1014,7 @@ toolchains::Darwin::validateOutputInfo(DiagnosticEngine &diags,
   // If we have been provided with an SDK, go read the SDK information.
   if (!outputInfo.SDKPath.empty()) {
     auto SDKInfoOrErr = clang::parseDarwinSDKInfo(
-        *llvm::vfs::getRealFileSystem(), outputInfo.SDKPath);
+        *llvm::vfs::createPhysicalFileSystem(), outputInfo.SDKPath);
     if (SDKInfoOrErr) {
       SDKInfo = *SDKInfoOrErr;
     } else {

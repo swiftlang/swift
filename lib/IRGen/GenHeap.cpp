@@ -15,23 +15,23 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "llvm/Support/ErrorHandling.h"
-#include "llvm/Support/Compiler.h"
-#include "llvm/Support/Path.h"
+#include "llvm/ADT/BitVector.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/Intrinsics.h"
+#include "llvm/Support/Compiler.h"
+#include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/SipHash.h"
 
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/SourceLoc.h"
 #include "swift/ABI/MetadataValues.h"
 #include "swift/AST/ASTContext.h"
+#include "swift/AST/ASTNode.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/IRGenOptions.h"
 #include "swift/SIL/SILModule.h"
 
-#include "ClassTypeInfo.h"
 #include "ConstantBuilder.h"
 #include "Explosion.h"
 #include "GenClass.h"
@@ -45,6 +45,7 @@
 #include "IRGenModule.h"
 #include "IndirectTypeInfo.h"
 #include "MetadataRequest.h"
+#include "TypeLayout.h"
 
 #include "GenHeap.h"
 
@@ -136,6 +137,16 @@ namespace {
           ValueTypeAndIsOptional.getPointer()->getContext(), \
           getFixedSize().getValueInBits()); \
     } \
+    void printForAbstractTypeLayoutInfo( \
+        IRGenModule &IGM, llvm::raw_ostream &OS, \
+        unsigned indentation) const override { \
+      printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this); \
+    } \
+    std::unique_ptr<SerializableHiddenTypeInfoRepresentation> \
+    createSerializableHiddenTypeInfoRepresentation( \
+        IRGenModule &) const override { \
+      unsupportedSerializableHiddenTypeInfoRepresentation(); \
+    } \
   };
 #define ALWAYS_LOADABLE_CHECKED_REF_STORAGE_HELPER(Name, Nativeness) \
   class Nativeness##Name##ReferenceTypeInfo \
@@ -214,6 +225,16 @@ namespace {
                                                ReferenceOwnership::Name, \
                                                ReferenceCounting::Nativeness); \
     } \
+    void printForAbstractTypeLayoutInfo( \
+        IRGenModule &IGM, llvm::raw_ostream &OS, \
+        unsigned indentation) const override { \
+      printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this); \
+    } \
+    std::unique_ptr<SerializableHiddenTypeInfoRepresentation> \
+    createSerializableHiddenTypeInfoRepresentation( \
+        IRGenModule &) const override { \
+      unsupportedSerializableHiddenTypeInfoRepresentation(); \
+    } \
   };
 
   // The nativeness of a reference storage type is a policy decision.
@@ -227,38 +248,52 @@ namespace {
 #undef NEVER_LOADABLE_CHECKED_REF_STORAGE_HELPER
 #undef ALWAYS_LOADABLE_CHECKED_REF_STORAGE_HELPER
 
-#define UNCHECKED_REF_STORAGE(Name, ...) \
-  class Name##ReferenceTypeInfo \
-      : public PODSingleScalarTypeInfo<Name##ReferenceTypeInfo, \
-                                       LoadableTypeInfo> { \
-    bool IsOptional; \
-  public: \
-    Name##ReferenceTypeInfo(llvm::Type *type, \
-                            const SpareBitVector &spareBits, \
-                            Size size, Alignment alignment, bool isOptional) \
-      : PODSingleScalarTypeInfo(type, size, spareBits, alignment), \
-        IsOptional(isOptional) {} \
-    /* Static types have the same spare bits as managed heap objects. */ \
-    unsigned getFixedExtraInhabitantCount(IRGenModule &IGM) const override { \
-      return getHeapObjectExtraInhabitantCount(IGM) - IsOptional; \
-    } \
-    APInt getFixedExtraInhabitantValue(IRGenModule &IGM, \
-                                       unsigned bits, \
-                                       unsigned index) const override { \
-      return getHeapObjectFixedExtraInhabitantValue(IGM, bits, \
-                                                    index + IsOptional, 0); \
-    } \
-    llvm::Value *getExtraInhabitantIndex(IRGenFunction &IGF, Address src, \
-                                         SILType T, bool isOutlined) \
-    const override { \
-      return getHeapObjectExtraInhabitantIndex(IGF, src); \
-    } \
-    void storeExtraInhabitant(IRGenFunction &IGF, llvm::Value *index, \
-                              Address dest, SILType T, bool isOutlined) \
-    const override { \
-      return storeHeapObjectExtraInhabitant(IGF, index, dest); \
-    } \
-  };
+#define UNCHECKED_REF_STORAGE(Name, ...)                                     \
+    class Name##ReferenceTypeInfo                                              \
+        : public PODSingleScalarTypeInfo<Name##ReferenceTypeInfo,              \
+                                         LoadableTypeInfo> {                   \
+      bool IsOptional;                                                         \
+                                                                               \
+    public:                                                                    \
+      Name##ReferenceTypeInfo(llvm::Type *type,                                \
+                              const SpareBitVector &spareBits, Size size,      \
+                              Alignment alignment, bool isOptional)            \
+          : PODSingleScalarTypeInfo(type, size, spareBits, alignment),         \
+            IsOptional(isOptional) {}                                          \
+      /* Static types have the same spare bits as managed heap objects. */     \
+      unsigned getFixedExtraInhabitantCount(IRGenModule &IGM) const override { \
+        return getHeapObjectExtraInhabitantCount(IGM) - IsOptional;            \
+      }                                                                        \
+      APInt getFixedExtraInhabitantValue(IRGenModule &IGM, unsigned bits,      \
+                                         unsigned index) const override {      \
+        return getHeapObjectFixedExtraInhabitantValue(IGM, bits,               \
+                                                      index + IsOptional, 0);  \
+      }                                                                        \
+      llvm::Value *getExtraInhabitantIndex(IRGenFunction &IGF, Address src,    \
+                                           SILType T,                          \
+                                           bool isOutlined) const override {   \
+        return PointerInfo::forHeapObject(IGF.IGM)                             \
+            .withNullable(IsNullable_t(IsOptional))                            \
+            .getExtraInhabitantIndex(IGF, src);                                \
+      }                                                                        \
+      void storeExtraInhabitant(IRGenFunction &IGF, llvm::Value *index,        \
+                                Address dest, SILType T,                       \
+                                bool isOutlined) const override {              \
+        return PointerInfo::forHeapObject(IGF.IGM)                             \
+            .withNullable(IsNullable_t(IsOptional))                            \
+            .storeExtraInhabitant(IGF, index, dest);                           \
+      }                                                                        \
+      void                                                                     \
+      printForAbstractTypeLayoutInfo(IRGenModule &IGM, llvm::raw_ostream &OS,  \
+                                     unsigned indentation) const override {    \
+        printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this);        \
+      }                                                                        \
+      std::unique_ptr<SerializableHiddenTypeInfoRepresentation>                \
+      createSerializableHiddenTypeInfoRepresentation(                          \
+          IRGenModule &) const override {                                      \
+        unsupportedSerializableHiddenTypeInfoRepresentation();                 \
+      }                                                                        \
+    };
 #include "swift/AST/ReferenceStorage.def"
 } // end anonymous namespace
 
@@ -384,17 +419,52 @@ HeapNonFixedOffsets::HeapNonFixedOffsets(IRGenFunction &IGF,
 void irgen::emitDeallocateHeapObject(IRGenFunction &IGF,
                                      llvm::Value *object,
                                      llvm::Value *size,
-                                     llvm::Value *alignMask) {
+                                     llvm::Value *alignMask,
+                                     std::optional<uint64_t> mallocTypeId) {
+  if (mallocTypeId) {
+    auto descriptorConst = llvm::ConstantInt::get(IGF.IGM.Int64Ty,
+                                                  *mallocTypeId);
+    emitDeallocateHeapObjectTyped(IGF, object, size, alignMask,
+                                  descriptorConst);
+    return;
+  }
   // FIXME: We should call a fast deallocator for heap objects with
   // known size.
   IGF.Builder.CreateCall(IGF.IGM.getDeallocObjectFunctionPointer(),
                          {object, size, alignMask});
 }
 
-void emitDeallocateUninitializedHeapObject(IRGenFunction &IGF,
-                                           llvm::Value *object,
-                                           llvm::Value *size,
-                                           llvm::Value *alignMask) {
+void irgen::emitDeallocateHeapObjectTyped(IRGenFunction &IGF,
+                                          llvm::Value *object,
+                                          llvm::Value *size,
+                                          llvm::Value *alignMask,
+                                          llvm::Value *typeDescriptor) {
+  // FIXME: We should call a fast deallocator for heap objects with
+  // known size.
+  IGF.Builder.CreateCall(IGF.IGM.getDeallocObjectTypedFunctionPointer(),
+                         {object, size, alignMask, typeDescriptor});
+}
+
+void emitDeallocateUninitializedHeapObjectTyped(IRGenFunction &IGF,
+                                                llvm::Value *object,
+                                                llvm::Value *size,
+                                                llvm::Value *alignMask,
+                                                llvm::Value *typeDescriptor) {
+  IGF.Builder.CreateCall(
+      IGF.IGM.getDeallocUninitializedObjectTypedFunctionPointer(),
+      {object, size, alignMask, typeDescriptor});
+}
+
+void irgen::emitDeallocateUninitializedHeapObject(
+    IRGenFunction &IGF, llvm::Value *object, llvm::Value *size,
+    llvm::Value *alignMask, std::optional<uint64_t> mallocTypeId) {
+  if (mallocTypeId) {
+    auto descriptorConst = llvm::ConstantInt::get(IGF.IGM.Int64Ty,
+                                                  *mallocTypeId);
+    emitDeallocateUninitializedHeapObjectTyped(IGF, object, size, alignMask,
+                                               descriptorConst);
+    return;
+  }
   IGF.Builder.CreateCall(IGF.IGM.getDeallocUninitializedObjectFunctionPointer(),
                          {object, size, alignMask});
 }
@@ -402,18 +472,39 @@ void emitDeallocateUninitializedHeapObject(IRGenFunction &IGF,
 void irgen::emitDeallocateClassInstance(IRGenFunction &IGF,
                                         llvm::Value *object,
                                         llvm::Value *size,
-                                        llvm::Value *alignMask) {
+                                        llvm::Value *alignMask,
+                                        std::optional<uint64_t> mallocTypeId) {
+  if (mallocTypeId) {
+    auto descriptorConst = llvm::ConstantInt::get(IGF.IGM.Int64Ty,
+                                                  *mallocTypeId);
+    return emitDeallocateClassInstanceTyped(IGF, object, size, alignMask,
+                                            descriptorConst);
+  }
   // FIXME: We should call a fast deallocator for heap objects with
   // known size.
   IGF.Builder.CreateCall(IGF.IGM.getDeallocClassInstanceFunctionPointer(),
                          {object, size, alignMask});
 }
 
-void irgen::emitDeallocatePartialClassInstance(IRGenFunction &IGF,
-                                               llvm::Value *object,
-                                               llvm::Value *metadata,
-                                               llvm::Value *size,
-                                               llvm::Value *alignMask) {
+void irgen::emitDeallocateClassInstanceTyped(
+    IRGenFunction &IGF, llvm::Value *object, llvm::Value *size,
+    llvm::Value *alignMask, llvm::Value *typeDescriptor) {
+  // FIXME: We should call a fast deallocator for heap objects with
+  // known size.
+  IGF.Builder.CreateCall(IGF.IGM.getDeallocClassInstanceTypedFunctionPointer(),
+                         {object, size, alignMask, typeDescriptor});
+}
+
+void irgen::emitDeallocatePartialClassInstance(
+    IRGenFunction &IGF, llvm::Value *object, llvm::Value *metadata,
+    llvm::Value *size, llvm::Value *alignMask,
+    std::optional<uint64_t> mallocTypeId) {
+  if (mallocTypeId) {
+    auto descriptorConst = llvm::ConstantInt::get(IGF.IGM.Int64Ty,
+                                                  *mallocTypeId);
+    return emitDeallocatePartialClassInstanceTyped(IGF, object, metadata, size,
+                                                   alignMask, descriptorConst);
+  }
   // FIXME: We should call a fast deallocator for heap objects with
   // known size.
   IGF.Builder.CreateCall(
@@ -421,14 +512,143 @@ void irgen::emitDeallocatePartialClassInstance(IRGenFunction &IGF,
       {object, metadata, size, alignMask});
 }
 
+void irgen::emitDeallocatePartialClassInstanceTyped(
+    IRGenFunction &IGF, llvm::Value *object, llvm::Value *metadata,
+    llvm::Value *size, llvm::Value *alignMask, llvm::Value *typeDescriptor) {
+  // FIXME: We should call a fast deallocator for heap objects with
+  // known size.
+  IGF.Builder.CreateCall(
+      IGF.IGM.getDeallocPartialClassInstanceTypedFunctionPointer(),
+      {object, metadata, size, alignMask, typeDescriptor});
+}
+
+/// Emit the code that terminates the program when an exactly-once closure
+/// context is destroyed.
+static void emitExactlyOnceClosureDestroyedTrap(IRGenFunction &IGF,
+                                                llvm::Value *context) {
+  // Use the runtime entry point if it is available to make debugging dropped
+  // exactly-once closures easier.
+  auto &IGM = IGF.IGM;
+  if (!IGM.Context.LangOpts.hasFeature(Feature::Embedded) &&
+      IGM.isOnceClosureDestroyedErrorFeatureAvailable()) {
+    auto call = IGF.Builder.CreateCall(
+        IGM.getOnceClosureDestroyedErrorFunctionPointer(), {context});
+    call->setDoesNotThrow();
+    IGF.Builder.CreateUnreachable();
+    return;
+  }
+
+  IGF.emitTrap("Exactly-once closure was destroyed without being called",
+               /*EmitUnreachable=*/true);
+}
+
+/// Returns the destructor that the context of every exactly-once closure in
+/// this module has. Reaching this destructor indicates that the exactly-once
+/// closure was dropped instead of called, violating its execution semantics.
+///
+/// This destructor implementation can be shared among all exactly once closures
+/// since it doesn't depend on the layout of the closure context.
+llvm::Function *IRGenModule::getExactlyOnceClosureDestructor() {
+  if (ExactlyOnceClosureDestructor)
+    return ExactlyOnceClosureDestructor;
+
+  llvm::Function *fn = llvm::Function::Create(
+      DeallocatingDtorTy, llvm::Function::InternalLinkage,
+      "__swift_exactly_once_closure_destructor", &Module);
+  auto attrs = constructInitialAttributes();
+  addSwiftSelfAttributes(attrs, 0);
+  fn->setAttributes(attrs);
+  fn->setCallingConv(SwiftCC);
+
+  IRGenFunction IGF(*this, fn);
+  if (DebugInfo)
+    DebugInfo->emitArtificialFunction(IGF, fn);
+
+  emitExactlyOnceClosureDestroyedTrap(IGF, &*fn->arg_begin());
+
+  ExactlyOnceClosureDestructor = fn;
+  return fn;
+}
+
+bool irgen::isClosureContextDestroyedDirectly(IRGenModule &IGM,
+                                              CanSILFunctionType fnType) {
+  return fnType->isNoncopyable() &&
+         IGM.Context.LangOpts.hasFeature(Feature::Embedded);
+}
+
+void irgen::emitDestroyEmbeddedNoncopyableClosureContext(IRGenFunction &IGF,
+                                                         llvm::Value *context) {
+  auto &IGM = IGF.IGM;
+  assert(IGM.Context.LangOpts.hasFeature(Feature::Embedded));
+
+  // A closure without captures can have a null context.
+  if (isa<llvm::ConstantPointerNull>(context))
+    return;
+
+  // The helper is the same in every module, so the linker can pick any copy.
+  llvm::Type *argTys[] = {IGM.RefCountedPtrTy};
+  auto *helper = IGM.getOrCreateHelperFunction(
+      "__swift_destroy_noncopyable_closure_context", IGM.VoidTy, argTys,
+      [&](IRGenFunction &helperIGF) {
+        auto &Builder = helperIGF.Builder;
+        llvm::Value *object = &*helperIGF.CurFn->arg_begin();
+
+        auto *destroyBB = helperIGF.createBasicBlock("destroy");
+        auto *doneBB = helperIGF.createBasicBlock("done");
+        auto *isNull = Builder.CreateIsNull(object);
+        Builder.CreateCondBr(isNull, doneBB, destroyBB);
+
+        // An Embedded heap object's metadata holds the destructor right after
+        // the superclass pointer. Call it the way that the runtime does when
+        // it releases the last reference, but don't touch the reference count:
+        // the context belongs to the closure alone, and a stack-allocated one
+        // must not be deallocated.
+        Builder.emitBlock(destroyBB);
+        Address metadataSlot(object, IGM.PtrTy, IGM.getPointerAlignment());
+        llvm::Value *metadata = Builder.CreateLoad(metadataSlot);
+        auto metadataAuthInfo = PointerAuthInfo::emit(
+            helperIGF, IGM.getOptions().PointerAuth.EmbeddedHeapObjectMetadata,
+            metadataSlot.getAddress(), PointerAuthEntity());
+        if (metadataAuthInfo)
+          metadata = emitPointerAuthAuth(helperIGF, metadata, metadataAuthInfo);
+        auto destructorSlot = helperIGF.emitAddressAtOffset(
+            metadata, Offset(IGM.getPointerSize()), IGM.PtrTy,
+            IGM.getPointerAlignment());
+        llvm::Value *destructor = Builder.CreateLoad(destructorSlot);
+        auto destructorAuthInfo = PointerAuthInfo::emit(
+            helperIGF, IGM.getOptions().PointerAuth.HeapDestructors,
+            destructorSlot.getAddress(),
+            PointerAuthEntity::Special::HeapDestructor);
+        auto attrs = IGM.constructInitialAttributes();
+        IGM.addSwiftSelfAttributes(attrs, 0);
+        Signature signature(IGM.DeallocatingDtorTy, attrs, IGM.SwiftCC);
+        auto destructorFn = FunctionPointer::createSigned(
+            FunctionPointer::Kind::Function, destructor, destructorAuthInfo,
+            signature);
+        auto *call = Builder.CreateCall(destructorFn, {object});
+        call->setDoesNotThrow();
+        Builder.CreateBr(doneBB);
+
+        Builder.emitBlock(doneBB);
+        Builder.CreateRetVoid();
+      },
+      /*setIsNoInline=*/true);
+
+  auto *call = IGF.Builder.CreateCallWithoutDbgLoc(
+      cast<llvm::Function>(helper)->getFunctionType(), helper, {context});
+  call->setDoesNotThrow();
+}
+
 /// Create the destructor function for a layout.
 /// TODO: give this some reasonable name and possibly linkage.
-static llvm::Function *createDtorFn(IRGenModule &IGM,
-                                    const HeapLayout &layout) {
-  llvm::Function *fn =
-    llvm::Function::Create(IGM.DeallocatingDtorTy,
-                           llvm::Function::PrivateLinkage,
-                           "objectdestroy", &IGM.Module);
+static llvm::Function *createDtorFn(IRGenModule &IGM, const HeapLayout &layout,
+                                    std::optional<uint64_t> mallocTypeId,
+                                    const llvm::Twine &layoutName,
+                                    const llvm::BitVector &unownedFields,
+                                    bool isStackAllocated) {
+  llvm::Function *fn = llvm::Function::Create(
+      IGM.DeallocatingDtorTy, llvm::Function::InternalLinkage,
+      "__swift_" + layoutName + "_destructor", &IGM.Module);
   auto attrs = IGM.constructInitialAttributes();
   IGM.addSwiftSelfAttributes(attrs, 0);
   fn->setAttributes(attrs);
@@ -459,13 +679,20 @@ static llvm::Function *createDtorFn(IRGenModule &IGM,
     if (field.isTriviallyDestroyable())
       continue;
 
+    if (!unownedFields.empty() && unownedFields.test(i))
+      continue;
+
     field.getType().destroy(
         IGF, field.project(IGF, structAddr, offsets), fieldTy,
         true /*Called from metadata constructors: must be outlined*/);
   }
 
-  emitDeallocateHeapObject(IGF, &*fn->arg_begin(), offsets.getSize(),
-                           offsets.getAlignMask());
+  // The caller is responsible for deallocating the stack slot, destruction in
+  // such cases is decoupled from deallocation.
+  if (!isStackAllocated)
+    emitDeallocateHeapObject(IGF, &*fn->arg_begin(), offsets.getSize(),
+                             offsets.getAlignMask(), mallocTypeId);
+
   IGF.Builder.CreateRetVoid();
 
   return fn;
@@ -554,26 +781,127 @@ static llvm::Constant *buildPrivateMetadata(IRGenModule &IGM,
                                                       indices);
 }
 
-llvm::Constant *
-HeapLayout::getPrivateMetadata(IRGenModule &IGM,
-                               llvm::Constant *captureDescriptor) const {
-  if (!privateMetadata)
-    privateMetadata = buildPrivateMetadata(IGM, *this, createDtorFn(IGM, *this),
-                                           captureDescriptor,
-                                           MetadataKind::HeapLocalVariable);
+llvm::Constant *HeapLayout::getPrivateMetadata(
+    IRGenModule &IGM, llvm::Constant *captureDescriptor,
+    std::optional<uint64_t> mallocTypeId, const llvm::Twine &name,
+    const llvm::BitVector &unownedFields, bool isStackAllocated,
+    bool trapsOnDestroy) const {
+  if (!privateMetadata) {
+    llvm::Function *dtorFn;
+    if (trapsOnDestroy) {
+      dtorFn = IGM.getExactlyOnceClosureDestructor();
+    } else {
+      dtorFn = createDtorFn(IGM, *this, mallocTypeId, name, unownedFields,
+                            isStackAllocated);
+      privateDestructor = dtorFn;
+    }
+    privateMetadata = buildPrivateMetadata(
+        IGM, *this, dtorFn, captureDescriptor, MetadataKind::HeapLocalVariable);
+  }
   return privateMetadata;
 }
 
-llvm::Value *IRGenFunction::emitUnmanagedAlloc(const HeapLayout &layout,
-                                               const llvm::Twine &name,
-                                           llvm::Constant *captureDescriptor,
-                                           const HeapNonFixedOffsets *offsets) {
+std::optional<uint64_t>
+HeapLayout::computeTypedMallocTypeDescriptor(IRGenModule &IGM,
+                                             bool isAllocation) const {
+  if (!isAlwaysFixedSize()) {
+    return std::nullopt;
+  }
+  llvm::SmallVector<SILType> storageEntries;
+
+  for (auto elType : ElementTypes) {
+    if (!elType) {
+      // FIXME: In partial function application, the bindings get stored as
+      //        opaque storage with SILType(). Can we find a way to get a proper
+      //        type mapping instead?
+      return std::nullopt;
+    }
+    storageEntries.push_back(elType.getObjectType());
+  }
+
+  return ::computeTypedMallocTypeDescriptor(IGM, HeapHeaderKind::Swift,
+                                            storageEntries, isAllocation);
+}
+
+/// Emit a static initializer that makes the runtime initialize the header of
+/// the shared context of exactly-once closures.
+static void emitExactlyOnceSharedContextInitializer(
+    IRGenModule &IGM, llvm::GlobalVariable *context, llvm::Constant *metadata) {
+  auto *fn = llvm::Function::Create(
+      llvm::FunctionType::get(IGM.VoidTy, /*isVarArg=*/false),
+      llvm::GlobalValue::PrivateLinkage,
+      "__swift_exactly_once_closure_context_init", &IGM.Module);
+  fn->setAttributes(IGM.constructInitialAttributes());
+  fn->setCallingConv(IGM.DefaultCC);
+  IGM.setColocateMetadataSection(fn);
+
+  IRGenFunction IGF(IGM, fn);
+  if (IGM.DebugInfo)
+    IGM.DebugInfo->emitArtificialFunction(IGF, fn);
+
+  /// swift_initStackObject sets the metadata and the ref-count field the way that
+  /// the running runtime requires, and the object it initializes is never freed,
+  /// so it is appropriate for an object that is not heap allocated.
+  IGF.Builder.CreateCall(IGM.getInitStackObjectFunctionPointer(),
+                         {metadata, context});
+  IGF.Builder.CreateRetVoid();
+
+  // Initialize the context before the C++ global constructors in this module
+  // run, in case they use it. Global constructors in other object files might
+  // still run first.
+  IGM.addStaticInitializer(fn);
+}
+
+llvm::Constant *IRGenModule::getAddrOfExactlyOnceSharedContext() {
+  if (ExactlyOnceSharedContext)
+    return ExactlyOnceSharedContext;
+
+  // Reuse the metadata that the contexts of exactly-once closures with
+  // captures have, because it has the destructor that traps.
+  HeapLayout layout(*this, LayoutStrategy::Optimal, {}, {});
+  auto *metadata = layout.getPrivateMetadata(
+      *this, llvm::ConstantPointerNull::get(CaptureDescriptorPtrTy),
+      /*mallocTypeId=*/std::nullopt, "exactly_once_closure",
+      /*unownedFields=*/{}, /*isStackAllocated=*/false,
+      /*trapsOnDestroy=*/true);
+
+  // A newer runtime might change the layout of the ref-count field. Run a
+  // global ctor that will call into the runtime to initialize the object
+  // with an appropriate ref-count value. In Embedded Swift the field can just
+  // be initialized with a known value at compile time since the runtime is
+  // linked statically.
+  bool initializeAtLoad = !Context.LangOpts.hasFeature(Feature::Embedded);
+  const uint64_t staticRefCount = initializeAtLoad ? 0 : 1;
+
+  auto *initializer = llvm::ConstantStruct::get(
+      RefCountedStructTy,
+      {metadata, llvm::ConstantInt::get(IntPtrTy, staticRefCount)});
+  auto *var =
+      new llvm::GlobalVariable(Module, RefCountedStructTy, /*isConstant=*/false,
+                               llvm::GlobalValue::InternalLinkage, initializer,
+                               "__swift_exactly_once_closure_context");
+  var->setAlignment(llvm::MaybeAlign(getPointerAlignment().getValue()));
+
+  if (initializeAtLoad)
+    emitExactlyOnceSharedContextInitializer(*this, var, metadata);
+  ExactlyOnceSharedContext = var;
+  return var;
+}
+
+llvm::Value *IRGenFunction::emitUnmanagedAlloc(
+    const HeapLayout &layout, const llvm::Twine &name,
+    llvm::Constant *captureDescriptor, const HeapNonFixedOffsets *offsets,
+    bool trapsOnDestroy) {
   if (layout.isKnownEmpty()
       && layout.isTriviallyDestroyable()) {
     return IGM.RefCountedNull;
   }
 
-  llvm::Value *metadata = layout.getPrivateMetadata(IGM, captureDescriptor);
+  auto maybeDescriptor =
+      layout.computeTypedMallocTypeDescriptor(IGM, /*isAllocation=*/true);
+  llvm::Value *metadata = layout.getPrivateMetadata(
+      IGM, captureDescriptor, maybeDescriptor, name, /*unownedFields=*/{},
+      /*isStackAllocated=*/false, trapsOnDestroy);
   llvm::Value *size, *alignMask;
   if (offsets) {
     size = offsets->getSize();
@@ -583,13 +911,25 @@ llvm::Value *IRGenFunction::emitUnmanagedAlloc(const HeapLayout &layout,
     alignMask = layout.emitAlignMask(IGM);
   }
 
-  return emitAllocObjectCall(metadata, size, alignMask, name);
+  return emitAllocObjectCall(metadata, size, alignMask, maybeDescriptor, name);
 }
 
 namespace {
   class BuiltinNativeObjectTypeInfo
     : public HeapTypeInfo<BuiltinNativeObjectTypeInfo> {
   public:
+    void printForAbstractTypeLayoutInfo(
+        IRGenModule &IGM, llvm::raw_ostream &OS,
+        unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this);
+    }
+
+    std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+    createSerializableHiddenTypeInfoRepresentation(
+        IRGenModule &) const override {
+      unsupportedSerializableHiddenTypeInfoRepresentation();
+    }
+
     BuiltinNativeObjectTypeInfo(llvm::PointerType *storage,
                                  Size size, SpareBitVector spareBits,
                                  Alignment align)
@@ -751,8 +1091,8 @@ llvm::Value *IRGenFunction::getReferenceStorageExtraInhabitantIndex(Address src,
   llvm::Value *ptr = Builder.CreateLoad(src);
   llvm::Value *isNull = Builder.CreateIsNull(ptr);
   llvm::Value *result =
-    Builder.CreateSelect(isNull, Builder.getInt32(0),
-                         llvm::ConstantInt::getSigned(IGM.Int32Ty, -1));
+      Builder.CreateSelect(isNull, Builder.getInt32(0),
+                           llvm::ConstantInt::getAllOnesValue(IGM.Int32Ty));
   return result;
 }
 
@@ -877,7 +1217,7 @@ static void emitUnaryRefCountCall(IRGenFunction &IGF,
                         ? IGF.IGM.VoidTy
                         : value->getType();
     fnType = llvm::FunctionType::get(resultTy, value->getType(), false);
-    fn = llvm::ConstantExpr::getBitCast(fn, fnType->getPointerTo());
+    fn = llvm::ConstantExpr::getBitCast(fn, IGF.IGM.PtrTy);
   }
 
   // Emit the call.
@@ -909,7 +1249,7 @@ static void emitCopyLikeCall(IRGenFunction &IGF,
     auto resultTy = fnType->getReturnType() == IGF.IGM.VoidTy ? IGF.IGM.VoidTy
                                                               : dest->getType();
     fnType = llvm::FunctionType::get(resultTy, paramTypes, false);
-    fn = llvm::ConstantExpr::getBitCast(fn, fnType->getPointerTo());
+    fn = llvm::ConstantExpr::getBitCast(fn, IGF.IGM.PtrTy);
   }
 
   // Emit the call.
@@ -941,7 +1281,7 @@ static llvm::Value *emitLoadWeakLikeCall(IRGenFunction &IGF,
   if (resultType != fnType->getReturnType()) {
     llvm::Type *paramTypes[] = { addr->getType() };
     fnType = llvm::FunctionType::get(resultType, paramTypes, false);
-    fn = llvm::ConstantExpr::getBitCast(fn, fnType->getPointerTo());
+    fn = llvm::ConstantExpr::getBitCast(fn, IGF.IGM.PtrTy);
   }
 
   // Emit the call.
@@ -974,7 +1314,7 @@ static void emitStoreWeakLikeCall(IRGenFunction &IGF,
     auto resultTy = fnType->getReturnType() == IGF.IGM.VoidTy ? IGF.IGM.VoidTy
                                                               : addr->getType();
     fnType = llvm::FunctionType::get(resultTy, paramTypes, false);
-    fn = llvm::ConstantExpr::getBitCast(fn, fnType->getPointerTo());
+    fn = llvm::ConstantExpr::getBitCast(fn, IGF.IGM.PtrTy);
   }
 
   // Emit the call.
@@ -997,11 +1337,16 @@ void IRGenFunction::emitNativeStrongRetain(llvm::Value *value,
     value = Builder.CreateBitCast(value, IGM.RefCountedPtrTy);
 
   // Emit the call.
-  llvm::CallInst *call = Builder.CreateCall(
-      (atomicity == Atomicity::Atomic)
-          ? IGM.getNativeStrongRetainFunctionPointer()
-          : IGM.getNativeNonAtomicStrongRetainFunctionPointer(),
-      value);
+  FunctionPointer function;
+  if (atomicity == Atomicity::Atomic &&
+      IGM.TargetInfo.HasSwiftSwiftDirectRuntimeLibrary &&
+      getOptions().EnableSwiftDirectRetainRelease)
+    function = IGM.getNativeStrongRetainDirectFunctionPointer();
+  else if (atomicity == Atomicity::Atomic)
+    function = IGM.getNativeStrongRetainFunctionPointer();
+  else
+    function = IGM.getNativeNonAtomicStrongRetainFunctionPointer();
+  llvm::CallInst *call = Builder.CreateCall(function, value);
   call->setDoesNotThrow();
   call->addParamAttr(0, llvm::Attribute::Returned);
 }
@@ -1257,10 +1602,32 @@ void IRGenFunction::emitNativeStrongRelease(llvm::Value *value,
                                             Atomicity atomicity) {
   if (doesNotRequireRefCounting(value))
     return;
-  emitUnaryRefCountCall(*this, (atomicity == Atomicity::Atomic)
-                                   ? IGM.getNativeStrongReleaseFn()
-                                   : IGM.getNativeNonAtomicStrongReleaseFn(),
-                        value);
+  llvm::Constant *function;
+  if (atomicity == Atomicity::Atomic &&
+      IGM.TargetInfo.HasSwiftSwiftDirectRuntimeLibrary &&
+      getOptions().EnableSwiftDirectRetainRelease)
+    function = IGM.getNativeStrongReleaseDirectFn();
+  else if (atomicity == Atomicity::Atomic)
+    function = IGM.getNativeStrongReleaseFn();
+  else
+    function = IGM.getNativeNonAtomicStrongReleaseFn();
+  emitUnaryRefCountCall(*this, function, value);
+}
+
+void IRGenFunction::emitReleaseBox(llvm::Value *value) {
+  if (doesNotRequireRefCounting(value))
+    return;
+  emitUnaryRefCountCall(*this, IGM.getReleaseBoxFn(), value);
+}
+
+void IRGenFunction::emitReleaseBoxTyped(llvm::Value *value,
+                                        llvm::Value *typeDescriptor) {
+  if (doesNotRequireRefCounting(value))
+    return;
+  auto *call = Builder.CreateCall(IGM.getReleaseBoxTypedFunctionPointer(),
+                                  {value, typeDescriptor});
+  call->setCallingConv(IGM.DefaultCC);
+  call->addFnAttr(llvm::Attribute::NoUnwind);
 }
 
 void IRGenFunction::emitNativeSetDeallocating(llvm::Value *value) {
@@ -1353,20 +1720,30 @@ void IRGenFunction::emitUnknownStrongRelease(llvm::Value *value,
 
 void IRGenFunction::emitBridgeStrongRetain(llvm::Value *value,
                                            Atomicity atomicity) {
-  emitUnaryRefCountCall(*this,
-                        (atomicity == Atomicity::Atomic)
-                            ? IGM.getBridgeObjectStrongRetainFn()
-                            : IGM.getNonAtomicBridgeObjectStrongRetainFn(),
-                        value);
+  llvm::Constant *function;
+  if (atomicity == Atomicity::Atomic &&
+      IGM.TargetInfo.HasSwiftSwiftDirectRuntimeLibrary &&
+      getOptions().EnableSwiftDirectRetainRelease)
+    function = IGM.getBridgeObjectStrongRetainDirectFn();
+  else if (atomicity == Atomicity::Atomic)
+    function = IGM.getBridgeObjectStrongRetainFn();
+  else
+    function = IGM.getNonAtomicBridgeObjectStrongRetainFn();
+  emitUnaryRefCountCall(*this, function, value);
 }
 
 void IRGenFunction::emitBridgeStrongRelease(llvm::Value *value,
                                             Atomicity atomicity) {
-  emitUnaryRefCountCall(*this,
-                        (atomicity == Atomicity::Atomic)
-                            ? IGM.getBridgeObjectStrongReleaseFn()
-                            : IGM.getNonAtomicBridgeObjectStrongReleaseFn(),
-                        value);
+  llvm::Constant *function;
+  if (atomicity == Atomicity::Atomic &&
+      IGM.TargetInfo.HasSwiftSwiftDirectRuntimeLibrary &&
+      getOptions().EnableSwiftDirectRetainRelease)
+    function = IGM.getBridgeObjectStrongReleaseDirectFn();
+  else if (atomicity == Atomicity::Atomic)
+    function = IGM.getBridgeObjectStrongReleaseFn();
+  else
+    function = IGM.getNonAtomicBridgeObjectStrongReleaseFn();
+  emitUnaryRefCountCall(*this, function, value);
 }
 
 void IRGenFunction::emitErrorStrongRetain(llvm::Value *value) {
@@ -1436,17 +1813,20 @@ emitIsUniqueCall(llvm::Value *value, ReferenceCounting style, SourceLoc loc, boo
 
 llvm::Value *IRGenFunction::emitIsEscapingClosureCall(
     llvm::Value *value, SourceLoc sourceLoc, unsigned verificationType) {
-  auto loc = SILLocation::decode(sourceLoc, IGM.Context.SourceMgr);
+  auto &SM = IGM.Context.SourceMgr;
+  if (sourceLoc.isValid())
+    sourceLoc = getLocInOutermostSourceFile(SM, sourceLoc);
+  auto loc = SILLocation::decode(sourceLoc, SM);
   auto line = llvm::ConstantInt::get(IGM.Int32Ty, loc.line);
   auto col = llvm::ConstantInt::get(IGM.Int32Ty, loc.column);
 
-  // Only output the filepath in debug mode. It is going to leak into the
+  // Only output the file ID in debug mode. It is going to leak into the
   // executable. This is the same behavior as asserts.
-  auto filename = IGM.IRGen.Opts.shouldOptimize()
-                      ? IGM.getAddrOfGlobalString("")
-                      : IGM.getAddrOfGlobalString(loc.filename);
-  auto filenameLength =
-      llvm::ConstantInt::get(IGM.Int32Ty, loc.filename.size());
+  bool shouldOptimize = IGM.IRGen.Opts.shouldOptimize();
+  std::string fileID =
+      shouldOptimize ? "" : IGM.getFileIDString(loc.filename);
+  auto filename = IGM.getAddrOfGlobalString(fileID);
+  auto filenameLength = llvm::ConstantInt::get(IGM.Int32Ty, fileID.size());
   auto type = llvm::ConstantInt::get(IGM.Int32Ty, verificationType);
   llvm::CallInst *call = Builder.CreateCall(
       IGM.getIsEscapingClosureAtFileLocationFunctionPointer(),
@@ -1487,6 +1867,18 @@ public:
 /// Common implementation for empty box type info.
 class EmptyBoxTypeInfo final : public BoxTypeInfo {
 public:
+  void printForAbstractTypeLayoutInfo(
+      IRGenModule &IGM, llvm::raw_ostream &OS,
+      unsigned indentation) const override {
+    printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this);
+  }
+
+  std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+  createSerializableHiddenTypeInfoRepresentation(
+      IRGenModule &) const override {
+    unsupportedSerializableHiddenTypeInfoRepresentation();
+  }
+
   EmptyBoxTypeInfo(IRGenModule &IGM) : BoxTypeInfo(IGM) {}
 
   OwnedAddress
@@ -1515,6 +1907,18 @@ public:
 /// Common implementation for non-fixed box type info.
 class NonFixedBoxTypeInfo final : public BoxTypeInfo {
 public:
+  void printForAbstractTypeLayoutInfo(
+      IRGenModule &IGM, llvm::raw_ostream &OS,
+      unsigned indentation) const override {
+    printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this);
+  }
+
+  std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+  createSerializableHiddenTypeInfoRepresentation(
+      IRGenModule &) const override {
+    unsupportedSerializableHiddenTypeInfoRepresentation();
+  }
+
   NonFixedBoxTypeInfo(IRGenModule &IGM) : BoxTypeInfo(IGM) {}
 
   OwnedAddress
@@ -1527,9 +1931,9 @@ public:
     // Use the runtime to allocate a box of the appropriate size.
     auto metadata = IGF.emitTypeMetadataRefForLayout(boxedType);
     llvm::Value *box, *address;
-    IGF.emitAllocBoxCall(metadata, box, address);
-    address = IGF.Builder.CreateBitCast(address,
-                                        ti.getStorageType()->getPointerTo());
+    IGF.emitAllocBoxCall(metadata, /*mallocTypeId*/ std::nullopt, box,
+                         address);
+    address = IGF.Builder.CreateBitCast(address, IGF.IGM.PtrTy);
     return {ti.getAddressForPointer(address), box};
   }
 
@@ -1546,8 +1950,7 @@ public:
     auto &ti = IGF.getTypeInfo(boxedType);
     auto metadata = IGF.emitTypeMetadataRefForLayout(boxedType);
     llvm::Value *address = IGF.emitProjectBoxCall(box, metadata);
-    address = IGF.Builder.CreateBitCast(address,
-                                        ti.getStorageType()->getPointerTo());
+    address = IGF.Builder.CreateBitCast(address, IGF.IGM.PtrTy);
     return ti.getAddressForPointer(address);
   }
 };
@@ -1575,27 +1978,9 @@ public:
     // Allocate a new object using the layout.
     auto boxedInterfaceType = boxedType;
     if (env) {
-      boxedInterfaceType = boxedType.mapTypeOutOfContext();
+      boxedInterfaceType = boxedType.mapTypeOutOfEnvironment();
     }
 
-    {
-      // FIXME: This seems wrong. We used to just mangle opened archetypes as
-      // their interface type. Let's make that explicit now.
-      auto astType = boxedInterfaceType.getASTType();
-      astType =
-          astType
-              .transformRec([](Type t) -> std::optional<Type> {
-                if (auto *openedExistential = t->getAs<ExistentialArchetypeType>()) {
-                  auto &ctx = openedExistential->getASTContext();
-                  return ctx.TheSelfType;
-                }
-                return std::nullopt;
-              })
-              ->getCanonicalType();
-      boxedInterfaceType = SILType::getPrimitiveType(
-          astType, boxedInterfaceType.getCategory());
-    }
-    
     auto boxDescriptor = IGF.IGM.getAddrOfBoxDescriptor(
         boxedInterfaceType,
         env ? env->getGenericSignature().getCanonicalSignature()
@@ -1619,8 +2004,10 @@ public:
   const override {
     auto size = layout.emitSize(IGF.IGM);
     auto alignMask = layout.emitAlignMask(IGF.IGM);
-
-    emitDeallocateUninitializedHeapObject(IGF, box, size, alignMask);
+    auto maybeDescriptor = layout.computeTypedMallocTypeDescriptor(
+        IGF.IGM, /*isAllocation=*/false);
+    emitDeallocateUninitializedHeapObject(IGF, box, size, alignMask,
+                                          maybeDescriptor);
   }
 
   Address
@@ -1641,6 +2028,18 @@ static HeapLayout getHeapLayoutForSingleTypeInfo(IRGenModule &IGM,
 /// Common implementation for POD boxes of a known stride and alignment.
 class PODBoxTypeInfo final : public FixedBoxTypeInfoBase {
 public:
+  void printForAbstractTypeLayoutInfo(
+      IRGenModule &IGM, llvm::raw_ostream &OS,
+      unsigned indentation) const override {
+    printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this);
+  }
+
+  std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+  createSerializableHiddenTypeInfoRepresentation(
+      IRGenModule &) const override {
+    unsupportedSerializableHiddenTypeInfoRepresentation();
+  }
+
   PODBoxTypeInfo(IRGenModule &IGM, Size stride, Alignment alignment)
     : FixedBoxTypeInfoBase(IGM, getHeapLayoutForSingleTypeInfo(IGM,
                              IGM.getOpaqueStorageTypeInfo(stride, alignment))) {
@@ -1650,6 +2049,18 @@ public:
 /// Common implementation for single-refcounted boxes.
 class SingleRefcountedBoxTypeInfo final : public FixedBoxTypeInfoBase {
 public:
+  void printForAbstractTypeLayoutInfo(
+      IRGenModule &IGM, llvm::raw_ostream &OS,
+      unsigned indentation) const override {
+    printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this);
+  }
+
+  std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+  createSerializableHiddenTypeInfoRepresentation(
+      IRGenModule &) const override {
+    unsupportedSerializableHiddenTypeInfoRepresentation();
+  }
+
   SingleRefcountedBoxTypeInfo(IRGenModule &IGM, ReferenceCounting refcounting)
     : FixedBoxTypeInfoBase(IGM, getHeapLayoutForSingleTypeInfo(IGM,
                                    IGM.getReferenceObjectTypeInfo(refcounting)))
@@ -1689,6 +2100,18 @@ class FixedBoxTypeInfo final : public FixedBoxTypeInfoBase {
   }
 
 public:
+  void printForAbstractTypeLayoutInfo(
+      IRGenModule &IGM, llvm::raw_ostream &OS,
+      unsigned indentation) const override {
+    printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this);
+  }
+
+  std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+  createSerializableHiddenTypeInfoRepresentation(
+      IRGenModule &) const override {
+    unsupportedSerializableHiddenTypeInfoRepresentation();
+  }
+
   FixedBoxTypeInfo(IRGenModule &IGM, SILBoxType *T)
     : FixedBoxTypeInfoBase(IGM, getHeapLayout(IGM, T))
   {}
@@ -1839,13 +2262,11 @@ Address irgen::emitAllocateExistentialBoxInBuffer(
   OwnedAddress owned = boxTI.allocate(IGF, env, boxType, name);
   Explosion box;
   box.add(owned.getOwner());
-  boxTI.initialize(IGF, box,
-                   Address(IGF.Builder.CreateBitCast(
-                               destBuffer.getAddress(),
-                               owned.getOwner()->getType()->getPointerTo()),
-                           owned.getOwner()->getType(),
-                           destBuffer.getAlignment()),
-                   isOutlined);
+  boxTI.initialize(
+      IGF, box,
+      Address(IGF.Builder.CreateBitCast(destBuffer.getAddress(), IGF.IGM.PtrTy),
+              owned.getOwner()->getType(), destBuffer.getAlignment()),
+      isOutlined);
   return owned.getAddress();
 }
 
@@ -1930,7 +2351,7 @@ llvm::Value *IRGenFunction::getDynamicSelfMetadata() {
                       ? std::next(llvm::BasicBlock::iterator(
                             cast<llvm::Instruction>(SelfValue)))
                       : CurFn->getEntryBlock().begin();
-  Builder.SetInsertPoint(&CurFn->getEntryBlock(), insertPt);
+  Builder.SetInsertPoint(insertPt);
   // Do not inherit the debug location of this insertion point, it could be
   // anything (e.g. the location of a dbg.declare).
   Builder.SetCurrentDebugLocation(llvm::DebugLoc());
@@ -1958,8 +2379,7 @@ llvm::Value *IRGenFunction::getDynamicSelfMetadata() {
 llvm::Value *irgen::emitLoadOfObjCHeapMetadataRef(IRGenFunction &IGF,
                                                   llvm::Value *object) {
   if (IGF.IGM.TargetInfo.hasISAMasking()) {
-    object = IGF.Builder.CreateBitCast(object,
-                                       IGF.IGM.IntPtrTy->getPointerTo());
+    object = IGF.Builder.CreateBitCast(object, IGF.IGM.PtrTy);
     llvm::Value *metadata = IGF.Builder.CreateLoad(
         Address(object, IGF.IGM.IntPtrTy, IGF.IGM.getPointerAlignment()));
     llvm::Value *mask = IGF.Builder.CreateLoad(IGF.IGM.getAddrOfObjCISAMask());
@@ -1969,8 +2389,7 @@ llvm::Value *irgen::emitLoadOfObjCHeapMetadataRef(IRGenFunction &IGF,
   } else if (IGF.IGM.TargetInfo.hasOpaqueISAs()) {
     return emitHeapMetadataRefForUnknownHeapObject(IGF, object);
   } else {
-    object = IGF.Builder.CreateBitCast(object,
-                                  IGF.IGM.TypeMetadataPtrTy->getPointerTo());
+    object = IGF.Builder.CreateBitCast(object, IGF.IGM.PtrTy);
     llvm::Value *metadata = IGF.Builder.CreateLoad(Address(
         object, IGF.IGM.TypeMetadataPtrTy, IGF.IGM.getPointerAlignment()));
     return metadata;
@@ -2011,7 +2430,7 @@ llvm::Value *irgen::emitHeapMetadataRefForHeapObject(IRGenFunction &IGF,
                                                      llvm::Value *object,
                                                      CanType objectType,
                                                      bool suppressCast) {
-  ClassDecl *theClass = objectType.getClassOrBoundGenericClass();
+  ClassDecl *theClass = objectType.getClassDecl();
   if ((theClass && isKnownNotTaggedPointer(IGF.IGM, theClass)) ||
       !IGF.IGM.ObjCInterop) {
     auto isaEncoding = getIsaEncodingForType(IGF.IGM, objectType);
@@ -2095,6 +2514,16 @@ llvm::Value *irgen::emitDynamicTypeOfHeapObject(IRGenFunction &IGF,
                                                 MetatypeRepresentation repr,
                                                 SILType objectType,
                                                 bool allowArtificialSubclasses){
+  // C++ foreign reference types are imported as classes, but their instances
+  // are plain C++ objects with no isa header.
+  if (auto theClass = objectType.getClassDecl()) {
+    if (theClass->isForeignReferenceType()) {
+      assert(repr == MetatypeRepresentation::Thick &&
+             "foreign reference types have no ObjC class object");
+      return IGF.emitTypeMetadataRef(objectType.getASTType());
+    }
+  }
+
   switch (auto isaEncoding =
             getIsaEncodingForType(IGF.IGM, objectType.getASTType())) {
   case IsaEncoding::Pointer:
@@ -2128,7 +2557,7 @@ IsaEncoding irgen::getIsaEncodingForType(IRGenModule &IGM,
 
   // This needs to be kept up-to-date with hasKnownSwiftMetadata.
 
-  if (auto theClass = type->getClassOrBoundGenericClass()) {
+  if (auto theClass = type->getClassDecl()) {
     // We can access the isas of pure Swift classes directly.
     if (!theClass->checkAncestry(AncestryFlags::ClangImported))
       return IsaEncoding::Pointer;
@@ -2156,4 +2585,145 @@ IsaEncoding irgen::getIsaEncodingForType(IRGenModule &IGM,
   // Non-class heap objects should be pure Swift, so we can access their isas
   // directly.
   return IsaEncoding::Pointer;
+}
+
+namespace {
+uint64_t getTypedMemoryDescriptorStableSipHash(StringRef Str) {
+  static const uint8_t K[16] = {0xb5, 0xd4, 0xc9, 0xeb, 0x79, 0x10, 0x4a, 0x79,
+                                0x6f, 0xec, 0x8b, 0x1b, 0x42, 0x87, 0x81, 0xd4};
+
+  uint8_t RawHashBytes[8];
+  getSipHash_2_4_64(arrayRefFromStringRef(Str), K, RawHashBytes);
+  return llvm::support::endian::read64le(RawHashBytes);
+}
+} // namespace
+
+std::optional<uint64_t> irgen::computeTypedMallocTypeDescriptor(
+    IRGenModule &IGM, HeapHeaderKind header,
+    llvm::SmallVectorImpl<SILType> &fieldTypes, bool isAllocation,
+    TypedMemoryCallsiteFlags callsiteFlags,
+    ArrayRef<SILType> tailElementTypes) {
+  if (!IGM.isTypedAllocationAvailable()) {
+    return std::nullopt;
+  }
+
+  llvm::SmallVector<SILType, 8> storageEntries;
+  auto rawPointerType = SILType::getRawPointerType(IGM.Context);
+  switch (header) {
+  case HeapHeaderKind::None:
+    break;
+  case HeapHeaderKind::ObjC:
+    storageEntries.push_back(rawPointerType);
+    break;
+  case HeapHeaderKind::Swift:
+    storageEntries.push_back(rawPointerType);
+    storageEntries.push_back(rawPointerType);
+    break;
+  }
+  storageEntries.append(fieldTypes.begin(), fieldTypes.end());
+
+  llvm::SmallVector<LayoutSemanticsSpan, 4> layoutProperties;
+  uint64_t offset = 0;
+  for (auto fieldType : storageEntries) {
+    auto &fieldTI = IGM.getTypeInfo(fieldType);
+    auto *fieldTLE =
+        fieldTI.buildTypeLayoutEntry(IGM, fieldType, /*useStructLayouts*/ true);
+
+    if (!fieldTLE->isFixedSize(IGM)) {
+      return std::nullopt;
+    }
+
+    if (offset) {
+      uint64_t alignmentMask = fieldTLE->fixedAlignment(IGM)->getMaskValue();
+      uint64_t alignedOffset = offset + alignmentMask;
+      alignedOffset &= ~alignmentMask;
+      if (alignedOffset > offset) {
+        layoutProperties.push_back({offset, alignedOffset - offset,
+                                    TypedMemoryLayoutSemantics::GenericData});
+        offset = alignedOffset;
+      }
+    }
+
+    if (!fieldTLE->computeLayoutSemantics(IGM, /*currentOffset=*/offset,
+                                          layoutProperties)) {
+      return std::nullopt;
+    }
+
+    offset += fieldTLE->fixedSize(IGM)->getValue();
+  }
+
+  // The tail element types form a union: they all start at the same offset,
+  // aligned for all of them.
+  llvm::SmallVector<TypeLayoutEntry *, 4> tailElementTLEs;
+  uint64_t unionAlignmentMask = 0, unionSize = 0;
+  for (auto tailElementType : tailElementTypes) {
+    auto &tailElementTI = IGM.getTypeInfo(tailElementType);
+    auto *tailElementTLE =
+        tailElementTI.buildTypeLayoutEntry(IGM, tailElementType,
+                                           /*useStructLayouts*/ true);
+    if (!tailElementTLE->isFixedSize(IGM)) {
+      return std::nullopt;
+    }
+    tailElementTLEs.push_back(tailElementTLE);
+    unionAlignmentMask =
+        std::max(unionAlignmentMask,
+                 tailElementTLE->fixedAlignment(IGM)->getMaskValue());
+    unionSize = std::max(unionSize, tailElementTLE->fixedSize(IGM)->getValue());
+  }
+  uint64_t unionOffset = (offset + unionAlignmentMask) & ~unionAlignmentMask;
+  if (unionOffset > offset) {
+    layoutProperties.push_back({offset, unionOffset - offset,
+                                TypedMemoryLayoutSemantics::GenericData});
+  }
+  for (auto *tailElementTLE : tailElementTLEs) {
+    if (!tailElementTLE->computeLayoutSemantics(IGM, unionOffset,
+                                                layoutProperties)) {
+      return std::nullopt;
+    }
+  }
+  offset = unionOffset + unionSize;
+
+  llvm::stable_sort(layoutProperties,
+                    [&](LayoutSemanticsSpan L, LayoutSemanticsSpan R) {
+                      return L.Offset < R.Offset;
+                    });
+
+  TypedMemoryLayoutSemantics layoutSemantics = TypedMemoryLayoutSemantics::None;
+  SmallVector<TypedMemoryLayoutSemantics> unfolded;
+  unfolded.resize(offset, TypedMemoryLayoutSemantics::None);
+  for (auto &cur : layoutProperties) {
+    for (size_t I = cur.Offset; I < cur.Offset + cur.Width; I++) {
+      unfolded[I] |= cur.Semantics;
+      layoutSemantics |= cur.Semantics;
+    }
+  }
+
+  SmallVector<LayoutSemanticsSpan> coalesced;
+  coalesced.push_back({0, 0, unfolded.front()});
+  for (size_t I = 0; I < unfolded.size(); I++) {
+    LayoutSemanticsSpan &last = coalesced.back();
+    if (unfolded[I] == last.Semantics) {
+      last.Width += 1;
+    } else {
+      coalesced.push_back({I, 1, unfolded[I]});
+    }
+  }
+
+  std::string layoutString;
+  llvm::raw_string_ostream layoutStream(layoutString);
+
+  for (auto &S : coalesced) {
+    layoutStream << "[" << S.Offset << "," << S.Width << ":"
+                 << static_cast<uint16_t>(S.Semantics) << "]";
+  }
+
+  uint64_t hash =
+      getTypedMemoryDescriptorStableSipHash(layoutString) & 0xffffffff;
+
+  uint64_t summary = 0; // Version 0
+  summary |= uint64_t(callsiteFlags) << 6; // Callsite flags
+  summary |= 2 << 10;   // Type kind: Swift
+  summary |= ((uint64_t)layoutSemantics) << 16;
+
+  return hash | (summary << 32);
 }

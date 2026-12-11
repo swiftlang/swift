@@ -1,6 +1,4 @@
-// RUN: %target-swift-emit-ir -I %S/Inputs -cxx-interoperability-mode=upcoming-swift %s -validate-tbd-against-ir=none -Xcc -fignore-exceptions | %FileCheck %s
-// RUN: %target-swift-emit-ir -I %S/Inputs -cxx-interoperability-mode=swift-5.9 %s -validate-tbd-against-ir=none -Xcc -fignore-exceptions | %FileCheck %s
-// RUN: %target-swift-emit-ir -I %S/Inputs -cxx-interoperability-mode=swift-6 %s -validate-tbd-against-ir=none -Xcc -fignore-exceptions | %FileCheck %s
+// RUN: %target-swift-emit-ir -I %S/Inputs -cxx-interoperability-mode=default %s -validate-tbd-against-ir=none -Xcc -fignore-exceptions | %FileCheck %s --check-prefixes=CHECK,CHECK-%target-ptrsize
 
 import VirtualMethods
 
@@ -22,13 +20,14 @@ d4.f()
 // CHECK: call {{.*}} @{{_ZN8Derived31fEv|"\?f@Derived3@@UEAAHXZ"}}
 // CHECK: call swiftcc {{.*}} @"$sSo8Derived4V1fs5Int32VyF"
 
-// CHECK: define {{.*}} @"$sSo8Derived4V1fs5Int32VyF"(ptr swiftself dereferenceable
-// CHECK: call {{.*}}  @{{_ZN8Derived423__synthesizedBaseCall_fEv|"\?__synthesizedBaseCall_f@Derived4@@QEAAHXZ"}}
+// CHECK-32: define {{.*}} @"$sSo8Derived4V1fs5Int32VyF"(ptr noalias swiftself align 4 dereferenceable
+// CHECK-64: define {{.*}} @"$sSo8Derived4V1fs5Int32VyF"(ptr noalias swiftself align 8 dereferenceable
+// CHECK: call {{.*}}  @{{.*}}__synthesizedBaseCall_{{.*}}
 
 // CHECK: define {{.*}}void @{{_ZN7DerivedIiE3fooEv|"\?foo@\?\$Derived@H@@UEAAXXZ"}}
-// CHECK:   call void @{{_Z21testFunctionCollectedv|"\?testFunctionCollected@@YAXXZ"}}
+// CHECK:   call void @{{.*}}testFunctionCollected
 
-// CHECK: define {{.*}}void @{{_Z21testFunctionCollectedv|"\?testFunctionCollected@@YAXXZ"}}
+// CHECK: define {{.*}}void @{{.*}}testFunctionCollected
 
 // CHECK-NOT: _ZN6UnusedIiE3fooEv
 // CHECK-NOT: "\?foo@\?\$Unused@H@@UEAAXXZ"

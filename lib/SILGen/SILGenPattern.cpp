@@ -17,6 +17,7 @@
 #include "LValue.h"
 #include "RValue.h"
 #include "SILGen.h"
+#include "SILGenDynamicCast.h"
 #include "Scope.h"
 #include "swift/AST/ASTWalker.h"
 #include "swift/AST/DiagnosticsSIL.h"
@@ -24,11 +25,9 @@
 #include "swift/AST/SILOptions.h"
 #include "swift/AST/SubstitutionMap.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/Defer.h"
 #include "swift/Basic/ProfileCounter.h"
 #include "swift/Basic/STLExtras.h"
-#include "swift/SIL/DynamicCasts.h"
 #include "swift/SIL/SILArgument.h"
 #include "swift/SIL/SILUndef.h"
 #include "swift/SIL/TypeLowering.h"
@@ -55,7 +54,7 @@ static void dumpPattern(const Pattern *p, llvm::raw_ostream &os) {
     os << '_';
     return;
   }
-  p = p->getSemanticsProvidingPattern();
+  p = p->getSemanticsProvidingPattern(/*lookThroughOpaque*/ true);
   switch (p->getKind()) {
   case PatternKind::Any:
     os << '_';
@@ -98,6 +97,7 @@ static void dumpPattern(const Pattern *p, llvm::raw_ostream &os) {
     os << (cast<BoolPattern>(p)->getValue() ? "true" : "false");
     return;
 
+  case PatternKind::Opaque:
   case PatternKind::Paren:
   case PatternKind::Typed:
   case PatternKind::Binding:
@@ -131,7 +131,9 @@ static bool isDirectlyRefutablePattern(const Pattern *p) {
   case PatternKind::Paren:
   case PatternKind::Typed:
   case PatternKind::Binding:
-    return isDirectlyRefutablePattern(p->getSemanticsProvidingPattern());
+  case PatternKind::Opaque:
+    return isDirectlyRefutablePattern(
+        p->getSemanticsProvidingPattern(/*lookThroughOpaque*/ true));
   }  
   llvm_unreachable("bad pattern");
 }
@@ -169,6 +171,8 @@ static unsigned getNumSpecializationsRecursive(const Pattern *p, unsigned n) {
   // isa and enum-element patterns are refutable, at least in theory.
   case PatternKind::Is: {
     auto isa = cast<IsPattern>(p);
+    if (isWildcardIsPattern(isa))
+      return n;
     ++n;
     if (auto sub = isa->getSubPattern())
       return getNumSpecializationsRecursive(sub, n);
@@ -192,7 +196,9 @@ static unsigned getNumSpecializationsRecursive(const Pattern *p, unsigned n) {
   case PatternKind::Paren:
   case PatternKind::Typed:
   case PatternKind::Binding:
-    return getNumSpecializationsRecursive(p->getSemanticsProvidingPattern(), n);
+  case PatternKind::Opaque:
+    return getNumSpecializationsRecursive(
+        p->getSemanticsProvidingPattern(/*lookThroughOpaque*/ true), n);
   }  
   llvm_unreachable("bad pattern");
 }
@@ -220,10 +226,13 @@ static bool isWildcardPattern(const Pattern *p) {
   case PatternKind::Expr:
   case PatternKind::Named:
     return true;
-  
+
+  // A statically-satisfied `is` that binds nothing is a wildcard too.
+  case PatternKind::Is:
+    return isWildcardIsPattern(cast<IsPattern>(p));
+
   // Non-wildcards.
   case PatternKind::Tuple:
-  case PatternKind::Is:
   case PatternKind::EnumElement:
   case PatternKind::OptionalSome:
   case PatternKind::Bool:
@@ -233,7 +242,9 @@ static bool isWildcardPattern(const Pattern *p) {
   case PatternKind::Paren:
   case PatternKind::Typed:
   case PatternKind::Binding:
-    return isWildcardPattern(p->getSemanticsProvidingPattern());
+  case PatternKind::Opaque:
+    return isWildcardPattern(
+        p->getSemanticsProvidingPattern(/*lookThroughOpaque*/ true));
   }
 
   llvm_unreachable("Unhandled PatternKind in switch.");
@@ -241,11 +252,11 @@ static bool isWildcardPattern(const Pattern *p) {
 
 /// Check to see if the given pattern is a specializing pattern,
 /// and return a semantic pattern for it.
-Pattern *getSpecializingPattern(Pattern *p) {
+static Pattern *getSpecializingPattern(Pattern *p) {
   // Empty entries are basically AnyPatterns.
   if (!p) return nullptr;
 
-  p = p->getSemanticsProvidingPattern();
+  p = p->getSemanticsProvidingPattern(/*lookThroughOpaque*/ true);
   return (isWildcardPattern(p) ? nullptr : p);
 }
 
@@ -258,7 +269,7 @@ static Pattern *getSimilarSpecializingPattern(Pattern *p, Pattern *first) {
   assert(first && getSpecializingPattern(first) == first);
 
   // Map down to the semantics-providing pattern.
-  p = p->getSemanticsProvidingPattern();
+  p = p->getSemanticsProvidingPattern(/*lookThroughOpaque*/ true);
 
   // If the patterns are exactly the same kind, we might be able to treat them
   // similarly.
@@ -292,7 +303,8 @@ static Pattern *getSimilarSpecializingPattern(Pattern *p, Pattern *first) {
     }
     return nullptr;
   }
-    
+
+  case PatternKind::Opaque:
   case PatternKind::Paren:
   case PatternKind::Binding:
   case PatternKind::Typed:
@@ -321,6 +333,9 @@ struct RowToSpecialize {
 
   /// Profile Count of hte row we intend to specialize.
   ProfileCounter Count;
+
+  /// Whether the case this row belongs to has a `where` guard.
+  bool HasGuard;
 };
 
 /// Changes that we wish to apply to a row which we have specialized.
@@ -560,6 +575,10 @@ private:
                       ConsumableManagedValue src,
                       const SpecializationHandler &handleSpec,
                       const FailureHandler &failure);
+  bool tryEmitNoncopyableIsDispatch(ArrayRef<RowToSpecialize> rows,
+                                    ConsumableManagedValue src,
+                                    const SpecializationHandler &handleSpec,
+                                    const FailureHandler &failure);
   void emitEnumElementObjectDispatch(ArrayRef<RowToSpecialize> rows,
                                      ConsumableManagedValue src,
                                      const SpecializationHandler &handleSpec,
@@ -975,9 +994,8 @@ private:
     if (IsFinalUse) {
       ArgForwarderBase::forwardIntoIrrefutable(value);
       return value;
-    } else {
-      return ArgForwarderBase::forward(value, loc);
     }
+    return ArgForwarderBase::forward(value, loc);
   }
 };
 
@@ -1145,6 +1163,19 @@ void PatternMatchEmission::emitDispatch(ClauseMatrix &clauses, ArgArray args,
         }
         if (isParentDoCatch || isDefault || caseHasExprPattern) {
           SGF.SGM.diagnose(Loc, diag::unreachable_case, isDefault);
+
+          // When a default is unreachable because a catch-all case already
+          // covers the space, also diagnose the catch-all case.
+          if (isDefault) {
+            if (auto *switchStmt = dyn_cast<SwitchStmt>(PatternMatchStmt)) {
+              for (auto *caseBlock : switchStmt->getCases()) {
+                if (caseBlock->isCatchAll()) {
+                  SGF.SGM.diagnose(caseBlock->getLoc(),
+                                   diag::default_after_catchall);
+                }
+              }
+            }
+          }
         }
       }
     }
@@ -1230,12 +1261,17 @@ bindRefutablePatterns(const ClauseRow &row, ArgArray args,
     if (!row[i]) // We use null patterns to mean artificial AnyPatterns
       continue;
 
-    Pattern *pattern = row[i]->getSemanticsProvidingPattern();
+    Pattern *pattern =
+        row[i]->getSemanticsProvidingPattern(/*lookThroughOpaque*/ true);
+
     switch (pattern->getKind()) {
     // Irrefutable patterns that we'll handle in a later pass.
     case PatternKind::Any:
       break;
     case PatternKind::Named:
+      break;
+    case PatternKind::Is:
+      assert(isWildcardIsPattern(cast<IsPattern>(pattern)));
       break;
 
     case PatternKind::Expr: {
@@ -1269,12 +1305,16 @@ void PatternMatchEmission::bindIrrefutablePatterns(const ClauseRow &row,
     if (!row[i]) // We use null patterns to mean artificial AnyPatterns
       continue;
 
-    Pattern *pattern = row[i]->getSemanticsProvidingPattern();
+    Pattern *pattern =
+        row[i]->getSemanticsProvidingPattern(/*lookThroughOpaque*/ true);
     switch (pattern->getKind()) {
     case PatternKind::Any: // We can just drop Any values.
       break;
     case PatternKind::Expr: // Ignore expression patterns, which we should have
                             // bound in an earlier pass.
+      break;
+    case PatternKind::Is:
+      assert(isWildcardIsPattern(cast<IsPattern>(pattern)));
       break;
     case PatternKind::Named: {
       NamedPattern *named = cast<NamedPattern>(pattern);
@@ -1297,12 +1337,16 @@ void PatternMatchEmission::bindIrrefutableBorrows(const ClauseRow &row,
     if (!row[i]) // We use null patterns to mean artificial AnyPatterns
       continue;
 
-    Pattern *pattern = row[i]->getSemanticsProvidingPattern();
+    Pattern *pattern =
+        row[i]->getSemanticsProvidingPattern(/*lookThroughOpaque*/ true);
     switch (pattern->getKind()) {
     case PatternKind::Any: // We can just drop Any values.
       break;
     case PatternKind::Expr: // Ignore expression patterns, which we should have
                             // bound in an earlier pass.
+      break;
+    case PatternKind::Is:
+      assert(isWildcardIsPattern(cast<IsPattern>(pattern)));
       break;
     case PatternKind::Named: {
       NamedPattern *named = cast<NamedPattern>(pattern);
@@ -1310,7 +1354,7 @@ void PatternMatchEmission::bindIrrefutableBorrows(const ClauseRow &row,
       // explicitly `borrowing`, then we can bind it as a normal copyable
       // value.
       if (named->getDecl()->getIntroducer() != VarDecl::Introducer::Borrowing
-          && !named->getType()->isNoncopyable()) {
+          && named->getType()->isCopyable()) {
         bindVariable(pattern, named->getDecl(), args[i], forIrrefutableRow,
                      hasMultipleItems);
       } else {
@@ -1334,12 +1378,17 @@ PatternMatchEmission::unbindAndEndBorrows(const ClauseRow &row,
     if (!column) // We use null patterns to mean artificial AnyPatterns
       continue;
 
-    Pattern *pattern = column->getSemanticsProvidingPattern();
+    Pattern *pattern =
+        column->getSemanticsProvidingPattern(/*lookThroughOpaque*/ true);
     switch (pattern->getKind()) {
     case PatternKind::Any: // We can just drop Any values.
       break;
     case PatternKind::Expr: // Ignore expression patterns, which we should have
                             // bound in an earlier pass.
+      break;
+    case PatternKind::Is: // A wildcard `is` binds nothing; see
+                          // isWildcardIsPattern().
+      ASSERT(isWildcardIsPattern(cast<IsPattern>(pattern)));
       break;
     case PatternKind::Named: {
       NamedPattern *named = cast<NamedPattern>(pattern);
@@ -1364,6 +1413,7 @@ static bool shouldTake(ConsumableManagedValue value, bool isIrrefutable) {
   case CastConsumptionKind::TakeOnSuccess: return isIrrefutable;
   case CastConsumptionKind::CopyOnSuccess: return false;
   case CastConsumptionKind::BorrowAlways: return false;
+  case CastConsumptionKind::TestOnly: return false;
   }
   llvm_unreachable("bad consumption kind");
 }
@@ -1376,7 +1426,7 @@ void PatternMatchEmission::bindVariable(Pattern *pattern, VarDecl *var,
   // If this binding is one of multiple patterns, each individual binding
   // will just be let, and then the chosen value will get forwarded into
   // a var box in the final shared case block.
-  bool immutable = var->isLet() || hasMultipleItems;
+  bool immutable = var->isImmutable() || hasMultipleItems;
 
   // Initialize the variable value.
   InitializationPtr init = SGF.emitInitializationForVarDecl(var, immutable);
@@ -1407,7 +1457,11 @@ void PatternMatchEmission::bindBorrow(Pattern *pattern, VarDecl *var,
   auto bindValue = value.asBorrowedOperand2(SGF, pattern).getFinalManagedValue();
 
   // Borrow bindings of copyable type should still be no-implicit-copy.
-  if (!bindValue.getType().isMoveOnly()) {
+  //
+  // If we're relying on ManualOwnership for explicit-copies enforcement,
+  // we don't need the MoveOnlyWrapper.
+  if (!bindValue.getType().isMoveOnly() &&
+      SGF.usingWrapperTypeImplicitCopyEnforcement()) {
     if (bindValue.getType().isAddress()) {
       bindValue = ManagedValue::forBorrowedAddressRValue(
         SGF.B.createCopyableToMoveOnlyWrapperAddr(pattern, bindValue.getValue()));
@@ -1432,6 +1486,12 @@ void PatternMatchEmission::bindBorrow(Pattern *pattern, VarDecl *var,
 
   SGF.VarLocs[var] = SILGenFunction::VarLoc(bindValue.getValue(),
                                             SILAccessEnforcement::Unknown);
+
+  // Rewind to the bound value's definition so the buffer's insertion-point
+  // marker dominates it, while its cleanup is still pushed after the value's.
+  SavedInsertionPointRAII savedIP(SGF.B,
+                                  bindValue.getValue()->getDefiningInstruction());
+  SGF.enterLocalVariableAddressableBufferScope(var);
 }
 
 /// Evaluate a guard expression and, if it returns false, branch to
@@ -1529,7 +1589,8 @@ void PatternMatchEmission::emitSpecializedDispatch(ClauseMatrix &clauses,
     if (caseBlock) {
       count = SGF.loadProfilerCount(caseBlock);
     }
-    rowsToSpecialize.push_back({pattern, rowIndex, irrefutable, count});
+    rowsToSpecialize.push_back({pattern, rowIndex, irrefutable, count,
+                                clauses[rowIndex].getCaseGuardExpr() != nullptr});
   };
 
   ProfileCounter defaultCaseCount = ProfileCounter();
@@ -1584,6 +1645,7 @@ void PatternMatchEmission::emitSpecializedDispatch(ClauseMatrix &clauses,
   case PatternKind::Paren:
   case PatternKind::Typed:
   case PatternKind::Binding:
+  case PatternKind::Opaque:
     llvm_unreachable("non-semantic pattern kind!");
   
   case PatternKind::Tuple:
@@ -1610,6 +1672,7 @@ getManagedSubobject(SILGenFunction &SGF, SILValue value,
   switch (consumption) {
   case CastConsumptionKind::BorrowAlways:
   case CastConsumptionKind::CopyOnSuccess:
+  case CastConsumptionKind::TestOnly:
     return {ManagedValue::forBorrowedRValue(value), consumption};
   case CastConsumptionKind::TakeAlways:
   case CastConsumptionKind::TakeOnSuccess:
@@ -1627,6 +1690,7 @@ getManagedSubobject(SILGenFunction &SGF, ManagedValue value,
   switch (consumption) {
   case CastConsumptionKind::BorrowAlways:
   case CastConsumptionKind::CopyOnSuccess:
+  case CastConsumptionKind::TestOnly:
     return {value.unmanagedBorrow(), consumption};
   case CastConsumptionKind::TakeAlways:
   case CastConsumptionKind::TakeOnSuccess: {
@@ -1794,7 +1858,8 @@ emitTupleDispatch(ArrayRef<RowToSpecialize> rows, ConsumableManagedValue src,
                                    src.getFinalConsumption());
       }
       case CastConsumptionKind::CopyOnSuccess:
-      case CastConsumptionKind::BorrowAlways: {
+      case CastConsumptionKind::BorrowAlways:
+      case CastConsumptionKind::TestOnly: {
         // We translate copy_on_success => borrow_always.
         auto memberMV = ManagedValue::forBorrowedAddressRValue(member);
         return {SGF.B.createLoadBorrow(loc, memberMV),
@@ -1855,8 +1920,25 @@ emitCastOperand(SILGenFunction &SGF, SILLocation loc,
   // temporary if necessary.
 
   // Figure out if we need the value to be in a temporary.
-  bool requiresAddress =
-    !canSILUseScalarCheckedCastInstructions(SGF.SGM.M, sourceType, targetType);
+  bool requiresAddress;
+  switch (computeCastStrategy(SGF, sourceType, targetType)) {
+  case CastStrategy::COM: {
+    ManagedValue value =
+        prepareCOMCastSource(SGF, loc, src.getFinalManagedValue());
+    if (!value.getType().isAddress()) {
+      auto temporary = SGF.emitTemporaryAllocation(loc, value.getType());
+      value = SGF.B.createStoreBorrowOrTrivial(loc, value.borrow(SGF, loc),
+                                               temporary);
+    }
+    return {value, CastConsumptionKind::CopyOnSuccess};
+  }
+  case CastStrategy::Address:
+    requiresAddress = true;
+    break;
+  case CastStrategy::Scalar:
+    requiresAddress = false;
+    break;
+  }
 
   AbstractionPattern abstraction = SGF.SGM.M.Types.getMostGeneralAbstraction();
   auto &srcAbstractTL = SGF.getTypeLowering(abstraction, sourceType);
@@ -1871,7 +1953,7 @@ emitCastOperand(SILGenFunction &SGF, SILLocation loc,
   // We know that we must have a loadable type at this point since address only
   // types do not need reabstraction and are addresses. So we should have exited
   // above already.
-  assert(src.getType().isLoadable(SGF.F) &&
+  assert(src.getType().isLoadableOrOpaque(SGF.F) &&
          "Should have a loadable value at this point");
 
   // Since our finalValue is loadable, we could not have had a take_on_success
@@ -1879,7 +1961,7 @@ emitCastOperand(SILGenFunction &SGF, SILLocation loc,
   assert(src.getFinalConsumption() != CastConsumptionKind::TakeOnSuccess &&
          "Loadable types can not have take_on_success?!");
 
-  std::unique_ptr<TemporaryInitialization> init;
+  TemporaryInitializationPtr init;
   SGFContext ctx;
   if (requiresAddress) {
     init = SGF.emitTemporary(loc, srcAbstractTL);
@@ -1917,11 +1999,186 @@ emitCastOperand(SILGenFunction &SGF, SILLocation loc,
   return ConsumableManagedValue::forOwned(init->getManagedAddress());
 }
 
+/// Try to dispatch a cast pattern without copying by testing
+/// the subject's type in place instead of extracting its payload.
+bool PatternMatchEmission::tryEmitNoncopyableIsDispatch(
+    ArrayRef<RowToSpecialize> rows, ConsumableManagedValue src,
+    const SpecializationHandler &handleCase, const FailureHandler &failure) {
+  auto *firstPattern = cast<IsPattern>(rows[0].Pattern);
+  CanType sourceType = firstPattern->getType()->getCanonicalType();
+  CanType targetType = getTargetType(rows[0]);
+  bool subjectIsCopyable = !sourceType->isNoncopyable();
+
+  // Does any pattern need to extract the payload?
+  bool wantsPayload = false;
+  for (auto &row : rows) {
+    if (!patternNeedsNoPayload(cast<IsPattern>(row.Pattern)->getSubPattern()))
+      wantsPayload = true;
+  }
+  // If so and the payload is easily copied, let our caller handle it.
+  if (wantsPayload && subjectIsCopyable)
+    return false;
+
+  // Consuming switches are handled in two passes:  First, borrow the
+  // subject to perform the type tests; then emit bindings.  This
+  // fails if bindings are needed during the type test phase.
+  auto ownership = getNoncopyableOwnership();
+  // By default, we can defer binding if we own the value
+  bool canDeferBinding = ownership && *ownership > ValueOwnership::Shared;
+  // Any use of the binding in a `where` guard or refutable sub-pattern
+  // means we can't defer it
+  for (auto &row : rows) {
+    auto *sub = cast<IsPattern>(row.Pattern)->getSubPattern();
+    if (row.HasGuard ||
+        (sub && sub->isRefutablePattern(/*allowIsPatternCoercion=*/false)))
+      canDeferBinding = false;
+  }
+
+  // Sema categorizes statically-true casts as "coercions"
+  bool isCoercion = firstPattern->getCastKind() == CheckedCastKind::Coercion;
+  if (isCoercion) {
+    // Result is statically known, so there is nothing to test. A coercion
+    // that binds nothing is a wildcard and never gets here, so we know
+    // we're binding a payload out of a non-`Copyable` subject.
+    //
+    // The only case we can handle here is an identity cast.  Anything
+    // else would require a borrowed existential view of the subject, which we
+    // can't do today.  Those fall through to be diagnosed below.
+    if (!canDeferBinding && sourceType == targetType) {
+      SmallVector<SpecializedRow, 4> specializedRows;
+      for (auto &row : rows) {
+        specializedRows.push_back({});
+        specializedRows.back().RowIndex = row.RowIndex;
+        specializedRows.back().Patterns.push_back(
+            cast<IsPattern>(row.Pattern)->getSubPattern());
+      }
+      handleCase(src, specializedRows, failure);
+      assert(!SGF.B.hasValidInsertionPoint() && "did not end block");
+      return true;
+    }
+  } else if (!canUseTypeTestForIsa(SGF, sourceType, targetType,
+                                   firstPattern->getCastKind())) {
+    // Result is not statically known, so we need a type-test, but
+    // this isn't a shape that a type-test can handle
+    return false;
+  }
+
+  // The test reads the subject through a pointer.
+  // * Without OpaqueValues, return here if it is copyable and
+  //   not an address (the ordinary lowering handles those)
+  // * With OpaqueValues, fall through to borrow it into a temporary
+  ManagedValue subject = src.getFinalManagedValue();
+  if (!subject.getType().isAddress() && SGF.useLoweredAddresses() &&
+      subjectIsCopyable)
+    return false;
+
+  bool unimplementedBinding = wantsPayload && !canDeferBinding;
+  if (unimplementedBinding) {
+    // For a noncopyable subject, we're stuck.  We don't have runtime machinery
+    // to borrow a payload or an existential view of a value, so all we can do
+    // for now is diagnose with as much detail as possible.
+    bool isBorrowingSwitch = !ownership || *ownership <= ValueOwnership::Shared;
+    for (auto &row : rows) {
+      auto *is = cast<IsPattern>(row.Pattern);
+      if (patternNeedsNoPayload(is->getSubPattern()))
+        continue;
+      SGF.SGM.diagnose(is->getLoc(),
+                       diag::noncopyable_cast_pattern_binding_while_borrowed);
+      if (isBorrowingSwitch)
+        SGF.SGM.diagnose(
+            is->getLoc(),
+            diag::noncopyable_cast_pattern_binding_use_switch_consume);
+      else if (row.HasGuard)
+        SGF.SGM.diagnose(is->getLoc(),
+                         diag::noncopyable_cast_pattern_binding_in_guard);
+      else
+        SGF.SGM.diagnose(
+            is->getLoc(),
+            diag::noncopyable_cast_pattern_binding_refutable_subpattern);
+    }
+  }
+
+  // Enumerate the specializations of this test
+  SmallVector<SpecializedRow, 4> specializedRows;
+  specializedRows.reserve(rows.size());
+  for (auto &row : rows) {
+    assert(getTargetType(row) == targetType &&
+           "can only specialize on one type at a time");
+    specializedRows.push_back({});
+    specializedRows.back().RowIndex = row.RowIndex;
+    specializedRows.back().Patterns.push_back(
+        cast<IsPattern>(row.Pattern)->getSubPattern());
+  }
+
+  // Sketch the CFG and type test
+  SILLocation loc = rows[0].Pattern;
+
+  // Borrow a value subject into a temporary so the cast has an address to read.
+  // Close the borrow at the top of each successor block.
+  SILValue subjectTemp, subjectBorrow;
+  if (!subject.getType().isAddress()) {
+    subjectTemp = SGF.B.createAllocStack(loc, subject.getType());
+    subjectBorrow =
+        SGF.B.createStoreBorrow(loc, subject.getValue(), subjectTemp);
+    subject = ManagedValue::forBorrowedAddressRValue(subjectBorrow);
+  }
+  auto endSubjectBorrow = [&] {
+    if (!subjectTemp)
+      return;
+    SGF.B.createEndBorrow(loc, subjectBorrow);
+    SGF.B.createDeallocStack(loc, subjectTemp);
+  };
+
+  if (!isCoercion) {
+    // If the type test isn't a statically-true "coercion",
+    // emit an `is`-style type test.
+    SILBasicBlock *falseBB = SGF.B.splitBlockForFallthrough();
+    SILBasicBlock *trueBB = SGF.B.splitBlockForFallthrough();
+    emitTypeTestForIsa(SGF, loc, subject, sourceType, targetType, trueBB,
+                       falseBB, rows[0].Count, ProfileCounter());
+
+    // Chain failure to the next case
+    SGF.B.setInsertionPoint(falseBB);
+    endSubjectBorrow();
+    failure(loc);
+
+    SGF.B.setInsertionPoint(trueBB);
+  }
+
+  // Set up the success block.  If we diagnosed above, this is unreachable
+  endSubjectBorrow();
+  if (unimplementedBinding) {
+    // A coercion has no failure edge of its own; continue with the later
+    // cases so they are still emitted, rather than reporting them as never
+    // executed on top of the error.
+    if (isCoercion)
+      failure(loc);
+    else
+      SGF.B.createUnreachable(loc);
+    return true;
+  }
+
+  // Leave the payload as `undef` since we bound nothing (yet, for a consuming
+  // switch).
+  SILType payloadTy = SGF.getLoweredType(targetType).getAddressType();
+  ConsumableManagedValue payload = {
+      ManagedValue::forBorrowedAddressRValue(SILUndef::get(SGF.F, payloadTy)),
+      CastConsumptionKind::CopyOnSuccess};
+  // Recursively enumerate the specializations
+  handleCase(payload, specializedRows, failure);
+  assert(!SGF.B.hasValidInsertionPoint() && "did not end block");
+  return true;
+}
+
 /// Perform specialized dispatch for a sequence of IsPatterns.
 void PatternMatchEmission::emitIsDispatch(ArrayRef<RowToSpecialize> rows,
                                       ConsumableManagedValue src,
                                       const SpecializationHandler &handleCase,
                                       const FailureHandler &failure) {
+  // Try to emit a noncopyable/noncopying dispatch
+  if (tryEmitNoncopyableIsDispatch(rows, src, handleCase, failure))
+    return;
+
   CanType sourceType = rows[0].Pattern->getType()->getCanonicalType();
   CanType targetType = getTargetType(rows[0]);
 
@@ -2032,7 +2289,7 @@ CaseBlocks::CaseBlocks(
   CaseInfos.reserve(rows.size());
   CaseCounts.reserve(rows.size());
 
-  auto enumDecl = sourceType.getEnumOrBoundGenericEnum();
+  auto enumDecl = sourceType.getEnumDecl();
 
   llvm::SmallDenseMap<EnumElementDecl *, unsigned, 16> caseToIndex;
   for (auto &row : rows) {
@@ -2175,7 +2432,8 @@ void PatternMatchEmission::emitEnumElementObjectDispatch(
         bool hasNonAny =
             llvm::any_of(specializedRows, [&](const SpecializedRow &row) {
               auto *p = row.Patterns[0];
-              return p && !isa<AnyPattern>(p->getSemanticsProvidingPattern());
+              return p && !isa<AnyPattern>(p->getSemanticsProvidingPattern(
+                              /*lookThroughOpaque*/ true));
             });
         if (hasNonAny) {
           return ConsumableManagedValue::forUnmanaged(SGF.emitEmptyTuple(loc));
@@ -2196,7 +2454,7 @@ void PatternMatchEmission::emitEnumElementObjectDispatch(
         ManagedValue boxedValue =
             SGF.B.createProjectBox(loc, eltCMV.getFinalManagedValue(), 0);
         eltTL = &SGF.getTypeLowering(boxedValue.getType());
-        if (eltTL->isLoadable() || !SGF.silConv.useLoweredAddresses()) {
+        if (eltTL->isLoadableOrOpaque(SGF.F)) {
           boxedValue = SGF.B.createLoadBorrow(loc, boxedValue);
           eltCMV = {boxedValue, CastConsumptionKind::BorrowAlways};
         } else {
@@ -2258,13 +2516,8 @@ void PatternMatchEmission::emitEnumElementDispatch(
     // be passed take_on_success if src is an address only type.
     assert(src.getFinalConsumption() != CastConsumptionKind::TakeOnSuccess &&
            "Can only have take_on_success with address only values");
-    if (src.getType().isAddressOnly(SGF.F) &&
-        src.getOwnershipKind() == OwnershipKind::Guaranteed) {
-      // If it's an opaque value with guaranteed ownership, we need to copy.
-      src = src.copy(SGF, PatternMatchStmt);
-    }
 
-    // Finally perform the enum element dispatch.
+    // Perform the enum element dispatch.
     return emitEnumElementObjectDispatch(rows, src, handleCase, outerFailure,
                                          defaultCaseCount);
   }
@@ -2272,9 +2525,6 @@ void PatternMatchEmission::emitEnumElementDispatch(
   // After this point we now that we must have an address only type.
   assert(src.getType().isAddressOnly(SGF.F) &&
          "Should have an address only type here");
-  assert(!UncheckedTakeEnumDataAddrInst::isDestructive(src.getType().getEnumOrBoundGenericEnum(),
-                                                       SGF.getModule()) &&
-         "address only enum projection should never be destructive");
 
   CanType sourceType = rows[0].Pattern->getType()->getCanonicalType();
 
@@ -2291,6 +2541,7 @@ void PatternMatchEmission::emitEnumElementDispatch(
   case CastConsumptionKind::TakeAlways:
   case CastConsumptionKind::CopyOnSuccess:
   case CastConsumptionKind::BorrowAlways:
+  case CastConsumptionKind::TestOnly:
     // No change to src necessary.
     break;
 
@@ -2346,8 +2597,8 @@ void PatternMatchEmission::emitEnumElementDispatch(
       bool hasNonAny = false;
       for (auto &specRow : specializedRows) {
         auto pattern = specRow.Patterns[0];
-        if (pattern &&
-            !isa<AnyPattern>(pattern->getSemanticsProvidingPattern())) {
+        if (pattern && !isa<AnyPattern>(pattern->getSemanticsProvidingPattern(
+                           /*lookThroughOpaque*/ true))) {
           hasNonAny = true;
           break;
         }
@@ -2387,21 +2638,31 @@ void PatternMatchEmission::emitEnumElementDispatch(
       }
 
       ManagedValue eltValue;
-      // We can only project destructively from an address-only enum, so
-      // copy the value if we can't consume it.
-      // TODO: Copying should be avoidable now that we guarantee that address-
-      // only enums never use spare bit optimization.
+      // TODO: Copying should be avoidable in more cases now that we guarantee
+      // that address-only enums never use spare bit optimization.
       switch (eltConsumption) {
       case CastConsumptionKind::TakeAlways: {
         auto finalValue = src.getFinalManagedValue();
-        eltValue = SGF.B.createUncheckedTakeEnumDataAddr(loc, finalValue,
-                                                         eltDecl, eltTy);
+        eltValue = SGF.B.createUncheckedEnumDataAddrForTake(loc, finalValue, eltDecl, eltTy);
         break;
       }
-      case CastConsumptionKind::BorrowAlways: {
-        eltValue = ManagedValue::forBorrowedAddressRValue(
-          SGF.B.createUncheckedTakeEnumDataAddr(loc, src.getValue(),
-                                                eltDecl, eltTy));
+      case CastConsumptionKind::BorrowAlways:
+      case CastConsumptionKind::TestOnly: {
+        // See if we can apply the projection in-place for this enum.
+        SILValue projection;
+        if (UncheckedEnumDataAddrInstBase::isDestructive(
+                                            eltDecl->getParentEnum(), &SGF.F)) {
+          // We can't, so allocate scratch space to borrow into.
+          auto scratch = SGF.emitTemporaryAllocation(loc, src.getType());
+          projection =
+            SGF.B.createUncheckedBorrowEnumDataAddr(loc, src.getValue(), scratch,
+                                                    eltDecl);
+        } else {
+          projection =
+            SGF.B.createUncheckedInPlaceEnumDataAddr(loc, src.getValue(),
+                                                     eltDecl, eltTy);
+        }
+        eltValue = ManagedValue::forBorrowedAddressRValue(projection);
         break;
       }
       case CastConsumptionKind::CopyOnSuccess: {
@@ -2412,15 +2673,16 @@ void PatternMatchEmission::emitEnumElementDispatch(
 
         // We can always take from the copy.
         eltConsumption = CastConsumptionKind::TakeAlways;
-        eltValue = SGF.B.createUncheckedTakeEnumDataAddr(
-            loc, temp->getManagedAddress(), eltDecl, eltTy);
+        auto tempAddr = temp->getManagedAddress();
+        eltValue = SGF.B.createUncheckedEnumDataAddrForTake(loc, tempAddr,
+                                                            eltDecl, eltTy);
         break;
       }
 
-      // We can't conditionally take, since UncheckedTakeEnumDataAddr
-      // invalidates the enum.
+      // TODO: Conditional take, using the nondestructive enum_data_addr forms
+      // if necessary.
       case CastConsumptionKind::TakeOnSuccess:
-        llvm_unreachable("not allowed");
+        llvm_unreachable("not implemented");
       }
 
       // If we have a loadable payload despite the enum being address only, load
@@ -2440,6 +2702,7 @@ void PatternMatchEmission::emitEnumElementDispatch(
           break;
           
         case CastConsumptionKind::BorrowAlways:
+        case CastConsumptionKind::TestOnly:
           eltValue = SGF.B.createLoadBorrow(loc, eltValue);
           break;
           
@@ -2671,7 +2934,9 @@ void PatternMatchEmission::emitDestructiveCaseBlocks() {
         for (unsigned i = 0, e = p->getNumElements(); i < e; ++i) {
           SILValue element = SGF.B.createTupleElementAddr(p, baseAddr, i);
           if (element->getType().isLoadable(SGF.F)) {
-            element = SGF.B.createLoad(p, element, LoadOwnershipQualifier::Take);
+            element =
+                SGF.getTypeLowering(element->getType())
+                    .emitLoad(SGF.B, p, element, LoadOwnershipQualifier::Take);
           }
           visit(p->getElement(i).getPattern(),
                 SGF.emitManagedRValueWithCleanup(element));
@@ -2680,8 +2945,52 @@ void PatternMatchEmission::emitDestructiveCaseBlocks() {
     }
     
     void visitIsPattern(IsPattern *p, ManagedValue mv) {
-      // TODO
-      llvm_unreachable("cast pattern in noncopyable pattern match not implemented");
+      // The dispatch phase already established that the cast succeeds, without
+      // consuming anything. A pattern that binds nothing just drops the
+      // subject, like `_`.
+      if (patternNeedsNoPayload(p->getSubPattern()))
+        return;
+
+      auto &SGF = emission.SGF;
+      SILLocation loc = p;
+      CanType sourceType = p->getType()->getCanonicalType();
+      CanType targetType = p->getCastType()->getCanonicalType();
+
+      // checked_cast_addr_br needs the subject in memory.
+      SILValue srcAddr;
+      if (mv.getType().isAddress()) {
+        srcAddr = mv.forward(SGF);
+      } else {
+        srcAddr = SGF.emitTemporaryAllocation(loc, mv.getType());
+        SGF.B.emitStoreValueOperation(loc, mv.forward(SGF), srcAddr,
+                                      StoreOwnershipQualifier::Init);
+      }
+
+      auto &targetTL = SGF.getTypeLowering(targetType);
+      SILValue destAddr =
+          SGF.emitTemporaryAllocation(loc, targetTL.getLoweredType());
+
+      SILBasicBlock *successBB = SGF.createBasicBlock();
+      SILBasicBlock *failureBB = SGF.createBasicBlock();
+      SGF.B.createCheckedCastAddrBranch(
+          loc, CheckedCastInstOptions(), CastConsumptionKind::TakeAlways,
+          srcAddr, sourceType, destAddr, targetType, successBB, failureBB,
+          ProfileCounter(), ProfileCounter());
+
+      SGF.B.emitBlock(failureBB);
+      SGF.B.createUnreachable(loc);
+
+      SGF.B.emitBlock(successBB);
+      ManagedValue payload;
+      if (!targetTL.isLoadableOrOpaque(SGF.F)) {
+        payload = SGF.emitManagedBufferWithCleanup(destAddr, targetTL);
+      } else {
+        payload = SGF.emitManagedRValueWithCleanup(
+            SGF.B.createTrivialLoadOr(loc, destAddr,
+                                      LoadOwnershipQualifier::Take),
+            targetTL);
+      }
+      visit(p->getSubPattern(), payload);
     }
     
     void visitEnumProjection(ManagedValue mv,
@@ -2703,7 +3012,7 @@ void PatternMatchEmission::emitDestructiveCaseBlocks() {
         visit(subPattern,
               SGF.emitManagedRValueWithCleanup(payload));
       } else {
-        SILValue payload = SGF.B.createUncheckedTakeEnumDataAddr(loc,
+        SILValue payload = SGF.B.createUncheckedEnumDataAddrForTake(loc,
                                                           mv.forward(SGF),
                                                           enumCase);
         if (payload->getType().isLoadable(SGF.F)) {
@@ -2747,6 +3056,9 @@ void PatternMatchEmission::emitDestructiveCaseBlocks() {
       return visit(P->getSubPattern(), mv);
     }
     void visitTypedPattern(TypedPattern *P, ManagedValue mv) {
+      return visit(P->getSubPattern(), mv);
+    }
+    void visitOpaquePattern(OpaquePattern *P, ManagedValue mv) {
       return visit(P->getSubPattern(), mv);
     }
   };
@@ -2823,7 +3135,8 @@ void PatternMatchEmission::emitCaseBody(CaseStmt *caseBlock) {
             RegularLocation::getAutoGeneratedLocation(caseBlock->getEndLoc());
     if (auto *braces = dyn_cast<BraceStmt>(caseBlock->getBody()))
       if (braces->getNumElements() == 1 &&
-          dyn_cast_or_null<DoStmt>(braces->getFirstElement().dyn_cast<Stmt *>()))
+          dyn_cast_or_null<DoStmt>(
+              dyn_cast<Stmt *>(braces->getFirstElement())))
         cleanupLoc = CleanupLocation(caseBlock);
     SGF.emitBreakOutOf(cleanupLoc, PatternMatchStmt);
   }
@@ -2838,7 +3151,7 @@ void PatternMatchEmission::initSharedCaseBlockDest(CaseStmt *caseBlock,
   result.first->second.first = block;
 
   // Add args for any pattern variables if we have any.
-  for (auto *vd : caseBlock->getCaseBodyVariablesOrEmptyArray()) {
+  for (auto *vd : caseBlock->getCaseBodyVariables()) {
     if (!vd->hasName())
       continue;
 
@@ -2869,7 +3182,7 @@ void PatternMatchEmission::emitAddressOnlyAllocations() {
     // If we have a shared case with bound decls, setup the arguments for the
     // shared block by emitting the temporary allocation used for the arguments
     // of the shared block.
-    for (auto *vd : caseBlock->getCaseBodyVariablesOrEmptyArray()) {
+    for (auto *vd : caseBlock->getCaseBodyVariables()) {
       if (!vd->hasName())
         continue;
 
@@ -2895,7 +3208,10 @@ void PatternMatchEmission::
 emitAddressOnlyInitialization(VarDecl *dest, SILValue value) {
   auto found = Temporaries.find(dest);
   assert(found != Temporaries.end());
-  if (SGF.useLoweredAddresses()) {
+  // With opaque values the source is an object, except when this case is
+  // itself the destination of an earlier fallthrough: its variable then lives
+  // in a temporary, so the source is that temporary's address.
+  if (SGF.useLoweredAddresses() || value->getType().isAddress()) {
     SGF.B.createCopyAddr(dest, value, found->second, IsNotTake,
                          IsInitialization);
     return;
@@ -2960,7 +3276,7 @@ void PatternMatchEmission::emitSharedCaseBlocks(
     SWIFT_DEFER { assert(SGF.getCleanupsDepth() == PatternMatchStmtDepth); };
 
     if (!caseBlock->hasCaseBodyVariables()) {
-      emitCaseBody(caseBlock);
+      bodyEmitter(caseBlock);
       continue;
     }
 
@@ -3003,8 +3319,10 @@ void PatternMatchEmission::emitSharedCaseBlocks(
       // for the pattern match.
       SILDebugVariable dbgVar(vd->isLet(), /*ArgNo=*/0);
       SGF.B.emitDebugDescription(vd, mv.getValue(), dbgVar);
+      
+      SGF.enterFormalScopeCleanup(vd, mv.getValue());
 
-      if (vd->isLet()) {
+      if (vd->isImmutable()) {
         // Just emit a let and leave the cleanup alone.
         SGF.VarLocs[vd].value = mv.getValue();
         continue;
@@ -3014,7 +3332,7 @@ void PatternMatchEmission::emitSharedCaseBlocks(
       // passed in. Since we have a var, alloc a box for the var and forward in
       // the chosen value.
       SGF.VarLocs.erase(vd);
-      auto newVar = SGF.emitInitializationForVarDecl(vd, vd->isLet());
+      auto newVar = SGF.emitInitializationForVarDecl(vd, vd->isImmutable());
       newVar->copyOrInitValueInto(SGF, vd, mv, /*isInit*/ true);
       newVar->finishInitialization(SGF);
     }
@@ -3102,9 +3420,12 @@ static void emitDiagnoseOfUnexpectedEnumCaseValue(SILGenFunction &SGF,
       },
       LookUpConformanceInModule());
 
-  SGF.emitApplyOfLibraryIntrinsic(
-      loc, diagnoseFailure, subs,
-      {ueci.metatype, ueci.rawValue.materialize(SGF, loc)}, SGFContext());
+  ManagedValue rawValueArg = ueci.rawValue;
+  if (SGF.useLoweredAddresses()) {
+    rawValueArg = ueci.rawValue.materialize(SGF, loc);
+  }
+  SGF.emitApplyOfLibraryIntrinsic(loc, diagnoseFailure, subs,
+                                  {ueci.metatype, rawValueArg}, SGFContext());
 }
 
 static void emitDiagnoseOfUnexpectedEnumCase(SILGenFunction &SGF,
@@ -3175,6 +3496,7 @@ static void switchCaseStmtSuccessCallback(SILGenFunction &SGF,
           expectedLoc = SILGenFunction::VarLoc(vdLoc->second.value,
                                                vdLoc->second.access,
                                                vdLoc->second.box);
+          SGF.AddressableBuffers[expected] = vd;
 
           // Emit a debug description for the variable, nested within a scope
           // for the pattern match.
@@ -3346,12 +3668,15 @@ static bool isBorrowableSubject(SILGenFunction &SGF,
       // Get returns an owned value.
       return false;
     case AccessorKind::Read:
-    case AccessorKind::Read2:
+    case AccessorKind::YieldingBorrow:
     case AccessorKind::Modify:
-    case AccessorKind::Modify2:
+    case AccessorKind::YieldingMutate:
     case AccessorKind::Address:
     case AccessorKind::MutableAddress:
-      // Read, modify, and addressors yield a borrowable reference.
+    case AccessorKind::Borrow:
+    case AccessorKind::Mutate:
+      // Read, modify, borrow, mutate, and addressors yield a borrowable
+      // reference.
       return true;
     case AccessorKind::Init:
     case AccessorKind::Set:
@@ -3404,16 +3729,16 @@ void SILGenFunction::emitSwitchStmt(SwitchStmt *S) {
       : ValueOwnership::Owned;
     for (auto caseLabel : S->getCases()) {
       for (auto item : caseLabel->getCaseLabelItems()) {
-        ownership = std::max(ownership, item.getPattern()->getOwnership());
+        ownership = std::max(
+            ownership, asValueOwnership(item.getPattern()->getOwnership()));
       }
       // To help migrate early adopters of the feature, if the case body is
       // obviously trying to return out one of the pattern bindings, which
       // would necessitate a consuming switch, perform the switch as a consume,
       // and warn that this will need to be made explicit in the future.
       if (ownership == ValueOwnership::Shared) {
-        if (auto ret = dyn_cast_or_null<ReturnStmt>(
-              caseLabel->getBody()->getSingleActiveElement()
-                       .dyn_cast<Stmt*>())) {
+        if (auto ret = dyn_cast_or_null<ReturnStmt>(dyn_cast_if_present<Stmt *>(
+                caseLabel->getBody()->getSingleActiveElement()))) {
           if (ret->hasResult()) {
             Expr *result = ret->getResult()->getSemanticsProvidingExpr();
             if (result->getType()->isNoncopyable()) {
@@ -3501,7 +3826,7 @@ void SILGenFunction::emitSwitchStmt(SwitchStmt *S) {
   //   exits out of the switch.
   //
   // When we break out of a case block, we take the subject's remnants with us
-  // in the former case, but not the latter.q
+  // in the former case, but not the latter.
   CleanupsDepth subjectDepth = Cleanups.getCleanupsDepth();
   LexicalScope switchScope(*this, CleanupLocation(S));
   std::optional<FormalEvaluationScope> switchFormalAccess;
@@ -3564,6 +3889,10 @@ void SILGenFunction::emitSwitchStmt(SwitchStmt *S) {
   }
   case ValueOwnership::Owned: {
     // A consuming pattern match. Emit as a +1 rvalue.
+    // Create a tight evaluation scope for temporary borrows emitted during the
+    // evaluation.
+    FormalEvaluationScope limitedScope(*this);
+
     subjectMV = emitRValueAsSingleValue(S->getSubjectExpr());
     break;
   }
@@ -3723,7 +4052,7 @@ void SILGenFunction::emitSwitchStmt(SwitchStmt *S) {
         getLoweredType(AbstractionPattern::getOpaque(), metatypeType);
     ManagedValue value = subject.getFinalManagedValue();
 
-    if (auto *singleEnumDecl = canSubjectTy->getEnumOrBoundGenericEnum()) {
+    if (auto *singleEnumDecl = canSubjectTy->getEnumDecl()) {
       if (singleEnumDecl->isObjC()) {
         auto metatype = ManagedValue::forObjectRValueWithoutOwnership(
             B.createMetatype(loc, loweredMetatypeType));
@@ -3867,7 +4196,6 @@ void SILGenFunction::emitSwitchFallthrough(FallthroughStmt *S) {
 void SILGenFunction::emitCatchDispatch(DoCatchStmt *S, ManagedValue exn,
                                        ArrayRef<CaseStmt *> clauses,
                                        JumpDest catchFallthroughDest) {
-
   auto completionHandler = [&](PatternMatchEmission &emission,
                                ArgArray argArray, ClauseRow &row) {
     auto clause = row.getClientData<CaseStmt>();
@@ -4017,6 +4345,14 @@ void SILGenFunction::emitCatchDispatch(DoCatchStmt *S, ManagedValue exn,
   // multiple-entry case blocks.
   emission.emitAddressOnlyAllocations();
 
+  SILBasicBlock *failureBB = nullptr;
+  JumpDest failureDest = JumpDest::invalid();
+
+  if (ThrowDest.isValid()) {
+    failureBB = createBasicBlock();
+    failureDest = JumpDest(failureBB, getCleanupsDepth(), CleanupLocation(S));
+  }
+  
   Scope stmtScope(Cleanups, CleanupLocation(S));
 
   auto consumptionKind = exn.getType().isObject()
@@ -4029,8 +4365,6 @@ void SILGenFunction::emitCatchDispatch(DoCatchStmt *S, ManagedValue exn,
   ConsumableManagedValue subject = {exn.borrow(*this, S), consumptionKind};
 
   auto failure = [&](SILLocation location) {
-    // If we fail to match anything, just rethrow the exception.
-
     // If the throw destination is not valid, then the PatternMatchEmission
     // logic is emitting an unreachable block but didn't prune the failure BB.
     // Mark it as such.
@@ -4039,23 +4373,17 @@ void SILGenFunction::emitCatchDispatch(DoCatchStmt *S, ManagedValue exn,
       return;
     }
 
-    // Since we borrowed exn before sending it to our subcases, we know that it
-    // must be at +1 at this point. That being said, SILGenPattern will
-    // potentially invoke this for each of the catch statements, so we need to
-    // copy before we pass it into the throw.
-    CleanupStateRestorationScope scope(Cleanups);
-    if (exn.hasCleanup()) {
-      scope.pushCleanupState(exn.getCleanup(),
-                             CleanupState::PersistentlyActive);
-    }
-    emitThrow(S, exn);
+    // Jump to the failure block, which sits out of the current scope, so
+    // we release the borrow on the original error value and can forward it
+    // to the outer function.
+    Cleanups.emitBranchAndCleanups(failureDest, S);
   };
   // Set up an initial clause matrix.
   ClauseMatrix clauseMatrix(clauseRows);
 
   // Recursively specialize and emit the clause matrix.
   emission.emitDispatch(clauseMatrix, subject, failure);
-  assert(!B.hasValidInsertionPoint());
+  ASSERT(!B.hasValidInsertionPoint());
 
   stmtScope.pop();
 
@@ -4069,4 +4397,20 @@ void SILGenFunction::emitCatchDispatch(DoCatchStmt *S, ManagedValue exn,
       Cleanups.emitBranchAndCleanups(catchFallthroughDest, caseStmt->getBody());
     }
   });
+
+  // Emit the failure block, if it was needed.
+  if (ThrowDest.isValid()) {
+    if (failureBB->pred_empty()) {
+      // Drop the failure block if we didn't use it.
+      failureBB->eraseFromParent();
+    } else {
+      B.emitBlock(failureBB);
+
+      // We may create temporaries while bridging from typed to untyped throws.
+      FullExpr throwScope(Cleanups, CleanupLocation(S));
+      emitThrow(S, exn);
+      ASSERT(!B.hasValidInsertionPoint());
+    }
+  }
+
 }

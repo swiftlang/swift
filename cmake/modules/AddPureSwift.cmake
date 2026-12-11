@@ -3,7 +3,7 @@ include(macCatalystUtils)
 # Workaround a cmake bug, see the corresponding function in swift-syntax
 function(force_add_dependencies TARGET)
   foreach(DEPENDENCY ${ARGN})
-    string(REGEX REPLACE [<>:\"/\\|?*] _ sanitized ${DEPENDENCY})
+    string(REGEX REPLACE "[<>:\"/\\|?*]" _ sanitized ${DEPENDENCY})
     set(depfile "${CMAKE_CURRENT_BINARY_DIR}/forced-${sanitized}-dep.swift")
     add_custom_command(OUTPUT ${depfile}
       COMMAND ${CMAKE_COMMAND} -E touch ${depfile}
@@ -13,11 +13,74 @@ function(force_add_dependencies TARGET)
   endforeach()
 endfunction()
 
+# Workaround for swift-syntax targets being rebuilt on every build.
+#
+# With CMP0157 OLD, the object files and the swiftmodule are outputs of the
+# single build step which compiles and links a Swift target. The frontend
+# doesn't re-write such files if their content did not change. Their mtime is
+# then older than the inputs and ninja considers the target (and everything
+# which depends on it) as dirty on every build.
+# swift-syntax itself doesn't handle this anymore, because it assumes that
+# CMP0157 is NEW. Remove this once the Swift language is enabled with CMP0157
+# NEW in the top-level CMakeLists.txt.
+#
+# This macro must be called in the scope which adds swift-syntax with
+# FetchContent_MakeAvailable. Targets use the rule variables of the scope in
+# which they are defined.
+macro(_swift_syntax_workaround_stale_outputs)
+  if(NOT CMAKE_Swift_COMPILATION_MODE_DEFAULT)
+    # Always write the object files.
+    string(APPEND CMAKE_Swift_FLAGS " -Xfrontend -disable-incremental-llvm-codegen")
+    # Touch the swiftmodule.
+    list(APPEND CMAKE_Swift_CREATE_SHARED_LIBRARY
+      "\"${CMAKE_COMMAND}\" -E touch_nocreate <SWIFT_MODULE>")
+    list(APPEND CMAKE_Swift_CREATE_STATIC_LIBRARY
+      "\"${CMAKE_COMMAND}\" -E touch_nocreate <SWIFT_MODULE>")
+  endif()
+endmacro()
+
 function(force_target_link_libraries TARGET)
   target_link_libraries(${TARGET} ${ARGN})
 
   cmake_parse_arguments(ARGS "PUBLIC;PRIVATE;INTERFACE" "" "" ${ARGN})
   force_add_dependencies(${TARGET} ${ARGS_UNPARSED_ARGUMENTS})
+endfunction()
+
+# Add compilation caching options to a Swift target.
+function(_add_swift_caching_compile_options name)
+  if(NOT SWIFT_CACHING_BUILD OR NOT BOOTSTRAPPING_MODE STREQUAL "HOSTTOOLS")
+    return()
+  endif()
+  target_compile_options(${name} PRIVATE
+    $<$<COMPILE_LANGUAGE:Swift>:-explicit-module-build>
+    $<$<COMPILE_LANGUAGE:Swift>:-cache-compile-job>
+    "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-cas-path ${SWIFT_CACHING_BUILD_CAS_PATH}>")
+  if(SWIFT_CACHING_BUILD_PLUGIN_PATH)
+    target_compile_options(${name} PRIVATE
+      "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-cas-plugin-path ${SWIFT_CACHING_BUILD_PLUGIN_PATH}>")
+  endif()
+  if(SWIFT_CACHING_BUILD_PLUGIN_OPTIONS)
+    string(REPLACE ":" ";" _plugin_opts "${SWIFT_CACHING_BUILD_PLUGIN_OPTIONS}")
+    foreach(_opt IN LISTS _plugin_opts)
+      target_compile_options(${name} PRIVATE
+        "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-cas-plugin-option ${_opt}>")
+    endforeach()
+  endif()
+  if(SWIFT_CACHING_BUILD_PREFIX_MAP)
+    target_compile_options(${name} PRIVATE
+      "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-scanner-prefix-map-sdk /^sdk>"
+      "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-scanner-prefix-map-toolchain /^toolchain>"
+      "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-scanner-prefix-map ${SWIFT_CACHING_BUILD_SOURCE_ROOT}=/^src>")
+    if(SWIFT_CACHING_BUILD_DEVELOPER_DIR)
+      target_compile_options(${name} PRIVATE
+        "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-scanner-prefix-map ${SWIFT_CACHING_BUILD_DEVELOPER_DIR}=/^xcode>")
+    endif()
+  endif()
+  if(SWIFT_CACHING_BUILD_ENABLE_MCCAS)
+    target_compile_options(${name} PRIVATE
+      "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -cas-backend>"
+      "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xllvm -cas-friendly-debug-info>")
+  endif()
 endfunction()
 
 # Add compile options shared between libraries and executables.
@@ -42,6 +105,11 @@ function(_add_host_swift_compile_options name)
     target_compile_options(${name} PRIVATE
       "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xcc -DPURE_BRIDGING_MODE>")
   endif()
+
+  # LLVM_VERSION_MAJOR for Swift sources in the compiler, should they ever
+  # need it.
+  target_compile_definitions(${name} PRIVATE
+    "$<$<COMPILE_LANGUAGE:Swift>:${SWIFT_LLVM_VERSION_MAJOR_CONDITIONS}>")
 
   # The compat56 library is not available in current toolchains. The stage-0
   # compiler will build fine since the builder compiler is not aware of the 56
@@ -77,6 +145,8 @@ function(_add_host_swift_compile_options name)
   else()
     target_compile_options(${name} PRIVATE "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xcc -DNDEBUG>")
   endif()
+
+  _add_swift_caching_compile_options(${name})
 endfunction()
 
 # Set compile options for C/C++ interop
@@ -98,6 +168,18 @@ function(_set_swift_cxx_interop_options name)
       # Workaround for https://github.com/swiftlang/llvm-project/issues/7172
       "SHELL:-Xcc -Xclang -Xcc -fmodule-format=raw"
     )
+
+    # When LLVM is built as a DLL with clang-cl, its libraries are compiled
+    # with `/Zc:dllexportInlines-` (see `llvm_add_library` in AddLLVM.cmake).
+    # The C++ headers imported into Swift modules must be parsed with the same
+    # setting, otherwise the importer emits dllimport references to inline
+    # members that LLVM.dll does not export. `-fno-dllexport-inlines` is the
+    # cc1 spelling of that flag.
+    if(LLVM_BUILD_LLVM_DYLIB AND NOT LLVM_DYLIB_EXPORT_INLINES AND
+       MSVC AND CMAKE_CXX_COMPILER_ID MATCHES Clang)
+      target_compile_options(${name} PRIVATE
+        "SHELL:-Xcc -Xclang -Xcc -fno-dllexport-inlines")
+    endif()
   endif()
 
   # Prior to 5.9, we have to use the experimental flag for C++ interop.
@@ -263,6 +345,8 @@ function(add_pure_swift_host_library name)
 
   set_property(TARGET ${name}
     PROPERTY BUILD_WITH_INSTALL_RPATH YES)
+  set_property(TARGET ${name}
+    PROPERTY PURE_SWIFT_LIB YES)
 
   if(APSHL_SHARED AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     # Allow install_name_tool to update paths (for rdar://109473564)
@@ -292,6 +376,9 @@ function(add_pure_swift_host_library name)
   force_target_link_libraries(${name} PUBLIC
     ${APSHL_SWIFT_DEPENDENCIES}
   )
+  if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    target_link_libraries(${name} PUBLIC swiftSwiftOnoneSupport)
+  endif()
 
   if(APSHL_EMIT_MODULE)
     set(module_triple "${SWIFT_HOST_MODULE_TRIPLE}")
@@ -457,6 +544,9 @@ function(add_pure_swift_host_tool name)
   force_target_link_libraries(${name} PUBLIC
     ${APSHT_SWIFT_DEPENDENCIES}
   )
+  if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    target_link_libraries(${name} PUBLIC swiftSwiftOnoneSupport)
+  endif()
 
   # Make sure we can use the host libraries.
   target_include_directories(${name} PUBLIC

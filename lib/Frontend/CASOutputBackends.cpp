@@ -12,16 +12,17 @@
 
 #include "swift/Frontend/CASOutputBackends.h"
 
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/FileTypes.h"
-#include "swift/Frontend/CachingUtils.h"
 #include "swift/Frontend/CompileJobCacheKey.h"
 #include "swift/Frontend/CompileJobCacheResult.h"
 #include "clang/Frontend/CompileJobCacheResult.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/CAS/HierarchicalTreeBuilder.h"
 #include "llvm/CAS/ObjectStore.h"
+#include "llvm/CASUtil/Utils.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/Mutex.h"
 #include <optional>
 
 #define DEBUG_TYPE "swift-cas-backend"
@@ -31,25 +32,6 @@ using namespace llvm;
 using namespace llvm::cas;
 using namespace llvm::vfs;
 
-namespace {
-class SwiftCASOutputFile final : public OutputFileImpl {
-public:
-  Error keep() override { return OnKeep(Path, Bytes); }
-  Error discard() override { return Error::success(); }
-  raw_pwrite_stream &getOS() override { return OS; }
-
-  using OnKeepType = llvm::unique_function<Error(StringRef, StringRef)>;
-  SwiftCASOutputFile(StringRef Path, OnKeepType OnKeep)
-      : Path(Path.str()), OS(Bytes), OnKeep(std::move(OnKeep)) {}
-
-private:
-  std::string Path;
-  SmallString<16> Bytes;
-  raw_svector_ostream OS;
-  OnKeepType OnKeep;
-};
-} // namespace
-
 namespace swift::cas {
 void SwiftCASOutputBackend::anchor() {}
 
@@ -58,53 +40,13 @@ public:
   Implementation(ObjectStore &CAS, ActionCache &Cache, ObjectRef BaseKey,
                  const FrontendInputsAndOutputs &InputsAndOutputs,
                  const FrontendOptions &Opts,
-                 FrontendOptions::ActionType Action)
+                 FrontendOptions::ActionType Action, bool WriteOutputHashXAttr,
+                 bool UseCASBackend)
       : CAS(CAS), Cache(Cache), BaseKey(BaseKey),
-        InputsAndOutputs(InputsAndOutputs), Opts(Opts), Action(Action) {
+        InputsAndOutputs(InputsAndOutputs), Opts(Opts), Action(Action),
+        WriteOutputHashXAttr(WriteOutputHashXAttr),
+        UseCASBackend(UseCASBackend) {
     initBackend(InputsAndOutputs);
-  }
-
-  llvm::Expected<std::unique_ptr<llvm::vfs::OutputFileImpl>>
-  createFileImpl(llvm::StringRef ResolvedPath,
-                 std::optional<llvm::vfs::OutputConfig> Config) {
-    auto ProducingInput = OutputToInputMap.find(ResolvedPath);
-    if (ProducingInput == OutputToInputMap.end() &&
-        ResolvedPath.starts_with(Opts.SymbolGraphOutputDir)) {
-      return std::make_unique<SwiftCASOutputFile>(
-          ResolvedPath, [this](StringRef Path, StringRef Bytes) -> Error {
-            bool Shortened = Path.consume_front(Opts.SymbolGraphOutputDir);
-            assert(Shortened && "symbol graph path outside output dir");
-            (void)Shortened;
-            std::optional<ObjectRef> PathRef;
-            if (Error E =
-                    CAS.storeFromString(std::nullopt, Path).moveInto(PathRef))
-              return E;
-            std::optional<ObjectRef> BytesRef;
-            if (Error E =
-                    CAS.storeFromString(std::nullopt, Bytes).moveInto(BytesRef))
-              return E;
-            auto Ref = CAS.store({*PathRef, *BytesRef}, {});
-            if (!Ref)
-              return Ref.takeError();
-            SymbolGraphOutputRefs.push_back(*Ref);
-            return Error::success();
-          });
-    }
-    assert(ProducingInput != OutputToInputMap.end() && "Unknown output file");
-
-    unsigned InputIndex = ProducingInput->second.first;
-    auto OutputType = ProducingInput->second.second;
-
-    // Uncached output kind.
-    if (!isStoredDirectly(OutputType))
-      return std::make_unique<llvm::vfs::NullOutputFileImpl>();
-
-    return std::make_unique<SwiftCASOutputFile>(
-        ResolvedPath,
-        [this, InputIndex, OutputType](StringRef Path,
-                                       StringRef Bytes) -> Error {
-          return storeImpl(Path, Bytes, InputIndex, OutputType);
-        });
   }
 
   void initBackend(const FrontendInputsAndOutputs &InputsAndOutputs);
@@ -112,6 +54,17 @@ public:
   Error storeImpl(StringRef Path, StringRef Bytes, unsigned InputIndex,
                   file_types::ID OutputKind);
 
+  /// Records the stored object \p BytesRef as the symbol graph output for
+  /// \p Path.
+  Error recordSymbolGraphOutput(StringRef Path, ObjectRef BytesRef);
+
+  /// Records the stored object \p BytesRef as the output for \p Path.
+  Error recordOutput(StringRef Path, ObjectRef BytesRef, unsigned InputIndex,
+                     file_types::ID OutputKind);
+
+  // Return true if all the outputs are produced for the given index.
+  bool addProducedOutput(unsigned InputIndex, file_types::ID OutputKind,
+                         ObjectRef BytesRef);
   Error finalizeCacheKeysFor(unsigned InputIndex);
 
 private:
@@ -122,6 +75,11 @@ private:
   const FrontendInputsAndOutputs &InputsAndOutputs;
   const FrontendOptions &Opts;
   FrontendOptions::ActionType Action;
+  bool WriteOutputHashXAttr;
+  bool UseCASBackend;
+
+  // Lock for updating output file status.
+  llvm::sys::SmartMutex<true> OutputLock;
 
   // Map from output path to the input index and output kind.
   StringMap<std::pair<unsigned, file_types::ID>> OutputToInputMap;
@@ -135,27 +93,57 @@ private:
 SwiftCASOutputBackend::SwiftCASOutputBackend(
     ObjectStore &CAS, ActionCache &Cache, ObjectRef BaseKey,
     const FrontendInputsAndOutputs &InputsAndOutputs,
-    const FrontendOptions &Opts, FrontendOptions::ActionType Action)
-    : Impl(*new SwiftCASOutputBackend::Implementation(
-          CAS, Cache, BaseKey, InputsAndOutputs, Opts, Action)) {}
+    const FrontendOptions &Opts, FrontendOptions::ActionType Action,
+    bool WriteOutputHashXAttr, bool UseCASBackend)
+    : CASExportingOutputBackend(CAS),
+      Impl(*new SwiftCASOutputBackend::Implementation(
+          CAS, Cache, BaseKey, InputsAndOutputs, Opts, Action,
+          WriteOutputHashXAttr, UseCASBackend)) {}
 
 SwiftCASOutputBackend::~SwiftCASOutputBackend() { delete &Impl; }
 
 bool SwiftCASOutputBackend::isStoredDirectly(file_types::ID Kind) {
   return !file_types::isProducedFromDiagnostics(Kind) &&
-         Kind != file_types::TY_Dependencies;
+         Kind != file_types::TY_Dependencies &&
+         Kind != file_types::TY_ConstValues;
 }
 
 IntrusiveRefCntPtr<OutputBackend> SwiftCASOutputBackend::cloneImpl() const {
   return makeIntrusiveRefCnt<SwiftCASOutputBackend>(
       Impl.CAS, Impl.Cache, Impl.BaseKey, Impl.InputsAndOutputs, Impl.Opts,
-      Impl.Action);
+      Impl.Action, Impl.WriteOutputHashXAttr, Impl.UseCASBackend);
+}
+
+bool SwiftCASOutputBackend::isCachedOutput(StringRef Path) const {
+  auto ProducingInput = Impl.OutputToInputMap.find(Path);
+  if (ProducingInput != Impl.OutputToInputMap.end()) {
+    file_types::ID Kind = ProducingInput->second.second;
+    // With MCCAS, the MCCAS object is stored instead of the object file, see
+    // storeMCCASObjectID().
+    if (Impl.UseCASBackend && Kind == file_types::TY_Object)
+      return false;
+    return isStoredDirectly(Kind);
+  }
+  assert(Path.starts_with(Impl.Opts.SymbolGraphOutputDir) &&
+         "Unknown output file");
+  return true;
 }
 
 Expected<std::unique_ptr<OutputFileImpl>>
 SwiftCASOutputBackend::createFileImpl(StringRef ResolvedPath,
                                       std::optional<OutputConfig> Config) {
-  return Impl.createFileImpl(ResolvedPath, Config);
+  // Uncached output kinds are only written on disk.
+  if (!isCachedOutput(ResolvedPath))
+    return createFileOnDisk(ResolvedPath, Config);
+  return CASExportingOutputBackend::createFileImpl(ResolvedPath, Config);
+}
+
+Error SwiftCASOutputBackend::recordOutput(StringRef Path, ObjectRef BytesRef) {
+  auto ProducingInput = Impl.OutputToInputMap.find(Path);
+  if (ProducingInput == Impl.OutputToInputMap.end())
+    return Impl.recordSymbolGraphOutput(Path, BytesRef);
+  return Impl.recordOutput(Path, BytesRef, ProducingInput->second.first,
+                           ProducingInput->second.second);
 }
 
 file_types::ID SwiftCASOutputBackend::getOutputFileType(StringRef Path) const {
@@ -174,16 +162,14 @@ Error SwiftCASOutputBackend::storeCachedDiagnostics(unsigned InputIndex,
                    file_types::ID::TY_CachedDiagnostics);
 }
 
-Error SwiftCASOutputBackend::storeMakeDependenciesFile(StringRef OutputFilename,
-                                                       llvm::StringRef Bytes) {
+Error SwiftCASOutputBackend::storeSupplementaryOutputFile(
+    StringRef OutputFilename, llvm::StringRef Bytes) {
   auto Input = Impl.OutputToInputMap.find(OutputFilename);
   if (Input == Impl.OutputToInputMap.end())
     return llvm::createStringError("InputIndex for output file not found!");
   auto InputIndex = Input->second.first;
-  assert(Input->second.second == file_types::TY_Dependencies &&
-         "wrong output type");
-  return storeImpl(OutputFilename, Bytes, InputIndex,
-                   file_types::TY_Dependencies);
+  auto OutputKind = Input->second.second;
+  return storeImpl(OutputFilename, Bytes, InputIndex, OutputKind);
 }
 
 Error SwiftCASOutputBackend::storeMCCASObjectID(StringRef OutputFilename,
@@ -197,8 +183,10 @@ Error SwiftCASOutputBackend::storeMCCASObjectID(StringRef OutputFilename,
     return createStringError("Invalid CASID: " + ID.toString() +
                              ". No associated ObjectRef found!");
 
-  Impl.OutputRefs[InputIndex].insert({file_types::TY_Object, *MCRef});
-  return Impl.finalizeCacheKeysFor(InputIndex);
+  if (Impl.addProducedOutput(InputIndex, file_types::TY_Object, *MCRef))
+    return Impl.finalizeCacheKeysFor(InputIndex);
+
+  return Error::success();
 }
 
 void SwiftCASOutputBackend::Implementation::initBackend(
@@ -241,30 +229,61 @@ Error SwiftCASOutputBackend::Implementation::storeImpl(
     StringRef Path, StringRef Bytes, unsigned InputIndex,
     file_types::ID OutputKind) {
   std::optional<ObjectRef> BytesRef;
-  if (Error E = CAS.storeFromString(std::nullopt, Bytes).moveInto(BytesRef))
+  if (Error E = CAS.storeFromString(/*Refs*/ {}, Bytes).moveInto(BytesRef))
     return E;
+  return recordOutput(Path, *BytesRef, InputIndex, OutputKind);
+}
 
+Error SwiftCASOutputBackend::Implementation::recordSymbolGraphOutput(
+    StringRef Path, ObjectRef BytesRef) {
+  bool Shortened = Path.consume_front(Opts.SymbolGraphOutputDir);
+  assert(Shortened && "symbol graph path outside output dir");
+  (void)Shortened;
+  std::optional<ObjectRef> PathRef;
+  if (Error E = CAS.storeFromString(/*Refs*/ {}, Path).moveInto(PathRef))
+    return E;
+  auto Ref = CAS.store({*PathRef, BytesRef}, {});
+  if (!Ref)
+    return Ref.takeError();
+  SymbolGraphOutputRefs.push_back(*Ref);
+  return Error::success();
+}
+
+Error SwiftCASOutputBackend::Implementation::recordOutput(
+    StringRef Path, ObjectRef BytesRef, unsigned InputIndex,
+    file_types::ID OutputKind) {
   LLVM_DEBUG(llvm::dbgs() << "DEBUG: producing CAS output of type \'"
                           << file_types::getTypeName(OutputKind)
                           << "\' for input \'" << InputIndex << "\': \'"
-                          << CAS.getID(*BytesRef).toString() << "\'\n";);
+                          << CAS.getID(BytesRef).toString() << "\'\n";);
 
-  OutputRefs[InputIndex].insert({OutputKind, *BytesRef});
+  // The output file is on disk already, see CASExportingOutputBackend.
+  if (WriteOutputHashXAttr && OutputKind == file_types::TY_Object) {
+    if (auto E = llvm::cas::writeCASHashXAttr(CAS.getID(BytesRef), Path))
+      return E;
+  }
+  if (addProducedOutput(InputIndex, OutputKind, BytesRef))
+    return finalizeCacheKeysFor(InputIndex);
+  return Error::success();
+}
 
-  return finalizeCacheKeysFor(InputIndex);
+bool SwiftCASOutputBackend::Implementation::addProducedOutput(
+    unsigned InputIndex, file_types::ID OutputKind,
+    ObjectRef BytesRef) {
+  llvm::sys::SmartScopedLock<true> LockOutput(OutputLock);
+  auto &ProducedOutputs = OutputRefs[InputIndex];
+  ProducedOutputs.insert({OutputKind, BytesRef});
+
+  return llvm::all_of(OutputToInputMap, [&](auto &E) {
+    return (E.second.first != InputIndex ||
+            ProducedOutputs.count(E.second.second));
+  });
 }
 
 Error SwiftCASOutputBackend::Implementation::finalizeCacheKeysFor(
     unsigned InputIndex) {
-  auto ProducedOutputs = OutputRefs[InputIndex];
+  const auto &ProducedOutputs = OutputRefs[InputIndex];
   assert(!ProducedOutputs.empty() && "Expect outputs for this input");
-
-  // If not all outputs for the input are emitted, return.
-  if (!llvm::all_of(OutputToInputMap, [&](auto &E) {
-        return (E.second.first != InputIndex ||
-                ProducedOutputs.count(E.second.second));
-      }))
-    return Error::success();
 
   std::vector<std::pair<file_types::ID, ObjectRef>> OutputsForInput;
   llvm::for_each(ProducedOutputs, [&OutputsForInput](auto E) {
@@ -312,7 +331,7 @@ Error SwiftCASOutputBackend::Implementation::finalizeCacheKeysFor(
     for (auto &Outs : OutputsForInput)
       Builder.addOutput(Outs.first, Outs.second);
 
-    if (auto Err = Builder.build(CAS).moveInto(Result))
+    if (auto Err = Builder.build(CAS, InputIndex).moveInto(Result))
       return Err;
   }
 
@@ -325,7 +344,8 @@ Error SwiftCASOutputBackend::Implementation::finalizeCacheKeysFor(
                           << CAS.getID(*CacheKey).toString() << "\' => \'"
                           << CAS.getID(*Result).toString() << "\'\n";);
 
-  if (auto E = Cache.put(CAS.getID(*CacheKey), CAS.getID(*Result))) {
+  if (auto E = Cache.put(CAS.getID(*CacheKey), CAS.getID(*Result),
+                         /*CanBeDistributed=*/true)) {
     // If `SWIFT_STRICT_CAS_ERRORS` environment is set, do not attempt to
     // recover from error.
     if (::getenv("SWIFT_STRICT_CAS_ERRORS"))

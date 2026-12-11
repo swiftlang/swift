@@ -52,6 +52,9 @@ ERROR(bridging_objcbridgeable_broken,none,
 ERROR(sil_function_redefinition,none,
       "multiple definitions of symbol '%0'",
       (StringRef))
+ERROR(sil_function_redefinition_bug,none,
+      "multiple definitions of symbol '%0'; " SWIFT_BUG_REPORT_MESSAGE,
+      (StringRef))
 NOTE(sil_function_redefinition_note,none,
       "other definition here",
       ())
@@ -84,7 +87,7 @@ ERROR(unimplemented_generator_witnesses,none,
       "protocol conformance emission for generator coroutines is unimplemented",
       ())
 
-ERROR(exclusivity_access_required,none,
+GROUPED_ERROR(exclusivity_access_required,ExclusivityViolation,none,
       "overlapping accesses to %0, but "
       "%select{initialization|read|modification|deinitialization}1 requires "
       "exclusive access; "
@@ -92,18 +95,18 @@ ERROR(exclusivity_access_required,none,
               "consider calling MutableCollection.swapAt(_:_:)}2",
       (StringRef, unsigned, bool))
 
-ERROR(exclusivity_access_required_unknown_decl,none,
+GROUPED_ERROR(exclusivity_access_required_unknown_decl,ExclusivityViolation,none,
         "overlapping accesses, but "
         "%select{initialization|read|modification|deinitialization}0 requires "
         "exclusive access; consider copying to a local variable", (unsigned))
 
-ERROR(exclusivity_access_required_moveonly,none,
+GROUPED_ERROR(exclusivity_access_required_moveonly,ExclusivityViolation,none,
       "overlapping accesses to %0, but "
       "%select{initialization|read|modification|deinitialization}1 requires "
       "exclusive access",
       (StringRef, unsigned))
 
-ERROR(exclusivity_access_required_unknown_decl_moveonly,none,
+GROUPED_ERROR(exclusivity_access_required_unknown_decl_moveonly,ExclusivityViolation,none,
         "overlapping accesses, but "
         "%select{initialization|read|modification|deinitialization}0 requires "
         "exclusive access", (unsigned))
@@ -141,6 +144,19 @@ NOTE(function_declared_here,none,
 ERROR(deserialize_function_type_mismatch,Fatal,
       "type mismatch of function '%0', declared as %1 but used in a swift module as %2",
       (StringRef, Type, Type))
+
+ERROR(deserialize_function_linkage_mismatch,Fatal,
+      "linkage mismatch of function '%0', declared as %1 but expected as %2",
+      (StringRef, StringRef, StringRef))
+
+ERROR(deserialize_function_body_module_not_loaded,Fatal,
+      "cannot deserialize the body of '%0' from module '%1'; "
+      "it references module '%2', which is not loaded",
+      (StringRef, StringRef, StringRef))
+NOTE(deserialize_function_body_module_not_loaded_note,none,
+     "module '%0' may depend on '%1' through an import that clients don't "
+     "load; import '%1' explicitly to work around this",
+     (StringRef, StringRef))
 
 ERROR(without_actually_escaping_on_isolated_any,none,
       "withoutActuallyEscaping is currently unimplemented for '@isolated(any)' "
@@ -222,10 +238,10 @@ ERROR(ivar_not_initialized_at_implicit_superinit,none,
       (StringRef, bool))
 ERROR(ivar_not_initialized_by_init_accessor,none,
       "property %0 not initialized by init accessor",
-      (DeclName))
+      (StringRef))
 
 ERROR(noncopyable_dynamic_lifetime_unsupported,none,
-      "conditional initialization or destruction of noncopyable types is not "
+      "conditional initialization or destruction of non-'Copyable' types is not "
       "supported; this variable must be consistently in an initialized or "
       "uninitialized state through every code path", ())
 
@@ -241,7 +257,7 @@ ERROR(use_of_self_before_fully_init,none,
 NOTE(stored_property_not_initialized,none,
      "'%0' not initialized", (StringRef))
 NOTE(isolated_property_initializer,none,
-     "%1 default value of '%0' cannot be used in a %2 initalizer",
+     "%1 default value of '%0' cannot be used in a %2 initializer",
      (StringRef, ActorIsolation, ActorIsolation))
 
 ERROR(selfinit_multiple_times,none,
@@ -263,6 +279,9 @@ ERROR(self_inside_catch_superselfinit,none,
 ERROR(return_from_init_without_initing_stored_properties,none,
       "return from initializer without initializing all"
       " stored properties", ())
+ERROR(return_from_failable_init_without_nil,none,
+      "return from failable initializer before initializing all stored "
+      "properties; did you mean to return 'nil'?", ())
 
 ERROR(explicit_store_of_compilerinitialized,none,
       "illegal assignment to '@_compilerInitialized' storage", ())
@@ -278,6 +297,9 @@ ERROR(immutable_property_already_initialized,none,
       (StringRef))
 NOTE(initial_value_provided_in_let_decl,none,
      "initial value already provided in 'let' declaration", ())
+ERROR(definite_init_bug_unknown_storage,none,
+      "initialization of this value cannot be verified. This is a compiler bug. "
+      "Please file a bug with a small example of the bug", ())
 ERROR(mutation_of_property_of_immutable_value,none,
       "cannot mutate %select{property %0|subscript}1 of immutable value '%2'",
       (DeclBaseName, bool, StringRef))
@@ -342,6 +364,8 @@ WARNING(unreachable_code_after_stmt,none,
         "be executed", (unsigned))
 WARNING(unreachable_case,none,
         "%select{case|default}0 will never be executed", (bool))
+NOTE(default_after_catchall,none,
+     "a 'default' case is equivalent to a catch-all case; remove one", ())
 WARNING(switch_on_a_constant,none,
         "switch condition evaluates to a constant", ())
 NOTE(unreachable_code_note,none, "will never be executed", ())
@@ -361,7 +385,7 @@ ERROR(performance_metadata_type,none,
 ERROR(performance_allocating,none,
       "%0 can cause an allocation", (StringRef))
 ERROR(performance_deallocating,none,
-      "%0 can cause an deallocation", (StringRef))
+      "%0 can cause a deallocation", (StringRef))
 ERROR(performance_deallocating_type,none,
       "%0 a value of type %1 can cause a deallocation", (StringRef, Type))
 ERROR(performance_locking,none,
@@ -378,45 +402,38 @@ ERROR(bad_attr_on_non_const_global,none,
       "global variable must be a compile-time constant to use %0 attribute", (StringRef))
 ERROR(global_must_be_compile_time_const,none,
       "global variable must be a compile-time constant", ())
-ERROR(embedded_cannot_specialize_class_method,none,
-      "classes cannot have a non-final, generic method %0 in embedded Swift", (DeclName))
-ERROR(embedded_cannot_specialize_witness_method,none,
-      "a protocol type cannot contain a generic method %0 in embedded Swift", (DeclName))
-ERROR(cannot_specialize_class,none,
-      "cannot specialize %0 because class definition is not available (make sure to build with -wmo)", (Type))
-ERROR(embedded_swift_existential_type,none,
-      "cannot use a value of protocol type %0 in embedded Swift", (Type))
-ERROR(embedded_swift_existential_protocol,none,
-      "cannot use a value of protocol type 'any %0' in embedded Swift", (StringRef))
-ERROR(embedded_swift_existential,none,
-      "cannot use a value of protocol type in embedded Swift", ())
 ERROR(perf_diag_existential_type,none,
       "cannot use a value of protocol type %0 in '@_noExistential' function", (Type))
 ERROR(perf_diag_existential,none,
       "cannot use a value of protocol type in '@_noExistential' function", ())
-ERROR(embedded_swift_value_deinit,none,
-      "cannot de-virtualize deinit of type %0", (Type))
-ERROR(embedded_swift_metatype_type,none,
+
+// Embedded Swift diagnostics
+GROUPED_ERROR(embedded_cannot_specialize_class_method,EmbeddedRestrictions,none,
+      "classes cannot have a non-final, generic method %0 in embedded Swift", (DeclName))
+GROUPED_ERROR(embedded_cannot_specialize_witness_method,EmbeddedRestrictions,none,
+      "a protocol type cannot contain a generic method %0 in embedded Swift", (DeclName))
+GROUPED_ERROR(cannot_specialize_class,EmbeddedRestrictions,none,
+      "cannot specialize %0 because class definition is not available (make sure to build with -wmo)", (Type))
+GROUPED_ERROR(embedded_infinite_class_specialization,EmbeddedRestrictions,none,
+      "cannot specialize %0 in embedded Swift because its methods create infinitely many specializations of the class", (Type))
+GROUPED_ERROR(embedded_infinite_conformance_specialization,EmbeddedRestrictions,none,
+      "cannot specialize the conformance of %0 to '%1' in embedded Swift because its witness methods create infinitely many specializations of the conformance", (Type, StringRef))
+GROUPED_ERROR(embedded_swift_metatype_type,EmbeddedRestrictions,none,
       "cannot use metatype of type %0 in embedded Swift", (Type))
-ERROR(embedded_swift_metatype,none,
-      "cannot use metatype in embedded Swift", ())
-ERROR(embedded_swift_keypath,none,
+GROUPED_ERROR(embedded_swift_keypath,EmbeddedRestrictions,none,
       "cannot use key path in embedded Swift", ())
-ERROR(embedded_swift_dynamic_cast,none,
+GROUPED_WARNING(perf_hint_keypath_captures_values,HeapAllocation,none,
+      "a key path that captures %0 value%s0 requires a heap allocation",
+      (unsigned))
+GROUPED_ERROR(embedded_swift_dynamic_cast,EmbeddedRestrictions,none,
       "cannot do dynamic casting in embedded Swift", ())
-ERROR(embedded_swift_allocating_type,none,
-      "cannot use allocating type %0 in -no-allocations mode", (Type))
-ERROR(embedded_swift_allocating_coroutine,none,
-      "cannot use co-routines (like accessors) in -no-allocations mode", ())
-ERROR(embedded_swift_allocating_closure,none,
-      "cannot use escaping closures in -no-allocations mode", ())
-ERROR(embedded_swift_allocating,none,
-      "cannot use allocating operation in -no-allocations mode", ())
-ERROR(embedded_capture_of_generic_value_with_deinit,none,
-      "capturing generic non-copyable type with deinit in escaping closure not supported in embedded Swift", ())
-ERROR(embedded_call_generic_function,none,
+GROUPED_WARNING(embedded_swift_cast_to_nonunique_type,EmbeddedRestrictions,none,
+      "casting to %0 across a module boundary in embedded Swift may fail at "
+      "runtime because its type metadata is not unique; mark %0 with "
+      "'@export(interface)' in its defining module", (Type))
+GROUPED_ERROR(embedded_call_generic_function,EmbeddedRestrictions,none,
       "cannot specialize generic function or default protocol method in this context", ())
-ERROR(embedded_call_generic_function_with_dynamic_self,none,
+GROUPED_ERROR(embedded_call_generic_function_with_dynamic_self,EmbeddedRestrictions,none,
       "cannot call an initializer or static method, which is defined as default protocol method, from a class method or initializer", ())
 NOTE(embedded_specialization_called_from,none,
       "generic specialization called here", ())
@@ -424,10 +441,49 @@ NOTE(embedded_existential_created,none,
       "protocol type value created here", ())
 NOTE(embedded_constructor_called,none,
       "instance of type created here", ())
+GROUPED_ERROR(embedded_variadic_generic, EmbeddedRestrictions, none,
+              "cannot specialize pack expression or statement in embedded Swift. This is a compiler bug. Please file a bug with a small example of the bug", ())
+
+// no-allocations diagnostics
+GROUPED_WARNING(embedded_swift_allocating_type,HeapAllocation,none,
+      "creating an instance of type %0 involves heap allocation", (Type))
+GROUPED_WARNING(embedded_swift_allocating_coroutine,HeapAllocation,none,
+      "coroutine accessor involves heap allocation",
+      ())
+GROUPED_WARNING(embedded_swift_allocating_async,HeapAllocation,none,
+      "async call involves heap allocation", ())
+GROUPED_WARNING(embedded_swift_allocating_closure,HeapAllocation,none,
+      "escaping closure involves heap allocation", ())
+GROUPED_WARNING(embedded_swift_allocating,HeapAllocation,none,
+      "function conversion involves heap allocation", ())
+GROUPED_WARNING(embedded_swift_allocation_raw,HeapAllocation,none,
+      "explicit heap allocation", ())
+GROUPED_WARNING(embedded_swift_allocating_existential_box,HeapAllocation,none,
+      "boxing a value of type %1 into an %0 involves heap allocation",
+      (Type, Type))
+GROUPED_WARNING(embedded_swift_allocating_existential_metatype_box,HeapAllocation,none,
+      "boxing type %1 into an %0 can result in later heap allocation",
+      (Type, Type))
+
 ERROR(wrong_linkage_for_serialized_function,none,
       "function has wrong linkage to be called from %0", (StringRef))
 NOTE(performance_called_from,none,
       "called from here", ())
+
+// ManualOwnership diagnostics
+GROUPED_WARNING(manualownership_copy,SemanticCopies,none,
+      "implicit 'copy' happens here; please report this vague diagnostic as a bug", ())
+GROUPED_WARNING(manualownership_copy_happened,SemanticCopies,none,
+      "accessing %0 may produce a copy; write 'copy' to acknowledge or 'consume' to elide", (Identifier))
+GROUPED_WARNING(manualownership_copy_demanded,SemanticCopies,none,
+      "independent copy of %0 is required here; write 'copy' to acknowledge or 'consume' to elide", (Identifier))
+GROUPED_WARNING(manualownership_copy_captured,SemanticCopies,none,
+      "closure capture of '%0' requires independent copy of it; write [%0 = copy %0] in the closure's capture list to acknowledge", (StringRef))
+
+GROUPED_WARNING(manualownership_exclusivity,DynamicExclusivity,none,
+      "exclusive access here will be checked at runtime; please report this vague diagnostic as a bug", ())
+GROUPED_WARNING(manualownership_exclusivity_named,DynamicExclusivity,none,
+      "accessing %0 here may incur runtime exclusivity check%1", (Identifier, StringRef))
 
 // 'transparent' diagnostics
 ERROR(circular_transparent,none,
@@ -435,12 +491,21 @@ ERROR(circular_transparent,none,
 NOTE(note_while_inlining,none,
      "while inlining here", ())
 
+// '@inline(always)' diagnostics
+ERROR(circular_inlineAlways,none,
+      "inlining '@inline(always)' functions forms circular loop", ())
+
 // Pre-specializations
 ERROR(cannot_prespecialize,none,
       "Cannot pre-specialize %0", (StringRef))
 ERROR(missing_prespecialization,none,
       "Pre-specialized function %0 missing in SwiftOnoneSupport module",
       (StringRef))
+ERROR(specialized_declaration_body_unavailable,none,
+      "cannot export a specialization of %0, %select{whose body isn't "
+      "available to this module unless it's '@inlinable' or its module is "
+      "built with cross-module optimization|which can't be specialized, e.g. "
+      "because it's 'dynamic' or '@_optimize(none)'}1", (DeclName, bool))
 
 // Arithmetic diagnostics.
 ERROR(integer_conversion_overflow,none,
@@ -671,6 +736,8 @@ NOTE(autodiff_cannot_differentiate_writes_to_global_variables,none,
      "cannot differentiate writes to global variables", ())
 NOTE(autodiff_cannot_differentiate_writes_to_mutable_captures,none,
      "cannot differentiate writes to mutable captures", ())
+NOTE(autodiff_cannot_differentiate_invalid_pointer_cast,none,
+     "cannot differentiate non-projection raw pointer operations", ())
 
 ERROR(non_physical_addressof,none,
       "addressof only works with purely physical lvalues; "
@@ -718,11 +785,15 @@ WARNING(warning_int_to_fp_inexact, none,
 // Flow-isolation diagnostics
 ERROR(isolated_after_nonisolated, none,
       "cannot access %kind1 here in "
-      "%select{nonisolated initializer|deinitializer}0",
-      (bool, const ValueDecl *))
+      "%select{%2 initializer|deinitializer}0",
+      (bool, const ValueDecl *, StringRef))
+ERROR(isolated_after_nonisolated_identifier, none,
+      "cannot access %1 here in "
+      "%select{%2 initializer|deinitializer}0",
+      (bool, Identifier, StringRef))
 NOTE(nonisolated_blame, none, "after %1%2 %3, "
-     "only nonisolated properties of 'self' can be accessed from "
-     "%select{this init|a deinit}0", (bool, StringRef, StringRef, DeclName))
+     "only %4 properties of 'self' can be accessed from "
+     "%select{this init|a deinit}0", (bool, StringRef, StringRef, DeclName, StringRef))
 ERROR(isolated_property_mutation_in_nonisolated_context,none,
       "actor-isolated %kind0 can not be %select{referenced|mutated}1 "
       "from a nonisolated context",
@@ -787,6 +858,13 @@ WARNING(oslog_call_in_unreachable_code, none, "os log call will never be "
 ERROR(global_string_pointer_on_non_constant, none, "globalStringTablePointer "
       "builtin must be used only on string literals", ())
 
+GROUPED_WARNING(runtime_failure_message_not_literal,
+        MissingRuntimeFailureMessage, none,
+        "runtime failure message is not a string literal; the failure will be "
+        "reported as '%0'", (StringRef))
+NOTE(runtime_failure_message_produced_here, none, "message is produced here",
+     ())
+
 ERROR(polymorphic_builtin_passed_non_trivial_non_builtin_type, none, "Argument "
       "of type %0 can not be passed as an argument to a Polymorphic "
       "builtin. Polymorphic builtins can only be passed arguments that are "
@@ -801,11 +879,6 @@ ERROR(builtin_get_function_isolation_bad_argument, none,
       "argument to 'extractFunctionIsolation' must have '@isolated(any)' "
       "function type",
       ())
-
-ERROR(box_to_stack_cannot_promote_box_to_stack_due_to_escape_alloc, none,
-      "Can not promote value from heap to stack due to value escaping", ())
-NOTE(box_to_stack_cannot_promote_box_to_stack_due_to_escape_location, none,
-     "value escapes here", ())
 
 WARNING(semantic_function_improper_nesting, none, "'@_semantics' function calls non-'@_semantics' function with nested '@_semantics' calls", ())
 
@@ -846,18 +919,39 @@ NOTE(discard_nontrivial_implicit_storage_note,none,
 
 ERROR(sil_movechecking_owned_value_consumed_more_than_once, none,
       "'%0' consumed more than once", (StringRef))
+ERROR(sil_movechecking_value_called_more_than_once, none,
+      "'%0' called more than once", (StringRef))
 ERROR(sil_movechecking_owned_value_consumed_and_used_at_same_time, none,
       "'%0' consumed and used at the same time", (StringRef))
 ERROR(sil_movechecking_value_used_after_consume, none,
       "'%0' used after consume", (StringRef))
 ERROR(sil_movechecking_guaranteed_value_consumed, none,
       "'%0' is borrowed and cannot be consumed", (StringRef))
+ERROR(sil_movechecking_guaranteed_value_called, none,
+      "'%0' is borrowed and cannot be called", (StringRef))
+NOTE(sil_movechecking_add_explicit_copy, none,
+     "write 'copy %0' to keep '%0' valid after this consume", (StringRef))
 ERROR(sil_movechecking_borrowed_parameter_captured_by_closure, none,
       "'%0' cannot be captured by an escaping closure since it is a borrowed "
       "parameter",
       (StringRef))
+ERROR(sil_movechecking_borrowed_value_consumed_without_copy, none,
+      "'%0' is borrowed and cannot be consumed without an explicit 'copy'",
+      (StringRef))
+ERROR(sil_movechecking_borrowed_value_captured_by_escaping_closure, none,
+      "borrowed '%0' cannot be captured by an escaping closure", (StringRef))
+NOTE(sil_movechecking_consume_explicit_copy, none,
+     "write 'copy %0' to consume a copy instead", (StringRef))
+NOTE(sil_movechecking_make_parameter_consuming, none,
+     "make '%0' a 'consuming' parameter to take ownership of it", (StringRef))
+NOTE(sil_movechecking_make_method_consuming, none,
+     "make %0 a 'consuming' method to take ownership of 'self'", (DeclName))
+NOTE(sil_movechecking_captured_by_borrowing_closure, none,
+     "'%0' is captured by this %select{local function|closure}1, which only "
+     "borrows it", (StringRef, bool))
 ERROR(sil_movechecking_capture_consumed, none,
-      "noncopyable '%0' cannot be consumed when captured by an escaping closure", (StringRef))
+      "non-'Copyable' '%0' cannot be consumed when captured by an escaping closure or borrowed by a non-'Escapable' type",
+      (StringRef))
 ERROR(sil_movechecking_not_reinitialized_before_end_of_function, none,
       "missing reinitialization of %select{inout parameter|closure capture}1 '%0' "
       "after consume", (StringRef, bool))
@@ -869,11 +963,13 @@ ERROR(sil_movechecking_not_reinitialized_before_end_of_access, none,
       "after consume while accessing memory", (StringRef, bool))
 ERROR(sil_movechecking_value_consumed_in_a_loop, none,
       "'%0' consumed in a loop", (StringRef))
+ERROR(sil_movechecking_value_called_in_a_loop, none,
+      "'%0' called in a loop", (StringRef))
 ERROR(sil_movechecking_use_after_partial_consume, none,
       "cannot use '%0' after partial consume", (StringRef))
 ERROR(sil_movechecking_notconsumable_but_assignable_was_consumed, none,
-      "cannot consume noncopyable stored property '%0' %select{of a class|that is global}1",
-      (StringRef, bool))
+      "cannot consume non-'Copyable' stored property '%0' %select{of a class|that is global|of a 'Copyable' struct}1",
+      (StringRef, unsigned))
 ERROR(sil_movechecking_cannot_destructure_has_deinit, none,
       "cannot partially consume '%0' when it has a deinitializer",
       (StringRef))
@@ -906,6 +1002,14 @@ ERROR(sil_movechecking_reinit_after_discard, none,
       "cannot reinitialize 'self' after 'discard self'", ())
 ERROR(sil_movechecking_consume_during_deinit, none,
       "'self' cannot be consumed during 'deinit'", ())
+ERROR(sil_movechecking_consume_entire_self_in_deinit, none,
+      "'self' cannot be consumed as an entire %0 value during 'deinit'; "
+      "either consume its individual properties, or memberwise-initialize a "
+      "new %0 value", (Type))
+ERROR(sil_movechecking_mutate_entire_self_in_deinit, none,
+      "'self' cannot be mutated as an entire %0 value during 'deinit'; "
+      "either mutate its individual properties, or memberwise-initialize a "
+      "new %0 value", (Type))
 
 NOTE(sil_movechecking_discard_self_here, none,
      "discarded self here", ())
@@ -915,6 +1019,10 @@ NOTE(sil_movechecking_consuming_use_here, none,
      "consumed here", ())
 NOTE(sil_movechecking_consumed_again_here, none,
      "consumed again here", ())
+NOTE(sil_movechecking_called_here, none,
+     "called here", ())
+NOTE(sil_movechecking_called_again_here, none,
+     "called again here", ())
 NOTE(sil_movechecking_two_consuming_uses_here, none,
      "multiple consumes here", ())
 NOTE(sil_movechecking_consuming_and_non_consuming_uses_here, none,
@@ -925,6 +1033,25 @@ NOTE(sil_movechecking_nonconsuming_use_here, none,
      "used here", ())
 NOTE(sil_movechecking_consumed_in_loop_here, none,
      "consumed in loop here", ())
+NOTE(sil_movechecking_called_in_loop_here, none,
+     "called in loop here", ())
+NOTE(sil_movechecking_exit_without_reinit, none,
+     "%select{if this call throws, the function exits|the function exits here by throwing an error|"
+     "the function returns here}0 "
+     "without reinitializing '%1'", (unsigned, StringRef))
+NOTE(sil_movechecking_consumed_by_argument_here, none,
+     "consumed here; %0 takes ownership of this argument", (DeclName))
+NOTE(sil_movechecking_consumed_by_method_here, none,
+     "consumed here by call to consuming method %0", (DeclName))
+NOTE(sil_movechecking_consumed_by_call_here, none,
+     "called here; calling a '%0' function consumes it", (StringRef))
+NOTE(sil_movechecking_consumed_again_by_call_here, none,
+     "called again here; calling a '%0' function consumes it", (StringRef))
+NOTE(sil_movechecking_consider_borrowing_parameter, none,
+     "consider making this parameter 'borrowing' if %0 does not need "
+     "ownership of it", (DeclName))
+NOTE(sil_movechecking_noncopyable_declared_here, none,
+     "'%0' declared here with noncopyable type %1", (StringRef, Type))
 NOTE(sil_movechecking_deinit_here, none,
      "deinitializer declared here", ())
 
@@ -932,9 +1059,11 @@ NOTE(sil_movechecking_deinit_here, none,
 ERROR(sil_movechecking_not_understand_consumable_and_assignable, none,
       "usage of no-implicit-copy value that the compiler can't verify. This is a compiler bug. Please file a bug with a small example of the bug", ())
 ERROR(sil_movechecking_not_understand_moveonly, none,
-      "usage of a noncopyable type that compiler can't verify. This is a compiler bug. Please file a bug with a small example of the bug", ())
+      "usage of a non-'Copyable' type that compiler can't verify. This is a compiler bug. Please file a bug with a small example of the bug", ())
 ERROR(sil_movechecking_bug_missed_copy, none,
-      "copy of noncopyable typed value. This is a compiler bug. Please file a bug with a small example of the bug", ())
+      "copy of non-'Copyable' typed value. This is a compiler bug. Please file a bug with a small example of the bug", ())
+ERROR(sil_lifetime_resolution_bug_missed_copy, none,
+      "LifetimeResolution missed diagnosing a copy. This is a compiler bug. Please file a bug with a small example of the bug", ())
 ERROR(sil_movechecking_bug_exclusivity_violation, none,
       "'%0' has an unexpected exclusivity violation. This is a compiler bug. Please file a bug with a small example of the bug", (StringRef))
 ERROR(sil_movekillscopyablevalue_move_applied_to_unsupported_move, none,
@@ -943,6 +1072,19 @@ ERROR(sil_movekillscopyablevalue_move_applied_to_unsupported_move, none,
 ERROR(sil_movekillscopyable_move_applied_to_nonlocal_memory, none,
       "'consume' cannot be applied to %select{globals|escaping captures}0",
       (unsigned))
+
+// Implicit destroy checker
+ERROR(sil_implicit_destroy_not_consumed, none,
+      "'%0' is not %select{consumed|called}1 on all paths",
+      (StringRef, unsigned))
+ERROR(sil_implicit_destroy_unnamed_not_consumed, none,
+      "%select{value of type %0|'@once' function}1 is not "
+      "%select{consumed|called}1 on all paths",
+      (Type, unsigned))
+NOTE(sil_implicit_destroy_path_exit, none,
+     "path exits here without %select{a consume|a call}0", (unsigned))
+ERROR(sil_implicit_destroy_discard_unsupported, none,
+      "'discard' is not yet supported for nondeinitable type %0", (Type))
 
 
 // Implicit inout-to-UnsafeRawPointer conversions
@@ -977,7 +1119,7 @@ NOTE(sil_referencebinding_inout_binding_here, none,
 //===
 // Misc
 
-ERROR(regionbasedisolation_unknown_pattern, none,
+GROUPED_ERROR(regionbasedisolation_unknown_pattern, RegionIsolationUnknownPattern, none,
       "pattern that the region-based isolation checker does not understand how to check. Please file a bug",
       ())
 NOTE(regionbasedisolation_maybe_race, none,
@@ -998,23 +1140,23 @@ GROUPED_ERROR(regionbasedisolation_type_send_yields_race, SendingRisksDataRace, 
       (Type))
 NOTE(regionbasedisolation_type_use_after_send, none,
       "sending value of non-Sendable type %0 to %1 callee risks causing data races between %1 and local %2 uses",
-      (Type, ActorIsolation, ActorIsolation))
+      (Type, StringRef, StringRef))
 NOTE(regionbasedisolation_type_use_after_send_callee, none,
      "sending value of non-Sendable type %0 to %1 %kind2 risks causing data "
      "races between %1 and local %3 uses",
-     (Type, ActorIsolation, const ValueDecl *, ActorIsolation))
+     (Type, StringRef, const ValueDecl *, StringRef))
 
 NOTE(regionbasedisolation_named_info_send_yields_race, none,
-     "sending %1%0 to %2 callee risks causing data races between %2 and local %3 uses",
-     (Identifier, StringRef, ActorIsolation, ActorIsolation))
+     "sending %select{%2 |}0%1 to %3 callee risks causing data races between %3 and local %4 uses",
+     (bool, Identifier, StringRef, StringRef, StringRef))
 NOTE(regionbasedisolation_named_info_send_yields_race_callee, none,
-     "sending %1%0 to %2 %kind3 risks causing data races between %2 and local %4 uses",
-     (Identifier, StringRef, ActorIsolation, const ValueDecl *, ActorIsolation))
+     "sending %select{%2 |}0%1 to %3 %kind4 risks causing data races between %3 and local %5 uses",
+     (bool, Identifier, StringRef, StringRef, const ValueDecl *, StringRef))
 
 // Use after send closure.
 NOTE(regionbasedisolation_type_isolated_capture_yields_race, none,
       "sending value of non-Sendable type %0 to %1 closure due to closure capture risks causing races in between %1 and %2 uses",
-      (Type, ActorIsolation, ActorIsolation))
+      (Type, StringRef, StringRef))
 
 // Value captured in async let and reused.
 NOTE(regionbasedisolation_named_nonisolated_asynclet_name, none,
@@ -1025,8 +1167,10 @@ NOTE(regionbasedisolation_named_value_used_after_explicit_sending, none,
       "%0 used after being passed as a 'sending' parameter; Later uses could race",
       (Identifier))
 NOTE(regionbasedisolation_named_isolated_closure_yields_race, none,
-      "%0%1 is captured by a %2 closure. %2 uses in closure may race against later %3 uses",
-      (StringRef, Identifier, ActorIsolation, ActorIsolation))
+      "%select{%1 |}0%2 is captured by a %3 closure. %3 uses in closure may race against %select{later %4 uses|code in the current isolation context}5",
+      (bool, StringRef, Identifier, StringRef, StringRef, bool))
+NOTE(regionbasedisolation_named_isolated_closure_yields_race_mutable, none,
+     "%0 closure captures reference to mutable %1 which remains modifiable by %select{%3 code|code in the current isolation context}2", (StringRef, Identifier, bool, StringRef))
 
 NOTE(regionbasedisolation_typed_use_after_sending, none,
       "Passing value of non-Sendable type %0 as a 'sending' argument risks causing races in between local and caller code",
@@ -1039,36 +1183,48 @@ NOTE(regionbasedisolation_typed_use_after_sending_callee, none,
 // Sending Never Sendable Emitter
 
 NOTE(regionbasedisolation_named_send_never_sendable, none,
-      "sending %1%0 to %2 callee risks causing data races between %2 and %3 uses",
-      (Identifier, StringRef, ActorIsolation, StringRef))
+      "sending %select{%2 |}0%1 to %3 callee risks causing data races between %3 %select{|code }5and %select{%4 uses|code in the current isolation context}5",
+      (bool, Identifier, StringRef, StringRef, StringRef, bool))
 NOTE(regionbasedisolation_named_send_never_sendable_callee, none,
-      "sending %1%0 to %2 %kind3 risks causing data races between %2 and %4 uses",
-      (Identifier, StringRef, ActorIsolation, const ValueDecl *, StringRef))
+      "sending %select{%2 |}0%1 to %3 %kind4 risks causing data races between %3 %select{|code }6and %select{%5 uses|code in the current isolation context}6",
+      (bool, Identifier, StringRef, StringRef, const ValueDecl *, StringRef, bool))
 
 NOTE(regionbasedisolation_named_send_into_sending_param, none,
-     "%0%1 is passed as a 'sending' parameter; Uses in callee may race with "
-     "later %0uses",
-     (StringRef, Identifier))
+     "%select{%1 |}0%2 is passed as a 'sending' parameter; Uses in callee may race with "
+     "%select{later %1 uses|code in the current isolation context}3",
+     (bool, StringRef, Identifier, bool))
 NOTE(regionbasedisolation_named_nosend_send_into_result, none,
-     "%0%1 cannot be a 'sending' result. %2 uses may race with caller uses",
-     (StringRef, Identifier, StringRef))
+     "%select{%1 |}0%2 cannot be a 'sending' result. %select{%3 uses|Code in the current task}4 may race with caller uses",
+     (bool, StringRef, Identifier, StringRef, bool))
 NOTE(regionbasedisolation_typed_tns_passed_to_sending, none,
      "Passing %0 value of non-Sendable type %1 as a 'sending' parameter risks "
-     "causing races inbetween %0 uses and uses reachable from the callee",
+     "causing races in between %0 uses and uses reachable from the callee",
      (StringRef, Type))
 
-ERROR(regionbasedisolation_typed_tns_passed_sending_closure, none,
+GROUPED_ERROR(regionbasedisolation_typed_tns_passed_sending_closure, SendingClosureRisksDataRace, none,
      "passing closure as a 'sending' parameter risks causing data races between %0 and concurrent execution of the closure",
      (StringRef))
 NOTE(regionbasedisolation_typed_tns_passed_to_sending_closure_helper_have_value, none,
      "closure captures %0 %1",
      (StringRef, DeclName))
 NOTE(regionbasedisolation_typed_tns_passed_to_sending_closure_helper_have_value_task_isolated, none,
-     "closure captures %0 which is accessible to code in the current task",
+     "closure captures %0 which is accessible to code in the current isolation context",
      (DeclName))
 NOTE(regionbasedisolation_typed_tns_passed_to_sending_closure_helper_have_boxed_value_task_isolated, none,
-     "closure captures reference to mutable %kind0 which is accessible to code in the current task",
+     "closure captures reference to mutable %kind0 which remains modifiable by code in the current isolation context",
      (const ValueDecl *))
+GROUPED_ERROR(regionbasedisolation_sent_closure_captures_mutable_var, SendingRisksDataRace, none,
+     "closure passed as an argument to a 'sending' parameter captures reference to mutable %kind0 which is accessed later by code in the current isolation context",
+     (const ValueDecl *))
+GROUPED_ERROR(regionbasedisolation_sent_closure_captures_value, SendingRisksDataRace, none,
+     "closure passed as an argument to a 'sending' parameter captures %0 which is accessed later by code in the current isolation context",
+     (DeclName))
+GROUPED_ERROR(regionbasedisolation_sent_autoclosure_captures_mutable_var, SendingRisksDataRace, none,
+     "mutable %kind0 cannot be captured by 'sending' @autoclosure parameter because %0 is accessed later in the current task",
+     (const ValueDecl *))
+GROUPED_ERROR(regionbasedisolation_sent_autoclosure_captures_value, SendingRisksDataRace, none,
+     "%0 cannot be captured by 'sending' @autoclosure parameter because %0 is accessed later in the current task",
+     (DeclName))
 NOTE(regionbasedisolation_typed_tns_passed_to_sending_closure_helper_have_value_region, none,
      "closure captures %1 which is accessible to %0 code",
      (StringRef, DeclName))
@@ -1076,30 +1232,31 @@ NOTE(regionbasedisolation_typed_tns_passed_to_sending_closure_helper_have_value_
 NOTE(regionbasedisolation_typed_tns_passed_to_sending_closure_helper_multiple_value, none,
      "closure captures non-Sendable %0",
      (DeclName))
-NOTE(regionbasedisolation_closure_captures, none,
-     "closure captures %0",
-     (DeclName))
 NOTE(regionbasedisolation_closure_captures_actor, none,
      "closure captures %0 allowing access to %1 state within the closure",
      (DeclName, StringRef))
 
 NOTE(regionbasedisolation_typed_tns_passed_to_sending_callee, none,
-     "Passing %0 value of non-Sendable type %1 as a 'sending' parameter to %kind2 risks causing races inbetween %0 uses and uses reachable from %2",
+     "Passing %0 value of non-Sendable type %1 as a 'sending' parameter to %kind2 risks causing races in between %0 uses and uses reachable from %2",
      (StringRef, Type, const ValueDecl *))
 
 NOTE(regionbasedisolation_named_send_nt_asynclet_capture, none,
-      "sending %1 %0 into async let risks causing data races between nonisolated and %1 uses",
-      (Identifier, StringRef))
+      "sending %select{%1 |}2%0 into async let risks causing data races between nonisolated %select{|code }2and %select{%1 uses|code in the current isolation context}2",
+      (Identifier, StringRef, bool))
 NOTE(regionbasedisolation_typed_sendneversendable_via_arg, none,
-      "sending %0 value of non-Sendable type %1 to %2 callee risks causing races in between %0 and %2 uses",
-      (StringRef, Type, ActorIsolation))
+      "sending %select{%0 |}3value of non-Sendable type %1 to %2 callee risks causing races in between %select{%0 |code in the current isolation context }3and %2 uses",
+      (StringRef, Type, StringRef, bool))
 NOTE(regionbasedisolation_typed_sendneversendable_via_arg_callee, none,
-      "sending %0 value of non-Sendable type %1 to %2 %kind3 risks causing races in between %0 and %2 uses",
-      (StringRef, Type, ActorIsolation, const ValueDecl *))
+      "sending %select{%0 |}4value of non-Sendable type %1 to %2 %kind3 risks causing races in between %select{%0 |code in the current isolation context }4and %2 uses",
+      (StringRef, Type, StringRef, const ValueDecl *, bool))
+
+NOTE(regionbasedisolation_isolated_conformance_introduced, none,
+     "isolated conformance to %kind0 can be introduced here",
+     (const ValueDecl *))
 
 // Error that is only used when the send non sendable emitter cannot discover any
 // information to give a better diagnostic.
-ERROR(regionbasedisolation_task_or_actor_isolated_sent, none,
+GROUPED_ERROR(regionbasedisolation_task_or_actor_isolated_sent, RegionIsolation, none,
       "task or actor-isolated value cannot be sent", ())
 
 //===
@@ -1108,39 +1265,65 @@ ERROR(regionbasedisolation_task_or_actor_isolated_sent, none,
 NOTE(regionbasedisolation_inout_sending_must_be_reinitialized, none,
      "'inout sending' parameter must be reinitialized before function exit with a non-actor-isolated value",
      ())
-ERROR(regionbasedisolation_inout_sending_cannot_be_actor_isolated, none,
-      "'inout sending' parameter %0 cannot be %1at end of function",
-      (Identifier, StringRef))
+GROUPED_ERROR(regionbasedisolation_inout_sending_cannot_be_actor_isolated, RegionIsolation, none,
+      "'inout sending' parameter %0 %select{cannot be %1 at end of function|is accessible to code in the current isolation context at end of function}2",
+      (Identifier, StringRef, bool))
 NOTE(regionbasedisolation_inout_sending_cannot_be_actor_isolated_note, none,
-      "%1%0 risks causing races in between %1uses and caller uses since caller assumes value is not actor isolated",
-      (Identifier, StringRef))
+      "%select{%1 |}2%0 risks causing races in between %select{%1 uses|code in the current isolation context}2 and caller uses since caller assumes value is not actor isolated",
+      (Identifier, StringRef, bool))
+GROUPED_ERROR(regionbasedisolation_inout_sending_cannot_be_returned_param, RegionIsolation, none,
+      "'inout sending' parameter %0 cannot be returned",
+      (Identifier))
+GROUPED_ERROR(regionbasedisolation_inout_sending_cannot_be_returned_value, RegionIsolation, none,
+      "%0 cannot be returned",
+      (Identifier))
+GROUPED_ERROR(regionbasedisolation_inout_sending_cannot_be_returned_value_result, RegionIsolation, none,
+      "result of %kind0 cannot be returned",
+      (const ValueDecl *))
+NOTE(regionbasedisolation_inout_sending_cannot_be_returned_note_param, none,
+     "returning 'inout sending' parameter %0 risks concurrent access as caller assumes %0 and result can be sent to different isolation domains",
+     (Identifier))
+NOTE(regionbasedisolation_inout_sending_cannot_be_returned_note_value, none,
+     "returning %0 risks concurrent access to 'inout sending' parameter %1 as caller assumes %1 and result can be sent to different isolation domains",
+     (Identifier, Identifier))
+NOTE(regionbasedisolation_inout_sending_cannot_be_returned_note_return_value, none,
+     "returning result of %kind0 risks concurrent access to 'inout sending' parameter %1 as caller assumes %1 and result can be sent to different isolation domains",
+     (const ValueDecl *, Identifier))
+NOTE(regionbasedisolation_inout_sending_cannot_be_returned_note_actor_param, none,
+     "returning %0 risks concurrent access as caller assumes %0 is not actor-isolated and result is %1", (Identifier, StringRef))
+NOTE(regionbasedisolation_inout_sending_cannot_be_returned_note_actor_value, none,
+     "returning %0 risks concurrent access to 'inout sending' parameter %1 as caller assumes %1 is not actor-isolated and result is %2",
+     (Identifier, Identifier, StringRef))
+NOTE(regionbasedisolation_inout_sending_cannot_be_returned_note_actor_return_value, none,
+     "returning result of %kind0 risks concurrent access to 'inout sending' parameter %1 as caller assumes %1 is not actor-isolated and result is %2",
+     (const ValueDecl *, Identifier, StringRef))
 
 //===
 // Out Sending
 
-ERROR(regionbasedisolation_out_sending_cannot_be_actor_isolated_type, none,
-      "returning a %1 %0 value as a 'sending' result risks causing data races",
-      (Type, StringRef))
+GROUPED_ERROR(regionbasedisolation_out_sending_cannot_be_actor_isolated_type, RegionIsolation, none,
+      "returning a %select{%1 |}2%0 value as a 'sending' result risks causing data races%select{; the value is accessible to code in the current isolation context|}2",
+      (Type, StringRef, bool))
 NOTE(regionbasedisolation_out_sending_cannot_be_actor_isolated_note_type, none,
-      "returning a %1 %0 value risks causing races since the caller assumes the value can be safely sent to other isolation domains",
-      (Type, StringRef))
-ERROR(regionbasedisolation_out_sending_cannot_be_actor_isolated_named, none,
-      "returning %1 %0 as a 'sending' result risks causing data races",
-      (Identifier, StringRef))
+      "returning a %select{%1 |}2%0 value risks causing races since the caller assumes the value can be safely sent to other isolation domains%select{, but the value is accessible to code in the current isolation context|}2",
+      (Type, StringRef, bool))
+GROUPED_ERROR(regionbasedisolation_out_sending_cannot_be_actor_isolated_named, RegionIsolation, none,
+      "returning %select{%1 |}2%0 as a 'sending' result risks causing data races%select{; %0 is accessible to code in the current isolation context|}2",
+      (Identifier, StringRef, bool))
 NOTE(regionbasedisolation_out_sending_cannot_be_actor_isolated_note_named, none,
-      "returning %1 %0 risks causing data races since the caller assumes that %0 can be safely sent to other isolation domains",
-      (Identifier, StringRef))
+      "returning %select{%1 |}2%0 risks causing data races since the caller assumes that %0 can be safely sent to other isolation domains%select{, but %0 is accessible to code in the current isolation context|}2",
+      (Identifier, StringRef, bool))
 
 //===
 // non-Sendable Results
 
 // Example: returning main-actor isolated result to a custom-actor isolated context risks causing data races
-ERROR(rbi_isolation_crossing_result, none,
+GROUPED_ERROR(rbi_isolation_crossing_result, RegionIsolation, none,
       "non-Sendable %0-typed result can not be returned from %1 %kind2 to %3 context",
-      (Type, ActorIsolation, const ValueDecl *, ActorIsolation))
-ERROR(rbi_isolation_crossing_result_no_decl, none,
+      (Type, StringRef, const ValueDecl *, StringRef))
+GROUPED_ERROR(rbi_isolation_crossing_result_no_decl, RegionIsolation, none,
       "non-Sendable %0-typed result can not be returned from %1 function to %2 context",
-      (Type, ActorIsolation, ActorIsolation))
+      (Type, StringRef, StringRef))
 NOTE(rbi_non_sendable_nominal,none,
      "%kind0 does not conform to the 'Sendable' protocol",
       (const ValueDecl *))
@@ -1153,9 +1336,93 @@ NOTE(rbi_add_generic_parameter_sendable_conformance,none,
      "consider making generic parameter %0 conform to the 'Sendable' protocol",
      (Type))
 
+GROUPED_ERROR(regionbasedisolation_inout_sending_in_same_region, RegionIsolation, none,
+      "'inout sending' parameters %0 and %1 can be potentially accessed from each other at function return risking data races in caller",
+      (Identifier, Identifier))
+NOTE(regionbasedisolation_inout_sending_in_same_region_note, none,
+     "caller function assumes on return that %0 and %1 cannot be used to access each other implying sending them to different isolation domains does not risk a data race", (Identifier, Identifier))
+
+//===
+// Merge Region Failure Error
+//
+
+// Generic merge -- instruction does not match a more specific shape below.
+GROUPED_ERROR(rbi_merge_failure_unknown, RegionIsolationCrossIsolationDataRace, none,
+      "executing operation could allow for references between values exposed to "
+      "%select{%0 code|code in the current isolation context}2 and "
+      "%select{%1 code|code in the current isolation context}3 "
+      "risking data races",
+      (StringRef, StringRef, bool, bool))
+
+// Store / assignment that brings two domains into the same region.
+GROUPED_ERROR(rbi_merge_failure_assign, RegionIsolationCrossIsolationDataRace, none,
+      "assignment could allow for references between values exposed to "
+      "%select{%0 code|code in the current isolation context}2 and "
+      "%select{%1 code|code in the current isolation context}3 "
+      "risking data races",
+      (StringRef, StringRef, bool, bool))
+
+// Nonisolated callee receiving arguments from two different domains.
+GROUPED_ERROR(rbi_merge_failure_nonisolatedfn, RegionIsolationCrossIsolationDataRace, none,
+      "passing arguments to %kind2 could allow for references between values exposed to "
+      "%select{%0 code|code in the current isolation context}3 and "
+      "%select{%1 code|code in the current isolation context}4 "
+      "risking data races",
+      (StringRef, StringRef, const ValueDecl *, bool, bool))
+
+// Isolated callee receiving a value from a different domain.
+// Two variants: a named primary that includes the source value's name when we
+// can recover it, and an unnamed primary (no leading article) when we cannot.
+GROUPED_ERROR(rbi_merge_failure_isolatedfn, RegionIsolationCrossIsolationDataRace, none,
+      "passing value to %2 %kind1 could allow for references between values exposed to "
+      "%select{%0 code|code in the current isolation context}3 and "
+      "%select{%2 code|code in the current isolation context}4 "
+      "risking data races",
+      (StringRef, const ValueDecl *, StringRef, bool, bool))
+GROUPED_ERROR(rbi_merge_failure_isolatedfn_named, RegionIsolationCrossIsolationDataRace, none,
+      "passing %0 to %3 %kind2 could allow for references between values exposed to "
+      "%select{%1 code|code in the current isolation context}4 and "
+      "%select{%3 code|code in the current isolation context}5 "
+      "risking data races",
+      (Identifier, StringRef, const ValueDecl *, StringRef, bool, bool))
+
+// Cast across isolation domains.
+GROUPED_ERROR(rbi_merge_failure_cast, RegionIsolationCrossIsolationDataRace, none,
+      "casting value to type %1 could allow for references between values exposed to "
+      "%select{%0 code|code in the current isolation context}3 and "
+      "%select{%2 code|code in the current isolation context}4 "
+      "risking data races",
+      (StringRef, Type, StringRef, bool, bool))
+
+// Per-value notes -- two variants. We use the named form when we can recover a
+// name for the value, otherwise the bare form. We deliberately do not emit a
+// "value of type T" form, because SIL values often do not carry a reliable AST
+// type.
+NOTE(rbi_merge_failure_value_note_named, none,
+     "%0 is exposed to %select{%1 code|code in the current isolation context}2",
+     (Identifier, StringRef, bool))
+NOTE(rbi_merge_failure_value_note_bare, none,
+     "value is exposed to %select{%0 code|code in the current isolation context}1",
+     (StringRef, bool))
+
+GROUPED_NOTE(regionbasedisolation_value_became_part_of_isolated_region,
+     RegionIsolationIsolationHistory, none,
+     "value was merged into %select{%0 code|code in the current isolation "
+     "context}1 region here",
+     (StringRef, bool))
+
+GROUPED_NOTE(regionbasedisolation_chain_value_exposed,
+     RegionIsolationIsolationHistory, none,
+     "%select{|result of }1%0 is connected to %select{|result of }3%2",
+     (Identifier, bool, Identifier, bool))
+
+GROUPED_NOTE(regionbasedisolation_chain_value_exposed_to_isolated_named,
+     RegionIsolationIsolationHistory, none,
+     "%select{|result of }1%0 is connected to %select{|result of }3%2 which is "
+     "accessible to %select{%4 code|code in the current isolation context}5",
+     (Identifier, bool, Identifier, bool, StringRef, bool))
+
 // Concurrency related diagnostics
-ERROR(cannot_find_executor_factory_type, none,
-      "the DefaultExecutorFactory type could not be found", ())
 ERROR(executor_factory_must_conform, none,
       "the DefaultExecutorFactory does not conform to 'ExecutorFactory'", ())
 
@@ -1165,7 +1432,7 @@ ERROR(executor_factory_must_conform, none,
 
 // TODO: print the name of the nominal type
 ERROR(deinit_not_visible, none,
-      "deinit of non-copyable type not visible in the current module", ())
+      "deinit of non-'Copyable' type %0 not visible in the current module", (Type))
 
 ERROR(lifetime_variable_outside_scope, none,
       "lifetime-dependent variable '%0' escapes its scope", (Identifier))
@@ -1192,8 +1459,39 @@ NOTE(lifetime_outside_scope_use, none,
 NOTE(lifetime_outside_scope_escape, none,
      "this use causes the lifetime-dependent value to escape", ())
 
+NOTE(implicit_function_note, none, "error in compiler-generated '%0'", (StringRef))
+
 ERROR(noncopyable_shared_case_block_unimplemented, none,
       "matching a non-'Copyable' value using a case label that has multiple patterns is not implemented", ())
 
+ERROR(noncopyable_cast_pattern_binding_while_borrowed, none,
+      "cannot bind the payload of a non-'Copyable' value with a cast pattern "
+      "while the value is borrowed", ())
+NOTE(noncopyable_cast_pattern_binding_use_switch_consume, none,
+      "use 'switch consume' to bind the payload by consuming the value", ())
+NOTE(noncopyable_cast_pattern_binding_in_guard, none,
+      "a 'where' clause is evaluated before the value is consumed; test the "
+      "condition in the case body instead", ())
+NOTE(noncopyable_cast_pattern_binding_refutable_subpattern, none,
+      "match the bound value in the case body instead", ())
+
+
+/// Borrow and mutate accessors
+ERROR(invalid_borrow_accessor_return, none,
+      "invalid return value from a %0 accessor", (StringRef))
+NOTE(borrow_accessor_not_a_projection_note, none,
+     "%0 accessors can return stored properties, computed properties with "
+     "%0 accessors or global 'let' declarations",
+     (StringRef))
+ERROR(invalid_multiple_return_borrow_accessor, none,
+      "multiple return statements in borrow accessors are not yet supported",
+      ())
+ERROR(unsupported_borrow_abstraction, none,
+      "cannot witness borrow requirement for result type %0",
+      (Type))
+
+ERROR(tail_allocated_wrong_element_types, none,
+      "%0 must be tail-allocated with its '@_tailAllocated' element types",
+      (Type))
 #define UNDEFINE_DIAGNOSTIC_MACROS
 #include "DefineDiagnosticMacros.h"

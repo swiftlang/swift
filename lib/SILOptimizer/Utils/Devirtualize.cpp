@@ -22,6 +22,7 @@
 #include "swift/SIL/CalleeCache.h"
 #include "swift/SIL/InstructionUtils.h"
 #include "swift/SIL/OptimizationRemark.h"
+#include "swift/SIL/OwnershipUtils.h"
 #include "swift/SIL/SILDeclRef.h"
 #include "swift/SIL/SILFunction.h"
 #include "swift/SIL/SILInstruction.h"
@@ -32,7 +33,6 @@
 #include "swift/SILOptimizer/Utils/InstOptUtils.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/Statistic.h"
-#include "llvm/Support/Casting.h"
 using namespace swift;
 
 STATISTIC(NumClassDevirt, "Number of class_method applies devirtualized");
@@ -59,7 +59,7 @@ void swift::getAllSubclasses(ClassHierarchyAnalysis *cha, ClassDecl *cd,
 
   // FIXME: This is wrong -- we could have a non-generic class nested
   // inside a generic class
-  if (isa<BoundGenericClassType>(classType)) {
+  if (isa<ClassType>(classType)) {
     // Filter out any subclasses that do not inherit from this
     // specific bound class.
     auto removedIt =
@@ -226,7 +226,7 @@ SILValue swift::getInstanceWithExactDynamicType(SILValue instance,
     if (!singlePred) {
       if (!isa<SILFunctionArgument>(arg))
         break;
-      auto *cd = arg->getType().getClassOrBoundGenericClass();
+      auto *cd = arg->getType().getClassDecl();
       // Check if this class is effectively final.
       if (!cd || !isKnownFinalClass(cd, module, cha))
         break;
@@ -322,7 +322,7 @@ SILType swift::getExactDynamicType(SILValue instance,
       if (fArg->getType().is<AnyMetatypeType>()) {
         return SILType();
       }
-      auto *cd = fArg->getType().getClassOrBoundGenericClass();
+      auto *cd = fArg->getType().getClassDecl();
       // If it is not class and it is a trivial type, then it
       // should be the exact type.
       if (!cd && fArg->getType().isTrivial(*f)) {
@@ -445,7 +445,7 @@ combineSubstitutionMaps(SubstitutionMap firstSubMap,
     //
     // The conformance Bar : Q is difficult to recover in the general case.
     //
-    // Some combination of storing substitution maps in BoundGenericTypes
+    // Some combination of storing substitution maps in NominalTypes
     // as well as for method overrides would solve this, but for now, just
     // punt to global lookup.
     LookUpConformanceInModule());
@@ -470,7 +470,7 @@ getSubstitutionsForCallee(SILModule &module, CanSILFunctionType baseCalleeType,
   if (auto metatypeType = baseSelfType->getAs<MetatypeType>())
     baseSelfType = metatypeType->getInstanceType();
 
-  auto *baseClassDecl = baseSelfType->getClassOrBoundGenericClass();
+  auto *baseClassDecl = baseSelfType->getClassDecl();
   assert(baseClassDecl && "not a class method");
 
   unsigned baseDepth = 0;
@@ -496,7 +496,7 @@ getSubstitutionsForCallee(SILModule &module, CanSILFunctionType baseCalleeType,
           applySite.getFunction()->getTypeExpansionContext());
   if (auto metatypeType = calleeSelfType->getAs<MetatypeType>())
     calleeSelfType = metatypeType->getInstanceType();
-  auto *calleeClassDecl = calleeSelfType->getClassOrBoundGenericClass();
+  auto *calleeClassDecl = calleeSelfType->getClassDecl();
   assert(calleeClassDecl && "self is not a class type");
 
   // Add generic parameters from the method itself, ignoring any generic
@@ -512,27 +512,86 @@ getSubstitutionsForCallee(SILModule &module, CanSILFunctionType baseCalleeType,
                                  baseCalleeSig);
 }
 
+/// Returns true if \p applySite calls a borrow accessor whose result is
+/// reborrowed by a phi. Devirtualization cannot replace such a result with a
+/// cast of the new result.
+///
+/// FIXME: Support devirtualization of borrow accessors with reborrows.
+static bool hasReborrowedBorrowAccessorResult(FullApplySite applySite) {
+  auto *ai = dyn_cast<ApplyInst>(applySite.getInstruction());
+  if (!ai) {
+    return false;
+  }
+  auto borrow = BorrowedValue(ai);
+  return borrow && borrow.hasReborrow();
+}
+
+/// Make the scope-ending uses of the borrow accessor result \p oldResult end
+/// the borrow scope of \p newAI instead. The result is a borrow scope nested in
+/// the borrow scope of self, so also end \p selfBorrow after them.
+static void replaceResultScope(SILLocation loc, BorrowedValue oldResult,
+                               ApplyInst *newAI, SILValue selfBorrow) {
+  assert(!oldResult.hasReborrow() &&
+         "canDevirtualize rejects a reborrowed borrow accessor result");
+  SmallVector<Operand *, 4> scopeEnds;
+  oldResult.visitLocalScopeEndingUses([&](Operand *use) {
+    scopeEnds.push_back(use);
+    return true;
+  });
+  for (Operand *scopeEnd : scopeEnds) {
+    scopeEnd->set(newAI);
+    if (!selfBorrow) {
+      continue;
+    }
+    auto *user = scopeEnd->getUser();
+    if (auto *returnBorrow = dyn_cast<ReturnBorrowInst>(user)) {
+      // The borrow of self encloses the result's borrow scope.
+      SmallVector<SILValue, 4> enclosingValues(
+          returnBorrow->getEnclosingValues().begin(),
+          returnBorrow->getEnclosingValues().end());
+      enclosingValues.push_back(selfBorrow);
+      SILBuilderWithScope(returnBorrow)
+          .createReturnBorrow(returnBorrow->getLoc(),
+                              returnBorrow->getReturnValue(), enclosingValues);
+      returnBorrow->eraseFromParent();
+      continue;
+    }
+    assert(isa<EndBorrowInst>(user));
+    SILBuilderWithScope::insertAfter(user, [&](SILBuilder &builder) {
+      builder.createEndBorrow(loc, selfBorrow);
+    });
+  }
+}
+
 // Return the new apply and true if a cast required CFG modification.
 static std::pair<ApplyInst *, bool /* changedCFG */>
 replaceApplyInst(SILBuilder &builder, SILPassManager *pm, SILLocation loc, ApplyInst *oldAI,
                  SILValue newFn, SubstitutionMap newSubs,
-                 ArrayRef<SILValue> newArgs, ArrayRef<SILValue> newArgBorrows) {
+                 ArrayRef<SILValue> newArgs, ArrayRef<SILValue> newArgBorrows,
+                 SILValue selfBorrow) {
   auto *newAI =
       builder.createApply(loc, newFn, newSubs, newArgs,
                           oldAI->getApplyOptions());
-
-  if (!newArgBorrows.empty()) {
-    for (SILValue arg : newArgBorrows) {
+  // Only the borrow of self encloses the scope of a borrow accessor result.
+  // Other argument borrows end after the call.
+  auto resultBorrow = BorrowedValue(oldAI);
+  if (!resultBorrow) {
+    selfBorrow = SILValue();
+  }
+  for (SILValue arg : newArgBorrows) {
+    if (arg != selfBorrow) {
       builder.createEndBorrow(loc, arg);
     }
   }
 
-  // Check if any casting is required for the return value.  newAI cannot be a
-  // guaranteed value, so this cast cannot generate borrow scopes and it can be
-  // used anywhere the original oldAI was used.
+  // Check if any casting is required for the return value. A cast of a borrow
+  // accessor result is a forwarded value within the borrow scope of newAI.
   auto castRes = castValueToABICompatibleType(
-    &builder, pm, loc, newAI, newAI->getType(), oldAI->getType(), /*usePoints*/ {});
+      &builder, pm, loc, newAI, newAI->getType(), oldAI->getType());
 
+  if (resultBorrow) {
+    replaceResultScope(loc, resultBorrow, newAI, selfBorrow);
+  }
   oldAI->replaceAllUsesWith(castRes.first);
   return {newAI, castRes.second};
 }
@@ -592,7 +651,7 @@ replaceTryApplyInst(SILBuilder &builder, SILPassManager *pm, SILLocation loc, Tr
     // borrow scopes and it can be used anywhere the original oldAI was
     // used--usePoints are not required.
     std::tie(resultValue, std::ignore) = castValueToABICompatibleType(
-        &builder, pm, loc, resultValue, newResultTy, oldResultTy, /*usePoints*/ {});
+        &builder, pm, loc, resultValue, newResultTy, oldResultTy);
     builder.createBranch(loc, normalBB, {resultValue});
   }
 
@@ -624,16 +683,10 @@ replaceBeginApplyInst(SILBuilder &builder, SILPassManager *pm, SILLocation loc,
   for (auto i : indices(oldYields)) {
     auto oldYield = oldYields[i];
     auto newYield = newYields[i];
-    // Insert any end_borrow if the yielded value before the token's uses.
-    SmallVector<SILInstruction *, 4> users(
-      makeUserIteratorRange(oldYield->getUses()));
-    if (!users.empty()) {
-      auto yieldCastRes = castValueToABICompatibleType(
-        &builder, pm, loc, newYield, newYield->getType(), oldYield->getType(),
-        users);
-      oldYield->replaceAllUsesWith(yieldCastRes.first);
-      changedCFG |= yieldCastRes.second;
-    }
+    auto yieldCastRes = castValueToABICompatibleType(
+        &builder, pm, loc, newYield, newYield->getType(), oldYield->getType());
+    oldYield->replaceAllUsesWith(yieldCastRes.first);
+    changedCFG |= yieldCastRes.second;
   }
 
   if (newArgBorrows.empty())
@@ -662,13 +715,13 @@ replacePartialApplyInst(SILBuilder &builder, SILPassManager *pm, SILLocation loc
   auto *newPAI =
       builder.createPartialApply(loc, newFn, newSubs, newArgs, convention,
                                  isolation);
+  newPAI->setStackAllocationIsNested(oldPAI->isStackAllocationNested());
 
   // Check if any casting is required for the partially-applied function.
   // A non-guaranteed cast needs no usePoints.
   assert(newPAI->getOwnershipKind() != OwnershipKind::Guaranteed);
   auto castRes = castValueToABICompatibleType(
-    &builder, pm, loc, newPAI, newPAI->getType(), oldPAI->getType(),
-    /*usePoints*/ {});
+      &builder, pm, loc, newPAI, newPAI->getType(), oldPAI->getType());
   oldPAI->replaceAllUsesWith(castRes.first);
 
   return {newPAI, castRes.second};
@@ -679,12 +732,12 @@ static std::pair<ApplySite, bool /* changedCFG */>
 replaceApplySite(SILBuilder &builder, SILPassManager *pm, SILLocation loc, ApplySite oldAS,
                  SILValue newFn, SubstitutionMap newSubs,
                  ArrayRef<SILValue> newArgs, SILFunctionConventions conv,
-                 ArrayRef<SILValue> newArgBorrows) {
+                 ArrayRef<SILValue> newArgBorrows, SILValue selfBorrow) {
   switch (oldAS.getKind()) {
   case ApplySiteKind::ApplyInst: {
     auto *oldAI = cast<ApplyInst>(oldAS);
     return replaceApplyInst(builder, pm, loc, oldAI, newFn, newSubs, newArgs,
-                            newArgBorrows);
+                            newArgBorrows, selfBorrow);
   }
   case ApplySiteKind::TryApplyInst: {
     auto *oldTAI = cast<TryApplyInst>(oldAS);
@@ -712,7 +765,7 @@ void swift::deleteDevirtualizedApply(ApplySite old) {
   recursivelyDeleteTriviallyDeadInstructions(oldApply, true);
 }
 
-SILFunction *swift::getTargetClassMethod(SILModule &module, ClassDecl *cd,
+SILFunction *swift::getTargetClassMethod(SILModule &module, FullApplySite as, ClassDecl *cd,
                                          CanType classType, MethodInst *mi) {
   assert((isa<ClassMethodInst>(mi) || isa<SuperMethodInst>(mi)) &&
          "Only class_method and super_method instructions are supported");
@@ -721,6 +774,11 @@ SILFunction *swift::getTargetClassMethod(SILModule &module, ClassDecl *cd,
 
   SILType silType = SILType::getPrimitiveObjectType(classType);
   if (auto *vtable = module.lookUpSpecializedVTable(silType)) {
+    // We cannot de-virtualize a generic method call to a specialized method.
+    // This would result in wrong argument/return calling conventions.
+    if (as.getSubstitutionMap().isEffectivelyGeneric())
+      return nullptr;
+
     return vtable->getEntry(module, member)->getImplementation();
   }
 
@@ -752,12 +810,16 @@ bool swift::canDevirtualizeClassMethod(FullApplySite applySite, ClassDecl *cd,
   LLVM_DEBUG(llvm::dbgs() << "    Trying to devirtualize : "
                           << *applySite.getInstruction());
 
+  if (hasReborrowedBorrowAccessorResult(applySite)) {
+    return false;
+  }
+
   SILModule &module = applySite.getModule();
 
   auto *mi = cast<MethodInst>(applySite.getCallee());
 
   // Find the implementation of the member which should be invoked.
-  auto *f = getTargetClassMethod(module, cd, classType, mi);
+  auto *f = getTargetClassMethod(module, applySite, cd, classType, mi);
 
   // If we do not find any such function, we have no function to devirtualize
   // to... so bail.
@@ -778,7 +840,10 @@ bool swift::canDevirtualizeClassMethod(FullApplySite applySite, ClassDecl *cd,
   // Mandatory inlining does class method devirtualization. I'm not sure if this
   // is really needed, but some test rely on this.
   // So even for Onone functions we have to do it if the SILStage is raw.
-  if (f->getModule().getStage() != SILStage::Raw && !f->shouldOptimize()) {
+  // This asks whether the raw mandatory pipeline is still running, not what
+  // stage the callee is at. Mandatory inlining must devirtualize even Onone
+  // callees while the module is Raw, so read the floor.
+  if (f->getModule().getStageFloor() != SILStage::Raw && !f->shouldOptimize()) {
     // Do not consider functions that should not be optimized.
     LLVM_DEBUG(llvm::dbgs()
                << "        FAIL: Could not optimize function "
@@ -803,19 +868,23 @@ bool swift::canDevirtualizeClassMethod(FullApplySite applySite, ClassDecl *cd,
     return false;
   }
 
-  // A narrow fix for https://github.com/swiftlang/swift/issues/79318
-  // to make sure that uses of distributed requirement witnesses are
-  // not devirtualized because that results in a loss of the ad-hoc
-  // requirement infomation in the re-created substitution map.
-  //
-  // We have a similar check in `canSpecializeFunction` which presents
-  // specialization for exactly the same reason.
-  //
-  // TODO: A better way to fix this would be to record the ad-hoc conformance
-  // requirement in `RequirementEnvironment` and adjust IRGen to handle it.
   if (f->hasLocation()) {
     if (auto *funcDecl =
             dyn_cast_or_null<FuncDecl>(f->getLocation().getAsDeclContext())) {
+      // Do not devirtualize distributed functions.
+      if (funcDecl->isDistributed())
+        return false;
+
+      // A narrow fix for https://github.com/swiftlang/swift/issues/79318
+      // to make sure that uses of distributed requirement witnesses are
+      // not devirtualized because that results in a loss of the ad-hoc
+      // requirement information in the re-created substitution map.
+      //
+      // We have a similar check in `canSpecializeFunction` which prevents
+      // specialization for exactly the same reason.
+      //
+      // TODO: A better way to fix this would be to record the ad-hoc conformance
+      //       requirement in `RequirementEnvironment` and adjust IRGen to handle it.
       if (funcDecl->isDistributedWitnessWithAdHocSerializationRequirement())
         return false;
     }
@@ -843,7 +912,7 @@ swift::devirtualizeClassMethod(SILPassManager *pm, FullApplySite applySite,
   SILModule &module = applySite.getModule();
   auto *mi = cast<MethodInst>(applySite.getCallee());
 
-  auto *f = getTargetClassMethod(module, cd, classType, mi);
+  auto *f = getTargetClassMethod(module, applySite, cd, classType, mi);
 
   CanSILFunctionType genCalleeType = f->getLoweredFunctionTypeInContext(
       TypeExpansionContext(*applySite.getFunction()));
@@ -855,7 +924,9 @@ swift::devirtualizeClassMethod(SILPassManager *pm, FullApplySite applySite,
   if (genCalleeType->isPolymorphic())
     substCalleeType = genCalleeType->substGenericArgs(
         module, subs, TypeExpansionContext(*applySite.getFunction()));
-  SILFunctionConventions substConv(substCalleeType, module);
+  SILFunctionConventions substConv(
+      substCalleeType,
+      SILAddressConventions::forFunction(*applySite.getFunction()));
 
   SILBuilderWithScope builder(applySite.getInstruction());
   SILLocation loc = applySite.getLoc();
@@ -871,13 +942,14 @@ swift::devirtualizeClassMethod(SILPassManager *pm, FullApplySite applySite,
   // will introduce new consuming uses. In contrast, if we have an owned value,
   // we are ok due to the forwarding nature of upcasts.
   SmallVector<SILValue, 8> newArgBorrows;
+  SILValue selfBorrow;
 
   auto indirectResultArgIter = applySite.getIndirectSILResults().begin();
   for (auto resultTy : substConv.getIndirectSILResultTypes(
            applySite.getFunction()->getTypeExpansionContext())) {
     auto castRes = castValueToABICompatibleType(
-        &builder, pm, loc, *indirectResultArgIter, indirectResultArgIter->getType(),
-        resultTy, {applySite.getInstruction()});
+        &builder, pm, loc, *indirectResultArgIter,
+        indirectResultArgIter->getType(), resultTy);
     newArgs.push_back(castRes.first);
     changedCFG |= castRes.second;
     ++indirectResultArgIter;
@@ -887,9 +959,8 @@ swift::devirtualizeClassMethod(SILPassManager *pm, FullApplySite applySite,
     auto errorArgs = applySite.getIndirectSILErrorResults();
     ASSERT(errorArgs.size() == 1);
     SILValue errorArg = errorArgs[0];
-    auto castRes = castValueToABICompatibleType(
-        &builder, pm, loc, errorArg, errorArg->getType(),
-        errorTy, {applySite.getInstruction()});
+    auto castRes = castValueToABICompatibleType(&builder, pm, loc, errorArg,
+                                                errorArg->getType(), errorTy);
     newArgs.push_back(castRes.first);
     changedCFG |= castRes.second;
   }
@@ -906,11 +977,14 @@ swift::devirtualizeClassMethod(SILPassManager *pm, FullApplySite applySite,
       SILBuilderWithScope borrowBuilder(applySite.getInstruction(), builder);
       arg = borrowBuilder.createBeginBorrow(loc, arg);
       newArgBorrows.push_back(arg);
+      // Self is the last parameter.
+      if (std::next(paramArgIter) ==
+          applySite.getArgumentsWithoutIndirectResults().end()) {
+        selfBorrow = arg;
+      }
     }
-    auto argCastRes =
-      castValueToABICompatibleType(&builder, pm, loc, arg,
-                                   paramArgIter->getType(), paramType,
-                                   {applySite.getInstruction()});
+    auto argCastRes = castValueToABICompatibleType(
+        &builder, pm, loc, arg, paramArgIter->getType(), paramType);
 
     newArgs.push_back(argCastRes.first);
     changedCFG |= argCastRes.second;
@@ -918,8 +992,9 @@ swift::devirtualizeClassMethod(SILPassManager *pm, FullApplySite applySite,
   }
   ApplySite newAS;
   bool neededCFGChange;
-  std::tie(newAS, neededCFGChange) = replaceApplySite(
-      builder, pm, loc, applySite, fri, subs, newArgs, substConv, newArgBorrows);
+  std::tie(newAS, neededCFGChange) =
+      replaceApplySite(builder, pm, loc, applySite, fri, subs, newArgs,
+                       substConv, newArgBorrows, selfBorrow);
   changedCFG |= neededCFGChange;
   FullApplySite newAI = FullApplySite::isa(newAS.getInstruction());
   assert(newAI);
@@ -1159,12 +1234,15 @@ devirtualizeWitnessMethod(SILPassManager *pm, ApplySite applySite, SILFunction *
   // Collect arguments from the apply instruction.
   SmallVector<SILValue, 4> arguments;
   SmallVector<SILValue, 4> borrowedArgs;
+  SILValue selfBorrow;
 
   // Iterate over the non self arguments and add them to the
   // new argument list, upcasting when required.
   SILBuilderWithScope argBuilder(applySite.getInstruction());
-  SILFunctionConventions substConv(substCalleeCanType, module);
-  unsigned substArgIdx = applySite.getCalleeArgIndexOfFirstAppliedArg();
+  SILFunctionConventions substConv(
+      substCalleeCanType,
+      SILAddressConventions::forFunction(*applySite.getFunction()));
+  unsigned substArgIdx = applySite.getSubstCalleeArgIndexOfFirstAppliedArg();
   for (auto arg : applySite.getArguments()) {
     auto paramInfo = substConv.getSILArgumentConvention(substArgIdx);
     auto paramType =
@@ -1179,10 +1257,14 @@ devirtualizeWitnessMethod(SILPassManager *pm, ApplySite applySite, SILFunction *
                                           argBuilder);
         arg = borrowBuilder.createBeginBorrow(applySite.getLoc(), arg);
         borrowedArgs.push_back(arg);
+        // Self is the last argument.
+        if (applySite.hasSelfArgument() &&
+            substArgIdx == substConv.getNumSILArguments()) {
+          selfBorrow = arg;
+        }
       }
       auto argCastRes = castValueToABICompatibleType(
-        &argBuilder, pm, applySite.getLoc(), arg, arg->getType(), paramType,
-        applySite.getInstruction());
+          &argBuilder, pm, applySite.getLoc(), arg, arg->getType(), paramType);
       arg = argCastRes.first;
       changedCFG |= argCastRes.second;
     }
@@ -1200,7 +1282,7 @@ devirtualizeWitnessMethod(SILPassManager *pm, ApplySite applySite, SILFunction *
   bool neededCFGChange = false;
   std::tie(newApplySite, neededCFGChange) =
       replaceApplySite(applyBuilder, pm, loc, applySite, fri, subMap, arguments,
-                       substConv, borrowedArgs);
+                       substConv, borrowedArgs, selfBorrow);
   changedCFG |= neededCFGChange;
 
   if (ore)
@@ -1237,6 +1319,12 @@ static bool canDevirtualizeWitnessMethod(ApplySite applySite, bool isMandatory) 
   SILWitnessTable *wt;
 
   auto *wmi = cast<WitnessMethodInst>(applySite.getCallee());
+
+  if (auto fullApply = FullApplySite::isa(applySite.getInstruction())) {
+    if (hasReborrowedBorrowAccessorResult(fullApply)) {
+      return false;
+    }
+  }
 
   // Handle vanishing tuples: don't devirtualize a call to a tuple conformance
   // if the lookup type can possibly be unwrapped after substitution.
@@ -1409,7 +1497,7 @@ swift::tryDevirtualizeApply(SILPassManager *pm, ApplySite applySite, ClassHierar
   if (auto *cmi = dyn_cast<ClassMethodInst>(fas.getCallee())) {
     auto instance = stripUpCasts(cmi->getOperand());
     auto classType = getSelfInstanceType(instance->getType().getASTType());
-    auto *cd = classType.getClassOrBoundGenericClass();
+    auto *cd = classType.getClassDecl();
 
     if (isEffectivelyFinalMethod(fas, classType, cd, cha))
       return tryDevirtualizeClassMethod(pm, fas, instance, cd, classType, ore,
@@ -1422,7 +1510,7 @@ swift::tryDevirtualizeApply(SILPassManager *pm, ApplySite applySite, ClassHierar
       // in getInstanceWithExactDynamicType than in stripUpCasts.
       CanType classType = getSelfInstanceType(instance->getType().getASTType());
       // This should never be null - make the check just to be on the safe side.
-      if (ClassDecl *cd = classType.getClassOrBoundGenericClass())
+      if (ClassDecl *cd = classType.getClassDecl())
         return tryDevirtualizeClassMethod(pm, fas, instance, cd, classType, ore);
       return {ApplySite(), false};
     }
@@ -1437,7 +1525,7 @@ swift::tryDevirtualizeApply(SILPassManager *pm, ApplySite applySite, ClassHierar
   if (isa<SuperMethodInst>(fas.getCallee())) {
     auto instance = fas.getArguments().back();
     auto classType = getSelfInstanceType(instance->getType().getASTType());
-    auto *cd = classType.getClassOrBoundGenericClass();
+    auto *cd = classType.getClassDecl();
 
     return tryDevirtualizeClassMethod(pm, fas, instance, cd, classType, ore);
   }
@@ -1477,7 +1565,7 @@ bool swift::canDevirtualizeApply(FullApplySite applySite,
   if (auto *cmi = dyn_cast<ClassMethodInst>(applySite.getCallee())) {
     auto instance = stripUpCasts(cmi->getOperand());
     auto classType = getSelfInstanceType(instance->getType().getASTType());
-    auto *cd = classType.getClassOrBoundGenericClass();
+    auto *cd = classType.getClassDecl();
 
     if (isEffectivelyFinalMethod(applySite, classType, cd, cha))
       return canDevirtualizeClassMethod(applySite, cd, classType,
@@ -1488,7 +1576,7 @@ bool swift::canDevirtualizeApply(FullApplySite applySite,
     // known.
     if (auto instance = getInstanceWithExactDynamicType(cmi->getOperand(), cha)) {
       CanType classType = getSelfInstanceType(instance->getType().getASTType());
-      ClassDecl *cd = classType.getClassOrBoundGenericClass();
+      ClassDecl *cd = classType.getClassDecl();
       return cd && canDevirtualizeClassMethod(applySite, cd, classType);
     }
 
@@ -1501,7 +1589,7 @@ bool swift::canDevirtualizeApply(FullApplySite applySite,
   if (isa<SuperMethodInst>(applySite.getCallee())) {
     auto instance = applySite.getArguments().back();
     auto classType = getSelfInstanceType(instance->getType().getASTType());
-    auto *cd = classType.getClassOrBoundGenericClass();
+    auto *cd = classType.getClassDecl();
 
     return canDevirtualizeClassMethod(applySite, cd, classType);
   }

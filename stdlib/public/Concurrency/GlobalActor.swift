@@ -34,15 +34,21 @@ import Swift
 ///
 /// It is *not* necessary to override the ``sharedUnownedExecutor`` static
 /// property of the global actor, as its default implementation already
-/// delegates to the ``shared.unownedExecutor``, which is the most reasonable
+/// delegates to the `shared.unownedExecutor`, which is the most reasonable
 /// and correct implementation of this protocol requirement.
 ///
 /// You can find out more about custom executors, by referring to the
 /// ``SerialExecutor`` protocol's documentation.
 ///
 /// - SeeAlso: ``SerialExecutor``
+///
+/// For information about the language-level concurrency model that `GlobalActor` is part of,
+/// see [Concurrency][concurrency] in [The Swift Programming Language][tspl].
+///
+/// [concurrency]: https://docs.swift.org/swift-book/documentation/the-swift-programming-language/concurrency#Global-Actors
+/// [tspl]: https://docs.swift.org/swift-book/documentation/the-swift-programming-language/
 @available(SwiftStdlib 5.1, *)
-public protocol GlobalActor {
+public protocol GlobalActor: SendableMetatype {
   /// The type of the shared actor instance that will be used to provide
   /// mutually-exclusive access to declarations annotated with the given global
   /// actor type.

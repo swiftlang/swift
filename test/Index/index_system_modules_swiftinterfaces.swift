@@ -1,18 +1,21 @@
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
 
+// FIXME: Currently non-determinstically failing for non-macOS configs (rdar://170709684)
+// REQUIRES: OS=macosx
+
 /// Setup the SDK composed of SecretModule, SystemModule, SystemDepA, SystemDepB, and SystemDepCommon
 // RUN: %empty-directory(%t/SDK)
 // RUN: mkdir -p %t/SDK/Frameworks/SecretModule.framework/Modules/SecretModule.swiftmodule
 // RUN: %target-swift-frontend -emit-module -module-name SecretModule \
-// RUN:     -swift-version 5 -enable-library-evolution -parse-stdlib \
+// RUN:     -enable-library-evolution -parse-stdlib \
 // RUN:     -o %t/SDK/Frameworks/SecretModule.framework/Modules/SecretModule.swiftmodule/%module-target-triple.swiftmodule \
 // RUN:     -emit-module-interface-path %t/SDK/Frameworks/SecretModule.framework/Modules/SecretModule.swiftmodule/%module-target-triple.swiftinterface \
 // RUN:     %t/SecretModule.swift
 
 // RUN: mkdir -p %t/SDK/Frameworks/SystemDepCommon.framework/Modules/SystemDepCommon.swiftmodule
 // RUN: %target-swift-frontend -emit-module -module-name SystemDepCommon \
-// RUN:     -swift-version 5 -enable-library-evolution -parse-stdlib \
+// RUN:     -enable-library-evolution -parse-stdlib \
 // RUN:     -o %t/SDK/Frameworks/SystemDepCommon.framework/Modules/SystemDepCommon.swiftmodule/%module-target-triple.swiftmodule \
 // RUN:     -emit-module-interface-path %t/SDK/Frameworks/SystemDepCommon.framework/Modules/SystemDepCommon.swiftmodule/%module-target-triple.swiftinterface \
 // RUN:     -Fsystem %t/SDK/Frameworks \
@@ -20,7 +23,7 @@
 
 // RUN: mkdir -p %t/SDK/Frameworks/SystemDepA.framework/Modules/SystemDepA.swiftmodule
 // RUN: %target-swift-frontend -emit-module -module-name SystemDepA \
-// RUN:     -swift-version 5 -enable-library-evolution -parse-stdlib \
+// RUN:     -enable-library-evolution -parse-stdlib \
 // RUN:     -o %t/SDK/Frameworks/SystemDepA.framework/Modules/SystemDepA.swiftmodule/%module-target-triple.swiftmodule \
 // RUN:     -emit-module-interface-path %t/SDK/Frameworks/SystemDepA.framework/Modules/SystemDepA.swiftmodule/%module-target-triple.swiftinterface \
 // RUN:     -Fsystem %t/SDK/Frameworks \
@@ -28,7 +31,7 @@
 
 // RUN: mkdir -p %t/SDK/Frameworks/SystemDepB.framework/Modules/SystemDepB.swiftmodule
 // RUN: %target-swift-frontend -emit-module -module-name SystemDepB \
-// RUN:     -swift-version 5 -enable-library-evolution -parse-stdlib \
+// RUN:     -enable-library-evolution -parse-stdlib \
 // RUN:     -o %t/SDK/Frameworks/SystemDepB.framework/Modules/SystemDepB.swiftmodule/%module-target-triple.swiftmodule \
 // RUN:     -emit-module-interface-path %t/SDK/Frameworks/SystemDepB.framework/Modules/SystemDepB.swiftmodule/%module-target-triple.swiftinterface \
 // RUN:     -Fsystem %t/SDK/Frameworks \
@@ -36,7 +39,7 @@
 
 // RUN: mkdir -p %t/SDK/Frameworks/SystemModule.framework/Modules/SystemModule.swiftmodule
 // RUN: %target-swift-frontend -emit-module -module-name SystemModule \
-// RUN:     -swift-version 5 -enable-library-evolution -parse-stdlib \
+// RUN:     -enable-library-evolution -parse-stdlib \
 // RUN:     -o %t/SDK/Frameworks/SystemModule.framework/Modules/SystemModule.swiftmodule/%module-target-triple.swiftmodule \
 // RUN:     -emit-module-interface-path %t/SDK/Frameworks/SystemModule.framework/Modules/SystemModule.swiftmodule/%module-target-triple.swiftinterface \
 // RUN:     -Fsystem %t/SDK/Frameworks \
@@ -45,7 +48,7 @@
 /// Index a client of SystemModule reading from the swiftinterface.
 /// Because of disable-deserialization-recovery and leakyFunc, reading from
 /// the swiftmodule would crash.
-// RUN: %target-swift-frontend -typecheck -parse-stdlib -swift-version 5 \
+// RUN: %target-swift-frontend -typecheck -parse-stdlib \
 // RUN:     -index-system-modules \
 // RUN:     -index-store-path %t/idx \
 // RUN:     -index-ignore-stdlib \
@@ -67,11 +70,11 @@
 // UNIT: Unit | system | SystemModule |
 // UNIT: Record | system | SystemModule |
 // RUN: c-index-test core -print-record %t/idx | %FileCheck -check-prefix=RECORD %s
-// RECORD: function/Swift | systemFunc()
+// RECORD: function(public)/Swift | systemFunc()
 
 /// Now rebuild the same module. We should not reload or re-index any of the
 /// system modules.
-// RUN: %target-swift-frontend -typecheck -parse-stdlib -swift-version 5 \
+// RUN: %target-swift-frontend -typecheck -parse-stdlib \
 // RUN:     -index-system-modules \
 // RUN:     -index-store-path %t/idx \
 // RUN:     -index-ignore-stdlib \
@@ -91,7 +94,7 @@
 /// Rebuild again, but this time remove the index. We should re-index, but not
 /// reload the module as it was already built.
 // RUN: %empty-directory(%t/idx)
-// RUN: %target-swift-frontend -typecheck -parse-stdlib -swift-version 5 \
+// RUN: %target-swift-frontend -typecheck -parse-stdlib \
 // RUN:     -index-system-modules \
 // RUN:     -index-store-path %t/idx \
 // RUN:     -index-ignore-stdlib \
@@ -136,7 +139,7 @@
 // BROKEN-UNIT: Unit | system | SystemModule |
 // BROKEN-UNIT-NOT: Record | system | SystemModule |
 // RUN: c-index-test core -print-record %t/idx | %FileCheck -check-prefix=BROKEN-RECORD %s
-// BROKEN-RECORD-NOT: function/Swift | systemFunc()
+// BROKEN-RECORD-NOT: function(public)/Swift | systemFunc()
 
 /// Subsequent builds won't attempt to index the broken swiftinterface again
 // RUN: %target-swift-frontend -typecheck -parse-stdlib \

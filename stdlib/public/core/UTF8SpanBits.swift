@@ -1,3 +1,15 @@
+//===----------------------------------------------------------------------===//
+//
+// This source file is part of the Swift.org open source project
+//
+// Copyright (c) 2025 Apple Inc. and the Swift project authors
+// Licensed under Apache License v2.0 with Runtime Library Exception
+//
+// See https://swift.org/LICENSE.txt for license information
+// See https://swift.org/CONTRIBUTORS.txt for the list of Swift project authors
+//
+//===----------------------------------------------------------------------===//
+
 @available(SwiftStdlib 6.2, *)
 extension UTF8Span {
   /// Returns whether contents are known to be all-ASCII. A return value of
@@ -12,7 +24,9 @@ extension UTF8Span {
   /// contained non-ASCII content would report false for `isKnownASCII`, even
   /// if that String had subsequent mutation operations that removed any
   /// non-ASCII content.
-  @_alwaysEmitIntoClient
+  ///
+  /// - Complexity: O(1)
+  @export(implementation)
   public var isKnownASCII: Bool {
     0 != _countAndFlags & Self._asciiBit
   }
@@ -20,7 +34,9 @@ extension UTF8Span {
   /// Do a scan checking for whether the contents are all-ASCII.
   ///
   /// Updates the `isKnownASCII` bit if contents are all-ASCII.
-  @lifetime(self: copy self)
+  ///
+  /// - Complexity: O(n)
+  @_lifetime(self: copy self)
   public mutating func checkForASCII() -> Bool {
     if isKnownASCII { return true }
 
@@ -35,22 +51,23 @@ extension UTF8Span {
 
   /// Returns whether the contents are known to be NFC. This is not
   /// always checked at initialization time and is set by `checkForNFC`.
-  // TODO: should this be @_unavailableInEmbedded
-  @_alwaysEmitIntoClient
+  ///
+  /// - Complexity: O(1)
+  @export(implementation)
   public var isKnownNFC: Bool {
     0 != _countAndFlags & Self._nfcBit
   }
 
   // Set the isKnownASCII bit to true (also isNFC)
-  @_alwaysEmitIntoClient
-  @lifetime(self: copy self)
+  @export(implementation)
+  @_lifetime(self: copy self)
   internal mutating func _setIsASCII() {
     self._countAndFlags |= Self._asciiBit | Self._nfcBit
   }
 
   // Set the isKnownNFC bit to true (also isNFC)
-  @_alwaysEmitIntoClient
-  @lifetime(self: copy self)
+  @export(implementation)
+  @_lifetime(self: copy self)
   internal mutating func _setIsNFC() {
     self._countAndFlags |= Self._nfcBit
   }
@@ -64,8 +81,10 @@ extension UTF8Span {
   /// algorithm. However, it cannot detect all NFC contents.
   ///
   /// Updates the `isKnownNFC` bit.
+  ///
+  /// - Complexity: O(n)
   @_unavailableInEmbedded
-  @lifetime(self: copy self)
+  @_lifetime(self: copy self)
   public mutating func checkForNFC(
     quickCheck: Bool
   ) -> Bool {
@@ -97,27 +116,30 @@ extension UTF8Span {
 
 @available(SwiftStdlib 6.2, *)
 extension UTF8Span {
-  @_alwaysEmitIntoClient @inline(__always)
+  @export(implementation) @inline(__always)
   internal static var _asciiBit: UInt64 {
     0x8000_0000_0000_0000
   }
 
-  @_alwaysEmitIntoClient @inline(__always)
+  @export(implementation) @inline(__always)
   internal static var _nfcBit: UInt64 {
     0x4000_0000_0000_0000
   }
 
-  @_alwaysEmitIntoClient @inline(__always)
+  @export(implementation) @inline(__always)
   internal static var _countMask: UInt64 {
     0x00FF_FFFF_FFFF_FFFF
   }
 
-  @_alwaysEmitIntoClient @inline(__always)
+  @export(implementation) @inline(__always)
   internal static var _flagsMask: UInt64 {
     0xFF00_0000_0000_0000
   }
 
-  @_alwaysEmitIntoClient
+  /// The number of UTF-8 code units in the span.
+  ///
+  /// - Complexity: O(1)
+  @export(implementation)
   public var count: Int {
     Int(truncatingIfNeeded: _countAndFlags & Self._countMask)
   }

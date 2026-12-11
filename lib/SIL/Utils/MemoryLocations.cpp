@@ -11,10 +11,8 @@
 //===----------------------------------------------------------------------===//
 
 #define DEBUG_TYPE "sil-memory-locations"
-#include "swift/Basic/Assertions.h"
 #include "swift/SIL/MemoryLocations.h"
 #include "swift/Basic/SmallBitVector.h"
-#include "swift/SIL/ApplySite.h"
 #include "swift/SIL/SILBasicBlock.h"
 #include "swift/SIL/SILFunction.h"
 #include "swift/SIL/SILModule.h"
@@ -62,25 +60,37 @@ static bool allUsesInSameBlock(AllocStackInst *ASI) {
 //                     MemoryLocations members
 //===----------------------------------------------------------------------===//
 
-MemoryLocations::Location::Location(SILValue val, unsigned index, int parentIdx) :
+MemoryLocations::Location::Location(SILValue val, bool isTrivial, unsigned index, int parentIdx) :
       representativeValue(val),
-      parentIdx(parentIdx) {
+      parentIdx(parentIdx),
+      isTrivial(isTrivial) {
   assert(((parentIdx >= 0) ==
-    (isa<StructElementAddrInst>(val) || isa<TupleElementAddrInst>(val) ||
-     isa<InitEnumDataAddrInst>(val) || isa<UncheckedTakeEnumDataAddrInst>(val) ||
-     isa<InitExistentialAddrInst>(val) || isa<OpenExistentialAddrInst>(val)))
-    && "sub-locations can only be introduced with struct/tuple/enum projections");
+          (isa<StructElementAddrInst>(val) || isa<TupleElementAddrInst>(val) ||
+           isa<InitEnumDataAddrInst>(val) ||
+           isa<UncheckedEnumDataAddrInstBase>(val) ||
+           isa<InitExistentialAddrInst>(val) ||
+           isa<OpenExistentialAddrInst>(val) || isa<ApplyInst>(val) ||
+           isa<StoreBorrowInst>(val))) &&
+         "sub-locations can only be introduced with "
+         "struct/tuple/enum/store_borrow/borrow accessor "
+         "projections");
   setBitAndResize(subLocations, index);
   setBitAndResize(selfAndParents, index);
 }
 
-void MemoryLocations::Location::updateFieldCounters(SILType ty, int increment) {
+void MemoryLocations::Location::updateFieldCounters(SILType ty, int increment, MemoryLocations *locations) {
   SILFunction *function = representativeValue->getFunction();
-  if (!ty.isEmpty(*function)) {
-    numFieldsNotCoveredBySubfields += increment;
-    if (!ty.isTrivial(*function))
-      numNonTrivialFieldsNotCovered += increment;
+  if (ty.isEmpty(*function))
+    return;
+
+  numFieldsNotCoveredBySubfields += increment;
+  if (locations->isTrivial(ty, function)
+      // Make sure if the parent is trivial (e.g. an enum with a trivial case),
+      // all sub-locations are also trivial.
+      || isTrivial) {
+    return;
   }
+  numNonTrivialFieldsNotCovered += increment;
 }
 
 static SILValue getBaseValue(SILValue addr) {
@@ -180,12 +190,6 @@ void MemoryLocations::analyzeLocation(SILValue loc) {
   SILFunction *function = loc->getFunction();
   assert(function && "cannot analyze a SILValue which is not in a function");
 
-  // Ignore trivial types to keep the number of locations small. Trivial types
-  // are not interesting anyway, because such memory locations are not
-  // destroyed.
-  if (!handleTrivialLocations && loc->getType().isTrivial(*function))
-    return;
-
   /// We don't handle empty tuples and empty structs.
   ///
   /// Locations with empty types don't even need a store to count as
@@ -193,8 +197,11 @@ void MemoryLocations::analyzeLocation(SILValue loc) {
   if (loc->getType().isEmpty(*function))
     return;
 
+  if (loc->getType().aggregateHasUnreferenceableStorage())
+    return;
+
   unsigned currentLocIdx = locations.size();
-  locations.push_back(Location(loc, currentLocIdx));
+  locations.push_back(Location(loc, isTrivial(loc->getType(), function), currentLocIdx));
   SmallVector<SILValue, 8> collectedVals;
   SubLocationMap subLocationMap;
   if (!analyzeLocationUsesRecursively(loc, currentLocIdx, collectedVals,
@@ -264,19 +271,6 @@ void MemoryLocations::clear() {
   nonTrivialLocations.clear();
 }
 
-static bool hasInoutArgument(ApplySite AS) {
-  for (Operand &op : AS.getArgumentOperands()) {
-    switch (AS.getArgumentConvention(op)) {
-    case SILArgumentConvention::Indirect_Inout:
-    case SILArgumentConvention::Indirect_InoutAliasable:
-      return true;
-    default:
-      break;
-    }
-  }
-  return false;
-}
-
 bool MemoryLocations::analyzeLocationUsesRecursively(SILValue V, unsigned locIdx,
                                     SmallVectorImpl<SILValue> &collectedVals,
                                     SubLocationMap &subLocationMap) {
@@ -314,22 +308,21 @@ bool MemoryLocations::analyzeLocationUsesRecursively(SILValue V, unsigned locIdx
                                             collectedVals, subLocationMap))
           return false;
         break;
+      case SILInstructionKind::UncheckedBorrowEnumDataAddrInst:
+        // borrow acts as a projection of its enum operand, but not of its
+        // scratch space.
+        if (use->getOperandNumber() != 0) {
+          break;
+        }
+        LLVM_FALLTHROUGH;
       case SILInstructionKind::InitExistentialAddrInst:
       case SILInstructionKind::OpenExistentialAddrInst:
       case SILInstructionKind::InitEnumDataAddrInst:
       case SILInstructionKind::UncheckedTakeEnumDataAddrInst:
-        if (!handleNonTrivialProjections)
-          return false;
+      case SILInstructionKind::UncheckedInPlaceEnumDataAddrInst:
         // The payload is represented as a single sub-location of the enum.
         if (!analyzeAddrProjection(cast<SingleValueInstruction>(user), locIdx,
                                   /*fieldNr*/ 0, collectedVals, subLocationMap))
-          return false;
-        break;
-      case SILInstructionKind::PartialApplyInst:
-        // inout/inout_aliasable conventions means that the argument "escapes".
-        // This is okay for memory verification, but cannot handled by other
-        // optimizations, like DestroyHoisting.
-        if (!handleNonTrivialProjections && hasInoutArgument(ApplySite(user)))
           return false;
         break;
       case SILInstructionKind::LoadBorrowInst:
@@ -346,9 +339,22 @@ bool MemoryLocations::analyzeLocationUsesRecursively(SILValue V, unsigned locIdx
         break;
       }
       case SILInstructionKind::DebugValueInst:
-        if (cast<DebugValueInst>(user)->hasAddrVal())
-          break;
-        return false;
+        break;
+      case SILInstructionKind::ApplyInst: {
+        auto *apply = cast<ApplyInst>(user);
+        if (use == apply->getSelfAddressOfAddressBorrowMutateAccessorResult()) {
+          if (!analyzeAddrProjection(apply, locIdx, 0, collectedVals,
+                                     subLocationMap))
+            return false;
+        }
+        break;
+      }
+      case SILInstructionKind::StoreBorrowInst: {
+        if (!analyzeAddrProjection(cast<StoreBorrowInst>(user), locIdx, 0,
+                                   collectedVals, subLocationMap))
+          return false;
+        break;
+      }
       case SILInstructionKind::InjectEnumAddrInst:
       case SILInstructionKind::SelectEnumAddrInst:
       case SILInstructionKind::ExistentialMetatypeInst:
@@ -357,20 +363,20 @@ bool MemoryLocations::analyzeLocationUsesRecursively(SILValue V, unsigned locIdx
       case SILInstructionKind::FixLifetimeInst:
       case SILInstructionKind::LoadInst:
       case SILInstructionKind::StoreInst:
-      case SILInstructionKind::StoreBorrowInst:
       case SILInstructionKind::EndAccessInst:
       case SILInstructionKind::DestroyAddrInst:
       case SILInstructionKind::CheckedCastAddrBranchInst:
       case SILInstructionKind::UncheckedRefCastAddrInst:
       case SILInstructionKind::UnconditionalCheckedCastAddrInst:
-      case SILInstructionKind::ApplyInst:
       case SILInstructionKind::TryApplyInst:
       case SILInstructionKind::BeginApplyInst:
+      case SILInstructionKind::PartialApplyInst:
       case SILInstructionKind::CopyAddrInst:
       case SILInstructionKind::YieldInst:
       case SILInstructionKind::DeallocStackInst:
       case SILInstructionKind::SwitchEnumAddrInst:
       case SILInstructionKind::WitnessMethodInst:
+      case SILInstructionKind::EndBorrowInst:
         break;
       case SILInstructionKind::MarkUnresolvedMoveAddrInst:
         // We do not want the memory lifetime verifier to verify move_addr inst
@@ -384,34 +390,59 @@ bool MemoryLocations::analyzeLocationUsesRecursively(SILValue V, unsigned locIdx
   return true;
 }
 
+unsigned MemoryLocations::addSubLocation(SingleValueInstruction *projection,
+                                         unsigned parentLocIdx) {
+  unsigned subLocIdx = locations.size();
+  bool trivial = isTrivial(projection->getType(), projection->getFunction())
+                 // Make sure if the parent is trivial (e.g. an enum with a
+                 // trivial case), all sub-locations are also trivial.
+                 || locations[parentLocIdx].isTrivial;
+  locations.push_back(Location(projection, trivial, subLocIdx, parentLocIdx));
+  locations.back().selfAndParents |= locations[parentLocIdx].selfAndParents;
+  for (int idx = parentLocIdx; idx >= 0; idx = locations[idx].parentIdx) {
+    setBitAndResize(locations[idx].subLocations, subLocIdx);
+  }
+  return subLocIdx;
+}
+
 bool MemoryLocations::analyzeAddrProjection(
     SingleValueInstruction *projection, unsigned parentLocIdx,unsigned fieldNr,
     SmallVectorImpl<SILValue> &collectedVals, SubLocationMap &subLocationMap) {
 
-  if (projection->getType().isEmpty(*projection->getFunction()))
+  SILFunction *f = projection->getFunction();
+  if (projection->getType().isEmpty(*f))
     return false;
+
+  if (projection->getType().aggregateHasUnreferenceableStorage())
+    return false;
+
+  // The address result of an accessor is not a field of its self. It gets a
+  // sub-location of its own, which doesn't cover any field of self.
+  if (auto *applyAddressResult = dyn_cast<ApplyInst>(projection)) {
+    assert(applyAddressResult
+               ->getSelfAddressOfAddressBorrowMutateAccessorResult() &&
+           "an apply sub-location must be a borrow/mutate accessor with an "
+           "address self and an address result");
+    unsigned subLocIdx = addSubLocation(projection, parentLocIdx);
+    if (!analyzeLocationUsesRecursively(projection, subLocIdx, collectedVals,
+                                        subLocationMap)) {
+      return false;
+    }
+    registerProjection(projection, subLocIdx);
+    collectedVals.push_back(projection);
+    return true;
+  }
 
   auto key = std::make_pair(parentLocIdx, fieldNr);
   unsigned subLocIdx = subLocationMap[key];
   if (subLocIdx == 0) {
-    subLocIdx = locations.size();
+    subLocIdx = addSubLocation(projection, parentLocIdx);
     assert(subLocIdx > 0);
     subLocationMap[key] = subLocIdx;
-    locations.push_back(Location(projection, subLocIdx, parentLocIdx));
-
     Location &parentLoc = locations[parentLocIdx];
-    locations.back().selfAndParents |= parentLoc.selfAndParents;
-
-    int idx = (int)parentLocIdx;
-    do {
-      Location &loc = locations[idx];
-      setBitAndResize(loc.subLocations, subLocIdx);
-      idx = loc.parentIdx;
-    } while (idx >= 0);
-
     initFieldsCounter(parentLoc);
     assert(parentLoc.numFieldsNotCoveredBySubfields >= 1);
-    parentLoc.updateFieldCounters(projection->getType(), -1);
+    parentLoc.updateFieldCounters(projection->getType(), -1, this);
 
     if (parentLoc.numFieldsNotCoveredBySubfields == 0) {
       int idx = (int)parentLocIdx;
@@ -425,7 +456,7 @@ bool MemoryLocations::analyzeAddrProjection(
     Location *loc = &locations[subLocIdx];
     if (loc->representativeValue->getType() != projection->getType()) {
       assert(isa<InitEnumDataAddrInst>(projection) ||
-             isa<UncheckedTakeEnumDataAddrInst>(projection) ||
+             isa<UncheckedEnumDataAddrInstBase>(projection) ||
              isa<InitExistentialAddrInst>(projection));
              
       // We can only handle a single enum payload type for a location or or a
@@ -460,7 +491,7 @@ void MemoryLocations::initFieldsCounter(Location &loc) {
   loc.numNonTrivialFieldsNotCovered = 0;
   SILFunction *function = loc.representativeValue->getFunction();
   SILType ty = loc.representativeValue->getType();
-  if (StructDecl *decl = ty.getStructOrBoundGenericStruct()) {
+  if (StructDecl *decl = ty.getStructDecl()) {
     if (decl->isResilient(function->getModule().getSwiftModule(),
                           function->getResilienceExpansion())) {
       loc.numFieldsNotCoveredBySubfields = INT_MAX;
@@ -469,15 +500,81 @@ void MemoryLocations::initFieldsCounter(Location &loc) {
     SILModule &module = function->getModule();
     for (VarDecl *field : decl->getStoredProperties()) {
       loc.updateFieldCounters(
-          ty.getFieldType(field, module, TypeExpansionContext(*function)), +1);
+          ty.getFieldType(field, module, TypeExpansionContext(*function)), +1, this);
     }
     return;
   }
   if (auto tupleTy = ty.getAs<TupleType>()) {
     for (unsigned idx = 0, end = tupleTy->getNumElements(); idx < end; ++idx) {
-      loc.updateFieldCounters(ty.getTupleElementType(idx), +1);
+      loc.updateFieldCounters(ty.getTupleElementType(idx), +1, this);
     }
     return;
   }
-  loc.updateFieldCounters(ty, +1);
+  loc.updateFieldCounters(ty, +1, this);
+}
+
+bool MemoryLocations::isTrivial(SILType type, SILFunction *inFunction) {
+  auto iter = trivialTypes.find(type);
+  if (iter != trivialTypes.end())
+    return iter->second;
+
+  bool trivial = computeIsTrivial(type, inFunction);
+  trivialTypes[type] = trivial;
+  return trivial;
+}
+
+bool MemoryLocations::computeIsTrivial(SILType type, SILFunction *inFunction) {
+
+  // An opened existential can be a trivial type. In case an optimization found
+  // the concrete type of the existential, it might have removed the
+  // destroy_addr of such a location, but the type is still the opened
+  // archetype.
+  if (type.is<ExistentialArchetypeType>())
+    return true;
+
+  if (inFunction->getTypeProperties(type).isInfinite()) {
+    return type.isTrivial(*inFunction);
+  }
+
+  if (auto tupleTy = type.getAs<TupleType>()) {
+    // A tuple is trivial if all elements are trivial.
+    for (unsigned idx = 0, num = tupleTy->getNumElements(); idx < num; ++idx) {
+      if (!isTrivial(type.getTupleElementType(idx), inFunction))
+        return false;
+    }
+    return true;
+  }
+
+  if (StructDecl *structDecl = type.getStructDecl()) {
+    if (structDecl->isResilient(inFunction->getModule().getSwiftModule(),
+                                inFunction->getResilienceExpansion())) {
+      return false;
+    }
+
+    // A struct is trivial if all elements are trivial.
+    TypeExpansionContext typeEx = inFunction->getTypeExpansionContext();
+    for (VarDecl *field : structDecl->getStoredProperties()) {
+      if (!isTrivial(type.getFieldType(field, inFunction->getModule(), typeEx), inFunction))
+        return false;
+    }
+    return true;
+  }
+
+  if (type.isFunction()) {
+    return true;
+  }
+
+  if (EnumDecl *enumDecl = type.getEnumDecl()) {
+    // An enum is trivial if _any_ case is trivial.
+    for (EnumElementDecl *caseDecl : enumDecl->getAllElements()) {
+      if (!caseDecl->hasAssociatedValues())
+        return true;
+
+      if (isTrivial(type.getEnumElementType(caseDecl, inFunction), inFunction))
+        return true;
+    }
+    // fall-through
+  }
+
+  return type.isTrivial(*inFunction);
 }

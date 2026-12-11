@@ -40,8 +40,11 @@ enum class OpaqueReadOwnership : uint8_t {
   /// An opaque read produces an owned value.
   Owned,
 
+  /// An opaque read produces a borrowed value with teardown.
+  YieldingBorrow,
+
   /// An opaque read produces a borrowed value.
-  Borrowed,
+  Borrow,
 
   /// An opaque read can be either owned or borrowed, depending on the
   /// preference of the caller.
@@ -50,8 +53,8 @@ enum class OpaqueReadOwnership : uint8_t {
 
 inline bool requiresFeatureCoroutineAccessors(AccessorKind kind) {
   switch (kind) {
-  case AccessorKind::Read2:
-  case AccessorKind::Modify2:
+  case AccessorKind::YieldingBorrow:
+  case AccessorKind::YieldingMutate:
     return true;
   case AccessorKind::Get:
   case AccessorKind::DistributedGet:
@@ -63,16 +66,41 @@ inline bool requiresFeatureCoroutineAccessors(AccessorKind kind) {
   case AccessorKind::Address:
   case AccessorKind::MutableAddress:
   case AccessorKind::Init:
+  case AccessorKind::Borrow:
+  case AccessorKind::Mutate:
     return false;
   }
+  llvm_unreachable("covered switch");
+}
+
+inline bool requiresFeatureBorrowAndMutateAccessors(AccessorKind kind) {
+  switch (kind) {
+  case AccessorKind::Borrow:
+  case AccessorKind::Mutate:
+    return true;
+  case AccessorKind::Get:
+  case AccessorKind::DistributedGet:
+  case AccessorKind::Set:
+  case AccessorKind::Read:
+  case AccessorKind::YieldingBorrow:
+  case AccessorKind::Modify:
+  case AccessorKind::YieldingMutate:
+  case AccessorKind::WillSet:
+  case AccessorKind::DidSet:
+  case AccessorKind::Address:
+  case AccessorKind::MutableAddress:
+  case AccessorKind::Init:
+    return false;
+  }
+  llvm_unreachable("covered switch");
 }
 
 inline bool isYieldingAccessor(AccessorKind kind) {
   switch (kind) {
   case AccessorKind::Read:
-  case AccessorKind::Read2:
+  case AccessorKind::YieldingBorrow:
   case AccessorKind::Modify:
-  case AccessorKind::Modify2:
+  case AccessorKind::YieldingMutate:
     return true;
   case AccessorKind::Get:
   case AccessorKind::DistributedGet:
@@ -82,46 +110,55 @@ inline bool isYieldingAccessor(AccessorKind kind) {
   case AccessorKind::Address:
   case AccessorKind::MutableAddress:
   case AccessorKind::Init:
+  case AccessorKind::Borrow:
+  case AccessorKind::Mutate:
     return false;
   }
+  llvm_unreachable("covered switch");
 }
 
 inline bool isYieldingImmutableAccessor(AccessorKind kind) {
   switch (kind) {
   case AccessorKind::Read:
-  case AccessorKind::Read2:
+  case AccessorKind::YieldingBorrow:
     return true;
   case AccessorKind::Get:
   case AccessorKind::DistributedGet:
   case AccessorKind::Set:
   case AccessorKind::Modify:
-  case AccessorKind::Modify2:
+  case AccessorKind::YieldingMutate:
   case AccessorKind::WillSet:
   case AccessorKind::DidSet:
   case AccessorKind::Address:
   case AccessorKind::MutableAddress:
   case AccessorKind::Init:
+  case AccessorKind::Borrow:
+  case AccessorKind::Mutate:
     return false;
   }
+  llvm_unreachable("covered switch");
 }
 
 inline bool isYieldingMutableAccessor(AccessorKind kind) {
   switch (kind) {
   case AccessorKind::Modify:
-  case AccessorKind::Modify2:
+  case AccessorKind::YieldingMutate:
     return true;
   case AccessorKind::Get:
   case AccessorKind::DistributedGet:
   case AccessorKind::Set:
   case AccessorKind::Read:
-  case AccessorKind::Read2:
+  case AccessorKind::YieldingBorrow:
   case AccessorKind::WillSet:
   case AccessorKind::DidSet:
   case AccessorKind::Address:
   case AccessorKind::MutableAddress:
   case AccessorKind::Init:
+  case AccessorKind::Borrow:
+  case AccessorKind::Mutate:
     return false;
   }
+  llvm_unreachable("covered switch");
 }
 
 const unsigned NumAccessorKinds = unsigned(AccessorKind::Last) + 1;
@@ -145,6 +182,7 @@ static inline llvm::StringRef accessorKindName(AccessorKind ak) {
 #undef ACCESSOR_KEYWORD
 #undef SINGLETON_ACCESSOR
   }
+  llvm_unreachable("covered switch");
 }
 
 /// Whether an access to storage is for reading, writing, or both.
@@ -276,8 +314,11 @@ enum class ReadImplKind {
   /// There's a _read coroutine.
   Read,
 
-  /// There's a read coroutine.
-  Read2,
+  /// There's a `yielding borrow` coroutine (originally called `read`).
+  YieldingBorrow,
+
+  /// There's a borrow accessor.
+  Borrow,
 };
 enum { NumReadImplKindBits = 4 };
 
@@ -305,8 +346,11 @@ enum class WriteImplKind {
   /// There's a _modify coroutine.
   Modify,
 
-  /// There's a modify coroutine.
-  Modify2,
+  /// There's a `yielding mutate` coroutine (originally called `modify`).
+  YieldingMutate,
+
+  /// There's a mutate accessor.
+  Mutate,
 };
 enum { NumWriteImplKindBits = 4 };
 
@@ -328,13 +372,16 @@ enum class ReadWriteImplKind {
   Modify,
 
   /// There's a modify coroutine.
-  Modify2,
+  YieldingMutate,
 
   /// We have a didSet, so we're either going to use
   /// MaterializeOrTemporary or the "simple didSet"
   // access pattern.
   StoredWithDidSet,
   InheritedWithDidSet,
+
+  /// There's a mutate accessor.
+  Mutate,
 };
 enum { NumReadWriteImplKindBits = 4 };
 
@@ -388,33 +435,44 @@ public:
       return;
 
     case WriteImplKind::Set:
-      assert(readImpl == ReadImplKind::Get ||
-             readImpl == ReadImplKind::Address ||
-             readImpl == ReadImplKind::Read || readImpl == ReadImplKind::Read2);
+      assert(
+          readImpl == ReadImplKind::Get || readImpl == ReadImplKind::Address ||
+          readImpl == ReadImplKind::Read || readImpl == ReadImplKind::YieldingBorrow ||
+          readImpl == ReadImplKind::Borrow);
       assert(readWriteImpl == ReadWriteImplKind::MaterializeToTemporary ||
              readWriteImpl == ReadWriteImplKind::Modify ||
-             readWriteImpl == ReadWriteImplKind::Modify2);
+             readWriteImpl == ReadWriteImplKind::YieldingMutate);
       return;
 
     case WriteImplKind::Modify:
-      assert(readImpl == ReadImplKind::Get ||
-             readImpl == ReadImplKind::Address ||
-             readImpl == ReadImplKind::Read || readImpl == ReadImplKind::Read2);
+      assert(
+          readImpl == ReadImplKind::Get || readImpl == ReadImplKind::Address ||
+          readImpl == ReadImplKind::Read || readImpl == ReadImplKind::YieldingBorrow ||
+          readImpl == ReadImplKind::Borrow);
       assert(readWriteImpl == ReadWriteImplKind::Modify);
       return;
 
-    case WriteImplKind::Modify2:
-      assert(readImpl == ReadImplKind::Get ||
-             readImpl == ReadImplKind::Address ||
-             readImpl == ReadImplKind::Read || readImpl == ReadImplKind::Read2);
-      assert(readWriteImpl == ReadWriteImplKind::Modify2);
+    case WriteImplKind::YieldingMutate:
+      assert(
+          readImpl == ReadImplKind::Get || readImpl == ReadImplKind::Address ||
+          readImpl == ReadImplKind::Read || readImpl == ReadImplKind::YieldingBorrow ||
+          readImpl == ReadImplKind::Borrow);
+      assert(readWriteImpl == ReadWriteImplKind::YieldingMutate);
       return;
 
     case WriteImplKind::MutableAddress:
-      assert(readImpl == ReadImplKind::Get ||
-             readImpl == ReadImplKind::Address ||
-             readImpl == ReadImplKind::Read || readImpl == ReadImplKind::Read2);
+      assert(
+          readImpl == ReadImplKind::Get || readImpl == ReadImplKind::Address ||
+          readImpl == ReadImplKind::Read || readImpl == ReadImplKind::YieldingBorrow ||
+          readImpl == ReadImplKind::Borrow);
       assert(readWriteImpl == ReadWriteImplKind::MutableAddress);
+      return;
+    case WriteImplKind::Mutate:
+      assert(
+          readImpl == ReadImplKind::Get || readImpl == ReadImplKind::Address ||
+          readImpl == ReadImplKind::Read || readImpl == ReadImplKind::YieldingBorrow ||
+          readImpl == ReadImplKind::Borrow);
+      assert(readWriteImpl == ReadWriteImplKind::Mutate);
       return;
     }
     llvm_unreachable("bad write impl kind");

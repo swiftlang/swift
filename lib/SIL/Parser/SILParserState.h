@@ -14,7 +14,6 @@
 #define SWIFT_SIL_SILPARSERSTATE_H
 
 #include "swift/AST/Identifier.h"
-#include "swift/Basic/LLVM.h"
 #include "swift/Parse/ParseSILSupport.h"
 #include "swift/SIL/SILFunction.h"
 
@@ -50,6 +49,8 @@ public:
 
   /// Did we parse a sil_stage for this module?
   bool DidParseSILStage = false;
+
+  bool diagnoseUndefinedValues(DiagnosticEngine &diags);
 
   bool parseDeclSIL(Parser &P) override;
   bool parseDeclSILStage(Parser &P) override;

@@ -38,27 +38,6 @@ class PropertyMap;
 class RewriteContext;
 class RewriteSystem;
 
-/// Result type for RequirementMachine::computeCompletion().
-enum class CompletionResult {
-  /// Completion was successful.
-  Success,
-
-  /// Maximum number of rules exceeded.
-  MaxRuleCount,
-
-  /// Maximum rule length exceeded.
-  MaxRuleLength,
-
-  /// Maximum concrete type nesting depth exceeded.
-  MaxConcreteNesting,
-
-  /// Maximum concrete type size exceeded.
-  MaxConcreteSize,
-
-  /// Maximum type difference count exceeded.
-  MaxTypeDifferences,
-};
-
 /// A term rewrite system for working with types in a generic signature.
 ///
 /// Out-of-line methods are documented in RewriteSystem.cpp.
@@ -96,9 +75,9 @@ class RewriteSystem final {
   /// Whether we've initialized the rewrite system with a call to initialize().
   unsigned Initialized : 1;
 
-  /// Whether we've computed the confluent completion at least once.
+  /// Whether we've performed Knuth-Bendix completion at least once.
   ///
-  /// It might be computed multiple times if the property map's concrete type
+  /// It might be performed multiple times if the property map's concrete type
   /// unification procedure adds new rewrite rules.
   unsigned Complete : 1;
 
@@ -206,7 +185,7 @@ public:
       std::vector<std::pair<MutableTerm, MutableTerm>> &&permanentRules,
       std::vector<std::pair<MutableTerm, MutableTerm>> &&requirementRules);
 
-  bool simplify(MutableTerm &term, RewritePath *path=nullptr) const;
+  bool reduce(MutableTerm &term, RewritePath *path=nullptr) const;
 
   std::optional<unsigned> simplifySubstitutions(Term baseTerm, Symbol symbol,
                                                 const PropertyMap *map,
@@ -221,14 +200,20 @@ public:
   /// Pairs of rules which have already been checked for overlap.
   llvm::DenseSet<std::tuple<unsigned, unsigned, unsigned>> CheckedOverlaps;
 
-  std::pair<CompletionResult, unsigned>
-  performKnuthBendix(unsigned maxRuleCount, unsigned maxRuleLength);
+  CompletionError makeErrorResult(CompletionError::FailureKind kind,
+                                  unsigned ruleID) const;
+
+  std::optional<CompletionError>
+  performKnuthBendix(unsigned maxRuleCount,
+                     unsigned maxRuleLength,
+                     unsigned maxTypeDifferences);
 
   void simplifyLeftHandSides();
 
   void simplifyRightHandSides();
 
-  void simplifyLeftHandSideSubstitutions(const PropertyMap *map);
+  void simplifyLeftHandSideSubstitutions(const PropertyMap *map,
+                                         unsigned maxTypeDifferences);
 
   enum ValidityPolicy {
     AllowInvalidRequirements,
@@ -367,6 +352,13 @@ private:
   /// algorithms.
   std::vector<RewriteLoop> Loops;
 
+  /// The IDs of all loops that are not deleted, in increasing order, and
+  /// possibly some deleted loops that have not been removed yet.
+  ///
+  /// Populated by minimizeRewriteSystem(), and compacted by findRuleToDelete()
+  /// as homotopy reduction deletes loops.
+  std::vector<unsigned> LiveLoopIDs;
+
   /// A list of pairs where the first element is a rule number and the second
   /// element is an equivalent rewrite path in terms of non-redundant rules.
   std::vector<std::pair<unsigned, RewritePath>> RedundantRules;
@@ -397,9 +389,12 @@ private:
   std::optional<std::pair<unsigned, unsigned>>
   findRuleToDelete(EliminationPredicate isRedundantRuleFn);
 
-  void deleteRule(unsigned ruleID, const RewritePath &replacementPath);
+  void deleteRule(unsigned ruleID, const RewritePath &replacementPath,
+                  std::vector<llvm::SmallVector<unsigned, 1>> &loopsByRule);
 
   void performHomotopyReduction(EliminationPredicate isRedundantRuleFn);
+
+  void verifyRedundantRulesReplaced() const;
 
 public:
   // Utilities for minimal conformances algorithm, defined in

@@ -15,7 +15,7 @@ import SIL
 
 extension FunctionPassContext {
   var aliasAnalysis: AliasAnalysis {
-    let bridgedAA = _bridged.getAliasAnalysis()
+    let bridgedAA = bridgedPassContext.getAliasAnalysis()
     return AliasAnalysis(bridged: bridgedAA, context: self)
   }
 }
@@ -26,19 +26,65 @@ extension Instruction {
   }
 
   func mayWrite(toAddress: Value, _ aliasAnalysis: AliasAnalysis) -> Bool {
-    if toAddress.isImmutableAddress {
+    mayWrite(toAddress: AddressWithAccessPath(toAddress), aliasAnalysis)
+  }
+
+  func mayWrite(toAddress: AddressWithAccessPath, _ aliasAnalysis: AliasAnalysis) -> Bool {
+    if toAddress.isImmutable {
       // Take a shortcut for indirect-in arguments.
+      return false
+    }
+    if neverWritesToAliasedMemory {
+      // Avoid a potentially expensive alias query if the result would be thrown away anyway.
       return false
     }
     return aliasAnalysis.getMemoryEffect(of: self, on: toAddress).write
   }
 
+  /// True if `AliasAnalysis.getMemoryEffect` never returns a write effect for this instruction,
+  /// regardless of the queried address.
+  private var neverWritesToAliasedMemory: Bool {
+    switch self {
+    case is MarkDependenceInst, is LoadBorrowInst, is DebugValueInst:
+      return true
+    case let load as LoadInst:
+      return load.loadOwnership != .take
+    default:
+      return false
+    }
+  }
+
   func mayReadOrWrite(address: Value, _ aliasAnalysis: AliasAnalysis) -> Bool {
+    mayReadOrWrite(address: AddressWithAccessPath(address), aliasAnalysis)
+  }
+
+  func mayReadOrWrite(address: AddressWithAccessPath, _ aliasAnalysis: AliasAnalysis) -> Bool {
     let effect = aliasAnalysis.getMemoryEffect(of: self, on: address)
-    if address.isImmutableAddress {
+    if address.isImmutable {
       return effect.read
     }
     return effect.read || effect.write
+  }
+}
+
+struct AddressWithAccessPath {
+  let value: Value
+  let accessPath: AccessPath
+
+  init(_ address: Value) {
+    precondition(address.type.isAddress, "expected address value")
+    self.value = address
+    self.accessPath = address.accessPath
+  }
+
+  /// True if the memory cannot be modified in the function, e.g. because it's an indirect-in-guaranteed argument.
+  var isImmutable: Bool {
+    switch accessPath.base {
+    case .argument(let arg):
+      return arg.convention == .indirectInGuaranteed
+    default:
+      return false
+    }
   }
 }
 
@@ -57,12 +103,43 @@ struct AliasAnalysis {
   /// Returns the effects of `inst`'s memory behavior on the memory pointed to by  the `address`.
   func getMemoryEffect(of inst: Instruction, on address: Value) -> SideEffects.Memory {
     precondition(address.type.isAddress, "getMemoryEffects requires address value")
-    var result = computeMemoryEffect(of: inst, on: MemoryLocation.memoryAddress(address))
-    if result.write && isImmutable(instruction: inst, inScopeOf: address) {
+    return getMemoryEffect(of: inst, onLocation: .memoryAddress(address))
+  }
+
+  /// Like `getMemoryEffect(of:on:)` with an address value, but doesn't recompute the access path of the address.
+  func getMemoryEffect(of inst: Instruction, on address: AddressWithAccessPath) -> SideEffects.Memory {
+    return getMemoryEffect(of: inst, onLocation: .addressWithAccessPath(address))
+  }
+
+  /// Like `getMemoryEffect(of:on:)` for an `end_borrow` of a `load_borrow`, but without the effects on the
+  /// memory location from where the `load_borrow` loads.
+  ///
+  /// `getMemoryEffect` conservatively models such an `end_borrow` as a write to the loaded memory location to
+  /// prevent optimizations from moving stores into the borrow scope. But the `end_borrow` does not physically
+  /// access memory. Its only "real" effect is that it ends the lifetime of the borrowed value, which can
+  /// invalidate interior pointers of the borrowed value. Those effects are still returned:
+  /// ```
+  ///   %1 = load_borrow %0
+  ///   %2 = ref_element_addr %1, #C.field   // interior pointer of %1
+  ///   end_borrow %1                        // "writes" to %2, but not to %0
+  /// ```
+  func getMemoryEffectIgnoringLoadedLocation(ofEndBorrow endBorrow: EndBorrowInst,
+                                             on address: AddressWithAccessPath) -> SideEffects.Memory
+  {
+    precondition(endBorrow.borrow is LoadBorrowInst, "expected end_borrow of a load_borrow")
+    let memLoc = MemoryLocation.addressWithAccessPath(address)
+    if endBorrow.endsBorrowOfOtherwiseTrivialNonEscapable {
+      // Except for the address result of a borrow or mutate accessor, which is only valid within the
+      // borrow scope of the accessor's `self` (see `getMemoryEffect(of:onLocation:)`).
+      if memLoc.isAddressResultOfBorrowMutateAccessorWithObjectSelf {
+        return .worstEffects
+      }
+      return .noEffects
+    }
+    var result = getBorrowEffects(of: endBorrow, on: memLoc)
+    if result.write && isImmutable(instruction: endBorrow, inScopeOf: address.value) {
       result.write = false
     }
-    // In the past we cached the result per instruction-address pair. But it turned out that the hit-miss rate was
-    // pretty high (~ 1:7) and the cache lookup took as long as recomputing.
     return result
   }
 
@@ -84,21 +161,28 @@ struct AliasAnalysis {
   ///
   func mayAlias(_ v1: Value, _ v2: Value) -> Bool {
     if v1.type.isAddress && v2.type.isAddress {
+      return mayAlias(AddressWithAccessPath(v1), v2)
+    }
+    return v1.allContainedAddresses.canAddressAlias(with: v2.allContainedAddresses, context)
+  }
+
+  /// Like `mayAlias(_:_:)` with an address value, but doesn't recompute the access path of the address.
+  func mayAlias(_ address: AddressWithAccessPath, _ v2: Value) -> Bool {
+    if v2.type.isAddress {
       // The projection-path based check and TBAA can only be done if both values are really addresses.
       // This is the common case.
-      let accessPath1 = v1.accessPath
       let accessPath2 = v2.accessPath
-      if accessPath1.isDistinct(from: accessPath2) {
+      if address.accessPath.isDistinct(from: accessPath2) {
         return false
       }
       // Type-based alias analysis is only of minor importance. It's only needed if unsafe pointers are in play.
       // There are some critical functions in the stdlib which use unsafe pointers. Therefore we cannot omit TBAA.
-      if isTypeDistinct(v1, v2, accessPath1.base, accessPath2.base) {
+      if isTypeDistinct(address.value, v2, address.accessPath.base, accessPath2.base) {
         return false
       }
     }
     // Finally use escape info to check if one address "escapes" to the other address.
-    return v1.allContainedAddresses.canAddressAlias(with: v2.allContainedAddresses, context)
+    return address.value.allContainedAddresses.canAddressAlias(with: v2.allContainedAddresses, context)
   }
 
   static func register() {
@@ -113,7 +197,7 @@ struct AliasAnalysis {
         bridgedAliasAnalysis.mutableCachePointer.assumingMemoryBound(to: Cache.self).deinitialize(count: 1)
       },
       // getMemEffectsFn
-      { (bridgedCtxt: BridgedPassContext,
+      { (bridgedCtxt: BridgedContext,
          bridgedAliasAnalysis: BridgedAliasAnalysis,
          bridgedAddr: BridgedValue,
          bridgedInst: BridgedInstruction) -> BridgedMemoryBehavior in
@@ -121,7 +205,7 @@ struct AliasAnalysis {
         return aa.getMemoryEffect(of: bridgedInst.instruction, on: bridgedAddr.value).bridged
       },
       // isObjReleasedFn
-      { (bridgedCtxt: BridgedPassContext,
+      { (bridgedCtxt: BridgedContext,
          bridgedAliasAnalysis: BridgedAliasAnalysis,
          bridgedObj: BridgedValue,
          bridgedInst: BridgedInstruction) -> Bool in
@@ -142,7 +226,7 @@ struct AliasAnalysis {
       },
 
       // isAddrVisibleFromObj
-      { (bridgedCtxt: BridgedPassContext,
+      { (bridgedCtxt: BridgedContext,
          bridgedAliasAnalysis: BridgedAliasAnalysis,
          bridgedAddr: BridgedValue,
          bridgedObj: BridgedValue) -> Bool in
@@ -159,7 +243,7 @@ struct AliasAnalysis {
       },
 
       // mayAliasFn
-      { (bridgedCtxt: BridgedPassContext,
+      { (bridgedCtxt: BridgedContext,
          bridgedAliasAnalysis: BridgedAliasAnalysis,
          bridgedLhs: BridgedValue,
          bridgedRhs: BridgedValue) -> Bool in
@@ -183,6 +267,16 @@ struct AliasAnalysis {
     }
   }
 
+  private func getMemoryEffect(of inst: Instruction, onLocation memLoc: MemoryLocation) -> SideEffects.Memory {
+    var result = computeMemoryEffect(of: inst, on: memLoc)
+    if result.write && isImmutable(instruction: inst, inScopeOf: memLoc.address) {
+      result.write = false
+    }
+    // In the past we cached the result per instruction-address pair. But it turned out that the hit-miss rate was
+    // pretty high (~ 1:7) and the cache lookup took as long as recomputing.
+    return result
+  }
+
   // The actual logic to compute the memory effect of an instruction.
   private func computeMemoryEffect(of inst: Instruction, on memLoc: MemoryLocation) -> SideEffects.Memory {
     switch inst {
@@ -198,13 +292,23 @@ struct AliasAnalysis {
 
     case is InjectEnumAddrInst,
          is UncheckedTakeEnumDataAddrInst,
+         is UncheckedInPlaceEnumDataAddrInst,
          is InitExistentialAddrInst,
          is DeinitExistentialAddrInst,
          is FixLifetimeInst,
          is ClassifyBridgeObjectInst,
          is ValueToBridgeObjectInst,
+         is UncheckedInPlaceEnumDataAddrInst,
+         is UncheckedTakeEnumDataAddrInst,
          is DeallocStackInst:
       if memLoc.mayAlias(with: (inst as! UnaryInstruction).operand.value, self) {
+        return inst.memoryEffects
+      }
+      return .noEffects
+
+    case let ubeda as UncheckedBorrowEnumDataAddrInst:
+      // The borrow won't modify the enum, but will write to the scratch space.
+      if memLoc.mayAlias(with: ubeda.scratch, self) {
         return inst.memoryEffects
       }
       return .noEffects
@@ -220,7 +324,8 @@ struct AliasAnalysis {
          is StrongCopyUnmanagedValueInst,
          is StrongCopyWeakValueInst,
          is BeginBorrowInst,
-         is BeginCOWMutationInst:
+         is BeginCOWMutationInst,
+         is DebugStepInst:
       return .noEffects
 
     case let load as LoadInst:
@@ -235,8 +340,13 @@ struct AliasAnalysis {
       } else {
         return .noEffects
       }
+    case let loadBorrow as LoadBorrowInst:
+      // Like a `load`, a `load_borrow` physically only reads from its address. That the memory must not
+      // be modified until the end of the borrow scope is modelled by the effects of the `end_borrow`.
+      return memLoc.mayAlias(with: loadBorrow.address, self) ? .init(read: true) : .noEffects
+
     case let store as StoreInst:
-      if memLoc.isLetValue && store.destination.accessBase != memLoc.address.accessBase {
+      if memLoc.isLetValue && store.destination.accessBase != memLoc.accessBase {
         return .noEffects
       }
       if memLoc.mayAlias(with: store.destination, self) {
@@ -277,15 +387,15 @@ struct AliasAnalysis {
       }
       return effects
 
-    case let apply as FullApplySite:
-      return getApplyEffect(of: apply, on: memLoc)
+    case isFullApplySite:
+      return getApplyEffect(of: inst as! FullApplySite, on: memLoc)
 
     case let partialApply as PartialApplyInst:
       return getPartialApplyEffect(of: partialApply, on: memLoc)
 
     case let endApply as EndApplyInst:
       let beginApply = endApply.beginApply
-      if case .yield(let addr) = memLoc.address.accessBase, addr.parentInstruction == beginApply {
+      if case .yield(let addr) = memLoc.accessBase, addr.parentInstruction == beginApply {
         // The lifetime of yielded values always end at the end_apply. This is required because a yielded
         // address is non-aliasing inside the begin/end_apply scope, but might be aliasing after the end_apply.
         // For example, if the callee yields an `ref_element_addr` (which is encapsulated in a begin/end_access).
@@ -296,7 +406,7 @@ struct AliasAnalysis {
 
     case let abortApply as AbortApplyInst:
       let beginApply = abortApply.beginApply
-      if case .yield(let addr) = memLoc.address.accessBase, addr.parentInstruction == beginApply {
+      if case .yield(let addr) = memLoc.accessBase, addr.parentInstruction == beginApply {
         // See the comment for `end_apply` above.
         return .worstEffects
       }
@@ -306,6 +416,16 @@ struct AliasAnalysis {
       return getBuiltinEffect(of: builtin, on: memLoc)
 
     case let endBorrow as EndBorrowInst:
+      if endBorrow.endsBorrowOfOtherwiseTrivialNonEscapable {
+        // Ending a borrow of a non-Escapable type that is otherwise trivial can
+        // be considered to have no effects.
+        // Except for the address result of a borrow or mutate accessor, which is only valid within the
+        // borrow scope of the accessor's `self`.
+        if memLoc.isAddressResultOfBorrowMutateAccessorWithObjectSelf {
+          return .worstEffects
+        }
+        return .noEffects
+      }
       switch endBorrow.borrow {
       case let storeBorrow as StoreBorrowInst:
         precondition(endBorrow.borrow.type.isAddress)
@@ -321,26 +441,56 @@ struct AliasAnalysis {
           return .worstEffects
         }
         return borrowEffects
+      case let apply as ApplyInst:
+        // Model the end_borrow of a borrow accessor with @guaranteed result similar to an end_borrow of a load_borrow.
+        let borrowEffects = getBorrowEffects(of: endBorrow, on: memLoc)
+        if borrowEffects != .worstEffects, let selfAddress = apply.selfAddressOfGuaranteedBorrowAccessorResult,
+           memLoc.mayAlias(with: selfAddress, self) {
+          return .worstEffects
+        }
+        if apply.selfArgument == nil {
+          return .worstEffects
+        }
+        return borrowEffects
+      case let borrowedFrom as BorrowedFromInst where borrowedFrom.borrowedPhi.isReborrow:
+        // A reborrow continues the borrow scope of the incoming borrow(s). If one of those is a
+        // `load_borrow`, the `end_borrow` has the same effects on the loaded memory location as an
+        // `end_borrow` of the `load_borrow` itself.
+        if isEndOfReborrowedLoadBorrow(borrowedFrom, aliasingWith: memLoc) {
+          return .worstEffects
+        }
       default:
         break
       }
       return defaultEffects(of: endBorrow, on: memLoc)
 
     case let debugValue as DebugValueInst:
-      let v = debugValue.operand.value
-      if v.type.isAddress, !(v is Undef), memLoc.mayAlias(with: v, self) {
-        return .init(read: true)
-      } else {
-        return .noEffects
+      for operand in debugValue.operands {
+        let v = operand.value
+        if v.type.isAddress, !(v is Undef), memLoc.mayAlias(with: v, self) {
+          return .init(read: true)
+        }
       }
+      return .noEffects
 
     case let destroy as DestroyValueInst:
-      if destroy.destroyedValue.type.isNoEscapeFunction {
+      let type = destroy.destroyedValue.type
+      if type.isNoEscapeFunction {
         return .noEffects
       }
       if destroy.isDeadEnd {
         // We don't have to take deinit effects into account for a `destroy_value [dead_end]`.
         // Such destroys are lowered to no-ops and will not call any deinit.
+        return .noEffects
+      }
+      if type.isNonTrivialOnlyBecauseNonEscapable(in: destroy.parentFunction) {
+        // If the type is only non-trivial because it is ~Escapable,
+        // destroy_value is still a no-op.
+        // Except for the address result of a borrow or mutate accessor, which is only valid within the
+        // lifetime of the accessor's `self`.
+        if memLoc.isAddressResultOfBorrowMutateAccessorWithObjectSelf {
+          return .worstEffects
+        }
         return .noEffects
       }
       return defaultEffects(of: destroy, on: memLoc)
@@ -358,19 +508,52 @@ struct AliasAnalysis {
   /// For example, an `end_borrow` of a class reference must alias with all field addresses (= the interior
   /// pointers) of the class instance.
   private func getBorrowEffects(of endBorrow: EndBorrowInst, on memLoc: MemoryLocation) -> SideEffects.Memory {
-    let accessPath = memLoc.address.accessPath
+    let accessPath = memLoc.accessPath
     switch accessPath.base {
     case .stack, .global, .argument, .storeBorrow:
       // Those access bases cannot be interior pointers of a borrowed value
       return .noEffects
-    case .pointer, .index, .unidentified, .yield:
+    case .pointer, .borrowMutateAccessor, .index, .unidentified, .yield:
       // We don't know anything about this address -> get the conservative effects
       return defaultEffects(of: endBorrow, on: memLoc)
     case .box, .class, .tail:
       // Check if the memLoc is "derived" from the begin_borrow, i.e. is an interior pointer.
-      var walker = FindBeginBorrowWalker(beginBorrow: endBorrow.borrow as! BeginBorrowInstruction)
+      var walker = FindBeginBorrowWalker(beginBorrow: endBorrow.borrow)
       return walker.visitAccessStorageRoots(of: accessPath) ? .noEffects : .worstEffects
     }
+  }
+
+  /// Returns true if the reborrow of `borrowedFrom` (transitively) reborrows a `load_borrow`, or a borrow accessor
+  /// result with an address self or without self.
+  private func isEndOfReborrowedLoadBorrow(_ borrowedFrom: BorrowedFromInst,
+                                           aliasingWith memLoc: MemoryLocation) -> Bool {
+    var worklist = ValueWorklist(context)
+    defer { worklist.deinitialize() }
+    worklist.pushIfNotVisited(borrowedFrom.borrowedValue)
+
+    while let value = worklist.pop() {
+      switch value {
+      case let loadBorrow as LoadBorrowInst:
+        if memLoc.mayAlias(with: loadBorrow.address, self) {
+          return true
+        }
+      case let apply as ApplyInst:
+        if let selfAddress = apply.selfAddressOfGuaranteedBorrowAccessorResult,
+           memLoc.mayAlias(with: selfAddress, self) {
+          return true
+        }
+        if apply.selfArgument == nil {
+          return true
+        }
+      case let bf as BorrowedFromInst:
+        worklist.pushIfNotVisited(bf.borrowedValue)
+      default:
+        if let phi = Phi(value), phi.isReborrow {
+          worklist.pushIfNotVisited(contentsOf: phi.incomingValues)
+        }
+      }
+    }
+    return false
   }
 
   private func getAccessScopeEffect(of beginAccess: BeginAccessInst, on memLoc: MemoryLocation) -> SideEffects.Memory {
@@ -399,6 +582,7 @@ struct AliasAnalysis {
     // First try to figure out to which argument(s) the address "escapes" to.
     if let result = memLoc.addressWithPath.visit(using: visitor,
                                                  initialWalkingDirection: memLoc.walkingDirection,
+                                                 complexityBudget: getComplexityBudget(for: apply.parentFunction),
                                                  context)
     {
       // The resulting effects are the argument effects to which `address` escapes to.
@@ -440,7 +624,15 @@ struct AliasAnalysis {
         return .init(write: true)
       }
       return .noEffects
+    case .TSanInoutAccess:
+      if memLoc.mayAlias(with: builtin.arguments[0], self) {
+        return .init(read: true)
+      }
+      return .noEffects
     default:
+      if builtin.memoryEffects == .noEffects {
+        return .noEffects
+      }
       return defaultEffects(of: builtin, on: memLoc)
     }
   }
@@ -477,9 +669,7 @@ struct AliasAnalysis {
   // the EscapeUtils do several hundred up/down walks which is much more than needed in most cases.
   private func getComplexityBudget(for function: Function) -> Int {
     if cache.estimatedFunctionSize == nil {
-      var numInsts = 0
-      for _ in function.instructions { numInsts += 1 }
-      cache.estimatedFunctionSize = numInsts
+      cache.estimatedFunctionSize = function.getInstructionCount()
     }
     return 1_000_000 / cache.estimatedFunctionSize!
   }
@@ -559,6 +749,9 @@ private enum MemoryLocation {
   // The usual case: an arbitrary address
   case memoryAddress(Value)
 
+  // Like `memoryAddress`, but with a precomputed access path.
+  case addressWithAccessPath(AddressWithAccessPath)
+
   // The address of an modify-access, within the access scope.
   // The difference to an arbitrary address is that we know that there are no other reads or writes to the
   // access-address within the access scope.
@@ -575,14 +768,40 @@ private enum MemoryLocation {
     case .memoryAddress(let value):
       precondition(value.type.isAddress, "expected address value")
       return value
+    case .addressWithAccessPath(let address):
+      return address.value
     case .modifyAccessScope(let beginAccess):
       return beginAccess
     }
   }
 
+  var accessPath: AccessPath {
+    switch self {
+    case .addressWithAccessPath(let address):
+      return address.accessPath
+    case .memoryAddress, .modifyAccessScope:
+      return address.accessPath
+    }
+  }
+
+  var accessBase: AccessBase { accessPath.base }
+
+  /// True if the address is (projected from) the address result of a borrow or mutate accessor which
+  /// has a `self` object - in contrast to an address `self`.
+  /// Such an address is only valid within the lifetime or borrow scope of `self`.
+  var isAddressResultOfBorrowMutateAccessorWithObjectSelf: Bool {
+    if case .borrowMutateAccessor(let apply) = accessBase,
+       let selfValue = apply.selfOfBorrowMutateAccessorAddressResult,
+       !selfValue.type.isAddress
+    {
+      return true
+    }
+    return false
+  }
+
   var walkingDirection: EscapeUtilityTypes.WalkingDirection {
     switch self {
-    case .memoryAddress:
+    case .memoryAddress, .addressWithAccessPath:
       // We need to consider where the address comes from
       return .up
     case .modifyAccessScope:
@@ -594,15 +813,20 @@ private enum MemoryLocation {
 
   var isLetValue: Bool {
     switch self {
-    case .memoryAddress(let addr):
-      return addr.accessBase.isLet
+    case .memoryAddress, .addressWithAccessPath:
+      return accessBase.isLet
     case .modifyAccessScope:
       return false
     }
   }
 
   func mayAlias(with otherAddr: Value, _ aliasAnalysis: AliasAnalysis) -> Bool {
-    return aliasAnalysis.mayAlias(address, otherAddr)
+    switch self {
+    case .addressWithAccessPath(let address):
+      return aliasAnalysis.mayAlias(address, otherAddr)
+    case .memoryAddress, .modifyAccessScope:
+      return aliasAnalysis.mayAlias(address, otherAddr)
+    }
   }
 }
 
@@ -663,6 +887,14 @@ private enum ImmutableScope {
           return
         }
         return nil
+      case .pointer(let p2a):
+        // A global `let` whose addressor is not available (otherwise the access base would be `.global`),
+        // e.g. because it's defined in another module. Such a global cannot be initialized in this function.
+        if p2a.isResultOfGlobalLetAddressorCall && !basedAddress.parentFunction.isGlobalInitOnceFunction {
+          self = .wholeFunction
+          return
+        }
+        return nil
       default:
         return nil
       }
@@ -679,7 +911,7 @@ private enum ImmutableScope {
         }
 
         switch singleBorrowIntroducer {
-        case .beginBorrow, .loadBorrow, .reborrow:
+        case .beginBorrow, .loadBorrow, .dereferenceBorrow, .reborrow, .borrowAccessor:
           self = .borrow(singleBorrowIntroducer)
         case .functionArgument:
           self = .wholeFunction
@@ -704,6 +936,7 @@ private enum ImmutableScope {
         case .beginBorrow(let bbi): return bbi
         case .loadBorrow(let lbi):  return lbi
         case .reborrow(let phi):    return phi.borrowedFrom!
+        case .borrowAccessor(let apply): return apply
         default:                    fatalError("unsupported BeginBorrowValue")
       }
     }
@@ -727,7 +960,7 @@ private enum ImmutableScope {
 }
 
 private struct FindBeginBorrowWalker : ValueUseDefWalker {
-  let beginBorrow: BeginBorrowInstruction
+  let beginBorrow: Value
   var walkUpCache = WalkerCache<Path>()
 
   mutating func walkUp(value: Value, path: SmallProjectionPath) -> WalkResult {
@@ -774,7 +1007,7 @@ private struct FullApplyEffectsVisitor : EscapeVisitorWithResult {
 
   mutating func visitUse(operand: Operand, path: EscapePath) -> UseResult {
     let user = operand.instruction
-    if user is ReturnInst {
+    if user is ReturnInstruction {
       // Anything which is returned cannot escape to an instruction inside the function.
       return .ignore
     }
@@ -785,10 +1018,30 @@ private struct FullApplyEffectsVisitor : EscapeVisitorWithResult {
         // Therefore assume that the called function will both, read and write, to the address.
         return .abort
       }
+      if path.addressIsStored {
+        // The address was converted to a pointer and stored to memory which is passed to the callee.
+        // The callee can load the pointer and access the address, e.g. via a `pointer_to_address`.
+        // Such accesses are not described by argument effects, but by the global effects of the callee.
+        result.merge(with: calleeAnalysis.getSideEffects(ofApply: apply))
+        return .continueWalk
+      }
       let e = calleeAnalysis.getSideEffects(of: apply, operand: operand, path: path.projectionPath)
       result.merge(with: e)
     }
     return .continueWalk
+  }
+
+  mutating func visitBorrowedAddressableCapture(operand: Operand, path: EscapePath) -> UseResult {
+    if !isAddress {
+      return .continueWalk
+    }
+    // Instead of following the result, assume that `apply` reads the address through it, e.g.
+    //   %span = apply %utf8Span(%s)
+    //   apply %sumSpanBytes(%span)  // reads %s
+    if calleeAnalysis.getSideEffects(ofApply: apply).memory.read {
+      result.memory.read = true
+    }
+    return .ignore
   }
 
   var followTrivialTypes: Bool { isAddress }
@@ -804,7 +1057,7 @@ private struct PartialApplyEffectsVisitor : EscapeVisitorWithResult {
 
   mutating func visitUse(operand: Operand, path: EscapePath) -> UseResult {
     let user = operand.instruction
-    if user is ReturnInst {
+    if user is ReturnInstruction {
       // Anything which is returned cannot escape to an instruction inside the function.
       return .ignore
     }
@@ -847,7 +1100,7 @@ private struct EscapesToInstructionVisitor : EscapeVisitor {
     if user == target {
       return .abort
     }
-    if user is ReturnInst {
+    if user.isReturnInstruction {
       // Anything which is returned cannot escape to an instruction inside the function.
       return .ignore
     }
@@ -856,17 +1109,6 @@ private struct EscapesToInstructionVisitor : EscapeVisitor {
 
   var followTrivialTypes: Bool { isAddress }
   var followLoads: Bool { !isAddress }
-}
-
-private extension Value {
-  var isImmutableAddress: Bool {
-    switch accessBase {
-    case .argument(let arg):
-      return arg.convention == .indirectInGuaranteed
-    default:
-      return false
-    }
-  }
 }
 
 //===--------------------------------------------------------------------===//
@@ -935,7 +1177,7 @@ private extension Type {
     }
     // Only support the most important builtin types to be on the safe side.
     // Historically we assumed that Builtin.RawPointer can alias everything (but why?).
-    if isBuiltinInteger || isBuiltinFloat {
+    if isBuiltinInteger || isBuiltinFloat || isBuiltinBridgeObject {
       return true
     }
     return false
@@ -974,3 +1216,123 @@ private extension BridgedAliasAnalysis {
     UnsafeMutableRawPointer(aa)
   }
 }
+
+//===--------------------------------------------------------------------===//
+//                              Tests
+//===--------------------------------------------------------------------===//
+
+/// Prints the memory behavior of relevant instructions in relation to address values of the function.
+let aliasingTest = FunctionTest("aliasing") {
+  function, arguments, context in
+
+  let aliasAnalysis = context.aliasAnalysis
+
+  print("@\(function.name)")
+
+  let values = function.allValues
+
+  var pair = 0
+  for (index1, value1) in values.enumerated() {
+    for (index2, value2) in values.enumerated() {
+      if index2 >= index1 {
+        let result = aliasAnalysis.mayAlias(value1, value2)
+        precondition(result == aliasAnalysis.mayAlias(value2, value1), "alias analysis not symmetric")
+
+        print("PAIR #\(pair).")
+        print("  \(value1)")
+        print("  \(value2)")
+        if result {
+          print("  MayAlias")
+        } else if !value1.uses.isEmpty && !value2.uses.isEmpty {
+          print("  NoAlias")
+        } else {
+          print("  noalias?")
+        }
+
+        pair += 1
+      }
+    }
+  }
+}
+
+/// Prints the memory behavior of relevant instructions in relation to address values of the function.
+let memoryEffectsTest = FunctionTest("memory_effects") {
+  function, arguments, context in
+
+  let aliasAnalysis = context.aliasAnalysis
+
+  print("@\(function.name)")
+
+  let values = function.allValues
+
+  var currentPair = 0
+  for inst in function.instructions where inst.shouldTest {
+
+    for value in values where value.definingInstruction != inst {
+
+      if value.type.isAddress {
+        let read = inst.mayRead(fromAddress: value, aliasAnalysis)
+        let write = inst.mayWrite(toAddress: value, aliasAnalysis)
+        print("PAIR #\(currentPair).")
+        print("  \(inst)")
+        print("  \(value)")
+        print("  r=\(read ? 1 : 0),w=\(write ? 1 : 0)")
+        currentPair += 1
+      }
+    }
+  }
+  print()
+}
+
+private extension EndBorrowInst {
+  /// Ending a borrow of a non-Escapable type that is otherwise trivial has no effects.
+  var endsBorrowOfOtherwiseTrivialNonEscapable: Bool {
+    self.borrow.type.isNonTrivialOnlyBecauseNonEscapable(in: parentFunction)
+  }
+}
+
+private extension Instruction {
+  var shouldTest: Bool {
+    switch self {
+    case is ApplySite,
+         is EndApplyInst,
+         is AbortApplyInst,
+         is BeginAccessInst,
+         is EndAccessInst,
+         is EndCOWMutationInst,
+         is EndCOWMutationAddrInst,
+         is CopyValueInst,
+         is DestroyValueInst,
+         is StrongReleaseInst,
+         is IsUniqueInst,
+         is EndBorrowInst,
+         is LoadInst,
+         is LoadBorrowInst,
+         is StoreInst,
+         is CopyAddrInst,
+         is BuiltinInst,
+         is StoreBorrowInst,
+         is MarkDependenceInst,
+         is MarkDependenceAddrInst,
+         is DebugValueInst,
+         is DebugStepInst:
+      return true
+    default:
+      return false
+    }
+  }
+}
+
+private extension Function {
+  var allValues: [Value] {
+    var values: [Value] = []
+    for block in blocks {
+      values.append(contentsOf: block.arguments.map { $0 })
+      for inst in block.instructions {
+        values.append(contentsOf: inst.results)
+      }
+    }
+    return values
+  }
+}
+

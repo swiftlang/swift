@@ -1,7 +1,17 @@
-// TODO: comment header
+//===----------------------------------------------------------------------===//
+//
+// This source file is part of the Swift.org open source project
+//
+// Copyright (c) 2025 Apple Inc. and the Swift project authors
+// Licensed under Apache License v2.0 with Runtime Library Exception
+//
+// See https://swift.org/LICENSE.txt for license information
+// See https://swift.org/CONTRIBUTORS.txt for the list of Swift project authors
+//
+//===----------------------------------------------------------------------===//
 
-
-/// TODO: docs
+/// A borrowed view into contiguous memory that contains validly-encoded UTF-8
+/// code units.
 @frozen
 @safe
 @available(SwiftStdlib 6.2, *)
@@ -13,20 +23,20 @@ public struct UTF8Span: Copyable, ~Escapable, BitwiseCopyable {
    A bit-packed count and flags (such as isASCII)
 
    ╔═══════╦═════╦══════════╦═══════╗
-   ║  b63  ║ b62 ║ b61:56   ║ b56:0 ║
+   ║  b63  ║ b62 ║ b61:56   ║ b55:0 ║
    ╠═══════╬═════╬══════════╬═══════╣
    ║ ASCII ║ NFC ║ reserved ║ count ║
    ╚═══════╩═════╩══════════╩═══════╝
 
-   ASCII means the contents are known to be all-ASCII (<0x7F).
+   ASCII means the contents are known to be all-ASCII (<=0x7F).
    NFC means contents are known to be in normal form C for fast comparisons.
    */
   @usableFromInline
   internal var _countAndFlags: UInt64
 
-  // @_alwaysEmitIntoClient
+  // @export(implementation)
   @inline(__always)
-  @lifetime(borrow start)
+  @_lifetime(borrow start)
   internal init(
     _unsafeAssumingValidUTF8 start: borrowing UnsafeRawPointer,
     _countAndFlags: UInt64
@@ -42,8 +52,9 @@ public struct UTF8Span: Copyable, ~Escapable, BitwiseCopyable {
   /// undefined behavior may result upon use. If `isKnownASCII: true is
   /// passed`, the contents must be ASCII, or else undefined behavior may
   /// result upon use.
+  @inlinable @inline(always)
   @unsafe
-  @lifetime(copy codeUnits)
+  @_lifetime(copy codeUnits)
   public init(
     unchecked codeUnits: Span<UInt8>,
     isKnownASCII: Bool = false
@@ -57,7 +68,7 @@ public struct UTF8Span: Copyable, ~Escapable, BitwiseCopyable {
 
   // FIXME: we need to make sure ALL API are nil safe, that is they
   // at least check the count first
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal func _start() -> UnsafeRawPointer {
     unsafe _unsafeBaseAddress._unsafelyUnwrappedUnchecked
   }
@@ -71,7 +82,9 @@ extension UTF8Span {
   /// valid UTF-8, otherwise throws an error.
   ///
   /// The resulting UTF8Span has the same lifetime constraints as `codeUnits`.
-  @lifetime(copy codeUnits)
+  ///
+  /// - Complexity: O(n)
+  @_lifetime(copy codeUnits)
   public init(
     validating codeUnits: consuming Span<UInt8>
   ) throws(UTF8.ValidationError) {
@@ -79,7 +92,7 @@ extension UTF8Span {
   }
 
   // TODO: this doesn't need to be underscored, I don't think
-  @lifetime(copy codeUnits)
+  @_lifetime(copy codeUnits)
   internal init(
     _validating codeUnits: consuming Span<UInt8>
   ) throws(UTF8.ValidationError) {
@@ -101,7 +114,8 @@ extension UTF8Span {
   }
 
   // TODO: SPI?
-  @lifetime(copy codeUnits)
+  @export(implementation)
+  @_lifetime(copy codeUnits)
   internal init(
     _uncheckedAssumingValidUTF8 codeUnits: consuming Span<UInt8>,
     isKnownASCII: Bool,
@@ -146,7 +160,7 @@ extension UTF8Span {
   ///   for the `withUnsafeBufferPointer(_:)` method. The closure's
   ///   parameter is valid only for the duration of its execution.
   /// - Returns: The return value of the `body` closure parameter.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   borrowing public func _withUnsafeBufferPointer<
     E: Error, Result: ~Copyable //& ~Escapable
   >(
@@ -174,12 +188,21 @@ extension UTF8Span {
 
 @available(SwiftStdlib 6.2, *)
 extension UTF8Span {
+  /// A Boolean value that indicates whether the UTF-8 span is empty.
+  ///
+  /// - Complexity: O(1)
   public var isEmpty: Bool {
     self.count == 0
   }
 
+  /// A span used to access the code units.
+  ///
+  /// - Returns: A `Span` over the UTF-8 code units of this `UTF8Span`.
+  ///
+  /// - Complexity: O(1)
   public var span: Span<UInt8> {
-    @lifetime(copy self)
+    @inlinable @inline(always)
+    @_lifetime(copy self)
     get {
       let newSpan = unsafe Span<UInt8>(_unchecked: _unsafeBaseAddress, count: self.count)
       return unsafe _overrideLifetime(newSpan, copying: self)
@@ -190,7 +213,12 @@ extension UTF8Span {
 }
 
 extension String {
-
+  /// Creates a new string, copying the specified code units.
+  ///
+  /// This initializer skips UTF-8 validation because `codeUnits` must contain
+  /// valid UTF-8.
+  ///
+  /// - Complexity: O(n)
   @available(SwiftStdlib 6.2, *)
   public init(copying codeUnits: UTF8Span) {
     let isASCII = codeUnits.isKnownASCII
@@ -203,8 +231,13 @@ extension String {
 @available(SwiftStdlib 6.2, *)
 extension String {
 
-  @lifetime(borrow self)
-  private borrowing func _underlyingSpan() -> Span<UTF8.CodeUnit> {
+  @_lifetime(borrow self)
+#if !_runtime(_ObjC)
+  // Unfortunately we cannot add these attributes unconditionally because
+  // the `_ObjC` branch references an internal function
+  @inlinable @inline(always)
+#endif
+  internal borrowing func _underlyingSpan() -> Span<UTF8.CodeUnit> {
 #if _runtime(_ObjC)
     // handle non-UTF8 Objective-C bridging cases here
     if !_guts.isFastUTF8, _guts._object.hasObjCBridgeableObject {
@@ -229,20 +262,24 @@ extension String {
   }
 
 #if !(os(watchOS) && _pointerBitWidth(_32))
-  /// A UTF8span over the code units that make up this string.
+  /// A UTF-8 span over the code units that make up this string.
   ///
-  /// - Note: In the case of bridged UTF16 String instances (on Apple
-  /// platforms,) this property transcodes the code units the first time
-  /// it is called. The transcoded buffer is cached, and subsequent calls
-  /// to `span` can reuse the buffer.
+  /// - Note: On Apple platforms, this property transcodes the code units
+  ///   of bridged UTF-16 `String` instances on first access and caches
+  ///   the result. Subsequent calls can reuse the cached buffer.
   ///
-  ///  Returns: a `UTF8Span` over the code units of this String.
+  /// - Returns: A `UTF8Span` over the code units of this `String`.
   ///
-  ///  Complexity: O(1) for native UTF8 Strings,
-  ///    amortized O(1) for bridged UTF16 Strings.
+  /// - Complexity: O(1) for native UTF-8 strings, amortized O(1) for bridged
+  ///   UTF-16 strings.
+#if !_runtime(_ObjC)
+  // Unfortunately we cannot add these attributes unconditionally because
+  // the `_ObjC` branch in `_underlyingSpan` references an internal function
+  @inlinable @inline(always)
+#endif
   @available(SwiftStdlib 6.2, *)
   public var utf8Span: UTF8Span {
-    @lifetime(borrow self)
+    @_lifetime(borrow self)
     borrowing get {
       unsafe UTF8Span(
         unchecked: _underlyingSpan(), isKnownASCII: _guts.isASCII
@@ -250,21 +287,20 @@ extension String {
     }
   }
 
-  /// A UTF8span over the code units that make up this string.
+  /// A UTF-8 span over the code units that make up this string.
   ///
-  /// - Note: In the case of bridged UTF16 String instances (on Apple
-  /// platforms,) this property transcodes the code units the first time
-  /// it is called. The transcoded buffer is cached, and subsequent calls
-  /// to `span` can reuse the buffer.
+  /// - Note: On Apple platforms, this property transcodes the code units
+  ///   of bridged UTF-16 `String` instances on first access and caches
+  ///   the result. Subsequent calls can reuse the cached buffer.
   ///
-  ///  Returns: a `UTF8Span` over the code units of this String.
+  /// - Returns: A `UTF8Span` over the code units of this `String`.
   ///
-  ///  Complexity: O(1) for native UTF8 Strings,
-  ///    amortized O(1) for bridged UTF16 Strings.
+  /// - Complexity: O(1) for native UTF-8 strings, amortized O(1) for bridged
+  ///   UTF-16 strings.
   @available(SwiftStdlib 6.2, *)
   public var _utf8Span: UTF8Span? {
-    @_alwaysEmitIntoClient @inline(__always)
-    @lifetime(borrow self)
+    @export(implementation) @inline(__always)
+    @_lifetime(borrow self)
     borrowing get {
       utf8Span
     }
@@ -275,21 +311,20 @@ extension String {
     fatalError("\(#function) unavailable on 32-bit watchOS")
   }
 
-  /// A UTF8span over the code units that make up this string.
+  /// A UTF-8 span over the code units that make up this string.
   ///
-  /// - Note: In the case of bridged UTF16 String instances (on Apple
-  /// platforms,) this property transcodes the code units the first time
-  /// it is called. The transcoded buffer is cached, and subsequent calls
-  /// to `span` can reuse the buffer.
+  /// - Note: On Apple platforms, this property transcodes the code units
+  ///   of bridged UTF-16 `String` instances on first access and caches
+  ///   the result. Subsequent calls can reuse the cached buffer.
   ///
-  ///  Returns: a `UTF8Span` over the code units of this String, or `nil`
-  ///           if the String does not have a contiguous representation.
+  /// - Returns: A `UTF8Span` over the code units of this `String`, or `nil`
+  ///   if the `String`'s representation is non-contiguous.
   ///
-  ///  Complexity: O(1) for native UTF8 Strings,
-  ///  amortized O(1) for bridged UTF16 Strings.
+  /// - Complexity: O(1) for native UTF-8 strings, amortized O(1) for bridged
+  ///   UTF-16 strings.
   @available(SwiftStdlib 6.2, *)
   public var _utf8Span: UTF8Span? {
-    @lifetime(borrow self)
+    @_lifetime(borrow self)
     borrowing get {
       if _guts.isSmall, _guts.count > _SmallString.contiguousCapacity() {
         return nil
@@ -305,7 +340,7 @@ extension String {
 @available(SwiftStdlib 6.2, *)
 extension Substring {
 
-  @lifetime(borrow self)
+  @_lifetime(borrow self)
   private borrowing func _underlyingSpan() -> Span<UTF8.CodeUnit> {
 #if _runtime(_ObjC)
     // handle non-UTF8 Objective-C bridging cases here
@@ -313,7 +348,7 @@ extension Substring {
       let base: String.UTF8View = _slice._base.utf8
       let first = base._foreignDistance(from: base.startIndex, to: startIndex)
       let count = base._foreignDistance(from: startIndex, to: endIndex)
-      let span = base._underlyingSpan()._extracting(first..<(first &+ count))
+      let span = base._underlyingSpan().extracting(first..<(first &+ count))
       return unsafe _overrideLifetime(span, borrowing: self)
     }
 #endif // _runtime(_ObjC)
@@ -329,35 +364,44 @@ extension Substring {
     let isFastUTF8 = _wholeGuts.isFastUTF8
     _precondition(isFastUTF8, "Substring must be contiguous UTF8")
     var span = unsafe Span(_unsafeElements: _wholeGuts._object.fastUTF8)
-    span = span._extracting(first..<end)
+    span = span.extracting(first..<end)
     return unsafe _overrideLifetime(span, borrowing: self)
   }
 
 #if !(os(watchOS) && _pointerBitWidth(_32))
-  /// A UTF8Span over the code units that make up this substring.
+  /// A UTF-8 span over the code units that make up this substring.
   ///
-  /// - Note: In the case of bridged UTF16 String instances (on Apple
-  /// platforms,) this property needs to transcode the code units every time
-  /// it is called.
-  /// For example, if `string` has the bridged UTF16 representation,
-  ///     for word in string.split(separator: " ") {
-  ///         useSpan(word.span)
-  ///     }
-  ///  is accidentally quadratic because of this issue. A workaround is to
-  ///  explicitly convert the string into its native UTF8 representation:
-  ///      var nativeString = consume string
-  ///      nativeString.makeContiguousUTF8()
-  ///      for word in nativeString.split(separator: " ") {
-  ///          useSpan(word.span)
-  ///      }
-  ///  This second option has linear time complexity, as expected.
+  /// - Note: On Apple platforms, this property must transcode the code
+  ///   units of bridged UTF-16 `String` instances on every access.
   ///
-  ///  Returns: a `UTF8Span` over the code units of this Substring.
+  ///   For example, if `string` has the bridged UTF-16 representation,
   ///
-  ///  Complexity: O(1) for native UTF8 Strings, O(n) for bridged UTF16 Strings.
+  /// ```swift
+  ///   for word in string.split(separator: " ") {
+  ///       useSpan(word.span)
+  ///   }
+  /// ```
+  ///
+  ///   is accidentally quadratic because of this issue. A workaround is to
+  ///   explicitly convert the string into its native UTF-8 representation:
+  ///
+  /// ```swift
+  ///   var nativeString = consume string
+  ///   nativeString.makeContiguousUTF8()
+  ///   for word in nativeString.split(separator: " ") {
+  ///       useSpan(word.span)
+  ///   }
+  /// ```
+  ///
+  ///   This second option has linear time complexity, as expected.
+  ///
+  /// - Returns: A `UTF8Span` over the code units of this `Substring`.
+  ///
+  /// - Complexity: O(1) for native UTF-8 strings, O(*n*) for bridged UTF-16
+  ///   strings.
   @available(SwiftStdlib 6.2, *)
   public var utf8Span: UTF8Span {
-    @lifetime(borrow self)
+    @_lifetime(borrow self)
     borrowing get {
       unsafe UTF8Span(
         unchecked: _underlyingSpan(), isKnownASCII: base._guts.isASCII
@@ -365,31 +409,40 @@ extension Substring {
     }
   }
 
-  /// A UTF8Span over the code units that make up this substring.
+  /// A UTF-8 span over the code units that make up this substring.
   ///
-  /// - Note: In the case of bridged UTF16 String instances (on Apple
-  /// platforms,) this property needs to transcode the code units every time
-  /// it is called.
-  /// For example, if `string` has the bridged UTF16 representation,
-  ///     for word in string.split(separator: " ") {
-  ///         useSpan(word.span)
-  ///     }
-  ///  is accidentally quadratic because of this issue. A workaround is to
-  ///  explicitly convert the string into its native UTF8 representation:
-  ///      var nativeString = consume string
-  ///      nativeString.makeContiguousUTF8()
-  ///      for word in nativeString.split(separator: " ") {
-  ///          useSpan(word.span)
-  ///      }
-  ///  This second option has linear time complexity, as expected.
+  /// - Note: On Apple platforms, this property must transcode the code
+  ///   units of bridged UTF-16 `String` instances on every access.
   ///
-  ///  Returns: a `UTF8Span` over the code units of this Substring.
+  ///   For example, if `string` has the bridged UTF-16 representation,
   ///
-  ///  Complexity: O(1) for native UTF8 Strings, O(n) for bridged UTF16 Strings.
+  /// ```swift
+  ///   for word in string.split(separator: " ") {
+  ///       useSpan(word.span)
+  ///   }
+  /// ```
+  ///
+  ///   is accidentally quadratic because of this issue. A workaround is to
+  ///   explicitly convert the string into its native UTF-8 representation:
+  ///
+  /// ```swift
+  ///   var nativeString = consume string
+  ///   nativeString.makeContiguousUTF8()
+  ///   for word in nativeString.split(separator: " ") {
+  ///       useSpan(word.span)
+  ///   }
+  /// ```
+  ///
+  ///   This second option has linear time complexity, as expected.
+  ///
+  /// - Returns: A `UTF8Span` over the code units of this `Substring`.
+  ///
+  /// - Complexity: O(1) for native UTF-8 strings, O(*n*) for bridged UTF-16
+  ///   strings.
   @available(SwiftStdlib 6.2, *)
   public var _utf8Span: UTF8Span? {
-    @_alwaysEmitIntoClient @inline(__always)
-    @lifetime(borrow self)
+    @export(implementation) @inline(__always)
+    @_lifetime(borrow self)
     borrowing get {
       utf8Span
     }
@@ -400,31 +453,40 @@ extension Substring {
     fatalError("\(#function) unavailable on 32-bit watchOS")
   }
 
-  /// A UTF8Span over the code units that make up this substring.
+  /// A UTF-8 span over the code units that make up this substring.
   ///
-  /// - Note: In the case of bridged UTF16 String instances (on Apple
-  /// platforms,) this property needs to transcode the code units every time
-  /// it is called.
-  /// For example, if `string` has the bridged UTF16 representation,
-  ///     for word in string.split(separator: " ") {
-  ///         useSpan(word.span)
-  ///     }
-  ///  is accidentally quadratic because of this issue. A workaround is to
-  ///  explicitly convert the string into its native UTF8 representation:
-  ///      var nativeString = consume string
-  ///      nativeString.makeContiguousUTF8()
-  ///      for word in nativeString.split(separator: " ") {
-  ///          useSpan(word.span)
-  ///      }
-  ///  This second option has linear time complexity, as expected.
+  /// - Note: On Apple platforms, this property must transcode the code
+  ///   units of bridged UTF-16 `String` instances on every access.
   ///
-  ///  Returns: a `UTF8Span` over the code units of this Substring, or `nil`
-  ///           if the Substring does not have a contiguous representation.
+  ///   For example, if `string` has the bridged UTF-16 representation,
   ///
-  ///  Complexity: O(1) for native UTF8 Strings, O(n) for bridged UTF16 Strings.
+  /// ```swift
+  ///   for word in string.split(separator: " ") {
+  ///       useSpan(word.span)
+  ///   }
+  /// ```
+  ///
+  ///   is accidentally quadratic because of this issue. A workaround is to
+  ///   explicitly convert the string into its native UTF-8 representation:
+  ///
+  /// ```swift
+  ///   var nativeString = consume string
+  ///   nativeString.makeContiguousUTF8()
+  ///   for word in nativeString.split(separator: " ") {
+  ///       useSpan(word.span)
+  ///   }
+  /// ```
+  ///
+  ///   This second option has linear time complexity, as expected.
+  ///
+  /// - Returns: A `UTF8Span` over the code units of this `Substring`, or `nil`
+  ///   if the `Substring`'s representation is non-contiguous.
+  ///
+  /// - Complexity: O(1) for native UTF-8 strings, O(*n*) for bridged UTF-16
+  ///   strings.
   @available(SwiftStdlib 6.2, *)
   public var _utf8Span: UTF8Span? {
-    @lifetime(borrow self)
+    @_lifetime(borrow self)
     borrowing get {
       if _wholeGuts.isSmall,
          _wholeGuts.count > _SmallString.contiguousCapacity() {

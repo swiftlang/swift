@@ -1,15 +1,18 @@
 // RUN: %empty-directory(%t)
 // RUN: %{python} %utils/chex.py < %s > %t/class_metadata.swift
-// RUN: %target-swift-frontend  -enable-objc-interop -emit-ir %s | %FileCheck %t/class_metadata.swift -check-prefixes=CHECK,CHECK-%target-ptrsize,CHECK-%target-import-type,CHECK-%target-cpu -D#MDSIZE=7
-// RUN: %target-swift-frontend -disable-objc-interop -emit-ir %s | %FileCheck %t/class_metadata.swift -check-prefixes=CHECK,CHECK-%target-ptrsize,CHECK-%target-import-type,CHECK-%target-cpu -D#MDSIZE=4
+// RUN: %target-swift-frontend -target %target-swift-6.2-abi-triple -enable-objc-interop -emit-ir %s | %FileCheck %t/class_metadata.swift -check-prefixes=CHECK,CHECK-%target-ptrsize,CHECK-%target-import-type,CHECK-%target-cpu -D#MDSIZE=7
+// RUN: %target-swift-frontend -target %target-swift-6.2-abi-triple -disable-objc-interop -emit-ir %s | %FileCheck %t/class_metadata.swift -check-prefixes=CHECK,CHECK-%target-ptrsize,CHECK-%target-import-type,CHECK-%target-cpu -D#MDSIZE=4
 // REQUIRES: objc_codegen
 
 class A {}
 
 // CHECK:      [[A_NAME:@.*]] = private constant [2 x i8] c"A\00"
 // CHECK-LABEL: @"$s14class_metadata1ACMn" =
-//   Flags. 0x8000_0050 == HasVTable | Unique | Class
-// CHECK-DIRECT-SAME: <i32 0x8000_0050>,
+//   Flags. 0x8008_0050 == HasVTable | HasSingletonMetadataPointer | Unique | Class
+//   COFF forces lazy class metadata initialization, and singleton
+//   initialization precludes the singleton metadata pointer.
+//   0x8001_0050 == HasVTable | SingletonMetadataInitialization | Unique | Class
+// CHECK-DIRECT-SAME: <i32 0x8008_0050>,
 // CHECK-INDIRECT-SAME: <i32 0x8001_0050>,
 //   Parent.
 // CHECK-SAME: i32 {{.*}} @"$s14class_metadataMXM"
@@ -49,8 +52,11 @@ class B : A {}
 
 // CHECK:      [[B_NAME:@.*]] = private constant [2 x i8] c"B\00"
 // CHECK-LABEL: @"$s14class_metadata1BCMn" =
-//   Flags. 0x4000_0050 == HasOverrideTable | Unique | Class
-// CHECK-DIRECT-SAME: <i32 0x4000_0050>,
+//   Flags. 0x4008_0050 == HasOverrideTable | HasSingletonMetadataPointer | Unique | Class
+//   COFF forces lazy class metadata initialization, and singleton
+//   initialization precludes the singleton metadata pointer.
+//   0x4001_0050 == HasOverrideTable | SingletonMetadataInitialization | Unique | Class
+// CHECK-DIRECT-SAME: <i32 0x4008_0050>,
 // CHECK-INDIRECT-SAME: <i32 0x4001_0050>,
 //   Parent.
 // CHECK-SAME: i32 {{.*}} @"$s14class_metadataMXM"
@@ -78,8 +84,8 @@ class B : A {}
 //   Override table entry #1: base class.
 // CHECK-SAME: @"$s14class_metadata1ACMn"
 //   Override table entry #1: base method.
-// CHECK-DIRECT-SAME: @"$s14class_metadata1ACMn", i32 0, i32 13
-// CHECK-INDIRECT-SAME: @"$s14class_metadata1ACMn", i32 0, i32 16
+// CHECK-DIRECT-SAME: @"$s14class_metadata1ACMn", i{{32|64}} 52
+// CHECK-INDIRECT-SAME: @"$s14class_metadata1ACMn", i{{32|64}} 64
 //   Override table entry #1: invocation function.
 // CHECK-SAME: @"$s14class_metadata1BCACycfC"
 
@@ -135,8 +141,8 @@ class C<T> : B {}
 //   Override table entry #1: base class.
 // CHECK-SAME: @"$s14class_metadata1ACMn"
 //   Override table entry #1: base method.
-// CHECK-DIRECT-SAME: @"$s14class_metadata1ACMn", i32 0, i32 13
-// CHECK-INDIRECT-SAME: @"$s14class_metadata1ACMn", i32 0, i32 16
+// CHECK-DIRECT-SAME: @"$s14class_metadata1ACMn", i{{32|64}} 52
+// CHECK-INDIRECT-SAME: @"$s14class_metadata1ACMn", i{{32|64}} 64
 //   Override table entry #1: invocation function.
 // CHECK-SAME: @"$s14class_metadata1CCACyxGycfC"
 // CHECK-SAME: }>, section
@@ -151,8 +157,11 @@ class D : E {}
 
 // CHECK:      [[D_NAME:@.*]] = private constant [2 x i8] c"D\00"
 // CHECK-LABEL: @"$s14class_metadata1DCMn" =
-//   Flags. 0x4200_0050 == HasOverrideTable | Unique | Class
-// CHECK-DIRECT-SAME: <i32 0x4000_0050>,
+//   Flags. 0x4008_0050 == HasOverrideTable | HasSingletonMetadataPointer | Unique | Class
+//   COFF forces lazy class metadata initialization, and singleton
+//   initialization precludes the singleton metadata pointer.
+//   0x4001_0050 == HasOverrideTable | SingletonMetadataInitialization | Unique | Class
+// CHECK-DIRECT-SAME: <i32 0x4008_0050>,
 // CHECK-INDIRECT-SAME: <i32 0x4001_0050>,
 //   Parent.
 // CHECK-SAME: i32 {{.*}} @"$s14class_metadataMXM"

@@ -9,31 +9,58 @@
 swift_compiler_sources(Optimizer
   AllocBoxToStack.swift
   AssumeSingleThreaded.swift
+  CommonSubexpressionElimination.swift
   AsyncDemotion.swift
+  AutoDiffBranchTracingEnumUtilities.swift
   BooleanLiteralFolding.swift
+  ClassDestroyDevirtualizer.swift
+  ConstantCapturePropagation.swift
   CleanupDebugSteps.swift
   ClosureSpecialization.swift
   ComputeEscapeEffects.swift
   ComputeSideEffects.swift
+  CondFailOptimization.swift
+  CopySinking.swift
   CopyToBorrowOptimization.swift
+  DeadAccessScopeElimination.swift
+  DeadDebugVariableElimination.swift
+  DeadObjectElimination.swift
   DeadStoreElimination.swift
+  DebugReconstructionBlockSimplification.swift
   DeinitDevirtualizer.swift
   DestroyHoisting.swift
   DiagnoseInfiniteRecursion.swift
+  DiagnoseResolvedLifetimes.swift
+  EmbeddedWitnessCallSpecialization.swift
+  ImplicitDestroyChecker.swift
+  ForwardChainSinking.swift
   InitializeStaticGlobals.swift
+  KillInvalidDebugValues.swift
   LetPropertyLowering.swift
   LifetimeDependenceDiagnostics.swift
   LifetimeDependenceInsertion.swift
   LifetimeDependenceScopeFixup.swift
+  LifetimeResolution.swift
+  LifetimeResolutionSingleDef.swift
+  LoopInvariantCodeMotion.swift
+  LowerAddressInstructions.swift
   ObjectOutliner.swift
   ObjCBridgingOptimization.swift
+  MandatoryDestroyHoisting.swift
+  MergeBorrowScopes.swift
   MergeCondFails.swift
   NamedReturnValueOptimization.swift
   RedundantLoadElimination.swift
+  RedundantOverflowCheckRemoval.swift
   ReleaseDevirtualizer.swift
+  RemoveSILGenLifetimes.swift
   SimplificationPasses.swift
   StackPromotion.swift
   StripObjectHeaders.swift
   TempLValueElimination.swift
   TempRValueElimination.swift
+  TrivialOwnershipElimination.swift
+  Verifier.swift
+  PackTypeElimination.swift
+  PackSpecialization.swift
 )

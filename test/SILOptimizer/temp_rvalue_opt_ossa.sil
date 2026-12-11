@@ -1,7 +1,7 @@
-// RUN: %target-sil-opt -sil-print-types -enable-sil-verify-all %s -update-borrowed-from -temp-rvalue-elimination | %FileCheck %s --check-prefix=CHECK --check-prefix=CHECK-OPT
-// RUN: %target-sil-opt -sil-print-types -enable-sil-verify-all %s -update-borrowed-from -mandatory-temp-rvalue-elimination | %FileCheck %s --check-prefix=CHECK --check-prefix=CHECK-ONONE
+// RUN: %target-sil-opt -sil-print-types -enable-sil-verify-all -enable-experimental-feature Lifetimes %s -temp-rvalue-elimination | %FileCheck %s --check-prefix=CHECK --check-prefix=CHECK-OPT
+// RUN: %target-sil-opt -sil-print-types -enable-sil-verify-all -enable-experimental-feature Lifetimes %s -mandatory-temp-rvalue-elimination | %FileCheck %s --check-prefix=CHECK --check-prefix=CHECK-ONONE
 
-// REQUIRES: swift_in_compiler
+// REQUIRES: swift_feature_Lifetimes
 
 sil_stage canonical
 
@@ -35,12 +35,50 @@ struct NonTrivialStruct {
   var val:Klass
 }
 
+struct S {
+  var i: Int
+}
+
+struct S2 {
+  var ntv: NonTrivialStruct
+}
+
 public enum FakeOptional<T> {
   case none
   case some(T)
 }
 
 struct MOS: ~Copyable {}
+
+struct NCWithDeinit : ~Copyable {
+  var x: Int
+
+  deinit
+}
+
+struct PointerNCDeinit: ~Copyable {
+  var x: Builtin.RawPointer
+
+  deinit
+}
+
+struct PointerValueDeinit {
+  var x: Builtin.RawPointer
+  var k: Klass
+}
+
+struct PointerNE: ~Escapable {
+  var x: Builtin.RawPointer
+
+  @_lifetime(immortal)
+  init()
+}
+
+
+struct PointerNonTrivial {
+  var x: Builtin.RawPointer
+  var k: Klass
+}
 
 protocol P {
   func foo()
@@ -57,6 +95,11 @@ sil [ossa] @guaranteed_user : $@convention(thin) (@guaranteed Klass) -> ()
 sil [ossa] @guaranteed_user_with_result : $@convention(thin) (@guaranteed Klass) -> @out Klass
 sil [ossa] @inguaranteed_user_without_result_NTS : $@convention(thin) (@in_guaranteed NonTrivialStruct) -> ()
 sil [ossa] @inguaranteed_user_without_result_MOS : $@convention(thin) (@in_guaranteed MOS) -> ()
+
+sil [ossa] @consuming_indirect_arg : $@convention(thin) (@in Klass) -> ()
+sil @deinit_barrier : $@convention(thin) () -> ()
+
+sil @get_klass_pointer : $@convention(thin) (@guaranteed Klass) -> Builtin.RawPointer
 
 sil [ossa] @inguaranteed_user_without_result : $@convention(thin) (@in_guaranteed Klass) -> () {
 bb0(%0 : $*Klass):
@@ -87,6 +130,7 @@ sil_global @globalString : $String
 // CHECK:   [[V1:%.*]] = load [trivial] [[A1]] : $*Builtin.Int64
 // CHECK-NOT: alloc_stack
 // CHECK-NOT: copy_addr
+// CHECK:   debug_value %1
 // CHECK:   [[A2:%.*]] = struct_element_addr %1 : $*GS<B>, #GS._value
 // CHECK:   [[V2:%.*]] = load [trivial] [[A2]] : $*Builtin.Int64
 // CHECK:   %{{.*}} = builtin "cmp_slt_Int64"([[V1]] : $Builtin.Int64, [[V2]] : $Builtin.Int64) : $Builtin.Int1
@@ -100,6 +144,7 @@ bb0(%0 : $*GS<B>, %1 : $*GS<B>):
   %3 = load [trivial] %2 : $*Builtin.Int64
   %4 = alloc_stack $GS<B>
   copy_addr %1 to [init] %4 : $*GS<B>
+  debug_value %4, let, name "x", expr op_deref
   %6 = struct_element_addr %4 : $*GS<B>, #GS._value
   %7 = load [trivial] %6 : $*Builtin.Int64
   %8 = builtin "cmp_slt_Int64"(%3 : $Builtin.Int64, %7 : $Builtin.Int64) : $Builtin.Int1
@@ -128,6 +173,37 @@ bb1:
 
 bb2:
   destroy_addr %4 : $*GS<B>
+  dealloc_stack %4 : $*GS<B>
+  %9999 = tuple()
+  return %9999 : $()
+}
+
+// CHECK-LABEL: sil [ossa] @projection_hoisted_out_of_loop :
+// CHECK-NOT:     alloc_stack
+// CHECK:       bb1:
+// CHECK-ONONE-NEXT: debug_step
+// CHECK-NEXT:    [[A:%.*]] = struct_element_addr %1 : $*GS<B>, #GS._value
+// CHECK-NEXT:    load [trivial] [[A]]
+// CHECK-LABEL: } // end sil function 'projection_hoisted_out_of_loop'
+sil [ossa] @projection_hoisted_out_of_loop : $@convention(thin) <B> (@in_guaranteed GS<B>, @inout GS<B>) -> () {
+bb0(%0 : $*GS<B>, %1 : $*GS<B>):
+  %2 = struct_element_addr %0 : $*GS<B>, #GS._value
+  %3 = load [trivial] %2 : $*Builtin.Int64
+  %4 = alloc_stack $GS<B>
+  %5 = struct_element_addr %4 : $*GS<B>, #GS._value
+  br bb1
+
+bb1:
+  copy_addr %1 to [init] %4 : $*GS<B>
+  %7 = load [trivial] %5 : $*Builtin.Int64
+  %8 = builtin "cmp_slt_Int64"(%3 : $Builtin.Int64, %7 : $Builtin.Int64) : $Builtin.Int1
+  destroy_addr %4 : $*GS<B>
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb1
+
+bb3:
   dealloc_stack %4 : $*GS<B>
   %9999 = tuple()
   return %9999 : $()
@@ -176,11 +252,9 @@ bb0(%0 : $*GS<B>, %1 : $*GS<B>):
 
 // CHECK-LABEL: sil [ossa] @take_from_temp
 // CHECK:      bb0(%0 : $*B, %1 : $*GS<B>):
-// CHECK-NEXT:   [[STK:%.*]] = alloc_stack
-// CHECK-NEXT:   copy_addr %1 to [init] [[STK]]
-// CHECK-NEXT:   [[INNER:%.*]] = struct_element_addr
-// CHECK-NEXT:   copy_addr [take] [[INNER]]
-// CHECK-NEXT:   dealloc_stack
+// CHECK-ONONE:  debug_step
+// CHECK-NEXT:   [[S:%.*]] = struct_element_addr %1
+// CHECK-NEXT:   copy_addr [[S]] to %0
 // CHECK-NEXT:   tuple
 // CHECK-NEXT:   return
 sil [ossa] @take_from_temp : $@convention(thin) <B> (@inout B, @inout GS<B>) -> () {
@@ -211,15 +285,12 @@ bb0(%0 : $*Builtin.NativeObject, %1 : @owned $Builtin.NativeObject):
   return %obj : $Builtin.NativeObject
 }
 
-// CHECK-LABEL: sil [ossa] @copy_with_take_and_copy_from_src
+// CHECK-LABEL: sil [ossa] @copy_with_take_and_copy_from_src1
 // CHECK:       bb0({{.*}}):
-// CHECK-ONONE-NEXT:   debug_step
-// CHECK-NEXT:    destroy_addr %0
-// CHECK-NEXT:    copy_addr [take] %1 to [init] %0
-// CHECK-NEXT:    tuple
-// CHECK-NEXT:    return
-// CHECK:       } // end sil function 'copy_with_take_and_copy_from_src'
-sil [ossa] @copy_with_take_and_copy_from_src : $@convention(thin) (@inout Builtin.NativeObject, @in Builtin.NativeObject) -> () {
+// CHECK:         copy_addr
+// CHECK:         copy_addr
+// CHECK:       } // end sil function 'copy_with_take_and_copy_from_src1'
+sil [ossa] @copy_with_take_and_copy_from_src1 : $@convention(thin) (@inout Builtin.NativeObject, @in Builtin.NativeObject) -> () {
 bb0(%0 : $*Builtin.NativeObject, %1 : $*Builtin.NativeObject):
   %stk = alloc_stack $Builtin.NativeObject
   copy_addr [take] %0 to [init] %stk : $*Builtin.NativeObject
@@ -230,14 +301,30 @@ bb0(%0 : $*Builtin.NativeObject, %1 : $*Builtin.NativeObject):
   return %v : $()
 }
 
+// CHECK-LABEL: sil [ossa] @copy_with_take_and_copy_from_src2
+// CHECK:       bb0({{.*}}):
+// CHECK-ONONE-NEXT:   debug_step
+// CHECK-NEXT:    destroy_addr %0
+// CHECK-NEXT:    copy_addr [take] %1 to [init] %0
+// CHECK-NEXT:    tuple
+// CHECK-NEXT:    return
+// CHECK:       } // end sil function 'copy_with_take_and_copy_from_src2'
+sil [ossa] @copy_with_take_and_copy_from_src2 : $@convention(thin) (@inout Builtin.NativeObject, @in Builtin.NativeObject) -> () {
+bb0(%0 : $*Builtin.NativeObject, %1 : $*Builtin.NativeObject):
+  %stk = alloc_stack $Builtin.NativeObject
+  copy_addr [take] %0 to [init] %stk : $*Builtin.NativeObject
+  destroy_addr %stk : $*Builtin.NativeObject
+  copy_addr [take] %1 to [init] %0 : $*Builtin.NativeObject
+  dealloc_stack %stk : $*Builtin.NativeObject
+  %v = tuple ()
+  return %v : $()
+}
+
 // CHECK-LABEL: sil [ossa] @copy_take_and_try_apply
 // CHECK-NOT: copy_addr
 // CHECK:   try_apply {{%[0-9]+}}(%0)
-// CHECK: bb1({{.*}}):
-// CHECK:   destroy_addr %0
-// CHECK: bb2({{.*}}):
-// CHECK:   destroy_addr %0
 // CHECK: bb3:
+// CHECK:   destroy_addr %0
 // CHECK:   store %1 to [init] %0
 // CHECK: } // end sil function 'copy_take_and_try_apply'
 sil [ossa] @copy_take_and_try_apply : $@convention(thin) (@inout Klass, @owned Klass) -> () {
@@ -251,20 +338,15 @@ bb1(%r : $()):
 bb2(%e : $Error):
   br bb3
 bb3:
-  store %1 to [init] %0 : $*Klass
   destroy_addr %2 : $*Klass
+  store %1 to [init] %0 : $*Klass
   dealloc_stack %2 : $*Klass
   %9 = tuple ()
   return %9 : $()
 }
 
-// Currently we cannot optimize this. But in theory it's possible to eliminate
-// both copies.
-//
 // CHECK-LABEL: sil [ossa] @copy_and_copy_back
-// CHECK:   [[STK:%[0-9]+]] = alloc_stack
-// CHECK:   copy_addr [take] %0 to [init] [[STK]]
-// CHECK:   copy_addr [take] [[STK]] to [init] %0
+// CHECK-NOT:     copy_addr
 // CHECK: } // end sil function 'copy_and_copy_back'
 sil [ossa] @copy_and_copy_back : $@convention(thin) (@inout Builtin.NativeObject) -> () {
 bb0(%0 : $*Builtin.NativeObject):
@@ -276,11 +358,10 @@ bb0(%0 : $*Builtin.NativeObject):
   return %v : $()
 }
 
-// CHECK-LABEL: sil [ossa] @dont_allow_copy_take_from_projection
-// CHECK:   [[STK:%[0-9]+]] = alloc_stack
-// CHECK:   copy_addr [take] %1 to [init] [[STK]]
-// CHECK: } // end sil function 'dont_allow_copy_take_from_projection'
-sil [ossa] @dont_allow_copy_take_from_projection : $@convention(thin) (@in Two) -> @out Two {
+// CHECK-LABEL: sil [ossa] @copy_take_from_projection
+// CHECK-NOT:     alloc_stack
+// CHECK: } // end sil function 'copy_take_from_projection'
+sil [ossa] @copy_take_from_projection : $@convention(thin) (@in Two) -> @out Two {
 bb0(%0 : $*Two, %1 : $*Two):
   %a0 = struct_element_addr %0 : $*Two, #Two.a
   %b0 = struct_element_addr %0 : $*Two, #Two.b
@@ -295,14 +376,14 @@ bb0(%0 : $*Two, %1 : $*Two):
   return %r : $()
 }
 
-// CHECK-LABEL: sil [ossa] @load_in_wrong_block
-// CHECK:      bb0(%0 : $*GS<B>):
-// CHECK-NEXT:   alloc_stack
-// CHECK-NEXT:   copy_addr
-// CHECK-NEXT:   struct_element_addr
-// CHECK-NEXT:   br bb1
-// CHECK:        return
-sil [ossa] @load_in_wrong_block : $@convention(thin) <B> (@in_guaranteed GS<B>) -> () {
+// CHECK-LABEL: sil [ossa] @load_in_different_block
+// CHECK-NOT:      alloc_stack
+// CHECK-NOT:      copy_addr
+// CHECK:          [[S:%.*]] = struct_element_addr %0
+// CHECK:        bb1:
+// CHECK-NEXT:        = load [trivial] [[S]]
+// CHECK:       } // end sil function 'load_in_different_block'
+sil [ossa] @load_in_different_block : $@convention(thin) <B> (@in_guaranteed GS<B>) -> () {
 bb0(%0 : $*GS<B>):
   %4 = alloc_stack $GS<B>
   copy_addr %0 to [init] %4 : $*GS<B>
@@ -318,13 +399,11 @@ bb1:
   return %9999 : $()
 }
 
-// CHECK-LABEL: sil [ossa] @projection_in_wrong_block
-// CHECK:      bb0(%0 : $*GS<B>):
-// CHECK-NEXT:   alloc_stack
-// CHECK-NEXT:   copy_addr
-// CHECK-NEXT:   br bb1
-// CHECK:        return
-sil [ossa] @projection_in_wrong_block : $@convention(thin) <B> (@in_guaranteed GS<B>) -> () {
+// CHECK-LABEL: sil [ossa] @projection_in_different_block
+// CHECK-NOT:     alloc_stack
+// CHECK-NOT:     copy_addr
+// CHECK:       } // end sil function 'projection_in_different_block'
+sil [ossa] @projection_in_different_block : $@convention(thin) <B> (@in_guaranteed GS<B>) -> () {
 bb0(%0 : $*GS<B>):
   %4 = alloc_stack $GS<B>
   copy_addr %0 to [init] %4 : $*GS<B>
@@ -520,7 +599,7 @@ bb2:
   br bb5
 
 bb3:
-  %27 = unchecked_take_enum_data_addr %10 : $*Optional<Element>, #Optional.some!enumelt
+  %27 = unchecked_inplace_enum_data_addr %10 : $*Optional<Element>, #Optional.some!enumelt
   %28 = init_enum_data_addr %0 : $*Optional<Element>, #Optional.some!enumelt
   copy_addr [take] %27 to [init] %28 : $*Element
   dealloc_stack %10 : $*Optional<Element>
@@ -675,7 +754,7 @@ bb0(%0 : $*Klass):
 sil [ossa] @getP : $@convention(thin) () -> @out Optional<P>
 
 // CHECK-LABEL: sil [ossa] @handle_open_existential_addr : $@convention(thin) () -> () {
-// CHECK: [[P:%.*]] = unchecked_take_enum_data_addr
+// CHECK: [[P:%.*]] = unchecked_inplace_enum_data_addr
 // CHECK-NOT: copy_addr
 // CHECK: open_existential_addr immutable_access [[P]]
 // CHECK: }
@@ -687,12 +766,12 @@ bb0:
   cond_br undef, bb1, bb3
 
 bb1:
-  %9 = unchecked_take_enum_data_addr %2 : $*Optional<P>, #Optional.some!enumelt
+  %9 = unchecked_inplace_enum_data_addr %2 : $*Optional<P>, #Optional.some!enumelt
   %10 = alloc_stack $P
   copy_addr %9 to [init] %10 : $*P
-  %13 = open_existential_addr immutable_access %10 : $*P to $*@opened("5E7A6328-EF75-11E9-A383-D0817AD3F637", P) Self
-  %14 = witness_method $@opened("5E7A6328-EF75-11E9-A383-D0817AD3F637", P) Self, #P.foo : <Self where Self : P> (Self) -> () -> (), %13 : $*@opened("5E7A6328-EF75-11E9-A383-D0817AD3F637", P) Self : $@convention(witness_method: P) <τ_0_0 where τ_0_0 : P> (@in_guaranteed τ_0_0) -> ()
-  %15 = apply %14<@opened("5E7A6328-EF75-11E9-A383-D0817AD3F637", P) Self>(%13) : $@convention(witness_method: P) <τ_0_0 where τ_0_0 : P> (@in_guaranteed τ_0_0) -> ()
+  %13 = open_existential_addr immutable_access %10 : $*P to $*@opened(1, P) Self
+  %14 = witness_method $@opened(1, P) Self, #P.foo : <Self where Self : P> (Self) -> () -> (), %13 : $*@opened(1, P) Self : $@convention(witness_method: P) <τ_0_0 where τ_0_0 : P> (@in_guaranteed τ_0_0) -> ()
+  %15 = apply %14<@opened(1, P) Self>(%13) : $@convention(witness_method: P) <τ_0_0 where τ_0_0 : P> (@in_guaranteed τ_0_0) -> ()
   destroy_addr %2 : $*Optional<P>
   destroy_addr %10 : $*P
   dealloc_stack %10 : $*P
@@ -720,13 +799,13 @@ bb0:
   cond_br undef, bb1, bb3
 
 bb1:
-  %9 = unchecked_take_enum_data_addr %2 : $*Optional<P>, #Optional.some!enumelt
+  %9 = unchecked_inplace_enum_data_addr %2 : $*Optional<P>, #Optional.some!enumelt
   %10 = alloc_stack $P
   copy_addr %9 to [init] %10 : $*P
   destroy_addr %2 : $*Optional<P>
-  %13 = open_existential_addr immutable_access %10 : $*P to $*@opened("6E7A6328-EF75-11E9-A383-D0817AD3F637", P) Self
-  %14 = witness_method $@opened("6E7A6328-EF75-11E9-A383-D0817AD3F637", P) Self, #P.foo : <Self where Self : P> (Self) -> () -> (), %13 : $*@opened("6E7A6328-EF75-11E9-A383-D0817AD3F637", P) Self : $@convention(witness_method: P) <τ_0_0 where τ_0_0 : P> (@in_guaranteed τ_0_0) -> ()
-  %15 = apply %14<@opened("6E7A6328-EF75-11E9-A383-D0817AD3F637", P) Self>(%13) : $@convention(witness_method: P) <τ_0_0 where τ_0_0 : P> (@in_guaranteed τ_0_0) -> ()
+  %13 = open_existential_addr immutable_access %10 : $*P to $*@opened(2, P) Self
+  %14 = witness_method $@opened(2, P) Self, #P.foo : <Self where Self : P> (Self) -> () -> (), %13 : $*@opened(2, P) Self : $@convention(witness_method: P) <τ_0_0 where τ_0_0 : P> (@in_guaranteed τ_0_0) -> ()
+  %15 = apply %14<@opened(2, P) Self>(%13) : $@convention(witness_method: P) <τ_0_0 where τ_0_0 : P> (@in_guaranteed τ_0_0) -> ()
   destroy_addr %10 : $*P
   dealloc_stack %10 : $*P
   dealloc_stack %2 : $*Optional<P>
@@ -754,13 +833,13 @@ bb0:
   cond_br undef, bb1, bb3
 
 bb1:
-  %9 = unchecked_take_enum_data_addr %2 : $*Optional<P>, #Optional.some!enumelt
+  %9 = unchecked_inplace_enum_data_addr %2 : $*Optional<P>, #Optional.some!enumelt
   %10 = alloc_stack $P
   copy_addr %9 to [init] %10 : $*P
-  %13 = open_existential_addr immutable_access %10 : $*P to $*@opened("7E7A6328-EF75-11E9-A383-D0817AD3F637", P) Self
+  %13 = open_existential_addr immutable_access %10 : $*P to $*@opened(3, P) Self
   destroy_addr %2 : $*Optional<P>
-  %14 = witness_method $@opened("7E7A6328-EF75-11E9-A383-D0817AD3F637", P) Self, #P.foo : <Self where Self : P> (Self) -> () -> (), %13 : $*@opened("7E7A6328-EF75-11E9-A383-D0817AD3F637", P) Self : $@convention(witness_method: P) <τ_0_0 where τ_0_0 : P> (@in_guaranteed τ_0_0) -> ()
-  %15 = apply %14<@opened("7E7A6328-EF75-11E9-A383-D0817AD3F637", P) Self>(%13) : $@convention(witness_method: P) <τ_0_0 where τ_0_0 : P> (@in_guaranteed τ_0_0) -> ()
+  %14 = witness_method $@opened(3, P) Self, #P.foo : <Self where Self : P> (Self) -> () -> (), %13 : $*@opened(3, P) Self : $@convention(witness_method: P) <τ_0_0 where τ_0_0 : P> (@in_guaranteed τ_0_0) -> ()
+  %15 = apply %14<@opened(3, P) Self>(%13) : $@convention(witness_method: P) <τ_0_0 where τ_0_0 : P> (@in_guaranteed τ_0_0) -> ()
   destroy_addr %10 : $*P
   dealloc_stack %10 : $*P
   dealloc_stack %2 : $*Optional<P>
@@ -823,12 +902,10 @@ bb0(%0 : $*Builtin.NativeObject):
   return %v : $()
 }
 
-// Do not remove a copy that is released via a load of a projection. This is not
-// the pattern from SILGen that we are targeting, so we reduce the state space by banning the pattern.
-//
 // CHECK-LABEL: sil [ossa] @takeWithLoadReleaseOfProjection : $@convention(thin) (@in GS<Builtin.NativeObject>) -> () {
-// CHECK: alloc_stack
-// CHECK: } // end sil function 'takeWithLoadReleaseOfProjection'
+// CHECK-NOT:     alloc_stack
+// CHECK-NOT:     copy_addr
+// CHECK:       } // end sil function 'takeWithLoadReleaseOfProjection'
 sil [ossa] @takeWithLoadReleaseOfProjection : $@convention(thin) (@in GS<Builtin.NativeObject>) -> () {
 bb0(%0 : $*GS<Builtin.NativeObject>):
   %stk = alloc_stack $GS<Builtin.NativeObject>
@@ -977,7 +1054,7 @@ bb0(%0 : $*Int):
 sil [ossa] @dontExtendAccessScopeOverBeginAccess : $@convention(thin) (@in Klass) -> () {
 bb0(%0 : $*Klass):
   %stack = alloc_stack $Klass
-  %access = begin_access [read] [static] %0 : $*Klass
+  %access = begin_access [modify] [static] %0 : $*Klass
   copy_addr [take] %access to [init] %stack : $*Klass
   end_access %access : $*Klass
   %f = function_ref @inguaranteed_user_without_result : $@convention(thin) (@in_guaranteed Klass) -> ()
@@ -1053,12 +1130,12 @@ bb3:
 // CHECK: } // end sil function 'unchecked_take_enum_data_addr_rvalue_simple'
 sil [ossa] @unchecked_take_enum_data_addr_rvalue_simple : $@convention(thin) <B> (@in_guaranteed Optional<GS<B>>, @inout Optional<GS<B>>) -> () {
 bb0(%0 : $*Optional<GS<B>>, %1 : $*Optional<GS<B>>):
-  %0a = unchecked_take_enum_data_addr %0 : $*Optional<GS<B>>, #Optional.some!enumelt
+  %0a = unchecked_inplace_enum_data_addr %0 : $*Optional<GS<B>>, #Optional.some!enumelt
   %2 = struct_element_addr %0a : $*GS<B>, #GS._value
   %3 = load [trivial] %2 : $*Builtin.Int64
   %4 = alloc_stack $Optional<GS<B>>
   copy_addr %1 to [init] %4 : $*Optional<GS<B>>
-  %4a = unchecked_take_enum_data_addr %4 : $*Optional<GS<B>>, #Optional.some!enumelt
+  %4a = unchecked_inplace_enum_data_addr %4 : $*Optional<GS<B>>, #Optional.some!enumelt
   %6 = struct_element_addr %4a : $*GS<B>, #GS._value
   %7 = load [trivial] %6 : $*Builtin.Int64
   %8 = builtin "cmp_slt_Int64"(%3 : $Builtin.Int64, %7 : $Builtin.Int64) : $Builtin.Int1
@@ -1075,12 +1152,12 @@ bb0(%0 : $*Optional<GS<B>>, %1 : $*Optional<GS<B>>):
 // CHECK: } // end sil function 'unchecked_take_enum_data_addr_store_rvalue_simple'
 sil [ossa] @unchecked_take_enum_data_addr_store_rvalue_simple : $@convention(thin) (@in_guaranteed Optional<GS<Klass>>, @owned Optional<GS<Klass>>) -> () {
 bb0(%0 : $*Optional<GS<Klass>>, %1 : @owned $Optional<GS<Klass>>):
-  %0a = unchecked_take_enum_data_addr %0 : $*Optional<GS<Klass>>, #Optional.some!enumelt
+  %0a = unchecked_inplace_enum_data_addr %0 : $*Optional<GS<Klass>>, #Optional.some!enumelt
   %2 = struct_element_addr %0a : $*GS<Klass>, #GS._value
   %3 = load [trivial] %2 : $*Builtin.Int64
   %4 = alloc_stack $Optional<GS<Klass>>
   store %1 to [init] %4 : $*Optional<GS<Klass>>
-  %4a = unchecked_take_enum_data_addr %4 : $*Optional<GS<Klass>>, #Optional.some!enumelt
+  %4a = unchecked_inplace_enum_data_addr %4 : $*Optional<GS<Klass>>, #Optional.some!enumelt
   %6 = struct_element_addr %4a : $*GS<Klass>, #GS._value
   %7 = load [trivial] %6 : $*Builtin.Int64
   %8 = builtin "cmp_slt_Int64"(%3 : $Builtin.Int64, %7 : $Builtin.Int64) : $Builtin.Int1
@@ -1332,10 +1409,26 @@ sil [ossa] @take_from_original_copy_addr__final_use_apply__move_only : $() -> ()
   return %tuple : $()
 }
 
+// CHECK-LABEL: sil [ossa] @missing_destroy :
+// CHECK-NOT:     destroy_addr
+// CHECK-NOT:     copy_addr
+// CHECK:           = drop_deinit %0
+// CHECK-NEXT:      = tuple ()
+// CHECK-LABEL: } // end sil function 'missing_destroy'
+sil [ossa] @missing_destroy : $@convention(thin) (@in NCWithDeinit) -> () {
+bb0(%0 : $*NCWithDeinit):
+  %1 = alloc_stack $NCWithDeinit
+  copy_addr [take] %0 to [init] %1
+  %3 = drop_deinit %1
+  dealloc_stack %1
+  %5 = tuple ()
+  return %5
+}
+
 // CHECK-LABEL: sil [ossa] @test_temprvoborrowboundary1 :
 // CHECK-NOT:     alloc_stack
 // CHECK-NOT:     copy_addr
-// CHECK:         [[ADDR:%.*]] = unchecked_take_enum_data_addr %0 : $*FakeOptional<NonTrivialStruct>, #FakeOptional.some!enumelt
+// CHECK:         [[ADDR:%.*]] = unchecked_inplace_enum_data_addr %0 : $*FakeOptional<NonTrivialStruct>, #FakeOptional.some!enumelt
 // CHECK:         [[ELE:%.*]] = struct_element_addr [[ADDR]] : $*NonTrivialStruct, #NonTrivialStruct.val
 // CHECK:         [[LD:%.*]] = load_borrow [[ELE]] : $*Klass
 // CHECK:         end_borrow [[LD]] : $Klass
@@ -1344,7 +1437,7 @@ sil [ossa] @take_from_original_copy_addr__final_use_apply__move_only : $() -> ()
 sil [ossa] @test_temprvoborrowboundary1 : $@convention(thin) (@in FakeOptional<NonTrivialStruct>) -> () {
 bb0(%0 : $*FakeOptional<NonTrivialStruct>):
   %1 = alloc_stack $NonTrivialStruct
-  %2 = unchecked_take_enum_data_addr %0 : $*FakeOptional<NonTrivialStruct>, #FakeOptional.some!enumelt
+  %2 = unchecked_inplace_enum_data_addr %0 : $*FakeOptional<NonTrivialStruct>, #FakeOptional.some!enumelt
   copy_addr [take] %2 to [init] %1 : $*NonTrivialStruct
   %4 = struct_element_addr %1 : $*NonTrivialStruct, #NonTrivialStruct.val
   %5 = load_borrow %4 : $*Klass
@@ -1362,18 +1455,19 @@ bb0(%0 : $*FakeOptional<NonTrivialStruct>):
 sil [ossa] @test_temprvoborrowboundary2 : $@convention(thin) (@in FakeOptional<NonTrivialStruct>) -> () {
 bb0(%0 : $*FakeOptional<NonTrivialStruct>):
   %1 = alloc_stack $NonTrivialStruct
-  %2 = unchecked_take_enum_data_addr %0 : $*FakeOptional<NonTrivialStruct>, #FakeOptional.some!enumelt
-  copy_addr [take] %2 to [init] %1 : $*NonTrivialStruct
-  %4 = struct_element_addr %1 : $*NonTrivialStruct, #NonTrivialStruct.val
-  %5 = load_borrow %4 : $*Klass
-  br bb1(%5 : $Klass)
+  %2 = unchecked_inplace_enum_data_addr %0, #FakeOptional.some!enumelt
+  copy_addr [take] %2 to [init] %1
+  %4 = struct_element_addr %1, #NonTrivialStruct.val
+  %5 = load_borrow %4
+  br bb1(%5)
 
-bb1(%6 : @guaranteed $Klass):
-  end_borrow %6 : $Klass
-  destroy_addr %1 : $*NonTrivialStruct
-  dealloc_stack %1 : $*NonTrivialStruct
-  %res = tuple ()
-  return %res : $()
+bb1(%7 : @reborrow $Klass):
+  %8 = borrowed %7 from ()
+  end_borrow %8
+  destroy_addr %1
+  dealloc_stack %1
+  %12 = tuple ()
+  return %12
 }
 
 // Lexical alloc_stacks can still be eliminated if their sources are guaranteed
@@ -1465,10 +1559,13 @@ bb0:
   return %instance_3 : $MOS
 }
 
-// CHECK-LABEL: sil [ossa] @dont_optimize_use_before_copy :
-// CHECK: copy_addr
-// CHECK-LABEL: } // end sil function 'dont_optimize_use_before_copy'
-sil [ossa] @dont_optimize_use_before_copy : $@convention(thin) <B> (@in_guaranteed GS<B>, @inout GS<B>) -> () {
+// CHECK-LABEL: sil [ossa] @use_before_copy :
+// CHECK-NOT:     alloc_stack
+// CHECK:         [[A:%.*]] = struct_element_addr %1 : $*GS<B>, #GS._value
+// CHECK-NEXT:    load [trivial] [[A]]
+// CHECK-NOT:     copy_addr
+// CHECK-LABEL: } // end sil function 'use_before_copy'
+sil [ossa] @use_before_copy : $@convention(thin) <B> (@in_guaranteed GS<B>, @inout GS<B>) -> () {
 bb0(%0 : $*GS<B>, %1 : $*GS<B>):
   %2 = alloc_stack $GS<B>
   %3 = struct_element_addr %2 : $*GS<B>, #GS._value
@@ -1620,3 +1717,580 @@ bb0(%0 : @owned $Klass):
   return %4
 }
 
+// CHECK-LABEL: sil [ossa] @take_and_consuming_arg :
+// CHECK-NOT:     alloc_stack
+// CHECK:         apply {{%[0-9]+}}(%0)
+// CHECK-LABEL: } // end sil function 'take_and_consuming_arg'
+sil [ossa] @take_and_consuming_arg : $@convention(thin) (@in Klass) -> () {
+bb0(%0 : $*Klass):
+  %1 = alloc_stack $Klass
+  copy_addr [take] %0 to [init] %1
+  %3 = function_ref @consuming_indirect_arg : $@convention(thin) (@in Klass) -> ()
+  %4 = apply %3(%1) : $@convention(thin) (@in Klass) -> ()
+  dealloc_stack %1 : $*Klass
+  %9 = tuple ()
+  return %9 : $()
+}
+
+// CHECK-LABEL: sil [ossa] @copy_and_consuming_arg :
+// CHECK:         alloc_stack
+// CHECK-NEXT:    copy_addr
+// CHECK-LABEL: } // end sil function 'copy_and_consuming_arg'
+sil [ossa] @copy_and_consuming_arg : $@convention(thin) (@inout Klass) -> () {
+bb0(%0 : $*Klass):
+  %1 = alloc_stack $Klass
+  copy_addr %0 to [init] %1
+  %3 = function_ref @consuming_indirect_arg : $@convention(thin) (@in Klass) -> ()
+  %4 = apply %3(%1) : $@convention(thin) (@in Klass) -> ()
+  dealloc_stack %1 : $*Klass
+  %9 = tuple ()
+  return %9 : $()
+}
+
+// CHECK-LABEL:    sil [ossa] @dont_hoist_destroy :
+// CHECK-OPT-NOT:    alloc_stack
+// CHECK-OPT-NOT:    copy_addr
+// CHECK:          bb2:
+// CHECK-OPT-NEXT:   destroy_addr %0
+// CHECK-LABEL:    } // end sil function 'dont_hoist_destroy'
+sil [ossa] @dont_hoist_destroy : $@convention(thin) (@in Klass) -> () {
+bb0(%0 : $*Klass):
+  %1 = alloc_stack [lexical] [var_decl] $Klass
+  copy_addr [take] %0 to [init] %1
+  br bb1
+bb1:
+  %5 = function_ref @deinit_barrier : $@convention(thin) () -> ()
+  %6 = apply %5() : $@convention(thin) () -> ()
+  br bb2
+bb2:
+  destroy_addr %1
+  dealloc_stack %1
+  %9 = tuple ()
+  return %9
+}
+
+// CHECK-LABEL:    sil [ossa] @store_to_src_before_destroy :
+// CHECK:            alloc_stack
+// CHECK:            copy_addr
+// CHECK-LABEL:    } // end sil function 'store_to_src_before_destroy'
+sil [ossa] @store_to_src_before_destroy : $@convention(thin) (@inout Klass, @owned Klass) -> () {
+bb0(%0 : $*Klass, %1 : @owned $Klass):
+  %2 = alloc_stack [lexical] [var_decl] $Klass
+  copy_addr [take] %0 to [init] %2
+  br bb1
+bb1:
+  store %1 to [init] %0
+  br bb2
+bb2:
+  destroy_addr %2
+  dealloc_stack %2
+  %9 = tuple ()
+  return %9
+}
+
+// CHECK-LABEL:    sil [ossa] @store_to_src_before_destroy2 :
+// CHECK:            alloc_stack
+// CHECK:            copy_addr
+// CHECK-LABEL:    } // end sil function 'store_to_src_before_destroy2'
+sil [ossa] @store_to_src_before_destroy2 : $@convention(thin) (@inout Klass, @owned Klass, @inout_aliasable Int, Int) -> () {
+bb0(%0 : $*Klass, %1 : @owned $Klass, %2 : $*Int, %3 : $Int):
+  %4 = alloc_stack [lexical] [var_decl] $Klass
+  copy_addr [take] %0 to [init] %4
+  br bb1
+bb1:
+  store %1 to [init] %0
+  store %3 to [trivial] %2
+  br bb2
+bb2:
+  destroy_addr %4
+  dealloc_stack %4
+  %9 = tuple ()
+  return %9
+}
+
+// CHECK-LABEL: sil [ossa] @cant_hoist_destroy :
+// CHECK:       bb0(%0 : $*Klass, %1 : @owned $Klass):
+// CHECK-NEXT:    %2 = alloc_stack
+// CHECK:       bb2:
+// CHECK-NEXT:    destroy_addr %2
+// CHECK-LABEL: } // end sil function 'cant_hoist_destroy'
+sil [ossa] @cant_hoist_destroy : $@convention(thin) (@inout Klass, @owned Klass) -> () {
+bb0(%0 : $*Klass, %1 : @owned $Klass):
+  %2 = alloc_stack [lexical] [var_decl] $Klass
+  copy_addr [take] %0 to [init] %2
+  br bb1
+bb1:
+  store %1 to [init] %0
+  %5 = function_ref @deinit_barrier : $@convention(thin) () -> ()
+  %6 = apply %5() : $@convention(thin) () -> ()
+  br bb2
+bb2:
+  destroy_addr %2
+  dealloc_stack %2
+  %9 = tuple ()
+  return %9
+}
+
+// CHECK-LABEL: sil [ossa] @cant_hoist_nc_destroy :
+// CHECK:       bb0(%0 : $*NCWithDeinit, %1 : @owned $NCWithDeinit, %2 : $*Int, %3 : $Int):
+// CHECK-NEXT:    %4 = alloc_stack
+// CHECK:       bb2:
+// CHECK-NEXT:    destroy_addr %4
+// CHECK-LABEL: } // end sil function 'cant_hoist_nc_destroy'
+sil [ossa] @cant_hoist_nc_destroy : $@convention(thin) (@inout NCWithDeinit, @owned NCWithDeinit, @inout_aliasable Int, Int) -> () {
+bb0(%0 : $*NCWithDeinit, %1 : @owned $NCWithDeinit, %2 : $*Int, %3 : $Int):
+  %4 = alloc_stack [lexical] [var_decl] $NCWithDeinit
+  copy_addr [take] %0 to [init] %4
+  br bb1
+bb1:
+  store %1 to [init] %0
+  store %3 to [trivial] %2
+  br bb2
+bb2:
+  destroy_addr %4
+  dealloc_stack %4
+  %9 = tuple ()
+  return %9
+}
+
+// CHECK-LABEL: sil [ossa] @dealloc_stack_between_load_and_store :
+// CHECK:         %4 = load [take] %2
+// CHECK-NEXT:    dealloc_stack %2
+// CHECK-NEXT:    store %4 to [init] %1
+// CHECK-LABEL: } // end sil function 'dealloc_stack_between_load_and_store'
+sil [ossa] @dealloc_stack_between_load_and_store : $@convention(thin) (@owned AnyObject) -> () {
+bb0(%0 : @owned $AnyObject):
+  %1 = alloc_stack $AnyObject
+  %2 = alloc_stack [lexical] $AnyObject
+  store %0 to [init] %2
+  %4 = load [take] %2
+  dealloc_stack %2
+  store %4 to [init] %1
+  destroy_addr %1
+  dealloc_stack %1
+  %9 = tuple ()
+  return %9
+}
+
+// CHECK-LABEL: sil [ossa] @optional_chaining :
+// CHECK-NOT:     alloc_stack
+// CHECK-NOT:     destroy_addr
+// CHECK-LABEL: } // end sil function 'optional_chaining'
+sil [ossa] @optional_chaining : $@convention(thin) (@in_guaranteed Optional<S>, Int) -> Optional<Int> {
+bb0(%0 : $*Optional<S>, %1 : $Int):
+  %2 = alloc_stack $Optional<S>
+  copy_addr %0 to [init] %2
+  switch_enum_addr %2, case #Optional.some!enumelt: bb1, case #Optional.none!enumelt: bb3
+
+bb1:
+  %5 = unchecked_inplace_enum_data_addr %2, #Optional.some!enumelt
+  %6 = struct_element_addr %5, #S.i
+  %7 = load [trivial] %6
+  destroy_addr %5
+  %9 = enum $Optional<Int>, #Optional.some!enumelt, %7
+  br bb2(%9)
+
+bb2(%11 : $Optional<Int>):
+  dealloc_stack %2
+  return %11
+
+bb3:
+  destroy_addr %2
+  %15 = enum $Optional<Int>, #Optional.none!enumelt
+  br bb2(%15)
+}
+
+// CHECK-LABEL: sil [ossa] @preserve_debug_var :
+// CHECK:         %1 = struct_element_addr %0
+// CHECK:         debug_value %1 : $*Klass, let, name "x"
+// CHECK-LABEL: } // end sil function 'preserve_debug_var'
+sil [ossa] @preserve_debug_var : $@convention(thin) (@inout NonTrivialStruct) -> () {
+bb0(%0 : $*NonTrivialStruct):
+  %1 = alloc_stack $Klass, let, name "x"
+  %3 = struct_element_addr %0, #NonTrivialStruct.val
+  copy_addr %3 to [init] %1
+  %4 = apply undef(%1) : $@convention(thin) (@in_guaranteed Klass) -> ()
+  destroy_addr %1
+  dealloc_stack %1
+  %9 = tuple ()
+  return %9 : $()
+}
+
+// CHECK-LABEL: sil [ossa] @move_debug_value :
+// CHECK-NOT:     alloc_stack
+// CHECK:         %2 = struct_element_addr
+// CHECK:         debug_value %2 : $*Klass, let, name "x"
+// CHECK-LABEL: } // end sil function 'move_debug_value'
+sil [ossa] @move_debug_value : $@convention(thin) (@inout NonTrivialStruct) -> () {
+bb0(%0 : $*NonTrivialStruct):
+  %1 = alloc_stack $Klass
+  br bb1
+
+bb1:
+  debug_value %1, let, name "x", expr op_deref
+  %3 = struct_element_addr %0, #NonTrivialStruct.val
+  copy_addr %3 to [init] %1
+  %4 = apply undef(%1) : $@convention(thin) (@in_guaranteed Klass) -> ()
+  destroy_addr %1
+  dealloc_stack %1
+  %9 = tuple ()
+  return %9 : $()
+}
+
+// CHECK-LABEL: sil [ossa] @projection_before_copy_source :
+// CHECK-NOT:     alloc_stack
+// CHECK:         [[S:%.*]] = struct_element_addr %0 : $*S2, #S2.ntv
+// CHECK-ONONE-NEXT: debug_step
+// CHECK-NEXT:    [[A:%.*]] = struct_element_addr [[S]] : $*NonTrivialStruct, #NonTrivialStruct.val
+// CHECK-NEXT:    apply undef([[A]])
+// CHECK-LABEL: } // end sil function 'projection_before_copy_source'
+sil [ossa] @projection_before_copy_source : $@convention(thin) (@inout S2) -> () {
+bb0(%0 : $*S2):
+  %1 = alloc_stack $NonTrivialStruct
+  br bb1
+
+bb1:
+  %2 = struct_element_addr %1, #NonTrivialStruct.val
+  %3 = struct_element_addr %0, #S2.ntv
+  copy_addr %3 to [init] %1
+  %4 = apply undef(%2) : $@convention(thin) (@in_guaranteed Klass) -> ()
+  destroy_addr %1
+  dealloc_stack %1
+  %9 = tuple ()
+  return %9 : $()
+}
+
+// CHECK-LABEL: sil [ossa] @ignore_fix_lifetime :
+// CHECK-NOT:     alloc_stack
+// CHECK-NOT:     copy_addr
+// CHECK-LABEL: } // end sil function 'ignore_fix_lifetime'
+sil [ossa] @ignore_fix_lifetime : $@convention(thin) (@inout Klass) -> () {
+bb0(%0 : $*Klass):
+  %1 = alloc_stack $Klass
+  copy_addr %0 to [init] %1
+  fix_lifetime %0
+  %4 = apply undef(%1) : $@convention(thin) (@in_guaranteed Klass) -> ()
+  destroy_addr %1
+  dealloc_stack %1
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @debug_value_outside_liverange :
+// CHECK-NOT:     alloc_stack
+// CHECK-NOT:     copy_addr
+// CHECK-LABEL: } // end sil function 'debug_value_outside_liverange'
+sil [ossa] @debug_value_outside_liverange : $@convention(thin) (@owned Klass) -> @owned S2 {
+bb0(%0 : @owned $Klass):
+  %1 = begin_borrow %0
+  %2 = ref_tail_addr [immutable] %1, $(Int, S2)
+  %3 = alloc_stack $(Int, S2)
+  copy_addr %2 to [init] %3
+  %5 = tuple_element_addr %3, 1
+  %6 = load [copy] %5
+  cond_br undef, bb1, bb2
+
+bb1:
+  end_borrow %1
+  destroy_value %0
+  %10 = struct_element_addr %5, #S2.ntv
+  %11 = struct_element_addr %10, #NonTrivialStruct.val
+  debug_value %11, let, name "x", expr op_deref
+  destroy_value [dead_end] %6
+  unreachable
+
+bb2:
+  destroy_addr %3
+  end_borrow %1
+  destroy_value %0
+  dealloc_stack %3
+  return %6
+}
+
+// CHECK-LABEL: sil [ossa] @destroy_no_deinit :
+// CHECK-NOT: alloc_stack
+// CHECK-LABEL: } // end sil function 'destroy_no_deinit'
+sil [ossa] @destroy_no_deinit : $@convention(thin) (@owned Span<Int>) -> Int {
+bb0(%0 : @owned $Span<Int>):
+  %borrow = begin_borrow %0
+  %ptr = struct_extract %borrow, #Span._pointer
+  %data = unchecked_enum_data %ptr, #Optional.some!enumelt
+  %raw = struct_extract %data, #UnsafeRawPointer._rawValue
+  end_borrow %borrow
+  %addr = pointer_to_address %raw to [strict] $*Int
+  %int = load [trivial] %addr
+  destroy_value %0
+  %stk = alloc_stack $Int
+  store %int to [trivial] %stk
+  %val = load [trivial] %stk
+  dealloc_stack %stk
+  return %val
+}
+
+// CHECK-LABEL: sil [ossa] @destroy_class :
+// CHECK: alloc_stack
+// CHECK-LABEL: } // end sil function 'destroy_class'
+sil [ossa] @destroy_class : $@convention(thin) (@owned Klass) -> Int {
+bb0(%0 : @owned $Klass):
+  %borrow = begin_borrow %0
+  %gkp = function_ref @get_klass_pointer : $@convention(thin) (@guaranteed Klass) -> Builtin.RawPointer
+  %raw = apply %gkp(%borrow) : $@convention(thin) (@guaranteed Klass) -> Builtin.RawPointer
+  end_borrow %borrow
+  %addr = pointer_to_address %raw to [strict] $*Int
+  %int = load [trivial] %addr
+  destroy_value %0
+  %stk = alloc_stack $Int
+  store %int to [trivial] %stk
+  %val = load [trivial] %stk
+  dealloc_stack %stk
+  return %val
+}
+
+// CHECK-LABEL: sil [ossa] @destroy_custom_deinit :
+// CHECK: alloc_stack
+// CHECK-LABEL: } // end sil function 'destroy_custom_deinit'
+sil [ossa] @destroy_custom_deinit : $@convention(thin) (@owned PointerNCDeinit) -> Int {
+bb0(%0 : @owned $PointerNCDeinit):
+  %borrow = begin_borrow %0
+  %raw = struct_extract %borrow, #PointerNCDeinit.x
+  end_borrow %borrow
+  %addr = pointer_to_address %raw to [strict] $*Int
+  %int = load [trivial] %addr
+  destroy_value %0
+  %stk = alloc_stack $Int
+  store %int to [trivial] %stk
+  %val = load [trivial] %stk
+  dealloc_stack %stk
+  return %val
+}
+
+// CHECK-LABEL: sil [ossa] @destroy_value_type_deinit :
+// CHECK: alloc_stack
+// CHECK-LABEL: } // end sil function 'destroy_value_type_deinit'
+sil [ossa] @destroy_value_type_deinit : $@convention(thin) (@owned PointerValueDeinit) -> Int {
+bb0(%0 : @owned $PointerValueDeinit):
+  %borrow = begin_borrow %0
+  %raw = struct_extract %borrow, #PointerValueDeinit.x
+  end_borrow %borrow
+  %addr = pointer_to_address %raw to [strict] $*Int
+  %int = load [trivial] %addr
+  destroy_value %0
+  %stk = alloc_stack $Int
+  store %int to [trivial] %stk
+  %val = load [trivial] %stk
+  dealloc_stack %stk
+  return %val
+}
+
+// CHECK-LABEL: sil [ossa] @end_borrow_trivial_except_non_escapable :
+// CHECK-NOT: alloc_stack
+// CHECK-LABEL: } // end sil function 'end_borrow_trivial_except_non_escapable'
+sil [ossa] @end_borrow_trivial_except_non_escapable : $@convention(thin) (@guaranteed PointerNE) -> Int {
+bb0(%0 : @guaranteed $PointerNE):
+  %stk = alloc_stack $Int
+  %borrow = begin_borrow %0
+  %raw = struct_extract %borrow, #PointerNE.x
+  %addr = pointer_to_address %raw to [strict] $*Int
+  %int = load [trivial] %addr
+  end_borrow %borrow
+  store %int to [trivial] %stk
+  %val = load [trivial] %stk
+  dealloc_stack %stk
+  return %val
+}
+
+// CHECK-LABEL: sil [ossa] @end_borrow_non_trivial :
+// CHECK: alloc_stack
+// CHECK-LABEL: } // end sil function 'end_borrow_non_trivial'
+sil [ossa] @end_borrow_non_trivial : $@convention(thin) (@guaranteed PointerNonTrivial) -> Int {
+bb0(%0 : @guaranteed $PointerNonTrivial):
+  %stk = alloc_stack $Int
+  %borrow = begin_borrow %0
+  %raw = struct_extract %borrow, #PointerNonTrivial.x
+  %addr = pointer_to_address %raw to [strict] $*Int
+  %int = load [trivial] %addr
+  end_borrow %borrow
+  store %int to [trivial] %stk
+  %val = load [trivial] %stk
+  dealloc_stack %stk
+  return %val
+}
+
+// CHECK-LABEL: sil [ossa] @destroy_value_and_end_borrow :
+// CHECK-NOT: alloc_stack
+// CHECK-LABEL: } // end sil function 'destroy_value_and_end_borrow'
+sil [ossa] @destroy_value_and_end_borrow : $@convention(thin) (@owned Span<Int>) -> Int {
+bb0(%0 : @owned $Span<Int>):
+  %stk = alloc_stack $Int
+  %borrow = begin_borrow %0
+  %ptr = struct_extract %borrow, #Span._pointer
+  %data = unchecked_enum_data %ptr, #Optional.some!enumelt
+  %raw = struct_extract %data, #UnsafeRawPointer._rawValue
+  %addr = pointer_to_address %raw to [strict] $*Int
+  %int = load [trivial] %addr
+  end_borrow %borrow
+  destroy_value %0
+  store %int to [trivial] %stk
+  %val = load [trivial] %stk
+  dealloc_stack %stk
+  return %val
+}
+
+struct AccessorS {
+  var i: Int
+  var j: Int
+}
+
+class AccessorK {
+  var s: AccessorS
+}
+
+sil @borrowAccessorAddr : $@convention(method) (@in_guaranteed AccessorS) -> @guaranteed_address Int
+sil [readonly] @readonlyBorrowAccessorAddr : $@convention(method) (@in_guaranteed AccessorS) -> @guaranteed_address Int
+sil @nonmutatingMutateAccessor : $@convention(method) (@in_guaranteed AccessorS) -> @inout Int
+
+// The load through the borrow accessor result reads the temporary after the source is written.
+//
+// CHECK-LABEL: sil [ossa] @borrow_accessor_result_used_after_source_write :
+// CHECK:         alloc_stack $AccessorS
+// CHECK:         copy_addr %0 to [init]
+// CHECK-LABEL: } // end sil function 'borrow_accessor_result_used_after_source_write'
+sil [ossa] @borrow_accessor_result_used_after_source_write : $@convention(thin) (@inout AccessorS, Int) -> Int {
+bb0(%0 : $*AccessorS, %1 : $Int):
+  %2 = alloc_stack $AccessorS
+  copy_addr %0 to [init] %2
+  %4 = function_ref @borrowAccessorAddr : $@convention(method) (@in_guaranteed AccessorS) -> @guaranteed_address Int
+  %5 = apply %4(%2) : $@convention(method) (@in_guaranteed AccessorS) -> @guaranteed_address Int
+  %6 = struct_element_addr %0, #AccessorS.i
+  store %1 to [trivial] %6
+  %8 = load [trivial] %5
+  destroy_addr %2
+  dealloc_stack %2
+  return %8
+}
+
+// The temporary is written through the result of a nonmutating mutate accessor.
+//
+// CHECK-LABEL: sil [ossa] @nonmutating_mutate_accessor_result_written :
+// CHECK:         alloc_stack $AccessorS
+// CHECK:         copy_addr %0 to [init]
+// CHECK-LABEL: } // end sil function 'nonmutating_mutate_accessor_result_written'
+sil [ossa] @nonmutating_mutate_accessor_result_written : $@convention(thin) (@inout AccessorS, Int) -> Int {
+bb0(%0 : $*AccessorS, %1 : $Int):
+  %2 = alloc_stack $AccessorS
+  copy_addr %0 to [init] %2
+  %4 = function_ref @nonmutatingMutateAccessor : $@convention(method) (@in_guaranteed AccessorS) -> @inout Int
+  %5 = apply %4(%2) : $@convention(method) (@in_guaranteed AccessorS) -> @inout Int
+  store %1 to [trivial] %5
+  destroy_addr %2
+  dealloc_stack %2
+  %9 = struct_element_addr %0, #AccessorS.i
+  %10 = load [trivial] %9
+  return %10
+}
+
+// The load through the borrow accessor result is outside the borrow scope of the source's base.
+//
+// CHECK-LABEL: sil [ossa] @borrow_accessor_result_used_outside_source_borrow :
+// CHECK:         alloc_stack $AccessorS
+// CHECK:         copy_addr {{%[0-9]+}} to [init]
+// CHECK-LABEL: } // end sil function 'borrow_accessor_result_used_outside_source_borrow'
+sil [ossa] @borrow_accessor_result_used_outside_source_borrow : $@convention(thin) (@owned AccessorK) -> Int {
+bb0(%0 : @owned $AccessorK):
+  %1 = begin_borrow %0
+  %2 = ref_element_addr %1, #AccessorK.s
+  %3 = alloc_stack $AccessorS
+  copy_addr %2 to [init] %3
+  %5 = function_ref @readonlyBorrowAccessorAddr : $@convention(method) (@in_guaranteed AccessorS) -> @guaranteed_address Int
+  %6 = apply %5(%3) : $@convention(method) (@in_guaranteed AccessorS) -> @guaranteed_address Int
+  end_borrow %1
+  destroy_value %0
+  %9 = load [trivial] %6
+  destroy_addr %3
+  dealloc_stack %3
+  return %9
+}
+
+// The temporary is passed to a borrow accessor, so it is kept, even though the projection of the result after the
+// source's borrow scope is dead.
+//
+// CHECK-LABEL: sil [ossa] @borrow_accessor_result_dead_projection :
+// CHECK:         alloc_stack $AccessorS
+// CHECK:         copy_addr {{%[0-9]+}} to [init]
+// CHECK-LABEL: } // end sil function 'borrow_accessor_result_dead_projection'
+sil [ossa] @borrow_accessor_result_dead_projection : $@convention(thin) (@guaranteed AccessorK) -> Int {
+bb0(%0 : @guaranteed $AccessorK):
+  %1 = begin_borrow %0
+  %2 = ref_element_addr %1, #AccessorK.s
+  %3 = alloc_stack $AccessorS
+  copy_addr %2 to [init] %3
+  %5 = function_ref @readonlyBorrowAccessorAddr : $@convention(method) (@in_guaranteed AccessorS) -> @guaranteed_address Int
+  %6 = apply %5(%3) : $@convention(method) (@in_guaranteed AccessorS) -> @guaranteed_address Int
+  %7 = load [trivial] %6
+  end_borrow %1
+  %9 = struct_element_addr %6, #Int._value
+  destroy_addr %3
+  dealloc_stack %3
+  return %7
+}
+
+sil @borrowAccessorAddrNE : $@convention(method) (@guaranteed PointerNE) -> @guaranteed_address Optional<Klass>
+
+// The borrow accessor result address is only valid within the lifetime of the accessor's self, even if
+// self is only non-trivial because it is non-Escapable.
+//
+// CHECK-LABEL: sil [ossa] @borrow_accessor_result_used_after_nonescapable_self_destroy :
+// CHECK:         [[A:%.*]] = apply
+// CHECK:         load [copy] [[A]]
+// CHECK:         destroy_value
+// CHECK:         alloc_stack $Optional<Klass>
+// CHECK-LABEL: } // end sil function 'borrow_accessor_result_used_after_nonescapable_self_destroy'
+sil [ossa] @borrow_accessor_result_used_after_nonescapable_self_destroy : $@convention(thin) (@in_guaranteed PointerNE) -> Bool {
+bb0(%0 : $*PointerNE):
+  %1 = load [copy] %0
+  %2 = function_ref @borrowAccessorAddrNE : $@convention(method) (@guaranteed PointerNE) -> @guaranteed_address Optional<Klass>
+  %3 = apply %2(%1) : $@convention(method) (@guaranteed PointerNE) -> @guaranteed_address Optional<Klass>
+  %4 = load [copy] %3
+  destroy_value %1
+  %6 = alloc_stack $Optional<Klass>
+  store %4 to [init] %6
+  %8 = load_borrow %6
+  switch_enum %8, case #Optional.some!enumelt: bb1, case #Optional.none!enumelt: bb2
+
+bb1(%10 : @guaranteed $Klass):
+  end_borrow %8
+  %12 = integer_literal $Builtin.Int1, -1
+  br bb3(%12)
+
+bb2:
+  end_borrow %8
+  %15 = integer_literal $Builtin.Int1, 0
+  br bb3(%15)
+
+bb3(%17 : $Builtin.Int1):
+  %18 = struct $Bool (%17)
+  destroy_addr %6
+  dealloc_stack %6
+  return %18
+}
+
+// CHECK-LABEL: sil [ossa] @borrow_accessor_result_used_after_nonescapable_self_end_borrow :
+// CHECK:         [[A:%.*]] = apply
+// CHECK:         load [copy] [[A]]
+// CHECK:         end_borrow
+// CHECK:         alloc_stack $Optional<Klass>
+// CHECK-LABEL: } // end sil function 'borrow_accessor_result_used_after_nonescapable_self_end_borrow'
+sil [ossa] @borrow_accessor_result_used_after_nonescapable_self_end_borrow : $@convention(thin) (@in_guaranteed PointerNE) -> @owned Optional<Klass> {
+bb0(%0 : $*PointerNE):
+  %1 = load_borrow %0
+  %2 = function_ref @borrowAccessorAddrNE : $@convention(method) (@guaranteed PointerNE) -> @guaranteed_address Optional<Klass>
+  %3 = apply %2(%1) : $@convention(method) (@guaranteed PointerNE) -> @guaranteed_address Optional<Klass>
+  %4 = load [copy] %3
+  end_borrow %1
+  %6 = alloc_stack $Optional<Klass>
+  store %4 to [init] %6
+  %8 = load [copy] %6
+  destroy_addr %6
+  dealloc_stack %6
+  return %8
+}

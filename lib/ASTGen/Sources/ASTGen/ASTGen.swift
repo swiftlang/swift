@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2022-2023 Apple Inc. and the Swift project authors
+// Copyright (c) 2022-2025 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -41,6 +41,11 @@ struct ASTGenVisitor {
 
   let configuredRegions: ConfiguredRegions
 
+  /// Where to record the function bodies and member lists that are built on
+  /// demand rather than as part of generating the declaration, or `nil` if
+  /// everything is built right away; see `DelayedBodies.swift`.
+  let delayedRegions: DelayedRegions?
+
   fileprivate let allocator: SwiftSyntax.BumpPtrAllocator = .init(initialSlabSize: 256)
 
   init(
@@ -48,13 +53,15 @@ struct ASTGenVisitor {
     sourceBuffer: UnsafeBufferPointer<UInt8>,
     declContext: BridgedDeclContext,
     astContext: BridgedASTContext,
-    configuredRegions: ConfiguredRegions
+    configuredRegions: ConfiguredRegions,
+    delayedRegions: DelayedRegions? = nil
   ) {
     self.diagnosticEngine = diagnosticEngine
     self.base = sourceBuffer
     self.declContext = declContext
     self.ctx = astContext
     self.configuredRegions = configuredRegions
+    self.delayedRegions = delayedRegions
   }
 
   func generate(sourceFile node: SourceFileSyntax) -> [BridgedASTNode] {
@@ -84,9 +91,9 @@ struct ASTGenVisitor {
       if !declContext.parentSourceFile.isScriptMode {
         switch astNode.kind {
         case .stmt:
-          self.diagnose(.illegalTopLevelStmt(node))
+          self.diagnose(.illegalTopLevelStmt, at: node)
         case .expr:
-          self.diagnose(.illegalTopLevelExpr(node))
+          self.diagnose(.illegalTopLevelExpr, at: node)
         case .decl:
           fatalError("unreachable")
         }
@@ -177,12 +184,12 @@ struct ASTGenVisitor {
 }
 
 extension ASTGenVisitor {
-  /// Obtains a bridged, `ASTContext`-owned "identifier".
+  /// Obtains a `ASTContext`-owned "identifier".
   ///
-  /// If the token text is `_`, return an empty identifier. If the token is an
+  /// If the token text is `_`, returns an empty identifier. If the token is an
   /// escaped identifier, backticks are stripped.
   @inline(__always)
-  func generateIdentifier(_ token: TokenSyntax) -> BridgedIdentifier {
+  func generateIdentifier(_ token: TokenSyntax) -> Identifier {
     if token.rawTokenKind == .wildcard {
       return nil
     }
@@ -193,32 +200,33 @@ extension ASTGenVisitor {
     return self.ctx.getIdentifier(text.bridged)
   }
 
-  /// Obtains a bridged, `ASTContext`-owned "identifier".
+  /// Obtains a `ASTContext`-owned "identifier".
   ///
-  /// If the `token` text is `nil`, return an empty identifier.
+  /// If the `token` text is `nil`, returns an empty identifier.
   @inline(__always)
-  func generateIdentifier(_ token: TokenSyntax?) -> BridgedIdentifier {
+  func generateIdentifier(_ token: TokenSyntax?) -> Identifier {
     token.map(generateIdentifier(_:)) ?? nil
   }
 
-  /// Obtains the start location of the node excluding leading trivia in the
+  /// Obtains the C++ start location of the node excluding leading trivia in the
   /// source buffer.
   @inline(__always)
-  func generateSourceLoc(_ node: some SyntaxProtocol) -> BridgedSourceLoc {
-    BridgedSourceLoc(at: node.positionAfterSkippingLeadingTrivia, in: self.base)
+  func generateSourceLoc(_ node: some SyntaxProtocol) -> SourceLoc {
+    SourceLoc(at: node.positionAfterSkippingLeadingTrivia, in: self.base)
   }
 
-  /// Obtains the start location of the node excluding leading trivia in the
+  /// Obtains the C++ start location of the node excluding leading trivia in the
   /// source buffer. If the `node` is nil returns an invalid source location.
   @inline(__always)
-  func generateSourceLoc(_ node: (some SyntaxProtocol)?) -> BridgedSourceLoc {
+  func generateSourceLoc(_ node: (some SyntaxProtocol)?) -> SourceLoc {
     node.map(generateSourceLoc(_:)) ?? nil
   }
 
-  /// Obtains a pair of bridged identifier and the bridged source location.
+  /// Obtains a pair of an `ASTContext`-owned identifier and a C++ source
+  /// location from `token`.
   @inline(__always)
   func generateIdentifierAndSourceLoc(_ token: TokenSyntax) -> (
-    identifier: BridgedIdentifier, sourceLoc: BridgedSourceLoc
+    identifier: Identifier, sourceLoc: SourceLoc
   ) {
     return (
       self.generateIdentifier(token),
@@ -226,12 +234,13 @@ extension ASTGenVisitor {
     )
   }
 
-  /// Obtains a pair of bridged identifier and the bridged source location.
+  /// Obtains a pair of an `ASTContext`-owned identifier and a C++ source
+  /// location from `token`.
   /// If `token` is `nil`, returns a pair of an empty identifier and an invalid
   /// source location.
   @inline(__always)
   func generateIdentifierAndSourceLoc(_ token: TokenSyntax?) -> (
-    identifier: BridgedIdentifier, sourceLoc: BridgedSourceLoc
+    identifier: Identifier, sourceLoc: SourceLoc
   ) {
     token.map(generateIdentifierAndSourceLoc(_:)) ?? (nil, nil)
   }
@@ -245,55 +254,136 @@ extension ASTGenVisitor {
     )
   }
 
-  /// Obtains bridged token source range from a pair of token nodes.
+  /// Obtains the bridged declaration based name and bridged source location from a token.
+  func generateDeclBaseName(_ token: TokenSyntax) -> (baseName: DeclBaseName, sourceLoc: SourceLoc) {
+    let baseName: DeclBaseName
+    switch token.keywordKind {
+    case .`init`:
+      baseName = .createConstructor()
+    case .deinit:
+      baseName = .createDestructor()
+    case .subscript:
+      baseName = .createSubscript()
+    default:
+      baseName = .init(self.generateIdentifier(token))
+    }
+    let baseNameLoc = self.generateSourceLoc(token)
+    return (baseName, baseNameLoc)
+  }
+
+  /// Obtains the bridged module name and bridged source location from a module selector.
+  func generateModuleSelector(_ node: ModuleSelectorSyntax?) -> (moduleName: Identifier, sourceLoc: SourceLoc) {
+    let moduleName = self.self.generateIdentifierAndSourceLoc(node?.moduleName)
+    return (moduleName: moduleName.identifier, sourceLoc: moduleName.sourceLoc)
+  }
+
+  func generateDeclNameRef(
+    moduleSelector: ModuleSelectorSyntax?,
+    baseName: TokenSyntax,
+    arguments: DeclNameArgumentsSyntax? = nil
+  ) -> (name: BridgedDeclNameRef, loc: BridgedDeclNameLoc) {
+    let moduleSelectorLoc = self.generateModuleSelector(moduleSelector)
+    let baseNameLoc = self.generateDeclBaseName(baseName)
+
+    // Create the name itself.
+    let nameRef: BridgedDeclNameRef
+    if let arguments {
+      let bridgedLabels: BridgedArrayRef
+      if arguments.arguments.isEmpty {
+        bridgedLabels = BridgedArrayRef()
+      } else {
+        let labels = arguments.arguments.lazy.map {
+          self.generateIdentifier($0.name)
+        }
+        bridgedLabels = labels.bridgedArray(in: self)
+      }
+      nameRef = .createParsed(
+        self.ctx,
+        moduleSelector: moduleSelectorLoc.moduleName,
+        baseName: baseNameLoc.baseName,
+        argumentLabels: bridgedLabels
+      )
+    } else {
+      nameRef = .createParsed(self.ctx, moduleSelector: moduleSelectorLoc.moduleName, baseName: baseNameLoc.baseName)
+    }
+
+    // Create the location. Complication: if the argument list has no labels, the paren locs aren't provided either.
+    // FIXME: This is silly but I'm pretty sure it's load-bearing.
+    let nameLoc: BridgedDeclNameLoc
+    if let arguments, !arguments.arguments.isEmpty {
+      let labelLocs = arguments.arguments.lazy.map {
+        self.generateSourceLoc($0.name)
+      }
+      let bridgedLabelLocs = labelLocs.bridgedArray(in: self)
+
+      nameLoc = .createParsed(
+        self.ctx,
+        moduleSelectorLoc: moduleSelectorLoc.sourceLoc,
+        baseNameLoc: baseNameLoc.sourceLoc,
+        lParenLoc: self.generateSourceLoc(arguments.leftParen),
+        argumentLabelLocs: bridgedLabelLocs,
+        rParenLoc: self.generateSourceLoc(arguments.rightParen)
+      )
+    } else {
+      nameLoc = .createParsed(
+        self.ctx,
+        moduleSelectorLoc: moduleSelectorLoc.sourceLoc,
+        baseNameLoc: baseNameLoc.sourceLoc
+      )
+    }
+
+    return (name: nameRef, loc: nameLoc)
+  }
+
+  /// Obtains a C++ source range from a pair of token nodes.
   @inline(__always)
-  func generateSourceRange(start: TokenSyntax, end: TokenSyntax) -> BridgedSourceRange {
-    BridgedSourceRange(
+  func generateSourceRange(start: TokenSyntax, end: TokenSyntax) -> SourceRange {
+    .init(
       start: self.generateSourceLoc(start),
       end: self.generateSourceLoc(end)
     )
   }
 
-  /// Obtains bridged token source range of a syntax node.
+  /// Obtains the C++ source range of a syntax node.
   @inline(__always)
-  func generateSourceRange(_ node: some SyntaxProtocol) -> BridgedSourceRange {
+  func generateSourceRange(_ node: some SyntaxProtocol) -> SourceRange {
     guard let start = node.firstToken(viewMode: .sourceAccurate) else {
-      return BridgedSourceRange(start: nil, end: nil)
+      return .init()
     }
     return generateSourceRange(start: start, end: node.lastToken(viewMode: .sourceAccurate)!)
   }
 
-  /// Obtains bridged token source range of a syntax node.
+  /// Obtains the C++ source range of a syntax node.
   @inline(__always)
-  func generateSourceRange(_ node: (some SyntaxProtocol)?) -> BridgedSourceRange {
+  func generateSourceRange(_ node: (some SyntaxProtocol)?) -> SourceRange {
     guard let node = node else {
-      return BridgedSourceRange(start: nil, end: nil)
+      return .init()
     }
     return generateSourceRange(node)
   }
 
-  /// Obtains bridged token source range for a syntax node.
-  /// Unlike `generateSourceRange(_:)`, this correctly emulates the string/regex literal token SourceLoc in AST.
-  func generateImplicitBraceRange(_ node: some SyntaxProtocol) -> BridgedSourceRange {
+  /// Obtains the C++ source range of a syntax node.
+  /// Unlike `generateSourceRange(_:)`, this correctly emulates the string/regex literal token `SourceLoc` in AST.
+  func generateImplicitBraceRange(_ node: some SyntaxProtocol) -> SourceRange {
     let loc = self.generateSourceLoc(node)
     if let endTok = node.lastToken(viewMode: .sourceAccurate) {
       switch endTok.parent?.kind {
       case .stringLiteralExpr, .regexLiteralExpr:
         // string/regex literal are single token in AST.
-        return BridgedSourceRange(start:loc, end: self.generateSourceLoc(endTok.parent))
+        return .init(start: loc, end: self.generateSourceLoc(endTok.parent))
       default:
-        return BridgedSourceRange(start:loc, end: self.generateSourceLoc(endTok))
+        return .init(start: loc, end: self.generateSourceLoc(endTok))
       }
     } else {
-      return BridgedSourceRange(start:loc, end: loc)
+      return .init(start:loc, end: loc)
     }
   }
 
-  /// Obtains bridged character source range.
+  /// Obtains a C++ character source range.
   @inline(__always)
-  func generateCharSourceRange(start: AbsolutePosition, length: SourceLength) -> BridgedCharSourceRange {
-    BridgedCharSourceRange(
-      start: BridgedSourceLoc(at: start, in: self.base),
+  func generateCharSourceRange(start: AbsolutePosition, length: SourceLength) -> CharSourceRange {
+    .init(
+      start: SourceLoc(at: start, in: self.base),
       byteLength: UInt32(length.utf8Length)
     )
   }
@@ -471,6 +561,7 @@ public func buildTopLevelASTNodes(
   dc: BridgedDeclContext,
   attachedDecl: BridgedNullableDecl,
   ctx: BridgedASTContext,
+  delayFunctionBodies: CInt,
   outputContext: UnsafeMutableRawPointer,
   callback: @convention(c) (BridgedASTNode, UnsafeMutableRawPointer) -> Void
 ) {
@@ -480,7 +571,8 @@ public func buildTopLevelASTNodes(
     sourceBuffer: sourceFile.pointee.buffer,
     declContext: dc,
     astContext: ctx,
-    configuredRegions: sourceFile.pointee.configuredRegions(astContext: ctx)
+    configuredRegions: sourceFile.pointee.configuredRegions(astContext: ctx),
+    delayedRegions: delayFunctionBodies != 0 ? sourceFile.pointee.delayedRegions : nil
   )
 
   switch sourceFile.pointee.syntax.as(SyntaxEnum.self) {
@@ -514,6 +606,106 @@ public func buildTopLevelASTNodes(
     fatalError("invalid syntax for a source file")
   }
 
-  // Diagnose any errors from evaluating #ifs.
-  visitor.diagnoseAll(visitor.configuredRegions.diagnostics)
+  // Diagnose any errors from evaluating #ifs. Those inside a body that is built
+  // on demand are held back until the body is.
+  var configDiagnostics = visitor.configuredRegions.diagnostics
+  if delayFunctionBodies != 0 {
+    sourceFile.pointee.holdBackDelayedDiagnostics(&configDiagnostics)
+  }
+  visitor.diagnoseAll(configDiagnostics)
+}
+
+/// Whether the given attribute list contains an '@main'-style attribute.
+private func hasMainTypeAttr(
+  _ attributes: AttributeListSyntax,
+  configuredRegions: ConfiguredRegions
+) -> Bool {
+  attributes.contains { element in
+    switch element {
+    case .ifConfigDecl(let ifConfigDecl):
+      guard let activeClause = configuredRegions.activeClause(for: ifConfigDecl),
+        let activeElements = activeClause.elements?.as(AttributeListSyntax.self)
+      else {
+        return false
+      }
+      return hasMainTypeAttr(activeElements, configuredRegions: configuredRegions)
+
+    case .attribute(let attribute):
+      guard let identTy = attribute.attributeName.as(IdentifierTypeSyntax.self),
+        identTy.moduleSelector == nil
+      else {
+        return false
+      }
+      let kind = BridgedOptionalDeclAttrKind(from: identTy.name.rawText.bridged)
+      guard kind.hasValue else {
+        return false
+      }
+      switch kind.value {
+      case .MainType, .NSApplicationMain, .UIApplicationMain:
+        return true
+      default:
+        return false
+      }
+    }
+  }
+}
+
+private final class MainTypeDeclFinder: SyntaxAnyVisitor {
+  let configuredRegions: ConfiguredRegions
+  var foundMainTypeDecl = false
+
+  init(configuredRegions: ConfiguredRegions) {
+    self.configuredRegions = configuredRegions
+    super.init(viewMode: .sourceAccurate)
+  }
+
+  override func visitAny(_ node: Syntax) -> SyntaxVisitorContinueKind {
+    if foundMainTypeDecl {
+      return .skipChildren
+    }
+
+    if let ifConfigDecl = node.as(IfConfigDeclSyntax.self) {
+      if let activeElements = configuredRegions.activeClause(for: ifConfigDecl)?.elements {
+        self.walk(activeElements)
+      }
+      return .skipChildren
+    }
+
+    if let declGroup = node.asProtocol(DeclGroupSyntax.self),
+      hasMainTypeAttr(declGroup.attributes, configuredRegions: configuredRegions)
+    {
+      foundMainTypeDecl = true
+      return .skipChildren
+    }
+
+    return .visitChildren
+  }
+}
+
+/// Whether the given code block items declare a type annotated with an
+/// '@main'-style attribute.
+private func hasMainTypeDecl(
+  _ items: CodeBlockItemListSyntax,
+  configuredRegions: ConfiguredRegions
+) -> Bool {
+  let finder = MainTypeDeclFinder(configuredRegions: configuredRegions)
+  finder.walk(items)
+  return finder.foundMainTypeDecl
+}
+
+/// Determine whether the given source file declares a top-level type annotated
+/// with an '@main'-style attribute.
+@_cdecl("swift_ASTGen_sourceFileHasMainTypeDecl")
+public func sourceFileHasMainTypeDecl(
+  astContext: BridgedASTContext,
+  sourceFilePtr: UnsafeMutableRawPointer
+) -> Bool {
+  let sourceFile = sourceFilePtr.bindMemory(to: ExportedSourceFile.self, capacity: 1)
+  guard let node = sourceFile.pointee.syntax.as(SourceFileSyntax.self) else {
+    return false
+  }
+  return hasMainTypeDecl(
+    node.statements,
+    configuredRegions: sourceFile.pointee.configuredRegions(astContext: astContext)
+  )
 }

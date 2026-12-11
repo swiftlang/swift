@@ -66,6 +66,14 @@ DefaultArgTestSuite.test("func with non-trailing argument") {
   expectEqual(11, t1)
 }
 
+DefaultArgTestSuite.test("func with unnamed argument") {
+  let t0 = takesUnnamedParam()
+  expectEqual(456, t0)
+
+  let t1 = takesUnnamedParam(321)
+  expectEqual(456, t1)
+}
+
 DefaultArgTestSuite.test("method with integer parameter") {
   let s = HasMethodWithDefaultArg()
   let z0 = s.isZero()
@@ -75,17 +83,15 @@ DefaultArgTestSuite.test("method with integer parameter") {
   expectTrue(z1)
 }
 
-// TODO: support default args of constructors
-// (https://github.com/apple/swift/issues/70124)
 DefaultArgTestSuite.test("constructor with integer parameter") {
   let a = HasCtorWithDefaultArg(1, 2, 3)
   expectEqual(a.value, 6)
 
-//  let b = HasCtorWithDefaultArg(1, 2)
-//  expectEqual(b.value, 126)
+  let b = HasCtorWithDefaultArg(1, 2)
+  expectEqual(b.value, 126)
 
-//  let c = HasCtorWithDefaultArg(1)
-//  expectEqual(c.value, 580)
+  let c = HasCtorWithDefaultArg(1)
+  expectEqual(c.value, 580)
 }
 
 DefaultArgTestSuite.test("method in a templated class") {
@@ -114,6 +120,37 @@ DefaultArgTestSuite.test("derived method with integer parameter") {
 
   let z3 = s1.isZero(0)
   expectTrue(z3)
+}
+
+DefaultArgTestSuite.test("virtual method of a foreign reference type") {
+  let s = getFRTWithVirtualMethod()!
+  expectEqual(105, s.sum(1))
+  expectEqual(102, s.sum(1, 2))
+  expectEqual(42, s.getValue())
+  expectNil(s.getStr())
+  expectEqual(105, s.nonVirtualSum(1))
+  expectEqual(1, s.overridden())
+}
+
+DefaultArgTestSuite.test("derived virtual method of a foreign reference type") {
+  let s = getDerivedFromFRTWithVirtualMethod()!
+  expectEqual(105, s.sum(1))
+  expectEqual(42, s.getValue())
+  expectEqual(1002, s.overridden())
+
+  let b = getDerivedFromFRTWithVirtualMethodAsBase()!
+  expectEqual(1001, b.overridden())
+}
+
+DefaultArgTestSuite.test("virtual method of a templated foreign reference type") {
+  let s = getTemplatedFRTWithVirtualMethod()!
+  expectEqual(5, s.dependent())
+  expectEqual(3, s.dependent(3))
+  expectEqual(7, s.nonDependent())
+
+  let d = getDerivedFromTemplatedFRTWithVirtualMethod()!
+  expectEqual(5, d.dependent())
+  expectEqual(7, d.nonDependent())
 }
 
 DefaultArgTestSuite.test("derived method from a templated class") {

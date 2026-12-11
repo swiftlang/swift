@@ -13,7 +13,6 @@
 #include "ImporterImpl.h"
 #include "swift/AST/ImportCache.h"
 #include "swift/AST/Module.h"
-#include "swift/Basic/Assertions.h"
 
 using namespace swift;
 
@@ -204,11 +203,6 @@ void ClangImporter::Implementation::lookupTypeDeclDWARF(
   }
 }
 
-void ClangImporter::setDWARFImporterDelegate(DWARFImporterDelegate &delegate) {
+void ClangImporter::setDWARFImporterDelegate(DWARFImporterDelegate *delegate) {
   Impl.setDWARFImporterDelegate(delegate);
-}
-
-void ClangImporter::Implementation::setDWARFImporterDelegate(
-    DWARFImporterDelegate &delegate) {
-  DWARFImporter = &delegate;
 }

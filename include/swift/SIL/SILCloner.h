@@ -19,6 +19,7 @@
 
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/GenericEnvironment.h"
+#include "swift/AST/InFlightSubstitution.h"
 #include "swift/AST/LocalArchetypeRequirementCollector.h"
 #include "swift/AST/ProtocolConformance.h"
 #include "swift/SIL/BasicBlockUtils.h"
@@ -34,11 +35,14 @@ namespace swift {
 struct SubstitutionMapWithLocalArchetypes {
   std::optional<SubstitutionMap> SubsMap;
   llvm::DenseMap<GenericEnvironment *, GenericEnvironment *> LocalArchetypeSubs;
+  llvm::DenseMap<GenericEnvironment *, SubstitutionMap>
+      ConcreteLocalArchetypeSubs;
   GenericSignature BaseGenericSig;
   llvm::ArrayRef<GenericEnvironment *> CapturedEnvs;
 
   bool hasLocalArchetypes() const {
-    return !LocalArchetypeSubs.empty() || !CapturedEnvs.empty();
+    return !LocalArchetypeSubs.empty() || !CapturedEnvs.empty() ||
+           !ConcreteLocalArchetypeSubs.empty();
   }
 
   SubstitutionMapWithLocalArchetypes() {}
@@ -47,6 +51,14 @@ struct SubstitutionMapWithLocalArchetypes {
   Type operator()(SubstitutableType *type) {
     if (auto *local = dyn_cast<LocalArchetypeType>(type)) {
       auto *origEnv = local->getGenericEnvironment();
+
+      // Check for concrete pack element substitution from eliminated
+      // open_pack_element instructions.
+      auto concreteIt = ConcreteLocalArchetypeSubs.find(origEnv);
+      if (concreteIt != ConcreteLocalArchetypeSubs.end()) {
+        auto interfaceTy = local->getInterfaceType();
+        return interfaceTy.subst(concreteIt->second);
+      }
 
       // Special handling of captured environments, which don't appear in
       // LocalArchetypeSubs. This only happens with the LocalArchetypeTransform
@@ -71,7 +83,7 @@ struct SubstitutionMapWithLocalArchetypes {
       auto *newEnv = found->second;
 
       auto interfaceTy = local->getInterfaceType();
-      return newEnv->mapTypeIntoContext(interfaceTy);
+      return newEnv->mapTypeIntoEnvironment(interfaceTy);
     }
 
     if (SubsMap)
@@ -86,17 +98,25 @@ struct SubstitutionMapWithLocalArchetypes {
     if (origType->is<LocalArchetypeType>())
       return swift::lookupConformance(origType.subst(IFS), proto);
 
-    if (origType->is<PrimaryArchetypeType>() ||
-        origType->is<PackArchetypeType>())
-      origType = origType->mapTypeOutOfContext();
-
     if (SubsMap) {
+      if (origType->is<PrimaryArchetypeType>() ||
+          origType->is<PackArchetypeType>()) {
+        origType = origType->mapTypeOutOfEnvironment();
+      }
+
       return SubsMap->lookupConformance(
         origType->getCanonicalType(), proto);
     }
 
-    return ProtocolConformanceRef::forAbstract(
-      origType.subst(IFS), proto);
+    // If IFS has an active pack expansion, then substituting a
+    // PackArchetypeType could cause a PackElementType to be introduced,
+    // possibly erroneously. ProtocolConformanceRef::forAbstract cannot handle
+    // PackElementType types, so set the PreservePackExpansionLevel flag
+    // prevents this.
+    //
+    // TODO: Rework handling of pack type level to make this flag unnecessary.
+    InFlightSubstitution::OptionsAdjustmentScope saveOptions(IFS, SubstFlags::PreservePackExpansionLevel);
+    return ProtocolConformanceRef::forAbstract(origType.subst(IFS), proto);
   }
 
   void dump(llvm::raw_ostream &out) const {
@@ -123,7 +143,6 @@ template<typename ImplClass>
 class SILCloner : protected SILInstructionVisitor<ImplClass> {
   friend class SILVisitorBase<ImplClass>;
   friend class SILInstructionVisitor<ImplClass>;
-
 
 protected:
   /// MARK: Context shared with CRTP extensions.
@@ -177,7 +196,7 @@ public:
   void setTrackingList(SmallVectorImpl<SILInstruction*> *II) {
     getBuilder().setTrackingList(II);
   }
-  
+
   SmallVectorImpl<SILInstruction*> *getTrackingList() {
     return getBuilder().getTrackingList();
   }
@@ -216,6 +235,8 @@ public:
                          ArrayRef<SILValue> entryArgs,
                          bool replaceOriginalFunctionInPlace = false);
 
+  void cloneFunctionBody(SILFunction *F);
+
   /// Clone all blocks in this function and all instructions in those
   /// blocks.
   ///
@@ -247,8 +268,9 @@ public:
   /// override the implementation via `postProcess`.
   void recordClonedInstruction(SILInstruction *Orig, SILInstruction *Cloned) {
     asImpl().postProcess(Orig, Cloned);
-    assert((!Orig->getDebugScope() || Cloned->getDebugScope() ||
-            Builder.isInsertingIntoGlobal())
+    ASSERT((!Orig->getDebugScope() || Cloned->getDebugScope() ||
+            Builder.isInsertingIntoGlobal() ||
+            Builder.isInsertingIntoDebugReconstructionBlock())
            && "cloned instruction dropped debug scope");
   }
 
@@ -269,7 +291,16 @@ public:
            == To->getGenericSignature().getPointer());
 
     auto result = Functor.LocalArchetypeSubs.insert(std::make_pair(From, To));
-    assert(result.second);
+    ASSERT(result.second);
+    (void)result;
+  }
+
+  /// Register a concrete type mapping for local archetypes from an opened
+  /// element environment that is being eliminated.
+  void registerConcreteLocalArchetypeMapping(GenericEnvironment *origEnv,
+                                             SubstitutionMap subs) {
+    auto result = Functor.ConcreteLocalArchetypeSubs.insert({origEnv, subs});
+    ASSERT(result.second);
     (void)result;
   }
 
@@ -282,6 +313,15 @@ public:
 
   SILLocation getOpLocation(SILLocation Loc) {
     return asImpl().remapLocation(Loc);
+  }
+
+  /// Remap a per-argument SILLocation taken from an apply instruction.
+  /// \p argIdx identifies which argument the location is attached to so
+  /// inliner-style subclasses can correlate it with a parameter binding
+  /// site if they need to. Default behaviour is identical to
+  /// `getOpLocation`.
+  SILLocation getOpArgumentLocation(SILLocation Loc, unsigned argIdx) {
+    return asImpl().remapArgumentLocation(Loc, argIdx);
   }
 
   const SILDebugScope *getOpScope(const SILDebugScope *DS) {
@@ -323,7 +363,7 @@ public:
   /// corresponding structural index in the remapped pack type.
   unsigned getOpStructuralPackIndex(CanPackType origPackType,
                                     unsigned origIndex) {
-    assert(origIndex < origPackType->getNumElements());
+    ASSERT(origIndex <= origPackType->getNumElements());
     unsigned newIndex = 0;
     for (unsigned i = 0; i != origIndex; ++i) {
       auto origComponentType = origPackType.getElementType(i);
@@ -394,11 +434,12 @@ public:
     // All of the packs expanded to scalars.  We should've short-circuited
     // if we ever saw a second or labeled scalar, so all we need to test
     // is whether we have exactly one scalar.
-    assert(numScalarElements <= 1);
+    ASSERT(numScalarElements <= 1);
     return numScalarElements == 1;
   }
 
   void remapRootOpenedType(CanExistentialArchetypeType archetypeTy) {
+    auto &ctx = archetypeTy->getASTContext();
     auto *origEnv = archetypeTy->getGenericEnvironment();
 
     auto genericSig = origEnv->getGenericSignature();
@@ -407,7 +448,7 @@ public:
 
     auto *newEnv = GenericEnvironment::forOpenedExistential(
         genericSig, existentialTy, getOpSubstitutionMap(subMap),
-        UUID::fromTime());
+        ctx.getNextGenericEnvironmentID());
 
     registerLocalArchetypeRemapping(origEnv, newEnv);
   }
@@ -419,7 +460,14 @@ public:
       return;
     if (VarInfo->Type)
       VarInfo->Type = getOpType(*VarInfo->Type);
-    // Don't remap locations for debug values.
+    // Remap types embedded in the debug info expression, within op_tuple_fragment.
+    for (auto &Elt : VarInfo->DIExpr.elements()) {
+      if (auto Ty = Elt.getAsType()) {
+        Elt = SILDIExprElement::createType(
+            getOpASTType(Ty->getCanonicalType()));
+      }
+    }
+    // Don't remap variable locations.
     if (VarInfo->Scope)
       VarInfo->Scope = getOpScope(VarInfo->Scope);
   }
@@ -493,6 +541,13 @@ protected:
     asImpl().visit(BB->getTerminator());
   }
 
+  /// Clone a debug reconstruction block. By default, this uses a
+  /// DebugBasicBlockCloner.
+  void cloneDebugReconstructionBlock(SILBasicBlock *SrcBB, SILBasicBlock *NewBB);
+
+  /// Clone a debug reconstruction block using this cloner's visit methods.
+  void cloneDebugReconstructionBlockContent(SILBasicBlock *SrcBB, SILBasicBlock *NewBB);
+
   // CFG cloning requires cloneFunction() or cloneReachableBlocks().
   void visitSILBasicBlock(SILFunction *F) = delete;
 
@@ -505,6 +560,14 @@ protected:
   // the result.
 
   SILLocation remapLocation(SILLocation Loc) { return Loc; }
+
+  /// Customisation point for remapping the per-argument location attached
+  /// to apply argument \p argIdx. Defaults to `remapLocation` (identity in
+  /// the base cloner). Subclasses such as the inliner override this to
+  /// re-anchor cross-function locations.
+  SILLocation remapArgumentLocation(SILLocation Loc, unsigned argIdx) {
+    return asImpl().remapLocation(Loc);
+  }
   const SILDebugScope *remapScope(const SILDebugScope *DS) { return DS; }
 
   bool shouldSubstOpaqueArchetypes() const { return false; }
@@ -645,6 +708,21 @@ private:
   void commonFixUp(SILFunction *F);
 };
 
+/// A minimal cloner for debug reconstruction blocks.
+class DebugBasicBlockCloner : public SILCloner<DebugBasicBlockCloner> {
+  friend class SILInstructionVisitor<DebugBasicBlockCloner>;
+public:
+  using SILCloner::cloneDebugReconstructionBlockContent;
+
+  explicit DebugBasicBlockCloner(SILFunction &F)
+      : SILCloner<DebugBasicBlockCloner>(F) {}
+  DebugBasicBlockCloner(SILFunction &F,
+                        const SubstitutionMapWithLocalArchetypes &Subs)
+      : SILCloner<DebugBasicBlockCloner>(F) {
+    Functor = Subs;
+  }
+};
+
 /// A SILBuilder that automatically invokes postprocess on each
 /// inserted instruction.
 template<class SomeSILCloner, unsigned N = 4>
@@ -737,14 +815,14 @@ template <typename ImplClass>
 void SILCloner<ImplClass>::mapValue(SILValue origValue, SILValue mappedValue) {
   auto iterAndInserted = ValueMap.insert({origValue, mappedValue});
   (void)iterAndInserted;
-  assert(iterAndInserted.second && "Original value already mapped.");
+  ASSERT(iterAndInserted.second && "Original value already mapped.");
 }
 
 template<typename ImplClass>
 SILBasicBlock*
 SILCloner<ImplClass>::remapBasicBlock(SILBasicBlock *BB) {
   SILBasicBlock *MappedBB = BBMap[BB];
-  assert(MappedBB && "Unmapped basic block while cloning?");
+  ASSERT(MappedBB && "Unmapped basic block while cloning?");
   return MappedBB;
 }
 
@@ -752,8 +830,9 @@ template<typename ImplClass>
 void
 SILCloner<ImplClass>::postProcess(SILInstruction *orig,
                                   SILInstruction *cloned) {
-  assert((!orig->getDebugScope() || cloned->getDebugScope() ||
-          Builder.isInsertingIntoGlobal()) &&
+  ASSERT((!orig->getDebugScope() || cloned->getDebugScope() ||
+          Builder.isInsertingIntoGlobal() ||
+          Builder.isInsertingIntoDebugReconstructionBlock()) &&
          "cloned function dropped debug scope");
 
   // It sometimes happens that an instruction with no results gets mapped
@@ -762,9 +841,16 @@ SILCloner<ImplClass>::postProcess(SILInstruction *orig,
   auto origResults = orig->getResults();
   if (origResults.empty()) return;
 
-  // Otherwise, map the results over one-by-one.
   auto clonedResults = cloned->getResults();
-  assert(origResults.size() == clonedResults.size());
+  if (clonedResults.empty()) {
+    // When cloning a store_borrow, we may create a store which does not have
+    // results.
+    ASSERT(isa<StoreBorrowInst>(orig));
+    return;
+  }
+
+  // Otherwise, map the results over one-by-one.
+  ASSERT(origResults.size() == clonedResults.size());
   for (auto i : indices(origResults))
     asImpl().mapValue(origResults[i], clonedResults[i]);
 }
@@ -784,10 +870,10 @@ void SILCloner<ImplClass>::cloneReachableBlocks(
   bool havePrepopulatedFunctionArgs) {
 
   SILFunction *F = startBB->getParent();
-  assert(F == &Builder.getFunction()
+  ASSERT(F == &Builder.getFunction()
          && "cannot clone region across functions.");
-  assert(BBMap.empty() && "This API does not allow clients to map blocks.");
-  assert((havePrepopulatedFunctionArgs || ValueMap.empty()) &&
+  ASSERT(BBMap.empty() && "This API does not allow clients to map blocks.");
+  ASSERT((havePrepopulatedFunctionArgs || ValueMap.empty()) &&
          "Stale ValueMap.");
 
   auto *clonedStartBB = insertAfterBB ? F->createBasicBlockAfter(insertAfterBB)
@@ -815,12 +901,12 @@ void SILCloner<ImplClass>::cloneFunctionBody(SILFunction *F,
                                              ArrayRef<SILValue> entryArgs,
                                              bool replaceOriginalFunctionInPlace) {
 
-  assert((replaceOriginalFunctionInPlace || F != clonedEntryBB->getParent()) &&
+  ASSERT((replaceOriginalFunctionInPlace || F != clonedEntryBB->getParent()) &&
          "Must clone into a new function.");
-  assert(BBMap.empty() && "This API does not allow clients to map blocks.");
-  assert(ValueMap.empty() && "Stale ValueMap.");
+  ASSERT(BBMap.empty() && "This API does not allow clients to map blocks.");
+  ASSERT(ValueMap.empty() && "Stale ValueMap.");
 
-  assert(entryArgs.size() == F->getArguments().size());
+  ASSERT(entryArgs.size() == F->getArguments().size());
   for (unsigned i = 0, e = entryArgs.size(); i != e; ++i)
     ValueMap[F->getArgument(i)] = entryArgs[i];
 
@@ -835,11 +921,38 @@ void SILCloner<ImplClass>::cloneFunctionBody(SILFunction *F,
 }
 
 template <typename ImplClass>
+void SILCloner<ImplClass>::cloneFunctionBody(SILFunction *F) {
+  ASSERT(!Builder.getFunction().empty() && "Expect the entry block to already be created");
+
+  ASSERT(F != &Builder.getFunction() && "Must clone into a new function.");
+  ASSERT(BBMap.empty() && "This API does not allow clients to map blocks.");
+
+  SILBasicBlock *clonedEntryBB = Builder.getFunction().getEntryBlock();
+  BBMap.insert(std::make_pair(&*F->begin(), clonedEntryBB));
+
+  Builder.setInsertionPoint(clonedEntryBB);
+
+  // This will layout all newly cloned blocks immediate after clonedEntryBB.
+  visitBlocksDepthFirst(&*F->begin());
+
+  commonFixUp(F);
+}
+
+template <typename ImplClass>
 void SILCloner<ImplClass>::cloneFunction(SILFunction *origF) {
   SILFunction *newF = &Builder.getFunction();
+  if (!newF->empty()) {
+    cloneFunctionBody(origF);
+    return;
+  }
 
   auto *newEntryBB = newF->createBasicBlock();
-  newEntryBB->cloneArgumentList(origF->getEntryBlock());
+
+  for (auto *funcArg : origF->begin()->getSILFunctionArguments()) {
+    auto *newArg = newEntryBB->insertFunctionArgument(newEntryBB->getNumArguments(),
+      asImpl().remapType(funcArg->getType()), funcArg->getOwnershipKind(), funcArg->getDecl());
+    newArg->copyFlags(funcArg);
+  }
 
   // Copy the new entry block arguments into a separate vector purely to
   // resolve the type mismatch between SILArgument* and SILValue.
@@ -855,23 +968,12 @@ template <typename ImplClass>
 void SILCloner<ImplClass>::cloneFunctionBody(
     SILFunction *F, SILBasicBlock *clonedEntryBB, ArrayRef<SILValue> entryArgs,
     llvm::function_ref<SILValue(SILValue)> entryArgIndexToOldArgIndex) {
-  assert(F != clonedEntryBB->getParent() && "Must clone into a new function.");
-  assert(BBMap.empty() && "This API does not allow clients to map blocks.");
-  assert(ValueMap.empty() && "Stale ValueMap.");
-
-  assert(entryArgs.size() == F->getArguments().size());
+  ASSERT(ValueMap.empty() && "Stale ValueMap.");
+  ASSERT(entryArgs.size() == F->getArguments().size());
   for (unsigned i = 0, e = entryArgs.size(); i != e; ++i) {
     ValueMap[entryArgIndexToOldArgIndex(entryArgs[i])] = entryArgs[i];
   }
-
-  BBMap.insert(std::make_pair(&*F->begin(), clonedEntryBB));
-
-  Builder.setInsertionPoint(clonedEntryBB);
-
-  // This will layout all newly cloned blocks immediate after clonedEntryBB.
-  visitBlocksDepthFirst(&*F->begin());
-
-  commonFixUp(F);
+  cloneFunctionBody(F);
 }
 
 template<typename ImplClass>
@@ -888,6 +990,25 @@ void SILCloner<ImplClass>::clonePhiArgs(SILBasicBlock *oldBB) {
   }
 }
 
+template <typename ImplClass>
+void SILCloner<ImplClass>::cloneDebugReconstructionBlock(SILBasicBlock *SrcBB,
+                                                SILBasicBlock *NewBB) {
+  // By default, this uses its own cloner, as the debug basic block should
+  // be left untouched by most transformations.
+  DebugBasicBlockCloner cloner(*NewBB->getParent(), Functor);
+  cloner.cloneDebugReconstructionBlockContent(SrcBB, NewBB);
+}
+
+template <typename ImplClass>
+void SILCloner<ImplClass>::cloneDebugReconstructionBlockContent(SILBasicBlock *SrcBB,
+                                                        SILBasicBlock *NewBB) {
+  SavedInsertionPointRAII savedIP(getBuilder(), NewBB);
+  BBMap[SrcBB] = NewBB;
+  clonePhiArgs(SrcBB);
+  asImpl().visitInstructionsInBlock(SrcBB);
+  asImpl().visit(SrcBB->getTerminator());
+}
+
 // This private helper visits BBs in depth-first preorder (only processing
 // blocks on the first visit), mapping newly visited BBs to new BBs and cloning
 // all instructions into the caller.
@@ -895,9 +1016,9 @@ template <typename ImplClass>
 void SILCloner<ImplClass>::visitBlocksDepthFirst(SILBasicBlock *startBB) {
   // The caller clones startBB because it may be a function header, which
   // requires special handling.
-  assert(BBMap.count(startBB) && "The caller must map the first BB.");
+  ASSERT(BBMap.count(startBB) && "The caller must map the first BB.");
 
-  assert(preorderBlocks.empty());
+  ASSERT(preorderBlocks.empty());
 
   // First clone the CFG region.
   //
@@ -951,7 +1072,7 @@ void SILCloner<ImplClass>::visitBlocksDepthFirst(SILBasicBlock *startBB) {
         // This predecessor has multiple successors, so cloning it without
         // cloning its successors would create a critical edge.
         splitEdge(term, succIdx, DomTree);
-        assert(!BBMap.count(BB->getSuccessors()[succIdx]));
+        ASSERT(!BBMap.count(BB->getSuccessors()[succIdx]));
       }
       // Map the successor to a new BB. Layout the cloned blocks in the order
       // they are visited and cloned.
@@ -976,6 +1097,10 @@ void SILCloner<ImplClass>::visitBlocksDepthFirst(SILBasicBlock *startBB) {
   for (auto *origBB : preorderBlocks) {
     // Set the insertion point to the new mapped BB
     getBuilder().setInsertionPoint(BBMap[origBB]);
+    // Use the terminator's mapped scope for any added cleanups or rewritten
+    // terminator.
+    getBuilder().setCurrentDebugScope(
+        getOpScope(origBB->getTerminator()->getDebugScope()));
     asImpl().visitTerminator(origBB);
   }
 }
@@ -986,6 +1111,16 @@ void SILCloner<ImplClass>::commonFixUp(SILFunction *F) {
   // Call any cleanup specific to the CRTP extensions.
   asImpl().preFixUp(F);
 
+  // Every instruction inserted while cloning derives its conventions from the
+  // destination function, so the two forms must already agree. A whole-function
+  // clone gets the form copied when its declaration is created; a partial clone
+  // (e.g. inlining) relies on AddressLowering running before any inliner and
+  // visiting functions bottom-up, so a callee is lowered before its caller is.
+  ASSERT((getBuilder().isInsertingIntoGlobal() ||
+          getBuilder().getFunction().hasLoweredAddresses() ==
+              F->hasLoweredAddresses()) &&
+         "cloning between functions in different address-lowering forms");
+
   // If our source function is in ossa form, but the function into which we are
   // cloning is not in ossa, after we clone, eliminate default arguments.
   if (!getBuilder().hasOwnership() && F->hasOwnership()) {
@@ -994,7 +1129,7 @@ void SILCloner<ImplClass>::commonFixUp(SILFunction *F) {
       if (auto *CCBI = dyn_cast<CheckedCastBranchInst>(Term)) {
         // Check if we have a default argument.
         auto *FailureBlock = CCBI->getFailureBB();
-        assert(FailureBlock->getNumArguments() <= 1 &&
+        ASSERT(FailureBlock->getNumArguments() <= 1 &&
                "We should either have no args or a single default arg");
         if (0 == FailureBlock->getNumArguments())
           continue;
@@ -1005,7 +1140,7 @@ void SILCloner<ImplClass>::commonFixUp(SILFunction *F) {
 
       if (auto *SEI = dyn_cast<SwitchEnumInst>(Term)) {
         if (auto DefaultBlock = SEI->getDefaultBBOrNull()) {
-          assert(DefaultBlock.get()->getNumArguments() <= 1 &&
+          ASSERT(DefaultBlock.get()->getNumArguments() <= 1 &&
                  "We should either have no args or a single default arg");
           if (0 == DefaultBlock.get()->getNumArguments())
             continue;
@@ -1034,15 +1169,26 @@ SILCloner<ImplClass>::visitAllocStackInst(AllocStackInst *Inst) {
     VarInfo = std::nullopt;
   }
   remapDebugVariable(VarInfo);
+  SILType clonedType = getOpType(Inst->getElementType());
+  HasDynamicLifetime_t dynamicLifetime = Inst->hasDynamicLifetime();
+  if (Inst->getElementType().hasAnyPack() && !clonedType.hasAnyPack()) {
+    // If a pack allocation is specialized for a single concrete type, the
+    // memory-lifetime is not statically verifiable anymore:
+    // At runtime the generated pack-loops are executed for a single iteration.
+    // However, the loop is still there in the control flow, suggesting that
+    // the single element is taken or initialized every loop iteration.
+    dynamicLifetime = HasDynamicLifetime;
+  }
   auto *NewInst = getBuilder().createAllocStack(
-      Loc, getOpType(Inst->getElementType()), VarInfo,
-      Inst->hasDynamicLifetime(), Inst->isLexical(), Inst->isFromVarDecl(),
+      Loc, clonedType, VarInfo,
+      dynamicLifetime, Inst->isLexical(), Inst->isFromVarDecl(),
       Inst->usesMoveableValueDebugInfo()
 #ifndef NDEBUG
           ,
       true
 #endif
   );
+  NewInst->setStackAllocationIsNested(Inst->isStackAllocationNested());
   recordClonedInstruction(Inst, NewInst);
 }
 
@@ -1051,7 +1197,9 @@ void SILCloner<ImplClass>::visitAllocPackMetadataInst(
     AllocPackMetadataInst *Inst) {
   getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
   recordClonedInstruction(Inst, getBuilder().createAllocPackMetadata(
-                                    getOpLocation(Inst->getLoc())));
+                                    getOpLocation(Inst->getLoc()),
+                                    getOpType(Inst->getType()),
+                                    Inst->isStackAllocationNested()));
 }
 
 template<typename ImplClass>
@@ -1076,7 +1224,8 @@ SILCloner<ImplClass>::visitAllocRefInst(AllocRefInst *Inst) {
   }
   auto *NewInst = getBuilder().createAllocRef(getOpLocation(Inst->getLoc()),
                                       getOpType(Inst->getType()),
-                                      Inst->isObjC(), Inst->canAllocOnStack(), Inst->isBare(),
+                                      Inst->isObjC(), Inst->canAllocOnStack(),
+                                      Inst->isBare(), Inst->isStackAllocationNested(),
                                       ElemTypes, CountArgs);
   recordClonedInstruction(Inst, NewInst);
 }
@@ -1097,6 +1246,7 @@ SILCloner<ImplClass>::visitAllocRefDynamicInst(AllocRefDynamicInst *Inst) {
                                       getOpType(Inst->getType()),
                                       Inst->isObjC(),
                                       Inst->canAllocOnStack(),
+                                      Inst->isStackAllocationNested(),
                                       ElemTypes, CountArgs);
   recordClonedInstruction(Inst, NewInst);
 }
@@ -1112,6 +1262,7 @@ SILCloner<ImplClass>::visitAllocBoxInst(AllocBoxInst *Inst) {
     Loc = MandatoryInlinedLocation::getAutoGeneratedLocation();
     VarInfo = std::nullopt;
   }
+  remapDebugVariable(VarInfo);
 
   recordClonedInstruction(
       Inst,
@@ -1119,7 +1270,8 @@ SILCloner<ImplClass>::visitAllocBoxInst(AllocBoxInst *Inst) {
           Loc, this->getOpType(Inst->getType()).template castTo<SILBoxType>(),
           VarInfo, Inst->hasDynamicLifetime(), Inst->emitReflectionMetadata(),
           Inst->usesMoveableValueDebugInfo(),
-          /*skipVarDeclAssert*/ true, Inst->hasPointerEscape()));
+          /*skipVarDeclAssert*/ true, Inst->hasPointerEscape(),
+          Inst->isInferredImmutable()));
 }
 
 template<typename ImplClass>
@@ -1163,56 +1315,99 @@ template<typename ImplClass>
 void
 SILCloner<ImplClass>::visitApplyInst(ApplyInst *Inst) {
   auto Args = getOpValueArray<8>(Inst->getArguments());
+  // Remap per-argument locations when the source apply has them. With
+  // the new "all-or-nothing" invariant, every slot is a valid location
+  // — no null fallback needed. When the source has no per-arg locs,
+  // the clone is constructed without storage too.
+  std::optional<SmallVector<SILLocation, 8>> ArgLocs;
+  if (auto srcLocs = Inst->getArgumentLocs()) {
+    ArgLocs.emplace();
+    ArgLocs->reserve(srcLocs->size());
+    for (auto en : llvm::enumerate(*srcLocs))
+      ArgLocs->push_back(getOpArgumentLocation(en.value(), en.index()));
+  }
   getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
   recordClonedInstruction(
       Inst, getBuilder().createApply(
                 getOpLocation(Inst->getLoc()), getOpValue(Inst->getCallee()),
                 getOpSubstitutionMap(Inst->getSubstitutionMap()), Args,
                 Inst->getApplyOptions(),
-                GenericSpecializationInformation::create(Inst, getBuilder())));
+                GenericSpecializationInformation::create(Inst, getBuilder()),
+                /*isolationCrossing=*/std::nullopt,
+                ArgLocs ? std::optional<ArrayRef<SILLocation>>(*ArgLocs)
+                        : std::nullopt));
 }
 
 template<typename ImplClass>
 void
 SILCloner<ImplClass>::visitTryApplyInst(TryApplyInst *Inst) {
   auto Args = getOpValueArray<8>(Inst->getArguments());
+  std::optional<SmallVector<SILLocation, 8>> ArgLocs;
+  if (auto srcLocs = Inst->getArgumentLocs()) {
+    ArgLocs.emplace();
+    ArgLocs->reserve(srcLocs->size());
+    for (auto en : llvm::enumerate(*srcLocs))
+      ArgLocs->push_back(getOpArgumentLocation(en.value(), en.index()));
+  }
   getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
   recordClonedInstruction(
       Inst, getBuilder().createTryApply(
                 getOpLocation(Inst->getLoc()), getOpValue(Inst->getCallee()),
                 getOpSubstitutionMap(Inst->getSubstitutionMap()), Args,
                 getOpBasicBlock(Inst->getNormalBB()),
-                getOpBasicBlock(Inst->getErrorBB()),
-                Inst->getApplyOptions(),
-                GenericSpecializationInformation::create(Inst, getBuilder())));
+                getOpBasicBlock(Inst->getErrorBB()), Inst->getApplyOptions(),
+                GenericSpecializationInformation::create(Inst, getBuilder()),
+                /*isolationCrossing=*/std::nullopt,
+                /*normalCount=*/ProfileCounter(),
+                /*errorCount=*/ProfileCounter(),
+                ArgLocs ? std::optional<ArrayRef<SILLocation>>(*ArgLocs)
+                        : std::nullopt));
 }
 
 template<typename ImplClass>
 void
 SILCloner<ImplClass>::visitPartialApplyInst(PartialApplyInst *Inst) {
   auto Args = getOpValueArray<8>(Inst->getArguments());
+  std::optional<SmallVector<SILLocation, 8>> ArgLocs;
+  if (auto srcLocs = Inst->getArgumentLocs()) {
+    ArgLocs.emplace();
+    ArgLocs->reserve(srcLocs->size());
+    for (auto en : llvm::enumerate(*srcLocs))
+      ArgLocs->push_back(getOpArgumentLocation(en.value(), en.index()));
+  }
   getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
-  recordClonedInstruction(
-      Inst, getBuilder().createPartialApply(
-                getOpLocation(Inst->getLoc()), getOpValue(Inst->getCallee()),
-                getOpSubstitutionMap(Inst->getSubstitutionMap()), Args,
-                Inst->getCalleeConvention(),
-                Inst->getResultIsolation(),
-                Inst->isOnStack(),
-                GenericSpecializationInformation::create(Inst, getBuilder())));
+  auto NewInst = getBuilder().createPartialApply(
+      getOpLocation(Inst->getLoc()), getOpValue(Inst->getCallee()),
+      getOpSubstitutionMap(Inst->getSubstitutionMap()), Args,
+      Inst->getCalleeConvention(), Inst->getResultIsolation(),
+      Inst->getExecutionSemantics(), Inst->isOnStack(),
+      Inst->isStackAllocationNested(),
+      GenericSpecializationInformation::create(Inst, getBuilder()),
+      ArgLocs ? std::optional<ArrayRef<SILLocation>>(*ArgLocs) : std::nullopt);
+  recordClonedInstruction(Inst, NewInst);
 }
 
 template<typename ImplClass>
 void
 SILCloner<ImplClass>::visitBeginApplyInst(BeginApplyInst *Inst) {
   auto Args = getOpValueArray<8>(Inst->getArguments());
+  std::optional<SmallVector<SILLocation, 8>> ArgLocs;
+  if (auto srcLocs = Inst->getArgumentLocs()) {
+    ArgLocs.emplace();
+    ArgLocs->reserve(srcLocs->size());
+    for (auto en : llvm::enumerate(*srcLocs))
+      ArgLocs->push_back(getOpArgumentLocation(en.value(), en.index()));
+  }
   getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
   recordClonedInstruction(
       Inst, getBuilder().createBeginApply(
                 getOpLocation(Inst->getLoc()), getOpValue(Inst->getCallee()),
                 getOpSubstitutionMap(Inst->getSubstitutionMap()), Args,
                 Inst->getApplyOptions(),
-                GenericSpecializationInformation::create(Inst, getBuilder())));
+                GenericSpecializationInformation::create(Inst, getBuilder()),
+                /*isolationCrossing=*/std::nullopt,
+                ArgLocs ? std::optional<ArrayRef<SILLocation>>(*ArgLocs)
+                        : std::nullopt));
 }
 
 template<typename ImplClass>
@@ -1357,6 +1552,15 @@ void SILCloner<ImplClass>::visitLoadInst(LoadInst *Inst) {
                                       LoadOwnershipQualifier::Unqualified));
   }
 
+  if (getOpValue(Inst->getOperand())
+          ->getType()
+          .isTrivial(getBuilder().getFunction())) {
+    return recordClonedInstruction(
+        Inst, getBuilder().createLoad(getOpLocation(Inst->getLoc()),
+                                      getOpValue(Inst->getOperand()),
+                                      LoadOwnershipQualifier::Trivial));
+  }
+
   return recordClonedInstruction(
       Inst, getBuilder().createLoad(getOpLocation(Inst->getLoc()),
                                     getOpValue(Inst->getOperand()),
@@ -1370,19 +1574,35 @@ void SILCloner<ImplClass>::visitLoadBorrowInst(LoadBorrowInst *Inst) {
   if (!getBuilder().hasOwnership()) {
     return recordClonedInstruction(
         Inst, getBuilder().createLoad(getOpLocation(Inst->getLoc()),
-                                      getOpValue(Inst->getOperand()),
+                                      getOpValue(Inst->getAddress()),
                                       LoadOwnershipQualifier::Unqualified));
   }
 
+  if (getOpValue(Inst->getAddress())
+          ->getType()
+          .isTrivial(getBuilder().getFunction())) {
+    return recordClonedInstruction(
+        Inst, getBuilder().createLoad(getOpLocation(Inst->getLoc()),
+                                      getOpValue(Inst->getAddress()),
+                                      LoadOwnershipQualifier::Trivial));
+  }
+
+  // We are intentionally not cloning the value-hint. It is an optional
+  // operand which can be reconstructed.
+  // For some reason cloning the value-hint results in benchmark regressions.
+  // TODO: check why
   recordClonedInstruction(
       Inst, getBuilder().createLoadBorrow(getOpLocation(Inst->getLoc()),
-                                          getOpValue(Inst->getOperand())));
+                                          getOpValue(Inst->getAddress())));
 }
 
 template <typename ImplClass>
 void SILCloner<ImplClass>::visitBeginBorrowInst(BeginBorrowInst *Inst) {
   getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
-  if (!getBuilder().hasOwnership()) {
+  if (!getBuilder().hasOwnership() ||
+      getOpValue(Inst->getOperand())
+          ->getType()
+          .isTrivial(getBuilder().getFunction())) {
     return recordFoldedValue(Inst, getOpValue(Inst->getOperand()));
   }
 
@@ -1396,7 +1616,10 @@ void SILCloner<ImplClass>::visitBeginBorrowInst(BeginBorrowInst *Inst) {
 template <typename ImplClass>
 void SILCloner<ImplClass>::visitBorrowedFromInst(BorrowedFromInst *bfi) {
   getBuilder().setCurrentDebugScope(getOpScope(bfi->getDebugScope()));
-  if (!getBuilder().hasOwnership()) {
+  if (!getBuilder().hasOwnership() ||
+      getOpValue(bfi->getBorrowedValue())
+          ->getType()
+          .isTrivial(getBuilder().getFunction())) {
     return recordFoldedValue(bfi, getOpValue(bfi->getBorrowedValue()));
   }
 
@@ -1436,6 +1659,16 @@ void SILCloner<ImplClass>::visitStoreInst(StoreInst *Inst) {
                                        StoreOwnershipQualifier::Unqualified));
   }
 
+  if (getOpValue(Inst->getSrc())
+          ->getType()
+          .isTrivial(getBuilder().getFunction())) {
+    return recordClonedInstruction(
+        Inst, getBuilder().createStore(getOpLocation(Inst->getLoc()),
+                                       getOpValue(Inst->getSrc()),
+                                       getOpValue(Inst->getDest()),
+                                       StoreOwnershipQualifier::Trivial));
+  }
+
   recordClonedInstruction(
       Inst, getBuilder().createStore(
                 getOpLocation(Inst->getLoc()), getOpValue(Inst->getSrc()),
@@ -1446,10 +1679,22 @@ template <typename ImplClass>
 void SILCloner<ImplClass>::visitStoreBorrowInst(StoreBorrowInst *Inst) {
   getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
   if (!getBuilder().hasOwnership()) {
-    getBuilder().createStore(
+    auto *store = getBuilder().createStore(
         getOpLocation(Inst->getLoc()), getOpValue(Inst->getSrc()),
         getOpValue(Inst->getDest()), StoreOwnershipQualifier::Unqualified);
     mapValue(Inst, getOpValue(Inst->getDest()));
+    recordClonedInstruction(Inst, store);
+    return;
+  }
+
+  if (getOpValue(Inst->getDest())
+          ->getType()
+          .isTrivial(getBuilder().getFunction())) {
+    auto *store = getBuilder().createStore(
+        getOpLocation(Inst->getLoc()), getOpValue(Inst->getSrc()),
+        getOpValue(Inst->getDest()), StoreOwnershipQualifier::Trivial);
+    mapValue(Inst, getOpValue(Inst->getDest()));
+    recordClonedInstruction(Inst, store);
     return;
   }
 
@@ -1467,9 +1712,14 @@ void SILCloner<ImplClass>::visitEndBorrowInst(EndBorrowInst *Inst) {
   if (!getBuilder().hasOwnership())
     return;
 
+  SILValue v = getOpValue(Inst->getOperand());
+  if (v->getType().isTrivial(getBuilder().getFunction()) &&
+      !v->isBeginApplyToken()) {
+    return;
+  }
+
   recordClonedInstruction(
-      Inst, getBuilder().createEndBorrow(getOpLocation(Inst->getLoc()),
-                                         getOpValue(Inst->getOperand())));
+      Inst, getBuilder().createEndBorrow(getOpLocation(Inst->getLoc()), v));
 }
 
 template <typename ImplClass>
@@ -1525,26 +1775,13 @@ void SILCloner<ImplClass>::visitAssignInst(AssignInst *Inst) {
 }
 
 template <typename ImplClass>
-void SILCloner<ImplClass>::visitAssignByWrapperInst(AssignByWrapperInst *Inst) {
-  getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
-  recordClonedInstruction(
-      Inst, getBuilder().createAssignByWrapper(
-                getOpLocation(Inst->getLoc()),
-                getOpValue(Inst->getSrc()), getOpValue(Inst->getDest()),
-                getOpValue(Inst->getInitializer()),
-                getOpValue(Inst->getSetter()), Inst->getMode()));
-}
-
-template <typename ImplClass>
 void SILCloner<ImplClass>::visitAssignOrInitInst(AssignOrInitInst *Inst) {
   getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
   recordClonedInstruction(
       Inst, getBuilder().createAssignOrInit(
-                getOpLocation(Inst->getLoc()),
-                Inst->getProperty(),
-                getOpValue(Inst->getSelf()),
-                getOpValue(Inst->getSrc()),
-                getOpValue(Inst->getInitializer()),
+                getOpLocation(Inst->getLoc()), Inst->getProperty(),
+                getOpValue(Inst->getSelfOrLocalOperand()),
+                getOpValue(Inst->getSrc()), getOpValue(Inst->getInitializer()),
                 getOpValue(Inst->getSetter()), Inst->getMode()));
 }
 
@@ -1570,19 +1807,67 @@ SILCloner<ImplClass>::visitMarkFunctionEscapeInst(MarkFunctionEscapeInst *Inst){
 template<typename ImplClass>
 void
 SILCloner<ImplClass>::visitDebugValueInst(DebugValueInst *Inst) {
-  // We cannot inline/clone debug intrinsics without a scope. If they
+  std::optional<SILDebugVariable> VarInfo = Inst->getVarInfo();
+
+  // We cannot inline/clone debug variables without a scope. If they
   // describe function arguments there is no way to determine which
   // function they belong to.
-  if (!Inst->getDebugScope())
+  if (!VarInfo->Scope)
     return;
 
-  // Since we want the debug info to survive, we do not remap the location here.
-  std::optional<SILDebugVariable> VarInfo = Inst->getVarInfo();
+  // The variable location must not remapped, but the instruction location,
+  // which represents the update point, is remapped.
+  auto OpLoc = getOpLocation(Inst->getLoc());
   getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
   remapDebugVariable(VarInfo);
+
+  // Remap all operands.
+  SmallVector<SILValue, 4> remappedOperands;
+  for (auto &op : Inst->getAllOperands())
+    remappedOperands.push_back(getOpValue(op.get()));
+
   auto *NewInst = getBuilder().createDebugValue(
-      Inst->getLoc(), getOpValue(Inst->getOperand()), *VarInfo,
-      Inst->poisonRefs(), Inst->usesMoveableValueDebugInfo(), Inst->hasTrace());
+      OpLoc, remappedOperands, *VarInfo,
+      Inst->usesMoveableValueDebugInfo(), Inst->hasTrace());
+
+  bool unrepresentableType = false;
+
+  // Clone the debug-only reconstruction block if present.
+  if (auto *SrcDebugBB = Inst->getDebugReconstructionBlock()) {
+    SILBasicBlock *NewDebugBB =
+        NewInst->getFunction()->createEmptyDebugReconstructionBlock();
+    NewInst->setDebugReconstructionBlock(NewDebugBB);
+    asImpl().cloneDebugReconstructionBlock(SrcDebugBB, NewDebugBB);
+
+    // Type substitutions may rewrite a generic type into an opened archetype.
+    // The cloned instruction then carries type dependent operands on
+    // instructions outside of the reconstruction block, which is not supported.
+    // Keeping an undef of that type does not work either, as debug_value
+    // doesn't support type dependent operands itself.
+    if (llvm::any_of(*NewDebugBB, [](const SILInstruction &I) {
+          return I.getNumTypeDependentOperands() != 0;
+        })) {
+      unrepresentableType = true;
+    } else if (NewInst->hasDeref()) {
+      // Type substitutions may map an address-only (generic) type to something
+      // else, in which case, the op_deref must be converted to a load.
+      auto *ret = cast<ReturnInst>(NewDebugBB->getTerminator());
+      if (ret->getOperand()->getType().isLoadableOrOpaque(*NewInst->getFunction()))
+        NewInst->convertDerefToLoad();
+    }
+  }
+
+  // Local archetypes are unstable and not representable. Any variable with
+  // a local archetype is dropped by IRGen. Rewrite them to use void.
+  if (unrepresentableType || NewInst->getVarType().hasLocalArchetype()) {
+    getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
+    auto *VoidInst = getBuilder().createVoidVariableDebugValue(
+        OpLoc, *VarInfo, Inst->usesMoveableValueDebugInfo(),
+        Inst->hasTrace());
+    NewInst->eraseFromParent();
+    NewInst = VoidInst;
+  }
+
   recordClonedInstruction(Inst, NewInst);
 }
 template<typename ImplClass>
@@ -1705,6 +1990,16 @@ template<typename ImplClass>
 void
 SILCloner<ImplClass>::visitCopyAddrInst(CopyAddrInst *Inst) {
   getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
+  // When cloning into a function using manual ownership, convert to explicit
+  // copies, in order to preserve the local nature of the perf constraint.
+  if (getBuilder().hasManualOwnershipAttr() && getBuilder().hasOwnership()) {
+    recordClonedInstruction(
+      Inst, getBuilder().createExplicitCopyAddr(
+                getOpLocation(Inst->getLoc()), getOpValue(Inst->getSrc()),
+                getOpValue(Inst->getDest()), Inst->isTakeOfSrc(),
+                Inst->isInitializationOfDest()));
+    return;
+  }
   recordClonedInstruction(
       Inst, getBuilder().createCopyAddr(
                 getOpLocation(Inst->getLoc()), getOpValue(Inst->getSrc()),
@@ -1768,7 +2063,7 @@ SILCloner<ImplClass>::visitConvertFunctionInst(ConvertFunctionInst *Inst) {
   recordClonedInstruction(
       Inst, getBuilder().createConvertFunction(
                 getOpLocation(Inst->getLoc()), getOpValue(Inst->getOperand()),
-                getOpType(Inst->getType()), Inst->withoutActuallyEscaping(),
+                getOpType(Inst->getType()), Inst->getConversionKind(),
                 getBuilder().hasOwnership()
                     ? Inst->getForwardingOwnershipKind()
                     : ValueOwnershipKind(OwnershipKind::None)));
@@ -1975,7 +2270,8 @@ SILCloner<ImplClass>::visitRawPointerToRefInst(RawPointerToRefInst *Inst) {
   recordClonedInstruction(
       Inst, getBuilder().createRawPointerToRef(getOpLocation(Inst->getLoc()),
                                                getOpValue(Inst->getOperand()),
-                                               getOpType(Inst->getType())));
+                                               getOpType(Inst->getType()),
+                                               Inst->isImmortal()));
 }
 
 template<typename ImplClass>
@@ -2044,8 +2340,8 @@ SILCloner<ImplClass>::visitUnconditionalCheckedCastAddrInst(
   getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
   recordClonedInstruction(Inst,
                           getBuilder().createUnconditionalCheckedCastAddr(
-                              OpLoc, Inst->getCheckedCastOptions(),
-                              SrcValue, SrcType, DestValue, TargetType));
+                              OpLoc, Inst->getCheckedCastOptions(), SrcValue,
+                              SrcType, DestValue, TargetType, Inst->isCopy()));
 }
 
 template <typename ImplClass>
@@ -2093,10 +2389,19 @@ void SILCloner<ImplClass>::visitCopyValueInst(CopyValueInst *Inst) {
         return recordFoldedValue(Inst, getOpValue(Inst->getOperand()));
       }
     }
-  
+
     SILValue newValue = getBuilder().emitCopyValueOperation(
         getOpLocation(Inst->getLoc()), getOpValue(Inst->getOperand()));
     return recordFoldedValue(Inst, newValue);
+  }
+
+  // When cloning into a function using manual ownership, convert to explicit
+  // copies, in order to preserve the local nature of the perf constraint.
+  if (getBuilder().hasManualOwnershipAttr() && getBuilder().hasOwnership()) {
+    recordClonedInstruction(
+      Inst, getBuilder().createExplicitCopyValue(getOpLocation(Inst->getLoc()),
+                                         getOpValue(Inst->getOperand())));
+    return;
   }
 
   recordClonedInstruction(
@@ -2154,6 +2459,15 @@ void SILCloner<ImplClass>::visitMarkUnresolvedNonCopyableValueInst(
 }
 
 template <typename ImplClass>
+void SILCloner<ImplClass>::visitDiagnoseInst(DiagnoseInst *Inst) {
+  getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
+  auto *DI = getBuilder().createDiagnose(getOpLocation(Inst->getLoc()),
+                                         getOpValue(Inst->getOperand()),
+                                         Inst->getKind());
+  recordClonedInstruction(Inst, DI);
+}
+
+template <typename ImplClass>
 void SILCloner<ImplClass>::visitMarkUnresolvedReferenceBindingInst(
     MarkUnresolvedReferenceBindingInst *Inst) {
   getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
@@ -2172,7 +2486,7 @@ void SILCloner<ImplClass>::visitMoveOnlyWrapperToCopyableValueInst(
     cvt = getBuilder().createOwnedMoveOnlyWrapperToCopyableValue(
         getOpLocation(inst->getLoc()), getOpValue(inst->getOperand()));
   } else {
-    assert(inst->getOwnershipKind() == OwnershipKind::Guaranteed);
+    ASSERT(inst->getOwnershipKind() == OwnershipKind::Guaranteed);
     cvt = getBuilder().createGuaranteedMoveOnlyWrapperToCopyableValue(
         getOpLocation(inst->getLoc()), getOpValue(inst->getOperand()));
   }
@@ -2207,6 +2521,14 @@ void SILCloner<ImplClass>::visitCopyableToMoveOnlyWrapperAddrInst(
 }
 
 template <typename ImplClass>
+void SILCloner<ImplClass>::visitValueToAddressInst(ValueToAddressInst *inst) {
+  getBuilder().setCurrentDebugScope(getOpScope(inst->getDebugScope()));
+  recordClonedInstruction(
+      inst, getBuilder().createValueToAddress(getOpLocation(inst->getLoc()),
+                                              getOpValue(inst->getOperand())));
+}
+
+template <typename ImplClass>
 void SILCloner<ImplClass>::visitCopyableToMoveOnlyWrapperValueInst(
     CopyableToMoveOnlyWrapperValueInst *inst) {
   getBuilder().setCurrentDebugScope(getOpScope(inst->getDebugScope()));
@@ -2215,11 +2537,25 @@ void SILCloner<ImplClass>::visitCopyableToMoveOnlyWrapperValueInst(
     cvt = getBuilder().createOwnedCopyableToMoveOnlyWrapperValue(
         getOpLocation(inst->getLoc()), getOpValue(inst->getOperand()));
   } else {
-    assert(inst->getOwnershipKind() == OwnershipKind::Guaranteed);
+    ASSERT(inst->getOwnershipKind() == OwnershipKind::Guaranteed);
     cvt = getBuilder().createGuaranteedCopyableToMoveOnlyWrapperValue(
         getOpLocation(inst->getLoc()), getOpValue(inst->getOperand()));
   }
   recordClonedInstruction(inst, cvt);
+}
+
+template <typename ImplClass>
+void SILCloner<ImplClass>::visitUncheckedOwnershipInst(
+    UncheckedOwnershipInst *uoi) {
+  getBuilder().setCurrentDebugScope(getOpScope(uoi->getDebugScope()));
+  if (!getBuilder().hasOwnership()) {
+    return recordFoldedValue(uoi, getOpValue(uoi->getOperand()));
+  }
+
+  recordClonedInstruction(
+      uoi, getBuilder().createUncheckedOwnership(
+               getOpLocation(uoi->getLoc()), getOpValue(uoi->getOperand()),
+               uoi->getForwardingOwnershipKind()));
 }
 
 template <typename ImplClass>
@@ -2271,11 +2607,17 @@ void SILCloner<ImplClass>::visitDestroyValueInst(DestroyValueInst *Inst) {
             getBuilder().createDeallocStack(getOpLocation(Inst->getLoc()),
                                             getOpValue(origPA)));
         }
-        
+
         return;
       }
     }
-  
+
+    if (getOpValue(Inst->getOperand())
+            ->getType()
+            .isTrivial(getBuilder().getFunction())) {
+      return;
+    }
+
     return recordClonedInstruction(
         Inst, getBuilder().createReleaseValue(
                   getOpLocation(Inst->getLoc()), getOpValue(Inst->getOperand()),
@@ -2285,7 +2627,7 @@ void SILCloner<ImplClass>::visitDestroyValueInst(DestroyValueInst *Inst) {
   recordClonedInstruction(Inst, getBuilder().createDestroyValue(
                                     getOpLocation(Inst->getLoc()),
                                     getOpValue(Inst->getOperand()),
-                                    Inst->poisonRefs(), Inst->isDeadEnd()));
+                                    Inst->isDeadEnd()));
 }
 
 template <typename ImplClass>
@@ -2426,7 +2768,7 @@ SILCloner<ImplClass>::visitEnumInst(EnumInst *Inst) {
               ? Inst->getForwardingOwnershipKind()
               : ValueOwnershipKind(OwnershipKind::None)));
 }
-  
+
 template<typename ImplClass>
 void
 SILCloner<ImplClass>::visitInitEnumDataAddrInst(InitEnumDataAddrInst *Inst) {
@@ -2436,7 +2778,7 @@ SILCloner<ImplClass>::visitInitEnumDataAddrInst(InitEnumDataAddrInst *Inst) {
                 getOpLocation(Inst->getLoc()), getOpValue(Inst->getOperand()),
                 Inst->getElement(), getOpType(Inst->getType())));
 }
-  
+
 template<typename ImplClass>
 void
 SILCloner<ImplClass>::visitUncheckedEnumDataInst(UncheckedEnumDataInst *Inst) {
@@ -2449,7 +2791,7 @@ SILCloner<ImplClass>::visitUncheckedEnumDataInst(UncheckedEnumDataInst *Inst) {
                     ? Inst->getForwardingOwnershipKind()
                     : ValueOwnershipKind(OwnershipKind::None)));
 }
-  
+
 template<typename ImplClass>
 void
 SILCloner<ImplClass>::visitUncheckedTakeEnumDataAddrInst(UncheckedTakeEnumDataAddrInst *Inst) {
@@ -2459,7 +2801,29 @@ SILCloner<ImplClass>::visitUncheckedTakeEnumDataAddrInst(UncheckedTakeEnumDataAd
                 getOpLocation(Inst->getLoc()), getOpValue(Inst->getOperand()),
                 Inst->getElement(), getOpType(Inst->getType())));
 }
-  
+
+template<typename ImplClass>
+void
+SILCloner<ImplClass>::visitUncheckedInPlaceEnumDataAddrInst(UncheckedInPlaceEnumDataAddrInst *Inst) {
+  getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
+  recordClonedInstruction(
+      Inst, getBuilder().createUncheckedInPlaceEnumDataAddr(
+                getOpLocation(Inst->getLoc()), getOpValue(Inst->getOperand()),
+                Inst->getElement(), getOpType(Inst->getType())));
+}
+
+template<typename ImplClass>
+void
+SILCloner<ImplClass>::visitUncheckedBorrowEnumDataAddrInst(UncheckedBorrowEnumDataAddrInst *Inst) {
+  getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
+  recordClonedInstruction(
+      Inst, getBuilder().createUncheckedBorrowEnumDataAddr(
+                getOpLocation(Inst->getLoc()),
+                getOpValue(Inst->getEnum()),
+                getOpValue(Inst->getScratch()),
+                Inst->getElement(), getOpType(Inst->getType())));
+}
+
 template<typename ImplClass>
 void
 SILCloner<ImplClass>::visitInjectEnumAddrInst(InjectEnumAddrInst *Inst) {
@@ -2469,7 +2833,7 @@ SILCloner<ImplClass>::visitInjectEnumAddrInst(InjectEnumAddrInst *Inst) {
                                               getOpValue(Inst->getOperand()),
                                               Inst->getElement()));
 }
-  
+
 template<typename ImplClass>
 void
 SILCloner<ImplClass>::visitMetatypeInst(MetatypeInst *Inst) {
@@ -2649,6 +3013,16 @@ SILCloner<ImplClass>::visitObjCMethodInst(ObjCMethodInst *Inst) {
                 Inst->getMember(), getOpType(Inst->getType())));
 }
 
+template <typename T>
+void SILCloner<T>::visitCOMMethodInst(COMMethodInst *Inst) {
+  auto &B = getBuilder();
+  B.setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
+  auto clone = B.createCOMMethod(getOpLocation(Inst->getLoc()),
+                                 getOpValue(Inst->getOperand()),
+                                 Inst->getMember(), getOpType(Inst->getType()));
+  recordClonedInstruction(Inst, clone);
+}
+
 template<typename ImplClass>
 void
 SILCloner<ImplClass>::visitObjCSuperMethodInst(ObjCSuperMethodInst *Inst) {
@@ -2669,7 +3043,7 @@ SILCloner<ImplClass>::visitWitnessMethodInst(WitnessMethodInst *Inst) {
     auto conformingType = conformance.getConcrete()->getType()->getCanonicalType();
 
     if (conformingType != lookupType) {
-      assert(
+      ASSERT(
           (conformingType->isExactSuperclassOf(lookupType) ||
            getBuilder().getModule().Types.getLoweredRValueType(
                getBuilder().getTypeExpansionContext(), conformingType) == lookupType) &&
@@ -2754,6 +3128,20 @@ visitOpenExistentialRefInst(OpenExistentialRefInst *Inst) {
                 getBuilder().hasOwnership()
                     ? Inst->getForwardingOwnershipKind()
                     : ValueOwnershipKind(OwnershipKind::None)));
+}
+
+template <typename T>
+void SILCloner<T>::visitOpenCOMExistentialInst(OpenCOMExistentialInst *Inst) {
+  remapRootOpenedType(Inst->getDefinedOpenedArchetype());
+
+  auto &B = getBuilder();
+  B.setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
+  auto ownership = B.hasOwnership() ? Inst->getForwardingOwnershipKind()
+                                    : ValueOwnershipKind(OwnershipKind::None);
+  auto clone = B.createOpenCOMExistential(
+      getOpLocation(Inst->getLoc()), getOpValue(Inst->getOperand()),
+      getOpType(Inst->getType()), ownership);
+  recordClonedInstruction(Inst, clone);
 }
 
 template<typename ImplClass>
@@ -2893,9 +3281,8 @@ void SILCloner<ImplClass>::visitDynamicPackIndexInst(
   auto loc = getOpLocation(Inst->getLoc());
   auto newPackType = cast<PackType>(getOpASTType(Inst->getIndexedPackType()));
 
-  recordClonedInstruction(
-      Inst, getBuilder().createDynamicPackIndex(loc, newIndexValue,
-                                                newPackType));
+  recordClonedInstruction(Inst, getBuilder().createDynamicPackIndex(
+                                    loc, newIndexValue, newPackType));
 }
 
 template <typename ImplClass>
@@ -2955,9 +3342,10 @@ void SILCloner<ImplClass>::visitOpenPackElementInst(
   auto openedShapeClass = origEnv->getOpenedElementShapeClass();
 
   // Build the new environment.
+  auto &ctx = getBuilder().getASTContext();
   auto newEnv =
     GenericEnvironment::forOpenedElement(origEnv->getGenericSignature(),
-                                         UUID::fromTime(),
+                                         ctx.getNextGenericEnvironmentID(),
                                          openedShapeClass,
                                          newContextSubs);
 
@@ -3129,6 +3517,16 @@ void SILCloner<ImplClass>::visitUncheckedOwnershipConversionInst(
 }
 
 template <typename ImplClass>
+void SILCloner<ImplClass>::visitImplicitActorToOpaqueIsolationCastInst(
+    ImplicitActorToOpaqueIsolationCastInst *Inst) {
+  getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
+
+  recordClonedInstruction(
+      Inst, getBuilder().createImplicitActorToOpaqueIsolationCast(
+                getOpLocation(Inst->getLoc()), getOpValue(Inst->getValue())));
+}
+
+template <typename ImplClass>
 void SILCloner<ImplClass>::visitMarkDependenceInst(MarkDependenceInst *Inst) {
   getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
   recordClonedInstruction(
@@ -3192,6 +3590,14 @@ void SILCloner<ImplClass>::visitEndCOWMutationAddrInst(
                 getOpLocation(Inst->getLoc()), getOpValue(Inst->getOperand())));
 }
 template <typename ImplClass>
+void SILCloner<ImplClass>::visitEndFormalScopeInst(
+    EndFormalScopeInst *Inst) {
+  getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
+  recordClonedInstruction(
+      Inst, getBuilder().createEndFormalScope(
+                getOpLocation(Inst->getLoc()), getOpValue(Inst->getOperand())));
+}
+template <typename ImplClass>
 void SILCloner<ImplClass>::visitDestroyNotEscapedClosureInst(
     DestroyNotEscapedClosureInst *Inst) {
   getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
@@ -3232,9 +3638,16 @@ template<typename ImplClass>
 void
 SILCloner<ImplClass>::visitDeallocRefInst(DeallocRefInst *Inst) {
   getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
+  auto CountArgs =
+      getOpValueArray<8>(OperandValueArrayRef(Inst->getTailAllocatedCounts()));
+  SmallVector<SILType, 4> ElemTypes;
+  for (SILType OrigElemType : Inst->getTailAllocatedTypes()) {
+    ElemTypes.push_back(getOpType(OrigElemType));
+  }
   recordClonedInstruction(
       Inst, getBuilder().createDeallocRef(getOpLocation(Inst->getLoc()),
-                                          getOpValue(Inst->getOperand())));
+                                          getOpValue(Inst->getOperand()),
+                                          ElemTypes, CountArgs));
 }
 
 template<typename ImplClass>
@@ -3281,6 +3694,7 @@ template<typename ImplClass>
 void
 SILCloner<ImplClass>::visitDestroyAddrInst(DestroyAddrInst *Inst) {
   getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
+
   recordClonedInstruction(
       Inst, getBuilder().createDestroyAddr(getOpLocation(Inst->getLoc()),
                                            getOpValue(Inst->getOperand())));
@@ -3342,7 +3756,8 @@ SILCloner<ImplClass>::visitIndexAddrInst(IndexAddrInst *Inst) {
       Inst, getBuilder().createIndexAddr(getOpLocation(Inst->getLoc()),
                                          getOpValue(Inst->getBase()),
                                          getOpValue(Inst->getIndex()),
-                                         Inst->needsStackProtection()));
+                                         Inst->needsStackProtection(),
+                                         Inst->isProjection()));
 }
 
 template<typename ImplClass>
@@ -3380,6 +3795,22 @@ SILCloner<ImplClass>::visitReturnInst(ReturnInst *Inst) {
   recordClonedInstruction(
       Inst, getBuilder().createReturn(getOpLocation(Inst->getLoc()),
                                       getOpValue(Inst->getOperand())));
+}
+
+template <typename ImplClass>
+void SILCloner<ImplClass>::visitReturnBorrowInst(ReturnBorrowInst *rbi) {
+  getBuilder().setCurrentDebugScope(getOpScope(rbi->getDebugScope()));
+  if (!getBuilder().hasOwnership()) {
+    return recordClonedInstruction(
+        rbi, getBuilder().createReturn(getOpLocation(rbi->getLoc()),
+                                       getOpValue(rbi->getReturnValue())));
+  }
+
+  auto enclosingValues = getOpValueArray<8>(rbi->getEnclosingValues());
+  recordClonedInstruction(
+      rbi, getBuilder().createReturnBorrow(getOpLocation(rbi->getLoc()),
+                                           getOpValue(rbi->getReturnValue()),
+                                           enclosingValues));
 }
 
 template<typename ImplClass>
@@ -3433,14 +3864,12 @@ SILCloner<ImplClass>::visitBranchInst(BranchInst *Inst) {
 template<typename ImplClass>
 void
 SILCloner<ImplClass>::visitCondBranchInst(CondBranchInst *Inst) {
-  auto TrueArgs = getOpValueArray<8>(Inst->getTrueArgs());
-  auto FalseArgs = getOpValueArray<8>(Inst->getFalseArgs());
   getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
   recordClonedInstruction(
       Inst, getBuilder().createCondBranch(
                 getOpLocation(Inst->getLoc()), getOpValue(Inst->getCondition()),
-                getOpBasicBlock(Inst->getTrueBB()), TrueArgs,
-                getOpBasicBlock(Inst->getFalseBB()), FalseArgs,
+                getOpBasicBlock(Inst->getTrueBB()),
+                getOpBasicBlock(Inst->getFalseBB()),
                 Inst->getTrueBBCount(), Inst->getFalseBBCount()));
 }
 
@@ -3469,7 +3898,8 @@ void SILCloner<ImplClass>::visitCheckedCastAddrBranchInst(
   SILBasicBlock *OpSuccBB = getOpBasicBlock(Inst->getSuccessBB());
   SILBasicBlock *OpFailBB = getOpBasicBlock(Inst->getFailureBB());
   SILValue SrcValue = getOpValue(Inst->getSrc());
-  SILValue DestValue = getOpValue(Inst->getDest());
+  SILValue DestValue =
+      Inst->hasDest() ? getOpValue(Inst->getDest()) : SILValue();
   CanType SrcType = getOpASTType(Inst->getSourceFormalType());
   CanType TargetType = getOpASTType(Inst->getTargetFormalType());
   getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
@@ -3482,7 +3912,7 @@ void SILCloner<ImplClass>::visitCheckedCastAddrBranchInst(
                                     SrcType, DestValue, TargetType, OpSuccBB,
                                     OpFailBB, TrueCount, FalseCount));
 }
-  
+
 template<typename ImplClass>
 void
 SILCloner<ImplClass>::visitSwitchValueInst(SwitchValueInst *Inst) {
@@ -3537,9 +3967,7 @@ visitSwitchEnumAddrInst(SwitchEnumAddrInst *Inst) {
                                               getOpValue(Inst->getOperand()),
                                               DefaultBB, CaseBBs));
 }
-  
 
-  
 template<typename ImplClass>
 void
 SILCloner<ImplClass>::visitSelectEnumInst(SelectEnumInst *Inst) {
@@ -3550,7 +3978,7 @@ SILCloner<ImplClass>::visitSelectEnumInst(SelectEnumInst *Inst) {
   for (unsigned i = 0, e = Inst->getNumCases(); i != e; ++i)
     CaseResults.push_back(std::make_pair(Inst->getCase(i).first,
                                          getOpValue(Inst->getCase(i).second)));
-  
+
   getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
   recordClonedInstruction(
       Inst, getBuilder().createSelectEnum(
@@ -3569,7 +3997,7 @@ SILCloner<ImplClass>::visitSelectEnumAddrInst(SelectEnumAddrInst *Inst) {
   for (unsigned i = 0, e = Inst->getNumCases(); i != e; ++i)
     CaseResults.push_back(std::make_pair(Inst->getCase(i).first,
                                          getOpValue(Inst->getCase(i).second)));
-  
+
   getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
   recordClonedInstruction(Inst, getBuilder().createSelectEnumAddr(
                                     getOpLocation(Inst->getLoc()),
@@ -3810,6 +4238,60 @@ void SILCloner<ImplClass>::visitIgnoredUseInst(IgnoredUseInst *Inst) {
   getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
   recordClonedInstruction(
       Inst, getBuilder().createIgnoredUse(getOpLocation(Inst->getLoc()),
+                                          getOpValue(Inst->getOperand())));
+}
+
+template <typename ImplClass>
+void SILCloner<ImplClass>::visitMakeBorrowInst(MakeBorrowInst *Inst) {
+  getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
+  recordClonedInstruction(
+      Inst, getBuilder().createMakeBorrow(getOpLocation(Inst->getLoc()),
+                                          getOpValue(Inst->getOperand())));
+}
+
+template <typename ImplClass>
+void
+SILCloner<ImplClass>::visitDereferenceBorrowInst(DereferenceBorrowInst *Inst) {
+  getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
+  recordClonedInstruction(
+      Inst, getBuilder().createDereferenceBorrow(getOpLocation(Inst->getLoc()),
+                                          getOpValue(Inst->getOperand())));
+}
+
+template <typename ImplClass>
+void SILCloner<ImplClass>::visitMakeAddrBorrowInst(MakeAddrBorrowInst *Inst) {
+  getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
+  recordClonedInstruction(
+      Inst, getBuilder().createMakeAddrBorrow(getOpLocation(Inst->getLoc()),
+                                          getOpValue(Inst->getOperand())));
+}
+
+template <typename ImplClass>
+void
+SILCloner<ImplClass>
+::visitDereferenceAddrBorrowInst(DereferenceAddrBorrowInst *Inst) {
+  getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
+  recordClonedInstruction(
+      Inst, getBuilder().createDereferenceAddrBorrow(getOpLocation(Inst->getLoc()),
+                                          getOpValue(Inst->getOperand())));
+}
+
+template <typename ImplClass>
+void SILCloner<ImplClass>::visitInitBorrowAddrInst(InitBorrowAddrInst *Inst) {
+  getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
+  recordClonedInstruction(
+      Inst, getBuilder().createInitBorrowAddr(getOpLocation(Inst->getLoc()),
+                                          getOpValue(Inst->getDest()),
+                                          getOpValue(Inst->getReferent())));
+}
+
+template <typename ImplClass>
+void
+SILCloner<ImplClass>
+::visitDereferenceBorrowAddrInst(DereferenceBorrowAddrInst *Inst) {
+  getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
+  recordClonedInstruction(
+      Inst, getBuilder().createDereferenceBorrowAddr(getOpLocation(Inst->getLoc()),
                                           getOpValue(Inst->getOperand())));
 }
 

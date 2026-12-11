@@ -34,7 +34,7 @@ class FieldRecordFlags {
   enum : int_type {
     // Is this an indirect enum case?
     IsIndirectCase = 0x1,
-    
+
     // Is this a mutable `var` property?
     IsVar = 0x2,
 
@@ -111,24 +111,32 @@ public:
   bool isVar() const {
     return Flags.isVar();
   }
+
+  bool isArtificial() const { return Flags.isArtificial(); }
 };
 using FieldRecord = TargetFieldRecord<InProcess>;
 
 template <typename Runtime>
 struct TargetFieldRecordIterator {
+  uint16_t RecordSize;
   const TargetFieldRecord<Runtime> *Cur;
   const TargetFieldRecord<Runtime> *const End;
 
-  TargetFieldRecordIterator(const TargetFieldRecord<Runtime> *Cur,
+  TargetFieldRecordIterator(uint16_t RecordSize,
+                            const TargetFieldRecord<Runtime> *Cur,
                             const TargetFieldRecord<Runtime> *const End)
-      : Cur(Cur), End(End) {}
+      : RecordSize(RecordSize), Cur(Cur), End(End) {}
 
   const TargetFieldRecord<Runtime> &operator*() const { return *Cur; }
 
   const TargetFieldRecord<Runtime> *operator->() const { return Cur; }
 
+  static const TargetFieldRecord<Runtime> *advanceRecordPointer(const TargetFieldRecord<Runtime> *Ptr, uint64_t bytes) {
+    return reinterpret_cast<const TargetFieldRecord<Runtime> *>(reinterpret_cast<const char *>(Ptr) + bytes);
+  }
+
   TargetFieldRecordIterator &operator++() {
-    ++Cur;
+    Cur = advanceRecordPointer(Cur, RecordSize);
     return *this;
   }
 
@@ -170,7 +178,10 @@ enum class FieldDescriptorKind : uint16_t {
   // An Objective-C class, which may be imported or defined in Swift.
   // In the former case, field type metadata is not emitted, and
   // must be obtained from the Objective-C runtime.
-  ObjCClass
+  ObjCClass,
+
+  // A COM interface protocol. Its existential is a single interface pointer.
+  COMProtocol,
 };
 
 // Field descriptors contain a collection of field records for a single
@@ -179,6 +190,16 @@ template <typename Runtime>
 class TargetFieldDescriptor {
   const TargetFieldRecord<Runtime> *getFieldRecordBuffer() const {
     return reinterpret_cast<const TargetFieldRecord<Runtime> *>(this + 1);
+  }
+
+  const TargetFieldRecord<Runtime> *getFieldRecordBufferEnd() const {
+    // We only ever emit FieldRecordSize equal to sizeof(FieldRecord). If it's
+    // anything else, consider it to be bad data and walk no records.
+    if (FieldRecordSize != sizeof(TargetFieldRecord<Runtime>))
+      return getFieldRecordBuffer();
+    return FieldRecordIterator::advanceRecordPointer(
+        getFieldRecordBuffer(),
+        (uint64_t)NumFields * (uint64_t)FieldRecordSize);
   }
 
 public:
@@ -194,19 +215,46 @@ public:
   using const_iterator = FieldRecordIterator;
 
   bool isEnum() const {
-    return (Kind == FieldDescriptorKind::Enum ||
-            Kind == FieldDescriptorKind::MultiPayloadEnum);
+    switch (Kind) {
+    case FieldDescriptorKind::Enum:
+    case FieldDescriptorKind::MultiPayloadEnum:
+      return true;
+    case FieldDescriptorKind::Class:
+    case FieldDescriptorKind::ObjCClass:
+    case FieldDescriptorKind::Protocol:
+    case FieldDescriptorKind::ClassProtocol:
+    case FieldDescriptorKind::ObjCProtocol:
+      return false;
+    }
   }
 
   bool isClass() const {
-    return (Kind == FieldDescriptorKind::Class ||
-            Kind == FieldDescriptorKind::ObjCClass);
+    switch (Kind) {
+    case FieldDescriptorKind::Class:
+    case FieldDescriptorKind::ObjCClass:
+      return true;
+    case FieldDescriptorKind::Enum:
+    case FieldDescriptorKind::MultiPayloadEnum:
+    case FieldDescriptorKind::Protocol:
+    case FieldDescriptorKind::ClassProtocol:
+    case FieldDescriptorKind::ObjCProtocol:
+      return false;
+    }
   }
 
   bool isProtocol() const {
-    return (Kind == FieldDescriptorKind::Protocol ||
-            Kind == FieldDescriptorKind::ClassProtocol ||
-            Kind == FieldDescriptorKind::ObjCProtocol);
+    switch (Kind) {
+    case FieldDescriptorKind::Protocol:
+    case FieldDescriptorKind::ClassProtocol:
+    case FieldDescriptorKind::ObjCProtocol:
+    case FieldDescriptorKind::COMProtocol:
+      return true;
+    case FieldDescriptorKind::Enum:
+    case FieldDescriptorKind::MultiPayloadEnum:
+    case FieldDescriptorKind::Class:
+    case FieldDescriptorKind::ObjCClass:
+      return false;
+    }
   }
 
   bool isStruct() const {
@@ -214,15 +262,13 @@ public:
   }
 
   const_iterator begin() const {
-    auto Begin = getFieldRecordBuffer();
-    auto End = Begin + NumFields;
-    return const_iterator { Begin, End };
+    return const_iterator { FieldRecordSize, getFieldRecordBuffer(),
+                            getFieldRecordBufferEnd() };
   }
 
   const_iterator end() const {
-    auto Begin = getFieldRecordBuffer();
-    auto End = Begin + NumFields;
-    return const_iterator { End, End };
+    auto End = getFieldRecordBufferEnd();
+    return const_iterator { FieldRecordSize, End, End };
   }
 
   llvm::ArrayRef<TargetFieldRecord<Runtime>> getFields() const {
@@ -375,111 +421,6 @@ public:
 
   llvm::StringRef getMangledTypeName() const {
     return Demangle::makeSymbolicMangledNameStringRef(TypeName.get());
-  }
-};
-
-class MultiPayloadEnumDescriptor {
-public:
-  const RelativeDirectPointer<const char> TypeName;
-
-private:
-  // This descriptor contains a series of 32-bit words
-  uint32_t contents[];
-
-  // Properties are stored in `contents` at particular indexes:
-
-  // uint32_t SizeFlags;
-  // Upper 16 bits are the size of the contents (in 32-bit words):
-  //  (This allows us to expand this structure in the future;
-  //  new fields should have accessors that test whether the
-  //  size is large enough and return "non-existent" if the
-  //  descriptor isn't large enough to have that field.)
-  // Lower 16 bits are flag bits
-
-  int getSizeFlagsIndex() const { return 0; }
-
-  // uint32_t PayloadSpareBitMaskByteOffsetCount;
-  // Number of bytes in "payload spare bits", and
-  // offset of them within the payload area
-  // Only present if `usePayloadSpareBits()`
-
-  int getPayloadSpareBitMaskByteCountIndex() const {
-    return getSizeFlagsIndex() + 1;
-  }
-
-  // uint8_t  *PayloadSpareBits;
-  // Variably-sized bitmask field (padded to a multiple of 4 bytes)
-  // Only present if `usePayloadSpareBits()`
-
-  int getPayloadSpareBitsIndex() const {
-    int PayloadSpareBitMaskByteCountFieldSize = usesPayloadSpareBits() ? 1 : 0;
-    return getPayloadSpareBitMaskByteCountIndex() + PayloadSpareBitMaskByteCountFieldSize;
-  }
-
-  // uint32_t foo;
-  // TODO: Some future field
-  // int getFooIndex() const {
-  //   int PayloadSpareBitMaskFieldSize = (getPayloadSpareBitMaskByteCount() + 3) / 4;
-  //   return getPayloadSpareBitsIndex() + PayloadSpareBitMaskFieldSize;
-  // }
-
-  // uint32_t getFoo() const {
-  //   if (getFooIndex() < getContentsSizeInWords()) {
-  //       return contents[getFooIndex()];
-  //   } else {
-  //       return 0; // Field isn't present
-  //   }
-  // }
-
-public:
-  //
-  // Data derived from the above...
-  //
-
-  uint32_t getContentsSizeInWords() const {
-    return contents[getSizeFlagsIndex()] >> 16;
-  }
-
-  size_t getSizeInBytes() const {
-//    assert(getContentsSizeInWords() > 0 && "Malformed MPEnum reflection record");
-    size_t sizeInBytes = sizeof(TypeName) + getContentsSizeInWords() * 4;
-    return sizeInBytes;
-  }
-
-  uint32_t getFlags() const {
-    assert(getContentsSizeInWords() > 0 && "Malformed MPEnum reflection record");
-    return contents[getSizeFlagsIndex()] & 0xffff;
-  }
-
-  bool usesPayloadSpareBits() const {
-    return getFlags() & 1;
-  }
-
-  uint32_t getPayloadSpareBitMaskByteOffset() const {
-    if (usesPayloadSpareBits()) {
-      return contents[getPayloadSpareBitMaskByteCountIndex()] >> 16;
-    } else {
-      return 0;
-    }
-  }
-
-  uint32_t getPayloadSpareBitMaskByteCount() const {
-    if (usesPayloadSpareBits()) {
-      auto byteCount = contents[getPayloadSpareBitMaskByteCountIndex()] & 0xffff;
-      assert(getContentsSizeInWords() >= 2 + (byteCount + 3) / 4
-            && "Malformed MPEnum reflection record: mask bigger than record");
-      return byteCount;
-    } else {
-      return 0;
-    }
-  }
-
-  const uint8_t *getPayloadSpareBits() const {
-    if (usesPayloadSpareBits()) {
-      return reinterpret_cast<const uint8_t *>(&contents[getPayloadSpareBitsIndex()]);
-    } else {
-      return nullptr;
-    }
   }
 };
 

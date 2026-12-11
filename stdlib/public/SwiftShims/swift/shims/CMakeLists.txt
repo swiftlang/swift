@@ -8,6 +8,7 @@ set(sources
   KeyPath.h
   LibcOverlayShims.h
   LibcShims.h
+  Metadata.h
   MetadataSections.h
   ObjCShims.h
   Random.h
@@ -21,8 +22,8 @@ set(sources
   System.h
   Target.h
   ThreadLocalStorage.h
-  UnicodeData.h
   Visibility.h
+  _SwiftCOMShims.h
   _SwiftConcurrency.h
   _SwiftDistributed.h
   _SynchronizationShims.h
@@ -63,28 +64,48 @@ foreach(input ${sources})
   list(APPEND outputs "${output_dir_static}/${input}")
 endforeach()
 if (SWIFT_STDLIB_INSTALL_PARENT_MODULE_FOR_SHIMS)
-  # Copy the module map into the parent directory. Using "parent.modulemap"
-  # instead of putting "module.modulemap" into the parent module to avoid
-  # module redefinition conflicts with the toolchain.
-  add_custom_command(
-      OUTPUT "${output_dir}/../module.modulemap"
-      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/parent.modulemap"
-      COMMAND
-        "${CMAKE_COMMAND}" "-E" "copy_if_different"
-        "${CMAKE_CURRENT_SOURCE_DIR}/parent.modulemap"
-        "${output_dir}/../module.modulemap"
-      COMMENT "Copying parent.modulemap to ${output_dir}")
-  list(APPEND outputs "${output_dir}/../module.modulemap")
+  # Generate the module maps for the resource directory `resource_dir`, whose
+  # SwiftPlatform headers live in `include_dir`/SwiftPlatform:
+  #
+  #   `resource_dir`/module.modulemap               (the parent module map)
+  #   `resource_dir`/SwiftPlatform/module.modulemap
+  #
+  # The parent module map is generated from "parent.modulemap.in" (rather
+  # than being "module.modulemap" in the source tree) to avoid module
+  # redefinition conflicts with the toolchain.
+  #
+  # For the same reason, the SwiftPlatform module map lives in the resource
+  # directory rather than next to its headers. When a toolchain is installed
+  # to /usr, <prefix>/include is a default header search path. When a module
+  # lookup fails, Clang loads the module maps in every subdirectory of each
+  # search path. It would then find that toolchain's
+  # include/SwiftPlatform/module.modulemap while a different toolchain is in
+  # use, and report a redefinition of SwiftPlatform.
+  function(swift_generate_parent_modulemap resource_dir include_dir)
+    cmake_path(SET resource_dir NORMALIZE "${resource_dir}")
+    cmake_path(SET include_dir NORMALIZE "${include_dir}")
+    file(RELATIVE_PATH SWIFT_PLATFORM_UMBRELLA_HEADER
+         "${resource_dir}/SwiftPlatform"
+         "${include_dir}/SwiftPlatform/SwiftPlatform.h")
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/SwiftPlatform.modulemap.in"
+                   "${resource_dir}/SwiftPlatform/module.modulemap" @ONLY)
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/parent.modulemap.in"
+                   "${resource_dir}/module.modulemap" @ONLY)
+  endfunction()
+
+  swift_generate_parent_modulemap("${SWIFTLIB_DIR}" "${SWIFT_INCLUDE_DIR}")
+  # The installed module maps are laid out as <prefix>/lib/swift/module.modulemap
+  # and <prefix>/lib/swift_static/module.modulemap (each with a SwiftPlatform
+  # subdirectory), with the headers in <prefix>/include.
+  swift_generate_parent_modulemap(
+      "${CMAKE_CURRENT_BINARY_DIR}/install/lib/swift"
+      "${CMAKE_CURRENT_BINARY_DIR}/install/include")
   if(SWIFT_BUILD_STATIC_STDLIB)
-    add_custom_command(
-        OUTPUT "${output_dir_static}/../module.modulemap"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/parent.modulemap"
-        COMMAND
-          "${CMAKE_COMMAND}" "-E" "copy_if_different"
-          "${CMAKE_CURRENT_SOURCE_DIR}/parent.modulemap"
-          "${output_dir_static}/../module.modulemap"
-        COMMENT "Copying parent.modulemap to ${output_dir_static}")
-    list(APPEND outputs "${output_dir_static}/../module.modulemap")
+    swift_generate_parent_modulemap(
+        "${SWIFTSTATICLIB_DIR}" "${SWIFT_INCLUDE_DIR}")
+    swift_generate_parent_modulemap(
+        "${CMAKE_CURRENT_BINARY_DIR}/install/lib/swift_static"
+        "${CMAKE_CURRENT_BINARY_DIR}/install/include")
   endif()
 endif()
 # Put the output dir itself last so that it isn't considered the primary output.
@@ -126,6 +147,9 @@ else()
   # ... or the one we just built
   set(clang_headers_location "${LLVM_LIBRARY_OUTPUT_INTDIR}/clang/${CLANG_VERSION_MAJOR}")
 endif()
+
+# Normalize the path.
+cmake_path(CONVERT "${clang_headers_location}" TO_CMAKE_PATH_LIST clang_headers_location NORMALIZE)
 
 add_custom_command_target(unused_var
     COMMAND
@@ -171,6 +195,7 @@ if(NOT SWIFT_BUILT_STANDALONE)
 
   foreach(target
       symlink_clang_headers
+      symlink_clang_headers_static
       clang-builtin-headers
       clang-resource-dir-symlink
       clang-builtin-headers-in-clang-resource-dir)
@@ -222,8 +247,11 @@ swift_install_in_component(FILES ${sources}
                            DESTINATION "lib/swift/shims"
                            COMPONENT stdlib)
 if (SWIFT_STDLIB_INSTALL_PARENT_MODULE_FOR_SHIMS)
-  swift_install_in_component(FILES "${output_dir}/../module.modulemap"
+  swift_install_in_component(FILES "${CMAKE_CURRENT_BINARY_DIR}/install/lib/swift/module.modulemap"
                              DESTINATION "lib/swift"
+                             COMPONENT stdlib)
+  swift_install_in_component(FILES "${CMAKE_CURRENT_BINARY_DIR}/install/lib/swift/SwiftPlatform/module.modulemap"
+                             DESTINATION "lib/swift/SwiftPlatform"
                              COMPONENT stdlib)
 endif()
 
@@ -232,23 +260,38 @@ swift_install_in_component(FILES ${sources}
                            DESTINATION "lib/swift_static/shims"
                            COMPONENT stdlib)
 if (SWIFT_STDLIB_INSTALL_PARENT_MODULE_FOR_SHIMS)
-  swift_install_in_component(FILES "${output_dir_static}/../module.modulemap"
+  swift_install_in_component(FILES "${CMAKE_CURRENT_BINARY_DIR}/install/lib/swift_static/module.modulemap"
                              DESTINATION "lib/swift_static"
+                             COMPONENT stdlib)
+  swift_install_in_component(FILES "${CMAKE_CURRENT_BINARY_DIR}/install/lib/swift_static/SwiftPlatform/module.modulemap"
+                             DESTINATION "lib/swift_static/SwiftPlatform"
                              COMPONENT stdlib)
 endif()
 endif()
 
 # Install Clang headers under the Swift library so that an installed Swift's
 # module importer can find the compiler headers corresponding to its Clang.
-swift_install_in_component(DIRECTORY "${clang_headers_location}/"
-                           DESTINATION "lib/swift/clang"
-                           COMPONENT clang-builtin-headers
-                           REGEX "\.(h|modulemap)$")
+if(SWIFT_STDLIB_INSTALL_ONLY_CLANG_RESOURCE_HEADERS)
+  set(clang_headers_source "${clang_headers_location}/include/")
+  set(clang_headers_dest_suffix "/include")
+  set(clang_headers_filter
+      FILES_MATCHING
+      REGEX "\.(h|modulemap)$")
+else()
+  set(clang_headers_source "${clang_headers_location}/")
+  set(clang_headers_dest_suffix "")
+  set(clang_headers_filter)
+endif()
 
-swift_install_in_component(DIRECTORY "${clang_headers_location}/"
-  DESTINATION "lib/swift_static/clang"
+swift_install_in_component(DIRECTORY "${clang_headers_source}"
+                           DESTINATION "lib/swift/clang${clang_headers_dest_suffix}"
+                           COMPONENT clang-builtin-headers
+                           ${clang_headers_filter})
+
+swift_install_in_component(DIRECTORY "${clang_headers_source}"
+  DESTINATION "lib/swift_static/clang${clang_headers_dest_suffix}"
   COMPONENT clang-builtin-headers
-  REGEX "\.(h|modulemap)$")
+  ${clang_headers_filter})
 
 if(SWIFT_BUILD_RUNTIME_WITH_HOST_COMPILER OR SWIFT_PREBUILT_CLANG)
   # This will still link against the Swift-forked clang headers if the Swift

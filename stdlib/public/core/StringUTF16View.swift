@@ -141,6 +141,11 @@ extension String.UTF16View: BidirectionalCollection {
   @inline(__always)
   internal var _breadcrumbStride: Int { _StringBreadcrumbs.breadcrumbStride }
 
+  /// Returns the index value immediately after the index you provide.
+  ///
+  /// - Parameter idx: A valid index of the collection. `idx` must be less than
+  ///   `endIndex`.
+  /// - Returns: The index value immediately after `idx`.
   @inlinable @inline(__always)
   public func index(after idx: Index) -> Index {
     var idx = _guts.ensureMatchingEncoding(idx)
@@ -169,6 +174,11 @@ extension String.UTF16View: BidirectionalCollection {
       ._knownUTF8
   }
 
+  /// Returns the index value immediately before the index you provide.
+  ///
+  /// - Parameter idx: A valid index of the collection. `idx` must be greater
+  ///   than `startIndex`.
+  /// - Returns: The index value immediately before `idx`.
   @inlinable @inline(__always)
   public func index(before idx: Index) -> Index {
     var idx = _guts.ensureMatchingEncoding(idx)
@@ -197,6 +207,13 @@ extension String.UTF16View: BidirectionalCollection {
     return idx.encoded(offsetBy: -len)._scalarAligned._knownUTF8
   }
 
+  /// Returns an index that is the specified distance from the given index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  /// - Returns: An index offset by `n` from the index `i`.
   @_effects(releasenone)
   public func index(_ i: Index, offsetBy n: Int) -> Index {
     var i = _guts.ensureMatchingEncoding(i)
@@ -226,6 +243,19 @@ extension String.UTF16View: BidirectionalCollection {
     return result
   }
 
+  /// Returns an index that is the specified distance from the given index,
+  /// unless that distance is beyond a given limiting index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  ///   - limit: A valid index of the collection to use as a limit. If `n > 0`,
+  ///     a limit that is less than `i` has no effect. Likewise, if `n < 0`, a
+  ///     limit that is greater than `i` has no effect.
+  /// - Returns: An index offset by `n` from the index `i`, unless that index
+  ///   would be beyond `limit` in the direction of movement. In that case, the
+  ///   method returns `nil`.
   @_effects(releasenone)
   public func index(
     _ i: Index, offsetBy n: Int, limitedBy limit: Index
@@ -415,7 +445,7 @@ extension String.UTF16View: BidirectionalCollection {
   ///     print("First character's UTF-16 code unit: \(greeting.utf16[i])")
   ///     // Prints "First character's UTF-16 code unit: 72"
   ///
-  /// - Parameter position: A valid index of the view. `position` must be
+  /// - Parameter idx: A valid index of the view. `idx` must be
   ///   less than the view's end index.
   @inlinable @inline(__always)
   public subscript(idx: Index) -> UTF16.CodeUnit {
@@ -425,7 +455,7 @@ extension String.UTF16View: BidirectionalCollection {
     return self[_unchecked: idx]
   }
 
-  @_alwaysEmitIntoClient @inline(__always)
+  @export(implementation) @inline(__always)
   internal subscript(_unchecked idx: Index) -> UTF16.CodeUnit {
     if _fastPath(_guts.isFastUTF8) {
       let scalar = _guts.fastUTF8Scalar(
@@ -434,6 +464,22 @@ extension String.UTF16View: BidirectionalCollection {
     }
 
     return _foreignSubscript(position: idx)
+  }
+  
+  internal subscript(nativeNonASCIIOffset offset: Int) -> UTF16.CodeUnit {
+    @_effects(releasenone) get {
+      let threshold = _breadcrumbStride / 2
+      // Do not use breadcrumbs if directly computing the result is expected
+      // to be cheaper
+      let idx = offset < threshold ?
+        _index(startIndex, offsetBy: offset)._knownUTF8 :
+        _nativeGetIndex(for: offset)
+      _precondition(idx._encodedOffset < _guts.count,
+                    "String index is out of bounds")
+      let scalar = _guts.fastUTF8Scalar(
+        startingAt: _guts.scalarAlign(idx)._encodedOffset)
+      return scalar.utf16[idx.transcodedOffset]
+    }
   }
 }
 
@@ -485,6 +531,52 @@ extension String.UTF16View {
   @inlinable
   public __consuming func makeIterator() -> Iterator {
     return Iterator(_guts)
+  }
+
+  @available(SwiftStdlib 6.5, *)
+  public __consuming func _copyContents(
+    initializing buffer: UnsafeMutableBufferPointer<Unicode.UTF16.CodeUnit>
+  ) -> (Iterator, UnsafeMutableBufferPointer<Unicode.UTF16.CodeUnit>.Index) {
+    let count = self.count
+    // An empty view needs no storage, so tolerate a nil/empty destination
+    // (e.g. `Array`'s zero-capacity buffer) rather than trapping on it.
+    guard count > 0 else {
+      return ("".utf16.makeIterator(), 0)
+    }
+    guard unsafe buffer.baseAddress != nil else {
+      _preconditionFailure(
+        "Attempt to copy string contents into nil buffer pointer")
+    }
+    guard buffer.count >= count else {
+      _preconditionFailure(
+        "Insufficient space to copy string contents")
+    }
+
+    if _fastPath(_guts.isFastUTF8) {
+      unsafe _nativeCopy(
+        into: unsafe UnsafeMutableBufferPointer(
+          start: buffer.baseAddress,
+          count: count
+        ),
+        offsetRange: 0 ..< count
+      )
+      // Everything was copied; the "remaining" iterator is empty.
+      return ("".utf16.makeIterator(), count)
+    }
+
+#if _runtime(_ObjC)
+    // Foreign (bridged) strings can't use `_nativeCopy`, but can use ObjC
+    _guts._object.withCocoaObject { ns in
+      unsafe _cocoaStringCopyCharacters(
+        from: ns,
+        range: 0 ..< count,
+        into: buffer.baseAddress._unsafelyUnwrappedUnchecked
+      )
+    }
+    return ("".utf16.makeIterator(), count)
+#else
+    fatalError("No foreign strings on non-ObjC platforms in this version of Swift")
+#endif
   }
 }
 
@@ -615,6 +707,10 @@ extension String.UTF16View: CustomReflectable {
 extension String.UTF16View {
   public typealias SubSequence = Substring.UTF16View
 
+  /// Accesses a contiguous subrange of the collection's elements.
+  ///
+  /// - Parameter r: A range of the collection's indices. The bounds of the
+  ///   range must be valid indices of the collection.
   public subscript(r: Range<Index>) -> Substring.UTF16View {
     let r = _guts.validateSubscalarRange(r)
     return Substring.UTF16View(self, _bounds: r)
@@ -692,7 +788,7 @@ extension String.UTF16View {
   // (referring to the second surrogate) and returns `idx`. Otherwise, this will
   // scalar-align the index. This is needed because we may be passed a
   // non-scalar-aligned index from the UTF8View.
-  @_alwaysEmitIntoClient // Swift 5.1
+  @export(implementation) // Swift 5.1
   @inline(__always)
   internal func _utf16AlignNativeIndex(_ idx: String.Index) -> String.Index {
     _internalInvariant(!_guts.isForeign)
@@ -712,46 +808,34 @@ extension String.Index {
   }
 }
 
-// Breadcrumb-aware acceleration
-extension _StringGuts {
-  @inline(__always)
-  fileprivate func _useBreadcrumbs(forEncodedOffset offset: Int) -> Bool {
-    return hasBreadcrumbs && offset >= _StringBreadcrumbs.breadcrumbStride
-  }
-}
-
 extension String.UTF16View {
   
 #if SWIFT_STDLIB_ENABLE_VECTOR_TYPES
   @inline(__always)
-  internal func _utf16Length<U: SIMD, S: SIMD>(
+  internal func _utf16LengthWithoutUnalignedTail(
     readPtr: inout UnsafeRawPointer,
-    endPtr: UnsafeRawPointer,
-    unsignedSIMDType: U.Type,
-    signedSIMDType: S.Type
-  ) -> Int where U.Scalar == UInt8, S.Scalar == Int8 {
+    endPtr: UnsafeRawPointer
+  ) -> Int {
     var utf16Count = 0
-    
-    while unsafe readPtr + MemoryLayout<U>.stride < endPtr {
+
+    while unsafe readPtr + MemoryLayout<SIMD8<UInt8>>.stride < endPtr {
       //Find the number of continuations (0b10xxxxxx)
-      let sValue = unsafe readPtr.loadUnaligned(as: S.self)
-      let continuations = S.zero.replacing(with: S.one, where: sValue .< -65 + 1)
-            
+      let sValue = unsafe readPtr.loadUnaligned(as: SIMD8<Int8>.self)
+      let continuations = SIMD8<Int8>.zero.replacing(
+        with: SIMD8<Int8>.one, where: sValue .< -65 + 1)
+
       //Find the number of 4 byte code points (0b11110xxx)
-      let uValue = unsafe readPtr.loadUnaligned(as: U.self)
-      let fourBytes = unsafe S.zero.replacing(
-        with: S.one,
-        where: unsafeBitCast(
-          uValue .>= 0b11110000,
-          to: SIMDMask<S.MaskStorage>.self
-        )
+      let uValue = unsafe readPtr.loadUnaligned(as: SIMD8<UInt8>.self)
+      let fourBytes = SIMD8<Int8>.zero.replacing(
+        with: SIMD8<Int8>.one,
+        where: uValue .>= 0b11110000
       )
-      
-      utf16Count &+= U.scalarCount + Int((fourBytes &- continuations).wrappedSum())
-            
-      unsafe readPtr += MemoryLayout<U>.stride
+
+      utf16Count &+= 8 + Int(_wrappedSum(fourBytes &- continuations))
+
+      unsafe readPtr += MemoryLayout<SIMD8<UInt8>>.stride
     }
-    
+
     return utf16Count
   }
 #endif
@@ -759,7 +843,7 @@ extension String.UTF16View {
   internal func _utf16Distance(from start: Index, to end: Index) -> Int {
     _internalInvariant(end.transcodedOffset == 0 || end.transcodedOffset == 1)
         
-    return unsafe (end.transcodedOffset - start.transcodedOffset) + _guts.withFastUTF8(
+    return (end.transcodedOffset - start.transcodedOffset) + _guts.withFastUTF8(
       range: start._encodedOffset ..< end._encodedOffset
     ) { utf8 in
       let rawBuffer = UnsafeRawBufferPointer(utf8)
@@ -780,14 +864,9 @@ extension String.UTF16View {
       }
 
 #if SWIFT_STDLIB_ENABLE_VECTOR_TYPES
-      // TODO: Currently, using SIMD sizes above SIMD8 is slower
-      // Once that's fixed we should go up to SIMD64 here
-      
-      unsafe utf16Count &+= _utf16Length(
+      unsafe utf16Count &+= _utf16LengthWithoutUnalignedTail(
         readPtr: &readPtr,
-        endPtr: endPtr,
-        unsignedSIMDType: SIMD8<UInt8>.self,
-        signedSIMDType: SIMD8<Int8>.self
+        endPtr: endPtr
       )
    
       //TO CONSIDER: SIMD widths <8 here
@@ -847,18 +926,17 @@ extension String.UTF16View {
     if idx == startIndex { return 0 }
 
     let idx = _utf16AlignNativeIndex(idx)
+    
+    // Simple and common: endIndex aka `length`.
+    if idx == endIndex {
+      return _guts.getUTF16Count()
+    }
 
     guard _guts._useBreadcrumbs(forEncodedOffset: idx._encodedOffset) else {
       return _utf16Distance(from: startIndex, to: idx)
     }
 
-    let breadcrumbs = _guts.loadUnmanagedBreadcrumbs()
-
-    // Simple and common: endIndex aka `length`.
-    if idx == endIndex {
-      return unsafe breadcrumbs._withUnsafeGuaranteedRef { $0.utf16Length }
-    }
-
+    let breadcrumbs = unsafe _guts.loadUnmanagedBreadcrumbs()
     return unsafe breadcrumbs._withUnsafeGuaranteedRef { crumbs in
       // Otherwise, find the nearest lower-bound breadcrumb and count from there
       // FIXME: Starting from the upper-bound crumb when that is closer would
@@ -890,16 +968,24 @@ extension String.UTF16View {
         _encodedOffset: offset
       )._scalarAligned._encodingIndependent
     }
+    
+    let useCrumbs = _guts._useBreadcrumbs(forEncodedOffset: offset)
+    
+    if _guts.hasOneCrumb || useCrumbs {
+      // Simple and common: endIndex aka `length`.
+      let utf16Count = _guts.getUTF16Count()
+      if offset == utf16Count {
+        _internalInvariant(endIndex == _index(
+          startIndex, offsetBy: offset)._knownUTF8)
+        return endIndex
+      }
+    }
 
-    guard _guts._useBreadcrumbs(forEncodedOffset: offset) else {
+    guard useCrumbs else {
       return _index(startIndex, offsetBy: offset)._knownUTF8
     }
 
-    // Simple and common: endIndex aka `length`.
-    let breadcrumbs = _guts.loadUnmanagedBreadcrumbs()
-    let utf16Count = unsafe breadcrumbs._withUnsafeGuaranteedRef { $0.utf16Length }
-    if offset == utf16Count { return endIndex }
-
+    let breadcrumbs = unsafe _guts.loadUnmanagedBreadcrumbs()
     // Otherwise, find the nearest lower-bound breadcrumb and advance that
     // FIXME: Starting from the upper-bound crumb when that is closer would cut
     // the average cost of the subsequent iteration by 50%.
@@ -909,45 +995,155 @@ extension String.UTF16View {
     _internalInvariant(crumb._canBeUTF8 && crumb._encodedOffset <= _guts.count)
     if remaining == 0 { return crumb }
 
-    return unsafe _guts.withFastUTF8 { utf8 in
-      var readIdx = crumb._encodedOffset
-      let readEnd = utf8.count
-      _internalInvariant(readIdx < readEnd)
-
-      var utf16I = 0
-      let utf16End: Int = remaining
-
-      // Adjust for sub-scalar initial transcoding: If we're starting the scan
-      // at a trailing surrogate, then we set our starting count to be -1 so as
-      // offset counting the leading surrogate.
-      if crumb.transcodedOffset != 0 {
-        utf16I = -1
-      }
-
-      while true {
-        _precondition(readIdx < readEnd, "String index is out of bounds")
-        let len = unsafe _utf8ScalarLength(utf8[_unchecked: readIdx])
-        let utf16Len = len == 4 ? 2 : 1
-        utf16I &+= utf16Len
-
-        if utf16I >= utf16End {
-          // Uncommon: final sub-scalar transcoded offset
-          if _slowPath(utf16I > utf16End) {
-            _internalInvariant(utf16Len == 2)
-            return Index(
-              encodedOffset: readIdx, transcodedOffset: 1
-            )._knownUTF8
-          }
-          return Index(
-            _encodedOffset: readIdx &+ len
-          )._scalarAligned._knownUTF8
-        }
-
-        readIdx &+= len
-      }
-      fatalError()
+    return _guts.withFastUTF8 { utf8 in
+      unsafe _nativeIndex(utf8, from: crumb, offsetBy: remaining)
     }
   }
+
+  /// Return the index `offset` UTF-16 code units forward from `crumb`.
+  /// `crumb` must be scalar-aligned or a trailing-surrogate index, and there
+  /// must be at least `offset` UTF-16 code units between `crumb` and the end.
+  @_effects(releasenone)
+  @inline(__always)
+  internal func _nativeIndex(
+    _ utf8: UnsafeBufferPointer<UInt8>,
+    from crumb: Index,
+    offsetBy offset: Int
+  ) -> Index {
+    var readIdx = crumb._encodedOffset
+    let readEnd = utf8.count
+
+    var utf16I = 0
+    let utf16End: Int = offset
+
+    // Adjust for sub-scalar initial transcoding: If we're starting the scan
+    // at a trailing surrogate, then we set our starting count to be -1 so as
+    // offset counting the leading surrogate.
+    if crumb.transcodedOffset != 0 {
+      utf16I = -1
+    }
+
+#if SWIFT_STDLIB_ENABLE_VECTOR_TYPES
+    // Guess-and-check fast path.
+    //
+    // The smallest possible UTF8 distance for N UTF16 code units is N bytes.
+    // Start there, and use the vectorized length function to quickly find how
+    // far over that minimum we actually are. If this run happens to be all
+    // ASCII, it will be correct. If not, it gets us vectorized counting of
+    // the initial prefix, and we then repeat from where we landed: each round
+    // turns another chunk of the remaining distance into a vectorized count
+    // instead of a scalar walk. The range shrinks every round (dense UTF-8
+    // means a larger undershoot, so more rounds), so we stop once it drops
+    // below `guessThreshold` and let the scalar loop below finish the tail.
+    //
+    // `guessThreshold` has to be at least 16, otherwise we don't hit the
+    // vector path in _utf16Distance. It also amortizes setup/call overhead,
+    // and gates each round so we never guess a range too small to vectorize.
+    let guessThreshold = 32
+    if offset >= guessThreshold {
+      var current = crumb
+      var unitsRemaining = offset
+      repeat {
+        let guessOffset = unsafe _scalarAlign(
+          utf8, current._encodedOffset &+ unitsRemaining)
+        let guessIndex = String.Index(
+          encodedOffset: guessOffset, transcodedOffset: 0
+        )._knownUTF8
+        let guessDistance = _utf16Distance(from: current, to: guessIndex)
+        _internalInvariant(guessDistance <= unitsRemaining)
+        if guessDistance == unitsRemaining {
+          return guessIndex
+        }
+        unitsRemaining &-= guessDistance
+        current = guessIndex
+      } while unitsRemaining >= guessThreshold
+      readIdx = current._encodedOffset
+      utf16I = offset &- unitsRemaining
+    }
+#endif
+
+    _internalInvariant(readIdx < readEnd)
+
+    while true {
+      _precondition(readIdx < readEnd, "String index is out of bounds")
+      let len = unsafe _utf8ScalarLength(utf8[_unchecked: readIdx])
+      let utf16Len = len == 4 ? 2 : 1
+      utf16I &+= utf16Len
+
+      if utf16I >= utf16End {
+        // Uncommon: final sub-scalar transcoded offset
+        if _slowPath(utf16I > utf16End) {
+          _internalInvariant(utf16Len == 2)
+          return Index(
+            encodedOffset: readIdx, transcodedOffset: 1
+          )._knownUTF8
+        }
+        return Index(
+          _encodedOffset: readIdx &+ len
+        )._scalarAligned._knownUTF8
+      }
+
+      readIdx &+= len
+    }
+    fatalError()
+  }
+  
+  // See _nativeCopy(into:alignedRange:), except this uses un-verified UTF16
+  // offsets instead of aligned indexes
+  internal func _nativeCopy(
+    into buffer: UnsafeMutableBufferPointer<UInt16>,
+    offsetRange range: Range<Int>
+  ) {
+    let alignedRange = _indexRange(for: range, from: startIndex)
+    _precondition(alignedRange.lowerBound._encodedOffset <= _guts.count &&
+                  alignedRange.upperBound._encodedOffset <= _guts.count,
+      "String index is out of bounds")
+    unsafe _nativeCopy(
+      into: buffer,
+      alignedRange: alignedRange.lowerBound ..< alignedRange.upperBound)
+  }
+
+#if SWIFT_STDLIB_ENABLE_VECTOR_TYPES
+  @inline(__always)
+  internal static func _utf8WordIsASCII(_ p: UnsafePointer<UInt8>) -> Bool {
+    let word = unsafe UnsafeRawPointer(p).loadUnaligned(as: UInt64.self)
+    return word & 0x8080_8080_8080_8080 == 0
+  }
+
+  @inline(never) //outlined to avoid regressing codegen for non-ASCII inputs
+  internal static func transcodeASCIIChunk(
+    _ utf8: UnsafeBufferPointer<UInt8>,
+    from start: Int,
+    to end: Int,
+    into buffer: UnsafeMutableBufferPointer<UInt16>,
+    at writeStart: Int
+  ) -> Int {
+    let src = unsafe utf8.baseAddress._unsafelyUnwrappedUnchecked
+    let dst = unsafe buffer.baseAddress._unsafelyUnwrappedUnchecked
+    var readIdx = start
+    var writeIdx = writeStart
+    let blockSize = 16
+    while readIdx &+ blockSize <= end {
+      let block = unsafe UnsafeRawPointer(
+        src + readIdx
+      ).loadUnaligned(as: SIMD16<UInt8>.self)
+      if block.max() >= 0x80 { break }
+      for i in 0 ..< blockSize {
+        unsafe (dst + writeIdx + i).initialize(to: UInt16(block[i]))
+      }
+      readIdx &+= blockSize
+      writeIdx &+= blockSize
+    }
+    while readIdx < end {
+      let byte = unsafe src[readIdx]
+      if byte >= 0x80 { break }
+      unsafe (dst + writeIdx).initialize(to: UInt16(byte))
+      readIdx &+= 1
+      writeIdx &+= 1
+    }
+    return readIdx &- start
+  }
+#endif
 
   // Copy (i.e. transcode to UTF-16) our contents into a buffer. `alignedRange`
   // means that the indices are part of the UTF16View.indices -- they are either
@@ -962,16 +1158,18 @@ extension String.UTF16View {
       range.lowerBound == _utf16AlignNativeIndex(range.lowerBound))
     _internalInvariant(
       range.upperBound == _utf16AlignNativeIndex(range.upperBound))
-
+    
     if _slowPath(range.isEmpty) { return }
-
+    
     let isASCII = _guts.isASCII
-    return unsafe _guts.withFastUTF8 { utf8 in
+    return _guts.withFastUTF8 { utf8 in
+      // `writeIdx` starts at 0 and only increases, so the checked stores below
+      // assume it is non-negative and keep only their upper-bound check.
       var writeIdx = 0
       let writeEnd = buffer.count
       var readIdx = range.lowerBound._encodedOffset
       let readEnd = range.upperBound._encodedOffset
-
+      
       if isASCII {
         _internalInvariant(range.lowerBound.transcodedOffset == 0)
         _internalInvariant(range.upperBound.transcodedOffset == 0)
@@ -984,7 +1182,7 @@ extension String.UTF16View {
         }
         return
       }
-
+      
       // Handle mid-transcoded-scalar initial index
       if _slowPath(range.lowerBound.transcodedOffset != 0) {
         _internalInvariant(range.lowerBound.transcodedOffset == 1)
@@ -995,33 +1193,57 @@ extension String.UTF16View {
         readIdx &+= len
         writeIdx &+= 1
       }
-
+      
       // Transcode middle
       while readIdx < readEnd {
+        #if SWIFT_STDLIB_ENABLE_VECTOR_TYPES
+        if readIdx &+ 8 <= readEnd {
+          let p = unsafe utf8.baseAddress._unsafelyUnwrappedUnchecked + readIdx
+          // If we see 8 bytes of ASCII, guess that we may be at the start of a long run of ASCII and bulk-transcode until we hit non-ASCII. transcodeASCIIChunk() is frameless, so the overhead if we guess wrong is minimal
+          if unsafe Self._utf8WordIsASCII(p) {
+            let transcodedCount = unsafe Self.transcodeASCIIChunk(
+              utf8, from: readIdx, to: readEnd, into: buffer, at: writeIdx)
+            readIdx &+= transcodedCount
+            writeIdx &+= transcodedCount
+            continue
+          }
+        }
+        #endif
         let (scalar, len) = unsafe _decodeScalar(utf8, startingAt: readIdx)
-        unsafe buffer[writeIdx] = scalar.utf16[0]
+        unsafe buffer[_assumeNonNegative(writeIdx)] = scalar.utf16[0]
         readIdx &+= len
         writeIdx &+= 1
         if _slowPath(scalar.utf16.count == 2) {
           // Note: this is intentionally not using the _unchecked subscript.
           // (We rely on debug assertions to catch out of bounds access.)
-          unsafe buffer[writeIdx] = scalar.utf16[1]
+          unsafe buffer[_assumeNonNegative(writeIdx)] = scalar.utf16[1]
           writeIdx &+= 1
         }
       }
-
+      
       // Handle mid-transcoded-scalar final index
       if _slowPath(range.upperBound.transcodedOffset == 1) {
         _internalInvariant(writeIdx < writeEnd)
         let (scalar, _) = unsafe _decodeScalar(utf8, startingAt: readIdx)
         _internalInvariant(scalar.utf16.count == 2)
-
+        
         // Note: this is intentionally not using the _unchecked subscript.
         // (We rely on debug assertions to catch out of bounds access.)
-        unsafe buffer[writeIdx] = scalar.utf16[0]
+        unsafe buffer[_assumeNonNegative(writeIdx)] = scalar.utf16[0]
         writeIdx &+= 1
       }
       _internalInvariant(writeIdx <= writeEnd)
     }
+  }
+}
+
+extension String.UTF16View {
+  /// Returns a boolean value indicating whether this UTF16 view
+  /// is trivially identical to `other`.
+  ///
+  /// - Complexity: O(1)
+  @available(StdlibDeploymentTarget 6.4, *)
+  public func isTriviallyIdentical(to other: Self) -> Bool {
+    self._guts.isTriviallyIdentical(to: other._guts)
   }
 }

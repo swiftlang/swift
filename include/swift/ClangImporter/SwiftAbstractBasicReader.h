@@ -64,6 +64,15 @@ public:
     return uint32_t(asImpl().readUInt64());
   }
 
+  clang::UnsignedOrNone readUnsignedOrNone() {
+    return clang::UnsignedOrNone::fromInternalRepresentation(
+        unsigned(asImpl().readUInt64()));
+  }
+
+  clang::DynAllocKind readDynAllocKind() {
+    return clang::DynAllocKind(asImpl().readUInt64());
+  }
+
   clang::Selector readSelector() {
     uint64_t numArgsPlusOne = asImpl().readUInt64();
 

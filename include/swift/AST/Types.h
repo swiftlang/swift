@@ -19,6 +19,7 @@
 #define SWIFT_TYPES_H
 
 #include "swift/AST/ASTAllocated.h"
+#include "swift/AST/AttrKind.h"
 #include "swift/AST/AutoDiff.h"
 #include "swift/AST/DeclContext.h"
 #include "swift/AST/DiagnosticEngine.h"
@@ -29,6 +30,8 @@
 #include "swift/AST/KnownProtocols.h"
 #include "swift/AST/Ownership.h"
 #include "swift/AST/ProtocolConformanceRef.h"
+#include "swift/AST/RecursiveTypeProperties.h"
+#include "swift/AST/ScopeRestrictions.h"
 #include "swift/AST/SubstitutionMap.h"
 #include "swift/AST/Type.h"
 #include "swift/AST/TypeAlignments.h"
@@ -37,7 +40,8 @@
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/Debug.h"
 #include "swift/Basic/InlineBitfield.h"
-#include "swift/Basic/UUID.h"
+#include "swift/Basic/SmallPtrSetVector.h"
+#include "llvm/ADT/APSInt.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMapInfo.h"
 #include "llvm/ADT/DenseSet.h"
@@ -53,6 +57,10 @@
 namespace llvm {
 struct fltSemantics;
 } // namespace llvm
+
+namespace clang {
+class FunctionType;
+} // namespace clang
 
 namespace swift {
 
@@ -90,6 +98,7 @@ class TypeAliasDecl;
 class TypeDecl;
 class NominalTypeDecl;
 class GenericTypeDecl;
+class HiddenTypeLayoutInfoDecl;
 enum class EffectKind : uint8_t;
 class EnumDecl;
 class EnumElementDecl;
@@ -104,7 +113,6 @@ class ModuleType;
 class ProtocolConformance;
 enum PointerTypeKind : unsigned;
 struct ValueOwnershipKind;
-class ErrorExpr;
 
 typedef CanTypeWrapper<SILFunctionType> CanSILFunctionType;
 
@@ -121,217 +129,6 @@ enum : unsigned {
 };
 
 enum class BuiltinTypeKind : std::underlying_type<TypeKind>::type;
-
-/// Various properties of types that are primarily defined recursively
-/// on structural types.
-class RecursiveTypeProperties {
-public:
-  /// A single property.
-  ///
-  /// Note that the property polarities should be chosen so that 0 is
-  /// the correct default value and bitwise-or correctly merges things.
-  enum Property : unsigned {
-    /// This type expression contains a TypeVariableType.
-    HasTypeVariable      = 0x01,
-
-    /// This type expression contains a PrimaryArchetypeType
-    /// or PackArchetypeType.
-    HasPrimaryArchetype  = 0x02,
-
-    /// This type expression contains a GenericTypeParamType.
-    HasTypeParameter     = 0x04,
-
-    /// This type expression contains an UnresolvedType.
-    HasUnresolvedType    = 0x08,
-
-    /// Whether this type expression contains an unbound generic type.
-    HasUnboundGeneric    = 0x10,
-
-    /// This type expression contains an LValueType other than as a
-    /// function input, and can be loaded to convert to an rvalue.
-    IsLValue             = 0x20,
-
-    /// This type expression contains an opened existential ArchetypeType.
-    HasOpenedExistential = 0x40,
-
-    /// This type expression contains a DynamicSelf type.
-    HasDynamicSelf       = 0x80,
-
-    /// This type contains an Error type.
-    HasError             = 0x100,
-
-    /// This type contains a DependentMemberType.
-    HasDependentMember   = 0x200,
-
-    /// This type contains an OpaqueTypeArchetype.
-    HasOpaqueArchetype   = 0x400,
-
-    /// This type contains a type placeholder.
-    HasPlaceholder       = 0x800,
-
-    /// This type contains a generic type parameter that is declared as a
-    /// parameter pack.
-    HasParameterPack = 0x1000,
-
-    /// This type contains a parameterized existential type \c any P<T>.
-    HasParameterizedExistential = 0x2000,
-
-    /// This type contains an ElementArchetypeType.
-    HasElementArchetype = 0x4000,
-
-    /// Whether the type is allocated in the constraint solver arena. This can
-    /// differ from \c HasTypeVariable for types such as placeholders, which do
-    /// not have type variables, but we still want to allocate in the solver if
-    /// they have a type variable originator.
-    SolverAllocated = 0x8000,
-
-    /// Contains a PackType.
-    HasPack = 0x10000,
-
-    /// Contains a PackArchetypeType. Also implies HasPrimaryArchetype.
-    HasPackArchetype = 0x20000,
-
-    /// Whether this type contains an unsafe type.
-    IsUnsafe = 0x040000,
-
-    Last_Property = IsUnsafe
-  };
-  enum { BitWidth = countBitsUsed(Property::Last_Property) };
-
-private:
-  unsigned Bits;
-
-public:
-  RecursiveTypeProperties() : Bits(0) {}
-  RecursiveTypeProperties(Property prop) : Bits(prop) {}
-  explicit RecursiveTypeProperties(unsigned bits) : Bits(bits) {}
-
-  /// Return these properties as a bitfield.
-  unsigned getBits() const { return Bits; }
-
-  /// Does a type with these properties structurally contain a type
-  /// variable?
-  bool hasTypeVariable() const { return Bits & HasTypeVariable; }
-
-  /// Does a type with these properties structurally contain a primary
-  /// or pack archetype? These are the archetypes instantiated from a
-  /// primary generic environment.
-  bool hasPrimaryArchetype() const { return Bits & HasPrimaryArchetype; }
-
-  /// Does a type with these properties structurally contain an
-  /// archetype from an opaque type declaration?
-  bool hasOpaqueArchetype() const { return Bits & HasOpaqueArchetype; }
-  
-  /// Does a type with these properties have a type parameter somewhere in it?
-  bool hasTypeParameter() const { return Bits & HasTypeParameter; }
-
-  /// Does a type with these properties have an unresolved type somewhere in it?
-  bool hasUnresolvedType() const { return Bits & HasUnresolvedType; }
-
-  /// Is a type with these properties an lvalue?
-  bool isLValue() const { return Bits & IsLValue; }
-
-  /// Does this type contain an error?
-  bool hasError() const { return Bits & HasError; }
-
-  /// Does this type contain a dependent member type, possibly with a
-  /// non-type parameter base, such as a type variable or concrete type?
-  bool hasDependentMember() const { return Bits & HasDependentMember; }
-
-  /// Does a type with these properties structurally contain an
-  /// opened existential archetype?
-  bool hasOpenedExistential() const { return Bits & HasOpenedExistential; }
-
-  /// Does a type with these properties structurally contain an
-  /// opened element archetype?
-  bool hasElementArchetype() const { return Bits & HasElementArchetype; }
-
-  /// Whether the type is allocated in the constraint solver arena. This can
-  /// differ from \c hasTypeVariable() for types such as placeholders, which
-  /// do not have type variables, but we still want to allocate in the solver if
-  /// they have a type variable originator.
-  bool isSolverAllocated() const { return Bits & SolverAllocated; }
-
-  /// Determine whether the type involves a primary, pack or local archetype.
-  bool hasArchetype() const {
-    return hasPrimaryArchetype() || hasLocalArchetype();
-  }
-
-  /// Does a type with these properties structurally contain a local
-  /// archetype?
-  bool hasLocalArchetype() const {
-    return hasOpenedExistential() || hasElementArchetype();
-  }
-
-  /// Does a type with these properties structurally contain a
-  /// reference to DynamicSelf?
-  bool hasDynamicSelf() const { return Bits & HasDynamicSelf; }
-
-  /// Does a type with these properties structurally contain an unbound
-  /// generic type?
-  bool hasUnboundGeneric() const { return Bits & HasUnboundGeneric; }
-
-  /// Does a type with these properties structurally contain a placeholder?
-  bool hasPlaceholder() const { return Bits & HasPlaceholder; }
-
-  bool hasParameterPack() const { return Bits & HasParameterPack; }
-
-  bool hasPack() const { return Bits & HasPack; }
-
-  bool hasPackArchetype() const { return Bits & HasPackArchetype; }
-
-  bool isUnsafe() const { return Bits & IsUnsafe; }
-
-  /// Does a type with these properties structurally contain a
-  /// parameterized existential type?
-  bool hasParameterizedExistential() const {
-    return Bits & HasParameterizedExistential;
-  }
-
-  /// Returns the set of properties present in either set.
-  friend RecursiveTypeProperties operator|(Property lhs, Property rhs) {
-    return RecursiveTypeProperties(unsigned(lhs) | unsigned(rhs));
-  }
-  friend RecursiveTypeProperties operator|(RecursiveTypeProperties lhs,
-                                           RecursiveTypeProperties rhs) {
-    return RecursiveTypeProperties(lhs.Bits | rhs.Bits);
-  }
-
-  /// Add any properties in the right-hand set to this set.
-  RecursiveTypeProperties &operator|=(RecursiveTypeProperties other) {
-    Bits |= other.Bits;
-    return *this;
-  }
-  /// Restrict this to only the properties in the right-hand set.
-  RecursiveTypeProperties &operator&=(RecursiveTypeProperties other) {
-    Bits &= other.Bits;
-    return *this;
-  }
-
-  /// Remove the HasTypeParameter property from this set.
-  void removeHasTypeParameter() {
-    Bits &= ~HasTypeParameter;
-  }
-
-  /// Remove the HasDependentMember property from this set.
-  void removeHasDependentMember() {
-    Bits &= ~HasDependentMember;
-  }
-
-  /// Remove the IsUnsafe property from this set.
-  void removeIsUnsafe() {
-    Bits &= ~IsUnsafe;
-  }
-  
-  /// Test for a particular property in this set.
-  bool operator&(Property prop) const {
-    return Bits & prop;
-  }
-};
-
-inline RecursiveTypeProperties operator~(RecursiveTypeProperties::Property P) {
-  return RecursiveTypeProperties(~unsigned(P));
-}
   
 /// The result of a type trait check.
 enum class TypeTraitResult {
@@ -372,6 +169,24 @@ enum class TypeMatchFlags {
   IgnoreSendability = 1 << 7,
   /// Ignore global actor isolation attributes on functions when matching types.
   IgnoreFunctionGlobalActorIsolation = 1 << 8,
+  /// Require parameter labels to match.
+  RequireMatchingParameterLabels = 1 << 9,
+  /// When comparing function types, treat a missing Clang function type on
+  /// either side as compatible with a present one. Used by deserialization's
+  /// cross-reference near-match to tolerate module build skew where an older
+  /// module didn't record the Clang function type; two present-but-different
+  /// Clang types still mismatch.
+  AllowMissingClangType = 1 << 10,
+  /// Allow mismatched ownership qualifiers on value parameters.
+  AllowMismatchedParameterOwnership = 1 << 11,
+  /// Treat the function type as an `init` member's declaration type, so that
+  /// unqualified parameters of the method are treated as compatible with
+  /// `consuming` parameters rather than `borrowing` parameters.
+  MatchAsInit = 1 << 12,
+  /// Treat the function type as an `init` member's method type, so that
+  /// unqualified parameters of the method are treated as compatible with
+  /// `consuming` parameters rather than `borrowing` parameters.
+  MatchAsInitParams = 1 << 13,
 };
 using TypeMatchOptions = OptionSet<TypeMatchFlags>;
 
@@ -407,21 +222,26 @@ class alignas(1 << TypeAlignInBits) TypeBase
   }
 
 protected:
-  enum { NumAFTExtInfoBits = 15 };
-  enum { NumSILExtInfoBits = 14 };
+  enum { NumAFTExtInfoBits = 19 };
+  enum { NumSILExtInfoBits = 17 };
 
   // clang-format off
   union { uint64_t OpaqueBits;
 
-  SWIFT_INLINE_BITFIELD_BASE(TypeBase, bitmax(NumTypeKindBits,8) +
-                             RecursiveTypeProperties::BitWidth + 1,
+  SWIFT_INLINE_BITFIELD_BASE(TypeBase, NumTypeKindBits +
+                             RecursiveTypeProperties::BitWidth + 1 + 4,
     /// Kind - The discriminator that indicates what subclass of type this is.
-    Kind : bitmax(NumTypeKindBits,8),
+    Kind : NumTypeKindBits,
 
     Properties : RecursiveTypeProperties::BitWidth,
 
     /// Whether this type is canonical or not.
-    IsCanonical : 1
+    IsCanonical : 1,
+
+    ComputedInvertibleConformances : 1,
+    IsCopyable : 1,
+    IsEscapable : 1,
+    IsDeinitable : 1
   );
 
   SWIFT_INLINE_BITFIELD(ErrorType, TypeBase, 1,
@@ -433,7 +253,7 @@ protected:
     HasCachedType : 1
   );
 
-  SWIFT_INLINE_BITFIELD_FULL(AnyFunctionType, TypeBase, NumAFTExtInfoBits+1+1+1+1+16,
+  SWIFT_INLINE_BITFIELD(AnyFunctionType, TypeBase, NumAFTExtInfoBits+1+1+1+1+1+1,
     /// Extra information which affects how the function is called, like
     /// regparm and the calling convention.
     ExtInfoBits : NumAFTExtInfoBits,
@@ -441,23 +261,21 @@ protected:
     HasClangTypeInfo : 1,
     HasThrownError : 1,
     HasLifetimeDependencies : 1,
-    : NumPadBits,
-    NumParams : 16
+    HasTypeDependencies : 1,
+    HasScopeSignature : 1
   );
 
   SWIFT_INLINE_BITFIELD_FULL(ArchetypeType, TypeBase, 1+1+16,
     HasSuperclass : 1,
     HasLayoutConstraint : 1,
-    : NumPadBits,
     NumProtocols : 16
   );
 
-  SWIFT_INLINE_BITFIELD_FULL(TypeVariableType, TypeBase, 7+28,
+  SWIFT_INLINE_BITFIELD_FULL(TypeVariableType, TypeBase, 7+25,
     /// Type variable options.
     Options : 7,
-    : NumPadBits,
     /// The unique number assigned to this type variable.
-    ID : 28
+    ID : 25
   );
 
   SWIFT_INLINE_BITFIELD_FULL(ErrorUnionType, TypeBase, 32,
@@ -483,15 +301,13 @@ protected:
     Representation : 2
   );
 
-  SWIFT_INLINE_BITFIELD_FULL(ProtocolCompositionType, TypeBase, 1+32,
+  SWIFT_INLINE_BITFIELD_FULL(ProtocolCompositionType, TypeBase, 1+31,
     /// Whether we have an explicitly-stated class constraint not
     /// implied by any of our members.
     HasExplicitAnyObject : 1,
 
-    : NumPadBits,
-
     /// The number of protocols being composed.
-    Count : 32
+    Count : 31
   );
 
   SWIFT_INLINE_BITFIELD_FULL(ParameterizedProtocolType, TypeBase, 32,
@@ -500,44 +316,37 @@ protected:
   );
 
   SWIFT_INLINE_BITFIELD_FULL(TupleType, TypeBase, 32,
-    : NumPadBits,
-
     /// The number of elements of the tuple.
     Count : 32
   );
 
   SWIFT_INLINE_BITFIELD_FULL(PackType, TypeBase, 32,
-    : NumPadBits,
-
     /// The number of elements of the pack.
     Count : 32
   );
 
-  SWIFT_INLINE_BITFIELD_FULL(SILPackType, TypeBase, 1+32,
+  SWIFT_INLINE_BITFIELD_FULL(SILPackType, TypeBase, 1+31,
     /// Whether elements of the pack are addresses.
     ElementIsAddress : 1,
 
-    : NumPadBits,
-
     /// The number of elements of the pack
-    Count : 32
+    Count : 31
   );
 
-  SWIFT_INLINE_BITFIELD_FULL(BoundGenericType, TypeBase, 32,
-    : NumPadBits,
+  SWIFT_INLINE_BITFIELD_FULL(NominalType, TypeBase, 16+16,
+    /// The number of scope arguments.
+    ScopeArgCount : 16,
 
     /// The number of generic arguments.
-    GenericArgCount : 32
+    GenericArgCount : 16
   );
 
-  SWIFT_INLINE_BITFIELD_FULL(TypeAliasType, SugarType, 1+1+30,
-    : NumPadBits,
-
+  SWIFT_INLINE_BITFIELD_FULL(TypeAliasType, SugarType, 1+30,
     /// Whether we have a parent type.
     HasParent : 1,
 
     /// The number of generic arguments.
-    GenericArgCount : 31
+    GenericArgCount : 30
   );
 
   SWIFT_INLINE_BITFIELD_FULL(IntegerType, TypeBase, 1,
@@ -560,6 +369,12 @@ protected:
       Bits.TypeBase.IsCanonical = true;
       Context = CanTypeCtx;
     }
+
+    Bits.TypeBase.ComputedInvertibleConformances = false;
+    Bits.TypeBase.IsCopyable = false;
+    Bits.TypeBase.IsEscapable = false;
+    Bits.TypeBase.IsDeinitable = false;
+
     setRecursiveProperties(properties);
   }
 
@@ -590,6 +405,8 @@ public:
 
 private:
   CanType computeCanonicalType();
+
+  void computeInvertibleConformances();
 
 public:
   /// getCanonicalType - Return the canonical version of this type, which has
@@ -684,14 +501,19 @@ public:
   /// Is this `any Sendable` type?
   bool isSendableExistential();
 
-  bool isPlaceholder();
-
   /// Returns true if this contextual type does not satisfy a conformance to
   /// Copyable.
   bool isNoncopyable();
 
+  /// Returns true if this contextual type satisfies a conformance to Copyable.
+  bool isCopyable();
+
   /// Returns true if this contextual type satisfies a conformance to Escapable.
   bool isEscapable();
+
+  /// Returns true if this contextual type satisfies a conformance to
+  /// Deinitable, which means that its values can be destroyed implicitly.
+  bool isDeinitable();
 
   /// Returns true if this type satisfies a conformance to Escapable in the
   /// given generic signature.
@@ -729,23 +551,23 @@ public:
   }
 
   // Convenience for checking whether the given type either has a type
-  // variable or placeholder.
-  bool hasTypeVariableOrPlaceholder() const {
-    return hasTypeVariable() || hasPlaceholder();
+  // variable or hole.
+  bool hasTypeVariableOrHole() const {
+    return hasTypeVariable() || hasHole();
   }
 
   /// Determine where this type is a type variable or a dependent
   /// member root in a type variable.
   bool isTypeVariableOrMember();
 
-  /// Determine whether this type involves a UnresolvedType.
-  bool hasUnresolvedType() const {
-    return getRecursiveProperties().hasUnresolvedType();
-  }
-
   /// Determine whether this type involves a \c PlaceholderType.
   bool hasPlaceholder() const {
     return getRecursiveProperties().hasPlaceholder();
+  }
+
+  /// Determine whether this type involves a \c HoleType.
+  bool hasHole() const {
+    return getRecursiveProperties().hasHole();
   }
 
   /// Determine whether the type involves a PrimaryArchetypeType *or* a
@@ -764,6 +586,19 @@ public:
   bool isUnsafe() const {
     return getRecursiveProperties().isUnsafe();
   }
+
+  /// Find a type involved in this type whose declaration the given predicate
+  /// accepts, if there is one.
+  ///
+  /// This does not consider the "parent" types of a nominal type: the unsafety
+  /// of an enclosing type does not rub off on a type nested inside it. It does
+  /// consider generic arguments.
+  Type findUnsafeType(
+      llvm::function_ref<bool(NominalTypeDecl *)> isUnsafeDecl) const;
+
+  /// Find a type involved in this type that was marked '@unsafe(always)', if
+  /// there is one.
+  Type findAlwaysUnsafeType() const;
 
   /// Determine whether the type involves a primary, pack or local archetype.
   bool hasArchetype() const {
@@ -810,6 +645,10 @@ public:
     return getRecursiveProperties().hasParameterizedExistential();
   }
 
+  /// Determine whether the type involves the 'join' or 'meet' type, produced by
+  /// the algorithms in lib/Sema/Subtyping.cpp.
+  bool hasJoinOrMeet() const { return getRecursiveProperties().hasJoinOrMeet(); }
+
   /// Determine whether the type involves a local archetype from the given
   /// environment.
   bool hasLocalArchetypeFromEnvironment(GenericEnvironment *env) const;
@@ -834,21 +673,21 @@ public:
   Type addCurriedSelfType(const DeclContext *dc);
 
   /// Map a contextual type to an interface type.
-  Type mapTypeOutOfContext();
+  Type mapTypeOutOfEnvironment();
 
   /// Compute and return the set of type variables that occur within this
   /// type.
   ///
   /// \param typeVariables This vector is populated with the set of
   /// type variables referenced by this type.
-  void getTypeVariables(SmallPtrSetImpl<TypeVariableType *> &typeVariables);
+  void
+  getTypeVariables(SmallPtrSetVector<TypeVariableType *, 4> &typeVariables);
 
-private:
+public:
   /// If the receiver is a `DependentMemberType`, returns its root. Otherwise,
   /// returns the receiver.
   Type getDependentMemberRoot();
 
-public:
   /// Determine whether this type is a type parameter, which is either a
   /// GenericTypeParamType or a DependentMemberType.
   ///
@@ -937,11 +776,13 @@ public:
     return getRecursiveProperties().hasError();
   }
 
-  /// Does this type contain a dependent member type, possibly with a
-  /// non-type parameter base, such as a type variable or concrete type?
-  bool hasDependentMember() const {
-    return getRecursiveProperties().hasDependentMember();
-  }
+  /// Determine whether this type contains an error type without an
+  /// underlying original type, i.e. one that prints as `_`.
+  bool hasBareError();
+
+  /// Whether this is a top-level ErrorType without an underlying original
+  /// type, i.e prints as `_`.
+  bool isBareErrorType() const;
 
   /// Whether this type represents a generic constraint.
   bool isConstraintType() const;
@@ -962,6 +803,10 @@ public:
 
   /// isErrorExistentialType - Determines whether this type is 'any Error'.
   bool isErrorExistentialType();
+
+  /// Whether this is an existential type represented by a single COM interface.
+  /// Does not look through optional types or existential metatypes.
+  bool isCOMExistentialType();
 
   /// isObjCExistentialType - Determines whether this type is an
   /// class-bounded existential type whose required conformances are
@@ -988,6 +833,13 @@ public:
   /// Determines whether this type is an any actor type.
   bool isAnyActorType();
 
+  /// Is this a type whose value is a value that a function can use in an
+  /// isolated parameter position. This could be a type that actually conforms
+  /// to AnyActor or it could be a type like any Actor, Optional<any Actor> or
+  /// Builtin.ImplicitActor that do not conform to Actor but from which we can
+  /// derive a value that conforms to the Actor protocol.
+  bool canBeIsolatedTo();
+
   /// Returns true if this type conforms to Sendable, or if its a function type
   /// that is @Sendable.
   bool isSendableType();
@@ -1008,6 +860,20 @@ public:
   /// Determine if this type is an InlineArray<n, T> and, if so, provide the
   /// element type of the array.
   Type getInlineArrayElementType();
+
+  /// Determine if this type is an InlineArray<n, T> and, if so, provide the
+  /// count of the array as an integer.
+  std::optional<APInt> getInlineArrayCount();
+
+  /// Determine whether this type is one of the types ClangImporter would use to
+  /// import a C array (an \c InlineArray with a known count, an unlabeled
+  /// homogeneous tuple, or a \c swift_newtype wrapping one of those). This
+  /// method is not sensitive to the visible C array projection and it does not
+  /// check whether the element type is representable.
+  ///
+  /// \param assumingFeatureAllowed Don't check whether the current language
+  ///        features call for C arrays to be representable.
+  bool isStructurallyCArray(bool assumingFeatureAllowed = false);
 
   /// Determines the element type of a known
   /// [Autoreleasing]Unsafe[Mutable][Raw]Pointer variant, or returns null if the
@@ -1085,24 +951,53 @@ public:
   /// on macOS or Foundation on Linux.
   bool isCGFloat();
 
+  /// Check if this is an integer type coming from the Swift module
+  bool isStdlibInteger();
+
+  /// Check if this is a floating-point type coming from the Swift module
+  bool isStdlibFloat();
+
+  /// Check if this is a ObjCBool type from the Objective-C module.
+  bool isObjCBool();
+
+  /// Check if this is a std.string type from C++.
+  bool isCxxString();
+
+  /// Check if this is the type Unicode.Scalar from the Swift standard library.
+  bool isUnicodeScalar();
+
+  /// Check if this type is known to represent key paths.
+  bool isKnownKeyPathType();
+
+  /// Check if this type is known to represent immutable key paths.
+  bool isKnownImmutableKeyPathType();
+
   /// Check if this is either an Array, Set or Dictionary collection type defined
   /// at the top level of the Swift module
   bool isKnownStdlibCollectionType();
 
   /// If this is a class type or a bound generic class type, returns the
   /// (possibly generic) class.
-  ClassDecl *getClassOrBoundGenericClass() const;
+  ClassDecl *getClassDecl() const;
 
   /// If this is a struct type or a bound generic struct type, returns
   /// the (possibly generic) class.
-  StructDecl *getStructOrBoundGenericStruct();
+  StructDecl *getStructDecl();
   
   /// If this is an enum or a bound generic enum type, returns the
   /// (possibly generic) enum.
-  EnumDecl *getEnumOrBoundGenericEnum();
+  EnumDecl *getEnumDecl();
 
   /// If this is a class, check if this class is a foreign reference type.
   bool isForeignReferenceType();
+
+  /// Determine whether this type is spelled as the C type \c CFTypeRef, or as
+  /// some typealias thereof.
+  ///
+  /// This deliberately looks at sugar. \c CFTypeRef is imported as
+  /// \c AnyObject, but a type written as \c AnyObject is a Swift existential
+  /// and is not interchangeable with the C type.
+  bool isCFTypeRef();
 
   /// Determine whether this type may have a superclass, which holds for
   /// classes, bound generic classes, and archetypes that are only instantiable
@@ -1255,7 +1150,15 @@ public:
   /// representation, i.e. whether it is representable as a single,
   /// possibly nil pointer that can be unknown-retained and
   /// unknown-released.
+  /// This does not include C++ imported `SWIFT_SHARED_REFERENCE` classes.
+  /// They act as Swift classes but are not compatible with Swift's
+  /// retain/release runtime functions.
   bool hasRetainablePointerRepresentation();
+
+  /// Determines whether this type has the representation of a single pointer
+  /// managed by a foreign object model and can be passed directly through the
+  /// C ABI. This includes one level of optionality.
+  bool hasCCompatibleForeignReferenceRepresentation();
 
   /// Given that this type is a reference type, which kind of reference
   /// counting does it use?
@@ -1281,7 +1184,7 @@ public:
 
   /// If this is a nominal type or a bound generic nominal type,
   /// returns the (possibly generic) nominal type declaration.
-  NominalTypeDecl *getNominalOrBoundGenericNominal();
+  NominalTypeDecl *getNominalDecl();
 
   /// If this is a nominal type, bound generic nominal type, or
   /// unbound generic nominal type, return the (possibly generic) nominal type
@@ -1322,18 +1225,16 @@ public:
   /// argument labels removed.
   Type removeArgumentLabels(unsigned numArgumentLabels);
 
-  /// Replace the base type of the result type of the given function
-  /// type with a new result type, as per a DynamicSelf or other
-  /// covariant return transformation.  The optionality of the
-  /// existing result will be preserved.
-  ///
-  /// \param newResultType The new result type.
-  ///
-  /// \param uncurryLevel The number of uncurry levels to apply before
-  /// replacing the type. With uncurry level == 0, this simply
-  /// replaces the current type with the new result type.
-  Type replaceCovariantResultType(Type newResultType,
-                                  unsigned uncurryLevel);
+  /// Replace DynamicSelfType anywhere it appears in covariant position with
+  /// its underlying Self type.
+  Type eraseDynamicSelfType();
+
+  /// Replace DynamicSelfType anywhere it appears in covariant position with
+  /// the given type.
+  Type replaceDynamicSelfType(Type newSelfType);
+
+  /// Hack to deal with ConstructorDecl interface types.
+  Type withCovariantResultType();
 
   /// Returns a new function type exactly like this one but with the self
   /// parameter replaced. Only makes sense for function members of types.
@@ -1358,6 +1259,11 @@ public:
   /// For a ReferenceStorageType like @unowned, this returns the referent.
   /// Otherwise, it returns the type itself.
   Type getReferenceStorageReferent();
+
+  /// Replace all type variables and holes in the type with ErrorType.
+  /// This is necessary in a small number of cases where we need to ensure that
+  /// a type isn't solver allocated, for e.g diagnostic printing.
+  Type replaceTypeVariablesAndHolesWithErrors();
 
   /// Assumes this is a nominal type. Returns a substitution map that sends each
   /// generic parameter of the declaration's generic signature to the corresponding
@@ -1475,7 +1381,12 @@ public:
   ///
   /// \param dropGlobalActor Whether to drop a global actor from a function
   /// type.
-  Type stripConcurrency(bool recurse, bool dropGlobalActor);
+  /// \param dropIsolation Whether to drop the isolation from a function type.
+  /// This should almost always be `false` except to one use in ASTMangler to
+  /// maintain old behavior where setting `dropGlobalActor` to `true` dropped
+  /// isolation for `@preconcurrency` declarations.
+  Type stripConcurrency(bool recurse, bool dropGlobalActor,
+                        bool dropIsolation = false);
 
   /// Whether this is the AnyObject type.
   bool isAnyObject();
@@ -1553,7 +1464,7 @@ public:
 /// exist at the same offset in memory to improve code generation of the
 /// compiler itself.
 class AnyGenericType : public TypeBase {
-  friend class NominalOrBoundGenericNominalType;
+  friend class NominalType;
 
   /// TheDecl - This is the TypeDecl which declares the given type. It
   /// specifies the name and other useful information about this type.
@@ -1583,7 +1494,7 @@ public:
   /// be null for top-level types or local types, and for non-generic types
   /// will simply be the same as the declared type of the declaration context
   /// of TheDecl. For types nested within generic types, however, this will
-  /// involve \c BoundGenericType nodes that provide context for the nested
+  /// involve \c NominalType nodes that provide context for the nested
   /// type, e.g., the type Dictionary<String, Int>.ItemRange would be
   /// represented as a NominalType with Dictionary<String, Int> as its parent
   /// type.
@@ -1599,29 +1510,6 @@ BEGIN_CAN_TYPE_WRAPPER(AnyGenericType, Type)
   PROXY_CAN_TYPE_SIMPLE_GETTER(getParent)
 END_CAN_TYPE_WRAPPER(AnyGenericType, Type)
 
-/// NominalOrBoundGenericNominal - This abstract class helps types ensure that
-/// fields exist at the same offset in memory to improve code generation of the
-/// compiler itself.
-class NominalOrBoundGenericNominalType : public AnyGenericType {
-  friend class TypeBase;
-  SubstitutionMap ContextSubMap;
-
-public:
-  template <typename... Args>
-  NominalOrBoundGenericNominalType(Args &&...args)
-    : AnyGenericType(std::forward<Args>(args)...) {}
-
-  /// Returns the declaration that declares this type.
-  NominalTypeDecl *getDecl() const { return NomDecl; }
-
-  // Implement isa/cast/dyncast/etc.
-  static bool classof(const TypeBase *T) {
-    return T->getKind() >= TypeKind::First_NominalOrBoundGenericNominalType &&
-           T->getKind() <= TypeKind::Last_NominalOrBoundGenericNominalType;
-  }
-};
-DEFINE_EMPTY_CAN_TYPE_WRAPPER(NominalOrBoundGenericNominalType, AnyGenericType)
-
 /// ErrorType - Represents the type of an erroneously constructed declaration,
 /// expression, or type. When creating ErrorTypes, an associated error
 /// diagnostic should always be emitted. That way when later stages of
@@ -1629,11 +1517,11 @@ DEFINE_EMPTY_CAN_TYPE_WRAPPER(NominalOrBoundGenericNominalType, AnyGenericType)
 /// have to emit further diagnostics to abort compilation.
 class ErrorType final : public TypeBase {
   friend class ASTContext;
-  // The Error type is always canonical.
-  ErrorType(ASTContext &C, Type originalType,
-            RecursiveTypeProperties properties)
-      : TypeBase(TypeKind::Error, &C, properties) {
-    assert(properties.hasError());
+
+  ErrorType(ASTContext &C, Type originalType)
+      : TypeBase(TypeKind::Error,
+                 (!originalType || originalType->isCanonical()) ? &C : nullptr,
+                 RecursiveTypeProperties::HasError) {
     if (originalType) {
       Bits.ErrorType.HasOriginalType = true;
       *reinterpret_cast<Type *>(this + 1) = originalType;
@@ -1665,25 +1553,6 @@ public:
 };
 DEFINE_EMPTY_CAN_TYPE_WRAPPER(ErrorType, Type)
 
-/// UnresolvedType - This represents a type variable that cannot be resolved to
-/// a concrete type because the expression is ambiguous.  This is produced when
-/// parsing expressions and producing diagnostics.  Any instance of this should
-/// cause the entire expression to be ambiguously typed.
-class UnresolvedType : public TypeBase {
-  friend class ASTContext;
-  // The Unresolved type is always canonical.
-  UnresolvedType(ASTContext &C)
-    : TypeBase(TypeKind::Unresolved, &C,
-       RecursiveTypeProperties(RecursiveTypeProperties::HasUnresolvedType)) { }
-public:
-  // Implement isa/cast/dyncast/etc.
-  static bool classof(const TypeBase *T) {
-    return T->getKind() == TypeKind::Unresolved;
-  }
-};
-DEFINE_EMPTY_CAN_TYPE_WRAPPER(UnresolvedType, Type)
-
-  
 /// BuiltinType - An abstract class for all the builtin types.
 class BuiltinType : public TypeBase {
 protected:
@@ -1753,32 +1622,62 @@ public:
 };
 DEFINE_EMPTY_CAN_TYPE_WRAPPER(BuiltinUnboundGenericType, BuiltinType)
 
+/// BuiltinGenericType - Base class for builtins that are parameterized by
+/// a generic signature.
+class BuiltinGenericType : public BuiltinType {
+protected:
+
+  BuiltinGenericType(TypeKind kind, ASTContext &context,
+                     RecursiveTypeProperties properties)
+    : BuiltinType(kind, context, properties)
+  {}
+
+  /// The substitution map is cached here once requested.
+  mutable std::optional<SubstitutionMap> CachedSubstitutionMap = std::nullopt;
+  
+public:  
+  static bool classof(const TypeBase *T) {
+    return T->getKind() >= TypeKind::First_BuiltinGenericType
+      && T->getKind() <= TypeKind::Last_BuiltinGenericType;
+  }
+
+  // Get the generic signature describing the parameterization of types of
+  // this class.
+  GenericSignature getGenericSignature() const;
+
+  // Get the substitution map for this particular type.
+  SubstitutionMap getSubstitutions() const;
+
+  // Produce another type of the same class but with different arguments.
+  CanTypeWrapper<BuiltinGenericType>
+  getWithSubstitutions(SubstitutionMap newSubs) const;
+};
+DEFINE_EMPTY_CAN_TYPE_WRAPPER(BuiltinGenericType, BuiltinType)
+
 /// BuiltinFixedArrayType - The builtin type representing N values stored
 /// inline contiguously.
 ///
 /// All elements of a value of this type must be fully initialized any time the
 /// value may be copied, moved, or destroyed.
-class BuiltinFixedArrayType : public BuiltinType, public llvm::FoldingSetNode {
-  friend class ASTContext;
+class BuiltinFixedArrayType : public BuiltinGenericType,
+                              public llvm::FoldingSetNode {
+  friend ASTContext;
   
   CanType Size;
   CanType ElementType;
   
-  static RecursiveTypeProperties
-  getRecursiveTypeProperties(CanType Size, CanType Element) {
-    RecursiveTypeProperties properties;
-    properties |= Size->getRecursiveProperties();
-    properties |= Element->getRecursiveProperties();
-    return properties;
-  }
-  
-  BuiltinFixedArrayType(CanType Size,
-                        CanType ElementType)
-    : BuiltinType(TypeKind::BuiltinFixedArray, ElementType->getASTContext(),
-                  getRecursiveTypeProperties(Size, ElementType)),
+  BuiltinFixedArrayType(CanType Size, CanType ElementType,
+                        RecursiveTypeProperties properties)
+    : BuiltinGenericType(TypeKind::BuiltinFixedArray,
+                         ElementType->getASTContext(),
+                         properties),
         Size(Size),
         ElementType(ElementType)
   {}
+  
+  friend BuiltinGenericType;
+  /// Get the generic arguments as a substitution map.
+  SubstitutionMap buildSubstitutions() const;
   
 public:
   /// Arrays with more elements than this are always treated as in-memory values.
@@ -1807,7 +1706,7 @@ public:
   
   /// Get the element type.
   CanType getElementType() const { return ElementType; }
-  
+
   void Profile(llvm::FoldingSetNodeID &ID) const {
     Profile(ID, getSize(), getElementType());
   }
@@ -1817,7 +1716,48 @@ public:
     ID.AddPointer(ElementType.getPointer());
   }
 };
-DEFINE_EMPTY_CAN_TYPE_WRAPPER(BuiltinFixedArrayType, BuiltinType)
+DEFINE_EMPTY_CAN_TYPE_WRAPPER(BuiltinFixedArrayType, BuiltinGenericType)
+
+/// BuiltinBorrowType - The builtin type representing a reified borrow of
+/// another value.
+class BuiltinBorrowType : public BuiltinGenericType,
+                          public llvm::FoldingSetNode
+{
+  friend ASTContext;
+
+  CanType Referent;
+
+  BuiltinBorrowType(CanType Referent, RecursiveTypeProperties properties)
+    : BuiltinGenericType(TypeKind::BuiltinBorrow,
+                         Referent->getASTContext(),
+                         properties),
+      Referent(Referent)
+  {}
+
+  friend BuiltinGenericType;
+  /// Get the generic arguments as a substitution map.
+  SubstitutionMap buildSubstitutions() const;
+  
+public:
+  static bool classof(const TypeBase *T) {
+    return T->getKind() == TypeKind::BuiltinBorrow;
+  }
+  
+  static CanTypeWrapper<BuiltinBorrowType>
+  get(CanType Referent);
+
+  /// Get the type of the referenced borrow.
+  CanType getReferentType() const { return Referent; }
+
+  void Profile(llvm::FoldingSetNodeID &ID) const {
+    Profile(ID, getReferentType());
+  }
+  static void Profile(llvm::FoldingSetNodeID &ID,
+                      CanType Referent) {
+    ID.AddPointer(Referent.getPointer());
+  }
+};
+DEFINE_EMPTY_CAN_TYPE_WRAPPER(BuiltinBorrowType, BuiltinGenericType)
 
 /// BuiltinRawPointerType - The builtin raw (and dangling) pointer type.  This
 /// pointer is completely unmanaged and is equivalent to i8* in LLVM IR.
@@ -1968,44 +1908,18 @@ public:
 };
 DEFINE_EMPTY_CAN_TYPE_WRAPPER(BuiltinUnsafeValueBufferType, BuiltinType)
 
-/// A builtin vector type.
-class BuiltinVectorType : public BuiltinType, public llvm::FoldingSetNode {
-  Type elementType;
-  unsigned numElements;
-
+class BuiltinImplicitActorType : public BuiltinType {
   friend class ASTContext;
 
-  BuiltinVectorType(const ASTContext &context, Type elementType,
-                    unsigned numElements)
-    : BuiltinType(TypeKind::BuiltinVector, context),
-      elementType(elementType), numElements(numElements) { }
+  BuiltinImplicitActorType(const ASTContext &context)
+      : BuiltinType(TypeKind::BuiltinImplicitActor, context) {}
 
 public:
-  static BuiltinVectorType *get(const ASTContext &context, Type elementType,
-                                unsigned numElements);
-
-  /// Retrieve the type of this vector's elements.
-  Type getElementType() const { return elementType; }
-
-  /// Retrieve the number of elements in this vector.
-  unsigned getNumElements() const { return numElements; }
-
-  void Profile(llvm::FoldingSetNodeID &ID) {
-    Profile(ID, getElementType(), getNumElements());
-  }
-  static void Profile(llvm::FoldingSetNodeID &ID, Type elementType,
-                      unsigned numElements) {
-    ID.AddPointer(elementType.getPointer());
-    ID.AddInteger(numElements);
-  }
-
   static bool classof(const TypeBase *T) {
-    return T->getKind() == TypeKind::BuiltinVector;
+    return T->getKind() == TypeKind::BuiltinImplicitActor;
   }
 };
-BEGIN_CAN_TYPE_WRAPPER(BuiltinVectorType, BuiltinType)
-  PROXY_CAN_TYPE_SIMPLE_GETTER(getElementType)
-END_CAN_TYPE_WRAPPER(BuiltinVectorType, BuiltinType)
+DEFINE_EMPTY_CAN_TYPE_WRAPPER(BuiltinImplicitActorType, BuiltinType)
 
 /// Size descriptor for a builtin integer type. This is either a fixed bit
 /// width or an abstract target-dependent value such as "size of a pointer".
@@ -2245,6 +2159,55 @@ public:
   }
 };
 DEFINE_EMPTY_CAN_TYPE_WRAPPER(BuiltinFloatType, BuiltinType)
+
+/// A builtin vector type.
+class BuiltinVectorType : public BuiltinType, public llvm::FoldingSetNode {
+  Type elementType;
+  unsigned numElements;
+
+  friend class ASTContext;
+
+  BuiltinVectorType(const ASTContext &context, Type elementType,
+                    unsigned numElements)
+    : BuiltinType(TypeKind::BuiltinVector, context),
+      elementType(elementType), numElements(numElements) { }
+
+public:
+  static BuiltinVectorType *get(const ASTContext &context, Type elementType,
+                                unsigned numElements);
+  
+  /// The vector type with the same number of elements but each element is
+  /// twice as wide. E.g. if this type is Vec8xInt8, getExtended gives us
+  /// Vec8xInt16.
+  BuiltinVectorType *getExtended(const ASTContext &C) const;
+  
+  /// The vector type with the same number of elements but each element is
+  /// half as wide. E.g. if this type is Vec8xInt32, getTruncated gives us
+  /// Vec8xInt16.
+  BuiltinVectorType *getTruncated(const ASTContext &C) const;
+
+  /// Retrieve the type of this vector's elements.
+  Type getElementType() const { return elementType; }
+
+  /// Retrieve the number of elements in this vector.
+  unsigned getNumElements() const { return numElements; }
+
+  void Profile(llvm::FoldingSetNodeID &ID) {
+    Profile(ID, getElementType(), getNumElements());
+  }
+  static void Profile(llvm::FoldingSetNodeID &ID, Type elementType,
+                      unsigned numElements) {
+    ID.AddPointer(elementType.getPointer());
+    ID.AddInteger(numElements);
+  }
+
+  static bool classof(const TypeBase *T) {
+    return T->getKind() == TypeKind::BuiltinVector;
+  }
+};
+BEGIN_CAN_TYPE_WRAPPER(BuiltinVectorType, BuiltinType)
+  PROXY_CAN_TYPE_SIMPLE_GETTER(getElementType)
+END_CAN_TYPE_WRAPPER(BuiltinVectorType, BuiltinType)
   
 /// An abstract type for all sugared types to make getDesugaredType() fast by
 /// sharing field offsets and logic for the fast path.
@@ -2325,25 +2288,42 @@ public:
     return typealias;
   }
 
+  /// Checks whether the given type is a valid parent for a typealias. This
+  /// excludes existentials and unbound generic parents, e.g:
+  ///
+  /// ```
+  /// struct S<T> {
+  ///   typealias X = Int
+  /// }
+  /// let i: S.X
+  /// ```
+  ///
+  /// We allow resolving `S.X` since the underlying type does not depend on any
+  /// outer generic parameter. However we cannot property represent this as a
+  /// TypeAliasType, so we instead need to use the desugared type.
+  static bool isValidParent(Type ty);
+
   /// Retrieve the parent of this type as written, e.g., the part that was
   /// written before ".", if provided.
   Type getParent() const {
-    return Bits.TypeAliasType.HasParent ? *getTrailingObjects<Type>()
-                                        : Type();
+    return Bits.TypeAliasType.HasParent ? *getTrailingObjects() : Type();
   }
 
   /// Retrieve the substitution map applied to the declaration's underlying
   /// to produce the described type.
-  SubstitutionMap getSubstitutionMap() const;
+  ///
+  /// \param wantContextualType If \c true, the substitution map will bind
+  /// outer local generic parameters to archetypes. Otherwise they will be left
+  /// unchanged.
+  SubstitutionMap getSubstitutionMap(bool wantContextualType = false) const;
 
   /// Get the direct generic arguments, which correspond to the generic
   /// arguments that are directly applied to the typealias declaration
   /// this type references.
   ArrayRef<Type> getDirectGenericArgs() const {
-    return ArrayRef<Type>(
-        getTrailingObjects<Type>() +
-        (Bits.TypeAliasType.HasParent ? 1 : 0),
-        Bits.TypeAliasType.GenericArgCount);
+    return ArrayRef<Type>(getTrailingObjects() +
+                              (Bits.TypeAliasType.HasParent ? 1 : 0),
+                          Bits.TypeAliasType.GenericArgCount);
   }
 
   SmallVector<Type, 2> getExpandedGenericArgs();
@@ -2415,6 +2395,12 @@ StringRef getNameForParamSpecifier(ParamSpecifier name);
 /// What does \c ParamSpecifier::Default mean for a parameter that's directly
 /// attached to \p VD ? Pass \c nullptr for the value for a closure.
 ParamSpecifier getDefaultParamSpecifier(const ValueDecl *VD);
+
+/// Returns true if an override with the given parameter ownership specifier is
+/// allowed over a base method with a given parameter ownership specifier.
+bool paramSpecifiersMatch(const ValueDecl *baseDecl,
+                          ParamSpecifier baseSpec,
+                          ParamSpecifier derivedSpec);
 
 /// Provide parameter type relevant flags, i.e. variadic, autoclosure, and
 /// escaping.
@@ -2734,16 +2720,16 @@ public:
 
   /// getElements - Return the elements of this tuple.
   ArrayRef<TupleTypeElt> getElements() const {
-    return {getTrailingObjects<TupleTypeElt>(), getNumElements()};
+    return getTrailingObjects(getNumElements());
   }
 
   const TupleTypeElt &getElement(unsigned i) const {
-    return getTrailingObjects<TupleTypeElt>()[i];
+    return getElements()[i];
   }
 
   /// getElementType - Return the type of the specified element.
   Type getElementType(unsigned ElementNo) const {
-    return getTrailingObjects<TupleTypeElt>()[ElementNo].getType();
+    return getElement(ElementNo).getType();
   }
 
   TupleEltTypeArrayRef getElementTypes() const {
@@ -2753,6 +2739,9 @@ public:
   /// getNamedElementId - If this tuple has an element with the specified name,
   /// return the element index, otherwise return -1.
   int getNamedElementId(Identifier I) const;
+
+  /// True if all elements of this tuple have the same type.
+  bool isHomogeneous() const;
 
   // Implement isa/cast/dyncast/etc.
   static bool classof(const TypeBase *T) {
@@ -2773,7 +2762,7 @@ private:
       : TypeBase(TypeKind::Tuple, CanCtx, properties) {
     Bits.TupleType.Count = elements.size();
     std::uninitialized_copy(elements.begin(), elements.end(),
-                            getTrailingObjects<TupleTypeElt>());
+                            getTrailingObjects());
   }
 };
 BEGIN_CAN_TYPE_WRAPPER(TupleType, Type)
@@ -2847,179 +2836,105 @@ DEFINE_EMPTY_CAN_TYPE_WRAPPER(UnboundGenericType, AnyGenericType)
 inline CanType getAsCanType(const Type &type) { return CanType(type); }
 typedef ArrayRefView<Type,CanType,getAsCanType> CanTypeArrayRef;
 
-/// BoundGenericType - An abstract class for applying a generic type to the
-/// given type arguments.
-class BoundGenericType : public NominalOrBoundGenericNominalType,
-    public llvm::FoldingSetNode {
-  
+/// NominalType - Represents a type with a name that is significant, such that
+/// the name distinguishes it from other structurally-similar types that have
+/// different names. Nominal types are always canonical.
+class NominalType : public AnyGenericType, public llvm::FoldingSetNode {
+  // TODO: only provide storage for this when the declaration is generic
+  friend class TypeBase;
+  SubstitutionMap ContextSubMap;
+
   /// Retrieve the intrusive pointer storage from the subtype
   const Type *getTrailingObjectsPointer() const;
   Type *getTrailingObjectsPointer() {
-    const BoundGenericType *temp = this;
-    return const_cast<Type *>(temp->getTrailingObjectsPointer());
+    return const_cast<Type *>(
+      const_cast<const NominalType*>(this)->getTrailingObjectsPointer());
+  }
+
+  /// Retrieve the scope argument storage from the subtype
+  const ScopeRef *getScopeArgsPointer() const;
+  ScopeRef *getScopeArgsPointer() {
+    return const_cast<ScopeRef *>(
+      const_cast<const NominalType *>(this)->getScopeArgsPointer());
   }
 
 protected:
-  BoundGenericType(TypeKind theKind, NominalTypeDecl *theDecl, Type parent,
-                   ArrayRef<Type> genericArgs, const ASTContext *context,
-                   RecursiveTypeProperties properties);
+  NominalType(TypeKind K, NominalTypeDecl *TheDecl, Type parent,
+              ArrayRef<Type> genericArgs, const ASTContext *C,
+              RecursiveTypeProperties properties,
+              ArrayRef<ScopeRef> scopeArgs = {});
 
 public:
-  static BoundGenericType* get(NominalTypeDecl *TheDecl, Type Parent,
-                               ArrayRef<Type> GenericArgs);
+  /// Returns the declaration that declares this type.
+  NominalTypeDecl *getDecl() const { return NomDecl; }
 
   /// Retrieve the set of generic arguments provided at this level.
   ArrayRef<Type> getGenericArgs() const {
-    return {getTrailingObjectsPointer(), static_cast<size_t>(Bits.BoundGenericType.GenericArgCount)};
+    return {getTrailingObjectsPointer(),
+            static_cast<size_t>(Bits.NominalType.GenericArgCount)};
+  }
+
+  bool hasGenericArgs() const {
+    return Bits.NominalType.GenericArgCount != 0;
   }
 
   SmallVector<Type, 2> getExpandedGenericArgs();
 
-  void Profile(llvm::FoldingSetNodeID &ID) {
-    Profile(ID, getDecl(), getParent(), getGenericArgs());
-  }
-  static void Profile(llvm::FoldingSetNodeID &ID, NominalTypeDecl *TheDecl,
-                      Type Parent, ArrayRef<Type> GenericArgs);
-
-  // Implement isa/cast/dyncast/etc.
-  static bool classof(const TypeBase *T) {
-    return T->getKind() >= TypeKind::First_BoundGenericType &&
-           T->getKind() <= TypeKind::Last_BoundGenericType;
-  }
-};
-BEGIN_CAN_TYPE_WRAPPER(BoundGenericType, NominalOrBoundGenericNominalType)
-  CanTypeArrayRef getGenericArgs() const {
-    return CanTypeArrayRef(getPointer()->getGenericArgs());
-  }
-END_CAN_TYPE_WRAPPER(BoundGenericType, NominalOrBoundGenericNominalType)
-
-
-/// BoundGenericClassType - A subclass of BoundGenericType for the case
-/// when the nominal type is a generic class type.
-class BoundGenericClassType final : public BoundGenericType,
-    private llvm::TrailingObjects<BoundGenericClassType, Type> {
-  friend TrailingObjects;
-
-private:
-  BoundGenericClassType(ClassDecl *theDecl, Type parent,
-                        ArrayRef<Type> genericArgs, const ASTContext *context,
-                        RecursiveTypeProperties properties)
-    : BoundGenericType(TypeKind::BoundGenericClass,
-                       reinterpret_cast<NominalTypeDecl*>(theDecl), parent,
-                       genericArgs, context, properties) {}
-  friend class BoundGenericType;
-
-public:
-  static BoundGenericClassType* get(ClassDecl *theDecl, Type parent,
-                                    ArrayRef<Type> genericArgs) {
-    return cast<BoundGenericClassType>(
-             BoundGenericType::get(reinterpret_cast<NominalTypeDecl*>(theDecl),
-                                   parent, genericArgs));
+  /// Returns the arguments for the declaration's scope parameters.
+  ArrayRef<ScopeRef> getScopeArgs() const {
+    if (!hasScopeArgs())
+      return {};
+    return {getScopeArgsPointer(),
+            static_cast<size_t>(Bits.NominalType.ScopeArgCount)};
   }
 
-  /// Returns the declaration that declares this type.
-  ClassDecl *getDecl() const {
-    return reinterpret_cast<ClassDecl*>(BoundGenericType::getDecl());
+  bool hasScopeArgs() const {
+    return Bits.NominalType.ScopeArgCount != 0;
   }
 
-  static bool classof(const TypeBase *T) {
-    return T->getKind() == TypeKind::BoundGenericClass;
-  }
-};
-DEFINE_EMPTY_CAN_TYPE_WRAPPER(BoundGenericClassType, BoundGenericType)
-
-/// BoundGenericEnumType - A subclass of BoundGenericType for the case
-/// when the nominal type is a generic enum type.
-class BoundGenericEnumType final : public BoundGenericType,
-    private llvm::TrailingObjects<BoundGenericEnumType, Type> {
-  friend TrailingObjects;
-
-private:
-  BoundGenericEnumType(EnumDecl *theDecl, Type parent,
-                       ArrayRef<Type> genericArgs, const ASTContext *context,
-                       RecursiveTypeProperties properties)
-    : BoundGenericType(TypeKind::BoundGenericEnum,
-                       reinterpret_cast<NominalTypeDecl*>(theDecl), parent,
-                       genericArgs, context, properties) {}
-  friend class BoundGenericType;
-
-public:
-  static BoundGenericEnumType* get(EnumDecl *theDecl, Type parent,
-                                    ArrayRef<Type> genericArgs) {
-    return cast<BoundGenericEnumType>(
-             BoundGenericType::get(reinterpret_cast<NominalTypeDecl*>(theDecl),
-                                   parent, genericArgs));
+  /// The same type without the arguments for its declaration's scope
+  /// parameters.
+  NominalType *withoutScopeArgs() const {
+    return get(getDecl(), getParent(), getGenericArgs(), getASTContext());
   }
 
-  /// Returns the declaration that declares this type.
-  EnumDecl *getDecl() const {
-    return reinterpret_cast<EnumDecl*>(BoundGenericType::getDecl());
+  static NominalType *get(NominalTypeDecl *D, Type parent, const ASTContext &C) {
+    return get(D, parent, {}, C);
   }
-
-  static bool classof(const TypeBase *T) {
-    return T->getKind() == TypeKind::BoundGenericEnum;
-  }
-};
-DEFINE_EMPTY_CAN_TYPE_WRAPPER(BoundGenericEnumType, BoundGenericType)
-
-/// BoundGenericStructType - A subclass of BoundGenericType for the case
-/// when the nominal type is a generic struct type.
-class BoundGenericStructType final : public BoundGenericType,
-    private llvm::TrailingObjects<BoundGenericStructType, Type> {
-  friend TrailingObjects;
-
-private:
-  BoundGenericStructType(StructDecl *theDecl, Type parent,
-                         ArrayRef<Type> genericArgs, const ASTContext *context,
-                         RecursiveTypeProperties properties)
-    : BoundGenericType(TypeKind::BoundGenericStruct, 
-                       reinterpret_cast<NominalTypeDecl*>(theDecl), parent,
-                       genericArgs, context, properties) {}
-  friend class BoundGenericType;
-
-public:
-  static BoundGenericStructType* get(StructDecl *theDecl, Type parent,
-                                    ArrayRef<Type> genericArgs) {
-    return cast<BoundGenericStructType>(
-             BoundGenericType::get(reinterpret_cast<NominalTypeDecl*>(theDecl),
-                                   parent, genericArgs));
-  }
-
-  /// Returns the declaration that declares this type.
-  StructDecl *getDecl() const {
-    return reinterpret_cast<StructDecl*>(BoundGenericType::getDecl());
-  }
-
-  static bool classof(const TypeBase *T) {
-    return T->getKind() == TypeKind::BoundGenericStruct;
-  }
-};
-DEFINE_EMPTY_CAN_TYPE_WRAPPER(BoundGenericStructType, BoundGenericType)
-
-/// NominalType - Represents a type with a name that is significant, such that
-/// the name distinguishes it from other structurally-similar types that have
-/// different names. Nominal types are always canonical.
-class NominalType : public NominalOrBoundGenericNominalType {
-
-protected:
-  NominalType(TypeKind K, const ASTContext *C, NominalTypeDecl *TheDecl,
-              Type Parent, RecursiveTypeProperties properties)
-    : NominalOrBoundGenericNominalType(TheDecl, Parent, K,
-               (!Parent || Parent->isCanonical())? C : nullptr, properties) {}
-
-public:
-  static NominalType *get(NominalTypeDecl *D, Type Parent, const ASTContext &C);
+  static NominalType *get(NominalTypeDecl *D, Type parent,
+                          ArrayRef<Type> genericArgs, const ASTContext &C,
+                          ArrayRef<ScopeRef> scopeArgs = {});
 
   // Implement isa/cast/dyncast/etc.
   static bool classof(const TypeBase *T) {
     return T->getKind() >= TypeKind::First_NominalType &&
            T->getKind() <= TypeKind::Last_NominalType;
   }
+
+  void Profile(llvm::FoldingSetNodeID &ID) {
+    Profile(ID, getDecl(), getParent(), getGenericArgs(), getScopeArgs());
+  }
+  static void Profile(llvm::FoldingSetNodeID &ID, NominalTypeDecl *theDecl,
+                      Type parent, ArrayRef<Type> genericArgs,
+                      ArrayRef<ScopeRef> scopeArgs);
 };
-DEFINE_EMPTY_CAN_TYPE_WRAPPER(NominalType, NominalOrBoundGenericNominalType)
+BEGIN_CAN_TYPE_WRAPPER(NominalType, AnyGenericType)
+  CanTypeArrayRef getGenericArgs() const {
+    return CanTypeArrayRef(getPointer()->getGenericArgs());
+  }
+END_CAN_TYPE_WRAPPER(NominalType, AnyGenericType)
 
 /// EnumType - This represents the type declared by an EnumDecl.
-class EnumType : public NominalType {
+class EnumType final
+    : public NominalType,
+      private llvm::TrailingObjects<EnumType, Type, ScopeRef> {
+  friend TrailingObjects;
+  friend class NominalType; // to access the trailing objects
+
+  size_t numTrailingObjects(OverloadToken<Type>) const {
+    return getGenericArgs().size();
+  }
+
 public:
   /// getDecl() - Returns the decl which declares this type.
   EnumDecl *getDecl() const {
@@ -3028,7 +2943,11 @@ public:
 
   /// Retrieve the type when we're referencing the given enum
   /// declaration in the parent type \c Parent.
-  static EnumType *get(EnumDecl *D, Type Parent, const ASTContext &C);
+  static EnumType *get(EnumDecl *D, Type parent, const ASTContext &C) {
+    return get(D, parent, {}, C);
+  }
+  static EnumType *get(EnumDecl *D, Type parent, ArrayRef<Type> args,
+                       const ASTContext &C);
 
   // Implement isa/cast/dyncast/etc.
   static bool classof(const TypeBase *T) {
@@ -3036,13 +2955,26 @@ public:
   }
 
 private:
-  EnumType(EnumDecl *TheDecl, Type Parent, const ASTContext &Ctx,
-            RecursiveTypeProperties properties);
+  EnumType(EnumDecl *D, Type parent, ArrayRef<Type> args,
+           ArrayRef<ScopeRef> scopeArgs, const ASTContext *ctx,
+           RecursiveTypeProperties properties);
 };
-DEFINE_EMPTY_CAN_TYPE_WRAPPER(EnumType, NominalType)
+BEGIN_CAN_TYPE_WRAPPER(EnumType, NominalType)
+  static CanEnumType get(EnumDecl *D, CanType parent,
+                         ArrayRef<CanType> args, const ASTContext &C);
+END_CAN_TYPE_WRAPPER(EnumType, NominalType)
 
 /// StructType - This represents the type declared by a StructDecl.
-class StructType : public NominalType {
+class StructType final
+    : public NominalType,
+      private llvm::TrailingObjects<StructType, Type, ScopeRef> {
+  friend TrailingObjects;
+  friend class NominalType; // to access the trailing objects
+
+  size_t numTrailingObjects(OverloadToken<Type>) const {
+    return getGenericArgs().size();
+  }
+
 public:
   /// getDecl() - Returns the decl which declares this type.
   StructDecl *getDecl() const {
@@ -3051,7 +2983,11 @@ public:
 
   /// Retrieve the type when we're referencing the given struct
   /// declaration in the parent type \c Parent.
-  static StructType *get(StructDecl *D, Type Parent, const ASTContext &C);
+  static StructType *get(StructDecl *D, Type parent, const ASTContext &C) {
+    return get(D, parent, {}, C);
+  }
+  static StructType *get(StructDecl *D, Type parent, ArrayRef<Type> args,
+                         const ASTContext &C);
 
   // Implement isa/cast/dyncast/etc.
   static bool classof(const TypeBase *T) {
@@ -3059,13 +2995,21 @@ public:
   }
   
 private:
-  StructType(StructDecl *TheDecl, Type Parent, const ASTContext &Ctx,
+  StructType(StructDecl *D, Type parent, ArrayRef<Type> args,
+             ArrayRef<ScopeRef> scopeArgs, const ASTContext *ctx,
              RecursiveTypeProperties properties);
 };
-DEFINE_EMPTY_CAN_TYPE_WRAPPER(StructType, NominalType)
+BEGIN_CAN_TYPE_WRAPPER(StructType, NominalType)
+  static CanStructType get(StructDecl *D, CanType parent,
+                           ArrayRef<CanType> args, const ASTContext &C);
+END_CAN_TYPE_WRAPPER(StructType, NominalType)
 
 /// ClassType - This represents the type declared by a ClassDecl.
-class ClassType : public NominalType {
+class ClassType final : public NominalType,
+                        private llvm::TrailingObjects<ClassType, Type> {
+  friend TrailingObjects;
+  friend class NominalType; // to access the trailing objects
+
 public:
   /// getDecl() - Returns the decl which declares this type.
   ClassDecl *getDecl() const {
@@ -3074,7 +3018,11 @@ public:
 
   /// Retrieve the type when we're referencing the given class
   /// declaration in the parent type \c Parent.
-  static ClassType *get(ClassDecl *D, Type Parent, const ASTContext &C);
+  static ClassType *get(ClassDecl *D, Type parent, const ASTContext &C) {
+    return get(D, parent, {}, C);
+  }
+  static ClassType *get(ClassDecl *D, Type parent, ArrayRef<Type> args,
+                        const ASTContext &C);
 
   // Implement isa/cast/dyncast/etc.
   static bool classof(const TypeBase *T) {
@@ -3082,10 +3030,14 @@ public:
   }
   
 private:
-  ClassType(ClassDecl *TheDecl, Type Parent, const ASTContext &Ctx,
+  ClassType(ClassDecl *D, Type parent, ArrayRef<Type> args,
+            const ASTContext *ctx,
             RecursiveTypeProperties properties);
 };
-DEFINE_EMPTY_CAN_TYPE_WRAPPER(ClassType, NominalType)
+BEGIN_CAN_TYPE_WRAPPER(ClassType, NominalType)
+  static CanClassType get(ClassDecl *D, CanType parent,
+                           ArrayRef<CanType> args, const ASTContext &C);
+END_CAN_TYPE_WRAPPER(ClassType, NominalType)
 
 /// Describes the representation of a metatype.
 ///
@@ -3337,19 +3289,34 @@ END_CAN_TYPE_WRAPPER(DynamicSelfType, Type)
 /// represented at the binary level as a single function pointer.
 class AnyFunctionType : public TypeBase {
   const Type Output;
-  
+  uint16_t NumParams;
+  uint8_t NumYields;
+
 public:
   using Representation = FunctionTypeRepresentation;
 
   class Param {
   public:
-    explicit Param(Type t,
-                   Identifier l = Identifier(),
-                   ParameterTypeFlags f = ParameterTypeFlags(),
-                   Identifier internalLabel = Identifier())
-        : Ty(t), Label(l), InternalLabel(internalLabel), Flags(f) {
+    explicit Param(Type t, Identifier l, ParameterTypeFlags f,
+                   Identifier internalLabel, ScopeRef accessScope)
+        : Ty(t), Label(l), InternalLabel(internalLabel), Flags(f),
+          AccessScope(accessScope) {
       assert(t && "param type must be non-null");
       assert(!t->is<InOutType>() && "set flags instead");
+      ASSERT(accessScope.getKind() != ScopeRef::Kind::Immortal &&
+             "an access can't be immortal");
+      ASSERT(((accessScope == ScopeRef::forCallBody() ||
+               accessScope.isError()) ||
+              f.getValueOwnership() != ValueOwnership::Owned) &&
+             "consumed parameters have no access");
+    }
+
+    /// A parameter whose access scope isn't referenced, and can be treated as
+    /// lasting for the call's body.
+    static Param bodyAccess(Type t, Identifier l = Identifier(),
+                            ParameterTypeFlags f = ParameterTypeFlags(),
+                            Identifier internalLabel = Identifier()) {
+      return Param(t, l, f, internalLabel, ScopeRef::forCallBody());
     }
 
   private:
@@ -3372,7 +3339,11 @@ public:
     
     /// Parameter specific flags.
     ParameterTypeFlags Flags = {};
-    
+
+    /// The scope of the parameter's access for the call, which is the call's
+    /// body unless the signature refers to or binds the access scope.
+    ScopeRef AccessScope;
+
   public:
     /// FIXME: Remove this. Return the formal type of the parameter in the
     /// function type, including the InOutType if there is one.
@@ -3418,6 +3389,18 @@ public:
     Param getCanonical(CanGenericSignature genericSig) const;
     
     ParameterTypeFlags getParameterFlags() const { return Flags; }
+
+    /// The scope of the parameter's access, which is the call's body unless the
+    /// signature refers to or binds it.
+    ///
+    /// Consumed parameters can't be depended on in the signature, but still
+    /// have a body access scope.
+    ScopeRef getAccessScope() const { return AccessScope; }
+
+    /// Whether the scope of the parameter's access is the call's body.
+    bool hasBodyAccess() const {
+      return AccessScope == ScopeRef::forCallBody();
+    }
 
     /// Whether the parameter is varargs
     bool isVariadic() const { return Flags.isVariadic(); }
@@ -3466,32 +3449,40 @@ public:
 
     /// Returns \c true if the two \c Params are equal in their canonicalized
     /// form.
-    /// Two \c Params are equal if their external label, flags and
+    /// Two \c Params are equal if their external label, flags, access scope and
     /// *canonicalized* types match. The internal label and sugar types are
     /// *not* considered for type equality.
     bool operator==(Param const &b) const {
       return (Label == b.Label &&
               getPlainType()->isEqual(b.getPlainType()) &&
-              Flags == b.Flags);
+              Flags == b.Flags && AccessScope == b.AccessScope);
     }
     bool operator!=(Param const &b) const { return !(*this == b); }
 
     /// Return the parameter without external and internal labels.
     Param getWithoutLabels() const {
       return Param(Ty, /*Label=*/Identifier(), Flags,
-                   /*InternalLabel=*/Identifier());
+                   /*InternalLabel=*/Identifier(), AccessScope);
     }
 
     Param withLabel(Identifier newLabel) const {
-      return Param(Ty, newLabel, Flags, InternalLabel);
+      return Param(Ty, newLabel, Flags, InternalLabel, AccessScope);
     }
 
     Param withType(Type newType) const {
-      return Param(newType, Label, Flags, InternalLabel);
+      return Param(newType, Label, Flags, InternalLabel, AccessScope);
     }
 
     Param withFlags(ParameterTypeFlags flags) const {
-      return Param(Ty, Label, flags, InternalLabel);
+      return Param(Ty, Label, flags, InternalLabel, AccessScope);
+    }
+
+    Param withAccessScope(ScopeRef scope) const {
+      return Param(Ty, Label, Flags, InternalLabel, scope);
+    }
+
+    Param withBodyAccess() const {
+      return withAccessScope(ScopeRef::forCallBody());
     }
   };
 
@@ -3534,12 +3525,17 @@ public:
     /// the call machinery, processing yields as if they were
     /// parameters of a call.  Return this reinterpreted as a parameter.
     Param asParam() const {
-      return Param(getType(), Identifier(), getFlags().asParamFlags());
+      return Param::bodyAccess(getType(), Identifier(),
+                               getFlags().asParamFlags());
     }
 
     Yield subst(SubstitutionMap subs,
                 SubstOptions options = std::nullopt) const {
       return Yield(getType().subst(subs, options), getFlags());
+    }
+
+    Yield withType(Type newType) const {
+      return Yield(newType, Flags);
     }
 
     bool operator==(const Yield &other) const {
@@ -3558,6 +3554,9 @@ public:
 
     CanType getType() const { return CanType(Yield::getType()); }
     CanParam asParam() const { return CanParam::getFromParam(Yield::asParam());}
+    static CanYield getFromYield(const Yield &yield) {
+      return yield.getCanonical();
+    }
 
     CanYield subst(SubstitutionMap subs,
                    SubstOptions options = std::nullopt) const {
@@ -3565,6 +3564,8 @@ public:
                       getFlags());
     }
   };
+  using CanYieldArrayRef = ArrayRefView<Yield, CanYield, CanYield::getFromYield,
+                                        /*AccessOriginal*/ true>;
 
 protected:
   /// Create an AnyFunctionType.
@@ -3573,7 +3574,7 @@ protected:
   /// ClangTypeInfo value if one is present.
   AnyFunctionType(TypeKind Kind, const ASTContext *CanTypeContext, Type Output,
                   RecursiveTypeProperties properties, unsigned NumParams,
-                  std::optional<ExtInfo> Info)
+                  unsigned NumYields, std::optional<ExtInfo> Info)
       : TypeBase(Kind, CanTypeContext, properties), Output(Output) {
     if (Info.has_value()) {
       Bits.AnyFunctionType.HasExtInfo = true;
@@ -3585,6 +3586,10 @@ protected:
       assert(!Bits.AnyFunctionType.HasThrownError || Info->isThrowing());
       Bits.AnyFunctionType.HasLifetimeDependencies =
           !Info.value().getLifetimeDependencies().empty();
+      Bits.AnyFunctionType.HasTypeDependencies =
+          !Info->getTypeDependencies().empty();
+      Bits.AnyFunctionType.HasScopeSignature =
+          !Info->getScopeSignature().empty();
       // The use of both assert() and static_assert() is intentional.
       assert(Bits.AnyFunctionType.ExtInfoBits == Info.value().getBits() &&
              "Bits were dropped!");
@@ -3597,10 +3602,16 @@ protected:
       Bits.AnyFunctionType.ExtInfoBits = 0;
       Bits.AnyFunctionType.HasThrownError = false;
       Bits.AnyFunctionType.HasLifetimeDependencies = false;
+      Bits.AnyFunctionType.HasTypeDependencies = false;
+      Bits.AnyFunctionType.HasScopeSignature = false;
     }
-    Bits.AnyFunctionType.NumParams = NumParams;
-    assert(Bits.AnyFunctionType.NumParams == NumParams && "Params dropped!");
-    
+    this->NumParams = NumParams;
+    assert(this->NumParams == NumParams && "Params dropped!");
+    this->NumYields = NumYields;
+    assert(this->NumYields == NumYields && "Yields dropped!");
+
+    // TODO: Extend if / when we'll support lifetime dependencies
+    // for both yields and results at the same time.
     if (Info && CONDITIONAL_ASSERT_enabled()) {
       unsigned maxLifetimeTarget = NumParams + 1;
       if (auto outputFn = Output->getAs<AnyFunctionType>()) {
@@ -3613,6 +3624,10 @@ protected:
   }
 
 public:
+  /// Whether composeTuple() can be called with this parameter list, that is,
+  /// whether it can be the *source* of a tuple splat.
+  static bool canComposeTuple(ArrayRef<Param> params);
+
   /// Take an array of parameters and turn it into a tuple or paren type.
   ///
   /// \param paramFlagHandling How to handle the parameter flags.
@@ -3635,9 +3650,20 @@ public:
   static void relabelParams(MutableArrayRef<Param> params,
                             ArgumentList *argList);
 
+  /// Given two arrays of yields determine if they are equal in their
+  /// canonicalized form. Type sugar is *not* taken into account.
+  static bool equalYields(ArrayRef<Yield> a, ArrayRef<Yield> b);
+
   Type getResult() const { return Output; }
   ArrayRef<Param> getParams() const;
-  unsigned getNumParams() const { return Bits.AnyFunctionType.NumParams; }
+  unsigned getNumParams() const { return NumParams; }
+  ArrayRef<Yield> getYields() const;
+  unsigned getNumYields() const { return NumYields; }
+
+  Yield getSingleYield() const {
+    ASSERT(getNumYields() == 1);
+    return getYields()[0];
+  }
 
   GenericSignature getOptGenericSignature() const;
   
@@ -3653,15 +3679,42 @@ public:
     return Bits.AnyFunctionType.HasThrownError;
   }
 
+  bool hasTypeDependencies() const {
+    return Bits.AnyFunctionType.HasTypeDependencies;
+  }
+
+  bool hasTypeDependencyFor(TypeDependenceKind kind) const {
+    return hasTypeDependencies() && getTypeDependencyFor(kind);
+  }
+
+  bool hasTypeDependencyFor(ProtocolDecl *P) const;
+
   bool hasLifetimeDependencies() const {
     return Bits.AnyFunctionType.HasLifetimeDependencies;
   }
+
+  bool hasScopeSignature() const {
+    return Bits.AnyFunctionType.HasScopeSignature;
+  }
+
+  /// Type has lifetime dependencies derived from explicit @_lifetime
+  /// attributes.
+  bool hasExplicitLifetimeDependencies() const;
 
   ClangTypeInfo getClangTypeInfo() const;
   ClangTypeInfo getCanonicalClangTypeInfo() const;
 
   Type getGlobalActor() const;
   Type getThrownError() const;
+
+  /// The type that \p kind of this function type depends on, if any. This is
+  /// only used within the constraint system, and will contain type variables
+  /// if present.
+  Type getTypeDependencyFor(TypeDependenceKind kind) const;
+
+  /// The types that properties of this function type depend on, ordered by
+  /// kind. This is only used within the constraint system.
+  ArrayRef<ASTExtInfoBuilder::TypeDependency> getTypeDependencies() const;
 
   ArrayRef<LifetimeDependenceInfo> getLifetimeDependencies() const;
 
@@ -3714,9 +3767,11 @@ public:
   ExtInfo getExtInfo() const {
     assert(hasExtInfo());
     return ExtInfo(Bits.AnyFunctionType.ExtInfoBits, getClangTypeInfo(),
-                   getGlobalActor(), getThrownError(),
-                   getLifetimeDependencies());
+                   getGlobalActor(), getThrownError(), getTypeDependencies(),
+                   getLifetimeDependencies(), getScopeSignature());
   }
+
+  ScopeSignature getScopeSignature() const;
 
   /// Get the canonical ExtInfo for the function type.
   ///
@@ -3863,6 +3918,13 @@ public:
   /// Return the function type setting sendable to \p newValue.
   AnyFunctionType *withSendable(bool newValue) const;
 
+  /// Return the function type setting the execution semantics to \p newValue.
+  AnyFunctionType *
+  withExecutionSemantics(std::optional<ExecutionSemantics> newValue) const;
+
+  /// Return the function type without yields (and coroutine flag)
+  AnyFunctionType *getWithoutYields() const;
+
   /// True if the parameter declaration it is attached to is guaranteed
   /// to not persist the closure for longer than the duration of the call.
   bool isNoEscape() const {
@@ -3875,6 +3937,8 @@ public:
 
   bool isThrowing() const { return getExtInfo().isThrowing(); }
 
+  bool isCoroutine() const { return hasExtInfo() && getExtInfo().isCoroutine(); }
+
   bool hasSendingResult() const { return getExtInfo().hasSendingResult(); }
 
   bool hasEffect(EffectKind kind) const;
@@ -3883,6 +3947,37 @@ public:
   DifferentiabilityKind getDifferentiabilityKind() const {
     return getExtInfo().getDifferentiabilityKind();
   }
+
+  std::optional<ExecutionSemantics> getExecutionSemantics() const;
+
+  /// Returns true if values of this function type can be called at most once.
+  /// This is true for function types that may either be called exactly once or
+  /// at most once.
+  bool hasCalledAtMostOnceSemantics() const {
+    return getExecutionSemantics().has_value();
+  }
+
+  /// Returns true if values of this function type must be called exactly
+  /// once, which is true only for exactly-once function types.
+  bool isCalledOnce() const {
+    return getExecutionSemantics() == ExecutionSemantics::Once;
+  }
+
+  /// Returns true if values of this function type can't be copied.
+  bool isNoncopyable() const {
+    return getSuppressedInvertibleProtocols(getExecutionSemantics())
+        .contains(InvertibleProtocolKind::Copyable);
+  }
+
+  /// Returns true if values of this function type can't be destroyed
+  /// implicitly.
+  bool isNondeinitable() const {
+    return getSuppressedInvertibleProtocols(getExecutionSemantics())
+        .contains(InvertibleProtocolKind::Deinitable);
+  }
+
+  /// Returns true if calling a value of this function type consumes the value.
+  bool isCallConsuming() const { return hasCalledAtMostOnceSemantics(); }
 
   /// Returns a new function type exactly like this one but with the ExtInfo
   /// replaced.
@@ -3912,15 +4007,20 @@ BEGIN_CAN_TYPE_WRAPPER(AnyFunctionType, Type)
   using ExtInfo = AnyFunctionType::ExtInfo;
   using ExtInfoBuilder = AnyFunctionType::ExtInfoBuilder;
   using CanParamArrayRef = AnyFunctionType::CanParamArrayRef;
+  using CanYieldArrayRef = AnyFunctionType::CanYieldArrayRef;
 
   static CanAnyFunctionType get(CanGenericSignature signature,
-                                CanParamArrayRef params, CanType result,
+                                CanParamArrayRef params,
+                                CanYieldArrayRef yields, CanType result,
                                 std::optional<ExtInfo> info = std::nullopt);
 
   CanGenericSignature getOptGenericSignature() const;
 
   CanParamArrayRef getParams() const {
     return CanParamArrayRef(getPointer()->getParams());
+  }
+  CanYieldArrayRef getYields() const {
+    return CanYieldArrayRef(getPointer()->getYields());
   }
 
   PROXY_CAN_TYPE_SIMPLE_GETTER(getResult)
@@ -3951,12 +4051,18 @@ class FunctionType final
     : public AnyFunctionType,
       public llvm::FoldingSetNode,
       private llvm::TrailingObjects<
-          FunctionType, AnyFunctionType::Param, ClangTypeInfo, Type,
-          size_t /*NumLifetimeDependencies*/, LifetimeDependenceInfo> {
+          FunctionType, AnyFunctionType::Param, AnyFunctionType::Yield,
+          ClangTypeInfo, Type, uint8_t /*NumTypeDependencies*/,
+          ASTExtInfoBuilder::TypeDependency, size_t /*NumLifetimeDependencies*/,
+          LifetimeDependenceInfo, ScopeSignature> {
   friend TrailingObjects;
 
   size_t numTrailingObjects(OverloadToken<AnyFunctionType::Param>) const {
     return getNumParams();
+  }
+
+  size_t numTrailingObjects(OverloadToken<AnyFunctionType::Yield>) const {
+    return getNumYields();
   }
 
   size_t numTrailingObjects(OverloadToken<ClangTypeInfo>) const {
@@ -3967,6 +4073,15 @@ class FunctionType final
     return hasGlobalActor() + hasThrownError();
   }
 
+  size_t numTrailingObjects(OverloadToken<uint8_t>) const {
+    return hasTypeDependencies() ? 1 : 0;
+  }
+
+  size_t
+  numTrailingObjects(OverloadToken<ASTExtInfoBuilder::TypeDependency>) const {
+    return getNumTypeDependencies();
+  }
+
   size_t numTrailingObjects(OverloadToken<size_t>) const {
     return hasLifetimeDependencies() ? 1 : 0;
   }
@@ -3975,14 +4090,24 @@ class FunctionType final
     return hasLifetimeDependencies() ? getNumLifetimeDependencies() : 0;
   }
 
+  size_t numTrailingObjects(OverloadToken<ScopeSignature>) const {
+    return hasScopeSignature() ? 1 : 0;
+  }
+
 public:
   /// 'Constructor' Factory Function
-  static FunctionType *get(ArrayRef<Param> params, Type result,
+  static FunctionType *get(ArrayRef<Param> params, ArrayRef<Yield> yields,
+                           Type result,
                            std::optional<ExtInfo> info = std::nullopt);
 
   // Retrieve the input parameters of this function type.
   ArrayRef<Param> getParams() const {
     return {getTrailingObjects<Param>(), getNumParams()};
+  }
+
+  // Retrieve the yields of this function type.
+  ArrayRef<Yield> getYields() const {
+    return {getTrailingObjects<Yield>(), getNumYields()};
   }
 
   ClangTypeInfo getClangTypeInfo() const {
@@ -4006,6 +4131,28 @@ public:
     return getTrailingObjects<Type>()[hasGlobalActor()];
   }
 
+  /// The type that \p kind of this function type depends on, if any. This is
+  /// only used within the constraint system, and will contain type variables
+  /// if present.
+  Type getTypeDependencyFor(TypeDependenceKind kind) const {
+    return ASTExtInfoBuilder::findTypeDependency(getTypeDependencies(), kind);
+  }
+
+  /// The types that properties of this function type depend on, ordered by
+  /// kind. This is only used within the constraint system.
+  ArrayRef<ASTExtInfoBuilder::TypeDependency> getTypeDependencies() const {
+    if (!hasTypeDependencies())
+      return {};
+    return {getTrailingObjects<ASTExtInfoBuilder::TypeDependency>(),
+            getNumTypeDependencies()};
+  }
+
+  unsigned getNumTypeDependencies() const {
+    if (!hasTypeDependencies())
+      return 0;
+    return getTrailingObjects<uint8_t>()[0];
+  }
+
   inline size_t getNumLifetimeDependencies() const {
     if (!hasLifetimeDependencies())
       return 0;
@@ -4014,7 +4161,7 @@ public:
 
   ArrayRef<LifetimeDependenceInfo> getLifetimeDependencies() const {
     if (!hasLifetimeDependencies())
-      return std::nullopt;
+      return {};
     return {getTrailingObjects<LifetimeDependenceInfo>(),
             getNumLifetimeDependencies()};
   }
@@ -4029,14 +4176,25 @@ public:
     return getLifetimeDependenceFor(getNumParams());
   }
 
+  ScopeSignature getScopeSignature() const {
+    if (!hasScopeSignature())
+      return ScopeSignature();
+    return *getTrailingObjects<ScopeSignature>();
+  }
+
+  uint16_t
+  getPointerAuthDiscriminator(ModuleDecl &m,
+                              const clang::FunctionType *clangType = nullptr);
+
   void Profile(llvm::FoldingSetNodeID &ID) {
     std::optional<ExtInfo> info = std::nullopt;
     if (hasExtInfo())
       info = getExtInfo();
-    Profile(ID, getParams(), getResult(), info);
+    Profile(ID, getParams(), getYields(), getResult(), info);
   }
   static void Profile(llvm::FoldingSetNodeID &ID, ArrayRef<Param> params,
-                      Type result, std::optional<ExtInfo> info);
+                      ArrayRef<Yield> yields, Type result,
+                      std::optional<ExtInfo> info);
 
   // Implement isa/cast/dyncast/etc.
   static bool classof(const TypeBase *T) {
@@ -4044,13 +4202,16 @@ public:
   }
       
 private:
-  FunctionType(ArrayRef<Param> params, Type result, std::optional<ExtInfo> info,
-               const ASTContext *ctx, RecursiveTypeProperties properties);
+  FunctionType(ArrayRef<Param> params, ArrayRef<Yield> yields, Type result,
+               std::optional<ExtInfo> info, const ASTContext *ctx,
+               RecursiveTypeProperties properties);
 };
 BEGIN_CAN_TYPE_WRAPPER(FunctionType, AnyFunctionType)
-static CanFunctionType get(CanParamArrayRef params, CanType result,
+static CanFunctionType get(CanParamArrayRef params, CanYieldArrayRef yields,
+                           CanType result,
                            std::optional<ExtInfo> info = std::nullopt) {
-  auto fnType = FunctionType::get(params.getOriginalArray(), result, info);
+  auto fnType = FunctionType::get(params.getOriginalArray(),
+                                  yields.getOriginalArray(), result, info);
   return cast<FunctionType>(fnType->getCanonicalType());
 }
 
@@ -4074,8 +4235,19 @@ struct ParameterListInfo {
 public:
   ParameterListInfo() { }
 
+  ParameterListInfo(ArrayRef<AnyFunctionType::Param> params);
   ParameterListInfo(ArrayRef<AnyFunctionType::Param> params,
                     const ValueDecl *paramOwner, bool skipCurriedSelf);
+
+  /// Constructs parameter information from the given set of parameters
+  /// that are associated with the given substituted declaration reference.
+  ///
+  /// Note that number of parameters doesn't necessary always match arity of the
+  /// parameter list because variadic generic parameters without arguments
+  /// are removed from the function type and multi-parameter matches are
+  /// flattened.
+  ParameterListInfo(ArrayRef<AnyFunctionType::Param> params,
+                    bool skipCurriedSelf, ConcreteDeclRef declRef);
 
   /// Whether the parameter at the given index has a default argument.
   bool hasDefaultArgument(unsigned paramIdx) const;
@@ -4109,6 +4281,9 @@ public:
 
   /// Retrieve the number of parameters for which we have information.
   unsigned size() const { return defaultArguments.size(); }
+
+private:
+  void setFlagsFor(const ParamDecl *param, unsigned index);
 };
 
 /// Turn a param list into a symbolic and printable representation that does not
@@ -4125,9 +4300,10 @@ std::string getParamListAsString(ArrayRef<AnyFunctionType::Param> parameters);
 class GenericFunctionType final
     : public AnyFunctionType,
       public llvm::FoldingSetNode,
-      private llvm::TrailingObjects<GenericFunctionType, AnyFunctionType::Param,
-                                    Type, size_t /*NumLifetimeDependencies*/,
-                                    LifetimeDependenceInfo> {
+      private llvm::TrailingObjects<
+          GenericFunctionType, AnyFunctionType::Param, AnyFunctionType::Yield,
+          Type, size_t /*NumLifetimeDependencies*/, LifetimeDependenceInfo,
+          ScopeSignature> {
   friend TrailingObjects;
       
   GenericSignature Signature;
@@ -4135,7 +4311,11 @@ class GenericFunctionType final
   size_t numTrailingObjects(OverloadToken<AnyFunctionType::Param>) const {
     return getNumParams();
   }
-                                    
+
+  size_t numTrailingObjects(OverloadToken<AnyFunctionType::Yield>) const {
+    return getNumYields();
+  }
+
   size_t numTrailingObjects(OverloadToken<Type>) const {
     return hasGlobalActor() + hasThrownError();
   }
@@ -4148,20 +4328,29 @@ class GenericFunctionType final
     return hasLifetimeDependencies() ? getNumLifetimeDependencies() : 0;
   }
 
+  size_t numTrailingObjects(OverloadToken<ScopeSignature>) const {
+    return hasScopeSignature() ? 1 : 0;
+  }
+
   /// Construct a new generic function type.
-  GenericFunctionType(GenericSignature sig, ArrayRef<Param> params, Type result,
+  GenericFunctionType(GenericSignature sig, ArrayRef<Param> params,
+                      ArrayRef<Yield> yields, Type result,
                       std::optional<ExtInfo> info, const ASTContext *ctx,
                       RecursiveTypeProperties properties);
 
 public:
   /// Create a new generic function type.
   static GenericFunctionType *get(GenericSignature sig, ArrayRef<Param> params,
-                                  Type result,
+                                  ArrayRef<Yield> yields, Type result,
                                   std::optional<ExtInfo> info = std::nullopt);
 
   // Retrieve the input parameters of this function type.
   ArrayRef<Param> getParams() const {
     return {getTrailingObjects<Param>(), getNumParams()};
+  }
+
+  ArrayRef<Yield> getYields() const {
+    return {getTrailingObjects<Yield>(), getNumYields()};
   }
 
   Type getGlobalActor() const {
@@ -4184,7 +4373,7 @@ public:
 
   ArrayRef<LifetimeDependenceInfo> getLifetimeDependencies() const {
     if (!hasLifetimeDependencies())
-      return std::nullopt;
+      return {};
     return {getTrailingObjects<LifetimeDependenceInfo>(),
             getNumLifetimeDependencies()};
   }
@@ -4198,6 +4387,12 @@ public:
       }
     }
     return std::nullopt;
+  }
+
+  ScopeSignature getScopeSignature() const {
+    if (!hasScopeSignature())
+      return ScopeSignature();
+    return *getTrailingObjects<ScopeSignature>();
   }
 
   /// Retrieve the generic signature of this function type.
@@ -4220,11 +4415,12 @@ public:
     std::optional<ExtInfo> info = std::nullopt;
     if (hasExtInfo())
       info = getExtInfo();
-    Profile(ID, getGenericSignature(), getParams(), getResult(), info);
+    Profile(ID, getGenericSignature(), getParams(), getYields(), getResult(),
+            info);
   }
   static void Profile(llvm::FoldingSetNodeID &ID, GenericSignature sig,
-                      ArrayRef<Param> params, Type result,
-                      std::optional<ExtInfo> info);
+                      ArrayRef<Param> params, ArrayRef<Yield> yields,
+                      Type result, std::optional<ExtInfo> info);
 
   // Implement isa/cast/dyncast/etc.
   static bool classof(const TypeBase *T) {
@@ -4235,19 +4431,20 @@ public:
 BEGIN_CAN_TYPE_WRAPPER(GenericFunctionType, AnyFunctionType)
   /// Create a new generic function type.
 static CanGenericFunctionType get(CanGenericSignature sig,
-                                  CanParamArrayRef params, CanType result,
+                                  CanParamArrayRef params,
+                                  CanYieldArrayRef yields, CanType result,
                                   std::optional<ExtInfo> info = std::nullopt) {
   // Knowing that the argument types are independently canonical is
   // not sufficient to guarantee that the function type will be canonical.
-  auto fnType =
-      GenericFunctionType::get(sig, params.getOriginalArray(), result, info);
+  auto fnType = GenericFunctionType::get(
+      sig, params.getOriginalArray(), yields.getOriginalArray(), result, info);
   return cast<GenericFunctionType>(fnType->getCanonicalType());
 }
 
-  CanFunctionType substGenericArgs(SubstitutionMap subs) const;
+CanFunctionType substGenericArgs(SubstitutionMap subs) const;
 
-  CanGenericSignature getGenericSignature() const {
-    return CanGenericSignature(getPointer()->getGenericSignature());
+CanGenericSignature getGenericSignature() const {
+  return CanGenericSignature(getPointer()->getGenericSignature());
   }
   
   ArrayRef<CanTypeWrapper<GenericTypeParamType>> getGenericParams() const {
@@ -4262,11 +4459,13 @@ END_CAN_TYPE_WRAPPER(GenericFunctionType, AnyFunctionType)
 
 inline CanAnyFunctionType
 CanAnyFunctionType::get(CanGenericSignature signature, CanParamArrayRef params,
-                        CanType result, std::optional<ExtInfo> extInfo) {
+                        CanYieldArrayRef yields, CanType result,
+                        std::optional<ExtInfo> extInfo) {
   if (signature) {
-    return CanGenericFunctionType::get(signature, params, result, extInfo);
+    return CanGenericFunctionType::get(signature, params, yields, result,
+                                       extInfo);
   } else {
-    return CanFunctionType::get(params, result, extInfo);
+    return CanFunctionType::get(params, yields, result, extInfo);
   }
 }
 
@@ -4699,8 +4898,8 @@ public:
     return getWithInterfaceType(fn(getInterfaceType()));
   }
 
-  SILParameterInfo mapTypeOutOfContext() const {
-    return getWithInterfaceType(getInterfaceType()->mapTypeOutOfContext()
+  SILParameterInfo mapTypeOutOfEnvironment() const {
+    return getWithInterfaceType(getInterfaceType()->mapTypeOutOfEnvironment()
                                                   ->getCanonicalType());
   }
 
@@ -4765,7 +4964,7 @@ enum class ResultConvention : uint8_t {
   /// The validity of the return value is dependent on the 'self' parameter,
   /// so it may be invalidated if that parameter is released.
   UnownedInnerPointer,
-  
+
   /// This value has been (or may have been) returned autoreleased.
   /// The caller should make an effort to reclaim the autorelease.
   /// The type must be a class or class existential type, and this
@@ -4777,6 +4976,18 @@ enum class ResultConvention : uint8_t {
   /// depending on the pact type).  The callee is responsible for
   /// leaving an initialized object in each element of the pack.
   Pack,
+
+  /// The caller is responsible for using the returned address within a valid
+  /// scope. This is valid only for borrow accessors.
+  GuaranteedAddress,
+
+  /// The caller is responsible for using the returned value within a valid
+  /// scope. This is valid only for borrow accessors.
+  Guaranteed,
+
+  /// The caller is responsible for mutating the returned address within a valid
+  /// scope. This is valid only for mutate accessors.
+  Inout,
 };
 
 // Does this result require indirect storage for the purpose of reabstraction?
@@ -4788,6 +4999,7 @@ inline bool isIndirectFormalResult(ResultConvention convention) {
 /// A result type and the rules for returning it.
 class SILResultInfo {
 public:
+  // Must be kept consistent with `ResultInfo.Flag` in `FunctionConvention.swift`
   enum Flag : uint8_t {
     /// Not differentiable: a `@noDerivative` result.
     ///
@@ -4933,6 +5145,22 @@ public:
     return getConvention() == ResultConvention::Pack;
   }
 
+  // Formal means after AddressLowering.
+  bool isFormalAddressResult() const {
+    return getConvention() == ResultConvention::GuaranteedAddress ||
+           getConvention() == ResultConvention::Inout;
+  }
+
+  // Formal means after AddressLowering.
+  bool isFormalGuaranteedResult() const {
+    return getConvention() == ResultConvention::Guaranteed;
+  }
+
+  // Formal means after AddressLowering.
+  bool isFormalGuaranteedAddressResult() const {
+    return getConvention() == ResultConvention::GuaranteedAddress;
+  }
+
   /// Transform this SILResultInfo by applying the user-provided
   /// function to its type.
   ///
@@ -4943,8 +5171,8 @@ public:
     return getWithInterfaceType(fn(getInterfaceType()));
   }
 
-  SILResultInfo mapTypeOutOfContext() const {
-    return getWithInterfaceType(getInterfaceType()->mapTypeOutOfContext()
+  SILResultInfo mapTypeOutOfEnvironment() const {
+    return getWithInterfaceType(getInterfaceType()->mapTypeOutOfEnvironment()
                                                   ->getCanonicalType());
   }
 
@@ -5010,8 +5238,8 @@ public:
     return getWithInterfaceType(fn(getInterfaceType()));
   }
 
-  SILYieldInfo mapTypeOutOfContext() const {
-    return getWithInterfaceType(getInterfaceType()->mapTypeOutOfContext()
+  SILYieldInfo mapTypeOutOfEnvironment() const {
+    return getWithInterfaceType(getInterfaceType()->mapTypeOutOfEnvironment()
                                                   ->getCanonicalType());
   }
 
@@ -5036,15 +5264,17 @@ enum class SILCoroutineKind : uint8_t {
   /// results and may not have yield results.
   None,
 
-  /// This function is a yield-once coroutine (used by e.g. accessors).
-  /// It must not have normal results and may have arbitrary yield results.
+  /// This function is a yield-once coroutine (used by legacy
+  /// `_read` and `_modify` accessors).
+  /// It must not have normal results and may have arbitrary
+  /// yield results.
   YieldOnce,
 
-  /// This function is a yield-once coroutine (used by read and modify
-  /// accessors).  It has the following differences from YieldOnce:
-  /// - it does not observe errors thrown by its caller (unless the feature
-  /// CoroutineAccessorsUnwindOnCallerError is enabled)
-  /// - it uses the callee-allocated ABI
+  /// This function is a yield-once coroutine (used by `yielding borrow`
+  /// and `yielding mutate` accessors).
+  /// Unlike YieldOnce, the second half of the coroutine is _always_
+  /// run, even if an error is thrown within the access scope.
+  /// It also uses a more efficient callee-allocated ABI.
   YieldOnce2,
 
   /// This function is a yield-many coroutine (used by e.g. generators).
@@ -5291,11 +5521,35 @@ public:
     case SILCoroutineKind::YieldOnce2:
       return true;
     }
+    llvm_unreachable("covered switch");
   }
 
   bool isSendable() const { return getExtInfo().isSendable(); }
   bool isUnimplementable() const { return getExtInfo().isUnimplementable(); }
   bool isAsync() const { return getExtInfo().isAsync(); }
+  std::optional<ExecutionSemantics> getExecutionSemantics() const {
+    return getExtInfo().getExecutionSemantics();
+  }
+
+  /// Returns true if values of this function type can be called at most once.
+  /// This is true for function types that may either be called exactly once or
+  /// at most once.
+  bool hasCalledAtMostOnceSemantics() const {
+    return getExtInfo().hasCalledAtMostOnceSemantics();
+  }
+  /// Returns true if values of this function type must be called exactly
+  /// once, which is true only for exactly-once function types.
+  bool isCalledOnce() const { return getExtInfo().isCalledOnce(); }
+  /// Returns true if values of this function type can't be copied.
+  bool isNoncopyable() const { return getExtInfo().isNoncopyable(); }
+  /// Returns true if values of this function type can't be destroyed
+  /// implicitly.
+  bool isNondeinitable() const { return getExtInfo().isNondeinitable(); }
+  /// Returns true if calling a value of this function type consumes the value.
+  bool isCallConsuming() const { return getExtInfo().isCallConsuming(); }
+  bool hasNonisolatedNonsendingIsolation() const {
+    return getExtInfo().hasNonisolatedNonsendingIsolation();
+  }
   bool hasErasedIsolation() const { return getExtInfo().hasErasedIsolation(); }
   SILFunctionTypeIsolation getIsolation() const {
     return getExtInfo().getIsolation();
@@ -5373,6 +5627,27 @@ public:
     return hasErrorResult() && getErrorResult().isFormalIndirect();
   }
 
+  bool hasGuaranteedResult() const {
+    if (getNumResults() != 1) {
+      return false;
+    }
+    return getSingleResult().isFormalGuaranteedResult();
+  }
+
+  bool hasAddressResult() const {
+    if (getNumResults() != 1) {
+      return false;
+    }
+    return getSingleResult().isFormalAddressResult();
+  }
+
+  bool hasGuaranteedAddressResult() const {
+    if (getNumResults() != 1) {
+      return false;
+    }
+    return getSingleResult().isFormalGuaranteedAddressResult();
+  }
+
   struct IndirectFormalResultFilter {
     bool operator()(SILResultInfo result) const {
       return result.isFormalIndirect();
@@ -5416,13 +5691,14 @@ public:
     return llvm::make_filter_range(getResults(), PackResultFilter());
   }
 
-  /// Get a single non-address SILType that represents all formal direct
+  /// Get a single SILType that represents all formal direct
   /// results. The actual SIL result type of an apply instruction that calls
-  /// this function depends on the current SIL stage and is known by
-  /// SILFunctionConventions. It may be a wider tuple that includes formally
-  /// indirect results.
+  /// this function depends on the per-call-site lowered-addresses state,
+  /// supplied by the caller via \p loweredAddresses. It may be a wider tuple
+  /// that includes formally indirect results.
   SILType getDirectFormalResultsType(SILModule &M,
-                                     TypeExpansionContext expansion);
+                                     TypeExpansionContext expansion,
+                                     bool loweredAddresses);
 
   unsigned getNumIndirectFormalYields() const {
     return NumAnyIndirectFormalYieldResults;
@@ -5676,7 +5952,7 @@ public:
   // relative to the original FunctionType.
   ArrayRef<LifetimeDependenceInfo> getLifetimeDependencies() const {
     if (!hasLifetimeDependencies())
-      return std::nullopt;
+      return {};
     return {getTrailingObjects<LifetimeDependenceInfo>(),
             NumLifetimeDependencies};
   }
@@ -5826,14 +6102,21 @@ public:
   ///     function - this is more direct. It may be possible to implement
   ///     reabstraction thunk derivatives using "reabstraction thunks for
   ///     the original function's derivative", avoiding extra code generation.
+  /// - Default derivatives for non-differentiable protocol requirements
+  ///   are using `@convention(method)` representation
   CanSILFunctionType getAutoDiffDerivativeFunctionType(
       IndexSubset *parameterIndices, IndexSubset *resultIndices,
       AutoDiffDerivativeFunctionKind kind, Lowering::TypeConverter &TC,
       LookupConformanceFn lookupConformance,
       CanGenericSignature derivativeFunctionGenericSignature = nullptr,
       bool isReabstractionThunk = false,
-      CanType origTypeOfAbstraction = CanType());
+      CanType origTypeOfAbstraction = CanType(),
+      bool isDefaultDerivative = false);
 
+  /// If \p M is nullptr, the type is not substituted.
+  uint16_t getPointerAuthDiscriminator(SILModule *M);
+
+  uint16_t getCoroutineYieldTypesDiscriminator(SILModule &M);
 
   /// Returns the type of the transpose function for the given parameter
   /// indices, transpose function generic signature (optional), and other
@@ -5905,7 +6188,8 @@ public:
   /// Thick swift noescape function types are trivial.
   bool isTrivialNoEscape() const {
     return isNoEscape() &&
-           getRepresentation() == SILFunctionTypeRepresentation::Thick;
+           getRepresentation() == SILFunctionTypeRepresentation::Thick &&
+           !isNoncopyable();
   }
 
   bool isDifferentiable() const { return getExtInfo().isDifferentiable(); }
@@ -6037,6 +6321,7 @@ DEFINE_EMPTY_CAN_TYPE_WRAPPER(SILFunctionType, Type)
 class SILBoxType;
 class SILLayout; // From SIL
 class SILModule; // From SIL
+class SILField;  // From SIL
 typedef CanTypeWrapper<SILBoxType> CanSILBoxType;
 
 /// The SIL-only type for boxes, which represent a reference to a (non-class)
@@ -6056,6 +6341,51 @@ public:
 
   SILLayout *getLayout() const { return Layout; }
   SubstitutionMap getSubstitutions() const { return Substitutions; }
+
+  /// Return the fields of this type from its layout.
+  ///
+  /// NOTE: These types have not been appropriately specialized either for a
+  /// SILFunction where it occurs or any substitutions that are stored within
+  /// the substitution map of the function. In order to get appropriate SILTypes
+  /// for fields to work with directly in SIL, please call getFieldType below
+  /// which handles the relevant specializations correctly for you.
+  ArrayRef<SILField> getFields() const;
+
+  /// Return the SILType of the field of the layout of the SILBoxType.
+  ///
+  /// NOTE: This ensures that the type is probably specialized both for the
+  /// substitutions of this type and the relevant SILFunction.
+  ///
+  /// Defined in SILType.cpp.
+  SILType getFieldType(SILFunction &fn, unsigned index);
+
+  /// Returns the number of fields in the box type's layout.
+  unsigned getNumFields() const { return getFields().size(); }
+
+  /// Returns true if the given field in the box is mutable. Returns false
+  /// otherwise.
+  bool isFieldMutable(unsigned index) const;
+
+  /// Returns a SILBoxType that is the same as the current box type but with the
+  /// mutability of each field specified via index in \p
+  /// fieldIndexMutabilityUpdatePairs to have its mutability be the index's
+  /// associated bool pair.
+  CanSILBoxType withMutable(ASTContext &ctx,
+                            std::initializer_list<std::pair<unsigned, bool>>
+                                fieldIndexMutabilityUpdatePairs) const;
+
+  using SILFieldIndexToSILTypeTransform = std::function<SILType(unsigned)>;
+  using SILFieldToSILTypeRange = iterator_range<llvm::mapped_iterator<
+      IntRange<unsigned>::iterator, SILFieldIndexToSILTypeTransform, SILType>>;
+
+  /// Returns a range of SILTypes that have been specialized correctly for use
+  /// in the passed in SILFunction.
+  ///
+  /// DISCUSSION: The inner range is an IntRange since the inner API that we use
+  /// to transform fields is defined in terms of indices.
+  ///
+  /// Defined in SILType.cpp.
+  SILFieldToSILTypeRange getSILFieldTypes(SILFunction &fn);
 
   // TODO: SILBoxTypes should be explicitly constructed in terms of specific
   // layouts. As a staging mechanism, we expose the old single-boxed-type
@@ -6097,7 +6427,7 @@ class SILMoveOnlyWrappedType final : public TypeBase,
         innerType(innerType) {
     // If it has a type parameter, we can't check whether it's copyable.
     assert(innerType->hasTypeParameter() ||
-           !innerType->isNoncopyable() && "Inner type must be copyable");
+           innerType->isCopyable() && "Inner type must be copyable");
   }
 
 public:
@@ -6187,7 +6517,7 @@ private:
       : TypeBase(TypeKind::SILPack, &ctx, properties) {
     Bits.SILPackType.Count = elements.size();
     Bits.SILPackType.ElementIsAddress = info.ElementIsAddress;
-    memcpy(getTrailingObjects<CanType>(), elements.data(),
+    memcpy(getTrailingObjects(), elements.data(),
            elements.size() * sizeof(CanType));
   }
 
@@ -6209,13 +6539,13 @@ public:
 
   /// Retrieves the type of the elements in the pack.
   ArrayRef<CanType> getElementTypes() const {
-    return {getTrailingObjects<CanType>(), getNumElements()};
+    return getTrailingObjects(getNumElements());
   }
 
   /// Returns the type of the element at the given \p index.
   /// This is a lowered SIL type.
   CanType getElementType(unsigned index) const {
-    return getTrailingObjects<CanType>()[index];
+    return getElementTypes()[index];
   }
 
   SILType getSILElementType(unsigned index) const; // in SILType.h
@@ -6408,7 +6738,7 @@ class ProtocolType : public NominalType {
 public:
   /// Retrieve the type when we're referencing the given protocol.
   /// declaration.
-  static ProtocolType *get(ProtocolDecl *D, Type Parent, const ASTContext &C);
+  static ProtocolType *get(ProtocolDecl *D, Type Parent);
 
   ProtocolDecl *getDecl() const {
     return reinterpret_cast<ProtocolDecl *>(NominalType::getDecl());
@@ -6429,7 +6759,7 @@ public:
 
 private:
   friend class NominalTypeDecl;
-  ProtocolType(ProtocolDecl *TheDecl, Type Parent, const ASTContext &Ctx,
+  ProtocolType(ProtocolDecl *TheDecl, Type Parent, const ASTContext *Ctx,
                RecursiveTypeProperties properties);
 };
 BEGIN_CAN_TYPE_WRAPPER(ProtocolType, NominalType)
@@ -6469,7 +6799,7 @@ public:
   ///
   /// The list of members consists of zero or more ProtocolType,
   /// ProtocolCompositionType, ParameterizedProtocolType, together with at
-  /// most one ClassType or BoundGenericClassType.
+  /// most one ClassType.
   ///
   /// HasExplicitAnyObject is the 'AnyObject' member.
   static Type get(const ASTContext &C, ArrayRef<Type> Members,
@@ -6510,7 +6840,8 @@ public:
   /// a protocol composition type; you also have to look at
   /// hasExplicitAnyObject().
   ArrayRef<Type> getMembers() const {
-    return {getTrailingObjects<Type>(), static_cast<size_t>(Bits.ProtocolCompositionType.Count)};
+    return getTrailingObjects(
+        static_cast<size_t>(Bits.ProtocolCompositionType.Count));
   }
 
   InvertibleProtocolSet getInverses() const { return Inverses; }
@@ -6558,7 +6889,7 @@ private:
     Bits.ProtocolCompositionType.HasExplicitAnyObject = hasExplicitAnyObject;
     Bits.ProtocolCompositionType.Count = members.size();
     std::uninitialized_copy(members.begin(), members.end(),
-                            getTrailingObjects<Type>());
+                            getTrailingObjects());
   }
 };
 BEGIN_CAN_TYPE_WRAPPER(ProtocolCompositionType, Type)
@@ -6607,8 +6938,8 @@ public:
   }
 
   ArrayRef<Type> getArgs() const {
-    return {getTrailingObjects<Type>(),
-            static_cast<size_t>(Bits.ParameterizedProtocolType.ArgCount)};
+    return getTrailingObjects(
+        static_cast<size_t>(Bits.ParameterizedProtocolType.ArgCount));
   }
 
   bool requiresClass() const {
@@ -6912,7 +7243,11 @@ public:
     return { getSubclassTrailingObjects<ProtocolDecl *>(),
              static_cast<size_t>(Bits.ArchetypeType.NumProtocols) };
   }
-  
+
+  /// Whether at least one of the archetype's protocol constraints is a COM
+  /// interface. This does not imply a COM existential representation.
+  bool hasCOMInterfaceConstraint() const;
+
   /// requiresClass - True if the type can only be substituted with class types.
   /// This is true if the type conforms to one or more class protocols or has
   /// a superclass constraint.
@@ -6955,6 +7290,10 @@ public:
   /// type we can represent.
   Type getExistentialType() const;
 
+  /// Determine whether it's possible for this type to have an isolated
+  /// conformance. This could be prohibited in the generic signature.
+  bool mayHaveIsolatedConformance() const;
+
   // Implement isa/cast/dyncast/etc.
   static bool classof(const TypeBase *T) {
     return T->getKind() >= TypeKind::First_ArchetypeType
@@ -6962,7 +7301,7 @@ public:
   }
 protected:
   ArchetypeType(TypeKind Kind,
-                const ASTContext &C,
+                const ASTContext *C,
                 RecursiveTypeProperties properties,
                 Type InterfaceType,
                 ArrayRef<ProtocolDecl *> ConformsTo,
@@ -7041,7 +7380,8 @@ public:
   }
 
 private:
-  OpaqueTypeArchetypeType(GenericEnvironment *environment,
+  OpaqueTypeArchetypeType(const ASTContext *ctx,
+                          GenericEnvironment *environment,
                           RecursiveTypeProperties properties,
                           Type interfaceType,
                           ArrayRef<ProtocolDecl*> conformsTo,
@@ -7073,24 +7413,21 @@ enum class OpaqueSubstitutionKind {
 /// archetypes with underlying types visible at a given resilience expansion
 /// to their underlying types.
 class ReplaceOpaqueTypesWithUnderlyingTypes {
-public:
-  using SeenDecl = std::pair<OpaqueTypeDecl *, SubstitutionMap>;
 private:
-  ResilienceExpansion contextExpansion;
-  llvm::PointerIntPair<const DeclContext *, 1, bool> inContextAndIsWholeModule;
-  llvm::DenseSet<SeenDecl> *seenDecls;
+  const DeclContext *inContext;
+  unsigned contextExpansion : 1;
+  bool isWholeModule : 1;
+  bool typeCheckFunctionBodies : 1;
 
 public:
   ReplaceOpaqueTypesWithUnderlyingTypes(const DeclContext *inContext,
                                         ResilienceExpansion contextExpansion,
-                                        bool isWholeModuleContext)
-      : contextExpansion(contextExpansion),
-        inContextAndIsWholeModule(inContext, isWholeModuleContext),
-        seenDecls(nullptr) {}
-
-  ReplaceOpaqueTypesWithUnderlyingTypes(
-      const DeclContext *inContext, ResilienceExpansion contextExpansion,
-      bool isWholeModuleContext, llvm::DenseSet<SeenDecl> &seen);
+                                        bool isWholeModule,
+                                        bool typeCheckFunctionBodies=true)
+      : inContext(inContext),
+        contextExpansion(unsigned(contextExpansion)),
+        isWholeModule(isWholeModule),
+        typeCheckFunctionBodies(typeCheckFunctionBodies) {}
 
   /// TypeSubstitutionFn
   Type operator()(SubstitutableType *maybeOpaqueType) const;
@@ -7106,13 +7443,6 @@ public:
   static OpaqueSubstitutionKind
   shouldPerformSubstitution(OpaqueTypeDecl *opaque, ModuleDecl *contextModule,
                             ResilienceExpansion contextExpansion);
-
-private:
-  const DeclContext *getContext() const {
-    return inContextAndIsWholeModule.getPointer();
-  }
-
-  bool isWholeModule() const { return inContextAndIsWholeModule.getInt(); }
 };
 
 /// A function object that can be used as a \c TypeSubstitutionFn and
@@ -7195,11 +7525,13 @@ public:
   }
   
 private:
-  ExistentialArchetypeType(GenericEnvironment *environment, Type interfaceType,
-                      ArrayRef<ProtocolDecl *> conformsTo,
-                      Type superclass,
-                      LayoutConstraint layout,
-                      RecursiveTypeProperties properties);
+  ExistentialArchetypeType(const ASTContext *ctx,
+                           GenericEnvironment *environment,
+                           Type interfaceType,
+                           ArrayRef<ProtocolDecl *> conformsTo,
+                           Type superclass,
+                           LayoutConstraint layout,
+                           RecursiveTypeProperties properties);
 };
 BEGIN_CAN_TYPE_WRAPPER(ExistentialArchetypeType, LocalArchetypeType)
 END_CAN_TYPE_WRAPPER(ExistentialArchetypeType, LocalArchetypeType)
@@ -7265,14 +7597,14 @@ class ElementArchetypeType final : public LocalArchetypeType,
 
 public:
   /// Retrieve the ID number of this opened element.
-  UUID getOpenedElementID() const;
+  uint64_t getOpenedElementID() const;
 
   static bool classof(const TypeBase *T) {
     return T->getKind() == TypeKind::ElementArchetype;
   }
   
 private:
-  ElementArchetypeType(const ASTContext &ctx,
+  ElementArchetypeType(const ASTContext *ctx,
                        GenericEnvironment *environment, Type interfaceType,
                        ArrayRef<ProtocolDecl *> conformsTo, Type superclass,
                        LayoutConstraint layout);
@@ -7528,7 +7860,7 @@ public:
   ///
   /// The associated type will only be available after successful type checking.
   AssociatedTypeDecl *getAssocType() const {
-    return NameOrAssocType.dyn_cast<AssociatedTypeDecl *>();
+    return dyn_cast_if_present<AssociatedTypeDecl *>(NameOrAssocType);
   }
 
   // Implement isa/cast/dyncast/etc.
@@ -7547,7 +7879,8 @@ END_CAN_TYPE_WRAPPER(DependentMemberType, Type)
 /// The storage type of a variable with non-strong reference
 /// ownership semantics.
 ///
-/// The referent type always satisfies allowsOwnership().
+/// The referent type always satisfies allowsOwnership(). Managed ownership
+/// may still be rejected for a particular reference model.
 ///
 /// These types may appear in the AST only as the type of a variable;
 /// getTypeOfReference strips this layer from the formal type of a
@@ -7635,10 +7968,10 @@ TypeVariableType : public TypeBase {
       : TypeBase(TypeKind::TypeVariable, &C,
                  RecursiveTypeProperties::HasTypeVariable |
                      RecursiveTypeProperties::SolverAllocated) {
-    // Note: the ID may overflow (current limit is 2^20 - 1).
+    // Note: the ID may overflow (current limit is 2^25 - 1).
     Bits.TypeVariableType.ID = ID;
     if (Bits.TypeVariableType.ID != ID) {
-      llvm::report_fatal_error("Type variable id overflow");
+      ABORT("Type variable id overflow");
     }
   }
 
@@ -7699,8 +8032,7 @@ class ErrorUnionType final
                  RecursiveTypeProperties properties) 
         : TypeBase(TypeKind::ErrorUnion, /*Context=*/ctx, properties) {
     Bits.ErrorUnionType.NumTerms = terms.size();
-    std::uninitialized_copy(terms.begin(), terms.end(),
-                            getTrailingObjects<Type>());
+    std::uninitialized_copy(terms.begin(), terms.end(), getTrailingObjects());
   }
 
 public:
@@ -7708,7 +8040,8 @@ public:
   static Type get(const ASTContext &ctx, ArrayRef<Type> terms);
 
   ArrayRef<Type> getTerms() const {
-    return { getTrailingObjects<Type>(), static_cast<size_t>(Bits.ErrorUnionType.NumTerms) };
+    return getTrailingObjects(
+        static_cast<size_t>(Bits.ErrorUnionType.NumTerms));
   };
 
   // Support for FoldingSet.
@@ -7725,33 +8058,94 @@ public:
 };
 DEFINE_EMPTY_CAN_TYPE_WRAPPER(ErrorUnionType, Type)
 
-/// PlaceholderType - This represents a placeholder type for a type variable
-/// or dependent member type that cannot be resolved to a concrete type
-/// because the expression is ambiguous. This type is only used by the
-/// constraint solver and transformed into UnresolvedType to be used in AST.
+/// PlaceholderType - the type of a placeholder `_`, or an implicit type to be
+/// inferred.
 class PlaceholderType : public TypeBase {
-  // NOTE: If you add a new Type-based originator, you'll need to update the
-  // recursive property logic in PlaceholderType::get.
-  using Originator =
-      llvm::PointerUnion<TypeVariableType *, DependentMemberType *, VarDecl *,
-                         ErrorExpr *, TypeRepr *>;
+  /// The underlying TypeRepr, or \c nullptr for an implicit placeholder such
+  /// as for an implicitly-typed var.
+  PlaceholderTypeRepr *Repr;
 
-  Originator O;
-
-  PlaceholderType(ASTContext &C, Originator originator,
-                  RecursiveTypeProperties properties)
-      : TypeBase(TypeKind::Placeholder, &C, properties), O(originator) {}
+  PlaceholderType(ASTContext &C, PlaceholderTypeRepr *repr)
+      : TypeBase(TypeKind::Placeholder, &C,
+                 RecursiveTypeProperties::HasPlaceholder),
+        Repr(repr) {}
 
 public:
-  static Type get(ASTContext &ctx, Originator originator);
+  static Type get(ASTContext &ctx, PlaceholderTypeRepr *repr);
 
-  Originator getOriginator() const { return O; }
+  PlaceholderTypeRepr *getRepr() const { return Repr; }
 
   static bool classof(const TypeBase *T) {
     return T->getKind() == TypeKind::Placeholder;
   }
 };
 DEFINE_EMPTY_CAN_TYPE_WRAPPER(PlaceholderType, Type)
+
+/// A constraint system type hole - represents a type that could not be
+/// inferred. Only appears in the constraint system, becomes an ErrorType after
+/// solving.
+///
+/// NOTE: In principle we could instead use ErrorType for this, but:
+/// - We currently have cases where ErrorTypes can leak into the constraint
+///   system without being marked as holes (to mitigate this we refuse to
+///   match any ErrorTypes in `matchTypes`).
+/// - We're not very good at enforcing that solver-allocated ErrorTypes don't
+///   leak out of the constraint system -- currently we handle this by just
+///   always folding them away, see `replaceTypeVariablesAndHolesWithErrors`.
+class HoleType : public TypeBase {
+  Type OrigTy;
+
+  HoleType(ASTContext &C, Type origTy, RecursiveTypeProperties properties)
+      : TypeBase(TypeKind::Hole, &C, properties), OrigTy(origTy) {}
+
+public:
+  static Type get(Type origTy);
+
+  /// Retrieve the original type, which in most cases is a TypeVariableType or
+  /// DependentMemberType, but can also be an arbitrary type with an error.
+  Type getOriginator() const { return OrigTy; }
+
+  static bool classof(const TypeBase *T) {
+    return T->getKind() == TypeKind::Hole;
+  }
+};
+DEFINE_EMPTY_CAN_TYPE_WRAPPER(HoleType, Type)
+
+/// A type to represent a type join between a type variable and a concrete type.
+///
+/// For now, this is a singleton type that does not store the constituent parts
+/// of the join. If we want, we can add this in the future, in service of
+/// diagnostics for example.
+class JoinType final : public TypeBase {
+  friend class ASTContext;
+  JoinType(const ASTContext &C)
+    : TypeBase(TypeKind::Join, &C, RecursiveTypeProperties::HasJoinOrMeet) {}
+public:
+  // The singleton instance of this type is ASTContext::TheJoinType.
+
+  static bool classof(const TypeBase *T) {
+    return T->getKind() == TypeKind::Join;
+  }
+};
+DEFINE_EMPTY_CAN_TYPE_WRAPPER(JoinType, Type)
+
+/// A type to represent a type meet between a type variable and a concrete type.
+///
+/// For now, this is a singleton type that does not store the constituent parts
+/// of the meet. If we want, we can add this in the future, in service of
+/// diagnostics for example.
+class MeetType final : public TypeBase {
+  friend class ASTContext;
+  MeetType(const ASTContext &C)
+    : TypeBase(TypeKind::Meet, &C, RecursiveTypeProperties::HasJoinOrMeet) {}
+public:
+  // The singleton instance of this type is ASTContext::TheMeetType.
+
+  static bool classof(const TypeBase *T) {
+    return T->getKind() == TypeKind::Meet;
+  }
+};
+DEFINE_EMPTY_CAN_TYPE_WRAPPER(MeetType, Type)
 
 /// PackType - The type of a pack of arguments provided to a
 /// \c PackExpansionType to guide the pack expansion process.
@@ -7800,12 +8194,12 @@ public:
 
   /// Retrieves the type of the elements in the pack.
   ArrayRef<Type> getElementTypes() const {
-    return {getTrailingObjects<Type>(), getNumElements()};
+    return getTrailingObjects(getNumElements());
   }
 
   /// Returns the type of the element at the given \p index.
   Type getElementType(unsigned index) const {
-    return getTrailingObjects<Type>()[index];
+    return getElementTypes()[index];
   }
 
   bool containsPackExpansionType() const;
@@ -7831,7 +8225,7 @@ private:
      : TypeBase(TypeKind::Pack, CanCtx, properties) {
      Bits.PackType.Count = elements.size();
      std::uninitialized_copy(elements.begin(), elements.end(),
-                             getTrailingObjects<Type>());
+                             getTrailingObjects());
   }
 };
 BEGIN_CAN_TYPE_WRAPPER(PackType, Type)
@@ -8014,7 +8408,7 @@ END_CAN_TYPE_WRAPPER(PackElementType, Type)
 /// T<123>
 /// \encode
 ///
-/// 'T' is a BoundGenericStructType with an IntegerType generic argument with
+/// 'T' is a StructType with an IntegerType generic argument with
 /// the value '123'.
 class IntegerType final : public TypeBase, public llvm::FoldingSetNode {
   friend class ASTContext;
@@ -8048,6 +8442,8 @@ public:
   static IntegerType *get(StringRef value, bool isNegative,
                           const ASTContext &ctx);
 
+  static IntegerType *get(const APSInt &value, const ASTContext &ctx);
+
   APInt getValue() const;
 
   StringRef getDigitsText() const {
@@ -8075,6 +8471,54 @@ public:
 };
 DEFINE_EMPTY_CAN_TYPE_WRAPPER(IntegerType, Type)
 
+// The language includes a few mechanisms for hiding implementation details
+// from the interface of a module (@_implementationOnly, -internal-import-bridging-header).
+// Such types may not participate in the public API of a module, but they may still
+// affect the ABI of the module. In order to communicate that ABI information to clients,
+// we serialize some abstract layout information about the type, but elide details included
+// in the AST based definition like field names which are unimportant.
+//
+// A hidden type represents a type derived from this abstract layout information.
+class HiddenType final : public TypeBase, public llvm::FoldingSetNode {
+  friend class ASTContext;
+
+  StringRef MangledName;
+  HiddenTypeLayoutInfoDecl *LayoutInfoDecl = nullptr;
+  CanType Parent;
+
+  HiddenType(StringRef mangledName, HiddenTypeLayoutInfoDecl *layoutInfoDecl,
+             CanType parent, const ASTContext &ctx)
+      : TypeBase(TypeKind::Hidden, &ctx,
+                 parent ? parent->getRecursiveProperties()
+                        : RecursiveTypeProperties()),
+        MangledName(mangledName), LayoutInfoDecl(layoutInfoDecl), Parent(parent) {}
+
+public:
+  static HiddenType *get(const ASTContext &ctx, StringRef mangledName,
+                         HiddenTypeLayoutInfoDecl *layoutInfoDecl,
+                         CanType parent);
+
+  StringRef getMangledName() const { return MangledName; }
+  HiddenTypeLayoutInfoDecl *getLayoutInfoDecl() const { return LayoutInfoDecl; }
+  CanType getParent() const { return Parent; }
+
+  void Profile(llvm::FoldingSetNodeID &ID) const {
+    Profile(ID, getMangledName(), getLayoutInfoDecl(), getParent());
+  }
+  static void Profile(llvm::FoldingSetNodeID &ID, StringRef mangledName,
+                      HiddenTypeLayoutInfoDecl *layoutInfoDecl,
+                      CanType parent) {
+    ID.AddString(mangledName);
+    ID.AddPointer(layoutInfoDecl);
+    ID.AddPointer(parent.getPointer());
+  }
+
+  static bool classof(const TypeBase *T) {
+    return T->getKind() == TypeKind::Hidden;
+  }
+};
+DEFINE_EMPTY_CAN_TYPE_WRAPPER(HiddenType, Type)
+
 /// getASTContext - Return the ASTContext that this type belongs to.
 inline ASTContext &TypeBase::getASTContext() const {
   // If this type is canonical, it has the ASTContext in it.
@@ -8089,6 +8533,11 @@ inline ASTContext &TypeBase::getASTContext() const {
 
   // If not, canonicalize it to get the Context.
   return *const_cast<ASTContext*>(getCanonicalType()->Context);
+}
+
+inline bool TypeBase::isBareErrorType() const {
+  auto *errTy = dyn_cast<ErrorType>(this);
+  return errTy && !errTy->getOriginalType();
 }
 
 // TODO: This will become redundant once InOutType is removed.
@@ -8154,59 +8603,50 @@ inline bool TypeBase::canDynamicallyBeOptionalType(bool includeExistential) {
   return isArchetypeOrExistential && !T.isAnyClassReferenceType();
 }
 
-inline ClassDecl *TypeBase::getClassOrBoundGenericClass() const {
-  return getCanonicalType().getClassOrBoundGenericClass();
+inline ClassDecl *TypeBase::getClassDecl() const {
+  return getCanonicalType().getClassDecl();
 }
 
-inline ClassDecl *CanType::getClassOrBoundGenericClass() const {
+inline ClassDecl *CanType::getClassDecl() const {
   if (auto classTy = dyn_cast<ClassType>(*this))
     return classTy->getDecl();
 
-  if (auto boundTy = dyn_cast<BoundGenericClassType>(*this))
-    return boundTy->getDecl();
-
   return nullptr;
 }
 
-inline StructDecl *TypeBase::getStructOrBoundGenericStruct() {
-  return getCanonicalType().getStructOrBoundGenericStruct();
+inline StructDecl *TypeBase::getStructDecl() {
+  return getCanonicalType().getStructDecl();
 }
 
-inline StructDecl *CanType::getStructOrBoundGenericStruct() const {
+inline StructDecl *CanType::getStructDecl() const {
   if (auto structTy = dyn_cast<StructType>(*this))
     return structTy->getDecl();
 
-  if (auto boundTy = dyn_cast<BoundGenericStructType>(*this))
-    return boundTy->getDecl();
-  
   return nullptr;
 }
 
-inline EnumDecl *TypeBase::getEnumOrBoundGenericEnum() {
-  return getCanonicalType().getEnumOrBoundGenericEnum();
+inline EnumDecl *TypeBase::getEnumDecl() {
+  return getCanonicalType().getEnumDecl();
 }
 
-inline EnumDecl *CanType::getEnumOrBoundGenericEnum() const {
+inline EnumDecl *CanType::getEnumDecl() const {
   if (auto enumTy = dyn_cast<EnumType>(*this))
     return enumTy->getDecl();
 
-  if (auto boundTy = dyn_cast<BoundGenericEnumType>(*this))
-    return boundTy->getDecl();
-  
   return nullptr;
 }
 
-inline NominalTypeDecl *TypeBase::getNominalOrBoundGenericNominal() {
-  return getCanonicalType().getNominalOrBoundGenericNominal();
+inline NominalTypeDecl *TypeBase::getNominalDecl() {
+  return getCanonicalType().getNominalDecl();
 }
 
-inline NominalTypeDecl *CanType::getNominalOrBoundGenericNominal() const {
-  if (auto Ty = dyn_cast<NominalOrBoundGenericNominalType>(*this))
+inline NominalTypeDecl *CanType::getNominalDecl() const {
+  if (auto Ty = dyn_cast<NominalType>(*this))
     return Ty->getDecl();
   if (auto Ty = dyn_cast<ExistentialType>(*this))
-    return Ty->getConstraintType()->getNominalOrBoundGenericNominal();
+    return Ty->getConstraintType()->getNominalDecl();
   if (auto Ty = dyn_cast<ParameterizedProtocolType>(*this))
-    return Ty->getBaseType()->getNominalOrBoundGenericNominal();
+    return Ty->getBaseType()->getNominalDecl();
   return nullptr;
 }
 
@@ -8279,14 +8719,11 @@ inline CanType CanType::getWithoutSpecifierTypeImpl(CanType type) {
 }
 
 inline CanType CanType::getNominalParent() const {
-  return cast<NominalOrBoundGenericNominalType>(*this).getParent();
+  return cast<NominalType>(*this).getParent();
 }
 
 inline bool CanType::isActuallyCanonicalOrNull() const {
-  return getPointer() == nullptr ||
-         getPointer() == llvm::DenseMapInfo<TypeBase *>::getEmptyKey() ||
-         getPointer() == llvm::DenseMapInfo<TypeBase *>::getTombstoneKey() ||
-         getPointer()->isCanonical();
+  return getPointer() == nullptr || getPointer()->isCanonical();
 }
 
 inline TupleTypeElt TupleTypeElt::getWithName(Identifier name) const {
@@ -8317,14 +8754,31 @@ inline ParameterTypeFlags ParameterTypeFlags::fromParameterType(
           isAddressable, isConstVal};
 }
 
-inline const Type *BoundGenericType::getTrailingObjectsPointer() const {
-  if (auto ty = dyn_cast<BoundGenericStructType>(this))
-    return ty->getTrailingObjects<Type>();
-  if (auto ty = dyn_cast<BoundGenericEnumType>(this))
-    return ty->getTrailingObjects<Type>();
-  if (auto ty = dyn_cast<BoundGenericClassType>(this))
-    return ty->getTrailingObjects<Type>();
-  llvm_unreachable("Unhandled BoundGenericType!");
+inline const Type *NominalType::getTrailingObjectsPointer() const {
+  switch (getKind()) {
+  case TypeKind::Struct:
+    return cast<StructType>(this)->getTrailingObjects<Type>();
+  case TypeKind::Enum:
+    return cast<EnumType>(this)->getTrailingObjects<Type>();
+  case TypeKind::Class:
+    return cast<ClassType>(this)->getTrailingObjects();
+  case TypeKind::Protocol:
+  case TypeKind::BuiltinTuple:
+    return nullptr;
+  default:
+    llvm_unreachable("Unhandled NominalType!");
+  }
+}
+
+inline const ScopeRef *NominalType::getScopeArgsPointer() const {
+  switch (getKind()) {
+  case TypeKind::Struct:
+    return cast<StructType>(this)->getTrailingObjects<ScopeRef>();
+  case TypeKind::Enum:
+    return cast<EnumType>(this)->getTrailingObjects<ScopeRef>();
+  default:
+    ABORT("only structs and enums have scope arguments");
+  }
 }
 
 inline ArrayRef<AnyFunctionType::Param> AnyFunctionType::getParams() const {
@@ -8333,6 +8787,17 @@ inline ArrayRef<AnyFunctionType::Param> AnyFunctionType::getParams() const {
     return cast<FunctionType>(this)->getParams();
   case TypeKind::GenericFunction:
     return cast<GenericFunctionType>(this)->getParams();
+  default:
+    llvm_unreachable("Undefined function type");
+  }
+}
+
+inline ArrayRef<AnyFunctionType::Yield> AnyFunctionType::getYields() const {
+  switch (getKind()) {
+  case TypeKind::Function:
+    return cast<FunctionType>(this)->getYields();
+  case TypeKind::GenericFunction:
+    return cast<GenericFunctionType>(this)->getYields();
   default:
     llvm_unreachable("Undefined function type");
   }

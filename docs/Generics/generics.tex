@@ -2,7 +2,7 @@
 %
 % This source file is part of the Swift.org open source project
 %
-% Copyright (c) 2021 - 2024 Apple Inc. and the Swift project authors
+% Copyright (c) 2021 - 2026 Apple Inc. and the Swift project authors
 % Licensed under Apache License v2.0 with Runtime Library Exception
 %
 % See https://swift.org/LICENSE.txt for license information
@@ -39,14 +39,31 @@
 % Theorem-like environments: proposition, example, algorithm, etc.
 \usepackage{amsthm}
 
+% For \currfiledir
+\usepackage{currfile}
+
 % For the 'List of Algorithms'. Must load before hyperref.
 \usepackage{thmtools}
+
+\makeatletter
+
+% Workaround from https://github.com/muzimuzhi/thmtools/issues/72
+\IfFormatAtLeastTF{2024-11-01}{
+  \renewcommand*\@addtoreset[2]{%
+    \bgroup
+      \edef\aliasctr@@truelist{\aliasctr@follow{#2}}%
+      \let\@elt\relax
+      \expandafter\@cons\aliasctr@@truelist{{#1}}%
+    \egroup
+    \expandafter\xdef\csname theH#1\endcsname{%
+      \expandafter\noexpand\csname theH#2\endcsname.%
+      \noexpand\the\noexpand\value{#1}}%
+  }
+}{}
 
 \renewcommand\thmtformatoptarg[1]{#1}
 
 % thmtools doesn't offer enough customization options, so hack it up to not print "Algorithm" in each line of the "List of Algorithms"
-\makeatletter
-
 \renewcommand\thmt@mklistcmd{%
   \thmtlo@newentry
     \@xa\def\csname ll@\thmt@envname\endcsname{%
@@ -68,7 +85,6 @@
 }{%
   \ignorespacesafterend
 }
-
 \makeatother
 
 % Hyperlinks in PDF files. We enable numbering in PDF bookmark titles, and backreferences from bibliography entries, and make the section title in the TOC clickable.
@@ -80,7 +96,7 @@
 % \uptau for generic parameter notation
 \usepackage{upgreek}
 
-% rcases, etc
+% rcases, gather*, etc
 \usepackage{mathtools}
 
 % Nice horizontal rules in tables: \toprule, \midrule, \bottomrule
@@ -94,9 +110,9 @@
 
 % TikZ for figures
 \usepackage{tikz}
+\usepackage[edges]{forest}
 \usepackage{tikz-cd}
 \usetikzlibrary{positioning,shapes,arrows,trees,calc,fit,backgrounds,shapes.multipart}
-\tikzstyle{class}=[rounded corners,draw=black,thick,anchor=west, outer sep=0.2em]
 \tikzstyle{stage}=[rounded corners, draw=darkgray, thick, fill=lightgray, text centered, outer sep=0.2em]
 \tikzstyle{data}=[draw=darkgray, thick, fill=light-gray, text centered, outer sep=0.2em]
 \tikzstyle{arrow}=[->,>=stealth]
@@ -106,10 +122,10 @@
 \tikzstyle{genericenvpart}=[rounded corners, fill=light-gray]
 \tikzstyle{abstractvertex}=[circle, fill=gray, outer sep=0.1em]
 \tikzstyle{abstractvertex2}=[circle, fill=lightgray, outer sep=0.1em]
-\tikzstyle{SourceFile}=[draw=black,thick,fill=lightgray, outer sep=0.2em]
 \tikzstyle{decl}=[draw=black,thick, outer sep=0.2em]
 \tikzstyle{type}=[rounded corners,draw=black,thick,fill=lighter-gray,outer sep=0.2em]
-\tikzstyle{OtherEntity}=[draw=black,thick,fill=lighter-gray, outer sep=0.2em]
+\tikzstyle{sourcefile}=[draw=black,thick,fill=lightgray, outer sep=0.2em]
+\tikzstyle{genericparamlist}=[draw=black,thick,fill=lighter-gray, outer sep=0.2em]
 
 % \DeclareMathOperator, \boxed, etc
 \usepackage{mathtools}
@@ -131,9 +147,6 @@
 
 % Each chapter is its own file.
 \usepackage{subfiles}
-
-% Strikethrough (\st)
-\usepackage[normalem]{ulem}
 
 % Line breaks in URLs in bibliography
 \usepackage{url}
@@ -172,6 +185,7 @@
 \newtheorem{lemma}[definition]{Lemma}
 \newtheorem{corollary}[definition]{Corollary}
 \newtheorem{theorem}[definition]{Theorem}
+\newtheorem{remark}[definition]{Remark}
 
 % 'listing' floating environment for source listings
 \DeclareNewTOC[
@@ -182,6 +196,7 @@
 
 % 'Verbatim' environment for fancy source listings
 \RecustomVerbatimEnvironment{Verbatim}{Verbatim}{frame=single}
+\newcommand{\VerbInput}[1]{\VerbatimInput[frame=single]{\currfiledir #1}}
 
 % 'More Details' boxes in Introduction
 \newenvironment{MoreDetails}{\medskip\begin{mdframed}[rightline=true,frametitlerule=true,frametitlerulecolor=gray,frametitlebackgroundcolor=light-gray,frametitlerulewidth=2pt,backgroundcolor=light-gray,linecolor=gray,frametitle={More details}]\begin{itemize}}{\end{itemize}\end{mdframed}}
@@ -212,6 +227,7 @@
 \newcommand{\ThmRef}[1]{\hyperref[#1]{Theorem~\ref*{#1}}}
 \newcommand{\CorollaryRef}[1]{\hyperref[#1]{Corollary~\ref*{#1}}}
 \newcommand{\LemmaRef}[1]{\hyperref[#1]{Lemma~\ref*{#1}}}
+\newcommand{\RemarkRef}[1]{\hyperref[#1]{Remark~\ref*{#1}}}
 \newcommand{\AlgRef}[1]{\hyperref[#1]{Algorithm~\ref*{#1}}}
 \newcommand{\ExRef}[1]{\hyperref[#1]{Example~\ref*{#1}}}
 \newcommand{\FigRef}[1]{\hyperref[#1]{Figure~\ref*{#1}}}
@@ -224,13 +240,6 @@
 % Zero-tolerance policy for overfull hboxes.
 \overfullrule=10pt
 
-% Comment this out and uncomment the next line to see the work-in-progress sections.
-\newcommand{\ifWIP}{\iffalse}
-%\newcommand{\ifWIP}{\iftrue}
-
-% By default KOMA-script lays out footnotes so that the second line is offset by the width of an opening quotation mark. This looks ugly if your footnote text is not actually a quotation, because the second line is indented too far relative to the first line.
-\deffootnote[1em]{1em}{1em}{\textsuperscript{\thefootnotemark}}
-
 % Bibliography backreferences pages with citations
 \renewcommand*{\backrefalt}[4]{%
        \ifcase #1 %
@@ -241,7 +250,7 @@
          \\*(Cited on pages #2.)%
 \fi }
 
-% Request evalator requests
+% Request evaluator requests
 \newcommand{\Request}[1]{\textbf{#1}}
 
 % Generic parameters
@@ -249,6 +258,7 @@
 \newcommand{\rT}{\ttgp{0}{0}}
 \newcommand{\rU}{\ttgp{0}{1}}
 \newcommand{\rV}{\ttgp{0}{2}}
+\newcommand{\rO}{\ttgp{1}{0}}
 
 % Identifiers
 \newcommand{\tT}{\texttt{T}}
@@ -266,7 +276,9 @@
 \newcommand{\tSequence}{\texttt{Sequence}}
 \newcommand{\tIterator}{\texttt{IteratorProtocol}}
 \newcommand{\tInt}{\texttt{Int}}
+\newcommand{\tM}{\texttt{M}}
 \newcommand{\tN}{\texttt{N}}
+\newcommand{\tO}{\texttt{O}}
 
 \newcommand{\nA}{\texttt{A}}
 \newcommand{\nB}{\texttt{B}}
@@ -275,14 +287,15 @@
 \newcommand{\nIterator}{\texttt{Iterator}}
 
 % Identifiers with '
-\newcommand{\tTp}{\tT^\prime}
-\newcommand{\tUp}{\tU^\prime}
+\newcommand{\tTp}{\tT'}
+\newcommand{\tUp}{\tU'}
 
 % Declared interface type
 \newcommand{\tXd}{\texttt{X}_d}
 
 % Protocol generic signature
 \newcommand{\GP}{G_\tP}
+\newcommand{\GM}{G_\tM}
 \newcommand{\GN}{G_\tN}
 
 %%%
@@ -301,9 +314,9 @@
 \newcommand{\TU}{\SameReq{T}{U}}
 \newcommand{\TX}{\SameReq{T}{X}}
 
-\newcommand{\Tprime}{\texttt{T}^\prime}
-\newcommand{\Xprime}{\texttt{X}^\prime}
-\newcommand{\Cprime}{\texttt{C}^\prime}
+\newcommand{\Tprime}{\texttt{T}'}
+\newcommand{\Xprime}{\texttt{X}'}
+\newcommand{\Cprime}{\texttt{C}'}
 
 % Derivation step definitions for induction proofs and Appendix B
 \newcommand{\GenericStepDef}{\ttgp{d}{i}\tag{\textsc{Generic}}}
@@ -436,6 +449,27 @@
 
 % Archetypes print [[like this]]. Must be in math mode
 \newcommand{\archetype}[1]{[\![\texttt{#1}]\!]}
+\newcommand{\TypeObjCtx}[1]{\TypeObj{\EquivClass{#1}}}
+\newcommand{\ConfObjCtx}[1]{\ConfObj{\EquivClass{#1}}}
+\newcommand{\SubMapObjCtx}[2]{\SubMapObj{#1}{\EquivClass{#2}}}
+\newcommand{\ReqObjCtx}[1]{\ReqObj{\EquivClass{#1}}}
+\newcommand{\FwdMap}[1]{1_{\EquivClass{#1}}}
+
+% Opaque archetypes for Chapter 12
+\newcommand{\Opaque}[1]{\EquivClass{\circlearrowright \texttt{#1}}}
+\newcommand{\Ot}{\Opaque{\tT}}
+\newcommand{\Ox}{\Opaque{\rT}}
+\newcommand{\Oy}{\Opaque{\ttgp{1}{0}}}
+
+% Existential archetypes for Chapter 13
+\newcommand{\Exist}[1]{\EquivClass{\Box\,\texttt{#1}}}
+\newcommand{\Et}{\Exist{T}}
+\newcommand{\ESelf}{\Exist{Self}}
+\newcommand{\AnyP}{\texttt{any~P}}
+\newcommand{\AnyQ}{\texttt{any~Q}}
+\newcommand{\AnyX}{\texttt{any~X}}
+\newcommand{\AnyY}{\texttt{any~Y}}
+\newcommand{\AnyZ}{\texttt{any~Z}}
 
 % Generic environment operations
 \newcommand{\MapIn}{\mathsf{in}_G}
@@ -445,7 +479,7 @@
 % Monoids, etc
 %%%
 
-\newcommand{\Pres}[2]{\langle #1\,|\,#2\rangle}
+\newcommand{\Pres}[2]{\langle #1 \mid #2\rangle}
 \newcommand{\AR}{\Pres{A}{R}}
 \newcommand{\PhiInv}{\varphi^{-1}}
 \newcommand{\NN}{\mathbb{N}}
@@ -453,12 +487,24 @@
 \newcommand{\WL}{\triangleleft}
 \newcommand{\WR}{\triangleright}
 
+\newcommand{\FP}{\mathrm{FP}}
+
+\newcommand{\Eq}{\Leftrightarrow}
+\newcommand{\Red}{\Rightarrow}
+\newcommand{\NotEq}{\not\Eq}
+
+\newcommand{\Ts}{\mathfrak{C}_1}
+
 % Requirement Machine
 \newcommand{\protosym}[1]{[\texttt{#1}]}
 \newcommand{\assocsym}[2]{[\texttt{#1}|\texttt{#2}]}
 \newcommand{\layoutsym}[1]{[\mathsf{layout}\colon\texttt{#1}]}
-\newcommand{\supersym}[1]{[\mathsf{superclass}\colon #1]}
-\newcommand{\concretesym}[1]{[\mathsf{concrete}\colon #1]}
+\newcommand{\supersym}[1]{[\mathsf{super}\colon \texttt{#1}]}
+\newcommand{\supersubstsym}[2]{[\mathsf{super}\colon \texttt{#1};\,#2]}
+\newcommand{\concretesym}[1]{[\mathsf{concrete}\colon \texttt{#1}]}
+\newcommand{\concretesubstsym}[2]{[\mathsf{concrete}\colon \texttt{#1};\,#2]}
+\newcommand{\concreteconfsym}[2]{\concretesym{#1:~#2}}
+\newcommand{\concreteconfsubstsym}[3]{\concretesubstsym{#1:~#2}{#3}}
 
 \newcommand{\Term}{\mathsf{term}}
 \newcommand{\Rule}{\mathsf{rule}}
@@ -467,7 +513,11 @@
 \newcommand{\RuleP}[1]{\mathsf{rule}_{\texttt{#1}}}
 
 \newcommand{\Type}{\mathsf{type}}
+\newcommand{\TypeP}[1]{\mathsf{type}_{\texttt{#1}}}
 
+\newcommand{\pM}{\protosym{M}}
+\newcommand{\pN}{\protosym{N}}
+\newcommand{\pO}{\protosym{O}}
 \newcommand{\pP}{\protosym{P}}
 \newcommand{\pQ}{\protosym{Q}}
 \newcommand{\pR}{\protosym{R}}
@@ -477,7 +527,15 @@
 \newcommand{\aPC}{\assocsym{P}{C}}
 \newcommand{\aPD}{\assocsym{P}{D}}
 
+\newcommand{\aMA}{\assocsym{M}{A}}
+\newcommand{\aMB}{\assocsym{M}{B}}
+\newcommand{\aMC}{\assocsym{M}{C}}
+
 \newcommand{\aNA}{\assocsym{N}{A}}
+\newcommand{\aOA}{\assocsym{O}{A}}
+
+\newcommand{\aQA}{\assocsym{Q}{A}}
+\newcommand{\aQB}{\assocsym{Q}{B}}
 
 \newcommand{\pSequence}{\protosym{Sequence}}
 \newcommand{\pCollection}{\protosym{Collection}}
@@ -485,11 +543,51 @@
 \newcommand{\pEquatable}{\protosym{Equatable}}
 \newcommand{\pComparable}{\protosym{Comparable}}
 
-\newcommand{\ConfRule}[2]{#1 \cdot #2 \sim #1}
-\newcommand{\SameRule}[2]{#1 \sim #2}
-\newcommand{\AssocRule}[2]{\protosym{#1}\cdot\texttt{#2} \sim \assocsym{#1}{#2}}
+\newcommand{\lAnyObject}{\layoutsym{AnyObject}}
+\newcommand{\lNativeClass}{\layoutsym{\char`_NativeClass}}
 
-\newcommand{\CRule}[1]{$\diamond\, #1$}
+\newcommand{\ConfRule}[2]{#1 \cdot #2 \Eq #1}
+\newcommand{\SameRule}[2]{#1 \Eq #2}
+\newcommand{\AssocRule}[2]{\protosym{#1}\cdot\texttt{#2} \Eq \assocsym{#1}{#2}}
+
+\newcommand{\CRule}[1]{\diamond\, #1}
+
+\newcommand{\AssocIntro}[2]{\protosym{#1}\cdot\texttt{#2}\Red\assocsym{#1}{#2}}
+\newcommand{\AssocIntroInv}[2]{\assocsym{#1}{#2}\Red\protosym{#1}\cdot\texttt{#2}}
+
+\newcommand{\InheritAssocIntro}[3]{\protosym{#1}\cdot\assocsym{#2}{#3}\Red\assocsym{#1}{#3}}
+\newcommand{\InheritAssocIntroInv}[3]{\assocsym{#1}{#3}\Red\protosym{#1}\cdot\assocsym{#2}{#3}}
+
+\newcommand{\PropertyRule}[2]{#1\cdot #2\Red #1}
+
+\newcommand{\ProtoConf}[2]{#1\cdot\protosym{#2}\Red #1}
+\newcommand{\ProtoConfInv}[2]{#1\Red #1\cdot\protosym{#2}}
+
+\newcommand{\ProtoInherit}[2]{\ProtoConf{\protosym{#1}}{#2}}
+\newcommand{\ProtoInheritInv}[2]{\ProtoConfInv{\protosym{#1}}{#2}}
+
+\tikzstyle{trie} = [circle,fill=light-gray,outer sep=0.05cm]
+
+\newcommand{\TKey}[1]{\texttt{KEY}(#1)}
+\newcommand{\TChild}[2]{\texttt{CHILD}(#1,#2)}
+\newcommand{\TValue}[1]{\texttt{VALUE}(#1)}
+
+%%%
+% Proof at the end of completion chapter
+%%%
+
+\newcommand{\Irr}{\textsc{Irr}}
+\newcommand{\PAndQ}{\{p,q\}}
+\newcommand{\PQA}{\{p,q,a\}}
+
+\newcommand{\RInf}{R^\infty}
+
+\newcommand{\Rank}{\mathsf{rank}}
+\newcommand{\Deg}{\mathsf{deg}}
+\newcommand{\Tail}{\mathsf{tail}}
+
+\newcommand{\Ell}{\mathcal{L}}
+\newcommand{\Enn}{\mathcal{N}}
 
 %%%
 % Math helpers
@@ -505,10 +603,6 @@
 \DeclareMathOperator{\Src}{src}
 \DeclareMathOperator{\Dst}{dst}
 
-% Old substitution algebra notation
-\newcommand{\mathboxed}[1]{\boxed{\mbox{\vphantom{pI\texttt{pI}}#1}}}
-\newcommand{\ttbox}[1]{\boxed{\mbox{\vphantom{pI\texttt{pI}}\texttt{#1}}}}
-
 % GitHub links in 'Source Code Reference' sections
 \newcommand{\SourceFile}[1]{\href{https://github.com/swiftlang/swift/tree/main/#1}{\texttt{#1}}}
 
@@ -516,7 +610,7 @@
 \def\apiref#1#2
 {\bigskip\hrule\nobreak\vskip 3pt\noindent\texttt{\vphantom{p}#1}\hfill\textsl{#2}\par\nobreak\vskip 3pt\hrule\vskip 3pt\noindent}
 
-% Type parameter and conformance path graph
+% Type parameter and conformance graphs
 \tikzstyle{root} = [rounded corners, fill=lightgray, outer sep=0.1em]
 \tikzstyle{interior} = [rounded corners, fill=light-gray, outer sep=0.1em]
 
@@ -553,6 +647,9 @@
 % I don't like boldface page numbers in the table of contents.
 \RedeclareSectionCommands[tocpagenumberformat=]{chapter}
 \RedeclareSectionCommands[tocpagenumberformat=]{part}
+
+% Tweak the spacing in the table of contents to get better page breaks.
+\RedeclareSectionCommands[tocbeforeskip=1.5em]{part}
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 % Index
@@ -600,6 +697,11 @@
 \newcommand{\IndexQuery}[1]{\Index{#1()@$\texttt{#1}()$}}
 
 \newcommand{\IndexSelf}{\Index{protocol Self type@protocol \tSelf\ type}}
+
+% Standard library protocols
+\newcommand{\IndexProto}[1]{\Index{#1 protocol@\texttt{#1} protocol}}
+
+\newcommand{\IndexGSB}{\Index{GenericSignatureBuilder@\texttt{GenericSignatureBuilder}}}
 
 % Normally a seealso index entry elides the page number, but sometimes we want index entries that look like this:
 %
@@ -652,7 +754,7 @@
 
 \subfile{chapters/preface}
 
-\part{Syntax}\label{part syntax}
+\part{Nuts and Bolts}\label{part:nuts and bolts}
 
 \subfile{chapters/introduction}
 
@@ -662,19 +764,17 @@
 
 \subfile{chapters/declarations}
 
-\part{Semantics}\label{part semantics}
-
 \subfile{chapters/generic-signatures}
 
 \subfile{chapters/substitution-maps}
 
 \subfile{chapters/conformances}
 
+\part{Odds and Ends}\label{part:odds and ends}
+
 \subfile{chapters/archetypes}
 
 \subfile{chapters/type-resolution}
-
-\part{Specialties}\label{part specialties}
 
 \subfile{chapters/extensions}
 
@@ -682,11 +782,11 @@
 
 \subfile{chapters/conformance-paths}
 
-\subfile{chapters/opaque-return-types}
+\subfile{chapters/opaque-result-types}
 
 \subfile{chapters/existential-types}
 
-\part{The Requirement Machine}\label{part rqm}
+\part{The Requirement Machine}\label{part:rqm}
 
 \subfile{chapters/basic-operation}
 
@@ -698,9 +798,7 @@
 
 \subfile{chapters/property-map}
 
-\subfile{chapters/concrete-conformances}
-
-\subfile{chapters/rule-minimization}
+\subfile{chapters/minimization}
 
 % Move subsequent PDF bookmarks to the top level since the Appendix, Bibliography and Index are not logically contained in Part V
 \bookmarksetup{startatroot}
@@ -730,7 +828,7 @@
 \endgroup
 
 % Index
-\indexprologue{\noindent A \textbf{bold} page number is where the concept is first defined; an \textit{italic} page number is where the implementation is shown in a ``Source Code Reference'' section. A plain page number is where the concept is used.\par}
+\indexprologue{\noindent A \textbf{bold} page number is where the concept is first defined; an \textit{italic} page number is where the implementation is mentioned in a ``Source Code Reference'' section. A plain page number is where the concept is discussed.\par}
 \printindex
 
 % Command Line Flags

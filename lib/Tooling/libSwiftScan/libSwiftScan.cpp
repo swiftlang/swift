@@ -88,16 +88,23 @@ void swiftscan_dependency_info_details_dispose(
         details_impl->swift_binary_details.swift_overlay_module_dependencies);
       swiftscan_string_dispose(
         details_impl->swift_binary_details.header_dependency);
-    swiftscan_string_dispose(
-        details_impl->swift_binary_details.module_cache_key);
-    swiftscan_string_dispose(
-        details_impl->swift_binary_details.user_module_version);
-    break;
+      swiftscan_string_set_dispose(
+          details_impl->swift_binary_details
+              .header_dependencies_module_dependnecies);
+      swiftscan_string_set_dispose(
+          details_impl->swift_binary_details.header_dependencies_source_files);
+      swiftscan_macro_dependency_dispose(
+          details_impl->swift_binary_details.macro_dependencies);
+      swiftscan_string_dispose(
+          details_impl->swift_binary_details.module_cache_key);
+      swiftscan_string_dispose(
+          details_impl->swift_binary_details.user_module_version);
+      break;
   case SWIFTSCAN_DEPENDENCY_INFO_CLANG:
     swiftscan_string_dispose(details_impl->clang_details.module_map_path);
     swiftscan_string_dispose(details_impl->clang_details.context_hash);
     swiftscan_string_set_dispose(details_impl->clang_details.command_line);
-    swiftscan_string_dispose(details_impl->clang_details.cas_fs_root_id);
+    swiftscan_string_set_dispose(details_impl->clang_details.directory_deps);
     swiftscan_string_dispose(details_impl->clang_details.module_cache_key);
     break;
   }
@@ -105,6 +112,8 @@ void swiftscan_dependency_info_details_dispose(
 }
 
 void swiftscan_link_library_set_dispose(swiftscan_link_library_set_t *set) {
+  if (!set)
+    return;
   for (size_t i = 0; i < set->count; ++i) {
     auto info = set->link_libraries[i];
     swiftscan_string_dispose(info->name);
@@ -114,12 +123,38 @@ void swiftscan_link_library_set_dispose(swiftscan_link_library_set_t *set) {
   delete set;
 }
 
+void swiftscan_source_location_set_dispose(
+    swiftscan_source_location_set_t *set) {
+  if (!set)
+    return;
+  for (size_t i = 0; i < set->count; ++i) {
+    swiftscan_string_dispose(set->source_locations[i]->buffer_identifier);
+    delete set->source_locations[i];
+  }
+  delete[] set->source_locations;
+  delete set;
+}
+
+void swiftscan_import_info_set_dispose(swiftscan_import_info_set_t *set) {
+  if (!set)
+    return;
+  for (size_t i = 0; i < set->count; ++i) {
+    swiftscan_string_dispose(set->imports[i]->import_identifier);
+    swiftscan_source_location_set_dispose(set->imports[i]->source_locations);
+    delete set->imports[i];
+  }
+  delete[] set->imports;
+  delete set;
+}
+
 void swiftscan_dependency_info_dispose(swiftscan_dependency_info_t info) {
   swiftscan_string_dispose(info->module_name);
   swiftscan_string_dispose(info->module_path);
   swiftscan_string_set_dispose(info->source_files);
   swiftscan_string_set_dispose(info->direct_dependencies);
   swiftscan_link_library_set_dispose(info->link_libraries);
+  swiftscan_import_info_set_dispose(info->imports);
+  swiftscan_import_info_set_dispose(info->optional_imports);
   swiftscan_dependency_info_details_dispose(info->details);
   delete info;
 }
@@ -161,7 +196,8 @@ swiftscan_dependency_graph_create(swiftscan_scanner_t scanner,
   // Execute the scan and bridge the result
   auto ScanResult = ScanningTool->getDependencies(
       Compilation,
-      swift::c_string_utils::get_C_string(invocation->working_directory));
+      swift::c_string_utils::get_C_string(invocation->working_directory),
+      swift::c_string_utils::get_C_string(invocation->main_executable_path));
   if (ScanResult.getError())
     return nullptr;
   auto DependencyGraph = std::move(*ScanResult);
@@ -180,7 +216,8 @@ swiftscan_import_set_create(swiftscan_scanner_t scanner,
   // Execute the scan and bridge the result
   auto PreScanResult = ScanningTool->getImports(
       Compilation,
-      swift::c_string_utils::get_C_string(invocation->working_directory));
+      swift::c_string_utils::get_C_string(invocation->working_directory),
+      swift::c_string_utils::get_C_string(invocation->main_executable_path));
   if (PreScanResult.getError())
     return nullptr;
   auto ImportSet = std::move(*PreScanResult);
@@ -240,6 +277,11 @@ swiftscan_import_info_set_t *swiftscan_module_info_get_imports(
 swiftscan_module_details_t
 swiftscan_module_info_get_details(swiftscan_dependency_info_t info) {
   return info->details;
+}
+
+swiftscan_library_level_t
+swiftscan_module_info_get_library_level(swiftscan_dependency_info_t info) {
+  return info->library_level;
 }
 
 //=== Link Library Info query APIs ---------------------------------------===//
@@ -461,9 +503,14 @@ swiftscan_clang_detail_get_command_line(swiftscan_module_details_t details) {
   return details->clang_details.command_line;
 }
 
+swiftscan_string_set_t *
+swiftscan_clang_detail_get_directory_deps(swiftscan_module_details_t details) {
+  return details->clang_details.directory_deps;
+}
+
 swiftscan_string_ref_t
 swiftscan_clang_detail_get_cas_fs_root_id(swiftscan_module_details_t details) {
-  return details->clang_details.cas_fs_root_id;
+  return swift::c_string_utils::create_null();
 }
 
 swiftscan_string_ref_t swiftscan_clang_detail_get_module_cache_key(
@@ -486,7 +533,7 @@ swiftscan_import_set_get_diagnostics(swiftscan_import_set_t result) {
 //=== Scanner Invocation Functions ----------------------------------------===//
 
 swiftscan_scan_invocation_t swiftscan_scan_invocation_create() {
-  return new swiftscan_scan_invocation_s;
+  return new swiftscan_scan_invocation_s();
 }
 
 void swiftscan_scan_invocation_set_working_directory(
@@ -500,9 +547,21 @@ swiftscan_scan_invocation_set_argv(swiftscan_scan_invocation_t invocation,
   invocation->argv = swift::c_string_utils::create_set(argc, argv);
 }
 
+void swiftscan_scan_invocation_set_main_executable_path(
+    swiftscan_scan_invocation_t invocation, const char *main_executable_path) {
+  swiftscan_string_dispose(invocation->main_executable_path);
+  invocation->main_executable_path =
+      swift::c_string_utils::create_clone(main_executable_path);
+}
+
 swiftscan_string_ref_t swiftscan_scan_invocation_get_working_directory(
     swiftscan_scan_invocation_t invocation) {
   return invocation->working_directory;
+}
+
+swiftscan_string_ref_t swiftscan_scan_invocation_get_main_executable_path(
+    swiftscan_scan_invocation_t invocation) {
+  return invocation->main_executable_path;
 }
 
 int swiftscan_scan_invocation_get_argc(swiftscan_scan_invocation_t invocation) {
@@ -544,7 +603,9 @@ void swiftscan_import_set_dispose(swiftscan_import_set_t result) {
 
 void swiftscan_scan_invocation_dispose(swiftscan_scan_invocation_t invocation) {
   swiftscan_string_dispose(invocation->working_directory);
-  swiftscan_string_set_dispose(invocation->argv);
+  swiftscan_string_dispose(invocation->main_executable_path);
+  if (invocation->argv)
+    swiftscan_string_set_dispose(invocation->argv);
   delete invocation;
 }
 
@@ -611,6 +672,13 @@ swiftscan_scanner_diagnostics_query(swiftscan_scanner_t scanner) {
 void
 swiftscan_scanner_diagnostics_reset(swiftscan_scanner_t scanner) {
   // This method is deprecated
+}
+
+void swiftscan_scanner_add_invalidated_paths(swiftscan_scanner_t scanner,
+                                             const char **paths,
+                                             size_t num_paths) {
+  for (size_t I = 0; I != num_paths; ++I)
+    unwrap(scanner)->addInvalidatedPath(paths[I]);
 }
 
 swiftscan_string_ref_t

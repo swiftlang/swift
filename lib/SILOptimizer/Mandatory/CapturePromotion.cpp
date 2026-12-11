@@ -57,12 +57,11 @@
 #include "swift/SILOptimizer/PassManager/Transforms.h"
 #include "swift/SILOptimizer/Utils/SILOptFunctionBuilder.h"
 #include "swift/SILOptimizer/Utils/SpecializationMangler.h"
-#include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
-#include <tuple>
 
 using namespace swift;
 
@@ -70,7 +69,12 @@ STATISTIC(NumCapturesPromoted, "Number of captures promoted");
 
 namespace {
 using IndicesSet = llvm::SmallSet<unsigned, 4>;
-using PartialApplyIndicesMap = llvm::DenseMap<PartialApplyInst *, IndicesSet>;
+
+// Keep insertion order: the order in which the pass visits boxes and their
+// uses. This way the pass creates clones, and they join the closure group, in
+// the same order in every run.
+using PartialApplyIndexMap = llvm::MapVector<PartialApplyInst *, unsigned>;
+using PartialApplyIndicesMap = llvm::MapVector<PartialApplyInst *, IndicesSet>;
 } // anonymous namespace
 
 //===----------------------------------------------------------------------===//
@@ -468,14 +472,17 @@ ClosureCloner::initCloned(SILOptFunctionBuilder &functionBuilder,
   assert(!orig->isGlobalInit() && "Global initializer cannot be cloned");
 
   auto *fn = functionBuilder.createFunction(
-      orig->getLinkage(), clonedName, clonedTy, orig->getGenericEnvironment(),
-      orig->getLocation(), orig->isBare(), IsNotTransparent, serialized,
-      IsNotDynamic, IsNotDistributed, IsNotRuntimeAccessible,
-      orig->getEntryCount(), orig->isThunk(), orig->getClassSubclassScope(),
-      orig->getInlineStrategy(), orig->getEffectsKind(), orig,
-      orig->getDebugScope());
+      orig->getLinkage(), clonedName, clonedTy, orig->getActorIsolation(),
+      orig->getGenericEnvironment(), orig->getLocation(), orig->isBare(),
+      IsNotTransparent, serialized, IsNotDynamic, IsNotDistributed,
+      IsNotRuntimeAccessible, orig->getEntryCount(), orig->isThunk(),
+      orig->getClassSubclassScope(), orig->getInlineStrategy(),
+      orig->getEffectsKind(), orig, orig->getDebugScope());
   for (auto &attr : orig->getSemanticsAttrs())
     fn->addSemanticsAttr(attr);
+  // The cloned closure goes into the same section as the original closure.
+  fn->setSection(orig->section());
+  fn->setIsClosure(orig->isClosure());
   return fn;
 }
 
@@ -555,6 +562,8 @@ SILFunction *ClosureCloner::constructClonedFunction(
   // If we already have such a cloned function in the module then just use it.
   if (auto *prevF = f->getModule().lookUpFunction(clonedName)) {
     assert(prevF->getSerializedKind() == serializedKind);
+    ASSERT(funcBuilder.getPassManager().isInCurrentClosureGroup(prevF) &&
+           "existing clone outside the closure group");
     return prevF;
   }
 
@@ -562,6 +571,10 @@ SILFunction *ClosureCloner::constructClonedFunction(
   ClosureCloner cloner(funcBuilder, origF, serializedKind, clonedName,
                        promotableIndices, resilienceExpansion);
   cloner.populateCloned();
+
+  // The cloner may clone `unreachable` instructions. However, cloning a
+  // whole function  does not introduce any incomplete lifetimes.
+  cloner.getCloned()->setNeedCompleteLifetimes(false);
   return cloner.getCloned();
 }
 
@@ -582,15 +595,20 @@ SILValue ClosureCloner::getProjectBoxMappedVal(SILValue operandValue) {
 /// if its operand is the promoted address argument then lower it to
 /// another debug_value, otherwise it is handled normally.
 void ClosureCloner::visitDebugValueInst(DebugValueInst *inst) {
-  if (inst->hasAddrVal())
-    if (SILValue value = getProjectBoxMappedVal(inst->getOperand())) {
-      getBuilder().setCurrentDebugScope(getOpScope(inst->getDebugScope()));
-      auto varInfo = *inst->getVarInfo();
-      if (varInfo.Scope)
-        varInfo.Scope = getOpScope(inst->getDebugScope());
-      getBuilder().createDebugValue(inst->getLoc(), value, varInfo);
-      return;
-    }
+  if (SILValue value = getProjectBoxMappedVal(inst->getSingleOperand())) {
+    getBuilder().setCurrentDebugScope(getOpScope(inst->getDebugScope()));
+    auto varInfo = *inst->getVarInfo();
+    varInfo.Scope = getOpScope(varInfo.Scope);
+    // The operand is promoted from a project_box (address), to an object
+    // type: strip the leading op_deref.
+    ASSERT(!inst->getDebugReconstructionBlock() &&
+           "Unexpected debug reconstruction block in Diagnostic Pass");
+    ASSERT(varInfo.DIExpr.startsWithDeref() &&
+           "Address value debug_value must start with op_deref");
+    varInfo.DIExpr.eraseElement(varInfo.DIExpr.element_begin());
+    getBuilder().createDebugValue(inst->getLoc(), value, varInfo);
+    return;
+  }
   SILCloner<ClosureCloner>::visitDebugValueInst(inst);
 }
 
@@ -633,7 +651,7 @@ void ClosureCloner::visitEndBorrowInst(EndBorrowInst *inst) {
   SILValue operand = inst->getOperand();
 
   if (auto *lbi = dyn_cast<LoadBorrowInst>(operand)) {
-    SILValue op = lbi->getOperand();
+    SILValue op = lbi->getAddress();
     // When we check if we can do this, we only need to look through a single
     // struct_element_addr since when checking if this is safe, we only look
     // through a single struct_element_addr.
@@ -695,7 +713,7 @@ void ClosureCloner::visitLoadBorrowInst(LoadBorrowInst *lbi) {
   getBuilder().setCurrentDebugScope(getOpScope(lbi->getDebugScope()));
   assert(lbi->getFunction()->hasOwnership() &&
          "We should only see a load borrow in ownership qualified SIL");
-  if (SILValue value = getProjectBoxMappedVal(lbi->getOperand())) {
+  if (SILValue value = getProjectBoxMappedVal(lbi->getAddress())) {
     // Loads of the address argument get eliminated completely; the uses of
     // the loads get mapped to uses of the new object type argument.
     //
@@ -707,7 +725,7 @@ void ClosureCloner::visitLoadBorrowInst(LoadBorrowInst *lbi) {
     return;
   }
 
-  auto *seai = dyn_cast<StructElementAddrInst>(lbi->getOperand());
+  auto *seai = dyn_cast<StructElementAddrInst>(lbi->getAddress());
   if (!seai) {
     SILCloner<ClosureCloner>::visitLoadBorrowInst(lbi);
     return;
@@ -809,7 +827,11 @@ struct EscapeMutationScanningState {
   bool sawProjectBoxInst;
 
   /// The global partial_apply -> index map.
-  llvm::DenseMap<PartialApplyInst *, unsigned> &globalIndexMap;
+  PartialApplyIndexMap &globalIndexMap;
+
+  /// The running transform for ensuring that every partial_apply callee that
+  /// the scan reads is in its closure group.
+  SILClosureGroupTransform &transform;
 };
 
 } // end anonymous namespace
@@ -887,7 +909,7 @@ getPartialApplyArgMutationsAndEscapes(PartialApplyInst *pai,
       return false;
     }
 
-    if (DebugValueInst::hasAddrVal(addrUser) ||
+    if (isa<DebugValueInst>(addrUser) ||
         isa<MarkFunctionEscapeInst>(addrUser) || isa<EndAccessInst>(addrUser)) {
       return false;
     }
@@ -921,8 +943,9 @@ getPartialApplyArgMutationsAndEscapes(PartialApplyInst *pai,
   return true;
 }
 
-bool isPartialApplyNonEscapingUser(Operand *currentOp, PartialApplyInst *pai,
-                                   EscapeMutationScanningState &state) {
+static bool isPartialApplyNonEscapingUser(Operand *currentOp,
+                                          PartialApplyInst *pai,
+                                          EscapeMutationScanningState &state) {
   LLVM_DEBUG(llvm::dbgs() << "    Found partial: " << *pai);
 
   unsigned opNo = currentOp->getOperandNumber();
@@ -942,7 +965,8 @@ bool isPartialApplyNonEscapingUser(Operand *currentOp, PartialApplyInst *pai,
   SILModule &mod = pai->getModule();
   SILFunction *f = pai->getFunction();
   auto closureType = pai->getType().castTo<SILFunctionType>();
-  SILFunctionConventions closureConv(closureType, mod);
+  SILFunctionConventions closureConv(
+      closureType, SILAddressConventions::forFunction(*f));
 
   // Calculate the index into the closure's argument list of the captured
   // box pointer (the captured address is always the immediately following
@@ -959,6 +983,9 @@ bool isPartialApplyNonEscapingUser(Operand *currentOp, PartialApplyInst *pai,
     state.accumulatedEscapes.push_back(currentOp);
     return false;
   }
+
+  ASSERT(state.transform.isInGroup(fn) &&
+         "partial_apply callee outside the closure group");
 
   SILArgument *boxArg = getBoxFromIndex(fn, index);
 
@@ -1077,7 +1104,9 @@ public:
 
   bool visitApplyInst(ApplyInst *ai) {
     auto argIndex = currentOp.get()->getOperandNumber() - 1;
-    SILFunctionConventions substConv(ai->getSubstCalleeType(), ai->getModule());
+    SILFunctionConventions substConv(
+        ai->getSubstCalleeType(),
+        SILAddressConventions::forFunction(*ai->getFunction()));
     auto convention = substConv.getSILArgumentConvention(argIndex);
     if (!convention.isIndirectConvention()) {
       LLVM_DEBUG(llvm::dbgs()
@@ -1131,6 +1160,8 @@ public:
   // because we will peek though it's uses to find the actual mutation.
   RECURSIVE_INST_VISITOR(IsNotMutating, BeginAccess)
   RECURSIVE_INST_VISITOR(IsMutating, UncheckedTakeEnumDataAddr)
+  RECURSIVE_INST_VISITOR(IsMutating, UncheckedBorrowEnumDataAddr)
+  RECURSIVE_INST_VISITOR(IsNotMutating, UncheckedInPlaceEnumDataAddr)
 #undef RECURSIVE_INST_VISITOR
 
   bool visitCopyAddrInst(CopyAddrInst *cai) {
@@ -1310,9 +1341,10 @@ static void diagnoseInvalidCaptureByConcurrentClosure(
 /// argument list is added to IM.
 static bool
 examineAllocBoxInst(AllocBoxInst *abi, ReachabilityInfo &ri,
-                    llvm::DenseMap<PartialApplyInst *, unsigned> &im) {
+                    PartialApplyIndexMap &im,
+                    SILClosureGroupTransform &transform) {
   LLVM_DEBUG(llvm::dbgs() << "Visiting alloc box: " << *abi);
-  EscapeMutationScanningState state{{}, {}, {}, false, im};
+  EscapeMutationScanningState state{{}, {}, {}, false, im, transform};
 
   // Scan the box for escaping or mutating uses.
   for (auto *use : abi->getUses()) {
@@ -1350,30 +1382,31 @@ examineAllocBoxInst(AllocBoxInst *abi, ReachabilityInfo &ri,
              << "Checking for any mutations that invalidate captures...\n");
   // Loop over all mutations to possibly invalidate captures.
   for (auto *use : state.accumulatedMutations) {
-    auto iter = im.begin();
-    while (iter != im.end()) {
-      auto *user = use->getUser();
-      auto *pai = iter->first;
+    auto *user = use->getUser();
+    // NOTE: We must not erase from \p im while iterating over it. Erasing from
+    // a MapVector invalidates every iterator into it, since the surviving
+    // entries move to close the hole left behind. Use remove_if, which
+    // performs all of the erasures in a single pass, instead.
+    im.remove_if([&](const PartialApplyIndexMap::value_type &entry) {
+      auto *pai = entry.first;
       // The mutation invalidates a capture if it occurs in a block reachable
       // from the block the partial_apply is in, or if it is in the same
       // block is after the partial_apply.
-      if (ri.isReachable(pai->getParent(), user->getParent()) ||
-          (pai->getParent() == user->getParent() && isAfter(pai, user))) {
-        // If our partial apply is concurrent and we can not promote this, emit
-        // a warning that shows the variable, where the variable is captured,
-        // and the mutation that we found.
-        if (pai->getFunctionType()->isSendable()) {
-          diagnoseInvalidCaptureByConcurrentClosure(abi, pai, state, user);
-        }
+      if (!ri.isReachable(pai->getParent(), user->getParent()) &&
+          !(pai->getParent() == user->getParent() && isAfter(pai, user)))
+        return false;
 
-        LLVM_DEBUG(llvm::dbgs() << "    Invalidating: " << *pai);
-        LLVM_DEBUG(llvm::dbgs() << "    Because of user: " << *user);
-        auto prev = iter++;
-        im.erase(prev);
-        continue;
+      // If our partial apply is concurrent and we can not promote this, emit a
+      // warning that shows the variable, where the variable is captured, and
+      // the mutation that we found.
+      if (pai->getFunctionType()->isSendable()) {
+        diagnoseInvalidCaptureByConcurrentClosure(abi, pai, state, user);
       }
-      ++iter;
-    }
+
+      LLVM_DEBUG(llvm::dbgs() << "    Invalidating: " << *pai);
+      LLVM_DEBUG(llvm::dbgs() << "    Because of user: " << *user);
+      return true;
+    });
 
     // If there are no valid captures left, then stop.
     if (im.empty()) {
@@ -1473,9 +1506,24 @@ processPartialApplyInst(SILOptFunctionBuilder &funcBuilder,
       funcBuilder, pai, fri, promotableIndices, f->getResilienceExpansion());
   worklist.push_back(clonedFn);
 
+  SILFunction *origFn = fri->getReferencedFunction();
+  for (const auto *w : mod.lookUpDifferentiabilityWitnessesForFunction(
+         origFn->getName())) {
+    // @derivative(of:) attribute could only be applied at global scope, therefore
+    // local functions might not have custom derivatives registered
+    assert(!w->getJVP() && !w->getVJP() && "does not expect custom derivatives here");
+    auto linkage = stripExternalFromLinkage(clonedFn->getLinkage());
+    SILDifferentiabilityWitness::createDefinition(
+        mod, linkage, clonedFn, w->getKind(), w->getParameterIndices(),
+        w->getResultIndices(), w->getDerivativeGenericSignature(),
+        /*jvp*/ nullptr, /*vjp*/ nullptr,
+        /*isSerialized*/ hasPublicVisibility(clonedFn->getLinkage()),
+        w->isDefault(), w->getAttribute());
+  }
+
   // Mark the original partial apply function as deletable if it doesn't have
   // uses later.
-  fri->getReferencedFunction()->addSemanticsAttr(semantics::DELETE_IF_UNUSED);
+  origFn->addSemanticsAttr(semantics::DELETE_IF_UNUSED);
 
   // Initialize a SILBuilder and create a function_ref referencing the cloned
   // closure.
@@ -1489,14 +1537,16 @@ processPartialApplyInst(SILOptFunctionBuilder &funcBuilder,
   if (pai->hasSubstitutions())
     substCalleeFunctionTy = calleeFunctionTy->substGenericArgs(
         mod, pai->getSubstitutionMap(), TypeExpansionContext(*f));
-  SILFunctionConventions calleeConv(substCalleeFunctionTy, mod);
+  SILAddressConventions silConv = SILAddressConventions::forFunction(*f);
+  SILFunctionConventions calleeConv(substCalleeFunctionTy, silConv);
   auto calleePInfo = substCalleeFunctionTy->getParameters();
-  SILFunctionConventions paConv(pai->getType().castTo<SILFunctionType>(), mod);
+  SILFunctionConventions paConv(pai->getType().castTo<SILFunctionType>(),
+                                silConv);
   unsigned firstIndex = paConv.getNumSILArguments();
   unsigned opNo = 1;
   unsigned opCount = pai->getNumOperands() - pai->getNumTypeDependentOperands();
   SmallVector<SILValue, 16> args;
-  auto numIndirectResults = calleeConv.getNumIndirectSILResults();
+  auto numIndirectResults = calleeConv.getSILArgIndexOfFirstParam();
   llvm::DenseMap<SILValue, SILValue> capturedMap;
   llvm::SmallSet<SILValue, 16> newCaptures;
   for (; opNo != opCount; ++opNo) {
@@ -1532,18 +1582,25 @@ processPartialApplyInst(SILOptFunctionBuilder &funcBuilder,
     // alloc_box. Otherwise, it is on the specific iterated copy_value that we
     // started with.
     SILParameterInfo cpInfo = calleePInfo[index - numIndirectResults];
-    assert(calleeConv.getSILType(cpInfo, builder.getTypeExpansionContext()) ==
+    ASSERT(calleeConv.getSILType(cpInfo, builder.getTypeExpansionContext()) ==
                box->getType() &&
            "SILType of parameter info does not match type of parameter");
     releasePartialApplyCapturedArg(builder, pai->getLoc(), box, cpInfo);
     ++NumCapturesPromoted;
   }
 
-  // Create a new partial apply with the new arguments.
+  // Create a new partial apply with the new arguments. Capture promotion
+  // replaces each box-typed capture with the loaded value while keeping the
+  // surrounding argument order, so the original apply's per-argument
+  // SILLocations remain positionally valid 1:1 with `args`. Forward the
+  // optional storage straight through; the SILBuilder factory will assert
+  // in debug builds if the sizes ever diverge from this 1:1 invariant.
   auto *newPAI = builder.createPartialApply(
       pai->getLoc(), fnVal, pai->getSubstitutionMap(), args,
       pai->getCalleeConvention(), pai->getResultIsolation(),
-      pai->isOnStack());
+      pai->getExecutionSemantics(), pai->isOnStack(),
+      pai->isStackAllocationNested(),
+      /*SpecializationInfo=*/nullptr, ApplySite(pai).getArgumentLocs());
   pai->replaceAllUsesWith(newPAI);
   pai->eraseFromParent();
   if (fri->use_empty()) {
@@ -1575,19 +1632,21 @@ processPartialApplyInst(SILOptFunctionBuilder &funcBuilder,
 }
 
 static void constructMapFromPartialApplyToPromotableIndices(
-    SILFunction *f, PartialApplyIndicesMap &partialApplyIndicesAccumulator) {
+    SILFunction *f, PartialApplyIndicesMap &partialApplyIndicesAccumulator,
+    SILClosureGroupTransform &transform) {
   ReachabilityInfo reachabilityInfo(f);
 
   // This is a map from each partial apply to a single index which is a
   // promotable box variable for the alloc_box currently being considered.
-  llvm::DenseMap<PartialApplyInst *, unsigned> incrementalIndexMap;
+  PartialApplyIndexMap incrementalIndexMap;
 
   // Consider all alloc_box instructions in the function.
   for (auto &block : *f) {
     for (auto &inst : block) {
       if (auto *abi = dyn_cast<AllocBoxInst>(&inst)) {
         incrementalIndexMap.clear();
-        if (examineAllocBoxInst(abi, reachabilityInfo, incrementalIndexMap)) {
+        if (examineAllocBoxInst(abi, reachabilityInfo, incrementalIndexMap,
+                                transform)) {
           // If we are able to promote at least one capture of the alloc_box,
           // then add the promotable index to the main map.
           for (auto &indexPair : incrementalIndexMap)
@@ -1606,15 +1665,18 @@ static void constructMapFromPartialApplyToPromotableIndices(
 
 namespace {
 
-class CapturePromotionPass : public SILModuleTransform {
+/// Runs per closure group. Promotion reads, clones, and rewrites only the
+/// closures that capture a function's boxes. Clones join the group when
+/// SILOptFunctionBuilder creates them.
+class CapturePromotionPass : public SILClosureGroupTransform {
   /// The entry point to the transformation.
   void run() override {
-    SmallVector<SILFunction *, 128> worklist;
-    for (auto &f : *getModule()) {
-      if (f.wasDeserializedCanonical() || !f.hasOwnership())
+    SmallVector<SILFunction *, 8> worklist;
+    for (SILFunction *f : getGroup()) {
+      if (f->wasDeserializedCanonical() || !f->hasOwnership())
         continue;
 
-      processFunction(&f, worklist);
+      processFunction(f, worklist);
     }
 
     while (!worklist.empty()) {
@@ -1641,7 +1703,7 @@ void CapturePromotionPass::processFunction(
   // This is a map from each partial apply to a set of indices of promotable
   // box variables.
   PartialApplyIndicesMap indicesMap;
-  constructMapFromPartialApplyToPromotableIndices(func, indicesMap);
+  constructMapFromPartialApplyToPromotableIndices(func, indicesMap, *this);
 
   // Do the actual promotions; all promotions on a single partial_apply are
   // handled together.

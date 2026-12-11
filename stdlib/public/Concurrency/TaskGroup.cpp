@@ -19,9 +19,13 @@
 #include "Debug.h"
 #include "TaskGroupPrivate.h"
 #include "TaskPrivate.h"
+// <bitset>/<string> cannot be included at all under -ffreestanding (their
+// own headers hard-error); they're only used below for hosted-only debug
+// status pretty-printing (statusString()/to_string()).
+#if !SWIFT_CONCURRENCY_EMBEDDED
 #include "bitset"
-#include "queue" // TODO: remove and replace with usage of our mpsc queue
 #include "string"
+#endif
 #include "swift/ABI/HeapObject.h"
 #include "swift/ABI/Metadata.h"
 #include "swift/ABI/Task.h"
@@ -36,7 +40,6 @@
 #include "swift/Runtime/HeapObject.h"
 #include "swift/Threading/Mutex.h"
 #include <atomic>
-#include <deque>
 #include <new>
 
 #if SWIFT_STDLIB_HAS_ASL
@@ -115,9 +118,29 @@ class DiscardingTaskGroup;
 /************************** QUEUE IMPL ***************************************/
 /*****************************************************************************/
 
+// A FIFO queue of the (at most one, for a discarding task group; many, for
+// an accumulating task group) tasks that have completed and are ready to be
+// consumed. Rather than allocating a separate queue node per item, task-
+// backed items are threaded through an intrusive linked list stored in the
+// task itself (AsyncTask::GroupChildFragment's NextReadyTask), since a
+// task-group child task is only ever offered to (and thus only ever
+// enqueued into the ready queue of) its own group, and only once. A
+// discarding task group may additionally hold a single task-less raw error
+// (thrown directly by the group's body); that has no backing task to link
+// through, so it's stored directly in this queue as a scalar instead.
+//
+// T is always ReadyQueueItem; this remains a template only so its body,
+// which is defined ahead of ReadyQueueItem/ReadyStatus (nested inside
+// TaskGroupBase, declared below), can refer to those types indirectly via
+// calls on T (resolved at instantiation) rather than by name.
 template<typename T>
 class NaiveTaskGroupQueue {
-  std::queue<T, std::deque<T, swift::cxx_allocator<T>>> queue;
+  AsyncTask *head = nullptr;
+  AsyncTask *tail = nullptr;
+
+  /// Storage for a discarding task group's at-most-one raw (task-less)
+  /// error, using 0 (matching ReadyStatus::Empty) as the "none" sentinel.
+  uintptr_t rawErrorStorage = 0;
 
 public:
   NaiveTaskGroupQueue() = default;
@@ -127,26 +150,62 @@ public:
   NaiveTaskGroupQueue &operator=(const NaiveTaskGroupQueue<T> &) = delete;
 
   NaiveTaskGroupQueue(NaiveTaskGroupQueue<T> &&other) {
-    queue = std::move(other.queue);
+    head = other.head;
+    tail = other.tail;
+    rawErrorStorage = other.rawErrorStorage;
+    other.head = nullptr;
+    other.tail = nullptr;
+    other.rawErrorStorage = 0;
   }
 
   ~NaiveTaskGroupQueue() {}
 
   bool dequeue(T &output) {
-    if (queue.empty()) {
+    if (rawErrorStorage != 0) {
+      output = T{rawErrorStorage};
+      rawErrorStorage = 0;
+      return true;
+    }
+    if (!head) {
       return false;
     }
-    output = queue.front();
-    queue.pop();
+    AsyncTask *task = head;
+    auto *fragment = task->groupChildFragment();
+    head = fragment->getNextReadyTask();
+    if (!head) {
+      tail = nullptr;
+    }
+    fragment->setNextReadyTask(nullptr);
+    output = T::fromTaskResult(task, fragment->getReadyHadErrorResult());
     return true;
   }
 
   bool isEmpty() const {
-    return queue.empty();
+    return head == nullptr && rawErrorStorage == 0;
   }
 
   void enqueue(const T item) {
-    queue.push(item);
+    if (item.isRawError()) {
+      assert(isEmpty() &&
+             "task group ready queue may only ever hold a single raw "
+             "error, with nothing else enqueued alongside it");
+      rawErrorStorage = item.storage;
+      return;
+    }
+
+    assert(rawErrorStorage == 0 &&
+           "cannot enqueue a task-based ready item while a raw error is "
+           "pending");
+    AsyncTask *task = item.getTask();
+    auto *fragment = task->groupChildFragment();
+    fragment->setNextReadyTask(nullptr);
+    fragment->setReadyHadErrorResult(item.hadErrorResult());
+    if (tail) {
+      tail->groupChildFragment()->setNextReadyTask(task);
+    } else {
+      head = task;
+    }
+    tail = task;
   }
 };
 
@@ -287,6 +346,23 @@ public:
       return ReadyQueueItem{
           reinterpret_cast<uintptr_t>(error) | static_cast<uintptr_t>(ReadyStatus::RawError)};
     }
+
+    // The following are used by NaiveTaskGroupQueue, which is defined above
+    // this type (and thus cannot name ReadyStatus/ReadyQueueItem directly),
+    // to store/restore items via the intrusive AsyncTask linked list without
+    // needing to spell out those types there.
+
+    bool isRawError() const {
+      return getStatus() == ReadyStatus::RawError;
+    }
+
+    bool hadErrorResult() const {
+      return getStatus() == ReadyStatus::Error;
+    }
+
+    static ReadyQueueItem fromTaskResult(AsyncTask *task, bool hadErrorResult) {
+      return get(hadErrorResult ? ReadyStatus::Error : ReadyStatus::Success, task);
+    }
   };
 
   /// Simple wrapper type to ensure we use the right methods to prepare and run a waiting tas.
@@ -326,8 +402,31 @@ protected:
 
   /// The task currently waiting on `group.next()`.  Since only the owning
   /// task can ever be waiting on a group, this is just either a reference
-  /// to that task or null.
+  /// to that task or null. The task pointer is signed with the address of
+  /// this field; use signWaitingTask and authWaitingTask.
   std::atomic<AsyncTask *> waitQueue;
+
+  AsyncTask *signWaitingTask(AsyncTask *task) {
+#if SWIFT_PTRAUTH
+    if (task)
+      task = ptrauth_sign_unauthenticated(
+          task, ptrauth_key_process_dependent_data,
+          ptrauth_blend_discriminator(
+              &waitQueue, SpecialPointerAuthDiscriminators::TaskGroupWaitQueue));
+#endif
+    return task;
+  }
+
+  AsyncTask *authWaitingTask(AsyncTask *task) {
+#if SWIFT_PTRAUTH
+    if (task)
+      task = ptrauth_auth_data(
+          task, ptrauth_key_process_dependent_data,
+          ptrauth_blend_discriminator(
+              &waitQueue, SpecialPointerAuthDiscriminators::TaskGroupWaitQueue));
+#endif
+    return task;
+  }
 
   /// Queue containing completed tasks offered into this group.
   ///
@@ -337,12 +436,25 @@ protected:
 
   ResultTypeInfo successType;
 
+  /// Whether the group is cancelled, and the reason of its first
+  /// cancellation. This is the only place that stores the cancellation of the
+  /// group, so that the cancelled flag and the reason are always consistent.
+  ///
+  /// bit 0:          the cancelled flag;
+  /// bits 1-3:       the reason (same shape as swift_task_cancelWithFlags).
+  /// remaining bits: reserved for future use.
+  std::atomic<uint8_t> cancellation;
+
+  static constexpr uint8_t CancelledBit = 1;
+  static constexpr uint8_t ReasonMask = 0b111;
+
   explicit TaskGroupBase(ResultTypeInfo T, uint64_t initialStatus)
     : TaskGroupTaskStatusRecord(),
       status(initialStatus),
       waitQueue(nullptr),
       readyQueue(),
-      successType(T) {}
+      successType(T),
+      cancellation(0) {}
 
   TaskGroupBase(const TaskGroupBase &) = delete;
 
@@ -359,12 +471,12 @@ public:
   }
 
   /// Destroy the storage associated with the group.
-  virtual void destroy() = 0;
+  SWIFT_CONCURRENCY_ABSTRACT(virtual void destroy());
 
   bool isAccumulatingResults() const {
     return !isDiscardingResults();
   }
-  virtual bool isDiscardingResults() const = 0;
+  SWIFT_CONCURRENCY_ABSTRACT(virtual bool isDiscardingResults() const);
 
   /// Any TaskGroup always IS its own TaskRecord.
   /// This allows us to easily get the group while cancellation is propagated throughout the task tree.
@@ -379,7 +491,7 @@ public:
   /// If possible, and an existing task is already waiting on next(), this will
   /// schedule it immediately. If not, the result is enqueued and will be picked
   /// up whenever a task calls next() the next time.
-  virtual void offer(AsyncTask *completed, AsyncContext *context) = 0;
+  SWIFT_CONCURRENCY_ABSTRACT(virtual void offer(AsyncTask *completed, AsyncContext *context));
 
   /// Attempt to park the `waitingTask` in the waiting queue.
   ///
@@ -405,7 +517,7 @@ public:
                      AsyncContext *rawContext);
 
   // Enqueue the completed task onto ready queue if there are no waiting tasks yet
-  virtual void enqueueCompletedTask(AsyncTask *completedTask, bool hadErrorResult) = 0;
+  SWIFT_CONCURRENCY_ABSTRACT(virtual void enqueueCompletedTask(AsyncTask *completedTask, bool hadErrorResult));
 
   /// Resume waiting task with result from `completedTask`
   PreparedWaitingTask prepareWaitingTaskWithTask(AsyncTask *waitingTask,
@@ -463,19 +575,26 @@ public:
   /// A waiting task MUST have been already enqueued in the `waitQueue`.
   TaskGroupStatus statusMarkWaitingAssumeRelease();
 
-  TaskGroupStatus statusAddPendingTaskAssumeRelaxed(bool unconditionally);
+  /// Add a pending task. Returns whether the group is cancelled.
+  bool statusAddPendingTask(bool unconditionally);
 
   /// Cancels the group and returns true if was already cancelled before.
   /// After this function returns, the group is guaranteed to be cancelled.
   ///
   /// Prefer calling cancelAll if the intent is to cancel the group and all of its children.
   ///
+  /// The first cancellation of the group decides its reason.
+  ///
   /// \return true, if the group was already cancelled before, and false if it wasn't cancelled before (but now is).
-  bool statusCancel();
+  bool statusCancel(size_t reason);
+
+  /// The reason of the first cancellation of the group. Only meaningful if
+  /// the group is cancelled.
+  size_t getCancellationReason() const;
 
   /// Cancel the group and all of its child tasks recursively.
-  /// This also sets the cancelled bit in the group status.
-  bool cancelAll(AsyncTask *task);
+  /// This also cancels the group itself.
+  bool cancelAll(AsyncTask *task, size_t reason);
 };
 
 #if !SWIFT_CONCURRENCY_EMBEDDED
@@ -496,12 +615,14 @@ static std::string to_string(TaskGroupBase::PollStatus status) {
 /// which may be touching the 'ready' bits; Only an "accumulating" task group maintains the 'ready' count,
 /// while all kinds of group use the 'pending' count (with varying width though).
 ///
+/// The cancellation of the group isn't part of its status, see
+/// `TaskGroupBase::cancellation`.
+///
 /// Accumulating group status:
-///     [1:cancelled][1:waiting][31:ready count][31:pending count]
+///     [1:reserved][1:waiting][31:ready count][31:pending count]
 /// Discarding group status:
-///     [1:cancelled][1:waiting][62:pending count]
+///     [1:reserved][1:waiting][62:pending count]
 struct TaskGroupStatus {
-  static const uint64_t cancelled               = 0b1000000000000000000000000000000000000000000000000000000000000000;
   static const uint64_t waiting                 = 0b0100000000000000000000000000000000000000000000000000000000000000;
 
   // 31 bits for ready tasks counter
@@ -528,10 +649,6 @@ struct TaskGroupStatus {
   }
 
   uint64_t status;
-
-  bool isCancelled() {
-    return (status & cancelled) > 0;
-  }
 
   bool hasWaitingTask() {
     return (status & waiting) > 0;
@@ -585,24 +702,19 @@ struct TaskGroupStatus {
     return TaskGroupStatus{status - change};
   }
 
-  TaskGroupStatus asCancelled(bool cancel) {
-    return TaskGroupStatus{status | (cancel ? cancelled : 0)};
-  }
-
   static void reportPendingTaskOverflow(TaskGroupBase* group, TaskGroupStatus status) {
+#if SWIFT_CONCURRENCY_EMBEDDED
+    // For Embedded Swift, don't burn code size on providing details.
+    swift_Concurrency_fatalError(0, "TaskGroup: pending task count overflow");
+#else
     char *message;
     swift_asprintf(
         &message,
         "error: %sTaskGroup: detected pending task count overflow, in task group %p! Status: %s",
         group->isDiscardingResults() ? "Discarding" : "", group,
-#if !SWIFT_CONCURRENCY_EMBEDDED
         status.to_string(group).c_str()
-#else
-        "<status unavailable in embedded>"
-#endif
-                   );
+    );
 
-#if !SWIFT_CONCURRENCY_EMBEDDED
     if (_swift_shouldReportFatalErrorsToDebugger()) {
       RuntimeErrorDetails details = {
           .version = RuntimeErrorDetails::currentVersion,
@@ -619,12 +731,11 @@ struct TaskGroupStatus {
       };
       _swift_reportToDebugger(RuntimeErrorFlagFatal, message, &details);
     }
-#endif
 
-#if defined(_WIN32) && !SWIFT_CONCURRENCY_EMBEDDED
+#if defined(_WIN32)
     #define STDERR_FILENO 2
    _write(STDERR_FILENO, message, strlen(message));
-#elif defined(STDERR_FILENO) && !SWIFT_CONCURRENCY_EMBEDDED
+#elif defined(STDERR_FILENO)
     write(STDERR_FILENO, message, strlen(message));
 #else
     puts(message);
@@ -640,6 +751,7 @@ struct TaskGroupStatus {
 
     free(message);
     abort();
+#endif
   }
 
 #if !SWIFT_CONCURRENCY_EMBEDDED
@@ -648,12 +760,16 @@ struct TaskGroupStatus {
   ///     TaskGroupStatus{ C:{cancelled} W:{waiting task} R:{ready tasks} P:{pending tasks} {binary repr} }
   /// If discarding results:
   ///     TaskGroupStatus{ C:{cancelled} W:{waiting task} P:{pending tasks} {binary repr} }
+  ///
+  /// The cancelled flag is only printed if `group` is passed.
   std::string to_string(const TaskGroupBase* _Nullable group) {
     std::string str;
     str.append("TaskGroupStatus{ ");
-    str.append("C:"); // cancelled
-    str.append(isCancelled() ? "y" : "n");
-    str.append(" W:"); // has waiting task
+    if (group) {
+      str.append("C:"); // cancelled
+      str.append(group->isCancelled() ? "y " : "n ");
+    }
+    str.append("W:"); // has waiting task
     str.append(hasWaitingTask() ? "y" : "n");
     if (group && group->isAccumulatingResults()) {
       str.append(" R:"); // ready
@@ -686,7 +802,8 @@ AsyncTask *TaskGroupBase::claimWaitingTask() {
          "attempted to claim waiting task but status indicates no waiting "
          "task is present!");
 
-  auto waitingTask = waitQueue.exchange(nullptr, std::memory_order_acquire);
+  auto waitingTask = authWaitingTask(
+      waitQueue.exchange(nullptr, std::memory_order_acquire));
   SWIFT_TASK_GROUP_DEBUG_LOG(this, "claimed waiting task %p", waitingTask);
   if (!waitingTask)
     swift_Concurrency_fatalError(0, "Claimed NULL waitingTask!");
@@ -711,8 +828,7 @@ void TaskGroupBase::runWaitingTask(PreparedWaitingTask prepared) {
 
 
 bool TaskGroupBase::isCancelled() const {
-  auto old = TaskGroupStatus{status.load(std::memory_order_relaxed)};
-  return old.isCancelled();
+  return cancellation.load(std::memory_order_relaxed) & CancelledBit;
 }
 
 TaskGroupStatus TaskGroupBase::statusLoadRelaxed() const {
@@ -772,7 +888,7 @@ TaskGroupStatus TaskGroupBase::statusMarkWaitingAssumeRelease() {
 /// so unconditionally.
 ///
 /// Returns *assumed* new status, including the just performed +1.
-TaskGroupStatus TaskGroupBase::statusAddPendingTaskAssumeRelaxed(bool unconditionally) {
+bool TaskGroupBase::statusAddPendingTask(bool unconditionally) {
   auto old = status.fetch_add(TaskGroupStatus::onePendingTask,
                               std::memory_order_relaxed);
   auto s = TaskGroupStatus{old + TaskGroupStatus::onePendingTask};
@@ -781,7 +897,12 @@ TaskGroupStatus TaskGroupBase::statusAddPendingTaskAssumeRelaxed(bool unconditio
     TaskGroupStatus::reportPendingTaskOverflow(this, s); // this will abort()
   }
 
-  if (!unconditionally && s.isCancelled()) {
+  // We check the cancellation after adding the pending task. If the group gets
+  // cancelled concurrently after this check, the new child task still starts
+  // out cancelled, since it observes the cancellation of the group when it is
+  // attached to the group (see `swift_taskGroup_attachChild`).
+  bool cancelled = isCancelled();
+  if (!unconditionally && cancelled) {
     // revert that add, it was meaningless
     auto o = status.fetch_sub(TaskGroupStatus::onePendingTask,
                               std::memory_order_relaxed);
@@ -790,7 +911,7 @@ TaskGroupStatus TaskGroupBase::statusAddPendingTaskAssumeRelaxed(bool unconditio
 
   SWIFT_TASK_GROUP_DEBUG_LOG(this, "addPending, after: %s", s.to_string(this).c_str());
 
-  return s;
+  return cancelled;
 }
 
 TaskGroupStatus TaskGroupBase::statusRemoveWaitingRelease() {
@@ -801,16 +922,26 @@ TaskGroupStatus TaskGroupBase::statusRemoveWaitingRelease() {
   return TaskGroupStatus{old};
 }
 
-bool TaskGroupBase::statusCancel() {
-  /// The cancelled bit is always the same, the first one, between all task group implementations:
-  const uint64_t cancelled = TaskGroupStatus::cancelled;
-  auto old = status.fetch_or(cancelled, std::memory_order_relaxed);
-  SWIFT_TASK_GROUP_DEBUG_LOG(
-      this, "statusCancel %s",
-      TaskGroupStatus{old | cancelled}.to_string(this).c_str());
+bool TaskGroupBase::statusCancel(size_t reason) {
+  // The first cancellation of the group decides its reason.
+  auto oldCancellation = cancellation.load(std::memory_order_relaxed);
+  auto newCancellation = ((reason & ReasonMask) << 1) | CancelledBit;
+  while (!(oldCancellation & CancelledBit)) {
+    if (cancellation.compare_exchange_weak(oldCancellation, newCancellation,
+                                           std::memory_order_relaxed,
+                                           std::memory_order_relaxed)) {
+      SWIFT_TASK_GROUP_DEBUG_LOG(this, "statusCancel %s",
+                                 statusString().c_str());
+      return false;
+    }
+  }
 
-  // return if the status was already cancelled before we flipped it or not
-  return old & cancelled;
+  // The group was already cancelled before.
+  return true;
+}
+
+size_t TaskGroupBase::getCancellationReason() const {
+  return (cancellation.load(std::memory_order_relaxed) >> 1) & ReasonMask;
 }
 
 /******************************************************************************/
@@ -1070,14 +1201,15 @@ static void _swift_taskGroup_initialize(ResultTypeInfo resultType, size_t rawGro
   assert(record->getKind() == swift::TaskStatusRecordKind::TaskGroup);
 
   // ok, now that the group actually is initialized: attach it to the task
-  addStatusRecordToSelf(record, [&](ActiveTaskStatus oldStatus, ActiveTaskStatus& newStatus) {
-    // If the task has already been cancelled, reflect that immediately in
-    // the group's status.
-    if (oldStatus.isCancelled()) {
-      impl->statusCancel();
-    }
-    return true;
-  });
+  addStatusRecordObservingCancellation(
+      swift_task_getCurrent(), record,
+      [&](std::optional<size_t> reason, ActiveTaskStatus &newStatus) {
+        // If the code that creates the group observes a cancellation of the
+        // task or of a scope, reflect that immediately in the group's status.
+        if (reason)
+          impl->statusCancel(*reason);
+        return true;
+      });
 }
 
 // =============================================================================
@@ -1177,8 +1309,12 @@ bool TaskGroup::isCancelled() {
   return asBaseImpl(this)->isCancelled();
 }
 
-bool TaskGroup::statusCancel() {
-  return asBaseImpl(this)->statusCancel();
+bool TaskGroup::statusCancel(size_t reason) {
+  return asBaseImpl(this)->statusCancel(reason);
+}
+
+size_t TaskGroup::getCancellationReason() {
+  return asBaseImpl(this)->getCancellationReason();
 }
 
 // =============================================================================
@@ -1395,7 +1531,7 @@ void DiscardingTaskGroup::offer(AsyncTask *completedTask, AsyncContext *context)
     // "All for one, one for all!" - any task failing must cause the group and all sibling tasks to be cancelled,
     // such that the discarding group can exit as soon as possible.
     auto parent = completedTask->childFragment()->getParent();
-    cancelAll(parent);
+    cancelAll(parent, /*unspecified=*/0);
 
     if (afterComplete.hasWaitingTask() && afterComplete.pendingTasks(this) == 0) {
       // We grab the waiting task while holding the group lock, because this
@@ -1817,12 +1953,14 @@ reevaluate_if_taskgroup_has_results:;
       assumed = TaskGroupStatus{assumedStatus};
       continue; // We raced with something, try again.
     }
-    SWIFT_TASK_DEBUG_LOG("poll, after CAS: %s", status.to_string().c_str());
+#if !SWIFT_CONCURRENCY_EMBEDDED
+    SWIFT_TASK_DEBUG_LOG("poll, after CAS: %s", statusString().c_str());
+#endif
 
     // We're going back to running the task, so if we suspended before,
     // we need to flag it as running again.
     if (hasSuspended) {
-      waitingTask->flagAsRunning();
+      waitingTask->resumeRunningAfterFailedSuspend();
     }
 
     // Success! We are allowed to poll.
@@ -1891,9 +2029,9 @@ reevaluate_if_taskgroup_has_results:;
     // Put the waiting task at the beginning of the wait queue.
     SWIFT_TASK_GROUP_DEBUG_LOG(
         this, "WATCH OUT, SET WAITER %p ONTO waitQueue.head = %p", waitingTask,
-        waitQueue.load(std::memory_order_relaxed));
+        authWaitingTask(waitQueue.load(std::memory_order_relaxed)));
     if (waitQueue.compare_exchange_weak(
-        waitHead, waitingTask,
+        waitHead, signWaitingTask(waitingTask),
         /*success*/ std::memory_order_release,
         /*failure*/ std::memory_order_acquire)) {
       // we must unlock before running the waiting task,
@@ -2038,9 +2176,47 @@ void TaskGroupBase::waitAll(SwiftError* bodyError, AsyncTask *waitingTask,
 
   // ==== 2) Add to wait queue -------------------------------------------------
 
-  // ---- 2.1) Discarding task group may need to story the bodyError before we park
-  if (bodyError && isDiscardingResults() && readyQueue.isEmpty()) {
+  // ---- 2.1) Discarding task group must store the bodyError before we park
+  if (bodyError && isDiscardingResults()) {
     auto discardingGroup = asDiscardingImpl(this);
+
+    // The body thrown error always "wins" over an error stored by a child task,
+    // so we must discard any error a child had stored before we got here.
+    //
+    // This is not merely an optimization: throwing out of the body cancels the
+    // group, which routinely wakes up a child that then fails as well. Whether
+    // that child's error lands in the readyQueue before or after we get here is
+    // a race, and the body error must win either way.
+    ReadyQueueItem storedErrorItem;
+    while (readyQueue.dequeue(storedErrorItem)) {
+      switch (storedErrorItem.getStatus()) {
+      case ReadyStatus::Error: {
+        // We only kept the failed child task around in order to keep its error
+        // alive; since the body error wins we can detach and release it right
+        // away, balancing the retain performed when it was enqueued.
+        auto storedErrorTask = storedErrorItem.getTask();
+        SWIFT_TASK_GROUP_DEBUG_LOG(this,
+                                   "waitAll, bodyError wins, discard stored "
+                                   "error of child task:%p",
+                                   storedErrorTask);
+        _swift_taskGroup_detachChild(asAbstract(this), storedErrorTask);
+        swift_release(storedErrorTask);
+        break;
+      }
+      case ReadyStatus::RawError:
+        // The only raw error a discarding group ever stores is a body error,
+        // i.e. this very error, which we are about to store again. We do not
+        // own it -- it is kept alive by the task running the group body.
+        assert(storedErrorItem.getRawError(discardingGroup) == bodyError &&
+               "discarding group stored a raw error other than the body error");
+        break;
+      default:
+        swift_Concurrency_fatalError(
+            0, "only errors can be stored by a discarding task group, yet it "
+               "wasn't an error!");
+      }
+    }
+
     auto readyItem = ReadyQueueItem::getRawError(discardingGroup, bodyError);
     SWIFT_TASK_GROUP_DEBUG_LOG(this, "enqueue %#" PRIxPTR, readyItem.storage);
     readyQueue.enqueue(readyItem);
@@ -2055,7 +2231,7 @@ void TaskGroupBase::waitAll(SwiftError* bodyError, AsyncTask *waitingTask,
   while (true) {
     // Put the waiting task at the beginning of the wait queue.
     if (waitQueue.compare_exchange_weak(
-        waitHead, waitingTask,
+        waitHead, signWaitingTask(waitingTask),
         /*success*/ std::memory_order_release,
         /*failure*/ std::memory_order_acquire)) {
       statusMarkWaitingAssumeRelease();
@@ -2117,17 +2293,29 @@ SWIFT_CC(swift)
 static void swift_taskGroup_cancelAllImpl(TaskGroup *group) {
   // TaskGroup is not a Sendable type, so this can only be called from the
   // owning task.
-  asBaseImpl(group)->cancelAll(swift_task_getCurrent());
+  asBaseImpl(group)->cancelAll(swift_task_getCurrent(), /*unspecified=*/0);
 }
 
-bool TaskGroupBase::cancelAll(AsyncTask *owningTask) {
-  SWIFT_TASK_DEBUG_LOG("cancel all tasks in group = %p", this);
+SWIFT_CC(swift)
+static void swift_taskGroup_cancelAllWithFlagsImpl(TaskGroup *group,
+                                                   size_t flags) {
+  // TaskGroup is not a Sendable type, so this can only be called from the
+  // owning task.
+  // The low 3 bits of `flags` carry `CancellationError.Reason`'s raw value;
+  // the remaining bits are reserved for future evolution and ignored here.
+  size_t reason = flags & 0b111;
+  asBaseImpl(group)->cancelAll(swift_task_getCurrent(), reason);
+}
+
+bool TaskGroupBase::cancelAll(AsyncTask *owningTask, size_t reason) {
+  SWIFT_TASK_DEBUG_LOG("cancel all tasks in group = %p (reason=%zu)",
+                       this, reason);
 
   // Flag the task group itself as cancelled.  If this was already
   // done, any existing child tasks should already have been cancelled,
   // and cancellation should automatically flow to any new child tasks,
   // so there's nothing else for us to do.
-  auto wasCancelledBefore = statusCancel();
+  auto wasCancelledBefore = statusCancel(reason);
   if (wasCancelledBefore) {
     return false;
   }
@@ -2135,7 +2323,7 @@ bool TaskGroupBase::cancelAll(AsyncTask *owningTask) {
   // Cancel all the child tasks.  TaskGroup is not a Sendable type,
   // so cancelAll() can only be called from the owning task.  This
   // satisfies the precondition on cancel_unlocked().
-  _swift_taskGroup_cancel_unlocked(asAbstract(this), owningTask);
+  _swift_taskGroup_cancel_unlocked(asAbstract(this), owningTask, reason);
 
   return true;
 }
@@ -2145,7 +2333,8 @@ static void swift_task_cancel_group_child_tasksImpl(TaskGroup *group) {
   // TaskGroup is not a Sendable type, and so this operation (which is not
   // currently exposed in the API) can only be called from the owning
   // task.  This satisfies the precondition on cancel_unlocked().
-  _swift_taskGroup_cancel_unlocked(group, swift_task_getCurrent());
+  _swift_taskGroup_cancel_unlocked(group, swift_task_getCurrent(),
+                                   /*unspecified=*/0);
 }
 
 // =============================================================================
@@ -2154,11 +2343,11 @@ static void swift_task_cancel_group_child_tasksImpl(TaskGroup *group) {
 SWIFT_CC(swift)
 static bool swift_taskGroup_addPendingImpl(TaskGroup *_group, bool unconditionally) {
   auto group = asBaseImpl(_group);
-  auto assumed = group->statusAddPendingTaskAssumeRelaxed(unconditionally);
-  SWIFT_TASK_DEBUG_LOG("add pending %s to group(%p), tasks pending = %d",
-                       unconditionally ? "unconditionally" : "",
-                       group, assumed.pendingTasks(group));
-  return !assumed.isCancelled();
+  bool cancelled = group->statusAddPendingTask(unconditionally);
+  SWIFT_TASK_DEBUG_LOG("add pending %s to group(%p), tasks pending = %llu",
+                       unconditionally ? "unconditionally" : "", group,
+                       group->statusLoadRelaxed().pendingTasks(group));
+  return !cancelled;
 }
 
 #define OVERRIDE_TASK_GROUP COMPATIBILITY_OVERRIDE

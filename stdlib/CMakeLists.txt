@@ -11,8 +11,13 @@ project(swift-stdlib LANGUAGES C CXX)
 # being built on Windows.  Since we know that we only support `clang-cl` as the
 # compiler for the runtime due to the use of the Swift calling convention, we
 # simply override the CMake behaviour unconditionally.
-set(CMAKE_INCLUDE_SYSTEM_FLAG_C "-Isystem")
-set(CMAKE_INCLUDE_SYSTEM_FLAG_CXX "-Isystem")
+if(CMAKE_SYSTEM_NAME STREQUAL "Windows" AND MSVC AND CLANG_C_COMPILER_ID MATCHES Clang)
+  set(CMAKE_INCLUDE_SYSTEM_FLAG_C "-imsvc ")
+  set(CMAKE_INCLUDE_SYSTEM_FLAG_CXX "-imsvc ")
+else()
+  set(CMAKE_INCLUDE_SYSTEM_FLAG_C "-Isystem")
+  set(CMAKE_INCLUDE_SYSTEM_FLAG_CXX "-Isystem")
+endif()
 
 # Add path for custom CMake modules.
 list(APPEND CMAKE_MODULE_PATH
@@ -28,6 +33,9 @@ endif()
 function(generate_windows_vfs_overlay)
   file(TO_CMAKE_PATH ${VCToolsInstallDir} VCToolsInstallDir)
   file(TO_CMAKE_PATH ${UniversalCRTSdkDir} UniversalCRTSdkDir)
+  file(TO_CMAKE_PATH ${WindowsSdkDir} WindowsSdkDir)
+  string(REGEX REPLACE "[/\\\\]+$" "" WindowsSDKVersion
+         "${WindowsSDKVersion}")
   configure_file("${PROJECT_SOURCE_DIR}/cmake/WindowsVFS.yaml.in"
                  "${CMAKE_CURRENT_BINARY_DIR}/windows-vfs-overlay.yaml"
                  @ONLY)
@@ -36,6 +44,8 @@ if(WINDOWS IN_LIST SWIFT_SDKS)
   generate_windows_vfs_overlay()
   file(TO_CMAKE_PATH "${CMAKE_CURRENT_BINARY_DIR}/windows-vfs-overlay.yaml"
        SWIFT_WINDOWS_VFS_OVERLAY)
+  set(SWIFT_WINDOWS_MODULE_MAP
+      "${WindowsSdkDir}/Include/${WindowsSDKVersion}/module.modulemap")
 endif()
 
 #
@@ -118,7 +128,7 @@ else()
   # everything and there are various places where we link runtime code with
   # code built by the host compiler. Disable sanitizers for the runtime for
   # now.
-  add_compile_options(-fno-sanitize=all)
+  add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-fno-sanitize=all>")
 endif()
 
 # Do not enforce checks for LLVM's ABI-breaking build settings.
@@ -199,7 +209,8 @@ function(swift_create_stdlib_targets name variant define_all_alias)
 endfunction()
 
 if("${SWIFT_CONCURRENCY_GLOBAL_EXECUTOR}" STREQUAL "singlethreaded"
-   AND NOT SWIFT_STDLIB_SINGLE_THREADED_CONCURRENCY)
+   AND NOT SWIFT_STDLIB_SINGLE_THREADED_CONCURRENCY
+   AND "${SWIFT_THREADING_PACKAGE}" STREQUAL "none")
   message(SEND_ERROR "Cannot enable the single-threaded global executor without enabling SWIFT_STDLIB_SINGLE_THREADED_CONCURRENCY")
 endif()
 
@@ -232,6 +243,8 @@ swift_create_stdlib_targets("swift-test-libexec" "" FALSE)
 # the clang resource directory symlink stops installing correctly.
 add_subdirectory(toolchain)
 add_subdirectory(public)
+set(EMBEDDED_STDLIB_TARGET_TRIPLES
+  "${EMBEDDED_STDLIB_TARGET_TRIPLES}" PARENT_SCOPE)
 if(SWIFT_STDLIB_BUILD_PRIVATE)
   add_subdirectory(private)
 endif()

@@ -127,14 +127,14 @@ findConvertToTernaryExpression(const ResolvedRangeInfo &Info) {
   IfStmt *If = nullptr;
 
   if (Info.ContainedNodes.size() == 1) {
-    if (auto S = Info.ContainedNodes[0].dyn_cast<Stmt *>())
+    if (auto S = dyn_cast<Stmt *>(Info.ContainedNodes[0]))
       If = dyn_cast<IfStmt>(S);
   }
 
   if (Info.ContainedNodes.size() == 2) {
-    if (auto D = Info.ContainedNodes[0].dyn_cast<Decl *>())
+    if (auto D = dyn_cast<Decl *>(Info.ContainedNodes[0]))
       Target.Binding = dyn_cast<PatternBindingDecl>(D);
-    if (auto S = Info.ContainedNodes[1].dyn_cast<Stmt *>())
+    if (auto S = dyn_cast<Stmt *>(Info.ContainedNodes[1]))
       If = dyn_cast<IfStmt>(S);
   }
 

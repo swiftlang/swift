@@ -18,25 +18,32 @@
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTPrinter.h"
 #include "swift/AST/AvailabilityDomain.h"
-#include "swift/AST/AvailabilityInference.h"
+#include "swift/AST/AvailabilityQuery.h"
+#include "swift/AST/ClangModuleLoader.h"
+#include "swift/AST/SemanticAttrs.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/Expr.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/IndexSubset.h"
+#include "swift/AST/Initializer.h"
 #include "swift/AST/LazyResolver.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/NameLookupRequests.h"
 #include "swift/AST/ParameterList.h"
+#include "swift/AST/ProtocolConformance.h"
+#include "swift/AST/SourceFile.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/AST/TypeRepr.h"
 #include "swift/AST/Types.h"
 #include "swift/Basic/Assertions.h"
+#include "swift/Basic/CodeGenerationModel.h"
 #include "swift/Basic/Defer.h"
 #include "swift/Basic/QuotedString.h"
 #include "swift/Strings.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringSwitch.h"
+#include "llvm/ADT/TinyPtrVector.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
 using namespace swift;
@@ -75,6 +82,7 @@ LLVM_ATTRIBUTE_USED StringRef swift::getDeclAttrKindID(DeclAttrKind kind) {
     return #CLASS;
 #include "swift/AST/DeclAttr.def"
   }
+  llvm_unreachable("covered switch");
 }
 
 StringRef swift::getAccessLevelSpelling(AccessLevel value) {
@@ -239,6 +247,114 @@ void DifferentiableTypeAttr::printImpl(ASTPrinter &printer,
   printer.printStructurePost(PrintStructureKind::BuiltinAttribute);
 }
 
+void LifetimeTypeAttr::printImpl(ASTPrinter &printer,
+                                 const PrintOptions &options) const {
+  printer.callPrintStructurePre(PrintStructureKind::BuiltinAttribute);
+  printer.printAttrName("@_lifetime");
+  printer << entry->getString();
+  printer.printStructurePost(PrintStructureKind::BuiltinAttribute);
+}
+
+ScopedTypeAttr::ScopedTypeAttr(SourceLoc atLoc, SourceLoc kwLoc,
+                               SourceRange parens,
+                               ArrayRef<ScopeRestrictionRepr> restrictions)
+    : SimpleTypeAttr(atLoc, kwLoc, parens) {
+  Bits.ScopedTypeAttr.NumRestrictions = restrictions.size();
+  ASSERT(Bits.ScopedTypeAttr.NumRestrictions == restrictions.size());
+  llvm::uninitialized_copy(restrictions, getTrailingObjects());
+}
+
+ScopedTypeAttr *
+ScopedTypeAttr::create(const ASTContext &ctx, SourceLoc atLoc, SourceLoc kwLoc,
+                       SourceRange parens,
+                       ArrayRef<ScopeRestrictionRepr> restrictions) {
+  ASSERT(!restrictions.empty());
+  void *mem =
+      ctx.Allocate(totalSizeToAlloc<ScopeRestrictionRepr>(restrictions.size()),
+                   alignof(ScopedTypeAttr));
+  return new (mem) ScopedTypeAttr(atLoc, kwLoc, parens, restrictions);
+}
+
+static void printScopeName(ASTPrinter &printer, Identifier name) {
+  if (name.is("immortal"))
+    printer << "`immortal`";
+  else
+    printer.printName(name, PrintNameContext::Attribute);
+}
+
+static void printScope(ASTPrinter &printer, ScopeRepr scope) {
+  switch (scope.getKind()) {
+  case ScopeRepr::Kind::ScopeName:
+    printScopeName(printer, scope.getScopeName().getIdentifier());
+    return;
+  case ScopeRepr::Kind::AccessedValue:
+    printer << "&";
+    printScopeName(printer, scope.getAccessedValue());
+    return;
+  case ScopeRepr::Kind::Self:
+    printer << "self";
+    return;
+  case ScopeRepr::Kind::AccessedSelf:
+    printer << "&self";
+    return;
+  case ScopeRepr::Kind::Immortal:
+    printer << "immortal";
+    return;
+  }
+  llvm_unreachable("unhandled kind");
+}
+
+static void printScopeParams(ASTPrinter &printer,
+                             ArrayRef<Located<ScopeName>> params) {
+  printer.printAttrName("@_scopeParams");
+  printer << "(";
+  interleave(
+      params,
+      [&](Located<ScopeName> param) {
+        printScopeName(printer, param.Item.getIdentifier());
+      },
+      [&] { printer << ", "; });
+  printer << ")";
+}
+
+void ScopedTypeAttr::printImpl(ASTPrinter &printer,
+                               const PrintOptions &options) const {
+  printer.callPrintStructurePre(PrintStructureKind::BuiltinAttribute);
+  printer.printAttrName("@_scoped");
+  printer << "(";
+  interleave(
+      getRestrictions(),
+      [&](const ScopeRestrictionRepr &restriction) {
+        if (auto label = restriction.getLabel()) {
+          printer.printName(label->Item.getIdentifier(),
+                            PrintNameContext::Attribute);
+          printer << ": ";
+        }
+
+        printScope(printer, restriction.getScope());
+      },
+      [&] { printer << ", "; });
+  printer << ")";
+  printer.printStructurePost(PrintStructureKind::BuiltinAttribute);
+}
+
+void AccessScopeTypeAttr::printImpl(ASTPrinter &printer,
+                                    const PrintOptions &options) const {
+  printer.callPrintStructurePre(PrintStructureKind::BuiltinAttribute);
+  printer.printAttrName("@_accessScope");
+  printer << "(";
+  printScope(printer, getScope());
+  printer << ")";
+  printer.printStructurePost(PrintStructureKind::BuiltinAttribute);
+}
+
+void ScopeParamsTypeAttr::printImpl(ASTPrinter &printer,
+                                    const PrintOptions &options) const {
+  printer.callPrintStructurePre(PrintStructureKind::BuiltinAttribute);
+  printScopeParams(printer, getParamList()->getParams());
+  printer.printStructurePost(PrintStructureKind::BuiltinAttribute);
+}
+
 void ConventionTypeAttr::printImpl(ASTPrinter &printer,
                                    const PrintOptions &options) const {
   printer.callPrintStructurePre(PrintStructureKind::BuiltinAttribute);
@@ -265,7 +381,7 @@ void OpenedTypeAttr::printImpl(ASTPrinter &printer,
                                const PrintOptions &options) const {
   printer.callPrintStructurePre(PrintStructureKind::BuiltinAttribute);
   printer.printAttrName("@opened");
-  printer << "(\"" << getUUID() << "\"";
+  printer << "(" << getID();
   if (auto constraintType = getConstraintType()) {
     printer << ", ";
     constraintType->print(printer, options);
@@ -278,7 +394,7 @@ void PackElementTypeAttr::printImpl(ASTPrinter &printer,
                                     const PrintOptions &options) const {
   printer.callPrintStructurePre(PrintStructureKind::BuiltinAttribute);
   printer.printAttrName("@pack_element");
-  printer << "(\"" << getUUID() << "\")";
+  printer << "(" << getID() << ")";
   printer.printStructurePost(PrintStructureKind::BuiltinAttribute);
 }
 
@@ -291,16 +407,39 @@ const char *IsolatedTypeAttr::getIsolationKindName(IsolationKind kind) {
 
 void IsolatedTypeAttr::printImpl(ASTPrinter &printer,
                                  const PrintOptions &options) const {
-  // Suppress the attribute if requested.
-  switch (getIsolationKind()) {
-  case IsolationKind::Dynamic:
-    if (options.SuppressIsolatedAny) return;
-    break;
-  }
-
   printer.callPrintStructurePre(PrintStructureKind::BuiltinAttribute);
   printer.printAttrName("@isolated");
   printer << "(" << getIsolationKindName() << ")";
+  printer.printStructurePost(PrintStructureKind::BuiltinAttribute);
+}
+
+const char *
+swift::getExecutionSemanticsAttrSpelling(ExecutionSemantics semantics) {
+  switch (semantics) {
+  case ExecutionSemantics::AtMostOnce:
+    return "@callable(once)";
+  case ExecutionSemantics::Once:
+    return "@once";
+  }
+  llvm_unreachable("bad kind");
+}
+
+const DeclAttribute *
+swift::getExecutionSemanticsAttr(const DeclAttributes &attrs,
+                                 const SourceManager &SM) {
+  const DeclAttribute *once = attrs.getAttribute<OnceAttr>();
+  const DeclAttribute *callable = attrs.getAttribute<CallableAttr>();
+  if (!once || !callable)
+    return once ? once : callable;
+  return SM.isBefore(callable->getLocation(), once->getLocation()) ? callable
+                                                                   : once;
+}
+
+void CallableTypeAttr::printImpl(ASTPrinter &printer,
+                                 const PrintOptions &options) const {
+  printer.callPrintStructurePre(PrintStructureKind::BuiltinAttribute);
+  printer.printAttrName(
+      getExecutionSemanticsAttrSpelling(ExecutionSemantics::AtMostOnce));
   printer.printStructurePost(PrintStructureKind::BuiltinAttribute);
 }
 
@@ -356,6 +495,16 @@ bool DeclAttribute::canAttributeAppearOnDeclKind(DeclAttrKind DAK, DeclKind DK) 
   llvm_unreachable("bad DeclKind");
 }
 
+void DeclAttribute::attachToDecl(Decl *D) {
+  ASSERT(D);
+  switch (getKind()) {
+#define DECL_ATTR(_, CLASS, ...)                                               \
+  case DeclAttrKind::CLASS:                                                    \
+    return static_cast<CLASS##Attr *>(this)->attachToDeclImpl(D);
+#include "swift/AST/DeclAttr.def"
+  }
+}
+
 // Ensure that every DeclAttribute subclass implements its own CloneAttr.
 static void checkDeclAttributeClones() {
 #define DECL_ATTR(_,CLASS,...) \
@@ -371,6 +520,7 @@ DeclAttribute *DeclAttribute::clone(ASTContext &ctx) const {
   case DeclAttrKind::CLASS: return static_cast<const CLASS##Attr *>(this)->clone(ctx);
 #include "swift/AST/DeclAttr.def"
   }
+  llvm_unreachable("covered switch");
 }
 
 bool DeclAttribute::canClone() const {
@@ -382,6 +532,7 @@ bool DeclAttribute::canClone() const {
     return static_cast<const CLASS##Attr *>(this)->canClone();
 #include "swift/AST/DeclAttr.def"
   }
+  llvm_unreachable("covered switch");
 }
 
 // Ensure that every DeclAttribute subclass implements its own isEquivalent().
@@ -403,6 +554,7 @@ bool DeclAttribute::isEquivalent(const DeclAttribute *other, Decl *attachedTo) c
                 static_cast<const CLASS##Attr *>(other), attachedTo);
 #include "swift/AST/DeclAttr.def"
   }
+  llvm_unreachable("covered switch");
 }
 
 const BackDeployedAttr *
@@ -421,8 +573,9 @@ DeclAttributes::getBackDeployed(const ASTContext &ctx,
 
     // We have an attribute that is active for the platform, but
     // is it more specific than our current best?
-    if (!bestAttr || inheritsAvailabilityFromPlatform(
-                         backDeployedAttr->Platform, bestAttr->Platform)) {
+    if (!bestAttr ||
+        inheritsAvailabilityFromPlatform(backDeployedAttr->getPlatform(),
+                                         bestAttr->getPlatform())) {
       bestAttr = backDeployedAttr;
     }
   }
@@ -485,12 +638,18 @@ isShortFormAvailabilityImpliedByOther(SemanticAvailableAttr Attr,
   assert(isShortAvailable(Attr));
 
   auto platform = Attr.getDomain().getPlatformKind();
+  if (!platform)
+    return false;
+
   for (auto other : Others) {
     auto otherPlatform = other.getDomain().getPlatformKind();
     if (platform == otherPlatform)
       continue;
 
-    if (!inheritsAvailabilityFromPlatform(platform, otherPlatform))
+    if (!otherPlatform)
+      continue;
+
+    if (!inheritsAvailabilityFromPlatform(*platform, *otherPlatform))
       continue;
 
     if (Attr.getIntroduced() == other.getIntroduced())
@@ -557,8 +716,8 @@ static void printShortFormBackDeployed(ArrayRef<const DeclAttribute *> Attrs,
     if (!isFirst)
       Printer << ", ";
     auto *attr = cast<BackDeployedAttr>(DA);
-    Printer << platformString(attr->Platform) << " "
-            << attr->Version.getAsString();
+    Printer << platformString(attr->getPlatform()) << " "
+            << attr->getVersion().getAsString();
     isFirst = false;
   }
   Printer << ")";
@@ -771,9 +930,9 @@ static std::optional<PlatformKind> referencedPlatform(const DeclAttribute *attr,
     }
     return std::nullopt;
   case DeclAttrKind::BackDeployed:
-    return static_cast<const BackDeployedAttr *>(attr)->Platform;
+    return static_cast<const BackDeployedAttr *>(attr)->getPlatform();
   case DeclAttrKind::OriginallyDefinedIn:
-    return static_cast<const OriginallyDefinedInAttr *>(attr)->Platform;
+    return static_cast<const OriginallyDefinedInAttr *>(attr)->getPlatform();
   default:
     return std::nullopt;
   }
@@ -811,8 +970,19 @@ void DeclAttributes::print(ASTPrinter &Printer, const PrintOptions &Options,
   AttributeVector modifiers;
   bool libraryLevelAPI =
       D && D->getASTContext().LangOpts.LibraryLevel == LibraryLevel::API;
+  auto *SF = D ? D->getDeclContext()->getParentSourceFile() : nullptr;
 
   for (auto DA : llvm::reverse(FlattenedAttrs)) {
+    AttributeVector &which = DA->isDeclModifier() ? modifiers :
+                             isa<BackDeployedAttr>(DA) ? backDeployedAttributes :
+                             DA->isLongAttribute() ? longAttributes :
+                             attributes;
+
+    if (Options.alwaysIncludeAttrKind(DA->getKind())) {
+      which.push_back(DA);
+      continue;
+    }
+
     // Don't skip implicit custom attributes. Custom attributes like global
     // actor isolation have critical semantic meaning and should never be
     // suppressed. Other custom attrs that can be suppressed, like macros,
@@ -836,7 +1006,7 @@ void DeclAttributes::print(ASTPrinter &Printer, const PrintOptions &Options,
     // a macro.
     if (Options.SuppressExpandedMacros) {
       if (auto customAttr = dyn_cast<CustomAttr>(DA)) {
-        if (D->getResolvedMacro(const_cast<CustomAttr *>(customAttr)))
+        if (customAttr->getResolvedMacro())
           continue;
       }
     }
@@ -855,22 +1025,38 @@ void DeclAttributes::print(ASTPrinter &Printer, const PrintOptions &Options,
       if (!semanticAttr)
         continue;
 
+      // In the public interfaces of -library-level=api modules, skip @available
+      // attributes that refer to domains imported from @_spiOnly modules.
+      if (Options.printPublicInterface() && libraryLevelAPI) {
+        if (auto *domainDecl = semanticAttr->getDomain().getDecl()) {
+          if (SF->getRestrictedImportKind(domainDecl->getModuleContext()) ==
+              RestrictedImportKind::SPIOnly)
+            continue;
+        }
+      }
+
       if (isShortAvailable(*semanticAttr)) {
         if (semanticAttr->isSwiftLanguageModeSpecific())
           swiftVersionAvailableAttribute.emplace(*semanticAttr);
         else if (semanticAttr->isPackageDescriptionVersionSpecific())
           packageDescriptionVersionAvailableAttribute.emplace(*semanticAttr);
-        else
-          shortAvailableAttributes.push_back(*semanticAttr);
+        else {
+          // Separate attributes can specify the same domain, but a combined
+          // short-form attribute must mention each domain only once. Preserve
+          // the strongest introduction requirement when coalescing them.
+          auto existing = llvm::find_if(shortAvailableAttributes, [&](auto attr) {
+            return attr.getDomain() == semanticAttr->getDomain();
+          });
+          if (existing == shortAvailableAttributes.end())
+            shortAvailableAttributes.push_back(*semanticAttr);
+          else if (existing->getIntroduced() < semanticAttr->getIntroduced())
+            *existing = *semanticAttr;
+        }
 
         continue;
       }
     }
 
-    AttributeVector &which = DA->isDeclModifier() ? modifiers :
-                             isa<BackDeployedAttr>(DA) ? backDeployedAttributes :
-                             DA->isLongAttribute() ? longAttributes :
-                             attributes;
     which.push_back(DA);
   }
 
@@ -973,7 +1159,7 @@ static void printAvailableAttr(const Decl *D, const SemanticAvailableAttr &Attr,
   // attributes that are universally unavailable in Swift, we must print them
   // as universally unavailable instead.
   // FIXME: Reconsider this, it's a weird special case.
-  if (Domain.isSwiftLanguage() && Attr.isUnconditionallyUnavailable())
+  if (Domain.isSwiftLanguageMode() && Attr.isUnconditionallyUnavailable())
     Printer << "*";
   else
     Printer << Domain.getNameForAttributePrinting();
@@ -1015,7 +1201,8 @@ static void printAvailableAttr(const Decl *D, const SemanticAvailableAttr &Attr,
   if (!Attr.getMessage().empty()) {
     Printer << ", message: ";
     Printer.printEscapedStringLiteral(Attr.getMessage());
-  } else if (Domain.isSwiftLanguage() && Attr.isUnconditionallyUnavailable())
+  } else if (Domain.isSwiftLanguageMode() &&
+             Attr.isUnconditionallyUnavailable())
     Printer << ", message: \"Not available in Swift\"";
 }
 
@@ -1039,24 +1226,28 @@ bool DeclAttribute::printImpl(ASTPrinter &Printer, const PrintOptions &Options,
   case DeclAttrKind::Override: {
     if (!Options.IsForSwiftInterface)
       break;
-    // When we are printing Swift interface, we have to skip the override keyword
-    // if the overridden decl is invisible from the interface. Otherwise, an error
-    // will occur while building the Swift module because the overriding decl
-    // doesn't override anything.
-    // We couldn't skip every `override` keywords because they change the
-    // ABI if the overridden decl is also publicly visible.
-    // For public-override-internal case, having `override` doesn't have ABI
-    // implication. Thus we can skip them.
+    // Skip printing 'override' if it would result in a broken swiftinterface.
+    // For example, 'override' should be suppressed if the base decl is internal
+    // or if the base decl is SPI and the public swiftinterface is being
+    // printed.
     if (auto *VD = dyn_cast<ValueDecl>(D)) {
       if (auto *BD = VD->getOverriddenDecl()) {
         // If the overridden decl won't be printed, printing override will fail
-        // the build of the interface file.
-        if (!Options.shouldPrint(BD))
+        // the build of the interface file. The exception is a member of an
+        // `@objc @implementation` extension: it's deliberately omitted from
+        // the interface because it's already visible through the imported
+        // Objective-C header, so the override is still resolvable there.
+        auto *overriddenExt = dyn_cast<ExtensionDecl>(BD->getDeclContext());
+        bool overriddenIsObjCImpl =
+            overriddenExt && overriddenExt->isObjCImplementation() &&
+            BD->isObjC();
+        if (!overriddenIsObjCImpl && !Options.shouldPrint(BD))
           return false;
         if (!BD->hasClangNode() &&
             !BD->getFormalAccessScope(VD->getDeclContext(),
-                                      /*treatUsableFromInlineAsPublic*/ true)
-                 .isPublic()) {
+                                      /*treatUsableFromInlineAsPublic=*/true,
+                                      /*ignoreImportAccessLevel=*/true)
+                 .isPublicOrPackage()) {
           return false;
         }
       }
@@ -1069,7 +1260,7 @@ bool DeclAttribute::printImpl(ASTPrinter &Printer, const PrintOptions &Options,
             D->getResolvedCustomAttrType(const_cast<CustomAttr *>(attr))) {
       // Print custom attributes only if the attribute decl is accessible.
       // FIXME: rdar://85477478 They should be rejected.
-      if (auto attrDecl = type->getNominalOrBoundGenericNominal()) {
+      if (auto attrDecl = type->getNominalDecl()) {
         if (attrDecl->getFormalAccess() < Options.AccessFilter) {
           return false;
         }
@@ -1091,13 +1282,6 @@ bool DeclAttribute::printImpl(ASTPrinter &Printer, const PrintOptions &Options,
     }
     break;
   }
-  case DeclAttrKind::OriginallyDefinedIn: {
-    auto Attr = cast<OriginallyDefinedInAttr>(this);
-    auto Name = D->getDeclContext()->getParentModule()->getName().str();
-    if (Options.IsForSwiftInterface && Attr->ManglingModuleName == Name)
-      return false;
-    break;
-  }
   default:
     break;
   }
@@ -1114,8 +1298,10 @@ bool DeclAttribute::printImpl(ASTPrinter &Printer, const PrintOptions &Options,
   case DeclAttrKind::AccessControl:
   case DeclAttrKind::ReferenceOwnership:
   case DeclAttrKind::Effects:
+  case DeclAttrKind::Export:
   case DeclAttrKind::Optimize:
   case DeclAttrKind::Exclusivity:
+  case DeclAttrKind::Unsafe:
   case DeclAttrKind::NonSendable:
   case DeclAttrKind::ObjCImplementation:
     if (getKind() == DeclAttrKind::Effects &&
@@ -1133,7 +1319,24 @@ bool DeclAttribute::printImpl(ASTPrinter &Printer, const PrintOptions &Options,
       // Don't print into SIL. Necessary bits have already been generated.
       return false;
     } else {
-      Printer.printSimpleAttr(getAttrName(), /*needAt=*/true);
+      auto attrName = getAttrName();
+      if (getKind() == DeclAttrKind::Inline &&
+          cast<InlineAttr>(this)->getKind() == InlineKind::Always &&
+          Options.SuppressInlineAlways) {
+        attrName = "inline(__always)";
+        Printer.printSimpleAttr(attrName, /*needAt=*/true);
+        Printer << ' ';
+        // Add @inlinable
+        Printer.printSimpleAttr("inlinable", /*needAt=*/true);
+      } else if (getKind() == DeclAttrKind::Unsafe &&
+                 cast<UnsafeAttr>(this)->isAlways() &&
+                 Options.SuppressUnsafeAlways) {
+        // Older compilers don't understand the argument, and plain '@unsafe'
+        // is the closest approximation they can check.
+        Printer.printSimpleAttr("unsafe", /*needAt=*/true);
+      } else {
+        Printer.printSimpleAttr(attrName, /*needAt=*/true);
+      }
     }
     return true;
 
@@ -1166,7 +1369,15 @@ bool DeclAttribute::printImpl(ASTPrinter &Printer, const PrintOptions &Options,
   switch (getKind()) {
   case DeclAttrKind::Semantics:
     Printer.printAttrName("@_semantics");
-    Printer << "(\"" << cast<SemanticsAttr>(this)->Value << "\")";
+    {
+      StringRef value = cast<SemanticsAttr>(this)->Value;
+      // Older compilers don't understand the kind of an OS version query
+      // function.
+      if (Options.SuppressOSVersionQueryKind &&
+          parseOSVersionQuerySemanticsAttr(value))
+        value = semantics::AVAILABILITY_OSVERSION;
+      Printer << "(\"" << value << "\")";
+    }
     break;
 
   case DeclAttrKind::Alignment:
@@ -1195,13 +1406,15 @@ bool DeclAttribute::printImpl(ASTPrinter &Printer, const PrintOptions &Options,
     Printer.printAttrName("@_originallyDefinedIn");
     Printer << "(module: ";
     auto Attr = cast<OriginallyDefinedInAttr>(this);
-    Printer << "\"" << Attr->ManglingModuleName;
-    ASSERT(!Attr->ManglingModuleName.empty());
-    ASSERT(!Attr->LinkerModuleName.empty());
-    if (Attr->LinkerModuleName != Attr->ManglingModuleName)
-      Printer << ";" << Attr->LinkerModuleName;
-    Printer << "\", " << platformString(Attr->Platform) << " " <<
-      Attr->MovedVersion.getAsString();
+    auto ManglingModuleName = Attr->getManglingModuleName();
+    auto LinkerModuleName = Attr->getLinkerModuleName();
+    Printer << "\"" << ManglingModuleName;
+    ASSERT(!ManglingModuleName.empty());
+    ASSERT(!LinkerModuleName.empty());
+    if (LinkerModuleName != ManglingModuleName)
+      Printer << ";" << LinkerModuleName;
+    Printer << "\", " << platformString(Attr->getPlatform()) << " "
+            << Attr->getMovedVersion().getAsString();
     Printer << ")";
     break;
   }
@@ -1239,9 +1452,28 @@ bool DeclAttribute::printImpl(ASTPrinter &Printer, const PrintOptions &Options,
     break;
   }
 
-  case DeclAttrKind::CDecl:
-    Printer << "@_cdecl(\"" << cast<CDeclAttr>(this)->Name << "\")";
+  case DeclAttrKind::CDecl: {
+    auto Attr = cast<CDeclAttr>(this);
+    if (Attr->Underscored || Options.SuppressCAttribute) {
+      auto name = cast<CDeclAttr>(this)->Name;
+      if (name.empty() && isa<ValueDecl>(D))
+        name = cast<ValueDecl>(D)->getBaseIdentifier().str();
+      Printer << "@_cdecl(\"" << name << "\")";
+    } else {
+      Printer << "@c";
+      if (!Attr->Name.empty())
+        Printer << "(" << cast<CDeclAttr>(this)->Name << ")";
+    }
     break;
+  }
+
+  case DeclAttrKind::CxxDecl: {
+    auto Attr = cast<CxxDeclAttr>(this);
+    Printer << "@cxx";
+    if (!Attr->Name.empty())
+      Printer << "(" << identifierEscapingIfNeeded(Attr->Name) << ")";
+    break;
+  }
 
   case DeclAttrKind::Expose: {
     Printer.printAttrName("@_expose");
@@ -1252,6 +1484,9 @@ bool DeclAttribute::printImpl(ASTPrinter &Printer, const PrintOptions &Options,
       break;
     case ExposureKind::Cxx:
       Printer << "(Cxx";
+      break;
+    case ExposureKind::NotCxx:
+      Printer << "(!Cxx";
       break;
     }
     if (!cast<ExposeAttr>(this)->Name.empty())
@@ -1282,10 +1517,94 @@ bool DeclAttribute::printImpl(ASTPrinter &Printer, const PrintOptions &Options,
     break;
   }
 
-  case DeclAttrKind::Section:
-    Printer.printAttrName("@_section");
-    Printer << "(\"" << cast<SectionAttr>(this)->Name << "\")";
+  case DeclAttrKind::Section: {
+    Printer.printAttrName("@section");
+    auto sectionAttr = cast<SectionAttr>(this);
+    if (sectionAttr->isDefault())
+      Printer << "(default)";
+    else
+      Printer << "(\"" << *sectionAttr->Name << "\")";
     break;
+  }
+
+  case DeclAttrKind::TailAllocated: {
+    auto *attr = cast<TailAllocatedAttr>(this);
+    Printer.printAttrName("@_tailAllocated");
+    Printer << "(counts: " << attr->getCountsName();
+    auto types = attr->getTypes();
+    auto reprs = attr->getTypeReprs();
+    for (unsigned i = 0, e = types.size(); i != e; ++i) {
+      Printer << (i == 0 ? ", types: " : ", ");
+      if (types[i])
+        types[i].print(Printer, Options);
+      else
+        reprs[i]->print(Printer, Options);
+    }
+    Printer << ")";
+    break;
+  }
+
+  case DeclAttrKind::Target: {
+    Printer.printAttrName("@_target");
+    Printer << "(\"" << cast<TargetAttr>(this)->Value << "\")";
+    break;
+  }
+
+  case DeclAttrKind::Diagnose: {
+    auto diagnoseAttr = cast<DiagnoseAttr>(this);
+    Printer.printAttrName("@diagnose(");
+
+    auto &diagGroupInfo = getDiagGroupInfoByID(diagnoseAttr->DiagnosticGroupID);
+    Printer.printText(diagGroupInfo.name);
+    Printer << ", ";
+    switch (cast<DiagnoseAttr>(this)->DiagnosticBehavior) {
+      case WarningGroupBehavior::None:
+      case WarningGroupBehavior::AsWarning:
+        Printer << "as: warning";
+        break;
+      case WarningGroupBehavior::AsError:
+        Printer << "as: error";
+        break;
+      case WarningGroupBehavior::Ignored:
+        Printer << "as: ignored";
+        break;
+    }
+    if (cast<DiagnoseAttr>(this)->Reason) {
+      Printer << ", \"" << *(cast<DiagnoseAttr>(this)->Reason) << "\"";
+    }
+    Printer <<")";
+  }
+  break;
+
+  case DeclAttrKind::COM: {
+    const auto *Attr = cast<COMAttr>(this);
+    Printer.printAttrName("@com");
+    if (!Attr->IID.empty()) {
+      Printer << "(interface: \"" << Attr->IID << "\")";
+    } else if (!Attr->CLSID->empty()) {
+      Printer << "(implementation: \"" << Attr->CLSID.value()
+              << "\", threading: .";
+      switch (Attr->getThreadingModel()) {
+      case COMThreadingModel::Single:
+        Printer << "single";
+        break;
+      case COMThreadingModel::Apartment:
+        Printer << "apartment";
+        break;
+      case COMThreadingModel::Free:
+        Printer << "free";
+        break;
+      case COMThreadingModel::Both:
+        Printer << "both";
+        break;
+      case COMThreadingModel::Neutral:
+        Printer << "neutral";
+        break;
+      }
+      Printer << ")";
+    }
+    break;
+  }
 
   case DeclAttrKind::ObjC: {
     Printer.printAttrName("@objc");
@@ -1320,8 +1639,9 @@ bool DeclAttribute::printImpl(ASTPrinter &Printer, const PrintOptions &Options,
 
     Printer << "@" << getAttrName() << "(";
 
-    // The non-underscored @specialize attribute currently does not support
-    // parameters so lets not print them.
+    // The non-underscored @specialized attribute only supports 'exported'.
+    if (attr->isPublic() && attr->isExported())
+      Printer << "exported: true, ";
     if (!attr->isPublic()) {
       auto exported = attr->isExported() ? "true" : "false";
       auto kind = attr->isPartialSpecialization() ? "partial" : "full";
@@ -1352,11 +1672,11 @@ bool DeclAttribute::printImpl(ASTPrinter &Printer, const PrintOptions &Options,
       }
     }
     SmallVector<Requirement, 4> requirementsScratch;
-    auto *FnDecl = dyn_cast_or_null<AbstractFunctionDecl>(D);
-    auto specializedSig = attr->getSpecializedSignature(FnDecl);
+    auto *GC = D->getAsGenericContext();
+    auto specializedSig = attr->getSpecializedSignature(D);
     auto requirements = specializedSig.getRequirements();
-    if (FnDecl && FnDecl->getGenericSignature()) {
-      auto genericSig = FnDecl->getGenericSignature();
+    if (GC && GC->getGenericSignature()) {
+      auto genericSig = GC->getGenericSignature();
 
       if (auto sig = specializedSig) {
         requirementsScratch = sig.requirementsNotSatisfiedBy(genericSig);
@@ -1443,14 +1763,8 @@ bool DeclAttribute::printImpl(ASTPrinter &Printer, const PrintOptions &Options,
   }
 
   case DeclAttrKind::Custom: {
-    Printer.callPrintNamePre(PrintNameContext::Attribute);
-    Printer << "@";
     auto *attr = cast<CustomAttr>(this);
-    if (auto type = attr->getType())
-      type.print(Printer, Options);
-    else
-      attr->getTypeRepr()->print(Printer, Options);
-    Printer.printNamePost(PrintNameContext::Attribute);
+    attr->printCustomAttr(Printer, Options);
     break;
   }
 
@@ -1517,8 +1831,8 @@ bool DeclAttribute::printImpl(ASTPrinter &Printer, const PrintOptions &Options,
     Printer.printAttrName("@backDeployed");
     Printer << "(before: ";
     auto Attr = cast<BackDeployedAttr>(this);
-    Printer << platformString(Attr->Platform) << " " <<
-      Attr->Version.getAsString();
+    Printer << platformString(Attr->getPlatform()) << " "
+            << Attr->getVersion().getAsString();
     Printer << ")";
     break;
   }
@@ -1639,6 +1953,31 @@ bool DeclAttribute::printImpl(ASTPrinter &Printer, const PrintOptions &Options,
     break;
   }
 
+  case DeclAttrKind::PreInverseGenerics: {
+    auto *attr = cast<PreInverseGenericsAttr>(this);
+    Type exceptTy = attr->getResolvedExceptType(D);
+    auto *pct = exceptTy->castTo<ProtocolCompositionType>();
+
+    // To avoid condfails during Span<~Escapable> adoption, emit
+    // `@_preInverseGenericsExceptCopyable` instead of
+    // `@_preInverseGenerics(except: ~Copyable)`.
+    if (pct->getInverses() ==
+        InvertibleProtocolSet({InvertibleProtocolKind::Copyable})) {
+      Printer.printAttrName("@_preInverseGenericsExceptCopyable");
+      break;
+    }
+
+    Printer.printAttrName("@_preInverseGenerics");
+    // Avoid printing `@_preInverseGenerics(except: Any)` despite that being the
+    // meaning of the no-arg version. It's rejected as it can confuse people.
+    if (exceptTy->getCanonicalType() != D->getASTContext().TheAnyType) {
+      Printer << "(except: ";
+      exceptTy.print(Printer, Options);
+      Printer << ")";
+    }
+    break;
+  }
+
   case DeclAttrKind::RawLayout: {
     auto *attr = cast<RawLayoutAttr>(this);
     Printer.printAttrName("@_rawLayout");
@@ -1658,6 +1997,8 @@ bool DeclAttribute::printImpl(ASTPrinter &Printer, const PrintOptions &Options,
     } else {
       llvm_unreachable("unhandled @_rawLayout form");
     }
+    if (attr->shouldMoveAsLikeType())
+      Printer << ", movesAsLike";
     Printer << ")";
     break;
   }
@@ -1688,6 +2029,11 @@ bool DeclAttribute::printImpl(ASTPrinter &Printer, const PrintOptions &Options,
     break;
   }
 
+  case DeclAttrKind::ScopeParams:
+    printScopeParams(Printer,
+                     cast<ScopeParamsAttr>(this)->getParamList()->getParams());
+    break;
+
   case DeclAttrKind::Lifetime: {
     auto *attr = cast<LifetimeAttr>(this);
     if (!attr->isUnderscored() || Options.SuppressLifetimes) {
@@ -1710,6 +2056,21 @@ bool DeclAttribute::printImpl(ASTPrinter &Printer, const PrintOptions &Options,
     if (abiDecl) {
       PrintOptions::OverrideScope scope(Options);
 
+      // The counterpart borrows its implementation info from its API
+      // counterpart, so print it the way it was written: with its own
+      // introducer and without accessors.
+      OVERRIDE_PRINT_OPTION(scope, PrintPropertyAccessors, false);
+      OVERRIDE_PRINT_OPTION(scope, PrintSubscriptAccessors, false);
+      OVERRIDE_PRINT_OPTION(scope, InferPropertyIntroducerFromAccessors, false);
+      OVERRIDE_PRINT_OPTION(scope, PrintPatternBindingIntroducerAsWritten,
+                            true);
+
+      // The counterpart is always printed inside its API counterpart's
+      // declaration, so never qualify its name with its type, as generated
+      // interfaces would otherwise do: `@abi(func S.foo())`.
+      OVERRIDE_PRINT_OPTION(scope, ShouldQualifyNestedDeclarations,
+                            PrintOptions::QualifyNestedDeclarations::Never);
+
       // Don't print any attributes marked with `ForbiddenInABIAttr`.
       // (Reminder: There is manual logic in `PrintAST::printAttributes()`
       // to handle non-ABI attributes when `PrintImplicitAttrs` is set.)
@@ -1731,6 +2092,24 @@ bool DeclAttribute::printImpl(ASTPrinter &Printer, const PrintOptions &Options,
 
     break;
   }
+
+  case DeclAttrKind::Nonexhaustive: {
+    auto *attr = cast<NonexhaustiveAttr>(this);
+    Printer << "@nonexhaustive";
+    switch (attr->getMode()) {
+    case NonexhaustiveMode::Error:
+      break;
+    case NonexhaustiveMode::Warning:
+      Printer << "(warn)";
+      break;
+    }
+    break;
+  }
+
+  case DeclAttrKind::Callable:
+    Printer.printAttrName(
+        getExecutionSemanticsAttrSpelling(ExecutionSemantics::AtMostOnce));
+    break;
 
 #define SIMPLE_DECL_ATTR(X, CLASS, ...) case DeclAttrKind::CLASS:
 #include "swift/AST/DeclAttr.def"
@@ -1808,7 +2187,9 @@ StringRef DeclAttribute::getAttrName() const {
   case DeclAttrKind::CDecl:
     if (cast<CDeclAttr>(this)->Underscored)
       return "_cdecl";
-    return "cdecl";
+    return "c";
+  case DeclAttrKind::CxxDecl:
+    return "cxx";
   case DeclAttrKind::SwiftNativeObjCRuntimeBase:
     return "_swift_native_objc_runtime_base";
   case DeclAttrKind::Semantics:
@@ -1834,8 +2215,10 @@ StringRef DeclAttribute::getAttrName() const {
     switch (cast<InlineAttr>(this)->getKind()) {
     case InlineKind::Never:
       return "inline(never)";
-    case InlineKind::Always:
+    case InlineKind::AlwaysUnderscored:
       return "inline(__always)";
+    case InlineKind::Always:
+      return "inline(always)";
     }
     llvm_unreachable("Invalid inline kind");
   }
@@ -1869,6 +2252,8 @@ StringRef DeclAttribute::getAttrName() const {
     }
     llvm_unreachable("Invalid optimization kind");
   }
+  case DeclAttrKind::Unsafe:
+    return cast<UnsafeAttr>(this)->isAlways() ? "unsafe(always)" : "unsafe";
   case DeclAttrKind::Effects:
     switch (cast<EffectsAttr>(this)->getKind()) {
       case EffectsKind::ReadNone:
@@ -1884,6 +2269,15 @@ StringRef DeclAttribute::getAttrName() const {
       case EffectsKind::Custom:
         return "_effects";
     }
+  case DeclAttrKind::Export: {
+    switch (cast<ExportAttr>(this)->exportKind) {
+    case ExportKind::Interface:
+      return "export(interface)";
+    case ExportKind::Implementation:
+      return "export(implementation)";
+    }
+    llvm_unreachable("Invalid export kind");
+  }
   case DeclAttrKind::AccessControl:
   case DeclAttrKind::SetterAccess: {
     AccessLevel access = cast<AbstractAccessControlAttr>(this)->getAccess();
@@ -1899,6 +2293,14 @@ StringRef DeclAttribute::getAttrName() const {
     return "<<ObjC bridged>>";
   case DeclAttrKind::SynthesizedProtocol:
     return "<<synthesized protocol>>";
+  case DeclAttrKind::CArrayProjection:
+    switch (cast<CArrayProjectionAttr>(this)->getProjection()) {
+    case CArrayProjection::Modern: return "_cArrayProjection(modern)";
+    case CArrayProjection::Legacy: return "_cArrayProjection(legacy)";
+    case CArrayProjection::HiddenStorage:
+      return "_cArrayProjection(hiddenStorage)";
+    }
+    llvm_unreachable("unknown CArrayProjection");
   case DeclAttrKind::Specialized:
     return "specialized";
   case DeclAttrKind::Specialize:
@@ -1928,7 +2330,7 @@ StringRef DeclAttribute::getAttrName() const {
   case DeclAttrKind::Expose:
     return "_expose";
   case DeclAttrKind::Section:
-    return "_section";
+    return "section";
   case DeclAttrKind::Documentation:
     return "_documentation";
   case DeclAttrKind::Nonisolated:
@@ -1955,10 +2357,16 @@ StringRef DeclAttribute::getAttrName() const {
     case MacroSyntax::Attached:
       return "attached";
     }
+  case DeclAttrKind::PreInverseGenerics:
+    return "_preInverseGenerics";
   case DeclAttrKind::RawLayout:
     return "_rawLayout";
   case DeclAttrKind::Extern:
     return "_extern";
+  case DeclAttrKind::Diagnose:
+    return "diagnose";
+  case DeclAttrKind::COM:
+    return "com";
   case DeclAttrKind::AllowFeatureSuppression:
     if (cast<AllowFeatureSuppressionAttr>(this)->getInverted()) {
       return "_disallowFeatureSuppression";
@@ -1967,6 +2375,16 @@ StringRef DeclAttribute::getAttrName() const {
     }
   case DeclAttrKind::Lifetime:
     return cast<LifetimeAttr>(this)->isUnderscored() ? "_lifetime" : "lifetime";
+  case DeclAttrKind::Nonexhaustive:
+    return "nonexhaustive";
+  case DeclAttrKind::Callable:
+    return "callable(once)";
+  case DeclAttrKind::Target:
+    return "_target";
+  case DeclAttrKind::TailAllocated:
+    return "_tailAllocated";
+  case DeclAttrKind::ScopeParams:
+    return "_scopeParams";
   }
   llvm_unreachable("bad DeclAttrKind");
 }
@@ -2093,10 +2511,11 @@ PrivateImportAttr *PrivateImportAttr::create(ASTContext &Ctxt, SourceLoc AtLoc,
 DynamicReplacementAttr::DynamicReplacementAttr(SourceLoc atLoc,
                                                SourceRange baseRange,
                                                DeclNameRef name,
+                                               DeclNameLoc nameLoc,
                                                SourceRange parenRange)
     : DeclAttribute(DeclAttrKind::DynamicReplacement, atLoc, baseRange,
                     /*Implicit=*/false),
-      ReplacedFunctionName(name) {
+      ReplacedFunctionName(name),  ReplacedFunctionNameLoc(nameLoc) {
   Bits.DynamicReplacementAttr.HasTrailingLocationInfo = true;
   getTrailingLocations()[0] = parenRange.Start;
   getTrailingLocations()[1] = parenRange.End;
@@ -2105,11 +2524,12 @@ DynamicReplacementAttr::DynamicReplacementAttr(SourceLoc atLoc,
 DynamicReplacementAttr *
 DynamicReplacementAttr::create(ASTContext &Ctx, SourceLoc AtLoc,
                                SourceLoc DynReplLoc, SourceLoc LParenLoc,
-                               DeclNameRef ReplacedFunction, SourceLoc RParenLoc) {
+                               DeclNameRef ReplacedFunction,
+                               DeclNameLoc nameLoc, SourceLoc RParenLoc) {
   void *mem = Ctx.Allocate(totalSizeToAlloc<SourceLoc>(2),
                            alignof(DynamicReplacementAttr));
   return new (mem) DynamicReplacementAttr(
-      AtLoc, SourceRange(DynReplLoc, RParenLoc), ReplacedFunction,
+      AtLoc, SourceRange(DynReplLoc, RParenLoc), ReplacedFunction, nameLoc,
       SourceRange(LParenLoc, RParenLoc));
 }
 
@@ -2194,6 +2614,43 @@ bool TypeEraserAttr::isEquivalent(const TypeEraserAttr *other,
   return thisType->getCanonicalType() == otherType->getCanonicalType();
 }
 
+PreInverseGenericsAttr::PreInverseGenericsAttr(SourceLoc AtLoc,
+                                               SourceRange Range,
+                                               TypeRepr *exceptRepr,
+                                               Type exceptType)
+    : DeclAttribute(DeclAttrKind::PreInverseGenerics, AtLoc, Range,
+                    /*Implicit=*/false),
+      ExceptTypeRepr(exceptRepr), ExceptType(exceptType) {
+  assert(!exceptType || exceptType->is<ProtocolCompositionType>());
+}
+
+bool PreInverseGenericsAttr::isEquivalent(const PreInverseGenericsAttr *other,
+                    Decl *attachedTo) const {
+  return eqTypes(getResolvedExceptType(attachedTo),
+                 other->getResolvedExceptType(attachedTo));
+}
+
+Type PreInverseGenericsAttr::getResolvedExceptType(
+    const Decl *attachedTo) const {
+  if (!ExceptType) {
+    auto &ctx = attachedTo->getASTContext();
+    evaluateOrDefault(ctx.evaluator,
+                      ResolvePreInverseGenericsRequest{
+                          const_cast<Decl *>(attachedTo),
+                          const_cast<PreInverseGenericsAttr *>(this)},
+                      ctx.TheAnyType);
+  }
+  assert(ExceptType && "resolution didn't save the except type?");
+  return ExceptType;
+}
+
+InvertibleProtocolSet
+PreInverseGenericsAttr::getAllowedInverses(const Decl *attachedTo) const {
+  return getResolvedExceptType(attachedTo)
+      ->castTo<ProtocolCompositionType>()
+      ->getInverses();
+}
+
 Type RawLayoutAttr::getResolvedLikeType(StructDecl *sd) const {
   auto &ctx = sd->getASTContext();
   return evaluateOrDefault(ctx.evaluator,
@@ -2210,6 +2667,52 @@ Type RawLayoutAttr::getResolvedCountType(StructDecl *sd) const {
                               const_cast<RawLayoutAttr *>(this),
                               /*isLikeType*/ false},
                            ErrorType::get(ctx));
+}
+
+TailAllocatedAttr *TailAllocatedAttr::createParsed(
+    ASTContext &ctx, SourceLoc atLoc, SourceRange range, Identifier countsName,
+    SourceLoc countsNameLoc, ArrayRef<TypeRepr *> typeReprs) {
+  return new (ctx) TailAllocatedAttr(
+      countsName, countsNameLoc, ctx.AllocateCopy(typeReprs),
+      ctx.Allocate<Type>(typeReprs.size()), atLoc, range, /*implicit=*/false);
+}
+
+TailAllocatedAttr *TailAllocatedAttr::create(
+    ASTContext &ctx, Identifier countsName, ArrayRef<Type> types, bool implicit,
+    LazyMemberLoader *resolver, uint64_t resolverContextData) {
+  auto *attr = new (ctx) TailAllocatedAttr(
+      countsName, SourceLoc(), /*typeReprs=*/{}, ctx.AllocateCopy(types),
+      SourceLoc(), SourceRange(), implicit);
+  attr->Resolver = resolver;
+  attr->ResolverContextData = resolverContextData;
+  return attr;
+}
+
+ArrayRef<Type> TailAllocatedAttr::getResolvedTypes(ClassDecl *owner) const {
+  return evaluateOrDefault(owner->getASTContext().evaluator,
+                           ResolveTailAllocatedTypesRequest{
+                               owner, const_cast<TailAllocatedAttr *>(this)},
+                           {});
+}
+
+VarDecl *TailAllocatedAttr::getCountsDecl(ClassDecl *owner) const {
+  return evaluateOrDefault(owner->getASTContext().evaluator,
+                           TailAllocatedCountsDeclRequest{
+                               owner, const_cast<TailAllocatedAttr *>(this)},
+                           nullptr);
+}
+
+bool TailAllocatedAttr::isEquivalent(const TailAllocatedAttr *other,
+                                     Decl *attachedTo) const {
+  if (getCountsName() != other->getCountsName())
+    return false;
+
+  auto CD = dyn_cast<ClassDecl>(attachedTo);
+  if (!CD)
+    return true;
+
+  return llvm::equal(getResolvedTypes(CD), other->getResolvedTypes(CD),
+                     eqTypes);
 }
 
 bool RawLayoutAttr::isEquivalent(const RawLayoutAttr *other,
@@ -2289,7 +2792,7 @@ AvailableAttr *AvailableAttr::createUnavailableInSwift(ASTContext &C,
                                                        StringRef Message,
                                                        StringRef Rename) {
   return new (C) AvailableAttr(
-      SourceLoc(), SourceRange(), AvailabilityDomain::forSwiftLanguage(),
+      SourceLoc(), SourceRange(), AvailabilityDomain::forSwiftLanguageMode(),
       SourceLoc(), Kind::Unavailable, Message, Rename,
       /*Introduced=*/{}, SourceRange(), /*Deprecated=*/{}, SourceRange(),
       /*Obsoleted=*/{}, SourceRange(),
@@ -2301,7 +2804,7 @@ AvailableAttr *AvailableAttr::createSwiftLanguageModeVersioned(
     ASTContext &C, StringRef Message, StringRef Rename,
     llvm::VersionTuple Introduced, llvm::VersionTuple Obsoleted) {
   return new (C) AvailableAttr(
-      SourceLoc(), SourceRange(), AvailabilityDomain::forSwiftLanguage(),
+      SourceLoc(), SourceRange(), AvailabilityDomain::forSwiftLanguageMode(),
       SourceLoc(), Kind::Default, Message, Rename, Introduced, SourceRange(),
       /*Deprecated=*/{}, SourceRange(), Obsoleted, SourceRange(),
       /*Implicit=*/false,
@@ -2333,18 +2836,25 @@ AvailableAttr *AvailableAttr::createUnavailableInEmbedded(ASTContext &C,
       /*Implicit=*/false, /*IsSPI=*/false);
 }
 
+llvm::VersionTuple BackDeployedAttr::getVersion() const {
+  return canonicalizePlatformVersion(getPlatform(), getParsedVersion());
+}
+
 bool BackDeployedAttr::isActivePlatform(const ASTContext &ctx,
                                         bool forTargetVariant) const {
   return isPlatformActive(Platform, ctx.LangOpts, forTargetVariant);
 }
 
 AvailableAttr *AvailableAttr::clone(ASTContext &C, bool implicit) const {
-  return new (C) AvailableAttr(
+  auto *attr = new (C) AvailableAttr(
       implicit ? SourceLoc() : AtLoc, implicit ? SourceRange() : getRange(),
       DomainOrIdentifier, implicit ? SourceLoc() : DomainLoc, getKind(),
       Message, Rename, Introduced, implicit ? SourceRange() : IntroducedRange,
       Deprecated, implicit ? SourceRange() : DeprecatedRange, Obsoleted,
       implicit ? SourceRange() : ObsoletedRange, implicit, isSPI());
+  if (!implicit)
+    attr->setMacroLoc(MacroLoc);
+  return attr;
 }
 
 bool AvailableAttr::isEquivalent(const AvailableAttr *other,
@@ -2360,14 +2870,14 @@ bool AvailableAttr::isEquivalent(const AvailableAttr *other,
                 ==  attachedTo->getSemanticAvailableAttr(other)->getDomain();
 }
 
-static StringRef getManglingModuleName(StringRef OriginalModuleName) {
+static StringRef parseManglingModuleName(StringRef OriginalModuleName) {
   auto index = OriginalModuleName.find(";");
   return index == StringRef::npos
       ? OriginalModuleName
       : OriginalModuleName.slice(0, index);
 }
 
-static StringRef getLinkerModuleName(StringRef OriginalModuleName) {
+static StringRef parseLinkerModuleName(StringRef OriginalModuleName) {
   auto index = OriginalModuleName.find(";");
   return index == StringRef::npos
       ? OriginalModuleName
@@ -2378,16 +2888,19 @@ OriginallyDefinedInAttr::OriginallyDefinedInAttr(
     SourceLoc AtLoc, SourceRange Range, StringRef OriginalModuleName,
     PlatformKind Platform, const llvm::VersionTuple MovedVersion, bool Implicit)
     : DeclAttribute(DeclAttrKind::OriginallyDefinedIn, AtLoc, Range, Implicit),
-      ManglingModuleName(getManglingModuleName(OriginalModuleName)),
-      LinkerModuleName(getLinkerModuleName(OriginalModuleName)),
-      Platform(Platform),
-      MovedVersion(canonicalizePlatformVersion(Platform, MovedVersion)) {}
+      ManglingModuleName(parseManglingModuleName(OriginalModuleName)),
+      LinkerModuleName(parseLinkerModuleName(OriginalModuleName)),
+      Platform(Platform), MovedVersion(MovedVersion) {}
+
+llvm::VersionTuple OriginallyDefinedInAttr::getMovedVersion() const {
+  return canonicalizePlatformVersion(getPlatform(), getParsedMovedVersion());
+}
 
 std::optional<OriginallyDefinedInAttr::ActiveVersion>
 OriginallyDefinedInAttr::isActivePlatform(const ASTContext &ctx) const {
   OriginallyDefinedInAttr::ActiveVersion Result;
   Result.Platform = Platform;
-  Result.Version = MovedVersion;
+  Result.Version = getMovedVersion();
   Result.ManglingModuleName = ManglingModuleName;
   Result.LinkerModuleName = LinkerModuleName;
   if (isPlatformActive(Platform, ctx.LangOpts, /*TargetVariant*/false)) {
@@ -2410,6 +2923,35 @@ OriginallyDefinedInAttr *OriginallyDefinedInAttr::clone(ASTContext &C,
   return new (C) OriginallyDefinedInAttr(
       implicit ? SourceLoc() : AtLoc, implicit ? SourceRange() : getRange(),
       ManglingModuleName, LinkerModuleName, Platform, MovedVersion, implicit);
+}
+
+void ABIAttr::attachToDeclImpl(Decl *D) {
+  // Register the relationship between `D` and `abiDecl`. This is necessary for
+  // `ABIRoleInfo::ABIRoleInfo()` to determine that `abiDecl` is ABI-only and
+  // locate its API counterpart.
+  Decl *owner = D;
+
+  // The ABIAttr on a VarDecl ought to point to its PBD.
+  if (auto VD = dyn_cast<VarDecl>(owner)) {
+    if (auto PBD = VD->getParentPatternBinding())
+      owner = PBD;
+  }
+
+  auto record = [&](Decl *decl) {
+    auto &evaluator = owner->getASTContext().evaluator;
+    DeclABIRoleInfoRequest(decl).recordABIOnly(evaluator, owner);
+  };
+
+  if (auto abiPBD = dyn_cast<PatternBindingDecl>(abiDecl)) {
+    // Add to *every* VarDecl in the ABI PBD, even ones that don't properly
+    // match anything in the API PBD.
+    for (auto i : range(abiPBD->getNumPatternEntries())) {
+      abiPBD->getPattern(i)->forEachVariable(record);
+    }
+    return;
+  }
+
+  record(abiDecl);
 }
 
 bool AvailableAttr::isUnconditionallyUnavailable() const {
@@ -2458,12 +3000,15 @@ AbstractSpecializeAttr::AbstractSpecializeAttr(DeclAttrKind DK,
                                SpecializationKind kind,
                                GenericSignature specializedSignature,
                                DeclNameRef targetFunctionName,
+                               DeclNameLoc targetFunctionNameLoc,
                                ArrayRef<Identifier> spiGroups,
                                ArrayRef<AvailableAttr *> availableAttrs,
                                size_t typeErasedParamsCount)
     : DeclAttribute(DK, atLoc, range, /*Implicit=*/clause == nullptr),
       trailingWhereClause(clause), specializedSignature(specializedSignature),
-      targetFunctionName(targetFunctionName), numSPIGroups(spiGroups.size()),
+      targetFunctionName(targetFunctionName),
+      targetFunctionNameLoc(targetFunctionNameLoc),
+      numSPIGroups(spiGroups.size()),
       numAvailableAttrs(availableAttrs.size()),
       numTypeErasedParams(typeErasedParamsCount),
       typeErasedParamsInitialized(false) {
@@ -2485,19 +3030,18 @@ SpecializeAttr *SpecializeAttr::create(ASTContext &Ctx, SourceLoc atLoc,
                                        TrailingWhereClause *clause,
                                        bool exported, SpecializationKind kind,
                                        DeclNameRef targetFunctionName,
+                                       DeclNameLoc targetFunctionNameLoc,
                                        ArrayRef<Identifier> spiGroups,
                                        ArrayRef<AvailableAttr *> availableAttrs,
                                        GenericSignature specializedSignature) {
   size_t typeErasedParamsCount = 0;
-  if (Ctx.LangOpts.hasFeature(Feature::LayoutPrespecialization)) {
-    if (clause != nullptr) {
-      for (auto &req : clause->getRequirements()) {
-        if (req.getKind() == RequirementReprKind::LayoutConstraint) {
-          if (auto *attributedTy =
-                  dyn_cast<AttributedTypeRepr>(req.getSubjectRepr())) {
-            if (attributedTy->has(TypeAttrKind::NoMetadata)) {
-              typeErasedParamsCount += 1;
-            }
+  if (clause != nullptr) {
+    for (auto &req : clause->getRequirements()) {
+      if (req.getKind() == RequirementReprKind::LayoutConstraint) {
+        if (auto *attributedTy =
+                dyn_cast<AttributedTypeRepr>(req.getSubjectRepr())) {
+          if (attributedTy->has(TypeAttrKind::NoMetadata)) {
+            typeErasedParamsCount += 1;
           }
         }
       }
@@ -2510,7 +3054,8 @@ SpecializeAttr *SpecializeAttr::create(ASTContext &Ctx, SourceLoc atLoc,
 
   return new (mem)
       SpecializeAttr(atLoc, range, clause, exported, kind, specializedSignature,
-                     targetFunctionName, spiGroups, availableAttrs, typeErasedParamsCount);
+                     targetFunctionName, targetFunctionNameLoc, spiGroups,
+                     availableAttrs, typeErasedParamsCount);
 }
 
 SpecializeAttr *SpecializeAttr::create(ASTContext &ctx, bool exported,
@@ -2523,8 +3068,8 @@ SpecializeAttr *SpecializeAttr::create(ASTContext &ctx, bool exported,
       spiGroups.size(), availableAttrs.size(), 0);
   void *mem = ctx.Allocate(size, alignof(SpecializeAttr));
   return new (mem) SpecializeAttr(
-      SourceLoc(), SourceRange(), nullptr, exported, kind,
-      specializedSignature, targetFunctionName, spiGroups, availableAttrs, 0);
+      SourceLoc(), SourceRange(), nullptr, exported, kind, specializedSignature,
+      targetFunctionName, DeclNameLoc(), spiGroups, availableAttrs, 0);
 }
 
 SpecializeAttr *SpecializeAttr::create(
@@ -2538,7 +3083,8 @@ SpecializeAttr *SpecializeAttr::create(
   void *mem = ctx.Allocate(size, alignof(SpecializeAttr));
   auto *attr = new (mem) SpecializeAttr(
       SourceLoc(), SourceRange(), nullptr, exported, kind, specializedSignature,
-      targetFunctionName, spiGroups, availableAttrs, typeErasedParams.size());
+      targetFunctionName, DeclNameLoc(), spiGroups, availableAttrs,
+      typeErasedParams.size());
   attr->setTypeErasedParams(typeErasedParams);
   attr->setResolver(resolver, data);
   return attr;
@@ -2551,19 +3097,18 @@ SpecializedAttr *SpecializedAttr::create(ASTContext &Ctx, SourceLoc atLoc,
                                        TrailingWhereClause *clause,
                                        bool exported, SpecializationKind kind,
                                        DeclNameRef targetFunctionName,
+                                       DeclNameLoc targetFunctionNameLoc,
                                        ArrayRef<Identifier> spiGroups,
                                        ArrayRef<AvailableAttr *> availableAttrs,
                                        GenericSignature specializedSignature) {
   size_t typeErasedParamsCount = 0;
-  if (Ctx.LangOpts.hasFeature(Feature::LayoutPrespecialization)) {
-    if (clause != nullptr) {
-      for (auto &req : clause->getRequirements()) {
-        if (req.getKind() == RequirementReprKind::LayoutConstraint) {
-          if (auto *attributedTy =
-                  dyn_cast<AttributedTypeRepr>(req.getSubjectRepr())) {
-            if (attributedTy->has(TypeAttrKind::NoMetadata)) {
-              typeErasedParamsCount += 1;
-            }
+  if (clause != nullptr) {
+    for (auto &req : clause->getRequirements()) {
+      if (req.getKind() == RequirementReprKind::LayoutConstraint) {
+        if (auto *attributedTy =
+                dyn_cast<AttributedTypeRepr>(req.getSubjectRepr())) {
+          if (attributedTy->has(TypeAttrKind::NoMetadata)) {
+            typeErasedParamsCount += 1;
           }
         }
       }
@@ -2576,7 +3121,8 @@ SpecializedAttr *SpecializedAttr::create(ASTContext &Ctx, SourceLoc atLoc,
 
   return new (mem)
       SpecializedAttr(atLoc, range, clause, exported, kind, specializedSignature,
-                     targetFunctionName, spiGroups, availableAttrs, typeErasedParamsCount);
+                     targetFunctionName, targetFunctionNameLoc, spiGroups,
+                     availableAttrs, typeErasedParamsCount);
 }
 
 SpecializedAttr *SpecializedAttr::create(ASTContext &ctx, bool exported,
@@ -2590,7 +3136,8 @@ SpecializedAttr *SpecializedAttr::create(ASTContext &ctx, bool exported,
   void *mem = ctx.Allocate(size, alignof(SpecializedAttr));
   return new (mem) SpecializedAttr(
       SourceLoc(), SourceRange(), nullptr, exported, kind,
-      specializedSignature, targetFunctionName, spiGroups, availableAttrs, 0);
+      specializedSignature, targetFunctionName, DeclNameLoc(), spiGroups,
+      availableAttrs, 0);
 }
 
 SpecializedAttr *SpecializedAttr::create(
@@ -2604,7 +3151,8 @@ SpecializedAttr *SpecializedAttr::create(
   void *mem = ctx.Allocate(size, alignof(SpecializedAttr));
   auto *attr = new (mem) SpecializedAttr(
       SourceLoc(), SourceRange(), nullptr, exported, kind, specializedSignature,
-      targetFunctionName, spiGroups, availableAttrs, typeErasedParams.size());
+      targetFunctionName, DeclNameLoc(), spiGroups, availableAttrs,
+      typeErasedParams.size());
   attr->setTypeErasedParams(typeErasedParams);
   attr->setResolver(resolver, data);
   return attr;
@@ -2617,8 +3165,211 @@ ValueDecl * AbstractSpecializeAttr::getTargetFunctionDecl(const ValueDecl *onDec
                            nullptr);
 }
 
-GenericSignature AbstractSpecializeAttr::getSpecializedSignature(
-    const AbstractFunctionDecl *onDecl) const {
+/// Whether \p decl is emitted into clients: '@_transparent' (unless implicit,
+/// like synthesized accessors) or the explicit 'implementation' model, which a
+/// synthesized member takes from its type or extension.
+static bool isEmittedIntoClient(const Decl *decl) {
+  auto *transparent = decl->getAttrs().getAttribute<TransparentAttr>();
+  if ((transparent && !transparent->isImplicit()) ||
+      decl->isAlwaysEmittedIntoClient())
+    return true;
+  auto *parent = decl->getDeclContext()->getAsDecl();
+  return cast<ValueDecl>(decl)->isSynthesized() && parent &&
+         parent->isAlwaysEmittedIntoClient();
+}
+
+void SpecializedAttr::getModulesWithUsedSpecializations(
+    const ModuleDecl *module, SmallVectorImpl<ModuleDecl *> &result) {
+  // All its own imports, then their public ones.
+  SmallVector<ImportedModule, 32> stack;
+  module->getImportedModules(stack, ModuleDecl::getImportFilterLocal());
+  llvm::SmallPtrSet<ModuleDecl *, 32> visited;
+  while (!stack.empty()) {
+    auto *next = stack.pop_back_val().importedModule;
+    if (next == module || !visited.insert(next).second)
+      continue;
+    result.push_back(next);
+    next->getImportedModules(stack, {ModuleDecl::ImportFilterKind::Exported,
+                                     ModuleDecl::ImportFilterKind::Default});
+  }
+}
+
+/// Whether the module being compiled takes the exported '@specialized'
+/// extensions of \p module into account: only if it is that module or links
+/// it (see getModulesWithUsedSpecializations).
+static bool usesSpecializationsOf(const ModuleDecl *module) {
+  auto *main = module->getASTContext().MainModule;
+  if (!main || module == main)
+    return true;
+  SmallVector<ModuleDecl *, 32> modules;
+  SpecializedAttr::getModulesWithUsedSpecializations(main, modules);
+  return llvm::is_contained(modules, module);
+}
+
+/// The '@specialized' attributes that specialize \p nominal, each with the
+/// declaration it is on: the type's own, and the exported ones on extensions of
+/// it in other modules that the module being compiled uses.
+static SmallVector<std::pair<const Decl *, const SpecializedAttr *>, 2>
+getTypeSpecializedAttrs(const NominalTypeDecl *nominal) {
+  SmallVector<std::pair<const Decl *, const SpecializedAttr *>, 2> result;
+  for (auto *attr : nominal->getAttrs().getAttributes<SpecializedAttr>())
+    result.push_back({nominal, attr});
+  for (auto *extension :
+       const_cast<NominalTypeDecl *>(nominal)->getExtensions())
+    if (extension->getModuleContext() != nominal->getModuleContext())
+      for (auto *attr : extension->getAttrs().getAttributes<SpecializedAttr>())
+        if (attr->isExported() &&
+            usesSpecializationsOf(extension->getModuleContext()))
+          result.push_back({extension, attr});
+  return result;
+}
+
+void SpecializedAttr::getTypeLevelSpecializations(
+    const AbstractFunctionDecl *member,
+    SmallVectorImpl<TypeLevelSpecialization> &result) {
+  // Only members declared in the type's own module.
+  auto *nominal = member->getDeclContext()->getSelfNominalTypeDecl();
+  if (!nominal || nominal->getModuleContext() != member->getModuleContext())
+    return;
+  // Not members with generic parameters of their own, e.g. 'map<U>'.
+  auto memberSig = member->getGenericSignature();
+  auto typeSig = nominal->getGenericSignature();
+  if (!memberSig || !typeSig ||
+      memberSig.getGenericParams().size() != typeSig.getGenericParams().size())
+    return;
+
+  // Whether an exported specialization of the member can be used by clients:
+  // they only see public members, and the library can't own the specialized
+  // body of code that is emitted into its clients.
+  auto *accessor = dyn_cast<AccessorDecl>(member);
+  bool clientsCanUse =
+      member->getFormalAccessScope().isPublic() &&
+      !isEmittedIntoClient(member) &&
+      !(accessor && isEmittedIntoClient(accessor->getStorage()));
+  for (auto [attrDecl, attr] : getTypeSpecializedAttrs(nominal)) {
+    auto typeSpecializedSig = attr->getSpecializedSignature(attrDecl);
+    if (!typeSpecializedSig)
+      continue;
+    // An exported specialization only for a member clients can use.
+    if (attr->isExported() && !clientsCanUse)
+      continue;
+    // The non-exported form adds a fast path to the generic member that calls
+    // the specialization, which EagerSpecializer can't build for a coroutine
+    // accessor (e.g. 'modify'). Such an accessor gets no fast path; calls with
+    // concrete types are still specialized as usual.
+    if (!attr->isExported() && accessor && accessor->isCoroutine())
+      continue;
+    // Add the type's requirements (e.g. 'T == Int') to the member's own
+    // signature, which also has the constraints of its extension, if any.
+    auto sigWithError = buildGenericSignatureWithError(
+        member->getASTContext(), memberSig, {},
+        SmallVector<Requirement, 2>(typeSpecializedSig.getRequirements()),
+        DefaultRequirementOptions());
+    // Skip the member if the requirements conflict (e.g. 'T == Int' with
+    // 'T: StringProtocol' from its extension) or leave a generic parameter
+    // unbound.
+    //
+    // FIXME: Diagnose something instead of just dropping the error?
+    auto sig = sigWithError.getGenericSignature();
+    if (sigWithError.Errors.contains(
+            GenericSignatureErrorFlags::HasInvalidRequirements) ||
+        !sig || !llvm::all_of(sig.getGenericParams(), [&](auto param) {
+          return sig->isConcreteType(param);
+        }))
+      continue;
+    result.push_back({sig, attr->isExported(), attrDecl->getModuleContext()});
+  }
+}
+
+void SpecializedAttr::getExportedTypeSpecializations(
+    const Decl *decl, SmallVectorImpl<CanType> &result) {
+  auto *nominal = decl->getAsGenericContext()->getSelfNominalTypeDecl();
+  if (!nominal)
+    return;
+  for (auto *attr : decl->getAttrs().getAttributes<SpecializedAttr>()) {
+    auto sig = attr->getSpecializedSignature(decl);
+    if (!attr->isExported() || !sig)
+      continue;
+    // Reduce 'Box<T>' to the specialized type, e.g. 'Box<Int>'; only fully
+    // concrete types.
+    auto type = sig.getReducedType(nominal->getDeclaredInterfaceType());
+    if (!type->hasTypeParameter())
+      result.push_back(type);
+  }
+}
+
+ModuleDecl *SpecializedAttr::getExportedTypeSpecializationOwner(CanType type) {
+  // Only in Embedded Swift does a module own generic metadata. Otherwise the
+  // runtime instantiates it.
+  auto *nominal = type->getAnyNominal();
+  if (!nominal || !nominal->isGenericContext() ||
+      !nominal->getASTContext().LangOpts.hasFeature(Feature::Embedded))
+    return nullptr;
+  for (auto [attrDecl, attr] : getTypeSpecializedAttrs(nominal)) {
+    SmallVector<CanType, 2> types;
+    getExportedTypeSpecializations(attrDecl, types);
+    if (llvm::is_contained(types, type))
+      return attrDecl->getModuleContext();
+  }
+  return nullptr;
+}
+
+bool SpecializedAttr::isExportedConformanceSpecialization(
+    const ProtocolConformance *conformance) {
+  auto *specialized = dyn_cast<SpecializedProtocolConformance>(conformance);
+  // Marker and Objective-C protocols have no witness table, and clients can
+  // only use conformances to protocols they can see.
+  auto *proto = conformance->getProtocol();
+  if (!specialized || proto->isMarkerProtocol() || proto->isObjC() ||
+      !proto->getFormalAccessScope().isPublic())
+    return false;
+  auto type = specialized->getType()->getCanonicalType();
+  auto *generic = specialized->getGenericConformance();
+  auto *owner = getExportedTypeSpecializationOwner(type);
+  if (!owner)
+    return false;
+  // Only conformances declared in the type's module or in the owner, e.g. one
+  // with an exported '@specialized' extension of the type.
+  auto *module = generic->getDeclContext()->getParentModule();
+  if (module != type->getAnyNominal()->getParentModule() && module != owner)
+    return false;
+  // A conformance emitted into clients isn't the library's.
+  if (generic->getExplicitCodeGenerationModel() ==
+      CodeGenerationModel::Implementation)
+    return false;
+  // An unavailable one, e.g. '@_unavailableInEmbedded', has no witness table.
+  if (auto *decl = generic->getDeclContext()->getAsDecl())
+    if (decl->isUnavailable())
+      return false;
+  // A conditional conformance needs requirements the type satisfies.
+  if (checkRequirements(specialized->getConditionalRequirements()) !=
+      CheckRequirementsResult::Success)
+    return false;
+  return true;
+}
+
+/// Identifies a '@specialized' declaration without a body, which exports a
+/// specialization of an imported module's function (see the declaration).
+bool SpecializedAttr::isSpecializationDeclaration(const Decl *decl) {
+  auto *func = dyn_cast<AbstractFunctionDecl>(decl);
+  // Also with an invalid '@specialized', e.g. one naming nothing. A body macro
+  // (a custom attribute) adds the body later.
+  if (!func || isa<AccessorDecl>(func) || func->hasBody() ||
+      !func->getAttrs().hasAttribute<SpecializedAttr>(/*AllowInvalid=*/true) ||
+      func->getAttrs().hasAttribute<CustomAttr>())
+    return false;
+  // A free function, or a member in an extension of another module's type.
+  auto *dc = func->getDeclContext();
+  if (!dc->isModuleScopeContext() && !isa<ExtensionDecl>(dc))
+    return false;
+  // Declarations in module interfaces and SIL files have no bodies anyway.
+  auto *file = dc->getParentSourceFile();
+  return file && (file->Kind == SourceFileKind::Library ||
+                  file->Kind == SourceFileKind::Main);
+}
+
+GenericSignature
+AbstractSpecializeAttr::getSpecializedSignature(const Decl *onDecl) const {
   return evaluateOrDefault(onDecl->getASTContext().evaluator,
                            SerializeAttrGenericSignatureRequest{
                                onDecl, const_cast<AbstractSpecializeAttr *>(this)},
@@ -2694,7 +3445,7 @@ SPIAccessControlAttr::SPIAccessControlAttr(SourceLoc atLoc, SourceRange range,
                     /*Implicit=*/false),
       numSPIGroups(spiGroups.size()) {
   std::uninitialized_copy(spiGroups.begin(), spiGroups.end(),
-                          getTrailingObjects<Identifier>());
+                          getTrailingObjects());
 }
 
 SPIAccessControlAttr *
@@ -2732,8 +3483,7 @@ DifferentiableAttr::DifferentiableAttr(bool implicit, SourceLoc atLoc,
   assert((diffKind != DifferentiabilityKind::Normal &&
           diffKind != DifferentiabilityKind::Forward) &&
          "'Normal' and 'Forward' are not supported");
-  std::copy(params.begin(), params.end(),
-            getTrailingObjects<ParsedAutoDiffParameter>());
+  std::copy(params.begin(), params.end(), getTrailingObjects());
 }
 
 DifferentiableAttr::DifferentiableAttr(Decl *original, bool implicit,
@@ -2777,9 +3527,10 @@ DifferentiableAttr::create(AbstractFunctionDecl *original, bool implicit,
                                       derivativeGenSig);
 }
 
-void DifferentiableAttr::setOriginalDeclaration(Decl *originalDeclaration) {
-  assert(originalDeclaration && "Original declaration must be non-null");
-  assert(!OriginalDeclaration &&
+void DifferentiableAttr::attachToDeclImpl(Decl *originalDeclaration) {
+  // FIXME: This doesn't properly handle PatternBindingDecls with multiple
+  // VarDecls.
+  assert(!OriginalDeclaration || OriginalDeclaration == originalDeclaration &&
          "Original declaration cannot have already been set");
   OriginalDeclaration = originalDeclaration;
 }
@@ -2834,9 +3585,8 @@ DerivativeAttr::DerivativeAttr(bool implicit, SourceLoc atLoc,
                                ArrayRef<ParsedAutoDiffParameter> params)
     : DeclAttribute(DeclAttrKind::Derivative, atLoc, baseRange, implicit),
       BaseTypeRepr(baseTypeRepr), OriginalFunctionName(std::move(originalName)),
-      NumParsedParameters(params.size()) {
-  std::copy(params.begin(), params.end(),
-            getTrailingObjects<ParsedAutoDiffParameter>());
+      NumOriginalFunctions(0), NumParsedParameters(params.size()) {
+  std::copy(params.begin(), params.end(), getTrailingObjects());
 }
 
 DerivativeAttr::DerivativeAttr(bool implicit, SourceLoc atLoc,
@@ -2845,6 +3595,7 @@ DerivativeAttr::DerivativeAttr(bool implicit, SourceLoc atLoc,
                                IndexSubset *parameterIndices)
     : DeclAttribute(DeclAttrKind::Derivative, atLoc, baseRange, implicit),
       BaseTypeRepr(baseTypeRepr), OriginalFunctionName(std::move(originalName)),
+      NumOriginalFunctions(0), NumParsedParameters(0),
       ParameterIndices(parameterIndices) {}
 
 DerivativeAttr *
@@ -2868,29 +3619,34 @@ DerivativeAttr *DerivativeAttr::create(ASTContext &context, bool implicit,
                                   std::move(originalName), parameterIndices);
 }
 
-AbstractFunctionDecl *
-DerivativeAttr::getOriginalFunction(ASTContext &context) const {
+TinyPtrVector<AbstractFunctionDecl *>
+DerivativeAttr::getOriginalFunctions(ASTContext &context) const {
   return evaluateOrDefault(
       context.evaluator,
       DerivativeAttrOriginalDeclRequest{const_cast<DerivativeAttr *>(this)},
-      nullptr);
+      {});
 }
 
-void DerivativeAttr::setOriginalFunction(AbstractFunctionDecl *decl) {
-  assert(!OriginalFunction && "cannot overwrite original function");
-  OriginalFunction = decl;
+void DerivativeAttr::setOriginalFunctions(
+    ASTContext &context, ArrayRef<AbstractFunctionDecl *> decls) {
+  assert(!OriginalFunctions && "cannot overwrite original function");
+  NumOriginalFunctions = decls.size();
+  OriginalFunctions = context.AllocateCopy(decls).data();
 }
 
 void DerivativeAttr::setOriginalFunctionResolver(
-    LazyMemberLoader *resolver, uint64_t resolverContextData) {
-  assert(!OriginalFunction && "cannot overwrite original function");
-  OriginalFunction = resolver;
-  ResolverContextData = resolverContextData;
+    ASTContext &context, LazyMemberLoader *resolver,
+    ArrayRef<uint64_t> resolverContextData) {
+  assert(!OriginalFunctions && "cannot overwrite original function");
+  Resolver = resolver;
+  NumOriginalFunctions = resolverContextData.size();
+  OriginalFunctions = context.AllocateCopy(resolverContextData).data();
 }
 
-void DerivativeAttr::setOriginalDeclaration(Decl *originalDeclaration) {
-  assert(originalDeclaration && "Original declaration must be non-null");
-  assert(!OriginalDeclaration &&
+void DerivativeAttr::attachToDeclImpl(Decl *originalDeclaration) {
+  // FIXME: This doesn't properly handle PatternBindingDecls with multiple
+  // VarDecls.
+  assert(!OriginalDeclaration || OriginalDeclaration == originalDeclaration &&
          "Original declaration cannot have already been set");
   OriginalDeclaration = originalDeclaration;
 }
@@ -2902,8 +3658,7 @@ TransposeAttr::TransposeAttr(bool implicit, SourceLoc atLoc,
     : DeclAttribute(DeclAttrKind::Transpose, atLoc, baseRange, implicit),
       BaseTypeRepr(baseTypeRepr), OriginalFunctionName(std::move(originalName)),
       NumParsedParameters(params.size()) {
-  std::uninitialized_copy(params.begin(), params.end(),
-                          getTrailingObjects<ParsedAutoDiffParameter>());
+  std::uninitialized_copy(params.begin(), params.end(), getTrailingObjects());
 }
 
 TransposeAttr::TransposeAttr(bool implicit, SourceLoc atLoc,
@@ -2941,9 +3696,9 @@ StorageRestrictionsAttr::StorageRestrictionsAttr(
     : DeclAttribute(DeclAttrKind::StorageRestrictions, AtLoc, Range, Implicit),
       NumInitializes(initializes.size()), NumAccesses(accesses.size()) {
   std::uninitialized_copy(initializes.begin(), initializes.end(),
-                          getTrailingObjects<Identifier>());
+                          getTrailingObjects());
   std::uninitialized_copy(accesses.begin(), accesses.end(),
-                          getTrailingObjects<Identifier>() + NumInitializes);
+                          getTrailingObjects() + NumInitializes);
 }
 
 StorageRestrictionsAttr *
@@ -3012,16 +3767,28 @@ bool ImplementsAttr::isEquivalent(const ImplementsAttr *other,
           && getProtocol(DC) == other->getProtocol(DC);
 }
 
+DeclContext *CustomAttrOwner::getDeclContext() const {
+  ASSERT(!Owner.isNull());
+  if (auto *D = getAsDecl())
+    return D->getDeclContext();
+
+  return dyn_cast<DeclContext *>(Owner);
+}
+
 CustomAttr::CustomAttr(SourceLoc atLoc, SourceRange range, TypeExpr *type,
+                       CustomAttrOwner owner,
                        CustomAttributeInitializer *initContext,
                        ArgumentList *argList, bool implicit)
     : DeclAttribute(DeclAttrKind::Custom, atLoc, range, implicit),
-      typeExpr(type), argList(argList), initContext(initContext) {
+      typeExpr(type), argList(argList), owner(owner), initContext(initContext) {
   assert(type);
+  if (initContext)
+    initContext->setAttribute(this);
   isArgUnsafeBit = false;
 }
 
 CustomAttr *CustomAttr::create(ASTContext &ctx, SourceLoc atLoc, TypeExpr *type,
+                               CustomAttrOwner owner,
                                CustomAttributeInitializer *initContext,
                                ArgumentList *argList, bool implicit) {
   assert(type);
@@ -3030,7 +3797,17 @@ CustomAttr *CustomAttr::create(ASTContext &ctx, SourceLoc atLoc, TypeExpr *type,
     range.End = argList->getEndLoc();
 
   return new (ctx)
-      CustomAttr(atLoc, range, type, initContext, argList, implicit);
+      CustomAttr(atLoc, range, type, owner, initContext, argList, implicit);
+}
+
+void CustomAttr::attachToDeclImpl(Decl *D) {
+  // Prefer to set the parent PatternBindingDecl as the owner for a VarDecl,
+  // this ensures we can handle PBDs with multiple vars.
+  if (auto *VD = dyn_cast<VarDecl>(D)) {
+    if (auto *PBD = VD->getParentPatternBinding())
+      D = PBD;
+  }
+  owner = D;
 }
 
 std::pair<UnqualifiedIdentTypeRepr *, DeclRefTypeRepr *>
@@ -3048,6 +3825,40 @@ CustomAttr::destructureMacroRef() {
     }
   }
   return {nullptr, nullptr};
+}
+
+ASTContext &CustomAttr::getASTContext() const {
+  return getOwner().getDeclContext()->getASTContext();
+}
+
+bool CustomAttr::shouldPreferPropertyWrapperOverMacro() const {
+  // If we have a VarDecl in a local context, prefer to use a property wrapper
+  // if one exists. This is necessary since we don't properly support peer
+  // declarations in local contexts, so want to use a property wrapper if one
+  // exists.
+  if (auto *D = getOwner().getAsDecl()) {
+    if ((isa<VarDecl>(D) || isa<PatternBindingDecl>(D)) &&
+        D->getDeclContext()->isLocalContext()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+NominalTypeDecl *CustomAttr::getNominalDecl() const {
+  auto &eval = getASTContext().evaluator;
+  auto *mutThis = const_cast<CustomAttr *>(this);
+  return evaluateOrDefault(eval, CustomAttrNominalRequest{mutThis}, nullptr);
+}
+
+MacroDecl *CustomAttr::getResolvedMacro() const {
+  auto &eval = getASTContext().evaluator;
+  auto *mutThis = const_cast<CustomAttr *>(this);
+
+  auto declRef =
+      evaluateOrDefault(eval, ResolveMacroRequest{mutThis}, ConcreteDeclRef());
+
+  return dyn_cast_or_null<MacroDecl>(declRef.getDecl());
 }
 
 TypeRepr *CustomAttr::getTypeRepr() const { return typeExpr->getTypeRepr(); }
@@ -3140,16 +3951,16 @@ bool MacroRoleAttr::hasNameKind(MacroIntroducedDeclNameKind kind) const {
   }) != getNames().end();
 }
 
-StringRef ExternAttr::getCName(const FuncDecl *D) const {
+StringRef ExternAttr::getCName(const ValueDecl *D) const {
   if (auto cName = this->Name)
     return cName.value();
   // If no name was specified, fall back on the Swift base name without mangling.
-  // Base name is always available and non-empty for FuncDecl.
+  // Base name is always available and non-empty for functions and variables.
   return D->getBaseIdentifier().str();
 }
 
-ExternAttr *ExternAttr::find(DeclAttributes &attrs, ExternKind kind) {
-  for (DeclAttribute *attr : attrs) {
+const ExternAttr *ExternAttr::find(const DeclAttributes &attrs, ExternKind kind) {
+  for (const DeclAttribute *attr : attrs) {
     if (auto *externAttr = dyn_cast<ExternAttr>(attr)) {
       if (externAttr->getExternKind() == kind)
         return externAttr;
@@ -3171,6 +3982,13 @@ DeclAttributes::getEffectiveSendableAttr() const {
 
   if (auto sendableAttr = getAttribute<SendableAttr>())
     return sendableAttr;
+
+  // ~Sendable on declarations imported from Objective-C.
+  for (auto *attr : getAttributes<SynthesizedProtocolAttr>()) {
+    if (attr->getProtocol()->isSpecificProtocol(KnownProtocolKind::Sendable) &&
+        attr->isSuppressed())
+      return nullptr;
+  }
 
   return assumedAttr;
 }
@@ -3203,7 +4021,7 @@ AllowFeatureSuppressionAttr::AllowFeatureSuppressionAttr(
   Bits.AllowFeatureSuppressionAttr.Inverted = inverted;
   Bits.AllowFeatureSuppressionAttr.NumFeatures = features.size();
   std::uninitialized_copy(features.begin(), features.end(),
-                          getTrailingObjects<Identifier>());
+                          getTrailingObjects());
 }
 
 AllowFeatureSuppressionAttr *AllowFeatureSuppressionAttr::create(
@@ -3295,4 +4113,10 @@ bool swift::hasAttribute(const LangOptions &langOpts,
     return true;
 
   return false;
+}
+
+bool CArrayProjectionAttr::isVisible(const ASTContext &ctx) const {
+  auto *clangLoader = ctx.getClangModuleLoader();
+  return !clangLoader ||
+         clangLoader->getVisibleCArrayProjection() == getProjection();
 }

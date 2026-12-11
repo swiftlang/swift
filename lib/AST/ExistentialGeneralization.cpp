@@ -18,9 +18,9 @@
 #include "swift/AST/CanTypeVisitor.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/GenericSignature.h"
+#include "swift/AST/PackConformance.h"
 #include "swift/AST/Requirement.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Assertions.h"
 #include "llvm/ADT/DenseMap.h"
 
 using namespace swift;
@@ -58,7 +58,7 @@ public:
     auto sig = buildGenericSignature(ctx, GenericSignature(),
                                      addedParameters,
                                      addedRequirements,
-                                     /*allowInverses=*/false);
+                                     DefaultRequirementOptions());
 
     // TODO: minimize the signature by removing redundant generic
     // parameters.
@@ -114,9 +114,6 @@ private:
   }
 
   // Generalize the type arguments of nominal types.
-  Type visitBoundGenericType(CanBoundGenericType origType) {
-    return generalizeGenericArguments(origType->getDecl(), origType);
-  }
   Type visitNominalType(CanNominalType origType) {
     auto decl = origType->getDecl();
     if (decl->isGenericContext())
@@ -135,18 +132,6 @@ private:
               generalizeStructure(origType.getInstanceType()));
   }
 
-  // These types can be generalized by a recursive transform of
-  // their component types; we don't need to exclude anything or
-  // handle conformances.
-#define GENERALIZE_COMPONENTS(ID)                              \
-  Type visit##ID##Type(Can##ID##Type origType) {               \
-    return generalizeComponentTypes(origType);                 \
-  }
-  GENERALIZE_COMPONENTS(Function)
-  GENERALIZE_COMPONENTS(Metatype)
-  GENERALIZE_COMPONENTS(Tuple)
-#undef GENERALIZE_COMPONENTS
-
   // These types can never contain component types with abstract
   // constraints, so generalizeComponentType should always substitute
   // them out.
@@ -154,6 +139,9 @@ private:
   Type visit##ID##Type(Can##ID##Type origType) {               \
     llvm_unreachable(#ID "Type has no structure to preserve"); \
   }
+  NO_PRESERVABLE_STRUCTURE(Function)
+  NO_PRESERVABLE_STRUCTURE(Metatype)
+  NO_PRESERVABLE_STRUCTURE(Tuple)
   NO_PRESERVABLE_STRUCTURE(Archetype)
   NO_PRESERVABLE_STRUCTURE(Builtin)
   NO_PRESERVABLE_STRUCTURE(DependentMember)
@@ -163,6 +151,7 @@ private:
   NO_PRESERVABLE_STRUCTURE(PackExpansion)
   NO_PRESERVABLE_STRUCTURE(PackElement)
   NO_PRESERVABLE_STRUCTURE(Integer)
+  NO_PRESERVABLE_STRUCTURE(Hidden)
 #undef NO_PRESERVABLE_STRUCTURE
 
   // These types simply shouldn't appear in types that we generalize at all.
@@ -182,6 +171,8 @@ private:
   INVALID_TO_GENERALIZE(SILPack)
   INVALID_TO_GENERALIZE(SILToken)
   INVALID_TO_GENERALIZE(SILMoveOnlyWrapped)
+  INVALID_TO_GENERALIZE(Join)
+  INVALID_TO_GENERALIZE(Meet)
 #undef INVALID_TO_GENERALIZE
 
   /// Generalize the generic arguments of the given generic type.s
@@ -190,13 +181,18 @@ private:
     auto origSubs = type->getContextSubstitutionMap(decl);
 
     // Generalize all of the arguments.
+    auto origSig = origSubs.getGenericSignature();
+    auto origParams = origSig.getGenericParams();
     auto origArgs = origSubs.getReplacementTypes();
+    ASSERT(origParams.size() == origArgs.size());
+
     SmallVector<Type, 4> newArgs;
-    for (auto origArg: origArgs) {
-      newArgs.push_back(generalizeComponentType(CanType(origArg)));
+    for (unsigned i = 0, e = origParams.size(); i < e; ++i) {
+      auto origParam = origParams[i];
+      auto origArg = origArgs[i];
+      newArgs.push_back(generalizeComponentType(origParam, CanType(origArg)));
     }
 
-    auto origSig = origSubs.getGenericSignature();
 
     // Generalize all of the conformances.
     // TODO: for abstract requirements, we might not generalize all
@@ -206,9 +202,18 @@ private:
     for (const auto &req : origSig.getRequirements()) {
       if (req.getKind() != RequirementKind::Conformance)
         continue;
-      newConformances.push_back(
-          ProtocolConformanceRef::forAbstract(req.getFirstType(),
-                                              req.getProtocolDecl()));
+
+      auto *proto = req.getProtocolDecl();
+      auto origType = req.getFirstType();
+      auto origConf = ProtocolConformanceRef::forAbstract(origType, proto);
+      if (origType->isParameterPack()) {
+        auto packType = PackType::getSingletonPackExpansion(origType);
+        newConformances.push_back(
+          ProtocolConformanceRef(PackConformance::get(packType, proto, {origConf})));
+
+      } else {
+        newConformances.push_back(origConf);
+      }
     }
 
     auto newSubs = SubstitutionMap::get(origSig, newArgs, newConformances);
@@ -221,11 +226,12 @@ private:
       if (origReq.getKind() != RequirementKind::Conformance) continue;
       auto origConformance = origConformances[i++];
 
-      auto newReq = origReq.subst(newSubs);
+      auto newReq = origReq.subst(newSubs,
+                                  SubstFlags::PreservePackExpansionLevel);
       addedRequirements.push_back(newReq);
 
-      substConformances.insert({{newReq.getFirstType()->getCanonicalType(),
-                                 newReq.getProtocolDecl()},
+      substConformances.insert({{origReq.getFirstType()->getCanonicalType(),
+                                 origReq.getProtocolDecl()},
                                 origConformance});
     }
 
@@ -233,20 +239,20 @@ private:
     return decl->getDeclaredInterfaceType().subst(newSubs);
   }
 
-  /// Generalize the given type by preserving its top-level structure
-  /// but generalizing its component types.
-  Type generalizeComponentTypes(CanType type) {
-    return type.transformRec(
-        [&](TypeBase *componentType) -> std::optional<Type> {
-          // Ignore the top level.
-          if (componentType == type.getPointer())
-            return std::nullopt;
+  Type generalizeComponentType(CanType origArg) {
+    // Create a new generalization type parameter and record the
+    // substitution.
+    auto newParam = GenericTypeParamType::getType(
+        /*depth*/ 0, /*index*/ substTypes.size(),
+        ctx);
+    addedParameters.push_back(newParam);
 
-          return generalizeComponentType(CanType(componentType));
-        });
+    substTypes.insert({CanType(newParam), origArg});
+    return newParam;
   }
 
-  Type generalizeComponentType(CanType origArg) {
+  Type generalizeComponentType(GenericTypeParamType *origParam,
+                               CanType origArg) {
     // TODO: Abstract constraints (some P) introduce *existential*
     // component types, which are not substitutable.  Therefore, types
     // containing them must be generalized preserving that structure
@@ -257,12 +263,18 @@ private:
 
     // Create a new generalization type parameter and record the
     // substitution.
-    auto newParam = GenericTypeParamType::getType(/*depth*/ 0,
-                                                  /*index*/ substTypes.size(),
-                                                  ctx);
+    auto newParam = GenericTypeParamType::get(
+        origParam->getParamKind(),
+        /*depth*/ 0, /*index*/ substTypes.size(), /*weight*/ 0,
+        origParam->getValueType(),
+        ctx);
     addedParameters.push_back(newParam);
 
     substTypes.insert({CanType(newParam), origArg});
+
+    if (origParam->isParameterPack())
+      return PackType::getSingletonPackExpansion(origParam);
+
     return newParam;
   }
 };

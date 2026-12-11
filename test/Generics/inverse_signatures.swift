@@ -1,16 +1,13 @@
 // RUN: %target-swift-frontend \
-// RUN:   -enable-experimental-feature SuppressedAssociatedTypes \
 // RUN:   -verify -typecheck %s -debug-generic-signatures \
 // RUN:   -debug-inverse-requirements 2>&1 | %FileCheck %s --implicit-check-not "error:"
-
-// REQUIRES: swift_feature_SuppressedAssociatedTypes
 
 // CHECK-LABEL: (file).genericFn@
 // CHECK: Generic signature: <T where T : Copyable, T : Escapable>
 func genericFn<T>(_ t: T) {}
 
 // CHECK-LABEL: .withInverse1@
-// CHECK: Generic signature: <T where T : Escapable>
+// CHECK: Generic signature: <T where T : Deinitable, T : Escapable>
 func withInverse1<T: ~Copyable>(_ t: borrowing T) {}
 
 // CHECK-LABEL: .withInverse2@
@@ -18,11 +15,11 @@ func withInverse1<T: ~Copyable>(_ t: borrowing T) {}
 func withInverse2<T: ~Escapable>(_ t: borrowing T) {}
 
 // CHECK-LABEL: .withInverse3@
-// CHECK: Generic signature: <T>
+// CHECK: Generic signature: <T where T : Deinitable>
 func withInverse3<T: ~Copyable & ~Escapable>(_ t: borrowing T) {}
 
 // CHECK-LABEL: .where1@
-// CHECK: Generic signature: <T where T : Escapable>
+// CHECK: Generic signature: <T where T : Deinitable, T : Escapable>
 func where1<T>(_ t: borrowing T) where T: ~Copyable {}
 
 // CHECK-LABEL: .where2@
@@ -70,7 +67,7 @@ func withSomeEmpty(_ t: some Empty) {}
 func withSomeProto(_ t: some NoCopyP) {}
 
 // CHECK-LABEL: .withInverseSome@
-// CHECK: Canonical generic signature: <τ_0_0 where τ_0_0 : Escapable>
+// CHECK: Canonical generic signature: <τ_0_0 where τ_0_0 : Deinitable, τ_0_0 : Escapable>
 func withInverseSome(_ t: borrowing some ~Copyable) {}
 
 // CHECK-LABEL: .checkAnyObject@
@@ -87,7 +84,7 @@ func checkSoup<T>(_ t: T) where T: Soup {}
 struct S1<T> {}
 
 // CHECK-LABEL: .S1_I@
-// CHECK: Generic signature: <T where T : Escapable>
+// CHECK: Generic signature: <T where T : Deinitable, T : Escapable>
 struct S1_I<T: ~Copyable> {}
 
 // CHECK-LABEL: .C1@
@@ -95,19 +92,19 @@ struct S1_I<T: ~Copyable> {}
 class C1<T, U> {}
 
 // CHECK-LABEL: .C1_IC@
-// CHECK: Generic signature: <T, U where T : Escapable, U : Copyable, U : Escapable>
+// CHECK: Generic signature: <T, U where T : Deinitable, T : Escapable, U : Copyable, U : Escapable>
 class C1_IC<T: ~Copyable, U> {}
 
 // CHECK-LABEL: .C1_CI@
-// CHECK: Generic signature: <T, U where T : Copyable, T : Escapable, U : Escapable>
+// CHECK: Generic signature: <T, U where T : Copyable, T : Escapable, U : Deinitable, U : Escapable>
 class C1_CI<T, U> where U: ~Copyable {}
 
 // CHECK-LABEL: .C1_II@
-// CHECK: Generic signature: <T, U where T : Escapable, U : Escapable>
+// CHECK: Generic signature: <T, U where T : Deinitable, T : Escapable, U : Deinitable, U : Escapable>
 class C1_II<T: ~Copyable, U: ~Copyable> {}
 
 // CHECK-LABEL: .Empty@
-// CHECK: Requirement signature: <Self>
+// CHECK: Requirement signature: <Self where Self : Deinitable>
 protocol Empty: ~Copyable, ~Escapable {}
 
 // CHECK-LABEL: .NoEscapeP@
@@ -123,7 +120,7 @@ protocol NoEscapeP2 where Self: NoEscapeP & ~Escapable {}
 protocol ForgotTildeEscape where Self: NoEscapeP {}
 
 // CHECK-LABEL: .NoCopyP@
-// CHECK: Requirement signature: <Self where Self : Escapable>
+// CHECK: Requirement signature: <Self where Self : Deinitable, Self : Escapable>
 protocol NoCopyP: ~Copyable {}
 
 // CHECK-LABEL: .NoCopyP2@
@@ -142,43 +139,9 @@ protocol CopyP2: CopyP {}
 // CHECK: Requirement signature: <Self where Self : Copyable, Self : NoCopyP>
 protocol CopyInheritsNC: NoCopyP {}
 
-// CHECK-LABEL: .P2@
-// CHECK: <Self where Self : Copyable, Self : Escapable, Self.[P2]A : Copyable, Self.[P2]A : Escapable>
-protocol P2 { associatedtype A }
-
-// CHECK-LABEL: .P2_IC@
-// CHECK: <Self where Self : Escapable, Self.[P2_IC]A : Copyable, Self.[P2_IC]A : Escapable>
-protocol P2_IC: ~Copyable { associatedtype A }
-
-// CHECK-LABEL: .P2_CI@
-// CHECK: Requirement signature: <Self where Self : Copyable, Self : Escapable, Self.[P2_CI]A : Escapable>
-protocol P2_CI { associatedtype A: ~Copyable }
-
-// CHECK-LABEL: .P2_II@
-// CHECK: Requirement signature: <Self where Self : Escapable, Self.[P2_II]A : Escapable>
-protocol P2_II: ~Copyable { associatedtype A: ~Copyable }
-
-// CHECK-LABEL: .P3@
-// CHECK: Requirement signature: <Self where Self.[P3]B : Copyable>
-protocol P3 where Self: (~Copyable & ~Escapable) { associatedtype B: ~Escapable }
-
-// CHECK-LABEL: .P4@
-// CHECK: Requirement signature: <Self where Self : Copyable, Self.[P4]B : Copyable, Self.[P4]C : Escapable>
-protocol P4: ~Escapable {
-  associatedtype B: ~Escapable
-  associatedtype C: ~Copyable
-  associatedtype D: ~Escapable, ~Copyable
-}
-
-// CHECK-LABEL: .Explicit@
-// CHECK: Requirement signature: <Self where Self : Copyable, Self : Escapable, Self.[Explicit]Elm : Copyable, Self.[Explicit]Elm : Escapable>
-protocol Explicit: Copyable, Escapable {
-  associatedtype Elm: Copyable, Escapable
-}
-
 // CHECK-LABEL: .Cond@
-// CHECK: Generic signature: <T where T : Escapable>
-// CHECK-NEXT: Canonical generic signature: <τ_0_0 where τ_0_0 : Escapable>
+// CHECK: Generic signature: <T where T : Deinitable, T : Escapable>
+// CHECK-NEXT: Canonical generic signature: <τ_0_0 where τ_0_0 : Deinitable, τ_0_0 : Escapable>
 struct Cond<T: ~Copyable>: ~Copyable {}
 
 // CHECK-LABEL: ExtensionDecl line={{.*}} base=Cond
@@ -187,23 +150,42 @@ struct Cond<T: ~Copyable>: ~Copyable {}
 
 // CHECK-LABEL: ExtensionDecl line={{.*}} base=Cond
 // CHECK:       (normal_conformance type="Cond<T>" protocol="Copyable"
+// CHECK-NEXT:       (assoc_conformance type="Self" proto="Deinitable"
+// CHECK-NEXT:         (builtin_conformance type="Cond<T>" protocol="Deinitable"{{.*}}))
 // CHECK-NEXT:       (requirement "T" conforms_to "Copyable"))
 extension Cond: Copyable where T: Copyable {}
 
 
 // CHECK-LABEL: .FullyGenericArg@
-// CHECK: Generic signature: <T>
-// CHECK-NEXT: Canonical generic signature: <τ_0_0>
+// CHECK: Generic signature: <T where T : Deinitable>
+// CHECK-NEXT: Canonical generic signature: <τ_0_0 where τ_0_0 : Deinitable>
 struct FullyGenericArg<T: ~Escapable & ~Copyable> {}
 
 // CHECK-LABEL: StructDecl name=FullyGenericArg
 // CHECK-NEXT:    (builtin_conformance type="FullyGenericArg<T>" protocol="Copyable"{{.*}})
 // CHECK-NEXT:    (builtin_conformance type="FullyGenericArg<T>" protocol="Escapable"{{.*}})
+// CHECK-NEXT:    (builtin_conformance type="FullyGenericArg<T>" protocol="Deinitable"{{.*}})
 
 // CHECK-LABEL: ExtensionDecl line={{.*}} base=FullyGenericArg
-// CHECK: Generic signature: <T>
-// CHECK-NEXT: Canonical generic signature: <τ_0_0>
+// CHECK: Generic signature: <T where T : Deinitable>
+// CHECK-NEXT: Canonical generic signature: <τ_0_0 where τ_0_0 : Deinitable>
 
 // CHECK-LABEL: ExtensionDecl line={{.*}} base=FullyGenericArg
-// CHECK-NEXT: (normal_conformance type="FullyGenericArg<T>" protocol="Empty"{{.*}})
+// CHECK-NEXT: (normal_conformance type="FullyGenericArg<T>" protocol="Empty"{{.*}}
+// CHECK-NEXT:   (assoc_conformance type="Self" proto="Deinitable"
+// CHECK-NEXT:     (builtin_conformance type="FullyGenericArg<T>" protocol="Deinitable"{{.*}})))
 extension FullyGenericArg: Empty where T: ~Copyable, T: ~Escapable {}
+
+// CHECK-LABEL: .P2@
+// CHECK: <Self where Self : Copyable, Self : Escapable, Self.[P2]A : Copyable, Self.[P2]A : Escapable>
+protocol P2 { associatedtype A }
+
+// CHECK-LABEL: .P2_IC@
+// CHECK: <Self where Self : Deinitable, Self : Escapable, Self.[P2_IC]A : Copyable, Self.[P2_IC]A : Escapable>
+protocol P2_IC: ~Copyable { associatedtype A }
+
+// CHECK-LABEL: .Explicit@
+// CHECK: Requirement signature: <Self where Self : Copyable, Self : Escapable, Self.[Explicit]Elm : Copyable, Self.[Explicit]Elm : Escapable>
+protocol Explicit: Copyable, Escapable {
+  associatedtype Elm: Copyable, Escapable
+}

@@ -1,0 +1,3 @@
+#!/bin/zsh
+# --disable-sandbox: SwiftPM's sandbox fails if the tool is run within another sandbox (e.g. by an AI agent).
+exec "$0:A:h/swift-dev-utils/run" --disable-sandbox mutation-tester "$@"

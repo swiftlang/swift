@@ -17,16 +17,18 @@
 #include "swift/AST/Decl.h"
 #include "swift/AST/DiagnosticsParse.h"
 #include "swift/AST/DistributedDecl.h"
+#include "swift/AST/Expr.h"
+#include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/SemanticAttrs.h"
 #include "swift/Basic/Assertions.h"
-#include "clang/AST/Mangle.h"
+#include "swift/Basic/CodeGenerationModel.h"
 
 using namespace swift;
 
 SILFunction *SILFunctionBuilder::getOrCreateFunction(
     SILLocation loc, StringRef name, SILLinkage linkage,
-    CanSILFunctionType type, IsBare_t isBareSILFunction,
+    CanSILFunctionType type, ActorIsolation isolation, IsBare_t isBareSILFunction,
     IsTransparent_t isTransparent, SerializedKind_t serializedKind,
     IsDynamicallyReplaceable_t isDynamic, IsDistributed_t isDistributed,
     IsRuntimeAccessible_t isRuntimeAccessible, ProfileCounter entryCount,
@@ -39,11 +41,10 @@ SILFunction *SILFunctionBuilder::getOrCreateFunction(
     return fn;
   }
 
-  auto fn = SILFunction::create(mod, linkage, name, type, nullptr, loc,
-                                isBareSILFunction, isTransparent, serializedKind,
-                                entryCount, isDynamic, isDistributed,
-                                isRuntimeAccessible, IsNotExactSelfClass,
-                                isThunk, subclassScope);
+  auto fn = SILFunction::create(
+      mod, linkage, name, type, isolation, nullptr, loc, isBareSILFunction,
+      isTransparent, serializedKind, entryCount, isDynamic, isDistributed,
+      isRuntimeAccessible, IsNotExactSelfClass, isThunk, subclassScope);
   fn->setDebugScope(new (mod) SILDebugScope(loc, fn));
   return fn;
 }
@@ -61,49 +62,71 @@ void SILFunctionBuilder::addFunctionAttributes(
   // function as force emitting all optremarks including assembly vision
   // remarks. This allows us to emit the assembly vision remarks without needing
   // to change any of the underlying optremark mechanisms.
-  if (Attrs.getAttribute(DeclAttrKind::EmitAssemblyVisionRemarks))
+  if (Attrs.getAttribute(DeclAttrKind::EmitAssemblyVisionRemarks) ||
+      M.getOptions().EnableGlobalAssemblyVision)
     F->addSemanticsAttr(semantics::FORCE_EMIT_OPT_REMARK_PREFIX);
 
-  // Propagate @_specialize.
-  for (auto *A : Attrs.getAttributes<AbstractSpecializeAttr>()) {
-    auto *SA = cast<AbstractSpecializeAttr>(A);
-    auto kind =
-        SA->getSpecializationKind() == SpecializeAttr::SpecializationKind::Full
-            ? SILSpecializeAttr::SpecializationKind::Full
-            : SILSpecializeAttr::SpecializationKind::Partial;
-    assert(!constant.isNull());
-    SILFunction *targetFunction = nullptr;
-    auto *attributedFuncDecl = constant.getAbstractFunctionDecl();
-    auto *targetFunctionDecl = SA->getTargetFunctionDecl(attributedFuncDecl);
-    // Filter out _spi.
-    auto spiGroups = SA->getSPIGroups();
-    bool hasSPI = !spiGroups.empty();
-    if (hasSPI) {
-      if (attributedFuncDecl->getModuleContext() != M.getSwiftModule() &&
-          !M.getSwiftModule()->isImportedAsSPI(SA, attributedFuncDecl)) {
-        continue;
+  if (F->getRepresentation() != SILFunctionTypeRepresentation::ObjCMethod) {
+    // Propagate @_specialize.
+    for (auto *A : Attrs.getAttributes<AbstractSpecializeAttr>()) {
+      auto *SA = cast<AbstractSpecializeAttr>(A);
+      auto kind = SA->getSpecializationKind() ==
+                          SpecializeAttr::SpecializationKind::Full
+                      ? SILSpecializeAttr::SpecializationKind::Full
+                      : SILSpecializeAttr::SpecializationKind::Partial;
+      assert(!constant.isNull());
+      SILFunction *targetFunction = nullptr;
+      auto *attributedFuncDecl = constant.getAbstractFunctionDecl();
+      auto *targetFunctionDecl = SA->getTargetFunctionDecl(attributedFuncDecl);
+      // Filter out _spi.
+      auto spiGroups = SA->getSPIGroups();
+      bool hasSPI = !spiGroups.empty();
+      if (hasSPI) {
+        if (attributedFuncDecl->getModuleContext() != M.getSwiftModule() &&
+            !M.getSwiftModule()->isImportedAsSPI(SA, attributedFuncDecl)) {
+          continue;
+        }
+      }
+      assert(spiGroups.size() <= 1 &&
+             "SIL does not support multiple SPI groups");
+      Identifier spiGroupIdent;
+      if (hasSPI) {
+        spiGroupIdent = spiGroups[0];
+      }
+      auto availability = AvailabilityInference::annotatedAvailableRangeForAttr(
+          attributedFuncDecl, SA, M.getSwiftModule()->getASTContext());
+      auto specializedSignature =
+          SA->getSpecializedSignature(attributedFuncDecl);
+      if (targetFunctionDecl) {
+        SILDeclRef declRef(targetFunctionDecl, constant.kind, false);
+        targetFunction = getOrCreateDeclaration(targetFunctionDecl, declRef);
+        F->addSpecializeAttr(SILSpecializeAttr::create(
+            M, specializedSignature, SA->getTypeErasedParams(),
+            SA->isExported(), kind, targetFunction, spiGroupIdent,
+            attributedFuncDecl->getModuleContext(), availability,
+            SA->isPublic()));
+      } else {
+        F->addSpecializeAttr(SILSpecializeAttr::create(
+            M, specializedSignature, SA->getTypeErasedParams(),
+            SA->isExported(), kind, nullptr, spiGroupIdent,
+            attributedFuncDecl->getModuleContext(), availability,
+            SA->isPublic()));
       }
     }
-    assert(spiGroups.size() <= 1 && "SIL does not support multiple SPI groups");
-    Identifier spiGroupIdent;
-    if (hasSPI) {
-      spiGroupIdent = spiGroups[0];
-    }
-    auto availability = AvailabilityInference::annotatedAvailableRangeForAttr(
-        attributedFuncDecl, SA, M.getSwiftModule()->getASTContext());
-    auto specializedSignature = SA->getSpecializedSignature(attributedFuncDecl);
-    if (targetFunctionDecl) {
-      SILDeclRef declRef(targetFunctionDecl, constant.kind, false);
-      targetFunction = getOrCreateDeclaration(targetFunctionDecl, declRef);
-      F->addSpecializeAttr(SILSpecializeAttr::create(
-          M, specializedSignature, SA->getTypeErasedParams(),
-          SA->isExported(), kind, targetFunction, spiGroupIdent,
-          attributedFuncDecl->getModuleContext(), availability));
-    } else {
-      F->addSpecializeAttr(SILSpecializeAttr::create(
-          M, specializedSignature, SA->getTypeErasedParams(),
-          SA->isExported(), kind, nullptr, spiGroupIdent,
-          attributedFuncDecl->getModuleContext(), availability));
+
+    // Propagate '@specialized' on the member's type, exported or not, except
+    // to default argument generators, which are emitted into clients.
+    auto *member = constant.getAbstractFunctionDecl();
+    if (member && !constant.isDefaultArgGenerator()) {
+      SmallVector<SpecializedAttr::TypeLevelSpecialization, 2> typeLevelSigs;
+      SpecializedAttr::getTypeLevelSpecializations(member, typeLevelSigs);
+      for (auto [sig, exported, module] : typeLevelSigs)
+        F->addSpecializeAttr(SILSpecializeAttr::create(
+            M, sig, /*typeErasedParams=*/{}, exported,
+            SILSpecializeAttr::SpecializationKind::Full,
+            /*target=*/nullptr, Identifier(), module,
+            AvailabilityRange::alwaysAvailable(),
+            /*isSpecializedSpelling=*/true));
     }
   }
 
@@ -123,6 +146,10 @@ void SILFunctionBuilder::addFunctionAttributes(
       } else {
         F->setEffectsKind(effectsAttr->getKind());
       }
+    }
+
+    if (auto asmName = constant.getAsmName()) {
+      F->setAsmName(M.getASTContext().AllocateCopy(*asmName));
     }
   }
 
@@ -162,25 +189,33 @@ void SILFunctionBuilder::addFunctionAttributes(
     F->setOptimizationMode(OA->getMode());
   }
 
-  // @_silgen_name and @_cdecl functions may be called from C code somewhere.
-  if (Attrs.hasAttribute<SILGenNameAttr>() || Attrs.hasAttribute<CDeclAttr>())
+  // @_silgen_name and C-exported functions may be called from C code.
+  if (Attrs.hasAttribute<SILGenNameAttr>())
     F->setHasCReferences(true);
+  if (auto *AFD = constant.getAbstractFunctionDecl())
+    if (AFD->getCDeclKind())
+      F->setHasCReferences(true);
 
   for (auto *EA : Attrs.getAttributes<ExposeAttr>()) {
     bool shouldExportDecl = true;
     if (Attrs.hasAttribute<CDeclAttr>()) {
-      // If the function is marked with @cdecl, expose only C compatible
+      // If the function is marked with @c, expose only C compatible
       // thunk function.
-      shouldExportDecl = constant.isNativeToForeignThunk();
+      shouldExportDecl = constant.isNativeToForeignThunk() || constant.isForeign;
     }
+    // A variable's storage is exported by IRGen, not its accessors.
+    if (constant.isNull() || isa_and_nonnull<VarDecl>(constant.getDecl()))
+      shouldExportDecl = false;
     if (EA->getExposureKind() == ExposureKind::Wasm && shouldExportDecl) {
       // A wasm-level exported function must be retained if it appears in a
       // compilation unit.
       F->setMarkedAsUsed(true);
-      if (EA->Name.empty())
-        F->setWasmExportName(F->getName());
-      else
+      if (!EA->Name.empty())
         F->setWasmExportName(EA->Name);
+      else if (!F->asmName().empty())
+        F->setWasmExportName(F->asmName());
+      else
+        F->setWasmExportName(F->getName());
     }
   }
 
@@ -202,6 +237,10 @@ void SILFunctionBuilder::addFunctionAttributes(
     F->setPerfConstraints(PerformanceConstraints::NoExistentials);
   } else if (Attrs.hasAttribute<NoObjCBridgingAttr>()) {
     F->setPerfConstraints(PerformanceConstraints::NoObjCBridging);
+  } else if (M.getASTContext().LangOpts.hasFeature(Feature::ManualOwnership) &&
+             constant && constant.hasDecl() && !constant.isImplicit() &&
+             !Attrs.hasAttribute<NoManualOwnershipAttr>()) {
+    F->setPerfConstraints(PerformanceConstraints::ManualOwnership);
   }
 
   if (Attrs.hasAttribute<LexicalLifetimesAttr>()) {
@@ -236,11 +275,14 @@ void SILFunctionBuilder::addFunctionAttributes(
     return;
   auto *decl = constant.getDecl();
 
-  // Don't add section for addressor functions (where decl is a global)
-  if (isa<FuncDecl>(decl)) {
-    if (auto *SA = Attrs.getAttribute<SectionAttr>())
-      F->setSection(SA->Name);
+  // Add section for anything that was originally a function.
+  if (isa<AbstractFunctionDecl>(decl)) {
+    if (auto sectionName = decl->getSection())
+      F->setSection(*sectionName);
   }
+
+  if (auto *TA = decl->getAttrs().getAttribute<TargetAttr>())
+    F->setTargetFeatures(TA->Value);
 
   // Only emit replacements for the objc entry point of objc methods.
   // There is one exception: @_dynamicReplacement(for:) of @objc methods in
@@ -276,12 +318,21 @@ void SILFunctionBuilder::addFunctionAttributes(
   } else if (constant.isDistributedThunk()) {
     // It's okay for `decodeFuncDecl` to be null because system could be
     // generic.
-    if (auto decodeFuncDecl =
-            getAssociatedDistributedInvocationDecoderDecodeNextArgumentFunction(
-                decl)) {
-      auto decodeRef = SILDeclRef(decodeFuncDecl);
-      auto *adHocFunc = getOrCreateDeclaration(decodeFuncDecl, decodeRef);
-      F->setReferencedAdHocRequirementWitnessFunction(adHocFunc);
+    //
+    // In Embedded Swift, the receiver-side runtime entry that would otherwise
+    // look up `decodeNextArgument` by mangled name (and require the witness
+    // to be alive) is not used: distributed dispatch is fully concrete and
+    // goes through a compile-time-known accessor. Skip the artificial
+    // reference so the generic-over-SerializationRequirement witness can be
+    // DCE'd and is never emitted into IR.
+    if (!mod.getASTContext().LangOpts.hasFeature(Feature::Embedded)) {
+      if (auto decodeFuncDecl =
+              getAssociatedDistributedInvocationDecoderDecodeNextArgumentFunction(
+                  decl)) {
+        auto decodeRef = SILDeclRef(decodeFuncDecl);
+        auto *adHocFunc = getOrCreateDeclaration(decodeFuncDecl, decodeRef);
+        F->setReferencedAdHocRequirementWitnessFunction(adHocFunc);
+      }
     }
   }
 }
@@ -302,11 +353,11 @@ SILFunction *SILFunctionBuilder::getOrCreateFunction(
     // functions are mistakenly mapped to the same name (e.g. with @_cdecl).
     // We want to issue a regular error in this case and not crash with an
     // assert.
-    assert(mod.getStage() == SILStage::Raw ||
+    assert(mod.getStageFloor() == SILStage::Raw ||
            fn->getLoweredFunctionType() == constantType);
     auto linkageForDef = constant.getLinkage(ForDefinition_t::ForDefinition);
     auto fnLinkage = fn->getLinkage();
-    assert(mod.getStage() == SILStage::Raw || fn->getLinkage() == linkage ||
+    assert(mod.getStageFloor() == SILStage::Raw || fn->getLinkage() == linkage ||
            (forDefinition == ForDefinition_t::NotForDefinition &&
             (fnLinkage == linkageForDef ||
              (linkageForDef == SILLinkage::PublicNonABI ||
@@ -334,6 +385,8 @@ SILFunction *SILFunctionBuilder::getOrCreateFunction(
   Inline_t inlineStrategy = InlineDefault;
   if (constant.isNoinline())
     inlineStrategy = NoInline;
+  else if (constant.isUnderscoredAlwaysInline())
+    inlineStrategy = HeuristicAlwaysInline;
   else if (constant.isAlwaysInline())
     inlineStrategy = AlwaysInline;
 
@@ -353,10 +406,10 @@ SILFunction *SILFunctionBuilder::getOrCreateFunction(
   IsRuntimeAccessible_t isRuntimeAccessible = IsNotRuntimeAccessible;
 
   auto *F = SILFunction::create(
-      mod, linkage, name, constantType, nullptr, std::nullopt, IsNotBare,
-      IsTrans, IsSer, entryCount, IsDyn, IsDistributed, isRuntimeAccessible,
-      IsNotExactSelfClass, IsNotThunk, constant.getSubclassScope(),
-      inlineStrategy);
+      mod, linkage, name, constantType, constant.getActorIsolation(),
+      nullptr, std::nullopt, IsNotBare, IsTrans, IsSer, entryCount,
+      IsDyn, IsDistributed, isRuntimeAccessible, IsNotExactSelfClass,
+      IsNotThunk, constant.getSubclassScope(), inlineStrategy);
   F->setDebugScope(new (mod) SILDebugScope(loc, F));
 
   if (constant.isGlobal())
@@ -365,14 +418,44 @@ SILFunction *SILFunctionBuilder::getOrCreateFunction(
   if (constant.hasDecl()) {
     auto decl = constant.getDecl();
 
-    if (constant.isForeign && decl->hasClangNode() &&
-        !decl->getObjCImplementationDecl())
-      F->setClangNodeOwner(decl);
+    if (constant.isForeign && decl->hasClangNode()) {
+      bool clangProvidesBody = !decl->getObjCImplementationDecl();
+      if (!clangProvidesBody) {
+        if (auto *thunk = dyn_cast<FuncDecl>(decl)) {
+          auto *loader = decl->getASTContext().getClangModuleLoader();
+          clangProvidesBody =
+              loader->getOriginalForVirtualThunk(thunk) != nullptr;
+        }
+      }
+      if (clangProvidesBody)
+        F->setClangNodeOwner(decl);
+    }
 
     if (auto availability = constant.getAvailabilityForLinkage())
       F->setAvailabilityForLinkage(*availability);
 
     F->setIsAlwaysWeakImported(decl->isAlwaysWeakImported());
+
+    auto cgModel = decl->getExplicitCodeGenerationModel();
+    if (!cgModel && mod.getOptions().EmbeddedSwift)
+      cgModel = decl->getEffectiveCodeGenerationModel();
+
+    // Default-argument generators are always @export(implementation).
+    // FIXME: Should we sink all of this logic into SILDeclRef itself?
+    if (cgModel == CodeGenerationModel::Interface &&
+        constant.isDefaultArgGenerator())
+      cgModel = CodeGenerationModel::Implementation;
+
+    if (cgModel) {
+      switch (*cgModel) {
+      case CodeGenerationModel::Interface:
+      case CodeGenerationModel::Implementation:
+        F->setCodeGenerationModel(*cgModel);
+        break;
+      case CodeGenerationModel::Inlinable:
+        break;
+      }
+    }
 
     if (auto *accessor = dyn_cast<AccessorDecl>(decl)) {
       auto *storage = accessor->getStorage();
@@ -402,6 +485,26 @@ SILFunction *SILFunctionBuilder::getOrCreateFunction(
               && "addFunctionAttributes() on ABI-only decl?");
     addFunctionAttributes(F, decl->getAttrs(), mod, getOrCreateDeclaration,
                           constant);
+  } else if (auto *ce = constant.getAbstractClosureExpr()) {
+    // Add the section for the closure, which can be specified explicitly or
+    // inferred from the enclosing function or closure.
+    if (auto sectionName = ce->getSection())
+      F->setSection(*sectionName);
+
+    if (mod.getOptions().EnableGlobalAssemblyVision) {
+      F->addSemanticsAttr(semantics::FORCE_EMIT_OPT_REMARK_PREFIX);
+    } else {
+      // Add the attribute to a closure if the enclosing method has it.
+      auto decl = ce->getParent()->getInnermostDeclarationDeclContext();
+      if (decl &&
+          decl->getAttrs().getAttribute(DeclAttrKind::EmitAssemblyVisionRemarks)) {
+        F->addSemanticsAttr(semantics::FORCE_EMIT_OPT_REMARK_PREFIX);
+      }
+    }
+  } else {
+    if (mod.getOptions().EnableGlobalAssemblyVision) {
+      F->addSemanticsAttr(semantics::FORCE_EMIT_OPT_REMARK_PREFIX);
+    }
   }
 
   return F;
@@ -409,11 +512,12 @@ SILFunction *SILFunctionBuilder::getOrCreateFunction(
 
 SILFunction *SILFunctionBuilder::getOrCreateSharedFunction(
     SILLocation loc, StringRef name, CanSILFunctionType type,
-    IsBare_t isBareSILFunction, IsTransparent_t isTransparent,
-    SerializedKind_t serializedKind, ProfileCounter entryCount, IsThunk_t isThunk,
+    ActorIsolation isolation, IsBare_t isBareSILFunction,
+    IsTransparent_t isTransparent, SerializedKind_t serializedKind,
+    ProfileCounter entryCount, IsThunk_t isThunk,
     IsDynamicallyReplaceable_t isDynamic, IsDistributed_t isDistributed,
     IsRuntimeAccessible_t isRuntimeAccessible) {
-  return getOrCreateFunction(loc, name, SILLinkage::Shared, type,
+  return getOrCreateFunction(loc, name, SILLinkage::Shared, type, isolation,
                              isBareSILFunction, isTransparent, serializedKind,
                              isDynamic, isDistributed, isRuntimeAccessible,
                              entryCount, isThunk, SubclassScope::NotApplicable);
@@ -421,17 +525,17 @@ SILFunction *SILFunctionBuilder::getOrCreateSharedFunction(
 
 SILFunction *SILFunctionBuilder::createFunction(
     SILLinkage linkage, StringRef name, CanSILFunctionType loweredType,
-    GenericEnvironment *genericEnv, std::optional<SILLocation> loc,
-    IsBare_t isBareSILFunction, IsTransparent_t isTrans,
-    SerializedKind_t serializedKind, IsDynamicallyReplaceable_t isDynamic,
-    IsDistributed_t isDistributed, IsRuntimeAccessible_t isRuntimeAccessible,
-    ProfileCounter entryCount, IsThunk_t isThunk, SubclassScope subclassScope,
-    Inline_t inlineStrategy, EffectsKind EK, SILFunction *InsertBefore,
+    ActorIsolation isolation, GenericEnvironment *genericEnv,
+    std::optional<SILLocation> loc, IsBare_t isBareSILFunction,
+    IsTransparent_t isTrans, SerializedKind_t serializedKind,
+    IsDynamicallyReplaceable_t isDynamic, IsDistributed_t isDistributed,
+    IsRuntimeAccessible_t isRuntimeAccessible, ProfileCounter entryCount,
+    IsThunk_t isThunk, SubclassScope subclassScope, Inline_t inlineStrategy,
+    EffectsKind EK, SILFunction *InsertBefore,
     const SILDebugScope *DebugScope) {
-  return SILFunction::create(mod, linkage, name, loweredType, genericEnv, loc,
-                             isBareSILFunction, isTrans, serializedKind,
-                             entryCount, isDynamic, isDistributed,
-                             isRuntimeAccessible, IsNotExactSelfClass, isThunk,
-                             subclassScope, inlineStrategy, EK, InsertBefore,
-                             DebugScope);
+  return SILFunction::create(
+      mod, linkage, name, loweredType, isolation, genericEnv, loc,
+      isBareSILFunction, isTrans, serializedKind, entryCount, isDynamic,
+      isDistributed, isRuntimeAccessible, IsNotExactSelfClass, isThunk,
+      subclassScope, inlineStrategy, EK, InsertBefore, DebugScope);
 }

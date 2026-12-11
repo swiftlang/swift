@@ -16,6 +16,7 @@
 #include "FixedTypeInfo.h"
 #include "TypeInfo.h"
 #include "swift/SIL/SILType.h"
+#include "llvm/ADT/BitmaskEnum.h"
 #include "llvm/ADT/FoldingSet.h"
 #include "llvm/Support/Debug.h"
 
@@ -53,6 +54,37 @@ enum class ScalarKind : uint8_t {
   ThickFunc,
   ExistentialReference,
   CustomReference,
+};
+
+LLVM_ENABLE_BITMASK_ENUMS_IN_NAMESPACE();
+// Represent properties of (a region of) the memory layout of a type.
+enum class TypedMemoryLayoutSemantics : uint16_t {
+  None = 0,
+  DataPointer = 1 << 0,
+  StructPointer = 1 << 1,
+  ImmutablePointer = 1 << 2,
+  AnonymousPointer = 1 << 3,
+  ReferenceCount = 1 << 4,
+  ResourceHandle = 1 << 5,
+  SpatialBounds = 1 << 6,
+  TaintedData = 1 << 7,
+  GenericData = 1 << 8,
+
+  LLVM_MARK_AS_BITMASK_ENUM(/* LargestFlag = */ GenericData)
+};
+
+// The shape of the allocation a typed memory descriptor describes. Mirrors
+// clang::TypedMemoryCallsiteFlags.
+enum class TypedMemoryCallsiteFlags : uint8_t {
+  FixedSize = 1 << 0,
+  Array = 1 << 1,
+  HeaderPrefixedArray = 1 << 2,
+};
+
+struct LayoutSemanticsSpan {
+  uint64_t Offset;
+  uint64_t Width;
+  TypedMemoryLayoutSemantics Semantics;
 };
 
 /// Convert a ReferenceCounting into the appropriate Scalar reference
@@ -119,6 +151,10 @@ public:
                                        GenericSignature genericSig) const;
   virtual bool refCountString(IRGenModule &IGM, LayoutStringBuilder &B,
                               GenericSignature genericSig) const;
+
+  virtual bool computeLayoutSemantics(
+      IRGenModule &IGM, uint64_t currentOffset,
+      llvm::SmallVectorImpl<LayoutSemanticsSpan> &layoutProperties) const;
 
   virtual void destroy(IRGenFunction &IGF, Address addr) const;
 
@@ -218,6 +254,10 @@ public:
   bool refCountString(IRGenModule &IGM, LayoutStringBuilder &B,
                       GenericSignature genericSig) const override;
 
+  bool computeLayoutSemantics(IRGenModule &IGM, uint64_t currentOffset,
+                              llvm::SmallVectorImpl<LayoutSemanticsSpan>
+                                  &layoutProperties) const override;
+
   void destroy(IRGenFunction &IGF, Address addr) const override;
 
   void assignWithCopy(IRGenFunction &IGF, Address dest,
@@ -281,6 +321,10 @@ public:
   bool refCountString(IRGenModule &IGM, LayoutStringBuilder &B,
                       GenericSignature genericSig) const override;
 
+  bool computeLayoutSemantics(IRGenModule &IGM, uint64_t currentOffset,
+                              llvm::SmallVectorImpl<LayoutSemanticsSpan>
+                                  &layoutProperties) const override;
+
   void destroy(IRGenFunction &IGF, Address addr) const override;
 
   void assignWithCopy(IRGenFunction &IGF, Address dest,
@@ -341,6 +385,10 @@ public:
   bool refCountString(IRGenModule &IGM, LayoutStringBuilder &B,
                       GenericSignature genericSig) const override;
 
+  bool computeLayoutSemantics(IRGenModule &IGM, uint64_t currentOffset,
+                              llvm::SmallVectorImpl<LayoutSemanticsSpan>
+                                  &layoutProperties) const override;
+
   void destroy(IRGenFunction &IGF, Address addr) const override;
 
   void assignWithCopy(IRGenFunction &IGF, Address dest,
@@ -391,7 +439,7 @@ public:
   void Profile(llvm::FoldingSetNodeID &id) const;
   static void Profile(llvm::FoldingSetNodeID &ID,
                       const std::vector<TypeLayoutEntry *> &entries,
-                      Alignment::int_type minimumAlignment);
+                      SILType ty, Alignment::int_type minimumAlignment);
 
   llvm::Value *alignmentMask(IRGenFunction &IGF) const override;
   llvm::Value *size(IRGenFunction &IGF) const override;
@@ -409,6 +457,10 @@ public:
                                GenericSignature genericSig) const override;
   bool refCountString(IRGenModule &IGM, LayoutStringBuilder &B,
                       GenericSignature genericSig) const override;
+
+  bool computeLayoutSemantics(IRGenModule &IGM, uint64_t currentOffset,
+                              llvm::SmallVectorImpl<LayoutSemanticsSpan>
+                                  &layoutProperties) const override;
 
   void destroy(IRGenFunction &IGF, Address addr) const override;
 
@@ -516,7 +568,8 @@ public:
   // Support for FoldingSet.
   void Profile(llvm::FoldingSetNodeID &id) const;
   static void Profile(llvm::FoldingSetNodeID &ID, unsigned numEmptyCases,
-                      const std::vector<TypeLayoutEntry *> &cases);
+                      const std::vector<TypeLayoutEntry *> &cases,
+                      const FixedTypeInfo *fixedTypeInfo);
 
   llvm::Value *alignmentMask(IRGenFunction &IGF) const override;
   llvm::Value *size(IRGenFunction &IGF) const override;
@@ -535,6 +588,10 @@ public:
                                GenericSignature genericSig) const override;
   bool refCountString(IRGenModule &IGM, LayoutStringBuilder &B,
                       GenericSignature genericSig) const override;
+
+  bool computeLayoutSemantics(IRGenModule &IGM, uint64_t currentOffset,
+                              llvm::SmallVectorImpl<LayoutSemanticsSpan>
+                                  &layoutProperties) const override;
 
   void destroy(IRGenFunction &IGF, Address addr) const override;
 
@@ -592,6 +649,23 @@ private:
   mutable std::optional<std::optional<uint32_t>> _fixedXICount = std::nullopt;
 
   llvm::Value *maxPayloadSize(IRGenFunction &IGF) const;
+
+  /// The number of extra tag bytes after the payload area of a fixed-layout
+  /// multi-payload enum, or None if the enum's layout is not fixed.
+  std::optional<unsigned>
+  fixedMultiPayloadTagByteCount(IRGenModule &IGM) const;
+
+  /// Whether this fixed-layout single-payload enum has a different number of
+  /// extra tag bytes from what the runtime computes for its payload and number
+  /// of empty cases. See EnumImplStrategy::hasNonRuntimeExtraTagByteCount.
+  bool singlePayloadTagBytesDifferFromRuntime(IRGenModule &IGM) const;
+
+  /// Get or store the tag of a single-payload enum: 0 for the payload case,
+  /// followed by the empty cases.
+  llvm::Value *getSinglePayloadEnumTag(IRGenFunction &IGF, Address addr) const;
+  void storeSinglePayloadEnumTag(IRGenFunction &IGF, llvm::Value *tag,
+                                 Address addr) const;
+
   llvm::BasicBlock *testSinglePayloadEnumContainsPayload(IRGenFunction &IGF,
                                                          Address addr) const;
 
@@ -716,6 +790,10 @@ public:
   bool refCountString(IRGenModule &IGM, LayoutStringBuilder &B,
                       GenericSignature genericSig) const override;
 
+  bool computeLayoutSemantics(IRGenModule &IGM, uint64_t currentOffset,
+                              llvm::SmallVectorImpl<LayoutSemanticsSpan>
+                                  &layoutProperties) const override;
+
   std::optional<const FixedTypeInfo *> getFixedTypeInfo() const override;
 
 #if !defined(NDEBUG) || defined(LLVM_ENABLE_DUMP)
@@ -782,6 +860,10 @@ public:
                                GenericSignature genericSig) const override;
   bool refCountString(IRGenModule &IGM, LayoutStringBuilder &B,
                       GenericSignature genericSig) const override;
+
+  bool computeLayoutSemantics(IRGenModule &IGM, uint64_t currentOffset,
+                              llvm::SmallVectorImpl<LayoutSemanticsSpan>
+                                  &layoutProperties) const override;
 
   std::optional<const FixedTypeInfo *> getFixedTypeInfo() const override;
 

@@ -136,8 +136,7 @@ extension _Pointer /*: Equatable */ {
   ///   - rhs: Another pointer.
   /// - Returns: `true` if `lhs` and `rhs` reference the same memory address;
   ///            otherwise, `false`.
-  @inlinable
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public static func == <Other: _Pointer>(lhs: Self, rhs: Other) -> Bool {
     return Bool(Builtin.cmp_eq_RawPointer(lhs._rawValue, rhs._rawValue))
   }
@@ -150,8 +149,7 @@ extension _Pointer /*: Equatable */ {
   ///   - rhs: Another pointer.
   /// - Returns: `true` if `lhs` and `rhs` reference different memory addresses;
   ///            otherwise, `false`.
-  @inlinable
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public static func != <Other: _Pointer>(lhs: Self, rhs: Other) -> Bool {
     return Bool(Builtin.cmp_ne_RawPointer(lhs._rawValue, rhs._rawValue))
   }
@@ -181,8 +179,7 @@ extension _Pointer /*: Comparable */ {
   ///   - rhs: Another pointer.
   /// - Returns: `true` if `lhs` references a memory address
   ///            earlier than `rhs`; otherwise, `false`.
-  @inlinable
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public static func < <Other: _Pointer>(lhs: Self, rhs: Other) -> Bool {
     return Bool(Builtin.cmp_ult_RawPointer(lhs._rawValue, rhs._rawValue))
   }
@@ -195,8 +192,7 @@ extension _Pointer /*: Comparable */ {
   ///   - rhs: Another pointer.
   /// - Returns: `true` if `lhs` references a memory address
   ///            earlier than or the same as `rhs`; otherwise, `false`.
-  @inlinable
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public static func <= <Other: _Pointer>(lhs: Self, rhs: Other) -> Bool {
     return Bool(Builtin.cmp_ule_RawPointer(lhs._rawValue, rhs._rawValue))
   }
@@ -209,8 +205,7 @@ extension _Pointer /*: Comparable */ {
   ///   - rhs: Another pointer.
   /// - Returns: `true` if `lhs` references a memory address
   ///            later than `rhs`; otherwise, `false`.
-  @inlinable
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public static func > <Other: _Pointer>(lhs: Self, rhs: Other) -> Bool {
     return Bool(Builtin.cmp_ugt_RawPointer(lhs._rawValue, rhs._rawValue))
   }
@@ -223,8 +218,7 @@ extension _Pointer /*: Comparable */ {
   ///   - rhs: Another pointer.
   /// - Returns: `true` if `lhs` references a memory address
   ///            later than or the same as `rhs`; otherwise, `false`.
-  @inlinable
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public static func >= <Other: _Pointer>(lhs: Self, rhs: Other) -> Bool {
     return Bool(Builtin.cmp_uge_RawPointer(lhs._rawValue, rhs._rawValue))
   }
@@ -299,6 +293,47 @@ extension _Pointer /*: Strideable*/ {
   public func advanced(by n: Int) -> Self {
     return Self(Builtin.gep_Word(
       self._rawValue, n._builtinWordValue, Pointee.self))
+  }
+
+  /// Returns a pointer to the element at the given index, marking the result
+  /// as a projection of this pointer's pointee array.
+  ///
+  /// Unlike `advanced(by:)`, the returned pointer carries the `[projection]`
+  /// flag in SIL, indicating that it accesses exactly one element and cannot
+  /// be used for general pointer arithmetic by chaining index operations.
+  ///
+  /// - Parameter i: The index of the element to project.
+  /// - Returns: A pointer to the element at position `i`.
+  @_transparent
+  @export(implementation)
+  internal func project(_ i: Int) -> Self {
+#if $BuiltinGepProjection
+    return Self(Builtin.gepProjection_Word(
+      self._rawValue, i._builtinWordValue, Pointee.self))
+#else
+    return Self(Builtin.gep_Word(
+      self._rawValue, i._builtinWordValue, Pointee.self))
+#endif
+  }
+
+  /// Returns a pointer to the element at the given index, marking the result
+  /// as a projection of this pointer's pointee array, without triggering the
+  /// insertion of a stack-protection guard for the containing function.
+  ///
+  /// Only call this when `i` is in bounds, e.g. an index drawn from
+  /// `0 ..< count`.
+  ///
+  /// - Parameter i: The index of the element to project.
+  /// - Returns: A pointer to the element at position `i`.
+  @_transparent
+  @export(implementation)
+  internal func unprotectedProject(_ i: Int) -> Self {
+#if $BuiltinUnprotectedGepProjection
+    return Self(Builtin.unprotectedGepProjection_Word(
+      self._rawValue, i._builtinWordValue, Pointee.self))
+#else
+    return project(i)
+#endif
   }
 }
 
@@ -422,19 +457,25 @@ func _convertInOutToPointerArgument<
   return ToPointer(from)
 }
 
+#if !$Embedded
+/// Type used for the result of _convertConstArrayToPointerArgument and friends,
+/// which is any object for non-Embedded and a native object for Embedded Swift.
+public typealias _ConvertedObject = AnyObject
+#else
+public typealias _ConvertedObject = Builtin.NativeObject
+#endif
 
 /// Derive a pointer argument from a value array parameter.
 ///
 /// This always produces a non-null pointer, even if the array doesn't have any
 /// storage.
-#if !$Embedded
 @_transparent
 public // COMPILER_INTRINSIC
 func _convertConstArrayToPointerArgument<
   FromElement,
   ToPointer: _Pointer
->(_ arr: [FromElement]) -> (AnyObject?, ToPointer) {
-  let (owner, opaquePointer) = arr._cPointerArgs()
+>(_ arr: [FromElement]) -> (_ConvertedObject?, ToPointer) {
+  let (owner, opaquePointer) = unsafe arr._cPointerArgs()
 
   let validPointer: ToPointer
   if let addr = unsafe opaquePointer {
@@ -446,37 +487,16 @@ func _convertConstArrayToPointerArgument<
   }
   return (owner, validPointer)
 }
-#else
-@_transparent
-public // COMPILER_INTRINSIC
-func _convertConstArrayToPointerArgument<
-  FromElement,
-  ToPointer: _Pointer
->(_ arr: [FromElement]) -> (Builtin.NativeObject?, ToPointer) {
-  let (owner, opaquePointer) = arr._cPointerArgs()
-
-  let validPointer: ToPointer
-  if let addr = unsafe opaquePointer {
-    validPointer = ToPointer(addr._rawValue)
-  } else {
-    let lastAlignedValue = ~(MemoryLayout<FromElement>.alignment - 1)
-    let lastAlignedPointer = unsafe UnsafeRawPointer(bitPattern: lastAlignedValue)!
-    validPointer = ToPointer(lastAlignedPointer._rawValue)
-  }
-  return (owner, validPointer)
-}
-#endif
 
 /// Derive a pointer argument from an inout array parameter.
 ///
 /// This always produces a non-null pointer, even if the array's length is 0.
-#if !$Embedded
 @_transparent
 public // COMPILER_INTRINSIC
 func _convertMutableArrayToPointerArgument<
   FromElement,
   ToPointer: _Pointer
->(_ a: inout [FromElement]) -> (AnyObject?, ToPointer) {
+>(_ a: inout [FromElement]) -> (_ConvertedObject?, ToPointer) {
   // TODO: Putting a canary at the end of the array in checked builds might
   // be a good idea
 
@@ -486,41 +506,13 @@ func _convertMutableArrayToPointerArgument<
 
   return _convertConstArrayToPointerArgument(a)
 }
-#else
-@_transparent
-public // COMPILER_INTRINSIC
-func _convertMutableArrayToPointerArgument<
-  FromElement,
-  ToPointer: _Pointer
->(_ a: inout [FromElement]) -> (Builtin.NativeObject?, ToPointer) {
-  // TODO: Putting a canary at the end of the array in checked builds might
-  // be a good idea
-
-  // Call reserve to force contiguous storage.
-  a.reserveCapacity(0)
-  _debugPrecondition(unsafe a._baseAddressIfContiguous != nil || a.isEmpty)
-
-  return _convertConstArrayToPointerArgument(a)
-}
-#endif
 
 /// Derive a UTF-8 pointer argument from a value string parameter.
-#if !$Embedded
 @_transparent
 public // COMPILER_INTRINSIC
 func _convertConstStringToUTF8PointerArgument<
   ToPointer: _Pointer
->(_ str: String) -> (AnyObject?, ToPointer) {
+>(_ str: String) -> (_ConvertedObject?, ToPointer) {
   let utf8 = Array(str.utf8CString)
   return _convertConstArrayToPointerArgument(utf8)
 }
-#else
-@_transparent
-public // COMPILER_INTRINSIC
-func _convertConstStringToUTF8PointerArgument<
-  ToPointer: _Pointer
->(_ str: String) -> (Builtin.NativeObject?, ToPointer) {
-  let utf8 = Array(str.utf8CString)
-  return _convertConstArrayToPointerArgument(utf8)
-}
-#endif

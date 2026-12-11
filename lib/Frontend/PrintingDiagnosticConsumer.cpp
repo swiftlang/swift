@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2014 - 2020 Apple Inc. and the Swift project authors
+// Copyright (c) 2014 - 2025 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -21,8 +21,8 @@
 #include "swift/Basic/ColorUtils.h"
 #include "swift/Basic/LLVM.h"
 #include "swift/Basic/SourceManager.h"
-#include "swift/Bridging/ASTGen.h"
 #include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/Support/MemoryBuffer.h"
@@ -137,8 +137,14 @@ void PrintingDiagnosticConsumer::printDiagnostic(SourceManager &SM,
     DiagnosticEngine::formatDiagnosticText(Out, Info.FormatString,
                                            Info.FormatArgs);
 
-    if (!Info.Category.empty())
-      Out << " [#" << Info.Category << "]";
+    if (!Info.getCategoryName().empty()) {
+      Out << " [#";
+      llvm::interleave(
+          llvm::reverse(Info.CategoryChain),
+          [&](const auto &entry) { Out << entry.Name; },
+          [&] { Out << "::"; });
+      Out << "]";
+    }
   }
 
   auto Msg = SM.GetMessage(Info.Loc, SMKind, Text, Ranges, FixIts,
@@ -165,14 +171,14 @@ SourceManager::GetMessage(SourceLoc Loc, llvm::SourceMgr::DiagKind Kind,
     auto CurMB = LLVMSourceMgr.getMemoryBuffer(findBufferContainingLoc(Loc));
 
     // Scan backward to find the start of the line.
-    const char *LineStart = Loc.Value.getPointer();
+    const char *LineStart = Loc.getPointer();
     const char *BufStart = CurMB->getBufferStart();
     while (LineStart != BufStart && LineStart[-1] != '\n' &&
            LineStart[-1] != '\r')
       --LineStart;
 
     // Get the end of the line.
-    const char *LineEnd = Loc.Value.getPointer();
+    const char *LineEnd = Loc.getPointer();
     const char *BufEnd = CurMB->getBufferEnd();
     while (LineEnd != BufEnd && LineEnd[0] != '\n' && LineEnd[0] != '\r')
       ++LineEnd;
@@ -203,10 +209,9 @@ SourceManager::GetMessage(SourceLoc Loc, llvm::SourceMgr::DiagKind Kind,
     LineAndCol = getPresumedLineAndColumnForLoc(Loc);
   }
 
-  return llvm::SMDiagnostic(LLVMSourceMgr, Loc.Value, BufferID,
-                            LineAndCol.first,
-                            LineAndCol.second-1, Kind, Msg.str(),
-                            LineStr, ColRanges, FixIts);
+  return llvm::SMDiagnostic(LLVMSourceMgr, Loc, BufferID, LineAndCol.first,
+                            LineAndCol.second - 1, Kind, Msg.str(), LineStr,
+                            ColRanges, FixIts);
 }
 
 // These must come after the declaration of AnnotatedSourceSnippet due to the

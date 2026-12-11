@@ -13,6 +13,7 @@
 import os
 import platform
 import shlex
+import subprocess
 
 from build_swift.build_swift import argparse
 from build_swift.build_swift.constants import BUILD_SCRIPT_IMPL_PATH
@@ -61,6 +62,26 @@ class BuildScriptInvocation(object):
     @property
     def install_all(self):
         return self.args.install_all or self.args.infer_dependencies
+
+    @staticmethod
+    def _env_supports_end_of_options():
+        """Probe whether env(1) recognizes '--' as an end-of-options marker.
+
+        macOS 26's env(1) is stricter about option scanning past the program
+        token, so callers must terminate option parsing with '--' before
+        flag-like program arguments (e.g. cmake's '-G Ninja') to keep env from
+        consuming them. Older env(1)s that don't recognize '--' would try to
+        exec a program literally named '--' and fail; treat a non-zero exit
+        (or a missing env binary) as no support.
+        """
+        try:
+            return subprocess.call(
+                ['env', 'A=1', '--', '/bin/sh', '-c', 'exit 0'],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ) == 0
+        except OSError:
+            return False
 
     def convert_to_impl_arguments(self):
         """convert_to_impl_arguments() -> (env, args)
@@ -119,6 +140,8 @@ class BuildScriptInvocation(object):
             "--cmake-generator", args.cmake_generator,
             "--cross-compile-append-host-target-to-destdir", str(
                 args.cross_compile_append_host_target_to_destdir).lower(),
+            "--cross-compile-build-swift-tools", str(
+                args.cross_compile_build_swift_tools).lower(),
             "--build-jobs", str(args.build_jobs),
             "--lit-jobs", str(args.lit_jobs),
             "--common-cmake-options=%s" % ' '.join(
@@ -133,6 +156,9 @@ class BuildScriptInvocation(object):
             '--build-swift-remote-mirror', str(args.build_swift_remote_mirror).lower(),
             "--swift-source-dirname", products.Swift.product_source_name(),
         ]
+
+        if self._env_supports_end_of_options():
+            impl_args += ["--env-supports-end-of-options"]
 
         # Compute any product specific cmake arguments.
         #
@@ -196,6 +222,9 @@ class BuildScriptInvocation(object):
         if args.test_paths:
             impl_args += ["--test-paths", " ".join(args.test_paths)]
 
+        if args.continue_on_test_failure:
+            impl_args += ["--continue-on-test-failure=1"]
+
         if toolchain.ninja:
             impl_args += ["--ninja-bin=%s" % toolchain.ninja]
         if args.distcc:
@@ -237,6 +266,12 @@ class BuildScriptInvocation(object):
                 "--install-destdir", os.path.abspath(args.install_destdir)
             ]
 
+        if args.lldb_link_against_compiler_dylib_at_path:
+            impl_args += [
+                "--lldb-link-against-compiler-dylib-at-path",
+                args.lldb_link_against_compiler_dylib_at_path
+            ]
+
         if args.skip_build:
             impl_args += ["--skip-build"]
         if not args.build_benchmarks:
@@ -255,8 +290,20 @@ class BuildScriptInvocation(object):
                 args.extra_cmake_options.append(
                     '-DSWIFTSYNTAX_ENABLE_ASSERTIONS:BOOL=TRUE')
 
+        if args.build_sarif:
+            sarif_src = os.path.join(self.workspace.source_root,
+                                     "swift-toolchain-sarif")
+            args.extra_cmake_options.append(
+                '-DSWIFT_PATH_TO_SARIF_SOURCE:PATH={}'.format(sarif_src))
+            collections_src = os.path.join(self.workspace.source_root,
+                                           "swift-collections")
+            args.extra_cmake_options.append(
+                '-DSWIFT_PATH_TO_SWIFT_COLLECTIONS_SOURCE:PATH={}'.format(
+                    collections_src))
+            args.extra_cmake_options.append('-DSWIFT_BUILD_SARIF:BOOL=TRUE')
+
         if args.build_early_swift_driver:
-            configuration = 'release' if str(args.swift_build_variant) in [
+            configuration = 'release' if str(args.build_variant) in [
                 'Release',
                 'RelWithDebInfo'
             ] else 'debug'
@@ -307,7 +354,7 @@ class BuildScriptInvocation(object):
         if not args.build_clang_tools_extra:
             impl_args += ["--skip-build-clang-tools-extra"]
 
-        if not args.test and not args.long_test and not args.stress_test:
+        if not args.test_swift:
             impl_args += ["--skip-test-swift"]
         if not args.test:
             impl_args += [
@@ -359,7 +406,8 @@ class BuildScriptInvocation(object):
             # For additional isolation, disable pkg-config. Homebrew's pkg-config
             # prioritizes CommandLineTools paths, resulting in compile errors.
             args.extra_cmake_options += [
-                '-DCMAKE_IGNORE_PATH=/usr/lib;/usr/local/lib;/lib',
+                '-DCMAKE_IGNORE_PATH=/usr/lib;/usr/local/lib;/lib;'
+                '/opt/homebrew/lib',
                 '-DPKG_CONFIG_EXECUTABLE=/usr/bin/false',
             ]
 
@@ -409,6 +457,10 @@ class BuildScriptInvocation(object):
                     shlex.quote(opt) for opt in args.extra_cmake_options)
             ]
 
+        impl_args += [
+            "--llvm-enable-index-store=%s" % (1 if args.llvm_enable_index_store else 0)
+        ]
+
         if args.lto_type is not None:
             impl_args += [
                 "--llvm-enable-lto=%s" % args.lto_type,
@@ -454,10 +506,12 @@ class BuildScriptInvocation(object):
                 os.path.abspath(args.coverage_db)
             ]
 
+        if args.install_swift:
+            impl_args += ["--install-swift"]
+
         # '--install-swiftsyntax' is a legacy form of 'swift-syntax-lib'
         # install component.
-        if (args.install_swiftsyntax and
-                '--install-swift' not in args.build_script_impl_args):
+        if args.install_swiftsyntax and not args.install_swift:
             impl_args += [
                 "--install-swift",
                 "--swift-install-components=swift-syntax-lib"
@@ -660,34 +714,55 @@ class BuildScriptInvocation(object):
         builder.begin_impl_pipeline(should_run_epilogue_operations=True)
         builder.add_impl_product(products.Foundation,
                                  is_enabled=self.args.build_foundation)
-        builder.add_impl_product(products.XCTest,
-                                 is_enabled=self.args.build_xctest)
-        builder.add_impl_product(products.LLBuild,
-                                 is_enabled=self.args.build_llbuild)
 
-        # Begin the post build-script-impl build phase.
+        # Build Swift Testing here because it has to come before XCTest but after Foundation
         builder.begin_pipeline()
-
-        builder.add_product(products.WASILibc,
-                            is_enabled=self.args.build_wasmstdlib)
-        builder.add_product(products.WasmLLVMRuntimeLibs,
-                            is_enabled=self.args.build_wasmstdlib)
-
         builder.add_product(products.SwiftTestingMacros,
                             is_enabled=self.args.build_swift_testing_macros)
         builder.add_product(products.SwiftTesting,
                             is_enabled=self.args.build_swift_testing)
+
+        builder.begin_impl_pipeline(should_run_epilogue_operations=True)
+        builder.add_impl_product(products.LLBuild,
+                                 is_enabled=self.args.build_llbuild)
+        builder.add_impl_product(products.XCTest,
+                                 is_enabled=self.args.build_xctest)
+
+        # Begin the post build-script-impl build phase.
+        builder.begin_pipeline()
+
+        builder.add_product(products.WASISysroot,
+                            is_enabled=self.args.build_wasistdlib)
+
         builder.add_product(products.SwiftPM,
                             is_enabled=self.args.build_swiftpm)
 
         builder.add_product(products.WasmKit,
                             is_enabled=self.args.build_wasmkit)
-        builder.add_product(products.WasmStdlib,
-                            is_enabled=self.args.build_wasmstdlib)
-        builder.add_product(products.WasmThreadsStdlib,
-                            is_enabled=self.args.build_wasmstdlib)
-        builder.add_product(products.WasmSwiftSDK,
-                            is_enabled=self.args.build_wasmstdlib)
+        builder.add_product(products.WASIStdlib,
+                            is_enabled=self.args.build_wasistdlib)
+        builder.add_product(products.WASIThreadsStdlib,
+                            is_enabled=self.args.build_wasistdlib)
+        builder.add_product(
+            products.WASIP3Stdlib,
+            is_enabled=self.args.build_wasistdlib
+            and bool(self.args.wasm_component_tools_path))
+        builder.add_product(products.WASISwiftSDK,
+                            is_enabled=self.args.build_wasistdlib)
+
+        builder.add_product(products.EmscriptenSysroot,
+                            is_enabled=self.args.build_emscriptenstdlib)
+        builder.add_product(products.EmscriptenLLVMRuntimeLibs,
+                            is_enabled=self.args.build_emscriptenstdlib)
+        builder.add_product(products.EmscriptenStdlib,
+                            is_enabled=self.args.build_emscriptenstdlib)
+        builder.add_product(products.EmscriptenSwiftSDK,
+                            is_enabled=self.args.build_emscriptenstdlib)
+
+        builder.add_product(products.EmscriptenHostLLVM,
+                            is_enabled=self.args.build_emscripten_host_llvm)
+        builder.add_product(products.EmscriptenHostSwift,
+                            is_enabled=self.args.build_emscripten_host_swift)
 
         builder.add_product(products.SwiftFoundationTests,
                             is_enabled=self.args.build_foundation)
@@ -752,6 +827,14 @@ class BuildScriptInvocation(object):
                                         env=self.impl_env, echo=True)
             return
 
+        # Accumulates test failures when --continue-on-test-failure is set.
+        self._test_failures = []
+        self._failed_targets_file = os.path.join(
+            self.workspace.build_root, '.swift-build-failed-test-targets')
+        # Clear any stale file from a previous run.
+        if os.path.exists(self._failed_targets_file):
+            os.remove(self._failed_targets_file)
+
         # Otherwise, we compute and execute the individual actions ourselves.
         # Compute the list of hosts to operate on.
         all_host_names = [
@@ -805,6 +888,12 @@ class BuildScriptInvocation(object):
         # Lipo...
         self._execute_merged_host_lipo_action()
 
+        # If any test failures were deferred, report them now and exit.
+        if self._test_failures:
+            self._print_test_failure_summary()
+            raise SystemExit(f"ERROR: {len(self._test_failures)} test action(s) failed.\n")
+
+
     def _execute_impl(self, pipeline, all_hosts, should_run_epilogue_operations):
         # Build...
         for host_target in all_hosts:
@@ -824,12 +913,31 @@ class BuildScriptInvocation(object):
                     " ".join(config.swift_benchmark_run_targets)))
 
             for product_class in pipeline:
+                if self.args.enable_caching:
+                    build_dir = self.workspace.build_dir(
+                        host_target.name, product_class.product_name())
+                    self._write_caching_config_files(build_dir)
                 self._execute_build_action(host_target, product_class)
 
         # Test...
         for host_target in all_hosts:
             for product_class in pipeline:
-                self._execute_test_action(host_target, product_class)
+                try:
+                    self._execute_test_action(host_target, product_class)
+                except SystemExit as e:
+                    if os.path.exists(self._failed_targets_file):
+                        with open(self._failed_targets_file) as f:
+                            subtargets = [
+                                line.strip() for line in f if line.strip()]
+                        os.remove(self._failed_targets_file)
+                    else:
+                        subtargets = []
+                    self._test_failures.append((
+                        f"Running tests for {product_class.product_name()}",
+                        subtargets))
+                    if not self.args.continue_on_test_failure:
+                        self._print_test_failure_summary()
+                        raise
 
         # Install...
         for host_target in all_hosts:
@@ -851,6 +959,13 @@ class BuildScriptInvocation(object):
             for product_class in pipeline:
                 # Execute clean, build, test, install
                 self.execute_product_build_steps(product_class, host_target)
+
+    def _print_test_failure_summary(self):
+        print("\nERROR: The following test actions failed:")
+        for label, subtargets in self._test_failures:
+            print(f"  - {label}")
+            for subtarget in subtargets:
+                print(f"    - {subtarget}")
 
     def _execute_build_action(self, host_target, product_class):
         action_name = "{}-{}-build".format(host_target.name,
@@ -902,6 +1017,8 @@ class BuildScriptInvocation(object):
             toolchain=self.toolchain,
             source_dir=self.workspace.source_dir(product_source),
             build_dir=build_dir)
+        if self.args.enable_caching:
+            self._write_caching_config_files(build_dir)
         if product.should_clean(host_target):
             log_message = "Cleaning %s" % product_name
             print("--- {} ---".format(log_message), flush=True)
@@ -915,9 +1032,16 @@ class BuildScriptInvocation(object):
         if product.should_test(host_target):
             log_message = "Running tests for %s" % product_name
             print("--- {} ---".format(log_message), flush=True)
-            with log_time_in_scope(log_message):
-                product.test(host_target)
-            print("--- Finished tests for %s ---" % product_name, flush=True)
+            try:
+                with log_time_in_scope(log_message):
+                    product.test(host_target)
+                print("--- Finished tests for %s ---" % product_name,
+                      flush=True)
+            except SystemExit as e:
+                self._test_failures.append((log_message, []))
+                if not self.args.continue_on_test_failure:
+                    self._print_test_failure_summary()
+                    raise
         # Install the product if it should be installed specifically, or
         # if it should be built and `install_all` is set to True.
         # The exception is select before_build_script_impl products
@@ -930,3 +1054,43 @@ class BuildScriptInvocation(object):
             print("--- {} ---".format(log_message), flush=True)
             with log_time_in_scope(log_message):
                 product.install(host_target)
+
+    def _write_caching_config_files(self, build_dir):
+        import json
+        os.makedirs(build_dir, exist_ok=True)
+
+        cas_config = {"CASPath": self.args.caching_cas_path}
+        if self.args.caching_plugin_path:
+            cas_config["PluginPath"] = self.args.caching_plugin_path
+        with open(os.path.join(build_dir, '.cas-config'), 'w') as f:
+            json.dump(cas_config, f, indent=2)
+            f.write('\n')
+
+        if self.args.caching_prefix_map:
+            sdk_path = None
+            try:
+                from build_swift.build_swift.wrappers import xcrun
+                sdk_path = xcrun.sdk_path(sdk='macosx')
+            except Exception:
+                pass
+
+            toolchain_path = None
+            cc_dir = os.path.dirname(self.toolchain.cc)
+            candidate = os.path.dirname(os.path.dirname(cc_dir))
+            if candidate and candidate != '/':
+                toolchain_path = candidate
+
+            prefix_map = {}
+            if sdk_path:
+                prefix_map["/^sdk"] = sdk_path
+            if toolchain_path:
+                prefix_map["/^toolchain"] = toolchain_path
+            developer_dir = getattr(self.args, 'caching_developer_dir', None)
+            if developer_dir:
+                prefix_map["/^xcode"] = developer_dir
+            prefix_map["/^src"] = SWIFT_SOURCE_ROOT
+
+            with open(os.path.join(build_dir,
+                                   'compilation-prefix-map.json'), 'w') as f:
+                json.dump(prefix_map, f, indent=2)
+                f.write('\n')

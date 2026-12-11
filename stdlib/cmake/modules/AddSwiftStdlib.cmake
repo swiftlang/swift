@@ -19,6 +19,52 @@ function(add_dependencies_multiple_targets)
   endif()
 endfunction()
 
+# Compute the deployment version
+function(deployment_version result_var_name)
+  set(arguments
+    SDK
+    DEPLOYMENT_VERSION_OSX
+    DEPLOYMENT_VERSION_IOS
+    DEPLOYMENT_VERSION_TVOS
+    DEPLOYMENT_VERSION_WATCHOS
+    DEPLOYMENT_VERSION_XROS
+  )
+  cmake_parse_arguments(GETDEP
+    ""
+    "${arguments}"
+    ""
+    ${ARGN})
+
+  if("${GETDEP_SDK}" IN_LIST SWIFT_DARWIN_PLATFORMS)
+    # Check if there's a specific OS deployment version needed for this invocation
+    if("${GETDEP_SDK}" STREQUAL "OSX")
+      set(DEPLOYMENT_VERSION ${GETDEP_DEPLOYMENT_VERSION_OSX})
+    elseif("${GETDEP_SDK}" STREQUAL "IOS" OR "${GETDEP_SDK}" STREQUAL "IOS_SIMULATOR")
+      set(DEPLOYMENT_VERSION ${GETDEP_DEPLOYMENT_VERSION_IOS})
+    elseif("${GETDEP_SDK}" STREQUAL "TVOS" OR "${GETDEP_SDK}" STREQUAL "TVOS_SIMULATOR")
+      set(DEPLOYMENT_VERSION ${GETDEP_DEPLOYMENT_VERSION_TVOS})
+    elseif("${GETDEP_SDK}" STREQUAL "WATCHOS" OR "${GETDEP_SDK}" STREQUAL "WATCHOS_SIMULATOR")
+      set(DEPLOYMENT_VERSION ${GETDEP_DEPLOYMENT_VERSION_WATCHOS})
+    elseif("${GETDEP_SDK}" STREQUAL "XROS" OR "${GETDEP_SDK}" STREQUAL "XROS_SIMULATOR")
+      set(DEPLOYMENT_VERSION ${GETDEP_DEPLOYMENT_VERSION_XROS})
+    endif()
+
+    if("${DEPLOYMENT_VERSION}" STREQUAL "")
+      set(DEPLOYMENT_VERSION "${SWIFT_SDK_${GETDEP_SDK}_DEPLOYMENT_VERSION}")
+    endif()
+  endif()
+
+  if("${GETDEP_SDK}" STREQUAL "ANDROID")
+    set(DEPLOYMENT_VERSION ${SWIFT_ANDROID_API_LEVEL})
+  endif()
+
+  if("${GETDEP_SDK}" STREQUAL "FREESTANDING")
+    set(DEPLOYMENT_VERSION "${SWIFT_SDK_${GETDEP_SDK}_DEPLOYMENT_VERSION}")
+  endif()
+
+  set("${result_var_name}" "${DEPLOYMENT_VERSION}" PARENT_SCOPE)
+endfunction()
+
 # Usage:
 # _add_target_variant_c_compile_link_flags(
 #   SDK sdk
@@ -33,6 +79,7 @@ endfunction()
 #   DEPLOYMENT_VERSION_TVOS version
 #   DEPLOYMENT_VERSION_WATCHOS version
 #   DEPLOYMENT_VERSION_XROS version
+#   NO_FREESTANDING_CXX # Option: when passed, do not add -ffreestanding for the embedded SDK.
 #
 # )
 function(_add_target_variant_c_compile_link_flags)
@@ -42,7 +89,7 @@ function(_add_target_variant_c_compile_link_flags)
     MACCATALYST_BUILD_FLAVOR
   )
   cmake_parse_arguments(CFLAGS
-    ""
+    "NO_FREESTANDING_CXX"
     "${oneValueArgs}"
     ""
     ${ARGN})
@@ -52,32 +99,19 @@ function(_add_target_variant_c_compile_link_flags)
 
   set(result ${${CFLAGS_RESULT_VAR_NAME}})
 
-  if("${CFLAGS_SDK}" IN_LIST SWIFT_DARWIN_PLATFORMS)
-    # Check if there's a specific OS deployment version needed for this invocation
-    if("${CFLAGS_SDK}" STREQUAL "OSX")
-      if(DEFINED maccatalyst_build_flavor AND DEFINED CFLAGS_DEPLOYMENT_VERSION_MACCATALYST)
-        set(DEPLOYMENT_VERSION ${CFLAGS_DEPLOYMENT_VERSION_MACCATALYST})
-      else()
-        set(DEPLOYMENT_VERSION ${CFLAGS_DEPLOYMENT_VERSION_OSX})
-      endif()
-    elseif("${CFLAGS_SDK}" STREQUAL "IOS" OR "${CFLAGS_SDK}" STREQUAL "IOS_SIMULATOR")
-      set(DEPLOYMENT_VERSION ${CFLAGS_DEPLOYMENT_VERSION_IOS})
-    elseif("${CFLAGS_SDK}" STREQUAL "TVOS" OR "${CFLAGS_SDK}" STREQUAL "TVOS_SIMULATOR")
-      set(DEPLOYMENT_VERSION ${CFLAGS_DEPLOYMENT_VERSION_TVOS})
-    elseif("${CFLAGS_SDK}" STREQUAL "WATCHOS" OR "${CFLAGS_SDK}" STREQUAL "WATCHOS_SIMULATOR")
-      set(DEPLOYMENT_VERSION ${CFLAGS_DEPLOYMENT_VERSION_WATCHOS})
-    elseif("${CFLAGS_SDK}" STREQUAL "XROS" OR "${CFLAGS_SDK}" STREQUAL "XROS_SIMULATOR")
-      set(DEPLOYMENT_VERSION ${CFLAGS_DEPLOYMENT_VERSION_XROS})
-    endif()
-
-    if("${DEPLOYMENT_VERSION}" STREQUAL "")
-      set(DEPLOYMENT_VERSION "${SWIFT_SDK_${CFLAGS_SDK}_DEPLOYMENT_VERSION}")
-    endif()
+  if(DEFINED maccatalyst_build_flavor AND DEFINED CFLAGS_DEPLOYMENT_VERSION_MACCATALYST)
+    set(DEPLOYMENT_VERSION_OSX "${CFLAGS_DEPLOYMENT_VERSION_MACCATALYST}")
+  else()
+    set(DEPLOYMENT_VERSION_OSX "${CFLAGS_DEPLOYMENT_VERSION_OSX}")
   endif()
 
-  if("${CFLAGS_SDK}" STREQUAL "ANDROID")
-    set(DEPLOYMENT_VERSION ${SWIFT_ANDROID_API_LEVEL})
-  endif()
+  deployment_version(DEPLOYMENT_VERSION
+    SDK ${CFLAGS_SDK}
+    DEPLOYMENT_VERSION_OSX "${DEPLOYMENT_VERSION_OSX}"
+    DEPLOYMENT_VERSION_IOS "${CFLAGS_DEPLOYMENT_VERSION_IOS}"
+    DEPLOYMENT_VERSION_TVOS "${CFLAGS_DEPLOYMENT_VERSION_TVOS}"
+    DEPLOYMENT_VERSION_WATCHOS "${CFLAGS_DEPLOYMENT_VERSION_WATCHOS}"
+    DEPLOYMENT_VERSION_XROS "${CFLAGS_DEPLOYMENT_VERSION_XROS}")
 
   # MSVC, clang-cl, gcc don't understand -target.
   if(CMAKE_C_COMPILER_ID MATCHES "^Clang|AppleClang$" AND
@@ -125,6 +159,11 @@ function(_add_target_variant_c_compile_link_flags)
     list(APPEND result "-DSWIFT_LIBC_IS_MUSL")
   endif()
 
+  if("${CFLAGS_SDK}" STREQUAL "embedded")
+    if(NOT CFLAGS_NO_FREESTANDING_CXX)
+      list(APPEND result "-ffreestanding")
+    endif()
+  endif()
 
   if("${CFLAGS_SDK}" STREQUAL "ANDROID")
     # Make sure the Android NDK lld is used.
@@ -145,18 +184,15 @@ function(_add_target_variant_c_compile_link_flags)
                        "-fcoverage-mapping")
   endif()
 
-  # Use frame pointers on Linux
-  if("${CFLAGS_SDK}" STREQUAL "LINUX")
+  # Use frame pointers on Linux and Android
+  if("${CFLAGS_SDK}" STREQUAL "LINUX" OR
+     "${CFLAGS_SDK}" STREQUAL "LINUX_STATIC" OR
+     "${CFLAGS_SDK}" STREQUAL "ANDROID")
     list(APPEND result "-fno-omit-frame-pointer")
   endif()
 
   _compute_lto_flag("${CFLAGS_ENABLE_LTO}" _lto_flag_out)
-  if (_lto_flag_out)
-    list(APPEND result "${_lto_flag_out}")
-    # Disable opaque pointers in lto mode.
-    #list(APPEND result "-Xclang")
-    #list(APPEND result "-no-opaque-pointers")
-  endif()
+  list(APPEND result "${_lto_flag_out}")
 
   set("${CFLAGS_RESULT_VAR_NAME}" "${result}" PARENT_SCOPE)
 endfunction()
@@ -169,7 +205,7 @@ function(_add_target_variant_c_compile_flags)
     RESULT_VAR_NAME ENABLE_LTO
     MACCATALYST_BUILD_FLAVOR)
   cmake_parse_arguments(CFLAGS
-    ""
+    "NO_FREESTANDING_CXX"
     "${oneValueArgs}"
     ""
     ${ARGN})
@@ -189,6 +225,9 @@ function(_add_target_variant_c_compile_flags)
     endif()
   endif()
 
+  translate_flag(${CFLAGS_NO_FREESTANDING_CXX} "NO_FREESTANDING_CXX"
+                 CFLAGS_NO_FREESTANDING_CXX_keyword)
+
   _add_target_variant_c_compile_link_flags(
     SDK "${CFLAGS_SDK}"
     ARCH "${CFLAGS_ARCH}"
@@ -203,7 +242,8 @@ function(_add_target_variant_c_compile_flags)
     DEPLOYMENT_VERSION_WATCHOS "${CFLAGS_DEPLOYMENT_VERSION_WATCHOS}"
     DEPLOYMENT_VERSION_XROS "${CFLAGS_DEPLOYMENT_VERSION_XROS}"
     RESULT_VAR_NAME result
-    MACCATALYST_BUILD_FLAVOR "${CFLAGS_MACCATALYST_BUILD_FLAVOR}")
+    MACCATALYST_BUILD_FLAVOR "${CFLAGS_MACCATALYST_BUILD_FLAVOR}"
+    ${CFLAGS_NO_FREESTANDING_CXX_keyword})
 
   is_build_type_optimized("${CFLAGS_BUILD_TYPE}" optimized)
   if(optimized)
@@ -237,8 +277,8 @@ function(_add_target_variant_c_compile_flags)
   if(NOT SWIFT_COMPILER_IS_MSVC_LIKE)
     is_build_type_with_debuginfo("${CFLAGS_BUILD_TYPE}" debuginfo)
     if(debuginfo)
-      _compute_lto_flag("${CFLAGS_ENABLE_LTO}" _lto_flag_out)
-      if(_lto_flag_out)
+      _is_lto_enabled("${CFLAGS_ENABLE_LTO}" _lto_enabled)
+      if(_lto_enabled)
         list(APPEND result "-gline-tables-only")
       else()
         list(APPEND result "-g")
@@ -328,8 +368,10 @@ function(_add_target_variant_c_compile_flags)
                        "-fcoverage-mapping")
   endif()
 
-  # Use frame pointers on Linux
-  if("${CFLAGS_SDK}" STREQUAL "LINUX")
+  # Use frame pointers on Linux and Android
+  if("${CFLAGS_SDK}" STREQUAL "LINUX" OR
+     "${CFLAGS_SDK}" STREQUAL "LINUX_STATIC" OR
+     "${CFLAGS_SDK}" STREQUAL "ANDROID")
     list(APPEND result "-fno-omit-frame-pointer")
   endif()
 
@@ -345,7 +387,7 @@ function(_add_target_variant_c_compile_flags)
     endif()
   endif()
 
-  if("${CFLAGS_SDK}" STREQUAL "WASI")
+  if("${CFLAGS_SDK}" STREQUAL "WASI" OR "${CFLAGS_SDK}" STREQUAL "WASIP3")
     list(APPEND result "-D_WASI_EMULATED_MMAN" "-D_WASI_EMULATED_PROCESS_CLOCKS" "-D_WASI_EMULATED_SIGNAL")
   endif()
 
@@ -357,7 +399,7 @@ function(_add_target_variant_c_compile_flags)
     list(APPEND result "-DSWIFT_COMPACT_ABSOLUTE_FUNCTION_POINTER=1")
   endif()
 
-  if(SWIFT_STDLIB_STABLE_ABI)
+  if(SWIFT_STDLIB_STABLE_ABI AND NOT "${CFLAGS_SDK}" STREQUAL "LINUX_STATIC")
     list(APPEND result "-DSWIFT_LIBRARY_EVOLUTION=1")
   else()
     list(APPEND result "-DSWIFT_LIBRARY_EVOLUTION=0")
@@ -425,6 +467,9 @@ function(_add_target_variant_c_compile_flags)
 
   string(TOUPPER "${SWIFT_SDK_${CFLAGS_SDK}_THREADING_PACKAGE}" _threading_package)
   list(APPEND result "-DSWIFT_THREADING_${_threading_package}")
+  if(CFLAGS_SDK STREQUAL "embedded" AND _threading_package STREQUAL "EMBEDDED")
+    list(APPEND result "-I${SWIFT_SOURCE_DIR}/stdlib/public/EmbeddedPlatform/include")
+  endif()
 
   if(SWIFT_STDLIB_OS_VERSIONING)
     list(APPEND result "-DSWIFT_RUNTIME_OS_VERSIONING")
@@ -456,10 +501,6 @@ function(_add_target_variant_c_compile_flags)
 
   if(SWIFT_STDLIB_TRACING)
     list(APPEND result "-DSWIFT_STDLIB_TRACING")
-  endif()
-
-  if(SWIFT_STDLIB_CONCURRENCY_TRACING)
-    list(APPEND result "-DSWIFT_STDLIB_CONCURRENCY_TRACING")
   endif()
 
   if(SWIFT_STDLIB_USE_RELATIVE_PROTOCOL_WITNESS_TABLES)
@@ -684,7 +725,7 @@ function(_add_swift_lipo_target)
 
     # Use lipo to create the final binary.
     add_custom_command_target(unused_var
-        COMMAND "${CMAKE_COMMAND}" "-E" "env" ${lipo_lto_env} "${SWIFT_LIPO}" "-create" "-output" "${LIPO_OUTPUT}" ${source_binaries}
+        COMMAND "${CMAKE_COMMAND}" "-E" "env" ${lipo_lto_env} -- "${SWIFT_LIPO}" "-create" "-output" "${LIPO_OUTPUT}" ${source_binaries}
         ${codesign_command}
         CUSTOM_TARGET_NAME "${LIPO_TARGET}"
         OUTPUT "${LIPO_OUTPUT}"
@@ -697,6 +738,21 @@ function(_add_swift_lipo_target)
         OUTPUT "${LIPO_OUTPUT}"
         DEPENDS ${source_targets})
   endif()
+endfunction()
+
+# Determine whether the embedded Swift libraries for ${triple} are built under
+# CodeGenerationModel=interface, storing TRUE/FALSE into ${result_var_name} in
+# the caller's scope.
+function(embedded_triple_uses_interface_cgm triple result_var_name)
+  set(result FALSE)
+
+  if(SWIFT_EMBEDDED_STDLIB_INTERFACE_CGM_TRIPLE_REGEX
+     AND triple
+     AND "${triple}" MATCHES "${SWIFT_EMBEDDED_STDLIB_INTERFACE_CGM_TRIPLE_REGEX}")
+    set(result TRUE)
+  endif()
+
+  set("${result_var_name}" "${result}" PARENT_SCOPE)
 endfunction()
 
 # Add a single variant of a new Swift library.
@@ -721,7 +777,6 @@ endfunction()
 #     [DONT_EMBED_BITCODE]
 #     [IS_STDLIB]
 #     [IS_STDLIB_CORE]
-#     [ONLY_SWIFTMODULE]
 #     [NO_SWIFTMODULE]
 #     [IS_SDK_OVERLAY]
 #     [IS_FRAGILE]
@@ -783,9 +838,6 @@ endfunction()
 # IS_STDLIB_CORE
 #   Compile as the standard library core.
 #
-# ONLY_SWIFTMODULE
-#   Do not build either static or shared, build just the .swiftmodule.
-#
 # NO_SWIFTMODULE
 #   Only build either static or shared, and skip the .swiftmodule.
 #
@@ -815,9 +867,10 @@ function(add_swift_target_library_single target name)
         OBJECT_LIBRARY
         SHARED
         STATIC
-        ONLY_SWIFTMODULE
         NO_SWIFTMODULE
         NO_LINK_NAME
+        NO_FREESTANDING_CXX
+        NON_EMPTY_OBJECT_FILE
         INSTALL_WITH_SHARED
         IS_FRAGILE)
   set(SWIFTLIB_SINGLE_single_parameter_options
@@ -890,13 +943,68 @@ function(add_swift_target_library_single target name)
   precondition(SWIFTLIB_SINGLE_ARCHITECTURE MESSAGE "Should specify an architecture")
   precondition(SWIFTLIB_SINGLE_INSTALL_IN_COMPONENT MESSAGE "INSTALL_IN_COMPONENT is required")
   if (NOT SWIFTLIB_SINGLE_ARCHITECTURE_SUBDIR_NAME)
-    set(SWIFTLIB_SINGLE_ARCHITECTURE_SUBDIR_NAME "${SWIFTLIB_SINGLE_ARCHITECTURE}")
+    if ("${SWIFTLIB_SINGLE_SDK}" STREQUAL "embedded")
+      # For Embedded Swift, use the whole module triple for the subdirectory.
+      set(SWIFTLIB_SINGLE_ARCHITECTURE_SUBDIR_NAME "${SWIFT_SDK_embedded_ARCH_${SWIFTLIB_SINGLE_ARCHITECTURE}_MODULE}")
+    else()
+      # The architecture itself suffices for non-Embedded Swift.
+      set(SWIFTLIB_SINGLE_ARCHITECTURE_SUBDIR_NAME "${SWIFTLIB_SINGLE_ARCHITECTURE}")
+    endif()
+  endif()
+
+  # For Embedded Swift, force a number of global stdlib feature toggles to
+  # OFF for this library build. Doing this here means callers don't have to
+  # repeat the same set of overrides in every CMakeLists.txt that builds an
+  # embedded library. The `set()`s are function-scoped and shadow the parent
+  # scope (and the CACHE), so they only affect this call and any helper
+  # functions invoked from it.
+  if("${SWIFTLIB_SINGLE_SDK}" STREQUAL "embedded")
+    set(SWIFT_SDK_embedded_LIB_SUBDIR "embedded")
+    set(SWIFT_ENABLE_REFLECTION OFF)
+    set(SWIFT_STDLIB_SUPPORT_BACK_DEPLOYMENT OFF)
+    set(SWIFT_STDLIB_STABLE_ABI OFF)
+    set(SWIFT_STDLIB_ENABLE_OBJC_INTEROP OFF)
+    set(SWIFT_STDLIB_ENABLE_VECTOR_TYPES OFF)
+
+    # Embedded swiftmodules go into a single shared subdirectory; default
+    # MODULE_DIR to it when the caller didn't supply one explicitly.
+    if(NOT SWIFTLIB_SINGLE_MODULE_DIR)
+      set(SWIFTLIB_SINGLE_MODULE_DIR "${CMAKE_BINARY_DIR}/lib/swift/embedded")
+    endif()
+
+    # Embedded Swift libraries are always fragile.
+    set(SWIFTLIB_SINGLE_IS_FRAGILE TRUE)
+    set(SWIFTLIB_SINGLE_IS_FRAGILE_keyword "IS_FRAGILE")
+
+    # When the embedded platform abstraction layer is in use, define
+    # SWIFT_USE_EMBEDDED_SWIFT_PLATFORM for every embedded library build so
+    # that the platform-conditional code paths in the embedded stdlib and
+    # related libraries pick up the platform implementations.
+    #
+    # The abstraction layer is on for a given triple when either the
+    # global SWIFT_USE_SWIFT_EMBEDDED_PLATFORM is TRUE, or the triple
+    # matches SWIFT_EMBEDDED_PLATFORM_ABSTRACTION_LAYER_TRIPLE_REGEX.
+    set(_emblib_pal_triple
+      "${SWIFT_SDK_embedded_ARCH_${SWIFTLIB_SINGLE_ARCHITECTURE}_TRIPLE}")
+    set(_emblib_use_pal FALSE)
+    if(SWIFT_USE_SWIFT_EMBEDDED_PLATFORM)
+      set(_emblib_use_pal TRUE)
+    elseif(SWIFT_EMBEDDED_PLATFORM_ABSTRACTION_LAYER_TRIPLE_REGEX
+           AND _emblib_pal_triple
+           AND "${_emblib_pal_triple}" MATCHES
+               "${SWIFT_EMBEDDED_PLATFORM_ABSTRACTION_LAYER_TRIPLE_REGEX}")
+      set(_emblib_use_pal TRUE)
+    endif()
+    if(_emblib_use_pal)
+      list(APPEND SWIFTLIB_SINGLE_SWIFT_COMPILE_FLAGS
+        "-D" "SWIFT_USE_EMBEDDED_SWIFT_PLATFORM")
+    endif()
   endif()
 
   if(NOT SWIFTLIB_SINGLE_SHARED AND
      NOT SWIFTLIB_SINGLE_STATIC AND
      NOT SWIFTLIB_SINGLE_OBJECT_LIBRARY AND
-     NOT SWIFTLIB_SINGLE_ONLY_SWIFTMODULE)
+     NOT "${SWIFTLIB_SINGLE_SDK}" STREQUAL "embedded")
     message(FATAL_ERROR
         "Either SHARED, STATIC, or OBJECT_LIBRARY must be specified")
   endif()
@@ -939,9 +1047,9 @@ function(add_swift_target_library_single target name)
   # FIXME: swiftDarwin and swiftDifferentiationUnittest currently trip an assertion in SymbolGraphGen
   if (SWIFTLIB_IS_STDLIB AND SWIFT_STDLIB_BUILD_SYMBOL_GRAPHS AND NOT ${name} STREQUAL "swiftDarwin"
       AND NOT ${name} STREQUAL "swiftDifferentiationUnittest")
-    list(APPEND SWIFTLIB_SINGLE_SWIFT_COMPILE_FLAGS "-Xfrontend;-emit-symbol-graph")
+    list(APPEND SWIFTLIB_SINGLE_SWIFT_COMPILE_FLAGS "-emit-symbol-graph")
     list(APPEND SWIFTLIB_SINGLE_SWIFT_COMPILE_FLAGS
-         "-Xfrontend;-emit-symbol-graph-dir;-Xfrontend;${out_lib_dir}/symbol-graph/${VARIANT_NAME}")
+         "-emit-symbol-graph-dir;${out_lib_dir}/symbol-graph/${VARIANT_NAME}")
     list(APPEND SWIFTLIB_SINGLE_SWIFT_COMPILE_FLAGS
          "-Xfrontend;-symbol-graph-allow-availability-platforms;-Xfrontend;Swift")
   endif()
@@ -956,8 +1064,8 @@ function(add_swift_target_library_single target name)
     set(libkind SHARED)
   elseif(SWIFTLIB_SINGLE_STATIC)
     set(libkind STATIC)
-  elseif(SWIFTLIB_SINGLE_ONLY_SWIFTMODULE)
-    set(libkind NONE)
+  elseif("${SWIFTLIB_SINGLE_SDK}" STREQUAL "embedded")
+    set(libkind STATIC)
   else()
     message(FATAL_ERROR
         "Either SHARED, STATIC, or OBJECT_LIBRARY must be specified")
@@ -986,7 +1094,9 @@ function(add_swift_target_library_single target name)
         -Xcc;-Xclang;-Xcc;-ivfsoverlay;-Xcc;-Xclang;-Xcc;${SWIFTLIB_SINGLE_VFS_OVERLAY})
     endif()
     list(APPEND SWIFTLIB_SINGLE_SWIFT_COMPILE_FLAGS
-      -vfsoverlay;"${SWIFT_WINDOWS_VFS_OVERLAY}";-Xfrontend;-strict-implicit-module-context;-Xcc;-Xclang;-Xcc;-fbuiltin-headers-in-system-modules)
+      -vfsoverlay;"${SWIFT_WINDOWS_VFS_OVERLAY}";
+      -Xcc;"-fmodule-map-file=${SWIFT_WINDOWS_MODULE_MAP}";
+      -Xfrontend;-strict-implicit-module-context)
     if(NOT CMAKE_HOST_SYSTEM MATCHES Windows)
       swift_windows_include_for_arch(${SWIFTLIB_SINGLE_ARCHITECTURE} SWIFTLIB_INCLUDE)
       foreach(directory ${SWIFTLIB_INCLUDE})
@@ -1000,9 +1110,97 @@ function(add_swift_target_library_single target name)
       -libc;${SWIFT_STDLIB_MSVC_RUNTIME_LIBRARY})
   endif()
 
+  if("${SWIFTLIB_SINGLE_SDK}" STREQUAL "embedded")
+      # Flags required to build embedded libraries
+      list(APPEND SWIFTLIB_SINGLE_SWIFT_COMPILE_FLAGS -Xcc;-ffreestanding;-enable-experimental-feature;Embedded;-enable-experimental-feature;TailAllocatedAttribute)
+
+      # Two orthogonal per-triple opt-ins gate the departures from the
+      # default embedded stdlib build:
+      #
+      #   SWIFT_EMBEDDED_STDLIB_INTERFACE_CGM_TRIPLE_REGEX
+      #     Build under CodeGenerationModel=interface. The library's
+      #     object files contain real code (not empty stubs) and clients
+      #     reference its strong external symbols. Without this, we stay
+      #     on the default Inlinable model, emit an empty object file,
+      #     and drive `CodeGenerationModel=implementation` — unless the
+      #     caller opts out with NON_EMPTY_OBJECT_FILE.
+      #
+      #   SWIFT_EMBEDDED_STDLIB_LTO_TRIPLE_REGEX
+      #     Compile Swift and C/C++ sources with LLVM LTO
+      #     (`-lto=<type>` / `-flto=<type>`). Applying LTO on top of the
+      #     default empty-object-file build is harmless but produces no
+      #     meaningful bitcode; you almost always want the same triple
+      #     set for both regexes.
+      set(_emblib_triple
+        "${SWIFT_SDK_embedded_ARCH_${SWIFTLIB_SINGLE_ARCHITECTURE}_TRIPLE}")
+
+      embedded_triple_uses_interface_cgm("${_emblib_triple}"
+                                         _emblib_interface_cgm)
+
+      set(_emblib_lto FALSE)
+      if(SWIFT_EMBEDDED_STDLIB_LTO_TRIPLE_REGEX
+         AND _emblib_triple
+         AND "${_emblib_triple}" MATCHES "${SWIFT_EMBEDDED_STDLIB_LTO_TRIPLE_REGEX}")
+        set(_emblib_lto TRUE)
+      endif()
+
+      if(_emblib_interface_cgm)
+        list(APPEND SWIFTLIB_SINGLE_SWIFT_COMPILE_FLAGS
+          -enable-experimental-feature;CodeGenerationModel=interface)
+      else()
+        # Embedded Swift libraries default to producing an empty object
+        # file: they only serve as a swiftmodule for client compilation,
+        # and the client emits the actual code. Libraries that are meant
+        # to be linked in without their swiftmodule ever being imported
+        # (e.g. the EmbeddedPlatform shim archives) must opt out with
+        # NON_EMPTY_OBJECT_FILE so their .a files actually contain code.
+        if(NOT SWIFTLIB_SINGLE_NON_EMPTY_OBJECT_FILE)
+          list(APPEND SWIFTLIB_SINGLE_SWIFT_COMPILE_FLAGS -Xfrontend;-emit-empty-object-file)
+        endif()
+        list(APPEND SWIFTLIB_SINGLE_SWIFT_COMPILE_FLAGS -enable-experimental-feature;CodeGenerationModel=implementation)
+      endif()
+
+      if(_emblib_lto)
+        list(APPEND SWIFTLIB_SINGLE_SWIFT_COMPILE_FLAGS
+          "-lto=${SWIFT_EMBEDDED_LTO_TYPE}")
+        if("${SWIFT_EMBEDDED_LTO_TYPE}" STREQUAL "llvm-thin")
+          list(APPEND SWIFTLIB_SINGLE_C_COMPILE_FLAGS "-flto=thin")
+        elseif("${SWIFT_EMBEDDED_LTO_TYPE}" STREQUAL "llvm-full")
+          list(APPEND SWIFTLIB_SINGLE_C_COMPILE_FLAGS "-flto=full")
+        else()
+          message(FATAL_ERROR
+            "SWIFT_EMBEDDED_LTO_TYPE must be 'llvm-thin' or 'llvm-full' "
+            "(got '${SWIFT_EMBEDDED_LTO_TYPE}')")
+        endif()
+      endif()
+  endif()
+
   # Define availability macros.
-  foreach(def ${SWIFT_STDLIB_AVAILABILITY_DEFINITIONS})
-    list(APPEND SWIFTLIB_SINGLE_SWIFT_COMPILE_FLAGS "-Xfrontend" "-define-availability" "-Xfrontend" "${def}")
+  deployment_version(STDLIB_DEPLOYMENT_VERSION SDK "${SWIFTLIB_SINGLE_SDK}")
+  set(STDLIB_DEPLOYMENT_VERSION_MACCATALYST
+    "$CACHE{SWIFT_DARWIN_DEPLOYMENT_VERSION_MACCATALYST}")
+  if(NOT STDLIB_DEPLOYMENT_VERSION_MACCATALYST)
+    set(STDLIB_DEPLOYMENT_VERSION_MACCATALYST
+      "${SWIFT_DARWIN_DEPLOYMENT_VERSION_MACCATALYST}")
+  endif()
+
+  # Compute the availability definitions to use for this library. Under
+  # Embedded Swift, all stdlib APIs should be available always, so replace
+  # all availability macros with an empty expansion (`*`). Otherwise, use
+  # the global SWIFT_STDLIB_AVAILABILITY_DEFINITIONS as-is.
+  if("${SWIFTLIB_SINGLE_SDK}" STREQUAL "embedded")
+    set(SWIFTLIB_SINGLE_AVAILABILITY_DEFINITIONS)
+    foreach(def ${SWIFT_STDLIB_AVAILABILITY_DEFINITIONS})
+      string(REGEX REPLACE ":.*" ":*" replaced "${def}")
+      list(APPEND SWIFTLIB_SINGLE_AVAILABILITY_DEFINITIONS "${replaced}")
+    endforeach()
+  else()
+    set(SWIFTLIB_SINGLE_AVAILABILITY_DEFINITIONS "${SWIFT_STDLIB_AVAILABILITY_DEFINITIONS}")
+  endif()
+
+  set(availability_macros)
+  foreach(def ${SWIFTLIB_SINGLE_AVAILABILITY_DEFINITIONS})
+    list(APPEND availability_macros "-Xfrontend -define-availability -Xfrontend \"${def}\"")
 
     if("${def}" MATCHES "SwiftStdlib .*")
       # For each SwiftStdlib x.y, also define StdlibDeploymentTarget x.y, which,
@@ -1016,29 +1214,57 @@ function(add_swift_target_library_single target name)
         if(SWIFTLIB_SINGLE_SDK STREQUAL "OSX" AND SWIFTLIB_SINGLE_MACCATALYST_BUILD_FLAVOR STREQUAL "ios-like")
           string(REGEX MATCH "iOS ([0-9]+(\.[0-9]+)+)" platform_version "${def}")
           string(REGEX MATCH "[0-9]+(\.[0-9]+)+" version "${platform_version}")
-          if(NOT version STREQUAL "9999" AND version VERSION_GREATER "${SWIFT_DARWIN_DEPLOYMENT_VERSION_MACCATALYST}")
-            string(REGEX REPLACE ":.*" ":iOS ${SWIFT_DARWIN_DEPLOYMENT_VERSION_MACCATALYST}" current "${current}")
+          if(NOT version)
+            string(REGEX MATCH "anyAppleOS ([0-9]+(\.[0-9]+)+)" platform_version "${def}")
+            string(REGEX MATCH "[0-9]+(\.[0-9]+)+" version "${platform_version}")
+          endif()
+          if(NOT version STREQUAL "9999" AND version VERSION_GREATER "${STDLIB_DEPLOYMENT_VERSION_MACCATALYST}")
+            string(REGEX REPLACE ":.*" ":iOS ${STDLIB_DEPLOYMENT_VERSION_MACCATALYST}" current "${current}")
           endif()
         elseif(SWIFTLIB_SINGLE_SDK STREQUAL "OSX" AND SWIFTLIB_SINGLE_MACCATALYST_BUILD_FLAVOR STREQUAL "zippered")
           string(REGEX MATCH "iOS ([0-9]+(\.[0-9]+)+)" ios_platform_version "${def}")
           string(REGEX MATCH "[0-9]+(\.[0-9]+)+" ios_version "${ios_platform_version}")
           string(REGEX MATCH "macOS ([0-9]+(\.[0-9]+)+)" macos_platform_version "${def}")
           string(REGEX MATCH "[0-9]+(\.[0-9]+)+" macos_version "${macos_platform_version}")
-          if((NOT macos_version STREQUAL "9999" OR NOT ios_version STREQUAL "9999") AND (macos_version VERSION_GREATER "${SWIFT_SDK_OSX_DEPLOYMENT_VERSION}" OR ios_version VERSION_GREATER "${SWIFT_DARWIN_DEPLOYMENT_VERSION_MACCATALYST}"))
-            string(REGEX REPLACE ":.*" ": macOS ${SWIFT_SDK_OSX_DEPLOYMENT_VERSION}, iOS ${SWIFT_DARWIN_DEPLOYMENT_VERSION_MACCATALYST}" current "${current}")
+          if(NOT macos_version AND NOT ios_version)
+            string(REGEX MATCH "anyAppleOS ([0-9]+(\.[0-9]+)+)" any_platform_version "${def}")
+            string(REGEX MATCH "[0-9]+(\.[0-9]+)+" any_version "${any_platform_version}")
+            set(macos_version "${any_version}")
+            set(ios_version "${any_version}")
+          endif()
+          if((NOT macos_version STREQUAL "9999" OR NOT ios_version STREQUAL "9999") AND (macos_version VERSION_GREATER "${STDLIB_DEPLOYMENT_VERSION}" OR ios_version VERSION_GREATER "${STDLIB_DEPLOYMENT_VERSION_MACCATALYST}"))
+            string(REGEX REPLACE ":.*" ": macOS ${STDLIB_DEPLOYMENT_VERSION}, iOS ${STDLIB_DEPLOYMENT_VERSION_MACCATALYST}" current "${current}")
           endif()
         else()
           string(REGEX MATCH "${SWIFT_SDK_${SWIFTLIB_SINGLE_SDK}_AVAILABILITY_NAME} ([0-9]+(\.[0-9]+)+)" platform_version "${def}")
           string(REGEX MATCH "[0-9]+(\.[0-9]+)+" version "${platform_version}")
-          if(NOT version STREQUAL "9999" AND version VERSION_GREATER "${SWIFT_SDK_${SWIFTLIB_SINGLE_SDK}_DEPLOYMENT_VERSION}")
-            string(REGEX REPLACE ":.*" ":${SWIFT_SDK_${SWIFTLIB_SINGLE_SDK}_AVAILABILITY_NAME} ${SWIFT_SDK_${SWIFTLIB_SINGLE_SDK}_DEPLOYMENT_VERSION}" current "${current}")
+          if(NOT version)
+            string(REGEX MATCH "anyAppleOS ([0-9]+(\.[0-9]+)+)" platform_version "${def}")
+            string(REGEX MATCH "[0-9]+(\.[0-9]+)+" version "${platform_version}")
+          endif()
+          if(NOT version STREQUAL "9999" AND version VERSION_GREATER "${STDLIB_DEPLOYMENT_VERSION}")
+            string(REGEX REPLACE ":.*" ":${SWIFT_SDK_${SWIFTLIB_SINGLE_SDK}_AVAILABILITY_NAME} ${STDLIB_DEPLOYMENT_VERSION}" current "${current}")
           endif()
         endif()
       endif()
 
-      list(APPEND SWIFTLIB_SINGLE_SWIFT_COMPILE_FLAGS "-Xfrontend" "-define-availability" "-Xfrontend" "${current}")
+      list(APPEND availability_macros "-Xfrontend -define-availability -Xfrontend \"${current}\"")
     endif()
   endforeach()
+  list(JOIN availability_macros "\n" availability_macros_rsp_txt)
+  string(SHA1 availability_macros_sig "${CMAKE_CURRENT_BINARY_DIR};${availability_macros_rsp_txt}")
+  set(availability_macros_rsp_target "availability-macros-${availability_macros_sig}")
+  set(availability_macros_rsp_path "${CMAKE_CURRENT_BINARY_DIR}/availability-macros-${availability_macros_sig}.rsp")
+  # FIXME: Instead of spreading exact the same response files everywhere with random file names, we could make a centrialized availability macro response file repository.
+  if (NOT TARGET ${availability_macros_rsp_target})
+    file(WRITE "${availability_macros_rsp_path}.tmp" "${availability_macros_rsp_txt}\n")
+    add_custom_command_target(unused_var
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${availability_macros_rsp_path}.tmp" "${availability_macros_rsp_path}"
+      CUSTOM_TARGET_NAME ${availability_macros_rsp_target}
+      OUTPUT "${availability_macros_rsp_path}"
+      DEPENDS "${availability_macros_rsp_path}.tmp")
+  endif()
+  list(APPEND SWIFTLIB_SINGLE_SWIFT_COMPILE_FLAGS "@${availability_macros_rsp_path}")
 
   # Enable -target-min-inlining-version
   list(APPEND SWIFTLIB_SINGLE_SWIFT_COMPILE_FLAGS "-Xfrontend" "-target-min-inlining-version" "-Xfrontend" "min")
@@ -1050,8 +1276,10 @@ function(add_swift_target_library_single target name)
     set(install_in_component "${SWIFTLIB_SINGLE_INSTALL_IN_COMPONENT}")
   endif()
 
-  # Use frame pointers on Linux
-  if ("${SWIFTLIB_SINGLE_SDK}" STREQUAL "LINUX")
+  # Use frame pointers on Linux and Android
+  if ("${SWIFTLIB_SINGLE_SDK}" STREQUAL "LINUX" OR
+      "${SWIFTLIB_SINGLE_SDK}" STREQUAL "LINUX_STATIC" OR
+      "${SWIFTLIB_SINGLE_SDK}" STREQUAL "ANDROID")
     list(APPEND SWIFTLIB_SINGLE_SWIFT_COMPILE_FLAGS "-Xcc" "-fno-omit-frame-pointer")
   endif()
 
@@ -1070,6 +1298,7 @@ function(add_swift_target_library_single target name)
         ${SWIFTLIB_SINGLE_DEPENDS}
         ${SWIFTLIB_SINGLE_FILE_DEPENDS}
         ${SWIFTLIB_SINGLE_LINK_LIBRARIES}
+        ${availability_macros_rsp_target}
       SDK ${SWIFTLIB_SINGLE_SDK}
       ARCHITECTURE ${SWIFTLIB_SINGLE_ARCHITECTURE}
       ARCHITECTURE_SUBDIR_NAME ${SWIFTLIB_SINGLE_ARCHITECTURE_SUBDIR_NAME}
@@ -1080,7 +1309,6 @@ function(add_swift_target_library_single target name)
       ${SWIFTLIB_SINGLE_IS_STDLIB_CORE_keyword}
       ${SWIFTLIB_SINGLE_IS_SDK_OVERLAY_keyword}
       ${SWIFTLIB_SINGLE_IS_FRAGILE_keyword}
-      ${SWIFTLIB_SINGLE_ONLY_SWIFTMODULE_keyword}
       ${SWIFTLIB_SINGLE_NO_SWIFTMODULE_keyword}
       ${embed_bitcode_arg}
       ${SWIFTLIB_SINGLE_STATIC_keyword}
@@ -1157,15 +1385,6 @@ function(add_swift_target_library_single target name)
   if(libkind STREQUAL "SHARED")
     list(APPEND INCORPORATED_OBJECT_LIBRARIES_EXPRESSIONS
          ${SWIFTLIB_INCORPORATED_OBJECT_LIBRARIES_EXPRESSIONS_SHARED_ONLY})
-  endif()
-
-  if (SWIFTLIB_SINGLE_ONLY_SWIFTMODULE)
-    add_custom_target("${target}"
-      DEPENDS "${swift_module_dependency_target}")
-    if(TARGET "${install_in_component}")
-      add_dependencies("${install_in_component}" "${target}")
-    endif()
-    return()
   endif()
 
   add_library("${target}" ${libkind}
@@ -1467,6 +1686,9 @@ function(add_swift_target_library_single target name)
   set(enable_assertions "${SWIFT_STDLIB_ASSERTIONS}")
   set(lto_type "${SWIFT_STDLIB_ENABLE_LTO}")
 
+  translate_flag(${SWIFTLIB_SINGLE_NO_FREESTANDING_CXX} "NO_FREESTANDING_CXX"
+                 SWIFTLIB_SINGLE_NO_FREESTANDING_CXX_keyword)
+
   _add_target_variant_c_compile_flags(
     SDK "${SWIFTLIB_SINGLE_SDK}"
     ARCH "${SWIFTLIB_SINGLE_ARCHITECTURE}"
@@ -1482,6 +1704,7 @@ function(add_swift_target_library_single target name)
     DEPLOYMENT_VERSION_XROS "${SWIFTLIB_SINGLE_DEPLOYMENT_VERSION_XROS}"
     RESULT_VAR_NAME c_compile_flags
     MACCATALYST_BUILD_FLAVOR "${SWIFTLIB_SINGLE_MACCATALYST_BUILD_FLAVOR}"
+    ${SWIFTLIB_SINGLE_NO_FREESTANDING_CXX_keyword}
     )
 
   if(SWIFTLIB_SINGLE_SDK STREQUAL "WINDOWS")
@@ -1556,19 +1779,19 @@ function(add_swift_target_library_single target name)
     if(NOT CMAKE_C_COMPILER_ID STREQUAL "MSVC")
       swift_windows_get_sdk_vfs_overlay(SWIFTLIB_SINGLE_VFS_OVERLAY)
       target_compile_options(${target} PRIVATE
-        "SHELL:-Xclang -ivfsoverlay -Xclang ${SWIFTLIB_SINGLE_VFS_OVERLAY}")
+        "$<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:SHELL:-Xclang -ivfsoverlay -Xclang ${SWIFTLIB_SINGLE_VFS_OVERLAY}>")
 
       # MSVC doesn't support -Xclang. We don't need to manually specify
       # the dependent libraries as `cl` does so.
       target_compile_options(${target} PRIVATE
-        "SHELL:-Xclang --dependent-lib=oldnames"
+        "$<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:SHELL:-Xclang --dependent-lib=oldnames>"
         # TODO(compnerd) handle /MT, /MTd
-        "SHELL:-Xclang --dependent-lib=msvcrt$<$<CONFIG:Debug>:d>")
+        "$<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:SHELL:-Xclang --dependent-lib=msvcrt$<$<CONFIG:Debug>:d>>")
     endif()
   endif()
 
   target_compile_options(${target} PRIVATE
-    ${c_compile_flags})
+    "$<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:${c_compile_flags}>")
   target_link_options(${target} PRIVATE
     ${link_flags})
   if(SWIFTLIB_SINGLE_SDK IN_LIST SWIFT_DARWIN_PLATFORMS)
@@ -1659,6 +1882,21 @@ function(add_swift_target_library_single target name)
         ${SWIFTLIB_SINGLE_PRIVATE_LINK_LIBRARIES})
   endif()
 
+  if ("${SWIFTLIB_SINGLE_SDK}" STREQUAL "embedded")
+    # The object produced by the Swift compiler is an EXTERNAL_OBJECT, which
+    # $<TARGET_OBJECTS:...> does not include, so pass it on explicitly.
+    set(_swift_external_objects)
+    foreach(_src ${SWIFTLIB_SINGLE_SOURCES})
+      get_source_file_property(_is_external_object "${_src}" EXTERNAL_OBJECT)
+      if(_is_external_object)
+        list(APPEND _swift_external_objects "${_src}")
+      endif()
+    endforeach()
+    embedded_amend_archive_commands_on_darwin_host(
+      ${target} "${SWIFT_SDK_embedded_ARCH_${SWIFTLIB_SINGLE_ARCHITECTURE}_TRIPLE}"
+      ${_swift_external_objects})
+  endif()
+
   # NOTE(compnerd) use the C linker language to invoke `clang` rather than
   # `clang++` as we explicitly link against the C++ runtime.  We were previously
   # actually passing `-nostdlib++` to avoid the C++ runtime linkage.
@@ -1672,7 +1910,7 @@ function(add_swift_target_library_single target name)
 
   if(target_static AND NOT SWIFTLIB_SINGLE_INSTALL_WITH_SHARED)
     target_compile_options(${target_static} PRIVATE
-      ${c_compile_flags})
+      "$<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:${c_compile_flags}>")
 
     # FIXME: The fallback paths here are going to be dynamic libraries.
 
@@ -1733,7 +1971,7 @@ endfunction()
 #     [INSTALL]
 #     [IS_STDLIB]
 #     [IS_STDLIB_CORE]
-#     [ONLY_SWIFTMODULE]
+#     [IS_OSLOG]
 #     [NO_SWIFTMODULE]
 #     [INSTALL_WITH_SHARED]
 #     INSTALL_IN_COMPONENT comp
@@ -1809,6 +2047,9 @@ endfunction()
 # SWIFT_MODULE_DEPENDS_WASI
 #   Swift modules this library depends on when built for WASI.
 #
+# SWIFT_MODULE_DEPENDS_EMSCRIPTEN
+#   Swift modules this library depends on when built for Emscripten.
+#
 # SWIFT_MODULE_DEPENDS_ANDROID
 #   Swift modules this library depends on when built for Android.
 #
@@ -1843,8 +2084,8 @@ endfunction()
 # IS_STDLIB_CORE
 #   Compile as the Swift standard library core.
 #
-# ONLY_SWIFTMODULE
-#   Do not build either static or shared, build just the .swiftmodule.
+# IS_OSLOG
+#   Treat the library as OSLog library.
 #
 # NO_SWIFTMODULE
 #   Only build either static or shared, and skip the .swiftmodule.
@@ -1878,9 +2119,6 @@ endfunction()
 #
 # INSTALL_WITH_SHARED
 #   Install a static library target alongside shared libraries
-#
-# IMPORTS_NON_OSSA
-#   Imports a non-ossa module
 #
 # MACCATALYST_BUILD_FLAVOR
 #   Possible values are 'ios-like', 'macos-like', 'zippered', 'unzippered-twin'
@@ -1923,6 +2161,9 @@ endfunction()
 # SWIFT_SOURCES_DEPENDS_WASI
 #   Sources that are built when this library is being built for WASI
 #
+# SWIFT_SOURCES_DEPENDS_EMSCRIPTEN
+#   Sources that are built when this library is being built for Emscripten
+#
 # SWIFT_SOURCES_DEPENDS_WINDOWS
 #   Sources that are built when this library is being built for Windows
 #
@@ -1935,16 +2176,15 @@ function(add_swift_target_library name)
         IS_SDK_OVERLAY
         IS_STDLIB
         IS_STDLIB_CORE
+        IS_OSLOG
         IS_SWIFT_ONLY
         NOSWIFTRT
-        ONLY_SWIFTMODULE
         NO_SWIFTMODULE
         OBJECT_LIBRARY
         SHARED
         STATIC
         NO_LINK_NAME
-        INSTALL_WITH_SHARED
-        IMPORTS_NON_OSSA)
+        INSTALL_WITH_SHARED)
   set(SWIFTLIB_single_parameter_options
         DEPLOYMENT_VERSION_IOS
         DEPLOYMENT_VERSION_OSX
@@ -1965,6 +2205,7 @@ function(add_swift_target_library name)
         C_COMPILE_FLAGS_WATCHOS
         C_COMPILE_FLAGS_LINUX
         C_COMPILE_FLAGS_WINDOWS
+        C_COMPILE_FLAGS_WASI
         DEPENDS
         FILE_DEPENDS
         FRAMEWORK_DEPENDS
@@ -1999,6 +2240,7 @@ function(add_swift_target_library name)
         SWIFT_MODULE_DEPENDS_OSX
         SWIFT_MODULE_DEPENDS_TVOS
         SWIFT_MODULE_DEPENDS_WASI
+        SWIFT_MODULE_DEPENDS_EMSCRIPTEN
         SWIFT_MODULE_DEPENDS_WATCHOS
         SWIFT_MODULE_DEPENDS_XROS
         SWIFT_MODULE_DEPENDS_WINDOWS
@@ -2020,6 +2262,7 @@ function(add_swift_target_library name)
         SWIFT_SOURCES_DEPENDS_CYGWIN
         SWIFT_SOURCES_DEPENDS_HAIKU
         SWIFT_SOURCES_DEPENDS_WASI
+        SWIFT_SOURCES_DEPENDS_EMSCRIPTEN
         SWIFT_SOURCES_DEPENDS_WINDOWS)
 
   cmake_parse_arguments(SWIFTLIB
@@ -2109,8 +2352,8 @@ function(add_swift_target_library name)
     list(APPEND SWIFTLIB_SWIFT_COMPILE_FLAGS "-Xfrontend;-enable-lexical-lifetimes=false")
   endif()
 
-  if (NOT SWIFTLIB_IMPORTS_NON_OSSA)
-    list(APPEND SWIFTLIB_SWIFT_COMPILE_FLAGS "-Xfrontend;-enable-ossa-modules")
+  if (SWIFTLIB_IS_OSLOG)
+    list(APPEND SWIFTLIB_SWIFT_COMPILE_FLAGS "-Xfrontend;-assert-config;-Xfrontend;DisableReplacement")
   endif()
 
   if(NOT DEFINED SWIFTLIB_INSTALL_BINARY_SWIFTMODULE)
@@ -2217,6 +2460,9 @@ function(add_swift_target_library name)
     elseif(sdk STREQUAL "LINUX")
       list(APPEND swiftlib_module_depends_flattened
            ${SWIFTLIB_SWIFT_MODULE_DEPENDS_LINUX})
+    elseif(sdk STREQUAL "ANDROID")
+      list(APPEND swiftlib_module_depends_flattened
+           ${SWIFTLIB_SWIFT_MODULE_DEPENDS_ANDROID})
     elseif(sdk STREQUAL "LINUX_STATIC")
       list(APPEND swiftlib_module_depends_flattened
           ${SWIFTLIB_SWIFT_MODULE_DEPENDS_LINUX_STATIC})
@@ -2229,9 +2475,12 @@ function(add_swift_target_library name)
     elseif(sdk STREQUAL "HAIKU")
       list(APPEND swiftlib_module_depends_flattened
            ${SWIFTLIB_SWIFT_MODULE_DEPENDS_HAIKU})
-    elseif(sdk STREQUAL "WASI")
+    elseif(sdk STREQUAL "WASI" OR sdk STREQUAL "WASIP3")
       list(APPEND swiftlib_module_depends_flattened
            ${SWIFTLIB_SWIFT_MODULE_DEPENDS_WASI})
+    elseif(sdk STREQUAL "EMSCRIPTEN")
+      list(APPEND swiftlib_module_depends_flattened
+           ${SWIFTLIB_SWIFT_MODULE_DEPENDS_EMSCRIPTEN})
     elseif(sdk STREQUAL "WINDOWS")
       list(APPEND swiftlib_module_depends_flattened
            ${SWIFTLIB_SWIFT_MODULE_DEPENDS_WINDOWS})
@@ -2320,8 +2569,10 @@ function(add_swift_target_library name)
       list(APPEND sources ${SWIFTLIB_SWIFT_SOURCES_DEPENDS_CYGWIN})
     elseif(sdk STREQUAL "HAIKU")
       list(APPEND sources ${SWIFTLIB_SWIFT_SOURCES_DEPENDS_HAIKU})
-    elseif(sdk STREQUAL "WASI")
+    elseif(sdk STREQUAL "WASI" OR sdk STREQUAL "WASIP3")
       list(APPEND sources ${SWIFTLIB_SWIFT_SOURCES_DEPENDS_WASI})
+    elseif(sdk STREQUAL "EMSCRIPTEN")
+      list(APPEND sources ${SWIFTLIB_SWIFT_SOURCES_DEPENDS_EMSCRIPTEN})
     elseif(sdk STREQUAL "WINDOWS")
       list(APPEND sources ${SWIFTLIB_SWIFT_SOURCES_DEPENDS_WINDOWS})
     endif()
@@ -2461,6 +2712,9 @@ function(add_swift_target_library name)
       elseif(sdk STREQUAL "WINDOWS")
         list(APPEND swiftlib_c_compile_flags_all
              ${SWIFTLIB_C_COMPILE_FLAGS_WINDOWS})
+      elseif(sdk STREQUAL "WASI" OR sdk STREQUAL "WASIP3")
+        list(APPEND swiftlib_c_compile_flags_all
+             ${SWIFTLIB_C_COMPILE_FLAGS_WASI})
       endif()
 
       # Add flags to prepend framework search paths for the parallel framework
@@ -2504,6 +2758,8 @@ function(add_swift_target_library name)
         list(APPEND swiftlib_link_flags_all "-shared")
         # TODO: Instead of `lib${name}.so` find variable or target property which already have this value.
         list(APPEND swiftlib_link_flags_all "-Wl,-soname,lib${name}.so")
+        # Ensure compatibility with Android 15+ devices using 16KB memory pages.
+        list(APPEND swiftlib_link_flags_all "-Wl,-z,max-page-size=16384")
       endif()
 
       if (SWIFTLIB_BACK_DEPLOYMENT_LIBRARY)
@@ -2550,7 +2806,6 @@ function(add_swift_target_library name)
         ${SWIFTLIB_IS_STDLIB_CORE_keyword}
         ${SWIFTLIB_IS_SDK_OVERLAY_keyword}
         ${SWIFTLIB_NOSWIFTRT_keyword}
-        ${SWIFTLIB_ONLY_SWIFTMODULE_keyword}
         ${SWIFTLIB_NO_SWIFTMODULE_keyword}
         DARWIN_INSTALL_NAME_DIR "${SWIFTLIB_DARWIN_INSTALL_NAME_DIR}"
         INSTALL_IN_COMPONENT "${SWIFTLIB_INSTALL_IN_COMPONENT}"
@@ -2574,13 +2829,17 @@ function(add_swift_target_library name)
       if(sdk STREQUAL "WINDOWS")
         if(SWIFT_COMPILER_IS_MSVC_LIKE)
           if (SWIFT_STDLIB_MSVC_RUNTIME_LIBRARY MATCHES MultiThreadedDebugDLL)
-            target_compile_options(${VARIANT_NAME} PRIVATE /MDd /D_DLL /D_DEBUG)
+            target_compile_options(${VARIANT_NAME} PRIVATE
+              "$<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:SHELL:/MDd /D_DLL /D_DEBUG>")
           elseif (SWIFT_STDLIB_MSVC_RUNTIME_LIBRARY MATCHES MultiThreadedDebug)
-            target_compile_options(${VARIANT_NAME} PRIVATE /MTd /U_DLL /D_DEBUG)
+            target_compile_options(${VARIANT_NAME} PRIVATE
+              "$<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:SHELL:/MTd /U_DLL /D_DEBUG>")
           elseif (SWIFT_STDLIB_MSVC_RUNTIME_LIBRARY MATCHES MultiThreadedDLL)
-            target_compile_options(${VARIANT_NAME} PRIVATE /MD /D_DLL /U_DEBUG)
+            target_compile_options(${VARIANT_NAME} PRIVATE
+              "$<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:SHELL:/MD /D_DLL /U_DEBUG>")
           elseif (SWIFT_STDLIB_MSVC_RUNTIME_LIBRARY MATCHES MultiThreaded)
-            target_compile_options(${VARIANT_NAME} PRIVATE /MT /U_DLL /U_DEBUG)
+            target_compile_options(${VARIANT_NAME} PRIVATE
+              "$<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:SHELL:/MT /U_DLL /U_DEBUG>")
           endif()
         endif()
       endif()
@@ -2954,10 +3213,14 @@ function(_add_swift_target_executable_single name)
 
   if(SWIFTEXE_SINGLE_SDK STREQUAL "WINDOWS")
     list(APPEND SWIFTEXE_SINGLE_COMPILE_FLAGS
-      -vfsoverlay;"${SWIFT_WINDOWS_VFS_OVERLAY}";-Xfrontend;-strict-implicit-module-context;-Xcc;-Xclang;-Xcc;-fbuiltin-headers-in-system-modules)
+      -vfsoverlay;"${SWIFT_WINDOWS_VFS_OVERLAY}";
+      -Xcc;"-fmodule-map-file=${SWIFT_WINDOWS_MODULE_MAP}";
+      -Xfrontend;-strict-implicit-module-context)
   endif()
 
-  if ("${SWIFTEXE_SINGLE_SDK}" STREQUAL "LINUX")
+  if ("${SWIFTEXE_SINGLE_SDK}" STREQUAL "LINUX" OR
+      "${SWIFTEXE_SINGLE_SDK}" STREQUAL "LINUX_STATIC" OR
+      "${SWIFTEXE_SINGLE_SDK}" STREQUAL "ANDROID")
     list(APPEND SWIFTEXE_SINGLE_COMPILE_FLAGS "-Xcc" "-fno-omit-frame-pointer")
   endif()
 
@@ -3027,14 +3290,14 @@ function(_add_swift_target_executable_single name)
       # MSVC doesn't support -Xclang. We don't need to manually specify
       # the dependent libraries as `cl` does so.
       target_compile_options(${name} PRIVATE
-        "SHELL:-Xclang --dependent-lib=oldnames"
+        "$<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:SHELL:-Xclang --dependent-lib=oldnames>"
         # TODO(compnerd) handle /MT, /MTd
-        "SHELL:-Xclang --dependent-lib=msvcrt$<$<CONFIG:Debug>:d>")
+        "$<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:SHELL:-Xclang --dependent-lib=msvcrt$<$<CONFIG:Debug>:d>>")
     endif()
   endif()
 
   target_compile_options(${name} PRIVATE
-    ${c_compile_flags})
+    "$<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:${c_compile_flags}>")
   target_link_directories(${name} PRIVATE
     ${library_search_directories})
   target_link_options(${name} PRIVATE
@@ -3124,6 +3387,7 @@ function(add_swift_target_executable name)
     SWIFT_MODULE_DEPENDS_OSX
     SWIFT_MODULE_DEPENDS_TVOS
     SWIFT_MODULE_DEPENDS_WASI
+    SWIFT_MODULE_DEPENDS_EMSCRIPTEN
     SWIFT_MODULE_DEPENDS_WATCHOS
     SWIFT_MODULE_DEPENDS_WINDOWS
     SWIFT_MODULE_DEPENDS_FROM_SDK
@@ -3237,9 +3501,12 @@ function(add_swift_target_executable name)
     elseif(sdk STREQUAL "HAIKU")
       list(APPEND swiftexe_module_depends_flattened
         ${SWIFTEXE_TARGET_SWIFT_MODULE_DEPENDS_HAIKU})
-    elseif(sdk STREQUAL "WASI")
+    elseif(sdk STREQUAL "WASI" OR sdk STREQUAL "WASIP3")
       list(APPEND swiftexe_module_depends_flattened
         ${SWIFTEXE_TARGET_SWIFT_MODULE_DEPENDS_WASI})
+    elseif(sdk STREQUAL "EMSCRIPTEN")
+      list(APPEND swiftexe_module_depends_flattened
+        ${SWIFTEXE_TARGET_SWIFT_MODULE_DEPENDS_EMSCRIPTEN})
     elseif(sdk STREQUAL "WINDOWS")
       list(APPEND swiftexe_module_depends_flattened
         ${SWIFTEXE_TARGET_SWIFT_MODULE_DEPENDS_WINDOWS})
@@ -3248,6 +3515,7 @@ function(add_swift_target_executable name)
     foreach(arch ${SWIFT_SDK_${sdk}_ARCHITECTURES})
       set(VARIANT_SUFFIX "-${SWIFT_SDK_${sdk}_LIB_SUBDIR}-${arch}")
       set(VARIANT_NAME "${name}${VARIANT_SUFFIX}")
+
       set(MODULE_VARIANT_SUFFIX "-swiftmodule${VARIANT_SUFFIX}")
       set(MODULE_VARIANT_NAME "${name}${MODULE_VARIANT_SUFFIX}")
 
@@ -3409,6 +3677,7 @@ function(add_swift_target_executable name)
     if("${CMAKE_SYSTEM_NAME}" STREQUAL "Darwin")
       set(codesign_arg CODESIGN)
     endif()
+
     precondition(THIN_INPUT_TARGETS)
     _add_swift_lipo_target(SDK
                              ${sdk}
@@ -3427,35 +3696,15 @@ function(add_swift_target_executable name)
 
     precondition(resource_dir_sdk_subdir)
 
-    if(sdk STREQUAL "WINDOWS" AND CMAKE_SYSTEM_NAME STREQUAL "Windows")
-      add_dependencies(${install_in_component} ${name}-windows-${SWIFT_PRIMARY_VARIANT_ARCH})
-      swift_install_in_component(TARGETS ${name}-windows-${SWIFT_PRIMARY_VARIANT_ARCH}
-                                 RUNTIME
-                                   DESTINATION "bin"
-                                   COMPONENT "${install_in_component}"
-                                 LIBRARY
-                                   DESTINATION "libexec${LLVM_LIBDIR_SUFFIX}/swift/${resource_dir_sdk_subdir}/${SWIFT_PRIMARY_VARIANT_ARCH}"
-                                   COMPONENT "${install_in_component}"
-                                 ARCHIVE
-                                   DESTINATION "libexec${LLVM_LIBDIR_SUFFIX}/swift/${resource_dir_sdk_subdir}/${SWIFT_PRIMARY_VARIANT_ARCH}"
-                                   COMPONENT "${install_in_component}"
-                                 PERMISSIONS
-                                   OWNER_READ OWNER_WRITE OWNER_EXECUTE
-                                   GROUP_READ GROUP_EXECUTE
-                                   WORLD_READ WORLD_EXECUTE)
-    else()
-      add_dependencies(${install_in_component} ${lipo_target})
-
-      set(install_dest "libexec${LLVM_LIBDIR_SUFFIX}/swift/${resource_dir_sdk_subdir}")
-      swift_install_in_component(FILES "${UNIVERSAL_NAME}"
-                                   DESTINATION ${install_dest}
-                                   COMPONENT "${install_in_component}"
-                                 PERMISSIONS
-                                   OWNER_READ OWNER_WRITE OWNER_EXECUTE
-                                   GROUP_READ GROUP_EXECUTE
-                                   WORLD_READ WORLD_EXECUTE
-                                 "${optional_arg}")
-    endif()
+    set(install_dest "libexec${LLVM_LIBDIR_SUFFIX}/swift/${resource_dir_sdk_subdir}")
+    add_dependencies(${install_in_component} ${lipo_target})
+    swift_install_in_component(FILES ${UNIVERSAL_NAME}
+                                 DESTINATION ${install_dest}
+                                 COMPONENT "${install_in_component}"
+                               PERMISSIONS
+                                 OWNER_READ OWNER_WRITE OWNER_EXECUTE
+                                 GROUP_READ GROUP_EXECUTE
+                                 WORLD_READ WORLD_EXECUTE)
 
     swift_is_installing_component(
       "${install_in_component}"
@@ -3479,8 +3728,8 @@ function(add_swift_target_executable name)
     if(SWIFTEXE_TARGET_BUILD_WITH_STDLIB)
       foreach(arch ${SWIFT_SDK_${sdk}_ARCHITECTURES})
         set(variant "-${SWIFT_SDK_${sdk}_LIB_SUBDIR}-${arch}")
-        if(TARGET "swift-stdlib${VARIANT_SUFFIX}" AND
-           TARGET "swift-test-stdlib${VARIANT_SUFFIX}")
+        if(TARGET "swift-stdlib${variant}" AND
+           TARGET "swift-test-stdlib${variant}")
           add_dependencies("swift-stdlib${variant}" ${lipo_target})
           add_dependencies("swift-test-stdlib${variant}" ${lipo_target})
         endif()
@@ -3490,11 +3739,363 @@ function(add_swift_target_executable name)
     if(SWIFTEXE_TARGET_BUILD_WITH_LIBEXEC)
       foreach(arch ${SWIFT_SDK_${sdk}_ARCHITECTURES})
         set(variant "-${SWIFT_SDK_${sdk}_LIB_SUBDIR}-${arch}")
-        if(TARGET "swift-libexec${variant}")
+        if(TARGET "swift-libexec${variant}" AND
+           TARGET "swift-test-libexec${variant}")
           add_dependencies("swift-libexec${variant}" ${lipo_target})
+          add_dependencies("swift-test-stdlib${variant}" ${lipo_target})
         endif()
       endforeach()
     endif()
 
   endforeach()
+endfunction()
+
+# Build an embedded Swift library across every entry of
+# EMBEDDED_STDLIB_TARGET_TRIPLES, calling add_swift_target_library_single()
+# for each target triple.
+#
+# For each entry "<arch> <mod> <triple>" the function:
+#   1. Sets per-target SWIFT_SDK_embedded_ARCH_${key}_{MODULE,TRIPLE,PATH},
+#      where ${key} is ${arch} by default or ${mod} when ARCHITECTURE_KEY mod
+#      is passed.
+#   2. Calls add_swift_target_library_single(<prefix>-${mod} <library_name> ...)
+#      forwarding the sources, flags, and other options provided by the caller.
+#      ARCHITECTURE is set to ${key} and SDK is set to "embedded".
+#   3. Adds the per-target library as a dependency of the umbrella custom
+#      target named <prefix> (which the caller is expected to have already
+#      created via add_custom_target).
+#
+# Unless IS_STDLIB_CORE is passed, "embedded-stdlib-${mod}" is automatically
+# prepended to DEPENDS so that the embedded swiftCore for that target is
+# built first.
+#
+# Usage:
+#   add_embedded_swift_target_library(<prefix> <library_name>
+#     [IS_STDLIB] [IS_STDLIB_CORE] [IS_SDK_OVERLAY]
+#     [PARTIAL_SOURCES_INTENDED]
+#     [NO_FREESTANDING_CXX]
+#     [NON_EMPTY_OBJECT_FILE]
+#     [DETECT_MALLOC_TYPE]
+#     <sources>...
+#     [GYB_SOURCES <sources>...]
+#     [SWIFT_COMPILE_FLAGS <flags>...]
+#     [C_COMPILE_FLAGS <flags>...]
+#     [FILE_DEPENDS <files>...]
+#     [DEPENDS <targets>...]
+#     [SKIP_ARCH_REGEX <regex>...]
+#     [SKIP_MOD_REGEX <regex>...]
+#     [SKIP_TRIPLE_REGEX <regex>...]
+#     [ONLY_ARCH_REGEX <regex>...]
+#     [ONLY_MOD_REGEX <regex>...]
+#     [ONLY_TRIPLE_REGEX <regex>...]
+#     [ARCHITECTURE_KEY <arch|mod>]
+#     [INSTALL_IN_COMPONENT <component>])
+#
+# Embedded libraries are always built as STATIC, always have their target's
+# OSX_ARCHITECTURES property set to ${arch}, and always run through
+# embedded_amend_archive_commands_on_darwin_host (a no-op for hosts/targets
+# where it doesn't apply).
+#
+# When NO_FREESTANDING_CXX is set, the embedded SDK's default -ffreestanding
+# C/C++ compile flag is suppressed for this library. The Swift driver's
+# -Xcc;-ffreestanding (which affects the clang importer) is left untouched.
+#
+# When NON_EMPTY_OBJECT_FILE is set, the embedded default
+# -Xfrontend;-emit-empty-object-file is suppressed. Use this for libraries
+# whose swiftmodule is never imported by clients but whose object code must
+# be linked in (e.g. the EmbeddedPlatform shim archives).
+#
+# When DETECT_MALLOC_TYPE is set, each per-target build checks (via
+# check_c_source_compiles against swift/Runtime/Config.h, using that
+# target's own triple/sysroot) whether SWIFT_STDLIB_HAS_MALLOC_TYPE is
+# defined for it, and if so appends "-D SWIFT_STDLIB_HAS_MALLOC_TYPE" to
+# that target's SWIFT_COMPILE_FLAGS. This has to happen per target triple
+# (inside this function's loop) rather than in the caller, since the
+# result depends on ${mod}/${triple}.
+#
+# DETECT_ARC4RANDOM works the same way for SWIFT_STDLIB_HAS_ARC4RANDOM, which
+# reports whether the target's C library declares arc4random_buf(). Only Linux
+# triples are probed, since glibc did not gain arc4random_buf() until 2.36 and
+# every other supported target either has it or is bare metal.
+#
+# SKIP_*_REGEX and ONLY_*_REGEX are both multi-valued. An entry is processed
+# only when *every* ONLY_*_REGEX category that has at least one pattern has
+# at least one match, AND no SKIP_*_REGEX pattern matches.
+function(add_embedded_swift_target_library prefix library_name)
+  cmake_parse_arguments(EMBLIB
+    "IS_STDLIB;IS_STDLIB_CORE;IS_SDK_OVERLAY;PARTIAL_SOURCES_INTENDED;NO_FREESTANDING_CXX;NON_EMPTY_OBJECT_FILE;DETECT_MALLOC_TYPE;DETECT_ARC4RANDOM"
+    "INSTALL_IN_COMPONENT;ARCHITECTURE_KEY"
+    "GYB_SOURCES;SWIFT_COMPILE_FLAGS;C_COMPILE_FLAGS;FILE_DEPENDS;DEPENDS;SKIP_ARCH_REGEX;SKIP_MOD_REGEX;SKIP_TRIPLE_REGEX;ONLY_ARCH_REGEX;ONLY_MOD_REGEX;ONLY_TRIPLE_REGEX"
+    ${ARGN})
+
+  if(EMBLIB_DETECT_MALLOC_TYPE)
+    include(CheckCSourceCompiles)
+  endif()
+  if(EMBLIB_DETECT_ARC4RANDOM)
+    include(CheckSymbolExists)
+  endif()
+
+  translate_flag(${EMBLIB_IS_STDLIB}              "IS_STDLIB"
+                 EMBLIB_IS_STDLIB_keyword)
+  translate_flag(${EMBLIB_IS_STDLIB_CORE}         "IS_STDLIB_CORE"
+                 EMBLIB_IS_STDLIB_CORE_keyword)
+  translate_flag(${EMBLIB_IS_SDK_OVERLAY}         "IS_SDK_OVERLAY"
+                 EMBLIB_IS_SDK_OVERLAY_keyword)
+  translate_flag(${EMBLIB_PARTIAL_SOURCES_INTENDED} "PARTIAL_SOURCES_INTENDED"
+                 EMBLIB_PARTIAL_SOURCES_INTENDED_keyword)
+  translate_flag(${EMBLIB_NO_FREESTANDING_CXX}    "NO_FREESTANDING_CXX"
+                 EMBLIB_NO_FREESTANDING_CXX_keyword)
+  translate_flag(${EMBLIB_NON_EMPTY_OBJECT_FILE}  "NON_EMPTY_OBJECT_FILE"
+                 EMBLIB_NON_EMPTY_OBJECT_FILE_keyword)
+
+  if(NOT EMBLIB_ARCHITECTURE_KEY)
+    set(EMBLIB_ARCHITECTURE_KEY "arch")
+  elseif(NOT (EMBLIB_ARCHITECTURE_KEY STREQUAL "arch"
+              OR EMBLIB_ARCHITECTURE_KEY STREQUAL "mod"))
+    message(FATAL_ERROR
+      "ARCHITECTURE_KEY must be either 'arch' or 'mod' "
+      "(got '${EMBLIB_ARCHITECTURE_KEY}')")
+  endif()
+
+  foreach(entry ${EMBEDDED_STDLIB_TARGET_TRIPLES})
+    string(REGEX REPLACE "[ \t]+" ";" list "${entry}")
+    list(GET list 0 arch)
+    list(GET list 1 mod)
+    list(GET list 2 triple)
+
+    # Apply caller-supplied filters. The entry is processed only when every
+    # non-empty ONLY_*_REGEX category has at least one match AND no
+    # SKIP_*_REGEX pattern matches.
+    set(_emblib_skip FALSE)
+    foreach(re ${EMBLIB_SKIP_ARCH_REGEX})
+      if("${arch}" MATCHES "${re}")
+        set(_emblib_skip TRUE)
+      endif()
+    endforeach()
+    foreach(re ${EMBLIB_SKIP_MOD_REGEX})
+      if("${mod}" MATCHES "${re}")
+        set(_emblib_skip TRUE)
+      endif()
+    endforeach()
+    foreach(re ${EMBLIB_SKIP_TRIPLE_REGEX})
+      if("${triple}" MATCHES "${re}")
+        set(_emblib_skip TRUE)
+      endif()
+    endforeach()
+
+    if(EMBLIB_ONLY_ARCH_REGEX)
+      set(_emblib_match FALSE)
+      foreach(re ${EMBLIB_ONLY_ARCH_REGEX})
+        if("${arch}" MATCHES "${re}")
+          set(_emblib_match TRUE)
+        endif()
+      endforeach()
+      if(NOT _emblib_match)
+        set(_emblib_skip TRUE)
+      endif()
+    endif()
+    if(EMBLIB_ONLY_MOD_REGEX)
+      set(_emblib_match FALSE)
+      foreach(re ${EMBLIB_ONLY_MOD_REGEX})
+        if("${mod}" MATCHES "${re}")
+          set(_emblib_match TRUE)
+        endif()
+      endforeach()
+      if(NOT _emblib_match)
+        set(_emblib_skip TRUE)
+      endif()
+    endif()
+    if(EMBLIB_ONLY_TRIPLE_REGEX)
+      set(_emblib_match FALSE)
+      foreach(re ${EMBLIB_ONLY_TRIPLE_REGEX})
+        if("${triple}" MATCHES "${re}")
+          set(_emblib_match TRUE)
+        endif()
+      endforeach()
+      if(NOT _emblib_match)
+        set(_emblib_skip TRUE)
+      endif()
+    endif()
+
+    if(_emblib_skip)
+      continue()
+    endif()
+
+    if(EMBLIB_ARCHITECTURE_KEY STREQUAL "mod")
+      set(arch_key "${mod}")
+    else()
+      set(arch_key "${arch}")
+    endif()
+
+    set(SWIFT_SDK_embedded_ARCH_${arch_key}_MODULE "${mod}")
+    set(SWIFT_SDK_embedded_ARCH_${arch_key}_TRIPLE "${triple}")
+    if(SWIFT_EMBEDDED_STDLIB_SDKS_FOR_TARGET_TRIPLES)
+      set(SWIFT_SDK_embedded_ARCH_${arch_key}_PATH
+          "${EMBEDDED_STDLIB_SDK_FOR_${triple}}")
+    endif()
+
+    # Non-core embedded libraries always need the embedded swiftCore for the
+    # same target to be built first.
+    set(per_target_depends ${EMBLIB_DEPENDS})
+    if(NOT EMBLIB_IS_STDLIB_CORE)
+      list(PREPEND per_target_depends "embedded-stdlib-${mod}")
+    endif()
+
+    # Propagate the value of SWIFT_STDLIB_HAS_MALLOC_TYPE defined in
+    # include/swift/Runtime/Config.h to a Swift conditional compilation
+    # flag, per target triple. This must live inside this loop (rather than
+    # in the caller) because it depends on ${mod}/${triple}, which only
+    # exist as loop variables here.
+    set(per_target_swift_compile_flags ${EMBLIB_SWIFT_COMPILE_FLAGS})
+    if(EMBLIB_DETECT_MALLOC_TYPE)
+      string(MAKE_C_IDENTIFIER "${mod}" _malloc_type_mod_id)
+      set(_malloc_type_saved_flags "${CMAKE_REQUIRED_FLAGS}")
+      set(_malloc_type_saved_includes "${CMAKE_REQUIRED_INCLUDES}")
+      set(_malloc_type_saved_defs "${CMAKE_REQUIRED_DEFINITIONS}")
+      set(CMAKE_REQUIRED_FLAGS "-target ${triple}")
+      if(SWIFT_SDK_embedded_ARCH_${arch_key}_PATH)
+        list(APPEND CMAKE_REQUIRED_FLAGS "-isysroot" "${SWIFT_SDK_embedded_ARCH_${arch_key}_PATH}")
+      endif()
+      set(CMAKE_REQUIRED_INCLUDES
+        "${SWIFT_MAIN_INCLUDE_DIR}"
+        "${SWIFT_INCLUDE_DIR}"
+        "${SWIFT_SHIMS_INCLUDE_DIR}")
+      if(SWIFT_STDLIB_HAS_DARWIN_LIBMALLOC)
+        set(CMAKE_REQUIRED_DEFINITIONS "-DSWIFT_STDLIB_HAS_DARWIN_LIBMALLOC=1")
+      else()
+        set(CMAKE_REQUIRED_DEFINITIONS "-DSWIFT_STDLIB_HAS_DARWIN_LIBMALLOC=0")
+      endif()
+      check_c_source_compiles("
+        #include \"${SWIFT_MAIN_INCLUDE_DIR}/swift/Runtime/Config.h\"
+        #if !SWIFT_STDLIB_HAS_MALLOC_TYPE
+        #error excluded target
+        #endif
+        int main(void) { return 0; }
+      " "SWIFT_STDLIB_HAS_MALLOC_TYPE_${_malloc_type_mod_id}")
+      set(CMAKE_REQUIRED_FLAGS "${_malloc_type_saved_flags}")
+      set(CMAKE_REQUIRED_INCLUDES "${_malloc_type_saved_includes}")
+      set(CMAKE_REQUIRED_DEFINITIONS "${_malloc_type_saved_defs}")
+      if(SWIFT_STDLIB_HAS_MALLOC_TYPE_${_malloc_type_mod_id})
+        list(APPEND per_target_swift_compile_flags "-D" "SWIFT_STDLIB_HAS_MALLOC_TYPE")
+      endif()
+    endif()
+
+    # Likewise for arc4random_buf(). The embedded sources only consult this on
+    # Linux (see the DETECT_ARC4RANDOM note above), so don't spend configure
+    # time probing the bare-metal triples.
+    if(EMBLIB_DETECT_ARC4RANDOM AND "${triple}" MATCHES "-linux")
+      string(MAKE_C_IDENTIFIER "${mod}" _arc4random_mod_id)
+      set(CMAKE_REQUIRED_FLAGS "-target ${triple}")
+      if(SWIFT_SDK_embedded_ARCH_${arch_key}_PATH)
+        string(APPEND CMAKE_REQUIRED_FLAGS
+          " --sysroot ${SWIFT_SDK_embedded_ARCH_${arch_key}_PATH}")
+      endif()
+      # The answer must depend only on the target's libc.
+      set(CMAKE_REQUIRED_INCLUDES)
+      set(CMAKE_REQUIRED_DEFINITIONS)
+      set(CMAKE_REQUIRED_LIBRARIES)
+      check_symbol_exists(arc4random_buf "stdlib.h"
+        "SWIFT_STDLIB_HAS_ARC4RANDOM_${_arc4random_mod_id}")
+      if(SWIFT_STDLIB_HAS_ARC4RANDOM_${_arc4random_mod_id})
+        list(APPEND per_target_swift_compile_flags
+          "-D" "SWIFT_STDLIB_HAS_ARC4RANDOM")
+      endif()
+    endif()
+
+    add_swift_target_library_single(
+      ${prefix}-${mod}
+      ${library_name}
+      ${EMBLIB_IS_STDLIB_keyword}
+      ${EMBLIB_IS_STDLIB_CORE_keyword}
+      ${EMBLIB_IS_SDK_OVERLAY_keyword}
+      STATIC
+      ${EMBLIB_PARTIAL_SOURCES_INTENDED_keyword}
+      ${EMBLIB_NO_FREESTANDING_CXX_keyword}
+      ${EMBLIB_NON_EMPTY_OBJECT_FILE_keyword}
+      ${EMBLIB_UNPARSED_ARGUMENTS}
+      GYB_SOURCES ${EMBLIB_GYB_SOURCES}
+      SWIFT_COMPILE_FLAGS ${per_target_swift_compile_flags}
+      C_COMPILE_FLAGS -ffunction-sections -fdata-sections ${EMBLIB_C_COMPILE_FLAGS}
+      SDK "embedded"
+      ARCHITECTURE "${arch_key}"
+      FILE_DEPENDS ${EMBLIB_FILE_DEPENDS}
+      DEPENDS ${per_target_depends}
+      INSTALL_IN_COMPONENT ${EMBLIB_INSTALL_IN_COMPONENT}
+    )
+
+    # Install the produced archive into lib/swift/embedded/${mod}/. Depending
+    # on the compilation model, it might be empty (and can be ignored), but it
+    # will always be there.
+    swift_install_in_component(
+      TARGETS ${prefix}-${mod}
+      DESTINATION "lib/swift/embedded/${mod}"
+      COMPONENT "${EMBLIB_INSTALL_IN_COMPONENT}"
+    )
+    swift_install_in_component(
+      FILES "${SWIFTLIB_DIR}/embedded/${mod}/lib${library_name}.a"
+      DESTINATION "lib/swift/embedded/${mod}/"
+      COMPONENT "${EMBLIB_INSTALL_IN_COMPONENT}"
+      PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE
+                  GROUP_READ GROUP_EXECUTE
+                  WORLD_READ WORLD_EXECUTE
+    )
+
+    # When building the per-target archive on macOS, point CMake at the
+    # specific architecture so it doesn't try to build a fat archive.
+    set_property(TARGET ${prefix}-${mod}
+                 PROPERTY OSX_ARCHITECTURES "${arch}")
+
+    # When archiving on a Windows host, MSVC's lib.exe defaults to the host
+    # machine type and refuses to archive .obj files of a different machine
+    # type (LNK1112). For -windows-msvc targets, force the librarian's
+    # /MACHINE: to match the per-target arch so cross-arch builds work.
+    if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Windows"
+       AND "${triple}" MATCHES "-windows-msvc$")
+      set(_emblib_msvc_machine "")
+      if("${arch}" STREQUAL "i686" OR "${arch}" STREQUAL "i386")
+        set(_emblib_msvc_machine "X86")
+      elseif("${arch}" STREQUAL "x86_64")
+        set(_emblib_msvc_machine "X64")
+      elseif("${arch}" STREQUAL "aarch64" OR "${arch}" STREQUAL "arm64"
+             OR "${arch}" STREQUAL "arm64e")
+        set(_emblib_msvc_machine "ARM64")
+      elseif("${arch}" MATCHES "^arm")
+        set(_emblib_msvc_machine "ARM")
+      endif()
+      if(_emblib_msvc_machine)
+        set_property(TARGET ${prefix}-${mod} APPEND PROPERTY
+                     STATIC_LIBRARY_OPTIONS "/MACHINE:${_emblib_msvc_machine}")
+      endif()
+    endif()
+
+    add_dependencies(${prefix} ${prefix}-${mod})
+  endforeach()
+endfunction()
+
+# Any additional arguments are object files that are not visible to
+# $<TARGET_OBJECTS:...> (in particular the object produced by the Swift
+# compiler, which is an EXTERNAL_OBJECT) and which must be added to the
+# rebuilt archive.
+function(embedded_amend_archive_commands_on_darwin_host target triple)
+  # This is a temporary solution while we work on porting the build
+  # on the Embedded stdlib to the Runtime build system, where each platform
+  # is built by a separate CMake invocation, thus allowing to set the archiver
+  # properly in the toolchain file.
+  if(SWIFT_HOST_VARIANT STREQUAL "macosx" AND SWIFT_EMBEDDED_STDLIB_ARCHIVER_FOR_NON_DARWIN_PLATFORMS_UNDER_MACOS)
+    if(triple MATCHES "-elf$" OR triple MATCHES "-eabi$" OR triple MATCHES "-wasm$")
+      # There is no way to change the archive commands only for a few targets, so
+      # we resort going double work (and assume the previous commands exit successfully)
+      add_custom_command(TARGET ${target}
+        POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E rm $<TARGET_FILE:${target}>
+        COMMAND ${SWIFT_EMBEDDED_STDLIB_ARCHIVER_FOR_NON_DARWIN_PLATFORMS_UNDER_MACOS}
+          $<TARGET_FILE:${target}>
+          "$<JOIN:$<TARGET_PROPERTY:${target},STATIC_LIBRARY_OPTIONS>,;>"
+          "$<JOIN:$<TARGET_OBJECTS:${target}>,;>"
+          ${ARGN}
+        COMMAND ${CMAKE_COMMAND} -E touch $<TARGET_FILE:${target}>
+        VERBATIM
+        COMMAND_EXPAND_LISTS)
+    endif()
+  endif()
 endfunction()

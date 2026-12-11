@@ -136,7 +136,7 @@ public struct Slice<Base: Collection> {
     return _base
   }
 
-  @_alwaysEmitIntoClient @inline(__always)
+  @export(implementation) @inline(__always)
   internal var _bounds: Range<Base.Index> {
     unsafe Range(_uncheckedBounds: (_startIndex, _endIndex))
   }
@@ -159,6 +159,11 @@ extension Slice: Collection {
     return _endIndex
   }
 
+  /// Accesses the element at the specified position.
+  ///
+  /// - Parameter index: The position of the element to access. `index` must be
+  ///   a valid index of the collection that is not equal to the `endIndex`
+  ///   property.
   @inlinable // generic-performance
   public subscript(index: Index) -> Base.Element {
     get {
@@ -191,12 +196,32 @@ extension Slice: Collection {
     _base.formIndex(after: &i)
   }
 
+  /// Returns an index that is the specified distance from the given index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  /// - Returns: An index offset by `n` from the index `i`.
   @inlinable // generic-performance
   public func index(_ i: Index, offsetBy n: Int) -> Index {
     // FIXME: swift-3-indexing-model: range check.
     return _base.index(i, offsetBy: n)
   }
 
+  /// Returns an index that is the specified distance from the given index,
+  /// unless that distance is beyond a given limiting index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  ///   - limit: A valid index of the collection to use as a limit. If `n > 0`,
+  ///     a limit that is less than `i` has no effect. Likewise, if `n < 0`, a
+  ///     limit that is greater than `i` has no effect.
+  /// - Returns: An index offset by `n` from the index `i`, unless that index
+  ///   would be beyond `limit` in the direction of movement. In that case, the
+  ///   method returns `nil`.
   @inlinable // generic-performance
   public func index(
     _ i: Index, offsetBy n: Int, limitedBy limit: Index
@@ -221,7 +246,8 @@ extension Slice: Collection {
     _base._failEarlyRangeCheck(range, bounds: bounds)
   }
 
-  @_alwaysEmitIntoClient @inlinable
+  @export(implementation)
+  @safe
   public func withContiguousStorageIfAvailable<R>(
     _ body: (UnsafeBufferPointer<Element>) throws -> R
   ) rethrows -> R? {
@@ -235,11 +261,11 @@ extension Slice: Collection {
 }
 
 extension Slice {
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public __consuming func _copyContents(
       initializing buffer: UnsafeMutableBufferPointer<Element>
   ) -> (Iterator, UnsafeMutableBufferPointer<Element>.Index) {
-    if let (_, copied) = unsafe self.withContiguousStorageIfAvailable({
+    if let (_, copied) = self.withContiguousStorageIfAvailable({
       unsafe $0._copyContents(initializing: buffer)
     }) {
       let position = index(startIndex, offsetBy: copied)
@@ -266,6 +292,11 @@ extension Slice: BidirectionalCollection where Base: BidirectionalCollection {
 
 
 extension Slice: MutableCollection where Base: MutableCollection {
+  /// Accesses the element at the specified position.
+  ///
+  /// - Parameter index: The position of the element to access. `index` must be
+  ///   a valid index of the collection that is not equal to the `endIndex`
+  ///   property.
   @inlinable // generic-performance
   public subscript(index: Index) -> Base.Element {
     get {
@@ -292,7 +323,8 @@ extension Slice: MutableCollection where Base: MutableCollection {
     }
   }
 
-  @_alwaysEmitIntoClient @inlinable
+  @export(implementation)
+  @safe
   public mutating func withContiguousMutableStorageIfAvailable<R>(
     _ body: (inout UnsafeMutableBufferPointer<Element>) throws -> R
   ) rethrows -> R? {
@@ -300,13 +332,13 @@ extension Slice: MutableCollection where Base: MutableCollection {
     // that we don't calculate index distances unless we know we'll use them.
     // The expectation here is that the base collection will make itself
     // contiguous on the first try and the second call will be relatively cheap.
-    guard unsafe _base.withContiguousMutableStorageIfAvailable({ _ in }) != nil
+    guard _base.withContiguousMutableStorageIfAvailable({ _ in }) != nil
     else {
       return nil
     }
     let start = _base.distance(from: _base.startIndex, to: _startIndex)
     let count = _base.distance(from: _startIndex, to: _endIndex)
-    return try unsafe _base.withContiguousMutableStorageIfAvailable { buffer in
+    return try _base.withContiguousMutableStorageIfAvailable { buffer in
       var slice = unsafe UnsafeMutableBufferPointer(
         rebasing: buffer[start ..< start + count])
       let copy = unsafe slice

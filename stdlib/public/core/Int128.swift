@@ -13,41 +13,38 @@
 // MARK: Memory layout
 
 /// A 128-bit signed integer value type.
-@available(SwiftStdlib 6.0, *)
+@available(SwiftStdlib 5.0, *)
+@backDeployed(before: SwiftStdlib 6.0)
 @frozen
-public struct Int128: Sendable {
+public struct Int128: Sendable, BitwiseCopyable {
 #if _pointerBitWidth(_64) || arch(arm64_32)
   //  On 64-bit platforms (including arm64_32 and any similar targets with
   //  32b pointers but HW-backed 64b integers), the layout is simply that
   //  of `Builtin.Int128`.
   public var _value: Builtin.Int128
 
-  @available(SwiftStdlib 6.0, *)
   @_transparent
   public init(_ _value: Builtin.Int128) {
     self._value = _value
   }
 
-  @available(SwiftStdlib 6.0, *)
   @_transparent
   public var _low: UInt64 {
     UInt64(Builtin.trunc_Int128_Int64(_value))
   }
 
-  @available(SwiftStdlib 6.0, *)
   @_transparent
   public var _high: Int64 {
     let shifted: Int128 = self &>> 64
     return Int64(Builtin.trunc_Int128_Int64(shifted._value))
   }
 
-  @available(SwiftStdlib 6.0, *)
   @_transparent
   public init(_low: UInt64, _high: Int64) {
 #if _endian(little)
     self = unsafe unsafeBitCast((_low, _high), to: Self.self)
 #else
-    self = unsafeBitCast((_high, _low), to: Self.self)
+    self = unsafe unsafeBitCast((_high, _low), to: Self.self)
 #endif
   }
   
@@ -65,14 +62,12 @@ public struct Int128: Sendable {
   public var _low: UInt64
 #endif
 
-  @available(SwiftStdlib 6.0, *)
   @_transparent
   public init(_low: UInt64, _high: Int64) {
     self._low = _low
     self._high = _high
   }
 
-  @available(SwiftStdlib 6.0, *)
   public var _value: Builtin.Int128 {
     @_transparent
     get {
@@ -85,7 +80,6 @@ public struct Int128: Sendable {
     }
   }
 
-  @available(SwiftStdlib 6.0, *)
   @_transparent
   public init(_ _value: Builtin.Int128) {
     self = unsafe unsafeBitCast(_value, to: Self.self)
@@ -102,7 +96,6 @@ public struct Int128: Sendable {
   ///
   /// - Parameter bitPattern: A value to use as the source of the new instance's
   ///   binary representation.
-  @available(SwiftStdlib 6.0, *)
   @_transparent
   public init(bitPattern: UInt128) {
     self.init(bitPattern._value)
@@ -110,21 +103,17 @@ public struct Int128: Sendable {
 }
 
 // MARK: - Constants
-@available(SwiftStdlib 6.0, *)
 extension Int128 {
-  @available(SwiftStdlib 6.0, *)
   @_transparent
   public static var zero: Self {
     Self(Builtin.zeroInitializer())
   }
 
-  @available(SwiftStdlib 6.0, *)
   @_transparent
   public static var min: Self {
     Self(_low: .zero, _high: .min)
   }
 
-  @available(SwiftStdlib 6.0, *)
   @_transparent
   public static var max: Self {
     Self(_low: .max, _high: .max)
@@ -132,19 +121,15 @@ extension Int128 {
 }
 
 // MARK: - Conversions from other integers
-@available(SwiftStdlib 6.0, *)
 extension Int128: ExpressibleByIntegerLiteral,
                   _ExpressibleByBuiltinIntegerLiteral {
-  @available(SwiftStdlib 6.0, *)
   public typealias IntegerLiteralType = Self
 
-  @available(SwiftStdlib 6.0, *)
   @_transparent
   public init(_builtinIntegerLiteral x: Builtin.IntLiteral) {
     self.init(Builtin.s_to_s_checked_trunc_IntLiteral_Int128(x).0)
   }
 
-  @available(SwiftStdlib 6.0, *)
   @inlinable
   public init?<T>(exactly source: T) where T: BinaryInteger {
     guard let high = Int64(exactly: source >> 64) else { return nil }
@@ -152,7 +137,6 @@ extension Int128: ExpressibleByIntegerLiteral,
     self.init(_low: low, _high: high)
   }
 
-  @available(SwiftStdlib 6.0, *)
   @inlinable
   public init<T>(_ source: T) where T: BinaryInteger {
     guard let value = Self(exactly: source) else {
@@ -161,7 +145,6 @@ extension Int128: ExpressibleByIntegerLiteral,
     self = value
   }
 
-  @available(SwiftStdlib 6.0, *)
   @inlinable
   public init<T>(clamping source: T) where T: BinaryInteger {
     guard let value = Self(exactly: source) else {
@@ -171,7 +154,6 @@ extension Int128: ExpressibleByIntegerLiteral,
     self = value
   }
 
-  @available(SwiftStdlib 6.0, *)
   @inlinable
   public init<T>(truncatingIfNeeded source: T) where T: BinaryInteger {
     let high = Int64(truncatingIfNeeded: source >> 64)
@@ -179,7 +161,6 @@ extension Int128: ExpressibleByIntegerLiteral,
     self.init(_low: low, _high: high)
   }
 
-  @available(SwiftStdlib 6.0, *)
   @_transparent
   public init(_truncatingBits source: UInt) {
     self.init(_low: UInt64(source), _high: .zero)
@@ -187,9 +168,7 @@ extension Int128: ExpressibleByIntegerLiteral,
 }
 
 // MARK: - Conversions from Binary floating-point
-@available(SwiftStdlib 6.0, *)
 extension Int128 {
-  @available(SwiftStdlib 6.0, *)
   @inlinable
   public init?<T>(exactly source: T) where T: BinaryFloatingPoint {
     if source.magnitude < 0x1.0p64 {
@@ -211,7 +190,6 @@ extension Int128 {
     }
   }
 
-  @available(SwiftStdlib 6.0, *)
   @inlinable
   public init<T>(_ source: T) where T: BinaryFloatingPoint {
     guard let value = Self(exactly: source.rounded(.towardZero)) else {
@@ -222,27 +200,32 @@ extension Int128 {
 }
 
 // MARK: - Non-arithmetic utility conformances
-@available(SwiftStdlib 6.0, *)
 extension Int128: Equatable {
-  @available(SwiftStdlib 6.0, *)
+  /// Returns a Boolean value that indicates whether two values are equal.
+  ///
+  /// - Parameters:
+  ///   - a: A value to compare.
+  ///   - b: Another value to compare.
   @_transparent
   public static func ==(a: Self, b: Self) -> Bool {
     Bool(Builtin.cmp_eq_Int128(a._value, b._value))
   }
 }
 
-@available(SwiftStdlib 6.0, *)
 extension Int128: Comparable {
-  @available(SwiftStdlib 6.0, *)
+  /// Returns a Boolean value that indicates whether the first value is less than
+  /// the second.
+  ///
+  /// - Parameters:
+  ///   - a: The first value to compare.
+  ///   - b: The second value to compare.
   @_transparent
   public static func <(a: Self, b: Self) -> Bool {
     Bool(Builtin.cmp_slt_Int128(a._value, b._value))
   }
 }
 
-@available(SwiftStdlib 6.0, *)
 extension Int128: Hashable {
-  @available(SwiftStdlib 6.0, *)
   @inlinable
   public func hash(into hasher: inout Hasher) {
     hasher.combine(_low)
@@ -251,9 +234,16 @@ extension Int128: Hashable {
 }
 
 // MARK: - Overflow-reporting arithmetic
-@available(SwiftStdlib 6.0, *)
 extension Int128 {
-  @available(SwiftStdlib 6.0, *)
+  /// Returns the result of `self + other`, along with a Boolean
+  /// value that indicates whether overflow occurred in the operation.
+  ///
+  /// - Parameter other: The right-hand-side value of the operation.
+  /// - Returns: A tuple containing the result of the operation along with a
+  ///   Boolean value that indicates whether overflow occurred. If the `overflow`
+  ///   component is `false`, the `partialValue` component contains the entire
+  ///   result. If the `overflow` component is `true`, an overflow occurred and
+  ///   the `partialValue` component contains the truncated result.
   @_transparent
   public func addingReportingOverflow(
     _ other: Self
@@ -264,7 +254,15 @@ extension Int128 {
     return (Self(result), Bool(overflow))
   }
 
-  @available(SwiftStdlib 6.0, *)
+  /// Returns the result of `self - other`, along with a Boolean
+  /// value that indicates whether overflow occurred in the operation.
+  ///
+  /// - Parameter other: The right-hand-side value of the operation.
+  /// - Returns: A tuple containing the result of the operation along with a
+  ///   Boolean value that indicates whether overflow occurred. If the `overflow`
+  ///   component is `false`, the `partialValue` component contains the entire
+  ///   result. If the `overflow` component is `true`, an overflow occurred and
+  ///   the `partialValue` component contains the truncated result.
   @_transparent
   public func subtractingReportingOverflow(
     _ other: Self
@@ -275,7 +273,15 @@ extension Int128 {
     return (Self(result), Bool(overflow))
   }
 
-  @available(SwiftStdlib 6.0, *)
+  /// Returns the result of `self * other`, along with a Boolean
+  /// value that indicates whether overflow occurred in the operation.
+  ///
+  /// - Parameter other: The right-hand-side value of the operation.
+  /// - Returns: A tuple containing the result of the operation along with a
+  ///   Boolean value that indicates whether overflow occurred. If the `overflow`
+  ///   component is `false`, the `partialValue` component contains the entire
+  ///   result. If the `overflow` component is `true`, an overflow occurred and
+  ///   the `partialValue` component contains the truncated result.
   @_transparent
   public func multipliedReportingOverflow(
     by other: Self
@@ -292,7 +298,15 @@ extension Int128 {
     }
   }
 
-  @available(SwiftStdlib 6.0, *)
+  /// Returns the result of `self / other`, along with a Boolean
+  /// value that indicates whether overflow occurred in the operation.
+  ///
+  /// - Parameter other: The right-hand-side value of the operation.
+  /// - Returns: A tuple containing the result of the operation along with a
+  ///   Boolean value that indicates whether overflow occurred. If the `overflow`
+  ///   component is `false`, the `partialValue` component contains the entire
+  ///   result. If the `overflow` component is `true`, an overflow occurred and
+  ///   the `partialValue` component contains the truncated result.
   @_transparent
   public func dividedReportingOverflow(
     by other: Self
@@ -306,7 +320,15 @@ extension Int128 {
     return (Self(Builtin.sdiv_Int128(self._value, other._value)), false)
   }
 
-  @available(SwiftStdlib 6.0, *)
+  /// Returns the result of `self % other`, along with a Boolean
+  /// value that indicates whether overflow occurred in the operation.
+  ///
+  /// - Parameter other: The right-hand-side value of the operation.
+  /// - Returns: A tuple containing the result of the operation along with a
+  ///   Boolean value that indicates whether overflow occurred. If the `overflow`
+  ///   component is `false`, the `partialValue` component contains the entire
+  ///   result. If the `overflow` component is `true`, an overflow occurred and
+  ///   the `partialValue` component contains the truncated result.
   @_transparent
   public func remainderReportingOverflow(
     dividingBy other: Self
@@ -325,9 +347,12 @@ extension Int128 {
 }
 
 // MARK: - AdditiveArithmetic conformance
-@available(SwiftStdlib 6.0, *)
 extension Int128: AdditiveArithmetic {
-  @available(SwiftStdlib 6.0, *)
+  /// Returns the sum of two values.
+  ///
+  /// - Parameters:
+  ///   - a: The first value to add.
+  ///   - b: The second value to add.
   @_transparent
   public static func +(a: Self, b: Self) -> Self {
     let (result, overflow) = a.addingReportingOverflow(b)
@@ -342,7 +367,11 @@ extension Int128: AdditiveArithmetic {
     return result
   }
 
-  @available(SwiftStdlib 6.0, *)
+  /// Returns the difference of two values.
+  ///
+  /// - Parameters:
+  ///   - a: The value to subtract from.
+  ///   - b: The value to subtract.
   @_transparent
   public static func -(a: Self, b: Self) -> Self {
     let (result, overflow) = a.subtractingReportingOverflow(b)
@@ -355,9 +384,12 @@ extension Int128: AdditiveArithmetic {
 }
 
 // MARK: - Multiplication and division
-@available(SwiftStdlib 6.0, *)
 extension Int128 {
-  @available(SwiftStdlib 6.0, *)
+  /// Returns the product of two values.
+  ///
+  /// - Parameters:
+  ///   - a: The first value to multiply.
+  ///   - b: The second value to multiply.
   @_transparent
   public static func *(a: Self, b: Self) -> Self {
     let (result, overflow) = a.multipliedReportingOverflow(by: b)
@@ -368,13 +400,21 @@ extension Int128 {
     return result
   }
 
-  @available(SwiftStdlib 6.0, *)
+  /// Multiplies two values and stores the result in the first value.
+  ///
+  /// - Parameters:
+  ///   - a: The value to multiply, which is updated with the product.
+  ///   - b: The value to multiply `a` by.
   @_transparent
   public static func *=(a: inout Self, b: Self) {
     a = a * b
   }
 
-  @available(SwiftStdlib 6.0, *)
+  /// Returns the quotient of dividing the first value by the second.
+  ///
+  /// - Parameters:
+  ///   - a: The value to divide.
+  ///   - b: The value to divide `a` by.
   @_transparent
   public static func /(a: Self, b: Self) -> Self {
     if _slowPath(b == .zero) {
@@ -386,13 +426,22 @@ extension Int128 {
     return Self(Builtin.sdiv_Int128(a._value, b._value))
   }
 
-  @available(SwiftStdlib 6.0, *)
+  /// Divides the first value by the second and stores the quotient in the first
+  /// value.
+  ///
+  /// - Parameters:
+  ///   - a: The value to divide, which is updated with the quotient.
+  ///   - b: The value to divide `a` by.
   @_transparent
   public static func /=(a: inout Self, b: Self) {
     a = a / b
   }
 
-  @available(SwiftStdlib 6.0, *)
+  /// Returns the remainder of dividing the first value by the second.
+  ///
+  /// - Parameters:
+  ///   - a: The value to divide.
+  ///   - b: The value to divide `a` by.
   @_transparent
   public static func %(a: Self, b: Self) -> Self {
     if _slowPath(b == .zero) {
@@ -407,7 +456,12 @@ extension Int128 {
     return Self(Builtin.srem_Int128(a._value, b._value))
   }
 
-  @available(SwiftStdlib 6.0, *)
+  /// Divides the first value by the second and stores the remainder in the
+  /// first value.
+  ///
+  /// - Parameters:
+  ///   - a: The value to divide, which is updated with the remainder.
+  ///   - b: The value to divide `a` by.
   @_transparent
   public static func %=(a: inout Self, b: Self) {
     a = a % b
@@ -415,12 +469,9 @@ extension Int128 {
 }
 
 // MARK: - Numeric conformance
-@available(SwiftStdlib 6.0, *)
 extension Int128: SignedNumeric {
-  @available(SwiftStdlib 6.0, *)
   public typealias Magnitude = UInt128
 
-  @available(SwiftStdlib 6.0, *)
   @_transparent
   public var magnitude: Magnitude {
     let unsignedSelf = UInt128(_value)
@@ -429,53 +480,76 @@ extension Int128: SignedNumeric {
 }
 
 // MARK: - BinaryInteger conformance
-@available(SwiftStdlib 6.0, *)
 extension Int128: BinaryInteger {
-  @available(SwiftStdlib 6.0, *)
   @_transparent
   public var words: UInt128.Words {
     Words(_value: UInt128(_value))
   }
 
-  @available(SwiftStdlib 6.0, *)
+  /// Stores the result of performing a bitwise AND operation on the two given
+  /// values in the first value.
+  ///
+  /// - Parameters:
+  ///   - a: A value to update.
+  ///   - b: Another value.
   @_transparent
   public static func &=(a: inout Self, b: Self) {
     a._value = Builtin.and_Int128(a._value, b._value)
   }
 
-  @available(SwiftStdlib 6.0, *)
+  /// Stores the result of performing a bitwise OR operation on the two given
+  /// values in the first value.
+  ///
+  /// - Parameters:
+  ///   - a: A value to update.
+  ///   - b: Another value.
   @_transparent
   public static func |=(a: inout Self, b: Self) {
     a._value = Builtin.or_Int128(a._value, b._value)
   }
 
-  @available(SwiftStdlib 6.0, *)
+  /// Stores the result of performing a bitwise XOR operation on the two given
+  /// values in the first value.
+  ///
+  /// - Parameters:
+  ///   - a: A value to update.
+  ///   - b: Another value.
   @_transparent
   public static func ^=(a: inout Self, b: Self) {
     a._value = Builtin.xor_Int128(a._value, b._value)
   }
 
-  @available(SwiftStdlib 6.0, *)
+  /// Stores the result of shifting a value's binary representation to the right
+  /// by the given number of bits, masking the shift amount to the bit width of
+  /// the type, in the first value.
+  ///
+  /// - Parameters:
+  ///   - a: The value to shift, which is updated with the result.
+  ///   - b: The number of bits to shift by.
   @_transparent
   public static func &>>=(a: inout Self, b: Self) {
     let masked = b & 127
     a._value = Builtin.ashr_Int128(a._value, masked._value)
   }
 
-  @available(SwiftStdlib 6.0, *)
+  /// Stores the result of shifting a value's binary representation to the left
+  /// by the given number of bits, masking the shift amount to the bit width of
+  /// the type, in the first value.
+  ///
+  /// - Parameters:
+  ///   - a: The value to shift, which is updated with the result.
+  ///   - b: The number of bits to shift by.
   @_transparent
   public static func &<<=(a: inout Self, b: Self) {
     let masked = b & 127
     a._value = Builtin.shl_Int128(a._value, masked._value)
   }
 
-  @available(SwiftStdlib 6.0, *)
   @_transparent
   public var trailingZeroBitCount: Int {
     _low == 0 ? 64 + _high.trailingZeroBitCount : _low.trailingZeroBitCount
   }
 
-  @available(SwiftStdlib 6.0, *)
   @_transparent
   public var _lowWord: UInt {
 #if _pointerBitWidth(_64)
@@ -491,32 +565,26 @@ extension Int128: BinaryInteger {
 }
 
 // MARK: - FixedWidthInteger conformance
-@available(SwiftStdlib 6.0, *)
 extension Int128: FixedWidthInteger, SignedInteger {
-  @available(SwiftStdlib 6.0, *)
   @_transparent
   public static var bitWidth: Int { 128 }
 
-  @available(SwiftStdlib 6.0, *)
   @_transparent
   public var nonzeroBitCount: Int {
     _high.nonzeroBitCount &+ _low.nonzeroBitCount
   }
 
-  @available(SwiftStdlib 6.0, *)
   @_transparent
   public var leadingZeroBitCount: Int {
     _high == 0 ? 64 + _low.leadingZeroBitCount : _high.leadingZeroBitCount
   }
 
-  @available(SwiftStdlib 6.0, *)
   @_transparent
   public var byteSwapped: Self {
     return Self(_low: UInt64(bitPattern: _high.byteSwapped),
                 _high: Int64(bitPattern: _low.byteSwapped))
   }
 
-  @available(SwiftStdlib 6.0, *)
   @_transparent
   public static func &*(lhs: Self, rhs: Self) -> Self {
     // The default &* on FixedWidthInteger calls multipliedReportingOverflow,
@@ -527,28 +595,29 @@ extension Int128: FixedWidthInteger, SignedInteger {
 }
 
 // MARK: - Integer comparison type inference
-@available(SwiftStdlib 6.0, *)
 extension Int128 {
   // IMPORTANT: The following four apparently unnecessary overloads of
   // comparison operations are necessary for literal comparands to be
   // inferred as the desired type.
-  @_transparent @_alwaysEmitIntoClient
+  @_transparent @export(implementation)
   public static func != (lhs: Self, rhs: Self) -> Bool {
     return !(lhs == rhs)
   }
 
-  @_transparent @_alwaysEmitIntoClient
+  @_transparent @export(implementation)
   public static func <= (lhs: Self, rhs: Self) -> Bool {
     return !(rhs < lhs)
   }
 
-  @_transparent @_alwaysEmitIntoClient
+  @_transparent @export(implementation)
   public static func >= (lhs: Self, rhs: Self) -> Bool {
     return !(lhs < rhs)
   }
 
-  @_transparent @_alwaysEmitIntoClient
+  @_transparent @export(implementation)
   public static func > (lhs: Self, rhs: Self) -> Bool {
     return rhs < lhs
   }
 }
+
+extension Int128: ConvertibleToBytes, ConvertibleFromBytes {}

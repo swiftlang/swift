@@ -53,9 +53,22 @@ class TypeBase;
 class ValueDecl;
 class VarDecl;
 
+/// Emit a note when an actor instance and a global actor of the same type may
+/// be different instances, so code isolated to one can't use the other without
+/// 'await'.
+///
+/// \param selfArgument The use's 'self' argument, if any.
+void noteActorInstanceMayNotBeGlobalActor(
+    SourceLoc loc, const ActorIsolation &contextIsolation,
+    const ActorIsolation &requiredIsolation, const Expr *selfArgument);
+
 /// Add notes suggesting the addition of 'async', as appropriate,
 /// to a diagnostic for a function that isn't an async context.
 void addAsyncNotes(AbstractFunctionDecl const* func);
+
+/// Whether the given declaration is the body of a 'defer' in a closure,
+/// possibly nested in other defers.
+bool isDeferInClosureContext(const Decl *D);
 
 /// Check actor isolation rules.
 void checkTopLevelActorIsolation(TopLevelCodeDecl *decl);
@@ -208,12 +221,20 @@ struct ActorReferenceResult {
     /// potentially from a different node, so it must be marked 'distributed'.
     Distributed = 1 << 2,
 
-    /// The declaration is being accessed from a @preconcurrency context.
+    /// The declaration is marked as `@preconcurrency` or being accessed
+    /// from a @preconcurrency context.
     Preconcurrency = 1 << 3,
 
     /// Only arguments cross an isolation boundary, e.g. because they
     /// escape into an actor in a nonisolated actor initializer.
     OnlyArgsCrossIsolation = 1 << 4,
+
+    /// The reference to the declaration is invalid but has to be downgraded
+    /// to a warning because it was accepted by the older compilers or because
+    /// the declaration predates concurrency and is marked as such.
+    ///
+    /// NOTE: This flag is set for `Preconcurrency` declarations.
+    CompatibilityDowngrade = 1 << 5,
   };
 
   using Options = OptionSet<Flags>;
@@ -223,6 +244,8 @@ struct ActorReferenceResult {
   const ActorIsolation isolation;
 
 private:
+  struct Builder;
+
   static ActorReferenceResult
   forSameConcurrencyDomain(ActorIsolation isolation,
                            Options options = std::nullopt);
@@ -339,14 +362,6 @@ void diagnoseMissingExplicitSendable(NominalTypeDecl *nominal);
 /// Warn about deprecated `Executor.enqueue` implementations.
 void tryDiagnoseExecutorConformance(ASTContext &C, const NominalTypeDecl *nominal, ProtocolDecl *proto);
 
-/// Whether to suppress deprecation diagnostics for \p decl in \p declContext
-/// because \p decl is a deprecated decl from the `_Concurrency` module and is
-/// being referenced from the implementation of the `_Concurrency` module. This
-/// prevents unaddressable warnings in the standard library build. Ideally, a
-/// language feature would obviate the need for this.
-bool shouldIgnoreDeprecationOfConcurrencyDecl(const Decl *decl,
-                                              DeclContext *declContext);
-
 // Get a concrete reference to a declaration
 ConcreteDeclRef getDeclRefInContext(ValueDecl *value);
 
@@ -379,6 +394,7 @@ static inline bool isImplicitSendableCheck(SendableCheck check) {
   case SendableCheck::ImplicitForExternallyVisible:
     return true;
   }
+  llvm_unreachable("covered switch");
 }
 
 /// Describes the context in which a \c Sendable check occurs.
@@ -549,7 +565,7 @@ bool diagnoseIfAnyNonSendableTypes(
 
         if (!diagnosed) {
           ctx.Diags.diagnose(diagnoseLoc, diag, type, diagArgs...)
-              .limitBehaviorUntilSwiftVersion(behavior, 6)
+              .limitBehaviorUntilLanguageMode(behavior, LanguageMode::v6)
               .limitBehaviorIf(preconcurrency);
           diagnosed = true;
         }
@@ -601,8 +617,7 @@ bool diagnoseSendabilityErrorBasedOn(
 /// and perform any necessary resolution and diagnostics, returning the
 /// global actor attribute and type it refers to (or \c std::nullopt).
 std::optional<std::pair<CustomAttr *, NominalTypeDecl *>>
-checkGlobalActorAttributes(SourceLoc loc, DeclContext *dc,
-                           ArrayRef<CustomAttr *> attrs);
+checkGlobalActorAttributes(SourceLoc loc, ArrayRef<CustomAttr *> attrs);
 
 /// Get the explicit global actor specified for a closure.
 Type getExplicitGlobalActor(ClosureExpr *closure);
@@ -781,6 +796,18 @@ bool checkIsolatedConformancesInContext(
 /// type match the isolated of the context.
 bool checkIsolatedConformancesInContext(
     Type type, SourceLoc loc, const DeclContext *dc,
+    HandleConformanceIsolationFn handleBad = doNotDiagnoseConformanceIsolation);
+
+/// Check for isolated conformances escaping through a call that crosses
+/// an isolation boundary. The conformances in the 'declRef' are checked against
+/// the given target isolation of the call rather than the isolation of its
+/// DeclContext.
+///
+/// Also checks for abstract (generic) conformances that may be isolated,
+/// skipping Self conformances for protocol members (used only for dispatch).
+bool checkIsolatedConformancesForIsolationCrossing(
+    ConcreteDeclRef declRef, SourceLoc loc,
+    ActorIsolation targetIsolation, const DeclContext *dc,
     HandleConformanceIsolationFn handleBad = doNotDiagnoseConformanceIsolation);
 
 /// For a protocol conformance that does not have a "raw" isolation, infer its isolation.

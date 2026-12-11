@@ -11,20 +11,21 @@
 //===----------------------------------------------------------------------===//
 
 #include "ClangSyntaxPrinter.h"
+#include "DeclAndTypePrinter.h"
 #include "PrimitiveTypeMapping.h"
 #include "swift/ABI/MetadataValues.h"
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/SwiftNameTranslation.h"
+#include "swift/AST/Type.h"
 #include "swift/AST/TypeCheckRequests.h"
-#include "swift/Basic/Assertions.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclTemplate.h"
 #include "clang/AST/NestedNameSpecifier.h"
+#include "clang/AST/Type.h"
 #include "llvm/ADT/StringRef.h"
-#include "llvm/Support/Casting.h"
 
 using namespace swift;
 using namespace cxx_synthesis;
@@ -82,7 +83,7 @@ void ClangSyntaxPrinter::printModuleNamespaceQualifiersIfNeeded(
 
 bool ClangSyntaxPrinter::printNominalTypeOutsideMemberDeclTemplateSpecifiers(
     const NominalTypeDecl *typeDecl) {
-  if (!typeDecl->isGeneric())
+  if (!typeDecl->hasGenericParamList())
     return true;
   printGenericSignature(
       typeDecl->getGenericSignature().getCanonicalSignature());
@@ -91,7 +92,7 @@ bool ClangSyntaxPrinter::printNominalTypeOutsideMemberDeclTemplateSpecifiers(
 
 bool ClangSyntaxPrinter::printNominalTypeOutsideMemberDeclInnerStaticAssert(
     const NominalTypeDecl *typeDecl) {
-  if (!typeDecl->isGeneric())
+  if (!typeDecl->hasGenericParamList())
     return true;
   printGenericSignatureInnerStaticAsserts(
       typeDecl->getGenericSignature().getCanonicalSignature());
@@ -99,6 +100,12 @@ bool ClangSyntaxPrinter::printNominalTypeOutsideMemberDeclInnerStaticAssert(
 }
 
 void ClangSyntaxPrinter::printClangTypeReference(const clang::Decl *typeDecl) {
+  StringRef osObjectName = DeclAndTypePrinter::maybeGetOSObjectBaseName(
+      dyn_cast<clang::NamedDecl>(cast<clang::NamedDecl>(typeDecl)));
+  if (!osObjectName.empty()) {
+    os << osObjectName << "_t";
+    return;
+  }
   if (cast<clang::NamedDecl>(typeDecl)->getDeclName().isEmpty() &&
       isa<clang::TagDecl>(typeDecl)) {
     if (auto *tnd =
@@ -109,42 +116,39 @@ void ClangSyntaxPrinter::printClangTypeReference(const clang::Decl *typeDecl) {
   }
   auto &clangCtx = typeDecl->getASTContext();
   clang::PrintingPolicy pp(clangCtx.getLangOpts());
-  const auto *NS = clang::NestedNameSpecifier::getRequiredQualification(
+  const auto NS = clang::NestedNameSpecifier::getRequiredQualification(
       clangCtx, clangCtx.getTranslationUnitDecl(),
       typeDecl->getLexicalDeclContext());
   if (NS)
-    NS->print(os, pp);
+    NS.print(os, pp);
   assert(cast<clang::NamedDecl>(typeDecl)->getDeclName().isIdentifier());
   os << cast<clang::NamedDecl>(typeDecl)->getName();
-  if (auto *ctd = dyn_cast<clang::ClassTemplateSpecializationDecl>(typeDecl)) {
-    if (ctd->getTemplateArgs().size()) {
-      os << '<';
-      llvm::interleaveComma(ctd->getTemplateArgs().asArray(), os,
-                            [&](const clang::TemplateArgument &arg) {
-                              arg.print(pp, os, /*IncludeType=*/true);
-                            });
-      os << '>';
-    }
-  }
+  if (auto *ctd = dyn_cast<clang::ClassTemplateSpecializationDecl>(typeDecl))
+    clang::printTemplateArgumentList(os, ctd->getTemplateArgs().asArray(), pp);
 }
 
 bool ClangSyntaxPrinter::printNestedTypeNamespaceQualifiers(const ValueDecl *D,
                                                             bool forC) const {
   bool first = true;
-  while (auto parent = dyn_cast_or_null<NominalTypeDecl>(
-             D->getDeclContext()->getAsDecl())) {
+  while (auto parent = D->getDeclContext()->getAsDecl()) {
+    const auto *parentNTD = dyn_cast<NominalTypeDecl>(parent);
+    if (!parentNTD)
+      if (const auto *ED = dyn_cast<ExtensionDecl>(parent))
+        parentNTD = ED->getExtendedNominal();
+    if (!parentNTD)
+      continue;
     // C++ namespaces are imported as enums.
-    if (parent->hasClangNode() &&
-        isa<clang::NamespaceDecl>(parent->getClangNode().getAsDecl()))
+    if (parentNTD->hasClangNode() &&
+        isa<clang::NamespaceDecl>(parentNTD->getClangNode().getAsDecl()))
       break;
     if (!first)
       os << (forC ? "_" : "::");
     first = false;
     if (!forC)
       os << "__";
-    printBaseName(parent);
+    printBaseName(parentNTD);
     os << "Nested";
-    D = parent;
+    D = parentNTD;
   }
   return first;
 }
@@ -160,7 +164,7 @@ void ClangSyntaxPrinter::printNominalTypeReference(
   if (!printNestedTypeNamespaceQualifiers(typeDecl))
     os << "::";
   ClangSyntaxPrinter(typeDecl->getASTContext(), os).printBaseName(typeDecl);
-  if (typeDecl->isGeneric())
+  if (typeDecl->hasGenericParamList())
     printGenericSignatureParams(
         typeDecl->getGenericSignature().getCanonicalSignature());
 }
@@ -207,7 +211,8 @@ void ClangSyntaxPrinter::printNamespace(
 void ClangSyntaxPrinter::printParentNamespaceForNestedTypes(
     const ValueDecl *D, llvm::function_ref<void(raw_ostream &OS)> bodyPrinter,
     NamespaceTrivia trivia) const {
-  if (!isa_and_nonnull<NominalTypeDecl>(D->getDeclContext()->getAsDecl()) ||
+  if ((!isa_and_nonnull<NominalTypeDecl>(D->getDeclContext()->getAsDecl()) &&
+       !isa_and_nonnull<ExtensionDecl>(D->getDeclContext()->getAsDecl())) ||
       importer::isClangNamespace(D->getDeclContext())) {
     bodyPrinter(os);
     return;
@@ -298,13 +303,13 @@ void ClangSyntaxPrinter::printSwiftTypeMetadataAccessFunctionCall(
 
 void ClangSyntaxPrinter::printValueWitnessTableAccessSequenceFromTypeMetadata(
     StringRef metadataVariable, StringRef vwTableVariable, int indent) {
-  os << std::string(indent, ' ');
+  os.indent(indent);
   os << "auto *vwTableAddr = ";
   os << "reinterpret_cast<";
   printSwiftImplQualifier();
   os << "ValueWitnessTable **>(" << metadataVariable << "._0) - 1;\n";
   os << "#ifdef __arm64e__\n";
-  os << std::string(indent, ' ');
+  os.indent(indent);
   os << "auto *" << vwTableVariable << " = ";
   os << "reinterpret_cast<";
   printSwiftImplQualifier();
@@ -314,7 +319,7 @@ void ClangSyntaxPrinter::printValueWitnessTableAccessSequenceFromTypeMetadata(
   os << "ptrauth_blend_discriminator(vwTableAddr, "
      << SpecialPointerAuthDiscriminators::ValueWitnessTable << ")));\n";
   os << "#else\n";
-  os << std::string(indent, ' ');
+  os.indent(indent);
   os << "auto *" << vwTableVariable << " = *vwTableAddr;\n";
   os << "#endif\n";
 }
@@ -484,7 +489,7 @@ void ClangSyntaxPrinter::printSymbolUSRAttribute(const ValueDecl *D) const {
 void ClangSyntaxPrinter::printKnownCType(
     Type t, PrimitiveTypeMapping &typeMapping) const {
   auto info =
-      typeMapping.getKnownCTypeInfo(t->getNominalOrBoundGenericNominal());
+      typeMapping.getKnownCTypeInfo(t->getNominalDecl());
   assert(info.has_value() && "not a known type");
   os << info->name;
   if (info->canBeNullable)

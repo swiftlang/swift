@@ -13,6 +13,8 @@ Default option value definitions.
 
 import os
 import platform
+import re
+from typing import Optional
 
 from . import shell
 from .versions import Version
@@ -43,21 +45,19 @@ __all__ = [
 
 # Options that can be "configured" by command line options
 
-BUILD_VARIANT = 'Debug'
+BUILD_VARIANT = 'RelWithDebInfo'
 CMAKE_GENERATOR = 'Ninja'
 
 COMPILER_VENDOR = 'none'
-SWIFT_USER_VISIBLE_VERSION = Version('6.2')
-CLANG_USER_VISIBLE_VERSION = Version('17.0.0')
+SWIFT_USER_VISIBLE_VERSION = Version('6.6')
+CLANG_USER_VISIBLE_VERSION = Version('23.0.0')
 SWIFT_ANALYZE_CODE_COVERAGE = 'false'
 
 DARWIN_XCRUN_TOOLCHAIN = 'default'
 DARWIN_DEPLOYMENT_VERSION_OSX = '13.0'
 DARWIN_DEPLOYMENT_VERSION_IOS = '16.0'
 DARWIN_DEPLOYMENT_VERSION_TVOS = '16.0'
-# FIXME: 9.0 would be the aligned watchOS version, but is held back to keep
-# support for armv7k (dropped in 9) and i386 simulator (dropped in 7)
-DARWIN_DEPLOYMENT_VERSION_WATCHOS = '6.0'
+DARWIN_DEPLOYMENT_VERSION_WATCHOS = '9.0'
 DARWIN_DEPLOYMENT_VERSION_XROS = '1.0'
 
 UNIX_INSTALL_PREFIX = '/usr'
@@ -67,19 +67,42 @@ DARWIN_INSTALL_PREFIX = ('/Applications/Xcode.app/Contents/Developer/'
 DSYMUTIL_JOBS = 1
 
 
-def _system_memory():
-    """Returns the system memory as an int. None if the system memory cannot
+def _system_memory() -> Optional[int]:
+    """Returns the system memory as an int in bytes. None if the system memory cannot
     be determined.
 
-    TODO: Support Linux and Windows platforms.
+    TODO: Support Windows platforms.
     """
 
-    if platform.platform() == 'Darwin':
-        try:
-            output = shell.check_output(['sysctl', 'hw.memsize']).strip()
-            return int(output.split(' ')[1])
-        except shell.CalledProcessError:
-            return None
+    try:
+        platform_system = platform.system()
+
+        if platform_system == "Darwin":
+            output = shell.check_output(["sysctl", "-n", "hw.memsize"]).strip()
+            return int(output)
+        elif platform_system == "FreeBSD":
+            output = shell.check_output(["sysctl", "-n", "hw.physmem"]).strip()
+            return int(output)
+        elif platform_system == "Linux":
+            with open("/proc/meminfo", "r") as file:
+                meminfo_data = file.read()
+                # Line to match "MemTotal: 239402943 kB"
+                matched = re.search(r"^MemTotal:\s+(\d+)\s*(\w*)?", meminfo_data)
+                if not matched:
+                    return None
+                total_memory, meminfo_unit = matched.groups()
+                total_memory = int(total_memory)
+                unit_multiplier = {
+                    "b": 1,
+                    "kb": 1024,
+                    "mb": 1024 * 1024,
+                    "gb": 1024 * 1024 * 1024,
+                }
+                memory_unit = unit_multiplier.get(meminfo_unit.lower(), 1024)
+                return total_memory * memory_unit
+
+    except (shell.CalledProcessError, FileNotFoundError, ValueError):
+        return None
 
     return None
 

@@ -19,7 +19,6 @@
 #include "SILGenFunctionBuilder.h"
 #include "Scope.h"
 #include "swift/AST/ConformanceLookup.h"
-#include "swift/AST/DiagnosticsSIL.h"
 #include "swift/AST/ExistentialLayout.h"
 #include "swift/AST/ForeignErrorConvention.h"
 #include "swift/AST/GenericEnvironment.h"
@@ -76,7 +75,7 @@ static bool shouldBridgeThroughError(SILGenModule &SGM, CanType type,
 
     // They're also convertible to Error if they have a class bound that
     // conforms to Error.
-    if (auto superclass = layout.getSuperclass()) {
+    if (auto superclass = layout.getExplicitSuperclassOrProtocolSuperclass()) {
       type = superclass->getCanonicalType();
 
     // Otherwise, they are not convertible to Error.
@@ -123,7 +122,7 @@ emitBridgeNativeToObjectiveC(SILGenFunction &SGF, SILLocation loc,
 
   // FIXME: Figure out the right SubstitutionMap stuff if the witness
   // has generic parameters of its own.
-  assert(!cast<FuncDecl>(witness)->isGeneric() &&
+  assert(!cast<FuncDecl>(witness)->hasGenericParamList() &&
          "Generic witnesses not supported");
 
   auto *dc = cast<FuncDecl>(witness)->getDeclContext();
@@ -151,8 +150,9 @@ emitBridgeNativeToObjectiveC(SILGenFunction &SGF, SILLocation loc,
   // Note that we assume that we don't ever have to reabstract the parameter.
   // This is safe for now, since only nominal types currently can conform to
   // protocols.
-  SILFunctionConventions witnessConv(witnessFnTy.castTo<SILFunctionType>(),
-                                     SGF.SGM.M);
+  SILFunctionConventions witnessConv(
+      witnessFnTy.castTo<SILFunctionType>(),
+      SILAddressConventions::forFunction(SGF.F));
   if (witnessConv.isSILIndirect(witnessConv.getParameters()[0])
       && !swiftValue.getType().isAddress()) {
     auto tmp = SGF.emitTemporaryAllocation(loc, swiftValue.getType());
@@ -386,8 +386,10 @@ static void buildFuncToBlockInvokeBody(SILGenFunction &SGF,
                                        bool isUnretainedClosureSafe) {
   Scope scope(SGF.Cleanups, CleanupLocation(loc));
   SILBasicBlock *entry = &*SGF.F.begin();
-  SILFunctionConventions blockConv(blockTy, SGF.SGM.M);
-  SILFunctionConventions funcConv(funcTy, SGF.SGM.M);
+  SILAddressConventions silConv =
+      SILAddressConventions::forFunction(SGF.F);
+  SILFunctionConventions blockConv(blockTy, silConv);
+  SILFunctionConventions funcConv(funcTy, silConv);
 
   // Make sure we lower the component types of the formal block type.
   formalBlockType = getBridgedBlockType(SGF.SGM, formalBlockType,
@@ -561,9 +563,9 @@ ManagedValue SILGenFunction::emitFuncToBlock(SILLocation loc,
   // Build the invoke function signature. The block will capture the original
   // function value.
   auto fnInterfaceTy = cast<SILFunctionType>(
-    loweredFuncUnsubstTy->mapTypeOutOfContext()->getCanonicalType());
+    loweredFuncUnsubstTy->mapTypeOutOfEnvironment()->getCanonicalType());
   auto blockInterfaceTy = cast<SILFunctionType>(
-    loweredBlockTy->mapTypeOutOfContext()->getCanonicalType());
+    loweredBlockTy->mapTypeOutOfEnvironment()->getCanonicalType());
 
   assert(!blockInterfaceTy->isCoroutine());
 
@@ -777,11 +779,9 @@ static ManagedValue emitNativeToCBridgedNonoptionalValue(SILGenFunction &SGF,
 
     // Put the value into memory if necessary.
     assert(v.getOwnershipKind() == OwnershipKind::None || v.hasCleanup());
-    SILModuleConventions silConv(SGF.SGM.M);
-    // bridgeAnything always takes an indirect argument as @in.
-    // Since we don't have the SIL type here, check the current SIL stage/mode
-    // to determine the convention.
-    if (v.getType().isObject() && silConv.useLoweredAddresses()) {
+    // bridgeAnything always takes an indirect argument as @in. Lacking the SIL
+    // type here, consult the function's lowered-addresses state.
+    if (v.getType().isObject() && SGF.useLoweredAddresses()) {
       auto tmp = SGF.emitTemporaryAllocation(loc, v.getType());
       v.forwardInto(SGF, loc, tmp);
       v = SGF.emitManagedBufferWithCleanup(tmp);
@@ -865,13 +865,16 @@ static void buildBlockToFuncThunkBody(SILGenFunction &SGF,
   SmallVector<ManagedValue, 4> args;
   SILBasicBlock *entry = &*SGF.F.begin();
 
-  SILFunctionConventions fnConv(funcTy, SGF.SGM.M);
+  SILFunctionConventions fnConv(
+      funcTy, SILAddressConventions::forFunction(SGF.F));
 
   // Set up the indirect result slot.
   SILValue indirectResult;
   if (funcTy->getNumResults() != 0) {
     auto result = funcTy->getSingleResult();
-    if (result.getConvention() == ResultConvention::Indirect) {
+    // A formally indirect result only occupies an indirect SIL argument in
+    // lowered-address mode; with opaque values it is returned as a value.
+    if (fnConv.isSILIndirect(result)) {
       SILType resultTy =
           fnConv.getSILType(result, SGF.getTypeExpansionContext());
       indirectResult = entry->createFunctionArgument(resultTy);
@@ -1034,6 +1037,21 @@ SILGenFunction::emitBlockToFunc(SILLocation loc,
       loc, thunkedFn, SILType::getPrimitiveObjectType(loweredFuncTy));
 }
 
+static ManagedValue emitBridgeSmartPtrToReference(SILGenFunction &SGF,
+                                                  SILLocation loc,
+                                                  ManagedValue v,
+                                                  CanType bridgedTy) {
+  auto decl = bridgedTy->castTo<StructType>()->getDecl();
+  auto results = decl->lookupDirect(
+      DeclName(SGF.getASTContext().getIdentifier("asReference")));
+  ASSERT(results.size() == 1);
+  auto getter = cast<VarDecl>(results.front())->getAccessor(AccessorKind::Get);
+  SILDeclRef c(getter, SILDeclRef::Kind::Func);
+  SILValue bridgingFn = SGF.emitGlobalFunctionRef(loc, c);
+  auto result = SGF.B.createApply(loc, bridgingFn, {}, {v.getValue()});
+  return SGF.emitManagedRValueWithCleanup(result);
+}
+
 static ManagedValue emitCBridgedToNativeValue(
     SILGenFunction &SGF, SILLocation loc, ManagedValue v, CanType bridgedType,
     SILType loweredBridgedTy, CanType nativeType, SILType loweredNativeTy,
@@ -1042,7 +1060,28 @@ static ManagedValue emitCBridgedToNativeValue(
   if (loweredNativeTy == loweredBridgedTy.getObjectType())
     return v;
 
+  auto maybeBridgeSmartPtr = [&](CanType nativeTy) {
+    if (!nativeTy->isForeignReferenceType())
+      return ManagedValue();
+    auto record = dyn_cast_or_null<clang::CXXRecordDecl>(
+        bridgedType->castTo<StructType>()->getDecl()->getClangDecl());
+    if (record) {
+      auto recordTy = record->getASTContext().getCanonicalTagType(record);
+      if (Lowering::getBridgedSmartPtr(
+              AbstractionPattern(bridgedType, recordTy.getTypePtr()))) {
+        return emitBridgeSmartPtrToReference(SGF, loc, v, bridgedType);
+      }
+    }
+    return ManagedValue();
+  };
+
   if (auto nativeObjectType = nativeType.getOptionalObjectType()) {
+    // Bridge intrusively reference counted smart pointers. This bridging might
+    // produce optional values, so we need to avoid optional injection before
+    // bridging.
+    auto bridged = maybeBridgeSmartPtr(nativeObjectType);
+    if (bridged.isValid())
+      return bridged;
     auto bridgedObjectType = bridgedType.getOptionalObjectType();
 
     // Optional injection.
@@ -1096,6 +1135,11 @@ static ManagedValue emitCBridgedToNativeValue(
                                          SGF.SGM.getWindowsBoolToBoolFn());
     }
   }
+
+  // Bridge intrusively reference counted smart pointers
+  auto bridged = maybeBridgeSmartPtr(nativeType);
+  if (bridged.isValid())
+    return bridged;
 
   // Bridge Objective-C to thick metatypes.
   if (isa<AnyMetatypeType>(nativeType)) {
@@ -1315,8 +1359,10 @@ static SILValue emitObjCUnconsumedArgument(SILGenFunction &SGF,
                                            SILLocation loc,
                                            SILValue arg) {
   auto &lowering = SGF.getTypeLowering(arg->getType());
-  // If address-only, make a +1 copy and operate on that.
-  if (lowering.isAddressOnly() && SGF.useLoweredAddresses()) {
+  // If arg is non-trivial and has an address type, make a +1 copy and operate
+  // on that.
+  if (!lowering.isTrivial(&SGF.F) && arg->getType().isAddress() &&
+      SGF.useLoweredAddresses()) {
     auto tmp = SGF.emitTemporaryAllocation(loc, arg->getType().getObjectType());
     SGF.B.createCopyAddr(loc, arg, tmp, IsNotTake, IsInitialization);
     return tmp;
@@ -1358,7 +1404,8 @@ emitObjCThunkArguments(SILGenFunction &SGF, SILLocation loc, SILDeclRef thunk,
   auto swiftFnTy = swiftInfo.SILFnType->substGenericArgs(
       SGF.SGM.M, subs, SGF.getTypeExpansionContext());
   auto swiftFormalFnTy = substGenericArgs(swiftInfo.LoweredType, subs);
-  SILFunctionConventions swiftConv(swiftFnTy, SGF.SGM.M);
+  SILFunctionConventions swiftConv(
+      swiftFnTy, SILAddressConventions::forFunction(SGF.F));
 
   SmallVector<ManagedValue, 8> bridgedArgs;
   bridgedArgs.reserve(objcFnTy->getParameters().size());
@@ -1373,15 +1420,20 @@ emitObjCThunkArguments(SILGenFunction &SGF, SILLocation loc, SILDeclRef thunk,
   auto inputs = objcFnTy->getParameters();
   auto nativeInputs = swiftFnTy->getParameters();
   auto fnConv = SGF.silConv.getFunctionConventions(swiftFnTy);
-  bool nativeInputsHasImplicitIsolatedParam = false;
-  if (auto param = swiftFnTy->maybeGetIsolatedParameter())
-    nativeInputsHasImplicitIsolatedParam = param->hasOption(SILParameterInfo::ImplicitLeading);
-  assert(nativeInputs.size() - unsigned(nativeInputsHasImplicitIsolatedParam) == bridgedFormalTypes.size());
-  assert(nativeInputs.size() - unsigned(nativeInputsHasImplicitIsolatedParam) == nativeFormalTypes.size());
+  // If the native function has an implicit leading isolated parameter, the
+  // caller passes it separately, and it has no ObjC or formal counterpart.
+  // Drop it so that the remaining native inputs line up with the bridged
+  // arguments.
+  if (auto param = swiftFnTy->maybeGetIsolatedParameter();
+      param && param->hasOption(SILParameterInfo::ImplicitLeading)) {
+    assert(nativeInputs.front().hasOption(SILParameterInfo::ImplicitLeading));
+    nativeInputs = nativeInputs.drop_front();
+  }
+  assert(nativeInputs.size() == bridgedFormalTypes.size());
+  assert(nativeInputs.size() == nativeFormalTypes.size());
   assert(inputs.size() ==
            nativeInputs.size() + unsigned(foreignError.has_value())
-                               + unsigned(foreignAsync.has_value()) -
-         unsigned(nativeInputsHasImplicitIsolatedParam));
+                               + unsigned(foreignAsync.has_value()));
 
   for (unsigned i = 0, e = inputs.size(); i < e; ++i) {
     SILType argTy = SGF.getSILType(inputs[i], objcFnTy);
@@ -1428,19 +1480,18 @@ emitObjCThunkArguments(SILGenFunction &SGF, SILLocation loc, SILDeclRef thunk,
            + unsigned(foreignAsync.has_value())
         == objcFnTy->getParameters().size() &&
          "objc inputs don't match number of arguments?!");
-  assert(bridgedArgs.size() == swiftFnTy->getParameters().size() - bool(nativeInputsHasImplicitIsolatedParam) &&
+  assert(bridgedArgs.size() == nativeInputs.size() &&
          "swift inputs don't match number of arguments?!");
   assert((foreignErrorSlot || !foreignError) &&
          "didn't find foreign error slot");
 
   // Bridge the input types.
-  assert(bridgedArgs.size() == nativeInputs.size() - bool(nativeInputsHasImplicitIsolatedParam));
   for (unsigned i = 0, size = bridgedArgs.size(); i < size; ++i) {
     // Consider the bridged values to be "call results" since they're coming
     // from potentially nil-unsound ObjC callers.
     ManagedValue native = SGF.emitBridgedToNativeValue(
         loc, bridgedArgs[i], bridgedFormalTypes[i], nativeFormalTypes[i],
-        swiftFnTy->getParameters()[i].getSILStorageType(
+        nativeInputs[i].getSILStorageType(
             SGF.SGM.M, swiftFnTy, SGF.getTypeExpansionContext()),
         SGFContext(),
         /*isCallResult*/ true);
@@ -1453,6 +1504,11 @@ emitObjCThunkArguments(SILGenFunction &SGF, SILLocation loc, SILDeclRef thunk,
       auto buf = SGF.emitTemporaryAllocation(loc, native.getType());
       native.forwardInto(SGF, loc, buf);
       native = SGF.emitManagedBufferWithCleanup(buf);
+    } else if (!fnConv.isSILIndirect(nativeInputs[i]) &&
+               native.getType().isAddress() && SGF.useLoweredAddresses()) {
+      // Load the value if the argument has an address type and the native
+      // function expects the argument to be passed directly.
+      native = SGF.emitManagedLoadCopy(loc, native.getValue());
     }
 
     if (nativeInputs[i].isConsumedInCaller()) {
@@ -1531,9 +1587,10 @@ SILFunction *SILGenFunction::emitNativeAsyncToForeignThunk(SILDeclRef thunk) {
 
   SILGenFunctionBuilder fb(SGM);
   auto closure = fb.getOrCreateSharedFunction(
-      loc, closureName, closureTy, IsBare, IsNotTransparent,
-      F.getSerializedKind(), ProfileCounter(), IsThunk, IsNotDynamic,
-      IsNotDistributed, IsNotRuntimeAccessible);
+      loc, closureName, closureTy,
+      ActorIsolation::forNonisolated(/*unsafe=*/false), IsBare,
+      IsNotTransparent, F.getSerializedKind(), ProfileCounter(), IsThunk,
+      IsNotDynamic, IsNotDistributed, IsNotRuntimeAccessible);
 
   auto closureRef = B.createFunctionRef(loc, closure);
 
@@ -1541,8 +1598,13 @@ SILFunction *SILGenFunction::emitNativeAsyncToForeignThunk(SILDeclRef thunk) {
                                       closureArgs,
                                       ParameterConvention::Direct_Guaranteed);
   auto closureMV = emitManagedRValueWithCleanup(closureVal);
-  // Pass the closure on to the intrinsic to spawn it on a task.
-  auto spawnTask = SGM.getRunTaskForBridgedAsyncMethod();
+  // Select task creation mode for ObjC-to-Swift async bridging
+  FuncDecl *spawnTask;
+  if (getASTContext().LangOpts.hasFeature(Feature::ObjCAsyncBridgeImmediateTask)) {
+    spawnTask = SGM.getRunTaskImmediateForBridgedAsyncMethod();
+  } else {
+    spawnTask = SGM.getRunTaskForBridgedAsyncMethod();
+  }
   emitApplyOfLibraryIntrinsic(loc, spawnTask, {}, closureMV, SGFContext());
   
   scope.pop();
@@ -1585,7 +1647,8 @@ void SILGenFunction::emitNativeToForeignThunk(SILDeclRef thunk) {
   auto subs = F.getForwardingSubstitutionMap();
   auto substTy = nativeInfo.SILFnType->substGenericArgs(
       SGM.M, subs, getTypeExpansionContext());
-  SILFunctionConventions substConv(substTy, SGM.M);
+  SILFunctionConventions substConv(substTy,
+                                   SILAddressConventions::forFunction(F));
 
   auto loc = thunk.getAsRegularLocation();
   loc.markAutoGenerated();
@@ -1607,15 +1670,27 @@ void SILGenFunction::emitNativeToForeignThunk(SILDeclRef thunk) {
   // A hop/check is only needed in the thunk if it is global-actor isolated.
   // Native, instance-isolated async methods will hop in the prologue.
   if (isolation && isolation->isGlobalActor()) {
-    if (F.isAsync()) {
-      // Hop to the actor for the method's actor constraint.
-      // Note that, since an async native-to-foreign thunk only ever runs in a
-      // task purpose-built for running the Swift async code triggering the
-      // completion handler, there is no need for us to hop back to the existing
-      // executor, since the task will end after we invoke the completion handler.
-      emitPrologGlobalActorHop(loc, isolation->getGlobalActor());
-    } else {
-      emitPreconditionCheckExpectedExecutor(loc, *isolation, std::nullopt);
+    // For an isolated `deinit`, the native `__deallocating_deinit` already
+    // performs the hop via `swift_task_deinitOnExecutor`. The @objc thunk
+    // must not assert or hop, because ObjC `release` can run from any
+    // thread; dropping the last reference from a non-isolated context would
+    // otherwise crash in `_checkExpectedExecutor`.
+    bool isIsolatingDeinitThunk = false;
+    if (thunk.hasDecl()) {
+      if (auto *dd = dyn_cast<DestructorDecl>(thunk.getDecl()))
+        isIsolatingDeinitThunk = needsIsolatingDestructor(dd);
+    }
+    if (!isIsolatingDeinitThunk) {
+      if (F.isAsync()) {
+        // Hop to the actor for the method's actor constraint.
+        // Note that, since an async native-to-foreign thunk only ever runs in a
+        // task purpose-built for running the Swift async code triggering the
+        // completion handler, there is no need for us to hop back to the existing
+        // executor, since the task will end after we invoke the completion handler.
+        emitPrologGlobalActorHop(loc, isolation->getGlobalActor());
+      } else {
+        emitPreconditionCheckExpectedExecutor(loc, *isolation, std::nullopt);
+      }
     }
   }
 
@@ -1667,23 +1742,24 @@ void SILGenFunction::emitNativeToForeignThunk(SILDeclRef thunk) {
       isolatedParameter && isolatedParameter->hasOption(SILParameterInfo::ImplicitLeading)) {
     assert(F.isAsync() && "Can only be async");
     assert(isolation && "No isolation?!");
-    switch (isolation->getKind()) {
-    case ActorIsolation::Unspecified:
-    case ActorIsolation::Nonisolated:
-    case ActorIsolation::NonisolatedUnsafe:
-    case ActorIsolation::CallerIsolationInheriting:
-      args.push_back(emitNonIsolatedIsolation(loc).getValue());
-      break;
-    case ActorIsolation::ActorInstance:
-      llvm::report_fatal_error("Should never see this");
-      break;
-    case ActorIsolation::GlobalActor:
-      args.push_back(emitLoadGlobalActorExecutor(isolation->getGlobalActor()));
-      break;
-    case ActorIsolation::Erased:
-      llvm::report_fatal_error("Should never see this");
-      break;
-    }
+    auto value = [&]() -> SILValue {
+      switch (isolation->getKind()) {
+      case ActorIsolation::Unspecified:
+      case ActorIsolation::Nonisolated:
+      case ActorIsolation::NonisolatedConcurrent:
+      case ActorIsolation::NonisolatedUnsafe:
+      case ActorIsolation::NonisolatedNonsending:
+        return emitNonIsolatedIsolation(loc).getValue();
+      case ActorIsolation::ActorInstance:
+        llvm::report_fatal_error("Should never see this");
+      case ActorIsolation::GlobalActor:
+        return emitLoadGlobalActorExecutor(isolation->getGlobalActor());
+      case ActorIsolation::Erased:
+        llvm::report_fatal_error("Should never see this");
+      }
+      llvm_unreachable("covered switch");
+    }();
+    args.push_back(B.convertToImplicitActor(loc, value));
   }
 
   // Bridge the arguments.
@@ -1713,10 +1789,11 @@ void SILGenFunction::emitNativeToForeignThunk(SILDeclRef thunk) {
     native = SILDeclRef(native.getDecl(), SILDeclRef::Kind::Allocator);
   }
 
-  SILFunctionConventions objcConv(CanSILFunctionType(objcFnTy), SGM.M);
+  SILAddressConventions silConv = SILAddressConventions::forFunction(F);
+  SILFunctionConventions objcConv(CanSILFunctionType(objcFnTy), silConv);
   SILFunctionConventions nativeConv(CanSILFunctionType(nativeInfo.SILFnType),
-                                    SGM.M);
-  auto swiftResultTy = F.mapTypeIntoContext(
+                                    silConv);
+  auto swiftResultTy = F.mapTypeIntoEnvironment(
       nativeConv.getSILResultType(getTypeExpansionContext()));
   auto objcResultTy = objcConv.getSILResultType(getTypeExpansionContext());
 
@@ -1902,7 +1979,7 @@ void SILGenFunction::emitNativeToForeignThunk(SILDeclRef thunk) {
   // If the function we're calling isn't actually polymorphic, drop the
   // substitutions.  This should only happen in concrete specializations.
   if (subs && !nativeFn->getType().castTo<SILFunctionType>()->isPolymorphic()) {
-    assert(subs.getGenericSignature()->areAllParamsConcrete());
+    assert(!subs.isEffectivelyGeneric());
     subs = SubstitutionMap();
   }
     
@@ -2010,19 +2087,28 @@ void SILGenFunction::emitNativeToForeignThunk(SILDeclRef thunk) {
           }
           
           // For non-error arguments, pass a placeholder.
-          // If the argument type is non-trivial, it must be Optional, and
-          // we pass nil.
+          // If the argument type is non-trivial and Optional, pass nil.
+          // A non-trivial, non-Optional parameter must be _Nonnull as
+          // ClangImporter only imports a non-trivial
+          // completion-handler parameter bare when the header
+          // indicates nonnull. Synthesize and pass nil.
           auto param = completionTy->getParameters()[i];
           auto paramTy = param.getSILStorageInterfaceType();
           if (paramTy.isTrivial(F)) {
             // If it's trivial, pass a zero value of whatever the type is.
             auto zero = B.createZeroInitValue(loc, paramTy);
             completionHandlerArgs.push_back(zero);
-          } else {
-            // If it's not trivial, it must be a nullable class type. Pass
-            // nil.
+          } else if (paramTy.getOptionalObjectType()) {
+            // If it's Optional, pass nil.
             auto none = B.createOptionalNone(loc, paramTy);
             completionHandlerArgs.push_back(none);
+          } else {
+            // Non-trivial, non-optional (_Nonnull): synthesize nil via
+            // Optional<T>.none, bitcast to the bare type.
+            auto optionalTy = paramTy.wrapInOptionalType();
+            auto none = B.createOptionalNone(loc, optionalTy);
+            auto nil = B.createUncheckedBitwiseCast(loc, none, paramTy);
+            completionHandlerArgs.push_back(nil);
           }
         }
         // Pass the bridged error on to the completion handler.
@@ -2140,7 +2226,8 @@ void SILGenFunction::emitForeignToNativeThunk(SILDeclRef thunk) {
   // TODO: Handle exploded results? We don't currently need to since the only
   // bridged indirect type is Any.
   SILValue indirectResult;
-  SILFunctionConventions nativeConv(nativeFnTy, SGM.M);
+  SILFunctionConventions nativeConv(
+      nativeFnTy, SILAddressConventions::forFunction(F));
   if (nativeConv.hasIndirectSILResults()) {
     assert(nativeConv.getNumIndirectSILResults() == 1
            && "bridged exploded result?!");
@@ -2170,23 +2257,22 @@ void SILGenFunction::emitForeignToNativeThunk(SILDeclRef thunk) {
   SmallVector<SILValue, 8> params;
 
   bindParametersForForwarding(fd->getParameters(), params);
-  if (thunk.kind != SILDeclRef::Kind::Allocator)
-    if (auto *selfDecl = fd->getImplicitSelfDecl())
-      bindParameterForForwarding(selfDecl, params);
-
-  // For allocating constructors, 'self' is a metatype, not the 'self' value
-  // formally present in the constructor body.
   Type allocatorSelfType;
-  if (thunk.kind == SILDeclRef::Kind::Allocator) {
-    auto *selfDecl = fd->getImplicitSelfDecl();
-    allocatorSelfType = F.mapTypeIntoContext(
-      fd->getDeclContext()->getSelfInterfaceType());
-
-    auto selfMetatype =
-      CanMetatypeType::get(allocatorSelfType->getCanonicalType());
-    auto selfArg = F.begin()->createFunctionArgument(
-        getLoweredLoadableType(selfMetatype), selfDecl);
+  if (auto *selfDecl = fd->getImplicitSelfDecl()) {
+    // The self declaration sometimes differ in dynamic-self-ness from the
+    // lowered function type, so get the self parameter type from the function
+    // type rather than the declaration.
+    auto selfArgTy = F.getLoweredFunctionType()->getSelfParameter()
+      .getSILStorageType(getModule(), F.getLoweredFunctionType(), getTypeExpansionContext());
+    auto selfArg = F.begin()->createFunctionArgument(F.mapTypeIntoEnvironment(selfArgTy), selfDecl);
     params.push_back(selfArg);
+
+    // For allocating constructors, 'self' is a metatype, not the 'self' value
+    // formally present in the constructor body.
+    if (thunk.kind == SILDeclRef::Kind::Allocator) {
+      allocatorSelfType = F.mapTypeIntoEnvironment(
+        fd->getDeclContext()->getSelfInterfaceType());
+    }
   }
 
   // Set up the throw destination if necessary.
@@ -2288,10 +2374,10 @@ void SILGenFunction::emitForeignToNativeThunk(SILDeclRef thunk) {
         }
 
         CanType nativeFormalType =
-          F.mapTypeIntoContext(nativeFormalParams[nativeParamIndex])
+          F.mapTypeIntoEnvironment(nativeFormalParams[nativeParamIndex])
             ->getCanonicalType();
         CanType foreignFormalType =
-          F.mapTypeIntoContext(foreignFormalParams[nativeParamIndex])
+          F.mapTypeIntoEnvironment(foreignFormalParams[nativeParamIndex])
             ->getCanonicalType();
 
         if (isSelf) {
@@ -2302,7 +2388,7 @@ void SILGenFunction::emitForeignToNativeThunk(SILDeclRef thunk) {
 
         auto foreignParam = foreignFnTy->getParameters()[foreignArgIndex++];
         SILType foreignLoweredTy =
-            F.mapTypeIntoContext(foreignParam.getSILStorageType(
+            F.mapTypeIntoEnvironment(foreignParam.getSILStorageType(
                 F.getModule(), foreignFnTy, F.getTypeExpansionContext()));
 
         auto bridged = emitNativeToBridgedValue(fd, param, nativeFormalType,
@@ -2337,10 +2423,10 @@ void SILGenFunction::emitForeignToNativeThunk(SILDeclRef thunk) {
     fnType = fnType->substGenericArgs(SGM.M, subs, getTypeExpansionContext());
 
     CanType nativeFormalResultType =
-        fd->mapTypeIntoContext(nativeCI.LoweredType.getResult())
+        fd->mapTypeIntoEnvironment(nativeCI.LoweredType.getResult())
             ->getCanonicalType();
     CanType bridgedFormalResultType =
-        fd->mapTypeIntoContext(foreignCI.LoweredType.getResult())
+        fd->mapTypeIntoEnvironment(foreignCI.LoweredType.getResult())
             ->getCanonicalType();
     CalleeTypeInfo calleeTypeInfo(
         fnType, AbstractionPattern(nativeFnTy->getInvocationGenericSignature(),

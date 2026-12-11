@@ -14,12 +14,9 @@
 
 #include "SILCombiner.h"
 #include "swift/AST/SemanticAttrs.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/STLExtras.h"
 #include "swift/SIL/BasicBlockBits.h"
 #include "swift/SIL/DebugUtils.h"
 #include "swift/SIL/DynamicCasts.h"
-#include "swift/SIL/InstructionUtils.h"
 #include "swift/SIL/NodeBits.h"
 #include "swift/SIL/PatternMatch.h"
 #include "swift/SIL/Projection.h"
@@ -29,12 +26,8 @@
 #include "swift/SILOptimizer/Analysis/ARCAnalysis.h"
 #include "swift/SILOptimizer/Analysis/AliasAnalysis.h"
 #include "swift/SILOptimizer/Analysis/ValueTracking.h"
-#include "swift/SILOptimizer/Utils/BasicBlockOptUtils.h"
 #include "swift/SILOptimizer/Utils/CFGOptUtils.h"
-#include "swift/SILOptimizer/Utils/Devirtualize.h"
 #include "swift/SILOptimizer/Utils/InstOptUtils.h"
-#include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/CommandLine.h"
 
@@ -106,126 +99,6 @@ SILCombiner::visitAllocExistentialBoxInst(AllocExistentialBoxInst *AEBI) {
 
   eraseInstIncludingUsers(AEBI);
   return nullptr;
-}
-
-/// Return the enum case injected by an inject_enum_addr if it is the only
-/// instruction which writes to \p Addr.
-static EnumElementDecl *getInjectEnumCaseTo(SILValue Addr) {
-  while (true) {
-    // For everything else than an alloc_stack we cannot easily prove that we
-    // see all writes.
-    if (!isa<AllocStackInst>(Addr))
-      return nullptr;
-
-    SILInstruction *WritingInst = nullptr;
-    int NumWrites = 0;
-    for (auto *Use : getNonDebugUses(Addr)) {
-      SILInstruction *User = Use->getUser();
-      switch (User->getKind()) {
-        // Handle a very narrow set of known not harmful instructions.
-        case swift::SILInstructionKind::DestroyAddrInst:
-        case swift::SILInstructionKind::DeallocStackInst:
-        case swift::SILInstructionKind::SwitchEnumAddrInst:
-          break;
-        case swift::SILInstructionKind::ApplyInst:
-        case swift::SILInstructionKind::TryApplyInst: {
-          // Check if the addr is only passed to in_guaranteed arguments.
-          FullApplySite AI(User);
-          for (Operand &Op : AI.getArgumentOperands()) {
-            if (Op.get() == Addr &&
-                AI.getArgumentConvention(Op) !=
-                  SILArgumentConvention::Indirect_In_Guaranteed)
-              return nullptr;
-          }
-          break;
-        }
-        case swift::SILInstructionKind::InjectEnumAddrInst:
-          WritingInst = User;
-          ++NumWrites;
-          break;
-        case swift::SILInstructionKind::CopyAddrInst:
-          if (Addr == cast<CopyAddrInst>(User)->getDest()) {
-            WritingInst = User;
-            ++NumWrites;
-          }
-          break;
-        default:
-          return nullptr;
-      }
-    }
-    if (NumWrites != 1)
-      return nullptr;
-    if (auto *IEA = dyn_cast<InjectEnumAddrInst>(WritingInst))
-      return IEA->getElement();
-
-    // In case of a copy_addr continue with the source of the copy.
-    Addr = dyn_cast<CopyAddrInst>(WritingInst)->getSrc();
-  }
-}
-
-SILInstruction *SILCombiner::visitSwitchEnumAddrInst(SwitchEnumAddrInst *SEAI) {
-  SILValue Addr = SEAI->getOperand();
-
-  // Convert switch_enum_addr -> br
-  //
-  // If the only thing which writes to the address is an inject_enum_addr. We
-  // only perform these optimizations when we are not in OSSA since this
-  // eliminates an edge from the CFG and we want SILCombine in OSSA to never do
-  // that, so in the future we can invalidate less.
-  if (!SEAI->getFunction()->hasOwnership()) {
-    if (EnumElementDecl *EnumCase = getInjectEnumCaseTo(Addr)) {
-      SILBasicBlock *Dest = SEAI->getCaseDestination(EnumCase);
-      // If the only instruction which writes to Addr is an inject_enum_addr we
-      // know that there cannot be an enum payload.
-      assert(Dest->getNumArguments() == 0 &&
-             "didn't expect a payload argument");
-      Builder.createBranch(SEAI->getLoc(), Dest);
-      return eraseInstFromFunction(*SEAI);
-    }
-  }
-
-  SILType Ty = Addr->getType();
-  if (!Ty.isLoadable(*SEAI->getFunction()))
-    return nullptr;
-
-  // Promote switch_enum_addr to switch_enum if the enum is loadable.
-  //   switch_enum_addr %ptr : $*Optional<SomeClass>, case ...
-  //     ->
-  //   %value = load %ptr
-  //   switch_enum %value
-  //
-  // If we are using ownership, we perform a load_borrow right before the new
-  // switch_enum and end the borrow scope right afterwards.
-  Builder.setCurrentDebugScope(SEAI->getDebugScope());
-  SmallVector<std::pair<EnumElementDecl *, SILBasicBlock *>, 8> Cases;
-  for (int i : range(SEAI->getNumCases())) {
-    Cases.push_back(SEAI->getCase(i));
-  }
-
-  SILBasicBlock *Default = SEAI->hasDefault() ? SEAI->getDefaultBB() : nullptr;
-  SILValue EnumVal = Builder.emitLoadBorrowOperation(SEAI->getLoc(), Addr);
-  auto *sei = Builder.createSwitchEnum(SEAI->getLoc(), EnumVal, Default, Cases);
-
-  if (Builder.hasOwnership()) {
-    for (int i : range(sei->getNumCases())) {
-      auto c = sei->getCase(i);
-      if (c.first->hasAssociatedValues()) {
-        auto eltType = Addr->getType().getEnumElementType(
-            c.first, Builder.getModule(), Builder.getTypeExpansionContext());
-        eltType = eltType.getObjectType();
-        sei->createResult(c.second, eltType);
-      }
-      Builder.setInsertionPoint(c.second->front().getIterator());
-      Builder.emitEndBorrowOperation(sei->getLoc(), EnumVal);
-    }
-    sei->createDefaultResult();
-    if (auto defaultBlock = sei->getDefaultBBOrNull()) {
-      Builder.setInsertionPoint(defaultBlock.get()->front().getIterator());
-      Builder.emitEndBorrowOperation(sei->getLoc(), EnumVal);
-    }
-  }
-
-  return eraseInstFromFunction(*SEAI);
 }
 
 SILInstruction *SILCombiner::visitSelectEnumAddrInst(SelectEnumAddrInst *seai) {
@@ -458,7 +331,8 @@ SILInstruction *SILCombiner::legacyVisitAllocStackInst(AllocStackInst *AS) {
       for (auto *Op : OEAI->getUses()) {
         assert(isa<DestroyAddrInst>(Op->getUser()) ||
                Op->getUser()->isDebugInstruction() && "Unexpected instruction");
-        ToDelete.insert(Op->getUser());
+        if (!Op->getUser()->isDebugInstruction())
+          ToDelete.insert(Op->getUser());
       }
     }
 
@@ -468,7 +342,8 @@ SILInstruction *SILCombiner::legacyVisitAllocStackInst(AllocStackInst *AS) {
            isa<DeallocStackInst>(Op->getUser()) ||
            isa<DeinitExistentialAddrInst>(Op->getUser()) ||
            Op->getUser()->isDebugInstruction() && "Unexpected instruction");
-    ToDelete.insert(Op->getUser());
+    if (!Op->getUser()->isDebugInstruction())
+      ToDelete.insert(Op->getUser());
   }
 
   // Check if a retain is moved after the copy_addr. If the retained object
@@ -481,6 +356,13 @@ SILInstruction *SILCombiner::legacyVisitAllocStackInst(AllocStackInst *AS) {
   }
 
   for (CopyAddrInst *copy : takingCopies) {
+    // Move the debug info from the now dead alloc_stack, to describe where the
+    // value was taken from.
+    // This is safe as the old alloc_stack is removed with its variable, and
+    // all writes receives its debug info from the source, which we know still
+    // has the correct content until it is destroyed on the very next
+    // instruction. A breakpoint on the destroy would show the variable value.
+    swift::salvageStoreDebugInfo(copy, copy->getSrc(), AS);
     SILBuilderWithScope destroyBuilder(copy, Builder.getBuilderContext());
     destroyBuilder.createDestroyAddr(copy->getLoc(), copy->getSrc());
   }
@@ -491,128 +373,6 @@ SILInstruction *SILCombiner::legacyVisitAllocStackInst(AllocStackInst *AS) {
     eraseInstFromFunction(*Inst);
   }
   return eraseInstFromFunction(*AS);
-}
-
-/// Returns the base address if \p val is an index_addr with constant index.
-static SILValue isConstIndexAddr(SILValue val, unsigned &index) {
-  auto *IA = dyn_cast<IndexAddrInst>(val);
-  if (!IA)
-    return nullptr;
-  auto *Index = dyn_cast<IntegerLiteralInst>(IA->getIndex());
-
-  // Limiting to 32 bits is more than enough. The reason why not limiting to 64
-  // bits is to leave room for overflow when we add two indices.
-  if (!Index || Index->getValue().getActiveBits() > 32)
-    return nullptr;
-
-  index = Index->getValue().getZExtValue();
-  return IA->getBase();
-}
-
-/// Optimize nested index_addr instructions:
-/// Example in SIL pseudo code:
-///    %1 = index_addr %ptr, x
-///    %2 = index_addr %1, y
-/// ->
-///    %2 = index_addr %ptr, x+y
-SILInstruction *SILCombiner::visitIndexAddrInst(IndexAddrInst *IA) {
-  unsigned index = 0;
-  SILValue base = isConstIndexAddr(IA, index);
-  if (!base)
-    return nullptr;
-
-  unsigned index2 = 0;
-  SILValue base2 = isConstIndexAddr(base, index2);
-  if (!base2)
-    return nullptr;
-
-  auto *newIndex = Builder.createIntegerLiteral(IA->getLoc(),
-                                    IA->getIndex()->getType(), index + index2);
-  return Builder.createIndexAddr(IA->getLoc(), base2, newIndex,
-    IA->needsStackProtection() || cast<IndexAddrInst>(base)->needsStackProtection());
-}
-
-SILInstruction *SILCombiner::visitCondFailInst(CondFailInst *CFI) {
-  // Remove runtime asserts such as overflow checks and bounds checks.
-  if (RemoveCondFails)
-    return eraseInstFromFunction(*CFI);
-
-  if (shouldRemoveCondFail(*CFI))
-    return eraseInstFromFunction(*CFI);
-
-  auto *I = dyn_cast<IntegerLiteralInst>(CFI->getOperand());
-  if (!I)
-    return nullptr;
-
-  // Erase. (cond_fail 0)
-  if (!I->getValue().getBoolValue())
-    return eraseInstFromFunction(*CFI);
-
-  // Remove non-lifetime-ending code that follows a (cond_fail 1) and set the
-  // block's terminator to unreachable.
-
-  // Are there instructions after this point to delete?
-
-  // First check if the next instruction is unreachable.
-  if (isa<UnreachableInst>(std::next(SILBasicBlock::iterator(CFI))))
-    return nullptr;
-
-  // Otherwise, check if the only instructions are unreachables and destroys of
-  // lexical values.
-
-  // Collect all instructions and, in OSSA, the values they define.
-  llvm::SmallVector<SILInstruction *, 32> ToRemove;
-  ValueSet DefinedValues(CFI->getFunction());
-  for (auto Iter = std::next(CFI->getIterator());
-       Iter != CFI->getParent()->end(); ++Iter) {
-
-    if (isBeginScopeMarker(&*Iter)) {
-      for (auto *scopeUse : cast<SingleValueInstruction>(&*Iter)->getUses()) {
-        auto *scopeEnd = scopeUse->getUser();
-        if (isEndOfScopeMarker(scopeEnd)) {
-          ToRemove.push_back(scopeEnd);
-        }
-      }
-    }
-    if (!CFI->getFunction()->hasOwnership()) {
-      ToRemove.push_back(&*Iter);
-      continue;
-    }
-
-    for (auto result : Iter->getResults()) {
-      DefinedValues.insert(result);
-    }
-    // Look for destroys of lexical values whose def isn't after the cond_fail.
-    if (auto *dvi = dyn_cast<DestroyValueInst>(&*Iter)) {
-      auto value = dvi->getOperand();
-      if (!DefinedValues.contains(value) && value->isLexical())
-        continue;
-    }
-    ToRemove.push_back(&*Iter);
-  }
-
-  unsigned instructionsToDelete = ToRemove.size();
-  // If the last instruction is an unreachable already, it needn't be deleted.
-  if (isa<UnreachableInst>(ToRemove.back())) {
-    --instructionsToDelete;
-  }
-  if (instructionsToDelete == 0)
-    return nullptr;
-
-  for (auto *Inst : ToRemove) {
-    if (Inst->isDeleted())
-      continue;
-
-    // Replace any still-remaining uses with undef and erase.
-    Inst->replaceAllUsesOfAllResultsWithUndef();
-    eraseInstFromFunction(*Inst);
-  }
-
-  // Add an `unreachable` to be the new terminator for this block
-  Builder.setInsertionPoint(CFI->getParent());
-  Builder.createUnreachable(ArtificialUnreachableLocation());
-
-  return nullptr;
 }
 
 /// Whether there exists a unique value to which \p addr is always initialized
@@ -630,7 +390,7 @@ createValueFromAddr(SILValue addr, SILInstruction *forInst, DominanceInfo *DI,
                     SILBuilder *builder, SILLocation loc) {
   SmallVector<std::optional<std::pair<SILValue, SILInstruction *>>, 4> pairs;
   enum Kind {
-    none, store, tuple
+    none, store, copy, tuple
   } kind = none;
 
   for (Operand *use : addr->getUses()) {
@@ -644,6 +404,19 @@ createValueFromAddr(SILValue addr, SILInstruction *forInst, DominanceInfo *DI,
       kind = store;
       // We cannot just return st->getSrc() here because we also have to check
       // if the store destination is the only use of addr.
+      continue;
+    }
+
+    auto *cp = dyn_cast<CopyAddrInst>(user);
+    if (cp && kind == none && cp->getDest() == addr &&
+        cp->isInitializationOfDest()) {
+      if (!cp->getSrc()->getType().isLoadable(*addr->getFunction()))
+        return std::nullopt;
+
+      pairs.push_back({{cp->getSrc(), cp}});
+      kind = copy;
+      // Like for a store, we also have to check if the copy destination is the
+      // only use of addr.
       continue;
     }
 
@@ -678,6 +451,31 @@ createValueFromAddr(SILValue addr, SILInstruction *forInst, DominanceInfo *DI,
       bool isEmpty = pair->first->getType().isEmpty(*addr->getFunction());
       if (isEmpty && !DI->properlyDominates(pair->second, forInst))
         return std::nullopt;
+      return pair;
+    }
+  case copy:
+    assert(pairs.size() == 1);
+    {
+      auto *func = forInst->getFunction();
+      if (!func->hasOwnership())
+        return std::nullopt;
+      auto pair = pairs[0];
+      assert(pair.has_value());
+      bool isEmpty = pair->first->getType().isEmpty(*func);
+      if (isEmpty && !DI->properlyDominates(pair->second, forInst))
+        return std::nullopt;
+      if (builder) {
+        // Load the value at the copy_addr, because the source memory might be
+        // modified between the copy_addr and `forInst`.
+        SILBuilderWithScope builderForLoad(pair->second, *builder);
+        auto loadQual = pair->first->getType().isTrivial(*func)
+            ? LoadOwnershipQualifier::Trivial
+            : cast<CopyAddrInst>(pair->second)->isTakeOfSrc()
+              ? LoadOwnershipQualifier::Take
+              : LoadOwnershipQualifier::Copy;
+        auto *load = builderForLoad.createLoad(loc, pair->first, loadQual);
+        return {{load, pair->second}};
+      }
       return pair;
     }
   case tuple:
@@ -904,6 +702,15 @@ SILCombiner::visitInjectEnumAddrInst(InjectEnumAddrInst *IEAI) {
   if (!DataAddrInst || !EnumAddrIns) {
     return nullptr;
   }
+  if (func->hasOwnership() &&
+      !DataAddrInst->getType().isTrivial(*func) &&
+      DataAddrInst->getParent() != EnumAddrIns->getParent()) {
+    // The init_enum_data_addr is in a different block than the inject_enum_addr.
+    // This might cause a leak because between the two blocks could be a CFG edge
+    // to a dead-end block with an `unreachable`
+    return nullptr;
+  }
+
   assert((EnumAddrIns == IEAI) &&
          "Found InitEnumDataAddrInst differs from IEAI");
   // Make sure the enum pattern instructions are the only ones which write to
@@ -1035,7 +842,7 @@ SILCombiner::visitInjectEnumAddrInst(InjectEnumAddrInst *IEAI) {
 
   SILType elemType = IEAI->getOperand()->getType().getEnumElementType(
       IEAI->getElement(), IEAI->getFunction());
-  auto *structDecl = elemType.getStructOrBoundGenericStruct();
+  auto *structDecl = elemType.getStructDecl();
 
   // We cannot create a struct when it has unreferenceable storage.
   if (elemType.isEmpty(*IEAI->getFunction()) && structDecl &&
@@ -1059,7 +866,7 @@ SILCombiner::visitInjectEnumAddrInst(InjectEnumAddrInst *IEAI) {
         Builder.getBuilderContext(), /*noUndef*/ true);
   } else {
     auto loadQual = !func->hasOwnership() ? LoadOwnershipQualifier::Unqualified
-                    : DataAddrInst->getOperand()->getType().isTrivial(*func)
+                    : DataAddrInst->getType().isTrivial(*func)
                         ? LoadOwnershipQualifier::Trivial
                         : LoadOwnershipQualifier::Take;
     enumValue =
@@ -1111,18 +918,23 @@ visitUnreachableInst(UnreachableInst *UI) {
 ///
 /// Also remove dead unchecked_take_enum_data_addr:
 ///   (destroy_addr (unchecked_take_enum_data_addr x)) -> (destroy_addr x)
-SILInstruction *SILCombiner::visitUncheckedTakeEnumDataAddrInst(
-    UncheckedTakeEnumDataAddrInst *tedai) {
+SILInstruction *SILCombiner::visitUncheckedEnumDataAddrInstBase(
+    UncheckedEnumDataAddrInstBase *tedai) {
   // If our TEDAI has no users, there is nothing to do.
   if (tedai->use_empty())
     return nullptr;
 
   bool onlyLoads = true;
+  bool anyLoadCopies = false;
   bool onlyDestroys = true;
   for (auto U : getNonDebugUses(tedai)) {
     // Check if it is load. If it is not a load, bail...
     if (!isa<LoadInst>(U->getUser()) && !isa<LoadBorrowInst>(U->getUser()))
       onlyLoads = false;
+
+    if (auto *li = dyn_cast<LoadInst>(U->getUser()))
+      if (li->getOwnershipQualifier() == LoadOwnershipQualifier::Copy)
+        anyLoadCopies = true;
 
     // If we have a load_borrow, perform an additional check that we do not have
     // any reborrow uses. We do not handle reborrows in this optimization.
@@ -1141,17 +953,17 @@ SILInstruction *SILCombiner::visitUncheckedTakeEnumDataAddrInst(
   }
 
   if (onlyDestroys) {
+    // Destroying whole non-copyable enums with a deinit would wrongly trigger calling its deinit.
+    if (tedai->getEnum()->getType().isMoveOnly())
+      return nullptr;
+
     // The unchecked_take_enum_data_addr is dead: remove it and replace all
     // destroys with a destroy of its operand.
+    salvageDebugInfo(tedai);
     while (!tedai->use_empty()) {
       Operand *use = *tedai->use_begin();
-      SILInstruction *user = use->getUser();
-      if (auto *dai = dyn_cast<DestroyAddrInst>(user)) {
-        dai->setOperand(tedai->getOperand());
-      } else {
-        assert(user->isDebugInstruction());
-        eraseInstFromFunction(*user);
-      }
+      auto *dai = cast<DestroyAddrInst>(use->getUser());
+      dai->setOperand(tedai->getEnum());
     }
     return eraseInstFromFunction(*tedai);
   }
@@ -1163,13 +975,18 @@ SILInstruction *SILCombiner::visitUncheckedTakeEnumDataAddrInst(
   // thing to remember is that an enum is address only if any of its cases are
   // address only. So we *could* have a loadable payload resulting from the
   // TEDAI without the TEDAI being loadable itself.
-  if (tedai->getOperand()->getType().isAddressOnly(*tedai->getFunction()))
+  if (tedai->getEnum()->getType().isAddressOnly(*tedai->getFunction()))
+    return nullptr;
+
+  // If the enum is noncopyable and any loads cause copies, the transformation
+  // would be illegal because it would introduce a copy of the noncopyable enum.
+  if (tedai->getEnum()->getType().isMoveOnly() && anyLoadCopies)
     return nullptr;
 
   // Grab the EnumAddr.
   SILLocation loc = tedai->getLoc();
   Builder.setCurrentDebugScope(tedai->getDebugScope());
-  SILValue enumAddr = tedai->getOperand();
+  SILValue enumAddr = tedai->getEnum();
   EnumElementDecl *enumElt = tedai->getElement();
   SILType payloadType = tedai->getType().getObjectType();
 
@@ -1177,15 +994,10 @@ SILInstruction *SILCombiner::visitUncheckedTakeEnumDataAddrInst(
   // loads. Perform the transformation on each load at the load's use site. The
   // reason that we have to do this is that otherwise we would be hoisting the
   // loads causing us to need to consider additional ARC issues.
+  salvageDebugInfo(tedai);
   while (!tedai->use_empty()) {
     auto *use = *tedai->use_begin();
     auto *user = use->getUser();
-
-    // Delete debug insts.
-    if (user->isDebugInstruction()) {
-      eraseInstFromFunction(*user);
-      continue;
-    }
 
     // Insert a new Load of the enum and extract the data from that.
     //
@@ -1263,22 +1075,14 @@ SILInstruction *SILCombiner::visitCondBranchInst(CondBranchInst *CBI) {
                             m_One()))) &&
       X->getType() ==
           SILType::getBuiltinIntegerType(1, CBI->getModule().getASTContext())) {
-    SmallVector<SILValue, 4> OrigTrueArgs, OrigFalseArgs;
-    for (const auto Op : CBI->getTrueArgs())
-      OrigTrueArgs.push_back(Op);
-    for (const auto Op : CBI->getFalseArgs())
-      OrigFalseArgs.push_back(Op);
+    // A cond_br passes no branch arguments, so just swap the destinations.
     return Builder.createCondBranch(CBI->getLoc(), X,
-                                    CBI->getFalseBB(), OrigFalseArgs,
-                                    CBI->getTrueBB(), OrigTrueArgs);
+                                    CBI->getFalseBB(), CBI->getTrueBB());
   }
 
   // cond_br (select_enum) -> switch_enum
   // This pattern often occurs as a result of using optionals.
   if (auto *SEI = dyn_cast<SelectEnumInst>(CBI->getCondition())) {
-    // No bb args should be passed
-    if (!CBI->getTrueArgs().empty() || !CBI->getFalseArgs().empty())
-      return nullptr;
     auto EnumOperandTy = SEI->getEnumOperand()->getType();
     // Type should be loadable and copyable.
     // TODO: Generalize to work without copying address-only or noncopyable
@@ -1479,7 +1283,7 @@ SILInstruction *SILCombiner::visitSelectEnumInst(SelectEnumInst *SEI) {
   return nullptr;
 }
 
-SILInstruction *SILCombiner::visitTupleExtractInst(TupleExtractInst *TEI) {
+SILInstruction *SILCombiner::legacyVisitTupleExtractInst(TupleExtractInst *TEI) {
   // tuple_extract(apply([add|sub|...]overflow(x, 0)), 1) -> 0
   // if it can be proven that no overflow can happen.
   if (TEI->getFieldIndex() == 1) {
@@ -1504,7 +1308,7 @@ shouldReplaceCallByContiguousArrayStorageAnyObject(SILFunction &F,
   if (!storageTy->is_ContiguousArrayStorage())
     return std::nullopt;
 
-  auto boundGenericTy = dyn_cast<BoundGenericType>(storageTy);
+  auto boundGenericTy = dyn_cast<NominalType>(storageTy);
   if (!boundGenericTy)
     return std::nullopt;
 
@@ -1519,7 +1323,7 @@ shouldReplaceCallByContiguousArrayStorageAnyObject(SILFunction &F,
     return std::nullopt;
 
   auto ty = genericArgs[0]->getCanonicalType();
-  if (!ty->getClassOrBoundGenericClass() && !ty->isObjCExistentialType())
+  if (!ty->getClassDecl() && !ty->isObjCExistentialType())
     return std::nullopt;
   // C++ foreign reference types have custom release/retain operations and are
   // not AnyObjects.
@@ -1528,8 +1332,8 @@ shouldReplaceCallByContiguousArrayStorageAnyObject(SILFunction &F,
 
   auto anyObjectTy = ctxt.getAnyObjectType();
   auto arrayStorageTy =
-      BoundGenericClassType::get(ctxt.get_ContiguousArrayStorageDecl(), nullptr,
-                                 {anyObjectTy})
+      ClassType::get(ctxt.get_ContiguousArrayStorageDecl(), nullptr,
+                     {anyObjectTy}, ctxt)
           ->getCanonicalType();
   return F.getTypeLowering(arrayStorageTy).getLoweredType();
 }
@@ -1567,12 +1371,13 @@ visitAllocRefDynamicInst(AllocRefDynamicInst *ARDI) {
     if (auto SelfTy = dyn_cast<DynamicSelfType>(InstanceTy))
       InstanceTy = SelfTy.getSelfType();
     auto SILInstanceTy = SILType::getPrimitiveObjectType(InstanceTy);
-    if (!SILInstanceTy.getClassOrBoundGenericClass())
+    if (!SILInstanceTy.getClassDecl())
       return nullptr;
 
     NewInst = Builder.createAllocRef(ARDI->getLoc(), SILInstanceTy,
                                      ARDI->isObjC(), ARDI->canAllocOnStack(),
                                      /*isBare=*/ false,
+                                     ARDI->isStackAllocationNested(),
                                      ARDI->getTailAllocatedTypes(),
                                      getCounts(ARDI));
 
@@ -1594,11 +1399,12 @@ visitAllocRefDynamicInst(AllocRefDynamicInst *ARDI) {
       if (auto SelfTy = dyn_cast<DynamicSelfType>(InstanceTy))
         InstanceTy = SelfTy.getSelfType();
       auto SILInstanceTy = SILType::getPrimitiveObjectType(InstanceTy);
-      if (!SILInstanceTy.getClassOrBoundGenericClass())
+      if (!SILInstanceTy.getClassDecl())
         return nullptr;
       NewInst = Builder.createAllocRef(ARDI->getLoc(), SILInstanceTy,
                                        ARDI->isObjC(), ARDI->canAllocOnStack(),
                                        /*isBare=*/ false,
+                                       ARDI->isStackAllocationNested(),
                                        ARDI->getTailAllocatedTypes(),
                                        getCounts(ARDI));
     }
@@ -1626,7 +1432,7 @@ visitAllocRefDynamicInst(AllocRefDynamicInst *ARDI) {
       return nullptr;
     NewInst = Builder.createAllocRef(
         ARDI->getLoc(), *instanceTy, ARDI->isObjC(), false,
-        /*isBare=*/ false,
+        /*isBare=*/ false, StackAllocationIsNested,
         ARDI->getTailAllocatedTypes(), getCounts(ARDI));
     NewInst = Builder.createUncheckedRefCast(ARDI->getLoc(), NewInst,
                                              ARDI->getType());
@@ -1711,32 +1517,13 @@ SILCombiner::visitDifferentiableFunctionExtractInst(DifferentiableFunctionExtrac
     if (!opTI->isABICompatibleWith(resTI, *DFEI->getFunction()).isCompatible())
       return nullptr;
 
-    std::tie(newValue, std::ignore) =
-      castValueToABICompatibleType(&Builder, parentTransform->getPassManager(),
-                                   DFEI->getLoc(),
-                                   newValue,
-                                   newValue->getType(), DFEI->getType(), {});
+    std::tie(newValue, std::ignore) = castValueToABICompatibleType(
+        &Builder, parentTransform->getPassManager(), DFEI->getLoc(), newValue,
+        newValue->getType(), DFEI->getType());
   }
 
   replaceInstUsesWith(*DFEI, newValue);
   return eraseInstFromFunction(*DFEI);
-}
-
-// Simplify `pack_length` with constant-length pack.
-//
-// Before:
-// %len = pack_length $Pack{Int, String, Float}
-//
-// After:
-// %len = integer_literal Builtin.Word, 3
-SILInstruction *SILCombiner::visitPackLengthInst(PackLengthInst *PLI) {
-  auto PackTy = PLI->getPackType();
-  if (!PackTy->containsPackExpansionType()) {
-    return Builder.createIntegerLiteral(PLI->getLoc(), PLI->getType(),
-                                        PackTy->getNumElements());
-  }
-
-  return nullptr;
 }
 
 // Simplify `pack_element_get` where the index is a `dynamic_pack_index` with
@@ -1779,42 +1566,6 @@ SILInstruction *SILCombiner::visitPackElementGetInst(PackElementGetInst *PEGI) {
 
   return Builder.createUncheckedAddrCast(
       PEGI->getLoc(), NewPEGI, PEGI->getElementType());
-}
-
-// Simplify `tuple_pack_element_addr` where the index is a `dynamic_pack_index`
-//with a constant operand.
-//
-// Before:
-// %idx = integer_literal Builtin.Word, N
-// %pack_idx = dynamic_pack_index %Pack{Int, String, Float}, %idx
-// %tuple_elt = tuple_pack_element_addr %tuple_value, %pack_idx, @element("...")
-//
-// After:
-// %concrete_elt = tuple_element_addr %tuple_value, N
-// %tuple_elt = unchecked_addr_cast %concrete_elt, @element("...")
-SILInstruction *
-SILCombiner::visitTuplePackElementAddrInst(TuplePackElementAddrInst *TPEAI) {
-  auto *DPII = dyn_cast<DynamicPackIndexInst>(TPEAI->getIndex());
-  if (DPII == nullptr)
-    return nullptr;
-
-  auto PackTy = DPII->getIndexedPackType();
-  if (PackTy->containsPackExpansionType())
-    return nullptr;
-
-  auto *Op = dyn_cast<IntegerLiteralInst>(DPII->getOperand());
-  if (Op == nullptr)
-    return nullptr;
-
-  if (Op->getValue().uge(PackTy->getNumElements()))
-    return nullptr;
-
-  unsigned Index = Op->getValue().getZExtValue();
-
-  auto *TEAI = Builder.createTupleElementAddr(
-      TPEAI->getLoc(), TPEAI->getTuple(), Index);
-  return Builder.createUncheckedAddrCast(
-      TPEAI->getLoc(), TEAI, TPEAI->getElementType());
 }
 
 // This is a hack. When optimizing a simple pack expansion expression which

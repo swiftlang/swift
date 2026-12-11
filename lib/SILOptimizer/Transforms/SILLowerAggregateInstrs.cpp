@@ -18,16 +18,11 @@
 //===----------------------------------------------------------------------===//
 
 #define DEBUG_TYPE "sil-lower-aggregate-instrs"
-#include "swift/Basic/Assertions.h"
-#include "swift/SIL/Projection.h"
 #include "swift/SIL/SILBuilder.h"
 #include "swift/SIL/SILInstruction.h"
-#include "swift/SIL/SILModule.h"
-#include "swift/SIL/SILVisitor.h"
 #include "swift/SIL/TypeLowering.h"
 #include "swift/SILOptimizer/PassManager/Passes.h"
 #include "swift/SILOptimizer/PassManager/Transforms.h"
-#include "swift/SILOptimizer/Utils/InstOptUtils.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
@@ -216,9 +211,8 @@ static bool expandReleaseValue(ReleaseValueInst *rvi) {
 
   // If we have an address only type, do nothing.
   SILType type = value->getType();
-  assert(!SILModuleConventions(fn->getModule()).useLoweredAddresses() ||
-         type.isLoadable(*fn) &&
-             "release_value should never be called on a non-loadable type.");
+  assert(type.isLoadableOrOpaque(*fn) &&
+          "release_value should never be called on a non-loadable type.");
 
   if (!shouldExpandShim(fn, type.getObjectType()))
     return false;
@@ -243,9 +237,8 @@ static bool expandRetainValue(RetainValueInst *rvi) {
 
   // If we have an address only type, do nothing.
   SILType type = value->getType();
-  assert(!SILModuleConventions(fn->getModule()).useLoweredAddresses() ||
-         type.isLoadable(*fn) &&
-             "Copy Value can only be called on loadable types.");
+  assert(type.isLoadableOrOpaque(*fn) &&
+          "Copy Value can only be called on loadable types.");
 
   if (!shouldExpandShim(fn, type.getObjectType()))
     return false;
@@ -322,6 +315,10 @@ class SILLowerAggregate : public SILFunctionTransform {
   /// The entry point to the transformation.
   void run() override {
     SILFunction *f = getFunction();
+
+    if (f->hasOwnership())
+      return;
+
     LLVM_DEBUG(llvm::dbgs() << "***** LowerAggregate on function: "
                             << f->getName() << " *****\n");
     bool changed = processFunction(*f);

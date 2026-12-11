@@ -6,6 +6,8 @@
 # See http://swift.org/LICENSE.txt for license information
 # See http://swift.org/CONTRIBUTORS.txt for Swift project authors
 
+include(SwiftUtils)
+
 # Following function are needed as a workaround until it's possible to compile
 # swift code with cmake's builtin swift support.
 
@@ -68,18 +70,6 @@ set(SWIFT_COMPILER_SOURCES_SDK_FLAGS_default)
 if(SWIFT_HOST_VARIANT_SDK IN_LIST SWIFT_DARWIN_PLATFORMS)
   set(sdk_path "${SWIFT_SDK_${SWIFT_HOST_VARIANT_SDK}_ARCH_${SWIFT_HOST_VARIANT_ARCH}_PATH}")
   list(APPEND SWIFT_COMPILER_SOURCES_SDK_FLAGS_default "-sdk" "${sdk_path}")
-  if(NOT EXISTS "${sdk_path}/usr/include/c++")
-    # Darwin SDKs in Xcode 12 or older do not include libc++, which prevents clang from finding libc++ when invoked
-    # from ClangImporter. This results in build errors. To workaround this, let's explicitly pass the path to libc++
-    # to clang.
-    message(WARNING "Building with an outdated Darwin SDK: libc++ missing from the ${SWIFT_HOST_VARIANT_SDK} SDK. Will use libc++ from the toolchain.")
-    get_filename_component(absolute_libcxx_path "${CMAKE_C_COMPILER}/../../include/c++/v1" REALPATH)
-    if (EXISTS "${absolute_libcxx_path}")
-      list(APPEND SWIFT_COMPILER_SOURCES_SDK_FLAGS_default "-Xcc" "-isystem" "-Xcc" "${absolute_libcxx_path}")
-    else()
-      message(ERROR "libc++ not found in the toolchain.")
-    endif()
-  endif()
 elseif(BOOTSTRAPPING_MODE STREQUAL "CROSSCOMPILE")
   list(APPEND SWIFT_COMPILER_SOURCES_SDK_FLAGS_default "-sdk" "${SWIFT_SDK_${SWIFT_HOST_VARIANT_SDK}_ARCH_${SWIFT_HOST_VARIANT_ARCH}_PATH}")
 endif()
@@ -107,6 +97,25 @@ function(add_swift_compiler_modules_library name)
       "-Xcc" "-DCOMPILED_WITH_SWIFT" "-Xcc" "-DSWIFT_TARGET"
       "-Xcc" "-UIBOutlet" "-Xcc" "-UIBAction" "-Xcc" "-UIBInspectable")
 
+  if(SWIFT_CACHING_BUILD AND BOOTSTRAPPING_MODE STREQUAL "HOSTTOOLS")
+    swift_append_caching_compile_flags(swift_compile_options)
+  endif()
+
+  # Pass the declared C++ stdlib for swift's internal clang.
+  set(swift_compile_cxx_flags ${CMAKE_CXX_FLAGS})
+  separate_arguments(swift_compile_cxx_flags)
+  foreach(cxx_flag ${swift_compile_cxx_flags})
+    if (cxx_flag MATCHES "^-stdlib=")
+      list(APPEND swift_compile_options "-Xcc" ${cxx_flag})
+      break()
+    endif()
+  endforeach()
+
+  # FIXME: forward the C++ targets' other MSVC definitions here too, not just this one.
+  if(MSVC AND NOT LLVM_ENABLE_EH)
+    list(APPEND swift_compile_options "-Xcc" "-D_HAS_EXCEPTIONS=0")
+  endif()
+
   if (NOT BOOTSTRAPPING_MODE STREQUAL "HOSTTOOLS")
     if(SWIFT_MIN_RUNTIME_VERSION)
       list(APPEND swift_compile_options
@@ -121,10 +130,19 @@ function(add_swift_compiler_modules_library name)
     list(APPEND swift_compile_options "-Xfrontend" "-cxx-interop-use-opaque-pointer-for-moveonly")
   endif()
 
-  if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+  is_build_type_with_debuginfo("${CMAKE_BUILD_TYPE}" debug)
+  if (debug)
     list(APPEND swift_compile_options "-g")
-  else()
-    list(APPEND swift_compile_options "-O" "-cross-module-optimization")
+  endif()
+
+  is_build_type_optimized("${CMAKE_BUILD_TYPE}" optimized)
+  if (optimized)
+    if("${CMAKE_BUILD_TYPE}" STREQUAL "MinSizeRel")
+      list(APPEND swift_compile_options "-Osize")
+    else()
+      list(APPEND swift_compile_options "-O")
+    endif()
+    list(APPEND swift_compile_options "-cross-module-optimization")
   endif()
 
   if(LLVM_ENABLE_ASSERTIONS)
@@ -137,9 +155,30 @@ function(add_swift_compiler_modules_library name)
     list(APPEND swift_compile_options "-Xcc" "-DPURE_BRIDGING_MODE")
   endif()
 
-  if(NOT SWIFT_STDLIB_SUPPORT_BACK_DEPLOYMENT)
+  # LLVM_VERSION_MAJOR for Swift sources in the compiler, should they ever
+  # need it.
+  foreach(condition ${SWIFT_LLVM_VERSION_MAJOR_CONDITIONS})
+    list(APPEND swift_compile_options "-D${condition}")
+  endforeach()
+
+  if(DEFINED SWIFT_STDLIB_SUPPORT_BACK_DEPLOYMENT AND NOT SWIFT_STDLIB_SUPPORT_BACK_DEPLOYMENT)
     list(APPEND swift_compile_options "-Xfrontend" "-disable-legacy-type-info")
   endif()
+
+  # NOTE: We deliberately do NOT pass -index-store-path here.
+  # add_swift_compiler_modules_library invokes swiftc as
+  #   swiftc -wmo -c -o ${module}.o source1.swift source2.swift ...
+  # i.e. WMO with a single merged object output for many input source files.
+  # The Swift indexer walks every SourceFile in the module and expects an
+  # index-unit-output token per source (IndexRecord.cpp's
+  # error_index_inputs_more_than_outputs), but in WMO+single-output mode
+  # only the last input "produces a main output" so only one token is
+  # available - swiftc emits "index output filenames do not match input
+  # source files" and fails. FrontendTool.cpp:2379 has a FIXME calling out
+  # this exact limitation. Until that FIXME is resolved (or the
+  # SwiftCompilerSources build switches to per-source outputs via an
+  # output-file-map), the libswift compiler modules cannot be added to the
+  # IndexStore from this build path.
 
   get_bootstrapping_path(build_dir ${CMAKE_CURRENT_BINARY_DIR} "${ALS_BOOTSTRAPPING}")
 
@@ -166,16 +205,14 @@ function(add_swift_compiler_modules_library name)
   # under `include/swift`. These are either located next to the compiler (in case of open source toolchains) or
   # in the SDK (in case a Swift compiler from Xcode)
   get_filename_component(swift_exec_bin_dir ${ALS_SWIFT_EXEC} DIRECTORY)
+  # The host toolchain's lib/ when it's added to the search paths below.
+  set(host_toolchain_lib_dir "")
 
   if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
     list(APPEND swift_compile_options "-static")
     list(APPEND sdk_option "-sdk" "${SWIFT_PATH_TO_SWIFT_SDK}")
     # For "swift/shims/*.h".
     list(APPEND sdk_option "-I" "${SWIFT_PATH_TO_SWIFT_SDK}/usr/lib")
-
-    # Workaround a crash in the LoadableByAddress pass
-    # https://github.com/apple/swift/issues/73254
-    list(APPEND swift_compile_options "-Xllvm" "-sil-disable-pass=loadable-address")
 
     # MSVC 14.40 (VS 17.10, MSVC_VERSION 1940) added a requirement for Clang 17 or higher.
     # Swift 6.0 is the first version to include Clang 17.
@@ -195,8 +232,49 @@ function(add_swift_compiler_modules_library name)
 
     # Workaround for https://github.com/swiftlang/llvm-project/issues/7172
     list(APPEND swift_compile_options "-Xcc" "-Xclang" "-Xcc" "-fmodule-format=raw")
+
+    # When LLVM is built as a DLL with clang-cl, its libraries are compiled with
+    # `/Zc:dllexportInlines-` (see `llvm_add_library` in AddLLVM.cmake). The
+    # C++ headers imported into Swift modules must be parsed with the same
+    # setting, otherwise the importer emits dllimport references to inline
+    # members that LLVM.dll does not export. `-fno-dllexport-inlines` is the
+    # cc1 spelling of that flag.
+    if(LLVM_BUILD_LLVM_DYLIB AND NOT LLVM_DYLIB_EXPORT_INLINES AND
+       MSVC AND CMAKE_CXX_COMPILER_ID MATCHES Clang)
+      list(APPEND swift_compile_options "-Xcc" "-Xclang" "-Xcc" "-fno-dllexport-inlines")
+    endif()
+
+  elseif(swift_exec_bin_dir MATCHES ".*/swiftly/bin")
+    # Detect and handle swiftly-managed hosts.
+    execute_process(COMMAND swiftly use --print-location
+      OUTPUT_VARIABLE swiftly_dir
+      ERROR_VARIABLE err)
+    if(err)
+      message(SEND_ERROR "Failed to find swiftly Swift compiler")
+    endif()
+    string(STRIP "${swiftly_dir}" swiftly_dir)
+
+    list(APPEND sdk_option "-I" "${swiftly_dir}/usr/lib" "-I" "${swiftly_dir}/usr/lib")
+    set(host_toolchain_lib_dir "${swiftly_dir}/usr/lib")
+  elseif(SWIFT_HOST_VARIANT_SDK STREQUAL "EMSCRIPTEN")
+    list(APPEND sdk_option "-I" "${SWIFT_PATH_TO_SWIFT_SDK}/lib")
   else()
     list(APPEND sdk_option "-I" "${swift_exec_bin_dir}/../lib" "-I" "${sdk_path}/usr/lib")
+    set(host_toolchain_lib_dir "${swift_exec_bin_dir}/../lib")
+  endif()
+
+  # Subdirectory search over the host toolchain's lib/ finds the SwiftShims
+  # parent module maps in both swift/ and swift_static/ and redefines the
+  # module. Toolchains that have the parent module map don't need the search;
+  # older ones still rely on it. Darwin's driver already disables it.
+  if(NOT SWIFT_HOST_VARIANT_SDK IN_LIST SWIFT_DARWIN_PLATFORMS AND
+     host_toolchain_lib_dir AND
+     EXISTS "${host_toolchain_lib_dir}/swift/module.modulemap")
+    swift_supports_compiler_arguments(SWIFT_SUPPORTS_NO_MODULEMAP_SUBDIR_SEARCH
+      -Xcc -fno-modulemap-allow-subdirectory-search)
+    if(SWIFT_SUPPORTS_NO_MODULEMAP_SUBDIR_SEARCH)
+      list(APPEND swift_compile_options "-Xcc" "-fno-modulemap-allow-subdirectory-search")
+    endif()
   endif()
 
   set(all_obj_files)
@@ -272,7 +350,11 @@ function(add_swift_compiler_modules_library name)
       COMMENT "Building swift module ${module}")
 
     if(BOOTSTRAPPING_MODE STREQUAL "CROSSCOMPILE")
-      add_dependencies(${dep_target} swift-stdlib-${SWIFT_SDK_${SWIFT_HOST_VARIANT_SDK}_LIB_SUBDIR}-${SWIFT_HOST_VARIANT_ARCH})
+      # The swift-stdlib target is absent when building against a prebuilt target
+      # stdlib (e.g. a wasm host), so only add the ordering dependency if it exists.
+      if(TARGET swift-stdlib-${SWIFT_SDK_${SWIFT_HOST_VARIANT_SDK}_LIB_SUBDIR}-${SWIFT_HOST_VARIANT_ARCH})
+        add_dependencies(${dep_target} swift-stdlib-${SWIFT_SDK_${SWIFT_HOST_VARIANT_SDK}_LIB_SUBDIR}-${SWIFT_HOST_VARIANT_ARCH})
+      endif()
     endif()
     set("${module}_dep_target" ${dep_target})
     set(all_module_targets ${all_module_targets} ${dep_target})
@@ -328,7 +410,7 @@ else()
         message(FATAL_ERROR "The Swift compiler (${CMAKE_Swift_COMPILER}) differs from the Swift compiler in SWIFT_NATIVE_SWIFT_TOOLS_PATH (${SWIFT_NATIVE_SWIFT_TOOLS_PATH}/swiftc).")
       endif()
 
-      set(min_supported_swift_version 5.9)
+      set(min_supported_swift_version 6.2)
       if(CMAKE_Swift_COMPILER_VERSION VERSION_LESS "${min_supported_swift_version}")
         message(FATAL_ERROR
             "Outdated Swift compiler: building with host tools requires Swift ${min_supported_swift_version} or newer. "

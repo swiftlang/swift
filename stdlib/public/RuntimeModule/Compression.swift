@@ -27,17 +27,20 @@
 
 import Swift
 
-#if os(macOS) || os(iOS) || os(tvOS) || os(watchOS)
+#if os(anyAppleOS)
 internal import Darwin
 #elseif os(Windows)
 internal import ucrt
+internal import WinSDK
 #elseif canImport(Glibc)
 internal import Glibc
 #elseif canImport(Musl)
 internal import Musl
+#elseif canImport(Android)
+internal import Android
 #endif
-internal import BacktracingImpl.CompressionLibs
-internal import BacktracingImpl.ImageFormats.Elf
+@_implementationOnly import BacktracingImpl.CompressionLibs
+@_implementationOnly import BacktracingImpl.ImageFormats.Elf
 
 enum CompressedImageSourceError: Error {
   case unboundedImageSource
@@ -51,6 +54,9 @@ enum CompressedImageSourceError: Error {
 let zlib_stream_init = swift.runtime.zlib_stream_init
 let lzma_stream_init = swift.runtime.lzma_stream_init
 
+/// The maximum size of blob we're prepared to decompress
+fileprivate let maxUncompressedSize = 1 << 30 // 1GB
+
 // .. CompressedStream .........................................................
 
 protocol CompressedStream {
@@ -63,7 +69,7 @@ protocol CompressedStream {
 
 // .. Compression library bindings .............................................
 
-#if os(macOS) || os(iOS) || os(tvOS) || os(watchOS)
+#if os(anyAppleOS)
 private var lzmaHandle = dlopen("liblzma.dylib", RTLD_LAZY)
 private var zlibHandle = dlopen("libz.dylib", RTLD_LAZY)
 private var zstdHandle = dlopen("libzstd.dylib", RTLD_LAZY)
@@ -71,16 +77,33 @@ private var zstdHandle = dlopen("libzstd.dylib", RTLD_LAZY)
 private var lzmaHandle = dlopen("liblzma.so.5", RTLD_LAZY)
 private var zlibHandle = dlopen("libz.so.1", RTLD_LAZY)
 private var zstdHandle = dlopen("libzstd.so.1", RTLD_LAZY)
+#elseif os(Android)
+// Android libraries have no version in their names.  An app can open only
+// libz.so, which is part of the NDK; liblzma.so and libzstd.so may be missing.
+private var lzmaHandle = dlopen("liblzma.so", RTLD_LAZY)
+private var zlibHandle = dlopen("libz.so", RTLD_LAZY)
+private var zstdHandle = dlopen("libzstd.so", RTLD_LAZY)
 #elseif os(Windows)
-// ###TODO
+private var lzmaHandle = LoadLibraryA("liblzma.dll")
+private var zlibHandle = LoadLibraryA("zlib1.dll")
+private var zstdHandle = LoadLibraryA("libzstd.dll")
 #endif
 
+#if os(Windows)
+private func symbol<T>(_ handle: HMODULE?, _ name: String) -> T? {
+  guard let handle = handle, let result = GetProcAddress(handle, name) else {
+    return nil
+  }
+  return unsafeBitCast(result, to: T.self)
+}
+#else
 private func symbol<T>(_ handle: UnsafeMutableRawPointer?, _ name: String) -> T? {
   guard let handle = handle, let result = dlsym(handle, name) else {
     return nil
   }
   return unsafeBitCast(result, to: T.self)
 }
+#endif
 
 private enum Sym {
   static let lzma_stream_decoder: (
@@ -178,7 +201,7 @@ struct ZLibStream: CompressedStream {
 
       if ret == Z_STREAM_END {
         _ = try output(outputBufferSize - UInt(stream.avail_out), true)
-        return stream.total_out
+        return UInt(stream.total_out)
       }
 
       if ret != Z_OK {
@@ -241,6 +264,7 @@ struct ZStdStream: CompressedStream {
       let ret = Sym.ZSTD_decompressStream!(stream, &outBuffer, &inBuffer)
 
       if ret == 0 {
+        totalOutput += UInt(outBuffer.pos)
         _ = try output(UInt(outBuffer.pos), true)
         return totalOutput
       }
@@ -318,6 +342,7 @@ struct LZMAStream: CompressedStream {
 
 // .. Image Sources ............................................................
 
+@available(BacktracingDT 6.2, *)
 fileprivate func decompress<S: CompressedStream>(
   stream: S,
   source: ImageSource,
@@ -343,6 +368,7 @@ fileprivate func decompress<S: CompressedStream>(
   output.used(bytes: Int(totalBytes))
 }
 
+@available(BacktracingDT 6.2, *)
 fileprivate func decompressChunked<S: CompressedStream>(
   stream: S,
   source: ImageSource,
@@ -377,6 +403,7 @@ fileprivate func decompressChunked<S: CompressedStream>(
   )
 }
 
+@available(BacktracingDT 6.2, *)
 extension ImageSource {
   @_specialize(kind: full, where Traits == Elf32Traits)
   @_specialize(kind: full, where Traits == Elf64Traits)
@@ -395,9 +422,12 @@ extension ImageSource {
         chdr = rawChdr
     }
 
-    let uncompressedSize = UInt(chdr.ch_size)
+    guard let uncompressedSize = Int(exactly: chdr.ch_size),
+          uncompressedSize <= maxUncompressedSize else {
+      throw CompressedImageSourceError.badCompressedData
+    }
 
-    self.init(capacity: Int(uncompressedSize), isMappedImage: false, path: nil)
+    self.init(capacity: uncompressedSize, isMappedImage: false, path: nil)
 
     switch chdr.ch_type {
       case .ELFCOMPRESS_ZLIB:
@@ -430,7 +460,12 @@ extension ImageSource {
         throw CompressedImageSourceError.badCompressedData
     }
 
-    self.init(capacity: Int(uncompressedSize), isMappedImage: false, path: nil)
+    guard let uncompressed = Int(exactly: uncompressedSize),
+          uncompressed <= maxUncompressedSize else {
+      throw CompressedImageSourceError.badCompressedData
+    }
+
+    self.init(capacity: uncompressed, isMappedImage: false, path: nil)
 
     try decompress(stream: ZLibStream(),
                    source: source, offset: 12,

@@ -106,9 +106,11 @@ public:
     if (asDerived().shouldVisitRequirementSignatureOnly())
       return;
 
-    // Visit the witnesses for the direct members of a protocol.
-    for (Decl *member : protocol->getMembers()) {
-      ASTVisitor<T>::visit(member);
+    // Visit the witnesses for the ABI members of a protocol, including those
+    // introduced by freestanding declaration macro expansions.
+    for (Decl *member : protocol->getABIMembers()) {
+      if (member->isAvailableDuringLowering())
+        ASTVisitor<T>::visit(member);
     }
   }
 
@@ -168,6 +170,10 @@ public:
     // We don't care about these by themselves for witnesses.
   }
 
+  void visitMacroExpansionDecl(MacroExpansionDecl *) {
+    // The expanded declarations are visited through getABIMembers().
+  }
+
   void visitPatternBindingDecl(PatternBindingDecl *pbd) {
     // We only care about the contained VarDecls.
   }
@@ -197,12 +203,10 @@ private:
     if (!AFD)
       return;
 
-    auto thunk = AFD->getDistributedThunk();
-    if (!thunk)
+    if (!AFD->getDistributedThunk())
       return;
 
-    SILDeclRef declRef(thunk, kind);
-    asDerived().addMethod(declRef.asDistributed());
+    asDerived().addMethod(SILDeclRef(AFD, kind).getDistributedThunkDeclRef());
   }
 };
 

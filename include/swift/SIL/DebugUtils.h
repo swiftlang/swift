@@ -45,24 +45,6 @@ namespace swift {
 
 class SILInstruction;
 
-/// Deletes all of the debug instructions that use \p value.
-inline void deleteAllDebugUses(SILValue value) {
-  for (auto ui = value->use_begin(), ue = value->use_end(); ui != ue;) {
-    auto *inst = ui->getUser();
-    ++ui;
-    if (inst->isDebugInstruction()) {
-      inst->eraseFromParent();
-    }
-  }
-}
-
-/// Deletes all of the debug uses of any result of \p inst.
-inline void deleteAllDebugUses(SILInstruction *inst) {
-  for (SILValue v : inst->getResults()) {
-    deleteAllDebugUses(v);
-  }
-}
-
 /// This iterator filters out any debug (or non-debug) instructions from a range
 /// of uses, provided by the underlying ValueBaseUseIterator.
 /// If \p nonDebugInsts is true, then the iterator provides a view to all non-
@@ -204,43 +186,21 @@ inline Operand *getAnyDebugUse(SILValue value) {
   return *ii;
 }
 
-/// Erases the instruction \p I from it's parent block and deletes it, including
-/// all debug instructions which use \p I.
-/// Precondition: The instruction may only have debug instructions as uses.
-/// If the iterator \p InstIter references any deleted instruction, it is
-/// incremented.
-///
-/// \p callBack will be invoked before each instruction is deleted. \p callBack
-/// is not responsible for deleting the instruction because this utility
-/// unconditionally deletes the \p I and its debug users.
-///
-/// Returns an iterator to the next non-deleted instruction after \p I.
-inline SILBasicBlock::iterator eraseFromParentWithDebugInsts(
-    SILInstruction *I, llvm::function_ref<void(SILInstruction *)> callBack =
-                           [](SILInstruction *) {}) {
+/// Drops all of the debug uses of \p value.
+/// Unlike deleteAllDebugUses, this preserves the debug_value instruction
+/// but replaces its operand with undef and strips non-fragment DIExpr parts.
+/// Use this when salvage has NOT already created a replacement debug_value.
+inline void killAllDebugUses(SILValue value) {
+  while (Operand *use = getAnyDebugUse(value)) {
+    cast<DebugValueInst>(use->getUser())->killOperand(use->getOperandNumber());
+  }
+}
 
-  auto nextII = std::next(I->getIterator());
-
-  auto results = I->getResults();
-
-  bool foundAny;
-  do {
-    foundAny = false;
-    for (auto result : results) {
-      while (!result->use_empty()) {
-        foundAny = true;
-        auto *User = result->use_begin()->getUser();
-        assert(User->isDebugInstruction());
-        if (nextII == User->getIterator())
-          nextII++;
-        callBack(User);
-        User->eraseFromParent();
-      }
-    }
-  } while (foundAny);
-
-  I->eraseFromParent();
-  return nextII;
+/// Drops all of the debug uses of any result of \p inst.
+inline void killAllDebugUses(SILInstruction *inst) {
+  for (SILValue v : inst->getResults()) {
+    killAllDebugUses(v);
+  }
 }
 
 /// Return true if the def-use graph rooted at \p V contains any non-debug,
@@ -459,6 +419,23 @@ struct DebugVarCarryingInst : VarDeclCarryingInst {
     llvm_unreachable("covered switch");
   }
 
+  /// Like getVarInfo, but always includes the variable type.
+  /// For DebugValueInst, delegates to its getCompleteVarInfo().
+  /// For AllocStack/AllocBox, fills in the type from the element/address type.
+  std::optional<SILDebugVariable> getCompleteVarInfo() const {
+    switch (getKind()) {
+    case Kind::Invalid:
+      llvm_unreachable("Invalid?!");
+    case Kind::DebugValue:
+      return cast<DebugValueInst>(**this)->getCompleteVarInfo();
+    case Kind::AllocStack:
+      return cast<AllocStackInst>(**this)->getVarInfo(/*complete*/ true);
+    case Kind::AllocBox:
+      return cast<AllocBoxInst>(**this)->getVarInfo(/*complete*/ true);
+    }
+    llvm_unreachable("covered switch");
+  }
+
   void setDebugVarScope(const SILDebugScope *NewDS) {
     switch (getKind()) {
     case Kind::Invalid:
@@ -502,6 +479,22 @@ struct DebugVarCarryingInst : VarDeclCarryingInst {
     case Kind::AllocBox:
       return cast<AllocBoxInst>(**this)->usesMoveableValueDebugInfo();
     }
+    llvm_unreachable("covered switch");
+  }
+  
+  /// Returns true if this DebugVarCarryingInst is a `debug_value`
+  /// with a reconstruction block.
+  bool hasDebugReconstructionBlock() const {
+    switch (getKind()) {
+    case Kind::Invalid:
+      llvm_unreachable("Invalid?!");
+    case Kind::DebugValue:
+      return cast<DebugValueInst>(**this)->getDebugReconstructionBlock();
+    case Kind::AllocStack:
+    case Kind::AllocBox:
+      return false;
+    }
+    llvm_unreachable("covered switch");
   }
 
   /// If we are attempting to create a "debug_value" clone of this debug var
@@ -515,12 +508,13 @@ struct DebugVarCarryingInst : VarDeclCarryingInst {
     case Kind::Invalid:
       llvm_unreachable("Invalid?!");
     case Kind::DebugValue:
-      return cast<DebugValueInst>(**this)->getOperand();
+      return cast<DebugValueInst>(**this)->getSingleOperand();
     case Kind::AllocStack:
       return cast<AllocStackInst>(**this);
     case Kind::AllocBox:
       return cast<AllocBoxInst>(**this);
     }
+    llvm_unreachable("covered switch");
   }
 
   /// If \p value is an alloc_stack, alloc_box use that. Otherwise, see if \p

@@ -26,8 +26,10 @@ struct Base {
       __attribute__((swift_attr("import_unsafe"))) {
     return "Base::rvalueThisInBase";
   }
-  // TODO: if these are unnamed we hit an (unrelated) SILGen bug. Same for
-  // subscripts.
+  inline void refQualifierOverloads() & {}
+  inline void refQualifierOverloads() const & {}
+  inline void refQualifierOverloads() && {}
+  inline void refQualifierOverloads() const && {}
   inline const char *takesArgsInBase(int a, int b, int c) const
       __attribute__((swift_attr("import_unsafe"))) {
     return "Base::takesArgsInBase";
@@ -159,3 +161,32 @@ class CopyTrackedDerivedDerivedClass: public NonEmptyBase, public CopyTrackedDer
 public:
     CopyTrackedDerivedDerivedClass(int x) : CopyTrackedDerivedClass(x) {}
 };
+
+inline int freeFuncRenamedToInit() __attribute__((swift_name("init()"))) {
+  return 42;
+}
+// expected-warning@-3 {{ignoring swift_name attribute 'init()'; 'freeFuncRenamedToInit' cannot be imported as an initializer}}
+// expected-note@-4 {{use backticks (e.g. 'swift_name("`init`(...)")')}}
+
+struct UnnamedParams {
+  int takesUnnamed(int, bool, int *, const NonTrivial &, int &) const {
+    return 1;
+  }
+  int unnamedWithDefault(int = 7) const { return 2; }
+  int operator[](int) const { return 3; }
+  int operator()(int) const { return 4; }
+};
+
+struct DerivedFromUnnamedParams : UnnamedParams {};
+
+struct __attribute__((swift_attr("~Copyable"))) NonCopyableArg {
+  NonCopyableArg(int x) : x(x) {}
+  NonCopyableArg(NonCopyableArg &&) = default;
+  int x;
+};
+
+struct RvalueRefParams {
+  int takesRvalueRef(NonCopyableArg &&p, int a) const { return p.x + a; }
+};
+
+struct DerivedFromRvalueRefParams : RvalueRefParams {};

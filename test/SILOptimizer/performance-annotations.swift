@@ -1,6 +1,6 @@
-// RUN: %target-swift-frontend -parse-as-library -disable-availability-checking -enable-experimental-feature RawLayout -import-objc-header %S/Inputs/perf-annotations.h -emit-sil %s -o /dev/null -verify
+// RUN: %target-swift-frontend -parse-as-library -target %target-swift-5.1-abi-triple -enable-experimental-feature RawLayout -import-objc-header %S/Inputs/perf-annotations.h -emit-sil %s -o /dev/null -verify
+// RUN: %if swift_feature_OnceFunctions %{ %target-swift-frontend -parse-as-library -target %target-swift-5.1-abi-triple -enable-experimental-feature RawLayout -enable-experimental-feature OnceFunctions -D ONCE_FUNCTIONS -import-objc-header %S/Inputs/perf-annotations.h -emit-sil %s -o /dev/null -verify -verify-additional-prefix once- %}
 
-// REQUIRES: swift_in_compiler
 // REQUIRES: optimized_stdlib
 // REQUIRES: swift_feature_RawLayout
 
@@ -22,7 +22,7 @@ struct Str : P {
     return a + x
   }
 
-  static let s = 27
+  static let s = 27 << 0
   static var s2 = 10 + s
   static var s3 = initFunc() // expected-error {{global/static variable initialization can cause locking}}
 }
@@ -605,3 +605,51 @@ extension G where T == Int {
     }
   }
 }
+
+@_noAllocation
+func testUntypedDeallocation(_ p: UnsafeMutableRawPointer) {
+    p.deallocate() // expected-error {{this code pattern can cause a deallocation}}
+}
+
+#if ONCE_FUNCTIONS
+@inline(__always)
+func callOnce(_ body: @once () -> Int) -> Int {
+  body()
+}
+
+@_transparent
+func and(_ lhs: Bool, _ rhs: @autoclosure @callable(once) () -> Bool) -> Bool {
+  lhs ? rhs() : false
+}
+
+@_noLocks
+func testOnceClosure(_ x: Int) -> Int {
+  callOnce { x &+ 1 }
+}
+
+@_noAllocation
+func testAllocatingOnceClosure(_ x: Int) -> Int {
+  callOnce { // expected-once-note {{called from here}}
+    _ = H() // expected-once-error {{Using type 'H' can cause metadata allocation or locks}}
+    return x
+  }
+}
+
+// The closure is never formed once `and` is inlined, so dropping it doesn't
+// release a context.
+@_noLocks
+func testDroppedAtMostOnceClosure(_ x: Int, _ y: Int) -> Bool {
+  and(x > 0, y > 0)
+}
+
+@inline(never)
+func dropAtMostOnce(_ body: @callable(once) () -> Bool) -> Bool {
+  false
+} // expected-once-error {{ending the lifetime of a value of type '@noescape @callable(once) @callee_owned () -> Bool' can cause a deallocation}}
+
+// Dropping a closure that's formed releases its context.
+@_noLocks
+func testDroppedAtMostOnceClosureInCallee(_ x: Int) -> Bool {
+  dropAtMostOnce { x > 0 } // expected-once-note {{called from here}}
+}
+#endif

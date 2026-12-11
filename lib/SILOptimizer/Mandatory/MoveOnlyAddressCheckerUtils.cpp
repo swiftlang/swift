@@ -224,18 +224,14 @@
 
 #define DEBUG_TYPE "sil-move-only-checker"
 
-#include "swift/AST/AccessScope.h"
-#include "swift/AST/DiagnosticEngine.h"
-#include "swift/AST/DiagnosticsSIL.h"
 #include "swift/AST/SemanticAttrs.h"
 #include "swift/Basic/Assertions.h"
-#include "swift/Basic/Debug.h"
 #include "swift/Basic/Defer.h"
 #include "swift/Basic/FrozenMultiMap.h"
 #include "swift/Basic/SmallBitVector.h"
+#include "swift/ClangImporter/ClangImporter.h"
 #include "swift/SIL/ApplySite.h"
 #include "swift/SIL/BasicBlockBits.h"
-#include "swift/SIL/BasicBlockData.h"
 #include "swift/SIL/BasicBlockDatastructures.h"
 #include "swift/SIL/BasicBlockUtils.h"
 #include "swift/SIL/Consumption.h"
@@ -243,8 +239,9 @@
 #include "swift/SIL/FieldSensitivePrunedLiveness.h"
 #include "swift/SIL/InstructionUtils.h"
 #include "swift/SIL/MemAccessUtils.h"
-#include "swift/SIL/OSSALifetimeCompletion.h"
+#include "swift/SIL/OSSACompleteLifetime.h"
 #include "swift/SIL/OwnershipUtils.h"
+#include "swift/SIL/Projection.h"
 #include "swift/SIL/PrunedLiveness.h"
 #include "swift/SIL/SILArgument.h"
 #include "swift/SIL/SILArgumentConvention.h"
@@ -254,17 +251,15 @@
 #include "swift/SIL/SILInstruction.h"
 #include "swift/SIL/SILUndef.h"
 #include "swift/SIL/SILValue.h"
-#include "swift/SILOptimizer/Analysis/ClosureScope.h"
 #include "swift/SILOptimizer/Analysis/DeadEndBlocksAnalysis.h"
 #include "swift/SILOptimizer/Analysis/DominanceAnalysis.h"
 #include "swift/SILOptimizer/Analysis/NonLocalAccessBlockAnalysis.h"
 #include "swift/SILOptimizer/PassManager/Transforms.h"
-#include "swift/SILOptimizer/Utils/CanonicalizeOSSALifetime.h"
 #include "swift/SILOptimizer/Utils/InstructionDeleter.h"
+#include "swift/SILOptimizer/Utils/OSSACanonicalizeOwned.h"
+#include "clang/AST/DeclCXX.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
-#include "llvm/ADT/PointerIntPair.h"
-#include "llvm/ADT/PointerUnion.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -316,6 +311,8 @@ static void insertDebugValueBefore(SILInstruction *insertPt,
   if (!debugVar) {
     return;
   }
+  ASSERT(!debugVar.hasDebugReconstructionBlock() &&
+         "Unexpected debug reconstruction block in Mandatory Pass");
   auto varInfo = debugVar.getVarInfo();
   if (!varInfo) {
     return;
@@ -323,7 +320,7 @@ static void insertDebugValueBefore(SILInstruction *insertPt,
   SILBuilderWithScope debugInfoBuilder(insertPt);
   debugInfoBuilder.setCurrentDebugScope(debugVar->getDebugScope());
   debugInfoBuilder.createDebugValue(debugVar->getLoc(), operand(), *varInfo,
-                                    DontPoisonRefs, UsesMoveableValueDebugInfo);
+                                    UsesMoveableValueDebugInfo);
 }
 
 static void convertMemoryReinitToInitForm(SILInstruction *memInst,
@@ -355,22 +352,60 @@ static void convertMemoryReinitToInitForm(SILInstruction *memInst,
 
 /// Is this a reinit instruction that we know how to convert into its init form.
 static bool isReinitToInitConvertibleInst(SILInstruction *memInst) {
+  SILValue dest;
   switch (memInst->getKind()) {
   default:
     return false;
 
   case SILInstructionKind::CopyAddrInst: {
     auto *cai = cast<CopyAddrInst>(memInst);
-    return !cai->isInitializationOfDest();
+    if (cai->isInitializationOfDest())
+      return false;
+    dest = cai->getDest();
+    break;
   }
   case SILInstructionKind::StoreInst: {
     auto *si = cast<StoreInst>(memInst);
-    return si->getOwnershipQualifier() == StoreOwnershipQualifier::Assign;
+    if (si->getOwnershipQualifier() != StoreOwnershipQualifier::Assign)
+      return false;
+    dest = si->getDest();
+    break;
   }
   }
+
+  // If the store's destination is a begin_access, the reinit can only be
+  // converted into an init if the access exists solely to host this reinit.
+  // When the store is converted to an init, then the begin_access is
+  // considered the beginning of that reinitialization. A destroy_addres can
+  // then be inserted before the access to compensate for the reinit
+  // conversion. If, however, the access includes other reads, then we cannot
+  // hoist the destroy_addr out of the access scope.
+  if (auto *bai = dyn_cast<BeginAccessInst>(dest)) {
+    for (auto *use : bai->getUses()) {
+      auto *user = use->getUser();
+      if (user == memInst || isa<EndAccessInst>(user))
+        continue;
+      return false;
+    }
+  }
+
+  return true;
 }
 
 using ScopeRequiringFinalInit = DiagnosticEmitter::ScopeRequiringFinalInit;
+
+/// Unwrap a mark_unresolved_non_copyable_value to get the underlying address.
+static SILValue
+unwrapMarkedAddrOperand(MarkUnresolvedNonCopyableValueInst *markedAddr) {
+  SILValue operand = markedAddr->getOperand();
+
+  // Look through wrappers.
+  if (auto m = dyn_cast<CopyableToMoveOnlyWrapperAddrInst>(operand)) {
+    operand = m->getOperand();
+  }
+
+  return operand;
+}
 
 /// If \p markedAddr's operand must be initialized at the end of the scope it
 /// introduces, visit those scope ending ends.
@@ -397,13 +432,26 @@ using ScopeRequiringFinalInit = DiagnosticEmitter::ScopeRequiringFinalInit;
 ///
 ///     end_access %addr // %addr must be initialized here
 ///
+/// (4) mutate accessor.  Must be initialized at the end of the scope of the
+///     accessor's self argument: its enclosing modify access, or otherwise the
+///     scope of the address that self is marked on, e.g. (1) or (2).
+///
+///     (%yield, %token) = begin_apply ... -> @yields @inout Self
+///     %self = mark_unresolved_non_copyable_value %yield
+///     %addr = apply %mutate(%self) : $(@inout Self) -> @inout MOV
+///     ...
+///     end_apply %token // %addr must be initialized here
+///
+///     The scope of self begins before the accessor is applied, so it may also
+///     end on paths that never reach the apply. Only the scope ends dominated
+///     by the apply are visited.
+///
 /// To enforce this requirement, function exiting instructions are treated as
 /// liveness uses of such addresses, ensuring that the address is initialized at
 /// that point.
 static bool visitScopeEndsRequiringInit(
-    MarkUnresolvedNonCopyableValueInst *markedAddr,
+    MarkUnresolvedNonCopyableValueInst *markedAddr, DominanceInfo *domTree,
     llvm::function_ref<void(SILInstruction *, ScopeRequiringFinalInit)> visit) {
-  SILValue operand = markedAddr->getOperand();
 
   // TODO: This should really be a property of the marker instruction.
   switch (markedAddr->getCheckKind()) {
@@ -418,9 +466,20 @@ static bool visitScopeEndsRequiringInit(
     llvm_unreachable("invalid check!?");
   }
 
-  // Look through wrappers.
-  if (auto m = dyn_cast<CopyableToMoveOnlyWrapperAddrInst>(operand)) {
-    operand = m->getOperand();
+  SILValue operand = unwrapMarkedAddrOperand(markedAddr);
+
+  // A field must be initialized wherever the struct containing it must be, but
+  // only on paths through the field's projection.
+  auto *field = noncopyable::getFieldOfCopyableStruct(operand);
+  auto visitIfDominatedByField = [domTree, field, visitAll = visit](
+                                     SILInstruction *inst,
+                                     ScopeRequiringFinalInit kind) {
+    if (domTree->properlyDominates(field, inst))
+      visitAll(inst, kind);
+  };
+  if (field) {
+    operand = getAccessScope(field->getOperand());
+    visit = visitIfDominatedByField;
   }
 
   // Check for inout types of arguments that are marked with consumable and
@@ -453,6 +512,13 @@ static bool visitScopeEndsRequiringInit(
   // Check for yields from a modify coroutine.
   if (auto bai =
           dyn_cast_or_null<BeginApplyInst>(operand->getDefiningInstruction())) {
+    // The caller owns a value yielded @in, so it needn't be reinitialized.
+    auto index = *bai->getIndexOfResult(operand);
+    if (bai->getSubstCalleeConv()
+            .getYieldInfoForOperandIndex(index)
+            .isConsumedInCaller()) {
+      return false;
+    }
     for (auto *use : bai->getEndApplyUses()) {
       auto *inst = use->getUser();
       assert(isa<EndApplyInst>(inst) || isa<AbortApplyInst>(inst) ||
@@ -472,14 +538,50 @@ static bool visitScopeEndsRequiringInit(
     return true;
   }
 
+  // Check for mutate accessor.
+  if (auto ai =
+          dyn_cast_or_null<ApplyInst>(operand->getDefiningInstruction())) {
+    if (ai->hasInoutResult()) {
+      // The result is defined only on paths through the apply. A scope end
+      // that the apply does not dominate should not be visited.
+      auto visitDominated = [&](SILInstruction *inst,
+                                ScopeRequiringFinalInit kind) {
+        if (domTree->properlyDominates(ai, inst)) {
+          visit(inst, kind);
+        }
+      };
+      auto *access =
+          dyn_cast<BeginAccessInst>(getAccessScope(ai->getSelfArgument()));
+      if (access) {
+        assert(access->getAccessKind() == SILAccessKind::Modify);
+        for (auto *inst : access->getEndAccesses()) {
+          visitDominated(inst, ScopeRequiringFinalInit::ModifyMemoryAccess);
+        }
+        return true;
+      }
+      // Without an enclosing access, self is projected from a marked yield or
+      // inout argument whose scope ends are those of its marker.
+      if (auto *selfMark = dyn_cast<MarkUnresolvedNonCopyableValueInst>(
+              stripAddressProjections(ai->getSelfArgument()))) {
+        return visitScopeEndsRequiringInit(selfMark, domTree, visitDominated);
+      }
+      return false;
+    }
+  }
   return false;
 }
 
 static bool isCopyableValue(SILValue value) {
   if (value->getType().isMoveOnly())
     return false;
-  if (isa<MoveOnlyWrapperToCopyableAddrInst>(value))
+  if (auto *unwrap = dyn_cast<MoveOnlyWrapperToCopyableAddrInst>(value)) {
+    // If the operand is an address projection (e.g. struct_element_addr),
+    // the copy reads only a subfield rather than the entire @noImplicitCopy
+    // storage — treat as a regular copyable read.
+    if (Projection::isAddressProjection(unwrap->getOperand()))
+      return true;
     return false;
+  }
   return true;
 }
 
@@ -810,7 +912,7 @@ struct UseState {
   initializeLiveness(FieldSensitiveMultiDefPrunedLiveRange &prunedLiveness);
 
   void initializeImplicitEndOfLifetimeLivenessUses() {
-    visitScopeEndsRequiringInit(address, [&](auto *inst, auto kind) {
+    visitScopeEndsRequiringInit(address, domTree, [&](auto *inst, auto kind) {
       LLVM_DEBUG(llvm::dbgs()
                  << "    Adding scope end as liveness user: " << *inst);
       scopeEndsRequiringInit[inst] = kind;
@@ -1005,6 +1107,27 @@ addressBeginsInitialized(MarkUnresolvedNonCopyableValueInst *address) {
     // be the initialization point.
     if (auto *c = dyn_cast<CopyableToMoveOnlyWrapperAddrInst>(operand))
       operand = c->getOperand();
+
+    // Under opaque values, an address-only argument that has not been address
+    // lowered yet is an object, and its address is formed with
+    // `value_to_address`. Its convention is still the function type's `@in` or
+    // `@in_guaranteed`, so it is initialized for the whole function exactly
+    // like the in/in_guaranteed arguments below.
+    if (auto *vta = dyn_cast<ValueToAddressInst>(operand)) {
+      if (auto *fArg = dyn_cast<SILFunctionArgument>(vta->getOperand())) {
+        auto convention = fArg->getArgumentConvention();
+        if (convention == swift::SILArgumentConvention::Indirect_In ||
+            convention ==
+                swift::SILArgumentConvention::Indirect_In_Guaranteed) {
+          LLVM_DEBUG(llvm::dbgs()
+                     << "Found value_to_address of an opaque in/in_guaranteed "
+                        "argument... adding mark_unresolved_non_copyable_value "
+                        "as init!\n");
+          return true;
+        }
+      }
+    }
+
     if (auto *fArg = dyn_cast<SILFunctionArgument>(operand)) {
       switch (fArg->getArgumentConvention()) {
       case swift::SILArgumentConvention::Indirect_In:
@@ -1034,6 +1157,11 @@ addressBeginsInitialized(MarkUnresolvedNonCopyableValueInst *address) {
         llvm_unreachable("Working with addresses");
       }
     }
+  }
+
+  // A stored borrow is always initialized.
+  if (isa<StoreBorrowInst>(operand)) {
+    return true;
   }
 
   // A read or write access always begins on an initialized value.
@@ -1080,8 +1208,10 @@ addressBeginsInitialized(MarkUnresolvedNonCopyableValueInst *address) {
   }
 
   // Check if our address is from a ref_element_addr. In such a case, we treat
-  // the mark_unresolved_non_copyable_value as the initialization.
-  if (isa<RefElementAddrInst>(stripAccessMarkers(operand))) {
+  // the mark_unresolved_non_copyable_value as the initialization. Likewise for
+  // a field of a copyable struct.
+  if (isa<RefElementAddrInst>(stripAccessMarkers(operand)) ||
+      noncopyable::getFieldOfCopyableStruct(operand)) {
     LLVM_DEBUG(llvm::dbgs()
                << "Found ref_element_addr use... "
                   "adding mark_unresolved_non_copyable_value as init!\n");
@@ -1113,7 +1243,15 @@ addressBeginsInitialized(MarkUnresolvedNonCopyableValueInst *address) {
     return true;
   }
 
-  if (isa<UncheckedTakeEnumDataAddrInst>(stripAccessMarkers(operand))) {
+  if (auto *applyInst = dyn_cast_or_null<ApplyInst>(
+          stripAccessMarkers(operand)->getDefiningInstruction())) {
+    if (applyInst->hasAddressResult()) {
+      LLVM_DEBUG(llvm::dbgs() << "Adding apply as init!\n");
+      return true;
+    }
+  }
+
+  if (isa<UncheckedEnumDataAddrInstBase>(stripAccessMarkers(operand))) {
     LLVM_DEBUG(llvm::dbgs()
                << "Adding enum projection as init!\n");
     return true;
@@ -1121,11 +1259,80 @@ addressBeginsInitialized(MarkUnresolvedNonCopyableValueInst *address) {
 
   // Assume a strict check of a temporary or formal access is initialized
   // before the check.
-  if (auto *asi = dyn_cast<AllocStackInst>(stripAccessMarkers(operand));
-      asi && address->isStrict()) {
-    LLVM_DEBUG(llvm::dbgs()
-               << "Adding strict-marked alloc_stack as init!\n");
-    return true;
+  if (auto *asi = dyn_cast<AllocStackInst>(stripAccessMarkers(operand))) {
+    if (address->isStrict()) {
+      LLVM_DEBUG(llvm::dbgs() << "Adding strict-marked alloc_stack as init!\n");
+      return true;
+    }
+    // An alloc_stack initialized by a nearby `copy_addr [init]` writing
+    // into it:
+    //   %asi = alloc_stack $T
+    //   ...      (only read-only / no-effect instructions)
+    //   copy_addr _ to [init] $asi
+    //   ...      (only read-only / no-effect instructions)
+    //   %mark = mark_unresolved_noncopyable_value_inst %asi
+    // The initialization cannot be reached transitively via the use-chain
+    // since it is not applied to the mark itself. We allow benign
+    // intervening instructions but reject anything that may write to
+    // memory other than the recognized init.
+    if (asi->getParent() == address->getParent()) {
+      bool seenInit = false;
+      for (auto it = std::next(asi->getIterator()); &*it != address; ++it) {
+        SILInstruction *inst = &*it;
+        if (auto *cai = dyn_cast<CopyAddrInst>(inst);
+            cai && cai->getDest() == asi && cai->isInitializationOfDest()) {
+          seenInit = true;
+          continue;
+        }
+        // Conservative approach here given that we do not check whether this
+        // instruction applies to the address we are interested in. This would
+        // require alias analysis.
+        if (inst->mayWriteToMemory()) {
+          seenInit = false;
+          break;
+        }
+      }
+      if (seenInit) {
+        LLVM_DEBUG(llvm::dbgs() << "Adding alloc_stack initialized by "
+                                   "copy_addr [init] (no intervening "
+                                   "writes) as init!\n");
+        return true;
+      }
+    }
+  }
+
+  // SILGen sometimes emits two stacked `mark_unresolved_non_copyable_value`s
+  // on the same underlying address — an outer mark whose check kind permits
+  // initialization (e.g. `[consumable_and_assignable]` or
+  // `[initable_but_not_consumable]`) gates the init store, and an inner
+  // `[no_consume_or_assign]` mark layered on top gates the binding's reads.
+  // This is what's emitted for, among other things, a captured `let` of a
+  // noncopyable type initialized in conditional branches before the
+  // capturing closure runs. When checking the inner mark, the outer mark's
+  // init store has already happened, so the inner mark sees an initialized
+  // address.
+  if (auto *parentMark =
+          dyn_cast<MarkUnresolvedNonCopyableValueInst>(operand)) {
+    switch (parentMark->getCheckKind()) {
+    case MarkUnresolvedNonCopyableValueInst::CheckKind::
+        ConsumableAndAssignable:
+    case MarkUnresolvedNonCopyableValueInst::CheckKind::
+        InitableButNotConsumable:
+      LLVM_DEBUG(llvm::dbgs()
+                 << "Adding stacked mark over init-permitting parent as "
+                    "init!\n");
+      return true;
+    case MarkUnresolvedNonCopyableValueInst::CheckKind::NoConsumeOrAssign:
+      // A read-only parent doesn't itself perform init, so the inner mark is
+      // initialized iff the parent is. This shape arises under opaque values
+      // when address lowering elides a `store_borrow` between two stacked
+      // `[no_consume_or_assign]` marks.
+      return addressBeginsInitialized(parentMark);
+    case MarkUnresolvedNonCopyableValueInst::CheckKind::Invalid:
+    case MarkUnresolvedNonCopyableValueInst::CheckKind::
+        AssignableButNotConsumable:
+      break;
+    }
   }
 
   // Assume a strict-checked value initialized before the check.
@@ -1269,7 +1476,7 @@ void UseState::initializeLiveness(
                             << *livenessInstAndValue.first;
                liveness.print(llvm::dbgs()));
   }
-  
+
   auto updateForLivenessAccess = [&](BeginAccessInst *beginAccess,
                                      const SmallBitVector &livenessMask) {
     for (auto *endAccess : beginAccess->getEndAccesses()) {
@@ -1280,7 +1487,7 @@ void UseState::initializeLiveness(
   for (auto livenessInstAndValue : nonconsumingUses) {
     if (auto *lbi = dyn_cast<LoadBorrowInst>(livenessInstAndValue.first)) {
       auto accessPathWithBase =
-          AccessPathWithBase::computeInScope(lbi->getOperand());
+          AccessPathWithBase::computeInScope(lbi->getAddress());
       if (auto *beginAccess =
               dyn_cast_or_null<BeginAccessInst>(accessPathWithBase.base)) {
         updateForLivenessAccess(beginAccess, livenessInstAndValue.second);
@@ -1292,6 +1499,29 @@ void UseState::initializeLiveness(
       }
     } else if (auto *bai = dyn_cast<BeginAccessInst>(livenessInstAndValue.first)) {
       updateForLivenessAccess(bai, livenessInstAndValue.second);
+    } else if (auto apply = FullApplySite::isa(livenessInstAndValue.first);
+               apply && apply.getCalleeFunction()
+                     && apply.getCalleeFunction()->isTransparent()) {
+      // DI will allow an application of a transparent function to a partially
+      // initialized value. The callee can use the initialized parts of the
+      // value but can't change the overall initialization state, so filter the
+      // use to the parts that are defined at the point of call.
+      auto useBits = livenessInstAndValue.second;
+      SmallBitVector useBeforeDefBits(useBits.size());
+      liveness.isUserBeforeDef(apply.getInstruction(),
+                               useBits.set_bits(), useBeforeDefBits);
+      useBits &= ~useBeforeDefBits;
+      LLVM_DEBUG(llvm::dbgs() << "Filtering use of non-def elements for transparent application:\n";
+                 llvm::dbgs() << *apply.getInstruction();
+                 llvm::dbgs() << "Use bits: ";
+                 for (unsigned i = 0; i < useBits.size(); ++i) {
+                   llvm::dbgs() << useBits[i];
+                 }
+                 llvm::dbgs() << '\n');
+      
+      liveness.updateForUse(livenessInstAndValue.first,
+                            useBits,
+                            false /*lifetime ending*/);
     } else {
       liveness.updateForUse(livenessInstAndValue.first,
                             livenessInstAndValue.second,
@@ -1472,7 +1702,7 @@ struct MoveOnlyAddressCheckerPImpl {
   /// The instruction deleter used by \p canonicalizer.
   InstructionDeleter deleter;
 
-  /// State to run CanonicalizeOSSALifetime.
+  /// State to run OSSACanonicalizeOwned.
   OSSACanonicalizer canonicalizer;
 
   /// Per mark must check address use state.
@@ -1601,7 +1831,7 @@ struct CopiedLoadBorrowEliminationState {
       auto *lbi = targets.pop_back_val();
       SILBuilderWithScope builder(lbi);
       SILValue li = builder.emitLoadValueOperation(
-          lbi->getLoc(), lbi->getOperand(), LoadOwnershipQualifier::Copy);
+          lbi->getLoc(), lbi->getAddress(), LoadOwnershipQualifier::Copy);
       SILValue borrow = builder.createBeginBorrow(lbi->getLoc(), li);
 
       for (auto *ebi : lbi->getEndBorrows()) {
@@ -1632,13 +1862,21 @@ shouldVisitAsEndPointUse(Operand *op) {
       return TransitiveAddressWalkerTransitiveUseVisitation::OnlyUser;
     }
   }
+  // A borrow/mutate accessor apply with an address result should be treated
+  // as an endpoint use. The result address will have its own
+  // mark_unresolved_non_copyable_value that will be checked separately.
+  if (auto fas = FullApplySite::isa(op->getUser())) {
+    if (fas.hasAddressResult()) {
+      return TransitiveAddressWalkerTransitiveUseVisitation::OnlyUser;
+    }
+  }
   // A drop_deinit consumes the deinit bit.
   if (isa<DropDeinitInst>(op->getUser())) {
     return TransitiveAddressWalkerTransitiveUseVisitation::BothUserAndUses;
   }
   // An unchecked_take_enum_data_addr consumes all bits except the remaining
   // element's.
-  if (isa<UncheckedTakeEnumDataAddrInst>(op->getUser())) {
+  if (isa<UncheckedEnumDataAddrInstBase>(op->getUser())) {
     return TransitiveAddressWalkerTransitiveUseVisitation::BothUserAndUses;
   }
   return TransitiveAddressWalkerTransitiveUseVisitation::OnlyUses;
@@ -1677,6 +1915,7 @@ struct CopiedLoadBorrowEliminationVisitor
       auto *nextUse = useWorklist.pop_back_val();
       switch (nextUse->getOperandOwnership()) {
       case OperandOwnership::NonUse:
+      case OperandOwnership::DebugUse:
       case OperandOwnership::ForwardingUnowned:
       case OperandOwnership::PointerEscape:
         continue;
@@ -1692,6 +1931,12 @@ struct CopiedLoadBorrowEliminationVisitor
         // Look through copy_value of a move only value. We treat copy_value of
         // copyable values as normal uses.
         if (auto *cvi = dyn_cast<CopyValueInst>(nextUse->getUser())) {
+          // A borrow accessor's callsite consists of copy_value +
+          // mark_unresolved_non_copyable_value instructions, which the object
+          // checker handles. If it emitted a diagnostic, the copy remains but
+          // does not copy the loaded value.
+          if (cvi->getOperand()->isBorrowAccessorResult())
+            continue;
           if (!isCopyableValue(cvi->getOperand())) {
             shouldConvertToLoadCopy = true;
             break;
@@ -1702,18 +1947,34 @@ struct CopiedLoadBorrowEliminationVisitor
 
       case OperandOwnership::ForwardingConsume:
       case OperandOwnership::DestroyingConsume: {
-        if (auto *dvi = dyn_cast<DestroyValueInst>(nextUse->getUser())) {
-          auto value = dvi->getOperand();
-          auto *pai = dyn_cast_or_null<PartialApplyInst>(
-              value->getDefiningInstruction());
-          if (pai && pai->isOnStack()) {
-            // A destroy_value of an on_stack partial apply isn't actually a
-            // consuming use--it closes a borrow scope.
-            continue;
+        // The closure value from an on-stack partial_apply is borrowed on
+        // behalf of its captures, so its lifetime-ending uses close a borrow
+        // scope rather than consuming the captured value. If the use is a
+        // `convert_function` (forwarding consume, e.g., stripping
+        // `@Sendable` from a `@MainActor`-isolated closure), push its uses
+        // onto the worklist so the terminating destroy is visited.
+        auto *user = nextUse->getUser();
+        if (auto *cfi = dyn_cast<ConvertFunctionInst>(user)) {
+          for (auto *use : cfi->getUses()) {
+            useWorklist.push_back(use);
           }
+          continue;
         }
-        // We can only hit this if our load_borrow was copied.
-        llvm_unreachable("We should never hit this");
+        // Otherwise, walk backward through any convert_function chain to
+        // verify the use is closing the borrow scope of an on-stack
+        // partial_apply.
+        SILValue value = nextUse->get();
+        while (auto *cfi = dyn_cast_or_null<ConvertFunctionInst>(
+                   value->getDefiningInstruction())) {
+          value = cfi->getOperand();
+        }
+        auto *pai = dyn_cast_or_null<PartialApplyInst>(
+            value->getDefiningInstruction());
+        if (!pai || !pai->isOnStack()) {
+          // We can only hit this if our load_borrow was copied.
+          llvm_unreachable("We should never hit this");
+        }
+        continue;
       }
       case OperandOwnership::GuaranteedForwarding: {
         SmallVector<SILValue, 8> forwardedValues;
@@ -1781,6 +2042,23 @@ static bool hasExplicitFixedLayoutAnnotation(NominalTypeDecl *nominal) {
          nominal->getAttrs().hasAttribute<FrozenAttr>();
 }
 
+/// Whether destroying a value of this type does more than destroy its stored
+/// properties, i.e., it has a `deinit` or is an imported C++ record with a
+/// non-trivial destructor.
+static bool hasNonMemberwiseDestruction(NominalTypeDecl *nominal) {
+  if (nominal->hasValueTypeDestructor())
+    return true;
+
+  // Only address-only C++ records have their destructor called by IRGen.
+  auto *structDecl = dyn_cast<StructDecl>(nominal);
+  if (!structDecl || !structDecl->isCxxNonTrivial())
+    return false;
+
+  auto *record =
+      dyn_cast_or_null<clang::CXXRecordDecl>(structDecl->getClangDecl());
+  return record && importer::findNonTrivialDestructor(record);
+}
+
 static std::optional<PartialMutationError>
 shouldEmitPartialMutationErrorForType(SILType ty, NominalTypeDecl *nominal,
                                       SILFunction *fn) {
@@ -1797,12 +2075,11 @@ shouldEmitPartialMutationErrorForType(SILType ty, NominalTypeDecl *nominal,
   if (nominal->getModuleContext() == fn->getModule().getSwiftModule())
     return std::nullopt;
 
-  // It's defined in another module and used here; it has to be visible.
-  assert(nominal
-             ->getFormalAccessScope(
-                 /*useDC=*/fn->getDeclContext(),
-                 /*treatUsableFromInlineAsPublic=*/true)
-             .isPublicOrPackage());
+  // It's defined in another module and used here, so we've established the
+  // type is visible. Historically the access scope was expected to be public
+  // or package; with `InternalImportsByDefault` a public type reached via an
+  // internal import has `Internal` scope in the importing module, which is
+  // also valid.
 
   // Partial mutation is supported only for frozen/fixed-layout types from
   // other modules.
@@ -1822,7 +2099,8 @@ shouldEmitPartialMutationError(UseState &useState, PartialMutation::Kind kind,
   // We walk down from our ancestor to our projection, emitting an error if
   // any of our types have a deinit.
   auto iterType = useState.address->getType();
-  if (iterType.isMoveOnlyWrapped())
+  bool isCopyablePart = !useType.isMoveOnly(/*orWrapped=*/false);
+  if (iterType.isMoveOnlyWrapped() && isCopyablePart)
     return {};
 
   TypeOffsetSizePair pair(usedBits);
@@ -1835,15 +2113,16 @@ shouldEmitPartialMutationError(UseState &useState, PartialMutation::Kind kind,
   // Allowing full object consumption in a deinit is still not allowed.
   if (iterType == targetType && !isa<DropDeinitInst>(user)) {
     // Don't allow whole-value consumption of `self` from a `deinit`.
-    if (!fn->getModule().getASTContext().LangOpts
-            .hasFeature(Feature::ConsumeSelfInDeinit)
+    auto &Ctx = fn->getModule().getASTContext();
+    if (!Ctx.LangOpts.hasFeature(Feature::ConsumeSelfInDeinit)
+        && !Ctx.LangOpts.hasFeature(Feature::MutateAndConsumeInDeinit)
         && kind == PartialMutation::Kind::Consume
         && useState.sawDropDeinit
         // TODO: Revisit this when we introduce deinits on enums.
-        && !targetType.getEnumOrBoundGenericEnum()) {
+        && !targetType.getEnumDecl()) {
       LLVM_DEBUG(llvm::dbgs() << "    IterType is TargetType in deinit! "
                                  "Not allowed yet");
-      
+
       return {PartialMutationError::consumeDuringDeinit(iterType)};
     }
 
@@ -1867,10 +2146,10 @@ shouldEmitPartialMutationError(UseState &useState, PartialMutation::Kind kind,
   // Otherwise, walk the type looking for the deinit and visibility.
   while (iterType != targetType) {
     // If we have a nominal type as our parent type, see if it has a
-    // deinit. We know that it must be non-copyable since copyable types
-    // cannot contain non-copyable types and that our parent root type must be
-    // an enum, tuple, or struct.
-    if (auto *nom = iterType.getNominalOrBoundGenericNominal()) {
+    // deinit. It must be non-copyable, unless it's a copyable C++ record with
+    // a non-copyable field, and our parent root type must be an enum, tuple, or
+    // struct.
+    if (auto *nom = iterType.getNominalDecl()) {
       if (auto error = shouldEmitPartialMutationErrorForType(
               iterType, nom, user->getFunction())) {
         return error;
@@ -1882,8 +2161,8 @@ shouldEmitPartialMutationError(UseState &useState, PartialMutation::Kind kind,
       auto isAllowedPartialConsume =
           (kind == PartialMutation::Kind::Consume) && useState.sawDropDeinit &&
           (nom ==
-           useState.address->getType().getNominalOrBoundGenericNominal());
-      if (nom->getValueTypeDestructor() && !isAllowedPartialConsume) {
+           useState.address->getType().getNominalDecl());
+      if (hasNonMemberwiseDestruction(nom) && !isAllowedPartialConsume) {
         // If we find one, emit an error since we are going to have to extract
         // through the deinit. Emit a nice error saying what it is. Since we
         // are emitting an error, we do a bit more work and construct the
@@ -2010,6 +2289,26 @@ void PartialReinitChecker::performPartialReinitChecking(
 //                   MARK: GatherLexicalLifetimeUseVisitor
 //===----------------------------------------------------------------------===//
 
+/// Diagnose \p user consuming the memory of \p markedValue, whose check kind
+/// doesn't allow it to be consumed.
+static void diagnoseConsumeOfNonConsumableAddress(
+    DiagnosticEmitter &diagnosticEmitter,
+    MarkUnresolvedNonCopyableValueInst *markedValue, SILInstruction *user) {
+  SILValue operand = stripAccessMarkers(markedValue->getOperand());
+  auto *fArg = dyn_cast<SILFunctionArgument>(operand);
+  if (fArg && fArg->isClosureCapture() && fArg->getType().isAddress()) {
+    diagnosticEmitter.emitPromotedBoxArgumentError(markedValue, fArg);
+    return;
+  }
+  // A value lent to us by a coroutine is borrowed, so this is the "borrowed
+  // and cannot be consumed" error rather than the escaping-closure catch-all.
+  if (operand->isGuaranteedCoroutineYield()) {
+    diagnosticEmitter.emitAddressDiagnosticNoCopy(markedValue, user);
+    return;
+  }
+  diagnosticEmitter.emitNonConsumableStorageConsumed(markedValue);
+}
+
 namespace {
 
 /// Visit all of the uses of value in preparation for running our algorithm.
@@ -2045,9 +2344,54 @@ struct GatherUsesVisitor : public TransitiveAddressWalker<GatherUsesVisitor> {
   /// base address that we are checking which should be the operand of the mark
   /// must check value.
   SILValue getRootAddress() const { return markedValue; }
-  
+
   ASTContext &getASTContext() {
     return markedValue->getFunction()->getASTContext();
+  }
+
+  /// Classify \p op, whose user takes or copies the marked memory, as a consume
+  /// of \p leafRange. A copy of a noncopyable value must really be a take, so
+  /// a copy is recorded as one that the dataflow converts to a take once it
+  /// knows that it is a last use.
+  void recordConsumeOfMarkedMemory(Operand *op, TypeTreeLeafTypeRange leafRange,
+                                   bool isTake) {
+    auto *user = op->getUser();
+    if (markedValue->getCheckKind() ==
+        MarkUnresolvedNonCopyableValueInst::CheckKind::NoConsumeOrAssign) {
+      if (isa<ProjectBoxInst>(stripAccessMarkers(markedValue->getOperand()))) {
+        LLVM_DEBUG(llvm::dbgs()
+                   << "Found mark must check [nocopy] use of escaping box: "
+                   << *user);
+        diagnosticEmitter.emitAddressEscapingClosureCaptureLoadedAndConsumed(
+            markedValue);
+        return;
+      }
+
+      if (noncopyable::getFieldOfCopyableStruct(
+              stripAccessMarkers(markedValue->getOperand()))) {
+        diagnosticEmitter.emitNonConsumableStorageConsumed(markedValue);
+        return;
+      }
+
+      LLVM_DEBUG(llvm::dbgs()
+                 << "Found mark must check [nocopy] error: " << *user);
+      diagnosticEmitter.emitAddressDiagnosticNoCopy(markedValue, user);
+      return;
+    }
+
+    // Whether we take or copy, this is going to be a consuming operation. Make
+    // sure to check if we semantically destructure.
+    checkForPartialMutation(
+        useState, diagnosticEmitter, PartialMutation::Kind::Consume, user,
+        op->get()->getType(), leafRange, PartialMutation::consume());
+
+    if (isTake) {
+      LLVM_DEBUG(llvm::dbgs() << "Found take: " << *user);
+      useState.recordTakeUse(user, leafRange);
+    } else {
+      LLVM_DEBUG(llvm::dbgs() << "Found copy: " << *user);
+      useState.recordCopyUse(user, leafRange);
+    }
   }
 
   /// Returns true if we emitted an error.
@@ -2077,9 +2421,7 @@ struct GatherUsesVisitor : public TransitiveAddressWalker<GatherUsesVisitor> {
     liveness->initializeDef(bai);
     liveness->computeSimple();
     for (auto *consumingUse : li->getConsumingUses()) {
-      if (!liveness->isWithinBoundary(
-              consumingUse->getUser(),
-              moveChecker.deba->get(consumingUse->getFunction()))) {
+      if (!liveness->isWithinBoundary(consumingUse->getUser())) {
         diagnosticEmitter.emitAddressExclusivityHazardDiagnostic(
             markedValue, consumingUse->getUser());
         emittedError = true;
@@ -2087,7 +2429,7 @@ struct GatherUsesVisitor : public TransitiveAddressWalker<GatherUsesVisitor> {
     }
     return emittedError;
   }
-  
+
   void onError(Operand *op) {
       LLVM_DEBUG(llvm::dbgs() << "    Found use unrecognized by the walker!\n";
                  op->getUser()->print(llvm::dbgs()));
@@ -2183,7 +2525,7 @@ bool GatherUsesVisitor::visitUse(Operand *op) {
   // Ignore end_access.
   if (isa<EndAccessInst>(user))
     return true;
-  
+
   // Ignore end_cow_mutation_addr.
   if (isa<EndCOWMutationAddrInst>(user)) {
     return true;
@@ -2225,8 +2567,27 @@ bool GatherUsesVisitor::visitUse(Operand *op) {
     // immutable, so it is fine if we see debug_values or other uses that aren't
     // directly related to the current marked use; they will have to behave
     // compatibly anyway.
-    if (di->getOperand() == getRootAddress()) {
+    if (di->getSingleOperand() == getRootAddress()) {
       useState.debugValue = di;
+    }
+    return true;
+  }
+
+  // Initializing a borrow from the value as a referent counts as a liveness
+  // use.
+  if (isa<InitBorrowAddrInst>(user)) {
+    assert(op->getOperandNumber() == InitBorrowAddrInst::Referent
+           && "should have handled dest above in memInstMustInitialize");
+
+    SmallVector<TypeTreeLeafTypeRange, 2> leafRanges;
+    TypeTreeLeafTypeRange::get(op, getRootAddress(), leafRanges);
+    if (!leafRanges.size()) {
+      LLVM_DEBUG(llvm::dbgs() << "Failed to form leaf type range!\n");
+      return false;
+    }
+
+    for (auto leafRange : leafRanges) {
+      useState.recordLivenessUse(user, leafRange);
     }
     return true;
   }
@@ -2235,7 +2596,7 @@ bool GatherUsesVisitor::visitUse(Operand *op) {
   // uses.
   if (auto *copyAddr = dyn_cast<CopyAddrInst>(user)) {
     assert(op->getOperandNumber() == CopyAddrInst::Src &&
-           "Should have dest above in memInstMust{Rei,I}nitialize");
+           "Should have handled dest above in memInstMust{Rei,I}nitialize");
 
     SmallVector<TypeTreeLeafTypeRange, 2> leafRanges;
     TypeTreeLeafTypeRange::get(op, getRootAddress(), leafRanges);
@@ -2254,41 +2615,12 @@ bool GatherUsesVisitor::visitUse(Operand *op) {
         continue;
       }
 
-      if (markedValue->getCheckKind() ==
-          MarkUnresolvedNonCopyableValueInst::CheckKind::NoConsumeOrAssign) {
-        if (isa<ProjectBoxInst>(
-                stripAccessMarkers(markedValue->getOperand()))) {
-          LLVM_DEBUG(llvm::dbgs()
-                     << "Found mark must check [nocopy] use of escaping box: "
-                     << *user);
-          diagnosticEmitter.emitAddressEscapingClosureCaptureLoadedAndConsumed(
-              markedValue);
-          continue;
-        }
-
-        LLVM_DEBUG(llvm::dbgs()
-                   << "Found mark must check [nocopy] error: " << *user);
-        diagnosticEmitter.emitAddressDiagnosticNoCopy(markedValue, copyAddr);
-        continue;
-      }
-
       // TODO: Add borrow checking here like below.
 
       // If we have a copy_addr, we are either going to have a take or a
       // copy... in either case, this copy_addr /is/ going to be a consuming
-      // operation. Make sure to check if we semantically destructure.
-      checkForPartialMutation(useState, diagnosticEmitter,
-                              PartialMutation::Kind::Consume, op->getUser(),
-                              op->get()->getType(), leafRange,
-                              PartialMutation::consume());
-
-      if (copyAddr->isTakeOfSrc()) {
-        LLVM_DEBUG(llvm::dbgs() << "Found take: " << *user);
-        useState.recordTakeUse(user, leafRange);
-      } else {
-        LLVM_DEBUG(llvm::dbgs() << "Found copy: " << *user);
-        useState.recordCopyUse(user, leafRange);
-      }
+      // operation.
+      recordConsumeOfMarkedMemory(op, leafRange, copyAddr->isTakeOfSrc());
     }
     return true;
   }
@@ -2327,6 +2659,28 @@ bool GatherUsesVisitor::visitUse(Operand *op) {
           break;
         }
       }
+      return true;
+    }
+
+    // SILGen emits a Builtin.reinterpretCast of a noncopyable value as a load
+    // whose value is bit cast. That copies the bits out of the memory, so
+    // classify the load like the copy_addr that the address-only form of the
+    // cast uses: as a consume. Neither the borrow to destructure transform nor
+    // the canonicalizer could do this, since they cannot see through an
+    // unchecked_bitwise_cast (a PointerEscape).
+    if (llvm::any_of(li->getUses(), [](Operand *use) {
+          return isa<UncheckedBitwiseCastInst>(use->getUser());
+        })) {
+      SmallVector<TypeTreeLeafTypeRange, 2> leafRanges;
+      TypeTreeLeafTypeRange::get(op, getRootAddress(), leafRanges);
+      if (!leafRanges.size()) {
+        LLVM_DEBUG(llvm::dbgs() << "Failed to form leaf type range!\n");
+        return false;
+      }
+
+      for (auto leafRange : leafRanges)
+        recordConsumeOfMarkedMemory(op, leafRange,
+                                    qualifier == LoadOwnershipQualifier::Take);
       return true;
     }
 
@@ -2385,10 +2739,11 @@ bool GatherUsesVisitor::visitUse(Operand *op) {
       if (moveChecker.canonicalizer.foundAnyConsumingUses()) {
         LLVM_DEBUG(llvm::dbgs()
                    << "Found mark must check [nocopy] error: " << *user);
-        auto operand = stripAccessAndIdentityCasts(markedValue->getOperand());
+        auto operand =
+            stripAccessAndIdentityCasts(unwrapMarkedAddrOperand(markedValue));
         auto *fArg = dyn_cast<SILFunctionArgument>(operand);
         auto *ptrToAddr = dyn_cast<PointerToAddressInst>(operand);
-            
+
         // If we have a closure captured that we specialized, we should have a
         // no consume or assign and should emit a normal guaranteed diagnostic.
         if (fArg && fArg->isClosureCapture() &&
@@ -2413,14 +2768,14 @@ bool GatherUsesVisitor::visitUse(Operand *op) {
           return true;
         }
 
-        // Finally try to emit either a global or class field error...
-        if (!moveChecker.diagnosticEmitter
-                 .emitGlobalOrClassFieldLoadedAndConsumed(markedValue)) {
-          // And otherwise if we failed emit an escaping closure error.
-          moveChecker.diagnosticEmitter
-              .emitAddressEscapingClosureCaptureLoadedAndConsumed(markedValue);
+        if (operand->isBorrowAccessorResult()) {
+          moveChecker.diagnosticEmitter.emitObjectGuaranteedDiagnostic(
+              markedValue);
+          return true;
         }
 
+        moveChecker.diagnosticEmitter.emitNonConsumableStorageConsumed(
+            markedValue);
         return true;
       }
 
@@ -2526,6 +2881,93 @@ bool GatherUsesVisitor::visitUse(Operand *op) {
     return true;
   }
 
+  if (auto *cast = dyn_cast<UnconditionalCheckedCastAddrInst>(user)) {
+    if (cast->getSrc() == op->get() && cast->isCopy()) {
+      SmallVector<TypeTreeLeafTypeRange, 2> leafRanges;
+      TypeTreeLeafTypeRange::get(op, getRootAddress(), leafRanges);
+      if (leafRanges.empty())
+        return false;
+      for (auto leafRange : leafRanges)
+        useState.recordLivenessUse(user, leafRange);
+      return true;
+    }
+  }
+
+  auto *ccabi = dyn_cast<CheckedCastAddrBranchInst>(user);
+
+  // A conditional cast initializes Dest only when it succeeds, so record the
+  // init at the entry of the success block, as with a TakeOnSuccess Src.
+  if (ccabi && ccabi->getDest() == op->get()) {
+    LLVM_DEBUG(llvm::dbgs() << "Found checked_cast_addr_br Dest: " << *user);
+    SmallVector<TypeTreeLeafTypeRange, 2> leafRanges;
+    TypeTreeLeafTypeRange::get(op, getRootAddress(), leafRanges);
+    if (!leafRanges.size()) {
+      LLVM_DEBUG(llvm::dbgs() << "Failed to form leaf type range!\n");
+      return false;
+    }
+    for (auto leafRange : leafRanges)
+      useState.recordInitUse(&ccabi->getSuccessBB()->front(), op->get(),
+                             leafRange);
+    return true;
+  }
+
+  if (ccabi && ccabi->getSrc() == op->get()) {
+    LLVM_DEBUG(llvm::dbgs() << "Found checked_cast_addr_br Src: "
+                            << *user);
+    SmallVector<TypeTreeLeafTypeRange, 2> leafRanges;
+    TypeTreeLeafTypeRange::get(op, getRootAddress(), leafRanges);
+    if (!leafRanges.size()) {
+      LLVM_DEBUG(llvm::dbgs() << "Failed to form leaf type range!\n");
+      return false;
+    }
+
+    switch (ccabi->getConsumptionKind()) {
+
+    case CastConsumptionKind::TakeOnSuccess: {
+      // For TakeOnSuccess, a successful cast consumes Src.  A failed cast
+      // leaves Src in place.
+
+      // Diagnose storage that may not be consumed: a class property, a global,
+      // a capture of an escaping closure.
+      using CheckKind = MarkUnresolvedNonCopyableValueInst::CheckKind;
+      if (markedValue->getCheckKind() != CheckKind::ConsumableAndAssignable) {
+        diagnoseConsumeOfNonConsumableAddress(moveChecker.diagnosticEmitter,
+                                              markedValue, user);
+        return true;
+      }
+
+      // Record the take at the entry of the success block rather than at the
+      // branch itself, so liveness treats Src as consumed starting there while
+      // still live from the branch to the failure edge.
+      for (auto leafRange : leafRanges) {
+        useState.recordTakeUse(&ccabi->getSuccessBB()->front(), leafRange);
+        useState.recordLivenessUse(user, leafRange);
+      }
+      return true;
+    }
+
+    case CastConsumptionKind::CopyOnSuccess:
+    case CastConsumptionKind::TestOnly: {
+      // Neither CopyOnSuccess nor TestOnly consume Src.
+      // They are just liveness uses.
+      for (auto leafRange : leafRanges) {
+        useState.recordLivenessUse(user, leafRange);
+      }
+      return true;
+    }
+
+    case CastConsumptionKind::TakeAlways:
+      // Handled by general consumption code below.
+      break;
+
+    case CastConsumptionKind::BorrowAlways:
+      // BorrowAlways is never used on this instruction
+      // and is rejected by the SIL verifier.
+      ASSERT(false && "checked_cast_addr_br borrow_always is impossible");
+      break;
+    }
+  }
+
   // Now that we have handled or loadTakeOrCopy, we need to now track our
   // additional pure takes.
   if (noncopyable::memInstMustConsume(op)) {
@@ -2536,15 +2978,8 @@ bool GatherUsesVisitor::visitUse(Operand *op) {
     // generally will only handle address only types.
     if (markedValue->getCheckKind() != MarkUnresolvedNonCopyableValueInst::
                                            CheckKind::ConsumableAndAssignable) {
-      auto *fArg = dyn_cast<SILFunctionArgument>(
-          stripAccessMarkers(markedValue->getOperand()));
-      if (fArg && fArg->isClosureCapture() && fArg->getType().isAddress()) {
-        moveChecker.diagnosticEmitter.emitPromotedBoxArgumentError(markedValue,
-                                                                   fArg);
-      } else {
-        moveChecker.diagnosticEmitter
-            .emitAddressEscapingClosureCaptureLoadedAndConsumed(markedValue);
-      }
+      diagnoseConsumeOfNonConsumableAddress(moveChecker.diagnosticEmitter,
+                                            markedValue, user);
       return true;
     }
 
@@ -2626,6 +3061,7 @@ bool GatherUsesVisitor::visitUse(Operand *op) {
       return true;
     }
   }
+
 
   if (auto *pas = dyn_cast<PartialApplyInst>(user)) {
     if (auto *fArg = dyn_cast<SILFunctionArgument>(
@@ -2717,7 +3153,7 @@ bool GatherUsesVisitor::visitUse(Operand *op) {
     }
     return true;
   }
-  
+
   if (auto *access = dyn_cast<BeginAccessInst>(op->getUser())) {
     switch (access->getAccessKind()) {
     // Treat an opaque read access as a borrow liveness use for the duration
@@ -2759,6 +3195,16 @@ bool GatherUsesVisitor::visitUse(Operand *op) {
 
     return true;
   }
+  
+  // MarkDependence of a partial_apply should already have been visited when
+  // we saw the partial_apply.
+  if (auto md = dyn_cast<MarkDependenceInst>(user)) {
+    LLVM_DEBUG(llvm::dbgs() << md->getValue());
+    if (md->isNonEscaping() && isa<PartialApplyInst>(md->getValue())) {
+      LLVM_DEBUG(llvm::dbgs() << "skipping mark_dependence on nonescaping closure\n");
+      return true;
+    }
+  }
 
   // If we don't fit into any of those categories, just track as a liveness
   // use. We assume all such uses must only be reads to the memory. So we assert
@@ -2774,14 +3220,10 @@ bool GatherUsesVisitor::visitUse(Operand *op) {
 
 #ifndef NDEBUG
   if (user->mayWriteToMemory()) {
-    // TODO: `unchecked_take_enum_addr` should inherently be understood as
-    // non-side-effecting when it's nondestructive.
-    auto ue = dyn_cast<UncheckedTakeEnumDataAddrInst>(user);
-    if (!ue || ue->isDestructive()) {
-      llvm::errs() << "Found a write classified as a liveness use?!\n";
-      llvm::errs() << "Use: " << *user;
-      llvm_unreachable("standard failure");
-    }
+    llvm::errs() << "Found a write classified as a liveness use?!\n";
+    llvm::errs() << "Use: " << *user;
+    user->getFunction()->dump();
+    llvm_unreachable("standard failure");
   }
 #endif
   for (auto leafRange : leafRanges) {
@@ -2835,6 +3277,19 @@ bool GlobalLivenessChecker::testInstVectorLiveness(
 
   for (auto takeInstAndValue : instsToTest) {
     LLVM_DEBUG(llvm::dbgs() << "    Checking: " << *takeInstAndValue.first);
+
+    // The value is consumed and used at the same instruction (e.g. passed both
+    // @in and @in_guaranteed to one apply).
+    if (addressUseState.isLivenessUse(takeInstAndValue.first,
+                                      takeInstAndValue.second)) {
+      LLVM_DEBUG(llvm::dbgs()
+                 << "        Consumed and used at the same instruction!\n");
+      hadAnyErrorUsers = true;
+      diagnosticEmitter.emitAddressInstConsumesAndUsesValue(
+          addressUseState.address, takeInstAndValue.first);
+      emittedDiagnostic = true;
+      continue;
+    }
 
     // Check if we are in the boundary...
 
@@ -2953,7 +3408,6 @@ bool GlobalLivenessChecker::testInstVectorLiveness(
     LLVM_DEBUG(llvm::dbgs() << "Performing forward traversal from errorUse "
                                "looking for the cause of liveness!\n");
 
-    llvm::SmallSetVector<SILInstruction *, 1> violatingInst;
     bool foundSingleBlockError = false;
     while (auto *block = worklist.pop()) {
       LLVM_DEBUG(llvm::dbgs()
@@ -3185,6 +3639,153 @@ void MoveOnlyAddressCheckerPImpl::insertDestroysOnBoundary(
     });
   };
 
+  auto *deadEndBlocks = deba->get(markedValue->getFunction());
+
+  // Determine the argument convention, if any, of the marked address.
+  //
+  // If the marked address is not an argument, determine if it is a local
+  // variable by checking if the marked address wraps an alloc_stack.
+  // TODO: Is there a better way to detect local variables?
+  SILValue unwrappedValue = unwrapMarkedAddrOperand(markedValue);
+  std::optional<SILArgumentConvention> argumentConvention = std::nullopt;
+  AllocStackInst *unwrappedAllocStack = nullptr;
+  if (auto *fArg = dyn_cast<SILFunctionArgument>(unwrappedValue)) {
+    argumentConvention = fArg->getArgumentConvention();
+  } else {
+    unwrappedAllocStack = dyn_cast<AllocStackInst>(unwrappedValue);
+  }
+
+  // Local helper to insert a destroy and accompanying debug_value undef for a
+  // value before the specified instruction if appropriate.
+  auto maybeInsertDestroyAndUndef = [&](SILInstruction *insertPt,
+                                        SmallBitVector &bv) {
+    auto *insertBlock = insertPt->getParent();
+
+    // Both inout arguments and local variables are expected to be live at the
+    // end of a dead end (i.e. the `unreachable` instruction).
+    //
+    // If the lifetime boundary is in a dead-end block, then we may have to
+    // defer destroy insertion until the next reinit on each path, if any, to
+    // avoid prematurely destroying these addresses.
+    //
+    // If the address is not reinitialised in the same block, and this block is
+    // not itself a terminator, we can defer destroying the address until the
+    // start of the next block where the address is live (which must be where it
+    // is reinitialised).
+    auto shouldDeferDestroyInsertion = [&] {
+      // Only defer dead end destroy insertion for inout arguments and local
+      // variables.
+      if (argumentConvention.has_value()) {
+        if (!argumentConvention->isInoutConvention())
+          return false;
+      } else if (nullptr == unwrappedAllocStack) {
+        return false;
+      }
+
+      // Only defer the destroy if it would be inserted in a dead end block
+      if (!deadEndBlocks->isDeadEnd(insertBlock)) {
+        return false;
+      }
+
+      // Do not defer the destroy if the address will be reinitialised in the
+      // same basic block. Check the insertPt separately, since
+      // precedesReinitInSameBlock checks only the instructions after its
+      // operand.
+      if (addressUseState.reinitInsts.contains(insertPt) ||
+          addressUseState.precedesReinitInSameBlock(insertPt)) {
+        return false;
+      }
+
+      return true;
+    };
+
+    SILValue baseAddress = liveness.getRootValue();
+
+    auto insertDestroyAndUndefBeforePoint = [&](SILInstruction *insertPt,
+                                                SmallBitVector &bv) {
+      insertDestroyBeforeInstruction(addressUseState, insertPt, baseAddress, bv,
+                                     consumes);
+      // We insert the debug_value undef /after/ the last use since we
+      // want the value to be around when we stop at the last use
+      // instruction.
+      insertUndefDebugValue(insertPt);
+    };
+
+    if (!shouldDeferDestroyInsertion()) {
+      insertDestroyAndUndefBeforePoint(insertPt, bv);
+      return;
+    }
+
+    // Inserting a destroy before the end of a dead end could shorten the
+    // lifetime of an inout parameter or local, which would normally be expected
+    // to live to be alive at that point. If there is no subsequent
+    // reinitialisation and use of the address before the end of a dead end
+    // region, do not emit a destroy.
+    //
+    // Do a forward scan from the insertBlock.
+    if (insertBlock->succ_empty()) {
+      // This is a terminator block. The address cannot be reinitialised. Do
+      // nothing.
+      LLVM_DEBUG(llvm::dbgs()
+                 << "Deferring address destruction in dead end terminator.\n");
+      return;
+    }
+
+    auto discovered = liveness.getDiscoveredBlocks();
+    auto *function = insertBlock->getFunction();
+    BasicBlockSet liveSet(function);
+    for (auto *liveBlock : discovered) {
+      if (liveBlock != insertBlock)
+        liveSet.insert(liveBlock);
+    }
+
+    // A local allocation may be dead prior to any dealloc_stack instructions,
+    // but we still must ensure the address is destroyed before it, so add any
+    // blocks containing deallocations to the "live set".
+    if (unwrappedAllocStack) {
+      for (auto user : baseAddress->getUsersOfType<DeallocStackInst>()) {
+        auto deallocBlock = user->getParentBlock();
+        if (deallocBlock != insertBlock)
+          liveSet.insert(deallocBlock);
+      }
+    }
+
+    // Collect "reinit" blocks, and insert a destroy at the start of each.
+    llvm::SmallVector<SILBasicBlock *> reinitBlocks;
+    BasicBlockWorklist worklist(function);
+    for (auto *succ : insertBlock->getSuccessorBlocks())
+      worklist.pushIfNotVisited(succ);
+    while (auto *block = worklist.pop()) {
+      if (unwrappedAllocStack && !addressUseState.domTree->properlyDominates(
+                                     unwrappedAllocStack, &*block->begin())) {
+        // The local variable's alloc_stack does not dominate this reinit
+        // block. Inserting a destroy here would be an error, since the
+        // address would not dominate its use. This can happen when the
+        // alloc_stack is inside a loop.
+        //
+        // We cannot defer destruction. Insert at the original insertPt.
+        insertDestroyAndUndefBeforePoint(insertPt, bv);
+        return;
+      }
+
+      if (liveSet.contains(block)) {
+        reinitBlocks.push_back(block);
+      } else {
+        // This is not a live block; continue scanning forward.
+        for (auto *succ : block->getSuccessorBlocks())
+          worklist.pushIfNotVisited(succ);
+      }
+    }
+
+    LLVM_DEBUG(llvm::dbgs() << "Deferring address destruction in dead end at:\n"
+                            << *insertPt);
+    for (auto *block : reinitBlocks) {
+      LLVM_DEBUG(llvm::dbgs() << "Inserting deferred destroy at start of bb"
+                              << block->getDebugID() << "\n");
+      insertDestroyAndUndefBeforePoint(&*block->begin(), bv);
+    }
+  };
+
   // Control flow merge blocks used as insertion points.
   llvm::DenseMap<SILBasicBlock *, SmallBitVector> mergeBlocks;
 
@@ -3248,13 +3849,7 @@ void MoveOnlyAddressCheckerPImpl::insertDestroysOnBoundary(
             }
 
             auto *insertPt = &*succBlock->begin();
-            insertDestroyBeforeInstruction(addressUseState, insertPt,
-                                           liveness.getRootValue(), bits,
-                                           consumes);
-            // We insert the debug_value undef /after/ the last use since we
-            // want the value to be around when we stop at the last use
-            // instruction.
-            insertUndefDebugValue(insertPt);
+            maybeInsertDestroyAndUndef(insertPt, bits);
           }
           continue;
         }
@@ -3272,11 +3867,7 @@ void MoveOnlyAddressCheckerPImpl::insertDestroysOnBoundary(
         }
 
         auto *insertPt = inst->getNextInstruction();
-        insertDestroyBeforeInstruction(addressUseState, insertPt,
-                                       liveness.getRootValue(), bits, consumes);
-        // We insert the debug_value undef /after/ the last use since we want
-        // the value to be around when we stop at the last use instruction.
-        insertUndefDebugValue(insertPt);
+        maybeInsertDestroyAndUndef(insertPt, bits);
         continue;
       }
     }
@@ -3284,10 +3875,7 @@ void MoveOnlyAddressCheckerPImpl::insertDestroysOnBoundary(
 
   for (auto pair : boundary.getBoundaryEdges()) {
     auto *insertPt = &*pair.first->begin();
-    insertDestroyBeforeInstruction(addressUseState, insertPt,
-                                   liveness.getRootValue(), pair.second,
-                                   consumes);
-    insertUndefDebugValue(insertPt);
+    maybeInsertDestroyAndUndef(insertPt, pair.second);
     LLVM_DEBUG(llvm::dbgs() << "    Inserting destroy on edge bb"
                             << pair.first->getDebugID() << "\n");
   }
@@ -3298,10 +3886,7 @@ void MoveOnlyAddressCheckerPImpl::insertDestroysOnBoundary(
 
     if (auto *arg = dyn_cast<SILArgument>(defPair.first)) {
       auto *insertPt = &*arg->getParent()->begin();
-      insertDestroyBeforeInstruction(addressUseState, insertPt,
-                                     liveness.getRootValue(), defPair.second,
-                                     consumes);
-      insertUndefDebugValue(insertPt);
+      maybeInsertDestroyAndUndef(insertPt, defPair.second);
     } else {
       auto *inst = cast<SILInstruction>(defPair.first);
 
@@ -3325,10 +3910,7 @@ void MoveOnlyAddressCheckerPImpl::insertDestroysOnBoundary(
         insertPt = inst->getNextInstruction();
         assert(insertPt && "instruction is a terminator that wasn't handled?");
       }
-      insertDestroyBeforeInstruction(addressUseState, insertPt,
-                                     liveness.getRootValue(), defPair.second,
-                                     consumes);
-      insertUndefDebugValue(insertPt);
+      maybeInsertDestroyAndUndef(insertPt, defPair.second);
     }
   }
 
@@ -3584,7 +4166,23 @@ void ExtendUnconsumedLiveness::run() {
     }
     for (auto pair : addressUseState.reinitInsts) {
       if (pair.second.test(element)) {
-        destroys[pair.first] = DestroyKind::Reinit;
+        SILInstruction *reinit = pair.first;
+        // If the reinit stores through a begin_access and will be converted
+        // into an init, record the begin_access as the destroy point rather
+        // than the reinit itself. This keeps the old value's destroy from
+        // being sunk into the access scope (immediately before the reinit);
+        // instead liveness is extended only up to the begin_access.
+        SILInstruction *destroy = reinit;
+        if (isReinitToInitConvertibleInst(reinit)) {
+          SILValue dest;
+          if (auto *si = dyn_cast<StoreInst>(reinit))
+            dest = si->getDest();
+          else if (auto *cai = dyn_cast<CopyAddrInst>(reinit))
+            dest = cai->getDest();
+          if (auto *bai = dyn_cast_or_null<BeginAccessInst>(dest))
+            destroy = bai;
+        }
+        destroys[destroy] = DestroyKind::Reinit;
       }
     }
 
@@ -3713,6 +4311,12 @@ void ExtendUnconsumedLiveness::runOnField(
     for (auto *predecessor : block->getPredecessorBlocks()) {
       if (consumedAtExitBlocks.contains(predecessor))
         continue;
+      // A predecessor that wasn't originally live isn't on that boundary. For
+      // example, when the field is defined in a loop header and consumed in the
+      // loop, the header is consumed at entry along the back edge, but the
+      // field isn't live in the loop's preheader at all.
+      if (!originalLiveBlocks.contains(predecessor))
+        continue;
       // Add "the instruction(s) before the terminator" of the predecessor to
       // liveness.
       addPreviousInstructionToLiveness(predecessor->getTerminator(), element);
@@ -3800,6 +4404,7 @@ bool ExtendUnconsumedLiveness::isLiveAtBegin(SILBasicBlock *block,
   case Effect::Gen:
     return true;
   }
+  llvm_unreachable("covered switch");
 }
 
 bool ExtendUnconsumedLiveness::hasDefAfter(SILInstruction *start,
@@ -3962,9 +4567,13 @@ bool MoveOnlyAddressCheckerPImpl::performSingleCheck(
     // Move the debug_value to right after the markedAddress to ensure that we
     // do not actually change our liveness computation.
     //
-    // NOTE: The author is not sure if this can ever happen with SILGen output,
-    // but this is being put just to be safe.
-    di->moveAfter(markedAddress);
+    // Only do this if markedAddress is itself the initialization. Otherwise,
+    // moving the debug_value would place it before the real initialization,
+    // making the value live-in to the block. This happens when the debug_value
+    // belonged to a stacked [strict] mark that has already been checked and
+    // replaced by its operand.
+    if (addressBeginsInitialized(markedAddress))
+      di->moveAfter(markedAddress);
     liveness.updateForUse(di, TypeTreeLeafTypeRange(markedAddress),
                           false /*lifetime ending*/);
   }
@@ -4071,13 +4680,12 @@ bool MoveOnlyAddressChecker::check(
   return pimpl.changed;
 }
 bool MoveOnlyAddressChecker::completeLifetimes() {
-  // TODO: Delete once OSSALifetimeCompletion is run as part of SILGenCleanup
+  // TODO: Delete once OSSACompleteLifetime is run as part of SILGenCleanup
   bool changed = false;
 
   // Lifetimes must be completed inside out (bottom-up in the CFG).
   PostOrderFunctionInfo *postOrder = poa->get(fn);
-  OSSALifetimeCompletion completion(fn, domTree,
-                                    *deadEndBlocksAnalysis->get(fn));
+  OSSACompleteLifetime completion(fn, *deadEndBlocksAnalysis->get(fn));
   for (auto *block : postOrder->getPostOrder()) {
     for (SILInstruction &inst : reverse(*block)) {
       for (auto result : inst.getResults()) {
@@ -4086,7 +4694,7 @@ bool MoveOnlyAddressChecker::completeLifetimes() {
           continue;
         }
         if (completion.completeOSSALifetime(
-                result, OSSALifetimeCompletion::Boundary::Availability) ==
+                result, OSSACompleteLifetime::Boundary::Availability) ==
             LifetimeCompletion::WasCompleted) {
           changed = true;
         }
@@ -4097,7 +4705,7 @@ bool MoveOnlyAddressChecker::completeLifetimes() {
         continue;
       }
       if (completion.completeOSSALifetime(
-              arg, OSSALifetimeCompletion::Boundary::Availability) ==
+              arg, OSSACompleteLifetime::Boundary::Availability) ==
           LifetimeCompletion::WasCompleted) {
         changed = true;
       }

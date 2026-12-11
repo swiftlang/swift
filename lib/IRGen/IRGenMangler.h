@@ -47,7 +47,7 @@ public:
   IRGenMangler(ASTContext &Ctx) : ASTMangler(Ctx) { }
 
   std::string mangleDispatchThunk(const FuncDecl *func) {
-    llvm::SaveAndRestore X(AllowInverses, inversesAllowed(func));
+    llvm::SaveAndRestore X(AllowedInverses, inversesAllowed(func));
     beginMangling();
     appendEntity(func);
     appendOperator("Tj");
@@ -59,7 +59,7 @@ public:
   std::string mangleDerivativeDispatchThunk(
       const AbstractFunctionDecl *func,
       AutoDiffDerivativeFunctionIdentifier *derivativeId) {
-    llvm::SaveAndRestore X(AllowInverses, inversesAllowed(func));
+    llvm::SaveAndRestore X(AllowedInverses, inversesAllowed(func));
     beginManglingWithAutoDiffOriginalFunction(func);
     auto kind = Demangle::getAutoDiffFunctionKind(derivativeId->getKind());
     auto *resultIndices =
@@ -76,7 +76,7 @@ public:
 
   std::string mangleConstructorDispatchThunk(const ConstructorDecl *ctor,
                                              bool isAllocating) {
-    llvm::SaveAndRestore X(AllowInverses, inversesAllowed(ctor));
+    llvm::SaveAndRestore X(AllowedInverses, inversesAllowed(ctor));
     beginMangling();
     appendConstructorEntity(ctor, isAllocating);
     appendOperator("Tj");
@@ -84,7 +84,7 @@ public:
   }
 
   std::string mangleMethodDescriptor(const FuncDecl *func) {
-    llvm::SaveAndRestore X(AllowInverses, inversesAllowed(func));
+    llvm::SaveAndRestore X(AllowedInverses, inversesAllowed(func));
     beginMangling();
     appendEntity(func);
     appendOperator("Tq");
@@ -96,7 +96,7 @@ public:
   std::string mangleDerivativeMethodDescriptor(
       const AbstractFunctionDecl *func,
       AutoDiffDerivativeFunctionIdentifier *derivativeId) {
-    llvm::SaveAndRestore X(AllowInverses, inversesAllowed(func));
+    llvm::SaveAndRestore X(AllowedInverses, inversesAllowed(func));
     beginManglingWithAutoDiffOriginalFunction(func);
     auto kind = Demangle::getAutoDiffFunctionKind(derivativeId->getKind());
     auto *resultIndices =
@@ -113,7 +113,7 @@ public:
 
   std::string mangleConstructorMethodDescriptor(const ConstructorDecl *ctor,
                                                 bool isAllocating) {
-    llvm::SaveAndRestore X(AllowInverses, inversesAllowed(ctor));
+    llvm::SaveAndRestore X(AllowedInverses, inversesAllowed(ctor));
     beginMangling();
     appendConstructorEntity(ctor, isAllocating);
     appendOperator("Tq");
@@ -143,6 +143,12 @@ public:
     return mangleTypeSymbol(type, "Ma");
   }
 
+  /// A module's copy of the metadata access function for a back-deployed
+  /// type from another module.
+  std::string mangleBackDeploymentCopyTypeMetadataAccessFunction(Type type) {
+    return mangleTypeSymbol(type, "MaTwa");
+  }
+
   std::string
   mangleCanonicalSpecializedGenericTypeMetadataAccessFunction(Type type) {
     return mangleTypeSymbol(type, "Mb");
@@ -153,7 +159,11 @@ public:
   }
 
   std::string mangleTypeMetadataDemanglingCacheVariable(Type type) {
-    return mangleTypeSymbol(type, "MD");
+    return mangleTypeSymbol(type, "Md");
+  }
+
+  std::string mangleTypeMetadataMangledNameRef(Type type) {
+    return mangleTypeSymbol(type, "MR");
   }
 
   std::string mangleTypeFullMetadataFull(Type type) {
@@ -207,6 +217,13 @@ public:
 
   std::string mangleNominalTypeDescriptor(const NominalTypeDecl *Decl) {
     return mangleNominalTypeSymbol(Decl, "Mn");
+  }
+
+  /// A module's copy of the type descriptor for a back-deployed type from
+  /// another module.
+  std::string
+  mangleBackDeploymentCopyNominalTypeDescriptor(const NominalTypeDecl *Decl) {
+    return mangleNominalTypeSymbol(Decl, "MnTwa");
   }
 
   std::string mangleNominalTypeDescriptorRecord(const NominalTypeDecl *Decl) {
@@ -279,11 +296,11 @@ public:
   }
   
   void appendAnonymousDescriptorName(PointerUnion<DeclContext*, VarDecl*> Name){
-    if (auto DC = Name.dyn_cast<DeclContext *>()) {
+    if (auto DC = dyn_cast<DeclContext *>(Name)) {
       BaseEntitySignature nullBase(nullptr);
       return appendContext(DC, nullBase, StringRef());
     }
-    if (auto VD = Name.dyn_cast<VarDecl *>()) {
+    if (auto VD = dyn_cast<VarDecl *>(Name)) {
       return appendEntity(VD);
     }
     llvm_unreachable("unknown kind");
@@ -304,11 +321,8 @@ public:
     return finalize();
   }
 
-  std::string mangleBareProtocol(const ProtocolDecl *Decl) {
-    beginMangling();
-    appendAnyGenericType(Decl);
-    return finalize();
-  }
+  SymbolicMangling mangleBareProtocol(IRGenModule &IGM,
+                                      const ProtocolDecl *Decl);
 
   std::string mangleProtocolDescriptor(const ProtocolDecl *Decl) {
     beginMangling();
@@ -382,8 +396,12 @@ public:
       const ProtocolDecl *requirement) {
     beginMangling();
     appendAnyGenericType(proto);
-    bool isFirstAssociatedTypeIdentifier = true;
-    appendAssociatedTypePath(subject, isFirstAssociatedTypeIdentifier);
+    if (isa<GenericTypeParamType>(subject)) {
+      appendType(subject, nullptr);
+    } else {
+      bool isFirstAssociatedTypeIdentifier = true;
+      appendAssociatedTypePath(subject, isFirstAssociatedTypeIdentifier);
+    }
     appendProtocolName(requirement);
     appendOperator("TN");
     return finalize();
@@ -397,7 +415,7 @@ public:
                                     const RootProtocolConformance *conformance);
 
   std::string manglePropertyDescriptor(const AbstractStorageDecl *storage) {
-    llvm::SaveAndRestore X(AllowInverses, inversesAllowed(storage));
+    llvm::SaveAndRestore X(AllowedInverses, inversesAllowed(storage));
     beginMangling();
     appendEntity(storage);
     appendOperator("MV");
@@ -405,7 +423,7 @@ public:
   }
 
   std::string mangleFieldOffset(const ValueDecl *Decl) {
-    llvm::SaveAndRestore X(AllowInverses, inversesAllowed(Decl));
+    llvm::SaveAndRestore X(AllowedInverses, inversesAllowed(Decl));
     beginMangling();
     appendEntity(Decl);
     appendOperator("Wvd");
@@ -685,7 +703,8 @@ public:
   std::string mangleSymbolNameForMangledMetadataAccessorString(
                                            const char *kind,
                                            CanGenericSignature genericSig,
-                                           CanType type);
+                                           CanType type,
+                                           MangledTypeRefRole role);
 
   std::string mangleSymbolNameForMangledConformanceAccessorString(
                                            const char *kind,
@@ -733,7 +752,8 @@ protected:
 /// Determines if the minimum deployment target's runtime demangler will not
 /// understand the mangled name for the given type.
 /// \returns true iff the target's runtime does not understand the mangled name.
-bool mangledNameIsUnknownToDeployTarget(IRGenModule &IGM, CanType type);
+bool mangledNameIsUnknownToDeployTarget(IRGenModule &IGM, CanType type,
+                                        CanGenericSignature sig = nullptr);
 
 } // end namespace irgen
 } // end namespace swift

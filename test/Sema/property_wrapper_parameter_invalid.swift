@@ -1,4 +1,4 @@
-// RUN: %target-typecheck-verify-swift -swift-version 5 -package-name myPkg
+// RUN: %target-typecheck-verify-swift -package-name myPkg
 
 @propertyWrapper
 struct NonMutatingWrapper<T> {
@@ -137,9 +137,9 @@ public func f1(@Wrapper value: Int) {}
 // expected-error@+1 {{the parameter API wrapper of a '@usableFromInline' function must be '@usableFromInline' or public}}
 @usableFromInline func f3(@Wrapper value: Int) {}
 
-@available(*, unavailable)
+@available(*, unavailable) // expected-note {{'UnavailableWrapper' has been explicitly marked unavailable here}}
 @propertyWrapper
-struct UnavailableWrapper<T> { // expected-note {{'UnavailableWrapper' has been explicitly marked unavailable here}}
+struct UnavailableWrapper<T> {
   var wrappedValue: T
 }
 
@@ -257,7 +257,7 @@ struct OptionalWrapper<Value> { // expected-note {{'Value' declared as parameter
   init(projectedValue: Self) { self = projectedValue }
 }
 
-// expected-error@+2 {{generic parameter 'Value' could not be inferred}} expected-note@+2 {{}}
+// expected-error@+2 {{generic parameter 'Value' could not be inferred}} expected-note@+2 {{explicitly specify the generic arguments to fix this issue}}
 // expected-error@+1 {{property type 'Int' does not match 'wrappedValue' type 'Value?'}}
 func testWrappedValueMismatch(@OptionalWrapper value: Int) {}
 

@@ -174,7 +174,7 @@ func isolatedFunc() {}  // expected-note 15{{calls to global function 'isolatedF
 // CHECK-SYMB-NEXT: sil hidden [ossa] @$s21deinit_isolation_objc13DefaultDeinitCfD : $@convention(method) (@owned DefaultDeinit) -> () {
 @FirstActor
 @objc class DefaultDeinit: NSObject {
-    deinit {
+    deinit { // expected-note {{add 'isolated' to run isolated to 'FirstActor', which may be later than 'nonisolated deinit'}}
 #if !SILGEN
         isolatedFunc() // expected-error {{call to global actor 'FirstActor'-isolated global function 'isolatedFunc()' in a synchronous nonisolated context}}
 #endif
@@ -215,7 +215,7 @@ func isolatedFunc() {}  // expected-note 15{{calls to global function 'isolatedF
 @FirstActor
 @objc class NonisolatedDeinit : NSObject {
     // nonisolated deinit
-    nonisolated deinit {
+    nonisolated deinit { // expected-note {{marked as 'nonisolated' here}}
 #if !SILGEN
         isolatedFunc() // expected-error {{call to global actor 'FirstActor'-isolated global function 'isolatedFunc()' in a synchronous nonisolated context}}
 #endif
@@ -283,7 +283,7 @@ func isolatedFunc() {}  // expected-note 15{{calls to global function 'isolatedF
 @FirstActor
 @objc class DefaultDeinitInheritNonisolated: BaseWithNonisolatedDeinit {
     // nonisolated deinit
-    deinit {
+    deinit { // expected-note {{add 'isolated' to run isolated to 'FirstActor', which may be later than 'nonisolated deinit'}}
 #if !SILGEN
         isolatedFunc() // expected-error {{call to global actor 'FirstActor'-isolated global function 'isolatedFunc()' in a synchronous nonisolated context}}
 #endif
@@ -324,7 +324,7 @@ func isolatedFunc() {}  // expected-note 15{{calls to global function 'isolatedF
 @FirstActor
 @objc class NonisolatedDeinitInheritNonisolated: BaseWithNonisolatedDeinit {
     // nonisolated deinit
-    nonisolated deinit {
+    nonisolated deinit { // expected-note {{marked as 'nonisolated' here}}
 #if !SILGEN
         isolatedFunc() // expected-error {{call to global actor 'FirstActor'-isolated global function 'isolatedFunc()' in a synchronous nonisolated context}}
 #endif
@@ -369,7 +369,7 @@ func isolatedFunc() {}  // expected-note 15{{calls to global function 'isolatedF
 // MARK: - Part 2.3 - Base class with isolated deinit
 
 // CHECK-LABEL: @_inheritsConvenienceInitializers @FirstActor @objc class ImplicitDeinitInheritIsolated1 : BaseWithDeinitIsolatedOnFirstActor {
-// CHECK: @objc deinit
+// CHECK: @objc @FirstActor deinit
 // CHECK: }
 // CHECK-SYMB: // ImplicitDeinitInheritIsolated1.__isolated_deallocating_deinit
 // CHECK-SYMB-NEXT: // Isolation: global_actor. type: FirstActor
@@ -386,6 +386,7 @@ func isolatedFunc() {}  // expected-note 15{{calls to global function 'isolatedF
 @FirstActor
 @objc class DefaultDeinitIsolated1: BaseWithDeinitIsolatedOnFirstActor {
     // nonisolated deinit
+    // expected-note@+1 {{add 'isolated' to run isolated to 'FirstActor', which may be later than 'nonisolated deinit'}}
     deinit { // expected-error {{nonisolated deinitializer 'deinit' has different actor isolation from global actor 'FirstActor'-isolated overridden declaration}}
         isolatedFunc() // expected-error {{call to global actor 'FirstActor'-isolated global function 'isolatedFunc()' in a synchronous nonisolated context}}
     }
@@ -434,6 +435,7 @@ func isolatedFunc() {}  // expected-note 15{{calls to global function 'isolatedF
 @FirstActor
 @objc class NonisolatedDeinitIsolated1: BaseWithDeinitIsolatedOnFirstActor {
     // nonisolated deinit
+    // expected-note@+1 {{marked as 'nonisolated' here}}
     nonisolated deinit { // expected-error {{nonisolated deinitializer 'deinit' has different actor isolation from global actor 'FirstActor'-isolated overridden declaration}}
         isolatedFunc() // expected-error {{call to global actor 'FirstActor'-isolated global function 'isolatedFunc()' in a synchronous nonisolated context}}
     }
@@ -469,7 +471,7 @@ func isolatedFunc() {}  // expected-note 15{{calls to global function 'isolatedF
 // MARK: - Part 2.4 - Base class with isolated deinit with different actor
 
 // CHECK-LABEL: @_inheritsConvenienceInitializers @FirstActor @objc class ImplicitDeinitInheritIsolated2 : BaseWithDeinitIsolatedOnSecondActor {
-// CHECK: @objc deinit
+// CHECK: @objc @SecondActor deinit
 // CHECK: }
 // CHECK-SYMB: // ImplicitDeinitInheritIsolated2.__isolated_deallocating_deinit
 // CHECK-SYMB-NEXT: // Isolation: global_actor. type: SecondActor
@@ -513,6 +515,7 @@ func isolatedFunc() {}  // expected-note 15{{calls to global function 'isolatedF
 @FirstActor
 @objc class NonisolatedDeinitIsolated2: BaseWithDeinitIsolatedOnSecondActor {
     // nonisolated deinit
+    // expected-note@+1 {{marked as 'nonisolated' here}}
     nonisolated deinit { // expected-error {{nonisolated deinitializer 'deinit' has different actor isolation from global actor 'SecondActor'-isolated overridden declaration}}
         isolatedFunc() // expected-error {{call to global actor 'FirstActor'-isolated global function 'isolatedFunc()' in a synchronous nonisolated context}}
     }

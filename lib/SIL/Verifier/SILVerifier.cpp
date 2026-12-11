@@ -12,9 +12,10 @@
 
 #define DEBUG_TYPE "sil-verifier"
 
+#include "FlowSensitiveVerifier.h"
+
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTSynthesis.h"
-#include "swift/AST/AnyFunctionRef.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/ExistentialLayout.h"
@@ -36,10 +37,10 @@
 #include "swift/SIL/Dominance.h"
 #include "swift/SIL/DynamicCasts.h"
 #include "swift/SIL/InstructionUtils.h"
+#include "swift/SIL/LoopInfo.h"
 #include "swift/SIL/MemAccessUtils.h"
 #include "swift/SIL/OwnershipLiveness.h"
 #include "swift/SIL/OwnershipUtils.h"
-#include "swift/SIL/PostOrder.h"
 #include "swift/SIL/PrettyStackTrace.h"
 #include "swift/SIL/PrunedLiveness.h"
 #include "swift/SIL/SILDebugScope.h"
@@ -54,7 +55,6 @@
 #include "swift/SIL/TypeLowering.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/PostOrderIterator.h"
-#include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
@@ -62,6 +62,7 @@
 #include <memory>
 
 using namespace swift;
+using namespace swift::silverifier;
 
 using Lowering::AbstractionPattern;
 
@@ -90,51 +91,42 @@ static llvm::cl::opt<bool> VerifyDIHoles("verify-di-holes", llvm::cl::init(
 static llvm::cl::opt<bool> SkipConvertEscapeToNoescapeAttributes(
     "verify-skip-convert-escape-to-noescape-attributes", llvm::cl::init(false));
 
-// Allow unit tests to gradually migrate toward -allow-critical-edges=false.
-static llvm::cl::opt<bool> AllowCriticalEdges("allow-critical-edges",
-                                              llvm::cl::init(true));
+static llvm::cl::opt<bool> VerifyReducibleLoops(
+    "verify-reducible-loops", llvm::cl::init(false),
+    llvm::cl::desc("Verify that SIL does not contain irreducible loops"));
+
 extern llvm::cl::opt<bool> SILPrintDebugInfo;
 
-void swift::verificationFailure(const Twine &complaint,
-              const SILInstruction *atInstruction,
-              const SILArgument *atArgument,
-              const std::function<void()> &extraContext) {
-  const SILFunction *f = nullptr;
-  StringRef funcName = "?";
-  if (atInstruction) {
-    f = atInstruction->getFunction();
-    funcName = f->getName();
-  } else if (atArgument) {
-    f = atArgument->getFunction();
-    funcName = f->getName();
-  }
+void swift::verificationFailure(
+    const Twine &complaint, const SILInstruction *atInstruction,
+    llvm::function_ref<void(SILPrintContext &ctx)> extraContext) {
+  llvm::raw_ostream &out = llvm::dbgs();
+  SILPrintContext ctx(out);
+
+  auto *f = atInstruction->getFunction();
+  StringRef funcName = f->getName();
   if (ContinueOnFailure) {
-    llvm::dbgs() << "Begin Error in function " << funcName << "\n";
+    out << "Begin Error in function " << funcName << "\n";
   }
 
-  llvm::dbgs() << "SIL verification failed: " << complaint << "\n";
+  out << "SIL verification failed: " << complaint << "\n";
   if (extraContext)
-    extraContext();
+    extraContext(ctx);
 
-  if (atInstruction) {
-    llvm::dbgs() << "Verifying instruction:\n";
-    atInstruction->printInContext(llvm::dbgs());
-  } else if (atArgument) {
-    llvm::dbgs() << "Verifying argument:\n";
-    atArgument->printInContext(llvm::dbgs());
-  }
+  out << "Verifying instruction:\n";
+  atInstruction->printInContext(ctx);
   if (ContinueOnFailure) {
-    llvm::dbgs() << "End Error in function " << funcName << "\n";
+    out << "End Error in function " << funcName << "\n";
     return;
   }
 
   if (f) {
-    llvm::dbgs() << "In function:\n";
-    f->print(llvm::dbgs());
+    out << "In function:\n";
+    f->print(out);
     if (DumpModuleOnFailure) {
       // Don't do this by default because modules can be _very_ large.
-      llvm::dbgs() << "In module:\n";
-      f->getModule().print(llvm::dbgs());
+      out << "In module:\n";
+      f->getModule().print(out);
     }
   }
 
@@ -146,6 +138,153 @@ void swift::verificationFailure(const Twine &complaint,
     exit(1);
 }
 
+void swift::verificationFailure(
+    const Twine &complaint, const SILArgument *atArgument,
+    llvm::function_ref<void(SILPrintContext &ctx)> extraContext) {
+  llvm::raw_ostream &out = llvm::dbgs();
+  SILPrintContext ctx(out);
+
+  auto *f = atArgument->getFunction();
+  StringRef funcName = f->getName();
+
+  if (ContinueOnFailure) {
+    out << "Begin Error in function " << funcName << "\n";
+  }
+
+  out << "SIL verification failed: " << complaint << "\n";
+  if (extraContext)
+    extraContext(ctx);
+
+  out << "Verifying argument:\n";
+  atArgument->printInContext(ctx);
+
+  if (ContinueOnFailure) {
+    out << "End Error in function " << funcName << "\n";
+    return;
+  }
+
+  if (f) {
+    out << "In function:\n";
+    f->print(out);
+    if (DumpModuleOnFailure) {
+      // Don't do this by default because modules can be _very_ large.
+      out << "In module:\n";
+      f->getModule().print(out);
+    }
+  }
+
+  // We abort by default because we want to always crash in
+  // the debugger.
+  if (AbortOnFailure)
+    abort();
+  else
+    exit(1);
+}
+
+void swift::verificationFailure(
+    const Twine &complaint, SILValue atValue,
+    llvm::function_ref<void(SILPrintContext &ctx)> extraContext) {
+  llvm::raw_ostream &out = llvm::dbgs();
+  SILPrintContext ctx(out);
+
+  const SILFunction *f = atValue->getFunction();
+  StringRef funcName = f->getName();
+  if (ContinueOnFailure) {
+    out << "Begin Error in function " << funcName << "\n";
+  }
+
+  out << "SIL verification failed: " << complaint << "\n";
+  if (extraContext)
+    extraContext(ctx);
+
+  out << "Verifying value:\n";
+  atValue->printInContext(ctx);
+
+  if (ContinueOnFailure) {
+    out << "End Error in function " << funcName << "\n";
+    return;
+  }
+
+  if (f) {
+    out << "In function:\n";
+    f->print(out);
+    if (DumpModuleOnFailure) {
+      // Don't do this by default because modules can be _very_ large.
+      out << "In module:\n";
+      f->getModule().print(out);
+    }
+  }
+
+  // We abort by default because we want to always crash in
+  // the debugger.
+  if (AbortOnFailure)
+    abort();
+  else
+    exit(1);
+}
+
+void swift::verificationFailure(
+    const Twine &complaint, const SILFunction *f,
+    llvm::function_ref<void(SILPrintContext &ctx)> extraContext) {
+  llvm::raw_ostream &out = llvm::dbgs();
+  SILPrintContext ctx(out);
+
+  StringRef funcName = f->getName();
+
+  if (ContinueOnFailure) {
+    out << "Begin Error in function " << funcName << "\n";
+  }
+
+  out << "SIL verification failed: " << complaint << "\n";
+  if (extraContext)
+    extraContext(ctx);
+
+  if (ContinueOnFailure) {
+    out << "End Error in function " << funcName << "\n";
+    return;
+  }
+
+  if (f) {
+    out << "In function:\n";
+    f->print(out);
+    if (DumpModuleOnFailure) {
+      // Don't do this by default because modules can be _very_ large.
+      out << "In module:\n";
+      f->getModule().print(out);
+    }
+  }
+
+  // We abort by default because we want to always crash in
+  // the debugger.
+  if (AbortOnFailure)
+    abort();
+  else
+    exit(1);
+}
+
+void swift::verificationFailure(
+    const Twine &complaint, const SILWitnessTable *wtable,
+    llvm::function_ref<void(SILPrintContext &ctx)> extraContext) {
+  llvm::raw_ostream &out = llvm::dbgs();
+  SILPrintContext ctx(out);
+
+  if (ContinueOnFailure) {
+    out << "Begin Error in witness table ";
+    wtable->getConformance()->printName(out);
+    out << "\n";
+  }
+
+  out << "SIL verification failed: " << complaint << "\n";
+  if (extraContext)
+    extraContext(ctx);
+
+  // We abort by default because we want to always crash in
+  // the debugger.
+  if (AbortOnFailure)
+    abort();
+  else
+    exit(1);
+}
 
 // The verifier is basically all assertions, so don't compile it with NDEBUG to
 // prevent release builds from triggering spurious unused variable warnings.
@@ -176,16 +315,6 @@ template <class S>
 struct AddressTypeSynthesizer {
   S sub;
 };
-template <class S>
-constexpr AddressTypeSynthesizer<S> _address(const S &s) {
-  return AddressTypeSynthesizer<S>{s};
-}
-template <class S>
-SILType synthesizeSILType(SynthesisContext &SC,
-                          const AddressTypeSynthesizer<S> &s) {
-  return SILType::getPrimitiveAddressType(
-           synthesizeType(SC, s.sub)->getCanonicalType());
-}
 
 } // end anonymous namespace
 
@@ -255,11 +384,13 @@ class SILVerifierBase : public SILInstructionVisitor<Impl> {
 public:
   // visitCLASS calls visitPARENT and checkCLASS.
   // checkCLASS does nothing by default.
-#define INST(CLASS, PARENT)                                     \
-  void visit##CLASS(CLASS *I) {                                 \
-    static_cast<Impl*>(this)->visit##PARENT(I);                 \
-    static_cast<Impl*>(this)->check##CLASS(I);                  \
-  }                                                             \
+#define INST(CLASS, PARENT)                                                    \
+  void visit##CLASS(CLASS *I) {                                                \
+    typename Impl::VerifierErrorEmitterGuard guard(static_cast<Impl *>(this),  \
+                                                   I);                         \
+    static_cast<Impl *>(this)->visit##PARENT(I);                               \
+    static_cast<Impl *>(this)->check##CLASS(I);                                \
+  }                                                                            \
   void check##CLASS(CLASS *I) {}
 #include "swift/SIL/SILNodes.def"
 
@@ -268,12 +399,41 @@ public:
   }
   void checkSILInstruction(SILInstruction *I) {}
 };
+
+/// Information about the computed C array projection, if any, attached to a
+/// given stored property.
+struct CArrayProjectionInfo {
+  VarDecl *computedProperty;
+  CArrayProjection storedProjection;
+  CArrayProjection computedProjection;
+  Decl *computedCounterpart;
+
+  static std::optional<CArrayProjectionInfo>
+  forStoredProperty(VarDecl *property) {
+    auto *attr = property->getAttrs().getAttribute<CArrayProjectionAttr>();
+    if (!attr)
+      return std::nullopt;
+    
+    auto *modern = dyn_cast_or_null<VarDecl>(attr->getCounterpart());
+    if (!modern)
+      return std::nullopt;
+
+    auto *modernAttr = modern->getAttrs().getAttribute<CArrayProjectionAttr>();
+    if (!modernAttr)
+      return std::nullopt;
+
+    return CArrayProjectionInfo{modern, attr->getProjection(),
+                                modernAttr->getProjection(),
+                                modernAttr->getCounterpart()};
+  }
+};
 } // end anonymous namespace
 
 namespace {
 
 /// Verify invariants on a key path component.
 void verifyKeyPathComponent(SILModule &M,
+                            const SILFunction *F,
                             TypeExpansionContext typeExpansionContext,
                             SerializedKind_t serializedKind,
                             llvm::function_ref<void(bool, StringRef)> require,
@@ -368,29 +528,47 @@ void verifyKeyPathComponent(SILModule &M,
   switch (auto kind = component.getKind()) {
   case KeyPathPatternComponent::Kind::StoredProperty: {
     auto property = component.getStoredPropertyDecl();
-    if (expansion == ResilienceExpansion::Minimal) {
+    if (expansion == ResilienceExpansion::Minimal &&
+        !M.getASTContext().LangOpts.hasFeature(Feature::Embedded)) {
       require(property->getEffectiveAccess() >= AccessLevel::Package,
               "Key path in serialized function cannot reference non-public "
               "property");
     }
 
-    auto fieldTy = baseTy->getTypeOfMember(property)
-                         ->getReferenceStorageReferent()
-                         ->getCanonicalType();
-    require(getTypeInExpansionContext(fieldTy) ==
-                getTypeInExpansionContext(componentTy),
-            "property decl should be a member of the base with the same type "
-            "as the component");
     require(property->hasStorage(), "property must be stored");
     require(!checkResilience(property, M.getSwiftModule(),
                              expansion, serializedKind),
             "cannot access storage of resilient property");
-    auto propertyTy =
-        loweredBaseTy.getFieldType(property, M, typeExpansionContext);
-    require(propertyTy.getObjectType()
-              == loweredComponentTy.getObjectType(),
-            "component type should match the maximal abstraction of the "
-            "formal type");
+
+    // Modern C array projections use a `stored_property` component with
+    // the legacy projection in `getStoredPropertyDecl()`, but the modern
+    // projection's type in `getComponentTy()`.
+    auto cArrayInfo = CArrayProjectionInfo::forStoredProperty(property);
+    if (cArrayInfo && baseTy->getTypeOfMember(cArrayInfo->computedProperty)
+                          ->getCanonicalType() == componentTy) {
+      require(cArrayInfo->storedProjection != CArrayProjection::Modern,
+              "stored property must not be a modern C array projection");
+      require(cArrayInfo->computedProjection == CArrayProjection::Modern,
+              "computed property must be a modern C array projection");
+      require(cArrayInfo->computedCounterpart == property,
+              "C array counterpart relationship must be reciprocal");
+      require(!cArrayInfo->computedProperty->hasStorage(),
+              "modern projection of a C array must not be stored");
+    } else {
+      auto fieldTy = baseTy->getTypeOfMember(property)
+                           ->getReferenceStorageReferent()
+                           ->getCanonicalType();
+      require(getTypeInExpansionContext(fieldTy) ==
+                  getTypeInExpansionContext(componentTy),
+              "property decl should be a member of the base with the same "
+              "type as the component");
+      auto propertyTy =
+          loweredBaseTy.getFieldType(property, M, typeExpansionContext);
+      require(propertyTy.getObjectType()
+                == loweredComponentTy.getObjectType(),
+              "component type should match the maximal abstraction of the "
+              "formal type");
+    }
     break;
   }
     
@@ -514,7 +692,18 @@ void verifyKeyPathComponent(SILModule &M,
         auto opIndex = index.Operand;
         auto contextType =
           index.LoweredType.subst(M, patternSubs);
-        require(contextType == operands[opIndex].get()->getType(),
+        auto operandType = operands[opIndex].get()->getType();
+        // The operand normally matches the pattern's lowered type exactly.
+        // In opaque-values mode, SILGen records address-only indices'
+        // LoweredType in the pattern as the address form (since the keypath
+        // runtime ABI passes them by address), but the operand is still at
+        // object type until AddressLowering rewrites it. Accept that
+        // intermediate shape.
+        require(contextType == operandType ||
+                    (!SILAddressConventions::forFunctionOrRawSIL(F, M)
+                          .useLoweredAddresses() &&
+                     (contextType.isAddress() && operandType.isObject() &&
+                      contextType.getObjectType() == operandType)),
                 "operand must match type required by pattern");
         SILType loweredType = index.LoweredType;
         require(
@@ -727,12 +916,7 @@ struct ImmutableAddressUseVerifier {
       case SILInstructionKind::IgnoredUseInst:
         break;
       case SILInstructionKind::DebugValueInst:
-        if (cast<DebugValueInst>(inst)->hasAddrVal())
-          break;
-        else {
-          llvm::errs() << "Unhandled, unexpected instruction: " << *inst;
-          llvm_unreachable("invoking standard assertion failure");
-        }
+        break;
       case SILInstructionKind::AddressToPointerInst:
         // We assume that the user is attempting to do something unsafe since we
         // are converting to a raw pointer. So just ignore this use.
@@ -790,7 +974,12 @@ struct ImmutableAddressUseVerifier {
         }
         return true;
       }
-      case SILInstructionKind::UnconditionalCheckedCastAddrInst:
+      case SILInstructionKind::UnconditionalCheckedCastAddrInst: {
+        auto *cast = swift::cast<UnconditionalCheckedCastAddrInst>(inst);
+        if (use->get() == cast->getDest() || !cast->isCopy())
+          return true;
+        break;
+      }
       case SILInstructionKind::UncheckedRefCastAddrInst:
         if (isConsumingOrMutatingMoveAddrUse(use)) {
           return true;
@@ -801,6 +990,7 @@ struct ImmutableAddressUseVerifier {
         case CastConsumptionKind::BorrowAlways:
           llvm_unreachable("checked_cast_addr_br cannot have BorrowAlways");
         case CastConsumptionKind::CopyOnSuccess:
+        case CastConsumptionKind::TestOnly:
           break;
         case CastConsumptionKind::TakeAlways:
         case CastConsumptionKind::TakeOnSuccess:
@@ -842,15 +1032,14 @@ struct ImmutableAddressUseVerifier {
           llvm::copy(result->getUses(), std::back_inserter(worklist));
         }
         break;
-      case SILInstructionKind::UncheckedTakeEnumDataAddrInst: {
-        if (!cast<UncheckedTakeEnumDataAddrInst>(inst)->isDestructive()) {
-          for (auto result : inst->getResults()) {
-            llvm::copy(result->getUses(), std::back_inserter(worklist));
-          }
-          break;
-        }
+      case SILInstructionKind::UncheckedTakeEnumDataAddrInst:
         return true;
-      }
+      case SILInstructionKind::UncheckedBorrowEnumDataAddrInst:
+      case SILInstructionKind::UncheckedInPlaceEnumDataAddrInst:
+        for (auto result : inst->getResults()) {
+          llvm::copy(result->getUses(), std::back_inserter(worklist));
+        }
+        break;
       case SILInstructionKind::TuplePackElementAddrInst: {
         if (&cast<TuplePackElementAddrInst>(inst)->getOperandRef(
               TuplePackElementAddrInst::TupleOperand) == use) {
@@ -914,6 +1103,7 @@ class SILVerifier : public SILVerifierBase<SILVerifier> {
   ModuleDecl *M;
   const SILFunction &F;
   CalleeCache *calleeCache;
+  DominanceInfo *Dominance;
   SILFunctionConventions fnConv;
   Lowering::TypeConverter &TC;
 
@@ -921,22 +1111,119 @@ class SILVerifier : public SILVerifierBase<SILVerifier> {
   bool checkLinearLifetime = false;
 
   SmallVector<std::pair<StringRef, SILType>, 16> DebugVars;
-  const SILInstruction *CurInstruction = nullptr;
-  const SILArgument *CurArgument = nullptr;
-  std::unique_ptr<DominanceInfo> Dominance;
 
-  // Used for dominance checking within a basic block.
-  llvm::DenseMap<const SILInstruction *, unsigned> InstNumbers;
+public:
+  class VerifierErrorEmitter {
+    std::optional<std::variant<const SILInstruction *, const SILArgument *,
+                               const SILFunction *, const SILWitnessTable *>>
+        value;
 
-  /// TODO: LifetimeCompletion: Remove.
-  std::shared_ptr<DeadEndBlocks> DEBlocks;
+  public:
+    class VerifierErrorEmitterGuard {
+      SILVerifier *verifier;
+
+      VerifierErrorEmitter &getEmitter() const {
+        return verifier->ErrorEmitter;
+      }
+
+    public:
+      VerifierErrorEmitterGuard(SILVerifier *verifier,
+                                const SILInstruction *inst)
+          : verifier(verifier) {
+        assert(!bool(getEmitter().value) &&
+               "Cannot emit errors for two different "
+               "constructs at the same time?!");
+        getEmitter().value = inst;
+      }
+
+      VerifierErrorEmitterGuard(SILVerifier *verifier, const SILFunction *f)
+          : verifier(verifier) {
+        assert(!bool(getEmitter().value) &&
+               "Cannot emit errors for two different "
+               "constructs at the same time?!");
+        getEmitter().value = f;
+      }
+
+      VerifierErrorEmitterGuard(SILVerifier *verifier, const SILArgument *arg)
+          : verifier(verifier) {
+        assert(!bool(getEmitter().value) &&
+               "Cannot emit errors for two different "
+               "constructs at the same time?!");
+        getEmitter().value = arg;
+      }
+
+      VerifierErrorEmitterGuard(SILVerifier *verifier, const SILWitnessTable *wtable)
+          : verifier(verifier) {
+        assert(!bool(getEmitter().value) &&
+               "Cannot emit errors for two different "
+               "constructs at the same time?!");
+        getEmitter().value = wtable;
+      }
+
+      ~VerifierErrorEmitterGuard() { getEmitter().value = {}; }
+    };
+
+    class VerifierErrorEmitterUnguard {
+      SILVerifier *verifier;
+      decltype(value) restore;
+
+      VerifierErrorEmitter &getEmitter() const {
+        return verifier->ErrorEmitter;
+      }
+
+    public:
+      VerifierErrorEmitterUnguard(SILVerifier *verifier)
+          : verifier(verifier) {
+        assert(bool(getEmitter().value) && "Construct is already unset");
+        restore = getEmitter().value;
+        getEmitter().value = {};
+      }
+
+      ~VerifierErrorEmitterUnguard() { getEmitter().value = restore; }
+    };
+
+    void emitError(const Twine &complaint,
+                   llvm::function_ref<void(SILPrintContext &)> extraContext) {
+      if (!value.has_value()) {
+        llvm::report_fatal_error("Must have a construct to emit for");
+      }
+
+      auto v = *value;
+      if (std::holds_alternative<const SILInstruction *>(v)) {
+        return verificationFailure(
+            complaint, std::get<const SILInstruction *>(v), extraContext);
+      }
+
+      if (std::holds_alternative<const SILArgument *>(v)) {
+        return verificationFailure(complaint, std::get<const SILArgument *>(v),
+                                   extraContext);
+      }
+
+      if (std::holds_alternative<const SILFunction *>(v)) {
+        return verificationFailure(complaint, std::get<const SILFunction *>(v),
+                                   extraContext);
+      }
+
+      if (std::holds_alternative<const SILWitnessTable *>(v)) {
+        return verificationFailure(complaint, std::get<const SILWitnessTable *>(v),
+                                   extraContext);
+      }
+
+      llvm::report_fatal_error("Unhandled case?!");
+    }
+  };
+  using VerifierErrorEmitterGuard =
+      VerifierErrorEmitter::VerifierErrorEmitterGuard;
+
+private:
+  VerifierErrorEmitter ErrorEmitter;
+  std::unique_ptr<DominanceInfo> LocalDominance = nullptr;
 
   /// Blocks without function exiting paths.
   ///
   /// Used to verify extend_lifetime instructions.
   ///
-  /// TODO: LifetimeCompletion: shared_ptr -> unique_ptr
-  std::shared_ptr<DeadEndBlocks> deadEndBlocks;
+  std::unique_ptr<DeadEndBlocks> deadEndBlocks;
 
   /// A cache of the isOperandInValueUse check. When we process an operand, we
   /// fix this for each of its uses.
@@ -971,15 +1258,12 @@ class SILVerifier : public SILVerifierBase<SILVerifier> {
   SILVerifier(const SILVerifier&) = delete;
   void operator=(const SILVerifier&) = delete;
 public:
-  bool isSILOwnershipEnabled() const {
-    return F.getModule().getOptions().VerifySILOwnership;
-  }
-
   void _require(bool condition, const Twine &complaint,
-                const std::function<void()> &extraContext = nullptr) {
+                llvm::function_ref<void(SILPrintContext &)> extraContext
+                  = nullptr) {
     if (condition) return;
 
-    verificationFailure(complaint, CurInstruction, CurArgument, extraContext);
+    ErrorEmitter.emitError(complaint, extraContext);
   }
 #define require(condition, complaint) \
   _require(bool(condition), complaint ": " #condition)
@@ -1051,24 +1335,19 @@ public:
     forbidObjectType(UnownedStorageType, value, valueDescription);
   }
 
-  // Require that the operand is a reference-counted type, or an Optional
+  // Require that the operand permits reference storage, or is an Optional
   // thereof.
   void requireReferenceOrOptionalReferenceValue(SILValue value,
                                                 const Twine &valueDescription) {
-    require(value->getType().isObject(), valueDescription +" must be an object");
-    
-    auto objectTy = value->getType().unwrapOptionalType();
-    
-    // Immortal C++ foreign reference types are represented as trivially lowered
-    // types since they do not require retain/release calls.
-    bool isImmortalFRT = objectTy.isForeignReferenceType() &&
-                         objectTy.getASTType()->getReferenceCounting() ==
-                             ReferenceCounting::None;
+    require(value->getType().isObject(),
+            valueDescription + " must be an object");
 
-    require(objectTy.isReferenceCounted(F.getModule()) || isImmortalFRT,
+    auto objectTy = value->getType().unwrapOptionalType();
+    require(objectTy.getASTType()->allowsOwnership(
+                F.getGenericSignature().getPointer()),
             valueDescription + " must have reference semantics");
   }
-  
+
   // Require that the operand is a type that supports reference storage
   // modifiers.
   void requireReferenceStorageCapableValue(SILValue value,
@@ -1087,10 +1366,10 @@ public:
             what + " must be Optional<Builtin.Executor>");
   }
 
-  /// Require the operand to be an object of some type that conforms to
-  /// Actor or DistributedActor.
-  void requireAnyActorType(SILValue value, bool allowOptional,
-                           bool allowExecutor, const Twine &what) {
+  /// Require the operand to be an object of some type that can be used to hop
+  /// since we can extract an executor from it.
+  void canExtractExecutorFrom(SILValue value, bool allowOptional,
+                              bool allowExecutor, const Twine &what) {
     auto type = value->getType();
     require(type.isObject(), what + " must be an object type");
 
@@ -1101,20 +1380,24 @@ public:
     }
     if (allowExecutor && isa<BuiltinExecutorType>(actorType))
       return;
-    require(actorType->isAnyActorType(),
+    require(actorType->canBeIsolatedTo(),
             what + " must be some kind of actor type");
   }
 
   /// Assert that two types are equal.
   void requireSameType(Type type1, Type type2, const Twine &complaint) {
     _require(type1->isEqual(type2), complaint,
-             [&] { llvm::dbgs() << "  " << type1 << "\n  " << type2 << '\n'; });
+             [&](SILPrintContext &ctx) {
+      ctx.OS() << "  " << type1 << "\n  " << type2 << '\n';
+    });
   }
 
   /// Assert that two types are equal.
   void requireSameType(SILType type1, SILType type2, const Twine &complaint) {
     _require(type1 == type2, complaint,
-             [&] { llvm::dbgs() << "  " << type1 << "\n  " << type2 << '\n'; });
+             [&](SILPrintContext &ctx) {
+      ctx.OS() << "  " << type1 << "\n  " << type2 << '\n';
+    });
   }
 
   SynthesisContext getSynthesisContext() {
@@ -1124,11 +1407,9 @@ public:
   }
 
   DeadEndBlocks &getDeadEndBlocks() {
-    if (DEBlocks) {
-      deadEndBlocks = DEBlocks;
-    } else {
+    if (!deadEndBlocks) {
       deadEndBlocks =
-          std::make_shared<DeadEndBlocks>(const_cast<SILFunction *>(&F));
+          std::make_unique<DeadEndBlocks>(const_cast<SILFunction *>(&F));
     }
     return *deadEndBlocks;
   }
@@ -1145,32 +1426,22 @@ public:
                                          CanSILFunctionType type2,
                                          const Twine &what,
                                          SILFunction &inFunction) {
-    auto complain = [=](const char *msg) -> std::function<void()> {
-      return [=]{
-        llvm::dbgs() << "  " << msg << '\n'
-                     << "  " << type1 << "\n  " << type2 << '\n';
-      };
-    };
-    auto complainBy = [=](std::function<void()> msg) -> std::function<void()> {
-      return [=]{
-        msg();
-        llvm::dbgs() << '\n';
-        llvm::dbgs() << "  " << type1 << "\n  " << type2 << '\n';
-      };
-    };
-
     // If we didn't have a failure, return.
     auto Result = type1->isABICompatibleWith(type2, inFunction);
     if (Result.isCompatible())
       return;
 
     if (!Result.hasPayload()) {
-      _require(false, what, complain(Result.getMessage().data()));
+      _require(false, what, [&](SILPrintContext &ctx) {
+        ctx.OS() << "  " << Result.getMessage().data() << '\n'
+                 << "  " << type1 << "\n  " << type2 << '\n';
+      });
     } else {
-      _require(false, what, complainBy([=] {
-                 llvm::dbgs() << " " << Result.getMessage().data()
-                              << ".\nParameter: " << Result.getPayload();
-               }));
+      _require(false, what, [&](SILPrintContext &ctx) {
+        ctx.OS() << " " << Result.getMessage().data()
+                 << ".\nParameter: " << Result.getPayload()
+                 << "\n  " << type1 << "\n  " << type2 << '\n';
+      });
     }
   }
 
@@ -1196,46 +1467,39 @@ public:
   template <class T>
   T *requireValueKind(SILValue value, const Twine &what) {
     auto match = dyn_cast<T>(value);
-    _require(match != nullptr, what, [=] { llvm::dbgs() << value; });
+    _require(match != nullptr, what, [=](SILPrintContext &ctx) {
+      value->print(ctx);
+    });
     return match;
   }
 
-  static unsigned numInstsInFunction(const SILFunction &F) {
-    unsigned numInsts = 0;
-    for (auto &BB : F) {
-      numInsts += std::distance(BB.begin(), BB.end());
-    }
-    return numInsts;
-  }
-
   SILVerifier(const SILFunction &F, CalleeCache *calleeCache,
-              bool SingleFunction, bool checkLinearLifetime)
-      : M(F.getModule().getSwiftModule()), F(F),
-        calleeCache(calleeCache),
-        fnConv(F.getConventionsInContext()), TC(F.getModule().Types),
+              DominanceInfo *dominanceInfo = nullptr,
+              bool SingleFunction = true, bool checkLinearLifetime = true)
+      : M(F.getModule().getSwiftModule()), F(F), calleeCache(calleeCache),
+        Dominance(dominanceInfo), fnConv(F.getConventionsInContext()),
+        TC(F.getModule().Types),
         SingleFunction(SingleFunction),
-        checkLinearLifetime(checkLinearLifetime),
-        Dominance(nullptr),
-        InstNumbers(numInstsInFunction(F)) {
+        checkLinearLifetime(checkLinearLifetime) {
     if (F.isExternalDeclaration())
       return;
 
     // Check to make sure that all blocks are well formed.  If not, the
     // SILVerifier object will explode trying to compute dominance info.
-    unsigned InstIdx = 0;
     for (auto &BB : F) {
       require(!BB.empty(), "Basic blocks cannot be empty");
       require(isa<TermInst>(BB.back()),
               "Basic blocks must end with a terminator instruction");
-      for (auto &I : BB)
-        InstNumbers[&I] = InstIdx++;
     }
 
-    Dominance.reset(new DominanceInfo(const_cast<SILFunction *>(&F)));
+    if (!Dominance) {
+      LocalDominance.reset(new DominanceInfo(const_cast<SILFunction *>(&F)));
+      Dominance = LocalDominance.get();
+    }
 
     auto *DebugScope = F.getDebugScope();
     require(DebugScope, "All SIL functions must have a debug scope");
-    require(DebugScope->Parent.get<SILFunction *>() == &F,
+    require(cast<SILFunction *>(DebugScope->Parent) == &F,
             "Scope of SIL function points to different function");
   }
 
@@ -1252,7 +1516,7 @@ public:
     if (aBlock != bBlock)
       return Dominance->properlyDominates(aBlock, bBlock);
 
-    return InstNumbers[a] < InstNumbers[b];
+    return a->strictlyDominatesInBlock(b);
   }
 
   void visitSILPhiArgument(SILPhiArgument *arg) {
@@ -1262,20 +1526,14 @@ public:
     assert(arg->isPhi() && "precondition");
     for (SILBasicBlock *predBB : arg->getParent()->getPredecessorBlocks()) {
       auto *TI = predBB->getTerminator();
+      require(isa<BranchInst>(TI), "All phi inputs must be branch operands.");
       if (F.hasOwnership()) {
-        require(isa<BranchInst>(TI), "All phi inputs must be branch operands.");
-
         // Address-only values are potentially unmovable when borrowed. See also
         // checkOwnershipForwardingInst. A phi implies a move of its arguments
         // because they can't necessarily all reuse the same storage.
         require((!arg->getType().isAddressOnly(F)
                  || arg->getOwnershipKind() != OwnershipKind::Guaranteed),
                 "Guaranteed address-only phi not allowed--implies a copy");
-      } else {
-        // FIXME: when critical edges are removed and cond_br arguments are
-        // disallowed, only allow BranchInst.
-        require(isa<BranchInst>(TI) || isa<CondBranchInst>(TI),
-                "All phi argument inputs must be from branches.");
       }
     }
     if (arg->isPhi()) {
@@ -1292,7 +1550,7 @@ public:
   }
 
   void visitSILArgument(SILArgument *arg) {
-    CurArgument = arg;
+    VerifierErrorEmitterGuard guard(this, arg);
     checkLegalType(arg->getFunction(), arg, nullptr);
 
     if (checkLinearLifetime) {
@@ -1317,7 +1575,7 @@ public:
     if (fArg->getType().isAddress())
       checkAddressWalkerCanVisitAllTransitiveUses(fArg);
 
-    if (fArg->getModule().getStage() == SILStage::Lowered ||
+    if (fArg->getModule().haveFunctionTypesBeenRewritten() ||
         !fArg->getType().isAddress() ||
         !fArg->hasConvention(SILArgumentConvention::Indirect_In_Guaranteed))
       return;
@@ -1327,7 +1585,6 @@ public:
   }
 
   void visitSILInstruction(SILInstruction *I) {
-    CurInstruction = I;
     checkSILInstruction(I);
 
     // Check the SILLLocation attached to the instruction,
@@ -1347,20 +1604,26 @@ public:
   }
 
   void checkValueBaseOwnership(ValueBase *V) {
-    // If ownership is not enabled, bail.
-    if (!isSILOwnershipEnabled())
-      return;
-
     SILFunction *F = V->getFunction();
     assert(F && "Expected value base with parent function");
-    // If we do not have qualified ownership, then do not verify value base
-    // ownership.
+    // Note that linear lifetimes of values with ownership are checked in
+    // Verification.swift.
     if (!F->hasOwnership()) {
       require(SILValue(V)->getOwnershipKind() == OwnershipKind::None,
               "Once ownership is gone, all values should have none ownership");
-      return;
     }
-    SILValue(V).verifyOwnership(DEBlocks.get());
+  }
+
+  void checkType(SILType silTy) {
+    // Make sure we don't have any types that should be eliminated by the
+    // type-checker.
+    auto ty = silTy.getASTType();
+    require(!ty->hasPlaceholder(), "placeholders should not appear in SIL");
+    require(!ty->hasUnboundGenericType(),
+            "unbound generics should not appear in SIL");
+    require(!ty->hasTypeVariableOrHole(),
+            "solver-allocated types should not appear in SIL");
+    require(!ty->hasJoinOrMeet(), "join and meets should not appear in SIL");
   }
 
   void checkSILInstruction(SILInstruction *I) {
@@ -1381,6 +1644,8 @@ public:
 
     // Verify that all of our uses are in this function.
     for (auto result : I->getResults()) {
+      // Verify the result types.
+      checkType(result->getType());
       for (Operand *use : result->getUses()) {
         auto user = use->getUser();
         require(user, "instruction user is null?");
@@ -1389,9 +1654,9 @@ public:
         auto userI = cast<SILInstruction>(user);
         require(userI->getParent(),
                 "instruction used by unparented instruction");
-        if (I->isStaticInitializerInst()) {
+        if (I->isStaticInitializerInst() || BB->isDebugReconstructionBlock()) {
           require(userI->getParent() == BB,
-                "instruction used by instruction not in same static initializer");
+                  "instruction used by instruction in different basic block");
         } else {
           require(userI->getFunction() == &F,
                   "instruction used by instruction in different function");
@@ -1412,9 +1677,9 @@ public:
       if (auto *valueI = operand.get()->getDefiningInstruction()) {
         require(valueI->getParent(),
                 "instruction uses value of unparented instruction");
-        if (I->isStaticInitializerInst()) {
+        if (I->isStaticInitializerInst() || BB->isDebugReconstructionBlock()) {
           require(valueI->getParent() == BB,
-              "instruction uses value which is not in same static initializer");
+              "instruction uses value which is not in the same basic block");
         } else {
           require(valueI->getFunction() == &F,
                   "instruction uses value of instruction from another function");
@@ -1507,7 +1772,9 @@ public:
     if (arg->getType().isTrivial(F) && argKind == OwnershipKind::None)
       return;
 
-    require(argKind == term->getForwardingOwnershipKind(),
+    require(argKind == term->getForwardingOwnershipKind() ||
+            (argKind == OwnershipKind::None &&
+             term->getForwardingOwnershipKind() == OwnershipKind::Owned),
             "OwnershipForwardingTermInst nontrivial result "
             "must have the same ownership");
   }
@@ -1570,46 +1837,45 @@ public:
   void checkDebugVariable(SILInstruction *inst) {
     std::optional<SILDebugVariable> varInfo;
     if (auto di = DebugVarCarryingInst(inst))
-      varInfo = di.getVarInfo();
+      varInfo = di.getCompleteVarInfo();
 
     if (!varInfo)
       return;
 
-    // Retrieve debug variable type
-    SILType SSAType;
-    switch (inst->getKind()) {
-    case SILInstructionKind::AllocStackInst:
-    case SILInstructionKind::AllocBoxInst:
-      // TODO: unwrap box for AllocBox
-      SSAType = inst->getResult(0)->getType().getObjectType();
-      break;
-    case SILInstructionKind::DebugValueInst:
-      SSAType = inst->getOperand(0)->getType();
-      break;
-    default:
-      llvm_unreachable("impossible instruction kind");
-    }
-    
-    SILType DebugVarTy = varInfo->Type ? *varInfo->Type :
-      SSAType.getObjectType();
-    if (!varInfo->DIExpr && !isa<SILBoxType>(SSAType.getASTType())) {
-      // FIXME: Remove getObjectType() below when we fix create/createAddr
-      require(DebugVarTy.removingMoveOnlyWrapper()
-              == SSAType.getObjectType().removingMoveOnlyWrapper(),
-              "debug type mismatch without a DIExpr");
+    // The `$error` debug variable is a placeholder for the function's
+    // error-result slot so the debugger can display the in-flight error.
+    // It only makes sense in a function whose SIL type actually has an
+    // error result; see `SILGenFunction::emitBasicProlog`. Downstream
+    // consumers (IRGen's `visitDebugValueInst`) call `getErrorResult()`
+    // on it, which asserts when no such result exists.
+    //
+    // For an inlined occurrence the variable belongs to the function it
+    // was originally declared in (which must itself have an error
+    // result), not the function it was inlined into. Look through the
+    // debug scope to that function rather than checking the containing
+    // function.
+    if (isa<DebugValueInst>(inst) && varInfo->isErrorVariable()) {
+      auto *owningFn = varInfo->Scope->getInlinedFunction();
+      require(owningFn->getLoweredFunctionType()->hasErrorResult(),
+              "'$error' debug_value may only appear in a function whose "
+              "SIL type has an error result");
     }
 
-    auto *debugScope = inst->getDebugScope();
+    SILType DebugVarTy = *varInfo->Type;
+
+    auto *varScope = varInfo->Scope;
+    require(varScope->getParentFunction() == inst->getFunction(),
+            "debug variable scope belongs to a different function");
     if (varInfo->ArgNo)
       require(!varInfo->Name.empty(), "function argument without a name");
 
     // Check that there is at most one debug variable defined for each argument
-    // slot if our debug scope is not an inlined call site.
+    // slot if the variable's scope is not an inlined call site.
     //
     // This catches SIL transformations that accidentally remove inline
     // information (stored in the SILDebugScope) from debug-variable-carrying
     // instructions.
-    if (debugScope && !debugScope->InlinedCallSite)
+    if (!varScope->InlinedCallSite)
       if (unsigned argNum = varInfo->ArgNo) {
         // It is a function argument.
         if (argNum < DebugVars.size() && !DebugVars[argNum].first.empty()) {
@@ -1635,12 +1901,6 @@ public:
         DebugVars[argNum] = {varInfo->Name, DebugVarTy};
       }
 
-    // Check the (auxiliary) debug variable scope
-    if (const SILDebugScope *VarDS = varInfo->Scope)
-      require(VarDS->getInlinedFunction() == debugScope->getInlinedFunction(),
-              "Scope of the debug variable should have the same parent function"
-              " as that of instruction.");
-
     // Check that every var info with the same name, scope and location, refer
     // to a variable of the same type
     llvm::StringRef UniqueName = VarNames.insert(varInfo->Name).first->getKey();
@@ -1648,8 +1908,7 @@ public:
       varInfo->Loc = inst->getLoc();
     if (!varInfo->Loc)
       varInfo->Loc = SILLocation::invalid();
-    VarID Key(varInfo->Scope ? varInfo->Scope : debugScope,
-              UniqueName, *varInfo->Loc);
+    VarID Key(varScope, UniqueName, *varInfo->Loc);
     auto CachedVar = DebugVarTypes.insert({Key, DebugVarTy});
     if (!CachedVar.second) {
       auto lhs = CachedVar.first->second.removingMoveOnlyWrapper();
@@ -1657,9 +1916,49 @@ public:
 
       require(lhs == rhs ||
               (lhs.isAddress() && lhs.getObjectType() == rhs) ||
-              (DebugVarTy.isAddress() && lhs == rhs.getObjectType()),
-              "Two variables with different type but same scope!");
+              (DebugVarTy.isAddress() && lhs == rhs.getObjectType()) ||
+              // When cloning SIL (e.g. in LoopUnroll) local archetypes are uniqued
+              // and therefore distinct in cloned instructions.
+              (lhs.hasLocalArchetype() && rhs.hasLocalArchetype()),
+              "Two variables with different type but same scope");
     }
+
+    // Check that all inlined function arguments agree on their types.
+#ifdef EXPENSIVE_VERIFIER_CHECKS
+    if (unsigned ArgNo = varInfo->ArgNo)
+      if (varInfo->Scope)
+        if (SILFunction *Fn = varInfo->Scope->getInlinedFunction()) {
+          using ArgMap = llvm::StringMap<llvm::SmallVector<SILType, 8>>;
+          static ArgMap DebugArgs;
+          llvm::StringRef Key = Fn->getName();
+          if (!Key.empty()) {
+            auto [It, Inserted] = DebugArgs.insert({Key, {}});
+            auto &CachedArgs = It->second;
+            if (Inserted || (!Inserted && (CachedArgs.size() < ArgNo)) ||
+                (!Inserted && !CachedArgs[ArgNo - 1])) {
+              if (CachedArgs.size() < ArgNo)
+                CachedArgs.resize(ArgNo);
+              CachedArgs[ArgNo - 1] = DebugVarTy;
+            } else {
+              SILType CachedArg = CachedArgs[ArgNo - 1];
+              auto lhs = CachedArg.removingMoveOnlyWrapper();
+              auto rhs = DebugVarTy.removingMoveOnlyWrapper();
+              if (lhs != rhs) {
+                llvm::errs() << "***** " << varInfo->Name << "\n";
+                lhs.dump();
+                rhs.dump();
+                Fn->dump();
+              }
+              require(
+                  lhs == rhs ||
+                      (lhs.isAddress() && lhs.getObjectType() == rhs) ||
+                      (DebugVarTy.isAddress() && lhs == rhs.getObjectType()) ||
+                      (lhs.hasLocalArchetype() && rhs.hasLocalArchetype()),
+                  "Conflicting types for function argument!");
+            }
+          }
+        }
+#endif
 
     // Check debug info expression
     if (const auto &DIExpr = varInfo->DIExpr) {
@@ -1685,6 +1984,113 @@ public:
                   " in a di-expression");
       }
     }
+  }
+
+  void checkDebugValueInst(DebugValueInst *inst) {
+    // Trace debug values are used for unit testing the optimizer, not for
+    // debug information.
+    if (inst->hasTrace())
+      return;
+
+    // Type chain: SSA operand -> DebugBB -> deref -> fragments -> vartype
+    auto *debugBB = inst->getDebugReconstructionBlock();
+    auto operands = inst->getAllOperands();
+    auto varInfo = inst->getCompleteVarInfo();
+    SILType valueType;
+
+    if (debugBB) {
+      valueType = checkDebugReconstructionBlock(inst, debugBB);
+    } else {
+      require(operands.size() == 1,
+              "debug_value without a reconstruction block must have a single"
+              " operand");
+      if (operands.size() != 1)
+        return;
+
+      SILValue operand = inst->getSingleOperand();
+      valueType = operand->getType();
+
+      // Special case: a debug_value with an alloc_box operand is equivalent
+      // to the alloc_box.
+      if (auto *box = dyn_cast<AllocBoxInst>(operand))
+        if (varInfo.DIExpr.elements().empty() &&
+            varInfo.Type == box->getAddressType().getObjectType())
+          return;
+
+      require(!isa<SILUndef>(operand) || valueType.isAddress() ||
+                  valueType.isLoadableOrOpaque(F) || varInfo.isErrorVariable(),
+              "undef debug_value of an address-only type must be an address");
+    }
+
+    if (!valueType)
+      return;
+
+    auto RunningType = varInfo.getFragmentType(F);
+    require(RunningType, "debug_value fragments must narrow the variable type");
+    if (!RunningType)
+      return;
+
+    unsigned derefCount = 0;
+    for (const SILDIExprOperand &Operand : varInfo.DIExpr.operands())
+      if (Operand.getOperator() == SILDIExprOperator::Dereference)
+        ++derefCount;
+
+    require(derefCount <= 1,
+            "SIL does not support more than one level of indirection");
+    require((derefCount == 1 && valueType.isAddress()) ||
+                (derefCount == 0 && valueType.isObject()),
+            "debug_value op_deref must match type category");
+    require(derefCount == 0 || inst->hasDeref(),
+            "debug_value op_deref must be returned by hasDeref");
+    require(RunningType.removingMoveOnlyWrapper() ==
+                valueType.getObjectType().removingMoveOnlyWrapper(),
+            "debug_value type must match the fragment-narrowed variable type");
+  }
+
+  /// Verify the reconstruction block of a debug_value: its structure, its
+  /// content, and how it matches the debug_value operands. Returns the type
+  /// the block returns, or an empty type if a verification error was emitted.
+  SILType checkDebugReconstructionBlock(DebugValueInst *inst,
+                                        SILBasicBlock *debugBB) {
+    // Basic structural checks.
+    require(debugBB->isDebugReconstructionBlock(),
+            "debug reconstruction block must be marked as such");
+    require(debugBB->getParent() == inst->getFunction(),
+            "debug reconstruction block must belong to the same function");
+    require(!debugBB->empty(), "debug reconstruction block must not be empty");
+
+    // Verify basic block content.
+    {
+      VerifierErrorEmitter::VerifierErrorEmitterUnguard unguard(this);
+      for (auto &I : *debugBB) {
+        visit(&I);
+      }
+    }
+
+    // Verify that arguments match operands.
+    auto operands = inst->getAllOperands();
+    require(debugBB->getNumArguments() == operands.size(),
+            "debug reconstruction block argument count must match"
+            " debug_value operand count");
+    if (debugBB->getNumArguments() != operands.size())
+      return SILType();
+    for (unsigned idx : indices(operands))
+      requireSameType(debugBB->getArgument(idx)->getType(),
+                      operands[idx].get()->getType(),
+                      "debug reconstruction block argument type must match"
+                      " its operand type");
+
+    // Verify return type.
+    auto *ret = dyn_cast<ReturnInst>(debugBB->getTerminator());
+    require(ret,
+            "debug reconstruction block must end with a return instruction");
+    if (!ret)
+      return SILType();
+    SILType valueType = ret->getOperand()->getType();
+    require(!inst->hasDeref() || !valueType.isLoadableOrOpaque(F),
+            "debug_value cannot have both a reconstruction block and an"
+            " op_deref unless its type is address-only");
+    return valueType;
   }
 
   void checkInstructionsDebugInfo(SILInstruction *inst) {
@@ -1762,6 +2168,24 @@ public:
       return checkLegalSILType(F, objectType, I);
     }
 
+    // Noncopyable function values have a context. Thin functions, including
+    // closure bodies and thunks, are never noncopyable themselves;
+    // `partial_apply` or `thin_to_thick_function` makes the value
+    // noncopyable. Calling an escaping value whose call consumes it consumes
+    // its context; only a non-escaping one, such as a stack-promoted closure,
+    // can be `@callee_guaranteed`.
+    if (auto fnTy = dyn_cast<SILFunctionType>(rvalueType)) {
+      if (fnTy->isNoncopyable())
+        require(fnTy->getRepresentation() ==
+                    SILFunctionTypeRepresentation::Thick,
+                "noncopyable function types must be thick");
+      if (fnTy->isCallConsuming())
+        require(fnTy->isNoEscape() || fnTy->getCalleeConvention() ==
+                                          ParameterConvention::Direct_Owned,
+                "escaping function types whose call consumes them must be "
+                "@callee_owned");
+    }
+
     // Metatypes should have explicit representations.
     if (auto metatype = dyn_cast<AnyMetatypeType>(rvalueType)) {
       require(metatype->hasRepresentation(),
@@ -1806,9 +2230,6 @@ public:
 
     verifyLocalArchetype(AI, AI->getElementType().getASTType());
 
-    require(!AI->isVarInfoInvalidated() || !bool(AI->getVarInfo()),
-            "AllocStack Var Info should be None if invalidated");
-
     checkAddressWalkerCanVisitAllTransitiveUses(AI);
 
     // There used to be a check if all uses of ASI are inside the alloc-dealloc
@@ -1839,10 +2260,40 @@ public:
       require(Counts[Idx].get()->getType().is<BuiltinIntegerType>(),
               "count needs integer type");
     }
+    checkTailAllocatedAttr(ARI->getType(), ARI->getTailAllocatedTypes());
+  }
+
+  /// Both the allocation and the deallocation of a class with
+  /// @_tailAllocated must use the attribute's element types, so that they
+  /// pass the same size and type ID.
+  void checkTailAllocatedAttr(SILType classType, ArrayRef<SILType> Types) {
+    auto *classDecl = classType.getClassDecl();
+    if (Types.empty() || !classDecl)
+      return;
+    auto [attr, owner] = classDecl->getTailAllocatedAttr();
+    if (!attr)
+      return;
+    auto attrTypes = attr->getResolvedTypes(owner);
+    if (llvm::any_of(attrTypes, [](Type type) { return type->hasError(); }))
+      return;
+    require(Types.size() == attrTypes.size(),
+            "tail elements must be the @_tailAllocated element types");
+    auto ownerType = classType.getASTType()->getSuperclassForDecl(owner);
+    auto subs = ownerType->getContextSubstitutionMap();
+    // Lowered with the owner's generic abstraction, like a stored property
+    // (SILGen lowers them so for both the allocation and the deallocation).
+    auto sig = owner->getGenericSignature().getCanonicalSignature();
+    for (unsigned Idx = 0, End = Types.size(); Idx != End; ++Idx) {
+      auto expected = F.getLoweredType(
+          Lowering::AbstractionPattern(sig, attrTypes[Idx]->getCanonicalType()),
+          attrTypes[Idx].subst(subs));
+      require(Types[Idx].getASTType() == expected.getASTType(),
+              "tail elements must be the @_tailAllocated element types");
+    }
   }
 
   void checkAllocRefInst(AllocRefInst *AI) {
-    require(AI->isObjC() || AI->getType().getClassOrBoundGenericClass(),
+    require(AI->isObjC() || AI->getType().getClassDecl(),
             "alloc_ref must allocate class");
     checkAllocRefBase(AI);
   }
@@ -1870,7 +2321,7 @@ public:
     auto fnTy = requireObjectType(SILFunctionType, calleeTy, "callee operand");
 
     // If there are substitutions, verify them and apply them to the callee.
-    if (!subs.hasAnySubstitutableParams()) {
+    if (!subs.isEffectivelyGeneric()) {
       require(!fnTy->isPolymorphic(),
               "callee of apply without substitutions must not be polymorphic");
       return fnTy;
@@ -1893,14 +2344,16 @@ public:
 
     if (subs.getGenericSignature().getCanonicalSignature() !=
           fnTy->getInvocationGenericSignature().getCanonicalSignature()) {
-      llvm::dbgs() << "substitution map's generic signature: ";
-      subs.getGenericSignature()->print(llvm::dbgs());
-      llvm::dbgs() << "\n";
-      llvm::dbgs() << "callee's generic signature: ";
-      fnTy->getInvocationGenericSignature()->print(llvm::dbgs());
-      llvm::dbgs() << "\n";
-      require(false,
-              "Substitution map does not match callee in apply instruction");
+      _require(false, "Substitution map does not match callee in apply instruction",
+               [&](SILPrintContext &ctx) {
+        auto &out = ctx.OS();
+        out << "substitution map's generic signature: ";
+        subs.getGenericSignature()->print(out);
+        out << "\n";
+        out << "callee's generic signature: ";
+        fnTy->getInvocationGenericSignature()->print(out);
+        out << "\n";
+      });
     }
     // Apply the substitutions.
     return fnTy->substGenericArgs(F.getModule(), subs, F.getTypeExpansionContext());
@@ -2001,7 +2454,7 @@ public:
             "substituted callee type does not match substitutions");
 
     // Check that the arguments and result match.
-    SILFunctionConventions substConv(substTy, F.getModule());
+    SILFunctionConventions substConv(substTy, fnConv.silConv);
     require(site.getNumArguments() == substConv.getNumSILArguments(),
             "apply doesn't have right number of arguments for function");
     for (size_t i = 0, size = site.getNumArguments(); i < size; ++i) {
@@ -2048,7 +2501,7 @@ public:
   void checkApplyInst(ApplyInst *AI) {
     checkFullApplySite(AI);
 
-    SILFunctionConventions calleeConv(AI->getSubstCalleeType(), F.getModule());
+    SILFunctionConventions calleeConv(AI->getSubstCalleeType(), fnConv.silConv);
     requireSameType(
         AI->getType(), calleeConv.getSILResultType(F.getTypeExpansionContext()),
         "type of apply instruction doesn't match function result type");
@@ -2075,7 +2528,7 @@ public:
   void checkTryApplyInst(TryApplyInst *AI) {
     checkFullApplySite(AI);
 
-    SILFunctionConventions calleeConv(AI->getSubstCalleeType(), F.getModule());
+    SILFunctionConventions calleeConv(AI->getSubstCalleeType(), fnConv.silConv);
 
     require(!calleeConv.funcTy->isCoroutine(),
             "cannot call coroutine with normal apply");
@@ -2114,8 +2567,12 @@ public:
 
   void checkBeginApplyInst(BeginApplyInst *AI) {
     checkFullApplySite(AI);
+    
+    require(F.getFunctionStage() == SILStage::Raw
+            || !AI->isUnresolved(),
+            "begin_apply instructions must be fully resolved except in raw SIL");
 
-    SILFunctionConventions calleeConv(AI->getSubstCalleeType(), F.getModule());
+    SILFunctionConventions calleeConv(AI->getSubstCalleeType(), fnConv.silConv);
     auto yieldResults = AI->getYieldedValues();
     auto yields = calleeConv.getYields();
     require(yields.size() == yieldResults.size(),
@@ -2150,9 +2607,9 @@ public:
             "operand of abort_apply must be a begin_apply");
     auto *mvi = getAsResultOf<BeginApplyInst>(AI->getOperand());
     auto *bai = cast<BeginApplyInst>(mvi->getParent());
-    require(!bai->getSubstCalleeType()->isCalleeAllocatedCoroutine() ||
-                AI->getFunction()->getASTContext().LangOpts.hasFeature(
-                    Feature::CoroutineAccessorsUnwindOnCallerError),
+    // `abort_apply` is valid for legacy `_read`/`_modify` accessors
+    // It is never valid for `yielding borrow`/`yielding mutate`
+    require(!bai->getSubstCalleeType()->isCalleeAllocatedCoroutine(),
             "abort_apply of callee-allocated yield-once coroutine!?");
   }
 
@@ -2161,7 +2618,7 @@ public:
             "operand of end_apply must be a begin_apply");
 
     BeginApplyInst *bai = AI->getBeginApply();
-    SILFunctionConventions calleeConv(bai->getSubstCalleeType(), F.getModule());
+    SILFunctionConventions calleeConv(bai->getSubstCalleeType(), fnConv.silConv);
 
     requireSameType(
       AI->getType(), calleeConv.getSILResultType(F.getTypeExpansionContext()),
@@ -2246,7 +2703,7 @@ public:
             "result of partial_apply should take as many inputs as were not "
             "applied by the instruction");
 
-    SILFunctionConventions substConv(substTy, F.getModule());
+    SILFunctionConventions substConv(substTy, fnConv.silConv);
     unsigned appliedArgStartIdx =
         substConv.getNumSILArguments() - PAI->getNumArguments();
     for (auto p : llvm::enumerate(PAI->getArguments())) {
@@ -2256,9 +2713,41 @@ public:
           substConv.getSILArgumentType(argIdx, F.getTypeExpansionContext()),
           "applied argument types do not match suffix of function type's "
           "inputs");
+      // Only a nondeinitable closure can capture a nondeinitable function
+      // value. The move checker diagnoses consumption of a value that is
+      // captured by address instead.
+      //
+      // A closure that only borrows its capture doesn't take ownership of
+      // it either. That is an on-stack closure with a guaranteed capture, or,
+      // in raw SIL, a nonescaping closure with a guaranteed capture, which
+      // ClosureLifetimeFixup usually turns into an on-stack closure. When it
+      // can't, the move checker rejects the closure as an escaping capture of
+      // a borrowed value, and this check applies again in canonical SIL.
+      if (auto argFnTy = p.value()->getType().getAs<SILFunctionType>()) {
+        auto isNonEscapingInRawSIL = [&] {
+          if (F.getFunctionStage() != SILStage::Raw)
+            return false;
+          return llvm::all_of(PAI->getUses(), [](Operand *use) {
+            return isa<ConvertEscapeToNoEscapeInst, DestroyValueInst,
+                       DebugValueInst>(use->getUser());
+          });
+        };
+        bool isBorrowedCapture = substConv.getSILArgumentConvention(argIdx)
+                                     .isGuaranteedConventionInCaller() &&
+                                 (PAI->isOnStack() || isNonEscapingInRawSIL());
+        require(
+            p.value()->getType().isAddress() || !argFnTy->isNondeinitable() ||
+                PAI->getFunctionType()->isNondeinitable() || isBorrowedCapture,
+            "only a nondeinitable closure can capture a nondeinitable "
+            "function value");
+      }
       if (PAI->isOnStack()) {
-        require(!substConv.getSILArgumentConvention(argIdx)
-                     .isOwnedConventionInCaller(),
+        // A noncopyable closure is allowed to have consuming captures
+        // and it always has a destructor (even when a closure is
+        // non-escaping) which is responsible for destroying them.
+        require(PAI->isNoncopyable() ||
+                    !substConv.getSILArgumentConvention(argIdx)
+                         .isOwnedConventionInCaller(),
                 "on-stack closures do not support owned arguments");
       }
     }
@@ -2364,7 +2853,7 @@ public:
           return true;
         if (t.getASTType() == t.getASTContext().TheNativeObjectType)
           return true;
-        if (auto clazz = t.getClassOrBoundGenericClass())
+        if (auto clazz = t.getClassDecl())
           // Must be a class defined in Swift.
           return clazz->hasKnownSwiftImplementation();
         return false;
@@ -2398,8 +2887,7 @@ public:
       require(!BI->getSubstitutions(),
               "zeroInitializer has no generic arguments as a SIL builtin");
       if (arguments.size() == 0) {
-        require(!fnConv.useLoweredAddresses()
-                || BI->getType().isLoadable(*BI->getFunction()),
+        require(BI->getType().isLoadableOrOpaque(*BI->getFunction()),
                 "scalar zeroInitializer must have a loadable result type");
       } else {
         require(arguments.size() == 1,
@@ -2423,7 +2911,7 @@ public:
       require(arguments.size() == 1,
               "default-actor builtin can only operate on a single object");
       auto argType = arguments[0]->getType().getASTType();
-      auto argClass = argType.getClassOrBoundGenericClass();
+      auto argClass = argType.getClassDecl();
       require((argClass && argClass->isRootDefaultActor(M,
                                         F.getResilienceExpansion())) ||
               isa<BuiltinNativeObjectType>(argType),
@@ -2492,10 +2980,18 @@ public:
                                       "result of createAsyncTask");
       bool haveSending =
           F.getASTContext().LangOpts.hasFeature(Feature::SendingArgsAndResults);
-      auto expectedExtInfo = SILExtInfoBuilder()
-                                 .withAsync(true)
-                                 .withSendable(!haveSending)
-                                 .build();
+      // The operation may be a synchronous function.
+      bool hasSyncOperation = !fnType->isAsync();
+      require(!hasSyncOperation || !BI->getSubstitutions(),
+              "a createAsyncTask whose operation is synchronous must be "
+              "discarding and have no result type");
+      require(!hasSyncOperation || !fnType->hasErrorResult(),
+              "the synchronous operation of a createAsyncTask cannot throw");
+      auto expectedExtInfo =
+          SILExtInfoBuilder()
+              .withAsync(!hasSyncOperation)
+              .withSendable(!haveSending)
+              .build();
       require(fnType->getExtInfo().isEqualTo(expectedExtInfo, /*clang types*/true),
               "function argument to createAsyncTask has incorrect ext info");
       // FIXME: it'd be better if we took a consuming closure here
@@ -2522,19 +3018,52 @@ public:
       // and non-discarding tasks so that we can't get this wrong?
       // If we generalize this to allow an arbitrary error type,
       // handle that here.
-      require(fnType->hasErrorResult() &&
+      require(hasSyncOperation ||
+              (fnType->hasErrorResult() &&
               fnType->getErrorResult().getConvention()
                 == ResultConvention::Owned &&
               fnType->getErrorResult().getInterfaceType()
-                == F.getASTContext().getErrorExistentialType(),
+                == F.getASTContext().getErrorExistentialType()),
               "function argument to createAsyncTask has wrong error convention");
     }
 
     if (builtinKind == BuiltinValueKind::ExtractFunctionIsolation) {
       require(false, "this builtin is pre-SIL-only");
     }
+
+    if (builtinKind == BuiltinValueKind::FinishAsyncLet) {
+      requireType(BI->getType(), _object(_tuple()),
+                  "result of finishAsyncLet");
+      require(arguments.size() == 2, "finishAsyncLet requires two arguments");
+      requireType(arguments[0]->getType(), _object(_rawPointer),
+                  "first argument of finishAsyncLet");
+      requireType(arguments[1]->getType(), _object(_rawPointer),
+                  "second argument of finishAsyncLet");
+
+      require((bool)isBuiltinInst(arguments[0],
+                              BuiltinValueKind::StartAsyncLetWithLocalBuffer),
+              "first argument of finishAsyncLet must be a startAsyncLet");
+    }
+
+    // Validate all "SIL builtins" never show up as BuiltinInst since they
+    // should just result in sequences of non-builtin inst SIL instructions
+    // being emitted and should never show up as a BuiltinInst.
+    switch (*builtinKind) {
+    case BuiltinValueKind::None:
+      break;
+#define BUILTIN_SIL_OPERATION(id, name, overload)                              \
+  case BuiltinValueKind::id:                                                   \
+    require(false,                                                             \
+            "this builtin should never show up as builtin inst. It should "    \
+            "only result in other SIL instructions being emitted by SILGen");  \
+    break;
+#define BUILTIN(ID, Name, Attrs)                                               \
+  case BuiltinValueKind::ID:                                                   \
+    break;
+#include "swift/AST/Builtins.def"
+    }
   }
-  
+
   void checkFunctionRefBaseInst(FunctionRefBaseInst *FRI) {
     auto fnType = requireObjectType(SILFunctionType, FRI,
                                     "result of function_ref");
@@ -2566,7 +3095,7 @@ public:
     // is an error; we should have deserialized a body. In raw SIL, including
     // the merge-modules phase, we may not have deserialized the body yet as we
     // may not have run the SILLinker pass.
-    if (F.getModule().getStage() >= SILStage::Canonical) {
+    if (F.getModule().hasCommittedCanonical()) {
       if (RefF->isExternalDeclaration()) {
         require(SingleFunction ||
                 !hasSharedVisibility(RefF->getLinkage()) ||
@@ -2671,8 +3200,7 @@ public:
 
   void checkLoadInst(LoadInst *LI) {
     require(LI->getType().isObject(), "Result of load must be an object");
-    require(!fnConv.useLoweredAddresses()
-                || LI->getType().isLoadable(*LI->getFunction()),
+    require(LI->getType().isLoadableOrOpaque(*LI->getFunction()),
             "Load must have a loadable type");
     require(LI->getOperand()->getType().isAddress(),
             "Load operand must be an address");
@@ -2683,12 +3211,13 @@ public:
     switch (LI->getOwnershipQualifier()) {
     case LoadOwnershipQualifier::Unqualified:
       // We should not see loads with unqualified ownership when SILOwnership is
-      // enabled.
-      require(!F.hasOwnership(),
+      // enabled, unless they are in a debug reconstruction block.
+      require(!F.hasOwnership() ||
+              LI->getParent()->isDebugReconstructionBlock(),
               "Load with unqualified ownership in a qualified function");
       break;
     case LoadOwnershipQualifier::Copy:
-      require(LI->getModule().getStage() == SILStage::Raw ||
+      require(LI->getFunction()->getFunctionStage() == SILStage::Raw ||
                   !LI->getOperand()->getType().isMoveOnly(),
               "'MoveOnly' types can only be copied in Raw SIL?!");
       [[fallthrough]];
@@ -2714,14 +3243,19 @@ public:
         F.hasOwnership(),
         "Inst with qualified ownership in a function that is not qualified");
     require(LBI->getType().isObject(), "Result of load must be an object");
-    require(!fnConv.useLoweredAddresses()
-            || LBI->getType().isLoadable(*LBI->getFunction()),
+    require(LBI->getType().isLoadableOrOpaque(*LBI->getFunction()),
             "Load must have a loadable type");
-    require(LBI->getOperand()->getType().isAddress(),
+    require(LBI->getAddress()->getType().isAddress(),
             "Load operand must be an address");
-    requireSameType(LBI->getOperand()->getType().getObjectType(),
+    requireSameType(LBI->getAddress()->getType().getObjectType(),
                     LBI->getType(),
                     "Load operand type and result type mismatch");
+    if (LBI->hasValueHint()) {
+      requireSameType(LBI->getValueHint()->getType(), LBI->getType(),
+                      "Load value-hint type and result type mismatch");
+    }
+    require(F.getFunctionStage() == SILStage::Raw || !LBI->isUnchecked(),
+            "load_borrow's unchecked bit is on");
   }
 
   void checkBeginBorrowInst(BeginBorrowInst *bbi) {
@@ -2778,7 +3312,7 @@ public:
             "extend_lifetime is only valid in functions with qualified "
             "ownership");
     // In Raw SIL, extend_lifetime marks the end of variable scopes.
-    if (F.getModule().getStage() == SILStage::Raw)
+    if (F.getFunctionStage() == SILStage::Raw)
       return;
 
     require(!I->getOperand()->getType().isTrivial(*I->getFunction()),
@@ -2791,7 +3325,7 @@ public:
                                   LinearLiveness::DoNotIncludeExtensions);
     linearLiveness.compute();
     auto &liveness = linearLiveness.getLiveness();
-    require(!liveness.isWithinBoundary(I, /*deadEndBlocks=*/nullptr),
+    require(!liveness.isWithinBoundary(I),
             "extend_lifetime use within unextended linear liveness boundary!?");
     PrunedLivenessBoundary boundary;
     liveness.computeBoundary(boundary);
@@ -2843,9 +3377,30 @@ public:
             "converting ownership does not affect the type");
   }
 
+  void checkImplicitActorToOpaqueIsolationCastInst(
+      ImplicitActorToOpaqueIsolationCastInst *igi) {
+    if (F.hasOwnership()) {
+      require(igi->getValue()->getOwnershipKind().isCompatibleWith(
+                  OwnershipKind::Guaranteed),
+              "implicitactor_to_optionalactor_cast's operand should have "
+              "guaranteed ownership");
+      require(
+          igi->getOwnershipKind().isCompatibleWith(OwnershipKind::Guaranteed),
+          "result value should have guaranteed ownership");
+    }
+
+    require(igi->getValue()->getType() ==
+                SILType::getBuiltinImplicitActorType(
+                    igi->getFunction()->getASTContext()),
+            "operand should be an implicit actor type");
+    require(igi->getType() == SILType::getOpaqueIsolationType(
+                                  igi->getFunction()->getASTContext()),
+            "result must be Optional<any Actor>");
+  }
+
   template <class AI>
   void checkAccessEnforcement(AI *AccessInst) {
-    if (AccessInst->getModule().getStage() != SILStage::Raw) {
+    if (AccessInst->getFunction()->getFunctionStage() != SILStage::Raw) {
       require(AccessInst->getEnforcement() != SILAccessEnforcement::Unknown,
               "access must have known enforcement outside raw stage");
     }
@@ -2863,11 +3418,15 @@ public:
       if (deadEndBlocks && deadEndBlocks->isDeadEnd(user->getParent())) {
         continue;
       }
+      // A debug use does not require its operand to be alive, so it is allowed
+      // to be outside of the scope.
+      if (use->getOperandOwnership() == OperandOwnership::DebugUse) {
+        continue;
+      }
       if (scopedAddress.isScopeEndingUse(use)) {
         continue;
       }
-      if (!scopedAddressLiveness->isWithinBoundary(user,
-                                                   /*deadEndBlocks=*/nullptr)) {
+      if (!scopedAddressLiveness->isWithinBoundary(user)) {
         llvm::errs() << "User found outside scope: " << *user;
         return false;
       }
@@ -2880,6 +3439,10 @@ public:
                     "result must be same type as operand");
     require(BAI->getType().isAddress(),
             "begin_access operand must have address type");
+            
+    require(F.getFunctionStage() == SILStage::Raw
+            || !BAI->isUnresolved(),
+            "begin_access instructions must be fully resolved except in raw SIL");
 
     checkAccessEnforcement(BAI);
 
@@ -2902,7 +3465,7 @@ public:
       // that we will never get to LoweredSIL and codegen.
       require(BAI->getEnforcement() == SILAccessEnforcement::Static ||
                   BAI->getEnforcement() == SILAccessEnforcement::Signed ||
-                  BAI->getModule().getStage() != SILStage::Lowered,
+                  !BAI->getModule().hasCommittedLowered(),
               "init accesses cannot use non-static/non-signed enforcement");
       break;
     case SILAccessKind::Read:
@@ -2975,7 +3538,7 @@ public:
       // that we will never get to LoweredSIL and codegen.
       require(
           BUAI->getEnforcement() == SILAccessEnforcement::Static ||
-              BUAI->getModule().getStage() != SILStage::Lowered,
+              !BUAI->getModule().hasCommittedLowered(),
           "deinit accesses cannot use non-static enforcement in Lowered SIL");
       break;
 
@@ -3005,8 +3568,7 @@ public:
   void checkStoreInst(StoreInst *SI) {
     require(SI->getSrc()->getType().isObject(),
             "Can't store from an address source");
-    require(!fnConv.useLoweredAddresses()
-                || SI->getSrc()->getType().isLoadable(*SI->getFunction()),
+    require(SI->getSrc()->getType().isLoadableOrOpaque(*SI->getFunction()),
             "Can't store a non loadable type");
     require(SI->getDest()->getType().isAddress(),
             "Must store to an address dest");
@@ -3051,8 +3613,7 @@ public:
     // used by store_borrows (and dealloc_stacks).
     require(SI->getSrc()->getType().isObject(),
             "Can't store from an address source");
-    require(!fnConv.useLoweredAddresses()
-                || SI->getSrc()->getType().isLoadable(*SI->getFunction()),
+    require(SI->getSrc()->getType().isLoadableOrOpaque(*SI->getFunction()),
             "Can't store a non loadable type");
     require(SI->getDest()->getType().isAddress(),
             "Must store to an address dest");
@@ -3086,11 +3647,10 @@ public:
     bool success = useKind == AddressUseKind::NonEscaping;
 
     require(!success || checkScopedAddressUses(
-              scopedAddress, &scopedAddressLiveness, DEBlocks.get()),
+              scopedAddress, &scopedAddressLiveness, &getDeadEndBlocks()),
             "Ill formed store_borrow scope");
 
-    require(!success || !hasOtherStoreBorrowsInLifetime(
-              SI, &scopedAddressLiveness, DEBlocks.get()),
+    require(!success || !hasOtherStoreBorrowsInLifetime(SI, &scopedAddressLiveness),
             "A store_borrow cannot be nested within another "
             "store_borrow to its destination");
 
@@ -3105,7 +3665,7 @@ public:
 
   void checkAssignInst(AssignInst *AI) {
     SILValue Src = AI->getSrc(), Dest = AI->getDest();
-    require(AI->getModule().getStage() == SILStage::Raw,
+    require(AI->getFunction()->getFunctionStage() == SILStage::Raw,
             "assign instruction can only exist in raw SIL");
     require(Src->getType().isObject(), "Can't assign from an address source");
     require(Dest->getType().isAddress(), "Must store to an address dest");
@@ -3141,47 +3701,6 @@ public:
             "initializer or setter has too many arguments");
   }
 
-  void checkAssignByWrapperInst(AssignByWrapperInst *AI) {
-    SILValue Src = AI->getSrc(), Dest = AI->getDest();
-    require(AI->getModule().getStage() == SILStage::Raw,
-            "assign instruction can only exist in raw SIL");
-    require(Dest->getType().isAddress(), "Must store to an address dest");
-
-    SILValue initFn = AI->getInitializer();
-    CanSILFunctionType initTy = initFn->getType().castTo<SILFunctionType>();
-    SILFunctionConventions initConv(initTy, AI->getModule());
-    checkAssignByWrapperArgs(Src->getType(), initConv);
-    switch (initConv.getNumIndirectSILResults()) {
-      case 0:
-        require(initConv.getNumDirectSILResults() == 1,
-                "wrong number of init function results");
-        requireSameType(
-            Dest->getType().getObjectType(),
-            *initConv.getDirectSILResultTypes(F.getTypeExpansionContext())
-                 .begin(),
-            "wrong init function result type");
-        break;
-      case 1:
-        require(initConv.getNumDirectSILResults() == 0,
-                "wrong number of init function results");
-        requireSameType(
-            Dest->getType(),
-            *initConv.getIndirectSILResultTypes(F.getTypeExpansionContext())
-                 .begin(),
-            "wrong indirect init function result type");
-        break;
-      default:
-        require(false, "wrong number of indirect init function results");
-    }
-
-    SILValue setterFn = AI->getSetter();
-    CanSILFunctionType setterTy = setterFn->getType().castTo<SILFunctionType>();
-    SILFunctionConventions setterConv(setterTy, AI->getModule());
-    require(setterConv.getNumIndirectSILResults() == 0,
-            "set function has indirect results");
-    checkAssignByWrapperArgs(Src->getType(), setterConv);
-  }
-
   void checkAssigOrInitInstAccessorArgs(SILType argTy,
                                         SILFunctionConventions &conv) {
     unsigned argIdx = conv.getSILArgIndexOfFirstParam();
@@ -3193,7 +3712,7 @@ public:
       return;
 
     SILValue Src = AI->getSrc();
-    require(AI->getModule().getStage() == SILStage::Raw,
+    require(AI->getFunction()->getFunctionStage() == SILStage::Raw,
             "assign_or_init can only exist in raw SIL");
 
     SILValue initFn = AI->getInitializer();
@@ -3203,11 +3722,12 @@ public:
     // and `initialValue`.
     {
       CanSILFunctionType initTy = initFn->getType().castTo<SILFunctionType>();
-      SILFunctionConventions initConv(initTy, AI->getModule());
+      SILFunctionConventions initConv(
+          initTy, SILAddressConventions::forFunction(F));
 
-      require(initConv.getNumIndirectSILResults() ==
+      require(initConv.getResults().size() ==
                   AI->getNumInitializedProperties(),
-              "init function has invalid number of indirect results");
+              "init function has invalid number of results");
       checkAssigOrInitInstAccessorArgs(Src->getType(), initConv);
     }
 
@@ -3217,7 +3737,8 @@ public:
     // Check setter - it's a partially applied reference which takes
     // `initialValue`.
     CanSILFunctionType setterTy = setterFn->getType().castTo<SILFunctionType>();
-    SILFunctionConventions setterConv(setterTy, AI->getModule());
+    SILFunctionConventions setterConv(
+        setterTy, SILAddressConventions::forFunction(F));
     require(setterConv.getNumIndirectSILResults() == 0,
             "set function has indirect results");
     checkAssignByWrapperArgs(Src->getType(), setterConv);
@@ -3347,10 +3868,10 @@ public:
 
   void checkMarkUninitializedInst(MarkUninitializedInst *MU) {
     SILValue Src = MU->getOperand();
-    require(MU->getModule().getStage() == SILStage::Raw,
+    require(MU->getFunction()->getFunctionStage() == SILStage::Raw,
             "mark_uninitialized instruction can only exist in raw SIL");
     require(Src->getType().isAddress() ||
-            Src->getType().getClassOrBoundGenericClass() ||
+            Src->getType().getClassDecl() ||
             Src->getType().getAs<SILBoxType>(),
             "mark_uninitialized must be an address, class, or box type");
     requireSameType(Src->getType(), MU->getType(),
@@ -3378,7 +3899,7 @@ public:
   }
 
   void checkMarkFunctionEscapeInst(MarkFunctionEscapeInst *MFE) {
-    require(MFE->getModule().getStage() == SILStage::Raw,
+    require(MFE->getFunction()->getFunctionStage() == SILStage::Raw,
             "mark_function_escape instruction can only exist in raw SIL");
     for (auto Elt : MFE->getElements())
       require(Elt->getType().isAddress(), "MFE must refer to variable addrs");
@@ -3392,7 +3913,7 @@ public:
                     "Store operand type and dest type mismatch");
     require(checkTypeABIAccessible(F, cai->getDest()->getType()),
             "cannot directly copy type with inaccessible ABI");
-    require(cai->getModule().getStage() == SILStage::Raw ||
+    require(cai->getFunction()->getFunctionStage() == SILStage::Raw ||
                 (cai->isTakeOfSrc() || !cai->getSrc()->getType().isMoveOnly()),
             "'MoveOnly' types can only be copied in Raw SIL?!");
   }
@@ -3411,7 +3932,7 @@ public:
 
   void checkMarkUnresolvedMoveAddrInst(MarkUnresolvedMoveAddrInst *SI) {
     require(F.hasOwnership(), "Only valid in OSSA.");
-    require(F.getModule().getStage() == SILStage::Raw, "Only valid in Raw SIL");
+    require(F.getFunctionStage() == SILStage::Raw, "Only valid in Raw SIL");
     require(SI->getSrc()->getType().isAddress(), "Src value should be lvalue");
     require(SI->getDest()->getType().isAddress(),
             "Dest address should be lvalue");
@@ -3445,27 +3966,27 @@ public:
     require(!fnConv.useLoweredAddresses() || F.hasOwnership(),
             "copy_value is only valid in functions with qualified "
             "ownership");
-    require(I->getModule().getStage() == SILStage::Raw ||
+    require(I->getFunction()->getFunctionStage() == SILStage::Raw ||
                 !I->getOperand()->getType().isMoveOnly(),
             "'MoveOnly' types can only be copied in Raw SIL?!");
   }
 
   void checkUnownedCopyValueInst(UnownedCopyValueInst *I) {
-    require(!F.getModule().useLoweredAddresses(),
+    require(!F.hasLoweredAddresses(),
             "unowned_copy_value is only valid in opaque values");
     require(I->getType().isAddressOnly(F),
             "unowned_copy_value must produce an address-only value");
   }
 
   void checkWeakCopyValueInst(WeakCopyValueInst *I) {
-    require(!F.getModule().useLoweredAddresses(),
+    require(!F.hasLoweredAddresses(),
             "weak_copy_value is only valid in opaque values");
     require(I->getType().isAddressOnly(F),
             "weak_copy_value must produce an address-only value");
   }
 
   void checkStrongCopyWeakValueInst(StrongCopyWeakValueInst *I) {
-    require(!F.getModule().useLoweredAddresses(),
+    require(!F.hasLoweredAddresses(),
             "strong_copy_weak_value is only valid in opaque values");
     require(I->getOperand()->getType().isAddressOnly(F),
             "strong_copy_weak_value requires an address-only operand");
@@ -3604,7 +4125,7 @@ public:
   }
   
   void checkStructInst(StructInst *SI) {
-    auto *structDecl = SI->getType().getStructOrBoundGenericStruct();
+    auto *structDecl = SI->getType().getStructDecl();
     require(structDecl, "StructInst must return a struct");
     require(!structDecl->hasUnreferenceableStorage(),
             "Cannot build a struct with unreferenceable storage from elements "
@@ -3623,7 +4144,7 @@ public:
 
       SILType loweredType =
           structTy.getFieldType(field, F.getModule(), F.getTypeExpansionContext());
-      if (SI->getModule().getStage() != SILStage::Lowered) {
+      if (!SI->getModule().haveFunctionTypesBeenRewritten()) {
         requireSameType((*opi)->getType(), loweredType,
                         "struct operand type does not match field type");
       }
@@ -3632,7 +4153,7 @@ public:
   }
 
   void checkEnumInst(EnumInst *UI) {
-    EnumDecl *ud = UI->getType().getEnumOrBoundGenericEnum();
+    EnumDecl *ud = UI->getType().getEnumDecl();
     require(ud, "EnumInst must return an enum");
     require(UI->getElement()->getParentEnum() == ud,
             "EnumInst case must be a case of the result enum type");
@@ -3646,7 +4167,7 @@ public:
               "EnumInst operand must be an object");
       SILType caseTy = UI->getType().getEnumElementType(
           UI->getElement(), F.getModule(), F.getTypeExpansionContext());
-      if (UI->getModule().getStage() != SILStage::Lowered) {
+      if (!UI->getModule().haveFunctionTypesBeenRewritten()) {
         requireSameType(caseTy, UI->getOperand()->getType(),
                         "EnumInst operand type does not match type of case");
       }
@@ -3654,7 +4175,7 @@ public:
   }
 
   void checkInitEnumDataAddrInst(InitEnumDataAddrInst *UI) {
-    EnumDecl *ud = UI->getOperand()->getType().getEnumOrBoundGenericEnum();
+    EnumDecl *ud = UI->getOperand()->getType().getEnumDecl();
     require(ud, "InitEnumDataAddrInst must take an enum operand");
     require(UI->getElement()->getParentEnum() == ud,
             "InitEnumDataAddrInst case must be a case of the enum operand type");
@@ -3668,7 +4189,7 @@ public:
     SILType caseTy = UI->getOperand()->getType().getEnumElementType(
         UI->getElement(), F.getModule(), F.getTypeExpansionContext());
 
-    if (UI->getModule().getStage() != SILStage::Lowered) {
+    if (!UI->getModule().haveFunctionTypesBeenRewritten()) {
       requireSameType(
           caseTy, UI->getType(),
           "InitEnumDataAddrInst result does not match type of enum case");
@@ -3676,7 +4197,7 @@ public:
   }
 
   void checkUncheckedEnumDataInst(UncheckedEnumDataInst *UI) {
-    EnumDecl *ud = UI->getOperand()->getType().getEnumOrBoundGenericEnum();
+    EnumDecl *ud = UI->getOperand()->getType().getEnumDecl();
     require(ud, "UncheckedEnumData must take an enum operand");
     require(UI->getElement()->getParentEnum() == ud,
             "UncheckedEnumData case must be a case of the enum operand type");
@@ -3690,41 +4211,58 @@ public:
     SILType caseTy = UI->getOperand()->getType().getEnumElementType(
         UI->getElement(), F.getModule(), F.getTypeExpansionContext());
 
-    if (UI->getModule().getStage() != SILStage::Lowered) {
+    if (!UI->getModule().haveFunctionTypesBeenRewritten()) {
       requireSameType(
           caseTy, UI->getType(),
           "UncheckedEnumData result does not match type of enum case");
     }
   }
 
-  void checkUncheckedTakeEnumDataAddrInst(UncheckedTakeEnumDataAddrInst *UI) {
-    EnumDecl *ud = UI->getOperand()->getType().getEnumOrBoundGenericEnum();
-    require(ud, "UncheckedTakeEnumDataAddrInst must take an enum operand");
+  void checkUncheckedEnumDataAddrInst(UncheckedEnumDataAddrInstBase *UI) {
+    EnumDecl *ud = UI->getEnum()->getType().getEnumDecl();
+    require(ud, "instruction must take an enum operand");
     require(UI->getElement()->getParentEnum() == ud,
-            "UncheckedTakeEnumDataAddrInst case must be a case of the enum operand type");
+            "instruction case must be a case of the enum operand type");
     require(UI->getElement()->getPayloadInterfaceType(),
-            "UncheckedTakeEnumDataAddrInst case must have a data type");
-    require(UI->getOperand()->getType().isAddress(),
-            "UncheckedTakeEnumDataAddrInst must take an address operand");
+            "instruction case must have a data type");
+    require(UI->getEnum()->getType().isAddress(),
+            "instruction must take an address operand");
     require(UI->getType().isAddress(),
-            "UncheckedTakeEnumDataAddrInst must produce an address");
+            "instruction must produce an address");
 
-    SILType caseTy = UI->getOperand()->getType().getEnumElementType(
+    SILType caseTy = UI->getEnum()->getType().getEnumElementType(
         UI->getElement(), F.getModule(), F.getTypeExpansionContext());
 
-    if (UI->getModule().getStage() != SILStage::Lowered) {
+    if (!UI->getModule().haveFunctionTypesBeenRewritten()) {
       requireSameType(caseTy, UI->getType(),
-                      "UncheckedTakeEnumDataAddrInst result "
+                      "instruction result "
                       "does not match type of enum case");
     }
   }
 
+  void checkUncheckedTakeEnumDataAddrInst(UncheckedTakeEnumDataAddrInst *UI) {
+    checkUncheckedEnumDataAddrInst(UI);
+  }
+  void checkUncheckedBorrowEnumDataAddrInst(UncheckedBorrowEnumDataAddrInst *UI) {
+    checkUncheckedEnumDataAddrInst(UI);
+
+    require(UI->getEnum()->getType() == UI->getScratch()->getType(),
+            "scratch memory must be of the same type as the original enum");
+  }
+  void checkUncheckedInPlaceEnumDataAddrInst(UncheckedInPlaceEnumDataAddrInst *UI) {
+    checkUncheckedEnumDataAddrInst(UI);
+    
+    require(!UncheckedEnumDataAddrInstBase::isDestructive(UI->getEnumDecl(),
+                                                          UI->getFunction()),
+            "unchecked_in_place_enum_data_addr can only be used for enums whose "
+            "projection operation is nondestructive");
+  }
+
   void checkInjectEnumAddrInst(InjectEnumAddrInst *IUAI) {
-    require(IUAI->getOperand()->getType().is<EnumType>()
-              || IUAI->getOperand()->getType().is<BoundGenericEnumType>(),
+    require(IUAI->getOperand()->getType().is<EnumType>(),
             "InjectEnumAddrInst must take an enum operand");
     require(IUAI->getElement()->getParentEnum()
-              == IUAI->getOperand()->getType().getEnumOrBoundGenericEnum(),
+              == IUAI->getOperand()->getType().getEnumDecl(),
             "InjectEnumAddrInst case must be a case of the enum operand type");
     require(IUAI->getOperand()->getType().isAddress(),
             "InjectEnumAddrInst must take an address operand");
@@ -3739,7 +4277,7 @@ public:
     require(TI->getElements().size() == ResTy->getNumElements(),
             "Tuple field count mismatch!");
 
-    if (TI->getModule().getStage() != SILStage::Lowered) {
+    if (!TI->getModule().haveFunctionTypesBeenRewritten()) {
       for (size_t i = 0, size = TI->getElements().size(); i < size; ++i) {
         requireSameType(TI->getElement(i)->getType().getASTType(),
                         ResTy.getElementType(i),
@@ -3749,7 +4287,7 @@ public:
   }
 
   void checkTupleAddrConstructorInst(TupleAddrConstructorInst *taci) {
-    require(F.getModule().useLoweredAddresses(),
+    require(F.hasLoweredAddresses(),
             "tuple_addr_constructor is invalid in opaque values");
     require(taci->getNumElements() > 0,
             "Cannot be applied to tuples that do not contain any real "
@@ -3778,6 +4316,11 @@ public:
     auto MetaTy = MI->getType().castTo<MetatypeType>();
     require(MetaTy->hasRepresentation(),
             "metatype instruction must have a metatype representation");
+
+    require(!MetaTy.getInstanceType()->mapTypeOutOfEnvironment()->isValueParameter()
+            && !MetaTy.getInstanceType()->is<IntegerType>(),
+            "metatype cannot be a value generic argument");
+
     verifyLocalArchetype(MI, MetaTy.getInstanceType());
   }
   void checkValueMetatypeInst(ValueMetatypeInst *MI) {
@@ -3798,11 +4341,26 @@ public:
             "value_metatype instruction must have a metatype representation");
     require(MI->getOperand()->getType().isAnyExistentialType(),
             "existential_metatype operand must be of protocol type");
+    // Only an opaque existential container can be inspected in place. A class,
+    // boxed, or metatype container is read as a value, and IRGen has no way to
+    // interpret an address as one of those.
+    require(!MI->getOperand()->getType().isAddress() ||
+                MI->getOperand()
+                        ->getType()
+                        .getPreferredExistentialRepresentation() ==
+                    ExistentialRepresentation::Opaque,
+            "existential_metatype operand may only be an address when the "
+            "existential uses opaque representation");
 
     // The result of an existential_metatype instruction is an existential
     // metatype with the same constraint type as its existential operand.
     auto formalInstanceTy
       = MI->getType().castTo<ExistentialMetatypeType>().getInstanceType();
+    if (MI->getOperand()->getType().getASTType().isCOMExistentialType()) {
+      require(formalInstanceTy->isAny(),
+              "COM existential_metatype result must be Any.Type");
+      return;
+    }
     if (formalInstanceTy->isConstraintType()) {
       require(MI->getOperand()->getType().is<ExistentialType>(),
               "existential_metatype operand must be an existential type");
@@ -3850,22 +4408,32 @@ public:
   void checkDeallocRefInst(DeallocRefInst *DI) {
     require(DI->getOperand()->getType().isObject(),
             "Operand of dealloc_ref must be object");
-    auto *cd = DI->getOperand()->getType().getClassOrBoundGenericClass();
+    auto *cd = DI->getOperand()->getType().getClassDecl();
     require(cd, "Operand of dealloc_ref must be of class type");
 
     require(!checkResilience(cd, F),
             "cannot directly deallocate resilient class");
+
+    for (auto &Count : DI->getTailAllocatedCounts())
+      require(Count.get()->getType().is<BuiltinIntegerType>(),
+              "count needs integer type");
+    if (cd->getTailAllocatedAttr().first)
+      require(DI->getNumTailTypes() != 0,
+              "dealloc_ref of a class with @_tailAllocated must name its tail "
+              "elements");
+    checkTailAllocatedAttr(DI->getOperand()->getType(),
+                           DI->getTailAllocatedTypes());
   }
   void checkDeallocPartialRefInst(DeallocPartialRefInst *DPRI) {
     require(DPRI->getInstance()->getType().isObject(),
             "First operand of dealloc_partial_ref must be object");
-    auto class1 = DPRI->getInstance()->getType().getClassOrBoundGenericClass();
+    auto class1 = DPRI->getInstance()->getType().getClassDecl();
     require(class1,
             "First operand of dealloc_partial_ref must be of class type");
     require(DPRI->getMetatype()->getType().is<MetatypeType>(),
             "Second operand of dealloc_partial_ref must be a metatype");
     auto class2 = DPRI->getMetatype()->getType().castTo<MetatypeType>()
-        ->getInstanceType()->getClassOrBoundGenericClass();
+        ->getInstanceType()->getClassDecl();
     require(class2,
             "Second operand of dealloc_partial_ref must be a class metatype");
     require(class2->isSuperclassOf(class1),
@@ -3969,7 +4537,7 @@ public:
     require(EI->getForwardingOwnershipKind() == OwnershipKind::None ||
                 EI->getForwardingOwnershipKind() == OwnershipKind::Guaranteed,
             "invalid forwarding ownership kind on tuple_extract instruction");
-    if (EI->getModule().getStage() != SILStage::Lowered) {
+    if (!EI->getModule().haveFunctionTypesBeenRewritten()) {
       requireSameType(EI->getType().getASTType(),
                       operandTy.getElementType(EI->getFieldIndex()),
                       "type of tuple_extract does not match type of element");
@@ -3982,7 +4550,7 @@ public:
             "cannot struct_extract from address");
     require(EI->getType().isObject(),
             "result of struct_extract cannot be address");
-    StructDecl *sd = operandTy.getStructOrBoundGenericStruct();
+    StructDecl *sd = operandTy.getStructDecl();
     require(sd, "must struct_extract from struct");
     require(!checkResilience(sd, F),
             "cannot access storage of resilient struct");
@@ -4005,7 +4573,7 @@ public:
             "Imported structs with ptrauth qualified fields should not be "
             "promoted to a value");
 
-    if (EI->getModule().getStage() != SILStage::Lowered) {
+    if (!EI->getModule().haveFunctionTypesBeenRewritten()) {
       SILType loweredFieldTy = operandTy.getFieldType(
           EI->getField(), F.getModule(), F.getTypeExpansionContext());
       requireSameType(loweredFieldTy, EI->getType(),
@@ -4025,7 +4593,7 @@ public:
 
     require(EI->getFieldIndex() < tupleType->getNumElements(),
             "invalid field index for tuple_element_addr instruction");
-    if (EI->getModule().getStage() != SILStage::Lowered) {
+    if (!EI->getModule().haveFunctionTypesBeenRewritten()) {
       requireSameType(
           EI->getType().getASTType(),
           tupleType.getElementType(EI->getFieldIndex()),
@@ -4037,7 +4605,7 @@ public:
     SILType operandTy = EI->getOperand()->getType();
     require(operandTy.isAddress(),
             "must derive struct_element_addr from address");
-    StructDecl *sd = operandTy.getStructOrBoundGenericStruct();
+    StructDecl *sd = operandTy.getStructDecl();
     require(sd, "struct_element_addr operand must be struct address");
     require(!checkResilience(sd, F),
             "cannot access storage of resilient struct");
@@ -4060,7 +4628,7 @@ public:
                 "begin_access [signed]/end_access");
       }
     }
-    if (EI->getModule().getStage() != SILStage::Lowered) {
+    if (!EI->getModule().haveFunctionTypesBeenRewritten()) {
       SILType loweredFieldTy = operandTy.getFieldType(
           EI->getField(), F.getModule(), F.getTypeExpansionContext());
       requireSameType(
@@ -4078,7 +4646,7 @@ public:
     require(EI->getField()->hasStorage(),
             "cannot get address of computed property with ref_element_addr");
     SILType operandTy = EI->getOperand()->getType();
-    ClassDecl *cd = operandTy.getClassOrBoundGenericClass();
+    ClassDecl *cd = operandTy.getClassDecl();
     require(cd, "ref_element_addr operand must be a class instance");
     require(!checkResilience(cd, F),
             "cannot access storage of resilient class");
@@ -4087,7 +4655,7 @@ public:
                 cd->getImplementationContext()->getAsGenericContext(),
             "ref_element_addr field must be a member of the class");
 
-    if (EI->getModule().getStage() != SILStage::Lowered) {
+    if (!EI->getModule().haveFunctionTypesBeenRewritten()) {
       SILType loweredFieldTy = operandTy.getFieldType(
           EI->getField(), F.getModule(), F.getTypeExpansionContext());
       requireSameType(
@@ -4103,7 +4671,7 @@ public:
     require(RTAI->getType().isAddress(),
             "result of ref_tail_addr must be lvalue");
     SILType operandTy = RTAI->getOperand()->getType();
-    ClassDecl *cd = operandTy.getClassOrBoundGenericClass();
+    ClassDecl *cd = operandTy.getClassDecl();
     require(cd, "ref_tail_addr operand must be a class instance");
     require(!checkResilience(cd, F),
             "cannot access storage of resilient class");
@@ -4113,7 +4681,7 @@ public:
 
   void checkDestructureStructInst(DestructureStructInst *DSI) {
     SILType operandTy = DSI->getOperand()->getType();
-    StructDecl *sd = operandTy.getStructOrBoundGenericStruct();
+    StructDecl *sd = operandTy.getStructDecl();
     require(sd, "must struct_extract from struct");
     require(!checkResilience(sd, F),
             "cannot access storage of resilient struct");
@@ -4132,8 +4700,8 @@ public:
                 "destructure with none ownership kind operand and non-none "
                 "ownership kind result?!");
       }
-      if (operandTy.getNominalOrBoundGenericNominal()
-          ->getValueTypeDestructor()) {
+      if (operandTy.getNominalDecl()
+          ->hasValueTypeDestructor()) {
         require(
           isa<DropDeinitInst>(lookThroughOwnershipInsts(DSI->getOperand())),
             "a destructure of a move-only-type-with-deinit requires a "
@@ -4162,7 +4730,8 @@ public:
   }
 
   SILType getMethodSelfType(CanSILFunctionType ft) {
-    SILFunctionConventions fnConv(ft, F.getModule());
+    SILFunctionConventions fnConv(ft,
+                                  SILAddressConventions::forFunction(F));
     return fnConv.getSILType(ft->getParameters().back(),
                              F.getTypeExpansionContext());
   }
@@ -4208,8 +4777,9 @@ public:
 
     auto lookupType = AMI->getLookupType();
     if (getLocalArchetypeOf(lookupType) || lookupType->hasDynamicSelfType()) {
-      require(AMI->getTypeDependentOperands().size() == 1,
-              "Must have a type dependent operand for the opened archetype");
+      require(!AMI->getTypeDependentOperands().empty(),
+              "Must have at least one type-dependent operand when there's a "
+              "local archetype or dynamic self.");
       verifyLocalArchetype(AMI, lookupType);
     } else {
       require(AMI->getTypeDependentOperands().empty() || lookupType->hasLocalArchetype(),
@@ -4283,16 +4853,19 @@ public:
     // If the method returns dynamic Self, substitute AnyObject for the
     // result type.
     if (auto fnDecl = dyn_cast<FuncDecl>(method.getDecl())) {
-      if (fnDecl->hasDynamicSelfResult()) {
+      if (fnDecl->getResultInterfaceType()->hasDynamicSelfType()) {
         auto anyObjectTy = C.getAnyObjectType();
         for (auto &result : results) {
-          auto newResultTy =
+          auto resultTy =
               result
                   .getReturnValueType(F.getModule(), methodTy,
-                                      F.getTypeExpansionContext())
-                  ->replaceCovariantResultType(anyObjectTy, 0);
-          result = SILResultInfo(newResultTy->getCanonicalType(),
-                                 result.getConvention());
+                                      F.getTypeExpansionContext());
+          if (resultTy->getOptionalObjectType())
+            resultTy = OptionalType::get(anyObjectTy)->getCanonicalType();
+          else
+            resultTy = anyObjectTy;
+
+          result = SILResultInfo(resultTy, result.getConvention());
         }
       }
     }
@@ -4346,7 +4919,7 @@ public:
     SILModule &mod = CMI->getModule();
     bool embedded = mod.getASTContext().LangOpts.hasFeature(Feature::Embedded);
 
-    if (mod.getStage() != SILStage::Lowered && !embedded) {
+    if (!mod.haveFunctionTypesBeenRewritten() && !embedded) {
       requireSameType(
           CMI->getType(), SILType::getPrimitiveObjectType(overrideTy),
           "result type of class_method must match abstracted type of method");
@@ -4378,7 +4951,7 @@ public:
     auto member = CMI->getMember();
     auto overrideTy =
         TC.getConstantOverrideType(F.getTypeExpansionContext(), member);
-    if (CMI->getModule().getStage() != SILStage::Lowered) {
+    if (!CMI->getModule().haveFunctionTypesBeenRewritten()) {
       requireSameType(
           CMI->getType(), SILType::getPrimitiveObjectType(overrideTy),
           "result type of super_method must match abstracted type of method");
@@ -4401,7 +4974,7 @@ public:
     auto decl = CMI->getMember().getDecl();
     auto methodClass = decl->getDeclContext()->getDeclaredInterfaceType();
 
-    require(methodClass->getClassOrBoundGenericClass(),
+    require(methodClass->getClassDecl(),
             "super_method must look up a class method");
 
     // The method ought to appear in the class vtable.
@@ -4427,7 +5000,7 @@ public:
     if (auto metatypeType = dyn_cast<MetatypeType>(operandInstanceType))
       operandInstanceType = metatypeType.getInstanceType();
 
-    if (operandInstanceType.getClassOrBoundGenericClass()) {
+    if (operandInstanceType.getClassDecl()) {
       auto overrideTy =
           TC.getConstantOverrideType(F.getTypeExpansionContext(), member);
       requireSameType(
@@ -4452,11 +5025,40 @@ public:
 #endif
   }
 
+  void checkCOMMethodInst(COMMethodInst *CMI) {
+    auto member = CMI->getMember();
+    auto *protocol = dyn_cast<ProtocolDecl>(member.getDecl()->getDeclContext());
+    require(protocol && protocol->isCOMInterface(),
+            "com_method must reference a COM interface requirement");
+
+    auto methodType =
+        requireObjectType(SILFunctionType, CMI, "result of com_method");
+    require(!methodType->getExtInfo().hasContext(),
+            "result method must be of a context-free function type");
+    require(methodType->getRepresentation() ==
+                SILFunctionTypeRepresentation::COMMethod,
+            "wrong function type representation");
+
+    auto operandType = CMI->getOperand()->getType();
+    // The receiver may be a value or the address of a materialized interface
+    // value.
+    auto archetype = operandType.getASTType()->getAs<ArchetypeType>();
+    require(archetype &&
+                llvm::any_of(archetype->getConformsTo(),
+                             [&](ProtocolDecl *constraint) {
+                               return constraint == protocol ||
+                                      constraint->inheritsFrom(protocol);
+                             }),
+            "com_method operand must be an archetype constrained to the "
+            "declaring COM interface");
+    verifyLocalArchetype(CMI, operandType.getASTType());
+  }
+
   void checkObjCSuperMethodInst(ObjCSuperMethodInst *OMI) {
     auto member = OMI->getMember();
     auto overrideTy =
         TC.getConstantOverrideType(F.getTypeExpansionContext(), member);
-    if (OMI->getModule().getStage() != SILStage::Lowered) {
+    if (!OMI->getModule().haveFunctionTypesBeenRewritten()) {
       requireSameType(
           OMI->getType(), SILType::getPrimitiveObjectType(overrideTy),
           "result type of super_method must match abstracted type of method");
@@ -4477,7 +5079,7 @@ public:
     auto decl = member.getDecl();
     auto methodClass = decl->getDeclContext()->getDeclaredInterfaceType();
 
-    require(methodClass->getClassOrBoundGenericClass(),
+    require(methodClass->getClassDecl(),
             "objc_super_method must look up a class method");
   }
 
@@ -4485,9 +5087,11 @@ public:
     SILType operandType = OEI->getOperand()->getType();
     require(operandType.isAddress(),
             "open_existential_addr must be applied to address");
-    require(operandType.canUseExistentialRepresentation(
-                                        ExistentialRepresentation::Opaque),
-           "open_existential_addr must be applied to opaque existential");
+    auto representation = operandType.getPreferredExistentialRepresentation();
+    bool supported = representation == ExistentialRepresentation::Opaque ||
+                     representation == ExistentialRepresentation::COM;
+    require(supported, "open_existential_addr must be applied to opaque or COM "
+                       "existential");
 
     require(OEI->getType().isAddress(),
             "open_existential_addr result must be an address");
@@ -4532,6 +5136,31 @@ public:
     require(OEI->getModule().getRootLocalArchetypeDefInst(
                 archetype, OEI->getFunction()) == OEI,
             "Archetype opened by open_existential_ref should be registered in "
+            "SILFunction");
+  }
+
+  void checkOpenCOMExistentialInst(OpenCOMExistentialInst *OCE) {
+    SILType operandType = OCE->getOperand()->getType();
+    require(operandType.isObject(),
+            "open_com_existential operand must not be address");
+    require(operandType.canUseExistentialRepresentation(
+                ExistentialRepresentation::COM),
+            "open_com_existential operand must be a COM existential");
+
+    require(OCE->getType().isObject(),
+            "open_com_existential result must not be an address");
+
+    auto archetype =
+        dyn_cast<ExistentialArchetypeType>(OCE->getType().getASTType());
+    require(
+        archetype,
+        "open_com_existential result must be an opened existential archetype");
+    require(
+        archetype->getExistentialType()->isEqual(operandType.getASTType()),
+        "open_com_existential result must open the operand existential type");
+    require(OCE->getModule().getRootLocalArchetypeDefInst(
+                archetype, OCE->getFunction()) == OCE,
+            "Archetype opened by open_com_existential should be registered in "
             "SILFunction");
   }
 
@@ -4837,7 +5466,7 @@ public:
               "init_existential of class existential with non-class type");
     }
 
-    if (auto superclass = layout.getSuperclass()) {
+    if (auto superclass = layout.explicitSuperclass) {
       require(superclass->isExactSuperclassOf(concreteType),
               "init_existential of subclass existential with wrong type");
     }
@@ -4857,8 +5486,8 @@ public:
     auto fromCanTy = fromTy.getASTType();
     auto toCanTy = toTy.getASTType();
 
-    require(canSILUseScalarCheckedCastInstructions(F.getModule(),
-                                                   fromCanTy, toCanTy),
+    require(canSILUseScalarCheckedCastInstructions(
+                F.getModule(), F.hasLoweredAddresses(), fromCanTy, toCanTy),
             "invalid value checked cast src or dest types");
 
     // Peel off metatypes. If two types are checked-cast-able, so are their
@@ -4887,9 +5516,9 @@ public:
     }
 
     if (isExact) {
-      require(fromCanTy.getClassOrBoundGenericClass(),
+      require(fromCanTy.getClassDecl(),
               "downcast operand must be a class type");
-      require(toCanTy.getClassOrBoundGenericClass(),
+      require(toCanTy.getClassDecl(),
               "downcast must convert to a class type");
       require(fromCanTy->isBindableToSuperclassOf(toCanTy),
               "downcast must convert to a subclass");
@@ -5004,11 +5633,37 @@ public:
     }
   }
 
+  void checkUnconditionalCheckedCastAddrInst(
+      UnconditionalCheckedCastAddrInst *cast) {
+    require(cast->getSrc()->getType().isAddress(),
+            "unconditional_checked_cast_addr src must be an address");
+    require(cast->getDest()->getType().isAddress(),
+            "unconditional_checked_cast_addr dest must be an address");
+  }
+
   void checkCheckedCastAddrBranchInst(CheckedCastAddrBranchInst *CCABI) {
     require(CCABI->getSrc()->getType().isAddress(),
             "checked_cast_addr_br src must be an address");
-    require(CCABI->getDest()->getType().isAddress(),
-            "checked_cast_addr_br dest must be an address");
+
+    // hasDest() is derived from the consumption kind, and the operand list
+    // [src, dest?, typeDependentOperands...] is built to agree with it. If the
+    // two ever disagree, getDest() reads past the end of the operand list and
+    // getNumTypeDependentOperands() underflows, so pin it down here.
+    require(CCABI->getAllOperands().size() >= (CCABI->hasDest() ? 2u : 1u),
+            "checked_cast_addr_br operand list does not match its consumption "
+            "kind");
+
+    // A test_only cast produces no value, so it has no destination operand
+    // at all; see CheckedCastAddrBranchInst::hasDest().
+    if (CCABI->hasDest()) {
+      require(CCABI->getDest()->getType().isAddress(),
+              "checked_cast_addr_br dest must be an address");
+      // The target's lowered type is stored separately, because a test_only
+      // cast has no destination to read it back from. Where there is a
+      // destination the two must not drift apart.
+      require(CCABI->getDest()->getType() == CCABI->getTargetLoweredType(),
+              "checked_cast_addr_br dest must have the cast's target type");
+    }
 
     require(
         CCABI->getSuccessBB()->args_size() == 0,
@@ -5034,11 +5689,13 @@ public:
     require(resFTy->getRepresentation() == SILFunctionType::Representation::Thick,
             "result of thin_to_thick_function must be thick");
 
+    // The result can add execution semantics, because it forms the value.
     auto adjustedOperandExtInfo =
         opFTy->getExtInfo()
             .intoBuilder()
             .withRepresentation(SILFunctionType::Representation::Thick)
             .withNoEscape(resFTy->isNoEscape())
+            .withExecutionSemantics(resFTy->getExecutionSemantics())
             .build();
     require(adjustedOperandExtInfo.isEqualTo(resFTy->getExtInfo(),
                                              useClangTypes(opFTy)),
@@ -5096,7 +5753,7 @@ public:
               "upcast operand must be a class or class metatype instance");
       CanType opInstTy(UI->getOperand()->getType().castTo<MetatypeType>()
                          ->getInstanceType());
-      auto instClass = instTy->getClassOrBoundGenericClass();
+      auto instClass = instTy->getClassDecl();
       require(instClass,
               "upcast must convert a class metatype to a class metatype");
       
@@ -5130,7 +5787,7 @@ public:
           FromTy.getASTType().getOptionalObjectType());
     }
 
-    auto ToClass = ToTy.getClassOrBoundGenericClass();
+    auto ToClass = ToTy.getClassDecl();
     require(ToClass,
             "upcast must convert a class instance to a class type");
       if (ToClass->isTypeErasedGenericClass()) {
@@ -5267,6 +5924,53 @@ public:
                     "bridge_object_to_word must produce a Word");
   }
 
+  void checkValueToAddressInst(ValueToAddressInst *VAI) {
+    require(!F.hasLoweredAddresses(),
+            "value_to_address is only valid in opaque values");
+
+    auto isVariable = [](SILValue value) {
+      if (auto *arg = dyn_cast<SILFunctionArgument>(value))
+        return arg->getArgumentConvention().isIndirectConvention();
+      if (auto *borrow = dyn_cast<BeginBorrowInst>(value))
+        return bool(borrow->isFromVarDecl());
+      if (auto *move = dyn_cast<MoveValueInst>(value))
+        return bool(move->isFromVarDecl());
+      if (auto *apply = dyn_cast<ApplyInst>(value)) {
+        // Before AddressLowering, the conventions don't report a
+        // @guaranteed_address result as an address, so look at the callee type.
+        auto results = apply->getSubstCalleeType()->getResults();
+        return results.size() == 1 && results[0].getConvention() ==
+                                          ResultConvention::GuaranteedAddress;
+      }
+      if (isa_and_nonnull<BeginApplyInst>(value->getDefiningInstruction()))
+        return value->getOwnershipKind() == OwnershipKind::Guaranteed;
+      return false;
+    };
+    SILValue root = VAI->getOperand();
+    // The operand may be behind a nested borrow. A temporary has no
+    // stable address.
+    while (!isVariable(root)) {
+      auto *borrow = dyn_cast<BeginBorrowInst>(root);
+      if (!borrow)
+        break;
+      root = borrow->getOperand();
+    }
+    require(isVariable(root),
+            "value_to_address operand must be an indirect argument, a "
+            "[var_decl] move_value or begin_borrow, a borrow accessor result, "
+            "or a guaranteed coroutine yield");
+
+    // AddressLowering resolves the address of a loadable value only for a
+    // guaranteed indirect argument, whose address is the argument itself.
+    if (!VAI->getOperand()->getType().isAddressOnly(F)) {
+      auto *arg = dyn_cast<SILFunctionArgument>(VAI->getOperand());
+      require(arg && arg->getArgumentConvention() ==
+                         SILArgumentConvention::Indirect_In_Guaranteed,
+              "value_to_address of a loadable value must be a guaranteed "
+              "indirect argument");
+    }
+  }
+
   void checkConvertFunctionInst(ConvertFunctionInst *ICI) {
     auto opTI = requireObjectType(SILFunctionType, ICI->getOperand(),
                                   "convert_function operand");
@@ -5277,6 +5981,25 @@ public:
     requireABICompatibleFunctionTypes(
         opTI, resTI, "convert_function cannot change function ABI",
         *ICI->getFunction());
+
+    if (ICI->withoutActuallyDeiniting()) {
+      require(opTI->isCalledOnce() &&
+                  resTI->getExecutionSemantics() ==
+                      std::optional(ExecutionSemantics::AtMostOnce),
+              "convert_function [without_actually_deiniting] must convert an "
+              "exactly-once function to an at-most-once function");
+      return;
+    }
+
+    require(canConvertExecutionSemantics(opTI->getExecutionSemantics(),
+                                         resTI->getExecutionSemantics()),
+            "convert_function cannot drop execution semantics");
+    require(!resTI->isNoncopyable() || opTI->isNoncopyable(),
+            "convert_function cannot form a noncopyable value; a thunk must "
+            "form it");
+    require(!resTI->isNondeinitable() || opTI->isNondeinitable(),
+            "convert_function cannot form a nondeinitable value; a thunk "
+            "must form it");
   }
 
   void checkThunkInst(ThunkInst *ti) {
@@ -5303,11 +6026,13 @@ public:
         opTI, resTI->getWithExtInfo(resTI->getExtInfo().withNoEscape(false)),
         "convert_escape_to_noescape cannot change function ABI",
         *ICI->getFunction());
+    require(opTI->getExecutionSemantics() == resTI->getExecutionSemantics(),
+            "convert_escape_to_noescape cannot change execution semantics");
 
     // After mandatory passes convert_escape_to_noescape should not have the
     // '[not_guaranteed]' or '[escaped]' attributes.
     if (!SkipConvertEscapeToNoescapeAttributes &&
-        F.getModule().getStage() != SILStage::Raw) {
+        F.getFunctionStage() != SILStage::Raw) {
       require(ICI->isLifetimeGuaranteed(),
               "convert_escape_to_noescape [not_guaranteed] not "
               "allowed after mandatory passes");
@@ -5321,10 +6046,15 @@ public:
   }
 
   void checkReturnInst(ReturnInst *RI) {
+    // Return instruction has a different meaning in debug reconstruction
+    // blocks. This meaning is checked in checkDebugValueInst.
+    if (RI->getParent()->isDebugReconstructionBlock())
+      return;
+
     LLVM_DEBUG(RI->print(llvm::dbgs()));
 
     SILType functionResultType =
-        F.getLoweredType(F.mapTypeIntoContext(fnConv.getSILResultType(
+        F.getLoweredType(F.mapTypeIntoEnvironment(fnConv.getSILResultType(
                                                   F.getTypeExpansionContext()))
                              .getASTType())
             .getCategoryType(
@@ -5337,6 +6067,36 @@ public:
                instResultType.dump(););
     requireSameType(functionResultType, instResultType,
                     "return value type does not match return type of function");
+
+    // If the result type is an address, ensure its base address is from a
+    // function argument or Builtin.Borrow.
+    if (F.getFunctionStage() >= SILStage::Canonical &&
+        functionResultType.isAddress()) {
+      SILValue root;
+      SILValue address = RI->getOperand();
+      while (true) {
+        auto base = AccessBase::compute(address);
+        root = base ? base.isReference() ? base.getOwnershipReferenceRoot()
+                                         : base.getBaseAddress()
+                    : SILValue();
+        // The address result of an accessor with an address self is derived
+        // from self.
+        auto *apply = dyn_cast_or_null<ApplyInst>(root);
+        auto *selfOp = apply
+            ? apply->getSelfAddressOfAddressBorrowMutateAccessorResult()
+            : nullptr;
+        if (!selfOp) {
+          break;
+        }
+        address = selfOp->get();
+      }
+      require(!root || !root->getType().isAddress() ||
+                  isa<SILFunctionArgument>(root) ||
+                  (isa<ApplyInst>(root) &&
+                       cast<ApplyInst>(root)->hasAddressResult() ||
+                   isa<GlobalAddrInst>(root)),
+              "unidentified address return");
+    }
   }
 
   void checkThrowInst(ThrowInst *TI) {
@@ -5346,7 +6106,7 @@ public:
             "throw in function that doesn't have an error result");
 
     SILType functionResultType =
-        F.getLoweredType(F.mapTypeIntoContext(fnConv.getSILErrorType(
+        F.getLoweredType(F.mapTypeIntoEnvironment(fnConv.getSILErrorType(
                                                   F.getTypeExpansionContext()))
                              .getASTType())
             .getCategoryType(fnConv.getSILErrorType(F.getTypeExpansionContext())
@@ -5375,7 +6135,7 @@ public:
     require(yieldedValues.size() == yieldInfos.size(),
             "wrong number of yielded values for function");
     for (auto i : indices(yieldedValues)) {
-      SILType yieldType = F.mapTypeIntoContext(
+      SILType yieldType = F.mapTypeIntoEnvironment(
           fnConv.getSILType(yieldInfos[i], F.getTypeExpansionContext()));
       requireSameType(yieldedValues[i]->getType(), yieldType,
                       "yielded value does not match yield type of coroutine");
@@ -5391,7 +6151,7 @@ public:
 
   void checkSelectEnumCases(SelectEnumOperation SEO) {
     EnumDecl *eDecl =
-        SEO.getEnumOperand()->getType().getEnumOrBoundGenericEnum();
+        SEO.getEnumOperand()->getType().getEnumDecl();
     require(eDecl, "select_enum operand must be an enum");
 
     // Find the set of enum elements for the type so we can verify
@@ -5419,7 +6179,7 @@ public:
 
       // In canonical SIL, select instructions must not cover any enum elements
       // that are unavailable.
-      if (F.getModule().getStage() >= SILStage::Canonical) {
+      if (F.getFunctionStage() >= SILStage::Canonical) {
         require(elt->isAvailableDuringLowering(),
                 "select_enum dispatches on enum element that is unavailable "
                 "during lowering.");
@@ -5494,7 +6254,7 @@ public:
             "switch_enum operand must be an object");
 
     SILType uTy = switchEnum->getOperand()->getType();
-    EnumDecl *uDecl = uTy.getEnumOrBoundGenericEnum();
+    EnumDecl *uDecl = uTy.getEnumDecl();
     require(uDecl, "switch_enum operand is not an enum");
 
     // Find the set of enum elements for the type so we can verify
@@ -5517,7 +6277,7 @@ public:
 
       // In canonical SIL, switch instructions must not cover any enum elements
       // that are unavailable.
-      if (F.getModule().getStage() >= SILStage::Canonical) {
+      if (F.getFunctionStage() >= SILStage::Canonical) {
         require(elt->isAvailableDuringLowering(),
                 "switch_enum dispatches on enum element that is unavailable "
                 "during lowering.");
@@ -5528,7 +6288,7 @@ public:
         SILType eltArgTy = uTy.getEnumElementType(elt, F.getModule(),
                                                   F.getTypeExpansionContext());
         SILType bbArgTy = dest->getArguments()[0]->getType();
-        if (F.getModule().getStage() != SILStage::Lowered) {
+        if (!F.getModule().haveFunctionTypesBeenRewritten()) {
           // During the lowered stage, a function type might have different
           // signature
           //
@@ -5547,7 +6307,7 @@ public:
         require(!dest->getArguments()[0]->getType().isAddress(),
                 "switch_enum destination bbarg type must not be an address");
       }
-      if (!isSILOwnershipEnabled() || !F.hasOwnership()) {
+      if (!F.hasOwnership()) {
         // In non-OSSA, the destBB can optionally ignore the payload.
         require(dest->getArguments().empty()
                     || dest->getArguments().size() == 1,
@@ -5574,7 +6334,7 @@ public:
       return;
     }
     auto *defaultBB = switchEnum->getDefaultBB();
-    if (!isSILOwnershipEnabled() || !F.hasOwnership()) {
+    if (!F.hasOwnership()) {
       require(switchEnum->getDefaultBB()->args_empty(),
               "switch_enum default destination must take no arguments");
       return;
@@ -5605,7 +6365,7 @@ public:
             "switch_enum_addr operand must be an address");
 
     SILType uTy = SOI->getOperand()->getType();
-    EnumDecl *uDecl = uTy.getEnumOrBoundGenericEnum();
+    EnumDecl *uDecl = uTy.getEnumDecl();
     require(uDecl, "switch_enum_addr operand must be an enum");
 
     // Find the set of enum elements for the type so we can verify
@@ -5629,7 +6389,7 @@ public:
 
       // In canonical SIL, switch instructions must not cover any enum elements
       // that are unavailable.
-      if (F.getModule().getStage() >= SILStage::Canonical) {
+      if (F.getFunctionStage() >= SILStage::Canonical) {
         require(elt->isAvailableDuringLowering(),
                 "switch_enum_addr dispatches on enum element that is "
                 "unavailable during lowering.");
@@ -5693,34 +6453,15 @@ public:
                         1, cbi->getCondition()->getType().getASTContext()),
                     "condition of conditional branch must have Int1 type");
 
-    require(cbi->getTrueArgs().size() == cbi->getTrueBB()->args_size(),
-            "true branch has wrong number of arguments for dest bb");
     require(cbi->getTrueBB() != cbi->getFalseBB(), "identical destinations");
-    require(std::equal(cbi->getTrueArgs().begin(), cbi->getTrueArgs().end(),
-                       cbi->getTrueBB()->args_begin(),
-                       [&](SILValue branchArg, SILArgument *bbArg) {
-                         return verifyBranchArgs(branchArg, bbArg);
-                       }),
-            "true branch argument types do not match arguments for dest bb");
 
-    require(cbi->getFalseArgs().size() == cbi->getFalseBB()->args_size(),
-            "false branch has wrong number of arguments for dest bb");
-    require(std::equal(cbi->getFalseArgs().begin(), cbi->getFalseArgs().end(),
-                       cbi->getFalseBB()->args_begin(),
-                       [&](SILValue branchArg, SILArgument *bbArg) {
-                         return verifyBranchArgs(branchArg, bbArg);
-                       }),
-            "false branch argument types do not match arguments for dest bb");
-    // When we are in ossa, cond_br can not have any arguments that are
-    // non-trivial.
-    if (!F.hasOwnership())
-      return;
-
-    require(llvm::all_of(cbi->getOperandValues(),
-                         [&](SILValue v) -> bool {
-                           return v->getType().isTrivial(*cbi->getFunction());
-                         }),
-            "cond_br must not have a non-trivial value in ossa.");
+    // A cond_br never passes branch arguments: because SIL does not contain
+    // critical edges, both destinations have a single predecessor and therefore
+    // must not take any block arguments.
+    require(cbi->getTrueBB()->args_empty(),
+            "true branch destination must not take arguments");
+    require(cbi->getFalseBB()->args_empty(),
+            "false branch destination must not take arguments");
   }
 
   void checkDynamicMethodBranchInst(DynamicMethodBranchInst *DMBI) {
@@ -5837,25 +6578,25 @@ public:
 
   void checkHopToExecutorInst(HopToExecutorInst *HI) {
     auto executor = HI->getTargetExecutor();
-    if (HI->getModule().getStage() == SILStage::Lowered) {
+    if (HI->getModule().hasCommittedLowered()) {
       requireOptionalExecutorType(executor,
                                   "hop_to_executor operand in lowered SIL");
     } else {
-      requireAnyActorType(executor,
-                          /*allow optional*/ true,
-                          /*allow executor*/ true,
-                          "hop_to_executor operand");
+      canExtractExecutorFrom(executor,
+                             /*allow optional*/ true,
+                             /*allow executor*/ true,
+                             "hop_to_executor operand");
     }
   }
 
   void checkExtractExecutorInst(ExtractExecutorInst *EEI) {
     requireObjectType(BuiltinExecutorType, EEI,
                       "extract_executor result");
-    requireAnyActorType(EEI->getExpectedExecutor(),
-                        /*allow optional*/ false,
-                        /*allow executor*/ false,
-                        "extract_executor operand");
-    if (EEI->getModule().getStage() == SILStage::Lowered) {
+    canExtractExecutorFrom(EEI->getExpectedExecutor(),
+                           /*allow optional*/ false,
+                           /*allow executor*/ false,
+                           "extract_executor operand");
+    if (EEI->getModule().hasCommittedLowered()) {
       require(false,
               "extract_executor instruction should have been lowered away");
     }
@@ -5866,7 +6607,7 @@ public:
             "objc_protocol must be applied to an @objc protocol");
     auto classTy = OPI->getType();
     require(classTy.isObject(), "objc_protocol must produce a value");
-    auto classDecl = classTy.getClassOrBoundGenericClass();
+    auto classDecl = classTy.getClassDecl();
     require(classDecl, "objc_protocol must produce a class instance");
     require(classDecl->getName() == F.getASTContext().Id_Protocol,
             "objc_protocol must produce an instance of ObjectiveC.Protocol class");
@@ -5951,7 +6692,7 @@ public:
           break;
         }
       
-        verifyKeyPathComponent(F.getModule(),
+        verifyKeyPathComponent(F.getModule(), &F,
                                F.getTypeExpansionContext(),
                                F.getSerializedKind(),
           [&](bool reqt, StringRef message) { _require(reqt, message); },
@@ -6004,7 +6745,7 @@ public:
     // parameter/result conventions.
     // TODO: Check that derivative function types match excluding
     // parameter/result conventions in lowered SIL.
-    if (F.getModule().getStage() == SILStage::Lowered)
+    if (F.getModule().haveFunctionTypesBeenRewritten())
       return;
     if (dfi->hasDerivativeFunctions()) {
       auto jvp = dfi->getJVPFunction();
@@ -6044,7 +6785,7 @@ public:
     // Skip lowered SIL: LoadableByAddress changes parameter/result conventions.
     // TODO: Check that transpose function type matches excluding
     // parameter/result conventions in lowered SIL.
-    if (F.getModule().getStage() == SILStage::Lowered)
+    if (F.getModule().haveFunctionTypesBeenRewritten())
       return;
     if (lfi->hasTransposeFunction()) {
       auto transpose = lfi->getTransposeFunction();
@@ -6127,18 +6868,57 @@ public:
   }
   
   void checkAwaitAsyncContinuationInst(AwaitAsyncContinuationInst *AACI) {
-    // The operand must be a GetAsyncContinuation* instruction.
+    // The operand may either be a GetAsyncContinuation* or a
+    // `getSplitContinuationAddr` builtin, which binds a continuation created
+    // elsewhere to this function. The latter form always delivers the value and
+    // the error into buffers, so it behaves as the address form and its error
+    // successor takes no argument. Its throwing-ness is carried by the presence
+    // of an error successor rather than by the instruction.
+    auto *splitGet = AACI->isSplitContinuation()
+                         ? cast<BuiltinInst>(AACI->getOperand())
+                         : nullptr;
     auto cont = dyn_cast<GetAsyncContinuationInstBase>(AACI->getOperand());
-    require(cont, "can only await the result of a get_async_continuation instruction");
-    bool isAddressForm = isa<GetAsyncContinuationAddrInst>(cont);
+    require(cont || splitGet,
+            "can only await the result of a get_async_continuation instruction "
+            "or of a getSplitContinuationAddr builtin");
+    bool isAddressForm = splitGet || isa<GetAsyncContinuationAddrInst>(cont);
 
-    auto &C = cont->getType().getASTContext();
-    
+    auto &C = AACI->getFunction()->getASTContext();
+
+    if (splitGet) {
+      require(splitGet->getArguments().size() == 5,
+              "getSplitContinuationAddr takes five operands");
+      require(splitGet->getArguments()[0]->getType()
+                  .is<BuiltinRawUnsafeContinuationType>(),
+              "getSplitContinuationAddr's first operand must be a "
+              "Builtin.RawUnsafeContinuation");
+      require(splitGet->getArguments()[1]->getType().isAddress(),
+              "getSplitContinuationAddr's resume buffer must be an address");
+      require(splitGet->getArguments()[2]->getType().isAddress(),
+              "getSplitContinuationAddr's error buffer must be an address");
+      auto isOptionalFunction = [](SILValue handler) {
+        auto object = handler->getType().getOptionalObjectType();
+        return object && object.is<SILFunctionType>();
+      };
+      require(isOptionalFunction(splitGet->getArguments()[3]),
+              "getSplitContinuationAddr's cancellation handler must be an "
+              "optional function");
+      require(isOptionalFunction(splitGet->getArguments()[4]),
+              "getSplitContinuationAddr's escalation handler must be an "
+              "optional function");
+    }
+
     // The shape of the successors depends on the continuation instruction being
     // awaited.
-    require((bool)AACI->getErrorBB() == cont->throws(),
-            "must have an error successor if and only if the continuation is throwing");
-    if (cont->throws()) {
+    if (cont) {
+      require((bool)AACI->getErrorBB() == cont->throws(),
+              "must have an error successor if and only if the continuation is throwing");
+    }
+    bool throws = splitGet ? (bool)AACI->getErrorBB() : cont->throws();
+    if (throws && splitGet) {
+      require(AACI->getErrorBB()->getNumArguments() == 0,
+              "error successor of a split continuation must take no arguments");
+    } else if (throws) {
       require(AACI->getErrorBB()->getNumArguments() == 1,
               "error successor must take one argument");
       auto arg = AACI->getErrorBB()->getArgument(0);
@@ -6154,7 +6934,7 @@ public:
     }
     if (isAddressForm) {
       require(AACI->getResumeBB()->getNumArguments() == 0,
-              "resume successor must take no arguments for get_async_continuation_addr");
+              "resume successor must take no arguments for the address form");
     } else {
       require(AACI->getResumeBB()->getNumArguments() == 1,
               "resume successor must take one argument for get_async_continuation");
@@ -6377,7 +7157,7 @@ public:
         auto interfaceTy = archetype->getInterfaceType();
         auto rootParamTy = interfaceTy->getRootGenericParam();
 
-        auto root = genericEnv->mapTypeIntoContext(
+        auto root = genericEnv->mapTypeIntoEnvironment(
             rootParamTy)->castTo<ElementArchetypeType>();
         auto it = allOpened.find(root->getCanonicalType());
         assert(it != allOpened.end());
@@ -6434,7 +7214,7 @@ public:
     if (!innerIndex) return;
 
     auto packType = i->getIndexedPackType();
-    require(i->getComponentStartIndex() < packType->getNumElements(),
+    require(i->getComponentStartIndex() <= packType->getNumElements(),
             "component index must be in bounds for indexed pack type");
     verifySameShape(innerIndex->getIndexedPackType(), packType,
                     i->getComponentStartIndex(), i->getComponentEndIndex());
@@ -6498,7 +7278,7 @@ public:
   }
 
   void checkTuplePackExtractInst(TuplePackExtractInst *i) {
-    require(!F.getModule().useLoweredAddresses(),
+    require(!F.hasLoweredAddresses(),
             "tuple_pack_extract is only valid in opaque values");
     auto index = requireValueKind<AnyPackIndexInst>(
         i->getIndex(),
@@ -6526,6 +7306,7 @@ public:
   // This verifies that the entry block of a SIL function doesn't have
   // any predecessors and also verifies the entry point arguments.
   void verifyEntryBlock(SILBasicBlock *entry) {
+    VerifierErrorEmitterGuard guard(this, entry->getParent());
     require(entry->pred_empty(), "entry block cannot have predecessors");
 
     LLVM_DEBUG(
@@ -6550,7 +7331,7 @@ public:
     auto argI = entry->args_begin();
 
     auto check = [&](const char *what, SILType ty) {
-      auto mappedTy = F.mapTypeIntoContext(ty);
+      auto mappedTy = F.mapTypeIntoEnvironment(ty);
       SILArgument *bbarg = *argI;
       ++argI;
       if (bbarg->getType() != mappedTy &&
@@ -6566,9 +7347,20 @@ public:
       if (!F.hasOwnership()) {
         return;
       }
+      
+      // For arguments of trivial type, allow the internal ownership to vary
+      // if the function has ownership for trivial values enabled.
+      if (F.hasOwnershipForTrivialValues()
+          && F.getTypeProperties(bbarg->getType()).isTrivial()) {
+        return;
+      }
 
+      // Use the function's own conventions (fnConv carries its per-function
+      // lowered-addresses state) so an already-lowered function verifies against
+      // address-form ownership even while the module stage is still Raw.
       auto ownershipkind = ValueOwnershipKind(
-          F, mappedTy, fnConv.getSILArgumentConvention(bbarg->getIndex()));
+          F, mappedTy, fnConv.getSILArgumentConvention(bbarg->getIndex()),
+          fnConv.silConv);
 
       if (bbarg->getOwnershipKind() != ownershipkind) {
         llvm::errs() << what << " ownership kind mismatch!\n";
@@ -6618,6 +7410,7 @@ public:
                          case ParameterConvention::Pack_Inout:
                            return true;
                          }
+                         llvm_unreachable("covered switch");
                        }),
             "entry point address argument must have an indirect calling "
             "convention");
@@ -6658,26 +7451,39 @@ public:
             "Result and operand must have the same type.");
     require(type.isMoveOnly(/*orWrapped=*/false),
             "drop_deinit only allowed for move-only types");
-    require(type.getNominalOrBoundGenericNominal()
-            ->getValueTypeDestructor(), "drop_deinit only allowed for "
-            "struct/enum types that define a deinit");
-    assert(!type.isTrivial(F) && "a type with a deinit is nontrivial");
+    // A ~Deinitable type has no deinit, and `discard self` is how its values'
+    // lifetimes end.
+    auto *nominal = type.getNominalDecl();
+    bool hasDeinit = nominal->hasValueTypeDestructor();
+    require(hasDeinit ||
+                nominal->canConformTo(InvertibleProtocolKind::Deinitable) ==
+                    TypeDecl::CanBeInvertible::Never,
+            "drop_deinit only allowed for struct/enum types that define a "
+            "deinit or that suppress Deinitable");
+    assert((!hasDeinit || !type.isTrivial(F)) &&
+           "a type with a deinit is nontrivial");
 
     checkDropDeinitUses(ddi);
   }
 
   void checkMarkUnresolvedNonCopyableValueInst(
       MarkUnresolvedNonCopyableValueInst *i) {
-    require(i->getModule().getStage() == SILStage::Raw,
+    require(i->getFunction()->getFunctionStage() == SILStage::Raw,
             "Only valid in Raw SIL! Should have been eliminated by /some/ "
             "diagnostic pass");
     if (i->getType().isAddress())
       checkAddressWalkerCanVisitAllTransitiveUses(i);
   }
 
+  void checkDiagnoseInst(DiagnoseInst *i) {
+    require(i->getFunction()->getFunctionStage() == SILStage::Raw,
+            "Only valid in Raw SIL! Should have been eliminated by /some/ "
+            "diagnostic pass");
+  }
+
   void checkMarkUnresolvedReferenceBindingInst(
       MarkUnresolvedReferenceBindingInst *i) {
-    require(i->getModule().getStage() == SILStage::Raw,
+    require(i->getFunction()->getFunctionStage() == SILStage::Raw,
             "Only valid in Raw SIL! Should have been eliminated by /some/ "
             "diagnostic pass");
   }
@@ -6721,11 +7527,16 @@ public:
             "Result and operand must have the same type, today.");
   }
 
+  void checkUncheckedOwnershipInst(UncheckedOwnershipInst *uoi) {
+    require(F.hasOwnership(),
+            "unchecked_ownership is valid only in OSSA");
+  }
+
   void checkAllocPackMetadataInst(AllocPackMetadataInst *apmi) {
     require(apmi->getIntroducer()->mayRequirePackMetadata(*apmi->getFunction()),
             "Introduces instruction of kind which cannot emit on-stack pack "
             "metadata");
-    require(F.getModule().getStage() == SILStage::Lowered,
+    require(F.getModule().hasCommittedLowered(),
             "Only supported in lowered SIL");
   }
 
@@ -6734,7 +7545,7 @@ public:
     require(apmi, "Must have instruction operand.");
     require(isa<AllocPackMetadataInst>(apmi),
             "Must have alloc_pack_metadata operand");
-    require(F.getModule().getStage() == SILStage::Lowered,
+    require(F.getModule().hasCommittedLowered(),
             "Only supported in lowered SIL");
   }
 
@@ -6759,14 +7570,65 @@ public:
             "move only wrappedness.");
   }
 
+  void checkMakeBorrowInst(MakeBorrowInst *mb) {
+    require(mb->getOperand()->getType().isObject(), "input should be object");
+    require(mb->getType().isObject(), "output should be object");
+    require(mb->getType().castTo<BuiltinBorrowType>()->getReferentType()
+              == mb->getOperand()->getType().getASTType(),
+            "output should be a Builtin.Borrow of the input");
+  }
+
+  void checkDereferenceBorrowInst(DereferenceBorrowInst *mb) {
+    require(mb->getOperand()->getType().isObject(), "input should be object");
+    require(mb->getType().isObject(), "output should be object");
+    require(mb->getOperand()->getType().castTo<BuiltinBorrowType>()->getReferentType()
+              == mb->getType().getASTType(),
+            "input should be a Builtin.Borrow of the output");
+  }
+
+  void checkMakeAddrBorrowInst(MakeAddrBorrowInst *mb) {
+    require(mb->getOperand()->getType().isAddress(), "input should be address");
+    require(mb->getType().isObject(), "output should be object");
+    require(mb->getType().castTo<BuiltinBorrowType>()->getReferentType()
+              == mb->getOperand()->getType().getASTType(),
+            "output should be a Builtin.Borrow of the input");
+  }
+
+  void checkDereferenceAddrBorrowInst(DereferenceAddrBorrowInst *mb) {
+    // TODO: Only allow this operation on types with address borrow
+    // representation.
+    require(mb->getOperand()->getType().isObject(), "input should be object");
+    require(mb->getType().isAddress(), "output should be address");
+    require(mb->getOperand()->getType().castTo<BuiltinBorrowType>()->getReferentType()
+              == mb->getType().getASTType(),
+            "input should be a Builtin.Borrow of the output");
+  }
+
+  void checkInitBorrowAddrInst(InitBorrowAddrInst *mb) {
+    require(mb->getDest()->getType().isAddress(), "dest should be address");
+    require(mb->getReferent()->getType().isAddress(), "referent should be address");
+    require(mb->getDest()->getType().castTo<BuiltinBorrowType>()->getReferentType()
+              == mb->getReferent()->getType().getASTType(),
+            "dest should be a Builtin.Borrow of the referent");
+  }
+
+  void checkDereferenceBorrowAddrInst(DereferenceBorrowAddrInst *mb) {
+    require(mb->getOperand()->getType().isAddress(), "input should be address");
+    require(mb->getType().isAddress(), "output should be address");
+    require(mb->getOperand()->getType().castTo<BuiltinBorrowType>()->getReferentType()
+              == mb->getType().getASTType(),
+            "input should be a Builtin.Borrow of the output");
+  }
+
   void verifyEpilogBlocks(SILFunction *F) {
+    VerifierErrorEmitterGuard guard(this, F);
     bool FoundReturnBlock = false;
     bool FoundThrowBlock = false;
     bool FoundUnwindBlock = false;
     for (auto &BB : *F) {
-      if (isa<ReturnInst>(BB.getTerminator())) {
-        require(!FoundReturnBlock,
-                "more than one return block in function");
+      if (isa<ReturnInst>(BB.getTerminator()) ||
+          isa<ReturnBorrowInst>(BB.getTerminator())) {
+        require(!FoundReturnBlock, "more than one return block in function");
         FoundReturnBlock = true;
       } else if (isa<ThrowInst>(BB.getTerminator()) ||
                  isa<ThrowAddrInst>(BB.getTerminator())) {
@@ -6781,25 +7643,6 @@ public:
         assert(!BB.getTerminator()->isFunctionExiting());
       }
     }
-  }
-
-  bool isUnreachableAlongAllPathsStartingAt(
-      SILBasicBlock *StartBlock, BasicBlockSet &Visited) {
-    if (isa<UnreachableInst>(StartBlock->getTerminator()))
-      return true;
-    else if (isa<ReturnInst>(StartBlock->getTerminator()))
-      return false;
-    else if (isa<ThrowInst>(StartBlock->getTerminator()) ||
-             isa<ThrowAddrInst>(StartBlock->getTerminator()))
-      return false;
-
-    // Recursively check all successors.
-    for (auto *SuccBB : StartBlock->getSuccessorBlocks())
-      if (!Visited.insert(SuccBB))
-        if (!isUnreachableAlongAllPathsStartingAt(SuccBB, Visited))
-          return false;
-
-    return true;
   }
 
   void verifySILFunctionType(CanSILFunctionType FTy) {
@@ -6831,248 +7674,25 @@ public:
             "Should only ever be isolated to a single parameter");
   }
 
-  struct VerifyFlowSensitiveRulesDetails {
-    enum CFGState {
-      /// No special rules are in play.
-      Normal,
-      /// We've followed the resume edge of a yield in a yield_once coroutine.
-      YieldOnceResume,
-      /// We've followed the unwind edge of a yield.
-      YieldUnwind
-    };
-
-    struct BBState {
-      std::vector<SILValue> Stack;
-
-      /// Contents: BeginAccessInst*, BeginApplyInst*.
-      std::set<SILInstruction*> ActiveOps;
-
-      CFGState CFG = Normal;
-      
-      GetAsyncContinuationInstBase *GotAsyncContinuation = nullptr;
-    };
-  };
-
-  /// Verify the various control-flow-sensitive rules of SIL:
-  ///
-  /// - stack allocations and deallocations must obey a stack discipline
-  /// - accesses must be uniquely ended
-  /// - async continuations must be awaited before getting the continuation again, suspending
-  ///  the task, or exiting the function
-  /// - flow-sensitive states must be equivalent on all paths into a block
-  void verifyFlowSensitiveRules(SILFunction *F) {
-    if (F->getASTContext().hadError())
-      return;
-
-    // Do a traversal of the basic blocks.
-    // Note that we intentionally don't verify these properties in blocks
-    // that can't be reached from the entry block.
-    llvm::DenseMap<SILBasicBlock*, VerifyFlowSensitiveRulesDetails::BBState> visitedBBs;
-    SmallVector<SILBasicBlock*, 16> Worklist;
-    visitedBBs.try_emplace(&*F->begin());
-    Worklist.push_back(&*F->begin());
-    while (!Worklist.empty()) {
-      SILBasicBlock *BB = Worklist.pop_back_val();
-      VerifyFlowSensitiveRulesDetails::BBState state = visitedBBs[BB];
-      for (SILInstruction &i : *BB) {
-        CurInstruction = &i;
-
-        if (i.maySuspend()) {
-          // Instructions that may suspend an async context must not happen
-          // while the continuation is being accessed, with the exception of
-          // the AwaitAsyncContinuationInst that completes suspending the task.
-          if (auto aaci = dyn_cast<AwaitAsyncContinuationInst>(&i)) {
-            require(state.GotAsyncContinuation == aaci->getOperand(),
-                    "encountered await_async_continuation that doesn't match active gotten continuation");
-            state.GotAsyncContinuation = nullptr;
-          } else {
-            require(!state.GotAsyncContinuation,
-                    "cannot suspend async task while unawaited continuation is active");
-          }
-        }
-          
-        if (i.isAllocatingStack()) {
-          if (auto *BAI = dyn_cast<BeginApplyInst>(&i)) {
-            state.Stack.push_back(BAI->getCalleeAllocationResult());
-          } else {
-            state.Stack.push_back(cast<SingleValueInstruction>(&i));
-          }
-          // Not "else if": begin_apply both allocates stack and begins an
-          // operation.
-        }
-        if (i.isDeallocatingStack()) {
-          SILValue op = i.getOperand(0);
-          while (auto *mvi = dyn_cast<MoveValueInst>(op)) {
-            op = mvi->getOperand();
-          }
-          require(!state.Stack.empty(),
-                  "stack dealloc with empty stack");
-          if (op != state.Stack.back()) {
-            llvm::errs() << "Recent stack alloc: " << *state.Stack.back();
-            llvm::errs() << "Matching stack alloc: " << *op;
-            require(op == state.Stack.back(),
-                    "stack dealloc does not match most recent stack alloc");
-          }
-          state.Stack.pop_back();
-
-        } else if (isa<BeginAccessInst>(i) || isa<BeginApplyInst>(i) ||
-                   isa<StoreBorrowInst>(i)) {
-          bool notAlreadyPresent = state.ActiveOps.insert(&i).second;
-          require(notAlreadyPresent,
-                  "operation was not ended before re-beginning it");
-
-        } else if (isa<EndAccessInst>(i) || isa<AbortApplyInst>(i) ||
-                   isa<EndApplyInst>(i)) {
-          if (auto beginOp = i.getOperand(0)->getDefiningInstruction()) {
-            bool present = state.ActiveOps.erase(beginOp);
-            require(present, "operation has already been ended");
-          }
-        } else if (auto *endBorrow = dyn_cast<EndBorrowInst>(&i)) {
-          if (isa<StoreBorrowInst>(endBorrow->getOperand())) {
-            if (auto beginOp = i.getOperand(0)->getDefiningInstruction()) {
-              bool present = state.ActiveOps.erase(beginOp);
-              require(present, "operation has already been ended");
-            }
-          }
-        } else if (auto gaci = dyn_cast<GetAsyncContinuationInstBase>(&i)) {
-          require(!state.GotAsyncContinuation,
-                  "get_async_continuation while unawaited continuation is already active");
-          state.GotAsyncContinuation = gaci;
-        } else if (auto term = dyn_cast<TermInst>(&i)) {
-          if (term->isFunctionExiting()) {
-            require(state.Stack.empty(),
-                    "return with stack allocs that haven't been deallocated");
-            require(state.ActiveOps.empty(),
-                    "return with operations still active");
-            require(!state.GotAsyncContinuation,
-                    "return with unawaited async continuation");
-
-            if (isa<UnwindInst>(term)) {
-              require(state.CFG == VerifyFlowSensitiveRulesDetails::YieldUnwind,
-                      "encountered 'unwind' when not on unwind path");
-            } else {
-              require(state.CFG != VerifyFlowSensitiveRulesDetails::YieldUnwind,
-                      "encountered 'return' or 'throw' when on unwind path");
-              if (isa<ReturnInst>(term) &&
-                  F->getLoweredFunctionType()->getCoroutineKind() ==
-                    SILCoroutineKind::YieldOnce &&
-                  F->getModule().getStage() != SILStage::Raw) {
-                require(state.CFG == VerifyFlowSensitiveRulesDetails::YieldOnceResume,
-                        "encountered 'return' before yielding a value in "
-                        "yield_once coroutine");
-              }
-            }
-          }
-          
-          if (isa<YieldInst>(term)) {
-            require(state.CFG != VerifyFlowSensitiveRulesDetails::YieldOnceResume,
-                    "encountered multiple 'yield's along single path");
-            require(state.CFG == VerifyFlowSensitiveRulesDetails::Normal,
-                    "encountered 'yield' on abnormal CFG path");
-            require(!state.GotAsyncContinuation,
-                    "encountered 'yield' while an unawaited continuation is active");
-          }
-
-          auto successors = term->getSuccessors();
-          for (auto i : indices(successors)) {
-            SILBasicBlock *succBB = successors[i].getBB();
-
-            // Optimistically try to set our current state as the state
-            // of the successor.  We can use a move on the final successor;
-            // note that if the insertion fails, the move won't actually
-            // happen, which is important because we'll still need it
-            // to compare against the already-recorded state for the block.
-            auto insertResult =
-              i + 1 == successors.size()
-                ? visitedBBs.try_emplace(succBB, std::move(state))
-                : visitedBBs.try_emplace(succBB, state);
-
-            // If the insertion was successful, add the successor to the
-            // worklist and continue.
-            if (insertResult.second) {
-              Worklist.push_back(succBB);
-
-              // If we're following a 'yield', update the CFG state:
-              if (isa<YieldInst>(term)) {
-                // Enforce that the unwind logic is segregated in all stages.
-                if (i == 1) {
-                  insertResult.first->second.CFG = VerifyFlowSensitiveRulesDetails::YieldUnwind;
-
-                // We check the yield_once rule in the mandatory analyses,
-                // so we can't assert it yet in the raw stage.
-                } else if (F->getLoweredFunctionType()->getCoroutineKind()
-                             == SILCoroutineKind::YieldOnce && 
-                           F->getModule().getStage() != SILStage::Raw) {
-                  insertResult.first->second.CFG = VerifyFlowSensitiveRulesDetails::YieldOnceResume;
-                }
-              }
-
-              continue;
-            }
-
-            // This rule is checked elsewhere, but we'd want to assert it
-            // here anyway.
-            require(!isa<YieldInst>(term),
-                    "successor of 'yield' should not be encountered twice");
-
-            // Check that the stack height is consistent coming from all entry
-            // points into this BB. We only care about consistency if there is
-            // a possible return from this function along the path starting at
-            // this successor bb.  (FIXME: Why? Infinite loops should still
-            // preserve consistency...)
-            auto isUnreachable = [&] {
-              BasicBlockSet visited(F);
-              return isUnreachableAlongAllPathsStartingAt(succBB, visited);
-            };
-            
-            const auto &foundState = insertResult.first->second;
-            require(state.Stack == foundState.Stack || isUnreachable(),
-                    "inconsistent stack heights entering basic block");
-
-            require(state.ActiveOps == foundState.ActiveOps || isUnreachable(),
-                    "inconsistent active-operations sets entering basic block");
-            require(state.CFG == foundState.CFG,
-                    "inconsistent coroutine states entering basic block");
-            require(state.GotAsyncContinuation == foundState.GotAsyncContinuation,
-                    "inconsistent active async continuations entering basic block");
-          }
-        }
-      }
-    }
-  }
-
   void verifyBranches(const SILFunction *F) {
-    // Verify no critical edge.
-    auto requireNonCriticalSucc = [this](const TermInst *termInst,
-                                         const Twine &message) {
-      // A critical edge has more than one outgoing edges from the source
-      // block.
-      auto succBlocks = termInst->getSuccessorBlocks();
-      if (succBlocks.size() <= 1)
-        return;
-
-      for (const SILBasicBlock *destBB : succBlocks) {
-        // And its destination block has more than one predecessor.
-        _require(destBB->getSinglePredecessorBlock(), message);
-      }
-    };
-
     for (auto &bb : *F) {
       const TermInst *termInst = bb.getTerminator();
-      CurInstruction = termInst;
+      VerifierErrorEmitterGuard guard(this, termInst);
 
-      if (isSILOwnershipEnabled() && F->hasOwnership()) {
-        requireNonCriticalSucc(termInst, "critical edges not allowed in OSSA");
-      }
-      // In Lowered SIL, they are allowed on conditional branches only.
-      if (!AllowCriticalEdges && !isa<CondBranchInst>(termInst)) {
-        requireNonCriticalSucc(termInst, "only cond_br critical edges allowed");
+      // A critical edge has more than one outgoing edges from the source
+      // block.
+      if (!isa<BranchInst>(termInst)) {
+        for (const SILBasicBlock *destBB : termInst->getSuccessorBlocks()) {
+          // And its destination block has more than one predecessor.
+          _require(destBB->getSinglePredecessorBlock(), "critical edges not allowed");
+        }
       }
     }
   }
 
   /// This pass verifies that there are no hole in debug scopes at -Onone.
   void verifyDebugScopeHoles(SILBasicBlock *BB) {
+    VerifierErrorEmitterGuard guard(this, BB->getParent());
     if (!VerifyDIHoles)
       return;
 
@@ -7144,7 +7764,7 @@ public:
         const SILDebugScope *Tmp = Previous;
         while (Tmp) {
           auto Parent = Tmp->Parent;
-          auto *ParentScope = Parent.dyn_cast<const SILDebugScope *>();
+          auto *ParentScope = dyn_cast<const SILDebugScope *>(Parent);
           if (ParentScope == Cur)
             return true;
           Tmp = ParentScope;
@@ -7186,10 +7806,13 @@ public:
   void visitSILBasicBlock(SILBasicBlock *BB) {
     SILInstructionVisitor::visitSILBasicBlock(BB);
     verifyDebugScopeHoles(BB);
+
+    for (SILInstruction &inst : *BB) {
+      inst.verifyOperandOwnership(&fnConv.silConv);
+    }
   }
 
   void visitBasicBlockArguments(SILBasicBlock *BB) {
-    CurInstruction = nullptr;
     for (auto argI = BB->args_begin(), argEnd = BB->args_end(); argI != argEnd;
          ++argI)
       visitSILArgument(*argI);
@@ -7266,10 +7889,12 @@ public:
         auto *actorProtocol = ctx.getProtocol(KnownProtocolKind::Actor);
         auto *distributedProtocol =
             ctx.getProtocol(KnownProtocolKind::DistributedActor);
-        require(argType->isAnyActorType() ||
-                    genericSig->requiresProtocol(argType, actorProtocol) ||
-                    genericSig->requiresProtocol(argType, distributedProtocol),
-                "Only any actor types can be isolated");
+        require(
+            argType->canBeIsolatedTo() ||
+                (genericSig &&
+                 (genericSig->requiresProtocol(argType, actorProtocol) ||
+                  genericSig->requiresProtocol(argType, distributedProtocol))),
+            "Only any actor types can be isolated");
         require(!foundIsolatedParameter, "Two isolated parameters");
         foundIsolatedParameter = true;
       }
@@ -7279,92 +7904,102 @@ public:
   void visitSILFunction(SILFunction *F) {
     PrettyStackTraceSILFunction stackTrace("verifying", F);
 
-    CanSILFunctionType FTy = F->getLoweredFunctionType();
-    verifySILFunctionType(FTy);
-    verifyParentFunctionSILFunctionType(FTy);
-
     SILModule &mod = F->getModule();
-    bool embedded = mod.getASTContext().LangOpts.hasFeature(Feature::Embedded);
+    {
+      VerifierErrorEmitterGuard functionTypeErrorGuard(this, F);
+      CanSILFunctionType FTy = F->getLoweredFunctionType();
+      verifySILFunctionType(FTy);
+      verifyParentFunctionSILFunctionType(FTy);
 
-    require(!F->isAnySerialized() || !mod.isSerialized() || mod.isParsedAsSerializedSIL(),
-            "cannot have a serialized function after the module has been serialized");
+      bool embedded = mod.getASTContext().LangOpts.hasFeature(Feature::Embedded);
 
-    switch (F->getLinkage()) {
-    case SILLinkage::Public:
-    case SILLinkage::Package:
-    case SILLinkage::Shared:
-      require(F->isDefinition() || F->hasForeignBody(),
-              "public/package/shared function must have a body");
-      break;
-    case SILLinkage::PublicNonABI:
-    case SILLinkage::PackageNonABI:
-      require(F->isDefinition(),
-              "alwaysEmitIntoClient function must have a body");
-      require(F->isAnySerialized() || mod.isSerialized(),
-              "alwaysEmitIntoClient function must be serialized");
-      break;
-    case SILLinkage::Hidden:
-    case SILLinkage::Private:
-      require(F->isDefinition() || F->hasForeignBody(),
-              "internal/private function must have a body");
-      require(!F->isAnySerialized() || embedded,
-              "internal/private function cannot be serialized or serializable");
-      break;
-    case SILLinkage::PublicExternal:
-      require(F->isExternalDeclaration() ||
-              F->isAnySerialized() ||
-              mod.isSerialized(),
-            "public-external function definition must be serialized");
-      break;
-    case SILLinkage::PackageExternal:
-      require(F->isExternalDeclaration() ||
-              F->isAnySerialized() ||
-              mod.isSerialized(),
-              "package-external function definition must be serialized");
-      break;
-    case SILLinkage::HiddenExternal:
-      require(F->isExternalDeclaration() || embedded,
-              "hidden-external function cannot have a body");
-      break;
-    }
+      require(!F->isAnySerialized() || !mod.isSerialized() || mod.isParsedAsSerializedSIL(),
+              "cannot have a serialized function after the module has been serialized");
 
-    // Don't verify functions that were skipped. We are likely to see them in
-    // FunctionBodySkipping::NonInlinableWithoutTypes mode.
-    auto Ctx = F->getDeclContext();
-    if (Ctx) {
-      if (auto AFD = dyn_cast<AbstractFunctionDecl>(Ctx)) {
-        if (AFD->isBodySkipped())
-          return;
+      switch (F->getLinkage()) {
+      case SILLinkage::Public:
+      case SILLinkage::Package:
+      case SILLinkage::Shared:
+        require(F->isDefinition() || F->hasForeignBody(),
+                "public/package/shared function must have a body");
+        break;
+      case SILLinkage::PublicNonABI:
+      case SILLinkage::PackageNonABI:
+        require(F->isDefinition(),
+                "alwaysEmitIntoClient function must have a body");
+        require(F->isAnySerialized() || mod.isSerialized(),
+                "alwaysEmitIntoClient function must be serialized");
+        break;
+      case SILLinkage::Hidden:
+      case SILLinkage::Private:
+        require(F->isDefinition() || F->hasForeignBody(),
+                "internal/private function must have a body");
+        require(!F->isAnySerialized() || embedded,
+                "internal/private function cannot be serialized or serializable");
+        break;
+      case SILLinkage::PublicExternal:
+        require(F->isExternalDeclaration() ||
+                F->isAnySerialized() ||
+                mod.isSerialized(),
+              "public-external function definition must be serialized");
+        break;
+      case SILLinkage::PackageExternal:
+        require(F->isExternalDeclaration() ||
+                F->isAnySerialized() ||
+                mod.isSerialized(),
+                "package-external function definition must be serialized");
+        break;
+      case SILLinkage::HiddenExternal:
+        require(F->isExternalDeclaration() || embedded,
+                "hidden-external function cannot have a body");
+        break;
       }
-    }
 
-    if (F->isExternalDeclaration()) {
-      if (F->hasForeignBody())
+      // Don't verify functions that were skipped. We are likely to see them in
+      // FunctionBodySkipping::NonInlinableWithoutTypes mode.
+      auto Ctx = F->getDeclContext();
+      if (Ctx) {
+        if (auto AFD = dyn_cast<AbstractFunctionDecl>(Ctx)) {
+          if (AFD->isBodySkipped())
+            return;
+        }
+      }
+
+      if (F->hasUnresolvedLifetimes()) {
+        require(F->isDefinition(),
+                "only a function definition can have unresolved lifetimes");
+        require(F->hasOwnership(),
+                "a function with unresolved lifetimes must be in OSSA");
+        require(F->getFunctionStage() == SILStage::Raw,
+                "a function with unresolved lifetimes must be in raw SIL");
+      }
+
+      if (F->isExternalDeclaration()) {
+        if (F->hasForeignBody())
+          return;
+
+        require(F->isAvailableExternally(),
+                "external declaration of internal SILFunction not allowed");
+        // If F is an external declaration, there is nothing further to do,
+        // return.
         return;
+      }
 
-      require(F->isAvailableExternally(),
-              "external declaration of internal SILFunction not allowed");
-      // If F is an external declaration, there is nothing further to do,
-      // return.
-      return;
-    }
+      require(!FTy->hasErasedIsolation(),
+              "function declarations cannot have erased isolation");
 
-    require(!FTy->hasErasedIsolation(),
-            "function declarations cannot have erased isolation");
+      assert(!F->hasForeignBody());
 
-    assert(!F->hasForeignBody());
-
-    // Make sure that our SILFunction only has context generic params if our
-    // SILFunctionType is non-polymorphic.
-    if (F->getGenericEnvironment() &&
-        !F->getGenericEnvironment()->getGenericSignature()
-            ->areAllParamsConcrete()) {
-      require(FTy->isPolymorphic(),
-              "non-generic function definitions cannot have a "
-              "generic environment");
-    } else {
-      require(!FTy->isPolymorphic(),
-              "generic function definition must have a generic environment");
+      // Make sure that our SILFunction only has context generic params if our
+      // SILFunctionType is non-polymorphic.
+      if (F->getGenericSignature().isEffectivelyGeneric()) {
+        require(FTy->isPolymorphic(),
+                "non-generic function definitions cannot have a "
+                "generic environment");
+      } else {
+        require(!FTy->isPolymorphic(),
+                "generic function definition must have a generic environment");
+      }
     }
 
     // Before verifying the body of the function, validate the SILUndef map to
@@ -7381,16 +8016,33 @@ public:
     visitSILBasicBlocks(F);
 
     if (F->hasOwnership() && F->shouldVerifyOwnership() &&
-        !mod.getASTContext().hadError()) {
-      F->verifyMemoryLifetime(calleeCache);
+        !F->hasUnresolvedLifetimes() && !mod.getASTContext().hadError()) {
+      F->verifyMemoryLifetime(calleeCache, &getDeadEndBlocks());
     }
+
+    if (VerifyReducibleLoops)
+      verifyReducibleLoops(F);
   }
 
-  void verify(bool isCompleteOSSA) {
-    if (!isCompleteOSSA || !F.getModule().getOptions().OSSAVerifyComplete) {
-      DEBlocks = std::make_shared<DeadEndBlocks>(const_cast<SILFunction *>(&F));
-    }
+  void verify() {
     visitSILFunction(const_cast<SILFunction*>(&F));
+  }
+
+  void verifyReducibleLoops(SILFunction *func) {
+    llvm::SmallPtrSet<SILBasicBlock *, 32> loopHeaders;
+    findLoopHeaders(*func, loopHeaders);
+
+    SILLoopInfo loopInfo(func, Dominance);
+
+    for (auto *loopHeader : loopHeaders) {
+      auto *loop = loopInfo.getLoopFor(loopHeader);
+      if (!loop) {
+        llvm::errs() << "Irreducible loop detected in function "
+                     << func->getName() << ":\n";
+        loopHeader->dump();
+        require(false, "SIL contains irreducible loop");
+      }
+    }
   }
 };
 } // end anonymous namespace
@@ -7431,8 +8083,8 @@ static bool verificationEnabled(const SILModule &M) {
 
 /// verify - Run the SIL verifier to make sure that the SILFunction follows
 /// invariants.
-void SILFunction::verify(CalleeCache *calleeCache,
-                         bool SingleFunction, bool isCompleteOSSA,
+void SILFunction::verify(CalleeCache *calleeCache, DominanceInfo *dominanceInfo,
+                         bool SingleFunction,
                          bool checkLinearLifetime) const {
   if (!verificationEnabled(getModule()))
     return;
@@ -7444,8 +8096,9 @@ void SILFunction::verify(CalleeCache *calleeCache,
   // Please put all checks in visitSILFunction in SILVerifier, not here. This
   // ensures that the pretty stack trace in the verifier is included with the
   // back trace when the verifier crashes.
-  SILVerifier verifier(*this, calleeCache, SingleFunction, checkLinearLifetime);
-  verifier.verify(isCompleteOSSA);
+  SILVerifier verifier(*this, calleeCache, dominanceInfo, SingleFunction,
+                       checkLinearLifetime);
+  verifier.verify();
 }
 
 void SILFunction::verifyCriticalEdges() const {
@@ -7453,8 +8106,10 @@ void SILFunction::verifyCriticalEdges() const {
     return;
 
   SILVerifier(*this, /*calleeCache=*/nullptr,
-                     /*SingleFunction=*/true,
-                     /*checkLinearLifetime=*/ false).verifyBranches(this);
+              /*dominanceInfo=*/nullptr,
+              /*SingleFunction=*/true,
+              /*checkLinearLifetime=*/false)
+      .verifyBranches(this);
 }
 
 /// Validate that all SILUndef in \p f have f as a parent.
@@ -7480,7 +8135,7 @@ CanType SILProperty::getBaseType() const {
 
   if (sig) {
     auto env = dc->getGenericEnvironmentOfContext();
-    baseTy = env->mapTypeIntoContext(baseTy)->getCanonicalType();
+    baseTy = env->mapTypeIntoEnvironment(baseTy)->getCanonicalType();
   }
 
   return baseTy;
@@ -7499,7 +8154,7 @@ void SILProperty::verify(const SILModule &M) const {
     auto env =
         decl->getInnermostDeclContext()->getGenericEnvironmentOfContext();
     subs = env->getForwardingSubstitutionMap();
-    leafTy = env->mapTypeIntoContext(leafTy)->getCanonicalType();
+    leafTy = env->mapTypeIntoEnvironment(leafTy)->getCanonicalType();
   }
   bool hasIndices = false;
   if (auto subscript = dyn_cast<SubscriptDecl>(decl)) {
@@ -7520,7 +8175,7 @@ void SILProperty::verify(const SILModule &M) const {
         TypeExpansionContext::noOpaqueTypeArchetypesSubstitution(
             ResilienceExpansion::Maximal);
     auto baseTy = getBaseType();
-    verifyKeyPathComponent(const_cast<SILModule&>(M),
+    verifyKeyPathComponent(const_cast<SILModule&>(M), /*F=*/nullptr,
                            typeExpansionContext,
                            getSerializedKind(),
                            require,
@@ -7596,14 +8251,15 @@ void SILVTable::verify(const SILModule &M) const {
       entry.getMethod().print(os);
     }
 
-    if (M.getStage() != SILStage::Lowered &&
+    if (!M.haveFunctionTypesBeenRewritten() &&
         !M.getASTContext().LangOpts.hasFeature(Feature::Embedded)) {
       // Note the direction of the compatibility check: the witness
       // function must be compatible with being used as the requirement
       // type.
       SILVerifier(*entry.getImplementation(), /*calleeCache=*/nullptr,
-                                              /*SingleFunction=*/true,
-                                              /*checkLinearLifetime=*/ false)
+                  /*dominanceInfo=*/nullptr,
+                  /*SingleFunction=*/true,
+                  /*checkLinearLifetime=*/false)
           .requireABICompatibleFunctionTypes(
               entry.getImplementation()->getLoweredFunctionType(),
               baseInfo.getSILType().castTo<SILFunctionType>(),
@@ -7699,7 +8355,9 @@ void SILWitnessTable::verify(const SILModule &mod) const {
                SILFunctionTypeRepresentation::WitnessMethod &&
            "Witnesses must have witness_method representation.");
 
-    if (mod.getStage() != SILStage::Lowered &&
+    // Witnesses of a specialized witness table have a concrete self type and
+    // are therefore not ABI compatible with the requirement type.
+    if (!mod.haveFunctionTypesBeenRewritten() && !isSpecialized() &&
         !mod.getASTContext().LangOpts.hasFeature(Feature::Embedded)) {
       // Note the direction of the compatibility check: the witness
       // function must be compatible with being used as the requirement
@@ -7713,10 +8371,12 @@ void SILWitnessTable::verify(const SILModule &mod) const {
         entry.getMethodWitness().Requirement.print(os);
       }
 
-      SILVerifier(*witnessFunction, /*calleeCache=*/nullptr,
-                  /*SingleFunction=*/true,
-                  /*checkLinearLifetime=*/false)
-          .requireABICompatibleFunctionTypes(
+      SILVerifier verifier(*witnessFunction, /*calleeCache=*/nullptr,
+                           /*dominanceInfo*/ nullptr,
+                           /*SingleFunction=*/true,
+                           /*checkLinearLifetime=*/false);
+      SILVerifier::VerifierErrorEmitterGuard guard(&verifier, this);
+      verifier.requireABICompatibleFunctionTypes(
               witnessFunction->getLoweredFunctionType(),
               baseInfo.getSILType().castTo<SILFunctionType>(),
               "witness table entry for " + baseName + " must be ABI-compatible",
@@ -7750,7 +8410,7 @@ void SILDefaultWitnessTable::verify(const SILModule &mod) const {
                SILFunctionTypeRepresentation::WitnessMethod &&
            "Default witnesses must have witness_method representation.");
 
-    if (mod.getStage() != SILStage::Lowered &&
+    if (!mod.haveFunctionTypesBeenRewritten() &&
         !mod.getASTContext().LangOpts.hasFeature(Feature::Embedded)) {
       // Note the direction of the compatibility check: the witness
       // function must be compatible with being used as the requirement
@@ -7765,6 +8425,7 @@ void SILDefaultWitnessTable::verify(const SILModule &mod) const {
       }
 
       SILVerifier(*witnessFunction, /*calleeCache=*/nullptr,
+                  /*dominanceInfo=*/nullptr,
                   /*SingleFunction=*/true,
                   /*checkLinearLifetime=*/false)
           .requireABICompatibleFunctionTypes(
@@ -7805,14 +8466,14 @@ void SILGlobalVariable::verify() const {
   }
 }
 
-void SILModule::verify(bool isCompleteOSSA, bool checkLinearLifetime) const {
+void SILModule::verify(bool checkLinearLifetime) const {
   CalleeCache calleeCache(*const_cast<SILModule *>(this));
-  verify(&calleeCache, isCompleteOSSA, checkLinearLifetime);
+  verify(&calleeCache, checkLinearLifetime);
 }
 
 /// Verify the module.
 void SILModule::verify(CalleeCache *calleeCache,
-                       bool isCompleteOSSA, bool checkLinearLifetime) const {
+                       bool checkLinearLifetime) const {
   if (!verificationEnabled(*this))
     return;
 
@@ -7825,7 +8486,8 @@ void SILModule::verify(CalleeCache *calleeCache,
       llvm::errs() << "Symbol redefined: " << f.getName() << "!\n";
       assert(false && "triggering standard assertion failure routine");
     }
-    f.verify(calleeCache, /*singleFunction*/ false, isCompleteOSSA, checkLinearLifetime);
+    f.verify(calleeCache, /*dominanceInfo=*/nullptr, /*singleFunction*/ false,
+             checkLinearLifetime);
   }
 
   // Check all globals.

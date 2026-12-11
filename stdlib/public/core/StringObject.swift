@@ -184,7 +184,7 @@ internal struct _StringObject {
   }
 
   // FIXME: This ought to be the setter for property `_countAndFlags`.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal mutating func _setCountAndFlags(to value: CountAndFlags) {
 #if _pointerBitWidth(_64)
     self._countAndFlagsBits = value._storage
@@ -222,7 +222,11 @@ extension _StringObject {
     object: AnyObject, discriminator: UInt64, countAndFlags: CountAndFlags
   ) {
     defer { _fixLifetime(object) }
-    let builtinRawObject: Builtin.Int64 = Builtin.reinterpretCast(object)
+    // Remove high bits set in the pointer where our flags go.
+    let rawObject: UInt64 = Builtin.reinterpretCast(object)
+    let maskedObject = rawObject & ~Nibbles.pointerHighBits()
+
+    let builtinRawObject: Builtin.Int64 = maskedObject._value
     let builtinDiscrim: Builtin.Int64 = discriminator._value
     self.init(
       bridgeObject: Builtin.reinterpretCast(
@@ -235,7 +239,9 @@ extension _StringObject {
   internal init(
     pointerBits: UInt64, discriminator: UInt64, countAndFlags: CountAndFlags
   ) {
-    let builtinValueBits: Builtin.Int64 = pointerBits._value
+    // Remove high bits set in the pointer where our flags go.
+    let maskedPointerBits = pointerBits & ~Nibbles.pointerHighBits()
+    let builtinValueBits: Builtin.Int64 = maskedPointerBits._value
     let builtinDiscrim: Builtin.Int64 = discriminator._value
     self.init(
       bridgeObject: Builtin.valueToBridgeObject(Builtin.stringObjectOr_Int64(
@@ -397,6 +403,15 @@ extension _StringObject.Nibbles {
   // Mask for address bits, i.e. non-discriminator and non-extra high bits
   @inlinable @inline(__always)
   static internal var discriminatorMask: UInt64 { return ~largeAddressMask }
+
+  @export(implementation) @inline(__always)
+  static internal func pointerHighBits() -> UInt64 {
+    // High bits that must be masked out of a pointer in order to make the high
+    // bits available for flags. This can be used to accommodate targets
+    // that use the high part of the address space. Most targets use zero. Must
+    // match HeapObject.bridgeObjectPointerHighBits on embedded.
+    0x0000_0000_0000_0000
+  }
 }
 
 extension _StringObject.Nibbles {
@@ -571,7 +586,7 @@ extension _StringObject {
 
   // Whether this string is in one of our fastest representations:
   // small or tail-allocated (i.e. mortal/immortal native)
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(__always)
   internal var isPreferredRepresentation: Bool {
     return _fastPath(isSmall || _countAndFlags.isTailAllocated)
@@ -781,7 +796,7 @@ extension _StringObject.CountAndFlags {
     return 0x1000_0000_0000_0000
   }
 
-  @_alwaysEmitIntoClient // Swift 5.7
+  @export(implementation) // Swift 5.7
   @inline(__always)
   internal static var isForeignUTF8Mask: UInt64 {
     return 0x0800_0000_0000_0000
@@ -904,7 +919,7 @@ extension _StringObject.CountAndFlags {
   ///
   /// As of Swift 5.7, this bit is never set; however, future releases may
   /// introduce such forms.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(__always) // Swift 5.7
   internal var isForeignUTF8: Bool {
     (_storage & Self.isForeignUTF8Mask) != 0
@@ -941,11 +956,11 @@ extension _StringObject {
   internal var largeAddressBits: UInt {
     _internalInvariant(isLarge)
     return UInt(truncatingIfNeeded:
-      discriminatedObjectRawBits & Nibbles.largeAddressMask)
+      (discriminatedObjectRawBits & Nibbles.largeAddressMask) | Nibbles.pointerHighBits())
   }
 
   @inline(__always)
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal var largeAddress: UnsafeRawPointer {
     unsafe UnsafeRawPointer(bitPattern: largeAddressBits)
       ._unsafelyUnwrappedUnchecked
@@ -973,7 +988,7 @@ extension _StringObject {
 #if _runtime(_ObjC)
     if largeFastIsConstantCocoa {
       return unsafe withCocoaObject {
-        _getNSCFConstantStringContentsPointer($0)
+        unsafe _getNSCFConstantStringContentsPointer($0)
       }
     }
     if largeIsCocoa {
@@ -989,7 +1004,7 @@ extension _StringObject {
   internal var sharedUTF8: UnsafeBufferPointer<UInt8> {
     @_effects(releasenone) @inline(never) get {
       _internalInvariant(largeFastIsShared)
-      let start = self.getSharedUTF8Start()
+      let start = unsafe self.getSharedUTF8Start()
       return unsafe UnsafeBufferPointer(start: start, count: largeCount)
     }
   }
@@ -1112,17 +1127,15 @@ extension _StringObject {
 #endif
   }
 
-  @_alwaysEmitIntoClient
-  @inlinable
+  @export(implementation)
   @inline(__always)
-  @_unavailableInEmbedded
-  internal var owner: AnyObject? {
+  internal var owner: _ConvertedObject? {
     guard self.isMortal else { return nil }
     #if !$Embedded
     let unmanaged = unsafe Unmanaged<AnyObject>.fromOpaque(largeAddress)
     return unsafe unmanaged.takeUnretainedValue()
     #else
-    fatalError("unreachable in embedded Swift")
+    return unsafe unsafeBitCast(largeAddress, to: _ConvertedObject.self)
     #endif
   }
 }
@@ -1159,7 +1172,7 @@ extension _StringObject {
   /// If this returns false, then the string is encoded in UTF-16.
   ///
   /// This always returns a value corresponding to the string's actual encoding.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(__always) // Swift 5.7
   internal var isUTF8: Bool {
     // This is subtle. It is designed to return the right value in all past &

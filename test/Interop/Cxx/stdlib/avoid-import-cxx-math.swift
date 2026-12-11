@@ -1,8 +1,9 @@
-// RUN: %target-swift-frontend %s -typecheck -verify -enable-experimental-cxx-interop
-// RUN: %target-swift-frontend %s -typecheck -verify -cxx-interoperability-mode=swift-6
-// RUN: %target-swift-frontend %s -typecheck -verify -cxx-interoperability-mode=upcoming-swift
+// RUN: %target-swift-frontend %s -typecheck -verify -cxx-interoperability-mode=default
 
 // REQUIRES: OS=macosx || OS=linux-gnu || OS=freebsd
+
+// sin and cos are not found on FreeBSD (https://github.com/swiftlang/swift/issues/86103)
+// XFAIL: OS=freebsd
 
 import CxxStdlib
 

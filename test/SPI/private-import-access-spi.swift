@@ -7,14 +7,14 @@
 /// Build the library.
 // RUN: %target-swift-frontend -emit-module %t/Lib_FileA.swift %t/Lib_FileB.swift \
 // RUN:   -module-name Lib -emit-module-path %t/Lib.swiftmodule \
-// RUN:   -enable-library-evolution -swift-version 5 \
+// RUN:   -enable-library-evolution \
 // RUN:   -enable-private-imports
 
 /// Typecheck a @_private client.
-// RUN: %target-swift-frontend -typecheck -verify -I %t %t/PrivateClient.swift
+// RUN: %target-swift-frontend -typecheck -verify -verify-ignore-unrelated -I %t %t/PrivateClient.swift
 
 /// Typecheck a regular client building against the same Lib with private imports enabled.
-// RUN: %target-swift-frontend -typecheck -verify -I %t %t/RegularClient.swift
+// RUN: %target-swift-frontend -typecheck -verify -verify-ignore-unrelated -I %t %t/RegularClient.swift
 
 //--- Lib_FileA.swift
 @_spi(S) public func spiFuncA() {}

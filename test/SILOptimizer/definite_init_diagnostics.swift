@@ -1,4 +1,4 @@
-// RUN: %target-swift-frontend -enable-copy-propagation=requested-passes-only -emit-sil -primary-file %s -o /dev/null -verify
+// RUN: %target-swift-emit-sil -enable-copy-propagation=requested-passes-only -primary-file %s -o /dev/null -verify
 
 import Swift
 
@@ -103,7 +103,7 @@ func test2() {
   
   
   // Weak
-  // expected-warning @+1 {{variable 'w1' was never mutated; consider changing to 'let' constant}} {{8-11=let}}
+  // expected-warning@+1 {{weak variable 'w1' was never mutated; consider changing to 'let' constant}} {{8-11=let}}
   weak var w1 : SomeClass?
   _ = w1                // ok: default-initialized
 
@@ -1163,7 +1163,7 @@ struct S1_44078 {
   init?(x: Int, y: Int) {
     self.a = x
     if y == 42 {
-      return // expected-error {{return from initializer without initializing all stored properties}}
+      return // expected-error {{return from failable initializer before initializing all stored properties; did you mean to return 'nil'?}} {{13-13= nil}}
     }
     // many lines later
     self.b = y
@@ -1176,7 +1176,7 @@ struct S2_44078 {
   
   init?(x: Int, y: Int) {
     self.a = x
-    return // expected-error {{return from initializer without initializing all stored properties}}
+    return // expected-error {{return from failable initializer before initializing all stored properties; did you mean to return 'nil'?}} {{11-11= nil}}
   }
 }
 
@@ -1293,7 +1293,7 @@ class MethodTestChild : MethodTestParent {
 }
 
 // This test makes sure that if we cast self to a protocol (implicitly or not), we properly error.
-protocol ProtocolCastTestProtocol : class {
+protocol ProtocolCastTestProtocol : AnyObject {
 }
 
 class ProtocolCastTestParent {
@@ -1580,7 +1580,7 @@ class WeakCycle {
 // use in a delegating initializer, when there was none.
 class DelegatingInitTest {
   convenience init(x: Int) {
-    self // expected-warning {{expression of type 'DelegatingInitTest' is unused}}
+    self // expected-warning {{expression of type 'Self' is unused}}
       // expected-error@-1 {{'self' used before 'self.init' call or assignment to 'self'}}
   } // expected-error {{'self.init' isn't called on all paths before returning from initializer}}
 }
@@ -1665,5 +1665,96 @@ final class HasInitAccessors {
 
   init() {
     ints.append(0)
+  }
+}
+
+// https://github.com/swiftlang/swift/issues/74478
+
+func structurallyUninhabitedLvalueSwitch() {
+
+  enum NeverEver {}
+
+  func gh_74478() {
+    let x: Never // expected-note {{constant defined here}}
+    switch x {} // expected-error {{constant 'x' used before being initialized}}
+  }
+
+  func nested_switch() {
+    let x: Never // expected-note {{constant defined here}}
+    let y: Never = switch () {
+      default:
+        switch x { // expected-error {{constant 'x' used before being initialized}}
+          default: x
+        }
+    }
+    _ = y
+  }
+
+  func customNever() {
+    let x: NeverEver // expected-note {{constant defined here}}
+    switch x {} // expected-error {{constant 'x' used before being initialized}}
+  }
+
+  func structurallyUninhabited() {
+    let x: (Int, Never, Bool) // expected-note {{constant defined here}}
+    switch x {} // expected-error {{constant 'x.0' used before being initialized}}
+  }
+
+  func structurallyUninhabited_variant1() {
+    let x: (Int, NeverEver, Bool) // expected-note {{constant defined here}}
+    switch x.2 { default: fatalError() } // expected-error {{constant 'x.2' used before being initialized}}
+  }
+}
+
+protocol P_74478 {
+  associatedtype A
+}
+
+extension P_74478 where A == (Int, (Bool, Never)) {
+  func structurallyUninhabitedGenericIndirection() {
+    let x: A // expected-note {{constant defined here}}
+    switch x {} // expected-error {{constant 'x.0' used before being initialized}}
+  }
+}
+
+// failable init override that not call super.init should report missing error
+class BaseForFailableOverrideInit {
+  init?(fail: String) {}
+}
+
+class DerivedFailableOverrideInit: BaseForFailableOverrideInit {
+  override init?(fail: String) {} // expected-error {{'super.init' isn't called on all paths before returning from initializer}}
+}
+
+// https://github.com/swiftlang/swift/issues/88991
+// passing an uninitialized stored property as an argument to self.init is illegal
+class Retained {}
+struct NC: ~Copyable {
+  let retained = Retained()
+}
+
+class SelfInitArgument {
+  let value: Retained
+  let ncValue: NC?
+  init(_ value: Retained) {
+    self.value = value
+    self.ncValue = nil
+  }
+
+  init(withNC nc: consuming NC?) {
+    self.value = Retained()
+    self.ncValue = nc
+  }
+
+  convenience init() {
+    self.init(value) // expected-error {{'self' used before 'self.init' call or assignment to 'self'}}
+  }
+
+  convenience init(nonOverride: ()) {
+    self.init(withNC: ncValue) // expected-error {{'self' used before 'self.init' call or assignment to 'self'}}
+  }
+
+  convenience init?(failable1: ()) {
+    self.init(withNC: ncValue) // expected-error {{'self' used before 'self.init' call or assignment to 'self'}}
   }
 }

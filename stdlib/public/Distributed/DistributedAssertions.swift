@@ -30,10 +30,10 @@ extension DistributedActor {
   /// * In `-O` builds (the default for Xcode's Release configuration), stops
   ///   program execution.
   ///
-  /// - Note: This check is performed against the actor's serial executor,
-  ///   meaning that / if another actor uses the same serial executor--by using
-  ///   that actor's serial executor as its own ``Actor/unownedExecutor``--this
-  ///   check will succeed , as from a concurrency safety perspective, the
+  /// - Note: Because this check is performed against the actor's serial executor,
+  ///   if another actor uses the same serial executor--by using
+  ///   that actor's serial executor as its own `Actor.unownedExecutor`--this
+  ///   check will succeed.  From a concurrency safety perspective, the
   ///   serial executor guarantees mutual exclusion of those two actors.
   ///
   /// - Parameters:
@@ -50,6 +50,10 @@ extension DistributedActor {
     guard _isDebugAssertConfiguration() || _isReleaseAssertConfiguration() else {
       return
     }
+
+    precondition(__isLocalActor(self),
+        "Incorrect actor executor assumption; Cannot be isolated to remote distributed actor reference of type '\(self)'. \(message())",
+        file: file, line: line)
 
     let unownedExecutor = unsafe self.unownedExecutor
     let expectationCheck = unsafe _taskIsCurrentExecutor(unownedExecutor._executor)
@@ -77,10 +81,10 @@ extension DistributedActor {
   /// * In `-O` builds (the default for Xcode's Release configuration),
   ///   the isolation check is not performed and there are no effects.
   ///
-  /// - Note: This check is performed against the actor's serial executor,
-  ///   meaning that / if another actor uses the same serial executor--by using
-  ///   that actor's serial executor as its own ``Actor/unownedExecutor``--this
-  ///   check will succeed , as from a concurrency safety perspective, the
+  /// - Note: Because this check is performed against the actor's serial executor,
+  ///   if another actor uses the same serial executor--by using
+  ///   that actor's serial executor as its own `Actor.unownedExecutor`--this
+  ///   check will succeed.  From a concurrency safety perspective, the
   ///   serial executor guarantees mutual exclusion of those two actors.
   ///
   /// - Parameters:
@@ -96,6 +100,13 @@ extension DistributedActor {
       file: StaticString = #fileID, line: UInt = #line
   ) {
     guard _isDebugAssertConfiguration() else {
+      return
+    }
+
+    guard __isLocalActor(self) else {
+      assertionFailure(
+          "Incorrect actor executor assumption; Cannot be isolated to remote distributed actor reference of type '\(self)'. \(message())",
+          file: file, line: line)
       return
     }
 
@@ -129,16 +140,16 @@ extension DistributedActor {
   ///
   /// If the current context is not running on the actor's serial executor,
   /// this method will crash with a fatal error (similar
-  /// to ``preconditionIsolated()``).
+  /// to ``preconditionIsolated(_:file:line:)``).
   ///
   /// This method can only be used from synchronous functions, as asynchronous
   /// functions should instead perform a normal method call to the actor, which
   /// will hop task execution to the target actor if necessary.
   ///
-  /// - Note: This check is performed against the actor's serial executor,
-  ///   meaning that / if another actor uses the same serial executor--by using
+  /// - Note: Because this check is performed against the actor's serial executor,
+  ///   if another actor uses the same serial executor--by using
   ///   another actor's executor as its own ``DistributedActor/unownedExecutor``
-  ///   --this check will succeed , as from a concurrency safety perspective,
+  ///   --this check will succeed.  From a concurrency safety perspective,
   ///   the serial executor guarantees mutual exclusion of those two actors.
   ///
   /// - Parameters:
@@ -150,17 +161,14 @@ extension DistributedActor {
   ///   - line: The line number to print if the assertion fails The default is
   ///           where this method was called.
   /// - Returns: the return value of the `operation`
-  /// - Throws: rethrows the `Error` thrown by the operation if it threw
+  /// - Throws: the error thrown by the operation, if it threw
   @available(SwiftStdlib 5.9, *)
   @_unavailableFromAsync(message: "express the closure as an explicit function declared on the specified 'distributed actor' instead")
-  @_alwaysEmitIntoClient
-  public nonisolated func assumeIsolated<T : Sendable>(
-      _ operation: (isolated Self) throws -> T,
+  @export(implementation)
+  public nonisolated func assumeIsolated<T: Sendable & ~Copyable, E: Error>(
+      _ operation: (isolated Self) throws(E) -> T,
       file: StaticString = #fileID, line: UInt = #line
-  ) rethrows -> T {
-    typealias YesActor = (isolated Self) throws -> T
-    typealias NoActor = (Self) throws -> T
-
+  ) throws(E) -> T {
     guard __isLocalActor(self) else {
       fatalError("Cannot assume to be 'isolated \(Self.self)' since distributed actor '\(self)' is a remote actor reference.")
     }
@@ -171,12 +179,24 @@ extension DistributedActor {
       fatalError("Incorrect actor executor assumption; Expected same executor as \(self).", file: file, line: line)
     }
 
-    // To do the unsafe cast, we have to pretend it's @escaping.
+#if $BuiltinApplyIsolatedUnchecked
+    // Apply the closure directly, ignoring its isolation: no escaping
+    // conversion, so no closure context allocation and no escape check
+    return try Builtin.applyActorIsolatedUnchecked(operation, self)
+#else
+    typealias YesActor = (isolated Self) throws(E) -> T
+    typealias NoActor = (Self) throws(E) -> T
+
+    // To do the unsafe cast, we have to pretend it's @escaping
+    // Use a builtin cast rather than unsafeBitCast, which would require runtime
+    // metadata for the typed throws function type (only available since
+    // Swift 6.0 runtimes)
     return try withoutActuallyEscaping(operation) {
-      (_ fn: @escaping YesActor) throws -> T in
-      let rawFn = unsafe unsafeBitCast(fn, to: NoActor.self)
+      (_ fn: @escaping YesActor) throws(E) -> T in
+      let rawFn: NoActor = Builtin.reinterpretCast(fn)
       return try rawFn(self)
     }
+#endif
   }
 
   @available(SwiftStdlib 5.9, *)

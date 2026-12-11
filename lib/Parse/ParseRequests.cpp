@@ -23,7 +23,6 @@
 #include "swift/AST/Module.h"
 #include "swift/AST/SourceFile.h"
 #include "swift/AST/TypeRepr.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/Defer.h"
 #include "swift/Bridging/ASTGen.h"
 #include "swift/Parse/Parser.h"
@@ -126,6 +125,14 @@ void registerDeclWithOpaqueResultType(SourceFile *SF, ArrayRef<Decl *> items) {
 
 } // namespace
 
+#if SWIFT_BUILD_SWIFT_SYNTAX
+namespace {
+bool shouldParseViaASTGen(SourceFile &SF);
+template <typename Bridged, typename Native>
+void appendToVector(Bridged cNode, void *vecPtr);
+} // namespace
+#endif
+
 FingerprintAndMembers
 ParseMembersRequest::evaluate(Evaluator &evaluator,
                               IterableDeclContext *idc) const {
@@ -150,6 +157,31 @@ ParseMembersRequest::evaluate(Evaluator &evaluator,
     }
     return FingerprintAndMembers{fp, ctx.AllocateCopy(members)};
   }
+
+#if SWIFT_BUILD_SWIFT_SYNTAX
+  SourceRange braces;
+  if (auto *ext = dyn_cast<ExtensionDecl>(idc))
+    braces = ext->getBraces();
+  else
+    braces = cast<NominalTypeDecl>(idc)->getBraces();
+
+  // An implicit declaration has no braces and no members written in source.
+  if (braces.isValid() && shouldParseViaASTGen(*sf)) {
+    // The members were left for ASTGen to build.
+    SmallVector<Decl *, 16> members;
+    auto *decl = const_cast<Decl *>(idc->getDecl());
+    auto fingerprint = swift_ASTGen_buildMembers(
+        &ctx.Diags, sf->getExportedSourceFile(), decl,
+        idc->getAsGenericContext(), ctx, braces.Start,
+        static_cast<SmallVectorImpl<Decl *> *>(&members),
+        appendToVector<BridgedDecl, Decl *>);
+
+    registerDeclWithOpaqueResultType(sf->getOutermostParentSourceFile(),
+                                     llvm::ArrayRef(members));
+    return FingerprintAndMembers{fingerprint.unbridged(),
+                                 ctx.AllocateCopy(llvm::ArrayRef(members))};
+  }
+#endif
 
   unsigned bufferID = sf->getBufferID();
 
@@ -213,6 +245,40 @@ ParseAbstractFunctionBodyRequest::evaluate(Evaluator &evaluator,
       assert(sf && "Could not find source file containing parsed body");
     }
 
+#if SWIFT_BUILD_SWIFT_SYNTAX
+    if (shouldParseViaASTGen(*sf)) {
+      auto &ctx = afd->getASTContext();
+      if (bufferID != sf->getBufferID()) {
+        // The body lives in a buffer of its own, such as the replacement for an
+        // edited body in SourceKit's incremental recompile, rather than in the
+        // syntax tree ASTGen holds for the file. Build it from its own text.
+        SourceLoc bodyStart = afd->getBodySourceRange().Start;
+        StringRef text = sourceMgr.getEntireTextForBuffer(bufferID);
+        text = text.substr(sourceMgr.getLocOffsetInBuffer(bodyStart, bufferID));
+        swift_ASTGen_buildReplacementFunctionBody(
+            &ctx.Diags, sf->getExportedSourceFile(), afd, afd, ctx,
+            BridgedStringRef(text));
+        assert(afd->getBodyKind() == BodyKind::Parsed &&
+               "ASTGen did not build the replacement body");
+        auto result = afd->BodyAndFP;
+        registerDeclWithOpaqueResultType(afd->getOutermostParentSourceFile(),
+                                         result.getBody()->getElements());
+        return result;
+      }
+
+      // The body was left for ASTGen to build.
+      swift_ASTGen_buildFunctionBody(&ctx.Diags, sf->getExportedSourceFile(),
+                                     afd, afd, ctx,
+                                     afd->getBodySourceRange().Start);
+      assert(afd->getBodyKind() == BodyKind::Parsed &&
+             "ASTGen did not build the delayed body");
+      auto result = afd->BodyAndFP;
+      registerDeclWithOpaqueResultType(afd->getOutermostParentSourceFile(),
+                                       result.getBody()->getElements());
+      return result;
+    }
+#endif
+
     Parser parser(bufferID, *sf, /*SIL*/ nullptr);
     auto result = parser.parseAbstractFunctionBodyDelayed(afd);
     afd->setBodyKind(BodyKind::Parsed);
@@ -249,7 +315,10 @@ getBridgedGeneratedSourceFileKind(const GeneratedSourceInfo *genInfo) {
     return BridgedGeneratedSourceFileKindDefaultArgument;
   case GeneratedSourceInfo::AttributeFromClang:
     return BridgedGeneratedSourceFileKindAttributeFromClang;
+  case GeneratedSourceInfo::SyntheticMacro:
+    return BridgedGeneratedSourceFileKindSyntheticMacro;
   }
+  llvm_unreachable("covered switch");
 }
 
 void *ExportedSourceFileRequest::evaluate(Evaluator &evaluator,
@@ -311,6 +380,7 @@ bool shouldParseViaASTGen(SourceFile &SF) {
     case SourceFileKind::Interface:
     case SourceFileKind::MacroExpansion:
     case SourceFileKind::DefaultArgument:
+    case SourceFileKind::SyntheticMacro:
       break;
   }
 
@@ -344,7 +414,12 @@ void appendToVector(Bridged cNode, void *vecPtr) {
 
 SourceFileParsingResult parseSourceFileViaASTGen(SourceFile &SF) {
   ASTContext &Ctx = SF.getASTContext();
-  DiagnosticEngine &Diags = Ctx.Diags;
+  std::optional<DiagnosticQueue> suppressedDiagQueue;
+  if (SF.shouldSuppressParserDiagnostics()) {
+    suppressedDiagQueue.emplace(Ctx.Diags, /*emitOnDestruction=*/false);
+  }
+  DiagnosticEngine &Diags =
+      suppressedDiagQueue ? suppressedDiagQueue->getDiags() : Ctx.Diags;
   SourceManager &SM = Ctx.SourceMgr;
   const LangOptions &langOpts = Ctx.LangOpts;
   const GeneratedSourceInfo *genInfo = SF.getGeneratedSourceFileInfo();
@@ -355,8 +430,8 @@ SourceFileParsingResult parseSourceFileViaASTGen(SourceFile &SF) {
   }
   Decl *attachedDecl = nullptr;
   if (genInfo && genInfo->astNode) {
-    attachedDecl =
-        ASTNode::getFromOpaqueValue(genInfo->astNode).dyn_cast<Decl *>();
+    attachedDecl = dyn_cast<Decl *>(
+        ASTNode::getFromOpaqueValue(genInfo->astNode));
   }
 
   // Parse the file.
@@ -373,24 +448,44 @@ SourceFileParsingResult parseSourceFileViaASTGen(SourceFile &SF) {
   for (size_t i = 0; i != numVirtualFiles; ++i) {
     auto &VF = virtualFiles[i];
     Ctx.SourceMgr.createVirtualFile(
-        bufferStart.getAdvancedLoc(VF.StartPosition), VF.Name.unbridged(),
-        VF.LineOffset, VF.EndPosition - VF.StartPosition);
+        bufferStart.getAdvancedLoc(VF.StartPosition),
+        SF.resolveVirtualFileName(VF.Name.unbridged()), VF.LineOffset,
+        VF.EndPosition - VF.StartPosition);
     StringRef name = Ctx.AllocateCopy(VF.Name.unbridged());
     SF.VirtualFilePaths.emplace_back(
         name, bufferStart.getAdvancedLoc(VF.NamePosition));
   }
   swift_ASTGen_freeBridgedVirtualFiles(virtualFiles, numVirtualFiles);
 
+  // In ASTGen-only mode the C++ parser's EvaluateIfConditionRequest never runs,
+  // so this is the canonical evaluation of `#if` directives: emit `canImport`
+  // diagnostics and populate the version cache now, before any analysis path
+  // (parser diagnostics, AST building, fingerprinting) consumes the configured-
+  // regions cache.
+  swift_ASTGen_evaluateConfiguredRegionsForDiagnostics(Ctx, exportedSourceFile);
+
+  // Function bodies are built on demand when the source file allows delayed
+  // parsing, as in the C++ parser. The on-demand request has to emit the
+  // diagnostics directly, and it knows nothing about the generated source
+  // information needed by macro expansions, so keep those eager.
+  bool delayFunctionBodies = SF.hasDelayedBodyParsing() &&
+                             !suppressedDiagQueue && !genInfo &&
+                             !SM.hasIDEInspectionTargetBuffer();
+
   // Emit parser diagnostics.
-  (void)swift_ASTGen_emitParserDiagnostics(
-      Ctx, &Diags, exportedSourceFile, /*emitOnlyErrors=*/false,
-      /*downgradePlaceholderErrorsToWarnings=*/langOpts.Playground ||
-          langOpts.WarnOnEditorPlaceholder);
+  if (!suppressedDiagQueue) {
+    (void)swift_ASTGen_emitParserDiagnostics(
+        Ctx, &Diags, exportedSourceFile, /*emitOnlyErrors=*/false,
+        /*downgradePlaceholderErrorsToWarnings=*/langOpts.Playground ||
+            langOpts.WarnOnEditorPlaceholder,
+        delayFunctionBodies);
+  }
 
   // Generate AST nodes.
-  SmallVector<ASTNode, 128> items;
+  SmallVector<ASTNode, 8> items;
   swift_ASTGen_buildTopLevelASTNodes(
       &Diags, exportedSourceFile, declContext, attachedDecl, Ctx,
+      delayFunctionBodies,
       static_cast<SmallVectorImpl<ASTNode> *>(&items),
       appendToVector<BridgedASTNode, ASTNode>);
 
@@ -431,7 +526,7 @@ SourceFileParsingResult parseSourceFile(SourceFile &SF) {
 
   // If the buffer is generated source information, we might have more
   // context that we need to set up for parsing.
-  SmallVector<ASTNode, 128> items;
+  SmallVector<ASTNode, 8> items;
   if (auto generatedInfo = ctx.SourceMgr.getGeneratedSourceInfo(bufferID)) {
     if (generatedInfo->declContext)
       parser.CurDeclContext = generatedInfo->declContext;
@@ -439,6 +534,7 @@ SourceFileParsingResult parseSourceFile(SourceFile &SF) {
     switch (generatedInfo->kind) {
     case GeneratedSourceInfo::DeclarationMacroExpansion:
     case GeneratedSourceInfo::CodeItemMacroExpansion:
+    case GeneratedSourceInfo::SyntheticMacro:
       if (parser.CurDeclContext->isTypeContext()) {
         parser.parseExpandedMemberList(items);
       } else {
@@ -494,7 +590,7 @@ SourceFileParsingResult parseSourceFile(SourceFile &SF) {
 
     case GeneratedSourceInfo::AccessorMacroExpansion: {
       ASTNode astNode = ASTNode::getFromOpaqueValue(generatedInfo->astNode);
-      auto attachedDecl = astNode.get<Decl *>();
+      auto attachedDecl = cast<Decl *>(astNode);
       auto accessorsForStorage = dyn_cast<AbstractStorageDecl>(attachedDecl);
 
       parser.parseTopLevelAccessors(accessorsForStorage, items);
@@ -544,6 +640,29 @@ SourceFileParsingResult parseSourceFile(SourceFile &SF) {
 
 } // namespace
 
+//----------------------------------------------------------------------------//
+// IsScriptModeRequest computation.
+//----------------------------------------------------------------------------//
+
+bool IsScriptModeRequest::evaluate(Evaluator &evaluator,
+                                   const SourceFile *SF) const {
+  if (SF->Kind != SourceFileKind::Main)
+    return false;
+
+#if SWIFT_BUILD_SWIFT_SYNTAX
+  auto *exportedSourceFile = SF->getExportedSourceFile();
+  if (!exportedSourceFile)
+    return true;
+
+  // A main source file that declares an '@main' type is parsed like a library.
+  if (swift_ASTGen_sourceFileHasMainTypeDecl(SF->getASTContext(),
+                                             exportedSourceFile))
+    return false;
+#endif
+
+  return true;
+}
+
 SourceFileParsingResult ParseSourceFileRequest::evaluate(Evaluator &evaluator,
                                                          SourceFile *SF) const {
   assert(SF);
@@ -558,12 +677,21 @@ SourceFileParsingResult ParseSourceFileRequest::evaluate(Evaluator &evaluator,
   diags.setSuppressWarnings(didSuppressWarnings || shouldSuppress);
   SWIFT_DEFER { diags.setSuppressWarnings(didSuppressWarnings); };
 
+  auto result = [&] {
 #if SWIFT_BUILD_SWIFT_SYNTAX
-  if (shouldParseViaASTGen(*SF))
-    return parseSourceFileViaASTGen(*SF);
+    if (shouldParseViaASTGen(*SF))
+      return parseSourceFileViaASTGen(*SF);
 #endif
 
-  return parseSourceFile(*SF);
+    return parseSourceFile(*SF);
+  }();
+
+  if (SF->isScriptMode()) {
+    (void)SF->getParentModule()->registerEntryPointFile(
+        SF, SourceLoc(), /*kind=*/std::nullopt);
+  }
+
+  return result;
 }
 
 evaluator::DependencySource ParseSourceFileRequest::readDependencySource(
@@ -600,7 +728,7 @@ ArrayRef<Decl *> ParseTopLevelDeclsRequest::evaluate(
 
   std::vector<Decl *> decls;
   for (auto item : items) {
-    if (auto decl = item.dyn_cast<Decl *>())
+    if (auto decl = dyn_cast<Decl *>(item))
       decls.push_back(decl);
   }
 

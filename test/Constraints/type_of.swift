@@ -7,15 +7,15 @@ let _: S.Type = type(of: S())
 let _ = type(of: S())
 let _: P.Type = type(of: S() as P)
 let _ = type(of: S() as P)
-let _: P.Protocol = type(of: S() as P) // expected-error{{}}
+let _: P.Protocol = type(of: S() as P) // expected-error{{cannot convert value of type 'any P.Type' to specified type '(any P).Type'}}
 
 let _: S.Type = Swift.type(of: S())
 let _ = Swift.type(of: S())
 let _: P.Type = Swift.type(of: S() as P)
 let _ = Swift.type(of: S() as P)
-let _: P.Protocol = Swift.type(of: S() as P) // expected-error{{}}
+let _: P.Protocol = Swift.type(of: S() as P) // expected-error{{cannot convert value of type 'any P.Type' to specified type '(any P).Type'}}
 
-let _: (S) -> S.Type = type(of:) // expected-error{{}}
+let _: (S) -> S.Type = type(of:) // expected-error{{cannot convert value of type '(main.S) -> main.S.Type' to specified type '(main.S) -> main.S.Type'}}
 
 func type(_: S) -> S {}
 func type(kinda _: S) -> Any.Type {}
@@ -33,8 +33,8 @@ func type(of: Q) -> R {}
 let _: R = type(of: Q())
 let _: Q.Type = type(of: Q())
 let _: Q.Type = Swift.type(of: Q())
-let _: R = Swift.type(of: Q()) // expected-error{{}}
-let _: Q.Type = main.type(of: Q()) // expected-error{{}}
+let _: R = Swift.type(of: Q()) // expected-error{{cannot convert value of type 'Q.Type' to specified type 'R'}}
+let _: Q.Type = main.type(of: Q()) // expected-error{{cannot convert value of type 'R' to specified type 'Q.Type'}}
 let _: R = main.type(of: Q()) 
 
 // Let's make sure that binding of the left-hand side
@@ -87,3 +87,30 @@ do {
     }
   }
 }
+
+_ = { x in // expected-error {{failed to produce diagnostic for expression}}
+  let _: Undefined = Swift.type(of: x)
+  // expected-error@-1 {{cannot find type 'Undefined' in scope}}
+}
+_ = {
+  func foo<T>() -> T {}
+  let _: Undefined = Swift.type(of: foo())
+  // expected-error@-1 {{cannot find type 'Undefined' in scope}}
+}
+_ = {
+  let _: Undefined = Swift.type(of: .foo)
+  // expected-error@-1 {{cannot find type 'Undefined' in scope}}
+}
+let _: Int = Swift.type(of: .foo)
+// expected-error@-1 {{cannot convert 'type(of:)' metatype to non-metatype 'Int'}}
+
+let _ = Swift.type(of: .foo)
+// expected-error@-1 {{cannot infer contextual base in reference to member 'foo'}}
+
+// FIXME: Ideally we'd include the type of the argument in the diagnostic, currently
+// we bind it to a hole before we open the closure.
+let _: Int = Swift.type(of: { (); return 0 }())
+// expected-error@-1 {{cannot convert 'type(of:)' metatype to non-metatype 'Int'}}
+
+let _: Undefined = Swift.type(of: { (); return 0 }())
+// expected-error@-1 {{cannot find type 'Undefined' in scope}}

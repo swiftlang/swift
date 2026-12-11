@@ -29,7 +29,7 @@ bb0(%0 : @guaranteed $A):
   // CHECK:      [[PROPERTY:%.*]] = getelementptr inbounds{{.*}} [[C]], ptr %0, i32 0, i32 1
   %2 = ref_element_addr %0 : $A, #A.property
 
-  // CHECK-NEXT: call void @llvm.lifetime.start.p0(i64 {{.*}}, ptr [[SCRATCH1]])
+  // CHECK-NEXT: call void @llvm.lifetime.start.p0(ptr [[SCRATCH1]])
   // CHECK-NEXT: call void @swift_beginAccess(ptr [[PROPERTY]], ptr [[SCRATCH1]], [[SIZE:i(32|64)]] 33, ptr null)
   %3 = begin_access [modify] [dynamic] %2 : $*Int64
 
@@ -38,10 +38,10 @@ bb0(%0 : @guaranteed $A):
   %4 = load [trivial] %3 : $*Int64
 
   // CHECK-NEXT: call void @swift_endAccess(ptr [[SCRATCH1]])
-  // CHECK-NEXT: call void @llvm.lifetime.end.p0(i64 {{.*}}, ptr [[SCRATCH1]])
+  // CHECK-NEXT: call void @llvm.lifetime.end.p0(ptr [[SCRATCH1]])
   end_access %3 : $*Int64
 
-  // CHECK-NEXT: call void @llvm.lifetime.start.p0(i64 {{.*}}, ptr [[SCRATCH2]])
+  // CHECK-NEXT: call void @llvm.lifetime.start.p0(ptr [[SCRATCH2]])
   // CHECK-NEXT: call void @swift_beginAccess(ptr [[PROPERTY]], ptr [[SCRATCH2]], [[SIZE]] 32, ptr null)
   %6 = begin_access [read] [dynamic] %2 : $*Int64
 
@@ -50,7 +50,7 @@ bb0(%0 : @guaranteed $A):
   %7 = load [trivial] %6 : $*Int64
 
   // CHECK-NEXT: call void @swift_endAccess(ptr [[SCRATCH2]])
-  // CHECK-NEXT: call void @llvm.lifetime.end.p0(i64 {{.*}}, ptr [[SCRATCH2]])
+  // CHECK-NEXT: call void @llvm.lifetime.end.p0(ptr [[SCRATCH2]])
   end_access %6 : $*Int64
 
   apply %func(%4, %7) : $@convention(thin) (Int64, Int64) -> ()
@@ -95,13 +95,13 @@ sil @testPairedBox : $(@guaranteed { var () }) -> () {
 bb0(%0 : ${ var () }):
   // CHECK: entry:
   %2 = project_box %0 : ${ var () }, 0
-  //  CHECK-NEXT: call {{.*}}void @writeEmptyTuple(ptr {{(nocapture|captures\(none\))}} undef)
+  //  CHECK-NEXT: call {{.*}}void @writeEmptyTuple(ptr noalias captures(none) undef)
   %3 = begin_access [modify] [dynamic] %2 : $*()
   %write_fn = function_ref @writeEmptyTuple : $@convention(thin) (@inout ()) -> ()
   apply %write_fn(%3) : $@convention(thin) (@inout ()) -> ()
   end_access %3 : $*()
 
-  // CHECK-NEXT: call {{.*}}void @readEmptyTuple(ptr noalias {{(nocapture|captures\(none\))}} undef)
+  // CHECK-NEXT: call {{.*}}void @readEmptyTuple(ptr noalias captures(none) undef)
   %5 = begin_access [read] [dynamic] %2 : $*()
   %read_fn = function_ref @readEmptyTuple : $@convention(thin) (@in_guaranteed ()) -> ()
   apply %read_fn(%5) : $@convention(thin) (@in_guaranteed ()) -> ()

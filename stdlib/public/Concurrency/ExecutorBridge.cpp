@@ -25,10 +25,14 @@ using namespace swift;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wreturn-type-c-linkage"
 
-extern "C" SWIFT_CC(swift)
+#if !SWIFT_CONCURRENCY_EMBEDDED || !SWIFT_USE_EMBEDDED_SWIFT_PLATFORM
+// When using the Embedded Swift Platform Abstraction Layer, _swift_exit is
+// provided by the platform, so we don't define it here.
+extern "C" __attribute__((noreturn))
 void _swift_exit(int result) {
   exit(result);
 }
+#endif
 
 extern "C" SWIFT_CC(swift)
 void swift_createDefaultExecutorsOnce() {
@@ -52,6 +56,11 @@ void _swift_task_checkIsolatedSwift(HeapObject *executor,
 extern "C" SWIFT_CC(swift)
 uint8_t swift_job_getPriority(Job *job) {
   return (uint8_t)(job->getPriority());
+}
+
+extern "C" SWIFT_CC(swift)
+void swift_job_setPriority(Job *job, uint8_t priority) {
+  job->setPriority(JobPriority(priority));
 }
 
 extern "C" SWIFT_CC(swift)

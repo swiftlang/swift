@@ -1,10 +1,7 @@
 // RUN: %empty-directory(%t)
 // RUN: %target-swift-frontend %S/Inputs/conforms-to-imported.swift -module-name ImportedModule -emit-module -emit-module-path %t/ImportedModule.swiftmodule
 
-// RUN: %target-typecheck-verify-swift -verify-ignore-unknown -disable-availability-checking -I %t -I %S/Inputs -module-name SwiftTest -cxx-interoperability-mode=default
-// RUN: %target-typecheck-verify-swift -verify-ignore-unknown -disable-availability-checking -I %t -I %S/Inputs -module-name SwiftTest -cxx-interoperability-mode=swift-5.9
-// RUN: %target-typecheck-verify-swift -verify-ignore-unknown -disable-availability-checking -I %t -I %S/Inputs -module-name SwiftTest -cxx-interoperability-mode=swift-6
-// RUN: %target-typecheck-verify-swift -verify-ignore-unknown -disable-availability-checking -I %t -I %S/Inputs -module-name SwiftTest -cxx-interoperability-mode=upcoming-swift
+// RUN: %target-typecheck-verify-swift -verify-ignore-unknown -target %target-swift-5.8-abi-triple -I %t -I %S/Inputs -module-name SwiftTest -cxx-interoperability-mode=default
 
 import ConformsTo
 import ImportedModule
@@ -15,6 +12,10 @@ protocol Testable {
 
 protocol Playable {
     func play()
+}
+
+protocol Consumable : ~Copyable {
+    func consume()
 }
 
 func callee(_ _: Testable) {
@@ -30,6 +31,10 @@ func caller(_ x: DerivedFromDerivedFromHasTestWithDuplicateArg) { callee(x) }
 
 func callee(_ _: Playable) {
 
+}
+
+func callee(_ _: consuming any Consumable & ~Copyable) {
+    
 }
 
 func caller(_ x: Playable) {
@@ -66,3 +71,5 @@ func caller(_ x: HasImportedConf) {
 }
 func caller(_ x: DerivedFromHasImportedConf) { callee(x) }
 func caller(_ x: DerivedFromDerivedFromHasImportedConf) { callee(x) }
+
+func caller(_ x: consuming NonCopyable) { callee(x) }

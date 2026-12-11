@@ -18,7 +18,6 @@
 #include "swift/AST/Module.h"
 #include "swift/AST/SourceFile.h"
 #include "swift/AST/Stmt.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Parse/Lexer.h"
 #include "swift/SIL/FormalLinkage.h"
 #include "swift/SIL/SILModule.h"
@@ -38,7 +37,7 @@ class NodeToProfile final {
 
 public:
   static NodeToProfile node(ASTNode Node) {
-    assert(!isa_and_nonnull<ModuleDecl>(Node.dyn_cast<Decl *>()));
+    assert(!isa_and_nonnull<ModuleDecl>(dyn_cast_if_present<Decl *>(Node)));
     return NodeToProfile(Node);
   }
   static NodeToProfile mainSourceFile(SourceFile *SF) {
@@ -60,7 +59,8 @@ public:
 
   /// If a main SourceFile is being stored, returns it, otherwise \c nullptr.
   SourceFile *getAsSourceFile() const {
-    auto *M = dyn_cast_or_null<ModuleDecl>(Storage.dyn_cast<Decl *>());
+    auto *M =
+        dyn_cast_or_null<ModuleDecl>(dyn_cast_if_present<Decl *>(Storage));
     return M ? &M->getMainSourceFile() : nullptr;
   }
 };
@@ -160,11 +160,11 @@ SILProfiler *SILProfiler::create(SILModule &M, SILDeclRef Ref) {
 }
 
 static SILLocation getLocation(ASTNode Node) {
-  if (auto *E = Node.dyn_cast<Expr *>()) {
+  if (auto *E = dyn_cast<Expr *>(Node)) {
     return E;
-  } else if (auto *S = Node.dyn_cast<Stmt *>()) {
+  } else if (auto *S = dyn_cast<Stmt *>(Node)) {
     return S;
-  } else if (auto *D = Node.dyn_cast<Decl *>()) {
+  } else if (auto *D = dyn_cast<Decl *>(Node)) {
     return D;
   }
   llvm_unreachable("unsupported ASTNode");
@@ -186,11 +186,11 @@ void ProfileCounterRef::dumpSimple(raw_ostream &OS) const {
   case Kind::Node:
   case Kind::ErrorBranch: {
     OS << Node.getOpaqueValue() << " ";
-    if (auto *D = Node.dyn_cast<Decl *>()) {
+    if (auto *D = dyn_cast<Decl *>(Node)) {
       OS << Decl::getKindName(D->getKind());
-    } else if (auto *E = Node.dyn_cast<Expr *>()) {
+    } else if (auto *E = dyn_cast<Expr *>(Node)) {
       OS << Expr::getKindName(E->getKind());
-    } else if (auto *S = Node.dyn_cast<Stmt *>()) {
+    } else if (auto *S = dyn_cast<Stmt *>(Node)) {
       OS << Stmt::getKindName(S->getKind());
     }
   }
@@ -353,7 +353,8 @@ struct MapRegionCounters : public ASTWalker {
     } else if (auto *US = dyn_cast<GuardStmt>(S)) {
       mapRegion(US->getBody());
     } else if (auto *WS = dyn_cast<WhileStmt>(S)) {
-      mapRegion(WS->getBody());
+      if (!WS->getParentForEach())
+        mapRegion(WS->getBody());
     } else if (auto *RWS = dyn_cast<RepeatWhileStmt>(S)) {
       mapRegion(RWS->getBody());
     } else if (auto *FES = dyn_cast<ForEachStmt>(S)) {
@@ -665,7 +666,12 @@ struct PGOMapping : public ASTWalker {
     }
     uint64_t LV = L.getValue();
     uint64_t RV = R.getValue();
-    assert(LV >= RV && "Invalid counter subtraction");
+    // The profile is external input and its counters are not guaranteed to be
+    // consistent, e.g. non-atomic counter updates in multi-threaded code can
+    // lose increments, or the profile might have been edited. Clamp to zero
+    // instead of underflowing to a huge count.
+    if (LV < RV)
+      return 0;
     return LV - RV;
   }
 
@@ -764,13 +770,19 @@ struct PGOMapping : public ASTWalker {
       setExecutionCount(guardBody, guardCount);
       setExecutionCount(GS, subtract(parentCount, guardCount));
     } else if (auto *WS = dyn_cast<WhileStmt>(S)) {
-      setKnownExecutionCount(WS->getBody());
+      if (!WS->getParentForEach())
+        setKnownExecutionCount(WS->getBody());
       setExecutionCount(WS, parentCount);
     } else if (auto *RWS = dyn_cast<RepeatWhileStmt>(S)) {
       setKnownExecutionCount(RWS->getBody());
       setExecutionCount(RWS, parentCount);
     } else if (auto *FES = dyn_cast<ForEachStmt>(S)) {
-      setKnownExecutionCount(FES->getBody());
+      // The counter for the for loop needs to be associated with the desugared
+      // while statement since that's where the condition is checked.
+      auto loopCount = loadExecutionCount(FES->getBody());
+      if (auto *continueTarget = FES->getContinueTarget())
+        setExecutionCount(continueTarget->getBody(), loopCount);
+
       setExecutionCount(FES, parentCount);
     } else if (auto *CS = dyn_cast<CaseStmt>(S)) {
       setKnownExecutionCount(CS);
@@ -1406,7 +1418,8 @@ public:
 
       if (auto *E = getConditionNode(WS->getCond()))
         assignCounter(E, getCurrentCounter());
-      assignKnownCounter(WS->getBody());
+      if (!WS->getParentForEach())
+        assignKnownCounter(WS->getBody());
 
     } else if (auto *RWS = dyn_cast<RepeatWhileStmt>(S)) {
       // The counter for the while statement itself tracks the number of jumps
@@ -1695,7 +1708,7 @@ void SILProfiler::assignRegionCounters() {
   auto CurrentFuncLinkage = FormalLinkage::HiddenUnique;
 
   if (auto N = Root.getAsNode()) {
-    if (auto *D = N.dyn_cast<Decl *>()) {
+    if (auto *D = dyn_cast<Decl *>(N)) {
       if (auto *AFD = dyn_cast<AbstractFunctionDecl>(D))
         CurrentFuncLinkage = getDeclLinkage(AFD);
     }

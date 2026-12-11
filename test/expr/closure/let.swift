@@ -3,7 +3,7 @@
 func frob(x: inout Int) {}
 
 func foo() {
-  let x: Int // expected-note* {{}}
+  let x: Int // expected-note* {{change 'let' to 'var' to make it mutable}}
 
   x = 0
 

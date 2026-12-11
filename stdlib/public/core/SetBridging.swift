@@ -18,9 +18,50 @@ import SwiftShims
 /// autorelease pool.
 internal func _stdlib_NSSet_allObjects(_ object: AnyObject) -> _BridgingBuffer {
   let nss = unsafe unsafeBitCast(object, to: _NSSet.self)
+
+  /* We use NSFastEnumeration rather than `-getObjects:count:` in order to
+   more-reliably detect invalid NSSet instances (either incorrect subclasses or
+   heap-corrupted correct ones) */
+
   let count = nss.count
   let storage = _BridgingBuffer(count)
-  unsafe nss.getObjects(storage.baseAddress)
+  var materialized = 0
+
+  var state = unsafe _makeSwiftNSFastEnumerationState()
+  var stackBuf = unsafe _CocoaFastEnumerationStackBuf()
+  let stackBufCount = unsafe stackBuf.count
+
+  withUnsafeMutablePointer(to: &state) { statePtr in
+    withUnsafeMutablePointer(to: &stackBuf) { stackBufPtr in
+      let stackObjects = unsafe UnsafeMutableRawPointer(stackBufPtr)
+        .assumingMemoryBound(to: AnyObject.self)
+      while true {
+        let batch = unsafe nss.countByEnumerating(
+          with: statePtr,
+          objects: stackObjects,
+          count: stackBufCount)
+        if batch == 0 { break }
+
+        _precondition(batch <= count - materialized,
+          "NSSet bridging: source provided more elements than its count")
+
+        // `itemsPtr` points either into the set's own storage or into our
+        // stack buffer; copy the +0 references out without retaining.
+        let items = unsafe UnsafeMutableRawPointer(statePtr.pointee.itemsPtr!)
+          .assumingMemoryBound(to: AnyObject.self)
+        let target = unsafe UnsafeMutableRawPointer(storage.baseAddress + materialized)
+        unsafe target.copyMemory(
+          from: items,
+          byteCount: batch * MemoryLayout<AnyObject>.stride
+        )
+        materialized += batch
+      }
+    }
+  }
+  
+  extendLifetime(nss)
+  _precondition(materialized == count,
+    "NSSet bridging: source vended fewer elements than its count")
   return storage
 }
 
@@ -227,7 +268,7 @@ final internal class _SwiftDeferredNSSet<Element: Hashable>
 
     let (bucket, found) = native.find(element)
     guard found else { return nil }
-    let bridged = bridgeElements()
+    let bridged = unsafe bridgeElements()
     return unsafe bridged[bucket]
   }
 
@@ -272,14 +313,14 @@ final internal class _SwiftDeferredNSSet<Element: Hashable>
       "Invalid fast enumeration state")
 
     // Only need to bridge once, so we can hoist it out of the loop.
-    let bridgedElements = bridgeElements()
+    let bridgedElements = unsafe bridgeElements()
 
     var stored = 0
     for i in 0..<count {
       if bucket == endBucket { break }
       unsafe unmanagedObjects[i] = unsafe bridgedElements[bucket]
       stored += 1
-      unsafe bucket = unsafe hashTable.occupiedBucket(after: bucket)
+      bucket = unsafe hashTable.occupiedBucket(after: bucket)
     }
     unsafe theState.extra.0 = CUnsignedLong(bucket.offset)
     unsafe state.pointee = theState
@@ -490,7 +531,7 @@ extension __CocoaSet.Index {
   internal var age: Int32 {
     @_effects(releasenone)
     get {
-      return unsafe _HashTable.age(for: storage.base.object)
+      return _HashTable.age(for: storage.base.object)
     }
   }
 }
@@ -526,7 +567,7 @@ extension __CocoaSet: Sequence {
     // This stored property should be stored at offset zero.  There's code below
     // relying on this.
     internal var _fastEnumerationState: _SwiftNSFastEnumerationState =
-      _makeSwiftNSFastEnumerationState()
+      unsafe _makeSwiftNSFastEnumerationState()
 
     // This stored property should be stored right after
     // `_fastEnumerationState`.  There's code below relying on this.

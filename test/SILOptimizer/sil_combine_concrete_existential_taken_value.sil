@@ -1,0 +1,45 @@
+// RUN: %target-sil-opt -enable-sil-verify-all %s -sil-combine | %FileCheck %s
+
+// Check that SILCombine doesn't propagate the concrete type of an existential
+// into an apply by copying the concrete value out of the existential, when
+// that value was already moved out through an `open_existential_addr`.
+// Copying it would copy a value that is no longer there; later OSSA
+// optimizations then drop the copy, and the value is released while it's
+// still in use.
+
+sil_stage canonical
+
+import Builtin
+import Swift
+
+protocol P {}
+
+final class C : P {}
+
+sil @consume_generic : $@convention(thin) <T where T : P> (@in T) -> ()
+
+// CHECK-LABEL: sil [ossa] @taken_through_opened_address :
+// CHECK:         [[O:%.*]] = open_existential_addr mutable_access
+// CHECK:         [[T:%.*]] = alloc_stack $@opened
+// CHECK:         copy_addr [take] [[O]] to [init] [[T]]
+// CHECK-NOT:     copy_addr
+// CHECK:         [[A:%.*]] = unchecked_addr_cast [[T]] to $*C
+// CHECK-NOT:     copy_addr
+// CHECK:         apply {{%[0-9]+}}<C>([[A]])
+// CHECK:       } // end sil function 'taken_through_opened_address'
+sil [ossa] @taken_through_opened_address : $@convention(thin) (@owned C) -> () {
+bb0(%0 : @owned $C):
+  %1 = alloc_stack $any P
+  %2 = init_existential_addr %1, $C
+  store %0 to [init] %2
+  %4 = open_existential_addr mutable_access %1 to $*@opened(1, any P) Self
+  %5 = alloc_stack $@opened(1, any P) Self
+  copy_addr [take] %4 to [init] %5
+  %7 = function_ref @consume_generic : $@convention(thin) <T where T : P> (@in T) -> ()
+  %8 = apply %7<@opened(1, any P) Self>(%5) : $@convention(thin) <T where T : P> (@in T) -> ()
+  deinit_existential_addr %1
+  dealloc_stack %5
+  dealloc_stack %1
+  %12 = tuple ()
+  return %12
+}

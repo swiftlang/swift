@@ -24,6 +24,8 @@ elseif("${SWIFT_HOST_VARIANT_SDK}" MATCHES "HAIKU")
   set(SWIFT_STDLIB_SUPPORTS_BACKTRACE_REPORTING_default FALSE)
 elseif("${SWIFT_HOST_VARIANT_SDK}" MATCHES "WASI")
   set(SWIFT_STDLIB_SUPPORTS_BACKTRACE_REPORTING_default FALSE)
+elseif("${SWIFT_HOST_VARIANT_SDK}" MATCHES "EMSCRIPTEN")
+  set(SWIFT_STDLIB_SUPPORTS_BACKTRACE_REPORTING_default FALSE)
 else()
   set(SWIFT_STDLIB_SUPPORTS_BACKTRACE_REPORTING_default TRUE)
 endif()
@@ -254,21 +256,14 @@ set(SWIFT_STDLIB_ENABLE_LTO OFF CACHE STRING "Build Swift stdlib with LTO. One
 
 if("${SWIFT_HOST_VARIANT_SDK}" IN_LIST SWIFT_DARWIN_PLATFORMS)
   set(SWIFT_STDLIB_TRACING_default TRUE)
-  set(SWIFT_STDLIB_CONCURRENCY_TRACING_default TRUE)
 else()
   set(SWIFT_STDLIB_TRACING_default FALSE)
-  set(SWIFT_STDLIB_CONCURRENCY_TRACING_default FALSE)
 endif()
 
 option(SWIFT_STDLIB_TRACING
-  "Enable tracing in the runtime; assumes the presence of os_log(3)
+  "Enable tracing in swiftCore and swift_Concurrency; assumes the presence of os_log(3)
    and the os_signpost(3) API."
   "${SWIFT_STDLIB_TRACING_default}")
-
-option(SWIFT_STDLIB_CONCURRENCY_TRACING
-  "Enable concurrency tracing in the runtime; assumes the presence of os_log(3)
-   and the os_signpost(3) API."
-  "${SWIFT_STDLIB_CONCURRENCY_TRACING_default}")
 
 option(SWIFT_STDLIB_USE_RELATIVE_PROTOCOL_WITNESS_TABLES
        "Use relative protocol witness tables"
@@ -278,19 +273,17 @@ option(SWIFT_STDLIB_USE_FRAGILE_RESILIENT_PROTOCOL_WITNESS_TABLES
        "Use fragile protocol witness tables for resilient protocols"
        FALSE)
 
-if("${SWIFT_HOST_VARIANT_SDK}" IN_LIST SWIFT_DARWIN_PLATFORMS)
-  set(SWIFT_STDLIB_INSTALL_PARENT_MODULE_FOR_SHIMS_default TRUE)
-else()
-  set(SWIFT_STDLIB_INSTALL_PARENT_MODULE_FOR_SHIMS_default FALSE)
-endif()
-
 option(SWIFT_STDLIB_INSTALL_PARENT_MODULE_FOR_SHIMS
        "Install a parent module map for Swift shims."
-       ${SWIFT_STDLIB_INSTALL_PARENT_MODULE_FOR_SHIMS_default})
+       TRUE)
 
 option(SWIFT_STDLIB_OVERRIDABLE_RETAIN_RELEASE
        "Allow retain/release functions to be overridden by indirecting through function pointers."
        TRUE)
+
+option(SWIFT_STDLIB_ENABLE_LAZY_LINK
+       "Use lazy linking instead of dlsym for upward-linked symbols"
+       FALSE)
 
 set(SWIFT_RUNTIME_FIXED_BACKTRACER_PATH "" CACHE STRING
   "If set, provides a fixed path to the swift-backtrace binary.  This

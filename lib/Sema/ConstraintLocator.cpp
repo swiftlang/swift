@@ -49,10 +49,10 @@ unsigned LocatorPathElt::getNewSummaryFlags() const {
   case ConstraintLocator::ClosureBody:
   case ConstraintLocator::ConstructorMember:
   case ConstraintLocator::ConstructorMemberType:
-  case ConstraintLocator::ResultBuilderBodyResult:
   case ConstraintLocator::InstanceType:
   case ConstraintLocator::AutoclosureResult:
   case ConstraintLocator::OptionalInjection:
+  case ConstraintLocator::OptionalPayload:
   case ConstraintLocator::Member:
   case ConstraintLocator::MemberRefBase:
   case ConstraintLocator::UnresolvedMember:
@@ -95,7 +95,6 @@ unsigned LocatorPathElt::getNewSummaryFlags() const {
   case ConstraintLocator::ArgumentAttribute:
   case ConstraintLocator::UnresolvedMemberChainResult:
   case ConstraintLocator::PlaceholderType:
-  case ConstraintLocator::ImplicitConversion:
   case ConstraintLocator::ImplicitDynamicMemberSubscript:
   case ConstraintLocator::SyntacticElement:
   case ConstraintLocator::PackType:
@@ -110,12 +109,15 @@ unsigned LocatorPathElt::getNewSummaryFlags() const {
   case ConstraintLocator::CoercionOperand:
   case ConstraintLocator::PackExpansionType:
   case ConstraintLocator::ThrownErrorType:
+  case ConstraintLocator::FunctionSendability:
+  case ConstraintLocator::FunctionExecutionSemantics:
   case ConstraintLocator::FallbackType:
   case ConstraintLocator::KeyPathSubscriptIndex:
   case ConstraintLocator::ExistentialMemberAccessConversion:
     return 0;
 
   case ConstraintLocator::FunctionArgument:
+  case ConstraintLocator::FunctionYield:
   case ConstraintLocator::FunctionResult:
     return IsFunctionConversion;
 
@@ -129,8 +131,7 @@ unsigned LocatorPathElt::getNewSummaryFlags() const {
 }
 
 void LocatorPathElt::dump(raw_ostream &out) const {
-  PrintOptions PO;
-  PO.PrintTypesForDebugging = true;
+  PrintOptions PO = PrintOptions::forDebugging();
 
   auto dumpReqKind = [&out](RequirementKind kind) {
     out << " (";
@@ -176,6 +177,10 @@ void LocatorPathElt::dump(raw_ostream &out) const {
     out << "apply function";
     break;
 
+  case ConstraintLocator::OptionalPayload:
+    out << "optional payload";
+    break;
+
   case ConstraintLocator::OptionalInjection:
     out << "optional injection";
     break;
@@ -216,12 +221,12 @@ void LocatorPathElt::dump(raw_ostream &out) const {
     out << "function argument";
     break;
 
-  case ConstraintLocator::FunctionResult:
-    out << "function result";
+  case ConstraintLocator::FunctionYield:
+    out << "function yield";
     break;
 
-  case ConstraintLocator::ResultBuilderBodyResult:
-    out << "result builder body result";
+  case ConstraintLocator::FunctionResult:
+    out << "function result";
     break;
 
   case ConstraintLocator::SequenceElementType:
@@ -462,12 +467,6 @@ void LocatorPathElt::dump(raw_ostream &out) const {
     out << "implicit dynamic member subscript";
     break;
 
-  case ConstraintLocator::ConstraintLocator::ImplicitConversion: {
-    auto convElt = elt.castTo<LocatorPathElt::ImplicitConversion>();
-    out << "implicit conversion " << getName(convElt.getConversionKind());
-    break;
-  }
-
   case ConstraintLocator::ConstraintLocator::PackType: {
     auto packElt = elt.castTo<LocatorPathElt::PackType>();
     out << "pack type '" << packElt.getType()->getString(PO) << "'";
@@ -527,6 +526,14 @@ void LocatorPathElt::dump(raw_ostream &out) const {
     out << "thrown error type";
     break;
   }
+  case ConstraintLocator::FunctionSendability: {
+    out << "function sendability";
+    break;
+  }
+  case ConstraintLocator::FunctionExecutionSemantics: {
+    out << "function execution semantics";
+    break;
+  }
   case ConstraintLocator::FallbackType: {
     out << "fallback type";
     break;
@@ -545,9 +552,17 @@ void LocatorPathElt::dump(raw_ostream &out) const {
 /// e.g. `foo[0]` or `\Foo.[0]`
 bool ConstraintLocator::isSubscriptMemberRef() const {
   auto anchor = getAnchor();
-  auto path = getPath();
+  if (!anchor)
+    return false;
 
-  if (!anchor || path.empty())
+  // Look through dynamic member lookup since for a subscript reference the
+  // dynamic member lookup is also a subscript reference.
+  auto path = getPath();
+  using KPDynamicMemberElt = LocatorPathElt::KeyPathDynamicMember;
+  while (!path.empty() && path.back().is<KPDynamicMemberElt>())
+    path = path.drop_back();
+
+  if (path.empty())
     return false;
 
   return path.back().getKind() == ConstraintLocator::SubscriptMember;
@@ -588,41 +603,41 @@ bool ConstraintLocator::isResultOfKeyPathDynamicMemberLookup() const {
   });
 }
 
-bool ConstraintLocator::isKeyPathSubscriptComponent() const {
-  auto *anchor = getAsExpr(getAnchor());
-  auto *KPE = dyn_cast_or_null<KeyPathExpr>(anchor);
+static bool hasKeyPathComponent(
+    const ConstraintLocator *loc,
+    llvm::function_ref<bool(KeyPathExpr::Component::Kind)> predicate) {
+  auto *KPE = getAsExpr<KeyPathExpr>(loc->getAnchor());
   if (!KPE)
     return false;
 
-  using ComponentKind = KeyPathExpr::Component::Kind;
-  return llvm::any_of(getPath(), [&](const LocatorPathElt &elt) {
+  return llvm::any_of(loc->getPath(), [&](const LocatorPathElt &elt) {
     auto keyPathElt = elt.getAs<LocatorPathElt::KeyPathComponent>();
     if (!keyPathElt)
       return false;
 
-    auto index = keyPathElt->getIndex();
-    auto &component = KPE->getComponents()[index];
-    return component.getKind() == ComponentKind::Subscript ||
-           component.getKind() == ComponentKind::UnresolvedSubscript;
+    auto &component = KPE->getComponents()[keyPathElt->getIndex()];
+    return predicate(component.getKind());
+  });
+}
+
+bool ConstraintLocator::isKeyPathSubscriptComponent() const {
+  return hasKeyPathComponent(this, [](auto kind) {
+    return kind == KeyPathExpr::Component::Kind::Subscript ||
+           kind == KeyPathExpr::Component::Kind::UnresolvedSubscript;
   });
 }
 
 bool ConstraintLocator::isKeyPathMemberComponent() const {
-  auto *anchor = getAsExpr(getAnchor());
-  auto *KPE = dyn_cast_or_null<KeyPathExpr>(anchor);
-  if (!KPE)
-    return false;
+  return hasKeyPathComponent(this, [](auto kind) {
+    return kind == KeyPathExpr::Component::Kind::Member ||
+           kind == KeyPathExpr::Component::Kind::UnresolvedMember;
+  });
+}
 
-  using ComponentKind = KeyPathExpr::Component::Kind;
-  return llvm::any_of(getPath(), [&](const LocatorPathElt &elt) {
-    auto keyPathElt = elt.getAs<LocatorPathElt::KeyPathComponent>();
-    if (!keyPathElt)
-      return false;
-
-    auto index = keyPathElt->getIndex();
-    auto &component = KPE->getComponents()[index];
-    return component.getKind() == ComponentKind::Member ||
-           component.getKind() == ComponentKind::UnresolvedMember;
+bool ConstraintLocator::isKeyPathApplyComponent() const {
+  return hasKeyPathComponent(this, [](auto kind) {
+    return kind == KeyPathExpr::Component::Kind::Apply ||
+           kind == KeyPathExpr::Component::Kind::UnresolvedApply;
   });
 }
 
@@ -676,10 +691,6 @@ bool ConstraintLocator::isForCoercion() const {
 
 bool ConstraintLocator::isForOptionalTry() const {
   return directlyAt<OptionalTryExpr>();
-}
-
-bool ConstraintLocator::isForResultBuilderBodyResult() const {
-  return isFirstElement<LocatorPathElt::ResultBuilderBodyResult>();
 }
 
 bool ConstraintLocator::isForMacroExpansion() const {
@@ -766,6 +777,15 @@ bool ConstraintLocator::isForPatternMatch() const {
   return getPatternMatch() != nullptr;
 }
 
+bool ConstraintLocator::isForPatternDecl() const {
+  return isLastElement<LocatorPathElt::PatternDecl>();
+}
+
+bool ConstraintLocator::isForCollectionElement() const {
+  return isExpr<CollectionExpr>(getAnchor()) && getPath().size() == 1 &&
+         isLastElement<LocatorPathElt::TupleElement>();
+}
+
 bool ConstraintLocator::isMemberRef() const {
   if (isLastElement<LocatorPathElt::Member>()) {
     return true;
@@ -803,9 +823,6 @@ void ConstraintLocator::dump(ConstraintSystem *CS) const {
 
 
 void ConstraintLocator::dump(SourceManager *sm, raw_ostream &out) const {
-  PrintOptions PO;
-  PO.PrintTypesForDebugging = true;
-  
   out << "locator@" << (void*) this << " [";
 
   constraints::dumpAnchor(anchor, sm, out);
@@ -829,9 +846,10 @@ void ConstraintLocatorBuilder::dump(ConstraintSystem *CS) const {
 }
 
 void ConstraintLocatorBuilder::dump(SourceManager *SM, llvm::raw_ostream &out) const {
-  if (auto prev = previous.dyn_cast<ConstraintLocator *>()) {
+  if (auto prev = dyn_cast_if_present<ConstraintLocator *>(previous)) {
     prev->dump(SM, out);
-  } else if (auto prev = previous.dyn_cast<ConstraintLocatorBuilder *>()) {
+  } else if (auto prev =
+                 dyn_cast_if_present<ConstraintLocatorBuilder *>(previous)) {
     prev->dump(SM, out);
   }
   if (element) {

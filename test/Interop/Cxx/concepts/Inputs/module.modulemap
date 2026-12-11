@@ -2,3 +2,8 @@ module MethodRequires {
   header "method-requires.h"
   export *
 }
+
+module FunctionTemplateRequires {
+  header "function-template-requires.h"
+  requires cplusplus
+}

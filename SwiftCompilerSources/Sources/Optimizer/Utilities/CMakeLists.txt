@@ -7,22 +7,20 @@
 # See http://swift.org/CONTRIBUTORS.txt for Swift project authors
 
 swift_compiler_sources(Optimizer
-  AccessUtilsTest.swift
   AddressUtils.swift
-  BorrowUtils.swift
-  SpecializationCloner.swift
+  BorrowAccessorFixup.swift
+  BoxAccessSummary.swift
+  ControlFlowUtils.swift
   Devirtualization.swift
   EscapeUtils.swift
-  ForwardingUtils.swift
-  FunctionSignatureTransforms.swift
   GenericSpecialization.swift
+  LifetimeCompletion.swift
   LifetimeDependenceUtils.swift
+  LifetimeResolutionUtils.swift
   LocalVariableUtils.swift
   OptUtils.swift
   OwnershipLiveness.swift
-  PhiUpdater.swift
-  SSAUpdater.swift
-  StaticInitCloner.swift
+  OwnershipUtilities.swift
+  SignatureOptimizationUtilities.swift
   Test.swift
-  Verifier.swift
 )

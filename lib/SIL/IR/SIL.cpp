@@ -12,7 +12,6 @@
 
 #include "swift/SIL/FormalLinkage.h"
 #include "swift/SIL/SILModule.h"
-#include "swift/SIL/SILBuilder.h"
 #include "swift/SIL/SILDeclRef.h"
 #include "swift/SIL/SILType.h"
 #include "swift/SIL/SILUndef.h"
@@ -22,13 +21,9 @@
 #include "swift/AST/Decl.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/Pattern.h"
-#include "swift/AST/ParameterList.h"
 #include "swift/AST/ProtocolConformance.h"
-#include "swift/Basic/Assertions.h"
+#include "swift/Basic/CodeGenerationModel.h"
 #include "swift/ClangImporter/ClangModule.h"
-#include "clang/AST/Attr.h"
-#include "clang/AST/Decl.h"
-#include "clang/AST/DeclObjC.h"
 
 using namespace swift;
 
@@ -40,6 +35,17 @@ FormalLinkage swift::getDeclLinkage(const ValueDecl *D) {
   if (isa<ClangModuleUnit>(fileContext) &&
           !D->getObjCImplementationDecl())
     return FormalLinkage::PublicNonUnique;
+
+  if (SILDeclRef::declHasNonUniqueDefinition(D))
+    return FormalLinkage::PublicUnique;
+
+  // A back-deployed type is emitted into each client that uses it.
+  if (auto nominal = dyn_cast<NominalTypeDecl>(D))
+    if (nominal->isBackDeployedIntoClient())
+      return FormalLinkage::PublicNonUnique;
+
+  if (D->getModuleContext()->isAggressiveCMOEnabled())
+    return FormalLinkage::PublicUnique;
 
   switch (D->getEffectiveAccess()) {
   case AccessLevel::Package:
@@ -88,8 +94,48 @@ swift::getLinkageForProtocolConformance(const ProtocolConformance *C,
     return SILLinkage::Shared;
 
   auto typeDecl = C->getDeclContext()->getSelfNominalTypeDecl();
+
+  // The conformances declared alongside a back-deployed type are emitted
+  // into each client that uses the type.
+  if (typeDecl->emitsConformanceIntoClient(C->getDeclContext()))
+    return SILLinkage::Shared;
+
+  // In embedded Swift, conformances get special treatment.
+  auto &ctx = typeDecl->getASTContext();
+  if (ctx.LangOpts.hasFeature(Feature::Embedded)) {
+    // @export(interface) conformances have a unique strong definition in
+    // the module that declares them; importing modules reference them
+    // externally.
+    if (auto *normal = dyn_cast<NormalProtocolConformance>(
+            C->getRootConformance())) {
+      switch (normal->getEffectiveCodeGenerationModel()) {
+        case CodeGenerationModel::Interface:
+          return (definition ? SILLinkage::Public : SILLinkage::PublicExternal);
+
+        case CodeGenerationModel::Implementation:
+        case CodeGenerationModel::Inlinable:
+          return SILLinkage::Shared;
+      }
+    }
+
+    // Other embedded conformances are emitted lazily with shared linkage,
+    // so each importing module emits its own local copy.
+    return SILLinkage::Shared;
+  }
+
   AccessLevel access = std::min(C->getProtocol()->getEffectiveAccess(),
                                 typeDecl->getEffectiveAccess());
+
+  // Aggressive CMO "makes" all types "public".
+  // Note that this has to be the module which _defines_ the conformance (i.e.
+  // which emits the witness table), and not the module of the conforming type:
+  // the conforming type can be imported from a module which was not built with
+  // aggressive CMO, while the conformance itself still needs public linkage so
+  // that it can be referenced from a serialized function.
+  if (C->getDeclContext()->getParentModule()->isAggressiveCMOEnabled()) {
+    access = AccessLevel::Public;
+  }
+
   switch (access) {
     case AccessLevel::Private:
     case AccessLevel::FilePrivate:
@@ -102,6 +148,7 @@ swift::getLinkageForProtocolConformance(const ProtocolConformance *C,
     case AccessLevel::Open:
       return (definition ? SILLinkage::Public : SILLinkage::PublicExternal);
   }
+  llvm_unreachable("covered switch");
 }
 
 bool SILModule::isTypeMetadataAccessible(CanType type) {
@@ -118,7 +165,7 @@ bool SILModule::isTypeMetadataAccessible(CanType type) {
     // Ignore non-nominal types -- except for opaque result types which can be
     // private and in a different translation unit in which case they can't be
     // accessed.
-    ValueDecl *decl = type.getNominalOrBoundGenericNominal();
+    ValueDecl *decl = type.getNominalDecl();
     if (!decl)
       decl = isa<OpaqueTypeArchetypeType>(type)
                  ? cast<OpaqueTypeArchetypeType>(type)->getDecl()
@@ -216,7 +263,7 @@ FormalLinkage swift::getTypeLinkage(CanType t) {
 
     Action walkToTypePre(Type ty) override {
       // Non-nominal types are always available.
-      auto decl = ty->getNominalOrBoundGenericNominal();
+      auto decl = ty->getNominalDecl();
       if (!decl)
         return Action::Continue;
       
@@ -280,6 +327,88 @@ static bool isTypeMetadataForLayoutAccessible(SILModule &M, SILType type) {
   return M.isTypeMetadataAccessible(type.getASTType());
 }
 
+/// Returns true if the type metadata of \p type can be used for value
+/// operations in code which is compiled with \p forExpansion.
+///
+/// Code with minimal resilience expansion (i.e. serialized code) can be inlined
+/// into other modules. Therefore the metadata must not only be accessible in
+/// this module, but from any module.
+static bool isTypeMetadataAccessibleForExpansion(
+    SILModule &M, SILType type, TypeExpansionContext forExpansion) {
+  if (!isTypeMetadataForLayoutAccessible(M, type))
+    return false;
+  if (forExpansion.getResilienceExpansion() == ResilienceExpansion::Maximal)
+    return true;
+
+  switch (getTypeLinkage(type.getASTType())) {
+  case FormalLinkage::PublicUnique:
+  case FormalLinkage::PublicNonUnique:
+  case FormalLinkage::PackageUnique:
+    return true;
+  case FormalLinkage::HiddenUnique:
+  case FormalLinkage::Private:
+    return false;
+  }
+  llvm_unreachable("bad linkage");
+}
+
+/// Returns true if a value of the fixed-ABI type \p type can be destroyed
+/// using only type metadata which is accessible in code compiled with
+/// \p forExpansion.
+static bool canDestroyFixedABIValue(SILModule &M, SILType type,
+                                    TypeExpansionContext forExpansion) {
+  type = type.removingMoveOnlyWrapper();
+  if (!type.isMoveOnly(/*orWrapped=*/false))
+    return true;
+  auto props = M.Types.getTypeProperties(type, forExpansion);
+  if (props.isInfinite() ||
+      props.mayHaveCustomDeinit() == HasOnlyDefaultDeinit)
+    return true;
+
+  if (auto *nominal = type.getNominalDecl()) {
+    if (isTypeMetadataAccessibleForExpansion(M, type, forExpansion))
+      return true;
+    if (nominal->hasValueTypeDestructor())
+      return false;
+    if (auto *structDecl = dyn_cast<StructDecl>(nominal)) {
+      for (VarDecl *field : structDecl->getStoredProperties()) {
+        if (!canDestroyFixedABIValue(
+                M, type.getFieldType(field, M, forExpansion), forExpansion))
+          return false;
+      }
+      return true;
+    }
+    if (auto *enumDecl = dyn_cast<EnumDecl>(nominal)) {
+      for (EnumElementDecl *elt : enumDecl->getAllElements()) {
+        if (elt->hasAssociatedValues() &&
+            !canDestroyFixedABIValue(
+                M, type.getEnumElementType(elt, M, forExpansion),
+                forExpansion))
+          return false;
+      }
+      return true;
+    }
+    return true;
+  }
+
+  if (auto tupleType = type.getAs<TupleType>()) {
+    for (unsigned i = 0, e = tupleType->getNumElements(); i < e; ++i) {
+      if (!canDestroyFixedABIValue(M, type.getTupleElementType(i),
+                                   forExpansion))
+        return false;
+    }
+    return true;
+  }
+
+  if (auto fixedArray = type.getAs<BuiltinFixedArrayType>()) {
+    return canDestroyFixedABIValue(
+        M, M.Types.getLoweredType(fixedArray->getElementType(), forExpansion),
+        forExpansion);
+  }
+
+  return true;
+}
+
 /// Can we perform value operations on the given type?  We have no way
 /// of doing value operations on resilient-layout types from other modules
 /// that are ABI-private to their defining module.  But if the type is not
@@ -287,9 +416,8 @@ static bool isTypeMetadataForLayoutAccessible(SILModule &M, SILType type) {
 /// value witness table stored there.
 bool SILModule::isTypeABIAccessible(SILType type,
                                     TypeExpansionContext forExpansion) {
-  // Fixed-ABI types can have value operations done without metadata.
-  if (Types.getTypeLowering(type, forExpansion).isFixedABI())
-    return true;
+  if (Types.getTypeProperties(type, forExpansion).isFixedABI())
+    return canDestroyFixedABIValue(*this, type, forExpansion);
 
   assert(!type.is<ReferenceStorageType>() &&
          !type.is<SILFunctionType>() &&
@@ -319,7 +447,7 @@ getKeyPathSupportingGenericSignature(Type ty, GenericSignature contextSig) {
   
   // If the type is already unconditionally Copyable and Escapable, we don't
   // need any further requirements.
-  if (!ty->isNoncopyable() && ty->isEscapable()) {
+  if (ty->isCopyable() && ty->isEscapable()) {
     return contextSig;
   }
   
@@ -330,9 +458,9 @@ getKeyPathSupportingGenericSignature(Type ty, GenericSignature contextSig) {
   // If the type is an archetype, then it just needs Copyable and Escapable
   // constraints imposed.
   if (ty->is<ArchetypeType>()) {
-    copyable = ProtocolConformanceRef::forAbstract(ty->mapTypeOutOfContext(),
+    copyable = ProtocolConformanceRef::forAbstract(ty->mapTypeOutOfEnvironment(),
                                                    copyableProtocol);
-    escapable = ProtocolConformanceRef::forAbstract(ty->mapTypeOutOfContext(),
+    escapable = ProtocolConformanceRef::forAbstract(ty->mapTypeOutOfEnvironment(),
                                                     escapableProtocol);
   } else {
     // Look for any conditional conformances.
@@ -355,9 +483,9 @@ getKeyPathSupportingGenericSignature(Type ty, GenericSignature contextSig) {
       // The only requirements are that the abstract type itself be copyable
       // and escapable.
       ceRequirements.push_back(Requirement(RequirementKind::Conformance,
-               ty->mapTypeOutOfContext(), copyableProtocol->getDeclaredType()));
+               ty->mapTypeOutOfEnvironment(), copyableProtocol->getDeclaredType()));
       ceRequirements.push_back(Requirement(RequirementKind::Conformance,
-              ty->mapTypeOutOfContext(), escapableProtocol->getDeclaredType()));
+              ty->mapTypeOutOfEnvironment(), escapableProtocol->getDeclaredType()));
       return;
     }
     
@@ -378,16 +506,16 @@ getKeyPathSupportingGenericSignature(Type ty, GenericSignature contextSig) {
                                                contextSig,
                                                {},
                                                std::move(ceRequirements),
-                                               /*allowInverses*/ false);
+                                               DefaultRequirementOptions());
   
   // If the resulting signature has conflicting requirements, then it is
   // impossible for the type to be copyable and equatable.
-  if (regularSignature.getInt()) {
+  if (regularSignature.Errors.contains(GenericSignatureErrorFlags::HasInvalidRequirements)) {
     return std::nullopt;
   }
   
   // Otherwise, we have the signature we're looking for.
-  return regularSignature.getPointer();
+  return regularSignature.getGenericSignature();
 }
 
 static std::optional<GenericSignature>
@@ -518,7 +646,7 @@ AbstractStorageDecl::getPropertyDescriptorGenericSignature() const {
     llvm_unreachable("should be definition linkage?");
   }
 
-  auto typeInContext = contextSig.getGenericEnvironment()->mapTypeIntoContext(
+  auto typeInContext = contextSig.getGenericEnvironment()->mapTypeIntoEnvironment(
       getValueInterfaceType());
   auto valueTypeSig = getKeyPathSupportingGenericSignatureForValueType(typeInContext, contextSig);
   if (!valueTypeSig) {

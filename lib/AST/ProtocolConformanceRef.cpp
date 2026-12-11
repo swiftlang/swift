@@ -18,6 +18,7 @@
 #include "swift/AST/ProtocolConformanceRef.h"
 #include "AbstractConformance.h"
 #include "swift/AST/ASTContext.h"
+#include "swift/AST/AvailabilityContext.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/GenericEnvironment.h"
@@ -25,7 +26,6 @@
 #include "swift/AST/Module.h"
 #include "swift/AST/PackConformance.h"
 #include "swift/AST/ProtocolConformance.h"
-#include "swift/AST/TypeCheckRequests.h"
 #include "swift/AST/Types.h"
 #include "swift/Basic/Assertions.h"
 
@@ -37,7 +37,7 @@ bool ProtocolConformanceRef::isInvalid() const {
   if (!Union)
     return true;
 
-  if (auto pack = Union.dyn_cast<PackConformance *>())
+  if (auto pack = dyn_cast<PackConformance *>(Union))
     return pack->isInvalid();
 
   return false;
@@ -114,22 +114,22 @@ ProtocolConformanceRef::subst(InFlightSubstitution &IFS) const {
   return IFS.lookupConformance(origType, proto, /*level=*/0);
 }
 
-ProtocolConformanceRef ProtocolConformanceRef::mapConformanceOutOfContext() const {
+ProtocolConformanceRef ProtocolConformanceRef::mapConformanceOutOfEnvironment() const {
   if (isConcrete()) {
     return getConcrete()->subst(
         MapTypeOutOfContext(),
-        MakeAbstractConformanceForGenericType(),
+        LookUpConformanceInModule(),
         SubstFlags::PreservePackExpansionLevel |
         SubstFlags::SubstitutePrimaryArchetypes);
   } else if (isPack()) {
     return getPack()->subst(
         MapTypeOutOfContext(),
-        MakeAbstractConformanceForGenericType(),
+        LookUpConformanceInModule(),
         SubstFlags::PreservePackExpansionLevel |
         SubstFlags::SubstitutePrimaryArchetypes);
   } else if (isAbstract()) {
     auto *abstract = getAbstract();
-    return forAbstract(abstract->getType()->mapTypeOutOfContext(),
+    return forAbstract(abstract->getType()->mapTypeOutOfEnvironment(),
                        abstract->getProtocol());
   }
 
@@ -202,9 +202,18 @@ Type ProtocolConformanceRef::getTypeWitness(AssociatedTypeDecl *assocType,
   auto conformingType = abstract->getType();
   ASSERT(abstract->getProtocol() == assocType->getProtocol());
 
-  if (auto *archetypeType = conformingType->getAs<ArchetypeType>())
-    return archetypeType->getNestedType(assocType);
-
+  if (auto *archetypeType = conformingType->getAs<ArchetypeType>()) {
+    auto witnessType = archetypeType->getNestedType(assocType);
+    if (!witnessType)
+      return ErrorType::get(assocType->getASTContext());
+    return witnessType;
+  }
+  // If we have a HoleType, propagate it to the type witness, which will produce
+  // better diagnostics.
+  if (auto *holeTy = conformingType->getAs<HoleType>()) {
+    return HoleType::get(DependentMemberType::get(holeTy->getOriginator(),
+                                                  assocType));
+  }
   return DependentMemberType::get(conformingType, assocType);
 }
 
@@ -252,7 +261,7 @@ ProtocolConformanceRef::getAssociatedConformance(Type assocType,
     auto subjectType = computeSubjectType(archetypeType->getInterfaceType());
 
     return lookupConformance(
-        genericEnv->mapTypeIntoContext(subjectType),
+        genericEnv->mapTypeIntoEnvironment(subjectType),
         protocol);
   }
 

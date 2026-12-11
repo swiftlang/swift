@@ -34,12 +34,14 @@
 
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/Type.h"
-#include "swift/Basic/Assertions.h"
+#include "swift/SIL/GenericSpecializationMangler.h"
 #include "swift/SIL/SILFunction.h"
 #include "swift/SILOptimizer/Analysis/BasicCalleeAnalysis.h"
 #include "swift/SILOptimizer/PassManager/Transforms.h"
+#include "swift/SILOptimizer/Utils/BasicBlockOptUtils.h"
 #include "swift/SILOptimizer/Utils/CFGOptUtils.h"
 #include "swift/SILOptimizer/Utils/Generics.h"
+#include "swift/SILOptimizer/Utils/OwnershipOptUtils.h"
 #include "swift/SILOptimizer/Utils/SILOptFunctionBuilder.h"
 #include "llvm/Support/Debug.h"
 
@@ -178,7 +180,8 @@ emitApplyWithRethrow(SILBuilder &Builder, SILLocation Loc, SILValue FuncRef,
                      ArrayRef<SILValue> CallArgs,
                      ArrayRef<unsigned> CallArgIndicesThatNeedEndBorrow) {
   auto &F = Builder.getFunction();
-  SILFunctionConventions fnConv(CanSILFuncTy, Builder.getModule());
+  SILFunctionConventions fnConv(CanSILFuncTy,
+                                SILAddressConventions::forFunction(F));
 
   SILBasicBlock *ErrorBB = F.createBasicBlock();
   SILBasicBlock *NormalBB = F.createBasicBlock();
@@ -257,8 +260,9 @@ static SILValue emitInvocation(SILBuilder &Builder,
   }
 
   auto CalleeSILSubstFnTy = SILType::getPrimitiveObjectType(CalleeSubstFnTy);
-  SILFunctionConventions fnConv(CalleeSILSubstFnTy.castTo<SILFunctionType>(),
-                                Builder.getModule());
+  SILFunctionConventions fnConv(
+      CalleeSILSubstFnTy.castTo<SILFunctionType>(),
+      SILAddressConventions::forFunction(Builder.getFunction()));
 
   bool isNonThrowing = false;
   // It is a function whose type claims it is throwing, but
@@ -311,7 +315,8 @@ public:
   EagerDispatch(SILFunction *GenericFunc,
                 const ReabstractionInfo &ReInfo)
       : GenericFunc(GenericFunc), ReInfo(ReInfo),
-        substConv(ReInfo.getSubstitutedType(), GenericFunc->getModule()),
+        substConv(ReInfo.getSubstitutedType(),
+                  SILAddressConventions::forFunction(*GenericFunc)),
         Builder(*GenericFunc), Loc(GenericFunc->getLocation()) {
     Builder.setCurrentDebugScope(GenericFunc->getDebugScope());
     IsClassF = Builder.getModule().loadFunction(
@@ -440,7 +445,7 @@ void EagerDispatch::emitDispatchTo(SILFunction *NewFunc) {
   else {
     auto resultTy = GenericFunc->getConventions().getSILResultType(
         Builder.getTypeExpansionContext());
-    auto GenResultTy = GenericFunc->mapTypeIntoContext(resultTy);
+    auto GenResultTy = GenericFunc->mapTypeIntoEnvironment(resultTy);
 
     SILValue CastResult =
         Builder.createUncheckedForwardingCast(Loc, Result, GenResultTy);
@@ -468,26 +473,45 @@ void EagerDispatch::emitDispatchTo(SILFunction *NewFunc) {
 void EagerDispatch::
 emitTypeCheck(SILBasicBlock *FailedTypeCheckBB, SubstitutableType *ParamTy,
               Type SubTy) {
-  // Instantiate a thick metatype for T.Type
-  auto ContextTy = GenericFunc->mapTypeIntoContext(ParamTy);
-  auto GenericMT = Builder.createMetatype(
-    Loc, getThickMetatypeType(ContextTy->getCanonicalType()));
+  auto &Ctx = ParamTy->getASTContext();
+  auto ContextTy = GenericFunc->mapTypeIntoEnvironment(ParamTy);
+  SILValue GenericWord, SpecializedWord;
+  // Collect the value of the generic parameter and the value we're specializing
+  // for.
+  if (ParamTy->isValueParameter()) {
+    auto valueTy = cast<GenericTypeParamType>(ParamTy)->getValueType()->getCanonicalType();
+    auto genericInt = Builder.createTypeValue(Loc,
+      SILType::getPrimitiveObjectType(valueTy), ContextTy->getCanonicalType());
 
-  // Instantiate a thick metatype for <Specialized>.Type
-  auto SpecializedMT = Builder.createMetatype(
-    Loc, getThickMetatypeType(SubTy->getCanonicalType()));
+    auto specializedInt = Builder.createTypeValue(Loc,
+      SILType::getPrimitiveObjectType(valueTy), SubTy->getCanonicalType());
 
-  auto &Ctx = Builder.getASTContext();
-  auto WordTy = SILType::getBuiltinWordType(Ctx);
-  auto GenericMTVal =
-    Builder.createUncheckedBitwiseCast(Loc, GenericMT, WordTy);
-  auto SpecializedMTVal =
-    Builder.createUncheckedBitwiseCast(Loc, SpecializedMT, WordTy);
+    // If we add non-Int value generic parameters in the future, the destructuring
+    // and equality checking logic below will also need to change.
+    GenericWord = Builder.createStructExtract(Loc, genericInt,
+      valueTy->getStructDecl()->getStoredProperties().front());
+    SpecializedWord = Builder.createStructExtract(Loc, specializedInt,
+      valueTy->getStructDecl()->getStoredProperties().front());
+  } else {
+    auto WordTy = SILType::getBuiltinWordType(Ctx);
+    auto GenericMT = Builder.createMetatype(
+      Loc, getThickMetatypeType(ContextTy->getCanonicalType()));
+
+    // Instantiate a thick metatype for <Specialized>.Type
+    auto SpecializedMT = Builder.createMetatype(
+      Loc, getThickMetatypeType(SubTy->getCanonicalType()));
+
+    GenericWord =
+      Builder.createUncheckedBitwiseCast(Loc, GenericMT, WordTy);
+    SpecializedWord =
+      Builder.createUncheckedBitwiseCast(Loc, SpecializedMT, WordTy);
+  }
+  
 
   auto Cmp =
-    Builder.createBuiltinBinaryFunction(Loc, "cmp_eq", WordTy,
+    Builder.createBuiltinBinaryFunction(Loc, "cmp_eq", GenericWord->getType(),
                                         SILType::getBuiltinIntegerType(1, Ctx),
-                                        {GenericMTVal, SpecializedMTVal});
+                                        {GenericWord, SpecializedWord});
 
   auto *SuccessBB = Builder.getFunction().createBasicBlock();
   auto *FailBB = createSplitBranchTarget(FailedTypeCheckBB, Builder, Loc);
@@ -495,12 +519,10 @@ emitTypeCheck(SILBasicBlock *FailedTypeCheckBB, SubstitutableType *ParamTy,
   Builder.emitBlock(SuccessBB);
 }
 
-static SubstitutionMap getSingleSubstitutionMap(SILFunction *F,
-                                                  Type Ty) {
+static SubstitutionMap getSingleSubstitutionMap(SILFunction *F, Type Ty) {
   return SubstitutionMap::get(
-    F->getGenericEnvironment()->getGenericSignature(),
-    [&](SubstitutableType *type) { return Ty; },
-    MakeAbstractConformanceForGenericType());
+    F->getGenericEnvironment()->getGenericSignature(), Ty,
+    LookUpConformanceInModule());
 }
 
 void EagerDispatch::emitIsTrivialCheck(SILBasicBlock *FailedTypeCheckBB,
@@ -508,7 +530,7 @@ void EagerDispatch::emitIsTrivialCheck(SILBasicBlock *FailedTypeCheckBB,
                                        LayoutConstraint Layout) {
   auto &Ctx = Builder.getASTContext();
   // Instantiate a thick metatype for T.Type
-  auto ContextTy = GenericFunc->mapTypeIntoContext(ParamTy);
+  auto ContextTy = GenericFunc->mapTypeIntoEnvironment(ParamTy);
   auto GenericMT = Builder.createMetatype(
       Loc, getThickMetatypeType(ContextTy->getCanonicalType()));
   auto BoolTy = SILType::getBuiltinIntegerType(1, Ctx);
@@ -533,7 +555,7 @@ void EagerDispatch::emitTrivialAndSizeCheck(SILBasicBlock *FailedTypeCheckBB,
   }
   auto &Ctx = Builder.getASTContext();
   // Instantiate a thick metatype for T.Type
-  auto ContextTy = GenericFunc->mapTypeIntoContext(ParamTy);
+  auto ContextTy = GenericFunc->mapTypeIntoEnvironment(ParamTy);
   auto GenericMT = Builder.createMetatype(
     Loc, getThickMetatypeType(ContextTy->getCanonicalType()));
 
@@ -544,7 +566,9 @@ void EagerDispatch::emitTrivialAndSizeCheck(SILBasicBlock *FailedTypeCheckBB,
                                          WordTy, SubMap, { GenericMT });
   auto LayoutSize =
       Builder.createIntegerLiteral(Loc, WordTy, Layout->getTrivialSizeInBytes());
-  const char *CmpOpName = Layout->isFixedSizeTrivial() ? "cmp_eq" : "cmp_le";
+  // Use cmp_ule for non LayoutConstraintKind::TrivialOfExactSize constraints,
+  // since the operands are non-negative Word sizes.
+  const char *CmpOpName = Layout->isFixedSizeTrivial() ? "cmp_eq" : "cmp_ule";
   auto Cmp =
     Builder.createBuiltinBinaryFunction(Loc, CmpOpName, WordTy,
                                         BoolTy,
@@ -570,7 +594,7 @@ void EagerDispatch::emitRefCountedObjectCheck(SILBasicBlock *FailedTypeCheckBB,
                                               LayoutConstraint Layout) {
   auto &Ctx = Builder.getASTContext();
   // Instantiate a thick metatype for T.Type
-  auto ContextTy = GenericFunc->mapTypeIntoContext(ParamTy);
+  auto ContextTy = GenericFunc->mapTypeIntoEnvironment(ParamTy);
   auto GenericMT = Builder.createMetatype(
     Loc, getThickMetatypeType(ContextTy->getCanonicalType()));
 
@@ -633,8 +657,9 @@ void EagerDispatch::emitRefCountedObjectCheck(SILBasicBlock *FailedTypeCheckBB,
 SILValue EagerDispatch::emitArgumentCast(CanSILFunctionType CalleeSubstFnTy,
                                          SILFunctionArgument *OrigArg,
                                          unsigned Idx) {
-  SILFunctionConventions substConv(CalleeSubstFnTy,
-                                   Builder.getModule());
+  SILFunctionConventions substConv(
+      CalleeSubstFnTy,
+      SILAddressConventions::forFunction(Builder.getFunction()));
   auto CastTy =
       substConv.getSILArgumentType(Idx, Builder.getTypeExpansionContext());
   assert(CastTy.isAddress()
@@ -752,9 +777,14 @@ SILValue EagerDispatch::emitArgumentConversion(
 namespace {
 class EagerSpecializerTransform : public SILFunctionTransform {
   const bool onlyCreatePrespecializations;
+  /// Only create the specialized bodies of `@specialized(exported: true)`
+  /// attributes, for Embedded Swift.
+  const bool onlyExportedSpecialized;
 public:
-  EagerSpecializerTransform(bool onlyPrespecialize)
-      : onlyCreatePrespecializations(onlyPrespecialize) {}
+  EagerSpecializerTransform(bool onlyPrespecialize,
+                            bool onlyExportedSpecialized = false)
+      : onlyCreatePrespecializations(onlyPrespecialize),
+        onlyExportedSpecialized(onlyExportedSpecialized) {}
 
   void run() override;
 
@@ -803,9 +833,26 @@ static SILFunction *eagerSpecialize(SILOptFunctionBuilder &FuncBuilder,
   return NewFunc;
 }
 
+/// Whether this module creates the exported body that \p SA asks for, for
+/// \p F of another module (see SILGenModule::prepareExportedSpecialization).
+static bool createsImportedSpecialization(SILFunction &F,
+                                          const SILSpecializeAttr *SA) {
+  return SA->isExported() &&
+         F.getModule().createsExportedSpecializationOfImportedFunction(
+             Mangle::GenericSpecializationMangler::manglePrespecialization(
+                 F.getASTContext(), F.getName().str(),
+                 F.getLoweredFunctionType()->getInvocationGenericSignature(),
+                 SA->getSpecializedSignature()));
+}
+
 /// Run the pass.
 void EagerSpecializerTransform::run() {
   if (!EagerSpecializeFlag)
+    return;
+
+  if (onlyExportedSpecialized &&
+      !getFunction()->getASTContext().LangOpts.hasFeature(
+          Feature::ExtendedSpecializedAttribute))
     return;
 
   SILOptFunctionBuilder FuncBuilder(*this);
@@ -819,8 +866,10 @@ void EagerSpecializerTransform::run() {
     return;
   }
 
-  // Only specialize functions in their home module.
-  if (F.isExternalDeclaration() || F.isAvailableExternally())
+  // Only specialize functions in their home module, except another module's
+  // function whose exported specialized bodies this module creates: don't skip
+  // available-externally functions up front, and filter their attributes below.
+  if (F.isExternalDeclaration())
     return;
 
   if (F.isDynamicallyReplaceable())
@@ -842,6 +891,17 @@ void EagerSpecializerTransform::run() {
   bool onlyCreatePrespecializations = this->onlyCreatePrespecializations;
 
   for (auto *SA : F.getSpecializeAttrs()) {
+    // Keep the attribute if it asks for:
+    // - in the Embedded variant of this pass, an exported '@specialized' body,
+    // - for another module's function, an exported body that this module
+    //   creates (see SILGenModule::prepareExportedSpecialization).
+    if ((onlyExportedSpecialized &&
+         !(SA->isExported() && SA->isSpecializedSpelling())) ||
+        (F.isAvailableExternally() && !createsImportedSpecialization(F, SA))) {
+      SpecializedFuncs.push_back(nullptr);
+      ReInfoVec.emplace_back(ReabstractionInfo(F.getModule()));
+      continue;
+    }
     if (onlyCreatePrespecializations && !SA->isExported()) {
       attrsToRemove.push_back(SA);
       continue;
@@ -858,11 +918,13 @@ void EagerSpecializerTransform::run() {
         assert(success);
       }
       onlyCreatePrespecializations = true;
-    } else if (targetFunc->getLinkage() == SILLinkage::Shared) {
+    } else if (targetFunc->getLinkage() == SILLinkage::Shared &&
+               !F.isAvailableExternally()) {
       // We have `shared` linkage if we deserialize a public serialized
       // function.
       // That means we are loading it from another module. In this case, we
-      // don't want to create a pre-specialization.
+      // don't want to create a pre-specialization, unless this module creates
+      // it.
       SpecializedFuncs.push_back(nullptr);
       ReInfoVec.emplace_back(ReabstractionInfo(F.getModule()));
       continue;
@@ -870,13 +932,25 @@ void EagerSpecializerTransform::run() {
     ReInfoVec.emplace_back(FuncBuilder.getModule().getSwiftModule(),
                            FuncBuilder.getModule().isWholeModule(), targetFunc,
                            SA->getSpecializedSignature(), SA->isExported());
+    unsigned numNewFunctions = newFunctions.size();
     auto *NewFunc = eagerSpecialize(FuncBuilder, targetFunc, *SA,
                                     ReInfoVec.back(), newFunctions);
-    SpecializedFuncs.push_back(
-        (onlyCreatePrespecializations ||
-         SA->isExported() /*currently we don't handle coroutines in emitDispatchTo*/)
-            ? nullptr
-            : NewFunc);
+    // The function the generic body gets a fast path to, if any.
+    // None if the pass isn't asked to add fast paths.
+    if (!onlyCreatePrespecializations &&
+        // A non-exported attribute, or an exported one only:
+        (!SA->isExported() ||
+         // - for '@specialized', not '@_specialize',
+         (SA->isSpecializedSpelling() &&
+          // - not a coroutine, which emitDispatchTo doesn't handle,
+          !F.getLoweredFunctionType()->isCoroutine() &&
+          // - grew => created now (to avoid adding the same fast path more
+          //   than once, e.g. if this pass runs again on F, as an exported
+          //   attribute isn't removed after specializing)
+          newFunctions.size() > numNewFunctions)))
+      SpecializedFuncs.push_back(NewFunc);
+    else
+      SpecializedFuncs.push_back(nullptr);
     if (!SA->isExported())
       attrsToRemove.push_back(SA);
   }
@@ -900,6 +974,12 @@ void EagerSpecializerTransform::run() {
   // calls and branches.
   if (Changed) {
     invalidateAnalysis(SILAnalysis::InvalidationKind::FunctionBody);
+
+    removeUnreachableBlocks(F);
+    if (F.needBreakInfiniteLoops())
+      breakInfiniteLoops(getPassManager(), &F);
+    if (F.needCompleteLifetimes())
+      completeAllLifetimes(getPassManager(), &F);
   }
 
   // As specializations are created, the non-exported attributes should be
@@ -923,4 +1003,9 @@ SILTransform *swift::createEagerSpecializer() {
 
 SILTransform *swift::createOnonePrespecializations() {
   return new EagerSpecializerTransform(true /*onlyCreatePrespecializations*/);
+}
+
+SILTransform *swift::createEmbeddedExportedPrespecializations() {
+  return new EagerSpecializerTransform(true /*onlyCreatePrespecializations*/,
+                                       true /*onlyExportedSpecialized*/);
 }

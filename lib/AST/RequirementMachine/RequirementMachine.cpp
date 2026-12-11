@@ -102,12 +102,12 @@
 //               |
 //               v
 //   /------------------------------------------------------------------------\
-//  |                      Complete RequirementMachine                         |
-//  |                                                 +------ optional ----+   |
-//  |  /-------------------------\   /-------------\  |  /--------------\  |   |
-//  | |  Confluent RewriteSystem  | |  PropertyMap  | | |  RewriteLoops  | |   |
-//  |  \-------------------------/   \-------------/  |  \--------------/  |   |
-//  |                                                 +--------------------+   |
+//  |                      Complete RequirementMachine                        |
+//  |                                                +------ optional ----+   |
+//  |  /------------------------\   /-------------\  |  /--------------\  |   |
+//  | |  Complete RewriteSystem  | |  PropertyMap  | | |  RewriteLoops  | |   |
+//  |  \------------------------/   \-------------/  |  \--------------/  |   |
+//  |                                                +--------------------+   |
 //   \------------------------------------------------------------------------/
 //
 //
@@ -222,48 +222,6 @@ RequirementMachine::RequirementMachine(RewriteContext &ctx)
 
 RequirementMachine::~RequirementMachine() {}
 
-/// Checks the result of a completion in a context where we can't diagnose
-/// failure, either when building a rewrite system from an existing
-/// minimal signature (which should have been checked when it was
-/// minimized) or from AbstractGenericSignatureRequest (where failure
-/// is fatal).
-void RequirementMachine::checkCompletionResult(CompletionResult result) const {
-  switch (result) {
-  case CompletionResult::Success:
-    break;
-
-  case CompletionResult::MaxRuleCount:
-    ABORT([&](auto &out) {
-      out << "Rewrite system exceeded maximum rule count\n";
-      dump(out);
-    });
-
-  case CompletionResult::MaxRuleLength:
-    ABORT([&](auto &out) {
-      out << "Rewrite system exceeded rule length limit\n";
-      dump(out);
-    });
-
-  case CompletionResult::MaxConcreteNesting:
-    ABORT([&](auto &out) {
-      out << "Rewrite system exceeded concrete type nesting depth limit\n";
-      dump(out);
-    });
-
-  case CompletionResult::MaxConcreteSize:
-    ABORT([&](auto &out) {
-      out << "Rewrite system exceeded concrete type size limit\n";
-      dump(out);
-    });
-
-  case CompletionResult::MaxTypeDifferences:
-    ABORT([&](auto &out) {
-      out << "Rewrite system exceeded concrete type difference limit\n";
-      dump(out);
-    });
-  }
-}
-
 /// Build a requirement machine for the previously-computed requirement
 /// signatures connected component of protocols.
 ///
@@ -273,7 +231,7 @@ void RequirementMachine::checkCompletionResult(CompletionResult result) const {
 /// Used by RewriteContext::getRequirementMachine(const ProtocolDecl *).
 ///
 /// Returns failure if completion fails within the configured number of steps.
-std::pair<CompletionResult, unsigned>
+std::optional<CompletionError>
 RequirementMachine::initWithProtocolSignatureRequirements(
     ArrayRef<const ProtocolDecl *> protos) {
   FrontendStatsTracer tracer(Stats, "build-rewrite-system");
@@ -289,13 +247,16 @@ RequirementMachine::initWithProtocolSignatureRequirements(
   RuleBuilder builder(Context, System.getReferencedProtocols());
   builder.initWithProtocolSignatureRequirements(protos);
 
+  // Remember if any of our upstream protocols failed to complete.
+  Failed = builder.Failed;
+
   // Add the initial set of rewrite rules to the rewrite system.
   System.initialize(/*recordLoops=*/false, protos,
                     std::move(builder.ImportedRules),
                     std::move(builder.PermanentRules),
                     std::move(builder.RequirementRules));
 
-  auto result = computeCompletion(RewriteSystem::DisallowInvalidRequirements);
+  auto result = performCompletion(RewriteSystem::DisallowInvalidRequirements);
 
   freeze();
 
@@ -317,7 +278,7 @@ RequirementMachine::initWithProtocolSignatureRequirements(
 /// Used by ASTContext::getOrCreateRequirementMachine().
 ///
 /// Returns failure if completion fails within the configured number of steps.
-std::pair<CompletionResult, unsigned>
+std::optional<CompletionError>
 RequirementMachine::initWithGenericSignature(GenericSignature sig) {
   Sig = sig;
   Params.append(sig.getGenericParams().begin(),
@@ -337,6 +298,9 @@ RequirementMachine::initWithGenericSignature(GenericSignature sig) {
   builder.initWithGenericSignature(sig.getGenericParams(),
                                    sig.getRequirements());
 
+  // Remember if any of our upstream protocols failed to complete.
+  Failed = builder.Failed;
+
   // Add the initial set of rewrite rules to the rewrite system.
   System.initialize(/*recordLoops=*/false,
                     /*protos=*/ArrayRef<const ProtocolDecl *>(),
@@ -344,7 +308,7 @@ RequirementMachine::initWithGenericSignature(GenericSignature sig) {
                     std::move(builder.PermanentRules),
                     std::move(builder.RequirementRules));
 
-  auto result = computeCompletion(RewriteSystem::DisallowInvalidRequirements);
+  auto result = performCompletion(RewriteSystem::DisallowInvalidRequirements);
 
   freeze();
 
@@ -368,7 +332,7 @@ RequirementMachine::initWithGenericSignature(GenericSignature sig) {
 /// Used by RequirementSignatureRequest.
 ///
 /// Returns failure if completion fails within the configured number of steps.
-std::pair<CompletionResult, unsigned>
+std::optional<CompletionError>
 RequirementMachine::initWithProtocolWrittenRequirements(
     ArrayRef<const ProtocolDecl *> component,
     const llvm::DenseMap<const ProtocolDecl *,
@@ -390,13 +354,16 @@ RequirementMachine::initWithProtocolWrittenRequirements(
   RuleBuilder builder(Context, System.getReferencedProtocols());
   builder.initWithProtocolWrittenRequirements(component, protos);
 
+  // Remember if any of our upstream protocols failed to complete.
+  Failed = builder.Failed;
+
   // Add the initial set of rewrite rules to the rewrite system.
   System.initialize(/*recordLoops=*/true, component,
                     std::move(builder.ImportedRules),
                     std::move(builder.PermanentRules),
                     std::move(builder.RequirementRules));
 
-  auto result = computeCompletion(RewriteSystem::AllowInvalidRequirements);
+  auto result = performCompletion(RewriteSystem::AllowInvalidRequirements);
 
   if (Dump) {
     llvm::dbgs() << "}\n";
@@ -417,7 +384,7 @@ RequirementMachine::initWithProtocolWrittenRequirements(
 /// Used by AbstractGenericSignatureRequest and InferredGenericSignatureRequest.
 ///
 /// Returns failure if completion fails within the configured number of steps.
-std::pair<CompletionResult, unsigned>
+std::optional<CompletionError>
 RequirementMachine::initWithWrittenRequirements(
     ArrayRef<GenericTypeParamType *> genericParams,
     ArrayRef<StructuralRequirement> requirements) {
@@ -437,6 +404,9 @@ RequirementMachine::initWithWrittenRequirements(
   RuleBuilder builder(Context, System.getReferencedProtocols());
   builder.initWithWrittenRequirements(genericParams, requirements);
 
+  // Remember if any of our upstream protocols failed to complete.
+  Failed = builder.Failed;
+
   // Add the initial set of rewrite rules to the rewrite system.
   System.initialize(/*recordLoops=*/true,
                     /*protos=*/ArrayRef<const ProtocolDecl *>(),
@@ -444,7 +414,7 @@ RequirementMachine::initWithWrittenRequirements(
                     std::move(builder.PermanentRules),
                     std::move(builder.RequirementRules));
 
-  auto result = computeCompletion(RewriteSystem::AllowInvalidRequirements);
+  auto result = performCompletion(RewriteSystem::AllowInvalidRequirements);
 
   if (Dump) {
     llvm::dbgs() << "}\n";
@@ -453,21 +423,22 @@ RequirementMachine::initWithWrittenRequirements(
   return result;
 }
 
-/// Attempt to obtain a confluent rewrite system by iterating the Knuth-Bendix
+/// Attempt to construct a complete rewrite system by iterating the Knuth-Bendix
 /// completion procedure together with property map construction until fixed
 /// point.
 ///
-/// Returns a pair where the first element is the status. If the status is not
-/// CompletionResult::Success, the second element of the pair is the rule ID
-/// which triggered failure.
-std::pair<CompletionResult, unsigned>
-RequirementMachine::computeCompletion(RewriteSystem::ValidityPolicy policy) {
+/// Returns std::nullopt if completion succeeds, otherwise an error value
+/// indicating which limit was hit.
+std::optional<CompletionError>
+RequirementMachine::performCompletion(RewriteSystem::ValidityPolicy policy) {
   while (true) {
     {
       unsigned ruleCount = System.getRules().size();
 
       // First, run the Knuth-Bendix algorithm to resolve overlapping rules.
-      auto result = System.performKnuthBendix(MaxRuleCount, MaxRuleLength);
+      auto error = System.performKnuthBendix(MaxRuleCount,
+                                             MaxRuleLength,
+                                             MaxTypeDifferences);
 
       unsigned rulesAdded = (System.getRules().size() - ruleCount);
 
@@ -477,8 +448,8 @@ RequirementMachine::computeCompletion(RewriteSystem::ValidityPolicy policy) {
       }
 
       // Check for failure.
-      if (result.first != CompletionResult::Success)
-        return result;
+      if (error)
+        return error;
 
       // Check invariants.
       System.verifyRewriteRules(policy);
@@ -490,7 +461,17 @@ RequirementMachine::computeCompletion(RewriteSystem::ValidityPolicy policy) {
       // Build the property map, which also performs concrete term
       // unification; if this added any new rules, run the completion
       // procedure again.
-      Map.buildPropertyMap();
+      Map.buildPropertyMap(MaxTypeDifferences);
+
+      if (System.getLocalRules().size() > MaxRuleCount) {
+        return System.makeErrorResult(CompletionError::MaxRuleCount,
+                                      System.getRules().size() - 1);
+      }
+
+      if (System.getTypeDifferenceCount() > MaxTypeDifferences) {
+        return System.makeErrorResult(CompletionError::MaxTypeDifferences,
+                                      System.getRules().size() - 1);
+      }
 
       unsigned rulesAdded = (System.getRules().size() - ruleCount);
 
@@ -507,28 +488,18 @@ RequirementMachine::computeCompletion(RewriteSystem::ValidityPolicy policy) {
       for (unsigned i = 0; i < rulesAdded; ++i) {
         const auto &newRule = System.getRule(ruleCount + i);
         if (newRule.getDepth() > MaxRuleLength + System.getLongestInitialRule()) {
-          return std::make_pair(CompletionResult::MaxRuleLength,
-                                ruleCount + i);
+          return System.makeErrorResult(CompletionError::MaxRuleLength,
+                                        ruleCount + i);
         }
         auto nestingAndSize = newRule.getNestingAndSize();
         if (nestingAndSize.first > MaxConcreteNesting + System.getMaxNestingOfInitialRule()) {
-          return std::make_pair(CompletionResult::MaxConcreteNesting,
-                                ruleCount + i);
+          return System.makeErrorResult(CompletionError::MaxConcreteNesting,
+                                        ruleCount + i);
         }
         if (nestingAndSize.second > MaxConcreteSize + System.getMaxSizeOfInitialRule()) {
-          return std::make_pair(CompletionResult::MaxConcreteSize,
-                                ruleCount + i);
+          return System.makeErrorResult(CompletionError::MaxConcreteSize,
+                                        ruleCount + i);
         }
-      }
-
-      if (System.getLocalRules().size() > MaxRuleCount) {
-        return std::make_pair(CompletionResult::MaxRuleCount,
-                              System.getRules().size() - 1);
-      }
-
-      if (System.getTypeDifferenceCount() > MaxTypeDifferences) {
-        return std::make_pair(CompletionResult::MaxTypeDifferences,
-                              System.getRules().size() - 1);
       }
     }
   }
@@ -540,7 +511,7 @@ RequirementMachine::computeCompletion(RewriteSystem::ValidityPolicy policy) {
   ASSERT(!Complete);
   Complete = true;
 
-  return std::make_pair(CompletionResult::Success, 0);
+  return std::nullopt;
 }
 
 /// Transitions into a "frozen" state, where the requirement machine is now
@@ -551,10 +522,6 @@ void RequirementMachine::freeze() {
 
 ArrayRef<Rule> RequirementMachine::getLocalRules() const {
   return System.getLocalRules();
-}
-
-bool RequirementMachine::isComplete() const {
-  return Complete;
 }
 
 GenericSignatureErrors RequirementMachine::getErrors() const {

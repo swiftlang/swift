@@ -39,7 +39,8 @@ protocol AddressUseVisitor {
   mutating func projectedAddressUse(of operand: Operand, into value: Value)
     -> WalkResult
 
-  /// An access scope: begin_access, begin_apply, load_borrow.
+  /// An access scope: begin_access, begin_apply, load_borrow, store_borrow, or the address self of a borrow accessor
+  /// with a guaranteed result.
   mutating func scopedAddressUse(of operand: Operand) -> WalkResult
 
   /// end_access, end_apply, abort_apply, end_borrow.
@@ -74,7 +75,8 @@ protocol AddressUseVisitor {
   mutating func dependentAddressUse(of operand: Operand, dependentValue value: Value) -> WalkResult
 
   /// A dependent `address` whose lifetime depends on the in-memory value at `address`.
-  /// e.g. `mark_dependence_addr %address on %operand`
+  /// e.g. `mark_dependence_addr %address on %operand`, or the address result of a borrow or mutate accessor with an
+  /// address self `%operand`.
   mutating func dependentAddressUse(of operand: Operand, dependentAddress address: Value) -> WalkResult
 
   /// A pointer escape may propagate the address beyond the current instruction.
@@ -101,6 +103,14 @@ extension AddressUseVisitor {
     case let pai as PartialApplyInst where !pai.mayEscape:
       return dependentAddressUse(of: operand, dependentValue: pai)
 
+    case let iba as InitBorrowAddrInst where iba.borrow == operand.value:
+      // Initialize the Builtin.Borrow with operand.
+      return leafAddressUse(of: operand)
+
+    case let iba as InitBorrowAddrInst where iba.referent == operand.value:
+      // Store a new Builtin.Borrow value that depends on 'referent'.
+      return dependentAddressUse(of: operand, dependentAddress: iba.borrow)
+
     case let pai as PartialApplyInst where pai.mayEscape:
       return escapingAddressUse(of: operand)
 
@@ -108,24 +118,36 @@ extension AddressUseVisitor {
       return escapingAddressUse(of: operand)
 
     case is StructElementAddrInst, is TupleElementAddrInst,
-         is IndexAddrInst, is TailAddrInst, is TuplePackElementAddrInst, 
-         is InitEnumDataAddrInst, is UncheckedTakeEnumDataAddrInst,
+         is IndexAddrInst, is TailAddrInst, is TuplePackElementAddrInst, is VectorBaseAddrInst,
+         is InitEnumDataAddrInst,
          is InitExistentialAddrInst, is OpenExistentialAddrInst,
          is ProjectBlockStorageInst, is UncheckedAddrCastInst,
          is MarkUninitializedInst, is DropDeinitInst,
          is CopyableToMoveOnlyWrapperAddrInst,
          is MoveOnlyWrapperToCopyableAddrInst,
+         is DereferenceBorrowAddrInst,
          is MarkUnresolvedNonCopyableValueInst:
       let svi = operand.instruction as! SingleValueInstruction
       return projectedAddressUse(of: operand, into: svi)
 
+    case let ueda as UncheckedEnumDataAddrInstBase where ueda.enum == operand.value:
+      return projectedAddressUse(of: operand, into: ueda)
+
     case let apply as FullApplySite:
+      if let apply = apply as? ApplyInst {
+        if let selfAddress = apply.selfAddressOfGuaranteedBorrowAccessorResult, selfAddress == operand.value {
+          return scopedAddressUse(of: operand)
+        }
+        if let selfAddress = apply.selfAddressOfBorrowMutateAccessorAddressResult, selfAddress == operand.value {
+          return dependentAddressUse(of: operand, dependentAddress: apply)
+        }
+      }
       return appliedAddressUse(of: operand, by: apply)
 
     case is SwitchEnumAddrInst, is CheckedCastAddrBranchInst,
          is SelectEnumAddrInst, is InjectEnumAddrInst,
          is StoreInst, is StoreUnownedInst, is StoreWeakInst,
-         is AssignInst, is AssignByWrapperInst, is AssignOrInitInst,
+         is AssignInst, is AssignOrInitInst,
          is TupleAddrConstructorInst, is InitBlockStorageHeaderInst,
          is RetainValueAddrInst, is ReleaseValueAddrInst,
          is DestroyAddrInst, is DeallocStackInst, 
@@ -139,7 +161,12 @@ extension AddressUseVisitor {
       let svi = operand.instruction as! SingleValueInstruction
       return loadedAddressUse(of: operand, intoValue: svi)
 
-    case is YieldInst:
+    case is YieldInst,
+    // Return should only occur in a borrow or inout accessor, in which case the
+    // returned address should be structurally used as if it were a projected
+    // use in the caller, even though there is no code here in the callee to
+    // formally end the access.
+         is ReturnInst, is ReturnBorrowInst:
       return yieldedAddressUse(of: operand)
 
     case let sdai as SourceDestAddrInstruction
@@ -154,8 +181,9 @@ extension AddressUseVisitor {
       switch builtin.id {
       // Builtins that cannot load a nontrivial value.
       case .TSanInoutAccess, .ResumeThrowingContinuationReturning,
-           .ResumeNonThrowingContinuationReturning, .GenericAdd,
-           .GenericFAdd, .GenericAnd, .GenericAShr, .GenericLShr, .GenericOr,
+           .ResumeNonThrowingContinuationReturning, .GetSplitContinuationAddr,
+           .InitializeContinuationResult, .InitializeContinuationUnboxedError,
+           .GenericAdd, .GenericFAdd, .GenericAnd, .GenericAShr, .GenericLShr, .GenericOr,
            .GenericFDiv, .GenericMul, .GenericFMul, .GenericSDiv,
            .GenericExactSDiv, .GenericShl, .GenericSRem, .GenericSub,
            .GenericFSub, .GenericUDiv, .GenericExactUDiv, .GenericURem,
@@ -279,7 +307,7 @@ extension AccessBase {
     default:
       return nil
     }
-    return AddressInitializationWalker.findSingleInitializer(ofAddress: baseAddr, context: context)
+    return AddressInitializationWalker.findSingleInitializer(ofAddress: baseAddr, requireFullyAssigned: .value, context)
   }
 }
 
@@ -311,6 +339,8 @@ extension AccessBase {
 // modification of memory.
 struct AddressInitializationWalker: AddressDefUseWalker, AddressUseVisitor {
   let baseAddress: Value
+  let requireFullyAssigned: IsFullyAssigned
+  let onRead: WalkResult
   let context: any Context
 
   var walkDownCache = WalkerCache<SmallProjectionPath>()
@@ -318,18 +348,22 @@ struct AddressInitializationWalker: AddressDefUseWalker, AddressUseVisitor {
   var isProjected = false
   var initializer: AccessBase.Initializer?
 
-  static func findSingleInitializer(ofAddress baseAddr: Value, context: some Context)
+  static func findSingleInitializer(ofAddress baseAddr: Value, requireFullyAssigned: IsFullyAssigned,
+                                    allowRead: Bool = true, _ context: some Context)
     -> AccessBase.Initializer? {
 
-    var walker = AddressInitializationWalker(baseAddress: baseAddr, context)
+    var walker = AddressInitializationWalker(baseAddress: baseAddr, requireFullyAssigned, allowRead: allowRead, context)
     if walker.walkDownUses(ofAddress: baseAddr, path: SmallProjectionPath()) == .abortWalk {
       return nil
     }
     return walker.initializer
   }
 
-  private init(baseAddress: Value, _ context: some Context) {
+  private init(baseAddress: Value, _ requireFullyAssigned: IsFullyAssigned, allowRead: Bool, _ context: some Context) {
+    assert(requireFullyAssigned != .no)
     self.baseAddress = baseAddress
+    self.requireFullyAssigned = requireFullyAssigned
+    self.onRead = allowRead ? .continueWalk : .abortWalk
     self.context = context
     if let arg = baseAddress as? FunctionArgument {
       assert(!arg.convention.isIndirectIn, "@in arguments cannot be initialized")
@@ -387,12 +421,26 @@ extension AddressInitializationWalker {
     // FIXME: check mayWriteToMemory but ignore non-stores. Currently,
     // stores should all be checked my isAddressInitialization, but
     // this is not robust.
-    return .continueWalk
+    return onRead
   }
 
   mutating func appliedAddressUse(of operand: Operand, by apply: FullApplySite)
     -> WalkResult {
-    if operand.isAddressInitialization {
+    switch apply.fullyAssigns(operand: operand) {
+    case .no:
+      if onRead == .abortWalk {
+        return .abortWalk
+      }
+      break
+    case .lifetime:
+      if onRead == .abortWalk {
+        return .abortWalk
+      }
+      if requireFullyAssigned == .value  {
+        break
+      }
+      fallthrough
+    case .value:
       return setInitializer(instruction: operand.instruction)
     }
     guard let convention = apply.convention(of: operand) else {
@@ -403,26 +451,26 @@ extension AddressInitializationWalker {
 
   mutating func loadedAddressUse(of operand: Operand, intoValue value: Value)
     -> WalkResult {
-    return .continueWalk
+    return onRead
   }
 
   mutating func loadedAddressUse(of operand: Operand, intoAddress address: Operand)
     -> WalkResult {
-    return .continueWalk
+    return onRead
   }
 
   mutating func yieldedAddressUse(of operand: Operand) -> WalkResult {
     // An inout yield is a partial write. Initialization via coroutine is not supported, so we assume a prior
     // initialization must dominate the yield.
-    return .continueWalk
+    return onRead
   }
 
   mutating func dependentAddressUse(of operand: Operand, dependentValue value: Value) -> WalkResult {
-    return .continueWalk
+    return onRead
   }
 
   mutating func dependentAddressUse(of operand: Operand, dependentAddress address: Value) -> WalkResult {
-    return .continueWalk
+    return onRead
   }
 
   mutating func escapingAddressUse(of operand: Operand) -> WalkResult {
@@ -544,7 +592,7 @@ enum AddressOwnershipLiveRange : CustomStringConvertible {
       }
     case .storeBorrow(let sb):
       return computeValueLiveRange(of: sb.source, context)
-    case .pointer, .index, .unidentified:
+    case .pointer, .borrowMutateAccessor, .index, .unidentified:
       return nil
     }
   }
@@ -629,7 +677,7 @@ extension AddressOwnershipLiveRange {
     var reachableUses = Stack<LocalVariableAccess>(context)
     defer { reachableUses.deinitialize() }
 
-    localReachability.gatherKnownLifetimeUses(from: assignment, in: &reachableUses)
+    localReachability.gatherKnownLivenessUses(from: assignment, in: &reachableUses)
 
     let assignmentInst = assignment.instruction ?? allocation.parentFunction.entryBlock.instructions.first!
     var range = InstructionRange(begin: assignmentInst, context)
@@ -648,12 +696,10 @@ extension AddressOwnershipLiveRange {
 let addressOwnershipLiveRangeTest = FunctionTest("address_ownership_live_range") {
   function, arguments, context in
   let address = arguments.takeValue()
+  let begin = arguments.takeInstruction()
   print("Address: \(address)")
   print("Base: \(address.accessBase)")
-  let begin = address.definingInstructionOrTerminator ?? {
-    assert(address is FunctionArgument)
-    return function.instructions.first!
-  }()
+  print("Begin: \(begin)")
   let localReachabilityCache = LocalVariableReachabilityCache()
   guard var ownershipRange = AddressOwnershipLiveRange.compute(for: address, at: begin,
                                                                localReachabilityCache, context) else {

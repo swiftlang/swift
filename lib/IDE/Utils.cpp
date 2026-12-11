@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2014 - 2017 Apple Inc. and the Swift project authors
+// Copyright (c) 2014 - 2025 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -11,8 +11,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift/IDE/Utils.h"
+#include "swift/AST/Module.h"
 #include "swift/AST/SourceFile.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/Edit.h"
 #include "swift/Basic/Platform.h"
 #include "swift/Basic/SourceManager.h"
@@ -20,11 +20,9 @@
 #include "swift/Parse/Parser.h"
 #include "swift/Subsystems.h"
 #include "clang/AST/ASTContext.h"
-#include "clang/Rewrite/Core/RewriteBuffer.h"
+#include "llvm/ADT/RewriteBuffer.h"
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/Support/Compiler.h"
 #include "llvm/Support/MemoryBuffer.h"
-#include "llvm/Support/Path.h"
 
 using namespace swift;
 using namespace ide;
@@ -550,7 +548,8 @@ static ArrayRef<const char *> getDeviceOnlyModuleList() {
 
 void ide::collectModuleNames(StringRef SDKPath,
                                std::vector<std::string> &Modules) {
-  std::string SDKName = getSDKName(SDKPath);
+  std::string SDKName =
+      getSDKName(SDKPath, *llvm::vfs::createPhysicalFileSystem());
   std::string lowerSDKName = StringRef(SDKName).lower();
   bool isOSXSDK = StringRef(lowerSDKName).contains("macosx");
   bool isDeviceOnly = StringRef(lowerSDKName).contains("iphoneos");
@@ -627,10 +626,10 @@ remove(SourceManager &SM, CharSourceRange Range) {
 
 /// Given the expanded code for a particular macro, perform whitespace
 /// adjustments to make the refactoring more suitable for inline insertion.
-static StringRef
-adjustMacroExpansionWhitespace(GeneratedSourceInfo::Kind kind,
-                               StringRef expandedCode,
-                               llvm::SmallString<64> &scratch) {
+static StringRef adjustMacroExpansionWhitespace(GeneratedSourceInfo::Kind kind,
+                                                StringRef expandedCode,
+                                                llvm::SmallString<64> &scratch,
+                                                SourceFile *originalFile) {
   scratch.clear();
 
   switch (kind) {
@@ -662,8 +661,19 @@ adjustMacroExpansionWhitespace(GeneratedSourceInfo::Kind kind,
   case GeneratedSourceInfo::PrettyPrinted:
   case GeneratedSourceInfo::DefaultArgument:
   case GeneratedSourceInfo::AttributeFromClang:
+  case GeneratedSourceInfo::SyntheticMacro:
+    // If inside a macro expansion from a synthetic macro, add a leading
+    // new line so that consecutive buffers do not end/start on the same line,
+    // and the first buffer is not on the same line as the conformance context's
+    // braces.
+    if (originalFile && originalFile->Kind == SourceFileKind::SyntheticMacro) {
+      scratch += "\n";
+      scratch += expandedCode;
+      return scratch;
+    }
     return expandedCode;
   }
+  llvm_unreachable("covered switch");
 }
 
 void swift::ide::SourceEditConsumer::acceptMacroExpansionBuffer(
@@ -681,11 +691,6 @@ void swift::ide::SourceEditConsumer::acceptMacroExpansionBuffer(
       rewrittenBuffer.empty())
     return;
 
-  SmallString<64> scratchBuffer;
-  if (adjustExpansion) {
-    rewrittenBuffer = adjustMacroExpansionWhitespace(
-        generatedInfo->kind, rewrittenBuffer, scratchBuffer);
-  }
 
   // `containingFile` is the file of the actual expansion site, where as
   // `originalFile` is the possibly enclosing buffer. Concretely:
@@ -709,6 +714,24 @@ void swift::ide::SourceEditConsumer::acceptMacroExpansionBuffer(
   SourceFile *originalFile =
       containingSF->getParentModule()->getSourceFileContainingLocation(
           originalSourceRange.getStart());
+
+  SmallString<64> scratchBuffer;
+  if (adjustExpansion) {
+    rewrittenBuffer = adjustMacroExpansionWhitespace(
+        generatedInfo->kind, rewrittenBuffer, scratchBuffer, originalFile);
+  }
+
+  if (originalFile && originalFile->Kind == SourceFileKind::SyntheticMacro) {
+    auto derivationInfo =
+        SM.getGeneratedSourceInfo(originalFile->getBufferID());
+    // The derivation buffer is anchored at the conformance context's opening
+    // brace.
+    auto memberListStart = Lexer::getLocForEndOfToken(
+        SM, derivationInfo->originalSourceRange.getStart());
+    originalSourceRange = CharSourceRange(memberListStart, 0);
+    originalFile = originalFile->getEnclosingSourceFile();
+  }
+
   StringRef originalPath;
   if (containingSF->getBufferID() != originalFile->getBufferID()) {
     originalPath = SM.getIdentifierForBuffer(originalFile->getBufferID());
@@ -782,11 +805,11 @@ accept(SourceManager &SM, RegionType Type, ArrayRef<Replacement> Replacements) {
 namespace {
 class ClangFileRewriterHelper {
   unsigned InterestedId;
-  clang::RewriteBuffer RewriteBuf;
+  llvm::RewriteBuffer RewriteBuf;
   bool HasChange;
   llvm::raw_ostream &OS;
 
-  void removeCommentLines(clang::RewriteBuffer &Buffer, StringRef Input,
+  void removeCommentLines(llvm::RewriteBuffer &Buffer, StringRef Input,
                           StringRef LineHeader) {
     size_t Pos = 0;
     while (true) {
@@ -986,12 +1009,12 @@ Expr *swift::ide::getBase(ArrayRef<Expr *> ExprStack) {
   }
   Expr *Base = nullptr;
 
-  if (auto DSE = dyn_cast_or_null<DotSyntaxCallExpr>(ParentE))
+  // Check the current expression first: a member or subscript reference can
+  // itself be the base of a parent call, like `foo.prop` in `foo.prop.map()`.
+  if (auto LE = dyn_cast<LookupExpr>(CurrentE))
+    Base = LE->getBase();
+  else if (auto DSE = dyn_cast_or_null<DotSyntaxCallExpr>(ParentE))
     Base = DSE->getBase();
-  else if (auto MRE = dyn_cast<MemberRefExpr>(CurrentE))
-    Base = MRE->getBase();
-  else if (auto SE = dyn_cast<SubscriptExpr>(CurrentE))
-    Base = SE->getBase();
 
   // Look through curry thunks
   if (auto ACE = dyn_cast_or_null<AutoClosureExpr>(Base))
@@ -1045,10 +1068,26 @@ bool swift::ide::isDeclOverridable(ValueDecl *D) {
   return true;
 }
 
-bool swift::ide::isDynamicRef(Expr *Base, ValueDecl *D, llvm::function_ref<Type(Expr *)> getType) {
-  if (!isDeclOverridable(D))
-    return false;
+/// Strips the base type of a member reference down to the type whose members
+/// are being looked up, looking through metatypes, `Self`, and opened
+/// existentials.
+static Type getReceiverInstanceType(Type BaseTy) {
+  if (!BaseTy)
+    return Type();
 
+  BaseTy = BaseTy->getWithoutSpecifierType();
+  BaseTy = BaseTy->getMetatypeInstanceType();
+  if (auto SelfT = BaseTy->getAs<DynamicSelfType>())
+    BaseTy = SelfT->getSelfType();
+
+  // TODO: Handle generics and composed protocols
+  if (auto OpenedTy = BaseTy->getAs<ExistentialArchetypeType>())
+    BaseTy = OpenedTy->getExistentialType();
+
+  return BaseTy;
+}
+
+bool swift::ide::isDynamicRef(Expr *Base, ValueDecl *D, llvm::function_ref<Type(Expr *)> getType) {
   Base = Base->getSemanticsProvidingExpr();
 
   // super.method()
@@ -1064,12 +1103,23 @@ bool swift::ide::isDynamicRef(Expr *Base, ValueDecl *D, llvm::function_ref<Type(
   if (isa<TypeExpr>(Base))
     return false;
 
+  // Members looked up on `AnyObject` or `AnyObject.Type` are always dispatched
+  // dynamically, even if the declaration found by lookup is final or static:
+  // it is only one of possibly many unrelated declarations with that selector.
+  if (auto ReceiverTy = getReceiverInstanceType(getType(Base))) {
+    if (ReceiverTy->isAnyObject())
+      return true;
+  }
+
+  if (!isDeclOverridable(D))
+    return false;
+
   // `type(of: foo).staticOrClassMethod()`. A static method may be "dynamic"
   // here, but not if the instance type is a struct/enum.
   if (auto IT = getType(Base)->getAs<MetatypeType>()) {
     auto InstanceType = IT->getInstanceType();
-    if (InstanceType->getStructOrBoundGenericStruct() ||
-        InstanceType->getEnumOrBoundGenericEnum())
+    if (InstanceType->getStructDecl() ||
+        InstanceType->getEnumDecl())
       return false;
   }
 
@@ -1078,20 +1128,9 @@ bool swift::ide::isDynamicRef(Expr *Base, ValueDecl *D, llvm::function_ref<Type(
 
 void swift::ide::getReceiverType(Expr *Base,
                                  SmallVectorImpl<NominalTypeDecl *> &Types) {
-  Type ReceiverTy = Base->getType();
+  Type ReceiverTy = getReceiverInstanceType(Base->getType());
   if (!ReceiverTy)
     return;
-
-  ReceiverTy = ReceiverTy->getWithoutSpecifierType();
-  ReceiverTy = ReceiverTy->getMetatypeInstanceType();
-  if (auto SelfT = ReceiverTy->getAs<DynamicSelfType>())
-    ReceiverTy = SelfT->getSelfType();
-
-  // TODO: Handle generics and composed protocols
-  if (auto OpenedTy = ReceiverTy->getAs<ExistentialArchetypeType>()) {
-    assert(OpenedTy->isRoot());
-    ReceiverTy = OpenedTy->getExistentialType();
-  }
 
   if (auto TyD = ReceiverTy->getAnyNominal()) {
     Types.push_back(TyD);
@@ -1105,28 +1144,22 @@ extern "C" {
 /// - Parameters:
 ///   - sourceFilePtr: A pointer to an `ExportedSourceFile`, used to access the
 ///     syntax tree
-///   - locations: Pointer to a buffer of `BridgedSourceLoc` that should be
+///   - locations: Pointer to a buffer of `SourceLoc` that should be
 ///     resolved by the name matcher.
 ///   - locationsCount: Number of elements in `locations`.
 /// - Returns: The opaque value of a `BridgedResolvedLocVector`.
 void *swift_SwiftIDEUtilsBridging_runNameMatcher(const void *sourceFilePtr,
-                                                 BridgedSourceLoc *locations,
+                                                 const SourceLoc *locations,
                                                  size_t locationsCount);
 }
 
 std::vector<ResolvedLoc>
 swift::ide::runNameMatcher(const SourceFile &sourceFile,
                            ArrayRef<SourceLoc> locations) {
-  std::vector<BridgedSourceLoc> bridgedUnresolvedLocs;
-  bridgedUnresolvedLocs.reserve(locations.size());
-  for (SourceLoc loc : locations) {
-    bridgedUnresolvedLocs.push_back(BridgedSourceLoc(loc));
-  }
-
   BridgedResolvedLocVector bridgedResolvedLocs =
       swift_SwiftIDEUtilsBridging_runNameMatcher(
-          sourceFile.getExportedSourceFile(), bridgedUnresolvedLocs.data(),
-          bridgedUnresolvedLocs.size());
+          sourceFile.getExportedSourceFile(), locations.data(),
+          locations.size());
   return bridgedResolvedLocs.takeUnbridged();
 }
 #endif // SWIFT_BUILD_SWIFT_SYNTAX

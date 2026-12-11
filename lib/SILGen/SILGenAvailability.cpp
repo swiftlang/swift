@@ -11,196 +11,70 @@
 //===----------------------------------------------------------------------===//
 
 #include "SILGenFunction.h"
-#include "SILGenFunctionBuilder.h"
 #include "Scope.h"
+#include "swift/AST/AvailabilityContext.h"
 #include "swift/Basic/Assertions.h"
-#include "swift/Basic/Platform.h"
 #include "swift/SIL/SILDeclRef.h"
 
 using namespace swift;
 using namespace Lowering;
 
-/// Emit literals for the major, minor, and subminor components of the version
-/// and return a tuple of SILValues for them.
-static std::tuple<SILValue, SILValue, SILValue>
-emitVersionLiterals(SILLocation loc, SILGenBuilder &B, ASTContext &ctx,
-                    llvm::VersionTuple Vers) {
-  unsigned major = Vers.getMajor();
-  unsigned minor = Vers.getMinor().value_or(0);
-  unsigned subminor = Vers.getSubminor().value_or(0);
+/// Emit literals for each of element in `values`, populating `results` with the
+/// corresponding `SILValue`.
+static void emitIntegerLiterals(SILLocation loc, SILGenBuilder &B,
+                                ASTContext &ctx, ArrayRef<unsigned> values,
+                                llvm::SmallVectorImpl<SILValue> &results) {
 
   SILType wordType = SILType::getBuiltinWordType(ctx);
-
-  SILValue majorValue = B.createIntegerLiteral(loc, wordType, major);
-  SILValue minorValue = B.createIntegerLiteral(loc, wordType, minor);
-  SILValue subminorValue = B.createIntegerLiteral(loc, wordType, subminor);
-
-  return std::make_tuple(majorValue, minorValue, subminorValue);
+  for (auto value : values) {
+    results.emplace_back(B.createIntegerLiteral(loc, wordType, value));
+  }
 }
 
-/// Emit a check that returns 1 if the running OS version is in
-/// the specified version range and 0 otherwise. The returned SILValue
-/// (which has type Builtin.Int1) represents the result of this check.
-static SILValue emitOSVersionRangeCheck(SILGenFunction &SGF, SILLocation loc,
-                                        const VersionRange &range,
-                                        bool forTargetVariant) {
+static SILValue emitAvailabilityCheck(SILGenFunction &SGF, SILLocation loc,
+                                      const AvailabilityQuery &query) {
   auto &ctx = SGF.getASTContext();
+  SILType i1 = SILType::getBuiltinIntegerType(1, SGF.getASTContext());
   auto &B = SGF.B;
 
-  // Emit constants for the checked version range.
-  SILValue majorValue;
-  SILValue minorValue;
-  SILValue subminorValue;
+  // If the query's result is known at compile time, emit a constant.
+  if (auto constantResult = query.getConstantResult())
+    return B.createIntegerLiteral(loc, i1, *constantResult);
 
-  std::tie(majorValue, minorValue, subminorValue) =
-      emitVersionLiterals(loc, B, ctx, range.getLowerEndpoint());
+  llvm::SmallVector<unsigned, 6> rawArgs;
+  auto queryDecl = query.getDynamicQueryDeclAndArguments(rawArgs, ctx);
 
-  // Emit call to _stdlib_isOSVersionAtLeast(major, minor, patch)
-  FuncDecl *versionQueryDecl = ctx.getIsOSVersionAtLeastDecl();
+  // FIXME: [availability] Once dynamic custom domains have decls, DEBUG_ASSERT.
+  if (!queryDecl)
+    return B.createIntegerLiteral(loc, i1, !query.isUnavailability());
 
-  // When targeting macCatalyst, the version number will be an iOS version
-  // number and so we call a variant of the query function that understands iOS
-  // versions.
-  if (forTargetVariant)
-    versionQueryDecl = ctx.getIsVariantOSVersionAtLeastDecl();
+  auto queryType = queryDecl->getInterfaceType()->getAs<FunctionType>();
+  ASSERT(queryType);
+  ASSERT(queryType->getResult()->getAs<BuiltinIntegerType>());
 
-  assert(versionQueryDecl);
+  auto queryParams = queryType->getParams();
+  ASSERT(rawArgs.size() == queryParams.size());
 
-  auto declRef = SILDeclRef(versionQueryDecl);
+  llvm::SmallVector<SILValue, 6> silArgs;
+  emitIntegerLiterals(loc, B, ctx, rawArgs, silArgs);
+
+  auto declRef = SILDeclRef(queryDecl);
   SILValue availabilityGTEFn = SGF.emitGlobalFunctionRef(
       loc, declRef,
       SGF.getConstantInfo(SGF.getTypeExpansionContext(), declRef));
 
-  SILValue args[] = {majorValue, minorValue, subminorValue};
-  return B.createApply(loc, availabilityGTEFn, SubstitutionMap(), args);
-}
+  SILValue result =
+      B.createApply(loc, availabilityGTEFn, SubstitutionMap(), silArgs);
 
-static SILValue
-emitOSVersionOrVariantVersionRangeCheck(SILGenFunction &SGF, SILLocation loc,
-                                        const VersionRange &targetRange,
-                                        const VersionRange &variantRange) {
-  auto &ctx = SGF.getASTContext();
-  auto &B = SGF.B;
-
-  SILValue targetMajorValue;
-  SILValue targetMinorValue;
-  SILValue targetSubminorValue;
-
-  std::tie(targetMajorValue, targetMinorValue, targetSubminorValue) =
-      emitVersionLiterals(loc, B, ctx, targetRange.getLowerEndpoint());
-
-  SILValue variantMajorValue;
-  SILValue variantMinorValue;
-  SILValue variantSubminorValue;
-
-  std::tie(variantMajorValue, variantMinorValue, variantSubminorValue) =
-      emitVersionLiterals(loc, B, ctx, variantRange.getLowerEndpoint());
-
-  FuncDecl *versionQueryDecl =
-      ctx.getIsOSVersionAtLeastOrVariantVersionAtLeast();
-
-  assert(versionQueryDecl);
-
-  auto declRef = SILDeclRef(versionQueryDecl);
-  SILValue availabilityGTEFn = SGF.emitGlobalFunctionRef(
-      loc, declRef,
-      SGF.getConstantInfo(SGF.getTypeExpansionContext(), declRef));
-
-  SILValue args[] = {targetMajorValue,    targetMinorValue,
-                     targetSubminorValue, variantMajorValue,
-                     variantMinorValue,   variantSubminorValue};
-  return B.createApply(loc, availabilityGTEFn, SubstitutionMap(), args);
-}
-
-SILValue emitZipperedOSVersionRangeCheck(SILGenFunction &SGF, SILLocation loc,
-                                         const VersionRange &targetRange,
-                                         const VersionRange &variantRange) {
-  auto &ctx = SGF.getASTContext();
-  auto &B = SGF.B;
-
-  assert(ctx.LangOpts.TargetVariant);
-
-  VersionRange targetVersion = targetRange;
-  VersionRange variantVersion = variantRange;
-
-  // We're building zippered, so we need to pass both macOS and iOS versions to
-  // the runtime version range check. At run time that check will determine what
-  // kind of process this code is loaded into. In a macOS process it will use
-  // the macOS version; in an macCatalyst process it will use the iOS version.
-  llvm::Triple targetTriple = ctx.LangOpts.Target;
-  llvm::Triple variantTriple = *ctx.LangOpts.TargetVariant;
-
-  // From perspective of the driver and most of the frontend, -target and
-  // -target-variant are symmetric. That is, the user can pass either:
-  //    -target x86_64-apple-macosx10.15 \
-  //    -target-variant x86_64-apple-ios13.1-macabi
-  // or:
-  //    -target x86_64-apple-ios13.1-macabi \
-  //    -target-variant x86_64-apple-macosx10.15
-  //
-  // However, the runtime availability-checking entry points need to compare
-  // against an actual running OS version and so can't be symmetric. Here we
-  // standardize on "target" means macOS version and "targetVariant" means iOS
-  // version.
-  if (tripleIsMacCatalystEnvironment(targetTriple)) {
-    assert(variantTriple.isMacOSX());
-    // Normalize so that "variant" always means iOS version.
-    std::swap(targetVersion, variantVersion);
-    std::swap(targetTriple, variantTriple);
-  }
-
-  // If there is no check for either the target platform or the target-variant
-  // platform then the condition is trivially true.
-  if (targetVersion.isAll() && variantVersion.isAll()) {
+  // If this is an unavailability check, invert the result using 1-bit xor
+  // with 1.
+  if (query.isUnavailability()) {
     SILType i1 = SILType::getBuiltinIntegerType(1, ctx);
-    return B.createIntegerLiteral(loc, i1, true);
+    SILValue one = B.createIntegerLiteral(loc, i1, 1);
+    result = B.createBuiltinBinaryFunction(loc, "xor", i1, i1, {result, one});
   }
 
-  // If either version is "never" then the check is trivially false because it
-  // can never succeed.
-  if (targetVersion.isEmpty() || variantVersion.isEmpty()) {
-    SILType i1 = SILType::getBuiltinIntegerType(1, ctx);
-    return B.createIntegerLiteral(loc, i1, false);
-  }
-
-  // The variant-only availability-checking entrypoint is not part of the
-  // Swift 5.0 ABI. It is only available in macOS 10.15 and above.
-  bool isVariantEntrypointAvailable = !targetTriple.isMacOSXVersionLT(10, 15);
-
-  // If there is no check for the target but there is for the variant, then we
-  // only need to emit code for the variant check.
-  if (isVariantEntrypointAvailable && targetVersion.isAll() &&
-      !variantVersion.isAll())
-    return emitOSVersionRangeCheck(SGF, loc, variantVersion,
-                                   /*forVariant*/ true);
-
-  // Similarly, if there is a check for the target but not for the target
-  // variant then we only to emit code for the target check.
-  if (!targetVersion.isAll() && variantVersion.isAll())
-    return emitOSVersionRangeCheck(SGF, loc, targetVersion,
-                                   /*forVariant*/ false);
-
-  if (!isVariantEntrypointAvailable ||
-      (!targetVersion.isAll() && !variantVersion.isAll())) {
-
-    // If the variant-only entrypoint isn't available (as is the case
-    // pre-macOS 10.15) we need to use the zippered entrypoint (which is part of
-    // the Swift 5.0 ABI) even when the macOS version  is '*' (all). In this
-    // case, use the minimum macOS deployment version from the target triple.
-    // This ensures the check always passes on macOS.
-    if (!isVariantEntrypointAvailable && targetVersion.isAll()) {
-      assert(targetTriple.isMacOSX());
-
-      llvm::VersionTuple macosVersion;
-      targetTriple.getMacOSXVersion(macosVersion);
-      targetVersion = VersionRange::allGTE(macosVersion);
-    }
-
-    return emitOSVersionOrVariantVersionRangeCheck(SGF, loc, targetVersion,
-                                                   variantVersion);
-  }
-
-  llvm_unreachable("Unhandled zippered configuration");
+  return result;
 }
 
 /// Given a value, extracts all elements to `result` from this value if it's a
@@ -234,26 +108,6 @@ static Type getResultInterfaceType(AbstractFunctionDecl *AFD) {
   llvm_unreachable("Unhandled AbstractFunctionDecl type");
 }
 
-static SILValue emitZipperedBackDeployIfAvailableBooleanTestValue(
-    SILGenFunction &SGF, AbstractFunctionDecl *AFD, SILLocation loc,
-    SILBasicBlock *availableBB, SILBasicBlock *unavailableBB) {
-  auto &ctx = SGF.getASTContext();
-  assert(ctx.LangOpts.TargetVariant);
-
-  VersionRange OSVersion = VersionRange::all();
-  if (auto version = AFD->getBackDeployedBeforeOSVersion(ctx)) {
-    OSVersion = VersionRange::allGTE(*version);
-  }
-
-  VersionRange VariantOSVersion = VersionRange::all();
-  if (auto version =
-          AFD->getBackDeployedBeforeOSVersion(ctx, /*forTargetVariant=*/true)) {
-    VariantOSVersion = VersionRange::allGTE(*version);
-  }
-
-  return emitZipperedOSVersionRangeCheck(SGF, loc, OSVersion, VariantOSVersion);
-}
-
 /// Emit the following branch SIL instruction:
 /// \verbatim
 /// if #available(OSVersion) {
@@ -267,34 +121,17 @@ static void emitBackDeployIfAvailableCondition(SILGenFunction &SGF,
                                                SILLocation loc,
                                                SILBasicBlock *availableBB,
                                                SILBasicBlock *unavailableBB) {
-  if (SGF.getASTContext().LangOpts.TargetVariant) {
-    SILValue booleanTestValue =
-        emitZipperedBackDeployIfAvailableBooleanTestValue(
-            SGF, AFD, loc, availableBB, unavailableBB);
-    SGF.B.createCondBranch(loc, booleanTestValue, availableBB, unavailableBB);
-    return;
-  }
-
-  auto version = AFD->getBackDeployedBeforeOSVersion(SGF.SGM.getASTContext());
-  VersionRange OSVersion = VersionRange::empty();
-  if (version.has_value()) {
-    OSVersion = VersionRange::allGTE(*version);
-  }
-
+  auto &B = SGF.B;
   SILValue booleanTestValue;
-  if (OSVersion.isEmpty() || OSVersion.isAll()) {
-    // If there's no check for the current platform, this condition is
-    // trivially true.
-    SILType i1 = SILType::getBuiltinIntegerType(1, SGF.getASTContext());
-    booleanTestValue = SGF.B.createIntegerLiteral(loc, i1, 1);
+  if (auto query = AFD->getBackDeploymentAvailabilityQuery()) {
+    booleanTestValue = emitAvailabilityCheck(SGF, loc, *query);
   } else {
-    bool isMacCatalyst =
-        tripleIsMacCatalystEnvironment(SGF.getASTContext().LangOpts.Target);
-    booleanTestValue =
-        emitOSVersionRangeCheck(SGF, loc, OSVersion, isMacCatalyst);
+    // Some logic has gone wrong if we've gotten here but lets fail gracefully
+    // and emit a branch that always succeeds.
+    SILType i1 = SILType::getBuiltinIntegerType(1, SGF.getASTContext());
+    booleanTestValue = B.createIntegerLiteral(loc, i1, true);
   }
-
-  SGF.B.createCondBranch(loc, booleanTestValue, availableBB, unavailableBB);
+  B.createCondBranch(loc, booleanTestValue, availableBB, unavailableBB);
 }
 
 /// Emits a function or method application, forwarding parameters.
@@ -311,10 +148,16 @@ static void emitBackDeployForwardApplyAndReturnOrThrow(
   auto fnType = SGF.SGM.Types.getConstantOverrideType(TEC, function);
   auto silFnType =
       SILType::getPrimitiveObjectType(fnType).castTo<SILFunctionType>();
-  SILFunctionConventions fnConv(silFnType, SGF.SGM.M);
+  SILFunctionConventions fnConv(
+      silFnType, SILAddressConventions::forFunction(SGF.F));
 
   SILValue functionRef = SGF.emitGlobalFunctionRef(loc, function);
-  auto subs = SGF.F.getForwardingSubstitutionMap();
+
+  // Only if the callee is generic, provide a forwarding substitution map.
+  SubstitutionMap subs;
+  if (fnType->getInvocationGenericSignature())
+    subs = SGF.F.getForwardingSubstitutionMap();
+
   SmallVector<SILValue, 4> directResults;
 
   // If the function is a coroutine, we need to use 'begin_apply'.
@@ -328,23 +171,32 @@ static void emitBackDeployForwardApplyAndReturnOrThrow(
     SILBasicBlock *unwindBB = SGF.createBasicBlock();
 
     auto *apply = SGF.B.createBeginApply(loc, functionRef, subs, params);
-    SmallVector<SILValue, 4> rawResults;
-    for (auto result : apply->getAllResults())
-      rawResults.push_back(result);
 
-    auto token = rawResults.pop_back_val();
-    SGF.B.createYield(loc, rawResults, resumeBB, unwindBB);
+    SmallVector<SILValue, 4> yields;
+    auto yieldResults = apply->getYieldedValues();
+    yields.append(yieldResults.begin(), yieldResults.end());
+
+    SGF.B.createYield(loc, yields, resumeBB, unwindBB);
 
     // Emit resume block.
     SGF.B.emitBlock(resumeBB);
-    SGF.B.createEndApply(loc, token,
+    SGF.B.createEndApply(loc, apply->getTokenResult(),
                          SILType::getEmptyTupleType(SGF.getASTContext()));
+    if (apply->isCalleeAllocated()) {
+      SGF.B.createDeallocStack(loc, apply->getCalleeAllocationResult());
+    }
+
     SGF.B.createBranch(loc, SGF.ReturnDest.getBlock());
 
     // Emit unwind block.
     SGF.B.emitBlock(unwindBB);
-    SGF.B.createEndApply(loc, token,
+    SGF.B.createEndApply(loc, apply->getTokenResult(),
                          SILType::getEmptyTupleType(SGF.getASTContext()));
+
+    if (apply->isCalleeAllocated()) {
+      SGF.B.createDeallocStack(loc, apply->getCalleeAllocationResult());
+    }
+
     SGF.B.createBranch(loc, SGF.CoroutineUnwindDest.getBlock());
     return;
   }
@@ -361,15 +213,23 @@ static void emitBackDeployForwardApplyAndReturnOrThrow(
 
     // Emit error block.
     SGF.B.emitBlock(errorBB);
-    ManagedValue error =
-        SGF.B.createPhi(SGF.F.mapTypeIntoContext(fnConv.getSILErrorType(TEC)),
-                        OwnershipKind::Owned);
-    SGF.B.createBranch(loc, SGF.ThrowDest.getBlock(), {error});
+    if (fnConv.hasIndirectSILErrorResults()) {
+      // For an indirect error result (e.g. an address-only typed throw), the
+      // callee has already written the error into the indirect error result
+      // address that we forwarded to it, which is this thunk's own error
+      // result. The error block therefore takes no argument; just rethrow.
+      SGF.B.createBranch(loc, SGF.ThrowDest.getBlock());
+    } else {
+      ManagedValue error = SGF.B.createPhi(
+          SGF.F.mapTypeIntoEnvironment(fnConv.getSILErrorType(TEC)),
+          OwnershipKind::Owned);
+      SGF.B.createBranch(loc, SGF.ThrowDest.getBlock(), {error});
+    }
 
     // Emit normal block.
     SGF.B.emitBlock(normalBB);
     SILValue result = normalBB->createPhiArgument(
-        SGF.F.mapTypeIntoContext(fnConv.getSILResultType(TEC)),
+        SGF.F.mapTypeIntoEnvironment(fnConv.getSILResultType(TEC)),
         OwnershipKind::Owned);
     SmallVector<SILValue, 4> directResults;
     extractAllElements(result, loc, SGF.B, directResults);
@@ -390,77 +250,68 @@ SILValue
 SILGenFunction::emitIfAvailableQuery(SILLocation loc,
                                      PoundAvailableInfo *availability) {
   auto &ctx = getASTContext();
-  SILValue result;
+  SILType i1 = SILType::getBuiltinIntegerType(1, ctx);
 
-  // Creates a boolean literal for availability conditions that have been
-  // evaluated at compile time. Automatically inverts the value for
-  // `#unavailable` queries.
-  auto createBooleanTestLiteral = [&](bool value) {
-    SILType i1 = SILType::getBuiltinIntegerType(1, ctx);
-    if (availability->isUnavailability())
-      value = !value;
-    return B.createIntegerLiteral(loc, i1, value);
-  };
-
-  auto versionRange = availability->getAvailableRange();
-
-  // The OS version might be left empty if availability checking was disabled.
-  // Treat it as always-true in that case.
-  assert(versionRange || ctx.LangOpts.DisableAvailabilityChecking);
-
-  if (ctx.LangOpts.TargetVariant && !ctx.LangOpts.DisableAvailabilityChecking) {
-    // We're building zippered, so we need to pass both macOS and iOS versions
-    // to the the runtime version range check. At run time that check will
-    // determine what kind of process this code is loaded into. In a macOS
-    // process it will use the macOS version; in an macCatalyst process it will
-    // use the iOS version.
-
-    auto variantVersionRange = availability->getVariantAvailableRange();
-    assert(variantVersionRange);
-
-    if (versionRange && variantVersionRange) {
-      result = emitZipperedOSVersionRangeCheck(*this, loc, *versionRange,
-                                               *variantVersionRange);
-    } else {
-      // Type checking did not fill in versions so as a fallback treat this
-      // condition as trivially true.
-      result = createBooleanTestLiteral(true);
-    }
-
-    return result;
+  if (!availability->getAvailabilityQuery() &&
+      !ctx.LangOpts.DisableAvailabilityChecking) {
+    // Sema computes the query as a side effect of building the availability
+    // scopes that enclose it, and some of those scopes are only expanded on
+    // demand.
+    // FIXME: [availability] Request-ify availability query resolution.
+    (void)AvailabilityContext::forLocation(availability->getStartLoc(),
+                                           FunctionDC);
   }
 
-  if (!versionRange) {
-    // Type checking did not fill in version so as a fallback treat this
-    // condition as trivially true.
-    result = createBooleanTestLiteral(true);
-  } else if (versionRange->isAll()) {
-    result = createBooleanTestLiteral(true);
-  } else if (versionRange->isEmpty()) {
-    result = createBooleanTestLiteral(false);
-  } else {
-    bool isMacCatalyst = tripleIsMacCatalystEnvironment(ctx.LangOpts.Target);
-    result = emitOSVersionRangeCheck(*this, loc, versionRange.value(),
-                                     isMacCatalyst);
-    if (availability->isUnavailability()) {
-      // If this is an unavailability check, invert the result
-      // by emitting a call to Builtin.xor_Int1(lhs, -1).
-      SILType i1 = SILType::getBuiltinIntegerType(1, ctx);
-      SILValue minusOne = B.createIntegerLiteral(loc, i1, -1);
-      result =
-          B.createBuiltinBinaryFunction(loc, "xor", i1, i1, {result, minusOne});
-    }
-  }
+  auto query = availability->getAvailabilityQuery();
 
-  return result;
+  // The query may not have been computed by Sema under the following
+  // conditions:
+  // - Availability checking was disabled (-disable-availability-checking).
+  // - The query was marked invalid in the AST for a non-fatal reason.
+  //
+  // Otherwise, there's a bug in Sema.
+  DEBUG_ASSERT(query || availability->isInvalid() ||
+               ctx.LangOpts.DisableAvailabilityChecking);
+
+  // If Sema skipped the query then treat the condition as if it always
+  // evaluates true.
+  if (!query)
+    return B.createIntegerLiteral(loc, i1, !availability->isUnavailability());
+
+  return emitAvailabilityCheck(*this, loc, *query);
+}
+
+SILValue SILGenFunction::emitAvailabilityQuery(SILLocation loc,
+                                               const AvailabilityQuery &query) {
+  return emitAvailabilityCheck(*this, loc, query);
+}
+
+/// Whether \p decl is back-deployed because it is a member of a back-deployed
+/// type, rather than because it is marked \c @backDeployed itself.
+static bool inheritsBackDeployment(ValueDecl *decl) {
+  const Decl *owner = decl;
+  if (auto *accessor = dyn_cast<AccessorDecl>(decl))
+    owner = accessor->getStorage();
+  return !owner->getAttrs().hasAttribute<BackDeployedAttr>();
 }
 
 bool SILGenModule::requiresBackDeploymentThunk(ValueDecl *decl,
                                                ResilienceExpansion expansion) {
   auto &ctx = getASTContext();
-  auto backDeployBeforeVersion = decl->getBackDeployedBeforeOSVersion(ctx);
-  if (!backDeployBeforeVersion)
+  auto attrAndRange = decl->getBackDeployedAttrAndRange();
+
+  // A member of a back-deployed type needs the thunk unless the deployment
+  // targets guarantee that its original is available, on the primary target
+  // and on any target variant, consistent with whether this module emits its
+  // own copy of the type.
+  std::optional<AvailabilityQuery> inheritedQuery;
+  if (inheritsBackDeployment(decl)) {
+    inheritedQuery = decl->getBackDeploymentAvailabilityQuery();
+    if (!inheritedQuery)
+      return false;
+  } else if (!attrAndRange) {
     return false;
+  }
 
   switch (expansion) {
   case ResilienceExpansion::Minimal:
@@ -473,15 +324,40 @@ bool SILGenModule::requiresBackDeploymentThunk(ValueDecl *decl,
     break;
   }
 
+  if (inheritedQuery)
+    return !inheritedQuery->isAlwaysTrueForDeploymentTargets(ctx);
+
   // Use of a back deployment thunk is unnecessary if the deployment target is
   // high enough that the ABI implementation of the back deployed declaration is
   // guaranteed to be available.
   auto deploymentAvailability = AvailabilityRange::forDeploymentTarget(ctx);
-  auto declAvailability = AvailabilityRange(*backDeployBeforeVersion);
-  if (deploymentAvailability.isContainedIn(declAvailability))
+  if (deploymentAvailability.isContainedIn(attrAndRange->second))
     return false;
 
   return true;
+}
+
+SILDeclRef
+SILGenModule::getBackDeploymentEntryPoint(SILDeclRef constant,
+                                          ResilienceExpansion expansion) {
+  // Back deployment thunks are only emitted for the primary entry points of
+  // functions, accessors, and initializers.
+  switch (constant.kind) {
+  case SILDeclRef::Kind::Func:
+  case SILDeclRef::Kind::Allocator:
+    break;
+  default:
+    return constant;
+  }
+
+  if (constant.isForeign || constant.getDerivativeFunctionIdentifier() ||
+      constant.backDeploymentKind != SILDeclRef::BackDeploymentKind::None)
+    return constant;
+
+  if (!requiresBackDeploymentThunk(constant.getDecl(), expansion))
+    return constant;
+
+  return constant.asBackDeploymentKind(SILDeclRef::BackDeploymentKind::Thunk);
 }
 
 void SILGenFunction::emitBackDeploymentThunk(SILDeclRef thunk) {
@@ -508,7 +384,9 @@ void SILGenFunction::emitBackDeploymentThunk(SILDeclRef thunk) {
   SmallVector<ManagedValue, 4> params;
   SmallVector<ManagedValue, 4> indirectParams;
   SmallVector<ManagedValue, 4> indirectErrorResults;
-  collectThunkParams(loc, params, &indirectParams, &indirectErrorResults);
+  ManagedValue implicitIsolationParam;
+  collectThunkParams(loc, params, &indirectParams, &indirectErrorResults,
+                     &implicitIsolationParam);
 
   // Build up the list of arguments that we're going to invoke the real
   // function with.
@@ -518,6 +396,9 @@ void SILGenFunction::emitBackDeploymentThunk(SILDeclRef thunk) {
   }
   for (auto indirectErrorResult : indirectErrorResults) {
     paramsForForwarding.emplace_back(indirectErrorResult.getLValueAddress());
+  }
+  if (implicitIsolationParam) {
+    paramsForForwarding.emplace_back(implicitIsolationParam.forward(*this));
   }
 
   for (auto param : params) {

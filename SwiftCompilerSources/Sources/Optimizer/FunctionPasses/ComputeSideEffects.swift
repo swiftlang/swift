@@ -37,43 +37,109 @@ let computeSideEffects = FunctionPass(name: "compute-side-effects") {
     return
   }
 
-  if function.effectAttribute != .none {
-    // Don't try to infer side effects if there are defined effect attributes.
-    return
-  }
-
   var collectedEffects = CollectedEffects(function: function, context)
 
-  // First step: collect effects from all instructions.
-  //
+  // Collect effects from all instructions.
   for block in function.blocks {
     for inst in block.instructions {
       collectedEffects.addInstructionEffects(inst)
     }
   }
-
-  // Second step: If an argument has unknown uses, we must add all previously collected
-  // global effects to the argument, because we don't know to which "global" side-effect
-  // instruction the argument might have escaped.
+  // If an argument has unknown uses, we must add all previously collected
+  // global effects to the argument, because we don't know to which "global"
+  // side-effect instruction the argument might have escaped.
   for argument in function.arguments {
     collectedEffects.addEffectsForEscapingArgument(argument: argument)
     collectedEffects.addEffectsForConsumingArgument(argument: argument)
   }
 
+  let globalEffects: SideEffects.GlobalEffects
+  do {
+    let computed = collectedEffects.globalEffects
+
+    // Combine computed global effects with effects defined by the function's effect attribute, if it has one.
+
+    // The defined and computed global effects of a function with an effect attribute should be treated as
+    // worst case global effects of the function.
+    // This means a global effect should only occur iff it is computed AND defined to occur.
+
+    let defined = function.definedGlobalEffects
+
+    globalEffects = SideEffects.GlobalEffects(
+      memory: SideEffects.Memory(read: defined.memory.read && computed.memory.read,
+                                 write: defined.memory.write && computed.memory.write),
+      ownership: SideEffects.Ownership(copy: defined.ownership.copy && computed.ownership.copy,
+                                       destroy: defined.ownership.destroy && computed.ownership.destroy),
+      allocates: defined.allocates && computed.allocates,
+      isDeinitBarrier: defined.isDeinitBarrier && computed.isDeinitBarrier
+    )
+  }
+
+  // Obtain the argument effects of the function.
+  var argumentEffects = collectedEffects.argumentEffects
+
+  // `[readnone]` and `[readonly]` functions can still access the value fields
+  // of their indirect arguments, permitting v** read and write effects. If
+  // additional read or write effects are computed, we can replace.
+  switch function.effectAttribute {
+  case .readNone:
+    for i in (0..<argumentEffects.count) {
+      // Even a `[readnone]` function can read from indirect arguments.
+      if !function.argumentConventions[i].isIndirectIn {
+        argumentEffects[i].read = nil
+      } else if argumentEffects[i].read?.mayHaveClassProjection ?? false {
+        argumentEffects[i].read = SmallProjectionPath(.anyValueFields)
+      }
+
+      // Even a `[readnone]` function can write to indirect results.
+      if !function.argument(at: i).isIndirectResult {
+        argumentEffects[i].write = nil
+      } else if argumentEffects[i].write?.mayHaveClassProjection ?? false {
+        argumentEffects[i].write = SmallProjectionPath(.anyValueFields)
+      }
+
+      argumentEffects[i].copy = nil
+      argumentEffects[i].destroy = nil
+    }
+
+  case .readOnly:
+    for i in (0..<argumentEffects.count) {
+      // Even a `[readonly]` function can write to indirect results.
+      if !function.argument(at: i).isIndirectResult {
+        argumentEffects[i].write = nil
+      } else if argumentEffects[i].write?.mayHaveClassProjection ?? false {
+        argumentEffects[i].write = SmallProjectionPath(.anyValueFields)
+      }
+
+      argumentEffects[i].destroy = nil
+    }
+
+  case .releaseNone:
+    for i in (0..<argumentEffects.count) {
+      // A `[releasenone]` function can do anything except destroy an argument.
+      argumentEffects[i].destroy = nil
+    }
+
+  case .none:
+    // The user makes no additional guarantees about the effects of the function.
+    break
+  }
+
+
   // Don't modify the effects if they didn't change. This avoids sending a change notification
   // which can trigger unnecessary other invalidations.
   if let existingEffects = function.effects.sideEffects,
-     existingEffects.arguments == collectedEffects.argumentEffects,
-     existingEffects.global == collectedEffects.globalEffects {
+     existingEffects.arguments == argumentEffects,
+     existingEffects.global == globalEffects {
     return
   }
 
   // Finally replace the function's side effects.
-  context.modifyEffects(in: function) { (effects: inout FunctionEffects) in
+  function.modifyEffects(context) { (effects: inout FunctionEffects) in
     let globalEffects = function.isProgramTerminationPoint ?
-                            collectedEffects.globalEffects.forProgramTerminationPoints
-                          : collectedEffects.globalEffects
-    effects.sideEffects = SideEffects(arguments: collectedEffects.argumentEffects, global: globalEffects)
+      globalEffects.forProgramTerminationPoints
+      : globalEffects
+    effects.sideEffects = SideEffects(arguments: argumentEffects, global: globalEffects)
   }
 }
 
@@ -108,7 +174,10 @@ private struct CollectedEffects {
       addEffects(.read, to: copy.source)
       addEffects(.write, to: copy.destination)
 
-      if !copy.isTakeOfSource {
+      if copy.isTakeOfSource {
+        // Conceptually, a take is also a write, because the stored value is not available anymore after the take.
+        addEffects(.write, to: copy.source)
+      } else {
         addEffects(.copy, to: copy.source)
       }
       if !copy.isInitializationOfDestination {
@@ -127,11 +196,19 @@ private struct CollectedEffects {
     case let store as StoreUnownedInst:
       addEffects(.write, to: store.destination)
 
-    case is LoadInst, is LoadWeakInst, is LoadUnownedInst, is LoadBorrowInst:
+    case let load as LoadInst:
+      addEffects(.read, to: load.address)
+      if load.loadOwnership == .take {
+        // Conceptually, a take is also a write, because the stored value is not available anymore after the take.
+        addEffects(.write, to: load.address)
+      }
+
+    case is LoadWeakInst, is LoadUnownedInst, is LoadBorrowInst:
       let addr = inst.operands[0].value
       addEffects(.read, to: addr)
 
-    case let apply as FullApplySite:
+    case isFullApplySite:
+      let apply = inst as! FullApplySite
       if apply.callee.type.isCalleeConsumedFunction {
         addEffects(.destroy, to: apply.callee)
         globalEffects = .worstEffects
@@ -170,6 +247,12 @@ private struct CollectedEffects {
       // releases moving above the fix_lifetime.
       addEffects(.read, to: fl.operand.value)
 
+    case let cast as UnconditionalCheckedCastInst:
+      if !cast.preservesReferenceCounts {
+        addEffects(.worstEffects, to: cast.operand.value)
+        globalEffects = .worstEffects
+      }
+
       // Instructions which have effects defined in SILNodes.def, but those effects are
       // not relevant for our purpose.
       // In most cases these conservative effects are there to prevent code re-scheduling within
@@ -179,14 +262,29 @@ private struct CollectedEffects {
       is BeginBorrowInst, is EndBorrowInst,
       is DebugValueInst, is KeyPathInst, is FixLifetimeInst,
       is EndApplyInst, is AbortApplyInst,
-      is EndCOWMutationInst, is UnconditionalCheckedCastInst,
+      is EndCOWMutationInst,
       is CondFailInst:
       break
 
-    case is BeginCOWMutationInst, is IsUniqueInst:
-      // Model reference count reading as "destroy" for now. Although we could introduce a "read-refcount"
-      // effect, it would not give any significant benefit in any of our current optimizations.
+    case let bi as BuiltinInst where bi.id == .TSanInoutAccess:
+      break
+
+    case is BeginCOWMutationInst:
       addEffects(.destroy, to: inst.operands[0].value, fromInitialPath: SmallProjectionPath(.anyValueFields))
+
+    case is IsUniqueInst:
+      addEffects(.read, to: inst.operands[0].value, fromInitialPath: SmallProjectionPath(.anyValueFields))
+      // `is_unique` doesn't actually write to memory, but it must be modeled as a write (see SILNodes.def).
+      // Otherwise optimizations could, e.g. replace a `load [copy]` of the checked reference with a
+      // `load_borrow` across the uniqueness check, which changes the result of the check.
+      addEffects(.write, to: inst.operands[0].value, fromInitialPath: SmallProjectionPath(.anyValueFields))
+      // The destroy effect is required for the non-ossa ARC optimizer
+      addEffects(.destroy, to: inst.operands[0].value, fromInitialPath: SmallProjectionPath(.anyValueFields))
+
+    case isReturnInstruction:
+      if inst.parentFunction.convention.hasAddressResult {
+        addEffects(.read, to: inst.operands[0].value)
+      }
 
     default:
       if inst.mayRelease {
@@ -212,8 +310,7 @@ private struct CollectedEffects {
     // If we didn't already, check whether the instruction could be a deinit
     // barrier.  If it's an apply of some sort, that was already done in
     // handleApply.
-    if !checkedIfDeinitBarrier,
-       inst.mayBeDeinitBarrierNotConsideringSideEffects {
+    if !checkedIfDeinitBarrier, inst.isDeinitBarrier {
       globalEffects.isDeinitBarrier = true
     }
   }
@@ -461,7 +558,7 @@ private struct ArgumentEscapingWalker : ValueDefUseWalker, AddressDefUseWalker {
     case is CopyValueInst, is RetainValueInst, is StrongRetainInst,
          is DestroyValueInst, is ReleaseValueInst, is StrongReleaseInst,
          is DebugValueInst, is UnconditionalCheckedCastInst,
-         is ReturnInst:
+         is ReturnInstruction:
       return .continueWalk
 
     case let apply as ApplySite:
@@ -514,8 +611,16 @@ private struct ArgumentEscapingWalker : ValueDefUseWalker, AddressDefUseWalker {
       return .continueWalk
 
     // Warning: all instruction listed here, must also be handled in `CollectedEffects.addInstructionEffects`
-    case is StoreInst, is StoreWeakInst, is StoreUnownedInst, is ApplySite, is DestroyAddrInst,
-         is DebugValueInst:
+    case is StoreInst, is StoreWeakInst, is StoreUnownedInst, is DestroyAddrInst, is DebugValueInst:
+      return .continueWalk
+
+    case let apply as ApplySite:
+      if let apply = apply as? ApplyInst, apply.functionConvention.hasAddressResult {
+        return .abortWalk
+      }
+      return .continueWalk
+
+    case let bi as BuiltinInst where bi.id == .TSanInoutAccess:
       return .continueWalk
 
     default:
@@ -549,7 +654,7 @@ private extension PartialApplyInst {
           // Any escape to apply - regardless if it's an argument or the callee operand - might cause
           // the closure to be called.
           return .abort
-        case is ReturnInst:
+        case is ReturnInstruction:
           return .ignore
         default:
           return .continueWalk

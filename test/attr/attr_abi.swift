@@ -1,14 +1,11 @@
-// RUN: %target-typecheck-verify-swift -enable-experimental-feature Extern -enable-experimental-feature AddressableParameters -enable-experimental-feature NoImplicitCopy -enable-experimental-feature SymbolLinkageMarkers -enable-experimental-feature StrictMemorySafety -enable-experimental-feature Lifetimes -enable-experimental-feature CImplementation -import-bridging-header %S/Inputs/attr_abi.h -parse-as-library -debugger-support
+// RUN: %target-typecheck-verify-swift -enable-experimental-feature Extern -enable-experimental-feature AddressableParameters -enable-experimental-feature NoImplicitCopy -enable-experimental-feature StrictMemorySafety -enable-experimental-feature Lifetimes -enable-experimental-feature CoroutineAccessors -import-bridging-header %S/Inputs/attr_abi.h -parse-as-library -debugger-support
 
 // REQUIRES: swift_feature_AddressableParameters
-// REQUIRES: swift_feature_CImplementation
+// REQUIRES: swift_feature_CoroutineAccessors
 // REQUIRES: swift_feature_Extern
 // REQUIRES: swift_feature_Lifetimes
 // REQUIRES: swift_feature_NoImplicitCopy
 // REQUIRES: swift_feature_StrictMemorySafety
-// REQUIRES: swift_feature_SymbolLinkageMarkers
-
-import _Differentiation
 
 import Distributed
 
@@ -913,15 +910,7 @@ func constTest(
   _: () -> Void
 ) {}
 
-// @noDerivative should match
-@abi(func noDerivativeTest1(_ a: @differentiable(reverse) (@noDerivative Double, Double) -> Double))
-func noDerivativeTest1(_: @differentiable(reverse) (@noDerivative Double, Double) -> Double) {}
-
-@abi(func noDerivativeTest2(_ a: @differentiable(reverse) (Double, Double) -> Double)) // expected-error {{parameter 'a' type '@differentiable(reverse) (Double, Double) -> Double' in '@abi' should match '@differentiable(reverse) (@noDerivative Double, Double) -> Double'}}
-func noDerivativeTest2(_: @differentiable(reverse) (@noDerivative Double, Double) -> Double) {} // expected-note {{should match type here}}
-
-@abi(func noDerivativeTest3(_ a: @differentiable(reverse) (@noDerivative Double, Double) -> Double)) // expected-error {{parameter 'a' type '@differentiable(reverse) (@noDerivative Double, Double) -> Double' in '@abi' should match '@differentiable(reverse) (Double, Double) -> Double'}}
-func noDerivativeTest3(_: @differentiable(reverse) (Double, Double) -> Double) {} // expected-note {{should match type here}}
+// @noDerivative should match: see attr_abi_differentiation.swift
 
 // @_addressable should match
 @abi(
@@ -1199,16 +1188,19 @@ func preconcurrency2() {}
 @abi(func preconcurrency3())
 @preconcurrency func preconcurrency3() {}
 
-// @_preInverseGenerics -- allowed to vary
+// @_preInverseGenerics -- allowed to vary, but only affects the ABI decl
 struct PreInverseGenerics<T: ~Copyable> {
   @abi(@_preInverseGenerics func fn1(_: consuming T))
-  @_preInverseGenerics func fn1(_: consuming T) {}
+  @_preInverseGenerics func fn1(_: consuming T) {} // expected-warning {{'@_preInverseGenerics' has no effect on a declaration with '@abi'; remove it}} {{3-24=}} {{documentation-file=unused-attribute-outside-abi}}
 
   @abi(@_preInverseGenerics func fn2(_: consuming T))
   func fn2(_: consuming T) {}
 
   @abi(func fn3(_: consuming T))
-  @_preInverseGenerics func fn3(_: consuming T) {}
+  @_preInverseGenerics func fn3(_: consuming T) {} // expected-warning {{'@_preInverseGenerics' has no effect on a declaration with '@abi'; move it into '@abi'}} {{3-24=}} {{-1:8-8=@_preInverseGenerics }} {{documentation-file=unused-attribute-outside-abi}}
+
+  @abi(var var1: Int)
+  @_preInverseGenerics var var1: Int { 0 } // expected-warning {{'@_preInverseGenerics' has no effect on a declaration with '@abi'; move it into '@abi'}} {{3-24=}} {{-1:8-8=@_preInverseGenerics }} {{documentation-file=unused-attribute-outside-abi}}
 }
 
 // 'nonisolated', 'isolated' arguments, global actors -- allowed to vary
@@ -1592,15 +1584,15 @@ func extern2() {}
 @abi(func extern3())
 @_extern(c) @_extern(wasm, module: "foo", name: "bar") func extern3()
 
-// @_used -- banned in @abi
-@abi(@_used func used1()) // expected-error {{unused '_used' attribute in '@abi'}} {{6-12=}}
-@_used func used1() {}
+// @used -- banned in @abi
+@abi(@used func used1()) // expected-error {{unused 'used' attribute in '@abi'}} {{6-11=}}
+@used func used1() {}
 
-@abi(@_used func used2()) // expected-error {{unused '_used' attribute in '@abi'}} {{6-12=}}
+@abi(@used func used2()) // expected-error {{unused 'used' attribute in '@abi'}} {{6-11=}}
 func used2() {}
 
 @abi(func used3())
-@_used func used3() {}
+@used func used3() {}
 
 // weak, unowned, unowned(unsafe) -- banned in @abi
 class ReferenceOwnership {
@@ -1792,7 +1784,7 @@ class NonOverride: Overridden {
 // if they were allowed on the same decl.
 @_silgen_name("conflictingAttrsSilgenName")
 @abi(func silgenName1())
-func silgenName1() {} // expected-error@-2 {{cannot use '@_silgen_name' and '@abi' on the same global function because they serve the same purpose}} {{1-44=}}
+func silgenName1() {} // expected-error@-2 {{cannot use '@_silgen_name' and '@abi' on the same global function because they serve the same purpose}} {{1-+1:1=}}
 
 @abi(@_silgen_name("silgenNameWithABI") func silgenName2()) // expected-error {{unused '_silgen_name' attribute in '@abi'}} {{6-40=}}
 func silgenName2() {}
@@ -1863,15 +1855,15 @@ func expose2() {}
 @abi(func expose3())
 @_expose(Cxx) func expose3() {}
 
-// @_section -- banned in @abi
-@abi(@_section("fnord") func section1()) // expected-error {{unused '_section' attribute in '@abi'}} {{6-24=}}
-@_section("fnord") func section1() {}
+// @section -- banned in @abi
+@abi(@section("fnord") func section1()) // expected-error {{unused 'section' attribute in '@abi'}} {{6-23=}}
+@section("fnord") func section1() {}
 
-@abi(@_section("fnord") func section2()) // expected-error {{unused '_section' attribute in '@abi'}} {{6-24=}}
+@abi(@section("fnord") func section2()) // expected-error {{unused 'section' attribute in '@abi'}} {{6-23=}}
 func section2() {}
 
 @abi(func section3())
-@_section("fnord") func section3() {}
+@section("fnord") func section3() {}
 
 // @inlinable -- banned in @abi
 // Although the inlining *does* occasionally get mangled, it's only done in the
@@ -2105,78 +2097,7 @@ func const2(_: Int) {}
 @abi(func const3(_: Int))
 func const3(_: _const Int) {}
 
-// @derivative, @differentiable, @transpose, @_noDerivative -- banned in @abi
-// Too complex to infer or check
-// TODO: Figure out if there's something we could do here.
-@abi(@differentiable(reverse) func differentiable1(_ x: Float) -> Float) // expected-error {{unused 'differentiable' attribute in '@abi'}} {{6-30=}}
-@differentiable(reverse) func differentiable1(_ x: Float) -> Float { x }
-
-@abi(@differentiable(reverse) func differentiable2(_ x: Float) -> Float) // expected-error {{unused 'differentiable' attribute in '@abi'}} {{6-30=}}
-func differentiable2(_ x: Float) -> Float { x }
-
-@abi(func differentiable3(_ x: Float) -> Float)
-@differentiable(reverse) func differentiable3(_ x: Float) -> Float { x }
-
-@abi(
-  @derivative(of: differentiable1(_:)) // expected-error {{unused 'derivative' attribute in '@abi'}} {{3-40=}}
-  func derivative1(_: Float) -> (value: Float, differential: (Float) -> (Float))
-)
-@derivative(of: differentiable1(_:))
-func derivative1(_ x: Float) -> (value: Float, differential: (Float) -> (Float)) {
-  return (x, { $0 })
-}
-
-@abi(
-  @derivative(of: differentiable2(_:)) // expected-error {{unused 'derivative' attribute in '@abi'}} {{3-40=}}
-  func derivative2(_: Float) -> (value: Float, differential: (Float) -> (Float))
-)
-func derivative2(_ x: Float) -> (value: Float, differential: (Float) -> (Float)) {
-  return (x, { $0 })
-}
-
-@abi(
-  func derivative3(_: Float) -> (value: Float, differential: (Float) -> (Float))
-)
-@derivative(of: differentiable3(_:))
-func derivative3(_ x: Float) -> (value: Float, differential: (Float) -> (Float)) {
-  return (x, { $0 })
-}
-
-struct Transpose<T: Differentiable & AdditiveArithmetic> where T == T.TangentVector {
-  func fn1(_ x: T, _ y: T) -> T { x + y }
-  func fn2(_ x: T, _ y: T) -> T { x + y }
-  func fn3(_ x: T, _ y: T) -> T { x + y }
-
-  @abi(
-    @transpose(of: fn1, wrt: (0, 1)) // expected-error {{unused 'transpose' attribute in '@abi'}} {{5-38=}}
-    func t_fn1(_ result: T) -> (T, T)
-  )
-  @transpose(of: fn1, wrt: (0, 1))
-  func t_fn1(_ result: T) -> (T, T) { (result, result) }
-
-  @abi(
-    @transpose(of: fn2, wrt: (0, 1)) // expected-error {{unused 'transpose' attribute in '@abi'}} {{5-38=}}
-    func t_fn2(_ result: T) -> (T, T)
-  )
-  func t_fn2(_ result: T) -> (T, T) { (result, result) }
-
-  @abi(
-    func t_fn3(_ result: T) -> (T, T)
-  )
-  @transpose(of: fn3, wrt: (0, 1))
-  func t_fn3(_ result: T) -> (T, T) { (result, result) }
-}
-
-struct NoDerivative {
-  @abi(@noDerivative func fn1()) // expected-error {{unused 'noDerivative' attribute in '@abi'}} {{8-21=}}
-  @noDerivative func fn1() {}
-
-  @abi(@noDerivative func fn2()) // expected-error {{unused 'noDerivative' attribute in '@abi'}} {{8-21=}}
-  func fn2() {}
-
-  @abi(func fn3())
-  @noDerivative func fn3() {}
-}
+// @derivative, @differentiable, @transpose, @_noDerivative: see attr_abi_differentiation.swift
 
 // prefix, postfix -- allowed to vary
 // Essentially part of the name, which is unconstrained.
@@ -2390,3 +2311,30 @@ func originallyAnySendable() -> sending Any { fatalError() }
 
 @abi(nonisolated func explicitIsolationChanged() -> @Sendable () -> Void)
 @MainActor func explicitIsolationChanged() -> sending () -> Void { fatalError() }
+
+struct NonGetSetAccessors {
+  var storage = 0
+
+  @abi(var yielding: Int)
+  var yielding2: Int {
+    yielding borrow { yield storage }
+    yielding mutate { yield &storage }
+  }
+
+  @abi(var borrowMutate: Int)
+  var borrowMutate2: Int {
+    borrow { return storage }
+    mutate { return &storage }
+  }
+
+  @abi(var didSet: Int)
+  var didSet2: Int = 0 {
+    didSet {}
+  }
+
+  @abi(subscript(modify _: Int) -> Int)
+  subscript(modify2 _: Int) -> Int {
+    get { storage }
+    _modify { yield &storage }
+  }
+}

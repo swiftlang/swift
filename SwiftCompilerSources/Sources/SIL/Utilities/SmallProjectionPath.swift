@@ -118,6 +118,15 @@ public struct SmallProjectionPath : Hashable, CustomStringConvertible, NoReflect
         return false
       }
     }
+
+    public var mayBeIndexedElement: Bool {
+      switch self {
+      case .anyIndexedElement, .indexedElement, .anything, .anyValueFields:
+        return true
+      default:
+        return false
+      }
+    }
   }
 
   public init() { self.bytes = 0 }
@@ -190,7 +199,7 @@ public struct SmallProjectionPath : Hashable, CustomStringConvertible, NoReflect
 
   /// Pops \p numBits from the path.
   private func pop(numBits: Int) -> SmallProjectionPath {
-    return Self(bytes: bytes &>> numBits)
+    return Self(bytes: bytes >> numBits)
   }
 
   /// Pops and returns the first path component included the resulting path
@@ -207,23 +216,6 @@ public struct SmallProjectionPath : Hashable, CustomStringConvertible, NoReflect
   /// For example, pushing `s0` to `c3.e1` returns `s0.c3.e1`.
   public func push(_ kind: FieldKind, index: Int = 0) -> SmallProjectionPath {
     assert(kind != .anything || bytes == 0, "'anything' only allowed in last path component")
-    if (kind.isIndexedElement) {
-      let (k, i, numBits) = top
-      if kind == .indexedElement {
-        if index == 0 {
-          // Ignore zero indices
-          return self
-        }
-        if k == .indexedElement {
-          // "Merge" two constant successive indexed elements
-          return pop(numBits: numBits).push(.indexedElement, index: index + i)
-        }
-      }
-      // "Merge" two successive indexed elements which doesn't have a constant result
-      if (k.isIndexedElement) {
-        return pop(numBits: numBits).push(.anyIndexedElement)
-      }
-    }
     var idx = index
     var b = bytes
     if (b >> 56) != 0 {
@@ -240,7 +232,7 @@ public struct SmallProjectionPath : Hashable, CustomStringConvertible, NoReflect
     return Self(bytes: b)
   }
 
-  /// Pops the first path component if it is exactly of kind `kind` - not considering wildcards.
+  /// Pops the first path component if it is exactly of kind `kind`.
   ///
   /// Returns the index of the component and the new path or - if not matching - returns nil.
   public func pop(kind: FieldKind) -> (index: Int, path: SmallProjectionPath)? {
@@ -278,9 +270,9 @@ public struct SmallProjectionPath : Hashable, CustomStringConvertible, NoReflect
         return nil
       case .anyIndexedElement:
         if kind.isIndexedElement {
-          return self
+          return pop(numBits: numBits)
         }
-        return pop(numBits: numBits).popIfMatches(kind, index: index)
+        return nil
       case kind:
         if let i = index {
           if i != idx { return nil }
@@ -401,7 +393,11 @@ public struct SmallProjectionPath : Hashable, CustomStringConvertible, NoReflect
         if !kind.isClassField { return false }
         return subPath.matches(pattern: subPattern)
       case .anyIndexedElement:
-        return popIndexedElements().matches(pattern: subPattern)
+        let (kind, _, subPath) = pop()
+        if !kind.isIndexedElement {
+          return false
+        }
+        return subPath.matches(pattern: subPattern)
       case .structField, .tupleField, .enumCase, .classField, .tailElements, .indexedElement, .existential, .vectorBase:
         let (kind, index, subPath) = pop()
         if kind != patternKind || index != patternIdx { return false }
@@ -431,13 +427,8 @@ public struct SmallProjectionPath : Hashable, CustomStringConvertible, NoReflect
       }
       return subPath.push(lhsKind, index: lhsIdx)
     }
-    if lhsKind.isIndexedElement || rhsKind.isIndexedElement {
-      let subPath = popIndexedElements().merge(with: rhs.popIndexedElements())
-      let subPathTopKind = subPath.top.kind
-      assert(!subPathTopKind.isIndexedElement)
-      if subPathTopKind == .anything || subPathTopKind == .anyValueFields {
-        return subPath
-      }
+    if lhsKind.isIndexedElement && rhsKind.isIndexedElement {
+      let subPath = pop(numBits: lhsBits).merge(with: rhs.pop(numBits: rhsBits))
       return subPath.push(.anyIndexedElement)
     }
     if lhsKind.isValueField || rhsKind.isValueField {
@@ -474,26 +465,16 @@ public struct SmallProjectionPath : Hashable, CustomStringConvertible, NoReflect
     if lhsKind == .anything || rhsKind == .anything {
       return true
     }
-    if lhsKind == .anyIndexedElement || rhsKind == .anyIndexedElement {
-      return popIndexedElements().mayOverlap(with: rhs.popIndexedElements())
-    }
     if lhsKind == .anyValueFields || rhsKind == .anyValueFields {
       return popAllValueFields().mayOverlap(with: rhs.popAllValueFields())
     }
     if (lhsKind == rhsKind && lhsIdx == rhsIdx) ||
        (lhsKind == .anyClassField && rhsKind.isClassField) ||
-       (lhsKind.isClassField && rhsKind == .anyClassField)
+       (lhsKind.isClassField && rhsKind == .anyClassField) ||
+       (lhsKind == .anyIndexedElement && rhsKind.isIndexedElement) ||
+       (lhsKind.isIndexedElement && rhsKind == .anyIndexedElement)
     {
-      let poppedPath = pop(numBits: lhsBits)
-      let rhsPoppedPath = rhs.pop(numBits: rhsBits)
-      // Check for the case of overlapping the first element of a vector with another element.
-      // Note that the index of `.indexedElement` cannot be 0.
-      if (poppedPath.isEmpty && rhsPoppedPath.pop().kind == .indexedElement) ||
-         (rhsPoppedPath.isEmpty && poppedPath.pop().kind == .indexedElement)
-      {
-        return false
-      }
-      return poppedPath.mayOverlap(with: rhsPoppedPath)
+      return pop(numBits: lhsBits).mayOverlap(with: rhs.pop(numBits: rhsBits))
     }
     return false
   }
@@ -530,6 +511,18 @@ public struct SmallProjectionPath : Hashable, CustomStringConvertible, NoReflect
       return true
     case .structField, .tupleField:
       return subPath.isMaterializable
+    default:
+      return false
+    }
+  }
+  
+  public var isConstant: Bool {
+    let (kind, _, subPath) = pop()
+    switch kind {
+    case .root:
+      return true
+    case .structField, .tupleField, .enumCase, .classField, .existential, .indexedElement:
+      return subPath.isConstant
     default:
       return false
     }
@@ -668,289 +661,311 @@ extension StringParser {
 //                               Unit Tests
 //===----------------------------------------------------------------------===//
 
-extension SmallProjectionPath {
-  public static func runUnitTests() {
-  
-    basicPushPop()
-    parsing()
-    merging()
-    subtracting()
-    matching()
-    overlapping()
-    predicates()
-    path2path()
-  
-    func basicPushPop() {
-      let p1 = SmallProjectionPath(.structField, index: 3)
-                        .push(.classField, index: 12345678)
-      let (k2, i2, p2) = p1.pop()
-      assert(k2 == .classField && i2 == 12345678)
-      let (k3, i3, p3) = p2.pop()
-      assert(k3 == .structField && i3 == 3)
-      assert(p3.isEmpty)
-      let (k4, i4, _) = p2.push(.enumCase, index: 876).pop()
-      assert(k4 == .enumCase && i4 == 876)
-      let p5 = SmallProjectionPath(.anything)
-      assert(p5.pop().path.isEmpty)
-      let p6 = SmallProjectionPath(.indexedElement, index: 1).push(.indexedElement, index: 2)
-      let (k6, i6, p7) = p6.pop()
-      assert(k6 == .indexedElement && i6 == 3 && p7.isEmpty)
-      let p8 = SmallProjectionPath(.indexedElement, index: 0)
-      assert(p8.isEmpty)
-      let p9 = SmallProjectionPath(.indexedElement, index: 1).push(.anyIndexedElement)
-      let (k9, i9, p10) = p9.pop()
-      assert(k9 == .anyIndexedElement && i9 == 0 && p10.isEmpty)
-      let p11 = SmallProjectionPath(.anyIndexedElement).push(.indexedElement, index: 1)
-      let (k11, i11, p12) = p11.pop()
-      assert(k11 == .anyIndexedElement && i11 == 0 && p12.isEmpty)
-    }
-    
-    func parsing() {
-      testParse("v**.c*", expect: SmallProjectionPath(.anyClassField)
-                                         .push(.anyValueFields))
-      testParse("s3.c*.v**.s1", expect: SmallProjectionPath(.structField, index: 1)
-                                         .push(.anyValueFields)
-                                         .push(.anyClassField)
-                                         .push(.structField, index: 3))
-      testParse("2.c*.e6.ct.**", expect: SmallProjectionPath(.anything)
-                                         .push(.tailElements)
-                                         .push(.enumCase, index: 6)
-                                         .push(.anyClassField)
-                                         .push(.tupleField, index: 2))
-      testParse("i3.x.b.i*", expect: SmallProjectionPath(.anyIndexedElement)
-                                         .push(.vectorBase)
-                                         .push(.existential)
-                                         .push(.indexedElement, index: 3))
+let smallProjectionPathTest = Test("small_projection_path") {
+  function, arguments, context in
 
-      do {
-        var parser = StringParser("c*.s123.s3.s123.s3.s123.s3.s123.s3.s123.s3.s123.s3.s123.s3.s123.s3.s123.s3.s123.s3.s123.s3.s123.s3.s123.s3.**")
-        _ = try parser.parseProjectionPathFromSIL()
-        fatalError("too long path not detected")
-      } catch {
-      }
-      do {
-        var parser = StringParser("**.s0")
-        _ = try parser.parseProjectionPathFromSIL()
-        fatalError("wrong '**' not detected")
-      } catch {
-      }
-    }
+  basicPushPop()
+  parsing()
+  merging()
+  subtracting()
+  matching()
+  overlapping()
+  predicates()
+  path2path()
+  indexedElements()
 
-    func testParse(_ pathStr: String, expect: SmallProjectionPath) {
-      var parser = StringParser(pathStr)
-      let path = try! parser.parseProjectionPathFromSIL()
-      assert(path == expect)
-      let str = path.description
-      assert(str == pathStr)
-    }
-   
-    func merging() {
-      testMerge("c1.c0",    "c0",     expect: "c*.**")
-      testMerge("c2.c1",    "c2",     expect: "c2.**")
-      testMerge("s3.c0",    "v**.c0", expect: "v**.c0")
-      testMerge("c0",       "s2.c1",  expect: "v**.c*")
-      testMerge("s1.s1.c2", "s1.c2",  expect: "s1.v**.c2")
-      testMerge("s1.s0",    "s2.s0",  expect: "v**")
-      testMerge("ct",       "c2",     expect: "c*")
-      testMerge("i1",       "i2",     expect: "i*")
-      testMerge("i*",       "i2",     expect: "i*")
-      testMerge("s0.i*.e3", "s0.e3",  expect: "s0.i*.e3")
-      testMerge("i*",       "v**",    expect: "v**")
-      testMerge("s0.b.i1",  "s0.b.i0", expect: "s0.b.i*")
-      testMerge("s0.b",     "s0.1",   expect: "s0.v**")
+  func basicPushPop() {
+    let p1 = SmallProjectionPath(.structField, index: 3)
+                      .push(.classField, index: 12345678)
+    let (k2, i2, p2) = p1.pop()
+    assert(k2 == .classField && i2 == 12345678)
+    let (k3, i3, p3) = p2.pop()
+    assert(k3 == .structField && i3 == 3)
+    assert(p3.isEmpty)
+    let (k4, i4, _) = p2.push(.enumCase, index: 876).pop()
+    assert(k4 == .enumCase && i4 == 876)
+    let p5 = SmallProjectionPath(.anything)
+    assert(p5.pop().path.isEmpty)
+    let p6 = SmallProjectionPath(.indexedElement, index: 1).push(.indexedElement, index: 2)
+    let (k6, i6, p7) = p6.pop()
+    assert(k6 == .indexedElement && i6 == 2 && p7 == SmallProjectionPath(.indexedElement, index: 1))
+    let p8 = SmallProjectionPath(.indexedElement, index: 0)
+    assert(p8.pop() == (.indexedElement, 0, SmallProjectionPath()))
+    let p9 = SmallProjectionPath(.indexedElement, index: 1).push(.anyIndexedElement)
+    let (k9, i9, p10) = p9.pop()
+    assert(k9 == .anyIndexedElement && i9 == 0 && p10 == SmallProjectionPath(.indexedElement, index: 1))
+    let p11 = SmallProjectionPath(.anyIndexedElement).push(.indexedElement, index: 1)
+    let (k11, i11, p12) = p11.pop()
+    assert(k11 == .indexedElement && i11 == 1 && p12 == SmallProjectionPath(.anyIndexedElement))
 
-      testMerge("ct.s0.e0.v**.c0", "ct.s0.e0.v**.c0", expect: "ct.s0.e0.v**.c0")
-      testMerge("ct.s0.s0.c0",     "ct.s0.e0.s0.c0",  expect: "ct.s0.v**.c0")
-    }
+    let p13 = SmallProjectionPath(.structField, index: 1).push(.anyIndexedElement)
+    let (k13, i13, p14) = p13.pop()
+    assert(k13 == .anyIndexedElement && i13 == 0 && p14 == SmallProjectionPath(.structField, index: 1))
+  }
 
-    func testMerge(_ lhsStr: String, _ rhsStr: String,
-                   expect expectStr: String) {
-      var lhsParser = StringParser(lhsStr)
-      let lhs = try! lhsParser.parseProjectionPathFromSIL()
-      var rhsParser = StringParser(rhsStr)
-      let rhs = try! rhsParser.parseProjectionPathFromSIL()
+  func parsing() {
+    testParse("v**.c*", expect: SmallProjectionPath(.anyClassField)
+                                       .push(.anyValueFields))
+    testParse("s3.c*.v**.s1", expect: SmallProjectionPath(.structField, index: 1)
+                                       .push(.anyValueFields)
+                                       .push(.anyClassField)
+                                       .push(.structField, index: 3))
+    testParse("2.c*.e6.ct.**", expect: SmallProjectionPath(.anything)
+                                       .push(.tailElements)
+                                       .push(.enumCase, index: 6)
+                                       .push(.anyClassField)
+                                       .push(.tupleField, index: 2))
+    testParse("i3.x.b.i*", expect: SmallProjectionPath(.anyIndexedElement)
+                                       .push(.vectorBase)
+                                       .push(.existential)
+                                       .push(.indexedElement, index: 3))
+
+    do {
+      var parser = StringParser("c*.s123.s3.s123.s3.s123.s3.s123.s3.s123.s3.s123.s3.s123.s3.s123.s3.s123.s3.s123.s3.s123.s3.s123.s3.s123.s3.**")
+      _ = try parser.parseProjectionPathFromSIL()
+      fatalError("too long path not detected")
+    } catch {
+    }
+    do {
+      var parser = StringParser("**.s0")
+      _ = try parser.parseProjectionPathFromSIL()
+      fatalError("wrong '**' not detected")
+    } catch {
+    }
+  }
+
+  func testParse(_ pathStr: String, expect: SmallProjectionPath) {
+    var parser = StringParser(pathStr)
+    let path = try! parser.parseProjectionPathFromSIL()
+    assert(path == expect)
+    let str = path.description
+    assert(str == pathStr)
+  }
+
+  func merging() {
+    testMerge("c1.c0",    "c0",     expect: "c*.**")
+    testMerge("c2.c1",    "c2",     expect: "c2.**")
+    testMerge("s3.c0",    "v**.c0", expect: "v**.c0")
+    testMerge("c0",       "s2.c1",  expect: "v**.c*")
+    testMerge("s1.s1.c2", "s1.c2",  expect: "s1.v**.c2")
+    testMerge("s1.s0",    "s2.s0",  expect: "v**")
+    testMerge("ct",       "c2",     expect: "c*")
+    testMerge("i1",       "i2",     expect: "i*")
+    testMerge("i*",       "i2",     expect: "i*")
+    testMerge("s0.i*.e3", "s0.e3",  expect: "s0.v**")
+    testMerge("i*",       "v**",    expect: "v**")
+    testMerge("s0.b.i1",  "s0.b.i0", expect: "s0.b.i*")
+    testMerge("s0.b",     "s0.1",   expect: "s0.v**")
+
+    testMerge("ct.s0.e0.v**.c0", "ct.s0.e0.v**.c0", expect: "ct.s0.e0.v**.c0")
+    testMerge("ct.s0.s0.c0",     "ct.s0.e0.s0.c0",  expect: "ct.s0.v**.c0")
+  }
+
+  func testMerge(_ lhsStr: String, _ rhsStr: String,
+                 expect expectStr: String) {
+    var lhsParser = StringParser(lhsStr)
+    let lhs = try! lhsParser.parseProjectionPathFromSIL()
+    var rhsParser = StringParser(rhsStr)
+    let rhs = try! rhsParser.parseProjectionPathFromSIL()
+    var expectParser = StringParser(expectStr)
+    let expect = try! expectParser.parseProjectionPathFromSIL()
+
+    let result = lhs.merge(with: rhs)
+    assert(result == expect)
+    let result2 = rhs.merge(with: lhs)
+    assert(result2 == expect)
+  }
+
+  func subtracting() {
+    testSubtract("s0",           "s0.s1",        expect: "s1")
+    testSubtract("s0",           "s1",           expect: nil)
+    testSubtract("s0.s1",        "s0.s1",        expect: "")
+    testSubtract("i*.s1",        "i*.s1",        expect: nil)
+    testSubtract("ct.s1.0.i3.x", "ct.s1.0.i3.x", expect: "")
+    testSubtract("c0.s1.0.i3",   "c0.s1.0.i3.x", expect: "x")
+    testSubtract("s1.0.i3.x",    "s1.0.i3",      expect: nil)
+    testSubtract("v**.s1",       "v**.s1",       expect: nil)
+    testSubtract("i*",           "i*",           expect: nil)
+  }
+
+  func testSubtract(_ lhsStr: String, _ rhsStr: String, expect expectStr: String?) {
+    var lhsParser = StringParser(lhsStr)
+    let lhs = try! lhsParser.parseProjectionPathFromSIL()
+    var rhsParser = StringParser(rhsStr)
+    let rhs = try! rhsParser.parseProjectionPathFromSIL()
+
+    let result = lhs.subtract(from: rhs)
+
+    if let expectStr = expectStr {
       var expectParser = StringParser(expectStr)
       let expect = try! expectParser.parseProjectionPathFromSIL()
-
-      let result = lhs.merge(with: rhs)
-      assert(result == expect)
-      let result2 = rhs.merge(with: lhs)
-      assert(result2 == expect)
+      assert(result! == expect)
+    } else {
+      assert(result == nil)
     }
-   
-    func subtracting() {
-      testSubtract("s0",           "s0.s1",        expect: "s1")
-      testSubtract("s0",           "s1",           expect: nil)
-      testSubtract("s0.s1",        "s0.s1",        expect: "")
-      testSubtract("i*.s1",        "i*.s1",        expect: nil)
-      testSubtract("ct.s1.0.i3.x", "ct.s1.0.i3.x", expect: "")
-      testSubtract("c0.s1.0.i3",   "c0.s1.0.i3.x", expect: "x")
-      testSubtract("s1.0.i3.x",    "s1.0.i3",      expect: nil)
-      testSubtract("v**.s1",       "v**.s1",       expect: nil)
-      testSubtract("i*",           "i*",           expect: nil)
+  }
+
+  func matching() {
+    testMatch("ct", "c*",  expect: true)
+    testMatch("c1", "c*",  expect: true)
+    testMatch("s2", "v**", expect: true)
+    testMatch("1",  "v**", expect: true)
+    testMatch("e1", "v**", expect: true)
+    testMatch("c*", "c1",  expect: false)
+    testMatch("c*", "ct",  expect: false)
+    testMatch("v**", "s0", expect: false)
+    testMatch("i1", "i1",  expect: true)
+    testMatch("i1", "i*",  expect: true)
+    testMatch("i*", "i1",  expect: false)
+
+    testMatch("s0.s1", "s0.s1",     expect: true)
+    testMatch("s0.s2", "s0.s1",     expect: false)
+    testMatch("s0", "s0.v**",       expect: true)
+    testMatch("s0.s1", "s0.v**",    expect: true)
+    testMatch("s0.1.e2", "s0.v**",  expect: true)
+    testMatch("s0.v**.x.e2", "v**", expect: true)
+    testMatch("s0.v**", "s0.s1",    expect: false)
+    testMatch("s0.s1.c*", "s0.v**", expect: false)
+    testMatch("s0.v**", "s0.**",    expect: true)
+    testMatch("s1.v**", "s0.**",    expect: false)
+    testMatch("s0.**", "s0.v**",    expect: false)
+    testMatch("s0.s1", "s0.i*.s1",  expect: false)
+    testMatch("s0.b.s1", "s0.b.i*.s1",  expect: false)
+  }
+
+  func testMatch(_ lhsStr: String, _ rhsStr: String, expect: Bool) {
+    var lhsParser = StringParser(lhsStr)
+    let lhs = try! lhsParser.parseProjectionPathFromSIL()
+    var rhsParser = StringParser(rhsStr)
+    let rhs = try! rhsParser.parseProjectionPathFromSIL()
+    let result = lhs.matches(pattern: rhs)
+    assert(result == expect)
+  }
+
+  func overlapping() {
+    testOverlap("s0.s1.s2", "s0.s1.s2",     expect: true)
+    testOverlap("s0.s1.s2", "s0.s2.s2",     expect: false)
+    testOverlap("s0.s1.s2", "s0.e1.s2",     expect: false)
+    testOverlap("s0.s1.s2", "s0.s1",        expect: true)
+    testOverlap("s0.s1.s2", "s1.s2",        expect: false)
+
+    testOverlap("s0.c*.s2", "s0.ct.s2",     expect: true)
+    testOverlap("s0.c*.s2", "s0.c1.s2",     expect: true)
+    testOverlap("s0.c*.s2", "s0.c1.c2.s2",  expect: false)
+    testOverlap("s0.c*.s2", "s0.s2",        expect: false)
+
+    testOverlap("s0.v**.s2", "s0.s3.x",     expect: true)
+    testOverlap("s0.v**.s2.c2", "s0.s3.c1", expect: false)
+    testOverlap("s0.v**.s2", "s1.s3",       expect: false)
+    testOverlap("s0.v**.s2", "s0.v**.s3",   expect: true)
+
+    testOverlap("s0.**", "s0.s3.c1",        expect: true)
+    testOverlap("**", "s0.s3.c1",           expect: true)
+
+    testOverlap("i1", "i*",                 expect: true)
+    testOverlap("i1", "v**",                expect: true)
+    testOverlap("s0.i*.s1", "s0.s1",        expect: false)
+    testOverlap("s0.b.s1", "s0.b.i*.s1",    expect: false)
+    testOverlap("s0.b.i0.s1", "s0.b.i1.s1", expect: false)
+    testOverlap("s0.b.i2.s1", "s0.b.i1.s1", expect: false)
+    testOverlap("s0.b.s1", "s0.b.i0.s1",    expect: false)
+    testOverlap("s0.b", "s0.b.i1",          expect: true)
+    testOverlap("s0.b.i1", "s0.b",          expect: true)
+    testOverlap("s0.b.i1", "s0",            expect: true)
+  }
+
+  func testOverlap(_ lhsStr: String, _ rhsStr: String, expect: Bool) {
+    var lhsParser = StringParser(lhsStr)
+    let lhs = try! lhsParser.parseProjectionPathFromSIL()
+    var rhsParser = StringParser(rhsStr)
+    let rhs = try! rhsParser.parseProjectionPathFromSIL()
+    let result = lhs.mayOverlap(with: rhs)
+    assert(result == expect)
+    let reversedResult = rhs.mayOverlap(with: lhs)
+    assert(reversedResult == expect)
+  }
+
+  func predicates() {
+    testPredicate("v**",           \.hasClassProjection, expect: false)
+    testPredicate("v**.c0.s1.v**", \.hasClassProjection, expect: true)
+    testPredicate("c0.**",         \.hasClassProjection, expect: true)
+    testPredicate("c0.c1",         \.hasClassProjection, expect: true)
+    testPredicate("ct",            \.hasClassProjection, expect: true)
+    testPredicate("s0",            \.hasClassProjection, expect: false)
+
+    testPredicate("v**", \.mayHaveClassProjection, expect: false)
+    testPredicate("c0",  \.mayHaveClassProjection, expect: true)
+    testPredicate("1",   \.mayHaveClassProjection, expect: false)
+    testPredicate("**",  \.mayHaveClassProjection, expect: true)
+
+    testPredicate("v**", \.mayHaveTwoClassProjections, expect: false)
+    testPredicate("c0",  \.mayHaveTwoClassProjections, expect: false)
+    testPredicate("**",  \.mayHaveTwoClassProjections, expect: true)
+    testPredicate("v**.c*.s2.1.c0",   \.mayHaveTwoClassProjections, expect: true)
+    testPredicate("c*.s2.1.c0.v**",   \.mayHaveTwoClassProjections, expect: true)
+    testPredicate("v**.c*.**",        \.mayHaveTwoClassProjections, expect: true)
+  }
+
+  func testPredicate(_ pathStr: String, _ property: (SmallProjectionPath) -> Bool, expect: Bool) {
+    var parser = StringParser(pathStr)
+    let path = try! parser.parseProjectionPathFromSIL()
+    let result = property(path)
+    assert(result == expect)
+  }
+
+  func path2path() {
+    testPath2Path("s0.b.e2.3.c4.s1", { $0.popAllValueFields() }, expect: "c4.s1")
+    testPath2Path("v**.c4.s1",     { $0.popAllValueFields() }, expect: "c4.s1")
+    testPath2Path("**",            { $0.popAllValueFields() }, expect: "**")
+
+    testPath2Path("s0.e2.3.c4.s1.e2.v**.**", { $0.popLastClassAndValuesFromTail() }, expect: "s0.e2.3.c4.s1.e2.v**.**")
+    testPath2Path("s0.c2.3.c4.s1",           { $0.popLastClassAndValuesFromTail() }, expect: "s0.c2.3")
+    testPath2Path("v**.c*.s1",               { $0.popLastClassAndValuesFromTail() }, expect: "v**")
+    testPath2Path("s1.ct.v**",               { $0.popLastClassAndValuesFromTail() }, expect: "s1")
+    testPath2Path("c0.c1.c2",                { $0.popLastClassAndValuesFromTail() }, expect: "c0.c1")
+    testPath2Path("**",                      { $0.popLastClassAndValuesFromTail() }, expect: "**")
+
+    testPath2Path("v**.c3", { $0.popIfMatches(.anyValueFields) }, expect: "v**.c3")
+    testPath2Path("**",     { $0.popIfMatches(.anyValueFields) }, expect: "**")
+    testPath2Path("s0.c3",  { $0.popIfMatches(.anyValueFields) }, expect: nil)
+
+    testPath2Path("c0.s3",  { $0.popIfMatches(.anyClassField) }, expect: nil)
+    testPath2Path("**",     { $0.popIfMatches(.anyClassField) }, expect: "**")
+    testPath2Path("c*.e3",  { $0.popIfMatches(.anyClassField) }, expect: "e3")
+
+    testPath2Path("i*.e3.s0", { $0.popIfMatches(.enumCase, index: 3) }, expect: nil)
+    testPath2Path("i1.e3.s0", { $0.popIfMatches(.enumCase, index: 3) }, expect: nil)
+    testPath2Path("i*.e3.s0", { $0.popIfMatches(.indexedElement, index: 0) }, expect: "e3.s0")
+  }
+
+  func testPath2Path(_ pathStr: String, _ transform: (SmallProjectionPath) -> SmallProjectionPath?, expect: String?) {
+    var parser = StringParser(pathStr)
+    let path = try! parser.parseProjectionPathFromSIL()
+    let result = transform(path)
+    if let expect = expect {
+      var expectParser = StringParser(expect)
+      let expectPath = try! expectParser.parseProjectionPathFromSIL()
+      assert(result == expectPath)
+    } else {
+      assert(result == nil)
     }
+  }
 
-    func testSubtract(_ lhsStr: String, _ rhsStr: String, expect expectStr: String?) {
-      var lhsParser = StringParser(lhsStr)
-      let lhs = try! lhsParser.parseProjectionPathFromSIL()
-      var rhsParser = StringParser(rhsStr)
-      let rhs = try! rhsParser.parseProjectionPathFromSIL()
+  func indexedElements() {
+    let p1 = SmallProjectionPath(.indexedElement, index: 1)
+    let (k1, i1, s1) = p1.pop()
+    assert(k1 == .indexedElement && i1 == 1 && s1.isEmpty)
 
-      let result = lhs.subtract(from: rhs)
+    let p2 = SmallProjectionPath(.indexedElement, index: -1)
+    let (k2, _, s2) = p2.pop()
+    assert(k2 == .anything && s2.isEmpty)
 
-      if let expectStr = expectStr {
-        var expectParser = StringParser(expectStr)
-        let expect = try! expectParser.parseProjectionPathFromSIL()
-        assert(result! == expect)
-      } else {
-        assert(result == nil)
-      }
-    }
+    let p3 = SmallProjectionPath(.indexedElement, index: Int.max >> 12)
+    let (k3, i3, s3) = p3.pop()
+    assert(k3 == .indexedElement && i3 == Int.max >> 12 && s3.isEmpty)
 
-    func matching() {
-      testMatch("ct", "c*",  expect: true)
-      testMatch("c1", "c*",  expect: true)
-      testMatch("s2", "v**", expect: true)
-      testMatch("1",  "v**", expect: true)
-      testMatch("e1", "v**", expect: true)
-      testMatch("c*", "c1",  expect: false)
-      testMatch("c*", "ct",  expect: false)
-      testMatch("v**", "s0", expect: false)
-      testMatch("i1", "i1",  expect: true)
-      testMatch("i1", "i*",  expect: true)
-      testMatch("i*", "i1",  expect: false)
-
-      testMatch("s0.s1", "s0.s1",     expect: true)
-      testMatch("s0.s2", "s0.s1",     expect: false)
-      testMatch("s0", "s0.v**",       expect: true)
-      testMatch("s0.s1", "s0.v**",    expect: true)
-      testMatch("s0.1.e2", "s0.v**",  expect: true)
-      testMatch("s0.v**.x.e2", "v**", expect: true)
-      testMatch("s0.v**", "s0.s1",    expect: false)
-      testMatch("s0.s1.c*", "s0.v**", expect: false)
-      testMatch("s0.v**", "s0.**",    expect: true)
-      testMatch("s1.v**", "s0.**",    expect: false)
-      testMatch("s0.**", "s0.v**",    expect: false)
-      testMatch("s0.s1", "s0.i*.s1",  expect: true)
-      testMatch("s0.b.s1", "s0.b.i*.s1",  expect: true)
-    }
-
-    func testMatch(_ lhsStr: String, _ rhsStr: String, expect: Bool) {
-      var lhsParser = StringParser(lhsStr)
-      let lhs = try! lhsParser.parseProjectionPathFromSIL()
-      var rhsParser = StringParser(rhsStr)
-      let rhs = try! rhsParser.parseProjectionPathFromSIL()
-      let result = lhs.matches(pattern: rhs)
-      assert(result == expect)
-    }
-
-    func overlapping() {
-      testOverlap("s0.s1.s2", "s0.s1.s2",     expect: true)
-      testOverlap("s0.s1.s2", "s0.s2.s2",     expect: false)
-      testOverlap("s0.s1.s2", "s0.e1.s2",     expect: false)
-      testOverlap("s0.s1.s2", "s0.s1",        expect: true)
-      testOverlap("s0.s1.s2", "s1.s2",        expect: false)
-
-      testOverlap("s0.c*.s2", "s0.ct.s2",     expect: true)
-      testOverlap("s0.c*.s2", "s0.c1.s2",     expect: true)
-      testOverlap("s0.c*.s2", "s0.c1.c2.s2",  expect: false)
-      testOverlap("s0.c*.s2", "s0.s2",        expect: false)
-
-      testOverlap("s0.v**.s2", "s0.s3.x",     expect: true)
-      testOverlap("s0.v**.s2.c2", "s0.s3.c1", expect: false)
-      testOverlap("s0.v**.s2", "s1.s3",       expect: false)
-      testOverlap("s0.v**.s2", "s0.v**.s3",   expect: true)
-
-      testOverlap("s0.**", "s0.s3.c1",        expect: true)
-      testOverlap("**", "s0.s3.c1",           expect: true)
-
-      testOverlap("i1", "i*",                 expect: true)
-      testOverlap("i1", "v**",                expect: true)
-      testOverlap("s0.i*.s1", "s0.s1",        expect: true)
-      testOverlap("s0.b.s1", "s0.b.i*.s1",    expect: true)
-      testOverlap("s0.b.i0.s1", "s0.b.i1.s1", expect: false)
-      testOverlap("s0.b.i2.s1", "s0.b.i1.s1", expect: false)
-      testOverlap("s0.b.s1", "s0.b.i0.s1",    expect: true)
-      testOverlap("s0.b", "s0.b.i1",          expect: false)
-      testOverlap("s0.b.i1", "s0.b",          expect: false)
-      testOverlap("s0.b.i1", "s0",            expect: true)
-    }
-
-    func testOverlap(_ lhsStr: String, _ rhsStr: String, expect: Bool) {
-      var lhsParser = StringParser(lhsStr)
-      let lhs = try! lhsParser.parseProjectionPathFromSIL()
-      var rhsParser = StringParser(rhsStr)
-      let rhs = try! rhsParser.parseProjectionPathFromSIL()
-      let result = lhs.mayOverlap(with: rhs)
-      assert(result == expect)
-      let reversedResult = rhs.mayOverlap(with: lhs)
-      assert(reversedResult == expect)
-    }
-
-    func predicates() {
-      testPredicate("v**",           \.hasClassProjection, expect: false)
-      testPredicate("v**.c0.s1.v**", \.hasClassProjection, expect: true)
-      testPredicate("c0.**",         \.hasClassProjection, expect: true)
-      testPredicate("c0.c1",         \.hasClassProjection, expect: true)
-      testPredicate("ct",            \.hasClassProjection, expect: true)
-      testPredicate("s0",            \.hasClassProjection, expect: false)
-
-      testPredicate("v**", \.mayHaveClassProjection, expect: false)
-      testPredicate("c0",  \.mayHaveClassProjection, expect: true)
-      testPredicate("1",   \.mayHaveClassProjection, expect: false)
-      testPredicate("**",  \.mayHaveClassProjection, expect: true)
-
-      testPredicate("v**", \.mayHaveTwoClassProjections, expect: false)
-      testPredicate("c0",  \.mayHaveTwoClassProjections, expect: false)
-      testPredicate("**",  \.mayHaveTwoClassProjections, expect: true)
-      testPredicate("v**.c*.s2.1.c0",   \.mayHaveTwoClassProjections, expect: true)
-      testPredicate("c*.s2.1.c0.v**",   \.mayHaveTwoClassProjections, expect: true)
-      testPredicate("v**.c*.**",        \.mayHaveTwoClassProjections, expect: true)
-    }
-
-    func testPredicate(_ pathStr: String, _ property: (SmallProjectionPath) -> Bool, expect: Bool) {
-      var parser = StringParser(pathStr)
-      let path = try! parser.parseProjectionPathFromSIL()
-      let result = property(path)
-      assert(result == expect)
-    }
-    
-    func path2path() {
-      testPath2Path("s0.b.e2.3.c4.s1", { $0.popAllValueFields() }, expect: "c4.s1")
-      testPath2Path("v**.c4.s1",     { $0.popAllValueFields() }, expect: "c4.s1")
-      testPath2Path("**",            { $0.popAllValueFields() }, expect: "**")
-
-      testPath2Path("s0.e2.3.c4.s1.e2.v**.**", { $0.popLastClassAndValuesFromTail() }, expect: "s0.e2.3.c4.s1.e2.v**.**")
-      testPath2Path("s0.c2.3.c4.s1",           { $0.popLastClassAndValuesFromTail() }, expect: "s0.c2.3")
-      testPath2Path("v**.c*.s1",               { $0.popLastClassAndValuesFromTail() }, expect: "v**")
-      testPath2Path("s1.ct.v**",               { $0.popLastClassAndValuesFromTail() }, expect: "s1")
-      testPath2Path("c0.c1.c2",                { $0.popLastClassAndValuesFromTail() }, expect: "c0.c1")
-      testPath2Path("**",                      { $0.popLastClassAndValuesFromTail() }, expect: "**")
-
-      testPath2Path("v**.c3", { $0.popIfMatches(.anyValueFields) }, expect: "v**.c3")
-      testPath2Path("**",     { $0.popIfMatches(.anyValueFields) }, expect: "**")
-      testPath2Path("s0.c3",  { $0.popIfMatches(.anyValueFields) }, expect: nil)
-      
-      testPath2Path("c0.s3",  { $0.popIfMatches(.anyClassField) }, expect: nil)
-      testPath2Path("**",     { $0.popIfMatches(.anyClassField) }, expect: "**")
-      testPath2Path("c*.e3",  { $0.popIfMatches(.anyClassField) }, expect: "e3")
-
-      testPath2Path("i*.e3.s0", { $0.popIfMatches(.enumCase, index: 3) }, expect: "s0")
-      testPath2Path("i1.e3.s0", { $0.popIfMatches(.enumCase, index: 3) }, expect: nil)
-      testPath2Path("i*.e3.s0", { $0.popIfMatches(.indexedElement, index: 0) }, expect: "i*.e3.s0")
-    }
-
-    func testPath2Path(_ pathStr: String, _ transform: (SmallProjectionPath) -> SmallProjectionPath?, expect: String?) {
-      var parser = StringParser(pathStr)
-      let path = try! parser.parseProjectionPathFromSIL()
-      let result = transform(path)
-      if let expect = expect {
-        var expectParser = StringParser(expect)
-        let expectPath = try! expectParser.parseProjectionPathFromSIL()
-        assert(result == expectPath)
-      } else {
-        assert(result == nil)
-      }
-    }
+    let p4 = p3.push(.indexedElement, index: Int.max)
+    let (k4, _, s4) = p4.pop()
+    assert(k4 == .anything && s4.isEmpty)
   }
 }

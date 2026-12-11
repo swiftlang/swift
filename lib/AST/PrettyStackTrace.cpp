@@ -29,7 +29,6 @@
 #include "swift/Basic/SourceManager.h"
 #include "clang/AST/Type.h"
 #include "llvm/Support/raw_ostream.h"
-#include "llvm/Support/MemoryBuffer.h"
 
 using namespace swift;
 
@@ -94,11 +93,17 @@ void swift::printDeclDescription(llvm::raw_ostream &out, const Decl *D,
         case AccessorKind::Init:
           out << "init";
           break;
-        case AccessorKind::Modify2:
-          out << "modify2";
+        case AccessorKind::YieldingMutate:
+          out << "yielding_mutate";
           break;
-        case AccessorKind::Read2:
-          out << "read2";
+        case AccessorKind::YieldingBorrow:
+          out << "yielding_borrow";
+          break;
+        case AccessorKind::Borrow:
+          out << "borrow";
+          break;
+        case AccessorKind::Mutate:
+          out << "mutate";
           break;
         }
 
@@ -113,6 +118,10 @@ void swift::printDeclDescription(llvm::raw_ostream &out, const Decl *D,
       out << "extension of " << extendedTy;
       hasPrintedName = true;
     }
+  } else if (auto *ID = dyn_cast<ImportDecl>(D)) {
+    out << "import of ";
+    ID->getImportPath().print(out);
+    hasPrintedName = true;
   }
 
   if (!hasPrintedName)
@@ -211,9 +220,6 @@ namespace {
       return nullptr;
     }
     Decl *visitUnboundGenericType(UnboundGenericType *type) {
-      return type->getDecl();
-    }
-    Decl *visitBoundGenericType(BoundGenericType *type) {
       return type->getDecl();
     }
     Decl *visitNominalType(NominalType *type) {

@@ -110,7 +110,7 @@ extension String.UnicodeScalarView: BidirectionalCollection {
     return _uncheckedIndex(after: i)
   }
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(__always)
   internal func _uncheckedIndex(after i: Index) -> Index {
     // TODO(String performance): isASCII fast-path
@@ -134,12 +134,12 @@ extension String.UnicodeScalarView: BidirectionalCollection {
     return _uncheckedIndex(before: i)
   }
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(__always)
   internal func _uncheckedIndex(before i: Index) -> Index {
     // TODO(String performance): isASCII fast-path
     if _fastPath(_guts.isFastUTF8) {
-      let len = unsafe _guts.withFastUTF8 { utf8 in
+      let len = _guts.withFastUTF8 { utf8 in
         unsafe _utf8ScalarLength(utf8, endingAt: i._encodedOffset)
       }
       _internalInvariant(len <= 4, "invalid UTF8")
@@ -171,7 +171,7 @@ extension String.UnicodeScalarView: BidirectionalCollection {
     return _guts.errorCorrectedScalar(startingAt: i._encodedOffset).0
   }
 
-  @_alwaysEmitIntoClient // Swift 5.1 bug fix
+  @export(implementation) // Swift 5.1 bug fix
   public func distance(from start: Index, to end: Index) -> Int {
     let start = _guts.validateInclusiveScalarIndex(start)
     let end = _guts.validateInclusiveScalarIndex(end)
@@ -192,7 +192,7 @@ extension String.UnicodeScalarView: BidirectionalCollection {
     return count
   }
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func index(_ i: Index, offsetBy distance: Int) -> Index {
     var i = _guts.validateInclusiveScalarIndex(i)
 
@@ -210,7 +210,7 @@ extension String.UnicodeScalarView: BidirectionalCollection {
     return i
   }
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func index(
     _ i: Index, offsetBy distance: Int, limitedBy limit: Index
   ) -> Index? {
@@ -495,6 +495,10 @@ extension String.UnicodeScalarView: CustomReflectable {
 extension String.UnicodeScalarView {
   public typealias SubSequence = Substring.UnicodeScalarView
 
+  /// Accesses a contiguous subrange of the collection's elements.
+  ///
+  /// - Parameter r: A range of the collection's indices. The bounds of the
+  ///   range must be valid indices of the collection.
   @available(swift, introduced: 4)
   public subscript(r: Range<Index>) -> String.UnicodeScalarView.SubSequence {
     let r = _guts.validateScalarRange(r)
@@ -525,5 +529,16 @@ extension String.UnicodeScalarView {
 
     let r = i.encoded(offsetBy: -len)._scalarAligned
     return r._knownUTF16
+  }
+}
+
+extension String.UnicodeScalarView {
+  /// Returns a boolean value indicating whether this unicode scalar view
+  /// is trivially identical to `other`.
+  ///
+  /// - Complexity: O(1)
+  @available(StdlibDeploymentTarget 6.4, *)
+  public func isTriviallyIdentical(to other: Self) -> Bool {
+    self._guts.isTriviallyIdentical(to: other._guts)
   }
 }

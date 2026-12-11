@@ -64,7 +64,7 @@ public func publicFuncWithOpaqueReturnType() -> some PublicProto {
 
 @available(SwiftStdlib 5.1, *)
 @_alwaysEmitIntoClient public func publicAEICFuncWithOpaqueReturnType() -> some Any {
-  if #available(macOS 20, *) {
+  if #available(macOS 99, *) {
     return 3
   } else {
     return "hi"
@@ -98,16 +98,40 @@ struct InternalWrapper {
 
 // MARK: - Global vars
 
-public var publicGlobalVar: Int = NoTypecheck.int
-public var publicGlobalVarTypealias: PublicIntAlias = 1
-public var publicGlobalVarInferredType = ""
-public var publicGlobalVarInferredInferredGeneric: [_] = [1]
-public var publicGlobalVarTypealiasGeneric: PublicIntAlias? = 1
-public var (publicGlobalVarInferredTuplePatX, publicGlobalVarInferredTuplePatY) = (0, 1)
+nonisolated(unsafe) public var publicGlobalVar: Int = NoTypecheck.int
+nonisolated(unsafe) public var publicGlobalVarTypealias: PublicIntAlias = 1
+nonisolated(unsafe) public var publicGlobalVarInferredType = ""
+nonisolated(unsafe) public var publicGlobalVarInferredInferredGeneric: [_] = [1]
+nonisolated(unsafe) public var publicGlobalVarTypealiasGeneric: PublicIntAlias? = 1
+nonisolated(unsafe) public var (publicGlobalVarInferredTuplePatX, publicGlobalVarInferredTuplePatY) = (0, 1)
 
-var internalGlobalVar: NoTypecheck = NoTypecheck()
-var internalGlobalVarInferredType = NoTypecheck()
-var internalGlobalTypealiasVar: PublicIntAlias = NoTypecheck.int
+nonisolated(unsafe) var internalGlobalVar: NoTypecheck = NoTypecheck()
+nonisolated(unsafe) var internalGlobalVarInferredType = NoTypecheck()
+nonisolated(unsafe) var internalGlobalTypealiasVar: PublicIntAlias = NoTypecheck.int
+
+@backDeployed(before: macOS 99, iOS 99, tvOS 99, watchOS 99, visionOS 99)
+public private(set) var publicGlobalVarBackDeployedWithPrivateSetter: Int {
+  get { 0 }
+  set { // Implicitly not @backDeployed.
+    _ = NoTypecheck()
+  }
+}
+
+@backDeployed(before: macOS 99, iOS 99, tvOS 99, watchOS 99, visionOS 99)
+public internal(set) var publicGlobalVarBackDeployedWithInternalSetter: Int {
+  get { 0 }
+  set { // Implicitly not @backDeployed.
+    _ = NoTypecheck()
+  }
+}
+
+@backDeployed(before: macOS 99, iOS 99, tvOS 99, watchOS 99, visionOS 99)
+public package(set) var publicGlobalVarBackDeployedWithPackageSetter: Int {
+  get { 0 }
+  set { // Implicitly not @backDeployed.
+    _ = NoTypecheck()
+  }
+}
 
 // MARK: - Nominal types
 
@@ -377,4 +401,8 @@ extension PublicStruct {
   public static func <<<(lhs: inout Self, rhs: Self) {
     lhs = rhs
   }
+}
+
+public class LazyPropertyWithClosureType {
+  public lazy var lazyVar: Int = { 2 }()
 }

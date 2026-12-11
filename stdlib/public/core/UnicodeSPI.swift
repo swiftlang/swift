@@ -184,7 +184,7 @@ extension Unicode.Scalar.Properties {
   public var _caseFolded: String {
     var buffer: (UInt32, UInt32, UInt32) = (.max, .max, .max)
 
-    unsafe withUnsafeMutableBytes(of: &buffer) {
+    withUnsafeMutableBytes(of: &buffer) {
       // This is safe because the memory is already UInt32
       let ptr = unsafe $0.baseAddress!.assumingMemoryBound(to: UInt32.self)
       unsafe _swift_stdlib_getCaseMapping(_scalar.value, ptr)
@@ -194,7 +194,7 @@ extension Unicode.Scalar.Properties {
     // Max mapping is 3 scalars and the max UTF8 bytes of a scalar is 4.
     result.reserveCapacity(12)
 
-    unsafe withUnsafeBytes(of: &buffer) {
+    withUnsafeBytes(of: &buffer) {
       for unsafe scalar in unsafe $0.bindMemory(to: UInt32.self) {
         guard scalar != .max else {
           break
@@ -205,37 +205,5 @@ extension Unicode.Scalar.Properties {
     }
 
     return result
-  }
-}
-
-//===----------------------------------------------------------------------===//
-// String Word Breaking
-//===----------------------------------------------------------------------===//
-
-extension String {
-  @_spi(_Unicode)
-  @available(SwiftStdlib 5.7, *)
-  public func _wordIndex(after i: String.Index) -> String.Index {
-    let i = _guts.validateWordIndex(i)
-
-    let next = _guts.nextWordIndex(startingAt: i._encodedOffset)
-    return String.Index(_encodedOffset: next)
-  }
-
-  @_spi(_Unicode)
-  @available(SwiftStdlib 5.7, *)
-  public func _wordIndex(before i: String.Index) -> String.Index {
-    let i = _guts.validateInclusiveWordIndex(i)
-
-    _precondition(i > startIndex, "String index is out of bounds")
-
-    let previous = _guts.previousWordIndex(endingAt: i._encodedOffset)
-    return String.Index(_encodedOffset: previous)
-  }
-
-  @_spi(_Unicode)
-  @available(SwiftStdlib 5.7, *)
-  public func _nearestWordIndex(atOrBelow i: String.Index) -> String.Index {
-    _guts.validateInclusiveWordIndex(i)
   }
 }

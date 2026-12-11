@@ -13,12 +13,21 @@ Mangling
   mangled-name ::= '_T0' global // Swift 4.0
   mangled-name ::= '$S' global  // Swift 4.2
   mangled-name ::= '$e' global  // Embedded Swift (unstable)
+  mangled-name ::= async-main-entry-point
 
 All Swift-mangled names begin with a common prefix. Since Swift 4.0, the
 compiler has used variations of the mangling described in this document, though
 pre-stable versions may not exactly conform to this description. By using
 distinct prefixes, tools can attempt to accommodate bugs and version variations
 in pre-stable versions of Swift.
+
+The one exception is the async entry point that runs a program's top-level
+code, which carries no prefix at all::
+
+  async-main-entry-point ::= 'async_Main'
+
+It is still a Swift async function, so its funclets take the usual mangled
+suffixes (``async_MainTY1_``, ``async_MainTQ0_``, ``async_MainTu``, ...).
 
 The basic mangling scheme is a list of 'operators' where the operators are
 structured in a post-fix order. For example the mangling may start with an
@@ -113,9 +122,17 @@ The following symbolic reference kinds are currently implemented:
     objective-c-protocol-relative-reference  ::=  '\x0C'  .{4} // Reference points directly to a objective-c protcol reference
    #endif
 
-A mangled name may also include ``\xFF`` bytes, which are only used for
-alignment padding. They do not affect what the mangled name references and can
-be skipped over and ignored.
+Mangled names that contain relative symbolic references may include ``\xFF``
+bytes for alignment padding purposes. These bytes do not affect what the mangled
+name references and can be skipped over and ignored.
+
+DISCUSSION: A relative symbolic reference encodes a symbol by adding the offset
+integer value contained within the relative symbolic reference to the address in
+memory of the first byte of the relative symbolic reference. The addition of
+padding bytes is used to manipulate the location of that first byte so that the
+address of is already aligned in the same manner as the symbol that is
+ultimately referenced. Thus only an offset must be added to that address instead
+of also needing to consider alignment differences.
 
 Globals
 ~~~~~~~
@@ -128,6 +145,9 @@ Globals
   global ::= type 'MP'                   // type metadata pattern
   global ::= type 'Ma'                   // type metadata access function
   global ::= type 'ML'                   // type metadata lazy cache variable
+  global ::= type 'MD'                   // type metadata demangling cache variable (old)
+  global ::= type 'Md'                   // type metadata demangling cache variable
+  global ::= type 'MR'                   // type metadata mangled name ref
   global ::= nominal-type 'Mr'           // generic type completion function
   global ::= nominal-type 'Mi'           // generic type instantiation function
   global ::= nominal-type 'MI'           // generic type instantiation cache
@@ -236,6 +256,7 @@ types where the metadata itself has unknown layout.)
   global ::= global 'TI'                 // implementation of a dynamic_replaceable function
   global ::= global 'Tu'                 // async function pointer of a function
   global ::= global 'TX'                 // function pointer of a dynamic_replaceable function
+  global ::= global 'Twa'                // back deployment copy
   global ::= global 'Twb'                // back deployment thunk
   global ::= global 'TwB'                // back deployment fallback function
   global ::= global 'Twc'                // coro function pointer of a function
@@ -251,6 +272,7 @@ types where the metadata itself has unknown layout.)
   global ::= global 'Tm'                 // merged function
   global ::= entity                      // some identifiable thing
   global ::= type type generic-signature? 'TR'  // reabstraction thunk
+  global ::= type type generic-signature? 'TTv' // value conversion thunk
   global ::= impl-function-type type generic-signature? 'Tz' index?    // objc-to-swift-async completion handler block implementation
   global ::= impl-function-type type generic-signature? 'TZ' index?    // objc-to-swift-async completion handler block implementation predefined by runtime
   global ::= type type type generic-signature? 'Ty'  // reabstraction thunk with dynamic 'Self' capture
@@ -271,7 +293,9 @@ types where the metadata itself has unknown layout.)
   global ::= assoc-type-name 'Tl'        // associated type descriptor
   global ::= assoc-type-name 'TM'        // default associated type witness accessor (HISTORICAL)
   global ::= type assoc-type-list protocol 'Tn' // associated conformance descriptor
+  global ::= type type protocol 'Tn'            // associated conformance descriptor (with generic type parameter as subject)
   global ::= type assoc-type-list protocol 'TN' // default associated conformance witness accessor
+  global ::= type type protocol 'TN'            // default associated conformance witness accessor (with generic type parameter as subject)
   global ::= type protocol 'Tb'          // base conformance descriptor
 
   REABSTRACT-THUNK-TYPE ::= 'R'          // reabstraction thunk
@@ -281,6 +305,19 @@ types where the metadata itself has unknown layout.)
 
 All reabstraction thunks have the "from" and "to" types in that order, and
 are always non-polymorphic ``<impl-function-type>`` types.
+
+A back deployment copy is a module's own copy of an entity of a back-deployed
+struct or enum from another module. A module whose deployment target predates
+the type emits its own copy of the type, and gives its copies of the type
+metadata access function and the nominal type descriptor a distinct name, so
+that it can reference the defining module's entities by their usual names.
+The access function's copy references the defining module's access function
+weakly, and uses it when it is available at runtime. The module's conformance
+records for the type also refer weakly to the defining module's descriptor, so
+that the runtime applies them to the defining module's metadata. For example,
+``$s5MyKit5PointVMaTwa`` is a back deployment copy of ``$s5MyKit5PointVMa``,
+and ``$s5MyKit5PointVMnTwa`` is a back deployment copy of
+``$s5MyKit5PointVMn``.
 
 ::
 
@@ -368,6 +405,7 @@ Entities
   entity-spec ::= entity 'fa'                // runtime discoverable attribute generator
   entity-spec ::= 'fi'                       // non-local variable initializer
   entity-spec ::= 'fP'                       // property wrapper backing initializer
+  entity-spec ::= 'fF'                       // property wrapped field init accessor
   entity-spec ::= 'fW'                       // property wrapper init from projected value
   entity-spec ::= 'fD'                       // deallocating destructor; untyped
   entity-spec ::= 'fZ'                       // isolated deallocating destructor; untyped
@@ -399,7 +437,9 @@ Entities
   ACCESSOR ::= 'l' ADDRESSOR-KIND            // non-mutable addressor
   ACCESSOR ::= 'p'                           // pseudo accessor referring to the storage itself
   ACCESSOR ::= 'x'                           // modify
-  ACCESSOR ::= 'y'                           // read
+  ACCESSOR ::= 'y'                           // 'yielding borrow' (formerly `read`)
+  ACCESSOR ::= 'b'                           // borrow
+  ACCESSOR ::= 'z'                           // `yielding modify' (formerly `mutate`)
 
   ADDRESSOR-KIND ::= 'u'                     // unsafe addressor (no owner)
   ADDRESSOR-KIND ::= 'O'                     // owning addressor (non-native owner), not used anymore
@@ -702,6 +742,9 @@ Types
   type ::= type 'Bv' NATURAL '_'             // Builtin.Vec<n>x<type>
   type ::= type type 'BV'                    // Builtin.FixedArray<N, T>
   type ::= 'Bw'                              // Builtin.Word
+#if SWIFT_RUNTIME_VERSION >= 6.2
+  type ::= 'BA'                              // Builtin.ImplicitActor
+#endif
   type ::= function-signature 'c'            // function type (escaping)
   type ::= function-signature 'X' FUNCTION-KIND // special function type
   type ::= bound-generic-type
@@ -739,6 +782,13 @@ Types
   FUNCTION-KIND ::= 'zC' C-TYPE              // C function pointer / C++ method type with non-canonical C type
   FUNCTION-KIND ::= 'A'                      // @auto_closure function type (escaping)
   FUNCTION-KIND ::= 'E'                      // function type (noescape)
+
+#if SWIFT_RUNTIME_VERSION >= 6.6
+  FUNCTION-KIND ::= 'K' CALLED-ONCE          // @auto_closure function type with execution semantics (noescape)
+  FUNCTION-KIND ::= 'A' CALLED-ONCE          // @auto_closure function type with execution semantics (escaping)
+  FUNCTION-KIND ::= 'E' CALLED-ONCE          // function type with execution semantics (noescape)
+  FUNCTION-KIND ::= CALLED-ONCE              // function type with execution semantics (escaping)
+#endif
 
   C-TYPE ::= NATURAL IDENTIFIER-STRING       // raw Itanium mangling
 
@@ -846,7 +896,7 @@ mangled in to disambiguate.
   impl-function-type ::= type* 'I' FUNC-ATTRIBUTES '_'
   impl-function-type ::= type* generic-signature 'I' FUNC-ATTRIBUTES '_'
 
-  FUNC-ATTRIBUTES ::= PATTERN-SUBS? INVOCATION-SUB? PSEUDO-GENERIC? CALLEE-ESCAPE? ISOLATION? DIFFERENTIABILITY-KIND? CALLEE-CONVENTION FUNC-REPRESENTATION? COROUTINE-KIND? SENDABLE? ASYNC? SENDING-RESULT? (PARAM-CONVENTION PARAM-DIFFERENTIABILITY?)* RESULT-CONVENTION* ('Y' PARAM-CONVENTION)* ('z' RESULT-CONVENTION RESULT-DIFFERENTIABILITY?)?
+  FUNC-ATTRIBUTES ::= PATTERN-SUBS? INVOCATION-SUB? PSEUDO-GENERIC? CALLEE-ESCAPE? ISOLATION? CALLED-ONCE? DIFFERENTIABILITY-KIND? CALLEE-CONVENTION FUNC-REPRESENTATION? COROUTINE-KIND? SENDABLE? ASYNC? SENDING-RESULT? (PARAM-CONVENTION PARAM-DIFFERENTIABILITY?)* RESULT-CONVENTION* ('Y' PARAM-CONVENTION)* ('z' RESULT-CONVENTION RESULT-DIFFERENTIABILITY?)?
 
   PATTERN-SUBS ::= 's'                       // has pattern substitutions
   INVOCATION-SUB ::= 'I'                     // has invocation substitutions
@@ -855,6 +905,14 @@ mangled in to disambiguate.
   CALLEE-ESCAPE ::= 'e'                      // @escaping (inverse of SIL @noescape)
 
   ISOLATION ::= 'A'                          // @isolated(any)
+#if SWIFT_RUNTIME_VERSION >= 6.4
+  ISOLATION ::= 'N'                          // nonisolated(nonsending)
+#endif
+
+#if SWIFT_RUNTIME_VERSION >= 6.6
+  CALLED-ONCE ::= 'O'                        // @once
+  CALLED-ONCE ::= 'Oo'                       // @callable(once)
+#endif
 
   DIFFERENTIABILITY-KIND ::= 'd'             // @differentiable
   DIFFERENTIABILITY-KIND ::= 'l'             // @differentiable(_linear)
@@ -873,6 +931,7 @@ mangled in to disambiguate.
   FUNC-REPRESENTATION ::= 'M'                // Swift method
   FUNC-REPRESENTATION ::= 'J'                // ObjC method
   FUNC-REPRESENTATION ::= 'K'                // closure
+  FUNC-REPRESENTATION ::= 'V'                // COM method
   FUNC-REPRESENTATION ::= 'W'                // protocol witness
 
   COROUTINE-KIND ::= 'A'                     // yield-once coroutine
@@ -919,6 +978,9 @@ mangled in to disambiguate.
   RESULT-CONVENTION ::= 'u'                  // unowned inner pointer
   RESULT-CONVENTION ::= 'a'                  // auto-released
   RESULT-CONVENTION ::= 'k'                  // pack
+  RESULT-CONVENTION ::= 'l'                  // guaranteed address
+  RESULT-CONVENTION ::= 'g'                  // guaranteed
+  RESULT-CONVENTION ::= 'm'                  // inout
 
   RESULT-DIFFERENTIABILITY ::= 'w'            // @noDerivative
 
@@ -1341,7 +1403,7 @@ Some kinds need arguments, which precede ``Tf``.
   spec-arg ::= identifier
   spec-arg ::= type
 
-  SPEC-INFO ::= FRAGILE? ASYNC-REMOVED? PASSID
+  SPEC-INFO ::= FRAGILE? (ASYNC-REMOVED|REPR-CHANGED)? PASSID
 
   PASSID ::= '0'                             // AllocBoxToStack,
   PASSID ::= '1'                             // ClosureSpecializer,
@@ -1351,14 +1413,19 @@ Some kinds need arguments, which precede ``Tf``.
   PASSID ::= '5'                             // GenericSpecializer,
   PASSID ::= '6'                             // MoveDiagnosticInOutToOut,
   PASSID ::= '7'                             // AsyncDemotion,
+  PASSID ::= '8'                             // PackSpecialization,
+  PASSID ::= '9'                             // EmbeddedWitnessCallSpecialization
 
   FRAGILE ::= 'q'
 
   ASYNC-REMOVED ::= 'a'                      // async effect removed
+  REPR-CHANGED ::= 'r'                       // function type representation changed
 
   ARG-SPEC-KIND ::= 'n'                      // Unmodified argument
   ARG-SPEC-KIND ::= 'c'                      // Consumes n 'type' arguments which are closed over types in argument order
                                              // and one 'identifier' argument which is the closure symbol name
+  ARG-SPEC-KIND ::= 'E'                      // like 'c', but for escaping closures
+  ARG-SPEC-KIND ::= 'C' NATURAL-ZERO         // the same closure as a previous argument <n>
   ARG-SPEC-KIND ::= 'p' CONST-PROP           // Constant propagated argument
   ARG-SPEC-KIND ::= 'e' 'D'? 'G'? 'X'?       // Generic argument, with optional dead, owned=>guaranteed or exploded-specifier
   ARG-SPEC-KIND ::= 'd' 'G'? 'X'?            // Dead argument, with optional owned=>guaranteed or exploded-specifier
@@ -1373,6 +1440,7 @@ Some kinds need arguments, which precede ``Tf``.
   CONST-PROP ::= 'd' NATURAL-ZERO            // float-as-64-bit-integer
   CONST-PROP ::= 's' ENCODING                // string literal. Consumes one identifier argument.
   CONST-PROP ::= 'k'                         // keypath. Consumes one identifier - the SHA1 of the keypath and two types (root and value).
+  CONST-PROP ::= 'S' CONST-PROP*             // struct with operands. Consumes one type argument - the struct type.
 
   ENCODING ::= 'b'                           // utf8
   ENCODING ::= 'w'                           // utf16

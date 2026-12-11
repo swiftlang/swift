@@ -14,14 +14,12 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "swift/AST/ASTMangler.h"
 #include "swift/AST/ExistentialLayout.h"
 #include "swift/AST/Expr.h"
 #include "swift/AST/ProtocolConformance.h"
-#include "swift/Basic/AssertImplements.h"
+#include "swift/AST/TypeMatcher.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/Unicode.h"
-#include "swift/Basic/type_traits.h"
 #include "swift/SIL/DynamicCasts.h"
 #include "swift/SIL/FormalLinkage.h"
 #include "swift/SIL/Projection.h"
@@ -30,9 +28,7 @@
 #include "swift/SIL/SILInstruction.h"
 #include "swift/SIL/SILModule.h"
 #include "swift/SIL/SILSymbolVisitor.h"
-#include "swift/SIL/SILVisitor.h"
 #include "llvm/ADT/APInt.h"
-#include "llvm/ADT/SmallString.h"
 #include "llvm/Support/ErrorHandling.h"
 
 using namespace swift;
@@ -155,16 +151,28 @@ collectTypeDependentOperands(SmallVectorImpl<SILValue> &typeDependentOperands,
 // SILInstruction Subclasses
 //===----------------------------------------------------------------------===//
 
+/// Returns the size of the debug variable data that is tail allocated after an
+/// instruction's operands.
+static size_t getDebugVarTrailingDataSize(size_t nameLength, bool hasType,
+                                       bool hasLoc, bool hasScope,
+                                       size_t numDIExprElements) {
+  return nameLength + (hasType ? sizeof(SILType) : 0) +
+         (hasLoc ? sizeof(SILLocation) : 0) +
+         (hasScope ? sizeof(const SILDebugScope *) : 0) +
+         sizeof(SILDIExprElement) * numDIExprElements;
+}
+
 template <typename INST>
 static void *allocateDebugVarCarryingInst(SILModule &M,
                                           std::optional<SILDebugVariable> Var,
                                           ArrayRef<SILValue> Operands = {}) {
   return M.allocateInst(
-      sizeof(INST) + (Var ? Var->Name.size() : 0) +
-          (Var && Var->Type ? sizeof(SILType) : 0) +
-          (Var && Var->Loc ? sizeof(SILLocation) : 0) +
-          (Var && Var->Scope ? sizeof(const SILDebugScope *) : 0) +
-          sizeof(SILDIExprElement) * (Var ? Var->DIExpr.getNumElements() : 0) +
+      sizeof(INST) +
+          (Var ? getDebugVarTrailingDataSize(
+                     Var->Name.size(), Var->Type.has_value(),
+                     Var->Loc.has_value(), Var->Scope != nullptr,
+                     Var->DIExpr.getNumElements())
+               : 0) +
           sizeof(Operand) * Operands.size(),
       alignof(INST));
 }
@@ -219,8 +227,7 @@ AllocStackInst::AllocStackInst(
     IsFromVarDecl_t isFromVarDecl,
     UsesMoveableValueDebugInfo_t usesMoveableValueDebugInfo)
     : InstructionBase(Loc, elementType.getAddressType()),
-      SILDebugVariableSupplement(Var ? Var->DIExpr.getNumElements() : 0,
-                                 Var ? Var->Type.has_value() : false,
+      SILDebugVariableSupplement(0, false,
                                  Var ? Var->Loc.has_value() : false,
                                  Var ? Var->Scope != nullptr : false),
       // Initialize VarInfo with a temporary raw value of 0. The real
@@ -231,16 +238,17 @@ AllocStackInst::AllocStackInst(
   sharedUInt8().AllocStackInst.fromVarDecl = (bool)isFromVarDecl;
   sharedUInt8().AllocStackInst.usesMoveableValueDebugInfo =
       (bool)usesMoveableValueDebugInfo || elementType.isMoveOnly();
+  setStackAllocationIsNested(StackAllocationIsNested);
   sharedUInt32().AllocStackInst.numOperands = TypeDependentOperands.size();
 
   // VarInfo must be initialized after
   // `sharedUInt32().AllocStackInst.numOperands`! Otherwise the trailing object
   // addresses are wrong.
   VarInfo = TailAllocatedDebugVariable(
-      Var, getTrailingObjects<char>(), getTrailingObjects<SILType>(),
+      Var, getTrailingObjects<char>(), nullptr,
       getTrailingObjects<SILLocation>(),
       getTrailingObjects<const SILDebugScope *>(),
-      getTrailingObjects<SILDIExprElement>());
+      nullptr);
 
   assert(sharedUInt32().AllocStackInst.numOperands ==
              TypeDependentOperands.size() &&
@@ -262,8 +270,16 @@ AllocStackInst *AllocStackInst::create(SILDebugLocation Loc,
       Var->Loc = {};
     if (Var->Scope == Loc.getScope())
       Var->Scope = nullptr;
-    if (Var->Type == elementType)
-      Var->Type = {};
+    ASSERT((!Var->Type || Var->Type == elementType.getObjectType()) &&
+           "alloc_stack cannot have a vartype != element type");
+    Var->Type = {};
+    if (Var->DIExpr) {
+      // alloc_stack cannot carry a DIExpression.
+      // Strip a single implied op_deref. Anything else is an error.
+      assert(Var->DIExpr.getNumElements() == 1 && Var->DIExpr.startsWithDeref()
+             && "alloc_stack cannot have a DIExpr; use debug_value instead");
+      Var->DIExpr = {};
+    }
   }
   SmallVector<SILValue, 8> TypeDependentOperands;
   collectTypeDependentOperands(TypeDependentOperands, F,
@@ -316,11 +332,13 @@ AllocRefInstBase::AllocRefInstBase(SILInstructionKind Kind,
                                    SILDebugLocation Loc,
                                    SILType ObjectType,
                                    bool objc, bool canBeOnStack, bool isBare,
+                                   StackAllocationIsNested_t isNested,
                                    ArrayRef<SILType> ElementTypes)
     : AllocationInst(Kind, Loc, ObjectType) {
   sharedUInt8().AllocRefInstBase.objC = objc;
   sharedUInt8().AllocRefInstBase.onStack = canBeOnStack;
   sharedUInt8().AllocRefInstBase.isBare = isBare;
+  sharedUInt8().AllocRefInstBase.isNested = bool(isNested);
   sharedUInt8().AllocRefInstBase.numTailTypes = ElementTypes.size();
   assert(sharedUInt8().AllocRefInstBase.numTailTypes ==
          ElementTypes.size() && "Truncation");
@@ -330,6 +348,7 @@ AllocRefInstBase::AllocRefInstBase(SILInstructionKind Kind,
 AllocRefInst *AllocRefInst::create(SILDebugLocation Loc, SILFunction &F,
                                    SILType ObjectType,
                                    bool objc, bool canBeOnStack, bool isBare,
+                                   StackAllocationIsNested_t isNested,
                                    ArrayRef<SILType> ElementTypes,
                                    ArrayRef<SILValue> ElementCountOperands) {
   assert(ElementTypes.size() == ElementCountOperands.size());
@@ -341,13 +360,14 @@ AllocRefInst *AllocRefInst::create(SILDebugLocation Loc, SILFunction &F,
                                                         ElementTypes.size());
   auto Buffer = F.getModule().allocateInst(Size, alignof(AllocRefInst));
   return ::new (Buffer) AllocRefInst(Loc, F, ObjectType, objc, canBeOnStack, isBare,
-                                     ElementTypes, AllOperands);
+                                     isNested, ElementTypes, AllOperands);
 }
 
 AllocRefDynamicInst *
 AllocRefDynamicInst::create(SILDebugLocation DebugLoc, SILFunction &F,
                             SILValue metatypeOperand, SILType ty, bool objc,
                             bool canBeOnStack,
+                            StackAllocationIsNested_t isNested,
                             ArrayRef<SILType> ElementTypes,
                             ArrayRef<SILValue> ElementCountOperands) {
   SmallVector<SILValue, 8> AllOperands(ElementCountOperands.begin(),
@@ -358,8 +378,23 @@ AllocRefDynamicInst::create(SILDebugLocation DebugLoc, SILFunction &F,
                                                         ElementTypes.size());
   auto Buffer = F.getModule().allocateInst(Size, alignof(AllocRefDynamicInst));
   return ::new (Buffer)
-      AllocRefDynamicInst(DebugLoc, ty, objc, canBeOnStack, ElementTypes,
-                          AllOperands);
+      AllocRefDynamicInst(DebugLoc, ty, objc, canBeOnStack, isNested,
+                          ElementTypes, AllOperands);
+}
+
+DeallocRefInst *
+DeallocRefInst::create(SILDebugLocation DebugLoc, SILFunction &F,
+                       SILValue Operand, ArrayRef<SILType> ElementTypes,
+                       ArrayRef<SILValue> ElementCountOperands) {
+  assert(ElementTypes.size() == ElementCountOperands.size());
+  SmallVector<SILValue, 8> AllOperands;
+  AllOperands.push_back(Operand);
+  AllOperands.append(ElementCountOperands.begin(), ElementCountOperands.end());
+  collectTypeDependentOperands(AllOperands, F, ElementTypes);
+  auto Size = totalSizeToAlloc<swift::Operand, SILType>(AllOperands.size(),
+                                                        ElementTypes.size());
+  auto Buffer = F.getModule().allocateInst(Size, alignof(DeallocRefInst));
+  return ::new (Buffer) DeallocRefInst(DebugLoc, AllOperands, ElementTypes);
 }
 
 bool AllocRefDynamicInst::isDynamicTypeDeinitAndSizeKnownEquivalentToBaseType() const {
@@ -378,7 +413,7 @@ AllocBoxInst::AllocBoxInst(
     std::optional<SILDebugVariable> Var,
     HasDynamicLifetime_t hasDynamicLifetime, bool reflection,
     UsesMoveableValueDebugInfo_t usesMoveableValueDebugInfo,
-    HasPointerEscape_t hasPointerEscape)
+    HasPointerEscape_t hasPointerEscape, bool inferredImmutable)
     : NullaryInstructionWithTypeDependentOperandsBase(
           Loc, TypeDependentOperands, SILType::getPrimitiveObjectType(BoxType)),
       VarInfo(Var, getTrailingObjects<char>()) {
@@ -396,6 +431,7 @@ AllocBoxInst::AllocBoxInst(
       (bool)usesMoveableValueDebugInfo;
 
   sharedUInt8().AllocBoxInst.pointerEscape = (bool)hasPointerEscape;
+  sharedUInt8().AllocBoxInst.inferredImmutable = inferredImmutable;
 }
 
 AllocBoxInst *
@@ -403,15 +439,23 @@ AllocBoxInst::create(SILDebugLocation Loc, CanSILBoxType BoxType,
                      SILFunction &F, std::optional<SILDebugVariable> Var,
                      HasDynamicLifetime_t hasDynamicLifetime, bool reflection,
                      UsesMoveableValueDebugInfo_t usesMoveableValueDebugInfo,
-                     HasPointerEscape_t hasPointerEscape) {
+                     HasPointerEscape_t hasPointerEscape,
+                     bool inferredImmutable) {
+  // An alloc_box cannot store a variable location or scope.
+  ASSERT((!Var || !Var->Loc ||
+          *Var->Loc == Loc.getLocation().strippedForDebugVariable()) &&
+         "alloc_box variable location must match the instruction location");
+  ASSERT((!Var || !Var->Scope || Var->Scope == Loc.getScope()) &&
+         "alloc_box variable scope must match the instruction scope");
   SmallVector<SILValue, 8> TypeDependentOperands;
   collectTypeDependentOperands(TypeDependentOperands, F, BoxType);
   auto Sz = totalSizeToAlloc<swift::Operand, char>(TypeDependentOperands.size(),
                                                    Var ? Var->Name.size() : 0);
   auto Buf = F.getModule().allocateInst(Sz, alignof(AllocBoxInst));
-  return ::new (Buf) AllocBoxInst(Loc, BoxType, TypeDependentOperands, F, Var,
-                                  hasDynamicLifetime, reflection,
-                                  usesMoveableValueDebugInfo, hasPointerEscape);
+  return ::new (Buf)
+      AllocBoxInst(Loc, BoxType, TypeDependentOperands, F, Var,
+                   hasDynamicLifetime, reflection, usesMoveableValueDebugInfo,
+                   hasPointerEscape, inferredImmutable);
 }
 
 SILType AllocBoxInst::getAddressType() const {
@@ -421,10 +465,11 @@ SILType AllocBoxInst::getAddressType() const {
 }
 
 DebugValueInst::DebugValueInst(
-    SILDebugLocation DebugLoc, SILValue Operand, SILDebugVariable Var,
-    PoisonRefs_t poisonRefs,
-    UsesMoveableValueDebugInfo_t usesMoveableValueDebugInfo, bool trace)
-    : UnaryInstructionBase(DebugLoc, Operand),
+    SILDebugLocation DebugLoc, ArrayRef<SILValue> Operands, SILModule &M,
+    SILDebugVariable Var,
+    UsesMoveableValueDebugInfo_t usesMoveableValueDebugInfo, bool trace,
+    bool prependDeref)
+    : InstructionBaseWithTrailingOperands(Operands, DebugLoc),
       SILDebugVariableSupplement(Var.DIExpr.getNumElements(),
                                  Var.Type.has_value(), Var.Loc.has_value(),
                                  Var.Scope),
@@ -432,16 +477,19 @@ DebugValueInst::DebugValueInst(
               getTrailingObjects<SILLocation>(),
               getTrailingObjects<const SILDebugScope *>(),
               getTrailingObjects<SILDIExprElement>()) {
-  setPoisonRefs(poisonRefs);
-  if (usesMoveableValueDebugInfo || Operand->getType().isMoveOnly())
+  if (usesMoveableValueDebugInfo ||
+      llvm::any_of(Operands, [](SILValue op) {
+        return op->getType().isMoveOnly();
+      }))
     setUsesMoveableValueDebugInfo();
   setTrace(trace);
+  if (prependDeref)
+    sharedUInt8().DebugValueInst.prependDeref = true;
 }
 
 DebugValueInst *DebugValueInst::create(SILDebugLocation DebugLoc,
-                                       SILValue Operand, SILModule &M,
-                                       SILDebugVariable Var,
-                                       PoisonRefs_t poisonRefs,
+                                       ArrayRef<SILValue> Operands,
+                                       SILModule &M, SILDebugVariable Var,
                                        UsesMoveableValueDebugInfo_t wasMoved,
                                        bool trace) {
   // Don't store the same information twice.
@@ -449,34 +497,276 @@ DebugValueInst *DebugValueInst::create(SILDebugLocation DebugLoc,
     Var.Loc = {};
   if (Var.Scope == DebugLoc.getScope())
     Var.Scope = nullptr;
-  if (Var.Type == Operand->getType().getObjectType())
+  if (Operands.size() == 1 &&
+      Var.Type == Operands[0]->getType().getObjectType() &&
+      !Var.DIExpr.getFragmentPart())
     Var.Type = {};
-  void *buf = allocateDebugVarCarryingInst<DebugValueInst>(M, Var);
+  // Use the prependDeref bit rather than storing it in the DIExpr.
+  bool prependDeref = Var.DIExpr.startsWithDeref();
+  if (prependDeref) {
+    Var.DIExpr.eraseElement(Var.DIExpr.element_begin());
+  }
+  void *buf = allocateDebugVarCarryingInst<DebugValueInst>(M, Var, Operands);
   return ::new (buf)
-    DebugValueInst(DebugLoc, Operand, Var, poisonRefs, wasMoved, trace);
+    DebugValueInst(DebugLoc, Operands, M, Var, wasMoved, trace, prependDeref);
 }
 
-DebugValueInst *
-DebugValueInst::createAddr(SILDebugLocation DebugLoc, SILValue Operand,
-                           SILModule &M, SILDebugVariable Var,
-                           UsesMoveableValueDebugInfo_t wasMoved, bool trace) {
-  // For alloc_stack, debug_value is used to annotate the associated
-  // memory location, so we shouldn't attach op_deref.
-  if (!isa<AllocStackInst>(Operand))
-    Var.DIExpr.prependElements(
-      {SILDIExprElement::createOperator(SILDIExprOperator::Dereference)});
-  return DebugValueInst::create(DebugLoc, Operand, M, Var, DontPoisonRefs,
-                                wasMoved, trace);
+void DebugValueInst::prependDeref(unsigned operandIdx) {
+  SILValue operand = getAllOperands()[operandIdx].get();
+  if (!ReconstructionBlock) {
+    ASSERT(!hasDeref() && "Debug value cannot have two derefs!");
+    sharedUInt8().DebugValueInst.prependDeref = true;
+    return;
+  }
+
+  // If we have an undef, the reconstruction block shouldn't have an argument.
+  // Nothing to do.
+  if (isa<SILUndef>(operand))
+    return;
+
+  // If the type is address-only (not loadable or opaque), we cannot insert
+  // a load into the reconstruction block. Kill the operand instead.
+  SILArgument *oldArg = ReconstructionBlock->getArgument(operandIdx);
+  if (!oldArg->getType().isLoadableOrOpaque(*getFunction()))
+    return killOperand(operandIdx);
+
+  // If we have a reconstruction block, add a load at the beginning.
+  SILBuilder builder(ReconstructionBlock->begin());
+  SILType addrType = oldArg->getType().getAddressType();
+  SILValue undefAddress = SILUndef::get(getFunction(), addrType);
+  LoadInst *load = builder.createLoad(getLoc(), undefAddress,
+                                      LoadOwnershipQualifier::Unqualified);
+  oldArg->replaceAllUsesWith(load);
+  SILArgument *newArg =
+      ReconstructionBlock->replacePhiArgument(operandIdx, addrType, OwnershipKind::None);
+  load->setOperand(newArg);
 }
 
-bool DebugValueInst::exprStartsWithDeref() const {
-  if (!NumDIExprOperands)
-    return false;
+void DebugValueInst::convertDerefToLoad() {
+  ASSERT(hasDeref() && "Must have deref to convert");
+  ASSERT(ReconstructionBlock && "Must have reconstruction block");
+  auto *ret = cast<ReturnInst>(ReconstructionBlock->getTerminator());
+  ASSERT(ret->getOperand()->getType().isLoadableOrOpaque(*getFunction()) &&
+         "Cannot insert load for address-only type");
+  SILBuilder builder(ret);
+  auto *load = builder.createLoad(getLoc(), ret->getOperand(),
+                                  LoadOwnershipQualifier::Unqualified);
+  ret->setOperand(load);
+  sharedUInt8().DebugValueInst.prependDeref = false;
+}
 
-  llvm::ArrayRef<SILDIExprElement> DIExprElements(
-      getTrailingObjects<SILDIExprElement>(), NumDIExprOperands);
-  return DIExprElements.front().getAsOperator()
-          == SILDIExprOperator::Dereference;
+void DebugValueInst::stripDeref(unsigned operandIdx) {
+  SILValue operand = getAllOperands()[operandIdx].get();
+  // If we have an undef, nothing to do.
+  if (isa<SILUndef>(operand))
+    return;
+  ASSERT(operand->getType().isLoadableOrOpaque(*getFunction()) &&
+         "cannot strip deref for address-only types");
+  if (!ReconstructionBlock) {
+    ASSERT(hasDeref() && "Cannot strip deref without one!");
+    sharedUInt8().DebugValueInst.prependDeref = false;
+    return;
+  }
+
+  // Replace all uses of the operand with undef.
+  // Load users are salvaged to use the direct value.
+  SILArgument *oldArg = ReconstructionBlock->getArgument(operandIdx);
+  SILType objType = oldArg->getType().getObjectType();
+  SILValue undefAddr = SILUndef::get(oldArg);
+  SmallVector<LoadInst *, 16> loads;
+  while (!oldArg->use_empty()) {
+    Operand *use = *oldArg->use_begin();
+    SILInstruction *user = use->getUser();
+    use->set(undefAddr);
+    // Only load users of the operand can be salvaged.
+    if (auto *load = dyn_cast<LoadInst>(user)) {
+      loads.push_back(load);
+    }
+  }
+
+  // If there are no loads, this operand is no longer used. Kill it.
+  if (loads.empty())
+    return killOperand(operandIdx);
+
+  // Otherwise, replace the arguments and all uses
+  SILArgument *newArg =
+      ReconstructionBlock->replacePhiArgument(operandIdx, objType, OwnershipKind::None);
+
+  for (LoadInst *load : loads) {
+    load->replaceAllUsesWith(newArg);
+    load->eraseFromParent();
+  }
+}
+
+SILBasicBlock *DebugValueInst::getOrCreateDebugReconstructionBlock() {
+  if (ReconstructionBlock)
+    return ReconstructionBlock;
+
+  // Create a new no-op reconstruction block.
+  auto *block = getFunction()->createEmptyDebugReconstructionBlock();
+  SILBuilder builder(block);
+
+  SILValue operand = getSingleOperand();
+  bool addressOnly = !operand->getType().isLoadableOrOpaque(*getFunction());
+  SILValue retVal;
+  if (isa<SILUndef>(operand)) {
+    // No arguments, return the same undef directly.
+    retVal = operand;
+    // Clear the op_deref, unless we have an address-only type.
+    if (!addressOnly)
+      sharedUInt8().DebugValueInst.prependDeref = false;
+    // An unused argument is left behind, as there must be the same amount
+    // of operands and arguments.
+    block->createPhiArgument(operand->getType(), OwnershipKind::None);
+  } else if (hasDeref()) {
+    SILArgument *arg = block->createPhiArgument(
+        operand->getType().getAddressType(), OwnershipKind::None);
+    if (addressOnly) {
+      // Address-only: keep op_deref, cannot load.
+      retVal = arg;
+    } else {
+      // Convert the deref to a load.
+      retVal = builder.createLoad(getLoc(), arg,
+                                  LoadOwnershipQualifier::Unqualified);
+      sharedUInt8().DebugValueInst.prependDeref = false;
+    }
+  } else {
+    // Add a block argument matching the operand type.
+    retVal = block->createPhiArgument(operand->getType(), OwnershipKind::None);
+  }
+
+  builder.createReturn(getLoc(), retVal);
+  ReconstructionBlock = block;
+  return block;
+}
+
+void DebugValueInst::setDebugReconstructionBlock(SILBasicBlock *BB) {
+  // Free the existing reconstruction block if we have one.
+  if (ReconstructionBlock)
+    ReconstructionBlock->~SILBasicBlock();
+  ReconstructionBlock = BB;
+}
+
+void DebugValueInst::cloneReconstructionBlockFrom(DebugValueInst *src) {
+  auto *srcBB = src->getDebugReconstructionBlock();
+  if (!srcBB) {
+    setDebugReconstructionBlock(nullptr);
+    return;
+  }
+  auto *newBB = getFunction()->createEmptyDebugReconstructionBlock();
+  setDebugReconstructionBlock(newBB);
+  DebugBasicBlockCloner(*getFunction())
+    .cloneDebugReconstructionBlockContent(srcBB, newBB);
+}
+
+DebugValueInst *DebugValueInst::replaceOperands(ArrayRef<SILValue> operands) {
+  ASSERT(operands.size() <= MaxOperands &&
+         "too many operands for a debug value");
+  ASSERT(!ReconstructionBlock ||
+         ReconstructionBlock->getNumArguments() == operands.size());
+
+  // If the operand list is not resized, the change is done in place.
+  if (operands.size() == getAllOperands().size()) {
+    for (auto [operand, value] : llvm::zip(getAllOperands(), operands))
+      operand.set(value);
+    return this;
+  }
+
+  auto *newInst = create(getDebugLocation(), operands, getModule(), *getVarInfo(),
+                         usesMoveableValueDebugInfo(), hasTrace());
+  std::swap(newInst->ReconstructionBlock, this->ReconstructionBlock);
+
+  getParent()->insert(this, newInst);
+  eraseFromParent();
+  return newInst;
+}
+
+void DebugValueInst::killOperand(unsigned operandIdx, SILType operandType) {
+  // If there is a debug reconstruction block, the operand doesn't describe the
+  // variable directly, the block does. Poison the operand, keeping the rest of
+  // the block, as a part of the variable might be constant and still recoverable.
+  if (auto *bb = getDebugReconstructionBlock()) {
+    ASSERT(bb->getNumArguments() == getAllOperands().size() &&
+           "debug reconstruction block arguments must match the operands");
+    ASSERT(operandIdx < bb->getNumArguments());
+    auto *argument = bb->getArgument(operandIdx);
+    argument->replaceAllUsesWithUndef();
+    // Keep a dead undef operand as operand count cannot be changed in place.
+    getAllOperands()[operandIdx].set(SILUndef::get(argument));
+    return;
+  }
+
+  Operand &operandRef = getAllOperands()[operandIdx];
+  SILValue operand = operandRef.get();
+  if (isa<SILUndef>(operand) && !operandType) {
+    // Already undef: no operand to kill.
+    return;
+  }
+
+  SILType origType = operandType ? operandType : operand->getType();
+
+  // Non-undef debug_values on alloc_box are allowed and fixed by IRGen to
+  // refer to the project_box. Undef debug_values, however, should always
+  // have the type of the variable.
+  if (!operandType)
+    if (auto *abi = dyn_cast<AllocBoxInst>(operand))
+      origType = abi->getAddressType().getObjectType();
+
+  bool addressOnly = !origType.isLoadableOrOpaque(*getFunction());
+
+  // For address-only types, keep the address type and prependDeref flag.
+  // For loadable types, use the object type and strip prependDeref.
+  SILValue undef =
+      SILUndef::get(getFunction(), addressOnly ? origType.getAddressType()
+                                               : origType.getObjectType());
+  operandRef.set(undef);
+
+  // Strip prependDeref (unless address-only).
+  // The stored DIExpr only contains fragments, which we want to keep.
+  if (!addressOnly)
+    sharedUInt8().DebugValueInst.prependDeref = false;
+}
+
+SILType DebugValueInst::getVarType() const {
+  if (HasAuxDebugVariableType)
+    return *getTrailingObjects<SILType>();
+  if (auto *debugBB = getDebugReconstructionBlock())
+    return cast<ReturnInst>(debugBB->getTerminator())
+        ->getOperand()->getType().getObjectType();
+  return getSingleOperand()->getType().getObjectType();
+}
+
+SILType
+SILDebugVariable::getFragmentType(SILFunction const &F) const {
+  ASSERT(Type && "The fragments are narrowed from the variable type");
+  SILType RunningType = *Type;
+  for (const SILDIExprOperand &Operand : DIExpr.operands()) {
+    switch (Operand.getOperator()) {
+    case SILDIExprOperator::Dereference:
+      break;
+    case SILDIExprOperator::Fragment: {
+      auto *Field = cast<VarDecl>(Operand.args()[0].getAsDecl());
+      auto *FieldParent = Field->getDeclContext()->getSelfNominalTypeDecl();
+      if (!FieldParent ||
+          RunningType.getNominalDecl() != FieldParent)
+        return SILType();
+      RunningType = RunningType.getFieldType(Field, F.getModule(),
+                                             F.getTypeExpansionContext());
+      break;
+    }
+    case SILDIExprOperator::TupleFragment: {
+      if (!Operand.args()[0].getAsType()->isEqual(RunningType.getASTType()))
+        return SILType();
+      unsigned Idx = Operand.args()[1].getAsConstInt().value();
+      RunningType = RunningType.getTupleElementType(Idx);
+      break;
+    }
+    default:
+      // Invalid operator
+      return SILType();
+    }
+  }
+  return RunningType;
 }
 
 VarDecl *DebugValueInst::getDecl() const {
@@ -511,6 +801,13 @@ BuiltinInst *BuiltinInst::create(SILDebugLocation Loc, Identifier Name,
                                  SubstitutionMap Substitutions,
                                  ArrayRef<SILValue> Args,
                                  SILInstructionContext context) {
+  // A builtin must name either a registered Builtins.def builtin or an LLVM
+  // intrinsic.
+  ASSERT((context.getModule().getBuiltinInfo(Name).ID !=
+              BuiltinValueKind::None ||
+          context.getModule().getIntrinsicInfo(Name).ID !=
+              llvm::Intrinsic::not_intrinsic) &&
+         "BuiltinInst created with unregistered builtin or intrinsic name");
   SmallVector<SILValue, 32> allOperands;
   copy(Args, std::back_inserter(allOperands));
   collectTypeDependentOperands(allOperands, context, Substitutions);
@@ -525,7 +822,7 @@ BuiltinInst::BuiltinInst(SILDebugLocation Loc, Identifier Name,
                          ArrayRef<SILValue> allOperands,
                          unsigned numNormalOperands)
     : InstructionBaseWithTrailingOperands(allOperands, Loc, ReturnType),
-      Name(Name), Substitutions(Subs), numNormalOperands(numNormalOperands) {}
+      Name(Name), Substitutions(Subs.getCanonical()), numNormalOperands(numNormalOperands) {}
 
 IncrementProfilerCounterInst *IncrementProfilerCounterInst::create(
     SILDebugLocation Loc, unsigned CounterIdx, StringRef PGOFuncName,
@@ -539,7 +836,7 @@ IncrementProfilerCounterInst *IncrementProfilerCounterInst::create(
       Loc, CounterIdx, PGOFuncNameLength, NumCounters, PGOFuncHash);
 
   std::uninitialized_copy(PGOFuncName.begin(), PGOFuncName.end(),
-                          Inst->getTrailingObjects<char>());
+                          Inst->getTrailingObjects());
   return Inst;
 }
 
@@ -554,7 +851,7 @@ SpecifyTestInst *SpecifyTestInst::create(SILDebugLocation Loc,
       ::new (Buffer) SpecifyTestInst(Loc, ArgumentsSpecificationLength);
   std::uninitialized_copy(ArgumentsSpecification.begin(),
                           ArgumentsSpecification.end(),
-                          Inst->getTrailingObjects<char>());
+                          Inst->getTrailingObjects());
   return Inst;
 }
 
@@ -576,11 +873,13 @@ ApplyInst::ApplyInst(SILDebugLocation loc, SILValue callee,
                      SILType substCalleeTy, SILType result,
                      SubstitutionMap subs, ArrayRef<SILValue> args,
                      ArrayRef<SILValue> typeDependentOperands,
+                     std::optional<ArrayRef<SILLocation>> argLocs,
                      ApplyOptions options,
                      const GenericSpecializationInformation *specializationInfo,
                      std::optional<ApplyIsolationCrossing> isolationCrossing)
     : InstructionBase(isolationCrossing, loc, callee, substCalleeTy, subs, args,
-                      typeDependentOperands, specializationInfo, result) {
+                      typeDependentOperands, argLocs, specializationInfo,
+                      result) {
   setApplyOptions(options);
   assert(!substCalleeTy.castTo<SILFunctionType>()->isCoroutine());
 }
@@ -588,29 +887,38 @@ ApplyInst::ApplyInst(SILDebugLocation loc, SILValue callee,
 ApplyInst *
 ApplyInst::create(SILDebugLocation loc, SILValue callee, SubstitutionMap subs,
                   ArrayRef<SILValue> args, ApplyOptions options,
-                  std::optional<SILModuleConventions> moduleConventions,
+                  std::optional<SILAddressConventions> moduleConventions,
                   SILFunction &parentFunction,
                   const GenericSpecializationInformation *specializationInfo,
-                  std::optional<ApplyIsolationCrossing> isolationCrossing) {
+                  std::optional<ApplyIsolationCrossing> isolationCrossing,
+                  std::optional<ArrayRef<SILLocation>> argLocs) {
   SILType substCalleeSILTy = callee->getType().substGenericArgs(
       parentFunction.getModule(), subs,
       parentFunction.getTypeExpansionContext());
   auto substCalleeTy = substCalleeSILTy.getAs<SILFunctionType>();
 
+  // The result type is in address form iff this call site is lowered:
+  // AddressLowering may force lowered conventions explicitly (before it has set
+  // the function's bit), or the containing function may already be lowered
+  // while the module stage is still Raw.
   SILFunctionConventions conv(
-      substCalleeTy, moduleConventions.has_value()
-                         ? moduleConventions.value()
-                         : SILModuleConventions(parentFunction.getModule()));
+      substCalleeTy,
+      SILAddressConventions::forFunctionWithOverride(
+          parentFunction.getModule(), moduleConventions, &parentFunction));
   SILType result =
       conv.getSILResultType(parentFunction.getTypeExpansionContext());
 
   SmallVector<SILValue, 32> typeDependentOperands;
   collectTypeDependentOperands(typeDependentOperands, parentFunction,
                                substCalleeSILTy.getASTType(), subs);
-  void *buffer = allocateTrailingInst<ApplyInst, Operand>(
-      parentFunction, getNumAllOperands(args, typeDependentOperands));
+  // Per the all-or-nothing contract: reserve trailing storage for argLocs
+  // only when the caller actually supplied a non-empty array.
+  bool reserveArgLocs = argLocs.has_value() && !argLocs->empty();
+  void *buffer = allocateTrailingInst<ApplyInst, Operand, SILLocation>(
+      parentFunction, getNumAllOperands(args, typeDependentOperands),
+      reserveArgLocs ? args.size() : 0);
   return ::new (buffer) ApplyInst(loc, callee, substCalleeSILTy, result, subs,
-                                  args, typeDependentOperands, options,
+                                  args, typeDependentOperands, argLocs, options,
                                   specializationInfo, isolationCrossing);
 }
 
@@ -619,13 +927,15 @@ BeginApplyInst::BeginApplyInst(
     ArrayRef<SILType> allResultTypes,
     ArrayRef<ValueOwnershipKind> allResultOwnerships, SubstitutionMap subs,
     ArrayRef<SILValue> args, ArrayRef<SILValue> typeDependentOperands,
-    ApplyOptions options,
+    std::optional<ArrayRef<SILLocation>> argLocs, ApplyOptions options,
     const GenericSpecializationInformation *specializationInfo,
-    std::optional<ApplyIsolationCrossing> isolationCrossing)
+    std::optional<ApplyIsolationCrossing> isolationCrossing,
+    bool isUnresolved)
     : InstructionBase(isolationCrossing, loc, callee, substCalleeTy, subs, args,
-                      typeDependentOperands, specializationInfo),
+                      typeDependentOperands, argLocs, specializationInfo),
       MultipleValueInstructionTrailingObjects(this, allResultTypes,
-                                              allResultOwnerships) {
+                                              allResultOwnerships),
+      IsUnresolved(isUnresolved) {
   setApplyOptions(options);
   assert(substCalleeTy.castTo<SILFunctionType>()->isCoroutine());
 }
@@ -633,19 +943,25 @@ BeginApplyInst::BeginApplyInst(
 BeginApplyInst *BeginApplyInst::create(
     SILDebugLocation loc, SILValue callee, SubstitutionMap subs,
     ArrayRef<SILValue> args, ApplyOptions options,
-    std::optional<SILModuleConventions> moduleConventions,
+    std::optional<SILAddressConventions> moduleConventions,
     SILFunction &parentFunction,
     const GenericSpecializationInformation *specializationInfo,
-    std::optional<ApplyIsolationCrossing> isolationCrossing) {
+    std::optional<ApplyIsolationCrossing> isolationCrossing,
+    std::optional<ArrayRef<SILLocation>> argLocs,
+    bool isUnresolved) {
   SILType substCalleeSILType = callee->getType().substGenericArgs(
       parentFunction.getModule(), subs,
       parentFunction.getTypeExpansionContext());
   auto substCalleeType = substCalleeSILType.castTo<SILFunctionType>();
 
+  // Keyed to this call site's lowered-addresses state, like ApplyInst::create:
+  // AddressLowering may force lowered conventions explicitly (before it has set
+  // the function's bit), or the containing function may already be lowered
+  // while the module stage is still Raw. Either makes the yields address form.
   SILFunctionConventions conv(
-      substCalleeType, moduleConventions.has_value()
-                           ? moduleConventions.value()
-                           : SILModuleConventions(parentFunction.getModule()));
+      substCalleeType,
+      SILAddressConventions::forFunctionWithOverride(
+          parentFunction.getModule(), moduleConventions, &parentFunction));
 
   SmallVector<SILType, 8> resultTypes;
   SmallVector<ValueOwnershipKind, 8> resultOwnerships;
@@ -655,11 +971,9 @@ BeginApplyInst *BeginApplyInst::create(
         conv.getSILType(yield, parentFunction.getTypeExpansionContext());
     auto argConvention = SILArgumentConvention(yield.getConvention());
     resultTypes.push_back(yieldType);
-    resultOwnerships.push_back(ValueOwnershipKind(
-        parentFunction, yieldType, argConvention,
-        moduleConventions.has_value()
-            ? moduleConventions.value()
-            : SILModuleConventions(parentFunction.getModule())));
+    resultOwnerships.push_back(ValueOwnershipKind(parentFunction, yieldType,
+                                                  argConvention,
+                                                  conv.silConv));
   }
 
   auto tokenTy = SILType::getSILTokenType(parentFunction.getASTContext());
@@ -678,15 +992,17 @@ BeginApplyInst *BeginApplyInst::create(
   SmallVector<SILValue, 32> typeDependentOperands;
   collectTypeDependentOperands(typeDependentOperands, parentFunction,
                                substCalleeType, subs);
-  void *buffer =
-      allocateTrailingInst<BeginApplyInst, Operand, MultipleValueInstruction *,
-                           MultipleValueInstructionResult>(
-          parentFunction, getNumAllOperands(args, typeDependentOperands), 1,
-          resultTypes.size());
+  bool reserveArgLocs = argLocs.has_value() && !argLocs->empty();
+  void *buffer = allocateTrailingInst<BeginApplyInst, Operand, SILLocation,
+                                      MultipleValueInstruction *,
+                                      MultipleValueInstructionResult>(
+      parentFunction, getNumAllOperands(args, typeDependentOperands),
+      reserveArgLocs ? args.size() : 0, 1, resultTypes.size());
   return ::new (buffer)
       BeginApplyInst(loc, callee, substCalleeSILType, resultTypes,
                      resultOwnerships, subs, args, typeDependentOperands,
-                     options, specializationInfo, isolationCrossing);
+                     argLocs, options, specializationInfo, isolationCrossing,
+                     isUnresolved);
 }
 
 void BeginApplyInst::getCoroutineEndPoints(
@@ -740,38 +1056,55 @@ bool swift::doesApplyCalleeHaveSemantics(SILValue callee, StringRef semantics) {
 PartialApplyInst::PartialApplyInst(
     SILDebugLocation Loc, SILValue Callee, SILType SubstCalleeTy,
     SubstitutionMap Subs, ArrayRef<SILValue> Args,
-    ArrayRef<SILValue> TypeDependentOperands, SILType ClosureType,
+    ArrayRef<SILValue> TypeDependentOperands,
+    std::optional<ArrayRef<SILLocation>> ArgLocs, SILType ClosureType,
+    StackAllocationIsNested_t IsNested,
     const GenericSpecializationInformation *SpecializationInfo)
     // FIXME: the callee should have a lowered SIL function type, and
     // PartialApplyInst
     // should derive the type of its result by partially applying the callee's
     // type.
     : InstructionBase(Loc, Callee, SubstCalleeTy, Subs, Args,
-                      TypeDependentOperands, SpecializationInfo, ClosureType) {}
+                      TypeDependentOperands, ArgLocs, SpecializationInfo,
+                      ClosureType) {
+  sharedUInt8().PartialApplyInst.isNested = uint8_t(IsNested);
+}
+
+bool PartialApplyInst::contextBorrowsArgument(const Operand &argOp) const {
+  if (!isOnStack() || argOp.get()->getType().isAddress())
+    return false;
+  if (!isNoncopyable())
+    return true;
+  return !ApplySite(const_cast<PartialApplyInst *>(this))
+              .getArgumentConvention(argOp)
+              .isOwnedConventionInCaller();
+}
 
 PartialApplyInst *PartialApplyInst::create(
     SILDebugLocation Loc, SILValue Callee, ArrayRef<SILValue> Args,
     SubstitutionMap Subs, ParameterConvention calleeConvention,
     SILFunctionTypeIsolation resultIsolation, SILFunction &F,
-    const GenericSpecializationInformation *SpecializationInfo,
-    OnStackKind onStack) {
+    const GenericSpecializationInformation *specializationInfo,
+    OnStackKind onStack, StackAllocationIsNested_t isNested,
+    std::optional<ExecutionSemantics> executionSemantics,
+    std::optional<ArrayRef<SILLocation>> ArgLocs) {
   SILType SubstCalleeTy = Callee->getType().substGenericArgs(
       F.getModule(), Subs, F.getTypeExpansionContext());
 
   SILType ClosureType = SILBuilder::getPartialApplyResultType(
-      F.getTypeExpansionContext(), SubstCalleeTy, Args.size(), F.getModule(), {},
-      calleeConvention, resultIsolation, onStack);
+      F.getTypeExpansionContext(), SubstCalleeTy, Args.size(), F.getModule(),
+      {}, calleeConvention, resultIsolation, onStack, executionSemantics);
 
   SmallVector<SILValue, 32> TypeDependentOperands;
   collectTypeDependentOperands(TypeDependentOperands, F,
                                SubstCalleeTy.getASTType(), Subs);
-  void *Buffer =
-    allocateTrailingInst<PartialApplyInst, Operand>(
-      F, getNumAllOperands(Args, TypeDependentOperands));
-  return ::new(Buffer) PartialApplyInst(Loc, Callee, SubstCalleeTy,
-                                        Subs, Args,
-                                        TypeDependentOperands, ClosureType,
-                                        SpecializationInfo);
+  bool reserveArgLocs = ArgLocs.has_value() && !ArgLocs->empty();
+  void *Buffer = allocateTrailingInst<PartialApplyInst, Operand, SILLocation>(
+      F, getNumAllOperands(Args, TypeDependentOperands),
+      reserveArgLocs ? Args.size() : 0);
+  return ::new (Buffer) PartialApplyInst(
+      Loc, Callee, SubstCalleeTy, Subs, Args, TypeDependentOperands, ArgLocs,
+      ClosureType, isNested, specializationInfo);
 }
 
 TryApplyInstBase::TryApplyInstBase(SILInstructionKind kind,
@@ -786,15 +1119,15 @@ TryApplyInstBase::TryApplyInstBase(SILInstructionKind kind,
 TryApplyInst::TryApplyInst(
     SILDebugLocation loc, SILValue callee, SILType substCalleeTy,
     SubstitutionMap subs, ArrayRef<SILValue> args,
-    ArrayRef<SILValue> typeDependentOperands, SILBasicBlock *normalBB,
+    ArrayRef<SILValue> typeDependentOperands,
+    std::optional<ArrayRef<SILLocation>> argLocs, SILBasicBlock *normalBB,
     SILBasicBlock *errorBB, ApplyOptions options,
     const GenericSpecializationInformation *specializationInfo,
     std::optional<ApplyIsolationCrossing> isolationCrossing,
-    ProfileCounter normalCount,
-    ProfileCounter errorCount)
+    ProfileCounter normalCount, ProfileCounter errorCount)
     : InstructionBase(isolationCrossing, loc, callee, substCalleeTy, subs, args,
-                      typeDependentOperands, specializationInfo, normalBB,
-                      errorBB, normalCount, errorCount) {
+                      typeDependentOperands, argLocs, specializationInfo,
+                      normalBB, errorBB, normalCount, errorCount) {
   setApplyOptions(options);
 }
 
@@ -805,8 +1138,8 @@ TryApplyInst::create(SILDebugLocation loc, SILValue callee,
                      ApplyOptions options, SILFunction &parentFunction,
                      const GenericSpecializationInformation *specializationInfo,
                      std::optional<ApplyIsolationCrossing> isolationCrossing,
-                     ProfileCounter normalCount,
-                     ProfileCounter errorCount) {
+                     ProfileCounter normalCount, ProfileCounter errorCount,
+                     std::optional<ArrayRef<SILLocation>> argLocs) {
   SILType substCalleeTy = callee->getType().substGenericArgs(
       parentFunction.getModule(), subs,
       parentFunction.getTypeExpansionContext());
@@ -825,11 +1158,13 @@ TryApplyInst::create(SILDebugLocation loc, SILValue callee,
   SmallVector<SILValue, 32> typeDependentOperands;
   collectTypeDependentOperands(typeDependentOperands, parentFunction,
                                substCalleeTy.getASTType(), subs);
-  void *buffer = allocateTrailingInst<TryApplyInst, Operand>(
-      parentFunction, getNumAllOperands(args, typeDependentOperands));
+  bool reserveArgLocs = argLocs.has_value() && !argLocs->empty();
+  void *buffer = allocateTrailingInst<TryApplyInst, Operand, SILLocation>(
+      parentFunction, getNumAllOperands(args, typeDependentOperands),
+      reserveArgLocs ? args.size() : 0);
   return ::new (buffer) TryApplyInst(
-      loc, callee, substCalleeTy, subs, args, typeDependentOperands, normalBB,
-      errorBB, options, specializationInfo, isolationCrossing,
+      loc, callee, substCalleeTy, subs, args, typeDependentOperands, argLocs,
+      normalBB, errorBB, options, specializationInfo, isolationCrossing,
       normalCount, errorCount);
 }
 
@@ -990,12 +1325,13 @@ SILType DifferentiabilityWitnessFunctionInst::getDifferentiabilityWitnessType(
   auto *parameterIndices = witness->getParameterIndices();
   auto *resultIndices = witness->getResultIndices();
   if (auto derivativeKind = witnessKind.getAsDerivativeFunctionKind()) {
-    bool isReabstractionThunk =
-        witness->getOriginalFunction()->isThunk() == IsReabstractionThunk;
+    auto original = witness->getOriginalFunction();
+    bool isDefaultDerivative = witness->isDefault();
+    bool isReabstractionThunk = original->isThunk() == IsReabstractionThunk;
     auto diffFnTy = fnTy->getAutoDiffDerivativeFunctionType(
         parameterIndices, resultIndices, *derivativeKind, module.Types,
-        LookUpConformanceInModule(), witnessCanGenSig,
-        isReabstractionThunk);
+        LookUpConformanceInModule(), witnessCanGenSig, isReabstractionThunk,
+        CanType(), isDefaultDerivative);
     return SILType::getPrimitiveObjectType(diffFnTy);
   }
   assert(witnessKind == DifferentiabilityWitnessFunctionKind::Transpose);
@@ -1018,7 +1354,7 @@ DifferentiabilityWitnessFunctionInst::DifferentiabilityWitnessFunctionInst(
   assert(witness && "Differentiability witness must not be null");
 #ifndef NDEBUG
   if (functionType.has_value()) {
-    assert(module.getStage() == SILStage::Lowered &&
+    assert(module.hasCommittedLowered() &&
            "Explicit type is valid only in lowered SIL");
   }
 #endif
@@ -1121,7 +1457,7 @@ IntegerLiteralInst::IntegerLiteralInst(SILDebugLocation Loc, SILType Ty,
     : InstructionBase(Loc, Ty) {
   sharedUInt32().IntegerLiteralInst.numBits = Value.getBitWidth();
   std::uninitialized_copy_n(Value.getRawData(), Value.getNumWords(),
-                            getTrailingObjects<llvm::APInt::WordType>());
+                            getTrailingObjects());
 }
 
 IntegerLiteralInst *IntegerLiteralInst::create(SILDebugLocation Loc,
@@ -1142,10 +1478,11 @@ IntegerLiteralInst *IntegerLiteralInst::create(SILDebugLocation Loc,
   return ::new (buf) IntegerLiteralInst(Loc, Ty, Value);
 }
 
-static APInt getAPInt(AnyBuiltinIntegerType *anyIntTy, intmax_t value) {
+static APInt getAPInt(AnyBuiltinIntegerType *anyIntTy, intmax_t value,
+                      bool treatAsSigned) {
   // If we're forming a fixed-width type, build using the greatest width.
   if (auto intTy = dyn_cast<BuiltinIntegerType>(anyIntTy))
-    return APInt(intTy->getGreatestWidth(), value);
+    return APInt(intTy->getGreatestWidth(), value, treatAsSigned);
 
   // Otherwise, build using the size of the type and then truncate to the
   // minimum width necessary.
@@ -1154,11 +1491,12 @@ static APInt getAPInt(AnyBuiltinIntegerType *anyIntTy, intmax_t value) {
   return result;
 }
 
-IntegerLiteralInst *IntegerLiteralInst::create(SILDebugLocation Loc,
-                                               SILType Ty, intmax_t Value,
+IntegerLiteralInst *IntegerLiteralInst::create(SILDebugLocation Loc, SILType Ty,
+                                               intmax_t Value,
+                                               bool treatAsSigned,
                                                SILModule &M) {
   auto intTy = Ty.castTo<AnyBuiltinIntegerType>();
-  return create(Loc, Ty, getAPInt(intTy, Value), M);
+  return create(Loc, Ty, getAPInt(intTy, Value, treatAsSigned), M);
 }
 
 static SILType getGreatestIntegerType(Type type, SILModule &M) {
@@ -1180,8 +1518,7 @@ IntegerLiteralInst *IntegerLiteralInst::create(IntegerLiteralExpr *E,
 /// getValue - Return the APInt for the underlying integer literal.
 APInt IntegerLiteralInst::getValue() const {
   auto numBits = sharedUInt32().IntegerLiteralInst.numBits;
-  return APInt(numBits, {getTrailingObjects<llvm::APInt::WordType>(),
-                         getWordsForBitWidth(numBits)});
+  return APInt(numBits, getTrailingObjects(getWordsForBitWidth(numBits)));
 }
 
 FloatLiteralInst::FloatLiteralInst(SILDebugLocation Loc, SILType Ty,
@@ -1189,7 +1526,7 @@ FloatLiteralInst::FloatLiteralInst(SILDebugLocation Loc, SILType Ty,
     : InstructionBase(Loc, Ty) {
   sharedUInt32().FloatLiteralInst.numBits = Bits.getBitWidth();
   std::uninitialized_copy_n(Bits.getRawData(), Bits.getNumWords(),
-                            getTrailingObjects<llvm::APInt::WordType>());
+                            getTrailingObjects());
 }
 
 FloatLiteralInst *FloatLiteralInst::create(SILDebugLocation Loc, SILType Ty,
@@ -1220,8 +1557,7 @@ FloatLiteralInst *FloatLiteralInst::create(FloatLiteralExpr *E,
 
 APInt FloatLiteralInst::getBits() const {
   auto numBits = sharedUInt32().FloatLiteralInst.numBits;
-  return APInt(numBits, {getTrailingObjects<llvm::APInt::WordType>(),
-                         getWordsForBitWidth(numBits)});
+  return APInt(numBits, getTrailingObjects(getWordsForBitWidth(numBits)));
 }
 
 APFloat FloatLiteralInst::getValue() const {
@@ -1234,7 +1570,7 @@ StringLiteralInst::StringLiteralInst(SILDebugLocation Loc, StringRef Text,
     : InstructionBase(Loc, Ty) {
   sharedUInt8().StringLiteralInst.encoding = uint8_t(encoding);
   sharedUInt32().StringLiteralInst.length = Text.size();
-  memcpy(getTrailingObjects<char>(), Text.data(), Text.size());
+  memcpy(getTrailingObjects(), Text.data(), Text.size());
 
   // It is undefined behavior to feed ill-formed UTF-8 into `Swift.String`;
   // however, the compiler creates string literals in many places, so there's a
@@ -1260,7 +1596,7 @@ CondFailInst::CondFailInst(SILDebugLocation DebugLoc, SILValue Operand,
                            StringRef Message)
       : UnaryInstructionBase(DebugLoc, Operand),
         MessageSize(Message.size()) {
-  memcpy(getTrailingObjects<char>(), Message.data(), Message.size());
+  memcpy(getTrailingObjects(), Message.data(), Message.size());
 }
 
 CondFailInst *CondFailInst::create(SILDebugLocation DebugLoc, SILValue Operand,
@@ -1315,35 +1651,26 @@ AssignInst::AssignInst(SILDebugLocation Loc, SILValue Src, SILValue Dest,
   sharedUInt8().AssignInst.ownershipQualifier = uint8_t(Qualifier);
 }
 
-AssignByWrapperInst::AssignByWrapperInst(SILDebugLocation Loc,
-                                         SILValue Src, SILValue Dest,
-                                         SILValue Initializer, SILValue Setter,
-                                         AssignByWrapperInst::Mode mode)
-    : AssignInstBase(Loc, Src, Dest, Initializer, Setter) {
-  assert(Initializer->getType().is<SILFunctionType>());
-  sharedUInt8().AssignByWrapperInst.mode = uint8_t(mode);
-}
-
 AssignOrInitInst::AssignOrInitInst(SILDebugLocation Loc, VarDecl *P,
-                                   SILValue Self, SILValue Src,
+                                   SILValue SelfOrLocal, SILValue Src,
                                    SILValue Initializer, SILValue Setter,
                                    AssignOrInitInst::Mode Mode)
     : InstructionBase<SILInstructionKind::AssignOrInitInst,
                       NonValueInstruction>(Loc),
-      Operands(this, Self, Src, Initializer, Setter), Property(P) {
+      Operands(this, SelfOrLocal, Src, Initializer, Setter), Property(P) {
   assert(Initializer->getType().is<SILFunctionType>());
   sharedUInt8().AssignOrInitInst.mode = uint8_t(Mode);
   Assignments.resize(getNumInitializedProperties());
 }
 
 void AssignOrInitInst::markAsInitialized(VarDecl *property) {
-  auto toInitProperties = getInitializedProperties();
-  for (unsigned index : indices(toInitProperties)) {
-    if (toInitProperties[index] == property) {
-      markAsInitialized(index);
-      break;
+  unsigned idx = 0;
+  this->forEachInitializedProperty([&](VarDecl *p) {
+    if (p == property) {
+      markAsInitialized(idx);
     }
-  }
+    idx++;
+  });
 }
 
 void AssignOrInitInst::markAsInitialized(unsigned propertyIdx) {
@@ -1364,14 +1691,28 @@ AccessorDecl *AssignOrInitInst::getReferencedInitAccessor() const {
   return Property->getOpaqueAccessor(AccessorKind::Init);
 }
 
-unsigned AssignOrInitInst::getNumInitializedProperties() const {
-  return getInitializedProperties().size();
+DeclContext *AssignOrInitInst::getDeclContextOrNull() const {
+  if (auto accessorDecl = getReferencedInitAccessor())
+    return accessorDecl->getDeclContext();
+  return getProperty()->getDeclContext();
 }
 
-ArrayRef<VarDecl *> AssignOrInitInst::getInitializedProperties() const {
-  if (auto *accessor = getReferencedInitAccessor())
-    return accessor->getInitializedProperties();
-  return {};
+unsigned AssignOrInitInst::getNumInitializedProperties() const {
+  unsigned count = 0;
+  forEachInitializedProperty([&](VarDecl *property) { count++; });
+  return count;
+}
+
+void AssignOrInitInst::forEachInitializedProperty(
+    llvm::function_ref<void(VarDecl *)> callback) const {
+  if (auto *accessor = getReferencedInitAccessor()) {
+    for (auto *property : accessor->getInitializedProperties())
+      callback(property);
+  } else {
+    // Only the backing storage property/local variavle
+    auto *backingVar = Property->getPropertyWrapperBackingProperty();
+    callback(backingVar);
+  }
 }
 
 ArrayRef<VarDecl *> AssignOrInitInst::getAccessedProperties() const {
@@ -1441,17 +1782,19 @@ UncheckedRefCastAddrInst::create(SILDebugLocation Loc, SILValue src,
 }
 
 UnconditionalCheckedCastAddrInst::UnconditionalCheckedCastAddrInst(
-    SILDebugLocation Loc, CheckedCastInstOptions options,
-    SILValue src, CanType srcType, SILValue dest,
-    CanType targetType, ArrayRef<SILValue> TypeDependentOperands)
+    SILDebugLocation Loc, CheckedCastInstOptions options, bool isCopy,
+    SILValue src, CanType srcType, SILValue dest, CanType targetType,
+    ArrayRef<SILValue> TypeDependentOperands)
     : AddrCastInstBase(Loc, src, srcType, dest, targetType,
-        TypeDependentOperands),
-      Options(options) {}
+                       TypeDependentOperands),
+      Options(options) {
+  sharedUInt8().UnconditionalCheckedCastAddrInst.isCopy = isCopy;
+}
 
-UnconditionalCheckedCastAddrInst *
-UnconditionalCheckedCastAddrInst::create(SILDebugLocation Loc,
-        CheckedCastInstOptions options, SILValue src,
-        CanType srcType, SILValue dest, CanType targetType, SILFunction &F) {
+UnconditionalCheckedCastAddrInst *UnconditionalCheckedCastAddrInst::create(
+    SILDebugLocation Loc, CheckedCastInstOptions options, bool isCopy,
+    SILValue src, CanType srcType, SILValue dest, CanType targetType,
+    SILFunction &F) {
   SILModule &Mod = F.getModule();
   SmallVector<SILValue, 4> allOperands;
   collectTypeDependentOperands(allOperands, F, srcType, targetType);
@@ -1459,21 +1802,21 @@ UnconditionalCheckedCastAddrInst::create(SILDebugLocation Loc,
       totalSizeToAlloc<swift::Operand>(2 + allOperands.size());
   void *Buffer = Mod.allocateInst(size, alignof(UnconditionalCheckedCastAddrInst));
   return ::new (Buffer) UnconditionalCheckedCastAddrInst(
-    Loc, options, src, srcType, dest, targetType, allOperands);
+      Loc, options, isCopy, src, srcType, dest, targetType, allOperands);
 }
 
 CheckedCastAddrBranchInst::CheckedCastAddrBranchInst(
   SILDebugLocation DebugLoc,
   CheckedCastInstOptions options,
   CastConsumptionKind consumptionKind,
-  SILValue src, CanType srcType, SILValue dest, CanType targetType,
-  ArrayRef<SILValue> TypeDependentOperands,
+  ArrayRef<SILValue> allOperands,
+  CanType srcType, SILType destLoweredType, CanType targetType,
   SILBasicBlock *successBB, SILBasicBlock *failureBB,
   ProfileCounter Target1Count, ProfileCounter Target2Count)
-      : AddrCastInstBase(DebugLoc, src, srcType, dest,
-            targetType, TypeDependentOperands, consumptionKind,
-            successBB, failureBB, Target1Count, Target2Count),
-        Options(options) {
+      : AddrCastInstBase(allOperands, DebugLoc, srcType, targetType,
+            consumptionKind, successBB, failureBB,
+            Target1Count, Target2Count),
+        Options(options), DestLoweredTy(destLoweredType) {
   assert(consumptionKind != CastConsumptionKind::BorrowAlways &&
          "BorrowAlways is not supported on addresses");
 }
@@ -1486,15 +1829,32 @@ CheckedCastAddrBranchInst::create(SILDebugLocation DebugLoc,
          SILBasicBlock *successBB, SILBasicBlock *failureBB,
          ProfileCounter Target1Count, ProfileCounter Target2Count,
          SILFunction &F) {
+  bool hasDest = producesDestinationValue(consumptionKind);
+  // Always checked: if this is violated the operand list disagrees with
+  // CheckedCastAddrBranchInst::hasDest(), and getDest() then reads past the
+  // end of it while getNumTypeDependentOperands() underflows.
+  ASSERT(hasDest == (bool)dest &&
+         "a test_only cast must have no destination; every other kind needs one");
+
+  // Use the destination type for `as?` casts, target for `is` (test_only) tests.
+  SILType destLoweredType =
+      hasDest ? dest->getType()
+              : F.getLoweredType(Lowering::AbstractionPattern::getOpaque(),
+                                 targetType)
+                    .getAddressType();
+
   SILModule &Mod = F.getModule();
   SmallVector<SILValue, 4> allOperands;
+  allOperands.push_back(src);
+  if (hasDest)
+    allOperands.push_back(dest);
   collectTypeDependentOperands(allOperands, F, srcType, targetType);
   unsigned size =
-      totalSizeToAlloc<swift::Operand>(2 + allOperands.size());
+      totalSizeToAlloc<swift::Operand>(allOperands.size());
   void *Buffer = Mod.allocateInst(size, alignof(CheckedCastAddrBranchInst));
   return ::new (Buffer) CheckedCastAddrBranchInst(
-    DebugLoc, options, consumptionKind,
-    src, srcType, dest, targetType, allOperands,
+    DebugLoc, options, consumptionKind, allOperands,
+    srcType, destLoweredType, targetType,
     successBB, failureBB, Target1Count, Target2Count);
 }
 
@@ -1509,9 +1869,10 @@ StructInst *StructInst::create(SILDebugLocation Loc, SILType Ty,
 StructInst::StructInst(SILDebugLocation Loc, SILType Ty,
                        ArrayRef<SILValue> Elems,
                        ValueOwnershipKind forwardingOwnershipKind)
-    : InstructionBaseWithTrailingOperands(Elems, Loc, Ty,
-                                          forwardingOwnershipKind) {
-  assert(!Ty.getStructOrBoundGenericStruct()->hasUnreferenceableStorage());
+    : InstructionBaseWithTrailingOperands(
+      Elems, Loc, Ty, forwardingOwnershipKind)
+{
+  assert(!Ty.getStructDecl()->hasUnreferenceableStorage());
 }
 
 BorrowedFromInst *BorrowedFromInst::create(SILDebugLocation DebugLoc, SILValue borrowedValue,
@@ -1724,10 +2085,6 @@ bool StructExtractInst::isTrivialFieldOfOneRCIDStruct() const {
     // return false.
     return false;
   }
-
-  // We found only one trivial field.
-  assert(FoundNonTrivialField && "Struct is non-trivial, but does not have a "
-                                 "non-trivial field?!");
   return true;
 }
 
@@ -1808,6 +2165,7 @@ bool TermInst::isFunctionExiting() const {
   case TermKind::YieldInst:
     return false;
   case TermKind::ReturnInst:
+  case TermKind::ReturnBorrowInst:
   case TermKind::ThrowInst:
   case TermKind::ThrowAddrInst:
   case TermKind::UnwindInst:
@@ -1829,6 +2187,7 @@ bool TermInst::isProgramTerminating() const {
   case TermKind::CheckedCastBranchInst:
   case TermKind::CheckedCastAddrBranchInst:
   case TermKind::ReturnInst:
+  case TermKind::ReturnBorrowInst:
   case TermKind::ThrowInst:
   case TermKind::ThrowAddrInst:
   case TermKind::UnwindInst:
@@ -1844,8 +2203,7 @@ bool TermInst::isProgramTerminating() const {
 
 TermInst::SuccessorBlockArgumentListTy
 TermInst::getSuccessorBlockArgumentLists() const {
-  function_ref<ArrayRef<SILArgument *>(const SILSuccessor &)> op;
-  op = [](const SILSuccessor &succ) -> ArrayRef<SILArgument *> {
+  auto op = [](const SILSuccessor &succ) -> ArrayRef<SILArgument *> {
     return succ.getBB()->getArguments();
   };
   return SuccessorBlockArgumentListTy(getSuccessors(), op);
@@ -1856,6 +2214,7 @@ const Operand *TermInst::forwardedOperand() const {
   case TermKind::UnwindInst:
   case TermKind::UnreachableInst:
   case TermKind::ReturnInst:
+  case TermKind::ReturnBorrowInst:
   case TermKind::ThrowInst:
   case TermKind::ThrowAddrInst:
   case TermKind::YieldInst:
@@ -1923,97 +2282,21 @@ BranchInst *BranchInst::create(SILDebugLocation Loc,
 
 CondBranchInst::CondBranchInst(SILDebugLocation Loc, SILValue Condition,
                                SILBasicBlock *TrueBB, SILBasicBlock *FalseBB,
-                               ArrayRef<SILValue> Args, unsigned NumTrue,
-                               unsigned NumFalse, ProfileCounter TrueBBCount,
+                               ProfileCounter TrueBBCount,
                                ProfileCounter FalseBBCount)
-    : InstructionBaseWithTrailingOperands(Condition, Args, Loc),
-      DestBBs{{{this, TrueBB, TrueBBCount}, {this, FalseBB, FalseBBCount}}},
-      numTrueArguments(NumTrue) {
-  assert(Args.size() == (NumTrue + NumFalse) && "Invalid number of args");
+    : UnaryInstructionBase(Loc, Condition),
+      DestBBs{{{this, TrueBB, TrueBBCount}, {this, FalseBB, FalseBBCount}}} {
   assert(TrueBB != FalseBB && "Identical destinations");
 }
 
-CondBranchInst *CondBranchInst::create(SILDebugLocation Loc, SILValue Condition,
-                                       SILBasicBlock *TrueBB,
-                                       SILBasicBlock *FalseBB,
-                                       ProfileCounter TrueBBCount,
-                                       ProfileCounter FalseBBCount,
-                                       SILFunction &F) {
-  return create(Loc, Condition, TrueBB, {}, FalseBB, {}, TrueBBCount,
-                FalseBBCount, F);
-}
-
-CondBranchInst *
-CondBranchInst::create(SILDebugLocation Loc, SILValue Condition,
-                       SILBasicBlock *TrueBB, ArrayRef<SILValue> TrueArgs,
-                       SILBasicBlock *FalseBB, ArrayRef<SILValue> FalseArgs,
-                       ProfileCounter TrueBBCount, ProfileCounter FalseBBCount,
-                       SILFunction &F) {
-  SmallVector<SILValue, 4> Args;
-  Args.append(TrueArgs.begin(), TrueArgs.end());
-  Args.append(FalseArgs.begin(), FalseArgs.end());
-
-  auto Size = totalSizeToAlloc<swift::Operand>(Args.size() + NumFixedOpers);
-  auto Buffer = F.getModule().allocateInst(Size, alignof(CondBranchInst));
-  return ::new (Buffer) CondBranchInst(Loc, Condition, TrueBB, FalseBB, Args,
-                                       TrueArgs.size(), FalseArgs.size(),
-                                       TrueBBCount, FalseBBCount);
-}
-
-Operand *CondBranchInst::getOperandForDestBB(const SILBasicBlock *destBlock,
-                                             const SILArgument *arg) const {
-  return getOperandForDestBB(destBlock, arg->getIndex());
-}
-
-Operand *CondBranchInst::getOperandForDestBB(const SILBasicBlock *destBlock,
-                                             unsigned argIndex) const {
-  // If TrueBB and FalseBB equal, we cannot find an arg for this DestBB so
-  // return an empty SILValue.
-  if (getTrueBB() == getFalseBB()) {
-    assert(destBlock == getTrueBB() &&
-           "DestBB is not a target of this cond_br");
-    return nullptr;
-  }
-
-  auto *self = const_cast<CondBranchInst *>(this);
-  if (destBlock == getTrueBB()) {
-    return &self->getAllOperands()[NumFixedOpers + argIndex];
-  }
-
-  assert(destBlock == getFalseBB() &&
-         "By process of elimination BB must be false BB");
-  return &self->getAllOperands()[NumFixedOpers + getNumTrueArgs() + argIndex];
-}
-
 void CondBranchInst::swapSuccessors() {
-  // Swap our destinations.
+  // Swap our destinations. A cond_br has no branch arguments, so there is
+  // nothing else to swap.
   SILBasicBlock *First = DestBBs[0].getBB();
   DestBBs[0] = DestBBs[1].getBB();
   DestBBs[1] = First;
-
-  // If we don't have any arguments return.
-  if (!getNumTrueArgs() && !getNumFalseArgs())
-    return;
-
-  // Otherwise swap our true and false arguments.
-  MutableArrayRef<Operand> Ops = getAllOperands();
-  llvm::SmallVector<SILValue, 4> TrueOps;
-  for (SILValue V : getTrueArgs())
-    TrueOps.push_back(V);
-
-  auto FalseArgs = getFalseArgs();
-  for (unsigned i = 0, e = getNumFalseArgs(); i < e; ++i) {
-    Ops[NumFixedOpers+i].set(FalseArgs[i]);
-  }
-
-  for (unsigned i = 0, e = getNumTrueArgs(); i < e; ++i) {
-    Ops[NumFixedOpers+i+getNumFalseArgs()].set(TrueOps[i]);
-  }
-
-  // Finally swap the number of arguments that we have. The number of false
-  // arguments is derived from the number of true arguments, therefore:
-  numTrueArguments = getNumFalseArgs();
 }
+
 
 SwitchValueInst::SwitchValueInst(SILDebugLocation Loc, SILValue Operand,
                                  SILBasicBlock *DefaultBB,
@@ -2233,6 +2516,21 @@ ObjCMethodInst::create(SILDebugLocation DebugLoc, SILValue Operand,
                                        Member, Ty);
 }
 
+COMMethodInst *COMMethodInst::create(SILDebugLocation DL, SILValue Operand,
+                                     SILDeclRef Member, SILType Ty,
+                                     SILFunction *F) {
+  SILModule &M = F->getModule();
+  SmallVector<SILValue, 8> TypeDependentOperands;
+  collectTypeDependentOperands(TypeDependentOperands, *F, Ty.getASTType(),
+                               Operand->getType().getASTType());
+
+  unsigned size =
+      totalSizeToAlloc<swift::Operand>(1 + TypeDependentOperands.size());
+  void *Buffer = M.allocateInst(size, alignof(COMMethodInst));
+  return ::new (Buffer)
+      COMMethodInst(DL, Operand, TypeDependentOperands, Member, Ty);
+}
+
 static void checkExistentialPreconditions(SILType ExistentialType,
                                           CanType ConcreteType,
                                 ArrayRef<ProtocolConformanceRef> Conformances) {
@@ -2365,6 +2663,14 @@ OpenExistentialRefInst::OpenExistentialRefInst(
   assert(Ty.isObject() && "Result type must be an object type.");
 }
 
+OpenCOMExistentialInst::OpenCOMExistentialInst(SILDebugLocation DebugLoc,
+                                               SILValue Operand, SILType Ty,
+                                               ValueOwnershipKind ownership)
+    : UnaryInstructionBase(DebugLoc, Operand, Ty, ownership) {
+  assert(Operand->getType().isObject() && "Operand must be an object.");
+  assert(Ty.isObject() && "Result type must be an object type.");
+}
+
 OpenExistentialMetatypeInst::OpenExistentialMetatypeInst(
     SILDebugLocation DebugLoc, SILValue operand, SILType ty)
     : UnaryInstructionBase(DebugLoc, operand, ty) {
@@ -2431,7 +2737,7 @@ PackPackIndexInst *PackPackIndexInst::create(SILFunction &F,
                                              unsigned componentStartIndex,
                                              SILValue indexWithinComponent,
                                              CanPackType packType) {
-  assert(componentStartIndex < packType->getNumElements() &&
+  assert(componentStartIndex <= packType->getNumElements() &&
          "component start index is out of bounds for indexed-into pack type");
   // TODO: assert that the shapes are similar?
 
@@ -2703,8 +3009,10 @@ UnconditionalCheckedCastInst *UnconditionalCheckedCastInst::create(
       totalSizeToAlloc<swift::Operand>(1 + TypeDependentOperands.size());
   void *Buffer = Mod.allocateInst(size, alignof(UnconditionalCheckedCastInst));
   return ::new (Buffer) UnconditionalCheckedCastInst(
-      DebugLoc, options, Operand, TypeDependentOperands,
-      DestLoweredTy, DestFormalTy, forwardingOwnershipKind);
+      DebugLoc, options, Operand, TypeDependentOperands, DestLoweredTy,
+      DestFormalTy, forwardingOwnershipKind,
+      doesCastPreserveOwnershipForTypes(Mod, Operand->getType().getASTType(),
+                                        DestFormalTy));
 }
 
 CheckedCastBranchInst *CheckedCastBranchInst::create(
@@ -2778,10 +3086,11 @@ ThinToThickFunctionInst::create(SILDebugLocation DebugLoc, SILValue Operand,
       DebugLoc, Operand, TypeDependentOperands, Ty, forwardingOwnershipKind);
 }
 
-ConvertFunctionInst *ConvertFunctionInst::create(
-    SILDebugLocation DebugLoc, SILValue Operand, SILType Ty, SILModule &Mod,
-    SILFunction *F,
-    bool WithoutActuallyEscaping, ValueOwnershipKind forwardingOwnershipKind) {
+ConvertFunctionInst *
+ConvertFunctionInst::create(SILDebugLocation DebugLoc, SILValue Operand,
+                            SILType Ty, SILModule &Mod, SILFunction *F,
+                            Kind ConversionKind,
+                            ValueOwnershipKind forwardingOwnershipKind) {
   SmallVector<SILValue, 8> TypeDependentOperands;
   if (F) {
     assert(&F->getModule() == &Mod);
@@ -2792,13 +3101,16 @@ ConvertFunctionInst *ConvertFunctionInst::create(
   void *Buffer = Mod.allocateInst(size, alignof(ConvertFunctionInst));
   auto *CFI = ::new (Buffer)
       ConvertFunctionInst(DebugLoc, Operand, TypeDependentOperands, Ty,
-                          WithoutActuallyEscaping, forwardingOwnershipKind);
+                          ConversionKind, forwardingOwnershipKind);
   // If we do not have lowered SIL, make sure that are not performing
   // ABI-incompatible conversions.
   //
+  // This reads the module, not a function's stage, because F is nullable here.
+  // ConvertEscapeToNoEscapeInst::create has a function and reads its stage.
+  //
   // *NOTE* We purposely do not use an early return here to ensure that in
   // builds without assertions this whole if statement is optimized out.
-  if (Mod.getStage() != SILStage::Lowered) {
+  if (!Mod.haveFunctionTypesBeenRewritten()) {
     // Make sure we are not performing ABI-incompatible conversions.
     CanSILFunctionType opTI =
         CFI->getOperand()->getType().castTo<SILFunctionType>();
@@ -2926,7 +3238,7 @@ ConvertEscapeToNoEscapeInst *ConvertEscapeToNoEscapeInst::create(
   //
   // *NOTE* We purposely do not use an early return here to ensure that in
   // builds without assertions this whole if statement is optimized out.
-  if (F.getModule().getStage() != SILStage::Lowered) {
+  if (F.getFunctionStage() != SILStage::Lowered) {
     // Make sure we are not performing ABI-incompatible conversions.
     CanSILFunctionType opTI =
         CFI->getOperand()->getType().castTo<SILFunctionType>();
@@ -3011,9 +3323,9 @@ KeyPathPattern::get(SILModule &M, CanGenericSignature signature,
                     StringRef objcString) {
   llvm::FoldingSetNodeID id;
   Profile(id, signature, rootType, valueType, components, objcString);
-  
-  void *insertPos;
-  auto existing = M.KeyPathPatterns.FindNodeOrInsertPos(id, insertPos);
+
+  llvm::FoldingSetInsertToken insertToken;
+  auto existing = M.KeyPathPatterns.lookup(id, insertToken);
   if (existing)
     return existing;
   
@@ -3040,7 +3352,7 @@ KeyPathPattern::get(SILModule &M, CanGenericSignature signature,
   auto newPattern = KeyPathPattern::create(M, signature, rootType, valueType,
                                            components, objcString,
                                            maxOperandNo + 1);
-  M.KeyPathPatterns.InsertNode(newPattern, insertPos);
+  M.KeyPathPatterns.insert(newPattern, insertToken);
   return newPattern;
 }
 
@@ -3065,14 +3377,14 @@ KeyPathPattern::KeyPathPattern(CanGenericSignature signature,
     Signature(signature), RootType(rootType), ValueType(valueType),
     ObjCString(objcString)
 {
-  auto *componentsBuf = getTrailingObjects<KeyPathPatternComponent>();
+  auto *componentsBuf = getTrailingObjects();
   std::uninitialized_copy(components.begin(), components.end(),
                           componentsBuf);
 }
 
 ArrayRef<KeyPathPatternComponent>
 KeyPathPattern::getComponents() const {
-  return {getTrailingObjects<KeyPathPatternComponent>(), NumComponents};
+  return getTrailingObjects(NumComponents);
 }
 
 void KeyPathPattern::Profile(llvm::FoldingSetNodeID &ID,
@@ -3173,10 +3485,10 @@ KeyPathInst::KeyPathInst(SILDebugLocation Loc,
     Pattern(Pattern),
     numPatternOperands(numPatternOperands),
     numTypeDependentOperands(allOperands.size() - numPatternOperands),
-    Substitutions(Subs)
+    Substitutions(Subs.getCanonical())
 {
   assert(allOperands.size() >= numPatternOperands);
-  auto *operandsBuf = getTrailingObjects<Operand>();
+  auto *operandsBuf = getTrailingObjects();
   for (unsigned i = 0; i < allOperands.size(); ++i) {
     ::new ((void*)&operandsBuf[i]) Operand(this, allOperands[i]);
   }
@@ -3189,7 +3501,7 @@ KeyPathInst::KeyPathInst(SILDebugLocation Loc,
 
 MutableArrayRef<Operand>
 KeyPathInst::getAllOperands() {
-  return {getTrailingObjects<Operand>(), numPatternOperands + numTypeDependentOperands};
+  return getTrailingObjects(numPatternOperands + numTypeDependentOperands);
 }
 
 KeyPathInst::~KeyPathInst() {
@@ -3205,20 +3517,263 @@ KeyPathInst::~KeyPathInst() {
     operand.~Operand();
 }
 
-BoundGenericType *KeyPathInst::getKeyPathType() const {
+NominalType *KeyPathInst::getKeyPathType() const {
   auto kpTy = getType();
 
   if (auto existential = kpTy.getAs<ExistentialType>()) {
     return existential->getExistentialLayout()
-        .explicitSuperclass->castTo<BoundGenericType>();
+        .explicitSuperclass->castTo<NominalType>();
   }
 
-  return kpTy.getAs<BoundGenericType>();
+  return kpTy.getAs<NominalType>();
 }
 
 KeyPathPattern *KeyPathInst::getPattern() const {
   assert(Pattern && "pattern was reset!");
   return Pattern;
+}
+
+SILType KeyPathInst::getStaticInstanceClassType() const {
+  // The concrete `keypath_inst` type must be fully substituted: no
+  // archetypes.
+  if (getKeyPathType()->hasArchetype())
+    return SILType();
+  if (getSubstitutions().getRecursiveProperties().hasArchetype())
+    return SILType();
+
+  // Captured operands (subscript indices) are fine: the instance can still be
+  // described at compile time, but as a *template* whose argument area IRGen
+  // fills in where the key path is formed.  See `needsRuntimeInstantiation`.
+
+  auto *pattern = getPattern();
+  if (!pattern)
+    return SILType();
+  auto components = pattern->getComponents();
+
+  auto keyPathTy = getKeyPathType();
+  auto rootTy = keyPathTy->getGenericArgs()[0]->getCanonicalType();
+  auto valueTy = keyPathTy->getGenericArgs()[1]->getCanonicalType();
+  auto &ctx = getModule().getASTContext();
+
+  // Identity key path (0 components) — matches the runtime walker's
+  // starting `capability = .value` in
+  // `_getKeyPathClassAndInstanceSizeFromPattern`.
+  if (components.empty()) {
+    auto identityTy = NominalType::get(ctx.getWritableKeyPathDecl(),
+                                       /*parent=*/swift::Type(),
+                                       {rootTy, valueTy}, ctx)
+                          ->getCanonicalType();
+    return SILType::getPrimitiveObjectType(identityTy);
+  }
+
+  // Single-component patterns: allow the full set of supported component
+  // kinds (stored, tuple, gettable/settable computed, method).
+  if (components.size() == 1) {
+    const auto &comp = components[0];
+    NominalTypeDecl *keyPathClass = nullptr;
+    switch (comp.getKind()) {
+    case KeyPathPatternComponent::Kind::StoredProperty: {
+      auto *property = cast<VarDecl>(comp.getStoredPropertyDecl());
+      if (property->isLet()) {
+        keyPathClass = ctx.getKeyPathDecl();
+      } else if (rootTy->getClassDecl()) {
+        keyPathClass = ctx.getReferenceWritableKeyPathDecl();
+      } else {
+        keyPathClass = ctx.getWritableKeyPathDecl();
+      }
+      break;
+    }
+    case KeyPathPatternComponent::Kind::TupleElement:
+      keyPathClass = ctx.getWritableKeyPathDecl();
+      break;
+    case KeyPathPatternComponent::Kind::GettableProperty:
+    case KeyPathPatternComponent::Kind::SettableProperty:
+    case KeyPathPatternComponent::Kind::Method: {
+      // An external component defers the component's layout to a property
+      // descriptor in the defining module. These don't show up in embedded.
+      if (comp.getExternalDecl())
+        return SILType();
+      if (comp.getComputedPropertyForGettable()->isGeneric())
+        return SILType();
+      if (comp.getKind() == KeyPathPatternComponent::Kind::SettableProperty &&
+          comp.getComputedPropertyForSettable()->isGeneric())
+        return SILType();
+      // The component's `id` -- the opaque identity the runtime compares in
+      // `==` and `hash(into:)` -- has to be something we can name as a
+      // constant now. A function reference and a class method descriptor both
+      // are. A protocol requirement is not: it resolves to a witness-table
+      // offset when the pattern is instantiated, and a foreign (ObjC) one goes
+      // through a selector reference that dyld fills in.
+      {
+        auto id = comp.getComputedPropertyId();
+        switch (id.getKind()) {
+        case KeyPathPatternComponent::ComputedPropertyId::Function:
+          break;
+        case KeyPathPatternComponent::ComputedPropertyId::DeclRef: {
+          auto declRef = id.getDeclRef();
+          if (declRef.isForeign)
+            return SILType();
+          if (!isa<ClassDecl>(declRef.getDecl()->getDeclContext()))
+            return SILType();
+          break;
+        }
+        case KeyPathPatternComponent::ComputedPropertyId::Property:
+          return SILType();
+        }
+      }
+      // A capturing component also puts the equals/hash thunks in the
+      // argument witness table, so those have to be fully specialized too.
+      // They are generic whenever the pattern's signature is, even when the
+      // captured values themselves are concrete.
+      if (!comp.getArguments().empty() &&
+          (comp.getIndexEquals()->isGeneric() ||
+           comp.getIndexHash()->isGeneric()))
+        return SILType();
+
+      if (comp.getKind() == KeyPathPatternComponent::Kind::SettableProperty &&
+          comp.isComputedSettablePropertyMutating()) {
+        keyPathClass = ctx.getWritableKeyPathDecl();
+      } else if (comp.getKind() ==
+                 KeyPathPatternComponent::Kind::SettableProperty) {
+        keyPathClass = ctx.getReferenceWritableKeyPathDecl();
+      } else {
+        keyPathClass = ctx.getKeyPathDecl();
+      }
+      break;
+    }
+    case KeyPathPatternComponent::Kind::OptionalChain:
+    case KeyPathPatternComponent::Kind::OptionalWrap:
+      // Chaining and wrapping force the whole key path read-only, matching
+      // `visitOptionalChainComponent` / `visitOptionalWrapComponent` in the
+      // runtime instantiator.
+      keyPathClass = ctx.getKeyPathDecl();
+      break;
+    case KeyPathPatternComponent::Kind::OptionalForce:
+      // Force-unwrapping passes the preceding mutability through; with no
+      // preceding component that is the initial writable capability.
+      keyPathClass = ctx.getWritableKeyPathDecl();
+      break;
+    }
+    assert(keyPathClass && "unhandled component kind above?");
+    auto concreteTy = NominalType::get(keyPathClass,
+                                       /*parent=*/swift::Type(),
+                                       {rootTy, valueTy}, ctx)
+                          ->getCanonicalType();
+    return SILType::getPrimitiveObjectType(concreteTy);
+  }
+
+  // Multi-component chains: every component must be a fixed-offset
+  // stored-property or tuple-element access.  Walk the chain and pick the
+  // most specialized `KeyPath` subclass:
+  //   * start as WritableKeyPath (mirroring `capability = .value`)
+  //   * any `let` demotes permanently to KeyPath
+  //   * crossing a class boundary (component root is a class type) while
+  //     still writable promotes WritableKeyPath → ReferenceWritableKeyPath
+  NominalTypeDecl *keyPathClass = ctx.getWritableKeyPathDecl();
+  auto subs = getSubstitutions();
+  CanType currentRoot = rootTy;
+
+  for (const auto &comp : components) {
+    bool rootIsClass = (bool)currentRoot->getClassDecl();
+
+    switch (comp.getKind()) {
+    case KeyPathPatternComponent::Kind::StoredProperty: {
+      auto *property = cast<VarDecl>(comp.getStoredPropertyDecl());
+      if (property->isLet()) {
+        keyPathClass = ctx.getKeyPathDecl();
+      } else if (rootIsClass) {
+        // A mutable class property is a fresh root for reference mutation, so
+        // it promotes regardless of what came before -- a read-only prefix
+        // doesn't stick. Matches `visitStoredComponent` in KeyPath.swift,
+        // which assigns `capability = .reference` unconditionally here.
+        keyPathClass = ctx.getReferenceWritableKeyPathDecl();
+      }
+      break;
+    }
+    case KeyPathPatternComponent::Kind::TupleElement:
+      // Tuple elements are always mutable; no let-demote.  They don't
+      // introduce a class boundary either (tuples live inline in their
+      // parent).
+      break;
+    case KeyPathPatternComponent::Kind::GettableProperty:
+    case KeyPathPatternComponent::Kind::SettableProperty:
+    case KeyPathPatternComponent::Kind::Method: {
+      // An external component defers the component's layout to a property
+      // descriptor in the defining module. These don't show up in embedded.
+      if (comp.getExternalDecl())
+        return SILType();
+      if (comp.getComputedPropertyForGettable()->isGeneric())
+        return SILType();
+      if (comp.getKind() == KeyPathPatternComponent::Kind::SettableProperty &&
+          comp.getComputedPropertyForSettable()->isGeneric())
+        return SILType();
+      // The component's `id` -- the opaque identity the runtime compares in
+      // `==` and `hash(into:)` -- has to be something we can name as a
+      // constant now. A function reference and a class method descriptor both
+      // are. A protocol requirement is not: it resolves to a witness-table
+      // offset when the pattern is instantiated, and a foreign (ObjC) one goes
+      // through a selector reference that dyld fills in.
+      {
+        auto id = comp.getComputedPropertyId();
+        switch (id.getKind()) {
+        case KeyPathPatternComponent::ComputedPropertyId::Function:
+          break;
+        case KeyPathPatternComponent::ComputedPropertyId::DeclRef: {
+          auto declRef = id.getDeclRef();
+          if (declRef.isForeign)
+            return SILType();
+          if (!isa<ClassDecl>(declRef.getDecl()->getDeclContext()))
+            return SILType();
+          break;
+        }
+        case KeyPathPatternComponent::ComputedPropertyId::Property:
+          return SILType();
+        }
+      }
+
+      // Get-only / method components demote the chain to read-only
+      // `KeyPath`.  Settable-computed intermediates preserve writable
+      // capability via the embedded writeback machinery in
+      // `_projectMutableAddress`:
+      //   * mutating setter (struct default): writable if the base is, so
+      //     leave the capability alone
+      //   * nonmutating setter (class default, or `nonmutating set` on a
+      //     struct): a fresh root for reference mutation, so it promotes
+      //     unconditionally -- a read-only prefix doesn't stick
+      // Matches the `(settable, mutating)` switch in `visitComputedComponent`
+      // in KeyPath.swift.
+      if (comp.getKind() != KeyPathPatternComponent::Kind::SettableProperty) {
+        keyPathClass = ctx.getKeyPathDecl();
+      } else if (!comp.isComputedSettablePropertyMutating()) {
+        keyPathClass = ctx.getReferenceWritableKeyPathDecl();
+      }
+      break;
+    }
+    case KeyPathPatternComponent::Kind::OptionalChain:
+    case KeyPathPatternComponent::Kind::OptionalWrap:
+      // Chaining and wrapping force the whole key path read-only, even if a
+      // later component would otherwise be reference-writable. The demotion is
+      // permanent, because the class-boundary promotion above only fires while
+      // the chain is still `WritableKeyPath`.
+      keyPathClass = ctx.getKeyPathDecl();
+      break;
+    case KeyPathPatternComponent::Kind::OptionalForce:
+      // Force-unwrapping passes the preceding mutability through unchanged.
+      break;
+    }
+
+    // Advance to the next root type by substituting the pattern
+    // component's declared component type into the KP's substitution
+    // map.
+    currentRoot =
+        comp.getComponentType().subst(subs)->getCanonicalType();
+  }
+
+  auto concreteTy =
+      NominalType::get(keyPathClass, /*parent=*/swift::Type(),
+                       {rootTy, valueTy}, ctx)
+          ->getCanonicalType();
+  return SILType::getPrimitiveObjectType(concreteTy);
 }
 
 void KeyPathInst::dropReferencedPattern() {
@@ -3268,6 +3823,86 @@ visitReferencedFunctionsAndMethods(
   }
 }
 
+
+namespace {
+
+/// A helper class used to check whether one type is structurally contained
+/// the other type either completely or partially.
+class TypeComparator : public TypeMatcher<TypeComparator> {
+  bool IsContained = false;
+
+public:
+  bool isEqual(CanType T1, CanType T2) { return T1 == T2; }
+  /// Check whether the type T1 is different from T2 and contained in the type
+  /// T2.
+  bool isStrictlyContainedIn(CanType T1, CanType T2) {
+    if (isEqual(T1, T2))
+      return false;
+    return T2.findIf([&T1, this](Type T) -> bool {
+      return isEqual(T->getCanonicalType(), T1);
+    });
+  }
+
+  /// Check whether the type T1 is strictly or partially contained in the type
+  /// T2.
+  /// Partially contained means that if you drop the common structural "prefix"
+  /// of T1 and T2 and get T1' and T2' then T1' is strictly contained in T2'.
+  bool isPartiallyContainedIn(CanType T1, CanType T2) {
+    if (isStrictlyContainedIn(T1, T2))
+      return true;
+    match(T1, T2);
+    return IsContained;
+  }
+
+  /// This method is invoked aftre skipping a common prefix of two types,
+  /// when a structural difference is found.
+  bool mismatch(TypeBase *firstType, TypeBase *secondType,
+                Type sugaredFirstType) {
+    auto firstCanType = firstType->getCanonicalType();
+    auto secondCanType = secondType->getCanonicalType();
+    if (isEqual(firstCanType, secondCanType))
+      return false;
+    if (isStrictlyContainedIn(firstCanType, secondCanType)) {
+      IsContained = true;
+      return false;
+    }
+    return false;
+  }
+};
+
+} // end anonymous namespace
+
+/// Checks if a second substitution map is an expanded version of
+/// the first substitution map.
+/// This is the case if at least one of the substitution type in Subs2 is
+/// "bigger" than the corresponding substitution type in Subs1.
+/// Type T2 is "smaller" than type T1 if T2 is structurally contained in T1.
+bool swift::growingSubstitutions(SubstitutionMap Subs1,
+                                 SubstitutionMap Subs2) {
+  auto Replacements1 = Subs1.getReplacementTypes();
+  auto Replacements2 = Subs2.getReplacementTypes();
+  assert(Replacements1.size() == Replacements2.size());
+  TypeComparator TypeCmp;
+  // Perform component-wise comparisons for substitutions.
+  for (unsigned idx : indices(Replacements1)) {
+    auto Type1 = Replacements1[idx]->getCanonicalType();
+    auto Type2 = Replacements2[idx]->getCanonicalType();
+    // If types are the same, the substitution type does not grow.
+    if (TypeCmp.isEqual(Type2, Type1))
+      continue;
+    // If the new substitution type is getting smaller, the
+    // substitution type does not grow.
+    if (TypeCmp.isPartiallyContainedIn(Type2, Type1))
+      continue;
+    if (TypeCmp.isPartiallyContainedIn(Type1, Type2))
+      return true;
+    // None of the types is contained in the other type.
+    // They are not comparable in this sense.
+  }
+
+  // The substitution list is not growing.
+  return false;
+}
 
 GenericSpecializationInformation::GenericSpecializationInformation(
     SILFunction *Caller, SILFunction *Parent, SubstitutionMap Subs)
@@ -3339,7 +3974,7 @@ DestructureStructInst::create(const SILFunction &F, SILDebugLocation Loc,
                               ValueOwnershipKind forwardingOwnershipKind) {
   auto &M = F.getModule();
 
-  assert(Operand->getType().getStructOrBoundGenericStruct() &&
+  assert(Operand->getType().getStructDecl() &&
          "Expected a struct typed operand?!");
 
   llvm::SmallVector<SILType, 8> Types;
@@ -3421,6 +4056,27 @@ ReturnInst::ReturnInst(SILFunction &func, SILDebugLocation debugLoc,
   assert(ownershipKind &&
          "Conflicting ownership kinds when creating term inst from function "
          "result info?!");
+}
+
+ReturnBorrowInst *ReturnBorrowInst::create(SILDebugLocation DebugLoc,
+                                           SILValue returnValue,
+                                           ArrayRef<SILValue> enclosingValues,
+                                           SILModule &M) {
+  auto Size = totalSizeToAlloc<swift::Operand>(enclosingValues.size() + 1);
+  auto Buffer = M.allocateInst(Size, alignof(ReturnBorrowInst));
+  SmallVector<SILValue, 8> operands;
+  operands.push_back(returnValue);
+  for (SILValue ev : enclosingValues) {
+    operands.push_back(ev);
+  }
+  return ::new (Buffer) ReturnBorrowInst(DebugLoc, operands);
+}
+
+ReturnBorrowInst::ReturnBorrowInst(SILDebugLocation DebugLoc,
+                                   ArrayRef<SILValue> operands)
+    : InstructionBaseWithTrailingOperands(operands, DebugLoc) {
+  assert(operands[0]->getType().isAddress() ||
+         operands[0]->getOwnershipKind() == OwnershipKind::Guaranteed);
 }
 
 // This may be called in an invalid SIL state. SILCombine creates new
@@ -3518,3 +4174,10 @@ MergeIsolationRegionInst::create(SILDebugLocation loc, ArrayRef<SILValue> args,
   auto buffer = mod.allocateInst(size, alignof(MergeIsolationRegionInst));
   return ::new (buffer) MergeIsolationRegionInst(loc, args);
 }
+
+ImplicitActorToOpaqueIsolationCastInst::ImplicitActorToOpaqueIsolationCastInst(
+    SILDebugLocation loc, SILValue value)
+    : UnaryInstructionBase(loc, value,
+                           SILType::getOpaqueIsolationType(
+                               value->getFunction()->getASTContext()),
+                           OwnershipKind::Guaranteed) {}

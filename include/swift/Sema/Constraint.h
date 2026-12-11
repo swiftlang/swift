@@ -22,15 +22,14 @@
 #include "swift/AST/FunctionRefInfo.h"
 #include "swift/AST/Identifier.h"
 #include "swift/AST/Type.h"
-#include "swift/AST/TypeLoc.h"
 #include "swift/Basic/Debug.h"
 #include "swift/Sema/ConstraintLocator.h"
 #include "swift/Sema/ContextualTypeInfo.h"
 #include "swift/Sema/OverloadChoice.h"
-#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/ilist.h"
 #include "llvm/ADT/ilist_node.h"
 #include "llvm/Support/TrailingObjects.h"
+#include "llvm/ADT/ArrayRef.h"
 
 namespace llvm {
 
@@ -49,6 +48,7 @@ namespace constraints {
 class ConstraintFix;
 class ConstraintLocator;
 class ConstraintSystem;
+class PreparedOverload;
 enum class TrailingClosureMatching;
 
 /// Describes the kind of constraint placed on one or more types.
@@ -119,11 +119,6 @@ enum class ConstraintKind : char {
   /// name, and the type of that member, when referenced as a value, is the
   /// second type.
   UnresolvedValueMember,
-  /// The first type conforms to the protocol in which the member requirement
-  /// resides. Once the conformance is resolved, the value witness will be
-  /// determined, and the type of that witness, when referenced as a value,
-  /// will be bound to the second type.
-  ValueWitness,
   /// The first type can be defaulted to the second (which currently
   /// cannot be dependent).  This is more like a type property than a
   /// relational constraint.
@@ -140,6 +135,9 @@ enum class ConstraintKind : char {
   /// The first type is the same function type as the second type, but
   /// made @escaping.
   EscapableFunctionOf,
+  /// The first type is the same function type as the second type, but
+  /// converted from exactly-once to at-most-once execution semantics.
+  DeinitableFunctionOf,
   /// The first type is an opened type from the second type (which is
   /// an existential).
   OpenedExistentialOf,
@@ -212,6 +210,8 @@ enum class ConstraintKind : char {
   MaterializePackExpansion,
   /// The first type is a l-value type whose object type is the second type.
   LValueObject,
+  /// The first type is the sequence type. The second type is the element type.
+  ForEachElement,
 };
 
 /// Classification of the different kinds of constraints.
@@ -386,15 +386,11 @@ class Constraint final : public llvm::ilist_node<Constraint>,
   unsigned IsIsolated : 1;
 
   /// The kind of function reference, for member references.
-  unsigned TheFunctionRefInfo : 3;
+  unsigned TheFunctionRefInfo : 4;
 
   /// The trailing closure matching for an applicable function constraint,
   /// if any. 0 = None, 1 = Forward, 2 = Backward.
   unsigned trailingClosureMatching : 2;
-
-  /// For a SyntacticElement constraint, identify whether the result of this
-  /// node is unused.
-  unsigned isDiscarded : 1;
 
   // 22 bits remaining
 
@@ -437,6 +433,12 @@ class Constraint final : public llvm::ilist_node<Constraint>,
     struct {
       /// The first type.
       Type First;
+
+      /// The effective overload type, without any type variables.
+      Type EffectiveOverloadType;
+
+      /// The prepared overload, if any.
+      PreparedOverload *Prepared;
     } Overload;
 
     struct {
@@ -465,54 +467,42 @@ class Constraint final : public llvm::ilist_node<Constraint>,
 
   Constraint(ConstraintKind kind, ArrayRef<Constraint *> constraints,
              bool isIsolated, ConstraintLocator *locator,
-             SmallPtrSetImpl<TypeVariableType *> &typeVars);
+             ArrayRef<TypeVariableType *> typeVars);
 
   /// Construct a new constraint.
   Constraint(ConstraintKind kind, Type first, Type second,
-             ConstraintLocator *locator,
-             SmallPtrSetImpl<TypeVariableType *> &typeVars);
+             ConstraintLocator *locator, ArrayRef<TypeVariableType *> typeVars);
 
   /// Construct a new constraint.
   Constraint(ConstraintKind kind, Type first, Type second, Type third,
-             ConstraintLocator *locator,
-             SmallPtrSetImpl<TypeVariableType *> &typeVars);
+             ConstraintLocator *locator, ArrayRef<TypeVariableType *> typeVars);
 
   /// Construct a new member constraint.
   Constraint(ConstraintKind kind, Type first, Type second, DeclNameRef member,
              DeclContext *useDC, FunctionRefInfo functionRefInfo,
-             ConstraintLocator *locator,
-             SmallPtrSetImpl<TypeVariableType *> &typeVars);
-
-  /// Construct a new value witness constraint.
-  Constraint(ConstraintKind kind, Type first, Type second,
-             ValueDecl *requirement, DeclContext *useDC,
-             FunctionRefInfo functionRefInfo, ConstraintLocator *locator,
-             SmallPtrSetImpl<TypeVariableType *> &typeVars);
+             ConstraintLocator *locator, ArrayRef<TypeVariableType *> typeVars);
 
   /// Construct a new overload-binding constraint, which might have a fix.
-  Constraint(Type type, OverloadChoice choice, DeclContext *useDC,
-             ConstraintFix *fix, ConstraintLocator *locator,
-             SmallPtrSetImpl<TypeVariableType *> &typeVars);
+  Constraint(Type type, OverloadChoice choice, Type effectiveOverloadType,
+             DeclContext *useDC, ConstraintFix *fix, ConstraintLocator *locator,
+             ArrayRef<TypeVariableType *> typeVars);
 
   /// Construct a restricted constraint.
   Constraint(ConstraintKind kind, ConversionRestrictionKind restriction,
              Type first, Type second, ConstraintLocator *locator,
-             SmallPtrSetImpl<TypeVariableType *> &typeVars);
+             ArrayRef<TypeVariableType *> typeVars);
 
   /// Construct a relational constraint with a fix.
   Constraint(ConstraintKind kind, ConstraintFix *fix, Type first, Type second,
-             ConstraintLocator *locator,
-             SmallPtrSetImpl<TypeVariableType *> &typeVars);
+             ConstraintLocator *locator, ArrayRef<TypeVariableType *> typeVars);
 
   /// Construct a closure body element constraint.
-  Constraint(ASTNode node, ContextualTypeInfo context, bool isDiscarded,
-             ConstraintLocator *locator,
-             SmallPtrSetImpl<TypeVariableType *> &typeVars);
+  Constraint(ASTNode node, ContextualTypeInfo context,
+             ConstraintLocator *locator, ArrayRef<TypeVariableType *> typeVars);
 
   Constraint(FunctionType *appliedFn, Type calleeType,
              unsigned trailingClosureMatching, DeclContext *useDC,
-             ConstraintLocator *locator,
-             SmallPtrSetImpl<TypeVariableType *> &typeVars);
+             ConstraintLocator *locator, ArrayRef<TypeVariableType *> typeVars);
 
   /// Retrieve the type variables buffer, for internal mutation.
   MutableArrayRef<TypeVariableType *> getTypeVariablesBuffer() {
@@ -565,12 +555,6 @@ public:
                                   FunctionRefInfo functionRefInfo,
                                   ConstraintLocator *locator);
 
-  /// Create a new value witness constraint.
-  static Constraint *createValueWitness(
-      ConstraintSystem &cs, ConstraintKind kind, Type first, Type second,
-      ValueDecl *requirement, DeclContext *useDC,
-      FunctionRefInfo functionRefInfo, ConstraintLocator *locator);
-
   /// Create an overload-binding constraint, possibly with a fix.
   static Constraint *createBindOverload(ConstraintSystem &cs, Type type, 
                                         OverloadChoice choice, 
@@ -611,16 +595,12 @@ public:
       std::optional<TrailingClosureMatching> trailingClosureMatching,
       DeclContext *useDC, ConstraintLocator *locator);
 
-  static Constraint *createSyntacticElement(ConstraintSystem &cs,
-                                            ASTNode node,
-                                            ConstraintLocator *locator,
-                                            bool isDiscarded = false);
+  static Constraint *createSyntacticElement(ConstraintSystem &cs, ASTNode node,
+                                            ConstraintLocator *locator);
 
-  static Constraint *createSyntacticElement(ConstraintSystem &cs,
-                                            ASTNode node,
+  static Constraint *createSyntacticElement(ConstraintSystem &cs, ASTNode node,
                                             ContextualTypeInfo context,
-                                            ConstraintLocator *locator,
-                                            bool isDiscarded = false);
+                                            ConstraintLocator *locator);
 
   /// Determine the kind of constraint.
   ConstraintKind getKind() const { return Kind; }
@@ -707,6 +687,7 @@ public:
     case ConstraintKind::ApplicableFunction:
     case ConstraintKind::DynamicCallableApplicableFunction:
     case ConstraintKind::BindOverload:
+    case ConstraintKind::ForEachElement:
     case ConstraintKind::OptionalObject:
     case ConstraintKind::OneWayEqual:
     case ConstraintKind::FallbackType:
@@ -719,12 +700,12 @@ public:
 
     case ConstraintKind::ValueMember:
     case ConstraintKind::UnresolvedValueMember:
-    case ConstraintKind::ValueWitness:
     case ConstraintKind::PropertyWrapper:
       return ConstraintClassification::Member;
 
     case ConstraintKind::DynamicTypeOf:
     case ConstraintKind::EscapableFunctionOf:
+    case ConstraintKind::DeinitableFunctionOf:
     case ConstraintKind::OpenedExistentialOf:
     case ConstraintKind::KeyPath:
     case ConstraintKind::KeyPathApplication:
@@ -761,7 +742,6 @@ public:
 
     case ConstraintKind::ValueMember:
     case ConstraintKind::UnresolvedValueMember:
-    case ConstraintKind::ValueWitness:
       return Member.First;
 
     case ConstraintKind::SyntacticElement:
@@ -786,7 +766,6 @@ public:
 
     case ConstraintKind::ValueMember:
     case ConstraintKind::UnresolvedValueMember:
-    case ConstraintKind::ValueWitness:
       return Member.Second;
 
     case ConstraintKind::ApplicableFunction:
@@ -818,17 +797,10 @@ public:
     return Member.Member.Name;
   }
 
-  /// Retrieve the requirement being referenced by a value witness constraint.
-  ValueDecl *getRequirement() const {
-    assert(Kind == ConstraintKind::ValueWitness);
-    return Member.Member.Ref;
-  }
-
   /// Determine the kind of function reference we have for a member reference.
   FunctionRefInfo getFunctionRefInfo() const {
     ASSERT(Kind == ConstraintKind::ValueMember ||
-           Kind == ConstraintKind::UnresolvedValueMember ||
-           Kind == ConstraintKind::ValueWitness);
+           Kind == ConstraintKind::UnresolvedValueMember);
 
     return FunctionRefInfo::fromOpaque(TheFunctionRefInfo);
   }
@@ -852,24 +824,31 @@ public:
     });
   }
 
-  /// Returns the number of resolved argument types for an applied disjunction
-  /// constraint. This is always zero for disjunctions that do not represent
-  /// an applied overload.
-  unsigned countResolvedArgumentTypes(ConstraintSystem &cs) const;
-
-  /// Determine if this constraint represents explicit conversion,
-  /// e.g. coercion constraint "as X" which forms a disjunction.
-  bool isExplicitConversion() const;
-
   /// Determine whether this constraint should be solved in isolation
   /// from the rest of the constraint system.
   bool isIsolated() const { return IsIsolated; }
 
-  /// Retrieve the overload choice for an overload-binding constraint.
+  /// Retrieve the overload choice for a bind overload constraint.
   OverloadChoice getOverloadChoice() const {
     ASSERT(Kind == ConstraintKind::BindOverload);
     return *getTrailingObjects<OverloadChoice>();
   }
+
+  /// Retrieve the effective overload type for a bind overload constraint.
+  Type getEffectiveOverloadType() const {
+    ASSERT(Kind == ConstraintKind::BindOverload);
+    return Overload.EffectiveOverloadType;
+  }
+
+  /// Retrieve the prepared overload choice for a bind overload
+  /// constraint, if any.
+  PreparedOverload *getPreparedOverload() const {
+    ASSERT(Kind == ConstraintKind::BindOverload);
+    return Overload.Prepared;
+  }
+
+  /// Save the precomputed prepared overload.
+  void setPreparedOverload(PreparedOverload *preparedOverload);
 
   FunctionType *getAppliedFunctionType() const {
     assert(Kind == ConstraintKind::ApplicableFunction);
@@ -889,11 +868,6 @@ public:
   ContextualTypeInfo getElementContext() const {
     ASSERT(Kind == ConstraintKind::SyntacticElement);
     return *getTrailingObjects<ContextualTypeInfo>();
-  }
-
-  bool isDiscardedElement() const {
-    assert(Kind == ConstraintKind::SyntacticElement);
-    return isDiscarded;
   }
 
   /// Retrieve the DC in which the overload was used.

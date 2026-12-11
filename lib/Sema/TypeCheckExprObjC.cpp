@@ -16,20 +16,15 @@
 //===----------------------------------------------------------------------===//
 #include "TypeChecker.h"
 #include "TypoCorrection.h"
+#include "swift/AST/TypeCheckRequests.h"
 #include "swift/Basic/Assertions.h"
-#include "swift/Basic/Range.h"
 
 using namespace swift;
 
-std::optional<Type> TypeChecker::checkObjCKeyPathExpr(DeclContext *dc,
-                                                      KeyPathExpr *expr,
-                                                      bool requireResultType) {
-  // TODO: Native keypaths
-  assert(expr->isObjC() && "native keypaths not type-checked this way");
-  
-  // If there is already a semantic expression, do nothing.
-  if (expr->getObjCStringLiteralExpr() && !requireResultType)
-    return std::nullopt;
+Expr *
+ObjCKeyPathStringRequest::evaluate(Evaluator &evaluator, KeyPathExpr *expr,
+                                   DeclContext *dc) const {
+  ASSERT(expr->isObjC() && "native keypaths not type-checked this way");
 
   // ObjC #keyPath only makes sense when we have the Objective-C runtime.
   auto &Context = dc->getASTContext();
@@ -37,10 +32,8 @@ std::optional<Type> TypeChecker::checkObjCKeyPathExpr(DeclContext *dc,
   if (!Context.LangOpts.EnableObjCInterop) {
     diags.diagnose(expr->getLoc(), diag::expr_keypath_no_objc_runtime);
 
-    expr->setObjCStringLiteralExpr(
-      new (Context) StringLiteralExpr("", expr->getSourceRange(),
-                                      /*Implicit=*/true));
-    return std::nullopt;
+    return new (Context) StringLiteralExpr("", expr->getSourceRange(),
+                                           /*Implicit=*/true);
   }
 
   // The key path string we're forming.
@@ -52,8 +45,6 @@ std::optional<Type> TypeChecker::checkObjCKeyPathExpr(DeclContext *dc,
     Beginning,
     ResolvingType,
     ResolvingProperty,
-    ResolvingArray,
-    ResolvingSet,
     ResolvingDictionary,
   } state = Beginning;
   
@@ -65,8 +56,6 @@ std::optional<Type> TypeChecker::checkObjCKeyPathExpr(DeclContext *dc,
       return false;
 
     case ResolvingProperty:
-    case ResolvingArray:
-    case ResolvingSet:
     case ResolvingDictionary:
       return true;
     }
@@ -96,19 +85,10 @@ std::optional<Type> TypeChecker::checkObjCKeyPathExpr(DeclContext *dc,
 
     // We're updating to a property. Determine whether we're looking
     // into a bridged Swift collection of some sort.
-    if (auto boundGeneric = newType->getAs<BoundGenericType>()) {
-      // Array<T>
-      if (boundGeneric->isArray()) {
+    if (auto boundGeneric = newType->getAs<NominalType>()) {
+      if (boundGeneric->isArray() || boundGeneric->isSet()) {
         // Further lookups into the element type.
-        state = ResolvingArray;
-        currentType = boundGeneric->getGenericArgs()[0];
-        return;
-      }
-
-      // Set<T>
-      if (boundGeneric->isSet()) {
-        // Further lookups into the element type.
-        state = ResolvingSet;
+        state = ResolvingProperty;
         currentType = boundGeneric->getGenericArgs()[0];
         return;
       }
@@ -124,23 +104,14 @@ std::optional<Type> TypeChecker::checkObjCKeyPathExpr(DeclContext *dc,
     }
 
     // Determine whether we're looking into a Foundation collection.
-    if (auto classDecl = newType->getClassOrBoundGenericClass()) {
+    if (auto classDecl = newType->getClassDecl()) {
       if (classDecl->isObjC() && classDecl->hasClangNode()) {
         SmallString<32> scratch;
         StringRef objcClassName = classDecl->getObjCRuntimeName(scratch);
 
-        // NSArray
-        if (objcClassName == "NSArray") {
+        if (objcClassName == "NSArray" || objcClassName == "NSSet") {
           // The element type is unknown, so use AnyObject.
-          state = ResolvingArray;
-          currentType = anyObjectType;
-          return;
-        }
-
-        // NSSet
-        if (objcClassName == "NSSet") {
-          // The element type is unknown, so use AnyObject.
-          state = ResolvingSet;
+          state = ResolvingProperty;
           currentType = anyObjectType;
           return;
         }
@@ -165,9 +136,10 @@ std::optional<Type> TypeChecker::checkObjCKeyPathExpr(DeclContext *dc,
   auto performLookup = [&](DeclNameRef componentName,
                            SourceLoc componentNameLoc,
                            Type &lookupType) -> LookupResult {
-    if (state == Beginning)
-      return lookupUnqualified(dc, componentName, componentNameLoc);
-
+    if (state == Beginning) {
+      return TypeChecker::lookupUnqualified(dc, componentName,
+                                            componentNameLoc);
+    }
     assert(currentType && "Non-beginning state must have a type");
     if (!currentType->mayHaveMembers())
       return LookupResult();
@@ -181,7 +153,7 @@ std::optional<Type> TypeChecker::checkObjCKeyPathExpr(DeclContext *dc,
       lookupType = currentType;
 
     // Look for a member with the given name within this type.
-    return lookupMember(dc, lookupType, componentName);
+    return TypeChecker::lookupMember(dc, lookupType, componentName);
   };
 
   // Local function to print a component to the string.
@@ -199,40 +171,17 @@ std::optional<Type> TypeChecker::checkObjCKeyPathExpr(DeclContext *dc,
   SmallVector<KeyPathExpr::Component, 4> resolvedComponents;
   
   for (auto &component : expr->getComponents()) {
-    auto componentNameLoc = component.getLoc();
-    
-    // ObjC keypaths only support named segments.
-    // TODO: Perhaps we can map subscript components to dictionary keys.
-    switch (auto kind = component.getKind()) {
-    case KeyPathExpr::Component::Kind::Invalid:
-    case KeyPathExpr::Component::Kind::Identity:
-    case KeyPathExpr::Component::Kind::CodeCompletion:
-      continue;
+    ASSERT(component.getKind() ==
+               KeyPathExpr::Component::Kind::UnresolvedMember &&
+           "#keyPath is parsed as a sequence of names");
 
-    case KeyPathExpr::Component::Kind::UnresolvedMember:
-    case KeyPathExpr::Component::Kind::UnresolvedApply:
-      break;
-    case KeyPathExpr::Component::Kind::UnresolvedSubscript:
-    case KeyPathExpr::Component::Kind::OptionalChain:
-    case KeyPathExpr::Component::Kind::OptionalForce:
-    case KeyPathExpr::Component::Kind::TupleElement:
-      diags.diagnose(componentNameLoc,
-                     diag::expr_unsupported_objc_key_path_component,
-                     (unsigned)kind);
-      continue;
-    case KeyPathExpr::Component::Kind::OptionalWrap:
-    case KeyPathExpr::Component::Kind::Member:
-    case KeyPathExpr::Component::Kind::Subscript:
-    case KeyPathExpr::Component::Kind::Apply:
-    case KeyPathExpr::Component::Kind::DictionaryKey:
-      llvm_unreachable("already resolved!");
-    }
-    
+    auto componentNameLoc = component.getLoc();
     auto componentName = component.getUnresolvedDeclName();
     if (!componentName.isSimpleName()) {
       diags.diagnose(componentNameLoc,
                      diag::expr_unsupported_objc_key_path_compound_name);
-      continue;
+      isInvalid = true;
+      break;
     }
 
     // If we are resolving into a dictionary, any component is
@@ -413,15 +362,7 @@ std::optional<Type> TypeChecker::checkObjCKeyPathExpr(DeclContext *dc,
   if (keyPathString.empty() && !isInvalid)
     diags.diagnose(expr->getLoc(), diag::expr_keypath_empty);
 
-  // Set the string literal expression for the ObjC key path.
-  if (!expr->getObjCStringLiteralExpr()) {
-    expr->setObjCStringLiteralExpr(
-      new (Context) StringLiteralExpr(Context.AllocateCopy(keyPathString),
-                                      expr->getSourceRange(),
-                                      /*Implicit=*/true));
-  }
-
-  if (!currentType)
-    return std::nullopt;
-  return currentType;
+  return new (Context) StringLiteralExpr(Context.AllocateCopy(keyPathString),
+                                         expr->getSourceRange(),
+                                         /*Implicit=*/true);
 }

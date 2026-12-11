@@ -26,6 +26,12 @@ class Witness;
 /// Diagnose the given unsafe use right now.
 void diagnoseUnsafeUse(const UnsafeUse &use);
 
+/// Narrow a set of uncovered unsafe uses down to those to describe in a
+/// diagnostic: the always-unsafe uses if there are any, otherwise all of them.
+///
+/// \returns whether the remaining uses are always-unsafe.
+bool retainUnsafeUsesToDiagnose(SmallVectorImpl<UnsafeUse> &unsafeUses);
+
 /// Enumerate all of the unsafe uses that occur within this declaration
 ///
 /// The given `fn` will be called with each unsafe use. If it returns `true`

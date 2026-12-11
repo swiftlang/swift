@@ -1,8 +1,6 @@
 // RUN: %target-swift-frontend -target %target-swift-5.1-abi-triple -strict-concurrency=complete %s -emit-sil -o /dev/null -verify
-// RUN: %target-swift-frontend -target %target-swift-5.1-abi-triple -strict-concurrency=complete %s -emit-sil -o /dev/null -verify -enable-upcoming-feature RegionBasedIsolation
 
 // REQUIRES: concurrency
-// REQUIRES: swift_feature_RegionBasedIsolation
 
 class Box {
     let size : Int = 0
@@ -87,4 +85,19 @@ func tryKeypaths() {
     _ = \Door.globActor_mutable // expected-warning {{cannot form key path to main actor-isolated property 'globActor_mutable'; this is an error in the Swift 6 language mode}}
     _ = \Door.[0] // expected-error{{cannot form key path to actor-isolated subscript 'subscript(_:)'}}
     _ = \Door.["hello"] // expected-warning {{cannot form key path to main actor-isolated subscript 'subscript(_:)'; this is an error in the Swift 6 language mode}}
+}
+
+@dynamicMemberLookup
+struct MainActorLens<T> {
+  @MainActor subscript<U>(dynamicMember member: KeyPath<T, U> & Sendable) -> U { fatalError() }
+}
+
+@dynamicMemberLookup
+struct ChainedMainActorLens<T> {
+  subscript<U>(dynamicMember member: KeyPath<MainActorLens<T>, U> & Sendable) -> U { fatalError() }
+}
+
+func tryDynamicMemberLookupKeypaths(_ lens: ChainedMainActorLens<Box>) {
+  _ = \MainActorLens<Box>.size // expected-warning {{cannot form key path to main actor-isolated subscript 'subscript(dynamicMember:)'; this is an error in the Swift 6 language mode}}
+  _ = lens.size // expected-warning {{cannot form key path to main actor-isolated subscript 'subscript(dynamicMember:)'; this is an error in the Swift 6 language mode}}
 }

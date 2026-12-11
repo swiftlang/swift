@@ -16,16 +16,23 @@
 #include "swift/Sema/CSBindings.h"
 #include "TypeChecker.h"
 #include "swift/AST/ExistentialLayout.h"
+#include "swift/AST/ExtInfo.h"
 #include "swift/AST/GenericEnvironment.h"
+#include "swift/AST/KnownProtocols.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Sema/ConstraintGraph.h"
 #include "swift/Sema/ConstraintSystem.h"
+#include "swift/Sema/Subtyping.h"
+#include "swift/Sema/TypeVariableType.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/raw_ostream.h"
 #include <tuple>
 
 #define DEBUG_TYPE "PotentialBindings"
+
+STATISTIC(NumBindingSetsSkipped, "binding sets that did not need recomputation");
+STATISTIC(NumBindingSetsRecomputed, "binding sets that required recomputation");
 
 using namespace swift;
 using namespace constraints;
@@ -38,50 +45,469 @@ void ConstraintGraphNode::initBindingSet() {
   Set.emplace(CG.getConstraintSystem(), TypeVar, Potential);
 }
 
-/// Check whether there exists a type that could be implicitly converted
-/// to a given type i.e. is the given type is Double or Optional<..> this
-/// function is going to return true because CGFloat could be converted
-/// to a Double and non-optional value could be injected into an optional.
-static bool hasConversions(Type);
+static bool isDirectRequirement(ConstraintSystem &cs,
+                                TypeVariableType *typeVar,
+                                Constraint *constraint) {
+  if (auto *other = constraint->getFirstType()->getAs<TypeVariableType>()) {
+    return typeVar == cs.getRepresentative(other);
+  }
 
-static std::optional<Type> checkTypeOfBinding(TypeVariableType *typeVar,
-                                              Type type);
+  return false;
+}
+
+/// Check for a situation like this:
+///
+/// Array<(Int, String)> conv $T0
+/// $T0.Element bind (x: Int, y: String)
+///
+/// Or this:
+///
+/// Set<Int> conv $T0
+/// $T0.Element bind AnyHashable
+///
+/// When the element type of the collection is fixed via a bind constraint
+/// in this way, we must replace the element type of the collection with a
+/// fresh type variable, eg:
+///
+/// Array<$T1> conv $T0
+///
+/// Once we attempt this binding, the element type constraint can then be
+/// simplified immediately:
+///
+/// $T1 bind (x: Int, y: String)
+static Type applyElementTypeToBinding(Type containerTy, Type elementTy) {
+  auto *boundTy = containerTy->getAs<StructType>();
+  if (!boundTy || !boundTy->hasGenericArgs())
+    return containerTy;
+
+  // We should never form a type like Array<@noescape () -> ()>, because
+  // the non-escaping-ness is not a recursive property, and such types
+  // can silently leak into SILGen because there's no good way to detect
+  // them. Catch one spot where we might do this on accident, but it is
+  // not perfect.
+  ASSERT(elementTy->mayEscape());
+
+  auto &ctx = boundTy->getASTContext();
+  auto *decl = boundTy->getDecl();
+  if (decl == ctx.getArrayDecl())
+    return ArraySliceType::get(elementTy);
+  else if (decl == ctx.getSetDecl())
+    return NominalType::get(decl, /*parent=*/Type(), {elementTy}, ctx);
+
+  return containerTy;
+}
 
 BindingSet::BindingSet(ConstraintSystem &CS, TypeVariableType *TypeVar,
                        const PotentialBindings &info)
     : CS(CS), TypeVar(TypeVar), Info(info) {
+  GenerationNumber = Info.GenerationNumber;
+  Salvage = CS.shouldAttemptFixes();
+  IsDirty = false;
+  IsConflicting = false;
+  LValueState = unsigned(KnownLValueKind::Unknown);
 
-  for (const auto &binding : info.Bindings)
-    addBinding(binding, /*isTransitive=*/false);
+  computeLValueState();
 
-  for (auto *constraint : info.Constraints) {
+  // Collect protocols first, so that addBinding() can make use of them.
+  for (auto *constraint : Info.Protocols) {
+    if (auto *protoTy = constraint->getSecondType()->getAs<ProtocolType>()) {
+      auto *protoDecl = protoTy->getDecl();
+      Protocols.insert(protoDecl);
+    }
+  }
+
+  // Literal protocols next.
+  for (const auto &literal : info.Literals) {
+    Literals.push_back(literal);
+    if (literal.IsDirectRequirement)
+      Protocols.insert(literal.getProtocol());
+  }
+
+  Type elementType;
+  if (Info.ElementTypes.size() == 1) {
+    // We must unwrap LValueType here, because those cannot appear in
+    // structural position.
+    elementType = Info.ElementTypes[0].first->getRValueType();
+    if (elementType->hasTypeVariable()) {
+      elementType = Type();
+    }
+  }
+
+  // Now, the subtype and supertype bindings.
+  for (const auto &binding : info.Bindings) {
+    if (elementType &&
+        (binding.Kind == AllowedBindingKind::Subtypes ||
+         binding.Kind == AllowedBindingKind::Supertypes)) {
+      addBinding(binding.withType(
+        applyElementTypeToBinding(binding.BindingType, elementType)));
+      continue;
+    }
+
+    addBinding(binding);
+  }
+
+  // Finally, the defaults.
+  for (auto *constraint : info.Defaults) {
+    if (isDirectRequirement(CS, TypeVar, constraint))
+      addDefault(constraint);
+  }
+
+  computeJoinsAndMeets();
+  promoteBindings();
+
+  ASSERT(!IsDirty);
+}
+
+bool BindingSet::isUpToDate() const {
+  return (!IsDirty &&
+          GenerationNumber == Info.GenerationNumber &&
+          Salvage == CS.shouldAttemptFixes());
+}
+
+void BindingSet::computeLValueState() {
+  // If this type variable is not an lvalue, there is nothing to check.
+  if (!TypeVar->getImpl().canBindToLValue()) {
+    setLValueState(KnownLValueKind::RValue);
+    return;
+  }
+
+  // If this type variable appears on the left-hand side of an LValueObject
+  // constraint, we know it has to be bound to an lvalue type.
+  if (!Info.LValueOf.empty()) {
+    setLValueState(KnownLValueKind::LValue);
+    return;
+  }
+
+  // Assume something is an rvalue unless proven otherwise.
+  setLValueState(KnownLValueKind::RValue);
+
+  for (auto *constraint : Info.DelayedBy) {
+    // If this type variable is delayed by a disjunction or member reference,
+    // we won't know if its an lvalue until an overload choice is picked.
+    //
+    // FIXME: Consider if any active choices are actually lvalues.
     switch (constraint->getKind()) {
-    case ConstraintKind::NonisolatedConformsTo:
-    case ConstraintKind::ConformsTo:
-      if (constraint->getSecondType()->is<ProtocolType>())
-        Protocols.push_back(constraint);
-      break;
+    case ConstraintKind::Disjunction:
+    case ConstraintKind::ValueMember:
+    case ConstraintKind::UnresolvedValueMember:
+    case ConstraintKind::OptionalObject:
+      setLValueState(KnownLValueKind::Unknown);
+      return;
 
-    case ConstraintKind::LiteralConformsTo:
-      addLiteralRequirement(constraint);
-      break;
+    // This handles subscript result types, which require one more level of
+    // indirection.
+    //
+    // The setup is something like:
+    //
+    // ($T1) -> $T2 applicable fn $T1
+    // $T1 is a disjunction where some of the overloads return lvalue results
+    // $T1 arg conv Int
+    //
+    // We must consider $T1 to have unknown lvalue status, and we cannot
+    // attempt the Int binding until it has been resolved.
+    //
+    // FIXME: Consider if any active choices are actually lvalues.
+    case ConstraintKind::ApplicableFunction: {
+      auto secondType = constraint->getSecondType();
+      if (auto *otherTypeVar = secondType->getAs<TypeVariableType>()) {
+        if (!CS.getFixedType(otherTypeVar)) {
+          otherTypeVar = CS.getRepresentative(otherTypeVar);
 
-    case ConstraintKind::Defaultable:
-    case ConstraintKind::FallbackType:
-      // Do these in a separate pass.
-      if (CS.getFixedTypeRecursive(constraint->getFirstType(), true)
-              ->getAs<TypeVariableType>() == TypeVar) {
-        addDefault(constraint);
+          const auto &node = CS.getConstraintGraph()[otherTypeVar];
+          const auto &info = node.getPotentialBindings();
+
+          // Now check if the type variable representing the applied function is
+          // itself delayed by a disjunction.
+          for (auto *constraint : info.DelayedBy) {
+            switch (constraint->getKind()) {
+            case ConstraintKind::Disjunction:
+            case ConstraintKind::ValueMember:
+            case ConstraintKind::UnresolvedValueMember:
+              setLValueState(KnownLValueKind::Unknown);
+              return;
+            default:
+              break;
+            }
+          }
+        }
       }
       break;
-
+    }
     default:
       break;
     }
   }
+}
 
-  for (auto &entry : info.AdjacentVars)
-    AdjacentVars.insert(entry.first);
+namespace {
+
+struct MergedBinding {
+  SmallVector<Type, 3> types;
+  PointerUnion<Constraint *, ConstraintLocator *> bindingSource;
+
+  void add(const PotentialBinding &binding) {
+    ASSERT(!binding.isTransitive());
+    bindingSource = binding.BindingSource;
+    types.push_back(binding.BindingType);
+  }
+};
+
+}
+
+void BindingSet::computeJoinsAndMeets() {
+  // We don't allow a join of type 'Any' or 'Any?', unless we're looking at
+  // an array element, dictionary value, or dictionary key. We detect this
+  // by checking for a default constraint with type 'Any' (or 'AnyHashable'
+  // in the dictionary key case). In this situation, we promote the default
+  // constraint to a supertype binding.
+  auto isAcceptableJoin = [](Type type) {
+    return !type->isAny() && (!type->getOptionalObjectType() ||
+                              !type->getOptionalObjectType()->isAny());
+  };
+
+  bool allowUpperBound = false;
+  MergedBinding supertypes;
+  MergedBinding subtypes;
+  std::optional<unsigned> firstSubtype;
+
+  auto &ctx = CS.getASTContext();
+
+  // FIXME: Remove this.
+  bool allowTypeVariableJoins = ctx.TypeCheckerOpts.SolverEnableTypeVariableJoins;
+  bool enableShortConversions = ctx.TypeCheckerOpts.SolverEnableShortConversions;
+
+  for (unsigned i : indices(Bindings)) {
+    auto binding = Bindings[i];
+
+    if (binding.Kind == AllowedBindingKind::Supertypes &&
+        binding.isViableForJoinOrMeet(allowTypeVariableJoins)) {
+      if (!isAcceptableJoin(binding.BindingType))
+        allowUpperBound = true;
+
+      supertypes.add(binding);
+    } else if (binding.Kind == AllowedBindingKind::Subtypes &&
+               binding.isViableForJoinOrMeet(allowTypeVariableJoins)) {
+      subtypes.add(binding);
+      firstSubtype = i;
+    }
+  }
+
+  SmallVector<PotentialBinding, 4> newBindings;
+  bool foundCommonSupertype = false;
+  bool foundCommonSubtype = false;
+  bool uninhabited = false;
+
+  Type commonSupertype;
+  if (supertypes.types.size() > 1) {
+    // Put the existentials first, to work around the fact that our join
+    // operation is not actually associative.
+    //
+    // FIXME: Perhaps subtypeJoin() should just take a list of types.
+    std::stable_partition(supertypes.types.begin(), supertypes.types.end(),
+                          [](Type ty) -> bool {
+                            return ty->lookThroughAllOptionalTypes()->isAnyExistentialType();
+                          });
+
+    for (auto ty : supertypes.types) {
+      if (!commonSupertype) {
+        commonSupertype = ty;
+        continue;
+      }
+
+      // FIXME: Remove isAcceptableJoin() and check existentialUpperBound
+      // instead.
+      bool existentialUpperBound = false;
+      auto newSupertype = subtypeJoin(commonSupertype, ty,
+                                      &existentialUpperBound);
+      LLVM_DEBUG(llvm::dbgs() << "Join(" << commonSupertype << ", "
+                              << ty << ") = " << newSupertype << "\n");
+      commonSupertype = newSupertype;
+    }
+
+    if (commonSupertype->is<JoinType>()) {
+      // This indicates we had parameter packs or something else the join
+      // code doesn't understand yet.
+      LLVM_DEBUG(llvm::dbgs() << "Dropping join type: "
+                              << commonSupertype << "\n");
+      return;
+    }
+
+    if (!enableShortConversions) {
+      // Don't allow this for now, because it leads to infinite recursion
+      // in constraint simplification. Once optional conversions are no
+      // longer presented as a disjunction, this case be removed.
+      if (auto objectType = commonSupertype->getOptionalObjectType()) {
+        if (objectType->is<JoinType>()) {
+          LLVM_DEBUG(llvm::dbgs() << "Dropping join type: "
+                                  << commonSupertype << "\n");
+          return;
+        }
+      }
+    }
+
+    // If the result was 'Any' or 'Any?' but none of the inputs were, don't
+    // accept the join unless we have a default of 'Any'.
+    if (!allowUpperBound && !isAcceptableJoin(commonSupertype)) {
+      auto found = llvm::find_if(Defaults, [](Constraint *constraint) {
+            return (constraint->getKind() == ConstraintKind::Defaultable &&
+                    (constraint->getSecondType()->isAny() ||
+                     constraint->getSecondType()->isAnyHashable()));
+          });
+
+      if (found == Defaults.end())
+        return;
+
+      LLVM_DEBUG(llvm::dbgs() << "Using default type "
+                              << (*found)->getSecondType()
+                              << " instead of join type "
+                              << commonSupertype << "\n");
+
+      // Use the default type instead of the common supertype binding.
+      commonSupertype = (*found)->getSecondType();
+      supertypes.bindingSource = *found;
+    }
+
+    newBindings.emplace_back(commonSupertype,
+                             AllowedBindingKind::Supertypes,
+                             supertypes.bindingSource,
+                             /*originator=*/nullptr);
+    foundCommonSupertype = true;
+  }
+
+  Type commonSubtype;
+  if (subtypes.types.size() > 1) {
+    for (auto ty : subtypes.types) {
+      if (!commonSubtype) {
+        commonSubtype = ty;
+        continue;
+      }
+
+      auto newSubtype = subtypeMeet(commonSubtype, ty, &uninhabited);
+      LLVM_DEBUG(llvm::dbgs() << "Meet(" << commonSubtype << ", "
+                              << ty << ") = " << newSubtype << "\n");
+      commonSubtype = newSubtype;
+    }
+
+    if (uninhabited) {
+      // We found an unsatisfiable set of subtype constraints, eg:
+      //
+      // $T0 conv Int
+      // $T0 conv String
+      LLVM_DEBUG(llvm::dbgs() << "Uninhabited meet: "
+                              << commonSubtype << "\n");
+
+      // Drop the joined supertype binding, if we recorded one above.
+      newBindings.clear();
+
+      // Add an exact binding. It should always fail when attempted.
+      newBindings.emplace_back(subtypes.types[0], AllowedBindingKind::Exact,
+                               subtypes.bindingSource,
+                               /*originator=*/nullptr);
+
+      // Drop all other bindings.
+      std::swap(newBindings, Bindings);
+
+      // TODO: Make a new kind of Conflict flag
+      // Mark the binding set in conflict so that it can be attempted next.
+      markConflicting(ConflictReason(ConflictFlag::Exact));
+      return;
+    }
+
+    if (commonSubtype->is<MeetType>()) {
+      // This indicates we had parameter packs or something else the meet
+      // code doesn't understand yet.
+      LLVM_DEBUG(llvm::dbgs() << "Dropping meet type: "
+                              << commonSubtype << "\n");
+      return;
+    }
+
+    // Don't allow this for now, because it leads to infinite recursion
+    // in constraint simplification. Once optional conversions are no
+    // longer presented as a disjunction, this case be removed.
+    if (!enableShortConversions) {
+      if (auto objectType = commonSubtype->getOptionalObjectType()) {
+        if (objectType->is<MeetType>()) {
+          LLVM_DEBUG(llvm::dbgs() << "Dropping meet type: "
+                                  << commonSubtype << "\n");
+          return;
+        }
+      }
+    }
+
+    newBindings.emplace_back(commonSubtype,
+                             AllowedBindingKind::Subtypes,
+                             subtypes.bindingSource,
+                             /*originator=*/nullptr);
+    foundCommonSubtype = true;
+  }
+
+  // Check if we discovered anything new above.
+  if (!foundCommonSupertype && !foundCommonSubtype)
+    return;
+
+  if (foundCommonSupertype) {
+    LLVM_DEBUG(llvm::dbgs() << "Accepted join type: "
+                            << commonSupertype << "\n");
+  }
+
+  if (foundCommonSubtype) {
+    LLVM_DEBUG(llvm::dbgs() << "Accepted meet type: "
+                            << commonSubtype << "\n");
+  }
+
+  // If the joined binding is in conflict with an existing subtype binding,
+  // we have a situation where we picked a more general supertype than what
+  // was expected. Drop the joined supertype binding. Don't clear
+  // foundCommonSupertype, because we *also* want to drop all other
+  // supertype bindings.
+  if (foundCommonSupertype) {
+    // Case 1: We did not compute a meet, but we have at least one subtype
+    // binding. Check if the joined supertype is in conflict with the
+    // first subtype binding.
+    if (!foundCommonSubtype && firstSubtype.has_value()) {
+      if (subsumeBinding(newBindings[0], Bindings[*firstSubtype]).kind ==
+          SubsumeBindingResult::BindingResultKind::Conflict) {
+        LLVM_DEBUG(llvm::dbgs() << "Join is too general: "
+                                << commonSupertype << "\n");
+        newBindings.erase(newBindings.begin());
+      }
+
+    // Case 2: We computed a meet. Check if the join type is in conflict
+    // with the meet.
+    } else if (foundCommonSubtype) {
+      if (subsumeBinding(newBindings[0], newBindings[1]).kind ==
+          SubsumeBindingResult::BindingResultKind::Conflict) {
+        LLVM_DEBUG(llvm::dbgs() << "Join is too general: "
+                                << commonSupertype << "\n");
+        newBindings.erase(newBindings.begin());
+      }
+    }
+  }
+
+  // Remove bindings that participated in the join and meet.
+  for (const auto &binding : Bindings) {
+    if (foundCommonSupertype) {
+      // Filter out supertype bindings that participated in the join.
+      if (binding.Kind == AllowedBindingKind::Supertypes &&
+          binding.isViableForJoinOrMeet(allowTypeVariableJoins)) {
+        continue;
+      }
+    }
+
+    if (foundCommonSubtype) {
+      // Filter out supertype bindings that participated in the join.
+      if (binding.Kind == AllowedBindingKind::Subtypes &&
+          binding.isViableForJoinOrMeet(allowTypeVariableJoins)) {
+        continue;
+      }
+    }
+
+    // Keep all other bindings.
+    newBindings.push_back(binding);
+  }
+
+  // All done.
+  std::swap(Bindings, newBindings);
 }
 
 bool BindingSet::forClosureResult() const {
@@ -92,10 +518,17 @@ bool BindingSet::forGenericParameter() const {
   return bool(TypeVar->getImpl().getGenericParameter());
 }
 
+bool BindingSet::isForPatternDecl() const {
+  return TypeVar->getImpl().getLocator()->isForPatternDecl();
+}
+
 bool BindingSet::canBeNil() const {
-  auto &ctx = CS.getASTContext();
-  return Literals.count(
-      ctx.getProtocol(KnownProtocolKind::ExpressibleByNilLiteral));
+  for (const auto &literal : Literals) {
+    if (literal.getProtocol()->isSpecificProtocol(
+        KnownProtocolKind::ExpressibleByNilLiteral))
+      return true;
+  }
+  return false;
 }
 
 bool BindingSet::isDirectHole() const {
@@ -103,8 +536,7 @@ bool BindingSet::isDirectHole() const {
   if (!CS.shouldAttemptFixes())
     return false;
 
-  return Bindings.empty() && getNumViableLiteralBindings() == 0 &&
-         Defaults.empty() && TypeVar->getImpl().canBindToHole();
+  return !hasViableBindings() && TypeVar->getImpl().canBindToHole();
 }
 
 static bool isGenericParameter(TypeVariableType *TypeVar) {
@@ -112,15 +544,98 @@ static bool isGenericParameter(TypeVariableType *TypeVar) {
   return locator && locator->isLastElement<LocatorPathElt::GenericParameter>();
 }
 
-bool PotentialBinding::isViableForJoin() const {
-  return Kind == AllowedBindingKind::Supertypes &&
-         !BindingType->hasLValueType() &&
-         !BindingType->hasUnresolvedType() &&
-         !BindingType->hasTypeVariable() &&
-         !BindingType->hasPlaceholder() &&
-         !BindingType->hasUnboundGenericType() &&
-         !hasDefaultedLiteralProtocol() &&
-         !isDefaultableBinding();
+bool PotentialBinding::isViableForJoinOrMeet(bool allowTypeVariableJoins) const {
+  // Temporary staging hack.
+  if (!allowTypeVariableJoins && BindingType->hasTypeVariable())
+    return false;
+
+  return !BindingType->is<PackExpansionType>() &&
+         /// FIXME: The old join code didn't understand existentials, so it
+         /// did not join 'Any' with 'any Sendable'. The compatibility hack
+         /// where 'any Sendable' can bind to 'Any' relies on this behavior.
+         /// Continue to simulate it for now by skipping joins involving
+         /// 'any Sendable' specifically.
+         !BindingType->isSendableExistential();
+}
+
+namespace {
+
+struct PrintableBinding {
+private:
+  enum class BindingKind { Exact, Subtypes, Supertypes, Fallback, Literal };
+  BindingKind Kind;
+  Type BindingType;
+  bool Viable;
+  PrintableBinding(BindingKind kind, Type bindingType, bool viable)
+      : Kind(kind), BindingType(bindingType), Viable(viable) {}
+
+public:
+  static PrintableBinding supertypesOf(Type binding) {
+    return PrintableBinding{BindingKind::Supertypes, binding, true};
+  }
+
+  static PrintableBinding subtypesOf(Type binding) {
+    return PrintableBinding{BindingKind::Subtypes, binding, true};
+  }
+
+  static PrintableBinding exact(Type binding) {
+    return PrintableBinding{BindingKind::Exact, binding, true};
+  }
+
+  static PrintableBinding fallback(Type binding) {
+    return PrintableBinding{BindingKind::Fallback, binding, true};
+  }
+
+  static PrintableBinding literalDefaultType(Type binding, bool viable) {
+    return PrintableBinding{BindingKind::Literal, binding, viable};
+  }
+
+  void print(llvm::raw_ostream &out, const PrintOptions &PO,
+             unsigned indent = 0) const {
+    switch (Kind) {
+    case BindingKind::Exact:
+      break;
+    case BindingKind::Subtypes:
+      out << "(subtypes of) ";
+      break;
+    case BindingKind::Supertypes:
+      out << "(supertypes of) ";
+      break;
+    case BindingKind::Fallback:
+      out << "(fallback to) ";
+      break;
+    case BindingKind::Literal:
+      out << "(default type of literal) ";
+      break;
+    }
+    if (BindingType)
+      BindingType.print(out, PO);
+    else
+      out << "nil";
+
+    if (!Viable)
+      out << " [literal not viable]";
+  }
+};
+
+}
+
+void PotentialBinding::print(llvm::raw_ostream &out,
+                             const PrintOptions &PO) const {
+  switch (Kind) {
+  case AllowedBindingKind::Exact:
+    PrintableBinding::exact(BindingType).print(out, PO);
+    break;
+  case AllowedBindingKind::Supertypes:
+    PrintableBinding::supertypesOf(BindingType).print(out, PO);
+    break;
+  case AllowedBindingKind::Subtypes:
+    PrintableBinding::subtypesOf(BindingType).print(out, PO);
+    break;
+  case AllowedBindingKind::Fallback:
+    PrintableBinding::fallback(BindingType).print(out, PO);
+    break;
+  }
 }
 
 bool BindingSet::isDelayed() const {
@@ -134,7 +649,7 @@ bool BindingSet::isDelayed() const {
       if (Bindings.empty())
         return true;
 
-      if (Bindings[0].BindingType->is<ProtocolType>()) {
+      if (Bindings[0].BindingType->isConstraintType()) {
         auto *bindingLoc = Bindings[0].getLocator();
         // This set shouldn't be delayed because there won't be any
         // other inference sources when the protocol binding got
@@ -187,10 +702,10 @@ bool BindingSet::isDelayed() const {
       return true;
 
     // When inferring the type of a variable in a pattern, delay its resolution
-    // so that we resolve type variables inside the expression as placeholders
-    // instead of marking the type of the variable itself as a placeholder. This
+    // so that we resolve type variables inside the expression as holes
+    // instead of marking the type of the variable itself as a hole. This
     // allows us to produce more specific errors because the type variable in
-    // the expression that introduced the placeholder might be diagnosable using
+    // the expression that introduced the hole might be diagnosable using
     // fixForHole.
     if (locator->isLastElement<LocatorPathElt::PatternDecl>()) {
       return true;
@@ -230,11 +745,19 @@ bool BindingSet::involvesTypeVariables() const {
       TypeVar->getImpl().canBindToPack())
     return true;
 
-  // This is effectively O(1) right now since bindings are re-computed
-  // on each step of the solver, but once bindings are computed
-  // incrementally it becomes more important to double-check that
-  // any adjacent type variables found previously are still unresolved.
-  return llvm::any_of(AdjacentVars, [](TypeVariableType *typeVar) {
+  if (!Info.AdjacentVars.empty() ||
+      !Info.SubtypeOf.empty() ||
+      !Info.SubtypeDelay.empty() ||
+      !Info.SupertypeOf.empty() ||
+      !Info.SupertypeDelay.empty())
+    return true;
+
+  // This is effectively a no-op right now since bindings are re-computed
+  // on each step of the solver and fixed types won't appear in AdjancentVars,
+  // but once bindings are computed incrementally it becomes important
+  // to double-check that any adjacent type variables found previously are
+  // still unresolved.
+  return llvm::any_of(ReferencedVars, [](TypeVariableType *typeVar) {
     return !typeVar->getImpl().getFixedType(/*record=*/nullptr);
   });
 }
@@ -274,7 +797,7 @@ bool BindingSet::isPotentiallyIncomplete() const {
     // let's consider this binding set to be potentially incomplete since
     // that's done as a last resort effort at resolving first member.
     if (auto *constraint = binding.getSource()) {
-      if (binding.BindingType->is<ProtocolType>() &&
+      if (binding.BindingType->is<ProtocolType, ProtocolCompositionType>() &&
           (constraint->getKind() == ConstraintKind::ConformsTo ||
            constraint->getKind() == ConstraintKind::NonisolatedConformsTo))
         return true;
@@ -355,8 +878,8 @@ void BindingSet::inferTransitiveProtocolRequirements() {
 
   auto propagateProtocolsTo =
       [&protocols](TypeVariableType *dstVar,
-                   const ArrayRef<Constraint *> &direct,
-                   const SmallPtrSetImpl<Constraint *> &transitive) {
+                   ArrayRef<Constraint *> direct,
+                   SmallPtrSet<Constraint *, 4> transitive) {
         auto &destination = protocols[dstVar];
 
         if (direct.size() > 0)
@@ -378,6 +901,8 @@ void BindingSet::inferTransitiveProtocolRequirements() {
     }
 
     auto &bindings = node.getBindingSet();
+    auto conformanceReqs =
+        node.getPotentialBindings().getConformanceRequirements();
 
     // If current variable already has transitive protocol
     // conformances inferred, there is no need to look deeper
@@ -386,8 +911,8 @@ void BindingSet::inferTransitiveProtocolRequirements() {
       TypeVariableType *parent = nullptr;
       std::tie(parent, currentVar) = workList.pop_back_val();
       assert(parent);
-      propagateProtocolsTo(parent, bindings.getConformanceRequirements(),
-                           *bindings.TransitiveProtocols);
+      propagateProtocolsTo(parent, conformanceReqs,
+                            *bindings.TransitiveProtocols);
       continue;
     }
 
@@ -428,14 +953,16 @@ void BindingSet::inferTransitiveProtocolRequirements() {
       if (!node.hasBindingSet())
         continue;
 
-      const auto &bindings = node.getBindingSet();
+      auto conformanceReqs =
+          node.getPotentialBindings().getConformanceRequirements();
 
-      llvm::SmallPtrSet<Constraint *, 2> placeholder;
+      llvm::SmallPtrSet<Constraint *, 4> placeholder;
       // Add any direct protocols from members of the
       // equivalence class, so they could be propagated
       // to all of the members.
-      propagateProtocolsTo(currentVar, bindings.getConformanceRequirements(),
-                           placeholder);
+      propagateProtocolsTo(currentVar, conformanceReqs, placeholder);
+
+      const auto &bindings = node.getBindingSet();
 
       // Since type variables are equal, current type variable
       // becomes a subtype to any supertype found in the current
@@ -455,8 +982,7 @@ void BindingSet::inferTransitiveProtocolRequirements() {
     // are transitive to its parent, propagate them down the subtype/equivalence
     // chain.
     if (parent) {
-      propagateProtocolsTo(parent, bindings.getConformanceRequirements(),
-                           protocols[currentVar]);
+      propagateProtocolsTo(parent, conformanceReqs, protocols[currentVar]);
     }
 
     auto &inferredProtocols = protocols[currentVar];
@@ -469,9 +995,8 @@ void BindingSet::inferTransitiveProtocolRequirements() {
     // - all of the transitive protocols inferred through
     //   the members of the equivalence class.
     {
-      auto directRequirements = bindings.getConformanceRequirements();
-      protocolsForEquivalence.insert(directRequirements.begin(),
-                                     directRequirements.end());
+      protocolsForEquivalence.insert(conformanceReqs.begin(),
+                                     conformanceReqs.end());
 
       protocolsForEquivalence.insert(inferredProtocols.begin(),
                                      inferredProtocols.end());
@@ -495,70 +1020,204 @@ void BindingSet::inferTransitiveProtocolRequirements() {
   } while (!workList.empty());
 }
 
-void BindingSet::inferTransitiveBindings() {
-  using BindingKind = AllowedBindingKind;
+static AllowedBindingKind flipBindingKind(AllowedBindingKind kind) {
+  switch (kind) {
+  case AllowedBindingKind::Exact:
+    return AllowedBindingKind::Exact;
+  case AllowedBindingKind::Supertypes:
+    return AllowedBindingKind::Subtypes;
+  case AllowedBindingKind::Subtypes:
+    return AllowedBindingKind::Supertypes;
+  case AllowedBindingKind::Fallback:
+    return AllowedBindingKind::Fallback;
+  }
+  llvm_unreachable("covered switch");
+}
 
-  // If the current type variable represents a key path root type
-  // let's try to transitively infer its type through bindings of
-  // a key path type.
-  if (TypeVar->getImpl().isKeyPathRoot()) {
-    auto *locator = TypeVar->getImpl().getLocator();
-    if (auto *keyPathTy =
-            CS.getType(locator->getAnchor())->getAs<TypeVariableType>()) {
-      auto &node = CS.getConstraintGraph()[keyPathTy];
-      if (node.hasBindingSet()) {
-        auto &bindings = node.getBindingSet();
+void BindingSet::inferTransitiveKeyPathBindingFrom(
+    const PotentialBinding &binding, TypeVariableType *keyPathTy) {
+  auto bindingTy = binding.BindingType->lookThroughAllOptionalTypes();
 
-        for (auto &binding : bindings.Bindings) {
-          auto bindingTy = binding.BindingType->lookThroughAllOptionalTypes();
+  auto inferredRootKind = AllowedBindingKind::Exact;
+  Type inferredRootTy;
+  if (bindingTy->isKnownKeyPathType()) {
+    // AnyKeyPath doesn't have a root type.
+    if (bindingTy->isAnyKeyPath())
+      return;
 
-          Type inferredRootTy;
-          if (isKnownKeyPathType(bindingTy)) {
-            // AnyKeyPath doesn't have a root type.
-            if (bindingTy->isAnyKeyPath())
-              continue;
+    auto *BGT = bindingTy->castTo<NominalType>();
+    inferredRootTy = BGT->getGenericArgs()[0];
 
-            auto *BGT = bindingTy->castTo<BoundGenericType>();
-            inferredRootTy = BGT->getGenericArgs()[0];
-          } else if (auto *fnType = bindingTy->getAs<FunctionType>()) {
-            if (fnType->getNumParams() == 1)
-              inferredRootTy = fnType->getParams()[0].getParameterType();
-          }
-
-          if (inferredRootTy) {
-            // If contextual root is not yet resolved, let's try to see if
-            // there are any bindings in its set. The bindings could be
-            // transitively used because conversions between generic arguments
-            // are not allowed.
-            if (auto *contextualRootVar = inferredRootTy->getAs<TypeVariableType>()) {
-              auto &node = CS.getConstraintGraph()[contextualRootVar];
-              if (node.hasBindingSet()) {
-                auto &bindings = node.getBindingSet();
-
-                // Don't infer if root is not yet fully resolved.
-                if (bindings.isDelayed())
-                  continue;
-
-                // Copy the bindings over to the root.
-                for (const auto &binding : bindings.Bindings)
-                  addBinding(binding, /*isTransitive=*/true);
-
-                // Make a note that the key path root is transitively adjacent
-                // to contextual root type variable and all of its variables.
-                // This is important for ranking.
-                AdjacentVars.insert(contextualRootVar);
-                AdjacentVars.insert(bindings.AdjacentVars.begin(),
-                                    bindings.AdjacentVars.end());
-              }
-            } else {
-              addBinding(
-                  binding.withSameSource(inferredRootTy, BindingKind::Exact),
-                  /*isTransitive=*/true);
-            }
-          }
-        }
-      }
+    // The generic argument of a keypath type is invariant.
+    inferredRootKind = AllowedBindingKind::Exact;
+  } else if (auto *fnType = bindingTy->getAs<FunctionType>()) {
+    // If we're going to perform a key path to function conversion, infer the
+    // root type from the function type.
+    if (fnType->getNumParams() != 1) {
+      // Looks like an invalid function conversion, will be diagnosed later.
+      return;
     }
+
+    inferredRootTy = fnType->getParams()[0].getParameterType();
+
+    // The parameter of a function type is contravariant.
+    inferredRootKind = flipBindingKind(binding.Kind);
+  } else {
+    // Something else is going on, perhaps the code is invalid, bail out.
+    return;
+  }
+
+  // If contextual root is not yet resolved, let's try to see if
+  // there are any bindings in its set.
+  if (auto *contextualRootVar = inferredRootTy->getAs<TypeVariableType>()) {
+    auto &contextualRootNode = CS.getConstraintGraph()[contextualRootVar];
+    if (!contextualRootNode.hasBindingSet())
+      return;
+
+    const auto &contextualRootBindings = contextualRootNode.getBindingSet();
+
+    // Don't infer if root is not yet fully resolved.
+    if (contextualRootBindings.isDelayed())
+      return;
+
+    // Look at all of the inferred root type's bindings, and copy
+    // them over to our binding set.
+    for (const auto &binding : contextualRootBindings.Bindings) {
+      AllowedBindingKind newKind;
+
+      // Only consider bindings with the correct variance.
+
+      // If we're looking at an exact binding, add a new binding with the
+      // variance of the binding we're using to look through.
+      if (binding.Kind == AllowedBindingKind::Exact)
+        newKind = inferredRootKind;
+      // If the binding we're using to look through is exact, preserve the
+      // variance.
+      else if (inferredRootKind == AllowedBindingKind::Exact)
+        newKind = binding.Kind;
+      // If the binding we're using to look through has the same variance as
+      // the binding we're looking at, add it and preserve its variance.
+      else if (inferredRootKind == binding.Kind)
+        newKind = inferredRootKind;
+      // Skip the binding if it has the opposite variance of the one we're
+      // looking through.
+      else
+        continue;
+
+      auto newBinding = binding.withSameSource(binding.BindingType, newKind);
+      addBinding(newBinding.asTransitiveFrom(contextualRootVar));
+    }
+
+    // Make a note that the key path root is transitively adjacent
+    // to contextual root type variable and all of its variables.
+    // This is important for ranking.
+    ReferencedVars.insert(contextualRootVar);
+    ReferencedVars.insert(contextualRootBindings.ReferencedVars.begin(),
+                          contextualRootBindings.ReferencedVars.end());
+  } else {
+    // We have a concrete root type. Add a binding for it to our binding set.
+    auto newBinding = binding.withSameSource(inferredRootTy, inferredRootKind);
+    addBinding(newBinding.asTransitiveFrom(keyPathTy));
+  }
+
+  // Note the fact that we modified the binding set.
+  markDirty();
+}
+
+/// Infers bindings for a key path root type from the bindings of
+/// the key path type.
+///
+/// The setup is this. Suppose we have:
+///
+///   $T0 keypath $T1 -> $T2
+///   KeyPath<X, Y> conv $T0
+///
+/// where $T0 is the keypath type, $T1 is the root type and $T2 is
+/// the value type, and further suppose we're currently computing
+/// bindings for $T1.
+///
+/// In this situation, we can infer a potential binding of $T1 to X.
+///
+/// A generalization is when the root type X is actually another
+/// type variable $T3:
+///
+///   $T0 keypath $T1 -> $T2
+///   KeyPath<$T3, Y> conv $T0
+///
+/// In this case, we copy bindings from $T3 to $T1.
+void BindingSet::inferTransitiveKeyPathBindings() {
+  if (!TypeVar->getImpl().isKeyPathRoot())
+    return;
+
+  auto *locator = TypeVar->getImpl().getLocator();
+  auto *keyPathTy =
+      CS.getType(locator->getAnchor())->getAs<TypeVariableType>();
+  if (!keyPathTy)
+    return;
+
+  const auto &keyPathNode = CS.getConstraintGraph()[keyPathTy];
+
+  // If it doesn't have a binding set, it was fixed to a concrete type, and
+  // we're about to solve the relevant constraints anyway, so don't attempt
+  // anything below.
+  if (!keyPathNode.hasBindingSet())
+    return;
+
+  const auto &keyPathBindings = keyPathNode.getBindingSet();
+
+  // Check if the key path type has bindings at all.
+  if (!keyPathBindings.Bindings.empty()) {
+    // If so, look through all of the keypath type's bindings.
+    for (auto &binding : keyPathBindings.Bindings)
+      inferTransitiveKeyPathBindingFrom(binding, keyPathTy);
+
+    return;
+  }
+
+  // If not, attempt a more advanced analysis to cope with
+  // cases such as [\A.foo, \.bar]. Here, the setup is this:
+  //
+  // KeyPath<A, Foo> conv $T0
+  // $T1 conv $T0
+  //
+  // Where $T0 is the type of the array, and $T1 is the key
+  // path type of \.bar. To infer the root type of \.bar,
+  // we check if it is a subtype of another type variable.
+  // If so, we repeat the above with this type variable
+  // instead.
+  const auto &keyPathPotentialBindings = keyPathNode.getPotentialBindings();
+
+  // We can only reason about the case of just one adjacent conversion
+  // constraint.
+  if (keyPathPotentialBindings.SubtypeOf.size() != 1)
+    return;
+
+  auto pair = keyPathPotentialBindings.SubtypeOf[0];
+  auto *superKeyPathTy = pair.first;
+
+  const auto &superKeyPathNode = CS.getConstraintGraph()[superKeyPathTy];
+  if (!superKeyPathNode.hasBindingSet())
+    return;
+
+  const auto &superKeyPathBindings = superKeyPathNode.getBindingSet();
+  for (auto &binding : superKeyPathBindings.Bindings) {
+    // FIXME: Remove the check.
+    //
+    // The 'if' statement makes this analysis a bit more conservative to
+    // work around the issue with duplicate solutions, that will persist
+    // until more bindings are promoted properly.
+    if (binding.Kind == AllowedBindingKind::Exact ||
+        binding.Kind == AllowedBindingKind::Supertypes) {
+      inferTransitiveKeyPathBindingFrom(binding, superKeyPathTy);
+    }
+  }
+}
+
+void BindingSet::inferTransitiveSupertypeBindings() {
+  llvm::SmallDenseSet<ProtocolDecl *> seenLiterals;
+  for (const auto &literal : Literals) {
+    bool inserted = seenLiterals.insert(literal.getProtocol()).second;
+    ASSERT(inserted);
   }
 
   for (const auto &entry : Info.SupertypeOf) {
@@ -566,7 +1225,7 @@ void BindingSet::inferTransitiveBindings() {
     if (!node.hasBindingSet())
       continue;
 
-    auto &bindings = node.getBindingSet();
+    const auto &bindings = node.getBindingSet();
 
     // FIXME: This is a workaround necessary because solver doesn't filter
     // bindings based on protocol requirements placed on a type variable.
@@ -590,15 +1249,17 @@ void BindingSet::inferTransitiveBindings() {
     // If one of the literal arguments doesn't propagate its
     // `ExpressibleByStringLiteral` conformance, we'd end up picking
     // `T` with only one type `Any?` which is incorrect.
-    for (const auto &literal : bindings.Literals)
-      addLiteralRequirement(literal.second.getSource());
+    for (auto literal : bindings.Literals) {
+      auto *protocol = literal.getProtocol();
 
-    // Infer transitive defaults.
-    for (const auto &def : bindings.Defaults) {
-      if (def.getSecond()->getKind() == ConstraintKind::FallbackType)
+      if (!seenLiterals.insert(protocol).second)
         continue;
 
-      addDefault(def.second);
+      literal.setDirectRequirement(false);
+      Literals.push_back(literal);
+
+      // Note the fact that we modified the binding set.
+      markDirty();
     }
 
     // TODO: We shouldn't need this in the future.
@@ -610,20 +1271,90 @@ void BindingSet::inferTransitiveBindings() {
       // either be Exact or Supertypes in order for it to make sense
       // to add Supertype bindings based on the relationship between
       // our type variables.
-      if (binding.Kind != BindingKind::Exact &&
-          binding.Kind != BindingKind::Supertypes)
+      if (binding.Kind != AllowedBindingKind::Exact &&
+          binding.Kind != AllowedBindingKind::Supertypes)
         continue;
 
       auto type = binding.BindingType;
 
-      if (type->isPlaceholder())
+      if (type->is<HoleType>())
         continue;
 
       if (ConstraintSystem::typeVarOccursInType(TypeVar, type))
         continue;
 
-      addBinding(binding.withSameSource(type, BindingKind::Supertypes),
-                 /*isTransitive=*/true);
+      auto newBinding =
+          binding.withSameSource(type, AllowedBindingKind::Supertypes);
+      addBinding(newBinding.asTransitiveFrom(entry.first));
+
+      // Note the fact that we modified the binding set.
+      markDirty();
+    }
+  }
+}
+
+void BindingSet::inferTransitiveUnresolvedMemberRefBindings() {
+  if (!hasViableBindings()) {
+    if (auto *locator = TypeVar->getImpl().getLocator()) {
+      if (locator->isLastElement<LocatorPathElt::MemberRefBase>()) {
+        // If this is a base of an unresolved member chain, as a last
+        // resort effort let's infer base to be a protocol type based
+        // on contextual conformance requirements.
+        //
+        // This allows us to find solutions in cases like this:
+        //
+        // \code
+        // func foo<T: P>(_: T) {}
+        // foo(.bar) <- `.bar` should be a static member of `P`.
+        // \endcode
+        inferTransitiveProtocolRequirements();
+
+        SmallVector<Type, 4> protocols;
+        std::optional<Constraint*> constraintSource;
+        if (TransitiveProtocols.has_value()) {
+          for (auto *constraint : *TransitiveProtocols) {
+            Type protocolTy = constraint->getSecondType();
+            assert(protocolTy->is<ProtocolType>());
+
+            // Compiler-known marker protocols cannot be extended with members,
+            // so do not consider them.
+            if (auto p = protocolTy->getAs<ProtocolType>()) {
+              ProtocolDecl *decl = p->getDecl();
+              if (decl->getKnownProtocolKind() && decl->isMarkerProtocol())
+                continue;
+
+              // During normal type-checking filter inferred protocols based on
+              // whether they have the member or not. There is no reason to
+              // attempt unrelated protocols and adding them as bindings affects
+              // type variable selection as well. They can be attempted during
+              // diagnostics mode in case the member is misspelled or
+              // inaccessible.
+              if (!CS.shouldAttemptFixes()) {
+                auto memberRef =
+                    castToExpr<UnresolvedMemberExpr>(locator->getAnchor());
+
+                auto &results = CS.lookupMember(
+                    protocolTy, memberRef->getName(), memberRef->getLoc());
+                if (results.empty())
+                  continue;
+              }
+            }
+            protocols.push_back(protocolTy);
+            if (!constraintSource.has_value())
+              constraintSource = constraint;
+          }
+          if (protocols.size() > 0) {
+            assert(constraintSource.has_value());
+            auto ty = ProtocolCompositionType::get(CS.getASTContext(),
+                                                   protocols,
+                                                   InvertibleProtocolSet(),
+                                                   false /*anyObject*/);
+            addBinding({ty, AllowedBindingKind::Fallback, constraintSource.value()});
+            // Note the fact that we modified the binding set.
+            markDirty();
+          }
+        }
+      }
     }
   }
 }
@@ -638,18 +1369,21 @@ static Type getKeyPathType(ASTContext &ctx, KeyPathCapability capability,
   Type keyPathTy;
   switch (mutability) {
   case KeyPathMutability::ReadOnly:
-    keyPathTy = BoundGenericType::get(ctx.getKeyPathDecl(), /*parent=*/Type(),
-                                      {rootType, valueType});
+    keyPathTy = NominalType::get(ctx.getKeyPathDecl(),
+                                 /*parent=*/Type(),
+                                 {rootType, valueType}, ctx);
     break;
 
   case KeyPathMutability::Writable:
-    keyPathTy = BoundGenericType::get(ctx.getWritableKeyPathDecl(),
-                                      /*parent=*/Type(), {rootType, valueType});
+    keyPathTy = NominalType::get(ctx.getWritableKeyPathDecl(),
+                                 /*parent=*/Type(),
+                                 {rootType, valueType}, ctx);
     break;
 
   case KeyPathMutability::ReferenceWritable:
-    keyPathTy = BoundGenericType::get(ctx.getReferenceWritableKeyPathDecl(),
-                                      /*parent=*/Type(), {rootType, valueType});
+    keyPathTy = NominalType::get(ctx.getReferenceWritableKeyPathDecl(),
+                                 /*parent=*/Type(),
+                                 {rootType, valueType}, ctx);
     break;
   }
 
@@ -665,51 +1399,11 @@ static Type getKeyPathType(ASTContext &ctx, KeyPathCapability capability,
   return keyPathTy;
 }
 
-bool BindingSet::finalize(bool transitive) {
-  if (transitive)
-    inferTransitiveBindings();
-
-  determineLiteralCoverage();
-
+bool BindingSet::finalizeKeyPathBindings() {
   if (auto *locator = TypeVar->getImpl().getLocator()) {
-    if (locator->isLastElement<LocatorPathElt::MemberRefBase>()) {
-      // If this is a base of an unresolved member chain, as a last
-      // resort effort let's infer base to be a protocol type based
-      // on contextual conformance requirements.
-      //
-      // This allows us to find solutions in cases like this:
-      //
-      // \code
-      // func foo<T: P>(_: T) {}
-      // foo(.bar) <- `.bar` should be a static member of `P`.
-      // \endcode
-      if (transitive && !hasViableBindings()) {
-        inferTransitiveProtocolRequirements();
-
-        if (TransitiveProtocols.has_value()) {
-          for (auto *constraint : *TransitiveProtocols) {
-            Type protocolTy = constraint->getSecondType();
-
-            // Compiler-known marker protocols cannot be extended with members,
-            // so do not consider them.
-            if (auto p = protocolTy->getAs<ProtocolType>()) {
-              if (ProtocolDecl *decl = p->getDecl())
-                if (decl->getKnownProtocolKind() && decl->isMarkerProtocol())
-                  continue;
-            }
-
-            addBinding({protocolTy, AllowedBindingKind::Exact, constraint},
-                       /*isTransitive=*/false);
-          }
-        }
-      }
-    }
-
     if (TypeVar->getImpl().isKeyPathType()) {
       auto &ctx = CS.getASTContext();
-
-      auto *keyPathLoc = TypeVar->getImpl().getLocator();
-      auto *keyPath = castToExpr<KeyPathExpr>(keyPathLoc->getAnchor());
+      auto *keyPath = castToExpr<KeyPathExpr>(locator->getAnchor());
 
       bool isValid;
       std::optional<KeyPathCapability> capability;
@@ -721,13 +1415,12 @@ bool BindingSet::finalize(bool transitive) {
       if (isValid && !capability)
         return false;
 
+      bool isContextualTypeReadOnly = false;
       // If the key path is sufficiently resolved we can add inferred binding
       // to the set.
-      SmallSetVector<PotentialBinding, 4> updatedBindings;
+      SmallVector<PotentialBinding, 4> updatedBindings;
       for (const auto &binding : Bindings) {
         auto bindingTy = binding.BindingType->lookThroughAllOptionalTypes();
-
-        assert(isKnownKeyPathType(bindingTy) || bindingTy->is<FunctionType>());
 
         // Functions don't have capability so we can simply add them.
         if (auto *fnType = bindingTy->getAs<FunctionType>()) {
@@ -735,24 +1428,38 @@ bool BindingSet::finalize(bool transitive) {
 
           bool isKeyPathSendable = capability && capability->second;
           if (!isKeyPathSendable && extInfo.isSendable()) {
-            fnType = FunctionType::get(fnType->getParams(), fnType->getResult(),
+            fnType = FunctionType::get(fnType->getParams(), fnType->getYields(),
+                                       fnType->getResult(),
                                        extInfo.withSendable(false));
           }
 
-          updatedBindings.insert(binding.withType(fnType));
+          updatedBindings.push_back(binding.withType(fnType));
+          isContextualTypeReadOnly = true;
+        } else if (bindingTy->isKnownKeyPathType()) {
+          if (!bindingTy->isWritableKeyPath() &&
+              !bindingTy->isReferenceWritableKeyPath()) {
+            isContextualTypeReadOnly = true;
+          }
         }
       }
 
       // Note that even though key path literal maybe be invalid it's
       // still the best course of action to use contextual function type
       // bindings because they allow to propagate type information from
-      // the key path into the context, so key path bindings are addded
+      // the key path into the context, so key path bindings are added
       // only if there is absolutely no other choice.
       if (updatedBindings.empty()) {
         auto rootTy = CS.getKeyPathRootType(keyPath);
 
         // A valid key path literal.
         if (capability) {
+          // Capability inference always results in a maximum mutability
+          // but if context is read-only it can be downgraded to avoid
+          // conversions.
+          if (isContextualTypeReadOnly)
+            capability =
+                std::make_pair(KeyPathMutability::ReadOnly, capability->second);
+
           // Note that the binding is formed using root & value
           // type variables produced during constraint generation
           // because at this point root is already known (otherwise
@@ -762,38 +1469,49 @@ bool BindingSet::finalize(bool transitive) {
           // better diagnostics.
           auto keyPathTy = getKeyPathType(ctx, *capability, rootTy,
                                           CS.getKeyPathValueType(keyPath));
-          updatedBindings.insert(
-              {keyPathTy, AllowedBindingKind::Exact, keyPathLoc});
+          updatedBindings.push_back({keyPathTy, AllowedBindingKind::Fallback, locator,
+                                    /*originator=*/nullptr});
         } else if (CS.shouldAttemptFixes()) {
           auto fixedRootTy = CS.getFixedType(rootTy);
           // If key path is structurally correct and has a resolved root
           // type, let's promote the fallback type into a binding because
           // root would have been inferred from explicit type already and
-          // it's benefitial for diagnostics to assign a non-placeholder
+          // it's benefitial for diagnostics to assign a non-hole
           // type to key path literal to propagate root/value to the context.
           if (!keyPath->hasSingleInvalidComponent() &&
               (keyPath->getParsedRoot() ||
                (fixedRootTy && !fixedRootTy->isTypeVariableOrMember()))) {
             auto fallback = llvm::find_if(Defaults, [](const auto &entry) {
-              return entry.second->getKind() == ConstraintKind::FallbackType;
+              return entry->getKind() == ConstraintKind::FallbackType;
             });
             assert(fallback != Defaults.end());
-            updatedBindings.insert(
-                {fallback->first, AllowedBindingKind::Exact, fallback->second});
+            updatedBindings.push_back(
+                {(*fallback)->getSecondType(),
+                 AllowedBindingKind::Fallback,
+                 *fallback});
           } else {
-            updatedBindings.insert(PotentialBinding::forHole(
+            updatedBindings.push_back(PotentialBinding::forHole(
                 TypeVar, CS.getConstraintLocator(
                              keyPath, ConstraintLocator::FallbackType)));
           }
         }
       }
 
-      Bindings = std::move(updatedBindings);
+      Bindings.clear();
+      for (const auto &binding : updatedBindings)
+        addBinding(binding);
       Defaults.clear();
 
-      return true;
+      // Note the fact that we modified the binding set.
+      markDirty();
     }
+  }
 
+  return true;
+}
+
+void BindingSet::finalizeUnresolvedMemberChainResult() {
+  if (auto *locator = TypeVar->getImpl().getLocator()) {
     if (CS.shouldAttemptFixes() &&
         locator->isLastElement<LocatorPathElt::UnresolvedMemberChainResult>()) {
       // Let's see whether this chain is valid, if it isn't then to avoid
@@ -810,24 +1528,594 @@ bool BindingSet::finalize(bool transitive) {
         CS.recordPotentialHole(TypeVar);
         // Clear all of the previously collected bindings which are inferred
         // from inside of a member chain.
-        Bindings.remove_if([](const PotentialBinding &binding) {
-          return binding.Kind == AllowedBindingKind::Supertypes;
-        });
+        Bindings.erase(
+          llvm::remove_if(Bindings,
+                          [](const PotentialBinding &binding) {
+                            return binding.Kind == AllowedBindingKind::Supertypes;
+                          }),
+          Bindings.end());
+
+        // Note the fact that we modified the binding set.
+        markDirty();
+      }
+    }
+  }
+}
+
+void BindingSet::markConflicting(ConflictReason reason) {
+  IsConflicting = true;
+  if (CS.inSalvageMode())
+    for (auto binding : Info.Bindings) {
+      auto *locator = binding.getLocator();
+      CS.recordConflictedType(TypeVar, binding.BindingType->getCanonicalType(),
+                              locator, reason);
+    }
+}
+
+/// Decide if the new binding subsumes the existing binding, or vice versa.
+SubsumeBindingResult
+BindingSet::subsumeBinding(const PotentialBinding &binding,
+                           const PotentialBinding &existing) {
+  // FIXME: Hack to avoid finding duplicate solutions that only differ
+  // in CGFloat vs Double.
+  //
+  // This will be going away shortly. Once we're always promoting
+  // supertype bindings when they're ready, the subtype binding is not
+  // attempted unless its the only one, so we will not end up with
+  // duplicate solutions.
+  auto dedupCGFloatDoubleHack = [&]() -> std::optional<SubsumeBindingResult> {
+    if (!TypeVar->getImpl().isClosureParameterType()) {
+      auto lhs = existing.BindingType;
+      auto rhs = binding.BindingType;
+
+      auto lhsUnwrap = lhs;
+      auto rhsUnwrap = rhs;
+      if (lhs->isOptional() && rhs->isOptional()) {
+        lhsUnwrap = lhs->getOptionalObjectType();
+        rhsUnwrap = rhs->getOptionalObjectType();
+      }
+
+      if (lhsUnwrap->isDouble() && rhsUnwrap->isCGFloat())
+        return SubsumeBindingResult::ExistingIsBetter();
+      else if (lhsUnwrap->isCGFloat() && rhsUnwrap->isDouble())
+        return SubsumeBindingResult::NewIsBetter();
+    }
+
+    return std::nullopt;
+  };
+
+#define SUBSUME_DEBUG(str)                                                     \
+  LLVM_DEBUG(llvm::dbgs() << str << ": "                                       \
+                              << existing.BindingType.getString() << " vs "    \
+                              << binding.BindingType.getString() << "\n");
+
+  // (Exact, Exact)
+  if (existing.Kind == AllowedBindingKind::Exact &&
+      binding.Kind == AllowedBindingKind::Exact) {
+    std::optional<bool> result =
+        isLikelyExactMatch(binding.BindingType, existing.BindingType);
+
+    // FIXME: Do this in diagnostic mode also
+    if (!CS.shouldAttemptFixes()) {
+      // If we have two incompatible Exact bindings, our partial solution so far
+      // is unsatisfiable. Mark this binding set as conflicting, so that we
+      // attempt it next and fail as soon as possible.
+      if (result.has_value() && !*result) {
+        SUBSUME_DEBUG("Exact vs exact conflict");
+        ConflictReason reason(ConflictFlag::Exact);
+        return SubsumeBindingResult(
+            SubsumeBindingResult::BindingResultKind::Conflict, reason);
+      }
+
+      // In any case, drop all Exact bindings but the first one, because it
+      // doesn't matter which one we attempt.
+      return SubsumeBindingResult::ExistingIsBetter();
+    }
+
+    // FIXME: Remove this.
+    if (result.has_value() && *result) {
+      if (binding.BindingType->hasTypeVariable())
+        return SubsumeBindingResult::ExistingIsBetter();
+
+      return SubsumeBindingResult::NewIsBetter();
+    }
+  }
+
+  // (Exact, Supertypes)
+  if (existing.Kind == AllowedBindingKind::Exact &&
+      binding.Kind == AllowedBindingKind::Supertypes) {
+    // FIXME: Do this in diagnostic mode also
+    if (!CS.shouldAttemptFixes()) {
+      // Existing exact binding must be a supertype of the new lower bound.
+      auto conversionFailure =
+          checkConversion(CS.CC, binding.BindingType, existing.BindingType);
+      if (conversionFailure) {
+        SUBSUME_DEBUG("Exact vs supertype conflict");
+        return SubsumeBindingResult(
+            SubsumeBindingResult::BindingResultKind::Conflict,
+            conversionFailure);
+      }
+
+      // Once we have an Exact binding, we don't need anything else.
+      return SubsumeBindingResult::ExistingIsBetter();
+    }
+
+    // FIXME: Remove this.
+    if (binding.BindingType->isEqual(existing.BindingType))
+      return SubsumeBindingResult::ExistingIsBetter();
+  }
+
+  // (Exact, Subtypes)
+  if (existing.Kind == AllowedBindingKind::Exact &&
+      binding.Kind == AllowedBindingKind::Subtypes) {
+    // FIXME: Do this in diagnostic mode also
+    if (!CS.shouldAttemptFixes()) {
+      // Existing exact binding must be a subtype of the new upper bound.
+      auto conversionFailure =
+          checkConversion(CS.CC, existing.BindingType, binding.BindingType);
+      if (conversionFailure) {
+        SUBSUME_DEBUG("Exact vs subtype conflict");
+        return SubsumeBindingResult(
+            SubsumeBindingResult::BindingResultKind::Conflict,
+            conversionFailure);
+      }
+
+      // Once we have an Exact binding, we don't need anything else.
+      return SubsumeBindingResult::ExistingIsBetter();
+    }
+
+    // FIXME: Remove this.
+    if (binding.BindingType->isEqual(existing.BindingType))
+      return SubsumeBindingResult::ExistingIsBetter();
+  }
+
+  // (Exact, Fallback)
+  if (existing.Kind == AllowedBindingKind::Exact &&
+      binding.Kind == AllowedBindingKind::Fallback) {
+    if (binding.BindingType->isEqual(existing.BindingType))
+      return SubsumeBindingResult::ExistingIsBetter();
+  }
+
+  // (Supertypes, Exact)
+  if (existing.Kind == AllowedBindingKind::Supertypes &&
+      binding.Kind == AllowedBindingKind::Exact) {
+    // FIXME: Do this in diagnostic mode also
+    if (!CS.shouldAttemptFixes()) {
+      // Exact binding must be a supertype of the existing lower bound.
+      auto conversionFailure =
+          checkConversion(CS.CC, existing.BindingType, binding.BindingType);
+      if (conversionFailure) {
+        SUBSUME_DEBUG("Supertype vs exact conflict");
+        return SubsumeBindingResult(
+            SubsumeBindingResult::BindingResultKind::Conflict,
+            conversionFailure);
+      }
+
+      // Exact bindings replace Supertype bindings.
+      return SubsumeBindingResult::NewIsBetter();
+    }
+
+    // FIXME: Remove the rest.
+    if (binding.BindingType->isEqual(existing.BindingType))
+      return SubsumeBindingResult::NewIsBetter();
+
+    auto result = isLikelyExactMatch(binding.BindingType, existing.BindingType);
+    if (result.has_value() && *result) {
+      if (binding.BindingType->hasTypeVariable())
+        return SubsumeBindingResult::ExistingIsBetter();
+
+      return SubsumeBindingResult::NewIsBetter();
+    }
+  }
+
+  // (Supertypes, Supertypes)
+  if (existing.Kind == AllowedBindingKind::Supertypes &&
+      binding.Kind == AllowedBindingKind::Supertypes) {
+    // Drop duplicate supertype bindings.
+    if (binding.BindingType->isEqual(existing.BindingType))
+      return SubsumeBindingResult::ExistingIsBetter();
+
+    // Joins are handled in computeJoinsAndMeets().
+
+    // FIXME: Remove this.
+    bool allowTypeVariableJoins =
+        CS.getASTContext().TypeCheckerOpts.SolverEnableTypeVariableJoins;
+    if (!allowTypeVariableJoins) {
+      auto result = isLikelyExactMatch(binding.BindingType, existing.BindingType);
+      if (result.has_value() && *result) {
+        if (binding.BindingType->hasTypeVariable())
+          return SubsumeBindingResult::ExistingIsBetter();
+
+        if (existing.BindingType->hasTypeVariable())
+          return SubsumeBindingResult::NewIsBetter();
+
+        // If neither one has a type variable, we have the 'Any' vs
+        // 'any Sendable' situation. We leave both bindings in place
+        // for now.
       }
     }
   }
 
-  return true;
+  // (Supertypes, Subtypes)
+  if (existing.Kind == AllowedBindingKind::Supertypes &&
+      binding.Kind == AllowedBindingKind::Subtypes) {
+    // FIXME: Do this in diagnostic mode also
+    if (!CS.shouldAttemptFixes()) {
+      // The existing lower bound should be a subtype of the new upper bound.
+      auto conversionFailure =
+          checkConversion(CS.CC, existing.BindingType, binding.BindingType);
+      if (conversionFailure) {
+        SUBSUME_DEBUG("Supertype vs subtype conflict");
+        return SubsumeBindingResult(
+            SubsumeBindingResult::BindingResultKind::Conflict,
+            conversionFailure);
+      }
+    }
+
+    // FIXME: Remove the rest.
+    if (!CS.getASTContext().TypeCheckerOpts.SolverEnablePromoteSupertypes ||
+        CS.shouldAttemptFixes()) {
+      if (binding.BindingType->isEqual(existing.BindingType))
+        return SubsumeBindingResult::NewIsBetter();
+
+      auto result =
+          isLikelyExactMatch(binding.BindingType, existing.BindingType);
+      if (result.has_value() && *result) {
+        if (binding.BindingType->hasTypeVariable())
+          return SubsumeBindingResult::ExistingIsBetter();
+
+        if (existing.BindingType->hasTypeVariable())
+          return SubsumeBindingResult::NewIsBetter();
+      }
+
+      if (auto result = dedupCGFloatDoubleHack())
+        return *result;
+    }
+  }
+
+  // (Supertypes, Fallback)
+  if (existing.Kind == AllowedBindingKind::Supertypes &&
+      binding.Kind == AllowedBindingKind::Fallback) {
+    // If both have the same type, prefer the supertype binding.
+    if (binding.BindingType->isEqual(existing.BindingType))
+      return SubsumeBindingResult::ExistingIsBetter();
+
+    auto result = isLikelyExactMatch(binding.BindingType, existing.BindingType);
+    if (result.has_value() && *result) {
+      if (binding.BindingType->hasTypeVariable())
+        return SubsumeBindingResult::ExistingIsBetter();
+
+      ASSERT(existing.BindingType->hasTypeVariable());
+      return SubsumeBindingResult::NewIsBetter();
+    }
+  }
+
+  // (Subtypes, Exact)
+  if (existing.Kind == AllowedBindingKind::Subtypes &&
+      binding.Kind == AllowedBindingKind::Exact) {
+    // FIXME: Do this in diagnostic mode also
+    if (!CS.shouldAttemptFixes()) {
+      // The new exact binding should be a subtype of the existing upper bound.
+      auto conversionFailure =
+          checkConversion(CS.CC, binding.BindingType, existing.BindingType);
+      if (conversionFailure) {
+        SUBSUME_DEBUG("Subtype vs Exact conflict");
+        return SubsumeBindingResult(
+            SubsumeBindingResult::BindingResultKind::Conflict,
+            conversionFailure);
+      }
+      return SubsumeBindingResult::NewIsBetter();
+    }
+
+    // FIXME: Remove the rest.
+    if (binding.BindingType->isEqual(existing.BindingType))
+      return SubsumeBindingResult::NewIsBetter();
+
+    auto result = isLikelyExactMatch(binding.BindingType, existing.BindingType);
+    if (result.has_value() && *result) {
+      if (binding.BindingType->hasTypeVariable())
+        return SubsumeBindingResult::ExistingIsBetter();
+
+      return SubsumeBindingResult::NewIsBetter();
+    }
+  }
+
+  // (Subtypes, Supertypes)
+  if (existing.Kind == AllowedBindingKind::Subtypes &&
+      binding.Kind == AllowedBindingKind::Supertypes) {
+    // FIXME: Do this in diagnostic mode also
+    if (!CS.shouldAttemptFixes()) {
+      // The new lower bound should be a subtype of the existing upper bound.
+      auto conversionFailure =
+          checkConversion(CS.CC, binding.BindingType, existing.BindingType);
+      if (conversionFailure) {
+        SUBSUME_DEBUG("Subtype vs supertype conflict");
+        return SubsumeBindingResult(
+            SubsumeBindingResult::BindingResultKind::Conflict,
+            conversionFailure);
+      }
+    }
+
+    // FIXME: Remove the rest.
+    if (!CS.getASTContext().TypeCheckerOpts.SolverEnablePromoteSupertypes ||
+        CS.shouldAttemptFixes()) {
+      if (binding.BindingType->isEqual(existing.BindingType))
+        return SubsumeBindingResult::ExistingIsBetter();
+      if (auto result = dedupCGFloatDoubleHack())
+        return *result;
+    }
+  }
+
+  // (Subtypes, Subtypes)
+  if (existing.Kind == AllowedBindingKind::Subtypes &&
+      binding.Kind == AllowedBindingKind::Subtypes) {
+    // Drop duplicate subtype bindings.
+    if (binding.BindingType->isEqual(existing.BindingType))
+      return SubsumeBindingResult::ExistingIsBetter();
+  }
+
+  // (Subtypes, Fallback)
+  if (existing.Kind == AllowedBindingKind::Subtypes &&
+      binding.Kind == AllowedBindingKind::Fallback) {
+    // If both have the same type, prefer the subtype binding.
+    if (binding.BindingType->isEqual(existing.BindingType))
+      return SubsumeBindingResult::ExistingIsBetter();
+  }
+
+  // (Fallback, Exact)
+  if (existing.Kind == AllowedBindingKind::Fallback &&
+      binding.Kind == AllowedBindingKind::Exact) {
+    // If both have the same type, prefer the exact binding.
+    if (binding.BindingType->isEqual(existing.BindingType))
+      return SubsumeBindingResult::NewIsBetter();
+
+    auto result = isLikelyExactMatch(binding.BindingType, existing.BindingType);
+    if (result.has_value() && *result) {
+      if (binding.BindingType->hasTypeVariable())
+        return SubsumeBindingResult::ExistingIsBetter();
+
+      return SubsumeBindingResult::NewIsBetter();
+    }
+  }
+
+  // (Fallback, Supertypes)
+  if (existing.Kind == AllowedBindingKind::Fallback &&
+      binding.Kind == AllowedBindingKind::Supertypes) {
+    // If both have the same type, prefer the supertype binding.
+    if (binding.BindingType->isEqual(existing.BindingType))
+      return SubsumeBindingResult::NewIsBetter();
+  }
+
+  // (Fallback, Subtypes)
+  if (existing.Kind == AllowedBindingKind::Fallback &&
+      binding.Kind == AllowedBindingKind::Subtypes) {
+    // If both have the same type, prefer the subtype binding.
+    if (binding.BindingType->isEqual(existing.BindingType))
+      return SubsumeBindingResult::NewIsBetter();
+  }
+
+  // (Fallback, Fallback)
+  if (existing.Kind == AllowedBindingKind::Fallback &&
+      binding.Kind == AllowedBindingKind::Fallback) {
+    // Drop duplicate Fallback bindings.
+    if (binding.BindingType->isEqual(existing.BindingType))
+      return SubsumeBindingResult::NewIsBetter();
+  }
+
+  return SubsumeBindingResult::KeepBoth();
+
+#undef SUBSUME_DEBUG
 }
 
-void BindingSet::addBinding(PotentialBinding binding, bool isTransitive) {
-  if (Bindings.count(binding))
+/// If a single binding in isolation, together with any conformance
+/// constraints imposed upon this type variable, is sufficient to
+/// reduce the domain of the type variable to a single type, upgrade
+/// the binding to an exact binding before it enters the binding set.
+void BindingSet::reduceBinding(PotentialBinding &binding) {
+  bool checkConformanceConstraints =
+      !CS.shouldAttemptFixes() &&
+      !Protocols.empty() &&
+      !canBeNil();
+
+  switch (binding.Kind) {
+  case AllowedBindingKind::Exact: {
+    // If an exact binding type doesn't conform to a protocol, our type
+    // variable's adjacent constraints are mutually unsatisfiable, and
+    // our partial solution so far is contradictory.
+    auto type = binding.BindingType->getWithoutSpecifierType();
+    bool conforms = llvm::all_of(Protocols,
+        [&](ProtocolDecl *proto) -> bool {
+          return !CS.lookupConformance(type, proto).isInvalid();
+        });
+    if (!conforms) {
+      // Our partial solution so far is contradictory. Promote this
+      // binding to attempt immediately.
+      LLVM_DEBUG(llvm::dbgs() << "Exact binding doesn't conform: "
+                              << type.getString() << "\n");
+      markConflicting(ConflictReason(ConflictFlag::Exact));
+
+      // Preserve the binding kind, which is Exact.
+      break;
+    }
+    break;
+  }
+
+  case AllowedBindingKind::Subtypes: {
+    // Binding something that is not a function type to a type variable
+    // that represents a closure is always invalid, but this is not
+    // directly encoded in the constraint system. Handle this case
+    // specially.
+    if (TypeVar->getImpl().isClosureType()) {
+      if (!isPossibleSupertypeOfFunctionType(binding.BindingType)) {
+        // Our partial solution so far is contradictory. Promote this
+        // binding to attempt immediately.
+        LLVM_DEBUG(llvm::dbgs() << "Conflict from bad closure subtype: "
+                                << binding.BindingType.getString() << "\n");
+        markConflicting(ConflictReason(ConflictFlag::Conformance));
+        binding.Kind = AllowedBindingKind::Exact;
+        break;
+      }
+    }
+
+    if (checkConformanceConstraints) {
+      // If we have $T0 conv X?, $T0 conv P, and X? does not conform to P
+      // but X does, reduce the binding type to X.
+      if (auto objectType = binding.BindingType->getOptionalObjectType()) {
+        bool objectConforms = llvm::any_of(Protocols,
+            [&](ProtocolDecl *proto) -> bool {
+              return (!CS.lookupConformance(objectType, proto).isInvalid() &&
+                      CS.lookupConformance(binding.BindingType, proto).isInvalid());
+            });
+        if (objectConforms) {
+          binding.BindingType = objectType;
+          // Preserve the binding kind of Subtypes. However, we might
+          // upgrade it to Exact below if the object type has no
+          // proper subtypes.
+        }
+      }
+    }
+
+    // Optimization. If the type has no proper subtypes, and the lvalue
+    // state of the type variable is known, we can rewrite a subtype
+    // binding into an exact binding. If the lvalue state isn't known,
+    // then every type T still has @lvalue T as a subtype, so this
+    // isn't sound in that case.
+    if (!hasProperSubtypes(binding.BindingType)) {
+      switch (getLValueState()) {
+      case KnownLValueKind::Unknown:
+        // Can't do anything.
+        break;
+
+      case KnownLValueKind::LValue:
+        if (!binding.BindingType->is<LValueType>())
+          binding.BindingType = LValueType::get(binding.BindingType);
+        LLVM_FALLTHROUGH;
+
+      case KnownLValueKind::RValue:
+        LLVM_DEBUG(llvm::dbgs() << "Reduce subtype to exact: "
+                                << binding.BindingType.getString() << "\n");
+        binding.Kind = AllowedBindingKind::Exact;
+        break;
+      }
+    }
+
+    // If we have $T0 conv X, $T0 conforms P, we can check if X itself
+    // or any of its proper subtypes conform to P, by performing the
+    // subtype transitive conformance check. If the answer is negative,
+    // then this type variable's adjacent constraints are mutually
+    // unsatisfiable.
+    if (checkConformanceConstraints) {
+      bool conforms = llvm::all_of(Protocols,
+          [&](ProtocolDecl *proto) -> bool {
+            return CS.CC.checkTransitiveSubtypeConformance(
+                  binding.BindingType, proto);
+          });
+
+      if (!conforms) {
+        // Our partial solution so far is contradictory. Promote this
+        // binding to attempt immediately.
+        LLVM_DEBUG(llvm::dbgs() << "Subtype binding doesn't conform: "
+                                << binding.BindingType.getString() << "\n");
+        markConflicting(ConflictReason(ConflictFlag::Conformance));
+        binding.Kind = AllowedBindingKind::Exact;
+        break;
+      }
+    }
+
+    break;
+  }
+  case AllowedBindingKind::Supertypes: {
+    // If we have 'any C & P conv $T0' and '$T0 conforms Q', and C conforms to Q,
+    // we can relax our binding type from `any C & P` to `C`.
+    SmallVector<Type, 2> optionals;
+    auto unwrappedType = binding.BindingType
+        ->lookThroughAllOptionalTypes(optionals);
+    if (unwrappedType->is<ExistentialType>()) {
+      auto layout = unwrappedType->getExistentialLayout();
+      if (layout.containsNonMarkerProtocols()) {
+        if (auto superclassTy = layout.getExplicitSuperclassOrProtocolSuperclass()) {
+          // Presence of a type parameter means we have something like this,
+          // which we cannot support here:
+          //
+          //   protocol P: G<Self.A> { ... }
+          //
+          if (!superclassTy->hasTypeParameter()) {
+            bool condition = llvm::any_of(Protocols,
+                [&](ProtocolDecl *proto) {
+              return (!proto->existentialConformsToSelf() &&
+                      CS.lookupConformance(superclassTy, proto));
+            });
+
+            if (condition) {
+              for (unsigned i = 0; i < optionals.size(); ++i)
+                superclassTy = OptionalType::get(superclassTy);
+              binding.BindingType = superclassTy;
+
+              LLVM_DEBUG(llvm::dbgs() << "Reduce supertype of existential to superclass: "
+                                      << binding.BindingType.getString() << "\n");
+            }
+          }
+        }
+      }
+    }
+
+    // If we have X conv $T0, $T0 conforms P, we can check if X itself
+    // or any of its proper supertypes conform to P, by performing the
+    // supertype transitive conformance check. If the answer is negative,
+    // then this type variable's adjacent constraints are mutually
+    // unsatisfiable.
+    if (checkConformanceConstraints) {
+      bool conforms = llvm::all_of(Protocols,
+          [&](ProtocolDecl *proto) -> bool {
+            return CS.CC.checkTransitiveSupertypeConformance(
+                  binding.BindingType, proto);
+          });
+
+      if (!conforms) {
+        // Our partial solution so far is contradictory. Promote this
+        // binding to attempt immediately.
+        LLVM_DEBUG(llvm::dbgs() << "Supertype doesn't conform: "
+                                << binding.BindingType.getString() << "\n");
+        markConflicting(ConflictReason(ConflictFlag::Conformance));
+        binding.Kind = AllowedBindingKind::Exact;
+        break;
+      }
+    }
+    
+    // If we again have X conv $T0, $T0 conforms P, except now X conforms to P,
+    // and X has no proper supertypes that conform to P, we can promote the
+    // binding to an exact binding.
+    if (!hasProperSupertypes(binding.BindingType)) {
+      bool condition = llvm::any_of(Protocols,
+          [&](ProtocolDecl *proto) {
+        return (!proto->existentialConformsToSelf() &&
+                CS.CC.isConformanceTransitiveForSupertype(
+                  ConversionBehavior::None, proto));
+      });
+
+      if (condition) {
+        LLVM_DEBUG(llvm::dbgs() << "Reduce superclass to exact: "
+                                << binding.BindingType.getString() << "\n");
+        binding.Kind = AllowedBindingKind::Exact;
+        break;
+      }
+    }
+    break;
+  }
+  case AllowedBindingKind::Fallback:
+    // FIXME: Figure out what to do here.
+    break;
+  }
+}
+
+void BindingSet::addBinding(PotentialBinding binding) {
+  // Perform the occurs check. For non-transitive bindings, this happens in
+  // inferFromRelational().
+  if (binding.isTransitive() &&
+      !checkTypeOfBinding(TypeVar, binding.BindingType))
     return;
 
-  if (!isViable(binding, isTransitive))
-    return;
-
-  SmallPtrSet<TypeVariableType *, 4> referencedTypeVars;
+  SmallPtrSetVector<TypeVariableType *, 4> referencedTypeVars;
   binding.BindingType->getTypeVariables(referencedTypeVars);
 
   // If type variable is not allowed to bind to `lvalue`,
@@ -845,80 +2133,56 @@ void BindingSet::addBinding(PotentialBinding binding, bool isTransitive) {
     }
   }
 
-  // Since Double and CGFloat are effectively the same type due to an
-  // implicit conversion between them, always prefer Double over CGFloat
-  // when possible.
-  //
-  // Note: This optimization can't be performed for closure parameters
-  //       because their type could be converted only at the point of
-  //       use in the closure body.
-  if (!TypeVar->getImpl().isClosureParameterType()) {
-    auto type = binding.BindingType;
+  reduceBinding(binding);
 
-    if (type->isCGFloat() &&
-        llvm::any_of(Bindings, [](const PotentialBinding &binding) {
-          return binding.BindingType->isDouble();
-        }))
+  auto existing = Bindings.begin();
+  while (existing != Bindings.end()) {
+    auto result = subsumeBinding(binding, *existing);
+    switch (result.kind) {
+    case SubsumeBindingResult::BindingResultKind::Conflict:
+      markConflicting(result.reason);
+
+      // Promote the new binding to exact and drop everything else.
+      binding.Kind = AllowedBindingKind::Exact;
+
+      Bindings.clear();
+      existing = Bindings.end();  // Exit the loop.
+      break;
+    case SubsumeBindingResult::BindingResultKind::ExistingIsBetter:
+      // Drop the new binding.
       return;
-
-    if (type->isDouble()) {
-      auto inferredCGFloat =
-          llvm::find_if(Bindings, [](const PotentialBinding &binding) {
-            return binding.BindingType->isCGFloat();
-          });
-
-      if (inferredCGFloat != Bindings.end()) {
-        Bindings.erase(inferredCGFloat);
-        Bindings.insert(inferredCGFloat->withType(type));
-        return;
+    case SubsumeBindingResult::BindingResultKind::NewIsBetter:
+      // First, remove all of the adjacent type variables associated
+      // with the existing binding.
+      //
+      // FIXME: This is wrong, because we don't maintain a "reference
+      // count" for each adjacent variable, so we might remove one
+      // prematurely.
+      {
+        SmallPtrSetVector<TypeVariableType *, 4> referencedVars;
+        existing->BindingType->getTypeVariables(referencedVars);
+        for (auto *var : referencedVars)
+          ReferencedVars.erase(var);
       }
+
+      // Remove the existing binding.
+      existing = Bindings.erase(existing);
+      break;
+    case SubsumeBindingResult::BindingResultKind::KeepBoth:
+      // Nothing to do so far, keep the existing binding and move on.
+      ++existing;
+      break;
     }
   }
 
-  // If this is a non-defaulted supertype binding,
-  // check whether we can combine it with another
-  // supertype binding by computing the 'join' of the types.
-  if (binding.isViableForJoin()) {
-    auto isAcceptableJoin = [](Type type) {
-      return !type->isAny() && (!type->getOptionalObjectType() ||
-                                !type->getOptionalObjectType()->isAny());
-    };
+  // The new binding was not in conflict with or subsumed by anything else, so
+  // record it.
+  for (auto *var : referencedTypeVars)
+    ReferencedVars.insert(var);
 
-    SmallVector<PotentialBinding, 4> joined;
-    for (auto existingBinding = Bindings.begin();
-         existingBinding != Bindings.end();) {
-      if (existingBinding->isViableForJoin()) {
-        auto join =
-            Type::join(existingBinding->BindingType, binding.BindingType);
-
-        if (join && isAcceptableJoin(*join)) {
-          // Result of the join has to use new binding because it refers
-          // to the constraint that triggered the join that replaced the
-          // existing binding.
-          joined.push_back(binding.withType(*join));
-          // Remove existing binding from the set.
-          // It has to be re-introduced later, since its type has been changed.
-          existingBinding = Bindings.erase(existingBinding);
-          continue;
-        }
-      }
-
-      ++existingBinding;
-    }
-
-    for (const auto &binding : joined)
-      (void)Bindings.insert(binding);
-
-    // If new binding has been joined with at least one of existing
-    // bindings, there is no reason to include it into the set.
-    if (!joined.empty())
-      return;
-  }
-
-  for (auto *adjacentVar : referencedTypeVars)
-    AdjacentVars.insert(adjacentVar);
-
-  (void)Bindings.insert(std::move(binding));
+  DEBUG_ASSERT(std::find(Bindings.begin(), Bindings.end(), binding)
+               == Bindings.end());
+  Bindings.push_back(std::move(binding));
 }
 
 void BindingSet::determineLiteralCoverage() {
@@ -927,9 +2191,7 @@ void BindingSet::determineLiteralCoverage() {
 
   bool allowsNil = canBeNil();
 
-  for (auto &entry : Literals) {
-    auto &literal = entry.second;
-
+  for (auto &literal : Literals) {
     if (!literal.viableAsBinding())
       continue;
 
@@ -947,8 +2209,13 @@ void BindingSet::determineLiteralCoverage() {
       literal.setCoveredBy(binding->getSource());
 
       if (adjustedTy) {
-        Bindings.erase(binding);
-        Bindings.insert(binding->withType(adjustedTy));
+        auto newBinding = binding->withType(adjustedTy);
+        (void)Bindings.erase(binding);
+
+        addBinding(newBinding);
+
+        // Note the fact that we modified the binding set.
+        markDirty();
       }
 
       break;
@@ -956,69 +2223,398 @@ void BindingSet::determineLiteralCoverage() {
   }
 }
 
-void BindingSet::addLiteralRequirement(Constraint *constraint) {
-  auto isDirectRequirement = [&](Constraint *constraint) -> bool {
-    if (auto *typeVar = constraint->getFirstType()->getAs<TypeVariableType>()) {
-      auto *repr = CS.getRepresentative(typeVar);
-      return repr == TypeVar;
+static int rankConversionKind(Constraint *constraint, ConstraintSystem &cs) {
+  switch (constraint->getKind()) {
+  case ConstraintKind::Bind:
+  case ConstraintKind::Equal:
+    return 0;
+  case ConstraintKind::OptionalObject:
+  case ConstraintKind::SubclassOf:
+    return 10;
+  case ConstraintKind::Subtype:
+  case ConstraintKind::Conversion:
+    return 20;
+  case ConstraintKind::ArgumentConversion:
+  case ConstraintKind::OperatorArgumentConversion:
+    return 30;
+  case ConstraintKind::Defaultable:
+    return 40;
+  default:
+    ABORT([&](llvm::raw_ostream &out) {
+      out << "Unexpected constraint: ";
+      constraint->print(out, &cs.getASTContext().SourceMgr);
+      out << "\n";
+    });
+  }
+}
+
+/// Without the DisableEnumerateSupertypes upcoming feature enabled, we cannot
+/// promote certain supertype bindings to exact, because then
+/// enumerateDirectSupertypes() won't run.
+static bool isSupertypeEligibleForPromotionWhenHacksAreOn(Type t) {
+  if (t->is<DynamicSelfType>())
+    return false;
+
+  if (auto *archetypeTy = t->getAs<ArchetypeType>())
+    if (archetypeTy->getSuperclass())
+      return false;
+
+  auto *classDecl = t->getClassDecl();
+  if (classDecl && classDecl->getSuperclassDecl())
+    return false;
+
+  return true;
+}
+
+void BindingSet::promoteBindings() {
+  const auto &opts = CS.getASTContext().TypeCheckerOpts;
+  if (!opts.SolverEnablePromoteSupertypes)
+    return;
+
+  // Narrow hack until we can remove enumerateDirectSupertypes().
+  bool beConservativeWithSuperclassBindings =
+      opts.SolverEnableEnumerateSupertypes;
+
+  // FIXME: Get this working in diagnostic mode too.
+  if (CS.shouldAttemptFixes())
+    return;
+
+  // Can't do anything if this type variable appears in invariant position
+  // within some other unsolved constraint.
+  if (isDelayed() || !Info.AdjacentVars.empty())
+    return;
+
+  unsigned supertypeCount = 0;
+  std::optional<PotentialBinding> promotedSupertype;
+
+  unsigned subtypeCount = 0;
+  std::optional<PotentialBinding> promotedSubtype;
+
+  bool considerSupertypes =
+      Info.SupertypeOf.empty() &&
+      Info.SupertypeDelay.empty();
+
+  bool considerSubtypes =
+      Info.SubtypeOf.empty() &&
+      Info.SubtypeDelay.empty();
+
+  if (!considerSupertypes && !considerSubtypes)
+    return;
+
+  auto conformsToAll = [&](const PotentialBinding &binding) {
+    return llvm::all_of(Protocols, [&](ProtocolDecl *proto) -> bool {
+      // The function type could be not yet fully resolved to determine
+      // whether it conforms to the given protocol or not.
+      if (auto *fnType = binding.BindingType->getAs<FunctionType>()) {
+        if (fnType->hasTypeDependencyFor(proto))
+          return false;
+      }
+
+      return !CS.lookupConformance(binding.BindingType, proto).isInvalid();
+    });
+  };
+
+  for (const auto binding : Bindings) {
+    switch (binding.Kind) {
+    case AllowedBindingKind::Supertypes:
+      if (considerSupertypes) {
+        // FIXME: Also check if Optional<T> conforms to all protocols
+        // and satisfies the subtype binding
+        if (conformsToAll(binding)) {
+          if (beConservativeWithSuperclassBindings &&
+              !isSupertypeEligibleForPromotionWhenHacksAreOn(binding.BindingType)) {
+            LLVM_DEBUG(llvm::dbgs() << "Binding not eligible for promotion "
+                                    << "because we might have to enumerate supertypes");
+            return;
+          }
+
+          ++supertypeCount;
+          promotedSupertype = binding;
+        }
+      }
+      break;
+
+    case AllowedBindingKind::Subtypes:
+      if (considerSubtypes) {
+        // FIXME: If T = Optional<U>, check if U conforms to all protocols
+        // and satisfies the supertype binding
+        if (conformsToAll(binding)) {
+          ++subtypeCount;
+          promotedSubtype = binding;
+        }
+      }
+
+      break;
+
+    case AllowedBindingKind::Exact:
+    case AllowedBindingKind::Fallback:
+      break;
+    }
+  }
+
+  auto promoteBinding = [&](PotentialBinding &&binding) {
+    // This binding will subsume all existing non-fallback bindings.
+    binding.Kind = AllowedBindingKind::Exact;
+    addBinding(binding);
+
+    // If this is a type variable representing closure result,
+    // which is on the right-side of some relational constraint
+    // let's have it try `Void` as well because there is an
+    // implicit conversion `() -> T` to `() -> Void` and this
+    // helps to avoid creating a thunk to support it.
+    // Avoid doing this is we already have a hole binding since
+    // introducing Void will just cause local solution ambiguities.
+    auto *locator = TypeVar->getImpl().getLocator();
+    if (locator->isLastElement<LocatorPathElt::ClosureResult>() &&
+        !binding.BindingType->is<HoleType>()) {
+      auto voidType = CS.getASTContext().TheEmptyTupleType;
+      addBinding(binding.withSameSource(
+          voidType, AllowedBindingKind::Fallback));
+    }
+  };
+
+  auto promoteSupertypeBinding = [&](const char *reason) {
+    LLVM_DEBUG(llvm::dbgs() << "Promote supertype to exact, " << reason << "\n";
+               dump(llvm::dbgs(), 0);
+               llvm::dbgs() << "\n");
+    promoteBinding(*std::move(promotedSupertype));
+  };
+
+  auto promoteSubtypeBinding = [&](const char *reason) {
+    LLVM_DEBUG(llvm::dbgs() << "Promote subtype to exact, " << reason << "\n";
+               dump(llvm::dbgs(), 0);
+               llvm::dbgs() << "\n");
+    promoteBinding(*std::move(promotedSubtype));
+  };
+
+  // This is in service of a hack, see below.
+  auto labelsMismatch = [&](TupleType *lhsTuple, TupleType *rhsTuple) -> bool {
+    if (lhsTuple->getNumElements() != rhsTuple->getNumElements())
+      return false;
+
+    for (unsigned i : indices(lhsTuple->getElements())) {
+      auto &lhsElt = lhsTuple->getElement(i);
+      auto &rhsElt = rhsTuple->getElement(i);
+      if (lhsElt.hasName() &&
+          rhsElt.hasName() &&
+          lhsElt.getName() != rhsElt.getName())
+        return true;
     }
 
     return false;
   };
 
-  auto *protocol = constraint->getProtocol();
+  if (subtypeCount == 1) {
+    // First, handle the case where we have both a subtype and a supertype binding.
+    if (supertypeCount == 1) {
+      // If we have something like this:
+      //
+      //  (x: Int, y: Int) conv $T0
+      //  $T0 subtype (xx: Int, yy: Int)
+      //
+      // Due to source compatibility, subtype constraints in some cases allow
+      // mismatched tuple labels, whereas conversion constraints do not. So
+      // in this case, we continue to prefer the supertype binding, despite
+      // anything else below.
+      //
+      // FIXME: If we can remove the AllowTupleLabelMismatch hack, we can remove this
+      // special case.
+      if (auto *tupleSubtype = promotedSubtype->BindingType->getAs<TupleType>()) {
+        if (auto *tupleSupertype = promotedSupertype->BindingType->getAs<TupleType>()) {
+          if (labelsMismatch(tupleSubtype, tupleSupertype)) {
+            promoteSupertypeBinding("tuple");
+            return;
+          }
+        }
+      }
 
-  // Let's try to coalesce integer and floating point literal protocols
-  // if they appear together because the only possible default type that
-  // could satisfy both requirements is `Double`.
-  {
+      // Three cases where we prefer the subtype binding:
+      //
+      // 1) If the subtype binding is for a @convention(c) type, we prefer it always
+      // because conversion *to* @convention(c) only works with a closure literal
+      // known to have no captures; conversion *from* @convention(c) to an ordinary
+      // function type always succeeds.
+      auto isCFunctionType = [](Type t) -> bool {
+        if (auto *funcTy = t->getAs<FunctionType>()) {
+          return funcTy->getExtInfo().getRepresentation()
+            == FunctionType::Representation::CFunctionPointer;
+        }
+
+        return false;
+      };
+
+      bool isConversionToCFunction =
+          isCFunctionType(promotedSubtype->BindingType
+              ->lookThroughAllOptionalTypes());
+
+      if (isConversionToCFunction) {
+        promoteSubtypeBinding("@convention(c) conversion");
+        return;
+      }
+
+      // 2) If the subtype binding comes from a weaker form of conversion constraint,
+      // and we have a pointer conversion, for example:
+      //
+      //   Array<T> arg conv $T1
+      //   $T1 conv UnsafePointer<T>
+      //
+      // We have to bind $T1 to UnsafePointer<T> and not Array<T>, because
+      // conv constraints do not allow array-to-pointer conversions.
+      auto *first = promotedSupertype->getSource();
+      auto *second = promotedSubtype->getSource();
+      if (rankConversionKind(second, CS) < rankConversionKind(first, CS)) {
+        bool isConversionToPointer = !!promotedSubtype->BindingType
+                ->lookThroughAllOptionalTypes()->getAnyPointerElementType();
+
+        // Case 1
+        if (isConversionToPointer) {
+          promoteSubtypeBinding("pointer conversion");
+          return;
+        }
+      }
+
+      // 3) If we have something like this:
+      //
+      //  S conv $T0
+      //  $T0 bind any Sendable
+      //
+      // There is some backward compatibility logic for @preconcurrency which delays
+      // the bind constraint, and it shows up for us as a Subtype binding. Since in
+      // fact this binding must be exact, we prefer it over the supertype binding.
+      //
+      // Note that for the other direction, any Sendable bind $T0, we already get a
+      // supertype binding, and that will be what's preferred anyway.
+      if (second->getKind() == ConstraintKind::Bind) {
+        promoteSubtypeBinding("bind");
+        return;
+      }
+    }
+
+    // One final case where we prefer the subtype binding. If this type variable
+    // represents a closure result, this allows us to push the conversion into
+    // the closure body. This avoids wrapping the closure in a function conversion
+    // thunk.
+    if (TypeVar->getImpl().isClosureResultType()) {
+      promoteSubtypeBinding("closure result");
+      return;
+    }
+  }
+
+  // Otherwise, prefer to promote the supertype binding.
+  if (supertypeCount == 1) {
+    promoteSupertypeBinding("preferred");
+    return;
+  }
+
+  // There was no supertype binding to promote, so take another look at the
+  // subtype binding.
+  if (subtypeCount == 1) {
+    // For now, only do this for ternary results.
+    //
+    // FIXME: Figure out when it is safe to do it in general.
+    if (TypeVar->getImpl().isTernary()) {
+      promoteSubtypeBinding("ternary");
+      return;
+    }
+  }
+}
+
+void BindingSet::coalesceIntegerAndFloatLiteralRequirements() {
+  decltype(Literals)::iterator intLiteral = Literals.end();
+  decltype(Literals)::iterator floatLiteral = Literals.end();
+
+  for (auto iter = Literals.begin(); iter != Literals.end(); ++iter) {
+    auto *protocol = iter->getProtocol();
+
     if (protocol->isSpecificProtocol(
             KnownProtocolKind::ExpressibleByIntegerLiteral)) {
-      auto *floatLiteral = CS.getASTContext().getProtocol(
-          KnownProtocolKind::ExpressibleByFloatLiteral);
-      if (Literals.count(floatLiteral))
-        return;
+      intLiteral = iter;
     }
 
     if (protocol->isSpecificProtocol(
             KnownProtocolKind::ExpressibleByFloatLiteral)) {
-      auto *intLiteral = CS.getASTContext().getProtocol(
-          KnownProtocolKind::ExpressibleByIntegerLiteral);
-      Literals.erase(intLiteral);
+      floatLiteral = iter;
     }
   }
 
-  if (Literals.count(protocol) > 0)
-    return;
-
-  bool isDirect = isDirectRequirement(constraint);
-
-  // Coverage is not applicable to `ExpressibleByNilLiteral` since it
-  // doesn't have a default type.
-  if (protocol->isSpecificProtocol(
-          KnownProtocolKind::ExpressibleByNilLiteral)) {
-    Literals.insert(
-        {protocol, LiteralRequirement(constraint,
-                                      /*DefaultType=*/Type(), isDirect)});
-    return;
+  if (intLiteral != Literals.end() &&
+      floatLiteral != Literals.end()) {
+    Literals.erase(intLiteral);
   }
-
-  // Check whether any of the existing bindings covers this literal
-  // protocol.
-  LiteralRequirement literal(
-      constraint, TypeChecker::getDefaultType(protocol, CS.DC), isDirect);
-
-  Literals.insert({protocol, std::move(literal)});
 }
 
-bool BindingSet::operator==(const BindingSet &other) {
-  if (AdjacentVars != other.AdjacentVars)
+void BindingSet::possiblyDropDefaults() {
+  if (Defaults.empty())
+    return;
+
+  if (!Literals.empty())
+    return;
+
+  // FIXME: Remove this.
+  bool allowTypeVariableJoins =
+      CS.getASTContext().TypeCheckerOpts.SolverEnableTypeVariableJoins;
+
+  bool anySupertypeBindings = false;
+  bool anyNonJoinableSupertypeBindings = false;
+  for (const auto &binding : Bindings) {
+    if (binding.Kind == AllowedBindingKind::Supertypes) {
+      anySupertypeBindings = true;
+      if (!binding.isViableForJoinOrMeet(allowTypeVariableJoins))
+        anyNonJoinableSupertypeBindings = true;
+    }
+  }
+
+  if (!anySupertypeBindings || anyNonJoinableSupertypeBindings)
+    return;
+
+  auto found = llvm::find_if(Defaults, [](Constraint *constraint) {
+        return (constraint->getKind() == ConstraintKind::Defaultable &&
+                (constraint->getSecondType()->isAny() ||
+                 constraint->getSecondType()->isAnyHashable()));
+      });
+  if (found != Defaults.end()) {
+    LLVM_DEBUG(
+      llvm::dbgs() << "Dropping default constraint: ";
+      (*found)->print(llvm::dbgs(), &TypeVar->getASTContext().SourceMgr, 0));
+    Defaults.erase(found);
+  }
+}
+
+void PotentialBindings::inferFromLiteral(Constraint *constraint,
+                                         bool recordChange) {
+  ASSERT(TypeVar);
+  ASSERT(isDirectRequirement(CS, TypeVar, constraint));
+
+  auto *protocol = constraint->getProtocol();
+
+  for (const auto &literal : Literals) {
+    if (literal.getProtocol() == protocol)
+      return;
+  }
+  
+  Type defaultType;
+  // `ExpressibleByNilLiteral` doesn't have a default type.
+  if (!protocol->isSpecificProtocol(
+          KnownProtocolKind::ExpressibleByNilLiteral)) {
+    defaultType = TypeChecker::getDefaultType(protocol, CS.DC);
+  }
+
+  // "recordChange" flag is necessary here because this method is also called
+  // from Change::undo().
+  if (CS.solverState && recordChange)
+    CS.recordChange(SolverTrail::Change::AddedLiteral(TypeVar, constraint));
+
+  Literals.emplace_back(protocol, constraint, defaultType, /*isDirect=*/true);
+}
+
+bool BindingSet::operator==(const BindingSet &other) const {
+  if (ReferencedVars != other.ReferencedVars)
     return false;
 
   if (Bindings.size() != other.Bindings.size())
     return false;
 
-  for (auto i : indices(Bindings)) {
+  for (unsigned i : indices(Bindings)) {
     const auto &x = Bindings[i];
     const auto &y = other.Bindings[i];
 
@@ -1030,13 +2626,9 @@ bool BindingSet::operator==(const BindingSet &other) {
   if (Literals.size() != other.Literals.size())
     return false;
 
-  for (auto pair : Literals) {
-    auto found = other.Literals.find(pair.first);
-    if (found == other.Literals.end())
-      return false;
-
-    const auto &x = pair.second;
-    const auto &y = found->second;
+  for (unsigned i : indices(Literals)) {
+    auto &x = Literals[i];
+    auto &y = other.Literals[i];
 
     if (x.Source != y.Source ||
         x.DefaultType.getPointer() != y.DefaultType.getPointer() ||
@@ -1048,15 +2640,12 @@ bool BindingSet::operator==(const BindingSet &other) {
   if (Defaults.size() != other.Defaults.size())
     return false;
 
-  for (auto pair : Defaults) {
-    auto found = other.Defaults.find(pair.first);
-    if (found == other.Defaults.end() ||
-        pair.second != found->second)
+  for (auto i : indices(Defaults)) {
+    auto *x = Defaults[i];
+    auto *y = other.Defaults[i];
+    if (x != y)
       return false;
   }
-
-  if (TransitiveProtocols != other.TransitiveProtocols)
-    return false;
 
   return true;
 }
@@ -1082,6 +2671,29 @@ BindingSet::BindingScore BindingSet::formBindingScore(const BindingSet &b) {
 }
 
 bool BindingSet::operator<(const BindingSet &other) {
+  if (!CS.shouldAttemptFixes()) {
+    if (isConflicting() != other.isConflicting())
+      return isConflicting();
+
+    unsigned xExactBindings = getNumExactBindings();
+    unsigned yExactBindings = other.getNumExactBindings();
+
+    // Always prefer a binding set with one exact binding over anything else.
+    if (xExactBindings == 1 && yExactBindings != 1)
+      return true;
+
+    // Anything else is worse than a binding set with one exact binding.
+    if (xExactBindings != 1 && yExactBindings == 1)
+      return false;
+
+    // If both have one exact binding, it shouldn't matter which one we pick,
+    // so intentionally skip the rest of the ranking logic.
+    if (xExactBindings == 1 && yExactBindings == 1)
+      return false;
+
+    // For any other combination, do the old ranking.
+  }
+
   auto xScore = formBindingScore(*this);
   auto yScore = formBindingScore(other);
 
@@ -1118,58 +2730,105 @@ bool BindingSet::operator<(const BindingSet &other) {
   return isPotentiallyIncomplete() < other.isPotentiallyIncomplete();
 }
 
-std::optional<BindingSet> ConstraintSystem::determineBestBindings(
-    llvm::function_ref<void(const BindingSet &)> onCandidate) {
+#define BINDING_CONSTRAINT_ADDITION(PropertyName, Storage)            \
+  void PotentialBindings::record##PropertyName(Constraint *constraint) {       \
+    if (CS.solverState)                                                        \
+      CS.recordChange(                                                         \
+          SolverTrail::Change::Added##PropertyName(TypeVar, constraint));      \
+    Storage.push_back(constraint);                                             \
+  }
+#define BINDING_VAR_RELATION_ADDITION(RelationName, Storage)                   \
+  void PotentialBindings::record##RelationName(TypeVariableType *typeVar,      \
+                                               Constraint *originator) {       \
+    if (CS.solverState)                                                        \
+      CS.recordChange(SolverTrail::Change::Added##RelationName(                \
+          TypeVar, typeVar, originator));                                      \
+    Storage.emplace_back(typeVar, originator);                                 \
+  }
+#define BINDING_TYPE_RELATION_ADDITION(RelationName, Storage)                  \
+  void PotentialBindings::record##RelationName(Type type,                      \
+                                               Constraint *originator) {       \
+    if (CS.solverState)                                                        \
+      CS.recordChange(SolverTrail::Change::Added##RelationName(                \
+          TypeVar, type, originator));                                         \
+    Storage.emplace_back(type, originator);                                    \
+  }
+#include "swift/Sema/CSTrail.def"
+
+const BindingSet *ConstraintSystem::determineBestBindings() {
   // Look for potential type variable bindings.
   BindingSet *bestBindings = nullptr;
 
-  // First, let's collect all of the possible bindings.
+  // First, let's construct a BindingSet for each type variable,
+  // from its PotentialBindings.
   for (auto *typeVar : getTypeVariables()) {
     auto &node = CG[typeVar];
-    node.resetBindingSet();
-    if (!typeVar->getImpl().hasRepresentativeOrFixed())
-      node.initBindingSet();
-  }
 
-  // Determine whether given type variable with its set of bindings is
-  // viable to be attempted on the next step of the solver. If type variable
-  // has no "direct" bindings of any kind e.g. direct bindings to concrete
-  // types, default types from "defaultable" constraints or literal
-  // conformances, such type variable is not viable to be evaluated to be
-  // attempted next.
-  auto isViableForRanking = [this](const BindingSet &bindings) -> bool {
-    auto *typeVar = bindings.getTypeVariable();
-
-    // Key path root type variable is always viable because it can be
-    // transitively inferred from key path type during binding set
-    // finalization.
-    if (typeVar->getImpl().isKeyPathRoot())
-      return true;
-
-    // Type variable representing a base of unresolved member chain should
-    // always be considered viable for ranking since it's allow to infer
-    // types from transitive protocol requirements.
-    if (auto *locator = typeVar->getImpl().getLocator()) {
-      if (locator->isLastElement<LocatorPathElt::MemberRefBase>())
-        return true;
+    // If the type variable has been bound to a fixed type, we won't
+    // be considering it any further. Clear its binding set if it
+    // has one and move on.
+    if (typeVar->getImpl().hasRepresentativeOrFixed()) {
+      node.resetBindingSet();
+      continue;
     }
 
-    // If type variable is marked as a potential hole there is always going
-    // to be at least one binding available for it.
-    if (shouldAttemptFixes() && typeVar->getImpl().canBindToHole())
-      return true;
+    // If we don't have a binding set yet, compute one.
+    if (!node.hasBindingSet()) {
+      node.initBindingSet();
+      continue;
+    }
 
-    return bool(bindings);
-  };
+    // If the node has a binding set already, check if it needs to
+    // be recomputed. This is the case if the PotentialBindings
+    // changed since last time, or if any of the "transitive inference"
+    // steps below changed the BindingSet for any reason.
+    if (!node.getBindingSet().isUpToDate()) {
+      ++NumBindingSetsRecomputed;
+      node.resetBindingSet();
+      node.initBindingSet();
+    } else {
+      ++NumBindingSetsSkipped;
+      node.getBindingSet().resetTransitiveProtocols();
+    }
+  }
 
-  // Now let's see if we could infer something for related type
-  // variables based on other bindings.
+  // Now let's perform transitive inference and ranking.
   for (auto *typeVar : getTypeVariables()) {
     auto &node = CG[typeVar];
     if (!node.hasBindingSet())
       continue;
 
     auto &bindings = node.getBindingSet();
+
+    // ****
+    // If any of the below change the binding set, they must also call
+    // markDirty().
+    // ****
+
+#define EXPENSIVE_CHECK 0
+#if EXPENSIVE_CHECK
+    BindingSet saved(*this, typeVar, node.getPotentialBindings());
+    ASSERT(bindings.getGenerationNumber() == saved.getGenerationNumber());
+    if (bindings != saved) {
+      ABORT([&](auto &out) {
+        out << "Binding set differs from freshly-recomputed one\n";
+        out << "\nold: ";
+        bindings.dump(out, 0);
+        out << "\nnew: ";
+        saved.dump(out, 0);
+      });
+    }
+#endif
+
+    // Special handling for key paths.
+    bindings.inferTransitiveKeyPathBindings();
+    if (!bindings.finalizeKeyPathBindings())
+      continue;
+
+    // Special handling for "leading-dot" unresolved member references,
+    // like .foo.
+    bindings.inferTransitiveUnresolvedMemberRefBindings();
+    bindings.finalizeUnresolvedMemberChainResult();
 
     // Before attempting to infer transitive bindings let's check
     // whether there are any viable "direct" bindings associated with
@@ -1181,15 +2840,25 @@ std::optional<BindingSet> ConstraintSystem::determineBestBindings(
     // associated with given type variable, any default constraints,
     // or any conformance requirements to literal protocols with can
     // produce a default type.
-    bool isViable = isViableForRanking(bindings);
+    bool isViable = bindings.isViable();
 
-    if (!bindings.finalize(true))
+    bindings.inferTransitiveSupertypeBindings();
+    bindings.determineLiteralCoverage();
+
+#if EXPENSIVE_CHECK
+    if (!bindings.isDirty() && saved != bindings) {
+      ABORT([&](auto &out) {
+        out << "Binding set changed but wasn't dirty\n";
+        out << "\nold: ";
+        saved.dump(out, 0);
+        out << "\nnew: ";
+        bindings.dump(out, 0);
+      });
+    }
+#endif
+
+    if (!isViable)
       continue;
-
-    if (!bindings || !isViable)
-      continue;
-
-    onCandidate(bindings);
 
     // If these are the first bindings, or they are better than what
     // we saw before, use them instead.
@@ -1197,71 +2866,85 @@ std::optional<BindingSet> ConstraintSystem::determineBestBindings(
       bestBindings = &bindings;
   }
 
-  if (!bestBindings)
-    return std::nullopt;
+  if (isDebugMode()) {
+    bool first = true;
 
-  return std::optional(*bestBindings);
-}
+    for (auto *typeVar : getTypeVariables()) {
+      auto &node = CG[typeVar];
+      if (!node.hasBindingSet())
+        continue;
 
-/// Find the set of type variables that are inferable from the given type.
-///
-/// \param type The type to search.
-/// \param typeVars Collects the type variables that are inferable from the
-/// given type. This set is not cleared, so that multiple types can be explored
-/// and introduce their results into the same set.
-static void
-findInferableTypeVars(Type type,
-                      SmallPtrSetImpl<TypeVariableType *> &typeVars) {
-  type = type->getCanonicalType();
-  if (!type->hasTypeVariable())
-    return;
+      const auto &bindings = node.getBindingSet();
 
-  class Walker : public TypeWalker {
-    SmallPtrSetImpl<TypeVariableType *> &typeVars;
-
-  public:
-    explicit Walker(SmallPtrSetImpl<TypeVariableType *> &typeVars)
-        : typeVars(typeVars) {}
-
-    Action walkToTypePre(Type ty) override {
-      if (ty->is<DependentMemberType>())
-        return Action::SkipNode;
-
-      if (auto typeVar = ty->getAs<TypeVariableType>())
-        typeVars.insert(typeVar);
-      return Action::Continue;
+      if (bindings.hasViableBindings()) {
+        if (first) {
+          llvm::errs().indent(solverState->getCurrentIndent())
+              << "(Potential Binding(s)\n";
+          first = false;
+        }
+        auto &log = llvm::errs().indent(solverState->getCurrentIndent() + 2);
+        bindings.dump(log, solverState->getCurrentIndent() + 2);
+        log << "\n";
+      }
     }
-  };
 
-  type.walk(Walker(typeVars));
+    if (!first) {
+      auto &log = llvm::errs().indent(solverState->getCurrentIndent());
+      log << ")\n";
+    }
+  }
+
+  if (bestBindings) {
+    bestBindings->coalesceIntegerAndFloatLiteralRequirements();
+    bestBindings->possiblyDropDefaults();
+  }
+
+  return bestBindings;
 }
 
 void BindingSet::addDefault(Constraint *constraint) {
-  auto defaultTy = constraint->getSecondType();
-  Defaults.insert({defaultTy->getCanonicalType(), constraint});
+  if (CONDITIONAL_ASSERT_enabled()) {
+    for (auto *other : Defaults) {
+      ASSERT(other != constraint);
+    }
+  }
+  Defaults.push_back(constraint);
 }
 
-bool LiteralRequirement::isCoveredBy(Type type, ConstraintSystem &CS) const {
-  auto coversDefaultType = [](Type type, Type defaultType) -> bool {
-    if (!defaultType->hasUnboundGenericType())
-      return type->isEqual(defaultType);
+bool LiteralRequirement::isCoveredBy(AllowedBindingKind kind, Type type,
+                                     ConstraintSystem &CS) const {
+  if (CS.lookupConformance(type, getProtocol()))
+    return true;
 
+  if (!hasDefaultType())
+    return false;
+
+  auto defaultType = getDefaultType();
+  if (defaultType->hasUnboundGenericType()) {
     // For generic literal types, check whether we already have a
     // specialization of this generic within our list.
     // FIXME: This assumes that, e.g., the default literal
     // int/float/char/string types are never generic.
     auto nominal = defaultType->getAnyNominal();
-    if (!nominal)
-      return false;
+    return nominal && nominal == type->getAnyNominal();
+  } else {
+    switch (kind) {
+    case AllowedBindingKind::Exact:
+    case AllowedBindingKind::Fallback:
+      return type->isEqual(defaultType);
 
-    // FIXME: Check parents?
-    return nominal == type->getAnyNominal();
-  };
+    case AllowedBindingKind::Supertypes:
+      if (!type->getAnyNominal() && !type->isExistentialType())
+        return false;
+      return canConvertTo(CS.CC, defaultType, type);
 
-  if (hasDefaultType() && coversDefaultType(type, getDefaultType()))
-    return true;
-
-  return bool(CS.lookupConformance(type, getProtocol()));
+    case AllowedBindingKind::Subtypes:
+      if (!type->getAnyNominal() && !type->isExistentialType())
+        return false;
+      return canConvertTo(CS.CC, type, defaultType);
+    }
+    llvm_unreachable("covered switch");
+  }
 }
 
 std::pair<bool, Type>
@@ -1269,6 +2952,9 @@ LiteralRequirement::isCoveredBy(const PotentialBinding &binding, bool canBeNil,
                                 ConstraintSystem &CS) const {
   auto type = binding.BindingType;
   switch (binding.Kind) {
+  case AllowedBindingKind::Fallback:
+    return std::make_pair(false, Type());
+
   case AllowedBindingKind::Exact:
     type = binding.BindingType;
     break;
@@ -1283,11 +2969,11 @@ LiteralRequirement::isCoveredBy(const PotentialBinding &binding, bool canBeNil,
   do {
     // Conformance check on type variable would always return true,
     // but type variable can't cover anything until it's bound.
-    if (type->isTypeVariableOrMember() || type->isPlaceholder())
+    if (type->isTypeVariableOrMember() || type->is<HoleType>())
       return std::make_pair(false, Type());
 
-    if (isCoveredBy(type, CS)) {
-      return std::make_pair(true, requiresUnwrap ? type : binding.BindingType);
+    if (isCoveredBy(binding.Kind, type, CS)) {
+      return std::make_pair(true, requiresUnwrap ? type : Type());
     }
 
     // Can't unwrap optionals if there is `ExpressibleByNilLiteral`
@@ -1316,8 +3002,8 @@ LiteralRequirement::isCoveredBy(const PotentialBinding &binding, bool canBeNil,
   } while (true);
 }
 
-void PotentialBindings::addPotentialBinding(TypeVariableType *TypeVar,
-                                            PotentialBinding binding) {
+void PotentialBindings::addPotentialBinding(PotentialBinding binding) {
+  ASSERT(TypeVar);
   assert(!binding.BindingType->is<ErrorType>());
 
   // If the type variable can't bind to an lvalue, make sure the
@@ -1327,134 +3013,75 @@ void PotentialBindings::addPotentialBinding(TypeVariableType *TypeVar,
     binding = binding.withType(binding.BindingType->getRValueType());
   }
 
+  LLVM_DEBUG(
+    PrintOptions PO = PrintOptions::forDebugging();
+    llvm::dbgs() << "Recording ";
+    TypeVar->print(llvm::dbgs(), PO);
+    llvm::dbgs() << " ";
+    binding.print(llvm::dbgs(), PO);
+    llvm::dbgs() << " from ";
+    if (auto *constraint = dyn_cast<Constraint *>(binding.BindingSource)) {
+      constraint->print(llvm::dbgs(), &TypeVar->getASTContext().SourceMgr, 0);
+    } else {
+      auto *locator = cast<ConstraintLocator *>(binding.BindingSource);
+      locator->dump(&TypeVar->getASTContext().SourceMgr, llvm::dbgs());
+    }
+    llvm::dbgs() << "\n");
+
+  if (CS.solverState)
+    CS.recordChange(SolverTrail::Change::AddedBinding(TypeVar, binding));
+
   Bindings.push_back(std::move(binding));
 }
 
-bool BindingSet::isViable(PotentialBinding &binding, bool isTransitive) {
-  // Prevent against checking against the same opened nominal type
-  // over and over again. Doing so means redundant work in the best
-  // case. In the worst case, we'll produce lots of duplicate solutions
-  // for this constraint system, which is problematic for overload
-  // resolution.
-  auto type = binding.BindingType;
+/// Check whether the given type can be used as a binding for the given
+/// type variable.
+///
+/// \returns true if the binding is okay.
+bool swift::constraints::inference::checkTypeOfBinding(
+    TypeVariableType *typeVar, Type type) {
+  // If the type references the type variable, don't permit the binding.
+  if (type->hasTypeVariable()) {
+    SmallPtrSetVector<TypeVariableType *, 4> referencedTypeVars;
+    type->getTypeVariables(referencedTypeVars);
+    if (referencedTypeVars.count(typeVar))
+      return false;
+  }
 
-  if (isTransitive && !checkTypeOfBinding(TypeVar, type))
-    return false;
+  {
+    auto objectTy = type->getWithoutSpecifierType();
 
-  auto *NTD = type->getAnyNominal();
-  if (!NTD)
-    return true;
-
-  for (auto existing = Bindings.begin(); existing != Bindings.end();
-       ++existing) {
-    auto existingType = existing->BindingType;
-
-    auto *existingNTD = existingType->getAnyNominal();
-    if (!existingNTD || NTD != existingNTD)
-      continue;
-
-    // What is going on in this method needs to be thoroughly re-evaluated!
-    //
-    // This logic aims to skip dropping bindings if
-    // collection type has conversions i.e. in situations like:
-    //
-    // [$T1] conv $T2
-    // $T2 conv [(Int, String)]
-    // $T2.Element equal $T5.Element
-    //
-    // `$T1` could be bound to `(i: Int, v: String)` after
-    // `$T2` is bound to `[(Int, String)]` which is is a problem
-    // because it means that `$T2` was attempted to early
-    // before the solver had a chance to discover all viable
-    // bindings.
-    //
-    // Let's say existing binding is `[(Int, String)]` and
-    // relation is "exact", in this case there is no point
-    // tracking `[$T1]` because upcasts are only allowed for
-    // subtype and other conversions.
-    if (existing->Kind != AllowedBindingKind::Exact) {
-      if (existingType->isKnownStdlibCollectionType() &&
-          hasConversions(existingType)) {
-        continue;
-      }
-    }
-
-    // If new type has a type variable it shouldn't
-    // be considered  viable.
-    if (type->hasTypeVariable())
+    // We don't allow binding type variables to other type variables, or
+    // to type variables wrapped in lvalue types.
+    if (objectTy->is<TypeVariableType>())
       return false;
 
-    // If new type doesn't have any type variables,
-    // but existing binding does, let's replace existing
-    // binding with new one.
-    if (existingType->hasTypeVariable()) {
-      // First, let's remove all of the adjacent type
-      // variables associated with this binding.
-      {
-        SmallPtrSet<TypeVariableType *, 4> referencedVars;
-        existingType->getTypeVariables(referencedVars);
-        for (auto *var : referencedVars)
-          AdjacentVars.erase(var);
+    // If the type is a one-element tuple containing a type variable,
+    // don't try binding it, instead wait until the pack is expanded.
+    if (auto *tupleTy = objectTy->getAs<TupleType>()) {
+      if (tupleTy->getNumElements() == 1 &&
+          tupleTy->getElementType(0)->isTypeVariableOrMember()) {
+        return false;
       }
-
-      // And now let's remove the binding itself.
-      Bindings.erase(existing);
-      break;
     }
+
+    // Don't bind to a dependent member type, even if it's currently
+    // wrapped in any number of optionals, because binding producer
+    // might unwrap and try to attempt it directly later.
+    if (objectTy->lookThroughAllOptionalTypes()->is<DependentMemberType>())
+      return false;
   }
 
+  // Okay, allow the binding.
   return true;
-}
-
-static bool hasConversions(Type type) {
-  if (type->isAnyHashable() || type->isDouble() || type->isCGFloat())
-    return true;
-
-  if (type->getAnyPointerElementType())
-    return true;
-
-  if (auto *structTy = type->getAs<BoundGenericStructType>()) {
-    if (auto eltTy = structTy->getArrayElementType()) {
-      return hasConversions(eltTy);
-    } else if (auto pair = ConstraintSystem::isDictionaryType(structTy)) {
-      return hasConversions(pair->second);
-    } else if (auto eltTy = ConstraintSystem::isSetType(structTy)) {
-      return hasConversions(*eltTy);
-    }
-
-    return false;
-  }
-
-  if (auto *enumTy = type->getAs<BoundGenericEnumType>()) {
-    if (enumTy->getOptionalObjectType())
-      return true;
-
-    return false;
-  }
-
-  return !(type->is<StructType>() || type->is<EnumType>() ||
-           type->is<BuiltinType>() || type->is<ArchetypeType>());
 }
 
 bool BindingSet::favoredOverDisjunction(Constraint *disjunction) const {
   if (isHole())
     return false;
 
-  if (llvm::any_of(Bindings, [&](const PotentialBinding &binding) {
-        if (binding.Kind == AllowedBindingKind::Supertypes)
-          return false;
-
-        if (CS.shouldAttemptFixes())
-          return false;
-
-        return !hasConversions(binding.BindingType);
-      })) {
-    // Result type of subscript could be l-value so we can't bind it early.
-    if (!TypeVar->getImpl().isSubscriptResultType() &&
-        llvm::none_of(Info.DelayedBy, [](const Constraint *constraint) {
-          return constraint->getKind() == ConstraintKind::Disjunction ||
-                 constraint->getKind() == ConstraintKind::ValueMember;
-        }))
+  if (!CS.shouldAttemptFixes()) {
+    if (getNumExactBindings() == 1)
       return true;
   }
 
@@ -1504,8 +3131,13 @@ bool BindingSet::favoredOverDisjunction(Constraint *disjunction) const {
 
 bool BindingSet::favoredOverConjunction(Constraint *conjunction) const {
   if (CS.shouldAttemptFixes() && isHole()) {
-    if (forClosureResult() || forGenericParameter())
+    if (forClosureResult() || forGenericParameter() || isForPatternDecl())
       return false;
+  }
+
+  if (!CS.shouldAttemptFixes()) {
+    if (getNumExactBindings() == 1)
+      return true;
   }
 
   auto *locator = conjunction->getLocator();
@@ -1557,7 +3189,8 @@ bool BindingSet::favoredOverConjunction(Constraint *conjunction) const {
       auto *closureType = CS.getType(closure)->castTo<TypeVariableType>();
       return llvm::any_of(
           conjunction->getTypeVariables(), [&](TypeVariableType *typeVar) {
-            return !(typeVar == closureType || CS.getFixedType(typeVar));
+            return (typeVar != closureType &&
+                    CS.simplifyType(typeVar)->hasTypeVariable());
           });
     }
   }
@@ -1579,68 +3212,109 @@ BindingSet ConstraintSystem::getBindingsFor(TypeVariableType *typeVar) {
   assert(!typeVar->getImpl().getFixedType(nullptr) && "has a fixed type");
 
   BindingSet bindings(*this, typeVar, CG[typeVar].getPotentialBindings());
-  bindings.finalize(false);
+
+  (void) bindings.finalizeKeyPathBindings();
+  bindings.finalizeUnresolvedMemberChainResult();
+  bindings.determineLiteralCoverage();
+  bindings.coalesceIntegerAndFloatLiteralRequirements();
 
   return bindings;
 }
 
-/// Check whether the given type can be used as a binding for the given
-/// type variable.
-///
-/// \returns the type to bind to, if the binding is okay.
-static std::optional<Type> checkTypeOfBinding(TypeVariableType *typeVar,
-                                              Type type) {
-  // If the type references the type variable, don't permit the binding.
-  if (type->hasTypeVariable()) {
-    SmallPtrSet<TypeVariableType *, 4> referencedTypeVars;
-    type->getTypeVariables(referencedTypeVars);
-    if (referencedTypeVars.count(typeVar))
-      return std::nullopt;
+/// Check whether this is a dependent member type T.[P]Element where P is some
+/// protocol inheriting from Sequence, or T.[P]ArrayLiteralElement where P is
+/// some protocol inheriting from ExpressibleByArrayLiteral.
+static bool isInterestingElementType(ConstraintKind forKind, Type type,
+                                     TypeVariableType *forBase) {
+  if (forKind != ConstraintKind::Bind && forKind != ConstraintKind::Equal)
+    return false;
+
+  auto *memberTy = type->getAs<DependentMemberType>();
+  if (!memberTy)
+    return false;
+
+  if (memberTy->getBase()->getAs<TypeVariableType>() != forBase)
+    return false;
+
+  auto *assocTypeDecl = memberTy->getAssocType();
+  if (!assocTypeDecl)
+    return false;
+
+  auto &ctx = memberTy->getASTContext();
+  KnownProtocolKind kind;
+  if (assocTypeDecl->getName() == ctx.Id_Element) {
+    kind = KnownProtocolKind::Sequence;
+  } else if (assocTypeDecl->getName() == ctx.Id_ArrayLiteralElement) {
+    kind = KnownProtocolKind::ExpressibleByArrayLiteral;
+  } else {
+    return false;
   }
 
-  {
-    auto objType = type->getWithoutSpecifierType();
-
-    // If the type is a type variable itself, don't permit the binding.
-    if (objType->is<TypeVariableType>())
-      return std::nullopt;
-
-    // Don't bind to a dependent member type, even if it's currently
-    // wrapped in any number of optionals, because binding producer
-    // might unwrap and try to attempt it directly later.
-    if (objType->lookThroughAllOptionalTypes()->is<DependentMemberType>())
-      return std::nullopt;
-  }
-
-  // Okay, allow the binding (with the simplified type).
-  return type;
+  auto *proto = assocTypeDecl->getAssociatedTypeAnchor()->getProtocol();
+  return proto->isSpecificProtocol(kind);
 }
 
 std::optional<PotentialBinding>
-PotentialBindings::inferFromRelational(ConstraintSystem &CS,
-                                       TypeVariableType *TypeVar,
-                                       Constraint *constraint) {
+PotentialBindings::inferFromRelational(Constraint *constraint) {
+  ASSERT(TypeVar);
   assert(constraint->getClassification() ==
              ConstraintClassification::Relational &&
          "only relational constraints handled here");
 
+  LLVM_DEBUG(
+      llvm::dbgs() << "inferFromRelational(";
+      TypeVar->print(llvm::dbgs(), PrintOptions::forDebugging());
+      llvm::dbgs() << ", ";
+      constraint->print(llvm::dbgs(), &CS.getASTContext().SourceMgr, 0);
+      llvm::dbgs() << ")\n");
+
   auto first = CS.simplifyType(constraint->getFirstType());
   auto second = CS.simplifyType(constraint->getSecondType());
 
-  if (first->is<TypeVariableType>() && first->isEqual(second))
+#define DEBUG_BAILOUT(msg)                                              \
+  LLVM_DEBUG(                                                           \
+      PrintOptions PO = PrintOptions::forDebugging();                   \
+      llvm::dbgs() << msg << " ";                                       \
+      TypeVar->print(llvm::dbgs(), PO);                                 \
+      llvm::dbgs() << " from ";                                         \
+      constraint->print(llvm::dbgs(), &CS.getASTContext().SourceMgr);   \
+      llvm::dbgs() << "\n");
+
+  if (first->is<TypeVariableType>() && first->isEqual(second)) {
+    DEBUG_BAILOUT("First is second");
     return std::nullopt;
+  }
 
   Type type;
   AllowedBindingKind kind;
   if (first->getAs<TypeVariableType>() == TypeVar) {
-    // Upper bound for this type variable.
+    // Upper bound for this type variable:
+    //
+    // $T0 conv Foo
     type = second;
     kind = AllowedBindingKind::Subtypes;
   } else if (second->getAs<TypeVariableType>() == TypeVar) {
-    // Lower bound for this type variable.
+    // Lower bound for this type variable:
+    //
+    // Foo conv $T0
     type = first;
     kind = AllowedBindingKind::Supertypes;
   } else {
+    // Infer a binding from `inout $T <convertible to> Unsafe*Pointer<...>?`.
+    //
+    // This has to be a Fallback binding, because if $T is later bound to
+    // an Array type, more conversion possibilities appear.
+    if (first->is<InOutType>() &&
+        first->getInOutObjectType()->getAs<TypeVariableType>() == TypeVar) {
+      if (auto pointeeTy = second->lookThroughAllOptionalTypes()
+                               ->getAnyPointerElementType()) {
+        if (!pointeeTy->isTypeVariableOrMember()) {
+          return PotentialBinding(pointeeTy, AllowedBindingKind::Fallback,
+                                  constraint);
+        }
+      }
+    }
+
     // If the left-hand side of a relational constraint is a
     // type variable representing a closure type, let's delay
     // attempting any bindings related to any type variables
@@ -1649,82 +3323,90 @@ PotentialBindings::inferFromRelational(ConstraintSystem &CS,
     // of bindings for them until closure's body is opened.
     if (auto *typeVar = first->getAs<TypeVariableType>()) {
       if (typeVar->getImpl().isClosureType()) {
-        DelayedBy.push_back(constraint);
+        DEBUG_BAILOUT("Delayed (1)");
+        recordDelayedBy(constraint);
         return std::nullopt;
       }
     }
 
-    // Check whether both this type and another type variable are
-    // inferable.
-    SmallPtrSet<TypeVariableType *, 4> typeVars;
-    findInferableTypeVars(first, typeVars);
-    findInferableTypeVars(second, typeVars);
+    // Now, consider constraints of the form:
+    //
+    // $T.A conv ...
+    // ... conv $T.A
+    auto *firstTypeVar = first->getDependentMemberRoot()->getAs<TypeVariableType>();
+    auto *secondTypeVar = second->getDependentMemberRoot()->getAs<TypeVariableType>();
 
-    if (typeVars.erase(TypeVar)) {
-      for (auto *typeVar : typeVars) {
-        AdjacentVars.emplace_back(typeVar, constraint);
-      }
+    if (!firstTypeVar && !secondTypeVar) {
+      // This constraint will simplify into smaller constraints.
+      // Don't record anything.
+      DEBUG_BAILOUT("Neither side has a type variable root");
+      return std::nullopt;
     }
 
-    // Infer a binding from `inout $T <convertible to> Unsafe*Pointer<...>?`.
-    if (first->is<InOutType>() &&
-        first->getInOutObjectType()->isEqual(TypeVar)) {
-      if (auto pointeeTy = second->lookThroughAllOptionalTypes()
-                               ->getAnyPointerElementType()) {
-        if (!pointeeTy->isTypeVariableOrMember()) {
-          return PotentialBinding(pointeeTy, AllowedBindingKind::Exact,
-                                  constraint);
-        }
-      }
+    // The remaining case is that our type variable appears somewhere
+    // inside the constraint.
+    //
+    // Eg, if we're currently looking at $T0, we must record adjacency to $T1
+    // because once $T1 is bound, we might get a more precise supertype bound
+    // for $T0:
+    //
+    // $T1 conv [$T0]
+    // $T1.A conv [$T0]
+    //
+    // Note that if we have this, where we're looking at $T0, we do not
+    // record anything, because binding $T1 does not generate new bindings
+    // for $T0:
+    //
+    // $T1 conv [$T0.A]
+    if (firstTypeVar) {
+      TypeVarOccurrences result;
+      getTypeVariablesWithVariance(&result, second, TypePosition::Contravariant);
+
+      if (result.invariant.count(TypeVar))
+        recordAdjacentVar(firstTypeVar, constraint);
+      if (result.covariant.count(TypeVar))
+        recordSubtypeDelay(firstTypeVar, constraint);
+      if (result.contravariant.count(TypeVar))
+        recordSupertypeDelay(firstTypeVar, constraint);
+
+    // The other direction:
+    //
+    // [$T0] conv $T1
+    // [$T0] conv $T1.A
+    } else if (secondTypeVar) {
+      TypeVarOccurrences result;
+      getTypeVariablesWithVariance(&result, first, TypePosition::Covariant);
+
+      if (result.invariant.count(TypeVar))
+        recordAdjacentVar(secondTypeVar, constraint);
+      if (result.covariant.count(TypeVar))
+        recordSubtypeDelay(secondTypeVar, constraint);
+      if (result.contravariant.count(TypeVar))
+        recordSupertypeDelay(secondTypeVar, constraint);
+    }
+
+    // If we have a constraint that looks like this, record an element type:
+    //
+    // $T0.Element bind X
+    if (firstTypeVar == TypeVar &&
+        isInterestingElementType(constraint->getKind(), first, TypeVar)) {
+      recordElementType(second, constraint);
+
+    // And the other direction:
+    //
+    // X bind $T0.Element
+    } else if (secondTypeVar == TypeVar &&
+               isInterestingElementType(constraint->getKind(), second, TypeVar)) {
+      recordElementType(first, constraint);
     }
 
     return std::nullopt;
   }
 
   // Do not attempt to bind to ErrorType.
-  if (type->hasError())
+  if (type->hasError()) {
+    DEBUG_BAILOUT("Has error");
     return std::nullopt;
-
-  if (TypeVar->getImpl().isKeyPathType()) {
-    auto objectTy = type->lookThroughAllOptionalTypes();
-
-    // If contextual type is an existential with a superclass
-    // constraint, let's try to infer a key path type from it.
-    if (kind == AllowedBindingKind::Subtypes) {
-      if (type->isExistentialType()) {
-        auto layout = type->getExistentialLayout();
-        if (auto superclass = layout.explicitSuperclass) {
-          if (isKnownKeyPathType(superclass)) {
-            type = superclass;
-            objectTy = superclass;
-          }
-        }
-      }
-    }
-
-    if (!(isKnownKeyPathType(objectTy) || objectTy->is<AnyFunctionType>()))
-      return std::nullopt;
-  }
-
-  if (TypeVar->getImpl().isKeyPathSubscriptIndex()) {
-    // Key path subscript index can only be a r-value non-optional
-    // type that is a subtype of a known KeyPath type.
-    type = type->getRValueType()->lookThroughAllOptionalTypes();
-
-    // If argument to a key path subscript is an existential,
-    // we can erase it to superclass (if any) here and solver
-    // will perform the opening if supertype turns out to be
-    // a valid key path type of its subtype.
-    if (kind == AllowedBindingKind::Supertypes) {
-      if (type->isExistentialType()) {
-        auto layout = type->getExistentialLayout();
-        if (auto superclass = layout.explicitSuperclass) {
-          type = superclass;
-        } else if (!CS.shouldAttemptFixes()) {
-          return std::nullopt;
-        }
-      }
-    }
   }
 
   // Situations like `v.<member> = { ... }` where member is overloaded.
@@ -1735,7 +3417,7 @@ PotentialBindings::inferFromRelational(ConstraintSystem &CS,
       kind == AllowedBindingKind::Subtypes) {
     if (type->isTypeVariableOrMember() &&
         constraint->getLocator()->directlyAt<AssignExpr>()) {
-      DelayedBy.push_back(constraint);
+      recordDelayedBy(constraint);
     }
   }
 
@@ -1744,8 +3426,11 @@ PotentialBindings::inferFromRelational(ConstraintSystem &CS,
     // type of a chain, Result should always be a concrete type which conforms
     // to the protocol inferred for the base.
     if (constraint->getKind() == ConstraintKind::UnresolvedMemberChainBase &&
-        kind == AllowedBindingKind::Subtypes && type->is<ProtocolType>())
+        kind == AllowedBindingKind::Subtypes &&
+        type->is<ProtocolType, ProtocolCompositionType>()) {
+      DEBUG_BAILOUT("Unresolved member chain base");
       return std::nullopt;
+    }
   }
 
   if (constraint->getKind() == ConstraintKind::LValueObject) {
@@ -1753,15 +3438,24 @@ PotentialBindings::inferFromRelational(ConstraintSystem &CS,
     // not the other way around, that would be handled by constraint
     // simplification.
     if (kind == AllowedBindingKind::Subtypes) {
-      if (type->isTypeVariableOrMember())
+      if (type->isTypeVariableOrMember()) {
+        if (type->is<TypeVariableType>()) {
+          DEBUG_BAILOUT("Unsolved l-value object");
+          recordLValueOf(constraint);
+          return std::nullopt;
+        }
+
+        DEBUG_BAILOUT("Disallowed l-value inference");
         return std::nullopt;
+      }
 
       type = LValueType::get(type);
     } else {
       // Right-hand side of the l-value object constraint can only
       // be bound via constraint simplification when l-value type
       // is inferred or contextually from other constraints.
-      DelayedBy.push_back(constraint);
+      DEBUG_BAILOUT("Delayed (2)");
+      recordDelayedBy(constraint);
       return std::nullopt;
     }
   }
@@ -1780,7 +3474,7 @@ PotentialBindings::inferFromRelational(ConstraintSystem &CS,
   if (type->getWithoutSpecifierType()
           ->lookThroughAllOptionalTypes()
           ->is<DependentMemberType>()) {
-    llvm::SmallPtrSet<TypeVariableType *, 4> referencedVars;
+    SmallPtrSetVector<TypeVariableType *, 4> referencedVars;
     type->getTypeVariables(referencedVars);
 
     bool containsSelf = false;
@@ -1788,7 +3482,7 @@ PotentialBindings::inferFromRelational(ConstraintSystem &CS,
       // Add all type variables encountered in the type except
       // to the current type variable.
       if (var != TypeVar) {
-        AdjacentVars.emplace_back(var, constraint);
+        recordAdjacentVar(var, constraint);
         continue;
       }
 
@@ -1799,38 +3493,20 @@ PotentialBindings::inferFromRelational(ConstraintSystem &CS,
     // let's mark bindings as delayed until dependent member type
     // is resolved.
     if (!containsSelf)
-      DelayedBy.push_back(constraint);
+      recordDelayedBy(constraint);
 
+    DEBUG_BAILOUT("Dependent member");
     return std::nullopt;
   }
 
-  // If our binding choice is a function type and we're attempting
-  // to bind to a type variable that is the result of opening a
-  // generic parameter, strip the noescape bit so that we only allow
-  // bindings of escaping functions in this position. We do this
-  // because within the generic function we have no indication of
-  // whether the parameter is a function type and if so whether it
-  // should be allowed to escape. As a result we allow anything
-  // passed in to escape.
-  if (auto *fnTy = type->getAs<AnyFunctionType>()) {
-    // Since inference now happens during constraint generation,
-    // this hack should be allowed in both `Solving`
-    // (during non-diagnostic mode) and `ConstraintGeneration` phases.
-    if (isGenericParameter(TypeVar) &&
-        (!CS.shouldAttemptFixes() ||
-         CS.getPhase() == ConstraintSystemPhase::ConstraintGeneration)) {
-      type = fnTy->withExtInfo(fnTy->getExtInfo().withNoEscape(false));
-    }
-  }
-
   // Check whether we can perform this binding.
-  if (auto boundType = checkTypeOfBinding(TypeVar, type)) {
-    type = *boundType;
-  } else {
+  if (!checkTypeOfBinding(TypeVar, type)) {
     auto *bindingTypeVar = type->getRValueType()->getAs<TypeVariableType>();
 
-    if (!bindingTypeVar)
+    if (!bindingTypeVar) {
+      DEBUG_BAILOUT("Not a type variable");
       return std::nullopt;
+    }
 
     // If current type variable is associated with a code completion token
     // it's possible that it doesn't have enough contextual information
@@ -1849,26 +3525,25 @@ PotentialBindings::inferFromRelational(ConstraintSystem &CS,
     case ConstraintKind::ArgumentConversion:
     case ConstraintKind::OperatorArgumentConversion: {
       if (kind == AllowedBindingKind::Subtypes) {
-        SubtypeOf.emplace_back(bindingTypeVar, constraint);
+        recordSubtypeOf(bindingTypeVar, constraint);
       } else {
         assert(kind == AllowedBindingKind::Supertypes);
-        SupertypeOf.emplace_back(bindingTypeVar, constraint);
+        recordSupertypeOf(bindingTypeVar, constraint);
       }
 
-      AdjacentVars.emplace_back(bindingTypeVar, constraint);
       break;
     }
 
     case ConstraintKind::Bind:
     case ConstraintKind::BindParam:
     case ConstraintKind::Equal: {
-      EquivalentTo.emplace_back(bindingTypeVar, constraint);
-      AdjacentVars.emplace_back(bindingTypeVar, constraint);
+      recordEquivalentTo(bindingTypeVar, constraint);
+      recordAdjacentVar(bindingTypeVar, constraint);
       break;
     }
 
     case ConstraintKind::UnresolvedMemberChainBase: {
-      EquivalentTo.emplace_back(bindingTypeVar, constraint);
+      recordEquivalentTo(bindingTypeVar, constraint);
 
       // Don't record adjacency between base and result types,
       // this is just an auxiliary constraint to enforce ordering.
@@ -1881,7 +3556,13 @@ PotentialBindings::inferFromRelational(ConstraintSystem &CS,
       // variable that presents such optional (`bindingTypeVar`
       // in this case).
       if (kind == AllowedBindingKind::Supertypes) {
-        AdjacentVars.emplace_back(bindingTypeVar, constraint);
+        recordAdjacentVar(bindingTypeVar, constraint);
+
+        // If we don't know the lvalue status of the left-hand
+        // side yet, our type variable might still become an
+        // lvalue type.
+        if (bindingTypeVar->getImpl().canBindToLValue())
+          recordDelayedBy(constraint);
       }
       break;
     }
@@ -1893,12 +3574,65 @@ PotentialBindings::inferFromRelational(ConstraintSystem &CS,
     return std::nullopt;
   }
 
+  if (TypeVar->getImpl().isKeyPathType()) {
+    // If contextual type is an existential with a superclass
+    // constraint, let's try to infer a key path type from it.
+    if (kind == AllowedBindingKind::Subtypes) {
+      if (type->isExistentialType()) {
+        auto layout = type->getExistentialLayout();
+        if (auto superclass = layout.explicitSuperclass) {
+          if (superclass->isKnownKeyPathType()) {
+            type = superclass;
+          }
+        }
+      }
+    }
+  }
+
+  if (TypeVar->getImpl().isKeyPathSubscriptIndex()) {
+    // Key path subscript index can only be a r-value non-optional
+    // type that is a subtype of a known KeyPath type.
+    type = type->getRValueType();
+
+    // If argument to a key path subscript is an existential,
+    // we can erase it to superclass (if any) here and solver
+    // will perform the opening if supertype turns out to be
+    // a valid key path type of its subtype.
+    if (kind == AllowedBindingKind::Supertypes) {
+      if (type->isExistentialType()) {
+        auto layout = type->getExistentialLayout();
+        if (auto superclass = layout.explicitSuperclass) {
+          type = superclass;
+        }
+      }
+    }
+  }
+
+  // If our binding choice is a function type and we're attempting
+  // to bind to a type variable that is the result of opening a
+  // generic parameter, strip the noescape bit so that we only allow
+  // bindings of escaping functions in this position. We do this
+  // because within the generic function we have no indication of
+  // whether the parameter is a function type and if so whether it
+  // should be allowed to escape. As a result we allow anything
+  // passed in to escape.
+  if (auto *fnTy = type->getAs<AnyFunctionType>()) {
+    // Since inference now happens during constraint generation,
+    // this hack should be allowed in both `Solving`
+    // (during non-diagnostic mode) and `ConstraintGeneration` phases.
+    if (isGenericParameter(TypeVar) && !CS.inSalvageMode()) {
+      type = fnTy->withExtInfo(fnTy->getExtInfo().withNoEscape(false));
+    }
+  }
+
   // Make sure we aren't trying to equate type variables with different
   // lvalue-binding rules.
   if (auto otherTypeVar = type->getAs<TypeVariableType>()) {
     if (TypeVar->getImpl().canBindToLValue() !=
-        otherTypeVar->getImpl().canBindToLValue())
+        otherTypeVar->getImpl().canBindToLValue()) {
+      DEBUG_BAILOUT("LValue mismatch");
       return std::nullopt;
+    }
   }
 
   if (type->is<InOutType>() && !TypeVar->getImpl().canBindToInOut())
@@ -1908,33 +3642,82 @@ PotentialBindings::inferFromRelational(ConstraintSystem &CS,
 
   // BindParam constraints are not reflexive and must be treated specially.
   if (constraint->getKind() == ConstraintKind::BindParam) {
-    if (kind == AllowedBindingKind::Subtypes) {
+    switch (kind) {
+    case AllowedBindingKind::Subtypes: {
       if (auto *lvt = type->getAs<LValueType>()) {
         type = InOutType::get(lvt->getObjectType());
       }
-    } else if (kind == AllowedBindingKind::Supertypes) {
+      kind = AllowedBindingKind::Exact;
+      break;
+    }
+    case AllowedBindingKind::Supertypes: {
       if (auto *iot = type->getAs<InOutType>()) {
         type = LValueType::get(iot->getObjectType());
       }
+      kind = AllowedBindingKind::Exact;
+      break;
     }
-    kind = AllowedBindingKind::Exact;
+    case AllowedBindingKind::Exact:
+    case AllowedBindingKind::Fallback:
+      break;
+    }
+  }
+
+  // We allow a funny function conversion (...) -> T conv (...) -> Void
+  // in locations with single expression closures (SEC), regardless of the
+  // declared type. To handle this correctly, we must avoid binding to Void too
+  // soon, and thus produce a Fallback binding when the constraint locator has
+  // result conversion kind indicating (SEC), or if TypeVar or any member of its
+  // equivalence class has a locator with the same property.
+  // The constraint locator check identifies cases with a concrete result type but a
+  // type variable inside the closure
+  // The type variable locator check handles the other cases, including where equivalence
+  // class merging has made the closure result non-representative.
+  if (kind == AllowedBindingKind::Subtypes && type->isVoid()) {
+    auto conRKind = CS.getImpliedResultConversionKind(constraint->getLocator());
+    if (conRKind == ConstraintSystem::ImpliedResultConversionKind::ToVoid ||
+        isToVoidTypeVar(TypeVar, &CS)) {
+      kind = AllowedBindingKind::Fallback;
+    }
   }
 
   return PotentialBinding{type, kind, constraint};
 }
 
+#undef DEBUG_BAILOUT
+
+bool PotentialBindings::isToVoidTypeVar(TypeVariableType *typeVar,
+                                        ConstraintSystem *CS) {
+  if (CS->getImpliedResultConversionKind(typeVar->getImpl().getLocator()) ==
+      ConstraintSystem::ImpliedResultConversionKind::ToVoid)
+    return true;
+  auto &typeNode = CS->getConstraintGraph()[typeVar];
+  auto equivalenceClass = typeNode.getEquivalenceClass();
+  for (auto tv : equivalenceClass) {
+    auto tvRKind =
+        CS->getImpliedResultConversionKind(tv->getImpl().getLocator());
+    if (tvRKind == ConstraintSystem::ImpliedResultConversionKind::ToVoid) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /// Retrieve the set of potential type bindings for the given
 /// representative type variable, along with flags indicating whether
 /// those types should be opened.
-void PotentialBindings::infer(ConstraintSystem &CS,
-                              TypeVariableType *TypeVar,
-                              Constraint *constraint) {
+void PotentialBindings::infer(Constraint *constraint) {
+  ASSERT(TypeVar);
+
   if (!Constraints.insert(constraint))
     return;
 
+  GenerationNumber = CS.getNextBindingGenerationNumber();
+
   // Record the change, if there are active scopes.
   if (CS.solverState)
-    CS.recordChange(SolverTrail::Change::InferredBindings(TypeVar, constraint));
+    CS.recordChange(
+        SolverTrail::Change::AddedConstraintToInference(TypeVar, constraint));
 
   switch (constraint->getKind()) {
   case ConstraintKind::Bind:
@@ -1949,11 +3732,11 @@ void PotentialBindings::infer(ConstraintSystem &CS,
   case ConstraintKind::OptionalObject:
   case ConstraintKind::UnresolvedMemberChainBase:
   case ConstraintKind::LValueObject: {
-    auto binding = inferFromRelational(CS, TypeVar, constraint);
+    auto binding = inferFromRelational(constraint);
     if (!binding)
       break;
 
-    addPotentialBinding(TypeVar, *binding);
+    addPotentialBinding(*binding);
     break;
   }
   case ConstraintKind::KeyPathApplication: {
@@ -1962,19 +3745,33 @@ void PotentialBindings::infer(ConstraintSystem &CS,
     // application constraint. This ensures we try to bind the key path type
     // first, which can allow us to discover additional bindings for the result
     // type.
-    SmallPtrSet<TypeVariableType *, 4> typeVars;
-    findInferableTypeVars(CS.simplifyType(constraint->getThirdType()),
-                          typeVars);
-    if (typeVars.count(TypeVar)) {
-      DelayedBy.push_back(constraint);
+    auto third = CS.simplifyType(constraint->getThirdType());
+
+    TypeVarOccurrences result;
+    getTypeVariablesWithVariance(&result, third, TypePosition::Invariant);
+    if (result.invariant.count(TypeVar)) {
+      recordDelayedBy(constraint);
     }
 
     break;
   }
 
+  case ConstraintKind::NonisolatedConformsTo:
+  case ConstraintKind::ConformsTo:
+    // Conformances are applicable only to the types they are
+    // placed on. They could be transferred to supertypes
+    // but that happens separately.
+    if (!isDirectRequirement(CS, TypeVar, constraint))
+      break;
+
+    if (constraint->getSecondType()->is<ProtocolType>())
+      recordProtocol(constraint);
+    break;
+
   case ConstraintKind::BridgingConversion:
   case ConstraintKind::CheckedCast:
   case ConstraintKind::EscapableFunctionOf:
+  case ConstraintKind::DeinitableFunctionOf:
   case ConstraintKind::OpenedExistentialOf:
   case ConstraintKind::KeyPath:
   case ConstraintKind::SyntacticElement:
@@ -1985,13 +3782,39 @@ void PotentialBindings::infer(ConstraintSystem &CS,
   case ConstraintKind::PackElementOf:
   case ConstraintKind::SameShape:
   case ConstraintKind::MaterializePackExpansion:
-  case ConstraintKind::NonisolatedConformsTo:
-  case ConstraintKind::ConformsTo:
-  case ConstraintKind::LiteralConformsTo:
-  case ConstraintKind::Defaultable:
-  case ConstraintKind::FallbackType:
+  case ConstraintKind::ForEachElement:
     // Constraints from which we can't do anything.
     break;
+
+  case ConstraintKind::LiteralConformsTo: {
+    // Literal conformances are applicable only to the types they
+    // are placed on. They could be transferred to supertypes
+    // but that happens separately.
+    if (!isDirectRequirement(CS, TypeVar, constraint))
+      break;
+
+    inferFromLiteral(constraint);
+    break;
+  }
+
+  case ConstraintKind::Defaultable:
+  case ConstraintKind::FallbackType: {
+    // Defaults and fallbacks are applicable only to the types
+    // they are associated with. Defaults could be transferred
+    // to supertypes but that happens separately.
+    if (!isDirectRequirement(CS, TypeVar, constraint))
+      break;
+
+    auto newDefault = constraint->getSecondType();
+    // Don't record duplicate default types.
+    if (llvm::any_of(Defaults, [&](Constraint *existingDefault) {
+          return existingDefault->getSecondType()->isEqual(newDefault);
+        }))
+      break;
+
+    recordDefault(constraint);
+    break;
+  }
 
   // For now let's avoid inferring protocol requirements from
   // this constraint, but in the future we could do that to
@@ -2008,7 +3831,7 @@ void PotentialBindings::infer(ConstraintSystem &CS,
     auto dynamicType = constraint->getFirstType();
     if (auto *tv = dynamicType->getAs<TypeVariableType>()) {
       if (tv->getImpl().getRepresentative(nullptr) == TypeVar) {
-        DelayedBy.push_back(constraint);
+        recordDelayedBy(constraint);
         break;
       }
     }
@@ -2018,7 +3841,7 @@ void PotentialBindings::infer(ConstraintSystem &CS,
   }
 
   case ConstraintKind::Disjunction:
-    DelayedBy.push_back(constraint);
+    recordDelayedBy(constraint);
     break;
 
   case ConstraintKind::ApplicableFunction:
@@ -2035,13 +3858,12 @@ void PotentialBindings::infer(ConstraintSystem &CS,
   }
 
   case ConstraintKind::BindOverload: {
-    DelayedBy.push_back(constraint);
+    recordDelayedBy(constraint);
     break;
   }
 
   case ConstraintKind::ValueMember:
   case ConstraintKind::UnresolvedValueMember:
-  case ConstraintKind::ValueWitness:
   case ConstraintKind::PropertyWrapper: {
     // If current type variable represents a member type of some reference,
     // it would be bound once member is resolved either to a actual member
@@ -2053,7 +3875,7 @@ void PotentialBindings::infer(ConstraintSystem &CS,
         // It's possible that member has been bound to some other type variable
         // instead of merged with it because it's wrapped in an l-value type.
         if (type->getWithoutSpecifierType()->isEqual(TypeVar)) {
-          DelayedBy.push_back(constraint);
+          recordDelayedBy(constraint);
           break;
         }
       } else {
@@ -2062,7 +3884,7 @@ void PotentialBindings::infer(ConstraintSystem &CS,
     }
 
     if (memberTy == TypeVar)
-      DelayedBy.push_back(constraint);
+      recordDelayedBy(constraint);
 
     break;
   }
@@ -2073,7 +3895,7 @@ void PotentialBindings::infer(ConstraintSystem &CS,
     auto firstType = constraint->getFirstType();
     if (auto *tv = firstType->getAs<TypeVariableType>()) {
       if (tv->getImpl().getRepresentative(nullptr) == TypeVar) {
-        DelayedBy.push_back(constraint);
+        recordDelayedBy(constraint);
         break;
       }
     }
@@ -2083,29 +3905,32 @@ void PotentialBindings::infer(ConstraintSystem &CS,
   }
 }
 
-void PotentialBindings::retract(ConstraintSystem &CS,
-                                TypeVariableType *TypeVar,
-                                Constraint *constraint) {
+void PotentialBindings::retract(Constraint *constraint) {
+  ASSERT(TypeVar);
+
   if (!Constraints.remove(constraint))
     return;
 
-  bool recordingChanges = CS.solverState && !CS.solverState->Trail.isUndoActive();
+  GenerationNumber = CS.getNextBindingGenerationNumber();
 
   // Record the change, if there are active scopes.
-  if (recordingChanges)
-    CS.recordChange(SolverTrail::Change::RetractedBindings(TypeVar, constraint));
+  if (CS.solverState)
+    CS.recordChange(SolverTrail::Change::RetractedConstraintFromInference(
+        TypeVar, constraint));
 
   LLVM_DEBUG(
     llvm::dbgs() << Constraints.size() << " " << Bindings.size() << " "
-                 << AdjacentVars.size() << " " << DelayedBy.size() << " "
-                 << SubtypeOf.size() << " " << SupertypeOf.size() << " "
-                 << EquivalentTo.size() << "\n");
+                 << AdjacentVars.size() << " " << SubtypeDelay.size() << " "
+                 << SupertypeDelay.size() << " " << DelayedBy.size() << " "
+                 << LValueOf.size() << " " << SubtypeOf.size() << " "
+                 << SupertypeOf.size() << " " << EquivalentTo.size() << " "
+                 << ElementTypes.size() << "\n");
 
   Bindings.erase(
       llvm::remove_if(Bindings,
                       [&](const PotentialBinding &binding) {
                         if (binding.getSource() == constraint) {
-                          if (recordingChanges) {
+                          if (CS.solverState) {
                             CS.recordChange(SolverTrail::Change::RetractedBinding(
                                 TypeVar, binding));
                           }
@@ -2115,49 +3940,68 @@ void PotentialBindings::retract(ConstraintSystem &CS,
                       }),
       Bindings.end());
 
-  DelayedBy.erase(
-      llvm::remove_if(DelayedBy,
-                      [&](Constraint *existing) {
-                        if (existing == constraint) {
-                          if (recordingChanges) {
-                            CS.recordChange(SolverTrail::Change::RetractedDelayedBy(
+  Literals.erase(
+      llvm::remove_if(Literals,
+                      [&](const LiteralRequirement &literal) {
+                        if (literal.getSource() == constraint) {
+                          if (CS.solverState) {
+                            CS.recordChange(SolverTrail::Change::RetractedLiteral(
                                 TypeVar, constraint));
                           }
                           return true;
                         }
                         return false;
                       }),
-      DelayedBy.end());
+      Literals.end());
 
-#define CALLBACK(ChangeKind)                                                   \
-  [&](std::pair<TypeVariableType *, Constraint *> pair) {                      \
-    if (pair.second == constraint) {                                           \
-      if (recordingChanges) {                                                  \
-        CS.recordChange(SolverTrail::Change::ChangeKind(                       \
-            TypeVar, pair.first, pair.second));                                \
-      }                                                                        \
-      return true;                                                             \
-    }                                                                          \
-    return false;                                                              \
-  }
+#define BINDING_CONSTRAINT_RETRACTION(PropertyName, Storage)                   \
+  Storage.erase(                                                               \
+      llvm::remove_if(Storage,                                                 \
+                      [&](Constraint *other) {                                 \
+                        if (other == constraint) {                             \
+                          if (CS.solverState) {                                \
+                            CS.recordChange(                                   \
+                                SolverTrail::Change::Retracted##PropertyName(  \
+                                    TypeVar, constraint));                     \
+                          }                                                    \
+                          return true;                                         \
+                        }                                                      \
+                        return false;                                          \
+                      }),                                                      \
+      Storage.end());
 
-  AdjacentVars.erase(
-    llvm::remove_if(AdjacentVars, CALLBACK(RetractedAdjacentVar)),
-    AdjacentVars.end());
+#define BINDING_VAR_RELATION_RETRACTION(RelationName, Storage)                 \
+  Storage.erase(                                                               \
+      llvm::remove_if(Storage,                                                 \
+                      [&](std::pair<TypeVariableType *, Constraint *> pair) {  \
+                        if (pair.second == constraint) {                       \
+                          if (CS.solverState) {                                \
+                            CS.recordChange(                                   \
+                                SolverTrail::Change::Retracted##RelationName(  \
+                                    TypeVar, pair.first, pair.second));        \
+                          }                                                    \
+                          return true;                                         \
+                        }                                                      \
+                        return false;                                          \
+                      }),                                                      \
+      Storage.end());
 
-  SubtypeOf.erase(
-    llvm::remove_if(SubtypeOf, CALLBACK(RetractedSubtypeOf)),
-    SubtypeOf.end());
-
-  SupertypeOf.erase(
-    llvm::remove_if(SupertypeOf, CALLBACK(RetractedSupertypeOf)),
-    SupertypeOf.end());
-
-  EquivalentTo.erase(
-    llvm::remove_if(EquivalentTo, CALLBACK(RetractedEquivalentTo)),
-    EquivalentTo.end());
-
-#undef CALLBACK
+#define BINDING_TYPE_RELATION_RETRACTION(RelationName, Storage)                \
+  Storage.erase(                                                               \
+      llvm::remove_if(Storage,                                                 \
+                      [&](std::pair<Type, Constraint *> pair) {                \
+                        if (pair.second == constraint) {                       \
+                          if (CS.solverState) {                                \
+                            CS.recordChange(                                   \
+                                SolverTrail::Change::Retracted##RelationName(  \
+                                    TypeVar, pair.first, pair.second));        \
+                          }                                                    \
+                          return true;                                         \
+                        }                                                      \
+                        return false;                                          \
+                      }),                                                      \
+      Storage.end());
+#include "swift/Sema/CSTrail.def"
 }
 
 void PotentialBindings::reset() {
@@ -2166,67 +4010,119 @@ void PotentialBindings::reset() {
     ASSERT(Bindings.empty());
     ASSERT(DelayedBy.empty());
     ASSERT(AdjacentVars.empty());
-    ASSERT(SubtypeOf.empty());
-    ASSERT(SupertypeOf.empty());
     ASSERT(EquivalentTo.empty());
+    ASSERT(LValueOf.empty());
+    ASSERT(SubtypeOf.empty());
+    ASSERT(SubtypeDelay.empty());
+    ASSERT(SupertypeOf.empty());
+    ASSERT(SupertypeDelay.empty());
+    ASSERT(ElementTypes.empty());
   }
 
+  TypeVar = nullptr;
   AssociatedCodeCompletionToken = ASTNode();
 }
 
-void PotentialBindings::dump(ConstraintSystem &cs,
-                             TypeVariableType *typeVar,
-                             llvm::raw_ostream &out,
-                             unsigned indent) const {
-  PrintOptions PO;
-  PO.PrintTypesForDebugging = true;
+void PotentialBindings::printVars(llvm::raw_ostream &out, unsigned indent,
+                                  bool showVia) const {
+  auto PO = PrintOptions::forDebugging();
 
-  out << "Potential bindings for ";
-  typeVar->getImpl().print(out);
-  out << "\n";
+  auto printVars = [&](ArrayRef<std::pair<TypeVariableType *, Constraint *>> pairs) {
+    interleave(
+        pairs,
+        [&](std::pair<TypeVariableType *, Constraint *> pair) {
+          out << pair.first->getString(PO);
+          if (pair.first->getImpl().getFixedType(/*record=*/nullptr))
+            out << " (fixed)";
+          if (showVia) {
+            out << " via ";
+            pair.second->print(out, &CS.getASTContext().SourceMgr, indent,
+                               /*skipLocator=*/true);
+          }
+        },
+        [&out]() { out << ", "; });
+  };
 
-  out << "[constraints: ";
-  interleave(Constraints,
-             [&](Constraint *constraint) {
-               constraint->print(out, &cs.getASTContext().SourceMgr, indent,
-                                 /*skipLocator=*/true);
-             },
-             [&out]() { out << ", "; });
-  out << "] ";
+  if (!EquivalentTo.empty()) {
+    out << "[equivalent to: ";
+    printVars(EquivalentTo);
+    out << "] ";
+  }
 
   if (!AdjacentVars.empty()) {
     out << "[adjacent to: ";
-    SmallVector<std::pair<TypeVariableType *, Constraint *>> adjacentVars(
-        AdjacentVars.begin(), AdjacentVars.end());
-    llvm::sort(adjacentVars,
-               [](auto lhs, auto rhs) {
-                   return lhs.first->getID() < rhs.first->getID();
-               });
-    interleave(adjacentVars,
-               [&](std::pair<TypeVariableType *, Constraint *> pair) {
-                 out << pair.first->getString(PO);
-                 if (pair.first->getImpl().getFixedType(/*record=*/nullptr))
-                   out << " (fixed)";
-                 out << " via ";
-                 pair.second->print(out, &cs.getASTContext().SourceMgr, indent,
-                                    /*skipLocator=*/true);
-               },
-               [&out]() { out << ", "; });
+    printVars(AdjacentVars);
+    out << "] ";
+  }
+
+  if (!SupertypeOf.empty()) {
+    out << "[supertype of: ";
+    printVars(SupertypeOf);
+    out << "] ";
+  }
+
+  if (!SupertypeDelay.empty()) {
+    out << "[supertype delayed by: ";
+    printVars(SupertypeDelay);
+    out << "] ";
+  }
+
+  if (!SubtypeOf.empty()) {
+    out << "[subtype of: ";
+    printVars(SubtypeOf);
+    out << "] ";
+  }
+
+  if (!SubtypeDelay.empty()) {
+    out << "[subtype delayed by: ";
+    printVars(SubtypeDelay);
+    out << "] ";
+  }
+
+  if (!ElementTypes.empty()) {
+    out << "[element types: ";
+    interleave(
+        ElementTypes,
+        [&](std::pair<Type, Constraint *> pair) {
+          out << pair.first.getString(PO);
+        },
+        [&out]() { out << ", "; });
     out << "] ";
   }
 }
 
+void PotentialBindings::dump(llvm::raw_ostream &out, unsigned indent) const {
+  if (TypeVar) {
+    out << "Potential bindings for ";
+    TypeVar->getImpl().print(out);
+    out << "\n";
+  } else {
+    out << "<<No type variable assigned>>\n";
+  }
+
+  out << "generation: " << GenerationNumber << " ";
+
+  out << "[constraints: ";
+  interleave(
+      Constraints,
+      [&](Constraint *constraint) {
+        constraint->print(out, &CS.getASTContext().SourceMgr, indent,
+                          /*skipLocator=*/true);
+      },
+      [&out]() { out << ", "; });
+  out << "] ";
+
+  printVars(out, indent, /*skipVia=*/false);
+}
+
 void BindingSet::forEachLiteralRequirement(
     llvm::function_ref<void(KnownProtocolKind)> callback) const {
-  for (const auto &literal : Literals) {
-    auto *protocol = literal.first;
-    const auto &info = literal.second;
-
+  for (const auto &info : Literals) {
     // Only uncovered defaultable literal protocols participate.
     if (!info.viableAsBinding())
       continue;
     
-    if (auto protocolKind = protocol->getKnownProtocolKind())
+    if (auto protocolKind = info.getProtocol()->getKnownProtocolKind())
       callback(*protocolKind);
   }
 }
@@ -2257,7 +4153,7 @@ LiteralBindingKind BindingSet::getLiteralForScore() const {
 
 unsigned BindingSet::getNumViableLiteralBindings() const {
   return llvm::count_if(Literals, [&](const auto &literal) {
-    return literal.second.viableAsBinding();
+    return literal.viableAsBinding();
   });
 }
 
@@ -2295,8 +4191,7 @@ static std::string getCollectionLiteralAsString(KnownProtocolKind KPK) {
 }
 
 void BindingSet::dump(llvm::raw_ostream &out, unsigned indent) const {
-  PrintOptions PO;
-  PO.PrintTypesForDebugging = true;
+  PrintOptions PO = PrintOptions::forDebugging();
 
   if (auto typeVar = getTypeVariable()) {
     typeVar->getImpl().print(out);
@@ -2306,15 +4201,30 @@ void BindingSet::dump(llvm::raw_ostream &out, unsigned indent) const {
   std::vector<std::string> attributes;
   if (isDirectHole())
     attributes.push_back("hole");
+  switch (getLValueState()) {
+  case KnownLValueKind::Unknown:
+    attributes.push_back("maybe_lvalue");
+    break;
+  case KnownLValueKind::LValue:
+    attributes.push_back("definitely_lvalue");
+    break;
+  case KnownLValueKind::RValue:
+    break;
+  }
+
   if (isPotentiallyIncomplete())
     attributes.push_back("potentially_incomplete");
   if (isDelayed())
     attributes.push_back("delayed");
   if (isSubtypeOfExistentialType())
     attributes.push_back("subtype_of_existential");
+  if (isDirty())
+    attributes.push_back("dirty");
+  if (isConflicting())
+    attributes.push_back("conflicting");
   if (!attributes.empty()) {
     out << "[attributes: ";
-    interleave(attributes, out, ", ");
+    interleaveComma(attributes, out);
   }
   
   auto literalKind = getLiteralForScore();
@@ -2338,7 +4248,7 @@ void BindingSet::dump(llvm::raw_ostream &out, unsigned indent) const {
         collectionLiterals.push_back(
             getCollectionLiteralAsString(protocolKind));
       });
-      interleave(collectionLiterals, out, ", ");
+      interleaveComma(collectionLiterals, out);
       break;
     }
     case LiteralBindingKind::Float:
@@ -2355,15 +4265,26 @@ void BindingSet::dump(llvm::raw_ostream &out, unsigned indent) const {
   if (!attributes.empty())
     out << "] ";
 
-  if (!AdjacentVars.empty()) {
-    out << "[adjacent to: ";
-    SmallVector<TypeVariableType *> adjacentVars(AdjacentVars.begin(),
-                                                 AdjacentVars.end());
-    llvm::sort(adjacentVars,
-               [](const TypeVariableType *lhs, const TypeVariableType *rhs) {
-                   return lhs->getID() < rhs->getID();
+  if (!Protocols.empty()) {
+    out << "[protocols: ";
+    SmallVector<ProtocolDecl *, 2> protocols(Protocols.begin(), Protocols.end());
+    llvm::sort(protocols,
+               [](const ProtocolDecl *lhs, const ProtocolDecl *rhs) {
+                 return TypeDecl::compare(lhs, rhs) < 0;
                });
-    interleave(adjacentVars,
+    interleave(protocols,
+               [&](const ProtocolDecl *proto) {
+                 out << proto->getName();
+               },
+               [&out]() { out << ", "; });
+    out << "] ";
+  }
+
+  Info.printVars(out, indent, /*showVia=*/false);
+
+  if (!ReferencedVars.empty()) {
+    out << "[references: ";
+    interleave(ReferencedVars,
                [&](auto *typeVar) {
                  out << typeVar->getString(PO);
                  if (typeVar->getImpl().getFixedType(/*record=*/nullptr))
@@ -2377,60 +4298,13 @@ void BindingSet::dump(llvm::raw_ostream &out, unsigned indent) const {
   if (numDefaultable > 0)
     out << "[defaultable bindings: " << numDefaultable << "] ";
 
-  struct PrintableBinding {
-  private:
-    enum class BindingKind { Exact, Subtypes, Supertypes, Literal };
-    BindingKind Kind;
-    Type BindingType;
-    bool Viable;
-    PrintableBinding(BindingKind kind, Type bindingType, bool viable)
-        : Kind(kind), BindingType(bindingType), Viable(viable) {}
-
-  public:
-    static PrintableBinding supertypesOf(Type binding) {
-      return PrintableBinding{BindingKind::Supertypes, binding, true};
-    }
-    
-    static PrintableBinding subtypesOf(Type binding) {
-      return PrintableBinding{BindingKind::Subtypes, binding, true};
-    }
-    
-    static PrintableBinding exact(Type binding) {
-      return PrintableBinding{BindingKind::Exact, binding, true};
-    }
-    
-    static PrintableBinding literalDefaultType(Type binding, bool viable) {
-      return PrintableBinding{BindingKind::Literal, binding, viable};
-    }
-
-    void print(llvm::raw_ostream &out, const PrintOptions &PO,
-               unsigned indent = 0) const {
-      switch (Kind) {
-      case BindingKind::Exact:
-        break;
-      case BindingKind::Subtypes:
-        out << "(subtypes of) ";
-        break;
-      case BindingKind::Supertypes:
-        out << "(supertypes of) ";
-        break;
-      case BindingKind::Literal:
-        out << "(default type of literal) ";
-        break;
-      }
-      if (BindingType)
-        BindingType.print(out, PO);
-      if (!Viable)
-        out << " [literal not viable]";
-    }
-  };
-
   out << "[potential bindings: ";
   SmallVector<PrintableBinding, 2> potentialBindings;
   for (const auto &binding : Bindings) {
     switch (binding.Kind) {
     case AllowedBindingKind::Exact:
-      potentialBindings.push_back(PrintableBinding::exact(binding.BindingType));
+      potentialBindings.push_back(
+          PrintableBinding::exact(binding.BindingType));
       break;
     case AllowedBindingKind::Supertypes:
       potentialBindings.push_back(
@@ -2440,14 +4314,18 @@ void BindingSet::dump(llvm::raw_ostream &out, unsigned indent) const {
       potentialBindings.push_back(
           PrintableBinding::subtypesOf(binding.BindingType));
       break;
+    case AllowedBindingKind::Fallback:
+      potentialBindings.push_back(
+          PrintableBinding::fallback(binding.BindingType));
+      break;
     }
   }
   for (const auto &literal : Literals) {
     potentialBindings.push_back(PrintableBinding::literalDefaultType(
-        literal.second.hasDefaultType()
-        ? literal.second.getDefaultType()
+        literal.hasDefaultType()
+        ? literal.getDefaultType()
         : Type(),
-        literal.second.viableAsBinding()));
+        literal.viableAsBinding()));
   }
   if (potentialBindings.empty()) {
     out << "<none>";
@@ -2463,8 +4341,7 @@ void BindingSet::dump(llvm::raw_ostream &out, unsigned indent) const {
     out << " [defaults: ";
     interleave(
         Defaults,
-        [&](const auto &entry) {
-          auto *constraint = entry.second;
+        [&](Constraint *constraint) {
           auto defaultBinding =
               PrintableBinding::exact(constraint->getSecondType());
           defaultBinding.print(out, PO);
@@ -2473,562 +4350,4 @@ void BindingSet::dump(llvm::raw_ostream &out, unsigned indent) const {
     out << "]";
   }
   
-}
-
-// Given a possibly-Optional type, return the direct superclass of the
-// (underlying) type wrapped in the same number of optional levels as
-// type.
-static Type getOptionalSuperclass(Type type) {
-  int optionalLevels = 0;
-  while (auto underlying = type->getOptionalObjectType()) {
-    ++optionalLevels;
-    type = underlying;
-  }
-
-  Type superclass;
-  if (auto *existential = type->getAs<ExistentialType>()) {
-    auto constraintTy = existential->getConstraintType();
-    if (auto *compositionTy = constraintTy->getAs<ProtocolCompositionType>()) {
-      SmallVector<Type, 2> members;
-      bool found = false;
-      // Preserve all of the protocol requirements of the type i.e.
-      // if the type was `any B & P` where `B : A` the supertype is
-      // going to be `any A & P`.
-      //
-      // This is especially important for Sendable key paths because
-      // to reserve sendability of the original type.
-      for (auto member : compositionTy->getMembers()) {
-        if (member->getClassOrBoundGenericClass()) {
-          member = member->getSuperclass();
-          if (!member)
-            return Type();
-          found = true;
-        }
-        members.push_back(member);
-      }
-
-      if (!found)
-        return Type();
-
-      superclass = ExistentialType::get(
-          ProtocolCompositionType::get(type->getASTContext(), members,
-                                       compositionTy->getInverses(),
-                                       compositionTy->hasExplicitAnyObject()));
-    } else {
-      // Avoid producing superclass for situations like `any P` where `P` is
-      // `protocol P : C`.
-      return Type();
-    }
-  } else {
-    superclass = type->getSuperclass();
-  }
-
-  if (!superclass)
-    return Type();
-
-  while (optionalLevels--)
-    superclass = OptionalType::get(superclass);
-
-  return superclass;
-}
-
-/// Enumerates all of the 'direct' supertypes of the given type.
-///
-/// The direct supertype S of a type T is a supertype of T (e.g., T < S)
-/// such that there is no type U where T < U and U < S.
-static SmallVector<Type, 4> enumerateDirectSupertypes(Type type) {
-  SmallVector<Type, 4> result;
-
-  if (type->is<InOutType>() || type->is<LValueType>()) {
-    type = type->getWithoutSpecifierType();
-    result.push_back(type);
-  }
-
-  if (auto superclass = getOptionalSuperclass(type)) {
-    // FIXME: Can also weaken to the set of protocol constraints, but only
-    // if there are any protocols that the type conforms to but the superclass
-    // does not.
-
-    result.push_back(superclass);
-  }
-
-  // FIXME: lots of other cases to consider!
-  return result;
-}
-
-bool TypeVarBindingProducer::computeNext() {
-  SmallVector<Binding, 4> newBindings;
-  auto addNewBinding = [&](Binding binding) {
-    auto type = binding.BindingType;
-
-    // If we've already tried this binding, move on.
-    if (!BoundTypes.insert(type.getPointer()).second)
-      return;
-
-    if (!ExploredTypes.insert(type->getCanonicalType()).second)
-      return;
-
-    newBindings.push_back(std::move(binding));
-  };
-
-  // Let's attempt only directly inferrable bindings for
-  // a type variable representing a closure type because
-  // such type variables are handled specially and only
-  // bound to a type inferred from their expression, having
-  // contextual bindings is just a trigger for that to
-  // happen.
-  if (TypeVar->getImpl().isClosureType())
-    return false;
-
-  for (auto &binding : Bindings) {
-    const auto type = binding.BindingType;
-    assert(!type->hasError());
-
-    // If we have a protocol with a default type, look for alternative
-    // types to the default.
-    if (NumTries == 0 && binding.hasDefaultedLiteralProtocol()) {
-      auto knownKind =
-          *(binding.getDefaultedLiteralProtocol()->getKnownProtocolKind());
-      SmallVector<Type, 2> scratch;
-      for (auto altType : CS.getAlternativeLiteralTypes(knownKind, scratch)) {
-        addNewBinding(binding.withSameSource(altType, BindingKind::Subtypes));
-      }
-    }
-
-    if (getLocator()->directlyAt<ForceValueExpr>() &&
-        TypeVar->getImpl().canBindToLValue() &&
-        !binding.BindingType->is<LValueType>()) {
-      // Result of force unwrap is always connected to its base
-      // optional type via `OptionalObject` constraint which
-      // preserves l-valueness, so in case where object type got
-      // inferred before optional type (because it got the
-      // type from context e.g. parameter type of a function call),
-      // we need to test type with and without l-value after
-      // delaying bindings for as long as possible.
-      addNewBinding(binding.withType(LValueType::get(binding.BindingType)));
-    }
-
-    // There is a tailored fix for optional key path root references,
-    // let's not create ambiguity by attempting unwrap when it's
-    // not allowed.
-    if (binding.Kind != BindingKind::Subtypes &&
-        getLocator()->isKeyPathRoot() && type->getOptionalObjectType())
-      continue;
-
-    // Allow solving for T even for a binding kind where that's invalid
-    // if fixes are allowed, because that gives us the opportunity to
-    // match T? values to the T binding by adding an unwrap fix.
-    if (binding.Kind == BindingKind::Subtypes || CS.shouldAttemptFixes()) {
-      // If we were unsuccessful solving for T?, try solving for T.
-      if (auto objTy = type->getOptionalObjectType()) {
-        // TODO: This could be generalized in the future to cover all patterns
-        // that have an intermediate type variable in subtype/conversion chain.
-        //
-        // Let's not perform $T? -> $T for closure result types to avoid having
-        // to re-discover solutions that differ only in location of optional
-        // injection. `Void` is a special case because in $T_result position
-        // it has special semantics and enables T? -> Void conversions.
-        //
-        // The pattern with such type variables is:
-        //
-        // $T_body <conv/subtype> $T_result <conv/subtype> $T_contextual_result
-        //
-        // When $T_contextual_result is Optional<$U>, the optional injection
-        // can either happen from $T_body or from $T_result (if `return`
-        // expression is non-optional), if we allow  both the solver would
-        // find two solutions that differ only in location of optional
-        // injection.
-        if (!TypeVar->getImpl().isClosureResultType() || objTy->isVoid() ||
-            objTy->isTypeVariableOrMember()) {
-          // If T is a type variable, only attempt this if both the
-          // type variable we are trying bindings for, and the type
-          // variable we will attempt to bind, both have the same
-          // polarity with respect to being able to bind lvalues.
-          if (auto otherTypeVar = objTy->getAs<TypeVariableType>()) {
-            if (TypeVar->getImpl().canBindToLValue() ==
-                otherTypeVar->getImpl().canBindToLValue()) {
-              addNewBinding(binding.withType(objTy));
-            }
-          } else {
-            addNewBinding(binding.withType(objTy));
-          }
-        }
-      }
-    }
-
-    auto srcLocator = binding.getLocator();
-    if (srcLocator &&
-        (srcLocator->isLastElement<LocatorPathElt::ApplyArgToParam>() ||
-         srcLocator->isLastElement<LocatorPathElt::AutoclosureResult>()) &&
-        !type->hasTypeVariable() && type->isKnownStdlibCollectionType()) {
-      // If the type binding comes from the argument conversion, let's
-      // instead of binding collection types directly, try to bind
-      // using temporary type variables substituted for element
-      // types, that's going to ensure that subtype relationship is
-      // always preserved.
-      auto *BGT = type->castTo<BoundGenericType>();
-      auto dstLocator = TypeVar->getImpl().getLocator();
-      auto newType =
-          CS.openUnboundGenericType(BGT->getDecl(), BGT->getParent(),
-                                    dstLocator, /*isTypeResolution=*/false)
-              ->reconstituteSugar(/*recursive=*/false);
-      addNewBinding(binding.withType(newType));
-    }
-
-    if (binding.Kind == BindingKind::Supertypes) {
-      // If this is a type variable representing closure result,
-      // which is on the right-side of some relational constraint
-      // let's have it try `Void` as well because there is an
-      // implicit conversion `() -> T` to `() -> Void` and this
-      // helps to avoid creating a thunk to support it.
-      if (getLocator()->isLastElement<LocatorPathElt::ClosureResult>() &&
-          binding.Kind == AllowedBindingKind::Supertypes) {
-        auto voidType = CS.getASTContext().TheEmptyTupleType;
-        addNewBinding(binding.withSameSource(voidType, BindingKind::Exact));
-      }
-
-      for (auto supertype : enumerateDirectSupertypes(type)) {
-        // If we're not allowed to try this binding, skip it.
-        if (auto simplifiedSuper = checkTypeOfBinding(TypeVar, supertype)) {
-          auto supertype = *simplifiedSuper;
-          // A key path type cannot be bound to type-erased key path variants.
-          if (TypeVar->getImpl().isKeyPathType() &&
-              isTypeErasedKeyPathType(supertype))
-            continue;
-
-          addNewBinding(binding.withType(supertype));
-        }
-      }
-    }
-  }
-
-  if (newBindings.empty()) {
-    // If key path type had contextual types, let's not attempt fallback.
-    if (TypeVar->getImpl().isKeyPathType() && !ExploredTypes.empty())
-      return false;
-
-    // Add defaultable constraints (if any).
-    for (auto *constraint : DelayedDefaults) {
-      if (constraint->getKind() == ConstraintKind::FallbackType) {
-        // If there are no other possible bindings for this variable
-        // let's default it to the fallback type, otherwise we should
-        // only attempt contextual types.
-        if (!ExploredTypes.empty())
-          continue;
-      }
-
-      addNewBinding(getDefaultBinding(constraint));
-    }
-
-    // Drop all of the default since we have converted them into bindings.
-    DelayedDefaults.clear();
-  }
-
-  if (newBindings.empty())
-    return false;
-
-  Index = 0;
-  ++NumTries;
-  Bindings = std::move(newBindings);
-  return true;
-}
-
-std::optional<std::pair<ConstraintFix *, unsigned>>
-TypeVariableBinding::fixForHole(ConstraintSystem &cs) const {
-  auto *dstLocator = TypeVar->getImpl().getLocator();
-  auto *srcLocator = Binding.getLocator();
-
-  // FIXME: This check could be turned into an assert once
-  // all code completion kinds are ported to use
-  // `TypeChecker::typeCheckForCodeCompletion` API.
-  if (cs.isForCodeCompletion()) {
-    // If the hole is originated from code completion expression
-    // let's not try to fix this, anything connected to a
-    // code completion is allowed to be a hole because presence
-    // of a code completion token makes constraint system
-    // under-constrained due to e.g. lack of expressions on the
-    // right-hand side of the token, which are required for a
-    // regular type-check.
-    if (dstLocator->directlyAt<CodeCompletionExpr>() ||
-        srcLocator->directlyAt<CodeCompletionExpr>())
-      return std::nullopt;
-  }
-
-  unsigned defaultImpact = 1;
-
-  if (auto *GP = TypeVar->getImpl().getGenericParameter()) {
-    // If it is representative for a key path root, let's emit a more
-    // specific diagnostic.
-    auto *keyPathRoot =
-        cs.isRepresentativeFor(TypeVar, ConstraintLocator::KeyPathRoot);
-    if (keyPathRoot) {
-      ConstraintFix *fix = SpecifyKeyPathRootType::create(
-          cs, keyPathRoot->getImpl().getLocator());
-      return std::make_pair(fix, defaultImpact);
-    } else {
-      auto path = dstLocator->getPath();
-      // Drop `generic parameter` locator element so that all missing
-      // generic parameters related to the same path can be coalesced later.
-      ConstraintFix *fix = DefaultGenericArgument::create(
-          cs, GP,
-          cs.getConstraintLocator(dstLocator->getAnchor(), path.drop_back()));
-      return std::make_pair(fix, defaultImpact);
-    }
-  }
-
-  if (TypeVar->getImpl().isClosureParameterType()) {
-    ConstraintFix *fix = SpecifyClosureParameterType::create(cs, dstLocator);
-    return std::make_pair(fix, defaultImpact);
-  }
-
-  if (TypeVar->getImpl().isClosureResultType()) {
-    auto *closure = castToExpr<ClosureExpr>(dstLocator->getAnchor());
-    // If the whole body is being ignored due to a pre-check failure,
-    // let's not record a fix about result type since there is
-    // just not enough context to infer it without a body.
-    auto *closureLoc = cs.getConstraintLocator(closure);
-    if (cs.hasFixFor(closureLoc, FixKind::IgnoreInvalidResultBuilderBody) ||
-        cs.hasFixFor(closureLoc, FixKind::IgnoreResultBuilderWithReturnStmts))
-      return std::nullopt;
-
-    ConstraintFix *fix = SpecifyClosureReturnType::create(cs, dstLocator);
-    return std::make_pair(fix, defaultImpact);
-  }
-
-  if (srcLocator->directlyAt<ObjectLiteralExpr>()) {
-    ConstraintFix *fix = SpecifyObjectLiteralTypeImport::create(cs, dstLocator);
-    return std::make_pair(fix, defaultImpact);
-  }
-
-  if (srcLocator->isKeyPathRoot()) {
-    // If we recorded an invalid key path fix, let's skip this specify root
-    // type fix because it wouldn't produce a useful diagnostic.
-    auto *kpLocator = cs.getConstraintLocator(srcLocator->getAnchor());
-    if (cs.hasFixFor(kpLocator, FixKind::AllowKeyPathWithoutComponents))
-      return std::nullopt;
-
-    // If key path has any invalid component, let's just skip fix because the
-    // invalid component would be already diagnosed.
-    auto keyPath = castToExpr<KeyPathExpr>(srcLocator->getAnchor());
-    if (llvm::any_of(keyPath->getComponents(),
-                     [](KeyPathExpr::Component component) {
-                       return !component.isValid();
-                     }))
-      return std::nullopt;
-
-    ConstraintFix *fix = SpecifyKeyPathRootType::create(cs, dstLocator);
-    return std::make_pair(fix, defaultImpact);
-  }
-
-  if (srcLocator->isLastElement<LocatorPathElt::PlaceholderType>()) {
-    // When a 'nil' has a placeholder as contextual type there is not enough
-    // information to resolve it, so let's record a specify contextual type for
-    // nil fix.
-    if (isExpr<NilLiteralExpr>(srcLocator->getAnchor())) {
-      ConstraintFix *fix = SpecifyContextualTypeForNil::create(cs, dstLocator);
-      return std::make_pair(fix, /*impact=*/(unsigned)10);
-    }
-
-    // If the placeholder is in an invalid position, we'll have already
-    // recorded a fix, and can skip recording another.
-    if (cs.hasFixFor(dstLocator, FixKind::IgnoreInvalidPlaceholder))
-      return std::nullopt;
-
-    ConstraintFix *fix = SpecifyTypeForPlaceholder::create(cs, srcLocator);
-    return std::make_pair(fix, defaultImpact);
-  }
-
-  if (dstLocator->directlyAt<NilLiteralExpr>()) {
-    // This is a dramatic event, it means that there is absolutely
-    // no contextual information to resolve type of `nil`.
-    ConstraintFix *fix = SpecifyContextualTypeForNil::create(cs, dstLocator);
-    return std::make_pair(fix, /*impact=*/(unsigned)10);
-  }
-
-  if (auto pattern = dstLocator->getPatternMatch()) {
-    if (dstLocator->isLastElement<LocatorPathElt::PatternDecl>()) {
-      // If this is the pattern in a for loop, and we have a mismatch of the
-      // element type, then we don't have any useful contextual information
-      // for the pattern, and can just bind to a hole without needing to penalize
-      // the solution further.
-      auto *seqLoc = cs.getConstraintLocator(
-          dstLocator->getAnchor(), ConstraintLocator::SequenceElementType);
-      if (cs.hasFixFor(seqLoc,
-                       FixKind::IgnoreCollectionElementContextualMismatch)) {
-        return std::nullopt;
-      }
-      if (dstLocator->getAnchor().isExpr(ExprKind::CodeCompletion)) {
-        // Ignore the hole if it is because the right-hand-side of the pattern
-        // match is a code completion token. Assigning a high fix score to this
-        // mismatch won't help. In fact, it can harm because we might have a
-        // different exploration path in the constraint system that gives up
-        // earlier (eg. because code completion is in a closure that doesn't
-        // match the expected parameter of a function call) and might thus get a
-        // better score, despite not having any information about the code
-        // completion token at all.
-        return std::nullopt;
-      }
-      // Not being able to infer the type of a variable in a pattern binding
-      // decl is more dramatic than anything that could happen inside the
-      // expression because we want to preferrably point the diagnostic to a
-      // part of the expression that caused us to be unable to infer the
-      // variable's type.
-      ConstraintFix *fix =
-          IgnoreUnresolvedPatternVar::create(cs, pattern.get(), dstLocator);
-      return std::make_pair(fix, /*impact=*/(unsigned)100);
-    }
-  }
-
-  if (srcLocator->isLastElement<LocatorPathElt::MemberRefBase>()) {
-    auto *baseExpr = castToExpr<UnresolvedMemberExpr>(srcLocator->getAnchor());
-    ConstraintFix *fix = SpecifyBaseTypeForContextualMember::create(
-        cs, baseExpr->getName(), srcLocator);
-    return std::make_pair(fix, defaultImpact);
-  }
-
-  if (dstLocator->isLastElement<LocatorPathElt::PackElement>()) {
-    // A hole appears as an element of generic pack params
-    ConstraintFix *Fix = SpecifyPackElementType::create(cs, dstLocator);
-    return std::make_pair(Fix, defaultImpact);
-  }
-
-  return std::nullopt;
-}
-
-static bool shouldIgnoreHoleForCodeCompletion(ConstraintSystem &cs,
-                                              TypeVariableType *typeVar,
-                                              ConstraintLocator *srcLocator) {
-  if (!cs.isForCodeCompletion())
-    return false;
-  
-  // Don't penalize solutions with unresolved generics.
-  if (typeVar->getImpl().getGenericParameter())
-    return true;
-
-  // Don't penalize solutions if we couldn't determine the type of the code
-  // completion token. We still want to examine the surrounding types in
-  // that case.
-  if (typeVar->getImpl().isCodeCompletionToken())
-    return true;
-
-  // When doing completion in a result builder, we avoid solving unrelated
-  // expressions by replacing them with unbound placeholder variables.
-  // As such, we need to avoid penalizing holes for references to
-  // placeholder variables.
-  if (srcLocator->isLastElement<LocatorPathElt::PlaceholderType>()) {
-    if (auto *DRE = getAsExpr<DeclRefExpr>(srcLocator->getAnchor())) {
-      if (auto *VD = dyn_cast_or_null<VarDecl>(DRE->getDecl())) {
-        if (auto *PBD = VD->getParentPatternBinding()) {
-          if (isPlaceholderVar(PBD))
-            return true;
-        }
-      }
-    }
-  }
-  
-  // Don't penalize solutions with holes due to missing arguments after the
-  // code completion position.
-  auto argLoc = srcLocator->findLast<LocatorPathElt::SynthesizedArgument>();
-  if (argLoc && argLoc->isAfterCodeCompletionLoc())
-    return true;
-
-  // Don't penalize solutions that have holes for ignored arguments.
-  if (cs.hasArgumentsIgnoredForCodeCompletion()) {
-    // Avoid simplifying the locator if the constraint system didn't ignore
-    // any arguments.
-    auto argExpr = simplifyLocatorToAnchor(typeVar->getImpl().getLocator());
-    if (cs.isArgumentIgnoredForCodeCompletion(argExpr.dyn_cast<Expr *>())) {
-      return true;
-    }
-  }
-  return false;
-}
-
-bool TypeVariableBinding::attempt(ConstraintSystem &cs) const {
-  auto type = Binding.BindingType;
-  auto *srcLocator = Binding.getLocator();
-  auto *dstLocator = TypeVar->getImpl().getLocator();
-
-  if (Binding.hasDefaultedLiteralProtocol()) {
-    type = cs.replaceInferableTypesWithTypeVars(type, dstLocator);
-    type = type->reconstituteSugar(/*recursive=*/false);
-  }
-
-  // If type variable has been marked as a possible hole due to
-  // e.g. reference to a missing member. Let's propagate that
-  // information to the object type of the optional type it's
-  // about to be bound to.
-  //
-  // In some situations like pattern bindings e.g. `if let x = base?.member`
-  // - if `member` doesn't exist, `x` cannot be determined either, which
-  // leaves `OptionalEvaluationExpr` representing outer type of `base?.member`
-  // without any contextual information, so even though `x` would get
-  // bound to result type of the chain, underlying type variable wouldn't
-  // be resolved, so we need to propagate holes up the conversion chain.
-  // Also propagate in code completion mode because in some cases code
-  // completion relies on type variable being a potential hole.
-  if (TypeVar->getImpl().canBindToHole()) {
-    if (srcLocator->directlyAt<OptionalEvaluationExpr>() ||
-        cs.isForCodeCompletion()) {
-      if (auto objectTy = type->getOptionalObjectType()) {
-        if (auto *typeVar = objectTy->getAs<TypeVariableType>()) {
-          cs.recordPotentialHole(typeVar);
-        }
-      }
-    }
-  }
-
-  ConstraintSystem::TypeMatchOptions options;
-
-  options |= ConstraintSystem::TMF_GenerateConstraints;
-  options |= ConstraintSystem::TMF_BindingTypeVariable;
-
-  auto result =
-      cs.matchTypes(TypeVar, type, ConstraintKind::Bind, options, srcLocator);
-
-  if (result.isFailure()) {
-    if (cs.isDebugMode()) {
-      PrintOptions PO;
-      PO.PrintTypesForDebugging = true;
-
-      llvm::errs().indent(cs.solverState->getCurrentIndent())
-          << "(failed to establish binding " << TypeVar->getString(PO)
-          << " := " << type->getString(PO) << ")\n";
-    }
-    return false;
-  }
-
-  auto reportHole = [&]() {
-    if (shouldIgnoreHoleForCodeCompletion(cs, TypeVar, srcLocator))
-      return false;
-    
-    // Reflect in the score that this type variable couldn't be
-    // resolved and had to be bound to a placeholder "hole" type.
-    cs.increaseScore(SK_Hole, srcLocator);
-
-    if (auto fix = fixForHole(cs)) {
-      if (cs.recordFix(/*fix=*/fix->first, /*impact=*/fix->second))
-        return true;
-    }
-    return false;
-  };
-
-  // If this was from a defaultable binding note that.
-  if (Binding.isDefaultableBinding()) {
-    cs.recordDefaultedConstraint(srcLocator);
-
-    // Fail if hole reporting fails.
-    if (type->isPlaceholder() && reportHole())
-      return false;
-  }
-
-  if (cs.simplify())
-    return false;
-
-  // If all of the re-activated constraints where simplified,
-  // let's notify binding inference about the fact that type
-  // variable has been bound successfully.
-  cs.getConstraintGraph().introduceToInference(TypeVar, type);
-
-  return true;
 }

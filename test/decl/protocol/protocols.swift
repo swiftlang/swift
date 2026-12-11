@@ -1,10 +1,11 @@
-// RUN: %target-typecheck-verify-swift -enable-objc-interop
+// RUN: %target-typecheck-verify-swift -enable-objc-interop -verify-additional-prefix swift%language_mode-
+// RUN: %target-typecheck-verify-swift -enable-objc-interop -language-mode 4 -verify-additional-prefix swift4-
 
 protocol EmptyProtocol { }
 
 protocol DefinitionsInProtocols {
   init() {} // expected-error {{protocol initializers must not have bodies}}
-  deinit {} // expected-error {{deinitializers may only be declared within a class, actor, or noncopyable type}}
+  deinit {} // expected-error {{deinitializers may only be declared within a class, actor, or non-'Copyable' type}}
 }
 
 // Protocol decl.
@@ -111,10 +112,12 @@ struct DoesNotConform : Up {
 
 // Circular protocols
 
-protocol CircleStart : CircleEnd { func circle_start() } // expected-error 2 {{protocol 'CircleStart' refines itself}}
+protocol CircleStart : CircleEnd { func circle_start() } // expected-error {{protocol 'CircleStart' refines itself}}
+// expected-note@-1 {{through protocol 'CircleStart' declared here}}
 protocol CircleMiddle : CircleStart { func circle_middle() }
-// expected-note@-1 2 {{protocol 'CircleMiddle' declared here}}
-protocol CircleEnd : CircleMiddle { func circle_end()} // expected-note 2 {{protocol 'CircleEnd' declared here}}
+// expected-note@-1 2 {{through protocol 'CircleMiddle' declared here}}
+protocol CircleEnd : CircleMiddle { func circle_end()} // expected-error {{protocol 'CircleEnd' refines itself}}
+// expected-note@-1 {{through protocol 'CircleEnd' declared here}}
 
 protocol CircleEntry : CircleTrivial { }
 protocol CircleTrivial : CircleTrivial { } // expected-error {{protocol 'CircleTrivial' refines itself}}
@@ -340,7 +343,7 @@ extension Int : IndexValue {}
 // Class protocols
 //===----------------------------------------------------------------------===//
 
-protocol IntrusiveListNode : class {
+protocol IntrusiveListNode : AnyObject {
   var next : Self { get }
 }
 
@@ -401,7 +404,7 @@ struct StructDNode : IntrusiveDListNode { // expected-error{{non-class type 'Str
 @objc protocol ObjCProtocol {
   func foo() // expected-note{{protocol requires function 'foo()' with type '() -> ()'}}
 }
-protocol NonObjCProtocol : class { //expected-note{{protocol 'NonObjCProtocol' declared here}}
+protocol NonObjCProtocol : AnyObject { //expected-note{{protocol 'NonObjCProtocol' declared here}}
   func bar()
 }
 
@@ -445,7 +448,8 @@ protocol ShouldntCrash {
 
 // rdar://problem/18168866
 protocol FirstProtocol {
-    // expected-warning@+1 {{'weak' cannot be applied to a property declaration in a protocol; this is an error in the Swift 5 language mode}}
+    // expected-swift5-error@+2 {{'weak' cannot be applied to a property declaration in a protocol}}
+    // expected-swift4-warning@+1 {{'weak' cannot be applied to a property declaration in a protocol; this is an error in the Swift 5 language mode}}
     weak var delegate : SecondProtocol? { get } // expected-error{{'weak' must not be applied to non-class-bound 'any SecondProtocol'; consider adding a protocol conformance that has a class bound}}
 }
 

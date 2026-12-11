@@ -13,7 +13,7 @@
 //===--- Compiler conversion/casting entry points for Set<Element> --------===//
 
 extension Set {
-  @_alwaysEmitIntoClient @inlinable // Introduced in 5.1
+  @export(implementation) // Introduced in 5.1
   @inline(__always)
   internal init?<C: Collection>(
     _mapping source: C,
@@ -53,6 +53,22 @@ public func _setUpCast<DerivedValue, BaseValue>(
     allowingDuplicates: (BaseValue.self == String.self)
   ) { member in
     (member as! BaseValue)
+  }!
+}
+
+@_alwaysEmitIntoClient
+public func _setWitnessCast<SourceElement, TargetElement>(
+  _ source: Set<SourceElement>,
+  _ witness: (SourceElement) -> TargetElement
+) -> Set<TargetElement> {
+  return Set(
+    _mapping: source,
+    // String and NSString have different concepts of equality, so Set<NSString>
+    // may generate key collisions when "upcasted" to Set<String>.
+    // See rdar://problem/35995647
+    allowingDuplicates: (TargetElement.self == String.self)
+  ) { member in
+    witness(member)
   }!
 }
 

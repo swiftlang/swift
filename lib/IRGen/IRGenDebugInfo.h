@@ -38,21 +38,20 @@ class IRBuilder;
 class IRGenFunction;
 class IRGenModule;
 
-enum IndirectionKind {
-  DirectValue,
-  IndirectValue,
-  CoroDirectValue,
-  CoroIndirectValue
-};
 enum ArtificialKind : bool { RealValue = false, ArtificialValue = true };
 
-/// Used to signal to emitDbgIntrinsic that we actually want to emit dbg.declare
-/// instead of dbg.value + op_deref. By default, we now emit dbg.value instead of
-/// dbg.declare for normal variables. This is not true for metadata which
-/// truly are function wide and should be llvm.dbg.declare.
-enum class AddrDbgInstrKind : bool {
+/// Used to signal to emitDbgIntrinsic which kind of debug intrinsic to emit.
+/// - DbgDeclare: llvm.dbg.declare (variable lives at this address for its
+///   entire lifetime). The leading DW_OP_deref is stripped because declare
+///   implicitly provides one level of indirection.
+/// - DbgValue: llvm.dbg.value (expression evaluated as-is; all derefs are
+///   explicit).
+/// - DbgDeclareValue: llvm.dbg.declare_value (coro context variant). The
+///   leading DW_OP_deref is stripped like DbgDeclare.
+enum class AddrDbgInstrKind : uint8_t {
   DbgDeclare,
-  DbgValueDeref,
+  DbgValue,
+  DbgDeclareValue,
 };
 
 /// Helper object that keeps track of the current CompileUnit, File,
@@ -64,7 +63,8 @@ public:
   createIRGenDebugInfo(const IRGenOptions &Opts, ClangImporter &CI,
                        IRGenModule &IGM, llvm::Module &M,
                        StringRef MainOutputFilenameForDebugInfo,
-                       StringRef PrivateDiscriminator);
+                       StringRef PrivateDiscriminator,
+                       StringRef CacheKeyForJob);
   virtual ~IRGenDebugInfo();
 
   /// Finalize the llvm::DIBuilder owned by this object.
@@ -155,14 +155,12 @@ public:
                             llvm::Function *Fn,
                             StringRef outlinedFromName);
 
-  /// Emit a dbg.declare intrinsic at the current insertion point and
-  /// the Builder's current debug location.
+  /// Emit a dbg.declare intrinsic at the current insertion point. The record
+  /// gets the scope and location of \p VarInfo, which must have a scope.
   void emitVariableDeclaration(IRBuilder &Builder,
                                ArrayRef<llvm::Value *> Storage,
-                               DebugTypeInfo Ty, const SILDebugScope *DS,
-                               std::optional<SILLocation> VarLoc,
-                               SILDebugVariable VarInfo,
-                               IndirectionKind Indirection = DirectValue,
+                               DebugTypeInfo Ty, SILDebugVariable VarInfo,
+                               bool InCoroContext = false,
                                ArtificialKind Artificial = RealValue,
                                AddrDbgInstrKind = AddrDbgInstrKind::DbgDeclare);
 
@@ -192,6 +190,14 @@ public:
   /// more parameter / type packs.
   void emitPackCountParameter(IRGenFunction &IGF, llvm::Value *Metadata,
                               SILDebugVariable VarInfo);
+
+  /// Emit and retain complete debug info for a type that is only ever used as
+  /// the payload of an existential.
+  ///
+  /// Debug info is otherwise only emitted for types that some variable or
+  /// parameter has, so a type that appears solely inside an existential gets
+  /// none.
+  void emitExistentialPayloadType(swift::Type Ty);
 
   /// Return the DIBuilder.
   llvm::DIBuilder &getBuilder();

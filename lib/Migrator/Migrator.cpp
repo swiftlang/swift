@@ -10,7 +10,6 @@
 //===----------------------------------------------------------------------===//
 
 #include "Diff.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Frontend/Frontend.h"
 #include "swift/Migrator/ASTMigratorPass.h"
 #include "swift/Migrator/EditorAdapter.h"
@@ -21,9 +20,10 @@
 #include "clang/Basic/FileManager.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/Edit/EditedSource.h"
-#include "clang/Rewrite/Core/RewriteBuffer.h"
+#include "llvm/ADT/RewriteBuffer.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/IOSandbox.h"
 
 using namespace swift;
 using namespace swift::migrator;
@@ -32,6 +32,11 @@ bool migrator::updateCodeAndEmitRemapIfNeeded(CompilerInstance *Instance) {
   const auto &Invocation = Instance->getInvocation();
   if (!Invocation.getMigratorOptions().shouldRunMigrator())
     return false;
+
+  // The migrator is legacy code that accesses the file system directly instead
+  // of through the virtual file system and output backend, so it is not
+  // sandboxed.
+  auto BypassSandbox = llvm::sys::sandbox::scopedDisable();
 
   // Delete the remap file, in case someone is re-running the Migrator. If the
   // file fails to compile and we don't get a chance to overwrite it, the old
@@ -191,11 +196,11 @@ bool Migrator::performSyntacticPasses(SyntacticPassOptions Opts) {
   llvm::IntrusiveRefCntPtr<clang::DiagnosticIDs> DummyClangDiagIDs {
     new clang::DiagnosticIDs()
   };
-  auto ClangDiags =
-    std::make_unique<clang::DiagnosticsEngine>(DummyClangDiagIDs,
-                                                new clang::DiagnosticOptions,
-                                                new clang::DiagnosticConsumer(),
-                                                /*ShouldOwnClient=*/true);
+
+  clang::DiagnosticOptions diagOpts;
+  auto ClangDiags = std::make_unique<clang::DiagnosticsEngine>(
+      DummyClangDiagIDs, diagOpts, new clang::DiagnosticConsumer(),
+      /*ShouldOwnClient=*/true);
 
   clang::SourceManager ClangSourceManager { *ClangDiags, ClangFileManager };
   clang::LangOptions ClangLangOpts;

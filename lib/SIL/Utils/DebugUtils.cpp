@@ -11,11 +11,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift/SIL/DebugUtils.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/STLExtras.h"
 #include "swift/SIL/SILArgument.h"
 #include "swift/SIL/SILInstruction.h"
-#include "llvm/ADT/PointerIntPair.h"
 #include "llvm/ADT/SmallPtrSet.h"
 
 using namespace swift;
@@ -26,7 +23,7 @@ bool swift::hasNonTrivialNonDebugTransitiveUsers(
   llvm::SmallPtrSet<SILInstruction *, 8> SeenInsts;
 
   // Initialize our worklist.
-  if (auto *A = V.dyn_cast<SILArgument *>()) {
+  if (auto *A = dyn_cast<SILArgument *>(V)) {
     for (Operand *Op : getNonDebugUses(SILValue(A))) {
       auto *User = Op->getUser();
       if (!SeenInsts.insert(User).second)
@@ -34,7 +31,7 @@ bool swift::hasNonTrivialNonDebugTransitiveUsers(
       Worklist.push_back(User);
     }
   } else {
-    auto *I = V.get<SILInstruction *>();
+    auto *I = cast<SILInstruction *>(V);
     SeenInsts.insert(I);
     Worklist.push_back(I);
   }

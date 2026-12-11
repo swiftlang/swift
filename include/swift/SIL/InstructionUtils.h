@@ -13,6 +13,7 @@
 #ifndef SWIFT_SIL_INSTRUCTIONUTILS_H
 #define SWIFT_SIL_INSTRUCTIONUTILS_H
 
+#include "swift/SIL/NodeBits.h"
 #include "swift/SIL/InstWrappers.h"
 #include "swift/SIL/RuntimeEffect.h"
 #include "swift/SIL/SILModule.h"
@@ -40,6 +41,8 @@ SILValue stripCastsWithoutMarkDependence(SILValue V);
 /// Return the underlying SILValue after looking through all copy_value and
 /// begin_borrow instructions.
 SILValue lookThroughOwnershipInsts(SILValue v);
+
+SILValue lookThroughMoveOnlyCheckerPattern(SILValue value);
 
 /// Reverse of lookThroughOwnershipInsts.
 ///
@@ -158,10 +161,6 @@ bool isInstrumentation(SILInstruction *Instruction);
 /// argument of the partial apply if it is.
 SILValue isPartialApplyOfReabstractionThunk(PartialApplyInst *PAI);
 
-/// Returns true if \p PAI is only used by an assign_by_wrapper instruction as
-/// init or set function.
-bool onlyUsedByAssignByWrapper(PartialApplyInst *PAI);
-
 /// Returns true if \p PAI is only used by an \c assign_or_init
 /// instruction as init or set function.
 bool onlyUsedByAssignOrInit(PartialApplyInst *PAI);
@@ -178,6 +177,32 @@ RuntimeEffect getRuntimeEffect(SILInstruction *inst, SILType &impactType);
 /// If V is a function closure, return the reaching set of partial_apply's.
 void findClosuresForFunctionValue(SILValue V,
                                   TinyPtrVector<PartialApplyInst *> &results);
+
+/// Return true if this function is known to be non-escaping.
+///
+/// This must only return true if the closure was also deemed non-escaping in
+/// Sema, or if MandatoryAllocBoxToStack proved that the closure does not escape
+/// when it promoted a box that the closure captures.
+///
+/// This must always return true for any closure with @inout_aliasable parameter
+/// conventions, because passes like AccessEnforcementSelection assume that
+/// convention only applies to non-escaping closures.
+///
+/// This may conservatively return false for any non-escaping closures that
+/// don't happen to use @inout_aliasable.
+bool isNonEscapingClosure(CanSILFunctionType funcTy);
+
+/// Like findClosuresForFunctionValue, but only return the closures that are
+/// non-escaping, either because \p V has a @noescape function type, or because
+/// the closure has an @inout_aliasable capture (isNonEscapingClosure). The
+/// closure stored in an escaping block can't be found, so none is returned for
+/// it. An escaping closure is only returned if its function is a specialization
+/// created by AllocBoxToStack, because it was formed from a promoted box. An
+/// invalid escaping capture of an inout parameter is not returned.
+///
+/// \p V may be a function type or an Optional function type.
+void findNonEscapingClosuresForFunctionValue(
+    SILValue V, TinyPtrVector<PartialApplyInst *> &results);
 
 /// Given a polymorphic builtin \p bi that may be generic and thus have in/out
 /// params, stash all of the information needed for either specializing while
@@ -240,6 +265,15 @@ bool visitExplodedTupleValue(SILValue value,
 
 std::pair<SILFunction *, SILWitnessTable *>
 lookUpFunctionInWitnessTable(WitnessMethodInst *wmi, SILModule::LinkingMode linkingMode);
+
+/// The maximum number of fields of an aggregate which is still expanded into
+/// element-wise operations.
+///
+/// Expanding a wider aggregate costs code size: an aggregate copy or destroy
+/// which is not expanded is emitted by IRGen as a single call to an outlined
+/// helper function, whereas an expanded one becomes an operation on every
+/// single field. It also increases register pressure.
+constexpr unsigned MaxNumFieldsToExpand = 6;
 
 /// True if a type can be expanded without a significant increase to code size.
 ///

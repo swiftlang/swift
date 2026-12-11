@@ -1,10 +1,6 @@
 
 // REQUIRES: no_asan
 
-// https://github.com/apple/swift/issues/55339
-// XFAIL: OS=openbsd
-// UNSUPPORTED: OS=linux-android, OS=linux-androideabi
-
 // RUN: %empty-directory(%t)
 // RUN: %target-build-swift %s -emit-module -emit-library -module-name capture_descriptors -o %t/capture_descriptors%{target-shared-library-suffix} -L%t/../../.. -lBlocksRuntime
 // RUN: %target-swift-reflection-dump %t/capture_descriptors%{target-shared-library-suffix} | %FileCheck %s
@@ -294,6 +290,26 @@ bb0(%thin: $@convention(thin) () -> (), %c: $@convention(c) () -> (), %block: @o
 // CHECK-NEXT:     (tuple))
 // CHECK-NEXT: - Metadata sources:
 
+sil [ossa] @com_method_callee : $@convention(thin) (@convention(com_method) (Builtin.RawPointer) -> ()) -> () {
+bb0(%com_method : $@convention(com_method) (Builtin.RawPointer) -> ()):
+  %t = tuple ()
+  return %t : $()
+}
+
+sil [ossa] @com_method_caller : $@convention(thin) (@convention(com_method) (Builtin.RawPointer) -> ()) -> @owned @callee_guaranteed () -> () {
+bb0(%com_method : $@convention(com_method) (Builtin.RawPointer) -> ()):
+  %f = function_ref @com_method_callee : $@convention(thin) (@convention(com_method) (Builtin.RawPointer) -> ()) -> ()
+  %result = partial_apply [callee_guaranteed] %f(%com_method) : $@convention(thin) (@convention(com_method) (Builtin.RawPointer) -> ()) -> ()
+  return %result : $@callee_guaranteed () -> ()
+}
+
+// CHECK:      - Capture types:
+// CHECK-NEXT: (function convention=c
+// CHECK-NEXT:   (parameters)
+// CHECK-NEXT:   (result
+// CHECK-NEXT:     (tuple))
+// CHECK-NEXT: - Metadata sources:
+
 // Capturing opened existentials
 //
 // Not supported yet -- make sure we bail out instead of crashing.
@@ -309,9 +325,9 @@ bb0(%0 : $*P):
 
 sil [ossa] @existential_caller : $@convention(thin) (@in P) -> () {
 bb0(%0 : $*P):
-  %payload = open_existential_addr immutable_access %0 : $*P to $*@opened("2D7A8F84-2973-11E7-838D-34363BD08DA0", P) Self
+  %payload = open_existential_addr immutable_access %0 : $*P to $*@opened(1, P) Self
   %f = function_ref @existential_callee : $@convention(thin) <τ_0_0 where τ_0_0 : P> () -> @out P
-  %result = partial_apply [callee_guaranteed] %f<@opened("2D7A8F84-2973-11E7-838D-34363BD08DA0", P) Self>() : $@convention(thin) <τ_0_0 where τ_0_0 : P> () -> @out P
+  %result = partial_apply [callee_guaranteed] %f<@opened(1, P) Self>() : $@convention(thin) <τ_0_0 where τ_0_0 : P> () -> @out P
   destroy_value %result : $@callee_guaranteed () -> @out P
   destroy_addr %0 : $*P
   %tuple = tuple ()

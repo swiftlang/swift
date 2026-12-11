@@ -46,9 +46,18 @@ func getSingleSourceLibraries(subDirectory: String) -> [String] {
 
 var singleSourceLibraryDirs: [String] = []
 singleSourceLibraryDirs.append("single-source")
+singleSourceLibraryDirs.append("single-source/Concurrency")
 
-var singleSourceLibraries: [String] = singleSourceLibraryDirs.flatMap {
-  getSingleSourceLibraries(subDirectory: $0)
+var singleSourceLibraryPaths: [String: String] = [:]
+var singleSourceLibraries: [String] = singleSourceLibraryDirs.flatMap { dir -> [String] in
+  let names = getSingleSourceLibraries(subDirectory: dir)
+  for name in names {
+    if let existingDir = singleSourceLibraryPaths[name] {
+      fatalError("Duplicate benchmark name '\(name)' found in both '\(existingDir)' and '\(dir)'; benchmark names must be unique")
+    }
+    singleSourceLibraryPaths[name] = dir
+  }
+  return names
 }
 
 var cxxSingleSourceLibraryDirs: [String] = ["cxx-source"]
@@ -127,9 +136,8 @@ targets.append(
     dependencies: swiftBenchDeps,
     path: "utils",
     sources: ["main.swift"],
-    swiftSettings: [.interoperabilityMode(.Cxx),
-                    .unsafeFlags(["-I",
-                                  "utils/CxxTests"])]))
+    cxxSettings: [.headerSearchPath("../utils/CxxTests")],
+    swiftSettings: [.interoperabilityMode(.Cxx)]))
 
 #if os(macOS) || os(iOS) || os(watchOS) || os(tvOS)
 targets.append(
@@ -144,18 +152,19 @@ singleSourceDeps.append(.target(name: "ObjectiveCTests"))
 #endif
 
 targets += singleSourceLibraries.map { name in
+  let path = singleSourceLibraryPaths[name]!
   if name == "ObjectiveCNoBridgingStubs" {
     return .target(
       name: name,
       dependencies: singleSourceDeps,
-      path: "single-source",
+      path: path,
       sources: ["\(name).swift"],
       swiftSettings: [.unsafeFlags(["-Xfrontend",
                                     "-disable-swift-bridge-attr"])])
   }
   return .target(name: name,
       dependencies: singleSourceDeps,
-      path: "single-source",
+      path: path,
       sources: ["\(name).swift"])
 }
 
@@ -165,10 +174,9 @@ targets += cxxSingleSourceLibraries.map { name in
     dependencies: singleSourceDeps,
     path: "cxx-source",
     sources: ["\(name).swift"],
+    cxxSettings: [.headerSearchPath("../utils/CxxTests")],
     swiftSettings: [.interoperabilityMode(.Cxx),
-                    .unsafeFlags(["-I",
-                                  "utils/CxxTests",
-                                  // FIXME: https://github.com/apple/swift/issues/61453
+                    .unsafeFlags([// FIXME: https://github.com/apple/swift/issues/61453
                                   "-Xfrontend", "-validate-tbd-against-ir=none"])])
 }
 
@@ -178,17 +186,22 @@ targets += multiSourceLibraries.map { lib in
     dependencies: [
       .target(name: "TestsUtils")
     ],
-    path: lib.parentSubDir)
+    path: "\(lib.parentSubDir)/\(lib.name)")
 }
 
 //===---
 // Top Level Definition
 //
 
-let p = Package(
+var p = Package(
   name: "swiftbench",
   products: products,
   targets: targets,
   swiftLanguageVersions: [.v4],
   cxxLanguageStandard: .cxx20
 )
+
+// Let's build for Swift 5.5-aligned runtimes.
+#if os(macOS) || os(iOS) || os(watchOS) || os(tvOS)
+p.platforms = [.macOS(.v12), .iOS(.v15), .watchOS(.v8), .tvOS(.v15)]
+#endif

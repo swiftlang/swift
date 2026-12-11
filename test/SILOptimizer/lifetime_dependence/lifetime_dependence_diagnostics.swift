@@ -3,8 +3,12 @@
 // RUN:   -module-name test \
 // RUN:   -enable-experimental-feature Lifetimes \
 // RUN:   2>&1 | %FileCheck %s
+// RUN: %target-swift-frontend -enable-lifetime-resolution %s -Xllvm -sil-print-types -emit-sil \
+// RUN:   -sil-verify-all \
+// RUN:   -module-name test \
+// RUN:   -enable-experimental-feature Lifetimes \
+// RUN:   2>&1 | %FileCheck %s
 
-// REQUIRES: swift_in_compiler
 // REQUIRES: swift_feature_Lifetimes
 
 struct BV : ~Escapable {
@@ -30,7 +34,7 @@ public struct NEInt: ~Escapable {
   var i: Int
 
   // Test yielding an address.
-  // CHECK-LABEL: sil hidden @$s4test5NEIntV5iprop{{.*}}vM : $@yield_once @convention(method) (@inout NEInt) -> @lifetime(borrow 0) @yields @inout NEInt
+  // CHECK-LABEL: sil hidden @$s4test5NEIntV5iprop{{.*}}vM : $@yield_once @convention(method) (@lifetime(copy 0) @inout NEInt) -> @lifetime(borrow 0) @yields @inout NEInt
   // CHECK: bb0(%0 : $*NEInt):
   // CHECK: [[A:%.*]] = begin_access [modify] [static] %0 : $*NEInt
   // CHECK: yield [[A]] : $*NEInt, resume bb1, unwind bb2
@@ -59,6 +63,8 @@ extension NEOptional where Wrapped: ~Escapable {
   @_lifetime(copy some)
   public init(_ some: consuming Wrapped) { self = .some(some) }
 }
+
+extension NEOptional: Escapable where Wrapped: Escapable {}
 
 func takeClosure(_: () -> ()) {}
 

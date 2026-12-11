@@ -1,6 +1,6 @@
-// RUN: %target-sil-opt -sil-print-types -enable-sil-verify-all %s -mandatory-performance-optimizations | %FileCheck %s
+// RUN: %target-sil-opt -sil-print-types -enable-sil-verify-all %s -mandatory-performance-optimizations -enable-experimental-feature Lifetimes | %FileCheck %s
 
-// REQUIRES: swift_in_compiler
+// REQUIRES: swift_feature_Lifetimes
 
 sil_stage canonical
 
@@ -8,8 +8,24 @@ import Builtin
 import Swift
 import SwiftShims
 
+struct NonTrivialStruct {
+  var s: String
+}
+
+struct S6: ~Copyable {
+  deinit
+}
+
+class C {}
+
+struct A {}
+struct B {}
+struct D {}
+struct E {}
+
 sil_global [let] @g1 : $Int32
 sil_global [let] @g2 : $Int32
+sil_global [let] @g3 : $Int32
 
 sil @paable : $@convention(thin) (Builtin.Int64) -> ()
 sil @moved_pai_callee : $@convention(thin) (@inout_aliasable Builtin.Int64) -> ()
@@ -78,7 +94,7 @@ bb0:
 sil [no_allocation] [ossa] @deserialize_and_inline_after_devirtualize : $@convention(thin) (@in Int) -> () {
 bb0(%0 : $*Int):
   %1 = metatype $@thick Int.Type
-  %2 = witness_method $Int, #Comparable."<" : <Self where Self : Comparable> (Self.Type) -> (Self, Self) -> Bool : $@convention(witness_method: Comparable) <τ_0_0 where τ_0_0 : Comparable> (@in_guaranteed τ_0_0, @in_guaranteed τ_0_0, @thick τ_0_0.Type) -> Bool
+  %2 = witness_method $Int, #Comparable."<" : <Self where Self : Comparable, Self : ~Copyable, Self : ~Escapable> (Self.Type) -> (borrowing Self, borrowing Self) -> Bool : $@convention(witness_method: Comparable) <τ_0_0 where τ_0_0 : Comparable> (@in_guaranteed τ_0_0, @in_guaranteed τ_0_0, @thick τ_0_0.Type) -> Bool
   %3 = apply %2<Int>(%0, %0, %1) : $@convention(witness_method: Comparable) <τ_0_0 where τ_0_0 : Comparable> (@in_guaranteed τ_0_0, @in_guaranteed τ_0_0, @thick τ_0_0.Type) -> Bool
   %4 = tuple()
   return %4 : $()
@@ -100,7 +116,7 @@ bb0(%0 : $Builtin.Int32):
 
 // CHECK-LABEL: sil [no_allocation] [perf_constraint] [ossa] @dead_metatype :
 // CHECK-NOT:     metatype
-// CHECK-NOT:     debug_value
+// CHECK:         debug_value undef : $@thick Int.Type
 // CHECK:       } // end sil function 'dead_metatype'
 sil [no_allocation] [ossa] @dead_metatype : $@convention(thin) () -> () {
 bb0:
@@ -118,7 +134,7 @@ bb0(%0 : $*Int, %1 : $*Int, %2 : $@thick Int.Type):
 
 sil_witness_table public_external [serialized] Int: Comparable module Swift {
   base_protocol Equatable: Int: Equatable module Swift
-  method #Comparable."<": <Self where Self : Comparable> (Self.Type) -> (Self, Self) -> Bool : @$sSiSLsSL1loiySbx_xtFZTW
+  method #Comparable."<": <Self where Self : Comparable, Self : ~Copyable, Self : ~Escapable> (Self.Type) -> (borrowing Self, borrowing Self) -> Bool : @$sSiSLsSL1loiySbx_xtFZTW
 }
 
 sil [ossa] @get_int_value : $@convention(thin) () -> Int32 {
@@ -154,6 +170,25 @@ bb0:
   store %3 to [trivial] %1 : $*Int32
   %6 = tuple ()
   return %6 : $()
+}
+
+// CHECK-LABEL: sil [global_init_once_fn] [no_locks] [perf_constraint] [ossa] @remove_loads_and_stores_in_globalinit :
+// CHECK-NOT:     store
+// CHECK:         debug_step
+// CHECK-NOT:     load
+// CHECK:       } // end sil function 'remove_loads_and_stores_in_globalinit'
+sil [global_init_once_fn] [no_locks] [ossa] @remove_loads_and_stores_in_globalinit : $@convention(c) () -> () {
+bb0:
+  alloc_global @g3
+  %1 = global_addr @g3 : $*Int32
+  %2 = integer_literal $Builtin.Int32, 10
+  %3 = struct $Int32 (%2)
+  store %3 to [trivial] %1
+  debug_step
+  %6 = load [trivial] %1
+  store %6 to [trivial] %1
+  %r = tuple ()
+  return %r
 }
 
 // Check that we don't crash on global init-once declarations.
@@ -202,6 +237,527 @@ bb3:
   return %1 : $Int32
 }
 
+sil [ossa] @generic_no_return : $@convention(thin) <T> () -> @out T {
+bb0(%0 : $*T):
+  unreachable
+}
+
+// CHECK-LABEL: sil [no_allocation] [perf_constraint] [ossa] @specialize_no_return :
+// CHECK:          destroy_value [dead_end] %0
+// CHECK-NEXT:     unreachable
+// CHECK:       } // end sil function 'specialize_no_return'
+sil [ossa] [no_allocation] @specialize_no_return : $@convention(thin) (@owned C) -> () {
+bb0(%0 : @owned $C):
+  %1 = alloc_stack $Never
+  %4 = function_ref @generic_no_return : $@convention(thin) <T> () -> @out T
+  apply %4<Never>(%1) : $@convention(thin) <T> () -> @out T
+  apply undef<Never>(%1) : $@convention(thin) <T> () -> @out T
+  dealloc_stack %1
+  destroy_value %0
+  %19 = tuple ()
+  return %19
+}
+
+sil @createNonTrivialStruct : $@convention(thin) (Int) -> @owned NonTrivialStruct
+
+// CHECK-LABEL: sil [no_allocation] [perf_constraint] [ossa] @test_dead_alloc_elimination_with_mark_dependence :
+// CHECK-NOT:     alloc_stack
+// CHECK:       } // end sil function 'test_dead_alloc_elimination_with_mark_dependence'
+sil [ossa] [no_allocation] @test_dead_alloc_elimination_with_mark_dependence : $@convention(thin) (Int) -> () {
+bb0(%0 : $Int):
+  %1 = alloc_stack [lexical] $Int
+  store %0 to [trivial] %1
+  %4 = load [trivial] %1
+  %5 = function_ref @createNonTrivialStruct : $@convention(thin) (Int) -> @owned NonTrivialStruct
+  %6 = apply %5(%4) : $@convention(thin) (Int) -> @owned NonTrivialStruct
+  %7 = mark_dependence [nonescaping] %6 on %1
+  %9 = mark_dependence [nonescaping] %7 on %1
+  %10 = destructure_struct %9
+  destroy_value %10
+  %12 = tuple ()
+  dealloc_stack %1
+  return %12
+}
+
+// CHECK-LABEL: sil [serialized] [no_allocation] [perf_constraint] [ossa] @devirtualze_hidden_deinit :
+// CHECK:         function_ref @s6_deinit
+// CHECK-NEXT:    apply
+// CHECK:       } // end sil function 'devirtualze_hidden_deinit'
+sil [serialized] [no_allocation] [ossa] @devirtualze_hidden_deinit : $@convention(thin) (@owned S6) -> () {
+bb0(%0 : @owned $S6):
+  destroy_value %0
+  %r = tuple()
+  return %r
+}
+
+// CHECK-LABEL: sil [perf_constraint] [ossa] @s6_deinit :
+sil hidden [ossa] @s6_deinit : $@convention(method) (@owned S6) -> () {
+bb0(%0 : @owned $S6):
+  end_lifetime %0
+  %r = tuple ()
+  return %r
+}
+
+// MARK: Dynamic Pack Loop Unrolling and Optimization
+
+sil [ossa] @foo : $@convention(thin) <T> () -> ()
+
+// Only unroll a loop if it contains a dynamic_pack_index instruction that uses
+// the loop counter.
+//
+// CHECK-LABEL: sil [no_locks] [perf_constraint] [ossa] @dont_unroll_non_pack_loop :
+// CHECK:       bb0
+// CHECK:         br bb1
+// CHECK:       bb1
+// CHECK:         cond_br {{.*}}, bb3, bb2
+// CHECK:       bb2
+// CHECK:         br bb1
+// CHECK:       bb3
+// CHECK-NOT:     {{^bb}}
+// CHECK-LABEL: } // end sil function 'dont_unroll_non_pack_loop'
+sil [no_locks] [ossa] @dont_unroll_non_pack_loop : $@convention(thin) () -> () {
+bb0:
+ %0 = integer_literal $Builtin.Word, 0
+ %1 = integer_literal $Builtin.Word, 1
+ %2 = integer_literal $Builtin.Word, 2
+ %3 = integer_literal $Builtin.Int1, 1
+ br bb1(%0 : $Builtin.Word)
+
+bb1(%4 : $Builtin.Word):
+  %5 = builtin "sadd_with_overflow_Word"(%4 : $Builtin.Word, %1 : $Builtin.Word, %3 : $Builtin.Int1) : $(Builtin.Word, Builtin.Int1)
+  %6 = tuple_extract %5 : $(Builtin.Word, Builtin.Int1), 0
+  %7 = builtin "cmp_eq_Word"(%6 : $Builtin.Word, %2 : $Builtin.Word) : $Builtin.Int1
+  cond_br %7, bb3, bb2
+
+bb2:
+  br bb1(%6 : $Builtin.Word)
+
+bb3:
+ %9 = tuple()
+ return %9 : $()
+}
+
+// CHECK-LABEL: sil [no_locks] [perf_constraint] [ossa] @unroll_pack_loop :
+// CHECK:         apply {{%[0-9]+}}<B>()
+// CHECK:         apply {{%[0-9]+}}<A>()
+// CHECK-NOT:     apply
+// CHECK-LABEL: } // end sil function 'unroll_pack_loop'
+sil [no_locks] [ossa] @unroll_pack_loop : $@convention(thin) () -> () {
+bb0:
+ %0 = integer_literal $Builtin.Word, 0
+ %1 = integer_literal $Builtin.Word, 1
+ %2 = integer_literal $Builtin.Word, 2
+ %3 = integer_literal $Builtin.Int1, 1
+ br bb1(%0 : $Builtin.Word)
+
+bb1(%4 : $Builtin.Word):
+  %dpi = dynamic_pack_index %4 of $Pack{B, A, C}
+  %ope = open_pack_element %dpi of <each U> at <Pack{B, A, C}>, shape $each U, id 1
+  %foo = function_ref @foo : $@convention(thin) <T> () -> ()
+  apply %foo<@pack_element(1) each U>() : $@convention(thin) <T> () -> ()
+  %5 = builtin "sadd_with_overflow_Word"(%4 : $Builtin.Word, %1 : $Builtin.Word, %3 : $Builtin.Int1) : $(Builtin.Word, Builtin.Int1)
+  %6 = tuple_extract %5 : $(Builtin.Word, Builtin.Int1), 0
+  %7 = builtin "cmp_eq_Word"(%6 : $Builtin.Word, %2 : $Builtin.Word) : $Builtin.Int1
+  cond_br %7, bb3, bb2
+
+bb2:
+  br bb1(%6 : $Builtin.Word)
+
+bb3:
+ %9 = tuple()
+ return %9 : $()
+}
+
+// CHECK-LABEL: sil [no_locks] [perf_constraint] [ossa] @unroll_pack_loop_with_pack_pack_index :
+// CHECK:         apply {{%[0-9]+}}<B>()
+// CHECK:         apply {{%[0-9]+}}<A>()
+// CHECK-NOT:     apply
+// CHECK-LABEL: } // end sil function 'unroll_pack_loop_with_pack_pack_index'
+sil [no_locks] [ossa] @unroll_pack_loop_with_pack_pack_index : $@convention(thin) () -> () {
+bb0:
+ %0 = integer_literal $Builtin.Word, 0
+ %1 = integer_literal $Builtin.Word, 1
+ %2 = integer_literal $Builtin.Word, 2
+ %3 = integer_literal $Builtin.Int1, 1
+ br bb1(%0 : $Builtin.Word)
+
+bb1(%4 : $Builtin.Word):
+  %dpi = dynamic_pack_index %4 of $Pack{B, A, C}
+  %ppi = pack_pack_index 1, %dpi of $Pack{B, B, A, C}
+  %ope = open_pack_element %dpi of <each U> at <Pack{B, A, C}>, shape $each U, id 2
+  %foo = function_ref @foo : $@convention(thin) <T> () -> ()
+  apply %foo<@pack_element(2) each U>() : $@convention(thin) <T> () -> ()
+  %5 = builtin "sadd_with_overflow_Word"(%4 : $Builtin.Word, %1 : $Builtin.Word, %3 : $Builtin.Int1) : $(Builtin.Word, Builtin.Int1)
+  %6 = tuple_extract %5 : $(Builtin.Word, Builtin.Int1), 0
+  %7 = builtin "cmp_eq_Word"(%6 : $Builtin.Word, %2 : $Builtin.Word) : $Builtin.Int1
+  cond_br %7, bb3, bb2
+
+bb2:
+  br bb1(%6 : $Builtin.Word)
+
+bb3:
+ %9 = tuple()
+ return %9 : $()
+}
+
+// TODO: Avoid unrolling homogeneous pack loops that do not contain
+// tuple_pack_element_addr.
+//
+// CHECK-LABEL: sil [no_locks] [perf_constraint] [ossa] @unroll_homogeneous_pack_loop :
+// CHECK:         apply {{%[0-9]+}}<B>()
+// CHECK:         apply {{%[0-9]+}}<B>()
+// CHECK-NOT:     apply
+// CHECK-LABEL: } // end sil function 'unroll_homogeneous_pack_loop'
+sil [no_locks] [ossa] @unroll_homogeneous_pack_loop : $@convention(thin) () -> () {
+bb0:
+ %0 = integer_literal $Builtin.Word, 0
+ %1 = integer_literal $Builtin.Word, 1
+ %2 = integer_literal $Builtin.Word, 2
+ %3 = integer_literal $Builtin.Int1, 1
+ br bb1(%0 : $Builtin.Word)
+
+bb1(%4 : $Builtin.Word):
+  %dpi = dynamic_pack_index %4 of $Pack{B, B}
+  %ope = open_pack_element %dpi of <each U> at <Pack{B, B}>, shape $each U, id 3
+  %foo = function_ref @foo : $@convention(thin) <T> () -> ()
+  apply %foo<@pack_element(3) each U>() : $@convention(thin) <T> () -> ()
+  %5 = builtin "sadd_with_overflow_Word"(%4 : $Builtin.Word, %1 : $Builtin.Word, %3 : $Builtin.Int1) : $(Builtin.Word, Builtin.Int1)
+  %6 = tuple_extract %5 : $(Builtin.Word, Builtin.Int1), 0
+  %7 = builtin "cmp_eq_Word"(%6 : $Builtin.Word, %2 : $Builtin.Word) : $Builtin.Int1
+  cond_br %7, bb3, bb2
+
+bb2:
+  br bb1(%6 : $Builtin.Word)
+
+bb3:
+ %9 = tuple()
+ return %9 : $()
+}
+
+// CHECK-LABEL: sil [no_locks] [perf_constraint] [ossa] @unroll_homogeneous_and_heterogeneous_pack_loop :
+// CHECK:         apply {{%[0-9]+}}<B>()
+// CHECK:         apply {{%[0-9]+}}<A>()
+// CHECK:         apply {{%[0-9]+}}<B>()
+// CHECK:         apply {{%[0-9]+}}<B>()
+// CHECK-NOT:     apply
+// CHECK-LABEL: } // end sil function 'unroll_homogeneous_and_heterogeneous_pack_loop'
+sil [no_locks] [ossa] @unroll_homogeneous_and_heterogeneous_pack_loop : $@convention(thin) () -> () {
+bb0:
+ %0 = integer_literal $Builtin.Word, 0
+ %1 = integer_literal $Builtin.Word, 1
+ %2 = integer_literal $Builtin.Word, 2
+ %3 = integer_literal $Builtin.Int1, 1
+ br bb1(%0 : $Builtin.Word)
+
+bb1(%4 : $Builtin.Word):
+  %dpi = dynamic_pack_index %4 of $Pack{B, B, B}
+  %ope1 = open_pack_element %dpi of <each U> at <Pack{B, B, B}>, shape $each U, id 4
+  %foo = function_ref @foo : $@convention(thin) <T> () -> ()
+  apply %foo<@pack_element(4) each U>() : $@convention(thin) <T> () -> ()
+  %ope2 = open_pack_element %dpi of <each U> at <Pack{A, B, C}>, shape $each U, id 5
+  apply %foo<@pack_element(5) each U>() : $@convention(thin) <T> () -> ()
+  %5 = builtin "sadd_with_overflow_Word"(%4 : $Builtin.Word, %1 : $Builtin.Word, %3 : $Builtin.Int1) : $(Builtin.Word, Builtin.Int1)
+  %6 = tuple_extract %5 : $(Builtin.Word, Builtin.Int1), 0
+  %7 = builtin "cmp_eq_Word"(%6 : $Builtin.Word, %2 : $Builtin.Word) : $Builtin.Int1
+  cond_br %7, bb3, bb2
+
+bb2:
+  br bb1(%6 : $Builtin.Word)
+
+bb3:
+ %9 = tuple()
+ return %9 : $()
+}
+
+// While single-element packs are technically homogeneous, PackTypeElimination
+// currently bails out when it encounters one (rdar://190731025), so we must
+// unroll loops over them.
+//
+// CHECK-LABEL: sil [no_locks] [perf_constraint] [ossa] @unroll_single_element_pack_loop :
+// CHECK:         apply {{%[0-9]+}}<B>()
+// CHECK-NOT:     apply
+// CHECK-LABEL: } // end sil function 'unroll_single_element_pack_loop'
+sil [no_locks] [ossa] @unroll_single_element_pack_loop : $@convention(thin) () -> () {
+bb0:
+ %0 = integer_literal $Builtin.Word, 0
+ %1 = integer_literal $Builtin.Word, 1
+ %3 = integer_literal $Builtin.Int1, 1
+ br bb1(%0 : $Builtin.Word)
+
+bb1(%4 : $Builtin.Word):
+  %dpi = dynamic_pack_index %4 of $Pack{B}
+  %ope = open_pack_element %dpi of <each U> at <Pack{B}>, shape $each U, id 6
+  %foo = function_ref @foo : $@convention(thin) <T> () -> ()
+  apply %foo<@pack_element(6) each U>() : $@convention(thin) <T> () -> ()
+  %5 = builtin "sadd_with_overflow_Word"(%4 : $Builtin.Word, %1 : $Builtin.Word, %3 : $Builtin.Int1) : $(Builtin.Word, Builtin.Int1)
+  %6 = tuple_extract %5 : $(Builtin.Word, Builtin.Int1), 0
+  %7 = builtin "cmp_eq_Word"(%6 : $Builtin.Word, %1 : $Builtin.Word) : $Builtin.Int1
+  cond_br %7, bb3, bb2
+
+bb2:
+  br bb1(%6 : $Builtin.Word)
+
+bb3:
+ %9 = tuple()
+ return %9 : $()
+}
+
+
+// CHECK-LABEL:    sil [no_locks] [perf_constraint] [ossa] @unroll_many_iteration_pack_loop :
+// CHECK:            apply {{%[0-9]+}}<A>()
+// CHECK-COUNT-49:   apply {{%[0-9]+}}<B>()
+// CHECK-NOT:        apply
+// CHECK-LABEL:    } // end sil function 'unroll_many_iteration_pack_loop'
+sil [no_locks] [ossa] @unroll_many_iteration_pack_loop : $@convention(thin) () -> () {
+bb0:
+ %0 = integer_literal $Builtin.Word, 0
+ %1 = integer_literal $Builtin.Word, 1
+ %2 = integer_literal $Builtin.Word, 50
+ %3 = integer_literal $Builtin.Int1, 1
+ br bb1(%0 : $Builtin.Word)
+
+bb1(%4 : $Builtin.Word):
+  %dpi = dynamic_pack_index %4 of $Pack{A, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B}
+  %ope = open_pack_element %dpi of <each U> at <Pack{A, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B}>, shape $each U, id 7
+  %foo = function_ref @foo : $@convention(thin) <T> () -> ()
+  apply %foo<@pack_element(7) each U>() : $@convention(thin) <T> () -> ()
+  %5 = builtin "sadd_with_overflow_Word"(%4 : $Builtin.Word, %1 : $Builtin.Word, %3 : $Builtin.Int1) : $(Builtin.Word, Builtin.Int1)
+  %6 = tuple_extract %5 : $(Builtin.Word, Builtin.Int1), 0
+  %7 = builtin "cmp_eq_Word"(%6 : $Builtin.Word, %2 : $Builtin.Word) : $Builtin.Int1
+  cond_br %7, bb3, bb2
+
+bb2:
+  br bb1(%6 : $Builtin.Word)
+
+bb3:
+ %9 = tuple()
+ return %9 : $()
+}
+
+// Normal LoopUnroll only attempts to unroll the innermost loops in a nest, but
+// PackLoopUnroll must unroll pack loops, even if they contain sub-loops. In
+// this case, it also must not unroll the inner loop, which is not a pack loop.
+//
+// CHECK-LABEL: sil [no_locks] [perf_constraint] [ossa] @unroll_outer_pack_loop :
+// CHECK:         apply {{%[0-9]+}}<B>()
+// CHECK:       [[INNER1:bb[0-9]+]](
+// CHECK:         cond_br
+// CHECK:         br [[INNER1]](
+// CHECK:         apply {{%[0-9]+}}<A>()
+// CHECK:       [[INNER2:bb[0-9]+]](
+// CHECK:         cond_br
+// CHECK:         br [[INNER2]](
+// CHECK-NOT:     apply
+// CHECK-LABEL: } // end sil function 'unroll_outer_pack_loop'
+sil [no_locks] [ossa] @unroll_outer_pack_loop : $@convention(thin) () -> () {
+bb0:
+  %0 = integer_literal $Builtin.Word, 0
+  %1 = integer_literal $Builtin.Word, 1
+  %2 = integer_literal $Builtin.Word, 2
+  %3 = integer_literal $Builtin.Int1, -1
+  br bb1(%0)
+
+bb1(%5 : $Builtin.Word):
+  %6 = dynamic_pack_index %5 of $Pack{B, A, C}
+  %ope = open_pack_element %6 of <each U> at <Pack{B, A, C}>, shape $each U, id 8
+  %foo = function_ref @foo : $@convention(thin) <T> () -> ()
+  apply %foo<@pack_element(8) each U>() : $@convention(thin) <T> () -> ()
+  %7 = builtin "sadd_with_overflow_Word"(%5, %1, %3) : $(Builtin.Word, Builtin.Int1)
+  %8 = tuple_extract %7, 0
+  %9 = builtin "cmp_eq_Word"(%8, %2) : $Builtin.Int1
+  br bb2(%0)
+
+bb2(%11 : $Builtin.Word):
+  %12 = builtin "sadd_with_overflow_Word"(%11, %1, %3) : $(Builtin.Word, Builtin.Int1)
+  %13 = tuple_extract %12, 0
+  %14 = builtin "cmp_eq_Word"(%13, %2) : $Builtin.Int1
+  cond_br %14, bb4, bb3
+
+bb3:
+  br bb2(%13)
+
+bb4:
+  cond_br %9, bb6, bb5
+
+bb5:
+  br bb1(%8)
+
+bb6:
+  %19 = tuple ()
+  return %19
+}
+
+// CHECK-LABEL: sil [no_locks] [perf_constraint] [ossa] @unroll_nested_pack_loops :
+// CHECK:         apply {{%[0-9]+}}<B>()
+// CHECK:         apply {{%[0-9]+}}<C>()
+// CHECK:         apply {{%[0-9]+}}<D>()
+// CHECK:         apply {{%[0-9]+}}<A>()
+// CHECK:         apply {{%[0-9]+}}<C>()
+// CHECK:         apply {{%[0-9]+}}<D>()
+// CHECK-NOT:     apply
+// CHECK-LABEL: } // end sil function 'unroll_nested_pack_loops'
+sil [no_locks] [ossa] @unroll_nested_pack_loops : $@convention(thin) () -> () {
+bb0:
+  %0 = integer_literal $Builtin.Word, 0
+  %1 = integer_literal $Builtin.Word, 1
+  %2 = integer_literal $Builtin.Word, 2
+  %3 = integer_literal $Builtin.Int1, -1
+  br bb1(%0)
+
+bb1(%5 : $Builtin.Word):
+  %6 = dynamic_pack_index %5 of $Pack{B, A, C}
+  %ope = open_pack_element %6 of <each U> at <Pack{B, A, C}>, shape $each U, id 9
+  %foo = function_ref @foo : $@convention(thin) <T> () -> ()
+  apply %foo<@pack_element(9) each U>() : $@convention(thin) <T> () -> ()
+  %7 = builtin "sadd_with_overflow_Word"(%5, %1, %3) : $(Builtin.Word, Builtin.Int1)
+  %8 = tuple_extract %7, 0
+  %9 = builtin "cmp_eq_Word"(%8, %2) : $Builtin.Int1
+  br bb2(%0)
+
+bb2(%11 : $Builtin.Word):
+  %dpi2 = dynamic_pack_index %11 of $Pack{B, A, C}
+  %ope2 = open_pack_element %dpi2 of <each U> at <Pack{C, D, E}>, shape $each U, id 10
+  apply %foo<@pack_element(10) each U>() : $@convention(thin) <T> () -> ()
+  %12 = builtin "sadd_with_overflow_Word"(%11, %1, %3) : $(Builtin.Word, Builtin.Int1)
+  %13 = tuple_extract %12, 0
+  %14 = builtin "cmp_eq_Word"(%13, %2) : $Builtin.Int1
+  cond_br %14, bb4, bb3
+
+bb3:
+  br bb2(%13)
+
+bb4:
+  cond_br %9, bb6, bb5
+
+bb5:
+  br bb1(%8)
+
+bb6:
+  %19 = tuple ()
+  return %19
+}
+
+// CHECK-LABEL: sil [no_locks] [perf_constraint] [ossa] @unroll_outer_pack_loop_with_unbounded_inner_pack_loop :
+// CHECK:         apply {{%[0-9]+}}<B>()
+// CHECK:       [[INNER1:bb[0-9]+]](
+// CHECK:         dynamic_pack_index
+// CHECK:         br [[INNER1]](
+// CHECK:         apply {{%[0-9]+}}<A>()
+// CHECK:       [[INNER2:bb[0-9]+]](
+// CHECK:         dynamic_pack_index
+// CHECK:         br [[INNER2]](
+// CHECK-NOT:     apply
+// CHECK-LABEL: } // end sil function 'unroll_outer_pack_loop_with_unbounded_inner_pack_loop'
+sil [no_locks] [ossa] @unroll_outer_pack_loop_with_unbounded_inner_pack_loop : $@convention(thin) (Builtin.Word) -> () {
+bb0(%n : $Builtin.Word):
+  %0 = integer_literal $Builtin.Word, 0
+  %1 = integer_literal $Builtin.Word, 1
+  %2 = integer_literal $Builtin.Word, 2
+  %3 = integer_literal $Builtin.Int1, -1
+  br bb1(%0)
+
+bb1(%5 : $Builtin.Word):
+  %6 = dynamic_pack_index %5 of $Pack{B, A, C}
+  %ope = open_pack_element %6 of <each U> at <Pack{B, A, C}>, shape $each U, id 11
+  %foo = function_ref @foo : $@convention(thin) <T> () -> ()
+  apply %foo<@pack_element(11) each U>() : $@convention(thin) <T> () -> ()
+  %7 = builtin "sadd_with_overflow_Word"(%5, %1, %3) : $(Builtin.Word, Builtin.Int1)
+  %8 = tuple_extract %7, 0
+  %9 = builtin "cmp_eq_Word"(%8, %2) : $Builtin.Int1
+  br bb2(%0)
+
+bb2(%11 : $Builtin.Word):
+  %dpi2 = dynamic_pack_index %11 of $Pack{B, A, C}
+  %ope2 = open_pack_element %dpi2 of <each U> at <Pack{B, A, C}>, shape $each U, id 12
+  apply %foo<@pack_element(12) each U>() : $@convention(thin) <T> () -> ()
+  %12 = builtin "sadd_with_overflow_Word"(%11, %1, %3) : $(Builtin.Word, Builtin.Int1)
+  %13 = tuple_extract %12, 0
+  %14 = builtin "cmp_eq_Word"(%13, %n) : $Builtin.Int1
+  cond_br %14, bb4, bb3
+
+bb3:
+  br bb2(%13)
+
+bb4:
+  cond_br %9, bb6, bb5
+
+bb5:
+  br bb1(%8)
+
+bb6:
+  %19 = tuple ()
+  return %19
+}
+
+// CHECK-LABEL: sil [no_locks] [perf_constraint] [ossa] @unroll_pack_loop_multi_open :
+// CHECK:         apply {{%[0-9]+}}<B>()
+// CHECK:         apply {{%[0-9]+}}<C>()
+// CHECK:         apply {{%[0-9]+}}<A>()
+// CHECK:         apply {{%[0-9]+}}<D>()
+// CHECK-NOT:     apply
+// CHECK-LABEL: } // end sil function 'unroll_pack_loop_multi_open'
+sil [no_locks] [ossa] @unroll_pack_loop_multi_open : $@convention(thin) () -> () {
+bb0:
+ %0 = integer_literal $Builtin.Word, 0
+ %1 = integer_literal $Builtin.Word, 1
+ %2 = integer_literal $Builtin.Word, 2
+ %3 = integer_literal $Builtin.Int1, 1
+ br bb1(%0 : $Builtin.Word)
+
+bb1(%4 : $Builtin.Word):
+  %dpi = dynamic_pack_index %4 of $Pack{B, A, C}
+  %ope = open_pack_element %dpi of <each U> at <Pack{B, A, C}>, shape $each U, id 13
+  %foo = function_ref @foo : $@convention(thin) <T> () -> ()
+  apply %foo<@pack_element(13) each U>() : $@convention(thin) <T> () -> ()
+  %ope2 = open_pack_element %dpi of <each U> at <Pack{C, D, E}>, shape $each U, id 14
+  apply %foo<@pack_element(14) each U>() : $@convention(thin) <T> () -> ()
+  %5 = builtin "sadd_with_overflow_Word"(%4 : $Builtin.Word, %1 : $Builtin.Word, %3 : $Builtin.Int1) : $(Builtin.Word, Builtin.Int1)
+  %6 = tuple_extract %5 : $(Builtin.Word, Builtin.Int1), 0
+  %7 = builtin "cmp_eq_Word"(%6 : $Builtin.Word, %2 : $Builtin.Word) : $Builtin.Int1
+  cond_br %7, bb3, bb2
+
+bb2:
+  br bb1(%6 : $Builtin.Word)
+
+bb3:
+ %9 = tuple()
+ return %9 : $()
+}
+
+// The dynamic pack index is computed after decrementing the counter in a
+// reverse dynamic pack loop.
+//
+// CHECK-LABEL: sil [no_locks] [perf_constraint] [ossa] @unroll_reverse_pack_loop : $@convention(thin) () -> () {
+// CHECK-NOT:     apply {{%[0-9]+}}<C>()
+// CHECK:         apply {{%[0-9]+}}<A>()
+// CHECK:         apply {{%[0-9]+}}<B>()
+// CHECK-NOT:     apply
+// CHECK-LABEL: } // end sil function 'unroll_reverse_pack_loop'
+sil [no_locks] [ossa] @unroll_reverse_pack_loop : $@convention(thin) () -> () {
+bb0:
+ %0 = integer_literal $Builtin.Word, 0
+ %1 = integer_literal $Builtin.Word, 1
+ %2 = integer_literal $Builtin.Word, 2
+ %3 = integer_literal $Builtin.Int1, 1
+ br bb1(%2 : $Builtin.Word)
+
+bb1(%4 : $Builtin.Word):
+  %5 = builtin "sub_Word"(%4 : $Builtin.Word, %1 : $Builtin.Word) : $Builtin.Word
+  %dpi = dynamic_pack_index %5 of $Pack{B, A, C}
+  %ope = open_pack_element %dpi of <each U> at <Pack{B, A, C}>, shape $each U, id 15
+  %foo = function_ref @foo : $@convention(thin) <T> () -> ()
+  apply %foo<@pack_element(15) each U>() : $@convention(thin) <T> () -> ()
+  %7 = builtin "cmp_eq_Word"(%5 : $Builtin.Word, %0 : $Builtin.Word) : $Builtin.Int1
+  cond_br %7, bb3, bb2
+
+bb2:
+  br bb1(%5 : $Builtin.Word)
+
+bb3:
+ %9 = tuple()
+ return %9 : $()
+}
+
 // CHECK-LABEL: sil [no_locks] [perf_constraint] [ossa] @remove_metatype_arg :
 // CHECK:         [[F:%.*]] = function_ref @$s12metatype_argTf4ndn_n : $@convention(thin) (Int, @owned Builtin.NativeObject) -> @owned Builtin.NativeObject
 // CHECK:         [[A:%.*]] = apply [[F]](%0, %1) : $@convention(thin) (Int, @owned Builtin.NativeObject) -> @owned Builtin.NativeObject
@@ -220,6 +776,78 @@ sil [ossa] @metatype_arg : $@convention(thin) (Int, @thick Int.Type, @owned Buil
 bb0(%0 : $Int, %1 : $@thick Int.Type, %2 : @owned $Builtin.NativeObject):
   fix_lifetime %1 : $@thick Int.Type
   return %2 : $Builtin.NativeObject
+}
+
+sil [no_locks] [perf_constraint] [ossa] @dont_remove_metatype_arg_lifetime : $@convention(thin) (Int, UnsafeRawPointer) -> @lifetime(borrow 1) Span<Int> {
+bb0(%0 : $Int, %1 : $UnsafeRawPointer):
+  %3 = metatype $@thick Int.Type
+  %7 = function_ref @metatype_arg_lifetime : $@convention(thin) (Int, @thick Int.Type, UnsafeRawPointer) -> @lifetime(borrow 2) Span<Int>
+  %8 = apply %7(%0, %3, %1) : $@convention(thin) (Int, @thick Int.Type, UnsafeRawPointer) -> @lifetime(borrow 2) Span<Int>
+  return %8
+}
+
+sil [ossa] @get_span : $@convention(thin) (UnsafeRawPointer) -> @lifetime(borrow 0) Span<Int>
+
+// CHECK-NOT: sil [signature_optimized_thunk] [ossa] @metatype_arg_lifetime :
+sil [ossa] @metatype_arg_lifetime : $@convention(thin) (Int, @thick Int.Type, UnsafeRawPointer) -> @lifetime(borrow 2) Span<Int> {
+bb0(%0 : $Int, %1 : $@thick Int.Type, %2 : $UnsafeRawPointer):
+  fix_lifetime %1 : $@thick Int.Type
+  %3 = function_ref @get_span : $@convention(thin) (UnsafeRawPointer) -> @lifetime(borrow 0) Span<Int>
+  %4 = apply %3(%2) : $@convention(thin) (UnsafeRawPointer) -> @lifetime(borrow 0) Span<Int>
+  return %4
+}
+
+sil [no_locks] [perf_constraint] [ossa] @can_remove_metatype_arg_lifetime : $@convention(thin) (Int, UnsafeRawPointer) -> @lifetime(borrow 1) Span<Int> {
+bb0(%0 : $Int, %1 : $UnsafeRawPointer):
+  %3 = metatype $@thick Int.Type
+  %7 = function_ref @metatype_arg_lifetime_opt : $@convention(thin) (UnsafeRawPointer, Int, @thick Int.Type) -> @lifetime(borrow 0) Span<Int>
+  %8 = apply %7(%1, %0, %3) : $@convention(thin) (UnsafeRawPointer, Int, @thick Int.Type) -> @lifetime(borrow 0) Span<Int>
+  return %8
+}
+
+// CHECK: sil [signature_optimized_thunk] [ossa] @metatype_arg_lifetime_opt :
+sil [ossa] @metatype_arg_lifetime_opt : $@convention(thin) (UnsafeRawPointer, Int, @thick Int.Type) -> @lifetime(borrow 0) Span<Int> {
+bb0(%2 : $UnsafeRawPointer, %0 : $Int, %1 : $@thick Int.Type):
+  fix_lifetime %1 : $@thick Int.Type
+  %3 = function_ref @get_span : $@convention(thin) (UnsafeRawPointer) -> @lifetime(borrow 0) Span<Int>
+  %4 = apply %3(%2) : $@convention(thin) (UnsafeRawPointer) -> @lifetime(borrow 0) Span<Int>
+  return %4
+}
+
+sil [no_locks] [perf_constraint] [ossa] @dont_remove_metatype_arg_lifetime_inout : $@convention(thin) (Int, @lifetime(copy 2) @inout MutableSpan<Int>, @owned MutableSpan<Int>) -> () {
+bb0(%0 : $Int, %1 : $*MutableSpan<Int>, %2 : @owned $MutableSpan<Int>):
+  %3 = metatype $@thick Int.Type
+  %7 = function_ref @metatype_arg_lifetime_inout : $@convention(thin) (Int, @thick Int.Type, @lifetime(copy 3) @inout MutableSpan<Int>, @owned MutableSpan<Int>) -> ()
+  %8 = apply %7(%0, %3, %1, %2) : $@convention(thin) (Int, @thick Int.Type, @lifetime(copy 3) @inout MutableSpan<Int>, @owned MutableSpan<Int>) -> ()
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-NOT: sil [signature_optimized_thunk] [ossa] @metatype_arg_lifetime_inout :
+sil [ossa] @metatype_arg_lifetime_inout : $@convention(thin) (Int, @thick Int.Type, @lifetime(copy 3) @inout MutableSpan<Int>, @owned MutableSpan<Int>) -> () {
+bb0(%0 : $Int, %1 : $@thick Int.Type, %2 : $*MutableSpan<Int>, %3 : @owned $MutableSpan<Int>):
+  fix_lifetime %1 : $@thick Int.Type
+  destroy_value %3
+  %r = tuple ()
+  return %r
+}
+
+sil [no_locks] [perf_constraint] [ossa] @dont_remove_metatype_arg_lifetime_inout_source : $@convention(thin) (Int, @lifetime(copy 2) @inout MutableSpan<Int>, @owned MutableSpan<Int>) -> () {
+bb0(%0 : $Int, %1 : $*MutableSpan<Int>, %2 : @owned $MutableSpan<Int>):
+  %3 = metatype $@thick Int.Type
+  %7 = function_ref @metatype_arg_lifetime_inout_source : $@convention(thin) (@lifetime(copy 3) @inout MutableSpan<Int>, Int, @thick Int.Type, @owned MutableSpan<Int>) -> ()
+  %8 = apply %7(%1, %0, %3, %2) : $@convention(thin) (@lifetime(copy 3) @inout MutableSpan<Int>, Int, @thick Int.Type, @owned MutableSpan<Int>) -> ()
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-NOT: sil [signature_optimized_thunk] [ossa] @metatype_arg_lifetime_inout_source :
+sil [ossa] @metatype_arg_lifetime_inout_source : $@convention(thin) (@lifetime(copy 3) @inout MutableSpan<Int>, Int, @thick Int.Type, @owned MutableSpan<Int>) -> () {
+bb0(%2 : $*MutableSpan<Int>, %0 : $Int, %1 : $@thick Int.Type, %3 : @owned $MutableSpan<Int>):
+  fix_lifetime %1 : $@thick Int.Type
+  destroy_value %3
+  %r = tuple ()
+  return %r
 }
 
 // CHECK-LABEL: sil [no_locks] [perf_constraint] [ossa] @remove_metatype_arg_throws :
@@ -264,3 +892,7 @@ bb0(%0 : $Int, %1 : $@thick Int.Type, %2 : @owned $Builtin.NativeObject):
 // CHECK:         return %1 : $Builtin.NativeObject
 // CHECK:       } // end sil function '$s12metatype_argTf4ndn_n'
 
+
+sil_moveonlydeinit S6 {
+  @s6_deinit
+}

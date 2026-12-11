@@ -1,0 +1,1061 @@
+// RUN: %target-sil-opt -enable-sil-verify-all -closure-specialization %s | %FileCheck %s
+
+import Builtin
+import Swift
+
+sil @simple_partial_apply_fun : $@convention(thin) (Builtin.Int1, Builtin.Int1) -> Builtin.Int1
+
+// CHECK-LABEL: sil shared [ossa] @$s27simple_partial_apply_caller0a1_b1_C4_funBi1_Tf1E_n : $@convention(thin) (Builtin.Int1) -> Builtin.Int1 {
+// CHECK: bb0([[CAPTURED_ARG:%.*]] : $Builtin.Int1):
+// CHECK: [[CLOSED_OVER_FUN:%.*]] = function_ref @simple_partial_apply_fun :
+// CHECK: [[NEW_PAI:%.*]] = partial_apply [[CLOSED_OVER_FUN]]
+// CHECK: destroy_value [[NEW_PAI]]
+sil [ossa] @simple_partial_apply_caller : $@convention(thin) (@owned @callee_owned (Builtin.Int1) -> Builtin.Int1) -> Builtin.Int1 {
+bb0(%0 : @owned $@callee_owned (Builtin.Int1) -> Builtin.Int1):
+  br bb1
+
+bb1:
+  %1 = integer_literal $Builtin.Int1, 0
+  // We cannot do anything here for now but in the future I think we should try
+  // to handle this in closure specialization potentially.
+  %0c = copy_value %0
+  %2 = apply %0c(%1) : $@callee_owned (Builtin.Int1) -> Builtin.Int1
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb1
+
+bb3:
+  destroy_value %0
+  return %2 : $Builtin.Int1
+}
+
+// CHECK-LABEL: sil shared [ossa] @$s37simple_partial_apply_2nd_level_caller0a1_b1_C4_funBi1_Tf1E_n : $@convention(thin) (Builtin.Int1) -> Builtin.Int1 {
+// CHECK: bb0([[CAPTURED_ARG:%.*]] : $Builtin.Int1):
+// CHECK: [[SPECIALIZED_CALLEE:%.*]] = function_ref @$s27simple_partial_apply_caller0a1_b1_C4_funBi1_Tf1E_n  :
+// CHECK: [[RET:%.*]]= apply [[SPECIALIZED_CALLEE]]([[CAPTURED_ARG]])
+// CHECK: return [[RET]]
+sil [ossa] @simple_partial_apply_2nd_level_caller : $@convention(thin) (@owned @callee_owned (Builtin.Int1) -> Builtin.Int1) -> Builtin.Int1 {
+bb0(%0 : @owned $@callee_owned (Builtin.Int1) -> Builtin.Int1):
+  br bb1
+
+bb1:
+  %1 = function_ref @simple_partial_apply_caller : $@convention(thin) (@owned @callee_owned (Builtin.Int1) -> Builtin.Int1) -> Builtin.Int1
+  %0c = copy_value %0
+  %2 = apply %1(%0c) : $@convention(thin) (@owned @callee_owned (Builtin.Int1) -> Builtin.Int1) -> Builtin.Int1
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb1
+
+bb3:
+  destroy_value %0
+  return %2 : $Builtin.Int1
+}
+sil @simple_partial_apply_caller_decl : $@convention(thin) (@owned @callee_owned (Builtin.Int1) -> Builtin.Int1) -> Builtin.Int1
+
+// CHECK-LABEL: sil shared [ossa] @$s36simple_multiple_partial_apply_caller0a1_c1_D4_funBi1_ABBi1_Tf1EE_n : $@convention(thin) (Builtin.Int1, Builtin.Int1) -> Builtin.Int1 {
+// CHECK:         [[C:%.*]] = function_ref @simple_partial_apply_fun : $@convention(thin) (Builtin.Int1, Builtin.Int1) -> Builtin.Int1
+// CHECK:           = partial_apply [[C]](%0) : $@convention(thin) (Builtin.Int1, Builtin.Int1) -> Builtin.Int1
+// CHECK:           = partial_apply [[C]](%1) : $@convention(thin) (Builtin.Int1, Builtin.Int1) -> Builtin.Int1
+// CHECK:       } // end sil function '$s36simple_multiple_partial_apply_caller0a1_c1_D4_funBi1_ABBi1_Tf1EE_n'
+
+// CHECK-LABEL: sil shared [ossa] @$s36simple_multiple_partial_apply_caller19closure_with_stringSSTf1EC0_n : $@convention(thin) (@owned String) -> Builtin.Int1 {
+// %0                                             // user: %2
+// CHECK:         %1 = function_ref @closure_with_string : $@convention(thin) (Builtin.Int1, @guaranteed String) -> Builtin.Int1
+// CHECK:         [[P:%.*]] = partial_apply %1(%0) : $@convention(thin) (Builtin.Int1, @guaranteed String) -> Builtin.Int1
+// CHECK:         copy_value [[P]]
+// CHECK:         br bb1
+// CHECK:       } // end sil function '$s36simple_multiple_partial_apply_caller19closure_with_stringSSTf1EC0_n'
+sil [ossa] @simple_multiple_partial_apply_caller : $@convention(thin) (@owned @callee_owned (Builtin.Int1) -> Builtin.Int1, @owned @callee_owned (Builtin.Int1) -> Builtin.Int1) -> Builtin.Int1 {
+bb0(%0 : @owned $@callee_owned (Builtin.Int1) -> Builtin.Int1, %1 : @owned $@callee_owned (Builtin.Int1) -> Builtin.Int1):
+  br bb1
+
+bb1:
+  %2 = integer_literal $Builtin.Int1, 0
+  // We cannot do anything here for now but in the future I think we should try
+  // to handle this in closure specialization potentially.
+  %0c = copy_value %0
+  apply %0c(%2) : $@callee_owned (Builtin.Int1) -> Builtin.Int1
+  %1c = copy_value %1
+  apply %1c(%2) : $@callee_owned (Builtin.Int1) -> Builtin.Int1
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb1
+
+bb3:
+  destroy_value %0
+  destroy_value %1
+  return %2 : $Builtin.Int1
+}
+
+sil @simple_partial_apply_fun2 : $@convention(thin) (Builtin.Int1, Builtin.Int1) -> Builtin.Int1
+sil [ossa] @simple_partial_apply_caller2 : $@convention(thin) (@owned @callee_owned (Builtin.Int1) -> Builtin.Int1) -> Builtin.Int1 {
+bb0(%0 : @owned $@callee_owned (Builtin.Int1) -> Builtin.Int1):
+  br bb1
+
+bb1:
+  %1 = integer_literal $Builtin.Int1, 0
+  // We cannot do anything here for now but in the future I think we should try
+  // to handle this in closure specialization potentially.
+  %0c = copy_value %0
+  %2 = apply %0c(%1) : $@callee_owned (Builtin.Int1) -> Builtin.Int1
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb1
+
+bb3:
+  destroy_value %0
+  return %2 : $Builtin.Int1
+}
+
+
+sil @indirect_parameter_partial_apply_fun : $@convention(thin) (@in Builtin.Int1, Builtin.Int1, @in Builtin.Int1) -> @out Builtin.Int1
+
+sil [ossa] @indirect_parameter_partial_apply_caller1 : $@convention(thin) (@owned @callee_owned (@in Builtin.Int1, Builtin.Int1, @in Builtin.Int1) -> @out Builtin.Int1) -> () {
+bb0(%0 : @owned $@callee_owned (@in Builtin.Int1, Builtin.Int1, @in Builtin.Int1) -> @out Builtin.Int1):
+  br bb1
+
+bb1:
+  %1 = alloc_stack $Builtin.Int1
+  %2 = alloc_stack $Builtin.Int1
+  %3 = alloc_stack $Builtin.Int1
+  %4 = integer_literal $Builtin.Int1, 0
+  store %4 to [trivial] %1
+  store %4 to [trivial] %2
+  %0c = copy_value %0
+  apply %0c(%3, %1, %4, %2) : $@callee_owned (@in Builtin.Int1, Builtin.Int1, @in Builtin.Int1) -> @out Builtin.Int1
+  dealloc_stack %3
+  dealloc_stack %2
+  dealloc_stack %1
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb1
+
+bb3:
+  destroy_value %0
+  %9999 = tuple()
+  return %9999 : $()
+}
+
+sil [ossa] @indirect_parameter_partial_apply_caller2 : $@convention(thin) (@owned @callee_owned (@in Builtin.Int1, Builtin.Int1) -> @out Builtin.Int1) -> () {
+bb0(%0 : @owned $@callee_owned (@in Builtin.Int1, Builtin.Int1) -> @out Builtin.Int1):
+  br bb1
+
+bb1:
+  %1 = alloc_stack $Builtin.Int1
+  %2 = integer_literal $Builtin.Int1, 0
+  %0c = copy_value %0
+  apply %0c(%1, %1, %2) : $@callee_owned (@in Builtin.Int1, Builtin.Int1) -> @out Builtin.Int1
+  dealloc_stack %1 : $*Builtin.Int1
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb1
+
+bb3:
+  destroy_value %0
+  %9999 = tuple()
+  return %9999 : $()
+}
+
+sil [ossa] @indirect_parameter_partial_apply_caller3 : $@convention(thin) (@owned @callee_owned (@in Builtin.Int1) -> @out Builtin.Int1) -> () {
+bb0(%0 : @owned $@callee_owned (@in Builtin.Int1) -> @out Builtin.Int1):
+  br bb1
+
+bb1:
+  %1 = alloc_stack $Builtin.Int1
+  %0c = copy_value %0
+  apply %0c(%1, %1) : $@callee_owned (@in Builtin.Int1) -> @out Builtin.Int1
+  dealloc_stack %1 : $*Builtin.Int1
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb1
+
+bb3:
+  destroy_value %0
+  %9999 = tuple()
+  return %9999 : $()
+}
+
+sil [ossa] @indirect_parameter_partial_apply_caller4 : $@convention(thin) (@owned @callee_owned () -> @out Builtin.Int1) -> () {
+bb0(%0 : @owned $@callee_owned () -> @out Builtin.Int1):
+  br bb1
+
+bb1:
+  %1 = alloc_stack $Builtin.Int1
+  %0c = copy_value %0
+  apply %0c(%1) : $@callee_owned () -> @out Builtin.Int1
+  dealloc_stack %1 : $*Builtin.Int1
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb1
+
+bb3:
+  destroy_value %0
+  %9999 = tuple()
+  return %9999 : $()
+}
+
+sil [ossa] @indirect_parameter_partial_apply_caller5 : $@convention(thin) (@owned @callee_owned () -> ()) -> () {
+bb0(%0 : @owned $@callee_owned () -> ()):
+  br bb1
+
+bb1:
+  %0c = copy_value %0
+  apply %0c() : $@callee_owned () -> ()
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb1
+
+bb3:
+  destroy_value %0
+  %9999 = tuple()
+  return %9999 : $()
+}
+
+sil [ossa] @indirect_parameter_partial_apply_caller6 : $@convention(thin) (@owned @callee_owned () -> @out Builtin.Int1) -> @out Builtin.Int1 {
+bb0(%1 : $*Builtin.Int1, %0 : @owned $@callee_owned () -> @out Builtin.Int1):
+  br bb1
+
+bb1:
+  %0c = copy_value %0
+  apply %0c(%1) : $@callee_owned () -> @out Builtin.Int1
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb1
+
+bb3:
+  destroy_value %0
+  %9999 = tuple()
+  return %9999 : $()
+}
+
+sil [ossa] @indirect_parameter_partial_apply_caller7 : $@convention(thin) (@owned @callee_owned () -> @out Builtin.Int1) -> @out (Builtin.Int1, Builtin.Int1) {
+bb0(%1 : $*(Builtin.Int1, Builtin.Int1), %0 : @owned $@callee_owned () -> @out Builtin.Int1):
+  br bb1
+
+bb1:
+  %2 = alloc_stack $Builtin.Int1
+  %3 = alloc_stack $Builtin.Int1
+  %0c = copy_value %0
+  %0d = copy_value %0
+  apply %0c(%2) : $@callee_owned () -> @out Builtin.Int1
+  apply %0d(%3) : $@callee_owned () -> @out Builtin.Int1
+  %4 = load [trivial] %2: $*Builtin.Int1
+  %5 = load [trivial] %3: $*Builtin.Int1
+  %6 = tuple(%4 : $Builtin.Int1, %5: $Builtin.Int1)
+  store %6 to [trivial] %1 : $*(Builtin.Int1, Builtin.Int1)
+  dealloc_stack %3: $*Builtin.Int1
+  dealloc_stack %2: $*Builtin.Int1
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb1
+
+bb3:
+  destroy_value %0
+  %9999 = tuple()
+  return %9999 : $()
+}
+
+// CHECK-LABEL: sil [ossa] @loop_driver : $@convention(thin) (Builtin.Int1, Builtin.Int1) -> () {
+// CHECK-DAG:     [[SPECIALIZED_FUN:%.*]] = function_ref @$s27simple_partial_apply_caller0a1_b1_C4_funBi1_Tf1E_n : $@convention(thin) (Builtin.Int1) -> Builtin.Int1
+// CHECK:         apply [[SPECIALIZED_FUN]]
+// CHECK-DAG:     [[SPECIALIZED_FUN2:%.*]] = function_ref @$s37simple_partial_apply_2nd_level_caller0a1_b1_C4_funBi1_Tf1E_n : $@convention(thin) (Builtin.Int1) -> Builtin.Int1
+// CHECK:         apply [[SPECIALIZED_FUN2]]
+
+// We can't call this one b/c it is just a declaration.
+// CHECK:         [[UNSPECIALIZED_FUN_DECL:%.*]] = function_ref @simple_partial_apply_caller_decl : $@convention(thin) (@owned @callee_owned (Builtin.Int1) -> Builtin.Int1) -> Builtin.Int1
+// CHECK:         apply [[UNSPECIALIZED_FUN_DECL]]
+
+// We handle closures with indirect results.
+// CHECK:         [[CLOSUREFUN:%.*]] = function_ref @indirect_parameter_partial_apply_fun
+// CHECK-NOT:     partial_apply [[CLOSUREFUN]]()
+// CHECK-NOT:     partial_apply [[CLOSUREFUN]]()
+
+// We don't handle captured indirect @in and @in_guaranteed parameters yet.
+// CHECK:         [[CLOSURE2:%.*]] = partial_apply [[CLOSUREFUN]](%{{.*}})
+// CHECK:         [[CLOSURE3:%.*]] = partial_apply [[CLOSUREFUN]](%{{.*}})
+// CHECK:         [[CLOSURE4:%.*]] = partial_apply [[CLOSUREFUN]](%{{.*}})
+
+// CHECK:         [[CALLER1:%.*]] = function_ref @indirect_parameter_partial_apply_caller1
+// CHECK:         [[CALLER2:%.*]] = function_ref @indirect_parameter_partial_apply_caller2
+// CHECK:         [[CALLER3:%.*]] = function_ref @indirect_parameter_partial_apply_caller3
+// CHECK:         [[CALLER4:%.*]] = function_ref @indirect_parameter_partial_apply_caller4
+
+// Closure with indirect result but no captured indirect parameter.
+// CHECK-NOT:     apply [[CALLER1]]
+// CHECK:         [[INLINEDCLOSURE_CALLER1:%.*]] = function_ref @$s40indirect_parameter_partial_apply_caller10a1_b1_c1_D4_funTf1E_n
+// CHECK:         apply [[INLINEDCLOSURE_CALLER1]]()
+// CHECK-NOT:     apply [[CALLER1]]
+
+// Closures with captured indirect parameters.
+// CHECK:         apply [[CALLER2]]([[CLOSURE2]])
+// CHECK:         apply [[CALLER3]]([[CLOSURE3]])
+// CHECK:         apply [[CALLER4]]([[CLOSURE4]])
+
+// CHECK:         [[SM:%.*]] = function_ref @$s36simple_multiple_partial_apply_caller0a1_c1_D4_funBi1_ABBi1_Tf1EE_n : $@convention(thin) (Builtin.Int1, Builtin.Int1) -> Builtin.Int1
+// CHECK:         apply [[SM]](%0, %0) : $@convention(thin) (Builtin.Int1, Builtin.Int1) -> Builtin.Int1
+
+// CHECK:       } // end sil function 'loop_driver'
+sil [ossa] @loop_driver : $@convention(thin) (Builtin.Int1, Builtin.Int1) -> () {
+bb0(%0 : $Builtin.Int1, %1 : $Builtin.Int1):
+  %2 = function_ref @simple_partial_apply_fun : $@convention(thin) (Builtin.Int1, Builtin.Int1) -> Builtin.Int1
+  %3 = partial_apply %2(%0) : $@convention(thin) (Builtin.Int1, Builtin.Int1) -> Builtin.Int1
+  %4 = function_ref @simple_partial_apply_caller : $@convention(thin) (@owned @callee_owned (Builtin.Int1) -> Builtin.Int1) -> Builtin.Int1
+  %3c = copy_value %3
+  %5 = apply %4(%3c) : $@convention(thin) (@owned @callee_owned (Builtin.Int1) -> Builtin.Int1) -> Builtin.Int1
+
+  %51 = function_ref @simple_partial_apply_2nd_level_caller : $@convention(thin) (@owned @callee_owned (Builtin.Int1) -> Builtin.Int1) -> Builtin.Int1
+  %52 = apply %51(%3) : $@convention(thin) (@owned @callee_owned (Builtin.Int1) -> Builtin.Int1) -> Builtin.Int1
+
+  %6 = partial_apply %2(%0) : $@convention(thin) (Builtin.Int1, Builtin.Int1) -> Builtin.Int1
+  %7 = function_ref @simple_partial_apply_caller_decl : $@convention(thin) (@owned @callee_owned (Builtin.Int1) -> Builtin.Int1) -> Builtin.Int1
+  %8 = apply %7(%6) : $@convention(thin) (@owned @callee_owned (Builtin.Int1) -> Builtin.Int1) -> Builtin.Int1
+
+  %9 = alloc_stack $Builtin.Int1
+  %9a = alloc_stack $Builtin.Int1
+
+  %10 = function_ref @indirect_parameter_partial_apply_fun : $@convention(thin) (@in Builtin.Int1, Builtin.Int1, @in Builtin.Int1) -> @out Builtin.Int1
+  %11 = partial_apply %10() : $@convention(thin) (@in Builtin.Int1, Builtin.Int1, @in Builtin.Int1) -> @out Builtin.Int1
+  store %0 to [trivial] %9
+  %12 = partial_apply %10(%9) : $@convention(thin) (@in Builtin.Int1, Builtin.Int1, @in Builtin.Int1) -> @out Builtin.Int1
+  store %0 to [trivial] %9
+  %13 = partial_apply %10(%1, %9) : $@convention(thin) (@in Builtin.Int1, Builtin.Int1, @in Builtin.Int1) -> @out Builtin.Int1
+  store %0 to [trivial] %9
+  store %0 to [trivial] %9a
+  %14 = partial_apply %10(%9, %1, %9a) : $@convention(thin) (@in Builtin.Int1, Builtin.Int1, @in Builtin.Int1) -> @out Builtin.Int1
+
+  %16 = function_ref @indirect_parameter_partial_apply_caller1 : $@convention(thin) (@owned @callee_owned (@in Builtin.Int1, Builtin.Int1, @in Builtin.Int1) -> @out Builtin.Int1) -> ()
+  %17 = function_ref @indirect_parameter_partial_apply_caller2 : $@convention(thin) (@owned @callee_owned (@in Builtin.Int1, Builtin.Int1) -> @out Builtin.Int1) -> ()
+  %18 = function_ref @indirect_parameter_partial_apply_caller3 : $@convention(thin) (@owned @callee_owned (@in Builtin.Int1) -> @out Builtin.Int1) -> ()
+  %19 = function_ref @indirect_parameter_partial_apply_caller4 : $@convention(thin) (@owned @callee_owned () -> @out Builtin.Int1) -> ()
+  %20 = function_ref @indirect_parameter_partial_apply_caller5 : $@convention(thin) (@owned @callee_owned () -> ()) -> ()
+
+  apply %16(%11) : $@convention(thin) (@owned @callee_owned (@in Builtin.Int1, Builtin.Int1, @in Builtin.Int1) -> @out Builtin.Int1) -> ()
+  apply %17(%12) : $@convention(thin) (@owned @callee_owned (@in Builtin.Int1, Builtin.Int1) -> @out Builtin.Int1) -> ()
+  apply %18(%13) : $@convention(thin) (@owned @callee_owned (@in Builtin.Int1) -> @out Builtin.Int1) -> ()
+  apply %19(%14) : $@convention(thin) (@owned @callee_owned () -> @out Builtin.Int1) -> ()
+
+  // Make sure we handle when we already have an out parameter correctly.
+  %21 = alloc_stack $(Builtin.Int1, Builtin.Int1)
+  %22 = function_ref @indirect_parameter_partial_apply_caller6 : $@convention(thin) (@owned @callee_owned () -> @out Builtin.Int1) -> @out Builtin.Int1
+  %23 = function_ref @indirect_parameter_partial_apply_caller7 : $@convention(thin) (@owned @callee_owned () -> @out Builtin.Int1) -> @out (Builtin.Int1, Builtin.Int1)
+  store %0 to [trivial] %9
+  store %0 to [trivial] %9a
+  %24 = partial_apply %10(%9, %1, %9a) : $@convention(thin) (@in Builtin.Int1, Builtin.Int1, @in Builtin.Int1) -> @out Builtin.Int1
+  store %0 to [trivial] %9
+  store %0 to [trivial] %9a
+  %25 = partial_apply %10(%9, %1, %9a) : $@convention(thin) (@in Builtin.Int1, Builtin.Int1, @in Builtin.Int1) -> @out Builtin.Int1
+  store %0 to [trivial] %9
+  apply %22(%9, %24) : $@convention(thin) (@owned @callee_owned () -> @out Builtin.Int1) -> @out Builtin.Int1
+  apply %23(%21, %25) : $@convention(thin) (@owned @callee_owned () -> @out Builtin.Int1) -> @out (Builtin.Int1, Builtin.Int1)
+
+  dealloc_stack %21 : $*(Builtin.Int1, Builtin.Int1)
+  dealloc_stack %9a
+  dealloc_stack %9 : $*Builtin.Int1
+
+  %26 = partial_apply %2(%0) : $@convention(thin) (Builtin.Int1, Builtin.Int1) -> Builtin.Int1
+  %27 = partial_apply %2(%0) : $@convention(thin) (Builtin.Int1, Builtin.Int1) -> Builtin.Int1
+  %28 = function_ref @simple_multiple_partial_apply_caller : $@convention(thin) (@owned @callee_owned (Builtin.Int1) -> Builtin.Int1, @owned @callee_owned (Builtin.Int1) -> Builtin.Int1) -> Builtin.Int1
+  %29 = apply %28(%26, %27) : $@convention(thin) (@owned @callee_owned (Builtin.Int1) -> Builtin.Int1, @owned @callee_owned (Builtin.Int1) -> Builtin.Int1) -> Builtin.Int1
+
+  %30 = function_ref @simple_partial_apply_fun2 : $@convention(thin) (Builtin.Int1, Builtin.Int1) -> Builtin.Int1
+  %31 = partial_apply %30(%1) : $@convention(thin) (Builtin.Int1, Builtin.Int1) -> Builtin.Int1
+  %32 = function_ref @simple_partial_apply_caller2 : $@convention(thin) (@owned @callee_owned (Builtin.Int1) -> Builtin.Int1) -> Builtin.Int1
+  %33 = apply %32(%31) : $@convention(thin) (@owned @callee_owned (Builtin.Int1) -> Builtin.Int1) -> Builtin.Int1
+
+
+  %9999 = tuple()
+  return %9999 : $()
+}
+
+sil @closure_with_string : $@convention(thin) (Builtin.Int1, @guaranteed String) -> Builtin.Int1
+
+// CHECK-LABEL: sil [ossa] @test_multi_closure_with_string :
+// CHECK:         [[C:%.*]] = copy_value %0
+// CHECK:         [[F:%.*]] = function_ref @$s36simple_multiple_partial_apply_caller19closure_with_stringSSTf1EC0_n : $@convention(thin) (@owned String) -> Builtin.Int1
+// CHECK:           = apply [[F]]([[C]]) : $@convention(thin) (@owned String) -> Builtin.Int1
+// CHECK:       } // end sil function 'test_multi_closure_with_string'
+sil [ossa] @test_multi_closure_with_string : $@convention(thin) (@owned String) -> () {
+bb0(%0 : @owned $String):
+  %2 = function_ref @closure_with_string : $@convention(thin) (Builtin.Int1, @guaranteed String) -> Builtin.Int1
+  %26 = partial_apply %2(%0) : $@convention(thin) (Builtin.Int1, @guaranteed String) -> Builtin.Int1
+  %27 = copy_value %26
+  %28 = function_ref @simple_multiple_partial_apply_caller : $@convention(thin) (@owned @callee_owned (Builtin.Int1) -> Builtin.Int1, @owned @callee_owned (Builtin.Int1) -> Builtin.Int1) -> Builtin.Int1
+  %29 = apply %28(%26, %27) : $@convention(thin) (@owned @callee_owned (Builtin.Int1) -> Builtin.Int1, @owned @callee_owned (Builtin.Int1) -> Builtin.Int1) -> Builtin.Int1
+  %9999 = tuple()
+  return %9999 : $()
+}
+
+
+
+class ClosureCaptureClass {}
+
+struct ClosureCaptureNoncopyable: ~Copyable {
+  var c: ClosureCaptureClass
+}
+
+sil @exactly_once_closure_class_fun : $@convention(thin) (@guaranteed ClosureCaptureClass) -> Builtin.Int1
+sil @exactly_once_closure_inout_fun : $@convention(thin) (@inout_aliasable Builtin.Int1) -> Builtin.Int1
+sil @at_most_once_closure_noncopyable_fun : $@convention(thin) (@owned ClosureCaptureNoncopyable) -> Builtin.Int1
+sil @closure_specialization_fatal : $@convention(thin) () -> Never
+sil @exactly_once_closure_noncopyable_inout_fun : $@convention(thin) (@owned ClosureCaptureNoncopyable, @inout_aliasable Builtin.Int1) -> Builtin.Int1
+sil @exactly_once_closure_noncopyable_class_fun : $@convention(thin) (@owned ClosureCaptureNoncopyable, @owned ClosureCaptureClass) -> Builtin.Int1
+
+sil [ossa] @call_exactly_once_closure_unsubstituted : $@convention(thin) (@owned @noescape @once @callee_owned () -> Builtin.Int1) -> Builtin.Int1 {
+bb0(%0 : @owned $@noescape @once @callee_owned () -> Builtin.Int1):
+  %1 = apply %0() : $@noescape @once @callee_owned () -> Builtin.Int1
+  return %1
+}
+
+sil [ossa] @call_two_exactly_once_closures : $@convention(thin) (@owned @noescape @once @callee_owned () -> Builtin.Int1, @owned @noescape @once @callee_owned () -> Builtin.Int1) -> Builtin.Int1 {
+bb0(%0 : @owned $@noescape @once @callee_owned () -> Builtin.Int1, %1 : @owned $@noescape @once @callee_owned () -> Builtin.Int1):
+  %2 = apply %0() : $@noescape @once @callee_owned () -> Builtin.Int1
+  %3 = apply %1() : $@noescape @once @callee_owned () -> Builtin.Int1
+  return %3
+}
+
+sil [ossa] @call_escaping_exactly_once_closure_indirect : $@convention(thin) (@owned @once @callee_owned @substituted <τ_0_0> () -> @out τ_0_0 for <Builtin.Int1>) -> Builtin.Int1 {
+bb0(%0 : @owned $@once @callee_owned @substituted <τ_0_0> () -> @out τ_0_0 for <Builtin.Int1>):
+  %1 = alloc_stack $Builtin.Int1
+  %2 = apply %0(%1) : $@once @callee_owned @substituted <τ_0_0> () -> @out τ_0_0 for <Builtin.Int1>
+  %3 = load [trivial] %1
+  dealloc_stack %1
+  return %3
+}
+
+sil [ossa] @call_escaping_at_most_once_closure_indirect : $@convention(thin) (@owned @callable(once) @callee_owned @substituted <τ_0_0> () -> @out τ_0_0 for <Builtin.Int1>) -> Builtin.Int1 {
+bb0(%0 : @owned $@callable(once) @callee_owned @substituted <τ_0_0> () -> @out τ_0_0 for <Builtin.Int1>):
+  %1 = alloc_stack $Builtin.Int1
+  %2 = apply %0(%1) : $@callable(once) @callee_owned @substituted <τ_0_0> () -> @out τ_0_0 for <Builtin.Int1>
+  %3 = load [trivial] %1
+  dealloc_stack %1
+  return %3
+}
+
+sil [ossa] @call_at_most_once_closure : $@convention(thin) (@owned @noescape @callable(once) @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>) -> Builtin.Int1 {
+bb0(%0 : @owned $@noescape @callable(once) @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>):
+  %1 = apply %0() : $@noescape @callable(once) @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>
+  return %1
+}
+
+sil shared [transparent] [reabstraction_thunk] [ossa] @escaping_exactly_once_closure_thunk : $@convention(thin) (@owned @once @callee_owned () -> Builtin.Int1) -> @out Builtin.Int1 {
+bb0(%0 : $*Builtin.Int1, %1 : @owned $@once @callee_owned () -> Builtin.Int1):
+  %2 = apply %1() : $@once @callee_owned () -> Builtin.Int1
+  store %2 to [trivial] %0
+  %4 = tuple ()
+  return %4
+}
+
+sil shared [transparent] [reabstraction_thunk] [ossa] @escaping_at_most_once_closure_thunk : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> Builtin.Int1) -> @out Builtin.Int1 {
+bb0(%0 : $*Builtin.Int1, %1 : @owned $@noescape @callable(once) @callee_owned () -> Builtin.Int1):
+  %2 = apply %1() : $@noescape @callable(once) @callee_owned () -> Builtin.Int1
+  store %2 to [trivial] %0
+  %4 = tuple ()
+  return %4
+}
+sil @exactly_once_closure_fun : $@convention(thin) (Builtin.Int1) -> Builtin.Int1
+
+sil [ossa] @call_exactly_once_closure : $@convention(thin) (@owned @noescape @once @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>) -> Builtin.Int1 {
+bb0(%0 : @owned $@noescape @once @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>):
+  %1 = apply %0() : $@noescape @once @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>
+  return %1
+}
+
+sil [ossa] @call_exactly_once_closure_indirect : $@convention(thin) (@owned @noescape @once @callee_owned @substituted <τ_0_0> () -> @out τ_0_0 for <Builtin.Int1>) -> Builtin.Int1 {
+bb0(%0 : @owned $@noescape @once @callee_owned @substituted <τ_0_0> () -> @out τ_0_0 for <Builtin.Int1>):
+  %1 = alloc_stack $Builtin.Int1
+  %2 = apply %0(%1) : $@noescape @once @callee_owned @substituted <τ_0_0> () -> @out τ_0_0 for <Builtin.Int1>
+  %3 = load [trivial] %1
+  dealloc_stack %1
+  return %3
+}
+
+sil shared [transparent] [reabstraction_thunk] [ossa] @exactly_once_closure_thunk : $@convention(thin) (@owned @noescape @once @callee_owned () -> Builtin.Int1) -> @out Builtin.Int1 {
+bb0(%0 : $*Builtin.Int1, %1 : @owned $@noescape @once @callee_owned () -> Builtin.Int1):
+  %2 = apply %1() : $@noescape @once @callee_owned () -> Builtin.Int1
+  store %2 to [trivial] %0
+  %4 = tuple ()
+  return %4
+}
+
+// The compensating destroy of a conversion of an exactly-once closure must not
+// survive specialization.
+// CHECK-LABEL: sil [ossa] @test_exactly_once_closure_conversion :
+// CHECK-NOT:     partial_apply
+// CHECK-NOT:     destroy_value
+// CHECK:         [[F:%.*]] = function_ref @$s25call_exactly_once_closure0b1_c1_D4_funBi1_Tf1c_n
+// CHECK:         apply [[F]](%0)
+// CHECK-NOT:     destroy_value
+// CHECK:       } // end sil function 'test_exactly_once_closure_conversion'
+sil [ossa] @test_exactly_once_closure_conversion : $@convention(thin) (Builtin.Int1) -> Builtin.Int1 {
+bb0(%0 : $Builtin.Int1):
+  %1 = function_ref @exactly_once_closure_fun : $@convention(thin) (Builtin.Int1) -> Builtin.Int1
+  %2 = partial_apply [on_stack] [called_once] %1(%0) : $@convention(thin) (Builtin.Int1) -> Builtin.Int1
+  %3 = convert_function %2 to $@noescape @once @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>
+  %4 = function_ref @call_exactly_once_closure : $@convention(thin) (@owned @noescape @once @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  %5 = apply %4(%3) : $@convention(thin) (@owned @noescape @once @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  return %5
+}
+
+// An exactly-once closure that is called on another path can't be specialized,
+// because the compensating destroy on this path would trap.
+// CHECK-LABEL: sil [ossa] @test_exactly_once_closure_multiple_uses :
+// CHECK:       bb2:
+// CHECK:         [[C:%.*]] = convert_function
+// CHECK:         [[F:%.*]] = function_ref @call_exactly_once_closure :
+// CHECK-NEXT:    apply [[F]]([[C]])
+// CHECK-NOT:     destroy_value
+// CHECK:       } // end sil function 'test_exactly_once_closure_multiple_uses'
+sil [ossa] @test_exactly_once_closure_multiple_uses : $@convention(thin) (Builtin.Int1, Builtin.Int1) -> Builtin.Int1 {
+bb0(%0 : $Builtin.Int1, %1 : $Builtin.Int1):
+  %2 = function_ref @exactly_once_closure_fun : $@convention(thin) (Builtin.Int1) -> Builtin.Int1
+  %3 = partial_apply [on_stack] [called_once] %2(%0) : $@convention(thin) (Builtin.Int1) -> Builtin.Int1
+  cond_br %1, bb1, bb2
+
+bb1:
+  %5 = apply %3() : $@noescape @once @callee_owned () -> Builtin.Int1
+  br bb3(%5)
+
+bb2:
+  %7 = convert_function %3 to $@noescape @once @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>
+  %8 = function_ref @call_exactly_once_closure : $@convention(thin) (@owned @noescape @once @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  %9 = apply %8(%7) : $@convention(thin) (@owned @noescape @once @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  br bb3(%9)
+
+bb3(%11 : $Builtin.Int1):
+  return %11
+}
+
+// The same for a re-abstraction thunk of an exactly-once closure.
+// CHECK-LABEL: sil [ossa] @test_exactly_once_closure_thunk_multiple_uses :
+// CHECK:       bb2:
+// CHECK:         [[C:%.*]] = convert_function
+// CHECK:         [[F:%.*]] = function_ref @call_exactly_once_closure_indirect :
+// CHECK-NEXT:    apply [[F]]([[C]])
+// CHECK-NOT:     destroy_value
+// CHECK:       } // end sil function 'test_exactly_once_closure_thunk_multiple_uses'
+sil [ossa] @test_exactly_once_closure_thunk_multiple_uses : $@convention(thin) (Builtin.Int1, Builtin.Int1) -> Builtin.Int1 {
+bb0(%0 : $Builtin.Int1, %1 : $Builtin.Int1):
+  %2 = function_ref @exactly_once_closure_fun : $@convention(thin) (Builtin.Int1) -> Builtin.Int1
+  %3 = partial_apply [on_stack] [called_once] %2(%0) : $@convention(thin) (Builtin.Int1) -> Builtin.Int1
+  %4 = function_ref @exactly_once_closure_thunk : $@convention(thin) (@owned @noescape @once @callee_owned () -> Builtin.Int1) -> @out Builtin.Int1
+  %5 = partial_apply [on_stack] [called_once] %4(%3) : $@convention(thin) (@owned @noescape @once @callee_owned () -> Builtin.Int1) -> @out Builtin.Int1
+  %6 = alloc_stack $Builtin.Int1
+  cond_br %1, bb1, bb2
+
+bb1:
+  %8 = apply %5(%6) : $@noescape @once @callee_owned () -> @out Builtin.Int1
+  %9 = load [trivial] %6
+  br bb3(%9)
+
+bb2:
+  %11 = convert_function %5 to $@noescape @once @callee_owned @substituted <τ_0_0> () -> @out τ_0_0 for <Builtin.Int1>
+  %12 = function_ref @call_exactly_once_closure_indirect : $@convention(thin) (@owned @noescape @once @callee_owned @substituted <τ_0_0> () -> @out τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  %13 = apply %12(%11) : $@convention(thin) (@owned @noescape @once @callee_owned @substituted <τ_0_0> () -> @out τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  br bb3(%13)
+
+bb3(%15 : $Builtin.Int1):
+  dealloc_stack %6
+  return %15
+}
+
+// A heap-allocated re-abstraction thunk of an exactly-once closure must be
+// deleted together with the closure.
+// CHECK-LABEL: sil [ossa] @test_exactly_once_closure_escaping_thunk :
+// CHECK-NOT:     partial_apply
+// CHECK:         [[C:%.*]] = copy_value %0
+// CHECK-NOT:     partial_apply
+// CHECK:         destroy_value %0
+// CHECK:         [[F:%.*]] = function_ref @$s43call_escaping_exactly_once_closure_indirect{{.*}}
+// CHECK-NEXT:    apply [[F]]([[C]])
+// CHECK-NEXT:    return
+// CHECK:       } // end sil function 'test_exactly_once_closure_escaping_thunk'
+sil [ossa] @test_exactly_once_closure_escaping_thunk : $@convention(thin) (@owned ClosureCaptureClass) -> Builtin.Int1 {
+bb0(%0 : @owned $ClosureCaptureClass):
+  %1 = function_ref @exactly_once_closure_class_fun : $@convention(thin) (@guaranteed ClosureCaptureClass) -> Builtin.Int1
+  %2 = partial_apply [called_once] %1(%0) : $@convention(thin) (@guaranteed ClosureCaptureClass) -> Builtin.Int1
+  %3 = function_ref @escaping_exactly_once_closure_thunk : $@convention(thin) (@owned @once @callee_owned () -> Builtin.Int1) -> @out Builtin.Int1
+  %4 = partial_apply [called_once] %3(%2) : $@convention(thin) (@owned @once @callee_owned () -> Builtin.Int1) -> @out Builtin.Int1
+  %5 = convert_function %4 to $@once @callee_owned @substituted <τ_0_0> () -> @out τ_0_0 for <Builtin.Int1>
+  %6 = function_ref @call_escaping_exactly_once_closure_indirect : $@convention(thin) (@owned @once @callee_owned @substituted <τ_0_0> () -> @out τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  %7 = apply %6(%5) : $@convention(thin) (@owned @once @callee_owned @substituted <τ_0_0> () -> @out τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  return %7
+}
+
+// The same for an at-most-once closure with a move-only capture, which is
+// transferred to the specialized apply.
+// CHECK-LABEL: sil [ossa] @test_at_most_once_closure_escaping_thunk :
+// CHECK-NOT:     partial_apply
+// CHECK:         [[F:%.*]] = function_ref @$s43call_escaping_at_most_once_closure_indirect{{.*}}
+// CHECK-NEXT:    apply [[F]](%0)
+// CHECK-NEXT:    return
+// CHECK:       } // end sil function 'test_at_most_once_closure_escaping_thunk'
+sil [ossa] @test_at_most_once_closure_escaping_thunk : $@convention(thin) (@owned ClosureCaptureNoncopyable) -> Builtin.Int1 {
+bb0(%0 : @owned $ClosureCaptureNoncopyable):
+  %1 = function_ref @at_most_once_closure_noncopyable_fun : $@convention(thin) (@owned ClosureCaptureNoncopyable) -> Builtin.Int1
+  %2 = partial_apply [on_stack] [called_at_most_once] %1(%0) : $@convention(thin) (@owned ClosureCaptureNoncopyable) -> Builtin.Int1
+  %3 = function_ref @escaping_at_most_once_closure_thunk : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> Builtin.Int1) -> @out Builtin.Int1
+  %4 = partial_apply [called_at_most_once] %3(%2) : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> Builtin.Int1) -> @out Builtin.Int1
+  %5 = convert_function %4 to $@callable(once) @callee_owned @substituted <τ_0_0> () -> @out τ_0_0 for <Builtin.Int1>
+  %6 = function_ref @call_escaping_at_most_once_closure_indirect : $@convention(thin) (@owned @callable(once) @callee_owned @substituted <τ_0_0> () -> @out τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  %7 = apply %6(%5) : $@convention(thin) (@owned @callable(once) @callee_owned @substituted <τ_0_0> () -> @out τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  return %7
+}
+
+// CHECK-LABEL: sil [ossa] @test_exactly_once_closure_mark_dependence :
+// CHECK-NOT:     partial_apply
+// CHECK-NOT:     destroy_value
+// CHECK:         [[F:%.*]] = function_ref @$s25call_exactly_once_closure{{.*}}
+// CHECK-NEXT:    apply [[F]](
+// CHECK-NOT:     destroy_value
+// CHECK:       } // end sil function 'test_exactly_once_closure_mark_dependence'
+sil [ossa] @test_exactly_once_closure_mark_dependence : $@convention(thin) (Builtin.Int1) -> Builtin.Int1 {
+bb0(%0 : $Builtin.Int1):
+  %1 = alloc_stack $Builtin.Int1
+  store %0 to [trivial] %1
+  %3 = function_ref @exactly_once_closure_inout_fun : $@convention(thin) (@inout_aliasable Builtin.Int1) -> Builtin.Int1
+  %4 = partial_apply [on_stack] [called_once] %3(%1) : $@convention(thin) (@inout_aliasable Builtin.Int1) -> Builtin.Int1
+  %5 = mark_dependence [nonescaping] %4 on %1
+  %6 = convert_function %5 to $@noescape @once @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>
+  %7 = function_ref @call_exactly_once_closure : $@convention(thin) (@owned @noescape @once @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  %8 = apply %7(%6) : $@convention(thin) (@owned @noescape @once @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  dealloc_stack %1
+  return %8
+}
+
+// CHECK-LABEL: sil [ossa] @test_exactly_once_closure_debug_value :
+// CHECK-NOT:     partial_apply
+// CHECK-NOT:     destroy_value
+// CHECK:         [[F:%.*]] = function_ref @$s25call_exactly_once_closure0b1_c1_D4_funBi1_Tf1c_n
+// CHECK-NEXT:    apply [[F]](%0)
+// CHECK-NEXT:    return
+// CHECK:       } // end sil function 'test_exactly_once_closure_debug_value'
+sil [ossa] @test_exactly_once_closure_debug_value : $@convention(thin) (Builtin.Int1) -> Builtin.Int1 {
+bb0(%0 : $Builtin.Int1):
+  %1 = function_ref @exactly_once_closure_fun : $@convention(thin) (Builtin.Int1) -> Builtin.Int1
+  %2 = partial_apply [on_stack] [called_once] %1(%0) : $@convention(thin) (Builtin.Int1) -> Builtin.Int1
+  %3 = convert_function %2 to $@noescape @once @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>
+  debug_value %3, let, name "body"
+  %5 = function_ref @call_exactly_once_closure : $@convention(thin) (@owned @noescape @once @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  %6 = apply %5(%3) : $@convention(thin) (@owned @noescape @once @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  return %6
+}
+
+// A dead-end destroy on another path doesn't prevent specialization.
+// CHECK-LABEL: sil [ossa] @test_exactly_once_closure_dead_end_destroy :
+// CHECK-NOT:     partial_apply
+// CHECK-NOT:     destroy_value
+// CHECK:         [[F:%.*]] = function_ref @$s34call_exactly_once_closure_indirect{{.*}}
+// CHECK-NEXT:    apply [[F]](%0)
+// CHECK-NOT:     destroy_value
+// CHECK:       } // end sil function 'test_exactly_once_closure_dead_end_destroy'
+sil [ossa] @test_exactly_once_closure_dead_end_destroy : $@convention(thin) (Builtin.Int1, Builtin.Int1) -> Builtin.Int1 {
+bb0(%0 : $Builtin.Int1, %1 : $Builtin.Int1):
+  %2 = function_ref @exactly_once_closure_fun : $@convention(thin) (Builtin.Int1) -> Builtin.Int1
+  %3 = partial_apply [on_stack] [called_once] %2(%0) : $@convention(thin) (Builtin.Int1) -> Builtin.Int1
+  %4 = function_ref @exactly_once_closure_thunk : $@convention(thin) (@owned @noescape @once @callee_owned () -> Builtin.Int1) -> @out Builtin.Int1
+  %5 = partial_apply [on_stack] [called_once] %4(%3) : $@convention(thin) (@owned @noescape @once @callee_owned () -> Builtin.Int1) -> @out Builtin.Int1
+  %6 = convert_function %5 to $@noescape @once @callee_owned @substituted <τ_0_0> () -> @out τ_0_0 for <Builtin.Int1>
+  cond_br %1, bb1, bb2
+
+bb1:
+  %8 = function_ref @call_exactly_once_closure_indirect : $@convention(thin) (@owned @noescape @once @callee_owned @substituted <τ_0_0> () -> @out τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  %9 = apply %8(%6) : $@convention(thin) (@owned @noescape @once @callee_owned @substituted <τ_0_0> () -> @out τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  return %9
+
+bb2:
+  destroy_value [dead_end] %6
+  %12 = function_ref @closure_specialization_fatal : $@convention(thin) () -> Never
+  %13 = apply %12() : $@convention(thin) () -> Never
+  unreachable
+}
+
+// A move-only capture is transferred from the closure to the specialized apply,
+// so the dead end destroys the capture instead of the closure.
+// CHECK-LABEL: sil [ossa] @test_exactly_once_closure_dead_end_destroy_move_only_capture :
+// CHECK-NOT:     partial_apply
+// CHECK:       bb1:
+// CHECK:         [[F:%.*]] = function_ref @$s25call_exactly_once_closure{{.*}}
+// CHECK-NEXT:    apply [[F]](%0)
+// CHECK:       bb2:
+// CHECK-NOT:     destroy_value
+// CHECK:         destroy_value [dead_end] %0
+// CHECK-NEXT:    unreachable
+// CHECK:       } // end sil function 'test_exactly_once_closure_dead_end_destroy_move_only_capture'
+sil [ossa] @test_exactly_once_closure_dead_end_destroy_move_only_capture : $@convention(thin) (@owned ClosureCaptureNoncopyable, Builtin.Int1) -> Builtin.Int1 {
+bb0(%0 : @owned $ClosureCaptureNoncopyable, %1 : $Builtin.Int1):
+  %2 = function_ref @at_most_once_closure_noncopyable_fun : $@convention(thin) (@owned ClosureCaptureNoncopyable) -> Builtin.Int1
+  %3 = partial_apply [on_stack] [called_once] %2(%0) : $@convention(thin) (@owned ClosureCaptureNoncopyable) -> Builtin.Int1
+  %4 = convert_function %3 to $@noescape @once @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>
+  cond_br %1, bb1, bb2
+
+bb1:
+  %6 = function_ref @call_exactly_once_closure : $@convention(thin) (@owned @noescape @once @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  %7 = apply %6(%4) : $@convention(thin) (@owned @noescape @once @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  return %7
+
+bb2:
+  destroy_value [dead_end] %4
+  %10 = function_ref @closure_specialization_fatal : $@convention(thin) () -> Never
+  %11 = apply %10() : $@convention(thin) () -> Never
+  unreachable
+}
+
+// The same for an at-most-once closure.
+// CHECK-LABEL: sil [ossa] @test_at_most_once_closure_dead_end_destroy_move_only_capture :
+// CHECK-NOT:     partial_apply
+// CHECK:       bb1:
+// CHECK:         [[F:%.*]] = function_ref @$s25call_at_most_once_closure{{.*}}
+// CHECK-NEXT:    apply [[F]](%0)
+// CHECK:       bb2:
+// CHECK-NOT:     destroy_value
+// CHECK:         destroy_value [dead_end] %0
+// CHECK-NEXT:    unreachable
+// CHECK:       } // end sil function 'test_at_most_once_closure_dead_end_destroy_move_only_capture'
+sil [ossa] @test_at_most_once_closure_dead_end_destroy_move_only_capture : $@convention(thin) (@owned ClosureCaptureNoncopyable, Builtin.Int1) -> Builtin.Int1 {
+bb0(%0 : @owned $ClosureCaptureNoncopyable, %1 : $Builtin.Int1):
+  %2 = function_ref @at_most_once_closure_noncopyable_fun : $@convention(thin) (@owned ClosureCaptureNoncopyable) -> Builtin.Int1
+  %3 = partial_apply [on_stack] [called_at_most_once] %2(%0) : $@convention(thin) (@owned ClosureCaptureNoncopyable) -> Builtin.Int1
+  %4 = convert_function %3 to $@noescape @callable(once) @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>
+  cond_br %1, bb1, bb2
+
+bb1:
+  %6 = function_ref @call_at_most_once_closure : $@convention(thin) (@owned @noescape @callable(once) @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  %7 = apply %6(%4) : $@convention(thin) (@owned @noescape @callable(once) @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  return %7
+
+bb2:
+  destroy_value [dead_end] %4
+  %10 = function_ref @closure_specialization_fatal : $@convention(thin) () -> Never
+  %11 = apply %10() : $@convention(thin) () -> Never
+  unreachable
+}
+
+// The same with the dead-end destroy directly on the closure.
+// CHECK-LABEL: sil [ossa] @test_exactly_once_closure_dead_end_destroy_of_closure_move_only_capture :
+// CHECK-NOT:     partial_apply
+// CHECK:       bb1:
+// CHECK:         [[F:%.*]] = function_ref @$s39call_exactly_once_closure_unsubstituted{{.*}}
+// CHECK-NEXT:    apply [[F]](%0)
+// CHECK:       bb2:
+// CHECK-NOT:     destroy_value
+// CHECK:         destroy_value [dead_end] %0
+// CHECK-NEXT:    unreachable
+// CHECK:       } // end sil function 'test_exactly_once_closure_dead_end_destroy_of_closure_move_only_capture'
+sil [ossa] @test_exactly_once_closure_dead_end_destroy_of_closure_move_only_capture : $@convention(thin) (@owned ClosureCaptureNoncopyable, Builtin.Int1) -> Builtin.Int1 {
+bb0(%0 : @owned $ClosureCaptureNoncopyable, %1 : $Builtin.Int1):
+  %2 = function_ref @at_most_once_closure_noncopyable_fun : $@convention(thin) (@owned ClosureCaptureNoncopyable) -> Builtin.Int1
+  %3 = partial_apply [on_stack] [called_once] %2(%0) : $@convention(thin) (@owned ClosureCaptureNoncopyable) -> Builtin.Int1
+  cond_br %1, bb1, bb2
+
+bb1:
+  %5 = function_ref @call_exactly_once_closure_unsubstituted : $@convention(thin) (@owned @noescape @once @callee_owned () -> Builtin.Int1) -> Builtin.Int1
+  %6 = apply %5(%3) : $@convention(thin) (@owned @noescape @once @callee_owned () -> Builtin.Int1) -> Builtin.Int1
+  return %6
+
+bb2:
+  destroy_value [dead_end] %3
+  %9 = function_ref @closure_specialization_fatal : $@convention(thin) () -> Never
+  %10 = apply %9() : $@convention(thin) () -> Never
+  unreachable
+}
+
+// The same with the closure wrapped in a re-abstraction thunk.
+// CHECK-LABEL: sil [ossa] @test_exactly_once_closure_thunk_dead_end_destroy_move_only_capture :
+// CHECK-NOT:     partial_apply
+// CHECK:       bb1:
+// CHECK:         [[F:%.*]] = function_ref @$s34call_exactly_once_closure_indirect{{.*}}
+// CHECK-NEXT:    apply [[F]](%0)
+// CHECK:       bb2:
+// CHECK-NOT:     destroy_value
+// CHECK:         destroy_value [dead_end] %0
+// CHECK-NEXT:    unreachable
+// CHECK:       } // end sil function 'test_exactly_once_closure_thunk_dead_end_destroy_move_only_capture'
+sil [ossa] @test_exactly_once_closure_thunk_dead_end_destroy_move_only_capture : $@convention(thin) (@owned ClosureCaptureNoncopyable, Builtin.Int1) -> Builtin.Int1 {
+bb0(%0 : @owned $ClosureCaptureNoncopyable, %1 : $Builtin.Int1):
+  %2 = function_ref @at_most_once_closure_noncopyable_fun : $@convention(thin) (@owned ClosureCaptureNoncopyable) -> Builtin.Int1
+  %3 = partial_apply [on_stack] [called_once] %2(%0) : $@convention(thin) (@owned ClosureCaptureNoncopyable) -> Builtin.Int1
+  %4 = function_ref @exactly_once_closure_thunk : $@convention(thin) (@owned @noescape @once @callee_owned () -> Builtin.Int1) -> @out Builtin.Int1
+  %5 = partial_apply [on_stack] [called_once] %4(%3) : $@convention(thin) (@owned @noescape @once @callee_owned () -> Builtin.Int1) -> @out Builtin.Int1
+  %6 = convert_function %5 to $@noescape @once @callee_owned @substituted <τ_0_0> () -> @out τ_0_0 for <Builtin.Int1>
+  cond_br %1, bb1, bb2
+
+bb1:
+  %8 = function_ref @call_exactly_once_closure_indirect : $@convention(thin) (@owned @noescape @once @callee_owned @substituted <τ_0_0> () -> @out τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  %9 = apply %8(%6) : $@convention(thin) (@owned @noescape @once @callee_owned @substituted <τ_0_0> () -> @out τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  return %9
+
+bb2:
+  destroy_value [dead_end] %6
+  %12 = function_ref @closure_specialization_fatal : $@convention(thin) () -> Never
+  %13 = apply %12() : $@convention(thin) () -> Never
+  unreachable
+}
+
+// The same with a mark_dependence of the closure on its address capture.
+// CHECK-LABEL: sil [ossa] @test_exactly_once_closure_mark_dependence_dead_end_destroy_move_only_capture :
+// CHECK-NOT:     partial_apply
+// CHECK:       bb1:
+// CHECK:         [[F:%.*]] = function_ref @$s25call_exactly_once_closure{{.*}}
+// CHECK-NEXT:    apply [[F]](%0,
+// CHECK:       bb2:
+// CHECK-NOT:     destroy_value
+// CHECK:         destroy_value [dead_end] %0
+// CHECK-NEXT:    unreachable
+// CHECK:       } // end sil function 'test_exactly_once_closure_mark_dependence_dead_end_destroy_move_only_capture'
+sil [ossa] @test_exactly_once_closure_mark_dependence_dead_end_destroy_move_only_capture : $@convention(thin) (@owned ClosureCaptureNoncopyable, Builtin.Int1) -> Builtin.Int1 {
+bb0(%0 : @owned $ClosureCaptureNoncopyable, %1 : $Builtin.Int1):
+  %2 = alloc_stack $Builtin.Int1
+  store %1 to [trivial] %2
+  %4 = function_ref @exactly_once_closure_noncopyable_inout_fun : $@convention(thin) (@owned ClosureCaptureNoncopyable, @inout_aliasable Builtin.Int1) -> Builtin.Int1
+  %5 = partial_apply [on_stack] [called_once] %4(%0, %2) : $@convention(thin) (@owned ClosureCaptureNoncopyable, @inout_aliasable Builtin.Int1) -> Builtin.Int1
+  %6 = mark_dependence [nonescaping] %5 on %2
+  %7 = convert_function %6 to $@noescape @once @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>
+  cond_br %1, bb1, bb2
+
+bb1:
+  %9 = function_ref @call_exactly_once_closure : $@convention(thin) (@owned @noescape @once @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  %10 = apply %9(%7) : $@convention(thin) (@owned @noescape @once @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  dealloc_stack %2
+  return %10
+
+bb2:
+  destroy_value [dead_end] %7
+  %14 = function_ref @closure_specialization_fatal : $@convention(thin) () -> Never
+  %15 = apply %14() : $@convention(thin) () -> Never
+  unreachable
+}
+
+// The same with two dead ends.
+// CHECK-LABEL: sil [ossa] @test_exactly_once_closure_two_dead_ends_move_only_capture :
+// CHECK-NOT:     partial_apply
+// CHECK:       bb2:
+// CHECK:         destroy_value [dead_end] %0
+// CHECK-NEXT:    unreachable
+// CHECK:       bb3:
+// CHECK:         destroy_value [dead_end] %0
+// CHECK-NEXT:    unreachable
+// CHECK:       bb4:
+// CHECK:         [[F:%.*]] = function_ref @$s39call_exactly_once_closure_unsubstituted{{.*}}
+// CHECK-NEXT:    apply [[F]](%0)
+// CHECK:       } // end sil function 'test_exactly_once_closure_two_dead_ends_move_only_capture'
+sil [ossa] @test_exactly_once_closure_two_dead_ends_move_only_capture : $@convention(thin) (@owned ClosureCaptureNoncopyable, Builtin.Int1, Builtin.Int1) -> Builtin.Int1 {
+bb0(%0 : @owned $ClosureCaptureNoncopyable, %1 : $Builtin.Int1, %2 : $Builtin.Int1):
+  %3 = function_ref @at_most_once_closure_noncopyable_fun : $@convention(thin) (@owned ClosureCaptureNoncopyable) -> Builtin.Int1
+  %4 = partial_apply [on_stack] [called_once] %3(%0) : $@convention(thin) (@owned ClosureCaptureNoncopyable) -> Builtin.Int1
+  cond_br %1, bb1, bb4
+
+bb1:
+  cond_br %2, bb2, bb3
+
+bb2:
+  destroy_value [dead_end] %4
+  %8 = function_ref @closure_specialization_fatal : $@convention(thin) () -> Never
+  %9 = apply %8() : $@convention(thin) () -> Never
+  unreachable
+
+bb3:
+  destroy_value [dead_end] %4
+  %12 = function_ref @closure_specialization_fatal : $@convention(thin) () -> Never
+  %13 = apply %12() : $@convention(thin) () -> Never
+  unreachable
+
+bb4:
+  %15 = function_ref @call_exactly_once_closure_unsubstituted : $@convention(thin) (@owned @noescape @once @callee_owned () -> Builtin.Int1) -> Builtin.Int1
+  %16 = apply %15(%4) : $@convention(thin) (@owned @noescape @once @callee_owned () -> Builtin.Int1) -> Builtin.Int1
+  return %16
+}
+
+// Two closures with move-only captures, passed to the same apply.
+// CHECK-LABEL: sil [ossa] @test_two_exactly_once_closures_dead_end_destroy_move_only_captures :
+// CHECK-NOT:     partial_apply
+// CHECK:       bb1:
+// CHECK:         [[F:%.*]] = function_ref @$s30call_two_exactly_once_closures{{.*}}
+// CHECK-NEXT:    apply [[F]](%0, %1)
+// CHECK:       bb2:
+// CHECK-DAG:     destroy_value [dead_end] %0
+// CHECK-DAG:     destroy_value [dead_end] %1
+// CHECK:         unreachable
+// CHECK:       } // end sil function 'test_two_exactly_once_closures_dead_end_destroy_move_only_captures'
+sil [ossa] @test_two_exactly_once_closures_dead_end_destroy_move_only_captures : $@convention(thin) (@owned ClosureCaptureNoncopyable, @owned ClosureCaptureNoncopyable, Builtin.Int1) -> Builtin.Int1 {
+bb0(%0 : @owned $ClosureCaptureNoncopyable, %1 : @owned $ClosureCaptureNoncopyable, %2 : $Builtin.Int1):
+  %3 = function_ref @at_most_once_closure_noncopyable_fun : $@convention(thin) (@owned ClosureCaptureNoncopyable) -> Builtin.Int1
+  %4 = partial_apply [on_stack] [called_once] %3(%0) : $@convention(thin) (@owned ClosureCaptureNoncopyable) -> Builtin.Int1
+  %5 = partial_apply [on_stack] [called_once] %3(%1) : $@convention(thin) (@owned ClosureCaptureNoncopyable) -> Builtin.Int1
+  cond_br %2, bb1, bb2
+
+bb1:
+  %7 = function_ref @call_two_exactly_once_closures : $@convention(thin) (@owned @noescape @once @callee_owned () -> Builtin.Int1, @owned @noescape @once @callee_owned () -> Builtin.Int1) -> Builtin.Int1
+  %8 = apply %7(%4, %5) : $@convention(thin) (@owned @noescape @once @callee_owned () -> Builtin.Int1, @owned @noescape @once @callee_owned () -> Builtin.Int1) -> Builtin.Int1
+  return %8
+
+bb2:
+  destroy_value [dead_end] %5
+  destroy_value [dead_end] %4
+  %12 = function_ref @closure_specialization_fatal : $@convention(thin) () -> Never
+  %13 = apply %12() : $@convention(thin) () -> Never
+  unreachable
+}
+
+// A consumed copyable capture is copied for the specialized apply instead of
+// being transferred, so the dead end destroys the copy and the moved capture.
+// CHECK-LABEL: sil [ossa] @test_exactly_once_closure_dead_end_destroy_mixed_captures :
+// CHECK-NOT:     partial_apply
+// CHECK:         [[COPY:%.*]] = copy_value %1
+// CHECK:       bb1:
+// CHECK:         [[F:%.*]] = function_ref @$s25call_exactly_once_closure{{.*}}
+// CHECK-NEXT:    apply [[F]](%0, [[COPY]])
+// CHECK:       bb2:
+// CHECK-DAG:     destroy_value [[COPY]]
+// CHECK-DAG:     destroy_value [dead_end] %0
+// CHECK:       } // end sil function 'test_exactly_once_closure_dead_end_destroy_mixed_captures'
+sil [ossa] @test_exactly_once_closure_dead_end_destroy_mixed_captures : $@convention(thin) (@owned ClosureCaptureNoncopyable, @owned ClosureCaptureClass, Builtin.Int1) -> Builtin.Int1 {
+bb0(%0 : @owned $ClosureCaptureNoncopyable, %1 : @owned $ClosureCaptureClass, %2 : $Builtin.Int1):
+  %3 = function_ref @exactly_once_closure_noncopyable_class_fun : $@convention(thin) (@owned ClosureCaptureNoncopyable, @owned ClosureCaptureClass) -> Builtin.Int1
+  %4 = partial_apply [on_stack] [called_once] %3(%0, %1) : $@convention(thin) (@owned ClosureCaptureNoncopyable, @owned ClosureCaptureClass) -> Builtin.Int1
+  %5 = convert_function %4 to $@noescape @once @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>
+  cond_br %2, bb1, bb2
+
+bb1:
+  %7 = function_ref @call_exactly_once_closure : $@convention(thin) (@owned @noescape @once @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  %8 = apply %7(%5) : $@convention(thin) (@owned @noescape @once @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  return %8
+
+bb2:
+  destroy_value [dead_end] %5
+  %11 = function_ref @closure_specialization_fatal : $@convention(thin) () -> Never
+  %12 = apply %11() : $@convention(thin) () -> Never
+  unreachable
+}
+
+// Dropping an exactly-once closure that's converted without deiniting traps,
+// so a destroy on another path prevents specialization.
+// CHECK-LABEL: sil [ossa] @test_exactly_once_closure_dropped_without_deiniting :
+// CHECK:       bb1:
+// CHECK:         [[F:%.*]] = function_ref @call_at_most_once_closure :
+// CHECK-NEXT:    apply [[F]](
+// CHECK:       bb2:
+// CHECK-NEXT:    destroy_value
+// CHECK:       } // end sil function 'test_exactly_once_closure_dropped_without_deiniting'
+sil [ossa] @test_exactly_once_closure_dropped_without_deiniting : $@convention(thin) (Builtin.Int1, Builtin.Int1) -> Builtin.Int1 {
+bb0(%0 : $Builtin.Int1, %1 : $Builtin.Int1):
+  %2 = function_ref @exactly_once_closure_fun : $@convention(thin) (Builtin.Int1) -> Builtin.Int1
+  %3 = partial_apply [on_stack] [called_once] %2(%0) : $@convention(thin) (Builtin.Int1) -> Builtin.Int1
+  %4 = convert_function %3 to [without_actually_deiniting] $@noescape @callable(once) @callee_owned () -> Builtin.Int1
+  %5 = convert_function %4 to $@noescape @callable(once) @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>
+  cond_br %1, bb1, bb2
+
+bb1:
+  %7 = function_ref @call_at_most_once_closure : $@convention(thin) (@owned @noescape @callable(once) @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  %8 = apply %7(%5) : $@convention(thin) (@owned @noescape @callable(once) @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  br bb3(%8)
+
+bb2:
+  destroy_value %5
+  br bb3(%1)
+
+bb3(%12 : $Builtin.Int1):
+  return %12
+}
+
+sil @captureless_closure_fun : $@convention(thin) () -> Builtin.Int1
+
+sil shared [transparent] [reabstraction_thunk] [ossa] @plain_to_exactly_once_closure_thunk : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Builtin.Int1) -> @out Builtin.Int1 {
+bb0(%0 : $*Builtin.Int1, %1 : @guaranteed $@noescape @callee_guaranteed () -> Builtin.Int1):
+  %2 = apply %1() : $@noescape @callee_guaranteed () -> Builtin.Int1
+  store %2 to [trivial] %0
+  %4 = tuple ()
+  return %4
+}
+
+// A captureless exactly-once closure has no ownership and is never destroyed.
+// CHECK-LABEL: sil [ossa] @test_captureless_exactly_once_closure :
+// CHECK-NOT:     thin_to_thick_function
+// CHECK:         [[F:%.*]] = function_ref @$s25call_exactly_once_closure{{.*}}
+// CHECK-NEXT:    apply [[F]]()
+// CHECK:       } // end sil function 'test_captureless_exactly_once_closure'
+sil [ossa] @test_captureless_exactly_once_closure : $@convention(thin) () -> Builtin.Int1 {
+bb0:
+  %0 = function_ref @captureless_closure_fun : $@convention(thin) () -> Builtin.Int1
+  %1 = thin_to_thick_function %0 to $@noescape @once @callee_owned () -> Builtin.Int1
+  %2 = convert_function %1 to $@noescape @once @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>
+  %3 = function_ref @call_exactly_once_closure : $@convention(thin) (@owned @noescape @once @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  %4 = apply %3(%2) : $@convention(thin) (@owned @noescape @once @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  return %4
+}
+
+// An exactly-once thunk of a captureless closure must be deleted, too.
+// CHECK-LABEL: sil [ossa] @test_exactly_once_thunk_of_captureless_closure :
+// CHECK-NOT:     partial_apply
+// CHECK-NOT:     destroy_value
+// CHECK:         [[F:%.*]] = function_ref @$s34call_exactly_once_closure_indirect{{.*}}
+// CHECK-NEXT:    apply [[F]]()
+// CHECK:       } // end sil function 'test_exactly_once_thunk_of_captureless_closure'
+sil [ossa] @test_exactly_once_thunk_of_captureless_closure : $@convention(thin) () -> Builtin.Int1 {
+bb0:
+  %0 = function_ref @captureless_closure_fun : $@convention(thin) () -> Builtin.Int1
+  %1 = thin_to_thick_function %0 to $@noescape @callee_guaranteed () -> Builtin.Int1
+  %2 = function_ref @plain_to_exactly_once_closure_thunk : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Builtin.Int1) -> @out Builtin.Int1
+  %3 = partial_apply [on_stack] [called_once] %2(%1) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Builtin.Int1) -> @out Builtin.Int1
+  %4 = convert_function %3 to $@noescape @once @callee_owned @substituted <τ_0_0> () -> @out τ_0_0 for <Builtin.Int1>
+  %5 = function_ref @call_exactly_once_closure_indirect : $@convention(thin) (@owned @noescape @once @callee_owned @substituted <τ_0_0> () -> @out τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  %6 = apply %5(%4) : $@convention(thin) (@owned @noescape @once @callee_owned @substituted <τ_0_0> () -> @out τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  return %6
+}
+
+// A captureless exactly-once closure has no ownership, so it doesn't need to be
+// consumed by the exactly-once thunk that captures it.
+// CHECK-LABEL: sil [ossa] @test_exactly_once_thunk_of_captureless_exactly_once_closure :
+// CHECK-NOT:     partial_apply
+// CHECK-NOT:     destroy_value
+// CHECK:         [[F:%.*]] = function_ref @$s34call_exactly_once_closure_indirect{{.*}}
+// CHECK-NEXT:    apply [[F]]()
+// CHECK:       } // end sil function 'test_exactly_once_thunk_of_captureless_exactly_once_closure'
+sil [ossa] @test_exactly_once_thunk_of_captureless_exactly_once_closure : $@convention(thin) () -> Builtin.Int1 {
+bb0:
+  %0 = function_ref @captureless_closure_fun : $@convention(thin) () -> Builtin.Int1
+  %1 = thin_to_thick_function %0 to $@noescape @once @callee_owned () -> Builtin.Int1
+  %2 = function_ref @exactly_once_closure_thunk : $@convention(thin) (@owned @noescape @once @callee_owned () -> Builtin.Int1) -> @out Builtin.Int1
+  %3 = partial_apply [on_stack] [called_once] %2(%1) : $@convention(thin) (@owned @noescape @once @callee_owned () -> Builtin.Int1) -> @out Builtin.Int1
+  %4 = convert_function %3 to $@noescape @once @callee_owned @substituted <τ_0_0> () -> @out τ_0_0 for <Builtin.Int1>
+  %5 = function_ref @call_exactly_once_closure_indirect : $@convention(thin) (@owned @noescape @once @callee_owned @substituted <τ_0_0> () -> @out τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  %6 = apply %5(%4) : $@convention(thin) (@owned @noescape @once @callee_owned @substituted <τ_0_0> () -> @out τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  return %6
+}
+
+// Dropping an at-most-once closure with copyable captures doesn't trap, so it
+// can be specialized even if it's dropped on another path.
+// CHECK-LABEL: sil [ossa] @test_at_most_once_closure_dropped_on_other_path :
+// CHECK-NOT:     partial_apply
+// CHECK:         [[F:%.*]] = function_ref @$s25call_at_most_once_closure{{.*}}
+// CHECK-NEXT:    apply [[F]](%0)
+// CHECK:       } // end sil function 'test_at_most_once_closure_dropped_on_other_path'
+sil [ossa] @test_at_most_once_closure_dropped_on_other_path : $@convention(thin) (Builtin.Int1, Builtin.Int1) -> Builtin.Int1 {
+bb0(%0 : $Builtin.Int1, %1 : $Builtin.Int1):
+  %2 = function_ref @exactly_once_closure_fun : $@convention(thin) (Builtin.Int1) -> Builtin.Int1
+  %3 = partial_apply [on_stack] [called_at_most_once] %2(%0) : $@convention(thin) (Builtin.Int1) -> Builtin.Int1
+  %4 = convert_function %3 to $@noescape @callable(once) @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>
+  cond_br %1, bb1, bb2
+
+bb1:
+  %6 = function_ref @call_at_most_once_closure : $@convention(thin) (@owned @noescape @callable(once) @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  %7 = apply %6(%4) : $@convention(thin) (@owned @noescape @callable(once) @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  br bb3(%7)
+
+bb2:
+  destroy_value %4
+  br bb3(%1)
+
+bb3(%11 : $Builtin.Int1):
+  return %11
+}

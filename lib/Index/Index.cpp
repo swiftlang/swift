@@ -13,6 +13,9 @@
 #include "swift/Index/Index.h"
 
 #include "swift/AST/ASTContext.h"
+#include "swift/AST/AvailabilityDomain.h"
+#include "swift/AST/AvailabilitySpec.h"
+#include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/Comment.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/Expr.h"
@@ -27,7 +30,6 @@
 #include "swift/AST/TypeRepr.h"
 #include "swift/AST/Types.h"
 #include "swift/AST/USRGeneration.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/Basic/StringExtras.h"
 #include "swift/IDE/SourceEntityWalker.h"
@@ -35,12 +37,11 @@
 #include "swift/Markup/Markup.h"
 #include "swift/Parse/Lexer.h"
 #include "swift/Sema/IDETypeChecking.h"
+#include "clang/AST/DeclObjC.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/ErrorHandling.h"
-#include "llvm/Support/FileSystem.h"
 #include <optional>
-#include <tuple>
 
 using namespace swift;
 using namespace swift::index;
@@ -66,13 +67,18 @@ printArtificialName(const swift::AbstractStorageDecl *ASD, AccessorKind AK, llvm
   case AccessorKind::Init:
     OS << "init:" << ASD->getName();
     return false;
-
+  case AccessorKind::Borrow:
+    OS << "borrow:" << ASD->getName();
+    return false;
+  case AccessorKind::Mutate:
+    OS << "mutate:" << ASD->getName();
+    return false;
   case AccessorKind::Address:
   case AccessorKind::MutableAddress:
   case AccessorKind::Read:
-  case AccessorKind::Read2:
+  case AccessorKind::YieldingBorrow:
   case AccessorKind::Modify:
-  case AccessorKind::Modify2:
+  case AccessorKind::YieldingMutate:
     return true;
   }
 
@@ -91,20 +97,27 @@ bool index::printDisplayName(const swift::ValueDecl *D, llvm::raw_ostream &OS) {
   return false;
 }
 
-static bool isMemberwiseInit(swift::ValueDecl *D) {
+static std::optional<MemberwiseInitKind> isMemberwiseInit(swift::ValueDecl *D) {
   if (auto AFD = dyn_cast<AbstractFunctionDecl>(D))
     return AFD->isMemberwiseInitializer();
-  return false;
+  return std::nullopt;
 }
 
 static SourceLoc getLocForExtension(ExtensionDecl *D) {
-  // Use the 'End' token of the range, in case it is a compound name, e.g.
-  //   extension A.B {}
-  // we want the location of 'B' token.
-  if (auto *repr = D->getExtendedTypeRepr()) {
-    return repr->getSourceRange().End;
-  }
+  if (auto *repr = D->getExtendedTypeRepr())
+    return repr->getLoc();
   return SourceLoc();
+}
+
+static bool hasUsefulRoleInSystemModule(SymbolRoleSet roles) {
+  return roles & ((SymbolRoleSet)SymbolRole::Definition |
+                  (SymbolRoleSet)SymbolRole::Declaration |
+                  (SymbolRoleSet)SymbolRole::RelationChildOf |
+                  (SymbolRoleSet)SymbolRole::RelationBaseOf |
+                  (SymbolRoleSet)SymbolRole::RelationOverrideOf |
+                  (SymbolRoleSet)SymbolRole::RelationExtendedBy |
+                  (SymbolRoleSet)SymbolRole::RelationAccessorOf |
+                  (SymbolRoleSet)SymbolRole::RelationIBTypeOf);
 }
 
 namespace {
@@ -117,26 +130,32 @@ public:
   SourceFileOrModule(ModuleDecl &Mod) : SFOrMod(&Mod) {}
 
   SourceFile *getAsSourceFile() const {
-    return SFOrMod.dyn_cast<SourceFile *>();
+    return dyn_cast<SourceFile *>(SFOrMod);
   }
 
-  ModuleDecl *getAsModule() const { return SFOrMod.dyn_cast<ModuleDecl *>(); }
+  ModuleDecl *getAsModule() const {
+    return dyn_cast<ModuleDecl *>(SFOrMod);
+  }
 
   ModuleDecl &getModule() const {
-    if (auto SF = SFOrMod.dyn_cast<SourceFile *>())
+    if (auto SF = dyn_cast<SourceFile *>(SFOrMod))
       return *SF->getParentModule();
-    return *SFOrMod.get<ModuleDecl *>();
+    return *cast<ModuleDecl *>(SFOrMod);
   }
 
   ArrayRef<FileUnit *> getFiles() const {
-    return SFOrMod.is<SourceFile *>() ? *SFOrMod.getAddrOfPtr1()
-                                      : SFOrMod.get<ModuleDecl *>()->getFiles();
+    if (isa<SourceFile *>(SFOrMod)) {
+      SourceFile *const *SF = SFOrMod.getAddrOfPtr1();
+      return ArrayRef((FileUnit *const *)SF, 1);
+    } else {
+      return cast<ModuleDecl *>(SFOrMod)->getFiles();
+    }
   }
 
   StringRef getFilename() const {
-    if (auto *SF = SFOrMod.dyn_cast<SourceFile *>())
+    if (auto *SF = dyn_cast<SourceFile *>(SFOrMod))
       return SF->getFilename();
-    return SFOrMod.get<ModuleDecl *>()->getModuleFilename();
+    return cast<ModuleDecl *>(SFOrMod)->getModuleFilename();
   }
 
   void
@@ -144,10 +163,10 @@ public:
     constexpr ModuleDecl::ImportFilter ImportFilter =
       ModuleDecl::getImportFilterLocal();
 
-    if (auto *SF = SFOrMod.dyn_cast<SourceFile *>()) {
+    if (auto *SF = dyn_cast<SourceFile *>(SFOrMod)) {
       SF->getImportedModules(Modules, ImportFilter);
     } else {
-      SFOrMod.get<ModuleDecl *>()->getImportedModules(Modules, ImportFilter);
+      cast<ModuleDecl *>(SFOrMod)->getImportedModules(Modules, ImportFilter);
     }
   }
 };
@@ -242,10 +261,10 @@ public:
         hadViableContainer = true;
       };
       if (auto C = MapEntry->second) {
-        if (auto *D = C.dyn_cast<const Decl *>()) {
+        if (auto *D = dyn_cast<const Decl *>(C)) {
           tryContainer(D);
         } else {
-          auto *P = C.get<const Pattern *>();
+          auto *P = cast<const Pattern *>(C);
           P->forEachVariable([&](VarDecl *VD) {
             tryContainer(VD);
           });
@@ -347,13 +366,13 @@ private:
       return;
     }
 
-    if (auto *VD = Element.dyn_cast<const VarDecl *>()) {
+    if (auto *VD = dyn_cast<const VarDecl *>(Element)) {
       if (TR)
         Entry.Containers[TR] = VD;
 
       if (E)
         Entry.Containers[E] = VD;
-    } else if (auto *TP = Element.dyn_cast<const TuplePattern *>()) {
+    } else if (auto *TP = dyn_cast<const TuplePattern *>(Element)) {
       forEachPatternElementPreservingIndex(
           TP, [&](PatternElement Element, size_t Index) {
             associatePatternElement(Element, Index, TR, E, Entry);
@@ -434,6 +453,7 @@ struct MappedLoc {
 class IndexSwiftASTWalker : public SourceEntityWalker {
   IndexDataConsumer &IdxConsumer;
   SourceManager &SrcMgr;
+  SourceFile *SF;
   std::optional<unsigned> BufferID;
   bool enableWarnings;
 
@@ -596,7 +616,7 @@ class IndexSwiftASTWalker : public SourceEntityWalker {
 public:
   IndexSwiftASTWalker(IndexDataConsumer &IdxConsumer, ASTContext &Ctx,
                       SourceFile *SF = nullptr)
-      : IdxConsumer(IdxConsumer), SrcMgr(Ctx.SourceMgr),
+      : IdxConsumer(IdxConsumer), SrcMgr(Ctx.SourceMgr), SF(SF),
         BufferID(SF ? std::optional(SF->getBufferID()) : std::nullopt),
         enableWarnings(IdxConsumer.enableWarnings()) {}
 
@@ -633,6 +653,10 @@ private:
           ManuallyVisitedAccessorStack.back() != AD)
         return false; // already handled as part of the var decl.
     }
+
+    if (!handleAvailabilityDomainRefs(D))
+      return false;
+
     if (auto *VD = dyn_cast<ValueDecl>(D)) {
       if (!report(VD))
         return false;
@@ -683,6 +707,90 @@ private:
     return true;
   }
 
+  /// Reports a reference to the declaration that defines \p domain, if the
+  /// domain has one.
+  ///
+  /// If \p container is non-null, the reference is contained by it rather than
+  /// by the active container. An `@available` attribute needs this because the
+  /// active container is not the attributed decl when the walker visits a
+  /// variable in a pattern binding with more than one variable.
+  bool reportAvailabilityDomainRef(AvailabilityDomain domain, SourceLoc loc,
+                                   Decl *container = nullptr) {
+    auto *domainDecl = domain.getDecl();
+    if (!domainDecl)
+      return true;
+
+    if (!shouldIndex(domainDecl, /*IsRef=*/true))
+      return true;
+
+    IndexSymbol Info;
+    auto updateInfo = [&](IndexSymbol &info) {
+      if (!container)
+        return false;
+
+      // Keep the active container if the decl will not appear in the index.
+      if (auto *VD = dyn_cast<ValueDecl>(container))
+        if (!shouldIndex(VD, /*IsRef=*/true))
+          return false;
+
+      info.Relations.clear();
+      info.roles &= ~(SymbolRoleSet)SymbolRole::RelationContainedBy;
+      return addRelation(info, (SymbolRoleSet)SymbolRole::RelationContainedBy,
+                         container);
+    };
+    if (initIndexSymbol(domainDecl, loc, /*IsRef=*/true, Info, updateInfo))
+      return true;
+
+    // Like any other plain reference, a reference to a domain is not useful
+    // enough to record for a system module.
+    if (isSystemModule && !hasUsefulRoleInSystemModule(Info.roles))
+      return true;
+
+    if (!startEntity(domainDecl, Info, /*IsRef=*/true))
+      return !Cancelled;
+    return finishCurrentEntity();
+  }
+
+  /// Reports refs to the declarations behind the custom availability domains
+  /// named by the `@available` attributes attached to \p D, as in
+  /// `\@available(SomeDomain)`.
+  bool handleAvailabilityDomainRefs(Decl *D) {
+    for (auto *attr : D->getAttrs().getAttributes<AvailableAttr, true>()) {
+      if (attr->isImplicit())
+        continue;
+
+      // Resolve the domain with the singular request rather than
+      // `getSemanticAvailableAttrs()`, which synthesizes attributes as a side
+      // effect.
+      auto semanticAttr = D->getSemanticAvailableAttr(attr);
+      if (!semanticAttr)
+        continue;
+
+      auto macroLoc = attr->getMacroLoc();
+      auto loc = macroLoc.isValid() ? macroLoc : attr->getDomainLoc();
+      if (!reportAvailabilityDomainRef(semanticAttr->getDomain(), loc, D))
+        return false;
+    }
+    return true;
+  }
+
+  /// Reports refs to the declarations behind the custom availability domains
+  /// queried by an `if #available` or `if #unavailable` condition.
+  bool handleAvailabilityDomainRefs(PoundAvailableInfo *info) {
+    for (auto *spec : info->getQueries()) {
+      if (spec->isInvalid())
+        continue;
+      auto domain = spec->getDomainOrIdentifier().getAsDomain();
+      if (!domain)
+        continue;
+      auto macroLoc = spec->getMacroLoc();
+      auto loc = macroLoc.isValid() ? macroLoc : spec->getStartLoc();
+      if (!reportAvailabilityDomainRef(*domain, loc))
+        return false;
+    }
+    return true;
+  }
+
   /// Indexes refs to initializers of collections when initialized from a short
   /// hand version of the collection's type.
   ///
@@ -717,7 +825,11 @@ private:
       return;
 
     auto *DeclRef = dyn_cast<DeclRefExpr>(cast<ApplyExpr>(E)->getFn());
-    if (!DeclRef || !isMemberwiseInit(DeclRef->getDecl()))
+    if (!DeclRef)
+      return;
+
+    auto initKind = isMemberwiseInit(DeclRef->getDecl());
+    if (!initKind)
       return;
 
     auto *MemberwiseInit = DeclRef->getDecl();
@@ -747,7 +859,8 @@ private:
       return;
 
     unsigned CurLabel = 0;
-    for (auto Prop : TypeContext->getMemberwiseInitProperties()) {
+    auto InitProps = TypeContext->getMemberwiseInitProperties(initKind.value());
+    for (auto Prop : InitProps) {
       if (CurLabel == Args.size())
         break;
 
@@ -794,11 +907,20 @@ private:
     if (Cancelled)
       return false;
 
-    // Record any same named captures/shorthand if let bindings so we can
-    // treat their references as references to the original decl.
     if (auto *condition = dyn_cast<LabeledConditionalStmt>(stmt)) {
+      // Record any same named captures/shorthand if let bindings so we can
+      // treat their references as references to the original decl.
       for (auto shadows : getShorthandShadows(condition)) {
         sameNamedCaptures[shadows.first] = shadows.second;
+      }
+
+      // `PoundAvailableInfo` is neither a `Stmt` nor an `Expr`, so the walker
+      // never reaches it on its own.
+      for (auto &elt : condition->getCond()) {
+        if (elt.getKind() != StmtConditionElement::CK_Availability)
+          continue;
+        if (!handleAvailabilityDomainRefs(elt.getAvailability()))
+          return false;
       }
     }
     return true;
@@ -885,6 +1007,29 @@ private:
     if (Loc.isInvalid() || isSuppressed(Loc))
       return true;
 
+    // When Clang's indexing encounters a "@compatibility_alias", it emits
+    // references to the underlying type. ClangImporter generates a typealias
+    // that is never emitted, so references to that typealias have no
+    // corresponding definition. Match Clang's behavior and reach through
+    // the alias to the underlying type.
+    auto resolveCompatibilityAlias = [](auto &decl) -> bool {
+      if (!decl)
+        return false;
+      if (auto *TAD = dyn_cast<TypeAliasDecl>(decl)) {
+        if (ClangNode ClangN = swift::ide::getEffectiveClangNode(TAD)) {
+          if (isa<clang::ObjCCompatibleAliasDecl>(ClangN.getAsDecl())) {
+            decl = TAD->getUnderlyingType()->getAnyNominal();
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    if (resolveCompatibilityAlias(D)) {
+      Data.isImplicit = true;
+    }
+
     IndexSymbol Info;
 
     // Dig back to the original captured variable
@@ -902,6 +1047,9 @@ private:
 
     if (CtorTyRef) {
       IndexSymbol CtorInfo(Info);
+      if (resolveCompatibilityAlias(CtorTyRef)) {
+        CtorInfo.roles |= (unsigned)SymbolRole::Implicit;
+      }
       if (Data.isImplicitCtorType)
         CtorInfo.roles |= (unsigned)SymbolRole::Implicit;
       if (!reportRef(CtorTyRef, Loc, CtorInfo, Data.AccKind))
@@ -1028,17 +1176,48 @@ private:
 
   bool reportRelatedRef(ValueDecl *D, SourceLoc Loc, bool isImplicit, SymbolRoleSet Relations, Decl *Related);
 
-  /// Report references for dependent types
+  /// Report a related type relation for a given TypeLoc. Don't call this
+  /// directly, use \c reportRelatedTypeRef instead.
   ///
-  /// NOTE: If the dependent type is a typealias, report the underlying types as well.
+  /// NOTE: If the dependent type is a typealias, report the underlying types as
+  /// well.
+  ///
+  /// \param TL The type being referenced.
+  /// \param Relations The relationship between the referenced type and the
+  /// passed Decl.
+  /// \param Related The Decl that is referencing the type.
+  /// \param Implicit Whether the reference is implicit, such as for a
+  /// typealias' underlying type.
+  /// \param ParentLoc The parent location of the reference that should be used
+  /// for implicit references.
+  bool reportRelatedTypeRefImpl(const TypeLoc &TL, SymbolRoleSet Relations,
+                                Decl *Related, bool Implicit,
+                                SourceLoc ParentLoc);
+
+  /// Report a related type relation for a Type at a given location.
   ///
   /// \param Ty The type being referenced.
-  /// \param Relations The relationship between the referenced type and the passed Decl.
+  /// \param Relations The relationship between the referenced type and the
+  /// passed Decl.
   /// \param Related The Decl that is referencing the type.
-  /// \param isImplicit Whether the reference is implicit, such as for a typealias' underlying type.
-  /// \param Loc The location of the reference, otherwise the location of the TypeLoc is used.
-  bool reportRelatedTypeRef(const TypeLoc &Ty, SymbolRoleSet Relations, Decl *Related,
-                            bool isImplicit=false, SourceLoc Loc={});
+  /// \param Implicit Whether the reference is implicit, such as for a
+  /// typealias' underlying type.
+  /// \param Loc The location of the reference.
+  bool reportRelatedType(Type Ty, SymbolRoleSet Relations, Decl *Related,
+                         bool Implicit, SourceLoc Loc);
+
+  /// Report references for dependent types.
+  ///
+  /// NOTE: If the dependent type is a typealias, report the underlying types as
+  /// well.
+  ///
+  /// \param TL The type being referenced.
+  /// \param Relations The relationship between the referenced type and the
+  /// passed Decl.
+  /// \param Related The Decl that is referencing the type.
+  bool reportRelatedTypeRef(const TypeLoc &TL, SymbolRoleSet Relations,
+                            Decl *Related);
+
   bool reportInheritedTypeRefs(InheritedTypes Inherited, Decl *Inheritee);
 
   bool reportPseudoGetterDecl(VarDecl *D) {
@@ -1070,12 +1249,19 @@ private:
   /// Whether the given decl should be marked implicit in the index data.
   bool hasImplicitRole(Decl *D);
 
-  bool initIndexSymbol(ValueDecl *D, SourceLoc Loc, bool IsRef,
-                       IndexSymbol &Info);
+  bool initIndexSymbol(
+      ValueDecl *D, SourceLoc Loc, bool IsRef, IndexSymbol &Info,
+      llvm::function_ref<bool(IndexSymbol &)> updateInfo = [](IndexSymbol &) {
+        return false;
+      });
   bool initIndexSymbol(ExtensionDecl *D, ValueDecl *ExtendedD, SourceLoc Loc,
                        IndexSymbol &Info);
   bool initFuncDeclIndexSymbol(FuncDecl *D, IndexSymbol &Info);
-  bool initFuncRefIndexSymbol(ValueDecl *D, SourceLoc Loc, IndexSymbol &Info);
+  bool initFuncRefIndexSymbol(
+      ValueDecl *D, SourceLoc Loc, IndexSymbol &Info,
+      llvm::function_ref<bool(IndexSymbol &)> updateInfo = [](IndexSymbol &) {
+        return false;
+      });
   bool initVarRefIndexSymbols(Expr *CurrentE, ValueDecl *D, SourceLoc Loc,
                               IndexSymbol &Info,
                               std::optional<AccessKind> AccKind);
@@ -1172,6 +1358,8 @@ private:
     return false;
   }
 
+  bool shouldWalkIntoForEachDesugaredStmt() override { return true; }
+
   /// Reports all implicit member value decl conformances that \p D introduces
   /// as implicit overrides at the source location of \p D, and returns the
   /// explicit ones so we can check against them later on when visiting them as
@@ -1232,9 +1420,6 @@ void IndexSwiftASTWalker::visitModule(ModuleDecl &Mod) {
     if (!handleSourceOrModuleFile(*SrcFile))
       return;
     walk(*SrcFile);
-    if (auto *synthesizedSF = SrcFile->getSynthesizedFile()) {
-      walk(synthesizedSF);
-    }
   } else {
     IsModuleFile = true;
     isSystemModule = Mod.isNonUserModule();
@@ -1431,6 +1616,15 @@ bool IndexSwiftASTWalker::startEntityDecl(ValueDecl *D) {
       if (witness.Member == D)
         addRelation(Info, (SymbolRoleSet) SymbolRole::RelationOverrideOf, witness.Requirement);
     }
+
+    // For ObjC methods, also check if this satisfies an optional protocol
+    // requirement from an inherited conformance.
+    if (auto VD = dyn_cast<ValueDecl>(D)) {
+      for (auto Req : findWitnessedObjCRequirements(VD, /*anySingleRequirement=*/false)) {
+        addRelation(Info, (SymbolRoleSet) SymbolRole::RelationOverrideOf, Req);
+      }
+    }
+
     if (auto ParentVD = dyn_cast<ValueDecl>(Parent)) {
       SymbolRoleSet RelationsToParent = (SymbolRoleSet)SymbolRole::RelationChildOf;
       if (Info.symInfo.SubKind == SymbolSubKind::AccessorGetter ||
@@ -1477,60 +1671,135 @@ bool IndexSwiftASTWalker::reportRelatedRef(ValueDecl *D, SourceLoc Loc, bool isI
 bool IndexSwiftASTWalker::reportInheritedTypeRefs(InheritedTypes Inherited,
                                                   Decl *Inheritee) {
   for (auto Base : Inherited.getEntries()) {
+    // Suppressed conformances aren't considered base types.
+    if (Base.isSuppressed())
+      continue;
     if (!reportRelatedTypeRef(Base, (SymbolRoleSet) SymbolRole::RelationBaseOf, Inheritee))
       return false;
   }
   return true;
 }
 
-bool IndexSwiftASTWalker::reportRelatedTypeRef(const TypeLoc &Ty, SymbolRoleSet Relations,
-                                               Decl *Related, bool Implicit, SourceLoc Loc) {
-  if (auto *composite = llvm::dyn_cast_or_null<CompositionTypeRepr>(Ty.getTypeRepr())) {
-    SourceLoc IdLoc = Loc.isValid() ? Loc : composite->getSourceLoc();
-    for (auto *Type : composite->getTypes()) {
-      if (!reportRelatedTypeRef(Type, Relations, Related, /*isImplicit=*/Implicit, IdLoc))
-        return false;
+bool IndexSwiftASTWalker::reportRelatedTypeRefImpl(const TypeLoc &TL,
+                                                   SymbolRoleSet Relations,
+                                                   Decl *Related, bool Implicit,
+                                                   SourceLoc ParentLoc) {
+  auto *TR = TL.getTypeRepr();
+  if (TR) {
+    // Look through parens/specifiers/attributes.
+    while (true) {
+      if (TR->isParenType()) {
+        TR = TR->getWithoutParens();
+        continue;
+      }
+      if (auto *SPR = dyn_cast<SpecifierTypeRepr>(TR)) {
+        TR = SPR->getBase();
+        continue;
+      }
+      if (auto *ATR = dyn_cast<AttributedTypeRepr>(TR)) {
+        TR = ATR->getTypeRepr();
+        continue;
+      }
+      break;
     }
+    // NOTE: We don't yet handle InverseTypeRepr since we don't have an inverse
+    // relation for inheritance.
 
-    return true;
-  } else if (auto *declRefTR = dyn_cast_or_null<DeclRefTypeRepr>(Ty.getTypeRepr())) {
-    SourceLoc IdLoc = Loc.isValid() ? Loc : declRefTR->getLoc();
-    NominalTypeDecl *NTD = nullptr;
-    bool isImplicit = Implicit;
-    if (auto *VD = declRefTR->getBoundDecl()) {
-      if (auto *TAD = dyn_cast<TypeAliasDecl>(VD)) {
-        IndexSymbol Info;
-        if (isImplicit)
-          Info.roles |= (unsigned)SymbolRole::Implicit;
-        if (!reportRef(TAD, IdLoc, Info, std::nullopt))
+    if (auto *composite = dyn_cast<CompositionTypeRepr>(TR)) {
+      for (auto *Type : composite->getTypes()) {
+        // Note this doesn't handle type sugar cases where the decl is only
+        // available on the semantic type. This isn't currently something that
+        // happens for type compositions though.
+        if (!reportRelatedTypeRefImpl(Type, Relations, Related, Implicit,
+                                      ParentLoc)) {
           return false;
-        if (auto Ty = TAD->getUnderlyingType()) {
-          NTD = Ty->getAnyNominal();
-          isImplicit = true;
         }
+      }
+      return true;
+    }
+  }
+  SourceLoc Loc = [&]() {
+    if (ParentLoc)
+      return ParentLoc;
+    if (TR)
+      return TR->getLoc();
+    return SourceLoc();
+  }();
 
-        if (isa_and_nonnull<CompositionTypeRepr>(TAD->getUnderlyingTypeRepr())) {
-          TypeLoc TL(TAD->getUnderlyingTypeRepr(), TAD->getUnderlyingType());
-          if (!reportRelatedTypeRef(TL, Relations, Related, /*isImplicit=*/true, IdLoc))
-            return false;
-        }
-      } else {
-        NTD = dyn_cast<NominalTypeDecl>(VD);
+  auto *declRefTR = dyn_cast_or_null<DeclRefTypeRepr>(TR);
+  if (!declRefTR) {
+    if (!TL.getType())
+      return true;
+
+    // If we don't have a TypeRepr, we're e.g indexing a Swift module, so want
+    // to look at the Type instead. If we have a TypeRepr but have no explicit
+    // decl reference, fall back to indexing an implicit reference to handle
+    // type sugar e.g Array for `[Int]`.
+    return reportRelatedType(TL.getType(), Relations, Related,
+                             Implicit || TR, Loc);
+  }
+
+  auto *VD = declRefTR->getBoundDecl();
+  if (!VD)
+    return true;
+
+  if (auto *TAD = dyn_cast<TypeAliasDecl>(VD)) {
+    bool isObjcCompAlias = false;
+    if (ClangNode ClangN = swift::ide::getEffectiveClangNode(TAD)) {
+      if (isa<clang::ObjCCompatibleAliasDecl>(ClangN.getAsDecl())) {
+        isObjcCompAlias = true;
       }
     }
-    if (NTD) {
-      if (!reportRelatedRef(NTD, IdLoc, isImplicit, Relations, Related))
+
+    // Skip the reference to the typealias for an Objective-C compatibility
+    // alias. Match Clang's behavior by only emitting references to the
+    // underlying type.
+    if (!isObjcCompAlias) {
+      IndexSymbol Info;
+      if (Implicit)
+        Info.roles |= (unsigned)SymbolRole::Implicit;
+      if (!reportRef(TAD, Loc, Info, std::nullopt))
+        return false;
+    }
+
+    // Recurse into the underlying type and report any found references as
+    // implicit references at the location of the typealias reference.
+    TypeLoc UnderlyingTL(TAD->getUnderlyingTypeRepr(),
+                         TAD->getUnderlyingType());
+    return reportRelatedTypeRefImpl(UnderlyingTL, Relations, Related,
+                                    /*Implicit*/ true, /*ParentLoc*/ Loc);
+  }
+  if (auto *NTD = dyn_cast<NominalTypeDecl>(VD)) {
+    if (!reportRelatedRef(NTD, Loc, Implicit, Relations, Related))
+      return false;
+  }
+  return true;
+}
+
+bool IndexSwiftASTWalker::reportRelatedType(Type Ty, SymbolRoleSet Relations,
+                                            Decl *Related, bool Implicit,
+                                            SourceLoc Loc) {
+  // Try decompose a protocol composition.
+  if (auto *PCT = Ty->getAs<ProtocolCompositionType>()) {
+    for (auto member : PCT->getMembers()) {
+      if (!reportRelatedType(member, Relations, Related, Implicit, Loc))
         return false;
     }
     return true;
   }
 
-  if (Ty.getType()) {
-    if (auto nominal = Ty.getType()->getAnyNominal())
-      if (!reportRelatedRef(nominal, Ty.getLoc(), /*isImplicit=*/false, Relations, Related))
-        return false;
+  if (auto *nominal = Ty->getAnyNominal()) {
+    if (!reportRelatedRef(nominal, Loc, Implicit, Relations, Related))
+      return false;
   }
   return true;
+}
+
+bool IndexSwiftASTWalker::reportRelatedTypeRef(const TypeLoc &TL,
+                                               SymbolRoleSet Relations,
+                                               Decl *Related) {
+  return reportRelatedTypeRefImpl(TL, Relations, Related, /*Implicit*/ false,
+                                  /*ParentLoc*/ SourceLoc());
 }
 
 bool IndexSwiftASTWalker::reportPseudoAccessor(AbstractStorageDecl *D,
@@ -1570,22 +1839,18 @@ bool IndexSwiftASTWalker::reportPseudoAccessor(AbstractStorageDecl *D,
     // AbstractStorageDecl.
     assert(getParentDecl() == D);
     auto PreviousTop = EntitiesStack.pop_back_val();
-    bool initFailed = initFuncRefIndexSymbol(D, Loc, Info);
+    bool initFailed = initFuncRefIndexSymbol(D, Loc, Info, updateInfo);
     EntitiesStack.push_back(PreviousTop);
 
     if (initFailed)
       return true; // continue walking.
-    if (updateInfo(Info))
-      return true;
 
     if (!IdxConsumer.startSourceEntity(Info) || !IdxConsumer.finishSourceEntity(Info.symInfo, Info.roles))
       Cancelled = true;
   } else {
     IndexSymbol Info;
-    if (initIndexSymbol(D, Loc, IsRef, Info))
+    if (initIndexSymbol(D, Loc, IsRef, Info, updateInfo))
       return true; // continue walking.
-    if (updateInfo(Info))
-      return true;
     if (addRelation(Info, (SymbolRoleSet)SymbolRole::RelationAccessorOf |
                     (SymbolRoleSet)SymbolRole::RelationChildOf , D))
       return true;
@@ -1718,17 +1983,6 @@ bool IndexSwiftASTWalker::report(ValueDecl *D) {
   return !Cancelled;
 }
 
-static bool hasUsefulRoleInSystemModule(SymbolRoleSet roles) {
-  return roles & ((SymbolRoleSet)SymbolRole::Definition |
-  (SymbolRoleSet)SymbolRole::Declaration |
-  (SymbolRoleSet)SymbolRole::RelationChildOf |
-  (SymbolRoleSet)SymbolRole::RelationBaseOf |
-  (SymbolRoleSet)SymbolRole::RelationOverrideOf |
-  (SymbolRoleSet)SymbolRole::RelationExtendedBy |
-  (SymbolRoleSet)SymbolRole::RelationAccessorOf |
-  (SymbolRoleSet)SymbolRole::RelationIBTypeOf);
-}
-
 bool IndexSwiftASTWalker::reportRef(ValueDecl *D, SourceLoc Loc,
                                     IndexSymbol &Info,
                                     std::optional<AccessKind> AccKind) {
@@ -1805,16 +2059,20 @@ bool IndexSwiftASTWalker::reportImplicitConformance(ValueDecl *witness, ValueDec
     loc = container->getLoc(/*SerializedOK*/false);
 
   IndexSymbol info;
-  if (initIndexSymbol(witness, loc, /*IsRef=*/true, info))
+  bool initFailed = initIndexSymbol(
+      witness, loc, /*IsRef=*/true, info, [](IndexSymbol &info) {
+        // Remove the 'ref' role that \c initIndexSymbol introduces. This isn't
+        // actually a 'reference', but an 'implicit' override.
+        info.roles &= ~(SymbolRoleSet)SymbolRole::Reference;
+        info.roles |= (SymbolRoleSet)SymbolRole::Implicit;
+        return false;
+      });
+  if (initFailed)
     return true;
   if (addRelation(info, (SymbolRoleSet) SymbolRole::RelationOverrideOf, requirement))
     return true;
   if (addRelation(info, (SymbolRoleSet) SymbolRole::RelationContainedBy, container))
     return true;
-  // Remove the 'ref' role that \c initIndexSymbol introduces. This isn't
-  // actually a 'reference', but an 'implicit' override.
-  info.roles &= ~(SymbolRoleSet)SymbolRole::Reference;
-  info.roles |= (SymbolRoleSet)SymbolRole::Implicit;
 
   if (!startEntity(witness, info, /*IsRef=*/true))
     return true;
@@ -1836,8 +2094,47 @@ bool IndexSwiftASTWalker::hasImplicitRole(Decl *D) {
   return false;
 }
 
-bool IndexSwiftASTWalker::initIndexSymbol(ValueDecl *D, SourceLoc Loc,
-                                          bool IsRef, IndexSymbol &Info) {
+bool shouldOutputEffectiveAccessOfValueSymbol(SymbolInfo Info) {
+  SymbolKind Kind = Info.Kind;
+  SymbolSubKind SubKind = Info.SubKind;
+  switch (SubKind) {
+  case SymbolSubKind::AccessorGetter:
+  case SymbolSubKind::AccessorSetter:
+  case SymbolSubKind::SwiftAccessorWillSet:
+  case SymbolSubKind::SwiftAccessorDidSet:
+  case SymbolSubKind::SwiftAccessorAddressor:
+  case SymbolSubKind::SwiftAccessorMutableAddressor:
+  case SymbolSubKind::SwiftGenericTypeParam:
+    return false;
+  default:
+    break;
+  }
+  switch (Kind) {
+  case SymbolKind::Enum:
+  case SymbolKind::Struct:
+  case SymbolKind::Class:
+  case SymbolKind::Protocol:
+  case SymbolKind::Constructor:
+  case SymbolKind::EnumConstant:
+  case SymbolKind::Function:
+  case SymbolKind::StaticMethod:
+  case SymbolKind::Variable:
+  case SymbolKind::InstanceMethod:
+  case SymbolKind::ClassMethod:
+  case SymbolKind::InstanceProperty:
+  case SymbolKind::ClassProperty:
+  case SymbolKind::StaticProperty:
+  case SymbolKind::TypeAlias:
+  case SymbolKind::Macro:
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool IndexSwiftASTWalker::initIndexSymbol(
+    ValueDecl *D, SourceLoc Loc, bool IsRef, IndexSymbol &Info,
+    llvm::function_ref<bool(IndexSymbol &)> updateInfo) {
   assert(D);
 
   auto MappedLoc = getMappedLocation(Loc);
@@ -1875,6 +2172,34 @@ bool IndexSwiftASTWalker::initIndexSymbol(ValueDecl *D, SourceLoc Loc,
 
   if (MappedLoc->IsGenerated) {
     Info.roles |= (unsigned)SymbolRole::Implicit;
+  }
+
+  if (updateInfo(Info)) {
+    return true;
+  }
+
+  if (shouldOutputEffectiveAccessOfValueSymbol(Info.symInfo) &&
+      (Info.roles & (SymbolRoleSet)SymbolRole::Reference) == 0 &&
+      !isLocalSymbol(D)) {
+    AccessScope Scope = D->getFormalAccessScope();
+    if (Scope.isPublic()) {
+      if (D->isSPI()) {
+        Info.symInfo.Properties |= SymbolProperty::SwiftAccessControlSPI;
+      } else {
+        Info.symInfo.Properties |= SymbolProperty::SwiftAccessControlPublic;
+      }
+    } else if (Scope.isPackage()) {
+      Info.symInfo.Properties |= SymbolProperty::SwiftAccessControlPackage;
+    } else if (Scope.isInternal()) {
+      Info.symInfo.Properties |= SymbolProperty::SwiftAccessControlInternal;
+    } else if (Scope.isFileScope()) {
+      Info.symInfo.Properties |= SymbolProperty::SwiftAccessControlFilePrivate;
+    } else if (Scope.isPrivate()) {
+      Info.symInfo.Properties |=
+          SymbolProperty::SwiftAccessControlLessThanFilePrivate;
+    } else {
+      llvm_unreachable("Unsupported access scope");
+    }
   }
 
   return false;
@@ -1943,10 +2268,11 @@ bool IndexSwiftASTWalker::initFuncDeclIndexSymbol(FuncDecl *D,
   return false;
 }
 
-bool IndexSwiftASTWalker::initFuncRefIndexSymbol(ValueDecl *D, SourceLoc Loc,
-                                                 IndexSymbol &Info) {
+bool IndexSwiftASTWalker::initFuncRefIndexSymbol(
+    ValueDecl *D, SourceLoc Loc, IndexSymbol &Info,
+    llvm::function_ref<bool(IndexSymbol &)> updateInfo) {
 
-  if (initIndexSymbol(D, Loc, /*IsRef=*/true, Info))
+  if (initIndexSymbol(D, Loc, /*IsRef=*/true, Info, updateInfo))
     return true;
 
   if (!isa<AbstractStorageDecl>(D) && !ide::isBeingCalled(ExprStack))
@@ -2162,6 +2488,7 @@ void IndexSwiftASTWalker::collectRecursiveModuleImports(
 //===----------------------------------------------------------------------===//
 
 void index::indexDeclContext(DeclContext *DC, IndexDataConsumer &consumer) {
+  PrettyStackTraceDeclContext trace("indexing decl context", DC);
   assert(DC);
   SourceFile *SF = DC->getParentSourceFile();
   IndexSwiftASTWalker walker(consumer, DC->getASTContext(), SF);
@@ -2170,6 +2497,7 @@ void index::indexDeclContext(DeclContext *DC, IndexDataConsumer &consumer) {
 }
 
 void index::indexSourceFile(SourceFile *SF, IndexDataConsumer &consumer) {
+  PrettyStackTraceDeclContext trace("indexing source file", SF);
   assert(SF);
   IndexSwiftASTWalker walker(consumer, SF->getASTContext(), SF);
   walker.visitModule(*SF->getParentModule());

@@ -21,6 +21,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/ErrorHandling.h"
 #include <limits.h>
 #include <optional>
 #include <vector>
@@ -127,11 +128,26 @@ struct ShouldPrintChecker {
 
 /// Type-printing options which should only be applied to the outermost
 /// type.
-enum class NonRecursivePrintOption: uint32_t {
+enum class NonRecursivePrintOption : uint32_t {
   /// Print `Optional<T>` as `T!`.
   ImplicitlyUnwrappedOptional = 1 << 0,
+  /// Avoid printing `nonisolated(nonsending)` modifier.
+  SkipNonisolatedNonsending = 1 << 1,
 };
 using NonRecursivePrintOptions = OptionSet<NonRecursivePrintOption>;
+
+/// The most restrictive interface that a declaration or type can be printed in.
+/// The cases are ordered from least to most restrictive.
+enum class InterfaceVisibility : uint8_t {
+  /// Printed in every interface.
+  Public,
+  /// Printed in the private and package interfaces.
+  SPI,
+  /// Printed only in the package interface.
+  Package,
+  /// Not printed in any interface.
+  None,
+};
 
 /// Options for printing AST nodes.
 ///
@@ -176,6 +192,14 @@ public:
   /// Whether to print function definitions.
   bool FunctionDefinitions = false;
 
+  /// Whether to print the 'unsafe' of implicit 'unsafe' expressions.
+  ///
+  /// This compensates for codegen that defensively wraps with UnsafeExpr, so
+  /// that 'unsafe' isn't printed into files that don't check strict memory
+  /// safety. Avoid introducing more uses of this; we need to compute where
+  /// UnsafeExpr is actually needed.
+  bool PrintImplicitUnsafe = true;
+
   /// Whether to print expressions.
   bool PrintExprs = false;
   
@@ -187,6 +211,10 @@ public:
 
   /// Use \c let for a read-only computed property.
   bool InferPropertyIntroducerFromAccessors = false;
+
+  /// Print pattern bindings with the introducer they were declared with,
+  /// instead of inferring \c let or \c var from whether they are settable.
+  bool PrintPatternBindingIntroducerAsWritten = false;
 
   /// Whether to print *any* accessors on subscript.
   bool PrintSubscriptAccessors = true;
@@ -256,6 +284,22 @@ public:
     InterfaceContentKind = mode;
   }
 
+  /// Whether something with the given visibility is printed in the interface
+  /// described by these options.
+  bool printsInterfaceVisibility(InterfaceVisibility visibility) const {
+    switch (visibility) {
+    case InterfaceVisibility::Public:
+      return true;
+    case InterfaceVisibility::SPI:
+      return !printPublicInterface();
+    case InterfaceVisibility::Package:
+      return printPackageInterface();
+    case InterfaceVisibility::None:
+      return false;
+    }
+    llvm_unreachable("covered switch");
+  }
+
   /// Whether to prefer printing TypeReprs instead of Types,
   /// if a TypeRepr is available.  This allows us to print the original
   /// spelling of the type name.
@@ -277,11 +321,27 @@ public:
   /// Whether to protocol-qualify DependentMemberTypes.
   bool ProtocolQualifiedDependentMemberTypes = false;
 
-  /// If true, printed module names will use the "exported" name, which may be
-  /// different from the regular name.
+  enum class ExportedModuleNameUsage : uint8_t {
+    /// If there is an exported module name, always use it instead of the
+    /// regular name.
+    Always,
+
+    /// If there is an exported module name and the named module is the main
+    /// module or has been loaded by the main module, use it instead of the
+    /// regular name. A loaded module must also be visible through the imports
+    /// printed in the interface, so that clients can refer to it.
+    IfLoaded,
+
+    /// Always use the regular name.
+    Never,
+  };
+
+  /// Conditions under which printed module names will use the "exported" name,
+  /// which may be different from the regular name.
   ///
   /// \see FileUnit::getExportedModuleName
-  bool UseExportedModuleNames = false;
+  ExportedModuleNameUsage UseExportedModuleNames =
+    ExportedModuleNameUsage::Never;
 
   /// If true, printed module names will use the "public" (for documentation)
   /// name, which may be different from the regular name.
@@ -291,10 +351,6 @@ public:
 
   /// Use the original module name to qualify a symbol.
   bool UseOriginallyDefinedInModuleNames = false;
-
-  /// Add a `@_silgen_name` attribute to each function that
-  /// is compatible with one that specifies its mangled name.
-  bool PrintSyntheticSILGenName = false;
 
   /// Print Swift.Array and Swift.Optional with sugared syntax
   /// ([] and ?), even if there are no sugar type nodes.
@@ -324,6 +380,10 @@ public:
   /// Whether to print implicit parts of the AST.
   bool SkipImplicit = false;
 
+  /// Whether to print implicit but synthesized (user-facing) declarations, even
+  /// if SkipImplicit.
+  bool AlwaysPrintSynthesized = false;
+
   /// Whether to print unavailable parts of the AST.
   bool SkipUnavailable = false;
 
@@ -331,7 +391,13 @@ public:
   /// if SkipImplicit or SkipUnavailable is set.
   bool AlwaysPrintNonSendableExtensions = true;
 
+  /// Whether to print imported declarations with the \c swift_private
+  /// clang attribute.
   bool SkipSwiftPrivateClangDecls = false;
+
+  /// Whether to print only the visible projection of imported declarations
+  /// which use C arrays.
+  bool SkipHiddenCArrayProjections = true;
 
   /// Whether to skip underscored declarations from system modules.
   bool SkipPrivateSystemDecls = false;
@@ -341,7 +407,7 @@ public:
   bool SkipUnderscoredSystemProtocols = false;
 
   /// Whether to skip unsafe C++ class methods that were renamed
-  /// (e.g. __fooUnsafe). See IsSafeUseOfCxxDecl.
+  /// (e.g. __fooUnsafe).
   bool SkipUnsafeCXXMethods = false;
 
   /// Whether to skip extensions that don't add protocols or no members.
@@ -392,6 +458,9 @@ public:
   /// Whether to print generic requirements in a where clause.
   bool PrintGenericRequirements = true;
 
+  /// Whether to omit a protocol's 'Self' from printed generic parameter lists.
+  bool SkipSelfGenericParam = false;
+
   /// Whether to print generic signatures with inverse requirements (ie,
   /// ~Copyable noting the absence of Copyable) or the internal desugared form
   /// (where the implicit Copyable conformance is spelled explicitly).
@@ -400,12 +469,32 @@ public:
   /// Whether to print the internal layout name instead of AnyObject, etc.
   bool PrintInternalLayoutName = false;
 
-  /// Suppress emitting isolated or async deinit, and emit open containing class
-  /// as public
-  bool SuppressIsolatedDeinit = false;
-
   /// Suppress @_lifetime attribute and emit @lifetime instead.
   bool SuppressLifetimes = false;
+
+  /// Suppress @inline(always) attribute and emit @inline(__always) instead.
+  bool SuppressInlineAlways = false;
+
+  /// Suppress the argument of @unsafe(always) and emit @unsafe instead.
+  bool SuppressUnsafeAlways = false;
+
+  /// Suppress the kind in `@_semantics("availability.osversion(<kind>)")` and
+  /// emit `@_semantics("availability.osversion")` instead.
+  bool SuppressOSVersionQueryKind = false;
+
+  /// Suppress printing of ~Sendable in inheritance and requirement lists.
+  bool SuppressTildeSendable = false;
+
+  /// Suppress printing of @c in favor of @_cdecl.
+  bool SuppressCAttribute = false;
+
+  /// Suppress printing of Deinitable and ~Deinitable in the inheritance
+  /// clauses of protocols.
+  bool SuppressDeinitableProtocol = false;
+
+  /// Print the stdlib's CChar32 typealias with its old underlying type,
+  /// Unicode.Scalar.
+  bool SuppressCChar32IsUInt32 = false;
 
   /// Whether to print the \c{/*not inherited*/} comment on factory initializers.
   bool PrintFactoryInitializerComment = true;
@@ -437,20 +526,15 @@ public:
   /// Whether to suppress printing of custom attributes that are expanded macros.
   bool SuppressExpandedMacros = true;
 
-  /// Suppress the @isolated(any) attribute.
-  bool SuppressIsolatedAny = false;
-
   /// Suppress 'isolated' and '#isolation' on isolated parameters with optional type.
   bool SuppressOptionalIsolatedParams = false;
 
-  /// Suppress 'sending' on arguments and results.
-  bool SuppressSendingArgsAndResults = false;
+  /// Suppress 'consuming' on parameters whose function type implies it, as one
+  /// with at-most-once semantics does.
+  bool SuppressImpliedConsumingParams = false;
 
   /// Suppress printing of '~Proto' for suppressible, non-invertible protocols.
   bool SuppressConformanceSuppression = false;
-
-  /// Replace BitwiseCopyable with _BitwiseCopyable.
-  bool SuppressBitwiseCopyable = false;
 
   /// Suppress modify/read accessors.
   bool SuppressCoroutineAccessors = false;
@@ -466,6 +550,10 @@ public:
   /// List of attribute kinds that should be printed exclusively.
   /// Empty means allow all.
   std::vector<AnyAttrKind> ExclusiveAttrList;
+
+  /// List of attribute kinds that should always be printed, even when they
+  /// would otherwise be hidden because they are implicit or user-inaccessible.
+  std::vector<AnyAttrKind> AlwaysIncludeAttrList;
 
   /// List of decls that should be printed even if they are implicit and \c SkipImplicit is set to true.
   std::vector<const Decl*> TreatAsExplicitDeclList;
@@ -587,6 +675,9 @@ public:
   /// with types sharing a name with a module.
   bool AliasModuleNames = false;
 
+  /// Use module selectors when printing names.
+  bool UseModuleSelectors = false;
+
   /// Name of the modules that have been aliased in AliasModuleNames mode.
   /// Ideally we would use something other than a string to identify a module,
   /// but since one alias can apply to more than one module, strings happen
@@ -634,6 +725,11 @@ public:
   /// Whether to print feature checks for compatibility with older Swift
   /// compilers that might parse the result.
   bool PrintCompatibilityFeatureChecks = false;
+
+  /// Whether to print homogeneous unlabeled tuples in compact form
+  /// (e.g. `(Int /* ... repeated 5 times ... */)` instead of 
+  /// `(Int, Int, Int, Int, Int)`).
+  bool PrintHomogeneousTuplesCompactly = false;
 
   /// Whether to always desugar array types from `[base_type]` to `Array<base_type>`
   bool AlwaysDesugarArraySliceTypes = false;
@@ -687,6 +783,13 @@ public:
     return false;
   }
 
+  /// Whether the given attribute kind should be printed even if it would
+  /// otherwise be suppressed for being implicit or user-inaccessible.
+  bool alwaysIncludeAttrKind(AnyAttrKind K) const {
+    return std::any_of(AlwaysIncludeAttrList.begin(), AlwaysIncludeAttrList.end(),
+                       [K](AnyAttrKind other) { return other == K; });
+  }
+
   bool excludeAttr(const DeclAttribute *DA) const;
 
   /// Retrieve the set of options for verbose printing to users.
@@ -704,6 +807,15 @@ public:
   static PrintOptions forDiagnosticArguments() {
     PrintOptions result;
     result.PrintExplicitPackTypes = false;
+    result.PrintHomogeneousTuplesCompactly = true;
+    result.SuppressImpliedConsumingParams = true;
+    return result;
+  }
+
+  /// Print options suitable for debug printing.
+  static PrintOptions forDebugging() {
+    PrintOptions result;
+    result.PrintTypesForDebugging = true;
     return result;
   }
 
@@ -726,6 +838,7 @@ public:
     result.ShouldQualifyNestedDeclarations =
         QualifyNestedDeclarations::TypesOnly;
     result.PrintDocumentationComments = false;
+    result.PrintHomogeneousTuplesCompactly = true;
     result.PrintCurrentMembersOnly = true;
     if (printFullConvention)
       result.PrintFunctionRepresentationAttrs =
@@ -769,10 +882,12 @@ public:
   ///
   /// \see swift::emitSwiftInterface
   static PrintOptions printSwiftInterfaceFile(ModuleDecl *ModuleToPrint,
+                                              bool useModuleSelectors,
                                               bool preferTypeRepr,
                                               bool printFullConvention,
                                               InterfaceMode interfaceMode,
-                                              bool useExportedModuleNames,
+                                              ExportedModuleNameUsage
+                                                useExportedModuleNames,
                                               bool aliasModuleNames,
                                               llvm::SmallSet<StringRef, 4>
                                                 *aliasModuleNamesTargets
@@ -789,8 +904,6 @@ public:
   void initForSynthesizedExtension(TypeOrExtensionDecl D);
   void initForSynthesizedExtensionInScope(TypeOrExtensionDecl D,
                                           OverrideScope &scope) const;
-
-  void clearSynthesizedExtension();
 
   bool shouldPrint(const Decl* D) const {
     return CurrentPrintabilityChecker->shouldPrint(D, *this);

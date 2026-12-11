@@ -18,7 +18,6 @@
 
 // CanonicalizeInstruction defines a default DEBUG_TYPE: "sil-canonicalize"
 
-#include "swift/Basic/Assertions.h"
 #include "swift/SILOptimizer/Utils/CanonicalizeInstruction.h"
 #include "swift/SIL/DebugUtils.h"
 #include "swift/SIL/InstructionUtils.h"
@@ -249,7 +248,8 @@ splitAggregateLoad(LoadOperation loadInst, CanonicalizeInstruction &pass) {
   //
   // TODO: This logic subtly anticipates SILGen behavior. In the future, change
   // SILGen to avoid emitting the full load and never delete loads in Raw SIL.
-  if (projections.empty() && loadInst->getModule().getStage() == SILStage::Raw)
+  if (projections.empty() &&
+      loadInst->getFunction()->getFunctionStage() == SILStage::Raw)
     return nextII;
 
   // Create a new address projection instruction and load instruction for each
@@ -321,9 +321,8 @@ splitAggregateLoad(LoadOperation loadInst, CanonicalizeInstruction &pass) {
   }
 
   // Preserve the original load's debug information.
-  if (pass.preserveDebugInfo) {
-    swift::salvageLoadDebugInfo(loadInst);
-  }
+  swift::salvageLoadDebugInfo(loadInst);
+
   // Remove the now unused borrows.
   for (auto *borrow : borrows)
     nextII = killInstAndIncidentalUses(borrow, nextII, pass);
@@ -338,7 +337,9 @@ splitAggregateLoad(LoadOperation loadInst, CanonicalizeInstruction &pass) {
          && nextII->isDebugInstruction()) {
     ++nextII;
   }
-  deleteAllDebugUses(*loadInst, pass.getCallbacks());
+  // TODO: this might be useless as salvageLoadDebugInfo shouldn't let any
+  // debug uses behind.
+  deleteAllDebugUses(*loadInst, pass.getCallbacks(), /*salvage=*/ false);
   nextII = killInstAndIncidentalUses(*loadInst, nextII, pass);
   /// A change has been made; and the load instruction is deleted.  The caller
   /// should now process the instruction where the load was before.
@@ -383,7 +384,7 @@ broadenSingleElementStores(StoreInst *storeInst,
     auto *inst = cast<SingleValueInstruction>(op);
     SILValue baseAddr = inst->getOperand(0);
     SILType baseAddrType = baseAddr->getType();
-    auto *decl = baseAddrType.getStructOrBoundGenericStruct();
+    auto *decl = baseAddrType.getStructDecl();
     assert(
       !decl->isResilient(f->getModule().getSwiftModule(),
                          f->getResilienceExpansion()) &&
@@ -443,49 +444,6 @@ broadenSingleElementStores(StoreInst *storeInst,
 //                            Simple ARC Peepholes
 //===----------------------------------------------------------------------===//
 
-/// "dead" copies are removed in OSSA, but this may shorten object lifetimes,
-/// changing program semantics in unexpected ways by releasing weak references
-/// and running deinitializers early. This copy may be the only thing keeping a
-/// variable's reference alive. But just because the copy's current SSA value
-/// contains no other uses does not mean that there aren't other uses that still
-/// correspond to the original variable whose lifetime is protected by this
-/// copy. The only way to guarantee the lifetime of a variable is to use a
-/// borrow scope--copy/destroy is insufficient by itself.
-///
-/// FIXME: This removes debug_value instructions aggressively as part of
-/// SILGenCleanup. Instead, debug_values should be canonicalized before copy
-/// elimination so that we never see the pattern:
-///   %b = begin_borrow
-///   %c = copy %b
-///   end_borrow %b
-///   debug_value %c
-///
-/// FIXME: Technically this should be guarded by a compiler flag like
-/// -enable-copy-propagation until SILGen protects scoped variables by
-/// borrow scopes.
-static SILBasicBlock::iterator
-eliminateSimpleCopies(CopyValueInst *cvi, CanonicalizeInstruction &pass) {
-  auto next = std::next(cvi->getIterator());
-
-  // Eliminate copies that only have destroy_value uses.
-  SmallVector<DestroyValueInst *, 8> destroys;
-  for (Operand *use : cvi->getUses()) {
-    if (auto *dvi = dyn_cast<DestroyValueInst>(use->getUser())) {
-      destroys.push_back(dvi);
-      continue;
-    }
-    if (!pass.preserveDebugInfo && isa<DebugValueInst>(use->getUser())) {
-      continue;
-    }
-    return next;
-  }
-
-  while (!destroys.empty()) {
-    next = killInstruction(destroys.pop_back_val(), next, pass);
-  }
-  return killInstAndIncidentalUses(cvi, next, pass);
-}
-
 /// Unlike dead copy elimination, dead borrows can be safely removed because the
 /// semantics of a borrow scope
 static SILBasicBlock::iterator
@@ -497,19 +455,22 @@ eliminateSimpleBorrows(BeginBorrowInst *bbi, CanonicalizeInstruction &pass) {
   //     they may be needed for diagnostic.
   // (2) They can never be eliminated if there is no enclosing lexical scope
   //     which guarantees the lifetime of the value.
-  if (bbi->isLexical() && (bbi->getModule().getStage() == SILStage::Raw ||
-                           !isNestedLexicalBeginBorrow(bbi)))
+  if (bbi->isLexical() &&
+      (bbi->getModule().getStageFloor() == SILStage::Raw ||
+       !isNestedLexicalBeginBorrow(bbi)))
     return next;
     
   // Fixed borrow scopes can't be eliminated during the raw stage since they
   // control move checker behavior.
-  if (bbi->isFixed() && bbi->getModule().getStage() == SILStage::Raw) {
+  if (bbi->isFixed() &&
+      bbi->getModule().getStageFloor() == SILStage::Raw) {
     return next;
   }
 
   // Borrow scopes representing a VarDecl can't be eliminated during the raw
   // stage because they may be needed for diagnostics.
-  if (bbi->isFromVarDecl() && bbi->getModule().getStage() == SILStage::Raw) {
+  if (bbi->isFromVarDecl() &&
+      bbi->getModule().getStageFloor() == SILStage::Raw) {
     return next;
   }
 
@@ -548,6 +509,10 @@ static SILBasicBlock::iterator
 eliminateUnneededForwardingUnarySingleValueInst(SingleValueInstruction *inst,
                                                 CanonicalizeInstruction &pass) {
   auto next = std::next(inst->getIterator());
+  if (inst->getType().isValueTypeWithDeinit()) {
+    // Avoid bypassing non-Copyable struct/enum deinitializers.
+    return next;
+  }
   if (isa<DropDeinitInst>(inst))
     return next;
   if (auto *uedi = dyn_cast<UncheckedEnumDataInst>(inst)) {
@@ -561,8 +526,15 @@ eliminateUnneededForwardingUnarySingleValueInst(SingleValueInstruction *inst,
     }
     return next;
   }
-  deleteAllDebugUses(inst, pass.callbacks);
   SILValue op = inst->getOperand(0);
+
+  // If a forwarding instruction doesn't forward the same ownership we cannot delete it.
+  // This can happen if e.g. a `struct` instruction constructs a non-copyable struct
+  // out of trivial arguments.
+  if (op->getOwnershipKind() != inst->getOwnershipKind())
+    return next;
+
+  deleteAllDebugUses(inst, pass.callbacks);
   inst->replaceAllUsesWith(op);
   pass.notifyHasNewUsers(op);
   return killInstruction(inst, next, pass);
@@ -596,9 +568,6 @@ CanonicalizeInstruction::canonicalize(SILInstruction *inst) {
     return broadenSingleElementStores(storeInst, *this);
   }
 
-  if (auto *cvi = dyn_cast<CopyValueInst>(inst))
-    return eliminateSimpleCopies(cvi, *this);
-
   if (auto *bbi = dyn_cast<BeginBorrowInst>(inst))
     return eliminateSimpleBorrows(bbi, *this);
 
@@ -609,7 +578,7 @@ CanonicalizeInstruction::canonicalize(SILInstruction *inst) {
   // TODO: fix tryEliminateUnneededForwardingInst to handle debug uses.
   auto *fn = inst->getFunction();
   if (!preserveDebugInfo && fn->hasOwnership()
-      && fn->getModule().getStage() != SILStage::Raw) {
+      && fn->getFunctionStage() != SILStage::Raw) {
     if (ForwardingInstruction::isa(inst))
       if (auto newNext = tryEliminateUnneededForwardingInst(inst, *this))
         return *newNext;

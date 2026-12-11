@@ -1,22 +1,22 @@
 // RUN: %empty-directory(%t)
 
 // RUN: %target-swift-frontend-dump-parse \
+// RUN:   -enable-experimental-feature ExtendedSpecializedAttribute \
 // RUN:   -enable-experimental-feature Extern \
 // RUN:   -enable-experimental-feature Lifetimes \
 // RUN:   -enable-experimental-feature RawLayout \
-// RUN:   -enable-experimental-feature SymbolLinkageMarkers \
-// RUN:   -enable-experimental-feature CDecl \
+// RUN:   -enable-experimental-feature AlwaysUnsafeAttribute \
 // RUN:   -enable-experimental-concurrency \
 // RUN:   -enable-experimental-move-only \
 // RUN:   -enable-experimental-feature ParserASTGen \
 // RUN:   | %sanitize-address > %t/astgen.ast
 
 // RUN: %target-swift-frontend-dump-parse \
+// RUN:   -enable-experimental-feature ExtendedSpecializedAttribute \
 // RUN:   -enable-experimental-feature Extern \
 // RUN:   -enable-experimental-feature Lifetimes \
 // RUN:   -enable-experimental-feature RawLayout \
-// RUN:   -enable-experimental-feature SymbolLinkageMarkers \
-// RUN:   -enable-experimental-feature CDecl \
+// RUN:   -enable-experimental-feature AlwaysUnsafeAttribute \
 // RUN:   -enable-experimental-concurrency \
 // RUN:   -enable-experimental-move-only \
 // RUN:   | %sanitize-address > %t/cpp-parser.ast
@@ -29,20 +29,19 @@
 // RUN:   -enable-experimental-feature Extern \
 // RUN:   -enable-experimental-feature Lifetimes \
 // RUN:   -enable-experimental-feature RawLayout \
-// RUN:   -enable-experimental-feature SymbolLinkageMarkers \
-// RUN:   -enable-experimental-feature CDecl \
+// RUN:   -enable-experimental-feature ExtendedSpecializedAttribute \
+// RUN:   -enable-experimental-feature AlwaysUnsafeAttribute \
 // RUN:   -enable-experimental-concurrency \
 // RUN:   -enable-experimental-move-only
 
 // REQUIRES: concurrency
-// REQUIRES: executable_test
 // REQUIRES: swift_swift_parser
+// REQUIRES: swift_feature_ExtendedSpecializedAttribute
 // REQUIRES: swift_feature_ParserASTGen
 // REQUIRES: swift_feature_Extern
 // REQUIRES: swift_feature_Lifetimes
 // REQUIRES: swift_feature_RawLayout
-// REQUIRES: swift_feature_SymbolLinkageMarkers
-// REQUIRES: swift_feature_CDecl
+// REQUIRES: swift_feature_AlwaysUnsafeAttribute
 
 // rdar://116686158
 // UNSUPPORTED: asan
@@ -93,6 +92,9 @@ struct S4 {}
 @abi(func fn_abi()) // expected-error {{cannot give global function 'fn' the ABI of a global function with a different number of parameters}}
 func fn(_: Int) {}
 
+@abi(var globalVar_abi: Int)
+var globalVar: Int = 0
+
 @_alignment(8) struct AnyAlignment {}
 
 @_allowFeatureSuppression(IsolatedAny) public func testFeatureSuppression(fn: @isolated(any) @Sendable () -> ()) {}
@@ -100,8 +102,8 @@ func fn(_: Int) {}
 @_disallowFeatureSuppression(NoncopyableGenerics) public struct LoudlyNC<T: ~Copyable> {}
 
 @_cdecl("c_function_name") func cdeclUnderscore(x: Int) {}
-@cdecl(c_function_name_official) func cdecl(x: Int) {}
-@cdecl func cdeclDefault() {}
+@c(c_function_name_official) func cdecl(x: Int) {}
+@c func cdeclDefault() {}
 
 struct StaticProperties {
   dynamic var property: Int { return 1 }
@@ -144,7 +146,13 @@ class ExclusivityAttrClass {
 @_extern(c) func externCFn()
 
 struct SectionStruct {
-	@_section("__TEXT,__mysection") @_used func foo() {}
+	@section("__TEXT,__mysection") @used func foo() {}
+	@section(default) @used func bar() {}
+
+	func withClosures(_ body: () -> Void) {
+		withClosures { @section("__TEXT,__mysection") in }
+		withClosures { @section(default) in }
+	}
 }
 
 protocol ImplementsProto {
@@ -162,7 +170,7 @@ struct ImplementsStruct: ImplementsProto {
 
 @_optimize(speed) func OspeedFunc() {}
 
-@_private(sourceFile: "none") func foo() {} // expected-error {{@_private may only be used on 'import' declarations}} {{1-31=}}
+@_private(sourceFile: "none") func foo() {} // expected-error {{'@_private' may only be used on 'import' declarations}} {{1-31=}}
 
 struct ProjectedValueStruct {
   @_projectedValueProperty($dummy)
@@ -178,6 +186,9 @@ func testSpecialize<X, Y, Z>(x: X, y: Y, z: Z) {}
 
 @specialized(where X == Int, Y == Float, Z == Double)
 func testSpecializePublic<X, Y, Z>(x: X, y: Y, z: Z) {}
+
+@specialized(exported: true, where X == Int)
+public func testSpecializeExported<X>(x: X) {}
 
 @_spi(SPIName) public func spiFn() {}
 
@@ -243,6 +254,10 @@ struct ReferenceOwnershipModifierTest<X: AnyObject> {
     unowned(safe) var unownedSafeValue: X
     unowned(unsafe) var unmanagedValue: X
 }
+
+@unsafe func unsafeTest() {}
+@unsafe(always) func alwaysUnsafeTest() {}
+@safe func safeTest() {}
 
 @_rawLayout(like: T) struct RawStorage<T>: ~Copyable {}
 @_rawLayout(like: T, movesAsLike) struct RawStorage2<T>: ~Copyable {}

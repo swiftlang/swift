@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift/IRGen/IRABIDetailsProvider.h"
+#include "BitPatternReader.h"
 #include "Callee.h"
 #include "FixedTypeInfo.h"
 #include "GenEnum.h"
@@ -27,17 +28,17 @@
 #include "../SILGen/SILGen.h"
 
 #include "swift/AST/ASTContext.h"
+#include "swift/AST/AbstractLayout.h"
+#include "swift/AST/ASTMangler.h"
 #include "swift/AST/IRGenOptions.h"
-#include "swift/AST/ParameterList.h"
+#include "swift/AST/SerializableHiddenTypeInfoRepresentation.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/IRGen/Linking.h"
-#include "swift/SIL/SILFunctionBuilder.h"
 #include "swift/SIL/SILModule.h"
 #include "swift/Subsystems.h"
-#include "clang/CodeGen/ModuleBuilder.h"
 #include "clang/CodeGen/SwiftCallingConv.h"
 #include "llvm/IR/DerivedTypes.h"
+#include <optional>
 
 using namespace swift;
 using namespace irgen;
@@ -56,17 +57,30 @@ getPrimitiveTypeFromLLVMType(ASTContext &ctx, const llvm::Type *type) {
       return ctx.getUInt32Type();
     case 64:
       return ctx.getUInt64Type();
+    case 128:
+      return ctx.getUInt128Type();
     default:
       return std::nullopt;
     }
-  } else if (type->isFloatTy()) {
+  }
+  if (type->isFloatTy()) {
     return ctx.getFloatType();
-  } else if (type->isDoubleTy()) {
+  }
+  if (type->isDoubleTy()) {
     return ctx.getDoubleType();
-  } else if (type->isPointerTy()) {
+  }
+  if (type->isPointerTy()) {
     return ctx.getOpaquePointerType();
   }
-  // FIXME: Handle vector type.
+  if (const auto *vecTy = dyn_cast<llvm::VectorType>(type)) {
+    auto elemTy = getPrimitiveTypeFromLLVMType(ctx, vecTy->getElementType());
+    if (!elemTy)
+      return std::nullopt;
+    auto elemCount = vecTy->getElementCount();
+    if (!elemCount.isFixed())
+      return std::nullopt;
+    return BuiltinVectorType::get(ctx, *elemTy, elemCount.getFixedValue());
+  }
   return std::nullopt;
 }
 
@@ -75,12 +89,20 @@ namespace swift {
 class IRABIDetailsProviderImpl {
 public:
   IRABIDetailsProviderImpl(ModuleDecl &mod, const IRGenOptions &opts)
-      : typeConverter(mod, /*addressLowered=*/true),
+      : typeConverter(mod),
         silMod(SILModule::createEmptyModule(&mod, typeConverter, silOpts)),
         IRGen(opts, *silMod), IGM(IRGen, IRGen.createTargetMachine()) {}
 
   std::optional<IRABIDetailsProvider::SizeAndAlignment>
-  getTypeSizeAlignment(const NominalTypeDecl *TD) {
+  getTypeSizeAlignment(const NominalTypeDecl *TD,
+                       ResilienceExpansion expansion) {
+    // A layout known inside its defining module may still be opaque to clients.
+    if (expansion == ResilienceExpansion::Minimal &&
+        !typeConverter
+             .getTypeProperties(TD->getDeclaredTypeInContext(),
+                                TypeExpansionContext::minimal())
+             .isFixedABI())
+      return std::nullopt;
     auto *TI = &IGM.getTypeInfoForUnlowered(TD->getDeclaredTypeInContext());
     auto *fixedTI = dyn_cast<FixedTypeInfo>(TI);
     if (!fixedTI)
@@ -88,6 +110,87 @@ public:
     return IRABIDetailsProvider::SizeAndAlignment{
         fixedTI->getFixedSize().getValue(),
         fixedTI->getFixedAlignment().getValue()};
+  }
+
+  bool isTypeTrivial(const NominalTypeDecl *TD) {
+    auto type = TD->getDeclaredTypeInContext();
+    // The TypeInfo can use the defining module's layout. Do not expose those
+    // assumptions in a header if the type is nontrivial at minimal expansion.
+    if (!typeConverter.getTypeProperties(type, TypeExpansionContext::minimal())
+             .isTrivial())
+      return false;
+
+    auto &TI = IGM.getTypeInfoForUnlowered(type);
+    return TI.isFixedSize(ResilienceExpansion::Minimal) &&
+           TI.isTriviallyDestroyable(ResilienceExpansion::Minimal) &&
+           TI.isCopyable(ResilienceExpansion::Minimal) &&
+           TI.isBitwiseTakable(ResilienceExpansion::Minimal);
+  }
+
+  bool isTypeBitwiseTakable(const NominalTypeDecl *TD) {
+    auto type = TD->getDeclaredTypeInContext();
+    // The header is also used outside this module's resilience domain. The
+    // locally lowered TypeInfo alone may expose a resilient field's layout.
+    if (!typeConverter.getTypeProperties(type, TypeExpansionContext::minimal())
+             .isFixedABI())
+      return false;
+    const auto &typeInfo = IGM.getTypeInfoForUnlowered(type);
+    return typeInfo.isFixedSize(ResilienceExpansion::Minimal) &&
+           typeInfo.isBitwiseTakable(ResilienceExpansion::Minimal);
+  }
+
+  bool isSingleSwiftRetainablePointer(const NominalTypeDecl *TD) {
+    return isTypeBitwiseTakable(TD) &&
+           IGM.getTypeInfoForUnlowered(TD->getDeclaredTypeInContext())
+               .isSingleSwiftRetainablePointer(ResilienceExpansion::Minimal);
+  }
+
+  std::optional<IRABIDetailsProvider::ExtraInhabitant>
+  getTypeExtraInhabitant(const NominalTypeDecl *TD) {
+    auto layout = getTypeSizeAlignment(TD, ResilienceExpansion::Minimal);
+    if (!layout || !layout->size)
+      return std::nullopt;
+    auto &TI = cast<FixedTypeInfo>(
+        IGM.getTypeInfoForUnlowered(TD->getDeclaredTypeInContext()));
+    if (!TI.getFixedExtraInhabitantCount(IGM))
+      return std::nullopt;
+
+    auto mask = TI.getFixedExtraInhabitantMask(IGM);
+    if (mask.isZero() || mask.getBitWidth() != layout->size * 8)
+      return std::nullopt;
+    auto value = TI.getFixedExtraInhabitantValue(IGM, mask.getBitWidth(), 0);
+    BitPatternReader maskReader(mask, IGM.Triple.isLittleEndian());
+    BitPatternReader valueReader(value, IGM.Triple.isLittleEndian());
+    IRABIDetailsProvider::ExtraInhabitant result;
+    for (unsigned i = 0; i < layout->size; ++i) {
+      result.mask.push_back(maskReader.read(8).getZExtValue());
+      result.value.push_back(valueReader.read(8).getZExtValue());
+    }
+    return result;
+  }
+
+  AbstractTypeLayout getAbstractTypeLayout(const NominalTypeDecl *TD) {
+    auto &typeInfo =
+        IGM.getTypeInfoForUnlowered(TD->getDeclaredTypeInContext());
+
+    if (IGM.getOptions().DumpAbstractTypeLayoutInfo !=
+        IRGenOptions::AbstractTypeLayoutInfoDumpKind::None) {
+      auto type = TD->getDeclaredTypeInContext()->getCanonicalType();
+      auto mangledName =
+          Mangle::ASTMangler(TD->getASTContext()).mangleNominalType(TD);
+      IGM.dumpAbstractTypeLayoutInfo(type, mangledName, "serialization");
+    }
+
+    AbstractTypeLayout layout;
+    auto type = TD->getDeclaredInterfaceType();
+    auto properties = typeConverter.getTypeProperties(
+        TD->getDeclaredTypeInContext(), TypeExpansionContext::minimal());
+    layout.typeProperties = properties;
+    if (type->hasReferenceSemantics())
+      layout.referenceCountingSystem = type->getReferenceCounting();
+    layout.typeInfoRepresentation =
+        typeInfo.createSerializableHiddenTypeInfoRepresentation(IGM);
+    return layout;
   }
 
   IRABIDetailsProvider::FunctionABISignature
@@ -134,9 +237,28 @@ public:
 
   std::optional<LoweredFunctionSignature>
   getFunctionLoweredSignature(AbstractFunctionDecl *fd) {
+    // FIXME: Tuple parameter mapping support.
+    for (auto param : *fd->getParameters()) {
+      auto paramTy = param->getInterfaceType();
+      // A parameter with an error type, e.g. a redeclared one, has no lowered
+      // parameter to map to.
+      if (paramTy->hasError())
+        return std::nullopt;
+      if (auto *tuple = paramTy->getAs<TupleType>()) {
+        // An 'inout ()' parameter is passed by address, unlike '()', so it
+        // can't be skipped like an empty tuple.
+        if (tuple->getNumElements() > 0 || param->isInOut())
+          return std::nullopt;
+      }
+    }
+
     auto declRef = SILDeclRef(fd);
-    auto function = Lowering::SILGenModule(*silMod, declRef.getModuleContext())
-                        .getFunction(declRef, swift::NotForDefinition);
+    // Reuse the SILGenModule: destroying one verifies the whole SILModule,
+    // which grows with every lowered function.
+    if (!silGenMod)
+      silGenMod = std::make_unique<Lowering::SILGenModule>(
+          *silMod, silMod->getSwiftModule());
+    auto function = silGenMod->getFunction(declRef, swift::NotForDefinition);
 
     IGM.lowerSILFunction(function);
     auto silFuncType = function->getLoweredFunctionType();
@@ -146,15 +268,7 @@ public:
     if (silFuncType->getLanguage() != SILFunctionLanguage::Swift)
       return std::nullopt;
 
-    // FIXME: Tuple parameter mapping support.
     llvm::SmallVector<const ParamDecl *, 8> silParamMapping;
-    for (auto param : *fd->getParameters()) {
-      if (auto *tuple =
-              param->getInterfaceType()->getAs<TupleType>()) {
-        if (tuple->getNumElements() > 0)
-          return std::nullopt;
-      }
-    }
 
     auto funcPointerKind =
         FunctionPointerKind(FunctionPointerKind::BasicKind::Function);
@@ -278,11 +392,37 @@ public:
   std::unique_ptr<SILModule> silMod;
   IRGenerator IRGen;
   IRGenModule IGM;
+  // Destroyed before IGM and silMod; its destructor verifies silMod.
+  std::unique_ptr<Lowering::SILGenModule> silGenMod;
   llvm::SpecificBumpPtrAllocator<SignatureExpansionABIDetails>
       signatureExpansions;
 };
 
 } // namespace swift
+
+static bool enumerateNativeSchemaComponents(
+    IRGenModule &IGM, const NativeConventionSchema &schema,
+    const irgen::TypeInfo &typeDetails,
+    llvm::function_ref<void(clang::CharUnits, clang::CharUnits, Type)>
+        callback) {
+  assert(!schema.requiresIndirect());
+  auto typeSize = clang::CharUnits::fromQuantity(
+      cast<FixedTypeInfo>(typeDetails).getFixedSize().getValue());
+  bool hasError = false;
+  schema.enumerateComponents(
+      [&](clang::CharUnits offset, clang::CharUnits end, llvm::Type *type) {
+        auto primitiveType = getPrimitiveTypeFromLLVMType(
+            IGM.getSwiftModule()->getASTContext(), type);
+        if (!primitiveType) {
+          hasError = true;
+          return;
+        }
+        assert(offset < typeSize &&
+               "offset can't be higher than the size of the type.");
+        callback(offset, std::min(end, typeSize), *primitiveType);
+      });
+  return hasError;
+}
 
 LoweredFunctionSignature::LoweredFunctionSignature(
     const AbstractFunctionDecl *FD, IRABIDetailsProviderImpl &owner,
@@ -297,19 +437,8 @@ bool LoweredFunctionSignature::DirectResultType::enumerateRecordMembers(
     llvm::function_ref<void(clang::CharUnits, clang::CharUnits, Type)> callback)
     const {
   auto &schema = typeDetails.nativeReturnValueSchema(owner.IGM);
-  assert(!schema.requiresIndirect());
-  bool hasError = false;
-  schema.enumerateComponents(
-      [&](clang::CharUnits offset, clang::CharUnits end, llvm::Type *type) {
-        auto primitiveType = getPrimitiveTypeFromLLVMType(
-            owner.IGM.getSwiftModule()->getASTContext(), type);
-        if (!primitiveType) {
-          hasError = true;
-          return;
-        }
-        callback(offset, end, *primitiveType);
-      });
-  return hasError;
+  return enumerateNativeSchemaComponents(owner.IGM, schema, typeDetails,
+                                         callback);
 }
 
 LoweredFunctionSignature::DirectParameter::DirectParameter(
@@ -326,19 +455,8 @@ bool LoweredFunctionSignature::DirectParameter::enumerateRecordMembers(
     llvm::function_ref<void(clang::CharUnits, clang::CharUnits, Type)> callback)
     const {
   auto &schema = typeDetails.nativeParameterValueSchema(owner.IGM);
-  assert(!schema.requiresIndirect());
-  bool hasError = false;
-  schema.enumerateComponents(
-      [&](clang::CharUnits offset, clang::CharUnits end, llvm::Type *type) {
-        auto primitiveType = getPrimitiveTypeFromLLVMType(
-            owner.IGM.getSwiftModule()->getASTContext(), type);
-        if (!primitiveType) {
-          hasError = true;
-          return;
-        }
-        callback(offset, end, *primitiveType);
-      });
-  return hasError;
+  return enumerateNativeSchemaComponents(owner.IGM, schema, typeDetails,
+                                         callback);
 }
 
 LoweredFunctionSignature::GenericRequirementParameter::
@@ -457,8 +575,32 @@ IRABIDetailsProvider::IRABIDetailsProvider(ModuleDecl &mod,
 IRABIDetailsProvider::~IRABIDetailsProvider() {}
 
 std::optional<IRABIDetailsProvider::SizeAndAlignment>
-IRABIDetailsProvider::getTypeSizeAlignment(const NominalTypeDecl *TD) {
-  return impl->getTypeSizeAlignment(TD);
+IRABIDetailsProvider::getTypeSizeAlignment(const NominalTypeDecl *TD,
+                                           ResilienceExpansion expansion) {
+  return impl->getTypeSizeAlignment(TD, expansion);
+}
+
+std::optional<IRABIDetailsProvider::ExtraInhabitant>
+IRABIDetailsProvider::getTypeExtraInhabitant(const NominalTypeDecl *TD) {
+  return impl->getTypeExtraInhabitant(TD);
+}
+
+bool IRABIDetailsProvider::isTypeTrivial(const NominalTypeDecl *TD) {
+  return impl->isTypeTrivial(TD);
+}
+
+bool IRABIDetailsProvider::isTypeBitwiseTakable(const NominalTypeDecl *TD) {
+  return impl->isTypeBitwiseTakable(TD);
+}
+
+bool IRABIDetailsProvider::isSingleSwiftRetainablePointer(
+    const NominalTypeDecl *TD) {
+  return impl->isSingleSwiftRetainablePointer(TD);
+}
+
+AbstractTypeLayout IRABIDetailsProvider::getAbstractTypeLayout(
+    const NominalTypeDecl *TD) {
+  return impl->getAbstractTypeLayout(TD);
 }
 
 std::optional<LoweredFunctionSignature>

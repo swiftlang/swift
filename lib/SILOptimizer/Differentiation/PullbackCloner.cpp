@@ -18,25 +18,30 @@
 #define DEBUG_TYPE "differentiation"
 
 #include "swift/SILOptimizer/Differentiation/PullbackCloner.h"
+#include "swift/SILOptimizer/Analysis/ArraySemantic.h"
 #include "swift/SILOptimizer/Analysis/DifferentiableActivityAnalysis.h"
 #include "swift/SILOptimizer/Differentiation/ADContext.h"
 #include "swift/SILOptimizer/Differentiation/AdjointValue.h"
 #include "swift/SILOptimizer/Differentiation/DifferentiationInvoker.h"
 #include "swift/SILOptimizer/Differentiation/LinearMapInfo.h"
+#include "swift/SILOptimizer/Differentiation/TangentBuilder.h"
 #include "swift/SILOptimizer/Differentiation/Thunk.h"
 #include "swift/SILOptimizer/Differentiation/VJPCloner.h"
 
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Expr.h"
 #include "swift/AST/PropertyWrappers.h"
+#include "swift/AST/SemanticAttrs.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/STLExtras.h"
 #include "swift/SIL/ApplySite.h"
 #include "swift/SIL/InstructionUtils.h"
+#include "swift/SIL/NodeDatastructures.h"
 #include "swift/SIL/Projection.h"
-#include "swift/SIL/TypeSubstCloner.h"
 #include "swift/SILOptimizer/PassManager/PrettyStackTrace.h"
+#include "swift/SILOptimizer/Transforms/AddressLowering.h"
+#include "swift/SILOptimizer/Utils/OwnershipOptUtils.h"
 #include "swift/SILOptimizer/Utils/SILOptFunctionBuilder.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallSet.h"
@@ -81,7 +86,10 @@ private:
 
   /// Mapping from original basic blocks to corresponding pullback basic blocks.
   /// Pullback basic blocks always have the predecessor as the single argument.
-  llvm::DenseMap<SILBasicBlock *, SILBasicBlock *> pullbackBBMap;
+  /// Pullback block might be split into SESE region. Here we record entry and
+  /// exit blocks of this region
+  llvm::DenseMap<SILBasicBlock *, std::pair<SILBasicBlock *, SILBasicBlock *>>
+      pullbackBBMap;
 
   /// Mapping from original basic blocks and original values to corresponding
   /// adjoint values.
@@ -116,6 +124,11 @@ private:
   /// cleaned before processing another basic block.
   llvm::DenseMap<SILBasicBlock *, llvm::SmallSetVector<SILValue, 32>>
       blockTemporaries;
+
+  /// Adjoints for result values of `try_apply` instruction. These are only
+  /// available in normal destination basic block. Therefore we keep them
+  /// on the side.
+  llvm::DenseMap<TryApplyInst *, SILValue> tryApplyAdjoints;
 
   /// The scope cloner.
   ScopeCloner scopeCloner;
@@ -231,7 +244,7 @@ private:
   /// Remap any archetypes into the current function's context.
   SILType remapType(SILType ty) {
     if (ty.hasArchetype())
-      ty = ty.mapTypeOutOfContext();
+      ty = ty.mapTypeOutOfEnvironment();
     auto remappedType = ty.getASTType()->getReducedType(
         getPullback().getLoweredFunctionType()->getSubstGenericSignature());
     auto remappedSILType =
@@ -239,7 +252,7 @@ private:
     // FIXME: Sometimes getPullback() doesn't have a generic environment, in which
     // case callers are apparently happy to receive an interface type.
     if (getPullback().getGenericEnvironment())
-      return getPullback().mapTypeIntoContext(remappedSILType);
+      return getPullback().mapTypeIntoEnvironment(remappedSILType);
     return remappedSILType;
   }
 
@@ -256,7 +269,10 @@ private:
   SILValueCategory getTangentValueCategory(SILValue v) {
     // Tangent value category table:
     //
-    // Let $L be a loadable type and $*A be an address-only type.
+    // Let $L be a loadable type and $*A be an address-only type. In
+    // opaque-value form (the pullback is not in lowered-address form), an
+    // address-only type is an object too, so "loadable" below also holds for
+    // it.
     //
     // Original type | Tangent type loadable? | Tangent value category and type
     // --------------|------------------------|--------------------------------
@@ -278,7 +294,8 @@ private:
     // then the tangent value category is "object".
     auto tanSpace = getTangentSpace(remapType(v->getType()).getASTType());
     auto tanASTType = tanSpace->getCanonicalType();
-    if (v->getType().isObject() && getTypeLowering(tanASTType).isLoadable())
+    if (v->getType().isObject() &&
+        getTypeLowering(tanASTType).isLoadableOrOpaque(getPullback()))
       return SILValueCategory::Object;
     // Otherwise, the tangent value category is "address".
     return SILValueCategory::Address;
@@ -424,7 +441,7 @@ private:
           materializeAdjointIndirect(val.getAggregateElement(idx), eltBuf, loc);
         }
       } else if (auto *structDecl =
-                     val.getSwiftType()->getStructOrBoundGenericStruct()) {
+                     val.getSwiftType()->getStructDecl()) {
         auto fieldIt = structDecl->getStoredProperties().begin();
         for (unsigned i = 0; fieldIt != structDecl->getStoredProperties().end();
              ++fieldIt, ++i) {
@@ -616,7 +633,7 @@ private:
     auto pullbackBBArg =
         activeValuePullbackBBArgumentMap[{origBB, activeValue}];
     assert(pullbackBBArg);
-    assert(pullbackBBArg->getParent() == getPullbackBlock(origBB));
+    assert(pullbackBBArg->getParent() == getPullbackBlocksRegion(origBB).first);
     return pullbackBBArg;
   }
 
@@ -807,7 +824,13 @@ private:
   // CFG mapping
   //--------------------------------------------------------------------------//
 
-  SILBasicBlock *getPullbackBlock(SILBasicBlock *originalBlock) {
+  // Given the original basic block returns a corresponding pullback basic
+  // block.  In some cases we generate the whole SESE region to represent more
+  // complex control flow (e.g. for error results). In such case the first
+  // returning value is the first block of such a region and the second one is
+  // the last block of it.  In "normal" cases they are the same.
+  std::pair<SILBasicBlock *, SILBasicBlock *>
+  getPullbackBlocksRegion(const SILBasicBlock *originalBlock) {
     return pullbackBBMap.lookup(originalBlock);
   }
 
@@ -905,11 +928,18 @@ public:
   bool runForSemanticMemberAccessor();
   bool runForSemanticMemberGetter();
   bool runForSemanticMemberSetter();
+  bool runForSemanticMemberModify();
 
   /// If original result is non-varied, it will always have a zero derivative.
   /// Skip full pullback generation and simply emit zero derivatives for wrt
   /// parameters.
   void emitZeroDerivativesForNonvariedResult(SILValue origNonvariedResult);
+
+  /// Completes the lifetimes in the pullback, and lowers it if it is in
+  /// opaque-value form. Differentiation runs after AddressLowering, so nothing
+  /// else would lower it, for example for an imported original.
+  /// TODO: update this after moving AddressLowering later than this pass.
+  void completeAndLowerPullback();
 
   /// Public helper so that our users can get the underlying newly created
   /// function.
@@ -948,8 +978,11 @@ public:
       auto &s = llvm::dbgs() << "[ADJ] Emitted in pullback (pb bb" <<
         builder.getInsertionBB()->getDebugID() << "):\n";
       auto afterInsertion = builder.getInsertionPoint();
-      for (auto it = ++beforeInsertion; it != afterInsertion; ++it)
-        s << *it;
+      if (beforeInsertion->getParent() == afterInsertion->getParent())
+        for (auto it = ++beforeInsertion; it != afterInsertion; ++it)
+          s << *it;
+      else
+        s << "insertion spread over multiple BBs\n";
     });
   }
 
@@ -989,26 +1022,151 @@ public:
       return;
     }
 
-    buildPullbackCall(ai);
-  }
-
-  void buildPullbackCall(FullApplySite fai) {
-    auto loc = fai->getLoc();
-    auto *bb = fai->getParent();
-
-    // Replace a call to a function with a call to its pullback.
     auto &nestedApplyInfo = getContext().getNestedApplyInfo();
-    auto applyInfoLookup = nestedApplyInfo.find(fai);
+    auto applyInfoLookup = nestedApplyInfo.find(ai);
     // If no `NestedApplyInfo` was found, then this task doesn't need to be
     // differentiated.
     if (applyInfoLookup == nestedApplyInfo.end()) {
       // Must not be active.
-      // TODO: Do we need to check token result for begin_apply?
-      SILValue result = fai.getResult();
-      assert(!result || !getActivityInfo().isActive(result, getConfig()));
+      assert(!getActivityInfo().isActive(ai, getConfig()));
       return;
     }
+
+    // Replace a call to a function with a call to its pullback.
+    buildPullbackCall(ai, applyInfoLookup->getSecond());
+  }
+
+  void visitTryApplyInst(TryApplyInst *tai) {
+    assert(getPullbackInfo().shouldDifferentiateApplySite(tai));
+
+    // Replace a call to a function with a call to its pullback.
+    auto &nestedApplyInfo = getContext().getNestedApplyInfo();
+    auto applyInfoLookup = nestedApplyInfo.find(tai);
+    // If no `NestedApplyInfo` was found, then this task doesn't need to be
+    // differentiated.
+    if (applyInfoLookup == nestedApplyInfo.end()) {
+      const auto *normalBlock = tai->getNormalBB();
+      assert(normalBlock->getNumArguments() == 1 &&
+             "Expected try apply to have a single result");
+      // Must not be active.
+      assert(!getActivityInfo().isActive(normalBlock->getArgument(0),
+                                         getConfig()));
+      return;
+    }
+
+    // try_apply pullback produces value only on non-error path, therefore
+    // its pullback might be not available. Therefore we wrap pullback into
+    // Optional in the linear map tuple. Build a diamond-shaped CFG fragment
+    // here, emitting switch_enum to unwrap an Optional<PullbackType>. If
+    // pullback is present we emit a pullback call and propagate adjoints of
+    // arguments to successor block. Otherwise, there is no pullback call, so we
+    // only propagate adjoints of would-be arguments. So, the code looks like as
+    // follows: bb1(%35 : $Float, %36 : @owned $(_: Optional<@callee_guaranteed
+    // (Float) -> Float>)):
+    //   %37 = destructure_tuple %36
+    //   switch_enum %37, case #Optional.some!enumelt: bb8, case
+    //   #Optional.none!enumelt: bb9
+    // bb8(%39 : @owned $@callee_guaranteed (Float) -> Float)
+    //   %40 = apply %39(%0) : $@callee_guaranteed (Float) -> Float
+    //   accumulate adjoints (using %35)...
+    //   %54 = load [trivial] %42
+    //   br bb10(%54)
+    // bb9:
+    //   br bb10(%35)
+    // bb10(%60 : $Float):
+    //   ...
+    auto loc = tai->getLoc();
+    auto optPullback = getPullbackTupleElement(tai);
+    auto *pbBB = builder.getInsertionBB();
+    auto *normalPbBB = pbBB->split(builder.getInsertionPoint());
+    auto *errorPbBB = getPullback().createBasicBlockAfter(normalPbBB);
+    auto *afterTryApplyPbBB = getPullback().createBasicBlockAfter(errorPbBB);
+
+    // Note that we cannot simply assign map value as DenseMap entry references
+    // could be invalidated on insertion, so map[a] = map[b] may trigger
+    // use-after-free
+    {
+      auto currentBT = blockTemporaries[pbBB];
+      blockTemporaries.try_emplace(afterTryApplyPbBB, std::move(currentBT));
+      blockTemporaries[pbBB].clear();
+    }
+
+    auto pullback =
+        builder.createSwitchOptional(loc, optPullback, normalPbBB, errorPbBB,
+                                     optPullback->getOwnershipKind());
+
+    SmallVector<SILValue, 2> adjArgs;
+    FullApplySite fai(tai);
+    auto *originalBB = tai->getParent();
     auto &applyInfo = applyInfoLookup->getSecond();
+    for (unsigned i : applyInfo.config.parameterIndices->getIndices()) {
+      unsigned argIdx = fai.getNumIndirectSILResults() +
+                        fai.getNumIndirectSILErrorResults() + i;
+      auto origArg = fai.getArgument(argIdx);
+      auto paramInfo = fai.getSubstCalleeConv().getParamInfoForSILArg(argIdx);
+      if (paramInfo.isAutoDiffSemanticResult())
+        continue;
+      // We only need to create phi arguments for SSA values (non-address),
+      // everything else just loads from the adjoint buffers
+      if (getTangentValueCategory(origArg) != SILValueCategory::Object)
+        continue;
+
+      adjArgs.push_back(origArg);
+      auto bbArg = afterTryApplyPbBB->createPhiArgument(
+          getRemappedTangentType(origArg->getType()), OwnershipKind::Owned);
+
+      activeValuePullbackBBArgumentMap[{originalBB, origArg}] = bbArg;
+      recordTemporary(bbArg);
+    }
+
+    {
+      builder.setInsertionPoint(errorPbBB);
+
+      SmallVector<SILValue> outAdjArgs;
+      for (auto arg : adjArgs) {
+        auto argAdj = getAdjointValue(originalBB, arg);
+        auto adjVal = materializeAdjointDirect(argAdj, loc);
+        auto adjValCopy = builder.emitCopyValueOperation(loc, adjVal);
+
+        outAdjArgs.push_back(adjValCopy);
+      }
+
+      cleanUpTemporariesForBlock(errorPbBB, loc);
+      builder.createBranch(loc, afterTryApplyPbBB, outAdjArgs);
+    }
+
+    {
+      builder.setInsertionPoint(normalPbBB);
+      buildPullbackCall(tai, applyInfo, pullback);
+
+      SmallVector<SILValue> outAdjArgs;
+      for (auto arg : adjArgs) {
+        auto argAdj = getAdjointValue(originalBB, arg);
+        auto adjVal = materializeAdjointDirect(argAdj, loc);
+        auto adjValCopy = builder.emitCopyValueOperation(loc, adjVal);
+        outAdjArgs.push_back(adjValCopy);
+      }
+
+      cleanUpTemporariesForBlock(normalPbBB, loc);
+      builder.createBranch(loc, afterTryApplyPbBB, outAdjArgs);
+    }
+
+    builder.setInsertionPoint(afterTryApplyPbBB);
+    for (auto [index, arg] : llvm::enumerate(adjArgs)) {
+      auto forwardedArgAdj =
+          makeConcreteAdjointValue(afterTryApplyPbBB->getArgument(index));
+      setAdjointValue(originalBB, arg, forwardedArgAdj);
+    }
+
+    pullbackBBMap[tai->getParent()].second = afterTryApplyPbBB;
+  }
+
+  void buildPullbackCall(FullApplySite fai, NestedApplyInfo &applyInfo,
+                         SILValue pullback = SILValue()) {
+    auto loc = fai->getLoc();
+    auto *bb = fai->getParent();
+    if (!pullback)
+      pullback = getPullbackTupleElement(fai);
 
     // Get the original result of the `apply` instruction.
     const auto &conv = fai.getSubstCalleeConv();
@@ -1020,7 +1178,8 @@ public:
     collectAllActualResultsInTypeOrder(fai, origDirectResults, origAllResults);
     // Append semantic result arguments after original results.
     for (auto paramIdx : applyInfo.config.parameterIndices->getIndices()) {
-      unsigned argIdx = fai.getNumIndirectSILResults() + paramIdx;
+      unsigned argIdx = fai.getNumIndirectSILResults() +
+                        fai.getNumIndirectSILErrorResults() + paramIdx;
       auto paramInfo = conv.getParamInfoForSILArg(argIdx);
       if (!paramInfo.isAutoDiffSemanticResult())
         continue;
@@ -1033,7 +1192,6 @@ public:
 
     // Handle callee pullback indirect results.
     // Create local allocations for these and destroy them after the call.
-    auto pullback = getPullbackTupleElement(fai);
     auto pullbackType =
         remapType(pullback->getType()).castTo<SILFunctionType>();
 
@@ -1041,8 +1199,10 @@ public:
                                   ? *applyInfo.originalPullbackType
                                   : pullbackType;
     actualPullbackType = actualPullbackType->getUnsubstitutedType(getModule());
+    SILFunctionConventions pullbackConv(
+        actualPullbackType, SILAddressConventions::forFunction(getPullback()));
     SmallVector<AllocStackInst *, 4> pullbackIndirectResults;
-    for (auto indRes : actualPullbackType->getIndirectFormalResults()) {
+    for (auto indRes : pullbackConv.getIndirectSILResults()) {
       auto *alloc = builder.createAllocStack(
           loc, remapType(indRes.getSILStorageInterfaceType()));
       pullbackIndirectResults.push_back(alloc);
@@ -1053,21 +1213,47 @@ public:
     unsigned firstSemanticParamResultIdx = conv.getResults().size();
     unsigned firstYieldResultIndex = firstSemanticParamResultIdx +
       conv.getNumAutoDiffSemanticResultParameters();
+
+    unsigned seedIdx = 0;
     for (auto resultIndex : applyInfo.config.resultIndices->getIndices()) {
       if (resultIndex >= firstYieldResultIndex)
         continue;
       assert(resultIndex < origAllResults.size());
       auto origResult = origAllResults[resultIndex];
+
       // Get the seed (i.e. adjoint value of the original result).
       SILValue seed;
       switch (getTangentValueCategory(origResult)) {
       case SILValueCategory::Object:
-        seed = materializeAdjointDirect(getAdjointValue(bb, origResult), loc);
+        // Adjoint for normal try_apply result is available in the normal
+        // destination BB. Get it from there.
+        if (fai.getKind() == FullApplySiteKind::TryApplyInst) {
+          seed = tryApplyAdjoints.at(cast<TryApplyInst>(fai.getInstruction()));
+          // A non-trivial adjoint is kept in a buffer.
+          if (seed->getType().isAddress()) {
+            seed = builder.emitLoadValueOperation(loc, seed,
+                                                  LoadOwnershipQualifier::Copy);
+            recordTemporary(seed);
+          }
+        } else {
+          seed = materializeAdjointDirect(getAdjointValue(bb, origResult), loc);
+        }
         break;
       case SILValueCategory::Address:
         seed = getAdjointBuffer(bb, origResult);
         break;
       }
+      // In opaque-value form, the seed of a pullback parameter that is not
+      // `inout` is passed by value, while the adjoint of an `inout` result is a
+      // buffer. Pass a copy of its contents.
+      auto seedParams = pullbackConv.getParameters();
+      if (seed->getType().isAddress() && seedIdx < seedParams.size() &&
+          !pullbackConv.isSILIndirect(seedParams[seedIdx])) {
+        seed = builder.emitLoadValueOperation(loc, seed,
+                                              LoadOwnershipQualifier::Copy);
+        recordTemporary(seed);
+      }
+      ++seedIdx;
       args.push_back(seed);
     }
 
@@ -1120,7 +1306,8 @@ public:
     // Accumulate adjoints for original differentiation parameters.
     auto allResultsIt = allResults.begin();
     for (unsigned i : applyInfo.config.parameterIndices->getIndices()) {
-      unsigned argIdx = fai.getNumIndirectSILResults() + i;
+      unsigned argIdx = fai.getNumIndirectSILResults() +
+                        fai.getNumIndirectSILErrorResults() + i;
       auto origArg = fai.getArgument(argIdx);
       // Skip adjoint accumulation for semantic results arguments.
       auto paramInfo = fai.getSubstCalleeConv().getParamInfoForSILArg(argIdx);
@@ -1203,7 +1390,7 @@ public:
       return;
     }
 
-    buildPullbackCall(bai);
+    buildPullbackCall(bai, applyInfoLookup->second);
   }
 
   void visitBeginApplyInst(BeginApplyInst *bai) {
@@ -1257,8 +1444,9 @@ public:
         auto structTy = remapType(si->getType()).getASTType();
 #ifndef NDEBUG
         auto tangentVectorTy = getTangentSpace(structTy)->getCanonicalType();
-        assert(!getTypeLowering(tangentVectorTy).isAddressOnly());
-        assert(tangentVectorTy->getStructOrBoundGenericStruct());
+        assert(
+            getTypeLowering(tangentVectorTy).isLoadableOrOpaque(getPullback()));
+        assert(tangentVectorTy->getStructDecl());
 #endif
 
         // Accumulate adjoints for the fields of the `struct` operand.
@@ -1428,7 +1616,7 @@ public:
       auto tangentVectorSILTy =
           SILType::getPrimitiveObjectType(tangentVectorTy);
       auto *tangentVectorDecl =
-          tangentVectorTy->getStructOrBoundGenericStruct();
+          tangentVectorTy->getStructDecl();
       // Accumulate adjoint for the `ref_element_addr` operand.
       SmallVector<AdjointValue, 8> eltVals;
       for (auto *field : tangentVectorDecl->getStoredProperties()) {
@@ -1780,10 +1968,11 @@ public:
   void visitMoveValueInst(MoveValueInst *mvi) {
     switch (getTangentValueCategory(mvi)) {
     case SILValueCategory::Address:
-      LLVM_DEBUG(getADDebugStream() << "AutoDiff does not support move_value with "
-                 "SILValueCategory::Address");
+      LLVM_DEBUG(getADDebugStream()
+                 << "AutoDiff does not support move_value with "
+                    "SILValueCategory::Address");
       getContext().emitNondifferentiabilityError(
-        mvi, getInvoker(), diag::autodiff_expression_not_differentiable_note);
+          mvi, getInvoker(), diag::autodiff_expression_not_differentiable_note);
       errorOccurred = true;
       return;
     case SILValueCategory::Object:
@@ -1816,6 +2005,22 @@ public:
     }
   }
 
+  /// Handle `pointer_to_address` instruction.
+  ///   Original: y = pointer_to_address x
+  ///    Adjoint: nothing
+  void visitPointerToAddressInst(PointerToAddressInst *ptai) {
+    // Check for unsupported projections
+    auto *bb = ptai->getParent();
+    auto adjSrc = getAdjointProjection(bb, ptai->getOperand());
+    if (!adjSrc || adjSrc->getType() != ptai->getType()) {
+      getContext().emitNondifferentiabilityError(
+          ptai, getInvoker(),
+          diag::autodiff_cannot_differentiate_invalid_pointer_cast);
+      errorOccurred = true;
+      return;
+    }
+  }
+
   /// Handle `unconditional_checked_cast_addr` instruction.
   ///   Original: y = unconditional_checked_cast_addr x
   ///    Adjoint: adj[x] += unconditional_checked_cast_addr adj[y]
@@ -1835,6 +2040,64 @@ public:
     builder.emitZeroIntoBuffer(uccai->getLoc(), adjDest, IsInitialization);
   }
 
+  /// Handle `unconditional_checked_cast` instruction, the object form of
+  /// `unconditional_checked_cast_addr` used with opaque values.
+  ///   Original: y = unconditional_checked_cast x
+  ///    Adjoint: adj[x] += unconditional_checked_cast adj[y]
+  void visitUnconditionalCheckedCastInst(UnconditionalCheckedCastInst *ucci) {
+    auto *bb = ucci->getParent();
+    auto loc = ucci->getLoc();
+    SILValue src = ucci->getOperand();
+    // Cast through buffers, using the address form of the cast.
+    SILValue adjDest;
+    AllocStackInst *adjDestTemp = nullptr;
+    switch (getTangentValueCategory(ucci)) {
+    case SILValueCategory::Object: {
+      auto adjCopy = builder.emitCopyValueOperation(
+          loc, materializeAdjointDirect(getAdjointValue(bb, ucci), loc));
+      adjDestTemp = builder.createAllocStack(loc, adjCopy->getType());
+      builder.emitStoreValueOperation(loc, adjCopy, adjDestTemp,
+                                      StoreOwnershipQualifier::Init);
+      adjDest = adjDestTemp;
+      break;
+    }
+    case SILValueCategory::Address:
+      adjDest = getAdjointBuffer(bb, ucci);
+      break;
+    }
+    auto srcTanType = getRemappedTangentType(src->getType());
+    auto *castBuf = builder.createAllocStack(loc, srcTanType);
+    builder.createUnconditionalCheckedCastAddr(
+        loc, ucci->getCheckedCastOptions(), adjDest,
+        adjDest->getType().getASTType(), castBuf, srcTanType.getASTType());
+    switch (getTangentValueCategory(src)) {
+    case SILValueCategory::Object: {
+      auto castValue = builder.emitLoadValueOperation(
+          loc, castBuf, LoadOwnershipQualifier::Take);
+      recordTemporary(castValue);
+      addAdjointValue(bb, src, makeConcreteAdjointValue(castValue), loc);
+      break;
+    }
+    case SILValueCategory::Address:
+      addToAdjointBuffer(bb, src, castBuf, loc);
+      builder.emitDestroyAddrAndFold(loc, castBuf);
+      break;
+    }
+    builder.createDeallocStack(loc, castBuf);
+    // The cast consumed the adjoint of the result: reset it.
+    switch (getTangentValueCategory(ucci)) {
+    case SILValueCategory::Object:
+      builder.createDeallocStack(loc, adjDestTemp);
+      setAdjointValue(
+          bb, ucci,
+          makeZeroAdjointValue(getRemappedTangentType(ucci->getType())));
+      break;
+    case SILValueCategory::Address:
+      builder.emitZeroIntoBuffer(loc, adjDest, IsInitialization);
+      break;
+    }
+  }
+
   /// Handle `enum` instruction.
   ///   Original: y = enum $Enum, #Enum.some!enumelt, x
   ///    Adjoint: adj[x] += adj[y]
@@ -1845,7 +2108,7 @@ public:
 
     // Only `Optional`-typed operands are supported for now. Diagnose all other
     // enum operand types.
-    if (ei->getType().getEnumOrBoundGenericEnum() != optionalEnumDecl) {
+    if (ei->getType().getEnumDecl() != optionalEnumDecl) {
       LLVM_DEBUG(getADDebugStream()
                  << "Unsupported enum type in PullbackCloner: " << *ei);
       getContext().emitNondifferentiabilityError(
@@ -1856,14 +2119,18 @@ public:
     }
 
     auto adjOpt = getAdjointValue(bb, ei);
-    auto adjStruct = materializeAdjointDirect(adjOpt, loc);
-
-    VarDecl *adjOptVar =
-      getASTContext().getOptionalTanValueDecl(adjStruct->getType().getASTType());
-    auto *adjVal = builder.createStructExtract(loc, adjStruct, adjOptVar);
+    // Project out of a copy: the adjoint may be a guaranteed value of an
+    // address-only type, which cannot be forwarded through a projection.
+    auto adjStruct = builder.emitCopyValueOperation(
+        loc, materializeAdjointDirect(adjOpt, loc));
+    auto *adjDestructure = builder.createDestructureStruct(loc, adjStruct);
+    assert(adjDestructure->getNumResults() == 1 &&
+           "`Optional.TangentVector` has a single field");
+    SILValue adjVal = adjDestructure->getResult(0);
 
     EnumElementDecl *someElemDecl = getASTContext().getOptionalSomeDecl();
     auto *adjData = builder.createUncheckedEnumData(loc, adjVal, someElemDecl);
+    recordTemporary(adjData);
 
     addAdjointValue(bb, ei->getOperand(), makeConcreteAdjointValue(adjData), loc);
   }
@@ -1882,7 +2149,7 @@ public:
     // Only `Optional`-typed operands are supported for now. Diagnose all other
     // enum operand types.
     auto *optionalEnumDecl = getASTContext().getOptionalDecl();
-    if (origEnum->getType().getEnumOrBoundGenericEnum() != optionalEnumDecl) {
+    if (origEnum->getType().getEnumDecl() != optionalEnumDecl) {
       LLVM_DEBUG(getADDebugStream()
                  << "Unsupported enum type in PullbackCloner: " << *inject);
       getContext().emitNondifferentiabilityError(
@@ -1938,8 +2205,8 @@ public:
     assert(inserted && "expected single buffer");
 
     EnumElementDecl *someElemDecl = getASTContext().getOptionalSomeDecl();
-    UncheckedTakeEnumDataAddrInst *adjData =
-        builder.createUncheckedTakeEnumDataAddr(loc, adjOptCopy, someElemDecl);
+    UncheckedInPlaceEnumDataAddrInst *adjData =
+        builder.createUncheckedInPlaceEnumDataAddr(loc, adjOptCopy, someElemDecl);
 
     addToAdjointBuffer(bb, origData, adjData, loc);
   }
@@ -2009,14 +2276,14 @@ public:
   ///   Original: y = unchecked_take_enum_data_addr x : $*Enum, #Enum.Case
   ///    Adjoint: adj[x] += $Enum.TangentVector(adj[y])
   void
-  visitUncheckedTakeEnumDataAddrInst(UncheckedTakeEnumDataAddrInst *utedai) {
+  visitUncheckedEnumDataAddrInstBase(UncheckedEnumDataAddrInstBase *utedai) {
     auto *bb = utedai->getParent();
     auto adjDest = getAdjointBuffer(bb, utedai);
-    auto enumTy = utedai->getOperand()->getType();
+    auto enumTy = utedai->getEnum()->getType();
     auto *optionalEnumDecl = getASTContext().getOptionalDecl();
     // Only `Optional`-typed operands are supported for now. Diagnose all other
     // enum operand types.
-    if (enumTy.getASTType().getEnumOrBoundGenericEnum() != optionalEnumDecl) {
+    if (enumTy.getASTType().getEnumDecl() != optionalEnumDecl) {
       LLVM_DEBUG(getADDebugStream()
                  << "Unhandled instruction in PullbackCloner: " << *utedai);
       getContext().emitNondifferentiabilityError(
@@ -2025,7 +2292,7 @@ public:
       errorOccurred = true;
       return;
     }
-    accumulateAdjointForOptionalBuffer(bb, utedai->getOperand(), adjDest);
+    accumulateAdjointForOptionalBuffer(bb, utedai->getEnum(), adjDest);
     builder.emitZeroIntoBuffer(utedai->getLoc(), adjDest, IsNotInitialization);
   }
 
@@ -2043,10 +2310,8 @@ public:
   // Address projections.
   NO_ADJOINT(StructElementAddr)
   NO_ADJOINT(TupleElementAddr)
-
-  // Array literal initialization address projections.
-  NO_ADJOINT(PointerToAddress)
   NO_ADJOINT(IndexAddr)
+  NO_ADJOINT(AddressToPointer)
 
   // Memory allocation/access.
   NO_ADJOINT(AllocStack)
@@ -2151,6 +2416,7 @@ bool PullbackCloner::Implementation::run() {
     // handle this case. See TF-876 for context.
     if (!getActivityInfo().isVaried(origResult, getConfig().parameterIndices)) {
       emitZeroDerivativesForNonvariedResult(origResult);
+      completeAndLowerPullback();
       return false;
     }
   }
@@ -2195,7 +2461,7 @@ bool PullbackCloner::Implementation::run() {
       //
       // Do not diagnose `Optional`-typed values, which will have special-case
       // differentiation support.
-      if (type.getEnumOrBoundGenericEnum()) {
+      if (type.getEnumDecl()) {
         if (!type.getASTType()->isOptional()) {
           getContext().emitNondifferentiabilityError(
               v, getInvoker(), diag::autodiff_enums_unsupported);
@@ -2225,9 +2491,14 @@ bool PullbackCloner::Implementation::run() {
       if (isa_and_nonnull<BeginApplyInst>(v.getDefiningInstruction()))
         return false;
 
+      if (isa<AddressToPointerInst>(v))
+        return false;
+
       // Check that active values are differentiable. Otherwise we may crash
       // later when tangent space is required, but not available.
       if (!getTangentSpace(remapType(type).getASTType())) {
+        LLVM_DEBUG(getADDebugStream()
+                   << "No tangent space for: " << type << "\n");
         getContext().emitNondifferentiabilityError(
             v, getInvoker(), diag::autodiff_expression_not_differentiable_note);
         errorOccurred = true;
@@ -2278,7 +2549,7 @@ bool PullbackCloner::Implementation::run() {
 
   for (auto *origBB : originalBlocks) {
     auto *pullbackBB = pullback.createBasicBlock();
-    pullbackBBMap.insert({origBB, pullbackBB});
+    pullbackBBMap.try_emplace(origBB, std::pair(pullbackBB, pullbackBB));
     auto pbTupleLoweredType =
         remapType(getPullbackInfo().getLinearMapTupleLoweredType(origBB));
     // If the BB is the original exit, then the pullback block that we just
@@ -2440,6 +2711,20 @@ bool PullbackCloner::Implementation::run() {
                    << " as the adjoint of original indirect result "
                    << origResult);
       }
+    } else if (getTangentValueCategory(origResult) ==
+               SILValueCategory::Address) {
+      // In opaque-value form, the seed of an original `inout` result that is
+      // not a differentiation parameter is passed by value, while its adjoint
+      // is a buffer. Assign a copy of the seed as the adjoint buffer.
+      auto *seedBufCopy = createFunctionLocalAllocation(seed->getType(), pbLoc);
+      builder.emitStoreValueOperation(
+          pbLoc, builder.emitCopyValueOperation(pbLoc, seed), seedBufCopy,
+          StoreOwnershipQualifier::Init);
+      setAdjointBuffer(originalExitBlock, origResult, seedBufCopy);
+      LLVM_DEBUG(getADDebugStream()
+                 << "Assigned seed buffer " << *seedBufCopy
+                 << " as the adjoint of original indirect result "
+                 << origResult);
     } else {
       addAdjointValue(originalExitBlock, origResult, makeConcreteAdjointValue(seed),
                       pbLoc);
@@ -2452,7 +2737,8 @@ bool PullbackCloner::Implementation::run() {
 
   // If the original function is an accessor with special-case pullback
   // generation logic, do special-case generation.
-  if (isSemanticMemberAccessor(&original)) {
+  bool isSemanticMemberAcc = isSemanticMemberAccessor(&original);
+  if (isSemanticMemberAcc) {
     if (runForSemanticMemberAccessor())
       return true;
   }
@@ -2469,7 +2755,7 @@ bool PullbackCloner::Implementation::run() {
       if (loop == nullptr)
         continue;
       SILBasicBlock *loopHeader = loop->getHeader();
-      SILBasicBlock *pbLoopHeader = getPullbackBlock(loopHeader);
+      SILBasicBlock *pbLoopHeader = getPullbackBlocksRegion(loopHeader).first;
       LLVM_DEBUG(getADDebugStream()
                  << "Original bb" << bb->getDebugID()
                  << " belongs to a loop, original header bb"
@@ -2597,8 +2883,9 @@ bool PullbackCloner::Implementation::run() {
 
   // Prepare and emit a `return` in the pullback exit block.
   auto *origEntry = getOriginal().getEntryBlock();
-  auto *pbExit = getPullbackBlock(origEntry);
-  builder.setCurrentDebugScope(pbExit->back().getDebugScope());
+  auto *pbExit = getPullbackBlocksRegion(origEntry).second;
+  if (!pbExit->empty())
+    builder.setCurrentDebugScope(pbExit->back().getDebugScope());
   builder.setInsertionPoint(pbExit);
 
   // This vector will contain all the materialized return elements.
@@ -2702,6 +2989,9 @@ bool PullbackCloner::Implementation::run() {
   }
   builder.createReturn(pbLoc, joinElements(retElts, builder, pbLoc));
 
+  if (!errorOccurred)
+    completeAndLowerPullback();
+
 #ifndef NDEBUG
   bool leakFound = false;
   // Ensure all temporaries have been cleaned up.
@@ -2730,7 +3020,8 @@ bool PullbackCloner::Implementation::run() {
 #endif
 
   LLVM_DEBUG(getADDebugStream()
-             << "Generated pullback for " << original.getName() << ":\n"
+             << "Generated " << (isSemanticMemberAcc ? "semantic member accessor" : "normal")
+             << " pullback for " << original.getName() << ":\n"
              << pullback);
   return errorOccurred;
 }
@@ -2767,9 +3058,9 @@ void PullbackCloner::Implementation::emitZeroDerivativesForNonvariedResult(
   auto indirectResultIt = pullback.getIndirectResults().begin();
   for (auto resultInfo : pullback.getLoweredFunctionType()->getResults()) {
     auto resultType =
-        pullback.mapTypeIntoContext(resultInfo.getInterfaceType())
+        pullback.mapTypeIntoEnvironment(resultInfo.getInterfaceType())
             ->getCanonicalType();
-    if (resultInfo.isFormalDirect())
+    if (!pullback.getConventions().isSILIndirect(resultInfo))
       directResults.push_back(builder.emitZero(pbLoc, resultType));
     else
       builder.emitZeroIntoBuffer(pbLoc, *indirectResultIt++, IsInitialization);
@@ -2778,6 +3069,20 @@ void PullbackCloner::Implementation::emitZeroDerivativesForNonvariedResult(
   LLVM_DEBUG(getADDebugStream()
              << "Generated pullback for " << getOriginal().getName() << ":\n"
              << pullback);
+}
+
+void PullbackCloner::Implementation::completeAndLowerPullback() {
+  auto &pullback = getPullback();
+  auto *pm = &getContext().getPassManager();
+  pm->getSwiftPassInvocation()->initializeNestedSwiftPassInvocation(&pullback);
+  completeAllLifetimes(pm, &pullback);
+#ifndef NDEBUG
+  // Verify the pullback in the form that it was generated in.
+  if (!pullback.hasLoweredAddresses())
+    pullback.verify();
+#endif
+  lowerAddress(pm, &pullback);
+  pm->getSwiftPassInvocation()->deinitializeNestedSwiftPassInvocation();
 }
 
 AllocStackInst *PullbackCloner::Implementation::createOptionalAdjoint(
@@ -2846,9 +3151,26 @@ AllocStackInst *PullbackCloner::Implementation::createOptionalAdjoint(
                                            MetatypeRepresentation::Thin);
   auto metatypeSILType = SILType::getPrimitiveObjectType(metatypeType);
   auto metatype = builder.createMetatype(pbLoc, metatypeSILType);
-  // apply %init_fn(%optTanAdjBuf, %optArgBuf, %metatype)
-  builder.createApply(pbLoc, initFnRef, subMap,
-                      {optTanAdjBuf, optArgBuf, metatype});
+  if (getPullback().hasLoweredAddresses()) {
+    // apply %init_fn(%optTanAdjBuf, %optArgBuf, %metatype)
+    builder.createApply(pbLoc, initFnRef, subMap,
+                        {optTanAdjBuf, optArgBuf, metatype});
+  } else {
+    // In opaque-value form, the argument is passed by value and the result is
+    // returned directly.
+    bool isArgConsumed = initFn->getLoweredFunctionType()
+                             ->getParameters()
+                             .front()
+                             .isConsumedInCallee();
+    auto optArg = builder.emitLoadValueOperation(pbLoc, optArgBuf,
+                                                 LoadOwnershipQualifier::Take);
+    auto optTanAdj =
+        builder.createApply(pbLoc, initFnRef, subMap, {optArg, metatype});
+    if (!isArgConsumed)
+      builder.emitDestroyValueOperation(pbLoc, optArg);
+    builder.emitStoreValueOperation(pbLoc, optTanAdj, optTanAdjBuf,
+                                    StoreOwnershipQualifier::Init);
+  }
   builder.createDeallocStack(pbLoc, optArgBuf);
   return optTanAdjBuf;
 }
@@ -2895,7 +3217,7 @@ SILBasicBlock *PullbackCloner::Implementation::buildPullbackSuccessor(
     SmallDenseMap<SILValue, TrampolineBlockSet> &pullbackTrampolineBlockMap) {
   // Get the pullback block and optional pullback trampoline block of the
   // predecessor block.
-  auto *pullbackBB = getPullbackBlock(origPredBB);
+  auto *pullbackBB = getPullbackBlocksRegion(origPredBB).first;
   auto *pullbackTrampolineBB = getPullbackTrampolineBlock(origPredBB, origBB);
   // If the predecessor block does not have a corresponding pullback
   // trampoline block, then the pullback successor is the pullback block.
@@ -2994,7 +3316,7 @@ SILBasicBlock *PullbackCloner::Implementation::buildPullbackSuccessor(
 void PullbackCloner::Implementation::visitSILBasicBlock(SILBasicBlock *bb) {
   auto pbLoc = getPullback().getLocation();
   // Get the corresponding pullback basic block.
-  auto *pbBB = getPullbackBlock(bb);
+  auto *pbBB = getPullbackBlocksRegion(bb).first;
   builder.setInsertionPoint(pbBB);
 
   LLVM_DEBUG({
@@ -3018,6 +3340,9 @@ void PullbackCloner::Implementation::visitSILBasicBlock(SILBasicBlock *bb) {
     if (errorOccurred)
       return;
   }
+
+  // If visitor changed current BB, update it here as well.
+  pbBB = builder.getInsertionBB();
 
   // Emit a branching terminator for the block.
   // If the original block is the original entry, then the pullback block is
@@ -3100,8 +3425,8 @@ void PullbackCloner::Implementation::visitSILBasicBlock(SILBasicBlock *bb) {
           if (isSwitchEnumInstOnOptional(termInst)) {
             accumulateAdjointValueForOptional(bb, incomingValue, concreteBBArgAdjCopy);
           } else {
-            blockTemporaries[getPullbackBlock(predBB)].insert(
-              concreteBBArgAdjCopy);
+            blockTemporaries[getPullbackBlocksRegion(predBB).first].insert(
+                concreteBBArgAdjCopy);
             addAdjointValue(predBB, incomingValue,
                             makeConcreteAdjointValue(concreteBBArgAdjCopy), pbLoc);
           }
@@ -3122,6 +3447,55 @@ void PullbackCloner::Implementation::visitSILBasicBlock(SILBasicBlock *bb) {
           else
             addToAdjointBuffer(bb, incomingValue, bbArgAdjBuf, pbLoc);
         }
+        break;
+      }
+      }
+    } else if (auto *tai =
+                   dyn_cast<TryApplyInst>(bbArg->getSingleTerminator())) {
+      // try_apply does not provide result, so there is no value to propagate
+      // adjoint to.  Prepare adjoint and associate it "on side", so it will be
+      // used as seed during pullback call emission
+      if (!getPullbackInfo().shouldDifferentiateApplySite(tai))
+        continue;
+
+      LLVM_DEBUG(getADDebugStream()
+                 << "Creating adjoint value to active try_apply " << *tai
+                 << " in " << bb->getDebugID() << " destination  ");
+
+      auto *predBB = tai->getParentBlock();
+      switch (getTangentValueCategory(bbArg)) {
+      case SILValueCategory::Object: {
+        auto bbArgAdj = getAdjointValue(bb, bbArg);
+        auto concreteBBArgAdj = materializeAdjointDirect(bbArgAdj, pbLoc);
+        // The seed is used in the pullback blocks of the `try_apply`, which can
+        // be reached without going through this block, so a copy made here
+        // would not dominate its use. In opaque-value form, keep a non-trivial
+        // seed in a local buffer, which is initialized throughout the pullback.
+        if (!getPullback().hasLoweredAddresses() &&
+            !concreteBBArgAdj->getType().isTrivial(getPullback())) {
+          auto *seedBuf = createFunctionLocalAllocation(
+              concreteBBArgAdj->getType(), pbLoc, /*zeroInitialize*/ true);
+          builder.emitStoreValueOperation(
+              pbLoc, builder.emitCopyValueOperation(pbLoc, concreteBBArgAdj),
+              seedBuf, StoreOwnershipQualifier::Assign);
+          auto [_, inserted] = tryApplyAdjoints.try_emplace(tai, seedBuf);
+          assert(inserted && "should have unique adjoint for try_apply");
+          break;
+        }
+        auto concreteBBArgAdjCopy =
+            builder.emitCopyValueOperation(pbLoc, concreteBBArgAdj);
+
+        blockTemporaries[getPullbackBlocksRegion(predBB).first].insert(
+            concreteBBArgAdjCopy);
+        auto [_, inserted] =
+            tryApplyAdjoints.try_emplace(tai, concreteBBArgAdjCopy);
+        assert(inserted && "should have unique adjoint for try_apply");
+        break;
+      }
+      case SILValueCategory::Address: {
+        auto bbArgAdjBuf = getAdjointBuffer(bb, bbArg);
+        auto [_, inserted] = tryApplyAdjoints.try_emplace(tai, bbArgAdjBuf);
+        assert(inserted && "should have unique adjoint for try_apply");
         break;
       }
       }
@@ -3205,7 +3579,8 @@ bool PullbackCloner::Implementation::runForSemanticMemberAccessor() {
     return runForSemanticMemberGetter();
   case AccessorKind::Set:
     return runForSemanticMemberSetter();
-  // TODO(https://github.com/apple/swift/issues/55084): Support `modify` accessors.
+  case AccessorKind::Modify:
+    return runForSemanticMemberModify();
   default:
     llvm_unreachable("Unsupported accessor kind; inconsistent with "
                      "`isSemanticMemberAccessor`?");
@@ -3240,12 +3615,15 @@ bool PullbackCloner::Implementation::runForSemanticMemberGetter() {
          "Getter should have one semantic result");
   auto origResult = origFormalResults[*getConfig().resultIndices->begin()];
 
-  auto tangentVectorSILTy = pullback.getConventions().getResults().front()
-      .getSILStorageType(getModule(),
-                         pullback.getLoweredFunctionType(),
-                         TypeExpansionContext::minimal());
+  auto tangentVectorSILTy =
+      pullback.getConventions()
+          .getResults()
+          .front()
+          .getSILStorageType(getModule(), pullback.getLoweredFunctionType(),
+                             TypeExpansionContext::minimal())
+          .getObjectType();
   auto tangentVectorTy = tangentVectorSILTy.getASTType();
-  auto *tangentVectorDecl = tangentVectorTy->getStructOrBoundGenericStruct();
+  auto *tangentVectorDecl = tangentVectorTy->getStructDecl();
 
   // Look up the corresponding field in the tangent space.
   auto *origField = cast<VarDecl>(accessor->getStorage());
@@ -3389,6 +3767,83 @@ bool PullbackCloner::Implementation::runForSemanticMemberSetter() {
   return false;
 }
 
+bool PullbackCloner::Implementation::runForSemanticMemberModify() {
+  auto &original = getOriginal();
+  auto &pullback = getPullback();
+  auto pbLoc = getPullback().getLocation();
+
+  auto *accessor = cast<AccessorDecl>(original.getDeclContext()->getAsDecl());
+  assert(accessor->getAccessorKind() == AccessorKind::Modify);
+
+  auto *origEntry = original.getEntryBlock();
+  // We assume that the accessor has a simple 3-BB structure with yield in the entry BB
+  // plus resume and unwind BBs
+  auto *yi = cast<YieldInst>(origEntry->getTerminator());
+  auto *origResumeBB = yi->getResumeBB();
+
+  auto *pbEntry = pullback.getEntryBlock();
+  builder.setCurrentDebugScope(
+      remapScope(origEntry->getScopeOfFirstNonMetaInstruction()));
+  builder.setInsertionPoint(pbEntry);
+
+  // Get _modify accessor argument values.
+  // Accessor type : $(inout Self) -> @yields @inout Argument
+  // Pullback type : $(inout Self', linear map tuple) -> @yields @inout Argument'
+  // Normally pullbacks for semantic member accessors are single BB and
+  // therefore have empty linear map tuple, however, coroutines have a branching
+  // control flow due to possible coroutine abort, so we need to accommodate for
+  // this. We keep branch tracing enums in order not to special case in many
+  // other places. As there is no way to return to coroutine via abort exit, we
+  // essentially "linearize" a coroutine.
+  auto loweredFnTy = original.getLoweredFunctionType();
+  auto pullbackLoweredFnTy = pullback.getLoweredFunctionType();
+
+  assert(loweredFnTy->getNumParameters() == 1 &&
+         loweredFnTy->getNumYields() == 1);
+  assert(pullbackLoweredFnTy->getNumParameters() == 2);
+  assert(pullbackLoweredFnTy->getNumYields() == 1);
+
+  SILValue origSelf = original.getArgumentsWithoutIndirectResults().front();
+
+  SmallVector<SILValue, 8> origFormalResults;
+  collectAllFormalResultsInTypeOrder(original, origFormalResults);
+
+  assert(getConfig().resultIndices->getNumIndices() == 2 &&
+         "Modify accessor should have two semantic results");
+
+  auto origYield = origFormalResults[*std::next(getConfig().resultIndices->begin())];
+
+  // Look up the corresponding field in the tangent space.
+  auto *origField = cast<VarDecl>(accessor->getStorage());
+  auto baseType = remapType(origSelf->getType()).getASTType();
+  auto *tanField = getTangentStoredProperty(getContext(), origField, baseType,
+                                            pbLoc, getInvoker());
+  if (!tanField) {
+    errorOccurred = true;
+    return true;
+  }
+
+  auto adjSelf = getAdjointBuffer(origResumeBB, origSelf);
+  auto *adjSelfElt = builder.createStructElementAddr(pbLoc, adjSelf, tanField);
+  // Modify accessors have inout yields and therefore should yield addresses.
+  assert(getTangentValueCategory(origYield) == SILValueCategory::Address &&
+         "Modify accessors should yield indirect");
+
+  // Yield the adjoint buffer and do everything else in the resume
+  // destination. Unwind destination is unreachable as the coroutine can never
+  // be aborted.
+  auto *unwindBB = getPullback().createBasicBlock();
+  auto *resumeBB = getPullbackBlocksRegion(origEntry).first;
+  builder.createYield(yi->getLoc(), {adjSelfElt}, resumeBB, unwindBB);
+  builder.setInsertionPoint(unwindBB);
+  builder.createUnreachable(SILLocation::invalid());
+
+  builder.setInsertionPoint(resumeBB);
+  addToAdjointBuffer(origEntry, origSelf, adjSelf, pbLoc);
+
+  return false;
+}
+
 //--------------------------------------------------------------------------//
 // Adjoint buffer mapping
 //--------------------------------------------------------------------------//
@@ -3491,7 +3946,7 @@ SILValue PullbackCloner::Implementation::getAdjointProjection(
       originalProjection->getDefiningInstruction());
   bool isAllocateUninitializedArrayIntrinsicElementAddress =
       ai && definingInst &&
-      (isa<PointerToAddressInst>(definingInst) ||
+      (isa<RefTailAddrInst>(definingInst) ||
        isa<IndexAddrInst>(definingInst));
   if (isAllocateUninitializedArrayIntrinsicElementAddress) {
     // Get the array element index of the result address.
@@ -3509,6 +3964,27 @@ SILValue PullbackCloner::Implementation::getAdjointProjection(
         getArrayAdjointElementBuffer(arrayAdjoint, eltIndex, ai->getLoc());
     return eltAdjBuffer;
   }
+
+  // Pointer-to-address and address-to-pointer are projections to the original
+  // buffer.
+  if (auto *atp = dyn_cast<AddressToPointerInst>(originalProjection)) {
+    auto adjBase = getAdjointBuffer(origBB, atp->getOperand());
+    if (errorOccurred)
+      return (bufferMap[{origBB, originalProjection}] = SILValue());
+    // Return the base buffer's adjoint buffer.
+    return adjBase;
+  }
+  if (auto *pta = dyn_cast<PointerToAddressInst>(originalProjection)) {
+    // Note that we cannot directly call getAdjointBuffer() here as
+    // there is no tangent for raw pointer value. We only support
+    // no-op casts like pointer_to_address(address_to_pointer(x))
+    auto adjBase = getAdjointProjection(origBB, pta->getOperand());
+    if (!adjBase || errorOccurred)
+      return (bufferMap[{origBB, originalProjection}] = SILValue());
+    // Return the base buffer's adjoint buffer.
+    return adjBase;
+  }
+
   return SILValue();
 }
 
@@ -3548,7 +4024,7 @@ AdjointValue PullbackCloner::Implementation::accumulateAdjointsDirect(
           newElements.push_back(accumulateAdjointsDirect(
               makeConcreteAdjointValue(elts->getResult(i)), rhsElt, loc));
         }
-      } else if (lhsTy->getStructOrBoundGenericStruct()) {
+      } else if (lhsTy->getStructDecl()) {
         auto elts =
             builder.createDestructureStruct(lhsVal.getLoc(), lhsValCopy);
         llvm::for_each(elts->getResults(),
@@ -3674,9 +4150,10 @@ void PullbackCloner::Implementation::
   //  %18 = function_ref @$ss27_allocateUninitializedArrayySayxG_BptBwlF : $@convention(thin) <τ_0_0> (Builtin.Word) -> (@owned Array<τ_0_0>, Builtin.RawPointer)
   //  %19 = apply %18<Float>(%17) : $@convention(thin) <τ_0_0> (Builtin.Word) -> (@owned Array<τ_0_0>, Builtin.RawPointer)
   //  (%20, %21) = destructure_tuple %19
-  //  %22 = mark_dependence %21 on %20
-  //  %23 = pointer_to_address %22 to [strict] $*Float
-  //  store %0 to [trivial] %23
+  //  %22 = begin_borrow %20
+  //  %23 = struct_extract %22, #Array.arrayBuffer
+  //  %24 = ref_tail_addr %22
+  //  store %0 to [trivial] %24
   //  function_ref _finalizeUninitializedArray<A>(_:)
   //  %25 = function_ref @$ss27_finalizeUninitializedArrayySayxGABnlF : $@convention(thin) <τ_0_0> (@owned Array<τ_0_0>) -> @owned Array<τ_0_0>
   //  %26 = apply %25<Float>(%20) : $@convention(thin) <τ_0_0> (@owned Array<τ_0_0>) -> @owned Array<τ_0_0> // user: %27
@@ -3691,23 +4168,36 @@ void PullbackCloner::Implementation::
              << originalValue);
   auto arrayAdjoint = materializeAdjointDirect(arrayAdjointValue, loc);
   builder.setCurrentDebugScope(remapScope(dti->getDebugScope()));
-  for (auto use : dti->getResult(1)->getUses()) {
-    auto *mdi = dyn_cast<MarkDependenceInst>(use->getUser());
-    assert(mdi && "Expected mark_dependence user");
-    auto *ptai =
-        dyn_cast_or_null<PointerToAddressInst>(getSingleNonDebugUser(mdi));
-    assert(ptai && "Expected pointer_to_address user");
-    auto adjBuf = getAdjointBuffer(origBB, ptai);
-    auto *eltAdjBuf = getArrayAdjointElementBuffer(arrayAdjoint, 0, loc);
-    builder.emitInPlaceAdd(loc, adjBuf, eltAdjBuf);
-    for (auto use : ptai->getUses()) {
-      if (auto *iai = dyn_cast<IndexAddrInst>(use->getUser())) {
-        auto *ili = cast<IntegerLiteralInst>(iai->getIndex());
-        auto eltIndex = ili->getValue().getLimitedValue();
-        auto adjBuf = getAdjointBuffer(origBB, iai);
-        auto *eltAdjBuf =
-            getArrayAdjointElementBuffer(arrayAdjoint, eltIndex, loc);
-        builder.emitInPlaceAdd(loc, adjBuf, eltAdjBuf);
+
+  ValueWorklist worklist(dti->getResult(0));
+
+  while (SILValue v = worklist.pop()) {
+    for (auto use : v->getUses()) {
+      switch (use->getUser()->getKind()) {
+        case SILInstructionKind::UncheckedRefCastInst:
+        case SILInstructionKind::StructExtractInst:
+        case SILInstructionKind::BeginBorrowInst:
+          worklist.pushIfNotVisited(cast<SingleValueInstruction>(use->getUser()));
+          break;
+        case SILInstructionKind::RefTailAddrInst: {
+          auto *rta = cast<RefTailAddrInst>(use->getUser());
+          auto adjBuf = getAdjointBuffer(origBB, rta);
+          auto *eltAdjBuf = getArrayAdjointElementBuffer(arrayAdjoint, 0, loc);
+          builder.emitInPlaceAdd(loc, adjBuf, eltAdjBuf);
+          for (auto use : rta->getUses()) {
+            if (auto *iai = dyn_cast<IndexAddrInst>(use->getUser())) {
+              auto *ili = cast<IntegerLiteralInst>(iai->getIndex());
+              auto eltIndex = ili->getValue().getLimitedValue();
+              auto adjBuf = getAdjointBuffer(origBB, iai);
+              auto *eltAdjBuf =
+                  getArrayAdjointElementBuffer(arrayAdjoint, eltIndex, loc);
+              builder.emitInPlaceAdd(loc, adjBuf, eltAdjBuf);
+            }
+          }
+          break;
+        }
+        default:
+          break;
       }
     }
   }
@@ -3717,12 +4207,12 @@ AllocStackInst *PullbackCloner::Implementation::getArrayAdjointElementBuffer(
     SILValue arrayAdjoint, int eltIndex, SILLocation loc) {
   auto &ctx = builder.getASTContext();
   auto arrayTanType = cast<StructType>(arrayAdjoint->getType().getASTType());
-  auto arrayType = arrayTanType->getParent()->castTo<BoundGenericStructType>();
+  auto arrayType = arrayTanType->getParent()->castTo<StructType>();
   auto eltTanType = arrayType->getGenericArgs().front()->getCanonicalType();
   auto eltTanSILType = remapType(SILType::getPrimitiveAddressType(eltTanType));
   // Get `function_ref` and generic signature of
   // `Array.TangentVector.subscript.getter`.
-  auto *arrayTanStructDecl = arrayTanType->getStructOrBoundGenericStruct();
+  auto *arrayTanStructDecl = arrayTanType->getStructDecl();
   auto subscriptLookup =
       arrayTanStructDecl->lookupDirect(DeclBaseName::createSubscript());
   SubscriptDecl *subscriptDecl = nullptr;
@@ -3785,8 +4275,16 @@ AllocStackInst *PullbackCloner::Implementation::getArrayAdjointElementBuffer(
   // per pullback bb instead of all in the pullback entry: TF-1075.
   builder.emitDestroyOperation(loc, eltAdjBuffer);
   // apply %subscript_fn<T.TangentVector>(%elt_adj, %index_int, %array_adj)
-  builder.createApply(loc, subscriptFnRef, subMap,
-                      {eltAdjBuffer, eltIndexInt, arrayAdjoint});
+  if (getPullback().hasLoweredAddresses()) {
+    builder.createApply(loc, subscriptFnRef, subMap,
+                        {eltAdjBuffer, eltIndexInt, arrayAdjoint});
+  } else {
+    // In opaque-value form, the element adjoint is returned directly.
+    auto eltAdj = builder.createApply(loc, subscriptFnRef, subMap,
+                                      {eltIndexInt, arrayAdjoint});
+    builder.emitStoreValueOperation(loc, eltAdj, eltAdjBuffer,
+                                    StoreOwnershipQualifier::Init);
+  }
   return eltAdjBuffer;
 }
 

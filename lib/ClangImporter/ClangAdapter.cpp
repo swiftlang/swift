@@ -16,15 +16,16 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "CFTypeInfo.h"
 #include "ClangAdapter.h"
+#include "CFTypeInfo.h"
 #include "ImportName.h"
 #include "ImporterImpl.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclObjC.h"
-#include "clang/Lex/Lexer.h"
+#include "clang/Basic/Module.h"
 #include "clang/Sema/Lookup.h"
 #include "clang/Sema/Sema.h"
+#include "llvm/ADT/STLExtras.h"
 
 using namespace swift;
 using namespace importer;
@@ -103,6 +104,89 @@ importer::getFirstNonLocalDecl(const clang::Decl *D) {
   return *iter;
 }
 
+/// Counts the nullability and bounds-safety annotations carried by \p ty:
+/// a \c _Nonnull / \c _Nullable nullability qualifier and a \c __sized_by /
+/// \c __counted_by bounds attribute each contribute one point. Both accessors
+/// see through intervening sugar, so annotation nesting order is irrelevant.
+static unsigned typeRefinementScore(clang::QualType ty) {
+  unsigned score = 0;
+  if (ty->getNullability())
+    ++score;
+  if (ty->getAs<clang::CountAttributedType>())
+    ++score;
+  return score;
+}
+
+static unsigned functionRefinementScore(const clang::FunctionDecl *fn) {
+  unsigned score = typeRefinementScore(fn->getReturnType());
+  for (const clang::ParmVarDecl *param : fn->parameters())
+    score += typeRefinementScore(param->getType());
+  return score;
+}
+
+const clang::FunctionDecl *
+importer::mostRefinedFunctionRedecl(const clang::FunctionDecl *fn) {
+  const clang::FunctionDecl *best = fn;
+  unsigned bestScore = functionRefinementScore(fn);
+  for (const clang::FunctionDecl *redecl : fn->redecls()) {
+    if (redecl == fn)
+      continue;
+    unsigned score = functionRefinementScore(redecl);
+    if (score > bestScore) {
+      best = redecl;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
+const clang::Decl *
+importer::getTemplateInstantiationPattern(const clang::Decl *D) {
+  if (const auto *func = dyn_cast<clang::FunctionDecl>(D))
+    return func->getTemplateInstantiationPattern(/*ForDefinition=*/false);
+  if (const auto *record = dyn_cast<clang::CXXRecordDecl>(D)) {
+    if (const auto *pattern = record->getTemplateInstantiationPattern())
+      return pattern;
+    if (const auto *spec =
+            dyn_cast<clang::ClassTemplateSpecializationDecl>(record);
+        spec && !spec->isExplicitSpecialization() &&
+        !isa<clang::ClassTemplatePartialSpecializationDecl>(spec))
+      return spec->getSpecializedTemplate()->getTemplatedDecl();
+    return nullptr;
+  }
+  if (const auto *enumDecl = dyn_cast<clang::EnumDecl>(D))
+    return enumDecl->getTemplateInstantiationPattern();
+  if (const auto *var = dyn_cast<clang::VarDecl>(D))
+    return var->getTemplateInstantiationPattern();
+  return nullptr;
+}
+
+void importer::printRecordName(llvm::raw_ostream &out,
+                               const clang::RecordDecl *decl) {
+  if (decl->getIdentifier())
+    out << decl->getName();
+  else if (decl->isAnonymousStructOrUnion())
+    out << "(anonymous record)";
+  else
+    out << "(unnamed record)";
+}
+
+bool importer::anySubobjectTypeSatisfies(
+    const clang::RecordDecl *decl,
+    llvm::function_ref<bool(clang::QualType)> pred) {
+  if (const auto *cxxRecordDecl = dyn_cast<clang::CXXRecordDecl>(decl)) {
+    for (const auto &base : cxxRecordDecl->bases())
+      if (pred(base.getType()))
+        return true;
+  }
+
+  for (const auto *field : decl->fields())
+    if (pred(field->getType()))
+      return true;
+
+  return false;
+}
+
 std::optional<clang::Module *>
 importer::getClangSubmoduleForDecl(const clang::Decl *D,
                                    bool allowForwardDeclaration) {
@@ -144,7 +228,7 @@ importer::getClangDeclContextType(const clang::DeclContext *dc) {
   }
 
   if (auto tag = dyn_cast<clang::TagDecl>(dc)) {
-    return ctx.getTagDeclType(tag);
+    return ctx.getCanonicalTagType(tag);
   }
 
   return clang::QualType();
@@ -292,22 +376,22 @@ OmissionTypeName importer::getClangTypeNameForOmission(clang::ASTContext &ctx,
   // Handle builtin types by importing them and getting the Swift name.
   if (auto builtinTy = type->getAs<clang::BuiltinType>()) {
     // Names of integer types.
-    static const char *intTypeNames[] = {"UInt8", "UInt16", "UInt32", "UInt64",
-                                         "UInt128"};
+    static constexpr llvm::StringLiteral intTypeNames[] = {
+        "UInt8", "UInt16", "UInt32", "UInt64", "UInt128"};
 
     /// Retrieve the name for an integer type based on its size.
     auto getIntTypeName = [&](bool isSigned) -> StringRef {
       switch (ctx.getTypeSize(builtinTy)) {
       case 8:
-        return StringRef(intTypeNames[0]).substr(isSigned ? 1 : 0);
+        return intTypeNames[0].substr(isSigned ? 1 : 0);
       case 16:
-        return StringRef(intTypeNames[1]).substr(isSigned ? 1 : 0);
+        return intTypeNames[1].substr(isSigned ? 1 : 0);
       case 32:
-        return StringRef(intTypeNames[2]).substr(isSigned ? 1 : 0);
+        return intTypeNames[2].substr(isSigned ? 1 : 0);
       case 64:
-        return StringRef(intTypeNames[3]).substr(isSigned ? 1 : 0);
+        return intTypeNames[3].substr(isSigned ? 1 : 0);
       case 128:
-        return StringRef(intTypeNames[4]).substr(isSigned ? 1 : 0);
+        return intTypeNames[4].substr(isSigned ? 1 : 0);
       default:
         llvm_unreachable("bad integer type size");
       }
@@ -361,6 +445,7 @@ OmissionTypeName importer::getClangTypeNameForOmission(clang::ASTContext &ctx,
     case clang::BuiltinType::BoundMember:
     case clang::BuiltinType::BuiltinFn:
     case clang::BuiltinType::IncompleteMatrixIdx:
+    case clang::BuiltinType::MetaInfo:
     case clang::BuiltinType::Overload:
     case clang::BuiltinType::PseudoObject:
     case clang::BuiltinType::UnknownAny:
@@ -428,7 +513,7 @@ OmissionTypeName importer::getClangTypeNameForOmission(clang::ASTContext &ctx,
 
     // ARM SVE builtin types that don't have Swift equivalents.
 #define SVE_TYPE(Name, Id, ...) case clang::BuiltinType::Id:
-#include "clang/Basic/AArch64SVEACLETypes.def"
+#include "clang/Basic/AArch64ACLETypes.def"
       return OmissionTypeName();
 
     // PPC MMA builtin types that don't have Swift equivalents.
@@ -449,6 +534,21 @@ OmissionTypeName importer::getClangTypeNameForOmission(clang::ASTContext &ctx,
     // AMDGPU builtins that don't have Swift equivalents.
 #define AMDGPU_TYPE(Name, Id, ...) case clang::BuiltinType::Id:
 #include "clang/Basic/AMDGPUTypes.def"
+      return OmissionTypeName();
+
+    // HLSL intangible builtin types that don't have Swift equivalents.
+#define HLSL_INTANGIBLE_TYPE(Name, Id, ...) case clang::BuiltinType::Id:
+#include "clang/Basic/HLSLIntangibleTypes.def"
+      return OmissionTypeName();
+
+    // HLSL packed builtin types that don't have Swift equivalents.
+#define HLSL_PACKED_TYPE(Name, Id, SingletonId) case clang::BuiltinType::Id:
+#include "clang/Basic/HLSLPackedTypes.def"
+      return OmissionTypeName();
+
+    // SPIR-V builtin types that don't have Swift equivalents.
+#define SPIRV_TYPE(Name, Id, SingletonId) case clang::BuiltinType::Id:
+#include "clang/Basic/SPIRVTypes.def"
       return OmissionTypeName();
     }
   }
@@ -586,10 +686,17 @@ bool importer::isNSNotificationGlobal(const clang::NamedDecl *decl) {
 }
 
 bool importer::hasNativeSwiftDecl(const clang::Decl *decl) {
-  if (auto *attr = decl->getAttr<clang::ExternalSourceSymbolAttr>())
-    if (attr->getGeneratedDeclaration() && attr->getLanguage() == "Swift")
-      return true;
-  return false;
+  auto *attr = decl->getAttr<clang::ExternalSourceSymbolAttr>();
+  if (!attr || !attr->getGeneratedDeclaration() || attr->getLanguage() != "Swift")
+    return false;
+  // external_source_symbol is inheritable, so Clang can merge this marker from a
+  // -Swift.h forward-declaration onto a Clang module's real decl that has no Swift
+  // counterpart. Only trust it when defined_in names the decl's own module.
+  if (auto *owning = decl->getOwningModule())
+    if (!attr->getDefinedIn().empty() &&
+        attr->getDefinedIn() != owning->getTopLevelModuleName())
+      return false;
+  return true;
 }
 
 /// Translate the "nullability" notion from API notes into an optional type
@@ -627,10 +734,9 @@ static bool isAccessibilityConformingContext(const clang::DeclContext *ctx) {
   const clang::ObjCProtocolList *protocols = nullptr;
 
   if (auto protocol = dyn_cast<clang::ObjCProtocolDecl>(ctx)) {
-    if (protocol->getName() == "NSAccessibility")
-      return true;
-    return false;
-  } else if (auto interface = dyn_cast<clang::ObjCInterfaceDecl>(ctx))
+    return protocol->getName() == "NSAccessibility";
+  }
+  if (auto interface = dyn_cast<clang::ObjCInterfaceDecl>(ctx))
     protocols = &interface->getReferencedProtocols();
   else if (auto category = dyn_cast<clang::ObjCCategoryDecl>(ctx))
     protocols = &category->getReferencedProtocols();
@@ -656,10 +762,8 @@ importer::shouldImportPropertyAsAccessors(const clang::ObjCPropertyDecl *prop) {
   // compromise.
   if (!prop->getName().starts_with("accessibility"))
     return false;
-  if (isAccessibilityConformingContext(prop->getDeclContext()))
-    return true;
 
-  return false;
+  return isAccessibilityConformingContext(prop->getDeclContext());
 }
 
 bool importer::isInitMethod(const clang::ObjCMethodDecl *method) {

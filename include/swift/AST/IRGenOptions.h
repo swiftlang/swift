@@ -29,9 +29,9 @@
 #include "llvm/IR/CallingConv.h"
 // FIXME: This include is just for llvm::SanitizerCoverageOptions. We should
 // split the header upstream so we don't include so much.
-#include "llvm/Transforms/Instrumentation.h"
-#include "llvm/Support/raw_ostream.h"
 #include "llvm/Support/VersionTuple.h"
+#include "llvm/Support/raw_ostream.h"
+#include "llvm/Transforms/Utils/Instrumentation.h"
 #include <optional>
 #include <string>
 #include <tuple>
@@ -140,6 +140,9 @@ struct PointerAuthOptions : clang::PointerAuthOptions {
   /// Swift heap metadata destructors.
   PointerAuthSchema HeapDestructors;
 
+  /// The metadata pointer in the header of an Embedded Swift heap object.
+  PointerAuthSchema EmbeddedHeapObjectMetadata;
+
   /// Non-constant function pointers captured in a partial-apply context.
   PointerAuthSchema PartialApplyCapture;
 
@@ -208,6 +211,14 @@ struct PointerAuthOptions : clang::PointerAuthOptions {
   /// The async context stored in AsyncTask.
   PointerAuthSchema TaskResumeContext;
 
+  /// The function of a cancellation handler with a reason, which the compiler
+  /// stores in the handler's record before a split continuation await.
+  PointerAuthSchema CancellationNotificationWithReasonFunction;
+
+  /// The function of a priority escalation handler, which the compiler stores
+  /// in the handler's record before a split continuation await.
+  PointerAuthSchema EscalationNotificationFunction;
+
   /// The swift async context entry in the extended frame info.
   PointerAuthSchema AsyncContextExtendedFrameEntry;
 
@@ -251,6 +262,20 @@ struct PointerAuthOptions : clang::PointerAuthOptions {
 
   /// Like PartialApplyCapture but for use with CoroFunctionPointer values.
   PointerAuthSchema CoroPartialApplyCapture;
+
+  /// Stored in a coro allocator struct, the function used to allocate memory.
+  PointerAuthSchema CoroAllocationFunction;
+
+  /// Stored in a coro allocator struct, the function used to deallocate memory.
+  PointerAuthSchema CoroDeallocationFunction;
+
+  /// Stored in a coro allocator struct, the function used to allocate a callee
+  /// coroutine's fixed-size frame.
+  PointerAuthSchema CoroFrameAllocationFunction;
+
+  /// Stored in a coro allocator struct, the function used to deallocate a
+  /// callee coroutine's fixed-size frame.
+  PointerAuthSchema CoroFrameDeallocationFunction;
 };
 
 enum class JITDebugArtifact : unsigned {
@@ -264,11 +289,24 @@ class IRGenOptions {
 public:
   std::string ModuleName;
 
+  /// The path/cache key to the main binary swiftmodule for the debug info.
+  std::string DebugModulePath;
+
+  /// Use self key as swift module cacke key
+  bool DebugModuleSelfKey = false;
+
+  /// The cache key for PCH.
+  std::string BridgingPCHCacheKey;
+
   /// The compilation directory for the debug info.
   std::string DebugCompilationDir;
 
-  /// The DWARF version of debug info.
-  uint8_t DWARFVersion = 4;
+  /// The compilation directory for the coverage mapping.
+  std::string CoverageCompilationDir;
+
+  /// The DWARF version of debug info. The driver always passes the target's
+  /// default explicitly via -dwarf-version.
+  uint8_t DWARFVersion = 5;
 
   /// The command line string that is to be stored in the debug info.
   std::string DebugFlags;
@@ -498,8 +536,6 @@ public:
   /// Internalize symbols (static library) - do not export any public symbols.
   unsigned InternalizeSymbols : 1;
 
-  unsigned MergeableSymbols : 1;
-
   /// Emit a section with references to class_ro_t* in generic class patterns.
   unsigned EmitGenericRODatas : 1;
 
@@ -544,15 +580,31 @@ public:
   // Whether to emit mergeable or non-mergeable traps.
   unsigned MergeableTraps : 1;
 
+  /// Enable the use of swift_retain/releaseDirect functions.
+  unsigned EnableSwiftDirectRetainRelease : 1;
+
   /// The number of threads for multi-threaded code generation.
   unsigned NumThreads = 0;
 
   /// Path to the profdata file to be used for PGO, or the empty string.
   std::string UseProfile = "";
 
+  /// Path to the profdata file to be used for IR/CS-IR PGO, or the empty string.
+  std::string UseIRProfile = "";
+
   /// Path to the data file to be used for sampling-based PGO,
   /// or the empty string.
   std::string UseSampleProfile = "";
+
+  /// Name of the profile file to use as output for -ir-profile-generate,
+  /// and -cs-profile-generate, or the default string.
+  std::string InstrProfileOutput = "default_%m.profraw";
+
+  /// Whether to enable context-sensitive IR PGO generation.
+  bool EnableCSIRProfileGen = false;
+
+  /// Whether to enable IR level instrumentation.
+  bool EnableIRProfileGen = false;
 
   /// Controls whether DWARF discriminators are added to the IR.
   unsigned DebugInfoForProfiling : 1;
@@ -577,6 +629,19 @@ public:
   };
 
   TypeInfoDumpFilter TypeInfoFilter;
+
+  /// The compiler-facing layout information to dump for hidden types when
+  /// their abstract layouts are serialized or recovered.
+  enum class AbstractTypeLayoutInfoDumpKind {
+    None,
+    SILType,
+    TypeLowering,
+    TypeInfo,
+    All,
+  };
+
+  AbstractTypeLayoutInfoDumpKind DumpAbstractTypeLayoutInfo =
+      AbstractTypeLayoutInfoDumpKind::None;
 
   /// Pull in runtime compatibility shim libraries by autolinking.
   std::optional<llvm::VersionTuple> AutolinkRuntimeCompatibilityLibraryVersion;
@@ -604,8 +669,18 @@ public:
   /// Emit a .casid file next to the object file if CAS Backend is used.
   bool EmitCASIDFile = false;
 
+  /// Print error-severity LLVM backend diagnostics (e.g. object-file emission
+  /// errors) instead of swallowing them in IRGen's diagnostic handler.
+  bool PrintLLVMBackendDiagnostics = false;
+
   /// Paths to the pass plugins registered via -load-pass-plugin.
   std::vector<std::string> LLVMPassPlugins;
+
+  /// Set to true if we support AArch64TBI.
+  bool HasAArch64TBI = false;
+
+  /// Generate verbose assembly output with comments.
+  bool VerboseAsm = true;
 
   IRGenOptions()
       : OutputKind(IRGenOutputKind::LLVMAssemblyAfterOptimization),
@@ -631,7 +706,7 @@ public:
         IndirectAsyncFunctionPointer(false), IndirectCoroFunctionPointer(false),
         CompactAbsoluteFunctionPointer(false), DisableLegacyTypeInfo(false),
         PrespecializeGenericMetadata(false),
-        EmitSingletonMetadataPointers(false), UseIncrementalLLVMCodeGen(true),
+        EmitSingletonMetadataPointers(true), UseIncrementalLLVMCodeGen(true),
         UseTypeLayoutValueHandling(true), ForceStructTypeLayouts(false),
         EnableLargeLoadableTypesReg2Mem(true),
         EnableLayoutStringValueWitnesses(false),
@@ -643,22 +718,22 @@ public:
         DisableStandardSubstitutionsInReflectionMangling(false),
         EnableGlobalISel(false), VirtualFunctionElimination(false),
         WitnessMethodElimination(false), ConditionalRuntimeRecords(false),
-        AnnotateCondFailMessage(false),
-        InternalizeAtLink(false), InternalizeSymbols(false),
-        MergeableSymbols(false), EmitGenericRODatas(true),
+        AnnotateCondFailMessage(false), InternalizeAtLink(false),
+        InternalizeSymbols(false), EmitGenericRODatas(true),
         NoPreallocatedInstantiationCaches(false),
         DisableReadonlyStaticObjects(false), CollocatedMetadataFunctions(false),
         ColocateTypeDescriptors(true), UseRelativeProtocolWitnessTables(false),
         UseFragileResilientProtocolWitnesses(false), EnableHotColdSplit(false),
         EmitAsyncFramePushPopMetadata(true), EmitTypeMallocForCoroFrame(true),
         AsyncFramePointerAll(false), UseProfilingMarkerThunks(false),
-        UseCoroCCX8664(false), UseCoroCCArm64(false),
-        MergeableTraps(false),
+        UseCoroCCX8664(false), UseCoroCCArm64(false), MergeableTraps(false),
+        EnableSwiftDirectRetainRelease(SWIFT_ENABLE_DIRECT_RETAIN_RELEASE),
         DebugInfoForProfiling(false), CmdArgs(),
         SanitizeCoverage(llvm::SanitizerCoverageOptions()),
         TypeInfoFilter(TypeInfoDumpFilter::All),
         PlatformCCallingConvention(llvm::CallingConv::C), UseCASBackend(false),
-        CASObjMode(llvm::CASBackendMode::Native) {
+        CASObjMode(llvm::CASBackendMode::Native), HasAArch64TBI(false),
+        VerboseAsm(true) {
     DisableRoundTripDebugTypes = !CONDITIONAL_ASSERT_enabled();
   }
 

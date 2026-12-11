@@ -1,5 +1,14 @@
 // RUN: %target-swift-frontend %s -emit-module -emit-module-interface-path %t/test.swiftmodule \
-// RUN:   -swift-version 5 \
+// RUN:   -o /dev/null \
+// RUN:   -enable-library-evolution \
+// RUN:   -verify \
+// RUN:   -sil-verify-all \
+// RUN:   -enable-builtin-module \
+// RUN:   -module-name test \
+// RUN:   -define-availability "Span 0.1:macOS 9999, iOS 9999, watchOS 9999, tvOS 9999, visionOS 9999" \
+// RUN:   -enable-experimental-feature Lifetimes \
+// RUN:   -enable-experimental-feature AddressableParameters
+// RUN: %target-swift-frontend -enable-lifetime-resolution %s -emit-module -emit-module-interface-path %t/test.swiftmodule \
 // RUN:   -o /dev/null \
 // RUN:   -enable-library-evolution \
 // RUN:   -verify \
@@ -10,7 +19,6 @@
 // RUN:   -enable-experimental-feature Lifetimes \
 // RUN:   -enable-experimental-feature AddressableParameters
 
-// REQUIRES: swift_in_compiler
 // REQUIRES: swift_feature_Lifetimes
 // REQUIRES: swift_feature_AddressableParameters
 
@@ -46,11 +54,11 @@ public struct ImplicitAccessors {
 public struct NoncopyableImplicitAccessors : ~Copyable & ~Escapable {
   public var ne: NE
 
-  public var neComputedBorrow: NE {
-    @_lifetime(borrow self)
+  public var neComputedCopy: NE {
+    @_lifetime(copy self)
     get { ne }
 
-    @_lifetime(&self)
+    @_lifetime(self: copy newValue)
     set {
       ne = newValue
     }

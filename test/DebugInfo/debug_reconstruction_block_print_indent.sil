@@ -1,0 +1,51 @@
+// RUN: %target-sil-opt -sil-print-types %s | %FileCheck --strict-whitespace %s
+// RUN: %target-sil-opt -sil-print-types %s | %target-sil-opt -sil-print-types | %FileCheck --strict-whitespace %s
+
+sil_stage canonical
+
+import Builtin
+import Swift
+
+struct S {}
+
+sil @callee : $@convention(thin) () -> Builtin.Int64
+
+// CHECK-LABEL: sil hidden @test_no_operands
+// CHECK:      {{^  }}debug_value (), var, name "self", transform {
+// CHECK-NEXT: {{^    }}bb0:
+// CHECK-NEXT: {{^      }}%{{[0-9]+}} = struct $S (){{ +}}// user: %{{[0-9]+}}
+// CHECK-NEXT: {{^      }}return %{{[0-9]+}} : $S{{ +}}// id: %{{[0-9]+}}
+// CHECK-NEXT: {{^    }}}{{ +}}// id: %{{[0-9]+}}
+sil hidden @test_no_operands : $@convention(thin) () -> () {
+bb0:
+  debug_value (), var, name "self", transform {
+  bb0:
+    %0 = struct $S ()
+    return %0 : $S
+  }
+  %r = tuple ()
+  return %r : $()
+}
+
+// CHECK-LABEL: sil hidden @test_args_and_function_ref
+// CHECK:      {{^  }}debug_value %0 : $Builtin.Int64, let, name "x", transform {
+// CHECK-NEXT: {{^    }}// %0
+// CHECK-NEXT: {{^    }}bb0(%0 : $Builtin.Int64):
+// CHECK-NEXT: {{^      }}// function_ref callee
+// CHECK-NEXT: {{^      }}%{{[0-9]+}} = function_ref @callee
+// CHECK-NEXT: {{^      }}%{{[0-9]+}} = apply
+// CHECK-NEXT: {{^      }}%{{[0-9]+}} = builtin "add_Int64"
+// CHECK-NEXT: {{^      }}return
+// CHECK-NEXT: {{^    }}}{{ +}}// id: %{{[0-9]+}}
+sil hidden @test_args_and_function_ref : $@convention(thin) (Builtin.Int64) -> () {
+bb0(%0 : $Builtin.Int64):
+  debug_value %0 : $Builtin.Int64, let, name "x", transform {
+  bb0(%a : $Builtin.Int64):
+    %f = function_ref @callee : $@convention(thin) () -> Builtin.Int64
+    %c = apply %f() : $@convention(thin) () -> Builtin.Int64
+    %s = builtin "add_Int64"(%a : $Builtin.Int64, %c : $Builtin.Int64) : $Builtin.Int64
+    return %s : $Builtin.Int64
+  }
+  %r = tuple ()
+  return %r : $()
+}

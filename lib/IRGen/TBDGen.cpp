@@ -17,16 +17,10 @@
 #include "swift/IRGen/TBDGen.h"
 
 #include "swift/AST/ASTMangler.h"
-#include "swift/AST/ASTVisitor.h"
 #include "swift/AST/DiagnosticsFrontend.h"
 #include "swift/AST/Module.h"
-#include "swift/AST/ParameterList.h"
 #include "swift/AST/PropertyWrappers.h"
-#include "swift/AST/SourceFile.h"
-#include "swift/AST/SynthesizedFileUnit.h"
 #include "swift/AST/TBDGenRequests.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/Defer.h"
 #include "swift/Basic/LLVM.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/ClangImporter/ClangImporter.h"
@@ -36,11 +30,8 @@
 #include "swift/SIL/SILDeclRef.h"
 #include "swift/SIL/SILModule.h"
 #include "swift/SIL/SILSymbolVisitor.h"
-#include "swift/SIL/SILVTableVisitor.h"
 #include "swift/SIL/SILWitnessTable.h"
-#include "swift/SIL/SILWitnessVisitor.h"
 #include "swift/SIL/TypeLowering.h"
-#include "clang/Basic/TargetInfo.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/IR/Mangler.h"
@@ -209,7 +200,7 @@ TBDGenVisitor::parsePreviousModuleInstallNameMap() {
 
   // Load the input file.
   llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> FileBufOrErr =
-    llvm::MemoryBuffer::getFile(FileName);
+      Ctx.SourceMgr.getFileSystem()->getBufferForFile(FileName);
   if (!FileBufOrErr) {
     Ctx.Diags.diagnose(SourceLoc(), diag::previous_installname_map_missing,
                        FileName);
@@ -219,7 +210,7 @@ TBDGenVisitor::parsePreviousModuleInstallNameMap() {
 
   // Use a new source manager instead of the one from ASTContext because we
   // don't want the Json file to be persistent.
-  SourceManager SM;
+  SourceManager SM(Ctx.SourceMgr.getFileSystem());
   yaml::Stream Stream(llvm::MemoryBufferRef(Buffer, FileName),
                       SM.getLLVMSourceMgr());
   for (auto DI = Stream.begin(); DI != Stream.end(); ++ DI) {
@@ -243,14 +234,21 @@ getLinkerPlatformId(OriginallyDefinedInAttr::ActiveVersion Ver,
   bool isSimulator = target ? target->isSimulatorEnvironment() : false;
 
   switch(Ver.Platform) {
-  case swift::PlatformKind::none:
-    llvm_unreachable("cannot find platform kind");
+  case swift::PlatformKind::DriverKit:
+    llvm_unreachable("not used for this platform");
+  case swift::PlatformKind::Swift:
+    llvm_unreachable("not used for this platform");
+  case PlatformKind::anyAppleOS:
+    llvm_unreachable("not used for this platform");
   case swift::PlatformKind::FreeBSD:
     llvm_unreachable("not used for this platform");
   case swift::PlatformKind::OpenBSD:
     llvm_unreachable("not used for this platform");
   case swift::PlatformKind::Windows:
     llvm_unreachable("not used for this platform");
+  case swift::PlatformKind::Android:
+    llvm_unreachable("not used for this platform");
+
   case swift::PlatformKind::iOS:
   case swift::PlatformKind::iOSApplicationExtension:
     if (target && target->isMacCatalystEnvironment())
@@ -296,14 +294,11 @@ getInnermostIntroVersion(ArrayRef<Decl *> DeclStack, PlatformKind Platform) {
 
 /// Using the introducing version of a symbol as the start version to redirect
 /// linkage path isn't sufficient. This is because the executable can be deployed
-/// to OS versions that were before the symbol was introduced. When that happens,
-/// strictly using the introductory version can lead to NOT redirecting.
+/// to OS versions that were before the symbol was introduced.
 static llvm::VersionTuple calculateLdPreviousVersionStart(ASTContext &ctx,
                                                 llvm::VersionTuple introVer) {
-  auto minDep = ctx.LangOpts.getMinPlatformVersion();
-  if (minDep < introVer)
-    return llvm::VersionTuple(1, 0);
-  return introVer;
+  // We can do this because currently because we don't support multiple moves.
+  return llvm::VersionTuple(1, 0);
 }
 
 void TBDGenVisitor::addLinkerDirectiveSymbolsLdPrevious(
@@ -434,10 +429,19 @@ bool TBDGenVisitor::willVisitDecl(Decl *D) {
   if (!D->isAvailableDuringLowering())
     return false;
 
-  // A @_silgen_name("...") function without a body only exists to
+  // A @_silgen_name("...") or @_extern function without a body only exists to
   // forward-declare a symbol from another library.
   if (auto AFD = dyn_cast<AbstractFunctionDecl>(D))
-    if (!AFD->hasBody() && AFD->getAttrs().hasAttribute<SILGenNameAttr>())
+    if (!AFD->hasBody() && (AFD->getAttrs().hasAttribute<SILGenNameAttr>() ||
+                            AFD->getAttrs().hasAttribute<ExternAttr>()))
+      return false;
+
+  // Likewise for a @_silgen_name("...") or @_extern(c) global variable without
+  // an initial value. Computed properties never have one, so they don't count.
+  if (auto VD = dyn_cast<VarDecl>(D))
+    if (VD->isGlobalStorage() && !VD->hasInitialValue() &&
+        (VD->getAttrs().hasAttribute<SILGenNameAttr>() ||
+         ExternAttr::find(VD->getAttrs(), ExternKind::C)))
       return false;
 
   DeclStack.push_back(D);
@@ -450,6 +454,15 @@ void TBDGenVisitor::didVisitDecl(Decl *D) {
 }
 
 void TBDGenVisitor::addFunction(SILDeclRef declRef) {
+  // If there is a specific symbol name this should have at the IR level,
+  // use it instead.
+  if (auto asmName = declRef.getAsmName()) {
+    addSymbol(*asmName, SymbolSource::forSILDeclRef(declRef),
+              SymbolFlags::Text);
+    return;
+  }
+
+
   addSymbol(declRef.mangle(), SymbolSource::forSILDeclRef(declRef),
             SymbolFlags::Text);
 }
@@ -459,6 +472,17 @@ void TBDGenVisitor::addFunction(StringRef name, SILDeclRef declRef) {
 }
 
 void TBDGenVisitor::addGlobalVar(VarDecl *VD) {
+  // A @_silgen_name("...") variable's storage uses that name, as in
+  // SILGenModule::getSILGlobalVariable.
+  auto silgenName = VD->getAttrs().getAttribute<SILGenNameAttr>();
+  if (silgenName && !silgenName->Name.empty()) {
+    std::string name = silgenName->Name.str();
+    if (silgenName->Raw)
+      name = "\1" + name;
+    addSymbol(name, SymbolSource::forGlobal(VD), SymbolFlags::Data);
+    return;
+  }
+
   Mangle::ASTMangler mangler(VD->getASTContext());
   addSymbol(mangler.mangleEntity(VD), SymbolSource::forGlobal(VD),
             SymbolFlags::Data);
@@ -510,6 +534,10 @@ void TBDGenVisitor::addProtocolWitnessThunk(RootProtocolConformance *C,
 }
 
 void TBDGenVisitor::addFirstFileSymbols() {
+  // Embedded Swift does not use force-load symbols.
+  if (SwiftModule->getASTContext().LangOpts.hasFeature(Feature::Embedded))
+    return;
+
   if (!Opts.ModuleLinkName.empty()) {
     // FIXME: We ought to have a symbol source for this.
     SmallString<32> buf;
@@ -526,6 +554,7 @@ void TBDGenVisitor::visit(const TBDGenDescriptor &desc) {
   opts.WitnessMethodElimination = Opts.WitnessMethodElimination;
   opts.VirtualFunctionElimination = Opts.VirtualFunctionElimination;
   opts.FragileResilientProtocols = Opts.FragileResilientProtocols;
+  opts.RelativeProtocolWitnessTables = Opts.RelativeProtocolWitnessTables;
 
   auto silVisitorCtx = SILSymbolVisitorContext(SwiftModule, opts);
   auto visitorCtx = IRSymbolVisitorContext{UniversalLinkInfo, silVisitorCtx};
@@ -684,9 +713,34 @@ void swift::writeTBDFile(ModuleDecl *M, llvm::raw_ostream &os,
 }
 
 class APIGenRecorder final : public APIRecorder {
-  static bool isSPI(const Decl *decl) {
+  bool isSPI(const Decl *decl) {
     assert(decl);
-    return decl->isSPI() || decl->isAvailableAsSPI();
+
+    // If the module's library level is more restricted than API, all symbols
+    // should be SPIs.
+    if (module->getLibraryLevel() < swift::LibraryLevel::API)
+      return true;
+
+    // Symbols that belong to an extension itself are SPI if the extended
+    // nominal type is SPI, e.g. the conformance descriptors, witness tables
+    // and witness thunks of the conformances it declares.
+    if (auto *ext = dyn_cast<ExtensionDecl>(decl))
+      if (auto *nominal = ext->getExtendedNominal())
+        if (isSPI(nominal))
+          return true;
+
+    if (auto value = dyn_cast<ValueDecl>(decl)) {
+      auto accessScope =
+          value->getFormalAccessScope(/*useDC=*/nullptr,
+                                      /*treatUsableFromInlineAsPublic=*/true);
+      // Only declarations with a public access scope (`public` or `open`)
+      // can be APIs. Exported declarations with other access scopes (`package`)
+      // should be SPI.
+      if (!accessScope.isPublic())
+        return true;
+    }
+
+    return decl->isSPI();
   }
 
 public:
@@ -791,25 +845,32 @@ private:
   llvm::DenseMap<CategoryNameKey, unsigned> CategoryCounts;
 
   apigen::APIAvailability getAvailability(const Decl *decl) {
-    std::optional<bool> unavailable;
+    std::optional<bool> unavailable, spiAvailable;
     std::string introduced, obsoleted;
+    // `@_spi_available` requires a specific platform, so only a platform
+    // attribute can make the symbol SPI and there is no fallback for it.
     bool hasFallbackUnavailability = false;
     auto platform = targetPlatform(module->getASTContext().LangOpts);
-    for (auto attr : decl->getSemanticAvailableAttrs()) {
-      if (!attr.isPlatformSpecific()) {
-        hasFallbackUnavailability = attr.isUnconditionallyUnavailable();
+    const Decl *declForAvailability = decl->getInnermostDeclWithAvailability();
+    if (!declForAvailability)
+      return {};
+    for (auto attr : declForAvailability->getSemanticAvailableAttrs()) {
+      if (attr.getDomain().isUniversal()) {
+        hasFallbackUnavailability |= attr.isUnconditionallyUnavailable();
         continue;
       }
       if (attr.getPlatform() != platform)
         continue;
       unavailable = attr.isUnconditionallyUnavailable();
+      spiAvailable = attr.isSPI();
       if (attr.getIntroduced())
         introduced = attr.getIntroduced()->getAsString();
       if (attr.getObsoleted())
         obsoleted = attr.getObsoleted()->getAsString();
     }
     return {introduced, obsoleted,
-            unavailable.value_or(hasFallbackUnavailability)};
+            unavailable.value_or(hasFallbackUnavailability),
+            spiAvailable.value_or(false)};
   }
 
   StringRef getSelectorName(SILDeclRef method, SmallString<128> &buffer) {
@@ -915,10 +976,9 @@ apigen::API APIGenRequest::evaluate(Evaluator &evaluator,
 }
 
 void swift::writeAPIJSONFile(ModuleDecl *M, llvm::raw_ostream &os,
-                             bool PrettyPrint) {
-  TBDGenOptions opts;
+                             const TBDGenOptions &TBDOpts, bool PrettyPrint) {
   auto &evaluator = M->getASTContext().evaluator;
-  auto desc = TBDGenDescriptor::forModule(M, opts);
+  auto desc = TBDGenDescriptor::forModule(M, TBDOpts);
   auto api = evaluateOrFatal(evaluator, APIGenRequest{desc});
   api.writeAPIJSONFile(os, PrettyPrint);
 }

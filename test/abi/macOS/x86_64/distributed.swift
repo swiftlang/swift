@@ -110,3 +110,26 @@ Added: _$s11Distributed26_distributedStubFatalError8functions5NeverOSS_tF
 Added: _$s11Distributed0A5ActorPAAE9whenLocalyqd__Sgqd__xYiYaYbqd_0_YKXEYaqd_0_YKs8SendableRd__s5ErrorRd_0_r0_lF
 // async function pointer to (extension in Distributed):Distributed.DistributedActor.whenLocal<A, B where A1: Swift.Sendable, B1: Swift.Error>(@Sendable (isolated A) async throws(B1) -> A1) async throws(B1) -> A1?
 Added: _$s11Distributed0A5ActorPAAE9whenLocalyqd__Sgqd__xYiYaYbqd_0_YKXEYaqd_0_YKs8SendableRd__s5ErrorRd_0_r0_lFTu
+
+// Distributed.DistributedRemoteActorReferenceExecutor.checkIsolated() -> ()
+Added: _$s11Distributed0A28RemoteActorReferenceExecutorC13checkIsolatedyyF
+
+// Distributed.ExecuteDistributedTargetError.ErrorCode.incompatibleInvocationDecoder
+Added: _$s11Distributed07ExecuteA11TargetErrorV0D4CodeO29incompatibleInvocationDecoderyA2EmFWC
+// Distributed.ExecuteDistributedTargetError.ErrorCode.incompatibleResultHandler
+Added: _$s11Distributed07ExecuteA11TargetErrorV0D4CodeO25incompatibleResultHandleryA2EmFWC
+
+// dispatch thunk of Distributed.DistributedActorSystem.resignRemoteID(_: Self.ActorID) -> ()
+Added: _$s11Distributed0A11ActorSystemP14resignRemoteIDyy0bF0QzFTj
+// method descriptor for Distributed.DistributedActorSystem.resignRemoteID(_: Self.ActorID) -> ()
+Added: _$s11Distributed0A11ActorSystemP14resignRemoteIDyy0bF0QzFTq
+// (extension in Distributed):Distributed.DistributedActorSystem.resignRemoteID(_: Self.ActorID) -> ()
+Added: _$s11Distributed0A11ActorSystemPAAE14resignRemoteIDyy0bF0QzF
+
+// Nonsending(nonisolated) thunks
+// Distributed runtime entry point for distributed accessors with a leading isolated parameter
+Added: _swift_distributed_execute_target_with_isolation
+// (extension in Distributed):Distributed.DistributedActorSystem._executeDistributedTargetNonsending<A where A1: Distributed.DistributedActor>(on: A1, target: Distributed.RemoteCallTarget, invocationDecoder: inout A.InvocationDecoder, handler: A.ResultHandler) async throws -> ()
+Added: _$s11Distributed0A11ActorSystemPAAE08_executeA16TargetNonsending2on6target17invocationDecoder7handleryqd___AA010RemoteCallE0V010InvocationJ0Qzz13ResultHandlerQztYaKAA0aB0Rd__lF
+// async function pointer to (extension in Distributed):Distributed.DistributedActorSystem._executeDistributedTargetNonsending<A where A1: Distributed.DistributedActor>(on: A1, target: Distributed.RemoteCallTarget, invocationDecoder: inout A.InvocationDecoder, handler: A.ResultHandler) async throws -> ()
+Added: _$s11Distributed0A11ActorSystemPAAE08_executeA16TargetNonsending2on6target17invocationDecoder7handleryqd___AA010RemoteCallE0V010InvocationJ0Qzz13ResultHandlerQztYaKAA0aB0Rd__lFTu

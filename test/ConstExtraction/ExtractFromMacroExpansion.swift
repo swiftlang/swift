@@ -2,7 +2,7 @@
 // RUN: %empty-directory(%t)
 // RUN: echo "[MyProto]" > %t/protocols.json
 
-// RUN: %host-build-swift -swift-version 5 -emit-library -o %t/%target-library-name(MacroDefinition) -module-name=MacroDefinition %S/Inputs/Macros.swift -g -no-toolchain-stdlib-rpath
+// RUN: %host-build-swift -emit-library -o %t/%target-library-name(MacroDefinition) -module-name=MacroDefinition %S/Inputs/Macros.swift -g -no-toolchain-stdlib-rpath
 
 // RUN: %target-swift-frontend -typecheck -emit-const-values-path %t/ExtractFromMacroExpansion.swiftconstvalues -const-gather-protocols-file %t/protocols.json -primary-file %s -load-plugin-library %t/%target-library-name(MacroDefinition)
 // RUN: cat %t/ExtractFromMacroExpansion.swiftconstvalues 2>&1 | %FileCheck %s
@@ -74,6 +74,14 @@ extension MyStruct {
 // CHECK:   "value": "3"
 
 
+// CHECK: "typeName": "ExtractFromMacroExpansion.MacroAddedStruct._Extension_MyProto",
+// CHECK: "properties": [
+// CHECK:   "label": "nested",
+// CHECK:   "type": "Swift.Int",
+// CHECK:   "valueKind": "RawLiteral",
+// CHECK:   "value": "8"
+
+
 // CHECK: "typeName": "ExtractFromMacroExpansion.MyStruct",
 // CHECK: "properties": [
 // CHECK:   "label": "macroAddedVar",
@@ -140,6 +148,22 @@ extension MyStruct {
 // CHECK:   "value": "3"
 
 
+// CHECK: "typeName": "ExtractFromMacroExpansion._Peer_MyStruct._Extension_MyProto",
+// CHECK: "properties": [
+// CHECK:   "label": "nested",
+// CHECK:   "type": "Swift.Int",
+// CHECK:   "valueKind": "RawLiteral",
+// CHECK:   "value": "8"
+
+
+// CHECK: "typeName": "ExtractFromMacroExpansion.MyStruct._Extension_MyProto",
+// CHECK: "properties": [
+// CHECK:   "label": "nested",
+// CHECK:   "type": "Swift.Int",
+// CHECK:   "valueKind": "RawLiteral",
+// CHECK:   "value": "8"
+
+
 // CHECK: "typeName": "ExtractFromMacroExpansion.MyStruct.Inner",
 // CHECK: "properties": [
 // CHECK:   "label": "_member_Inner",
@@ -179,29 +203,6 @@ extension MyStruct {
 // CHECK:   "type": "Swift.Int",
 // CHECK:   "valueKind": "RawLiteral",
 // CHECK:   "value": "3"
-
-
-// CHECK: "typeName": "ExtractFromMacroExpansion.MacroAddedStruct._Extension_MyProto",
-// CHECK: "properties": [
-// CHECK:   "label": "nested",
-// CHECK:   "type": "Swift.Int",
-// CHECK:   "valueKind": "RawLiteral",
-// CHECK:   "value": "8"
-
-
-// CHECK: "typeName": "ExtractFromMacroExpansion._Peer_MyStruct._Extension_MyProto",
-// CHECK: "properties": [
-// CHECK:   "label": "nested",
-// CHECK:   "type": "Swift.Int",
-// CHECK:   "valueKind": "RawLiteral",
-// CHECK:   "value": "8"
-
-// CHECK: "typeName": "ExtractFromMacroExpansion.MyStruct._Extension_MyProto",
-// CHECK: "properties": [
-// CHECK:   "label": "nested",
-// CHECK:   "type": "Swift.Int",
-// CHECK:   "valueKind": "RawLiteral",
-// CHECK:   "value": "8"
 
 
 // CHECK: "typeName": "ExtractFromMacroExpansion.MyStruct._Peer_Inner._Extension_MyProto",

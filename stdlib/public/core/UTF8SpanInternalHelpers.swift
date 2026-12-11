@@ -1,38 +1,44 @@
-/*
-
- Additional helpers build on stdlibDuplicates.swift
-
- */
+//===----------------------------------------------------------------------===//
+//
+// This source file is part of the Swift.org open source project
+//
+// Copyright (c) 2025 Apple Inc. and the Swift project authors
+// Licensed under Apache License v2.0 with Runtime Library Exception
+//
+// See https://swift.org/LICENSE.txt for license information
+// See https://swift.org/CONTRIBUTORS.txt for the list of Swift project authors
+//
+//===----------------------------------------------------------------------===//
 
 // TODO: Should we update our unicode helpers file to call these instead?
 
 // import Builtin
 
 extension UnsafeRawPointer {
-  // @_alwaysEmitIntoClient
+  // @export(implementation)
   internal func _loadByte(_ i: Int) -> UInt8 {
     _internalInvariant(i >= 0)
     return unsafe (self+i).loadUnaligned(as: UInt8.self)
   }
 
-  // @_alwaysEmitIntoClient
+  // @export(implementation)
   internal func _isUTF8Continuation(_ i: Int) -> Bool {
     unsafe UTF8.isContinuation(_loadByte(i))
   }
 
-  // @_alwaysEmitIntoClient
+  // @export(implementation)
   internal func _isScalarAligned(_ i: Int) -> Bool {
     _internalInvariant(i >= 0)
     return unsafe !_isUTF8Continuation(i)
   }
 
-  // @_alwaysEmitIntoClient
+  // @export(implementation)
   internal func _scalarLength(startingAt i: Int) -> Int {
     unsafe _utf8ScalarLength(_loadByte(i))
   }
 
   // NOTE: Adaptation of `_decodeScalar` to work on URP
-//  @_alwaysEmitIntoClient
+//  @export(implementation)
   internal func _decodeScalar(
     startingAt i: Int
   ) -> (Unicode.Scalar, nextScalarStart: Int) {
@@ -56,7 +62,7 @@ extension UnsafeRawPointer {
     }
   }
 
-  // @_alwaysEmitIntoClient
+  // @export(implementation)
   internal func _decodeScalar(
     endingAt i: Int
   ) -> (Unicode.Scalar, previousScalarStart: Int) {
@@ -65,7 +71,7 @@ extension UnsafeRawPointer {
     return unsafe (_decodeScalar(startingAt: start).0, start)
   }
 
-  // @_alwaysEmitIntoClient
+  // @export(implementation)
   internal func _previousScalarStart(_ i: Int) -> Int {
     var prev = i &- 1
     _internalInvariant(prev >= 0)
@@ -77,7 +83,7 @@ extension UnsafeRawPointer {
     return prev
   }
 
-  // @_alwaysEmitIntoClient
+  // @export(implementation)
   internal func _scalarAlign(_ i: Int) -> Int {
     var i = i
     while _slowPath(unsafe !_isScalarAligned(i)) {
@@ -95,7 +101,7 @@ extension UnsafeRawPointer {
     unsafe .init(start: self + range.lowerBound, count: range.count)
   }
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal func _ubp(_ range: Range<Int>) -> UnsafeBufferPointer<UInt8> {
     unsafe UnsafeBufferPointer<UInt8>(
       start: UnsafePointer((self+range.lowerBound)._rawValue),

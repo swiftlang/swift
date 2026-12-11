@@ -13,8 +13,6 @@
 #include "sourcekitd/sourcekitd.h"
 
 #include "llvm/ADT/ArrayRef.h"
-#include "llvm/Support/CommandLine.h"
-#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Signals.h"
 #include "llvm/Support/raw_ostream.h"
@@ -64,6 +62,7 @@ struct TestOptions {
   std::optional<bool> fuzzyMatching;
   std::optional<unsigned> fuzzyWeight;
   std::optional<unsigned> popularityBonus;
+  std::optional<bool> verifyUSRToDecl;
   StringRef filterRulesJSON;
   std::string moduleCachePath;
   bool rawOutput = false;
@@ -78,7 +77,6 @@ static int handleTestInvocation(TestOptions &options);
 static sourcekitd_uid_t KeyRequest;
 static sourcekitd_uid_t KeyCompilerArgs;
 static sourcekitd_uid_t KeyOffset;
-static sourcekitd_uid_t KeyLength;
 static sourcekitd_uid_t KeySourceFile;
 static sourcekitd_uid_t KeySourceText;
 static sourcekitd_uid_t KeyName;
@@ -115,6 +113,7 @@ static sourcekitd_uid_t KeyResults;
 static sourcekitd_uid_t KeyPopular;
 static sourcekitd_uid_t KeyUnpopular;
 static sourcekitd_uid_t KeySubStructure;
+static sourcekitd_uid_t KeyVerifyUSRToDecl;
 
 // Returns false and sets 'error' on failure.
 static bool parseOptions(ArrayRef<const char *> args, TestOptions &options,
@@ -260,6 +259,10 @@ static bool parseOptions(ArrayRef<const char *> args, TestOptions &options,
       options.disableImplicitConcurrencyModuleImport = true;
     } else if (opt == "disable-implicit-string-processing-module-import") {
       options.disableImplicitStringProcessingModuleImport = true;
+    } else if (opt == "verify-usr-to-decl") {
+      options.verifyUSRToDecl = true;
+    } else if (opt == "no-verify-usr-to-decl") {
+      options.verifyUSRToDecl = false;
     }
   }
 
@@ -305,7 +308,6 @@ static int skt_main(int argc, const char **argv) {
   KeyRequest = sourcekitd_uid_get_from_cstr("key.request");
   KeyCompilerArgs = sourcekitd_uid_get_from_cstr("key.compilerargs");
   KeyOffset = sourcekitd_uid_get_from_cstr("key.offset");
-  KeyLength = sourcekitd_uid_get_from_cstr("key.length");
   KeyKind = sourcekitd_uid_get_from_cstr("key.kind");
   KeyCodeCompleteOptions =
       sourcekitd_uid_get_from_cstr("key.codecomplete.options");
@@ -342,6 +344,8 @@ static int skt_main(int argc, const char **argv) {
       sourcekitd_uid_get_from_cstr("key.codecomplete.sort.popularitybonus");
   KeyTopNonLiteral =
       sourcekitd_uid_get_from_cstr("key.codecomplete.showtopnonliteralresults");
+  KeyVerifyUSRToDecl =
+      sourcekitd_uid_get_from_cstr("key.codecomplete.verifyusrtodecl");
   KeySourceFile = sourcekitd_uid_get_from_cstr("key.sourcefile");
   KeySourceText = sourcekitd_uid_get_from_cstr("key.sourcetext");
   KeyName = sourcekitd_uid_get_from_cstr("key.name");
@@ -360,6 +364,8 @@ static int skt_main(int argc, const char **argv) {
 
   auto Args = llvm::ArrayRef(argv + 1, argc - 1);
   TestOptions options;
+  // Default to verifying USR to Decl reconstruction.
+  options.verifyUSRToDecl = true;
   std::string error;
   if (!parseOptions(Args, options, error)) {
     llvm::errs() << "usage: complete-test -tok=A file\n" << error << "\n";
@@ -640,6 +646,7 @@ static bool codeCompleteRequest(sourcekitd_uid_t requestUID, const char *name,
     addBoolOption(KeyFuzzyMatching, options.fuzzyMatching);
     addBoolOption(KeyHideLowPriority, options.hideLowPriority);
     addBoolOption(KeyHideByName, options.hideByName);
+    addBoolOption(KeyVerifyUSRToDecl, options.verifyUSRToDecl);
 
     auto addIntOption = [&](sourcekitd_uid_t key,
                             std::optional<unsigned> option) {

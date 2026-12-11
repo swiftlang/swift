@@ -9,6 +9,10 @@
 // See https://swift.org/CONTRIBUTORS.txt for the list of Swift project authors
 //
 //===----------------------------------------------------------------------===//
+//
+// TODO: This pass is about to be removed because TypeLowering's CustomDeinit
+// property is superior.
+//===----------------------------------------------------------------------===//
 
 #include "swift/SILOptimizer/Analysis/DestructorAnalysis.h"
 #include "swift/SIL/SILInstruction.h"
@@ -73,12 +77,18 @@ bool DestructorAnalysis::isSafeType(CanType Ty) {
   //   * either it implements the _DestructorSafeContainer protocol and
   //     all the type parameters are safe types.
   //   * or all stored properties are safe types.
-  if (auto *Struct = Ty->getStructOrBoundGenericStruct()) {
+  if (auto *Struct = Ty->getStructDecl()) {
 
     if ((implementsDestructorSafeContainerProtocol(Struct) ||
          isKnownSafeStdlibContainerType(Ty)) &&
         areTypeParametersSafe(Ty))
       return cacheResult(Ty, true);
+
+    // Not allowed to look at stored properties of resilient types.
+    if (Struct->isResilient(Mod->getSwiftModule(),
+                            ResilienceExpansion::Maximal)) {
+      return cacheResult(Ty, false);
+    }
 
     // Check the stored properties.
     for (auto SP : Struct->getStoredProperties()) {
@@ -97,6 +107,8 @@ bool DestructorAnalysis::isSafeType(CanType Ty) {
   }
 
   // TODO: enum types.
+  // TODO: Don't forget to check resilience of enum decl, like
+  // we do for structs above.
 
   return cacheResult(Ty, false);
 }
@@ -114,7 +126,7 @@ bool DestructorAnalysis::implementsDestructorSafeContainerProtocol(
 }
 
 bool DestructorAnalysis::areTypeParametersSafe(CanType Ty) {
-  auto BGT = dyn_cast<BoundGenericType>(Ty);
+  auto BGT = dyn_cast<NominalType>(Ty);
   if (!BGT)
     return false;
 

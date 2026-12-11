@@ -137,17 +137,13 @@
 
 #include "swift/AST/DiagnosticsSIL.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/BlotSetVector.h"
 #include "swift/Basic/Defer.h"
-#include "swift/Basic/FrozenMultiMap.h"
-#include "swift/Basic/GraphNodeWorklist.h"
 #include "swift/Basic/SmallBitVector.h"
 #include "swift/SIL/BasicBlockBits.h"
 #include "swift/SIL/BasicBlockDatastructures.h"
 #include "swift/SIL/Consumption.h"
 #include "swift/SIL/DebugUtils.h"
-#include "swift/SIL/InstructionUtils.h"
 #include "swift/SIL/MemAccessUtils.h"
 #include "swift/SIL/OwnershipUtils.h"
 #include "swift/SIL/SILArgument.h"
@@ -158,17 +154,11 @@
 #include "swift/SIL/SILLinkage.h"
 #include "swift/SIL/SILUndef.h"
 #include "swift/SIL/SILVisitor.h"
-#include "swift/SILOptimizer/Analysis/BasicCalleeAnalysis.h"
-#include "swift/SILOptimizer/Analysis/ClosureScope.h"
-#include "swift/SILOptimizer/Analysis/LoopAnalysis.h"
 #include "swift/SILOptimizer/PassManager/Transforms.h"
-#include "swift/SILOptimizer/Utils/CFGOptUtils.h"
-#include "swift/SILOptimizer/Utils/CanonicalizeOSSALifetime.h"
 #include "swift/SILOptimizer/Utils/InstOptUtils.h"
+#include "swift/SILOptimizer/Utils/OSSACanonicalizeOwned.h"
 #include "swift/SILOptimizer/Utils/SILOptFunctionBuilder.h"
 #include "swift/SILOptimizer/Utils/SpecializationMangler.h"
-#include "llvm/ADT/PointerEmbeddedInt.h"
-#include "llvm/ADT/PointerSumType.h"
 
 using namespace swift;
 
@@ -1005,7 +995,7 @@ public:
     // Do not clone if our inst argument is one of our cloned arguments. In such
     // a case, we are going to handle the debug_value when we visit a post
     // dominating consuming reinit.
-    if (oldArgSet.count(inst->getOperand())) {
+    if (oldArgSet.count(inst->getSingleOperand())) {
       LLVM_DEBUG(llvm::dbgs()
                  << "    Visiting debug value that is in the old arg set!\n");
       return;
@@ -1166,15 +1156,16 @@ SILFunction *ClosureArgumentInOutToOutCloner::initCloned(
   assert(!orig->isGlobalInit() && "Global initializer cannot be cloned");
   auto *Fn = funcBuilder.createFunction(
       swift::getSpecializedLinkage(orig, orig->getLinkage()), clonedName,
-      clonedTy, orig->getGenericEnvironment(), orig->getLocation(),
-      orig->isBare(), orig->isTransparent(), serialized, IsNotDynamic,
-      IsNotDistributed, IsNotRuntimeAccessible, orig->getEntryCount(),
-      orig->isThunk(), orig->getClassSubclassScope(), orig->getInlineStrategy(),
-      orig->getEffectsKind(), orig, orig->getDebugScope());
+      clonedTy, orig->getActorIsolation(), orig->getGenericEnvironment(),
+      orig->getLocation(), orig->isBare(), orig->isTransparent(), serialized,
+      IsNotDynamic, IsNotDistributed, IsNotRuntimeAccessible,
+      orig->getEntryCount(), orig->isThunk(), orig->getClassSubclassScope(),
+      orig->getInlineStrategy(), orig->getEffectsKind(), orig,
+      orig->getDebugScope());
   for (auto &Attr : orig->getSemanticsAttrs()) {
     Fn->addSemanticsAttr(Attr);
   }
-
+  Fn->setIsClosure(orig->isClosure());
   return Fn;
 }
 
@@ -1531,7 +1522,7 @@ bool DataflowState::cleanupAllDestroyAddr(
               addressDebugInst->getDebugScope());
           dbgValueInsertBuilder.createDebugValue(
               (*addressDebugInst)->getLoc(), SILUndef::get(address), *varInfo,
-              DontPoisonRefs, UsesMoveableValueDebugInfo);
+              UsesMoveableValueDebugInfo);
         }
       }
       useState.destroys.insert(dvi);
@@ -1571,7 +1562,7 @@ bool DataflowState::cleanupAllDestroyAddr(
         SILBuilderWithScope reinitBuilder((*reinit)->getNextInstruction());
         reinitBuilder.setCurrentDebugScope(addressDebugInst->getDebugScope());
         reinitBuilder.createDebugValue((*addressDebugInst)->getLoc(), address,
-                                       *varInfo, DontPoisonRefs,
+                                       *varInfo,
                                        UsesMoveableValueDebugInfo);
       }
     }
@@ -1823,7 +1814,7 @@ bool DataflowState::process(
           undefBuilder.setCurrentDebugScope(addressDebugInst->getDebugScope());
           undefBuilder.createDebugValue(
               addressDebugInst->getLoc(), SILUndef::get(address), *varInfo,
-              DontPoisonRefs, UsesMoveableValueDebugInfo);
+              UsesMoveableValueDebugInfo);
         }
       }
 
@@ -2041,9 +2032,8 @@ void ConsumeOperatorCopyableAddressesChecker::cloneDeferCalleeAndRewriteUses(
 bool ConsumeOperatorCopyableAddressesChecker::performClosureDataflow(
     Operand *callerOperand, ClosureOperandState &calleeOperandState) {
   auto fas = FullApplySite::isa(callerOperand->getUser());
-  auto *callee = fas.getCalleeFunction();
-  auto *address =
-      callee->begin()->getArgument(fas.getCalleeArgIndex(*callerOperand));
+  [[maybe_unused]] auto *callee = fas.getCalleeFunction();
+  auto *address = fas.getCalleeArgument(*callerOperand);
 
   LLVM_DEBUG(llvm::dbgs() << "Performing closure dataflow on caller use: "
                           << *callerOperand->getUser());
@@ -2138,6 +2128,9 @@ static MoveConstraint getMoveConstraint(SILValue addr) {
     auto info = bai->getSubstCalleeConv().getYieldInfoForOperandIndex(index);
     return MoveConstraint::forGuaranteed(!info.isConsumedInCaller());
   }
+  case AccessRepresentation::Kind::BorrowMutateAccessor:
+    // Conservatively reject for now.
+    return MoveConstraint::Illegal;
   case AccessRepresentation::Kind::Nested: {
     auto *bai = cast<BeginAccessInst>(base.getBaseAddress());
     if (bai->getAccessKind() == SILAccessKind::Init ||
@@ -2150,6 +2143,7 @@ static MoveConstraint getMoveConstraint(SILValue addr) {
     // Conservatively reject for now.
     return MoveConstraint::Illegal;
   }
+  llvm_unreachable("covered switch");
 }
 
 // Returns true if we emitted a diagnostic and handled the single block
@@ -2206,7 +2200,7 @@ bool ConsumeOperatorCopyableAddressesChecker::performSingleBasicBlockAnalysis(
         undefBuilder.setCurrentDebugScope(addressDebugInst->getDebugScope());
         undefBuilder.createDebugValue(
             addressDebugInst->getLoc(), SILUndef::get(address), *varInfo,
-            DontPoisonRefs, UsesMoveableValueDebugInfo);
+            UsesMoveableValueDebugInfo);
       }
       addressDebugInst.markAsMoved();
     }
@@ -2323,7 +2317,7 @@ bool ConsumeOperatorCopyableAddressesChecker::performSingleBasicBlockAnalysis(
           undefBuilder.setCurrentDebugScope(addressDebugInst->getDebugScope());
           undefBuilder.createDebugValue(
               addressDebugInst->getLoc(), SILUndef::get(address), *varInfo,
-              DontPoisonRefs, UsesMoveableValueDebugInfo);
+              UsesMoveableValueDebugInfo);
         }
         {
           // Make sure at the reinit point to create a new debug value after the
@@ -2332,7 +2326,7 @@ bool ConsumeOperatorCopyableAddressesChecker::performSingleBasicBlockAnalysis(
           SILBuilderWithScope reinitBuilder(next);
           reinitBuilder.setCurrentDebugScope(addressDebugInst->getDebugScope());
           reinitBuilder.createDebugValue(addressDebugInst->getLoc(), address,
-                                         *varInfo, DontPoisonRefs,
+                                         *varInfo,
                                          UsesMoveableValueDebugInfo);
         }
       }
@@ -2373,7 +2367,7 @@ bool ConsumeOperatorCopyableAddressesChecker::performSingleBasicBlockAnalysis(
         undefBuilder.setCurrentDebugScope(addressDebugInst->getDebugScope());
         undefBuilder.createDebugValue(
             addressDebugInst->getLoc(), SILUndef::get(address), *varInfo,
-            DontPoisonRefs, UsesMoveableValueDebugInfo);
+            UsesMoveableValueDebugInfo);
       }
       addressDebugInst.markAsMoved();
     }
@@ -2582,7 +2576,7 @@ class ConsumeOperatorCopyableAddressesCheckerPass
     if (getFunction()->wasDeserializedCanonical())
       return;
 
-    assert(fn->getModule().getStage() == SILStage::Raw &&
+    assert(fn->getModule().getStageFloor() == SILStage::Raw &&
            "Should only run on Raw SIL");
 
     llvm::SmallSetVector<SILValue, 32> addressesToCheck;

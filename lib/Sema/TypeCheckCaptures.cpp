@@ -15,22 +15,25 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "TypeCheckConcurrency.h"
 #include "TypeChecker.h"
 #include "TypeCheckObjC.h"
-#include "swift/AST/ASTVisitor.h"
 #include "swift/AST/ASTWalker.h"
 #include "swift/AST/Decl.h"
-#include "swift/AST/Initializer.h"
+#include "swift/AST/Expr.h"
 #include "swift/AST/ForeignErrorConvention.h"
 #include "swift/AST/GenericSignature.h"
+#include "swift/AST/Initializer.h"
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/PrettyStackTrace.h"
 #include "swift/AST/SourceFile.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/AST/TypeWalker.h"
+#include "swift/AST/Types.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/Defer.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/Support/Casting.h"
 using namespace swift;
 
 namespace {
@@ -58,6 +61,13 @@ class FindCapturedVars : public ASTWalker {
   SmallVector<CapturedType, 4> CapturedTypes;
   llvm::SmallDenseMap<CanType, unsigned, 4> CapturedTypeEntryNumber;
 
+  /// The values that have consuming uses in the closure.
+  llvm::SmallPtrSet<ValueDecl *, 1> ConsumedValues;
+
+  /// The values whose consumed captures were diagnosed because this closure
+  /// can't own them.
+  llvm::SmallPtrSet<ValueDecl *, 1> DiagnosedOwnedCaptures;
+
   SourceLoc GenericParamCaptureLoc;
   SourceLoc DynamicSelfCaptureLoc;
   DynamicSelfType *DynamicSelf = nullptr;
@@ -65,16 +75,25 @@ class FindCapturedVars : public ASTWalker {
   SourceLoc CaptureLoc;
   DeclContext *CurDC;
   bool NoEscape, ObjC;
+  /// Whether calling this function consumes it, which lets its body consume
+  /// captures.
+  bool IsCallConsuming;
+  /// Whether this function can be destroyed without running, which is true
+  /// for every function except an exactly-once closure.
+  bool IsDeinitable;
   bool HasGenericParamCaptures;
+  bool HasUsesOfCurrentIsolation = false;
+  // True if needs to capture the surrounding context's isolation
+  bool NeedsImplicitIsolationCapture = false;
 
 public:
-  FindCapturedVars(SourceLoc CaptureLoc,
-                   DeclContext *CurDC,
-                   bool NoEscape,
-                   bool ObjC,
-                   bool IsGenericFunction)
+  FindCapturedVars(SourceLoc CaptureLoc, DeclContext *CurDC, bool NoEscape,
+                   bool ObjC, bool IsGenericFunction, bool IsCallConsuming,
+                   bool IsDeinitable = true)
       : Context(CurDC->getASTContext()), CaptureLoc(CaptureLoc), CurDC(CurDC),
-        NoEscape(NoEscape), ObjC(ObjC), HasGenericParamCaptures(IsGenericFunction) {}
+        NoEscape(NoEscape), ObjC(ObjC), IsCallConsuming(IsCallConsuming),
+        IsDeinitable(IsDeinitable), HasGenericParamCaptures(IsGenericFunction) {
+  }
 
   CaptureInfo getCaptureInfo() const {
     DynamicSelfType *dynamicSelfToRecord = nullptr;
@@ -85,10 +104,23 @@ public:
         dynamicSelfToRecord = DynamicSelf;
     }
 
-    return CaptureInfo(Context, Captures, dynamicSelfToRecord,
-                       OpaqueValue, HasGenericParamCaptures,
-                       CapturedEnvironments.getArrayRef(),
+    OptionSet<CaptureInfo::Flags> flags;
+    if (HasGenericParamCaptures)
+      flags |= CaptureInfo::Flags::HasGenericParamCaptures;
+    if (NeedsImplicitIsolationCapture)
+      flags |= CaptureInfo::Flags::NeedsImplicitIsolationCapture;
+
+    return CaptureInfo(Context, Captures, dynamicSelfToRecord, OpaqueValue,
+                       flags, CapturedEnvironments.getArrayRef(),
                        CapturedTypes);
+  }
+
+  bool hasUsesOfCurrentIsolation() const {
+    return HasUsesOfCurrentIsolation;
+  }
+
+  void setNeedsImplicitIsolationCapture() {
+    NeedsImplicitIsolationCapture = true;
   }
 
   bool hasGenericParamCaptures() const {
@@ -244,9 +276,14 @@ public:
       // then the result is escaping.
       auto existing = Captures[entryNumber-1];
       unsigned flags = existing.getFlags() & capture.getFlags();
+      // One consuming use makes the capture consuming.
+      if (existing.isConsumed() || capture.isConsumed())
+        flags |= CapturedValue::IsConsumed;
       capture = CapturedValue(VD, flags, existing.getLoc());
       Captures[entryNumber-1] = capture;
     }
+
+    checkOwnedCapture(capture);
 
     // Visit the type of the capture, if it isn't a class reference, since
     // we'd need the metadata to do so.
@@ -401,17 +438,64 @@ public:
                                       : AccessKind::Read,
               CurDC->getParentModule(), CurDC->getResilienceExpansion()))
         Flags |= CapturedValue::IsDirect;
+
+      if (IsCallConsuming && var->isSendingCapture())
+        Flags |= CapturedValue::IsSending;
     }
 
     // If the closure is noescape, then we can capture the decl as noescape.
     if (NoEscape)
       Flags |= CapturedValue::IsNoEscape;
 
+    if (IsCallConsuming && ConsumedValues.count(D) && canOwnCapture(D))
+      Flags |= CapturedValue::IsConsumed;
+
     addCapture(CapturedValue(D, Flags, DRE->getStartLoc()));
+
+    // Check is the local function captures and isolated parameter, and if so
+    // propagate it up.
+    if (auto *F = dyn_cast<FuncDecl>(D)) {
+      auto isolation = getActorIsolation(F);
+
+      if (isolation.isActorInstanceIsolated() &&
+          isolation.isActorInstanceForCapture()) {
+        addCapture(CapturedValue(isolation.getActorInstance(), Flags,
+                                 DRE->getStartLoc()));
+      }
+    }
+
     return Action::SkipNode(DRE);
   }
 
+  /// A closure owns the captures that it consumes, and destroying a closure
+  /// destroys what it owns. Therefore a closure that can be destroyed without
+  /// running can't own a non-Deinitable value.
+  void checkOwnedCapture(const CapturedValue &capture) {
+    if (!IsDeinitable || !capture.isConsumed())
+      return;
+
+    // Capture list entries are diagnosed where they're declared.
+    auto *var = dyn_cast_or_null<VarDecl>(capture.getDecl());
+    if (!var || !var->hasInterfaceType() || var->isCaptureList())
+      return;
+
+    auto type = var->getTypeInContext();
+    if (type->hasError() || type->isDeinitable())
+      return;
+
+    if (DiagnosedOwnedCaptures.insert(var).second) {
+      Context.Diags.diagnose(capture.getLoc(),
+                             diag::deinitable_closure_nondeinitable_capture,
+                             /*captureList=*/0, var, type);
+    }
+  }
+
   void propagateCaptures(CaptureInfo captureInfo, SourceLoc loc) {
+    // E.g. an async defer that captures the actor it must execute on,
+    // necessarily also will use it.
+    if (captureInfo.needsImplicitIsolationCapture())
+      HasUsesOfCurrentIsolation = true;
+
     for (auto capture : captureInfo.getCaptures()) {
       // If the decl was captured from us, it isn't captured *by* us.
       if (capture.getDecl() &&
@@ -435,6 +519,13 @@ public:
       // escaping, even if they are coming from an inner noescape closure.
       if (!NoEscape)
         Flags &= ~CapturedValue::IsNoEscape;
+
+      if (!IsCallConsuming) {
+        // Regular closures cannot consume their captures.
+        Flags &= ~CapturedValue::IsConsumed;
+        // ... or have `sending` captures.
+        Flags &= ~CapturedValue::IsSending;
+      }
 
       addCapture(capture.mergeFlags(Flags));
     }
@@ -475,6 +566,18 @@ public:
     // the local type itself.
     if (isa<NominalTypeDecl>(D))
       return Action::SkipNode();
+
+    if (IsCallConsuming) {
+      if (auto *PBD = dyn_cast<PatternBindingDecl>(D)) {
+        auto *var = PBD->getSingleVar();
+        if (var && var->hasStorage()) {
+          if (auto *init = var->getParentExecutableInitializer()) {
+            if (auto *V = getReferencedConsumableValue(init))
+              recordConsumingUse(V);
+          }
+        }
+      }
+    }
 
     return Action::Continue();
   }
@@ -633,10 +736,224 @@ public:
     return true;
   }
 
+  void recordConsumingUse(ValueDecl *V) {
+    ASSERT(V);
+    ConsumedValues.insert(V);
+  }
+
+  ValueDecl *getReferencedConsumableValue(Expr *E) {
+    if (!E)
+      return nullptr;
+
+    E = E->getSemanticsProvidingExpr();
+    if (auto *L = dyn_cast<LoadExpr>(E))
+      return getReferencedConsumableValue(L->getSubExpr());
+
+    if (auto *erasure = dyn_cast<ErasureExpr>(E))
+      return getReferencedConsumableValue(erasure->getSubExpr());
+
+    if (auto *FCE = dyn_cast<FunctionConversionExpr>(E))
+      return getReferencedConsumableValue(FCE->getSubExpr());
+
+    auto *DRE = dyn_cast<DeclRefExpr>(E);
+    if (!DRE)
+      return nullptr;
+
+    auto ref = DRE->getDeclRef();
+    if (!ref)
+      return nullptr;
+
+    auto type = DRE->getType()->getWithoutSpecifierType();
+    if (!type->isNoncopyable())
+      return nullptr;
+
+    ValueDecl *V = ref.getDecl();
+    if (auto *param = dyn_cast<ParamDecl>(V)) {
+      if (param->getLoweredOwnership() == LoweredOwnership::Shared)
+        return nullptr;
+    }
+
+    return V;
+  }
+
+  /// Returns true if this closure can own the noncopyable value \p D that it
+  /// captures, and so consume it.
+  bool canOwnCapture(ValueDecl *D) const {
+    auto *var = dyn_cast<VarDecl>(D);
+    if (!var)
+      return true;
+
+    // A binding of a noncopyable value that only needs a borrow of the match
+    // is a borrow of the value.
+    if (var->getBindingOwnership() == LoweredOwnership::Shared)
+      return false;
+
+    return var->supportsMutation() ||
+           getOwningContext(var) == var->getDeclContext();
+  }
+
+  /// Returns the context that owns \p var for the purposes of capturing it in
+  /// the current closure. If there is a closure or function between this
+  /// closure and the declaration of \p var that can run more than once, it
+  /// owns the capture. Otherwise, the original context that declares \p var
+  /// owns it. For example:
+  ///
+  /// \code
+  ///   func f() {
+  ///     let x = NC()
+  ///     let g = {
+  ///       let _ = { @callable(once) in x } // owner of `x`: `g`
+  ///     }
+  ///     let h = { @callable(once) in
+  ///       let _ = { @callable(once) in x } // owner of `x`: `f`
+  ///     }
+  ///   }
+  /// \endcode
+  DeclContext *getOwningContext(VarDecl *var) const {
+    auto *varDC = var->getDeclContext();
+    if (!varDC->isLocalContext())
+      return varDC;
+
+    for (auto *dc = CurDC->getParent(); dc && dc != varDC;
+         dc = dc->getParent()) {
+      // A closure whose call consumes it owns its captures and can give them
+      // away. Any other closure or function can run more than once.
+      if (auto *closure = dyn_cast<AbstractClosureExpr>(dc)) {
+        if (!closure->isCallConsuming())
+          return closure;
+      } else if (isa<AbstractFunctionDecl>(dc)) {
+        return dc;
+      }
+    }
+    return varDC;
+  }
+
+  /// Returns true if the representation of a value of \p type depends on
+  /// abstraction, as that of a function or a metatype does, possibly as an
+  /// element of a tuple or the payload of an optional.
+  static bool hasAbstractionDependentRepresentation(Type type) {
+    type = type->getWithoutSpecifierType();
+    if (auto objectType = type->getOptionalObjectType())
+      return hasAbstractionDependentRepresentation(objectType);
+    if (auto *tuple = type->getAs<TupleType>()) {
+      return llvm::any_of(tuple->getElementTypes(), [](Type elementType) {
+        return hasAbstractionDependentRepresentation(elementType);
+      });
+    }
+    return type->is<AnyFunctionType>() || type->is<AnyMetatypeType>();
+  }
+
+  /// Returns true if \p type is a COM existential, possibly as the payload of
+  /// an optional.
+  static bool isCOMExistential(Type type) {
+    return type->getWithoutSpecifierType()
+        ->lookThroughAllOptionalTypes()
+        ->isCOMExistentialType();
+  }
+
+  /// Returns true if \p cast is an `is` check that only borrows its operand.
+  /// SILGen lowers an `is` check of a value to a type test that reads it in
+  /// place, unless a COM existential is involved or the value's
+  /// representation depends on abstraction (see emitIsa() and
+  /// canUseTypeTestForIsa()).
+  static bool isBorrowingIsCheck(ExplicitCastExpr *cast) {
+    auto *isExpr = dyn_cast<IsExpr>(cast);
+    if (!isExpr || isExpr->getCastKind() != CheckedCastKind::ValueCast)
+      return false;
+
+    auto type = cast->getSubExpr()->getType();
+    auto castType = isExpr->getCastType();
+    if (!type || !castType)
+      return false;
+
+    return !isCOMExistential(type) && !isCOMExistential(castType) &&
+           !hasAbstractionDependentRepresentation(type);
+  }
+
+  /// Check whether the given expression represents a consuming use of some
+  /// non-Copyable value and record the value as "consumed" by the closure.
+  ///
+  /// Consuming uses of non-Copyable values include - use of `consume` operator,
+  /// appearing on right-hand side of an assignment, passing it to `consuming`
+  /// parameter, calling a `consuming` method. For more details see SE-0390.
+  void recordConsumedValues(Expr *E) {
+    // `consume x`
+    if (auto *consume = dyn_cast<ConsumeExpr>(E)) {
+      if (auto *V = getReferencedConsumableValue(consume->getSubExpr()))
+        recordConsumingUse(V);
+    }
+
+    // assignments - `... = x`
+    if (auto *assignment = dyn_cast<AssignExpr>(E)) {
+      if (auto *V = getReferencedConsumableValue(assignment->getSrc()))
+        recordConsumingUse(V);
+    }
+
+    // consuming get/set
+    if (auto *memberRef = dyn_cast<MemberRefExpr>(E)) {
+      auto member = memberRef->getMember();
+      auto *property = dyn_cast<VarDecl>(member.getDecl());
+      if (property && !property->hasStorage()) {
+        auto *assignment = dyn_cast_or_null<AssignExpr>(Parent.getAsExpr());
+        auto accessorKind = assignment && assignment->getDest() == memberRef
+                                ? AccessorKind::Set
+                                : AccessorKind::Get;
+
+        auto *accessor = property->getAccessor(accessorKind);
+        if (accessor && accessor->getAttrs().hasAttribute<ConsumingAttr>()) {
+          if (auto *base = getReferencedConsumableValue(memberRef->getBase()))
+            recordConsumingUse(base);
+        }
+      }
+    }
+
+    // Casts are consuming operations, except for most `is` checks.
+    if (auto *cast = dyn_cast<ExplicitCastExpr>(E);
+        cast && !isBorrowingIsCheck(cast)) {
+      if (auto *V = getReferencedConsumableValue(cast->getSubExpr()))
+        recordConsumingUse(V);
+    }
+
+    // - calling at-most-once value
+    // - passing a value to a `consuming` parameter
+    // - calling a `consuming` method ("self" is consumed).
+    if (auto *callSite = dyn_cast<ApplyExpr>(E)) {
+      auto fnTy = callSite->getFn()->getType()->castTo<FunctionType>();
+
+      bool isInitializer = false;
+      if (auto *callee =
+              callSite->getCalledValue(/*skipFunctionConversions=*/true)) {
+        if (fnTy->isCallConsuming())
+          recordConsumingUse(callee);
+
+        isInitializer = isa<ConstructorDecl>(callee);
+      }
+
+      auto *arguments = callSite->getArgs();
+      for (unsigned i : indices(fnTy->getParams())) {
+        const auto &param = fnTy->getParams()[i];
+
+        // Parameter either has to be explicitly `consuming` or,
+        // if this is a call to initializer - not explicitly `borrowing`.
+        if (!(param.isOwned() ||
+              (isInitializer &&
+               param.getParameterFlags().getOwnershipSpecifier() !=
+                   ParamSpecifier::Borrowing)))
+          continue;
+
+        if (auto *V = getReferencedConsumableValue(arguments->getExpr(i)))
+          recordConsumingUse(V);
+      }
+    }
+  }
+
   PreWalkResult<Expr *> walkToExprPre(Expr *E) override {
     if (usesTypeMetadataOfFormalType(E)) {
       checkType(E->getType(), E->getLoc());
     }
+
+    if (IsCallConsuming)
+      recordConsumedValues(E);
 
     // Some kinds of expression don't really evaluate their subexpression,
     // so we don't need to traverse.
@@ -693,6 +1010,31 @@ public:
       checkType(typeValue->getParamType(), E->getLoc());
     }
 
+    // Record that we saw an #isolation expression that hasn't been filled in.
+    if (auto currentIsolation = dyn_cast<CurrentContextIsolationExpr>(E)) {
+      if (!currentIsolation->getActor())
+        HasUsesOfCurrentIsolation = true;
+    }
+
+    // Record that we saw an apply of a function with caller isolation.
+    if (auto apply = dyn_cast<ApplyExpr>(E)) {
+      if (auto type = apply->getFn()->getType()) {
+        if (auto fnType = type->getAs<AnyFunctionType>();
+            fnType && fnType->getIsolation().isNonisolatedNonsending()) {
+          HasUsesOfCurrentIsolation = true;
+        }
+      }
+    }
+
+    // Look into caller-side default arguments.
+    if (auto defArg = dyn_cast<DefaultArgumentExpr>(E)) {
+      if (defArg->isCallerSide()) {
+        if (auto callerSideExpr = defArg->getCallerSideDefaultExpr()) {
+          callerSideExpr->walk(*this);
+        }
+      }
+    }
+
     return Action::Continue(E);
   }
 
@@ -712,7 +1054,7 @@ public:
   PreWalkResult<Stmt *> walkToStmtPre(Stmt *S) override {
     if (auto *forEachStmt = dyn_cast<ForEachStmt>(S)) {
       if (auto *expansion =
-              dyn_cast<PackExpansionExpr>(forEachStmt->getParsedSequence())) {
+              dyn_cast<PackExpansionExpr>(forEachStmt->getSequence())) {
         if (auto *env = expansion->getGenericEnvironment()) {
           // Remember this generic environment, so that it remains on the
           // visited stack until the end of the for .. in loop.
@@ -722,13 +1064,22 @@ public:
       }
     }
 
+    // `return` of a non-Copyable value is a consuming use.
+    if (IsCallConsuming && isa<ReturnStmt>(S)) {
+      auto *returnStmt = cast<ReturnStmt>(S);
+      if (returnStmt->hasResult()) {
+        if (auto *V = getReferencedConsumableValue(returnStmt->getResult()))
+          recordConsumingUse(V);
+      }
+    }
+
     return Action::Continue(S);
   }
 
   PostWalkResult<Stmt *> walkToStmtPost(Stmt *S) override {
     if (auto *forEachStmt = dyn_cast<ForEachStmt>(S)) {
       if (auto *expansion =
-              dyn_cast<PackExpansionExpr>(forEachStmt->getParsedSequence())) {
+              dyn_cast<PackExpansionExpr>(forEachStmt->getSequence())) {
         if (auto *env = expansion->getGenericEnvironment()) {
           assert(VisitingForEachEnv.back() == env);
           (void) env;
@@ -744,15 +1095,52 @@ public:
 
 } // end anonymous namespace
 
+/// Given that a local function inherits the isolation of its context,
+/// whether it needs to capture the actor it is isolated to
+static bool shouldLocalFuncCaptureIsolation(AbstractFunctionDecl *AFD,
+                                            bool hasUsesOfCurrentIsolation) {
+  // Force capture if we have uses of the isolation in the function body.
+  if (hasUsesOfCurrentIsolation)
+    return true;
+
+  // We only *need* to force a capture of the isolation in an async function
+  // (in which case it's needed for executor switching) or if we're in the
+  // mode that forces an executor check in all synchronous functions. But
+  // it's a simpler rule if we just do it unconditionally.
+
+  // However, don't do it for the implicit functions that represent defer
+  // bodies, where it is both unnecessary and likely to lead to bad diagnostics.
+  // We already suppress the executor check in defer bodies.
+  if (auto FD = dyn_cast<FuncDecl>(AFD))
+    if (FD->isDeferBody() && !FD->isAsync())
+      return false;
+
+  return true;
+}
+
+/// Given that a local function is isolated to the given var, should we
+/// force a capture of the var?
+static bool shouldCaptureIsolationInLocalFunc(AbstractFunctionDecl *AFD,
+                                              ParamDecl *var,
+                                              bool hasUsesOfCurrentIsolation) {
+  // Don't try to capture an isolated parameter of the function itself.
+  if (var->getDeclContext() == AFD)
+    return false;
+
+  return shouldLocalFuncCaptureIsolation(AFD, hasUsesOfCurrentIsolation);
+}
+
 CaptureInfo CaptureInfoRequest::evaluate(Evaluator &evaluator,
                                          AbstractFunctionDecl *AFD) const {
   auto type = AFD->getInterfaceType();
   if (type->is<ErrorType>())
     return CaptureInfo::empty();
 
-  bool isNoEscape = type->castTo<AnyFunctionType>()->isNoEscape();
-  FindCapturedVars finder(AFD->getLoc(), AFD, isNoEscape,
-                          AFD->isObjC(), AFD->isGeneric());
+  auto fnType = type->castTo<AnyFunctionType>();
+  bool isNoEscape = fnType->isNoEscape();
+  FindCapturedVars finder(AFD->getLoc(), AFD, isNoEscape, AFD->isObjC(),
+                          AFD->hasGenericParamList(),
+                          fnType->isCallConsuming());
 
   if (auto *body = AFD->getTypecheckedBody())
     body->walk(finder);
@@ -761,16 +1149,27 @@ CaptureInfo CaptureInfoRequest::evaluate(Evaluator &evaluator,
     finder.checkType(type, AFD->getLoc());
   }
 
-  if (AFD->isLocalCapture()) {
+  if (isDeferInClosureContext(AFD)) {
+    // A defer in a closure inherits the isolation of the closure. That
+    // isolation is not known yet: it is determined from the captures of the
+    // closure, which include the captures of the defer, and asking for the
+    // isolation of the defer here would also use, and cache, a stale one. So
+    // the isolated parameter is not captured here. Instead, record that it is
+    // needed, using the same rule as for other local functions, see
+    // shouldLocalFuncCaptureIsolation, and add the capture when the captures
+    // are lowered. This is the same as what is done for closures that always
+    // inherit the actor context, see TypeConverter::getLoweredLocalCaptures
+    if (shouldLocalFuncCaptureIsolation(AFD,
+                                        finder.hasUsesOfCurrentIsolation()))
+      finder.setNeedsImplicitIsolationCapture();
+  } else if (AFD->isLocalCapture()) {
     // If a local function inherits isolation from the enclosing context,
     // make sure we capture the isolated parameter, if we haven't already.
     auto actorIsolation = getActorIsolation(AFD);
     if (actorIsolation.getKind() == ActorIsolation::ActorInstance) {
       if (auto *var = actorIsolation.getActorInstance()) {
-        assert(isa<ParamDecl>(var));
-        // Don't capture anything if the isolation parameter is a parameter
-        // of the local function.
-        if (var->getDeclContext() != AFD)
+        if (shouldCaptureIsolationInLocalFunc(AFD, cast<ParamDecl>(var),
+                                              finder.hasUsesOfCurrentIsolation()))
           finder.addCapture(CapturedValue(var, 0, AFD->getLoc()));
       }
     }
@@ -817,9 +1216,12 @@ void TypeChecker::computeCaptures(AbstractClosureExpr *ACE) {
     return;
   }
 
-  bool isNoEscape = type->castTo<FunctionType>()->isNoEscape();
+  auto fnType = type->castTo<FunctionType>();
+  bool isNoEscape = fnType->isNoEscape();
   FindCapturedVars finder(ACE->getLoc(), ACE, isNoEscape,
-                          /*isObjC=*/false, /*isGeneric=*/false);
+                          /*isObjC=*/false, /*isGeneric=*/false,
+                          fnType->isCallConsuming(),
+                          !fnType->isNondeinitable());
   body->walk(finder);
 
   finder.checkType(type, ACE->getLoc());
@@ -839,11 +1241,15 @@ CaptureInfo ParamCaptureInfoRequest::evaluate(Evaluator &evaluator,
   // A generic function always captures outer generic parameters.
   bool isGeneric = DC->isInnermostContextGeneric();
 
-  FindCapturedVars finder(E->getLoc(),
-                          DC,
+  bool isCallConsuming = false;
+  if (auto *closure = dyn_cast<AbstractClosureExpr>(E)) {
+    isCallConsuming = closure->isCallConsuming();
+  }
+
+  FindCapturedVars finder(E->getLoc(), DC,
                           /*isNoEscape=*/false,
                           /*isObjC=*/false,
-                          /*IsGeneric*/isGeneric);
+                          /*IsGeneric*/ isGeneric, isCallConsuming);
   E->walk(finder);
 
   if (!DC->getParent()->isLocalContext() &&
@@ -871,7 +1277,8 @@ CaptureInfo PatternBindingCaptureInfoRequest::evaluate(Evaluator &evaluator,
   FindCapturedVars finder(init->getLoc(), DC,
                           /*NoEscape=*/false,
                           /*ObjC=*/false,
-                          /*IsGenericFunction*/ false);
+                          /*IsGenericFunction*/ false,
+                          /*IsCallConsuming=*/false);
   init->walk(finder);
 
   auto &ctx = DC->getASTContext();

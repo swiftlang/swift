@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -Xllvm -sil-print-types -emit-silgen-ossa -o /dev/null -sil-verify-all -enable-sil-opaque-values -parse-stdlib -module-name Swift %s
 // RUN: %target-swift-frontend -Xllvm -sil-print-types -emit-silgen -parse-stdlib -module-name Swift %s | %FileCheck %s
 
 @_marker protocol Copyable {}
@@ -24,8 +25,8 @@ struct NC: ~Copyable {
     mutating func m() {}
     consuming func c() {}
 
-    consuming func c2() -> NC { c2() } // expected-warning{{}}
-    consuming func c3() -> NCAO { c3() } // expected-warning{{}}
+    consuming func c2() -> NC { c2() }
+    consuming func c3() -> NCAO { c3() }
 }
 
 struct NCAO: ~Copyable {
@@ -35,8 +36,8 @@ struct NCAO: ~Copyable {
     mutating func m() {}
     consuming func c() {}
 
-    consuming func c2() -> NC { c2() } // expected-warning{{}}
-    consuming func c3() -> NCAO { c3() } // expected-warning{{}}
+    consuming func c2() -> NC { c2() }
+    consuming func c3() -> NCAO { c3() }
 }
 
 struct NCPair: ~Copyable {
@@ -76,7 +77,7 @@ func consumingSwitchSubject3(ncp: consuming NCPair) {
     // CHECK:   [[FIELD_ACCESS:%.*]] = begin_access [deinit] [static] [no_nested_conflict] [[FIELD]]
     // CHECK:   cond_br {{.*}}, [[SOME_BB:bb[0-9]+]], [[NONE_BB:bb[0-9]+]]
     // CHECK: [[SOME_BB]]:
-    // CHECK:   [[PAYLOAD_ADDR:%.*]] = unchecked_take_enum_data_addr [[FIELD_ACCESS]]
+    // CHECK:   [[PAYLOAD_ADDR:%.*]] = unchecked_inplace_enum_data_addr [[FIELD_ACCESS]]
     // CHECK:   [[PAYLOAD:%.*]] = load [take] [[PAYLOAD_ADDR]]
     // CHECK:   apply {{.*}}({{.*}}, [[PAYLOAD]]) : ${{.*}} (@owned NC)
     // CHECK-NOT: destroy_addr

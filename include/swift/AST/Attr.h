@@ -16,6 +16,7 @@
 
 #ifndef SWIFT_ATTR_H
 #define SWIFT_ATTR_H
+#include "swift/ABI/InvertibleProtocols.h"
 #include "swift/AST/ASTAllocated.h"
 #include "swift/AST/AttrKind.h"
 #include "swift/AST/AutoDiff.h"
@@ -23,12 +24,15 @@
 #include "swift/AST/AvailabilityRange.h"
 #include "swift/AST/ConcreteDeclRef.h"
 #include "swift/AST/DeclNameLoc.h"
+#include "swift/AST/DiagnosticGroups.h"
+#include "swift/AST/ExportKind.h"
 #include "swift/AST/Identifier.h"
 #include "swift/AST/KnownProtocols.h"
 #include "swift/AST/LifetimeDependence.h"
 #include "swift/AST/MacroDeclaration.h"
 #include "swift/AST/Ownership.h"
 #include "swift/AST/PlatformKindUtils.h"
+#include "swift/AST/ScopeRestrictions.h"
 #include "swift/AST/StorageImpl.h"
 #include "swift/Basic/Debug.h"
 #include "swift/Basic/EnumTraits.h"
@@ -39,11 +43,12 @@
 #include "swift/Basic/Range.h"
 #include "swift/Basic/STLExtras.h"
 #include "swift/Basic/SourceLoc.h"
-#include "swift/Basic/UUID.h"
 #include "swift/Basic/Version.h"
+#include "swift/Basic/WarningGroupBehavior.h"
 #include "llvm/ADT/DenseMapInfo.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/TinyPtrVector.h"
 #include "llvm/ADT/bit.h"
 #include "llvm/ADT/iterator_range.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -67,7 +72,9 @@ class CustomAttributeInitializer;
 class GenericFunctionType;
 class LazyConformanceLoader;
 class LazyMemberLoader;
+class MacroDecl;
 class ModuleDecl;
+class NominalTypeDecl;
 class PatternBindingInitializer;
 class TrailingWhereClause;
 class TypeExpr;
@@ -136,6 +143,11 @@ enum : unsigned {
       InheritActorContextModifier::Last_InheritActorContextKind))
 };
 
+enum : unsigned {
+  NumNonexhaustiveModeBits = countBitsUsed(
+      static_cast<unsigned>(NonexhaustiveMode::Last_NonexhaustiveMode))
+};
+
 enum : unsigned { NumDeclAttrKindBits = countBitsUsed(NumDeclAttrKinds - 1) };
 
 enum : unsigned { NumTypeAttrKindBits = countBitsUsed(NumTypeAttrKinds - 1) };
@@ -180,7 +192,6 @@ protected:
     );
 
     SWIFT_INLINE_BITFIELD_FULL(AlignmentAttr, DeclAttribute, 32,
-      : NumPadBits,
       // The alignment value.
       Value : 32
     );
@@ -249,8 +260,10 @@ protected:
       kind : NumExternKindBits
     );
 
-    SWIFT_INLINE_BITFIELD(SynthesizedProtocolAttr, DeclAttribute, 1,
-      isUnchecked : 1
+    SWIFT_INLINE_BITFIELD(SynthesizedProtocolAttr, DeclAttribute, 3,
+      isUnchecked : 1,
+      isSuppressed: 1,
+      isFromConformsTo : 1
     );
 
     SWIFT_INLINE_BITFIELD(ObjCImplementationAttr, DeclAttribute, 3,
@@ -268,7 +281,6 @@ protected:
     );
 
     SWIFT_INLINE_BITFIELD_FULL(AllowFeatureSuppressionAttr, DeclAttribute, 1+31,
-      : NumPadBits,
       Inverted : 1,
 
       NumFeatures : 31
@@ -276,6 +288,18 @@ protected:
 
     SWIFT_INLINE_BITFIELD(LifetimeAttr, DeclAttribute, 1,
       isUnderscored : 1
+    );
+
+    SWIFT_INLINE_BITFIELD(NonexhaustiveAttr, DeclAttribute, NumNonexhaustiveModeBits,
+      mode : NumNonexhaustiveModeBits
+    );
+
+    SWIFT_INLINE_BITFIELD(CArrayProjectionAttr, DeclAttribute, 2,
+      projection : 2
+    );
+
+    SWIFT_INLINE_BITFIELD(COMAttr, DeclAttribute, 3,
+      threading : 3
     );
   } Bits;
   // clang-format on
@@ -609,6 +633,9 @@ public:
                                      DeclAttrKind kind, SourceLoc atLoc,
                                      SourceLoc attrLoc);
 
+  /// Attaches the attribute to the given declaration.
+  void attachToDecl(Decl *D);
+
   /// Create a copy of this attribute.
   DeclAttribute *clone(ASTContext &ctx) const;
 
@@ -619,6 +646,11 @@ public:
   /// would have the same effect on \p attachedTo were they attached to it. A
   /// clone should always be equivalent to the original.
   bool isEquivalent(const DeclAttribute *other, Decl *attachedTo) const;
+
+private:
+  void attachToDeclImpl(Decl *D) {
+    // Most attributes don't need any custom logic for this.
+  }
 };
 
 #define UNIMPLEMENTED_CLONE(AttrType)    \
@@ -695,18 +727,21 @@ public:
   }
 };
 
-/// Defines the @_section attribute.
+/// Defines the @section attribute.
 class SectionAttr : public DeclAttribute {
 public:
-  SectionAttr(StringRef Name, SourceLoc AtLoc, SourceRange Range, bool Implicit)
+  SectionAttr(std::optional<StringRef> Name, SourceLoc AtLoc, SourceRange Range,
+              bool Implicit)
       : DeclAttribute(DeclAttrKind::Section, AtLoc, Range, Implicit),
         Name(Name) {}
 
-  SectionAttr(StringRef Name, bool Implicit)
+  SectionAttr(std::optional<StringRef> Name, bool Implicit)
     : SectionAttr(Name, SourceLoc(), SourceRange(), Implicit) {}
 
-  /// The section name.
-  const StringRef Name;
+  /// The section name, or std::nullopt if this represents @section(default).
+  const std::optional<StringRef> Name;
+
+  bool isDefault() const { return !Name.has_value(); }
 
   static bool classof(const DeclAttribute *DA) {
     return DA->getKind() == DeclAttrKind::Section;
@@ -754,6 +789,35 @@ public:
   }
 };
 
+/// Defines the @cxx attribute.
+class CxxDeclAttr : public DeclAttribute {
+public:
+  CxxDeclAttr(StringRef Name, SourceLoc AtLoc, SourceRange Range, bool Implicit)
+      : DeclAttribute(DeclAttrKind::CxxDecl, AtLoc, Range, Implicit),
+        Name(Name) {}
+
+  CxxDeclAttr(StringRef Name, bool Implicit)
+      : CxxDeclAttr(Name, SourceLoc(), SourceRange(), Implicit) {}
+
+  /// The C++ function name to match against (empty means use the base
+  /// identifier). This is the C++ source name the importer looks up, it is not
+  /// a mangled symbol. The emitted symbol comes from the matched C++
+  /// declaration's mangling.
+  const StringRef Name;
+
+  static bool classof(const DeclAttribute *DA) {
+    return DA->getKind() == DeclAttrKind::CxxDecl;
+  }
+
+  CxxDeclAttr *clone(ASTContext &ctx) const {
+    return new (ctx) CxxDeclAttr(Name, AtLoc, Range, isImplicit());
+  }
+
+  bool isEquivalent(const CxxDeclAttr *other, Decl *attachedTo) const {
+    return Name == other->Name;
+  }
+};
+
 /// Defines the @_semantics attribute.
 class SemanticsAttr : public DeclAttribute {
 public:
@@ -766,7 +830,10 @@ public:
   : SemanticsAttr(Value, SourceLoc(), SourceRange(), Implicit) {}
 
   /// The semantics tag value.
-  const StringRef Value;
+  ///
+  /// The type checker can refine this, e.g., by adding the inferred kind of an
+  /// OS version query function.
+  StringRef Value;
 
   static bool classof(const DeclAttribute *DA) {
     return DA->getKind() == DeclAttrKind::Semantics;
@@ -779,6 +846,97 @@ public:
   bool isEquivalent(const SemanticsAttr *other, Decl *attachedTo) const {
     return Value == other->Value;
   }
+};
+
+/// The `@_target` attribute, overriding the target CPU/features for functions.
+class TargetAttr : public DeclAttribute {
+public:
+  TargetAttr(StringRef Value, SourceLoc AtLoc, SourceRange Range,
+             bool Implicit)
+      : DeclAttribute(DeclAttrKind::Target, AtLoc, Range, Implicit),
+        Value(Value) {}
+
+  TargetAttr(StringRef Value, bool Implicit)
+      : TargetAttr(Value, SourceLoc(), SourceRange(), Implicit) {}
+
+  const StringRef Value;
+
+  static bool classof(const DeclAttribute *DA) {
+    return DA->getKind() == DeclAttrKind::Target;
+  }
+
+  TargetAttr *clone(ASTContext &ctx) const {
+    return new (ctx) TargetAttr(Value, AtLoc, Range, isImplicit());
+  }
+
+  bool isEquivalent(const TargetAttr *other, Decl *attachedTo) const {
+    return Value == other->Value;
+  }
+};
+
+/// The `@_tailAllocated(counts: property, types: T...)` attribute on a class
+/// whose instances are allocated with tail-allocated elements. It names the
+/// types of the tail-allocated elements, in the order they are allocated, and a
+/// property holding their counts (an `Int`, or a tuple of one `Int` per type),
+/// so that the deallocation can name the tail elements the allocation had.
+class TailAllocatedAttr final : public DeclAttribute {
+  /// The element types as written; empty if the attribute was deserialized.
+  ArrayRef<TypeRepr *> TypeReprs;
+  /// The resolved element types, cached by ResolveTailAllocatedTypesRequest or
+  /// set by deserialization.
+  MutableArrayRef<Type> Types;
+  Identifier CountsName;
+  SourceLoc CountsNameLoc;
+  /// Loads the counts property of a deserialized attribute.
+  LazyMemberLoader *Resolver = nullptr;
+  uint64_t ResolverContextData = 0;
+
+  friend class ResolveTailAllocatedTypesRequest;
+  friend class TailAllocatedCountsDeclRequest;
+
+  TailAllocatedAttr(Identifier countsName, SourceLoc countsNameLoc,
+                    ArrayRef<TypeRepr *> typeReprs, MutableArrayRef<Type> types,
+                    SourceLoc atLoc, SourceRange range, bool implicit)
+      : DeclAttribute(DeclAttrKind::TailAllocated, atLoc, range, implicit),
+        TypeReprs(typeReprs), Types(types), CountsName(countsName),
+        CountsNameLoc(countsNameLoc) {}
+
+public:
+  /// Create the attribute as written in source.
+  static TailAllocatedAttr *createParsed(ASTContext &ctx, SourceLoc atLoc,
+                                         SourceRange range,
+                                         Identifier countsName,
+                                         SourceLoc countsNameLoc,
+                                         ArrayRef<TypeRepr *> typeReprs);
+
+  /// Create a deserialized attribute, whose counts property is loaded lazily.
+  static TailAllocatedAttr *create(ASTContext &ctx, Identifier countsName,
+                                   ArrayRef<Type> types, bool implicit,
+                                   LazyMemberLoader *resolver,
+                                   uint64_t resolverContextData);
+
+  ArrayRef<TypeRepr *> getTypeReprs() const { return TypeReprs; }
+  /// The element types, or null types if they haven't been resolved.
+  ArrayRef<Type> getTypes() const { return Types; }
+
+  /// The element types resolved in the context of \p owner, the class this
+  /// attribute is attached to. A type that failed to resolve is an error type.
+  ArrayRef<Type> getResolvedTypes(ClassDecl *owner) const;
+
+  Identifier getCountsName() const { return CountsName; }
+  SourceLoc getCountsNameLoc() const { return CountsNameLoc; }
+
+  /// The counts property of \p owner, the class this attribute is attached to:
+  /// the instance property with that name in \p owner or a superclass.
+  VarDecl *getCountsDecl(ClassDecl *owner) const;
+
+  static bool classof(const DeclAttribute *DA) {
+    return DA->getKind() == DeclAttrKind::TailAllocated;
+  }
+
+  UNIMPLEMENTED_CLONE(TailAllocatedAttr)
+
+  bool isEquivalent(const TailAllocatedAttr *other, Decl *attachedTo) const;
 };
 
 /// Defines the @_alignment attribute.
@@ -874,6 +1032,9 @@ private:
   AvailabilityDomainOrIdentifier DomainOrIdentifier;
   const SourceLoc DomainLoc;
 
+  /// Location of the availability macro expanded to create this attribute.
+  SourceLoc MacroLoc;
+
   const StringRef Message;
   const StringRef Rename;
 
@@ -894,6 +1055,12 @@ public:
   }
 
   SourceLoc getDomainLoc() const { return DomainLoc; }
+
+  /// Returns the location of the availability macro that was expanded to create
+  /// this attribute, or an invalid location if the attribute did not come from
+  /// a `-define-availability` argument.
+  SourceLoc getMacroLoc() const { return MacroLoc; }
+  void setMacroLoc(SourceLoc loc) { MacroLoc = loc; }
 
   /// Returns the parsed version for `introduced:`.
   std::optional<llvm::VersionTuple> getRawIntroduced() const {
@@ -1089,7 +1256,7 @@ class ObjCAttr final : public DeclAttribute,
     unsigned length = 2;
     if (auto name = getName())
       length += name->getNumSelectorPieces();
-    return {getTrailingObjects<SourceLoc>(), length};
+    return getTrailingObjects(length);
   }
 
   /// Retrieve the trailing location information.
@@ -1098,7 +1265,7 @@ class ObjCAttr final : public DeclAttribute,
     unsigned length = 2;
     if (auto name = getName())
       length += name->getNumSelectorPieces();
-    return {getTrailingObjects<SourceLoc>(), length};
+    return getTrailingObjects(length);
   }
 
 public:
@@ -1244,19 +1411,22 @@ class DynamicReplacementAttr final
   friend class DynamicallyReplacedDeclRequest;
 
   DeclNameRef ReplacedFunctionName;
+  DeclNameLoc ReplacedFunctionNameLoc;
   LazyMemberLoader *Resolver = nullptr;
   uint64_t ResolverContextData;
 
   /// Create an @_dynamicReplacement(for:) attribute written in the source.
   DynamicReplacementAttr(SourceLoc atLoc, SourceRange baseRange,
                          DeclNameRef replacedFunctionName,
+                         DeclNameLoc replacedFunctionNameLoc,
                          SourceRange parenRange);
 
   DynamicReplacementAttr(DeclNameRef name, AbstractFunctionDecl *f)
       : DeclAttribute(DeclAttrKind::DynamicReplacement, SourceLoc(),
                       SourceRange(),
                       /*Implicit=*/false),
-        ReplacedFunctionName(name), Resolver(nullptr), ResolverContextData(0) {
+        ReplacedFunctionName(name), ReplacedFunctionNameLoc(),
+        Resolver(nullptr), ResolverContextData(0) {
     Bits.DynamicReplacementAttr.HasTrailingLocationInfo = false;
   }
 
@@ -1265,8 +1435,8 @@ class DynamicReplacementAttr final
       : DeclAttribute(DeclAttrKind::DynamicReplacement, SourceLoc(),
                       SourceRange(),
                       /*Implicit=*/false),
-        ReplacedFunctionName(name), Resolver(Resolver),
-        ResolverContextData(Data) {
+        ReplacedFunctionName(name), ReplacedFunctionNameLoc(),
+        Resolver(Resolver), ResolverContextData(Data) {
     Bits.DynamicReplacementAttr.HasTrailingLocationInfo = false;
   }
 
@@ -1274,20 +1444,21 @@ class DynamicReplacementAttr final
   MutableArrayRef<SourceLoc> getTrailingLocations() {
     assert(Bits.DynamicReplacementAttr.HasTrailingLocationInfo);
     unsigned length = 2;
-    return {getTrailingObjects<SourceLoc>(), length};
+    return getTrailingObjects(length);
   }
 
   /// Retrieve the trailing location information.
   ArrayRef<SourceLoc> getTrailingLocations() const {
     assert(Bits.DynamicReplacementAttr.HasTrailingLocationInfo);
     unsigned length = 2; // lParens, rParens
-    return {getTrailingObjects<SourceLoc>(), length};
+    return getTrailingObjects(length);
   }
 
 public:
   static DynamicReplacementAttr *
   create(ASTContext &Context, SourceLoc AtLoc, SourceLoc DynReplLoc,
-         SourceLoc LParenLoc, DeclNameRef replacedFunction, SourceLoc RParenLoc);
+         SourceLoc LParenLoc, DeclNameRef replacedFunction,
+         DeclNameLoc replacedFunctionNameLoc, SourceLoc RParenLoc);
 
   static DynamicReplacementAttr *create(ASTContext &ctx,
                                         DeclNameRef replacedFunction,
@@ -1300,6 +1471,10 @@ public:
 
   DeclNameRef getReplacedFunctionName() const {
     return ReplacedFunctionName;
+  }
+
+  DeclNameLoc getReplacedFunctionNameLoc() const {
+    return ReplacedFunctionNameLoc;
   }
 
   /// Retrieve the location of the opening parentheses, if there is one.
@@ -1471,8 +1646,7 @@ public:
   /// Note: A single SPI name per attribute is currently supported but this
   /// may change with the syntax change.
   ArrayRef<Identifier> getSPIGroups() const {
-    return { this->template getTrailingObjects<Identifier>(),
-             numSPIGroups };
+    return getTrailingObjects(numSPIGroups);
   }
 
   static bool classof(const DeclAttribute *DA) {
@@ -1568,6 +1742,37 @@ public:
 
   bool isEquivalent(const ExclusivityAttr *other, Decl *attachedTo) const {
     return getMode() == other->getMode();
+  }
+};
+
+/// Represents the '@unsafe' attribute, which indicates that an entity is
+/// not memory-safe.
+class UnsafeAttr : public DeclAttribute {
+  /// Whether uses must be acknowledged with 'unsafe' even when strict memory
+  /// safety checking is disabled, i.e. whether this is '@unsafe(always)'.
+  bool always;
+
+public:
+  UnsafeAttr(SourceLoc atLoc, SourceRange range, bool always,
+             bool implicit = false)
+      : DeclAttribute(DeclAttrKind::Unsafe, atLoc, range, implicit),
+        always(always) {}
+
+  UnsafeAttr(bool implicit = false)
+      : UnsafeAttr(SourceLoc(), SourceRange(), /*always=*/false, implicit) {}
+
+  bool isAlways() const { return always; }
+
+  static bool classof(const DeclAttribute *DA) {
+    return DA->getKind() == DeclAttrKind::Unsafe;
+  }
+
+  UnsafeAttr *clone(ASTContext &ctx) const {
+    return new (ctx) UnsafeAttr(AtLoc, Range, isAlways(), isImplicit());
+  }
+
+  bool isEquivalent(const UnsafeAttr *other, Decl *attachedTo) const {
+    return isAlways() == other->isAlways();
   }
 };
 
@@ -1728,12 +1933,15 @@ class SynthesizedProtocolAttr : public DeclAttribute {
 
 public:
   SynthesizedProtocolAttr(ProtocolDecl *protocol, LazyConformanceLoader *Loader,
-                          bool isUnchecked)
+                          bool isUnchecked, bool isSuppressed,
+                          bool isFromConformsTo = false)
       : DeclAttribute(DeclAttrKind::SynthesizedProtocol, SourceLoc(),
                       SourceRange(),
                       /*Implicit=*/true),
         Loader(Loader), protocol(protocol) {
     Bits.SynthesizedProtocolAttr.isUnchecked = unsigned(isUnchecked);
+    Bits.SynthesizedProtocolAttr.isSuppressed = unsigned(isSuppressed);
+    Bits.SynthesizedProtocolAttr.isFromConformsTo = unsigned(isFromConformsTo);
   }
 
   /// Retrieve the known protocol kind naming the protocol to be
@@ -1746,6 +1954,16 @@ public:
     return bool(Bits.SynthesizedProtocolAttr.isUnchecked);
   }
 
+  bool isSuppressed() const {
+    return bool(Bits.SynthesizedProtocolAttr.isSuppressed);
+  }
+
+  /// Whether the conformance was requested with swift_attr("conforms_to:...")
+  /// on a Clang declaration.
+  bool isFromConformsTo() const {
+    return bool(Bits.SynthesizedProtocolAttr.isFromConformsTo);
+  }
+
   /// Retrieve the lazy loader that will be used to populate the
   /// synthesized conformance.
   LazyConformanceLoader *getLazyLoader() const { return Loader; }
@@ -1755,13 +1973,16 @@ public:
   }
 
   SynthesizedProtocolAttr *clone(ASTContext &ctx) const {
-    return new (ctx) SynthesizedProtocolAttr(
-        protocol, getLazyLoader(), isUnchecked());
+    return new (ctx) SynthesizedProtocolAttr(protocol, getLazyLoader(),
+                                             isUnchecked(), isSuppressed(),
+                                             isFromConformsTo());
   }
 
   bool isEquivalent(const SynthesizedProtocolAttr *other,
                     Decl *attachedTo) const {
     return isUnchecked() == other->isUnchecked()
+            && isSuppressed() == other->isSuppressed()
+            && isFromConformsTo() == other->isFromConformsTo()
             && getProtocol() == other->getProtocol()
             && getLazyLoader() == other->getLazyLoader();
   }
@@ -1791,6 +2012,7 @@ private:
   GenericSignature specializedSignature;
 
   DeclNameRef targetFunctionName;
+  DeclNameLoc targetFunctionNameLoc;
   LazyMemberLoader *resolver = nullptr;
   uint64_t resolverContextData;
   size_t numSPIGroups;
@@ -1803,7 +2025,9 @@ protected:
                  TrailingWhereClause *clause,
                  bool exported,
                  SpecializationKind kind, GenericSignature specializedSignature,
-                 DeclNameRef targetFunctionName, ArrayRef<Identifier> spiGroups,
+                 DeclNameRef targetFunctionName,
+                 DeclNameLoc targetFunctionNameLoc,
+                 ArrayRef<Identifier> spiGroups,
                  ArrayRef<AvailableAttr *> availabilityAttrs,
                  size_t typeErasedParamsCount);
 
@@ -1887,12 +2111,16 @@ public:
     return targetFunctionName;
   }
 
+  DeclNameLoc getTargetFunctionNameLoc() const {
+    return targetFunctionNameLoc;
+  }
+
   /// \p forDecl is the value decl that the attribute belongs to.
   ValueDecl *getTargetFunctionDecl(const ValueDecl *forDecl) const;
 
   /// \p forDecl is the value decl that the attribute belongs to.
-  GenericSignature
-  getSpecializedSignature(const AbstractFunctionDecl *forDecl) const;
+  /// '@_specialize' is on functions; '@specialized' on functions and types.
+  GenericSignature getSpecializedSignature(const Decl *forDecl) const;
 
   static bool classof(const DeclAttribute *DA) {
     return DA->getKind() == DeclAttrKind::Specialize ||
@@ -1916,19 +2144,23 @@ private:
                  TrailingWhereClause *clause,
                  bool exported,
                  SpecializationKind kind, GenericSignature specializedSignature,
-                 DeclNameRef targetFunctionName, ArrayRef<Identifier> spiGroups,
+                 DeclNameRef targetFunctionName,
+                 DeclNameLoc targetFunctionNameLoc,
+                 ArrayRef<Identifier> spiGroups,
                  ArrayRef<AvailableAttr *> availabilityAttrs,
                  size_t typeErasedParamsCount) :
     AbstractSpecializeAttr(DeclAttrKind::Specialize, atLoc, Range, clause,
                    exported, kind, specializedSignature, targetFunctionName,
-                   spiGroups, availabilityAttrs, typeErasedParamsCount) {}
+                   targetFunctionNameLoc, spiGroups, availabilityAttrs,
+                   typeErasedParamsCount) {}
 
 public:
   static SpecializeAttr *
   create(ASTContext &Ctx, SourceLoc atLoc, SourceRange Range,
          TrailingWhereClause *clause, bool exported,
          SpecializationKind kind,
-         DeclNameRef targetFunctionName, ArrayRef<Identifier> spiGroups,
+         DeclNameRef targetFunctionName, DeclNameLoc targetFunctionNameLoc,
+         ArrayRef<Identifier> spiGroups,
          ArrayRef<AvailableAttr *> availabilityAttrs,
          GenericSignature specializedSignature = nullptr);
 
@@ -1972,19 +2204,23 @@ private:
                  TrailingWhereClause *clause,
                  bool exported,
                  SpecializationKind kind, GenericSignature specializedSignature,
-                 DeclNameRef targetFunctionName, ArrayRef<Identifier> spiGroups,
+                 DeclNameRef targetFunctionName,
+                 DeclNameLoc targetFunctionNameLoc,
+                 ArrayRef<Identifier> spiGroups,
                  ArrayRef<AvailableAttr *> availabilityAttrs,
                  size_t typeErasedParamsCount) :
     AbstractSpecializeAttr(DeclAttrKind::Specialized, atLoc, Range, clause,
                    exported, kind, specializedSignature, targetFunctionName,
-                   spiGroups, availabilityAttrs, typeErasedParamsCount) {}
+                   targetFunctionNameLoc, spiGroups, availabilityAttrs,
+                   typeErasedParamsCount) {}
 
 public:
   static SpecializedAttr *
   create(ASTContext &Ctx, SourceLoc atLoc, SourceRange Range,
          TrailingWhereClause *clause, bool exported,
          SpecializationKind kind,
-         DeclNameRef targetFunctionName, ArrayRef<Identifier> spiGroups,
+         DeclNameRef targetFunctionName, DeclNameLoc targetFunctionNameLoc,
+         ArrayRef<Identifier> spiGroups,
          ArrayRef<AvailableAttr *> availabilityAttrs,
          GenericSignature specializedSignature = nullptr);
 
@@ -2003,6 +2239,55 @@ public:
                                 GenericSignature specializedSignature,
                                 DeclNameRef replacedFunction,
                                 LazyMemberLoader *resolver, uint64_t data);
+
+  /// A specialization of a member from a '@specialized' attribute on its type
+  /// or on an extension of it (see getTypeLevelSpecializations).
+  struct TypeLevelSpecialization {
+    GenericSignature signature;
+    bool exported;
+    /// The module of the attribute: the type's, or an extension's.
+    const ModuleDecl *module;
+  };
+
+  /// Get the specializations of \p member in \p result, from '@specialized' on
+  /// its type, or on an extension if exported. E.g. for 'Box.get()', with
+  /// '@specialized(exported: true, where T == Int) struct Box<T>' in module A
+  /// and '@specialized(exported: true, where T == UInt8) extension Box {}' in
+  /// module B: ('T == Int', exported, A) and ('T == UInt8', exported, B).
+  static void
+  getTypeLevelSpecializations(const AbstractFunctionDecl *member,
+                              SmallVectorImpl<TypeLevelSpecialization> &result);
+
+  /// Adds to \p result the specialized types, e.g. 'Box<Int>', one per
+  /// exported '@specialized' attribute on \p decl, a type or an extension of
+  /// one.
+  static void getExportedTypeSpecializations(const Decl *decl,
+                                             SmallVectorImpl<CanType> &result);
+
+  /// The module that owns the metadata of \p type, e.g. 'Box<Int>', if an
+  /// exported '@specialized' attribute declares it: the type's module, or that
+  /// of an extension with the attribute. None in regular Swift, whose runtime
+  /// instantiates generic metadata.
+  static ModuleDecl *getExportedTypeSpecializationOwner(CanType type);
+
+  /// Whether the metadata owner owns \p conformance's witness table, e.g. for
+  /// 'Box<Int>: P' when the type's module or the owner declares
+  /// 'extension Box: P'.
+  static bool
+  isExportedConformanceSpecialization(const ProtocolConformance *conformance);
+
+  /// Whether \p decl is a '@specialized' declaration without a body (a free
+  /// function or a member in an extension, in a source file): it names an
+  /// imported module's declaration instead of declaring one, e.g.:
+  ///   @specialized(exported: true, where T == Int)
+  ///   public func sum<T: FixedWidthInteger>(_ a: T, _ b: T) -> T
+  static bool isSpecializationDeclaration(const Decl *decl);
+
+  /// Adds to \p result the modules that \p module links (as
+  /// ModuleDecl::collectLinkLibraries), whose exported specializations it uses.
+  static void
+  getModulesWithUsedSpecializations(const ModuleDecl *module,
+                                    SmallVectorImpl<ModuleDecl *> &result);
 
   static bool classof(const DeclAttribute *DA) {
     return DA->getKind() == DeclAttrKind::Specialized;
@@ -2050,11 +2335,11 @@ public:
   unsigned getNumAccessesProperties() const { return NumAccesses; }
 
   ArrayRef<Identifier> getInitializesNames() const {
-    return {getTrailingObjects<Identifier>(), NumInitializes};
+    return getTrailingObjects(NumInitializes);
   }
 
   ArrayRef<Identifier> getAccessesNames() const {
-    return {getTrailingObjects<Identifier>() + NumInitializes, NumAccesses};
+    return {getTrailingObjects() + NumInitializes, NumAccesses};
   }
 
   ArrayRef<VarDecl *> getInitializesProperties(AccessorDecl *attachedTo) const;
@@ -2108,7 +2393,7 @@ public:
   std::optional<ProtocolDecl *> getCachedProtocol(DeclContext *dc) const;
 
   TypeRepr *getProtocolTypeRepr() const {
-    return TyROrDC.dyn_cast<TypeRepr *>();
+    return dyn_cast<TypeRepr *>(TyROrDC);
   }
 
   DeclName getMemberName() const { return MemberName; }
@@ -2124,7 +2409,7 @@ public:
       return create(ctx, AtLoc, Range, tyR, getMemberName(),
                     getMemberNameLoc());
     }
-    auto dc = TyROrDC.dyn_cast<DeclContext *>();
+    auto dc = dyn_cast<DeclContext *>(TyROrDC);
     return create(dc, getProtocol(dc), getMemberName());
   }
 
@@ -2264,33 +2549,71 @@ public:
   }
 };
 
+/// The owning decl for a given custom attribute, or a DeclContext for a
+/// custom attribute in e.g a closure or inheritance clause.
+class CustomAttrOwner final {
+  llvm::PointerUnion<Decl *, DeclContext *> Owner;
+
+public:
+  CustomAttrOwner() : Owner(nullptr) {}
+  CustomAttrOwner(Decl *D) : Owner(D) {}
+  CustomAttrOwner(DeclContext *DC) : Owner(DC) {}
+
+  /// If the owner is a declaration, returns it, \c nullptr otherwise.
+  Decl *getAsDecl() const { return dyn_cast_if_present<Decl *>(Owner); }
+
+  /// Retrieve the DeclContext for the CustomAttr.
+  DeclContext *getDeclContext() const;
+};
+
 /// Defines a custom attribute.
 class CustomAttr final : public DeclAttribute {
+  friend class DeclAttribute;
+
   TypeExpr *typeExpr;
   ArgumentList *argList;
+  CustomAttrOwner owner;
   CustomAttributeInitializer *initContext;
   Expr *semanticInit = nullptr;
 
   mutable unsigned isArgUnsafeBit : 1;
 
   CustomAttr(SourceLoc atLoc, SourceRange range, TypeExpr *type,
-             CustomAttributeInitializer *initContext, ArgumentList *argList,
-             bool implicit);
+             CustomAttrOwner owner, CustomAttributeInitializer *initContext,
+             ArgumentList *argList, bool implicit);
 
 public:
   static CustomAttr *create(ASTContext &ctx, SourceLoc atLoc, TypeExpr *type,
-                            bool implicit = false) {
-    return create(ctx, atLoc, type, /*initContext*/ nullptr,
+                            CustomAttrOwner owner, bool implicit = false) {
+    return create(ctx, atLoc, type, owner, /*initContext*/ nullptr,
                   /*argList*/ nullptr, implicit);
   }
 
   static CustomAttr *create(ASTContext &ctx, SourceLoc atLoc, TypeExpr *type,
+                            CustomAttrOwner owner,
                             CustomAttributeInitializer *initContext,
                             ArgumentList *argList, bool implicit = false);
 
   TypeExpr *getTypeExpr() const { return typeExpr; }
   TypeRepr *getTypeRepr() const;
   Type getType() const;
+
+  /// Retrieve the Decl or DeclContext owner for the attribute.
+  CustomAttrOwner getOwner() const { return owner; }
+
+  ASTContext &getASTContext() const;
+
+  /// If \c true, we should prefer a property wrapper if one exists for the
+  /// given attribute over a macro.
+  bool shouldPreferPropertyWrapperOverMacro() const;
+
+  /// Retrieve the NominalTypeDecl the CustomAttr refers to, or \c nullptr if
+  /// it doesn't refer to one (which can be the case for e.g macro attrs).
+  NominalTypeDecl *getNominalDecl() const;
+
+  /// Retrieve the resolved macro for the CustomAttr, or \c nullptr if the
+  /// attribute does not refer to a macro.
+  MacroDecl *getResolvedMacro() const;
 
   /// Destructure an attribute's type repr for a macro reference.
   ///
@@ -2328,18 +2651,22 @@ public:
   CustomAttr *clone(ASTContext &ctx) const {
     assert(argList == nullptr &&
            "Cannot clone custom attribute with an argument list");
-    return create(ctx, AtLoc, getTypeExpr(), initContext, argList, isImplicit());
+    return create(ctx, AtLoc, getTypeExpr(), owner, initContext, argList,
+                  isImplicit());
   }
 
   bool canClone() const { return argList == nullptr; }
 
   bool isEquivalent(const CustomAttr *other, Decl *attachedTo) const;
 
+  void printCustomAttr(ASTPrinter &Printer, const PrintOptions &Options) const;
+
 private:
+  void attachToDeclImpl(Decl *D);
+
   friend class CustomAttrNominalRequest;
   void resetTypeInformation(TypeExpr *repr);
 
-private:
   friend class CustomAttrTypeRequest;
   void setType(Type ty);
 };
@@ -2390,6 +2717,11 @@ public:
 /// The variable \p foo was originally defined in another module called
 /// \p Original prior to OSX 10.15
 class OriginallyDefinedInAttr: public DeclAttribute {
+  const StringRef ManglingModuleName;
+  const StringRef LinkerModuleName;
+  const PlatformKind Platform;
+  const llvm::VersionTuple MovedVersion;
+
 public:
   OriginallyDefinedInAttr(SourceLoc AtLoc, SourceRange Range,
                           StringRef OriginalModuleName,
@@ -2411,16 +2743,22 @@ public:
   OriginallyDefinedInAttr *clone(ASTContext &C, bool implicit) const;
 
   // The original module name for mangling.
-  const StringRef ManglingModuleName;
+  StringRef getManglingModuleName() const { return ManglingModuleName; }
 
   // The original module name for linker directives.
-  const StringRef LinkerModuleName;
+  StringRef getLinkerModuleName() const { return LinkerModuleName; }
 
   /// The platform of the symbol.
-  const PlatformKind Platform;
+  PlatformKind getPlatform() const { return Platform; }
 
-  /// Indicates when the symbol was moved here.
-  const llvm::VersionTuple MovedVersion;
+  /// The version of the platform that the symbol was moved in, as it was
+  /// written in source.
+  llvm::VersionTuple getParsedMovedVersion() const { return MovedVersion; }
+
+  /// The version of the platform that the symbol was moved in. This may be
+  /// different than the version that was written in source due to
+  /// canonicalization.
+  llvm::VersionTuple getMovedVersion() const;
 
   struct ActiveVersion {
     StringRef ManglingModuleName;
@@ -2465,6 +2803,7 @@ class DifferentiableAttr final
                                     ParsedAutoDiffParameter> {
   friend TrailingObjects;
   friend class DifferentiableAttributeTypeCheckRequest;
+  friend class DeclAttribute;
 
   /// The declaration on which the `@differentiable` attribute is declared.
   /// May not be a valid declaration for `@differentiable` attributes.
@@ -2524,11 +2863,9 @@ public:
 
   Decl *getOriginalDeclaration() const { return OriginalDeclaration; }
 
-  /// Sets the original declaration on which this attribute is declared.
-  /// Should only be used by parsing and deserialization.
-  void setOriginalDeclaration(Decl *originalDeclaration);
-
 private:
+  void attachToDeclImpl(Decl *D);
+
   /// Returns true if the given `@differentiable` attribute has been
   /// type-checked.
   bool hasBeenTypeChecked() const;
@@ -2540,10 +2877,10 @@ public:
   /// The parsed differentiability parameters, i.e. the list of parameters
   /// specified in 'wrt:'.
   ArrayRef<ParsedAutoDiffParameter> getParsedParameters() const {
-    return {getTrailingObjects<ParsedAutoDiffParameter>(), NumParsedParameters};
+    return getTrailingObjects(NumParsedParameters);
   }
   MutableArrayRef<ParsedAutoDiffParameter> getParsedParameters() {
-    return {getTrailingObjects<ParsedAutoDiffParameter>(), NumParsedParameters};
+    return getTrailingObjects(NumParsedParameters);
   }
   size_t numTrailingObjects(OverloadToken<ParsedAutoDiffParameter>) const {
     return NumParsedParameters;
@@ -2643,6 +2980,7 @@ class DerivativeAttr final
       private llvm::TrailingObjects<DerivativeAttr, ParsedAutoDiffParameter> {
   friend TrailingObjects;
   friend class DerivativeAttrOriginalDeclRequest;
+  friend class DeclAttribute;
 
   /// The declaration on which the `@derivative` attribute is declared.
   /// May not be a valid declaration for `@derivative` attributes.
@@ -2655,26 +2993,28 @@ class DerivativeAttr final
   TypeRepr *BaseTypeRepr;
   /// The original function name.
   DeclNameRefWithLoc OriginalFunctionName;
-  /// The original function.
+  /// The list of original functions.
   ///
   /// The states are:
   /// - nullptr:
   ///   The original function is unknown. The typechecker is responsible for
   ///   eventually resolving it.
-  /// - AbstractFunctionDecl:
-  ///   The original function is known to be this `AbstractFunctionDecl`.
-  /// - LazyMemberLoader:
-  ///   This `LazyMemberLoader` knows how to resolve the original function.
-  ///   `ResolverContextData` is an additional piece of data that the
-  ///   `LazyMemberLoader` needs.
+  /// - AbstractFunctionDecl*:
+  ///   Array of original functions that are known to be `AbstractFunctionDecl`.
+  /// - uint64_t:
+  ///   Array of decl ids that `LazyMemberLoader` needs.
+  /// Array sizes are stores in `NumOriginalFunctions`
   // TODO(TF-1235): Making `DerivativeAttr` immutable will simplify this by
   // removing the `AbstractFunctionDecl` state.
-  llvm::PointerUnion<AbstractFunctionDecl *, LazyMemberLoader *> OriginalFunction;
-  /// Data representing the original function declaration. See doc comment for
-  /// `OriginalFunction`.
-  uint64_t ResolverContextData = 0;
+  llvm::PointerUnion<AbstractFunctionDecl **, uint64_t *> OriginalFunctions =
+      nullptr;
+  /// Resolver used to resolve declarations from decl IDs stored in
+  /// OriginalFunctions.
+  LazyMemberLoader *Resolver = nullptr;
+  //  The number of original functions derivative corresponds to.
+  unsigned NumOriginalFunctions : 16;
   /// The number of parsed differentiability parameters specified in 'wrt:'.
-  unsigned NumParsedParameters = 0;
+  unsigned NumParsedParameters : 16;
   /// The differentiability parameter indices, resolved by the type checker.
   IndexSubset *ParameterIndices = nullptr;
   /// The derivative function kind (JVP or VJP), resolved by the type checker.
@@ -2703,18 +3043,21 @@ public:
 
   Decl *getOriginalDeclaration() const { return OriginalDeclaration; }
 
-  /// Sets the original declaration on which this attribute is declared.
-  /// Should only be used by parsing and deserialization.
-  void setOriginalDeclaration(Decl *originalDeclaration);
-
   TypeRepr *getBaseTypeRepr() const { return BaseTypeRepr; }
   DeclNameRefWithLoc getOriginalFunctionName() const {
     return OriginalFunctionName;
   }
-  AbstractFunctionDecl *getOriginalFunction(ASTContext &context) const;
-  void setOriginalFunction(AbstractFunctionDecl *decl);
-  void setOriginalFunctionResolver(LazyMemberLoader *resolver,
-                                   uint64_t resolverContextData);
+  /// The resolved original functions for this derivative.
+  /// Note that there might be multiple original functions when
+  /// derivative is registered for a protocol requirement and there
+  /// is a default implementation.
+  TinyPtrVector<AbstractFunctionDecl *>
+  getOriginalFunctions(ASTContext &context) const;
+  void setOriginalFunctions(ASTContext &context,
+                            ArrayRef<AbstractFunctionDecl *> decls);
+  void setOriginalFunctionResolver(ASTContext &context,
+                                   LazyMemberLoader *resolver,
+                                   ArrayRef<uint64_t> resolverContextData);
 
   AutoDiffDerivativeFunctionKind getDerivativeKind() const {
     assert(Kind && "Derivative function kind has not yet been resolved");
@@ -2725,10 +3068,10 @@ public:
   /// The parsed differentiability parameters, i.e. the list of parameters
   /// specified in 'wrt:'.
   ArrayRef<ParsedAutoDiffParameter> getParsedParameters() const {
-    return {getTrailingObjects<ParsedAutoDiffParameter>(), NumParsedParameters};
+    return getTrailingObjects(NumParsedParameters);
   }
   MutableArrayRef<ParsedAutoDiffParameter> getParsedParameters() {
-    return {getTrailingObjects<ParsedAutoDiffParameter>(), NumParsedParameters};
+    return getTrailingObjects(NumParsedParameters);
   }
   size_t numTrailingObjects(OverloadToken<ParsedAutoDiffParameter>) const {
     return NumParsedParameters;
@@ -2751,6 +3094,9 @@ public:
     // Not properly implemented (very complex and not currently needed)
     return false;
   }
+
+private:
+  void attachToDeclImpl(Decl *D);
 };
 
 /// The `@transpose(of:)` attribute registers a function as a transpose of
@@ -2816,10 +3162,10 @@ public:
   /// The parsed linearity parameters, i.e. the list of parameters specified in
   /// 'wrt:'.
   ArrayRef<ParsedAutoDiffParameter> getParsedParameters() const {
-    return {getTrailingObjects<ParsedAutoDiffParameter>(), NumParsedParameters};
+    return getTrailingObjects(NumParsedParameters);
   }
   MutableArrayRef<ParsedAutoDiffParameter> getParsedParameters() {
-    return {getTrailingObjects<ParsedAutoDiffParameter>(), NumParsedParameters};
+    return getTrailingObjects(NumParsedParameters);
   }
   size_t numTrailingObjects(OverloadToken<ParsedAutoDiffParameter>) const {
     return NumParsedParameters;
@@ -2853,6 +3199,35 @@ enum class NonSendableKind : uint8_t {
   /// A '@_nonSendable(_assumed)' attribute. Should be applied to large swaths
   /// of declarations; does not override explicit 'Sendable' conformances.
   Assumed
+};
+
+/// Specify whether the declaration should be exported as an interface or
+/// an implementation.
+class ExportAttr : public DeclAttribute {
+public:
+  /// How this declaration is exported.
+  const ExportKind exportKind;
+
+  ExportAttr(SourceLoc atLoc, SourceRange range, ExportKind exportKind,
+             bool implicit = false)
+      : DeclAttribute(DeclAttrKind::Export, atLoc, range, implicit),
+        exportKind(exportKind) {}
+
+  ExportAttr(ExportKind exportKind, bool implicit = false)
+    : ExportAttr(SourceLoc(), SourceRange(), exportKind, implicit) { }
+
+  static bool classof(const DeclAttribute *DA) {
+    return DA->getKind() == DeclAttrKind::Export;
+  }
+
+  /// Create a copy of this attribute.
+  ExportAttr *clone(ASTContext &ctx) const {
+    return new (ctx) ExportAttr(AtLoc, Range, exportKind, isImplicit());
+  }
+
+  bool isEquivalent(const ExportAttr *other, Decl *attachedTo) const {
+    return exportKind == other->exportKind;
+  }
 };
 
 /// Marks a declaration as explicitly non-Sendable.
@@ -2919,20 +3294,34 @@ public:
 /// available for back deployment to older OSes via emission into the client
 /// binary.
 class BackDeployedAttr : public DeclAttribute {
+  const PlatformKind Platform;
+  const llvm::VersionTuple Version;
+
 public:
   BackDeployedAttr(SourceLoc AtLoc, SourceRange Range, PlatformKind Platform,
                    const llvm::VersionTuple &Version, bool Implicit)
       : DeclAttribute(DeclAttrKind::BackDeployed, AtLoc, Range, Implicit),
         Platform(Platform), Version(Version) {}
 
-  /// The platform the symbol is available for back deployment on.
-  const PlatformKind Platform;
+  /// The platform the decl is available for back deployment in.
+  PlatformKind getPlatform() const { return Platform; }
 
-  /// The earliest platform version that may use the back deployed implementation.
-  const llvm::VersionTuple Version;
+  /// The `before:` version tuple that was written in source.
+  llvm::VersionTuple getParsedVersion() const { return Version; }
+
+  /// The `before:` version, which is the earliest platform version that may use
+  /// the back deployed implementation. This may be different from the version
+  /// that was written in source due to canonicalization.
+  llvm::VersionTuple getVersion() const;
 
   /// Returns true if this attribute is active given the current platform.
   bool isActivePlatform(const ASTContext &ctx, bool forTargetVariant) const;
+
+  /// Returns the `AvailabilityDomain` that the decl is available for back
+  /// deployment in.
+  AvailabilityDomain getAvailabilityDomain() const {
+    return AvailabilityDomain::forPlatform(Platform);
+  }
 
   static bool classof(const DeclAttribute *DA) {
     return DA->getKind() == DeclAttrKind::BackDeployed;
@@ -3023,11 +3412,11 @@ public:
   }
 
   /// Returns the C name of the given declaration.
-  /// \p forDecl is the func decl that the attribute belongs to.
-  StringRef getCName(const FuncDecl *forDecl) const;
+  /// \p forDecl is the decl that the attribute belongs to.
+  StringRef getCName(const ValueDecl *forDecl) const;
 
   /// Find an ExternAttr with the given kind in the given DeclAttributes.
-  static ExternAttr *find(DeclAttributes &attrs, ExternKind kind);
+  static const ExternAttr *find(const DeclAttributes &attrs, ExternKind kind);
 
   static bool classof(const DeclAttribute *DA) {
     return DA->getKind() == DeclAttrKind::Extern;
@@ -3456,8 +3845,8 @@ public:
   bool getInverted() const { return Bits.AllowFeatureSuppressionAttr.Inverted; }
 
   ArrayRef<Identifier> getSuppressedFeatures() const {
-    return {getTrailingObjects<Identifier>(),
-            static_cast<size_t>(Bits.AllowFeatureSuppressionAttr.NumFeatures)};
+    return getTrailingObjects(
+        static_cast<size_t>(Bits.AllowFeatureSuppressionAttr.NumFeatures));
   }
 
   static bool classof(const DeclAttribute *DA) {
@@ -3470,8 +3859,60 @@ public:
                     Decl *attachedTo) const;
 };
 
+/// The @_preInverseGenerics attribute
+class PreInverseGenericsAttr : public DeclAttribute {
+  /// The potentially unresolved 'ExceptType'.
+  TypeRepr *ExceptTypeRepr;
+
+  /// A ProtocolCompositionType whose contained inverses are those that should
+  /// be KEPT in the mangling of the decl to which this attribute is attached.
+  ///
+  /// A bare `@_preInverseGenerics` is semantically equivalent to
+  /// @_preInverseGenerics(except: Any) because `Any` contains no inverses, thus
+  /// such an attribute will resolve `ExceptType` to `Any`.
+  Type ExceptType;
+
+  friend class ResolvePreInverseGenericsRequest;
+
+public:
+  PreInverseGenericsAttr(SourceLoc AtLoc, SourceRange Range,
+                         TypeRepr *exceptRepr = nullptr,
+                         Type exceptType = Type());
+
+  /// If the 'except:' argument was present, this may still be null in the case
+  /// of a deserialized attribute. The `hasExcept` query is more reliable.
+  TypeRepr *getExceptTypeRepr() const { return ExceptTypeRepr; }
+
+  /// \returns a ProtocolCompositionType whose inverses represent those that
+  /// must be kept when mangling.
+  Type getResolvedExceptType(const Decl *attachedTo) const;
+
+  /// True if this attribute was written with an `except:` argument.
+  bool hasExcept(const Decl *attachedTo) const {
+    return getExceptTypeRepr() != nullptr ||
+           !getAllowedInverses(attachedTo).empty();
+  }
+
+  /// \returns the set of inverses allowed to be mangled.
+  InvertibleProtocolSet getAllowedInverses(const Decl *attachedTo) const;
+
+  static bool classof(const DeclAttribute *DA) {
+    return DA->getKind() == DeclAttrKind::PreInverseGenerics;
+  }
+
+  PreInverseGenericsAttr *clone(ASTContext &ctx) const {
+    return new (ctx)
+        PreInverseGenericsAttr(AtLoc, Range, ExceptTypeRepr, ExceptType);
+  }
+
+  bool isEquivalent(const PreInverseGenericsAttr *other,
+                    Decl *attachedTo) const;
+};
+
 /// Defines the @abi attribute.
 class ABIAttr : public DeclAttribute {
+  friend class DeclAttribute;
+
 public:
   ABIAttr(Decl *abiDecl, SourceLoc AtLoc, SourceRange Range, bool Implicit)
       : DeclAttribute(DeclAttrKind::ABI, AtLoc, Range, Implicit),
@@ -3497,6 +3938,238 @@ public:
   bool isEquivalent(const ABIAttr *other, Decl *attachedTo) const {
     // Unsupported: tricky to implement and unneeded.
     return true;
+  }
+
+private:
+  void attachToDeclImpl(Decl *D);
+};
+
+/// Defines a @nonexhaustive attribute.
+class NonexhaustiveAttr : public DeclAttribute {
+public:
+  NonexhaustiveAttr(SourceLoc atLoc, SourceRange range, NonexhaustiveMode mode,
+                    bool implicit = false)
+      : DeclAttribute(DeclAttrKind::Nonexhaustive, atLoc, range, implicit) {
+    Bits.NonexhaustiveAttr.mode = unsigned(mode);
+  }
+
+  NonexhaustiveAttr(NonexhaustiveMode mode)
+    : NonexhaustiveAttr(SourceLoc(), SourceRange(), mode) {}
+
+  NonexhaustiveMode getMode() const {
+    return NonexhaustiveMode(Bits.NonexhaustiveAttr.mode);
+  }
+
+  static bool classof(const DeclAttribute *DA) {
+    return DA->getKind() == DeclAttrKind::Nonexhaustive;
+  }
+
+  NonexhaustiveAttr *clone(ASTContext &ctx) const {
+    return new (ctx) NonexhaustiveAttr(AtLoc, Range, getMode(), isImplicit());
+  }
+
+  bool isEquivalent(const NonexhaustiveAttr *other, Decl *attachedTo) const {
+    return getMode() == other->getMode();
+  }
+};
+
+class DiagnoseAttr : public DeclAttribute {
+public:
+  DiagnoseAttr(DiagGroupID DiagnosticGroupID, WarningGroupBehavior Behavior,
+           std::optional<StringRef> Reason, SourceLoc AtLoc, SourceRange Range,
+           bool Implicit)
+      : DeclAttribute(DeclAttrKind::Diagnose, AtLoc, Range, Implicit),
+        DiagnosticBehavior(Behavior), DiagnosticGroupID(DiagnosticGroupID),
+        Reason(Reason) {}
+
+  DiagnoseAttr(DiagGroupID DiagnosticGroupID, WarningGroupBehavior Behavior, bool Implicit)
+      : DiagnoseAttr(DiagnosticGroupID, Behavior, std::nullopt, SourceLoc(),
+                 SourceRange(), Implicit) {}
+
+  WarningGroupBehavior DiagnosticBehavior;
+  DiagGroupID DiagnosticGroupID;
+  const std::optional<StringRef> Reason;
+
+  static bool classof(const DeclAttribute *DA) {
+    return DA->getKind() == DeclAttrKind::Diagnose;
+  }
+
+  DiagnoseAttr *clone(ASTContext &ctx) const {
+    return new (ctx) DiagnoseAttr(DiagnosticGroupID, DiagnosticBehavior, Reason,
+                              AtLoc, Range, isImplicit());
+  }
+
+  bool isEquivalent(const DiagnoseAttr *other,
+                    Decl *attachedTo) const {
+    return Reason == other->Reason;
+  }
+};
+
+/// Which of the C array projections the declaration in question belongs to.
+///
+/// This type is sometimes used to indicate which counterpart projections ought
+/// to be imported; in that context, \c Modern is a sentinel indicating that
+/// no C arrays are involved and no special behavior is needed. The order of
+/// the cases is significant for this type of logic.
+enum class CArrayProjection : uint8_t {
+  /// The modern projection, using an \c InlineArray . To avoid introducing
+  /// dependencies on \c InlineArray 's type metadata, a modern projection of a
+  /// \c VarDecl is always computed, never stored.
+  Modern = 0,
+  /// The legacy projection, using a homogeneous tuple.
+  Legacy = 1,
+  /// The hidden storage projection, using \c Builtin.FixedArray . Hidden
+  /// storage is used when a stored C array property has no legacy projection.
+  HiddenStorage = 2
+};
+
+StringRef getCArrayProjectionSpelling(CArrayProjection value);
+
+/// Indicates that the declaration contains an imported C array and therefore
+/// may be one of two projections.
+class CArrayProjectionAttr : public DeclAttribute {
+  ValueDecl *counterpart;
+
+public:
+  CArrayProjectionAttr(CArrayProjection projection, ValueDecl *counterpart)
+    : DeclAttribute(DeclAttrKind::CArrayProjection, SourceLoc(),
+                    SourceRange(), /*isImplicit=*/true),
+      counterpart(counterpart) {
+    Bits.CArrayProjectionAttr.projection = static_cast<uint8_t>(projection);
+  }
+
+  /// Which of the projections the attached declaration is.
+  CArrayProjection getProjection() const {
+    return static_cast<CArrayProjection>(Bits.CArrayProjectionAttr.projection);
+  }
+
+  /// The declaration that is the other half of this one's pair.
+  ValueDecl *getCounterpart() const {
+    return counterpart;
+  }
+
+  /// Whether this projection is the one visible in the current compilation.
+  bool isVisible(const ASTContext &ctx) const;
+
+  static bool classof(const DeclAttribute *DA) {
+    return DA->getKind() == DeclAttrKind::CArrayProjection;
+  }
+
+  CArrayProjectionAttr *clone(ASTContext &ctx) const {
+    return new (ctx) CArrayProjectionAttr(getProjection(),
+                                          getCounterpart());
+  }
+
+  bool isEquivalent(const CArrayProjectionAttr *other,
+                    Decl *attachedTo) const {
+    return getProjection() == other->getProjection()
+              && getCounterpart() == other->getCounterpart();
+  }
+};
+
+/// Threading model for COM coclass, specified via `@com(threading:)`.
+//Must match COMThreadingModel in the COM module.
+enum class COMThreadingModel : uint8_t {
+  Single = 0,
+  Apartment,
+  Free,
+  Both,
+  Neutral,
+};
+
+/// Defines a @com attribute, appertains to `protocol` and `class`.
+///
+/// On a `protocol`: `@com(interface: "...")`
+///   Declares a COM interface with the given Interface ID.
+///
+/// On a `class`: `@com(implementation: "...", threading: .apartment)`
+///   Declares a COM coclass with the given Class ID and optional threading
+///   model (defaults to `.apartment`).
+///
+/// The parser accepts the superset of arguments; sema validates that the
+//correct subset is present for the declaration kind.
+class COMAttr : public DeclAttribute {
+public:
+  const StringRef IID;
+  const std::optional<StringRef> CLSID;
+
+  COMAttr(SourceLoc Loc, SourceRange Range, StringRef IID,
+          std::optional<StringRef> CLSID, COMThreadingModel ThreadingModel,
+          bool Implicit = false)
+      : DeclAttribute(DeclAttrKind::COM, Loc, Range, Implicit),
+        IID(IID), CLSID(CLSID) {
+    Bits.COMAttr.threading = static_cast<unsigned>(ThreadingModel);
+  }
+
+  COMThreadingModel getThreadingModel() const {
+    return static_cast<COMThreadingModel>(Bits.COMAttr.threading);
+  }
+
+  static bool classof(const DeclAttribute *DA) {
+    return DA->getKind() == DeclAttrKind::COM;
+  }
+
+  COMAttr *clone(ASTContext &context) const {
+    return new (context) COMAttr(AtLoc, Range, IID, CLSID, getThreadingModel(),
+                                 isImplicit());
+  }
+
+  bool isEquivalent(const COMAttr *other, Decl *attachedTo) const {
+    return IID == other->IID && CLSID == other->CLSID &&
+        getThreadingModel() == other->getThreadingModel();
+  }
+};
+
+/// Returns the attribute that gives a function type the execution semantics
+/// \p semantics, as spelled in source: `@once` or `@callable(once)`.
+const char *getExecutionSemanticsAttrSpelling(ExecutionSemantics semantics);
+
+/// The `@callable(once)` attribute on a closure, which makes it at-most-once.
+/// `@once` uses the simple \c OnceAttr.
+class CallableAttr : public DeclAttribute {
+public:
+  CallableAttr(SourceLoc atLoc, SourceRange range, bool implicit = false)
+      : DeclAttribute(DeclAttrKind::Callable, atLoc, range, implicit) {}
+
+  static bool classof(const DeclAttribute *DA) {
+    return DA->getKind() == DeclAttrKind::Callable;
+  }
+
+  CallableAttr *clone(ASTContext &ctx) const {
+    return new (ctx) CallableAttr(AtLoc, Range, isImplicit());
+  }
+
+  bool isEquivalent(const CallableAttr *other, Decl *attachedTo) const {
+    return true;
+  }
+};
+
+/// The `@_scopeParams` attribute, which declares the explicit scope parameters
+/// of a function or type, e.g. `@_scopeParams(a, b)`.
+class ScopeParamsAttr : public DeclAttribute {
+  ScopeParamListRepr *Params;
+
+public:
+  ScopeParamsAttr(SourceLoc atLoc, SourceRange range,
+                  ScopeParamListRepr *params, bool implicit = false)
+      : DeclAttribute(DeclAttrKind::ScopeParams, atLoc, range, implicit),
+        Params(params) {}
+
+  ScopeParamListRepr *getParamList() const { return Params; }
+
+  static bool classof(const DeclAttribute *DA) {
+    return DA->getKind() == DeclAttrKind::ScopeParams;
+  }
+
+  ScopeParamsAttr *clone(ASTContext &ctx) const {
+    return new (ctx) ScopeParamsAttr(AtLoc, Range, Params, isImplicit());
+  }
+
+  bool isEquivalent(const ScopeParamsAttr *other, Decl *attachedTo) const {
+    return llvm::equal(Params->getParams(), other->Params->getParams(),
+                       [](Located<ScopeName> lhs, Located<ScopeName> rhs) {
+                         return lhs.Item == rhs.Item;
+                       });
   }
 };
 
@@ -3863,11 +4536,11 @@ public:
 
   /// Returns the effective obsoletion range indicated by this attribute, along
   /// with the domain that it applies to (which may be different than the domain
-  /// which the attribute was written with if a remap is required). This always
-  /// corresponds to the version specified by the `obsoleted:` component
-  /// (remapped or canonicalized if necessary). Returns `std::nullopt` if the
-  /// attribute does not indicate obsoletion (note that unavailability is
-  /// separate from obsoletion.
+  /// which the attribute was written with if a remap is required). This may
+  /// correspond to the version specified by the `obsoleted:` component
+  /// (remapped or canonicalized if necessary) or it may be "always" if the
+  /// attribute represents unconditional unavailability. Returns `std::nullopt`
+  /// if the attribute does not indicate obsoletion.
   std::optional<AvailabilityDomainAndRange>
   getObsoletedDomainAndRange(const ASTContext &ctx) const;
 
@@ -3877,13 +4550,14 @@ public:
   /// Returns the `rename:` field of the attribute, or an empty string.
   StringRef getRename() const { return attr->Rename; }
 
-  /// Returns the platform kind that the attribute applies to, or
-  /// `PlatformKind::none` if the attribute is not platform specific.
+  /// Returns true if the attribute applies to a specific platform.
   bool isPlatformSpecific() const { return getDomain().isPlatform(); }
 
-  /// Returns the platform kind that the attribute applies to, or
-  /// `PlatformKind::none` if the attribute is not platform specific.
-  PlatformKind getPlatform() const { return getDomain().getPlatformKind(); }
+  /// Returns the platform that the attribute applies to, or `nullopt` if the
+  /// attribute is not platform specific.
+  std::optional<PlatformKind> getPlatform() const {
+    return getDomain().getPlatformKind();
+  }
 
   /// Whether this is attribute indicates unavailability in all versions.
   bool isUnconditionallyUnavailable() const {
@@ -3907,7 +4581,7 @@ public:
 
   /// Whether this is a language mode specific attribute.
   bool isSwiftLanguageModeSpecific() const {
-    return getDomain().isSwiftLanguage() && isVersionSpecific();
+    return getDomain().isSwiftLanguageMode() && isVersionSpecific();
   }
 
   /// Whether this is a PackageDescription version specific attribute.
@@ -3985,12 +4659,15 @@ protected:
     );
 
     SWIFT_INLINE_BITFIELD_FULL(OpaqueReturnTypeOfTypeAttr, TypeAttribute, 32,
-      : NumPadBits,
       Index : 32
     );
 
     SWIFT_INLINE_BITFIELD_FULL(IsolatedTypeAttr, TypeAttribute, 8,
       Kind : 8
+    );
+
+    SWIFT_INLINE_BITFIELD_FULL(ScopedTypeAttr, TypeAttribute, 32,
+      NumRestrictions : 32
     );
   } Bits;
   // clang-format on
@@ -4061,6 +4738,17 @@ public:
 
   SWIFT_DEBUG_DUMPER(dump());
   void print(ASTPrinter &Printer, const PrintOptions &Options) const;
+
+  /// Returns true if multiple instances of an attribute kind
+  /// can appear on a type.
+  static constexpr bool allowMultipleAttributes(TypeAttrKind TK) {
+    switch (TK) {
+    case swift::TypeAttrKind::Lifetime:
+      return true;
+    default:
+      return false;
+    }
+  }
 };
 
 class AtTypeAttrBase : public TypeAttribute {
@@ -4170,6 +4858,72 @@ public:
   void printImpl(ASTPrinter &printer, const PrintOptions &options) const;
 };
 
+class LifetimeTypeAttr : public SimpleTypeAttrWithArgs<TypeAttrKind::Lifetime> {
+  LifetimeEntry *entry;
+
+public:
+  LifetimeTypeAttr(SourceLoc atLoc, SourceLoc kwLoc, SourceRange parens,
+                   LifetimeEntry *entry)
+      : SimpleTypeAttr(atLoc, kwLoc, parens), entry(entry) {}
+
+  LifetimeEntry *getLifetimeEntry() const { return entry; }
+
+  void printImpl(ASTPrinter &printer, const PrintOptions &options) const;
+};
+
+class ScopedTypeAttr final
+    : public SimpleTypeAttrWithArgs<TypeAttrKind::Scoped>,
+      private llvm::TrailingObjects<ScopedTypeAttr, ScopeRestrictionRepr> {
+  friend TrailingObjects;
+
+  ScopedTypeAttr(SourceLoc atLoc, SourceLoc kwLoc, SourceRange parens,
+                 ArrayRef<ScopeRestrictionRepr> restrictions);
+
+public:
+  static ScopedTypeAttr *create(const ASTContext &ctx, SourceLoc atLoc,
+                                SourceLoc kwLoc, SourceRange parens,
+                                ArrayRef<ScopeRestrictionRepr> restrictions);
+
+  ArrayRef<ScopeRestrictionRepr> getRestrictions() const {
+    return getTrailingObjects(Bits.ScopedTypeAttr.NumRestrictions);
+  }
+
+  void printImpl(ASTPrinter &printer, const PrintOptions &options) const;
+};
+
+/// The `@_accessScope` attribute, which binds the access of a parameter to a
+/// scope, e.g. `borrowing @_accessScope(s) [Int]`.
+class AccessScopeTypeAttr
+    : public SimpleTypeAttrWithArgs<TypeAttrKind::AccessScope> {
+  ScopeRepr Scope;
+
+public:
+  AccessScopeTypeAttr(SourceLoc atLoc, SourceLoc kwLoc, SourceRange parens,
+                      ScopeRepr scope)
+      : SimpleTypeAttr(atLoc, kwLoc, parens), Scope(scope) {}
+
+  ScopeRepr getScope() const { return Scope; }
+
+  void printImpl(ASTPrinter &printer, const PrintOptions &options) const;
+};
+
+/// The `@_scopeParams` attribute on a function type, which declares its
+/// explicit scope parameters, e.g.
+/// `@_scopeParams(a) (@_scoped(a) Ref) -> @_scoped(a) Ref`.
+class ScopeParamsTypeAttr
+    : public SimpleTypeAttrWithArgs<TypeAttrKind::ScopeParams> {
+  ScopeParamListRepr *Params;
+
+public:
+  ScopeParamsTypeAttr(SourceLoc atLoc, SourceLoc kwLoc, SourceRange parens,
+                      ScopeParamListRepr *params)
+      : SimpleTypeAttr(atLoc, kwLoc, parens), Params(params) {}
+
+  ScopeParamListRepr *getParamList() const { return Params; }
+
+  void printImpl(ASTPrinter &printer, const PrintOptions &options) const;
+};
+
 class OpaqueReturnTypeOfTypeAttr
     : public SimpleTypeAttrWithArgs<TypeAttrKind::OpaqueReturnTypeOf> {
   Located<StringRef> MangledName;
@@ -4191,18 +4945,18 @@ public:
 };
 
 class OpenedTypeAttr : public SimpleTypeAttrWithArgs<TypeAttrKind::Opened> {
-  Located<UUID> ID;
+  Located<uint64_t> ID;
   TypeRepr *ConstraintType;
 public:
   OpenedTypeAttr(SourceLoc atLoc, SourceLoc kwLoc, SourceRange parensRange,
-                 Located<UUID> id, TypeRepr *constraintType)
+                 Located<uint64_t> id, TypeRepr *constraintType)
     : SimpleTypeAttr(atLoc, kwLoc, parensRange),
       ID(id), ConstraintType(constraintType) {}
 
-  UUID getUUID() const {
+  uint64_t getID() const {
     return ID.Item;
   }
-  SourceLoc getUUIDLoc() const {
+  SourceLoc getIDLoc() const {
     return ID.Loc;
   }
   TypeRepr *getConstraintType() const {
@@ -4214,16 +4968,16 @@ public:
 
 class PackElementTypeAttr
     : public SimpleTypeAttrWithArgs<TypeAttrKind::PackElement> {
-  Located<UUID> ID;
+  Located<uint64_t> ID;
 public:
   PackElementTypeAttr(SourceLoc atLoc, SourceLoc kwLoc, SourceRange parensRange,
-                      Located<UUID> id)
+                      Located<uint64_t> id)
     : SimpleTypeAttr(atLoc, kwLoc, parensRange), ID(id) {}
 
-  UUID getUUID() const {
+  uint64_t getID() const {
     return ID.Item;
   }
-  SourceLoc getUUIDLoc() const {
+  SourceLoc getIDLoc() const {
     return ID.Loc;
   }
 
@@ -4263,6 +5017,16 @@ public:
   void printImpl(ASTPrinter &printer, const PrintOptions &options) const;
 };
 
+/// The `@callable(once)` type attribute, which makes a function type
+/// at-most-once. `@once` uses the simple \c OnceTypeAttr.
+class CallableTypeAttr : public SimpleTypeAttrWithArgs<TypeAttrKind::Callable> {
+public:
+  CallableTypeAttr(SourceLoc atLoc, SourceLoc kwLoc, SourceRange parensRange)
+      : SimpleTypeAttr(atLoc, kwLoc, parensRange) {}
+
+  void printImpl(ASTPrinter &printer, const PrintOptions &options) const;
+};
+
 using TypeOrCustomAttr =
   llvm::PointerUnion<CustomAttr*, TypeAttribute*>;
 
@@ -4271,6 +5035,12 @@ void simple_display(llvm::raw_ostream &out, const DeclAttribute *attr);
 inline SourceLoc extractNearestSourceLoc(const DeclAttribute *attr) {
   return attr->getLocation();
 }
+
+/// Returns the `@once` or `@callable(once)` attribute in \p attrs that gives a
+/// closure its execution semantics, if any. If both are written, the first one
+/// in source order wins, and the attribute checker diagnoses the other one.
+const DeclAttribute *getExecutionSemanticsAttr(const DeclAttributes &attrs,
+                                               const SourceManager &SM);
 
 /// Determine whether the given attribute is available, looking up the
 /// attribute by name.

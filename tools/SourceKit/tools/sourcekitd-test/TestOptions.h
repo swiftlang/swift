@@ -35,6 +35,7 @@ enum class SourceKitRequest {
   CodeCompleteSetPopularAPI,
   TypeContextInfo,
   ConformingMethodList,
+  SignatureHelp,
   ActiveRegions,
   CursorInfo,
   RangeInfo,
@@ -72,6 +73,7 @@ enum class SourceKitRequest {
   CompileClose,
   SyntacticMacroExpansion,
   IndexToStore,
+  PolyglotAST,
 #define SEMANTIC_REFACTORING(KIND, NAME, ID) KIND,
 #include "swift/Refactoring/RefactoringKinds.def"
 };
@@ -127,6 +129,7 @@ struct TestOptions {
   bool PrintResponseAsJSON = false;
   bool PrintRawResponse = false;
   bool PrintResponse = true;
+  bool AllowErrorResponse = false;
   bool SimplifiedDemangling = false;
   bool SynthesizedExtensions = false;
   bool CollectActionables = false;

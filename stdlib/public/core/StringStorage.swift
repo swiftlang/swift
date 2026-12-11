@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2014 - 2023 Apple Inc. and the Swift project authors
+// Copyright (c) 2014 - 2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -16,19 +16,23 @@
 
 internal protocol _AbstractStringStorage: _NSCopying {
   var asString: String { get }
+  var utf16: String.UTF16View { get }
   var count: Int { get }
   var isASCII: Bool { get }
   var start: UnsafePointer<UInt8> { get }
   var UTF16Length: Int { get }
+  var hasBreadcrumbs: Bool { get }
 }
 
 #else
 
 internal protocol _AbstractStringStorage {
   var asString: String { get }
+  var utf16: String.UTF16View { get }
   var count: Int { get }
   var isASCII: Bool { get }
   var start: UnsafePointer<UInt8> { get }
+  var hasBreadcrumbs: Bool { get }
 }
 
 #endif
@@ -69,7 +73,10 @@ fileprivate struct _CapacityAndFlags {
   }
 #endif
 
-  internal init(hasBreadcrumbs crumbs: Bool, realCapacity: Int) {
+  internal init(
+    hasBreadcrumbs crumbs: Bool,
+    realCapacity: Int
+  ) {
     let realCapUInt = UInt64(UInt(bitPattern: realCapacity))
     _internalInvariant(realCapUInt == realCapUInt & _CountAndFlags.countMask)
 
@@ -137,13 +144,20 @@ fileprivate struct _CapacityAndFlags {
  count (which it uses to guarantee null-termination invariant). This will
  allocate the class header and a tail allocation for the requested capacity plus
  one (for the null-terminator), plus any excess `malloc` bucket space. If
- breadcrumbs need be present, they appear at the very end of the allocation.
+ breadcrumbs need be present, they appear at the end of the allocation, at the
+ last pointer-aligned offset that fits them.
 
  For small allocations, `__StringStorage.create` will round up the total
  allocation to a malloc bucket estimate (16 bytes) and claim any excess capacity
- as additional code unit capacity. For large allocations, `malloc_size` is
- consulted and any excess capacity is likewise claimed as additional code unit
- capacity.
+ as additional code unit capacity. For large allocations, `malloc_good_size` is
+ consulted before allocating and any excess capacity is likewise claimed as
+ additional code unit capacity.
+ 
+ For "one crumb" breadcrumbs, the breadcrumbs pointer is replaced with what
+ would have been the last breadcrumb itself. This allows .utf16.count to be fast
+ without requiring extra storage. The count is stored as `(count << 1) | 1`.
+ Heap pointers are aligned, so bit 0 of a pointer is always 0. This is detected
+ by checking if bit 0 of the breadcrumb slot is set.
 
  H                                                                             n
  ├─────────────────────────────────────────────────────────────────────────────┤
@@ -165,7 +179,8 @@ fileprivate struct _CapacityAndFlags {
 
  where:
   * `H` is the class header size (32/20 on 64/32 bit, constant)
-  * `n` is the total allocation size (estimate or `malloc_size`)
+  * `n` is the total allocation size (estimate or `malloc_good_size`), rounded
+    down to pointer alignment
   * `c` is the given count
   * `P` is the size of the breadcrumbs pointer (8/4 on 64/32 bit, constant)
 
@@ -176,85 +191,82 @@ import SwiftShims
 fileprivate func _allocate<T: AnyObject>(
   numHeaderBytes: Int,        // The size of the class header
   numTailBytes: Int,          // The desired number of tail bytes
-  growthFactor: Float? = nil, // Exponential growth factor for large allocs
   tailAllocator: (_ numTailBytes: Int) -> T // Do the actual tail allocation
 ) -> (T, realNumTailBytes: Int) {
 #if !$Embedded
   _internalInvariant(getSwiftClassInstanceExtents(T.self).1 == numHeaderBytes)
 #endif
 
-  func roundUp(_ x: Int) -> Int { (x + 15) & ~15 }
-
   let numBytes = numHeaderBytes + numTailBytes
 
-  let linearBucketThreshold = 128
-  if _fastPath(numBytes < linearBucketThreshold) {
-    // Allocate up to the nearest bucket of 16
-    let realNumBytes = roundUp(numBytes)
-    let realNumTailBytes = realNumBytes - numHeaderBytes
-    _internalInvariant(realNumTailBytes >= numTailBytes)
-    let object = tailAllocator(realNumTailBytes)
-    return (object, realNumTailBytes)
-  }
-
-  let growTailBytes: Int
-  if let growth = growthFactor {
-    growTailBytes = Swift.max(numTailBytes, Int(Float(numTailBytes) * growth))
-  } else {
-    growTailBytes = numTailBytes
-  }
-
-  let total = roundUp(numHeaderBytes + growTailBytes)
+#if !$Embedded
+  let total = _mallocGoodSize(for: numBytes)
+#else
+  let total = _roundUp(numBytes, toAlignment: 16)
+#endif
   let totalTailBytes = total - numHeaderBytes
+  _internalInvariant(totalTailBytes >= numTailBytes)
 
-  let object = tailAllocator(totalTailBytes)
-
-  let allocSize: Int?
-  #if !$Embedded
-    allocSize = unsafe _mallocSize(ofAllocation: UnsafeRawPointer(Builtin.bridgeToRawPointer(object)))
-  #else
-    allocSize = nil
-  #endif
-  if let allocSize {
-    _internalInvariant(allocSize % MemoryLayout<Int>.stride == 0)
-
-    let realNumTailBytes = allocSize - numHeaderBytes
-    _internalInvariant(realNumTailBytes >= numTailBytes)
-
-    return (object, realNumTailBytes)
-  } else {
-    return (object, totalTailBytes)
-  }
+  return (tailAllocator(totalTailBytes), totalTailBytes)
 }
 
 fileprivate func _allocateStringStorage(
-  codeUnitCapacity capacity: Int
+  codeUnitCapacity capacity: Int,
+  precalculatedUTF16Count utf16Len: Int?
 ) -> (__StringStorage, _CapacityAndFlags) {
-  let pointerSize = MemoryLayout<Int>.stride
   let headerSize = Int(_StringObject.nativeBias)
   let codeUnitSize = capacity + 1 /* code units and null */
+#if !_pointerBitWidth(_16)
+  let needBreadcrumbs = utf16Len != nil ||
+    capacity >= _StringBreadcrumbs.breadcrumbStride
+#else
   let needBreadcrumbs = capacity >= _StringBreadcrumbs.breadcrumbStride
-  let breadcrumbSize = needBreadcrumbs ? pointerSize : 0
+#endif
+  let breadcrumbSize =
+    needBreadcrumbs ? MemoryLayout<_StringBreadcrumbs?>.size : 0
+
+  /*
+   getTailAddr_Word in _realCapacityEnd rounds up to pointer aligned, which
+   means that if the malloc_good_size in _allocate *doesn't* round to aligned
+   (which address sanitizer's version does not), then we could round up to an
+   out of bounds address. Avoid that by rounding up what we ask for to make sure
+   that the end is aligned properly.
+   */
+  let breadcrumbAlignment = MemoryLayout<_StringBreadcrumbs?>.alignment
+  _internalInvariant(headerSize % breadcrumbAlignment == 0)
+  // _oneCrumb stores a tagged Int in the breadcrumbs slot instead of a
+  // reference.
+  _internalInvariant(
+    MemoryLayout<Int>.size <= MemoryLayout<_StringBreadcrumbs?>.size &&
+    MemoryLayout<Int>.alignment <= breadcrumbAlignment)
+  let alignedCodeUnitSize = _roundUp(
+    codeUnitSize, toAlignment: breadcrumbAlignment)
 
   let (storage, numTailBytes) = _allocate(
     numHeaderBytes: headerSize,
-    numTailBytes: codeUnitSize + breadcrumbSize
+    numTailBytes: alignedCodeUnitSize + breadcrumbSize
   ) { tailBytes in
       Builtin.allocWithTailElems_1(
         __StringStorage.self, tailBytes._builtinWordValue, UInt8.self)
   }
 
+  let realCapacity =
+    (numTailBytes - breadcrumbSize) & ~(breadcrumbAlignment - 1)
   let capAndFlags = _CapacityAndFlags(
     hasBreadcrumbs: needBreadcrumbs,
-    realCapacity: numTailBytes - breadcrumbSize)
+    realCapacity: realCapacity)
 
-  _internalInvariant(numTailBytes >= codeUnitSize + breadcrumbSize)
+  _internalInvariant(realCapacity >= codeUnitSize)
+  _internalInvariant(numTailBytes >= realCapacity + breadcrumbSize)
   return (storage, capAndFlags)
 }
 
 // NOTE: older runtimes called this class _StringStorage. The two
 // must coexist without conflicting ObjC class names, so it was
 // renamed. The old name must not be used in the new runtime.
+#if hasFeature(TailAllocatedAttribute)
+@_tailAllocated(counts: _tailCount, types: UInt8)
+#endif
 final internal class __StringStorage
   : __SwiftNativeNSString, _AbstractStringStorage {
 #if _pointerBitWidth(_64)
@@ -295,13 +307,17 @@ final internal class __StringStorage
     get { String(_StringGuts(self)) }
   }
 
+  @inline(__always)
+  final internal var utf16: String.UTF16View {
+    String.UTF16View(_StringGuts(self))
+  }
 
   private init(_doNotCallMe: ()) {
     _internalInvariantFailure("Use the create method")
   }
 
   deinit {
-    if hasBreadcrumbs {
+    if hasAllocatedBreadcrumbs {
       unsafe _breadcrumbsAddress.deinitialize(count: 1)
     }
   }
@@ -311,14 +327,18 @@ final internal class __StringStorage
 extension __StringStorage {
   @_effects(releasenone)
   private static func create(
-    codeUnitCapacity capacity: Int, countAndFlags: _CountAndFlags
+    codeUnitCapacity capacity: Int,
+    countAndFlags: _CountAndFlags,
+    precalculatedUTF16Count utf16Len: Int? = nil
   ) -> __StringStorage {
     _internalInvariant(capacity >= countAndFlags.count)
     _internalInvariant(
       countAndFlags.isNativelyStored && countAndFlags.isTailAllocated)
-
+    
     let (storage, capAndFlags) = _allocateStringStorage(
-      codeUnitCapacity: capacity)
+      codeUnitCapacity: capacity,
+      precalculatedUTF16Count: utf16Len
+    )
 
     _internalInvariant(capAndFlags.capacity >= capacity)
 
@@ -340,10 +360,23 @@ extension __StringStorage {
       storage._capacityAndFlags._storage == capAndFlags._storage)
     _internalInvariant(
       storage.unusedCapacity == capAndFlags.capacity - countAndFlags.count)
+#if !_pointerBitWidth(_16)
+    _internalInvariant(
+       ((utf16Len != nil) && storage.hasBreadcrumbs) || (utf16Len == nil)
+    )
+#endif
 
+#if !_pointerBitWidth(_16)
+    if let utf16Len, utf16Len <= __StringStorage._maxOneCrumbCount {
+      storage._oneCrumb = utf16Len
+    } else if storage.hasBreadcrumbs {
+      unsafe storage._breadcrumbsAddress.initialize(to: nil)
+    }
+#else
     if storage.hasBreadcrumbs {
       unsafe storage._breadcrumbsAddress.initialize(to: nil)
     }
+#endif
 
     unsafe storage.terminator.pointee = 0 // nul-terminated
 
@@ -355,15 +388,17 @@ extension __StringStorage {
 
   // The caller is expected to check UTF8 validity and ASCII-ness and update
   // the resulting StringStorage accordingly
-  internal static func create(
+  internal static func create<E: Error>(
     uninitializedCodeUnitCapacity capacity: Int,
+    precalculatedUTF16Count utf16Len: Int? = nil,
     initializingUncheckedUTF8With initializer: (
       _ buffer: UnsafeMutableBufferPointer<UInt8>
-    ) throws -> Int
-  ) rethrows -> __StringStorage {
+    ) throws(E) -> Int
+  ) throws(E) -> __StringStorage {
     let storage = __StringStorage.create(
       codeUnitCapacity: capacity,
-      countAndFlags: _CountAndFlags(mortalCount: 0, isASCII: false)
+      countAndFlags: _CountAndFlags(mortalCount: 0, isASCII: false),
+      precalculatedUTF16Count: utf16Len
     )
     let buffer = unsafe UnsafeMutableBufferPointer(start: storage.mutableStart,
                                             count: capacity)
@@ -387,13 +422,17 @@ extension __StringStorage {
   internal static func create(
     initializingFrom bufPtr: UnsafeBufferPointer<UInt8>,
     codeUnitCapacity capacity: Int,
-    isASCII: Bool
+    isASCII: Bool,
+    precalculatedUTF16Count utf16Len: Int? = nil
   ) -> __StringStorage {
     let countAndFlags = _CountAndFlags(
       mortalCount: bufPtr.count, isASCII: isASCII)
     _internalInvariant(capacity >= bufPtr.count)
     let storage = __StringStorage.create(
-      codeUnitCapacity: capacity, countAndFlags: countAndFlags)
+      codeUnitCapacity: capacity,
+      countAndFlags: countAndFlags,
+      precalculatedUTF16Count: utf16Len
+    )
     let addr = unsafe bufPtr.baseAddress._unsafelyUnwrappedUnchecked
     unsafe storage.mutableStart.initialize(from: addr, count: bufPtr.count)
     storage._invariantCheck()
@@ -402,19 +441,62 @@ extension __StringStorage {
 
   @_effects(releasenone)
   internal static func create(
-    initializingFrom bufPtr: UnsafeBufferPointer<UInt8>, isASCII: Bool
+    initializingFrom bufPtr: UnsafeBufferPointer<UInt8>,
+    isASCII: Bool,
+    precalculatedUTF16Count utf16Count: Int? = nil
   ) -> __StringStorage {
     unsafe __StringStorage.create(
       initializingFrom: bufPtr,
       codeUnitCapacity: bufPtr.count,
-      isASCII: isASCII)
+      isASCII: isASCII,
+      precalculatedUTF16Count: utf16Count)
   }
+}
+
+// One-crumb encoding
+extension __StringStorage {
+  // The breadcrumbs slot holds 0, a breadcrumbs pointer, or a one-crumb
+  // UTF-16 count stored as `(count << 1) | 1`. Heap pointers are aligned, so
+  // bit 0 of a pointer is always 0.
+  @inline(__always)
+  fileprivate static func _encodeOneCrumb(_ count: Int) -> Int {
+    return (count &<< 1) | 1
+  }
+
+  @inline(__always)
+  fileprivate static func _isOneCrumb(_ word: Int) -> Bool {
+    return word & 1 == 1
+  }
+
+  @inline(__always)
+  fileprivate static func _decodeOneCrumb(_ word: Int) -> Int {
+    return word &>> 1
+  }
+
+  // The largest UTF-16 count that `_encodeOneCrumb` can store without overflow.
+  fileprivate static var _maxOneCrumbCount: Int { Int.max &>> 1 }
 }
 
 // Usage
 extension __StringStorage {
   internal var hasBreadcrumbs: Bool { _capacityAndFlags.hasBreadcrumbs }
-
+  
+  internal var hasOneCrumb: Bool {
+#if _pointerBitWidth(_16)
+    // One-crumb is not enabled on 16-bit platforms.
+    return false
+#else
+    if !_capacityAndFlags.hasBreadcrumbs {
+      return false
+    }
+    return __StringStorage._isOneCrumb(_oneCrumb)
+#endif
+  }
+  
+  internal var hasAllocatedBreadcrumbs: Bool {
+    return hasBreadcrumbs && !hasOneCrumb
+  }
+  
   @inline(__always)
   internal var mutableStart: UnsafeMutablePointer<UInt8> {
     unsafe UnsafeMutablePointer(Builtin.projectTailElems(self, UInt8.self))
@@ -428,6 +510,15 @@ extension __StringStorage {
   internal var start: UnsafePointer<UInt8> {
      unsafe UnsafePointer(mutableStart)
   }
+
+#if hasFeature(TailAllocatedAttribute)
+  /// The number of bytes allocated, for typed deallocation: the code units
+  /// and, if present, the breadcrumbs pointer.
+  internal var _tailCount: Int {
+    _capacityAndFlags._realCapacity
+      &+ (hasBreadcrumbs ? MemoryLayout<Int>.stride : 0)
+  }
+#endif
 
   @inline(__always)
   private final var end: UnsafePointer<UInt8> {
@@ -457,11 +548,26 @@ extension __StringStorage {
       Optional<_StringBreadcrumbs>.self)
   }
 
+  fileprivate var _oneCrumb: Int {
+    set(newValue) {
+      _internalInvariant(hasBreadcrumbs)
+      unsafe UnsafeMutableRawPointer(_realCapacityEnd).storeBytes(
+        of: __StringStorage._encodeOneCrumb(newValue), as: Int.self)
+      _internalInvariant(__StringStorage._decodeOneCrumb(_oneCrumb) == newValue)
+    }
+    @inline(__always) get {
+      _internalInvariant(hasBreadcrumbs)
+      return Int(Builtin.atomicload_acquire_Word(
+        UnsafeMutableRawPointer(_realCapacityEnd)._rawValue))
+    }
+  }
+  
   // @opaque
   fileprivate var _breadcrumbsAddress: UnsafeMutablePointer<_StringBreadcrumbs?> {
-    _precondition(
-      hasBreadcrumbs, "Internal error: string breadcrumbs not present")
-    return unsafe UnsafeMutablePointer(_realCapacityEnd)
+    @inline(__always) get {
+      _internalInvariant(hasBreadcrumbs)
+      return unsafe UnsafeMutablePointer(_realCapacityEnd)
+    }
   }
 
   // The total capacity available for code units. Note that this excludes the
@@ -485,9 +591,11 @@ extension __StringStorage {
   internal var unusedCapacity: Int { capacity &- count }
 
   #if !INTERNAL_CHECKS_ENABLED
-  @inline(__always) internal func _invariantCheck(initialized: Bool = true) {}
+  @inline(__always) internal func _invariantCheck(
+    initialized: Bool = true, verifyContentsASCII: Bool = true) {}
   #else
-  internal func _invariantCheck(initialized: Bool = true) {
+  internal func _invariantCheck(
+    initialized: Bool = true, verifyContentsASCII: Bool = true) {
     let rawSelf = UnsafeRawPointer(Builtin.bridgeToRawPointer(self))
     let rawStart = unsafe UnsafeRawPointer(start)
     _internalInvariant(unusedCapacity >= 0)
@@ -499,13 +607,14 @@ extension __StringStorage {
     unsafe _internalInvariant(self.terminator.pointee == 0, "not nul terminated")
     let str = asString
     _internalInvariant(str._guts._object.isPreferredRepresentation)
-
     _countAndFlags._invariantCheck()
-    if isASCII && initialized {
+    if isASCII && initialized && verifyContentsASCII {
       unsafe _internalInvariant(_allASCII(self.codeUnits))
     }
-    if hasBreadcrumbs, let crumbs = unsafe _breadcrumbsAddress.pointee {
-      crumbs._invariantCheck(for: self.asString)
+    if hasAllocatedBreadcrumbs {
+      if let crumbs = unsafe _breadcrumbsAddress.pointee {
+        crumbs._invariantCheck(for: self.asString)
+      }
     }
     _internalInvariant(_countAndFlags.isNativelyStored)
     _internalInvariant(_countAndFlags.isTailAllocated)
@@ -522,7 +631,12 @@ extension __StringStorage {
 extension __StringStorage {
   // Perform common post-RRC adjustments and invariant enforcement.
   @_effects(releasenone)
-  internal func _updateCountAndFlags(newCount: Int, newIsASCII: Bool) {
+  internal func _updateCountAndFlags(
+    newCount: Int,
+    newIsASCII: Bool,
+    verifyContentsASCII: Bool = true,
+    precalculatedUTF16Count utf16Len: Int? = nil
+  ) {
     let countAndFlags = _CountAndFlags(
       mortalCount: newCount, isASCII: newIsASCII)
 #if _pointerBitWidth(_64)
@@ -535,11 +649,32 @@ extension __StringStorage {
 #endif
     unsafe self.terminator.pointee = 0
 
-    // TODO(String performance): Consider updating breadcrumbs when feasible.
-    if hasBreadcrumbs {
+#if !_pointerBitWidth(_16)
+    if let utf16Len, hasBreadcrumbs,
+       utf16Len <= __StringStorage._maxOneCrumbCount {
+      // `_oneCrumb`'s setter uses a raw `storeBytes`, so an ARC reference in
+      // the slot would be leaked. Current callers only pass `utf16Len` on
+      // freshly-created storage where the slot holds a tagged count or nil
+      // pointer; this invariant catches future misuse.
+      _internalInvariant(!hasAllocatedBreadcrumbs)
+      self._oneCrumb = utf16Len
+    } else if hasAllocatedBreadcrumbs {
       unsafe self._breadcrumbsAddress.pointee = nil
+    } else if hasOneCrumb {
+      // The slot holds a tagged UTF-16 count, not an ARC reference.
+      // Use a raw store to avoid swift_release on the integer value.
+      unsafe UnsafeMutableRawPointer(_breadcrumbsAddress)
+        .storeBytes(of: 0, as: Int.self)
     }
-    _invariantCheck()
+#else
+    if hasAllocatedBreadcrumbs {
+      unsafe self._breadcrumbsAddress.pointee = nil
+    } else if hasOneCrumb {
+      unsafe UnsafeMutableRawPointer(_breadcrumbsAddress)
+        .storeBytes(of: 0, as: Int.self)
+    }
+#endif
+    _invariantCheck(verifyContentsASCII: verifyContentsASCII)
   }
 
   // Perform common post-append adjustments and invariant enforcement.
@@ -548,9 +683,14 @@ extension __StringStorage {
     appendedCount: Int, appendedIsASCII isASCII: Bool
   ) {
     let oldTerminator = unsafe self.terminator
+    // We already know our contents ASCII nature, so only do O(n) validation
+    // of the new range, to avoid being n^2 for repeated appends
     _updateCountAndFlags(
-      newCount: self.count + appendedCount, newIsASCII: self.isASCII && isASCII)
+      newCount: self.count + appendedCount, newIsASCII: self.isASCII && isASCII,
+      verifyContentsASCII: false)
     unsafe _internalInvariant(oldTerminator + appendedCount == self.terminator)
+    unsafe _internalInvariant(!isASCII || _allASCII(UnsafeBufferPointer(
+      rebasing: self.codeUnits[(self.count &- appendedCount) ..< self.count])))
   }
 
   @_effects(releasenone)
@@ -671,7 +811,6 @@ extension __StringStorage {
 @safe
 final internal class __SharedStringStorage
   : __SwiftNativeNSString, _AbstractStringStorage {
-  internal var _owner: AnyObject?
   internal var start: UnsafePointer<UInt8>
 
 #if _pointerBitWidth(_64)
@@ -690,17 +829,13 @@ final internal class __SharedStringStorage
 
   internal var _breadcrumbs: _StringBreadcrumbs? = nil
 
-  internal var immortal = false
-
   internal var count: Int { _countAndFlags.count }
 
   internal init(
     immortal ptr: UnsafePointer<UInt8>,
     countAndFlags: _StringObject.CountAndFlags
   ) {
-    self._owner = nil
     unsafe self.start = ptr
-    self.immortal = true
 #if _pointerBitWidth(_64)
     self._countAndFlags = countAndFlags
 #elseif _pointerBitWidth(_32) || _pointerBitWidth(_16)
@@ -721,31 +856,15 @@ final internal class __SharedStringStorage
       return String(_StringGuts(self))
     }
   }
-
-  internal init(
-    _mortal ptr: UnsafePointer<UInt8>,
-    countAndFlags: _StringObject.CountAndFlags
-  ) {
-    // ptr *must* be the start of an allocation
-    self._owner = nil
-    unsafe self.start = ptr
-    self.immortal = false
-#if _pointerBitWidth(_64)
-    self._countAndFlags = countAndFlags
-#elseif _pointerBitWidth(_32) || _pointerBitWidth(_16)
-    self._count = countAndFlags.count
-    self._countFlags = countAndFlags.flags
-#else
-#error("Unknown platform")
-#endif
-    super.init()
-    self._invariantCheck()
+  
+  @inline(__always)
+  final internal var utf16: String.UTF16View {
+    String.UTF16View(_StringGuts(self))
   }
-
-  deinit {
-    if (_owner == nil) && !immortal {
-      unsafe start.deallocate()
-    }
+  
+  @inline(always)
+  final internal var hasBreadcrumbs: Bool {
+    _breadcrumbs != nil
   }
 }
 
@@ -761,6 +880,7 @@ extension __SharedStringStorage {
     _countAndFlags._invariantCheck()
     _internalInvariant(!_countAndFlags.isNativelyStored)
     _internalInvariant(!_countAndFlags.isTailAllocated)
+    unsafe _internalInvariant(start[count] == 0, "not nul terminated")
     let str = asString
     _internalInvariant(!str._guts._object.isPreferredRepresentation)
   }
@@ -769,6 +889,19 @@ extension __SharedStringStorage {
 
 // Get and populate breadcrumbs
 extension _StringGuts {
+  
+  @inline(never)
+  @_effects(releasenone)
+  internal func createAndLoadBreadcrumbs_time_here_is_String_to_NSString_bridging_overhead(
+    _ mutPtr: UnsafeMutablePointer<_StringBreadcrumbs?>,
+    precalculatedUTF16Count: Int? = nil
+  ) -> Unmanaged<_StringBreadcrumbs> {
+    let desired = _StringBreadcrumbs(
+      String(self), precalculatedUTF16Count: precalculatedUTF16Count)
+    return unsafe _stdlib_atomicAcquiringInitializeARCRef(
+      object: mutPtr, desired: desired)
+  }
+  
   /// Atomically load and return breadcrumbs, populating them if necessary.
   ///
   /// This emits aquire/release barriers to avoid access reordering trouble.
@@ -776,28 +909,79 @@ extension _StringGuts {
   /// This returns an unmanaged +0 reference to allow accessing breadcrumbs
   /// without incurring retain/release operations.
   @_effects(releasenone)
+  @inline(__always)
   internal func loadUnmanagedBreadcrumbs() -> Unmanaged<_StringBreadcrumbs> {
-    // FIXME: Returning Unmanaged emulates the original implementation (that
-    // used to return a nonatomic pointer), but it may be an unnecessary
-    // complication. (UTF-16 transcoding seems expensive enough not to worry
-    // about retain overhead.)
     _internalInvariant(hasBreadcrumbs)
 
+    var oneCrumb = false
     let mutPtr: UnsafeMutablePointer<_StringBreadcrumbs?>
     if hasNativeStorage {
-      unsafe mutPtr = unsafe _object.withNativeStorage { unsafe $0._breadcrumbsAddress }
+      unsafe (mutPtr, oneCrumb) = unsafe _object.withNativeStorage {
+        (unsafe $0._breadcrumbsAddress, $0.hasOneCrumb)
+      }
     } else {
       unsafe mutPtr = unsafe _object.withSharedStorage {
         unsafe UnsafeMutablePointer(Builtin.addressof(&$0._breadcrumbs))
       }
     }
 
+    var knownUTF16Count: Int? = nil
+    if oneCrumb {
+      /*
+       The slot holds a tagged UTF-16 count, not an ARC reference.
+       Decode it for use in full crumb creation, then CAS it to zero so the
+       nil-handling path can initialize real breadcrumbs. The bit 0 check
+       ensures we never zero out a valid breadcrumbs pointer if another thread
+       already upgraded.
+       */
+      let word = Builtin.atomicload_acquire_Word(mutPtr._rawValue)
+      if __StringStorage._isOneCrumb(Int(word)) {
+        knownUTF16Count = __StringStorage._decodeOneCrumb(Int(word))
+        _ = Builtin.cmpxchg_acqrel_acquire_Word(
+          mutPtr._rawValue, word, 0._builtinWordValue)
+      }
+    }
+
     if let breadcrumbs = unsafe _stdlib_atomicAcquiringLoadARCRef(object: mutPtr) {
       return unsafe breadcrumbs
     }
-    let desired = _StringBreadcrumbs(String(self))
-    return unsafe _stdlib_atomicAcquiringInitializeARCRef(
-      object: mutPtr, desired: desired)
+    return unsafe createAndLoadBreadcrumbs_time_here_is_String_to_NSString_bridging_overhead(
+      mutPtr, precalculatedUTF16Count: knownUTF16Count)
+  }
+  
+  @inline(__always)
+  internal func _useBreadcrumbs(forEncodedOffset offset: Int) -> Bool {
+    return offset >= _StringBreadcrumbs.breadcrumbStride && hasBreadcrumbs
+  }
+  
+  @_effects(releasenone)
+  internal func getUTF16Count() -> Int {
+#if !_pointerBitWidth(_16)
+    // Read the one-crumb value in a single atomic load to avoid a TOCTOU race
+    // with loadUnmanagedBreadcrumbs(), which can CAS the slot to zero or
+    // replace it with a real breadcrumbs pointer concurrently.
+    if hasNativeStorage {
+      let val = _object.withNativeStorage { storage -> Int in
+        guard storage.hasBreadcrumbs else { return 0 }
+        return storage._oneCrumb
+      }
+      if __StringStorage._isOneCrumb(val) {
+        return __StringStorage._decodeOneCrumb(val)
+      }
+    }
+#endif
+
+    let result: Int
+    if _useBreadcrumbs(forEncodedOffset: endIndex._encodedOffset) {
+      result = unsafe loadUnmanagedBreadcrumbs()._withUnsafeGuaranteedRef {
+        $0.utf16Length
+      }
+    } else {
+      result = String.UTF16View(self)._utf16Distance(
+        from: startIndex, to: endIndex
+      )
+    }
+    return result
   }
 }
 

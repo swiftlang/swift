@@ -287,8 +287,11 @@ RequirementMachine *RewriteContext::getRequirementMachine(
   machine = newMachine;
 
   // This might re-entrantly invalidate 'machine'.
-  auto status = newMachine->initWithGenericSignature(sig);
-  newMachine->checkCompletionResult(status.first);
+  auto result = newMachine->initWithGenericSignature(sig);
+  if (result) {
+    newMachine->dump(llvm::errs());
+    result->reportFatal();
+  }
 
   if (Debug.contains(DebugFlags::Timers)) {
     endTimer("getRequirementMachine()");
@@ -533,8 +536,11 @@ RequirementMachine *RewriteContext::getRequirementMachine(
   component.Machine = newMachine;
 
   // This might re-entrantly invalidate 'component.Machine'.
-  auto status = newMachine->initWithProtocolSignatureRequirements(protos);
-  newMachine->checkCompletionResult(status.first);
+  auto result = newMachine->initWithProtocolSignatureRequirements(protos);
+  if (result) {
+    newMachine->dump(llvm::errs());
+    result->reportFatal();
+  }
 
   if (Debug.contains(DebugFlags::Timers)) {
     endTimer("getRequirementMachine()");

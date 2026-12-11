@@ -15,15 +15,10 @@
 #define LLVM_SUPPORT_ERRORHANDLING_H
 
 #include "llvm/Support/Compiler.h"
-#include <string>
 
 inline namespace __swift { inline namespace __runtime {
 namespace llvm {
 class StringRef;
-/// An error handler callback.
-typedef void (*fatal_error_handler_t)(void *user_data,
-                                      const std::string& reason,
-                                      bool gen_crash_diag);
 
 /// Reports a serious error, calling any installed error handler. These
 /// functions are intended to be used for error conditions which are outside
@@ -34,8 +29,6 @@ typedef void (*fatal_error_handler_t)(void *user_data,
 /// After the error handler is called this function will call abort(), it
 /// does not return.
 LLVM_ATTRIBUTE_NORETURN void report_fatal_error(const char *reason,
-                                                bool gen_crash_diag = true);
-LLVM_ATTRIBUTE_NORETURN void report_fatal_error(const std::string &reason,
                                                 bool gen_crash_diag = true);
 LLVM_ATTRIBUTE_NORETURN void report_fatal_error(StringRef reason,
                                                 bool gen_crash_diag = true);
@@ -75,8 +68,10 @@ llvm_unreachable_internal(const char *msg = nullptr, const char *file = nullptr,
 #ifndef NDEBUG
 #define llvm_unreachable(msg) \
   __swift::__runtime::llvm::llvm_unreachable_internal(msg, __FILE__, __LINE__)
-#elif defined(LLVM_BUILTIN_UNREACHABLE)
-#define llvm_unreachable(msg) LLVM_BUILTIN_UNREACHABLE
+#elif defined(LLVM_BUILTIN_TRAP)
+// TRAP rather than LLVM_BUILTIN_UNREACHABLE so this produces a reliable crash
+// instead of undefined behavior when it turns out to actually be reachable.
+#define llvm_unreachable(msg) LLVM_BUILTIN_TRAP
 #else
 #define llvm_unreachable(msg) __swift::__runtime::llvm::llvm_unreachable_internal()
 #endif

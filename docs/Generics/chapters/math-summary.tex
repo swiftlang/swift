@@ -2,7 +2,7 @@
 
 \begin{document}
 
-\chapter{Mathematical Conventions}\label{math summary}
+\chapter{Math Summary}\label{math summary}
 
 The more formal sections in this book are written in ``Euclidean style'', where the text is further subdivided into elements of the below kinds. All elements are numbered consecutively within a single chapter, except for algorithms which use a letter:
 \begin{itemize}
@@ -15,7 +15,7 @@ The more formal sections in this book are written in ``Euclidean style'', where 
 \item An \textbf{Algorithm} is a step-by-step description of a computable function, defined in terms of inputs and outputs.
 \end{itemize}
 
-A handful of Greek letters are used for variable names and other notation: lowercase $\alpha$~(alpha), $\beta$~(beta), $\gamma$~(gamma), $\varepsilon$~(epsilon), $\eta$~(eta), $\pi$~(pi), $\sigma$~(sigma), $\uptau$~(tau), $\varphi$~(phi); and uppercase $\Sigma$ (sigma). The ``='' operator says that two existing things are identical or equivalent; ``$\neq$'' means that they are not. The ``:='' operator \emph{defines} the new thing on the left as a combination of existing things on the right. The ``$\leftarrow$'' operator denotes an imperative assignment statement in an algorithm.
+A handful of Greek letters are used for variable names and other notation: lowercase $\alpha$~(alpha), $\beta$~(beta), $\gamma$~(gamma), $\delta$~(delta), $\varepsilon$~(epsilon), $\zeta$~(zeta), $\eta$~(eta), $\lambda$~(lambda), $\mu$~(mu), $\nu$~(nu), $\pi$~(pi), $\sigma$~(sigma), $\tau$~(tau), $\varphi$~(phi); and uppercase $\Lambda$ (lambda), $\Pi$ (pi), $\Sigma$ (sigma), $\Phi$ (phi). The ``='' operator says that two existing things are identical or equivalent; ``$\neq$'' means that they are not. The ``:='' operator \emph{defines} the new thing on the left as a combination of existing things on the right. The ``$\leftarrow$'' operator denotes an imperative assignment statement in an algorithm.
 
 \paragraph{Sets.}
 \IndexDefinition{set}
@@ -45,19 +45,5 @@ A \emph{function} (or \emph{mapping}) $f\colon X\rightarrow Y$ assigns to each $
 A function $f\colon X\times Y\rightarrow Z$ defined on the Cartesian product can be thought of as taking a pair of values $x\in X$, $y\in Y$ to an element $f(x,y)\in Z$. A \emph{binary operation} is a function named by a symbol like ``\;$\otimes$\;'', ``\;$\WL$\;'', or ``\;$\cdot$\;'' defined on the Cartesian product of two sets. The application of a binary operation is denoted by writing the symbol in between the two elements, like $x\otimes y$.
 
 The \emph{cardinality} of a finite set $S$, denoted $|S|$, is the number of elements in $S$. The notation $|x|$ sometimes denotes certain other functions taking values in $\NN$, such as the length of a sequence; this will always be explicitly defined when needed.
-
-\section*{More}
-
-\begin{itemize}
-\item Formal systems (\SecRef{derived req}).
-\item Equivalence relations (\SecRef{valid type params}, \SecRef{rewrite graph}).
-\item Partial and linear orders (\SecRef{reduced types}, \SecRef{rewritesystemintro}, \SecRef{building terms}).
-\item Category theory (\SecRef{submapcomposition}).
-\item Boolean satisfiability (\SecRef{associated type inference}).
-\item Directed graphs (\SecRef{type parameter graph}, \SecRef{finding conformance paths}, \SecRef{recursive conformances}, \SecRef{protocol component}).
-\item Proof by induction (\SecRef{generic signature validity}).
-\item Computability theory (\SecRef{tag systems}, \SecRef{word problem}).
-\item Finitely-presented monoids and string rewriting (\ChapRef{monoids}, \ChapRef{completion}).
-\end{itemize}
 
 \end{document}

@@ -30,17 +30,16 @@
 #include "swift/AST/DiagnosticsSIL.h"
 #include "swift/AST/FileUnit.h"
 #include "swift/AST/ForeignAsyncConvention.h"
-#include "swift/AST/ForeignErrorConvention.h"
 #include "swift/AST/GenericEnvironment.h"
-#include "swift/AST/TypeDifferenceVisitor.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/STLExtras.h"
 #include "swift/SIL/FormalLinkage.h"
 #include "swift/SIL/PrettyStackTrace.h"
 #include "swift/SIL/SILArgument.h"
+#include "swift/SIL/SILValue.h"
 #include "swift/SIL/TypeLowering.h"
 
 #include "clang/AST/ASTContext.h"
+#include "llvm/ADT/SmallVector.h"
 
 using namespace swift;
 using namespace Lowering;
@@ -64,9 +63,10 @@ SILFunction *SILGenModule::getDynamicThunk(SILDeclRef constant,
 
   SILGenFunctionBuilder builder(*this);
   auto F = builder.getOrCreateFunction(
-      constant.getDecl(), name, SILLinkage::Shared, constantTy, IsBare,
-      IsTransparent, IsSerialized, IsNotDynamic, IsNotDistributed,
-      IsNotRuntimeAccessible, ProfileCounter(), IsThunk);
+      constant.getDecl(), name, SILLinkage::Shared, constantTy,
+      constant.getActorIsolation(), IsBare, IsTransparent, IsSerialized,
+      IsNotDynamic, IsNotDistributed, IsNotRuntimeAccessible, ProfileCounter(),
+      IsThunk);
 
   if (F->empty()) {
     // Emit the thunk if we haven't yet.
@@ -119,9 +119,26 @@ void SILGenModule::emitDistributedThunkForDecl(
   if (!thunkDecl || !thunkDecl->hasBody() || thunkDecl->isBodySkipped())
     return;
 
-  auto thunk = SILDeclRef(thunkDecl).asDistributed();
-  emitFunctionDefinition(SILDeclRef(thunkDecl).asDistributed(),
+  auto thunk = SILDeclRef(thunkDecl).getDistributedThunkDeclRef();
+  emitFunctionDefinition(thunk,
                          getFunction(thunk, ForDefinition));
+}
+
+void SILGenModule::emitDistributedResolvableProxyAdapterThunkForDecl(
+    AbstractFunctionDecl *afd) {
+  FuncDecl *thunkDecl = afd->getDistributedResolvableProxyAdapterThunk();
+
+  if (!thunkDecl || !thunkDecl->hasBody() || thunkDecl->isBodySkipped())
+    return;
+
+  // Unlike the regular distributed thunk, the resolvable proxy adapter thunk
+  // is a plain `nonisolated(nonsending)` function, so it is referenced by
+  // an ordinary SILDeclRef (not `.asDistributedThunk()`).
+  auto ref = SILDeclRef(thunkDecl);
+  SILFunction *fn = getFunction(ref, ForDefinition);
+  // Mark the SIL function so DFE keeps it alive.
+  fn->setThunk(IsDistributedProxyAdapterThunk);
+  emitFunctionDefinition(ref, fn);
 }
 
 void SILGenModule::emitBackDeploymentThunk(SILDeclRef thunk) {
@@ -129,51 +146,6 @@ void SILGenModule::emitBackDeploymentThunk(SILDeclRef thunk) {
   assert(thunk.isBackDeploymentThunk() && "back deployment thunks only");
   emitFunctionDefinition(thunk, getFunction(thunk, ForDefinition));
 }
-
-namespace {
-
-/// Checker that validates that a distributed thunk is completely the same
-/// except that self can vary by isolation.
-struct DistributedThunkDiffChecker
-    : CanTypeDifferenceVisitor<DistributedThunkDiffChecker> {
-  using SuperTy = CanTypeDifferenceVisitor<DistributedThunkDiffChecker>;
-
-  bool visitSILFunctionTypeComponents(CanSILFunctionType type1,
-                                      CanSILFunctionType type2) {
-    // If they do not both have a self param. Just delegate to our parent.
-    if (!type1->hasSelfParam() || !type2->hasSelfParam()) {
-      return SuperTy::visitSILFunctionTypeComponents(type1, type2);
-    }
-
-    // Otherwise, we both have self. First check if we have the same number of
-    // parameters.
-    auto type1Params = type1->getParameters();
-    auto type2Params = type2->getParameters();
-    if (type1Params.size() != type2Params.size())
-      return visitDifferentTypeStructure(type1, type2);
-
-    // Then check if self is the same ignoring isolation.
-    auto self1 = type1Params.back();
-    auto self2 = type2Params.back();
-    auto self1Options = self1.getOptions() - SILParameterInfo::Isolated;
-    auto self2Options = self2.getOptions() - SILParameterInfo::Isolated;
-
-    if (self1.getConvention() != self2.getConvention() ||
-        !self1Options.containsOnly(self2Options))
-      return visitDifferentTypeStructure(type1, type2);
-
-    // Finally, check our self type, non-self components, results, and yields.
-    return visit(self1.getInterfaceType(), self2.getInterfaceType()) ||
-           visitComponentArray(type1, type2, type1Params.drop_back(),
-                               type2Params.drop_back()) ||
-           visitComponentArray(type1, type2, type1->getResults(),
-                               type2->getResults()) ||
-           visitComponentArray(type1, type2, type1->getYields(),
-                               type2->getYields());
-  }
-};
-
-} // namespace
 
 SILValue
 SILGenFunction::emitGlobalFunctionRef(SILLocation loc, SILDeclRef constant,
@@ -207,29 +179,13 @@ SILGenFunction::emitGlobalFunctionRef(SILLocation loc, SILDeclRef constant,
   auto existingType =
       f->getLoweredFunctionTypeInContext(B.getTypeExpansionContext());
   if (existingType != constantFnTypeInContext) {
-    auto emitError = [&] {
-      // This can happen for example when using @_silgen_name or @_extern(c)
-      // attributes
-      SGM.diagnose(loc.getSourceLoc(), diag::function_type_mismatch,
-                   existingType, constantFnTypeInContext);
-      SGM.diagnose(f->getLocation().getSourceLoc(),
-                   diag::function_declared_here);
-      return SILUndef::get(&F, constantInfo.getSILType());
-    };
-
-    // If we have a distributed thunk, see if we only differ by isolation.
-    if (f->isDistributed() && f->isThunk()) {
-      DistributedThunkDiffChecker diffChecker;
-      if (diffChecker.visit(existingType, constantFnTypeInContext)) {
-        return emitError();
-      }
-
-      // We differ only by isolation... so do not error.
-    } else {
-      // This can happen for example when using @_silgen_name or @_extern(c)
-      // attributes
-      return emitError();
-    }
+    // This can happen for example when using @_silgen_name or @_extern(c)
+    // attributes
+    SGM.diagnose(loc.getSourceLoc(), diag::function_type_mismatch,
+                 existingType, constantFnTypeInContext);
+    SGM.diagnose(f->getLocation().getSourceLoc(),
+                 diag::function_declared_here);
+    return SILUndef::get(&F, constantInfo.getSILType());
   }
 
   if (callPreviousDynamicReplaceableImpl)
@@ -284,7 +240,7 @@ SILFunction *SILGenModule::getOrCreateForeignAsyncCompletionHandlerImplFunction(
     CanGenericSignature sig, CalleeTypeInfo &calleeInfo) {
   auto convention = *calleeInfo.foreign.async;
   auto resumeType =
-      calleeInfo.substResultType->mapTypeOutOfContext()->getReducedType(sig);
+      calleeInfo.substResultType->mapTypeOutOfEnvironment()->getReducedType(sig);
 
   CanAnyFunctionType completionHandlerOrigTy = [&]() {
     auto completionHandlerOrigTy =
@@ -343,16 +299,19 @@ SILFunction *SILGenModule::getOrCreateForeignAsyncCompletionHandlerImplFunction(
 
   auto loc = RegularLocation::getAutoGeneratedLocation();
 
+  bool checkedBridging = getASTContext().LangOpts.UseCheckedAsyncObjCBridging;
+
   Mangle::ASTMangler Mangler(getASTContext());
   auto name = Mangler.mangleObjCAsyncCompletionHandlerImpl(
       blockType, resumeType, sig,
       convention.completionHandlerFlagParamIndex()
           ? std::optional<bool>(convention.completionHandlerFlagIsErrorOnZero())
           : std::optional<bool>(),
-      /*predefined*/ false);
+      checkedBridging);
 
   SILGenFunctionBuilder builder(*this);
   auto F = builder.getOrCreateSharedFunction(loc, name, implTy,
+                                           ActorIsolation::forNonisolated(/*unsafe=*/false),
                                            IsBare, IsTransparent, IsSerialized,
                                            ProfileCounter(),
                                            IsThunk,
@@ -367,6 +326,7 @@ SILFunction *SILGenModule::getOrCreateForeignAsyncCompletionHandlerImplFunction(
     SILGenFunction SGF(*this, *F, SwiftModule);
     {
       Scope scope(SGF, loc);
+      bool useLoweredAddresses = SGF.silConv.useLoweredAddresses();
       SmallVector<ManagedValue, 4> params;
       SGF.collectThunkParams(loc, params);
 
@@ -376,8 +336,6 @@ SILFunction *SILGenModule::getOrCreateForeignAsyncCompletionHandlerImplFunction(
           SGF.B.createProjectBlockStorage(loc, blockStorage);
 
       auto &ctx = SGF.getASTContext();
-
-      bool checkedBridging = ctx.LangOpts.UseCheckedAsyncObjCBridging;
 
       ManagedValue continuation;
       {
@@ -392,13 +350,20 @@ SILFunction *SILGenModule::getOrCreateForeignAsyncCompletionHandlerImplFunction(
         continuation = SGF.B.createUncheckedAddrCast(
             loc, underlyingValueAddr,
             SILType::getPrimitiveAddressType(
-                F->mapTypeIntoContext(continuationType)->getCanonicalType()));
+                F->mapTypeIntoEnvironment(continuationType)->getCanonicalType()));
 
         // If we are not using checked bridging, we load the continuation from
         // memory since we are going to pass it in registers, not in memory to
-        // the intrinsic.
-        if (!checkedBridging)
+        // the intrinsic. A checked continuation is passed indirectly, but only
+        // in lowered-address mode; with opaque values the intrinsic takes it as
+        // a value too.
+        if (!checkedBridging) {
           continuation = SGF.B.createLoadTrivial(loc, continuation);
+        } else if (!useLoweredAddresses) {
+          auto loaded = SGF.B.emitLoadValueOperation(
+              loc, continuation.getValue(), LoadOwnershipQualifier::Copy);
+          continuation = SGF.emitManagedRValueWithCleanup(loaded);
+        }
       }
 
       // Check for an error if the convention includes one.
@@ -480,7 +445,7 @@ SILFunction *SILGenModule::getOrCreateForeignAsyncCompletionHandlerImplFunction(
         // native Swift error.
         auto nativeError = SGF.emitBridgedToNativeError(loc, matchedError);
         Type replacementTypes[]
-          = {F->mapTypeIntoContext(resumeType)->getCanonicalType()};
+          = {F->mapTypeIntoEnvironment(resumeType)->getCanonicalType()};
         auto subs = SubstitutionMap::get(errorIntrinsic->getGenericSignature(),
                                          replacementTypes,
                                          LookUpConformanceInModule());
@@ -500,31 +465,44 @@ SILFunction *SILGenModule::getOrCreateForeignAsyncCompletionHandlerImplFunction(
       }
 
       auto loweredResumeTy = SGF.getLoweredType(AbstractionPattern::getOpaque(),
-                                            F->mapTypeIntoContext(resumeType));
+                                            F->mapTypeIntoEnvironment(resumeType));
       
       // Prepare the argument for the resume intrinsic, using the non-error
       // arguments to the callback.
       {
         Scope resumeScope(SGF, loc);
-        auto resumeArgBuf = SGF.emitTemporaryAllocation(loc,
-                                              loweredResumeTy.getAddressType());
 
-        auto prepareArgument = [&](SILValue destBuf, CanType destFormalType,
-                                   ManagedValue arg, CanType argFormalType) {
+        // In lowered-address mode the intrinsic takes the resume value
+        // indirectly, so compose it in a temporary buffer. With opaque values
+        // it takes a value, so collect the bridged components and compose them
+        // into a tuple instead.
+        SILValue resumeArgBuf;
+        if (useLoweredAddresses) {
+          resumeArgBuf = SGF.emitTemporaryAllocation(
+              loc, loweredResumeTy.getAddressType());
+        }
+        SmallVector<ManagedValue, 4> resumeArgValues;
+
+        auto prepareArgument = [&](SILType destTy, SILValue destBuf,
+                                   CanType destFormalType, ManagedValue arg,
+                                   CanType argFormalType) {
           // Convert the ObjC argument to the bridged Swift representation we
           // want.
           ManagedValue bridgedArg = SGF.emitBridgedToNativeValue(
               loc, arg.copy(SGF, loc), argFormalType, destFormalType,
-              destBuf->getType().getObjectType());
+              destTy.getObjectType());
           // Force-unwrap an argument that comes to us as Optional if it's
           // formally non-optional in the return.
-          if (bridgedArg.getType().getOptionalObjectType()
-              && !destBuf->getType().getOptionalObjectType()) {
+          if (bridgedArg.getType().getOptionalObjectType() &&
+              !destTy.getOptionalObjectType()) {
             bridgedArg = SGF.emitPreconditionOptionalHasValue(loc,
                                                              bridgedArg,
                                                              /*implicit*/ true);
           }
-          bridgedArg.forwardInto(SGF, loc, destBuf);
+          if (destBuf)
+            bridgedArg.forwardInto(SGF, loc, destBuf);
+          else
+            resumeArgValues.push_back(bridgedArg);
         };
 
         // Collect the indices which correspond to the values to be returned.
@@ -548,17 +526,20 @@ SILFunction *SILGenModule::getOrCreateForeignAsyncCompletionHandlerImplFunction(
           // does not.
           return paramIndices[i] - 1;
         };
-        if (auto resumeTuple = dyn_cast<TupleType>(resumeType)) {
+        auto resumeTuple = dyn_cast<TupleType>(resumeType);
+        if (resumeTuple) {
           assert(paramIndices.size() == resumeTuple->getNumElements());
           assert(params.size() == resumeTuple->getNumElements()
                                    + 1 + (bool)errorIndex + (bool)flagIndex);
           for (unsigned i : indices(resumeTuple.getElementTypes())) {
-            auto resumeEltBuf = SGF.B.createTupleElementAddr(loc,
-                                                             resumeArgBuf, i);
+            SILValue resumeEltBuf;
+            if (resumeArgBuf)
+              resumeEltBuf = SGF.B.createTupleElementAddr(loc, resumeArgBuf, i);
             prepareArgument(
+                /*destTy*/ loweredResumeTy.getTupleElementType(i),
                 /*destBuf*/ resumeEltBuf,
                 /*destFormalType*/
-                F->mapTypeIntoContext(resumeTuple.getElementTypes()[i])
+                F->mapTypeIntoEnvironment(resumeTuple.getElementTypes()[i])
                     ->getCanonicalType(),
                 /*arg*/ params[paramIndices[i]],
                 /*argFormalType*/
@@ -567,18 +548,27 @@ SILFunction *SILGenModule::getOrCreateForeignAsyncCompletionHandlerImplFunction(
         } else {
           assert(paramIndices.size() == 1);
           assert(params.size() == 2 + (bool)errorIndex + (bool)flagIndex);
-          prepareArgument(/*destBuf*/ resumeArgBuf,
-                          /*destFormalType*/
-                          F->mapTypeIntoContext(resumeType)->getCanonicalType(),
-                          /*arg*/ params[paramIndices[0]],
-                          /*argFormalType*/
-                          blockParams[blockParamIndex(0)].getParameterType());
+          prepareArgument(
+              /*destTy*/ loweredResumeTy,
+              /*destBuf*/ resumeArgBuf,
+              /*destFormalType*/
+              F->mapTypeIntoEnvironment(resumeType)->getCanonicalType(),
+              /*arg*/ params[paramIndices[0]],
+              /*argFormalType*/
+              blockParams[blockParamIndex(0)].getParameterType());
         }
-        
+
         // Resume the continuation with the composed bridged result.
-        ManagedValue resumeArg = SGF.emitManagedBufferWithCleanup(resumeArgBuf);
+        ManagedValue resumeArg;
+        if (useLoweredAddresses) {
+          resumeArg = SGF.emitManagedBufferWithCleanup(resumeArgBuf);
+        } else if (resumeTuple) {
+          resumeArg = SGF.B.createTuple(loc, loweredResumeTy, resumeArgValues);
+        } else {
+          resumeArg = resumeArgValues[0];
+        }
         Type replacementTypes[]
-          = {F->mapTypeIntoContext(resumeType)->getCanonicalType()};
+          = {F->mapTypeIntoEnvironment(resumeType)->getCanonicalType()};
         auto subs = SubstitutionMap::get(resumeIntrinsic->getGenericSignature(),
                                          replacementTypes,
                                          LookUpConformanceInModule());
@@ -615,16 +605,16 @@ getOrCreateReabstractionThunk(CanSILFunctionType thunkType,
 
   // Mangle the reabstraction thunk.
   // Substitute context parameters out of the "from" and "to" types.
-  auto fromInterfaceType = fromType->mapTypeOutOfContext()
+  auto fromInterfaceType = fromType->mapTypeOutOfEnvironment()
     ->getCanonicalType();
-  auto toInterfaceType = toType->mapTypeOutOfContext()
+  auto toInterfaceType = toType->mapTypeOutOfEnvironment()
     ->getCanonicalType();
   CanType dynamicSelfInterfaceType;
   if (dynamicSelfType)
-    dynamicSelfInterfaceType = dynamicSelfType->mapTypeOutOfContext()
+    dynamicSelfInterfaceType = dynamicSelfType->mapTypeOutOfEnvironment()
       ->getCanonicalType();
   if (fromGlobalActorBound)
-    fromGlobalActorBound = fromGlobalActorBound->mapTypeOutOfContext()
+    fromGlobalActorBound = fromGlobalActorBound->mapTypeOutOfEnvironment()
       ->getCanonicalType();
 
   Mangle::ASTMangler NewMangler(thunkType->getASTContext());
@@ -645,9 +635,81 @@ getOrCreateReabstractionThunk(CanSILFunctionType thunkType,
       ? IsSerialized : IsNotSerialized;
   }
 
+  auto isolation = ActorIsolation::forUnspecified();
+
+  // The isolation of the thunk should match that of its type
+  // otherwise it could lead to incorrect decision optimizations.
+  if (thunkType->hasNonisolatedNonsendingIsolation())
+    isolation = ActorIsolation::forNonisolatedNonsending();
+
   SILGenFunctionBuilder builder(*this);
   return builder.getOrCreateSharedFunction(
-      loc, name, thunkDeclType, IsBare, IsTransparent, serializable,
+      loc, name, thunkDeclType, isolation, IsBare, IsTransparent, serializable,
+      ProfileCounter(), IsReabstractionThunk, IsNotDynamic, IsNotDistributed,
+      IsNotRuntimeAccessible);
+}
+
+/// Given a value, extracts all elements to `result` from this value if it's a
+/// tuple. Otherwise, add this value directly to `result`.
+static void extractAllElements(SILValue val, SILLocation loc,
+                               SILBuilder &builder,
+                               SmallVectorImpl<SILValue> &result) {
+  auto &fn = builder.getFunction();
+  auto tupleType = val->getType().getAs<TupleType>();
+  if (!tupleType) {
+    result.push_back(val);
+    return;
+  }
+  if (!fn.hasOwnership()) {
+    for (auto i : range(tupleType->getNumElements()))
+      result.push_back(builder.createTupleExtract(loc, val, i));
+    return;
+  }
+  if (tupleType->getNumElements() == 0)
+    return;
+  builder.emitDestructureValueOperation(loc, val, result);
+}
+
+/// Given a range of elements, joins these into a single value. If there's
+/// exactly one element, returns that element. Otherwise, creates a tuple using
+/// a `tuple` instruction.
+static SILValue joinElements(ArrayRef<SILValue> elements, SILBuilder &builder,
+                             SILLocation loc) {
+  if (elements.size() == 1)
+    return elements.front();
+  return builder.createTuple(loc, elements);
+}
+
+SILFunction *
+SILGenModule::getOrCreateConversionThunk(CanSILFunctionType thunkType,
+                                         CanType fromInterfaceType,
+                                         CanType toInterfaceType) {
+  assert(!fromInterfaceType->hasArchetype() &&
+         "from type must be an interface type");
+  assert(!toInterfaceType->hasArchetype() &&
+         "to type must be an interface type");
+
+  auto thunkDeclType =
+      thunkType->getWithExtInfo(thunkType->getExtInfo().withNoEscape(false));
+
+  Mangle::ASTMangler NewMangler(thunkType->getASTContext());
+  std::string name = NewMangler.mangleConversionThunk(
+      thunkType, fromInterfaceType, toInterfaceType, M.getSwiftModule());
+
+  auto loc = RegularLocation::getAutoGeneratedLocation();
+
+  auto fromLinkage = getTypeLinkage(fromInterfaceType);
+  auto toLinkage = getTypeLinkage(toInterfaceType);
+  auto maxLinkage = std::max(fromLinkage, toLinkage);
+  auto serializable = maxLinkage <= FormalLinkage::PublicNonUnique
+                          ? IsSerialized
+                          : IsNotSerialized;
+
+  auto isolation = ActorIsolation::forUnspecified();
+
+  SILGenFunctionBuilder builder(*this);
+  return builder.getOrCreateSharedFunction(
+      loc, name, thunkDeclType, isolation, IsBare, IsTransparent, serializable,
       ProfileCounter(), IsReabstractionThunk, IsNotDynamic, IsNotDistributed,
       IsNotRuntimeAccessible);
 }
@@ -672,9 +734,10 @@ SILFunction *SILGenModule::getOrCreateDerivativeVTableThunk(
                      derivativeId->getDerivativeGenericSignature()),
       /*isVTableThunk*/ true);
   auto *thunk = builder.getOrCreateFunction(
-      derivativeFnDecl, name, SILLinkage::Private, constantTy, IsBare,
-      IsTransparent, derivativeFnDeclRef.getSerializedKind(), IsNotDynamic,
-      IsNotDistributed, IsNotRuntimeAccessible, ProfileCounter(), IsThunk);
+      derivativeFnDecl, name, SILLinkage::Private, constantTy,
+      ActorIsolation::forUnspecified(), IsBare, IsTransparent,
+      derivativeFnDeclRef.getSerializedKind(), IsNotDynamic, IsNotDistributed,
+      IsNotRuntimeAccessible, ProfileCounter(), IsThunk);
   if (!thunk->empty())
     return thunk;
 
@@ -705,7 +768,11 @@ SILFunction *SILGenModule::getOrCreateDerivativeVTableThunk(
   auto apply =
       SGF.emitApplyWithRethrow(loc, derivativeFn, derivativeFnSILTy,
                                SGF.getForwardingSubstitutionMap(), args);
-  SGF.B.createReturn(loc, apply);
+  // TODO: This is a bit crazy, but apparently address lowering expects this
+  // particular code pattern
+  SmallVector<SILValue, 2> results;
+  extractAllElements(apply, loc, SGF.B, results);
+  SGF.B.createReturn(loc, joinElements(results, SGF.B, loc));
 
   return thunk;
 }

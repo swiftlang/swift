@@ -20,16 +20,20 @@
 #include "swift/AST/Types.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/AST/GenericEnvironment.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Sema/ConstraintSystem.h"
+#include "swift/Sema/TypeVariableType.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/raw_ostream.h"
 
 using namespace llvm;
 using namespace swift;
 using namespace constraints;
+
+#define DEBUG_TYPE "Constraint solver overall"
+
+STATISTIC(NumEarlyBindingAttempts, "bindings attempted before disjunctions");
+STATISTIC(NumLateBindingAttempts, "bindings attempted after disjunctions");
 
 ComponentStep::Scope::Scope(ComponentStep &component)
     : CS(component.CS), Component(component) {
@@ -143,18 +147,6 @@ void SplitterStep::computeFollowupSteps(
 }
 
 namespace {
-  /// Retrieve the size of a container.
-  template<typename Container>
-  unsigned getSize(const Container &container) {
-    return container.size();
-  }
-
-  /// Retrieve the size of a container referenced by a pointer.
-  template<typename Container>
-  unsigned getSize(const Container *container) {
-    return container->size();
-  }
-
   /// Identity getSize() for cases where we are working with a count.
   unsigned getSize(unsigned size) {
     return size;
@@ -258,113 +250,69 @@ StepResult ComponentStep::take(bool prevFailed) {
   // Setup active scope, only if previous component didn't fail.
   setupScope();
 
-  /// Try to figure out what this step is going to be,
-  /// after the scope has been established.
-  SmallString<64> potentialBindings;
-  llvm::raw_svector_ostream bos(potentialBindings);
+  auto attemptBinding = [&](const inference::BindingSet &bindingSet) {
+    if (bindingSet.getNumExactBindings() == 1)
+      ++NumEarlyBindingAttempts;
+    else
+      ++NumLateBindingAttempts;
 
-  auto bestBindings = CS.determineBestBindings([&](const BindingSet &bindings) {
-    if (CS.isDebugMode() && bindings.hasViableBindings()) {
-      bos.indent(CS.solverState->getCurrentIndent() + 2);
-      bos << "(";
-      bindings.dump(bos, CS.solverState->getCurrentIndent() + 2);
-      bos << ")\n";
-    }
-  });
-
-  auto disjunction = CS.selectDisjunction();
-  auto *conjunction = CS.selectConjunction();
-
-  if (CS.isDebugMode()) {
-    SmallVector<Constraint *, 4> disjunctions;
-    CS.collectDisjunctions(disjunctions);
-    std::vector<std::string> overloadDisjunctions;
-    for (const auto &disjunction : disjunctions) {
-      PrintOptions PO;
-      PO.PrintTypesForDebugging = true;
-
-      auto constraints = disjunction->getNestedConstraints();
-      if (constraints[0]->getKind() == ConstraintKind::BindOverload)
-        overloadDisjunctions.push_back(
-            constraints[0]->getFirstType()->getString(PO));
-    }
-
-    if (!potentialBindings.empty() || !overloadDisjunctions.empty()) {
-      auto &log = getDebugLogger();
-      log << "(Potential Binding(s): " << '\n';
-      log << potentialBindings;
-    }
-
-    if (!overloadDisjunctions.empty()) {
-      auto &log = getDebugLogger();
-      log.indent(CS.solverState->getCurrentIndent() + 2);
-      log << "Disjunction(s) = [";
-      interleave(overloadDisjunctions, log, ", ");
-      log << "]\n";
-    }
-
-    if (!potentialBindings.empty() || !overloadDisjunctions.empty()) {
-      auto &log = getDebugLogger();
-      log << ")\n";
-    }
-  }
-
-  enum class StepKind { Binding, Disjunction, Conjunction };
-
-  auto chooseStep = [&]() -> std::optional<StepKind> {
-    // Bindings usually happen first, but sometimes we want to prioritize a
-    // disjunction or conjunction.
-    if (bestBindings) {
-      if (disjunction &&
-          !bestBindings->favoredOverDisjunction(disjunction->first))
-        return StepKind::Disjunction;
-
-      if (conjunction && !bestBindings->favoredOverConjunction(conjunction))
-        return StepKind::Conjunction;
-
-      return StepKind::Binding;
-    }
-    if (disjunction)
-      return StepKind::Disjunction;
-
-    if (conjunction)
-      return StepKind::Conjunction;
-
-    return std::nullopt;
+    return suspend(
+        std::make_unique<TypeVariableStep>(CS, bindingSet.getTypeVariable(),
+                                           bindingSet, Solutions));
   };
 
-  if (auto step = chooseStep()) {
-    switch (*step) {
-    case StepKind::Binding:
-      return suspend(
-          std::make_unique<TypeVariableStep>(*bestBindings, Solutions));
-    case StepKind::Disjunction: {
-      CS.retireConstraint(disjunction->first);
-      return suspend(
-          std::make_unique<DisjunctionStep>(CS, *disjunction, Solutions));
-    }
-    case StepKind::Conjunction: {
-      CS.retireConstraint(conjunction);
+  auto attemptDisjunction = [&](std::pair<Constraint *,
+                                          llvm::TinyPtrVector<Constraint *>> disjunction) {
+    CS.retireConstraint(disjunction.first);
+    return suspend(
+        std::make_unique<DisjunctionStep>(CS, disjunction, Solutions));
+  };
+
+  auto attemptConjunction = [&](Constraint *conjunction) {
+    CS.retireConstraint(conjunction);
       return suspend(
           std::make_unique<ConjunctionStep>(CS, conjunction, Solutions));
+  };
+
+  const auto *bestBindings = CS.determineBestBindings();
+  if (!CS.shouldAttemptFixes()) {
+    // If we have a binding set ready to go, attempt it first.
+    if (bestBindings && bestBindings->getNumExactBindings() == 1) {
+      return attemptBinding(*bestBindings);
     }
-    }
-    llvm_unreachable("Unhandled case in switch!");
   }
+
+  // FIXME: Remove favoredOverDisjunction() and favoredOverConjunction().
+
+  // Check if we have a disjunction that is better than our binding set.
+  auto disjunction = CS.selectDisjunction();
+  if (disjunction &&
+      (!bestBindings ||
+       !bestBindings->favoredOverDisjunction(disjunction->first))) {
+    return attemptDisjunction(*disjunction);
+  }
+
+  // Check if we have a conjunction that is better than our binding set.
+  auto *conjunction = CS.selectConjunction();
+  if (conjunction &&
+      (!bestBindings ||
+       !bestBindings->favoredOverConjunction(conjunction))) {
+    return attemptConjunction(conjunction);
+  }
+
+  if (bestBindings)
+    return attemptBinding(*bestBindings);
 
   if (!CS.solverState->allowsFreeTypeVariables() && CS.hasFreeTypeVariables()) {
     // If there are no disjunctions or type variables to bind
     // we can't solve this system unless we have free type variables
     // allowed in the solution.
     if (CS.isDebugMode()) {
-      PrintOptions PO;
-      PO.PrintTypesForDebugging = true;
-
       auto &log = getDebugLogger();
       log << "(failed due to free variables:";
       for (auto *typeVar : CS.getTypeVariables()) {
         if (!typeVar->getImpl().hasRepresentativeOrFixed()) {
-          log << " " << typeVar->getString(PO);
+          log << " " << typeVar->getString(PrintOptions::forDebugging());
         }
       }
       log << ")\n";
@@ -375,9 +323,9 @@ StepResult ComponentStep::take(bool prevFailed) {
 
   auto printConstraints = [&](const ConstraintList &constraints) {
     for (auto &constraint : constraints) {
-      constraint.print(
-          getDebugLogger().indent(CS.solverState->getCurrentIndent()),
-          &CS.getASTContext().SourceMgr, CS.solverState->getCurrentIndent());
+      constraint.print(getDebugLogger(),
+                       &CS.getASTContext().SourceMgr,
+                       CS.solverState->getCurrentIndent());
       getDebugLogger() << "\n";
     }
   };
@@ -483,6 +431,24 @@ void TypeVariableStep::setup() {
   ++CS.solverState->NumTypeVariablesBound;
 }
 
+bool TypeVariableStep::shouldSkip(const TypeVariableBinding &choice) const {
+  // Let's always attempt types inferred from "defaultable" constraints
+  // in diagnostic mode. This allows the solver to attempt i.e. `Any`
+  // for collection literals and produce better diagnostics for for-in
+  // statements like `for (x, y, z) in [] { ... }` when pattern type
+  // could not be inferred.
+  //
+  // A notable exception are closure result types, there is no reason
+  // to attempt `Void` if there is a contextual type, it would always
+  // produce a worse solution.
+  if (CS.shouldAttemptFixes() && !TypeVar->getImpl().isClosureResultType())
+    return false;
+
+  // If this is a defaultable binding and we have found solutions,
+  // don't explore the default binding.
+  return AnySolved && choice.isDefaultable();
+}
+
 bool TypeVariableStep::attempt(const TypeVariableBinding &choice) {
   ++CS.solverState->NumTypeVariableBindings;
 
@@ -532,12 +498,6 @@ StepResult DisjunctionStep::resume(bool prevFailed) {
     if (!choice.isGenericOperator() && choice.isSymmetricOperator()) {
       if (!BestNonGenericScore || score < BestNonGenericScore) {
         BestNonGenericScore = score;
-        if (shouldSkipGenericOperators()) {
-          // The disjunction choice producer shouldn't do the work
-          // to partition the generic operator choices if generic
-          // operators are going to be skipped.
-          Producer.setNeedsGenericOperatorOrdering(false);
-        }
       }
     }
 
@@ -722,27 +682,6 @@ bool DisjunctionStep::shouldStopAt(const DisjunctionChoice &choice) const {
           shortCircuitDisjunctionAt(choice, lastChoice));
 }
 
-bool swift::isSIMDOperator(ValueDecl *value) {
-  if (!value)
-    return false;
-
-  auto func = dyn_cast<FuncDecl>(value);
-  if (!func)
-    return false;
-
-  if (!func->isOperator())
-    return false;
-
-  auto nominal = func->getDeclContext()->getSelfNominalTypeDecl();
-  if (!nominal)
-    return false;
-
-  if (nominal->getName().empty())
-    return false;
-
-  return nominal->getName().str().starts_with_insensitive("simd");
-}
-
 bool DisjunctionStep::shortCircuitDisjunctionAt(
     Constraint *currentChoice, Constraint *lastSuccessfulChoice) const {
   // Anything without a fix is better than anything with a fix.
@@ -803,6 +742,13 @@ bool ConjunctionStep::attempt(const ConjunctionElement &element) {
   // subsequent elements.
   CS.solverState->BestScore.reset();
 
+  // The number of unavailable declarations referenced by
+  // the previous element(s). Solutions of a non-isolated
+  // conjunction are not merged back into the outer score, so
+  // the first element has to inherit it from the outer context.
+  unsigned numUnavailable =
+      Conjunction->isIsolated() ? 0 : CS.CurrentScore.Data[SK_Unavailable];
+
   // Apply solution inferred for all the previous elements
   // because this element could reference declarations
   // established in previous element(s).
@@ -811,13 +757,20 @@ bool ConjunctionStep::attempt(const ConjunctionElement &element) {
     // Note that solution is removed here. This is done
     // because we want build a single complete solution
     // incrementally.
-    CS.replaySolution(Solutions.pop_back_val(),
-                      /*shouldIncrementScore=*/false);
+    auto solution = Solutions.pop_back_val();
+    numUnavailable = solution.getFixedScore().Data[SK_Unavailable];
+    CS.replaySolution(solution, /*shouldIncrementScore=*/false);
   }
 
   // Make sure that element is solved in isolation
   // by dropping all scoring information.
   CS.clearScore();
+
+  // Use of unavailable declarations cannot be affected by
+  // the context, so let's transfer it to the current element
+  // to make sure that it gets accumulated into the score
+  // of the conjunction instead of being lost here.
+  CS.increaseScore(SK_Unavailable, numUnavailable);
 
   // Reset the scope and trail counters to avoid "too complex"
   // failures when closure has a lot of elements in the body.
@@ -828,9 +781,13 @@ bool ConjunctionStep::attempt(const ConjunctionElement &element) {
   // (expression) gets a fresh time slice to get solved. This
   // is important for closures with large number of statements
   // in them.
-  if (CS.Timer) {
+  if (CS.Timer)
     CS.Timer.reset();
-    CS.startExpressionTimer(element.getLocator());
+
+  {
+    auto *locator = element.getLocator();
+    auto anchor = simplifyLocatorToAnchor(locator);
+    CS.startExpression(anchor ? anchor : locator->getAnchor());
   }
 
   auto success = element.attempt(CS);
@@ -887,23 +844,24 @@ StepResult ConjunctionStep::resume(bool prevFailed) {
     if (Solutions.size() > 1)
       filterSolutions(Solutions, /*minimize=*/true);
 
-    // In diagnostic mode we need to stop a conjunction
-    // but consider it successful if there are:
+    // In diagnostic mode we need to stop a conjunction but consider it
+    // successful if there are:
     //
-    // - More than one solution for this element. Ambiguity
-    //   needs to get propagated back to the outer context
-    //   to be diagnosed.
-    // - A single solution that requires one or more fixes,
-    //   continuing would result in more errors associated
-    //   with the failed element.
+    // - More than one solution for this element. Ambiguity needs to get
+    //   propagated back to the outer context to be diagnosed.
+    // - A single solution that requires one or more fixes or holes, since
+    //   continuing would result in more errors associated with the failed
+    //   element, and we don't preserve scores across elements.
     if (CS.shouldAttemptFixes()) {
       if (Solutions.size() > 1)
         Producer.markExhausted();
 
       if (Solutions.size() == 1) {
         auto score = Solutions.front().getFixedScore();
-        if (score.Data[SK_Fix] > 0 && !CS.isForCodeCompletion())
-          Producer.markExhausted();
+        if (!CS.isForCodeCompletion()) {
+          if (score.Data[SK_Fix] > 0 || score.Data[SK_Hole] > 0)
+            Producer.markExhausted();
+        }
       }
     } else if (Solutions.size() != 1) {
       return failConjunction();
@@ -969,19 +927,25 @@ StepResult ConjunctionStep::resume(bool prevFailed) {
           restoreBestScore();
           updateScoreAfterConjunction(solution.getFixedScore());
 
-          // Transform all of the unbound outer variables into
-          // placeholders since we are not going to solve for
-          // each ambiguous solution.
+          // Transform all of the unbound outer variables into holes since we
+          // are not going to solve for each ambiguous solution.
           {
             unsigned numHoles = 0;
             for (auto *typeVar : CS.getTypeVariables()) {
               if (!typeVar->getImpl().hasRepresentativeOrFixed()) {
-                CS.assignFixedType(
-                    typeVar, PlaceholderType::get(CS.getASTContext(), typeVar));
+                CS.assignFixedType(typeVar, HoleType::get(typeVar));
                 ++numHoles;
               }
             }
-            CS.increaseScore(SK_Hole, Conjunction->getLocator(), numHoles);
+            // Increase the score for each hole we bind. Avoid doing this for
+            // completion since it's entirely expected we'll end up with
+            // ambiguities in the body of a closure if we're completing e.g
+            // `someOverloadedFn(#^CC^#)`. As such we don't want to penalize the
+            // solution for unbound type variables outside of the body since
+            // that will prevent us from being able to eagerly prune e.g
+            // disfavored overloads in the outer scope.
+            if (!CS.isForCodeCompletion())
+              CS.increaseScore(SK_Hole, Conjunction->getLocator(), numHoles);
           }
 
           if (CS.worseThanBestSolution())
@@ -1045,7 +1009,7 @@ void ConjunctionStep::SolverSnapshot::replaySolution(const Solution &solution) {
 
   // If inference succeeded, we are done.
   auto score = solution.getFixedScore();
-  if (score.Data[SK_Fix] == 0)
+  if (score.Data[SK_Fix] == 0 && score.Data[SK_Hole] == 0)
     return;
 
   // If this conjunction represents a closure and inference

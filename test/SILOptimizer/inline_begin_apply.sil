@@ -625,6 +625,7 @@ bb0:
 
 bb1:
   dealloc_stack %stack : $*Builtin.Int16
+  end_borrow %token
   unreachable
 
 bb2:
@@ -819,4 +820,122 @@ sil [ossa] @simplest_begin_apply_yield_once_2 : $@convention(thin) () -> () {
   dealloc_stack %allocation : $*Builtin.SILToken
   %retval = tuple ()
   return %retval : $()
+}
+
+// Just make sure that inlining doesn't produce invalid SIL
+// CHECK-LABEL: sil [ossa] @co_routine_lifetime_completion :
+// CHECK:         function_ref @co_routine :
+// CHECK:       } // end sil function 'co_routine_lifetime_completion'
+sil [ossa] @co_routine_lifetime_completion : $@convention(thin) (@owned String, @in_guaranteed String) -> @owned String {
+bb0(%0 : @owned $String, %1 : $*String):
+  %2 = function_ref @call_co_routine : $@yield_once @convention(thin) (@guaranteed String, @guaranteed String) -> @yields @inout Optional<Int>
+  %3 = load_borrow %1
+  (%4, %5) = begin_apply %2(%0, %3) : $@yield_once @convention(thin) (@guaranteed String, @guaranteed String) -> @yields @inout Optional<Int>
+  %6 = load [trivial] %4
+  switch_enum %6, case #Optional.some!enumelt: bb2, case #Optional.none!enumelt: bb1
+
+bb1:
+  end_borrow %5
+  end_borrow %3
+  destroy_value [dead_end] %0
+  unreachable
+
+bb2(%12 : $Int):
+  %13 = end_apply %5 as $()
+  end_borrow %3
+  return %0
+}
+
+// Regression test: when a coroutine scope is ended via end_borrow on the token
+// (rather than end_apply/abort_apply) on a dead-end path, the inliner must
+// insert end_borrow for any owned value yielded @guaranteed before destroying
+// it. The bug was that destroy_value [dead_end] was inserted before end_borrow,
+// producing an ownership violation.
+//
+// CHECK-LABEL: sil [ossa] @test_yield_owned_end_borrow_unreachable :
+// CHECK:       bb0:
+// CHECK:         [[INSTANCE:%[^,]+]] = apply
+// CHECK:         [[BORROWED:%[^,]+]] = begin_borrow [[INSTANCE]]
+// CHECK:         end_borrow [[BORROWED]]
+// CHECK:         destroy_value [dead_end] [[INSTANCE]]
+// CHECK:         unreachable
+// CHECK-LABEL: } // end sil function 'test_yield_owned_end_borrow_unreachable'
+sil [ossa] @test_yield_owned_end_borrow_unreachable : $@convention(thin) () -> () {
+bb0:
+  %callee = function_ref @yield_owned_as_guaranteed : $@yield_once @convention(thin) () -> @yields @guaranteed SomeClass
+  (%value, %token) = begin_apply %callee() : $@yield_once @convention(thin) () -> @yields @guaranteed SomeClass
+  end_borrow %token : $Builtin.SILToken
+  unreachable
+}
+
+sil @co_routine : $@yield_once @convention(thin) (@guaranteed String) -> @yields @inout Optional<Int>
+
+sil [ossa] [transparent] @call_co_routine : $@yield_once @convention(thin) (@guaranteed String, @guaranteed String) -> @yields @inout Optional<Int> {
+bb0(%0 : @guaranteed $String, %1 : @guaranteed $String):
+
+  %2 = function_ref @co_routine : $@yield_once @convention(thin) (@guaranteed String) -> @yields @inout Optional<Int>
+  %3 = alloc_ref $SomeClass
+  (%4, %5) = begin_apply %2(%0) : $@yield_once @convention(thin) (@guaranteed String) -> @yields @inout Optional<Int>
+  yield %4, resume bb1, unwind bb2
+
+bb1:
+  %7 = end_apply %5 as $()
+  destroy_value %3
+  %9 = tuple ()
+  return %9
+
+bb2:
+  %11 = end_apply %5 as $()
+  destroy_value %3
+  unwind
+}
+
+
+sil [transparent] [ossa] @yield_nested_reborrow_phis : $@yield_once @convention(thin) (@in_guaranteed SomeClass) -> @yields @guaranteed SomeClass {
+bb0(%0 : $*SomeClass):
+  cond_br undef, bb1, bb2
+
+bb1:
+  %1 = load_borrow %0
+  %2 = begin_borrow %1
+  br bb3(%1, %2)
+
+bb2:
+  %3 = load_borrow %0
+  %4 = begin_borrow %3
+  br bb3(%3, %4)
+
+bb3(%5 : @reborrow $SomeClass, %6 : @reborrow $SomeClass):
+  %7 = borrowed %6 from (%5)
+  %8 = borrowed %5 from ()
+  yield %7, resume bb4, unwind bb5
+
+bb4:
+  end_borrow %7
+  end_borrow %8
+  %r = tuple ()
+  return %r
+
+bb5:
+  end_borrow %7
+  end_borrow %8
+  unwind
+}
+
+// The order of borrowed-from instructions doesn't reflect the nesting of the reborrow scopes.
+// Make sure that the inner scope is ended before the outer scope.
+// CHECK-LABEL: sil [ossa] @test_nested_reborrow_phis_end_borrow_unreachable :
+// CHECK:       bb3([[O:%.*]] : @reborrow $SomeClass, [[I:%.*]] : @reborrow $SomeClass):
+// CHECK-NEXT:    [[IB:%.*]] = borrowed [[I]] : $SomeClass from ([[O]] : $SomeClass)
+// CHECK-NEXT:    [[OB:%.*]] = borrowed [[O]] : $SomeClass from ()
+// CHECK-NEXT:    end_borrow [[IB]]
+// CHECK-NEXT:    end_borrow [[OB]]
+// CHECK-NEXT:    unreachable
+// CHECK-LABEL: } // end sil function 'test_nested_reborrow_phis_end_borrow_unreachable'
+sil [ossa] @test_nested_reborrow_phis_end_borrow_unreachable : $@convention(thin) (@in_guaranteed SomeClass) -> () {
+bb0(%0 : $*SomeClass):
+  %callee = function_ref @yield_nested_reborrow_phis : $@yield_once @convention(thin) (@in_guaranteed SomeClass) -> @yields @guaranteed SomeClass
+  (%value, %token) = begin_apply %callee(%0) : $@yield_once @convention(thin) (@in_guaranteed SomeClass) -> @yields @guaranteed SomeClass
+  end_borrow %token : $Builtin.SILToken
+  unreachable
 }

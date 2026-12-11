@@ -18,7 +18,6 @@
 
 #include "swift/AST/ASTMangler.h"
 #include "swift/AST/ASTPrinter.h"
-#include "swift/AST/AnyFunctionRef.h"
 #include "swift/AST/AutoDiff.h"
 #include "swift/AST/Builtins.h"
 #include "swift/AST/ConformanceLookup.h"
@@ -28,14 +27,10 @@
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/LazyResolver.h"
 #include "swift/AST/ParameterList.h"
-#include "swift/AST/SourceFile.h"
 #include "swift/AST/SubstitutionMap.h"
-#include "swift/AST/TypeCheckRequests.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/SIL/FormalLinkage.h"
 #include "swift/SIL/PrettyStackTrace.h"
 #include "swift/SIL/SILBuilder.h"
-#include "swift/SIL/TypeSubstCloner.h"
 #include "swift/SILOptimizer/Analysis/DominanceAnalysis.h"
 #include "swift/SILOptimizer/Differentiation/ADContext.h"
 #include "swift/SILOptimizer/Differentiation/JVPCloner.h"
@@ -43,10 +38,11 @@
 #include "swift/SILOptimizer/Differentiation/VJPCloner.h"
 #include "swift/SILOptimizer/PassManager/Passes.h"
 #include "swift/SILOptimizer/PassManager/Transforms.h"
+#include "swift/SILOptimizer/Transforms/AddressLowering.h"
+#include "swift/SILOptimizer/Utils/Devirtualize.h"
 #include "swift/SILOptimizer/Utils/DifferentiationMangler.h"
+#include "swift/SILOptimizer/Utils/OwnershipOptUtils.h"
 #include "swift/SILOptimizer/Utils/SILOptFunctionBuilder.h"
-#include "llvm/ADT/APSInt.h"
-#include "llvm/ADT/BreadthFirstIterator.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallSet.h"
@@ -100,6 +96,24 @@ private:
                                    SILBuilder &builder, SILLocation loc,
                                    DifferentiationInvoker invoker);
 
+  /// Creates and canonicalizes private differentiability witness for
+  /// `originalFn`, differentiating with respect to
+  /// `desiredParameterIndices`. Returns `nullptr` on failure signifying that a
+  /// diagnostic has been emitted using `invoker`.
+  SILDifferentiabilityWitness *createPrivateDifferentiabilityWitness(
+      CanSILFunctionType originalFnTy, SILFunction *originalFn,
+      IndexSubset *desiredParameterIndices, IndexSubset *desiredResultIndices,
+      SILValue original, DifferentiationInvoker invoker);
+
+  /// Resolves differentiability witness for `originalFn`. Either by looking up
+  /// for registered one with respect to posible superset of `desiredIndices`,
+  /// or creating a new private one. Returns `nullptr` on failure signifying
+  /// that a diagnostic has been emitted using `invoker`.
+  SILDifferentiabilityWitness *getOrCreateMinimalDifferentiabilitywitness(
+      CanSILFunctionType originalFnTy, SILFunction *originalFn,
+      IndexSubset *desiredParameterIndices, IndexSubset *desiredResultIndices,
+      SILValue original, DifferentiationInvoker invoker);
+
   /// Emits a reference to a derivative function of `original`, differentiated
   /// with respect to a superset of `desiredIndices`. Returns the `SILValue` for
   /// the derivative function and the actual indices that the derivative
@@ -118,6 +132,15 @@ private:
   /// SingleCurryThunk or DoubleCurryThunk kind, get the SILFunction
   /// corresponding to the function being wrapped in the thunk.
   SILFunction *getUnwrappedCurryThunkFunction(SILFunction *originalFn);
+
+  /// Emits a call to a default derivative of kind `kind` in the function `fn`
+  /// converting / reabstracting arguments and results as needed. Returns
+  /// `false` on failure (e.g. when witness does exist but there is no default
+  /// derivative of corresponding kind).
+  bool emitDefaultDerivative(SILDifferentiabilityWitness *origWitness,
+                             SILDifferentiabilityWitness *defaultWitness,
+                             SILFunction *fn,
+                             AutoDiffDerivativeFunctionKind kind);
 
 public:
   /// Construct an `DifferentiationTransformer` for the given module.
@@ -527,12 +550,141 @@ SILFunction *DifferentiationTransformer::getUnwrappedCurryThunkFunction(
   return silFnIt->second;
 }
 
+SILDifferentiabilityWitness *
+DifferentiationTransformer::createPrivateDifferentiabilityWitness(
+    CanSILFunctionType originalFnTy, SILFunction *originalFn,
+    IndexSubset *desiredParameterIndices, IndexSubset *desiredResultIndices,
+    SILValue original, DifferentiationInvoker invoker) {
+  // Check non-differentiable cases before creating a new private
+  // differentiability witness.
+
+  // If the function is intentionally marked as being opaque to
+  // differentiation, then we should not create a task for it.
+  if (originalFn->hasSemanticsAttr("autodiff.opaque")) {
+    context.emitNondifferentiabilityError(
+        original, invoker, diag::autodiff_opaque_function_not_differentiable);
+    return nullptr;
+  }
+
+  // Check and diagnose non-differentiable arguments.
+  for (auto [paramIndex, param] :
+       llvm::enumerate(originalFnTy->getParameters())) {
+    if (!desiredParameterIndices->contains(paramIndex))
+      continue;
+
+    SILType paramType = param.getSILStorageInterfaceType();
+    if (!paramType.isDifferentiable(context.getModule())) {
+      context.emitNondifferentiabilityError(
+          original, invoker, diag::autodiff_nondifferentiable_argument);
+      return nullptr;
+    }
+  }
+
+  // Check and diagnose non-differentiable results.
+  unsigned firstSemanticParamResultIdx = originalFnTy->getNumResults();
+  unsigned firstYieldResultIndex =
+      firstSemanticParamResultIdx +
+      originalFnTy->getNumAutoDiffSemanticResultsParameters();
+  for (auto resultIndex : desiredResultIndices->getIndices()) {
+    SILType resultType;
+    if (resultIndex >= firstYieldResultIndex) {
+      auto yieldResultIndex = resultIndex - firstYieldResultIndex;
+      auto yield = originalFnTy->getYields()[yieldResultIndex];
+      // We can only differentiate indirect yields. This should be diagnosed
+      // earlier in VJPCloner.
+      assert(yield.isAutoDiffSemanticResult() && "unsupported result");
+      resultType = yield.getSILStorageInterfaceType();
+    } else if (resultIndex >= firstSemanticParamResultIdx) {
+      auto semanticResultParamIdx = resultIndex - firstSemanticParamResultIdx;
+      auto semanticResultParam = *std::next(
+          originalFnTy->getAutoDiffSemanticResultsParameters().begin(),
+          semanticResultParamIdx);
+      resultType = semanticResultParam.getSILStorageInterfaceType();
+    } else {
+      resultType =
+          originalFnTy->getResults()[resultIndex].getSILStorageInterfaceType();
+    }
+
+    if (!resultType || !resultType.isDifferentiable(context.getModule())) {
+      context.emitNondifferentiabilityError(
+          original, invoker, diag::autodiff_nondifferentiable_result);
+      return nullptr;
+    }
+  }
+
+  // Check and diagnose external declarations.
+  if (originalFn->isExternalDeclaration()) {
+    context.emitNondifferentiabilityError(
+        original, invoker, diag::autodiff_external_nondifferentiable_function);
+    return nullptr;
+  }
+
+  // Soundness check passed. Create a new differentiability witness
+  GenericSignature contextualDerivativeGenSig = GenericSignature();
+  if (invoker.getKind() ==
+      DifferentiationInvoker::Kind::IndirectDifferentiation)
+    contextualDerivativeGenSig = invoker.getIndirectDifferentiation()
+                                     .second->getDerivativeGenericSignature();
+  auto derivativeConstrainedGenSig =
+      autodiff::getConstrainedDerivativeGenericSignature(
+          originalFnTy, desiredParameterIndices, desiredResultIndices,
+          contextualDerivativeGenSig, LookUpConformanceInModule());
+
+  auto *witness = SILDifferentiabilityWitness::createDefinition(
+      context.getModule(), SILLinkage::Private, originalFn,
+      DifferentiabilityKind::Reverse, desiredParameterIndices,
+      desiredResultIndices, derivativeConstrainedGenSig, /*jvp*/ nullptr,
+      /*vjp*/ nullptr, /*isSerialized*/ false, /* isDefault */ false);
+  if (canonicalizeDifferentiabilityWitness(witness, invoker, IsNotSerialized))
+    return nullptr;
+
+  return witness;
+}
+
+SILDifferentiabilityWitness *
+DifferentiationTransformer::getOrCreateMinimalDifferentiabilitywitness(
+    CanSILFunctionType originalFnTy, SILFunction *originalFn,
+    IndexSubset *desiredParameterIndices, IndexSubset *desiredResultIndices,
+    SILValue original, DifferentiationInvoker invoker) {
+  // NOTE(TF-893): Extending capacity is necessary when `originalFnTy` has
+  // parameters corresponding to captured variables.
+  // TODO: If possible, change `autodiff::getLoweredParameterIndices` to
+  // take `CaptureInfo` into account.
+  if (originalFnTy->getNumParameters() >
+      desiredParameterIndices->getCapacity()) {
+    desiredParameterIndices = desiredParameterIndices->extendingCapacity(
+        context.getASTContext(), originalFnTy->getNumParameters());
+  }
+
+  // Look up a differentiability witness with the exact configuration.
+  auto *minimalWitness = getExactDifferentiabilityWitness(
+      context.getModule(), originalFn, desiredParameterIndices,
+      desiredResultIndices);
+
+  // Otherwise, look up a differentiability witness with a minimal superset
+  // configuration.
+  if (!minimalWitness)
+    minimalWitness = getOrCreateMinimalASTDifferentiabilityWitness(
+        context.getModule(), originalFn, DifferentiabilityKind::Reverse,
+        desiredParameterIndices, desiredResultIndices);
+
+  // Finally, try to create private differentiability witness
+  if (!minimalWitness)
+    minimalWitness = createPrivateDifferentiabilityWitness(
+        originalFnTy, originalFn, desiredParameterIndices, desiredResultIndices,
+        original, invoker);
+
+  return minimalWitness;
+}
+
 std::optional<std::pair<SILValue, AutoDiffConfig>>
 DifferentiationTransformer::emitDerivativeFunctionReference(
     SILBuilder &builder, const AutoDiffConfig &desiredConfig,
     AutoDiffDerivativeFunctionKind kind, SILValue original,
     DifferentiationInvoker invoker,
     SmallVectorImpl<AllocStackInst *> &newBuffersToDealloc) {
+  SILFunction *parentFn = original->getFunction();
+
   // If `original` is itself an `DifferentiableFunctionExtractInst` whose kind
   // matches the given kind and desired differentiation parameter indices,
   // simply extract the derivative function of its function operand, retain the
@@ -576,111 +728,16 @@ DifferentiationTransformer::emitDerivativeFunctionReference(
     auto loc = originalFRI->getLoc();
     auto *originalFn = originalFRI->getReferencedFunction();
     auto originalFnTy = originalFn->getLoweredFunctionType();
-    auto *desiredParameterIndices = desiredConfig.parameterIndices;
-    auto *desiredResultIndices = desiredConfig.resultIndices;
-    // NOTE(TF-893): Extending capacity is necessary when `originalFnTy` has
-    // parameters corresponding to captured variables.
-    // TODO: If possible, change `autodiff::getLoweredParameterIndices` to
-    // take `CaptureInfo` into account.
-    if (originalFnTy->getNumParameters() >
-        desiredParameterIndices->getCapacity()) {
-      desiredParameterIndices = desiredParameterIndices->extendingCapacity(
-          context.getASTContext(), originalFnTy->getNumParameters());
-    }
-    // Look up a differentiability witness with the exact configuration.
-    auto *minimalWitness = getExactDifferentiabilityWitness(
-        context.getModule(), originalFn, desiredParameterIndices,
-        desiredResultIndices);
-    // Otherwise, look up a differentiability witness with a minimal superset
-    // configuration.
+
+    auto *minimalWitness = getOrCreateMinimalDifferentiabilitywitness(
+        originalFnTy, originalFn, desiredConfig.parameterIndices,
+        desiredConfig.resultIndices, original, invoker);
+
+    // All non-differentiability cases should be diagnosted
     if (!minimalWitness)
-      minimalWitness = getOrCreateMinimalASTDifferentiabilityWitness(
-          context.getModule(), originalFn, DifferentiabilityKind::Reverse,
-          desiredParameterIndices, desiredResultIndices);
-    // If no minimal witness exists, check non-differentiable cases before
-    // creating a new private differentiability witness.
-    if (!minimalWitness) {
-      // If the function is intentionally marked as being opaque to
-      // differentiation, then we should not create a task for it.
-      if (originalFn->hasSemanticsAttr("autodiff.opaque")) {
-        context.emitNondifferentiabilityError(
-            original, invoker,
-            diag::autodiff_opaque_function_not_differentiable);
-        return std::nullopt;
-      }
-      // Check and diagnose non-differentiable arguments.
-      auto originalFnTy = originalFn->getLoweredFunctionType();
-      for (unsigned paramIndex : range(originalFnTy->getNumParameters())) {
-        if (desiredConfig.isWrtParameter(paramIndex) &&
-            !originalFnTy->getParameters()[paramIndex]
-                 .getSILStorageInterfaceType()
-                 .isDifferentiable(context.getModule())) {
-          auto diag = context.emitNondifferentiabilityError(
-              original, invoker, diag::autodiff_nondifferentiable_argument);
-          return std::nullopt;
-        }
-      }
-      // Check and diagnose non-differentiable results.
-      unsigned firstSemanticParamResultIdx = originalFnTy->getNumResults();
-      unsigned firstYieldResultIndex = originalFnTy->getNumResults() +
-        originalFnTy->getNumAutoDiffSemanticResultsParameters();
-      for (auto resultIndex : desiredResultIndices->getIndices()) {
-        SILType resultType;
-        if (resultIndex >= firstYieldResultIndex) {
-          auto yieldResultIndex = resultIndex - firstYieldResultIndex;
-          auto yield = originalFnTy->getYields()[yieldResultIndex];
-          // We can only differentiate indirect yields. This should be diagnosed
-          // earlier in VJPCloner.
-          assert(yield.isAutoDiffSemanticResult() && "unsupported result");
-          resultType = yield.getSILStorageInterfaceType();
-        } else if (resultIndex >= firstSemanticParamResultIdx) {
-          auto semanticResultParamIdx = resultIndex - firstSemanticParamResultIdx;
-          auto semanticResultParam =
-              *std::next(originalFnTy->getAutoDiffSemanticResultsParameters().begin(),
-                         semanticResultParamIdx);
-          resultType = semanticResultParam.getSILStorageInterfaceType();
-        } else {
-          resultType = originalFnTy->getResults()[resultIndex]
-                           .getSILStorageInterfaceType();
-        }
-        if (!resultType || !resultType.isDifferentiable(context.getModule())) {
-          context.emitNondifferentiabilityError(
-              original, invoker, diag::autodiff_nondifferentiable_result);
-          return std::nullopt;
-        }
-      }
-      // Check and diagnose external declarations.
-      if (originalFn->isExternalDeclaration()) {
-        context.emitNondifferentiabilityError(
-            original, invoker,
-            diag::autodiff_external_nondifferentiable_function);
-        return std::nullopt;
-      }
-      // Soundness check passed. Create a new differentiability witness and
-      // canonicalize it.
-      GenericSignature contextualDerivativeGenSig = GenericSignature();
-      if (invoker.getKind() ==
-          DifferentiationInvoker::Kind::IndirectDifferentiation)
-        contextualDerivativeGenSig =
-            invoker.getIndirectDifferentiation()
-                .second->getDerivativeGenericSignature();
-      auto derivativeConstrainedGenSig =
-          autodiff::getConstrainedDerivativeGenericSignature(
-              originalFn->getLoweredFunctionType(),
-              desiredParameterIndices, desiredResultIndices,
-              contextualDerivativeGenSig,
-              LookUpConformanceInModule());
-      minimalWitness = SILDifferentiabilityWitness::createDefinition(
-          context.getModule(), SILLinkage::Private, originalFn,
-          DifferentiabilityKind::Reverse, desiredParameterIndices,
-          desiredResultIndices, derivativeConstrainedGenSig, /*jvp*/ nullptr,
-          /*vjp*/ nullptr, /*isSerialized*/ false);
-      if (canonicalizeDifferentiabilityWitness(minimalWitness, invoker,
-                                               IsNotSerialized))
-        return std::nullopt;
-    }
-    assert(minimalWitness);
-    if (original->getFunction()->isSerialized()) {
+      return std::nullopt;
+
+    if (parentFn->isSerialized()) {
       bool isWitnessPublic;
       if (SILFunction *unwrappedFn =
               getUnwrappedCurryThunkFunction(originalFn)) {
@@ -691,15 +748,12 @@ DifferentiationTransformer::emitDerivativeFunctionReference(
         // private linkage.
         isWitnessPublic = hasPublicVisibility(unwrappedFn->getLinkage());
       } else if (originalFn->getDeclRef().getAbstractClosureExpr() &&
-                 originalFRI->getFunction()
-                     ->getDeclRef()
-                     .isDefaultArgGenerator()) {
+                 parentFn->getDeclRef().isDefaultArgGenerator()) {
         // If we reference a closure from inside default argument generator,
         // check against generator's visibility. If the function having this
         // default argument has public visibility, it's OK to have a closure
         // (which always has private visibility) as its default value.
-        isWitnessPublic =
-            hasPublicVisibility(originalFRI->getFunction()->getLinkage());
+        isWitnessPublic = hasPublicVisibility(parentFn->getLinkage());
       } else {
         isWitnessPublic = hasPublicVisibility(minimalWitness->getLinkage());
       }
@@ -709,16 +763,16 @@ DifferentiationTransformer::emitDerivativeFunctionReference(
         // FIXME: This is not a very robust way of determining if the function
         // is a default argument. Also, we have not exhaustively listed all the
         // kinds of fragility.
-        if (original->getFunction()->getLinkage() == SILLinkage::PublicNonABI)
+        if (parentFn->getLinkage() == SILLinkage::PublicNonABI)
           fragileKind = DefaultArgument;
         context.emitNondifferentiabilityError(
             original, invoker, diag::autodiff_private_derivative_from_fragile,
             fragileKind,
-            isa_and_nonnull<AbstractClosureExpr>(
-                originalFRI->getLoc().getAsASTNode<Expr>()));
+            isa_and_nonnull<AbstractClosureExpr>(loc.getAsASTNode<Expr>()));
         return std::nullopt;
       }
     }
+
     // TODO(TF-482): Move generic requirement checking logic to
     // `getExactDifferentiabilityWitness` and
     // `getOrCreateMinimalASTDifferentiabilityWitness`.
@@ -726,18 +780,18 @@ DifferentiationTransformer::emitDerivativeFunctionReference(
     // By default, use the forwarding substitution map of the original function.
     // If the original callee is a `partial_apply` or `apply` instruction, use
     // its substitution map instead.
-    auto substMap = original->getFunction()->getForwardingSubstitutionMap();
-    if (auto *pai =
-            peerThroughFunctionConversions<PartialApplyInst>(original)) {
+    auto substMap = parentFn->getForwardingSubstitutionMap();
+    if (auto *pai = peerThroughFunctionConversions<PartialApplyInst>(original))
       substMap = pai->getSubstitutionMap();
-    } else if (auto *ai = peerThroughFunctionConversions<ApplyInst>(original)) {
+    else if (auto *ai = peerThroughFunctionConversions<ApplyInst>(original))
       substMap = ai->getSubstitutionMap();
-    }
+
     if (diagnoseUnsatisfiedRequirements(
             context, original->getType().castTo<SILFunctionType>(),
             minimalWitness->getDerivativeGenericSignature(), substMap, invoker,
             original.getLoc().getSourceLoc()))
       return std::nullopt;
+
     DifferentiabilityWitnessFunctionKind witnessKind;
     switch (kind) {
     case AutoDiffDerivativeFunctionKind::JVP:
@@ -786,6 +840,50 @@ DifferentiationTransformer::emitDerivativeFunctionReference(
           diag::autodiff_member_subset_indices_not_differentiable);
       return std::nullopt;
     }
+
+    if (auto *minimalWitness = context.getModule().loadDifferentiabilityWitness(
+            {requirementDeclRef.mangle(), DifferentiabilityKind::Reverse,
+             *minimalConfig})) {
+      auto substMap = parentFn->getForwardingSubstitutionMap();
+      if (auto *pai =
+              peerThroughFunctionConversions<PartialApplyInst>(original))
+        substMap = pai->getSubstitutionMap();
+      else if (auto *ai = peerThroughFunctionConversions<ApplyInst>(original))
+        substMap = ai->getSubstitutionMap();
+
+      if (diagnoseUnsatisfiedRequirements(
+              context, original->getType().castTo<SILFunctionType>(),
+              minimalWitness->getDerivativeGenericSignature(), substMap,
+              invoker, original.getLoc().getSourceLoc()))
+        return std::nullopt;
+
+      DifferentiabilityWitnessFunctionKind witnessKind;
+      switch (kind) {
+      case AutoDiffDerivativeFunctionKind::JVP:
+        witnessKind = DifferentiabilityWitnessFunctionKind::JVP;
+        break;
+      case AutoDiffDerivativeFunctionKind::VJP:
+        witnessKind = DifferentiabilityWitnessFunctionKind::VJP;
+        break;
+      }
+
+      auto *derivativeFnRef = builder.createDifferentiabilityWitnessFunction(
+          loc, witnessKind, minimalWitness);
+
+      auto convertedRef = reapplyFunctionConversion(
+          context, derivativeFnRef, witnessMethod, original, builder, loc,
+          newBuffersToDealloc, desiredConfig.parameterIndices,
+          desiredConfig.resultIndices,
+          derivativeFnRef->getType()
+              .getASTType()
+              ->castTo<SILFunctionType>()
+              ->getSubstGenericSignature());
+
+      return std::make_pair(convertedRef, minimalWitness->getConfig());
+    } else {
+      // TBD: We can continue only if the original function is @differentiable
+    }
+
     // Emit a `witness_method` instruction for the derivative function.
     auto originalType = witnessMethod->getType().castTo<SILFunctionType>();
     auto assocType = originalType->getAutoDiffDerivativeFunctionType(
@@ -860,45 +958,59 @@ DifferentiationTransformer::emitDerivativeFunctionReference(
 // `SILDifferentiabilityWitness` processing
 //===----------------------------------------------------------------------===//
 
+static StringRef getIRName(SILFunction *F) {
+  if (!F->asmName().empty())
+    return F->asmName();
+
+  return F->getName();
+}
+
 static SILFunction *createEmptyVJP(ADContext &context,
                                    SILDifferentiabilityWitness *witness,
                                    SerializedKind_t isSerialized) {
   auto original = witness->getOriginalFunction();
   auto config = witness->getConfig();
+  auto originalTy = original->getLoweredFunctionType();
+  auto &module = context.getModule();
+
   LLVM_DEBUG({
     auto &s = getADDebugStream();
-    s << "Creating VJP for " << original->getName() << ":\n\t";
-    s << "Original type: " << original->getLoweredFunctionType() << "\n\t";
+    s << "Creating VJP for " << getIRName(original) << ":\n\t";
+    s << "Original type: " << originalTy << "\n\t";
     s << "Config: " << config << "\n\t";
   });
-
-  auto &module = context.getModule();
-  auto originalTy = original->getLoweredFunctionType();
 
   // === Create an empty VJP. ===
   Mangle::DifferentiationMangler mangler(context.getASTContext());
   auto vjpName = mangler.mangleDerivativeFunction(
-      original->getName(), AutoDiffDerivativeFunctionKind::VJP, config);
+      getIRName(original), AutoDiffDerivativeFunctionKind::VJP, config);
   auto vjpCanGenSig = witness->getDerivativeGenericSignature().getCanonicalSignature();
   GenericEnvironment *vjpGenericEnv = nullptr;
-  if (vjpCanGenSig && !vjpCanGenSig->areAllParamsConcrete())
+  if (vjpCanGenSig.isEffectivelyGeneric())
     vjpGenericEnv = vjpCanGenSig.getGenericEnvironment();
   auto vjpType = originalTy->getAutoDiffDerivativeFunctionType(
       config.parameterIndices, config.resultIndices,
-      AutoDiffDerivativeFunctionKind::VJP,
-      module.Types, LookUpConformanceInModule(),
-      vjpCanGenSig,
-      /*isReabstractionThunk*/ original->isThunk() == IsReabstractionThunk);
+      AutoDiffDerivativeFunctionKind::VJP, module.Types,
+      LookUpConformanceInModule(), vjpCanGenSig,
+      /*isReabstractionThunk*/ original->isThunk() == IsReabstractionThunk,
+      /*origTypeOfAbstraction*/ CanType(), witness->isDefault());
 
   SILOptFunctionBuilder fb(context.getTransform());
   auto *vjp = fb.createFunction(
       witness->getLinkage(),
       context.getASTContext().getIdentifier(vjpName).str(), vjpType,
-      vjpGenericEnv, original->getLocation(), original->isBare(),
-      IsNotTransparent, isSerialized, original->isDynamicallyReplaceable(),
-      original->isDistributed(),
+      original->getActorIsolation(), vjpGenericEnv, original->getLocation(),
+      original->isBare(), IsNotTransparent, isSerialized,
+      original->isDynamicallyReplaceable(), original->isDistributed(),
       original->isRuntimeAccessible());
   vjp->setDebugScope(new (module) SILDebugScope(original->getLocation(), vjp));
+  // The VJP (and the pullback nested in it) is generated in the form of the
+  // original: lowered-address if AddressLowering has run, opaque-value if not.
+  vjp->inheritDerivedFrom(original);
+
+  if (original->getInlineStrategy() == AlwaysInline ||
+      original->getInlineStrategy() == HeuristicAlwaysInline)
+    vjp->setInlineStrategy(HeuristicAlwaysInline);
 
   LLVM_DEBUG(llvm::dbgs() << "VJP type: " << vjp->getLoweredFunctionType()
                           << "\n");
@@ -910,39 +1022,46 @@ static SILFunction *createEmptyJVP(ADContext &context,
                                    SerializedKind_t isSerialized) {
   auto original = witness->getOriginalFunction();
   auto config = witness->getConfig();
+  auto originalTy = original->getLoweredFunctionType();
+  auto &module = context.getModule();
+
   LLVM_DEBUG({
     auto &s = getADDebugStream();
-    s << "Creating JVP for " << original->getName() << ":\n\t";
-    s << "Original type: " << original->getLoweredFunctionType() << "\n\t";
+    s << "Creating VJP for " << getIRName(original) << ":\n\t";
+    s << "Original type: " << originalTy << "\n\t";
     s << "Config: " << config << "\n\t";
   });
 
-  auto &module = context.getModule();
-  auto originalTy = original->getLoweredFunctionType();
-
   Mangle::DifferentiationMangler mangler(context.getASTContext());
   auto jvpName = mangler.mangleDerivativeFunction(
-      original->getName(), AutoDiffDerivativeFunctionKind::JVP, config);
+      getIRName(original), AutoDiffDerivativeFunctionKind::JVP, config);
   auto jvpCanGenSig = witness->getDerivativeGenericSignature().getCanonicalSignature();
   GenericEnvironment *jvpGenericEnv = nullptr;
-  if (jvpCanGenSig && !jvpCanGenSig->areAllParamsConcrete())
+  if (jvpCanGenSig.isEffectivelyGeneric())
     jvpGenericEnv = jvpCanGenSig.getGenericEnvironment();
   auto jvpType = originalTy->getAutoDiffDerivativeFunctionType(
       config.parameterIndices, config.resultIndices,
-      AutoDiffDerivativeFunctionKind::JVP,
-      module.Types, LookUpConformanceInModule(),
-      jvpCanGenSig,
-      /*isReabstractionThunk*/ original->isThunk() == IsReabstractionThunk);
+      AutoDiffDerivativeFunctionKind::JVP, module.Types,
+      LookUpConformanceInModule(), jvpCanGenSig,
+      /*isReabstractionThunk*/ original->isThunk() == IsReabstractionThunk,
+      /*origTypeOfAbstraction*/ CanType(), witness->isDefault());
 
   SILOptFunctionBuilder fb(context.getTransform());
   auto *jvp = fb.createFunction(
       witness->getLinkage(),
       context.getASTContext().getIdentifier(jvpName).str(), jvpType,
-      jvpGenericEnv, original->getLocation(), original->isBare(),
-      IsNotTransparent, isSerialized, original->isDynamicallyReplaceable(),
-      original->isDistributed(),
+      original->getActorIsolation(), jvpGenericEnv, original->getLocation(),
+      original->isBare(), IsNotTransparent, isSerialized,
+      original->isDynamicallyReplaceable(), original->isDistributed(),
       original->isRuntimeAccessible());
   jvp->setDebugScope(new (module) SILDebugScope(original->getLocation(), jvp));
+  // The JVP (and the differential nested in it) is generated in the form of the
+  // original: lowered-address if AddressLowering has run, opaque-value if not.
+  jvp->inheritDerivedFrom(original);
+
+  if (original->getInlineStrategy() == AlwaysInline ||
+      original->getInlineStrategy() == HeuristicAlwaysInline)
+    jvp->setInlineStrategy(HeuristicAlwaysInline);
 
   LLVM_DEBUG(llvm::dbgs() << "JVP type: " << jvp->getLoweredFunctionType()
                           << "\n");
@@ -974,11 +1093,145 @@ static void emitFatalError(ADContext &context, SILFunction *f,
   auto fnBuilder = SILOptFunctionBuilder(context.getTransform());
   auto *fatalErrorFn = fnBuilder.getOrCreateFunction(
       loc, fatalErrorFuncName, SILLinkage::PublicExternal, fatalErrorFnType,
-      IsNotBare, IsNotTransparent, IsNotSerialized, IsNotDynamic,
-      IsNotDistributed, IsNotRuntimeAccessible, ProfileCounter(), IsNotThunk);
+      ActorIsolation::forUnspecified(), IsNotBare, IsNotTransparent,
+      IsNotSerialized, IsNotDynamic, IsNotDistributed, IsNotRuntimeAccessible,
+      ProfileCounter(), IsNotThunk);
   auto *fatalErrorFnRef = builder.createFunctionRef(loc, fatalErrorFn);
   builder.createApply(loc, fatalErrorFnRef, SubstitutionMap(), {});
   builder.createUnreachable(loc);
+
+  // Replacing the whole function with an `fatalError` call and an `unreachable`
+  // does not create incomplete lifetimes.
+  f->setNeedCompleteLifetimes(false);
+}
+
+static SILDifferentiabilityWitness *
+getDefaultDerivativeWitness(SILDifferentiabilityWitness *witness) {
+  auto originalFn = witness->getOriginalFunction();
+
+  if (auto *originalAFD = findAbstractFunctionDecl(originalFn)) {
+    for (auto *requirementDecl :
+         originalAFD->getSatisfiedProtocolRequirements()) {
+      SILDeclRef requirementDeclRef(requirementDecl);
+      IndexSubset *minimalASTParamIndices = nullptr;
+      auto minimalConfig = findMinimalDerivativeConfiguration(
+          requirementDeclRef.getAbstractFunctionDecl(),
+          witness->getParameterIndices(), minimalASTParamIndices);
+      if (!minimalConfig)
+        continue;
+
+      auto *minimalWitness = witness->getModule().loadDifferentiabilityWitness(
+          {requirementDeclRef.mangle(), DifferentiabilityKind::Reverse,
+           *minimalConfig});
+      if (minimalWitness && minimalWitness->isDefault())
+        return minimalWitness;
+    }
+  }
+
+  return nullptr;
+}
+
+static SubstitutionMap getRequirementToWitnessThunkSubs(SILFunction *witness) {
+  auto *witnessAFD = findAbstractFunctionDecl(witness);
+  assert(witnessAFD && "expected AST functions");
+
+  auto *NTD = witnessAFD->getDeclContext()->getSelfNominalTypeDecl();
+  if (!NTD)
+    return {};
+
+  for (auto *conf : NTD->getAllConformances()) {
+    if (conf->isInvalid())
+      continue;
+
+    auto root = conf->getRootConformance();
+    SmallVector<Witness, 1> wts;
+    root->forEachValueWitness([&](ValueDecl *decl, Witness wt) {
+      if (wt.getDecl() == witnessAFD)
+        wts.push_back(wt);
+    });
+
+    if (!wts.empty())
+      return wts.front().getRequirementToWitnessThunkSubs();
+  }
+
+  return {};
+}
+
+// Emit a call to default derivative of kind `kind` performing reabstractions
+// as necessary
+bool DifferentiationTransformer::emitDefaultDerivative(
+    SILDifferentiabilityWitness *origWitness,
+    SILDifferentiabilityWitness *defaultWitness, SILFunction *fn,
+    AutoDiffDerivativeFunctionKind kind) {
+  auto loc = fn->getLocation();
+  auto &module = fn->getModule();
+
+  auto originalFn = origWitness->getOriginalFunction();
+  auto wtThunkSubMap = getRequirementToWitnessThunkSubs(originalFn);
+
+  if (!wtThunkSubMap)
+    return false;
+
+  SILFunction *defaultDerivative = nullptr;
+  if (kind == AutoDiffDerivativeFunctionKind::JVP)
+    defaultDerivative = defaultWitness->getJVP();
+  else if (kind == AutoDiffDerivativeFunctionKind::VJP)
+    defaultDerivative = defaultWitness->getVJP();
+
+  if (!defaultDerivative)
+    return false;
+
+  auto sm = SubstitutionMap::get(
+      defaultWitness->getDerivativeGenericSignature(),
+      [&](SubstitutableType *type) {
+        auto protoTy = QuerySubstitutionMap{wtThunkSubMap}(type);
+        return fn->mapTypeIntoEnvironment(protoTy->mapTypeOutOfEnvironment());
+      },
+      LookUpConformanceInModule());
+
+  auto *entry = fn->createBasicBlock();
+  createEntryArguments(fn);
+  SILBuilder builder(entry);
+  SILOptFunctionBuilder fb(context.getTransform());
+
+  auto *defaultDerivRef = builder.createFunctionRef(loc, defaultDerivative);
+  SILValue defaultDeriv = builder.createPartialApply(
+      loc, defaultDerivRef, sm, {}, ParameterConvention::Direct_Guaranteed);
+
+  auto fromType = defaultDeriv->getType().getAs<SILFunctionType>();
+  auto toType =
+      fn->getLoweredFunctionType()
+          ->getWithRepresentation(SILFunctionTypeRepresentation::Thick)
+          ->substGenericArgs(module, fn->getForwardingSubstitutionMap(),
+                             fn->getTypeExpansionContext());
+  auto unsubstFromType = fromType->getUnsubstitutedType(module);
+  auto unsubstToType = toType->getUnsubstitutedType(module);
+
+  auto *thunk = getOrCreateReabstractionThunk(fb, module, fn->getLocation(), fn,
+                                              unsubstFromType, unsubstToType);
+  if (fromType != unsubstFromType)
+    defaultDeriv = builder.createConvertFunction(
+        loc, defaultDeriv, SILType::getPrimitiveObjectType(unsubstFromType));
+
+  auto *thunkRef = builder.createFunctionRef(loc, thunk);
+  SmallVector<SILValue, 4> args(fn->getArguments());
+  args.push_back(defaultDeriv);
+
+  auto vjpResult = builder.createApply(
+      loc, thunkRef, fn->getForwardingSubstitutionMap(), args);
+  builder.emitDestroyValueOperation(loc, defaultDeriv);
+  builder.createReturn(loc, vjpResult);
+
+  auto *pm = &context.getPassManager();
+  pm->getSwiftPassInvocation()->initializeNestedSwiftPassInvocation(fn);
+  completeAllLifetimes(pm, fn);
+  pm->getSwiftPassInvocation()->deinitializeNestedSwiftPassInvocation();
+
+#ifndef NDEBUG
+  fn->verify();
+#endif
+
+  return true;
 }
 
 /// Returns true on error.
@@ -1006,8 +1259,16 @@ bool DifferentiationTransformer::canonicalizeDifferentiabilityWitness(
   // HiddenExternal if we only have declaration without definition), we want
   // derivatives to be serialized and do not patch `serializeFunctions`.
   if (orig->getLinkage() == SILLinkage::HiddenExternal &&
-      !orig->markedAsAlwaysEmitIntoClient())
+      !orig->isAlwaysEmitIntoClient())
     serializeFunctions = IsNotSerialized;
+
+  // VJP and JVP should match in terms of serialization, so if one is
+  // specified then the empty one should have the same serialization
+  // kind
+  if (auto *jvpFunc = witness->getJVP())
+    serializeFunctions = jvpFunc->getSerializedKind();
+  if (auto *vjpFunc = witness->getVJP())
+    serializeFunctions = vjpFunc->getSerializedKind();
 
   // If the JVP doesn't exist, need to synthesize it.
   if (!witness->getJVP()) {
@@ -1025,35 +1286,48 @@ bool DifferentiationTransformer::canonicalizeDifferentiabilityWitness(
     witness->setJVP(jvp);
     context.recordGeneratedFunction(jvp);
 
-    // For now, only do JVP generation if the flag is enabled and if custom VJP
-    // does not exist. If custom VJP exists but custom JVP does not, skip JVP
-    // generation because generated JVP may not match semantics of custom VJP.
-    // Instead, create an empty JVP.
-    if (context.getASTContext()
-            .LangOpts.hasFeature(Feature::ForwardModeDifferentiation) &&
-        !witness->getVJP()) {
-      // JVP and differential generation do not currently support functions with
-      // multiple basic blocks.
-      if (orig->size() > 1) {
-        context.emitNondifferentiabilityError(orig->getLocation().getSourceLoc(),
-                                              invoker,
-                                              diag::autodiff_jvp_control_flow_not_supported);
-        return true;
+    // See, if we can delegate to default derivative
+    auto *defaultWitness = getDefaultDerivativeWitness(witness);
+    bool noDefault =
+        !defaultWitness ||
+        !emitDefaultDerivative(witness, defaultWitness, jvp,
+                               AutoDiffDerivativeFunctionKind::JVP);
+
+    if (noDefault) {
+      // For now, only do JVP generation if the flag is enabled and if custom
+      // VJP does not exist. If custom VJP exists but custom JVP does not, skip
+      // JVP generation because generated JVP may not match semantics of custom
+      // VJP. Instead, create an empty JVP.
+      if (context.getASTContext().LangOpts.hasFeature(
+              Feature::ForwardModeDifferentiation) &&
+          !witness->getVJP()) {
+        // JVP and differential generation do not currently support functions
+        // with multiple basic blocks.
+        if (orig->size() > 1) {
+          context.emitNondifferentiabilityError(
+              orig->getLocation().getSourceLoc(), invoker,
+              diag::autodiff_jvp_control_flow_not_supported);
+          return true;
+        }
+        // Emit JVP function.
+        JVPCloner cloner(context, witness, jvp, invoker);
+        if (cloner.run())
+          return true;
+      } else {
+        // If JVP generation is disabled or a user-defined custom VJP function
+        // exists, fatal error with a nice message.
+        emitFatalError(context, jvp,
+                       "_fatalErrorForwardModeDifferentiationDisabled");
+        LLVM_DEBUG(getADDebugStream()
+                   << "Generated empty JVP for " << getIRName(orig) << ":\n"
+                   << *jvp);
       }
-      // Emit JVP function.
-      JVPCloner cloner(context, witness, jvp, invoker);
-      if (cloner.run())
-        return true;
-    } else {
-      // If JVP generation is disabled or a user-defined custom VJP function
-      // exists, fatal error with a nice message.
-      emitFatalError(context, jvp,
-                     "_fatalErrorForwardModeDifferentiationDisabled");
-      LLVM_DEBUG(getADDebugStream()
-                 << "Generated empty JVP for "
-                 << orig->getName() << ":\n"
-                 << *jvp);
     }
+
+    auto *pm = &context.getPassManager();
+    pm->getSwiftPassInvocation()->initializeNestedSwiftPassInvocation(jvp);
+    lowerAddress(pm, jvp);
+    pm->getSwiftPassInvocation()->deinitializeNestedSwiftPassInvocation();
   }
 
   // If the VJP doesn't exist, need to synthesize it.
@@ -1069,10 +1343,27 @@ bool DifferentiationTransformer::canonicalizeDifferentiabilityWitness(
     auto *vjp = createEmptyVJP(context, witness, serializeFunctions);
     witness->setVJP(vjp);
     context.recordGeneratedFunction(vjp);
-    // Emit VJP function.
-    VJPCloner cloner(context, witness, vjp, invoker);
-    return cloner.run();
+
+    // See, if we can delegate to default derivative
+    auto *defaultWitness = getDefaultDerivativeWitness(witness);
+    bool noDefault =
+        !defaultWitness ||
+        !emitDefaultDerivative(witness, defaultWitness, vjp,
+                               AutoDiffDerivativeFunctionKind::VJP);
+
+    if (noDefault) {
+      // Emit VJP function.
+      VJPCloner cloner(context, witness, vjp, invoker);
+      if (cloner.run())
+        return true;
+    }
+
+    auto *pm = &context.getPassManager();
+    pm->getSwiftPassInvocation()->initializeNestedSwiftPassInvocation(vjp);
+    lowerAddress(pm, vjp);
+    pm->getSwiftPassInvocation()->deinitializeNestedSwiftPassInvocation();
   }
+
   return false;
 }
 
@@ -1122,7 +1413,7 @@ static SILValue promoteCurryThunkApplicationToDifferentiableFunction(
   // Create a new curry thunk.
   AutoDiffConfig desiredConfig(parameterIndices, resultIndices);
   // TODO(TF-685): Use more principled mangling for thunks.
-  auto newThunkName = "AD__" + thunk->getName().str() +
+  auto newThunkName = "AD__" + getIRName(thunk).str() +
                       "__differentiable_curry_thunk_" + desiredConfig.mangle();
 
   // Construct new curry thunk type with `@differentiable` function
@@ -1144,10 +1435,10 @@ static SILValue promoteCurryThunkApplicationToDifferentiableFunction(
   SILOptFunctionBuilder fb(dt.getTransform());
   auto *newThunk = fb.getOrCreateFunction(
       loc, newThunkName, getSpecializedLinkage(thunk, thunk->getLinkage()),
-      thunkType, thunk->isBare(), thunk->isTransparent(),
-      thunk->getSerializedKind(), thunk->isDynamicallyReplaceable(),
-      thunk->isDistributed(), thunk->isRuntimeAccessible(), ProfileCounter(),
-      thunk->isThunk());
+      thunkType, ActorIsolation::forUnspecified(), thunk->isBare(),
+      thunk->isTransparent(), thunk->getSerializedKind(),
+      thunk->isDynamicallyReplaceable(), thunk->isDistributed(),
+      thunk->isRuntimeAccessible(), ProfileCounter(), thunk->isThunk());
   // If new thunk is newly created: clone the old thunk body, wrap the
   // returned function value with an `differentiable_function`
   // instruction, and process the `differentiable_function` instruction.

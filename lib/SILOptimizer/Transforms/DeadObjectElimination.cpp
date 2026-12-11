@@ -24,9 +24,7 @@
 //===----------------------------------------------------------------------===//
 
 #define DEBUG_TYPE "dead-object-elim"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/IndexTrie.h"
-#include "swift/AST/ResilienceExpansion.h"
 #include "swift/SIL/BasicBlockUtils.h"
 #include "swift/SIL/DebugUtils.h"
 #include "swift/SIL/InstructionUtils.h"
@@ -90,7 +88,7 @@ static SILFunction *getDestructor(AllocRefInstBase *ARI) {
     return nullptr;
 
   // We only support classes.
-  ClassDecl *ClsDecl = ARI->getType().getClassOrBoundGenericClass();
+  ClassDecl *ClsDecl = ARI->getType().getClassDecl();
   if (!ClsDecl)
     return nullptr;
 
@@ -318,7 +316,8 @@ static bool canZapInstruction(SILInstruction *Inst, bool acceptRefCountInsts,
   // The value form of zero init is not a user of any operand. The address
   // form however is easily zappable because it's always a trivial store.
   if (auto bi = dyn_cast<BuiltinInst>(Inst)) {
-    if (bi->getBuiltinKind() == BuiltinValueKind::ZeroInitializer) {
+    if (bi->getBuiltinKind() == BuiltinValueKind::ZeroInitializer ||
+        bi->getBuiltinKind() == BuiltinValueKind::PrepareInitialization) {
       return true;
     }
   }
@@ -350,6 +349,8 @@ static bool onlyStoresToTailObjects(BuiltinInst *destroyArray,
 
   // Check if the destroyArray destroys the tail elements of allocRef.
   auto destroyPath = AccessPath::compute(destroyArray->getArguments()[1]);
+  if (!destroyPath.isValid())
+    return false;
   AccessStorage storage = destroyPath.getStorage();
   if (auto *beginDealloc = dyn_cast<BeginDeallocRefInst>(storage.getRoot())) {
     destroyPath = AccessPath(
@@ -685,7 +686,7 @@ recursivelyCollectInteriorUses(ValueBase *DefInst,
         continue;
       }
       ArraySemanticsCall AS(svi);
-      if (AS.getKind() == swift::ArrayCallKind::kArrayFinalizeIntrinsic) {
+      if (AS.getKind() == ArrayCallKind::kArrayFinalizeIntrinsic) {
         if (!recursivelyCollectInteriorUses(svi, AddressNode, IsInteriorAddress))
           return false;
         continue;
@@ -784,7 +785,8 @@ class DeadObjectElimination : public SILFunctionTransform {
   DominanceInfo *domInfo = nullptr;
 
   void removeInstructions(ArrayRef<SILInstruction*> toRemove);
-  
+  void removeKeyPathAndUsers(ArrayRef<SILInstruction*> toRemove);
+
   /// Try to salvage the debug info for a dead instruction removed by
   /// DeadObjectElimination.
   ///
@@ -857,20 +859,44 @@ DeadObjectElimination::removeInstructions(ArrayRef<SILInstruction*> toRemove) {
   }
 }
 
+void
+DeadObjectElimination::removeKeyPathAndUsers(
+    ArrayRef<SILInstruction*> toRemove) {
+  // Drop all result uses up front so each instruction satisfies
+  // InstructionDeleter's incidental-use precondition. This also keeps the
+  // lifetime fixup below from compensating uses within the dead graph itself:
+  // undef operands have None ownership and are never consuming.
+  for (auto *I : toRemove)
+    I->replaceAllUsesOfAllResultsWithUndef();
+
+  if (!getFunction()->hasOwnership()) {
+    for (auto *I : toRemove)
+      deleter.forceDelete(I);
+    return;
+  }
+
+  // In ossa, fix lifetimes so that consuming operands defined outside the dead
+  // graph get a compensating destroy_value. This covers the keypath's own
+  // pattern operands as well as owned values consumed by a removed user (e.g. a
+  // struct that packages the dead keypath together with an unrelated owned
+  // value, as in https://github.com/swiftlang/swift/issues/89791).
+  for (auto *I : toRemove)
+    deleter.forceDeleteAndFixLifetimes(I);
+}
+
 void DeadObjectElimination::salvageDebugInfo(SILInstruction *toBeRemoved) {
   auto *SI = dyn_cast<StoreInst>(toBeRemoved);
   if (!SI)
     return;
 
+  // TODO: this logic should be merged with the regular salvageDebugInfo.
+  // debug_value on the alloc_stack are not handled?
   auto *parent = SI->getDest()->getDefiningInstruction();
   auto varInfo = buildDIExpression(parent);
   if (!varInfo)
     return;
 
-  // Note: The instruction should logically be in SI's scope.
-  // However, LLVM does not support variables and stores in different scopes,
-  // so we use the variable's scope.
-  SILBuilder Builder(SI, varInfo->Scope);
+  SILBuilderWithScope Builder(SI);
   Builder.createDebugValue(SI->getLoc(), SI->getSrc(), *varInfo);
 }
 
@@ -882,8 +908,10 @@ DeadObjectElimination::buildDIExpression(SILInstruction *current) {
     auto var = dvci->getVarInfo();
     if (!var)
       return {};
-    if (!var->Type)
-      var->Type = dvci->getElementType();
+    // Strip op_deref: we are salvaging an element being stored.
+    // Note: as this is an AllocStackInst, the DIExpr is always
+    // a single op_deref.
+    var->DIExpr = {};
     return var;
   }
   if (auto *tupleAddr = dyn_cast<TupleElementAddrInst>(current)) {
@@ -1051,42 +1079,42 @@ bool DeadObjectElimination::processKeyPath(KeyPathInst *KPI) {
     return false;
   }
 
-  bool hasOwnership = KPI->getFunction()->hasOwnership();
-  for (const Operand &Op : KPI->getPatternOperands()) {
+  if (!KPI->getFunction()->hasOwnership()) {
     // In non-ossa, bail out if we have non-trivial pattern operands.
-    if (!hasOwnership) {
-      if (Op.get()->getType().isTrivial(*KPI->getFunction()))
-        return false;
-      continue;
-    }
-    // In ossa, bail out if we have non-trivial pattern operand values that are
-    // lexical.
-    if (Op.get()->isLexical()) {
-      return false;
-    }
-  }
-
-  if (KPI->getFunction()->hasOwnership()) {
     for (const Operand &Op : KPI->getPatternOperands()) {
-      if (Op.get()->getType().isTrivial(*KPI->getFunction()))
-        continue;
-      // In ossa, we are going to delete the dead keypath which was consuming
-      // the pattern operand and insert a destroy_value of the pattern operand
-      // value. This is shortening the pattern operand value's lifetime. Check
-      // if there was a pointer escape, if so bail out.
-      if (findPointerEscape(Op.get())) {
+      if (!Op.get()->getType().isTrivial(*KPI->getFunction()))
         return false;
+    }
+  } else {
+    // In ossa, removeKeyPathAndUsers compensates every consuming operand of a
+    // removed instruction whose value is defined outside the dead graph with a
+    // destroy_value inserted at the deletion point. This covers the keypath's
+    // own pattern operands as well as owned values consumed by a removed user
+    // (e.g. a struct that packages the dead keypath together with an unrelated
+    // owned value). Inserting the destroy at the deletion point shortens those
+    // values' lifetimes, so bail out if any of them is lexical or has a pointer
+    // escape.
+    InstructionSet usersToRemoveSet(KPI->getFunction());
+    for (auto *user : UsersToRemove)
+      usersToRemoveSet.insert(user);
+    for (auto *user : UsersToRemove) {
+      for (const Operand &op : user->getAllOperands()) {
+        if (!op.isConsuming())
+          continue;
+        SILValue value = op.get();
+        // Values defined within the dead graph are replaced with undef before
+        // deletion, so they are never compensated.
+        if (auto *def = value->getDefiningInstruction())
+          if (usersToRemoveSet.contains(def))
+            continue;
+        if (value->isLexical() || findPointerEscape(value))
+          return false;
       }
-    }
-    for (const Operand &Op : KPI->getPatternOperands()) {
-      if (Op.get()->getType().isTrivial(*KPI->getFunction()))
-        continue;
-      SILBuilderWithScope(KPI).createDestroyValue(KPI->getLoc(), Op.get());
     }
   }
 
   // Remove the keypath and all of its users.
-  removeInstructions(
+  removeKeyPathAndUsers(
     ArrayRef<SILInstruction*>(UsersToRemove.begin(), UsersToRemove.end()));
   LLVM_DEBUG(llvm::dbgs() << "    Success! Eliminating keypath.\n");
 
@@ -1302,6 +1330,6 @@ bool DeadObjectElimination::insertCompensatingReleases(SILInstruction *before,
 //                              Top Level Driver
 //===----------------------------------------------------------------------===//
 
-SILTransform *swift::createDeadObjectElimination() {
+SILTransform *swift::createLegacyDeadObjectElimination() {
   return new DeadObjectElimination();
 }

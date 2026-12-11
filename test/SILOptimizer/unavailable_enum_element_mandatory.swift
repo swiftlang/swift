@@ -38,14 +38,14 @@ public func testFullyCoveredSwitch(_ e: HasUnavailableElement) {
 // CHECK-NEXT:    unreachable
 // CHECK:       } // end sil function '$s4Test31testFullyCoveredSwitchResilientyy14resilient_enum0F23EnumWithUnavailableCaseOF'
 public func testFullyCoveredSwitchResilient(_ e: ResilientEnumWithUnavailableCase) {
-  switch e {
+  switch e { // expected-warning {{switch covers known cases, but 'ResilientEnumWithUnavailableCase' may have additional unknown values}} expected-note {{handle unknown values using "@unknown default"}}
   case .available: ()
   case .unavailable: ()
   }
 }
 
 // CHECK-LABEL: sil @$s4Test37testUnknownDefaultCaseSwitchResilientyy14resilient_enum0g19EnumWithUnavailableE0OF : $@convention(thin) (@in_guaranteed ResilientEnumWithUnavailableCase) -> () {
-// CHECK:         switch_enum_addr %2 : $*ResilientEnumWithUnavailableCase, case #ResilientEnumWithUnavailableCase.available!enumelt: [[AVAILBB:bb[0-9]+]], default [[DEFAULTBB:bb[0-9]+]]
+// CHECK:         switch_enum_addr %0 : $*ResilientEnumWithUnavailableCase, case #ResilientEnumWithUnavailableCase.available!enumelt: [[AVAILBB:bb[0-9]+]], default [[DEFAULTBB:bb[0-9]+]]
 // CHECK:       [[DEFAULTBB]]:
 // CHECK:         function_ref @$s4Test3fooyyF
 // CHECK-NEXT:    apply
@@ -81,7 +81,7 @@ public func testUnavailableElementSkippedSwitch(_ e: HasUnavailableElement) {
 // CHECK-NEXT:    unreachable
 // CHECK:       } // end sil function '$s4Test44testUnavailableElementSkippedSwitchResilientyy14resilient_enum0g8EnumWithC4CaseOF'
 public func testUnavailableElementSkippedSwitchResilient(_ e: ResilientEnumWithUnavailableCase) {
-  switch e {
+  switch e { // expected-warning {{switch covers known cases, but 'ResilientEnumWithUnavailableCase' may have additional unknown values}} expected-note {{handle unknown values using "@unknown default"}}
   case .available: ()
   }
 }
@@ -113,7 +113,7 @@ public func testAvailableElementIfCase(_ e: HasUnavailableElement) {
 }
 
 // CHECK-LABEL: sil @$s4Test35testAvailableElementIfCaseResilientyy14resilient_enum0g19EnumWithUnavailableF0OF : $@convention(thin) (@in_guaranteed ResilientEnumWithUnavailableCase) -> () {
-// CHECK:         switch_enum_addr %2 : $*ResilientEnumWithUnavailableCase, case #ResilientEnumWithUnavailableCase.available!enumelt: [[AVAILBB:bb[0-9]+]], default [[DEFAULTBB:bb[0-9]+]]
+// CHECK:         switch_enum_addr %0 : $*ResilientEnumWithUnavailableCase, case #ResilientEnumWithUnavailableCase.available!enumelt: [[AVAILBB:bb[0-9]+]], default [[DEFAULTBB:bb[0-9]+]]
 // CHECK:       [[DEFAULTBB]]:
 // CHECK-NOT:     unreachable
 // CHECK:       } // end sil function '$s4Test35testAvailableElementIfCaseResilientyy14resilient_enum0g19EnumWithUnavailableF0OF'
@@ -137,7 +137,7 @@ public func testUnavailableElementIfCase(_ e: HasUnavailableElement) {
 }
 
 // CHECK-LABEL: sil @$s4Test37testUnavailableElementIfCaseResilientyy14resilient_enum0g8EnumWithcF0OF : $@convention(thin) (@in_guaranteed ResilientEnumWithUnavailableCase) -> () {
-// CHECK:         switch_enum_addr %2 : $*ResilientEnumWithUnavailableCase, default [[DEFAULTBB:bb[0-9]+]]
+// CHECK:         switch_enum_addr %0 : $*ResilientEnumWithUnavailableCase, default [[DEFAULTBB:bb[0-9]+]]
 // CHECK:       [[DEFAULTBB]]:
 // CHECK-NOT:     unreachable
 // CHECK:       } // end sil function '$s4Test37testUnavailableElementIfCaseResilientyy14resilient_enum0g8EnumWithcF0OF'
@@ -201,7 +201,7 @@ public func testFullyCoveredSwitchWithPayload(_ e: HasUnavailableElementAndPaylo
 // CHECK-NEXT:    unreachable
 // CHECK:       } // end sil function '$s4Test42testFullyCoveredSwitchWithPayloadResilientyy14resilient_enum0h4Enumf18UnavailableCaseAndG0OF'
 public func testFullyCoveredSwitchWithPayloadResilient(_ e: ResilientEnumWithUnavailableCaseAndPayload) {
-  switch e {
+  switch e { // expected-warning {{switch covers known cases, but 'ResilientEnumWithUnavailableCaseAndPayload' may have additional unknown values}} expected-note {{handle unknown values using "@unknown default"}}
   case .int(_): ()
   case .double(_): ()
   }

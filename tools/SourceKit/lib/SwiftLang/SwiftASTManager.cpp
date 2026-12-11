@@ -24,19 +24,15 @@
 #include "swift/Basic/Cache.h"
 #include "swift/Driver/FrontendUtil.h"
 #include "swift/Frontend/Frontend.h"
-#include "swift/Frontend/PrintingDiagnosticConsumer.h"
 #include "swift/IDETool/CompilerInvocation.h"
 #include "swift/SILOptimizer/PassManager/Passes.h"
-#include "swift/Strings.h"
 #include "swift/Subsystems.h"
 // This is included only for createLazyResolver(). Move to different header ?
 #include "swift/Sema/IDETypeChecking.h"
 
 #include "llvm/ADT/FoldingSet.h"
 #include "llvm/Support/Chrono.h"
-#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
-#include "llvm/Support/Path.h"
 
 using namespace SourceKit;
 using namespace swift;
@@ -319,8 +315,9 @@ class ASTBuildOperation
   /// \c DependencyStamps).
   llvm::sys::Mutex DependencyStampsMtx;
 
-  /// \c DependencyStamps contains the stamps of all module dependencies needed
-  /// for the AST build. These stamps are only known after the AST is built.
+  /// \c DependencyStamps contains the stamps of the VFS overlay files and all
+  /// module dependencies needed for the AST build. The module dependency
+  /// stamps are only known after the AST is built.
   /// Before the AST has been built, we thus assume that all dependency stamps
   /// match. This seems to be a reasonable assumption since the dependencies
   /// shouldn't change (much) in the time between an \c ASTBuildOperation is
@@ -547,7 +544,7 @@ struct CacheValueCostInfo<ASTProducer> {
 template <>
 struct CacheKeyHashInfo<ASTKey> {
   static uintptr_t getHashValue(const ASTKey &Key) {
-    return Key.FSID.ComputeHash();
+    return Key.FSID.computeHash();
   }
   static bool isEqual(void *LHS, void *RHS) {
     return static_cast<ASTKey*>(LHS)->FSID == static_cast<ASTKey*>(RHS)->FSID;
@@ -696,7 +693,7 @@ bool SwiftASTManager::initCompilerInvocation(
     StringRef UnresolvedPrimaryFile, std::string &Error) {
   return initCompilerInvocation(Invocation, OrigArgs, Action, Diags,
                                 UnresolvedPrimaryFile,
-                                llvm::vfs::getRealFileSystem(), Error);
+                                llvm::vfs::createPhysicalFileSystem(), Error);
 }
 
 bool SwiftASTManager::initCompilerInvocation(
@@ -747,7 +744,7 @@ SwiftASTManager::getTypecheckInvocation(ArrayRef<const char *> OrigArgs,
                                         StringRef PrimaryFile,
                                         std::string &Error) {
   return getTypecheckInvocation(OrigArgs, PrimaryFile,
-                                llvm::vfs::getRealFileSystem(), Error);
+                                llvm::vfs::createPhysicalFileSystem(), Error);
 }
 
 SwiftInvocationRef SwiftASTManager::getTypecheckInvocation(
@@ -1056,7 +1053,7 @@ static void collectModuleDependencies(ModuleDecl *TopMod,
     if (Mod->isSystemModule())
       continue;
     // FIXME: Setup dependencies on the included headers.
-    if (Mod->isClangHeaderImportModule())
+    if (Mod->isClangBridgingHeaderImportModule())
       continue;
     bool NewVisit = Visited.insert(Mod).second;
     if (!NewVisit)
@@ -1146,9 +1143,18 @@ ASTUnitRef ASTBuildOperation::buildASTUnit(std::string &Error) {
       Invocation, convertFileContentsToInputs(getFileContents()));
 
   Invocation.getLangOptions().CollectParsedToken = true;
+  Invocation.getLangOptions().IsForSourceKit = true;
+  CompIns.getSourceMgr().setFileSystem(FileSystem);
 
-  if (FileSystem != llvm::vfs::getRealFileSystem()) {
-    CompIns.getSourceMgr().setFileSystem(FileSystem);
+  // Record the VFS overlay files before setup, so that changing, creating, or
+  // removing one of them invalidates this operation, even if setup fails
+  // because an overlay is missing or malformed.
+  {
+    llvm::sys::ScopedLock L(DependencyStampsMtx);
+    for (auto &Filename : Invocation.getSearchPathOptions().VFSOverlayFiles) {
+      DependencyStamps.push_back(std::make_pair(
+          Filename, ASTManager->Impl.getBufferStamp(Filename, FileSystem)));
+    }
   }
 
   if (CompIns.setup(Invocation, Error)) {
@@ -1166,8 +1172,6 @@ ASTUnitRef ASTBuildOperation::buildASTUnit(std::string &Error) {
     TracedOp.start(TraceInfo);
   }
 
-  CloseClangModuleFiles scopedCloseFiles(
-      *CompIns.getASTContext().getClangModuleLoader());
   CompIns.performSema();
 
   llvm::SmallPtrSet<ModuleDecl *, 16> Visited;

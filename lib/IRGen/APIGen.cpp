@@ -14,7 +14,6 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -84,6 +83,8 @@ static void serialize(llvm::json::OStream &OS, APIAvailability availability) {
     OS.attribute("obsoleted", availability.obsoleted);
   if (availability.unavailable)
     OS.attribute("unavailable", availability.unavailable);
+  if (availability.spiAvailable)
+    OS.attribute("SPIAvailable", availability.spiAvailable);
 }
 
 static void serialize(llvm::json::OStream &OS, APILinkage linkage) {

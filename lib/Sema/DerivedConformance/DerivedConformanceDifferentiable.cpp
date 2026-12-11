@@ -31,8 +31,6 @@
 #include "swift/AST/Stmt.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Assertions.h"
-#include "llvm/ADT/SmallPtrSet.h"
 
 using namespace swift;
 
@@ -83,7 +81,7 @@ getStoredPropertiesForDifferentiation(
       continue;
     if (vd->getInterfaceType()->hasError())
       continue;
-    auto varType = DC->mapTypeIntoContext(vd->getValueInterfaceType());
+    auto varType = DC->mapTypeIntoEnvironment(vd->getValueInterfaceType());
     auto conformance = checkConformance(varType, diffableProto);
     if (!conformance)
       continue;
@@ -121,7 +119,7 @@ static Type getTangentVectorInterfaceType(Type contextualType,
   if (!conf)
     return nullptr;
   auto tanType = conf.getTypeWitnessByName(C.Id_TangentVector);
-  return tanType->hasArchetype() ? tanType->mapTypeOutOfContext() : tanType;
+  return tanType->hasArchetype() ? tanType->mapTypeOutOfEnvironment() : tanType;
 }
 
 /// Returns true iff the given nominal type declaration can derive
@@ -133,7 +131,7 @@ static bool canDeriveTangentVectorAsSelf(NominalTypeDecl *nominal,
     return false;
 
   auto nominalTypeInContext =
-      DC->mapTypeIntoContext(nominal->getDeclaredInterfaceType());
+      DC->mapTypeIntoEnvironment(nominal->getDeclaredInterfaceType());
   auto &C = nominal->getASTContext();
   auto *diffableProto = C.getProtocol(KnownProtocolKind::Differentiable);
   auto *addArithProto = C.getProtocol(KnownProtocolKind::AdditiveArithmetic);
@@ -145,7 +143,7 @@ static bool canDeriveTangentVectorAsSelf(NominalTypeDecl *nominal,
     if (field->getAttrs().hasAttribute<NoDerivativeAttr>())
       return false;
     // `Self` must have all stored properties satisfy `Self == TangentVector`.
-    auto fieldType = DC->mapTypeIntoContext(field->getValueInterfaceType());
+    auto fieldType = DC->mapTypeIntoEnvironment(field->getValueInterfaceType());
     auto conf = checkConformance(fieldType, diffableProto);
     if (!conf)
       return false;
@@ -208,7 +206,7 @@ bool DerivedConformance::canDeriveDifferentiable(NominalTypeDecl *nominal,
   return llvm::all_of(diffProperties, [&](VarDecl *v) {
     if (v->getInterfaceType()->hasError())
       return false;
-    auto varType = DC->mapTypeIntoContext(v->getValueInterfaceType());
+    auto varType = DC->mapTypeIntoEnvironment(v->getValueInterfaceType());
     return (bool) checkConformance(varType, diffableProto);
   });
 }
@@ -239,7 +237,7 @@ deriveBodyDifferentiable_move(AbstractFunctionDecl *funcDecl, void *) {
   // parameter member: `self.<member>.move(by: offset.<member>)`.
   auto createMemberMethodCallExpr = [&](VarDecl *member) -> Expr * {
     auto memberType =
-        parentDC->mapTypeIntoContext(member->getValueInterfaceType());
+        parentDC->mapTypeIntoEnvironment(member->getValueInterfaceType());
     auto confRef = lookupConformance(memberType, diffProto);
     assert(confRef && "Member does not conform to `Differentiable`");
 
@@ -299,11 +297,9 @@ static ValueDecl *deriveDifferentiable_method(
   auto &C = derived.Context;
   auto *parentDC = derived.getConformanceContext();
 
-  auto *param = new (C) ParamDecl(SourceLoc(), SourceLoc(), argumentName,
-                                  SourceLoc(), parameterName, parentDC);
-  param->setSpecifier(ParamDecl::Specifier::Default);
-  param->setInterfaceType(parameterType);
-  param->setImplicit();
+  auto *param = ParamDecl::createImplicit(
+      C, argumentName, parameterName, parameterType, parentDC,
+      ParamDecl::Specifier::Default);
   ParameterList *params = ParameterList::create(C, {param});
 
   DeclName declName(C, methodName, params);
@@ -394,7 +390,6 @@ getOrSynthesizeTangentVectorStruct(DerivedConformance &derived, Identifier id) {
       new (C) StructDecl(synthesizedLoc, C.Id_TangentVector, synthesizedLoc,
                          /*Inherited*/ C.AllocateCopy(tvDesiredProtoInherited),
                          /*GenericParams*/ {}, parentDC);
-  structDecl->setBraces({synthesizedLoc, synthesizedLoc});
   structDecl->setImplicit();
   structDecl->setSynthesized();
   structDecl->copyFormalAccessFrom(nominal, /*sourceIsParentContext*/ true);
@@ -410,12 +405,12 @@ getOrSynthesizeTangentVectorStruct(DerivedConformance &derived, Identifier id) {
     // because that incorrectly affects memberwise initializer synthesis and
     // causes the type checker to not guarantee the order of these members.
     auto memberContextualType =
-        parentDC->mapTypeIntoContext(member->getValueInterfaceType());
+        parentDC->mapTypeIntoEnvironment(member->getValueInterfaceType());
     auto memberTanInterfaceType =
         getTangentVectorInterfaceType(memberContextualType, parentDC);
     tangentProperty->setInterfaceType(memberTanInterfaceType);
     auto memberTanContextType =
-        parentDC->mapTypeIntoContext(memberTanInterfaceType);
+        parentDC->mapTypeIntoEnvironment(memberTanInterfaceType);
     Pattern *memberPattern =
         NamedPattern::createImplicit(C, tangentProperty, memberTanContextType);
     memberPattern =
@@ -467,8 +462,8 @@ getOrSynthesizeTangentVectorStruct(DerivedConformance &derived, Identifier id) {
 
   // If nominal type is `@frozen`, also mark `TangentVector` struct.
   if (nominal->getAttrs().hasAttribute<FrozenAttr>())
-    structDecl->getAttrs().add(new (C) FrozenAttr(/*implicit*/ true));
-  
+    structDecl->addAttribute(new (C) FrozenAttr(/*implicit*/ true));
+
   // Add `typealias TangentVector = Self` so that the `TangentVector` itself
   // won't need its own conformance derivation.
   auto *tangentEqualsSelfAlias = new (C) TypeAliasDecl(
@@ -525,7 +520,7 @@ static void checkAndDiagnoseImplicitNoDerivative(ASTContext &Context,
       // to update these properties.
       if (!originalProperty->isSettable(DC)) {
         auto *wrapperDecl =
-            vd->getInterfaceType()->getNominalOrBoundGenericNominal();
+            vd->getInterfaceType()->getNominalDecl();
         auto loc =
             originalProperty->getAttributeInsertionLoc(/*forModifier*/ false);
         Context.Diags
@@ -537,8 +532,8 @@ static void checkAndDiagnoseImplicitNoDerivative(ASTContext &Context,
                 nominalCanDeriveAdditiveArithmetic)
             .fixItInsert(loc, "@noDerivative ");
         // Add an implicit `@noDerivative` attribute.
-        originalProperty->getAttrs().add(
-            new (Context) NoDerivativeAttr(/*Implicit*/ true));
+        originalProperty->addAttribute(new (Context)
+                                           NoDerivativeAttr(/*Implicit*/ true));
         continue;
       }
       // Use the original wrapped property.
@@ -550,14 +545,14 @@ static void checkAndDiagnoseImplicitNoDerivative(ASTContext &Context,
     if (vd->getAttrs().hasAttribute<NoDerivativeAttr>())
       continue;
     // Check whether to diagnose stored property.
-    auto varType = DC->mapTypeIntoContext(vd->getValueInterfaceType());
+    auto varType = DC->mapTypeIntoEnvironment(vd->getValueInterfaceType());
     auto diffableConformance = checkConformance(varType, diffableProto);
     // If stored property should not be diagnosed, continue.
     if (diffableConformance && 
         canInvokeMoveByOnProperty(vd, diffableConformance))
       continue;
     // Otherwise, add an implicit `@noDerivative` attribute.
-    vd->getAttrs().add(new (Context) NoDerivativeAttr(/*Implicit*/ true));
+    vd->addAttribute(new (Context) NoDerivativeAttr(/*Implicit*/ true));
     auto loc = vd->getAttributeInsertionLoc(/*forModifier*/ false);
     assert(loc.isValid() && "Expected valid source location");
     // Diagnose properties that do not conform to `Differentiable`.
@@ -598,7 +593,7 @@ getOrSynthesizeTangentVectorStructType(DerivedConformance &derived) {
 
   // Return the `TangentVector` struct type.
   return std::make_pair(
-    parentDC->mapTypeIntoContext(
+    parentDC->mapTypeIntoEnvironment(
       tangentStruct->getDeclaredInterfaceType()),
     tangentStruct);
 }
@@ -629,23 +624,15 @@ ValueDecl *DerivedConformance::deriveDifferentiable(ValueDecl *requirement) {
   if (checkAndDiagnoseDisallowedContext(requirement))
     return nullptr;
 
-  // Start an error diagnostic before attempting derivation.
-  // If derivation succeeds, cancel the diagnostic.
-  DiagnosticTransaction diagnosticTransaction(Context.Diags);
+  if (canDeriveDifferentiable(Nominal, getConformanceContext(), requirement))
+    return deriveDifferentiable_move(*this);
+
   ConformanceDecl->diagnose(diag::type_does_not_conform,
                             Nominal->getDeclaredType(), getProtocolType());
   requirement->diagnose(diag::no_witnesses,
                         getProtocolRequirementKind(requirement), requirement,
                         getProtocolType());
 
-  // If derivation is possible, cancel the diagnostic and perform derivation.
-  if (canDeriveDifferentiable(Nominal, getConformanceContext(), requirement)) {
-    diagnosticTransaction.abort();
-    if (requirement->getBaseName() == Context.Id_move)
-      return deriveDifferentiable_move(*this);
-  }
-
-  // Otherwise, return nullptr.
   return nullptr;
 }
 
@@ -658,19 +645,12 @@ DerivedConformance::deriveDifferentiable(AssociatedTypeDecl *requirement) {
     return std::make_pair(nullptr, nullptr);
   }
 
-  // Start an error diagnostic before attempting derivation.
-  // If derivation succeeds, cancel the diagnostic.
-  DiagnosticTransaction diagnosticTransaction(Context.Diags);
+  if (canDeriveDifferentiable(Nominal, getConformanceContext(), requirement))
+    return deriveDifferentiable_TangentVectorStruct(*this);
+
   ConformanceDecl->diagnose(diag::type_does_not_conform,
                             Nominal->getDeclaredType(), getProtocolType());
   requirement->diagnose(diag::no_witnesses_type, requirement);
 
-  // If derivation is possible, cancel the diagnostic and perform derivation.
-  if (canDeriveDifferentiable(Nominal, getConformanceContext(), requirement)) {
-    diagnosticTransaction.abort();
-    return deriveDifferentiable_TangentVectorStruct(*this);
-  }
-
-  // Otherwise, return nullptr.
   return std::make_pair(nullptr, nullptr);
 }

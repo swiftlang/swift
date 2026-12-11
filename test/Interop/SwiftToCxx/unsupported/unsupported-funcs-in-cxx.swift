@@ -1,8 +1,8 @@
 // RUN: %empty-directory(%t)
-// RUN: %target-swift-frontend %s -module-name Functions -verify -clang-header-expose-decls=has-expose-attr -disable-availability-checking -typecheck -verify -emit-clang-header-path %t/functions.h
+// RUN: %target-swift-frontend %s -module-name Functions -verify -clang-header-expose-decls=has-expose-attr -typecheck -verify -emit-clang-header-path %t/functions.h
 
 // RUN: cat %s | grep -v _expose > %t/clean.swift
-// RUN: %target-swift-frontend %t/clean.swift -module-name Functions -clang-header-expose-decls=all-public -disable-availability-checking -typecheck -verify -emit-clang-header-path %t/header.h
+// RUN: %target-swift-frontend %t/clean.swift -module-name Functions -clang-header-expose-decls=all-public -typecheck -verify -emit-clang-header-path %t/header.h
 // RUN: %FileCheck %s < %t/header.h
 
 // RUN: %check-interop-cxx-header-in-clang(%t/header.h)
@@ -45,6 +45,6 @@ public struct HasMethods {
 // CHECK: HasMethods
 // CHECK: supported
 
-// CHECK: // Unavailable in C++: Swift global function 'unsupportedAEIC()'.
+// CHECK: // Unavailable in C++: Swift global function 'unsupportedAEIC()'.{{.*}}can not be exposed to C++ as it requires code to be emitted into client.
 // CHECK-EMPTY:
-// CHECK-NEXT: // Unavailable in C++: Swift global function 'unsupportedThrows()'.
+// CHECK-NEXT: // Unavailable in C++: Swift global function 'unsupportedThrows()'.{{.*}}can not yet be represented in C++ as it may throw an error.

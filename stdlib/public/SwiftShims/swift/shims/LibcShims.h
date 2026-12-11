@@ -32,16 +32,25 @@
 extern "C" {
 #endif
 
+// Windows C runtime's "Application C RunTime IMPort".
+#if defined(_WIN32) && defined(_DLL)
+#define SWIFT_ACRTIMP __declspec(dllimport)
+#else
+#define SWIFT_ACRTIMP
+#endif
 
 // Input/output <stdio.h>
 SWIFT_RUNTIME_STDLIB_INTERNAL
 __swift_size_t _swift_stdlib_fwrite_stdout(const void *ptr, __swift_size_t size,
                                            __swift_size_t nitems);
 
+SWIFT_RUNTIME_STDLIB_INTERNAL
+void _swift_stdlib_fputs_stderr(const char *str);
+
 // General utilities <stdlib.h>
 // Memory management functions
 static inline void _swift_stdlib_free(void *_Nullable ptr) {
-  extern void free(void *_Nullable);
+  extern SWIFT_ACRTIMP void free(void *_Nullable);
   free(ptr);
 }
 
@@ -101,7 +110,7 @@ static inline __swift_size_t _swift_stdlib_malloc_size(const void *ptr) {
   extern __swift_size_t malloc_size(const void *);
   return malloc_size(ptr);
 }
-#elif defined(__linux__) || defined(__CYGWIN__) || defined(__ANDROID__) \
+#elif defined(__linux__) || defined(__CYGWIN__) \
    || defined(__HAIKU__) || defined(__FreeBSD__) || defined(__wasi__)
 #define HAS_MALLOC_SIZE 1
 static inline __swift_size_t _swift_stdlib_malloc_size(const void *ptr) {
@@ -117,7 +126,7 @@ static inline __swift_size_t _swift_stdlib_malloc_size(const void *ptr) {
 #elif defined(_WIN32)
 #define HAS_MALLOC_SIZE 1
 static inline __swift_size_t _swift_stdlib_malloc_size(const void *ptr) {
-  extern __swift_size_t _msize(void *ptr);
+  extern SWIFT_ACRTIMP __swift_size_t _msize(void *ptr);
   return _msize(CONST_CAST(void *, ptr));
 }
 #else
@@ -132,6 +141,15 @@ static inline __swift_bool _swift_stdlib_has_malloc_size() {
   return HAS_MALLOC_SIZE != 0;
 }
 
+static inline __swift_size_t _swift_stdlib_malloc_good_size(__swift_size_t sz) {
+#if defined(__APPLE__)
+  extern __swift_size_t malloc_good_size(__swift_size_t);
+  return malloc_good_size(sz);
+#else
+  return (sz + 15) & ~15; //round up to the nearest 16 byte alignment, at least
+#endif
+}
+
 // Math library functions
 static inline SWIFT_ALWAYS_INLINE
 float _stdlib_remainderf(float _self, float _other) {
@@ -141,8 +159,7 @@ float _stdlib_remainderf(float _self, float _other) {
 static inline SWIFT_ALWAYS_INLINE
 float _stdlib_squareRootf(float _self) {
 #if defined(_WIN32) && (defined(_M_IX86) || defined(__i386__))
-  typedef float __m128 __attribute__((__vector_size__(16), __aligned__(16)));
-  return __builtin_ia32_sqrtss(__extension__ (__m128){ _self, 0, 0, 0 })[0];
+  return __builtin_elementwise_sqrt(_self);
 #else
   return __builtin_sqrtf(_self);
 #endif
@@ -169,20 +186,6 @@ long double _stdlib_squareRootl(long double _self) {
   return __builtin_sqrtl(_self);
 }
 #endif
-
-// Apple's math.h does not declare lgamma_r() etc by default, but they're
-// unconditionally exported by libsystem_m.dylib in all OS versions that
-// support Swift development; we simply need to provide declarations here.
-// In the macOS 15.0, iOS 18.0, et al SDKs, math.h unconditionally declares
-// lgamma_r() when building for Swift. Detect those SDKs by checking for a
-// header which was added in those versions. (Redeclaring the function
-// would cause an error where `lgamma_r` is ambiguous between the SDK
-// `_math.lgamma_r` and this `SwiftShims.lgamma_r`.)
-#if defined(__APPLE__) && !__has_include(<_modules/_math_h.h>)
-float lgammaf_r(float x, int *psigngam);
-double lgamma_r(double x, int *psigngam);
-long double lgammal_r(long double x, int *psigngam);
-#endif // defined(__APPLE__) && !__has_include(<_modules/_math_h.h>)
 
 #ifdef __cplusplus
 } // extern "C"

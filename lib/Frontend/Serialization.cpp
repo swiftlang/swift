@@ -12,9 +12,7 @@
 
 #include "swift/Serialization/Serialization.h"
 #include "swift/APIDigester/ModuleAnalyzerNodes.h"
-#include "swift/AST/DiagnosticsFrontend.h"
 #include "swift/AST/FileSystem.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Subsystems.h"
 #include "swift/SymbolGraphGen/SymbolGraphGen.h"
 #include "swift/SymbolGraphGen/SymbolGraphOptions.h"
@@ -24,9 +22,9 @@
 using namespace swift;
 
 static ModuleDecl *getModule(ModuleOrSourceFile DC) {
-  if (auto M = DC.dyn_cast<ModuleDecl *>())
+  if (auto M = dyn_cast<ModuleDecl *>(DC))
     return M;
-  return DC.get<SourceFile *>()->getParentModule();
+  return cast<SourceFile *>(DC)->getParentModule();
 }
 
 static ASTContext &getContext(ModuleOrSourceFile DC) {
@@ -37,7 +35,7 @@ static void emitABIDescriptor(ModuleOrSourceFile DC,
                               const SerializationOptions &options) {
   using namespace swift::ide::api;
   if (!options.ABIDescriptorPath.empty()) {
-    if (DC.is<ModuleDecl *>()) {
+    if (isa<ModuleDecl *>(DC)) {
       auto &OutputBackend = getContext(DC).getOutputBackend();
       auto ABIDesFile = OutputBackend.createFile(options.ABIDescriptorPath);
       if (!ABIDesFile) {
@@ -54,7 +52,7 @@ static void emitABIDescriptor(ModuleOrSourceFile DC,
           return;
         }
       };
-      dumpModuleContent(DC.get<ModuleDecl *>(), *ABIDesFile, true,
+      dumpModuleContent(cast<ModuleDecl *>(DC), *ABIDesFile, true,
                         options.emptyABIDescriptor);
     }
   }
@@ -116,7 +114,7 @@ void swift::serializeToBuffers(
                                "Serialization, swiftsourceinfo, to buffer");
     llvm::SmallString<1024> buf;
     llvm::raw_svector_ostream stream(buf);
-    serialization::writeSourceInfoToStream(stream, DC);
+    serialization::writeSourceInfoToStream(stream, DC, options);
     (void)withOutputPath(
         getContext(DC).Diags, getContext(DC).getOutputBackend(),
         options.SourceInfoOutputPath, [&](raw_ostream &out) {
@@ -172,14 +170,14 @@ void swift::serialize(
         options.SourceInfoOutputPath, [&](raw_ostream &out) {
           FrontendStatsTracer tracer(getContext(DC).Stats,
                                      "Serialization, swiftsourceinfo");
-          serialization::writeSourceInfoToStream(out, DC);
+          serialization::writeSourceInfoToStream(out, DC, options);
           return false;
         });
   }
 
   if (!symbolGraphOptions.OutputDir.empty()) {
-    if (DC.is<ModuleDecl *>()) {
-      auto *M = DC.get<ModuleDecl *>();
+    if (isa<ModuleDecl *>(DC)) {
+      auto *M = cast<ModuleDecl *>(DC);
       FrontendStatsTracer tracer(getContext(DC).Stats,
                                  "Serialization, symbolgraph");
       symbolgraphgen::emitSymbolGraphForModule(M, symbolGraphOptions);

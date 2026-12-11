@@ -141,8 +141,11 @@ class LLVM(cmake_product.CMakeProduct):
                                                      'lib', 'darwin')
                 print('copying compiler-rt embedded builtins from {}'
                       ' into the local clang build directory {}.'.format(
-                          host_cxx_builtins_dir, dest_builtins_dir))
+                          host_cxx_builtins_dir, dest_builtins_dir), flush=True)
 
+                # Always strip i386 from copied host archives: Xcode 27's ld/strip
+                # reject i386, and copy_lib_stripping_architecture falls back to a
+                # plain copy when the source has no i386 slice.
                 for _os in ['ios', 'watchos', 'tvos', 'xros']:
                     # Copy over the device .a when necessary
                     lib_name = 'libclang_rt.{}.a'.format(_os)
@@ -150,15 +153,11 @@ class LLVM(cmake_product.CMakeProduct):
                     dest_lib_path = os.path.join(dest_builtins_dir, lib_name)
                     if not os.path.isfile(dest_lib_path):
                         if os.path.isfile(host_lib_path):
-                            if _os == 'tvos':
-                                print('{} -> {} (stripping i386)'.format(
-                                    host_lib_path, dest_lib_path))
-                                self.copy_lib_stripping_architecture(host_lib_path,
-                                                                     dest_lib_path,
-                                                                     'i386')
-                            else:
-                                print('{} -> {}'.format(host_lib_path, dest_lib_path))
-                                shutil.copy(host_lib_path, dest_lib_path)
+                            print('{} -> {} (stripping i386)'.format(
+                                host_lib_path, dest_lib_path))
+                            self.copy_lib_stripping_architecture(host_lib_path,
+                                                                 dest_lib_path,
+                                                                 'i386')
                         elif self.args.verbose_build:
                             print('no file exists at {}'.format(host_lib_path))
 
@@ -170,17 +169,10 @@ class LLVM(cmake_product.CMakeProduct):
 
                     if not os.path.isfile(dest_sim_lib_path):
                         if os.path.isfile(host_sim_lib_path):
-                            if _os == 'tvos':
-                                # This is to avoid strip failures when generating
-                                # a toolchain
-                                print('{} -> {} (stripping i386)'.format(
-                                    host_sim_lib_path, dest_sim_lib_path))
-                                self.copy_lib_stripping_architecture(
-                                    host_sim_lib_path, dest_sim_lib_path, 'i386')
-                            else:
-                                print('{} -> {}'.format(
-                                    host_sim_lib_path, dest_sim_lib_path))
-                                shutil.copy(host_sim_lib_path, dest_sim_lib_path)
+                            print('{} -> {} (stripping i386)'.format(
+                                host_sim_lib_path, dest_sim_lib_path))
+                            self.copy_lib_stripping_architecture(
+                                host_sim_lib_path, dest_sim_lib_path, 'i386')
 
                         elif os.path.isfile(host_lib_path):
                             # The simulator .a might not exist if the host
@@ -189,17 +181,11 @@ class LLVM(cmake_product.CMakeProduct):
                             # clang to find it. The device library has the simulator
                             # slices in Xcode that doesn't have the simulator .a, so
                             # the link is still valid.
-                            print('copying over faux-sim library {} to {}'.format(
-                                host_lib_path, sim_lib_name))
-                            if _os == 'tvos':
-                                print('Remove i386 from tvOS {}'.format(
-                                    dest_sim_lib_path))
-                                shell.call(['lipo', '-remove', 'i386', host_lib_path,
-                                            '-output', dest_sim_lib_path])
-                            else:
-                                print('{} -> {}'.format(host_lib_path,
-                                                        dest_sim_lib_path))
-                                shutil.copy(host_lib_path, dest_sim_lib_path)
+                            print('copying over faux-sim library {} to {} '
+                                  '(stripping i386)'.format(
+                                      host_lib_path, sim_lib_name))
+                            self.copy_lib_stripping_architecture(
+                                host_lib_path, dest_sim_lib_path, 'i386')
                         elif self.args.verbose_build:
                             print('no file exists at {}', host_sim_lib_path)
 
@@ -246,15 +232,25 @@ class LLVM(cmake_product.CMakeProduct):
                 platform, arch,
                 crosscompiling=self.is_cross_compile_target(host_target))
             llvm_cmake_options.define('CMAKE_TOOLCHAIN_FILE:PATH', toolchain_file)
-            if not self.is_release():
-                # On Linux build LLVM and subprojects with -gsplit-dwarf which is more
-                # space/time efficient than -g on that platform.
-                llvm_cmake_options.define('LLVM_USE_SPLIT_DWARF:BOOL', 'YES')
 
-        if not self.args._build_llvm:
+        target_supports_split_dwarf = host_target.startswith(('linux', 'freebsd'))
+        if target_supports_split_dwarf and self.is_debug_info():
+            # On platforms that support split-dwarf, build LLVM and subprojects with
+            #  -gsplit-dwarf which is more space/time efficient than -g on that platform.
+            llvm_cmake_options.define('LLVM_USE_SPLIT_DWARF:BOOL', 'YES')
+
+        build = True
+        if not self.args._build_llvm or (not self.args.cross_compile_build_swift_tools
+                                         and self.is_cross_compile_target(host_target)):
             # Indicating we don't want to build LLVM at all should
             # override everything.
             build_targets = []
+            build = False
+        elif self.args.lldb_link_against_compiler_dylib_at_path:
+            # LLDB gets LLVM and Clang from the Swift compiler dylib, so only
+            # build what is needed to configure and build LLDB itself.
+            build_targets = ['llvm-tblgen', 'clang-tblgen', 'clangTooling',
+                             'llvm-nm', 'clang-resource-headers']
         elif self.args.skip_build or not self.args.build_llvm:
             # We can't skip the build completely because the standalone
             # build of Swift depends on these.
@@ -356,7 +352,7 @@ class LLVM(cmake_product.CMakeProduct):
             llvm_cmake_options.define(
                 f'BUILTINS_{builtins_runtimes_target_for_darwin}_'
                 'COMPILER_RT_FORCE_BUILD_BAREMETAL_MACHO_BUILTINS_ARCHS:'
-                'STRING', 'armv6 armv6m armv7 armv7m armv7em')
+                'STRING', 'armv6 armv6m armv7 armv7m armv7em armv8m.main armv8.1m.main')
 
         llvm_enable_projects = ['clang']
         llvm_enable_runtimes = []
@@ -419,16 +415,12 @@ class LLVM(cmake_product.CMakeProduct):
             llvm_cmake_options.define('LLVM_INCLUDE_TESTS', 'NO')
             llvm_cmake_options.define('CLANG_INCLUDE_TESTS', 'NO')
 
-        if ("-DLLVM_INCLUDE_TESTS=NO" not in llvm_cmake_options
+        if (not self.args.lldb_link_against_compiler_dylib_at_path
+            and "-DLLVM_INCLUDE_TESTS=NO" not in llvm_cmake_options
             and "-DLLVM_INCLUDE_TESTS:BOOL=FALSE" not in llvm_cmake_options):
             # This supports scenarios where tests are run
             # outside of `build-script` (e.g. with `run-test`)
             build_targets.append('LLVMTestingSupport')
-
-        build_root = os.path.dirname(self.build_dir)
-        host_machine_target = targets.StdlibDeploymentTarget.host_target().name
-        host_build_dir = os.path.join(build_root, 'llvm-{}'.format(
-            host_machine_target))
 
         if self.is_cross_compile_target(host_target):
             build_root = os.path.dirname(self.build_dir)
@@ -443,8 +435,6 @@ class LLVM(cmake_product.CMakeProduct):
                                                 'clang-tidy-confusable-chars-gen')
             llvm_cmake_options.define('CLANG_TIDY_CONFUSABLE_CHARS_GEN',
                                       confusable_chars_gen)
-            pseudo_gen = os.path.join(host_build_dir, 'bin', 'clang-pseudo-gen')
-            llvm_cmake_options.define('CLANG_PSEUDO_GEN', pseudo_gen)
             llvm = os.path.join(host_build_dir, 'llvm')
             llvm_cmake_options.define('LLVM_NATIVE_BUILD', llvm)
 
@@ -456,7 +446,11 @@ class LLVM(cmake_product.CMakeProduct):
 
         self._handle_cxx_headers(host_target, platform)
 
-        self.build_with_cmake(build_targets, self.args.llvm_build_variant, [])
+        # Use `cmake-file-api` in case it is available.
+        self._write_runtime_cmake_file_api_queries(builtins_runtimes_target_for_darwin)
+
+        self.build_with_cmake(build_targets, self.args.llvm_build_variant, [],
+                              build_llvm=build)
 
         # copy over the compiler-rt builtins for iOS/tvOS/watchOS to ensure
         # that Swift's stdlib can use compiler-rt builtins when targeting
@@ -518,6 +512,20 @@ class LLVM(cmake_product.CMakeProduct):
                   host_cxx_headers_dir, built_cxx_include_dir), flush=True)
         shell.call(['ln', '-s', '-f', host_cxx_headers_dir, built_cxx_include_dir])
 
+    def _write_runtime_cmake_file_api_queries(self, builtins_runtimes_target_for_darwin):
+        if system() == "Darwin":
+            sub_build_names = [
+                f"builtins-{builtins_runtimes_target_for_darwin}",
+                f"runtimes-{builtins_runtimes_target_for_darwin}",
+            ]
+        else:
+            sub_build_names = ["builtins", "runtimes"]
+
+        runtimes_base = os.path.join(self.build_dir, "runtimes")
+        for sub_build in sub_build_names:
+            self.write_cmake_file_api_query(
+                os.path.join(runtimes_base, f"{sub_build}-bins"))
+
     def should_test(self, host_target):
         """should_test() -> Bool
 
@@ -541,7 +549,9 @@ class LLVM(cmake_product.CMakeProduct):
         Whether or not this product should be installed with the given
         arguments.
         """
-        return self.args.install_llvm
+        return self.args.install_llvm and (
+            self.args.cross_compile_build_swift_tools or
+            not self.is_cross_compile_target(host_target))
 
     def install(self, host_target):
         """

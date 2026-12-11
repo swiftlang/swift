@@ -38,6 +38,8 @@ extension ASTGenVisitor {
       return self.generate(enumDecl: node)?.asDecl
     case .extensionDecl(let node):
       return self.generate(extensionDecl: node).asDecl
+    case .fileDefaultDecl(let node):
+      return self.generate(fileDefaultDecl: node)?.asDecl
     case .functionDecl(let node):
       return self.generate(functionDecl: node)?.asDecl
     case .ifConfigDecl:
@@ -67,14 +69,15 @@ extension ASTGenVisitor {
       return self.generate(subscriptDecl: node).asDecl
     case .typeAliasDecl(let node):
       return self.generate(typeAliasDecl: node)?.asDecl
+    case .unexpectedCodeDecl:
+      // Ignore unexpected code.
+      return nil
     case .variableDecl(let node):
       return self.generate(variableDecl: node)
-    case .usingDecl(let node):
-      return self.generate(usingDecl: node)?.asDecl
     }
   }
 
-  func generateIdentifierDeclNameAndLoc(_ node: TokenSyntax) -> (identifier: BridgedIdentifier, sourceLoc: BridgedSourceLoc)? {
+  func generateIdentifierDeclNameAndLoc(_ node: TokenSyntax) -> (identifier: Identifier, sourceLoc: SourceLoc)? {
     guard node.presence == .present else {
       return nil
     }
@@ -106,7 +109,7 @@ extension ASTGenVisitor {
     return decl
   }
 
-  func generate(enumDecl node: EnumDeclSyntax) -> BridgedNominalTypeDecl? {
+  func generate(enumDecl node: EnumDeclSyntax) -> BridgedEnumDecl? {
     let attrs = self.generateDeclAttributes(node, allowStatic: false)
     guard let (name, nameLoc) = self.generateIdentifierDeclNameAndLoc(node.name) else {
       return nil
@@ -128,14 +131,9 @@ extension ASTGenVisitor {
     )
     decl.asDecl.attachParsedAttrs(attrs.attributes)
 
-    let members = self.withDeclContext(decl.asDeclContext) {
-      self.generate(memberBlockItemList: node.memberBlock.members)
+    self.generateMembers(of: node, decl: decl.asDecl, declContext: decl.asDeclContext) {
+      decl.asNominalTypeDecl.setParsedMembers($0, fingerprint: $1)
     }
-    let fp = self.generateFingerprint(declGroup: node)
-    decl.setParsedMembers(
-      members.lazy.bridgedArray(in: self),
-      fingerprint: fp.bridged
-    )
 
     return decl
   }
@@ -162,14 +160,9 @@ extension ASTGenVisitor {
     )
     decl.asDecl.attachParsedAttrs(attrs.attributes)
 
-    let members = self.withDeclContext(decl.asDeclContext) {
-      self.generate(memberBlockItemList: node.memberBlock.members)
+    self.generateMembers(of: node, decl: decl.asDecl, declContext: decl.asDeclContext) {
+      decl.setParsedMembers($0, fingerprint: $1)
     }
-    let fp = self.generateFingerprint(declGroup: node)
-    decl.setParsedMembers(
-      members.lazy.bridgedArray(in: self),
-      fingerprint: fp.bridged
-    )
 
     return decl
   }
@@ -197,14 +190,9 @@ extension ASTGenVisitor {
     )
     decl.asDecl.attachParsedAttrs(attrs.attributes)
 
-    let members = self.withDeclContext(decl.asDeclContext) {
-      self.generate(memberBlockItemList: node.memberBlock.members)
+    self.generateMembers(of: node, decl: decl.asDecl, declContext: decl.asDeclContext) {
+      decl.setParsedMembers($0, fingerprint: $1)
     }
-    let fp = self.generateFingerprint(declGroup: node)
-    decl.setParsedMembers(
-      members.lazy.bridgedArray(in: self),
-      fingerprint: fp.bridged
-    )
 
     return decl
   }
@@ -232,14 +220,9 @@ extension ASTGenVisitor {
     )
     decl.asDecl.attachParsedAttrs(attrs.attributes)
 
-    let members = self.withDeclContext(decl.asDeclContext) {
-      self.generate(memberBlockItemList: node.memberBlock.members)
+    self.generateMembers(of: node, decl: decl.asDecl, declContext: decl.asDeclContext) {
+      decl.setParsedMembers($0, fingerprint: $1)
     }
-    let fp = self.generateFingerprint(declGroup: node)
-    decl.setParsedMembers(
-      members.lazy.bridgedArray(in: self),
-      fingerprint: fp.bridged
-    )
 
     return decl
   }
@@ -269,14 +252,9 @@ extension ASTGenVisitor {
     )
     decl.asDecl.attachParsedAttrs(attrs.attributes)
 
-    let members = self.withDeclContext(decl.asDeclContext) {
-      self.generate(memberBlockItemList: node.memberBlock.members)
+    self.generateMembers(of: node, decl: decl.asDecl, declContext: decl.asDeclContext) {
+      decl.setParsedMembers($0, fingerprint: $1)
     }
-    let fp = self.generateFingerprint(declGroup: node)
-    decl.setParsedMembers(
-      members.lazy.bridgedArray(in: self),
-      fingerprint: fp.bridged
-    )
 
     return decl
   }
@@ -307,6 +285,9 @@ extension ASTGenVisitor {
 extension ASTGenVisitor {
   func generate(extensionDecl node: ExtensionDeclSyntax) -> BridgedExtensionDecl {
     let attrs = self.generateDeclAttributes(node, allowStatic: false)
+    // `extension P.Protocol { }` (a protocol metatype extension) is recognized
+    // in the `ExtensionDecl` constructor, which strips the `.Protocol` and
+    // marks the extension; ASTGen just forwards the written type.
     let decl = BridgedExtensionDecl.createParsed(
       self.ctx,
       declContext: self.declContext,
@@ -321,14 +302,9 @@ extension ASTGenVisitor {
     )
     decl.asDecl.attachParsedAttrs(attrs.attributes)
 
-    let members = self.withDeclContext(decl.asDeclContext) {
-      self.generate(memberBlockItemList: node.memberBlock.members)
+    self.generateMembers(of: node, decl: decl.asDecl, declContext: decl.asDeclContext) {
+      decl.setParsedMembers($0, fingerprint: $1)
     }
-    let fp = self.generateFingerprint(declGroup: node)
-    decl.setParsedMembers(
-      members.lazy.bridgedArray(in: self),
-      fingerprint: fp.bridged
-    )
 
     return decl
   }
@@ -375,7 +351,10 @@ extension ASTGenVisitor {
 // MARK: - AbstractStorageDecl
 
 extension ASTGenVisitor {
-  func generate(accessorSpecifier specifier: TokenSyntax) -> swift.AccessorKind? {
+  func generate(
+    accessorSpecifier specifier: TokenSyntax,
+    modifiers: DeclModifierListSyntax
+  ) -> swift.AccessorKind? {
     switch specifier.keywordKind {
     case .get:
       return .get
@@ -396,11 +375,21 @@ extension ASTGenVisitor {
     case .`init`:
       return .Init
     case .read:
-      precondition(ctx.langOptsHasFeature(.CoroutineAccessors), "(compiler bug) 'read' accessor should only be parsed with 'CoroutineAccessors' feature")
-      return .read
+      return .yielding_borrow
     case .modify:
-      precondition(ctx.langOptsHasFeature(.CoroutineAccessors), "(compiler bug) 'modify' accessor should only be parsed with 'CoroutineAccessors' feature")
-      return .modify
+      return .yielding_mutate
+    case .borrow:
+      if modifiers.first(where: { $0.name.text == "yielding" }) != nil {
+        return .yielding_borrow
+      }
+      precondition(ctx.langOpts.hasFeature(.BorrowAndMutateAccessors), "(compiler bug) 'borrow' accessor should only be parsed with 'BorrowAndMutateAccessors' feature")
+      return .borrow
+    case .mutate:
+      if modifiers.first(where: { $0.name.text == "yielding" }) != nil {
+        return .yielding_mutate
+      }
+      precondition(ctx.langOpts.hasFeature(.BorrowAndMutateAccessors), "(compiler bug) 'mutate' accessor should only be parsed with 'BorrowAndMutateAccessors' feature")
+      return .mutate
     default:
       self.diagnose(.unknownAccessorSpecifier(specifier))
       return nil
@@ -418,14 +407,15 @@ extension ASTGenVisitor {
       attrs.add(attr)
     }
 
-    // The modifier
-    if
-      let modifier = node.modifier,
-      let attr = self.generate(declModifier: modifier) {
-      attrs.add(attr)
+    // The modifiers
+    for m in node.modifiers {
+        if let g = self.generate(declModifier: m) {
+            attrs.add(g)
+        }
     }
 
-    guard let kind = self.generate(accessorSpecifier: node.accessorSpecifier) else {
+    guard let kind = self.generate(accessorSpecifier: node.accessorSpecifier,
+                                   modifiers: node.modifiers) else {
       // TODO: We could potentially recover if this is the first accessor by treating
       // it as an implicit getter.
       return nil
@@ -442,10 +432,14 @@ extension ASTGenVisitor {
       throwsSpecifierLoc: self.generateSourceLoc(node.effectSpecifiers?.throwsClause),
       thrownType: self.generate(type: node.effectSpecifiers?.thrownError)
     )
+    // With the CoroutineAccessors feature enabled, `_read`/`_modify` are just a
+    // spelling of the yielding accessors; rewrite them to match the C++ parser
+    // (ParsedAccessors::record).  ASTGen only parses surface source.
+    accessor.remapLegacyCoroutineAccessorIfEnabled()
     accessor.asDecl.attachParsedAttrs(attrs)
     if let body = node.body {
-      self.withDeclContext(accessor.asDeclContext) {
-        accessor.setParsedBody(self.generate(codeBlock: body))
+      self.attachBody(body, to: accessor.asDecl, declContext: accessor.asDeclContext) {
+        accessor.setParsedBody($0)
       }
     }
     return accessor
@@ -482,15 +476,8 @@ extension ASTGenVisitor {
         throwsSpecifierLoc: nil,
         thrownType: nil
       )
-      self.withDeclContext(accessor.asDeclContext) {
-        let brace = BridgedBraceStmt.createParsed(
-          self.ctx,
-          lBraceLoc: leftBrace,
-          elements: self.generate(codeBlockItemList: codeBlock).lazy.bridgedArray(in: self),
-          rBraceLoc: rightBrace
-        )
-        accessor.setParsedBody(brace)
-      }
+      self.attachImplicitGetterBody(
+        accessorBlock, items: codeBlock, leftBrace: leftBrace, rightBrace: rightBrace, to: accessor)
       return BridgedAccessorRecord(
         lBraceLoc: leftBrace,
         accessors: CollectionOfOne(accessor).bridgedArray(in: self),
@@ -499,7 +486,15 @@ extension ASTGenVisitor {
     }
   }
 
-  func generate(patternBinding binding: PatternBindingSyntax, attrs: DeclAttributesResult, topLevelDecl: BridgedTopLevelCodeDecl?) -> BridgedPatternBindingEntry {
+  func generate(patternBinding binding: PatternBindingSyntax, attrs: DeclAttributesResult, topLevelDecl: BridgedTopLevelCodeDecl?) -> BridgedPatternBindingEntry? {
+    if binding.pattern.is(MissingPatternSyntax.self) {
+      // The availability checker requires declarations to have valid SourceLocs, but MissingPatternSyntax lowers to
+      // an implicit AnyPattern with invalid SourceLocs. A top-level MissingPatternSyntax could therefore cause us to
+      // construct an invalid AST. Drop the whole binding instead.
+      // No need to diagnose; SwiftParser should have already diagnosed the `MissingPatternSyntax`.
+      return nil
+    }
+
     let pattern = generate(pattern: binding.pattern)
 
     let equalLoc = generateSourceLoc(binding.initializer?.equal)
@@ -524,7 +519,7 @@ extension ASTGenVisitor {
         let storage = primaryVar.asAbstractStorageDecl
         storage.setAccessors(generate(accessorBlock: accessors, for: storage))
       } else {
-        self.diagnose(.nonTrivialPatternForAccessor(binding.pattern))
+        self.diagnose(.getsetNontrivialPattern, at: binding.pattern)
       }
     }
     return BridgedPatternBindingEntry(
@@ -535,14 +530,17 @@ extension ASTGenVisitor {
     )
   }
 
-  private func generateBindingEntries(for node: VariableDeclSyntax, attrs: DeclAttributesResult, topLevelDecl: BridgedTopLevelCodeDecl?) -> BridgedArrayRef {
+  private func generateBindingEntries(for node: VariableDeclSyntax, attrs: DeclAttributesResult, topLevelDecl: BridgedTopLevelCodeDecl?) -> BridgedArrayRef? {
     var propagatedType: BridgedTypeRepr?
     var entries: [BridgedPatternBindingEntry] = []
 
     // Generate the bindings in reverse, keeping track of the TypeRepr to
     // propagate to earlier patterns if needed.
     for binding in node.bindings.reversed() {
-      var entry = self.generate(patternBinding: binding, attrs: attrs, topLevelDecl: topLevelDecl)
+      guard var entry = self.generate(patternBinding: binding, attrs: attrs, topLevelDecl: topLevelDecl) else {
+        // Missing pattern. Drop this binding.
+        continue
+      }
 
       // We can potentially propagate a type annotation back if we don't have an initializer, and are a bare NamedPattern.
       let canPropagateType = binding.initializer == nil && binding.pattern.is(IdentifierPatternSyntax.self)
@@ -572,10 +570,19 @@ extension ASTGenVisitor {
       }
       entries.append(entry)
     }
+
+    if entries.isEmpty {
+      // A VariableDeclSyntax is syntactically required to have at least one binding, so this can only happen if all
+      // of the bindings had missing patterns.
+      return nil
+    }
+
     return entries.reversed().bridgedArray(in: self)
   }
 
-  func generate(variableDecl node: VariableDeclSyntax) -> BridgedDecl {
+  /// - Parameter isABIOnly: Whether `node` is the counterpart in an `@abi`
+  ///   attribute.
+  func generate(variableDecl node: VariableDeclSyntax, isABIOnly: Bool = false) -> BridgedDecl? {
     let attrs = self.generateDeclAttributes(node, allowStatic: true)
     let introducer: BridgedVarDeclIntroducer
     switch node.bindingSpecifier.rawText {
@@ -589,11 +596,25 @@ extension ASTGenVisitor {
       // TODO: Diagnostics
       fatalError("invalid pattern binding introducer")
     }
+
+    // @const/@section globals are not top-level, per SE-0492.
+    // We follow the same rule for @_extern. The counterpart in an @abi
+    // attribute is not executable code, either.
+    let isConst = attrs.attributes.hasAttribute(.Section)
+      || attrs.attributes.hasAttribute(.ConstVal)
+      || attrs.attributes.hasAttribute(.Extern)
+
     let topLevelDecl: BridgedTopLevelCodeDecl?
-    if self.declContext.isModuleScopeContext, self.declContext.parentSourceFile.isScriptMode {
+    if self.declContext.isModuleScopeContext, self.declContext.parentSourceFile.isScriptMode, !isConst, !isABIOnly {
       topLevelDecl = BridgedTopLevelCodeDecl.create(self.ctx, declContext: self.declContext)
     } else {
       topLevelDecl = nil
+    }
+
+    guard let entries = self.generateBindingEntries(for: node, attrs: attrs, topLevelDecl: topLevelDecl) else {
+      // No bindings with valid SourceLocs. A PatternBindingDecl generated from this would have an invalid SourceRange,
+      // violating availability checker invariants. Drop the PBD instead.
+      return nil
     }
 
     let decl = BridgedPatternBindingDecl.createParsed(
@@ -604,7 +625,7 @@ extension ASTGenVisitor {
       staticSpelling: attrs.staticSpelling,
       introducerLoc: self.generateSourceLoc(node.bindingSpecifier),
       introducer: introducer,
-      entries: self.generateBindingEntries(for: node, attrs: attrs, topLevelDecl: topLevelDecl)
+      entries: entries
     )
     if let topLevelDecl {
       let range = self.generateImplicitBraceRange(node)
@@ -669,11 +690,12 @@ extension ASTGenVisitor {
 extension ASTGenVisitor {
   struct GeneratedFunctionSignature {
     var parameterList: BridgedParameterList
-    var asyncLoc: BridgedSourceLoc
+    var asyncLoc: SourceLoc
     var isReasync: Bool
-    var throwsLoc: BridgedSourceLoc
+    var throwsLoc: SourceLoc
     var isRethrows: Bool
     var thrownType: BridgedTypeRepr?
+    var yieldList: BridgedYieldList?
     var returnType: BridgedTypeRepr?
   }
   
@@ -688,6 +710,7 @@ extension ASTGenVisitor {
     let isRethrows = node.effectSpecifiers?.throwsClause?.throwsSpecifier.rawText == "rethrows"
     let thrownType = (node.effectSpecifiers?.thrownError).map(self.generate(type:))
     let returnType = (node.returnClause?.type).map(self.generate(type:))
+    let yieldList = self.generate(functionYieldClause: node.yieldClause)
     return GeneratedFunctionSignature(
       parameterList: parameterList,
       asyncLoc: asyncLoc,
@@ -695,6 +718,7 @@ extension ASTGenVisitor {
       throwsLoc: throwsLoc,
       isRethrows: isRethrows,
       thrownType: thrownType,
+      yieldList: yieldList,
       returnType: returnType
     )
   } 
@@ -706,7 +730,7 @@ extension ASTGenVisitor {
     }
     let signature = self.generate(
       functionSignature: node.signature,
-      for: name.isOperator ? .operator : .function
+      for: name.isOperator() ? .operator : .function
     )
 
     let decl = BridgedFuncDecl.createParsed(
@@ -722,6 +746,7 @@ extension ASTGenVisitor {
       asyncSpecifierLoc: signature.asyncLoc,
       throwsSpecifierLoc: signature.throwsLoc,
       thrownType: signature.thrownType.asNullable,
+      yieldList: signature.yieldList.asNullable,
       returnType: signature.returnType.asNullable,
       genericWhereClause: self.generate(genericWhereClause: node.genericWhereClause)
     )
@@ -734,8 +759,8 @@ extension ASTGenVisitor {
     decl.asDecl.attachParsedAttrs(attrs.attributes)
 
     if let body = node.body {
-      self.withDeclContext(decl.asDeclContext) {
-        decl.setParsedBody(self.generate(codeBlock: body))
+      self.attachBody(body, to: decl.asDecl, declContext: decl.asDeclContext) {
+        decl.setParsedBody($0)
       }
     }
 
@@ -776,8 +801,8 @@ extension ASTGenVisitor {
     }
 
     if let body = node.body {
-      self.withDeclContext(decl.asDeclContext) {
-        decl.setParsedBody(self.generate(codeBlock: body))
+      self.attachBody(body, to: decl.asDecl, declContext: decl.asDeclContext) {
+        decl.setParsedBody($0)
       }
     }
 
@@ -795,8 +820,8 @@ extension ASTGenVisitor {
     decl.asDecl.attachParsedAttrs(attrs.attributes)
 
     if let body = node.body {
-      self.withDeclContext(decl.asDeclContext) {
-        decl.setParsedBody(self.generate(codeBlock: body))
+      self.attachBody(body, to: decl.asDecl, declContext: decl.asDeclContext) {
+        decl.setParsedBody($0)
       }
     }
 
@@ -1086,32 +1111,40 @@ extension ASTGenVisitor {
 }
 
 extension ASTGenVisitor {
-  func generate(usingDecl node: UsingDeclSyntax) -> BridgedUsingDecl? {
-    var specifier: BridgedUsingSpecifier? = nil
+  func generate(fileDefaultDecl node: FileDefaultDeclSyntax) -> BridgedFileDefaultDecl? {
+    var attrs = BridgedDeclAttributes()
+    var addedAny = false
 
     switch node.specifier {
     case .attribute(let attr):
-      if let identifier = attr.attributeName.as(IdentifierTypeSyntax.self),
-         identifier.name.tokenKind == .identifier("MainActor") {
-        specifier = .mainActor
+      self.generateDeclAttribute(attribute: attr) { bridgedAttr in
+        attrs.add(bridgedAttr)
+        addedAny = true
       }
     case .modifier(let modifier):
-      if case .identifier("nonisolated") = modifier.tokenKind {
-        specifier = .nonisolated
+      guard case .identifier("nonisolated") = modifier.tokenKind else {
+        self.diagnose(.invalidFileDefaultSpecifier(node.specifier))
+        return nil
       }
+      let nonisolatedAttr = BridgedNonisolatedAttr.createParsed(
+        self.ctx,
+        atLoc: nil,
+        range: self.generateSourceRange(modifier),
+        modifier: .none
+      )
+      attrs.add(nonisolatedAttr.asDeclAttribute)
+      addedAny = true
     }
-
-    guard let specifier else {
-      self.diagnose(.invalidDefaultIsolationSpecifier(node.specifier))
+    guard addedAny else {
+      self.diagnose(.invalidFileDefaultSpecifier(node.specifier))
       return nil
     }
 
-    return BridgedUsingDecl.createParsed(
+    return BridgedFileDefaultDecl.createParsed(
       self.ctx,
       declContext: self.declContext,
-      usingKeywordLoc: self.generateSourceLoc(node.usingKeyword),
-      specifierLoc: self.generateSourceLoc(node.specifier),
-      specifier: specifier
+      defaultKeywordLoc: self.generateSourceLoc(node.defaultKeyword),
+      specifiedAttributes: attrs
     )
   }
 }

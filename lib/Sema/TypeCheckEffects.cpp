@@ -26,13 +26,13 @@
 #include "swift/AST/Effects.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/Initializer.h"
-#include "swift/AST/PackConformance.h"
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/Pattern.h"
 #include "swift/AST/PrettyStackTrace.h"
 #include "swift/AST/ProtocolConformance.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/AST/UnsafeUse.h"
+#include "swift/Sema/Subtyping.h"
 #include "swift/Basic/Assertions.h"
 
 using namespace swift;
@@ -243,6 +243,7 @@ static bool classifyWitness(ModuleDecl *module,
       // If something was invalid, just assume it has the effect.
       return true;
   }
+  llvm_unreachable("covered switch");
 }
 
 bool ConformanceHasEffectRequest::evaluate(
@@ -336,10 +337,12 @@ private:
   PolymorphicEffectKind ReasyncKind = PolymorphicEffectKind::None;
   SubstitutionMap Substitutions;
   SelfApplyExpr *AppliedSelf = nullptr;
+  DeclRefExpr *LoadedParameterRef = nullptr;
 
 public:
-  explicit AbstractFunction(Kind kind, Expr *fn)
-    : TheKind(kind) {
+  explicit AbstractFunction(Kind kind, Expr *fn,
+                            DeclRefExpr *loadedParameterRef = nullptr)
+      : TheKind(kind), LoadedParameterRef(loadedParameterRef) {
     TheExpr = fn;
   }
 
@@ -395,7 +398,10 @@ public:
     }
     case Kind::Closure: return getClosure()->getType();
     case Kind::Parameter:
-      return getParameter()->getInterfaceType()->lookThroughAllOptionalTypes();
+      auto *param = getParameter();
+      auto *dc = param->getDeclContext();
+      return dc->mapTypeIntoEnvironment(param->getInterfaceType())
+          ->lookThroughAllOptionalTypes();
     }
     llvm_unreachable("bad kind");
   }
@@ -421,6 +427,7 @@ public:
       return params->get(origIndex)->getInterfaceType();
     }
     }
+    llvm_unreachable("covered switch");
   }
 
   Type getOrigParamSelfType() const {
@@ -437,6 +444,7 @@ public:
 
       return Type();
     }
+    llvm_unreachable("covered switch");
   }
 
   bool isAutoClosure() const {
@@ -456,6 +464,20 @@ public:
   ParamDecl *getParameter() const {
     assert(getKind() == Kind::Parameter);
     return TheParameter;
+  }
+
+  /// The function-typed parameter that an opaque function loads, consumes, or
+  /// copies, if any.
+  ParamDecl *getLoadedParameter() const {
+    if (auto *ref = getLoadedParameterRef())
+      return cast<ParamDecl>(ref->getDecl());
+    return nullptr;
+  }
+
+  /// The reference to the parameter returned by getLoadedParameter(), if any.
+  DeclRefExpr *getLoadedParameterRef() const {
+    assert(getKind() == Kind::Opaque);
+    return LoadedParameterRef;
   }
   Expr *getOpaqueFunction() const {
     assert(getKind() == Kind::Opaque);
@@ -480,6 +502,7 @@ public:
     case Kind::Function:
       return getFunction()->getExplicitSafety();
     }
+    llvm_unreachable("covered switch");
   }
 
   static AbstractFunction getAppliedFn(ApplyExpr *apply,
@@ -509,6 +532,7 @@ public:
     case Kind::Parameter:
       return false;
     }
+    llvm_unreachable("covered switch");
   }
 
   static AbstractFunction decomposeFunction(Expr *fn,
@@ -516,6 +540,10 @@ public:
                                             Expr **calleeFn) {
     assert(fn->getValueProvidingExpr() == fn);
 
+    // The callee before looking through a `consume`, `copy`, or load, if any,
+    // and whether a load was looked through.
+    Expr *calleeBeforeLookThrough = nullptr;
+    bool sawLoad = false;
     while (true) {
       // Look through Optional unwraps.
       if (auto conversion = dyn_cast<ForceValueExpr>(fn)) {
@@ -541,9 +569,46 @@ public:
       } else if (auto actorIsolationErasure =
                      dyn_cast<ActorIsolationErasureExpr>(fn)) {
         fn = actorIsolationErasure->getSubExpr()->getValueProvidingExpr();
+        // Look through `consume`.
+      } else if (auto consume = dyn_cast<ConsumeExpr>(fn)) {
+        if (!calleeBeforeLookThrough)
+          calleeBeforeLookThrough = fn;
+        fn = consume->getSubExpr()->getValueProvidingExpr();
+        // Look through `copy`.
+      } else if (auto copy = dyn_cast<CopyExpr>(fn)) {
+        if (!calleeBeforeLookThrough)
+          calleeBeforeLookThrough = fn;
+        fn = copy->getSubExpr()->getValueProvidingExpr();
+        // Look through a load, which would be necessary for a mutable
+        // parameter.
+      } else if (auto load = dyn_cast<LoadExpr>(fn)) {
+        if (!sawLoad) {
+          if (!calleeBeforeLookThrough)
+            calleeBeforeLookThrough = fn;
+          sawLoad = true;
+          fn = load->getSubExpr()->getValueProvidingExpr();
+        }
       } else {
         break;
       }
+    }
+
+    // If we found a callee that takes a consumed, copied, or loaded argument,
+    // classify it as opaque. If an argument to the callee is a parameter of the
+    // caller, remember that so that a call of that parameter can still be
+    // rethrowing-only in the parameter's own function (see
+    // classifyFunctionBody).
+    if (calleeBeforeLookThrough) {
+      auto *declRef = dyn_cast<DeclRefExpr>(fn);
+      auto *param = declRef ? dyn_cast<ParamDecl>(declRef->getDecl()) : nullptr;
+      if (!param || !param->getInterfaceType()
+                         ->lookThroughAllOptionalTypes()
+                         ->is<AnyFunctionType>())
+        declRef = nullptr;
+      fn = calleeBeforeLookThrough;
+      if (calleeFn)
+        *calleeFn = fn;
+      return AbstractFunction(Kind::Opaque, fn, declRef);
     }
 
     // Tell our caller about the callee, if they asked for it.
@@ -677,10 +742,10 @@ public:
                                       /*isImplicitlyAsync=*/false,
                                       /*isImplicitlyThrows=*/false);
     } else if (auto ECE = dyn_cast<ExplicitCastExpr>(E)) {
-      recurse = asImpl().checkType(E, ECE->getCastTypeRepr(), ECE->getCastType());
+      recurse = asImpl().checkType(E, ECE->getCastTypeRepr(), ECE->getCastType(), /*isMetatype=*/false);
     } else if (auto TE = dyn_cast<TypeExpr>(E)) {
       if (!TE->isImplicit()) {
-        recurse = asImpl().checkType(TE, TE->getTypeRepr(), TE->getInstanceType());
+        recurse = asImpl().checkType(TE, TE->getTypeRepr(), TE->getInstanceType(), /*isMetatype=*/true);
       }
     } else if (auto KPE = dyn_cast<KeyPathExpr>(E)) {
       for (auto &component : KPE->getComponents()) {
@@ -1125,6 +1190,7 @@ public:
     case EffectKind::Throws: return onlyThrowing();
     case EffectKind::Unsafe: return onlyUnsafe();
     }
+    llvm_unreachable("covered switch");
   }
 
   static Classification forConditionalPlaceholder(
@@ -1141,6 +1207,7 @@ public:
     case EffectKind::Unsafe:
       llvm_unreachable("Never propagate unsafe through function bodies");
     }
+    llvm_unreachable("covered switch");
   }
 
   /// Return a throwing classification.
@@ -1151,7 +1218,8 @@ public:
     if (isNeverThrownError(thrownError))
       return result;
 
-    assert(!thrownError->hasError());
+    if (thrownError->hasError())
+      return forInvalidCode();
 
     result.ThrowKind = conditionalKind;
     result.ThrowReason = reason;
@@ -1410,6 +1478,10 @@ public:
   DeclContext *RethrowsDC = nullptr;
   DeclContext *ReasyncDC = nullptr;
 
+  /// Caches whether each parameter is only ever read, if the classifier is
+  /// checking a `rethrows` or `reasync` function. See isOnlyReadParam().
+  llvm::DenseMap<ParamDecl *, bool> *OnlyReadParams = nullptr;
+
   ApplyClassifier(ASTContext &ctx) : Ctx(ctx) { }
 
   DeclContext *getPolymorphicEffectDeclContext(EffectKind kind) const {
@@ -1418,6 +1490,7 @@ public:
     case EffectKind::Async: return ReasyncDC;
     case EffectKind::Unsafe: return nullptr;
     }
+    llvm_unreachable("covered switch");
   }
 
   Classification classifyConformance(ProtocolConformanceRef conformanceRef,
@@ -1488,7 +1561,8 @@ public:
         module = var->getDeclContext()->getParentModule();
       }
       if (!isLetAccessibleAnywhere(module, var, options)) {
-        return options.contains(ActorReferenceResult::Flags::Preconcurrency);
+        return options.contains(
+            ActorReferenceResult::Flags::CompatibilityDowngrade);
       }
     }
 
@@ -1698,8 +1772,13 @@ public:
       // @unsafe, we diagnose the safety of the arguments---not the function
       // itself.
       if (fnRef.getExplicitSafety() == ExplicitSafety::Unspecified) {
-        if (calleeFn)
+        if (calleeFn) {
           assumedSafeArguments->insert(calleeFn);
+
+          if (fnRef.getKind() == AbstractFunction::Opaque)
+            if (auto *paramRef = fnRef.getLoadedParameterRef())
+              assumedSafeArguments->insert(paramRef);
+        }
 
         if (auto appliedSelf = fnRef.getAppliedSelf())
           assumedSafeArguments->insert(appliedSelf);
@@ -1984,15 +2063,20 @@ public:
           classifier.AsyncKind, /*FIXME:*/PotentialEffectReason::forApply());
     }
 
-    case EffectKind::Unsafe:
-      llvm_unreachable("Unimplemented");
+    case EffectKind::Unsafe: {
+      FunctionUnsafeClassifier classifier(*this);
+      stmt->walk(classifier);
+      return classifier.classification;
     }
+    }
+    llvm_unreachable("Bad effect");
   }
 
   /// Check to see if the given for-each statement to determine if it
   /// throws or is async.
   Classification classifyForEach(ForEachStmt *stmt) {
-    if (!stmt->getNextCall())
+    auto *desugaredStmt = stmt->getDesugaredStmt();
+    if (!desugaredStmt)
       return Classification::forInvalidCode();
 
     // If there is an 'await', the for-each loop is always async.
@@ -2006,11 +2090,11 @@ public:
           PotentialEffectReason::forApply()));
     }
 
-    // Merge the thrown result from the next/nextElement call.
-    result.merge(classifyExpr(stmt->getNextCall(), EffectKind::Throws));
+    result.merge(classifyStmt(desugaredStmt, EffectKind::Async));
 
-    // Merge unsafe effect from the next/nextElement call.
-    result.merge(classifyExpr(stmt->getNextCall(), EffectKind::Unsafe));
+    result.merge(classifyStmt(desugaredStmt, EffectKind::Throws));
+
+    result.merge(classifyStmt(desugaredStmt, EffectKind::Unsafe));
 
     return result;
   }
@@ -2045,6 +2129,7 @@ public:
       // the pointers does not introduce a memory-safety issue.
       return Classification();
     }
+    llvm_unreachable("covered switch");
   }
 
 private:
@@ -2056,6 +2141,19 @@ private:
                        EffectKind kind) {
     switch (fn.getKind()) {
     case AbstractFunction::Opaque: {
+      // A load, `consume`, or `copy` of a parameter of the function whose body
+      // is being checked still produces the parameter's argument if the
+      // function only ever reads the parameter.
+      if (auto *param = fn.getLoadedParameter();
+          param &&
+          getPolymorphicEffectDeclContext(kind) == param->getDeclContext() &&
+          isOnlyReadParam(param)) {
+        SubstitutionMap subs;
+        if (auto genericEnv =
+                param->getDeclContext()->getGenericEnvironmentOfContext())
+          subs = genericEnv->getForwardingSubstitutionMap();
+        return classifyParameterBody(param, subs, reason, kind);
+      }
       return classifyArgumentByType(fn.getType(), fn.getSubstitutions(),
                                     ConditionalEffectKind::Always, reason,
                                     kind);
@@ -2097,6 +2195,80 @@ private:
 
     return classifyArgumentByType(
         param->getInterfaceType(), subs, conditional, reason, kind);
+  }
+
+  /// Returns true if every reference to \p param, a parameter of the
+  /// `rethrows` or `reasync` function being checked, reads it. If that is the
+  /// case then the parameter always holds the argument it was passed.
+  ///
+  /// The actor isolation checker classifies references to mutable locals in a
+  /// similar way (see \c mutableLocalVarParent in TypeCheckConcurrency.cpp).
+  bool isOnlyReadParam(ParamDecl *param) {
+    if (param->isInOut())
+      return false;
+    if (param->isImmutable())
+      return true;
+    ASSERT(OnlyReadParams);
+    auto known = OnlyReadParams->find(param);
+    if (known != OnlyReadParams->end())
+      return known->second;
+
+    auto *fn = cast<AbstractFunctionDecl>(param->getDeclContext());
+    auto *body = fn->getBody(/*canSynthesize=*/false);
+
+    class ReferenceFinder : public ASTWalker {
+      ParamDecl *Param;
+      llvm::SmallPtrSet<Expr *, 4> LoadedRefs;
+
+      /// Returns the reference that \p load reads, looking through the
+      /// optional unwraps that the load reads through.
+      static Expr *getLoadedRef(LoadExpr *load) {
+        Expr *E = load->getSubExpr();
+        while (true) {
+          E = E->getSemanticsProvidingExpr();
+          if (auto *bind = dyn_cast<BindOptionalExpr>(E))
+            E = bind->getSubExpr();
+          else if (auto *force = dyn_cast<ForceValueExpr>(E))
+            E = force->getSubExpr();
+          else
+            return E;
+        }
+      }
+
+    public:
+      bool IsOnlyRead = true;
+
+      explicit ReferenceFinder(ParamDecl *param) : Param(param) {}
+
+      bool isReferenceToParam(Expr *E) {
+        auto *declRef = dyn_cast<DeclRefExpr>(E);
+        return declRef && declRef->getDecl() == Param;
+      }
+
+      PreWalkResult<Expr *> walkToExprPre(Expr *E) override {
+        if (auto *load = dyn_cast<LoadExpr>(E)) {
+          if (auto *ref = getLoadedRef(load)) {
+            if (isReferenceToParam(ref))
+              LoadedRefs.insert(ref);
+          }
+        } else if (isReferenceToParam(E) && E->getType() &&
+                   E->getType()->hasLValueType() && !LoadedRefs.contains(E)) {
+          IsOnlyRead = false;
+        }
+        if (!IsOnlyRead)
+          return Action::Stop();
+        return Action::Continue(E);
+      }
+    };
+
+    bool isOnlyRead = false;
+    if (body) {
+      ReferenceFinder finder(param);
+      body->walk(finder);
+      isOnlyRead = finder.IsOnlyRead;
+    }
+    (*OnlyReadParams)[param] = isOnlyRead;
+    return isOnlyRead;
   }
 
   bool isLocallyDefinedInPolymorphicEffectDeclContext(DeclContext *DC,
@@ -2266,7 +2438,8 @@ private:
       return ShouldRecurse;
     }
 
-    ShouldRecurse_t checkType(Expr *E, TypeRepr *typeRepr, Type type) {
+    ShouldRecurse_t checkType(Expr *E, TypeRepr *typeRepr, Type type,
+                              bool isMetatype) {
       return ShouldRecurse;
     }
 
@@ -2419,7 +2592,8 @@ private:
       return ShouldRecurse;
     }
 
-    ShouldRecurse_t checkType(Expr *E, TypeRepr *typeRepr, Type type) {
+    ShouldRecurse_t checkType(Expr *E, TypeRepr *typeRepr, Type type,
+                              bool isMetatype) {
       return ShouldRecurse;
     }
 
@@ -2457,7 +2631,7 @@ private:
       return ShouldRecurse;
     }
     ShouldRecurse_t checkUnsafe(UnsafeExpr *E) {
-      return E->isImplicit() ? ShouldRecurse : ShouldNotRecurse;
+      return ShouldNotRecurse;
     }
     ShouldRecurse_t checkTry(TryExpr *E) {
       return ShouldRecurse;
@@ -2533,8 +2707,9 @@ private:
       return ShouldRecurse;
     }
 
-    ShouldRecurse_t checkType(Expr *E, TypeRepr *typeRepr, Type type) {
-      if (!assumedSafeArguments.contains(E)) {
+    ShouldRecurse_t checkType(Expr *E, TypeRepr *typeRepr, Type type,
+                              bool isMetatype) {
+      if (!assumedSafeArguments.contains(E) && !isMetatype) {
         SourceLoc loc = typeRepr ? typeRepr->getLoc() : E->getLoc();
         classification.merge(
             Classification::forType(type, loc).onlyUnsafe());
@@ -2850,9 +3025,6 @@ public:
 
     /// The guard expression controlling a catch.
     CatchGuard,
-
-    /// A defer body
-    DeferBody,
   };
 
 private:
@@ -2969,6 +3141,21 @@ public:
     return isa<AutoClosureExpr>(closure);
   }
 
+  bool isDeferBody() const {
+    if (!Function)
+      return false;
+
+    if (ErrorHandlingIgnoresFunction)
+      return false;
+
+    auto fnDecl =
+        dyn_cast_or_null<FuncDecl>(Function->getAbstractFunctionDecl());
+    if (!fnDecl)
+      return false;
+
+    return fnDecl->isDeferBody();
+  }
+
   static Context forTopLevelCode(TopLevelCodeDecl *D) {
     // Top-level code implicitly handles errors.
     return Context(/*handlesErrors=*/true,
@@ -2993,10 +3180,6 @@ public:
     }
 
     return Context(D->hasThrows(), D->isAsyncContext(), AnyFunctionRef(D), D);
-  }
-
-  static Context forDeferBody(DeclContext *dc) {
-    return Context(Kind::DeferBody, dc);
   }
 
   static Context forInitializer(Initializer *init) {
@@ -3042,10 +3225,6 @@ public:
 
   static Context forCatchGuard(CaseStmt *S, DeclContext *dc) {
     return Context(Kind::CatchGuard, dc);
-  }
-
-  static Context forPatternBinding(PatternBindingDecl *binding) {
-    return getContextForPatternBinding(binding);
   }
 
   Context withInterpolatedString(InterpolatedStringLiteralExpr *E) const {
@@ -3161,6 +3340,7 @@ public:
     case PotentialEffectReason::Kind::SubscriptAccess:
       return "subscript access";
     }
+    llvm_unreachable("covered switch");
   }
 
   void diagnoseUncoveredThrowSite(ASTContext &ctx, ASTNode E,
@@ -3189,7 +3369,7 @@ public:
     SourceRange highlight;
 
     // Generate more specific messages in some cases.
-    if (auto e = dyn_cast_or_null<ApplyExpr>(E.dyn_cast<Expr*>())) {
+    if (auto e = dyn_cast_or_null<ApplyExpr>(dyn_cast<Expr *>(E))) {
       if (isa<PrefixUnaryExpr>(e) || isa<PostfixUnaryExpr>(e) ||
           isa<BinaryExpr>(e)) {
         loc = e->getFn()->getStartLoc();
@@ -3207,8 +3387,10 @@ public:
       }
     }
 
-    Diags.diagnose(loc, message).highlight(highlight)
-      .warnUntilSwiftVersionIf(classification.shouldDowngradeToWarning(), 6);
+    Diags.diagnose(loc, message)
+        .highlight(highlight)
+        .warnUntilLanguageModeIf(classification.shouldDowngradeToWarning(),
+                                 LanguageMode::v6);
     maybeAddRethrowsNote(Diags, loc, reason);
 
     // If this is a call without expected 'try[?|!]', like this:
@@ -3279,6 +3461,12 @@ public:
         return;
       }
 
+      if (isDeferBody()) {
+        Diags.diagnose(E.getStartLoc(), diag::throwing_op_in_defer_body,
+                       getEffectSourceName(reason));
+        return;
+      }
+
       if (hasPolymorphicEffect(EffectKind::Throws)) {
         diagnoseThrowInLegalContext(Diags, E, isTryCovered, reason,
                                     diag::throwing_call_in_rethrows_function,
@@ -3299,7 +3487,6 @@ public:
     case Kind::PropertyWrapper:
     case Kind::CatchPattern:
     case Kind::CatchGuard:
-    case Kind::DeferBody:
       Diags.diagnose(E.getStartLoc(), diag::throwing_op_in_illegal_context,
                  static_cast<unsigned>(getKind()), getEffectSourceName(reason));
       return;
@@ -3320,6 +3507,11 @@ public:
         return;
       }
 
+      if (isDeferBody()) {
+        Diags.diagnose(S->getStartLoc(), diag::throw_in_defer_body);
+        return;
+      }
+
       if (hasPolymorphicEffect(EffectKind::Throws)) {
         Diags.diagnose(S->getStartLoc(), diag::throw_in_rethrows_function);
         return;
@@ -3336,7 +3528,6 @@ public:
     case Kind::PropertyWrapper:
     case Kind::CatchPattern:
     case Kind::CatchGuard:
-    case Kind::DeferBody:
       Diags.diagnose(S->getStartLoc(), diag::throw_in_illegal_context,
                      static_cast<unsigned>(getKind()));
       return;
@@ -3344,14 +3535,13 @@ public:
     llvm_unreachable("bad context kind");
   }
 
-  void diagnoseUnhandledTry(DiagnosticEngine &Diags, TryExpr *E) {
+  void diagnoseUnhandledTry(DiagnosticEngine &Diags, SourceLoc tryLoc) {
     switch (getKind()) {
     case Kind::PotentiallyHandled:
       if (DiagnoseErrorOnTry) {
-        Diags.diagnose(
-            E->getTryLoc(),
-            IsNonExhaustiveCatch ? diag::try_unhandled_in_nonexhaustive_catch
-                                 : diag::try_unhandled);
+        Diags.diagnose(tryLoc, IsNonExhaustiveCatch
+                                   ? diag::try_unhandled_in_nonexhaustive_catch
+                                   : diag::try_unhandled);
       }
       return;
 
@@ -3363,7 +3553,6 @@ public:
     case Kind::PropertyWrapper:
     case Kind::CatchPattern:
     case Kind::CatchGuard:
-    case Kind::DeferBody:
       assert(!DiagnoseErrorOnTry);
       // Diagnosed at the call sites.
       return;
@@ -3398,10 +3587,11 @@ public:
     case PotentialEffectReason::Kind::SubscriptAccess:
       return 5;
     }
+    llvm_unreachable("covered switch");
   }
 
   void diagnoseAsyncInIllegalContext(DiagnosticEngine &Diags, ASTNode node) {
-    if (auto *e = node.dyn_cast<Expr*>()) {
+    if (auto *e = dyn_cast<Expr *>(node)) {
       if (isa<ApplyExpr>(e)) {
         Diags.diagnose(e->getLoc(), diag::async_call_in_illegal_context,
                        static_cast<unsigned>(getKind()));
@@ -3419,7 +3609,7 @@ public:
         }
       }
     } else if (auto patternBinding = dyn_cast_or_null<PatternBindingDecl>(
-                   node.dyn_cast<Decl *>())) {
+                   dyn_cast<Decl *>(node))) {
       if (patternBinding->isAsyncLet()) {
         Diags.diagnose(patternBinding->getLoc(),
                        diag::async_let_binding_illegal_context,
@@ -3444,6 +3634,21 @@ public:
   void diagnoseUnhandledAsyncSite(DiagnosticEngine &Diags, ASTNode node,
                              std::optional<PotentialEffectReason> maybeReason,
                              bool forAwait = false) {
+
+    // If this is an apply of a defer body, emit a special diagnostic. We must
+    // check this before we check `isImplicit` below since these are always
+    // implicit!
+    if (auto *applyExpr = dyn_cast_or_null<ApplyExpr>(dyn_cast<Expr *>(node))) {
+      auto *calledDecl = applyExpr->getCalledValue(/*skipConversions=*/true);
+      if (auto *fnDecl = dyn_cast_or_null<FuncDecl>(calledDecl)) {
+        if (fnDecl->isDeferBody()) {
+          Diags.diagnose(fnDecl->getStartLoc(),
+                         diag::async_defer_in_non_async_context);
+          return;
+        }
+      }
+    }
+
     if (node.isImplicit()) {
       // The reason we return early on implicit nodes is that sometimes we
       // inject implicit closures, e.g. in 'async let' and we'd end up
@@ -3473,7 +3678,6 @@ public:
     case Kind::PropertyWrapper:
     case Kind::CatchPattern:
     case Kind::CatchGuard:
-    case Kind::DeferBody:
       diagnoseAsyncInIllegalContext(Diags, node);
       return;
     }
@@ -3498,6 +3702,10 @@ class CheckEffectsCoverage : public EffectsHandlingWalker<CheckEffectsCoverage> 
 
   DeclContext *RethrowsDC = nullptr;
   DeclContext *ReasyncDC = nullptr;
+
+  /// Whether each mutable parameter is only ever read, shared by the
+  /// classifiers that getApplyClassifier() creates.
+  mutable llvm::DenseMap<ParamDecl *, bool> OnlyReadParams;
   Context CurContext;
 
   class ContextFlags {
@@ -3605,10 +3813,12 @@ class CheckEffectsCoverage : public EffectsHandlingWalker<CheckEffectsCoverage> 
   struct DiagnosticInfo {
     DiagnosticInfo(Expr &failingExpr,
                    PotentialEffectReason reason,
-                   bool downgradeToWarning) :
+                   bool downgradeToWarning,
+                   ActorIsolation contextIsolation) :
       reason(reason),
       expr(failingExpr),
-      downgradeToWarning(downgradeToWarning) {}
+      downgradeToWarning(downgradeToWarning),
+      contextIsolation(contextIsolation) {}
 
     /// Reason for throwing
     PotentialEffectReason reason;
@@ -3618,16 +3828,15 @@ class CheckEffectsCoverage : public EffectsHandlingWalker<CheckEffectsCoverage> 
 
     /// Whether the error should be downgraded to a warning.
     bool downgradeToWarning;
+
+    /// The isolation of the failing expression's context.
+    ActorIsolation contextIsolation;
   };
 
   SmallVector<Expr *, 4> errorOrder;
   llvm::DenseMap<Expr *, std::vector<DiagnosticInfo>> uncoveredAsync;
   llvm::DenseMap<Expr *, Expr *> parentMap;
 
-  /// The next/nextElement call expressions within for-in statements we've
-  /// seen.
-  llvm::SmallDenseSet<const Expr *> forEachNextCallExprs;
-  
   /// Expressions that are assumed to be safe because they are being
   /// passed directly into an explicitly `@safe` function.
   llvm::DenseSet<const Expr *> assumedSafeArguments;
@@ -3758,6 +3967,12 @@ class CheckEffectsCoverage : public EffectsHandlingWalker<CheckEffectsCoverage> 
       Self.Flags.set(ContextFlags::IsAsyncCovered);
     }
 
+    void assumeEffectsCovered() {
+      Self.Flags.set(ContextFlags::IsTryCovered);
+      Self.Flags.set(ContextFlags::IsAsyncCovered);
+      Self.Flags.set(ContextFlags::IsUnsafeCovered);
+    }
+
     void refineLocalContext(Context newContext) {
       Self.CurContext = newContext;
     }
@@ -3851,7 +4066,6 @@ class CheckEffectsCoverage : public EffectsHandlingWalker<CheckEffectsCoverage> 
     }
 
     void preserveCoverageFromUnsafeOperand() {
-      OldFlags.mergeFrom(ContextFlags::HasAnyUnsafeSite, Self.Flags);
       OldFlags.mergeFrom(ContextFlags::HasAnyUnsafe, Self.Flags);
       OldFlags.mergeFrom(ContextFlags::asyncAwaitFlags(), Self.Flags);
       OldFlags.mergeFrom(ContextFlags::throwFlags(), Self.Flags);
@@ -4033,6 +4247,12 @@ private:
     ContextScope scope(*this, /*newContext*/ std::nullopt);
     scope.setCoverageForSingleValueStmtExpr();
     SVE->getStmt()->walk(*this);
+
+    if (auto preamble = SVE->getForExpressionPreamble()) {
+      preamble->ForAccumulatorDecl->walk(*this);
+      preamble->ForAccumulatorBinding->walk(*this);
+    }
+
     scope.preserveCoverageFromSingleValueStmtExpr();
     return ShouldNotRecurse;
   }
@@ -4055,13 +4275,13 @@ private:
     return ShouldRecurse;
   }
 
-  ShouldRecurse_t checkType(Expr *E, TypeRepr *typeRepr, Type type) {
+  ShouldRecurse_t checkType(Expr *E, TypeRepr *typeRepr, Type type, bool isMetatype) {
     SourceLoc loc = typeRepr ? typeRepr->getLoc() : E->getLoc();
     auto classification = Classification::forType(type, loc);
 
-    // If this expression is covered as a safe argument, drop the unsafe
-    // classification.
-    if (assumedSafeArguments.contains(E))
+    // If this expression is covered as a safe argument or this is a metatype,
+    // drop the unsafe classification.
+    if (assumedSafeArguments.contains(E) || isMetatype)
       classification = classification.withoutUnsafe();
 
     checkEffectSite(E, /*requiresTry=*/false, classification);
@@ -4229,6 +4449,7 @@ private:
     classifier.DC = CurContext.getDeclContext();
     classifier.RethrowsDC = RethrowsDC;
     classifier.ReasyncDC = ReasyncDC;
+    classifier.OnlyReadParams = &OnlyReadParams;
     return classifier;
   }
 
@@ -4341,7 +4562,7 @@ private:
       // Diagnose async calls that are outside of an await context.
       else if (!(Flags.has(ContextFlags::IsAsyncCovered) ||
                  Flags.has(ContextFlags::InAsyncLet))) {
-        Expr *expr = E.dyn_cast<Expr*>();
+        Expr *expr = dyn_cast<Expr *>(E);
         Expr *anchor = walkToAnchor(expr, parentMap,
                                     CurContext.getInterpolatedString(),
                                     /*stopAtAutoClosure=*/true,
@@ -4352,7 +4573,8 @@ private:
           errorOrder.push_back(anchor);
         uncoveredAsync[anchor].emplace_back(
             *expr, classification.getAsyncReason(),
-            classification.shouldDowngradeToWarning());
+            classification.shouldDowngradeToWarning(),
+            getActorIsolationOfContext(CurContext.getDeclContext()));
       }
     }
 
@@ -4368,16 +4590,11 @@ private:
 
       // If the unsafe use isn't covered, record the uses
       if (!Flags.has(ContextFlags::IsUnsafeCovered)) {
-        Expr *expr = E.dyn_cast<Expr*>();
+        Expr *expr = dyn_cast<Expr *>(E);
         Expr *anchor = walkToAnchor(expr, parentMap,
                                     CurContext.getInterpolatedString(),
                                     /*stopAtAutoClosure=*/false,
                                     EffectKind::Unsafe);
-
-        // We don't diagnose uncovered unsafe uses within the next/nextElement
-        // call, because they're handled already by the for-in loop checking.
-        if (forEachNextCallExprs.contains(anchor))
-          break;
 
         // Figure out a location to use if the unsafe use didn't have one.
         SourceLoc replacementLoc;
@@ -4417,7 +4634,7 @@ private:
       // We set the throwing bit of an apply expr after performing this
       // analysis, so ensure we don't emit duplicate diagnostics for functions
       // that have been queued multiple times.
-      if (auto expr = E.dyn_cast<Expr*>())
+      if (auto expr = dyn_cast<Expr *>(E))
         if (auto apply = dyn_cast<ApplyExpr>(expr))
           if (apply->isThrowsSet())
             break;
@@ -4523,7 +4740,7 @@ private:
     // Diagnose all the call sites within a single unhandled 'try'
     // at the same time.
     } else if (!CurContext.handlesThrows(ConditionalEffectKind::Conditional)) {
-      CurContext.diagnoseUnhandledTry(Ctx.Diags, E);
+      CurContext.diagnoseUnhandledTry(Ctx.Diags, E->getTryLoc());
     }
 
     scope.preserveCoverageFromTryOperand();
@@ -4575,17 +4792,24 @@ private:
   ShouldRecurse_t checkForEach(ForEachStmt *S) {
     // Reparent the type-checked sequence on the parsed sequence, so we can
     // find an anchor.
-    if (auto typeCheckedExpr = S->getTypeCheckedSequence()) {
+    if (auto typeCheckedExpr = S->getSequence()) {
       parentMap = typeCheckedExpr->getParentMap();
-
-      if (auto parsedSequence = S->getParsedSequence()) {
-        parentMap[typeCheckedExpr] = parsedSequence;
-      }
     }
 
-    // Note the nextCall expression.
-    if (auto nextCall = S->getNextCall()) {
-      forEachNextCallExprs.insert(nextCall);
+    // Walk everything
+    S->getPattern()->walk(*this);
+    S->getSequence()->walk(*this);
+    if (S->getWhere())
+      S->getWhere()->walk(*this);
+      
+    S->getBody()->walk(*this);
+
+    if (auto *desugared = S->getDesugaredStmt()) {
+      ContextScope scope(*this, std::nullopt);
+      // We enforce effects handling for the desugared statement below so no
+      // need to handle that here.
+      scope.assumeEffectsCovered();
+      desugared->walk(*this);
     }
 
     auto classification = getApplyClassifier().classifyForEach(S);
@@ -4603,36 +4827,56 @@ private:
     // AsyncSequence conformance.
     if (classification.hasThrows()) {
       auto throwsKind = classification.getConditionalKind(EffectKind::Throws);
-
       if (throwsKind != ConditionalEffectKind::None)
         Flags.set(ContextFlags::HasAnyThrowSite);
 
-      // Note: we don't need to check whether the throw error is handled,
-      // because we will also be checking the generated next/nextElement
-      // call.
+      // TODO: We ought to have a custom throws reason for this and unify the
+      // diagnostic handling (https://github.com/swiftlang/swift/issues/89124).
+      auto tryLoc = S->getTryLoc();
+      if (!CurContext.handlesThrows(throwsKind)) {
+        CurContext.diagnoseUnhandledThrowSite(Ctx.Diags, S, tryLoc.isValid(),
+                                              classification.getThrowReason());
+        CurContext.diagnoseUnhandledTry(Ctx.Diags, tryLoc);
+      } else if (!tryLoc) {
+        Ctx.Diags.diagnose(S->getForLoc(), diag::for_throw_without_try)
+          .fixItInsertAfter(S->getForLoc(), " try");
+      }
     }
 
     // Unsafety in the next/nextElement call is covered by an "unsafe" effect.
     if (classification.hasUnsafe()) {
       // If there is no such effect, complain.
-      if (S->getUnsafeLoc().isInvalid() &&
-          Ctx.LangOpts.hasFeature(Feature::StrictMemorySafety,
-                                  /*allowMigration=*/true)) {
-        auto insertionLoc = S->getPattern()->getStartLoc();
-        Ctx.Diags.diagnose(S->getForLoc(), diag::for_unsafe_without_unsafe)
-          .fixItInsert(insertionLoc, "unsafe ");
+      if (S->getUnsafeLoc().isInvalid()) {
+        auto unsafeUses = classification.getUnsafeUses();
+        SmallVector<UnsafeUse, 4> usesToDiagnose(unsafeUses.begin(),
+                                                 unsafeUses.end());
+        bool anyAlways = retainUnsafeUsesToDiagnose(usesToDiagnose);
 
-        for (const auto &unsafeUse : classification.getUnsafeUses()) {
+        auto insertionLoc = S->getPattern()->getStartLoc();
+        Ctx.Diags.diagnose(S->getForLoc(),
+                           anyAlways
+                               ? diag::for_always_unsafe_without_unsafe
+                               : diag::for_unsafe_without_unsafe)
+          .fixItInsert(insertionLoc, "unsafe ")
+          // As above: the marker doesn't survive interface printing.
+          .warnInSwiftInterface(CurContext.getDeclContext());
+
+        for (auto unsafeUse : usesToDiagnose) {
+          // If we don't have a source location for this use, use the
+          // location of the `for` instead.
+          if (unsafeUse.getLocation().isInvalid())
+            unsafeUse.replaceLocation(S->getForLoc());
           diagnoseUnsafeUse(unsafeUse);
         }
       }
-    } else if (S->getUnsafeLoc().isValid()) {
-      // Extraneous "unsafe" on the sequence.
-      Ctx.Diags.diagnose(S->getUnsafeLoc(), diag::no_unsafe_in_unsafe_for)
-        .fixItRemove(S->getUnsafeLoc());
     }
 
-    return ShouldRecurse;
+    if (S->getUnsafeLoc().isValid() && !classification.hasUnsafe()) {
+      Ctx.Diags.diagnose(S->getUnsafeLoc(), diag::no_unsafe_in_unsafe_for)
+          .fixItRemove(S->getUnsafeLoc());
+    }
+
+    return ShouldNotRecurse;
   }
 
   ShouldRecurse_t checkDefer(DeferStmt *S) {
@@ -4640,7 +4884,6 @@ private:
     ContextScope scope(*this, std::nullopt);
     scope.enterUnsafe(S->getDeferLoc());
 
-    // Walk the call expression. We don't care about the rest.
     S->getCallExpr()->walk(*this);
 
     return ShouldNotRecurse;
@@ -4661,28 +4904,37 @@ private:
   void diagnoseRedundantAwait(AwaitExpr *E) const {
     if (auto *SVE = SingleValueStmtExpr::tryDigOutSingleValueStmtExpr(E)) {
       // For an if/switch expression, produce a tailored warning.
-      Ctx.Diags.diagnose(E->getAwaitLoc(),
-                         diag::effect_marker_on_single_value_stmt,
-                         "await", SVE->getStmt()->getKind())
-        .highlight(E->getAwaitLoc());
+      Ctx.Diags
+          .diagnose(E->getAwaitLoc(), diag::effect_marker_on_single_value_stmt,
+                    "await", SVE->getStmt()->getKind())
+          .highlight(E->getAwaitLoc())
+          .fixItRemove(E->getAwaitLoc());
       return;
     }
-    Ctx.Diags.diagnose(E->getAwaitLoc(), diag::no_async_in_await);
+    Ctx.Diags.diagnose(E->getAwaitLoc(), diag::no_async_in_await)
+        .fixItRemove(E->getAwaitLoc());
   }
 
   void diagnoseRedundantUnsafe(UnsafeExpr *E) const {
-    // Silence this warning in the expansion of the _SwiftifyImport macro.
-    // This is a hack because it's tricky to determine when to insert "unsafe".
-    unsigned bufferID =
-        Ctx.SourceMgr.findBufferContainingLoc(E->getUnsafeLoc());
-    if (auto sourceInfo = Ctx.SourceMgr.getGeneratedSourceInfo(bufferID)) {
-      if (sourceInfo->macroName == "_SwiftifyImport")
-        return;
+    // Ignore implicitly-generated "unsafe" expressions; they're allowed to be
+    // overly conservative.
+    if (E->isImplicit())
+      return;
+
+    SourceLoc loc = E->getUnsafeLoc();
+    if (loc.isValid()) {
+      // Silence this warning in the expansion of the _SwiftifyImport macro.
+      // This is a hack because it's tricky to determine when to insert "unsafe".
+      unsigned bufferID = Ctx.SourceMgr.findBufferContainingLoc(loc);
+      if (auto sourceInfo = Ctx.SourceMgr.getGeneratedSourceInfo(bufferID)) {
+        if (sourceInfo->macroName == "_SwiftifyImport")
+          return;
+      }
     }
 
     if (auto *SVE = SingleValueStmtExpr::tryDigOutSingleValueStmtExpr(E)) {
       // For an if/switch expression, produce a tailored warning.
-      Ctx.Diags.diagnose(E->getUnsafeLoc(),
+      Ctx.Diags.diagnose(loc,
                          diag::effect_marker_on_single_value_stmt,
                          "unsafe", SVE->getStmt()->getKind())
         .highlight(E->getUnsafeLoc());
@@ -4690,44 +4942,14 @@ private:
     }
 
     Ctx.Diags.diagnose(E->getUnsafeLoc(), diag::no_unsafe_in_unsafe)
-      .fixItRemove(E->getUnsafeLoc());
+        .fixItRemove(E->getUnsafeLoc());
   }
 
   void noteLabeledConditionalStmt(LabeledConditionalStmt *stmt) {
     // Make a note of any initializers that are the synthesized right-hand side
     // for an "if let x".
     for (const auto &condition: stmt->getCond()) {
-      switch (condition.getKind()) {
-      case StmtConditionElement::CK_Availability:
-      case StmtConditionElement::CK_Boolean:
-      case StmtConditionElement::CK_HasSymbol:
-        continue;
-
-      case StmtConditionElement::CK_PatternBinding:
-        break;
-      }
-
-      auto init = condition.getInitializer();
-      if (!init)
-        continue;
-
-      auto pattern = condition.getPattern();
-      if (!pattern)
-        continue;
-
-      auto optPattern = dyn_cast<OptionalSomePattern>(pattern);
-      if (!optPattern)
-        continue;
-
-      auto var = optPattern->getSubPattern()->getSingleVar();
-      if (!var)
-        continue;
-
-      // If the right-hand side has the same location as the variable, it was
-      // synthesized.
-      if (var->getLoc().isValid() &&
-          var->getLoc() == init->getStartLoc() &&
-          init->getStartLoc() == init->getEndLoc())
+      if (auto *init = condition.getSynthesizedShorthandInitOrNull())
         synthesizedIfLetInitializers.insert(init);
     }
   }
@@ -4791,9 +5013,9 @@ private:
       return;
 
     Ctx.Diags.diagnose(anchor->getStartLoc(), diag::async_expr_without_await)
-      .warnUntilSwiftVersionIf(downgradeToWarning, 6)
-      .fixItInsert(loc, insertText)
-      .highlight(anchor->getSourceRange());
+        .warnUntilLanguageModeIf(downgradeToWarning, LanguageMode::v6)
+        .fixItInsert(loc, insertText)
+        .highlight(anchor->getSourceRange());
 
     for (const DiagnosticInfo &diag: errors) {
       switch (diag.reason.getKind()) {
@@ -4803,7 +5025,7 @@ private:
               if (var->isAsyncLet()) {
                 Ctx.Diags.diagnose(declR->getLoc(),
                                    diag::async_let_without_await, var);
-                continue;
+                break;
               }
             }
           }
@@ -4811,12 +5033,12 @@ private:
         case PotentialEffectReason::Kind::PropertyAccess:
           Ctx.Diags.diagnose(diag.expr.getStartLoc(),
                              diag::async_access_without_await, 1);
-          continue;
+          break;
 
         case PotentialEffectReason::Kind::SubscriptAccess:
           Ctx.Diags.diagnose(diag.expr.getStartLoc(),
                              diag::async_access_without_await, 2);
-          continue;
+          break;
 
         case PotentialEffectReason::Kind::ByClosure:
         case PotentialEffectReason::Kind::ByDefaultClosure:
@@ -4838,7 +5060,7 @@ private:
                                   diag::async_access_without_await, 0);
                break;
            }
-          continue;
+          break;
          }
 
          auto *call = dyn_cast<ApplyExpr>(&diag.expr);
@@ -4866,10 +5088,34 @@ private:
                               diag::async_access_without_await, 0);
          }
 
-         continue;
+         break;
         }
       }
+
+      noteActorInstanceMayNotBeGlobalActor(diag);
     }
+  }
+
+  /// Note when the isolation crossing that made an expression implicitly
+  /// 'async' is between a global actor and an instance of its actor type.
+  static void noteActorInstanceMayNotBeGlobalActor(const DiagnosticInfo &info) {
+    std::optional<ActorIsolation> target;
+    const Expr *selfArgument = nullptr;
+    if (auto *apply = dyn_cast<ApplyExpr>(&info.expr)) {
+      target = apply->isImplicitlyAsync();
+      if (auto *selfApply =
+              dyn_cast<SelfApplyExpr>(apply->getFn()->getValueProvidingExpr()))
+        selfArgument = selfApply->getBase();
+    } else if (auto *lookup = dyn_cast<LookupExpr>(&info.expr)) {
+      target = lookup->isImplicitlyAsync();
+      selfArgument = lookup->getBase();
+    } else if (auto *declRef = dyn_cast<DeclRefExpr>(&info.expr)) {
+      target = declRef->isImplicitlyAsync();
+    }
+
+    if (target)
+      swift::noteActorInstanceMayNotBeGlobalActor(
+          info.expr.getLoc(), info.contextIsolation, *target, selfArgument);
   }
 
   /// Check whether the given error points to an attempt to access
@@ -4885,7 +5131,7 @@ private:
 
       // If the access is to a unspecified/nonisolated value, let's diagnose
       // it with a generic error/warning about expression being `async`.
-      if (declIsolation.isUnspecified() || declIsolation.isNonisolated())
+      if (declIsolation.isUnspecified() || declIsolation.isNonisolatedOrConcurrent())
         return false;
 
       const auto &[fixItLoc, insertText] =
@@ -4894,9 +5140,11 @@ private:
       Ctx.Diags
           .diagnose(loc, diag::actor_isolated_access_outside_of_actor_context,
                     declIsolation, declRef.getDecl(), isCall)
-          .warnUntilSwiftVersionIf(errorInfo.downgradeToWarning, 6)
+          .warnUntilLanguageModeIf(errorInfo.downgradeToWarning,
+                                   LanguageMode::v6)
           .fixItInsert(fixItLoc, insertText)
           .highlight(anchor->getSourceRange());
+      noteActorInstanceMayNotBeGlobalActor(errorInfo);
       return true;
     };
 
@@ -4942,15 +5190,65 @@ private:
     return false;
   }
 
+  /// Whether the code being checked was synthesized by the compiler, and so
+  /// cannot have an 'unsafe' marker written into it.
+  bool isSynthesizedContext() const {
+    auto dc = CurContext.getDeclContext();
+    while (dc) {
+      if (auto decl = dc->getAsDecl()) {
+        if (decl->isImplicit())
+          return true;
+      }
+
+      if (!dc->isLocalContext())
+        break;
+
+      dc = dc->getParent();
+    }
+
+    return false;
+  }
+
+  /// Whether the given anchor was synthesized by the compiler. Implicit
+  /// conversions, existential openings, and optional chains wrap user-written
+  /// code, so look through them.
+  static bool isSynthesizedAnchor(const Expr *anchor) {
+    while (anchor) {
+      if (auto conversion = dyn_cast<ImplicitConversionExpr>(anchor))
+        anchor = conversion->getSubExpr();
+      else if (auto open = dyn_cast<OpenExistentialExpr>(anchor))
+        anchor = open->getSubExpr();
+      else if (auto optEval = dyn_cast<OptionalEvaluationExpr>(anchor))
+        anchor = optEval->getSubExpr();
+      else
+        return anchor->isImplicit();
+    }
+    return false;
+  }
+
   void diagnoseUncoveredUnsafeSite(
       const Expr *anchor, ArrayRef<UnsafeUse> unsafeUses) {
-    if (!Ctx.LangOpts.hasFeature(Feature::StrictMemorySafety, /*allowMigration=*/true))
-      return;
+    // Compiler-synthesized code cannot be annotated with 'unsafe' by hand, so
+    // an always-unsafe use there isn't actionable. Treat it as merely unsafe,
+    // which keeps it out of the way unless strict memory safety checking asked
+    // to hear about unsafe code at all.
+    bool isSynthesized =
+        isSynthesizedAnchor(anchor) || isSynthesizedContext();
+
+    SmallVector<UnsafeUse, 4> usesToDiagnose(unsafeUses.begin(),
+                                             unsafeUses.end());
+    bool anyAlways =
+        !isSynthesized && retainUnsafeUsesToDiagnose(usesToDiagnose);
 
     const auto &[loc, insertText] = getFixItForUncoveredSite(anchor, "unsafe");
-    Ctx.Diags.diagnose(anchor->getStartLoc(), diag::unsafe_without_unsafe)
-      .fixItInsert(loc, insertText);
-    for (const auto &unsafeUse : unsafeUses) {
+    Ctx.Diags.diagnose(anchor->getStartLoc(),
+                       anyAlways ? diag::always_unsafe_without_unsafe
+                                 : diag::unsafe_without_unsafe)
+      .fixItInsert(loc, insertText)
+      // 'unsafe' markers are stripped from inlinable bodies printed into a
+      // .swiftinterface, so this cannot be an error there.
+      .warnInSwiftInterface(CurContext.getDeclContext());
+    for (const auto &unsafeUse : usesToDiagnose) {
       diagnoseUnsafeUse(unsafeUse);
     }
   }
@@ -4995,9 +5293,10 @@ void TypeChecker::checkFunctionEffects(AbstractFunctionDecl *fn) {
   PrettyStackTraceDecl debugStack("checking effects handling for", fn);
 #endif
 
-  auto isDeferBody = isa<FuncDecl>(fn) && cast<FuncDecl>(fn)->isDeferBody();
-  auto context =
-      isDeferBody ? Context::forDeferBody(fn) : Context::forFunction(fn);
+  if (fn->isBodySkipped())
+    return;
+
+  auto context = Context::forFunction(fn);
   auto &ctx = fn->getASTContext();
   CheckEffectsCoverage checker(ctx, context);
 
@@ -5059,28 +5358,9 @@ void TypeChecker::checkEnumElementEffects(EnumElementDecl *elt, Expr *E) {
   E->walk(LocalFunctionEffectsChecker());
 }
 
-void TypeChecker::checkPropertyWrapperEffects(
-    PatternBindingDecl *binding, Expr *expr) {
-  auto &ctx = binding->getASTContext();
-  CheckEffectsCoverage checker(ctx, Context::forPatternBinding(binding));
-  expr->walk(checker);
-  expr->walk(LocalFunctionEffectsChecker());
-}
-
 std::optional<Type> TypeChecker::canThrow(ASTContext &ctx, Expr *expr) {
   ApplyClassifier classifier(ctx);
   auto classification = classifier.classifyExpr(expr, EffectKind::Throws);
-  if (classification.getConditionalKind(EffectKind::Throws) ==
-        ConditionalEffectKind::None)
-    return std::nullopt;
-
-  return classification.getThrownError();
-}
-
-std::optional<Type> TypeChecker::canThrow(ASTContext &ctx,
-                                          ForEachStmt *forEach) {
-  ApplyClassifier classifier(ctx);
-  auto classification = classifier.classifyForEach(forEach).onlyThrowing();
   if (classification.getConditionalKind(EffectKind::Throws) ==
         ConditionalEffectKind::None)
     return std::nullopt;
@@ -5231,8 +5511,7 @@ static ThrownErrorClassification classifyThrownErrorType(Type type) {
 
   // All three cases come up. The first one from the "real" witness matcher,
   // and the other two from associated type inference.
-  if (type->hasTypeVariable() ||
-      type->hasTypeParameter() ||
+  if (type->hasTypeVariableOrHole() || type->hasTypeParameter() ||
       type->hasPrimaryArchetype())
     return ThrownErrorClassification::Dependent;
 
@@ -5241,12 +5520,11 @@ static ThrownErrorClassification classifyThrownErrorType(Type type) {
 
 ThrownErrorSubtyping
 swift::compareThrownErrorsForSubtyping(
-    Type subThrownError, Type superThrownError, DeclContext *dc
+    Type subThrownError, Type superThrownError
 ) {
   // Deal with NULL errors. This should only occur when there is no standard
   // library.
   if (!subThrownError || !superThrownError) {
-    assert(!dc->getASTContext().getStdlibModule() && "NULL thrown error type");
     return ThrownErrorSubtyping::ExactMatch;
   }
 
@@ -5320,7 +5598,9 @@ swift::compareThrownErrorsForSubtyping(
 
   // Check whether the subtype's thrown error type is convertible to the
   // supertype's thrown error type.
-  if (TypeChecker::isConvertibleTo(subThrownError, superThrownError, dc))
+  constraints::ConformanceCache cache;
+
+  if (canConvertTo(cache, subThrownError, superThrownError))
     return ThrownErrorSubtyping::Subtype;
 
   // We know it doesn't work.

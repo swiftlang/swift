@@ -59,6 +59,20 @@ Clang also has a kind of diagnostic called a "remark", which represents informat
 - When referring to attributes by name, use *either* `attribute 'foo'` or 
   `'@foo'`, rather than `attribute '@foo'`.
 
+- Describe a type or value that doesn't conform to an invertible protocol by
+  prefixing the quoted protocol name with "non-": "non-'Copyable'" for
+  `Copyable`, "non-'Escapable'" for `Escapable`, and "non-'Deinitable'" for
+  `Deinitable`. Don't use variations such as "noncopyable", "non-copyable",
+  or "~Escapable". Use the inverse syntax only when the diagnostic tells the
+  developer what to write, or when it refers to a generic signature that
+  contains an inverse.
+  For example:
+  - `key path cannot refer to non-'Copyable' type 'File'`.
+  - `a function cannot return a non-'Escapable' result`.
+  - `tuple cannot contain non-'Deinitable' element type 'ND'`, but
+    `'@_moveOnly' attribute is deprecated and will be removed; use '~Copyable' instead`
+    and `'T' has '~Copyable' constraint preventing implicit 'Copyable' conformance`.
+
 - Match the tone and phrasing of other diagnostics. Some common phrases:
 
   - "\<noun> '\<name>'" (e.g. "type 'Set<Int>'")
@@ -138,7 +152,8 @@ To add a new diagnostics group:
 5. Create a new entry in `DiagnosticGroups.def` that provides the name for your new diagnostic group along with the name of the file you added in step (4), without an extension.
 6. Find each diagnostic you want to make part of this group in the various `Diagnostics*.def` files. For each diagnostic, replace the `ERROR` or `WARNING` with `GROUPED_ERROR` or `GROUPED_WARNING`, respectively, and put the diagnostic group name after the string literal for the diagnostic message.
 7. If possible, rebuild the compiler and try recompiling your test program. Your new diagnostic group should appear as `[#<group name>]` at the end of the diagnostic, with a link to the diagnostic file.
-8. That's it! The new diagnostic group is now ready to be submitted as a pull request on GitHub.
+8. If possible, generate updated doc indexes by running `./utils/generate-doc-index.swift .`. Otherwise, the `userdoc_indices` test will fail, since your new diagnostic group won't be in `diagnostic-groups.md` yet.
+9. That's it! The new diagnostic group is now ready to be submitted as a pull request on GitHub.
 
 If you run into any issues or have questions while following the steps above, feel free to post a question on the Swift forums or open a work-in-progress pull request on GitHub.
 
@@ -174,6 +189,11 @@ diagnostic arguments of a given type.
 - `%kind0` - Replaced with `attribute 'foo'`, whereas `%0` is replaced with
   `'@foo'`.
 
+#### `DeclAttribute`
+
+- `%kind0` - Replaced with `attribute 'foo'` or `modifier 'foo'`, whereas `%0`
+  is replaced with `'@foo'` or `'foo'` based on if it's an attribute or modifier.
+
 Note: If your diagnostic could apply to accessors, be careful how you format the declaration's name; accessors have an empty name, so you need to display their accessor kind and the name of their storage decl instead. Inserting the name with a `Decl *` parameter will handle these complications automatically; if you want to use `DeclName` or `Identifier` instead, you'll probably need a separate version of the diagnostic for accessors. 
 
 ### Diagnostic Verifier ###
@@ -182,11 +202,16 @@ Note: If your diagnostic could apply to accessors, be careful how you format the
 
 If the `-verify` frontend flag is used, the Swift compiler will check emitted diagnostics against specially formatted comments in the source. This feature is used extensively throughout the test suite to ensure diagnostics are emitted with the correct message and source location.
   
-`-verify` parses all ordinary source files passed as inputs to the compiler to look for expectation comments. If you'd like to check for diagnostics in additional files, like swiftinterfaces or even Objective-C headers, specify them with `-verify-additional-file <filename>`. By default, `-verify` considers any diagnostic at `<unknown>:0` (that is, any diagnostic emitted with an invalid source location) to be unexpected; you can disable this by passing `-verify-ignore-unknown`.
+`-verify` parses all ordinary source files passed as inputs to the compiler to look for expectation comments. If you'd like to check for diagnostics in additional files, like swiftinterfaces or even Objective-C headers, specify them with `-verify-additional-file <filename>`. By default, `-verify` considers any diagnostic at `<unknown>:0` (that is, any diagnostic emitted with an invalid source location) to be unexpected; you can disable this by passing `-verify-ignore-unknown`, or you can write an expectation with `@<unknown>` as specified below. 
 
 An expected diagnostic is denoted by a comment which begins with `expected-error`, `expected-warning`, `expected-note`, or `expected-remark`. (You can use `-verify-additional-prefix <string>` to add expectations with additional prefixes, e.g. `-verify-additional-prefix foo-` will pick up both `expected-error` and `expected-foo-error`.) It is followed by:
 
-- (Optional) Location information. By default, the comment will match any diagnostic emitted on the same line. However, it's possible to override this behavior and/or specify column information as well. `// expected-error@-1 ...` looks for an error on the previous line, `// expected-warning@+1:3 ...` looks for a warning on the next line at the third column, and `// expected-note@:7 ...` looks for a note on the same line at the seventh column.
+- (Optional) Location information. By default, the comment will match any diagnostic emitted on the same line. However, it's possible to override this behavior and/or specify column information as well by specifying location information after an `@` sign, like `// expected-warning@+1:3 ...`. The full set of features you can use here include:
+  - `-1` looks for a diagnostic on the line above; `+2` looks for one two lines below.
+  - `:3` looks for a diagnostic emitted at column 3. You may use a line offset and column number together, like `-1:42` (one line up, column 42).
+  - `some-header.h:14` looks for a diagnostic at line 14 of `some-header.h`. The filename may be surrounded by single quotes (this is necessary if a Windows drive letter might appear in it). You may also add a column number.
+  - `#name` is a line specified by a named location maker, and `#name:3` is column 3 of that line. The marker is defined by placing `// #name` (where `name` consists of alphanumeric characters, hyphens, or underscores, and must be the only content in the comment) on the line you want it to refer to, and may be placed in a different source file. This feature is useful when the expectation and the diagnostic it tests for are far apart and unrelated edits might change the line numbers.
+  - `<unknown>` looks for a diagnostic at `<unknown>:0` (i.e. an invalid source location). Note that the compiler may emit some invalid-location diagnostics too early for the diagnostic verifier to capture them; this is especially common with diagnostics about command line arguments.
 
 - (Optional) A match count which specifies how many times the diagnostic is expected to appear. This may be a positive integer or `*`, which allows for zero or more matches. The match count must be surrounded by whitespace if present. For example, `// expected-error 2 ...` looks for two matching errors, and `// expected-warning * ...` looks for any number of matching warnings.
 
@@ -203,3 +228,32 @@ An expected diagnostic is denoted by a comment which begins with `expected-error
   * If two (or more) expected fix-its are juxtaposed with nothing (or whitespace) between them, then both must be present for the verifier to match. If two (or more) expected fix-its have `||` between them, then one of them must be present for the verifier to match. `||` binds more tightly than juxtaposition: `{{1-1=a}} {{2-2=b}} || {{2-2=c}} {{3-3=d}} {{none}}` will only match if there is either a set of three fix-its that insert `a`, `b`, and `d`, or a set of three fix-its that insert `a`, `c`, and `d`. (Without the `{{none}}`, it would also permit all four fix-its, but only because one of the four would be unmatched and ignored.)
 
 - (Optional) Expected documentation file. These is the name of the documentation file, enclosed in double curly braces and prefixed by 'documentation-file='. For example, `{{documentation-file=some-file}}` will verify the documentation group with filename `some-note` appears. Do not include the file extension when specifying the name.
+
+- (Optional) Expected child notes. When `-verify-child-notes` is passed, notes that are attached to a parent diagnostic (child notes) must be matched inside a `{{children:}}` block on the parent's expectation comment. This makes it explicit which note belongs to which diagnostic.
+
+  The `{{children:}}` block appears after any fix-it or documentation-file matchers and contains one or more `expected-note` entries. Only notes are allowed inside a `{{children:}}` block.
+
+  ```swift
+  struct A {}
+  struct A {} // expected-error {{invalid redeclaration of 'A'}} {{children:
+              //   expected-note@-2 {{'A' previously declared here}}
+              // }}
+  ```
+
+  Child notes can also use line markers to reference notes far from the parent:
+
+  ```swift
+  struct B {} // #b-orig
+  struct B {} // expected-error {{invalid redeclaration of 'B'}} {{children:
+              //   expected-note@#b-orig {{'B' previously declared here}}
+              // }}
+  ```
+
+  Single-line syntax is also supported:
+
+  ```swift
+  struct C {}
+  struct C {} // expected-error {{invalid redeclaration of 'C'}} {{children: expected-note@-1 {{'C' previously declared here}} }}
+  ```
+
+  Without `-verify-child-notes`, child notes are matched as ordinary notes and `{{children:}}` blocks are not allowed.

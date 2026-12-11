@@ -1,0 +1,62 @@
+// RUN: %target-sil-opt -module-name Swift -sil-print-types -enforce-exclusivity=none -enable-sil-verify-all %s -redundant-load-elimination | %FileCheck %s
+// RUN: %target-sil-opt -module-name Swift -sil-print-types -enforce-exclusivity=none -enable-sil-verify-all %s -redundant-load-elimination -disable-aggressive-reg2mem | %FileCheck %s
+
+
+import Builtin
+
+@_marker protocol Copyable {}
+
+final class C1 {}
+
+struct S1 {}
+
+struct StructWithDeinit : ~Copyable {
+  // stored class-instance to ensure this struct has a non-trivial
+  var f1: C1
+  var f2: S1
+  deinit
+}
+
+// CHECK-LABEL: sil [ossa] @test : $@convention(thin) (@owned StructWithDeinit, @owned S1) -> ()
+// CHECK:   %[[STACK:.*]] = alloc_stack $StructWithDeinit
+// CHECK:   load [take] %[[STACK]] : $*StructWithDeinit
+// CHECK: } // end sil function 'test'
+sil [ossa] @test : $@convention(thin) (@owned StructWithDeinit, @owned S1) -> () {
+bb0(%0 : @owned $StructWithDeinit, %1 : $S1):
+  %2 = alloc_stack $StructWithDeinit
+  store %0 to [init] %2
+  // partial store into f2
+  %3 = struct_element_addr %2, #StructWithDeinit.f2
+  store %1 to [trivial] %3
+
+  // redundant load of the whole struct
+  %4 = load [take] %2
+  destroy_value %4
+
+  dealloc_stack %2
+  %5 = tuple ()
+  return %5
+}
+
+// A `struct` instruction of a struct with a deinit cannot be bypassed when splitting the store.
+// The struct must be destructured with a `drop_deinit` instead.
+// CHECK-LABEL: sil [ossa] @take_field_of_stored_struct_with_deinit :
+// CHECK:         [[S:%.*]] = struct $StructWithDeinit
+// CHECK-NEXT:    [[D:%.*]] = drop_deinit [[S]]
+// CHECK-NEXT:    ([[F1:%.*]], {{%.*}}) = destructure_struct [[D]]
+// CHECK:         return [[F1]]
+// CHECK-LABEL: } // end sil function 'take_field_of_stored_struct_with_deinit'
+sil [ossa] @take_field_of_stored_struct_with_deinit : $@convention(thin) (@owned C1, S1) -> @owned C1 {
+bb0(%0 : @owned $C1, %1 : $S1):
+  %2 = alloc_stack $StructWithDeinit
+  %3 = struct $StructWithDeinit (%0, %1)
+  store %3 to [init] %2
+  %5 = struct_element_addr %2, #StructWithDeinit.f1
+  %6 = load [take] %5
+  dealloc_stack %2
+  return %6
+}
+
+sil @s1_deinit : $@convention(method) (@owned StructWithDeinit) -> ()
+sil_moveonlydeinit StructWithDeinit { @s1_deinit }
+

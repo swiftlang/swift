@@ -1,4 +1,4 @@
-// RUN: %target-typecheck-verify-swift -disable-availability-checking -enable-experimental-feature ImplicitSome
+// RUN: %target-typecheck-verify-swift -enable-experimental-feature ImplicitSome
 
 // REQUIRES: swift_feature_ImplicitSome
 
@@ -59,7 +59,7 @@ func testInOut() {
 typealias FnType<T> = (T) -> Void
 
 func consumingA(fn: (P) -> Void) { } // expected-error{{'some' cannot appear in parameter position in parameter type '(P) -> Void'}}
-func consumingB(fn: FnType<P>) { } // expected-error{{'some' cannot appear in parameter position in parameter type '(P) -> Void'}}
+func consumingB(fn: FnType<P>) { } // expected-error{{'some' cannot appear in parameter position in parameter type 'FnType<P>' (aka '(P) -> ()')}}
 
 
 func takePrimaryCollections(
@@ -86,5 +86,11 @@ func testPrimaries(
   takePrimaryCollections(setOfStrings, setOfInts)
   takePrimaryCollections(setOfStrings, arrayOfInts)
   _ = takeMatchedPrimaryCollections(arrayOfInts, setOfInts)
-  _ = takeMatchedPrimaryCollections(arrayOfInts, setOfStrings) // expected-error{{type of expression is ambiguous without a type annotation}}
+
+  // FIXME: Terrible diagnostic
+  _ = takeMatchedPrimaryCollections(arrayOfInts, setOfStrings)
+  // expected-error@-1 {{conflicting arguments to generic parameter 'Collection<T>' ('Set<Int>' vs. 'Set<String>')}}
+  // expected-error@-2 {{conflicting arguments to generic parameter 'T' ('Int' vs. 'String')}}
+  // expected-error@-3 {{conflicting arguments to generic parameter 'Element' ('String' vs. 'Int')}}
+  // expected-error@-4 {{conflicting arguments to generic parameter 'Collection<T>' ('[Int]' vs. '[String]')}}
 }

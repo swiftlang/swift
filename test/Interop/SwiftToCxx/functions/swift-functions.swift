@@ -8,7 +8,7 @@ import CxxStdlib
 
 @_cdecl("cdeclFunction") public func cdeclFunction(_ x: CInt) {}
 
-// CHECK: SWIFT_EXTERN void cdeclFunction(int x) SWIFT_NOEXCEPT;
+// CHECK: SWIFT_EXTERN void cdeclFunction(int x) SWIFT_NOEXCEPT SWIFT_SYMBOL_USR("Functions", "c:@F@cdeclFunction");
 
 // CHECK-LABEL: namespace Functions SWIFT_PRIVATE_ATTR SWIFT_SYMBOL_MODULE("Functions") {
 

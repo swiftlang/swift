@@ -15,7 +15,6 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift/AST/PlatformKindUtils.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/LangOptions.h"
 #include "swift/Basic/Platform.h"
 #include "llvm/ADT/StringSwitch.h"
@@ -25,8 +24,6 @@ using namespace swift;
 
 StringRef swift::platformString(PlatformKind platform) {
   switch (platform) {
-  case PlatformKind::none:
-    return "*";
 #define AVAILABILITY_PLATFORM(X, PrettyName)                                   \
   case PlatformKind::X:                                                        \
     return #X;
@@ -37,8 +34,6 @@ StringRef swift::platformString(PlatformKind platform) {
 
 StringRef swift::prettyPlatformString(PlatformKind platform) {
   switch (platform) {
-  case PlatformKind::none:
-    return "*";
 #define AVAILABILITY_PLATFORM(X, PrettyName)                                   \
   case PlatformKind::X:                                                        \
     return PrettyName;
@@ -48,8 +43,6 @@ StringRef swift::prettyPlatformString(PlatformKind platform) {
 }
 
 std::optional<PlatformKind> swift::platformFromString(StringRef Name) {
-  if (Name == "*")
-    return PlatformKind::none;
   return llvm::StringSwitch<std::optional<PlatformKind>>(Name)
 #define AVAILABILITY_PLATFORM(X, PrettyName) .Case(#X, PlatformKind::X)
 #include "swift/AST/PlatformKinds.def"
@@ -61,7 +54,6 @@ std::optional<PlatformKind> swift::platformFromString(StringRef Name) {
 std::optional<PlatformKind> swift::platformFromUnsigned(unsigned value) {
   PlatformKind platform = PlatformKind(value);
   switch (platform) {
-  case PlatformKind::none:
 #define AVAILABILITY_PLATFORM(X, PrettyName) case PlatformKind::X:
 #include "swift/AST/PlatformKinds.def"
     return platform;
@@ -115,10 +107,13 @@ swift::basePlatformForExtensionPlatform(PlatformKind Platform) {
   case PlatformKind::tvOS:
   case PlatformKind::watchOS:
   case PlatformKind::visionOS:
+  case PlatformKind::DriverKit:
+  case PlatformKind::Swift:
+  case PlatformKind::anyAppleOS:
   case PlatformKind::FreeBSD:
   case PlatformKind::OpenBSD:
   case PlatformKind::Windows:
-  case PlatformKind::none:
+  case PlatformKind::Android:
     return std::nullopt;
   }
   llvm_unreachable("bad PlatformKind");
@@ -126,12 +121,9 @@ swift::basePlatformForExtensionPlatform(PlatformKind Platform) {
 
 static bool isPlatformActiveForTarget(PlatformKind Platform,
                                       const llvm::Triple &Target,
-                                      bool EnableAppExtensionRestrictions,
+                                      const LangOptions &LangOpts,
                                       bool ForRuntimeQuery) {
-  if (Platform == PlatformKind::none)
-    return true;
-
-  if (!EnableAppExtensionRestrictions &&
+  if (!LangOpts.EnableAppExtensionRestrictions &&
       isApplicationExtensionPlatform(Platform))
     return false;
 
@@ -158,14 +150,20 @@ static bool isPlatformActiveForTarget(PlatformKind Platform,
     case PlatformKind::visionOS:
     case PlatformKind::visionOSApplicationExtension:
       return Target.isXROS();
+    case PlatformKind::DriverKit:
+      return Target.isDriverKit();
+    case PlatformKind::Swift:
+    case PlatformKind::anyAppleOS:
+      return Target.isMacOSX() || Target.isiOS() || Target.isWatchOS() ||
+             Target.isTvOS() || Target.isXROS();
     case PlatformKind::OpenBSD:
       return Target.isOSOpenBSD();
     case PlatformKind::FreeBSD:
       return Target.isOSFreeBSD();
     case PlatformKind::Windows:
       return Target.isOSWindows();
-    case PlatformKind::none:
-      llvm_unreachable("handled above");
+    case PlatformKind::Android:
+      return Target.isAndroid();
   }
   llvm_unreachable("bad PlatformKind");
 }
@@ -175,16 +173,16 @@ bool swift::isPlatformActive(PlatformKind Platform, const LangOptions &LangOpts,
   if (ForTargetVariant) {
     assert(LangOpts.TargetVariant && "Must have target variant triple");
     return isPlatformActiveForTarget(Platform, *LangOpts.TargetVariant,
-                                     LangOpts.EnableAppExtensionRestrictions,
-                                     ForRuntimeQuery);
+                                     LangOpts, ForRuntimeQuery);
   }
 
-  return isPlatformActiveForTarget(Platform, LangOpts.Target,
-                                   LangOpts.EnableAppExtensionRestrictions, ForRuntimeQuery);
+  return isPlatformActiveForTarget(Platform, LangOpts.Target, LangOpts,
+                                   ForRuntimeQuery);
 }
 
-static PlatformKind platformForTriple(const llvm::Triple &triple,
-                                      bool enableAppExtensionRestrictions) {
+std::optional<PlatformKind>
+swift::platformForTriple(const llvm::Triple &triple,
+                         bool enableAppExtensionRestrictions) {
   if (triple.isMacOSX()) {
     return (enableAppExtensionRestrictions
                 ? PlatformKind::macOSApplicationExtension
@@ -219,20 +217,52 @@ static PlatformKind platformForTriple(const llvm::Triple &triple,
                 : PlatformKind::visionOS);
   }
 
-  return PlatformKind::none;
+  if (triple.isAndroid()) {
+    return PlatformKind::Android;
+  }
+
+  return std::nullopt;
 }
 
-PlatformKind swift::targetPlatform(const LangOptions &LangOpts) {
+std::optional<PlatformKind> swift::targetPlatform(const LangOptions &LangOpts) {
   return platformForTriple(LangOpts.Target,
                            LangOpts.EnableAppExtensionRestrictions);
 }
 
-PlatformKind swift::targetVariantPlatform(const LangOptions &LangOpts) {
-  if (auto variant = LangOpts.TargetVariant)
+std::optional<PlatformKind>
+swift::targetVariantPlatform(const LangOptions &LangOpts) {
+  if (LangOpts.TargetVariant)
     return platformForTriple(*LangOpts.TargetVariant,
                              LangOpts.EnableAppExtensionRestrictions);
 
-  return PlatformKind::none;
+  return std::nullopt;
+}
+
+static bool inheritsAvailabilityFromAnyAppleOS(PlatformKind platform) {
+  switch (platform) {
+  case PlatformKind::macOSApplicationExtension:
+  case PlatformKind::iOSApplicationExtension:
+  case PlatformKind::macCatalystApplicationExtension:
+  case PlatformKind::tvOSApplicationExtension:
+  case PlatformKind::watchOSApplicationExtension:
+  case PlatformKind::visionOSApplicationExtension:
+  case PlatformKind::macOS:
+  case PlatformKind::iOS:
+  case PlatformKind::macCatalyst:
+  case PlatformKind::tvOS:
+  case PlatformKind::watchOS:
+  case PlatformKind::visionOS:
+    return true;
+  case PlatformKind::DriverKit:
+  case PlatformKind::anyAppleOS:
+  case PlatformKind::Swift:
+  case PlatformKind::FreeBSD:
+  case PlatformKind::OpenBSD:
+  case PlatformKind::Windows:
+  case PlatformKind::Android:
+    return false;
+  }
+  llvm_unreachable("covered switch");
 }
 
 bool swift::inheritsAvailabilityFromPlatform(PlatformKind Child,
@@ -262,6 +292,10 @@ bool swift::inheritsAvailabilityFromPlatform(PlatformKind Child,
     }
   }
 
+  if (Parent == PlatformKind::anyAppleOS &&
+      inheritsAvailabilityFromAnyAppleOS(Child))
+    return true;
+
   return false;
 }
 
@@ -285,14 +319,19 @@ swift::tripleOSTypeForPlatform(PlatformKind platform) {
   case PlatformKind::visionOS:
   case PlatformKind::visionOSApplicationExtension:
     return llvm::Triple::XROS;
+  case PlatformKind::DriverKit:
+    return llvm::Triple::DriverKit;
+  case PlatformKind::Swift:
+  case PlatformKind::anyAppleOS:
+      return std::nullopt;
   case PlatformKind::FreeBSD:
     return llvm::Triple::FreeBSD;
   case PlatformKind::OpenBSD:
     return llvm::Triple::OpenBSD;
   case PlatformKind::Windows:
     return llvm::Triple::Win32;
-  case PlatformKind::none:
-    return std::nullopt;
+  case PlatformKind::Android:
+    return llvm::Triple::Linux;
   }
   llvm_unreachable("bad PlatformKind");
 }
@@ -309,6 +348,15 @@ swift::canonicalizePlatformVersion(PlatformKind platform,
   return version;
 }
 
+llvm::VersionTuple
+swift::canonicalizePlatformVersion(std::optional<PlatformKind> platform,
+                                   const llvm::VersionTuple &version) {
+  if (!platform)
+    return version;
+
+  return canonicalizePlatformVersion(*platform, version);
+}
+
 bool swift::isPlatformSPI(PlatformKind Platform) {
   switch (Platform) {
   case PlatformKind::macOS:
@@ -323,10 +371,13 @@ bool swift::isPlatformSPI(PlatformKind Platform) {
   case PlatformKind::watchOSApplicationExtension:
   case PlatformKind::visionOS:
   case PlatformKind::visionOSApplicationExtension:
+  case PlatformKind::DriverKit:
+  case PlatformKind::Swift:
+  case PlatformKind::anyAppleOS:
   case PlatformKind::OpenBSD:
   case PlatformKind::FreeBSD:
   case PlatformKind::Windows:
-  case PlatformKind::none:
+  case PlatformKind::Android:
     return false;
   }
   llvm_unreachable("bad PlatformKind");

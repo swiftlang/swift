@@ -13,8 +13,6 @@
 #define DEBUG_TYPE "arc-sequence-opts"
 
 #include "ARCSequenceOpts.h"
-#include "swift/SIL/SILBuilder.h"
-#include "swift/SIL/SILVisitor.h"
 #include "swift/SILOptimizer/Analysis/ARCAnalysis.h"
 #include "swift/SILOptimizer/Analysis/AliasAnalysis.h"
 #include "swift/SILOptimizer/Analysis/EpilogueARCAnalysis.h"
@@ -25,13 +23,8 @@
 #include "swift/SILOptimizer/Analysis/RCIdentityAnalysis.h"
 #include "swift/SILOptimizer/PassManager/Passes.h"
 #include "swift/SILOptimizer/PassManager/Transforms.h"
-#include "swift/SILOptimizer/Utils/InstOptUtils.h"
 #include "swift/SILOptimizer/Utils/LoopUtils.h"
-#include "llvm/ADT/MapVector.h"
-#include "llvm/ADT/PointerUnion.h"
-#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/Statistic.h"
-#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 
@@ -258,6 +251,17 @@ class ARCSequenceOpts : public SILFunctionTransform {
     // FIXME: We should support ownership.
     if (F->hasOwnership())
       return;
+
+    // Bail if the function is too large. ARCSequenceOpt has quadratic
+    // complexity and for some large functions it takes too long to run.
+    int numInsts = 0;
+    for (auto &b : *F) {
+      for (auto &i : b) {
+        (void)i;
+        if (++numInsts > 10000)
+          return;
+      }
+    }
 
     if (!EnableLoopARC) {
       auto *AA = getAnalysis<AliasAnalysis>(F);

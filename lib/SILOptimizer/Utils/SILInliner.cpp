@@ -14,18 +14,17 @@
 
 #include "swift/SILOptimizer/Utils/SILInliner.h"
 #include "swift/AST/Builtins.h"
-#include "swift/AST/DiagnosticsSIL.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/Defer.h"
 #include "swift/SIL/MemAccessUtils.h"
 #include "swift/SIL/PrettyStackTrace.h"
+#include "swift/SIL/PrunedLiveness.h"
 #include "swift/SIL/SILDebugScope.h"
 #include "swift/SIL/SILInstruction.h"
 #include "swift/SIL/TypeSubstCloner.h"
 #include "swift/SILOptimizer/Utils/CFGOptUtils.h"
+#include "swift/SILOptimizer/Utils/OwnershipOptUtils.h"
 #include "swift/SILOptimizer/Utils/SILOptFunctionBuilder.h"
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/Support/Debug.h"
 
 using namespace swift;
 
@@ -77,6 +76,14 @@ bool SILInliner::canInlineApplySite(FullApplySite apply) {
   if (auto BA = dyn_cast<BeginApplyInst>(apply))
     return canInlineBeginApply(BA);
 
+  // FIXME: Support inlining of borrow accessors with reborrows.
+  if (auto *ai = dyn_cast<ApplyInst>(apply)) {
+    auto borrow = BorrowedValue(ai);
+    if (borrow && borrow.hasReborrow()) {
+      return false;
+    }
+  }
+
   return true;
 }
 
@@ -84,7 +91,6 @@ namespace {
 
 /// Utility class for rewiring control-flow of inlined begin_apply functions.
 class BeginApplySite {
-  SILLocation Loc;
   SILBuilder *Builder;
   BeginApplyInst *BeginApply;
   bool HasYield = false;
@@ -99,18 +105,25 @@ class BeginApplySite {
 
   SmallVector<EndBorrowInst *, 2> EndBorrows;
 
-public:
-  BeginApplySite(BeginApplyInst *BeginApply, SILLocation Loc,
-                 SILBuilder *Builder)
-      : Loc(Loc), Builder(Builder), BeginApply(BeginApply) {}
+  // begin_borrow instructions introduced for owned values yielded @guaranteed.
+  // These need their borrow scopes completed when the coroutine is ended via
+  // end_borrow (rather than end_apply/abort_apply), because processTerminator
+  // does not emit end_borrow for them in that case.
+  SmallVector<BeginBorrowInst *, 2> guaranteedYields;
 
-  static std::optional<BeginApplySite> get(FullApplySite AI, SILLocation Loc,
+public:
+  BeginApplySite(BeginApplyInst *BeginApply, SILBuilder *Builder)
+      : Builder(Builder), BeginApply(BeginApply) {}
+
+  static std::optional<BeginApplySite> get(FullApplySite AI,
                                            SILBuilder *Builder) {
     auto *BeginApply = dyn_cast<BeginApplyInst>(AI);
     if (!BeginApply)
       return std::nullopt;
-    return BeginApplySite(BeginApply, Loc, Builder);
+    return BeginApplySite(BeginApply, Builder);
   }
+
+  bool needCompleteValues() const { return !EndBorrows.empty(); }
 
   void preprocess(SILBasicBlock *returnToBB,
                   SmallVectorImpl<SILInstruction *> &endBorrowInsertPts) {
@@ -128,6 +141,9 @@ public:
       collectAbortApply(abortApply);
       endBorrowInsertPts.push_back(&*std::next(abortApply->getIterator()));
     }
+    for (auto *eb : EndBorrows) {
+      endBorrowInsertPts.push_back(&*std::next(eb->getIterator()));
+    }
 
     // We may have a mark_dependence/mark_dependence_addr on the coroutine's
     // token. This is needed to represent lifetime dependence on values created
@@ -143,7 +159,6 @@ public:
         if (!mdi) {
           continue;
         }
-        assert(mdi.isNonEscaping());
         if (auto *valueMDI = dyn_cast<MarkDependenceInst>(*mdi)) {
           valueMDI->replaceAllUsesWith(valueMDI->getValue());
         }
@@ -174,10 +189,11 @@ public:
   }
 
   /// Perform special processing for the given terminator if necessary.
+  /// \p termLoc is the terminator's location, remapped into the caller.
   ///
   /// \return false to use the normal inlining logic
   bool processTerminator(
-      TermInst *terminator, SILBasicBlock *returnToBB,
+      TermInst *terminator, SILLocation termLoc, SILBasicBlock *returnToBB,
       llvm::function_ref<SILBasicBlock *(SILBasicBlock *)> remapBlock,
       llvm::function_ref<SILValue(SILValue)> getMappedValue) {
     // A yield branches to the begin_apply return block passing the yielded
@@ -193,7 +209,6 @@ public:
       auto calleeYields = yield->getYieldedValues();
       auto callerYields = BeginApply->getYieldedValues();
       assert(calleeYields.size() == callerYields.size());
-      SmallVector<BeginBorrowInst *, 2> guaranteedYields;
       for (auto i : indices(calleeYields)) {
         auto remappedYield = getMappedValue(calleeYields[i]);
         // When owned values are yielded @guaranteed, the mapped value must be
@@ -204,30 +219,33 @@ public:
         if (calleeYields[i]->getOwnershipKind() == OwnershipKind::Owned &&
             !yield->getOperandRef(i).isConsuming() &&
             Builder->getFunction().hasOwnership()) {
-          auto *bbi = Builder->createBeginBorrow(Loc, remappedYield);
+          auto *bbi = Builder->createBeginBorrow(termLoc, remappedYield);
           guaranteedYields.push_back(bbi);
           remappedYield = bbi;
         }
         callerYields[i]->replaceAllUsesWith(remappedYield);
       }
-      Builder->createBranch(Loc, returnToBB);
+      Builder->createBranch(termLoc, returnToBB);
 
       // Add branches at the resumption sites to the resume/unwind block.
+      // These take the location and scope of the instruction they replace.
       if (EndApply) {
-        SavedInsertionPointRAII savedIP(*Builder, EndApplyBB);
+        SILBuilder endBuilder(EndApplyBB, Builder->getBuilderContext(),
+                              EndApply->getDebugScope());
         auto resumeBB = remapBlock(yield->getResumeBB());
         for (auto *bbi : guaranteedYields) {
-          Builder->createEndBorrow(EndApply->getLoc(), bbi);
+          endBuilder.createEndBorrow(EndApply->getLoc(), bbi);
         }
-        Builder->createBranch(EndApply->getLoc(), resumeBB);
+        endBuilder.createBranch(EndApply->getLoc(), resumeBB);
       }
       if (AbortApply) {
-        SavedInsertionPointRAII savedIP(*Builder, AbortApplyBB);
+        SILBuilder abortBuilder(AbortApplyBB, Builder->getBuilderContext(),
+                                AbortApply->getDebugScope());
         auto unwindBB = remapBlock(yield->getUnwindBB());
         for (auto *bbi : guaranteedYields) {
-          Builder->createEndBorrow(EndApply->getLoc(), bbi);
+          abortBuilder.createEndBorrow(AbortApply->getLoc(), bbi);
         }
-        Builder->createBranch(AbortApply->getLoc(), unwindBB);
+        abortBuilder.createBranch(AbortApply->getLoc(), unwindBB);
       }
       return true;
     }
@@ -243,9 +261,9 @@ public:
       if (retInst && EndApply)
         EndApply->replaceAllUsesWith(getMappedValue(retInst->getOperand()));
       if (returnBB) {
-        Builder->createBranch(Loc, returnBB);
+        Builder->createBranch(termLoc, returnBB);
       } else {
-        Builder->createUnreachable(Loc);
+        Builder->createUnreachable(termLoc);
       }
 
       return true;
@@ -261,7 +279,7 @@ public:
   /// Complete the begin_apply-specific inlining work. Delete vestiges of the
   /// apply site except the callee value. Return a valid iterator after the
   /// original begin_apply.
-  void complete() {
+  void complete(ArrayRef<SILValue> valuesToComplete, SILPassManager *pm) {
     // If there was no yield in the coroutine, then control never reaches
     // the end of the begin_apply, so all the downstream code is unreachable.
     // Make sure the function is well-formed, since we otherwise rely on
@@ -269,27 +287,39 @@ public:
     if (!HasYield) {
       // Make sure the split resumption blocks have terminators.
       if (EndApplyBB) {
-        SavedInsertionPointRAII savedIP(*Builder, EndApplyBB);
-        Builder->createUnreachable(Loc);
+        SILBuilder(EndApplyBB, Builder->getBuilderContext(),
+                   EndApply->getDebugScope())
+            .createUnreachable(EndApply->getLoc());
       }
       if (AbortApplyBB) {
-        SavedInsertionPointRAII savedIP(*Builder, AbortApplyBB);
-        Builder->createUnreachable(Loc);
+        SILBuilder(AbortApplyBB, Builder->getBuilderContext(),
+                   AbortApply->getDebugScope())
+            .createUnreachable(AbortApply->getLoc());
       }
 
       // Replace all the yielded values in the callee with undef.
       for (auto calleeYield : BeginApply->getYieldedValues()) {
         calleeYield->replaceAllUsesWith(SILUndef::get(calleeYield));
       }
+
+      if (EndApply)
+        EndApply->replaceAllUsesWith(SILUndef::get(EndApply));
     }
 
     // Remove the resumption sites.
-    if (EndApply)
+    if (EndApply) {
+      // All potential users of end_apply should've been replaced above. The
+      // only case where we might end with more users is when end_apply itself
+      // is unreachable. Make sure the function is well-formed and replace the
+      // results with undef.
+      if (!EndApply->use_empty())
+        EndApply->replaceAllUsesWith(SILUndef::get(EndApply));
+
       EndApply->eraseFromParent();
+    }
+
     if (AbortApply)
       AbortApply->eraseFromParent();
-    for (auto *EndBorrow : EndBorrows)
-      EndBorrow->eraseFromParent();
 
     if (auto allocation = BeginApply->getCalleeAllocationResult()) {
       SmallVector<SILInstruction *, 4> users(allocation->getUsers());
@@ -297,6 +327,32 @@ public:
         auto *dsi = cast<DeallocStackInst>(user);
         dsi->eraseFromParent();
       }
+    }
+
+    llvm::SmallVector<SILInstruction *, 2> endBorrowInsts;
+    for (EndBorrowInst *endBorrow : EndBorrows) {
+      endBorrowInsts.push_back(endBorrow);
+    }
+
+    // Complete lifetimes of all inlined values at the point where the `begin_apply`
+    // is ended with an `end_borrow`.
+    // See `SILInlineCloner::valuesToComplete`.
+    //
+    // guaranteedYields (begin_borrow instructions for owned values yielded
+    // @guaranteed) are appended after all cloned values. completeLifetimes
+    // processes the list in reverse, so guaranteedYields are completed first
+    // (inserting end_borrow just before the dead-end point), and the owned
+    // bases are completed second (inserting destroy_value [dead_end] after the
+    // end_borrows).  This preserves the required borrow-before-destroy order.
+    llvm::SmallVector<SILValue, 32> allValuesToComplete(valuesToComplete.begin(),
+                                                        valuesToComplete.end());
+    for (auto *bbi : guaranteedYields)
+      allValuesToComplete.push_back(bbi);
+
+    completeLifetimes(pm, ArrayRef(allValuesToComplete), ArrayRef(endBorrowInsts));
+
+    for (EndBorrowInst *endBorrow : EndBorrows) {
+      endBorrow->eraseFromParent();
     }
 
     assert(!BeginApply->hasUsesOfAnyResult());
@@ -307,10 +363,10 @@ public:
 
 namespace swift {
 class SILInlineCloner
-    : public TypeSubstCloner<SILInlineCloner, SILOptFunctionBuilder> {
+    : public TypeSubstCloner<SILInlineCloner> {
   friend class SILInstructionVisitor<SILInlineCloner>;
   friend class SILCloner<SILInlineCloner>;
-  using SuperTy = TypeSubstCloner<SILInlineCloner, SILOptFunctionBuilder>;
+  using SuperTy = TypeSubstCloner<SILInlineCloner>;
   using InlineKind = SILInliner::InlineKind;
 
   SILOptFunctionBuilder &FuncBuilder;
@@ -333,6 +389,22 @@ class SILInlineCloner
   llvm::SmallDenseMap<const SILDebugScope *, const SILDebugScope *, 8>
       InlinedScopeCache;
 
+  // If an inlined `begin_apply` has some `end_borrow` scope-ending uses, all
+  // values of the inlined function must be completed, because such an
+  // `end_borrow` is effectively like an `unreachable` which cuts off the
+  // control flow at the `yield`. In other words: the continuation of the co-
+  // routine is not executed and we need to complete lifetimes which begin
+  // before the yield.
+  llvm::SmallVector<SILValue, 16> valuesToComplete;
+
+  // The borrow scopes that enclose the inlined result of a borrow accessor,
+  // ordered from inner to outer.
+  SmallVector<SILValue, 4> resultEnclosingScopes;
+
+  // The caller's uses of the address result of a borrow or mutate accessor,
+  // after which the inliner ends resultEnclosingScopes.
+  SmallVector<Operand *, 8> addressResultUses;
+
   // Block in the original caller serving as the successor of the inlined
   // control path.
   SILBasicBlock *ReturnToBB = nullptr;
@@ -340,17 +412,32 @@ class SILInlineCloner
 public:
   SILInlineCloner(SILFunction *CalleeFunction, FullApplySite Apply,
                   SILOptFunctionBuilder &FuncBuilder, InlineKind IKind,
-                  SubstitutionMap ApplySubs,
-                  InstructionDeleter &deleter);
+                  SubstitutionMap ApplySubs, InstructionDeleter &deleter);
 
   SILFunction *getCalleeFunction() const { return &Original; }
+
+  /// Collects the uses of the address result after which the inliner ends the
+  /// scope of self or the callee's return_borrow scopes. Returns false if the
+  /// result escapes.
+  bool findScopedAddressResultUses();
 
   void cloneInline(ArrayRef<SILValue> AppliedArgs);
 
 protected:
+  void mapValue(SILValue origValue, SILValue mappedValue) {
+    if (BeginApply.has_value() && BeginApply->needCompleteValues() &&
+        (mappedValue->getOwnershipKind() != OwnershipKind::None ||
+         isa<BeginAccessInst>(mappedValue) ||
+         isa<StoreBorrowInst>(mappedValue))) {
+      valuesToComplete.push_back(mappedValue);
+    }
+    SuperTy::mapValue(origValue, mappedValue);
+  }
+
   SILValue borrowFunctionArgument(SILValue callArg, unsigned index);
   SILValue moveFunctionArgument(SILValue callArg, unsigned index);
 
+  void visitApplyInst(ApplyInst *inst);
   void visitDebugValueInst(DebugValueInst *Inst);
   void visitHopToExecutorInst(HopToExecutorInst *Inst);
 
@@ -366,6 +453,14 @@ protected:
   /// SIL before cloning.
   void postFixUp(SILFunction *calleeFunction);
 
+  /// Replace the borrow scope of an inlined borrow accessor's result with the
+  /// scopes enclosing the callee's returned value.
+  void fixupBorrowAccessorGuaranteedResult();
+
+  /// End the scopes enclosing the address result of an inlined borrow or mutate
+  /// accessor after the caller's uses of the result.
+  void fixupBorrowMutateAccessorAddressResult();
+
   const SILDebugScope *getOrCreateInlineScope(const SILDebugScope *DS);
 
   void postProcess(SILInstruction *Orig, SILInstruction *Cloned) {
@@ -376,7 +471,8 @@ protected:
 
   SILLocation remapLocation(SILLocation InLoc) {
     // For performance inlining return the original location.
-    if (IKind == InlineKind::PerformanceInline)
+    if (IKind == InlineKind::PerformanceInline ||
+        IKind == InlineKind::InlineAlwaysInline)
       return InLoc;
     // Inlined location wraps the call site that is being inlined, regardless of
     // the input location.
@@ -405,6 +501,9 @@ SILInliner::inlineFunction(SILFunction *calleeFunction, FullApplySite apply,
 
   SILInlineCloner cloner(calleeFunction, apply, FuncBuilder, IKind, ApplySubs,
                          deleter);
+  if (!cloner.findScopedAddressResultUses()) {
+    return nullptr;
+  }
   cloner.cloneInline(appliedArgs);
   return cloner.getLastClonedBB();
 }
@@ -437,16 +536,17 @@ static SILLocation selectLoc(bool mandatory, SILLocation orig) {
   }
 }
 
-SILInlineCloner::SILInlineCloner(
-    SILFunction *calleeFunction, FullApplySite apply,
-    SILOptFunctionBuilder &funcBuilder, InlineKind inlineKind,
-    SubstitutionMap applySubs,
-    InstructionDeleter &deleter)
+SILInlineCloner::SILInlineCloner(SILFunction *calleeFunction,
+                                 FullApplySite apply,
+                                 SILOptFunctionBuilder &funcBuilder,
+                                 InlineKind inlineKind,
+                                 SubstitutionMap applySubs,
+                                 InstructionDeleter &deleter)
     : SuperTy(*apply.getFunction(), *calleeFunction, applySubs,
               /*DT=*/nullptr, /*Inlining=*/true),
       FuncBuilder(funcBuilder), IKind(inlineKind), Apply(apply),
-      deleter(deleter),
-      Loc(selectLoc(inlineKind == InlineKind::MandatoryInline, apply.getLoc())) {
+      deleter(deleter), Loc(selectLoc(inlineKind == InlineKind::MandatoryInline,
+                                      apply.getLoc())) {
 
   SILFunction &F = getBuilder().getFunction();
   assert(apply.getFunction() && apply.getFunction() == &F
@@ -478,7 +578,7 @@ SILInlineCloner::SILInlineCloner(
   assert(CallSiteScope->getParentFunction() == &F);
 
   // Set up the coroutine-specific inliner if applicable.
-  BeginApply = BeginApplySite::get(apply, Loc, &getBuilder());
+  BeginApply = BeginApplySite::get(apply, &getBuilder());
 }
 
 // Clone the entire callee function into the caller function at the apply site.
@@ -509,6 +609,11 @@ void SILInlineCloner::cloneInline(ArrayRef<SILValue> AppliedArgs) {
       unsigned idx = p.index();
       if (idx >= calleeConv.getSILArgIndexOfFirstParam()) {
         auto paramInfo = calleeConv.getParamInfoForSILArg(idx);
+        // An @in_cxx argument is destroyed by the caller after the call.
+        if (paramInfo.getConvention() == ParameterConvention::Indirect_In_CXX) {
+          inCxxArgs[idx] = true;
+        }
+
         if (callArg->getType().isAddress()) {
           // If lexical lifetimes are enabled, any alloc_stacks in the caller
           // that are passed to the callee being inlined (except mutating
@@ -549,9 +654,6 @@ void SILInlineCloner::cloneInline(ArrayRef<SILValue> AppliedArgs) {
             }
           }
         }
-
-        if (paramInfo.getConvention() == ParameterConvention::Indirect_In_CXX)
-          inCxxArgs[idx] = true;
       }
     }
   }
@@ -571,9 +673,17 @@ void SILInlineCloner::cloneInline(ArrayRef<SILValue> AppliedArgs) {
         callerBlock->split(std::next(Apply.getInstruction()->getIterator()));
     endBorrowInsertPts.push_back(&*ReturnToBB->begin());
 
+    auto resultOwnership = OwnershipKind::Owned;
+
+    if (AI->hasGuaranteedResult()) {
+      resultOwnership = AI->getOwnershipKind();
+    } else if (AI->hasAddressResult()) {
+      resultOwnership = OwnershipKind::None;
+    }
+
     // Create an argument on the return-to BB representing the returned value.
     auto *retArg =
-        ReturnToBB->createPhiArgument(AI->getType(), OwnershipKind::Owned);
+        ReturnToBB->createPhiArgument(AI->getType(), resultOwnership);
     // Replace all uses of the ApplyInst with the new argument.
     AI->replaceAllUsesWith(retArg);
     break;
@@ -599,14 +709,27 @@ void SILInlineCloner::cloneInline(ArrayRef<SILValue> AppliedArgs) {
   // Then insert end_borrow in our end borrow block and in the throw
   // block if we have one.
   if (borrowedArgs.any()) {
+    // The scope of a borrow accessor's result is nested in the borrow scope of
+    // its self argument, so self is ended with the result, as the outermost
+    // enclosing scope. The address result of a borrow or mutate accessor is an
+    // interior pointer of its object self, so the same applies.
+    std::optional<unsigned> selfIndex;
+    if (auto *ai = dyn_cast<ApplyInst>(Apply.getInstruction())) {
+      if (auto *selfOperand = ai->getSelfObjectOfBorrowMutateAccessorResult()) {
+        selfIndex = Apply.getAppliedArgIndex(*selfOperand);
+      }
+    }
     for (unsigned i : indices(AppliedArgs)) {
       if (!borrowedArgs.test(i)) {
         continue;
       }
-
+      if (i == selfIndex) {
+        resultEnclosingScopes.push_back(entryArgs[i]);
+        continue;
+      }
       for (auto *insertPt : endBorrowInsertPts) {
         SILBuilderWithScope returnBuilder(insertPt, getBuilder());
-        returnBuilder.createEndBorrow(Apply.getLoc(), entryArgs[i]);
+        returnBuilder.createEndBorrow(Apply.getArgumentLoc(i), entryArgs[i]);
       }
     }
   }
@@ -620,7 +743,8 @@ void SILInlineCloner::cloneInline(ArrayRef<SILValue> AppliedArgs) {
       for (auto *insertPt : endBorrowInsertPts) {
         SILBuilderWithScope returnBuilder(insertPt->getParent()->begin(),
                                           getBuilder());
-        returnBuilder.emitDestroyOperation(Apply.getLoc(), entryArgs[i]);
+        returnBuilder.emitDestroyOperation(Apply.getArgumentLoc(i),
+                                           entryArgs[i]);
       }
     }
   }
@@ -646,7 +770,7 @@ void SILInlineCloner::visitTerminator(SILBasicBlock *BB) {
   // Coroutine terminators need special handling.
   if (BeginApply) {
     if (BeginApply->processTerminator(
-            Terminator, ReturnToBB,
+            Terminator, getOpLocation(Terminator->getLoc()), ReturnToBB,
             [=](SILBasicBlock *Block) -> SILBasicBlock * {
               return this->remapBasicBlock(Block);
             },
@@ -657,12 +781,27 @@ void SILInlineCloner::visitTerminator(SILBasicBlock *BB) {
   }
 
   // Modify return terminators to branch to the return-to BB, rather
-  // than trying to clone the ReturnInst.  Because of that, the scope
-  // needs to be remapped manually.
-  getBuilder().setCurrentDebugScope(getOpScope(Terminator->getDebugScope()));
+  // than trying to clone the ReturnInst.
   if (auto *RI = dyn_cast<ReturnInst>(Terminator)) {
     auto returnedValue = getMappedValue(RI->getOperand());
     getBuilder().createBranch(getOpLocation(RI->getLoc()), ReturnToBB,
+                              returnedValue);
+    return;
+  }
+
+  // Handle return_borrow terminators: branch to the return-to BB with the
+  // mapped return value, and collect the mapped enclosing values so we can
+  // insert end_borrow for them at the result's lifetime boundary.
+  if (auto *RBI = dyn_cast<ReturnBorrowInst>(Terminator)) {
+    auto returnedValue = getMappedValue(RBI->getReturnValue());
+    // Collect the mapped enclosing values.
+    SmallVector<SILValue, 4> calleeScopes;
+    for (auto enclosingValue : RBI->getEnclosingValues()) {
+      calleeScopes.push_back(getMappedValue(enclosingValue));
+    }
+    resultEnclosingScopes.insert(resultEnclosingScopes.begin(),
+                                 calleeScopes.begin(), calleeScopes.end());
+    getBuilder().createBranch(getOpLocation(RBI->getLoc()), ReturnToBB,
                               returnedValue);
     return;
   }
@@ -721,7 +860,161 @@ void SILInlineCloner::preFixUp(SILFunction *calleeFunction) {
   // "Completing" the BeginApply only fixes the end of the apply scope. The
   // begin_apply itself lingers.
   if (BeginApply)
-    BeginApply->complete();
+    BeginApply->complete(valuesToComplete, &FuncBuilder.getPassManager());
+
+  auto *ai = dyn_cast<ApplyInst>(Apply.getInstruction());
+  if (ai && BorrowedValue(ai)) {
+    fixupBorrowAccessorGuaranteedResult();
+  } else if (ai && ai->hasAddressResult() && !resultEnclosingScopes.empty()) {
+    fixupBorrowMutateAccessorAddressResult();
+  }
+}
+
+///  After inlining the borrow accessor, fixup the enclosing scopes specified
+///  by the callee's return_borrow and the scope inserted for self:
+///    - At each end_borrow of the result, end the enclosing scopes.
+///    - If the caller returns the result in a return_borrow, update the
+///    return_borrow's enclosing scopes.
+///    - If the caller uses the result in the enclosing scopes of a
+///    return_borrow, replace the result with enclosing scopes.
+void SILInlineCloner::fixupBorrowAccessorGuaranteedResult() {
+  assert(ReturnToBB && "Expected ReturnToBB for borrow accessor inlining");
+  auto *resultArg = cast<SILPhiArgument>(ReturnToBB->getArgument(0));
+  if (ReturnToBB->pred_empty()) {
+    // The callee does not return, so the uses of the result are unreachable.
+    return;
+  }
+  auto *returnBB = ReturnToBB->getSinglePredecessorBlock();
+  ASSERT(returnBB && "a function has a single return block");
+  auto *returnBranch = cast<BranchInst>(returnBB->getTerminator());
+  SILValue calleeReturnValue = returnBranch->getArg(0);
+
+  SmallVector<EndBorrowInst *, 4> callerEndBorrows;
+  ReturnBorrowInst *callerReturnBorrow = nullptr;
+  for (auto *use : resultArg->getConsumingUses()) {
+    auto *user = use->getUser();
+    if (auto *endBorrow = dyn_cast<EndBorrowInst>(user)) {
+      callerEndBorrows.push_back(endBorrow);
+      continue;
+    }
+    ASSERT(!callerReturnBorrow);
+    callerReturnBorrow = cast<ReturnBorrowInst>(user);
+  }
+
+  // End the callee's enclosing scopes at the caller's end_borrows of the
+  // result.
+  for (SILValue scope : resultEnclosingScopes) {
+    for (auto *endBorrow : callerEndBorrows) {
+      SILBuilderWithScope(endBorrow, getBuilder())
+          .createEndBorrow(endBorrow->getLoc(), scope);
+    }
+  }
+
+  // Delete the caller's end_borrows of the borrow accessor result.
+  for (auto *endBorrow : callerEndBorrows) {
+    endBorrow->eraseFromParent();
+  }
+
+  // When the caller has a return_borrow, replace the inlined callee's result in
+  // its return_borrow scopes with the callee's enclosing scopes, and a returned
+  // result with the callee's returned value.
+  if (callerReturnBorrow) {
+    SmallVector<SILValue, 4> newEnclosingValues;
+    for (SILValue value : callerReturnBorrow->getEnclosingValues()) {
+      if (value == resultArg) {
+        newEnclosingValues.append(resultEnclosingScopes.begin(),
+                                  resultEnclosingScopes.end());
+        continue;
+      }
+      newEnclosingValues.push_back(value);
+    }
+
+    SILValue callerReturnValue = callerReturnBorrow->getReturnValue();
+    SILBuilderWithScope builder(callerReturnBorrow, getBuilder());
+    builder.createReturnBorrow(
+        callerReturnBorrow->getLoc(),
+        callerReturnValue == resultArg ? calleeReturnValue : callerReturnValue,
+        newEnclosingValues);
+    callerReturnBorrow->eraseFromParent();
+  }
+
+  // Remove the result phi.
+  resultArg->replaceAllUsesWith(calleeReturnValue);
+  erasePhiArgument(ReturnToBB, 0, /*cleanupDeadPhiOps=*/false);
+}
+
+/// After inlining a borrow or mutate accessor with an address result, end the
+/// scopes enclosing the result: the scopes of the callee's return_borrow and
+/// the borrow inserted for an owned object self.
+///    - If the caller returns the result in a return_borrow, add the scopes to
+///    the return_borrow's enclosing scopes.
+///    - If the caller returns the result in a return, replace it with a
+///    return_borrow from the scopes.
+///    - Otherwise, end the scopes after the last uses of the result.
+void SILInlineCloner::fixupBorrowMutateAccessorAddressResult() {
+  assert(ReturnToBB && "Expected ReturnToBB for accessor inlining");
+  auto *resultArg = cast<SILPhiArgument>(ReturnToBB->getArgument(0));
+  if (ReturnToBB->pred_empty()) {
+    // The callee does not return, so the uses of the result are unreachable.
+    return;
+  }
+  auto *returnBB = ReturnToBB->getSinglePredecessorBlock();
+  ASSERT(returnBB && "a function has a single return block");
+  auto *returnBranch = cast<BranchInst>(returnBB->getTerminator());
+  SILValue calleeResult = returnBranch->getArg(0);
+
+  ReturnBorrowInst *callerReturnBorrow = nullptr;
+  ReturnInst *callerReturn = nullptr;
+  for (auto *use : addressResultUses) {
+    if (auto *rbi = dyn_cast<ReturnBorrowInst>(use->getUser())) {
+      callerReturnBorrow = rbi;
+      break;
+    }
+    if (auto *ri = dyn_cast<ReturnInst>(use->getUser())) {
+      callerReturn = ri;
+      break;
+    }
+  }
+
+  if (callerReturnBorrow) {
+    // An address result is not an enclosing value. The callee's scopes are
+    // nested in the caller's scopes.
+    SmallVector<SILValue, 4> enclosingValues(resultEnclosingScopes);
+    llvm::append_range(enclosingValues,
+                       callerReturnBorrow->getEnclosingValues());
+    SILBuilderWithScope builder(callerReturnBorrow, getBuilder());
+    builder.createReturnBorrow(callerReturnBorrow->getLoc(),
+                               callerReturnBorrow->getReturnValue(),
+                               enclosingValues);
+    callerReturnBorrow->eraseFromParent();
+  } else if (callerReturn) {
+    SILBuilderWithScope builder(callerReturn, getBuilder());
+    builder.createReturnBorrow(callerReturn->getLoc(),
+                               callerReturn->getOperand(),
+                               resultEnclosingScopes);
+    callerReturn->eraseFromParent();
+  } else {
+    // End the scopes, inner first, at the liveness boundary.
+    SmallVector<SILBasicBlock *, 8> discoveredBlocks;
+    SSAPrunedLiveness liveness(Apply.getFunction(), &discoveredBlocks);
+    liveness.initializeDef(resultArg);
+    for (auto *use : addressResultUses) {
+      liveness.updateForUse(use->getUser(), /*lifetimeEnding*/ false);
+    }
+    PrunedLivenessBoundary boundary;
+    liveness.computeBoundary(boundary);
+    boundary.visitInsertionPoints([&](SILBasicBlock::iterator insertPt) {
+      SILBuilderWithScope builder(insertPt, getBuilder());
+      for (SILValue scope : resultEnclosingScopes) {
+        builder.createEndBorrow(RegularLocation::getAutoGeneratedLocation(),
+                                scope);
+      }
+    });
+  }
+
+  // Remove the result phi.
+  resultArg->replaceAllUsesWith(calleeResult);
+  erasePhiArgument(ReturnToBB, 0, /*cleanupDeadPhiOps=*/false);
 }
 
 void SILInlineCloner::postFixUp(SILFunction *calleeFunction) {
@@ -767,6 +1060,14 @@ Scope scopeForArgument(Scope nonlexicalScope, SILValue callArg, unsigned index,
     // the argument.  Just do an ownership conversion if needed.
     return nonlexicalScope;
   }
+
+  // Use non-lexical scope for functions returning @guaranteed results.
+  // TODO: Represent the SILFunctionArgument of borrow accessors as non-lexical
+  // during SILGen.
+  if (callee->getConventions().hasGuaranteedResult()) {
+    return nonlexicalScope;
+  }
+
   // Lexical lifetimes are enabled, the function argument's lifetime is
   // lexical, but the caller's value is not lexical.  Extra care is required to
   // maintain the function argument's lifetime.  We need to add a lexical
@@ -774,20 +1075,53 @@ Scope scopeForArgument(Scope nonlexicalScope, SILValue callArg, unsigned index,
   return Scope::Lexical;
 }
 
-} // anonymous namespace
-
-SILValue SILInlineCloner::borrowFunctionArgument(SILValue callArg,
-                                                 unsigned index) {
-  // The "minimal" borrow scope:  Guaranteed values are valid operands to some
-  // instructions that owned values are not.  If the caller's value is owned,
-  // it must be converted (via a "bare" begin_borrow) to a guaranteed value so
-  // that it can be used in place of the original guaranteed value in the
-  // instructions that are being inlined.
+/// The borrow scope which the inliner introduces for a guaranteed argument.
+///
+/// The "minimal" borrow scope:  Guaranteed values are valid operands to some
+/// instructions that owned values are not.  If the caller's value is owned, it
+/// must be converted (via a "bare" begin_borrow) to a guaranteed value so that
+/// it can be used in place of the original guaranteed value in the
+/// instructions that are being inlined.
+Scope borrowScopeForArgument(SILValue callArg, unsigned index,
+                             SILFunction *caller, SILFunction *callee) {
   auto scopeForOwnership = callArg->getOwnershipKind() == OwnershipKind::Owned
                                ? Scope::Bare
                                : Scope::None;
-  auto scope = scopeForArgument(scopeForOwnership, callArg, index,
-                                Apply.getFunction(), getCalleeFunction());
+  return scopeForArgument(scopeForOwnership, callArg, index, caller, callee);
+}
+
+} // anonymous namespace
+
+bool SILInlineCloner::findScopedAddressResultUses() {
+  auto *ai = dyn_cast<ApplyInst>(Apply.getInstruction());
+  if (!ai || !ai->hasAddressResult()) {
+    return true;
+  }
+  SILFunction *callee = getCalleeFunction();
+  bool hasSelfScope = false;
+  if (auto *self = ai->getSelfObjectOfAddressBorrowMutateAccessorResult()) {
+    hasSelfScope =
+        borrowScopeForArgument(self->get(), Apply.getAppliedArgIndex(*self),
+                               ai->getFunction(), callee) != Scope::None;
+  }
+  auto returnBB = callee->findReturnBB();
+  bool hasCalleeScopes = false;
+  if (returnBB != callee->end()) {
+    if (auto *rbi = dyn_cast<ReturnBorrowInst>(returnBB->getTerminator())) {
+      hasCalleeScopes = !rbi->getEnclosingValues().empty();
+    }
+  }
+  if (!hasSelfScope && !hasCalleeScopes) {
+    return true;
+  }
+  return findTransitiveUsesForAddress(ai, &addressResultUses) ==
+         AddressUseKind::NonEscaping;
+}
+
+SILValue SILInlineCloner::borrowFunctionArgument(SILValue callArg,
+                                                 unsigned index) {
+  auto scope = borrowScopeForArgument(callArg, index, Apply.getFunction(),
+                                      getCalleeFunction());
   IsLexical_t isLexical;
   switch (scope) {
   case Scope::None:
@@ -800,7 +1134,8 @@ SILValue SILInlineCloner::borrowFunctionArgument(SILValue callArg,
     break;
   }
   SILBuilderWithScope beginBuilder(Apply.getInstruction(), getBuilder());
-  return beginBuilder.createBeginBorrow(Apply.getLoc(), callArg, isLexical);
+  return beginBuilder.createBeginBorrow(Apply.getArgumentLoc(index), callArg,
+                                        isLexical);
 }
 
 SILValue SILInlineCloner::moveFunctionArgument(SILValue callArg,
@@ -820,7 +1155,50 @@ SILValue SILInlineCloner::moveFunctionArgument(SILValue callArg,
     break;
   }
   SILBuilderWithScope beginBuilder(Apply.getInstruction(), getBuilder());
-  return beginBuilder.createMoveValue(Apply.getLoc(), callArg, isLexical);
+  return beginBuilder.createMoveValue(Apply.getArgumentLoc(index), callArg,
+                                      isLexical);
+}
+
+/// Once a synchronous closure is inlined, its entry check runs directly on the
+/// caller's executor. Only fold a check for the same actor. A nonescaping
+/// parameter alone does not guarantee where an unchecked callee invokes it.
+static bool isRedundantMainActorCheck(ApplyInst *inst, SILFunction *caller) {
+  auto *closure = inst->getFunction();
+  if (!closure->isClosure() || !inst->getParent()->isEntry() ||
+      !inst->getLoc().isAutoGenerated() || closure->isAsync() ||
+      caller->isAsync() ||
+      caller->getModule().getOptions().EnableActorDataRaceChecks)
+    return false;
+
+  auto *callee = inst->getReferencedFunctionOrNull();
+  if (!callee || callee->getName() != "swift_task_isCurrentExecutor" ||
+      inst->getNumArguments() != 1 ||
+      !caller->getActorIsolation().isMainActor() ||
+      !closure->getActorIsolation().isMainActor())
+    return false;
+
+  auto *executor = dyn_cast<ExtractExecutorInst>(inst->getArgument(0));
+  if (!executor)
+    return false;
+
+  auto *actor = executor->getOperand()->getType().getClassDecl();
+  if (!actor || !actor->isMainActor())
+    return false;
+
+  auto *boolDecl = caller->getASTContext().getBoolDecl();
+  return boolDecl && inst->getType().getStructDecl() == boolDecl;
+}
+
+void SILInlineCloner::visitApplyInst(ApplyInst *inst) {
+  if (IKind != InlineKind::PerformanceInline ||
+      !isRedundantMainActorCheck(inst, Apply.getFunction()))
+    return SuperTy::visitApplyInst(inst);
+
+  auto &builder = getBuilder();
+  auto loc = getOpLocation(inst->getLoc());
+  auto i1 = SILType::getBuiltinIntegerType(1, builder.getASTContext());
+  auto *one = builder.createIntegerLiteral(loc, i1, 1);
+  recordFoldedValue(inst, builder.createStruct(loc, inst->getType(), {one}));
 }
 
 void SILInlineCloner::visitDebugValueInst(DebugValueInst *Inst) {
@@ -853,7 +1231,7 @@ SILInlineCloner::getOrCreateInlineScope(const SILDebugScope *CalleeScope) {
   auto InlinedAt =
       getOrCreateInlineScope(CalleeScope->InlinedCallSite);
 
-  auto *ParentFunction = CalleeScope->Parent.dyn_cast<SILFunction *>();
+  auto *ParentFunction = dyn_cast<SILFunction *>(CalleeScope->Parent);
   if (ParentFunction)
     ParentFunction = remapParentFunction(
         FuncBuilder, M, ParentFunction, SubsMap,
@@ -861,18 +1239,12 @@ SILInlineCloner::getOrCreateInlineScope(const SILDebugScope *CalleeScope) {
                            ->getInvocationGenericSignature(),
         ForInlining);
 
-  auto *ParentScope = CalleeScope->Parent.dyn_cast<const SILDebugScope *>();
+  auto *ParentScope = dyn_cast<const SILDebugScope *>(CalleeScope->Parent);
   auto *InlinedScope = new (M) SILDebugScope(
       CalleeScope->Loc, ParentFunction,
       ParentScope ? getOrCreateInlineScope(ParentScope) : nullptr, InlinedAt);
   InlinedScopeCache.insert({CalleeScope, InlinedScope});
   return InlinedScope;
-}
-
-template <typename... T, typename... U>
-static void diagnose(ASTContext &Context, SourceLoc loc, Diag<T...> diag,
-                     U &&...args) {
-  Context.Diags.diagnose(loc, diag, std::forward<U>(args)...);
 }
 
 //===----------------------------------------------------------------------===//
@@ -897,6 +1269,21 @@ static InlineCost getEnforcementCost(SILAccessEnforcement enforcement) {
 /// instruction. This is of course very much so not true.
 InlineCost swift::instructionInlineCost(SILInstruction &I) {
   switch (I.getKind()) {
+  case SILInstructionKind::DestroyValueInst: {
+    auto *dvi = cast<DestroyValueInst>(&I);
+    // Neither a destroy in a dead-end block nor the destroy of a non-escaping
+    // closure (which is not reference counted) generates code.
+    if (dvi->isDeadEnd() ||
+        isa<ConvertEscapeToNoEscapeInst>(dvi->getOperand()))
+      return InlineCost::Free;
+    return InlineCost::Expensive;
+  }
+  case SILInstructionKind::LoadBorrowInst:
+    // A `load_borrow` with a value hint is replaced by the hinted value when
+    // lowering ownership.
+    if (cast<LoadBorrowInst>(&I)->hasValueHint())
+      return InlineCost::Free;
+    return InlineCost::Expensive;
   case SILInstructionKind::IntegerLiteralInst:
   case SILInstructionKind::FloatLiteralInst:
   case SILInstructionKind::DebugValueInst:
@@ -917,6 +1304,7 @@ InlineCost swift::instructionInlineCost(SILInstruction &I) {
   case SILInstructionKind::BaseAddrForOffsetInst:
   case SILInstructionKind::EndLifetimeInst:
   case SILInstructionKind::ExtendLifetimeInst:
+  case SILInstructionKind::DiagnoseInst:
   case SILInstructionKind::UncheckedOwnershipConversionInst:
   case SILInstructionKind::BindMemoryInst:
   case SILInstructionKind::RebindMemoryInst:
@@ -929,8 +1317,17 @@ InlineCost swift::instructionInlineCost(SILInstruction &I) {
   case SILInstructionKind::SpecifyTestInst:
   case SILInstructionKind::MoveOnlyWrapperToCopyableAddrInst:
   case SILInstructionKind::CopyableToMoveOnlyWrapperAddrInst:
+  case SILInstructionKind::ValueToAddressInst:
   case SILInstructionKind::MoveOnlyWrapperToCopyableBoxInst:
   case SILInstructionKind::IgnoredUseInst:
+  case SILInstructionKind::ImplicitActorToOpaqueIsolationCastInst:
+  case SILInstructionKind::UncheckedOwnershipInst:
+  case SILInstructionKind::MakeBorrowInst:
+  case SILInstructionKind::DereferenceBorrowInst:
+  case SILInstructionKind::MakeAddrBorrowInst:
+  case SILInstructionKind::DereferenceAddrBorrowInst:
+  case SILInstructionKind::InitBorrowAddrInst:
+  case SILInstructionKind::DereferenceBorrowAddrInst:
     return InlineCost::Free;
 
   // Typed GEPs are free.
@@ -1017,7 +1414,7 @@ InlineCost swift::instructionInlineCost(SILInstruction &I) {
   case SILInstructionKind::ThickToObjCMetatypeInst:
   case SILInstructionKind::ObjCToThickMetatypeInst:
     return InlineCost::Expensive;
-    
+
   // TODO: Bridge object conversions imply a masking operation that should be
   // "hella cheap" but not really expensive.
   case SILInstructionKind::BridgeObjectToRefInst:
@@ -1047,12 +1444,14 @@ InlineCost swift::instructionInlineCost(SILInstruction &I) {
   // Return and unreachable are free.
   case SILInstructionKind::UnreachableInst:
   case SILInstructionKind::ReturnInst:
+  case SILInstructionKind::ReturnBorrowInst:
   case SILInstructionKind::ThrowInst:
   case SILInstructionKind::ThrowAddrInst:
   case SILInstructionKind::UnwindInst:
   case SILInstructionKind::YieldInst:
   case SILInstructionKind::EndCOWMutationInst:
   case SILInstructionKind::EndCOWMutationAddrInst:
+  case SILInstructionKind::EndFormalScopeInst:
     return InlineCost::Free;
 
   // Turning the task reference into a continuation should be basically free.
@@ -1062,8 +1461,13 @@ InlineCost swift::instructionInlineCost(SILInstruction &I) {
     return InlineCost::Free;
 
   // Unconditional branch is free in empty blocks.
+  // `end_borrow`s don't generate any code. Therefore a block which only
+  // contains `end_borrow`s is considered as empty.
   case SILInstructionKind::BranchInst:
-    return (I.getIterator() == I.getParent()->begin())
+    return std::all_of(I.getParent()->begin(), I.getIterator(),
+                       [](SILInstruction &inst) {
+                         return isa<EndBorrowInst>(&inst);
+                       })
       ? InlineCost::Free : InlineCost::Expensive;
 
   case SILInstructionKind::AbortApplyInst:
@@ -1080,12 +1484,12 @@ InlineCost swift::instructionInlineCost(SILInstruction &I) {
   case SILInstructionKind::ValueMetatypeInst:
   case SILInstructionKind::WitnessMethodInst:
   case SILInstructionKind::AssignInst:
-  case SILInstructionKind::AssignByWrapperInst:
   case SILInstructionKind::AssignOrInitInst:
   case SILInstructionKind::CheckedCastBranchInst:
   case SILInstructionKind::CheckedCastAddrBranchInst:
   case SILInstructionKind::ClassMethodInst:
   case SILInstructionKind::ObjCMethodInst:
+  case SILInstructionKind::COMMethodInst:
   case SILInstructionKind::CondBranchInst:
   case SILInstructionKind::CondFailInst:
   case SILInstructionKind::CopyBlockInst:
@@ -1116,7 +1520,6 @@ InlineCost swift::instructionInlineCost(SILInstruction &I) {
   case SILInstructionKind::ReleaseValueInst:
   case SILInstructionKind::ReleaseValueAddrInst:
   case SILInstructionKind::UnmanagedReleaseValueInst:
-  case SILInstructionKind::DestroyValueInst:
   case SILInstructionKind::AutoreleaseValueInst:
   case SILInstructionKind::UnmanagedAutoreleaseValueInst:
   case SILInstructionKind::DynamicMethodBranchInst:
@@ -1132,12 +1535,12 @@ InlineCost swift::instructionInlineCost(SILInstruction &I) {
   case SILInstructionKind::InitExistentialRefInst:
   case SILInstructionKind::InjectEnumAddrInst:
   case SILInstructionKind::LoadInst:
-  case SILInstructionKind::LoadBorrowInst:
   case SILInstructionKind::OpenExistentialAddrInst:
   case SILInstructionKind::OpenExistentialBoxInst:
   case SILInstructionKind::OpenExistentialBoxValueInst:
   case SILInstructionKind::OpenExistentialMetatypeInst:
   case SILInstructionKind::OpenExistentialRefInst:
+  case SILInstructionKind::OpenCOMExistentialInst:
   case SILInstructionKind::OpenExistentialValueInst:
   case SILInstructionKind::OpenPackElementInst:
   case SILInstructionKind::PartialApplyInst:
@@ -1157,6 +1560,8 @@ InlineCost swift::instructionInlineCost(SILInstruction &I) {
   case SILInstructionKind::SwitchValueInst:
   case SILInstructionKind::UncheckedEnumDataInst:
   case SILInstructionKind::UncheckedTakeEnumDataAddrInst:
+  case SILInstructionKind::UncheckedInPlaceEnumDataAddrInst:
+  case SILInstructionKind::UncheckedBorrowEnumDataAddrInst:
   case SILInstructionKind::UnconditionalCheckedCastInst:
   case SILInstructionKind::UnconditionalCheckedCastAddrInst:
   case SILInstructionKind::DestroyNotEscapedClosureInst:

@@ -22,12 +22,13 @@
 #include "swift/AST/Decl.h"
 #include "swift/AST/IRGenOptions.h"
 #include "swift/AST/Pattern.h"
-#include "swift/AST/SemanticAttrs.h"
+#include "swift/AST/ReferenceCounting.h"
+#include "swift/AST/ResilienceExpansion.h"
 #include "swift/AST/SubstitutionMap.h"
 #include "swift/AST/Types.h"
 #include "swift/Basic/Assertions.h"
+#include "swift/ClangImporter/ClangImporter.h"
 #include "swift/IRGen/Linking.h"
-#include "swift/SIL/SILFunctionBuilder.h"
 #include "swift/SIL/SILModule.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Attr.h"
@@ -37,14 +38,13 @@
 #include "clang/AST/GlobalDecl.h"
 #include "clang/AST/Mangle.h"
 #include "clang/AST/RecordLayout.h"
+#include "clang/Basic/Specifiers.h"
 #include "clang/CodeGen/CodeGenABITypes.h"
 #include "clang/CodeGen/SwiftCallingConv.h"
 #include "clang/Sema/Sema.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
-#include "llvm/Support/Error.h"
-#include <iterator>
 
 #include "GenDecl.h"
 #include "GenMeta.h"
@@ -82,7 +82,7 @@ static StructTypeInfoKind getStructTypeInfoKind(const TypeInfo &type) {
 /// If this type has a CXXDestructorDecl, find it and return it. Otherwise,
 /// return nullptr.
 static clang::CXXDestructorDecl *getCXXDestructor(SILType type) {
-  auto *structDecl = type.getStructOrBoundGenericStruct();
+  auto *structDecl = type.getStructDecl();
   if (!structDecl || !structDecl->getClangDecl())
     return nullptr;
   const clang::CXXRecordDecl *cxxRecordDecl =
@@ -97,16 +97,28 @@ namespace {
     StructFieldInfo(VarDecl *field, const TypeInfo &type)
       : RecordField(type), Field(field) {}
 
+    StructFieldInfo(VarDecl *field, const ElementLayout &layout,
+                    unsigned explosionBegin, unsigned explosionEnd)
+        : RecordField(layout, explosionBegin, explosionEnd), Field(field),
+          HiddenFieldName("hidden_field") {}
+
     /// The field.
     VarDecl * const Field;
+    StringRef HiddenFieldName;
 
     StringRef getFieldName() const {
+      if (!HiddenFieldName.empty())
+        return HiddenFieldName;
       return Field->getName().str();
     }
 
     SILType getType(IRGenModule &IGM, SILType T) const {
       return T.getFieldType(Field, IGM.getSILModule(),
                             IGM.getMaximalTypeExpansionContext());
+    }
+
+    Type getInterfaceTypeForSerialization() const {
+      return Field ? Field->getInterfaceType() : Type();
     }
   };
 
@@ -140,6 +152,10 @@ namespace {
       // guaranteed to ignore the type passed to it.
       return {};
     }
+
+    Type getInterfaceTypeForSerialization() const {
+      return Field ? Field->getInterfaceType() : Type();
+    }
   };
 
   /// A common base class for structs.
@@ -154,11 +170,31 @@ namespace {
       super::setSubclassKind((unsigned) kind);
     }
 
+    StructTypeInfoBase(
+        StructTypeInfoKind kind, ArrayRef<FieldInfoType> fields,
+        IRGenModule &IGM,
+        const SerializableLoadableStructTypeInfoRepresentation &representation)
+        : super(fields, IGM, representation) {
+      super::setSubclassKind((unsigned) kind);
+    }
+
+    void populateSerializableHiddenTypeInfoRepresentation(
+        IRGenModule &IGM,
+        SerializableLoadableStructTypeInfoRepresentation &representation) const {
+      super::populateSerializableHiddenTypeInfoRepresentation(IGM,
+                                                               representation);
+    }
+
     using super::asImpl;
+    using super::assertNotDeserialized;
 
   public:
 
     const FieldInfoType &getFieldInfo(VarDecl *field) const {
+      // TypeInfo derived from a hidden representation does not support
+      // AST based operations.
+      assertNotDeserialized("StructTypeInfoBase::getFieldInfo");
+
       // FIXME: cache the physical field index in the VarDecl.
       for (auto &fieldInfo : asImpl().getFields()) {
         if (fieldInfo.Field == field)
@@ -187,6 +223,8 @@ namespace {
     /// single field.
     Address projectFieldAddress(IRGenFunction &IGF, Address addr, SILType T,
                                 const FieldInfoType &field) const {
+      // We can't access field.Field with deserialized TypeInfo.
+      assertNotDeserialized("StructTypeInfoBase::projectFieldAddress");
       return asImpl().projectFieldAddress(IGF, addr, T, field.Field);
     }
 
@@ -276,8 +314,27 @@ namespace {
       return fields[0].getTypeInfo().isSingleRetainablePointer(expansion, rc);
     }
 
+    void strongCustomRetain(IRGenFunction &IGF, Explosion &e,
+                            bool needsNullCheck) const override {
+      ReferenceCounting dummy;
+      ASSERT(isSingleRetainablePointer(ResilienceExpansion::Maximal, &dummy));
+      auto fields = asImpl().getFields();
+      fields[0].getTypeInfo().strongCustomRetain(IGF, e, needsNullCheck);
+    }
+
+    void strongCustomRelease(IRGenFunction &IGF, Explosion &e,
+                             bool needsNullCheck) const override {
+      ReferenceCounting dummy;
+      ASSERT(isSingleRetainablePointer(ResilienceExpansion::Maximal, &dummy));
+      auto fields = asImpl().getFields();
+      fields[0].getTypeInfo().strongCustomRelease(IGF, e, needsNullCheck);
+    }
+
     void destroy(IRGenFunction &IGF, Address address, SILType T,
                  bool isOutlined) const override {
+      // The code below checks the AST to call a deinit method
+      // which we don't support from hidden representations yet
+      assertNotDeserialized("StructTypeInfoBase::destroy");
 
       // If the struct has a deinit declared, then call it to destroy the
       // value.
@@ -291,6 +348,25 @@ namespace {
         super::destroy(IGF, address, T, isOutlined);
       }
       super::fillWithZerosIfSensitive(IGF, address, T);
+    }
+
+    void assignWithTake(IRGenFunction &IGF, Address dest, Address src,
+                        SILType T, bool isOutlined) const override {
+      // The code below checks the AST to call a deinit method
+      // which we don't support from hidden representations yet
+      assertNotDeserialized("StructTypeInfoBase::assignWithTake");
+
+      // Assignment overwrites an existing value, which must be destroyed
+      // first. If the struct has a deinit, elementwise take-assignment would
+      // skip it, so run a full destroy (which invokes the deinit) and then
+      // take-initialize the destination.
+      if (tryEmitDestroyUsingDeinit(IGF, dest, T)) {
+        super::fillWithZerosIfSensitive(IGF, dest, T);
+        asImpl().initializeWithTake(IGF, dest, src, T, isOutlined,
+                                    /*zeroizeIfSensitive=*/T.isSensitive());
+        return;
+      }
+      super::assignWithTake(IGF, dest, src, T, isOutlined);
     }
 
     void verify(IRGenTypeVerifierFunction &IGF,
@@ -327,6 +403,8 @@ namespace {
             }
           };
 
+          // We can't access field.Field without AST backed TypeInfo
+          assertNotDeserialized("StructTypeInfoBase::verify");
           FindOffsetOfFieldOffsetVector scanner(IGF.IGM, field.Field);
           scanner.layout();
 
@@ -342,8 +420,7 @@ namespace {
               IGF.IGM.Int8Ty, metadataBytes,
               IGF.IGM.getSize(scanner.FieldOffset - scanner.AddressPoint));
           fieldOffsetPtr =
-            IGF.Builder.CreateBitCast(fieldOffsetPtr,
-                                      IGF.IGM.Int32Ty->getPointerTo());
+              IGF.Builder.CreateBitCast(fieldOffsetPtr, IGF.IGM.PtrTy);
           llvm::Value *fieldOffset = IGF.Builder.CreateLoad(
               Address(fieldOffsetPtr, IGF.IGM.Int32Ty, Alignment(4)));
           fieldOffset = IGF.Builder.CreateZExtOrBitCast(fieldOffset,
@@ -368,21 +445,94 @@ namespace {
   class LoadableClangRecordTypeInfo final
       : public StructTypeInfoBase<LoadableClangRecordTypeInfo, LoadableTypeInfo,
                                   ClangFieldInfo> {
-    const clang::RecordDecl *ClangDecl;
+    bool HasReferenceField;
+    std::vector<SwiftAggLowering::StorageEntry> AggLoweringInputs;
+
+    static std::vector<SwiftAggLowering::StorageEntry>
+    computeAggLoweringInputs(IRGenModule &IGM,
+                             const clang::RecordDecl *clangDecl) {
+      assert(clangDecl && "decomposing Clang TypeInfo without a Clang decl");
+      std::vector<SwiftAggLowering::StorageEntry> inputs;
+      SwiftAggLowering decomposer(IGM.getClangCGM());
+      auto appendInput = [&](const SwiftAggLowering::StorageEntry &entry) {
+        inputs.push_back(entry);
+      };
+
+      decomposer.decomposeTypedData(clangDecl, clang::CharUnits::Zero(),
+                                    appendInput);
+      return inputs;
+    }
+
+    void populateSerializableHiddenTypeInfoRepresentation(
+        IRGenModule &IGM,
+        SerializableLoadableClangRecordTypeInfoRepresentation
+            &representation) const {
+      StructTypeInfoBase::populateSerializableHiddenTypeInfoRepresentation(
+          IGM, representation);
+      representation.hasReferenceField = HasReferenceField;
+
+      representation.aggLoweringInputs.clear();
+      for (const auto &entry : AggLoweringInputs) {
+        SerializableAggLoweringInputRepresentation input;
+        input.begin = entry.Begin.getQuantity();
+        input.end = entry.End.getQuantity();
+        if (entry.Type)
+          input.type = serializeLLVMType(entry.Type);
+        representation.aggLoweringInputs.push_back(std::move(input));
+      }
+    }
 
   public:
     LoadableClangRecordTypeInfo(ArrayRef<ClangFieldInfo> fields,
+                                IRGenModule &IGM,
                                 unsigned explosionSize, llvm::Type *storageType,
                                 Size size, SpareBitVector &&spareBits,
                                 Alignment align,
-                                const clang::RecordDecl *clangDecl)
+                                IsTriviallyDestroyable_t isTriviallyDestroyable,
+                                IsCopyable_t isCopyable,
+                                const clang::RecordDecl *clangDecl,
+                                bool hasReferenceField)
         : StructTypeInfoBase(StructTypeInfoKind::LoadableClangRecordTypeInfo,
                              fields, explosionSize, FieldsAreABIAccessible,
                              storageType, size, std::move(spareBits), align,
-                             IsTriviallyDestroyable,
-                             IsCopyable,
-                             IsFixedSize, IsABIAccessible),
-          ClangDecl(clangDecl) {}
+                             isTriviallyDestroyable, isCopyable, IsFixedSize,
+                             IsABIAccessible),
+          HasReferenceField(hasReferenceField),
+          AggLoweringInputs(computeAggLoweringInputs(IGM, clangDecl)) {}
+
+    LoadableClangRecordTypeInfo(
+        ArrayRef<ClangFieldInfo> fields, IRGenModule &IGM,
+        const SerializableLoadableClangRecordTypeInfoRepresentation
+            &representation)
+        : StructTypeInfoBase(
+              StructTypeInfoKind::LoadableClangRecordTypeInfo, fields, IGM,
+              static_cast<const SerializableLoadableStructTypeInfoRepresentation
+                              &>(representation)),
+          HasReferenceField(representation.hasReferenceField) {
+      AggLoweringInputs.reserve(representation.aggLoweringInputs.size());
+      for (const auto &input : representation.aggLoweringInputs) {
+        AggLoweringInputs.push_back({
+            clang::CharUnits::fromQuantity(input.begin),
+            clang::CharUnits::fromQuantity(input.end),
+            input.type ? deserializeLLVMType(IGM, input.type) : nullptr,
+        });
+      }
+    }
+
+    void printForAbstractTypeLayoutInfo(
+        IRGenModule &IGM, llvm::raw_ostream &OS,
+        unsigned indentation) const override {
+      printRecordTypeInfoAbstractLayoutInfo(IGM, OS, indentation);
+    }
+
+    std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+    createSerializableHiddenTypeInfoRepresentation(
+        IRGenModule &IGM) const override {
+      auto representation = std::make_unique<
+          SerializableLoadableClangRecordTypeInfoRepresentation>();
+      populateSerializableHiddenTypeInfoRepresentation(IGM, *representation);
+      return representation;
+    }
 
     TypeLayoutEntry
     *buildTypeLayoutEntry(IRGenModule &IGM,
@@ -424,15 +574,19 @@ namespace {
       LoadableClangRecordTypeInfo::initialize(IGF, params, addr, isOutlined);
     }
 
-    void addToAggLowering(IRGenModule &IGM, SwiftAggLowering &lowering,
-                          Size offset) const override {
-      if (auto cxxRecordDecl = dyn_cast<clang::CXXRecordDecl>(ClangDecl)) {
-        for (auto base : getBasesAndOffsets(cxxRecordDecl)) {
-          lowering.addTypedData(base.decl, base.offset.asCharUnits());
-        }
-      }
+    void consume(IRGenFunction &IGF, Explosion &explosion,
+                 Atomicity atomicity, SILType T) const override {
+      // Run the deinit synthesized from a destroy operation, if any.
+      if (tryEmitConsumeUsingDeinit(IGF, explosion, T))
+        return;
+      StructTypeInfoBase::consume(IGF, explosion, atomicity, T);
+    }
 
-      lowering.addTypedData(ClangDecl, offset.asCharUnits());
+    void addToAggLowering(IRGenModule &, SwiftAggLowering &lowering,
+                          Size offset) const override {
+      for (const auto &input : AggLoweringInputs) {
+        lowering.addDecomposedData(input, offset.asCharUnits());
+      }
     }
 
     std::nullopt_t getNonFixedOffsets(IRGenFunction &IGF) const {
@@ -446,6 +600,7 @@ namespace {
                                    const ClangFieldInfo &field) const {
       llvm_unreachable("non-fixed field in Clang type?");
     }
+    bool hasReferenceField() const { return HasReferenceField; }
   };
 
   class AddressOnlyPointerAuthRecordTypeInfo final
@@ -455,11 +610,11 @@ namespace {
 
     void emitCopyWithCopyFunction(IRGenFunction &IGF, SILType T, Address src,
                                   Address dst) const {
+      auto &clangCtx = clangDecl->getASTContext();
       auto *copyFunction =
           clang::CodeGen::getNonTrivialCStructCopyAssignmentOperator(
               IGF.IGM.getClangCGM(), dst.getAlignment(), src.getAlignment(),
-              /*isVolatile*/ false,
-              clang::QualType(clangDecl->getTypeForDecl(), 0));
+              /*isVolatile*/ false, clangCtx.getCanonicalTagType(clangDecl));
       auto *dstValue = dst.getAddress();
       auto *srcValue = src.getAddress();
       IGF.Builder.CreateCall(copyFunction->getFunctionType(), copyFunction,
@@ -470,6 +625,7 @@ namespace {
     AddressOnlyPointerAuthRecordTypeInfo(ArrayRef<ClangFieldInfo> fields,
                                          llvm::Type *storageType, Size size,
                                          Alignment align,
+                                         IsCopyable_t isCopyable,
                                          const clang::RecordDecl *clangDecl)
         : StructTypeInfoBase(StructTypeInfoKind::AddressOnlyClangRecordTypeInfo,
                              fields, FieldsAreABIAccessible, storageType, size,
@@ -478,20 +634,29 @@ namespace {
                              SpareBitVector(std::optional<APInt>{
                                  llvm::APInt(size.getValueInBits(), 0)}),
                              align, IsNotTriviallyDestroyable,
-                             IsNotBitwiseTakable, IsCopyable, IsFixedSize,
+                             IsNotBitwiseTakable, isCopyable, IsFixedSize,
                              IsABIAccessible),
           clangDecl(clangDecl) {
       (void)clangDecl;
     }
 
+    void printForAbstractTypeLayoutInfo(
+        IRGenModule &IGM, llvm::raw_ostream &OS,
+        unsigned indentation) const override {
+      printRecordTypeInfoAbstractLayoutInfo(IGM, OS, indentation);
+    }
+
+    std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+    createSerializableHiddenTypeInfoRepresentation(
+        IRGenModule &) const override {
+      unsupportedSerializableHiddenTypeInfoRepresentation();
+    }
+
     TypeLayoutEntry
     *buildTypeLayoutEntry(IRGenModule &IGM,
                           SILType T,
-                          bool useStructLayouts) const override {
-      if (!useStructLayouts) {
-        return IGM.typeLayoutCache.getOrCreateTypeInfoBasedEntry(*this, T);
-      }
-      assert(false && "Implement proper type layout info in the future");
+                          bool /*useStructLayouts*/) const override {
+      // Address-diversified fields can't be copied field-wise.
       return IGM.typeLayoutCache.getOrCreateTypeInfoBasedEntry(*this, T);
     }
 
@@ -547,14 +712,7 @@ namespace {
       const auto *cxxRecordDecl = dyn_cast<clang::CXXRecordDecl>(ClangDecl);
       if (!cxxRecordDecl)
         return nullptr;
-      for (auto ctor : cxxRecordDecl->ctors()) {
-        if (ctor->isCopyConstructor() &&
-            // FIXME: Support default arguments (rdar://142414553)
-            ctor->getNumParams() == 1 &&
-            ctor->getAccess() == clang::AS_public && !ctor->isDeleted())
-          return ctor;
-      }
-      return nullptr;
+      return importer::findCopyConstructor(cxxRecordDecl);
     }
 
     const clang::CXXConstructorDecl *findMoveConstructor() const {
@@ -563,9 +721,10 @@ namespace {
         return nullptr;
       for (auto ctor : cxxRecordDecl->ctors()) {
         if (ctor->isMoveConstructor() &&
-            // FIXME: Support default arguments (rdar://142414553)
+            // FIXME: Support default arguments (https://github.com/swiftlang/swift/issues/86260)
             ctor->getNumParams() == 1 &&
-            ctor->getAccess() == clang::AS_public && !ctor->isDeleted())
+            ctor->getAccess() == clang::AS_public && !ctor->isDeleted() &&
+            !ctor->isIneligibleOrNotSelected())
           return ctor;
       }
       return nullptr;
@@ -611,15 +770,78 @@ namespace {
           /*invocation subs*/ SubstitutionMap(), IGF.IGM.Context);
     }
 
-    void emitCopyWithCopyConstructor(
+    void emitCopyWithCopyOrMoveConstructor(
         IRGenFunction &IGF, SILType T,
         const clang::CXXConstructorDecl *copyConstructor, llvm::Value *src,
         llvm::Value *dest) const {
       auto fnType = createCXXCopyConstructorFunctionType(IGF, T);
       auto globalDecl =
           clang::GlobalDecl(copyConstructor, clang::Ctor_Complete);
+
+      auto &ctx = IGF.IGM.Context;
+      auto *importer = static_cast<ClangImporter *>(ctx.getClangModuleLoader());
+
+      auto &diagEngine = importer->getClangSema().getDiagnostics();
+      clang::DiagnosticErrorTrap trap(diagEngine);
+
+      if (copyConstructor->isDefaulted() &&
+          copyConstructor->getAccess() == clang::AS_public &&
+          !copyConstructor->isDeleted() &&
+          !copyConstructor->isIneligibleOrNotSelected() &&
+          // Note: we use "doesThisDeclarationHaveABody" here because
+          // that's what "DefineImplicitCopyConstructor" checks.
+          !copyConstructor->doesThisDeclarationHaveABody()) {
+        assert(!copyConstructor->getParent()->isAnonymousStructOrUnion() &&
+               "Cannot do codegen of special member functions of anonymous "
+               "structs/unions");
+        if (copyConstructor->isCopyConstructor())
+          importer->getClangSema().DefineImplicitCopyConstructor(
+              clang::SourceLocation(),
+              const_cast<clang::CXXConstructorDecl *>(copyConstructor));
+        else
+          importer->getClangSema().DefineImplicitMoveConstructor(
+              clang::SourceLocation(),
+              const_cast<clang::CXXConstructorDecl *>(copyConstructor));
+      }
+
       auto clangFnAddr =
           IGF.IGM.getAddrOfClangGlobalDecl(globalDecl, NotForDefinition);
+
+      if (trap.hasErrorOccurred()) {
+        SourceLoc copyConstructorLoc =
+            importer->importSourceLocation(copyConstructor->getLocation());
+        auto *recordDecl = copyConstructor->getParent();
+        ctx.Diags.diagnose(copyConstructorLoc, diag::failed_emit_copy,
+                           recordDecl);
+
+        bool hasCopyableIfAttr = llvm::any_of(
+            recordDecl->specific_attrs<clang::SwiftAttrAttr>(),
+            [&](const clang::SwiftAttrAttr *swiftAttr) {
+              StringRef attrStr = swiftAttr->getAttribute();
+              assert(!attrStr.starts_with("~Copyable") &&
+                     "Trying to emit copy of a type annotated with "
+                     "'SWIFT_NONCOPYABLE'?");
+              return attrStr.starts_with("copyable_if:");
+            });
+
+        bool hasRequiresClause =
+            !copyConstructor->getTrailingRequiresClause().isNull();
+
+        if (hasRequiresClause || hasCopyableIfAttr) {
+          ctx.Diags.diagnose(copyConstructorLoc, diag::maybe_missing_annotation,
+                             recordDecl);
+          ctx.Diags.diagnose(copyConstructorLoc, diag::maybe_missing_parameter,
+                             hasCopyableIfAttr, recordDecl);
+        } else {
+          ctx.Diags.diagnose(copyConstructorLoc, diag::use_requires_expression);
+          ctx.Diags.diagnose(copyConstructorLoc, diag::annotate_copyable_if);
+        }
+
+        if (!copyConstructor->isUserProvided()) {
+          ctx.Diags.diagnose(copyConstructorLoc, diag::annotate_non_copyable);
+        }
+      }
+
       auto callee = cast<llvm::Function>(clangFnAddr->stripPointerCasts());
       Signature signature = IGF.IGM.getSignature(fnType, copyConstructor);
       std::string name = "__swift_cxx_copy_ctor" + callee->getName().str();
@@ -642,10 +864,56 @@ namespace {
       IGF.Builder.CreateCall(callee->getFunctionType(), callee, args);
     }
 
+    const clang::CXXMethodDecl *lookupAssignmentOperator(IRGenModule &IGM,
+                                                         bool isMove) const {
+      const auto *cxxRecordDecl = dyn_cast<clang::CXXRecordDecl>(ClangDecl);
+      if (!cxxRecordDecl)
+        return nullptr;
+
+      auto *importer =
+          static_cast<ClangImporter *>(IGM.Context.getClangModuleLoader());
+      auto *assignOp = const_cast<clang::CXXMethodDecl *>(
+          importer->lookupCXXAssignmentOperator(cxxRecordDecl, isMove));
+      if (!assignOp)
+        return nullptr;
+
+      if (!assignOp->getNonObjectParameter(0)->getType()->isReferenceType())
+        return nullptr;
+
+      if (assignOp->isTrivial())
+        return nullptr;
+
+      if (!importer->tryDefineCXXAssignmentOperatorBody(assignOp))
+        return nullptr;
+
+      return assignOp;
+    }
+
+    void emitAssignmentOperatorCall(IRGenFunction &IGF,
+                                    const clang::CXXMethodDecl *assignOp,
+                                    Address dest, Address src) const {
+      auto *assignFn = cast<llvm::Function>(IGF.IGM.getAddrOfClangGlobalDecl(
+          clang::GlobalDecl(assignOp), NotForDefinition));
+      llvm::Value *args[] = {dest.getAddress(), src.getAddress()};
+
+      if (IGF.IGM.isForeignExceptionHandlingEnabled() &&
+          !IGF.IGM.isCxxNoThrow(const_cast<clang::CXXMethodDecl *>(assignOp))) {
+        IGF.createExceptionTrapScope([&](llvm::BasicBlock *invokeNormalDest,
+                                         llvm::BasicBlock *invokeUnwindDest) {
+          IGF.Builder.createInvoke(assignFn->getFunctionType(), assignFn, args,
+                                   invokeNormalDest, invokeUnwindDest);
+        });
+        return;
+      }
+
+      IGF.Builder.CreateCall(assignFn->getFunctionType(), assignFn, args);
+    }
+
   public:
     AddressOnlyCXXClangRecordTypeInfo(ArrayRef<ClangFieldInfo> fields,
                                       llvm::Type *storageType, Size size,
                                       Alignment align,
+                                      IsCopyable_t isCopyable,
                                       const clang::RecordDecl *clangDecl)
         : StructTypeInfoBase(StructTypeInfoKind::AddressOnlyClangRecordTypeInfo,
                              fields, FieldsAreABIAccessible, storageType, size,
@@ -655,19 +923,30 @@ namespace {
                                  llvm::APInt(size.getValueInBits(), 0)}),
                              align, IsNotTriviallyDestroyable,
                              IsNotBitwiseTakable,
-                             // TODO: Set this appropriately for the type's
-                             // C++ import behavior.
-                             IsCopyable, IsFixedSize, IsABIAccessible),
+                             isCopyable, IsFixedSize, IsABIAccessible),
           ClangDecl(clangDecl) {
       (void)ClangDecl;
     }
 
+    void printForAbstractTypeLayoutInfo(
+        IRGenModule &IGM, llvm::raw_ostream &OS,
+        unsigned indentation) const override {
+      printRecordTypeInfoAbstractLayoutInfo(IGM, OS, indentation);
+    }
+
+    std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+    createSerializableHiddenTypeInfoRepresentation(
+        IRGenModule &) const override {
+      unsupportedSerializableHiddenTypeInfoRepresentation();
+    }
+
     void destroy(IRGenFunction &IGF, Address address, SILType T,
                  bool isOutlined) const override {
-      auto *destructor = getCXXDestructor(T);
-      // If the destructor is trivial, clang will assert when we call
-      // `emitCXXDestructorCall` so, just let Swift handle this destructor.
-      if (!destructor || destructor->isTrivial()) {
+      auto *cxxRecordDecl = dyn_cast<clang::CXXRecordDecl>(ClangDecl);
+      auto *destructor = cxxRecordDecl
+                             ? importer::findNonTrivialDestructor(cxxRecordDecl)
+                             : nullptr;
+      if (!destructor) {
         // If we didn't find a destructor to call, bail out to the parent
         // implementation.
         StructTypeInfoBase<AddressOnlyCXXClangRecordTypeInfo, FixedTypeInfo,
@@ -756,9 +1035,9 @@ namespace {
                             Address srcAddr, SILType T,
                             bool isOutlined) const override {
       if (auto copyConstructor = findCopyConstructor()) {
-        emitCopyWithCopyConstructor(IGF, T, copyConstructor,
-                                    srcAddr.getAddress(),
-                                    destAddr.getAddress());
+        emitCopyWithCopyOrMoveConstructor(IGF, T, copyConstructor,
+                                          srcAddr.getAddress(),
+                                          destAddr.getAddress());
         return;
       }
       StructTypeInfoBase<AddressOnlyCXXClangRecordTypeInfo, FixedTypeInfo,
@@ -769,11 +1048,16 @@ namespace {
 
     void assignWithCopy(IRGenFunction &IGF, Address destAddr, Address srcAddr,
                         SILType T, bool isOutlined) const override {
+      if (auto copyAssign =
+              lookupAssignmentOperator(IGF.IGM, /*isMove=*/false)) {
+        emitAssignmentOperatorCall(IGF, copyAssign, destAddr, srcAddr);
+        return;
+      }
       if (auto copyConstructor = findCopyConstructor()) {
         destroy(IGF, destAddr, T, isOutlined);
-        emitCopyWithCopyConstructor(IGF, T, copyConstructor,
-                                    srcAddr.getAddress(),
-                                    destAddr.getAddress());
+        emitCopyWithCopyOrMoveConstructor(IGF, T, copyConstructor,
+                                          srcAddr.getAddress(),
+                                          destAddr.getAddress());
         return;
       }
       StructTypeInfoBase<AddressOnlyCXXClangRecordTypeInfo, FixedTypeInfo,
@@ -785,17 +1069,15 @@ namespace {
                             SILType T, bool isOutlined,
                             bool zeroizeIfSensitive) const override {
       if (auto moveConstructor = findMoveConstructor()) {
-        emitCopyWithCopyConstructor(IGF, T, moveConstructor,
-                                    src.getAddress(),
-                                    dest.getAddress());
+        emitCopyWithCopyOrMoveConstructor(IGF, T, moveConstructor,
+                                          src.getAddress(), dest.getAddress());
         destroy(IGF, src, T, isOutlined);
         return;
       }
 
       if (auto copyConstructor = findCopyConstructor()) {
-        emitCopyWithCopyConstructor(IGF, T, copyConstructor,
-                                    src.getAddress(),
-                                    dest.getAddress());
+        emitCopyWithCopyOrMoveConstructor(IGF, T, copyConstructor,
+                                          src.getAddress(), dest.getAddress());
         destroy(IGF, src, T, isOutlined);
         return;
       }
@@ -807,20 +1089,25 @@ namespace {
 
     void assignWithTake(IRGenFunction &IGF, Address dest, Address src, SILType T,
                         bool isOutlined) const override {
+      if (auto moveOrCopyAssign =
+              lookupAssignmentOperator(IGF.IGM, /*isMove=*/true)) {
+        emitAssignmentOperatorCall(IGF, moveOrCopyAssign, dest, src);
+        destroy(IGF, src, T, isOutlined);
+        return;
+      }
+
       if (auto moveConstructor = findMoveConstructor()) {
         destroy(IGF, dest, T, isOutlined);
-        emitCopyWithCopyConstructor(IGF, T, moveConstructor,
-                                    src.getAddress(),
-                                    dest.getAddress());
+        emitCopyWithCopyOrMoveConstructor(IGF, T, moveConstructor,
+                                          src.getAddress(), dest.getAddress());
         destroy(IGF, src, T, isOutlined);
         return;
       }
 
       if (auto copyConstructor = findCopyConstructor()) {
         destroy(IGF, dest, T, isOutlined);
-        emitCopyWithCopyConstructor(IGF, T, copyConstructor,
-                                    src.getAddress(),
-                                    dest.getAddress());
+        emitCopyWithCopyOrMoveConstructor(IGF, T, copyConstructor,
+                                          src.getAddress(), dest.getAddress());
         destroy(IGF, src, T, isOutlined);
         return;
       }
@@ -866,6 +1153,27 @@ namespace {
                            isCopyable,
                            alwaysFixedSize, isABIAccessible)
     {}
+
+    LoadableStructTypeInfo(
+        ArrayRef<StructFieldInfo> fields, IRGenModule &IGM,
+        const SerializableLoadableStructTypeInfoRepresentation &representation)
+        : StructTypeInfoBase(StructTypeInfoKind::LoadableStructTypeInfo, fields,
+                             IGM, representation) {}
+
+    void printForAbstractTypeLayoutInfo(
+        IRGenModule &IGM, llvm::raw_ostream &OS,
+        unsigned indentation) const override {
+      printRecordTypeInfoAbstractLayoutInfo(IGM, OS, indentation);
+    }
+
+    std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+    createSerializableHiddenTypeInfoRepresentation(
+        IRGenModule &IGM) const override {
+      auto representation =
+          std::make_unique<SerializableLoadableStructTypeInfoRepresentation>();
+      populateSerializableHiddenTypeInfoRepresentation(IGM, *representation);
+      return representation;
+    }
 
     void addToAggLowering(IRGenModule &IGM, SwiftAggLowering &lowering,
                           Size offset) const override {
@@ -969,6 +1277,18 @@ namespace {
                            alwaysFixedSize, isABIAccessible)
     {}
 
+    void printForAbstractTypeLayoutInfo(
+        IRGenModule &IGM, llvm::raw_ostream &OS,
+        unsigned indentation) const override {
+      printRecordTypeInfoAbstractLayoutInfo(IGM, OS, indentation);
+    }
+
+    std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+    createSerializableHiddenTypeInfoRepresentation(
+        IRGenModule &) const override {
+      unsupportedSerializableHiddenTypeInfoRepresentation();
+    }
+
     TypeLayoutEntry
     *buildTypeLayoutEntry(IRGenModule &IGM,
                           SILType T,
@@ -1043,12 +1363,12 @@ namespace {
     SILType TheStruct;
   public:
     StructNonFixedOffsets(SILType type) : TheStruct(type) {
-      assert(TheStruct.getStructOrBoundGenericStruct());
+      assert(TheStruct.getStructDecl());
     }
 
     llvm::Value *getOffsetForIndex(IRGenFunction &IGF, unsigned index) override {
       auto &layout =
-          IGF.IGM.getMetadataLayout(TheStruct.getStructOrBoundGenericStruct());
+          IGF.IGM.getMetadataLayout(TheStruct.getStructDecl());
       auto offset = layout.getFieldOffset(
           IGF, layout.getDecl()->getStoredProperties()[index]);
       llvm::Value *metadata = IGF.emitTypeMetadataRefForLayout(TheStruct);
@@ -1060,7 +1380,7 @@ namespace {
     MemberAccessStrategy getFieldAccessStrategy(IRGenModule &IGM,
                                                 unsigned nonFixedIndex) {
       auto start =
-        IGM.getMetadataLayout(TheStruct.getStructOrBoundGenericStruct())
+        IGM.getMetadataLayout(TheStruct.getStructDecl())
           .getFieldOffsetVectorOffset();
 
       // FIXME: Handle resilience
@@ -1092,6 +1412,18 @@ namespace {
                            structAccessible) {
     }
 
+    void printForAbstractTypeLayoutInfo(
+        IRGenModule &IGM, llvm::raw_ostream &OS,
+        unsigned indentation) const override {
+      printRecordTypeInfoAbstractLayoutInfo(IGM, OS, indentation);
+    }
+
+    std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+    createSerializableHiddenTypeInfoRepresentation(
+        IRGenModule &) const override {
+      unsupportedSerializableHiddenTypeInfoRepresentation();
+    }
+
     TypeLayoutEntry
     *buildTypeLayoutEntry(IRGenModule &IGM,
                           SILType T,
@@ -1115,10 +1447,18 @@ namespace {
 
         // If we're an array, use the ArrayLayoutEntry.
         if (rawLayout->getArrayLikeTypeAndCount()) {
+          // Don't return yet as a deinit below could replace the
+          // array's destroy.
           auto countType = T.getRawLayoutSubstitutedCountType()->getCanonicalType();
-          return IGM.typeLayoutCache.getOrCreateArrayEntry(likeTypeLayout,
-                                                           loweredLikeType,
-                                                           countType);
+          likeTypeLayout = IGM.typeLayoutCache.getOrCreateArrayEntry(
+              likeTypeLayout, loweredLikeType, countType);
+        }
+
+        // If there's a deinit, use it to destroy instead of the like
+        // type's destroy
+        if (T.getStructDecl()->hasValueTypeDestructor()) {
+          return IGM.typeLayoutCache.getOrCreateAlignedGroupEntry(
+              {likeTypeLayout}, T, getBestKnownAlignment().getValue(), *this);
         }
 
         // Otherwise, this is just going to use the same layout entry as the
@@ -1318,6 +1658,11 @@ class ClangRecordLowering {
   Size NextOffset = Size(0);
   Size SubobjectAdjustment = Size(0);
   unsigned NextExplosionIndex = 0;
+  // Types that are trivial in C++ but are containing fields to reference types
+  // are not trivial in Swift, they cannot be copied using memcpy as we need to
+  // do the proper retain operations.
+  bool hasReferenceField = false;
+
 public:
   ClangRecordLowering(IRGenModule &IGM, StructDecl *swiftDecl,
                       const clang::RecordDecl *clangDecl,
@@ -1341,17 +1686,29 @@ public:
 
   const TypeInfo *createTypeInfo(llvm::StructType *llvmType) {
     llvmType->setBody(LLVMFields, /*packed*/ true);
-    if (SwiftType.getStructOrBoundGenericStruct()->isCxxNonTrivial()) {
+    if (SwiftType.getStructDecl()->isCxxNonTrivial()) {
       return AddressOnlyCXXClangRecordTypeInfo::create(
-          FieldInfos, llvmType, TotalStride, TotalAlignment, ClangDecl);
+          FieldInfos, llvmType, TotalStride, TotalAlignment,
+          (SwiftDecl && !SwiftDecl->canBeCopyable())
+            ? IsNotCopyable : IsCopyable,
+          ClangDecl);
     }
-    if (SwiftType.getStructOrBoundGenericStruct()->isNonTrivialPtrAuth()) {
+    if (SwiftType.getStructDecl()->isNonTrivialPtrAuth()) {
       return AddressOnlyPointerAuthRecordTypeInfo::create(
-          FieldInfos, llvmType, TotalStride, TotalAlignment, ClangDecl);
+          FieldInfos, llvmType, TotalStride, TotalAlignment,
+          (SwiftDecl && !SwiftDecl->canBeCopyable())
+            ? IsNotCopyable : IsCopyable,
+          ClangDecl);
     }
     return LoadableClangRecordTypeInfo::create(
-        FieldInfos, NextExplosionIndex, llvmType, TotalStride,
-        std::move(SpareBits), TotalAlignment, ClangDecl);
+        FieldInfos, IGM, NextExplosionIndex, llvmType, TotalStride,
+        std::move(SpareBits), TotalAlignment,
+        (SwiftDecl &&
+         (SwiftDecl->hasValueTypeDestructor() || hasReferenceField))
+            ? IsNotTriviallyDestroyable
+            : IsTriviallyDestroyable,
+        (SwiftDecl && !SwiftDecl->canBeCopyable()) ? IsNotCopyable : IsCopyable,
+        ClangDecl, hasReferenceField);
   }
 
 private:
@@ -1398,7 +1755,7 @@ private:
         // Collect all of the following bitfields.
         unsigned bitStart =
           layout.getFieldOffset(clangField->getFieldIndex());
-        unsigned bitEnd = bitStart + clangField->getBitWidthValue(ClangContext);
+        unsigned bitEnd = bitStart + clangField->getBitWidthValue();
 
         while (cfi != cfe && (*cfi)->isBitField()) {
           clangField = *cfi++;
@@ -1414,7 +1771,7 @@ private:
             bitStart = nextStart;
           }
 
-          bitEnd = nextStart + clangField->getBitWidthValue(ClangContext);
+          bitEnd = nextStart + clangField->getBitWidthValue();
         }
 
         addOpaqueBitField(bitStart, bitEnd);
@@ -1438,14 +1795,17 @@ private:
 
     assert(sfi == sfe && "more Swift fields than there were Clang fields?");
 
-    auto objectSize = isBaseSubobject ? layout.getDataSize() : layout.getSize();
+    auto objectSize =
+        isBaseSubobject ? layout.getNonVirtualSize() : layout.getSize();
     Size objectTotalStride = Size(objectSize.getQuantity());
     // Unless this is a base subobject of a C++ type, we do not take advantage
     // of tail padding, because that would prevent us from passing the address
     // of the object off to C, which is a pretty likely scenario for imported C
     // types.
     // In C++, fields of a derived class might get placed into tail padding of a
-    // base class, in which case we should not add extra padding here.
+    // base class, in which case we should not add extra padding here. A base
+    // subobject also does not contain its virtual bases, so only pad to its
+    // non-virtual size.
     assert(NextOffset <= SubobjectAdjustment + objectTotalStride);
     assert(SpareBits.size() <= SubobjectAdjustment.getValueInBits() +
                                    objectTotalStride.getValueInBits());
@@ -1476,6 +1836,17 @@ private:
           SwiftType.getFieldType(swiftField, IGM.getSILModule(),
                                  IGM.getMaximalTypeExpansionContext())));
       addField(swiftField, offset, fieldTI, isZeroSized);
+      auto fieldTy =
+          swiftField->getInterfaceType()->lookThroughSingleOptionalType();
+      if (fieldTy->isAnyClassReferenceType() &&
+          fieldTy->getReferenceCounting() != ReferenceCounting::None)
+        hasReferenceField = true;
+      else if (auto structDecl = fieldTy->getStructDecl();
+               structDecl && structDecl->hasClangNode() &&
+               getStructTypeInfoKind(fieldTI) ==
+                   StructTypeInfoKind::LoadableClangRecordTypeInfo)
+        if (fieldTI.as<LoadableClangRecordTypeInfo>().hasReferenceField())
+          hasReferenceField = true;
       return;
     }
 
@@ -1495,7 +1866,7 @@ private:
 
     // Round up to an even number of bytes.
     assert(bitBegin % 8 == 0);
-    Size offset = Size(bitBegin / 8);
+    Size offset = SubobjectAdjustment + Size(bitBegin / 8);
     Size byteLength = Size((bitEnd - bitBegin + 7) / 8);
 
     addOpaqueField(offset, byteLength);
@@ -1635,10 +2006,15 @@ const TypeInfo *irgen::getPhysicalStructFieldTypeInfo(IRGenModule &IGM,
 }
 
 void IRGenModule::emitStructDecl(StructDecl *st) {
-  if (!IRGen.hasLazyMetadata(st) &&
-      !st->getASTContext().LangOpts.hasFeature(Feature::Embedded)) {
+  bool isEmbedded = st->getASTContext().LangOpts.hasFeature(Feature::Embedded);
+  // In embedded mode, generic types are handled via specialization, not
+  // eagerly emitted here.
+  bool shouldEmit = !IRGen.hasLazyMetadata(st) &&
+                    !(isEmbedded && st->isGenericContext());
+  if (shouldEmit) {
     emitStructMetadata(*this, st);
-    emitFieldDescriptor(st);
+    if (!isEmbedded)
+      emitFieldDescriptor(st);
   }
 
   emitNestedTypeDecls(st->getMembers());
@@ -1683,6 +2059,18 @@ namespace {
       setSubclassKind((unsigned) StructTypeInfoKind::ResilientStructTypeInfo);
     }
 
+    void printForAbstractTypeLayoutInfo(
+        IRGenModule &IGM, llvm::raw_ostream &OS,
+        unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this);
+    }
+
+    std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+    createSerializableHiddenTypeInfoRepresentation(
+        IRGenModule &) const override {
+      unsupportedSerializableHiddenTypeInfoRepresentation();
+    }
+
     TypeLayoutEntry
     *buildTypeLayoutEntry(IRGenModule &IGM,
                           SILType T,
@@ -1690,7 +2078,62 @@ namespace {
       return IGM.typeLayoutCache.getOrCreateResilientEntry(T);
     }
   };
+
+  static const TypeInfo &
+  createRecordFieldTypeInfoFromSerializableRepresentation(
+      IRGenModule &IGM,
+      const SerializableRecordFieldRepresentation &field) {
+    if (field.type) {
+      auto loweredType = IGM.getLoweredType(field.type->getCanonicalType());
+      return IGM.getTypeInfo(loweredType);
+    }
+    if (!field.typeInfo)
+      llvm::report_fatal_error(
+          "serialized record field has no TypeInfo representation");
+    return IGM.adoptTypeInfo(
+        createTypeInfoFromSerializableRepresentation(IGM, *field.typeInfo));
+  }
+
+  template <typename FieldInfo>
+  static void createRecordFieldsFromSerializableRepresentation(
+      IRGenModule &IGM,
+      const SerializableLoadableRecordTypeInfoRepresentation &representation,
+      SmallVectorImpl<FieldInfo> &fields) {
+    fields.reserve(representation.fields.size());
+    for (const auto &field : representation.fields) {
+      const auto &fieldTypeInfo =
+          createRecordFieldTypeInfoFromSerializableRepresentation(IGM, field);
+      auto layout = ElementLayout::getFromSerializedStorage(
+          fieldTypeInfo, field.layout);
+      fields.emplace_back(nullptr, layout, field.storage.Begin,
+                          field.storage.End);
+    }
+  }
+
 } // end anonymous namespace
+
+std::unique_ptr<TypeInfo>
+swift::irgen::createLoadableStructTypeInfoFromSerializableRepresentation(
+    IRGenModule &IGM,
+    const SerializableLoadableStructTypeInfoRepresentation &representation) {
+  SmallVector<StructFieldInfo, 8> fields;
+  createRecordFieldsFromSerializableRepresentation(IGM, representation,
+                                                   fields);
+  return std::unique_ptr<TypeInfo>(
+      LoadableStructTypeInfo::create(fields, IGM, representation));
+}
+
+std::unique_ptr<TypeInfo>
+swift::irgen::createLoadableClangRecordTypeInfoFromSerializableRepresentation(
+    IRGenModule &IGM,
+    const SerializableLoadableClangRecordTypeInfoRepresentation
+        &representation) {
+  SmallVector<ClangFieldInfo, 8> fields;
+  createRecordFieldsFromSerializableRepresentation(IGM, representation,
+                                                   fields);
+  return std::unique_ptr<TypeInfo>(
+      LoadableClangRecordTypeInfo::create(fields, IGM, representation));
+}
 
 const TypeInfo *
 TypeConverter::convertResilientStruct(IsCopyable_t copyable,
@@ -1708,9 +2151,9 @@ const TypeInfo *TypeConverter::convertStructType(TypeBase *key, CanType type,
   // Treat infinitely-sized types as resilient as well, since they can never
   // be concretized.
   if (IGM.isResilient(D, ResilienceExpansion::Maximal)
-      || IGM.getSILTypes().getTypeLowering(SILType::getPrimitiveAddressType(type),
-                                            TypeExpansionContext::minimal())
-            .getRecursiveProperties().isInfinite()) {
+      || IGM.getSILTypes().getTypeProperties(SILType::getPrimitiveAddressType(type),
+                                             TypeExpansionContext::minimal())
+            .isInfinite()) {
     auto copyable = !D->canBeCopyable()
       ? IsNotCopyable : IsCopyable;
     auto structAccessible =

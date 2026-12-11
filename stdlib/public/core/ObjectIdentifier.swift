@@ -12,13 +12,14 @@
 
 #if !$Embedded
 
-/// A unique identifier for a class instance or metatype.
+/// A unique identifier for a class instance, actor instance, or metatype.
 ///
-/// This unique identifier is only valid for comparisons during the lifetime
+/// This unique identifier is valid for comparisons only during the lifetime
 /// of the instance.
 ///
-/// In Swift, only class instances and metatypes have unique identities. There
-/// is no notion of identity for structs, enums, functions, or tuples.
+/// In Swift, only instances of classes, instances of actors, and metatypes
+/// have unique identities. There's no notion of identity for structures,
+/// enumerations, functions, or tuples.
 @frozen // trivial-implementation
 public struct ObjectIdentifier: Sendable {
   @usableFromInline // trivial-implementation
@@ -61,7 +62,7 @@ public struct ObjectIdentifier: Sendable {
   ///
   /// - Parameters:
   ///   - x: A metatype.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public init(_ x: any (~Copyable & ~Escapable).Type) {
     self._value = unsafe unsafeBitCast(x, to: Builtin.RawPointer.self)
   }
@@ -103,6 +104,11 @@ extension ObjectIdentifier: CustomDebugStringConvertible {
 }
 
 extension ObjectIdentifier: Equatable {
+  /// Returns a Boolean value that indicates whether two values are equal.
+  ///
+  /// - Parameters:
+  ///   - x: A value to compare.
+  ///   - y: Another value to compare.
   @inlinable // trivial-implementation
   public static func == (x: ObjectIdentifier, y: ObjectIdentifier) -> Bool {
     return Bool(Builtin.cmp_eq_RawPointer(x._value, y._value))
@@ -127,7 +133,7 @@ extension ObjectIdentifier: Hashable {
     hasher.combine(Int(Builtin.ptrtoint_Word(_value)))
   }
 
-  @_alwaysEmitIntoClient // For back deployment
+  @export(implementation) // For back deployment
   public func _rawHashValue(seed: Int) -> Int {
     Int(Builtin.ptrtoint_Word(_value))._rawHashValue(seed: seed)
   }
@@ -150,3 +156,5 @@ extension Int {
     self.init(bitPattern: UInt(bitPattern: objectID))
   }
 }
+
+extension ObjectIdentifier: ConvertibleToBytes {}

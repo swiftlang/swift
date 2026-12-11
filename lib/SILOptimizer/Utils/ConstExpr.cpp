@@ -14,25 +14,19 @@
 
 #include "swift/SILOptimizer/Utils/ConstExpr.h"
 #include "swift/AST/Builtins.h"
-#include "swift/AST/ProtocolConformance.h"
 #include "swift/AST/SemanticAttrs.h"
 #include "swift/AST/SubstitutionMap.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/Defer.h"
 #include "swift/Basic/NullablePtr.h"
 #include "swift/Demangling/Demangle.h"
 #include "swift/SIL/ApplySite.h"
 #include "swift/SIL/DynamicCasts.h"
 #include "swift/SIL/FormalLinkage.h"
 #include "swift/SIL/InstructionUtils.h"
-#include "swift/SIL/SILBuilder.h"
 #include "swift/SIL/SILConstants.h"
 #include "swift/SIL/SILInstruction.h"
 #include "swift/SIL/TerminatorUtils.h"
 #include "swift/SILOptimizer/Utils/Devirtualize.h"
 #include "swift/Serialization/SerializedSILLoader.h"
-#include "llvm/ADT/PointerEmbeddedInt.h"
-#include "llvm/Support/TrailingObjects.h"
 
 using namespace swift;
 
@@ -103,6 +97,7 @@ static bool isReadOnlyFunction(WellKnownFunction function) {
   case WellKnownFunction::DebugPrint:
     return false;
   }
+  llvm_unreachable("covered switch");
 }
 
 /// Helper function for creating UnknownReason without a payload.
@@ -208,8 +203,38 @@ SymbolicValue ConstExprFunctionState::computeConstantValue(SILValue value) {
     if (!val.isConstant()) {
       return val;
     }
+    if (val.getKind() == SymbolicValue::Array) {
+      // Extracting some internal members of Array.
+      // This code pattern appears for Array literal initialization:
+      //   %buffer = struct_extract %array
+      //   %element0 = ref_tail_addr %buffer
+      return val;
+    }
     assert(val.getKind() == SymbolicValue::Aggregate);
     return val.getAggregateMembers()[sei->getFieldIndex()];
+  }
+
+  if (auto *urc = dyn_cast<UncheckedRefCastInst>(value)) {
+    auto val = getConstantValue(urc->getOperand());
+    if (val.getKind() == SymbolicValue::Array) {
+      // Casting the array buffer for Array literal initialization:
+      //   %b1 = struct_extract %array
+      //   %buffer = unchecked_ref_cast %b1 to __ContiguousArrayStorageBase
+      //   %element0 = ref_tail_addr %buffer
+      return val;
+    }
+    return getUnknown(evaluator, value, UnknownReason::UnsupportedInstruction);
+  }
+
+  if (auto *rta = dyn_cast<RefTailAddrInst>(value)) {
+    auto val = getConstantValue(rta->getOperand());
+    if (val.getKind() == SymbolicValue::Array) {
+      // Projecting the elements base address from an Array buffer:
+      //   %buffer = struct_extract %array
+      //   %element0 = ref_tail_addr %buffer
+      return val.getAddressOfArrayElement(evaluator.getAllocator(), 0);
+    }
+    return getUnknown(evaluator, value, UnknownReason::UnsupportedInstruction);
   }
 
   // If this is an unchecked_enum_data from a fragile type, then we can return
@@ -298,7 +323,7 @@ SymbolicValue ConstExprFunctionState::computeConstantValue(SILValue value) {
   // Try to resolve a witness method against our known conformances.
   if (auto *wmi = dyn_cast<WitnessMethodInst>(value)) {
     auto conf = substitutionMap.lookupConformance(
-        wmi->getLookupType()->mapTypeOutOfContext()->getCanonicalType(),
+        wmi->getLookupType()->mapTypeOutOfEnvironment()->getCanonicalType(),
         wmi->getConformance().getProtocol());
     if (conf.isInvalid())
       return getUnknown(evaluator, value,
@@ -331,8 +356,8 @@ SymbolicValue ConstExprFunctionState::computeConstantValue(SILValue value) {
   }
 
   // This one returns the address of its enum payload.
-  if (auto *dai = dyn_cast<UncheckedTakeEnumDataAddrInst>(value)) {
-    auto enumVal = getConstAddrAndLoadResult(dai->getOperand());
+  if (auto *dai = dyn_cast<UncheckedEnumDataAddrInstBase>(value)) {
+    auto enumVal = getConstAddrAndLoadResult(dai->getEnum());
     if (!enumVal.isConstant())
       return enumVal;
     return createMemoryObject(value, enumVal.getEnumPayloadValue());
@@ -425,6 +450,9 @@ ConstExprFunctionState::computeConstantValueBuiltin(BuiltinInst *inst) {
       break;
     case BuiltinValueKind::AssertConf:
       return SymbolicValue::getInteger(evaluator.getAssertConfig(), 32);
+    case BuiltinValueKind::InfiniteLoopTrueCondition:
+      return getUnknown(evaluator, SILValue(inst),
+                        UnknownReason::Loop);
     }
   }
 
@@ -718,7 +746,7 @@ extractStringOrStaticStringValue(SymbolicValue stringValue) {
 /// If the specified type is a Swift.Array of some element type, then return the
 /// element type.  Otherwise, return a null Type.
 static Type getArrayElementType(Type ty) {
-  if (auto bgst = ty->getAs<BoundGenericStructType>())
+  if (auto bgst = ty->getAs<StructType>())
     if (bgst->isArray())
       return bgst->getGenericArgs()[0];
   return Type();
@@ -1143,7 +1171,7 @@ ConstExprFunctionState::computeCallResult(ApplyInst *apply) {
                  ->getSelfInstanceType(
                      callee->getModule(),
                      apply->getFunction()->getTypeExpansionContext())
-                 ->getClassOrBoundGenericClass() &&
+                 ->getClassDecl() &&
              "class methods are not supported");
   if (calleeFnType->getInvocationGenericSignature()) {
     // Get the substitution map of the call.  This maps from the callee's space
@@ -1210,6 +1238,13 @@ SymbolicValue ConstExprFunctionState::getConstantValue(SILValue value) {
   auto it = calculatedValues.find(value);
   if (it != calculatedValues.end())
     return it->second;
+
+  // SILUndef represents an undefined value (e.g. an uninitialized slot). Return
+  // a non-fatal "unknown" value so that aggregate constructions (struct, tuple)
+  // that include undef operands can proceed with partially-known results.
+  if (isa<SILUndef>(value))
+    return getUnknown(evaluator, value,
+                      UnknownReason::ReturnedByUnevaluatedInstruction);
 
   if (!recursivelyComputeValueIfNotInState) {
     return getUnknown(evaluator, value, UnknownReason::UntrackedSILValue);
@@ -1323,7 +1358,7 @@ ConstExprFunctionState::initializeAddressFromSingleWriter(SILValue addr) {
     // Ignore markers, loads, and other things that aren't stores to this stack
     // value.
     if (isa<LoadInst>(user) || isa<DeallocStackInst>(user) ||
-        isa<DestroyAddrInst>(user) || DebugValueInst::hasAddrVal(user))
+        isa<DestroyAddrInst>(user) || isa<DebugValueInst>(user))
       continue;
 
     // TODO: Allow BeginAccess/EndAccess users.
@@ -1645,7 +1680,8 @@ ConstExprFunctionState::evaluateFlowSensitive(SILInstruction *inst) {
       isa<ReleaseValueInst>(inst) || isa<StrongRetainInst>(inst) ||
       isa<StrongReleaseInst>(inst) || isa<DestroyValueInst>(inst) ||
       isa<EndBorrowInst>(inst) || isa<DebugStepInst>(inst) ||
-      isa<ExtendLifetimeInst>(inst) ||
+      isa<ExtendLifetimeInst>(inst) || isa<EndLifetimeInst>(inst) ||
+      isa<EndFormalScopeInst>(inst) ||
       // Skip instrumentation
       isInstrumentation(inst))
     return std::nullopt;
@@ -1656,7 +1692,7 @@ ConstExprFunctionState::evaluateFlowSensitive(SILInstruction *inst) {
     // If a struct with no stored properties is created, no initialization is
     // needed. Hence, create a empty aggregate as the initial value.
     CanType structType = asi->getElementType().getASTType();
-    StructDecl *structDecl = structType.getStructOrBoundGenericStruct();
+    StructDecl *structDecl = structType.getStructDecl();
 
     if (structDecl && structDecl->getStoredProperties().empty()) {
       createMemoryObject(asi, SymbolicValue::getAggregate(

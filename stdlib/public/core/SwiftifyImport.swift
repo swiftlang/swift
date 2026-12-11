@@ -27,9 +27,21 @@ public enum _SwiftifyInfo {
     /// Corresponds to the C `__sized_by(size)` attribute.
     /// Parameter pointer: index of pointer in function parameter list. Must be of type
     /// `Unsafe[Mutable]RawPointer[?]`, i.e. not an `UnsafePointer<T>`.
-    /// Parameter count: string containing valid Swift syntax containing the size of the buffer,
+    /// Parameter size: string containing valid Swift syntax containing the size of the buffer,
     /// in bytes.
     case sizedBy(pointer: _SwiftifyExpr, size: String)
+    /// Corresponds to the C `__counted_by_or_null(count)` attribute.
+    /// Parameter pointer: index of pointer in function parameter list. Must be of type
+    /// `Unsafe[Mutable]Pointer<T>[?]`, i.e. not an `UnsafeRawPointer`.
+    /// Parameter count: string containing valid Swift syntax containing the number of elements in
+    /// the buffer.
+    case countedByOrNull(pointer: _SwiftifyExpr, count: String)
+    /// Corresponds to the C `__sized_by_or_null(size)` attribute.
+    /// Parameter pointer: index of pointer in function parameter list. Must be of type
+    /// `Unsafe[Mutable]RawPointer[?]`, i.e. not an `UnsafePointer<T>`.
+    /// Parameter size: string containing valid Swift syntax containing the size of the buffer,
+    /// in bytes.
+    case sizedByOrNull(pointer: _SwiftifyExpr, size: String)
     /// Corresponds to the C `__ended_by(end)` attribute.
     /// Parameter start: index of pointer in function parameter list.
     /// Parameter end: index of pointer in function parameter list, pointing one past the end of
@@ -43,6 +55,13 @@ public enum _SwiftifyInfo {
     /// Can express lifetime dependencies between inputs and outputs of a function.
     /// 'dependsOn' is the input on which the output 'pointer' depends.
     case lifetimeDependence(dependsOn: _SwiftifyExpr, pointer: _SwiftifyExpr, type: _DependenceType)
+    /// Corresponds to a C++ lvalue reference type, imported as `Unsafe[Mutable]Pointer<T>`.
+    /// The pointer is known to be non-null and to point to a single element. Combined with a
+    /// `lifetimeDependence` on the same value, the wrapper exposes it as
+    /// `Ref<MutableCell<T>>` (or `Ref<Cell<T>>` for `const` references).
+    /// Currently only supported for `.return`.
+    /// Parameter pointer: the value with reference type.
+    case reference(pointer: _SwiftifyExpr)
 }
 
 /// Generates a safe wrapper for function with Unsafe[Mutable][Raw]Pointer[?] or std::span arguments.
@@ -58,12 +77,48 @@ public enum _SwiftifyInfo {
 ///
 /// Parameter paramInfo: information about how the function uses the pointer passed to it. The
 /// safety of the generated wrapper function depends on this info being extensive and accurate.
+/// Parameter nullableAsEmptySpan: when `true`, a `_Nullable` pointer annotated with
+/// `countedBy`/`sizedBy` is exposed as a non-Optional `Span`/`UnsafeBufferPointer` in the
+/// wrapper, with a runtime assertion that a returned null pointer only occurs when the count is
+/// 0. When `false`, the wrapper instead exposes `Span?`/`UnsafeBufferPointer?`, preserving source
+/// stability for projects that adopted the original `SafeInteropWrappers` experimental feature.
+/// Parameter refAvailability: availability of `Ref` and `Cell`/`MutableCell`, applied to wrappers
+/// returning a `Ref`. When passed, a lifetime-dependent `std::span` or `countedBy`/
+/// `countedByOrNull` return value is exposed as `Span<MutableCell<T>>` (or `Span<Cell<T>>` for
+/// `const` elements), and this availability is applied to the wrapper. An empty string adds no
+/// availability attribute.
 #if hasFeature(Macros)
 @attached(peer, names: overloaded)
 public macro _SwiftifyImport(_ paramInfo: _SwiftifyInfo...,
                              spanAvailability: String? = nil,
-                             typeMappings: [String: String] = [:]) =
+                             typeMappings: [String: String] = [:],
+                             nullableAsEmptySpan: Bool = false,
+                             refAvailability: String? = nil) =
     #externalMacro(module: "SwiftMacros", type: "SwiftifyImportMacro")
+#endif
+
+/// Allows annotating pointer parameters in a protocol method using the `@_SwiftifyImportProtocol` macro.
+///
+/// This is not marked @available, because _SwiftifyImportProtocolMethod is available for any target.
+/// Instances of _SwiftifyProtocolMethodInfo should ONLY be passed as arguments directly to
+/// _SwiftifyImportProtocolMethod, so they should not affect linkage since there are never any instances
+/// at runtime.
+public enum _SwiftifyProtocolMethodInfo {
+  case method(signature: String, paramInfo: [_SwiftifyInfo])
+}
+
+/// Like _SwiftifyImport, but since protocols cannot contain function implementations they need to
+/// be placed in a separate extension instead. Unlike _SwiftifyImport, which applies to a single
+/// function, this macro supports feeding info about multiple methods and generating safe overloads
+/// for all of them at once.
+#if hasFeature(Macros)
+  @attached(extension, names: arbitrary)
+  public macro _SwiftifyImportProtocol(
+    _ methodInfo: _SwiftifyProtocolMethodInfo...,
+    spanAvailability: String? = nil,
+    typeMappings: [String: String] = [:]
+  ) =
+    #externalMacro(module: "SwiftMacros", type: "SwiftifyImportProtocolMacro")
 #endif
 
 /// Unsafely discard any lifetime dependency on the `dependent` argument. Return
@@ -73,9 +128,9 @@ public macro _SwiftifyImport(_ paramInfo: _SwiftifyInfo...,
 /// This mimics the stdlib definition. It is public for use with import macros.
 @unsafe
 @_unsafeNonescapableResult
-@_alwaysEmitIntoClient
+@export(implementation)
 @_transparent
-@lifetime(borrow source)
+@_lifetime(borrow source)
 public func _swiftifyOverrideLifetime<
   T: ~Copyable & ~Escapable, U: ~Copyable & ~Escapable
 >(
@@ -93,9 +148,9 @@ public func _swiftifyOverrideLifetime<
 /// This mimics the stdlib definition. It is public for use with import macros.
 @unsafe
 @_unsafeNonescapableResult
-@_alwaysEmitIntoClient
+@export(implementation)
 @_transparent
-@lifetime(copy source)
+@_lifetime(copy source)
 public func _swiftifyOverrideLifetime<
   T: ~Copyable & ~Escapable, U: ~Copyable & ~Escapable
 >(

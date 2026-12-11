@@ -391,9 +391,8 @@ extension UnsafeRawPointer {
   ///     pointer argument is valid only for the duration of the closure's
   ///     execution. If `body` has a return value, that value is also used as
   ///     the return value for the `withMemoryRebound(to:capacity:_:)` method.
-  ///   - pointer: The pointer temporarily bound to `T`.
   /// - Returns: The return value, if any, of the `body` closure parameter.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func withMemoryRebound<T: ~Copyable, E: Error, Result: ~Copyable>(
     to type: T.Type,
     capacity count: Int,
@@ -441,8 +440,10 @@ extension UnsafeRawPointer {
   /// - Returns: A new instance of type `T`, read from the raw bytes at
   ///   `offset`. The returned instance is memory-managed and unassociated
   ///   with the value in the memory referenced by this pointer.
-  @inlinable
-  public func load<T>(
+  @_transparent
+  @_preInverseGenerics
+  @_lifetime(borrow self)
+  public func load<T: ~Escapable>(
     fromByteOffset offset: Int = 0,
     as type: T.Type
   ) -> T {
@@ -486,9 +487,10 @@ extension UnsafeRawPointer {
   /// - Returns: A new instance of type `T`, read from the raw bytes at
   ///   `offset`. The returned instance isn't associated
   ///   with the value in the range of memory referenced by this pointer.
-  @inlinable
-  @_alwaysEmitIntoClient
-  public func loadUnaligned<T: BitwiseCopyable>(
+  @_transparent
+  @export(implementation)
+  @_lifetime(borrow self)
+  public func loadUnaligned<T: BitwiseCopyable & ~Escapable>(
     fromByteOffset offset: Int = 0,
     as type: T.Type
   ) -> T {
@@ -517,8 +519,7 @@ extension UnsafeRawPointer {
   /// - Returns: A new instance of type `T`, read from the raw bytes at
   ///   `offset`. The returned instance isn't associated
   ///   with the value in the range of memory referenced by this pointer.
-  @inlinable
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func loadUnaligned<T>(
     fromByteOffset offset: Int = 0,
     as type: T.Type
@@ -557,9 +558,8 @@ extension UnsafeRawPointer {
   /// - Parameters:
   ///   - type: the type to be stored at the returned address.
   /// - Returns: a pointer properly aligned to store a value of type `T`.
-  @inlinable
-  @_alwaysEmitIntoClient
-  public func alignedUp<T: ~Copyable>(for type: T.Type) -> Self {
+  @export(implementation)
+  public func alignedUp<T: ~Copyable & ~Escapable>(for type: T.Type) -> Self {
     let mask = UInt(Builtin.alignof(T.self)) &- 1
     let bits = (UInt(Builtin.ptrtoint_Word(_rawValue)) &+ mask) & ~mask
     _debugPrecondition(bits != 0, "Overflow in pointer arithmetic")
@@ -575,9 +575,8 @@ extension UnsafeRawPointer {
   /// - Parameters:
   ///   - type: the type to be stored at the returned address.
   /// - Returns: a pointer properly aligned to store a value of type `T`.
-  @inlinable
-  @_alwaysEmitIntoClient
-  public func alignedDown<T: ~Copyable>(for type: T.Type) -> Self {
+  @export(implementation)
+  public func alignedDown<T: ~Copyable & ~Escapable>(for type: T.Type) -> Self {
     let mask = UInt(Builtin.alignof(T.self)) &- 1
     let bits = UInt(Builtin.ptrtoint_Word(_rawValue)) & ~mask
     _debugPrecondition(bits != 0, "Overflow in pointer arithmetic")
@@ -593,8 +592,7 @@ extension UnsafeRawPointer {
   ///   - alignment: the alignment of the returned pointer, in bytes.
   ///     `alignment` must be a whole power of 2.
   /// - Returns: a pointer aligned to `alignment`.
-  @inlinable
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func alignedUp(toMultipleOf alignment: Int) -> Self {
     let mask = UInt(alignment._builtinWordValue) &- 1
     _debugPrecondition(
@@ -616,8 +614,7 @@ extension UnsafeRawPointer {
   ///   - alignment: the alignment of the returned pointer, in bytes.
   ///     `alignment` must be a whole power of 2.
   /// - Returns: a pointer aligned to `alignment`.
-  @inlinable
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func alignedDown(toMultipleOf alignment: Int) -> Self {
     let mask = UInt(alignment._builtinWordValue) &- 1
     _debugPrecondition(
@@ -1008,9 +1005,8 @@ extension UnsafeMutableRawPointer {
   ///     pointer argument is valid only for the duration of the closure's
   ///     execution. If `body` has a return value, that value is also used as
   ///     the return value for the `withMemoryRebound(to:capacity:_:)` method.
-  ///   - pointer: The pointer temporarily bound to `T`.
   /// - Returns: The return value, if any, of the `body` closure parameter.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func withMemoryRebound<T: ~Copyable, E: Error, Result: ~Copyable>(
     to type: T.Type,
     capacity count: Int,
@@ -1074,7 +1070,7 @@ extension UnsafeMutableRawPointer {
   ///   - value: The value used to initialize this memory.
   /// - Returns: A typed pointer to the memory referenced by this raw pointer.
   @discardableResult
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func initializeMemory<T: ~Copyable>(
     as type: T.Type, to value: consuming T
   ) -> UnsafeMutablePointer<T> {
@@ -1280,8 +1276,10 @@ extension UnsafeMutableRawPointer {
   /// - Returns: A new instance of type `T`, read from the raw bytes at
   ///   `offset`. The returned instance is memory-managed and unassociated
   ///   with the value in the memory referenced by this pointer.
-  @inlinable
-  public func load<T>(
+  @_transparent
+  @_preInverseGenerics
+  @_lifetime(borrow self)
+  public func load<T: ~Escapable>(
     fromByteOffset offset: Int = 0,
     as type: T.Type
   ) -> T {
@@ -1326,9 +1324,10 @@ extension UnsafeMutableRawPointer {
   /// - Returns: A new instance of type `T`, read from the raw bytes at
   ///   `offset`. The returned instance isn't associated
   ///   with the value in the range of memory referenced by this pointer.
-  @inlinable
-  @_alwaysEmitIntoClient
-  public func loadUnaligned<T: BitwiseCopyable>(
+  @_transparent
+  @export(implementation)
+  @_lifetime(borrow self)
+  public func loadUnaligned<T: BitwiseCopyable & ~Escapable>(
     fromByteOffset offset: Int = 0,
     as type: T.Type
   ) -> T {
@@ -1357,8 +1356,7 @@ extension UnsafeMutableRawPointer {
   /// - Returns: A new instance of type `T`, read from the raw bytes at
   ///   `offset`. The returned instance isn't associated
   ///   with the value in the range of memory referenced by this pointer.
-  @inlinable
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func loadUnaligned<T>(
     fromByteOffset offset: Int = 0,
     as type: T.Type
@@ -1414,12 +1412,13 @@ extension UnsafeMutableRawPointer {
   ///   - offset: The offset from this pointer, in bytes. `offset` must be
   ///     nonnegative. The default is zero.
   ///   - type: The type of `value`.
-  @inlinable
-  @_alwaysEmitIntoClient
-  public func storeBytes<T: BitwiseCopyable>(
+  @_transparent
+  @export(implementation)
+  public func storeBytes<T: BitwiseCopyable & ~Escapable>(
     of value: T, toByteOffset offset: Int = 0, as type: T.Type
   ) {
-    unsafe Builtin.storeRaw(value, (self + offset)._rawValue)
+    let immortalValue = unsafe _overrideLifetime(value, borrowing: ())
+    unsafe Builtin.storeRaw(immortalValue, (self + offset)._rawValue)
   }
 
   /// Stores the given value's bytes into raw memory at the specified offset.
@@ -1457,8 +1456,8 @@ extension UnsafeMutableRawPointer {
   ///   - offset: The offset from this pointer, in bytes. `offset` must be
   ///     nonnegative. The default is zero.
   ///   - type: The type of `value`.
-  @inlinable
-  @_alwaysEmitIntoClient
+  @_transparent
+  @export(implementation)
   // This custom silgen name is chosen to not interfere with the old ABI
   @_silgen_name("_swift_se0349_UnsafeMutableRawPointer_storeBytes")
   public func storeBytes<T>(
@@ -1469,8 +1468,7 @@ extension UnsafeMutableRawPointer {
       "storeBytes only supports storing the bytes of BitwiseCopyable types."
     )
 
-    unsafe withUnsafePointer(to: value) { source in
-      // FIXME: to be replaced by _memcpy when conversions are implemented.
+    withUnsafePointer(to: value) { source in
       unsafe Builtin.int_memcpy_RawPointer_RawPointer_Int64(
         (self + offset)._rawValue,
         source._rawValue,
@@ -1495,7 +1493,7 @@ extension UnsafeMutableRawPointer {
   }
 
   // This is the implementation of `storeBytes` from SwiftStdlib 5.6
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal func _legacy_se0349_storeBytes_internal<T>(
     of value: T, toByteOffset offset: Int = 0, as type: T.Type
   ) {
@@ -1504,7 +1502,7 @@ extension UnsafeMutableRawPointer {
       "storeBytes to misaligned raw pointer")
 
     var temp = value
-    unsafe withUnsafeMutablePointer(to: &temp) { source in
+    withUnsafeMutablePointer(to: &temp) { source in
       let rawSrc = UnsafeMutableRawPointer(source)._rawValue
       // FIXME: to be replaced by _memcpy when conversions are implemented.
       unsafe Builtin.int_memcpy_RawPointer_RawPointer_Int64(
@@ -1561,9 +1559,8 @@ extension UnsafeMutableRawPointer {
   /// - Parameters:
   ///   - type: the type to be stored at the returned address.
   /// - Returns: a pointer properly aligned to store a value of type `T`.
-  @inlinable
-  @_alwaysEmitIntoClient
-  public func alignedUp<T: ~Copyable>(for type: T.Type) -> Self {
+  @export(implementation)
+  public func alignedUp<T: ~Copyable & ~Escapable>(for type: T.Type) -> Self {
     let mask = UInt(Builtin.alignof(T.self)) &- 1
     let bits = (UInt(Builtin.ptrtoint_Word(_rawValue)) &+ mask) & ~mask
     _debugPrecondition(bits != 0, "Overflow in pointer arithmetic")
@@ -1579,9 +1576,8 @@ extension UnsafeMutableRawPointer {
   /// - Parameters:
   ///   - type: the type to be stored at the returned address.
   /// - Returns: a pointer properly aligned to store a value of type `T`.
-  @inlinable
-  @_alwaysEmitIntoClient
-  public func alignedDown<T: ~Copyable>(for type: T.Type) -> Self {
+  @export(implementation)
+  public func alignedDown<T: ~Copyable & ~Escapable>(for type: T.Type) -> Self {
     let mask = UInt(Builtin.alignof(T.self)) &- 1
     let bits = UInt(Builtin.ptrtoint_Word(_rawValue)) & ~mask
     _debugPrecondition(bits != 0, "Overflow in pointer arithmetic")
@@ -1597,8 +1593,7 @@ extension UnsafeMutableRawPointer {
   ///   - alignment: the alignment of the returned pointer, in bytes.
   ///     `alignment` must be a whole power of 2.
   /// - Returns: a pointer aligned to `alignment`.
-  @inlinable
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func alignedUp(toMultipleOf alignment: Int) -> Self {
     let mask = UInt(alignment._builtinWordValue) &- 1
     _debugPrecondition(
@@ -1620,8 +1615,7 @@ extension UnsafeMutableRawPointer {
   ///   - alignment: the alignment of the returned pointer, in bytes.
   ///     `alignment` must be a whole power of 2.
   /// - Returns: a pointer aligned to `alignment`.
-  @inlinable
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func alignedDown(toMultipleOf alignment: Int) -> Self {
     let mask = UInt(alignment._builtinWordValue) &- 1
     _debugPrecondition(
@@ -1661,3 +1655,6 @@ extension OpaquePointer {
     unsafe self._rawValue = unwrapped._rawValue
   }
 }
+
+extension UnsafeRawPointer: ConvertibleToBytes {}
+extension UnsafeMutableRawPointer: ConvertibleToBytes {}

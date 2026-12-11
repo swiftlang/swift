@@ -146,8 +146,8 @@
 
 #include "swift/Basic/Debug.h"
 #include "swift/Basic/LLVM.h"
-#include "swift/SIL/PrunedLiveness.h"
 #include "swift/SIL/OwnershipUseVisitor.h"
+#include "swift/SIL/PrunedLiveness.h"
 #include "swift/SIL/SILArgument.h"
 #include "swift/SIL/SILBasicBlock.h"
 #include "swift/SIL/SILInstruction.h"
@@ -246,8 +246,7 @@ public:
 public:
   InteriorLiveness(SILValue def): OSSALiveness(def) {}
 
-  void compute(const DominanceInfo *domInfo,
-               InnerScopeHandlerRef handleInnerScope = InnerScopeHandlerRef());
+  void compute(InnerScopeHandlerRef handleInnerScope = InnerScopeHandlerRef());
 
   /// Compute the boundary from the blocks discovered during liveness analysis.
   void computeBoundary(PrunedLivenessBoundary &boundary) const {

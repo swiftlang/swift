@@ -1,6 +1,5 @@
 // RUN: %target-sil-opt -sil-print-types -enforce-exclusivity=none -enable-sil-verify-all %s -redundant-load-elimination | %FileCheck %s
 
-// REQUIRES: swift_in_compiler
 
 // Declare this SIL to be canonical because some tests break raw SIL
 // conventions. e.g. address-type block args. -enforce-exclusivity=none is also
@@ -222,10 +221,13 @@ bb1:
   %5 = load %3 : $*A
   %6 = load %3 : $*A
   store %2 to %3 : $*A
-  cond_br undef, bb1, bb2
+  cond_br undef, bb_crit1, bb2
 
 bb2:
   return %5 : $A
+
+bb_crit1:
+  br bb1
 }
 
 // CHECK-LABEL: sil @test_read_dependence_allows_forwarding_multi_bb_1 : $@convention(thin) (@inout A, A) -> A {
@@ -252,10 +254,13 @@ bb1:
   // longer be needed.
   %6 = load %0 : $*A
   store %1 to %0 : $*A
-  cond_br undef, bb1, bb2
+  cond_br undef, bb_crit2, bb2
 
 bb2:
   return %5 : $A
+
+bb_crit2:
+  br bb1
 }
 
 // DISABLE this test for now. it seems DCE is not getting rid of the load in bb8 after the RLE happens.
@@ -556,9 +561,9 @@ bb0:
   %8 = ref_element_addr %6 : $AX, #AX.current
   store %2 to %8 : $*Int32
   // %10 = load %8 : $*Int32
-  cond_br undef, bb3, bb2
+  cond_br undef, bb3, bb6
 
-bb2:
+bb1:
   %24 = integer_literal $Builtin.Int1, -1
   %31 = struct_element_addr %0 : $*Int32, #Int32.value
   %32 = load %31 : $*Builtin.Int32
@@ -566,12 +571,24 @@ bb2:
   %34 = tuple_extract %33 : $(Builtin.Int32, Builtin.Int1), 0
   %37 = struct $Int32 (%34 : $Builtin.Int32)
   store %37 to %0 : $*Int32
-  cond_br undef, bb3, bb2
+  cond_br undef, bb4, bb2
+
+bb2:
+  br bb1
 
 bb3:
+  br bb5
+
+bb4:
+  br bb5
+
+bb5:
   strong_release %6 : $AX
   %44 = tuple ()
   return %44 : $()
+
+bb6:
+  br bb1
 }
 
 // CHECK-LABEL: sil @load_to_load_forwarding_diamonds : $@convention(thin) (@inout Builtin.Int32) -> Builtin.Int32 {
@@ -592,7 +609,7 @@ bb2:
 
 bb3:
   // Triangle
-  cond_br undef, bb4, bb5
+  cond_br undef, bb4, bb_crit3
 
 bb4:
   br bb5
@@ -600,6 +617,9 @@ bb4:
 bb5:
   %2 = load %0 : $*Builtin.Int32
   return %2 : $Builtin.Int32
+
+bb_crit3:
+  br bb5
 }
 
 
@@ -679,10 +699,13 @@ bb1:
   %223 = apply %22(%7) : $@convention(thin) (A) -> ()
   %323 = apply %22(%8) : $@convention(thin) (A) -> ()
   store %2 to %0 : $*A
-  cond_br undef, bb1, bb2
+  cond_br undef, bb3, bb2
 
 bb2:
   return %7 : $A
+
+bb3:
+  br bb1
 }
 
 // CHECK-LABEL: sil @load_to_load_loop
@@ -709,7 +732,7 @@ bb1:
   %6 = load %0 : $*Builtin.Int32
   %11125 = function_ref @use : $@convention(thin) (Builtin.Int32) -> () // user: %23
   %11126 = apply %11125(%6) : $@convention(thin) (Builtin.Int32) -> ()
-  cond_br undef, bb1, bb2
+  cond_br undef, bb3, bb2
 
 bb2:
   %7 = load %0 : $*Builtin.Int32
@@ -719,6 +742,9 @@ bb2:
   dealloc_stack %101 : $*Int32
   %9999 = tuple()
   return %9999 : $()
+
+bb3:
+  br bb1
 }
 
 // CHECK-LABEL: store_and_load_to_load_branches_diamond
@@ -904,7 +930,7 @@ bb9:                                              // Preds: bb7 bb8
 // CHECK: bb7:
 // CHECK:   br bb10(%3 : $Int)
 // CHECK: bb8:
-// CHECK:   cond_br undef, bb9, bb10(%3 : $Int)
+// CHECK:   cond_br undef, bb9, bb11
 // CHECK-NOT: = load
 // CHECK: bb10([[A:%[0-9]+]] : $Int):
 // CHECK-NOT: = load
@@ -947,7 +973,7 @@ bb7:                                              // Preds: bb3 bb4
   br bb10                                         // id: %19
 
 bb8:                                              // Preds: bb5 bb6
-  cond_br undef, bb9, bb10                        // id: %20
+  cond_br undef, bb9, bb11                        // id: %20
 
 bb9:                                              // Preds: bb8
   %21 = struct_element_addr %1 : $*TwoField, #TwoField.a // user: %22
@@ -961,6 +987,9 @@ bb10:                                             // Preds: bb7 bb8 bb9
   %27 = load %26 : $*Int                          // user: %29
   dealloc_stack %1 : $*TwoField  // id: %28
   return %27 : $Int                               // id: %29
+
+bb11:
+  br bb10
 }
 
 // CHECK-LABEL: sil @test_project_box
@@ -1042,7 +1071,7 @@ bb0:
   %15 = load %12 : $*Builtin.Int32
   %16 = load %13 : $*Builtin.Int32
   %17 = builtin "cmp_eq_Int32"(%15 : $Builtin.Int32, %16 : $Builtin.Int32) : $Builtin.Int1
-  cond_br %17, bb3, bb1
+  cond_br %17, bb5, bb1
 
 bb2(%20 : $Builtin.Int32):
   %21 = load %12 : $*Builtin.Int32
@@ -1065,7 +1094,7 @@ bb2(%20 : $Builtin.Int32):
   %39 = load %12 : $*Builtin.Int32
   %40 = load %13 : $*Builtin.Int32
   %41 = builtin "cmp_eq_Int32"(%39 : $Builtin.Int32, %40 : $Builtin.Int32) : $Builtin.Int1
-  cond_br %41, bb3, bb2(%39 : $Builtin.Int32)
+  cond_br %41, bb6, bb4
 
 // bb1 is after bb2 to make sure the first predecessor of bb2 is not bb2 to
 // expose the bug.
@@ -1076,16 +1105,20 @@ bb3:
   strong_release %7 : $NewRangeGenerator1
   %44 = tuple ()
   return %44 : $()
+
+bb4:
+  br bb2(%39)
+
+bb5:
+  br bb3
+
+bb6:
+  br bb3
 }
 
-// Make sure the first load in bb1 is not eliminated as we have
-// this unreachable block which will have a liveout of nil.
-// we make this in the context of a loop, because we want to run an
-// optimistic data flow.
-//
 // CHECK-LABEL: sil @load_to_load_loop_with_unreachable_block
 // CHECK: bb1:
-// CHECK: = load
+// CHECK-NOT: load
 // CHECK: cond_br
 sil @load_to_load_loop_with_unreachable_block : $@convention(thin) () -> () {
 bb0:
@@ -1114,7 +1147,7 @@ bb1:
   %6 = load %0 : $*Builtin.Int32
   %11125 = function_ref @use : $@convention(thin) (Builtin.Int32) -> () // user: %23
   %11126 = apply %11125(%6) : $@convention(thin) (Builtin.Int32) -> ()
-  cond_br undef, bb1, bb2
+  cond_br undef, bb3, bb2
 
 bb2:
   %7 = load %0 : $*Builtin.Int32
@@ -1124,6 +1157,9 @@ bb2:
   dealloc_stack %101 : $*Int32
   %9999 = tuple()
   return %9999 : $()
+
+bb3:
+  br bb1
 }
 
 // CHECK-LABEL: sil hidden @redundant_load_over_intermediate_release_without_epilogue_release : $@convention(thin) (@owned AB) -> () {
@@ -1428,3 +1464,104 @@ bb0(%0 : $*B, %1 : $B):
   return %r
 }
 
+
+class CastBase {}
+
+final class CastSibling1 : CastBase {
+  @_hasStorage var x: Int
+}
+
+final class CastSibling2 : CastBase {
+  @_hasStorage var y: Int
+}
+
+final class CastSibling3 : CastBase {
+  @_hasStorage var z: Int32
+}
+
+// Properties of sibling classes with the same field index are different properties, even if the
+// class references are derived from the same root value.
+// CHECK-LABEL: sil @dont_forward_sibling_class_property_same_type :
+// CHECK:         [[C1:%.*]] = unconditional_checked_cast %0 : $CastBase to CastSibling1
+// CHECK:         [[X:%.*]] = ref_element_addr [[C1]] : $CastSibling1, #CastSibling1.x
+// CHECK:         load [[X]]
+// CHECK:         [[C2:%.*]] = unconditional_checked_cast %0 : $CastBase to CastSibling2
+// CHECK:         [[Y:%.*]] = ref_element_addr [[C2]] : $CastSibling2, #CastSibling2.y
+// CHECK:         load [[Y]]
+// CHECK-LABEL: } // end sil function 'dont_forward_sibling_class_property_same_type'
+sil @dont_forward_sibling_class_property_same_type : $@convention(thin) (@guaranteed CastBase) -> (Int, Int) {
+bb0(%0 : $CastBase):
+  %1 = unconditional_checked_cast %0 to CastSibling1
+  %2 = ref_element_addr %1, #CastSibling1.x
+  %3 = load %2
+  %4 = unconditional_checked_cast %0 to CastSibling2
+  %5 = ref_element_addr %4, #CastSibling2.y
+  %6 = load %5
+  %7 = tuple (%3, %6)
+  return %7
+}
+
+// CHECK-LABEL: sil @dont_forward_sibling_class_property_different_type :
+// CHECK:         [[C1:%.*]] = unconditional_checked_cast %0 : $CastBase to CastSibling1
+// CHECK:         [[X:%.*]] = ref_element_addr [[C1]] : $CastSibling1, #CastSibling1.x
+// CHECK:         load [[X]]
+// CHECK:         [[C3:%.*]] = unconditional_checked_cast %0 : $CastBase to CastSibling3
+// CHECK:         [[Z:%.*]] = ref_element_addr [[C3]] : $CastSibling3, #CastSibling3.z
+// CHECK:         load [[Z]]
+// CHECK-LABEL: } // end sil function 'dont_forward_sibling_class_property_different_type'
+sil @dont_forward_sibling_class_property_different_type : $@convention(thin) (@guaranteed CastBase) -> (Int, Int32) {
+bb0(%0 : $CastBase):
+  %1 = unconditional_checked_cast %0 to CastSibling1
+  %2 = ref_element_addr %1, #CastSibling1.x
+  %3 = load %2
+  %4 = unconditional_checked_cast %0 to CastSibling3
+  %5 = ref_element_addr %4, #CastSibling3.z
+  %6 = load %5
+  %7 = tuple (%3, %6)
+  return %7
+}
+
+// The same property, accessed via two casts, can be forwarded.
+// CHECK-LABEL: sil @forward_same_class_property_via_casts :
+// CHECK:         load
+// CHECK-NOT:     load
+// CHECK-LABEL: } // end sil function 'forward_same_class_property_via_casts'
+sil @forward_same_class_property_via_casts : $@convention(thin) (@guaranteed CastBase) -> (Int, Int) {
+bb0(%0 : $CastBase):
+  %1 = unconditional_checked_cast %0 to CastSibling1
+  %2 = ref_element_addr %1, #CastSibling1.x
+  %3 = load %2
+  %4 = unconditional_checked_cast %0 to CastSibling1
+  %5 = ref_element_addr %4, #CastSibling1.x
+  %6 = load %5
+  %7 = tuple (%3, %6)
+  return %7
+}
+
+// `destroy_addr` is only handled in OSSA.
+// CHECK-LABEL: sil @dont_handle_destroy_addr_after_store_in_non_ossa :
+// CHECK:         store %0 to %1
+// CHECK-NEXT:    destroy_addr %1
+// CHECK-LABEL: } // end sil function 'dont_handle_destroy_addr_after_store_in_non_ossa'
+sil @dont_handle_destroy_addr_after_store_in_non_ossa : $@convention(thin) (@owned B) -> () {
+bb0(%0 : $B):
+  %1 = alloc_stack $B
+  store %0 to %1
+  destroy_addr %1
+  dealloc_stack %1
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil @dont_handle_destroy_addr_after_load_in_non_ossa :
+// CHECK:         load %0
+// CHECK:         destroy_addr %0
+// CHECK-LABEL: } // end sil function 'dont_handle_destroy_addr_after_load_in_non_ossa'
+sil @dont_handle_destroy_addr_after_load_in_non_ossa : $@convention(thin) (@in B) -> () {
+bb0(%0 : $*B):
+  %1 = load %0
+  fix_lifetime %1
+  destroy_addr %0
+  %r = tuple ()
+  return %r
+}

@@ -14,9 +14,32 @@
 #include "swift/Basic/SourceManager.h"
 #include "clang/Basic/SourceManager.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Path.h"
 
 using namespace swift;
 using namespace swift::importer;
+
+/// Pick a virtual file name for a mirrored buffer that does not depend on how
+/// the file's path happened to be spelled at this point of use.
+static StringRef getStableVirtualFileName(StringRef presumedFile,
+                                          StringRef bufferIdentifier) {
+  if (presumedFile == bufferIdentifier)
+    return bufferIdentifier;
+
+  namespace path = llvm::sys::path;
+  SmallString<128> presumed{presumedFile};
+  SmallString<128> buffered{bufferIdentifier};
+  path::remove_dots(presumed, /*remove_dot_dot=*/true);
+  path::remove_dots(buffered, /*remove_dot_dot=*/true);
+
+  std::string presumedSlashes = path::convert_to_slash(presumed);
+  std::string bufferedSlashes = path::convert_to_slash(buffered);
+  bool sameFile =
+      path::is_style_windows(path::Style::native)
+          ? StringRef(presumedSlashes).equals_insensitive(bufferedSlashes)
+          : presumedSlashes == bufferedSlashes;
+  return sameFile ? bufferIdentifier : presumedFile;
+}
 
 static SourceLoc findEndOfLine(SourceManager &SM, SourceLoc loc,
                                unsigned bufferID) {
@@ -47,12 +70,19 @@ SourceLoc ClangSourceBufferImporter::resolveSourceLocation(
   if (mirrorIter != mirroredBuffers.end()) {
     mirrorID = mirrorIter->second;
   } else {
+    StringRef bufIdent = buffer.getBufferIdentifier();
     std::unique_ptr<llvm::MemoryBuffer> mirrorBuffer{
-      llvm::MemoryBuffer::getMemBuffer(buffer.getBuffer(),
-                                       buffer.getBufferIdentifier(),
-                                       /*RequiresNullTerminator=*/true)
-    };
-    mirrorID = swiftSourceManager.addNewSourceBuffer(std::move(mirrorBuffer));
+        llvm::MemoryBuffer::getMemBuffer(buffer.getBuffer(), bufIdent,
+                                         /*RequiresNullTerminator=*/true)};
+    // The same underlying file can exist as multiple clang file IDs. E.g. as
+    // part of the its own module, and then later loaded as an import in another
+    // module. Don't deduplicate files like "<module-imports>" that have
+    // different contents in different modules, despite the same name.
+    auto IDOpt = swiftSourceManager.getIDForBufferIdentifier(bufIdent);
+    if (IDOpt.has_value() && clangSrcMgr.getFileEntryForID(clangFileID)) {
+      mirrorID = IDOpt.value();
+    } else
+      mirrorID = swiftSourceManager.addNewSourceBuffer(std::move(mirrorBuffer));
     mirroredBuffers[buffer.getBufferStart()] = mirrorID;
   }
   loc = swiftSourceManager.getLocForOffset(mirrorID, decomposedLoc.second);
@@ -66,7 +96,9 @@ SourceLoc ClangSourceBufferImporter::resolveSourceLocation(
   unsigned bufferLineNumber =
     clangSrcMgr.getLineNumber(decomposedLoc.first, decomposedLoc.second);
 
-  StringRef presumedFile = presumedLoc.getFilename();
+  StringRef presumedFile = getStableVirtualFileName(
+      presumedLoc.getFilename(),
+      swiftSourceManager.getIdentifierForBuffer(mirrorID));
   SourceLoc startOfLine = loc.getAdvancedLoc(-presumedLoc.getColumn() + 1);
 
   // FIXME: Virtual files can't actually model the EOF position correctly, so

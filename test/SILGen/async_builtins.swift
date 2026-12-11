@@ -1,19 +1,15 @@
-// RUN: %target-swift-frontend -Xllvm -sil-print-types -emit-silgen %s -module-name test -swift-version 5  -target %target-swift-5.1-abi-triple -parse-stdlib -sil-verify-all | %FileCheck %s
+// RUN: %target-swift-frontend -Xllvm -sil-print-types -emit-silgen-ossa -o /dev/null -sil-verify-all -enable-sil-opaque-values %s -module-name test  -target %target-swift-5.1-abi-triple -parse-stdlib -sil-verify-all
+// RUN: %target-swift-frontend -Xllvm -sil-print-types -emit-silgen %s -module-name test  -target %target-swift-5.1-abi-triple -parse-stdlib -sil-verify-all | %FileCheck %s
 // REQUIRES: concurrency
 
 import Swift
+import _Concurrency
 
 public struct X {
   // CHECK-LABEL: sil hidden [ossa] @$s4test1XV14getCurrentTaskBoyYaF
   func getCurrentTask() async -> Builtin.NativeObject {
     // CHECK: builtin "getCurrentAsyncTask"() : $Builtin.NativeObject
     return Builtin.getCurrentAsyncTask()
-  }
-
-  // CHECK-LABEL: sil hidden [ossa] @$s4test1XV8doCancel4taskyBo_tF : $@convention(method) (@guaranteed Builtin.NativeObject, X) -> ()
-  func doCancel(task: Builtin.NativeObject) {
-    // CHECK: builtin "cancelAsyncTask"(%0 : $Builtin.NativeObject) : $()
-    Builtin.cancelAsyncTask(task)
   }
 
   // CHECK-LABEL: sil hidden [ossa] @$s4test1XV12launchFutureyyxlF : $@convention(method) <T> (@in_guaranteed T, X) -> ()
@@ -320,6 +316,7 @@ public func resumeNonThrowingContinuation(_ cont: Builtin.RawUnsafeContinuation,
   // CHECK-NEXT: [[COPY:%.*]] = copy_value [[BORROW]] : $String
   // CHECK-NEXT: builtin "resumeNonThrowingContinuationReturning"<String>(%0 : $Builtin.RawUnsafeContinuation, [[COPY]] : $String)
   // CHECK-NEXT: end_borrow [[BORROW]] : $String
+  // CHECK-NEXT: end_formal_scope
   // CHECK-NEXT: destroy_value %1 : $String
   Builtin.resumeNonThrowingContinuationReturning(cont, value)
 }
@@ -333,6 +330,7 @@ public func resumeThrowingContinuation(_ cont: Builtin.RawUnsafeContinuation,
   // CHECK-NEXT: [[COPY:%.*]] = copy_value [[BORROW]] : $String
   // CHECK-NEXT: builtin "resumeThrowingContinuationReturning"<String>(%0 : $Builtin.RawUnsafeContinuation, [[COPY]] : $String)
   // CHECK-NEXT: end_borrow [[BORROW]] : $String
+  // CHECK-NEXT: end_formal_scope
   // CHECK-NEXT: destroy_value %1 : $String
   Builtin.resumeThrowingContinuationReturning(cont, value)
 }
@@ -346,6 +344,18 @@ public func resumeThrowingContinuationThrowing(_ cont: Builtin.RawUnsafeContinua
   // CHECK-NEXT: [[COPY:%.*]] = copy_value [[BORROW]] : $any Error
   // CHECK-NEXT: builtin "resumeThrowingContinuationThrowing"(%0 : $Builtin.RawUnsafeContinuation, [[COPY]] : $any Error)
   // CHECK-NEXT: end_borrow [[BORROW]] : $any Error
+  // CHECK-NEXT: end_formal_scope
   // CHECK-NEXT: destroy_value %1 : $any Error
   Builtin.resumeThrowingContinuationThrowing(cont, error)
+}
+
+// CHECK-LABEL: sil {{.*}}[ossa] @$s4test12pushDeadline5clock7instantyx_7Instants5ClockPQztYas12IdentifiableRzsAFRzlF
+// CHECK:       bb0([[CLOCK:%.*]] : $*C, [[INSTANT:%.*]] : $*C.Instant):
+// CHECK:         [[RECORD:%.*]] = builtin "taskPushDeadline"<C, C.Instant>([[CLOCK]] : $*C, [[INSTANT]] : $*C.Instant) : $UnsafeRawPointer
+// CHECK:         builtin "taskPopDeadline"
+// CHECK-LABEL: } // end sil function '$s4test12pushDeadline5clock7instantyx_7Instants5ClockPQztYas12IdentifiableRzsAFRzlF'
+@available(SwiftStdlib 5.7, *)
+public func pushDeadline<C: Clock & Identifiable>(clock: C, instant: C.Instant) async {
+  let record = Builtin.taskPushDeadline(clock: clock, instant: instant)
+  Builtin.taskPopDeadline(record: record)
 }

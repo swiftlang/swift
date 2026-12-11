@@ -25,7 +25,6 @@
 
 #define DEBUG_TYPE "access-enforcement-release"
 
-#include "swift/Basic/Assertions.h"
 #include "swift/SIL/ApplySite.h"
 #include "swift/SIL/DebugUtils.h"
 #include "swift/SIL/InstructionUtils.h"
@@ -94,6 +93,9 @@ static bool isBarrier(SILInstruction *inst) {
 #define BUILTIN_BINARY_OPERATION_WITH_OVERFLOW(Id, Name, UncheckedID, Attrs,   \
                                                Overload)                       \
   BUILTIN_NO_BARRIER(Id)
+#define BUILTIN_BINARY_OPERATION_RELAXED(Id, Name, UncheckedID, Attrs,         \
+                                         Overload)                             \
+  BUILTIN_NO_BARRIER(Id)
 #define BUILTIN_UNARY_OPERATION(Id, Name, Attrs, Overload)                     \
   BUILTIN_NO_BARRIER(Id)
 #define BUILTIN_BINARY_PREDICATE(Id, Name, Attrs, Overload)                    \
@@ -118,6 +120,7 @@ static bool isBarrier(SILInstruction *inst) {
     case BuiltinValueKind::IsBitwiseTakable:
     case BuiltinValueKind::IsSameMetatype:
     case BuiltinValueKind::Alignof:
+    case BuiltinValueKind::TypedAllocationID:
     case BuiltinValueKind::OnFastPath:
     case BuiltinValueKind::ExtractElement:
     case BuiltinValueKind::InsertElement:
@@ -127,6 +130,7 @@ static bool isBarrier(SILInstruction *inst) {
     case BuiltinValueKind::Deinterleave:
     case BuiltinValueKind::StaticReport:
     case BuiltinValueKind::AssertConf:
+    case BuiltinValueKind::InfiniteLoopTrueCondition:
     case BuiltinValueKind::StringObjectOr:
     case BuiltinValueKind::UToSCheckedTrunc:
     case BuiltinValueKind::SToUCheckedTrunc:
@@ -153,7 +157,6 @@ static bool isBarrier(SILInstruction *inst) {
     case BuiltinValueKind::GetCurrentAsyncTask:
     case BuiltinValueKind::GetCurrentExecutor:
     case BuiltinValueKind::AutoDiffCreateLinearMapContextWithType:
-    case BuiltinValueKind::EndAsyncLet:
     case BuiltinValueKind::EndAsyncLetLifetime:
     case BuiltinValueKind::CreateTaskGroup:
     case BuiltinValueKind::CreateTaskGroupWithFlags:
@@ -163,6 +166,7 @@ static bool isBarrier(SILInstruction *inst) {
     case BuiltinValueKind::StackDealloc:
     case BuiltinValueKind::AllocVector:
     case BuiltinValueKind::AssumeAlignment:
+    case BuiltinValueKind::Dereferenceable:
     case BuiltinValueKind::GetEnumTag:
     case BuiltinValueKind::InjectEnumTag:
     case BuiltinValueKind::ExtractFunctionIsolation:
@@ -175,6 +179,10 @@ static bool isBarrier(SILInstruction *inst) {
     // or deinit side effects conservatively.
     case BuiltinValueKind::AllocRaw:
     case BuiltinValueKind::DeallocRaw:
+    case BuiltinValueKind::AllocRawTyped:
+    case BuiltinValueKind::DeallocRawTyped:
+    case BuiltinValueKind::AllocErrorBoxTyped:
+    case BuiltinValueKind::DeallocErrorBoxTyped:
     case BuiltinValueKind::Fence:
     case BuiltinValueKind::Ifdef:
     case BuiltinValueKind::AtomicLoad:
@@ -192,16 +200,16 @@ static bool isBarrier(SILInstruction *inst) {
     case BuiltinValueKind::AssignCopyArrayFrontToBack:
     case BuiltinValueKind::AssignCopyArrayBackToFront:
     case BuiltinValueKind::AssignTakeArray:
-    case BuiltinValueKind::CancelAsyncTask:
-    case BuiltinValueKind::StartAsyncLet:
     case BuiltinValueKind::CreateAsyncTask:
     case BuiltinValueKind::TaskRunInline:
     case BuiltinValueKind::StartAsyncLetWithLocalBuffer:
+    case BuiltinValueKind::FinishAsyncLet:
     case BuiltinValueKind::ConvertTaskToJob:
     case BuiltinValueKind::InitializeDefaultActor:
     case BuiltinValueKind::DestroyDefaultActor:
     case BuiltinValueKind::InitializeDistributedRemoteActor:
     case BuiltinValueKind::InitializeNonDefaultDistributedActor:
+    case BuiltinValueKind::InitializeForeignReferenceSubclassVTables:
     case BuiltinValueKind::BuildOrdinaryTaskExecutorRef:
     case BuiltinValueKind::BuildOrdinarySerialExecutorRef:
     case BuiltinValueKind::BuildComplexEqualitySerialExecutorRef:
@@ -210,11 +218,33 @@ static bool isBarrier(SILInstruction *inst) {
     case BuiltinValueKind::ResumeNonThrowingContinuationReturning:
     case BuiltinValueKind::ResumeThrowingContinuationReturning:
     case BuiltinValueKind::ResumeThrowingContinuationThrowing:
+    case BuiltinValueKind::InitializeContinuationResult:
+    case BuiltinValueKind::InitializeContinuationError:
+    case BuiltinValueKind::InitializeContinuationUnboxedError:
+    case BuiltinValueKind::ContinuationHasUnboxedError:
+    case BuiltinValueKind::GetSplitContinuationAddr:
+    case BuiltinValueKind::CreateSplitContinuation:
+    case BuiltinValueKind::DestroySplitContinuation:
     case BuiltinValueKind::AutoDiffProjectTopLevelSubcontext:
     case BuiltinValueKind::AutoDiffAllocateSubcontextWithType:
     case BuiltinValueKind::AddressOfBorrowOpaque:
     case BuiltinValueKind::UnprotectedAddressOfBorrowOpaque:
     case BuiltinValueKind::DistributedActorAsAnyActor:
+    case BuiltinValueKind::TaskAddCancellationHandler:
+    case BuiltinValueKind::TaskAddCancellationHandlerWithReason:
+    case BuiltinValueKind::TaskRemoveCancellationHandler:
+    case BuiltinValueKind::TaskAddPriorityEscalationHandler:
+    case BuiltinValueKind::TaskRemovePriorityEscalationHandler:
+    case BuiltinValueKind::TaskLocalValuePush:
+    case BuiltinValueKind::TaskLocalValuePop:
+    case BuiltinValueKind::AddTaskLocalValue:
+    case BuiltinValueKind::RemoveTaskLocalValue:
+    case BuiltinValueKind::TaskCancellationShieldPush:
+    case BuiltinValueKind::TaskCancellationShieldPop:
+    case BuiltinValueKind::TaskCancellationScopePush:
+    case BuiltinValueKind::TaskCancellationScopePop:
+    case BuiltinValueKind::TaskPushDeadline:
+    case BuiltinValueKind::TaskPopDeadline:
       return true;
     }
   }

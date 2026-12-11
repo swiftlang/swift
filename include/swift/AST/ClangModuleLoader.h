@@ -15,15 +15,21 @@
 
 #include "swift/AST/ModuleLoader.h"
 #include "swift/AST/SubstitutionMap.h"
+#include "swift/AST/TypeAlignments.h"
+#include "swift/Basic/Assertions.h"
 #include "swift/Basic/TaggedUnion.h"
 #include "clang/AST/DeclTemplate.h"
+#include "llvm/ADT/PointerIntPair.h"
 
 namespace clang {
 class ASTContext;
 class CompilerInstance;
+class CXXConstructorDecl;
 class Decl;
+class FunctionDecl;
 class Module;
 class Preprocessor;
+class RecordDecl;
 class Sema;
 class TargetInfo;
 class Type;
@@ -32,11 +38,16 @@ class SourceLocation;
 
 namespace swift {
 
+enum class CArrayProjection : uint8_t;
 class ClangInheritanceInfo;
 class ClangNode;
 class ConcreteDeclRef;
+class ConstructorDecl;
 class Decl;
+class AbstractFunctionDecl;
+class DeclName;
 class FuncDecl;
+class NominalTypeDecl;
 class VarDecl;
 class DeclContext;
 class EffectiveClangContext;
@@ -53,6 +64,34 @@ enum class ClangTypeKind {
   /// Structs, enums, and unions.
   Tag,
   ObjCProtocol,
+};
+
+/// A foreign type that Swift code must not use and why.
+class UnusableForeignType {
+public:
+  /// Why ClangImporter considers a type unusable from Swift.
+  enum class Reason : uint8_t {
+    /// A shared foreign reference type whose definition (or base's definition)
+    /// is not reachable, so its retain/release operations cannot be resolved.
+    UnreachableForeignReferenceType,
+  };
+
+private:
+  llvm::PointerIntPair<NominalTypeDecl *, 3, Reason> declAndReason;
+
+public:
+  /// No unusable type.
+  explicit UnusableForeignType() : declAndReason(nullptr, Reason()) {}
+
+  UnusableForeignType(NominalTypeDecl *decl, Reason reason)
+      : declAndReason(decl, reason) {
+    ASSERT(decl && "use the default constructor for no type");
+  }
+
+  NominalTypeDecl *getDecl() const { return declAndReason.getPointer(); }
+  Reason getReason() const { return declAndReason.getInt(); }
+
+  explicit operator bool() const { return getDecl(); }
 };
 
 /// A path for serializing a declaration.
@@ -141,6 +180,8 @@ public:
   /// for use by IRGen/CodeGen clients)
   virtual clang::TargetInfo &getModuleAvailabilityTarget() const = 0;
 
+  virtual CArrayProjection getVisibleCArrayProjection() const = 0;
+
   virtual clang::ASTContext &getClangASTContext() const = 0;
   virtual clang::Preprocessor &getClangPreprocessor() const = 0;
   virtual clang::Sema &getClangSema() const = 0;
@@ -204,6 +245,30 @@ public:
   /// Imports a clang decl directly, rather than looking up its name.
   virtual Decl *importDeclDirectly(const clang::NamedDecl *decl) = 0;
 
+  /// Register a Clang declaration synthesized by the importer so that it is
+  /// discoverable by Swift name lookup and so that it can be resolved when
+  /// a cross-reference to it is deserialized (e.g., during SIL cross-module
+  /// optimization).
+  ///
+  /// Declarations are added to the SwiftLookupTable for the \a anchorDecl
+  /// as well as the one for its owning module, to handle the case where a C++
+  /// namespace spans across multiple Clang modules.
+  ///
+  /// Also mark \a synthesizedDecl as always-visible.
+  ///
+  /// \param synthesizedDecl The synthesized Clang function to register.
+  /// \param anchorDecl The Clang declaration whose SwiftLookupTable(s)
+  /// the declaration should be registered in. Pass the enclosing record for a
+  /// synthesized member, or \p synthesizedDecl itself for a translation-unit
+  /// -level thunk.
+  virtual void
+  registerSynthesizedClangDecl(clang::FunctionDecl *synthesizedDecl,
+                               const clang::Decl *anchorDecl) = 0;
+
+  /// Returns a decl that was imported earlier or null if it was not found in
+  /// the cache.
+  virtual Decl *lookupImportedDecl(const clang::NamedDecl *decl) = 0;
+
   /// Clones an imported \param decl from its base class to its derived class
   /// \param newContext where it is inherited. Its access level is determined
   /// with respect to \param inheritance, which signifies whether \param decl
@@ -216,8 +281,72 @@ public:
                                           DeclContext *newContext,
                                           ClangInheritanceInfo inheritance) = 0;
 
-  /// Checks if \param decl is the original method or a clone from a base class
-  virtual bool isClonedMemberDecl(ValueDecl *decl) = 0;
+  /// Returns the original method if \param decl is a clone from a base class
+  virtual ValueDecl *getOriginalForClonedMember(const ValueDecl *decl) = 0;
+
+  /// If \param decl is a synthesized thunk for a virtual method of a foreign
+  /// reference type, returns the originally-imported (un-thunked) method.
+  virtual FuncDecl *getOriginalForVirtualThunk(const FuncDecl *decl) = 0;
+
+  /// If \param ctor is an initializer of a C++ foreign reference type that
+  /// was synthesized as a static factory for a C++ constructor, returns that
+  /// constructor.
+  virtual const clang::CXXConstructorDecl *
+  getOriginalForeignReferenceConstructor(const ConstructorDecl *ctor) = 0;
+
+  /// If \param decl is an imported C++ method that overrides a method of a C++
+  /// class imported as one of its Swift superclasses, returns the imported
+  /// member for the overridden method.
+  virtual ValueDecl *getOverriddenSuperclassMember(const ValueDecl *decl) = 0;
+
+  /// If \param decl is an accessor or operator function the importer
+  /// synthesized around an imported function, returns that function.
+  virtual ValueDecl *getForwardingSource(const ValueDecl *decl) = 0;
+
+  /// Returns the forwarding method in the derived class that calls the base
+  /// method.
+  virtual ValueDecl *getCalledBaseCxxMethod(const ValueDecl *decl) = 0;
+
+  /// Returns the (retain, release) Clang functions that implement the custom
+  /// reference counting of the foreign reference type with Clang record
+  /// \p decl, or {nullptr, nullptr} if it has no custom reference counting
+  /// (i.e. it is immortal or not a valid foreign reference type).
+  virtual std::pair<const clang::FunctionDecl *, const clang::FunctionDecl *>
+  getForeignReferenceTypeOperations(const clang::RecordDecl *decl) = 0;
+
+  /// If \p type exposes a foreign type that Swift code must not use, returns
+  /// that type and the reason. Otherwise, returns an empty result.
+  ///
+  /// A type T exposes an unusable type U if:
+  ///   - T is U; or
+  ///   - T is formed from a type that exposes U: a generic argument,
+  ///     a tuple element, a function parameter or result (except of a C
+  ///     function pointer), or the instance type of a metatype; or
+  ///   - T is a struct or enum that Swift copies and destroys field by field,
+  ///     and one of its stored properties, enum payloads, or C++ base classes
+  ///     exposes U.
+  ///
+  /// The last rule does not apply to:
+  ///   - classes, since copying a reference doesn't copy the object;
+  ///   - unsafe pointers (e.g. `UnsafePointer<U>`), since they don't copy or
+  ///     destroy U;
+  ///   - resilient types, since their storage is hidden; and
+  ///   - C++ records that C++ copies and destroys, i.e., records with a public
+  ///     copy constructor and a non-trivial destructor.
+  virtual UnusableForeignType exposesUnusableForeignType(Type type) = 0;
+
+  /// Returns true if we synthesize this member for every type so no need to
+  /// clone it for the derived classes.
+  virtual bool isMemberSynthesizedPerType(const ValueDecl *decl) = 0;
+
+  /// Define \p ctor if it is a defaulted or inheriting constructor that Clang
+  /// has declared but not defined, so that code calling it can be emitted.
+  virtual void
+  defineConstructorIfNeeded(const clang::CXXConstructorDecl *ctor) = 0;
+
+  /// Check and emit diagnostics for calls to \param funcDecl.
+  virtual void checkCalledClangFunction(const ValueDecl *funcDecl,
+                                        SourceLoc callSiteLoc) = 0;
 
   /// Emits diagnostics for any declarations named name
   /// whose direct declaration context is a TU.
@@ -238,9 +367,12 @@ public:
   instantiateCXXClassTemplate(clang::ClassTemplateDecl *decl,
                       ArrayRef<clang::TemplateArgument> arguments) = 0;
 
+  /// Instantiate and import the C++ function template \p decl with \p subst.
+  /// Failures are diagnosed at \p loc, the reference that needs the
+  /// specialization.
   virtual ConcreteDeclRef
-  getCXXFunctionTemplateSpecialization(SubstitutionMap subst,
-                                       ValueDecl *decl) = 0;
+  getCXXFunctionTemplateSpecialization(SubstitutionMap subst, ValueDecl *decl,
+                                       SourceLoc loc) = 0;
 
   /// Try to parse the string as a Clang function type.
   ///
@@ -261,6 +393,11 @@ public:
   /// declaration.
   virtual const clang::Decl *
   resolveStableSerializationPath(const StableSerializationPath &path) const = 0;
+
+  struct SerializableInfo {
+    bool Serializable;
+    bool HasSwiftDecl;
+  };
 
   /// Determine whether the given type is serializable.
   ///
@@ -284,27 +421,89 @@ public:
   /// least, it's probably best to use conservative predicates
   /// that work both ways so that language behavior doesn't differ
   /// based on subtleties like the target module interface format.
-  virtual bool isSerializable(const clang::Type *type,
-                              bool checkCanonical) const = 0;
+  virtual SerializableInfo isSerializable(const clang::Type *type,
+                                          bool checkCanonical) const = 0;
 
+  /// Instantiate the C++ function template \p func with \p subst. Failures
+  /// are diagnosed at \p loc, the reference that needs the specialization.
   virtual clang::FunctionDecl *
   instantiateCXXFunctionTemplate(ASTContext &ctx,
                                  clang::FunctionTemplateDecl *func,
-                                 SubstitutionMap subst) = 0;
+                                 SubstitutionMap subst, SourceLoc loc) = 0;
 
   virtual bool isCXXMethodMutating(const clang::CXXMethodDecl *method) = 0;
 
+  /// Determine whether the given C++ record is non-copyable (move-only) as
+  /// imported into Swift.
+  virtual bool isCxxMoveOnlyType(const clang::CXXRecordDecl *decl) = 0;
+
   virtual bool isUnsafeCXXMethod(const FuncDecl *func) = 0;
 
+  /// Emit a note explaining why \p decl or \p type was imported as unsafe,
+  /// located at the responsible C++ declaration.
+  ///
+  /// Emits nothing when the entity did not come from C++, when the unsafety
+  /// was spelled out in the header, or when no reason can be attributed with
+  /// confidence: a missing explanation is preferable to a wrong one.
+  ///
+  /// \param decl The unsafe declaration, or null when only a type is known.
+  /// \param type The unsafe type, or null when only a declaration is known.
+  /// \param useLoc Fallback location, used if the C++ location is invalid.
+  virtual void diagnoseCxxUnsafetyReason(const ValueDecl *decl, Type type,
+                                         SourceLoc useLoc) = 0;
+
   virtual FuncDecl *getDefaultArgGenerator(const clang::ParmVarDecl *param) = 0;
+
+  /// Constructor that converts a foreign reference to the SWIFT_REFCOUNTED_PTR
+  /// \p smartPtr, or null if \p smartPtr is not a valid SWIFT_REFCOUNTED_PTR.
+  virtual ConstructorDecl *
+  getRefCountedPtrBridgingCtor(NominalTypeDecl *smartPtr) = 0;
+
+  /// Determine whether this is a functional C++ type, e.g. std::function, for
+  /// which Swift provides a synthesized constructor that takes a Swift closure
+  /// as the single parameter.
+  virtual bool
+  needsClosureConstructor(const clang::CXXRecordDecl *recordDecl) const = 0;
+
+  /// Determine whether this is an instantiation of the __SwiftFunctionWrapper
+  /// type, which wraps around a Swift closure along with its context.
+  virtual bool isSwiftFunctionWrapper(const clang::RecordDecl *decl) const = 0;
+  virtual bool isDeconstructedSwiftClosure(const clang::Type* type) const = 0;
+
+  /// For a safe-interop `@c @implementation` Swift function \p safeSwiftDecl
+  /// (whose matched imported C declaration carries bounds/lifetime info to
+  /// invert), synthesize and attach an implicit `@_AddSafeFFImplPeer` peer
+  /// macro that expands to the C-callable bridge. \p introducedPeerName is the
+  /// compound name of the C interface the generated peer exposes.
+  ///
+  /// The caller must have already established that a corresponding
+  /// `_SwiftifyImport` peer exists on the imported decl.
+  virtual void attachSafeFFImplPeerMacro(AbstractFunctionDecl *safeSwiftDecl,
+                                         DeclName introducedPeerName) = 0;
+
+  /// Given a functional C++ type, e.g. std::function, determine the
+  /// corresponding C++ closure type.
+  ///
+  /// \see needsClosureConstructor
+  virtual const clang::FunctionType *extractCXXFunctionType(
+      const clang::CXXRecordDecl *functionalTypeDecl) const = 0;
+
+  virtual FuncDecl *
+  getAvailabilityDomainPredicate(const clang::VarDecl *var) = 0;
 
   virtual std::optional<Type>
   importFunctionReturnType(const clang::FunctionDecl *clangDecl,
                            DeclContext *dc) = 0;
 
-  virtual Type importVarDeclType(const clang::VarDecl *clangDecl,
-                                 VarDecl *swiftDecl,
-                                 DeclContext *dc) = 0;
+  /// Imports the Swift type of the imported Clang variable \p VD.
+  ///
+  /// \p VD - The imported Swift `VarDecl`; requires
+  /// `isa<clang::VarDecl>(VD->getClangDecl())`. This method may mutate \p VD
+  /// based on the computed type and may adjust the computed type based on
+  /// attributes on \p VD.
+  ///
+  /// \returns The imported Swift type, or an `ErrorType` on failure.
+  virtual Type importVarDeclType(VarDecl *VD) = 0;
 
   /// Find the lookup table that corresponds to the given Clang module.
   ///
@@ -312,6 +511,12 @@ public:
   /// about the directly-parsed headers.
   virtual SwiftLookupTable *
   findLookupTable(const clang::Module *clangModule) = 0;
+
+  /// Returns the module \p Node comes from, or \c nullptr if \p Node does not
+  /// have a valid owning module.
+  ///
+  /// Note that \p Node cannot itself be a clang::Module.
+  virtual const clang::Module *getClangOwningModule(ClangNode Node) const = 0;
 
   virtual DeclName
   importName(const clang::NamedDecl *D,

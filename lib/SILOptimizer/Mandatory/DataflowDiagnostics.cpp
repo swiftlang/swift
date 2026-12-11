@@ -13,17 +13,14 @@
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/DiagnosticEngine.h"
 #include "swift/AST/DiagnosticsSIL.h"
-#include "swift/AST/DiagnosticsSema.h"
 #include "swift/AST/Expr.h"
 #include "swift/AST/Stmt.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/SIL/InstructionUtils.h"
 #include "swift/SIL/SILConstants.h"
 #include "swift/SIL/SILFunction.h"
 #include "swift/SIL/SILInstruction.h"
 #include "swift/SIL/SILLocation.h"
 #include "swift/SIL/SILModule.h"
-#include "swift/SIL/SILVisitor.h"
 #include "swift/SILOptimizer/PassManager/Passes.h"
 #include "swift/SILOptimizer/PassManager/Transforms.h"
 #include "swift/SILOptimizer/Utils/ConstExpr.h"
@@ -63,7 +60,7 @@ static void diagnoseMissingReturn(const UnreachableInst *UI,
   assert(L && ResTy);
   if (!BS->empty()) {
     auto element = BS->getLastElement();
-    if (auto expr = element.dyn_cast<Expr *>()) {
+    if (auto expr = dyn_cast<Expr *>(element)) {
       if (expr->getType()->getRValueType()->isEqual(ResTy)) {
         if (FLoc.isASTNode<ClosureExpr>()) {
           Context.Diags.diagnose(expr->getStartLoc(),

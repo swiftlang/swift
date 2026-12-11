@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2014 - 2017 Apple Inc. and the Swift project authors
+// Copyright (c) 2014 - 2025 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -14,12 +14,11 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "swift/Basic/LLVMInitialize.h"
 #include "swift/Demangling/Demangle.h"
 #include "swift/Demangling/ManglingFlavor.h"
 #include "swift/Demangling/ManglingMacros.h"
-#include "llvm/ADT/SmallString.h"
 #include "llvm/Support/CommandLine.h"
-#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/PrettyStackTrace.h"
 #include "llvm/Support/Signals.h"
 #include "llvm/Support/raw_ostream.h"
@@ -298,11 +297,23 @@ static bool findMaybeMangled(llvm::StringRef input, llvm::StringRef &match) {
   } state = Start;
   const char *matchStart = nullptr;
 
-  // Find _T, $S, $s, _$S, _$s, @__swiftmacro_ followed by a valid mangled string
+  // Find _T, $S, $s, _$S, _$s, @__swiftmacro_ followed by a valid mangled
+  // string, or ASYNC_MAIN_ENTRY_POINT_NAME.
   while (ptr < end) {
     switch (state) {
     case Start:
       while (ptr < end) {
+        // No prefix to look for here: match the whole name plus any suffix.
+        if (int nameLen = swift::Demangle::getAsyncMainEntryPointNameLength(
+                llvm::StringRef(ptr, end - ptr))) {
+          matchStart = ptr;
+          ptr += nameLen;
+          while (ptr < end && isValidInMangling(*ptr))
+            ++ptr;
+          match = llvm::StringRef(matchStart, ptr - matchStart);
+          return true;
+        }
+
         char ch = *ptr++;
 
         if (ch == '_') {
@@ -407,6 +418,8 @@ int main(int argc, char **argv) {
   // if main()'s first function call is passing argv[0].
   std::rand();
 #endif
+  PROGRAM_START(argc, argv);
+
   llvm::cl::ParseCommandLineOptions(argc, argv);
 
   swift::Demangle::DemangleOptions options;

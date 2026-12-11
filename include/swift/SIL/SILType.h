@@ -20,6 +20,7 @@
 
 #include "swift/AST/SILLayout.h"
 #include "swift/AST/Types.h"
+#include "swift/Basic/Assertions.h"
 #include "swift/SIL/AbstractionPattern.h"
 #include "swift/SIL/Lifetime.h"
 #include "llvm/ADT/Hashing.h"
@@ -31,6 +32,8 @@ namespace swift {
 class ASTContext;
 class VarDecl;
 class SILFunction;
+class SILModule;
+class TypeExpansionContext;
 
 namespace Lowering {
   class AbstractionPattern;
@@ -77,6 +80,10 @@ enum class ExistentialRepresentation {
   /// The container may be able to directly adopt a class reference using
   /// init_existential_ref for some class types.
   Boxed,
+  /// The container is a single COM interface pointer. Copies and destroys
+  /// dispatch `AddRef` and `Release` through slots 1 and 2 of the interface
+  /// vtable. It carries netiher Swift type metadata nor witness tables.
+  COM,
 };
 
 /// The value category.
@@ -109,7 +116,7 @@ private:
   SILType(CanType ty, SILValueCategory category)
       : value(ty.getPointer(), unsigned(category)) {
     if (!ty) return;
-    assert(ty->isLegalSILType() &&
+    ASSERT(ty->isLegalSILType() &&
            "constructing SILType with type that should have been "
            "eliminated by SIL lowering");
   }
@@ -235,36 +242,36 @@ public:
   }
 
   /// Whether the type is an enum, struct, or tuple.
-  bool isAggregate() {
-    return is<TupleType>() || is<StructType>() ||
-           is<BoundGenericStructType>() || is<EnumType>() ||
-           is<BoundGenericEnumType>();
+  bool isAggregate() const {
+    return is<TupleType>() || is<StructType>() || is<EnumType>();
   }
 
   /// Retrieve the ClassDecl for a type that maps to a Swift class or
   /// bound generic class type.
-  ClassDecl *getClassOrBoundGenericClass() const {
-    return getASTType().getClassOrBoundGenericClass();
+  ClassDecl *getClassDecl() const {
+    return getASTType().getClassDecl();
   }
   /// Retrieve the StructDecl for a type that maps to a Swift struct or
   /// bound generic struct type.
-  StructDecl *getStructOrBoundGenericStruct() const {
-    return getASTType().getStructOrBoundGenericStruct();
+  StructDecl *getStructDecl() const {
+    return getASTType().getStructDecl();
   }
   /// Retrieve the EnumDecl for a type that maps to a Swift enum or
   /// bound generic enum type.
-  EnumDecl *getEnumOrBoundGenericEnum() const {
-    return getASTType().getEnumOrBoundGenericEnum();
+  EnumDecl *getEnumDecl() const {
+    return getASTType().getEnumDecl();
   }
   
   /// Returns true if this type is an enum or contains an enum.
   bool isOrHasEnum() const {
     return getASTType().findIf([](Type ty) {
-      return ty->getEnumOrBoundGenericEnum() != nullptr;
+      return ty->getEnumDecl() != nullptr;
     });
   }
 
   bool isBuiltinBridgeObject() const { return is<BuiltinBridgeObjectType>(); }
+
+  bool isBuiltinImplicitActor() const { return is<BuiltinImplicitActorType>(); }
 
   SILType getBuiltinVectorElementType() const {
     auto vector = castTo<BuiltinVectorType>();
@@ -273,8 +280,8 @@ public:
 
   /// Retrieve the NominalTypeDecl for a type that maps to a Swift
   /// nominal or bound generic nominal type.
-  NominalTypeDecl *getNominalOrBoundGenericNominal() const {
-    return getASTType().getNominalOrBoundGenericNominal();
+  NominalTypeDecl *getNominalDecl() const {
+    return getASTType().getNominalDecl();
   }
 
   /// If this type maps to a Swift class, check if that class is a foreign
@@ -354,6 +361,10 @@ public:
 
   bool isTrivial(const SILFunction *f) const { return isTrivial(*f); }
 
+  /// True if the underlying AST type is non-trivial only because it is
+  /// non-Escapable.
+  bool isNonTrivialOnlyBecauseNonEscapable(const SILFunction &F) const;
+
   /// True if the type is the Builtin.RawPointer or a struct/tuple/enum which
   /// contains a Builtin.RawPointer.
   /// Returns false for types for which this property is not known, e.g. generic
@@ -379,9 +390,17 @@ public:
   /// Whether the type's layout is known to include some flavor of pack.
   bool isOrContainsPack(const SILFunction &F) const;
 
+  /// Whether the elements of a @pack_owned or @pack_guaranteed pack type are
+  /// direct values or addresses.
+  bool isPackElementAddress() const;
+
   /// True if the type is an empty tuple or an empty struct or a tuple or
   /// struct containing only empty types.
   bool isEmpty(const SILFunction &F) const;
+
+  /// True if the type is an empty tuple or a tuple containing only empty
+  /// tuples.
+  bool isEmptyTuple(const SILFunction &F) const;
 
   /// True if the type, or the referenced type of an address type, is known to
   /// be a scalar reference-counted type such as a class, box, or thick function
@@ -419,6 +438,9 @@ public:
   
   /// Returns true if the referenced type is guaranteed to have a
   /// single-retainable-pointer representation.
+  /// This does not include C++ imported `SWIFT_SHARED_REFERENCE` classes.
+  /// They act as Swift classes but are not compatible with Swift's
+  /// retain/release runtime functions.
   bool hasRetainablePointerRepresentation() const {
     return getASTType()->hasRetainablePointerRepresentation();
   }
@@ -464,7 +486,7 @@ public:
   }
 
   bool isSensitive() const {
-    if (auto *nom = getNominalOrBoundGenericNominal())
+    if (auto *nom = getNominalDecl())
       return nom->getAttrs().hasAttribute<SensitiveAttr>();
     return false;
   }
@@ -496,9 +518,9 @@ public:
 
   static bool isClassOrClassMetatype(Type t) {
     if (auto *meta = t->getAs<AnyMetatypeType>()) {
-      return bool(meta->getInstanceType()->getClassOrBoundGenericClass());
+      return bool(meta->getInstanceType()->getClassDecl());
     } else {
-      return bool(t->getClassOrBoundGenericClass());
+      return bool(t->getClassDecl());
     }
   }
 
@@ -660,6 +682,11 @@ public:
     return SILType(castTo<TupleType>().getElementType(index), getCategory());
   }
 
+  unsigned getNumPackElements() const {
+    SILPackType *packTy = castTo<SILPackType>();
+    return packTy->getNumElements();
+  }
+
   /// Given that this is a pack type, return the lowered type of the
   /// given pack element.  The result will have the same value
   /// category as the base type.
@@ -753,6 +780,13 @@ public:
   SILType subst(SILModule &M, SubstitutionMap subs) const;
   SILType subst(SILModule &M, SubstitutionMap subs,
                 TypeExpansionContext context) const;
+
+  /// Strip concurrency annotations from the representation type.
+  SILType stripConcurrency(bool recursive, bool dropGlobalActor) {
+    auto strippedASTTy = getASTType()->stripConcurrency(recursive, dropGlobalActor);
+    return SILType::getPrimitiveType(strippedASTTy->getCanonicalType(),
+                                     getCategory());
+  }
 
   /// Return true if this type references a "ref" type that has a single pointer
   /// representation. Class existentials do not always qualify.
@@ -850,12 +884,12 @@ public:
   SILType removingAnyMoveOnlyWrapping(const SILFunction *fn);
 
   /// Returns a SILType with any archetypes mapped out of context.
-  SILType mapTypeOutOfContext() const;
+  SILType mapTypeOutOfEnvironment() const;
 
   /// Given a lowered type (but without any particular value category),
   /// map it out of its current context.  Equivalent to
-  /// SILType::getPrimitiveObjectType(type).mapTypeOutOfContext().getASTType().
-  static CanType mapTypeOutOfContext(CanType type);
+  /// SILType::getPrimitiveObjectType(type).mapTypeOutOfEnvironment().getASTType().
+  static CanType mapTypeOutOfEnvironment(CanType type);
 
   /// Given two SIL types which are representations of the same type,
   /// check whether they have an abstraction difference.
@@ -870,9 +904,24 @@ public:
   /// Returns true if this SILType is a differentiable type.
   bool isDifferentiable(SILModule &M) const;
 
+  /// Returns true if this SILType is a function type whose values can be
+  /// called at most once, which is true for every kind of execution semantics.
+  /// See `SILFunctionType::hasCalledAtMostOnceSemantics()`.
+  bool hasCalledAtMostOnceSemantics() const;
+
+  /// Returns true if this SILType is a function type whose values are consumed
+  /// by a call. See `SILFunctionType::isCallConsuming()`.
+  bool isCallConsuming() const;
+
+  /// Returns true if the type conforms to Deinitable, which means its values
+  /// may be destroyed implicitly. Otherwise, its values must instead be
+  /// consumed on every path that doesn't end in `unreachable`. A box is
+  /// implicitly destroyable if its contents are.
+  bool isImplicitlyDestroyable(const SILFunction &fn) const;
+
   /// Returns the @_rawLayout attribute on this type if it has one.
   RawLayoutAttr *getRawLayout() const {
-    auto sd = getStructOrBoundGenericStruct();
+    auto sd = getStructDecl();
 
     if (!sd) {
       return nullptr;
@@ -939,6 +988,22 @@ public:
   /// True if a value of this type can have its address taken by a
   /// lifetime-dependent value.
   bool isAddressableForDeps(const SILFunction &function) const;
+  bool isAddressableForDeps(SILModule &module,
+                            TypeExpansionContext context) const;
+
+  /// True if destroying a value of this type might invoke a custom deinitialer
+  /// with side effects. This includes any recursive deinitializers that may be
+  /// invoked by releasing a reference. False if this only has default
+  /// deinitialization.
+  bool mayHaveCustomDeinit(const SILFunction &function) const;
+
+  bool mayHaveCustomAssign(const SILFunction &function) const;
+
+  /// True if this type may be a `@_rawLayout` type or (recursively) contain
+  /// one. Conservatively true for archetypes and types whose layout is opaque
+  /// in this function (e.g. resilient types from other modules). Currently
+  /// false for opaque existentials.
+  bool isOrContainsRawLayout(const SILFunction &function) const;
 
   /// Returns true if this type is an actor type. Returns false if this is any
   /// other type. This includes distributed actors. To check for distributed
@@ -949,6 +1014,13 @@ public:
 
   /// Returns true if this type is an actor or a distributed actor.
   bool isAnyActor() const { return getASTType()->isAnyActorType(); }
+
+  /// Is this a type whose value is a value that a function can use in an
+  /// isolated parameter position. This could be a type that actually conforms
+  /// to AnyActor or it could be a type like any Actor, Optional<any Actor> or
+  /// Builtin.ImplicitActor that do not conform to Actor but from which we can
+  /// derive a value that conforms to the Actor protocol.
+  bool canBeIsolatedTo() const { return getASTType()->canBeIsolatedTo(); }
 
   /// Returns true if this function conforms to the Sendable protocol.
   ///
@@ -1015,8 +1087,31 @@ public:
   /// Return '()'
   static SILType getEmptyTupleType(const ASTContext &C);
 
+  /// Return (elementTypes) with control of category.
+  static SILType getTupleType(const ASTContext &ctx,
+                              ArrayRef<SILType> elementTypes,
+                              SILValueCategory category);
+
+  /// Return $(elementTypes)
+  static SILType getTupleObjectType(const ASTContext &ctx,
+                                    ArrayRef<SILType> elementTypes) {
+    return getTupleType(ctx, elementTypes, SILValueCategory::Object);
+  }
+
+  /// Return $*(elementTypes)
+  static SILType getTupleAddressType(const ASTContext &ctx,
+                                     ArrayRef<SILType> elementTypes) {
+    return getTupleType(ctx, elementTypes, SILValueCategory::Address);
+  }
+
   /// Get the type for opaque actor isolation values.
   static SILType getOpaqueIsolationType(const ASTContext &C);
+
+  /// Return Builtin.ImplicitActor.
+  static SILType getBuiltinImplicitActorType(const ASTContext &ctx);
+
+  /// Return UnsafeRawPointer.
+  static SILType getUnsafeRawPointer(const ASTContext &ctx);
 
   //
   // Utilities for treating SILType as a pointer-like type.
@@ -1043,6 +1138,10 @@ public:
   void dump() const;
   void print(raw_ostream &OS,
              const PrintOptions &PO = PrintOptions::printSIL()) const;
+
+  /// Print SIL type properties used by abstract type lowering.
+  void printForAbstractTypeLayoutInfo(raw_ostream &OS, SILModule &M,
+                                   TypeExpansionContext expansion) const;
 
   std::string getDebugDescription() const;
 };
@@ -1133,12 +1232,6 @@ struct DenseMapInfo<swift::SILType> {
   using SILType = swift::SILType;
   using PointerMapInfo = DenseMapInfo<void*>;
 public:
-  static SILType getEmptyKey() {
-    return SILType::getFromOpaqueValue(PointerMapInfo::getEmptyKey());
-  }
-  static SILType getTombstoneKey() {
-    return SILType::getFromOpaqueValue(PointerMapInfo::getTombstoneKey());
-  }
   static unsigned getHashValue(SILType t) {
     return PointerMapInfo::getHashValue(t.getOpaqueValue());
   }

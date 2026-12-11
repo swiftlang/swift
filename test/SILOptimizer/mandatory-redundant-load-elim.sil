@@ -582,7 +582,13 @@ bb2:
   %4 = function_ref @nativeobject_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
   apply %4(%3) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
   end_borrow %3 : $Builtin.NativeObject
+  cond_br undef, bb3, bb4
+
+bb3:
   br bb2
+
+bb4:
+  unreachable
 }
 
 // load_borrow is currently not optimized
@@ -1304,7 +1310,13 @@ bb2:
   %4 = function_ref @nativeobject_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
   apply %4(%3) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
   destroy_value %3 : $Builtin.NativeObject
+  cond_br undef, bb3, bb4
+
+bb3:
   br bb2
+
+bb4:
+  unreachable
 }
 
 // CHECK-LABEL: sil [ossa] @load_copy_loop_promote_with_loop_2 : $@convention(thin) (@owned NativeObjectPair) -> () {
@@ -1922,3 +1934,90 @@ bb0(%0 : $MyInt, %1 : @guaranteed $Foo, %2 : @guaranteed $Baz):
   dealloc_stack %3 : $*MyInt
   return %38 : $MyInt
 } // end sil function '$s27capture_promotion_ownership05test_a1_B0SiycyFSiycfU_Tf2iii_n'
+
+sil_global @gi : $Int
+
+// CHECK:     sil [ossa] @test_global :
+// CHECK-NOT:   load
+// CHECK:       return %0
+// CHECK:     } // end sil function 'test_global'
+sil [ossa] @test_global : $@convention(thin) (Int) -> Int {
+bb0(%0 : $Int):
+  %1 = global_addr @gi : $*Int
+  store %0 to [trivial] %1
+  %3 = load [trivial] %1
+  return %3
+}
+
+sil @getOptInt : $@convention(thin) () -> Optional<Int>
+
+// The available value of the load in the outer loop is `%15`, which is a block argument of `bb4`
+// (the `switch_enum` payload of the inner loop). The SSA-updater must not mistake such a
+// pre-existing block argument for a phi it inserted itself, otherwise it doesn't insert the
+// required phi in `bb7` and the store in `bb5` is incorrectly forwarded on the `bb6` path, too.
+//
+// CHECK-LABEL: sil hidden [ossa] @conditional_store_in_nested_loop :
+// CHECK:       bb5:
+// CHECK:         store [[STORED:%.*]] to [trivial]
+// CHECK:         br bb7([[STORED]] : $Int)
+// CHECK:       bb6:
+// CHECK:         br bb7([[OUTER:%.*]] : $Int)
+// CHECK:       bb7([[PHI:%.*]] : $Int):
+// CHECK-NEXT:    br bb3([[PHI]] : $Int)
+// CHECK:       } // end sil function 'conditional_store_in_nested_loop'
+sil hidden [ossa] @conditional_store_in_nested_loop : $@convention(thin) (Int) -> Int {
+bb0(%0 : $Int):
+  %1 = alloc_stack [var_decl] $Int, var, name "b", type $Int
+  store %0 to [trivial] %1
+  br bb1
+
+bb1:
+  %f1 = function_ref @getOptInt : $@convention(thin) () -> Optional<Int>
+  %o1 = apply %f1() : $@convention(thin) () -> Optional<Int>
+  switch_enum %o1, case #Optional.some!enumelt: bb2, case #Optional.none!enumelt: bb9
+
+bb2(%i : $Int):
+  br bb3
+
+bb3:
+  %f2 = function_ref @getOptInt : $@convention(thin) () -> Optional<Int>
+  %o2 = apply %f2() : $@convention(thin) () -> Optional<Int>
+  switch_enum %o2, case #Optional.some!enumelt: bb4, case #Optional.none!enumelt: bb8
+
+bb4(%j : $Int):
+  cond_br undef, bb5, bb6
+
+bb5:
+  %acc = begin_access [modify] [static] %1
+  store %j to [trivial] %acc
+  end_access %acc
+  br bb7
+
+bb6:
+  br bb7
+
+bb7:
+  br bb3
+
+bb8:
+  br bb1
+
+bb9:
+  %racc = begin_access [read] [static] %1
+  %r = load [trivial] %racc
+  end_access %racc
+  dealloc_stack %1
+  return %r
+}
+
+// The mandatory RLE doesn't optimize loads from function arguments.
+// CHECK-LABEL: sil [ossa] @dont_optimize_inout_argument :
+// CHECK:         [[L:%.*]] = load [trivial] %0
+// CHECK-NEXT:    return [[L]]
+// CHECK-LABEL: } // end sil function 'dont_optimize_inout_argument'
+sil [ossa] @dont_optimize_inout_argument : $@convention(thin) (@inout Builtin.Int32, Builtin.Int32) -> Builtin.Int32 {
+bb0(%0 : $*Builtin.Int32, %1 : $Builtin.Int32):
+  store %1 to [trivial] %0
+  %3 = load [trivial] %0
+  return %3
+}

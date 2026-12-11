@@ -19,6 +19,7 @@
 #ifndef SWIFT_BASIC_SIMPLE_DISPLAY_H
 #define SWIFT_BASIC_SIMPLE_DISPLAY_H
 
+#include "swift/Basic/LLVM.h"
 #include "llvm/ADT/TinyPtrVector.h"
 #include "llvm/Support/raw_ostream.h"
 #include <tuple>
@@ -164,10 +165,10 @@ namespace swift {
   template<typename T, typename U>
   void simple_display(llvm::raw_ostream &out,
                       const llvm::PointerUnion<T, U> &ptrUnion) {
-    if (const auto t = ptrUnion.template dyn_cast<T>())
+    if (const auto t = dyn_cast<T>(ptrUnion))
       simple_display(out, t);
     else
-      simple_display(out, ptrUnion.template get<U>());
+      simple_display(out, cast<U>(ptrUnion));
   }
 }
 

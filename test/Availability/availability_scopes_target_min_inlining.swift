@@ -1,4 +1,4 @@
-// RUN: %target-swift-frontend -swift-version 5 -enable-library-evolution -target %target-next-stable-abi-triple -typecheck -dump-availability-scopes -target-min-inlining-version min %s > %t.dump 2>&1
+// RUN: %target-swift-frontend -enable-library-evolution -target %target-next-stable-abi-triple -typecheck -dump-availability-scopes -target-min-inlining-version min %s > %t.dump 2>&1
 // RUN: %FileCheck --strict-whitespace --check-prefix CHECK-%target-os %s < %t.dump
 
 // REQUIRES: swift_stable_abi
@@ -13,8 +13,8 @@
 // CHECK-xros: {{^}}(root version=1.0
 
 // CHECK-macosx-NEXT: {{^}}  (decl_implicit version=10.15 decl=foo()
-// CHECK-ios-NEXT: {{^}}  (decl_implicit version=13 decl=foo()
-// CHECK-tvos-NEXT: {{^}}  (decl_implicit version=13 decl=foo()
-// CHECK-watchos-NEXT: {{^}}  (decl_implicit version=6 decl=foo()
+// CHECK-ios-NEXT: {{^}}  (decl_implicit version=13.0 decl=foo()
+// CHECK-tvos-NEXT: {{^}}  (decl_implicit version=13.0 decl=foo()
+// CHECK-watchos-NEXT: {{^}}  (decl_implicit version=6.0 decl=foo()
 
 func foo() {}

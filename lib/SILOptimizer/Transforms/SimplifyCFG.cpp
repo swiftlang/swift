@@ -32,11 +32,11 @@
 
 #include "swift/SILOptimizer/Transforms/SimplifyCFG.h"
 #include "swift/AST/Module.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/SIL/BasicBlockDatastructures.h"
-#include "swift/SIL/DebugUtils.h"
+#include "swift/SIL/BasicBlockUtils.h"
 #include "swift/SIL/Dominance.h"
 #include "swift/SIL/InstructionUtils.h"
+#include "swift/SIL/NodeDatastructures.h"
 #include "swift/SIL/Projection.h"
 #include "swift/SIL/SILArgument.h"
 #include "swift/SIL/SILModule.h"
@@ -45,17 +45,18 @@
 #include "swift/SIL/Test.h"
 #include "swift/SILOptimizer/Analysis/DeadEndBlocksAnalysis.h"
 #include "swift/SILOptimizer/Analysis/DominanceAnalysis.h"
-#include "swift/SILOptimizer/Analysis/ProgramTerminationAnalysis.h"
 #include "swift/SILOptimizer/Analysis/SimplifyInstruction.h"
 #include "swift/SILOptimizer/PassManager/Passes.h"
 #include "swift/SILOptimizer/PassManager/Transforms.h"
 #include "swift/SILOptimizer/Utils/BasicBlockOptUtils.h"
 #include "swift/SILOptimizer/Utils/CFGOptUtils.h"
 #include "swift/SILOptimizer/Utils/CastOptimizer.h"
+#include "swift/SILOptimizer/Utils/DebugOptUtils.h"
 #include "swift/SILOptimizer/Utils/InstOptUtils.h"
 #include "swift/SILOptimizer/Utils/OwnershipOptUtils.h"
 #include "swift/SILOptimizer/Utils/SILInliner.h"
 #include "swift/SILOptimizer/Utils/SILSSAUpdater.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 
@@ -202,11 +203,9 @@ bool SimplifyCFG::threadEdge(const ThreadInfo &ti) {
 
     ThreadedSuccessorBlock =
         clonedSrc->getSuccessors()[ti.ThreadedSuccessorIdx].getBB();
-    auto Args = ti.ThreadedSuccessorIdx == 0 ? CondTerm->getTrueArgs()
-                                             : CondTerm->getFalseArgs();
-
+    // A cond_br passes no branch arguments (SIL has no critical edges).
     SILBuilderWithScope(CondTerm).createBranch(CondTerm->getLoc(),
-                                               ThreadedSuccessorBlock, Args);
+                                               ThreadedSuccessorBlock);
 
     CondTerm->eraseFromParent();
   } else {
@@ -304,7 +303,8 @@ static SILValue createValueForEdge(SILInstruction *UserInst,
 
   if (auto *CBI = dyn_cast<CondBranchInst>(DominatingTerminator))
     return Builder.createIntegerLiteral(
-        CBI->getLoc(), CBI->getCondition()->getType(), EdgeIdx == 0 ? -1 : 0);
+        CBI->getLoc(), CBI->getCondition()->getType(), EdgeIdx == 0 ? -1 : 0,
+        /*treatAsSigned=*/true);
 
   auto *SEI = cast<SwitchEnumInst>(DominatingTerminator);
   auto *DstBlock = SEI->getSuccessors()[EdgeIdx].getBB();
@@ -507,16 +507,27 @@ bool SimplifyCFG::simplifyThreadedTerminators() {
         auto *LiveBlock = SEI->getCaseDestination(EI->getElement());
         if (!LiveBlock->args_empty()) {
           auto *LiveBlockArg = LiveBlock->getArgument(0);
-          auto NewValue = EI->hasOperand() ? EI->getOperand() : EI;
+
+          auto builder = SILBuilderWithScope(SEI);
+
+          // The default block receives the whole enum value, not the extracted
+          // payload. Only use the payload for explicitly matched case blocks.
+          //
+          // Use unchecked_enum_data to extract the payload instead of using the
+          // enum instruction's operand, to avoid over-consuming the operand if
+          // the enum has other users.
+          bool isDefaultBlock = SEI->hasDefault() && LiveBlock == SEI->getDefaultBB();
+          SILValue NewValue = (!isDefaultBlock && EI->hasOperand())
+                                  ? builder.createUncheckedEnumData(
+                                        SEI->getLoc(), EI, EI->getElement())
+                                  : SILValue(EI);
           LiveBlockArg->replaceAllUsesWith(NewValue);
           LiveBlock->eraseArgument(0);
-          SILBuilderWithScope(SEI).createBranch(SEI->getLoc(), LiveBlock);
+          builder.createBranch(SEI->getLoc(), LiveBlock);
         } else {
           SILBuilderWithScope(SEI).createBranch(SEI->getLoc(), LiveBlock);
         }
         SEI->eraseFromParent();
-        if (EI->use_empty())
-          EI->eraseFromParent();
         HaveChangedCFG = true;
       }
       continue;
@@ -527,13 +538,11 @@ bool SimplifyCFG::simplifyThreadedTerminators() {
         LLVM_DEBUG(llvm::dbgs() << "simplify threaded " << *CondBr);
         SILBasicBlock *TrueSide = CondBr->getTrueBB();
         SILBasicBlock *FalseSide = CondBr->getFalseBB();
-        auto TrueArgs = CondBr->getTrueArgs();
-        auto FalseArgs = CondBr->getFalseArgs();
         bool isFalse = !IL->getValue();
-        auto LiveArgs = isFalse ? FalseArgs : TrueArgs;
         auto *LiveBlock = isFalse ? FalseSide : TrueSide;
+        // A cond_br passes no branch arguments (SIL has no critical edges).
         SILBuilderWithScope(CondBr)
-            .createBranch(CondBr->getLoc(), LiveBlock, LiveArgs);
+            .createBranch(CondBr->getLoc(), LiveBlock);
         CondBr->eraseFromParent();
         if (IL->use_empty())
           IL->eraseFromParent();
@@ -553,13 +562,7 @@ bool SimplifyCFG::dominatorBasedSimplify(DominanceAnalysis *DA) {
   if (!EnableOSSADominatorBasedSimplify && Fn.hasOwnership())
     return false;
 
-  // Split all critical edges such that we can move code onto edges. This is
-  // also required for SSA construction in dominatorBasedSimplifications' jump
-  // threading. It only splits new critical edges it creates by jump threading.
   bool Changed = false;
-  if (!Fn.hasOwnership() && EnableJumpThread) {
-    Changed = splitAllCriticalEdges(Fn, DT, nullptr);
-  }
   unsigned MaxIter = MaxIterationsOfDominatorBasedSimplify;
   SmallVector<SILBasicBlock *, 16> BlocksForWorklist;
 
@@ -687,7 +690,7 @@ getEnumCaseRecursive(SILValue Val, SILBasicBlock *UsedInBB, int RecursionDepth,
     return nullptr;
 
   // Handle the obvious case.
-  if (auto *EI = dyn_cast<EnumInst>(Val))
+  if (auto *EI = dyn_cast<EnumInst>(lookThroughOwnershipInsts(Val)))
     return EI->getElement();
 
   // Check if the value is dominated by a switch_enum, e.g.
@@ -822,42 +825,8 @@ static bool couldSimplifyEnumUsers(SILArgument *BBArg, int Budget,
 }
 
 void SimplifyCFG::findLoopHeaders() {
-  /// Find back edges in the CFG. This performs a dfs search and identifies
-  /// back edges as edges going to an ancestor in the dfs search. If a basic
-  /// block is the target of such a back edge we will identify it as a header.
   LoopHeaders.clear();
-
-  BasicBlockSet Visited(&Fn);
-  BasicBlockSet InDFSStack(&Fn);
-  SmallVector<std::pair<SILBasicBlock *, SILBasicBlock::succ_iterator>, 16>
-      DFSStack;
-
-  auto EntryBB = &Fn.front();
-  DFSStack.push_back(std::make_pair(EntryBB, EntryBB->succ_begin()));
-  Visited.insert(EntryBB);
-  InDFSStack.insert(EntryBB);
-
-  while (!DFSStack.empty()) {
-    auto &D = DFSStack.back();
-    // No successors.
-    if (D.second == D.first->succ_end()) {
-      // Retreat the dfs search.
-      DFSStack.pop_back();
-      InDFSStack.erase(D.first);
-    } else {
-      // Visit the next successor.
-      SILBasicBlock *NextSucc = *(D.second);
-      ++D.second;
-      if (Visited.insert(NextSucc)) {
-        InDFSStack.insert(NextSucc);
-        DFSStack.push_back(std::make_pair(NextSucc, NextSucc->succ_begin()));
-      } else if (InDFSStack.contains(NextSucc)) {
-        // We have already visited this node and it is in our dfs search. This
-        // is a back-edge.
-        LoopHeaders.insert(NextSucc);
-      }
-    }
-  }
+  swift::findLoopHeaders(Fn, LoopHeaders);
 }
 
 static bool couldRemoveRelease(SILBasicBlock *SrcBB, SILValue SrcV,
@@ -883,6 +852,30 @@ static bool couldRemoveRelease(SILBasicBlock *SrcBB, SILValue SrcV,
     }
 
   return IsReleaseOfDest;
+}
+
+/// Returns true if the condition of \p condBr is computed from \p arg, only
+/// considering instructions in the block of \p condBr.
+/// Only then, substituting a constant for \p arg has a chance to fold the
+/// cond_br after jump threading.
+static bool conditionDependsOnArgument(CondBranchInst *condBr,
+                                       SILArgument *arg) {
+  SILBasicBlock *block = condBr->getParent();
+  ValueWorklist worklist(condBr->getCondition());
+  unsigned numVisitedInsts = 0;
+  while (SILValue v = worklist.pop()) {
+    if (v == arg)
+      return true;
+    auto *inst = v->getDefiningInstruction();
+    if (!inst || inst->getParent() != block)
+      continue;
+    // Avoid compile time problems for corner cases of very large blocks.
+    if (++numVisitedInsts > 16)
+      return false;
+    for (SILValue op : inst->getOperandValues())
+      worklist.pushIfNotVisited(op);
+  }
+  return false;
 }
 
 /// Returns true if any instruction in \p block may write memory.
@@ -978,9 +971,14 @@ bool SimplifyCFG::tryJumpThreading(BranchInst *BI) {
   }
 
   if (ThreadingBudget == 0) {
-    if (isa<CondBranchInst>(destTerminator)) {
-      for (auto V : BI->getArgs()) {
-        if (isa<IntegerLiteralInst>(V) || isa<FloatLiteralInst>(V)) {
+    if (auto *condBr = dyn_cast<CondBranchInst>(destTerminator)) {
+      for (unsigned i : indices(BI->getArgs())) {
+        SILValue V = BI->getArg(i);
+        // Jump threading a literal is only worth it if it can simplify the
+        // branch condition. Otherwise we would just duplicate code, which can
+        // lead to exponential code growth for chains of diamond-shaped CFGs.
+        if ((isa<IntegerLiteralInst>(V) || isa<FloatLiteralInst>(V)) &&
+            conditionDependsOnArgument(condBr, DestBB->getArgument(i))) {
           ThreadingBudget = 4;
           break;
         }
@@ -1207,6 +1205,86 @@ TrampolineDest::TrampolineDest(SILBasicBlock *sourceBB,
   destBB = destBlock;
 }
 
+/// Clones the debug_values of a bypassed \p trampolineBB before \p insertPt.
+static void forwardTrampolineDebugValues(SILBasicBlock *trampolineBB,
+                                         SILInstruction *insertPt) {
+  for (SILInstruction &inst : *trampolineBB) {
+    if (isa<DebugValueInst>(inst))
+      inst.clone(insertPt);
+  }
+}
+
+/// Identifies the variable described by \p dvi. Fragments are separate
+/// variables.
+static SILDebugVariable getVariableKey(DebugValueInst *dvi) {
+  SILDebugVariable var = *dvi->getVarInfo();
+  var.Type = std::nullopt;
+  var.DIExpr = var.DIExpr.getFragmentPart();
+  return var;
+}
+
+/// Whether \p a and \p b describe the same value of a variable.
+static bool isSameDebugValue(DebugValueInst *a, DebugValueInst *b) {
+  // Debug reconstruction blocks are not compared.
+  if (a->getDebugReconstructionBlock() || b->getDebugReconstructionBlock())
+    return false;
+  return a->getSingleOperand() == b->getSingleOperand() &&
+         a->getCompleteVarInfo() == b->getCompleteVarInfo() &&
+         a->usesMoveableValueDebugInfo() == b->usesMoveableValueDebugInfo() &&
+         a->hasTrace() == b->hasTrace();
+}
+
+/// Creates a debug_value before \p insertPt which describes the variable of
+/// \p dvi as optimized out.
+static void createKilledDebugValue(DebugValueInst *dvi,
+                                   SILInstruction *insertPt) {
+  SILBuilderWithScope builder(insertPt);
+  builder.createKilledDebugValue(dvi->getLoc(), dvi->getCompleteVarInfo(),
+                                 dvi->usesMoveableValueDebugInfo());
+}
+
+/// Joins the debug_values of \p trampolineBBs, the paths to a common
+/// destination, before \p insertPt. The last debug_value of a variable in each
+/// path is kept if it is the same on all paths, and killed otherwise.
+static void joinTrampolineDebugValues(ArrayRef<SILBasicBlock *> trampolineBBs,
+                                      SILInstruction *insertPt) {
+  size_t trampolineCount = trampolineBBs.size();
+  // Map of each debug variable to the debug_values defining them in each
+  // trampoline. The SmallVector stores one debug_value per trampoline.
+  llvm::MapVector<SILDebugVariable, SmallVector<DebugValueInst *, 2>>
+      lastDebugValues;
+  for (size_t i = 0; i != trampolineCount; ++i) {
+    for (SILInstruction &inst : *trampolineBBs[i]) {
+      auto *dvi = dyn_cast<DebugValueInst>(&inst);
+      if (!dvi)
+        continue;
+      auto &debugValues = lastDebugValues[getVariableKey(dvi)];
+      debugValues.resize(trampolineCount);
+      // Set this debug_value as defining the variable for the current
+      // trampoline. Only the last definition is kept.
+      debugValues[i] = dvi;
+    }
+  }
+  for (auto &entry : lastDebugValues) {
+    ArrayRef<DebugValueInst *> debugValues = entry.second;
+    // Find the first nonnull debug_value, and check if the debug_value is the
+    // same in all trampolines.
+    DebugValueInst *first =
+        *llvm::find_if(debugValues, [](DebugValueInst *dvi) { return dvi; });
+    bool allSame = llvm::all_of(debugValues, [&](DebugValueInst *dvi) {
+      return dvi && isSameDebugValue(dvi, first);
+    });
+    // The debug_value is cloned if they are all the same, otherwise it is
+    // killed. Debug reconstruction block comparison is not supported.
+    // Moving the debug_value up is safe: as critical edges don't exist in
+    // SIL, all values that exist in the trampoline exist at insertPt.
+    if (allSame)
+      first->clone(insertPt);
+    else
+      createKilledDebugValue(first, insertPt);
+  }
+}
+
 #ifndef NDEBUG
 /// Is the block reachable from the entry.
 static bool isReachable(SILBasicBlock *Block) {
@@ -1229,11 +1307,17 @@ static llvm::cl::opt<bool> SimplifyUnconditionalBranches(
     "simplify-cfg-simplify-unconditional-branches", llvm::cl::init(true));
 
 /// Returns true if \p block has less instructions than \p other.
+/// Debug instructions are not counted, so they cannot change the block order.
 static bool hasLessInstructions(SILBasicBlock *block, SILBasicBlock *other) {
-  auto blockIter = block->begin();
-  auto blockEnd = block->end();
-  auto otherIter = other->begin();
-  auto otherEnd = other->end();
+  auto isNonDebug = [](SILInstruction &inst) {
+    return !inst.isDebugInstruction();
+  };
+  auto blockInsts = llvm::make_filter_range(*block, isNonDebug);
+  auto otherInsts = llvm::make_filter_range(*other, isNonDebug);
+  auto blockIter = blockInsts.begin();
+  auto blockEnd = blockInsts.end();
+  auto otherIter = otherInsts.begin();
+  auto otherEnd = otherInsts.end();
   while (true) {
     if (otherIter == otherEnd)
       return false;
@@ -1357,6 +1441,8 @@ bool SimplifyCFG::simplifyBranchBlock(BranchInst *BI) {
     LLVM_DEBUG(llvm::dbgs()
                << "jump to trampoline from bb" << BB->getDebugID() << " to bb"
                << trampolineDest.destBB->getDebugID() << '\n');
+    // Debug values from the bypassed trampoline are forwarded before the `br`.
+    forwardTrampolineDebugValues(DestBB, BI);
     SILBuilderWithScope(BI).createBranch(BI->getLoc(), trampolineDest.destBB,
                                          trampolineDest.newSourceBranchArgs);
     // Eliminating the trampoline can expose opportunities to improve the
@@ -1480,7 +1566,8 @@ static SILValue invertExpectAndApplyTo(SILBuilder &Builder,
   if (!IL)
     return V;
   SILValue NegatedExpectedValue = Builder.createIntegerLiteral(
-      IL->getLoc(), Args[1]->getType(), IL->getValue() == 0 ? -1 : 0);
+      IL->getLoc(), Args[1]->getType(), IL->getValue() == 0 ? -1 : 0,
+      /*treatAsSigned=*/true);
   return Builder.createBuiltin(BI->getLoc(), BI->getName(), BI->getType(), {},
                                {V, NegatedExpectedValue});
 }
@@ -1494,8 +1581,9 @@ bool SimplifyCFG::simplifyCondBrBlock(CondBranchInst *BI) {
   auto *ThisBB = BI->getParent();
   SILBasicBlock *TrueSide = BI->getTrueBB();
   SILBasicBlock *FalseSide = BI->getFalseBB();
-  auto TrueArgs = BI->getTrueArgs();
-  auto FalseArgs = BI->getFalseArgs();
+  // A cond_br passes no branch arguments (SIL has no critical edges).
+  ArrayRef<SILValue> TrueArgs;
+  ArrayRef<SILValue> FalseArgs;
 
   // If the condition is an integer literal, we can constant fold the branch.
   if (auto *IL = dyn_cast<IntegerLiteralInst>(BI->getCondition())) {
@@ -1533,7 +1621,7 @@ bool SimplifyCFG::simplifyCondBrBlock(CondBranchInst *BI) {
           Builder.createCondBranch(
               BI->getLoc(),
               invertExpectAndApplyTo(Builder, BI->getCondition(), Cond),
-              FalseSide, FalseArgs, TrueSide, TrueArgs, BI->getFalseBBCount(),
+              FalseSide, TrueSide, BI->getFalseBBCount(),
               BI->getTrueBBCount());
           BI->eraseFromParent();
           addToWorklist(ThisBB);
@@ -1578,12 +1666,14 @@ bool SimplifyCFG::simplifyCondBrBlock(CondBranchInst *BI) {
                << "true-trampoline from bb" << ThisBB->getDebugID() << " to bb"
                << trueTrampolineDest.destBB->getDebugID() << '\n');
 
-    SmallVector<SILValue, 4> falseArgsCopy(FalseArgs.begin(), FalseArgs.end());
     eraseTrampolineDestArgs(trueTrampolineDest);
+    // Debug values from the bypassed trampoline are forwarded to its
+    // destination, as the destination has exactly one predecessor.
+    forwardTrampolineDebugValues(TrueSide,
+                                 &*trueTrampolineDest.destBB->begin());
     SILBuilderWithScope(BI).createCondBranch(
         BI->getLoc(), BI->getCondition(), trueTrampolineDest.destBB,
-        {}, FalseSide, falseArgsCopy,
-        BI->getTrueBBCount(), BI->getFalseBBCount());
+        FalseSide, BI->getTrueBBCount(), BI->getFalseBBCount());
     BI->eraseFromParent();
 
     substitutedBlockPreds(TrueSide, ThisBB);
@@ -1601,11 +1691,12 @@ bool SimplifyCFG::simplifyCondBrBlock(CondBranchInst *BI) {
                << "false-trampoline from bb" << ThisBB->getDebugID() << " to bb"
                << falseTrampolineDest.destBB->getDebugID() << '\n');
 
-    SmallVector<SILValue, 4> trueArgsCopy(TrueArgs.begin(), TrueArgs.end());
     eraseTrampolineDestArgs(falseTrampolineDest);
+    forwardTrampolineDebugValues(FalseSide,
+                                 &*falseTrampolineDest.destBB->begin());
     SILBuilderWithScope(BI).createCondBranch(
-        BI->getLoc(), BI->getCondition(), TrueSide, trueArgsCopy,
-        falseTrampolineDest.destBB, {}, BI->getTrueBBCount(),
+        BI->getLoc(), BI->getCondition(), TrueSide,
+        falseTrampolineDest.destBB, BI->getTrueBBCount(),
         BI->getFalseBBCount());
     BI->eraseFromParent();
 
@@ -1617,28 +1708,16 @@ bool SimplifyCFG::simplifyCondBrBlock(CondBranchInst *BI) {
 
   // Simplify cond_br where both sides jump to the same blocks with the same
   // args.
-  auto condBrToBr = [&](ArrayRef<SILValue> branchArgs, SILBasicBlock *newDest) {
+  if (trueTrampolineDest && (trueTrampolineDest == falseTrampolineDest)) {
     LLVM_DEBUG(llvm::dbgs()
                << "replace cond_br with same dests with br: " << *BI);
-    SILBuilderWithScope(BI).createBranch(BI->getLoc(), newDest, branchArgs);
+    joinTrampolineDebugValues({TrueSide, FalseSide}, BI);
+    SILBuilderWithScope(BI).createBranch(BI->getLoc(),
+                                         trueTrampolineDest.destBB,
+                                         trueTrampolineDest.newSourceBranchArgs);
     BI->eraseFromParent();
     addToWorklist(ThisBB);
     ++NumConstantFolded;
-  };
-  if (trueTrampolineDest.destBB == FalseSide
-      && trueTrampolineDest.newSourceBranchArgs == FalseArgs) {
-    condBrToBr(trueTrampolineDest.newSourceBranchArgs, FalseSide);
-    removeIfDead(TrueSide);
-    return true;
-  }
-  if (falseTrampolineDest.destBB == TrueSide) {
-    condBrToBr(falseTrampolineDest.newSourceBranchArgs, TrueSide);
-    removeIfDead(FalseSide);
-    return true;
-  }
-  if (trueTrampolineDest && (trueTrampolineDest == falseTrampolineDest)) {
-    condBrToBr(trueTrampolineDest.newSourceBranchArgs,
-               trueTrampolineDest.destBB);
     removeIfDead(TrueSide);
     removeIfDead(FalseSide);
     return true;
@@ -1648,7 +1727,7 @@ bool SimplifyCFG::simplifyCondBrBlock(CondBranchInst *BI) {
   // select_enum with the first case and swap our operands. This simplifies
   // later dominance based processing.
   if (auto *SEI = dyn_cast<SelectEnumInst>(BI->getCondition())) {
-    EnumDecl *E = SEI->getEnumOperand()->getType().getEnumOrBoundGenericEnum();
+    EnumDecl *E = SEI->getEnumOperand()->getType().getEnumDecl();
 
     auto AllElts = E->getAllElements();
     auto Iter = AllElts.begin();
@@ -1743,11 +1822,19 @@ bool SimplifyCFG::simplifyCondBrBlock(CondBranchInst *BI) {
 
 // Does this basic block consist of only an "unreachable" instruction?
 static bool isOnlyUnreachable(SILBasicBlock *BB) {
-  auto *Term = BB->getTerminator();
-  if (!isa<UnreachableInst>(Term))
-    return false;
-
-  return (&*BB->begin() == BB->getTerminator());
+  for (SILInstruction &inst : *BB) {
+    switch (inst.getKind()) {
+    case SILInstructionKind::EndBorrowInst:
+    case SILInstructionKind::DestroyValueInst:
+    case SILInstructionKind::EndLifetimeInst:
+    case SILInstructionKind::DeallocStackInst:
+    case SILInstructionKind::UnreachableInst:
+      break;
+    default:
+      return false;
+    }
+  }
+  return true;
 }
 
 
@@ -1781,17 +1868,21 @@ bool SimplifyCFG::simplifySwitchEnumUnreachableBlocks(SwitchEnumInst *SEI) {
   LLVM_DEBUG(llvm::dbgs() << "remove unreachable case " << *SEI);
 
   if (!Dest) {
-    addToWorklist(SEI->getParent());
-    SILBuilderWithScope(SEI).createUnreachable(SEI->getLoc());
-    for (auto &succ : SEI->getSuccessors()) {
-      succ.getBB()->removeDeadBlock();
-    }
-    SEI->eraseFromParent();
-    return true;
+    if (Count == 0)
+      return false;
+    // If all successors end in unreachable, pick the first one.
+    auto enumCase = SEI->getCase(0);
+    Element = enumCase.first;
+    Dest = enumCase.second;
   }
 
   if (Dest->args_empty()) {
-    SILBuilderWithScope(SEI).createBranch(SEI->getLoc(), Dest);
+    SILBuilderWithScope builder(SEI);
+    if (SEI->getOperand()->getOwnershipKind() == OwnershipKind::Owned) {
+      // Note that a `destroy_value` would be wrong for non-copyable enums with deinits.
+      builder.createEndLifetime(SEI->getLoc(), SEI->getOperand());
+    }
+    builder.createBranch(SEI->getLoc(), Dest);
 
     addToWorklist(SEI->getParent());
     addToWorklist(Dest);
@@ -1845,8 +1936,15 @@ static FunctionTest SimplifyCFGSimplifySwitchEnumUnreachableBlocks(
                   /*EnableJumpThread=*/false)
           .simplifySwitchEnumUnreachableBlocks(
               cast<SwitchEnumInst>(arguments.takeInstruction()));
+      removeUnreachableBlocks(function);
     });
 } // end namespace swift::test
+
+/// Unlike onlyAffectsRefCount, accept copy_value. These block scans check for
+/// side effects, not escaping uses.
+static bool onlyAffectsRefCountOrCopies(SILInstruction *inst) {
+  return onlyAffectsRefCount(inst) || isa<CopyValueInst>(inst);
+}
 
 /// Checks that the someBB only contains obj_method calls (possibly chained) on
 /// the optional value.
@@ -1875,7 +1973,7 @@ static bool containsOnlyObjMethodCallOnOptional(SILValue optionalValue,
   SmallVector<SILValue, 4> objCApplies;
   for (auto &i : *someBB) {
     SILInstruction *inst = &i;
-    if (onlyAffectsRefCount(inst))
+    if (onlyAffectsRefCountOrCopies(inst))
       continue;
     if (inst->isDebugInstruction())
       continue;
@@ -1896,7 +1994,7 @@ static bool containsOnlyObjMethodCallOnOptional(SILValue optionalValue,
     if (auto *refCast = dyn_cast<UncheckedRefCastInst>(inst)) {
       // An unchecked_ref_cast on a safe objc_method apply behaves like the
       // optional (it is null if the optional was null).
-      if (refCast->getType().getClassOrBoundGenericClass() &&
+      if (refCast->getType().getClassDecl() &&
           std::find(objCApplies.begin(), objCApplies.end(),
                     refCast->getOperand()) != objCApplies.end())
         optionalPayloads.push_back(refCast);
@@ -1946,7 +2044,7 @@ static bool onlyForwardsNone(SILBasicBlock *noneBB, SILBasicBlock *someBB,
   while (noneBB->getSingleSuccessorBlock() != someBB->getSingleSuccessorBlock()) {
     for (auto &i : *noneBB) {
       auto *inst = &i;
-      if (isa<BranchInst>(inst) || onlyAffectsRefCount(inst) ||
+      if (isa<BranchInst>(inst) || onlyAffectsRefCountOrCopies(inst) ||
           inst->isDebugInstruction())
         continue;
       return false;
@@ -1957,7 +2055,7 @@ static bool onlyForwardsNone(SILBasicBlock *noneBB, SILBasicBlock *someBB,
   SILValue optionalNone;
   for (auto &i : *noneBB) {
     auto *inst = &i;
-    if (onlyAffectsRefCount(inst) || inst->isDebugInstruction())
+    if (onlyAffectsRefCountOrCopies(inst) || inst->isDebugInstruction())
       continue;
     if (auto *none = dyn_cast<EnumInst>(inst)) {
       if (none->getElement() !=
@@ -2084,7 +2182,7 @@ bool SimplifyCFG::simplifySwitchEnumOnObjcClassOptional(SwitchEnumInst *SEI) {
   auto optional = SEI->getOperand();
   auto optionalPayloadType = optional->getType().getOptionalObjectType();
   if (!optionalPayloadType ||
-      !optionalPayloadType.getClassOrBoundGenericClass())
+      !optionalPayloadType.getClassDecl())
     return false;
 
   if (SEI->getNumCases() != 2)
@@ -2155,6 +2253,7 @@ static FunctionTest SimplifyCFGSwitchEnumOnObjcClassOptional(
                   /*EnableJumpThread=*/false)
           .simplifySwitchEnumOnObjcClassOptional(
               cast<SwitchEnumInst>(arguments.takeInstruction()));
+      removeUnreachableBlocks(function);
     });
 } // end namespace swift::test
 
@@ -2206,7 +2305,7 @@ bool SimplifyCFG::simplifySwitchEnumBlock(SwitchEnumInst *SEI) {
   }
 
   if (EI && isInstructionTriviallyDead(EI)) {
-    EI->replaceAllUsesOfAllResultsWithUndef();
+    salvageDebugInfo(EI);
     EI->eraseFromParent();
   }
 
@@ -2234,6 +2333,7 @@ static FunctionTest SimplifyCFGSimplifySwitchEnumBlock(
                   /*EnableJumpThread=*/false)
           .simplifySwitchEnumBlock(
               cast<SwitchEnumInst>(arguments.takeInstruction()));
+      removeUnreachableBlocks(function);
     });
 } // end namespace swift::test
 
@@ -2343,8 +2443,6 @@ bool SimplifyCFG::simplifyUnreachableBlock(UnreachableInst *UI) {
     case SILInstructionKind::StrongReleaseInst:
     case SILInstructionKind::RetainValueInst:
     case SILInstructionKind::ReleaseValueInst:
-    case SILInstructionKind::DestroyValueInst:
-    case SILInstructionKind::EndBorrowInst:
       break;
     // We can only ignore a dealloc_stack instruction if we can ignore all
     // instructions in the block.
@@ -2527,16 +2625,66 @@ static bool isTryApplyOfConvertFunction(TryApplyInst *TAI,
 static bool isTryApplyWithUnreachableError(TryApplyInst *TAI,
                                            SILValue &Callee,
                                            SILType &CalleeType) {
-  SILBasicBlock *ErrorBlock = TAI->getErrorBB();
-  TermInst *Term = ErrorBlock->getTerminator();
-  if (!isa<UnreachableInst>(Term))
+  if (isOnlyUnreachable(TAI->getErrorBB())) {
+    Callee = TAI->getCallee();
+    CalleeType = TAI->getSubstCalleeSILType();
+    return true;
+  }
+  return false;
+}
+
+/// Determines how the apply that replaces \p TAI calls \p callee, which is
+/// converted to the try_apply's callee, and returns false if it can't.
+///
+/// If the try_apply is the only user of each conversion, and each conversion
+/// forwards the ownership of its operand, they're deleted along with it, and
+/// the apply uses the callee as the try_apply used the conversions. Otherwise,
+/// the conversions still use the callee, so the apply needs a copy of the
+/// callee, and a consumed old callee is destroyed.
+static bool canReplaceConvertedCallee(
+    TryApplyInst *TAI, SILValue callee,
+    SmallVectorImpl<SingleValueInstruction *> &deadConversions,
+    bool &needsCalleeCopy) {
+  needsCalleeCopy = false;
+
+  // If the try_apply's callee doesn't need to be cleaned up, neither does
+  // the callee it was converted from, so the apply can use the callee as is.
+  SILValue oldCallee = TAI->getCallee();
+  if (!requiresOSSACleanup(oldCallee))
+    return true;
+
+  // isTryApplyOfConvertFunction ensures that the use-def chain from the
+  // try_apply's callee to the callee only involves conversion instructions.
+  for (SILValue value = oldCallee; value != callee;) {
+    auto *conversion = cast<SingleValueInstruction>(value);
+    Operand &operand = conversion->getAllOperands()[0];
+    // A conversion that doesn't forward ownership, such as a
+    // convert_escape_to_noescape of an escaping closure, leaves the callee
+    // with a lifetime of its own, so the apply can't take its place.
+    auto ownership = operand.getOperandOwnership();
+    if (!hasOneNonDebugUse(value) ||
+        (ownership != OperandOwnership::ForwardingConsume &&
+         ownership != OperandOwnership::GuaranteedForwarding &&
+         ownership != OperandOwnership::TrivialUse)) {
+      deadConversions.clear();
+      break;
+    }
+    deadConversions.push_back(conversion);
+    value = operand.get();
+  }
+  if (!deadConversions.empty())
+    return true;
+
+  SILFunction *fn = TAI->getFunction();
+  needsCalleeCopy = requiresOSSACleanup(callee);
+  // A noncopyable callee, such as an exactly-once closure, can't be copied.
+  if (needsCalleeCopy && callee->getType().isMoveOnly())
     return false;
-  
-  if (&*ErrorBlock->begin() != Term)
+  // A consumed old callee would have to be destroyed, which isn't possible if
+  // it can't be destroyed implicitly, as an exactly-once closure can't.
+  if (TAI->getCalleeOperand()->isConsuming() &&
+      !oldCallee->getType().isImplicitlyDestroyable(*fn))
     return false;
-  
-  Callee = TAI->getCallee();
-  CalleeType = TAI->getSubstCalleeSILType();
   return true;
 }
 
@@ -2544,99 +2692,128 @@ bool SimplifyCFG::simplifyTryApplyBlock(TryApplyInst *TAI) {
   SILValue Callee;
   SILType CalleeType;
 
-  // Two reasons for converting a try_apply to an apply.
-  if (isTryApplyOfConvertFunction(TAI, Callee, CalleeType) ||
-      isTryApplyWithUnreachableError(TAI, Callee, CalleeType)) {
-
-    LLVM_DEBUG(llvm::dbgs() << "simplify try_apply block\n");
-
-    auto CalleeFnTy = CalleeType.castTo<SILFunctionType>();
-    SILFunctionConventions calleeConv(CalleeFnTy, TAI->getModule());
-    auto ResultTy = calleeConv.getSILResultType(
-        TAI->getFunction()->getTypeExpansionContext());
-    auto OrigResultTy = TAI->getNormalBB()->getArgument(0)->getType();
-
-    SILBuilderWithScope Builder(TAI);
-
-    auto TargetFnTy = CalleeFnTy;
-    if (TargetFnTy->isPolymorphic()) {
-      TargetFnTy = TargetFnTy->substGenericArgs(
-          TAI->getModule(), TAI->getSubstitutionMap(),
-          Builder.getTypeExpansionContext());
-    }
-    SILFunctionConventions targetConv(TargetFnTy, TAI->getModule());
-
-    auto OrigFnTy = TAI->getCallee()->getType().getAs<SILFunctionType>();
-    if (OrigFnTy->isPolymorphic()) {
-      OrigFnTy = OrigFnTy->substGenericArgs(TAI->getModule(),
-                                            TAI->getSubstitutionMap(),
-                                            Builder.getTypeExpansionContext());
-    }
-    SILFunctionConventions origConv(OrigFnTy, TAI->getModule());
-    auto context = TAI->getFunction()->getTypeExpansionContext();
-    SmallVector<SILValue, 8> Args;
-    unsigned numArgs = TAI->getNumArguments();
-    unsigned calleeArgIdx = 0;
-    for (unsigned i = 0; i < numArgs; ++i) {
-      auto Arg = TAI->getArgument(i);
-      if (origConv.isArgumentIndexOfIndirectErrorResult(i) &&
-          !targetConv.isArgumentIndexOfIndirectErrorResult(i)) {
-        continue;
-      }
-      // Cast argument if required.
-      std::tie(Arg, std::ignore) = castValueToABICompatibleType(
-          &Builder, PM, TAI->getLoc(), Arg, origConv.getSILArgumentType(i, context),
-          targetConv.getSILArgumentType(calleeArgIdx, context), {TAI});
-      Args.push_back(Arg);
-      calleeArgIdx += 1;
-    }
-
-    LLVM_DEBUG(llvm::dbgs() << "replace with apply: " << *TAI);
-
-    // If the new callee is owned, copy it to extend the lifetime
-    //
-    // TODO: The original convert_function will likely be dead after
-    // replacement. It could be deleted on-the-fly with a utility to avoid
-    // creating a new copy.
-    auto calleeLoc = RegularLocation::getAutoGeneratedLocation();
-    auto newCallee = Callee;
-    if (requiresOSSACleanup(newCallee)) {
-      newCallee = SILBuilderWithScope(newCallee->getNextInstruction())
-        .createCopyValue(calleeLoc, newCallee);
-      newCallee = makeValueAvailable(newCallee, TAI->getParent());
-    }
-
-    ApplyOptions Options = TAI->getApplyOptions();
-    if (CalleeFnTy->hasErrorResult())
-      Options |= ApplyFlags::DoesNotThrow;
-    ApplyInst *NewAI = Builder.createApply(TAI->getLoc(), newCallee,
-                                           TAI->getSubstitutionMap(),
-                                           Args, Options);
-
-    auto Loc = TAI->getLoc();
-    auto *NormalBB = TAI->getNormalBB();
-
-    assert(NewAI->getOwnershipKind() != OwnershipKind::Guaranteed);
-    // Non-guaranteed values don't need use points when casting.
-    SILValue CastedResult;
-    std::tie(CastedResult, std::ignore) = castValueToABICompatibleType(
-      &Builder, PM, Loc, NewAI, ResultTy, OrigResultTy, /*usePoints*/ {});
-
-    BranchInst *branch = Builder.createBranch(Loc, NormalBB, { CastedResult });
-
-    auto *oldCalleeOper = TAI->getCalleeOperand();
-    if (oldCalleeOper->getOwnershipConstraint().isConsuming()) {
-      // Destroy the oldCallee before the new call.
-      SILBuilderWithScope(NewAI).createDestroyValue(
-        TAI->getLoc(), oldCalleeOper->get());
-    } else if (newCallee != Callee) {
-      // Destroy the copied newCallee after the call.
-      SILBuilderWithScope(branch).createDestroyValue(TAI->getLoc(), newCallee);
-    }
-    TAI->eraseFromParent();
-    return true;
+  // Two reasons for converting a try_apply to an apply. When the error block
+  // is unreachable, the new apply calls the same value as the try_apply, and
+  // uses it in the same way.
+  SmallVector<SingleValueInstruction *, 4> deadConversions;
+  bool needsCalleeCopy = false;
+  bool isConversion =
+      isTryApplyOfConvertFunction(TAI, Callee, CalleeType) &&
+      canReplaceConvertedCallee(TAI, Callee, deadConversions, needsCalleeCopy);
+  if (!isConversion) {
+    deadConversions.clear();
+    needsCalleeCopy = false;
+    if (!isTryApplyWithUnreachableError(TAI, Callee, CalleeType))
+      return false;
   }
-  return false;
+
+  LLVM_DEBUG(llvm::dbgs() << "simplify try_apply block\n");
+
+  auto CalleeFnTy = CalleeType.castTo<SILFunctionType>();
+  SILAddressConventions silConv =
+      SILAddressConventions::forFunction(*TAI->getFunction());
+  SILFunctionConventions calleeConv(CalleeFnTy, silConv);
+  auto ResultTy = calleeConv.getSILResultType(
+      TAI->getFunction()->getTypeExpansionContext());
+  auto OrigResultTy = TAI->getNormalBB()->getArgument(0)->getType();
+
+  SILBuilderWithScope Builder(TAI);
+
+  auto TargetFnTy = CalleeFnTy;
+  if (TargetFnTy->isPolymorphic()) {
+    TargetFnTy = TargetFnTy->substGenericArgs(
+        TAI->getModule(), TAI->getSubstitutionMap(),
+        Builder.getTypeExpansionContext());
+  }
+  SILFunctionConventions targetConv(TargetFnTy, silConv);
+
+  auto OrigFnTy = TAI->getCallee()->getType().getAs<SILFunctionType>();
+  if (OrigFnTy->isPolymorphic()) {
+    OrigFnTy =
+        OrigFnTy->substGenericArgs(TAI->getModule(), TAI->getSubstitutionMap(),
+                                   Builder.getTypeExpansionContext());
+  }
+  SILFunctionConventions origConv(OrigFnTy, silConv);
+  auto context = TAI->getFunction()->getTypeExpansionContext();
+  SmallVector<SILValue, 8> Args;
+  unsigned numArgs = TAI->getNumArguments();
+  unsigned calleeArgIdx = 0;
+  for (unsigned i = 0; i < numArgs; ++i) {
+    auto Arg = TAI->getArgument(i);
+    if (origConv.isArgumentIndexOfIndirectErrorResult(i) &&
+        !targetConv.isArgumentIndexOfIndirectErrorResult(i)) {
+      continue;
+    }
+    if (Fn.hasOwnership()) {
+      // If we have an @owned Arg which requires a cast, bailout if it has
+      // consuming uses other than the `try_apply` instead of creating a
+      // copy_value to fixup ownership.
+      if (Arg->getOwnershipKind() == OwnershipKind::Owned &&
+          origConv.getSILArgumentType(i, context) !=
+              targetConv.getSILArgumentType(calleeArgIdx, context)) {
+        auto *singleConsumingUse = Arg->getSingleConsumingUse();
+        if (!singleConsumingUse || singleConsumingUse->getUser() != TAI) {
+          return false;
+        }
+      }
+    }
+    // Cast argument if required.
+    std::tie(Arg, std::ignore) = castValueToABICompatibleType(
+        &Builder, PM, TAI->getLoc(), Arg,
+        origConv.getSILArgumentType(i, context),
+        targetConv.getSILArgumentType(calleeArgIdx, context));
+    Args.push_back(Arg);
+    calleeArgIdx += 1;
+  }
+
+  LLVM_DEBUG(llvm::dbgs() << "replace with apply: " << *TAI);
+
+  // If the conversions still use the callee, copy it to extend the lifetime.
+  auto calleeLoc = RegularLocation::getAutoGeneratedLocation();
+  auto newCallee = Callee;
+  if (needsCalleeCopy) {
+    newCallee = SILBuilderWithScope(newCallee->getNextInstruction())
+                    .createCopyValue(calleeLoc, newCallee);
+    newCallee = makeValueAvailable(newCallee, TAI->getParent());
+  }
+
+  ApplyOptions Options = TAI->getApplyOptions();
+  if (CalleeFnTy->hasErrorResult())
+    Options |= ApplyFlags::DoesNotThrow;
+  ApplyInst *NewAI = Builder.createApply(
+      TAI->getLoc(), newCallee, TAI->getSubstitutionMap(), Args, Options);
+
+  auto Loc = TAI->getLoc();
+  auto *NormalBB = TAI->getNormalBB();
+
+  assert(NewAI->getOwnershipKind() != OwnershipKind::Guaranteed);
+  // Non-guaranteed values don't need use points when casting.
+  SILValue CastedResult;
+  std::tie(CastedResult, std::ignore) = castValueToABICompatibleType(
+      &Builder, PM, Loc, NewAI, ResultTy, OrigResultTy);
+
+  BranchInst *branch = Builder.createBranch(Loc, NormalBB, {CastedResult});
+
+  auto *oldCalleeOper = TAI->getCalleeOperand();
+  bool keepsConversions = isConversion && deadConversions.empty();
+  if (oldCalleeOper->isConsuming()) {
+    // The old callee is no longer consumed by a call, so destroy it before the
+    // new call, which consumes the copy, if any.
+    if (keepsConversions)
+      SILBuilderWithScope(NewAI).createDestroyValue(TAI->getLoc(),
+                                                    oldCalleeOper->get());
+  } else if (needsCalleeCopy) {
+    // Destroy the copied newCallee after the call.
+    SILBuilderWithScope(branch).createDestroyValue(TAI->getLoc(), newCallee);
+  }
+  TAI->eraseFromParent();
+
+  // Delete the conversions, starting with the try_apply's callee.
+  for (auto *conversion : deadConversions) {
+    salvageDebugInfo(conversion);
+    eraseFromParentWithDebugInsts(conversion);
+  }
+  return true;
 }
 
 // Replace the terminator of BB with a simple branch if all successors go
@@ -2661,6 +2838,9 @@ bool SimplifyCFG::simplifyTermWithIdenticalDestBlocks(SILBasicBlock *BB) {
   }
   TermInst *Term = BB->getTerminator();
   LLVM_DEBUG(llvm::dbgs() << "replace term with identical dests: " << *Term);
+  SmallVector<SILBasicBlock *, 8> trampolineBBs(
+      BB->getSuccessorBlocks().begin(), BB->getSuccessorBlocks().end());
+  joinTrampolineDebugValues(trampolineBBs, Term);
   SILBuilderWithScope(Term).createBranch(Term->getLoc(), commonDest.destBB,
                                          commonDest.newSourceBranchArgs);
   Term->eraseFromParent();
@@ -2683,6 +2863,7 @@ static FunctionTest SimplifyCFGSimplifyTermWithIdenticalDestBlocks(
       SimplifyCFG(function, *passToRun, /*VerifyAll=*/false,
                   /*EnableJumpThread=*/false)
           .simplifyTermWithIdenticalDestBlocks(arguments.takeBlock());
+      removeUnreachableBlocks(function);
     });
 } // end namespace swift::test
 
@@ -2841,6 +3022,7 @@ bool SimplifyCFG::simplifyBlocks() {
     case TermKind::ThrowAddrInst:
     case TermKind::DynamicMethodBranchInst:
     case TermKind::ReturnInst:
+    case TermKind::ReturnBorrowInst:
     case TermKind::UnwindInst:
     case TermKind::YieldInst:
       break;
@@ -2929,6 +3111,7 @@ static FunctionTest SimplifyCFGCanonicalizeSwitchEnum(
       SimplifyCFG(function, *passToRun, /*VerifyAll=*/false,
                   /*EnableJumpThread=*/false)
           .canonicalizeSwitchEnums();
+      removeUnreachableBlocks(function);
     });
 } // end namespace swift::test
 
@@ -3051,8 +3234,6 @@ private:
   bool createNewArguments();
   void replaceIncomingArgs(SILBuilder &B, BranchInst *BI,
                            llvm::SmallVectorImpl<SILValue> &NewIncomingValues);
-  void replaceIncomingArgs(SILBuilder &B, CondBranchInst *CBI,
-                           llvm::SmallVectorImpl<SILValue> &NewIncomingValues);
 };
 } // end anonymous namespace
 
@@ -3071,46 +3252,6 @@ void ArgumentSplitter::replaceIncomingArgs(
   B.createBranch(BI->getLoc(), BI->getDestBB(), NewIncomingValues);
 }
 
-void ArgumentSplitter::replaceIncomingArgs(
-    SILBuilder &B, CondBranchInst *CBI,
-    llvm::SmallVectorImpl<SILValue> &NewIncomingValues) {
-  llvm::SmallVector<SILValue, 4> OldIncomingValues;
-  ArrayRef<SILValue> NewTrueValues, NewFalseValues;
-
-  unsigned ArgIndex = Arg->getIndex();
-  if (Arg->getParent() == CBI->getTrueBB()) {
-    ArrayRef<Operand> TrueArgs = CBI->getTrueOperands();
-    for (unsigned i : llvm::reverse(indices(TrueArgs))) {
-      // Skip this argument.
-      if (i == ArgIndex)
-        continue;
-      NewIncomingValues.push_back(TrueArgs[i].get());
-    }
-    std::reverse(NewIncomingValues.begin(), NewIncomingValues.end());
-    for (SILValue V : CBI->getFalseArgs())
-      OldIncomingValues.push_back(V);
-    NewTrueValues = NewIncomingValues;
-    NewFalseValues = OldIncomingValues;
-  } else {
-    ArrayRef<Operand> FalseArgs = CBI->getFalseOperands();
-    for (unsigned i : llvm::reverse(indices(FalseArgs))) {
-      // Skip this argument.
-      if (i == ArgIndex)
-        continue;
-      NewIncomingValues.push_back(FalseArgs[i].get());
-    }
-    std::reverse(NewIncomingValues.begin(), NewIncomingValues.end());
-    for (SILValue V : CBI->getTrueArgs())
-      OldIncomingValues.push_back(V);
-    NewTrueValues = OldIncomingValues;
-    NewFalseValues = NewIncomingValues;
-  }
-
-  B.createCondBranch(CBI->getLoc(), CBI->getCondition(), CBI->getTrueBB(),
-                     NewTrueValues, CBI->getFalseBB(), NewFalseValues,
-                     CBI->getTrueBBCount(), CBI->getFalseBBCount());
-}
-
 bool ArgumentSplitter::createNewArguments() {
   auto *F = Arg->getFunction();
   SILModule &Mod = F->getModule();
@@ -3122,7 +3263,7 @@ bool ArgumentSplitter::createNewArguments() {
 
   // Only handle struct and tuple type.
   SILType Ty = Arg->getType();
-  if (!Ty.getStructOrBoundGenericStruct() && !Ty.is<TupleType>())
+  if (!Ty.getStructDecl() && !Ty.is<TupleType>())
     return false;
 
   // Get the first level projection for the struct or tuple type.
@@ -3186,10 +3327,12 @@ bool ArgumentSplitter::createNewArguments() {
   // and have them point directly at the argument.
   simplifyUsers(Agg);
 
-  // If we only had such users of Agg and Agg is dead now (ignoring debug
-  // instructions), remove it.
-  if (onlyHaveDebugUses(Agg))
+  // If we only had such users of Agg and Agg is dead now, rewrite debug values
+  // and remove it.
+  if (onlyHaveDebugUses(Agg)) {
+    salvageDebugInfo(Agg);
     eraseFromParentWithDebugInsts(Agg);
+  }
 
   return true;
 }
@@ -3227,12 +3370,10 @@ bool ArgumentSplitter::split() {
       NewIncomingValues.push_back(ProjInst);
     }
 
-    if (auto *Br = dyn_cast<BranchInst>(OldTerm)) {
-      replaceIncomingArgs(B, Br, NewIncomingValues);
-    } else {
-      auto *CondBr = cast<CondBranchInst>(OldTerm);
-      replaceIncomingArgs(B, CondBr, NewIncomingValues);
-    }
+    // Only a BranchInst can carry phi arguments: SIL has no critical edges, so
+    // a phi block is only ever reached through unconditional branches.
+    auto *Br = cast<BranchInst>(OldTerm);
+    replaceIncomingArgs(B, Br, NewIncomingValues);
 
     OldTerm->eraseFromParent();
     NewIncomingValues.clear();
@@ -3288,7 +3429,7 @@ static bool splitBBArguments(SILFunction &Fn) {
       SILType ArgTy = Arg->getType();
 
       if (!ArgTy.isObject() ||
-          (!ArgTy.is<TupleType>() && !ArgTy.getStructOrBoundGenericStruct())) {
+          (!ArgTy.is<TupleType>() && !ArgTy.getStructDecl())) {
         continue;
       }
 
@@ -3317,12 +3458,6 @@ static bool splitBBArguments(SILFunction &Fn) {
 }
 
 bool SimplifyCFG::run() {
-#ifndef SWIFT_ENABLE_SWIFT_IN_SWIFT
-  // This pass results in verification failures when Swift sources are not
-  // enabled.
-  LLVM_DEBUG(llvm::dbgs() << "SimplifyCFG disabled in C++-only Swift compiler\n");
-  return false;
-#endif //!SWIFT_ENABLE_SWIFT_IN_SWIFT
   LLVM_DEBUG(llvm::dbgs() << "### Run SimplifyCFG on " << Fn.getName() << '\n');
 
   // Disable some expensive optimizations if the function is huge.
@@ -3407,24 +3542,6 @@ static bool hasMandatoryArgument(TermInst *term) {
   return (!isa<BranchInst>(term) && !isa<CondBranchInst>(term));
 }
 
-
-// Get the element of Aggregate corresponding to the one extracted by
-// Extract.
-static SILValue getInsertedValue(SILInstruction *Aggregate,
-                                 SILInstruction *Extract) {
-  if (auto *Struct = dyn_cast<StructInst>(Aggregate)) {
-    auto *SEI = cast<StructExtractInst>(Extract);
-    return Struct->getFieldValue(SEI->getField());
-  }
-  if (auto *Enum = dyn_cast<EnumInst>(Aggregate)) {
-    assert(Enum->getElement() ==
-           cast<UncheckedEnumDataInst>(Extract)->getElement());
-    return Enum->getOperand();
-  }
-  auto *Tuple = cast<TupleInst>(Aggregate);
-  auto *TEI = cast<TupleExtractInst>(Extract);
-  return Tuple->getElement(TEI->getFieldIndex());
-}
 
 /// Find a parent SwitchEnumInst of the block \p BB. The block \p BB is a
 /// predecessor of the merge-block \p PostBB which should post-dominate the
@@ -3621,7 +3738,7 @@ static bool simplifySwitchEnumToSelectEnum(SILBasicBlock *BB, unsigned ArgNum,
     // If it does, then pick one of those cases as a default.
 
     // Count the number of possible case tags for a given enum type
-    auto *Enum = SEI->getOperand()->getType().getEnumOrBoundGenericEnum();
+    auto *Enum = SEI->getOperand()->getType().getEnumDecl();
     unsigned ElemCount = 0;
     for (auto E : Enum->getAllElements()) {
       if (E)
@@ -3707,10 +3824,10 @@ static FunctionTest SimplifyCFGSimplifyBlockArgs(
     });
 } // end namespace swift::test
 
-// Attempt to simplify the ith argument of BB.  We simplify cases
-// where there is a single use of the argument that is an extract from
-// a struct, tuple or enum and where the predecessors all build the struct,
-// tuple or enum and pass it directly.
+// Attempt to simplify the ith argument of BB.
+//
+// Note: "unwrapping" of a struct, tuple or enum argument is implemented in
+// Swift - see `Phi.unwrapAggregate` in SimplifyPhiArgument.swift.
 bool SimplifyCFG::simplifyArgument(SILBasicBlock *BB, unsigned i) {
   auto *A = BB->getArgument(i);
 
@@ -3720,84 +3837,7 @@ bool SimplifyCFG::simplifyArgument(SILBasicBlock *BB, unsigned i) {
   if (!DT && A->getType().is<BuiltinIntegerType>())
     return simplifySwitchEnumToSelectEnum(BB, i, A);
 
-  // For now, just focus on cases where there is a single use.
-  SILValue argVal = lookThroughBorrowedFromUser(A);
-  if (!argVal->hasOneUse())
-    return false;
-
-  auto *Use = *argVal->use_begin();
-  auto *User = Use->getUser();
-
-  auto disableInOSSA = [](SingleValueInstruction *inst) {
-    assert(isa<StructInst>(inst) || isa<TupleInst>(inst) ||
-           isa<EnumInst>(inst));
-    if (!inst->getFunction()->hasOwnership()) {
-      return false;
-    }
-    if (inst->getOwnershipKind() == OwnershipKind::Owned)
-      return !inst->getSingleUse();
-    return false;
-  };
-
-  // Handle projections.
-  if (!isa<StructExtractInst>(User) &&
-      !isa<TupleExtractInst>(User) &&
-      !isa<UncheckedEnumDataInst>(User))
-    return false;
-  auto proj = cast<SingleValueInstruction>(User);
-
-  // For now, just handle the case where all predecessors are
-  // unconditional branches.
-  for (auto *Pred : BB->getPredecessorBlocks()) {
-    if (!isa<BranchInst>(Pred->getTerminator()))
-      return false;
-    auto *Branch = cast<BranchInst>(Pred->getTerminator());
-    SILValue BranchArg = Branch->getArg(i);
-    if (!isa<StructInst>(BranchArg) && !isa<TupleInst>(BranchArg) &&
-        !isa<EnumInst>(BranchArg)) {
-      return false;
-    }
-    if (auto *EI = dyn_cast<EnumInst>(BranchArg)) {
-      if (EI->getElement() != cast<UncheckedEnumDataInst>(proj)->getElement())
-        return false;
-    }
-    if (disableInOSSA(cast<SingleValueInstruction>(BranchArg))) {
-      return false;
-    }
-  }
-
-  // Okay, we'll replace the BB arg with one with the right type, replace
-  // the uses in this block, and then rewrite the branch operands.
-  LLVM_DEBUG(llvm::dbgs() << "unwrap argument:" << *A);
-  if (auto *bfi = getBorrowedFromUser(A)) {
-    bfi->replaceAllUsesWith(A);
-    bfi->eraseFromParent();
-  }
-  A->replaceAllUsesWith(SILUndef::get(A));
-  auto *NewArg = BB->replacePhiArgument(i, proj->getType(),
-                                        BB->getArgument(i)->getOwnershipKind());
-  proj->replaceAllUsesWith(NewArg);
-
-  // Rewrite the branch operand for each incoming branch.
-  for (auto *Pred : BB->getPredecessorBlocks()) {
-    if (auto *Branch = cast<BranchInst>(Pred->getTerminator())) {
-      auto *BranchOpValue = cast<SingleValueInstruction>(Branch->getOperand(i));
-      auto V = getInsertedValue(cast<SingleValueInstruction>(Branch->getArg(i)),
-                                proj);
-      Branch->setOperand(i, V);
-      if (isInstructionTriviallyDead(BranchOpValue)) {
-        BranchOpValue->replaceAllUsesWithUndef();
-        BranchOpValue->eraseFromParent();
-      }
-      addToWorklist(Pred);
-    }
-  }
-
-  proj->eraseFromParent();
-
-  updateGuaranteedPhis(PM, { NewArg });
-
-  return true;
+  return false;
 }
 
 namespace swift::test {
@@ -3970,10 +4010,15 @@ namespace {
 class SimplifyCFGPass : public SILFunctionTransform {
 public:
   void run() override {
-    if (SimplifyCFG(*getFunction(), *this, getOptions().VerifyAll,
-                    /*EnableJumpThread=*/false)
+    SILFunction *f = getFunction();
+    if (SimplifyCFG(*f, *this, getOptions().VerifyAll, /*EnableJumpThread=*/false)
             .run())
       invalidateAnalysis(SILAnalysis::InvalidationKind::FunctionBody);
+
+    if (f->needBreakInfiniteLoops())
+      breakInfiniteLoops(getPassManager(), f);
+    if (f->needCompleteLifetimes())
+      completeAllLifetimes(getPassManager(), f);
   }
 };
 } // end anonymous namespace
@@ -3987,10 +4032,15 @@ namespace {
 class JumpThreadSimplifyCFGPass : public SILFunctionTransform {
 public:
   void run() override {
-    if (SimplifyCFG(*getFunction(), *this, getOptions().VerifyAll,
-                    /*EnableJumpThread=*/true)
+    SILFunction *f = getFunction();
+    if (SimplifyCFG(*f, *this, getOptions().VerifyAll, /*EnableJumpThread=*/true)
             .run())
       invalidateAnalysis(SILAnalysis::InvalidationKind::FunctionBody);
+
+    if (f->needBreakInfiniteLoops())
+      breakInfiniteLoops(getPassManager(), f);
+    if (f->needCompleteLifetimes())
+      completeAllLifetimes(getPassManager(), f);
   }
 };
 } // end anonymous namespace
@@ -4004,30 +4054,6 @@ SILTransform *swift::createJumpThreadSimplifyCFG() {
 //===----------------------------------------------------------------------===//
 
 namespace {
-
-// Used to test critical edge splitting with sil-opt.
-class SplitCriticalEdges : public SILFunctionTransform {
-  bool OnlyNonCondBrEdges;
-
-public:
-  SplitCriticalEdges(bool SplitOnlyNonCondBrEdges)
-      : OnlyNonCondBrEdges(SplitOnlyNonCondBrEdges) {}
-
-  void run() override {
-    auto &Fn = *getFunction();
-
-    if (OnlyNonCondBrEdges && Fn.getModule().getOptions().VerifyAll)
-      Fn.verifyCriticalEdges();
-
-    // Split all critical edges from all or non only cond_br terminators.
-    bool Changed = splitAllCriticalEdges(Fn, nullptr, nullptr);
-
-    if (Changed) {
-      invalidateAnalysis(SILAnalysis::InvalidationKind::BranchesAndInstructions);
-    }
-  }
-
-};
 
 // Used to test SimplifyCFG::simplifyArgs with sil-opt.
 class SimplifyBBArgs : public SILFunctionTransform {
@@ -4073,16 +4099,6 @@ public:
 };
 
 } // end anonymous namespace
-
-/// Splits all critical edges in a function.
-SILTransform *swift::createSplitAllCriticalEdges() {
-  return new SplitCriticalEdges(false);
-}
-
-/// Splits all critical edges from non cond_br terminators in a function.
-SILTransform *swift::createSplitNonCondBrCriticalEdges() {
-  return new SplitCriticalEdges(true);
-}
 
 // Simplifies basic block arguments.
 SILTransform *swift::createSROABBArgs() { return new SROABBArgs(); }

@@ -13,19 +13,16 @@
 #define SWIFT_SEMA_PROTOCOL_H
 
 #include "TypeChecker.h"
-#include "swift/AST/AccessScope.h"
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/RequirementEnvironment.h"
 #include "swift/AST/RequirementMatch.h"
 #include "swift/AST/Type.h"
 #include "swift/AST/Types.h"
 #include "swift/AST/Witness.h"
-#include "swift/Basic/Debug.h"
-#include "swift/Sema/ConstraintSystem.h"
 #include "llvm/ADT/ScopedHashTable.h"
-#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/SetVector.h"
 
 namespace swift {
 
@@ -53,7 +50,7 @@ SmallVector<ValueDecl *, 4> lookupValueWitnesses(DeclContext *DC,
                                                  ValueDecl *req,
                                                  bool *ignoringNames);
 
-struct RequirementCheck;
+class RequirementCheck;
 
 class WitnessChecker {
 public:
@@ -87,10 +84,6 @@ protected:
                        unsigned &numViable,
                        unsigned &bestIdx,
                        bool &doNotDiagnoseMatches);
-
-  bool checkWitnessAvailability(ValueDecl *requirement,
-                                ValueDecl *witness,
-                                AvailabilityRange *requirementInfo);
 
   RequirementCheck checkWitness(ValueDecl *requirement,
                                 const RequirementMatch &match);
@@ -174,15 +167,28 @@ public:
   void resolveSingleWitness(ValueDecl *requirement);
 };
 
+/// The types that should be used when matching a witness and a requirement.
+struct MatchWitnessTypes {
+  /// The interface type of the requirement.
+  Type requirement;
+  /// The interface type of the witness.
+  Type witness;
+  /// The type the requirement throws.
+  Type requirementThrows;
+  /// The type the witness throws.
+  Type witnessThrows;
+};
+
 /// Match the given witness to the given requirement.
 ///
 /// \returns the result of performing the match.
 RequirementMatch matchWitness(
     DeclContext *dc, ValueDecl *req, ValueDecl *witness,
-    llvm::function_ref<
-        std::tuple<std::optional<RequirementMatch>, Type, Type, Type, Type>(void)>
-        setup,
+    llvm::function_ref<MatchWitnessTypes(void)> setup,
     llvm::function_ref<std::optional<RequirementMatch>(Type, Type)> matchTypes,
+    llvm::function_ref<std::optional<RequirementMatch>(
+        const LifetimeDependentInterface &, const LifetimeDependentInterface &)>
+        matchLifetimes,
     llvm::function_ref<RequirementMatch(bool, ArrayRef<OptionalAdjustment>)>
         finalize);
 
@@ -192,7 +198,9 @@ matchWitness(WitnessChecker::RequirementEnvironmentCache &reqEnvCache,
              DeclContext *dc, ValueDecl *req, ValueDecl *witness);
 
 enum class TypeAdjustment : uint8_t {
-  NoescapeToEscaping, NonsendableToSendable
+  NoescapeToEscaping,
+  NonsendableToSendable,
+  ExecutionSemanticsToPlain
 };
 
 /// Perform any necessary adjustments to the inferred associated type to

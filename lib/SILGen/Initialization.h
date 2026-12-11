@@ -19,7 +19,7 @@
 #define SWIFT_LOWERING_INITIALIZATION_H
 
 #include "ManagedValue.h"
-#include "swift/SIL/AbstractionPattern.h"
+#include "swift/Basic/PossiblyUniquePtr.h"
 #include "llvm/ADT/TinyPtrVector.h"
 #include <memory>
 
@@ -28,9 +28,9 @@ namespace Lowering {
 
 class SILGenFunction;
 class Initialization;
-using InitializationPtr = std::unique_ptr<Initialization>;
+using InitializationPtr = PossiblyUniquePtr<Initialization>;
 class TemporaryInitialization;
-using TemporaryInitializationPtr = std::unique_ptr<TemporaryInitialization>;
+using TemporaryInitializationPtr = PossiblyUniquePtr<TemporaryInitialization>;
 class ConvertingInitialization;
 
 /// An abstract class for consuming a value.  This is used for initializing
@@ -195,6 +195,18 @@ public:
   /// Whether the storage owns what's stored or merely borrows it.
   virtual bool isBorrow() { return false; }
 
+  /// Attempt to initialize directly out of the storage referenced by \p
+  /// initializer, rather than having the caller evaluate \p initializer as an
+  /// rvalue (which, for a noncopyable value, would consume it via a copy).
+  ///
+  /// Returns true if this initialization handled the emission itself, in which
+  /// case the caller must not evaluate \p initializer again.
+  virtual bool tryInitializeFromStorageReference(SILGenFunction &SGF,
+                                                 Expr *initializer,
+                                                 SILLocation loc) {
+    return false;
+  }
+
   /// Whether to emit a debug value during initialization.
   void setEmitDebugValueOnInit(bool emit) { EmitDebugValueOnInit = emit; }
 
@@ -300,6 +312,26 @@ class TemporaryInitialization : public SingleBufferInitialization,
 public:
   TemporaryInitialization(SILValue addr, CleanupHandle cleanup)
     : Addr(addr), Cleanup(cleanup) {}
+
+  bool canPerformInPlaceInitialization() const override {
+    return SingleBufferInitialization::canPerformInPlaceInitialization();
+  }
+
+  bool canSplitIntoTupleElements() const override {
+    return SingleBufferInitialization::canSplitIntoTupleElements();
+  }
+
+  MutableArrayRef<InitializationPtr>
+  splitIntoTupleElements(SILGenFunction &SGF, SILLocation loc, CanType type,
+                         SmallVectorImpl<InitializationPtr> &buf) override {
+    return SingleBufferInitialization::splitIntoTupleElements(SGF, loc, type,
+                                                              buf);
+  }
+
+  void copyOrInitValueInto(SILGenFunction &SGF, SILLocation loc,
+                           ManagedValue value, bool isInit) override {
+    SingleBufferInitialization::copyOrInitValueInto(SGF, loc, value, isInit);
+  }
 
   void finishInitialization(SILGenFunction &SGF) override;
 
@@ -498,8 +530,10 @@ public:
 /// into this initialization should be discarded. This represents AnyPatterns
 /// (that is, 'var (_)') that bind to values without storing them.
 class BlackHoleInitialization : public Initialization {
+  bool isBorrowing = false;
+
 public:
-  BlackHoleInitialization() {}
+  BlackHoleInitialization(bool isBorrowing = false) : isBorrowing(isBorrowing) {}
 
   bool canSplitIntoTupleElements() const override {
     return true;
@@ -520,6 +554,8 @@ public:
   bool canPerformPackExpansionInitialization() const override {
     return true;
   }
+
+  bool isBorrow() override { return isBorrowing; }
 
   void performPackExpansionInitialization(SILGenFunction &SGF,
                                           SILLocation loc,

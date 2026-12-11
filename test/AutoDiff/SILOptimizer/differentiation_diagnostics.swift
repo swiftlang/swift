@@ -1,7 +1,8 @@
-// RUN: %target-swift-frontend -emit-sil -verify %s
+// RUN: %target-swift-frontend -emit-sil -parse-stdlib -verify %s
 
 // Test differentiation transform diagnostics.
 
+import Swift
 import _Differentiation
 
 //===----------------------------------------------------------------------===//
@@ -46,14 +47,21 @@ func try_apply_rethrows(_ x: Float) -> Float {
   return x
 }
 
-// This generates `try_apply` which we do not know to handle yet, therefore
-// one should use a.differentialMap here. If / when differentiation of throwing
-// functions will be supported, we'd need to remove this diagnostics.
-// expected-error @+2 {{function is not differentiable}}
-// expected-note @+2 {{when differentiating this function definition}}
+func throwing_result(_ x: Float) throws -> Float { return x; }
+
+@differentiable(reverse)
+func active_try_apply(_ x: Float) -> Float {
+  do {
+    return try throwing_result(x);
+  } catch {
+    return x
+  }
+}
+
 @differentiable(reverse)
 func map_nondiff(_ a: [Float]) -> [Float] {
-  // expected-note @+1 {{expression is not differentiable}}
+  // expected-error @+2 {{expression is not differentiable}}
+  // expected-note @+1 {{cannot differentiate functions that have not been marked '@differentiable' and that are defined in other files}}
   return a.map { $0 }
 }
 
@@ -222,8 +230,6 @@ func activeEnumAddr(_ e: IndirectEnum<Float>, _ x: Float) -> Float {
 
 @differentiable(reverse)
 func generic<T: Differentiable & FloatingPoint>(_ x: T) -> T {
-  // expected-error @+2 {{expression is not differentiable}}
-  // expected-note @+1 {{member is not differentiable because the corresponding protocol requirement is not '@differentiable'}}
   return x + 1
 }
 
@@ -680,9 +686,7 @@ extension DifferentiableWrapper: Differentiable where Value: Differentiable {}
 // accesses.
 
 struct Struct: Differentiable {
-  // expected-error @+4 {{expression is not differentiable}}
-  // expected-error @+3 {{expression is not differentiable}}
-  // expected-note @+2 {{cannot differentiate access to property 'Struct._x' because 'Struct.TangentVector' does not have a stored property named '_x'}}
+  // expected-error @+2 {{expression is not differentiable}}
   // expected-note @+1 {{cannot differentiate access to property 'Struct._x' because 'Struct.TangentVector' does not have a stored property named '_x'}}  
   @DifferentiableWrapper @DifferentiableWrapper var x: Float = 10
 
@@ -865,3 +869,20 @@ func TF_1115_modifyNonSelfProjection(x: Float) -> Float {
 
 // expected-error @+1 {{conversion to '@differentiable(_linear)' function type is not yet supported}}
 let _: @differentiable(_linear) (Float) -> Float = { x in x }
+
+//===----------------------------------------------------------------------===//
+// Unsupported projections / casts
+//===----------------------------------------------------------------------===//
+
+struct FloatWrapper: Differentiable {
+  var value: Float
+}
+
+// expected-error @+2 {{function is not differentiable}}
+// expected-note @+2 {{when differentiating this function definition}}
+@differentiable(reverse)
+func castThroughPointer(_ x: Float) -> FloatWrapper {
+  var y = x
+  // expected-note @+1 {{cannot differentiate non-projection raw pointer operation}}
+  return Builtin.load(Builtin.addressof(&y))
+}

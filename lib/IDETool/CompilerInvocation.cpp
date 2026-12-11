@@ -12,13 +12,11 @@
 
 #include "swift/IDETool/CompilerInvocation.h"
 
-#include "swift/Basic/Assertions.h"
 #include "swift/Driver/FrontendUtil.h"
 #include "swift/Frontend/Frontend.h"
-#include "clang/AST/DeclObjC.h"
 #include "clang/Basic/TargetInfo.h"
+#include "clang/Driver/CreateInvocationFromArgs.h"
 #include "clang/Frontend/CompilerInstance.h"
-#include "clang/Frontend/PCHContainerOperations.h"
 #include "clang/Frontend/TextDiagnosticBuffer.h"
 #include "clang/Lex/PreprocessorOptions.h"
 #include "clang/Serialization/ASTReader.h"
@@ -87,8 +85,10 @@ static FrontendInputsAndOutputs resolveSymbolicLinksInInputs(
   assert(FileSystem);
 
   llvm::SmallString<128> PrimaryFile;
-  if (auto err = FileSystem->getRealPath(UnresolvedPrimaryFile, PrimaryFile))
-    PrimaryFile = UnresolvedPrimaryFile;
+  if (!UnresolvedPrimaryFile.empty()) {
+    if (auto err = FileSystem->getRealPath(UnresolvedPrimaryFile, PrimaryFile))
+      PrimaryFile = UnresolvedPrimaryFile;
+  }
 
   unsigned primaryCount = 0;
   // FIXME: The frontend should be dealing with symlinks, maybe similar to
@@ -159,32 +159,47 @@ bool ide::initCompilerInvocation(
     const std::string &swiftExecutablePath,
     const std::string &runtimeResourcePath, time_t sessionTimestamp,
     std::string &Error) {
+  // Frontend arguments begin with -frontend, otherwise they are treated as
+  // driver arguments.
+  bool ArgsAreFrontend =
+      !OrigArgs.empty() && StringRef(OrigArgs.front()) == "-frontend";
+  ArrayRef<const char *> PassedArgs =
+      ArgsAreFrontend ? OrigArgs.drop_front() : OrigArgs;
+
   SmallVector<const char *, 16> Args;
   // Make sure to put '-resource-dir' at the top to allow overriding them with
   // the passed in arguments.
   Args.push_back("-resource-dir");
   Args.push_back(runtimeResourcePath.c_str());
-  Args.append(OrigArgs.begin(), OrigArgs.end());
+  Args.append(PassedArgs.begin(), PassedArgs.end());
 
   SmallString<32> ErrStr;
   llvm::raw_svector_ostream ErrOS(ErrStr);
   StreamDiagConsumer DiagConsumer(ErrOS);
   Diags.addConsumer(DiagConsumer);
 
-  // Derive 'swiftc' path from 'swift-frontend' path (swiftExecutablePath).
-  SmallString<256> driverPath(swiftExecutablePath);
-  llvm::sys::path::remove_filename(driverPath);
-  llvm::sys::path::append(driverPath, "swiftc");
+  bool InvocationCreationFailed;
+  if (ArgsAreFrontend) {
+    // No need to call the driver here, arguments are parsed directly.
+    InvocationCreationFailed = Invocation.parseArgs(
+        Args, Diags, /*ConfigurationFileBuffers=*/nullptr,
+        /*workingDirectory=*/"", swiftExecutablePath);
+  } else {
+    // Derive 'swiftc' path from 'swift-frontend' path (swiftExecutablePath).
+    SmallString<256> driverPath(swiftExecutablePath);
+    llvm::sys::path::remove_filename(driverPath);
+    llvm::sys::path::append(driverPath, "swiftc");
 
-  bool InvocationCreationFailed =
-      driver::getSingleFrontendInvocationFromDriverArguments(
-          driverPath, Args, Diags,
-          [&](ArrayRef<const char *> FrontendArgs) {
-            return Invocation.parseArgs(
-                FrontendArgs, Diags, /*ConfigurationFileBuffers=*/nullptr,
-                /*workingDirectory=*/"", swiftExecutablePath);
-          },
-          /*ForceNoOutputs=*/true);
+    InvocationCreationFailed =
+        driver::getSingleFrontendInvocationFromDriverArguments(
+            driverPath, Args, Diags,
+            [&](ArrayRef<const char *> FrontendArgs) {
+              return Invocation.parseArgs(
+                  FrontendArgs, Diags, /*ConfigurationFileBuffers=*/nullptr,
+                  /*workingDirectory=*/"", swiftExecutablePath);
+            },
+            /*ForceNoOutputs=*/true);
+  }
 
   // Remove the StreamDiagConsumer as it's no longer needed.
   Diags.removeConsumer(DiagConsumer);
@@ -267,13 +282,13 @@ bool ide::initCompilerInvocation(
 bool ide::initInvocationByClangArguments(ArrayRef<const char *> ArgList,
                                          CompilerInvocation &Invok,
                                          std::string &Error) {
-  llvm::IntrusiveRefCntPtr<clang::DiagnosticOptions> DiagOpts{
-    new clang::DiagnosticOptions()
-  };
+  const llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> VFS =
+      llvm::vfs::createPhysicalFileSystem();
 
   clang::TextDiagnosticBuffer DiagBuf;
+  clang::DiagnosticOptions DiagOpts;
   llvm::IntrusiveRefCntPtr<clang::DiagnosticsEngine> ClangDiags =
-      clang::CompilerInstance::createDiagnostics(DiagOpts.get(), &DiagBuf,
+      clang::CompilerInstance::createDiagnostics(*VFS, DiagOpts, &DiagBuf,
                                                  /*ShouldOwnClient=*/false);
 
   // Clang expects this to be like an actual command line. So we need to pass in
@@ -351,7 +366,7 @@ bool ide::initInvocationByClangArguments(ArrayRef<const char *> ArgList,
 
   if (!PPOpts.ImplicitPCHInclude.empty()) {
     clang::FileSystemOptions FileSysOpts;
-    clang::FileManager FileMgr(FileSysOpts);
+    clang::FileManager FileMgr(FileSysOpts, VFS);
     auto PCHContainerOperations =
         std::make_shared<clang::PCHContainerOperations>();
     std::string HeaderFile = clang::ASTReader::getOriginalSourceFile(

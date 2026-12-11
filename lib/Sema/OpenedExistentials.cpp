@@ -167,7 +167,7 @@ findGenericParameterReferencesRec(CanGenericSignature genericSig,
                                              /*canBeCovariantResult=*/false);
   }
 
-  if (auto *const nominal = type->getAs<NominalOrBoundGenericNominalType>()) {
+  if (auto *const nominal = type->getAs<NominalType>()) {
     auto info = GenericParameterReferenceInfo();
 
     // Don't forget to look in the parent.
@@ -178,22 +178,22 @@ findGenericParameterReferencesRec(CanGenericSignature genericSig,
     }
 
     // Most bound generic types are invariant.
-    if (auto *const bgt = type->getAs<BoundGenericType>()) {
-      if (bgt->isArray()) {
+    if (nominal->hasGenericArgs()) {
+      if (nominal->isArray()) {
         // Swift.Array preserves variance in its 'Value' type.
         info |= findGenericParameterReferencesRec(
-            genericSig, origParam, openedParam, bgt->getGenericArgs().front(),
+            genericSig, origParam, openedParam, nominal->getGenericArgs().front(),
             position, /*canBeCovariantResult=*/false);
-      } else if (bgt->isDictionary()) {
+      } else if (nominal->isDictionary()) {
         // Swift.Dictionary preserves variance in its 'Element' type.
         info |= findGenericParameterReferencesRec(
-            genericSig, origParam, openedParam, bgt->getGenericArgs().front(),
+            genericSig, origParam, openedParam, nominal->getGenericArgs().front(),
             TypePosition::Invariant, /*canBeCovariantResult=*/false);
         info |= findGenericParameterReferencesRec(
-            genericSig, origParam, openedParam, bgt->getGenericArgs().back(),
+            genericSig, origParam, openedParam, nominal->getGenericArgs().back(),
             position, /*canBeCovariantResult=*/false);
       } else {
-        for (const auto &paramType : bgt->getGenericArgs()) {
+        for (const auto &paramType : nominal->getGenericArgs()) {
           info |= findGenericParameterReferencesRec(
               genericSig, origParam, openedParam, paramType,
               TypePosition::Invariant, /*canBeCovariantResult=*/false);
@@ -317,7 +317,7 @@ findGenericParameterReferencesRec(CanGenericSignature genericSig,
         ASSERT(type->isEqual(origParam));
         return openedParam;
       },
-      MakeAbstractConformanceForGenericType());
+      LookUpConformanceInModule());
   }
 
   if (genericSig) {
@@ -464,7 +464,7 @@ static bool doesMemberHaveUnfulfillableConstraintsWithExistentialBase(
         [&](SubstitutableType *type) -> Type {
           return existentialSig.SelfType;
         },
-        MakeAbstractConformanceForGenericType());
+        LookUpConformanceInModule());
 
       // Make sure this is valid first.
       if (!existentialSig.OpenedSig->isValidTypeParameter(ty)) {
@@ -530,6 +530,10 @@ swift::isMemberAvailableOnExistential(Type baseTy, const ValueDecl *member) {
   if (!dc->getSelfProtocolDecl()) {
     return ExistentialMemberAccessLimitation::None;
   }
+
+  // Metatype extension members are non-generic and don't reference Self.
+  if (dc->isMetatypeExtension())
+    return ExistentialMemberAccessLimitation::None;
 
   auto &ctx = member->getASTContext();
   auto existentialSig = ctx.getOpenedExistentialSignature(baseTy);
@@ -620,6 +624,7 @@ swift::canOpenExistentialCallArgument(ValueDecl *callee, unsigned paramIdx,
 
   case DeclTypeCheckingSemantics::Normal:
   case DeclTypeCheckingSemantics::WithoutActuallyEscaping:
+  case DeclTypeCheckingSemantics::WithoutActuallyDeiniting:
     break;
   }
 
@@ -672,51 +677,64 @@ swift::canOpenExistentialCallArgument(ValueDecl *callee, unsigned paramIdx,
                       typeVar->getAs<TypeVariableType>(), bindingTy);
   }();
 
+  if (!bindingTy->isExistentialType())
+    return std::nullopt;
+
   // The should have reached a type variable and corresponding generic
   // parameter.
   if (!typeVar || !genericParam)
-    return std::nullopt;
-
-  // Only allow opening the innermost generic parameters.
-  auto genericContext = callee->getAsGenericContext();
-  if (!genericContext || !genericContext->isGeneric())
-    return std::nullopt;
-
-  auto genericSig = callee->getInnermostDeclContext()
-      ->getGenericSignatureOfContext().getCanonicalSignature();
-  if (genericParam->getDepth() < genericSig->getMaxDepth())
     return std::nullopt;
 
   // The binding could be an existential metatype. Get the instance type for
   // conformance checks and to build an opened existential signature. If the
   // instance type is not an existential type, i.e., the metatype is nested,
   // bail out.
-  const Type existentialTy = bindingTy->getMetatypeInstanceType();
-  if (!existentialTy->isExistentialType())
+
+  if (!canOpenExistentialAt(callee, paramIdx, genericParam, bindingTy))
     return std::nullopt;
+
+  return std::pair(typeVar, bindingTy);
+}
+
+/// Whether `existentialTy` satisfies every protocol requirement that
+/// `genericSig` places on `genericParam`, in which case it can be bound to
+/// that generic parameter directly rather than being opened.
+static bool
+existentialSatisfiesRequirements(CanGenericSignature genericSig,
+                                 GenericTypeParamType *genericParam,
+                                 Type existentialTy) {
+  for (auto proto : genericSig->getRequiredProtocols(genericParam)) {
+    if (lookupExistentialConformance(existentialTy, proto).isInvalid())
+      return false;
+  }
+
+  return true;
+}
+
+bool swift::canOpenExistentialAt(ValueDecl *callee, unsigned paramIdx,
+                                 GenericTypeParamType *genericParam,
+                                 Type existentialTy) {
+  ASSERT(existentialTy->isExistentialType());
+
+  // Only allow opening the innermost generic parameters.
+  auto genericContext = callee->getAsGenericContext();
+  if (!genericContext || !genericContext->hasGenericParamList())
+    return false;
+
+  auto genericSig = callee->getInnermostDeclContext()
+                        ->getGenericSignatureOfContext()
+                        .getCanonicalSignature();
+  if (genericParam->getDepth() < genericSig->getMaxDepth())
+    return false;
 
   auto &ctx = callee->getASTContext();
 
-  // If the existential argument conforms to all of protocol requirements on
-  // the formal parameter's type, don't open unless ImplicitOpenExistentials is
-  // enabled.
-
-  // If all of the conformance requirements on the formal parameter's type
-  // are self-conforming, don't open.
-  if (!ctx.LangOpts.hasFeature(Feature::ImplicitOpenExistentials)) {
-    bool containsNonSelfConformance = false;
-    for (auto proto : genericSig->getRequiredProtocols(genericParam)) {
-      auto conformance = lookupExistentialConformance(
-          existentialTy, proto);
-      if (conformance.isInvalid()) {
-        containsNonSelfConformance = true;
-        break;
-      }
-    }
-
-    if (!containsNonSelfConformance)
-      return std::nullopt;
-  }
+  // If all of the conformance requirements on the formal parameter's type are
+  // self-conforming, the argument can be passed without opening it, so don't
+  // open unless ImplicitOpenExistentials is enabled.
+  if (!ctx.LangOpts.hasFeature(Feature::ImplicitOpenExistentials) &&
+      existentialSatisfiesRequirements(genericSig, genericParam, existentialTy))
+    return false;
 
   auto existentialSig = ctx.getOpenedExistentialSignature(existentialTy);
 
@@ -726,10 +744,36 @@ swift::canOpenExistentialCallArgument(ValueDecl *callee, unsigned paramIdx,
       callee, existentialSig.OpenedSig, genericParam,
       existentialSig.SelfType->castTo<GenericTypeParamType>(),
       /*skipParamIdx=*/paramIdx);
-  if (referenceInfo.hasNonCovariantRef())
-    return std::nullopt;
+  return !referenceInfo.hasNonCovariantRef();
+}
 
-  return std::pair(typeVar, bindingTy);
+bool swift::canPassExistentialArgumentWithoutOpening(ValueDecl *callee,
+                                                     unsigned paramIdx,
+                                                     Type existentialTy) {
+  auto param = getParameterAt(callee, paramIdx);
+  if (!param)
+    return false;
+
+  // Find the generic parameter the argument binds to, looking through the same
+  // sugar that canOpenExistentialCallArgument looks through.
+  Type paramInterfaceTy = param->getInterfaceType()
+                              ->getInOutObjectType()
+                              ->lookThroughSingleOptionalType();
+  if (paramInterfaceTy->is<AnyMetatypeType>())
+    paramInterfaceTy = paramInterfaceTy->getMetatypeInstanceType();
+
+  auto genericParam = paramInterfaceTy->getAs<GenericTypeParamType>();
+  if (!genericParam)
+    return false;
+
+  auto genericSig = callee->getInnermostDeclContext()
+                        ->getGenericSignatureOfContext()
+                        .getCanonicalSignature();
+  if (!genericSig)
+    return false;
+
+  return existentialSatisfiesRequirements(
+      genericSig, genericParam, existentialTy->getMetatypeInstanceType());
 }
 
 /// For each occurrence of a type **type** in `refTy` that satisfies
@@ -906,7 +950,7 @@ Type swift::typeEraseOpenedExistentialReference(
 
 Type swift::typeEraseOpenedArchetypesFromEnvironment(
     Type type, GenericEnvironment *env) {
-  assert(env->getKind() == GenericEnvironment::Kind::OpenedExistential);
+  ASSERT(env->getKind() == GenericEnvironment::Kind::Existential);
 
   return typeEraseExistentialSelfReferences(
       type,

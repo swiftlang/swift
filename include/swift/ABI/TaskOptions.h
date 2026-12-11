@@ -122,6 +122,10 @@ public:
     WitnessTable = reinterpret_cast<const TaskExecutorWitnessTable*>(witnessTable);
   }
 
+  /// Whether the record holds an executor. A `nil` executor preference is
+  /// passed as a record without one.
+  bool hasExecutor() const { return Identity != nullptr; }
+
   /// Invokes Swift implemented `asUnownedTaskExecutor` in order to obtain an
   /// `TaskExecutorRef` which is properly populated with any flags it might need.
   TaskExecutorRef getExecutorRefFromUnownedTaskExecutor() const;
@@ -166,25 +170,6 @@ public:
   }
 };
 
-/// DEPRECATED. AsyncLetWithBufferTaskOptionRecord is used instead.
-/// Task option to specify that the created task is for an 'async let'.
-class AsyncLetTaskOptionRecord : public TaskOptionRecord {
-  AsyncLet *asyncLet;
-
-public:
-  AsyncLetTaskOptionRecord(AsyncLet *asyncLet)
-    : TaskOptionRecord(TaskOptionRecordKind::AsyncLet),
-      asyncLet(asyncLet) {}
-
-  AsyncLet *getAsyncLet() const {
-    return asyncLet;
-  }
-
-  static bool classof(const TaskOptionRecord *record) {
-    return record->getKind() == TaskOptionRecordKind::AsyncLet;
-  }
-};
-
 class AsyncLetWithBufferTaskOptionRecord : public TaskOptionRecord {
   AsyncLet *asyncLet;
   void *resultBuffer;
@@ -215,13 +200,13 @@ class ResultTypeInfoTaskOptionRecord : public TaskOptionRecord {
   size_t size;
   size_t alignMask;
 
-  void (*__ptrauth_swift_value_witness_function_pointer(
+  OpaqueValue *(*__ptrauth_swift_value_witness_function_pointer(
       SpecialPointerAuthDiscriminators::InitializeWithCopy)
-            initializeWithCopy)(OpaqueValue *, OpaqueValue *);
+            initializeWithCopy)(OpaqueValue *, OpaqueValue *, void *);
 
   void (*__ptrauth_swift_value_witness_function_pointer(
       SpecialPointerAuthDiscriminators::StoreEnumTagSinglePayload)
-            storeEnumTagSinglePayload)(OpaqueValue *, unsigned, unsigned);
+            storeEnumTagSinglePayload)(OpaqueValue *, unsigned, unsigned, void *);
 
   void (*__ptrauth_swift_value_witness_function_pointer(
       SpecialPointerAuthDiscriminators::Destroy) destroy)(OpaqueValue *, void *);

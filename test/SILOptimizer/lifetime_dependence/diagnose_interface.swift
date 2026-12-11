@@ -3,8 +3,12 @@
 // RUN:   -I %S/Inputs \
 // RUN:   -verify \
 // RUN:   -enable-experimental-feature LifetimeDependence
+// RUN: %target-swift-frontend -enable-lifetime-resolution %s -emit-sil \
+// RUN:   -o /dev/null \
+// RUN:   -I %S/Inputs \
+// RUN:   -verify \
+// RUN:   -enable-experimental-feature LifetimeDependence
 
-// REQUIRES: swift_in_compiler
 // REQUIRES: swift_feature_LifetimeDependence
 
 // Test that lifetime dependence diagnostics continues to older (early

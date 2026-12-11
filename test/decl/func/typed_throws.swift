@@ -1,4 +1,4 @@
-// RUN: %target-typecheck-verify-swift -swift-version 5 -module-name test
+// RUN: %target-typecheck-verify-swift -module-name test
 
 // Don't complain about <<error type>> not conforming to Error
 func invalidThrownType() throws(DoesNotExist) {}
@@ -216,3 +216,27 @@ struct NotAnError<T> {}
 
 func badThrowingFunctionType<T>(_: () throws(NotAnError<T>) -> ()) {}
 // expected-error@-1 {{thrown type 'NotAnError<T>' does not conform to the 'Error' protocol}}
+
+struct GenericError<T>: Error {}
+
+func placeholderThrowing1() throws(_) {} // expected-error {{type placeholder not allowed here}}
+func placeholderThrowing2() throws(GenericError<_>) {} // expected-error {{type placeholder not allowed here}}
+
+@available(SwiftStdlib 6.0, *)
+func badThrownTypeInEnumElementPattern(_ x: Any) {
+  enum E<T> { case a }
+  switch x {
+  case E<() throws(Int) -> Void>.a: ()
+    // expected-error@-1 {{thrown type 'Int' does not conform to the 'Error' protocol}}
+  default: ()
+  }
+  if case E<() throws(Int) -> Void>.a = x {}
+  // expected-error@-1 {{thrown type 'Int' does not conform to the 'Error' protocol}}
+  _ = {
+    switch x {
+    case E<() throws(Int) -> Void>.a: ()
+      // expected-error@-1 {{thrown type 'Int' does not conform to the 'Error' protocol}}
+    default: ()
+    }
+  }
+}

@@ -69,16 +69,6 @@
 // Only the bottom 56 bits are used, and heap objects are eight-byte-aligned.
 #define SWIFT_ABI_DEFAULT_64BIT_SPARE_BITS_MASK 0xFF00000000000007ULL
 
-// Poison sentinel value recognized by LLDB as a former reference to a
-// potentially deinitialized object. It uses no spare bits and cannot point to
-// readable memory.
-//
-// This is not ABI per-se but does stay in-sync with LLDB. If it becomes
-// out-of-sync, then users won't see a friendly diagnostic when inspecting
-// references past their lifetime.
-#define SWIFT_ABI_DEFAULT_REFERENCE_POISON_DEBUG_VALUE_32 0x00000440U
-#define SWIFT_ABI_DEFAULT_REFERENCE_POISON_DEBUG_VALUE_64 0x0000000000000440ULL
-
 /*********************************** i386 *************************************/
 
 // Heap objects are pointer-aligned, so the low two bits are unused.
@@ -220,8 +210,8 @@
 
 // WebAssembly doesn't reserve low addresses. But without "extra inhabitants" of
 // the pointer representation, runtime performance and memory footprint are
-// worse. So assume that compiler driver uses wasm-ld and --global-base=1024 to
-// reserve low 1KB.
+// worse. So assume that compiler driver uses wasm-ld and --global-base=4096 to
+// reserve low 4KB.
 #define SWIFT_ABI_WASM32_LEAST_VALID_POINTER 4096
 
 #endif // SWIFT_STDLIB_SHIMS_ABI_SYSTEM_H

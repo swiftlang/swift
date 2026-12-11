@@ -17,13 +17,13 @@
 
 #include "swift/AST/RequirementEnvironment.h"
 #include "swift/AST/ASTContext.h"
+#include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/DeclContext.h"
+#include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/GenericSignature.h"
 #include "swift/AST/ProtocolConformance.h"
-#include "swift/AST/TypeCheckRequests.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Assertions.h"
 #include "llvm/ADT/Statistic.h"
 
 #define DEBUG_TYPE "Protocol conformance checking"
@@ -37,7 +37,8 @@ RequirementEnvironment::RequirementEnvironment(
                                            GenericSignature reqSig,
                                            ProtocolDecl *proto,
                                            ClassDecl *covariantSelf,
-                                           RootProtocolConformance *conformance)
+                                           RootProtocolConformance *conformance,
+                                           std::optional<CompletionError> *result)
     : reqSig(reqSig) {
   ASTContext &ctx = conformanceDC->getASTContext();
 
@@ -68,12 +69,10 @@ RequirementEnvironment::RequirementEnvironment(
 
     return t;
   };
-  auto conformanceToWitnessThunkConformanceFn =
-      MakeAbstractConformanceForGenericType();
 
   auto substConcreteType = concreteType.subst(
       conformanceToWitnessThunkTypeFn,
-      conformanceToWitnessThunkConformanceFn);
+      LookUpConformanceInModule());
 
   // Calculate the depth at which the requirement's generic parameters
   // appear in the witness thunk signature.
@@ -111,42 +110,27 @@ RequirementEnvironment::RequirementEnvironment(
       }
       return substGenericParam;
     },
-    [substConcreteType, conformance, conformanceDC, covariantSelf, &ctx](
+    [substConcreteType, conformance, &ctx](
         InFlightSubstitution &IFS, Type type, ProtocolDecl *proto)
           -> ProtocolConformanceRef {
-      // The protocol 'Self' conforms concretely to the conforming type.
-      if (type->isEqual(ctx.TheSelfType)) {
-        auto replacement = type.subst(IFS);
-        ASSERT(covariantSelf || replacement->isEqual(substConcreteType));
-
-        if (conformance) {
-          ProtocolConformance *specialized = conformance;
-
-          if (conformance->getGenericSignature()) {
-            auto concreteSubs =
-              substConcreteType->getContextSubstitutionMap(conformanceDC);
-            specialized =
-              ctx.getSpecializedConformance(substConcreteType,
-                                            cast<NormalProtocolConformance>(conformance),
-                                            concreteSubs);
-          }
-
-          // findWitnessedObjCRequirements() does a weird thing by passing in a
-          // DC that is not the conformance DC. Work around it here.
-          if (!specialized->getType()->isEqual(replacement)) {
-            ASSERT(specialized->getType()->isExactSuperclassOf(substConcreteType));
-            ASSERT(covariantSelf ? replacement->is<GenericTypeParamType>()
-                                 : replacement->isEqual(substConcreteType));
-            specialized = ctx.getInheritedConformance(replacement, specialized);
-          }
-
-          return ProtocolConformanceRef(specialized);
-        }
+      // There are two special cases where we must use the Self conformance
+      // given to us:
+      // 1) The hard-coded DistributedActor conformance to Actor.
+      // 2) A reparented protocol conformance representing the default witness table.
+      //
+      // In both cases, the conforming type is a type parameter, so we must
+      // use the supplied conformance.
+      //
+      // In every other situation, we do the lookup again, even for the Self
+      // conformance we already do have, to avoid having to re-create the right
+      // Inherited / SpecializedProtocolConformance sugar by hand.
+      if (type->isEqual(ctx.TheSelfType) &&
+          substConcreteType->isEqual(ctx.TheSelfType) &&
+          conformance) {
+        return ProtocolConformanceRef(conformance);
       }
 
-      // All other generic parameters come from the requirement itself
-      // and conform abstractly.
-      return MakeAbstractConformanceForGenericType()(IFS, type, proto);
+      return lookupConformance(type.subst(IFS), proto);
     });
 
   // If the requirement itself is non-generic, the witness thunk signature
@@ -156,6 +140,11 @@ RequirementEnvironment::RequirementEnvironment(
       reqSig.getRequirements().size() == 1) {
     witnessThunkSig = conformanceDC->getGenericSignatureOfContext()
         .getCanonicalSignature();
+    if (witnessThunkSig) {
+      reqToWitnessThunkSigMap = reqToWitnessThunkSigMap.subst(
+          witnessThunkSig.getGenericEnvironment()
+              ->getForwardingSubstitutionMap());
+    }
     return;
   }
 
@@ -188,7 +177,7 @@ RequirementEnvironment::RequirementEnvironment(
   if (conformanceSig) {
     for (auto &rawReq : conformanceSig.getRequirements()) {
       auto req = rawReq.subst(conformanceToWitnessThunkTypeFn,
-                              conformanceToWitnessThunkConformanceFn);
+                              LookUpConformanceInModule());
       requirements.push_back(req);
     }
   }
@@ -215,8 +204,18 @@ RequirementEnvironment::RequirementEnvironment(
     requirements.push_back(req);
   }
 
-  witnessThunkSig = buildGenericSignature(ctx, GenericSignature(),
-                                          std::move(genericParamTypes),
-                                          std::move(requirements),
-                                          /*allowInverses=*/false);
+  auto sigWithError = buildGenericSignatureWithError(ctx, GenericSignature(),
+                                                     std::move(genericParamTypes),
+                                                     std::move(requirements),
+                                                     DefaultRequirementOptions());
+  if (result) {
+    *result = sigWithError.CompletionResult;
+    witnessThunkSig = sigWithError.getGenericSignatureUnchecked();
+  } else {
+    witnessThunkSig = sigWithError.getGenericSignature();
+  }
+
+  reqToWitnessThunkSigMap = reqToWitnessThunkSigMap.subst(
+      witnessThunkSig.getGenericEnvironment()
+          ->getForwardingSubstitutionMap());
 }

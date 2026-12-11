@@ -8,13 +8,14 @@
 class Klass {
   // Implicit deinit
   // CHECK: // Klass.deinit
-  // CHECK-NEXT: // Isolation: unspecified
+  // CHECK-NEXT: // Isolation: global_actor. type: MainActor
   // CHECK-NEXT: sil hidden [ossa] @$s16assume_mainactor5KlassCfd : $@convention(method) (@guaranteed Klass) -> @owned Builtin.NativeObject {
 
   // Implicit deallocating deinit
   // CHECK: // Klass.__deallocating_deinit
   // CHECK-NEXT: // Isolation: nonisolated
   // CHECK-NEXT: sil hidden [ossa] @$s16assume_mainactor5KlassCfD : $@convention(method) (@owned Klass) -> () {
+  // CHECK: swift_task_deinitOnExecutor
 
   // Implicit allocating init
   // CHECK: // Klass.__allocating_init()
@@ -29,7 +30,7 @@ class Klass {
 
 struct StructContainingKlass {
   // CHECK: // variable initialization expression of StructContainingKlass.k
-  // CHECK-NEXT: // Isolation: global_actor. type: MainActor
+  // CHECK-NEXT: // Isolation: unspecified
   // CHECK-NEXT: sil hidden [transparent] [ossa] @$s16assume_mainactor21StructContainingKlassV1kAA0E0Cvpfi : $@convention(thin) () -> @owned Klass {
 
   // CHECK: // StructContainingKlass.k.getter
@@ -49,7 +50,7 @@ struct StructContainingKlass {
 // TODO: Allow for nonisolated to be applied to structs.
 struct NonIsolatedStructContainingKlass {
   // CHECK: // variable initialization expression of NonIsolatedStructContainingKlass.k
-  // CHECK-NEXT: // Isolation: global_actor. type: MainActor
+  // CHECK-NEXT: // Isolation: unspecified
   // CHECK-NEXT: sil hidden [transparent] [ossa] @$s16assume_mainactor32NonIsolatedStructContainingKlassV1kAA0G0Cvpfi : $@convention(thin) () -> @owned Klass {
 
   // CHECK: // NonIsolatedStructContainingKlass.k.getter
@@ -64,6 +65,16 @@ struct NonIsolatedStructContainingKlass {
   // CHECK: // NonIsolatedStructContainingKlass.init()
   // CHECK-NEXT: // Isolation: nonisolated
   // CHECK-NEXT: sil hidden [ossa] @$s16assume_mainactor32NonIsolatedStructContainingKlassVACycfC : $@convention(method) (@thin NonIsolatedStructContainingKlass.Type) -> @owned NonIsolatedStructContainingKlass {
+}
+
+struct NonCopyableStruct: ~Copyable {
+  var x: Int
+  var y: Int
+
+  // CHECK: NonCopyableStruct.deinit
+  // CHECK-NEXT: Isolation: nonisolated
+  deinit {
+  }
 }
 
 @globalActor
@@ -91,14 +102,13 @@ nonisolated func nonisolatedAsync<T>(_ t: T) async {}
 // CHECK-NEXT: sil hidden [ossa] @$s16assume_mainactor16customActorAsyncyyxYalF : $@convention(thin) @async <T> (@in_guaranteed T) -> () {
 @CustomActor func customActorAsync<T>(_ t: T) async {}
 
+@CustomActor func requiresCustomActor() -> Klass { fatalError() }
+
 
 @CustomActor
 struct CustomActorStruct {
-  // Variable expression is custom actor... but since we have a nonisolated
-  // init, we should be fine?
-  //
   // CHECK: // variable initialization expression of CustomActorStruct.k
-  // CHECK-NEXT: // Isolation: global_actor. type: CustomActor
+  // CHECK-NEXT: // Isolation: unspecified
   // CHECK-NEXT: sil hidden [transparent] [ossa] @$s16assume_mainactor17CustomActorStructV1kAA5KlassCvpfi : $@convention(thin) () -> @owned Klass {
 
   // CHECK: // CustomActorStruct.k.getter
@@ -109,6 +119,19 @@ struct CustomActorStruct {
   // CHECK-NEXT: // Isolation: global_actor. type: CustomActor
   // CHECK-NEXT: sil hidden [transparent] [ossa] @$s16assume_mainactor17CustomActorStructV1kAA5KlassCvs : $@convention(method) (@owned Klass, @inout CustomActorStruct) -> () {
   var k = Klass()
+
+  // CHECK: // variable initialization expression of CustomActorStruct.k2
+  // CHECK-NEXT: // Isolation: global_actor. type: CustomActor
+  // CHECK-NEXT: sil hidden [transparent] [ossa] @$s16assume_mainactor17CustomActorStructV2k2AA5KlassCvpfi : $@convention(thin) () -> @owned Klass {
+
+  // CHECK: // CustomActorStruct.k2.getter
+  // CHECK-NEXT: // Isolation: global_actor. type: CustomActor
+  // CHECK-NEXT: sil hidden [transparent] [ossa] @$s16assume_mainactor17CustomActorStructV2k2AA5KlassCvg : $@convention(method) (@guaranteed CustomActorStruct) -> @owned Klass {
+
+  // CHECK: // CustomActorStruct.k2.setter
+  // CHECK-NEXT: // Isolation: global_actor. type: CustomActor
+  // CHECK-NEXT: sil hidden [transparent] [ossa] @$s16assume_mainactor17CustomActorStructV2k2AA5KlassCvs : $@convention(method) (@owned Klass, @inout CustomActorStruct) -> () {
+  var k2 = requiresCustomActor()
 }
 
 // CHECK: // unspecifiedFunctionTest()
@@ -216,20 +239,138 @@ actor MyActor2 {
   print("123")
 }
 
-// https://github.com/swiftlang/swift/issues/82168 - used to fail
-nonisolated protocol P {
-  associatedtype AT
-  static var at: AT { get }
-}
-
-nonisolated struct KP<R: P, V> {
-  init(keyPath: KeyPath<R, V>) {}
-}
-
-struct S: P {
-  let p: Int
-  struct AT {
-    let kp = KP(keyPath: \S.p)
+nonisolated func localDeclIsolation() async {
+  struct Local {
+    static func f() {}
   }
-  static let at = AT() // used to fail here
+
+  Local.f()
+
+  await withTaskGroup { group in
+    group.addTask { }
+
+    await group.next()
+  }
+}
+
+@CustomActor
+class CustomActorIsolated {
+  struct Nested {
+    // CHECK: // static CustomActorIsolated.Nested.f()
+    // CHECK-NEXT: // Isolation: unspecified
+    static func f() {}
+  }
+
+  // CHECK: // CustomActorIsolated.customIsolated()
+  // CHECK-NEXT: // Isolation: global_actor. type: CustomActor
+  func customIsolated() {
+    Nested.f()
+  }
+}
+
+var global = 0
+
+func onMain() async {
+  await withTaskGroup { group in
+    group.addTask { }
+
+    await group.next()
+  }
+
+  struct Nested {
+    // CHECK: // static useGlobal() in Nested #1 in onMain()
+    // CHECK-NEXT: // Isolation: global_actor. type: MainActor
+    static func useGlobal() -> Int {
+      global
+    }
+  }
+
+  _ = Nested.useGlobal()
+}
+
+// Synthesized init needs to match the superclass isolation.
+class SubKlass: Klass {
+  // Implicit allocating init
+  // CHECK: // SubKlass.__allocating_init()
+  // CHECK-NEXT: // Isolation: nonisolated
+  // CHECK-NEXT: sil hidden [exact_self_class] [ossa] @$s16assume_mainactor8SubKlassCACycfC : $@convention(method) (@thick SubKlass.Type) -> @owned SubKlass {
+
+  // Implicit designated init
+  // CHECK: // SubKlass.init()
+  // CHECK-NEXT: // Isolation: nonisolated
+  // CHECK-NEXT: sil hidden [ossa] @$s16assume_mainactor8SubKlassCACycfc : $@convention(method) (@owned SubKlass) -> @owned SubKlass {
+
+  // Implicit deinit
+  // CHECK: // SubKlass.deinit
+  // CHECK-NEXT: // Isolation: global_actor. type: MainActor
+  // CHECK-NEXT: sil hidden [ossa] @$s16assume_mainactor8SubKlassCfd : $@convention(method) (@guaranteed SubKlass) -> @owned Builtin.NativeObject {
+
+  // Implicit deallocating deinit
+  // CHECK: // SubKlass.__deallocating_deinit
+  // CHECK-NEXT: // Isolation: nonisolated
+  // CHECK-NEXT: sil hidden [ossa] @$s16assume_mainactor8SubKlassCfD : $@convention(method) (@owned SubKlass) -> () {
+  // CHECK: swift_task_deinitOnExecutor
+}
+
+class NonisolatedBase {
+  nonisolated func method() {}
+  nonisolated var value: Int { get { 0 } set {} }
+  nonisolated subscript(i: Int) -> Int { get { 0 } set {} }
+}
+
+// Overridden methods must not be MainActor!
+class OverrideSub: NonisolatedBase {
+  // CHECK: // OverrideSub.method()
+  // CHECK-NEXT: // Isolation: nonisolated
+  // CHECK-NEXT: sil hidden [ossa] @$s16assume_mainactor11OverrideSubC6methodyyF : $@convention(method) (@guaranteed OverrideSub) -> () {
+  override func method() {}
+
+  // CHECK: // OverrideSub.value.getter
+  // CHECK-NEXT: // Isolation: nonisolated
+  // CHECK-NEXT: sil hidden [ossa] @$s16assume_mainactor11OverrideSubC5valueSivg : $@convention(method) (@guaranteed OverrideSub) -> Int {
+
+  // CHECK: // OverrideSub.value.setter
+  // CHECK-NEXT: // Isolation: nonisolated
+  // CHECK-NEXT: sil hidden [ossa] @$s16assume_mainactor11OverrideSubC5valueSivs : $@convention(method) (Int, @guaranteed OverrideSub) -> () {
+  override var value: Int { get { 0 } set {} }
+
+  // CHECK: // OverrideSub.subscript.getter
+  // CHECK-NEXT: // Isolation: nonisolated
+  // CHECK-NEXT: sil hidden [ossa] @$s16assume_mainactor11OverrideSubCyS2icig : $@convention(method) (Int, @guaranteed OverrideSub) -> Int {
+
+  // CHECK: // OverrideSub.subscript.setter
+  // CHECK-NEXT: // Isolation: nonisolated
+  // CHECK-NEXT: sil hidden [ossa] @$s16assume_mainactor11OverrideSubCyS2icis : $@convention(method) (Int, Int, @guaranteed OverrideSub) -> () {
+  override subscript(i: Int) -> Int { get { 0 } set {} }
+}
+
+class MainActorBase {
+  func method() {}
+}
+
+// Overridden methods should remain MainActor.
+class MainActorSub: MainActorBase {
+  // CHECK: // MainActorSub.method()
+  // CHECK-NEXT: // Isolation: global_actor. type: MainActor
+  // CHECK-NEXT: sil hidden [ossa] @$s16assume_mainactor12MainActorSubC6methodyyF : $@convention(method) (@guaranteed MainActorSub) -> () {
+  override func method() {}
+}
+
+@CustomActor
+class CustomActorBase {
+  func isolatedMethod() {}
+  nonisolated func nonisolatedMethod() {}
+}
+
+// Overrides inherit the superclass's global actor, not the MainActor default.
+class CustomActorSub: CustomActorBase {
+  // CHECK: // CustomActorSub.isolatedMethod()
+  // CHECK-NEXT: // Isolation: global_actor. type: CustomActor
+  // CHECK-NEXT: sil hidden [ossa] @$s16assume_mainactor14CustomActorSubC14isolatedMethodyyF : $@convention(method) (@guaranteed CustomActorSub) -> () {
+  override func isolatedMethod() {}
+
+  // CHECK: // CustomActorSub.nonisolatedMethod()
+  // CHECK-NEXT: // Isolation: nonisolated
+  // CHECK-NEXT: sil hidden [ossa] @$s16assume_mainactor14CustomActorSubC17nonisolatedMethodyyF : $@convention(method) (@guaranteed CustomActorSub) -> () {
+  override func nonisolatedMethod() {}
 }

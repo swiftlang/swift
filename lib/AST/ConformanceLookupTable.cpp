@@ -28,7 +28,6 @@
 #include "swift/AST/ProtocolConformance.h"
 #include "swift/AST/ProtocolConformanceRef.h"
 #include "swift/AST/TypeCheckRequests.h"
-#include "swift/Basic/Assertions.h"
 #include "llvm/Support/SaveAndRestore.h"
 
 using namespace swift;
@@ -55,10 +54,10 @@ DeclContext *ConformanceLookupTable::ConformanceSource::getDeclContext() const {
 }
 
 ProtocolDecl *ConformanceLookupTable::ConformanceEntry::getProtocol() const {
-  if (auto protocol = Conformance.dyn_cast<ProtocolDecl *>())
+  if (auto protocol = dyn_cast<ProtocolDecl *>(Conformance))
     return protocol;
 
-  return Conformance.get<ProtocolConformance *>()->getProtocol();
+  return cast<ProtocolConformance *>(Conformance)->getProtocol();
 }
 
 void ConformanceLookupTable::ConformanceEntry::markSupersededBy(
@@ -193,10 +192,10 @@ void ConformanceLookupTable::forEachInStage(ConformanceStage stage,
     nominalFunc(nominal);
   }
 
-  // Protocol extensions do not contribute protocol conformances. This
-  // is enforced by semantic analysis, so the early exit here is a
-  // performance optimization and also prevents us from erroneously
-  // including those protocols before they get diagnosed.
+  // While protocol extensions can contribute protocol conformances via
+  // reparenting, they currently do so without using the ConformanceTable.
+  // So the early exit here is a performance optimization and also prevents us
+  // from erroneously including those protocols before they get diagnosed.
   if (isa<ProtocolDecl>(nominal))
     return;
 
@@ -250,7 +249,7 @@ void ConformanceLookupTable::inheritConformances(ClassDecl *classDecl,
     auto inheritedTypes = classDecl->getInherited();
     for (unsigned i : inheritedTypes.getIndices()) {
       if (auto inheritedType = inheritedTypes.getEntry(i).getType()) {
-        if (inheritedType->getClassOrBoundGenericClass()) {
+        if (inheritedType->getClassDecl()) {
           superclassLoc = inheritedTypes.getEntry(i).getSourceRange().Start;
           return superclassLoc;
         }
@@ -717,11 +716,23 @@ ConformanceLookupTable::Ordering ConformanceLookupTable::compareConformances(
   if (lhsHasReqs != rhsHasReqs)
     return lhsHasReqs ? Ordering::After : Ordering::Before;
 
-  // If the two conformances come from the same file, pick the first context
-  // in the file.
+  auto isSPIImplier = [](ConformanceEntry *entry) {
+    if (auto *D = entry->getDeclContext()->getAsDecl())
+      return D->isSPI();
+
+    return false;
+  };
+
+  // Handle conformances that come from the same file.
   auto lhsSF = lhs->getDeclContext()->getParentSourceFile();
   auto rhsSF = rhs->getDeclContext()->getParentSourceFile();
   if (lhsSF && lhsSF == rhsSF) {
+    // Prefer the context that isn't SPI.
+    bool lhsIsSPI = isSPIImplier(lhs);
+    if (lhsIsSPI != isSPIImplier(rhs))
+      return lhsIsSPI ? Ordering::After : Ordering::Before;
+
+    // Otherwise, pick the context that was written first in the file.
     ASTContext &ctx = lhsSF->getASTContext();
     return ctx.SourceMgr.isBeforeInBuffer(lhs->getDeclaredLoc(),
                                           rhs->getDeclaredLoc())
@@ -740,6 +751,11 @@ ConformanceLookupTable::Ordering ConformanceLookupTable::compareConformances(
     if (typeSF == rhsSF)
       return Ordering::After;
   }
+
+  // Prefer the context that isn't SPI.
+  bool lhsIsSPI = isSPIImplier(lhs);
+  if (lhsIsSPI != isSPIImplier(rhs))
+    return lhsIsSPI ? Ordering::After : Ordering::Before;
 
   // Otherwise, pick the earlier file unit.
   auto lhsFileUnit
@@ -929,10 +945,18 @@ ConformanceLookupTable::getConformance(NominalTypeDecl *nominal,
   Type type = entry->getDeclContext()->getDeclaredInterfaceType();
   ASTContext &ctx = nominal->getASTContext();
 
+  auto isInheritedFromConditional = [&] {
+    auto *conformingExt = dyn_cast<ExtensionDecl>(conformingDC);
+    return conformingExt && conformingExt->isConstrainedExtension();
+  };
+
   if (protocol->getInvertibleProtocolKind() &&
       entry->getDeclContext() == nominal &&
       (entry->getKind() == ConformanceEntryKind::Synthesized ||
-       entry->getKind() == ConformanceEntryKind::Inherited)) {
+       (entry->getKind() == ConformanceEntryKind::Inherited &&
+        // An inherited conditional conformance shouldn't result in
+        // an unconditional one on the conforming type.
+        !isInheritedFromConditional()))) {
     // Unconditional conformances to Copyable and Escapable are represented as
     // builtin conformances, which do not need to store a substitution map.
     //
@@ -941,7 +965,8 @@ ConformanceLookupTable::getConformance(NominalTypeDecl *nominal,
     Type conformingType = nominal->getSelfInterfaceType();
 
     entry->Conformance = ctx.getBuiltinConformance(
-        conformingType, protocol, BuiltinConformanceKind::Synthesized);
+        conformingType, protocol, BuiltinConformanceKind::Synthesized,
+        ArrayRef<Requirement>());
 
   } else if (entry->getKind() == ConformanceEntryKind::Inherited) {
     // For an inherited conformance, the conforming nominal type will
@@ -1031,7 +1056,7 @@ ConformanceLookupTable::getConformance(NominalTypeDecl *nominal,
     }
   }
 
-  return entry->Conformance.get<ProtocolConformance *>();
+  return cast<ProtocolConformance *>(entry->Conformance);
 }
 
 void ConformanceLookupTable::addSynthesizedConformance(
@@ -1088,10 +1113,20 @@ bool ConformanceLookupTable::lookupConformance(
   // Update to record all explicit and inherited conformances.
   updateLookupTable(nominal, ConformanceStage::Inherited);
 
+  auto hasUnexpanded = [&](const ConformanceEntries &entries) {
+    return llvm::any_of(entries, [&](const ConformanceEntry *entry) {
+      return entry->getRankingKind() == ConformanceEntryKind::PreMacroExpansion;
+    });
+  };
+
   // Look for conformances to this protocol.
   auto known = Conformances.find(protocol);
-  if (known == Conformances.end()) {
-    // If we didn't find anything, expand implied conformances.
+  if (known == Conformances.end() || hasUnexpanded(known->second)) {
+    // If we didn't find anything, or have unexpanded macro conformances, expand
+    // implied conformances. We can run into the latter case when we expand a
+    // macro that introduces a conformance that implies another conformance --
+    // the implied conformance needs its source updating to account for the new
+    // explicit conformance.
     updateLookupTable(nominal, ConformanceStage::ExpandedImplied);
     known = Conformances.find(protocol);
 

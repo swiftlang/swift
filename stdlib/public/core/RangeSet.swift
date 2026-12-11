@@ -151,6 +151,11 @@ public struct RangeSet<Bound: Comparable> {
 
 @available(SwiftStdlib 6.0, *)
 extension RangeSet: Equatable {
+  /// Returns a Boolean value that indicates whether two values are equal.
+  ///
+  /// - Parameters:
+  ///   - left: A value to compare.
+  ///   - right: Another value to compare.
   public static func == (left: Self, right: Self) -> Bool {
     left._ranges == right._ranges
   }
@@ -174,8 +179,9 @@ extension RangeSet {
   /// specified indices in the given collection.
   ///
   /// - Parameters:
-  ///   - index: The index to include in the range set. `index` must be a
-  ///     valid index of `collection` that isn't the collection's `endIndex`.
+  ///   - indices: The indices to include in the range set. All members of
+  ///   `indices` must be valid indicies of `collection` that aren't
+  ///   equal to the collection's `endIndex`.
   ///   - collection: The collection that contains `index`.
   @inlinable
   public init<S: Sequence, C: Collection>(

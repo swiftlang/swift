@@ -20,7 +20,6 @@
 #include "swift/Basic/LLVM.h"
 #include "swift/IRGen/GenericRequirement.h"
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/Support/raw_ostream.h"
 
 namespace swift {
 
@@ -81,14 +80,14 @@ public:
                                     const NominalTypeDecl *type);
 
   /// Print a variable that can be used to access type's metadata function
-  static void printMetadataAccessAsVariable(const ASTContext &Context,
+  static void printMetadataAccessAsVariable(ASTContext &Context,
       raw_ostream &os, StringRef metadataFuncName,
       ArrayRef<GenericRequirement> genericRequirements, int indent = 4,
       StringRef varName = "metadata");
 
   /// Print a variable that can be used to access type's metadata function and
   /// value witness table
-  static void printValueWitnessTableAccessAsVariable(const ASTContext &Context,
+  static void printValueWitnessTableAccessAsVariable(ASTContext &Context,
       raw_ostream &os, StringRef metadataFuncName,
       ArrayRef<GenericRequirement> genericRequirements, int indent = 4,
       StringRef metadataVarName = "metadata",
@@ -98,7 +97,7 @@ public:
       raw_ostream &os, const TypeDecl *typeDecl, StringRef typeMetadataFuncName,
       ArrayRef<GenericRequirement> typeMetadataFuncRequirements,
       const ModuleDecl *moduleContext, DeclAndTypePrinter &declAndTypePrinter,
-      bool isOpaqueLayout = false);
+      bool isOpaqueLayout = false, bool usesBoxedStorage = false);
 
   static void printTypePrecedingGenericTraits(raw_ostream &os,
                                               const NominalTypeDecl *typeDecl,
@@ -118,7 +117,7 @@ private:
   raw_ostream &os;
   raw_ostream &cPrologueOS;
   SwiftToClangInteropContext &interopContext;
-  const ASTContext &Context;
+  ASTContext &Context;
 };
 
 } // end namespace swift

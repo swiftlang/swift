@@ -32,7 +32,21 @@ class GeneratedSourceInfo;
 class PersistentParserState;
 struct SourceFileExtras;
 class Token;
+class FileDefaultDecl;
+class AvailableAttr;
 enum class DefaultIsolation : uint8_t;
+
+/// The set of defaults declared by top-level `default ...` in a source file.
+struct FileDefaults {
+  struct Isolation {
+    DefaultIsolation kind;
+    FileDefaultDecl *source;
+  };
+  /// `std::nullopt` when there is no file-level default isolation.
+  std::optional<Isolation> isolation;
+
+  llvm::SmallVector<AvailableAttr *, 2> availability;
+};
 
 /// Kind of import affecting how a decl can be reexported.
 ///
@@ -65,7 +79,7 @@ class SourceFile final : public FileUnit {
 
 public:
   /// Flags that direct how the source file is parsed.
-  enum class ParsingFlags : uint8_t {
+  enum class ParsingFlags : uint16_t {
     /// Whether to disable delayed parsing for nominal type, extension, and
     /// function bodies.
     ///
@@ -106,6 +120,11 @@ public:
 
     /// Consider every #if ... #endif region active.
     PoundIfAllActive = 1 << 7,
+
+    /// Whether to suppress diagnostics during parsing. This is set when
+    /// scanning a source file for imports, since the subsequent compile job
+    /// will parse and diagnose the file.
+    SuppressParserDiagnostics = 1 << 8,
   };
   using ParsingOptions = OptionSet<ParsingFlags>;
 
@@ -137,8 +156,8 @@ private:
 
   /// Associates a list of source locations to the member declarations that must
   /// be diagnosed as being out of scope due to a missing import.
-  using DelayedMissingImportForMemberDiags =
-      llvm::SmallDenseMap<const ValueDecl *, std::vector<SourceLoc>>;
+  using DelayedMissingImportForMemberDiags = llvm::SmallDenseMap<
+      const ValueDecl *, std::vector<std::pair<SourceLoc, DiagnosticBehavior>>>;
   DelayedMissingImportForMemberDiags MissingImportForMemberDiagnostics;
 
   /// A unique identifier representing this file; used to mark private decls
@@ -242,6 +261,10 @@ private:
   /// Stores all the \c #if source range info in this file.
   mutable IfConfigClauseRangesData IfConfigClauseRanges;
 
+  /// Set when the parser has encountered a `@daiagnose` attribute
+  /// anywhere in this file.
+  bool HasWarningControlAttr = false;
+
   friend class HasImportsMatchingFlagRequest;
 
   /// Indicates which import options have valid caches. Storage for
@@ -303,6 +326,14 @@ public:
   /// Retrieve the \c ExportedSourceFile instance produced by ASTGen, which
   /// includes the SourceFileSyntax node corresponding to this source file.
   void *getExportedSourceFile() const;
+
+  /// Whether the parser saw a `@diagnose` attr in this file.
+  ///
+  /// Used to skip generation of a SwiftWarningControl region tree
+  /// when the source file is known not to contain any such syntactic
+  /// controls at all.
+  bool hasWarningControlAttr() const { return HasWarningControlAttr; }
+  void setHasWarningControlAttr() { HasWarningControlAttr = true; }
 
   /// Defer type checking of `AFD` to the end of `Sema`
   void addDelayedFunction(AbstractFunctionDecl *AFD);
@@ -471,6 +502,11 @@ public:
                 const ModuleDecl *importedModule,
                 llvm::SmallSetVector<Identifier, 4> &spiGroups) const override;
 
+  /// Returns true if any import of \p importedModule has the `@preconcurrency`
+  /// attribute.
+  virtual bool isModuleImportedPreconcurrency(
+      const ModuleDecl *importedModule) const override;
+
   // Is \p targetDecl accessible as an explicitly imported SPI from this file?
   bool isImportedAsSPI(const ValueDecl *targetDecl) const;
 
@@ -495,7 +531,7 @@ public:
     auto i = separatelyImportedOverlays.find(declaring);
     if (i == separatelyImportedOverlays.end()) return;
 
-    auto &value = std::get<1>(*i);
+    auto &value = i->second;
     overlays.append(value.begin(), value.end());
   }
 
@@ -518,8 +554,9 @@ public:
   /// Add a source location for which a delayed missing import for member
   /// diagnostic should be emited.
   void addDelayedMissingImportForMemberDiagnostic(const ValueDecl *decl,
-                                                  SourceLoc loc) {
-    MissingImportForMemberDiagnostics[decl].push_back(loc);
+                                                  SourceLoc loc,
+                                                  DiagnosticBehavior limit) {
+    MissingImportForMemberDiagnostics[decl].push_back({loc, limit});
   }
 
   DelayedMissingImportForMemberDiags
@@ -651,6 +688,15 @@ public:
   /// enclosed in.
   SourceFile *getEnclosingSourceFile() const;
 
+  /// Returns the name of the virtual file that a \c #sourceLocation directive
+  /// in this file opens when it names \p fileName.
+  ///
+  /// Macros that reattribute code copied from their expansion site may name its
+  /// file by the \c #fileID that the macro expansion context reports, which is
+  /// not a path. If \p fileName is the \c #fileID of a file this one is
+  /// enclosed in, return that file's path, otherwise \p fileName.
+  StringRef resolveVirtualFileName(StringRef fileName) const;
+
   /// If this file has an enclosing source file (because it is the result of
   /// expanding a macro or default argument), returns the node in the enclosing
   /// file that this file's contents were expanded from.
@@ -691,10 +737,10 @@ public:
     DelayedParserState = std::move(state);
   }
 
-  /// Retrieve default action isolation to be used for this source file.
-  /// It's determine based on on top-level `using <<isolation>>` declaration
-  /// found in the file.
-  std::optional<DefaultIsolation> getDefaultIsolation() const;
+  /// Retrieve the file-level defaults declared via top-level `default ...`
+  /// declarations, including default actor isolation and any default
+  /// `@available` attributes.
+  FileDefaults getFileDefaults() const;
 
   SWIFT_DEBUG_DUMP;
   void
@@ -719,20 +765,7 @@ public:
   }
 
   /// True if this is a "script mode" source file that admits top-level code.
-  bool isScriptMode() const {
-    switch (Kind) {
-    case SourceFileKind::Main:
-      return true;
-
-    case SourceFileKind::Library:
-    case SourceFileKind::Interface:
-    case SourceFileKind::SIL:
-    case SourceFileKind::MacroExpansion:
-    case SourceFileKind::DefaultArgument:
-      return false;
-    }
-    llvm_unreachable("bad SourceFileKind");
-  }
+  bool isScriptMode() const;
 
   ValueDecl *getMainDecl() const override { return MainDecl; }
   SourceLoc getMainDeclDiagLoc() const {
@@ -811,6 +844,11 @@ public:
   /// Whether the bodies of types and functions within this file can be lazily
   /// parsed.
   bool hasDelayedBodyParsing() const;
+
+  /// Whether diagnostics should be suppressed during parsing of this file.
+  bool shouldSuppressParserDiagnostics() const {
+    return ParsingOpts.contains(ParsingFlags::SuppressParserDiagnostics);
+  }
 
   OpaqueTypeDecl *lookupOpaqueResultType(StringRef MangledName) override;
 
@@ -894,6 +932,10 @@ inline void simple_display(llvm::raw_ostream &out, const SourceFile *SF) {
 
   out << "source_file " << '\"' << SF->getFilename() << '\"';
 }
+
+/// Returns whether \p loc is inside a synthetic macro in \p module.
+bool isFromSyntheticMacroExpansion(ModuleDecl *module, SourceLoc loc);
+
 } // end namespace swift
 
 namespace llvm {

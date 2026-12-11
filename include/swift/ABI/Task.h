@@ -19,15 +19,37 @@
 
 #include "swift/ABI/Executor.h"
 #include "swift/ABI/HeapObject.h"
-#include "swift/ABI/Metadata.h"
 #include "swift/ABI/MetadataValues.h"
+// The full Metadata.h is only needed for ResultTypeInfo's non-embedded
+// representation below, which calls value witness methods on Metadata.
+// Everywhere else in this header, Metadata/HeapMetadata are used as opaque
+// pointers, satisfied by the forward declarations in MetadataValues.h and
+// HeapObject.h.
+#if !SWIFT_CONCURRENCY_EMBEDDED
+#include "swift/ABI/Metadata.h"
+#endif
 #include "swift/Runtime/Config.h"
 #include "swift/Runtime/VoucherShims.h"
+
+#ifndef SWIFT_CONCURRENCY_ENABLE_TASK_REGISTRY
+#if SWIFT_CONCURRENCY_EMBEDDED
+#define SWIFT_CONCURRENCY_ENABLE_TASK_REGISTRY 0
+#else
+#define SWIFT_CONCURRENCY_ENABLE_TASK_REGISTRY 1
+#endif
+#endif
 #include "swift/Basic/STLExtras.h"
 #include "swift/Threading/ConditionVariable.h"
 #include "swift/Threading/Mutex.h"
-#include "bitset"
-#include "queue" // TODO: remove and replace with our own mpsc
+#include "llvm/ADT/PointerIntPair.h"
+#include <optional>
+
+// Does the runtime integrate with libdispatch?
+#if defined(SWIFT_CONCURRENCY_USES_DISPATCH)
+#define SWIFT_CONCURRENCY_ENABLE_DISPATCH SWIFT_CONCURRENCY_USES_DISPATCH
+#else
+#define SWIFT_CONCURRENCY_ENABLE_DISPATCH 0
+#endif
 
 // Does the runtime provide priority escalation support?
 #ifndef SWIFT_CONCURRENCY_ENABLE_PRIORITY_ESCALATION
@@ -46,6 +68,7 @@ class AsyncContext;
 class Job;
 struct OpaqueValue;
 struct SwiftError;
+class ActiveTaskStatus;
 class TaskStatusRecord;
 class TaskDependencyStatusRecord;
 class TaskExecutorPreferenceStatusRecord;
@@ -53,16 +76,31 @@ class TaskOptionRecord;
 class TaskGroup;
 class ContinuationAsyncContext;
 
+// Forward-declared from `stdlib/public/Concurrency/Debug.h` so we can assert
+// against it.
+#if !SWIFT_CONCURRENCY_EMBEDDED
+extern "C" const size_t _swift_concurrency_debug_asyncTaskNameOffset;
+#endif
+
 // lldb knows about some of these internals. If you change things that lldb
 // knows about (or might know about in the future, as a future lldb might be
 // inspecting a process running an older Swift runtime), increment
 // _swift_concurrency_debug_internal_layout_version and add a comment describing
 // the new version.
+//
+// See `Concurrency/Debug.h` for details about each version.
 
 extern const HeapMetadata *jobHeapMetadataPtr;
 extern const HeapMetadata *taskHeapMetadataPtr;
 
 /// A schedulable job.
+///
+/// In general, the header fields of a Job that is currently enqueued
+/// must not be mutated. The executor owns that memory and expects
+/// it to be immutable or (in the case of the schedule-private
+/// storage) under its control until it dequeues the job. Once the
+/// executor calls swift_job_run, the job regains ownership of the
+/// header fields and is generally permitted to change them again.
 class alignas(2 * alignof(void*)) Job :
   // For async-let tasks, the refcount bits are initialized as "immortal"
   // because such a task is allocated with the parent's stack allocator.
@@ -70,9 +108,6 @@ class alignas(2 * alignof(void*)) Job :
 public:
   // Indices into SchedulerPrivate, for use by the runtime.
   enum {
-    /// The next waiting task link, an AsyncTask that is waiting on a future.
-    NextWaitingTaskIndex = 0,
-
     // The Dispatch object header is one pointer and two ints, which is
     // equivalent to three pointers on 32-bit and two pointers 64-bit. Set the
     // indexes accordingly so that DispatchLinkageIndex points to where Dispatch
@@ -87,7 +122,13 @@ public:
     DispatchQueueIndex = DispatchHasLongObjectHeader ? 0 : 1,
   };
 
-  // Reserved for the use of the scheduler.
+  // This field is reserved for the use of the scheduler between:
+  // - When someone passes the job to the executor's enqueue
+  // - When the executor either enqueues the job to
+  //   another executor or passes it to swift_job_run
+  // Note that this is tied to the lifecycle of the Job. If
+  // this Job is a Task, this field may still be reserved for
+  // the Job's executor at any time in the Task's lifecycle
   void *SchedulerPrivate[2];
 
   /// WARNING: DO NOT MOVE.
@@ -154,6 +195,10 @@ public:
     return Flags.getPriority();
   }
 
+  void setPriority(JobPriority priority) {
+    Flags.setPriority(priority);
+  }
+
   uint32_t getJobId() const {
     return Id;
   }
@@ -171,6 +216,10 @@ public:
   void runSimpleInFullyEstablishedContext() {
     return RunJob(this); // 'return' forces tail call
   }
+
+  /// Gets the 32-bit Job ID from the job or the 64-bit
+  /// Task ID if this is an AsyncTask or AsyncTaskStealer
+  uint64_t getJobTaskId() const;
 };
 
 // The compiler will eventually assume these.
@@ -188,7 +237,8 @@ class NullaryContinuationJob : public Job {
 
 private:
   SWIFT_ATTRIBUTE_UNUSED AsyncTask *Task;
-  AsyncTask *Continuation;
+  AsyncTask *__ptrauth_swift_nullary_continuation_job_continuation
+      Continuation;
 
 public:
   NullaryContinuationJob(AsyncTask *task, JobPriority priority, AsyncTask *continuation)
@@ -214,7 +264,7 @@ public:
 /// TaskOptionRecord is used to provide the witnesses.
 struct ResultTypeInfo {
 #if !SWIFT_CONCURRENCY_EMBEDDED
-  const Metadata *metadata = nullptr;
+  const Metadata *__ptrauth_swift_task_result_type_metadata metadata = nullptr;
   bool isNull() {
     return metadata == nullptr;
   }
@@ -237,9 +287,9 @@ struct ResultTypeInfo {
 #else
   size_t size = 0;
   size_t alignMask = 0;
-  void (*initializeWithCopy)(OpaqueValue *result, OpaqueValue *src) = nullptr;
+  OpaqueValue * (*initializeWithCopy)(OpaqueValue *result, OpaqueValue *src, void *type) = nullptr;
   void (*storeEnumTagSinglePayload)(OpaqueValue *v, unsigned whichCase,
-                                    unsigned emptyCases) = nullptr;
+                                    unsigned emptyCases, void *type) = nullptr;
   void (*destroy)(OpaqueValue *, void *) = nullptr;
 
   bool isNull() {
@@ -252,11 +302,11 @@ struct ResultTypeInfo {
     return alignMask + 1;
   }
   void vw_initializeWithCopy(OpaqueValue *result, OpaqueValue *src) {
-    initializeWithCopy(result, src);
+    initializeWithCopy(result, src, nullptr);
   }
   void vw_storeEnumTagSinglePayload(OpaqueValue *v, unsigned whichCase,
                                     unsigned emptyCases) {
-    storeEnumTagSinglePayload(v, whichCase, emptyCases);
+    storeEnumTagSinglePayload(v, whichCase, emptyCases, nullptr);
   }
   void vw_destroy(OpaqueValue *v) {
     destroy(v, nullptr);
@@ -272,6 +322,7 @@ struct ResultTypeInfo {
 /// An AsyncTask may have the following fragments:
 ///
 ///    +--------------------------+
+///    | nameFragment?            |
 ///    | childFragment?           |
 ///    | groupChildFragment?      |
 ///    | futureFragment?          |*
@@ -279,6 +330,31 @@ struct ResultTypeInfo {
 ///
 /// * The future fragment is dynamic in size, based on the future result type
 ///   it can hold, and thus must be the *last* fragment.
+///
+/// Since Tasks are often repeatedly enqueued as Jobs, some extra care must
+/// be taken with them because of the runtime's use of TaskStealer Jobs.
+/// When a Task's priority is increased while it is enqueued, the runtime
+/// will enqueue a Job with the higher priority on the same executor to
+/// try to take over the responsibility of running the task. Because the
+/// Task may have started running on behalf of a TaskStealer Job, the Task
+/// object (considered as a Job) may still be enqueued on some executor
+/// even while the Task is logically running, suspended, or complete.
+/// This also means that regular enqueues to resume the Task may enqueue a
+/// TaskStealer Job instead and enqueues to escalate priority may enqueue
+/// the Task's Job if it is available. So while code that's acting on
+/// behalf of the current running Task is free to assume exclusive access
+/// to most of the Task structure, it cannot generally modify the Task's Job
+/// header unless it knows that the Task object is not presently enqueued
+/// as a Job this way. (This is tracked dynamically in the task status.)
+///
+/// However, an important exception to that rule exists for the task resume
+/// function and context. Importantly, these fields are not directly accessed by
+/// executors. Tasks and task stealer jobs coordinate so that only one of them
+/// will advance the task at once. This coordination establishes a rule that any
+/// outstanding jobs (possibly including the Task itself) that were enqueued
+/// for previous suspensions of the task will never actually start running
+/// long enough to access these fields. As a result, code running on behalf
+/// of the current task can freely set the resume fields before suspending.
 class AsyncTask : public Job {
 public:
   // On 32-bit targets, there is a word of tail padding remaining
@@ -315,10 +391,19 @@ public:
     static constexpr size_t ActiveTaskStatusSize = 2 * sizeof(void *);
 #endif
 
+#if !SWIFT_CONCURRENCY_ENABLE_TASK_REGISTRY
+    static constexpr size_t TaskRegistryTaskSize = 0;
+#else
+    // registryNext and registryPrev pointers
+    static constexpr size_t TaskRegistryTaskSize = 2 * sizeof(void *);
+#endif
+
     // Private storage is currently 6 pointers, 16 bytes of non-pointer data,
-    // 8 bytes of padding, the ActiveTaskStatus, and a RecursiveMutex.
+    // 8 bytes of padding, the ActiveTaskStatus, a RecursiveMutex, and
+    // potentially 2 task registry pointers.
     static constexpr size_t PrivateStorageSize =
       6 * sizeof(void *) + 16 + 8 + ActiveTaskStatusSize
+      + TaskRegistryTaskSize
       + sizeof(RecursiveMutex);
 
     char Storage[PrivateStorageSize];
@@ -374,7 +459,7 @@ public:
 
   /// Set the task's ID field to the next task ID.
   void setTaskId();
-  uint64_t getTaskId();
+  uint64_t getTaskId() const;
 
   /// Get the task's resume function, for logging purposes only. This will
   /// attempt to see through the various adapters that are sometimes used, and
@@ -396,6 +481,57 @@ public:
     return ResumeTask(ResumeContext); // 'return' forces tail call
   }
 
+  // An exclusion value is a token that represents if a Job is allowed
+  // to invoke a Task. It generally shouldn't be observed or manipulated
+  // outside of tryStartRunning and swift_task_enqueueSelfOrStealer
+  struct ExclusionValue {
+    uint8_t value;
+
+    bool operator==(ExclusionValue const &other) const noexcept {
+      return value == other.value;
+    }
+    bool operator!=(ExclusionValue const &other) const noexcept {
+      return value != other.value;
+    }
+  };
+
+  enum InvokeFlags : uint32_t {
+    InvokeFlagsFromTask = 0x00,
+    InvokeFlagsFromStealer = 0x01,
+  };
+  /// Try to flag that the current thread is going to run this task.
+  /// If there are multiple jobs trying to run the task, this requires
+  /// claiming the right to run the task, which can fail if another job
+  /// wins the race. This may also require increasing changing the priority
+  /// of the current thread, if the current task executor supports that.
+  ///
+  /// Generally, this should be done immediately after updating ActiveTask.
+  ///
+  /// allowedExclusionValue is the local exclusion value of the Job invoking
+  /// this Task. For the Task's Job, this is LocalStealerExclusionValue from
+  /// the Task's private data. For a TaskStealer Job, this is ExclusionValue.
+  ///
+  /// invokeFlags is what type of Job is invoking this
+  /// Task. It's either InvokeFlagsFromTask for the Task's
+  /// Job or InvokeFlagsFromStealer for a TaskStealer Job.
+  ///
+  /// The first (bool) return value is the sucess of this call.
+  /// If this return value is false, the caller should not finish
+  /// establishing the context to run the Task and must not run the Task.
+  ///
+  /// The second return value is an opaque value used to restore the state of
+  /// the thread before returning to the context invoking this Task (either the
+  /// executor or the caller of Task.immediate). When flagAsRunning succeeds,
+  /// Dispatch is the default executor, and priority escalation is enabled,
+  /// this value must be passed to swift_dispatch_thread_reset_override_self.
+  ///
+  /// This function is for when the task starts running after fully suspending.
+  /// If a task starts to suspend itself, but then finds out that it didn't
+  /// need to, it should instead call resumeRunningAfterFailedSuspend,
+  /// which avoids a lot of the extra complexity of this operation.
+  std::pair<bool, uint32_t>
+  tryStartRunning(ExclusionValue allowedExclusionValue,
+                  InvokeFlags invokeFlags = InvokeFlagsFromTask);
   /// A task can have the following states:
   ///   * suspended: In this state, a task is considered not runnable
   ///   * enqueued: In this state, a task is considered runnable
@@ -410,59 +546,91 @@ public:
   ///       running -> completed
   ///       running -> enqueued
   ///
-  /// The 4 methods below are how a task switches from one state to another.
+  /// The methods below are how a task switches from one state to another.
 
-  /// Flag that this task is now running.  This can update
-  /// the priority stored in the job flags if the priority has been
-  /// escalated.
-  ///
-  /// Generally this should be done immediately after updating
-  /// ActiveTask.
-  void flagAsRunning();
+  /// This variant may be called if you are resuming immediately
+  /// after suspending. That is, you are on the same thread, you
+  /// have not enqueued onto any executor, and you have not called
+  /// swift_dispatch_thread_reset_override_self or done any other
+  /// cleanup work. This is intended for situations such as awaiting
+  /// where you may mark yourself as suspended but find out during
+  /// atomic state update that you may actually resume immediately.
+  void resumeRunningAfterFailedSuspend(
+      InvokeFlags invokeFlags = InvokeFlagsFromTask);
 
   /// Flag that this task is now suspended with information about what it is
   /// waiting on.
   void flagAsSuspendedOnTask(AsyncTask *task);
   void flagAsSuspendedOnContinuation(ContinuationAsyncContext *context);
+
+  /// Like the above, but publishes the records that `linkRecords` links below
+  /// the dependency record in the same status update, and doesn't suspend if
+  /// `linkRecords` returns false. `linkRecords` runs inside the status update,
+  /// possibly more than once and with the status record lock held.
+  bool flagAsSuspendedOnContinuation(
+      ContinuationAsyncContext *context, bool withLock,
+      llvm::function_ref<bool(const ActiveTaskStatus &, TaskStatusRecord *)>
+          linkRecords);
   void flagAsSuspendedOnTaskGroup(TaskGroup *taskGroup);
 
 private:
   // Helper function
   void flagAsSuspended(TaskDependencyStatusRecord *dependencyStatusRecord);
   void destroyTaskDependency(TaskDependencyStatusRecord *dependencyRecord);
+  uint32_t taskFlagAsRunningWithoutDependency(InvokeFlags invokeFlags);
+
+  /// Remove the enqueued bit in the ActiveTaskStatus atomically. This must be
+  /// done when a Task's intrusive link is dequeued but after reading the local
+  /// stealer exclusion value. This should not be called from any other context.
+  void taskRemoveEnqueued();
 
 public:
   /// Flag that the task is to be enqueued on the provided executor and actually
   /// enqueue it.
   void flagAsAndEnqueueOnExecutor(SerialExecutorRef newExecutor);
 
+  /// Flag that the task is to be enqueued on the provided executor, but return
+  /// the job to enqueue instead of enqueuing it. This is either the task itself
+  /// or a stealer for it, and the caller must either enqueue it on
+  /// `newExecutor` or run it on the current thread as `newExecutor` would.
+  Job *flagAsEnqueuedOnExecutor(SerialExecutorRef newExecutor);
+
   /// Flag that this task is now completed. This normally does not do anything
   /// but can be used to locally insert logging.
   void flagAsDestroyed();
 
-  /// Check whether this task has been cancelled.
+  /// Check whether the task itself has been cancelled.
   /// Checking this is, of course, inherently race-prone on its own.
-  bool isCancelled() const;
+  ///
+  /// Cancellation shields and cancellation scopes only affect the code that
+  /// runs inside of them, so they are not taken into account.
+  bool isTaskCancelled() const;
 
-  // ==== INITIAL TASK RECORDS =================================================
-  // A task may have a number of "initial" records set, they MUST be set in the
-  // following order to make the task-local allocation/deallocation's stack
-  // discipline easy to work out at the tasks destruction:
-  //
-  // - Initial TaskName
-  // - Initial ExecutorPreference
+  /// Check whether the code that the task currently runs observes a
+  /// cancellation, taking cancellation shields and cancellation scopes into
+  /// account.
+  ///
+  /// Only the task itself observes its cancellation shields and cancellation
+  /// scopes. For any other caller this is the same as `isTaskCancelled`.
+  bool isCancelledInCurrentContext() const;
+
+  /// The reason of the cancellation that `isCancelledInCurrentContext`
+  /// observes, or `std::nullopt` if it doesn't observe one. The nearest
+  /// cancellation scope decides the reason.
+  std::optional<size_t> getCancellationReasonInCurrentContext() const;
 
   // ==== Task Naming ----------------------------------------------------------
 
-  /// At task creation a task may be assigned a name.
-  void pushInitialTaskName(const char* taskName);
-  void dropInitialTaskNameRecord();
-
   /// Get the initial task name that was given to this task during creation,
-  /// or nullptr if the task has no name
+  /// or nullptr if the task has no name.
   const char* getTaskName();
 
-  bool hasInitialTaskNameRecord() const {
+  /// Copy `taskName` into the the task local allocated memory, and store a pointer
+  /// to it in `NameFragment`.
+  void initializeTaskName(const char *taskName);
+
+  /// True only if this task has a `NameFragment`.
+  bool hasTaskName() const {
     return Flags.task_hasInitialTaskName();
   }
 
@@ -494,6 +662,11 @@ public:
   /// `swift_task_popTaskExecutorPreference(record)` method pair.
   void dropInitialTaskExecutorPreferenceRecord();
 
+  // ==== Task Deadlines -------------------------------------------------------
+
+  /// Inherit the deadline status from parent task if present.
+  void inheritDeadlineFrom(AsyncTask *parent);
+
   // ==== Task Local Values ----------------------------------------------------
 
   void localValuePush(const HeapObject *key,
@@ -505,6 +678,81 @@ public:
   /// Returns true if storage has still more bindings.
   bool localValuePop();
 
+  // ==== Cancellation Shields -------------------------------------------------
+
+  /// Install a cancellation shield in this task.
+  /// Returns true if the shield was installed, and false if there was already 
+  /// one active and this action didn't change anything.
+  bool cancellationShieldPush();
+
+  void cancellationShieldPop();
+
+  // ==== Task Fragment Offsets -----------------------------------------------------
+
+  size_t nameFragmentOffset() const {
+    return sizeof(AsyncTask);
+  }
+
+  size_t childFragmentOffset() const {
+    size_t offset = nameFragmentOffset();
+    if (hasTaskName())
+      offset += sizeof(NameFragment);
+    return offset;
+  }
+
+  size_t groupChildFragmentOffset() const {
+    size_t offset = childFragmentOffset();
+    if (hasChildFragment())
+      offset += sizeof(ChildFragment);
+    return offset;
+  }
+
+  size_t futureFragmentOffset() const {
+    size_t offset = groupChildFragmentOffset();
+    if (hasGroupChildFragment())
+      offset += sizeof(GroupChildFragment);
+    return offset;
+  }
+
+  // ==== Task Name Fragment --------------------------------------------------------
+
+  /// A fragment of an async task that holds the task's name.
+  ///
+  /// This fragment MUST be allocated immediately after the AsyncTask itself,
+  /// as external tools rely on the location of this record to read the task name,
+  /// see `Concurrency/Debug.h`.
+  class NameFragment {
+    /// Pointer to a null-terminated UTF-8 string.
+    /// The string is allocated no the task-local allocator as the first thing
+    /// allocated on it, and must be the last thing we free on it.
+    const char *Name;
+    /// The length of the string stored in Name (not counting the trailing \0).
+    /// Used by tools so they can preallocate a buffer of the right size.
+    size_t NameLength;
+
+  public:
+    NameFragment() : Name(nullptr), NameLength(0) {}
+
+    const char *getName() const { return Name; }
+    size_t getNameLength() const { return NameLength; }
+    void setName(const char *name, size_t length) {
+      Name = name;
+      NameLength = length;
+    }
+  };
+
+  NameFragment *nameFragment() {
+    assert(hasTaskName());
+    auto *offset = reinterpret_cast<char *>(this) + nameFragmentOffset();
+#if !SWIFT_CONCURRENCY_EMBEDDED
+    assert(static_cast<size_t>(offset - reinterpret_cast<char *>(this)) ==
+               _swift_concurrency_debug_asyncTaskNameOffset &&
+           "AsyncTask::nameFragment offset must match "
+           "_swift_concurrency_debug_asyncTaskNameOffset");
+#endif
+    return reinterpret_cast<NameFragment *>(offset);
+  }
+
   // ==== Child Fragment -------------------------------------------------------
 
   /// A fragment of an async task structure that happens to be a child task.
@@ -514,7 +762,7 @@ public:
 
     // TODO: Document more how this is used from the `TaskGroupTaskStatusRecord`
 
-    /// The next task in the singly-linked list of child tasks.
+    /// The next task in the doubly-linked list of child tasks.
     /// The list must start in a `ChildTaskStatusRecord` registered
     /// with the parent task.
     ///
@@ -522,6 +770,11 @@ public:
     ///
     /// WARNING: Access can only be performed by the `Parent` of this task.
     AsyncTask *NextChild = nullptr;
+
+    /// The previous task in the doubly-linked list of child tasks.
+    ///
+    /// WARNING: Access can only be performed by the `Parent` of this task.
+    AsyncTask *PrevChild = nullptr;
 
   public:
     ChildFragment(AsyncTask *parent) : Parent(parent) {}
@@ -534,13 +787,21 @@ public:
       return NextChild;
     }
 
-    /// Set the `NextChild` to to the passed task.
+    AsyncTask *getPrevChild() const { return PrevChild; }
+
+    /// Set the `NextChild` to the passed task.
     ///
     /// WARNING: This must ONLY be invoked from the parent of both
     /// (this and the passed-in) tasks for thread-safety reasons.
     void setNextChild(AsyncTask *task) {
       NextChild = task;
     }
+
+    /// Set the `PrevChild` to the passed task.
+    ///
+    /// WARNING: This must ONLY be invoked from the parent of both
+    /// (this and the passed-in) tasks for thread-safety reasons.
+    void setPrevChild(AsyncTask *task) { PrevChild = task; }
   };
 
   bool hasChildFragment() const {
@@ -549,11 +810,8 @@ public:
 
   ChildFragment *childFragment() {
     assert(hasChildFragment());
-
-    auto offset = reinterpret_cast<char*>(this);
-    offset += sizeof(AsyncTask);
-
-    return reinterpret_cast<ChildFragment*>(offset);
+    return reinterpret_cast<ChildFragment *>(
+        reinterpret_cast<char *>(this) + childFragmentOffset());
   }
 
   // ==== TaskGroup Child ------------------------------------------------------
@@ -567,6 +825,18 @@ public:
   private:
     TaskGroup* Group;
 
+    /// The next task in the intrusive singly-linked list of tasks that have
+    /// completed and are ready to be consumed by the owning group's ready
+    /// queue, in FIFO order, with the low bit stealing storage for whether
+    /// this task completed with an error (the ready queue only has access
+    /// to the task itself, not the group's own bookkeeping, when dequeuing).
+    /// A task-group child is only ever offered to (and thus only ever
+    /// linked into the ready queue of) its own group, and only once, so
+    /// it's safe to store this link directly in the task rather than in a
+    /// separately allocated queue node. Only meaningful while this task is
+    /// actually enqueued; see `NaiveTaskGroupQueue` in TaskGroup.cpp.
+    llvm::PointerIntPair<AsyncTask *, 1, bool> NextReadyTaskAndErrorFlag;
+
     friend class AsyncTask;
     friend class TaskGroup;
 
@@ -578,6 +848,20 @@ public:
     TaskGroup* getGroup() {
       return Group;
     }
+
+    AsyncTask *getNextReadyTask() const {
+      return NextReadyTaskAndErrorFlag.getPointer();
+    }
+    void setNextReadyTask(AsyncTask *task) {
+      NextReadyTaskAndErrorFlag.setPointer(task);
+    }
+
+    bool getReadyHadErrorResult() const {
+      return NextReadyTaskAndErrorFlag.getInt();
+    }
+    void setReadyHadErrorResult(bool hadError) {
+      NextReadyTaskAndErrorFlag.setInt(hadError);
+    }
   };
 
   // Checks if task is a child of a TaskGroup task.
@@ -588,13 +872,8 @@ public:
 
   GroupChildFragment *groupChildFragment() {
     assert(hasGroupChildFragment());
-
-    auto offset = reinterpret_cast<char*>(this);
-    offset += sizeof(AsyncTask);
-    if (hasChildFragment())
-      offset += sizeof(ChildFragment);
-
-    return reinterpret_cast<GroupChildFragment *>(offset);
+    return reinterpret_cast<GroupChildFragment *>(
+        reinterpret_cast<char *>(this) + groupChildFragmentOffset());
   }
 
   // ==== Task Executor Preference --------------------------------------------
@@ -639,7 +918,8 @@ public:
     };
 
     /// An item within the wait queue, which includes the status and the
-    /// head of the list of tasks.
+    /// head of the list of tasks. The task pointer is signed with the address
+    /// of the waitQueue field that holds the item.
     struct WaitQueueItem {
       /// Mask used for the low status bits in a wait queue item.
       static const uintptr_t statusMask = 0x03;
@@ -650,13 +930,29 @@ public:
         return static_cast<Status>(storage & statusMask);
       }
 
-      AsyncTask *getTask() const {
-        return reinterpret_cast<AsyncTask *>(storage & ~statusMask);
+      AsyncTask *getTask(const void *slot) const {
+        auto task = reinterpret_cast<AsyncTask *>(storage & ~statusMask);
+#if SWIFT_PTRAUTH
+        if (task)
+          task = ptrauth_auth_data(
+              task, ptrauth_key_process_independent_data,
+              ptrauth_blend_discriminator(
+                  slot, SpecialPointerAuthDiscriminators::TaskFutureWaitQueue));
+#endif
+        return task;
       }
 
-      static WaitQueueItem get(Status status, AsyncTask *task) {
-        return WaitQueueItem{
-          reinterpret_cast<uintptr_t>(task) | static_cast<uintptr_t>(status)};
+      static WaitQueueItem get(Status status, AsyncTask *task,
+                               const void *slot) {
+#if SWIFT_PTRAUTH
+        if (task)
+          task = ptrauth_sign_unauthenticated(
+              task, ptrauth_key_process_independent_data,
+              ptrauth_blend_discriminator(
+                  slot, SpecialPointerAuthDiscriminators::TaskFutureWaitQueue));
+#endif
+        return WaitQueueItem{reinterpret_cast<uintptr_t>(task) |
+                             static_cast<uintptr_t>(status)};
       }
     };
 
@@ -679,8 +975,8 @@ public:
 
   public:
     explicit FutureFragment(ResultTypeInfo resultType)
-      : waitQueue(WaitQueueItem::get(Status::Executing, nullptr)),
-        resultType(resultType) { }
+        : waitQueue(WaitQueueItem::get(Status::Executing, nullptr, &waitQueue)),
+          resultType(resultType) {}
 
     /// Destroy the storage associated with the future.
     void destroy();
@@ -730,16 +1026,15 @@ public:
 
   bool isFuture() const { return Flags.task_isFuture(); }
 
+  /// Is the operation of this task a synchronous function?
+  bool hasSynchronousOperation() const {
+    return Flags.task_hasSynchronousOperation();
+  }
+
   FutureFragment *futureFragment() {
     assert(isFuture());
-    auto offset = reinterpret_cast<char*>(this);
-    offset += sizeof(AsyncTask);
-    if (hasChildFragment())
-      offset += sizeof(ChildFragment);
-    if (hasGroupChildFragment())
-      offset += sizeof(GroupChildFragment);
-
-    return reinterpret_cast<FutureFragment *>(offset);
+    return reinterpret_cast<FutureFragment *>(
+        reinterpret_cast<char *>(this) + futureFragmentOffset());
   }
 
   /// Wait for this future to complete.
@@ -769,12 +1064,11 @@ public:
   }
 
 private:
-  /// Access the next waiting task, which establishes a singly linked list of
-  /// tasks that are waiting on a future.
-  AsyncTask *&getNextWaitingTask() {
-    return reinterpret_cast<AsyncTask *&>(
-        SchedulerPrivate[NextWaitingTaskIndex]);
-  }
+  /// Access the next waiting task, which establishes a singly linked
+  /// list of tasks that are waiting on a future. This function
+  /// assumes that this Task is suspended waiting on a another Task.
+  AsyncTask *getNextWaitingTask();
+  void setNextWaitingTask(AsyncTask *task);
 };
 
 // The compiler will eventually assume these.
@@ -853,20 +1147,28 @@ public:
 /// An async context that can be resumed as a continuation.
 class ContinuationAsyncContext : public AsyncContext {
 public:
-  class FlagsType : public FlagSet<size_t> {
+  /// Zero for a continuation that expects a boxed error. For a continuation
+  /// that expects an unboxed error, the type of the error, which is at least
+  /// ContinuationUnboxedErrorTypeMinimum, with ContinuationUnboxedErrorThrew
+  /// set once it threw. Older runtimes store flags here, which are all below
+  /// that minimum. Public ABI.
+  uintptr_t ErrorType;
+
+  /// The values of ContinuationStatus so that the flags share its word.
+  enum class AwaitStatus : uint16_t {
+    Pending = uint16_t(ContinuationStatus::Pending),
+    Awaited = uint16_t(ContinuationStatus::Awaited),
+    Resumed = uint16_t(ContinuationStatus::Resumed),
+  };
+
+  class FlagsType : public FlagSet<uint16_t> {
   public:
     enum {
-      CanThrow = 0,
-      IsExecutorSwitchForced = 1,
+      IsExecutorSwitchForced = 0,
     };
 
-    explicit FlagsType(size_t bits) : FlagSet(bits) {}
+    explicit FlagsType(uint16_t bits) : FlagSet(bits) {}
     constexpr FlagsType() {}
-
-    /// Whether this is a throwing continuation.
-    FLAGSET_DEFINE_FLAG_ACCESSORS(CanThrow,
-                                  canThrow,
-                                  setCanThrow)
 
     /// See AsyncContinuationFlags::isExecutorSwitchForced().
     FLAGSET_DEFINE_FLAG_ACCESSORS(IsExecutorSwitchForced,
@@ -874,13 +1176,14 @@ public:
                                   setIsExecutorSwitchForced)
   };
 
-  /// Flags for the continuation.  Not public ABI.
-  FlagsType Flags;
-
   /// An atomic object used to ensure that a continuation is not
   /// scheduled immediately during a resume if it hasn't yet been
   /// awaited by the function which set it up.  Not public ABI.
-  std::atomic<ContinuationStatus> AwaitSynchronization;
+  std::atomic<AwaitStatus> AwaitSynchronization;
+
+  /// Flags that do not change after init, in the same word as
+  /// AwaitSynchronization. Not public ABI.
+  FlagsType Flags;
 
   /// The error result value of the continuation.
   /// This should be null-initialized when setting up the continuation.
@@ -911,10 +1214,36 @@ public:
     ErrorResult = error;
   }
 
+  /// Whether the continuation expects an unboxed error. `ErrorResult` then
+  /// points at the buffer for the error.
+  bool hasUnboxedError() const {
+    return ErrorType >= ContinuationUnboxedErrorTypeMinimum;
+  }
+
   bool isExecutorSwitchForced() const {
     return Flags.isExecutorSwitchForced();
   }
 };
+
+static_assert(std::atomic<ContinuationAsyncContext::AwaitStatus>::
+                  is_always_lock_free,
+              "the status of a continuation must be lock-free");
+
+/// The layout of ContinuationAsyncContext with a word-sized status, as older
+/// runtimes have it.
+struct ContinuationAsyncContextWordLayout : AsyncContext {
+  uintptr_t ErrorType;
+  std::atomic<size_t> AwaitSynchronization;
+  SwiftError *ErrorResult;
+  OpaqueValue *NormalResult;
+  SerialExecutorRef ResumeToExecutor;
+#if defined(SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY)
+  ConditionVariable *Cond;
+#endif
+};
+static_assert(sizeof(ContinuationAsyncContext) ==
+                  sizeof(ContinuationAsyncContextWordLayout),
+              "the status and flags of a continuation share a word");
 
 /// An asynchronous context within a task that describes a general "Future".
 /// task.
@@ -965,6 +1294,20 @@ public:
       asyncEntryPoint;
   void *closureContext;
   SwiftError *errorResult;
+};
+
+/// Storage that is allocated before the initial AsyncContext of a synchronous
+/// discarding task.
+///
+/// It has no 'errorResult', no 'indirectResult' and the operation is
+/// synchronous.
+class SynchronousDiscardingContextPrefix {
+public:
+  using FunctionType = SWIFT_CC(swift) void(SWIFT_CONTEXT void *);
+
+  /// The synchronous task function, which is called with `closureContext`
+  FunctionType *__ptrauth_swift_synchronous_task_operation function;
+  void *closureContext;
 };
 
 } // end namespace swift

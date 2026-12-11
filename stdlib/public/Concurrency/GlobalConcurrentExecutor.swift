@@ -26,15 +26,16 @@ import Swift
 /// You may pass this executor explicitly to a ``Task`` initializer as a task
 /// executor preference, in order to ensure and document that task be executed
 /// on the global executor, instead e.g. inheriting the enclosing actor's
-/// executor. Refer to ``withTaskExecutorPreference(_:operation:)`` for a
+/// executor. Refer to ``withTaskExecutorPreference(_:isolation:operation:)`` for a
 /// detailed discussion of task executor preferences.
 ///
 /// Customizing the global concurrent executor is currently not supported.
 @available(SwiftStdlib 6.0, *)
 @_unavailableInEmbedded
+@diagnose(UselessAvailabilityCheck, as: ignored)
 public var globalConcurrentExecutor: any TaskExecutor {
   get {
-    if #available(StdlibDeploymentTarget 6.2, *) {
+    if #available(StdlibDeploymentTarget 6.3, *) {
       return Task.defaultExecutor
     } else {
       fatalError("we shouldn't get here; if we have, availability is broken")

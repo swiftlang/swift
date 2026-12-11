@@ -19,6 +19,8 @@ import AngryPhonebook
 import AnyHashableWithAClass
 import Array2D
 import ArrayAppend
+import ArrayCastTest
+import ArrayHashing
 import ArrayInClass
 import ArrayLiteral
 import ArrayOfGenericPOD
@@ -27,7 +29,11 @@ import ArrayOfPOD
 import ArrayOfRef
 import ArrayRemoveAll
 import ArraySetElement
+import ArraySliceTests
 import ArraySubscript
+import ArrayTests
+import AssumeIsolated
+import AsyncStreamYield
 import AsyncTree
 import BinaryFloatingPointConversionFromBinaryInteger
 import BinaryFloatingPointProperties
@@ -50,20 +56,27 @@ import CharacterLiteralsSmall
 import CharacterProperties
 import CharacterRecognizer
 import Chars
+import ChildTaskCreation
 import ClassArrayGetter
+import ClockMeasure
 import CodableTest
 import Combos
+import ContiguousArrayTests
+import ContinuationResume
+import SplitContinuation
 import CountAlgo
 import CreateObjects
+import CxxAssignment
 // rdar://128520766
-// import CxxSetToCollection
+import CxxSetToCollection
 import CxxSpanTests
 import CxxStringConversion
 // rdar://128520766
-// import CxxVectorSum
+import CxxVectorSum
 import DataBenchmarks
 import DeadArray
 import DevirtualizeProtocolComposition
+import DistributedThunkHop
 import DictOfArraysToArrayOfDicts
 import DictTest
 import DictTest2
@@ -75,6 +88,7 @@ import DictionaryBridgeToObjC
 import DictionaryCompactMapValues
 import DictionaryCopy
 import DictionaryGroup
+import DictionaryIdentical
 import DictionaryKeysContains
 import DictionaryLiteralTest
 import DictionaryOfAnyHashableStrings
@@ -91,6 +105,7 @@ import DropLast
 import DropWhile
 import ErrorHandling
 import Exclusivity
+import ExecutorEnqueue
 import ExistentialPerformance
 import Fibonacci
 import FindStringNaive
@@ -106,6 +121,7 @@ import HTTP2StateMachine
 import IndexPathTest
 import InsertCharacter
 import IntegerParsing
+import IntegerToString
 import Integrate
 import IterateData
 import Join
@@ -117,6 +133,7 @@ import LuhnAlgoLazy
 import MapReduce
 import Memset
 import MirrorTest
+import Monoids
 import MonteCarloE
 import MonteCarloPi
 import NaiveRangeReplaceableCollectionConformance
@@ -142,6 +159,7 @@ import ObserverPartiallyAppliedMethod
 import ObserverUnappliedMethod
 import OpaqueConsumingUsers
 import OpenClose
+import ParameterPacks
 import Phonebook
 import PointerArithmetics
 import PolymorphicCalls
@@ -176,6 +194,7 @@ import RomanNumbers
 import SIMDRandomMask
 import SIMDReduceInteger
 import SequenceAlgos
+import SetIdentical
 import SetTests
 import SevenBoom
 import Sim2DArray
@@ -185,7 +204,8 @@ import SortIntPyramids
 import SortLargeExistentials
 import SortLettersInPlace
 import SortStrings
-import StackPromo
+import SpanTests
+import SpecializedWitnessTable
 import StaticArray
 import StrComplexWalk
 import StrToInt
@@ -194,6 +214,7 @@ import StringComparison
 import StringDistance
 import StringEdits
 import StringEnum
+import StringInsert
 import StringInterpolation
 import StringMatch
 import StringRemoveDupes
@@ -202,15 +223,24 @@ import StringReplaceSubrange
 import StringSplitting
 import StringSwitch
 import StringTests
+import StringValidating
 import StringWalk
 import SubstringTest
 import Suffix
 import SuperChars
+import TaskGroups
+import TaskIsCancelledCancellationScopes
+import TaskIDBenchmark
+import TaskLocalGet
+import TaskRegistryStress
+import ToddCoxeter
 import TwoSum
 import TypeFlood
 import UTF8Decode
 import UTF16Decode
 import Walsh
+import TaskDeadlines
+import WithUnsafeCurrentTask
 import WordCount
 import XorLoop
 
@@ -219,6 +249,8 @@ register(AngryPhonebook.benchmarks)
 register(AnyHashableWithAClass.benchmarks)
 register(Array2D.benchmarks)
 register(ArrayAppend.benchmarks)
+register(ArrayCastTest.benchmarks)
+register(ArrayHashing.benchmarks)
 register(ArrayInClass.benchmarks)
 register(ArrayLiteral.benchmarks)
 register(ArrayOfGenericPOD.benchmarks)
@@ -227,7 +259,11 @@ register(ArrayOfPOD.benchmarks)
 register(ArrayOfRef.benchmarks)
 register(ArrayRemoveAll.benchmarks)
 register(ArraySetElement.benchmarks)
+register(ArraySliceTests.benchmarks)
 register(ArraySubscript.benchmarks)
+register(ArrayTests.benchmarks)
+register(AssumeIsolated.benchmarks)
+register(AsyncStreamYield.benchmarks)
 register(AsyncTree.benchmarks)
 register(BinaryFloatingPointConversionFromBinaryInteger.benchmarks)
 register(BinaryFloatingPointProperties.benchmarks)
@@ -250,20 +286,27 @@ register(CharacterLiteralsSmall.benchmarks)
 register(CharacterProperties.benchmarks)
 register(CharacterRecognizer.benchmarks)
 register(Chars.benchmarks)
+register(ChildTaskCreation.benchmarks)
 register(CodableTest.benchmarks)
 register(Combos.benchmarks)
+register(ContiguousArrayTests.benchmarks)
+register(ContinuationResume.benchmarks)
+register(SplitContinuation.benchmarks)
 register(CountAlgo.benchmarks)
 register(ClassArrayGetter.benchmarks)
+register(ClockMeasure.benchmarks)
 register(CreateObjects.benchmarks)
+register(CxxAssignment.benchmarks)
 // rdar://128520766
-// register(CxxSetToCollection.benchmarks)
+register(CxxSetToCollection.benchmarks)
 register(CxxSpanTests.benchmarks)
 register(CxxStringConversion.benchmarks)
 // rdar://128520766
-// register(CxxVectorSum.benchmarks)
+register(CxxVectorSum.benchmarks)
 register(DataBenchmarks.benchmarks)
 register(DeadArray.benchmarks)
 register(DevirtualizeProtocolComposition.benchmarks)
+register(DistributedThunkHop.benchmarks)
 register(DictOfArraysToArrayOfDicts.benchmarks)
 register(DictTest.benchmarks)
 register(DictTest2.benchmarks)
@@ -275,6 +318,7 @@ register(DictionaryBridgeToObjC.benchmarks)
 register(DictionaryCompactMapValues.benchmarks)
 register(DictionaryCopy.benchmarks)
 register(DictionaryGroup.benchmarks)
+register(DictionaryIdentical.benchmarks)
 register(DictionaryKeysContains.benchmarks)
 register(DictionaryLiteralTest.benchmarks)
 register(DictionaryOfAnyHashableStrings.benchmarks)
@@ -291,6 +335,7 @@ register(DropLast.benchmarks)
 register(DropWhile.benchmarks)
 register(ErrorHandling.benchmarks)
 register(Exclusivity.benchmarks)
+register(ExecutorEnqueue.benchmarks)
 register(ExistentialPerformance.benchmarks)
 register(Fibonacci.benchmarks)
 register(FindStringNaive.benchmarks)
@@ -306,6 +351,7 @@ register(HTTP2StateMachine.benchmarks)
 register(IndexPathTest.benchmarks)
 register(InsertCharacter.benchmarks)
 register(IntegerParsing.benchmarks)
+register(IntegerToString.benchmarks)
 register(Integrate.benchmarks)
 register(IterateData.benchmarks)
 register(Join.benchmarks)
@@ -317,6 +363,7 @@ register(LuhnAlgoLazy.benchmarks)
 register(MapReduce.benchmarks)
 register(Memset.benchmarks)
 register(MirrorTest.benchmarks)
+register(Monoids.benchmarks)
 register(MonteCarloE.benchmarks)
 register(MonteCarloPi.benchmarks)
 register(NaiveRangeReplaceableCollectionConformance.benchmarks)
@@ -342,6 +389,7 @@ register(ObserverPartiallyAppliedMethod.benchmarks)
 register(ObserverUnappliedMethod.benchmarks)
 register(OpaqueConsumingUsers.benchmarks)
 register(OpenClose.benchmarks)
+register(ParameterPacks.benchmarks)
 register(Phonebook.benchmarks)
 register(PointerArithmetics.benchmarks)
 register(PolymorphicCalls.benchmarks)
@@ -377,6 +425,7 @@ register(RomanNumbers.benchmarks)
 register(SIMDRandomMask.benchmarks)
 register(SIMDReduceInteger.benchmarks)
 register(SequenceAlgos.benchmarks)
+register(SetIdentical.benchmarks)
 register(SetTests.benchmarks)
 register(SevenBoom.benchmarks)
 register(Sim2DArray.benchmarks)
@@ -386,7 +435,8 @@ register(SortIntPyramids.benchmarks)
 register(SortLargeExistentials.benchmarks)
 register(SortLettersInPlace.benchmarks)
 register(SortStrings.benchmarks)
-register(StackPromo.benchmarks)
+register(SpanTests.benchmarks)
+register(SpecializedWitnessTable.benchmarks)
 register(StaticArray.benchmarks)
 register(StrComplexWalk.benchmarks)
 register(StrToInt.benchmarks)
@@ -395,6 +445,7 @@ register(StringComparison.benchmarks)
 register(StringDistance.benchmarks)
 register(StringEdits.benchmarks)
 register(StringEnum.benchmarks)
+register(StringInsert.benchmarks)
 register(StringInterpolation.benchmarks)
 register(StringMatch.benchmarks)
 register(StringRemoveDupes.benchmarks)
@@ -407,16 +458,25 @@ if #available(macOS 10.15, iOS 13, tvOS 13, watchOS 6, *) {
 
 register(StringSwitch.benchmarks)
 register(StringTests.benchmarks)
+register(StringValidating.benchmarks)
 register(StringWalk.benchmarks)
 register(SubstringTest.benchmarks)
 register(Suffix.benchmarks)
 register(SuperChars.benchmarks)
+register(TaskGroups.benchmarks)
+register(TaskIsCancelledCancellationScopes.benchmarks)
+register(TaskIDBenchmark.benchmarks)
+register(TaskLocalGet.benchmarks)
+register(TaskRegistryStress.benchmarks)
+register(ToddCoxeter.benchmarks)
 register(TwoSum.benchmarks)
 register(TypeFlood.benchmarks)
 register(UTF8Decode.benchmarks)
 register(UTF16Decode.benchmarks)
 register(Walsh.benchmarks)
+register(TaskDeadlines.benchmarks)
+register(WithUnsafeCurrentTask.benchmarks)
 register(WordCount.benchmarks)
 register(XorLoop.benchmarks)
 
-main()
+await main()

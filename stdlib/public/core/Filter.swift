@@ -230,6 +230,13 @@ extension LazyFilterCollection: Collection {
     return count
   }
 
+  /// Returns an index that is the specified distance from the given index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  /// - Returns: An index offset by `n` from the index `i`.
   @inlinable // lazy-performance
   public func index(_ i: Index, offsetBy n: Int) -> Index {
     var i = i
@@ -244,11 +251,31 @@ extension LazyFilterCollection: Collection {
     return i
   }
 
+  /// Offsets the given index by the specified distance.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection. On return, the index is offset by
+  ///     `n`.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
   @inlinable // lazy-performance
   public func formIndex(_ i: inout Index, offsetBy n: Int) {
     i = index(i, offsetBy: n)
   }
 
+  /// Returns an index that is the specified distance from the given index,
+  /// unless that distance is beyond a given limiting index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  ///   - limit: A valid index of the collection to use as a limit. If `n > 0`,
+  ///     a limit that is less than `i` has no effect. Likewise, if `n < 0`, a
+  ///     limit that is greater than `i` has no effect.
+  /// - Returns: An index offset by `n` from the index `i`, unless that index
+  ///   would be beyond `limit` in the direction of movement. In that case, the
+  ///   method returns `nil`.
   @inlinable // lazy-performance
   public func index(
     _ i: Index, offsetBy n: Int, limitedBy limit: Index
@@ -268,6 +295,19 @@ extension LazyFilterCollection: Collection {
     return i
   }
 
+  /// Offsets the given index by the specified distance, unless that distance is
+  /// beyond a given limiting index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection. On return, the index is offset by
+  ///     `n`, unless the offset would pass `limit`.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  ///   - limit: A valid index of the collection to use as a limit. If `n > 0`,
+  ///     a limit that is less than `i` has no effect. Likewise, if `n < 0`, a
+  ///     limit that is greater than `i` has no effect.
+  /// - Returns: `true` if `i` was offset by `n`; `false` if the limit was
+  ///   reached first, in which case `i` is set to `limit`.
   @inlinable // lazy-performance
   public func formIndex(
     _ i: inout Index, offsetBy n: Int, limitedBy limit: Index

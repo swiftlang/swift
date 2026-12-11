@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift open source project
 //
-// Copyright (c) 2023 Apple Inc. and the Swift project authors
+// Copyright (c) 2023-2025 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See http://swift.org/LICENSE.txt for license information
@@ -201,8 +201,8 @@ class PluginDiagnosticsEngine {
   private let bridgedDiagEngine: BridgedDiagnosticEngine
   private var exportedSourceFileByName: [String: UnsafePointer<ExportedSourceFile>] = [:]
 
-  init(cxxDiagnosticEngine: UnsafeMutableRawPointer) {
-    self.bridgedDiagEngine = BridgedDiagnosticEngine(raw: cxxDiagnosticEngine)
+  init(cContext: BridgedASTContext) {
+    self.bridgedDiagEngine = cContext.diags
   }
 
   /// Failable convenience initializer for optional cxx engine pointer.
@@ -334,7 +334,7 @@ class PluginDiagnosticsEngine {
   private func bridgedSourceLoc(
     at offset: Int,
     in fileName: String
-  ) -> BridgedSourceLoc {
+  ) -> SourceLoc {
     // Find the corresponding exported source file.
     guard let exportedSourceFile = exportedSourceFileByName[fileName] else {
       return nil
@@ -348,20 +348,20 @@ class PluginDiagnosticsEngine {
     guard offset <= exportedSourceFile.pointee.buffer.count else {
       return nil
     }
-    return BridgedSourceLoc(raw: bufferBaseAddress).advanced(by: offset)
+    return SourceLoc(raw: bufferBaseAddress.advanced(by: offset))
   }
 
-  /// C++ source location from a position value from a plugin.
+  /// Returns a C++ source location from a position value from a plugin.
   private func bridgedSourceLoc(
     at position: PluginMessage.Diagnostic.Position
-  ) -> BridgedSourceLoc {
+  ) -> SourceLoc {
     return bridgedSourceLoc(at: position.offset, in: position.fileName)
   }
 
-  /// C++ source range from a range value from a plugin.
+  /// Returns a C++ source range from a range value from a plugin.
   private func bridgedSourceRange(
     for range: PluginMessage.Diagnostic.PositionRange
-  ) -> (start: BridgedSourceLoc, end: BridgedSourceLoc)? {
+  ) -> (start: SourceLoc, end: SourceLoc)? {
     let start = bridgedSourceLoc(at: range.startOffset, in: range.fileName)
     let end = bridgedSourceLoc(at: range.endOffset, in: range.fileName)
 
@@ -393,9 +393,10 @@ extension String {
 }
 
 extension PluginMessage.Syntax {
-  init?(syntax: Syntax, in sourceFilePtr: UnsafePointer<ExportedSourceFile>) {
+  init?(syntax: Syntax, in sourceFilePtr: UnsafeMutablePointer<ExportedSourceFile>, pluginProtocolVersion: Int = PluginMessage.PROTOCOL_VERSION_NUMBER) {
     let kind: PluginMessage.Syntax.Kind
     switch true {
+    case syntax.is(AccessorDeclSyntax.self): kind = pluginProtocolVersion >= 8 ? .accessor : .declaration
     case syntax.is(DeclSyntax.self): kind = .declaration
     case syntax.is(ExprSyntax.self): kind = .expression
     case syntax.is(StmtSyntax.self): kind = .statement
@@ -423,9 +424,10 @@ extension PluginMessage.Syntax {
     )
   }
 
-  init?(syntax: Syntax) {
+  init?(syntax: Syntax, pluginProtocolVersion: Int = PluginMessage.PROTOCOL_VERSION_NUMBER) {
     let kind: PluginMessage.Syntax.Kind
     switch true {
+    case syntax.is(AccessorDeclSyntax.self): kind = pluginProtocolVersion >= 8 ? .accessor : .declaration
     case syntax.is(DeclSyntax.self): kind = .declaration
     case syntax.is(ExprSyntax.self): kind = .expression
     case syntax.is(StmtSyntax.self): kind = .statement

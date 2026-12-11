@@ -1,4 +1,6 @@
 // RUN: %target-run-simple-swift(-target %target-swift-5.1-abi-triple -parse-as-library)
+// RUN: %target-run-simple-swift(-target %target-swift-5.1-abi-triple -parse-as-library -strict-concurrency=complete -enable-upcoming-feature NonisolatedNonsendingByDefault)
+// REQUIRES: swift_feature_NonisolatedNonsendingByDefault
 
 // REQUIRES: executable_test
 // REQUIRES: concurrency
@@ -6,7 +8,7 @@
 
 // REQUIRES: concurrency_runtime
 // UNSUPPORTED: back_deployment_runtime
-// UNSUPPORTED: OS=wasi
+// UNSUPPORTED: OS=wasip1 || OS=emscripten
 // UNSUPPORTED: back_deploy_concurrency
 
 // This test makes sure that:
@@ -23,9 +25,9 @@
 import _Concurrency
 import StdlibUnittest
 
-var global1: Int = 5
-var global2: Int = 6
-var global3: Int = 7
+nonisolated(unsafe) var global1: Int = 5
+nonisolated(unsafe) var global2: Int = 6
+nonisolated(unsafe) var global3: Int = 7
 
 #if canImport(Darwin)
 import Darwin
@@ -54,7 +56,7 @@ public func debugLog(_ s: String) {
 struct Runner {
     @MainActor
     @inline(never)
-    static func withExclusiveAccessAsync<T, U>(to x: inout T, f: (inout T) async -> U) async -> U {
+    static func withExclusiveAccessAsync<T, U>(to x: inout T, f: @MainActor (inout T) async -> U) async -> U {
         await f(&x)
     }
 
@@ -365,7 +367,7 @@ struct Runner {
                 debugLog("==> Enter callee2")
                 debugLog("==> Exit callee2")
             }
-            
+
             // We add an inline never here to make sure that we do not eliminate
             // the dynamic access after inlining.
             @MainActor
@@ -374,7 +376,7 @@ struct Runner {
                 debugLog("==> Enter callee1")
                 let handle = Task { @MainActor in
                     debugLog("==> Enter callee1 Closure")
-                    
+
                     // These accesses end before we await in the task.
                     do {
                         callee2(&global1, &global2, &global3)
@@ -389,7 +391,7 @@ struct Runner {
                 await handle.value
                 debugLog("==> Exit callee1")
             }
-            
+
             debugLog("==> Enter 'testCase1'")
             await callee1()
             debugLog("==> Exit 'testCase1'")

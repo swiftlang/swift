@@ -51,7 +51,7 @@
 ///   This macro follows the same conventions as PASS(Id, Tag, Description),
 ///   but is used for IRGen passes which are built outside of the
 ///   SILOptimizer library.
-///   
+///
 ///   An IRGen pass is created by IRGen and needs to be registered with the pass
 ///   manager dynamically.
 #ifndef IRGEN_PASS
@@ -61,42 +61,52 @@
 
 PASS(AllocBoxToStack, "allocbox-to-stack",
      "stack promotion of box objects")
+PASS(CopySinking, "copy-sinking",
+     "Sinks copy instructions over terminator instructions")
 PASS(CopyToBorrowOptimization, "copy-to-borrow-optimization",
      "Convert load [copy] instructions to load_borrow and remove copies of borrowed values")
-PASS(AliasInfoDumper, "dump-alias-info",
-     "Dump Alias Analysis over all Pairs")
+PASS(LateCopyToBorrowOptimization, "late-copy-to-borrow-optimization",
+     "Convert load [copy] instructions to load_borrow and remove copies of borrowed values before OSSA lowering")
 PASS(AssumeSingleThreaded, "sil-assume-single-threaded",
      "Assume Single-Threaded Environment")
 PASS(BooleanLiteralFolding, "boolean-literal-folding",
      "Constant folds initializers of boolean literals")
+PASS(CommonSubexpressionElimination, "common-subexpression-elimination",
+     "Common Subexpression Elimination (Swift)")
+PASS(HighLevelCommonSubexpressionElimination, "high-level-common-subexpression-elimination",
+     "Common Subexpression Elimination on High-Level SIL (Swift)")
 PASS(DestroyHoisting, "destroy-hoisting",
      "Hoist destroy_value instructions")
-PASS(DeadEndBlockDumper, "dump-deadendblocks",
-     "Tests the DeadEndBlocks utility")
-PASS(EscapeInfoDumper, "dump-escape-info",
-     "Dumps escape information")
-PASS(AddressEscapeInfoDumper, "dump-addr-escape-info",
-     "Dumps address escape information")
-PASS(AccessDumper, "dump-access",
-     "Dump access information")
+PASS(MandatoryDestroyHoisting, "mandatory-destroy-hoisting",
+     "Hoist destroy_value instructions for non-lexical values")
+PASS(EmbeddedWitnessCallSpecialization, "embedded-witness-call-specialization",
+     "Mandatory witness method call specialization")
+PASS(ConstantCapturePropagation, "constant-capture-propagation",
+     "Specialize closures with constant captures")
 PASS(ComputeEscapeEffects, "compute-escape-effects",
      "Computes function escape effects")
 PASS(ComputeSideEffects, "compute-side-effects",
      "Computes function side effects")
+PASS(CondFailOptimization, "cond-fail-optimization",
+     "Optimizes cond_fail instructions")
 PASS(DiagnoseInfiniteRecursion, "diagnose-infinite-recursion",
      "Diagnose Infinitely-Recursive Code")
-PASS(TestInstructionIteration, "test-instruction-iteration",
-     "Tests instruction iteration")
+PASS(ImplicitDestroyChecker, "implicit-destroy-checker",
+     "Diagnoses implicit destroys of values that must be consumed")
 PASS(InitializeStaticGlobals, "initialize-static-globals",
      "Initializes static global variables")
-PASS(RangeDumper, "dump-ranges",
-     "Dumps block and instruction ranges")
+PASS(ForwardChainSinking, "forward-chain-sinking",
+     "Sinks instructions closer to their uses")
 PASS(MandatoryRedundantLoadElimination, "mandatory-redundant-load-elimination",
      "Mandatory Redundant Load Elimination")
 PASS(EarlyRedundantLoadElimination, "early-redundant-load-elimination",
      "Early Redundant Load Elimination")
 PASS(RedundantLoadElimination, "redundant-load-elimination",
      "Redundant Load Elimination")
+PASS(RedundantOverflowCheckRemoval, "remove-redundant-overflow-checks",
+     "Redundant Overflow Check Removal")
+PASS(DeadAccessScopeElimination, "dead-access-scope-elimination",
+     "Removes dead, non-conflicting access scopes")
 PASS(DeadStoreElimination, "dead-store-elimination",
      "Dead Store Elimination")
 PASS(LifetimeDependenceDiagnostics,
@@ -108,8 +118,14 @@ PASS(LifetimeDependenceInsertion,
 PASS(LifetimeDependenceScopeFixup,
      "lifetime-dependence-scope-fixup",
      "Fixup scope for lifetime dependence")
-PASS(MemBehaviorDumper, "dump-mem-behavior",
-     "Print SIL Instruction MemBehavior from Alias Analysis over all Pairs")
+PASS(RemoveSILGenLifetimes, "remove-silgen-lifetimes",
+     "Remove SILGen's lifetimes in preparation for LifetimeResolution")
+PASS(LifetimeResolution, "lifetime-resolution",
+     "Resolve lifetimes based on uses")
+PASS(DiagnoseResolvedLifetimes, "diagnose-resolved-lifetimes",
+     "Diagnose lifetime violations based on resolved lifetimes")
+PASS(MergeBorrowScopes, "merge-borrow-scopes",
+     "Merge borrow scopes")
 PASS(MergeCondFails, "merge-cond_fails",
      "Merge SIL cond_fail to Eliminate Redundant Overflow Checks")
 PASS(ObjCBridgingOptimization, "objc-bridging-opt",
@@ -118,12 +134,13 @@ PASS(ObjectOutliner, "object-outliner",
      "Outlining of Global Objects")
 PASS(DeinitDevirtualizer, "deinit-devirtualizer",
      "Devirtualizes destroys of non-copyable values")
+PASS(ClassDestroyDevirtualizer, "class-destroy-devirtualizer",
+     "Devirtualizes final destroys of classes")
+// TODO: remove the ReleaseDevirtualizer once the ClassDestroyDevirtualizer runs on OSSA
 PASS(ReleaseDevirtualizer, "release-devirtualizer",
      "SIL release Devirtualization")
 PASS(LetPropertyLowering, "let-property-lowering",
      "Lowers accesses to let properties of classes")
-PASS(SILPrinter, "sil-printer",
-     "Test pass which prints the SIL of a function")
 PASS(FunctionStackProtection, "function-stack-protection",
      "Decides which functions need stack protectors")
 PASS(Simplification, "simplification",
@@ -132,36 +149,54 @@ PASS(OnoneSimplification, "onone-simplification",
     "Peephole simplifications which runs at -Onone")
 PASS(LateOnoneSimplification, "late-onone-simplification",
     "Peephole simplifications which can only run late in the -Onone pipeline")
+PASS(DebugReconstructionBlockSimplification, "debug-reconstruction-block-simplification",
+    "Simplify instructions in debug reconstruction blocks")
 PASS(CleanupDebugSteps, "cleanup-debug-steps",
     "Cleanup debug_step instructions for Onone")
+PASS(KillInvalidDebugValues, "kill-invalid-debug-values",
+    "Kill debug_value instructions that appear after destroying consumers")
+PASS(DeadDebugVariableElimination, "dead-debug-variable-elimination",
+    "Eliminate debug_value instructions in dead scopes")
 PASS(NamedReturnValueOptimization, "named-return-value-optimization",
     "Optimize copies to an indirect return value")
 PASS(StripObjectHeaders, "strip-object-headers",
     "Sets the bare flag on objects which don't need their headers")
 PASS(StackPromotion, "stack-promotion",
      "Stack Promotion of Class Objects")
-PASS(UpdateBorrowedFrom, "update-borrowed-from",
-     "Test pass for update borrowed-from instructions")
 PASS(MandatoryTempRValueElimination, "mandatory-temp-rvalue-elimination",
      "Mandatory remove short-lived immutable temporary copies")
 PASS(TempRValueElimination, "temp-rvalue-elimination",
      "Remove short-lived immutable temporary copies")
+PASS(MandatoryTempLValueElimination, "mandatory-temp-lvalue-elimination",
+     "Mandatory remove short-lived immutable temporary l-values")
 PASS(TempLValueElimination, "temp-lvalue-elimination",
      "Remove short-lived immutable temporary l-values")
-
-// NOTE - ExperimentalSwiftBasedClosureSpecialization and AutodiffClosureSpecialization are a WIP
-PASS(ExperimentalSwiftBasedClosureSpecialization, "experimental-swift-based-closure-specialization",
-     "General closure-specialization pass written in Swift")
+PASS(LoopInvariantCodeMotion, "loop-invariant-code-motion",
+     "New Loop Invariant Code Motion")
+PASS(PackTypeElimination, "pack-type-elimination",
+     "Eliminates pack element archetype types")
+PASS(PackSpecialization, "pack-specialization",
+     "Explode parameter packs in function signatures")
+PASS(DeadObjectElimination, "dead-object-elimination",
+     "Removes dead object, stack and array allocations")
+PASS(MandatoryDeadObjectElimination, "mandatory-dead-object-elimination",
+     "Removes dead stack allocations")
+PASS(TrivialOwnershipElimination, "trivial-ownership-elimination",
+     "Eliminates ownership markers from trivial values")
+PASS(LowerAddressInstructions, "lower-address-instructions",
+     "Lowers address instructions")
+PASS(ClosureSpecialization, "closure-specialization",
+     "Specialize functions with closure arguments")
 PASS(AutodiffClosureSpecialization, "autodiff-closure-specialization",
      "Autodiff specific closure-specialization pass")
+PASS(Verifier, "verifier",
+     "Run the mandatory verification on all OSSA functions, even without assertions")
 
 MODULE_PASS(MandatoryAllocBoxToStack, "mandatory-allocbox-to-stack",
      "Mandatory stack promotion of box objects")
 MODULE_PASS(AsyncDemotion, "async-demotion",
      "Convert async functions to be synchronous")
-MODULE_PASS(RunUnitTests, "run-unit-tests",
-     "Runs the compiler internal unit tests")
-MODULE_PASS(FunctionUsesDumper, "dump-function-uses",
+MODULE_PASS(FunctionUsesTestPass, "test-function-uses",
      "Dump the results of FunctionUses")
 MODULE_PASS(MandatoryPerformanceOptimizations, "mandatory-performance-optimizations",
      "Performs optimizations for performance-annotated functions")
@@ -171,8 +206,14 @@ MODULE_PASS(StackProtection, "stack-protection",
      "Decides which functions need stack protectors")
 MODULE_PASS(DiagnoseUnknownConstValues, "diagnose-unknown-const-values",
      "Diagnose any '@const' entities which could not be simplified to a compile-time value")
+MODULE_PASS(ConformanceCheckOptimization, "conformance-check-optimization",
+     "Build conformance entries in vtables for fast class conformance checks")
+MODULE_PASS(WitnessTableSpecialization, "witness-table-specialization",
+     "Creates specialized witness tables for existentials of specialized generic types")
 MODULE_PASS(EmbeddedSwiftDiagnostics, "embedded-swift-diagnostics",
      "Diagnose violations of Embedded Swift language restrictions")
+MODULE_PASS(FunctionSignatureOptimization, "function-signature-optimization",
+     "Change parameter conventions of functions")
 
 IRGEN_PASS(AllocStackHoisting, "alloc-stack-hoisting",
            "SIL alloc_stack Hoisting")
@@ -218,8 +259,6 @@ LEGACY_PASS(AccessMarkerElimination, "access-marker-elim",
      "Access Marker Elimination.")
 LEGACY_PASS(AddressLowering, "address-lowering",
      "SIL Address Lowering")
-LEGACY_PASS(LegacyAllocBoxToStack, "legacy-allocbox-to-stack",
-     "Stack Promotion of Box Objects")
 LEGACY_PASS(ArrayCountPropagation, "array-count-propagation",
      "Array Count Propagation")
 LEGACY_PASS(BasicInstructionPropertyDumper, "basic-instruction-property-dump",
@@ -230,16 +269,10 @@ LEGACY_PASS(CFGPrinter, "view-cfg",
      "View Function CFGs")
 LEGACY_PASS(COWArrayOpts, "cowarray-opt",
      "COW Array Optimization")
-LEGACY_PASS(CSE, "cse",
-     "Common Subexpression Elimination")
 LEGACY_PASS(CallerAnalysisPrinter, "caller-analysis-printer",
      "Print Caller Analysis for Testing")
 LEGACY_PASS(CapturePromotion, "capture-promotion",
      "Capture Promotion to Eliminate Escaping Boxes")
-LEGACY_PASS(CapturePropagation, "capture-prop",
-     "Captured Constant Propagation")
-LEGACY_PASS(ClosureSpecializer, "closure-specialize",
-     "Closure Specialization on Constant Function Arguments")
 
 LEGACY_PASS(ClosureLifetimeFixup, "closure-lifetime-fixup",
      "Closure Lifetime Fixup")
@@ -255,8 +288,6 @@ LEGACY_PASS(ConstantEvaluatorTester, "test-constant-evaluator",
       "Test constant evaluator")
 LEGACY_PASS(ConstantEvaluableSubsetChecker, "test-constant-evaluable-subset",
      "Test Swift code snippets expected to be constant evaluable")
-LEGACY_PASS(CopyForwarding, "copy-forwarding",
-     "Copy Forwarding to Remove Redundant Copies")
 LEGACY_PASS(CopyPropagation, "copy-propagation",
      "Copy propagation to Remove Redundant SSA Copies, pruning debug info")
 LEGACY_PASS(MandatoryCopyPropagation, "mandatory-copy-propagation",
@@ -269,15 +300,13 @@ LEGACY_PASS(EpilogueARCMatcherDumper, "sil-epilogue-arc-dumper",
      "Print Epilogue retains of Returned Values and Argument releases")
 LEGACY_PASS(EpilogueRetainReleaseMatcherDumper, "sil-epilogue-retain-release-dumper",
      "Print Epilogue retains of Returned Values and Argument releases")
-LEGACY_PASS(RedundantOverflowCheckRemoval, "remove-redundant-overflow-checks",
-     "Redundant Overflow Check Removal")
 LEGACY_PASS(DCE, "dce",
      "Dead Code Elimination")
 LEGACY_PASS(DeadArgSignatureOpt, "dead-arg-signature-opt",
      "Dead Argument Elimination via Function Specialization")
 LEGACY_PASS(DeadFunctionAndGlobalElimination, "sil-deadfuncelim",
      "Dead Function and Global Variable Elimination")
-LEGACY_PASS(DeadObjectElimination, "deadobject-elim",
+LEGACY_PASS(LegacyDeadObjectElimination, "deadobject-elim",
      "Dead Object Elimination for Classes with Trivial Destruction")
 LEGACY_PASS(DefiniteInitialization, "definite-init",
      "Definite Initialization for Diagnostics")
@@ -302,6 +331,9 @@ LEGACY_PASS(EagerSpecializer, "eager-specializer",
      "Eager Specialization via @_specialize")
 LEGACY_PASS(OnonePrespecializations, "onone-prespecializer",
      "Pre specialization via @_specialize")
+LEGACY_PASS(EmbeddedExportedPrespecializations,
+     "embedded-exported-prespecializer",
+     "Pre specialization via @specialized(exported: true) in Embedded Swift")
 LEGACY_PASS(EarlyCodeMotion, "early-codemotion",
      "Early Code Motion without Release Hoisting")
 LEGACY_PASS(EarlyPerfInliner, "early-inline",
@@ -316,8 +348,6 @@ LEGACY_PASS(FunctionSignatureOpts, "function-signature-opts",
      "Function Signature Optimization")
 LEGACY_PASS(ARCSequenceOpts, "arc-sequence-opts",
      "ARC Sequence Optimization")
-LEGACY_PASS(ARCLoopOpts, "arc-loop-opts",
-     "ARC Loop Optimization")
 LEGACY_PASS(GenericSpecializer, "generic-specializer",
      "Generic Function Specialization on Static Types")
 LEGACY_PASS(ExistentialSpecializer, "existential-specializer",
@@ -329,10 +359,6 @@ LEGACY_PASS(GlobalPropertyOpt, "global-property-opt",
      "Global Property Optimization")
 LEGACY_PASS(MandatoryARCOpts, "mandatory-arc-opts",
      "Mandatory ARC Optimization")
-LEGACY_PASS(HighLevelCSE, "high-level-cse",
-     "Common Subexpression Elimination on High-Level SIL")
-LEGACY_PASS(HighLevelLICM, "high-level-licm",
-     "Loop Invariant Code Motion in High-Level SIL")
 LEGACY_PASS(IVInfoPrinter, "iv-info-printer",
      "Print Induction Variable Information for Testing")
 LEGACY_PASS(LowerHopToActor, "lower-hop-to-actor",
@@ -345,8 +371,6 @@ LEGACY_PASS(JumpThreadSimplifyCFG, "jumpthread-simplify-cfg",
      "Simplify CFG via Jump Threading")
 LEGACY_PASS(LetPropertiesOpt, "let-properties-opt",
      "Let Property Optimization")
-LEGACY_PASS(LICM, "licm",
-     "Loop Invariant Code Motion")
 LEGACY_PASS(LateCodeMotion, "late-codemotion",
      "Late Code Motion with Release Hoisting")
 LEGACY_PASS(LateDeadFunctionAndGlobalElimination, "late-deadfuncelim",
@@ -357,8 +381,6 @@ LEGACY_PASS(LoopInfoPrinter, "loop-info-printer",
      "Print Loop Information for Testing")
 LEGACY_PASS(LoopRegionViewText, "loop-region-view-text",
      "Print Loop Region Information for Testing")
-LEGACY_PASS(LoopRegionViewCFG, "loop-region-view-cfg",
-     "View Loop Region CFG")
 LEGACY_PASS(LoopRotate, "loop-rotate",
      "Loop Rotation")
 LEGACY_PASS(LoopUnroll, "loop-unroll",
@@ -367,8 +389,8 @@ LEGACY_PASS(LowerAggregateInstrs, "lower-aggregate-instrs",
      "Lower Aggregate SIL Instructions to Multiple Scalar Operations")
 LEGACY_PASS(MandatoryInlining, "mandatory-inlining",
      "Mandatory Inlining of Transparent Functions")
-LEGACY_PASS(Mem2Reg, "mem2reg",
-     "Memory to SSA Value Conversion to Remove Stack Allocation")
+LEGACY_PASS(InlineAlwaysInlining, "inline-always-inlining",
+     "Inlining of '@inline(always)' Functions")
 LEGACY_PASS(MoveCondFailToPreds, "move-cond-fail-to-preds",
      "Move SIL cond_fail by Hoisting Checks")
 LEGACY_PASS(NoReturnFolding, "noreturn-folding",
@@ -381,21 +403,14 @@ LEGACY_PASS(ModulePrinter, "module-printer",
      "Print the module")
 LEGACY_PASS(NestedSemanticFunctionCheck, "nested-semantic-function-check",
      "Diagnose improperly nested '@_semantics' functions")
-LEGACY_PASS(NonTransparentFunctionOwnershipModelEliminator,
-     "non-transparent-func-ownership-model-eliminator",
-     "Eliminate Ownership Annotations from non-transparent SIL Functions")
 LEGACY_PASS(RCIdentityDumper, "rc-id-dumper",
      "Print Reference Count Identities")
-LEGACY_PASS(AlwaysInlineInliner, "always-inline",
-     "Inline always inline functions")
 LEGACY_PASS(PerfInliner, "inline",
      "Performance Function Inlining")
 LEGACY_PASS(PerformanceConstantPropagation, "performance-constant-propagation",
      "Constant Propagation for Performance without Diagnostics")
 LEGACY_PASS(PerformanceDiagnostics, "performance-diagnostics",
      "Constant Propagation for Performance without Diagnostics")
-LEGACY_PASS(PredictableDeadAllocationElimination, "predictable-deadalloc-elim",
-     "Eliminate dead temporary allocations after diagnostics")
 LEGACY_PASS(RedundantPhiElimination, "redundant-phi-elimination",
      "Redundant Phi Block Argument Elimination")
 LEGACY_PASS(PhiExpansion, "phi-expansion",
@@ -434,14 +449,6 @@ LEGACY_PASS(SimplifyBBArgs, "simplify-bb-args",
      "SIL Block Argument Simplification")
 LEGACY_PASS(SimplifyCFG, "simplify-cfg",
      "SIL CFG Simplification")
-LEGACY_PASS(SpeculativeDevirtualization, "specdevirt",
-     "Speculative Devirtualization via Guarded Calls")
-LEGACY_PASS(SplitAllCriticalEdges, "split-critical-edges",
-     "Split all Critical Edges in the SIL CFG")
-LEGACY_PASS(SplitNonCondBrCriticalEdges, "split-non-cond_br-critical-edges",
-     "Split all Critical Edges not from SIL cond_br")
-LEGACY_PASS(StripDebugInfo, "strip-debug-info",
-     "Strip Debug Information")
 LEGACY_PASS(StringOptimization, "string-optimization",
      "Optimization for String operations")
 LEGACY_PASS(SwiftArrayPropertyOpt, "array-property-opt",
@@ -450,12 +457,8 @@ LEGACY_PASS(UsePrespecialized, "use-prespecialized",
      "Use Pre-Specialized Functions")
 LEGACY_PASS(OwnershipDumper, "ownership-dumper",
      "Print Ownership information for Testing")
-LEGACY_PASS(OwnershipVerifierTextualErrorDumper, "ownership-verifier-textual-error-dumper",
-     "Run ownership verification on all functions, emitting FileCheck-able textual errors instead of asserting")
 LEGACY_PASS(SemanticARCOpts, "semantic-arc-opts",
      "Semantic ARC Optimization")
-LEGACY_PASS(SimplifyUnreachableContainingBlocks, "simplify-unreachable-containing-blocks",
-     "Utility pass. Removes all non-term insts from blocks with unreachable terms")
 LEGACY_PASS(SerializeSILPass, "serialize-sil",
      "Utility pass. Serializes the current SILModule")
 LEGACY_PASS(UnitTestRunner, "test-runner",
@@ -479,16 +482,12 @@ LEGACY_PASS(MoveOnlyTempAllocationFromLetTester, "sil-move-only-temp-allocation-
      "Pass that allows us to run separately SIL test cases for the eliminateTemporaryAllocationsFromLet utility")
 LEGACY_PASS(ConsumeOperatorCopyableValuesChecker, "sil-consume-operator-copyable-values-checker",
      "Pass that performs checking of the consume operator for copyable values")
-LEGACY_PASS(TrivialMoveOnlyTypeEliminator, "sil-trivial-move-only-type-eliminator",
-     "Pass that rewrites SIL to remove move only types from values of trivial type")
 LEGACY_PASS(MoveOnlyTypeEliminator, "sil-move-only-type-eliminator",
      "Pass that rewrites SIL to remove move only types from all values")
 LEGACY_PASS(LexicalLifetimeEliminator, "sil-lexical-lifetime-eliminator",
      "Pass that removes lexical lifetime markers from borrows and alloc stack")
 LEGACY_PASS(ConsumeOperatorCopyableAddressesChecker, "sil-consume-operator-copyable-addresses-checker",
      "Pass that performs consume operator checking for copyable addresses")
-LEGACY_PASS(DebugInfoCanonicalizer, "sil-onone-debuginfo-canonicalizer",
-     "Canonicalize debug info at -Onone by propagating debug info into coroutine funclets")
 LEGACY_PASS(PartialApplySimplification, "partial-apply-simplification",
      "Transform partial_apply instructions into explicit closure box constructions")
 LEGACY_PASS(RegionAnalysisInvalidationTransform, "region-analysis-invalidation-transform",
@@ -509,8 +508,8 @@ LEGACY_PASS(DiagnoseUnnecessaryPreconcurrencyImports, "sil-diagnose-unnecessary-
      "Diagnose any preconcurrency imports that Sema and TransferNonSendable did not use")
 LEGACY_PASS(ThunkLowering, "sil-thunk-lowering",
      "Lower thunk instructions to actual thunks")
-LEGACY_PASS(PruneVTables, "prune-vtables",
-     "Mark class methods that do not require vtable dispatch")
+LEGACY_PASS(MarkNeverWrittenMutableClosureBoxesAsImmutable, "mark-never-written-mutable-closure-boxes-as-immutable",
+     "Mark never written mutable closure boxes as immutable")
 
 //===----------------------------------------------------------------------===//
 //

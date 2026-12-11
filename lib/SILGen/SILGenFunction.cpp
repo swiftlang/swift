@@ -35,8 +35,6 @@
 #include "swift/AST/PropertyWrappers.h"
 #include "swift/AST/SourceFile.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/Defer.h"
 #include "swift/SIL/SILArgument.h"
 #include "swift/SIL/SILProfiler.h"
 #include "swift/SIL/SILUndef.h"
@@ -50,16 +48,24 @@ using namespace Lowering;
 // SILGenFunction Class implementation
 //===----------------------------------------------------------------------===//
 
+static llvm::cl::opt<bool> SILGenOwnershipForTrivial(
+    "silgen-ownership-for-trivial", llvm::cl::init(false),
+    llvm::cl::desc("Emit functions in SILGen with ownership for trivial values"));
+
 SILGenFunction::SILGenFunction(SILGenModule &SGM, SILFunction &F,
                                DeclContext *DC, bool IsEmittingTopLevelCode)
-    : SGM(SGM), F(F), silConv(SGM.M), FunctionDC(DC),
-      StartOfPostmatter(F.end()), B(*this),
+    : SGM(SGM), F(F), silConv(SILAddressConventions::forFunction(F)),
+      FunctionDC(DC), StartOfPostmatter(F.end()), B(*this),
       SF(DC ? DC->getParentSourceFile() : nullptr), Cleanups(*this),
       StatsTracer(SGM.M.getASTContext().Stats, "SILGen-function", &F),
       IsEmittingTopLevelCode(IsEmittingTopLevelCode) {
   assert(DC && "creating SGF without a DeclContext?");
   B.setInsertionPoint(createBasicBlock());
   B.setCurrentDebugScope(F.getDebugScope());
+
+  if (SILGenOwnershipForTrivial) {
+    F.setOwnershipForTrivialValues(true);
+  }
 
   // Populate VarDeclScopeMap.
   SourceLoc SLoc = F.getLocation().getSourceLoc();
@@ -125,6 +131,14 @@ SILGenFunction::~SILGenFunction() {
 // Function emission
 //===----------------------------------------------------------------------===//
 
+void SILGenFunction::finalizeEmission() {
+  mergeCleanupBlocks();
+
+  for (auto &finalizer : EmissionFinalizers) {
+    finalizer(*this);
+  }
+}
+
 // Get the #function name for a declaration.
 DeclName SILGenModule::getMagicFunctionName(DeclContext *dc) {
   // For closures, use the parent name.
@@ -175,6 +189,7 @@ DeclName SILGenModule::getMagicFunctionName(DeclContext *dc) {
 DeclName SILGenModule::getMagicFunctionName(SILDeclRef ref) {
   switch (ref.kind) {
   case SILDeclRef::Kind::Func:
+  case SILDeclRef::Kind::DistributedThunk:
     if (auto closure = ref.getAbstractClosureExpr())
       return getMagicFunctionName(closure);
     return getMagicFunctionName(cast<FuncDecl>(ref.getDecl()));
@@ -191,6 +206,8 @@ DeclName SILGenModule::getMagicFunctionName(SILDeclRef ref) {
     return getMagicFunctionName(cast<DeclContext>(ref.getDecl()));
   case SILDeclRef::Kind::StoredPropertyInitializer:
   case SILDeclRef::Kind::PropertyWrapperBackingInitializer:
+    return getMagicFunctionName(cast<VarDecl>(ref.getDecl())->getDeclContext());
+  case SILDeclRef::Kind::PropertyWrappedFieldInitAccessor:
     return getMagicFunctionName(cast<VarDecl>(ref.getDecl())->getDeclContext());
   case SILDeclRef::Kind::PropertyWrapperInitFromProjectedValue:
     return getMagicFunctionName(cast<VarDecl>(ref.getDecl())->getDeclContext());
@@ -310,9 +327,11 @@ struct MacroInfo {
 };
 }
 
+/// Return \p DC or its innermost enclosing function or closure. Closures
+/// are emitted as SIL functions of their own, with the closure as FunctionDC.
 static DeclContext *getInnermostFunctionContext(DeclContext *DC) {
   for (; DC; DC = DC->getParent())
-    if (DC->getContextKind() == DeclContextKind::AbstractFunctionDecl)
+    if (isa<AbstractFunctionDecl, AbstractClosureExpr>(DC))
       return DC;
   return nullptr;
 }
@@ -329,19 +348,19 @@ static MacroInfo getMacroInfo(const GeneratedSourceInfo &Info,
   switch (Info.kind) {
   case GeneratedSourceInfo::ExpressionMacroExpansion: {
     auto parent = ASTNode::getFromOpaqueValue(Info.astNode);
-    if (auto expr =
-            cast_or_null<MacroExpansionExpr>(parent.dyn_cast<Expr *>())) {
+    if (auto expr = cast_or_null<MacroExpansionExpr>(
+            dyn_cast<Expr *>(parent))) {
       Result.ExpansionLoc = RegularLocation(expr);
       Result.Name = mangler.mangleMacroExpansion(expr);
     } else {
-      auto decl = cast<MacroExpansionDecl>(parent.get<Decl *>());
+      auto decl = cast<MacroExpansionDecl>(cast<Decl *>(parent));
       Result.ExpansionLoc = RegularLocation(decl);
       Result.Name = mangler.mangleMacroExpansion(decl);
     }
-    // If the parent function of the macro expansion expression is not the
-    // current function, then the macro expanded to a closure or nested
-    // function. As far as the generated SIL is concerned this is the same as a
-    // function generated from a freestanding macro expansion.
+    // If the enclosing function or closure of the macro expansion expression
+    // is not the current function, then the macro expanded to a closure or
+    // nested function. As far as the generated SIL is concerned this is the
+    // same as a function generated from a freestanding macro expansion.
     DeclContext *MacroContext = getInnermostFunctionContext(Info.declContext);
     if (MacroContext != FunctionDC)
       Result.Freestanding = true;
@@ -350,7 +369,7 @@ static MacroInfo getMacroInfo(const GeneratedSourceInfo &Info,
   case GeneratedSourceInfo::DeclarationMacroExpansion: 
   case GeneratedSourceInfo::CodeItemMacroExpansion: {
     auto expansion = cast<MacroExpansionDecl>(
-        ASTNode::getFromOpaqueValue(Info.astNode).get<Decl *>());
+        cast<Decl *>(ASTNode::getFromOpaqueValue(Info.astNode)));
     Result.ExpansionLoc = RegularLocation(expansion);
     Result.Name = mangler.mangleMacroExpansion(expansion);
     Result.Freestanding = true;
@@ -367,9 +386,7 @@ static MacroInfo getMacroInfo(const GeneratedSourceInfo &Info,
   case GeneratedSourceInfo::ExtensionMacroExpansion:
   case GeneratedSourceInfo::PreambleMacroExpansion:
   case GeneratedSourceInfo::BodyMacroExpansion: {
-    auto decl = ASTNode::getFromOpaqueValue(Info.astNode).get<Decl *>();
-    auto attr = Info.attachedMacroCustomAttr;
-    if (auto *macroDecl = decl->getResolvedMacro(attr)) {
+    if (auto *macroDecl = Info.attachedMacroCustomAttr->getResolvedMacro()) {
       Result.ExpansionLoc = RegularLocation(macroDecl);
       Result.Name = macroDecl->getBaseName().userFacingName();
       Result.Freestanding = true;
@@ -380,6 +397,7 @@ static MacroInfo getMacroInfo(const GeneratedSourceInfo &Info,
   case GeneratedSourceInfo::ReplacedFunctionBody:
   case GeneratedSourceInfo::DefaultArgument:
   case GeneratedSourceInfo::AttributeFromClang:
+  case GeneratedSourceInfo::SyntheticMacro:
     break;
   }
   return Result;
@@ -424,10 +442,10 @@ const SILDebugScope *SILGenFunction::getMacroScope(SourceLoc SLoc) {
     // Use the ExpansionLoc as the location so IRGenDebugInfo can extract the
     // human-readable macro name from the MacroExpansionDecl.
     SILFunction *MacroFn = B.getOrCreateFunction(
-        Macro.ExpansionLoc, MacroName,
-        SILLinkage::DefaultForDeclaration, FunctionType, IsNotBare,
-        IsNotTransparent, IsNotSerialized, IsNotDynamic, IsNotDistributed,
-        IsNotRuntimeAccessible);
+        Macro.ExpansionLoc, MacroName, SILLinkage::DefaultForDeclaration,
+        FunctionType, ActorIsolation::forNonisolated(/*unsafe=*/false),
+        IsNotBare, IsNotTransparent, IsNotSerialized, IsNotDynamic,
+        IsNotDistributed, IsNotRuntimeAccessible);
     // At the end of the chain ExpansionLoc should be a macro expansion node.
     const SILDebugScope *InlinedAt = nullptr;
     const SILDebugScope *ExpansionScope = getOrCreateScope(Macro.ExpansionSLoc);
@@ -530,6 +548,16 @@ void SILGenFunction::enterDebugScope(SILLocation Loc, bool isBindingScope) {
 /// Return to the previous debug scope.
 void SILGenFunction::leaveDebugScope() {}
 
+void SILGenFunction::enterBlockEndDebugScope(CleanupLocation Loc) {
+  auto *BS = Loc.getAsASTNode<BraceStmt>();
+  if (!BS || Loc.isImplicit() || Loc.isAutoGenerated() ||
+      BS->getRBraceLoc().isInvalid() || !B.hasValidInsertionPoint())
+    return;
+  if (auto *Scope = getScopeOrNull(
+          RegularLocation(BS->getRBraceLoc(), /*Implicit=*/false)))
+    B.setCurrentDebugScope(Scope);
+}
+
 std::tuple<ManagedValue, SILType>
 SILGenFunction::emitSiblingMethodRef(SILLocation loc,
                                      SILValue selfValue,
@@ -561,6 +589,21 @@ SILGenFunction::emitSiblingMethodRef(SILLocation loc,
       ManagedValue::forObjectRValueWithoutOwnership(methodValue), methodTy);
 }
 
+/// Returns true if \p addr is the storage of a capture that the current
+/// function may not consume: an immutable box or a guaranteed address.
+static bool isImmutableCapture(SILValue addr) {
+  if (auto *project = dyn_cast<ProjectBoxInst>(addr)) {
+    auto *box = dyn_cast<SILFunctionArgument>(project->getOperand());
+    return box && box->isClosureCapture() &&
+           !box->getType().castTo<SILBoxType>()->isFieldMutable(
+               project->getFieldIndex());
+  }
+
+  auto *arg = dyn_cast<SILFunctionArgument>(addr);
+  return arg && arg->isClosureCapture() &&
+         arg->getArgumentConvention().isGuaranteedConventionInCallee();
+}
+
 void SILGenFunction::emitCaptures(SILLocation loc,
                                   SILDeclRef closure,
                                   CaptureEmission purpose,
@@ -588,7 +631,7 @@ void SILGenFunction::emitCaptures(SILLocation loc,
     break;
   }
 
-  auto expansion = getTypeExpansionContext();
+  auto expansion = SGM.Types.getCaptureTypeExpansionContext(closure);
 
   for (auto capture : captureInfo.getCaptures()) {
     if (capture.isDynamicSelfMetadata()) {
@@ -626,9 +669,15 @@ void SILGenFunction::emitCaptures(SILLocation loc,
       isPack = true;
     }
 
-    auto type = FunctionDC->mapTypeIntoContext(interfaceType);
-    auto valueType = FunctionDC->mapTypeIntoContext(
+    auto type = FunctionDC->mapTypeIntoEnvironment(interfaceType);
+    auto valueType = FunctionDC->mapTypeIntoEnvironment(
       interfaceType->getReferenceStorageReferent());
+
+    // Whether an address-only capture is passed by address. With opaque values,
+    // this matches the closure's parameter convention.
+    // FIXME: Drop this once parameters containing packs are opaque values.
+    bool captureByAddress = silConv.isTypeIndirectForIndirectParamConvention(
+        valueType->getCanonicalType());
 
     //
     // If we haven't emitted the captured value yet, we're forming a closure
@@ -663,12 +712,13 @@ void SILGenFunction::emitCaptures(SILLocation loc,
       auto captureKind = SGM.Types.getDeclCaptureKind(capture, expansion);
       switch (captureKind) {
       case CaptureKind::Constant:
+      case CaptureKind::Consuming:
         capturedArgs.push_back(emitUndef(getLoweredType(type)));
         break;
       case CaptureKind::Immutable:
       case CaptureKind::StorageAddress: {
         auto ty = getLoweredType(type);
-        if (SGM.M.useLoweredAddresses())
+        if (captureByAddress)
           ty = ty.getAddressType();
         capturedArgs.push_back(emitUndef(ty));
         break;
@@ -691,23 +741,25 @@ void SILGenFunction::emitCaptures(SILLocation loc,
 
     // Get an address value for a SILValue if it is address only in an type
     // expansion context without opaque archetype substitution.
-    auto getAddressValue = [&](SILValue entryValue, bool forceCopy,
+    auto getAddressValue = [&](SILValue entryValue, bool callerTakesOwnership,
                                bool forLValue) -> SILValue {
-      if (!SGM.M.useLoweredAddresses() && !forLValue && !isPack) {
+      if (!captureByAddress && !forLValue) {
         // In opaque values mode, addresses aren't used except by lvalues.
         auto &lowering = getTypeLowering(entryValue->getType());
         if (entryValue->getType().isAddress()) {
           // If the value is currently an address, load it, copying if needed.
-          if (lowering.isTrivial()) {
+          if (lowering.isTrivial(&F)) {
             SILValue result = lowering.emitLoad(
                 B, loc, entryValue, LoadOwnershipQualifier::Trivial);
             return result;
           }
-          if (forceCopy) {
-            SILValue result =
-                lowering.emitLoadOfCopy(B, loc, entryValue, IsNotTake);
-            enterDestroyCleanup(result);
-            return result;
+          if (callerTakesOwnership) {
+            if (entryValue->getType().isMoveOnly())
+              entryValue = B.createMarkUnresolvedNonCopyableValueInst(
+                  loc, entryValue,
+                  MarkUnresolvedNonCopyableValueInst::CheckKind::
+                      NoConsumeOrAssign);
+            return lowering.emitLoadOfCopy(B, loc, entryValue, IsNotTake);
           } else {
             auto load = B.createLoadBorrow(
                              loc, ManagedValue::forBorrowedRValue(entryValue))
@@ -716,19 +768,19 @@ void SILGenFunction::emitCaptures(SILLocation loc,
           }
         } else {
           // Otherwise, just return it, copying if needed.
-          if (forceCopy && !lowering.isTrivial()) {
+          if (callerTakesOwnership && !lowering.isTrivial(&F)) {
             auto result = B.emitCopyValueOperation(loc, entryValue);
             return result;
           }
           return entryValue;
         }
-      } else if (SGM.M.useLoweredAddresses() &&
+      } else if (captureByAddress &&
                  SGM.Types
                      .getTypeLowering(
                          valueType, TypeExpansionContext::
                                         noOpaqueTypeArchetypesSubstitution(
                                             expansion.getResilienceExpansion()))
-                     .isAddressOnly() &&
+                     .getRecursiveProperties().isAddressOnly() &&
                  !entryValue->getType().isAddress()) {
 
         assert(!isPack);
@@ -737,12 +789,16 @@ void SILGenFunction::emitCaptures(SILLocation loc,
                                             DoesNotHaveDynamicLifetime,
                                             IsNotLexical, IsNotFromVarDecl,
                                             /*generateDebugInfo*/ false);
+
+        if (!callerTakesOwnership) {
+          auto borrowed = B.borrowObjectRValue(
+              *this, loc, entryValue, ManagedValue::ScopeKind::Lexical);
+          return B.createStoreBorrowOrTrivial(loc, borrowed, addr).getValue();
+        }
+
         auto val = B.emitCopyValueOperation(loc, entryValue);
         auto &lowering = getTypeLowering(entryValue->getType());
         lowering.emitStore(B, loc, val, addr, StoreOwnershipQualifier::Init);
-
-        if (!forceCopy)
-          enterDestroyCleanup(addr);
         return addr;
 
       } else if (isPack) {
@@ -754,10 +810,10 @@ void SILGenFunction::emitCaptures(SILLocation loc,
             .getInducedPackType();
         copyPackElementsToTuple(loc, addr, entryValue, formalPackType);
 
-        if (!forceCopy)
+        if (!callerTakesOwnership)
           enterDestroyCleanup(addr);
         return addr;
-      } else if (forceCopy) {
+      } else if (callerTakesOwnership) {
         // We cannot pass a valid SILDebugVariable while creating the temp here
         // See rdar://60425582
         auto addr = B.createAllocStack(loc, entryValue->getType().getObjectType());
@@ -770,32 +826,14 @@ void SILGenFunction::emitCaptures(SILLocation loc,
       }
     };
 
-    auto &Entry = found->second;
-    auto val = Entry.value;
-
-    switch (SGM.Types.getDeclCaptureKind(capture, expansion)) {
-    case CaptureKind::Constant: {
-      assert(!isPack);
-
-      // let declarations.
+    // Captures a copy of the value of the 'let' binding \p val.
+    auto captureCopyOfLet = [&](SILValue val) {
       auto &tl = getTypeLowering(valueType);
       bool eliminateMoveOnlyWrapper =
           val->getType().isMoveOnlyWrapped() &&
           !interfaceType->is<SILMoveOnlyWrappedType>();
 
       if (!val->getType().isAddress()) {
-        // Our 'let' binding can guarantee the lifetime for the callee,
-        // if we don't need to do anything more to it.
-        if (canGuarantee && !vd->getInterfaceType()->is<ReferenceStorageType>()) {
-          auto guaranteed = B.borrowObjectRValue(
-              *this, loc, val, ManagedValue::ScopeKind::Lexical);
-          if (eliminateMoveOnlyWrapper)
-            guaranteed = B.createGuaranteedMoveOnlyWrapperToCopyableValue(
-                loc, guaranteed);
-          capturedArgs.push_back(guaranteed);
-          break;
-        }
-
         // Just copy a by-val let.
         val = B.emitCopyValueOperation(loc, val);
         // If we need to unwrap a moveonlywrapped value, do so now but in an
@@ -807,10 +845,16 @@ void SILGenFunction::emitCaptures(SILLocation loc,
         // If we have a mutable binding for a 'let', such as 'self' in an
         // 'init' method, load it.
         if (val->getType().isMoveOnly()) {
-          val = B.createMarkUnresolvedNonCopyableValueInst(
-              loc, val,
-              MarkUnresolvedNonCopyableValueInst::CheckKind::
-                  NoConsumeOrAssign);
+          auto *moveOnlyIntroducer =
+              dyn_cast_or_null<MarkUnresolvedNonCopyableValueInst>(val);
+          if (!moveOnlyIntroducer || moveOnlyIntroducer->getCheckKind() !=
+                                         MarkUnresolvedNonCopyableValueInst::
+                                             CheckKind::NoConsumeOrAssign) {
+            val = B.createMarkUnresolvedNonCopyableValueInst(
+                loc, val,
+                MarkUnresolvedNonCopyableValueInst::CheckKind::
+                    NoConsumeOrAssign);
+          }
         }
         val = emitLoad(loc, val, tl, SGFContext(), IsNotTake).forward(*this);
       }
@@ -822,25 +866,98 @@ void SILGenFunction::emitCaptures(SILLocation loc,
         val = emitConversionFromSemanticValue(loc, val, getLoweredType(type));
 
       capturedArgs.push_back(emitManagedRValueWithCleanup(val));
+    };
+
+    auto &Entry = found->second;
+    auto val = Entry.value;
+
+    switch (SGM.Types.getDeclCaptureKind(capture, expansion)) {
+    case CaptureKind::Constant: {
+      assert(!isPack);
+
+      // let declarations.
+      // Our 'let' binding can guarantee the lifetime for the callee,
+      // if we don't need to do anything more to it.
+      if (!val->getType().isAddress() && canGuarantee &&
+          !vd->getInterfaceType()->is<ReferenceStorageType>()) {
+        auto guaranteed = B.borrowObjectRValue(
+            *this, loc, val, ManagedValue::ScopeKind::Lexical);
+        if (val->getType().isMoveOnlyWrapped() &&
+            !interfaceType->is<SILMoveOnlyWrappedType>())
+          guaranteed =
+              B.createGuaranteedMoveOnlyWrapperToCopyableValue(loc, guaranteed);
+        capturedArgs.push_back(guaranteed);
+        break;
+      }
+
+      captureCopyOfLet(val);
+      break;
+    }
+    case CaptureKind::Consuming: {
+      assert(!isPack);
+
+      auto &tl = getTypeLowering(valueType);
+
+      // A binding that the function only borrows, such as a binding of a
+      // borrowing `switch`, is marked so that the move checker rejects
+      // consuming it. The closure still takes ownership of its capture, so
+      // capture a copy, which the move checker then diagnoses as consuming the
+      // borrowed binding.
+      auto *mark = dyn_cast<MarkUnresolvedNonCopyableValueInst>(val);
+      if (mark && mark->getCheckKind() == MarkUnresolvedNonCopyableValueInst::
+                                              CheckKind::NoConsumeOrAssign) {
+        captureCopyOfLet(val);
+        break;
+      }
+
+      // A consumed capture that's bound as a value is captured as a copy, which
+      // the move checker turns into a move of the value, or diagnoses as
+      // consuming it again.
+      if (!val->getType().isAddress()) {
+        captureCopyOfLet(val);
+        break;
+      }
+
+      // Otherwise, the value is in local storage. Sema doesn't let the closure
+      // consume a value that the function only captured immutably.
+      ASSERT(val->getType().isAddress() && !isImmutableCapture(val) &&
+             "consumed captures are taken out of local storage");
+
+      // Consuming a capture means taking the original value out of its local
+      // storage and moving it into the closure. Any further use of the outer
+      // variable afterward is then caught by the move checker as a double
+      // consumption, same as any other noncopyable local.
+      if (val->getType().isMoveOnly()) {
+        val = B.createMarkUnresolvedNonCopyableValueInst(
+            loc, val,
+            MarkUnresolvedNonCopyableValueInst::CheckKind::
+                ConsumableAndAssignable);
+      }
+
+      val = emitLoad(loc, val, tl, SGFContext(), IsTake).forward(*this);
+      capturedArgs.push_back(emitManagedRValueWithCleanup(val));
       break;
     }
     case CaptureKind::Immutable: {
       if (canGuarantee) {
         // No-escaping stored declarations are captured as the
         // address of the value.
-        auto addr =
-            getAddressValue(val, /*forceCopy=*/false, /*forLValue=*/false);
+        auto addr = getAddressValue(val, /*callerTakesOwnership=*/false,
+                                    /*forLValue=*/false);
+        // If our address is move only wrapped, unwrap it.
+        if (addr->getType().isAddress() && addr->getType().isMoveOnlyWrapped())
+          addr = B.createMoveOnlyWrapperToCopyableAddr(loc, addr);
         capturedArgs.push_back(
             addr->getOwnershipKind() == OwnershipKind::Owned
                 ? ManagedValue::forOwnedRValue(addr, CleanupHandle::invalid())
                 : ManagedValue::forBorrowedRValue(addr));
       } else {
-        auto addr =
-            getAddressValue(val, /*forceCopy=*/true, /*forLValue=*/false);
-        if (!useLoweredAddresses()) {
+        auto addr = getAddressValue(val, /*callerTakesOwnership=*/true,
+                                    /*forLValue=*/false);
+        if (!captureByAddress) {
           auto &lowering = getTypeLowering(addr->getType());
           auto rvalue =
-              lowering.isTrivial()
+              lowering.isTrivial(&F)
                   ? ManagedValue::forObjectRValueWithoutOwnership(addr)
                   : ManagedValue::forOwnedRValue(addr,
                                                  CleanupHandle::invalid());
@@ -859,7 +976,8 @@ void SILGenFunction::emitCaptures(SILLocation loc,
     case CaptureKind::StorageAddress: {
       assert(!isPack);
 
-      auto addr = getAddressValue(val, /*forceCopy=*/false, /*forLValue=*/true);
+      auto addr = getAddressValue(val, /*callerTakesOwnership=*/false,
+                                  /*forLValue=*/true);
 
       // No-escaping stored declarations are captured as the
       // address of the value.
@@ -1027,7 +1145,7 @@ SILGenFunction::emitClosureValue(SILLocation loc, SILDeclRef constant,
   if (!pft->isPolymorphic()) {
     subs = SubstitutionMap();
   } else {
-    assert(!subs.getGenericSignature()->areAllParamsConcrete());
+    assert(subs.isEffectivelyGeneric());
 
     auto specialized =
         pft->substGenericArgs(F.getModule(), subs, getTypeExpansionContext());
@@ -1070,14 +1188,23 @@ SILGenFunction::emitClosureValue(SILLocation loc, SILDeclRef constant,
     for (auto capture : capturedArgs)
       forwardedArgs.push_back(capture.forward(*this));
 
-    auto calleeConvention = ParameterConvention::Direct_Guaranteed;
+    // The callee convention of a closure value whose call consumes it must be
+    // `Direct_Owned` to match DefaultCalledAtMostOnceSemanticsConventions, or
+    // the ABI-difference check treats it as needing a reabstraction thunk
+    // (which then fails: thunks are always Thin, and a Thin function can't
+    // have execution semantics).
+    auto calleeConvention = typeContext.ExpectedLoweredType->isCallConsuming()
+                                ? ParameterConvention::Direct_Owned
+                                : ParameterConvention::Direct_Guaranteed;
 
     auto resultIsolation =
         (hasErasedIsolation ? SILFunctionTypeIsolation::forErased()
                             : SILFunctionTypeIsolation::forUnknown());
-    auto toClosure =
-      B.createPartialApply(loc, functionRef, subs, forwardedArgs,
-                           calleeConvention, resultIsolation);
+    auto toClosure = B.createPartialApply(
+        loc, functionRef, subs, forwardedArgs, calleeConvention,
+        resultIsolation, PartialApplyInst::OnStackKind::NotOnStack,
+        StackAllocationIsNested, nullptr,
+        typeContext.ExpectedLoweredType->getExecutionSemantics());
     result = emitManagedRValueWithCleanup(toClosure);
   }
 
@@ -1126,10 +1253,8 @@ void SILGenFunction::emitFunction(FuncDecl *fd) {
     // Synthesize the factory function body
     emitDistributedActorFactory(fd);
   } else {
-    prepareEpilog(fd,
-                  fd->getResultInterfaceType(),
-                  fd->getEffectiveThrownErrorType(),
-                  CleanupLocation(fd));
+    prepareEpilog(fd, fd->getResultInterfaceType(),
+                  fd->getEffectiveThrownErrorType(), CleanupLocation(fd));
 
     if (fd->requiresUnavailableDeclABICompatibilityStubs())
       emitApplyOfUnavailableCodeReached();
@@ -1143,7 +1268,7 @@ void SILGenFunction::emitFunction(FuncDecl *fd) {
     emitEpilog(fd);
   }
 
-  mergeCleanupBlocks();
+  finalizeEmission();
 }
 
 void SILGenFunction::emitClosure(AbstractClosureExpr *ace) {
@@ -1152,10 +1277,27 @@ void SILGenFunction::emitClosure(AbstractClosureExpr *ace) {
   auto &closureInfo = SGM.M.Types.getClosureTypeInfo(ace);
   TypeContext = closureInfo;
 
-  auto resultIfaceTy = ace->getResultType()->mapTypeOutOfContext();
+  auto resultIfaceTy = ace->getResultType()->mapTypeOutOfEnvironment();
+
+  // Sometimes, as an optimization, we fulfill a function conversion
+  // expression that wraps a closure literal by adjusting the emission of the
+  // closure function instead of emitting a thunk. For example, the following
+  // closure is emitted as an untyped throws function, and the errors thrown
+  // in its body are type-erased:
+  //
+  // func foo<E: Error>(e: E) {
+  //   let _: () throws -> Void = { () throws(E) -> Void in
+  //     throw e
+  //   }
+  // }
+  //
+  // Be careful not to rely on the thrown error type stored in the AST node,
+  // since it may differ from the effective thrown error type tracked by SILGen.
   std::optional<Type> errorIfaceTy;
-  if (auto optErrorTy = ace->getEffectiveThrownType())
-    errorIfaceTy = (*optErrorTy)->mapTypeOutOfContext();
+  if (auto optErrorTy = closureInfo.FormalType->getEffectiveThrownErrorType()) {
+    errorIfaceTy = (*optErrorTy)->mapTypeOutOfEnvironment();
+  }
+
   auto captureInfo = SGM.M.Types.getLoweredLocalCaptures(
     SILDeclRef(ace));
   emitProlog(ace, captureInfo, ace->getParameters(), /*selfParam=*/nullptr,
@@ -1220,7 +1362,7 @@ void SILGenFunction::emitArtificialTopLevel(Decl *mainDecl) {
     SmallVector<ValueDecl *, 2> results;
     UIKit->lookupQualified(UIKit,
                            DeclNameRef(ctx.getIdentifier("UIApplicationMain")),
-                           SourceLoc(), NL_QualifiedDefault,
+                           SourceLoc(), NLFlags::QualifiedDefault,
                            results);
 
     // As the comment above alludes, using a qualified lookup into UIKit is
@@ -1239,7 +1381,8 @@ void SILGenFunction::emitArtificialTopLevel(Decl *mainDecl) {
     auto UIApplicationMainFn =
         builder.getOrCreateFunction(mainClass, mainRef, NotForDefinition);
     auto fnTy = UIApplicationMainFn->getLoweredFunctionType();
-    SILFunctionConventions fnConv(fnTy, SGM.M);
+    SILFunctionConventions fnConv(fnTy,
+                                  SILAddressConventions::forFunction(F));
 
     // Get the class name as a string using NSStringFromClass.
     CanType mainClassTy = mainClass->getDeclaredInterfaceType()
@@ -1272,9 +1415,11 @@ void SILGenFunction::emitArtificialTopLevel(Decl *mainDecl) {
 
     auto NSStringFromClassFn = builder.getOrCreateFunction(
         mainClass, "NSStringFromClass", SILLinkage::PublicExternal,
-        NSStringFromClassType, IsBare, IsTransparent, IsNotSerialized,
-        IsNotDynamic, IsNotDistributed, IsNotRuntimeAccessible);
-    auto NSStringFromClass = B.createFunctionRef(mainClass, NSStringFromClassFn);
+        NSStringFromClassType, ActorIsolation::forUnspecified(), IsBare,
+        IsTransparent, IsNotSerialized, IsNotDynamic, IsNotDistributed,
+        IsNotRuntimeAccessible);
+    auto NSStringFromClass =
+        B.createFunctionRef(mainClass, NSStringFromClassFn);
     SILValue metaTy = B.createMetatype(mainClass,
                              SILType::getPrimitiveObjectType(mainClassMetaty));
     metaTy = B.createInitExistentialMetatype(mainClass, metaTy,
@@ -1362,8 +1507,9 @@ void SILGenFunction::emitArtificialTopLevel(Decl *mainDecl) {
     SILGenFunctionBuilder builder(SGM);
     auto NSApplicationMainFn = builder.getOrCreateFunction(
         mainClass, "NSApplicationMain", SILLinkage::PublicExternal,
-        NSApplicationMainType, IsBare, IsTransparent, IsNotSerialized,
-        IsNotDynamic, IsNotDistributed, IsNotRuntimeAccessible);
+        NSApplicationMainType, ActorIsolation::forUnspecified(), IsBare,
+        IsTransparent, IsNotSerialized, IsNotDynamic, IsNotDistributed,
+        IsNotRuntimeAccessible);
 
     auto NSApplicationMain = B.createFunctionRef(mainClass, NSApplicationMainFn);
     SILValue args[] = { argc, argv };
@@ -1542,7 +1688,7 @@ void SILGenFunction::emitAsyncMainThreadStart(SILDeclRef entryPoint) {
         {}, /*async*/ false, /*throws*/ false, /*thrownType*/Type(), {},
         emptyParams,
         getASTContext().getNeverType(), moduleDecl);
-    drainQueueFuncDecl->getAttrs().add(new (getASTContext()) SILGenNameAttr(
+    drainQueueFuncDecl->addAttribute(new (getASTContext()) SILGenNameAttr(
         "swift_task_asyncMainDrainQueue", /*raw*/ false, /*implicit*/ true));
   }
 
@@ -1599,7 +1745,7 @@ void SILGenFunction::emitGeneratorFunction(SILDeclRef function, Expr *value,
           vd->getPropertyWrapperInitializerInfo().getProjectedValuePlaceholder();
       auto interfaceType = placeholder->getType();
       if (interfaceType->hasArchetype())
-        interfaceType = interfaceType->mapTypeOutOfContext();
+        interfaceType = interfaceType->mapTypeOutOfEnvironment();
 
       param->setInterfaceType(interfaceType);
     }
@@ -1608,7 +1754,7 @@ void SILGenFunction::emitGeneratorFunction(SILDeclRef function, Expr *value,
   }
 
   auto captureInfo = SGM.M.Types.getLoweredLocalCaptures(function);
-  auto interfaceType = value->getType()->mapTypeOutOfContext();
+  auto interfaceType = value->getType()->mapTypeOutOfEnvironment();
   emitProlog(dc, captureInfo, params, /*selfParam=*/nullptr, interfaceType,
              /*errorType=*/std::nullopt, SourceLoc());
   if (EmitProfilerIncrement) {
@@ -1650,7 +1796,7 @@ void SILGenFunction::emitGeneratorFunction(SILDeclRef function, Expr *value,
   }
 
   emitEpilog(Loc);
-  mergeCleanupBlocks();
+  finalizeEmission();
 }
 
 void SILGenFunction::emitGeneratorFunction(SILDeclRef function, VarDecl *var) {
@@ -1689,7 +1835,7 @@ void SILGenFunction::emitGeneratorFunction(SILDeclRef function, VarDecl *var) {
   const auto i = pbd->getPatternEntryIndexForVarDecl(var);
   auto *anchorVar = pbd->getAnchoringVarDecl(i);
   auto subs = getForwardingSubstitutionMap();
-  auto contextualType = dc->mapTypeIntoContext(interfaceType);
+  auto contextualType = dc->mapTypeIntoEnvironment(interfaceType);
   auto resultType = contextualType->getCanonicalType();
   auto origResultType = AbstractionPattern(resultType);
 
@@ -1743,10 +1889,10 @@ void SILGenFunction::emitGeneratorFunction(
   emitStmt(body);
 
   emitEpilog(loc);
-  mergeCleanupBlocks();
+  finalizeEmission();
 }
 
-std::unique_ptr<Initialization> SILGenFunction::getSingleValueStmtInit(Expr *E) {
+InitializationPtr SILGenFunction::getSingleValueStmtInit(Expr *E) {
   if (SingleValueStmtInitStack.empty())
     return nullptr;
 
@@ -1756,7 +1902,7 @@ std::unique_ptr<Initialization> SILGenFunction::getSingleValueStmtInit(Expr *E) 
     return nullptr;
   
   auto resultAddr = SingleValueStmtInitStack.back().InitializationBuffer;
-  return std::make_unique<KnownAddressInitialization>(resultAddr);
+  return make_possibly_unique<KnownAddressInitialization>(resultAddr);
 }
 
 void SILGenFunction::emitProfilerIncrement(ASTNode Node) {
@@ -1800,7 +1946,7 @@ SILValue SILGenFunction::emitUnwrapIntegerResult(SILLocation loc,
   // This is a loop because we want to handle types that wrap integer types,
   // like ObjCBool (which may be Bool or Int8).
   while (!value->getType().is<BuiltinIntegerType>()) {
-    auto structDecl = value->getType().getStructOrBoundGenericStruct();
+    auto structDecl = value->getType().getStructDecl();
     assert(structDecl && "value for error result wasn't of struct type!");
     assert(structDecl->getStoredProperties().size() == 1);
     auto property = structDecl->getStoredProperties()[0];
@@ -1820,7 +1966,7 @@ SILValue SILGenFunction::emitWrapIntegerLiteral(SILLocation loc,
   
   // Or wrap a value in a struct, potentially multiple times to handle types
   // that wrap integer types like ObjCBool (which may be Bool or Int8).
-  auto structDecl = ty.getStructOrBoundGenericStruct();
+  auto structDecl = ty.getStructDecl();
   assert(structDecl && "value for error result wasn't of struct type!");
   assert(structDecl->getStoredProperties().size() == 1);
   auto property = structDecl->getStoredProperties()[0];
@@ -1868,7 +2014,8 @@ SILGenFunction::emitApplyOfSetterToBase(SILLocation loc, SILDeclRef setter,
                                       getTypeExpansionContext());
   };
 
-  SILFunctionConventions setterConv(getSetterType(setterFRef), SGM.M);
+  SILFunctionConventions setterConv(
+      getSetterType(setterFRef), SILAddressConventions::forFunction(F));
 
   // Emit captures for the setter
   SmallVector<SILValue, 4> capturedArgs;
@@ -1883,9 +2030,10 @@ SILGenFunction::emitApplyOfSetterToBase(SILLocation loc, SILDeclRef setter,
     assert(base);
 
     SILValue capturedBase;
-    unsigned argIdx = setterConv.getNumSILArguments() - 1;
+    unsigned argIdx = setterConv.getSILArgIndexOfSelf();
+    auto paramInfo = setterConv.getParamInfoForSILArg(argIdx);
 
-    if (setterConv.getSILArgumentConvention(argIdx).isInoutConvention()) {
+    if (paramInfo.isIndirectMutating()) {
       capturedBase = base.getValue();
     } else if (base.getType().isAddress() &&
                base.getType().getObjectType() ==
@@ -1929,26 +2077,22 @@ void SILGenFunction::emitAssignOrInit(SILLocation loc, ManagedValue selfValue,
 
   auto initTy = initFRef->getType().castTo<SILFunctionType>();
 
-  // If there are substitutions we need to emit partial apply to
-  // apply substitutions to the init accessor reference type.
-  initTy = initTy->substGenericArgs(SGM.M, substitutions,
-                                    getTypeExpansionContext());
-
   // Emit partial apply with self metatype argument to produce a substituted
   // init accessor reference.
   auto selfTy = selfValue.getType().getASTType();
   auto metatypeTy = MetatypeType::get(selfTy);
 
   SILValue selfMetatype;
-  if (selfTy->getClassOrBoundGenericClass()) {
+  if (selfTy->getClassDecl()) {
     selfMetatype = B.createValueMetatype(loc, getLoweredType(metatypeTy),
                                          selfValue).getValue();
   } else {
     selfMetatype = B.createMetatype(loc, getLoweredType(metatypeTy));
   }
 
-  auto expectedSelfTy = initAccessor->getDeclContext()->getSelfInterfaceType()
-      .subst(substitutions);
+  auto expectedSelfTy =
+      initAccessor->getDeclContext()->getSelfInterfaceType().subst(
+          substitutions);
 
   // This should only happen in the invalid case where we attempt to initialize
   // superclass storage from a subclass initializer. However, we shouldn't
@@ -1958,6 +2102,7 @@ void SILGenFunction::emitAssignOrInit(SILLocation loc, ManagedValue selfValue,
     selfMetatype = B.createUpcast(loc, selfMetatype,
                              getLoweredType(MetatypeType::get(expectedSelfTy)));
   }
+
   PartialApplyInst *initPAI =
       B.createPartialApply(loc, initFRef, substitutions, selfMetatype,
                            ParameterConvention::Direct_Guaranteed,
@@ -1968,12 +2113,13 @@ void SILGenFunction::emitAssignOrInit(SILLocation loc, ManagedValue selfValue,
   // Check whether value is supposed to be passed indirectly and
   // materialize if required.
   {
-    SILFunctionConventions initConv(initTy, SGM.M);
+    SILFunctionConventions initConv(
+        initTy, SILAddressConventions::forFunction(F));
 
     auto newValueArgIdx = initConv.getSILArgIndexOfFirstParam();
+    auto newValueParamInfo = initConv.getParamInfoForSILArg(newValueArgIdx);
     // If we need the argument in memory, materialize an address.
-    if (initConv.getSILArgumentConvention(newValueArgIdx)
-            .isIndirectConvention() &&
+    if (initConv.isSILIndirect(newValueParamInfo) &&
         !newValue.getType().isAddress()) {
       newValue = newValue.materialize(*this, loc);
     }
@@ -2003,4 +2149,25 @@ void SILGenFunction::emitAssignOrInit(SILLocation loc, ManagedValue selfValue,
   B.createAssignOrInit(loc, field, selfRef.getValue(),
                        newValue.forward(*this), initFRef, setterFRef,
                        AssignOrInitInst::Unknown);
+}
+
+SILGenFunction::AddressableBuffer *
+SILGenFunction::getAddressableBufferInfo(ValueDecl *vd) {
+  do {
+    auto &found = AddressableBuffers[vd];
+
+    if (auto orig = dyn_cast_if_present<VarDecl *>(found.stateOrAlias)) {
+      vd = orig;
+      continue;
+    }
+    return &found;
+  } while (true);
+}
+
+bool SILGenFunction::usingWrapperTypeImplicitCopyEnforcement() {
+  // If we're relying on ManualOwnership or LifetimeResolution for
+  // explicit-copies enforcement, we don't need the MoveOnlyWrapper.
+  // Just the @noImplicitCopy flag on the binding is enough.
+  return !(B.hasManualOwnershipAttr() ||
+           getASTContext().SILOpts.EnableLifetimeResolution);
 }

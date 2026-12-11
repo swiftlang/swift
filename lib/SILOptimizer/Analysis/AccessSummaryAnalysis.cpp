@@ -11,13 +11,13 @@
 //===----------------------------------------------------------------------===//
 
 #define DEBUG_TYPE "sil-access-summary-analysis"
+#include "swift/SILOptimizer/Analysis/AccessSummaryAnalysis.h"
 #include "swift/Basic/Assertions.h"
+#include "swift/SIL/DebugUtils.h"
 #include "swift/SIL/InstructionUtils.h"
 #include "swift/SIL/SILArgument.h"
-#include "swift/SILOptimizer/Analysis/AccessSummaryAnalysis.h"
 #include "swift/SILOptimizer/Analysis/FunctionOrder.h"
 #include "swift/SILOptimizer/PassManager/PassManager.h"
-#include "swift/SIL/DebugUtils.h"
 
 using namespace swift;
 
@@ -131,9 +131,7 @@ void AccessSummaryAnalysis::processArgument(FunctionInfo *info,
                           operand, order);
       break;
     case SILInstructionKind::DebugValueInst:
-      if (DebugValueInst::hasAddrVal(user))
-        break;
-      LLVM_FALLTHROUGH;
+      break;
     default:
       // FIXME: These likely represent scenarios in which we're not generating
       // begin access markers. Ignore these for now. But we really should
@@ -275,7 +273,7 @@ void AccessSummaryAnalysis::processPartialApply(FunctionInfo *callerInfo,
 
   // The argument index in the called function.
   ApplySite site(apply);
-  unsigned calleeArgumentIndex = site.getCalleeArgIndex(*applyArgumentOperand);
+  unsigned calleeArgumentIndex = site.getSubstCalleeArgIndex(*applyArgumentOperand);
 
   processCall(callerInfo, callerArgumentIndex, calleeFunction,
               calleeArgumentIndex, order);
@@ -464,6 +462,12 @@ bool AccessSummaryAnalysis::propagateFromCalleeToCaller(
 
 AccessSummaryAnalysis::FunctionInfo *
 AccessSummaryAnalysis::getFunctionInfo(SILFunction *F) {
+  // Only bodies of non-escaping closures are summarized (processFunction); for
+  // other callees only the signature is read. A closure group transform may
+  // only read bodies in its group.
+  ASSERT((!isNonEscapingClosure(F->getLoweredFunctionType()) ||
+          PM->isInCurrentClosureGroup(F)) &&
+         "access summary reads a body outside the group");
   FunctionInfo *&FInfo = FunctionInfos[F];
   if (!FInfo) {
     FInfo = new (Allocator.Allocate()) FunctionInfo(F);
@@ -507,6 +511,25 @@ getSingleAddressProjectionUser(SingleValueInstruction *I) {
     if (isa<BeginAccessInst>(I) && isa<EndAccessInst>(User))
       continue;
 
+    if (auto md = MarkDependenceInstruction(User)) {
+      // The base of a mark_dependence or mark_dependence_addr] is a
+      // begin_access. That creates a dependency on any part of the base value
+      // accessed inside this access scope. If, in addition to this dependency,
+      // the begin_access only has a single projection use, then we assume that
+      // only the sub-object at that projection can be accessed with the scope.
+      //
+      // FIXME: this isn't strictly safe because the dependency could, in
+      // theory, represent an access to other parts of the base, and those
+      // accesses may be invisible to the compiler. That is never expected
+      // happen when we have a single projection use. But to be safe, the base
+      // of the mark_dependency should really be the projection address instead
+      // to ensure that no other parts of the base can be accessed. Then we can
+      // remove this special case.
+      if (md.getBase() == Use->get()) {
+        continue;
+      }
+    }
+
     // Ignore sanitizer instrumentation when looking for a single projection
     // user. This ensures that we're able to find a single projection subpath
     // even when sanitization is enabled.
@@ -528,6 +551,23 @@ getSingleAddressProjectionUser(SingleValueInstruction *I) {
       auto inst = cast<TupleElementAddrInst>(User);
       ProjectionIndex = inst->getFieldIndex();
       SingleUser = inst;
+      break;
+    }
+    case SILInstructionKind::EndCOWMutationAddrInst: {
+      // Ignore an end_cow_mutation_addr for the purpose finding projection
+      // uses. It only uses the address, it does not produce a new address.
+      continue;
+    }
+    case SILInstructionKind::MoveOnlyWrapperToCopyableAddrInst:
+    case SILInstructionKind::CopyableToMoveOnlyWrapperAddrInst: {
+      // Look through the move-only wrapper cast. A copyable 'consuming'
+      // value is stored as $@moveOnly, so field projections follow the cast.
+      auto projection =
+          getSingleAddressProjectionUser(cast<SingleValueInstruction>(User));
+      if (!projection.first)
+        return std::make_pair(nullptr, 0);
+      SingleUser = projection.first;
+      ProjectionIndex = projection.second;
       break;
     }
     default:
@@ -573,7 +613,7 @@ SILType AccessSummaryAnalysis::getSubPathType(SILType baseType,
 
   SILType iterType = baseType;
   for (unsigned index : llvm::reverse(reversedIndices)) {
-    if (StructDecl *decl = iterType.getStructOrBoundGenericStruct()) {
+    if (StructDecl *decl = iterType.getStructDecl()) {
       VarDecl *var = decl->getStoredProperties()[index];
       iterType = iterType.getFieldType(var, mod, context);
       continue;
@@ -612,7 +652,7 @@ std::string AccessSummaryAnalysis::getSubPathDescription(
   for (unsigned index : llvm::reverse(reversedIndices)) {
     os << ".";
 
-    if (StructDecl *D = containingType.getStructOrBoundGenericStruct()) {
+    if (StructDecl *D = containingType.getStructDecl()) {
       VarDecl *var = D->getStoredProperties()[index];
       os << var->getBaseName();
       containingType = containingType.getFieldType(var, M, context);

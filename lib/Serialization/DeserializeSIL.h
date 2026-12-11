@@ -13,6 +13,7 @@
 #include "ModuleFile.h"
 #include "SILFormat.h"
 #include "swift/AST/Types.h"
+#include "swift/SIL/SILInstruction.h"
 #include "swift/SIL/SILModule.h"
 #include "swift/SIL/SILMoveOnlyDeinit.h"
 #include "swift/Serialization/SerializedSILLoader.h"
@@ -36,9 +37,19 @@ namespace swift {
     llvm::BitstreamCursor SILCursor;
     llvm::BitstreamCursor SILIndexCursor;
 
+    /// The stage floor the producing compilation committed to. Read eagerly
+    /// from the head of the SIL block, and reported only for a SIB, whose
+    /// module file is a whole module rather than a dependency. See
+    /// getRecordedStageFloor().
+    SILStage SerializedStageFloor = SILStage::Raw;
+
     class FuncTableInfo;
     using SerializedFuncTable =
       llvm::OnDiskIterableChainedHashTable<FuncTableInfo>;
+
+    class StringTableInfo;
+    using SerializedStringTable =
+      llvm::OnDiskIterableChainedHashTable<StringTableInfo>;
 
     //-----
     // Deserialization Caches
@@ -83,6 +94,9 @@ namespace swift {
         ModuleFile::PartiallySerialized<SILDifferentiabilityWitness *>>
         DifferentiabilityWitnesses;
 
+    /// asmname -> SIL entity name
+    std::unique_ptr<SerializedStringTable> AsmNameTable;
+
     //-----
     // End Deserialization Caches
     //
@@ -104,6 +118,7 @@ namespace swift {
     llvm::DenseMap<SILBasicBlock*, unsigned> UndefinedBlocks;
     unsigned BasicBlockID = 0;
 
+
     /// Return the SILBasicBlock of a given ID.
     SILBasicBlock *getBBForReference(SILFunction *Fn, unsigned ID);
     SILBasicBlock *getBBForDefinition(SILFunction *Fn, SILBasicBlock *Prev,
@@ -123,15 +138,35 @@ namespace swift {
     SILBasicBlock *readSILBasicBlock(SILFunction *Fn,
                                      SILBasicBlock *Prev,
                                      SmallVectorImpl<uint64_t> &scratch);
+    /// Read a debug reconstruction block and attach it to the next DVI
+    /// in the worklist.
+    SILBasicBlock *readSILDebugReconstructionBlock(
+        SILFunction *Fn, SmallVectorImpl<uint64_t> &scratch,
+        ArrayRef<DebugValueInst *> DebugBBWorklist, unsigned &DebugBBWorklistIdx);
+    /// Parse phi arguments from serialized triples and add them to BB.
+    bool readBlockArgs(SILBasicBlock *BB, SILFunction *Fn,
+                       ArrayRef<uint64_t> Args);
     /// Read a SIL instruction.
-    bool readSILInstruction(SILFunction *Fn,
-                            SILBuilder &Builder,
-                            unsigned RecordKind,
-                            SmallVectorImpl<uint64_t> &scratch);
+    llvm::Error
+    readSILInstruction(SILFunction *Fn, SILBuilder &Builder,
+                       unsigned RecordKind, SmallVectorImpl<uint64_t> &scratch,
+                       SmallVectorImpl<DebugValueInst *> &DebugBBWorklist);
+
+    /// Diagnose a SIL function body that references a module that isn't
+    /// loaded.
+    void diagnoseModuleNotLoaded(SILFunction *fn, llvm::Error error);
+
+    /// Discard the partially deserialized body of \p fn after a failure,
+    /// leaving it as a declaration.
+    void dropPartialBody(SILFunction *fn);
 
     /// Read the SIL function table.
     std::unique_ptr<SerializedFuncTable>
     readFuncTable(ArrayRef<uint64_t> fields, StringRef blobData);
+
+    /// Read a string -> string mapping table.
+    std::unique_ptr<SerializedStringTable>
+    readStringTable(ArrayRef<uint64_t> fields, StringRef blobData);
 
     /// When an instruction or block argument is defined, this method is used to
     /// register it and update our symbol table.
@@ -154,7 +189,21 @@ namespace swift {
     readDebugScopes(SILFunction *F, SmallVectorImpl<uint64_t> &scratch,
                     SILBuilder &Builder, unsigned kind);
     llvm::Expected<unsigned> readNextRecord(SmallVectorImpl<uint64_t> &scratch);
-    std::optional<SILLocation> readLoc(unsigned kind, SmallVectorImpl<uint64_t> &scratch);
+    llvm::Expected<std::optional<SILLocation>>
+    readLoc(unsigned kind, SmallVectorImpl<uint64_t> &scratch);
+    /// Decode a location written by SILSerializer::encodeLoc, or nullptr if
+    /// it is invalid.
+    SILLocation::FilenameAndLocation *
+    decodeLoc(unsigned Line, unsigned Column,
+              serialization::IdentifierID FNameID);
+    /// Read the debug variable in \p ListOfValues, the values of a
+    /// SIL_DEBUG_VALUE record after its operands.
+    llvm::Expected<std::optional<SILDebugVariable>>
+    readDebugVariable(SILFunction *Fn, SILBuilder &Builder, unsigned Attr,
+                      unsigned TyCategory, ArrayRef<uint64_t> ListOfValues);
+    /// Read the SIL_DEBUG_VALUE record following an alloc_stack or alloc_box.
+    llvm::Expected<std::optional<SILDebugVariable>>
+    readAllocationDebugVariable(SILFunction *Fn, SILBuilder &Builder);
 
     llvm::DenseMap<unsigned, const SILDebugScope *> ParsedScopes;
     llvm::SmallVector<SILLocation::FilenameAndLocation *> ParsedLocs;
@@ -163,8 +212,9 @@ namespace swift {
     SILFunction *getFuncForReference(StringRef Name, bool forDebugScope = false);
     SILVTable *readVTable(serialization::DeclID);
     SILMoveOnlyDeinit *readMoveOnlyDeinit(serialization::DeclID);
-    SILGlobalVariable *getGlobalForReference(StringRef Name);
-    SILGlobalVariable *readGlobalVar(StringRef Name);
+    SILGlobalVariable *getGlobalForReference(StringRef Name,
+                                             bool byAsmName = false);
+    SILGlobalVariable *readGlobalVar(StringRef Name, bool byAsmName = false);
 
     /// Read and return the witness table identified with \p WId.
     SILWitnessTable *readWitnessTable(serialization::DeclID WId,
@@ -203,10 +253,22 @@ namespace swift {
     FileUnit *getFile() const {
       return MF->getFile();
     }
+
+    /// For a SIB, the stage floor its producing compilation committed to.
+    /// std::nullopt for a .swiftmodule, whose functions each carry their own
+    /// stage. A SIB may be only part of the module being compiled, so the
+    /// caller decides whether this floor becomes the module's.
+    std::optional<SILStage> getRecordedStageFloor() const {
+      if (!MF->isSIB())
+        return std::nullopt;
+      return SerializedStageFloor;
+    }
     SILFunction *lookupSILFunction(SILFunction *InFunc, bool onlyUpdateLinkage);
     SILFunction *lookupSILFunction(StringRef Name,
-                                   bool declarationOnly = false);
-    SILGlobalVariable *lookupSILGlobalVariable(StringRef Name);
+                                   bool declarationOnly = false,
+                                   bool byAsmName = false);
+    SILGlobalVariable *lookupSILGlobalVariable(StringRef Name,
+                                               bool byAsmName = false);
     bool hasSILFunction(StringRef Name,
                         std::optional<SILLinkage> Linkage = std::nullopt);
     SILVTable *lookupVTable(StringRef MangledClassName);

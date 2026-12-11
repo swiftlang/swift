@@ -21,6 +21,10 @@
 
 #include <cstdint>
 #include <stdlib.h>
+#include <string.h>
+#if __cplusplus >= 201703L
+#include <type_traits>
+#endif
 #if defined(_WIN32)
 #include <malloc.h>
 #endif
@@ -86,12 +90,35 @@
 #define SWIFT_PRIVATE_ATTR
 #endif
 
+/// The `SWIFT_LIFETIMEBOUND` macro is applied to a parameter of an inline thunk
+/// whose lifetime the thunk's return value depends on, so that Clang's lifetime
+/// analyses can diagnose calls that let the return value outlive the argument.
+///
+/// `SWIFT_SELF_LIFETIMEBOUND` is the equivalent for the implicit object
+/// parameter of a member thunk. Clang rejects the GNU spelling of the attribute
+/// in that position, so it is only available in language modes that support the
+/// `[[...]]` spelling.
+#if defined(__cplusplus) && __cplusplus >= 201103L &&                          \
+    __has_cpp_attribute(clang::lifetimebound)
+#define SWIFT_LIFETIMEBOUND [[clang::lifetimebound]]
+#define SWIFT_SELF_LIFETIMEBOUND [[clang::lifetimebound]]
+#elif __has_attribute(lifetimebound)
+#define SWIFT_LIFETIMEBOUND __attribute__((lifetimebound))
+#define SWIFT_SELF_LIFETIMEBOUND
+#else
+#define SWIFT_LIFETIMEBOUND
+#define SWIFT_SELF_LIFETIMEBOUND
+#endif
+
 namespace swift SWIFT_PRIVATE_ATTR {
 namespace _impl {
 
 extern "C" void *_Nonnull swift_retain(void *_Nonnull) noexcept;
 
 extern "C" void swift_release(void *_Nonnull) noexcept;
+
+extern "C" void *_Nonnull swift_getObjectType(
+    void *_Nonnull object) noexcept;
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wreserved-identifier"
@@ -163,16 +190,28 @@ public:
   }
 
   SWIFT_INLINE_THUNK void operator=(OpaqueStorage &&other) noexcept {
-    auto temp = storage;
+    if (this == &other)
+      return;
+    if (storage)
+      opaqueFree(static_cast<char *_Nonnull>(storage));
     storage = other.storage;
-    other.storage = temp;
+    other.storage = nullptr;
   }
   void operator=(const OpaqueStorage &) noexcept = delete;
 
+  /// A moved-from container has no allocation and holds no Swift value.
+  SWIFT_INLINE_THUNK bool isAllocated() const noexcept {
+    return storage != nullptr;
+  }
+
   SWIFT_INLINE_THUNK char *_Nonnull getOpaquePointer() noexcept {
+    if (!storage)
+      abort();
     return static_cast<char *_Nonnull>(storage);
   }
   SWIFT_INLINE_THUNK const char *_Nonnull getOpaquePointer() const noexcept {
+    if (!storage)
+      abort();
     return static_cast<char *_Nonnull>(storage);
   }
 
@@ -237,7 +276,291 @@ public:
   }
 };
 
+#if defined(SWIFT_CXX_EXISTENTIAL_INTEROP) && __cplusplus >= 201703L
+
+struct ValueWitnessTable;
+
+struct BoxPair {
+  void *_Nonnull object;
+  void *_Nonnull buffer;
+};
+extern "C" SWIFT_CALL BoxPair swift_allocBox(void *_Nonnull type) noexcept;
+extern "C" void *_Nonnull swift_projectBox(void *_Nonnull object) noexcept;
+
+// Class-bound existentials hold unknown references: native Swift objects on
+// every platform, ObjC objects too where ObjC interop is available. Retain
+// and release them through the unknown-object entry points there.
+#if defined(__APPLE__)
+extern "C" void *_Nullable swift_unknownObjectRetain(
+    void *_Nullable value) noexcept;
+extern "C" void swift_unknownObjectRelease(void *_Nullable value) noexcept;
+#endif
+
+SWIFT_INLINE_THUNK void _retainClassValue(void *_Nullable value) noexcept {
+  if (value) {
+#if defined(__APPLE__)
+    swift_unknownObjectRetain(value);
+#else
+    swift_retain(reinterpret_cast<void *_Nonnull>(value));
+#endif
+  }
+}
+
+SWIFT_INLINE_THUNK void _releaseClassValue(void *_Nullable value) noexcept {
+  if (value) {
+#if defined(__APPLE__)
+    swift_unknownObjectRelease(value);
+#else
+    swift_release(reinterpret_cast<void *_Nonnull>(value));
+#endif
+  }
+}
+
+// --- Tag traits for existential type parameters ---
+//
+// A tag is a protocol tag (WitnessTable typedef), a marker tag (IsMarker
+// member), or NonCopyable, the only inverse tag with lifecycle semantics.
+
+struct NonCopyable {};
+
+template <typename T, typename = void>
+struct HasWitnessTable : std::false_type {};
+template <typename T>
+struct HasWitnessTable<T, std::void_t<typename T::WitnessTable>>
+    : std::true_type {};
+
+template <typename T, typename = void>
+struct HasIsMarker : std::false_type {};
+template <typename T>
+struct HasIsMarker<T, std::void_t<decltype(T::IsMarker)>> : std::true_type {};
+
+template <typename T>
+struct IsValidExistentialTag : std::integral_constant<bool,
+    HasWitnessTable<T>::value || HasIsMarker<T>::value ||
+    std::is_same<T, NonCopyable>::value> {};
+
+// --- Shared tag traits ---
+
+template <typename... Tags>
+struct ExistentialTagTraits {
+  static constexpr size_t NumWitnessTables =
+      (0 + ... + (HasWitnessTable<Tags>::value ? 1 : 0));
+  static constexpr bool IsCopyable =
+      !(... || std::is_same_v<Tags, NonCopyable>);
+};
+
+// --- Trailing witness-table storage ---
+//
+// The 0-table specialization is empty, so witness-less wrappers match Swift's
+// layout exactly (empty-base optimization contributes no size). Copies invoke
+// the base's implicit operations, which copy elementwise for N > 0 and do
+// nothing for the empty 0-table base.
+template <size_t N> struct WitnessTableStorage {
+  const void *_Nonnull _witnessTables[N];
+};
+template <> struct WitnessTableStorage<0> {};
+
+// Witness-function loader shared by both existential wrappers. It touches
+// no wrapper state, so it lives here instead of being defined per class.
+// Uses the ptrauth builtins: '__ptrauth' rejects a template-dependent
+// discriminator.
+template <size_t EntryOffset, uint16_t PtrAuthDisc, typename FnTy>
+FnTy _loadWitness(const void *_Nonnull wt) {
+  auto *slot = reinterpret_cast<const void *const *>(wt) + EntryOffset;
+  void *fn = const_cast<void *>(*slot);
+#if defined(__arm64e__) && __has_include(<ptrauth.h>)
+  if (fn)
+    fn = ptrauth_auth_function(fn, ptrauth_key_function_pointer,
+                               ptrauth_blend_discriminator(slot, PtrAuthDisc));
+#endif
+  return reinterpret_cast<FnTy>(fn);
+}
+
+// --- Combined conversion/storage base ---
+//
+// One base for both jobs: the conversion operator lives only in the
+// <Derived, true, N> specialization (a partial specialization keeps
+// -Wclass-conversion quiet), and the trailing storage comes from
+// WitnessTableStorage. A single base keeps witness-less wrappers to one
+// empty base, which every ABI leaves at zero size.
+template <typename... Tags> class SwiftExistentialType;
+
+template <typename Derived, bool Enable, size_t N>
+struct SwiftExistentialBase : WitnessTableStorage<N> {};
+template <typename Derived, size_t N>
+struct SwiftExistentialBase<Derived, true, N> : WitnessTableStorage<N> {
+  SWIFT_INLINE_THUNK operator SwiftExistentialType<>() const noexcept;
+};
+
+// --- Opaque existential container ---
+
+/// C++ wrapper for a Swift opaque existential container.
+/// Layout: [value buffer: 3 words][type metadata][witness tables...]
+template <typename... Tags>
+class SwiftExistentialType : public SwiftExistentialBase<
+                                 SwiftExistentialType<Tags...>,
+                                 (sizeof...(Tags) > 0 &&
+                                     ExistentialTagTraits<Tags...>::
+                                         IsCopyable),
+                                 ExistentialTagTraits<Tags...>::
+                                     NumWitnessTables> {
+  using Traits = ExistentialTagTraits<Tags...>;
+  using Storage = SwiftExistentialBase<
+      SwiftExistentialType<Tags...>,
+      (sizeof...(Tags) > 0 && Traits::IsCopyable),
+      Traits::NumWitnessTables>;
+  static_assert((... && IsValidExistentialTag<Tags>::value),
+      "SwiftExistentialType tags must be protocol tags (with a WitnessTable "
+      "typedef), marker tags (with an IsMarker member), or NonCopyable. See "
+      "the generated protocol header for valid tags.");
+
+  // SwiftClassExistentialType::operator Any writes result._type/_buffer;
+  // the CRTP conversion operator touches Derived and result privates.
+  template <typename... U> friend class SwiftClassExistentialType;
+  template <typename D, bool B, size_t N>
+  friend struct SwiftExistentialBase;
+
+  // Defined out-of-line; needs complete VWT and arm64e ptrauth.
+  SWIFT_INLINE_PRIVATE_HELPER const ValueWitnessTable *_Nonnull
+  _getVWT() const noexcept;
+
+  // Defined out-of-line; needs complete VWT.
+  SWIFT_INLINE_PRIVATE_HELPER void _destroyValue() noexcept;
+
+public:
+  // Defined out-of-line; needs complete VWT.
+  // Unconditional declarations with a static_assert in the copy definition:
+  // a C++17 template copy ctor cannot SFINAE away the implicit copy ctor
+  // (the deleted implicit copy still wins overload resolution), so the
+  // definition fails loudly instead when Tags contain NonCopyable.
+  SWIFT_INLINE_THUNK SwiftExistentialType(
+      const SwiftExistentialType &other) noexcept;
+  SWIFT_INLINE_THUNK SwiftExistentialType(
+      SwiftExistentialType &&other) noexcept;
+  SWIFT_INLINE_THUNK SwiftExistentialType &
+  operator=(const SwiftExistentialType &other) noexcept;
+  SWIFT_INLINE_THUNK SwiftExistentialType &
+  operator=(SwiftExistentialType &&other) noexcept;
+  SWIFT_INLINE_THUNK ~SwiftExistentialType() noexcept;
+
+  /// Implicit conversion to Any comes from the public SwiftExistentialBase
+  /// above: only inhabited for copyable non-Any existentials, so Any itself
+  /// never declares a conversion to self (drops witness tables).
+
+protected:
+  struct uninit_t {};
+  SWIFT_INLINE_THUNK SwiftExistentialType(uninit_t) noexcept {}
+
+  // Defined out-of-line; needs complete VWT.
+  SWIFT_INLINE_PRIVATE_HELPER void
+  _initializeWithCopy(const SwiftExistentialType &src) noexcept;
+
+  // Defined out-of-line; needs complete VWT. _type must be set first.
+  SWIFT_INLINE_PRIVATE_HELPER void
+  _initializeWithValue(const void *_Nonnull src) noexcept;
+
+  // Defined out-of-line; needs complete VWT.
+  SWIFT_INLINE_PRIVATE_HELPER void *_Nonnull
+  _projectValue() const noexcept;
+
+  void *_Nonnull _buffer[3];
+  void *_Nonnull _type;
+};
+
+static_assert(sizeof(SwiftExistentialType<>) == 4 * sizeof(void *),
+    "witness-less opaque existentials match Swift's {buffer, type} layout");
+
+// --- Class-bound existential container ---
+
+/// C++ wrapper for a Swift class-bound existential container.
+/// Layout: [class pointer][witness tables...]
+template <typename... Tags>
+class SwiftClassExistentialType
+    : private WitnessTableStorage<
+          ExistentialTagTraits<Tags...>::NumWitnessTables> {
+  using Traits = ExistentialTagTraits<Tags...>;
+  using Storage = WitnessTableStorage<Traits::NumWitnessTables>;
+  static_assert((... && IsValidExistentialTag<Tags>::value),
+      "SwiftClassExistentialType tags must be protocol tags (with a "
+      "WitnessTable typedef), marker tags (with an IsMarker member), or "
+      "NonCopyable. See the generated protocol header for valid tags.");
+
+public:
+  SWIFT_INLINE_THUNK SwiftClassExistentialType(
+      const SwiftClassExistentialType &other) noexcept
+      : Storage(other), _value(other._value) {
+    _retainClassValue(_value);
+  }
+  SWIFT_INLINE_THUNK SwiftClassExistentialType(
+      SwiftClassExistentialType &&other) noexcept
+      : Storage(other), _value(other._value) {
+    other._value = nullptr;
+  }
+  SWIFT_INLINE_THUNK SwiftClassExistentialType &
+  operator=(const SwiftClassExistentialType &other) noexcept {
+    if (this != &other) {
+      auto *old = _value;
+      _value = other._value;
+      _retainClassValue(_value);
+      _releaseClassValue(old);
+      Storage::operator=(other);
+    }
+    return *this;
+  }
+  SWIFT_INLINE_THUNK SwiftClassExistentialType &
+  operator=(SwiftClassExistentialType &&other) noexcept {
+    if (this != &other) {
+      _releaseClassValue(_value);
+      _value = other._value;
+      other._value = nullptr;
+      Storage::operator=(other);
+    }
+    return *this;
+  }
+  SWIFT_INLINE_THUNK ~SwiftClassExistentialType() noexcept {
+    _releaseClassValue(_value);
+  }
+
+  /// Implicit conversion to Any (repacks from class-bound to opaque layout).
+  SWIFT_INLINE_THUNK operator SwiftExistentialType<>() const noexcept;
+
+protected:
+  struct uninit_t {};
+  SWIFT_INLINE_THUNK SwiftClassExistentialType(uninit_t) noexcept
+      : _value(nullptr) {}
+
+  SWIFT_INLINE_PRIVATE_HELPER void
+  _initializeWithCopy(const SwiftClassExistentialType &src) noexcept {
+    _value = src._value;
+    _retainClassValue(_value);
+    Storage::operator=(src);
+  }
+
+  SWIFT_INLINE_PRIVATE_HELPER void *_Nonnull
+  _projectValue() const noexcept {
+    return reinterpret_cast<void *_Nonnull>(_value);
+  }
+
+  SWIFT_INLINE_PRIVATE_HELPER void *_Nonnull
+  _getType() const noexcept {
+    return swift_getObjectType(
+        reinterpret_cast<void *_Nonnull>(_value));
+  }
+
+  void *_Nullable _value;
+};
+
+static_assert(sizeof(SwiftClassExistentialType<>) == sizeof(void *),
+    "witness-less class existentials match Swift's single-word layout");
+
+#endif // SWIFT_CXX_EXISTENTIAL_INTEROP && __cplusplus >= 201703L
+
 } // namespace _impl
+
+#if defined(SWIFT_CXX_EXISTENTIAL_INTEROP) && __cplusplus >= 201703L
+/// Swift.Any -- the unconstrained existential type.
+using Any = _impl::SwiftExistentialType<>;
+#endif // SWIFT_CXX_EXISTENTIAL_INTEROP && __cplusplus >= 201703L
 
 /// Swift's Int type.
 using Int = ptrdiff_t;
@@ -269,29 +592,65 @@ template <class T> struct implClassFor {
 /// True if the given type is a Swift value type.
 template <class T> static inline const constexpr bool isValueType = false;
 
-/// True if the given type is a Swift value type with opaque layout that can be
-/// boxed.
+/// True if the layout of the Swift value is opaque to C++.
 template <class T> static inline const constexpr bool isOpaqueLayout = false;
+
+/// True if the C++ wrapper owns a separate allocation for its Swift value.
+template <class T>
+static inline const constexpr bool usesBoxedStorage = isOpaqueLayout<T>;
 
 /// True if the given type is a C++ record that was bridged to Swift, giving
 /// Swift ability to work with it in a generic context.
 template <class T>
 static inline const constexpr bool isSwiftBridgedCxxRecord = false;
 
+// The caller already named T, so its availability was checked there.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability"
+
+struct ValueTypeStorage {
+  template <class T>
+  static SWIFT_INLINE_PRIVATE_HELPER char *_Nonnull getUninitializedStorage(
+      T &value) noexcept {
+    if constexpr (usesBoxedStorage<T>)
+      return value._storage.getOpaquePointer();
+    else
+      return value._storage;
+  }
+
+  template <bool bitwiseTakable, class T>
+  static SWIFT_INLINE_PRIVATE_HELPER void moveFrom(T &dest,
+                                                   T &source) noexcept {
+    if constexpr (bitwiseTakable) {
+      // Bytewise moves also transfer the sentinel from a moved-from source.
+      ::memcpy(dest._storage, source._storage, sizeof(dest._storage));
+    } else {
+      if (source._isMovedFrom()) {
+        dest._setMovedFrom();
+        return;
+      }
+      implClassFor<T>::type::initializeWithTake(dest._storage, source._storage);
+    }
+    source._setMovedFrom();
+  }
+};
+
 /// Returns the opaque pointer to the given value.
 template <class T>
 SWIFT_INLINE_THUNK const void *_Nonnull getOpaquePointer(const T &value) {
-  if constexpr (isOpaqueLayout<T>)
-    return reinterpret_cast<const OpaqueStorage &>(value).getOpaquePointer();
+  if constexpr (isValueType<T>)
+    return implClassFor<T>::type::getOpaquePointer(value);
   return reinterpret_cast<const void *>(&value);
 }
 
 template <class T>
 SWIFT_INLINE_THUNK void *_Nonnull getOpaquePointer(T &value) {
-  if constexpr (isOpaqueLayout<T>)
-    return reinterpret_cast<OpaqueStorage &>(value).getOpaquePointer();
+  if constexpr (isValueType<T>)
+    return implClassFor<T>::type::getOpaquePointer(value);
   return reinterpret_cast<void *>(&value);
 }
+
+#pragma clang diagnostic pop
 
 /// Helper struct that destroys any additional storage allocated (e.g. for
 /// resilient value types) for a Swift value owned by C++ code after the Swift
@@ -301,7 +660,7 @@ public:
   SWIFT_INLINE_THUNK ConsumedValueStorageDestroyer(T &val) noexcept
       : value(val) {}
   SWIFT_INLINE_THUNK ~ConsumedValueStorageDestroyer() noexcept {
-    if constexpr (isOpaqueLayout<T>)
+    if constexpr (usesBoxedStorage<T>)
       reinterpret_cast<OpaqueStorage &>(value).~OpaqueStorage();
   }
 

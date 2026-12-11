@@ -18,13 +18,13 @@
 #include "IRGenMangler.h"
 #include "IRGenModule.h"
 #include "swift/AST/ASTMangler.h"
+#include "swift/AST/Attr.h"
 #include "swift/AST/IRGenOptions.h"
-#include "swift/Basic/Assertions.h"
+#include "swift/Basic/CodeGenerationModel.h"
 #include "swift/ClangImporter/ClangModule.h"
 #include "swift/SIL/SILGlobalVariable.h"
 #include "swift/SIL/FormalLinkage.h"
 #include "llvm/TargetParser/Triple.h"
-#include "llvm/Support/Compiler.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include "MetadataRequest.h"
@@ -83,18 +83,18 @@ UniversalLinkageInfo::UniversalLinkageInfo(IRGenModule &IGM)
     : UniversalLinkageInfo(IGM.Triple, IGM.IRGen.hasMultipleIGMs(),
                            IGM.IRGen.Opts.ForcePublicLinkage,
                            IGM.IRGen.Opts.InternalizeSymbols,
-                           IGM.IRGen.Opts.MergeableSymbols) {}
+                           IGM.getSILModule().isWholeModule()) {}
 
 UniversalLinkageInfo::UniversalLinkageInfo(const llvm::Triple &triple,
                                            bool hasMultipleIGMs,
                                            bool forcePublicDecls,
                                            bool isStaticLibrary,
-                                           bool mergeableSymbols)
+                                           std::optional<bool> isWholeModule)
     : IsELFObject(triple.isOSBinFormatELF()),
       IsMSVCEnvironment(triple.isWindowsMSVCEnvironment()),
       UseDLLStorage(useDllStorage(triple)), Internalize(isStaticLibrary),
       HasMultipleIGMs(hasMultipleIGMs), ForcePublicDecls(forcePublicDecls),
-      MergeableSymbols(mergeableSymbols) {}
+      IsWholeModule(isWholeModule) {}
 
 LinkEntity LinkEntity::forSILGlobalVariable(SILGlobalVariable *G,
                                             IRGenModule &IGM) {
@@ -182,6 +182,12 @@ std::string LinkEntity::mangleAsString(ASTContext &Ctx) const {
     return mangler.mangleValueWitnessTable(getType());
 
   case Kind::TypeMetadataAccessFunction:
+    // A module's copy of the access function for a back-deployed type has
+    // a distinct name, so that it can reference the defining module's.
+    if (auto nominal = getType()->getAnyNominal())
+      if (nominal->isBackDeployedIntoClient())
+        return mangler.mangleBackDeploymentCopyTypeMetadataAccessFunction(
+            getType());
     return mangler.mangleTypeMetadataAccessFunction(getType());
 
   case Kind::CanonicalSpecializedGenericTypeMetadataAccessFunction:
@@ -193,6 +199,9 @@ std::string LinkEntity::mangleAsString(ASTContext &Ctx) const {
 
   case Kind::TypeMetadataDemanglingCacheVariable:
     return mangler.mangleTypeMetadataDemanglingCacheVariable(getType());
+
+  case Kind::TypeMetadataMangledNameRef:
+    return mangler.mangleTypeMetadataMangledNameRef(getType());
 
   case Kind::TypeMetadataInstantiationCache:
     return mangler.mangleTypeMetadataInstantiationCache(
@@ -254,9 +263,15 @@ std::string LinkEntity::mangleAsString(ASTContext &Ctx) const {
   case Kind::ClassMetadataBaseOffset:               // class metadata base offset
     return mangler.mangleClassMetadataBaseOffset(cast<ClassDecl>(getDecl()));
 
-  case Kind::NominalTypeDescriptor:
-    return mangler.mangleNominalTypeDescriptor(
-                                        cast<NominalTypeDecl>(getDecl()));
+  case Kind::NominalTypeDescriptor: {
+    auto *nominal = cast<NominalTypeDecl>(getDecl());
+    // A module's copy of the descriptor for a back-deployed type has a
+    // distinct name, so that conformance records can refer to the defining
+    // module's descriptor.
+    if (nominal->isBackDeployedIntoClient())
+      return mangler.mangleBackDeploymentCopyNominalTypeDescriptor(nominal);
+    return mangler.mangleNominalTypeDescriptor(nominal);
+  }
 
   case Kind::NominalTypeDescriptorRecord:
     return mangler.mangleNominalTypeDescriptorRecord(
@@ -411,6 +426,10 @@ std::string LinkEntity::mangleAsString(ASTContext &Ctx) const {
   }
 
   case Kind::SILFunction: {
+    auto asmName = getSILFunction()->asmName();
+    if (!asmName.empty())
+      return asmName.str();
+
     std::string Result(getSILFunction()->getName());
     if (isDynamicallyReplaceable()) {
       Result.append("TI");
@@ -468,8 +487,13 @@ std::string LinkEntity::mangleAsString(ASTContext &Ctx) const {
     return Result;
   }
 
-  case Kind::SILGlobalVariable:
+  case Kind::SILGlobalVariable: {
+    auto asmName = getSILGlobalVariable()->asmName();
+    if (!asmName.empty())
+      return asmName.str();
+
     return getSILGlobalVariable()->getName().str();
+  }
 
   case Kind::ReadOnlyGlobalObject:
     return getSILGlobalVariable()->getName().str() + "r";
@@ -500,7 +524,8 @@ std::string LinkEntity::mangleAsString(ASTContext &Ctx) const {
   }
   case Kind::DistributedThunkAsyncFunctionPointer: {
     std::string Result = getSILDeclRef().mangle();
-    Result.append("TE");
+    assert(StringRef(Result).ends_with("TE") &&
+           "expected distributed thunk mangling ending with 'TE'");
     Result.append("Tu");
     return Result;
   }
@@ -585,6 +610,8 @@ std::string LinkEntity::mangleAsString(ASTContext &Ctx) const {
       return "_swift_coro_async_allocator";
     case CoroAllocatorKind::Malloc:
       return "_swift_coro_malloc_allocator";
+    case CoroAllocatorKind::TypedMalloc:
+      return "_swift_coro_typed_malloc_allocator";
     }
   }
   }
@@ -617,8 +644,50 @@ SILDeclRef::Kind LinkEntity::getSILDeclRefKind() const {
 SILDeclRef LinkEntity::getSILDeclRef() const {
   auto ref = SILDeclRef(const_cast<ValueDecl *>(getDecl()), getSILDeclRefKind());
   if (getKind() == Kind::DistributedAccessor)
-    return ref.asDistributed();
+    return ref.getDistributedThunkDeclRef();
   return ref;
+}
+
+static bool isLazyEmissionOfPublicSymbolInMultipleModulesPossible(CanType ty) {
+  // In embedded existenitals mode we generate lazy public metadata on demand
+  // which makes it non unique.
+  auto &langOpts = ty->getASTContext().LangOpts;
+  if (langOpts.hasFeature(Feature::Embedded)) {
+    if (auto nominal = ty->getAnyNominal()) {
+      if (SILDeclRef::declHasNonUniqueDefinition(nominal)) {
+        return true;
+      }
+    } else {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Whether a module owns \p ty's metadata, in Embedded Swift.
+static bool isEmbeddedExportedTypeSpecialization(CanType ty) {
+  return SpecializedAttr::getExportedTypeSpecializationOwner(ty);
+}
+
+/// Whether a module owns \p conformance's witness table, in Embedded Swift.
+static bool isEmbeddedExportedConformanceSpecialization(
+    const ProtocolConformance *conformance) {
+  return SpecializedAttr::isExportedConformanceSpecialization(conformance);
+}
+
+/// Whether the witness table of \p conformance is a specialized witness table
+/// in non-embedded Swift, i.e. a witness table which is specialized for the
+/// concrete type arguments of a generic conformance. Other than the witness
+/// table of the generic conformance, such a table has no unique definition.
+/// Embedded Swift has its own rules for the linkage of witness tables.
+static bool
+isSpecializedWitnessTableConformance(const ProtocolConformance *conformance) {
+  if (conformance->getDeclContext()->getASTContext().LangOpts.hasFeature(
+          Feature::Embedded))
+    return false;
+  if (auto *inherited = dyn_cast<InheritedProtocolConformance>(conformance))
+    conformance = inherited->getInheritedConformance();
+  return isa<SpecializedProtocolConformance>(conformance);
 }
 
 SILLinkage LinkEntity::getLinkage(ForDefinition_t forDefinition) const {
@@ -649,6 +718,15 @@ SILLinkage LinkEntity::getLinkage(ForDefinition_t forDefinition) const {
   // Most type metadata depend on the formal linkage of their type.
   case Kind::ValueWitnessTable: {
     auto type = getType();
+
+    // Unique: defined by the owning module, external elsewhere.
+    if (isEmbeddedExportedTypeSpecialization(type))
+      return getSILLinkage(FormalLinkage::PublicUnique, forDefinition);
+
+    // In embedded existenitals mode we generate lazy public metadata on demand
+    // which makes it non unique.
+    if (isLazyEmissionOfPublicSymbolInMultipleModulesPossible(type))
+       return SILLinkage::Shared;
 
     // Builtin types, (), () -> () and so on are in the runtime.
     if (!type.getAnyNominal())
@@ -684,26 +762,60 @@ SILLinkage LinkEntity::getLinkage(ForDefinition_t forDefinition) const {
   case Kind::TypeMetadataDemanglingCacheVariable:
     return SILLinkage::Shared;
 
+  case Kind::TypeMetadataMangledNameRef:
+    return SILLinkage::Shared;
+
   case Kind::TypeMetadata: {
     if (isForcedShared())
       return SILLinkage::Shared;
 
     auto *nominal = getType().getAnyNominal();
     switch (getMetadataAddress()) {
-    case TypeMetadataAddress::FullMetadata:
+    case TypeMetadataAddress::FullMetadata: {
+      // Unique: defined by the owning module, external elsewhere.
+      if (isEmbeddedExportedTypeSpecialization(getType()))
+        return getSILLinkage(FormalLinkage::PublicUnique, forDefinition);
+
+      // In embedded existentials mode we generate lazy public metadata on
+      // demand which makes the full metadata non-unique.
+      if (isLazyEmissionOfPublicSymbolInMultipleModulesPossible(getType()))
+        return SILLinkage::Shared;
+
       // For imported types, the full metadata object is a candidate
       // for uniquing.
       if (getDeclLinkage(nominal) == FormalLinkage::PublicNonUnique)
         return SILLinkage::Shared;
 
-      // Prespecialization of the same generic metadata may be requested 
+      // Prespecialization of the same generic metadata may be requested
       // multiple times within the same module, so it needs to be uniqued.
       if (nominal->isGenericContext())
         return SILLinkage::Shared;
 
+      // @export(interface) types have a unique definition in their defining
+      // module, so the FullMetadata must be externally linkable.
+      bool isEmbedded =
+        nominal->getASTContext().LangOpts.hasFeature(Feature::Embedded);
+      if (isEmbedded) {
+        if (nominal->getEffectiveCodeGenerationModel()
+                == CodeGenerationModel::Interface) {
+          return getSILLinkage(FormalLinkage::PublicUnique, forDefinition);
+        }
+      }
+
       // The full metadata object is private to the containing module.
       return SILLinkage::Private;
+    }
     case TypeMetadataAddress::AddressPoint: {
+      // In Embedded Swift, the address point is an alias into the full
+      // metadata, which is what IRGen references. The alias is defined
+      // wherever the full metadata is, with the same linkage.
+      if (nominal &&
+          nominal->getASTContext().LangOpts.hasFeature(Feature::Embedded)) {
+        return LinkEntity::forTypeMetadata(getType(),
+                                           TypeMetadataAddress::FullMetadata)
+            .getLinkage(forDefinition);
+      }
+
       return getSILLinkage(nominal
                            ? getDeclLinkage(nominal)
                            : FormalLinkage::PublicUnique,
@@ -807,15 +919,24 @@ SILLinkage LinkEntity::getLinkage(ForDefinition_t forDefinition) const {
 
     // With conditionally available substitutions, the opaque result type
     // descriptor has to be emitted into a client module when associated with
-    // `@_alwaysEmitIntoClient` declaration which means it's linkage
+    // always-emitted-into-client declaration which means it's linkage
     // has to be "shared".
     //
     // If we don't have conditionally available substitutions, we won't emit
     // the descriptor at all, but still make sure we report "shared" linkage
     // so that TBD files don't include a bogus symbol.
+    //
+    // The naming declaration is only emitted into clients if its body is
+    // serialized, which is not the case for a member of an internal type under
+    // `-enable-testing`. In that case, the descriptor must be public.
     auto *srcDecl = opaqueType->getNamingDecl();
-    if (srcDecl->getAttrs().hasAttribute<AlwaysEmitIntoClientAttr>())
-      return SILLinkage::Shared;
+    if (srcDecl->isAlwaysEmittedIntoClient()) {
+      ValueDecl *implDecl = srcDecl;
+      if (auto *storage = dyn_cast<AbstractStorageDecl>(srcDecl))
+        implDecl = storage->getOpaqueAccessor(AccessorKind::Get);
+      if (!implDecl || SILDeclRef(implDecl).isSerialized())
+        return SILLinkage::Shared;
+    }
 
     return getSILLinkage(getDeclLinkage(opaqueType), forDefinition);
   }
@@ -849,6 +970,13 @@ SILLinkage LinkEntity::getLinkage(ForDefinition_t forDefinition) const {
                          forDefinition);
 
   case Kind::ProtocolWitnessTable:
+    // Unique: defined by the owning module, external elsewhere.
+    if (isEmbeddedExportedConformanceSpecialization(getProtocolConformance()))
+      return getSILLinkage(FormalLinkage::PublicUnique, forDefinition);
+    // A specialized witness table is emitted in every module which needs it.
+    if (isSpecializedWitnessTableConformance(getProtocolConformance()))
+      return SILLinkage::Shared;
+    LLVM_FALLTHROUGH;
   case Kind::ProtocolConformanceDescriptor:
   case Kind::ProtocolConformanceDescriptorRecord:
     return getLinkageForProtocolConformance(getRootProtocolConformance(),
@@ -902,8 +1030,23 @@ SILLinkage LinkEntity::getLinkage(ForDefinition_t forDefinition) const {
 
   case Kind::DynamicallyReplaceableFunctionVariable:
     return getSILFunction()->getEffectiveSymbolLinkage();
-  case Kind::DynamicallyReplaceableFunctionVariableAST:
-    return getSILLinkage(getDeclLinkage(getDecl()), forDefinition);
+  case Kind::DynamicallyReplaceableFunctionVariableAST: {
+    // Match the SIL-level linkage IRGen uses for the actual variable
+    // emission, which applies the class-member scope transform. Otherwise
+    // the AST-level linkage claims the entity is public when IRGen emits it
+    // with hidden linkage (e.g. dynamic methods of a resilient class).
+    auto silLinkage = getSILLinkage(getDeclLinkage(getDecl()), forDefinition);
+    auto *afd = cast<AbstractFunctionDecl>(const_cast<ValueDecl *>(getDecl()));
+    SILDeclRef declRef;
+    if (auto *ctor = dyn_cast<ConstructorDecl>(afd)) {
+      declRef = SILDeclRef(ctor, isAllocator() ? SILDeclRef::Kind::Allocator
+                                               : SILDeclRef::Kind::Initializer);
+    } else {
+      declRef = SILDeclRef(afd);
+    }
+    return effectiveLinkageForClassMember(silLinkage,
+                                          declRef.getSubclassScope());
+  }
 
   case Kind::SILGlobalVariable:
   case Kind::ReadOnlyGlobalObject:
@@ -1032,6 +1175,7 @@ bool LinkEntity::isContextDescriptor() const {
   case Kind::CanonicalSpecializedGenericTypeMetadataAccessFunction:
   case Kind::TypeMetadataLazyCacheVariable:
   case Kind::TypeMetadataDemanglingCacheVariable:
+  case Kind::TypeMetadataMangledNameRef:
   case Kind::ReflectionBuiltinDescriptor:
   case Kind::ReflectionFieldDescriptor:
   case Kind::CoroutineContinuationPrototype:
@@ -1103,6 +1247,8 @@ llvm::Type *LinkEntity::getDefaultDeclarationType(IRGenModule &IGM) const {
   case Kind::NoncanonicalSpecializedGenericTypeMetadataCacheVariable:
     return IGM.TypeMetadataPtrTy;
   case Kind::TypeMetadataDemanglingCacheVariable:
+    return IGM.TypeMetadataPtrTy;
+  case Kind::TypeMetadataMangledNameRef:
     return llvm::StructType::get(IGM.Int32Ty, IGM.Int32Ty);
   case Kind::TypeMetadataSingletonInitializationCache:
     // TODO: put a cache variable on IGM
@@ -1111,11 +1257,16 @@ llvm::Type *LinkEntity::getDefaultDeclarationType(IRGenModule &IGM) const {
   case Kind::TypeMetadata:
   case Kind::NoncanonicalSpecializedGenericTypeMetadata:
     switch (getMetadataAddress()) {
-    case TypeMetadataAddress::FullMetadata:
-      if (getType().getClassOrBoundGenericClass())
+    case TypeMetadataAddress::FullMetadata: {
+      auto &langOpts = IGM.Context.LangOpts;
+      if (langOpts.hasFeature(Feature::Embedded)) {
+        return IGM.EmbeddedExistentialsMetadataStructTy;
+      }
+      if (getType().getClassDecl())
         return IGM.FullHeapMetadataStructTy;
       else
         return IGM.FullTypeMetadataStructTy;
+    }
     case TypeMetadataAddress::AddressPoint:
       return IGM.TypeMetadataStructTy;
     }
@@ -1147,7 +1298,7 @@ llvm::Type *LinkEntity::getDefaultDeclarationType(IRGenModule &IGM) const {
   case Kind::ProtocolWitnessTableLazyCacheVariable:
     return IGM.WitnessTablePtrTy;
   case Kind::SILFunction:
-    return IGM.FunctionPtrTy->getPointerTo();
+    return IGM.PtrTy;
   case Kind::MethodDescriptor:
   case Kind::MethodDescriptorInitializer:
   case Kind::MethodDescriptorAllocator:
@@ -1285,6 +1436,8 @@ Alignment LinkEntity::getAlignment(IRGenModule &IGM) const {
   case Kind::CanonicalPrespecializedGenericTypeCachingOnceToken:
   case Kind::TypeMetadataDemanglingCacheVariable:
     return Alignment(8);
+  case Kind::TypeMetadataMangledNameRef:
+    return Alignment(8);
   case Kind::SILFunction:
     return Alignment(1);
   default:
@@ -1369,6 +1522,7 @@ bool LinkEntity::isText() const {
   case Kind::ValueWitnessTable:
   case Kind::TypeMetadataLazyCacheVariable:
   case Kind::TypeMetadataDemanglingCacheVariable:
+  case Kind::TypeMetadataMangledNameRef:
   case Kind::ReflectionBuiltinDescriptor:
   case Kind::ReflectionFieldDescriptor:
   case Kind::CoroutineContinuationPrototype:
@@ -1400,6 +1554,7 @@ bool LinkEntity::isText() const {
   case Kind::KnownCoroFunctionPointer:
     return false;
   }
+  llvm_unreachable("covered switch");
 }
 
 bool LinkEntity::isDistributedThunk() const {
@@ -1437,12 +1592,33 @@ bool LinkEntity::isWeakImported(ModuleDecl *module) const {
       return true;
 
     auto assocConformance = getAssociatedConformance();
+
+    auto &ctx = getDecl()->getASTContext();
+    if (assocConformance.first->isEqual(ctx.TheSelfType))
+      return cast<ProtocolDecl>(assocConformance.second)->isWeakImported(module);
+
     auto *depMemTy = assocConformance.first->castTo<DependentMemberType>();
     return depMemTy->getAssocType()->isWeakImported(module);
   }
 
-  case Kind::BaseConformanceDescriptor:
-    return cast<ProtocolDecl>(getDecl())->isWeakImported(module);
+  case Kind::BaseConformanceDescriptor: {
+    auto baseProto = getAssociatedConformance().second;
+
+    // The base protocol might be reparented and less available.
+    if (baseProto->isWeakImported(module))
+      return true;
+
+    // The base protocol may be available, yet reached through a @reparented
+    // extension that is itself less available than the base protocol.
+    // That extension's availability defines when the base protocol's
+    // relationship was established.
+    auto *sourceProto = cast<ProtocolDecl>(getDecl());
+    for (auto [newBase, ext, index] : sourceProto->getReparentingProtocols())
+      if (newBase == baseProto && ext->isWeakImported(module))
+        return true;
+
+    return sourceProto->isWeakImported(module);
+  }
 
   case Kind::TypeMetadata:
   case Kind::TypeMetadataAccessFunction: {
@@ -1496,7 +1672,7 @@ bool LinkEntity::isWeakImported(ModuleDecl *module) const {
     return (getDecl()->isWeakImported(module) || getDecl()->isStatic());
 
   case Kind::CanonicalSpecializedGenericSwiftMetaclassStub:
-    return getType()->getClassOrBoundGenericClass()->isWeakImported(module);
+    return getType()->getClassDecl()->isWeakImported(module);
 
   case Kind::ProtocolWitnessTable:
   case Kind::ProtocolConformanceDescriptor:
@@ -1531,6 +1707,7 @@ bool LinkEntity::isWeakImported(ModuleDecl *module) const {
   case Kind::ValueWitnessTable:
   case Kind::TypeMetadataLazyCacheVariable:
   case Kind::TypeMetadataDemanglingCacheVariable:
+  case Kind::TypeMetadataMangledNameRef:
   case Kind::ReflectionBuiltinDescriptor:
   case Kind::ReflectionFieldDescriptor:
   case Kind::CoroutineContinuationPrototype:
@@ -1626,7 +1803,7 @@ DeclContext *LinkEntity::getDeclContextForEmission() const {
     return getDecl()->getDeclContext();
 
   case Kind::CanonicalSpecializedGenericSwiftMetaclassStub:
-    return getType()->getClassOrBoundGenericClass()->getDeclContext();
+    return getType()->getClassDecl()->getDeclContext();
 
   case Kind::SILFunction:
   case Kind::DynamicallyReplaceableFunctionVariable:
@@ -1672,6 +1849,7 @@ DeclContext *LinkEntity::getDeclContextForEmission() const {
   case Kind::CanonicalSpecializedGenericTypeMetadataAccessFunction:
   case Kind::TypeMetadataLazyCacheVariable:
   case Kind::TypeMetadataDemanglingCacheVariable:
+  case Kind::TypeMetadataMangledNameRef:
   case Kind::NoncanonicalSpecializedGenericTypeMetadata:
   case Kind::NoncanonicalSpecializedGenericTypeMetadataCacheVariable:
   case Kind::CoroAllocator:
@@ -1725,6 +1903,7 @@ bool LinkEntity::isAlwaysSharedLinkage() const {
   case Kind::CanonicalSpecializedGenericTypeMetadataAccessFunction:
   case Kind::TypeMetadataLazyCacheVariable:
   case Kind::TypeMetadataDemanglingCacheVariable:
+  case Kind::TypeMetadataMangledNameRef:
   case Kind::NoncanonicalSpecializedGenericTypeMetadata:
   case Kind::NoncanonicalSpecializedGenericTypeMetadataCacheVariable:
   case Kind::CoroAllocator:
@@ -1733,4 +1912,157 @@ bool LinkEntity::isAlwaysSharedLinkage() const {
   default:
     return false;
   }
+}
+
+/// A specialization of another module's function or type that this module
+/// exports, which other modules may export too.
+bool LinkEntity::isWeakExportedSpecialization(
+    const ModuleDecl *swiftModule) const {
+  // An entity for an AST declaration, e.g. a method descriptor, is never one.
+  if (isDeclKind(getKind()))
+    return false;
+  // Created in this module, as a '@specialized' declaration without a body or
+  // extension asks for.
+  if (hasSILFunction()) {
+    auto *f = getSILFunction();
+    return f->isSpecialization() &&
+           f->getModule().createsExportedSpecializationOfImportedFunction(
+               f->getName());
+  }
+  CanType type;
+  switch (getKind()) {
+  // Like hasNonUniqueDefinition: an async or coroutine function pointer is
+  // defined like its function.
+  case Kind::CoroFunctionPointer:
+  case Kind::DispatchThunkCoroFunctionPointer:
+  case Kind::DispatchThunkInitializerCoroFunctionPointer:
+  case Kind::DispatchThunkAllocatorCoroFunctionPointer:
+  case Kind::PartialApplyForwarderCoroFunctionPointer:
+  case Kind::DistributedAccessorCoroFunctionPointer:
+    return getUnderlyingEntityForCoroFunctionPointer()
+        .isWeakExportedSpecialization(swiftModule);
+  case Kind::TypeMetadata:
+  case Kind::ValueWitnessTable:
+    type = getType();
+    break;
+  case Kind::ProtocolWitnessTable:
+    type = getProtocolConformance()->getType()->getCanonicalType();
+    break;
+  default:
+    return false;
+  }
+  return SpecializedAttr::getExportedTypeSpecializationOwner(type) ==
+             swiftModule &&
+         type->getAnyNominal()->getModuleContext() != swiftModule;
+}
+
+bool LinkEntity::isBackDeployedIntoClient() const {
+  const NominalTypeDecl *nominal = nullptr;
+  switch (getKind()) {
+  case Kind::NominalTypeDescriptor:
+  case Kind::NominalTypeDescriptorRecord:
+  case Kind::TypeMetadataPattern:
+  case Kind::TypeMetadataInstantiationCache:
+  case Kind::TypeMetadataInstantiationFunction:
+  case Kind::TypeMetadataSingletonInitializationCache:
+  case Kind::TypeMetadataCompletionFunction:
+    nominal = dyn_cast<NominalTypeDecl>(getDecl());
+    break;
+
+  case Kind::TypeMetadata:
+    nominal = getType()->getAnyNominal();
+    break;
+
+  case Kind::ProtocolWitnessTable:
+  case Kind::ProtocolConformanceDescriptor:
+  case Kind::ProtocolConformanceDescriptorRecord:
+  case Kind::ProtocolWitnessTablePattern:
+  case Kind::GenericProtocolWitnessTableInstantiationFunction: {
+    auto *dc = getDeclContextForEmission();
+    nominal = dc->getSelfNominalTypeDecl();
+    return nominal && nominal->emitsConformanceIntoClient(dc);
+  }
+
+  default:
+    return false;
+  }
+
+  return nominal && nominal->isBackDeployedIntoClient();
+}
+
+bool LinkEntity::hasNonUniqueDefinition() const {
+  if (isDeclKind(getKind())) {
+    auto decl = getDecl();
+    return SILDeclRef::declHasNonUniqueDefinition(decl);
+  }
+
+  if (hasSILFunction()) {
+    return getSILFunction()->hasNonUniqueDefinition();
+  }
+
+  // A coroutine function pointer is defined wherever its function is.
+  switch (getKind()) {
+  case Kind::CoroFunctionPointer:
+  case Kind::DispatchThunkCoroFunctionPointer:
+  case Kind::DispatchThunkInitializerCoroFunctionPointer:
+  case Kind::DispatchThunkAllocatorCoroFunctionPointer:
+  case Kind::PartialApplyForwarderCoroFunctionPointer:
+  case Kind::DistributedAccessorCoroFunctionPointer:
+    return getUnderlyingEntityForCoroFunctionPointer().hasNonUniqueDefinition();
+  default:
+    break;
+  }
+
+  if (getKind() == Kind::SILGlobalVariable ||
+      getKind() == Kind::ReadOnlyGlobalObject)
+    return getSILGlobalVariable()->hasNonUniqueDefinition();
+
+  if (getKind() == Kind::TypeMetadata ||
+      getKind() == Kind::ValueWitnessTable) {
+    // For a nominal type, check its declaration.
+    CanType type = getType();
+    // Not linkonce_odr: a single definition in the owning module, not one per
+    // separately linked library.
+    if (isEmbeddedExportedTypeSpecialization(type))
+      return false;
+    if (auto nominal = type->getAnyNominal()) {
+      return SILDeclRef::declHasNonUniqueDefinition(nominal);
+    }
+
+    // All other type metadata is nonuniqued.
+    return true;
+  }
+
+  // In embedded Swift, witness tables are treated as having non-unique
+  // definitions (so they get linkonce_odr linkage) unless the underlying
+  // conformance was explicitly marked @export(interface).
+  if (getKind() == Kind::ProtocolWitnessTable) {
+    // Not linkonce_odr: a single definition in the owning module, not one per
+    // separately linked library.
+    if (isEmbeddedExportedConformanceSpecialization(getProtocolConformance()))
+      return false;
+    if (isSpecializedWitnessTableConformance(getProtocolConformance()))
+      return true;
+
+    if (auto context = getDeclContextForEmission()) {
+      if (context->getParentModule()->getASTContext().LangOpts.hasFeature(
+              Feature::Embedded)) {
+        if (auto *normal = dyn_cast<NormalProtocolConformance>(
+                getProtocolConformance()->getRootConformance())) {
+          switch (normal->getEffectiveCodeGenerationModel()) {
+            case CodeGenerationModel::Interface:
+              return false;
+
+            case CodeGenerationModel::Implementation:
+            case CodeGenerationModel::Inlinable:
+              return true;
+          }
+        }
+
+        return true;
+      }
+    }
+  }
+
+  return false;
 }

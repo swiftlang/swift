@@ -2,7 +2,7 @@ import SwiftDiagnostics
 import SwiftOperators
 @_spi(ExperimentalLanguageFeatures) import SwiftSyntax
 import SwiftSyntaxBuilder
-@_spi(ExperimentalLanguageFeature) import SwiftSyntaxMacros
+@_spi(ExperimentalLanguageFeatures) import SwiftSyntaxMacros
 
 /// Replace the label of the first element in the tuple with the given
 /// new label.
@@ -237,6 +237,15 @@ public class TupleMacro: ExpressionMacro {
     in context: some MacroExpansionContext
   ) -> ExprSyntax {
     return "(\(raw: macro.arguments.map { "\($0)" }.joined()))"
+  }
+}
+
+public class VoidExpressionMacro: ExpressionMacro {
+  public static func expansion(
+    of macro: some FreestandingMacroExpansionSyntax,
+    in context: some MacroExpansionContext
+  ) -> ExprSyntax {
+    return "()"
   }
 }
 
@@ -753,33 +762,158 @@ public struct AddArbitraryMembers: MemberMacro {
   }
 }
 
+private func extractCodeStringArgument(
+  _ arguments: LabeledExprListSyntax
+) throws -> String {
+  guard let firstElement = arguments.first,
+        let stringLiteral = firstElement.expression.as(StringLiteralExprSyntax.self) else {
+    throw CustomError.message("Macro requires a string literal")
+  }
+  return try stringLiteral.segments.map { segment in
+    switch segment {
+    case .stringSegment(let string):
+      return string.content.text
+    case .expressionSegment(_):
+      throw CustomError.message("Macro cannot handle string interpolation")
+    @unknown default:
+      fatalError()
+    }
+  }.joined(separator: "")
+}
+
 public struct MemberThatCallsCodeMacro: MemberMacro {
   public static func expansion(
     of node: AttributeSyntax,
     providingMembersOf decl: some DeclGroupSyntax,
     in context: some MacroExpansionContext
   ) throws -> [DeclSyntax] {
-    guard case let .argumentList(arguments) = node.arguments,
-          let firstElement = arguments.first,
-          let stringLiteral = firstElement.expression.as(StringLiteralExprSyntax.self) else {
+    guard case let .argumentList(arguments) = node.arguments else {
       throw CustomError.message("Macro requires a string literal")
     }
-
-    let codeString = try stringLiteral.segments.map { segment in
-      switch segment {
-      case .stringSegment(let string):
-        return string.content.text
-
-      case .expressionSegment(_):
-        throw CustomError.message("Macro cannot handle string interpolation")
-      }
-    }.joined(separator: "")
+    let codeString = try extractCodeStringArgument(arguments)
     return [
       """
       static var synthesizedMember: String {
         \(raw: codeString)
 
         return "hello"
+      }
+      """,
+    ]
+  }
+}
+
+public struct PeerMethodThatCallsCodeMacro: PeerMacro {
+  public static func expansion(
+    of node: AttributeSyntax,
+    providingPeersOf declaration: some DeclSyntaxProtocol,
+    in context: some MacroExpansionContext
+  ) throws -> [DeclSyntax] {
+    guard case let .argumentList(arguments) = node.arguments else {
+      throw CustomError.message("Macro requires a string literal")
+    }
+    let codeString = try extractCodeStringArgument(arguments)
+    return [
+      """
+      static func synthesizedPeer() {
+        \(raw: codeString)
+      }
+      """,
+    ]
+  }
+}
+
+public struct PeerFuncThatCallsCodeMacro: PeerMacro {
+  public static func expansion(
+    of node: AttributeSyntax,
+    providingPeersOf declaration: some DeclSyntaxProtocol,
+    in context: some MacroExpansionContext
+  ) throws -> [DeclSyntax] {
+    guard case let .argumentList(arguments) = node.arguments else {
+      throw CustomError.message("Macro requires a string literal")
+    }
+    let codeString = try extractCodeStringArgument(arguments)
+    return [
+      """
+      func synthesizedPeerFunc() {
+        \(raw: codeString)
+      }
+      """,
+    ]
+  }
+}
+
+public struct GetterThatCallsCodeMacro: AccessorMacro {
+  public static func expansion(
+    of node: AttributeSyntax,
+    providingAccessorsOf declaration: some DeclSyntaxProtocol,
+    in context: some MacroExpansionContext
+  ) throws -> [AccessorDeclSyntax] {
+    guard case let .argumentList(arguments) = node.arguments else {
+      throw CustomError.message("Macro requires a string literal")
+    }
+    let codeString = try extractCodeStringArgument(arguments)
+    return [
+      """
+      get {
+        \(raw: codeString)
+        fatalError()
+      }
+      """
+    ]
+  }
+}
+
+public struct BodyThatCallsCodeMacro: BodyMacro {
+  public static func expansion(
+    of node: AttributeSyntax,
+    providingBodyFor declaration: some DeclSyntaxProtocol & WithOptionalCodeBlockSyntax,
+    in context: some MacroExpansionContext
+  ) throws -> [CodeBlockItemSyntax] {
+    guard case let .argumentList(arguments) = node.arguments else {
+      throw CustomError.message("Macro requires a string literal")
+    }
+    let codeString = try extractCodeStringArgument(arguments)
+    return [
+      "\(raw: codeString)",
+    ]
+  }
+}
+
+public struct ExtensionMethodThatCallsCodeMacro: ExtensionMacro {
+  public static func expansion(
+    of node: AttributeSyntax,
+    attachedTo: some DeclGroupSyntax,
+    providingExtensionsOf type: some TypeSyntaxProtocol,
+    conformingTo protocols: [TypeSyntax],
+    in context: some MacroExpansionContext
+  ) throws -> [ExtensionDeclSyntax] {
+    guard case let .argumentList(arguments) = node.arguments else {
+      throw CustomError.message("Macro requires a string literal")
+    }
+    let codeString = try extractCodeStringArgument(arguments)
+    let ext: DeclSyntax =
+      """
+      extension \(type.trimmed) {
+        static func synthesizedExtensionMethod() {
+          \(raw: codeString)
+        }
+      }
+      """
+    return [ext.cast(ExtensionDeclSyntax.self)]
+  }
+}
+
+public struct FuncThatCallsCodeMacro: DeclarationMacro {
+  public static func expansion(
+    of node: some FreestandingMacroExpansionSyntax,
+    in context: some MacroExpansionContext
+  ) throws -> [DeclSyntax] {
+    let codeString = try extractCodeStringArgument(node.arguments)
+    return [
+      """
+      func synthesizedDecl() {
+        \(raw: codeString)
       }
       """,
     ]
@@ -988,6 +1122,9 @@ public struct AddAsyncMacro: PeerMacro {
 
       case .none:
         successReturnType = nil
+
+      @unknown default:
+        fatalError()
       }
     } else {
       successReturnType = returnType
@@ -1586,6 +1723,34 @@ public struct EmptyPeerMacro: PeerMacro {
   }
 }
 
+public struct EmptyExtensionMacro: ExtensionMacro {
+  public static func expansion(
+    of node: AttributeSyntax,
+    attachedTo declaration: some DeclGroupSyntax,
+    providingExtensionsOf type: some TypeSyntaxProtocol,
+    conformingTo protocols: [TypeSyntax],
+    in context: some MacroExpansionContext
+  ) throws -> [ExtensionDeclSyntax] {
+    return []
+  }
+}
+
+/// Adds a conditional conformance to the invertible protocol `Copyable`, i.e.
+/// `extension <T>: Copyable where T: Copyable {}`.
+public struct ConditionalCopyableMacro: ExtensionMacro {
+  public static func expansion(
+    of node: AttributeSyntax,
+    attachedTo declaration: some DeclGroupSyntax,
+    providingExtensionsOf type: some TypeSyntaxProtocol,
+    conformingTo protocols: [TypeSyntax],
+    in context: some MacroExpansionContext
+  ) throws -> [ExtensionDeclSyntax] {
+    let ext: DeclSyntax =
+      "extension \(type.trimmed): Copyable where T: Copyable {}"
+    return [ext.cast(ExtensionDeclSyntax.self)]
+  }
+}
+
 public struct EquatableMacro: ExtensionMacro {
   public static func expansion(
     of node: AttributeSyntax,
@@ -1680,6 +1845,35 @@ public struct ConformanceViaExtensionMacro: ExtensionMacro {
     let decl: DeclSyntax =
       """
       extension \(raw: type.trimmedDescription): MyProtocol {
+      }
+      """
+
+    return [
+      decl.cast(ExtensionDeclSyntax.self)
+    ]
+  }
+}
+
+/// Adds an extension that both conforms the type to `MyProtocol` and declares a
+/// nested `Cases` enum conforming to `Hashable`. Mirrors the shape of AppIntents'
+/// `@UnionValue`, which synthesizes a nested `<Enum>Cases` type. Used to test
+/// that the nested type's context descriptor is emitted into the same output
+/// module as its conformance records under multi-threaded WMO (rdar://185645710).
+public struct NestedCasesViaExtensionMacro: ExtensionMacro {
+  public static func expansion(
+    of node: AttributeSyntax,
+    attachedTo decl: some DeclGroupSyntax,
+    providingExtensionsOf type: some TypeSyntaxProtocol,
+    conformingTo protocols: [TypeSyntax],
+    in context: some MacroExpansionContext
+  ) throws -> [ExtensionDeclSyntax] {
+    let decl: DeclSyntax =
+      """
+      extension \(raw: type.trimmedDescription): MyProtocol {
+        public enum Cases: Swift.Hashable {
+          case a
+          case b
+        }
       }
       """
 
@@ -2042,7 +2236,7 @@ public struct DefineAnonymousTypesMacro: DeclarationMacro {
 
       results += ["""
 
-      struct \(context.makeUniqueName("name"))<T> where T == Equatable { // expect error: need 'any'
+      struct \(context.makeUniqueName("name"))<T> where T == Equatable { // expected-warning{{must be written 'any Hashable'}}
         #introduceTypeCheckingErrors // make sure we get nested errors
       }
       """]
@@ -2061,7 +2255,7 @@ public struct IntroduceTypeCheckingErrorsMacro: DeclarationMacro {
       """
 
       struct \(context.makeUniqueName("name")) {
-        struct \(context.makeUniqueName("name"))<T> where T == Hashable { // expect error: need 'any'
+        struct \(context.makeUniqueName("name"))<T> where T == Hashable { // expected-warning{{must be written 'any Hashable'}}
         }
       }
       """
@@ -2236,6 +2430,54 @@ public struct StaticFooFuncMacro: DeclarationMacro {
   }
 }
 
+public struct ProtocolRequirementMacro: DeclarationMacro {
+  public static func expansion(
+    of node: some FreestandingMacroExpansionSyntax,
+    in context: some MacroExpansionContext
+  ) throws -> [DeclSyntax] {
+    return [
+      "func macroRequirement() -> Int",
+    ]
+  }
+}
+
+public struct ProtocolAssociatedTypeMacro: DeclarationMacro {
+  public static func expansion(
+    of node: some FreestandingMacroExpansionSyntax,
+    in context: some MacroExpansionContext
+  ) throws -> [DeclSyntax] {
+    return [
+      "associatedtype MacroAssociatedType",
+      "func makeMacroAssociatedValue() -> MacroAssociatedType",
+    ]
+  }
+}
+
+public struct PeerProtocolRequirementMacro: PeerMacro {
+  public static func expansion(
+    of node: AttributeSyntax,
+    providingPeersOf declaration: some DeclSyntaxProtocol,
+    in context: some MacroExpansionContext
+  ) throws -> [DeclSyntax] {
+    return [
+      "func peerRequirement() -> Int",
+    ]
+  }
+}
+
+public struct MemberProtocolRequirementMacro: MemberMacro {
+  public static func expansion(
+    of node: AttributeSyntax,
+    providingMembersOf declaration: some DeclGroupSyntax,
+    conformingTo protocols: [TypeSyntax],
+    in context: some MacroExpansionContext
+  ) throws -> [DeclSyntax] {
+    return [
+      "func memberRequirement() -> Int",
+    ]
+  }
+}
+
 public struct SelfAlwaysEqualOperator: DeclarationMacro {
   public static func expansion(
     of node: some FreestandingMacroExpansionSyntax,
@@ -2392,6 +2634,26 @@ public struct ClosureCallerMacro: ExpressionMacro {
             #sourceLocation()
         })
         """#
+    }
+}
+
+/// Expands to a closure whose body is attributed by `#sourceLocation` to the
+/// line of the expansion, in the file named by the argument or, by default,
+/// in the file identified by the expansion's `#fileID`.
+public struct SourceLocationDirectiveMacro: ExpressionMacro {
+    public static func expansion(
+      of node: some FreestandingMacroExpansionSyntax,
+      in context: some MacroExpansionContext
+    ) -> ExprSyntax {
+        let location = context.location(of: node)!
+        let file = node.arguments.first?.expression ?? location.file
+        return """
+        {
+            #sourceLocation(file: \(file), line: \(location.line))
+            let unused = 1
+            #sourceLocation()
+        }()
+        """
     }
 }
 
@@ -2653,7 +2915,6 @@ extension FunctionParameterSyntax {
   }
 }
 
-@_spi(ExperimentalLanguageFeature)
 public struct RemoteBodyMacro: BodyMacro {
   public static func expansion(
     of node: AttributeSyntax,
@@ -2692,7 +2953,6 @@ public struct RemoteBodyMacro: BodyMacro {
   }
 }
 
-@_spi(ExperimentalLanguageFeature)
 public struct BodyMacroWithControlFlow: BodyMacro {
   public static func expansion(
     of node: AttributeSyntax,
@@ -2716,7 +2976,68 @@ struct ThrowCancellationMacro: BodyMacro {
   }
 }
 
-@_spi(ExperimentalLanguageFeature)
+struct EmptyBodyMacro: BodyMacro {
+  static func expansion(
+    of node: AttributeSyntax,
+    providingBodyFor declaration: some DeclSyntaxProtocol & WithOptionalCodeBlockSyntax,
+    in context: some MacroExpansionContext
+  ) throws -> [CodeBlockItemSyntax] {
+    []
+  }
+
+  static func expansion(
+    of node: AttributeSyntax,
+    providingBodyFor closure: ClosureExprSyntax,
+    in context: some MacroExpansionContext
+  ) throws -> [CodeBlockItemSyntax] {
+    []
+  }
+}
+
+public struct PrintBodyMacro: BodyMacro {
+  public static func expansion(
+    of node: AttributeSyntax,
+    providingBodyFor declaration: some DeclSyntaxProtocol & WithOptionalCodeBlockSyntax,
+    in context: some MacroExpansionContext
+  ) throws -> [CodeBlockItemSyntax] {
+    func nameFromContextNode(_ node: Syntax) -> String? {
+      if let varDecl = node.as(VariableDeclSyntax.self) {
+        return varDecl.bindings.first?.pattern.as(IdentifierPatternSyntax.self)?.identifier.text
+      }
+      if let binding = node.as(PatternBindingSyntax.self) {
+        return binding.pattern.as(IdentifierPatternSyntax.self)?.identifier.text
+      }
+      if let named = node.asProtocol(NamedDeclSyntax.self) {
+        return named.name.text
+      }
+      return nil
+    }
+
+    // Determine the declaration's own name component (for named decls like functions).
+    // For accessors, the name comes from the lexical context instead.
+    let ownName: String?
+    if let funcDecl = declaration.as(FunctionDeclSyntax.self) {
+      ownName = funcDecl.name.text
+    } else if let varDecl = declaration.as(VariableDeclSyntax.self) {
+      ownName = varDecl.bindings.first?.pattern.as(IdentifierPatternSyntax.self)?.identifier.text
+    } else {
+      ownName = nil
+    }
+
+    // Build the full dot-separated path from outermost to innermost context, then own name.
+    let contextNames = context.lexicalContext.compactMap { nameFromContextNode($0) }.reversed()
+    let allNames = Array(contextNames) + (ownName.map { [$0] } ?? [])
+    let name = allNames.isEmpty ? "unknown" : allNames.joined(separator: ".")
+
+    let originalBody = declaration.body.map { Array($0.statements) } ?? []
+    return [
+      "print(\"start body (from macro, \(raw: name))\")",
+      "defer { print(\"end body (from macro, \(raw: name))\") }",
+    ] + originalBody
+  }
+}
+
+@_spi(ExperimentalLanguageFeatures)
 public struct TracedPreambleMacro: PreambleMacro {
   public static func expansion(
     of node: AttributeSyntax,
@@ -2757,7 +3078,7 @@ public struct TracedPreambleMacro: PreambleMacro {
   }
 }
 
-@_spi(ExperimentalLanguageFeature)
+@_spi(ExperimentalLanguageFeatures)
 public struct LoggerMacro: PreambleMacro {
   public static func expansion(
     of node: AttributeSyntax,
@@ -2970,4 +3291,226 @@ public struct BigEndianAccessorMacro: AccessorMacro {
             """
         ]
     }
+}
+
+public struct CustomConditionCheckMacro: ExpressionMacro {
+  public static func expansion(
+    of node: some FreestandingMacroExpansionSyntax,
+    in context: some MacroExpansionContext
+  ) throws -> ExprSyntax {
+    guard let firstElement = node.arguments.first,
+          let stringLiteral = firstElement.expression
+      .as(StringLiteralExprSyntax.self),
+          stringLiteral.segments.count == 1,
+          case let .stringSegment(conditionName)? = stringLiteral.segments.first else {
+      throw CustomError.message("macro requires a string literal containing the name of a custom condition")
+    }
+
+    let isSet = try context.buildConfiguration?.isCustomConditionSet(name: conditionName.content.text) ?? false
+    return "\(literal: isSet)"
+  }
+}
+
+public enum BorrowMutateMacro: AccessorMacro {
+    public static func expansion(
+        of node: AttributeSyntax,
+        providingAccessorsOf declaration: some DeclSyntaxProtocol,
+        in context: some MacroExpansionContext
+    ) throws -> [AccessorDeclSyntax] {
+        [
+            "borrow { _x }",
+            "mutate { return &_x }",
+        ]
+    }
+}
+
+private func verbatimCode(_ args: LabeledExprListSyntax?) throws -> String {
+  guard let literal = args?.first?.expression.as(StringLiteralExprSyntax.self),
+        let value = literal.representedLiteralValue
+  else {
+    throw CustomError.message("Macro requires a string literal")
+  }
+  return value
+}
+
+private func verbatimCode(_ node: AttributeSyntax) throws -> String {
+  guard case let .argumentList(args) = node.arguments else {
+    throw CustomError.message("Macro requires a string literal")
+  }
+  return try verbatimCode(args)
+}
+
+public struct PeerThatEmitsCodeMacro: PeerMacro {
+  public static func expansion(
+    of node: AttributeSyntax,
+    providingPeersOf declaration: some DeclSyntaxProtocol,
+    in context: some MacroExpansionContext
+  ) throws -> [DeclSyntax] {
+    ["\(raw: try verbatimCode(node))"]
+  }
+}
+
+public struct MemberThatEmitsCodeMacro: MemberMacro {
+  public static func expansion(
+    of node: AttributeSyntax,
+    providingMembersOf declaration: some DeclGroupSyntax,
+    in context: some MacroExpansionContext
+  ) throws -> [DeclSyntax] {
+    ["\(raw: try verbatimCode(node))"]
+  }
+}
+
+public struct ExtensionThatEmitsCodeMacro: ExtensionMacro {
+  public static func expansion(
+    of node: AttributeSyntax,
+    attachedTo declaration: some DeclGroupSyntax,
+    providingExtensionsOf type: some TypeSyntaxProtocol,
+    conformingTo protocols: [TypeSyntax],
+    in context: some MacroExpansionContext
+  ) throws -> [ExtensionDeclSyntax] {
+    let ext: DeclSyntax = "extension \(type) { \(raw: try verbatimCode(node)) }"
+    return [ext.cast(ExtensionDeclSyntax.self)]
+  }
+}
+
+public struct DeclarationThatEmitsCodeMacro: DeclarationMacro {
+  public static func expansion(
+    of node: some FreestandingMacroExpansionSyntax,
+    in context: some MacroExpansionContext
+  ) throws -> [DeclSyntax] {
+    ["\(raw: try verbatimCode(node.arguments))"]
+  }
+}
+
+public struct AccessorThatEmitsCodeMacro: AccessorMacro {
+  public static func expansion(
+    of node: AttributeSyntax,
+    providingAccessorsOf declaration: some DeclSyntaxProtocol,
+    in context: some MacroExpansionContext
+  ) throws -> [AccessorDeclSyntax] {
+    ["\(raw: try verbatimCode(node))"]
+  }
+}
+
+public struct ExpressionThatEmitsCodeMacro: ExpressionMacro {
+  public static func expansion(
+    of node: some FreestandingMacroExpansionSyntax,
+    in context: some MacroExpansionContext
+  ) throws -> ExprSyntax {
+    "\(raw: try verbatimCode(node.arguments))"
+  }
+}
+
+public struct CodeItemThatEmitsCodeMacro: CodeItemMacro {
+  public static func expansion(
+    of node: some FreestandingMacroExpansionSyntax,
+    in context: some MacroExpansionContext
+  ) throws -> [CodeBlockItemSyntax] {
+    ["\(raw: try verbatimCode(node.arguments))"]
+  }
+}
+
+public struct MemberAttributeThatAddsPeerMacro: MemberAttributeMacro {
+  public static func expansion(
+    of node: AttributeSyntax,
+    attachedTo declaration: some DeclGroupSyntax,
+    providingAttributesFor member: some DeclSyntaxProtocol,
+    in context: some MacroExpansionContext
+  ) throws -> [AttributeSyntax] {
+    guard member.is(FunctionDeclSyntax.self) else { return [] }
+    return ["@PeerThatEmitsCode(\(literal: try verbatimCode(node)))"]
+  }
+}
+
+/// Extension macro that declares a nested type with an extension macro
+/// conformance on it.
+public struct NestedConformingExtensionMacro: ExtensionMacro {
+  public static func expansion(
+    of node: AttributeSyntax,
+    attachedTo declaration: some DeclGroupSyntax,
+    providingExtensionsOf type: some TypeSyntaxProtocol,
+    conformingTo protocols: [TypeSyntax],
+    in context: some MacroExpansionContext
+  ) throws -> [ExtensionDeclSyntax] {
+    let ext: DeclSyntax = """
+      extension \(type.trimmed) {
+        @AddMyProtocol public struct Nested {}
+      }
+      """
+    return [ext.cast(ExtensionDeclSyntax.self)]
+  }
+}
+
+// Extension macro conformance on a member macro.
+public struct ConformingMemberStructMacro: MemberMacro {
+  public static func expansion(
+    of node: AttributeSyntax,
+    providingMembersOf decl: some DeclGroupSyntax,
+    in context: some MacroExpansionContext
+  ) throws -> [DeclSyntax] {
+    return ["@AddMyProtocol public struct Generated {}"]
+  }
+}
+
+/// Peer macro with nested type.
+public struct PeerStructMacro: PeerMacro {
+  public static func expansion(
+    of node: AttributeSyntax,
+    providingPeersOf declaration: some DeclSyntaxProtocol,
+    in context: some MacroExpansionContext
+  ) throws -> [DeclSyntax] {
+    return ["""
+      public struct MacroPeer {
+        public struct Nested {}
+      }
+      """]
+  }
+}
+
+// Peer macro with conformance on extension macro.
+public struct ConformingPeerStructMacro: PeerMacro {
+  public static func expansion(
+    of node: AttributeSyntax,
+    providingPeersOf declaration: some DeclSyntaxProtocol,
+    in context: some MacroExpansionContext
+  ) throws -> [DeclSyntax] {
+    return ["@AddMyProtocol public struct ConformingPeer {}"]
+  }
+}
+
+/// Extension macro that itself has a peer.
+public struct PeeredExtensionMacro: ExtensionMacro {
+  public static func expansion(
+    of node: AttributeSyntax,
+    attachedTo declaration: some DeclGroupSyntax,
+    providingExtensionsOf type: some TypeSyntaxProtocol,
+    conformingTo protocols: [TypeSyntax],
+    in context: some MacroExpansionContext
+  ) throws -> [ExtensionDeclSyntax] {
+    let ext: DeclSyntax = """
+      @AddPeerStruct extension \(type.trimmed) {
+        public func extMember() {}
+      }
+      """
+    return [ext.cast(ExtensionDeclSyntax.self)]
+  }
+}
+
+/// Extension macro that has a conformance and regular members.
+public struct ExtensionWithMembersMacro: ExtensionMacro {
+  public static func expansion(
+    of node: AttributeSyntax,
+    attachedTo declaration: some DeclGroupSyntax,
+    providingExtensionsOf type: some TypeSyntaxProtocol,
+    conformingTo protocols: [TypeSyntax],
+    in context: some MacroExpansionContext
+  ) throws -> [ExtensionDeclSyntax] {
+    let ext: DeclSyntax = """
+      extension \(type.trimmed): MyProtocol {
+        public func macroAddedFunc() {}
+        public struct MacroAddedNested {}
+      }
+      """
+    return [ext.cast(ExtensionDeclSyntax.self)]
+  }
 }

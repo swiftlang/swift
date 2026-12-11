@@ -23,6 +23,13 @@ extension TypeProperties {
   public func loweredType(in function: Function, maximallyAbstracted: Bool = false) -> Type {
     function.bridged.getLoweredType(rawType.bridged, maximallyAbstracted).type.objectType
   }
+
+  // Lowers the AST type to a SIL type - in a specific function.
+  // In contrast to `loweredType`, this takes `AbstractionPattern` constructed from `function`'s
+  // `SubstGenericSignature` into account when getting the lowered type.
+  public func loweredTypeWithAbstractionPattern(in function: Function) -> Type {
+    function.bridged.getLoweredTypeWithAbstractionPattern(rawType.canonical.bridged).type
+  }
 }
 
 extension CanonicalType {
@@ -36,6 +43,12 @@ extension CanonicalType {
     precondition(isBox)
     return BoxFieldsArray(boxType: self, function: function)
   }
+
+  public func isTrivial(in function: Function) -> Bool {
+    let t = hasTypeParameter ? function.mapTypeIntoEnvironment(rawType).canonical
+                             : self
+    return t.loweredType(in: function).isTrivial(in: function)
+  }
 }
 
 extension Decl {
@@ -45,6 +58,18 @@ extension Decl {
 extension NominalTypeDecl {
   public func isResilient(in function: Function) -> Bool {
     function.bridged.isResilientNominalDecl(bridged)
+  }
+}
+
+extension EnumDecl {
+  /// True if all cases of this enum are known in `function`, i.e. it cannot gain cases in a future
+  /// version of its module.
+  public func isEffectivelyExhaustive(in function: Function) -> Bool {
+    function.bridged.isEffectivelyExhaustiveEnumDecl(bridged)
+  }
+
+  public func gettingPayloadAddressIsDestructive(in function: Function) -> Bool {
+    function.bridged.isDestructiveEnumDecl(bridged)
   }
 }
 
@@ -68,6 +93,13 @@ extension SubstitutionMap {
   public func getMethodSubstitutions(for method: Function, selfType: CanonicalType? = nil) -> SubstitutionMap {
     return SubstitutionMap(bridged: method.bridged.getMethodSubstitutions(bridged,
                                                                           selfType?.bridged ?? BridgedCanType()))
+  }
+
+  /// Returns true if at least one replacement type of this substitution map (partially)
+  /// contains the corresponding replacement type of `other`.
+  /// Both substitution maps must have the same generic signature.
+  public func isGrowing(comparedTo other: SubstitutionMap) -> Bool {
+    return SubstitutionMap_isGrowing(bridged, other.bridged)
   }
 }
 

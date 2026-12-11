@@ -58,7 +58,9 @@
 #include "swift/AST/GenericParamList.h"
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/PrettyStackTrace.h"
+#include "swift/AST/YieldList.h"
 #include "swift/Basic/Assertions.h"
+
 using namespace swift;
 
 void ASTWalker::anchor() {}
@@ -136,6 +138,11 @@ class Traversal : public ASTVisitor<Traversal, Expr*, Stmt*,
     return inherited::visit(PL);
   }
 
+  [[nodiscard]]
+  bool visit(YieldList *YL) {
+    return inherited::visit(YL);
+  }
+
   //===--------------------------------------------------------------------===//
   //                                 Decls
   //===--------------------------------------------------------------------===//
@@ -201,7 +208,7 @@ class Traversal : public ASTVisitor<Traversal, Expr*, Stmt*,
     return false;
   }
 
-  bool visitUsingDecl(UsingDecl *UD) {
+  bool visitFileDefaultDecl(FileDefaultDecl *FDD) {
     return false;
   }
 
@@ -447,6 +454,10 @@ class Traversal : public ASTVisitor<Traversal, Expr*, Stmt*,
     return false;
   }
 
+  bool visitHiddenTypeLayoutInfoDecl(HiddenTypeLayoutInfoDecl *D) {
+    return false;
+  }
+
   bool visitMacroDecl(MacroDecl *MD) {
     bool WalkGenerics = visitGenericParamListIfNeeded(MD);
 
@@ -511,12 +522,12 @@ class Traversal : public ASTVisitor<Traversal, Expr*, Stmt*,
       MED->forEachExpandedNode([&](ASTNode expandedNode) {
         if (alreadyFailed) return;
 
-        if (auto *expr = expandedNode.dyn_cast<Expr *>()) {
+        if (auto *expr = dyn_cast<Expr *>(expandedNode)) {
           alreadyFailed = doIt(expr) == nullptr;
-        } else if (auto *stmt = expandedNode.dyn_cast<Stmt *>()) {
+        } else if (auto *stmt = dyn_cast<Stmt *>(expandedNode)) {
           alreadyFailed = doIt(stmt) == nullptr;
         } else {
-          auto decl = expandedNode.get<Decl *>();
+          auto decl = cast<Decl *>(expandedNode);
           if (!isa<VarDecl>(decl))
             alreadyFailed = doIt(decl);
         }
@@ -547,17 +558,30 @@ class Traversal : public ASTVisitor<Traversal, Expr*, Stmt*,
     }
 
     if (auto *FD = dyn_cast<FuncDecl>(AFD)) {
-      if (!isa<AccessorDecl>(FD))
+      if (auto *YL = AFD->getYields())
+        if (visit(YL))
+          return true;
+
+      if (!isa<AccessorDecl>(FD)) {
         if (auto *const TyR = FD->getResultTypeRepr())
           if (doIt(TyR))
             return true;
+      }
     }
 
     // Visit trailing requirements
     if (WalkGenerics && visitTrailingRequirements(AFD))
       return true;
 
-    if (AFD->getBody(/*canSynthesize=*/false)) {
+    // If we're not walking macro expansions, avoid walking into a body if it
+    // was expanded from a macro. Same goes if we've been asked not to walk
+    // skipped bodies.
+    auto SkipBody = !Walker.shouldWalkMacroArgumentsAndExpansion().second &&
+                    AFD->isBodyMacroExpanded();
+    if (!Walker.shouldWalkIntoSkippedBodies() && AFD->isBodySkipped())
+      SkipBody = true;
+
+    if (!SkipBody && AFD->getBody(/*canSynthesize=*/false)) {
       AbstractFunctionDecl::BodyKind PreservedKind = AFD->getBodyKind();
       if (BraceStmt *S = cast_or_null<BraceStmt>(doIt(AFD->getBody())))
         AFD->setBody(S, PreservedKind);
@@ -583,10 +607,9 @@ class Traversal : public ASTVisitor<Traversal, Expr*, Stmt*,
         return true;
     }
 
-    if (auto *rawLiteralExpr = ED->getRawValueUnchecked()) {
-      if (Expr *newRawExpr = doIt(rawLiteralExpr)) {
-        auto *newLiteralRawExpr = cast<LiteralExpr>(newRawExpr);
-        ED->setRawValueExpr(newLiteralRawExpr);
+    if (auto *rawExpr = ED->getRawValueUnchecked()) {
+      if (Expr *newRawExpr = doIt(rawExpr)) {
+        ED->setRawValueExpr(newRawExpr);
       } else {
         return true;
       }
@@ -598,24 +621,15 @@ class Traversal : public ASTVisitor<Traversal, Expr*, Stmt*,
   //                                  Exprs
   //===--------------------------------------------------------------------===//
 
-  // A macro for handling the "semantic expressions" that are common
-  // on sugared expression nodes like string interpolation.  The
-  // semantic expression is set up by type-checking to include all the
-  // other children as sub-expressions, so if it exists, we should
-  // just bypass the rest of the visitation.
-#define HANDLE_SEMANTIC_EXPR(NODE)                         \
-  do {                                                     \
-    if (Expr *_semanticExpr = NODE->getSemanticExpr()) {   \
-      if ((_semanticExpr = doIt(_semanticExpr))) {         \
-        NODE->setSemanticExpr(_semanticExpr);              \
-      } else {                                             \
-        return nullptr;                                    \
-      }                                                    \
-      return NODE;                                         \
-    }                                                      \
-  } while (false)
-
-  Expr *visitErrorExpr(ErrorExpr *E) { return E; }
+  Expr *visitErrorExpr(ErrorExpr *E) {
+    if (auto *origExpr = E->getOriginalExpr()) {
+      auto *newOrigExpr = doIt(origExpr);
+      if (!newOrigExpr)
+        return nullptr;
+      E->setOriginalExpr(newOrigExpr);
+    }
+    return E;
+  }
   Expr *visitCodeCompletionExpr(CodeCompletionExpr *E) {
     if (Expr *baseExpr = E->getBase()) {
       Expr *newBaseExpr = doIt(baseExpr);
@@ -1258,7 +1272,6 @@ class Traversal : public ASTVisitor<Traversal, Expr*, Stmt*,
   }
   
   Expr *visitEditorPlaceholderExpr(EditorPlaceholderExpr *E) {
-    HANDLE_SEMANTIC_EXPR(E);
     return E;
   }
 
@@ -1376,6 +1389,16 @@ class Traversal : public ASTVisitor<Traversal, Expr*, Stmt*,
   Expr *visitKeyPathDotExpr(KeyPathDotExpr *E) { return E; }
 
   Expr *visitSingleValueStmtExpr(SingleValueStmtExpr *E) {
+    if (auto preamble = E->getForExpressionPreamble()) {
+      if (doIt(preamble->ForAccumulatorDecl)) {
+        return nullptr;
+      }
+
+      if (doIt(preamble->ForAccumulatorBinding)) {
+        return nullptr;
+      }
+    }
+
     if (auto *S = doIt(E->getStmt())) {
       E->setStmt(S);
     } else {
@@ -1461,6 +1484,10 @@ class Traversal : public ASTVisitor<Traversal, Expr*, Stmt*,
   }
 
   Expr *visitTypeValueExpr(TypeValueExpr *E) {
+    if (auto *TR = E->getRepr()) {
+      if (doIt(TR))
+        return nullptr;
+    }
     return E;
   }
 
@@ -1563,6 +1590,20 @@ class Traversal : public ASTVisitor<Traversal, Expr*, Stmt*,
         [&]() { return Walker.walkToParameterListPost(PL); });
   }
 
+  [[nodiscard]]
+  bool visitYieldList(YieldList *YL) {
+    return traverse(
+        Walker.walkToYieldListPre(YL),
+        [&]() {
+          for (auto &Y : *YL) {
+            if (doIt(&Y))
+              return true;
+          }
+          return false;
+        },
+        [&]() { return Walker.walkToYieldListPost(YL); });
+  }
+
 public:
   Traversal(ASTWalker &walker) : Walker(walker) {}
 
@@ -1584,8 +1625,18 @@ public:
   
   bool shouldSkip(Decl *D) {
     if (!Walker.shouldWalkMacroArgumentsAndExpansion().second &&
-        Walker.isDeclInMacroExpansion(D) && !Walker.Parent.isNull())
-      return true;
+        !Walker.Parent.isNull()) {
+      if (Walker.isDeclInMacroExpansion(D))
+        return true;
+
+      // Legacy traversal presents accessors as peers of their storage.
+      // Preserve the storage's macro expansion boundary when deciding whether
+      // to walk them.
+      if (Walker.shouldWalkAccessorsTheOldWay())
+        if (auto *accessor = dyn_cast<AccessorDecl>(D))
+          if (Walker.isDeclInMacroExpansion(accessor->getStorage()))
+            return true;
+    }
 
     if (auto *VD = dyn_cast<VarDecl>(D)) {
       // VarDecls are walked via their NamedPattern, ignore them if we encounter
@@ -1663,6 +1714,19 @@ public:
       }
     }
     return false;
+  }
+
+  [[nodiscard]]
+  bool doIt(Yield *Y) {
+    return traverse(
+        Walker.walkToYieldPre(Y),
+        [&]() {
+          if (Y->getTypeRepr())
+            if (doIt(Y->getTypeRepr()))
+              return true;
+          return false;
+        },
+        [&]() { return Walker.walkToYieldPost(Y); });
   }
 
 private:
@@ -1886,9 +1950,14 @@ Stmt *Traversal::visitPoundAssertStmt(PoundAssertStmt *S) {
   return S;
 }
 
+Stmt *Traversal::visitOpaqueStmt(OpaqueStmt *OS) {
+  // We do not want to visit it.
+  return OS;
+}
+
 Stmt *Traversal::visitBraceStmt(BraceStmt *BS) {
   for (auto &Elem : BS->getElements()) {
-    if (auto *SubExpr = Elem.dyn_cast<Expr*>()) {
+    if (auto *SubExpr = dyn_cast<Expr *>(Elem)) {
       if (Expr *E2 = doIt(SubExpr))
         Elem = E2;
       else
@@ -1896,7 +1965,7 @@ Stmt *Traversal::visitBraceStmt(BraceStmt *BS) {
       continue;
     }
 
-    if (auto *S = Elem.dyn_cast<Stmt*>()) {
+    if (auto *S = dyn_cast<Stmt *>(Elem)) {
       if (Stmt *S2 = doIt(S))
         Elem = S2;
       else
@@ -1904,7 +1973,7 @@ Stmt *Traversal::visitBraceStmt(BraceStmt *BS) {
       continue;
     }
 
-    auto *D = Elem.get<Decl*>();
+    auto *D = cast<Decl *>(Elem);
     if (doIt(D))
       return nullptr;
 
@@ -2056,28 +2125,11 @@ Stmt *Traversal::visitForEachStmt(ForEachStmt *S) {
       return nullptr;
   }
 
-  // The iterator decl is built directly on top of the sequence
-  // expression, so don't visit both.
-  //
-  // If for-in is already type-checked, the type-checked version
-  // of the sequence is going to be visited as part of `iteratorVar`.
-  if (auto IteratorVar = S->getIteratorVar()) {
-    if (doIt(IteratorVar))
+  if (Expr *Sequence = S->getSequence()) {
+    if ((Sequence = doIt(Sequence)))
+      S->setSequence(Sequence);
+    else
       return nullptr;
-
-    if (auto NextCall = S->getNextCall()) {
-      if ((NextCall = doIt(NextCall)))
-        S->setNextCall(NextCall);
-      else
-        return nullptr;
-    }
-  } else {
-    if (Expr *Sequence = S->getParsedSequence()) {
-      if ((Sequence = doIt(Sequence)))
-        S->setParsedSequence(Sequence);
-      else
-        return nullptr;
-    }
   }
 
   if (Expr *Where = S->getWhere()) {
@@ -2087,18 +2139,20 @@ Stmt *Traversal::visitForEachStmt(ForEachStmt *S) {
       return nullptr;
   }
 
-  if (auto IteratorNext = S->getConvertElementExpr()) {
-    if ((IteratorNext = doIt(IteratorNext)))
-      S->setConvertElementExpr(IteratorNext);
-    else
-      return nullptr;
-  }
-
   if (Stmt *Body = S->getBody()) {
     if ((Body = doIt(Body)))
       S->setBody(cast<BraceStmt>(Body));
     else
       return nullptr;
+  }
+
+  if (Walker.shouldWalkIntoForEachDesugaredStmt()) {
+    if (Stmt *Desugared = S->getCachedDesugaredStmt()) {
+      if ((Desugared = doIt(Desugared)))
+        S->setDesugaredStmt(cast<BraceStmt>(Desugared));
+      else
+        return nullptr;
+    }
   }
 
   return S;
@@ -2232,6 +2286,8 @@ Pattern *Traversal::visitExprPattern(ExprPattern *P) {
   return nullptr;
 }
 
+Pattern *Traversal::visitOpaquePattern(OpaquePattern *P) { return P; }
+
 Pattern *Traversal::visitBindingPattern(BindingPattern *P) {
   if (Pattern *newSub = doIt(P->getSubPattern())) {
     P->setSubPattern(newSub);
@@ -2254,13 +2310,19 @@ Pattern *Traversal::visitBoolPattern(BoolPattern *P) {
 
 #pragma mark Type representation traversal
 bool Traversal::visitErrorTypeRepr(ErrorTypeRepr *T) {
+  if (auto *originalExpr = T->getOriginalExpr()) {
+    auto *newExpr = doIt(originalExpr);
+    if (!newExpr)
+      return true;
+    T->setOriginalExpr(newExpr);
+  }
   return false;
 }
 
 bool Traversal::visitAttributedTypeRepr(AttributedTypeRepr *T) {
   if (Walker.shouldWalkIntoCustomAttrs()) {
     for (auto attr : T->getAttrs()) {
-      auto *CA = attr.dyn_cast<CustomAttr *>();
+      auto *CA = dyn_cast<CustomAttr *>(attr);
       if (!CA)
         continue;
       if (visitCustomAttr(CA))
@@ -2373,7 +2435,7 @@ bool Traversal::visitSendingTypeRepr(SendingTypeRepr *T) {
   return doIt(T->getBase());
 }
 
-bool Traversal::visitCallerIsolatedTypeRepr(CallerIsolatedTypeRepr *T) {
+bool Traversal::visitNonisolatedNonsendingTypeRepr(NonisolatedNonsendingTypeRepr *T) {
   return doIt(T->getBase());
 }
 
@@ -2387,10 +2449,6 @@ bool Traversal::visitConstValueTypeRepr(ConstValueTypeRepr *T) {
 
 bool Traversal::visitOpaqueReturnTypeRepr(OpaqueReturnTypeRepr *T) {
   return doIt(T->getConstraint());
-}
-
-bool Traversal::visitNamedOpaqueReturnTypeRepr(NamedOpaqueReturnTypeRepr *T) {
-  return doIt(T->getBase());
 }
 
 bool Traversal::visitExistentialTypeRepr(ExistentialTypeRepr *T) {
@@ -2429,8 +2487,23 @@ bool Traversal::visitLifetimeDependentTypeRepr(LifetimeDependentTypeRepr *T) {
   return doIt(T->getBase());
 }
 
-bool Traversal::visitIntegerTypeRepr(IntegerTypeRepr *T) {
-  return false;
+bool Traversal::visitYieldTypeRepr(YieldTypeRepr *T) {
+  return doIt(T->getBase());
+}
+
+bool Traversal::visitGenericArgumentExprTypeRepr(
+    GenericArgumentExprTypeRepr *T) {
+  if (!Walker.shouldWalkIntoGenericArgumentExprTypeRepr())
+    return false; // Don't walk the inner expression; it will be type-checked
+                  // independently by `resolveGenericArgumentExprTypeRepr`
+
+  auto *argExpr = T->getArgExpr();
+  if (!argExpr)
+    argExpr = T->getOriginalArgExpr();
+  if (!argExpr)
+    return false;
+
+  return doIt(argExpr) == nullptr;
 }
 
 Expr *Expr::walk(ASTWalker &walker) {

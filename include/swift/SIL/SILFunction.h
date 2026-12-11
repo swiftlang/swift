@@ -34,14 +34,19 @@
 namespace swift {
 
 class ASTContext;
+class ActorIsolation;
+enum class CodeGenerationModel: uint8_t;
 class SILInstruction;
 class SILModule;
+enum class SILStage : uint8_t;
 class SILFunctionBuilder;
 class SILProfiler;
 class BasicBlockBitfield;
 class NodeBitfield;
 class OperandBitfield;
 class CalleeCache;
+class DominanceInfo;
+class SILTypeProperties;
 class SILUndef;
 
 namespace Lowering {
@@ -51,13 +56,15 @@ class AbstractionPattern;
 
 enum IsBare_t { IsNotBare, IsBare };
 enum IsTransparent_t { IsNotTransparent, IsTransparent };
-enum Inline_t { InlineDefault, NoInline, AlwaysInline };
+enum Inline_t { InlineDefault, NoInline, HeuristicAlwaysInline, AlwaysInline };
 enum IsThunk_t {
   IsNotThunk,
   IsThunk,
   IsReabstractionThunk,
   IsSignatureOptimizedThunk,
   IsBackDeployedThunk,
+  IsDistributedThunk,
+  IsDistributedProxyAdapterThunk,
 };
 enum IsDynamicallyReplaceable_t {
   IsNotDynamic,
@@ -92,7 +99,8 @@ enum class PerformanceConstraints : uint8_t {
   NoLocks = 2,
   NoRuntime = 3,
   NoExistentials = 4,
-  NoObjCBridging = 5
+  NoObjCBridging = 5,
+  ManualOwnership = 6,
 };
 
 class SILSpecializeAttr final {
@@ -110,10 +118,17 @@ public:
   create(SILModule &M, GenericSignature specializedSignature,
          ArrayRef<Type> typeErasedParams, bool exported,
          SpecializationKind kind, SILFunction *target, Identifier spiGroup,
-         const ModuleDecl *spiModule, AvailabilityRange availability);
+         const ModuleDecl *spiModule, AvailabilityRange availability,
+         bool isSpecializedSpelling = false);
 
   bool isExported() const {
     return exported;
+  }
+
+  /// Whether this attribute was written as `@specialized` rather than
+  /// `@_specialize`.
+  bool isSpecializedSpelling() const {
+    return specializedSpelling;
   }
 
   bool isFullSpecialization() const {
@@ -152,6 +167,8 @@ public:
     return spiGroup;
   }
 
+  /// The module where the attribute is written, whether or not it has an SPI
+  /// group.
   const ModuleDecl *getSPIModule() const {
     return spiModule;
   }
@@ -165,6 +182,7 @@ public:
 private:
   SpecializationKind kind;
   bool exported;
+  bool specializedSpelling = false;
   GenericSignature specializedSignature;
   GenericSignature unerasedSpecializedSignature;
   llvm::SmallVector<Type, 2> typeErasedParams;
@@ -234,6 +252,8 @@ private:
 
   /// The lowered type of the function.
   CanSILFunctionType LoweredType;
+
+  CanSILFunctionType LoweredTypeInContext;
 
   /// The context archetypes of the function.
   GenericEnvironment *GenericEnv = nullptr;
@@ -316,8 +336,16 @@ private:
   /// The function's remaining set of specialize attributes.
   std::vector<SILSpecializeAttr*> SpecializeAttrSet;
 
-  /// Name of a section if @_section attribute was used, otherwise empty.
+  /// The name that this function should have when it is lowered to LLVM IR.
+  ///
+  /// If empty, use the SIL function's name directly.
+  StringRef AsmName;
+
+  /// Name of a section if @section attribute was used, otherwise empty.
   StringRef Section;
+
+  /// The target string from @_target.
+  StringRef TargetFeatures;
 
   /// Name of a Wasm export if @_expose(wasm) attribute was used, otherwise
   /// empty.
@@ -350,8 +378,24 @@ private:
   /// block indices.
   unsigned BlockListChangeIdx = 0;
 
+  /// An upper bound (exclusive) on the block numbers currently handed out via
+  /// SILBasicBlock::getNumber(). This is reset to size() by renumberBlocks()
+  /// and bumped by assignFreshBlockNumber() so that blocks created after a
+  /// renumbering (e.g. by critical-edge splitting) can be numbered uniquely
+  /// without invalidating an already-computed dominator tree or loop info.
+  unsigned NextBlockNumber = 0;
+
+  /// The block-numbering epoch (see getBlockNumberEpoch()). Bumped only when
+  /// existing block numbers are reassigned by renumberBlocks(). Assigning a
+  /// fresh number to a brand-new block does not change it, so generic graph
+  /// algorithms indexed by block number (dominator trees, loop info) stay valid
+  /// across block insertions. This is distinct from BlockListChangeIdx, which
+  /// tracks BasicBlockData validity and changes when the Data-vector indices
+  /// are reassigned.
+  unsigned BlockNumberEpoch = 0;
+
   /// The isolation of this function.
-  std::optional<ActorIsolation> actorIsolation;
+  ActorIsolation actorIsolation;
 
   /// The function's bare attribute. Bare means that the function is SIL-only
   /// and does not require debug info.
@@ -387,12 +431,17 @@ private:
   /// would indicate.
   unsigned HasCReferences : 1;
 
-  /// Whether attribute @_used was present
+  /// Whether attribute @used was present
   unsigned MarkedAsUsed : 1;
 
   /// Whether cross-module references to this function should always use weak
   /// linking.
   unsigned IsAlwaysWeakImported : 1;
+
+  /// The code generation model used for this particular function. This is
+  /// zero in the case where it's using the default model, or 1 + the
+  /// CodeGenerationModel otherwise.
+  unsigned CodeGenModel : 2;
 
   /// Whether the implementation can be dynamically replaced.
   unsigned IsDynamicReplaceable : 1;
@@ -443,6 +492,9 @@ private:
   /// that it may have unboxed capture (i.e. @inout_aliasable parameters).
   unsigned IsWithoutActuallyEscapingThunk : 1;
 
+  /// See isClosure().
+  unsigned IsClosure : 1;
+
   /// If != OptimizationMode::NotSet, the optimization mode specified with an
   /// function attribute.
   unsigned OptMode : NumOptimizationModeBits;
@@ -469,6 +521,33 @@ private:
   /// within a module by the MandatoryOptimizations pass.
   unsigned IsPerformanceConstraint : 1;
 
+  unsigned NeedBreakInfiniteLoops : 1;
+  unsigned NeedCompleteLifetimes : 1;
+
+  /// Set by mandatory generic specialization if specializations of this
+  /// generic function form an infinitely growing loop.
+  /// Note that this flag is not serialized.
+  unsigned HasInfiniteSpecializationLoop : 1;
+
+  /// Set when this function's body is in lowered-address form before its stage
+  /// says so. See the rule in the SILFunction constructor.
+  unsigned HasLoweredAddresses : 1;
+  
+  /// Set when this function gives trivial values explicit ownership.
+  unsigned HasOwnershipForTrivialValues : 1;
+
+  /// Set while value lifetimes (inits, destroys, assigns) are undetermined.
+  /// Relaxes the SILVerifier. This flag is cleared by LifetimeResolution.
+  unsigned HasUnresolvedLifetimes : 1;
+
+  static constexpr unsigned NumFunctionStageBits = 2;
+
+  /// This function's pipeline stage. Seeded at creation to the module's stage
+  /// floor and raised with it by SILModule::commitStage, so a live function is
+  /// never below the floor. It may be ahead of the floor. An erased (zombie)
+  /// function is not raised and can fall behind.
+  unsigned FunctionStage : NumFunctionStageBits;
+
   static void
   validateSubclassScope(SubclassScope scope, IsThunk_t isThunk,
                         const GenericSpecializationInformation *genericInfo) {
@@ -486,6 +565,8 @@ private:
     case IsThunk:
     case IsReabstractionThunk:
     case IsBackDeployedThunk:
+    case IsDistributedThunk:
+    case IsDistributedProxyAdapterThunk:
       thunkCanHaveSubclassScope = false;
       break;
     }
@@ -498,12 +579,12 @@ private:
   }
 
   SILFunction(SILModule &module, SILLinkage linkage, StringRef mangledName,
-              CanSILFunctionType loweredType, GenericEnvironment *genericEnv,
-              IsBare_t isBareSILFunction, IsTransparent_t isTrans,
-              SerializedKind_t serializedKind, ProfileCounter entryCount,
-              IsThunk_t isThunk, SubclassScope classSubclassScope,
-              Inline_t inlineStrategy, EffectsKind E,
-              const SILDebugScope *debugScope,
+              CanSILFunctionType loweredType, ActorIsolation isolation,
+              GenericEnvironment *genericEnv, IsBare_t isBareSILFunction,
+              IsTransparent_t isTrans, SerializedKind_t serializedKind,
+              ProfileCounter entryCount, IsThunk_t isThunk,
+              SubclassScope classSubclassScope, Inline_t inlineStrategy,
+              EffectsKind E, const SILDebugScope *debugScope,
               IsDynamicallyReplaceable_t isDynamic,
               IsExactSelfClass_t isExactSelfClass,
               IsDistributed_t isDistributed,
@@ -511,11 +592,11 @@ private:
 
   static SILFunction *
   create(SILModule &M, SILLinkage linkage, StringRef name,
-         CanSILFunctionType loweredType, GenericEnvironment *genericEnv,
-         std::optional<SILLocation> loc, IsBare_t isBareSILFunction,
-         IsTransparent_t isTrans, SerializedKind_t serializedKind,
-         ProfileCounter entryCount, IsDynamicallyReplaceable_t isDynamic,
-         IsDistributed_t isDistributed,
+         CanSILFunctionType loweredType, ActorIsolation isolation,
+         GenericEnvironment *genericEnv, std::optional<SILLocation> loc,
+         IsBare_t isBareSILFunction, IsTransparent_t isTrans,
+         SerializedKind_t serializedKind, ProfileCounter entryCount,
+         IsDynamicallyReplaceable_t isDynamic, IsDistributed_t isDistributed,
          IsRuntimeAccessible_t isRuntimeAccessible,
          IsExactSelfClass_t isExactSelfClass, IsThunk_t isThunk = IsNotThunk,
          SubclassScope classSubclassScope = SubclassScope::NotApplicable,
@@ -525,11 +606,12 @@ private:
          const SILDebugScope *DebugScope = nullptr);
 
   void init(SILLinkage Linkage, StringRef Name, CanSILFunctionType LoweredType,
-            GenericEnvironment *genericEnv, IsBare_t isBareSILFunction,
-            IsTransparent_t isTrans, SerializedKind_t serializedKind,
-            ProfileCounter entryCount, IsThunk_t isThunk,
-            SubclassScope classSubclassScope, Inline_t inlineStrategy,
-            EffectsKind E, const SILDebugScope *DebugScope,
+            ActorIsolation isolation, GenericEnvironment *genericEnv,
+            IsBare_t isBareSILFunction, IsTransparent_t isTrans,
+            SerializedKind_t serializedKind, ProfileCounter entryCount,
+            IsThunk_t isThunk, SubclassScope classSubclassScope,
+            Inline_t inlineStrategy, EffectsKind E,
+            const SILDebugScope *DebugScope,
             IsDynamicallyReplaceable_t isDynamic,
             IsExactSelfClass_t isExactSelfClass, IsDistributed_t isDistributed,
             IsRuntimeAccessible_t isRuntimeAccessible);
@@ -571,6 +653,9 @@ public:
   CanSILFunctionType getLoweredFunctionType() const {
     return LoweredType;
   }
+
+  CanSILFunctionType getLoweredFunctionTypeInContext() const;
+
   CanSILFunctionType
   getLoweredFunctionTypeInContext(TypeExpansionContext context) const;
 
@@ -580,12 +665,14 @@ public:
   }
 
   SILFunctionConventions getConventions() const {
-    return SILFunctionConventions(LoweredType, getModule());
+    return SILFunctionConventions(
+        LoweredType, SILAddressConventions::forFunction(*this));
   }
 
   SILFunctionConventions getConventionsInContext() const {
     auto fnType = getLoweredFunctionTypeInContext(getTypeExpansionContext());
-    return SILFunctionConventions(fnType, getModule());
+    return SILFunctionConventions(
+        fnType, SILAddressConventions::forFunction(*this));
   }
 
   unsigned getIndex() const { return index; }
@@ -657,6 +744,10 @@ public:
   void setEntryCount(ProfileCounter Count) { EntryCount = Count; }
 
   bool isNoReturnFunction(TypeExpansionContext context) const;
+
+  /// True if this function should have a non-unique definition based on the
+  /// embedded linkage model.
+  bool hasNonUniqueDefinition() const;
 
   /// Unsafely rewrite the lowered type of this function.
   ///
@@ -730,6 +821,44 @@ public:
     WasDeserializedCanonical = val;
   }
 
+  /// Returns true if this function is in lowered-address form, i.e. its
+  /// address-only values are represented as raw addresses rather than opaque
+  /// SSA values.
+  ///
+  /// True if:
+  /// - AddressLowering has individually lowered this function
+  /// - The function arrived already canonical via deserialization
+  /// - In a non-opaque-values build,
+  /// - Once this function's stage is past SILStage::Raw.
+  bool hasLoweredAddresses() const;
+
+  void setHasLoweredAddresses(bool val = true) { HasLoweredAddresses = val; }
+  
+  bool hasOwnershipForTrivialValues() const {
+    return HasOwnershipForTrivialValues; 
+  }
+  void setOwnershipForTrivialValues(bool val = true) {
+    HasOwnershipForTrivialValues = val; 
+  }
+
+  bool hasUnresolvedLifetimes() const { return HasUnresolvedLifetimes; }
+  void setHasUnresolvedLifetimes(bool val = true) {
+    HasUnresolvedLifetimes = val;
+  }
+
+  /// This function's SIL stage. Read this for a per-function legality query,
+  /// such as whether an instruction is still legal here. For a live function it
+  /// is never below the module's stage floor, and may be ahead of it.
+  SILStage getFunctionStage() const { return SILStage(FunctionStage); }
+
+  /// Advance this function's stage. A stage only ever moves forward.
+  void setFunctionStage(SILStage stage);
+
+  /// Take the facts a whole-function clone inherits from the function it was
+  /// derived from: the address-lowering form, whether its lifetimes are
+  /// unresolved, and the SIL stage.
+  void inheritDerivedFrom(const SILFunction *from);
+
   ForceEnableLexicalLifetimes_t forceEnableLexicalLifetimes() const {
     return ForceEnableLexicalLifetimes_t(ForceEnableLexicalLifetimes);
   }
@@ -766,11 +895,20 @@ public:
     IsWithoutActuallyEscapingThunk = val;
   }
 
+  /// True if this is a closure (the [closure] attribute,
+  /// docs/SIL/FunctionAttributes.md): the function of a closure expression or
+  /// of a local declaration, which SILGen marks when it creates it.
+  bool isClosure() const { return IsClosure; }
+
+  void setIsClosure(bool val = true) { IsClosure = val; }
+
   bool isAsync() const { return LoweredType->isAsync(); }
 
   bool isCalleeAllocatedCoroutine() const {
     return LoweredType->isCalleeAllocatedCoroutine();
   }
+
+  bool isCoroutine() const { return LoweredType->isCoroutine(); }
 
   /// Returns the calling convention used by this entry point.
   SILFunctionTypeRepresentation getRepresentation() const {
@@ -784,10 +922,17 @@ public:
     return TypeExpansionContext(*this);
   }
 
+  SILTypeProperties getTypeProperties(Lowering::AbstractionPattern orig,
+                                      Type subst) const;
+  SILTypeProperties getTypeProperties(Type subst) const;
+  SILTypeProperties getTypeProperties(SILType type) const;
+
   const Lowering::TypeLowering &
-  getTypeLowering(Lowering::AbstractionPattern orig, Type subst);
+  getTypeLowering(Lowering::AbstractionPattern orig, Type subst) const;
 
   const Lowering::TypeLowering &getTypeLowering(Type t) const;
+
+  const Lowering::TypeLowering &getTypeLowering(SILType type) const;
 
   SILType getLoweredType(Lowering::AbstractionPattern orig, Type subst) const;
 
@@ -800,8 +945,6 @@ public:
   SILType getLoweredLoadableType(Type t) const;
 
   SILType getLoweredType(SILType t) const;
-
-  const Lowering::TypeLowering &getTypeLowering(SILType type) const;
 
   bool isTypeABIAccessible(SILType type) const;
 
@@ -828,8 +971,9 @@ public:
 
   // Returns true if the function has any generic arguments.
   bool isGeneric() const {
-    auto s = getLoweredFunctionType()->getInvocationGenericSignature();
-    return s && !s->areAllParamsConcrete();
+    return getLoweredFunctionType()
+        ->getInvocationGenericSignature()
+        .isEffectivelyGeneric();
   }
 
   /// Returns true if this function ie either a class method, or a
@@ -910,6 +1054,14 @@ public:
     return swift::isAvailableExternally(getLinkage());
   }
 
+  /// Helper method that determines whether this SILFunction is a Swift runtime
+  /// function, such as swift_retain.
+  bool isSwiftRuntimeFunction() const;
+
+  /// Helper method that determines whether a function with the given name and
+  /// parent module is a Swift runtime function such as swift_retain.
+  static bool isSwiftRuntimeFunction(StringRef name, const ModuleDecl *module);
+
   /// Helper method which returns true if the linkage of the SILFunction
   /// indicates that the object's definition might be required outside the
   /// current SILModule.
@@ -946,6 +1098,11 @@ public:
 
   bool isWeakImported(ModuleDecl *module) const;
 
+  /// Determine the explicit code generation model
+  std::optional<CodeGenerationModel> codeGenerationModel() const;
+
+  void setCodeGenerationModel(std::optional<CodeGenerationModel> value);
+
   /// Returns whether this function implementation can be dynamically replaced.
   IsDynamicallyReplaceable_t isDynamicallyReplaceable() const {
     return IsDynamicallyReplaceable_t(IsDynamicReplaceable);
@@ -980,6 +1137,21 @@ public:
 
   bool needsStackProtection() const { return stackProtection; }
   void setNeedStackProtection(bool needSP) { stackProtection = needSP; }
+
+  /// Whether this function is the specialized body that an exported
+  /// `@specialized` attribute exports, such as `sum<Int>` for
+  /// `@specialized(exported: true, where T == Int) func sum<T>`. This holds both
+  /// in the defining module, which creates the body, and in its clients, which
+  /// deserialize it. The defining module owns the only definition, so clients
+  /// reference it instead of emitting their own.
+  bool isExportedSpecialization() const;
+
+  /// Whether this function, another module's, has a body from which this
+  /// module can create the exported specialized bodies that a '@specialized'
+  /// declaration without a body or extension asks for (see EagerSpecializer).
+  /// The exporting module and its clients share this predicate, so that
+  /// clients only use the bodies the exporting module created.
+  bool hasBodyForImportedSpecialization() const;
 
   /// Get the DeclContext of this function.
   DeclContext *getDeclContext() const { return DeclCtxt; }
@@ -1075,6 +1247,40 @@ public:
 
   void setIsPerformanceConstraint(bool flag = true) {
     IsPerformanceConstraint = flag;
+  }
+
+  // see `HasInfiniteSpecializationLoop`
+  bool hasInfiniteSpecializationLoop() const {
+    return HasInfiniteSpecializationLoop;
+  }
+
+  void setHasInfiniteSpecializationLoop(bool flag = true) {
+    HasInfiniteSpecializationLoop = flag;
+  }
+
+  /// True if the current pass has deleted any basic blocks.
+  /// In case a deleted block was an exit blocks of a loop the remaining loop might
+  /// have become an infinite loop.
+  bool needBreakInfiniteLoops() const { return NeedBreakInfiniteLoops; }
+
+  /// If `flag` is true, notifies that a pass has deleted a basic block which
+  /// might end up in an infinite loop. A pass can set the notification to `false`
+  /// again if a basic block has been deleted but the pass knows that this cannot
+  /// cause any infinite loops.
+  void setNeedBreakInfiniteLoops(bool flag = true) {
+    NeedBreakInfiniteLoops = flag;
+  }
+
+  /// True if the pass has inserted an `unreachable` instruction.
+  /// In such a case, lifetimes which have reached over this point are cut off.
+  bool needCompleteLifetimes() const { return NeedCompleteLifetimes; }
+
+  /// If `flag` is true, notifies that a pass has inserted an `unreachable`
+  /// instruction which might have cut off any lifetimes. A pass can set the
+  /// notification to `false` again if an `unreachable` was inserted but the
+  /// pass knows that this didn't cut off any lifetimes.
+  void setNeedCompleteLifetimes(bool flag = true) {
+    NeedCompleteLifetimes = flag;
   }
 
   /// \returns True if the function is optimizable (i.e. not marked as no-opt),
@@ -1212,11 +1418,19 @@ public:
   }
   void copyEffects(SILFunction *from);
   bool hasArgumentEffects() const;
+
+  /// True if the side effects of this function have been computed by the
+  /// ComputeSideEffects pass (as opposed to only having defined effects, like
+  /// escape effects, which can be copied from a generic function when
+  /// specializing it).
+  bool hasComputedSideEffects() const;
+
   void visitArgEffects(std::function<void(int, int, bool)> c) const;
   MemoryBehavior getMemoryBehavior(bool observeRetains);
 
   // Used by the MemoryLifetimeVerifier
   bool argumentMayRead(Operand *argOp, SILValue addr);
+  bool argumentMayWrite(Operand *argOp, SILValue addr);
 
   bool isDeinitBarrier();
 
@@ -1318,7 +1532,7 @@ public:
                              SubstitutionMap forwardingSubs) {
     GenericEnv = env;
     CapturedEnvs = capturedEnvs;
-    ForwardingSubMap = forwardingSubs;
+    ForwardingSubMap = forwardingSubs.getCanonical();
   }
 
   /// Retrieve the generic signature from the generic environment of this
@@ -1328,12 +1542,12 @@ public:
   /// Map the given type, which is based on an interface SILFunctionType and may
   /// therefore be dependent, to a type based on the context archetypes of this
   /// SILFunction.
-  Type mapTypeIntoContext(Type type) const;
+  Type mapTypeIntoEnvironment(Type type) const;
 
   /// Map the given type, which is based on an interface SILFunctionType and may
   /// therefore be dependent, to a type based on the context archetypes of this
   /// SILFunction.
-  SILType mapTypeIntoContext(SILType type) const;
+  SILType mapTypeIntoEnvironment(SILType type) const;
 
   /// Converts the given function definition to a declaration.
   void convertToDeclaration() {
@@ -1385,23 +1599,26 @@ public:
     return false;
   }
 
-  /// Returns true if this function belongs to a declaration that
-  /// has `@_alwaysEmitIntoClient` attribute.
-  bool markedAsAlwaysEmitIntoClient() const {
-    if (!hasLocation())
-      return false;
+  /// Whether this declaration is always emitted into the client.
+  bool isAlwaysEmitIntoClient() const;
 
-    auto *V = getLocation().getAsASTNode<ValueDecl>();
-    return V && V->getAttrs().hasAttribute<AlwaysEmitIntoClientAttr>();
-  }
+  /// Whether this declaration is never emitted into the client.
+  bool isNeverEmitIntoClient() const;
 
-  /// Return whether this function has attribute @_used on it
+  /// Return whether this function has attribute @used on it
   bool markedAsUsed() const { return MarkedAsUsed; }
   void setMarkedAsUsed(bool value) { MarkedAsUsed = value; }
 
-  /// Return custom section name if @_section was used, otherwise empty
+  /// Return custom assembler name, otherwise empty.
+  StringRef asmName() const { return AsmName; }
+  void setAsmName(StringRef value);
+
+  /// Return custom section name if @section was used, otherwise empty
   StringRef section() const { return Section; }
   void setSection(StringRef value) { Section = value; }
+
+  StringRef targetFeatures() const { return TargetFeatures; }
+  void setTargetFeatures(StringRef value) { TargetFeatures = value; }
 
   /// Return Wasm export name if @_expose(wasm) was used, otherwise empty
   StringRef wasmExportName() const { return WasmExportName; }
@@ -1455,12 +1672,12 @@ public:
     return false;
   }
 
-  void setActorIsolation(ActorIsolation newActorIsolation) {
-    actorIsolation = newActorIsolation;
+  ActorIsolation getActorIsolation() const {
+    return actorIsolation;
   }
 
-  std::optional<ActorIsolation> getActorIsolation() const {
-    return actorIsolation;
+  bool isNonisolatedNonsending() const {
+    return actorIsolation.isNonisolatedNonsending();
   }
 
   /// Return the source file that this SILFunction belongs to if it exists.
@@ -1483,6 +1700,52 @@ public:
   const_iterator end() const { return BlockList.end(); }
   unsigned size() const { return BlockList.size(); }
 
+  /// Compacts block numbers so that every block is numbered in the range
+  /// [0, size()), matching the block's position in the block list. This is the
+  /// numbering exposed via SILBasicBlock::getNumber() and consumed by generic
+  /// graph algorithms such as llvm::LoopInfoBase.
+  ///
+  /// Blocks are numbered automatically when added to a function, so this is
+  /// only needed to compact the numbering (e.g. to bound the size of a vector
+  /// indexed by block number). It bumps the numbering epoch (see
+  /// getBlockNumberEpoch()) if any number actually changed, which invalidates
+  /// any dominator tree / loop info computed against the old numbering.
+  void renumberBlocks() {
+    bool numbersChanged = false;
+    unsigned idx = 0;
+    for (SILBasicBlock &block : *this) {
+      if (block.blockNumber != (int)idx) {
+        numbersChanged = true;
+        block.blockNumber = idx;
+      }
+      ++idx;
+    }
+    NextBlockNumber = idx;
+    if (numbersChanged)
+      ++BlockNumberEpoch;
+  }
+
+  /// Assigns \p block a fresh, unique block number without renumbering the
+  /// other blocks or bumping the numbering epoch (see getBlockNumberEpoch()).
+  ///
+  /// This is called automatically when a block is added to a function, so that
+  /// SILBasicBlock::getNumber() is always valid and generic graph algorithms
+  /// that are updated incrementally (e.g. a dominator tree during
+  /// critical-edge splitting) can incorporate the new block without a full
+  /// renumbering, which would invalidate them.
+  void assignFreshBlockNumber(SILBasicBlock &block) {
+    block.blockNumber = NextBlockNumber++;
+  }
+
+  /// Returns an upper bound (exclusive) on the numbers returned by
+  /// SILBasicBlock::getNumber(), suitable for sizing a vector indexed by block
+  /// number.
+  unsigned getMaxBlockNumber() const { return NextBlockNumber; }
+
+  /// Returns the current block-numbering epoch. This changes whenever block
+  /// numbers are reassigned, allowing consumers to detect stale numbers.
+  unsigned getBlockNumberEpoch() const { return BlockNumberEpoch; }
+
   SILBasicBlock &front() { return *begin(); }
   const SILBasicBlock &front() const { return *begin(); }
 
@@ -1494,9 +1757,17 @@ public:
   SILBasicBlock *createBasicBlockAfter(SILBasicBlock *afterBB);
   SILBasicBlock *createBasicBlockBefore(SILBasicBlock *beforeBB);
 
+  /// Creates a standalone debug reconstruction block that is NOT inserted into
+  /// the function's BlockList. This should only be called by the cloner and
+  /// the SIL parser, optimization passes should go through the debug value
+  /// instruction's getOrCreateDebugReconstructionBlock.
+  SILBasicBlock *createEmptyDebugReconstructionBlock();
+
   /// Removes and destroys \p BB;
   void eraseBlock(SILBasicBlock *BB) {
     assert(BB->getParent() == this);
+    if (hasOwnership())
+      setNeedBreakInfiniteLoops();
     BlockList.erase(BB);
   }
 
@@ -1527,7 +1798,7 @@ public:
     return std::find_if(begin(), end(),
       [](const SILBasicBlock &BB) -> bool {
         const TermInst *TI = BB.getTerminator();
-        return isa<ReturnInst>(TI);
+        return isa<ReturnInst>(TI) || isa<ReturnBorrowInst>(TI);
     });
   }
 
@@ -1537,7 +1808,7 @@ public:
     return std::find_if(begin(), end(),
       [](const SILBasicBlock &BB) -> bool {
         const TermInst *TI = BB.getTerminator();
-        return isa<ReturnInst>(TI);
+        return isa<ReturnInst>(TI) || isa<ReturnBorrowInst>(TI);
     });
   }
 
@@ -1663,34 +1934,20 @@ public:
   /// verify - Run the SIL verifier to make sure that the SILFunction follows
   /// invariants.
   void verify(CalleeCache *calleeCache = nullptr,
+              DominanceInfo *dominanceInfo = nullptr,
               bool SingleFunction = true,
-              bool isCompleteOSSA = true,
               bool checkLinearLifetime = true) const;
 
-  /// Run the SIL verifier without assuming OSSA lifetimes end at dead end
-  /// blocks.
+  /// Run the SIL verifier on SIL with incomplete OSSA lifetimes, e.g. before
+  /// SILGenCleanup. Linear lifetimes are not checked.
   void verifyIncompleteOSSA() const {
-    verify(/*calleeCache*/nullptr, /*SingleFunction=*/true, /*completeOSSALifetimes=*/false);
+    verify(/*calleeCache*/ nullptr, /*dominanceInfo=*/nullptr,
+           /*SingleFunction=*/true, /*checkLinearLifetime=*/false);
   }
 
   /// Verifies the lifetime of memory locations in the function.
-  void verifyMemoryLifetime(CalleeCache *calleeCache);
-
-  /// Verifies ownership of the function.
-  /// Since we don't have complete lifetimes everywhere, computes DeadEndBlocks
-  /// and calls verifyOwnership(DeadEndBlocks *deadEndBlocks)
-  void verifyOwnership() const;
-
-  /// Run the SIL ownership verifier to check that all values with ownership
-  /// have a linear lifetime. Regular OSSA invariants are checked separately in
-  /// normal SIL verification.
-  ///
-  /// \p deadEndBlocks is nullptr when OSSA lifetimes are complete.
-  ///
-  /// NOTE: The ownership verifier is run when performing normal IR
-  /// verification, so this verification can be viewed as a subset of
-  /// SILFunction::verify(checkLinearLifetimes=true).
-  void verifyOwnership(DeadEndBlocks *deadEndBlocks) const;
+  void verifyMemoryLifetime(CalleeCache *calleeCache,
+                            DeadEndBlocks *deadEndBlocks);
 
   /// Verify that all non-cond-br critical edges have been split.
   ///
@@ -1749,6 +2006,11 @@ public:
   /// Like ViewCFG, but the graph does not show the contents of basic blocks.
   void viewCFGOnly() const;
 
+  /// View the dominator tree of this function.
+  void viewDomTree() const;
+  /// Like viewDomTree, but the graph does not show the contents of basic
+  /// blocks.
+  void viewDomTreeOnly() const;
 };
 
 inline llvm::raw_ostream &operator<<(llvm::raw_ostream &OS,
@@ -1756,6 +2018,21 @@ inline llvm::raw_ostream &operator<<(llvm::raw_ostream &OS,
   F.print(OS);
   return OS;
 }
+
+/// Returns true when isolation-history note emission should run for \p fn.
+///
+/// Isolation-history is opt-in. It is enabled when:
+///   - The frontend flag \c -sil-region-isolation-emit-isolation-history was
+///     passed (\c SILOptions::EmitIsolationHistory), or
+///   - The function carries a
+///     \c \@diagnose(RegionIsolationIsolationHistory, as: <not ignored>)
+///     attribute.
+///
+/// Both producers (SILGen, when deciding whether to record per-argument
+/// SILLocations on apply instructions) and consumers (SendNonSendable's
+/// IsolationHistoryNoteEmitter) consult this single predicate so the two
+/// sides stay in lock-step.
+bool shouldEmitIsolationHistoryFor(const SILFunction *fn);
 
 } // end swift namespace
 

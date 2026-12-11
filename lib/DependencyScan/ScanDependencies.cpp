@@ -11,22 +11,15 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift-c/DependencyScan/DependencyScan.h"
-#include "swift/AST/DiagnosticsCommon.h"
-#include "swift/Basic/PrettyStackTrace.h"
-
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/DiagnosticEngine.h"
-#include "swift/AST/DiagnosticsDriver.h"
+#include "swift/AST/DiagnosticsCommon.h"
 #include "swift/AST/DiagnosticsFrontend.h"
-#include "swift/AST/DiagnosticsSema.h"
 #include "swift/AST/FileSystem.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/ModuleDependencies.h"
 #include "swift/AST/ModuleLoader.h"
-#include "swift/AST/SourceFile.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/Defer.h"
 #include "swift/Basic/FileTypes.h"
 #include "swift/Basic/LLVM.h"
 #include "swift/Basic/STLExtras.h"
@@ -44,11 +37,12 @@
 #include "swift/Frontend/Frontend.h"
 #include "swift/Frontend/FrontendOptions.h"
 #include "swift/Frontend/ModuleInterfaceLoader.h"
+#include "swift/Frontend/SerializedDiagnosticConsumer.h"
+#include "swift/FrontendTool/Dependencies.h"
 #include "swift/Strings.h"
 #include "clang/CAS/IncludeTree.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetOperations.h"
-#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSet.h"
@@ -59,14 +53,11 @@
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
-#include "llvm/Support/StringSaver.h"
 #include "llvm/Support/VirtualOutputBackend.h"
 #include "llvm/Support/YAMLParser.h"
-#include "llvm/Support/YAMLTraits.h"
 #include "llvm/Support/raw_ostream.h"
 #include <algorithm>
 #include <set>
-#include <sstream>
 #include <stack>
 #include <string>
 
@@ -142,11 +133,12 @@ public:
         auto &dep = cache.findKnownDependency(bridgingDep);
         auto *clangDep = dep.getAsClangModule();
         assert(clangDep && "wrong module dependency kind");
+        auto pcmPath = llvm::sys::path::filename(clangDep->mappedPCMPath).str();
         if (!clangDep->moduleCacheKey.empty()) {
           bridgingHeaderBuildCmd.push_back("-Xcc");
           bridgingHeaderBuildCmd.push_back("-fmodule-file-cache-key");
           bridgingHeaderBuildCmd.push_back("-Xcc");
-          bridgingHeaderBuildCmd.push_back(clangDep->mappedPCMPath);
+          bridgingHeaderBuildCmd.push_back(pcmPath);
           bridgingHeaderBuildCmd.push_back("-Xcc");
           bridgingHeaderBuildCmd.push_back(clangDep->moduleCacheKey);
         }
@@ -216,6 +208,35 @@ private:
       commandline.push_back(arg);
     }
 
+    // Pass the in-process plugin server path if any library plugin above is
+    // loaded in-process.
+    auto &inProcPluginServerPath =
+        instance.getInvocation().getSearchPathOptions().InProcessPluginServerPath;
+    bool needInProcPluginServer = llvm::any_of(
+        depInfo.getMacroDependencies(), [](const auto &macro) {
+          return !macro.second.LibraryPath.empty() &&
+                 macro.second.ExecutablePath.empty();
+        });
+    if (needInProcPluginServer && !inProcPluginServerPath.empty()) {
+      commandline.push_back("-resolved-in-process-plugin-server-path");
+      commandline.push_back(mapPath(inProcPluginServerPath));
+    }
+
+    // If the localized messages in the toolchain are used, pass their
+    // directory so the main module reads them from the CASFS.
+    auto &invocation = instance.getInvocation();
+    if (depInfo.isSwiftSourceModule() &&
+        invocation.getCASOptions().EnableCaching) {
+      std::string localizationPath = invocation.getLocalizationPath(
+          *instance.getSourceMgr().getFileSystem());
+      if (!localizationPath.empty() &&
+          localizationPath !=
+              invocation.getDiagnosticOptions().LocalizationPath) {
+        commandline.push_back("-localization-path");
+        commandline.push_back(scanner.remapPath(localizationPath));
+      }
+    }
+
     // Update CAS dependencies.
     if (auto err = collectCASDependencies(depInfo))
       return err;
@@ -276,17 +297,21 @@ private:
   bool handleClangModuleDependency(
       ModuleDependencyID depModuleID,
       const ClangModuleDependencyStorage &clangDepDetails) {
+    auto pcmPath =
+        clangDepDetails.moduleCacheKey.empty()
+            ? clangDepDetails.mappedPCMPath
+            : llvm::sys::path::filename(clangDepDetails.mappedPCMPath).str();
     if (!resolvingDepInfo.isSwiftSourceModule()) {
       if (!resolvingDepInfo.isClangModule()) {
         commandline.push_back("-Xcc");
         commandline.push_back("-fmodule-file=" + depModuleID.ModuleName + "=" +
-                              clangDepDetails.mappedPCMPath);
+                              pcmPath);
       }
       if (!clangDepDetails.moduleCacheKey.empty()) {
         commandline.push_back("-Xcc");
         commandline.push_back("-fmodule-file-cache-key");
         commandline.push_back("-Xcc");
-        commandline.push_back(clangDepDetails.mappedPCMPath);
+        commandline.push_back(pcmPath);
         commandline.push_back("-Xcc");
         commandline.push_back(clangDepDetails.moduleCacheKey);
       }
@@ -438,7 +463,7 @@ private:
     auto sdkPath = instance.getASTContext().SearchPathOpts.getSDKPath();
     SwiftInterfaceModuleOutputPathResolution::setOutputPath(
         outputPath, moduleID.ModuleName, interfacePath, sdkPath, CI,
-        extraArgsList);
+        extraArgsList, *instance.getSourceMgr().getFileSystem());
 
     return;
   }
@@ -451,6 +476,17 @@ private:
     commandline.push_back(outputName.str());
 
     return;
+  }
+
+  void trackMacroPlugins(const ModuleDependencyInfo &dependencyInfo) {
+    for (const auto &entry : dependencyInfo.getMacroDependencies()) {
+      // An executable plugin has no library and is the implementation itself,
+      // so it needs to be tracked. The plugin server paired with a library is
+      // from the toolchain and covered by the compiler version.
+      const auto &plugin = entry.second;
+      tracker->trackFile(plugin.LibraryPath.empty() ? plugin.ExecutablePath
+                                                    : plugin.LibraryPath);
+    }
   }
 
   bool collectCASDependencies(ModuleDependencyInfo &dependencyInfoCopy) {
@@ -466,10 +502,48 @@ private:
       llvm::for_each(
           sourceDep->auxiliaryFiles,
           [this](const std::string &file) { tracker->trackFile(file); });
-      llvm::for_each(dependencyInfoCopy.getMacroDependencies(),
-                     [this](const auto &entry) {
-                       tracker->trackFile(entry.second.LibraryPath);
-                     });
+      trackMacroPlugins(dependencyInfoCopy);
+      StringRef readLegacyTypeInfoPath =
+          instance.getInvocation().getIRGenOptions().ReadLegacyTypeInfoPath;
+      if (!readLegacyTypeInfoPath.empty()) {
+        // If legacy layout is specified, just need to track that file.
+        if (tracker->trackFile(readLegacyTypeInfoPath))
+          commandline.push_back("-read-legacy-type-info-path=" +
+                                scanner.remapPath(readLegacyTypeInfoPath));
+      } else {
+        // Otherwise, search RuntimeLibrary Path for implicit legacy layout.
+        // Search logic need to match IRGen/GenType.cpp.
+        const auto &triple = instance.getInvocation().getLangOptions().Target;
+        auto archName = swift::getMajorArchitectureName(triple);
+        SmallString<256> legacyLayoutPath(instance.getInvocation()
+                                              .getSearchPathOptions()
+                                              .RuntimeLibraryPaths[0]);
+        llvm::sys::path::append(legacyLayoutPath,
+                                "layouts-" + archName + ".yaml");
+        if (tracker->trackFile(legacyLayoutPath))
+          commandline.push_back("-read-legacy-type-info-path=" +
+                                scanner.remapPath(legacyLayoutPath));
+      }
+      // const-gather-protocols-file
+      StringRef ConstProtocolFile = instance.getInvocation()
+                                        .getSearchPathOptions()
+                                        .ConstGatherProtocolListFilePath;
+      if (!ConstProtocolFile.empty())
+        tracker->trackFile(ConstProtocolFile);
+
+      // Previous module install name map for TBD generation.
+      StringRef InstallNameMapFile = instance.getInvocation()
+                                         .getTBDGenOptions()
+                                         .ModuleInstallNameMapPath;
+      if (!InstallNameMapFile.empty())
+        tracker->trackFile(InstallNameMapFile);
+
+      // Profile Data.
+      tracker->trackFile(instance.getInvocation().getIRGenOptions().UseProfile);
+      tracker->trackFile(instance.getInvocation().getIRGenOptions().UseIRProfile);
+      tracker->trackFile(
+          instance.getInvocation().getIRGenOptions().UseSampleProfile);
+
       auto root = tracker->createTreeFromDependencies();
       if (!root)
         return diagnoseCASFSCreationError(root.takeError());
@@ -481,10 +555,7 @@ private:
       llvm::for_each(
           textualDep->auxiliaryFiles,
           [this](const std::string &file) { tracker->trackFile(file); });
-      llvm::for_each(dependencyInfoCopy.getMacroDependencies(),
-                     [this](const auto &entry) {
-                       tracker->trackFile(entry.second.LibraryPath);
-                     });
+      trackMacroPlugins(dependencyInfoCopy);
       auto root = tracker->createTreeFromDependencies();
       if (!root)
         return diagnoseCASFSCreationError(root.takeError());
@@ -519,7 +590,8 @@ private:
       for (auto &c : ArrayRef<std::string>(commandLine).drop_front(1))
         Args.push_back(c.c_str());
 
-    auto base = createCompileJobBaseCacheKey(CAS, Args);
+    auto base = createCompileJobBaseCacheKey(
+        CAS, Args, instance.getSourceMgr().getFileSystem());
     if (!base) {
       instance.getDiags().diagnose(SourceLoc(), diag::error_cache_key_creation,
                                    moduleID.ModuleName,
@@ -548,22 +620,22 @@ private:
     // action cache. We just use the CASID of the binary module itself as key.
     auto Ref = CASFS.getObjectRefForFileContent(path);
     if (!Ref) {
-      instance.getDiags().diagnose(SourceLoc(), diag::error_cas_file_ref, path);
+      instance.getDiags().diagnose(SourceLoc(), diag::error_cas_file_ref, path,
+                                   toString(Ref.takeError()));
       return true;
     }
-    assert(*Ref && "Binary module should be loaded into CASFS already");
-    depInfo.updateModuleCacheKey(CAS.getID(**Ref).toString());
+    depInfo.updateModuleCacheKey(CAS.getID(*Ref).toString());
 
     swift::cas::CompileJobCacheResult::Builder Builder;
-    Builder.addOutput(file_types::ID::TY_SwiftModuleFile, **Ref);
-    auto Result = Builder.build(CAS);
+    Builder.addOutput(file_types::ID::TY_SwiftModuleFile, *Ref);
+    auto Result = Builder.build(CAS, 0);
     if (!Result) {
       instance.getDiags().diagnose(SourceLoc(), diag::error_cas,
                                    "adding binary module dependencies",
                                    toString(Result.takeError()));
       return true;
     }
-    if (auto E = instance.getActionCache().put(CAS.getID(**Ref),
+    if (auto E = instance.getActionCache().put(CAS.getID(*Ref),
                                                CAS.getID(*Result))) {
       instance.getDiags().diagnose(
           SourceLoc(), diag::error_cas,
@@ -687,9 +759,9 @@ static bool writeJSONToOutput(DiagnosticEngine &diags,
   });
 }
 
-static void
-bridgeDependencyIDs(const ArrayRef<ModuleDependencyID> dependencies,
-                    std::vector<std::string> &bridgedDependencyNames) {
+static std::vector<std::string>
+bridgeDependencyIDs(const ModuleDependencyIDCollectionView dependencies) {
+  std::vector<std::string> bridgedDependencyNames;
   for (const auto &dep : dependencies) {
     std::string dependencyKindAndName;
     switch (dep.Kind) {
@@ -710,6 +782,7 @@ bridgeDependencyIDs(const ArrayRef<ModuleDependencyID> dependencies,
     dependencyKindAndName += dep.ModuleName;
     bridgedDependencyNames.push_back(dependencyKindAndName);
   }
+  return bridgedDependencyNames;
 }
 
 static swiftscan_macro_dependency_set_t *createMacroDependencySet(
@@ -736,7 +809,7 @@ static swiftscan_macro_dependency_set_t *createMacroDependencySet(
 
 static swiftscan_dependency_graph_t generateFullDependencyGraph(
     const CompilerInstance &instance,
-    const DependencyScanDiagnosticCollector *diagnosticCollector,
+    const DepScanInMemoryDiagnosticCollector *diagnosticCollector,
     const ModuleDependenciesCache &cache,
     const ArrayRef<ModuleDependencyID> allModules) {
   if (allModules.empty()) {
@@ -779,7 +852,6 @@ static swiftscan_dependency_graph_t generateFullDependencyGraph(
       sourceFiles = clangDeps->fileDependencies;
     }
 
-    auto directDependencies = cache.getAllDependencies(moduleID);
     std::vector<std::string> clangHeaderDependencyNames;
     for (const auto &headerDepID :
          moduleDependencyInfo.getHeaderClangDependencies())
@@ -800,11 +872,6 @@ static swiftscan_dependency_graph_t generateFullDependencyGraph(
                           .c_str())
                 : create_null();
         details->kind = SWIFTSCAN_DEPENDENCY_INFO_SWIFT_TEXTUAL;
-        // Create an overlay dependencies set according to the output format
-        std::vector<std::string> bridgedOverlayDependencyNames;
-        bridgeDependencyIDs(swiftTextualDeps->swiftOverlayDependencies,
-                            bridgedOverlayDependencyNames);
-
         details->swift_textual_details = {
             moduleInterfacePath,
             create_set(swiftTextualDeps->compiledModuleCandidates),
@@ -812,7 +879,8 @@ static swiftscan_dependency_graph_t generateFullDependencyGraph(
             create_set(
                 swiftTextualDeps->textualModuleDetails.bridgingSourceFiles),
             create_set(clangHeaderDependencyNames),
-            create_set(bridgedOverlayDependencyNames),
+            create_set(bridgeDependencyIDs(
+                cache.getSwiftOverlayDependencies(moduleID))),
             /*sourceImportedDependencies*/ create_set({}),
             create_set(swiftTextualDeps->textualModuleDetails.buildCommandLine),
             /*bridgingHeaderBuildCommand*/ create_set({}),
@@ -838,30 +906,16 @@ static swiftscan_dependency_graph_t generateFullDependencyGraph(
                           .c_str())
                 : create_null();
         details->kind = SWIFTSCAN_DEPENDENCY_INFO_SWIFT_TEXTUAL;
-        // Create an overlay dependencies set according to the output format
-        std::vector<std::string> bridgedOverlayDependencyNames;
-        bridgeDependencyIDs(swiftSourceDeps->swiftOverlayDependencies,
-                            bridgedOverlayDependencyNames);
-
-        // Create a set of directly-source-imported dependencies
-        std::vector<ModuleDependencyID> sourceImportDependencies;
-        std::copy(swiftSourceDeps->importedSwiftModules.begin(),
-                  swiftSourceDeps->importedSwiftModules.end(),
-                  std::back_inserter(sourceImportDependencies));
-        std::copy(swiftSourceDeps->importedClangModules.begin(),
-                  swiftSourceDeps->importedClangModules.end(),
-                  std::back_inserter(sourceImportDependencies));
-        std::vector<std::string> bridgedSourceImportedDependencyNames;
-        bridgeDependencyIDs(sourceImportDependencies,
-                            bridgedSourceImportedDependencyNames);
 
         details->swift_textual_details = {
             moduleInterfacePath, create_empty_set(), bridgingHeaderPath,
             create_set(
                 swiftSourceDeps->textualModuleDetails.bridgingSourceFiles),
             create_set(clangHeaderDependencyNames),
-            create_set(bridgedOverlayDependencyNames),
-            create_set(bridgedSourceImportedDependencyNames),
+            create_set(bridgeDependencyIDs(
+                cache.getSwiftOverlayDependencies(moduleID))),
+            create_set(bridgeDependencyIDs(
+                cache.getDirectImportedDependencies(moduleID))),
             create_set(swiftSourceDeps->textualModuleDetails.buildCommandLine),
             create_set(swiftSourceDeps->bridgingHeaderBuildCommandLine),
             /*contextHash*/
@@ -883,15 +937,12 @@ static swiftscan_dependency_graph_t generateFullDependencyGraph(
                 swiftSourceDeps->chainedBridgingHeaderContent.c_str())};
       } else if (swiftBinaryDeps) {
         details->kind = SWIFTSCAN_DEPENDENCY_INFO_SWIFT_BINARY;
-        // Create an overlay dependencies set according to the output format
-        std::vector<std::string> bridgedOverlayDependencyNames;
-        bridgeDependencyIDs(swiftBinaryDeps->swiftOverlayDependencies,
-                            bridgedOverlayDependencyNames);
         details->swift_binary_details = {
             create_clone(swiftBinaryDeps->compiledModulePath.c_str()),
             create_clone(swiftBinaryDeps->moduleDocPath.c_str()),
             create_clone(swiftBinaryDeps->sourceInfoPath.c_str()),
-            create_set(bridgedOverlayDependencyNames),
+            create_set(bridgeDependencyIDs(
+                cache.getSwiftOverlayDependencies(moduleID))),
             create_clone(swiftBinaryDeps->headerImport.c_str()),
             create_set(clangHeaderDependencyNames),
             create_set(swiftBinaryDeps->headerSourceFiles),
@@ -907,7 +958,7 @@ static swiftscan_dependency_graph_t generateFullDependencyGraph(
             create_clone(clangDeps->moduleMapFile.c_str()),
             create_clone(clangDeps->contextHash.c_str()),
             create_set(clangDeps->buildCommandLine),
-            create_clone(clangDeps->CASFileSystemRootID.c_str()),
+            create_set(clangDeps->directoryDependencies),
             create_clone(clangDeps->CASClangIncludeTreeRootID.c_str()),
             create_clone(clangDeps->moduleCacheKey.c_str())};
       }
@@ -922,13 +973,24 @@ static swiftscan_dependency_graph_t generateFullDependencyGraph(
     moduleInfo->module_name = ttt;
     moduleInfo->module_path = create_clone(modulePath.c_str());
     moduleInfo->source_files = create_set(sourceFiles);
-
-    // Create a direct dependencies set according to the output format
-    std::vector<std::string> bridgedDependencyNames;
-    bridgeDependencyIDs(directDependencies.getArrayRef(),
-                        bridgedDependencyNames);
-    moduleInfo->direct_dependencies = create_set(bridgedDependencyNames);
+    moduleInfo->direct_dependencies = create_set(bridgeDependencyIDs(cache.getAllDependencies(moduleID)));
     moduleInfo->details = getModuleDetails();
+
+    // Set library level
+    switch (moduleDependencyInfo.getLibraryLevel()) {
+    case LibraryLevel::Other:
+      moduleInfo->library_level = SWIFTSCAN_LIBRARY_LEVEL_OTHER;
+      break;
+    case LibraryLevel::IPI:
+      moduleInfo->library_level = SWIFTSCAN_LIBRARY_LEVEL_IPI;
+      break;
+    case LibraryLevel::SPI:
+      moduleInfo->library_level = SWIFTSCAN_LIBRARY_LEVEL_SPI;
+      break;
+    case LibraryLevel::API:
+      moduleInfo->library_level = SWIFTSCAN_LIBRARY_LEVEL_API;
+      break;
+    }
 
     // Create a link libraries set for this module
     auto linkLibraries = moduleDependencyInfo.getLinkLibraries();
@@ -948,46 +1010,53 @@ static swiftscan_dependency_graph_t generateFullDependencyGraph(
     }
     moduleInfo->link_libraries = linkLibrarySet;
 
-    // Create source import infos set for this module
-    auto imports = moduleDependencyInfo.getModuleImports();
-    swiftscan_import_info_set_t *importInfoSet =
-        new swiftscan_import_info_set_t;
-    importInfoSet->count = imports.size();
-    importInfoSet->imports = new swiftscan_import_info_t[importInfoSet->count];
-    for (size_t i = 0; i < imports.size(); ++i) {
-      const auto &ii = imports[i];
-      swiftscan_import_info_s *iInfo = new swiftscan_import_info_s;
-      iInfo->import_identifier = create_clone(ii.importIdentifier.c_str());
-      iInfo->access_level =
-          static_cast<swiftscan_access_level_t>(ii.accessLevel);
+    auto createImportSetInfo = [&](ArrayRef<ScannerImportStatementInfo> imports)
+        -> swiftscan_import_info_set_t * {
+      swiftscan_import_info_set_t *importInfoSet =
+          new swiftscan_import_info_set_t;
+      importInfoSet->count = imports.size();
+      importInfoSet->imports =
+          new swiftscan_import_info_t[importInfoSet->count];
+      for (size_t i = 0; i < imports.size(); ++i) {
+        const auto &ii = imports[i];
+        swiftscan_import_info_s *iInfo = new swiftscan_import_info_s;
+        iInfo->import_identifier = create_clone(ii.importIdentifier.c_str());
+        iInfo->access_level =
+            static_cast<swiftscan_access_level_t>(ii.accessLevel);
 
-      const auto &sourceLocations = ii.importLocations;
-      swiftscan_source_location_set_t *sourceLocSet =
-          new swiftscan_source_location_set_t;
-      sourceLocSet->count = sourceLocations.size();
-      sourceLocSet->source_locations =
-          new swiftscan_source_location_t[sourceLocSet->count];
-      for (size_t j = 0; j < sourceLocations.size(); ++j) {
-        const auto &sl = sourceLocations[j];
-        swiftscan_source_location_s *slInfo = new swiftscan_source_location_s;
-        slInfo->buffer_identifier = create_clone(sl.bufferIdentifier.c_str());
-        slInfo->line_number = sl.lineNumber;
-        slInfo->column_number = sl.columnNumber;
-        sourceLocSet->source_locations[j] = slInfo;
+        const auto &sourceLocations = ii.importLocations;
+        swiftscan_source_location_set_t *sourceLocSet =
+            new swiftscan_source_location_set_t;
+        sourceLocSet->count = sourceLocations.size();
+        sourceLocSet->source_locations =
+            new swiftscan_source_location_t[sourceLocSet->count];
+        for (size_t j = 0; j < sourceLocations.size(); ++j) {
+          const auto &sl = sourceLocations[j];
+          swiftscan_source_location_s *slInfo = new swiftscan_source_location_s;
+          slInfo->buffer_identifier = create_clone(sl.bufferIdentifier.c_str());
+          slInfo->line_number = sl.lineNumber;
+          slInfo->column_number = sl.columnNumber;
+          sourceLocSet->source_locations[j] = slInfo;
+        }
+        iInfo->source_locations = sourceLocSet;
+        importInfoSet->imports[i] = iInfo;
       }
-      iInfo->source_locations = sourceLocSet;
-      importInfoSet->imports[i] = iInfo;
-    }
-    moduleInfo->imports = importInfoSet;
+      return importInfoSet;
+    };
+    // Create source import infos set for this module
+    moduleInfo->imports =
+        createImportSetInfo(moduleDependencyInfo.getModuleImports());
+    moduleInfo->optional_imports =
+        createImportSetInfo(moduleDependencyInfo.getOptionalModuleImports());
   }
 
   swiftscan_dependency_graph_t result = new swiftscan_dependency_graph_s;
   result->main_module_name = create_clone(mainModuleName.c_str());
   result->dependencies = dependencySet;
-  result->diagnostics =
-      diagnosticCollector
-          ? mapCollectedDiagnosticsForOutput(diagnosticCollector)
-          : nullptr;
+  result->diagnostics = diagnosticCollector
+                            ? mapCollectedDiagnosticsForOutput(
+                                  diagnosticCollector->getDiagnostics())
+                            : nullptr;
   return result;
 }
 
@@ -1113,7 +1182,7 @@ findClangDepPath(const ModuleDependencyID &from, const ModuleDependencyID &to,
     }
 
     // Otherwise, visit each child node.
-    for (const auto &succID : cache.getAllDependencies(moduleID)) {
+    for (const auto &succID : cache.getImportedClangDependencies(moduleID)) {
       stack.push(succID);
       visit(succID);
       stack.pop();
@@ -1201,6 +1270,24 @@ static bool diagnoseCycle(const CompilerInstance &instance,
             thisID.ModuleName, nextID.ModuleName, noteBuffer.str());
       }
     }
+
+    // Check if this is a case of a source target shadowing
+    // a module with the same name
+    if (sourceId.Kind == swift::ModuleDependencyKind::SwiftSource) {
+      auto sinkModuleDefiningPath =
+          cache.findKnownDependency(sinkId).getModuleDefiningPath();
+      auto SDKPath =
+          instance.getInvocation().getSearchPathOptions().getSDKPath();
+      auto sinkIsInSDK =
+          !SDKPath.empty() &&
+          hasPrefix(llvm::sys::path::begin(sinkModuleDefiningPath),
+                    llvm::sys::path::end(sinkModuleDefiningPath),
+                    llvm::sys::path::begin(SDKPath),
+                    llvm::sys::path::end(SDKPath));
+      instance.getASTContext().Diags.diagnose(
+          SourceLoc(), diag::scanner_cycle_source_target_shadow_module,
+          sourceId.ModuleName, sinkModuleDefiningPath, sinkIsInSDK);
+    }
   };
 
   // Start from the main module and check direct and overlay dependencies
@@ -1208,8 +1295,16 @@ static bool diagnoseCycle(const CompilerInstance &instance,
   while (!openSet.empty()) {
     auto lastOpen = openSet.back();
     auto beforeSize = openSet.size();
+
+#ifndef NDEBUG
+    if (!cache.findDependency(lastOpen)) {
+      llvm::dbgs() << "Missing Dependency Info during cycle diagnosis\n";
+      llvm::dbgs() << "mainID: " << mainId.ModuleName << "\n";
+      llvm::dbgs() << "lastOpen: " << lastOpen.ModuleName << "\n";
+    }
+#endif
     assert(cache.findDependency(lastOpen).has_value() &&
-           "Missing dependency info during cycle diagnosis.");
+           "Missing dependency info during cycle diagnosis");
     for (const auto &depId : cache.getAllDependencies(lastOpen)) {
       if (closeSet.count(depId))
         continue;
@@ -1238,90 +1333,6 @@ static bool diagnoseCycle(const CompilerInstance &instance,
   assert(openSet.empty());
   closeSet.clear();
   return false;
-}
-} // namespace
-
-bool swift::dependencies::scanDependencies(CompilerInstance &CI) {
-  ASTContext &ctx = CI.getASTContext();
-  std::string depGraphOutputPath =
-      CI.getInvocation()
-          .getFrontendOptions()
-          .InputsAndOutputs.getSingleOutputFilename();
-  // `-scan-dependencies` invocations use a single new instance
-  // of a module cache
-  SwiftDependencyScanningService *service =
-      ctx.Allocate<SwiftDependencyScanningService>();
-  ModuleDependenciesCache cache(CI.getMainModule()->getNameStr().str(),
-                                CI.getInvocation().getModuleScanningHash());
-
-  if (service->setupCachingDependencyScanningService(CI))
-    return true;
-
-  // Execute scan
-  llvm::ErrorOr<swiftscan_dependency_graph_t> dependenciesOrErr =
-      performModuleScan(*service, CI, cache);
-
-  if (dependenciesOrErr.getError())
-    return true;
-  auto dependencies = std::move(*dependenciesOrErr);
-
-  if (writeJSONToOutput(ctx.Diags, CI.getOutputBackend(), depGraphOutputPath,
-                        dependencies))
-    return true;
-
-  // This process succeeds regardless of whether any errors occurred.
-  // FIXME: We shouldn't need this, but it's masking bugs in our scanning
-  // logic where we don't create a fresh context when scanning Swift interfaces
-  // that includes their own command-line flags.
-  ctx.Diags.resetHadAnyError();
-  return false;
-}
-
-bool swift::dependencies::prescanDependencies(CompilerInstance &instance) {
-  ASTContext &Context = instance.getASTContext();
-  const FrontendOptions &opts = instance.getInvocation().getFrontendOptions();
-  std::string path = opts.InputsAndOutputs.getSingleOutputFilename();
-  // `-scan-dependencies` invocations use a single new instance
-  // of a module cache
-  SwiftDependencyScanningService *singleUseService =
-      Context.Allocate<SwiftDependencyScanningService>();
-  ModuleDependenciesCache cache(
-      instance.getMainModule()->getNameStr().str(),
-      instance.getInvocation().getModuleScanningHash());
-
-  // Execute import prescan, and write JSON output to the output stream
-  auto importSetOrErr =
-      performModulePrescan(*singleUseService, instance, cache);
-  if (importSetOrErr.getError())
-    return true;
-  auto importSet = std::move(*importSetOrErr);
-
-  // Serialize and output main module dependencies only and exit.
-  if (writePrescanJSONToOutput(Context.Diags, instance.getOutputBackend(), path,
-                               importSet))
-    return true;
-
-  // This process succeeds regardless of whether any errors occurred.
-  // FIXME: We shouldn't need this, but it's masking bugs in our scanning
-  // logic where we don't create a fresh context when scanning Swift interfaces
-  // that includes their own command-line flags.
-  Context.Diags.resetHadAnyError();
-  return false;
-}
-
-std::string
-swift::dependencies::createEncodedModuleKindAndName(ModuleDependencyID id) {
-  switch (id.Kind) {
-  case ModuleDependencyKind::SwiftInterface:
-  case ModuleDependencyKind::SwiftSource:
-    return "swiftTextual:" + id.ModuleName;
-  case ModuleDependencyKind::SwiftBinary:
-    return "swiftBinary:" + id.ModuleName;
-  case ModuleDependencyKind::Clang:
-    return "clang:" + id.ModuleName;
-  default:
-    llvm_unreachable("Unhandled dependency kind.");
-  }
 }
 
 static bool resolveDependencyCommandLineArguments(
@@ -1422,13 +1433,27 @@ static void resolveImplicitLinkLibraries(const CompilerInstance &instance,
   cache.updateDependency(mainModuleID, mainModuleDepInfo);
 }
 
-llvm::ErrorOr<swiftscan_dependency_graph_t>
-swift::dependencies::performModuleScan(
-    SwiftDependencyScanningService &service, CompilerInstance &instance,
+static llvm::ErrorOr<swiftscan_dependency_graph_t>
+performModuleScanImpl(
+    SwiftDependencyScanningService &service, CompilerInstance *instance,
     ModuleDependenciesCache &cache,
-    DependencyScanDiagnosticCollector *diagnosticCollector) {
-  const ASTContext &ctx = instance.getASTContext();
-  const FrontendOptions &opts = instance.getInvocation().getFrontendOptions();
+    DepScanInMemoryDiagnosticCollector *diagnosticCollector) {
+  // Configure the scanning service before creating the scanner, and therefore
+  // before any Clang scanning worker builds its file system.
+  if (service.setupDependencyScanningService(*instance))
+    return std::make_error_code(std::errc::invalid_argument);
+
+  const ASTContext &ctx = instance->getASTContext();
+  const FrontendOptions &opts = instance->getInvocation().getFrontendOptions();
+
+  auto expectedScannerPtr =
+      ModuleDependencyScanner::create(service, instance, cache);
+
+  if (!expectedScannerPtr)
+    return expectedScannerPtr.getError();
+
+  auto &scanner = **expectedScannerPtr;
+
   // Load the dependency cache if -reuse-dependency-scan-cache
   // is specified
   if (opts.ReuseDependencyScannerCache) {
@@ -1439,83 +1464,116 @@ swift::dependencies::performModuleScan(
     llvm::sys::TimePoint<> serializedCacheTimeStamp;
     bool loadFailure =
         module_dependency_cache_serialization::readInterModuleDependenciesCache(
-            cachePath, cache, serializedCacheTimeStamp);
+            cachePath, cache, serializedCacheTimeStamp,
+            *instance->getSourceMgr().getFileSystem());
     if (opts.EmitDependencyScannerCacheRemarks && loadFailure)
       ctx.Diags.diagnose(SourceLoc(), diag::warn_scanner_deserialize_failed,
                          cachePath);
 
     if (!loadFailure && opts.ValidatePriorDependencyScannerCache) {
       auto mainModuleID =
-          ModuleDependencyID{instance.getMainModule()->getNameStr().str(),
+          ModuleDependencyID{instance->getMainModule()->getNameStr().str(),
                              ModuleDependencyKind::SwiftSource};
+      // Load clang module names to capture their defined module map.
+      std::vector<StringRef> clangModuleNames;
+      for (const auto &entry :
+           cache.getDependenciesMap(ModuleDependencyKind::Clang))
+        clangModuleNames.push_back(entry.getKey());
+      const llvm::StringMap<std::string> clangModuleMapFiles =
+          scanner.findClangModuleMapFiles(clangModuleNames);
       incremental::validateInterModuleDependenciesCache(
-          mainModuleID, cache, instance.getSharedCASInstance(),
-          serializedCacheTimeStamp, *instance.getSourceMgr().getFileSystem(),
-          ctx.Diags, opts.EmitDependencyScannerCacheRemarks);
+          mainModuleID, cache, instance->getSharedCASInstance(),
+          instance->getSharedCacheInstance(), serializedCacheTimeStamp,
+          *instance->getSourceMgr().getFileSystem(), ctx.Diags,
+          [&](StringRef dir) { return service.isDirectoryInvalidated(dir); },
+          clangModuleMapFiles, opts.EmitDependencyScannerCacheRemarks);
     }
   }
 
-  auto scanner = ModuleDependencyScanner(
-      service, instance.getInvocation(), instance.getSILOptions(),
-      instance.getASTContext(), *instance.getDependencyTracker(),
-      instance.getSharedCASInstance(), instance.getSharedCacheInstance(),
-      instance.getDiags(),
-      instance.getInvocation().getFrontendOptions().ParallelDependencyScan);
-
   // Identify imports of the main module and add an entry for it
   // to the dependency graph.
-  auto mainModuleName = instance.getMainModule()->getNameStr();
+  auto mainModuleName = instance->getMainModule()->getNameStr();
   auto mainModuleID = ModuleDependencyID{mainModuleName.str(),
                                          ModuleDependencyKind::SwiftSource};
   if (!cache.hasDependency(mainModuleID))
     cache.recordDependency(mainModuleName, *scanner.getMainModuleDependencyInfo(
-                                               instance.getMainModule()));
+                                               instance->getMainModule()));
 
   // Perform the full module scan starting at the main module.
-  auto allModules = scanner.performDependencyScan(mainModuleID, cache);
-  if (diagnoseCycle(instance, cache, mainModuleID))
+  auto allModules = scanner.performDependencyScan(mainModuleID);
+  if (diagnoseCycle(*instance, cache, mainModuleID))
     return std::make_error_code(std::errc::not_supported);
 
   auto topologicallySortedModuleList =
       computeTopologicalSortOfExplicitDependencies(allModules, cache);
 
-  resolveDependencyCommandLineArguments(scanner, instance, cache,
-                                        topologicallySortedModuleList);
-  resolveImplicitLinkLibraries(instance, cache);
-  updateDependencyTracker(instance, cache, allModules);
+  [[maybe_unused]] bool failedToResolve = resolveDependencyCommandLineArguments(
+      scanner, *instance, cache, topologicallySortedModuleList);
+  // A module that fails to resolve is left incomplete, along with the modules
+  // resolved after it. The failure must be diagnosed for the scan to be
+  // handled as having errors below.
+  assert((!failedToResolve || ctx.hadError()) &&
+         "failure to resolve a module is not diagnosed");
+  resolveImplicitLinkLibraries(*instance, cache);
+  updateDependencyTracker(*instance, cache, allModules);
 
   if (ctx.Stats)
     ctx.Stats->getFrontendCounters().NumDepScanFilesystemLookups =
         scanner.getNumLookups();
 
-  // Serialize the dependency cache if -serialize-dependency-scan-cache
-  // is specified
-  if (opts.SerializeDependencyScannerCache) {
-    auto savePath = opts.SerializedDependencyScannerCachePath;
-    module_dependency_cache_serialization::writeInterModuleDependenciesCache(
-        ctx.Diags, instance.getOutputBackend(), savePath, cache);
-    if (opts.EmitDependencyScannerCacheRemarks)
-      ctx.Diags.diagnose(SourceLoc(), diag::remark_save_cache, savePath);
+  if (!ctx.hadError()) {
+    emitLoadedModuleTraceIfNeeded(
+        mainModuleID, cache, ctx,
+        instance->getInvocation().getFrontendOptions());
   }
 
-  return generateFullDependencyGraph(instance, diagnosticCollector, cache,
-                                     topologicallySortedModuleList);
+  // Serialize the dependency cache if -serialize-dependency-scan-cache
+  // is specified. A failed scan can leave modules in the cache partially
+  // resolved, which would be treated as up-to-date by the next scan, so remove
+  // the prior cache instead to have the next scan start from scratch.
+  if (opts.SerializeDependencyScannerCache) {
+    auto savePath = opts.SerializedDependencyScannerCachePath;
+    // Errors diagnosed by the scanning workers are not recorded in the main
+    // ASTContext, so also check the diagnostic collector.
+    bool hadError = ctx.hadError() ||
+                    (diagnosticCollector && diagnosticCollector->hadError());
+    if (hadError) {
+      llvm::sys::fs::remove(savePath);
+      if (opts.EmitDependencyScannerCacheRemarks)
+        ctx.Diags.diagnose(SourceLoc(), diag::remark_discard_cache, savePath);
+    } else {
+      module_dependency_cache_serialization::writeInterModuleDependenciesCache(
+          ctx.Diags, instance->getOutputBackend(), savePath, cache);
+      if (opts.EmitDependencyScannerCacheRemarks)
+        ctx.Diags.diagnose(SourceLoc(), diag::remark_save_cache, savePath);
+    }
+  }
+
+  return generateFullDependencyGraph(*instance, diagnosticCollector,
+                                     cache, topologicallySortedModuleList);
 }
 
-llvm::ErrorOr<swiftscan_import_set_t> swift::dependencies::performModulePrescan(
-    SwiftDependencyScanningService &service, CompilerInstance &instance,
+static llvm::ErrorOr<swiftscan_import_set_t> performModulePrescanImpl(
+    SwiftDependencyScanningService &service, CompilerInstance *instance,
     ModuleDependenciesCache &cache,
-    DependencyScanDiagnosticCollector *diagnosticCollector) {
+    DepScanInMemoryDiagnosticCollector *diagnosticCollector) {
+  // Configure the scanning service before creating the scanner, and therefore
+  // before any Clang scanning worker builds its file system.
+  if (service.setupDependencyScanningService(*instance))
+    return std::make_error_code(std::errc::invalid_argument);
+
   // Setup the scanner
-  auto scanner = ModuleDependencyScanner(
-      service, instance.getInvocation(), instance.getSILOptions(),
-      instance.getASTContext(), *instance.getDependencyTracker(),
-      instance.getSharedCASInstance(), instance.getSharedCacheInstance(),
-      instance.getDiags(),
-      instance.getInvocation().getFrontendOptions().ParallelDependencyScan);
+  auto expectedScannerPtr =
+      ModuleDependencyScanner::create(service, instance, cache);
+
+  if (!expectedScannerPtr)
+    return expectedScannerPtr.getError();
+
+  auto &scanner = **expectedScannerPtr;
+
   // Execute import prescan, and write JSON output to the output stream
   auto mainDependencies =
-      scanner.getMainModuleDependencyInfo(instance.getMainModule());
+      scanner.getMainModuleDependencyInfo(instance->getMainModule());
   if (!mainDependencies)
     return mainDependencies.getError();
   auto *importSet = new swiftscan_import_set_s;
@@ -1528,28 +1586,155 @@ llvm::ErrorOr<swiftscan_import_set_t> swift::dependencies::performModulePrescan(
                     return importInfo.importIdentifier;
                   });
   importSet->imports = create_set(importIdentifiers);
-  importSet->diagnostics =
-      diagnosticCollector
-          ? mapCollectedDiagnosticsForOutput(diagnosticCollector)
-          : nullptr;
-  importSet->diagnostics =
-      diagnosticCollector
-          ? mapCollectedDiagnosticsForOutput(diagnosticCollector)
-          : nullptr;
+  importSet->diagnostics = diagnosticCollector
+                               ? mapCollectedDiagnosticsForOutput(
+                                     diagnosticCollector->getDiagnostics())
+                               : nullptr;
+  importSet->diagnostics = diagnosticCollector
+                               ? mapCollectedDiagnosticsForOutput(
+                                     diagnosticCollector->getDiagnostics())
+                               : nullptr;
   return importSet;
+}
+} // namespace
+
+bool swift::dependencies::scanDependencies(CompilerInstance &CI) {
+  ASTContext &ctx = CI.getASTContext();
+  std::string depGraphOutputPath =
+      CI.getInvocation()
+          .getFrontendOptions()
+          .InputsAndOutputs.getSingleOutputFilename();
+  // `-scan-dependencies` invocations use a single new instance
+  // of a module cache
+  SwiftDependencyScanningService service;
+  ModuleDependenciesCache cache(CI.getMainModule()->getNameStr().str(),
+                                CI.getInvocation().getModuleScanningHash());
+
+  // Execute scan
+  llvm::ErrorOr<swiftscan_dependency_graph_t> dependenciesOrErr =
+      performModuleScanImpl(service, &CI, cache, nullptr);
+
+  if (dependenciesOrErr.getError())
+    return true;
+  auto dependencies = std::move(*dependenciesOrErr);
+
+  if (writeJSONToOutput(ctx.Diags, CI.getOutputBackend(), depGraphOutputPath,
+                        dependencies))
+    return true;
+
+  return ctx.hadError();
+}
+
+bool swift::dependencies::prescanDependencies(CompilerInstance &instance) {
+  ASTContext &Context = instance.getASTContext();
+  const FrontendOptions &opts = instance.getInvocation().getFrontendOptions();
+  std::string path = opts.InputsAndOutputs.getSingleOutputFilename();
+  // `-scan-dependencies` invocations use a single new instance
+  // of a module cache
+  SwiftDependencyScanningService singleUseService;
+  ModuleDependenciesCache cache(
+      instance.getMainModule()->getNameStr().str(),
+      instance.getInvocation().getModuleScanningHash());
+
+  // Execute import prescan, and write JSON output to the output stream
+  auto importSetOrErr =
+      performModulePrescanImpl(singleUseService, &instance, cache, nullptr);
+  if (importSetOrErr.getError())
+    return true;
+  auto importSet = std::move(*importSetOrErr);
+
+  // Serialize and output main module dependencies only and exit.
+  if (writePrescanJSONToOutput(Context.Diags, instance.getOutputBackend(), path,
+                               importSet))
+    return true;
+
+  // This process succeeds regardless of whether any errors occurred.
+  // FIXME: We shouldn't need this, but it's masking bugs in our scanning
+  // logic where we don't create a fresh context when scanning Swift interfaces
+  // that includes their own command-line flags.
+  Context.Diags.resetHadAnyError();
+  return false;
+}
+
+std::string
+swift::dependencies::createEncodedModuleKindAndName(ModuleDependencyID id) {
+  switch (id.Kind) {
+  case ModuleDependencyKind::SwiftInterface:
+  case ModuleDependencyKind::SwiftSource:
+    return "swiftTextual:" + id.ModuleName;
+  case ModuleDependencyKind::SwiftBinary:
+    return "swiftBinary:" + id.ModuleName;
+  case ModuleDependencyKind::Clang:
+    return "clang:" + id.ModuleName;
+  default:
+    llvm_unreachable("Unhandled dependency kind.");
+  }
+}
+
+static void noteScanExitStatus(const ScanQueryContext &queryContext,
+                               std::error_code error) {
+  auto &instance = *queryContext.ScanInstance;
+  if (auto *stats = instance.getStatsReporter()) {
+    bool failed = error || instance.getASTContext().hadError() ||
+                  (queryContext.InMemoryDiagnosticCollector &&
+                   queryContext.InMemoryDiagnosticCollector->hadError());
+    stats->noteCurrentProcessExitStatus(failed ? EXIT_FAILURE : EXIT_SUCCESS);
+  }
+}
+
+llvm::ErrorOr<swiftscan_dependency_graph_t>
+swift::dependencies::performModuleScan(SwiftDependencyScanningService &service,
+                                       ModuleDependenciesCache &cache,
+                                       ScanQueryContext &queryContext) {
+  auto result =
+      performModuleScanImpl(service, queryContext.ScanInstance.get(), cache,
+                            queryContext.InMemoryDiagnosticCollector.get());
+  noteScanExitStatus(queryContext, result.getError());
+  return result;
+}
+
+llvm::ErrorOr<swiftscan_import_set_t> swift::dependencies::performModulePrescan(
+    SwiftDependencyScanningService &service, ModuleDependenciesCache &cache,
+    ScanQueryContext &queryContext) {
+  auto result =
+      performModulePrescanImpl(service, queryContext.ScanInstance.get(), cache,
+                               queryContext.InMemoryDiagnosticCollector.get());
+  noteScanExitStatus(queryContext, result.getError());
+  return result;
 }
 
 void swift::dependencies::incremental::validateInterModuleDependenciesCache(
     const ModuleDependencyID &rootModuleID, ModuleDependenciesCache &cache,
     std::shared_ptr<llvm::cas::ObjectStore> cas,
+    std::shared_ptr<llvm::cas::ActionCache> actionCache,
     const llvm::sys::TimePoint<> &cacheTimeStamp, llvm::vfs::FileSystem &fs,
-    DiagnosticEngine &diags, bool emitRemarks) {
+    DiagnosticEngine &diags,
+    llvm::function_ref<bool(StringRef)> isDirectoryInvalidated,
+    const llvm::StringMap<std::string> &clangModuleMapFiles, bool emitRemarks) {
   ModuleDependencyIDSet visited;
   ModuleDependencyIDSet modulesRequiringRescan;
-  outOfDateModuleScan(rootModuleID, cache, cas, cacheTimeStamp, fs, diags,
+  outOfDateModuleScan(rootModuleID, cache, cas, actionCache, cacheTimeStamp, fs,
+                      diags, isDirectoryInvalidated, clangModuleMapFiles,
                       emitRemarks, visited, modulesRequiringRescan);
   for (const auto &outOfDateModID : modulesRequiringRescan)
     cache.removeDependency(outOfDateModID);
+
+  // Modules that are not reachable from the root module are not validated
+  // above, so they cannot be reused.
+  std::vector<ModuleDependencyID> unreachableModules;
+  for (auto kind = ModuleDependencyKind::FirstKind;
+       kind != ModuleDependencyKind::LastKind; ++kind)
+    for (const auto &entry : cache.getDependenciesMap(kind)) {
+      ModuleDependencyID moduleID = {entry.getKey().str(), kind};
+      if (!visited.count(moduleID))
+        unreachableModules.push_back(moduleID);
+    }
+  for (const auto &moduleID : unreachableModules) {
+    if (emitRemarks)
+      diags.diagnose(SourceLoc(), diag::remark_scanner_invalidate_unreachable,
+                     moduleID.ModuleName);
+    cache.removeDependency(moduleID);
+  }
 
   // Regardless of invalidation, always re-scan main module.
   cache.removeDependency(rootModuleID);
@@ -1558,15 +1743,20 @@ void swift::dependencies::incremental::validateInterModuleDependenciesCache(
 void swift::dependencies::incremental::outOfDateModuleScan(
     const ModuleDependencyID &moduleID, const ModuleDependenciesCache &cache,
     std::shared_ptr<llvm::cas::ObjectStore> cas,
+    std::shared_ptr<llvm::cas::ActionCache> actionCache,
     const llvm::sys::TimePoint<> &cacheTimeStamp, llvm::vfs::FileSystem &fs,
-    DiagnosticEngine &diags, bool emitRemarks, ModuleDependencyIDSet &visited,
+    DiagnosticEngine &diags,
+    llvm::function_ref<bool(StringRef)> isDirectoryInvalidated,
+    const llvm::StringMap<std::string> &clangModuleMapFiles, bool emitRemarks,
+    ModuleDependencyIDSet &visited,
     ModuleDependencyIDSet &modulesRequiringRescan) {
   // Visit the module's dependencies
   bool hasOutOfDateModuleDependency = false;
   for (const auto &depID : cache.getAllDependencies(moduleID)) {
     // If we have not already visited this module, recurse.
     if (visited.find(depID) == visited.end())
-      outOfDateModuleScan(depID, cache, cas, cacheTimeStamp, fs, diags,
+      outOfDateModuleScan(depID, cache, cas, actionCache, cacheTimeStamp, fs,
+                          diags, isDirectoryInvalidated, clangModuleMapFiles,
                           emitRemarks, visited, modulesRequiringRescan);
 
     // Even if we're not revisiting a dependency, we must check if it's
@@ -1581,7 +1771,8 @@ void swift::dependencies::incremental::outOfDateModuleScan(
                      moduleID.ModuleName);
     modulesRequiringRescan.insert(moduleID);
   } else if (!verifyModuleDependencyUpToDate(
-                 moduleID, cache, cas, cacheTimeStamp, fs, diags, emitRemarks))
+                 moduleID, cache, cas, actionCache, cacheTimeStamp, fs, diags,
+                 isDirectoryInvalidated, clangModuleMapFiles, emitRemarks))
     modulesRequiringRescan.insert(moduleID);
 
   visited.insert(moduleID);
@@ -1590,8 +1781,11 @@ void swift::dependencies::incremental::outOfDateModuleScan(
 bool swift::dependencies::incremental::verifyModuleDependencyUpToDate(
     const ModuleDependencyID &moduleID, const ModuleDependenciesCache &cache,
     std::shared_ptr<llvm::cas::ObjectStore> cas,
+    std::shared_ptr<llvm::cas::ActionCache> actionCache,
     const llvm::sys::TimePoint<> &cacheTimeStamp, llvm::vfs::FileSystem &fs,
-    DiagnosticEngine &diags, bool emitRemarks) {
+    DiagnosticEngine &diags,
+    llvm::function_ref<bool(StringRef)> isDirectoryInvalidated,
+    const llvm::StringMap<std::string> &clangModuleMapFiles, bool emitRemarks) {
   const auto &moduleInfo = cache.findKnownDependency(moduleID);
   auto verifyInputOlderThanCacheTimeStamp = [&cacheTimeStamp, &fs, &diags,
                                              emitRemarks](StringRef moduleName,
@@ -1609,27 +1803,45 @@ bool swift::dependencies::incremental::verifyModuleDependencyUpToDate(
     return true;
   };
 
-  auto verifyCASID = [cas, &diags, emitRemarks](StringRef moduleName,
-                                                     const std::string &casID) {
+  auto emitMissingCASInputRemark = [&](StringRef casID) {
+    if (emitRemarks)
+      diags.diagnose(SourceLoc(), diag::remark_scanner_invalidate_missing_cas,
+                     moduleID.ModuleName, casID);
+  };
+
+  auto emitCASErrorRemark = [&](llvm::Error err) {
+    if (emitRemarks)
+      diags.diagnose(SourceLoc(), diag::remark_scanner_invalidate_cas_error,
+                     moduleID.ModuleName, toString(std::move(err)));
+    else
+      consumeError(std::move(err));
+  };
+
+  auto verifyAndGetCASID =
+      [&](const std::string &casID) -> std::optional<llvm::cas::CASID> {
     if (!cas) {
       // If the wrong cache is passed.
       if (emitRemarks)
         diags.diagnose(SourceLoc(),
                        diag::remark_scanner_invalidate_configuration,
-                       moduleName);
-      return false;
+                       moduleID.ModuleName);
+      return std::nullopt;
     }
     auto ID = cas->parseID(casID);
     if (!ID) {
-      if (emitRemarks)
-        diags.diagnose(SourceLoc(), diag::remark_scanner_invalidate_cas_error,
-                       moduleName, toString(ID.takeError()));
-      return false;
+      emitCASErrorRemark(ID.takeError());
+      return std::nullopt;
     }
+    return *ID;
+  };
+
+  auto verifyCASID = [&](const std::string &casID) {
+    auto ID = verifyAndGetCASID(casID);
+    if (!ID)
+      return false;
+
     if (!cas->getReference(*ID)) {
-      if (emitRemarks)
-        diags.diagnose(SourceLoc(), diag::remark_scanner_invalidate_missing_cas,
-                       moduleName, casID);
+      emitMissingCASInputRemark(casID);
       return false;
     }
     return true;
@@ -1637,11 +1849,37 @@ bool swift::dependencies::incremental::verifyModuleDependencyUpToDate(
 
   // Check CAS inputs exist
   if (const auto casID = moduleInfo.getClangIncludeTree())
-    if (!verifyCASID(moduleID.ModuleName, *casID))
+    if (!verifyCASID(*casID))
       return false;
   if (const auto casID = moduleInfo.getCASFSRootID())
-    if (!verifyCASID(moduleID.ModuleName, *casID))
+    if (!verifyCASID(*casID))
       return false;
+
+  // The cache key of a module built from source is referenced by the command
+  // line of its dependents, so it must still be in CAS for their cache keys to
+  // be computed when they are re-scanned. The CAS inputs above do not ensure
+  // this since they can be shared by scans with different configurations.
+  if (!moduleInfo.isSwiftBinaryModule() &&
+      !moduleInfo.getModuleCacheKey().empty())
+    if (!verifyCASID(moduleInfo.getModuleCacheKey()))
+      return false;
+
+  // For swift binary module, the cache key and output is setup during scanning
+  // time. Need re-scan if the cache key and the cache result is not in CAS.
+  if (moduleInfo.isSwiftBinaryModule() && !moduleInfo.getModuleCacheKey().empty()) {
+    if (auto casID = verifyAndGetCASID(moduleInfo.getModuleCacheKey())) {
+      auto result = actionCache->get(*casID);
+      if (!result) {
+        emitCASErrorRemark(result.takeError());
+        return false;
+      }
+      if (!*result || !cas->getReference(**result)) {
+        emitMissingCASInputRemark(moduleInfo.getModuleCacheKey());
+        return false;
+      }
+    } else
+      return false;
+  }
 
   // Check interface file for Swift textual modules
   if (const auto &textualModuleDetails = moduleInfo.getAsSwiftInterfaceModule())
@@ -1666,10 +1904,36 @@ bool swift::dependencies::incremental::verifyModuleDependencyUpToDate(
       return false;
 
   // Check header/modulemap source files for a Clang dependency
-  if (const auto &clangModuleDetails = moduleInfo.getAsClangModule())
+  if (const auto &clangModuleDetails = moduleInfo.getAsClangModule()) {
+    // Check if a different module map now defines this module.
+    if (auto it = clangModuleMapFiles.find(moduleID.ModuleName);
+        it == clangModuleMapFiles.end()) {
+      // Skip over the module if is not in the map.
+      if (emitRemarks)
+        diags.diagnose(SourceLoc(), diag::remark_scanner_module_map_not_found,
+                       moduleID.ModuleName);
+    } else if (it->getValue() != clangModuleDetails->moduleMapFile) {
+      if (emitRemarks)
+        diags.diagnose(SourceLoc(), diag::remark_scanner_invalidate_module_map,
+                       moduleID.ModuleName, clangModuleDetails->moduleMapFile,
+                       it->getValue());
+      return false;
+    }
+
     for (const auto &fileInput : clangModuleDetails->fileDependencies)
       if (!verifyInputOlderThanCacheTimeStamp(moduleID.ModuleName, fileInput))
         return false;
+
+    // Check whether any directory dependency was invalidated
+    for (const auto &dir : clangModuleDetails->directoryDependencies) {
+      if (isDirectoryInvalidated(dir)) {
+        if (emitRemarks)
+          diags.diagnose(SourceLoc(), diag::remark_scanner_invalidate_directory,
+                         moduleID.ModuleName, dir);
+        return false;
+      }
+    }
+  }
 
   return true;
 }

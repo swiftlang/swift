@@ -20,14 +20,11 @@
 #include "swift/AST/GenericParamList.h"
 #include "swift/AST/SourceFile.h" // only for isMacroSignatureFile
 #include "swift/AST/TypeRepr.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/Nullability.h"
 #include "swift/Parse/IDEInspectionCallbacks.h"
 #include "swift/Parse/Lexer.h"
 #include "swift/Parse/Parser.h"
+#include "swift/Parse/ParserResult.h"
 #include "llvm/ADT/APInt.h"
-#include "llvm/ADT/SmallString.h"
-#include "llvm/ADT/Twine.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/SaveAndRestore.h"
 
@@ -59,8 +56,8 @@ Parser::ParsedTypeAttributeList::applyAttributesToType(Parser &p,
     ty = new (p.Context) SendingTypeRepr(ty, SendingLoc);
   }
 
-  if (CallerIsolatedLoc.isValid()) {
-    ty = new (p.Context) CallerIsolatedTypeRepr(ty, CallerIsolatedLoc);
+  if (NonisolatedNonsendingLoc.isValid()) {
+    ty = new (p.Context) NonisolatedNonsendingTypeRepr(ty, NonisolatedNonsendingLoc);
   }
 
   if (lifetimeEntry) {
@@ -180,9 +177,28 @@ ParserResult<TypeRepr> Parser::parseTypeSimple(
     tildeLoc = consumeToken();
   }
 
+  auto diagnoseAndRecover = [&]() -> ParserResult<TypeRepr> {
+    {
+      auto diag = diagnose(Tok, MessageID);
+      // If the next token is closing or separating, the type was likely
+      // forgotten
+      if (Tok.isAny(tok::r_paren, tok::r_brace, tok::r_square, tok::arrow,
+                    tok::equal, tok::comma, tok::semi))
+        diag.fixItInsert(getEndOfPreviousLoc(), " <#type#>");
+    }
+    if (Tok.isKeyword() && !Tok.isAtStartOfLine()) {
+      ty = makeParserErrorResult(ErrorTypeRepr::create(Context, Tok.getLoc()));
+      consumeToken();
+      return ty;
+    }
+    checkForInputIncomplete();
+    return nullptr;
+  };
+
   switch (Tok.getKind()) {
   case tok::kw_Self:
   case tok::identifier:
+  case tok::colon_colon:
     // In SIL files (not just when parsing SIL types), accept the
     // Pack{} syntax for spelling variadic type packs.
     if (isInSILMode() && Tok.isContextualKeyword("Pack") &&
@@ -225,7 +241,10 @@ ParserResult<TypeRepr> Parser::parseTypeSimple(
     }
     break;
   case tok::kw_Any:
-    ty = parseAnyType();
+    if (peekToken().is(tok::colon_colon))
+      ty = parseTypeIdentifier(/*base=*/nullptr);
+    else
+      ty = parseAnyType();
     break;
   case tok::l_paren:
     ty = parseTypeTupleBody();
@@ -245,29 +264,26 @@ ParserResult<TypeRepr> Parser::parseTypeSimple(
     break;
   }
   case tok::kw__:
-    ty = makeParserResult(new (Context) PlaceholderTypeRepr(consumeToken()));
+    if (peekToken().is(tok::colon_colon))
+      ty = parseTypeIdentifier(/*base=*/nullptr);
+    else
+      ty = makeParserResult(new (Context) PlaceholderTypeRepr(consumeToken()));
     break;
   case tok::kw_protocol:
     if (startsWithLess(peekToken())) {
       ty = parseOldStyleProtocolComposition();
       break;
     }
-    LLVM_FALLTHROUGH;
+    return diagnoseAndRecover();
+  case tok::kw_self:
+  case tok::kw_super:
+    if (peekToken().is(tok::colon_colon)) {
+      ty = parseTypeIdentifier(/*base=*/nullptr);
+      break;
+    }
+    return diagnoseAndRecover();
   default:
-    {
-      auto diag = diagnose(Tok, MessageID);
-      // If the next token is closing or separating, the type was likely forgotten
-      if (Tok.isAny(tok::r_paren, tok::r_brace, tok::r_square, tok::arrow,
-                    tok::equal, tok::comma, tok::semi))
-        diag.fixItInsert(getEndOfPreviousLoc(), " <#type#>");
-    }
-    if (Tok.isKeyword() && !Tok.isAtStartOfLine()) {
-      ty = makeParserErrorResult(ErrorTypeRepr::create(Context, Tok.getLoc()));
-      consumeToken();
-      return ty;
-    }
-    checkForInputIncomplete();
-    return nullptr;
+    return diagnoseAndRecover();
   }
 
   // '.X', '.Type', '.Protocol', '?', '!', '[]'.
@@ -391,6 +407,71 @@ ParserResult<TypeRepr> Parser::parseSILBoxType(GenericParamList *generics,
   return makeParserResult(attrs.applyAttributesToType(*this, repr));
 }
 
+/// The CoroutineFunctions feature specifies yields in the effects position:
+///   func f() yields (T) -> R
+ParserStatus Parser::parseYieldTypes(TupleTypeRepr *&yieldTypes) {
+  if (!Tok.isContextualKeyword("yields"))
+    return makeParserSuccess();
+
+  if (!Context.LangOpts.hasFeature(Feature::CoroutineFunctions)) {
+    diagnose(Tok, diag::yields_requires_coroutine_functions);
+    return makeParserError();
+  }
+
+  consumeToken();
+
+  Parser::StructureMarkerRAII ParsingYieldTypes(*this, Tok);
+  SourceLoc RPLoc, LPLoc = consumeToken(tok::l_paren);
+
+  SmallVector<TupleTypeReprElement, 8> ElementsR;
+  ParserStatus status =
+      parseList(tok::r_paren, LPLoc, RPLoc,
+                /*AllowSepAfterLast=*/true,
+                diag::expected_rparen_tuple_type_list, [&]() -> ParserStatus {
+                  TupleTypeReprElement element;
+
+                  // Parse the type annotation.
+                  auto type = parseType(diag::expected_yield_type);
+                  if (type.hasCodeCompletion())
+                    return makeParserCodeCompletionStatus();
+                  if (type.isNull())
+                    return makeParserError();
+                  element.Type = type.get();
+
+                  // Record the ',' location.
+                  if (Tok.is(tok::comma))
+                    element.TrailingCommaLoc = Tok.getLoc();
+
+                  ElementsR.push_back(element);
+                  return makeParserSuccess();
+                });
+
+  yieldTypes =
+      TupleTypeRepr::create(Context, ElementsR, SourceRange(LPLoc, RPLoc));
+  return status;
+}
+
+/// The SingleYieldFunctions feature specifies the yield type in the result
+/// position:
+///   func f() -> yield [borrow|inout] T
+ParserResult<TypeRepr> Parser::parseSingleYieldResult() {
+  SourceLoc yieldLoc = consumeToken();
+  ParamSpecifier specifier = ParamSpecifier::Consuming;
+  if (Tok.isContextualKeyword("borrow")) {
+    consumeToken();
+    specifier = ParamSpecifier::Borrowing;
+  } else if (Tok.is(tok::kw_inout)) {
+    consumeToken(tok::kw_inout);
+    specifier = ParamSpecifier::InOut;
+  }
+
+  ParserResult<TypeRepr> type = parseType(diag::expected_type_function_result);
+  if (type.isNull()) {
+    return type;
+  }
+  return makeParserResult(
+      type, new (Context) YieldTypeRepr(type.get(), yieldLoc, specifier));
+}
 
 /// parseTypeScalar
 ///   type-scalar:
@@ -398,7 +479,8 @@ ParserResult<TypeRepr> Parser::parseSILBoxType(GenericParamList *generics,
 ///     attribute-list type-function
 ///
 ///   type-function:
-///     type-composition 'async'? 'throws'? '->' type-scalar
+///     type-composition 'async'? 'throws'? '->' ('yields' type-scalar)?
+///     type-scalar
 ///
 ParserResult<TypeRepr> Parser::parseTypeScalar(
     Diag<> MessageID, ParseTypeReason reason) {
@@ -461,11 +543,13 @@ ParserResult<TypeRepr> Parser::parseTypeScalar(
   SourceLoc asyncLoc;
   SourceLoc throwsLoc;
   TypeRepr *thrownTy = nullptr;
+  TupleTypeRepr *yieldsTy = nullptr;
   if (isAtFunctionTypeArrow()) {
     status |= parseEffectsSpecifiers(SourceLoc(),
                                      asyncLoc, /*reasync=*/nullptr,
                                      throwsLoc, /*rethrows=*/nullptr,
                                      thrownTy);
+    status |= parseYieldTypes(yieldsTy);
   }
 
   // Handle type-function if we have an arrow.
@@ -479,8 +563,10 @@ ParserResult<TypeRepr> Parser::parseTypeScalar(
                            thrownTy);
 
     ParserResult<TypeRepr> SecondHalf =
-        parseTypeScalar(diag::expected_type_function_result,
-                        ParseTypeReason::Unspecified);
+        Tok.isContextualKeyword("yield")
+            ? parseSingleYieldResult()
+            : parseTypeScalar(diag::expected_type_function_result,
+                              ParseTypeReason::Unspecified);
     status |= SecondHalf;
     if (SecondHalf.isNull()) {
       status.setIsParseError();
@@ -560,10 +646,10 @@ ParserResult<TypeRepr> Parser::parseTypeScalar(
       }
     }
 
-    tyR = new (Context) FunctionTypeRepr(generics, argsTyR, asyncLoc, throwsLoc,
-                                         thrownTy, arrowLoc, SecondHalf.get(),
-                                         patternGenerics, patternSubsTypes,
-                                         invocationSubsTypes);
+    tyR = new (Context)
+        FunctionTypeRepr(generics, argsTyR, asyncLoc, throwsLoc, thrownTy,
+                         yieldsTy, arrowLoc, SecondHalf.get(), patternGenerics,
+                         patternSubsTypes, invocationSubsTypes);
   } else if (auto firstGenerics = generics ? generics : patternGenerics) {
     // Only function types may be generic.
     auto brackets = firstGenerics->getSourceRange();
@@ -644,27 +730,6 @@ ParserResult<TypeRepr> Parser::parseType(Diag<> MessageID,
   return ty;
 }
 
-ParserResult<TypeRepr> Parser::parseTypeWithOpaqueParams(Diag<> MessageID) {
-  GenericParamList *genericParams = nullptr;
-  if (Context.LangOpts.hasFeature(Feature::NamedOpaqueTypes)) {
-    auto result = maybeParseGenericParams();
-    genericParams = result.getPtrOrNull();
-    if (result.hasCodeCompletion())
-      return makeParserCodeCompletionStatus();
-  }
-
-  auto typeResult = parseType(MessageID);
-  if (auto type = typeResult.getPtrOrNull()) {
-    return makeParserResult(
-        ParserStatus(typeResult),
-        genericParams ? new (Context)
-                            NamedOpaqueReturnTypeRepr(type, genericParams)
-                      : type);
-  } else {
-    return typeResult;
-  }
-}
-
 ParserResult<TypeRepr> Parser::parseDeclResultType(Diag<> MessageID) {
   auto codeCompleteResult = [&]() {
     // Synthesize an ErrorTypeRepr here to ensure we extend the result type of
@@ -681,7 +746,7 @@ ParserResult<TypeRepr> Parser::parseDeclResultType(Diag<> MessageID) {
     return codeCompleteResult();
   }
 
-  auto result = parseTypeWithOpaqueParams(MessageID);
+  auto result = parseType(MessageID);
   if (result.hasCodeCompletion())
     return codeCompleteResult();
 
@@ -958,15 +1023,80 @@ Parser::parseTypeSimpleOrComposition(Diag<> MessageID, ParseTypeReason reason) {
   }
 
   auto applyOpaque = [&](TypeRepr *type) -> TypeRepr * {
+    if (opaqueLoc.isInvalid() && anyLoc.isInvalid()) {
+      return type;
+    }
+
+    // Unwrap any layers of optionality, keeping track of what we peeled off.
+    SmallVector<TypeRepr *, 2> optionals;
+    TypeRepr *base = type;
+    InverseTypeRepr *inverseToReapply = nullptr;
+
+    if (auto *inv = dyn_cast<InverseTypeRepr>(base)) {
+      inverseToReapply = inv;
+      base = inv->getConstraint();
+    }
+
+    while (true) {
+      if (auto *opt = dyn_cast<OptionalTypeRepr>(base)) {
+        optionals.push_back(base);
+        base = opt->getBase();
+      } else if (auto *iuo =
+                     dyn_cast<ImplicitlyUnwrappedOptionalTypeRepr>(base)) {
+        optionals.push_back(base);
+        base = iuo->getBase();
+      } else {
+        break;
+      }
+    }
+
+    if (inverseToReapply) {
+      base = new (Context) InverseTypeRepr(inverseToReapply->getTildeLoc(), base);
+    }
+
+    // If this was a composition with `some` or `any`, the optional sugar is
+    // parsed as bound to the elements, not to the whole composition. Check the
+    // last element so that if we have something like `some P & Q?`, we can
+    // diagnose it specifically with a fix-it.
+    if (auto *comp = dyn_cast<CompositionTypeRepr>(base)) {
+      if (!comp->getTypes().empty()) {
+        auto *last = comp->getTypes().back();
+        auto *lastForDiag = last;
+        if (auto *inv = dyn_cast<InverseTypeRepr>(lastForDiag)) {
+          lastForDiag = inv->getConstraint();
+        }
+        if (isa<OptionalTypeRepr>(lastForDiag) ||
+            isa<ImplicitlyUnwrappedOptionalTypeRepr>(lastForDiag)) {
+          diagnose(last->getEndLoc(),
+                   diag::confusing_some_any_optional_composition)
+              .fixItInsert(comp->getStartLoc(), "(")
+              .fixItInsert(last->getEndLoc(), ")");
+        }
+      }
+    }
+
+    // Apply the opaque or existential typing.
+    TypeRepr *result = base;
     if (opaqueLoc.isValid() &&
         (anyLoc.isInvalid() || SourceMgr.isBeforeInBuffer(opaqueLoc, anyLoc))) {
-      type = new (Context) OpaqueReturnTypeRepr(opaqueLoc, type);
+      result = new (Context) OpaqueReturnTypeRepr(opaqueLoc, result);
     } else if (anyLoc.isValid()) {
-      type = new (Context) ExistentialTypeRepr(anyLoc, type);
+      result = new (Context) ExistentialTypeRepr(anyLoc, result);
     }
-    return type;
+
+    // Re-wrap the optionals.
+    for (auto *optRepr : llvm::reverse(optionals)) {
+      if (auto *opt = dyn_cast<OptionalTypeRepr>(optRepr)) {
+        result = new (Context) OptionalTypeRepr(result, opt->getQuestionLoc());
+      } else if (auto *iuo =
+                     dyn_cast<ImplicitlyUnwrappedOptionalTypeRepr>(optRepr)) {
+        result = new (Context) ImplicitlyUnwrappedOptionalTypeRepr(
+            result, iuo->getExclamationLoc());
+      }
+    }
+    return result;
   };
-  
+
   // Parse the first type
   ParserResult<TypeRepr> FirstType = parseTypeSimple(MessageID, reason);
   if (FirstType.isNull())
@@ -1318,13 +1448,14 @@ ParserResult<TypeRepr> Parser::parseTypeTupleBody() {
 }
 
 ParserResult<TypeRepr> Parser::parseTypeInlineArray(SourceLoc lSquare) {
-  ASSERT(Context.LangOpts.hasFeature(Feature::InlineArrayTypeSugar));
-
   ParserStatus status;
 
   // 'isStartOfInlineArrayTypeBody' means we should at least have a type and
   // 'of' to start with.
   auto count = parseTypeOrValue();
+  if (count.isNull())
+    return makeParserError();
+
   auto *countTy = count.get();
   status |= count;
 
@@ -1521,22 +1652,64 @@ ParserResult<TypeRepr> Parser::parseTypeOrValue() {
 
 ParserResult<TypeRepr> Parser::parseTypeOrValue(Diag<> MessageID,
                                                 ParseTypeReason reason) {
+  if (canParseGenericValueLiteral())
+    return parseGenericValueLiteral();
+
+  // Look ahead to consider if this is a generic value expression
+  // or possibly a tuple type with a postfix grammar
+  bool shouldParseValueExpr = false;
+  if (Context.LangOpts.hasFeature(Feature::LiteralExpressions) &&
+      Tok.is(tok::l_paren)) {
+    BacktrackingScope backtrack(*this);
+    skipSingle();
+    if (Tok.is(tok::comma) || startsWithGreater(Tok) ||
+        (Tok.isContextualKeyword("of") && !Tok.isAtStartOfLine()))
+      shouldParseValueExpr = true;
+  }
+
+  if (shouldParseValueExpr) {
+    // Ensure that constituent references get parsed as declaration references,
+    // not type references.
+    llvm::SaveAndRestore<PatternBindingState> X(
+        InBindingPattern, PatternBindingState::NotInBinding);
+    auto expr = parseExprPrimary(MessageID, false);
+    if (expr.isNull()) {
+      diagnose(Tok, MessageID);
+      return makeParserError();
+    }
+    return makeParserResult(
+        new (Context) GenericArgumentExprTypeRepr(expr.get(), &Context));
+  } else {
+    return parseType(MessageID, reason);
+  }
+}
+
+bool Parser::canParseGenericValueLiteral() {
+  return (Tok.isMinus() && peekToken().is(tok::integer_literal)) ||
+         Tok.is(tok::integer_literal);
+}
+
+ParserResult<TypeRepr> Parser::parseGenericValueLiteral() {
   // Eat any '-' preceding integer literals.
   SourceLoc minusLoc;
   if (Tok.isMinus() && peekToken().is(tok::integer_literal)) {
     minusLoc = consumeToken();
   }
 
-  // Attempt to parse values first. Right now the only value that can be parsed
+  // Attempt to parse the integer value
   // as a type are integers.
-  if (Tok.is(tok::integer_literal)) {
-    auto text = copyAndStripUnderscores(Tok.getText());
-    auto loc = consumeToken(tok::integer_literal);
-    return makeParserResult(new (Context) IntegerTypeRepr(text, loc, minusLoc));
+  if (!Tok.is(tok::integer_literal)) {
+    diagnose(Tok, diag::expected_integer_generic_value);
+    return makeParserError();
   }
 
-  // Otherwise, attempt to parse a regular type.
-  return parseType(MessageID, reason);
+  auto digitsText = copyAndStripUnderscores(Tok.getText());
+  auto loc = consumeToken(tok::integer_literal);
+  auto intLitExpr = new (Context) IntegerLiteralExpr(digitsText, loc, false);
+  if (minusLoc)
+    intLitExpr->setNegative(minusLoc);
+  return makeParserResult(
+      new (Context) GenericArgumentExprTypeRepr(intLitExpr, &Context));
 }
 
 //===----------------------------------------------------------------------===//
@@ -1606,8 +1779,24 @@ bool Parser::canParseGenericArguments() {
   }
 
   do {
-    if (!canParseType())
+    // With LiteralExpressions enabled, a generic argument may be a
+    // parenthesized value expression such as '(1 + 2)'. Treat a parenthesized
+    // group as a value expression only when it is immediately followed by ','
+    // or '>'; otherwise parse it as a type so that parenthesized and function
+    // types like '(Int, Int) -> Bool' are still recognized.
+    bool parsedValueExpr = false;
+    if (Context.LangOpts.hasFeature(Feature::LiteralExpressions) &&
+        Tok.is(tok::l_paren)) {
+      CancellableBacktrackingScope backtrack(*this);
+      skipSingle();
+      if (Tok.is(tok::comma) || startsWithGreater(Tok)) {
+        backtrack.cancelBacktrack();
+        parsedValueExpr = true;
+      }
+    }
+    if (!parsedValueExpr && !canParseType())
       return false;
+
     // Parse the comma, if the list continues.
     // This could be the trailing comma.
   } while (consumeIf(tok::comma) && !startsWithGreater(Tok));
@@ -1824,14 +2013,14 @@ bool Parser::canParseType() {
 }
 
 bool Parser::canParseStartOfInlineArrayType() {
-  if (!Context.LangOpts.hasFeature(Feature::InlineArrayTypeSugar))
-    return false;
-
   // We must have at least '[<type> of', which cannot be any other kind of
   // expression or type. We specifically look for any type, not just integers
   // for better recovery in e.g cases where the user writes '[Int of 2]'. We
   // only do type-scalar since variadics would be ambiguous e.g 'Int...of'.
-  if (!canParseTypeScalar())
+  if (Context.LangOpts.hasFeature(Feature::LiteralExpressions) &&
+      Tok.is(tok::l_paren))
+    skipSingle(); // Assume a parentheses-delimited value expression
+  else if (!canParseTypeScalar())
     return false;
 
   // For now we don't allow multi-line since that would require
@@ -1844,9 +2033,6 @@ bool Parser::canParseStartOfInlineArrayType() {
 }
 
 bool Parser::isStartOfInlineArrayTypeBody() {
-  if (!Context.LangOpts.hasFeature(Feature::InlineArrayTypeSugar))
-    return false;
-
   BacktrackingScope backtrack(*this);
   return canParseStartOfInlineArrayType();
 }
@@ -1856,7 +2042,7 @@ bool Parser::canParseCollectionType() {
     return false;
 
   // Check to see if we have an InlineArray sugar type.
-  if (Context.LangOpts.hasFeature(Feature::InlineArrayTypeSugar)) {
+  {
     CancellableBacktrackingScope backtrack(*this);
     if (canParseStartOfInlineArrayType()) {
       backtrack.cancelBacktrack();
@@ -1880,6 +2066,9 @@ bool Parser::canParseCollectionType() {
 }
 
 bool Parser::canParseTypeIdentifier() {
+  // Parse a module selector, if present.
+  parseModuleSelector();
+  
   // Parse an identifier.
   //
   // FIXME: We should expect e.g. 'X.var'. Almost any keyword is a valid member component.
@@ -1975,7 +2164,7 @@ bool Parser::canParseTypeTupleBody() {
           skipSingle();
         }
       }
-    } while (consumeIf(tok::comma));
+    } while (consumeIf(tok::comma) && Tok.isNot(tok::r_paren));
   }
   
   return consumeIf(tok::r_paren);
@@ -2004,6 +2193,12 @@ bool Parser::isAtFunctionTypeArrow() {
       return true;
 
     return false;
+  } else if (Tok.isContextualKeyword("yields") &&
+             peekToken().is(tok::l_paren)) {
+    BacktrackingScope backtrack(*this);
+    consumeToken();
+    skipSingle();
+    return isAtFunctionTypeArrow();
   }
 
   // Don't look for '->' in code completion. The user may write it later.

@@ -18,9 +18,9 @@
 #include "swift/AST/FileUnit.h"
 #include "swift/AST/Identifier.h"
 #include "swift/AST/LazyResolver.h"
-#include "swift/AST/LinkLibrary.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/SILLayout.h"
+#include "swift/AST/SerializableHiddenTypeInfoRepresentation.h"
 #include "swift/Basic/BasicSourceInfo.h"
 #include "swift/Basic/LLVM.h"
 #include "swift/Serialization/Validation.h"
@@ -30,7 +30,6 @@
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/TinyPtrVector.h"
 #include "llvm/Bitstream/BitstreamReader.h"
-#include "llvm/Support/Compiler.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/MemoryBuffer.h"
 
@@ -142,24 +141,20 @@ public:
   public:
     /*implicit*/ Serialized(serialization::BitOffset offset) : Value(offset) {}
 
-    bool isComplete() const {
-      return Value.template is<T>();
-    }
+    bool isComplete() const { return isa<T>(Value); }
 
-    T get() const {
-      return Value.template get<T>();
-    }
+    T get() const { return cast<T>(Value); }
 
     /*implicit*/ operator T() const {
       return get();
     }
 
     /*implicit*/ operator serialization::BitOffset() const {
-      return Value.template get<serialization::BitOffset>();
+      return cast<serialization::BitOffset>(Value);
     }
 
     /*implicit*/ operator RawBitOffset() const {
-      return Value.template get<serialization::BitOffset>();
+      return cast<serialization::BitOffset>(Value);
     }
 
     Serialized &operator=(T deserialized) {
@@ -309,6 +304,10 @@ private:
   /// Identifiers referenced by this module.
   MutableArrayRef<SerializedIdentifier> Identifiers;
 
+  MutableArrayRef<Serialized<Decl *>> HiddenTypeLayoutInfoDecls;
+  llvm::DenseMap<uint32_t, uint32_t> HiddenTypeFallbackMap;
+  std::vector<std::unique_ptr<AbstractTypeLayout>> DeserializedHiddenTypeLayouts;
+
   using SerializedDeclMembersTable =
       ModuleFileSharedCore::SerializedDeclMembersTable;
 
@@ -317,6 +316,12 @@ private:
 
   llvm::DenseMap<const Decl *, Identifier> PrivateDiscriminatorsByValue;
   llvm::DenseMap<const Decl *, StringRef> FilenamesForPrivateValues;
+
+  /// Classes whose dependency types are currently being checked. A class
+  /// re-entered while in this set skips the checks, which avoids infinite
+  /// recursion when superclasses name each other, as in `class A: Base<B>`
+  /// and `class B: Base<A>`.
+  llvm::SmallDenseSet<serialization::DeclID, 4> ClassesResolvingDependencies;
 
   TinyPtrVector<Decl *> ImportDecls;
 
@@ -505,7 +510,7 @@ private:
   llvm::Expected<Pattern *> readPattern(DeclContext *owningDC);
 
   llvm::Expected<ParameterList *> readParameterList();
-  
+
   /// Reads a generic param list from \c DeclTypeCursor.
   ///
   /// If the record at the cursor is not a generic param list, returns null
@@ -595,6 +600,10 @@ public:
 
   StringRef getPublicModuleName() const {
     return Core->PublicModuleName;
+  }
+
+  StringRef getOSLogStringSectionName() const {
+    return Core->OSLogStringSectionName;
   }
 
   /// The ABI name of the module.
@@ -713,6 +722,19 @@ public:
 
   /// \c true if this module was built with strict memory safety.
   bool strictMemorySafety() const { return Core->strictMemorySafety(); }
+
+  /// The code generation model used by this module.
+  CodeGenerationModel codeGenerationModel() const {
+    return Core->codeGenerationModel();
+  }
+
+
+  /// \c true if this module was built with aggressive CMO
+  /// (the flag -cross-module-optimization).
+  bool isAggressiveCMOEnabled() const { return Core->isAggressiveCMOEnabled(); }
+
+  /// The library level of this module.
+  LibraryLevel getLibraryLevel() const { return Core->getLibraryLevel(); }
 
   /// Associates this module file with the AST node representing it.
   ///
@@ -922,8 +944,11 @@ public:
   /// Has no effect in NDEBUG builds.
   void verify() const;
 
-  virtual void loadAllMembers(Decl *D,
-                              uint64_t contextData) override;
+  // For now, loadStorageMembers() does the job of loading both storage and
+  // non-storage members. In the future, these responsibilities may be divided
+  // between the two methods so that we do not deserialize unneeded members.
+  virtual void loadStorageMembers(Decl *D, uint64_t contextData) override;
+  virtual void loadNonStorageMembers(Decl *D, uint64_t contextData) override {}
 
   virtual TinyPtrVector<ValueDecl *>
   loadNamedMembers(const IterableDeclContext *IDC, DeclBaseName N,
@@ -949,23 +974,36 @@ public:
   virtual Type loadTypeEraserType(const TypeEraserAttr *TRA,
                                   uint64_t contextData) override;
 
+  virtual VarDecl *loadTailAllocatedCountsDecl(const TailAllocatedAttr *attr,
+                                               uint64_t contextData) override;
+
   virtual void finishNormalConformance(NormalProtocolConformance *conformance,
                                        uint64_t contextData) override;
 
-  void
+  virtual void
   loadRequirementSignature(const ProtocolDecl *proto, uint64_t contextData,
                            SmallVectorImpl<Requirement> &requirements,
                            SmallVectorImpl<ProtocolTypeAlias> &typeAliases) override;
 
-  void
+  virtual void
   loadAssociatedTypes(
       const ProtocolDecl *proto, uint64_t contextData,
       SmallVectorImpl<AssociatedTypeDecl *> &assocTypes) override;
 
-  void
+  virtual void
   loadPrimaryAssociatedTypes(
       const ProtocolDecl *proto, uint64_t contextData,
       SmallVectorImpl<AssociatedTypeDecl *> &assocTypes) override;
+
+  virtual void
+  finishOpaqueTypeDecl(OpaqueTypeDecl *opaqueDecl,
+                       uint64_t contextData) override;
+
+  void deserializeConditionalSubstitutions(
+      SmallVectorImpl<OpaqueTypeDecl::ConditionallyAvailableSubstitutions *>
+          &limitedAvailability);
+  void deserializeConditionalSubstitutionAvailabilityQueries(
+      SmallVectorImpl<AvailabilityQuery> &queries);
 
   std::optional<StringRef> getGroupNameById(unsigned Id) const;
   std::optional<StringRef> getSourceFileNameById(unsigned Id) const;
@@ -1039,6 +1077,13 @@ public:
     serialization::DeclID DID,
     llvm::function_ref<bool(DeclAttributes)> matchAttributes = nullptr);
 
+  llvm::Expected<HiddenTypeLayoutInfoDecl *>
+  getHiddenTypeLayoutInfoDecl(serialization::DeclID DID);
+
+  void consumeHiddenTypeXRefPathPieces(
+      llvm::BitstreamCursor &cursor, uint32_t pathLen,
+      SmallVectorImpl<HiddenTypeLayoutInfoDecl::XRefPathPiece> &pieces);
+
   /// Returns the decl context with the given ID, deserializing it if needed.
   DeclContext *getDeclContext(serialization::DeclContextID DID);
 
@@ -1111,6 +1156,8 @@ public:
 
   /// Reads pattern initializer text from \c DeclTypeCursor, if present.
   std::optional<StringRef> maybeReadPatternInitializerText();
+
+  llvm::Expected<SmallVector<AnyFunctionType::Yield, 1>> readYieldList();
 };
 
 template <typename T, typename RawData>

@@ -22,11 +22,17 @@
 import AST
 import SIL
 
-private let verbose = false
+private func log(_ message: @autoclosure () -> String) {
+  llvmDebug("lifetime-dependence-diagnostics", message())
+}
 
-private func log(prefix: Bool = true, _ message: @autoclosure () -> String) {
-  if verbose {
-    debugLog(prefix: prefix, message())
+// @noescape functions cannot yet compose other types, but they can be wrapped in an arbitrary number of Optionals.
+extension AST.`Type` {
+  var fullyUnwrappedType: AST.`Type` {
+    if !self.isOptional {
+      return self
+    }
+    return self.genericArgumentsOfNominalType[0].fullyUnwrappedType
   }
 }
 
@@ -39,13 +45,11 @@ private func log(prefix: Bool = true, _ message: @autoclosure () -> String) {
 let lifetimeDependenceDiagnosticsPass = FunctionPass(
   name: "lifetime-dependence-diagnostics")
 { (function: Function, context: FunctionPassContext) in
-  log(prefix: false, "\n--- Diagnosing lifetime dependence in \(function.name)")
+  log("\n--- Diagnosing lifetime dependence in \(function.name)")
   log("\(function)")
   log("\(function.convention)")
 
-  for argument in function.arguments
-      where !argument.type.isEscapable(in: function)
-  {
+  for argument in function.arguments where !argument.type.isEscapable(in: function) {
     // Indirect results are not checked here. Type checking ensures
     // that they have a lifetime dependence.
     if let lifetimeDep = LifetimeDependence(argument, context) {
@@ -56,10 +60,21 @@ let lifetimeDependenceDiagnosticsPass = FunctionPass(
     if let markDep = instruction as? MarkDependenceInstruction, markDep.isUnresolved {
       if let lifetimeDep = LifetimeDependence(markDep, context) {
         if analyze(dependence: lifetimeDep, context) {
+          // A mark_dependence that forwards an escapable value currently must be marked "escaping". Marking it
+          // nonescaping requires proving that all of the dependent uses including projections are discoverable (it
+          // cannot have any "pointer-escape" uses), and all those uses are within the base lifetime. The
+          // LifetimeDependenceDefUseWalker, however, simply ignores escapable values and reports success. Until we have
+          // a separate analysis for escapable values, conservatively mark them as "escaping" even when lifetime
+          // dependence analysis succeeded.
+          let objectType = markDep.valueOrAddress.type.objectType
+          if (objectType.mayEscape(in: function) && !objectType.isTrivial(in: function)) {
+            markDep.settleToEscaping(context)
+            continue
+          }
           // Note: This promotes the mark_dependence flag but does not invalidate analyses; preserving analyses is good,
           // although the change won't appear in -sil-print-function. Ideally, we could notify context of a flag change
           // without invalidating analyses.
-          lifetimeDep.resolve(context)
+          markDep.resolveToNonEscaping(context)
           continue
         }
       }
@@ -70,21 +85,6 @@ let lifetimeDependenceDiagnosticsPass = FunctionPass(
       // need to set this flag during diagnostics because, for escapable types, mark_dependence [unresolved] will all be
       // settled during an early LifetimeNormalization pass.
       markDep.settleToEscaping(context)
-      continue
-    }
-    if let apply = instruction as? FullApplySite, !apply.hasResultDependence {
-      // Handle ~Escapable results that do not have a lifetime dependence. This includes implicit initializers, calls to
-      // closures, and @_unsafeNonescapableResult.
-      apply.resultOrYields.forEach {
-        if let lifetimeDep = LifetimeDependence(unsafeApplyResult: $0, apply: apply, context) {
-          _ = analyze(dependence: lifetimeDep, context)
-        }
-      }
-      apply.indirectResultOperands.forEach {
-        if let lifetimeDep = LifetimeDependence(unsafeApplyResult: $0.value, apply: apply, context) {
-          _ = analyze(dependence: lifetimeDep, context)
-        }
-      }
       continue
     }
   }
@@ -110,30 +110,53 @@ private func analyze(dependence: LifetimeDependence, _ context: FunctionPassCont
     }
   }
 
+  // Check for immortal dependence.
+  switch dependence.scope {
+  case .global:
+    log("Immortal global dependence.")
+    return true
+  case let .unknown(value):
+    if value.type.isVoid {
+      log("Immortal void dependence.")
+      return true
+    }
+  default:
+    break
+  }
+
   // Compute this dependence scope.
   var range = dependence.computeRange(context)
   defer { range?.deinitialize() }
 
-  var error = false
-  let diagnostics =
-    DiagnoseDependence(dependence: dependence, range: range,
-                       onError: { error = true }, context: context)
+  let diagnostics = DiagnoseDependence(dependence: dependence, range: range, context: context)
 
   // Check each lifetime-dependent use via a def-use visitor
   var walker = DiagnoseDependenceWalker(diagnostics, context)
   defer { walker.deinitialize() }
   let result = walker.walkDown(dependence: dependence)
-  // The walk may abort without a diagnostic error.
-  assert(!error || result == .abortWalk)
+  assert(result == .continueWalk || diagnostics.errorStatus != nil,
+         "Lifetime diagnostics failed without raising an error")
   return result == .continueWalk
 }
 
 /// Analyze and diagnose a single LifetimeDependence.
-private struct DiagnoseDependence {
+private class DiagnoseDependence {
+  enum ErrorStatus {
+    case diagnostic
+    case unresolvedDependence
+  }
+
   let dependence: LifetimeDependence
   let range: InstructionRange?
-  let onError: ()->()
   let context: FunctionPassContext
+
+  init(dependence: LifetimeDependence, range: InstructionRange?, context: FunctionPassContext) {
+    self.dependence = dependence
+    self.range = range
+    self.context = context
+  }
+
+  var errorStatus: ErrorStatus? = nil
 
   var function: Function { dependence.function }
 
@@ -145,8 +168,8 @@ private struct DiagnoseDependence {
   /// Check that this use is inside the dependence scope.
   func checkInScope(operand: Operand) -> WalkResult {
     if let range, !range.inclusiveRangeContains(operand.instruction) {
-      log("  out-of-range: \(operand.instruction)")
-      reportError(operand: operand, diagID: .lifetime_outside_scope_use)
+      log("  out-of-range error: \(operand.instruction)")
+      reportError(escapingValue: operand.value, user: operand.instruction, diagID: .lifetime_outside_scope_use)
       return .abortWalk
     }
     log("  contains: \(operand.instruction)")
@@ -154,8 +177,13 @@ private struct DiagnoseDependence {
   }
 
   func reportEscaping(operand: Operand) {
-    log("  escaping: \(operand.instruction)")
-    reportError(operand: operand, diagID: .lifetime_outside_scope_escape)
+    log("  escaping error: \(operand.instruction)")
+    reportError(escapingValue: operand.value, user: operand.instruction, diagID: .lifetime_outside_scope_escape)
+  }
+
+  func reportEscaping(value: Value, user: Instruction) {
+    log("  escaping error: \(value) at \(user)")
+    reportError(escapingValue: value, user: user, diagID: .lifetime_outside_scope_escape)
   }
 
   func reportUnknown(operand: Operand) {
@@ -170,7 +198,8 @@ private struct DiagnoseDependence {
       if inoutArg == sourceArg {
         return .continueWalk
       }
-      if function.argumentConventions.getDependence(target: inoutArg.index, source: sourceArg.index) != nil {
+      if function.argumentConventions.parameterDependence(targetArgumentIndex: inoutArg.index,
+                                                          sourceArgumentIndex: sourceArg.index) != nil {
         // The inout result depends on a lifetime that is inherited or borrowed in the caller.
         log("  has dependent inout argument: \(inoutArg)")
         return .continueWalk
@@ -200,6 +229,9 @@ private struct DiagnoseDependence {
       return .continueWalk
     }
     // Check for immortal lifetime.
+    //
+    // FIXME: remove this immortal check. It should be redundant with the earlier check that bypasses dependence
+    // diagnostics.
     switch dependence.scope {
     case .global:
       return .continueWalk
@@ -240,15 +272,16 @@ private struct DiagnoseDependence {
     return .abortWalk
   }
 
-  func reportError(operand: Operand, diagID: DiagID) {
+  func reportError(escapingValue: Value, user: Instruction, diagID: DiagID) {
     // If the dependent value is Escapable, then mark_dependence resolution fails, but this is not a diagnostic error.
     if dependence.dependentValue.isEscapable {
+      errorStatus = .unresolvedDependence
       return
     }
-    onError()
+    errorStatus = .diagnostic
 
     // Identify the escaping variable.
-    let escapingVar = LifetimeVariable(usedBy: operand, context)
+    let escapingVar = LifetimeVariable(definedBy: escapingValue, user: user, context)
     if let varDecl = escapingVar.varDecl {
       // Use the variable location, not the access location.
       // Variable names like $return_value and $implicit_value don't have source locations.
@@ -267,9 +300,10 @@ private struct DiagnoseDependence {
         diagnose(sourceLoc, .lifetime_value_outside_thunk, thunkSelect, function.name)
       }
     }
+    diagnoseImplicitFunction()
     reportScope()
     // Identify the use point.
-    if let userSourceLoc = operand.instruction.location.sourceLoc {
+    if let userSourceLoc = user.location.sourceLoc {
       diagnose(userSourceLoc, diagID)
     }
   }
@@ -306,6 +340,23 @@ private struct DiagnoseDependence {
       }
     }
   }
+
+  func diagnoseImplicitFunction() {
+    guard let funcLoc = function.location.sourceLoc else {
+      return
+    }
+    if let kindName = {
+         if function.isInitializer {
+           return "init"
+         }
+         if function.isDeinitializer {
+           return "deinit"
+         }
+         return function.accessorKindName
+       }() {
+      diagnose(funcLoc, .implicit_function_note, kindName)
+    }
+  }
 }
 
 // Identify a best-effort variable declaration based on a defining SIL
@@ -323,13 +374,12 @@ private struct LifetimeVariable {
     return varDecl?.userFacingName
   }
 
-  init(usedBy operand: Operand, _ context: some Context) {
-    self = .init(dependent: operand.value, context)
+  init(definedBy value: Value, user: Instruction, _ context: some Context) {
+    self = .init(dependent: value, context)
     // variable names like $return_value and $implicit_value don't have source locations.
-    // For @out arguments, the operand's location is the best answer.
+    // For @out arguments, the user's location is the best answer.
     // Otherwise, fall back to the function's location.
-    self.sourceLoc = self.sourceLoc ?? operand.instruction.location.sourceLoc
-      ?? operand.instruction.parentFunction.location.sourceLoc
+    self.sourceLoc = self.sourceLoc ?? user.location.sourceLoc ?? user.parentFunction.location.sourceLoc
   }
 
   init(definedBy value: Value, _ context: some Context) {
@@ -359,7 +409,8 @@ private struct LifetimeVariable {
 
   private func getFirstVariableIntroducer(of value: Value, _ context: some Context) -> Value? {
     var introducer: Value?
-    var useDefVisitor = VariableIntroducerUseDefWalker(context, scopedValue: value, ignoreTrivialCopies: false) {
+    var useDefVisitor = VariableIntroducerUseDefWalker(context, scopedValue: value, needsAccessScope: false,
+                                                       isInoutAccess: false) {
       introducer = $0
       return .abortWalk
     }
@@ -416,6 +467,8 @@ private struct LifetimeVariable {
       self = .init(dependent: sb.source, context)
     case .pointer(let ptrToAddr):
       self = .init(introducer: ptrToAddr, context)
+    case .borrowMutateAccessor(let apply):
+      self = .init(dependent: apply.selfArgument!, context)
     case .index, .unidentified:
       break
     }
@@ -517,9 +570,9 @@ extension DiagnoseDependenceWalker : LifetimeDependenceDefUseWalker {
     return .abortWalk
   }
 
-  mutating func inoutDependence(argument: FunctionArgument, on operand: Operand) -> WalkResult {
+  mutating func inoutDependence(argument: FunctionArgument, functionExit: Instruction) -> WalkResult {
     if diagnostics.checkInoutResult(argument: argument) == .abortWalk {
-      diagnostics.reportEscaping(operand: operand)
+      diagnostics.reportEscaping(value: argument, user: functionExit)
       return .abortWalk
     }
     return .continueWalk
@@ -558,10 +611,10 @@ extension DiagnoseDependenceWalker : LifetimeDependenceDefUseWalker {
     return .continueWalk
   }
 
-  // Override AddressUseVisitor here because LifetimeDependenceDefUseWalker
-  // returns .abortWalk, and we want a more useful crash report.
+  // Override AddressUseVisitor here because LifetimeDependenceDefUseWalker returns .abortWalk and
+  // DiagnoseDependenceWalker requires a diagnostic error for all aborts.
   mutating func unknownAddressUse(of operand: Operand) -> WalkResult {
     diagnostics.reportUnknown(operand: operand)
-    return .continueWalk
+    return .abortWalk
   }
 }

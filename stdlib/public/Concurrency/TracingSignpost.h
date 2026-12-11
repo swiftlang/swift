@@ -28,6 +28,10 @@
 #include <os/log.h>
 #include <os/signpost.h>
 
+#if defined(__arm64__) && __has_include(<os/apt_private.h>)
+#include <os/apt_private.h>
+#endif
+
 // Compatibility notes:
 //
 // These signposts can be read by external software that isn't synced with the
@@ -61,15 +65,17 @@
 #define SWIFT_LOG_JOB_ENQUEUE_GLOBAL_NAME "job_enqueue_global"
 #define SWIFT_LOG_JOB_ENQUEUE_GLOBAL_WITH_DELAY_NAME                           \
   "job_enqueue_global_with_delay"
-#define SWIFT_LOG_JOB_ENQUEUE_MAIN_EXECUTOR_NAME "job_enqueue_main_executor"
+#define SWIFT_LOG_JOB_ENQUEUE_EXECUTOR_NAME "job_enqueue_executor"
 #define SWIFT_LOG_JOB_RUN_NAME "job_run"
+#define SWIFT_LOG_TASK_SWITCH_EXECUTOR_NAME "task_switch_executor"
 
 namespace swift {
 namespace concurrency {
 namespace trace {
 
-extern os_log_t ActorLog;
 extern os_log_t TaskLog;
+extern os_log_t TaskCompactLog;
+extern os_log_t ActorCompactLog;
 extern swift::once_t LogsToken;
 extern bool TracingEnabled;
 
@@ -100,55 +106,55 @@ inline void actor_create(HeapObject *actor) {
 
   // Do an explicit enabled check here to avoid the cost of swift_getTypeName in
   // the common case.
-  if (!os_signpost_enabled(ActorLog))
+  if (!os_signpost_enabled(ActorCompactLog))
     return;
 
   auto typeName = swift_getTypeName(swift_getObjectType(actor), true);
 
-  auto id = os_signpost_id_make_with_pointer(ActorLog, actor);
-  os_signpost_interval_begin(ActorLog, id, SWIFT_LOG_ACTOR_LIFETIME_NAME,
-                             "actor=%p typeName:%.*s", actor,
+  auto id = os_signpost_id_make_with_pointer(ActorCompactLog, actor);
+  os_signpost_interval_begin(ActorCompactLog, id, SWIFT_LOG_ACTOR_LIFETIME_NAME,
+                             "actor=%p typeName=%.*s", actor,
                              (int)typeName.length, typeName.data);
-}
-
-inline void actor_destroy(HeapObject *actor) {
-  ENSURE_LOGS();
-  auto id = os_signpost_id_make_with_pointer(ActorLog, actor);
-  os_signpost_interval_end(ActorLog, id, SWIFT_LOG_ACTOR_LIFETIME_NAME,
-                           "actor=%p", actor);
 }
 
 inline void actor_deallocate(HeapObject *actor) {
   ENSURE_LOGS();
-  auto id = os_signpost_id_make_with_pointer(ActorLog, actor);
-  os_signpost_event_emit(ActorLog, id, SWIFT_LOG_ACTOR_DEALLOCATE_NAME,
+  auto id = os_signpost_id_make_with_pointer(ActorCompactLog, actor);
+  os_signpost_interval_end(ActorCompactLog, id, SWIFT_LOG_ACTOR_LIFETIME_NAME,
+                           "actor=%p", actor);
+  os_signpost_event_emit(ActorCompactLog, id, SWIFT_LOG_ACTOR_DEALLOCATE_NAME,
                          "actor=%p", actor);
 }
 
 inline void actor_enqueue(HeapObject *actor, Job *job) {
-  if (AsyncTask *task = dyn_cast<AsyncTask>(job)) {
-    ENSURE_LOGS();
-    auto id = os_signpost_id_make_with_pointer(ActorLog, actor);
-    os_signpost_event_emit(ActorLog, id, SWIFT_LOG_ACTOR_ENQUEUE_NAME,
-                           "actor=%p task=%" PRId64, actor, task->getTaskId());
-  }
+  ENSURE_LOGS();
+  auto metadata = swift_getObjectType(actor);
+  auto descriptor = (const void *)metadata->getTypeContextDescriptor();
+  auto id = os_signpost_id_make_with_pointer(ActorCompactLog, actor);
+  os_signpost_event_emit(ActorCompactLog, id, SWIFT_LOG_ACTOR_ENQUEUE_NAME,
+                         "actor=%p task=%" PRId64
+                         " taskPointer=%p metadata=%p descriptor=%p",
+                         actor, job->getJobTaskId(), job, metadata, descriptor);
 }
 
 inline void actor_dequeue(HeapObject *actor, Job *job) {
-  if (AsyncTask *task = dyn_cast_or_null<AsyncTask>(job)) {
-    ENSURE_LOGS();
-    auto id = os_signpost_id_make_with_pointer(ActorLog, actor);
-    os_signpost_event_emit(ActorLog, id, SWIFT_LOG_ACTOR_DEQUEUE_NAME,
-                           "actor=%p task=%" PRId64, actor, task->getTaskId());
-  }
+  ENSURE_LOGS();
+  auto metadata = swift_getObjectType(actor);
+  auto descriptor = (const void *)metadata->getTypeContextDescriptor();
+  auto id = os_signpost_id_make_with_pointer(ActorCompactLog, actor);
+  os_signpost_event_emit(ActorCompactLog, id, SWIFT_LOG_ACTOR_DEQUEUE_NAME,
+                         "actor=%p task=%" PRId64
+                         " taskPointer=%p metadata=%p descriptor=%p",
+                         actor, job->getJobTaskId(), job, metadata, descriptor);
 }
 
 inline void actor_state_changed(HeapObject *actor, Job *firstJob, uint8_t state,
                                 bool isDistributedRemote,
                                 bool isPriorityEscalated, uint8_t maxPriority) {
   ENSURE_LOGS();
-  auto id = os_signpost_id_make_with_pointer(ActorLog, actor);
-  os_signpost_event_emit(ActorLog, id, SWIFT_LOG_ACTOR_STATE_CHANGED_NAME,
+  auto id = os_signpost_id_make_with_pointer(ActorCompactLog, actor);
+  os_signpost_event_emit(ActorCompactLog, id,
+                         SWIFT_LOG_ACTOR_STATE_CHANGED_NAME,
                          "actor=%p needsPreprocessing=%d "
                          "state=%u isDistributedRemote=%{bool}d "
                          "isPriorityEscalated=%{bool}d, maxPriority=%u",
@@ -161,7 +167,7 @@ inline void actor_note_job_queue(HeapObject *actor, Job *first,
   ENSURE_LOGS();
 
   // Do an explicit enabled check here, since the loop is potentially expensive.
-  if (!os_signpost_enabled(ActorLog))
+  if (!os_signpost_enabled(ActorCompactLog))
     return;
 
   // Count the number of pending jobs. We may want to track this separately
@@ -172,8 +178,8 @@ inline void actor_note_job_queue(HeapObject *actor, Job *first,
     if (isa<AsyncTask>(job))
       jobCount++;
 
-  auto id = os_signpost_id_make_with_pointer(ActorLog, actor);
-  os_signpost_event_emit(ActorLog, id, SWIFT_LOG_ACTOR_JOB_QUEUE_NAME,
+  auto id = os_signpost_id_make_with_pointer(ActorCompactLog, actor);
+  os_signpost_event_emit(ActorCompactLog, id, SWIFT_LOG_ACTOR_JOB_QUEUE_NAME,
                          "actor=%p jobCount=%u", actor, jobCount);
 }
 
@@ -195,44 +201,66 @@ inline void task_create(AsyncTask *task, AsyncTask *parent, TaskGroup *group,
       "isGroupChildTask=%{bool}d isAsyncLetTask=%{bool}d parent=%" PRId64
       " group=%p asyncLet=%p "
       "isDiscardingTask=%{bool}d hasInitialTaskExecutorPreference=%{bool}d "
-      "taskName=%{public}s",
+      "taskName=%{public}s taskPointer=%p",
       task->getTaskId(), task->getResumeFunctionForLogging(true), jobPriority,
       isChildTask, isFuture, isGroupChildTask, isAsyncLetTask, parentID, group,
-      asyncLet, isDiscardingTask, hasInitialTaskExecutorPreference, taskName);
+      asyncLet, isDiscardingTask, hasInitialTaskExecutorPreference, taskName,
+      task);
 }
 
 inline void task_destroy(AsyncTask *task) {
   ENSURE_LOGS();
   auto id = os_signpost_id_make_with_pointer(TaskLog, task);
   os_signpost_interval_end(TaskLog, id, SWIFT_LOG_TASK_LIFETIME_NAME,
-                           "task=%" PRId64 "", task->getTaskId());
+                           "task=%" PRId64 " taskPointer=%p",
+                           task->getTaskId(), task);
 }
 
 inline void task_status_changed(AsyncTask *task, uint8_t maxPriority,
                                 bool isCancelled, bool isEscalated,
-                                bool isStarting, bool isRunning, bool isEnqueued) {
+                                bool isStarting, bool isRunning,
+                                bool isEnqueued, bool wasRunning) {
+#if !TARGET_OS_SIMULATOR
+#if OS_APT_SPI_VERSION >= 20241023
+  uint64_t taskId = task->getTaskId();
+  if (isRunning) {
+    if (SWIFT_RUNTIME_WEAK_CHECK(os_apt_msg_async_task_running_4swift)) {
+      SWIFT_RUNTIME_WEAK_USE(os_apt_msg_async_task_running_4swift(taskId));
+    }
+  } else if (!isRunning && wasRunning) {
+#if OS_APT_SPI_VERSION >= 20250710
+    if (SWIFT_RUNTIME_WEAK_CHECK(os_apt_msg_async_task_stopped_4swift)) {
+      SWIFT_RUNTIME_WEAK_USE(os_apt_msg_async_task_stopped_4swift(taskId));
+    }
+#endif // OS_APT_SPI_VERSION >= 20250710
+  }
+#endif // OS_APT_SPI_VERSION >= 20241023
+#endif // !TARGET_OS_SIMULATOR
   ENSURE_LOGS();
-  auto id = os_signpost_id_make_with_pointer(TaskLog, task);
+  auto id = os_signpost_id_make_with_pointer(TaskCompactLog, task);
+  const char *taskName = task->getTaskName();
   os_signpost_event_emit(
-      TaskLog, id, SWIFT_LOG_TASK_STATUS_CHANGED_NAME,
+      TaskCompactLog, id, SWIFT_LOG_TASK_STATUS_CHANGED_NAME,
       "task=%" PRId64 " resumefn=%p "
       "maxPriority=%u, isCancelled=%{bool}d "
-      "isEscalated=%{bool}d, isRunning=%{bool}d, isEnqueued=%{bool}d",
-      task->getTaskId(), task->getResumeFunctionForLogging(isStarting), maxPriority,
-      isCancelled, isEscalated, isRunning, isEnqueued);
+      "isEscalated=%{bool}d, isRunning=%{bool}d, isEnqueued=%{bool}d "
+      "taskName=%{public}s taskPointer=%p",
+      task->getTaskId(), task->getResumeFunctionForLogging(isStarting),
+      maxPriority, isCancelled, isEscalated, isRunning, isEnqueued, taskName,
+      task);
 }
 
 inline void task_flags_changed(AsyncTask *task, uint8_t jobPriority,
                                bool isChildTask, bool isFuture,
                                bool isGroupChildTask, bool isAsyncLetTask) {
   ENSURE_LOGS();
-  auto id = os_signpost_id_make_with_pointer(TaskLog, task);
+  auto id = os_signpost_id_make_with_pointer(TaskCompactLog, task);
   os_signpost_event_emit(
-      TaskLog, id, SWIFT_LOG_TASK_FLAGS_CHANGED_NAME,
+      TaskCompactLog, id, SWIFT_LOG_TASK_FLAGS_CHANGED_NAME,
       "task=%" PRId64 " jobPriority=%u isChildTask=%{bool}d, isFuture=%{bool}d "
-                      "isGroupChildTask=%{bool}d isAsyncLetTask=%{bool}d",
+      "isGroupChildTask=%{bool}d isAsyncLetTask=%{bool}d taskPointer=%p",
       task->getTaskId(), jobPriority, isChildTask, isFuture, isGroupChildTask,
-      isAsyncLetTask);
+      isAsyncLetTask, task);
 }
 
 inline void task_wait(AsyncTask *task, AsyncTask *waitingOn, uintptr_t status) {
@@ -241,14 +269,15 @@ inline void task_wait(AsyncTask *task, AsyncTask *waitingOn, uintptr_t status) {
   auto waitingID = waitingOn ? waitingOn->getTaskId() : 0;
   os_signpost_interval_begin(TaskLog, id, SWIFT_LOG_TASK_WAIT_NAME,
                              "task=%" PRId64 " waitingOnTask=%" PRId64
-                             " status=0x%" PRIxPTR,
-                             task->getTaskId(), waitingID, status);
+                             " status=0x%" PRIxPTR " taskPointer=%p",
+                             task->getTaskId(), waitingID, status, task);
 }
 
 inline void task_resume(AsyncTask *task) {
   auto id = os_signpost_id_make_with_pointer(TaskLog, task);
   os_signpost_interval_end(TaskLog, id, SWIFT_LOG_TASK_WAIT_NAME,
-                           "task=%" PRId64, task->getTaskId());
+                           "task=%" PRId64 " taskPointer=%p",
+                           task->getTaskId(), task);
 }
 
 inline void task_continuation_init(AsyncTask *task,
@@ -256,14 +285,14 @@ inline void task_continuation_init(AsyncTask *task,
   ENSURE_LOGS();
   auto id = os_signpost_id_make_with_pointer(TaskLog, context);
   os_signpost_interval_begin(TaskLog, id, SWIFT_LOG_TASK_CONTINUATION,
-                             "task=%" PRId64 " context=%p", task->getTaskId(),
-                             context);
+                             "task=%" PRId64 " context=%p taskPointer=%p",
+                             task->getTaskId(), context, task);
 }
 
 inline void task_continuation_await(ContinuationAsyncContext *context) {
   ENSURE_LOGS();
-  auto id = os_signpost_id_make_with_pointer(TaskLog, context);
-  os_signpost_event_emit(TaskLog, id, SWIFT_LOG_TASK_CONTINUATION_AWAIT,
+  auto id = os_signpost_id_make_with_pointer(TaskCompactLog, context);
+  os_signpost_event_emit(TaskCompactLog, id, SWIFT_LOG_TASK_CONTINUATION_AWAIT,
                          "context=%p", context);
 }
 
@@ -276,35 +305,57 @@ inline void task_continuation_resume(ContinuationAsyncContext *context,
 }
 
 inline void job_enqueue_global(Job *job) {
-  if (AsyncTask *task = dyn_cast<AsyncTask>(job)) {
-    ENSURE_LOGS();
-    auto id = os_signpost_id_make_with_pointer(TaskLog, job);
-    os_signpost_event_emit(TaskLog, id, SWIFT_LOG_JOB_ENQUEUE_GLOBAL_NAME,
-                           "task=%" PRId64, task->getTaskId());
-  }
+  ENSURE_LOGS();
+  auto id = os_signpost_id_make_with_pointer(TaskCompactLog, job);
+  os_signpost_event_emit(TaskCompactLog, id, SWIFT_LOG_JOB_ENQUEUE_GLOBAL_NAME,
+                         "task=%" PRId64 " taskPointer=%p", job->getJobTaskId(),
+                         job);
 }
 
 inline void job_enqueue_global_with_delay(unsigned long long delay, Job *job) {
-  if (AsyncTask *task = dyn_cast<AsyncTask>(job)) {
-    ENSURE_LOGS();
-    auto id = os_signpost_id_make_with_pointer(TaskLog, job);
-    os_signpost_event_emit(
-        TaskLog, id, SWIFT_LOG_JOB_ENQUEUE_GLOBAL_WITH_DELAY_NAME,
-        "task=%" PRId64 " delay=%llu", task->getTaskId(), delay);
-  }
+  ENSURE_LOGS();
+  auto id = os_signpost_id_make_with_pointer(TaskCompactLog, job);
+  os_signpost_event_emit(TaskCompactLog, id,
+                         SWIFT_LOG_JOB_ENQUEUE_GLOBAL_WITH_DELAY_NAME,
+                         "task=%" PRId64 " delay=%llu taskPointer=%p",
+                         job->getJobTaskId(), delay, job);
 }
 
-inline void job_enqueue_main_executor(Job *job) {
-  if (AsyncTask *task = dyn_cast<AsyncTask>(job)) {
-    ENSURE_LOGS();
-    auto id = os_signpost_id_make_with_pointer(TaskLog, job);
-    os_signpost_event_emit(TaskLog, id,
-                           SWIFT_LOG_JOB_ENQUEUE_MAIN_EXECUTOR_NAME,
-                           "task=%" PRId64, task->getTaskId());
-  }
+inline TracingExecutorKind classifyExecutor(SerialExecutorRef serialExecutor,
+                                            TaskExecutorRef taskExecutor) {
+  if (serialExecutor.isMainExecutor())
+    return TracingExecutorKind::MainActor;
+  if (serialExecutor.isDefaultActor())
+    return TracingExecutorKind::DefaultActor;
+  if (!serialExecutor.isGeneric())
+    return TracingExecutorKind::CustomSerialExecutor;
+  if (taskExecutor.isDefined())
+    return TracingExecutorKind::TaskExecutor;
+  return TracingExecutorKind::GlobalConcurrent;
 }
 
-inline job_run_info job_run_begin(Job *job) {
+inline void job_enqueue_executor(Job *job, SerialExecutorRef serialExecutor,
+                                  TaskExecutorRef taskExecutor) {
+  ENSURE_LOGS();
+  HeapObject *executorIdentity =
+      serialExecutor.isGeneric() ? nullptr : serialExecutor.getIdentity();
+  auto metadata =
+      executorIdentity ? swift_getObjectType(executorIdentity) : nullptr;
+  auto descriptor =
+      metadata ? (const void *)metadata->getTypeContextDescriptor() : nullptr;
+  auto executorKind = classifyExecutor(serialExecutor, taskExecutor);
+  auto id = os_signpost_id_make_with_pointer(TaskCompactLog, job);
+  os_signpost_event_emit(TaskCompactLog, id,
+                         SWIFT_LOG_JOB_ENQUEUE_EXECUTOR_NAME,
+                         "task=%" PRId64 " taskPointer=%p"
+                         " executor=%p metadata=%p descriptor=%p"
+                         " executorKind=%u",
+                         job->getJobTaskId(), job, executorIdentity, metadata,
+                         descriptor, (unsigned)executorKind);
+}
+
+inline job_run_info job_run_begin(Job *job, SerialExecutorRef serialExecutor,
+                                  TaskExecutorRef taskExecutor) {
   auto invalidInfo = []{
     return job_run_info{ 0, OS_SIGNPOST_ID_INVALID };
   };
@@ -313,8 +364,26 @@ inline job_run_info job_run_begin(Job *job) {
     ENSURE_LOGS(invalidInfo());
     auto handle = os_signpost_id_generate(TaskLog);
     auto taskId = task->getTaskId();
-    os_signpost_interval_begin(TaskLog, handle, SWIFT_LOG_JOB_RUN_NAME,
-                               "task=%" PRId64, taskId);
+    const char *taskName = task->getTaskName();
+
+    HeapObject *actor = serialExecutor.isDefaultActor()
+                            ? serialExecutor.getDefaultActor()
+                            : nullptr;
+    HeapObject *executorIdentity =
+        serialExecutor.isGeneric() ? nullptr : serialExecutor.getIdentity();
+    auto metadata =
+        executorIdentity ? swift_getObjectType(executorIdentity) : nullptr;
+    auto descriptor = metadata
+        ? (const void *)metadata->getTypeContextDescriptor() : nullptr;
+    auto executorKind = classifyExecutor(serialExecutor, taskExecutor);
+
+    os_signpost_interval_begin(
+        TaskLog, handle, SWIFT_LOG_JOB_RUN_NAME,
+        "task=%" PRId64 " taskPointer=%p"
+        " actor=%p executor=%p metadata=%p descriptor=%p "
+        "taskName=%{public}s executorKind=%u",
+        taskId, task, actor, executorIdentity, metadata, descriptor, taskName,
+        (unsigned)executorKind);
     return { taskId, handle };
   }
   return invalidInfo();
@@ -326,6 +395,27 @@ inline void job_run_end(job_run_info info) {
     os_signpost_interval_end(TaskLog, info.handle, SWIFT_LOG_JOB_RUN_NAME,
                              "task=%" PRId64, info.taskId);
   }
+}
+
+inline void task_switch_executor(AsyncTask *task,
+                                 SerialExecutorRef serialExecutor,
+                                 TaskExecutorRef taskExecutor) {
+  ENSURE_LOGS();
+  HeapObject *executorIdentity =
+      serialExecutor.isGeneric() ? nullptr : serialExecutor.getIdentity();
+  auto metadata =
+      executorIdentity ? swift_getObjectType(executorIdentity) : nullptr;
+  auto descriptor =
+      metadata ? (const void *)metadata->getTypeContextDescriptor() : nullptr;
+  auto executorKind = classifyExecutor(serialExecutor, taskExecutor);
+  auto id = os_signpost_id_make_with_pointer(TaskCompactLog, task);
+  os_signpost_event_emit(TaskCompactLog, id,
+                         SWIFT_LOG_TASK_SWITCH_EXECUTOR_NAME,
+                         "task=%" PRId64 " taskPointer=%p"
+                         " executor=%p metadata=%p descriptor=%p"
+                         " executorKind=%u",
+                         task->getTaskId(), task, executorIdentity, metadata,
+                         descriptor, (unsigned)executorKind);
 }
 
 #pragma clang diagnostic pop

@@ -7,7 +7,7 @@
 
 @frozen public enum Numquam {}
 
-@_fixed_layout public struct Nunca {} // expected-warning {{}}
+@_fixed_layout public struct Nunca {} // expected-warning {{'@frozen' attribute is now used for fixed-layout structs}}
 
 //--- Client.swift
 

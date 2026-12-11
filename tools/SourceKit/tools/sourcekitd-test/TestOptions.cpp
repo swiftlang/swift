@@ -11,7 +11,6 @@
 //===----------------------------------------------------------------------===//
 
 #include "TestOptions.h"
-#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Option/Arg.h"
@@ -35,25 +34,14 @@ enum Opt {
 #undef OPTION
 };
 
-// Create prefix string literals used in Options.td.
-#define PREFIX(NAME, VALUE)                                                    \
-  constexpr llvm::StringLiteral NAME##_init[] = VALUE;                         \
-  constexpr llvm::ArrayRef<llvm::StringLiteral> NAME(                          \
-      NAME##_init, std::size(NAME##_init) - 1);
+// Create tables mapping all options defined in Options.td.
+#define OPTTABLE_CODE
 #include "Options.inc"
-#undef PREFIX
-
-// Create table mapping all options defined in Options.td.
-static const llvm::opt::OptTable::Info InfoTable[] = {
-#define OPTION(...) LLVM_CONSTRUCT_OPT_INFO(__VA_ARGS__),
-#include "Options.inc"
-#undef OPTION
-};
 
 // Create OptTable class for parsing actual command line arguments
-class TestOptTable : public llvm::opt::GenericOptTable {
+class TestOptTable : public llvm::opt::OptTable {
 public:
-  TestOptTable() : GenericOptTable(InfoTable) {}
+  TestOptTable() : OptTable(optionTables()) {}
 };
 
 } // end anonymous namespace
@@ -116,6 +104,7 @@ bool TestOptions::parseArgs(llvm::ArrayRef<const char *> Args) {
         .Case("complete.setpopularapi", SourceKitRequest::CodeCompleteSetPopularAPI)
         .Case("typecontextinfo", SourceKitRequest::TypeContextInfo)
         .Case("conformingmethods", SourceKitRequest::ConformingMethodList)
+        .Case("signaturehelp", SourceKitRequest::SignatureHelp)
         .Case("cursor", SourceKitRequest::CursorInfo)
         .Case("related-idents", SourceKitRequest::RelatedIdents)
         .Case("active-regions", SourceKitRequest::ActiveRegions)
@@ -153,6 +142,7 @@ bool TestOptions::parseArgs(llvm::ArrayRef<const char *> Args) {
         .Case("compile.close", SourceKitRequest::CompileClose)
         .Case("syntactic-expandmacro", SourceKitRequest::SyntacticMacroExpansion)
         .Case("index-to-store", SourceKitRequest::IndexToStore)
+        .Case("polyglot-ast", SourceKitRequest::PolyglotAST)
 #define SEMANTIC_REFACTORING(KIND, NAME, ID) .Case("refactoring." #ID, SourceKitRequest::KIND)
 #include "swift/Refactoring/RefactoringKinds.def"
         .Default(SourceKitRequest::None);
@@ -173,6 +163,7 @@ bool TestOptions::parseArgs(llvm::ArrayRef<const char *> Args) {
                      << "- complete.setpopularapi\n"
                      << "- typecontextinfo\n"
                      << "- conformingmethods\n"
+                     << "- signaturehelp\n"
                      << "- cursor\n"
                      << "- related-idents\n"
                      << "- syntax-map\n"
@@ -332,6 +323,10 @@ bool TestOptions::parseArgs(llvm::ArrayRef<const char *> Args) {
 
     case OPT_dont_print_response:
       PrintResponse = false;
+      break;
+
+    case OPT_allow_error_response:
+      AllowErrorResponse = true;
       break;
 
     case OPT_INPUT:

@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2022-2023 Apple Inc. and the Swift project authors
+// Copyright (c) 2022-2025 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -48,8 +48,6 @@ extension ASTGenVisitor {
       return self.generate(metatypeType: node)
     case .missingType(let node):
       return self.generate(missingType: node)
-    case .namedOpaqueReturnType(let node):
-      return self.generate(namedOpaqueReturnType: node).asTypeRepr
     case .optionalType(let node):
       return self.generate(optionalType: node).asTypeRepr
     case .packElementType(let node):
@@ -62,6 +60,11 @@ extension ASTGenVisitor {
       return self.generate(suppressedType: node).asTypeRepr
     case .tupleType(let node):
       return self.generate(tupleType: node).asTypeRepr
+    case .yieldType(let node):
+      return self.generate(yieldType: node).asTypeRepr
+    default:
+      // for staging out '.namedOpaqueReturnType(_)'
+      fatalError("deliberately unhandled node")
     }
   }
 
@@ -84,10 +87,10 @@ extension ASTGenVisitor {
       ).asTypeRepr
     }
 
-    let id = self.generateIdentifier(node.name)
+    let nameRef = self.generateDeclNameRef(moduleSelector: node.moduleSelector, baseName: node.name)
 
     guard let generics = node.genericArgumentClause else {
-      return BridgedUnqualifiedIdentTypeRepr.createParsed(ctx, loc: loc, name: id).asTypeRepr
+      return BridgedUnqualifiedIdentTypeRepr.createParsed(ctx, name: nameRef.name, loc: nameRef.loc).asTypeRepr
     }
 
     let genericArguments = generics.arguments.lazy.map {
@@ -96,8 +99,8 @@ extension ASTGenVisitor {
 
     return BridgedUnqualifiedIdentTypeRepr.createParsed(
       self.ctx,
-      name: id,
-      nameLoc: loc,
+      name: nameRef.name,
+      nameLoc: nameRef.loc,
       genericArgs: genericArguments.bridgedArray(in: self),
       leftAngleLoc: self.generateSourceLoc(generics.leftAngle),
       rightAngleLoc: self.generateSourceLoc(generics.rightAngle)
@@ -109,7 +112,7 @@ extension ASTGenVisitor {
       self.ctx,
       count: self.generate(genericArgument: node.count.argument),
       element: self.generate(genericArgument: node.element.argument),
-      brackets: BridgedSourceRange(
+      brackets: .init(
         start: self.generateSourceLoc(node.leftSquare),
         end: self.generateSourceLoc(node.rightSquare)
       )
@@ -117,10 +120,10 @@ extension ASTGenVisitor {
   }
 
   func generate(memberType node: MemberTypeSyntax) -> BridgedDeclRefTypeRepr {
-    let (name, nameLoc) = self.generateIdentifierAndSourceLoc(node.name)
+    let nameRef = self.generateDeclNameRef(moduleSelector: node.moduleSelector, baseName: node.name)
 
     let genericArguments: BridgedArrayRef
-    let angleRange: BridgedSourceRange
+    let angleRange: SourceRange
     if let generics = node.genericArgumentClause {
       genericArguments = generics.arguments.lazy.map {
         self.generate(genericArgument: $0.argument)
@@ -135,8 +138,8 @@ extension ASTGenVisitor {
     return BridgedDeclRefTypeRepr.createParsed(
       self.ctx,
       base: self.generate(type: node.baseType),
-      name: name,
-      nameLoc: nameLoc,
+      name: nameRef.name,
+      nameLoc: nameRef.loc,
       genericArguments: genericArguments,
       angleRange: angleRange
     )
@@ -193,7 +196,7 @@ extension ASTGenVisitor {
     let loc = self.generateSourceLoc(node.previousToken(viewMode: .sourceAccurate))
     return BridgedErrorTypeRepr.create(
       self.ctx,
-      range: BridgedSourceRange(start: loc, end: loc)
+      range: .init(start: loc)
     ).asTypeRepr
   }
 
@@ -239,6 +242,24 @@ extension ASTGenVisitor {
     )
   }
 
+  func generate(yieldType node: YieldTypeSyntax) -> BridgedYieldTypeRepr {
+    let specifier: BridgedParamSpecifier
+    switch node.specifier?.keywordKind {
+    case .borrow:
+      specifier = .borrowing
+    case .inout:
+      specifier = .inOut
+    default:
+      specifier = .consuming
+    }
+    return .createParsed(
+      self.ctx,
+      base: self.generate(type: node.type),
+      yieldLoc: self.generateSourceLoc(node.yieldKeyword),
+      specifier: specifier
+    )
+  }
+
   func generate(tupleType node: TupleTypeSyntax) -> BridgedTupleTypeRepr {
     .createParsed(
       self.ctx,
@@ -263,7 +284,28 @@ extension ASTGenVisitor {
   }
 
   func generate(functionType node: FunctionTypeSyntax) -> BridgedFunctionTypeRepr {
-    .createParsed(
+    var yieldsType : BridgedTypeRepr? = nil
+    if let yields = node.yieldClause?.yields {
+      yieldsType = BridgedTupleTypeRepr.createParsed(
+        self.ctx,
+        elements: yields.lazy.map { element in
+          let type = generate(type: element.type)
+          return BridgedTupleTypeElement(
+            Name: nil,
+            NameLoc: nil,
+            SecondName: nil,
+            SecondNameLoc: nil,
+            UnderscoreLoc: nil,
+            ColonLoc: nil,
+            Type: type,
+            TrailingCommaLoc: self.generateSourceLoc(element.trailingComma)
+          )
+        }.bridgedArray(in: self),
+        leftParenLoc: self.generateSourceLoc(node.yieldClause?.leftParen),
+        rightParenLoc: self.generateSourceLoc(node.yieldClause?.rightParen)
+      ).asTypeRepr
+    }  
+    return BridgedFunctionTypeRepr.createParsed(
       self.ctx,
       // FIXME: Why does `FunctionTypeSyntax` not have a `TupleTypeSyntax` child?
       argsType: BridgedTupleTypeRepr.createParsed(
@@ -275,15 +317,10 @@ extension ASTGenVisitor {
       asyncLoc: self.generateSourceLoc(node.effectSpecifiers?.asyncSpecifier),
       throwsLoc: self.generateSourceLoc(node.effectSpecifiers?.throwsClause?.throwsSpecifier),
       thrownType: self.generate(type: node.effectSpecifiers?.thrownError),
+      yieldsType: yieldsType.asNullable,
       arrowLoc: self.generateSourceLoc(node.returnClause.arrow),
       resultType: generate(type: node.returnClause.type)
     )
-  }
-
-  func generate(namedOpaqueReturnType node: NamedOpaqueReturnTypeSyntax) -> BridgedNamedOpaqueReturnTypeRepr {
-    let genericParams = self.generate(genericParameterClause: node.genericParameterClause)
-    let baseTy = generate(type: node.type)
-    return .createParsed(self.ctx, base: baseTy, genericParamList: genericParams)
   }
 
   func generate(someOrAnyType node: SomeOrAnyTypeSyntax) -> BridgedTypeRepr {
@@ -318,8 +355,12 @@ extension ASTGenVisitor {
     // warning: using 'class' keyword to define a class-constrained protocol is deprecated; use 'AnyObject' instead
     return .createParsed(
       self.ctx,
-      loc: self.generateSourceLoc(node.classKeyword),
-      name: self.ctx.getIdentifier("AnyObject")
+      name: BridgedDeclNameRef.createParsed(
+        self.ctx,
+        moduleSelector: nil,
+        baseName: .init(self.ctx.getIdentifier("AnyObject"))
+      ),
+      loc: BridgedDeclNameLoc.createParsed(self.generateSourceLoc(node.classKeyword))
     )
   }
 
@@ -348,7 +389,7 @@ extension ASTGenVisitor {
       )
     default:
       // TODO: Diagnose.
-      fatalError("expected identifier, 'self', or integer in @lifetime")
+      fatalError("expected identifier, 'self', or integer in @_lifetime")
     }
   }
 
@@ -357,12 +398,12 @@ extension ASTGenVisitor {
 
     // Specifiers
     var ownership: BridgedParamSpecifier = .default
-    var ownershipLoc: BridgedSourceLoc = nil
-    var isolatedLoc: BridgedSourceLoc = nil
-    var constLoc: BridgedSourceLoc = nil
-    var sendingLoc: BridgedSourceLoc = nil
+    var ownershipLoc: SourceLoc = nil
+    var isolatedLoc: SourceLoc = nil
+    var constLoc: SourceLoc = nil
+    var sendingLoc: SourceLoc = nil
     var lifetimeEntry: BridgedLifetimeEntry? = nil
-    var nonisolatedLoc: BridgedSourceLoc = nil
+    var nonisolatedLoc: SourceLoc = nil
 
     // TODO: Diagnostics for duplicated specifiers, and ordering.
     for node in node.specifiers {
@@ -458,7 +499,7 @@ extension ASTGenVisitor {
     }
 
     if nonisolatedLoc.isValid {
-      type = BridgedCallerIsolatedTypeRepr.createParsed(
+      type = BridgedNonisolatedNonsendingTypeRepr.createParsed(
         self.ctx,
         base: type,
         specifierLoc: nonisolatedLoc
@@ -502,7 +543,7 @@ extension ASTGenVisitor {
 extension ASTGenVisitor {
   struct GeneratedGenericArguments {
     var arguments: BridgedArrayRef = .init()
-    var range: BridgedSourceRange = .init()
+    var range: SourceRange = .init()
   }
 
   /// Generate 'TypeRepr' from a expression, because 'conformances' arguments in
@@ -528,11 +569,11 @@ extension ASTGenVisitor {
         // 'Foo.bar(_:baz:)'
         break
       }
-      let name = self.generateIdentifierAndSourceLoc(node.baseName)
+      let nameRef = self.generateDeclNameRef(declReferenceExpr: node)
       return BridgedUnqualifiedIdentTypeRepr .createParsed(
         self.ctx,
-        name: name.identifier,
-        nameLoc: name.sourceLoc,
+        name: nameRef.name,
+        nameLoc: nameRef.loc,
         genericArgs: genericArgs.arguments,
         leftAngleLoc: genericArgs.range.start,
         rightAngleLoc: genericArgs.range.end
@@ -551,12 +592,12 @@ extension ASTGenVisitor {
         // Function name. E.g. 'Foo.bar(_:baz:)'
         break
       }
-      let name = self.generateIdentifierAndSourceLoc(node.declName.baseName)
+      let nameRef = self.generateDeclNameRef(declReferenceExpr: node.declName)
       return BridgedDeclRefTypeRepr.createParsed(
         self.ctx,
         base: base,
-        name: name.identifier,
-        nameLoc: name.sourceLoc,
+        name: nameRef.name,
+        nameLoc: nameRef.loc,
         genericArguments: genericArgs.arguments,
         angleRange: genericArgs.range
       ).asTypeRepr

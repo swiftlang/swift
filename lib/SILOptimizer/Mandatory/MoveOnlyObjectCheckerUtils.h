@@ -20,8 +20,7 @@
 #ifndef SWIFT_SILOPTIMIZER_MANDATORY_MOVEONLYOBJECTCHECKERUTILS_H
 #define SWIFT_SILOPTIMIZER_MANDATORY_MOVEONLYOBJECTCHECKERUTILS_H
 
-#include "swift/SILOptimizer/Utils/CanonicalizeOSSALifetime.h"
-#include "llvm/Support/Compiler.h"
+#include "swift/SILOptimizer/Utils/OSSACanonicalizeOwned.h"
 
 #include "MoveOnlyBorrowToDestructureUtils.h"
 
@@ -30,7 +29,7 @@ namespace siloptimizer {
 
 class DiagnosticEmitter;
 
-/// Wrapper around CanonicalizeOSSALifetime that we use to specialize its
+/// Wrapper around OSSACanonicalizeOwned that we use to specialize its
 /// interface for our purposes.
 struct OSSACanonicalizer {
   /// A per mark must check, vector of uses that copy propagation says need a
@@ -44,7 +43,7 @@ struct OSSACanonicalizer {
   /// A list of non-consuming boundary uses.
   SmallVector<SILInstruction *, 32> nonConsumingBoundaryUsers;
 
-  CanonicalizeOSSALifetime canonicalizer;
+  OSSACanonicalizeOwned canonicalizer;
 
   OSSACanonicalizer(SILFunction *fn, DominanceInfo *domTree,
                     DeadEndBlocksAnalysis *deadEndBlocksAnalysis,
@@ -62,7 +61,7 @@ struct OSSACanonicalizer {
 
   struct LivenessState {
     OSSACanonicalizer &parent;
-    CanonicalizeOSSALifetime::LivenessState canonicalizerState;
+    OSSACanonicalizeOwned::LivenessState canonicalizerState;
 
     LivenessState(OSSACanonicalizer &parent, SILValue def)
         : parent(parent), canonicalizerState(parent.canonicalizer, def, {}) {}
@@ -99,6 +98,15 @@ struct OSSACanonicalizer {
 
   bool foundFinalConsumingUses() const { return consumingBoundaryUsers.size(); }
 
+  /// Returns true if \p user is a partial_apply whose consuming use of a value
+  /// is diagnosed as a closure capture. The on-stack context of a noncopyable
+  /// closure instead owns the captures that the closure consumes, which makes
+  /// such a capture an ordinary consuming use.
+  static bool isDiagnosedAsClosureCapture(SILInstruction *user) {
+    auto *pai = dyn_cast<PartialApplyInst>(user);
+    return pai && !(pai->isOnStack() && pai->isNoncopyable());
+  }
+
   /// Helper method for hasPartialApplyConsumingUse and
   /// hasNonPartialApplyConsumingUse.
   static bool isPartialApplyUser(SILInstruction *user) {
@@ -107,11 +115,11 @@ struct OSSACanonicalizer {
     if (auto *mtci = dyn_cast<MoveOnlyWrapperToCopyableValueInst>(user)) {
       if (mtci->hasOwnedInitialKind()) {
         return llvm::any_of(mtci->getUses(), [](Operand *use) {
-          return isa<PartialApplyInst>(use->getUser());
+          return isDiagnosedAsClosureCapture(use->getUser());
         });
       }
     }
-    return isa<PartialApplyInst>(user);
+    return isDiagnosedAsClosureCapture(user);
   }
 
   static bool isNotPartialApplyUser(SILInstruction *user) {
@@ -120,11 +128,11 @@ struct OSSACanonicalizer {
     if (auto *mtci = dyn_cast<MoveOnlyWrapperToCopyableValueInst>(user)) {
       if (mtci->hasOwnedInitialKind()) {
         return llvm::any_of(mtci->getUses(), [](Operand *use) {
-          return !isa<PartialApplyInst>(use->getUser());
+          return !isDiagnosedAsClosureCapture(use->getUser());
         });
       }
     }
-    return !isa<PartialApplyInst>(user);
+    return !isDiagnosedAsClosureCapture(user);
   }
 
   bool hasPartialApplyConsumingUse() const {

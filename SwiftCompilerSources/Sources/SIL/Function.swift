@@ -26,6 +26,23 @@ final public class Function : CustomStringConvertible, HasShortDescription, Hash
     return Location(bridged: bridged.getLocation())
   }
 
+  /// True if `sourceLoc` is within the function's declaration or closure expression.
+  public func contains(_ sourceLoc: SourceLoc) -> Bool {
+    bridged.isInSourceRange(sourceLoc.bridged)
+  }
+
+  /// True if `sourceLoc` is within the function's body.
+  public func bodyContains(_ sourceLoc: SourceLoc) -> Bool {
+    bridged.isInBodySourceRange(sourceLoc.bridged)
+  }
+
+  /// The location of the end of the function's body.
+  public var bodyEndLoc: SourceLoc? { SourceLoc(bridged: bridged.getBodyEndLoc()) }
+
+  public var declRef: DeclRef { DeclRef(bridged: bridged.getDeclRef()) }
+
+  public var sourceFile: SourceFile? { declRef.sourceFile }
+
   final public var description: String {
     return String(taking: bridged.getDebugDescription())
   }
@@ -44,7 +61,47 @@ final public class Function : CustomStringConvertible, HasShortDescription, Hash
   /// and the function has no `@_optimize(none)` attribute.
   public var shouldOptimize: Bool { bridged.shouldOptimize() }
 
+  /// True if this function is optimized for code size, e.g. with `-Osize`.
+  public var isOptimizedForSize: Bool { bridged.isOptimizedForSize() }
+
   public var wasDeserializedCanonical: Bool { bridged.wasDeserializedCanonical() }
+  
+  public var hasOwnershipForTrivialValues: Bool {
+    bridged.hasOwnershipForTrivialValues()
+  }
+  public func set(hasOwnershipForTrivialValues: Bool, _ context: some MutatingContext) {
+    bridged.setOwnershipForTrivialValues(hasOwnershipForTrivialValues)
+  }
+
+  /// True between RemoveSILGenLifetimes and LifetimeResolution, while a value may be consumed
+  /// more than once or not at all.
+  public var hasUnresolvedLifetimes: Bool { bridged.hasUnresolvedLifetimes() }
+  public func set(hasUnresolvedLifetimes: Bool, _ context: some MutatingContext) {
+    bridged.setHasUnresolvedLifetimes(hasUnresolvedLifetimes)
+  }
+
+  /// The module which defines this function, or nil if it's not known.
+  ///
+  /// This is nil for functions which are created by the optimizer from a function of another module,
+  /// e.g. for a specialization of a standard library function.
+  public var parentModule: ModuleDecl? { bridged.getParentModule().getAs(ModuleDecl.self) }
+
+  /// True if this function is defined in the module which is currently compiled.
+  ///
+  /// This is false for functions which are de-serialized from another module - e.g. from the
+  /// standard library - and for specializations of such functions.
+  public func isInCurrentModule(_ context: some Context) -> Bool {
+    parentModule == context.currentModuleContext
+  }
+
+  /// This function's SIL stage. Prefer this over `Context.stageFloor` for a
+  /// per-function query.
+  public var silStage: SILStage {
+    guard let stage = SILStage(rawValue: bridged.getFunctionStage()) else {
+      fatalError("unhandled SILStage")
+    }
+    return stage
+  }
 
   public var isTrapNoReturn: Bool { bridged.isTrapNoReturn() }
 
@@ -52,24 +109,38 @@ final public class Function : CustomStringConvertible, HasShortDescription, Hash
 
   public var isConvertPointerToPointerArgument: Bool { bridged.isConvertPointerToPointerArgument() }
 
+  public var isAddressor: Bool { bridged.isAddressor() }
+
+  /// The nesting level of constant-capture-propagation specializations (see ConstantCapturePropagation).
   public var specializationLevel: Int { bridged.specializationLevel() }
 
+  /// The number of closure specializations (see ClosureSpecialization) which are applied on top of
+  /// each other to create this function, e.g. 2 for a closure specialization of a closure specialization.
+  public var closureSpecializationLevel: Int { bridged.closureSpecializationLevel() }
+
   public var isSpecialization: Bool { bridged.isSpecialization() }
+
+  /// True for a specialization that a `@specialized(exported: true)` attribute
+  /// declares. Its declaring module owns the only definition.
+  public var isExportedSpecialization: Bool { bridged.isExportedSpecialization() }
 
   public var hasOwnership: Bool { bridged.hasOwnership() }
 
   public var hasLoweredAddresses: Bool { bridged.hasLoweredAddresses() }
 
-  /// The lowered function type in the expansion context of self.
+  public var loweredFunctionType: CanonicalType {
+    CanonicalType(bridged: bridged.getLoweredFunctionType())
+  }
+
+  /// The lowered function type, with opaque archetypes erased.
   ///
-  /// Always expanding a function type means that the opaque result types
-  /// have the correct generic signature. For example:
+  /// For example:
   ///    @substituted <τ_0_0> () -> @out τ_0_0 for <some P>
   /// is lowered to this inside its module:
   ///    @substituted <τ_0_0> () -> @out τ_0_0 for <ActualResultType>
   /// and this outside its module
   ///    @substituted <τ_0_0> () -> @out τ_0_0 for <some P>
-  public var loweredFunctionType: CanonicalType {
+  public var loweredFunctionTypeInContext: CanonicalType {
     CanonicalType(bridged: bridged.getLoweredFunctionTypeInContext())
   }
 
@@ -81,8 +152,12 @@ final public class Function : CustomStringConvertible, HasShortDescription, Hash
     SubstitutionMap(bridged: bridged.getForwardingSubstitutionMap())
   }
 
-  public func mapTypeIntoContext(_ type: AST.`Type`) -> AST.`Type` {
-    return AST.`Type`(bridged: bridged.mapTypeIntoContext(type.bridged))
+  public func mapTypeIntoEnvironment(_ type: AST.`Type`) -> AST.`Type` {
+    return AST.`Type`(bridged: bridged.mapTypeIntoEnvironment(type.bridged))
+  }
+
+  public func mapTypeIntoEnvironment(_ type: Type) -> Type {
+    return Type(bridged: bridged.mapTypeIntoEnvironment(type.bridged))
   }
 
   /// Returns true if the function is a definition and not only an external declaration.
@@ -93,6 +168,11 @@ final public class Function : CustomStringConvertible, HasShortDescription, Hash
   public var blocks : BasicBlockList { BasicBlockList(first: bridged.getFirstBlock().block) }
 
   public var entryBlock: BasicBlock { blocks.first! }
+
+  public func appendNewBlock(_ context: some MutatingContext) -> BasicBlock {
+    context.notifyBranchesChanged()
+    return context._bridged.appendBlock(bridged).block
+  }
 
   public var arguments: LazyMapSequence<ArgumentArray, FunctionArgument> {
     entryBlock.arguments.lazy.map { $0 as! FunctionArgument }
@@ -107,13 +187,23 @@ final public class Function : CustomStringConvertible, HasShortDescription, Hash
     blocks.lazy.flatMap { $0.instructions }
   }
 
+  /// Warning: This is O(n).
+  public func getInstructionCount() -> Int {
+    // TODO: once CI upgrades the host compiler to swift >= 6.0, we can use `Sequence.count`
+    var numInsts = 0
+    for _ in instructions {
+      numInsts += 1
+    }
+    return numInsts
+  }
+
   public var reversedInstructions: LazySequence<FlattenSequence<LazyMapSequence<ReverseBasicBlockList, ReverseInstructionList>>>  {
     blocks.reversed().lazy.flatMap { $0.instructions.reversed() }
   }
   
-  public var returnInstruction: ReturnInst? {
+  public var returnInstruction: ReturnInstruction? {
     for block in blocks.reversed() {
-      if let retInst = block.terminator as? ReturnInst { return retInst }
+      if let retInst = block.terminator as? ReturnInstruction { return retInst }
     }
     return nil
   }
@@ -138,9 +228,17 @@ final public class Function : CustomStringConvertible, HasShortDescription, Hash
   /// It's called from a `[global_init]` function via a `builtin "once"`.
   public var isGlobalInitOnceFunction: Bool { bridged.isGlobalInitOnceFunction() }
 
+  public var isLazyPropertyGetter: Bool { bridged.isLazyPropertyGetter() }
+
   public var isDestructor: Bool { bridged.isDestructor() }
 
   public var isGeneric: Bool { bridged.isGeneric() }
+
+  /// SIL-level counterpart of
+  /// `AbstractFunctionDecl.isDistributedWitnessWithAdHocSerializationRequirement`.
+  public var isDistributedAdHocSerializationRequirementWitness: Bool {
+    bridged.isDistributedAdHocSerializationRequirementWitness()
+  }
 
   public var linkage: Linkage { bridged.getLinkage().linkage }
 
@@ -163,6 +261,14 @@ final public class Function : CustomStringConvertible, HasShortDescription, Hash
       bridged.hasSemanticsAttr(BridgedStringRef(data: buffer.baseAddress!, count: buffer.count))
     }
   }
+
+  public func addSemanticsAttribute(_ attr: StaticString, _ context: some MutatingContext) {
+    context.notifyEffectsChanged()
+    attr.withUTF8Buffer { (buffer: UnsafeBufferPointer<UInt8>) in
+      bridged.addSemanticsAttr(BridgedStringRef(data: buffer.baseAddress!, count: buffer.count))
+    }
+  }
+
   public var isSerialized: Bool {
     switch serializedKind {
     case .notSerialized, .serializedForPackage:
@@ -230,6 +336,7 @@ final public class Function : CustomStringConvertible, HasShortDescription, Hash
 
   public enum ThunkKind {
     case noThunk, thunk, reabstractionThunk, signatureOptimizedThunk
+    case backDeployedThunk, distributedThunk, distributedProxyAdapterThunk
   }
 
   public var thunkKind: ThunkKind {
@@ -238,16 +345,49 @@ final public class Function : CustomStringConvertible, HasShortDescription, Hash
     case .IsThunk:                   return .thunk
     case .IsReabstractionThunk:      return .reabstractionThunk
     case .IsSignatureOptimizedThunk: return .signatureOptimizedThunk
+    case .IsBackDeployedThunk:       return .backDeployedThunk
+    case .IsDistributedThunk:        return .distributedThunk
+    case .IsDistributedProxyAdapterThunk:
+      return .distributedProxyAdapterThunk
     default:
       fatalError()
     }
   }
+  public func set(thunkKind: ThunkKind, _ context: some MutatingContext) {
+    context.notifyEffectsChanged()
+    switch thunkKind {
+    case .noThunk:                 bridged.setThunk(.IsNotThunk)
+    case .thunk:                   bridged.setThunk(.IsThunk)
+    case .reabstractionThunk:      bridged.setThunk(.IsReabstractionThunk)
+    case .signatureOptimizedThunk: bridged.setThunk(.IsSignatureOptimizedThunk)
+    case .backDeployedThunk:       bridged.setThunk(.IsBackDeployedThunk)
+    case .distributedThunk:        bridged.setThunk(.IsDistributedThunk)
+    case .distributedProxyAdapterThunk:
+      bridged.setThunk(.IsDistributedProxyAdapterThunk)
+    }
+  }
+
+  /// True if this is a reabstraction thunk of escaping function type whose
+  /// single argument is a potentially non-escaping closure.
+  public var isWithoutActuallyEscapingThunk: Bool { bridged.isWithoutActuallyEscapingThunk() }
 
   public var accessorKindName: String? {
     guard bridged.isAccessor() else {
       return nil
     }
     return StringRef(bridged: bridged.getAccessorName()).string
+  }
+
+  public var isInitializer: Bool {
+    return bridged.isInitializer()
+  }
+
+  public var isDeinitializer: Bool {
+    return bridged.isDeinitializer()
+  }
+
+  public var isImplicit: Bool {
+    return bridged.isImplicit()
   }
 
   /// True, if the function runs with a swift 5.1 runtime.
@@ -260,9 +400,16 @@ final public class Function : CustomStringConvertible, HasShortDescription, Hash
   public var needsStackProtection: Bool {
     bridged.needsStackProtection()
   }
+  public func set(needStackProtection: Bool, _ context: some MutatingContext) {
+    context.notifyEffectsChanged()
+    bridged.setNeedStackProtection(needStackProtection)
+  }
 
   public var isDeinitBarrier: Bool {
-    effects.sideEffects?.global.isDeinitBarrier ?? true
+    if hasSemanticsAttribute("realloc_array_buffer") {
+      return false
+    }
+    return effects.sideEffects?.global.isDeinitBarrier ?? true
   }
 
   public enum PerformanceConstraints {
@@ -272,6 +419,7 @@ final public class Function : CustomStringConvertible, HasShortDescription, Hash
     case noRuntime
     case noExistentials
     case noObjCRuntime
+    case manualOwnership
   }
 
   public var performanceConstraints: PerformanceConstraints {
@@ -282,13 +430,19 @@ final public class Function : CustomStringConvertible, HasShortDescription, Hash
       case .NoRuntime: return .noRuntime
       case .NoExistentials: return .noExistentials
       case .NoObjCBridging: return .noObjCRuntime
+      case .ManualOwnership: return .manualOwnership
       default: fatalError("unknown performance constraint")
     }
+  }
+  public func set(isPerformanceConstraint: Bool, _ context: some MutatingContext) {
+    context.notifyEffectsChanged()
+    bridged.setIsPerformanceConstraint(isPerformanceConstraint)
   }
 
   public enum InlineStrategy {
     case automatic
     case never
+    case heuristicAlways
     case always
   }
 
@@ -296,7 +450,22 @@ final public class Function : CustomStringConvertible, HasShortDescription, Hash
     switch bridged.getInlineStrategy() {
       case .InlineDefault: return .automatic
       case .NoInline: return .never
+      case .HeuristicAlwaysInline: return .heuristicAlways
       case .AlwaysInline: return .always
+      default:
+        fatalError()
+    }
+  }
+
+  public enum ABILanguage {
+    case C
+    case Swift
+  }
+
+  public var abi: ABILanguage {
+    switch bridged.getSILFunctionLanguage() {
+      case .C:     return .C
+      case .Swift: return .Swift
       default:
         fatalError()
     }
@@ -324,6 +493,10 @@ final public class Function : CustomStringConvertible, HasShortDescription, Hash
       fatalError("unknown enum case")
     }
   }
+
+  public var isAutodiffSubsetParametersThunk: Bool {
+    bridged.isAutodiffSubsetParametersThunk()
+  }
 }
 
 public func == (lhs: Function, rhs: Function) -> Bool { lhs === rhs }
@@ -332,7 +505,7 @@ public func != (lhs: Function, rhs: Function) -> Bool { lhs !== rhs }
 // Function conventions.
 extension Function {
   public var convention: FunctionConvention {
-    FunctionConvention(for: loweredFunctionType, in: self)
+    FunctionConvention(for: loweredFunctionTypeInContext, in: self)
   }
 
   public var argumentConventions: ArgumentConventions {
@@ -460,8 +633,8 @@ extension Function {
     }
   }
 
-  // Only to be called by PassContext
-  public func _modifyEffects(_ body: (inout FunctionEffects) -> ()) {
+  public func modifyEffects(_ context: some MutatingContext, _ body: (inout FunctionEffects) -> ()) {
+    context.notifyEffectsChanged()
     body(&effects)
   }
 }
@@ -589,6 +762,10 @@ extension Function {
         let e = f.function.getSideEffects()
         return e.getMemBehavior(observeRetains: observeRetains)
       },
+      // hasComputedSideEffects  (used by the MemoryLifetimeVerifier)
+      { (f: BridgedFunction) -> Bool in
+        return f.function.effects.sideEffects != nil
+      },
       // argumentMayRead  (used by the MemoryLifetimeVerifier)
       { (f: BridgedFunction, bridgedArgOp: BridgedOperand, bridgedAddr: BridgedValue) -> Bool in
         let argOp = Operand(bridged: bridgedArgOp)
@@ -605,6 +782,23 @@ extension Function {
                                                 atIndex: calleeArgIdx,
                                                 withConvention: convention)
         return effects.memory.read
+      },
+      // argumentMayWrite  (used by the MemoryLifetimeVerifier)
+      { (f: BridgedFunction, bridgedArgOp: BridgedOperand, bridgedAddr: BridgedValue) -> Bool in
+        let argOp = Operand(bridged: bridgedArgOp)
+        let addr = bridgedAddr.value
+        let applySite = argOp.instruction as! FullApplySite
+        let addrPath = addr.accessPath
+        let calleeArgIdx = applySite.calleeArgumentIndex(of: argOp)!
+        let convention = applySite.convention(of: argOp)!
+        assert(convention.isIndirectIn || convention.isInout)
+        let argPath = argOp.value.accessPath
+        assert(!argPath.isDistinct(from: addrPath))
+        let path = argPath.getProjection(to: addrPath) ?? SmallProjectionPath()
+        let effects = f.function.getSideEffects(forArgument: argOp.value.at(path),
+                                                atIndex: calleeArgIdx,
+                                                withConvention: convention)
+        return effects.memory.write
       },
       // isDeinitBarrier
       { (f: BridgedFunction) -> Bool in

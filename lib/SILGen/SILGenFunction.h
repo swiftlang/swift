@@ -23,15 +23,15 @@
 #include "SILGenBuilder.h"
 #include "swift/AST/AnyFunctionRef.h"
 #include "swift/Basic/Assertions.h"
-#include "swift/Basic/NoDiscard.h"
 #include "swift/Basic/ProfileCounter.h"
 #include "swift/Basic/Statistic.h"
 #include "swift/SIL/SILBuilder.h"
+#include "swift/SIL/SILInstruction.h"
 #include "swift/SIL/SILType.h"
-#include "llvm/ADT/PointerIntPair.h"
 
 namespace swift {
 
+class AvailabilityQuery;
 class ParameterList;
 class ProfileCounterRef;
 
@@ -57,6 +57,8 @@ class ExecutorBreadcrumb;
 struct LValueOptions {
   bool IsNonAccessing = false;
   bool TryAddressable = false;
+  bool ForGuaranteedReturn = false;
+  bool ForGuaranteedAddressReturn = false;
 
   /// Derive options for accessing the base of an l-value, given that
   /// applying the derived component might touch the memory.
@@ -78,6 +80,18 @@ struct LValueOptions {
   LValueOptions withAddressable(bool addressable) const {
     auto copy = *this;
     copy.TryAddressable = addressable;
+    return copy;
+  }
+
+  LValueOptions forGuaranteedReturn(bool value) const {
+    auto copy = *this;
+    copy.ForGuaranteedReturn = value;
+    return copy;
+  }
+
+  LValueOptions forGuaranteedAddressReturn(bool value) const {
+    auto copy = *this;
+    copy.ForGuaranteedAddressReturn = value;
     return copy;
   }
 };
@@ -184,6 +198,7 @@ static inline bool isBorrowAccess(SGFAccessKind kind) {
   case SGFAccessKind::OwnedObjectConsume:
     return false;
   }
+  llvm_unreachable("covered switch");
 }
 
 static inline bool isReadAccess(SGFAccessKind kind) {
@@ -204,6 +219,7 @@ static inline bool isConsumeAccess(SGFAccessKind kind) {
   case SGFAccessKind::OwnedObjectConsume:
     return true;
   }
+  llvm_unreachable("covered switch");
 }
 
 /// Given a read access kind, does it require an owned result?
@@ -302,6 +318,15 @@ enum class StorageReferenceOperationKind {
   Consume
 };
 
+/// The kind of resignID to call.
+enum class DistributedResignIDKind {
+  // `resignID(_:)`
+  ResignID,
+  // `resignRemoteID(_:)`
+  // Available since: Swift 6.5
+  ResignRemoteID,
+};
+
 /// SILGenFunction - an ASTVisitor for producing SIL from function bodies.
 class LLVM_LIBRARY_VISIBILITY SILGenFunction
   : public ASTVisitor<SILGenFunction>
@@ -313,8 +338,8 @@ public:
   /// The SILFunction being constructed.
   SILFunction &F;
 
-  /// The SILModuleConventions for this SIL module.
-  SILModuleConventions silConv;
+  /// F's lowered-addresses state, for conventions queries.
+  SILAddressConventions silConv;
 
   bool useLoweredAddresses() const { return silConv.useLoweredAddresses(); }
 
@@ -434,6 +459,10 @@ public:
   /// This records information about the currently active cleanups.
   CleanupManager Cleanups;
 
+  /// Features that might require cleanup at the end of emission.
+  using EmissionFinalizer = std::function<void(SILGenFunction&)>;
+  std::vector<EmissionFinalizer> EmissionFinalizers;
+
   /// The current context where formal evaluation cleanups are managed.
   FormalEvaluationContext FormalEvalContext;
 
@@ -477,52 +506,6 @@ public:
     /// or `Unknown` if it's known to be immutable.
     SILAccessEnforcement access;
     
-    /// A structure used for bookkeeping the on-demand formation and cleanup
-    /// of an addressable representation for an immutable value binding.
-    struct AddressableBuffer {
-      struct State {
-        // If the value needs to be reabstracted to provide an addressable
-        // representation, this SILValue owns the reabstracted representation.
-        SILValue reabstraction = SILValue();
-        // The stack allocation for the addressable representation.
-        SILValue allocStack = SILValue();
-        // The initiation of the in-memory borrow.
-        SILValue storeBorrow = SILValue();
-        
-        State(SILValue reabstraction,
-              SILValue allocStack,
-              SILValue storeBorrow)
-          : reabstraction(reabstraction), allocStack(allocStack),
-            storeBorrow(storeBorrow)
-        {}
-      };
-      
-      std::unique_ptr<State> state = nullptr;
-      
-      // If the variable cleanup is triggered before the addressable
-      // representation is demanded, but the addressable representation
-      // gets demanded later, we save the insertion points where the
-      // representation would be cleaned up so we can backfill them.
-      llvm::SmallVector<SILInstruction*, 1> cleanupPoints;
-      
-      AddressableBuffer() = default;
-      
-      AddressableBuffer(AddressableBuffer &&other)
-        : state(std::move(other.state))
-      {
-        cleanupPoints.swap(other.cleanupPoints);
-      }
-      
-      AddressableBuffer &operator=(AddressableBuffer &&other) {
-        state = std::move(other.state);
-        cleanupPoints.swap(other.cleanupPoints);
-        return *this;
-      }
-      
-      ~AddressableBuffer();
-    };
-    AddressableBuffer addressableBuffer;
-    
     VarLoc() = default;
     
     VarLoc(SILValue value, SILAccessEnforcement access,
@@ -535,52 +518,119 @@ public:
   /// emitted. The map is queried to produce the lvalue for a DeclRefExpr to
   /// a local variable.
   llvm::DenseMap<ValueDecl*, VarLoc> VarLocs;
-  
-  // Represents an addressable buffer that has been allocated but not yet used.
-  struct PreparedAddressableBuffer {
+
+  /// A structure used for bookkeeping the on-demand formation and cleanup
+  /// of an addressable representation for an immutable value binding.
+  struct AddressableBuffer {
+    struct State {
+      // If the value needs to be reabstracted to provide an addressable
+      // representation, this SILValue owns the reabstracted representation.
+      SILValue reabstraction = SILValue();
+      // The stack allocation for the addressable representation.
+      SILValue allocStack = SILValue();
+      // The initiation of the in-memory borrow.
+      SILValue storeBorrow = SILValue();
+      
+      State(SILValue reabstraction,
+            SILValue allocStack,
+            SILValue storeBorrow)
+        : reabstraction(reabstraction), allocStack(allocStack),
+          storeBorrow(storeBorrow)
+      {}
+    };
+    
+    llvm::PointerUnion<State *, VarDecl*> stateOrAlias = (State*)nullptr;
+
+    // The point at which the buffer will be inserted.
     SILInstruction *insertPoint = nullptr;
     
-    PreparedAddressableBuffer() = default;
+    // If the variable cleanup is triggered before the addressable
+    // representation is demanded, but the addressable representation
+    // gets demanded later, we save the insertion points where the
+    // representation would be cleaned up so we can backfill them.
+    struct CleanupPoint {
+      SILInstruction *inst;
+      CleanupState state;
+    };
+    llvm::SmallVector<CleanupPoint, 1> cleanupPoints;
     
-    PreparedAddressableBuffer(SILInstruction *insertPoint)
-      : insertPoint(insertPoint)
+    AddressableBuffer() = default;
+
+    AddressableBuffer(VarDecl *original)
+      : stateOrAlias(original)
     {
-      ASSERT(insertPoint && "null insertion point provided");
     }
-    
-    PreparedAddressableBuffer(PreparedAddressableBuffer &&other)
-      : insertPoint(other.insertPoint)
+
+    AddressableBuffer(const AddressableBuffer &other) = delete;
+    AddressableBuffer &operator=(const AddressableBuffer &other) = delete;
+
+    AddressableBuffer(AddressableBuffer &&other)
+      : stateOrAlias(other.stateOrAlias), insertPoint(other.insertPoint),
+        cleanupPoints(std::move(other.cleanupPoints))
     {
+      // Make sure we clear out the state on `other` since we don't want its
+      // destructor to do anything.
+      other.stateOrAlias = (State*)nullptr;
       other.insertPoint = nullptr;
     }
     
-    PreparedAddressableBuffer &operator=(PreparedAddressableBuffer &&other) {
-      insertPoint = other.insertPoint;
-      other.insertPoint = nullptr;
+    AddressableBuffer &operator=(AddressableBuffer &&other) {
+      if (&other != this) {
+        this->~AddressableBuffer();
+        new (this) AddressableBuffer(std::move(other));
+      }
       return *this;
     }
-    
-    ~PreparedAddressableBuffer() {
-      if (insertPoint) {
-        // Remove the insertion point if it went unused.
-        insertPoint->eraseFromParent();
-      }
+
+    State *getState() {
+      ASSERT(!isa<VarDecl *>(stateOrAlias) &&
+             "must get state from original AddressableBuffer");
+      return dyn_cast_if_present<State *>(stateOrAlias);
     }
+    
+    ~AddressableBuffer();
   };
-  llvm::DenseMap<VarDecl *, PreparedAddressableBuffer> AddressableBuffers;
-  
+  llvm::DenseMap<ValueDecl *, AddressableBuffer> AddressableBuffers;
+
+  /// The function argument of a parameter that the caller passes by address
+  /// but that opaque values represent as a guaranteed object. The address of
+  /// such a parameter is value_to_address of this argument. The value that the
+  /// parameter is bound to can be a copy of it, which has a different address.
+  llvm::DenseMap<ParamDecl *, SILFunctionArgument *>
+      GuaranteedIndirectArguments;
+
+  AddressableBuffer *getAddressableBufferInfo(ValueDecl *vd);
+
   /// Establish the scope for the addressable buffer that might be allocated
   /// for a local variable binding.
   ///
   /// This must be enclosed within the scope of the value binding for the
   /// variable, and cover the scope in which the variable can be referenced.
-  void enterLocalVariableAddressableBufferScope(VarDecl *decl);
-  
+  ///
+  /// If \c destroyVarCleanup is provided, then the state of the referenced
+  /// cleanup is tracked to determine whether the variable is initialized on
+  /// every exit path out of the scope. Otherwise, the variable is assumed to
+  /// be active on every exit.
+  ///
+  /// If \c endsWithFormalAccess is true, the binding's own scope ends with a
+  /// formal access, as for a borrow binding. Formal accesses end before the
+  /// enclosing scope's cleanups are emitted, so the buffer has to end with a
+  /// formal access too, pushed after the binding's, to end before the binding
+  /// does. \c destroyVarCleanup must not be provided in that case.
+  void enterLocalVariableAddressableBufferScope(
+      VarDecl *decl, CleanupHandle destroyVarCleanup = CleanupHandle::invalid(),
+      bool endsWithFormalAccess = false);
+
+  /// Tear down the addressable buffer of \c decl if it has been formed, and
+  /// otherwise remember where to, in case it is formed later.
+  void emitLocalVariableAddressableBufferCleanup(
+      CleanupLocation loc, ValueDecl *decl, CleanupHandle destroyVarCleanup);
+
   /// Get a stable address which is suitable for forming dependent pointers
   /// if possible.
-  SILValue getLocalVariableAddressableBuffer(VarDecl *decl,
-                                             SILLocation loc,
-                                             ValueOwnership ownership);
+  SILValue getVariableAddressableBuffer(VarDecl *decl,
+                                        SILLocation loc,
+                                        ValueOwnership ownership);
 
   /// The local auxiliary declarations for the parameters of this function that
   /// need to be emitted inside the next brace statement.
@@ -675,6 +725,12 @@ public:
                                                            CanType refType,
                                                            SILValue addr,
                                                            SGFContext C);
+
+  /// Whether the initializer that the current `self.init` or `super.init`
+  /// delegates to borrows `self` rather than consuming it. This is the case for
+  /// the C++ constructor of a C++ foreign reference type.
+  bool isInitDelegationBorrowingSelf() const;
+
   /// The metatype argument to an allocating constructor, if we're emitting one.
   SILValue AllocatorMetatype;
 
@@ -709,10 +765,17 @@ public:
       assert(Value != invalid() && Value != unnecessary());
       return Value != lazy();
     }
+
+    /// WARNING: Please do not call this unless you are completely sure that one
+    /// will always have an eager executor (i.e.: you are not emitting for an
+    /// initializer and more cases). To be safe please use
+    /// SILGenFunction::emitExpectedExecutor instead which handles the lazy case
+    /// correctly.
     SILValue getEager() const {
       assert(isEager());
       return Value;
     }
+
     void set(SILValue value) {
       assert(Value == invalid());
       assert(value != nullptr);
@@ -796,12 +859,26 @@ public:
     return TypeExpansionContext(getFunction());
   }
 
+  SILTypeProperties getTypeProperties(AbstractionPattern orig, Type subst) {
+    return F.getTypeProperties(orig, subst);
+  }
+  SILTypeProperties getTypeProperties(Type subst) {
+    return F.getTypeProperties(subst);
+  }
+  SILTypeProperties getTypeProperties(SILType type) {
+    return F.getTypeProperties(type);
+  }
+
   const TypeLowering &getTypeLowering(AbstractionPattern orig, Type subst) {
     return F.getTypeLowering(orig, subst);
   }
   const TypeLowering &getTypeLowering(Type t) {
     return F.getTypeLowering(t);
   }
+  const TypeLowering &getTypeLowering(SILType type) {
+    return F.getTypeLowering(type);
+  }
+
   CanSILFunctionType getSILFunctionType(TypeExpansionContext context,
                                         AbstractionPattern orig,
                                         CanFunctionType substFnType) {
@@ -838,9 +915,6 @@ public:
   SILType getLoweredLoadableType(Type t) {
     return F.getLoweredLoadableType(t);
   }
-  const TypeLowering &getTypeLowering(SILType type) {
-    return F.getTypeLowering(type);
-  }
 
   SILType getSILInterfaceType(SILParameterInfo param) const {
     return silConv.getSILType(param, CanSILFunctionType(),
@@ -859,12 +933,12 @@ public:
   }
 
   SILType getSILTypeInContext(SILResultInfo result, CanSILFunctionType fnTy) {
-    auto t = F.mapTypeIntoContext(getSILType(result, fnTy));
+    auto t = F.mapTypeIntoEnvironment(getSILType(result, fnTy));
     return getTypeLowering(t).getLoweredType().getCategoryType(t.getCategory());
   }
 
   SILType getSILTypeInContext(SILParameterInfo param, CanSILFunctionType fnTy) {
-    auto t = F.mapTypeIntoContext(getSILType(param, fnTy));
+    auto t = F.mapTypeIntoEnvironment(getSILType(param, fnTy));
     return getTypeLowering(t).getLoweredType().getCategoryType(t.getCategory());
   }
 
@@ -936,7 +1010,11 @@ public:
   /// Return to the previous debug scope.
   void leaveDebugScope();
 
-  std::unique_ptr<Initialization>
+  /// Enter the debug scope at the closing brace of the block that \p Loc
+  /// ends. Code emitted when falling off the end of a block runs there.
+  void enterBlockEndDebugScope(CleanupLocation Loc);
+
+  InitializationPtr
   prepareIndirectResultInit(SILLocation loc,
                             AbstractionPattern origResultType,
                             CanType formalResultType,
@@ -946,7 +1024,7 @@ public:
   /// Check to see if an initalization for a SingleValueStmtExpr is active, and
   /// if the provided expression is for one of its branches. If so, returns the
   /// initialization to use for the expression. Otherwise returns \c nullptr.
-  std::unique_ptr<Initialization> getSingleValueStmtInit(Expr *E);
+  InitializationPtr getSingleValueStmtInit(Expr *E);
 
   //===--------------------------------------------------------------------===//
   // Entry points for codegen
@@ -979,6 +1057,22 @@ public:
   /// Generates code for a class (isolated-)deallocating destructor. This
   /// calls the destroying destructor and then deallocates 'self'.
   void emitDeallocatingClassDestructor(DestructorDecl *dd, bool isIsolated);
+
+  /// The `@_tailAllocated` element types of \p classType's class, substituted
+  /// for it, as formal types and lowered with the owner's generic abstraction
+  /// (which the SIL verifier requires of `alloc_ref` and `dealloc_ref`).
+  /// Returns false if the class has none or this isn't Embedded Swift.
+  bool getTailAllocatedElementTypes(CanType classType,
+                                    SmallVectorImpl<CanType> &formalTypes,
+                                    SmallVectorImpl<SILType> &loweredTypes);
+
+  /// The tail elements of a `@_tailAllocated` class instance, for its
+  /// `dealloc_ref`: the attribute's element types and the counts read from its
+  /// counts property. Empty if the class has none or this isn't Embedded
+  /// Swift.
+  void emitTailAllocatedElements(SILLocation loc, SILValue selfValue,
+                                 SmallVectorImpl<SILType> &tailTypes,
+                                 SmallVectorImpl<SILValue> &tailCounts);
 
   /// Generates code for the deinit of the move only type and destroys all of
   /// the fields.
@@ -1024,9 +1118,12 @@ public:
   /// \param selfDecl The 'self' declaration within the current function.
   /// \param field The stored property that has to be initialized.
   /// \param substitutions The substitutions to apply to initializer and setter.
-  void emitMemberInitializer(DeclContext *dc, VarDecl *selfDecl,
-                             PatternBindingDecl *field,
-                             SubstitutionMap substitutions);
+  /// \param initAccessorSubsumedStorage Stored properties set up through an init
+  /// accessor on another property; their own initializer is skipped.
+  void emitMemberInitializer(
+      DeclContext *dc, VarDecl *selfDecl, PatternBindingDecl *field,
+      SubstitutionMap substitutions,
+      const llvm::SmallPtrSetImpl<VarDecl *> &initAccessorSubsumedStorage);
 
   void emitMemberInitializationViaInitAccessor(DeclContext *dc,
                                                VarDecl *selfDecl,
@@ -1044,6 +1141,12 @@ public:
   /// with either argument (if property appears in `acesses` list`) or result
   /// value assignment.
   void emitInitAccessor(AccessorDecl *accessor);
+
+  /// Generates code for the init accessor thunk that assigns the result of
+  /// calling a property wrapper's backing storage initializer into the backing
+  /// storage variable
+  void emitPropertyWrappedFieldInitAccessor(SILDeclRef function, Expr *value,
+                                            bool EmitProfilerIncrement);
 
   /// Generates code to emit the given setter reference to the given base value.
   SILValue emitApplyOfSetterToBase(SILLocation loc, SILDeclRef setter,
@@ -1285,6 +1388,32 @@ public:
 
   void mergeCleanupBlocks();
 
+  void finalizeEmission();
+  void finalizeAddTaskLocalValue(BuiltinInst *builtin);
+  void finalizeTaskPushDeadline(BuiltinInst *builtin);
+
+  /// Add a callback that will run when emission is complete for the
+  /// current function. The callback is expected to have signature:
+  ///
+  ///   void (SILGenFunction &)
+  ///
+  /// The callback escapes the local scope and therefore must not capture
+  /// local variables by reference (i.e. do not use `[&]` in your lambda).
+  ///
+  /// Using this is generally a sign of a hack. Most "clean-up" work
+  /// should be handled by inserting instructions normally, either
+  /// immediately during emission or using a Cleanup object that will
+  /// insert code along exits from the current language-level scope. And
+  /// if the clean-up requires any kind of sophisticated analysis, it
+  /// probably deserves to go in a proper pass. An emission finalizer
+  /// might be appropriate for a hack that solves a narrow problem that
+  /// you can't justify solving in a more principled way, like patching
+  /// up scopes around a specific builtin call.
+  template <class Fn>
+  void addEmissionFinalizer(Fn &&fn) {
+    EmissionFinalizers.emplace_back(std::forward<Fn>(fn));
+  }
+
   //===--------------------------------------------------------------------===//
   // Concurrency
   //===--------------------------------------------------------------------===//
@@ -1299,6 +1428,12 @@ public:
   ExecutorBreadcrumb
   emitHopToTargetActor(SILLocation loc, std::optional<ActorIsolation> actorIso,
                        std::optional<ManagedValue> actorSelf);
+
+  /// Emit a cleanup for a hop back to a target actor.
+  ///
+  /// Used to ensure that along error paths and normal scope exit paths we hop
+  /// back automatically.
+  CleanupHandle emitScopedHopToTargetActor(SILLocation loc, SILValue actor);
 
   /// Emit a hop to the target executor, returning a breadcrumb with enough
   /// enough information to hop back.
@@ -1379,9 +1514,11 @@ public:
   ManagedValue emitGlobalActorIsolation(SILLocation loc,
                                         CanType globalActorType);
 
-  /// Emit a "hoppable" reference to an executor for the opaque isolation
-  /// stored in an @isolated(any) function value.
-  SILValue emitLoadErasedExecutor(SILLocation loc, ManagedValue fn);
+  /// Generate a hop to the opaque isolation stored in an @isolated(any)
+  /// function value. The borrow of the function ends after the hop, so the
+  /// caller can consume the function afterward.
+  ExecutorBreadcrumb emitHopToErasedIsolation(SILLocation loc,
+                                              ManagedValue fn);
 
   /// Load the opaque isolation value from an @isolated(any) function
   /// value.
@@ -1498,8 +1635,14 @@ public:
   /// emitSelfDecl - Emit a SILArgument for 'self', register it in varlocs, set
   /// up debug info, etc.  This returns the 'self' value.
   ///
-  /// This is intended to only be used for destructors.
-  SILValue emitSelfDeclForDestructor(VarDecl *selfDecl);
+  /// This is intended to only be used for class `deinit`s.
+  SILValue emitSelfDeclForClassDeinit(VarDecl *selfDecl);
+
+  /// emitSelfDecl - Emit a SILArgument for 'self', register it in varlocs, set
+  /// up debug info, etc.  This returns the 'self' value.
+  ///
+  /// This is intended to only be used for struct or enum `deinit`s.
+  SILValue emitSelfDeclForMoveOnlyDeinit(VarDecl *selfDecl);
 
   /// Emits a temporary allocation that will be deallocated automatically at the
   /// end of the current scope. Returns the address of the allocation.
@@ -1682,6 +1825,12 @@ public:
                                             CanType inputTy,
                                             SILType resultTy);
 
+  ManagedValue emitDoubleToCGFloat(SILLocation loc,
+                                   SILValue doubleValue, SGFContext C);
+
+  ManagedValue emitCGFloatToDouble(SILLocation loc,
+                                   SILValue cgfloatValue, SGFContext C);
+
   ManagedValue manageOpaqueValue(ManagedValue value,
                                  SILLocation loc,
                                  SGFContext C);
@@ -1723,12 +1872,15 @@ public:
                             CanType existentialType,
                             SGFContext C = SGFContext());
 
-  RValue emitCollectionConversion(SILLocation loc,
-                                  FuncDecl *fn,
-                                  CanType fromCollection,
-                                  CanType toCollection,
-                                  ManagedValue mv,
-                                  SGFContext C);
+  enum class CollectionCastKind {
+    Upcast,
+    ForceDowncast,
+    ConditionalDowncast,
+  };
+
+  RValue emitCollectionConversion(SILLocation loc, CanType fromCollection,
+                                  CanType toCollection, ManagedValue mv,
+                                  CollectionCastKind castKind, SGFContext C);
 
   //===--------------------------------------------------------------------===//
   // Recursive entry points
@@ -1759,7 +1911,8 @@ public:
   // Patterns
   //===--------------------------------------------------------------------===//
 
-  void emitStmtCondition(StmtCondition Cond, JumpDest FalseDest, SILLocation loc,
+  void emitStmtCondition(StmtCondition Cond, JumpDest FalseDest,
+                         Stmt *parentStmt,
                          ProfileCounter NumTrueTaken = ProfileCounter(),
                          ProfileCounter NumFalseTaken = ProfileCounter());
 
@@ -1782,6 +1935,9 @@ public:
   /// The location defaults to \c E.
   void emitExprInto(Expr *E, Initialization *I,
                     std::optional<SILLocation> L = std::nullopt);
+
+  /// Borrow the given expression into a borrow binding's Initialization.
+  void emitBorrowInto(Expr *E, Initialization *I, SILLocation loc);
 
   /// Emit the given expression as an r-value.
   RValue emitRValue(Expr *E, SGFContext C = SGFContext());
@@ -1857,11 +2013,10 @@ public:
   ManagedValue emitUndef(Type type);
   ManagedValue emitUndef(SILType type);
   RValue emitUndefRValue(SILLocation loc, Type type);
-  
-  std::pair<ManagedValue, SILValue>
-  emitUninitializedArrayAllocation(Type ArrayTy,
-                                   SILValue Length,
-                                   SILLocation Loc);
+
+  ManagedValue emitUninitializedArrayAllocation(Type ArrayTy,
+                                                SILValue Length,
+                                                SILLocation Loc);
 
   CleanupHandle enterDeallocateUninitializedArrayCleanup(SILValue array);
   void emitUninitializedArrayDeallocation(SILLocation loc, SILValue array);
@@ -2006,8 +2161,6 @@ public:
   void emitFinishAsyncLet(SILLocation loc, SILValue asyncLet, SILValue resultBuf);
 
   ManagedValue emitReadAsyncLetBinding(SILLocation loc, VarDecl *var);
-  
-  ManagedValue emitCancelAsyncTask(SILLocation loc, SILValue task);
 
   ManagedValue emitCreateAsyncMainTask(SILLocation loc, SubstitutionMap subs,
                                        ManagedValue flags,
@@ -2036,6 +2189,19 @@ public:
                                       PreparedArguments &&optionalSubscripts,
                                       SmallVectorImpl<ManagedValue> &yields,
                                       bool isOnSelfParameter);
+
+  ManagedValue emitBorrowMutateAccessor(SILLocation loc, SILDeclRef accessor,
+                                        SubstitutionMap substitutions,
+                                        ArgumentSource &&selfValue,
+                                        bool isSuper, bool isDirectUse,
+                                        PreparedArguments &&subscriptIndices,
+                                        bool isOnSelfParameter);
+
+  ManagedValue applyBorrowMutateAccessor(SILLocation loc, ManagedValue fn,
+                                         SubstitutionMap subs,
+                                         ArrayRef<ManagedValue> args,
+                                         CanSILFunctionType substFnType,
+                                         ApplyOptions options);
 
   RValue emitApplyConversionFunction(SILLocation loc,
                                      Expr *funcExpr,
@@ -2183,7 +2349,15 @@ public:
                                    TSanKind tsanKind = TSanKind::None);
   ManagedValue emitBorrowedLValue(SILLocation loc, LValue &&src,
                                   TSanKind tsanKind = TSanKind::None);
+  std::optional<ManagedValue>
+  tryEmitProjectedLValue(SILLocation loc, LValue &&src, TSanKind tsanKind);
   ManagedValue emitConsumedLValue(SILLocation loc, LValue &&src,
+                                  TSanKind tsanKind = TSanKind::None);
+  /// Simply projects the LValue as a ManagedValue, allowing the caller
+  /// to check invariants and make adjustments manually.
+  ///
+  /// When in doubt, reach for emit[Borrowed|Consumed|etc]LValue.
+  ManagedValue emitRawProjectedLValue(SILLocation loc, LValue &&src,
                                   TSanKind tsanKind = TSanKind::None);
   LValue emitOpenExistentialLValue(SILLocation loc,
                                    LValue &&existentialLV,
@@ -2205,10 +2379,15 @@ public:
                        SILValue selfValue,
                        SILDeclRef methodConstant,
                        SubstitutionMap subMap);
-  
-  SILValue emitMetatypeOfValue(SILLocation loc, Expr *baseExpr);
+
+  SILValue emitMetatypeOfValue(SILLocation loc, Expr *baseExpr,
+                               CanType resultType = CanType());
 
   void emitReturnExpr(SILLocation loc, Expr *ret);
+
+  bool
+  emitBorrowOrMutateAccessorResult(SILLocation loc, Expr *ret,
+                                   SmallVectorImpl<SILValue> &directResults);
 
   void emitYield(SILLocation loc, MutableArrayRef<ArgumentSource> yieldValues,
                  ArrayRef<AbstractionPattern> origTypes,
@@ -2319,9 +2498,10 @@ public:
                             bool canUnwind, SubstitutionMap subs,
                             ArrayRef<SILValue> args,
                             SmallVectorImpl<SILValue> &yields);
-  void emitEndApplyWithRethrow(SILLocation loc,
-                               MultipleValueInstructionResult *token,
-                               SILValue allocation);
+  SILValue emitEndApplyWithRethrow(SILLocation loc,
+                                   MultipleValueInstructionResult *token,
+                                   SILValue allocation,
+                                   SILType resultType);
 
   ManagedValue emitExtractFunctionIsolation(SILLocation loc,
                                         ArgumentSource &&fnValue);
@@ -2332,9 +2512,8 @@ public:
   SILBasicBlock *getTryApplyErrorDest(SILLocation loc,
                                       CanSILFunctionType fnTy,
                                       ExecutorBreadcrumb prevExecutor,
-                                      SILResultInfo errorResult,
-                                      SILValue indirectErrorAddr,
-                                      bool isSuppressed);
+                                      TaggedUnion<SILValue, SILType> errorAddrOrType,
+                                      bool suppressErrorPath);
 
   /// Emit a dynamic member reference.
   RValue emitDynamicMemberRef(SILLocation loc, SILValue operand,
@@ -2385,6 +2564,13 @@ public:
   void emitOpenExistentialExpr(OpenExistentialExpr *e, F emitSubExpr) {
     emitOpenExistentialExprImpl(e, emitSubExpr);
   }
+
+  /// A mapping from opaque statements to the statements that should be emitted.
+  llvm::SmallDenseMap<OpaqueStmt *, Stmt *> OpaqueStmts;
+
+  /// A mapping from OpaqueValueExprs to the whole expressions that should be
+  /// emitted.
+  llvm::SmallDenseMap<OpaqueValueExpr *, Expr *> OpaqueExprs;
 
   /// Mapping from OpaqueValueExpr/PackElementExpr to their values.
   llvm::SmallDenseMap<Expr *, ManagedValue> OpaqueValues;
@@ -2623,7 +2809,8 @@ public:
   void collectThunkParams(
       SILLocation loc, SmallVectorImpl<ManagedValue> &params,
       SmallVectorImpl<ManagedValue> *indirectResultParams = nullptr,
-      SmallVectorImpl<ManagedValue> *indirectErrorParams = nullptr);
+      SmallVectorImpl<ManagedValue> *indirectErrorParams = nullptr,
+      ManagedValue *implicitIsolationParam = nullptr);
 
   /// Build the type of a function transformation thunk.
   CanSILFunctionType buildThunkType(CanSILFunctionType &sourceType,
@@ -2685,6 +2872,11 @@ public:
   /// Emit an `if #available` query, returning the resulting boolean test value.
   SILValue emitIfAvailableQuery(SILLocation loc, PoundAvailableInfo *info);
 
+  /// Emit an availability query for the given `AvailabilityQuery`, returning
+  /// the resulting boolean test value
+  SILValue emitAvailabilityQuery(SILLocation loc,
+                                 const AvailabilityQuery &query);
+
   //===--------------------------------------------------------------------===//
   // Back Deployment thunks
   //===--------------------------------------------------------------------===//
@@ -2743,6 +2935,10 @@ public:
   /// corresponding SIL function for it.
   void emitDistributedActorFactory(FuncDecl *fd); // TODO(distributed): this is the "resolve"
 
+  /// Emits a call to `__isRemoteActor(self)` and returns the unwrapped i1.
+  SILValue emitDistributedActorIsRemote(SILLocation Loc, SILValue selfValue,
+                                        Type selfTy);
+
   void emitDistributedIfRemoteBranch(SILLocation Loc, SILValue selfValue,
                                      Type selfTy, SILBasicBlock *isRemoteBB,
                                      SILBasicBlock *isLocalBB);
@@ -2758,7 +2954,7 @@ public:
   /// Specifically, this code emits SIL that performs the call
   ///
   /// \verbatim
-  ///   self.actorSystem.resignID(self.id)
+  ///   self.actorSystem.resign(Remote)ID(self.id)
   /// \endverbatim
   ///
   /// using the current builder's state as the injection point.
@@ -2766,7 +2962,8 @@ public:
   /// \param actorDecl the declaration corresponding to the actor
   /// \param actorSelf the SIL value representing the distributed actor instance
   void emitDistributedActorSystemResignIDCall(SILLocation loc,
-                              ClassDecl *actorDecl, ManagedValue actorSelf);
+                              ClassDecl *actorDecl, ManagedValue actorSelf,
+                              DistributedResignIDKind kind);
 
   /// Emits check for remote actor and a branch that implements deallocating
   /// deinit for remote proxy. Calls \p emitLocalDeinit to generate branch for
@@ -2796,9 +2993,11 @@ public:
   void emitPatternBinding(PatternBindingDecl *D, unsigned entry,
                           bool generateDebugInfo);
 
-  std::unique_ptr<Initialization>
-  emitPatternBindingInitialization(Pattern *P, JumpDest failureDest,
-                                   bool generateDebugInfo = true);
+  InitializationPtr emitPatternBindingInitialization(
+      Pattern *P, JumpDest failureDest, bool generateDebugInfo = true,
+      ProfileCounter numTrueTaken = ProfileCounter(),
+      ProfileCounter numFalseTaken = ProfileCounter(),
+      std::optional<SILLocation> customInitLoc = std::nullopt);
 
   void visitNominalTypeDecl(NominalTypeDecl *D) {
     // No lowering support needed.
@@ -2820,7 +3019,7 @@ public:
   void visitMacroExpansionDecl(MacroExpansionDecl *D);
 
   /// Emit an Initialization for a 'var' or 'let' decl in a pattern.
-  std::unique_ptr<Initialization>
+  InitializationPtr
   emitInitializationForVarDecl(VarDecl *vd, bool immutable,
                                bool generateDebugInfo = true);
 
@@ -2829,7 +3028,7 @@ public:
   /// scope.
   /// \param ArgNo optionally describes this function argument's
   /// position for debug info.
-  std::unique_ptr<Initialization> emitLocalVariableWithCleanup(
+  InitializationPtr emitLocalVariableWithCleanup(
       VarDecl *D, std::optional<MarkUninitializedInst::Kind> kind,
       unsigned ArgNo = 0, bool generateDebugInfo = true);
 
@@ -2838,7 +3037,7 @@ public:
   /// cleanups in the active scope.
   ///
   /// The initialization is guaranteed to be a single buffer.
-  std::unique_ptr<TemporaryInitialization>
+  TemporaryInitializationPtr
   emitTemporary(SILLocation loc, const TypeLowering &tempTL);
 
   /// Emit the allocation for a local temporary, provides an
@@ -2846,14 +3045,14 @@ public:
   /// cleanups in the current active formal evaluation scope.
   ///
   /// The initialization is guaranteed to be a single buffer.
-  std::unique_ptr<TemporaryInitialization>
+  TemporaryInitializationPtr
   emitFormalAccessTemporary(SILLocation loc, const TypeLowering &tempTL);
 
   /// Provides an Initialization that can be used to initialize an already-
   /// allocated temporary, and registers cleanups in the active scope.
   ///
   /// The initialization is guaranteed to be a single buffer.
-  std::unique_ptr<TemporaryInitialization>
+  TemporaryInitializationPtr
   useBufferAsTemporary(SILValue addr, const TypeLowering &tempTL);
 
   /// Enter a currently-dormant cleanup to destroy the value in the
@@ -2995,9 +3194,6 @@ public:
                                               CanType concreteFormalType,
                                               ExistentialRepresentation repr);
 
-  /// Enter a cleanup to cancel the given task.
-  CleanupHandle enterCancelAsyncTaskCleanup(SILValue task);
-
   // Enter a cleanup to cancel and destroy an AsyncLet as it leaves the scope.
   CleanupHandle enterAsyncLetCleanup(SILValue alet, SILValue resultBuf);
 
@@ -3108,6 +3304,7 @@ public:
   ///   within the loop; can be null to bind no elements
   /// \param reverse - if true, iterate the elements in reverse order,
   ///   starting at index limitWithinComponent - 1
+  /// \param emitLoopLatch - emit the entry block.
   /// \param emitBody - a function that will be called to emit the body of
   ///   the loop. It's okay if this has paths that exit the body of the loop,
   ///   but it should leave the insertion point set at the end.
@@ -3125,20 +3322,36 @@ public:
       SILLocation loc, CanPackType formalPackType, unsigned componentIndex,
       SILValue startingAfterIndexWithinComponent, SILValue limitWithinComponent,
       GenericEnvironment *openedElementEnv, bool reverse,
+      llvm::function_ref<SILBasicBlock *()> emitLoopLatch,
       llvm::function_ref<void(SILValue indexWithinComponent,
                               SILValue packExpansionIndex, SILValue packIndex)>
-          emitBody,
-      SILBasicBlock *loopLatch = nullptr);
+          emitBody);
 
   /// A convenience version of dynamic pack loop that visits an entire
   /// pack expansion component in forward order.
   void emitDynamicPackLoop(
       SILLocation loc, CanPackType formalPackType, unsigned componentIndex,
       GenericEnvironment *openedElementEnv,
+      llvm::function_ref<SILBasicBlock *()> emitLoopLatch,
       llvm::function_ref<void(SILValue indexWithinComponent,
                               SILValue packExpansionIndex, SILValue packIndex)>
-          emitBody,
-      SILBasicBlock *loopLatch = nullptr);
+          emitBody);
+
+  /// Emit an operation for each element of a pack expansion component of
+  /// a pack, automatically projecting and managing ownership of it properly
+  /// for each iteration.
+  ///
+  /// The projection and management does not itself generate control flow and
+  /// so can be safely composed with further projection and management.
+  void emitPackForEach(SILLocation loc,
+                       ManagedValue inputPackAddr,
+                       CanPackType inputFormalPackType,
+                       unsigned inputComponentIndex,
+                       GenericEnvironment *openedElementEnv,
+                       SILType inputEltTy,
+                       llvm::function_ref<void(SILValue indexWithinComponent,
+                                               SILValue expansionPackIndex,
+                                               ManagedValue input)> emitBody);
 
   /// Emit a transform on each element of a pack-expansion component
   /// of a pack, write the result into a pack-expansion component of
@@ -3255,6 +3468,27 @@ public:
   /// If context is init accessor, find a mapping between the given type
   /// property and argument declaration synthesized for it.
   ParamDecl *isMappedToInitAccessorArgument(VarDecl *property);
+  
+  /// Arrange for an end-of-formal-scope marker for the given variable
+  /// binding value to be emitted when the current scope is exited.
+  /// 
+  /// This instruction by itself does not have any effects, but serves as a
+  /// marker for lifetime resolution so that it can reason about the formal
+  /// scopes of variables.
+  void enterFormalScopeCleanup(SILLocation loc, SILValue value);
+  
+  /// Arrange for an end-of-formal-scope marker for the given variable
+  /// binding value (which may not yet be determined, but must be bound before
+  /// the cleanup runs) to be emitted when the current scope is exited.
+  /// 
+  /// This instruction by itself does not have any effects, but serves as a
+  /// marker for lifetime resolution so that it can reason about the formal
+  /// scopes of variables.
+  void enterLetBindingFormalScopeCleanup(VarDecl *vd);
+
+  /// Are we using the SILMoveOnlyWrappedType to check bindings that are
+  /// @noImplicitCopy?
+  bool usingWrapperTypeImplicitCopyEnforcement();
 };
 
 

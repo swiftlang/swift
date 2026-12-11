@@ -42,7 +42,7 @@ public:
   static inline swift::AbstractConformance *getFromVoidPointer(void *ptr) {
     return (swift::AbstractConformance *)ptr;
   }
-  enum { NumLowBitsAvailable = swift::TypeAlignInBits };
+  enum { NumLowBitsAvailable = swift::ConformanceAlignInBits };
 };
 }
 
@@ -53,6 +53,7 @@ class ConcreteDeclRef;
 class PackConformance;
 class ProtocolConformance;
 class Requirement;
+class AvailabilityRestriction;
 enum class EffectKind : uint8_t;
 
 /// A ProtocolConformanceRef is a handle to a protocol conformance which
@@ -111,6 +112,10 @@ public:
   static ProtocolConformanceRef forMissingOrInvalid(
       Type type, ProtocolDecl *proto);
 
+  /// Whether conformances to the given protocol can be "missing" rather than
+  /// invalid when a legitimate conformance doesn't exist.
+  static bool canBeMissing(ProtocolDecl *proto);
+
   bool isInvalid() const;
 
   explicit operator bool() const { return !isInvalid(); }
@@ -120,28 +125,26 @@ public:
                                             ProtocolDecl *protocol);
 
   bool isConcrete() const {
-    return !isInvalid() && Union.is<ProtocolConformance*>();
+    return !isInvalid() && isa<ProtocolConformance *>(Union);
   }
   ProtocolConformance *getConcrete() const {
     ASSERT(isConcrete());
-    return Union.get<ProtocolConformance*>();
+    return cast<ProtocolConformance *>(Union);
   }
 
-  bool isPack() const {
-    return !isInvalid() && Union.is<PackConformance*>();
-  }
+  bool isPack() const { return !isInvalid() && isa<PackConformance *>(Union); }
   PackConformance *getPack() const {
     ASSERT(isPack());
-    return Union.get<PackConformance*>();
+    return cast<PackConformance *>(Union);
   }
 
   bool isAbstract() const {
-    return !isInvalid() && Union.is<AbstractConformance*>();
+    return !isInvalid() && isa<AbstractConformance *>(Union);
   }
 
   AbstractConformance *getAbstract() const {
     ASSERT(isAbstract());
-    return Union.get<AbstractConformance *>();
+    return cast<AbstractConformance *>(Union);
   }
 
   /// Determine whether this conformance (or a conformance it depends on)
@@ -201,7 +204,7 @@ public:
   ProtocolConformanceRef subst(InFlightSubstitution &IFS) const;
 
   /// Map contextual types to interface types in the conformance.
-  ProtocolConformanceRef mapConformanceOutOfContext() const;
+  ProtocolConformanceRef mapConformanceOutOfEnvironment() const;
 
   /// Look up the type witness for an associated type declaration in this
   /// conformance.
@@ -219,7 +222,7 @@ public:
 
   SWIFT_DEBUG_DUMP;
   void dump(llvm::raw_ostream &out, unsigned indent = 0,
-            bool details = true) const;
+            bool details = true) const LLVM_ATTRIBUTE_USED;
 
   void print(llvm::raw_ostream &out) const;
 

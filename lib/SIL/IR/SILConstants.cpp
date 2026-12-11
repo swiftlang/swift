@@ -12,10 +12,8 @@
 
 #include "swift/SIL/SILConstants.h"
 #include "swift/AST/DiagnosticsSIL.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Demangling/Demangle.h"
 #include "swift/SIL/SILBuilder.h"
-#include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/TrailingObjects.h"
 using namespace swift;
 
@@ -455,7 +453,7 @@ struct AggregateSymbolicValue final
     auto *aggregate =
         ::new (rawMem) AggregateSymbolicValue(aggregateType, members.size());
     std::uninitialized_copy(members.begin(), members.end(),
-                            aggregate->getTrailingObjects<SymbolicValue>());
+                            aggregate->getTrailingObjects());
     return aggregate;
   }
 
@@ -464,7 +462,7 @@ struct AggregateSymbolicValue final
 
   /// Return the symbolic values of members.
   ArrayRef<SymbolicValue> getMemberValues() const {
-    return {getTrailingObjects<SymbolicValue>(), numElements};
+    return getTrailingObjects(numElements);
   }
 
   // This is used by the llvm::TrailingObjects base class.
@@ -531,12 +529,12 @@ struct alignas(SourceLoc) UnknownSymbolicValue final
     auto value = ::new (rawMem) UnknownSymbolicValue(
         node, reason, static_cast<unsigned>(elements.size()));
     std::uninitialized_copy(elements.begin(), elements.end(),
-                            value->getTrailingObjects<SourceLoc>());
+                            value->getTrailingObjects());
     return value;
   }
 
   ArrayRef<SourceLoc> getCallStack() const {
-    return {getTrailingObjects<SourceLoc>(), callStackSize};
+    return getTrailingObjects(callStackSize);
   }
 
   // This is used by the llvm::TrailingObjects base class.
@@ -657,14 +655,14 @@ struct DerivedAddressValue final
     auto dav =
         ::new (rawMem) DerivedAddressValue(memoryObject, elements.size());
     std::uninitialized_copy(elements.begin(), elements.end(),
-                            dav->getTrailingObjects<unsigned>());
+                            dav->getTrailingObjects());
     return dav;
   }
 
   /// Return the access path for this derived address, which is an array of
   /// indices drilling into the memory object.
   ArrayRef<unsigned> getElements() const {
-    return {getTrailingObjects<unsigned>(), numElements};
+    return getTrailingObjects(numElements);
   }
 
   // This is used by the llvm::TrailingObjects base class.
@@ -749,13 +747,13 @@ struct SymbolicArrayStorage final
     auto *storage =
         ::new (rawMem) SymbolicArrayStorage(elementType, elements.size());
     std::uninitialized_copy(elements.begin(), elements.end(),
-                            storage->getTrailingObjects<SymbolicValue>());
+                            storage->getTrailingObjects());
     return storage;
   }
 
   /// Return the stored elements.
   ArrayRef<SymbolicValue> getElements() const {
-    return {getTrailingObjects<SymbolicValue>(), numElements};
+    return getTrailingObjects(numElements);
   }
 
   // This is used by the llvm::TrailingObjects base class.
@@ -872,9 +870,8 @@ SymbolicClosure *SymbolicClosure::create(SILFunction *target,
   //  Placement initialize the object.
   auto closure = ::new (rawMem) SymbolicClosure(
       target, args.size(), substMap, closureInst, hasNonConstantCapture);
-  std::uninitialized_copy(
-      args.begin(), args.end(),
-      closure->getTrailingObjects<SymbolicClosureArgument>());
+  std::uninitialized_copy(args.begin(), args.end(),
+                          closure->getTrailingObjects());
   return closure;
 }
 
@@ -1166,7 +1163,7 @@ static SymbolicValue getIndexedElement(SymbolicValue aggregate,
     eltType = arrayEltTy;
   } else {
     elt = aggregate.getAggregateMembers()[elementNo];
-    if (auto *decl = type->getStructOrBoundGenericStruct()) {
+    if (auto *decl = type->getStructDecl()) {
       eltType = decl->getStoredProperties()[elementNo]->getTypeInContext();
     } else if (auto tuple = type->getAs<TupleType>()) {
       assert(elementNo < tuple->getNumElements() && "invalid index");
@@ -1214,7 +1211,7 @@ static SymbolicValue setIndexedElement(SymbolicValue aggregate,
   if (aggregate.getKind() == SymbolicValue::UninitMemory) {
     unsigned numMembers;
     // We need to have either a struct or a tuple type.
-    if (auto *decl = type->getStructOrBoundGenericStruct()) {
+    if (auto *decl = type->getStructDecl()) {
       numMembers = decl->getStoredProperties().size();
     } else if (auto tuple = type->getAs<TupleType>()) {
       numMembers = tuple->getNumElements();
@@ -1242,7 +1239,7 @@ static SymbolicValue setIndexedElement(SymbolicValue aggregate,
     eltType = arrayEltTy;
   } else {
     oldElts = aggregate.getAggregateMembers();
-    if (auto *decl = type->getStructOrBoundGenericStruct()) {
+    if (auto *decl = type->getStructDecl()) {
       eltType = decl->getStoredProperties()[elementNo]->getTypeInContext();
     } else if (auto tuple = type->getAs<TupleType>()) {
       assert(elementNo < tuple->getNumElements() && "invalid index");

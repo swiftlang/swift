@@ -48,7 +48,7 @@ class NonObjCDeallocNotAllowed {
 }
 
 @objc protocol ObjCProtocol {
-  func protocolMethod() // expected-note {{}}
+  func protocolMethod() // expected-note {{protocol requires function 'protocolMethod()' with type '() -> ()'}}
 
   @nonobjc func nonObjCProtocolMethodNotAllowed() // expected-error {{declaration is a member of an '@objc' protocol, and cannot be marked '@nonobjc'}}
 
@@ -108,7 +108,7 @@ struct SomeStruct { }
 
 // https://github.com/apple/swift/issues/46809
 
-protocol P_46809 : class {}
+protocol P_46809 : AnyObject {}
 extension P_46809 {
   @nonobjc func function() {} // expected-error {{only class members and extensions of classes can be declared '@nonobjc'}}
 }

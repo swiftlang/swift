@@ -12,7 +12,7 @@
 
 import SIL
 
-extension BuiltinInst : OnoneSimplifiable {
+extension BuiltinInst : OnoneSimplifiable, SILCombineSimplifiable {
   func simplify(_ context: SimplifyContext) {
     switch id {
       case .IsConcrete:
@@ -50,11 +50,17 @@ extension BuiltinInst : OnoneSimplifiable {
            .IsPOD:
         optimizeArgumentToThinMetatype(argument: 0, context)
       case .ICMP_EQ:
-        constantFoldIntegerEquality(isEqual: true, context)
+        if !simplifyInt1Comparison(context) {
+          constantFoldIntegerEquality(isEqual: true, context)
+        }
       case .ICMP_NE:
-        constantFoldIntegerEquality(isEqual: false, context)
+        if !simplifyInt1Comparison(context) {
+          constantFoldIntegerEquality(isEqual: false, context)
+        }
+      case .Xor:
+        simplifyNegation(context)
       default:
-        if let literal = constantFold(context) {
+        if let literal = context.constantFold(builtin: self) {
           uses.replaceAll(with: literal, context)
         }
     }
@@ -72,6 +78,38 @@ extension BuiltinInst : LateOnoneSimplifiable {
   }
 }
 
+extension BuiltinInst : DebugReconstructionBlockSimplifiable {
+  func simplifyForDebugReconstructionBlock(_ context: SimplifyContext) {
+    if hasUndefResult(context) {
+      replaceWithUndef(context)
+      return
+    }
+    simplify(context)
+  }
+
+  /// Whether the builtin's result is undef because it depends on an undef argument.
+  ///
+  /// A builtin with substitutions may only depend on its types, e.g. `builtin "sizeof"<T>(undef)`.
+  /// One undef argument only makes the result undef if no value of the other argument
+  /// determines it on its own, which rules out e.g. `builtin "and"(undef, 0)`.
+  private func hasUndefResult(_ context: SimplifyContext) -> Bool {
+    guard substitutionMap.isEmpty else {
+      return false
+    }
+    switch id {
+    case .Add, .Sub, .Xor, .ICMP_EQ, .ICMP_NE:
+      // Any undef operand makes the result undef.
+      return arguments.contains { $0 is Undef }
+    case .SAddOver, .UAddOver, .SSubOver, .USubOver:
+      // The third argument only enables the overflow check.
+      return arguments[0] is Undef || arguments[1] is Undef
+    default:
+      // Conservatively keep the builtin unless every operand is undef.
+      return !arguments.isEmpty && arguments.allSatisfy { $0 is Undef }
+    }
+  }
+}
+
 private extension BuiltinInst {
   func optimizeIsConcrete(allowArchetypes: Bool, _ context: SimplifyContext) {
     let hasArchetype = operands[0].value.type.hasArchetype
@@ -79,7 +117,7 @@ private extension BuiltinInst {
       return
     }
     let builder = Builder(before: self, context)
-    let result = builder.createIntegerLiteral(hasArchetype ? 0 : 1, type: type)
+    let result = builder.createBoolLiteral(!hasArchetype)
     uses.replaceAll(with: result, context)
     context.erase(instruction: self)
   }
@@ -92,7 +130,7 @@ private extension BuiltinInst {
       return
     }
     let builder = Builder(before: self, context)
-    let result = builder.createIntegerLiteral(equal ? 1 : 0, type: type)
+    let result = builder.createBoolLiteral(equal)
 
     uses.replaceAll(with: result, context)
   }
@@ -165,6 +203,11 @@ private extension BuiltinInst {
     case .Sizeof:
       value = ty.getStaticSize(context: context)
     case .Strideof:
+      if isUsedAsStrideOfIndexRawPointer(context) {
+        // Constant folding `stride` would prevent index_raw_pointer simplification.
+        // See `simplifyIndexRawPointer` in SimplifyPointerToAddress.swift.
+        return
+      }
       value = ty.getStaticStride(context: context)
     case .Alignof:
       value = ty.getStaticAlignment(context: context)
@@ -181,7 +224,33 @@ private extension BuiltinInst {
     uses.replaceAll(with: literal, context)
     context.erase(instruction: self)
   }
-  
+
+  private func isUsedAsStrideOfIndexRawPointer(_ context: SimplifyContext) -> Bool {
+    var worklist = ValueWorklist(context)
+    defer { worklist.deinitialize() }
+    worklist.pushIfNotVisited(self)
+    while let v = worklist.pop() {
+      for use in v.uses {
+        switch use.instruction {
+        case let builtin as BuiltinInst:
+          switch builtin.id {
+          case .SMulOver, .TruncOrBitCast, .SExtOrBitCast, .ZExtOrBitCast:
+            worklist.pushIfNotVisited(builtin)
+          default:
+            break
+          }
+        case let tupleExtract as TupleExtractInst where tupleExtract.fieldIndex == 0:
+          worklist.pushIfNotVisited(tupleExtract)
+        case is IndexRawPointerInst:
+          return true
+        default:
+          break
+        }
+      }
+    }
+    return false
+  }
+
   func optimizeArgumentToThinMetatype(argument: Int, _ context: SimplifyContext) {
     let type: Type
 
@@ -207,7 +276,7 @@ private extension BuiltinInst {
     if constantFoldStringNullPointerCheck(isEqual: isEqual, context) {
       return
     }
-    if let literal = constantFold(context) {
+    if let literal = context.constantFold(builtin: self) {
       uses.replaceAll(with: literal, context)
     }
   }
@@ -217,12 +286,91 @@ private extension BuiltinInst {
        operands[0].value.lookThroughScalarCasts is StringLiteralInst
     {
       let builder = Builder(before: self, context)
-      let result = builder.createIntegerLiteral(isEqual ? 0 : 1, type: type)
+      let result = builder.createBoolLiteral(!isEqual)
       uses.replaceAll(with: result, context)
       context.erase(instruction: self)
       return true
     }
     return false
+  }
+
+  /// Replaces a comparison of a `Builtin.Int1` with a boolean constant
+  /// ```
+  ///   %2 = integer_literal $Builtin.Int1, 0
+  ///   %3 = builtin "cmp_ne_Int1"(%1, %2) : $Builtin.Int1
+  /// ```
+  /// with the value itself (`%1` here), or with its negation
+  /// `builtin "xor_Int1"(%1, -1)` for `cmp_eq_Int1(%1, 0)`.
+  func simplifyInt1Comparison(_ context: SimplifyContext) -> Bool {
+    let value = arguments[0]
+    guard value.type.isBuiltinInteger(withFixedWidth: 1),
+          !(value is IntegerLiteralInst),
+          let literal = arguments[1] as? IntegerLiteralInst,
+          let constant = literal.value,
+          constant == 0 || constant == -1
+    else {
+      return false
+    }
+
+    let isEqual = (id == .ICMP_EQ)
+    let constantIsTrue = (constant == -1)
+    if isEqual == constantIsTrue {
+      replace(with: value, context)
+    } else {
+      let builder = Builder(before: self, context)
+      let allOnes = builder.createBoolLiteral(true)
+      let negated = builder.createBuiltinBinaryFunction(name: "xor",
+          operandType: value.type, resultType: type, arguments: [value, allOnes])
+      replace(with: negated, context)
+    }
+    return true
+  }
+
+  /// Replaces a builtin "xor", which negates its operand comparison
+  /// ```
+  ///   %3 = builtin "cmp_slt_Int64"(%1, %2) : $Builtin.Int1
+  ///   %4 = integer_literal $Builtin.Int1, -1
+  ///   %5 = builtin "xor_Int1"(%3, %4) : $Builtin.Int1
+  /// ```
+  /// with the negated comparison
+  /// ```
+  ///   %5 = builtin "cmp_ge_Int64"(%1, %2) : $Builtin.Int1
+  /// ```
+  func simplifyNegation(_ context: SimplifyContext) {
+    assert(id == .Xor)
+    guard let one = arguments[1] as? IntegerLiteralInst,
+          let oneValue = one.value,
+          oneValue == -1,
+          let lhsBuiltin = arguments[0] as? BuiltinInst,
+          lhsBuiltin.type.isBuiltinInteger,
+          let negatedBuiltinName = lhsBuiltin.negatedComparisonBuiltinName
+    else {
+      return
+    }
+
+    let builder = Builder(before: lhsBuiltin, context)
+    let negated = builder.createBuiltinBinaryFunction(name: negatedBuiltinName,
+        operandType: lhsBuiltin.arguments[0].type,
+        resultType: lhsBuiltin.type,
+        arguments: Array(lhsBuiltin.arguments))
+    self.replace(with: negated, context)
+  }
+
+  private var negatedComparisonBuiltinName: String? {
+    switch id {
+    case .ICMP_EQ:  return "cmp_ne"
+    case .ICMP_NE:  return "cmp_eq"
+    case .ICMP_SLE: return "cmp_sgt"
+    case .ICMP_SLT: return "cmp_sge"
+    case .ICMP_SGE: return "cmp_slt"
+    case .ICMP_SGT: return "cmp_sle"
+    case .ICMP_ULE: return "cmp_ugt"
+    case .ICMP_ULT: return "cmp_uge"
+    case .ICMP_UGE: return "cmp_ult"
+    case .ICMP_UGT: return "cmp_ule"
+    default:
+      return nil
+    }
   }
 }
 

@@ -39,8 +39,12 @@ private:
   uint64_t HeaderAddress;
   std::vector<Segment> Segments;
   struct DynamicRelocation {
+    /// The symbol name that the pointer refers to. Empty if only an absolute
+    /// address is available.
     StringRef Symbol;
-    uint64_t Offset;
+    // The offset (if the symbol is available), or the resolved remote address
+    // if the symbol is empty.
+    uint64_t OffsetOrAddress;
   };
   llvm::DenseMap<uint64_t, DynamicRelocation> DynamicRelocations;
 
@@ -52,6 +56,8 @@ private:
   void scanELF(const llvm::object::ELFObjectFileBase *O);
 
   void scanCOFF(const llvm::object::COFFObjectFile *O);
+
+  void scanWasm(const llvm::object::WasmObjectFile *O);
 
   bool isMachOWithPtrAuth() const;
 
@@ -72,6 +78,10 @@ public:
                                                uint64_t pointerValue) const;
 
   remote::RemoteAbsolutePointer getDynamicSymbol(uint64_t Addr) const;
+
+  /// Lookup the virtual address of the given symbol in this image's symbol
+  /// table.
+  std::optional<uint64_t> getSymbolAddress(StringRef name) const;
 };
 
 /// MemoryReader that reads from the on-disk representation of an executable
@@ -88,13 +98,18 @@ class ObjectMemoryReader : public reflection::MemoryReader {
   };
   std::vector<ImageEntry> Images;
 
+  uint64_t PtrauthMask = 0;
+
   std::pair<const Image *, uint64_t>
   decodeImageIndexAndAddress(uint64_t Addr) const;
 
-  uint64_t encodeImageIndexAndAddress(const Image *image,
-                                      uint64_t imageAddr) const;
+  remote::RemoteAddress
+  encodeImageIndexAndAddress(const Image *image,
+                             remote::RemoteAddress imageAddr) const;
 
   StringRef getContentsAtAddress(uint64_t Addr, uint64_t Size);
+
+  uint64_t getPtrauthMask();
 
 public:
   explicit ObjectMemoryReader(
@@ -110,7 +125,7 @@ public:
   // TODO: We could consult the dynamic symbol tables of the images to
   // implement this.
   reflection::RemoteAddress getSymbolAddress(const std::string &name) override {
-    return reflection::RemoteAddress(nullptr);
+    return reflection::RemoteAddress();
   }
 
   ReadBytesResult readBytes(reflection::RemoteAddress Addr,
@@ -123,6 +138,11 @@ public:
 
   remote::RemoteAbsolutePointer
   getDynamicSymbol(reflection::RemoteAddress Addr) override;
+
+  /// Lookup the name in an image at a given start address
+  reflection::RemoteAddress
+  getSymbolAddress(reflection::RemoteAddress ImageStart,
+                   const std::string &name) override;
 };
 
 using ReflectionContextOwner = std::unique_ptr<void, void (*)(void *)>;

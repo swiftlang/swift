@@ -74,7 +74,6 @@ internal final class CheckedContinuationCanary: @unchecked Sendable {
   }
 
   deinit {
-    unsafe _functionPtr.deinitialize(count: 1)
     // Log if the continuation was never consumed before the instance was
     // destructed.
     if unsafe _continuationPtr.pointee != nil {
@@ -84,6 +83,7 @@ internal final class CheckedContinuationCanary: @unchecked Sendable {
       fatalError("SWIFT TASK CONTINUATION MISUSE")
       #endif
     }
+    unsafe _functionPtr.deinitialize(count: 1)
   }
 }
 
@@ -93,8 +93,8 @@ internal final class CheckedContinuationCanary: @unchecked Sendable {
 ///
 /// A *continuation* is an opaque representation of program state.
 /// To create a continuation in asynchronous code,
-/// call the `withUnsafeContinuation(function:_:)` or
-/// `withUnsafeThrowingContinuation(function:_:)` function.
+/// call the `withCheckedContinuation(isolation:function:_:)` or
+/// `withCheckedThrowingContinuation(isolation:function:_:)` function.
 /// To resume the asynchronous task,
 /// call the `resume(returning:)`,
 /// `resume(throwing:)`,
@@ -162,7 +162,7 @@ public struct CheckedContinuation<T, E: Error>: Sendable {
   /// the caller. The task continues executing when its executor is
   /// able to reschedule it.
   public func resume(returning value: sending T) {
-    if let c: UnsafeContinuation<T, E> = canary.takeContinuation() {
+    if let c: UnsafeContinuation<T, E> = unsafe canary.takeContinuation() {
       unsafe c.resume(returning: value)
     } else {
       #if !$Embedded
@@ -186,7 +186,7 @@ public struct CheckedContinuation<T, E: Error>: Sendable {
   /// the caller. The task continues executing when its executor is
   /// able to reschedule it.
   public func resume(throwing error: __owned E) {
-    if let c: UnsafeContinuation<T, E> = canary.takeContinuation() {
+    if let c: UnsafeContinuation<T, E> = unsafe canary.takeContinuation() {
       unsafe c.resume(throwing: error)
     } else {
       #if !$Embedded
@@ -214,7 +214,7 @@ extension CheckedContinuation {
   /// After `resume` enqueues the task, control immediately returns to
   /// the caller. The task continues executing when its executor is
   /// able to reschedule it.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func resume<Er: Error>(with result: __shared sending Result<T, Er>) where E == Error {
     switch result {
       case .success(let val):
@@ -238,7 +238,7 @@ extension CheckedContinuation {
   /// After `resume` enqueues the task, control immediately returns to
   /// the caller. The task continues executing when its executor is
   /// able to reschedule it.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func resume(with result: __shared sending Result<T, E>) {
     switch result {
       case .success(let val):
@@ -258,9 +258,278 @@ extension CheckedContinuation {
   /// After `resume` enqueues the task, control immediately returns to
   /// the caller. The task continues executing when its executor is
   /// able to reschedule it.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func resume() where T == Void {
     self.resume(returning: ())
+  }
+}
+
+@available(SwiftStdlib 6.5, *)
+extension CheckedContinuation {
+  /// Resume the task awaiting the continuation by having it return normally
+  /// from its suspension point, offering the current execution context to run
+  /// the resumed task.
+  ///
+  /// The offered execution context is used only if it belongs to the executors
+  /// the awaiting task resumes on. If the context doesn't match, the task is
+  /// enqueued on its expected execution context instead.
+  ///
+  /// If the offer is taken, the resumed task runs synchronously, nested inside
+  /// this call, just like a job run with
+  /// ``ExecutorJob/runSynchronously(isolatedTo:taskExecutor:)``. This method
+  /// must therefore only be called from the context of the offered executors,
+  /// at a point where they could run one of their own jobs; typically from
+  /// within the executor's implementation, between running jobs.
+  ///
+  /// Don't offer an executor that the calling code merely happens to be
+  /// isolated to, such as `#isolation` in an actor method. Running the resumed
+  /// task from there re-enters the actor outside of a suspension point, which
+  /// breaks the guarantee that actors are only re-entered at suspension
+  /// points, and can cause exclusivity violations.
+  ///
+  /// A continuation must be resumed exactly once. If the continuation has
+  /// already been resumed through this object, then the attempt to resume
+  /// the continuation will trap.
+  ///
+  /// - Parameters:
+  ///   - value: The value to return from the continuation.
+  ///   - serialExecutor: The serial executor the resuming thread is running on.
+  ///   - taskExecutor: The task executor the resuming thread is running on.
+  @export(implementation)
+  public func resumeSynchronously(
+    returning value: sending T,
+    isolatedTo serialExecutor: UnownedSerialExecutor,
+    taskExecutor: UnownedTaskExecutor
+  ) {
+    unsafe _resumeSynchronously(
+      returning: value, serialExecutor._executor, taskExecutor._executor)
+  }
+
+  /// Resume the task awaiting the continuation by having it throw the given
+  /// error from its suspension point, offering the current execution context
+  /// to run the resumed task.
+  ///
+  /// This must only be called from the context of the offered executor. See
+  /// ``resumeSynchronously(returning:isolatedTo:taskExecutor:)`` for when the
+  /// offered execution context is used to run the resumed task.
+  ///
+  /// - Parameters:
+  ///   - error: The error to throw from the continuation.
+  ///   - serialExecutor: The serial executor the resuming thread is running on.
+  ///   - taskExecutor: The task executor the resuming thread is running on.
+  @export(implementation)
+  public func resumeSynchronously(
+    throwing error: __owned E,
+    isolatedTo serialExecutor: UnownedSerialExecutor,
+    taskExecutor: UnownedTaskExecutor
+  ) {
+    unsafe _resumeSynchronously(
+      throwing: error, serialExecutor._executor, taskExecutor._executor)
+  }
+
+  /// Resume the task awaiting the continuation by having it either return or
+  /// throw based on the given `Result`, offering the current execution context
+  /// to run the resumed task.
+  ///
+  /// This must only be called from the context of the offered executor. See
+  /// ``resumeSynchronously(returning:isolatedTo:taskExecutor:)`` for when the
+  /// offered execution context is used to run the resumed task.
+  ///
+  /// - Parameters:
+  ///   - result: A value to either return or throw from the continuation.
+  ///   - serialExecutor: The serial executor the resuming thread is running on.
+  ///   - taskExecutor: The task executor the resuming thread is running on.
+  @export(implementation)
+  public func resumeSynchronously(
+    with result: sending Result<T, E>,
+    isolatedTo serialExecutor: UnownedSerialExecutor,
+    taskExecutor: UnownedTaskExecutor
+  ) {
+    switch result {
+      case .success(let val):
+        unsafe self.resumeSynchronously(
+          returning: val, isolatedTo: serialExecutor, taskExecutor: taskExecutor)
+      case .failure(let err):
+        unsafe self.resumeSynchronously(
+          throwing: err, isolatedTo: serialExecutor, taskExecutor: taskExecutor)
+    }
+  }
+
+  /// Resume the task awaiting the continuation by having it return normally
+  /// from its suspension point, offering the current execution context to run
+  /// the resumed task.
+  ///
+  /// This overload names only a serial executor, asserting no task executor
+  /// preference of its own.
+  ///
+  /// This must only be called from the context of the offered executor. See
+  /// ``resumeSynchronously(returning:isolatedTo:taskExecutor:)`` for when the
+  /// offered execution context is used to run the resumed task.
+  ///
+  /// - Parameters:
+  ///   - value: The value to return from the continuation.
+  ///   - serialExecutor: The serial executor the resuming thread is running on.
+  @export(implementation)
+  public func resumeSynchronously(
+    returning value: sending T,
+    isolatedTo serialExecutor: UnownedSerialExecutor
+  ) {
+    unsafe _resumeSynchronously(
+      returning: value, serialExecutor._executor, _getUndefinedTaskExecutor())
+  }
+
+  /// Resume the task awaiting the continuation by having it throw the given
+  /// error from its suspension point, offering the current execution context
+  /// to run the resumed task.
+  ///
+  /// This must only be called from the context of the offered executor. See
+  /// ``resumeSynchronously(returning:isolatedTo:taskExecutor:)`` for when the
+  /// offered execution context is used to run the resumed task.
+  ///
+  /// - Parameters:
+  ///   - error: The error to throw from the continuation.
+  ///   - serialExecutor: The serial executor the resuming thread is running on.
+  @export(implementation)
+  public func resumeSynchronously(
+    throwing error: __owned E,
+    isolatedTo serialExecutor: UnownedSerialExecutor
+  ) {
+    unsafe _resumeSynchronously(
+      throwing: error, serialExecutor._executor, _getUndefinedTaskExecutor())
+  }
+
+  /// Resume the task awaiting the continuation by having it either return or
+  /// throw based on the given `Result`, offering the current execution context
+  /// to run the resumed task.
+  ///
+  /// This must only be called from the context of the offered executor. See
+  /// ``resumeSynchronously(returning:isolatedTo:taskExecutor:)`` for when the
+  /// offered execution context is used to run the resumed task.
+  ///
+  /// - Parameters:
+  ///   - result: A value to either return or throw from the continuation.
+  ///   - serialExecutor: The serial executor the resuming thread is running on.
+  @export(implementation)
+  public func resumeSynchronously(
+    with result: sending Result<T, E>,
+    isolatedTo serialExecutor: UnownedSerialExecutor
+  ) {
+    switch result {
+      case .success(let val):
+        unsafe self.resumeSynchronously(returning: val, isolatedTo: serialExecutor)
+      case .failure(let err):
+        unsafe self.resumeSynchronously(throwing: err, isolatedTo: serialExecutor)
+    }
+  }
+
+  /// Resume the task awaiting the continuation by having it return normally
+  /// from its suspension point, offering the current execution context to run
+  /// the resumed task.
+  ///
+  /// This must only be called from the context of the offered executor. See
+  /// ``resumeSynchronously(returning:isolatedTo:taskExecutor:)`` for when the
+  /// offered execution context is used to run the resumed task.
+  ///
+  /// - Parameters:
+  ///   - value: The value to return from the continuation.
+  ///   - taskExecutor: The task executor the resuming thread is running on.
+  @export(implementation)
+  public func resumeSynchronously(
+    returning value: sending T,
+    on taskExecutor: UnownedTaskExecutor
+  ) {
+    unsafe _resumeSynchronously(
+      returning: value, _getGenericSerialExecutor(), taskExecutor._executor)
+  }
+
+  /// Resume the task awaiting the continuation by having it throw the given
+  /// error from its suspension point, offering the current execution context
+  /// to run the resumed task.
+  ///
+  /// This must only be called from the context of the offered executor. See
+  /// ``resumeSynchronously(returning:isolatedTo:taskExecutor:)`` for when the
+  /// offered execution context is used to run the resumed task.
+  ///
+  /// - Parameters:
+  ///   - error: The error to throw from the continuation.
+  ///   - taskExecutor: The task executor the resuming thread is running on.
+  @export(implementation)
+  public func resumeSynchronously(
+    throwing error: __owned E,
+    on taskExecutor: UnownedTaskExecutor
+  ) {
+    unsafe _resumeSynchronously(
+      throwing: error, _getGenericSerialExecutor(), taskExecutor._executor)
+  }
+
+  /// Resume the task awaiting the continuation by having it either return or
+  /// throw based on the given `Result`, offering the current execution context
+  /// to run the resumed task.
+  ///
+  /// This must only be called from the context of the offered executor. See
+  /// ``resumeSynchronously(returning:isolatedTo:taskExecutor:)`` for when the
+  /// offered execution context is used to run the resumed task.
+  ///
+  /// - Parameters:
+  ///   - result: A value to either return or throw from the continuation.
+  ///   - taskExecutor: The task executor the resuming thread is running on.
+  @export(implementation)
+  public func resumeSynchronously(
+    with result: sending Result<T, E>,
+    on taskExecutor: UnownedTaskExecutor
+  ) {
+    switch result {
+      case .success(let val):
+        unsafe self.resumeSynchronously(returning: val, on: taskExecutor)
+      case .failure(let err):
+        unsafe self.resumeSynchronously(throwing: err, on: taskExecutor)
+    }
+  }
+
+  /// Resume by returning `value`, offering the given executors to run the
+  /// resumed task. Traps if the continuation was already resumed.
+  @usableFromInline
+  @available(SwiftStdlib 6.5, *)
+  internal func _resumeSynchronously(
+    returning value: sending T,
+    _ serialExecutor: Builtin.Executor,
+    _ taskExecutor: Builtin.Executor
+  ) {
+    if let c: UnsafeContinuation<T, E> = unsafe canary.takeContinuation() {
+      unsafe c.resumeSynchronously(
+        returning: value,
+        isolatedTo: UnownedSerialExecutor(serialExecutor),
+        taskExecutor: UnownedTaskExecutor(taskExecutor))
+    } else {
+      #if !$Embedded
+      fatalError("SWIFT TASK CONTINUATION MISUSE: \(canary.function) tried to resume its continuation more than once, returning \(value)!\n")
+      #else
+      fatalError("SWIFT TASK CONTINUATION MISUSE")
+      #endif
+    }
+  }
+
+  /// Resume by throwing `error`, offering the given executors to run the
+  /// resumed task. Traps if the continuation was already resumed.
+  @usableFromInline
+  @available(SwiftStdlib 6.5, *)
+  internal func _resumeSynchronously(
+    throwing error: __owned E,
+    _ serialExecutor: Builtin.Executor,
+    _ taskExecutor: Builtin.Executor
+  ) {
+    if let c: UnsafeContinuation<T, E> = unsafe canary.takeContinuation() {
+      unsafe c.resumeSynchronously(
+        throwing: error,
+        isolatedTo: UnownedSerialExecutor(serialExecutor),
+        taskExecutor: UnownedTaskExecutor(taskExecutor))
+    } else {
+      #if !$Embedded
+      fatalError("SWIFT TASK CONTINUATION MISUSE: \(canary.function) tried to resume its continuation more than once, throwing \(error)!\n")
+      #else
+      fatalError("SWIFT TASK CONTINUATION MISUSE")
+      #endif
+    }
   }
 }
 
@@ -290,13 +559,36 @@ extension CheckedContinuation {
 /// - SeeAlso: `withCheckedThrowingContinuation(function:_:)`
 /// - SeeAlso: `withUnsafeContinuation(function:_:)`
 /// - SeeAlso: `withUnsafeThrowingContinuation(function:_:)`
+@export(implementation)
+@available(SwiftStdlib 5.1, *)
+// ABI Note: We need to use @abi here because the ABI of this function otherwise conflicts with the legacy
+// @_unsafeInheritExecutor declaration, as none of them have (or mangle) the implicit actor parameter
+@abi(
+  nonisolated(nonsending) func withCheckedContinuationNonisolatedNonsending<T>(
+    function: String,
+    _ body: (CheckedContinuation<T, Never>) -> Void
+  ) async -> sending T
+)
+public nonisolated(nonsending) func withCheckedContinuation<T>(
+  function: String = #function,
+  _ body: (CheckedContinuation<T, Never>) -> Void
+) async -> sending T {
+  return await Builtin.withUnsafeContinuation {
+    let unsafeContinuation = unsafe UnsafeContinuation<T, Never>($0)
+    return body(unsafe CheckedContinuation(continuation: unsafeContinuation,
+                                           function: function))
+  }
+}
+
+/// Source-compatibility overload; replaced by
+/// ``withCheckedContinuation(function:_:)``.
 @inlinable
 @available(SwiftStdlib 5.1, *)
-#if !$Embedded
 @backDeployed(before: SwiftStdlib 6.0)
-#endif
-public func withCheckedContinuation<T>(
-  isolation: isolated (any Actor)? = #isolation,
+@_disfavoredOverload
+@available(*, deprecated, message: "Replaced by nonisolated(nonsending) overload")
+public func withCheckedContinuation<T>( // source-compatibility overload
+  isolation: isolated (any Actor)?,
   function: String = #function,
   _ body: (CheckedContinuation<T, Never>) -> Void
 ) async -> sending T {
@@ -354,13 +646,61 @@ public func _unsafeInheritExecutor_withCheckedContinuation<T>(
 /// - SeeAlso: `withCheckedContinuation(function:_:)`
 /// - SeeAlso: `withUnsafeContinuation(function:_:)`
 /// - SeeAlso: `withUnsafeThrowingContinuation(function:_:)`
+@export(implementation)
+@available(SwiftStdlib 5.1, *)
+// ABI Note: We need to use @abi here because the ABI of this function otherwise conflicts with the legacy
+// @_unsafeInheritExecutor declaration, as none of them have (or mangle) the implicit actor parameter
+@abi(
+  nonisolated(nonsending) func withCheckedThrowingContinuationNonisolatedNonsending<T, E>(
+    function: String,
+    _ body: (CheckedContinuation<T, E>) -> Void
+  ) async throws(E) -> sending T
+)
+public nonisolated(nonsending) func withCheckedThrowingContinuation<T, E>(
+  function: String = #function,
+  _ body: (CheckedContinuation<T, E>) -> Void
+) async throws(E) -> sending T {
+  do {
+    return try await Builtin.withUnsafeThrowingContinuation {
+      let unsafeContinuation = unsafe UnsafeContinuation<T, E>($0)
+      return body(unsafe CheckedContinuation(continuation: unsafeContinuation,
+                                             function: function))
+    }
+  } catch {
+    throw error as! E
+  }
+}
+
+@export(implementation)
+@available(SwiftStdlib 5.1, *)
+// ABI Note: We need to use @abi here because the ABI of this function otherwise conflicts with the legacy
+// @_unsafeInheritExecutor declaration, as none of them have (or mangle) the implicit actor parameter
+@abi(
+  nonisolated(nonsending) func withCheckedThrowingContinuationNonisolatedNonsending<T>(
+    function: String,
+    _ body: (CheckedContinuation<T, Error>) -> Void
+  ) async throws(Error) -> sending T
+)
+public nonisolated(nonsending) func withCheckedThrowingContinuation<T>( // nonsending + untyped throws
+  function: String = #function,
+  _ body: (CheckedContinuation<T, Error>) -> Void
+) async throws(Error) -> sending T {
+  return try await Builtin.withUnsafeThrowingContinuation {
+    let unsafeContinuation = unsafe UnsafeContinuation<T, Error>($0)
+    return body(unsafe CheckedContinuation(continuation: unsafeContinuation,
+                                           function: function))
+  }
+}
+
+/// Source-compatibility overload; replaced by
+/// ``withCheckedThrowingContinuation(function:_:)-(_,(CheckedContinuation<T,E>)->Void)``.
 @inlinable
 @available(SwiftStdlib 5.1, *)
-#if !$Embedded
 @backDeployed(before: SwiftStdlib 6.0)
-#endif
+@_disfavoredOverload
+@available(*, deprecated, message: "Replaced by nonisolated(nonsending) overload")
 public func withCheckedThrowingContinuation<T>(
-  isolation: isolated (any Actor)? = #isolation,
+  isolation: isolated (any Actor)?,
   function: String = #function,
   _ body: (CheckedContinuation<T, Error>) -> Void
 ) async throws -> sending T {
@@ -393,7 +733,7 @@ public func _unsafeInheritExecutor_withCheckedThrowingContinuation<T>(
 
 // Intrinsics used by SILGen to create, resume, or fail checked continuations.
 @available(SwiftStdlib 5.1, *)
-@_alwaysEmitIntoClient
+@export(implementation)
 internal func _createCheckedContinuation<T>(
   _ continuation: __owned UnsafeContinuation<T, Never>
 ) -> CheckedContinuation<T, Never> {
@@ -401,7 +741,7 @@ internal func _createCheckedContinuation<T>(
 }
 
 @available(SwiftStdlib 5.1, *)
-@_alwaysEmitIntoClient
+@export(implementation)
 internal func _createCheckedThrowingContinuation<T>(
   _ continuation: __owned UnsafeContinuation<T, Error>
 ) -> CheckedContinuation<T, Error> {
@@ -409,7 +749,7 @@ internal func _createCheckedThrowingContinuation<T>(
 }
 
 @available(SwiftStdlib 5.1, *)
-@_alwaysEmitIntoClient
+@export(implementation)
 internal func _resumeCheckedContinuation<T>(
   _ continuation: CheckedContinuation<T, Never>,
   _ value: sending T
@@ -418,7 +758,7 @@ internal func _resumeCheckedContinuation<T>(
 }
 
 @available(SwiftStdlib 5.1, *)
-@_alwaysEmitIntoClient
+@export(implementation)
 internal func _resumeCheckedThrowingContinuation<T>(
   _ continuation: CheckedContinuation<T, Error>,
   _ value: sending T
@@ -427,7 +767,7 @@ internal func _resumeCheckedThrowingContinuation<T>(
 }
 
 @available(SwiftStdlib 5.1, *)
-@_alwaysEmitIntoClient
+@export(implementation)
 internal func _resumeCheckedThrowingContinuationWithError<T>(
   _ continuation: CheckedContinuation<T, Error>,
   _ error: consuming Error

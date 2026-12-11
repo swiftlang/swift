@@ -23,16 +23,8 @@
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Decl.h"
-#include "swift/AST/DiagnosticsSema.h"
 #include "swift/AST/Requirement.h"
-#include "swift/AST/RequirementSignature.h"
-#include "swift/AST/TypeCheckRequests.h"
-#include "swift/AST/TypeMatcher.h"
 #include "swift/AST/TypeRepr.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/Defer.h"
-#include "llvm/ADT/SmallVector.h"
-#include "llvm/ADT/SetVector.h"
 #include "Diagnostics.h"
 #include "RewriteContext.h"
 #include "NameLookup.h"
@@ -45,6 +37,7 @@ void swift::rewriting::applyInverses(
     ArrayRef<Type> gps,
     ArrayRef<InverseRequirement> inverseList,
     ArrayRef<StructuralRequirement> explicitRequirements,
+    DefaultRequirementOptions options,
     SmallVectorImpl<StructuralRequirement> &result,
     SmallVectorImpl<RequirementError> &errors) {
 
@@ -53,14 +46,15 @@ void swift::rewriting::applyInverses(
     return;
   }
 
-  const bool allowInverseOnAssocType =
-      ctx.LangOpts.hasFeature(Feature::SuppressedAssociatedTypes);
+  assert(
+      ctx.LangOpts.hasFeature(Feature::SuppressedAssociatedTypes) ||
+      ctx.LangOpts.hasFeature(Feature::SuppressedAssociatedTypesWithDefaults));
       
   llvm::DenseMap<CanType, CanType> representativeGPs;
   
   // Start with an identity mapping.
   for (auto gp : gps) {
-    auto canGP = gp->getCanonicalType();
+    auto canGP = stripBoundDependentMemberTypes(gp)->getCanonicalType();
     representativeGPs.insert({canGP, canGP});
   }
   bool hadSameTypeConstraintInScope = false;
@@ -95,10 +89,17 @@ void swift::rewriting::applyInverses(
     // If one end of the same-type requirement is in scope, and the other is
     // a concrete type or out-of-scope generic parameter, then the other
     // parameter is also effectively out of scope.
-    auto firstTy = explicitReqt.req.getFirstType()->getCanonicalType();
-    auto secondTy = explicitReqt.req.getSecondType()->getCanonicalType();
-    if (!representativeGPs.count(firstTy)
-        && !representativeGPs.count(secondTy)) {
+    auto firstTy =
+        stripBoundDependentMemberTypes(explicitReqt.req.getFirstType())
+            ->getCanonicalType();
+    auto secondTy =
+        stripBoundDependentMemberTypes(explicitReqt.req.getSecondType())
+            ->getCanonicalType();
+
+    const bool foundFirst = representativeGPs.count(firstTy);
+    const bool foundSecond = representativeGPs.count(secondTy);
+
+    if (!foundFirst && !foundSecond) {
       // Same type constraint doesn't involve any in-scope generic parameters.
       continue;
     }
@@ -106,35 +107,37 @@ void swift::rewriting::applyInverses(
     CanType typeInScope;
     CanType typeOutOfScope;
 
-    if (representativeGPs.count(firstTy)
-        && !representativeGPs.count(secondTy)){
+    if (foundFirst && !foundSecond){
       // First type is constrained out of scope.
       typeInScope = firstTy;
       typeOutOfScope = secondTy;
-    } else if (!representativeGPs.count(firstTy)
-               && representativeGPs.count(secondTy)) {
+    } else if (!foundFirst && foundSecond) {
       // Second type is constrained out of scope.
       typeInScope = secondTy;
       typeOutOfScope = firstTy;
     } else {
       // Otherwise, both ends of the same-type constraint are in scope.
-      // Fold the lexicographically-greater parameter with the lesser.
-      auto firstGP = cast<GenericTypeParamType>(firstTy);
-      auto secondGP = cast<GenericTypeParamType>(secondTy);
-      
-      if (firstGP == secondGP) {
+
+      // Choose one parameter to be the representative for the other, using
+      // a notion of "order" where we prefer the lexicographically smaller
+      // type to be the representative for the larger one.
+      const int sign = compareDependentTypes(firstTy, secondTy);
+      if (sign == 0) {
         // `T == T` has no effect.
         continue;
       }
-      
-      if (firstGP->getDepth() > secondGP->getDepth()
-          || (firstGP->getDepth() == secondGP->getDepth()
-              && firstGP->getIndex() > secondGP->getIndex())) {
-        std::swap(firstGP, secondGP);
+
+      CanType smaller, larger;
+      if (sign < 0) {
+        smaller = firstTy;
+        larger = secondTy;
+      } else {
+        smaller = secondTy;
+        larger = firstTy;
       }
       
       hadSameTypeConstraintInScope = true;
-      representativeGPs.insert_or_assign(secondGP, representativeGPFor(firstGP));
+      representativeGPs.insert_or_assign(larger, representativeGPFor(smaller));
       continue;
     }
 
@@ -144,7 +147,8 @@ void swift::rewriting::applyInverses(
     // It would probably have been more principled to suppress any defaulting
     // in this case, but this behavior shipped in Swift 6.0 and 6.1, so we
     // need to maintain source compatibility.
-    if (typeOutOfScope->isTypeParameter()) {
+    if (typeOutOfScope->isTypeParameter() &&
+        !options.contains(InferOutOfScopeImpliedInverses)) {
       continue;
     }
     
@@ -163,17 +167,13 @@ void swift::rewriting::applyInverses(
 
   // Summarize the inverses and diagnose ones that are incorrect.
   llvm::DenseMap<CanType, InvertibleProtocolSet> inverses;
-  for (auto inverse : inverseList) {
-    auto canSubject = inverse.subject->getCanonicalType();
 
-    // Inverses on associated types are experimental.
-    if (!allowInverseOnAssocType && canSubject->is<DependentMemberType>()) {
-      // Special exception: allow if we're building the stdlib.
-      if (!ctx.MainModule->isStdlibModule()) {
-        errors.push_back(RequirementError::forInvalidInverseSubject(inverse));
-        continue;
-      }
-    }
+  // The inverses stated on each subject, before same-type constraints merge
+  // subjects together.
+  llvm::DenseMap<CanType, InvertibleProtocolSet> statedInverses;
+  for (auto inverse : inverseList) {
+    auto canSubject =
+        stripBoundDependentMemberTypes(inverse.subject)->getCanonicalType();
 
     // Noncopyable checking support for parameter packs is not implemented yet.
     if (canSubject->isParameterPack()) {
@@ -194,7 +194,8 @@ void swift::rewriting::applyInverses(
     //       func f() where Self: ~Copyable
     //     }
     //
-    if (representativeGPs.find(canSubject) == representativeGPs.end()) {
+    auto subjectRoot = canSubject->getDependentMemberRoot()->getCanonicalType();
+    if (representativeGPs.find(subjectRoot) == representativeGPs.end()) {
       errors.push_back(
           RequirementError::forInvalidInverseOuterSubject(inverse));
       continue;
@@ -212,15 +213,37 @@ void swift::rewriting::applyInverses(
       continue;
     }
 
-    auto state = inverses.getOrInsertDefault(representativeSubject);
+    auto inverseKind = inverse.getKind();
+    statedInverses[canSubject].insert(inverseKind);
+
+    auto &state = inverses[representativeSubject];
 
     // Check if this inverse has already been seen.
-    auto inverseKind = inverse.getKind();
     if (state.contains(inverseKind))
       continue;
 
     state.insert(inverseKind);
     inverses[representativeSubject] = state;
+  }
+
+  // If Copyable implies Deinitable, then `~Deinitable` requires `~Copyable` on
+  // the same subject, even if a same-type constraint makes the subject
+  // equivalent to one that suppresses Copyable.
+  bool copyableImpliesDeinitable =
+      InverseRequirement::copyableImpliesDeinitable(ctx);
+  if (copyableImpliesDeinitable) {
+    for (auto inverse : inverseList) {
+      if (inverse.getKind() != InvertibleProtocolKind::Deinitable)
+        continue;
+      auto canSubject =
+          stripBoundDependentMemberTypes(inverse.subject)->getCanonicalType();
+      auto found = statedInverses.find(canSubject);
+      if (found != statedInverses.end() &&
+          !found->second.contains(InvertibleProtocolKind::Copyable)) {
+        errors.push_back(
+            RequirementError::forDeinitableInverseRequiresNoncopyable(inverse));
+      }
+    }
   }
 
   // Fast-path: if there are no valid inverses or same-type constraints, then
@@ -230,7 +253,12 @@ void swift::rewriting::applyInverses(
   }
 
   // Scan the structural requirements and cancel out any inferred requirements
-  // based on the inverses we saw.
+  // based on the inverses we saw. A subject that suppresses Copyable still
+  // needs the Deinitable default, which Copyable would otherwise imply.
+  SmallVector<StructuralRequirement, 2> deinitableDefaults;
+  auto *deinitableProto = copyableImpliesDeinitable
+                              ? ctx.getProtocol(KnownProtocolKind::Deinitable)
+                              : nullptr;
   result.erase(llvm::remove_if(result, [&](StructuralRequirement structReq) {
     auto req = structReq.req;
 
@@ -244,7 +272,7 @@ void swift::rewriting::applyInverses(
     }
 
     // See if this subject is in-scope.
-    auto subject = req.getFirstType()->getCanonicalType();
+    auto subject = stripBoundDependentMemberTypes(req.getFirstType())->getCanonicalType();
     auto representative = representativeGPs.find(subject);
     if (representative == representativeGPs.end()) {
       return false;
@@ -263,6 +291,18 @@ void swift::rewriting::applyInverses(
       return false;
     }
     auto recordedInverses = foundInverses->getSecond();
-    return recordedInverses.contains(*proto);
+    if (!recordedInverses.contains(*proto))
+      return false;
+
+    if (*proto == InvertibleProtocolKind::Copyable && deinitableProto &&
+        !recordedInverses.contains(InvertibleProtocolKind::Deinitable)) {
+      deinitableDefaults.push_back(
+          {{RequirementKind::Conformance, req.getFirstType(),
+            deinitableProto->getDeclaredInterfaceType()},
+           structReq.loc});
+    }
+    return true;
   }), result.end());
+
+  result.append(deinitableDefaults);
 }

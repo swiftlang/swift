@@ -33,7 +33,6 @@
 #include "swift/AST/ProtocolConformance.h"
 #include "swift/AST/Stmt.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Assertions.h"
 
 using namespace swift;
 
@@ -77,7 +76,7 @@ bool DerivedConformance::canDeriveAdditiveArithmetic(NominalTypeDecl *nominal,
   return llvm::all_of(structDecl->getStoredProperties(), [&](VarDecl *v) {
     if (v->getInterfaceType()->hasError())
       return false;
-    auto varType = DC->mapTypeIntoContext(v->getValueInterfaceType());
+    auto varType = DC->mapTypeIntoEnvironment(v->getValueInterfaceType());
     return (bool) checkConformance(varType, proto);
   });
 }
@@ -97,7 +96,7 @@ deriveBodyMathOperator(AbstractFunctionDecl *funcDecl, MathOperator op) {
   initDRE->setFunctionRefInfo(FunctionRefInfo::singleBaseNameApply());
   auto *nominalTypeExpr = TypeExpr::createImplicitForDecl(
       DeclNameLoc(), nominal, funcDecl,
-      funcDecl->mapTypeIntoContext(nominal->getInterfaceType()));
+      funcDecl->mapTypeIntoEnvironment(nominal->getInterfaceType()));
   auto *initExpr = ConstructorRefCallExpr::create(C, initDRE, nominalTypeExpr);
 
   // Get operator protocol requirement.
@@ -111,7 +110,7 @@ deriveBodyMathOperator(AbstractFunctionDecl *funcDecl, MathOperator op) {
   // Create expression combining lhs and rhs members using member operator.
   auto createMemberOpExpr = [&](VarDecl *member) -> Expr * {
     auto memberType =
-        parentDC->mapTypeIntoContext(member->getValueInterfaceType());
+        parentDC->mapTypeIntoEnvironment(member->getValueInterfaceType());
     auto confRef = lookupConformance(memberType, proto);
     assert(confRef && "Member does not conform to math protocol");
 
@@ -170,13 +169,9 @@ static ValueDecl *deriveMathOperator(DerivedConformance &derived,
 
   // Create parameter declaration with the given name and type.
   auto createParamDecl = [&](StringRef name, Type type) -> ParamDecl * {
-    auto *param =
-        new (C) ParamDecl(SourceLoc(), SourceLoc(), Identifier(), SourceLoc(),
-                          C.getIdentifier(name), parentDC);
-    param->setSpecifier(ParamDecl::Specifier::Default);
-    param->setInterfaceType(type);
-    param->setImplicit();
-    return param;
+    return ParamDecl::createImplicit(C, Identifier(), C.getIdentifier(name),
+                                     type, parentDC,
+                                     ParamDecl::Specifier::Default);
   };
 
   ParameterList *params =
@@ -227,12 +222,12 @@ deriveBodyPropertyGetter(AbstractFunctionDecl *funcDecl, ProtocolDecl *proto,
 
   auto *nominalTypeExpr = TypeExpr::createImplicitForDecl(
       DeclNameLoc(), nominal, funcDecl,
-      funcDecl->mapTypeIntoContext(nominal->getInterfaceType()));
+      funcDecl->mapTypeIntoEnvironment(nominal->getInterfaceType()));
   auto *initExpr = ConstructorRefCallExpr::create(C, initDRE, nominalTypeExpr);
 
   auto createMemberPropertyExpr = [&](VarDecl *member) -> Expr * {
     auto memberType =
-        parentDC->mapTypeIntoContext(member->getValueInterfaceType());
+        parentDC->mapTypeIntoEnvironment(member->getValueInterfaceType());
     Expr *memberExpr = nullptr;
     // If the property is static, create a type expression: `Member`.
     if (reqDecl->isStatic()) {

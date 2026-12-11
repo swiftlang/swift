@@ -1,4 +1,5 @@
-// RUN: %target-typecheck-verify-swift -swift-version 4
+// RUN: %target-typecheck-verify-swift -swift-version 4 -verify-additional-prefix swift4-
+// RUN: %if swift_future %{ %target-typecheck-verify-swift -swift-version future -verify-additional-prefix future- %}
 
 protocol P {
   associatedtype A
@@ -96,4 +97,36 @@ extension P7 where A: Equatable {
 class C7<T>: P7 { // expected-error {{type 'C7<T>' does not conform to protocol 'P7'}}
 // expected-note@-1 {{add stubs for conformance}}
   typealias A = T
+}
+
+// This used to just crash.
+protocol LayoutConstraint {
+  associatedtype A
+
+  func f<T>(_: T) where A: AnyObject
+  // expected-error@-1 {{instance method requirement 'f' cannot add constraint 'Self.A: AnyObject' on 'Self'}}
+}
+
+protocol Q {
+  associatedtype A3
+}
+
+// We missed these cases originally.
+protocol ComplexDerivation {
+  associatedtype A1
+  associatedtype A2: Q
+
+  func bad1<B: Equatable>(_: B) where B == Self.A1
+  // expected-swift4-warning@-1 {{instance method requirement 'bad1' cannot add constraint 'Self.A1: Equatable' on 'Self'; this will be an error in a future Swift language mode}}
+  // expected-future-error@-2 {{instance method requirement 'bad1' cannot add constraint 'Self.A1: Equatable' on 'Self'}}
+
+  func bad2<B>(_: B) where A1 == [B]
+  // expected-swift4-warning@-1 {{instance method requirement 'bad2' cannot add constraint 'Self.A1 == [B]' on 'Self'; this will be an error in a future Swift language mode}}
+  // expected-future-error@-2 {{instance method requirement 'bad2' cannot add constraint 'Self.A1 == [B]' on 'Self'}}
+
+  func good<B>(_: B) where A2 == B  // This is fine
+
+  func bad3<B, C>(_: B, _: C) where A2 == B, B.A3 == [C]
+  // expected-swift4-warning@-1 {{instance method requirement 'bad3' cannot add constraint 'Self.A2.A3 == Array<C>' on 'Self'; this will be an error in a future Swift language mode}}
+  // expected-future-error@-2 {{instance method requirement 'bad3' cannot add constraint 'Self.A2.A3 == Array<C>' on 'Self'}}
 }

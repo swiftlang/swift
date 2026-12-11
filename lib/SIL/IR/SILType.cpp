@@ -19,17 +19,150 @@
 #include "swift/AST/Module.h"
 #include "swift/AST/SemanticAttrs.h"
 #include "swift/AST/Type.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/SIL/AbstractionPattern.h"
 #include "swift/SIL/SILFunctionConventions.h"
 #include "swift/SIL/SILModule.h"
 #include "swift/SIL/Test.h"
 #include "swift/SIL/TypeLowering.h"
 #include "swift/Sema/Concurrency.h"
-#include <tuple>
 
 using namespace swift;
 using namespace swift::Lowering;
+
+static StringRef getReferenceCountingName(ReferenceCounting referenceCounting) {
+  switch (referenceCounting) {
+  case ReferenceCounting::Native:
+    return "native";
+  case ReferenceCounting::ObjC:
+    return "objc";
+  case ReferenceCounting::None:
+    return "none";
+  case ReferenceCounting::Custom:
+    return "custom";
+  case ReferenceCounting::Block:
+    return "block";
+  case ReferenceCounting::Unknown:
+    return "unknown";
+  case ReferenceCounting::Bridge:
+    return "bridge";
+  case ReferenceCounting::Error:
+    return "error";
+  }
+  llvm_unreachable("unhandled reference-counting kind");
+}
+
+static StringRef
+getExistentialRepresentationName(ExistentialRepresentation representation) {
+  switch (representation) {
+  case ExistentialRepresentation::None:
+    return "none";
+  case ExistentialRepresentation::Opaque:
+    return "opaque";
+  case ExistentialRepresentation::Class:
+    return "class";
+  case ExistentialRepresentation::Metatype:
+    return "metatype";
+  case ExistentialRepresentation::Boxed:
+    return "boxed";
+  case ExistentialRepresentation::COM:
+    return "com";
+  }
+  llvm_unreachable("unhandled existential representation");
+}
+
+void SILType::printForAbstractTypeLayoutInfo(raw_ostream &OS, SILModule &M,
+                                          TypeExpansionContext expansion) const {
+  auto printFlag = [&](StringRef name, bool value) {
+    OS << "  " << name << ": " << (value ? "true" : "false") << "\n";
+  };
+
+  auto printOptionalType = [&](StringRef name, Type type) {
+    OS << "  " << name << ": ";
+    if (type)
+      type.print(OS);
+    else
+      OS << "none";
+    OS << "\n";
+  };
+
+  auto printOptionalSILType = [&](StringRef name, SILType type) {
+    OS << "  " << name << ": ";
+    if (type)
+      type.print(OS);
+    else
+      OS << "none";
+    OS << "\n";
+  };
+
+  OS << "SILType:\n";
+  OS << "  type: ";
+  print(OS);
+  OS << "\n";
+  OS << "  category: " << (isObject() ? "object" : "address") << "\n";
+
+  auto type = getASTType();
+  bool referenceSemantics = hasReferenceSemantics();
+  printFlag("isVoid", isVoid());
+  printFlag("isTuple", isTuple());
+  printFlag("isFunction", isFunction());
+  printFlag("isMetatype", isMetatype());
+  printFlag("isAggregate", isAggregate());
+  printFlag("isOrHasEnum", isOrHasEnum());
+  StringRef nominalKind = "none";
+  if (getClassDecl())
+    nominalKind = "class";
+  else if (getStructDecl())
+    nominalKind = "struct";
+  else if (getEnumDecl())
+    nominalKind = "enum";
+  else if (getNominalDecl())
+    nominalKind = "other";
+  OS << "  nominalKind: " << nominalKind << "\n";
+  printOptionalSILType("optionalObjectType", getOptionalObjectType());
+  printFlag("isForeignReferenceType", isForeignReferenceType());
+  printFlag("isSensitive", isSensitive());
+  printFlag("isMoveOnly", isMoveOnly());
+  printFlag("isValueTypeWithDeinit", isValueTypeWithDeinit());
+  printFlag("hasTypeParameter", hasTypeParameter());
+  printFlag("hasArchetype", type->hasArchetype());
+  printFlag("hasPrimaryArchetype", type->hasPrimaryArchetype());
+  printFlag("hasLocalArchetype", hasLocalArchetype());
+  printFlag("hasOpaqueArchetype", type->hasOpaqueArchetype());
+  printFlag("hasOpenedExistential", hasOpenedExistential());
+  printFlag("hasElementArchetype", hasElementArchetype());
+  printFlag("hasParameterPack", hasParameterPack());
+  printFlag("hasPack", hasPack());
+  printFlag("hasPackArchetype", hasPackArchetype());
+  printFlag("hasAnyPack", hasAnyPack());
+  printFlag("hasParameterizedExistential", hasParameterizedExistential());
+  printFlag("hasDynamicSelf", type->hasDynamicSelfType());
+  printFlag("hasUnboundGeneric", type->hasUnboundGenericType());
+  printFlag("hasError", type->hasError());
+  printFlag("hasBareError", type->hasBareError());
+  printFlag("hasReferenceSemantics", referenceSemantics);
+  printFlag("isAnyClassReferenceType", isAnyClassReferenceType());
+  printFlag("hasRetainablePointerRepresentation",
+            hasRetainablePointerRepresentation());
+  printFlag("isConstraintType", type.isConstraintType());
+  printFlag("isExistentialType", isExistentialType());
+  printFlag("isAnyExistentialType", isAnyExistentialType());
+  printFlag("isClassExistentialType", isClassExistentialType());
+  OS << "  existentialRepresentation: "
+     << getExistentialRepresentationName(
+            getPreferredExistentialRepresentation())
+     << "\n";
+  printFlag("isBridgeableObjectType", isBridgeableObjectType());
+  printFlag("isClassOrClassMetatype", isClassOrClassMetatype(type));
+  printFlag("isAddressableForDependencies",
+            isAddressableForDeps(M, expansion));
+  auto rawLayout = getRawLayout();
+  printFlag("hasRawLayout", rawLayout != nullptr);
+  printOptionalType("rawLayoutLikeType", getRawLayoutSubstitutedLikeType());
+  printOptionalType("rawLayoutCountType", getRawLayoutSubstitutedCountType());
+  if (referenceSemantics)
+    OS << "  referenceCounting: "
+       << getReferenceCountingName(type->getReferenceCounting()) << "\n";
+}
 
 /// Find a local archetype represented by this type.
 /// It is assumed by this method that the type contains
@@ -103,6 +236,21 @@ SILType SILType::getEmptyTupleType(const ASTContext &C) {
   return getPrimitiveObjectType(C.TheEmptyTupleType);
 }
 
+SILType SILType::getTupleType(const ASTContext &ctx,
+                              ArrayRef<SILType> elementTypes,
+                              SILValueCategory category) {
+  if (elementTypes.empty())
+    return SILType::getEmptyTupleType(ctx);
+
+  SmallVector<TupleTypeElt, 8> tupleTypeElts;
+  for (auto type : elementTypes) {
+    assert(type.getCategory() == category && "Mismatched tuple elt categories");
+    tupleTypeElts.push_back(TupleTypeElt(type.getRawASTType()));
+  }
+  auto tupleType = TupleType::get(tupleTypeElts, ctx);
+  return SILType::getPrimitiveType(tupleType->getCanonicalType(), category);
+}
+
 SILType SILType::getSILTokenType(const ASTContext &C) {
   return getPrimitiveObjectType(C.TheSILTokenType);
 }
@@ -117,34 +265,59 @@ SILType SILType::getOpaqueIsolationType(const ASTContext &C) {
   return getPrimitiveObjectType(CanType(actorType).wrapInOptionalType());
 }
 
+SILType SILType::getBuiltinImplicitActorType(const ASTContext &ctx) {
+  return getPrimitiveObjectType(ctx.TheImplicitActorType->getCanonicalType());
+}
+
+SILType SILType::getUnsafeRawPointer(const ASTContext &ctx) {
+  return getPrimitiveObjectType(
+      ctx.getUnsafeRawPointerType()->getCanonicalType());
+}
+
 bool SILType::isTrivial(const SILFunction &F) const {
-  auto contextType = hasTypeParameter() ? F.mapTypeIntoContext(*this) : *this;
+  // If the function uses ownership for trivial values, then no types are
+  // considered trivial in its context.
+  if (F.hasOwnershipForTrivialValues()) {
+    return false;
+  }
+  auto contextType = hasTypeParameter() ? F.mapTypeIntoEnvironment(*this) : *this;
   
-  return F.getTypeLowering(contextType).isTrivial();
+  return F.getTypeProperties(contextType).isTrivial();
+}
+
+bool SILType::isNonTrivialOnlyBecauseNonEscapable(const SILFunction &F) const {
+  auto contextType =
+      hasTypeParameter() ? F.mapTypeIntoEnvironment(*this) : *this;
+  return F.getTypeProperties(contextType).isNonTrivialOnlyBecauseNonEscapable();
 }
 
 bool SILType::isOrContainsRawPointer(const SILFunction &F) const {
-  auto contextType = hasTypeParameter() ? F.mapTypeIntoContext(*this) : *this;
-  return F.getTypeLowering(contextType).isOrContainsRawPointer();
+  auto contextType = hasTypeParameter() ? F.mapTypeIntoEnvironment(*this) : *this;
+  return F.getTypeProperties(contextType).isOrContainsRawPointer();
 }
 
 bool SILType::isNonTrivialOrContainsRawPointer(const SILFunction *f) const {
-  auto contextType = hasTypeParameter() ? f->mapTypeIntoContext(*this) : *this;
-  const TypeLowering &tyLowering = f->getTypeLowering(contextType);
-  bool result = !tyLowering.isTrivial() || tyLowering.isOrContainsRawPointer();
+  auto contextType = hasTypeParameter() ? f->mapTypeIntoEnvironment(*this) : *this;
+  auto props = f->getTypeProperties(contextType);
+  bool result = !props.isTrivial() || props.isOrContainsRawPointer();
   assert((result || !isFunctionTypeWithContext()) &&
          "a function type with context must either be non trivial or marked as containing a pointer");
   return result;
 }
 
 bool SILType::isOrContainsPack(const SILFunction &F) const {
-  auto contextType = hasTypeParameter() ? F.mapTypeIntoContext(*this) : *this;
-  return F.getTypeLowering(contextType).isOrContainsPack();
+  auto contextType = hasTypeParameter() ? F.mapTypeIntoEnvironment(*this) : *this;
+  return F.getTypeProperties(contextType).isOrContainsPack();
+}
+
+bool SILType::isPackElementAddress() const {
+  SILPackType *packTy = castTo<SILPackType>();
+  return packTy->isElementAddress();
 }
 
 bool SILType::isEmpty(const SILFunction &F) const {
   // Infinite types are never empty.
-  if (F.getTypeLowering(*this).getRecursiveProperties().isInfinite()) {
+  if (F.getTypeProperties(*this).isInfinite()) {
     return false;
   }
   
@@ -158,10 +331,17 @@ bool SILType::isEmpty(const SILFunction &F) const {
     return true;
   }
 
-  if (StructDecl *structDecl = getStructOrBoundGenericStruct()) {
+  if (StructDecl *structDecl = getStructDecl()) {
     // Also, a struct is empty if it either has no fields or if all fields are
     // empty.
     SILModule &module = F.getModule();
+    if (structDecl->isResilient(module.getSwiftModule(),
+                                F.getResilienceExpansion())) {
+      return false;
+    }
+    if (structDecl->hasUnreferenceableStorage())
+      return false;
+
     TypeExpansionContext typeEx = F.getTypeExpansionContext();
     for (VarDecl *field : structDecl->getStoredProperties()) {
       if (!getFieldType(field, module, typeEx).isEmpty(F))
@@ -174,6 +354,20 @@ bool SILType::isEmpty(const SILFunction &F) const {
     if (auto size = bfa->getFixedInhabitedSize()) {
       return size == 0;
     }
+  }
+
+  return false;
+}
+
+bool SILType::isEmptyTuple(const SILFunction &F) const {
+  if (auto tupleTy = getAs<TupleType>()) {
+    // A tuple is empty if it either has no elements or if all elements are
+    // empty.
+    for (unsigned idx = 0, num = tupleTy->getNumElements(); idx < num; ++idx) {
+      if (!getTupleElementType(idx).isEmptyTuple(F))
+        return false;
+    }
+    return true;
   }
 
   return false;
@@ -198,9 +392,8 @@ bool SILType::isNoReturnFunction(SILModule &M,
 }
 
 Lifetime SILType::getLifetime(const SILFunction &F) const {
-  auto contextType = hasTypeParameter() ? F.mapTypeIntoContext(*this) : *this;
-  const auto &lowering = F.getTypeLowering(contextType);
-  auto properties = lowering.getRecursiveProperties();
+  auto contextType = hasTypeParameter() ? F.mapTypeIntoEnvironment(*this) : *this;
+  auto properties = F.getTypeProperties(contextType);
   if (properties.isTrivial())
     return Lifetime::None;
   return properties.isLexical() ? Lifetime::Lexical : Lifetime::EagerMove;
@@ -264,38 +457,7 @@ static bool isSingleSwiftRefcounted(SILModule &M,
   if (isa<SILBoxType>(Ty))
     return true;
   
-  // Is the type a Swift-refcounted class?
-  // For a generic type, consider its superclass constraint, if any.
-  auto ClassTy = Ty;
-  if (auto archety = dyn_cast<ArchetypeType>(Ty)) {
-    if (auto superclass = Ty->getSuperclass()) {
-      ClassTy = superclass->getCanonicalType();
-    }
-  }
-  // For an existential type, consider its superclass constraint, if it carries
-  // no witness tables.
-  if (Ty->isAnyExistentialType()) {
-    auto layout = Ty->getExistentialLayout();
-    // Must be no protocol constraints that aren't @objc or @_marker.
-    if (layout.containsSwiftProtocol) {
-      return false;
-    }
-    
-    // The Error existential has its own special layout.
-    if (layout.isErrorExistential()) {
-      return false;
-    }
-    
-    // We can look at the superclass constraint, if any, to see if it's
-    // Swift-refcounted.
-    if (!layout.getSuperclass()) {
-      return false;
-    }
-    ClassTy = layout.getSuperclass()->getCanonicalType();
-  }
-  
-  // TODO: Does the base class we found have fully native Swift ancestry,
-  // so we can use Swift native refcounting on it?
+  // FIXME: Draw the rest of the horse.
   return false;
 }
 
@@ -339,7 +501,7 @@ static void addFieldSubstitutionsIfNeeded(TypeConverter &TC, SILType ty,
 }
 
 VarDecl *SILType::getFieldDecl(intptr_t fieldIndex) const {
-  NominalTypeDecl *decl = getNominalOrBoundGenericNominal();
+  NominalTypeDecl *decl = getNominalDecl();
   assert(decl && "expected nominal type");
   return getIndexedField(decl, fieldIndex);
 }
@@ -364,11 +526,12 @@ SILType SILType::getFieldType(VarDecl *field, TypeConverter &TC,
       TC.getLoweredRValueType(context, origFieldTy, substFieldTy);
 
   // If this type is not a class type, then we propagate "move only"-ness to the
-  // field. Example:
-  if (!getClassOrBoundGenericClass() && isMoveOnlyWrapped())
+  // field. A copyable C++ record can have a noncopyable field, which is
+  // already checked and must not be wrapped.
+  if (!getClassDecl() && isMoveOnlyWrapped() && loweredTy->isCopyable())
     loweredTy = SILMoveOnlyWrappedType::get(loweredTy);
 
-  if (isAddress() || getClassOrBoundGenericClass() != nullptr) {
+  if (isAddress() || getClassDecl() != nullptr) {
     return SILType::getPrimitiveAddressType(loweredTy);
   } else {
     return SILType::getPrimitiveObjectType(loweredTy);
@@ -390,20 +553,20 @@ SILType SILType::getFieldType(intptr_t fieldIndex, SILFunction *function) const 
 }
 
 StringRef SILType::getFieldName(intptr_t fieldIndex) const {
-  NominalTypeDecl *decl = getNominalOrBoundGenericNominal();
+  NominalTypeDecl *decl = getNominalDecl();
   VarDecl *field = getIndexedField(decl, fieldIndex);
   return field->getName().str();
 }
 
 unsigned SILType::getNumNominalFields() const {
-  auto *nominal = getNominalOrBoundGenericNominal();
+  auto *nominal = getNominalDecl();
   assert(nominal && "expected nominal type");
   return getNumFieldsInNominal(nominal);
 }
 
 SILType SILType::getEnumElementType(EnumElementDecl *elt, TypeConverter &TC,
                                     TypeExpansionContext context) const {
-  assert(elt->getDeclContext() == getEnumOrBoundGenericEnum());
+  assert(elt->getDeclContext() == getEnumDecl());
   assert(elt->hasAssociatedValues());
 
   if (auto objectType = getASTType().getOptionalObjectType()) {
@@ -441,7 +604,7 @@ SILType SILType::getEnumElementType(EnumElementDecl *elt,
 }
 
 EnumElementDecl *SILType::getEnumElement(int caseIndex) const {
-  EnumDecl *enumDecl = getEnumOrBoundGenericEnum();
+  EnumDecl *enumDecl = getEnumDecl();
   for (auto elemWithIndex : llvm::enumerate(enumDecl->getAllElements())) {
     if ((int)elemWithIndex.index() == caseIndex)
       return elemWithIndex.value();
@@ -450,19 +613,18 @@ EnumElementDecl *SILType::getEnumElement(int caseIndex) const {
 }
 
 bool SILType::isLoadableOrOpaque(const SILFunction &F) const {
-  SILModule &M = F.getModule();
-  return isLoadable(F) || !SILModuleConventions(M).useLoweredAddresses();
+  return isLoadable(F) || !F.hasLoweredAddresses();
 }
 
 bool SILType::isAddressOnly(const SILFunction &F) const {
-  auto contextType = hasTypeParameter() ? F.mapTypeIntoContext(*this) : *this;
+  auto contextType = hasTypeParameter() ? F.mapTypeIntoEnvironment(*this) : *this;
     
   return F.getTypeLowering(contextType).isAddressOnly();
 }
 
 bool SILType::isFixedABI(const SILFunction &F) const {
-  auto contextType = hasTypeParameter() ? F.mapTypeIntoContext(*this) : *this;
-  return F.getTypeLowering(contextType).isFixedABI();
+  auto contextType = hasTypeParameter() ? F.mapTypeIntoEnvironment(*this) : *this;
+  return F.getTypeProperties(contextType).isFixedABI();
 }
 
 SILType SILType::substGenericArgs(SILModule &M, SubstitutionMap SubMap,
@@ -487,7 +649,7 @@ bool SILType::isHeapObjectReferenceType() const {
 }
 
 bool SILType::aggregateHasUnreferenceableStorage() const {
-  if (auto s = getStructOrBoundGenericStruct()) {
+  if (auto s = getStructDecl()) {
     return s->hasUnreferenceableStorage();
   }
   // Tuples with pack expansions don't *actually* have unreferenceable
@@ -559,6 +721,11 @@ SILType::getPreferredExistentialRepresentation(Type containedType) const {
     }
   }
 
+  // A COM interface existential is already its foreign object-model projection.
+  // It is neither a Swift class reference nor an opaque existential constraint.
+  if (layout.getCOMInterface())
+    return ExistentialRepresentation::COM;
+
   // A class-constrained protocol composition can adopt the conforming
   // class reference directly.
   if (layout.requiresClass())
@@ -573,6 +740,8 @@ bool
 SILType::canUseExistentialRepresentation(ExistentialRepresentation repr,
                                          Type containedType) const {
   switch (repr) {
+  case ExistentialRepresentation::COM:
+    return getASTType().isCOMExistentialType();
   case ExistentialRepresentation::None:
     return !isAnyExistentialType();
   case ExistentialRepresentation::Opaque:
@@ -608,13 +777,13 @@ SILType::canUseExistentialRepresentation(ExistentialRepresentation repr,
   llvm_unreachable("Unhandled ExistentialRepresentation in switch.");
 }
 
-SILType SILType::mapTypeOutOfContext() const {
-  return SILType::getPrimitiveType(mapTypeOutOfContext(getASTType()),
+SILType SILType::mapTypeOutOfEnvironment() const {
+  return SILType::getPrimitiveType(mapTypeOutOfEnvironment(getASTType()),
                                    getCategory());
 }
 
-CanType SILType::mapTypeOutOfContext(CanType type) {
-  return type->mapTypeOutOfContext()->getCanonicalType();
+CanType SILType::mapTypeOutOfEnvironment(CanType type) {
+  return type->mapTypeOutOfEnvironment()->getCanonicalType();
 }
 
 CanType swift::getSILBoxFieldLoweredType(TypeExpansionContext context,
@@ -650,46 +819,51 @@ SILResultInfo::getOwnershipKind(SILFunction &F,
   switch (getConvention()) {
   case ResultConvention::Indirect:
   case ResultConvention::Pack:
-    return SILModuleConventions(M).isSILIndirect(*this) ? OwnershipKind::None
-                                                        : OwnershipKind::Owned;
+    return SILAddressConventions::forFunction(F).isSILIndirect(*this)
+               ? OwnershipKind::None
+               : OwnershipKind::Owned;
   case ResultConvention::Autoreleased:
   case ResultConvention::Owned:
     return OwnershipKind::Owned;
   case ResultConvention::Unowned:
+    // We insert a retain right after the call returning an unowned value in
+    // OwnershipModelEliminator. So treat the result as owned.
+    if (IsTrivial)
+      return OwnershipKind::None;
+    return OwnershipKind::Owned;
   case ResultConvention::UnownedInnerPointer:
     if (IsTrivial)
       return OwnershipKind::None;
     return OwnershipKind::Unowned;
+  case ResultConvention::GuaranteedAddress:
+    return SILAddressConventions::forFunction(F).isAddressResult(*this)
+               ? OwnershipKind::None
+               : OwnershipKind::Guaranteed;
+  case ResultConvention::Inout:
+    return OwnershipKind::None;
+  case ResultConvention::Guaranteed:
+    return OwnershipKind::Guaranteed;
   }
 
   llvm_unreachable("Unhandled ResultConvention in switch.");
 }
 
-SILModuleConventions::SILModuleConventions(SILModule &M)
-    : M(&M), loweredAddresses(M.useLoweredAddresses()) {}
-
-bool SILModuleConventions::isReturnedIndirectlyInSIL(SILType type,
-                                                     SILModule &M) {
-  if (SILModuleConventions(M).loweredAddresses) {
-    return M.Types.getTypeLowering(type, TypeExpansionContext::minimal())
+bool SILAddressConventions::isReturnedIndirectlyInSIL(SILType type,
+                                                     const SILFunction &F) {
+  if (F.hasLoweredAddresses()) {
+    return F.getModule()
+        .Types.getTypeProperties(type, TypeExpansionContext::minimal())
         .isAddressOnly();
   }
 
   return false;
 }
 
-bool SILModuleConventions::isPassedIndirectlyInSIL(SILType type, SILModule &M) {
-  if (SILModuleConventions(M).loweredAddresses) {
-    return M.Types.getTypeLowering(type, TypeExpansionContext::minimal())
-        .isAddressOnly();
-  }
-
-  return false;
-}
-
-bool SILModuleConventions::isThrownIndirectlyInSIL(SILType type, SILModule &M) {
-  if (SILModuleConventions(M).loweredAddresses) {
-    return M.Types.getTypeLowering(type, TypeExpansionContext::minimal())
+bool SILAddressConventions::isThrownIndirectlyInSIL(SILType type,
+                                                   const SILFunction &F) {
+  if (F.hasLoweredAddresses()) {
+    return F.getModule()
+        .Types.getTypeProperties(type, TypeExpansionContext::minimal())
         .isAddressOnly();
   }
 
@@ -719,6 +893,9 @@ bool SILFunctionType::isAddressable(unsigned paramIdx, SILModule &module,
                                     Lowering::TypeConverter &typeConverter,
                                     TypeExpansionContext expansion) {
   SILParameterInfo paramInfo = getParameters()[paramIdx];
+  if (paramIdx == getSelfParameterIndex() && hasGuaranteedAddressResult()) {
+    return getSelfParameter().isFormalIndirect();
+  }
   for (auto &depInfo : getLifetimeDependencies()) {
     auto *addressableIndices = depInfo.getAddressableIndices();
     if (addressableIndices && addressableIndices->contains(paramIdx)) {
@@ -728,11 +905,11 @@ bool SILFunctionType::isAddressable(unsigned paramIdx, SILModule &module,
     if (condAddressableIndices && condAddressableIndices->contains(paramIdx)) {
       CanType argType = paramInfo.getArgumentType(module, this, expansion);
       CanType contextType = genericEnv
-        ? genericEnv->mapTypeIntoContext(argType)->getCanonicalType()
+        ? genericEnv->mapTypeIntoEnvironment(argType)->getCanonicalType()
         : argType;
       assert(!contextType->hasTypeParameter());
-      auto &tl = typeConverter.getTypeLowering(contextType, expansion);
-      if (tl.getRecursiveProperties().isAddressableForDependencies())
+      if (typeConverter.getTypeProperties(contextType, expansion)
+            .isAddressableForDependencies())
         return true;
     }
   }
@@ -894,6 +1071,30 @@ bool SILType::isDifferentiable(SILModule &M) const {
       .has_value();
 }
 
+bool SILType::hasCalledAtMostOnceSemantics() const {
+  if (auto F = dyn_cast<SILFunctionType>(getASTType()))
+    return F->hasCalledAtMostOnceSemantics();
+  return false;
+}
+
+bool SILType::isCallConsuming() const {
+  if (auto F = dyn_cast<SILFunctionType>(getASTType()))
+    return F->isCallConsuming();
+  return false;
+}
+
+bool SILType::isImplicitlyDestroyable(const SILFunction &fn) const {
+  auto type = removingMoveOnlyWrapper();
+
+  // A box that isn't promoted to the stack is captured by an escaping closure.
+  // The move-only checker doesn't let anything consume its contents, so
+  // destroying the box destroys them.
+  if (type.is<SILBoxType>())
+    return type.getSILBoxFieldType(&fn).isImplicitlyDestroyable(fn);
+
+  return type.getASTType()->isDeinitable();
+}
+
 Type
 TypeBase::replaceSubstitutedSILFunctionTypesWithUnsubstituted(SILModule &M) const {
   return Type(const_cast<TypeBase *>(this)).transformRec([&](TypeBase *t) -> std::optional<Type> {
@@ -912,30 +1113,30 @@ TypeBase::replaceSubstitutedSILFunctionTypesWithUnsubstituted(SILModule &M) cons
           ->replaceSubstitutedSILFunctionTypesWithUnsubstituted(M)
           ->getCanonicalType();
         didChange |= param.getInterfaceType() != newParamTy;
-        newParams.push_back(SILParameterInfo(newParamTy, param.getConvention()));
+        newParams.push_back(param.getWithInterfaceType(newParamTy));
       }
       for (auto yield : sft->getYields()) {
         auto newYieldTy = yield.getInterfaceType()
           ->replaceSubstitutedSILFunctionTypesWithUnsubstituted(M)
           ->getCanonicalType();
         didChange |= yield.getInterfaceType() != newYieldTy;
-        newYields.push_back(SILYieldInfo(newYieldTy, yield.getConvention()));
+        newYields.push_back(yield.getWithInterfaceType(newYieldTy));
       }
       for (auto result : sft->getResults()) {
         auto newResultTy = result.getInterfaceType()
           ->replaceSubstitutedSILFunctionTypesWithUnsubstituted(M)
           ->getCanonicalType();
         didChange |= result.getInterfaceType() != newResultTy;
-        newResults.push_back(SILResultInfo(newResultTy, result.getConvention()));
+        newResults.push_back(result.getWithInterfaceType(newResultTy));
       }
       if (auto error = sft->getOptionalErrorResult()) {
         auto newErrorTy = error->getInterfaceType()
           ->replaceSubstitutedSILFunctionTypesWithUnsubstituted(M)
           ->getCanonicalType();
         didChange |= error->getInterfaceType() != newErrorTy;
-        newErrorResult = SILResultInfo(newErrorTy, error->getConvention());
+        newErrorResult = error->getWithInterfaceType(newErrorTy);
       }
-      
+
       if (!didChange)
         return sft;
       
@@ -953,7 +1154,7 @@ TypeBase::replaceSubstitutedSILFunctionTypesWithUnsubstituted(SILModule &M) cons
 }
 
 bool SILType::isEffectivelyExhaustiveEnumType(SILFunction *f) {
-  EnumDecl *decl = getEnumOrBoundGenericEnum();
+  EnumDecl *decl = getEnumDecl();
   assert(decl && "Called for a non enum type");
 
   // Since unavailable enum elements cannot be referenced in canonical SIL,
@@ -973,6 +1174,20 @@ SILType SILType::getSILBoxFieldType(const SILFunction *f, unsigned field) const 
                               f->getModule().Types, field);
 }
 
+SILType SILBoxType::getFieldType(SILFunction &fn, unsigned index) {
+  return ::getSILBoxFieldType(fn.getTypeExpansionContext(), this,
+                              fn.getModule().Types, index);
+}
+
+SILBoxType::SILFieldToSILTypeRange
+SILBoxType::getSILFieldTypes(SILFunction &fn) {
+  auto transform = [this, &fn](unsigned index) {
+    return getFieldType(fn, index);
+  };
+  return llvm::map_range(range(getNumFields()),
+                         SILFieldIndexToSILTypeTransform(transform));
+}
+
 SILType
 SILType::getSingletonAggregateFieldType(SILModule &M,
                                         ResilienceExpansion expansion) const {
@@ -982,7 +1197,7 @@ SILType::getSingletonAggregateFieldType(SILModule &M,
     }
   }
 
-  if (auto structDecl = getStructOrBoundGenericStruct()) {
+  if (auto structDecl = getStructDecl()) {
     // If the struct has to be accessed resiliently from this resilience domain,
     // we can't assume anything about its layout.
     if (structDecl->isResilient(M.getSwiftModule(), expansion)) {
@@ -1020,7 +1235,7 @@ SILType::getSingletonAggregateFieldType(SILModule &M,
     return SILType();
   }
 
-  if (auto enumDecl = getEnumOrBoundGenericEnum()) {
+  if (auto enumDecl = getEnumDecl()) {
     // If the enum has to be accessed resiliently from this resilience domain,
     // we can't assume anything about its layout.
     if (enumDecl->isResilient(M.getSwiftModule(), expansion)) {
@@ -1073,10 +1288,8 @@ bool SILType::isEscapable(const SILFunction &function) const {
   // TODO: Support ~Escapable in parameter packs.
   //
   // Treat all other SIL-specific types as Escapable.
-  if (isa<SILBlockStorageType,
-          SILBoxType,
-          SILPackType,
-          SILTokenType>(ty)) {
+  if (isa<SILBlockStorageType>(ty) || isa<SILBoxType>(ty) ||
+      isa<SILPackType>(ty) || isa<SILTokenType>(ty)) {
     return true;
   }
   return ty->isEscapable();
@@ -1107,14 +1320,12 @@ bool SILType::isMoveOnly(bool orWrapped) const {
     return fnTy->isTrivialNoEscape();
   }
    */
-  if (isa<SILFunctionType>(ty))
-    return false;
+  if (auto F = dyn_cast<SILFunctionType>(ty))
+    return F->isNoncopyable();
 
   // Treat all other SIL-specific types as Copyable.
-  if (isa<SILBlockStorageType,
-          SILBoxType,
-          SILPackType,
-          SILTokenType>(ty)) {
+  if (isa<SILBlockStorageType>(ty) || isa<SILBoxType>(ty) ||
+      isa<SILPackType>(ty) || isa<SILTokenType>(ty)) {
     return false;
   }
 
@@ -1127,8 +1338,8 @@ bool SILType::isMoveOnly(bool orWrapped) const {
 bool SILType::isValueTypeWithDeinit() const {
   // Do not look inside an aggregate type that has a user-deinit, for which
   // memberwise-destruction is not equivalent to aggregate destruction.
-  if (auto *nominal = getNominalOrBoundGenericNominal()) {
-    return nominal->getValueTypeDestructor() != nullptr;
+  if (auto *nominal = getNominalDecl()) {
+    return nominal->hasValueTypeDestructor();
   }
   return false;
 }
@@ -1163,7 +1374,7 @@ static bool nominalIsMarkedAsImmortal(NominalTypeDecl *nominal) {
 }
 
 bool SILType::isMarkedAsImmortal() const {
-  NominalTypeDecl *nominal = getNominalOrBoundGenericNominal();
+  NominalTypeDecl *nominal = getNominalDecl();
   if (!nominal)
     return false;
 
@@ -1183,13 +1394,19 @@ bool SILType::isMarkedAsImmortal() const {
 
 bool SILType::isAddressableForDeps(const SILFunction &function) const {
   auto contextType =
-    hasTypeParameter() ? function.mapTypeIntoContext(*this) : *this;
-  auto &tl = function.getTypeLowering(contextType);
-  return tl.getRecursiveProperties().isAddressableForDependencies();
+    hasTypeParameter() ? function.mapTypeIntoEnvironment(*this) : *this;
+  auto properties = function.getTypeProperties(contextType);
+  return properties.isAddressableForDependencies();
+}
+
+bool SILType::isAddressableForDeps(SILModule &M,
+                                   TypeExpansionContext context) const {
+  auto properties = M.Types.getTypeProperties(*this, context);
+  return properties.isAddressableForDependencies();
 }
 
 intptr_t SILType::getFieldIdxOfNominalType(StringRef fieldName) const {
-  auto *nominal = getNominalOrBoundGenericNominal();
+  auto *nominal = getNominalDecl();
   if (!nominal)
     return -1;
 
@@ -1214,7 +1431,7 @@ intptr_t SILType::getFieldIdxOfNominalType(StringRef fieldName) const {
 }
 
 intptr_t SILType::getCaseIdxOfEnumType(StringRef caseName) const {
-  auto *enumDecl = getEnumOrBoundGenericEnum();
+  auto *enumDecl = getEnumDecl();
   if (!enumDecl)
     return -1;
 
@@ -1240,7 +1457,7 @@ SILType SILType::addingMoveOnlyWrapperToBoxedType(const SILFunction *fn) {
   auto oldField = oldLayout->getFields()[0];
   if (oldField.getLoweredType()->is<SILMoveOnlyWrappedType>())
     return *this;
-  assert(!oldField.getLoweredType()->isNoncopyable() &&
+  assert(oldField.getLoweredType()->isCopyable() &&
          "Cannot moveonlywrapped in a moveonly type");
   auto newField =
       SILField(SILMoveOnlyWrappedType::get(oldField.getLoweredType()),
@@ -1295,7 +1512,7 @@ Type SILType::getRawLayoutSubstitutedLikeType() const {
   if (rawLayout->getSizeAndAlignment())
     return Type();
 
-  auto structDecl = getStructOrBoundGenericStruct();
+  auto structDecl = getStructDecl();
   auto likeType = rawLayout->getResolvedLikeType(structDecl);
   auto astT = getASTType();
   auto subs = astT->getContextSubstitutionMap();
@@ -1311,7 +1528,7 @@ Type SILType::getRawLayoutSubstitutedCountType() const {
   if (rawLayout->getSizeAndAlignment() || rawLayout->getScalarLikeType())
     return Type();
 
-  auto structDecl = getStructOrBoundGenericStruct();
+  auto structDecl = getStructDecl();
   auto countType = rawLayout->getResolvedCountType(structDecl);
   auto astT = getASTType();
   auto subs = astT->getContextSubstitutionMap();
@@ -1325,6 +1542,27 @@ SILType::getConcurrencyDiagnosticBehavior(SILFunction *fn) const {
     return {};
   auto *fromDC = declRef.getInnermostDeclContext();
   return getASTType()->getConcurrencyDiagnosticBehaviorLimit(fromDC);
+}
+
+bool SILType::mayHaveCustomDeinit(const SILFunction &function) const {
+  auto contextType =
+    hasTypeParameter() ? function.mapTypeIntoEnvironment(*this) : *this;
+  auto properties = function.getTypeProperties(contextType);
+  return properties.mayHaveCustomDeinit();
+}
+
+bool SILType::mayHaveCustomAssign(const SILFunction &function) const {
+  auto contextType =
+    hasTypeParameter() ? function.mapTypeIntoEnvironment(*this) : *this;
+  auto properties = function.getTypeProperties(contextType);
+  return properties.mayHaveCustomAssign();
+}
+
+bool SILType::isOrContainsRawLayout(const SILFunction &function) const {
+  auto contextType =
+    hasTypeParameter() ? function.mapTypeIntoEnvironment(*this) : *this;
+  auto properties = function.getTypeProperties(contextType);
+  return properties.isOrContainsRawLayout();
 }
 
 namespace swift::test {

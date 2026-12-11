@@ -17,35 +17,48 @@
 #include "MiscDiagnostics.h"
 #include "TypeCheckAvailability.h"
 #include "TypeCheckConcurrency.h"
+#include "TypeCheckEmbedded.h"
 #include "TypeCheckInvertible.h"
 #include "TypeChecker.h"
 #include "swift/AST/ASTBridging.h"
+#include "swift/AST/ASTPrinter.h"
 #include "swift/AST/ASTWalker.h"
+#include "swift/AST/AvailabilityScope.h"
 #include "swift/AST/AvailabilitySpec.h"
+#include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/ConformanceLookup.h"
+#include "swift/AST/DiagnosticsClangImporter.h"
 #include "swift/AST/DiagnosticsParse.h"
 #include "swift/AST/DiagnosticsSema.h"
 #include "swift/AST/ExistentialLayout.h"
 #include "swift/AST/Expr.h"
+#include "swift/AST/Initializer.h"
 #include "swift/AST/NameLookup.h"
 #include "swift/AST/NameLookupRequests.h"
 #include "swift/AST/Pattern.h"
+#include "swift/AST/PrettyStackTrace.h"
 #include "swift/AST/SemanticAttrs.h"
+#include "swift/AST/SILOptions.h"
 #include "swift/AST/SourceFile.h"
+#include "swift/AST/SourceFileExtras.h"
 #include "swift/AST/Stmt.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/AST/Types.h"
 #include "swift/Basic/Assertions.h"
+#include "swift/Basic/CASOptions.h"
 #include "swift/Basic/Defer.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/Basic/Statistic.h"
 #include "swift/Basic/StringExtras.h"
+#include "swift/ClangImporter/ClangImporter.h"
+#include "swift/ClangImporter/ClangImporterRequests.h"
 #include "swift/Parse/Lexer.h"
 #include "swift/Sema/ConstraintSystem.h"
 #include "swift/Sema/IDETypeChecking.h"
+#include "clang/AST/DeclCXX.h"
 #include "clang/AST/DeclObjC.h"
 #include "llvm/ADT/MapVector.h"
-#include "llvm/ADT/StringSwitch.h"
+#include "llvm/Support/Path.h"
 #include "llvm/Support/SaveAndRestore.h"
 
 #define DEBUG_TYPE "Sema"
@@ -80,12 +93,11 @@ static Expr *isImplicitPromotionToOptional(Expr *E) {
 ///     invalid positions.
 ///   - Marker protocols cannot occur as the type of an as? or is expression.
 ///   - KeyPath expressions cannot refer to effectful properties / subscripts
-///   - SingleValueStmtExprs may only appear in certain places and has
-///     restrictions on the control flow allowed.
 ///   - Move expressions must have a declref expr subvalue.
 ///
 static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
-                                         bool isExprStmt) {
+                                         bool isExprStmt,
+                                         bool inForEachPreamble) {
   class DiagnoseWalker : public BaseDiagnosticWalker {
     SmallPtrSet<Expr*, 4> AlreadyDiagnosedMetatypes;
     SmallPtrSet<DeclRefExpr*, 4> AlreadyDiagnosedBitCasts;
@@ -121,10 +133,10 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
 
         // Verify warn_unqualified_access uses.
         checkUnqualifiedAccessUse(DRE);
-        
+
         // Verify that special decls are eliminated.
         checkForDeclWithSpecialTypeCheckingSemantics(DRE);
-        
+
         // Verify that `unsafeBitCast` isn't misused.
         checkForSuspiciousBitCasts(DRE, nullptr);
       }
@@ -140,12 +152,37 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
       if (auto *KPE = dyn_cast<KeyPathExpr>(E))
         checkForInvalidKeyPath(KPE);
 
+      // Verify that a 'super' call targets something it can reach: not a pure
+      // virtual C++ method, and not a safe interop wrapper.
+      if (auto selfApply = dyn_cast<SelfApplyExpr>(E)) {
+        checkSuperCallToPureVirtualCXXMethod(selfApply);
+        checkSuperCallToSafeInteropWrapper(selfApply);
+      }
+
+      // A class with @_tailAllocated is deallocated with the tail element
+      // counts its counts property reports, so it must be allocated with
+      // Builtin.allocWithTailElems, not through an initializer. An allocating
+      // reference to an initializer, applied or not, is a DeclRefExpr;
+      // delegating `self.init` and `super.init` calls aren't allocations and
+      // use OtherConstructorDeclRefExpr instead.
+      if (auto *DRE = dyn_cast<DeclRefExpr>(E)) {
+        if (auto *ctor = dyn_cast<ConstructorDecl>(DRE->getDecl())) {
+          auto *classDecl = ctor->getDeclContext()->getSelfClassDecl();
+          auto *attr =
+              classDecl ? classDecl->getTailAllocatedAttr().first : nullptr;
+          if (attr && !attr->isInvalid())
+            Ctx.Diags.diagnose(DRE->getLoc(),
+                               diag::tail_allocated_init_allocation,
+                               classDecl->getDeclaredInterfaceType());
+        }
+      }
+
       // Check function calls, looking through implicit conversions on the
       // function and inspecting the arguments directly.
       if (auto *Call = dyn_cast<ApplyExpr>(E)) {
         // Warn about surprising implicit optional promotions.
         checkOptionalPromotions(Call);
-        
+
         // Check the callee, looking through implicit conversions.
         auto base = Call->getFn();
         unsigned uncurryLevel = 0;
@@ -217,7 +254,7 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
           }
         }
       }
-      
+
       // If we have an assignment expression, scout ahead for acceptable _'s.
       if (auto *AE = dyn_cast<AssignExpr>(E)) {
         auto destExpr = AE->getDest();
@@ -293,16 +330,26 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
         // Diagnose tuple expressions with duplicate element label.
         diagnoseDuplicateLabels(tupleExpr->getLoc(),
                                 tupleExpr->getElementNames());
-                                
-        // Diagnose attempts to form a tuple with any noncopyable elements.
-        if (E->getType()->isNoncopyable()
-            && !Ctx.LangOpts.hasFeature(Feature::MoveOnlyTuples)) {
-          auto noncopyableTy = E->getType();
-          assert(noncopyableTy->is<TupleType>() && "will use poor wording");
-          Ctx.Diags.diagnose(E->getLoc(),
-                             diag::tuple_containing_move_only_not_supported,
-                             noncopyableTy);
+
+        // Diagnose the first element that a tuple can't contain. A nested
+        // tuple was already diagnosed when it was formed.
+        for (auto *elt : tupleExpr->getElements()) {
+          auto eltTy = elt->getType();
+          if (!eltTy || eltTy->hasError())
+            continue;
+
+          eltTy = eltTy->getWithoutSpecifierType();
+          if (eltTy->is<TupleType>())
+            continue;
+
+          if (diagnoseUnsupportedTupleElement(eltTy, elt->getLoc(), Ctx))
+            break;
         }
+      }
+
+      // Performs checks on a closure.
+      if (auto *closure = dyn_cast<ClosureExpr>(E)) {
+        checkClosure(closure);
       }
 
       // Specially diagnose some checked casts that are illegal.
@@ -328,6 +375,61 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
       }
 
       return Action::Continue(E);
+    }
+
+    /// A `super` call statically dispatches to the base class implementation.
+    /// A pure virtual C++ method of a foreign reference type has none.
+    void checkSuperCallToPureVirtualCXXMethod(SelfApplyExpr *selfApply) {
+      if (!selfApply->getBase()->isSuperExpr())
+        return;
+
+      auto func = dyn_cast_or_null<FuncDecl>(
+          selfApply->getCalledValue(/*skipFunctionConversions=*/true));
+      if (!func)
+        return;
+
+      auto classDecl = func->getDeclContext()->getSelfClassDecl();
+      if (!classDecl || !classDecl->isForeignReferenceType())
+        return;
+
+      auto clangImporter = Ctx.getClangModuleLoader();
+      auto original = clangImporter->getOriginalForVirtualThunk(func);
+      if (!original)
+        return;
+
+      if (auto methodDecl = dyn_cast_or_null<clang::CXXMethodDecl>(
+              original->getClangDecl())) {
+        if (methodDecl->isPureVirtual())
+          Ctx.Diags.diagnose(selfApply->getFn()->getLoc(),
+                             diag::cxx_super_pure_virtual_call, func);
+      }
+    }
+
+    /// A `super` call statically dispatches to the base class implementation,
+    /// but at the moment there is not static dispatch version of the safe
+    /// wrapper to remap this call to. The wrapped method itself can still be
+    // called through `super`.
+    /// FIXME: expand safe wrapper of the static call version of this function
+    /// and do the remapping.
+    void checkSuperCallToSafeInteropWrapper(SelfApplyExpr *selfApply) {
+      if (!selfApply->getBase()->isSuperExpr())
+        return;
+
+      auto func = dyn_cast_or_null<FuncDecl>(
+          selfApply->getCalledValue(/*skipFunctionConversions=*/true));
+      if (!func)
+        return;
+
+      auto classDecl = func->getDeclContext()->getSelfClassDecl();
+      if (!classDecl || !classDecl->isForeignReferenceType())
+        return;
+
+      if (!func->isInMacroExpansionFromClangHeader())
+        return;
+
+      Ctx.Diags.diagnose(selfApply->getFn()->getLoc(),
+                         diag::cxx_super_safe_interop_wrapper_call, func,
+                         classDecl);
     }
 
     /// Visit each component of the keypath and emit a diagnostic if they
@@ -365,22 +467,20 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
       if (!castType)
         return;
 
-      if (castType->isNoncopyable()) {
-        // can't cast anything to move-only; there should be no valid ones.
+      Type fromType = cast->getSubExpr()->getType();
+      bool explicitNoncopyable = castType->isNoncopyable() ||
+                                 (fromType && fromType->isNoncopyable());
+      bool hasFeatureEnabled =
+	  Ctx.LangOpts.hasFeature(Feature::NoncopyableCasting);
+
+      // Reject noncopyable casts without the feature enabled
+      if (explicitNoncopyable && !hasFeatureEnabled) {
         Ctx.Diags.diagnose(cast->getLoc(), diag::noncopyable_cast);
         return;
       }
 
-      // no support for runtime casts from move-only types.
-      // as of now there is no type it could be cast to except itself, so
-      // there's no reason for it to happen at runtime.
-      if (auto fromType = cast->getSubExpr()->getType()) {
-        if (fromType->isNoncopyable()) {
-          // can't cast move-only to anything.
-          Ctx.Diags.diagnose(cast->getLoc(), diag::noncopyable_cast);
-          return;
-        }
-      }
+      // Embedded Swift places restrictions on dynamic casting.
+      diagnoseDynamicCastInEmbedded(DC, cast);
 
       // now, look for conditional casts to marker protocols.
 
@@ -401,9 +501,11 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
     }
 
     void checkConsumeExpr(ConsumeExpr *consumeExpr) {
-      auto diags = findSyntacticErrorForConsume(DC->getParentModule(),
-                                                consumeExpr->getLoc(),
-                                                consumeExpr->getSubExpr());
+      DeferredDiags diags;
+      if (!Ctx.SILOpts.EnableLifetimeResolution)
+        diags = findSyntacticErrorForConsume(DC->getParentModule(),
+                                             consumeExpr->getLoc(),
+                                             consumeExpr->getSubExpr());
       for (auto &diag : diags)
         diag.emit(Ctx);
 
@@ -466,6 +568,11 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
             copyExpr->getLoc(),
             diag::copy_expression_cannot_be_used_with_noncopyable_types);
       }
+
+      /// FIXME: there really is no reason for the restriction on copy not being
+      ///   permitted on fields, other than needing tests to ensure it works.
+      if (Ctx.LangOpts.hasFeature(ManualOwnership))
+        return;
 
       // We only allow for copy_expr to be applied directly to lvalues. We do
       // not allow currently for it to be applied to fields.
@@ -585,8 +692,9 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
       // Get underlying params for both callee and caller, if declared.
       auto *calleeParam = getParameterAt(callee, argIndex);
       auto *callerParam = dyn_cast_or_null<ParamDecl>(
-          arg->getReferencedDecl(/*stopAtParenExpr=*/true).getDecl()
-      );
+          arg->getReferencedDecl(
+                 Expr::ReferencedDeclLookThrough::AllExceptParens)
+              .getDecl());
 
       // (Otherwise, we don't need to do anything.)
       if (!calleeParam || !callerParam)
@@ -718,41 +826,35 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
       if (!AlreadyDiagnosedMetatypes.insert(E).second)
         return;
 
-      DiagnosticBehavior behavior = DiagnosticBehavior::Error;
+      auto *ParentExpr = Parent.getAsExpr();
 
-      if (auto *ParentExpr = Parent.getAsExpr()) {
-        if (ParentExpr->isValidParentOfTypeExpr(E))
-          return;
+      if (ParentExpr && ParentExpr->isValidParentOfTypeExpr(E))
+        return;
 
-        // In Swift < 6 warn about
-        // - plain type name passed as an argument to a subscript, dynamic
-        //   subscript, or ObjC literal since it used to be accepted.
-        // - member type expressions rooted on non-identifier types, e.g.
-        //   '[X].Y' since they used to be accepted without the '.self'.
-        if (!Ctx.LangOpts.isSwiftVersionAtLeast(6)) {
-          if (isa<SubscriptExpr>(ParentExpr) ||
-              isa<DynamicSubscriptExpr>(ParentExpr) ||
-              isa<ObjectLiteralExpr>(ParentExpr)) {
-            auto *argList = ParentExpr->getArgs();
-            assert(argList);
-            if (argList->isUnlabeledUnary())
-              behavior = DiagnosticBehavior::Warning;
-          } else if (auto *TE = dyn_cast<TypeExpr>(E)) {
-            if (auto *QualIdentTR = dyn_cast_or_null<QualifiedIdentTypeRepr>(
-                    TE->getTypeRepr())) {
-              if (!isa<UnqualifiedIdentTypeRepr>(QualIdentTR->getRoot())) {
-                behavior = DiagnosticBehavior::Warning;
-              }
-            }
+      // In Swift < 6 warn about
+      // - plain type name passed as an argument to a subscript, dynamic
+      //   subscript, or ObjC literal since it used to be accepted.
+      // - member type expressions rooted on non-identifier types, e.g.
+      //   '[X].Y' since they used to be accepted without the '.self'.
+      bool downgradeToWarningUntil6 = false;
+      if (!Ctx.isLanguageModeAtLeast(LanguageMode::v6)) {
+        if (ParentExpr && (isa<SubscriptExpr>(ParentExpr) ||
+                           isa<DynamicSubscriptExpr>(ParentExpr) ||
+                           isa<ObjectLiteralExpr>(ParentExpr))) {
+          auto *argList = ParentExpr->getArgs();
+          assert(argList);
+          downgradeToWarningUntil6 = argList->isUnlabeledUnary();
+        } else if (auto *TE = dyn_cast<TypeExpr>(E)) {
+          if (auto *QualIdentTR =
+                  dyn_cast_or_null<QualifiedIdentTypeRepr>(TE->getTypeRepr())) {
+            downgradeToWarningUntil6 =
+                !isa<UnqualifiedIdentTypeRepr>(QualIdentTR->getRoot());
           }
         }
       }
 
-      // Is this a protocol metatype?
-      Ctx.Diags
-          .diagnose(E->getStartLoc(), diag::value_of_metatype_type,
-                    behavior == DiagnosticBehavior::Warning)
-          .limitBehavior(behavior);
+      Ctx.Diags.diagnose(E->getStartLoc(), diag::value_of_metatype_type)
+          .warnUntilLanguageModeIf(downgradeToWarningUntil6, LanguageMode::v6);
 
       // Add fix-it to insert '()', only if this is a metatype of
       // non-existential type and has any initializers.
@@ -853,7 +955,7 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
             .fixItInsert(DRE->getStartLoc(), namePlusDot);
       }
     }
-    
+
     void checkForDeclWithSpecialTypeCheckingSemantics(const DeclRefExpr *DRE) {
       // Referencing type(of:) and other decls with special type-checking
       // behavior as functions is not implemented. Maybe we could wrap up the
@@ -864,7 +966,7 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
                            DRE->getDecl()->getBaseIdentifier());
       }
     }
-    
+
     enum BitcastableNumberKind {
       BNK_None = 0,
       BNK_Int8,
@@ -881,7 +983,7 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
       BNK_Double,
     };
     BitcastableNumberKind getBitcastableNumberKind(Type t) const {
-      auto decl = t->getNominalOrBoundGenericNominal();
+      auto decl = t->getNominalDecl();
 #define MATCH_DECL(type) \
       if (decl == Ctx.get##type##Decl()) \
         return BNK_##type;
@@ -898,23 +1000,23 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
       MATCH_DECL(Float)
       MATCH_DECL(Double)
 #undef MATCH_DECL
-      
+
       return BNK_None;
     }
-    
+
     static constexpr unsigned BNKPair(BitcastableNumberKind a,
                                       BitcastableNumberKind b) {
       return (a << 8) | b;
     }
-    
+
     void checkForSuspiciousBitCasts(DeclRefExpr *DRE,
                                     Expr *Parent = nullptr) {
       if (DRE->getDecl() != Ctx.getUnsafeBitCast())
         return;
-      
+
       if (DRE->getDeclRef().getSubstitutions().empty())
         return;
-      
+
       // Don't check the same use of unsafeBitCast twice.
       if (!AlreadyDiagnosedBitCasts.insert(DRE).second)
         return;
@@ -925,7 +1027,7 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
 
       // Warn about `unsafeBitCast` formulations that are undefined behavior
       // or have better-defined alternative APIs that can be used instead.
-      
+
       // If we have a parent ApplyExpr that calls bitcast, extract the argument
       // for fixits.
       Expr *subExpr = nullptr;
@@ -944,7 +1046,7 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
                        Lexer::getLocForEndOfToken(Ctx.SourceMgr,
                                                   apply->getEndLoc()));
       }
-  
+
       // Casting to the same type or a superclass is a no-op.
       if (toTy->isEqual(fromTy) ||
           toTy->isExactSuperclassOf(fromTy)) {
@@ -958,7 +1060,7 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
         }
         return;
       }
-      
+
      if (auto fromFnTy = fromTy->getAs<FunctionType>()) {
         if (auto toFnTy = toTy->getAs<FunctionType>()) {
           // Casting a nonescaping function to escaping is UB.
@@ -977,7 +1079,7 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
           return;
         }
       }
-      
+
       // Unchecked casting to a subclass is better done by unsafeDowncast.
       if (fromTy->isBindableToSuperclassOf(toTy)) {
         Ctx.Diags.diagnose(DRE->getLoc(), diag::bitcasting_to_downcast,
@@ -1000,7 +1102,7 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
           auto d = Ctx.Diags.diagnose(DRE->getLoc(),
                               diag::bitcasting_to_change_pointer_kind,
                               fromTy, toTy,
-                              toTy->getStructOrBoundGenericStruct()->getName());
+                              toTy->getStructDecl()->getName());
           if (subExpr) {
             StringRef before, after;
             switch (toPTK) {
@@ -1014,13 +1116,13 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
               before = "UnsafeMutablePointer(mutating: ";
               after = ")";
               break;
-              
+
             case PTK_UnsafeRawPointer:
               // UnsafeRawPointer(pointer)
               before = "UnsafeRawPointer(";
               after = ")";
               break;
-              
+
             case PTK_UnsafeMutableRawPointer:
               // UnsafeMutableRawPointer(mutating: rawPointer)
               before = fromPTK == PTK_UnsafeMutablePointer
@@ -1038,7 +1140,7 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
           }
           return;
         }
-        
+
         // Casting to a different typed pointer type should use
         // withMemoryRebound.
         if (!isRawPointerKind(fromPTK) && !isRawPointerKind(toPTK)) {
@@ -1047,7 +1149,7 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
                              fromTy, toTy);
           return;
         }
-        
+
         // Casting a raw pointer to a typed pointer should bind the memory
         // (or assume it's already bound).
         assert(isRawPointerKind(fromPTK) && !isRawPointerKind(toPTK)
@@ -1089,7 +1191,7 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
         }
         return;
       }
-      
+
       StringRef replaceBefore, replaceAfter;
       std::optional<Diag<Type, Type>> diagID;
       SmallString<64> replaceBeforeBuf;
@@ -1121,7 +1223,7 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
           replaceBefore = replaceBeforeBuf;
           replaceAfter = ")";
           break;
-        
+
         // Combos that can be bitPattern-ed with a constructor and sign flip
         case BNKPair(BNK_Int32, BNK_Float):
         case BNKPair(BNK_Int64, BNK_Double):
@@ -1138,14 +1240,14 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
           replaceBefore = replaceBeforeBuf;
           replaceAfter = "))";
           break;
-        
+
         // Combos that can be bitPattern-ed with a property
         case BNKPair(BNK_Float, BNK_UInt32):
         case BNKPair(BNK_Double, BNK_UInt64):
           diagID = diag::bitcasting_for_number_bit_pattern_property;
           replaceAfter = ".bitPattern";
           break;
-        
+
         // Combos that can be bitPattern-ed with a property and sign flip
         case BNKPair(BNK_Float, BNK_Int32):
         case BNKPair(BNK_Double, BNK_Int64):
@@ -1172,12 +1274,12 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
             llvm::raw_svector_ostream os(replaceBeforeBuf);
             toTy->print(os);
             os << "(bitPattern: ";
-            
+
             if (fromBNK == BNK_Int)
               os << "Int";
             else
               os << "UInt";
-            
+
             if (toBNK == BNK_Float
                 || toBNK == BNK_Int32
                 || toBNK == BNK_UInt32)
@@ -1196,7 +1298,7 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
             llvm::raw_svector_ostream os(replaceBeforeBuf);
             toTy->print(os);
             os << "(bitPattern: UInt";
-            
+
             if (toBNK == BNK_Float
                 || toBNK == BNK_Int32
                 || toBNK == BNK_UInt32)
@@ -1207,7 +1309,7 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
           replaceBefore = replaceBeforeBuf;
           replaceAfter = ")))";
           break;
-    
+
         // Combos that can be bitPattern-ed then converted from a sized type
         // to (U)Int.
         case BNKPair(BNK_Int32, BNK_UInt):
@@ -1231,7 +1333,7 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
           replaceBefore = replaceBeforeBuf;
           replaceAfter = "))";
           break;
-        
+
         case BNKPair(BNK_Float, BNK_UInt):
         case BNKPair(BNK_Double, BNK_UInt):
           diagID = diag::bitcasting_for_number_bit_pattern_property;
@@ -1243,7 +1345,7 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
           replaceBefore = replaceBeforeBuf;
           replaceAfter = ".bitPattern)";
           break;
-          
+
         case BNKPair(BNK_Float, BNK_Int):
         case BNKPair(BNK_Double, BNK_Int):
           diagID = diag::bitcasting_for_number_bit_pattern_property;
@@ -1255,7 +1357,7 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
           replaceBefore = replaceBeforeBuf;
           replaceAfter = ".bitPattern))";
           break;
-        
+
         // Combos that should be done with a value-preserving initializer.
         case BNKPair(BNK_Int, BNK_Int32):
         case BNKPair(BNK_Int, BNK_Int64):
@@ -1274,13 +1376,13 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
           replaceBefore = replaceBeforeBuf;
           replaceAfter = ")";
           break;
-        
+
         default:
           // Leave other combos alone.
           break;
         }
       }
-      
+
       // Casting a pointer to an int or back should also use bitPattern
       // initializers.
       if (fromPointee && toBNK) {
@@ -1296,7 +1398,7 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
           replaceBefore = replaceBeforeBuf;
           replaceAfter = ")";
           break;
-          
+
         case BNK_UInt64:
         case BNK_UInt32:
         case BNK_Int64:
@@ -1314,7 +1416,7 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
           replaceBefore = replaceBeforeBuf;
           replaceAfter = "))";
           break;
-        
+
         default:
           break;
         }
@@ -1332,7 +1434,7 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
           replaceBefore = replaceBeforeBuf;
           replaceAfter = ")";
           break;
-          
+
         case BNK_UInt64:
         case BNK_UInt32:
         case BNK_Int64:
@@ -1355,7 +1457,7 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
           break;
         }
       }
-      
+
       if (diagID) {
         auto d = Ctx.Diags.diagnose(DRE->getLoc(), *diagID, fromTy, toTy);
         if (subExpr) {
@@ -1369,7 +1471,7 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
       }
 
     }
-    
+
     /// Return true if this is a 'nil' literal.  This looks
     /// like this if the type is Optional<T>:
     ///
@@ -1419,7 +1521,7 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
       auto DRE = dyn_cast<DeclRefExpr>(fnExpr);
       if (!DRE || !DRE->getDecl()->isOperator())
         return;
-      
+
       auto lhs = BE->getLHS();
       auto rhs = BE->getRHS();
       auto calleeName = DRE->getDecl()->getBaseName();
@@ -1437,7 +1539,7 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
                 Lexer::getLocForEndOfToken(Ctx.SourceMgr, rhs->getEndLoc()));
         return;
       }
-      
+
       if (calleeName == "==" || calleeName == "!=" ||
           calleeName == "===" || calleeName == "!==") {
         if (((subExpr = isImplicitPromotionToOptional(lhs)) &&
@@ -1446,7 +1548,7 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
              (subExpr = isImplicitPromotionToOptional(rhs)))) {
           bool isTrue = calleeName == "!=" || calleeName == "!==";
           bool isNilLiteral = isa<NilLiteralExpr>(lhs) || isa<NilLiteralExpr>(rhs);
-              
+
           Ctx.Diags.diagnose(DRE->getLoc(), diag::nonoptional_compare_to_nil,
                              subExpr->getType(), isNilLiteral, isTrue)
             .highlight(lhs->getSourceRange())
@@ -1455,6 +1557,33 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
         }
       }
     }
+
+    void checkClosure(ClosureExpr *closure) {
+      if (closure->isImplicit()) {
+        return;
+      }
+
+      auto attr = closure->getAttrs().getAttribute<ConcurrentAttr>();
+      if (!attr) {
+        return;
+      }
+
+      if (closure->getAsyncLoc().isValid()) {
+        return;
+      }
+
+      if (closure->getType()->castTo<AnyFunctionType>()->isAsync()) {
+        return;
+      }
+
+      // `@concurrent` is not allowed on synchronous closures, but this is
+      // likely to change, so diagnose this here, post solution application,
+      // instead of introducing an "implies `async`" inference rule that won't
+      // make sense in the nearish future.
+      Ctx.Diags.diagnose(attr->getLocation(),
+                         diag::execution_behavior_only_on_async_closure, attr);
+      attr->setInvalid();
+    }
   };
 
   DiagnoseWalker Walker(DC, isExprStmt);
@@ -1462,11 +1591,13 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
 
   // Diagnose uses of collection literals with defaulted types at the top
   // level.
-  if (auto collection =
-          dyn_cast<CollectionExpr>(E->getSemanticsProvidingExpr())) {
-    if (collection->isTypeDefaulted()) {
-      Walker.checkTypeDefaultedCollectionExpr(
-          const_cast<CollectionExpr *>(collection));
+  if (!inForEachPreamble) {
+    if (auto collection =
+            dyn_cast<CollectionExpr>(E->getSemanticsProvidingExpr())) {
+      if (collection->isTypeDefaulted()) {
+        Walker.checkTypeDefaultedCollectionExpr(
+            const_cast<CollectionExpr *>(collection));
+      }
     }
   }
 }
@@ -1474,9 +1605,13 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
 DeferredDiags swift::findSyntacticErrorForConsume(
     ModuleDecl *module, SourceLoc loc, Expr *subExpr,
     llvm::function_ref<Type(Expr *)> getType) {
+  assert(!module->getASTContext().SILOpts.EnableLifetimeResolution &&
+         "LifetimeResolution permits all consumes; delete this function once "
+         "it is enabled by default");
+  DeferredDiags result;
+
   assert(!isa<ConsumeExpr>(subExpr) && "operates on the sub-expr of a consume");
 
-  DeferredDiags result;
   const bool noncopyable =
       getType(subExpr)->isNoncopyable();
 
@@ -1548,6 +1683,314 @@ DeferredDiags swift::findSyntacticErrorForConsume(
   return result;
 }
 
+static bool isDiscardableType(Type type) {
+  // If type is `(_: repeat ...)`, it can be discardable.
+  if (auto *tuple = type->getAs<TupleType>()) {
+    if (constraints::isSingleUnlabeledPackExpansionTuple(tuple)) {
+      type = tuple->getElementType(0);
+    }
+  }
+
+  if (auto *expansion = type->getAs<PackExpansionType>())
+    return isDiscardableType(expansion->getPatternType());
+
+  if (type->hasError())
+    return true;
+
+  // Look through optionality and check if the type is either `Void` or
+  // 'structurally uninhabited'. Treat either as discardable.
+  auto nonOptionalType = type->lookThroughAllOptionalTypes();
+  return (nonOptionalType->isStructurallyUninhabited() ||
+          nonOptionalType->isVoid());
+}
+
+static void diagnoseIgnoredLiteral(ASTContext &Ctx, LiteralExpr *LE) {
+  Ctx.Diags
+      .diagnose(LE->getLoc(), diag::expression_unused_literal,
+                LE->getLiteralKindDescription())
+      .highlight(LE->getSourceRange());
+}
+
+void TypeChecker::checkIgnoredExpr(Expr *E) {
+  // Skip if we failed to type-check.
+  auto Ty = E->getType();
+  if (!Ty || Ty->hasError())
+    return;
+
+  auto &Context = Ty->getASTContext();
+  auto &DE = Context.Diags;
+
+  // Ignored expressions are always allowed in the playground and debugger.
+  if (Context.LangOpts.Playground || Context.LangOpts.DebuggerSupport)
+    return;
+
+  // Complain about unused l-values.
+  if (auto *LE = dyn_cast<LoadExpr>(E->getSemanticsProvidingExpr())) {
+    // This must stay in sync with diag::expression_unused_lvalue.
+    enum {
+      SK_Variable = 0,
+      SK_Property,
+      SK_Subscript
+    } storageKind = SK_Variable;
+    if (auto declRef = LE->getReferencedDecl()) {
+      auto decl = declRef.getDecl();
+      if (isa<SubscriptDecl>(decl))
+        storageKind = SK_Subscript;
+      else if (decl->getDeclContext()->isTypeContext())
+        storageKind = SK_Property;
+    }
+    DE.diagnose(LE->getLoc(), diag::expression_unused_lvalue, storageKind)
+        .highlight(LE->getSourceRange());
+    return;
+  }
+
+  // Drill through expressions we don't care about.
+  auto valueE = E;
+  while (1) {
+    valueE = valueE->getValueProvidingExpr();
+
+    if (auto *OEE = dyn_cast<OpenExistentialExpr>(valueE))
+      valueE = OEE->getSubExpr();
+    else if (auto *CRCE = dyn_cast<CovariantReturnConversionExpr>(valueE))
+      valueE = CRCE->getSubExpr();
+    else if (auto *EE = dyn_cast<ErasureExpr>(valueE))
+      valueE = EE->getSubExpr();
+    else if (auto *BOE = dyn_cast<BindOptionalExpr>(valueE))
+      valueE = BOE->getSubExpr();
+    else {
+      // If we have an OptionalEvaluationExpr at the top level, then someone is
+      // "optional chaining" and ignoring the result. Keep drilling if it
+      // doesn't make sense to ignore it.
+      if (auto *OEE = dyn_cast<OptionalEvaluationExpr>(valueE)) {
+        if (auto *IIO = dyn_cast<InjectIntoOptionalExpr>(OEE->getSubExpr())) {
+          valueE = IIO->getSubExpr();
+        } else if (auto *C = dyn_cast<CallExpr>(OEE->getSubExpr())) {
+          valueE = C;
+        } else if (auto *OE =
+                       dyn_cast<OpenExistentialExpr>(OEE->getSubExpr())) {
+          valueE = OE;
+        } else {
+          break;
+        }
+      } else {
+        break;
+      }
+    }
+  }
+
+  // Check for macro expressions whose macros are marked as
+  // @discardableResult.
+  if (auto expansion = dyn_cast<MacroExpansionExpr>(valueE)) {
+    if (auto macro = expansion->getMacroRef().getDecl()) {
+      if (macro->getAttrs().hasAttribute<DiscardableResultAttr>()) {
+        return;
+      }
+    }
+  }
+
+  // Complain about functions that aren't called.
+  // TODO: What about tuples which contain functions by-value that are
+  // dead?
+  if (valueE->getType()->is<AnyFunctionType>()) {
+    bool isDiscardable = false;
+
+    // The called function could be wrapped inside a `dot_syntax_call_expr`
+    // node, for example:
+    //
+    // class Bar {
+    //   @discardableResult
+    //   func foo() -> Int { return 0 }
+    //
+    //   func baz() {
+    //     self.foo
+    //     foo
+    //   }
+    // }
+    //
+    // So look through the DSCE and get the function being called.
+    auto expr = isa<DotSyntaxCallExpr>(valueE)
+                    ? cast<DotSyntaxCallExpr>(valueE)->getFn()
+                    : valueE;
+
+    if (auto *Fn = dyn_cast<ApplyExpr>(expr)) {
+      /// Some concurrency-related things may have intermediate conversions that
+      /// we want to look through, e.g.
+      ///
+      /// ```swift
+      /// @discardableResult
+      /// @MainActor
+      /// func foo() -> () -> Void {
+      ///   return {}
+      /// }
+      ///
+      /// @MainActor
+      /// func test() {
+      ///   foo()
+      ///   // ^ return value implicitly wapped in a `@Sendable` conversion
+      /// }
+      /// ```
+      /// Attempt to look through function conversions when resolving the
+      /// called value.
+      if (auto *calledValue =
+              Fn->getCalledValue(/*skipFunctionConversions=*/true)) {
+        if (auto *FD = dyn_cast<AbstractFunctionDecl>(calledValue)) {
+          if (FD->getAttrs().hasAttribute<DiscardableResultAttr>()) {
+            isDiscardable = true;
+          }
+        }
+      }
+    }
+
+    if (!isDiscardable) {
+      DE.diagnose(E->getLoc(), diag::expression_unused_function)
+          .highlight(E->getSourceRange());
+      return;
+    }
+  }
+
+  // If the result of this expression is either "structurally uninhabited" or
+  // `Void`, (potentially wrapped in optionals) then it is safe to ignore.
+  if (isDiscardableType(valueE->getType()))
+    return;
+
+  // Complain about '#selector'.
+  if (auto *ObjCSE = dyn_cast<ObjCSelectorExpr>(valueE)) {
+    DE.diagnose(ObjCSE->getLoc(), diag::expression_unused_selector_result)
+        .highlight(E->getSourceRange());
+    return;
+  }
+
+  // Complain about '#keyPath'.
+  if (isa<KeyPathExpr>(valueE)) {
+    DE.diagnose(valueE->getLoc(), diag::expression_unused_keypath_result)
+        .highlight(E->getSourceRange());
+    return;
+  }
+
+  // Always complain about 'try?'.
+  if (auto *OTE = dyn_cast<OptionalTryExpr>(valueE)) {
+    DE.diagnose(OTE->getTryLoc(), diag::expression_unused_optional_try)
+        .highlight(E->getSourceRange());
+    return;
+  }
+
+  if (auto *LE = dyn_cast<LiteralExpr>(valueE)) {
+    diagnoseIgnoredLiteral(Context, LE);
+    return;
+  }
+
+  // Check if we have a call to a function not marked with
+  // '@discardableResult'.
+  if (auto call = dyn_cast<ApplyExpr>(valueE)) {
+    // Dig through all levels of calls.
+    Expr *fn = call->getFn();
+    while (true) {
+      fn = fn->getSemanticsProvidingExpr();
+      if (auto applyFn = dyn_cast<ApplyExpr>(fn)) {
+        fn = applyFn->getFn();
+      } else if (auto FVE = dyn_cast<ForceValueExpr>(fn)) {
+        fn = FVE->getSubExpr();
+      } else if (auto dotSyntaxRef = dyn_cast<DotSyntaxBaseIgnoredExpr>(fn)) {
+        fn = dotSyntaxRef->getRHS();
+      } else if (auto fnConvExpr = dyn_cast<FunctionConversionExpr>(fn)) {
+        fn = fnConvExpr->getSubExpr();
+      } else {
+        break;
+      }
+    }
+
+    // Find the callee.
+    AbstractFunctionDecl *callee = nullptr;
+    if (auto declRef = dyn_cast<DeclRefExpr>(fn))
+      callee = dyn_cast<AbstractFunctionDecl>(declRef->getDecl());
+    else if (auto ctorRef = dyn_cast<OtherConstructorDeclRefExpr>(fn))
+      callee = ctorRef->getDecl();
+    else if (auto memberRef = dyn_cast<MemberRefExpr>(fn))
+      callee = dyn_cast<AbstractFunctionDecl>(memberRef->getMember().getDecl());
+    else if (auto dynMemberRef = dyn_cast<DynamicMemberRefExpr>(fn))
+      callee =
+          dyn_cast<AbstractFunctionDecl>(dynMemberRef->getMember().getDecl());
+
+    // If the callee is an unstructured Task factory, warn if the operation
+    // closure can throw a non-Never error warn about discarding the error.
+    if (callee && !call->isImplicit() && callee->isUnstructuredTaskFactory()) {
+      for (auto arg : *call->getArgs()) {
+        auto argTy = arg.getExpr()->getType();
+        if (!argTy)
+          continue;
+        auto *fnTy = argTy->getAs<AnyFunctionType>();
+        if (!fnTy || !fnTy->isThrowing())
+          continue;
+
+        // throws(Never) is fine to discard, don't warn. Bare `throws` has
+        // a null thrown-error type and always warns.
+        auto thrownError = fnTy->getThrownError();
+        if (thrownError && thrownError->isUninhabited())
+          continue;
+
+        DE.diagnose(fn->getLoc(),
+                    diag::expression_unused_throwing_unstructured_task, callee);
+        DE.diagnose(fn->getLoc(),
+                    diag::expression_unused_throwing_unstructured_task_silence);
+        return;
+      }
+    }
+
+    // If the callee explicitly allows its result to be ignored, then don't
+    // complain.
+    if (callee && callee->getAttrs().getAttribute<DiscardableResultAttr>())
+      return;
+
+    // Otherwise, complain.  Start with more specific diagnostics.
+
+    // Diagnose unused constructor calls.
+    if (isa_and_nonnull<ConstructorDecl>(callee) && !call->isImplicit()) {
+      DE.diagnose(fn->getLoc(), diag::expression_unused_init_result,
+                  callee->getDeclContext()->getDeclaredInterfaceType())
+          .highlight(call->getSourceRange());
+      return;
+    }
+
+    SourceRange SR1 = call->getSourceRange(), SR2;
+    if (auto *BO = dyn_cast<BinaryExpr>(call)) {
+      SR1 = BO->getLHS()->getSourceRange();
+      SR2 = BO->getRHS()->getSourceRange();
+    }
+
+    // Otherwise, produce a generic diagnostic.
+    if (callee) {
+      auto &ctx = callee->getASTContext();
+      if (callee->isImplicit()) {
+        // Translate calls to implicit functions to their user-facing names
+        if (callee->getBaseName() == ctx.Id_derived_enum_equals ||
+            callee->getBaseName() == ctx.Id_derived_struct_equals) {
+          DE.diagnose(fn->getLoc(),
+                      diag::expression_unused_result_operator_name,
+                      ctx.Id_EqualsOperator)
+              .highlight(SR1)
+              .highlight(SR2);
+          return;
+        }
+      }
+
+      auto diagID = diag::expression_unused_result_call;
+      if (callee->getName().isOperator())
+        diagID = diag::expression_unused_result_operator;
+
+      DE.diagnose(fn->getLoc(), diagID, callee).highlight(SR1).highlight(SR2);
+    } else
+      DE.diagnose(fn->getLoc(), diag::expression_unused_result_unknown,
+                  isa<ClosureExpr>(fn), Ty)
+          .highlight(SR1)
+          .highlight(SR2);
+
+    return;
+  }
+
+  // Produce a generic diagnostic.
+  DE.diagnose(valueE->getLoc(), diag::expression_unused_result, Ty)
+      .highlight(valueE->getSourceRange());
+}
 
 /// Diagnose recursive use of properties within their own accessors
 static void diagRecursivePropertyAccess(const Expr *E, const DeclContext *DC) {
@@ -1581,7 +2024,7 @@ static void diagRecursivePropertyAccess(const Expr *E, const DeclContext *DC) {
 
       if (auto *AE = dyn_cast<AssignExpr>(E)) {
         subExpr = AE->getDest();
-        
+
         // If we couldn't flatten this expression, don't explode.
         if (!subExpr)
           return Action::Continue(E);
@@ -1620,7 +2063,7 @@ static void diagRecursivePropertyAccess(const Expr *E, const DeclContext *DC) {
                                  Var->getName(), Accessor->isSetter());
             }
           }
-          
+
           // If this is a direct store in a "willSet", we reject this because
           // it is about to get overwritten.
           if (isStore &&
@@ -1638,7 +2081,7 @@ static void diagRecursivePropertyAccess(const Expr *E, const DeclContext *DC) {
         if (MRE->getMember().getDecl() == Var &&
             isa<DeclRefExpr>(MRE->getBase()) &&
             isImplicitSelfUse(MRE->getBase())) {
-          
+
           if (MRE->getAccessSemantics() == AccessSemantics::Ordinary) {
             bool shouldDiagnose = false;
             // Warn about any property access in the getter.
@@ -1748,23 +2191,34 @@ public:
       return false;
     }
 
-    // Require that the RHS of the `let self = self` condition
-    // refers to a variable defined in a capture list.
-    // This lets us reject invalid examples like:
-    //
-    //   var `self` = self ?? .somethingElse
-    //   guard let self = self else { return }
-    //   method() // <- implicit self is not allowed
-    //
-    // In 5.10, instead of this check, compiler was checking that RHS of the
-    // self binding is loaded from a mutable variable. This is incorrect, but
-    // before SE-0481 compiler was trying to maintain this behavior in Swift 5
-    // mode for source compatibility. After SE-0481 this does not work
-    // anymore, because even in Swift 5 mode `weak self` capture is not mutable.
-    // So we have to introduce a breaking change as part of the SE-0481, and use
-    // proper check for capture list even in Swift 5 mode.
-    //
-    return conditionalStmt->rebindsSelf(Ctx, /*requiresCaptureListRef*/ true);
+    if (Ctx.LangOpts.hasFeature(Feature::ImmutableWeakCaptures)) {
+      // Require that the RHS of the `let self = self` condition
+      // refers to a variable defined in a capture list.
+      // This lets us reject invalid examples like:
+      //
+      //   var `self` = self ?? .somethingElse
+      //   guard let self = self else { return }
+      //   method() // <- implicit self is not allowed
+      //
+      // In 5.10, instead of this check, compiler was checking that RHS of the
+      // self binding is loaded from a mutable variable. This is incorrect, but
+      // before immutable weak captures compiler was trying to maintain this
+      // behavior in Swift 5 mode for source compatibility. With immutable weak
+      // captures this does not work anymore, because even in Swift 5 mode there
+      // is no `LoadExpr` to use.
+      //
+      return conditionalStmt->rebindsSelf(Ctx, /*requiresCaptureListRef*/ true);
+    } else {
+      // Require `LoadExpr`s when validating the self binding.
+      // This lets us reject invalid examples like:
+      //
+      //   let `self` = self ?? .somethingElse
+      //   guard let self = self else { return }
+      //   method() // <- implicit self is not allowed
+      //
+      return conditionalStmt->rebindsSelf(Ctx, /*requiresCaptureListRef*/ false,
+                                          /*requireLoadExpr*/ true);
+    }
   }
 
   static bool
@@ -1842,7 +2296,7 @@ public:
 
     // Prior to Swift 6, use the old validation logic.
     auto &ctx = inClosure->getASTContext();
-    if (!ctx.isSwiftVersionAtLeast(6))
+    if (!ctx.isLanguageModeAtLeast(LanguageMode::v6))
       return selfDeclAllowsImplicitSelf510(DRE, ty, inClosure);
 
     return selfDeclAllowsImplicitSelf(DRE->getDecl(), ty, inClosure,
@@ -2192,6 +2646,12 @@ public:
       return false;
     }
 
+    // Escaping closures whose call consumes them are allowed to implicitly
+    // capture `self` because the call would break the cycle.
+    if (isCallConsuming(CE)) {
+      return false;
+    }
+
     if (auto autoclosure = dyn_cast<AutoClosureExpr>(CE)) {
       if (autoclosure->getThunkKind() == AutoClosureExpr::Kind::AsyncLet)
         return false;
@@ -2215,6 +2675,14 @@ public:
     return false;
   }
 
+  static bool isCallConsuming(const AbstractClosureExpr *ACE) {
+    if (auto funcTy = ACE->getType()->getAs<FunctionType>()) {
+      return funcTy->isCallConsuming();
+    }
+
+    return false;
+  }
+
   /// The closure that is a parent of this closure, if present
   static const ClosureExpr *parentClosure(const AbstractClosureExpr *closure) {
     auto parentContext = closure->getParent();
@@ -2227,7 +2695,7 @@ public:
 
   bool shouldRecordClosure(const AbstractClosureExpr *E) {
     // Record all closures in Swift 6 mode.
-    if (Ctx.isSwiftVersionAtLeast(6))
+    if (Ctx.isLanguageModeAtLeast(LanguageMode::v6))
       return true;
 
     // Only record closures requiring self qualification prior to Swift 6
@@ -2240,23 +2708,22 @@ public:
       SourceLoc loc, Expr *base, AbstractClosureExpr *closure,
       Diag<ArgTypes...> ID,
       typename detail::PassArgument<ArgTypes>::type... Args) {
-    std::optional<unsigned> warnUntilVersion;
+    std::optional<LanguageMode> languageModeForError;
     // Prior to Swift 6, we may need to downgrade to a warning for compatibility
     // with the 5.10 diagnostic behavior.
-    if (!Ctx.isSwiftVersionAtLeast(6) &&
+    if (!Ctx.isLanguageModeAtLeast(LanguageMode::v6) &&
         invalidImplicitSelfShouldOnlyWarn510(base, closure)) {
-      warnUntilVersion.emplace(6);
+      languageModeForError.emplace(LanguageMode::v6);
     }
     // Prior to the next language mode, downgrade to a warning if we're in a
     // macro to preserve compatibility with the Swift 6 diagnostic behavior
     // where we previously skipped diagnosing.
-    auto futureVersion = version::Version::getFutureMajorLanguageVersion();
-    if (!Ctx.isSwiftVersionAtLeast(futureVersion) && isInMacro())
-      warnUntilVersion.emplace(futureVersion);
+    if (!Ctx.isLanguageModeAtLeast(LanguageMode::future) && isInMacro())
+      languageModeForError.emplace(LanguageMode::future);
 
     auto diag = Ctx.Diags.diagnose(loc, ID, std::move(Args)...);
-    if (warnUntilVersion)
-      diag.warnUntilSwiftVersion(*warnUntilVersion);
+    if (languageModeForError)
+      diag.warnUntilLanguageMode(*languageModeForError);
 
     return diag;
   }
@@ -2315,7 +2782,8 @@ public:
 
     if (memberLoc.isValid()) {
       const AbstractClosureExpr *parentDisallowingImplicitSelf = nullptr;
-      if (Ctx.isSwiftVersionAtLeast(6) && selfDRE && selfDRE->getDecl()) {
+      if (Ctx.isLanguageModeAtLeast(LanguageMode::v6) && selfDRE &&
+          selfDRE->getDecl()) {
         parentDisallowingImplicitSelf = parentClosureDisallowingImplicitSelf(
             selfDRE->getDecl(), selfDRE->getType(), ACE);
       }
@@ -2504,8 +2972,9 @@ public:
     // insert 'self,'. If it wasn't a valid entry, then we will at least not
     // be introducing any new errors/warnings...
     const auto locAfterBracket = brackets.Start.getAdvancedLoc(1);
-    const auto nextAfterBracket = Lexer::getTokenAtLocation(
-        Ctx.SourceMgr, locAfterBracket, CommentRetentionMode::None);
+    const auto nextAfterBracket =
+        Lexer::getTokenAtLocation(Ctx.SourceMgr, locAfterBracket,
+                                  CommentRetentionMode::AttachToNextToken);
     if (nextAfterBracket.getLoc() != brackets.End)
       diag.fixItInsertAfter(brackets.Start, "self, ");
     else
@@ -2526,8 +2995,8 @@ public:
     // opening brace of the closure, we may need to pad the fix-it
     // with a space.
     const auto nextLoc = closureExpr->getLoc().getAdvancedLoc(1);
-    const auto next = Lexer::getTokenAtLocation(Ctx.SourceMgr, nextLoc,
-                                                CommentRetentionMode::None);
+    const auto next = Lexer::getTokenAtLocation(
+        Ctx.SourceMgr, nextLoc, CommentRetentionMode::AttachToNextToken);
     std::string trailing = next.getLoc() == nextLoc ? " " : "";
 
     diag.fixItInsertAfter(closureExpr->getLoc(), " [self] in" + trailing);
@@ -2589,8 +3058,312 @@ static void diagnoseImplicitSelfUseInClosure(const Expr *E,
       DC = DC->getParent();
     }
   }
-  
+
   const_cast<Expr *>(E)->walk(DiagnoseWalker(ctx, ACE));
+}
+
+// MARK: -
+
+/// Diagnose cases where weak/unowned capture list items rebind a value with
+/// strong reference ownership that is itself implicitly captured (i.e. not
+/// itself a capture list item) in an ancestor escaping closure. The purpose
+/// is to surface cases where the change in ownership may be accidental or
+/// otherwise subvert programmer intent.
+static void diagnoseImplicitWeakToStrongCapture(const Expr *E,
+                                                const DeclContext *DC) {
+  if (!E || isa<ErrorExpr>(E) || !E->getType())
+    return;
+
+  class ImplicitWeakToStrongCaptureWalker : public BaseDiagnosticWalker {
+    ASTContext &Ctx;
+
+  public:
+    ImplicitWeakToStrongCaptureWalker(ASTContext &ctx) : Ctx(ctx) {}
+
+    /// Stack for tracking the current (escaping) closure expression.
+    llvm::SmallSetVector<AbstractClosureExpr *, 8> EscapingClosureStack;
+
+    /// Strong capture item Decls from escaping closures.
+    llvm::SmallSetVector<ValueDecl *, 8> EscapingStrongCaptureDecls;
+
+    static ReferenceOwnership getDeclOwnership(const Decl *D) {
+      if (auto attr = D->getAttrs().getAttribute<ReferenceOwnershipAttr>()) {
+        return attr->get();
+      }
+      // Default to strong if unspecified
+      return ReferenceOwnership::Strong;
+    }
+
+    static bool isLessThanStrongOwnership(const ReferenceOwnership ownership) {
+      return isLessStrongThan(ownership, ReferenceOwnership::Strong);
+    }
+
+    static bool isEscapingClosure(const AbstractClosureExpr *ACE) {
+      return !ACE->getType()->isNoEscape();
+    }
+
+    // We're looking for captures like [weak a], [unowned b] here,
+    // where the bound Decl has strong ownership. We'll also keep
+    // track of capture list items formed for escaping closures.
+    void recordOrDiagnoseDeclIfNeeded(Decl *D) {
+
+      // We only care about pattern bindings
+      if (!isa<PatternBindingDecl>(D))
+        return;
+
+      auto PBD = cast<PatternBindingDecl>(D);
+
+      // We only handle (explicit) single variable bindings currently
+      auto VD = PBD->getSingleVar();
+      if (!VD || PBD->isImplicit())
+        return;
+
+      // If this Decl isn't part of a capture list, ignore it
+      if (!VD->isCaptureList())
+        return;
+
+      // We're only concerned with escaping closures
+      auto ACE = VD->getParentCaptureList()->getClosureBody();
+      if (!ACE || !isEscapingClosure(ACE))
+        return;
+
+      // If the capture item Decl has strong ownership, remember it for later
+      if (getDeclOwnership(VD) == ReferenceOwnership::Strong) {
+        EscapingStrongCaptureDecls.insert(VD);
+        return;
+      }
+
+      // If there's no ancestor escaping closure, no need to do anything
+      // further since we won't diagnose in such cases.
+      if (EscapingClosureStack.empty())
+        return;
+
+      // Get the initialization expression
+      auto itemInit = PBD->getInit(0);
+      if (!itemInit)
+        return;
+
+      VarDecl *referentVarDecl =
+          dyn_cast_or_null<VarDecl>(itemInit->getReferencedDecl().getDecl());
+
+      // If we didn't find a referenced Decl for some reason, or it doesn't
+      // have strong ownership, there's nothing to diagnose.
+      if (!referentVarDecl ||
+          isLessThanStrongOwnership(getDeclOwnership(referentVarDecl)))
+        return;
+
+      // As a policy choice, don't diagnose if the capture is explicitly
+      // assigned within the capture list item. E.g. we will treat things like
+      //
+      // { [weak self = self] in }
+      //
+      // as an indication that the programmer is aware of any consequences of
+      // the ownership change.
+      if (PBD->getEqualLoc(0).isValid())
+        return;
+
+      diagnoseCaptureIfNeeded(VD, referentVarDecl);
+    }
+
+    /// Diagnose the capture list binding `itemDecl` that refers to
+    /// `itemReferent` if appropriate.
+    ///
+    /// \param itemDecl The capture list item decl that may need to be
+    /// diagnosed. This must have less than strong `ReferenceOwnership`.
+    /// \param itemReferent The referent to which the capture list
+    /// item refers.
+    void diagnoseCaptureIfNeeded(VarDecl *itemDecl, VarDecl *itemReferent) {
+      // If an escaping closure contains the 'weakified' referent, as an
+      // explicit strong capture list item then we don't need to diagnose
+      // anything. We rely on the AST walk visiting ancestor DCs before
+      // their children here. i.e. we don't want to diagnose cases like:
+      //
+      //  outer { [self] in
+      //    inner { [weak self] in ... }
+      //  }
+      if (EscapingStrongCaptureDecls.contains(itemReferent))
+        return;
+
+      // Walk up the DC hierarchy to see if we find an escaping closure that
+      // sits between the capture item and its re-bound Decl. We look for the
+      // outermost such closure for reporting purposes.
+      DeclContext *currentDC = itemDecl->getDeclContext();
+      DeclContext *itemReferentDC = itemReferent->getDeclContext();
+      std::optional<ClosureExpr *> outermostCapturingClosure;
+
+      ASSERT(!EscapingClosureStack.empty()); // should have bailed earlier
+      while (currentDC && currentDC != itemReferentDC) {
+        SWIFT_DEFER { currentDC = currentDC->getParent(); };
+
+        if (isa<ClosureExpr>(currentDC)) {
+          ClosureExpr *CE = cast<ClosureExpr>(currentDC);
+          if (EscapingClosureStack.contains(CE))
+            outermostCapturingClosure = CE;
+        }
+      }
+
+      // No outer capturing closure found, so don't diagnose
+      if (!outermostCapturingClosure)
+        return;
+
+      const auto itemDeclOwnership = getDeclOwnership(itemDecl);
+      ASSERT(isLessThanStrongOwnership(itemDeclOwnership));
+
+      // We found something to diagnose.
+      Ctx.Diags.diagnose(itemDecl->getLoc(),
+                         diag::implicit_weak_to_strong_capture,
+                         itemDeclOwnership, itemDecl);
+
+      const auto initialCaptureLoc =
+          outermostCapturingClosure.value()->getLoc();
+
+      // Point to the implicit capture location
+      Ctx.Diags.diagnose(initialCaptureLoc,
+                         diag::implicit_weak_to_strong_capture_loc,
+                         itemReferent);
+
+      // Suggest adding a capture list item there
+      // FIXME: this should have a fixit
+      Ctx.Diags.diagnose(
+          initialCaptureLoc,
+          diag::implicit_weak_to_strong_capture_add_capture_list_item,
+          itemReferent);
+
+      // Suggest a fixit to silence the diagnostic by adding an assignment in
+      // the capture list item. i.e. turning:
+      //  `{ [weak xyz] in ...}`
+      //  into
+      //  `{ [weak xyz = xyz] in ... }`
+      Ctx.Diags
+          .diagnose(itemDecl->getLoc(),
+                    diag::implicit_weak_to_strong_capture_assign_to_silence)
+          .fixItInsertAfter(itemDecl->getLoc(),
+                            (" = " + itemDecl->getNameStr()).str());
+    }
+
+    // MARK: ASTWalker
+
+    PreWalkResult<Expr *> walkToExprPre(Expr *E) override {
+      if (!E || isa<ErrorExpr>(E) || !E->getType())
+        return Action::SkipNode(E);
+
+      if (auto CE = dyn_cast<ClosureExpr>(E))
+        if (isEscapingClosure(CE)) {
+          EscapingClosureStack.insert(CE);
+        }
+
+      return Action::Continue(E);
+    }
+
+    PostWalkResult<Expr *> walkToExprPost(Expr *E) override {
+      if (auto CE = dyn_cast<ClosureExpr>(E))
+        if (isEscapingClosure(CE)) {
+          ASSERT(!EscapingClosureStack.empty());
+          EscapingClosureStack.pop_back();
+        }
+
+      return Action::Continue(E);
+    }
+
+    PreWalkAction walkToDeclPre(Decl *D) override {
+      // Check for capture list entries to record info about them
+      recordOrDiagnoseDeclIfNeeded(D);
+      return Action::Continue();
+    }
+  };
+
+  ImplicitWeakToStrongCaptureWalker Walker(DC->getASTContext());
+  const_cast<Expr *>(E)->walk(Walker);
+}
+
+/// Diagnose cases where a `sending` capture is associated with a
+/// non-at-most-once closure.
+static void diagnoseInvalidSendingCaptureDeclarations(const Expr *E,
+                                                      const DeclContext *DC) {
+  if (!E || isa<ErrorExpr>(E) || !E->getType())
+    return;
+
+  class CaptureWalker : public BaseDiagnosticWalker {
+    ASTContext &Ctx;
+
+  public:
+    CaptureWalker(ASTContext &ctx) : Ctx(ctx) {}
+
+    PreWalkResult<Expr *> walkToExprPre(Expr *E) override {
+      if (auto *captureList = dyn_cast<CaptureListExpr>(E)) {
+        for (const auto &capture : captureList->getCaptureList()) {
+          auto *V = capture.getVar();
+          if (!V->isSendingCapture())
+            continue;
+
+          if (!Ctx.LangOpts.hasFeature(Feature::OnceFunctions)) {
+            Ctx.Diags.diagnose(
+                V->getLoc(),
+                diag::sending_capture_requires_experimental_feature);
+            return Action::Stop();
+          }
+
+          if (!captureList->getClosureBody()->isCallConsuming()) {
+            Ctx.Diags.diagnose(
+                V->getLoc(), diag::sending_capture_decl_requires_once_closure);
+            V->setInvalid();
+            continue;
+          }
+        }
+      }
+
+      return Action::Continue(E);
+    }
+  };
+
+  CaptureWalker W(DC->getASTContext());
+  const_cast<Expr *>(E)->walk(W);
+}
+
+/// A closure owns its capture list entries, and destroying a closure destroys
+/// what it owns. So a closure that can be destroyed without running can't own
+/// a value that can't be destroyed implicitly.
+static void diagnoseNondeinitableCaptureListEntries(const Expr *E,
+                                                    const DeclContext *DC) {
+  if (!E || isa<ErrorExpr>(E) || !E->getType())
+    return;
+
+  class CaptureWalker : public BaseDiagnosticWalker {
+    ASTContext &Ctx;
+
+  public:
+    CaptureWalker(ASTContext &ctx) : Ctx(ctx) {}
+
+    PreWalkResult<Expr *> walkToExprPre(Expr *E) override {
+      auto *captureList = dyn_cast<CaptureListExpr>(E);
+      if (!captureList)
+        return Action::Continue(E);
+
+      auto closureType = captureList->getClosureBody()->getType();
+      if (!closureType || closureType->hasError() ||
+          !closureType->isDeinitable())
+        return Action::Continue(E);
+
+      for (const auto &capture : captureList->getCaptureList()) {
+        auto *V = capture.getVar();
+        if (V->isInvalid())
+          continue;
+
+        auto type = V->getTypeInContext();
+        if (type->hasError() || type->isDeinitable())
+          continue;
+
+        Ctx.Diags.diagnose(V->getLoc(),
+                           diag::deinitable_closure_nondeinitable_capture,
+                           /*captureList=*/1, V, type);
+      }
+
+      return Action::Continue(E);
+    }
+  };
+
+  CaptureWalker W(DC->getASTContext());
+  const_cast<Expr *>(E)->walk(W);
 }
 
 bool TypeChecker::getDefaultGenericArgumentsString(
@@ -2632,7 +3405,7 @@ bool TypeChecker::getDefaultGenericArgumentsString(
   llvm::interleave(typeDecl->getInnermostGenericParamTypes(),
                    printGenericParamSummary,
                    [&] { genericParamText << ", "; });
-  
+
   genericParamText << ">";
   return true;
 }
@@ -2681,20 +3454,24 @@ bool swift::diagnoseArgumentLabelError(ASTContext &ctx,
 
     if (!oldName.has_value() && newName.has_value()) {
       ++numMissing;
-      missingBuffer += newName->str();
+      missingBuffer += identifierEscapingIfNeeded(
+          newName->str(), PrintNameContext::FunctionParameterExternal);
       missingBuffer += ':';
     } else if (oldName.has_value() && !newName.has_value()) {
       ++numExtra;
-      extraBuffer += oldName->str();
+      extraBuffer += identifierEscapingIfNeeded(
+          oldName->str(), PrintNameContext::FunctionParameterExternal);
       extraBuffer += ':';
     } else if (oldName->empty()) {
       // In the cases from here onwards oldValue and newValue are not null
       ++numMissing;
-      missingBuffer += newName->str();
+      missingBuffer += identifierEscapingIfNeeded(
+          newName->str(), PrintNameContext::FunctionParameterExternal);
       missingBuffer += ":";
     } else if (newName->empty()) {
       ++numExtra;
-      extraBuffer += oldName->str();
+      extraBuffer += identifierEscapingIfNeeded(
+          oldName->str(), PrintNameContext::FunctionParameterExternal);
       extraBuffer += ':';
     } else {
       ++numWrong;
@@ -2718,7 +3495,8 @@ bool swift::diagnoseArgumentLabelError(ASTContext &ctx,
         if (haveName.empty())
           haveBuffer += '_';
         else
-          haveBuffer += haveName.str();
+          haveBuffer += identifierEscapingIfNeeded(
+              haveName.str(), PrintNameContext::FunctionParameterExternal);
         haveBuffer += ':';
       }
 
@@ -2726,7 +3504,8 @@ bool swift::diagnoseArgumentLabelError(ASTContext &ctx,
         if (expected.empty())
           expectedBuffer += '_';
         else
-          expectedBuffer += expected.str();
+          expectedBuffer += identifierEscapingIfNeeded(
+              expected.str(), PrintNameContext::FunctionParameterExternal);
         expectedBuffer += ':';
       }
 
@@ -2776,13 +3555,9 @@ bool swift::diagnoseArgumentLabelError(ASTContext &ctx,
       continue;
     }
 
-    bool newNameIsReserved = !canBeArgumentLabel(newName.str());
     llvm::SmallString<16> newStr;
-    if (newNameIsReserved)
-      newStr += "`";
-    newStr += newName.str();
-    if (newNameIsReserved)
-      newStr += "`";
+    newStr = identifierEscapingIfNeeded(
+        newName.str(), PrintNameContext::FunctionParameterExternal);
 
     // If the argument was previously unlabeled, insert the new label. Note that
     // we don't do this for labeled trailing closures as they write unlabeled
@@ -3112,11 +3887,11 @@ static bool fixItOverrideDeclarationTypesImpl(
       });
     }
     if (auto *method = dyn_cast<FuncDecl>(decl)) {
-      auto resultType = method->mapTypeIntoContext(
+      auto resultType = method->mapTypeIntoEnvironment(
           method->getResultInterfaceType());
 
       auto *baseMethod = cast<FuncDecl>(base);
-      auto baseResultType = baseMethod->mapTypeIntoContext(
+      auto baseResultType = baseMethod->mapTypeIntoEnvironment(
           baseMethod->getResultInterfaceType());
 
       fixedAny |= checkType(resultType, ParamDecl::Specifier::Default,
@@ -3139,8 +3914,8 @@ static bool fixItOverrideDeclarationTypesImpl(
     }
 
     auto resultType =
-        subscript->mapTypeIntoContext(subscript->getElementInterfaceType());
-    auto baseResultType = baseSubscript->mapTypeIntoContext(
+        subscript->mapTypeIntoEnvironment(subscript->getElementInterfaceType());
+    auto baseResultType = baseSubscript->mapTypeIntoEnvironment(
         baseSubscript->getElementInterfaceType());
     fixedAny |= checkType(resultType, ParamDecl::Specifier::Default,
                           baseResultType, ParamDecl::Specifier::Default,
@@ -3172,7 +3947,7 @@ bool swift::computeFixitsForOverriddenDeclaration(
 }
 
 //===----------------------------------------------------------------------===//
-// Per func/init diagnostics
+// MARK: Per func/init diagnostics
 //===----------------------------------------------------------------------===//
 
 namespace {
@@ -3189,10 +3964,10 @@ class VarDeclUsageChecker : public ASTWalker {
     RK_Defined     = 1,      ///< Whether it was ever defined in this scope.
     RK_Read        = 2,      ///< Whether it was ever read.
     RK_Written     = 4,      ///< Whether it was ever written or passed inout.
-    
+
     RK_CaptureList = 8       ///< Var is an entry in a capture list.
   };
-  
+
   /// These are all of the variables that we are tracking.  VarDecls get added
   /// to this when the declaration is seen.  We use a MapVector to keep the
   /// diagnostics emission in deterministic order.
@@ -3212,9 +3987,9 @@ class VarDeclUsageChecker : public ASTWalker {
 #ifndef NDEBUG
   llvm::SmallPtrSet<Expr*, 32> AllExprsSeen;
 #endif
-  
+
   bool sawError = false;
-  
+
   VarDeclUsageChecker(const VarDeclUsageChecker &) = delete;
   void operator=(const VarDeclUsageChecker &) = delete;
 
@@ -3250,18 +4025,18 @@ public:
     // If the variable is implicit, ignore it.
     if (VD->isImplicit() || VD->getLoc().isInvalid())
       return false;
-    
+
     // If the variable is computed, ignore it.
     if (!VD->hasStorage())
       return false;
-    
+
     // If the variable was invalid, ignore it and notice that the code is
     // malformed.
     if (VD->isInvalid()) {
       sawError = true;
       return false;
     }
-    
+
     // If the variable is already unnamed, ignore it.
     if (!VD->hasName() || VD->getName().str() == "_")
       return false;
@@ -3278,7 +4053,7 @@ public:
 
   void markBaseOfStorageUse(Expr *E, ConcreteDeclRef decl, unsigned flags);
   void markBaseOfStorageUse(Expr *E, bool isMutating);
-  
+
   void markStoredOrInOutExpr(Expr *E, unsigned Flags);
 
   MacroWalking getMacroWalkingBehavior() const override {
@@ -3339,9 +4114,9 @@ public:
       // If this is a TopLevelCodeDecl, scan for global variables
       auto *body = TLCD->getBody();
       for (auto node : body->getElements()) {
-        if (node.is<Decl *>()) {
+        if (isa<Decl *>(node)) {
           // Flag all variables in a PatternBindingDecl
-          Decl *D = node.get<Decl *>();
+          Decl *D = cast<Decl *>(node);
           auto *PBD = dyn_cast<PatternBindingDecl>(D);
           if (!PBD) continue;
           for (auto idx : range(PBD->getNumPatternEntries())) {
@@ -3349,9 +4124,9 @@ public:
               VarDecls[VD] = RK_Read|RK_Written|RK_Defined;
             });
           }
-        } else if (node.is<Stmt *>()) {
+        } else if (isa<Stmt *>(node)) {
           // Flag all variables in guard statements
-          Stmt *S = node.get<Stmt *>();
+          Stmt *S = cast<Stmt *>(node);
           auto *GS = dyn_cast<GuardStmt>(S);
           if (!GS) continue;
           for (StmtConditionElement SCE : GS->getCond()) {
@@ -3387,7 +4162,7 @@ public:
         }
       }
     }
-    
+
     // A fallthrough dest case's bound variable means the source case's
     // var of the same name is read.
     if (auto *fallthroughStmt = dyn_cast<FallthroughStmt>(S)) {
@@ -3395,7 +4170,7 @@ public:
         SmallVector<VarDecl *, 4> sourceVars;
         auto sourcePattern = sourceCase->getCaseLabelItems()[0].getPattern();
         sourcePattern->collectVariables(sourceVars);
-        
+
         auto destCase = fallthroughStmt->getFallthroughDest();
         auto destPattern = destCase->getCaseLabelItems()[0].getPattern();
         destPattern->forEachVariable([&](VarDecl *V) {
@@ -3413,7 +4188,7 @@ public:
 
     // Make sure that we setup our case body variables.
     if (auto *caseStmt = dyn_cast<CaseStmt>(S)) {
-      for (auto *vd : caseStmt->getCaseBodyVariablesOrEmptyArray()) {
+      for (auto *vd : caseStmt->getCaseBodyVariables()) {
         VarDecls[vd] |= RK_Defined;
       }
     }
@@ -3421,12 +4196,11 @@ public:
     return Action::Continue(S);
   }
 };
-  
+
 /// An AST walker that determines the underlying type of an opaque return decl
 /// from its associated function body.
 class OpaqueUnderlyingTypeChecker : public ASTWalker {
   using Candidate = std::tuple<Expr *, SubstitutionMap, /*isUnique=*/bool>;
-  using AvailabilityContext = IfStmt *;
 
   ASTContext &Ctx;
   AbstractFunctionDecl *Implementation;
@@ -3436,16 +4210,16 @@ class OpaqueUnderlyingTypeChecker : public ASTWalker {
   /// A set of all candidates with unique signatures.
   SmallPtrSet<const void *, 4> UniqueSignatures;
 
-  /// Represents a current availability context. `nullptr` means that
-  /// there are no restrictions.
-  AvailabilityContext CurrentAvailability = nullptr;
+  /// The active `IfStmt` that restricts availability. `nullptr` means that
+  /// there are is no restriction.
+  IfStmt *CurrentIfStmt = nullptr;
 
   /// All of the candidates together with their availability.
   ///
   /// If a candidate is found in non-`if #available` context or
   /// `if #available` has other dynamic conditions, it covers 'all'
   /// versions and the context is set to `nullptr`.
-  SmallVector<std::pair<AvailabilityContext, Candidate>, 4> Candidates;
+  SmallVector<std::pair<IfStmt *, Candidate>, 4> Candidates;
 
   bool HasInvalidReturn = false;
 
@@ -3476,7 +4250,7 @@ public:
       if (Body->getNumElements() > 1) {
         auto element = Body->getLastElement();
         // Let's see if the last statement would make for a valid return value.
-        if (auto expr = element.dyn_cast<Expr *>()) {
+        if (auto expr = dyn_cast<Expr *>(element)) {
           auto exprType = expr->getType();
           // Function body might not be valid and we cannot reply on
           // \c typeCheckStmt here to propagate HadError because its
@@ -3531,14 +4305,40 @@ public:
       return;
     }
 
+    // Diagnose unsupported availability domains.
+    // FIXME: [availability] Support custom domains.
+    bool anyUnsupportedDomain = false;
+    for (const auto &entry : Candidates) {
+      IfStmt *stmt = entry.first;
+      if (!stmt) continue;
+
+      for (const auto &elt : stmt->getCond()) {
+        if (elt.getKind() != StmtConditionElement::CK_Availability)
+          continue;
+
+        auto poundAvailable = elt.getAvailability();
+        if (auto query = poundAvailable->getAvailabilityQuery()) {
+          if (query->getDomain().isCustom()) {
+            Ctx.Diags.diagnose(poundAvailable->getStartLoc(),
+                               diag::opaque_type_unsupported_availability,
+                               query->getDomain());
+            anyUnsupportedDomain = true;
+          }
+        }
+      }
+    }
+
+    if (anyUnsupportedDomain)
+      return;
+
     SmallVector<Candidate, 4> universallyUniqueCandidates;
 
     for (const auto &entry : Candidates) {
-      AvailabilityContext availability = entry.first;
+      IfStmt *stmt = entry.first;
       const auto &candidate = entry.second;
 
       // Unique candidate without availability context.
-      if (!availability && std::get<2>(candidate))
+      if (!stmt && std::get<2>(candidate))
         universallyUniqueCandidates.push_back(candidate);
     }
 
@@ -3608,85 +4408,57 @@ public:
     }
   }
 
-  bool isSelfReferencing(const Candidate &candidate) {
-    auto substitutions = std::get<1>(candidate);
-
-    // The underlying type can't be defined recursively
-    // in terms of the opaque type itself.
-    auto opaqueTypeInContext = Implementation->mapTypeIntoContext(
-        OpaqueDecl->getDeclaredInterfaceType());
-    for (auto genericParam : OpaqueDecl->getOpaqueGenericParams()) {
-      auto underlyingType = Type(genericParam).subst(substitutions);
-      auto isSelfReferencing = underlyingType.findIf(
-          [&](Type t) -> bool { return t->isEqual(opaqueTypeInContext); });
-
-      if (isSelfReferencing) {
-        Ctx.Diags.diagnose(std::get<0>(candidate)->getLoc(),
-                           diag::opaque_type_self_referential_underlying_type,
-                           underlyingType);
-        return true;
-      }
-    }
-
-    return false;
-  }
-
   // A single unique underlying substitution.
   void finalizeUnique(const Candidate &candidate) {
     // If we have one successful candidate, then save it as the underlying
     // substitutions of the opaque decl.
     OpaqueDecl->setUniqueUnderlyingTypeSubstitutions(
-        std::get<1>(candidate).mapReplacementTypesOutOfContext());
+        std::get<1>(candidate).mapReplacementTypesOutOfEnvironment());
   }
 
   // There is no clear winner here since there are candidates within
   // limited availability contexts.
   void finalizeOpaque(const Candidate &universallyAvailable) {
-    using AvailabilityCondition = OpaqueTypeDecl::AvailabilityCondition;
-
     SmallVector<OpaqueTypeDecl::ConditionallyAvailableSubstitutions *, 4>
         conditionalSubstitutions;
     SubstitutionMap universalSubstMap = std::get<1>(universallyAvailable);
 
     for (const auto &entry : Candidates) {
-      auto availabilityContext = entry.first;
+      auto stmt = entry.first;
       const auto &candidate = entry.second;
 
-      if (!availabilityContext)
+      if (!stmt)
         continue;
 
       unsigned neverAvailableCount = 0, alwaysAvailableCount = 0;
-      SmallVector<AvailabilityCondition, 4> conditions;
+      SmallVector<AvailabilityQuery, 4> queries;
 
-      for (const auto &elt : availabilityContext->getCond()) {
-        auto condition = elt.getAvailability();
+      for (const auto &elt : stmt->getCond()) {
+        auto availabilityQuery = elt.getAvailability()->getAvailabilityQuery();
 
-        auto availabilityRange = condition->getAvailableRange();
-
-        // Type checking did not set a range for this query (it may be invalid).
+        // Type checking did not populate this query (it may be invalid).
         // Treat the condition as if it were always true.
-        if (!availabilityRange.has_value()) {
+        if (!availabilityQuery) {
           alwaysAvailableCount++;
           continue;
         }
 
-        // If there is no lower endpoint it means that the condition has no
-        // OS version specification that matches the target platform.
-        // FIXME: [availability] Handle empty ranges (never available).
-        if (!availabilityRange->hasLowerEndpoint()) {
-          // An inactive #unavailable condition trivially evaluates to false.
-          if (condition->isUnavailability()) {
+        // If the query result is constant, then the corresponding type is
+        // either always available or never available at runtime.
+        if (auto constantResult = availabilityQuery->getConstantResult()) {
+          if (*constantResult) {
+            alwaysAvailableCount++;
+          } else {
             neverAvailableCount++;
-            continue;
           }
-
-          // An inactive #available condition trivially evaluates to true.
-          alwaysAvailableCount++;
           continue;
         }
 
-        conditions.push_back(
-            {*availabilityRange, condition->isUnavailability()});
+        // FIXME: [availability] Add support for custom domains.
+        auto domain = availabilityQuery->getDomain();
+        ASSERT(domain.isPlatform());
+
+        queries.push_back(*availabilityQuery);
       }
 
       // If there were any conditions that were always false, then this
@@ -3697,24 +4469,24 @@ public:
       // If all the conditions were trivially true, then this candidate is
       // effectively a universally available candidate and the rest of the
       // candidates should be ignored since they are unreachable.
-      if (alwaysAvailableCount == availabilityContext->getCond().size()) {
+      if (alwaysAvailableCount == stmt->getCond().size()) {
         universalSubstMap = std::get<1>(candidate);
         break;
       }
 
-      ASSERT(conditions.size() > 0);
+      ASSERT(queries.size() > 0);
 
       conditionalSubstitutions.push_back(
           OpaqueTypeDecl::ConditionallyAvailableSubstitutions::get(
-              Ctx, conditions,
-              std::get<1>(candidate).mapReplacementTypesOutOfContext()));
+              Ctx, queries,
+              std::get<1>(candidate).mapReplacementTypesOutOfEnvironment()));
     }
 
     // Add universally available choice as the last one.
     conditionalSubstitutions.push_back(
         OpaqueTypeDecl::ConditionallyAvailableSubstitutions::get(
-            Ctx, {{VersionRange::all(), /*unavailable=*/false}},
-            universalSubstMap.mapReplacementTypesOutOfContext()));
+            Ctx, {AvailabilityQuery::universallyConstant(true)},
+            universalSubstMap.mapReplacementTypesOutOfEnvironment()));
 
     OpaqueDecl->setConditionallyAvailableSubstitutions(
         conditionalSubstitutions);
@@ -3734,11 +4506,6 @@ public:
       auto candidate =
           std::make_tuple(underlyingToOpaque->getSubExpr(), subMap, isUnique);
 
-      if (isSelfReferencing(candidate)) {
-        HasInvalidReturn = true;
-        return Action::Stop();
-      }
-
       if (subMap.getRecursiveProperties().hasDynamicSelf()) {
         Ctx.Diags.diagnose(E->getLoc(),
                            diag::opaque_type_cannot_contain_dynamic_self);
@@ -3746,7 +4513,7 @@ public:
         return Action::Stop();
       }
 
-      Candidates.push_back({CurrentAvailability, candidate});
+      Candidates.push_back({CurrentIfStmt, candidate});
       return Action::SkipNode(E);
     }
 
@@ -3758,7 +4525,7 @@ public:
       if (Parent.getAsStmt() != Body) {
         // If this is not a top-level `if`, let's drop
         // contextual information that has been set previously.
-        CurrentAvailability = nullptr;
+        CurrentIfStmt = nullptr;
         return Action::Continue(S);
       }
 
@@ -3785,8 +4552,8 @@ public:
             // Note that we are about to walk into a return statement
             // that is located in a `if #available` without any other
             // conditions.
-            llvm::SaveAndRestore<AvailabilityContext> context(
-                CurrentAvailability, If);
+            llvm::SaveAndRestore<IfStmt *> context(
+                CurrentIfStmt, If);
 
             Return->getResult()->walk(*this);
           }
@@ -3809,71 +4576,6 @@ public:
         // a type or type has an error, checking opaque types is going
         // to produce incorrect diagnostics.
         HasInvalidReturn |= resultTy.isNull() || resultTy->hasError();
-      }
-    }
-
-    return Action::Continue(S);
-  }
-
-  // Don't descend into nested decls.
-  PreWalkAction walkToDeclPre(Decl *D) override {
-    return Action::SkipNode();
-  }
-};
-
-class ReturnTypePlaceholderReplacer : public ASTWalker {
-  FuncDecl *Implementation;
-  BraceStmt *Body;
-  SmallVector<Type, 4> Candidates;
-
-  bool HasInvalidReturn = false;
-
-public:
-  ReturnTypePlaceholderReplacer(FuncDecl *Implementation, BraceStmt *Body)
-      : Implementation(Implementation), Body(Body) {}
-
-  void check() {
-    auto *resultRepr = Implementation->getResultTypeRepr();
-    if (!resultRepr) {
-      return;
-    }
-
-    Implementation->getASTContext()
-        .Diags
-        .diagnose(resultRepr->getLoc(),
-                  diag::placeholder_type_not_allowed_in_return_type)
-        .highlight(resultRepr->getSourceRange());
-
-    Body->walk(*this);
-
-    // If given function has any invalid returns in the body
-    // let's not try to validate the types, since it wouldn't
-    // be accurate.
-    if (HasInvalidReturn)
-      return;
-
-    auto writtenType = Implementation->getResultInterfaceType();
-    llvm::SmallPtrSet<TypeBase *, 8> seenTypes;
-    for (auto candidate : Candidates) {
-      if (!seenTypes.insert(candidate.getPointer()).second) {
-        continue;
-      }
-      TypeChecker::notePlaceholderReplacementTypes(writtenType, candidate);
-    }
-  }
-
-  MacroWalking getMacroWalkingBehavior() const override {
-    return MacroWalking::ArgumentsAndExpansion;
-  }
-
-  PreWalkResult<Expr *> walkToExprPre(Expr *E) override { return Action::Continue(E); }
-
-  PreWalkResult<Stmt *> walkToStmtPre(Stmt *S) override {
-    if (auto *RS = dyn_cast<ReturnStmt>(S)) {
-      if (RS->hasResult()) {
-        auto resultTy = RS->getResult()->getType();
-        HasInvalidReturn |= resultTy.isNull() || resultTy->hasError();
-        Candidates.push_back(resultTy);
       }
     }
 
@@ -3967,14 +4669,9 @@ VarDeclUsageChecker::~VarDeclUsageChecker() {
     if (!(access & RK_Defined))
       continue;
 
-    if (auto *caseStmt =
-            dyn_cast_or_null<CaseStmt>(var->getRecursiveParentPatternStmt())) {
-      // Only diagnose VarDecls from the first CaseLabelItem in CaseStmts, as
-      // the remaining items must match it anyway.
-      auto caseItems = caseStmt->getCaseLabelItems();
-      assert(!caseItems.empty() &&
-             "If we have any case stmt var decls, we should have a case item");
-      if (!caseItems.front().getPattern()->containsVarDecl(var))
+    if (isa_and_nonnull<CaseStmt>(var->getRecursiveParentPatternStmt())) {
+      // Only diagnose for the parent-most VarDecl.
+      if (var->getParentVarDecl())
         continue;
 
       auto *childVar = var->getCorrespondingCaseBodyVariable().get();
@@ -4012,7 +4709,15 @@ VarDeclUsageChecker::~VarDeclUsageChecker() {
       isWrittenLet = (access & RK_Written) != 0;
       access &= ~RK_Written;
     }
-    
+
+    // If this variable has WeakStorageType, then it can be mutated in ways we
+    // don't know.
+    if (var->getInterfaceType()->is<WeakStorageType>() &&
+        (access & RK_CaptureList) &&
+        !DC->getASTContext().LangOpts.hasFeature(
+            Feature::ImmutableWeakCaptures))
+      access |= RK_Written;
+
     // Diagnose variables that were never used (other than their
     // initialization).
     //
@@ -4028,7 +4733,7 @@ VarDeclUsageChecker::~VarDeclUsageChecker() {
                        var->getName());
         continue;
       }
-      
+
       // If the source of the VarDecl is a trivial PatternBinding with only a
       // single binding, rewrite the whole thing into an assignment.
       //    let x = foo()
@@ -4151,7 +4856,7 @@ VarDeclUsageChecker::~VarDeclUsageChecker() {
           continue;
         }
       }
-      
+
       // Otherwise, this is something more complex, perhaps
       //    let (a,b) = foo()
       if (isUsedInInactive(var))
@@ -4170,11 +4875,12 @@ VarDeclUsageChecker::~VarDeclUsageChecker() {
       }
       continue;
     }
-    
+
     // If this is a mutable 'var', and it was never written to, suggest
-    // upgrading to 'let'.
-    if (var->getIntroducer() == VarDecl::Introducer::Var
-        && (access & RK_Written) == 0 &&
+    // upgrading to 'let'. A 'var' that holds a non-escaping function is
+    // already diagnosed, with the same fix-it.
+    if (var->getIntroducer() == VarDecl::Introducer::Var &&
+        (access & RK_Written) == 0 && !var->isNonEscapingFunction() &&
         // Don't warn if we have something like "let (x,y) = ..." and 'y' was
         // never mutated, but 'x' was.
         !isVarDeclPartOfPBDThatHadSomeMutation(var)) {
@@ -4182,6 +4888,8 @@ VarDeclUsageChecker::~VarDeclUsageChecker() {
 
       if (isUsedInInactive(var))
         continue;
+
+      bool isWeak = var->getInterfaceType()->is<WeakStorageType>();
 
       // If this is a parameter explicitly marked 'var', remove it.
       if (FixItLoc.isInvalid()) {
@@ -4193,10 +4901,14 @@ VarDeclUsageChecker::~VarDeclUsageChecker() {
           suggestCaseLet = isa<ForEachStmt>(stmt);
         }
         if (suggestCaseLet)
-          Diags.diagnose(var->getLoc(), diag::variable_tuple_elt_never_mutated,
+          Diags.diagnose(var->getLoc(),
+                         isWeak ? diag::weak_variable_tuple_elt_never_mutated
+                                : diag::variable_tuple_elt_never_mutated,
                          var->getName(), var->getNameStr());
         else
-          Diags.diagnose(var->getLoc(), diag::variable_never_mutated,
+          Diags.diagnose(var->getLoc(),
+                         isWeak ? diag::weak_variable_never_mutated
+                                : diag::variable_never_mutated,
                          var->getName(), true);
 
       }
@@ -4209,7 +4921,9 @@ VarDeclUsageChecker::~VarDeclUsageChecker() {
           suggestLet = !isa<ForEachStmt>(stmt);
         }
 
-        auto diag = Diags.diagnose(var->getLoc(), diag::variable_never_mutated,
+        auto diag = Diags.diagnose(var->getLoc(),
+                                   isWeak ? diag::weak_variable_never_mutated
+                                          : diag::variable_never_mutated,
                                    var->getName(), suggestLet);
 
         if (suggestLet)
@@ -4220,7 +4934,7 @@ VarDeclUsageChecker::~VarDeclUsageChecker() {
         continue;
       }
     }
-    
+
     // If this is a variable that was only written to, emit a warning.
     if ((access & RK_Read) == 0) {
       if (isUsedInInactive(var))
@@ -4295,22 +5009,22 @@ void VarDeclUsageChecker::markStoredOrInOutExpr(Expr *E, unsigned Flags) {
     sawError = true;
     return;
   }
-  
+
   // Ignore parens and other easy cases.
   E = E->getSemanticsProvidingExpr();
-  
+
   // If we found a decl that is being assigned to, then mark it.
   if (auto *DRE = dyn_cast<DeclRefExpr>(E)) {
     addMark(DRE->getDecl(), Flags);
     return;
   }
-  
+
   if (auto *TE = dyn_cast<TupleExpr>(E)) {
     for (auto &elt : TE->getElements())
       markStoredOrInOutExpr(elt, Flags);
     return;
   }
-  
+
   // If this is an assignment into a mutating subscript lvalue expr, then we
   // are mutating the base expression.  We also need to visit the index
   // expressions as loads though.
@@ -4320,7 +5034,7 @@ void VarDeclUsageChecker::markStoredOrInOutExpr(Expr *E, unsigned Flags) {
     markBaseOfStorageUse(SE->getBase(), SE->getDecl(), Flags);
     return;
   }
-  
+
   // Likewise for key path applications. An application of a WritableKeyPath
   // reads and writes its base; an application of a ReferenceWritableKeyPath
   // only reads its base; the other KeyPath types cannot be written at all.
@@ -4333,10 +5047,10 @@ void VarDeclUsageChecker::markStoredOrInOutExpr(Expr *E, unsigned Flags) {
     markBaseOfStorageUse(KPA->getBase(), isMutating);
     return;
   }
-  
+
   if (auto *ioe = dyn_cast<InOutExpr>(E))
     return markStoredOrInOutExpr(ioe->getSubExpr(), RK_Written|RK_Read);
-  
+
   if (auto *MRE = dyn_cast<MemberRefExpr>(E)) {
     markBaseOfStorageUse(MRE->getBase(), MRE->getMember(), Flags);
     return;
@@ -4344,7 +5058,7 @@ void VarDeclUsageChecker::markStoredOrInOutExpr(Expr *E, unsigned Flags) {
 
   if (auto *TEE = dyn_cast<TupleElementExpr>(E))
     return markStoredOrInOutExpr(TEE->getBase(), Flags);
-  
+
   if (auto *FVE = dyn_cast<ForceValueExpr>(E))
     return markStoredOrInOutExpr(FVE->getSubExpr(), Flags);
 
@@ -4415,19 +5129,19 @@ ASTWalker::PreWalkResult<Expr *> VarDeclUsageChecker::walkToExprPre(Expr *E) {
   // about.
   if (auto *assign = dyn_cast<AssignExpr>(E)) {
     markStoredOrInOutExpr(assign->getDest(), RK_Written);
-    
+
     // Don't walk into the LHS of the assignment, only the RHS.
     assign->getSrc()->walk(*this);
     return Action::SkipNode(E);
   }
-  
+
   // '&x' is a read and write of 'x'.
   if (auto *io = dyn_cast<InOutExpr>(E)) {
     markStoredOrInOutExpr(io->getSubExpr(), RK_Read|RK_Written);
     // Don't bother walking into this.
     return Action::SkipNode(E);
   }
-  
+
   // If we see an OpenExistentialExpr, remember the mapping for its OpaqueValue
   // and only walk the subexpr.
   if (auto *oee = dyn_cast<OpenExistentialExpr>(E)) {
@@ -4442,7 +5156,7 @@ ASTWalker::PreWalkResult<Expr *> VarDeclUsageChecker::walkToExprPre(Expr *E) {
       mapping->walk(*this);
     return Action::SkipNode(E);
   }
-  
+
   // If we saw an ErrorExpr, take note of this.
   if (isa<ErrorExpr>(E))
     sawError = true;
@@ -4486,13 +5200,6 @@ void swift::performAbstractFuncDeclDiagnostics(AbstractFunctionDecl *AFD) {
                           = accessor->getStorage()->getOpaqueResultTypeDecl()) {
         OpaqueUnderlyingTypeChecker(AFD, opaqueResultTy, body).check();
       }
-    }
-  } else if (auto *FD = dyn_cast<FuncDecl>(AFD)) {
-    auto resultIFaceTy = FD->getResultInterfaceType();
-    // If the result has a placeholder, we need to try to use the contextual
-    // type inferred in the body to replace it.
-    if (resultIFaceTy && resultIFaceTy->hasPlaceholder()) {
-      ReturnTypePlaceholderReplacer(FD, body).check();
     }
   }
 }
@@ -4698,7 +5405,7 @@ static void checkStmtConditionTrailingClosure(ASTContext &ctx, const Stmt *S) {
   } else if (auto SS = dyn_cast<SwitchStmt>(S)) {
     checkStmtConditionTrailingClosure(ctx, SS->getSubjectExpr());
   } else if (auto FES = dyn_cast<ForEachStmt>(S)) {
-    checkStmtConditionTrailingClosure(ctx, FES->getParsedSequence());
+    checkStmtConditionTrailingClosure(ctx, FES->getSequence());
     checkStmtConditionTrailingClosure(ctx, FES->getWhere());
   } else if (auto DCS = dyn_cast<DoCatchStmt>(S)) {
     for (auto CS : DCS->getCatches())
@@ -4976,10 +5683,12 @@ public:
           case AccessorKind::Address:
           case AccessorKind::MutableAddress:
           case AccessorKind::Read:
-          case AccessorKind::Read2:
+          case AccessorKind::YieldingBorrow:
           case AccessorKind::Modify:
-          case AccessorKind::Modify2:
+          case AccessorKind::YieldingMutate:
           case AccessorKind::Init:
+          case AccessorKind::Borrow:
+          case AccessorKind::Mutate:
             llvm_unreachable("cannot be @objc");
           }
         } else {
@@ -5087,7 +5796,7 @@ checkImplicitPromotionsInCondition(const StmtConditionElement &cond,
                                    ASTContext &ctx) {
   auto *p = cond.getPatternOrNull();
   if (!p) return;
-  
+
   if (auto *subExpr = isImplicitPromotionToOptional(cond.getInitializer())) {
     // If the subexpression was actually optional, then the pattern must be
     // checking for a type, which forced it to be promoted to a double optional
@@ -5117,7 +5826,7 @@ checkImplicitPromotionsInCondition(const StmtConditionElement &cond,
       ctx.Diags.diagnose(
           cond.getIntroducerLoc(),
           p->isImplicit()
-            ? diag::condition_optional_element_pattern_not_valid_type
+            ? diag::condition_binding_non_optional_type
             : diag::optional_element_pattern_not_valid_type,
          subExpr->getType())
             .highlight(subExpr->getSourceRange());
@@ -5128,6 +5837,113 @@ checkImplicitPromotionsInCondition(const StmtConditionElement &cond,
                        diag::optional_check_nonoptional,
                        subExpr->getType())
       .highlight(subExpr->getSourceRange());
+  }
+}
+
+/// Returns true if a useless availability query should be diagnosed in the given
+/// source file.
+static bool shouldDiagnoseUselessAvailabilityConditions(const SourceFile &sf) {
+  switch (sf.Kind) {
+  case SourceFileKind::MacroExpansion:
+  case SourceFileKind::SyntheticMacro:
+  case SourceFileKind::Interface:
+  case SourceFileKind::DefaultArgument:
+  case SourceFileKind::SIL:
+    return false;
+  case SourceFileKind::Library:
+  case SourceFileKind::Main:
+    return true;
+  }
+
+  llvm_unreachable("bad SourceFileKind");
+}
+
+/// Diagnoses an availability query that can never be false because an enclosing
+/// scope already guarantees the availability that it checks for.
+static void diagnoseUselessAvailabilityCondition(PoundAvailableInfo *info,
+                                                 DeclContext *DC) {
+  auto loc = info->getStartLoc();
+  auto *sf = DC->getParentModule()->getSourceFileContainingLocation(loc);
+  if (!sf)
+    return;
+
+  if (!shouldDiagnoseUselessAvailabilityConditions(*sf))
+    return;
+
+  // Unavailability queries never refine availability, so they are never
+  // diagnosed as useless.
+  if (info->isUnavailability())
+    return;
+
+  // Removing an availability check from a fragile function with an opaque
+  // result type could change the function's ABI and result in a miscompilation,
+  // so don't suggest it.
+  if (DC->getResilienceExpansion() == ResilienceExpansion::Minimal) {
+    if (auto *decl = DC->getInnermostDeclarationDeclContext()) {
+      if (auto *afd = dyn_cast<AbstractFunctionDecl>(decl)) {
+        if (afd->getOpaqueResultTypeDecl())
+          return;
+      }
+    }
+  }
+
+  auto query = info->getAvailabilityQuery();
+  if (!query)
+    return;
+
+  if (info->getIntroducedAvailabilityScope())
+    return;
+
+  auto &ctx = DC->getASTContext();
+
+  // Only the spec that the query resolved to is relevant; the others apply
+  // when compiling for other targets. A query that resolved to a wildcard is
+  // never diagnosed for the same reason: the specs that were written may be
+  // useful for another target.
+  auto semanticSpecs = info->getSemanticAvailabilitySpecs(DC);
+  auto foundSpec =
+      llvm::find_if(semanticSpecs, [query](SemanticAvailabilitySpec spec) {
+        if (spec.isWildcard())
+          return false;
+        return spec.getDomain() == query->getDomain();
+      });
+
+  if (foundSpec == semanticSpecs.end())
+    return;
+
+  SemanticAvailabilitySpec spec = *foundSpec;
+  auto domain = spec.getDomain();
+  auto specRange = domain.isVersioned() ? AvailabilityRange(spec.getVersion())
+                                        : AvailabilityRange::alwaysAvailable();
+
+  // Find the innermost enclosing scope that specifies an availability range
+  // for the domain in source so that it can be pointed at in a note. Scopes
+  // that don't specify one are skipped; a query nested in the body of a switch
+  // case, for example, is contained by the placeholder scope for the switch.
+  auto *rootScope = AvailabilityScope::getOrBuildForSourceFile(*sf);
+  if (!rootScope)
+    return;
+
+  llvm::SmallVector<AvailabilityScope *, 8> scopeStack;
+  rootScope->findMostRefinedSubContext(loc, ctx, scopeStack);
+
+  for (auto scope : llvm::reverse(scopeStack)) {
+    auto explicitRange = scope->getExplicitAvailabilityRange(domain, ctx);
+    if (!explicitRange)
+      continue;
+
+    // Only diagnose if the range that was written in source is what makes the
+    // query always true. The query may instead be useless because of the
+    // deployment target, in which case there is nothing to point at.
+    if (explicitRange->isContainedIn(specRange)) {
+      ctx.Diags.diagnose(info->getLoc(),
+                         diag::availability_query_useless_enclosing_scope,
+                         domain.getNameForAttributePrinting());
+      ctx.Diags.diagnose(scope->getIntroductionLoc(),
+                         diag::availability_query_useless_enclosing_scope_here);
+    }
+
+    break;
   }
 }
 
@@ -5143,7 +5959,7 @@ static bool diagnoseAvailabilityCondition(PoundAvailableInfo *info,
       info->isUnavailability() ? "#unavailable" : "#available";
 
   bool hasValidSpecs = false;
-  bool allValidSpecsArePlatform = true;
+  bool wildcardRequiredInList = false;
   std::optional<SourceLoc> wildcardLoc;
   llvm::SmallSet<AvailabilityDomain, 8> seenDomains;
   for (auto spec : info->getSemanticAvailabilitySpecs(DC)) {
@@ -5156,6 +5972,7 @@ static bool diagnoseAvailabilityCondition(PoundAvailableInfo *info,
     auto domain = spec.getDomain();
     auto loc = parsedSpec->getStartLoc();
     bool hasVersion = !spec.getVersion().empty();
+    bool mustBeSpecifiedAlone = domain.mustBeSpecifiedAlone();
 
     if (!domain.supportsQueries()) {
       diags.diagnose(loc, diag::availability_query_not_allowed, domain,
@@ -5163,14 +5980,14 @@ static bool diagnoseAvailabilityCondition(PoundAvailableInfo *info,
       return true;
     }
 
-    if (!domain.isPlatform() && info->getQueries().size() > 1) {
+    if (mustBeSpecifiedAlone && info->getQueries().size() > 1) {
       diags.diagnose(loc, diag::availability_must_occur_alone, domain,
                      hasVersion);
       return true;
     }
 
+    auto rawVersion = parsedSpec->getRawVersion();
     if (hasVersion) {
-      auto rawVersion = parsedSpec->getRawVersion();
       if (!VersionRange::isValidVersion(rawVersion)) {
         diags
             .diagnose(loc, diag::availability_unsupported_version_number,
@@ -5185,6 +6002,12 @@ static bool diagnoseAvailabilityCondition(PoundAvailableInfo *info,
         diags.diagnose(loc, diag::avail_query_expected_version_number);
         return true;
       }
+
+      if (!domain.isVersionValid(rawVersion)) {
+        diags.diagnose(loc,
+                       diag::availability_invalid_version_number_for_domain,
+                       rawVersion, domain);
+      }
     } else if (hasVersion) {
       diags.diagnose(loc, diag::availability_unexpected_version, domain)
           .highlight(parsedSpec->getVersionSrcRange());
@@ -5198,9 +6021,15 @@ static bool diagnoseAvailabilityCondition(PoundAvailableInfo *info,
       return true;
     }
 
+    // Check the availability of the domain decl.
+    if (auto *domainDecl = spec.getDomain().getDecl()) {
+      auto where = ExportContext::forFunctionBody(DC, loc);
+      diagnoseDeclAvailability(domainDecl, loc, nullptr, where);
+    }
+
     hasValidSpecs = true;
-    if (!domain.isPlatform())
-      allValidSpecsArePlatform = false;
+    if (!mustBeSpecifiedAlone)
+      wildcardRequiredInList = true;
   }
 
   if (info->isUnavailability()) {
@@ -5210,7 +6039,7 @@ static bool diagnoseAvailabilityCondition(PoundAvailableInfo *info,
                     diag::unavailability_query_wildcard_not_required)
           .fixItRemove(*wildcardLoc);
     }
-  } else if (!wildcardLoc && hasValidSpecs && allValidSpecsArePlatform) {
+  } else if (!wildcardLoc && hasValidSpecs && wildcardRequiredInList) {
     if (info->getQueries().size() > 0) {
       auto insertLoc = info->getQueries().back()->getSourceRange().End;
       diags.diagnose(insertLoc, diag::availability_query_wildcard_required)
@@ -5222,7 +6051,8 @@ static bool diagnoseAvailabilityCondition(PoundAvailableInfo *info,
   // restriction, macros would need to either be expanded when printed in
   // swiftinterfaces or be parsable as macros by module clients.
   auto fragileKind = DC->getFragileFunctionKind();
-  if (fragileKind.kind != FragileFunctionKind::None) {
+  if (fragileKind.kind != FragileFunctionKind::None &&
+      fragileKind.kind != FragileFunctionKind::EmbeddedAlwaysEmitIntoClient) {
     for (auto availSpec : info->getQueries()) {
       if (availSpec->getMacroLoc().isValid()) {
         diags.diagnose(availSpec->getMacroLoc(),
@@ -5233,17 +6063,33 @@ static bool diagnoseAvailabilityCondition(PoundAvailableInfo *info,
     }
   }
 
+  diagnoseUselessAvailabilityCondition(info, DC);
+
   return false;
 }
 
 /// Diagnoses whether the given clang::Decl can be referenced by a
 /// `if #_hasSymbol(...)` condition. Returns true if a diagnostic was emitted.
 static bool diagnoseHasSymbolConditionClangDecl(SourceLoc loc,
+                                                const ValueDecl *decl,
                                                 const clang::Decl *clangDecl,
                                                 ASTContext &ctx) {
   if (isa<clang::ObjCInterfaceDecl>(clangDecl) ||
       isa<clang::FunctionDecl>(clangDecl))
     return false;
+
+  if (auto *var = dyn_cast<clang::VarDecl>(clangDecl)) {
+    // Only variables that refer to an externally defined, non-thread-local
+    // symbol can be checked. Constants that were imported as computed
+    // properties have no storage to refer to, and variables that are defined
+    // in a header are emitted into the client.
+    auto *swiftVar = dyn_cast<VarDecl>(decl);
+    if (swiftVar && swiftVar->hasStorage() &&
+        var->getStorageDuration() == clang::SD_Static &&
+        var->isExternallyVisible() &&
+        var->hasDefinition() == clang::VarDecl::DeclarationOnly)
+      return false;
+  }
 
   if (auto *method = dyn_cast<clang::ObjCMethodDecl>(clangDecl)) {
     // FIXME: Allow objc_direct methods when supported by IRGen.
@@ -5291,8 +6137,8 @@ static bool diagnoseHasSymbolCondition(PoundHasSymbolInfo *info,
   }
 
   if (auto *clangDecl = decl->getClangDecl()) {
-    if (diagnoseHasSymbolConditionClangDecl(symbolExpr->getLoc(), clangDecl,
-                                            ctx))
+    if (diagnoseHasSymbolConditionClangDecl(symbolExpr->getLoc(), decl,
+                                            clangDecl, ctx))
       return true;
   }
 
@@ -5482,7 +6328,7 @@ static void diagnoseUnintendedOptionalBehavior(const Expr *E,
 
       // Do not warn on coercions from implicitly unwrapped optionals
       // for Swift versions less than 5.
-      if (!Ctx.isSwiftVersionAtLeast(5) &&
+      if (!Ctx.isLanguageModeAtLeast(LanguageMode::v5) &&
           hasImplicitlyUnwrappedResult(subExpr))
         return;
 
@@ -5497,7 +6343,7 @@ static void diagnoseUnintendedOptionalBehavior(const Expr *E,
       size_t optionalityDifference = 0;
       if (!isOptionalToAnyCoercion(srcType, destType, optionalityDifference))
         return;
-      
+
       // If we're implicitly unwrapping from IUO to Any then emit a custom
       // diagnostic
       if (hasImplicitlyUnwrappedResult(subExpr)) {
@@ -5518,7 +6364,7 @@ static void diagnoseUnintendedOptionalBehavior(const Expr *E,
                            /* from */ srcType, /* to */ destType)
             .highlight(subExpr->getSourceRange());
       }
-      
+
       if (optionalityDifference == 1) {
         Ctx.Diags.diagnose(subExpr->getLoc(), diag::default_optional_to_any)
             .highlight(subExpr->getSourceRange())
@@ -5620,12 +6466,12 @@ static void diagnoseUnintendedOptionalBehavior(const Expr *E,
       auto uncurriedType = fnDecl->getInterfaceType()->getAs<AnyFunctionType>();
       auto curriedType = uncurriedType->getResult()->getAs<AnyFunctionType>();
 
-      // I don't know why you'd use a zero-arg interpolator, but it obviously 
+      // I don't know why you'd use a zero-arg interpolator, but it obviously
       // doesn't interpolate an optional.
       if (curriedType->getNumParams() == 0)
         return false;
 
-      // If the first parameter explicitly accepts the type, this method 
+      // If the first parameter explicitly accepts the type, this method
       // presumably doesn't want us to warn about optional use.
       auto firstParamType =
         curriedType->getParams().front().getPlainType()->getRValueType();
@@ -5643,7 +6489,7 @@ static void diagnoseUnintendedOptionalBehavior(const Expr *E,
     Expr *
     getFirstArgIfUnintendedInterpolation(ArgumentList *args,
                                          UnintendedInterpolationKind kind) {
-      // Just check the first argument, which is usually the value 
+      // Just check the first argument, which is usually the value
       // being interpolated.
       if (args->empty())
         return nullptr;
@@ -5678,7 +6524,7 @@ static void diagnoseUnintendedOptionalBehavior(const Expr *E,
       }
       return "unknown";
     }
-    
+
     void diagnoseUnintendedInterpolation(CallExpr *segment,
                                          Expr * arg,
                                          UnintendedInterpolationKind kind) {
@@ -5691,7 +6537,7 @@ static void diagnoseUnintendedOptionalBehavior(const Expr *E,
       if (kind == UnintendedInterpolationKind::Optional) {
         auto wrappedArgType = arg->getType()->getRValueType()->getOptionalObjectType();
         auto baseTypeName = baseInterpolationTypeName(segment);
-        
+
         // Suggest using a default value parameter, but only for non-string values
         // when the base interpolation type is the default.
         if (!wrappedArgType->isString() && baseTypeName == "DefaultStringInterpolation")
@@ -6184,7 +7030,7 @@ diagnoseDictionaryLiteralDuplicateKeyEntries(const Expr *E,
       }
       return "'" + out + "'";
     }
-    
+
     bool shouldDiagnoseLiteral(const LiteralExpr *LE) {
       switch (LE->getKind()) {
       case ExprKind::IntegerLiteral:
@@ -6245,7 +7091,7 @@ diagnoseDictionaryLiteralDuplicateKeyEntries(const Expr *E,
         auto *LE = dyn_cast<LiteralExpr>(keyExpr);
         if (!LE)
           continue;
-        
+
         if (!shouldDiagnoseLiteral(LE))
           continue;
 
@@ -6310,19 +7156,62 @@ static void diagnoseMissingMemberImports(const Expr *E, const DeclContext *DC) {
     DiagnoseWalker(const DeclContext *dc) : dc(dc) {}
 
     PreWalkResult<Expr *> walkToExprPre(Expr *E) override {
-      if (auto declRef = E->getReferencedDecl())
-        checkDecl(declRef.getDecl(), E->getLoc());
+      // Expressions that forward the reference of a sub-expression are skipped
+      // since the walker visits that sub-expression separately.
+      if (auto declRef =
+              E->getReferencedDecl(Expr::ReferencedDeclLookThrough::None)) {
+        bool downgradeToWarning = false;
+        auto *decl = declRef.getDecl();
+
+        // If this is an implicit reference to `make{Async}Iterator`
+        // or `next` methods, let's produce a warning instead of an
+        // error to maintain source compatibility since it wasn't
+        // diagnosed before in closure contexts.
+        if (E->isImplicit() && decl->isInstanceMember()) {
+          auto &ctx = decl->getASTContext();
+          auto name = decl->getBaseName();
+
+          downgradeToWarning =
+              !ctx.isLanguageModeAtLeast(LanguageMode::future) &&
+              isInClosureContext() &&
+              (name == ctx.Id_makeIterator ||
+               name == ctx.Id_makeAsyncIterator || name == ctx.Id_next);
+        }
+
+        checkDecl(decl, E->getLoc(), downgradeToWarning);
+      }
+
+      if (auto *KPE = dyn_cast<KeyPathExpr>(E)) {
+        for (const auto &component : KPE->getComponents()) {
+          if (component.hasDeclRef())
+            checkDecl(component.getDeclRef().getDecl(), component.getLoc());
+        }
+      }
 
       return Action::Continue(E);
     }
 
-    void checkDecl(const ValueDecl *decl, SourceLoc loc) {
+    void checkDecl(const ValueDecl *decl, SourceLoc loc,
+                   bool downgradeToWarning = false) {
       // Only diagnose uses of members.
       if (!decl->getDeclContext()->isTypeContext())
         return;
 
       if (!dc->isDeclImported(decl))
-        maybeDiagnoseMissingImportForMember(decl, dc, loc);
+        maybeDiagnoseMissingImportForMember(
+            decl, dc, loc,
+            downgradeToWarning ? DiagnosticBehavior::Warning
+                               : DiagnosticBehavior::Unspecified);
+    }
+
+    bool isInClosureContext() const {
+      auto *DC = dc;
+      do {
+        if (isa<ClosureExpr>(DC))
+          return true;
+      } while ((DC = DC->getParent()));
+
+      return false;
     }
   };
 
@@ -6335,37 +7224,469 @@ static void diagnoseMissingMemberImports(const Expr *E, const DeclContext *DC) {
   const_cast<Expr *>(E)->walk(walker);
 }
 
+static void diagnoseCxxFunctionCalls(const Expr *E, const DeclContext *DC) {
+  class DiagnoseWalker : public BaseDiagnosticWalker {
+    ClangModuleLoader *ClangLoader;
+
+  public:
+    explicit DiagnoseWalker(ClangModuleLoader *CML) : ClangLoader(CML) {}
+
+    PreWalkResult<Expr *> walkToExprPre(Expr *E) override {
+      if (!E)
+        return Action::SkipNode(E);
+
+      auto *CE = dyn_cast<CallExpr>(E);
+      if (!CE)
+        return Action::Continue(E);
+
+      auto *func = CE->getCalledValue(/*skipFunctionConversions=*/true);
+      if (!func)
+        return Action::Continue(E);
+
+      if (isa_and_nonnull<clang::NamedDecl>(func->getClangDecl()))
+        ClangLoader->checkCalledClangFunction(func, CE->getLoc());
+
+      return Action::Continue(E);
+    }
+  };
+
+  if (auto *Loader = DC->getASTContext().getClangModuleLoader()) {
+    DiagnoseWalker walker(Loader);
+    const_cast<Expr *>(E)->walk(walker);
+  }
+}
+
+/// Returns the outermost function, property, or top-level code enclosing \p DC,
+/// or null if \p DC is a type, an extension, or a file.
+static const Decl *getOutermostEnclosingDecl(const DeclContext *DC) {
+  const Decl *result = nullptr;
+  for (; !DC->isModuleScopeContext() && !DC->isTypeContext();
+       DC = DC->getParent()) {
+    if (auto *D = DC->getAsDecl())
+      result = D;
+    else if (auto *init = dyn_cast<PatternBindingInitializer>(DC))
+      result = init->getBinding();
+  }
+  return result;
+}
+
+/// Diagnoses a use of \p type at \p loc if it exposes a foreign type that
+/// Swift code must not use, at most once per unusable type in \p enclosing.
+/// Returns true if \p type exposes such a type.
+static bool diagnoseUnusableForeignType(Type type, SourceLoc loc,
+                                        const Decl *enclosing, SourceFile *SF) {
+  if (!type || type->hasError() || loc.isInvalid())
+    return false;
+  auto &ctx = type->getASTContext();
+  type = type->getWithoutSpecifierType();
+  auto unusable = ctx.getClangModuleLoader()->exposesUnusableForeignType(type);
+  if (!unusable)
+    return false;
+  auto *decl = unusable.getDecl();
+  if (SF && enclosing &&
+      !SF->getExtras()
+           .DiagnosedUnusableForeignTypes.insert({enclosing, decl})
+           .second)
+    return true;
+  ctx.Diags.diagnose(loc, diag::unusable_foreign_type_use, type, decl,
+                     static_cast<unsigned>(unusable.getReason()));
+  return true;
+}
+
+static void diagnoseUnusableForeignTypesInExpr(const Expr *E,
+                                                const DeclContext *DC) {
+  if (!DC->getASTContext().LangOpts.EnableCXXInterop)
+    return;
+
+  class DiagnoseWalker : public BaseDiagnosticWalker {
+    const Decl *Enclosing;
+    SourceFile *SF;
+
+  public:
+    DiagnoseWalker(const Decl *enclosing, SourceFile *SF)
+        : Enclosing(enclosing), SF(SF) {}
+
+    // Post-order, so that the error is on the innermost offending expression.
+    PostWalkResult<Expr *> walkToExprPost(Expr *E) override {
+      if (diagnoseUnusableForeignType(E->getType(), E->getLoc(), Enclosing, SF))
+        return Action::Stop();
+      return Action::Continue(E);
+    }
+  };
+
+  DiagnoseWalker walker(getOutermostEnclosingDecl(DC),
+                        DC->getParentSourceFile());
+  const_cast<Expr *>(E)->walk(walker);
+}
+
+void swift::diagnoseUnusableForeignTypesInDecl(const Decl *D) {
+  if (D->isImplicit() || D->isInvalid() ||
+      !D->getASTContext().LangOpts.EnableCXXInterop)
+    return;
+
+  // A local declaration shares its errors with the declaration enclosing it.
+  const Decl *enclosing = getOutermostEnclosingDecl(D->getDeclContext());
+  if (!enclosing)
+    enclosing = D;
+  auto *SF = D->getDeclContext()->getParentSourceFile();
+
+  auto check = [&](Type type, SourceLoc loc) {
+    diagnoseUnusableForeignType(type, loc.isValid() ? loc : D->getLoc(),
+                                enclosing, SF);
+  };
+  auto checkParams = [&](const ParameterList *params) {
+    if (params)
+      for (auto *param : *params)
+        check(param->getInterfaceType(), param->getStartLoc());
+  };
+
+  if (auto *PBD = dyn_cast<PatternBindingDecl>(D)) {
+    for (auto i : range(PBD->getNumPatternEntries())) {
+      // The initializer expression is diagnosed instead.
+      if (PBD->isExplicitlyInitialized(i))
+        continue;
+      PBD->getPattern(i)->forEachVariable(
+          [&](VarDecl *var) { check(var->getInterfaceType(), var->getLoc()); });
+    }
+    return;
+  }
+
+  // Accessors are covered by their storage declaration.
+  if (isa<AccessorDecl>(D))
+    return;
+
+  if (auto *AFD = dyn_cast<AbstractFunctionDecl>(D)) {
+    // 'self' is covered by the extension or type declaration.
+    checkParams(AFD->getParameters());
+    if (auto *FD = dyn_cast<FuncDecl>(AFD))
+      check(FD->getResultInterfaceType(), FD->getLoc());
+    return;
+  }
+
+  if (auto *SD = dyn_cast<SubscriptDecl>(D)) {
+    checkParams(SD->getIndices());
+    check(SD->getElementInterfaceType(), SD->getLoc());
+    return;
+  }
+
+  if (auto *EED = dyn_cast<EnumElementDecl>(D)) {
+    checkParams(EED->getParameterList());
+    return;
+  }
+
+  if (auto *ED = dyn_cast<ExtensionDecl>(D)) {
+    check(ED->getExtendedType(), ED->getLoc());
+    return;
+  }
+
+  if (auto *TAD = dyn_cast<TypeAliasDecl>(D)) {
+    check(TAD->getUnderlyingType(), TAD->getLoc());
+    return;
+  }
+}
+
+/// Diagnose each implicit force unwrap, which occurs when referencing an
+/// implicitly unwrapped optional or the result of a dynamic lookup in a
+/// context that requires a non-optional value.
+static void diagnoseImplicitForceUnwrap(const Expr *E, const DeclContext *DC) {
+  auto &ctx = DC->getASTContext();
+  auto *sf = DC->getParentSourceFile();
+  if (!sf ||
+      !ctx.Diags.isDiagnosticGroupEnabled(sf, DiagGroupID::ImplicitForceUnwrap))
+    return;
+
+  class ImplicitForceUnwrapFinder : public BaseDiagnosticWalker {
+    ASTContext &Ctx;
+
+  public:
+    ImplicitForceUnwrapFinder(ASTContext &ctx) : Ctx(ctx) {}
+
+    void diagnoseForce(ForceValueExpr *force) {
+      auto *subExpr = force->getSubExpr();
+      SourceLoc endLoc = subExpr->getEndLoc();
+      if (endLoc.isInvalid())
+        return;
+
+      auto optionalTy = subExpr->getType()->getWithoutSpecifierType();
+
+      // Look through the implicit opening of an AnyObject base, which wraps
+      // the force of a dynamic lookup result.
+      while (auto *open = dyn_cast<OpenExistentialExpr>(subExpr)) {
+        if (!open->isImplicit())
+          break;
+        subExpr = open->getSubExpr();
+      }
+
+      auto *semanticSubExpr = subExpr->getSemanticsProvidingExpr();
+      bool isDynamicLookup = isa<DynamicMemberRefExpr>(semanticSubExpr) ||
+                             isa<DynamicSubscriptExpr>(semanticSubExpr);
+      auto diag = Ctx.Diags.diagnose(endLoc, diag::implicit_force_unwrap,
+                                     isDynamicLookup, optionalTy);
+      diag.highlight(subExpr->getSourceRange());
+      SourceLoc startLoc = subExpr->getStartLoc();
+      if (subExpr->canAppendPostfixExpression(
+              /*appendingPostfixOperator=*/true)) {
+        diag.fixItInsertAfter(endLoc, "!");
+      } else if (startLoc.isValid()) {
+        diag.fixItInsert(startLoc, "(").fixItInsertAfter(endLoc, ")!");
+      }
+    }
+
+    void diagnoseKeyPath(KeyPathExpr *keyPath) {
+      // An implicit force in a key path is an optional-force component that
+      // shares the location of the component it unwraps, whereas an explicit
+      // force has the location of its '!'.
+      auto components = keyPath->getComponents();
+      for (unsigned i = 1, n = components.size(); i != n; ++i) {
+        const auto &component = components[i];
+        if (component.getKind() != KeyPathExpr::Component::Kind::OptionalForce)
+          continue;
+
+        SourceLoc loc = component.getLoc();
+        if (loc.isInvalid() || loc != components[i - 1].getLoc())
+          continue;
+
+        // Find the component being unwrapped, skipping over any other
+        // implicit forces.
+        unsigned unwrappedIdx = i - 1;
+        while (unwrappedIdx > 0 &&
+               components[unwrappedIdx].getKind() ==
+                   KeyPathExpr::Component::Kind::OptionalForce &&
+               components[unwrappedIdx - 1].getLoc() == loc)
+          --unwrappedIdx;
+
+        auto optionalTy =
+            components[i - 1].getComponentType()->getWithoutSpecifierType();
+        SourceRange range = components[unwrappedIdx].getSourceRange();
+        Ctx.Diags
+            .diagnose(range.End, diag::implicit_force_unwrap,
+                      /*isDynamicLookup=*/false, optionalTy)
+            .highlight(range)
+            .fixItInsertAfter(range.End, "!");
+      }
+    }
+
+    PreWalkResult<Expr *> walkToExprPre(Expr *E) override {
+      if (!E || isa<ErrorExpr>(E) || !E->getType())
+        return Action::SkipNode(E);
+
+      if (auto *force = dyn_cast<ForceValueExpr>(E)) {
+        if (force->isImplicit() &&
+            force->isForceOfImplicitlyUnwrappedOptional())
+          diagnoseForce(force);
+      } else if (auto *keyPath = dyn_cast<KeyPathExpr>(E)) {
+        // A force in an implicit key path, such as the argument of a
+        // `subscript(dynamicMember:)` reference, can't be written explicitly.
+        if (!keyPath->isImplicit())
+          diagnoseKeyPath(keyPath);
+      }
+
+      return Action::Continue(E);
+    }
+  };
+
+  ImplicitForceUnwrapFinder walker(ctx);
+  const_cast<Expr *>(E)->walk(walker);
+}
+
+/// Diagnose a value of non-optional type described by \p repr that receives
+/// a value of the implicitly unwrapped optional type \p iuoType.
+static void diagnoseImplicitForceUnwrapOfIUOValue(ASTContext &ctx,
+                                                  SourceLoc fallbackLoc,
+                                                  TypeRepr *repr, Type iuoType,
+                                                  bool isParam, bool isWitness,
+                                                  const ValueDecl *baseDecl) {
+  SourceLoc loc = repr ? repr->getStartLoc() : fallbackLoc;
+  if (loc.isInvalid())
+    return;
+
+  auto diag = ctx.Diags.diagnose(loc, diag::implicit_force_unwrap_of_iuo_param,
+                                 !isParam, iuoType, isWitness, baseDecl);
+  if (!repr)
+    return;
+
+  diag.highlight(repr->getSourceRange());
+
+  // Add the '!' to the type itself, after any specifiers like 'sending'.
+  while (auto *specifier = dyn_cast<SpecifierTypeRepr>(repr))
+    repr = specifier->getBase();
+
+  // Optional function types are implicitly escaping, so '@escaping' needs to
+  // be removed. Don't attempt to rewrite any other attributes.
+  SourceLoc startLoc = repr->getStartLoc();
+  if (auto *attributed = dyn_cast<AttributedTypeRepr>(repr)) {
+    if (attributed->getAttrs().size() != 1 ||
+        !attributed->has(TypeAttrKind::Escaping))
+      return;
+
+    repr = attributed->getTypeRepr();
+    diag.fixItReplaceChars(startLoc, repr->getStartLoc(), "(")
+        .fixItInsertAfter(repr->getEndLoc(), ")!");
+    return;
+  }
+
+  if (repr->isSimple()) {
+    diag.fixItInsertAfter(repr->getEndLoc(), "!");
+  } else {
+    diag.fixItInsert(startLoc, "(").fixItInsertAfter(repr->getEndLoc(), ")!");
+  }
+}
+
+void swift::diagnoseImplicitForceUnwrapOfIUOParams(const ValueDecl *decl,
+                                                   const ValueDecl *baseDecl,
+                                                   bool isWitness) {
+  auto &ctx = decl->getASTContext();
+  auto *sf = decl->getDeclContext()->getParentSourceFile();
+  if (!sf ||
+      !ctx.Diags.isDiagnosticGroupEnabled(sf, DiagGroupID::ImplicitForceUnwrap))
+    return;
+
+  // Check each parameter that is an implicitly unwrapped optional in the base
+  // declaration but non-optional in the derived one.
+  auto *params = decl->getParameterList();
+  auto *baseParams = baseDecl->getParameterList();
+  if (params && baseParams && params->size() == baseParams->size()) {
+    for (unsigned i : indices(*params)) {
+      auto *param = params->get(i);
+      auto *baseParam = baseParams->get(i);
+      if (!baseParam->isImplicitlyUnwrappedOptional() || param->isInOut() ||
+          param->isVariadic() ||
+          param->getInterfaceType()->getOptionalObjectType())
+        continue;
+
+      diagnoseImplicitForceUnwrapOfIUOValue(
+          ctx, param->getStartLoc(), param->getTypeRepr(),
+          baseParam->getInterfaceType(), /*isParam=*/true, isWitness, baseDecl);
+    }
+  }
+
+  // A settable property or subscript requirement passes its new value to
+  // the witness's setter. Overrides can't do this, because a mutable
+  // property or subscript can't be overridden with a covariant type.
+  if (!isWitness || !baseDecl->isImplicitlyUnwrappedOptional())
+    return;
+
+  auto *storage = dyn_cast<AbstractStorageDecl>(decl);
+  auto *baseStorage = dyn_cast<AbstractStorageDecl>(baseDecl);
+  if (!storage || !baseStorage || !baseStorage->supportsMutation() ||
+      storage->getValueInterfaceType()->getOptionalObjectType())
+    return;
+
+  TypeRepr *repr = nullptr;
+  if (auto *var = dyn_cast<VarDecl>(storage))
+    repr = var->getTypeReprOrParentPatternTypeRepr();
+  else if (auto *subscript = dyn_cast<SubscriptDecl>(storage))
+    repr = subscript->getElementTypeRepr();
+  diagnoseImplicitForceUnwrapOfIUOValue(ctx, storage->getLoc(), repr,
+                                        baseStorage->getValueInterfaceType(),
+                                        /*isParam=*/false, isWitness, baseDecl);
+}
+
+/// Diagnose each '#filePath' (or '#file' meaning '#filePath') whose value is a
+/// path rewritten by the dependency scanner's prefix mapping. Code that uses
+/// the path to access the file system, such as to locate test resources, will
+/// not find the file at that path.
+static void diagnosePrefixMappedFilePath(const Expr *E, const DeclContext *DC) {
+  auto &ctx = DC->getASTContext();
+  auto *sf = DC->getParentSourceFile();
+  if (ctx.CASOpts.ScannerMappedPrefixes.empty() || !sf ||
+      !ctx.Diags.isDiagnosticGroupEnabled(sf,
+                                          DiagGroupID::PrefixMappedFilePath))
+    return;
+
+  class PrefixMappedFilePathFinder : public BaseDiagnosticWalker {
+    ASTContext &Ctx;
+
+    bool isPrefixMapped(StringRef path) const {
+      return llvm::any_of(Ctx.CASOpts.ScannerMappedPrefixes,
+                          [&](StringRef prefix) {
+                            StringRef suffix = path;
+                            return suffix.consume_front(prefix) &&
+                                   (suffix.empty() ||
+                                    llvm::sys::path::is_separator(
+                                        suffix.front()));
+                          });
+    }
+
+  public:
+    PrefixMappedFilePathFinder(ASTContext &ctx) : Ctx(ctx) {}
+
+    PreWalkResult<Expr *> walkToExprPre(Expr *E) override {
+      // Skip implicit literals, such as caller-side default arguments, so that
+      // only the literals written in this source are diagnosed.
+      auto *magic = dyn_cast<MagicIdentifierLiteralExpr>(E);
+      if (!magic || magic->isImplicit() || magic->getStartLoc().isInvalid())
+        return Action::Continue(E);
+
+      switch (magic->getKind()) {
+      case MagicIdentifierLiteralExpr::FilePath:
+      case MagicIdentifierLiteralExpr::FilePathSpelledAsFile:
+        break;
+      default:
+        return Action::Continue(E);
+      }
+
+      // Compute the path the same way SILGen does, using the outermost source
+      // file for a literal in a macro expansion.
+      auto &SM = Ctx.SourceMgr;
+      SourceLoc loc = magic->getStartLoc();
+      while (auto *generated =
+                 SM.getGeneratedSourceInfo(SM.findBufferContainingLoc(loc)))
+        loc = ASTNode::getFromOpaqueValue(generated->astNode).getStartLoc();
+
+      StringRef path = SM.getDisplayNameForLoc(loc);
+      if (isPrefixMapped(path))
+        Ctx.Diags.diagnose(magic->getStartLoc(),
+                           diag::magic_file_path_prefix_mapped,
+                           MagicIdentifierLiteralExpr::getKindString(
+                               magic->getKind()),
+                           path);
+
+      return Action::Continue(E);
+    }
+  };
+
+  PrefixMappedFilePathFinder walker(ctx);
+  const_cast<Expr *>(E)->walk(walker);
+}
+
 //===----------------------------------------------------------------------===//
-// High-level entry points.
+// MARK: High-level entry points.
 //===----------------------------------------------------------------------===//
 
 /// Emit diagnostics for syntactic restrictions on a given expression.
 void swift::performSyntacticExprDiagnostics(const Expr *E,
                                             const DeclContext *DC,
                                             bool isExprStmt,
-                                            bool isConstInitExpr) {
+                                            bool isConstInitExpr,
+                                            bool inForEachPreamble) {
   auto &ctx = DC->getASTContext();
   TypeChecker::diagnoseSelfAssignment(E);
-  diagSyntacticUseRestrictions(E, DC, isExprStmt);
+  diagSyntacticUseRestrictions(E, DC, isExprStmt, inForEachPreamble);
   diagRecursivePropertyAccess(E, DC);
   diagnoseImplicitSelfUseInClosure(E, DC);
+  diagnoseImplicitWeakToStrongCapture(E, DC);
   diagnoseUnintendedOptionalBehavior(E, DC);
   maybeDiagnoseCallToKeyValueObserveMethod(E, DC);
   diagnoseExplicitUseOfLazyVariableStorage(E, DC);
   diagnoseComparisonWithNaN(E, DC);
-  if (!ctx.isSwiftVersionAtLeast(5))
+  if (!ctx.isLanguageModeAtLeast(LanguageMode::v5))
     diagnoseDeprecatedWritableKeyPath(E, DC);
   if (!ctx.LangOpts.DisableAvailabilityChecking)
     diagnoseExprAvailability(E, const_cast<DeclContext*>(DC));
   if (ctx.LangOpts.EnableObjCInterop)
     diagDeprecatedObjCSelectors(DC, E);
   diagnoseConstantArgumentRequirement(E, DC);
-  if (ctx.LangOpts.hasFeature(Feature::CompileTimeValues) &&
-      !ctx.LangOpts.hasFeature(Feature::CompileTimeValuesPreview))
-    diagnoseInvalidConstExpressions(E, DC, isConstInitExpr);
+  diagnoseInvalidConstExpressions(E, DC, isConstInitExpr);
   diagUnqualifiedAccessToMethodNamedSelf(E, DC);
   diagnoseDictionaryLiteralDuplicateKeyEntries(E, DC);
   diagnoseMissingMemberImports(E, DC);
+  diagnoseCxxFunctionCalls(E, DC);
+  diagnoseUnusableForeignTypesInExpr(E, DC);
+  diagnoseInvalidSendingCaptureDeclarations(E, DC);
+  diagnoseNondeinitableCaptureListEntries(E, DC);
+  diagnoseImplicitForceUnwrap(E, DC);
+  diagnosePrefixMappedFilePath(E, DC);
 }
 
 void swift::performStmtDiagnostics(const Stmt *S, DeclContext *DC) {
@@ -6386,12 +7707,12 @@ void swift::performStmtDiagnostics(const Stmt *S, DeclContext *DC) {
 }
 
 //===----------------------------------------------------------------------===//
-// Utility functions
+// MARK: Utility functions
 //===----------------------------------------------------------------------===//
 
 void swift::fixItAccess(InFlightDiagnostic &diag, ValueDecl *VD,
                         AccessLevel desiredAccess, bool isForSetter,
-                        bool shouldUseDefaultAccess) {
+                        bool shouldUseDefaultAccess, bool updateAttr) {
   StringRef fixItString;
   switch (desiredAccess) {
   case AccessLevel::Private:      fixItString = "private ";      break;
@@ -6406,27 +7727,35 @@ void swift::fixItAccess(InFlightDiagnostic &diag, ValueDecl *VD,
   AbstractAccessControlAttr *attr;
   if (isForSetter) {
     attr = attrs.getAttribute<SetterAccessAttr>();
-    cast<AbstractStorageDecl>(VD)->overwriteSetterAccess(desiredAccess);
+    if (updateAttr)
+      cast<AbstractStorageDecl>(VD)->overwriteSetterAccess(desiredAccess);
   } else {
     attr = attrs.getAttribute<AccessControlAttr>();
-    VD->overwriteAccess(desiredAccess);
+    if (updateAttr)
+      VD->overwriteAccess(desiredAccess);
 
     if (auto *ASD = dyn_cast<AbstractStorageDecl>(VD)) {
-      if (auto *getter = ASD->getAccessor(AccessorKind::Get))
-        getter->overwriteAccess(desiredAccess);
+      if (auto *getter = ASD->getAccessor(AccessorKind::Get)) {
+        if (updateAttr)
+          getter->overwriteAccess(desiredAccess);
+      }
 
       if (auto *setterAttr = attrs.getAttribute<SetterAccessAttr>()) {
         if (setterAttr->getAccess() > desiredAccess)
-          fixItAccess(diag, VD, desiredAccess, true);
+          fixItAccess(diag, VD, desiredAccess, /*isForSetter=*/true,
+                      /*shouldUseDefaultAccess=*/false, updateAttr);
       } else {
-        ASD->overwriteSetterAccess(desiredAccess);
+        if (updateAttr)
+          ASD->overwriteSetterAccess(desiredAccess);
       }
     }
   }
 
   if (isForSetter && VD->getFormalAccess() == desiredAccess) {
     assert(attr);
-    attr->setInvalid();
+    if (updateAttr)
+      attr->setInvalid();
+
     // Remove the setter attribute.
     diag.fixItRemove(attr->Range);
 
@@ -6446,7 +7775,8 @@ void swift::fixItAccess(InFlightDiagnostic &diag, ValueDecl *VD,
         // replace the "(set)" part of a setter attribute.
         diag.fixItReplace(attr->getLocation(), fixItString.drop_back());
       }
-      attr->setInvalid();
+      if (updateAttr)
+        attr->setInvalid();
     }
 
   } else if (auto *override = VD->getAttrs().getAttribute<OverrideAttr>()) {
@@ -6522,7 +7852,7 @@ static OmissionTypeName getTypeNameForOmission(Type type) {
   // Nominal types.
   if (auto nominal = type->getAnyNominal()) {
     // If we have a collection, get the element type.
-    if (auto bound = type->getAs<BoundGenericType>()) {
+    if (auto bound = type->getAs<NominalType>()) {
       auto args = bound->getGenericArgs();
       if (!args.empty() && (bound->isArray() || bound->isSet())) {
         return OmissionTypeName(nominal->getName().str(),
@@ -6595,17 +7925,19 @@ TypeChecker::omitNeedlessWords(AbstractFunctionDecl *afd) {
     paramTypes.push_back(getTypeNameForOmission(param->getInterfaceType())
                          .withDefaultArgument(param->isDefaultArgument()));
   }
-  
+
   // Handle contextual type, result type, and returnsSelf.
   Type contextType = afd->getDeclContext()->getDeclaredInterfaceType();
   Type resultType;
-  bool returnsSelf = afd->hasDynamicSelfResult();
+  bool returnsSelf = false;
 
   if (auto func = dyn_cast<FuncDecl>(afd)) {
     resultType = func->getResultInterfaceType();
-    resultType = func->mapTypeIntoContext(resultType);
+    resultType = func->mapTypeIntoEnvironment(resultType);
+    returnsSelf = func->getResultInterfaceType()->hasDynamicSelfType();
   } else if (isa<ConstructorDecl>(afd)) {
     resultType = contextType;
+    returnsSelf = true;
   }
 
   // Figure out the first parameter name.
@@ -6680,21 +8012,6 @@ std::optional<Identifier> TypeChecker::omitNeedlessWords(VarDecl *var) {
   }
 
   return std::nullopt;
-}
-
-bool swift::diagnoseUnhandledThrowsInAsyncContext(DeclContext *dc,
-                                                  ForEachStmt *forEach) {
-  auto &ctx = dc->getASTContext();
-  if (auto thrownError = TypeChecker::canThrow(ctx, forEach)) {
-    if (forEach->getTryLoc().isInvalid()) {
-      ctx.Diags
-          .diagnose(forEach->getAwaitLoc(), diag::throwing_call_unhandled, "call")
-          .fixItInsert(forEach->getAwaitLoc(), "try");
-      return true;
-    }
-  }
-
-  return false;
 }
 
 void DeferredDiag::emit(swift::ASTContext &ctx) {

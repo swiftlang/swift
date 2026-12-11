@@ -10,6 +10,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "Cleanup.h"
 #include "Initialization.h"
 #include "LValue.h"
 #include "RValue.h"
@@ -17,14 +18,13 @@
 #include "SILGenDynamicCast.h"
 #include "Scope.h"
 #include "SwitchEnumBuilder.h"
-#include "swift/AST/ASTMangler.h"
 #include "swift/AST/DiagnosticsSIL.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/NameLookup.h"
 #include "swift/AST/PropertyWrappers.h"
 #include "swift/AST/ProtocolConformance.h"
-#include "swift/Basic/Platform.h"
+#include "swift/AST/TypeCheckRequests.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/ProfileCounter.h"
 #include "swift/SIL/FormalLinkage.h"
@@ -35,7 +35,7 @@
 #include "swift/SIL/SILSymbolVisitor.h"
 #include "swift/SIL/SILType.h"
 #include "swift/SIL/TypeLowering.h"
-#include "llvm/ADT/SmallString.h"
+#include "llvm/Support/ErrorHandling.h"
 #include <iterator>
 
 using namespace swift;
@@ -58,7 +58,8 @@ static void copyOrInitPackExpansionInto(SILGenFunction &SGF,
                                         unsigned componentIndex,
                                         CleanupHandle componentCleanup,
                                         Initialization *expansionInit,
-                                        bool isInit) {
+                                        bool isInit,
+                                        bool copyFromBorrow = false) {
   auto expansionTy = tupleAddr->getType().getTupleElementType(componentIndex);
   assert(expansionTy.is<PackExpansionType>());
 
@@ -74,6 +75,7 @@ static void copyOrInitPackExpansionInto(SILGenFunction &SGF,
     SGF.Cleanups.forwardCleanup(componentCleanup);
 
   SGF.emitDynamicPackLoop(loc, formalPackType, componentIndex, openedEnv,
+                          []() -> SILBasicBlock * { return nullptr; },
                           [&](SILValue indexWithinComponent,
                               SILValue packExpansionIndex,
                               SILValue packIndex) {
@@ -83,6 +85,14 @@ static void copyOrInitPackExpansionInto(SILGenFunction &SGF,
       // Project the current tuple element.
       auto eltAddr =
         SGF.B.createTuplePackElementAddr(loc, packIndex, tupleAddr, eltTy);
+
+      if (copyFromBorrow) {
+        auto eltCopy = SGF.B.createLoadCopy(
+            loc, ManagedValue::forBorrowedAddressRValue(eltAddr));
+        eltInit->copyOrInitValueInto(SGF, loc, eltCopy, /*isInit=*/true);
+        eltInit->finishInitialization(SGF);
+        return;
+      }
 
       SILValue elt = eltAddr;
       if (!eltTy.isAddressOnly(SGF.F)) {
@@ -143,6 +153,36 @@ void TupleInitialization::copyOrInitValueInto(SILGenFunction &SGF,
   // all cleanups are setup on all tuple elements before a potential
   // early exit.
   SmallVector<ManagedValue, 8> destructuredValues;
+
+  // With opaque values, a tuple containing a pack expansion is an object, but
+  // SILGen projects pack elements only from an address. Copy them out of the
+  // tuple's own storage and leave the tuple to its cleanup.
+  // FIXME: Project them with tuple_pack_extract, and drop copyFromBorrow, once
+  // packs are opaque values.
+  if (value.getType().isObject() && containsPackExpansion) {
+    SILValue tupleBuf = SGF.emitTemporaryAllocation(loc, value.getType());
+    SILValue tupleAddr =
+        SGF.emitManagedStoreBorrow(loc, value.getValue(), tupleBuf).getValue();
+    for (auto i : range(sourceType->getNumElements())) {
+      SILType fieldTy = tupleAddr->getType().getTupleElementType(i);
+      if (fieldTy.is<PackExpansionType>()) {
+        copyOrInitPackExpansionInto(SGF, loc, tupleAddr, formalPackType, i,
+                                    CleanupHandle::invalid(),
+                                    SubInitializations[i].get(), isInit,
+                                    /*copyFromBorrow=*/true);
+        continue;
+      }
+      auto packIndex = SGF.B.createScalarPackIndex(loc, i, formalPackType);
+      SILValue eltAddr =
+          SGF.B.createTuplePackElementAddr(loc, packIndex, tupleAddr, fieldTy);
+      auto eltCopy = SGF.B.createLoadCopy(
+          loc, ManagedValue::forBorrowedAddressRValue(eltAddr));
+      SubInitializations[i]->copyOrInitValueInto(SGF, loc, eltCopy,
+                                                 /*isInit=*/true);
+      SubInitializations[i]->finishInitialization(SGF);
+    }
+    return;
+  }
 
   // In the object case, destructure the tuple.
   if (value.getType().isObject()) {
@@ -311,7 +351,7 @@ splitSingleBufferIntoTupleElements(SILGenFunction &SGF, SILLocation loc,
     if (eltCleanup.isValid())
       splitCleanups.push_back(eltCleanup);
 
-    buf.emplace_back(eltInit.release());
+    buf.emplace_back(std::move(eltInit));
   }
 
   return buf;
@@ -382,7 +422,7 @@ void StoreBorrowInitialization::copyOrInitValueInto(SILGenFunction &SGF,
                                                     bool isInit) {
   auto value = mv.getValue();
   auto &lowering = SGF.getTypeLowering(value->getType());
-  if (lowering.isAddressOnly() && SGF.silConv.useLoweredAddresses()) {
+  if (!lowering.isLoadableOrOpaque(SGF.F)) {
     llvm::report_fatal_error(
         "Attempting to store_borrow an address-only value!?");
   }
@@ -559,7 +599,8 @@ public:
 
     // If our instance type is not already @moveOnly wrapped, and it's a
     // no-implicit-copy parameter, wrap it.
-    if (!isNoImplicitCopy && !instanceType->isNoncopyable()) {
+    if (!isNoImplicitCopy && instanceType->isCopyable() &&
+        SGF.usingWrapperTypeImplicitCopyEnforcement()) {
       if (auto *pd = dyn_cast<ParamDecl>(decl)) {
         isNoImplicitCopy = pd->isNoImplicitCopy();
         isNoImplicitCopy |= pd->getSpecifier() == ParamSpecifier::Consuming;
@@ -575,18 +616,18 @@ public:
       }
     }
 
-    const bool isCopyable = isNoImplicitCopy || !instanceType->isNoncopyable();
+    const bool isCopyable = isNoImplicitCopy || instanceType->isCopyable();
 
     auto boxType = SGF.SGM.Types.getContextBoxTypeForCapture(
         decl, instanceType, SGF.F.getGenericEnvironment(),
-        /*mutable=*/ isCopyable || !decl->isLet());
+        /*mutable=*/isCopyable || !decl->isImmutable());
 
     // The variable may have its lifetime extended by a closure, heap-allocate
     // it using a box.
 
     std::optional<SILDebugVariable> DbgVar;
     if (generateDebugInfo)
-      DbgVar = SILDebugVariable(decl->isLet(), ArgNo);
+      DbgVar = SILDebugVariable(decl->isImmutable(), ArgNo);
     Box = SGF.B.createAllocBox(
         decl, boxType, DbgVar, DoesNotHaveDynamicLifetime,
         /*reflection*/ false, DoesNotUseMoveableValueDebugInfo,
@@ -601,6 +642,16 @@ public:
       Box = SGF.B.createMarkUnresolvedReferenceBindingInst(
           decl, Box, MarkUnresolvedReferenceBindingInst::Kind::InOut);
 
+    // If we are from a capture list, then the variable that we are creating is
+    // just a temporary used to initialize the value in the closure caller. We
+    // want to treat that as a temporary. The actual var decl is represented in
+    // the closure using a function parameter. So leave the value as a
+    // temporary.
+    auto isFromVarDecl = IsFromVarDecl_t::IsFromVarDecl;
+    if (decl->isCaptureList()) {
+      isFromVarDecl = IsNotFromVarDecl;
+    }
+
     if (SGF.getASTContext().SILOpts.supportsLexicalLifetimes(SGF.getModule())) {
       auto loweredType = SGF.getTypeLowering(decl->getTypeInContext()).getLoweredType();
       auto lifetime = SGF.F.getLifetime(decl, loweredType);
@@ -612,11 +663,11 @@ public:
       // requires one.
       Box =
           SGF.B.createBeginBorrow(decl, Box, IsLexical_t(lifetime.isLexical()),
-                                  DoesNotHavePointerEscape, IsFromVarDecl);
+                                  DoesNotHavePointerEscape, isFromVarDecl);
     }
 
     Addr = SGF.B.createProjectBox(decl, Box, 0);
-
+    
     // Push a cleanup to destroy the local variable.  This has to be
     // inactive until the variable is initialized.
     SGF.Cleanups.pushCleanupInState<DestroyLocalVariable>(CleanupState::Dormant,
@@ -681,10 +732,19 @@ namespace {
 
 static void deallocateAddressable(SILGenFunction &SGF,
                 SILLocation l,
-                const SILGenFunction::VarLoc::AddressableBuffer::State &state) {
-  SGF.B.createEndBorrow(l, state.storeBorrow);
+                const SILGenFunction::AddressableBuffer::State &state,
+                CleanupState cleanupState) {
+  // Only delete the value if the variable was active on this path.
+  // The stack slot exists within the variable scope regardless, so always
+  // needs to be cleaned up.
+  bool active = isActiveCleanupState(cleanupState);
+  if (active) {
+    SGF.B.createEndBorrow(l, state.storeBorrow);
+  }
   SGF.B.createDeallocStack(l, state.allocStack);
-  if (state.reabstraction) {
+  if (active
+      && state.reabstraction
+      && !state.reabstraction->getType().isTrivial(SGF.F)) {
     SGF.B.createDestroyValue(l, state.reabstraction);
   }
 }
@@ -693,26 +753,15 @@ static void deallocateAddressable(SILGenFunction &SGF,
 /// binding.
 class DeallocateLocalVariableAddressableBuffer : public Cleanup {
   ValueDecl *vd;
+  CleanupHandle destroyVarHandle;
 public:
-  DeallocateLocalVariableAddressableBuffer(ValueDecl *vd) : vd(vd) {}
+  DeallocateLocalVariableAddressableBuffer(ValueDecl *vd,
+                                           CleanupHandle destroyVarHandle)
+    : vd(vd), destroyVarHandle(destroyVarHandle) {}
 
   void emit(SILGenFunction &SGF, CleanupLocation l,
             ForUnwind_t forUnwind) override {
-    auto found = SGF.VarLocs.find(vd);
-    if (found == SGF.VarLocs.end()) {
-      return;
-    }
-    auto &loc = found->second;
-    
-    if (auto &state = loc.addressableBuffer.state) {
-      // The addressable buffer was forced, so clean it up now.
-      deallocateAddressable(SGF, l, *state);
-    } else {
-      // Remember this insert location in case we need to force the addressable
-      // buffer later.
-      SILInstruction *marker = SGF.B.createTuple(l, {});
-      loc.addressableBuffer.cleanupPoints.emplace_back(marker);
-    }
+    SGF.emitLocalVariableAddressableBufferCleanup(l, vd, destroyVarHandle);
   }
 
   void dump(SILGenFunction &SGF) const override {
@@ -779,15 +828,17 @@ public:
       // If this is a let with an initializer or bound value, we only need a
       // buffer if the type is address only or is noncopyable.
       //
-      // For noncopyable types, we always need to box them.
+      // For noncopyable types, we always need to box them, unless they're
+      // bound as a value.
       needsTemporaryBuffer =
-          (lowering->isAddressOnly() && SGF.silConv.useLoweredAddresses()) ||
-              lowering->getLoweredType().isMoveOnly(/*orWrapped=*/false);
+          !lowering->isLoadableOrOpaque(SGF.F) ||
+          (lowering->getLoweredType().isMoveOnly(/*orWrapped=*/false) &&
+           !isNoncopyableBoundAsValue(vd));
     }
 
     // Make sure that we have a non-address only type when binding a
     // @_noImplicitCopy let.
-    if (lowering->isAddressOnly() && vd->isNoImplicitCopy()) {
+    if (lowering->getRecursiveProperties().isAddressOnly() && vd->isNoImplicitCopy()) {
       auto d = diag::noimplicitcopy_used_on_generic_or_existential;
       diagnose(SGF.getASTContext(), vd->getLoc(), d);
     }
@@ -804,22 +855,23 @@ public:
       if (isUninitialized)
         address = SGF.B.createMarkUninitializedVar(vd, address);
       DestroyCleanup = SGF.enterDormantTemporaryCleanup(address, *lowering);
-      SGF.VarLocs[vd] = SILGenFunction::VarLoc(address,
-                                               SILAccessEnforcement::Unknown);
+
+      // N.B. We do not register the address in VarLocs yet so that the capture-
+      // before-definition machinery will diagnose such cases.
     }
     // Push a cleanup to destroy the let declaration.  This has to be
-    // inactive until the variable is initialized: if control flow exits the
+    // inactive until the variable is initialized: if control flow exits
     // before the value is bound, we don't want to destroy the value.
     //
-    // Cleanups are required for all lexically scoped variables to delimite
+    // Cleanups are required for all lexically scoped variables to delimit
     // the variable scope, even if the cleanup does nothing.
     SGF.Cleanups.pushCleanupInState<DestroyLocalVariable>(
       CleanupState::Dormant, vd);
     DestroyCleanup = SGF.Cleanups.getTopCleanup();
-
+    
     // If the binding has an addressable buffer forced, it should be cleaned
     // up at this scope.
-    SGF.enterLocalVariableAddressableBufferScope(vd);
+    SGF.enterLocalVariableAddressableBufferScope(vd, DestroyCleanup);
   }
 
   ~LetValueInitialization() override {
@@ -934,8 +986,15 @@ public:
     if (value->getType().isAddress())
       address = value;
 
-    if (SGF.getASTContext().SILOpts.supportsLexicalLifetimes(SGF.getModule()))
-      value = getValueForLexicalLifetimeBinding(SGF, loc, value, wasPlusOne);
+    if (SGF.getASTContext().SILOpts.supportsLexicalLifetimes(SGF.getModule())) {
+      // Diagnostics about a noncopyable variable that's bound as a value should
+      // point at the variable, like those about a boxed one.
+      SILLocation bindingLoc = loc;
+      if (isNoncopyableBoundAsValue(vd))
+        bindingLoc = RegularLocation(vd);
+      value =
+          getValueForLexicalLifetimeBinding(SGF, bindingLoc, value, wasPlusOne);
+    }
 
     SGF.VarLocs[vd] = SILGenFunction::VarLoc(value,
                                              SILAccessEnforcement::Unknown);
@@ -961,6 +1020,15 @@ public:
         copyOrInitValueIntoSingleBuffer(SGF, loc, value, isInit, address);
     }
 
+    // With opaque values a let without a buffer binds an object, even when the
+    // value arrives in memory, such as a temporary holding a pack result.
+    // FIXME: Drop this once packs are opaque values.
+    if (value.getType().isAddress() && !SGF.silConv.useLoweredAddresses()) {
+      value = (isInit && value.isPlusOne(SGF)) ? SGF.B.createLoadTake(loc, value)
+                                               : SGF.B.createLoadCopy(loc, value);
+      isInit = true;
+    }
+
     // Otherwise, we bind the value.
     if (isInit) {
       // Disable the rvalue expression cleanup, since the let value
@@ -983,7 +1051,17 @@ public:
   void finishInitialization(SILGenFunction &SGF) override {
     assert(!DidFinish &&
            "called LetValueInit::finishInitialization twice!");
-    assert(SGF.VarLocs.count(vd) && "Didn't bind a value to this let!");
+
+    if (address) {
+      // We should have delayed registration to detect forward-declared
+      // captures.
+      assert(!SGF.VarLocs.count(vd) && "Should not have bound the let yet!");
+      SGF.VarLocs[vd] =
+          SILGenFunction::VarLoc(address, SILAccessEnforcement::Unknown);
+    } else {
+      // We should have already registered the variable in the non-address case.
+      assert(SGF.VarLocs.count(vd) && "Didn't bind a value to this let!");
+    }
 
     // Deactivate any cleanups we made when splitting the tuple.
     for (auto cleanup : SplitCleanups)
@@ -1032,29 +1110,52 @@ public:
 } // end anonymous namespace
 
 namespace {
-/// Abstract base class for refutable pattern initializations.
-class RefutablePatternInitialization : public Initialization {
+struct RefutablePatternInitInfo {
   /// This is the label to jump to if the pattern fails to match.
   JumpDest failureDest;
+
+  /// PGO counter for the number of times the true branch is taken.
+  ProfileCounter numTrueTaken;
+
+  /// PGO counter for the number of times the false branch is taken.
+  ProfileCounter numFalseTaken;
+
+  /// A location to use for the initialization instead of the location provided
+  /// from the expression.
+  std::optional<SILLocation> customInitLoc;
+};
+
+/// Abstract base class for refutable pattern initializations.
+class RefutablePatternInitialization : public Initialization {
+  RefutablePatternInitInfo initInfo;
+
 public:
-  RefutablePatternInitialization(JumpDest failureDest)
-    : failureDest(failureDest) {
-    assert(failureDest.isValid() &&
+  RefutablePatternInitialization(RefutablePatternInitInfo initInfo)
+      : initInfo(initInfo) {
+    ASSERT(initInfo.failureDest.isValid() &&
            "Refutable patterns can only exist in failable conditions");
   }
 
-  JumpDest getFailureDest() const { return failureDest; }
+  const RefutablePatternInitInfo &getInitInfo() const { return initInfo; }
+
+  JumpDest getFailureDest() const { return initInfo.failureDest; }
+
+  virtual void copyOrInitValueIntoImpl(SILGenFunction &SGF, SILLocation loc,
+                                       ManagedValue value, bool isInit) = 0;
 
   void copyOrInitValueInto(SILGenFunction &SGF, SILLocation loc,
-                           ManagedValue value, bool isInit) override = 0;
+                           ManagedValue value, bool isInit) override final {
+    auto initLoc = initInfo.customInitLoc.value_or(loc);
+    copyOrInitValueIntoImpl(SGF, initLoc, value, isInit);
+  }
 
   void bindVariable(SILLocation loc, VarDecl *var, ManagedValue value,
                     CanType formalValueType, SILGenFunction &SGF) {
     // Initialize the variable value.
-    InitializationPtr init = SGF.emitInitializationForVarDecl(var, var->isLet());
+    InitializationPtr init =
+        SGF.emitInitializationForVarDecl(var, var->isImmutable());
     RValue(SGF, loc, formalValueType, value).forwardInto(SGF, loc, init.get());
   }
-
 };
 } // end anonymous namespace
 
@@ -1062,17 +1163,18 @@ namespace {
 class ExprPatternInitialization : public RefutablePatternInitialization {
   ExprPattern *P;
 public:
-  ExprPatternInitialization(ExprPattern *P, JumpDest patternFailDest)
-    : RefutablePatternInitialization(patternFailDest), P(P) {}
+  ExprPatternInitialization(ExprPattern *P, RefutablePatternInitInfo initInfo)
+      : RefutablePatternInitialization(initInfo), P(P) {}
 
-  void copyOrInitValueInto(SILGenFunction &SGF, SILLocation loc,
-                           ManagedValue value, bool isInit) override;
+  void copyOrInitValueIntoImpl(SILGenFunction &SGF, SILLocation loc,
+                               ManagedValue value, bool isInit) override;
 };
 } // end anonymous namespace
 
-void ExprPatternInitialization::
-copyOrInitValueInto(SILGenFunction &SGF, SILLocation loc,
-                    ManagedValue value, bool isInit) {
+void ExprPatternInitialization::copyOrInitValueIntoImpl(SILGenFunction &SGF,
+                                                        SILLocation loc,
+                                                        ManagedValue value,
+                                                        bool isInit) {
   assert(isInit && "Only initialization is supported for refutable patterns");
 
   FullExpr scope(SGF.Cleanups, CleanupLocation(P));
@@ -1092,7 +1194,10 @@ copyOrInitValueInto(SILGenFunction &SGF, SILLocation loc,
 
   SILBasicBlock *contBB = SGF.B.splitBlockForFallthrough();
   auto falseBB = SGF.Cleanups.emitBlockForCleanups(getFailureDest(), loc);
-  SGF.B.createCondBranch(loc, i1Value, contBB, falseBB);
+
+  auto &initInfo = getInitInfo();
+  SGF.B.createCondBranch(loc, i1Value, contBB, falseBB, initInfo.numTrueTaken,
+                         initInfo.numFalseTaken);
 
   SGF.B.setInsertionPoint(contBB);
 }
@@ -1104,21 +1209,25 @@ class EnumElementPatternInitialization : public RefutablePatternInitialization {
 public:
   EnumElementPatternInitialization(EnumElementDecl *ElementDecl,
                                    InitializationPtr &&subInitialization,
-                                   JumpDest patternFailDest)
-    : RefutablePatternInitialization(patternFailDest), ElementDecl(ElementDecl),
-      subInitialization(std::move(subInitialization)) {}
-    
-  void copyOrInitValueInto(SILGenFunction &SGF, SILLocation loc,
-                           ManagedValue value, bool isInit) override {
+                                   RefutablePatternInitInfo initInfo)
+      : RefutablePatternInitialization(initInfo), ElementDecl(ElementDecl),
+        subInitialization(std::move(subInitialization)) {}
+
+  void copyOrInitValueIntoImpl(SILGenFunction &SGF, SILLocation loc,
+                               ManagedValue value, bool isInit) override {
     assert(isInit && "Only initialization is supported for refutable patterns");
-    emitEnumMatch(value, ElementDecl, subInitialization.get(), getFailureDest(),
+    emitEnumMatch(value, ElementDecl, subInitialization.get(), getInitInfo(),
                   loc, SGF);
   }
 
   static void emitEnumMatch(ManagedValue value, EnumElementDecl *ElementDecl,
-                            Initialization *subInit, JumpDest FailureDest,
-                            SILLocation loc, SILGenFunction &SGF);
-  
+                            Initialization *subInit,
+                            RefutablePatternInitInfo initInfo, SILLocation loc,
+                            SILGenFunction &SGF);
+
+  bool tryInitializeFromStorageReference(SILGenFunction &SGF, Expr *initializer,
+                                         SILLocation loc) override;
+
   void finishInitialization(SILGenFunction &SGF) override {
     if (subInitialization.get())
       subInitialization->finishInitialization(SGF);
@@ -1174,7 +1283,11 @@ static EnumElementDecl *getOppositeBinaryDecl(const SILGenFunction &SGF,
 
 void EnumElementPatternInitialization::emitEnumMatch(
     ManagedValue value, EnumElementDecl *eltDecl, Initialization *subInit,
-    JumpDest failureDest, SILLocation loc, SILGenFunction &SGF) {
+    RefutablePatternInitInfo initInfo, SILLocation loc, SILGenFunction &SGF) {
+
+  auto failureDest = initInfo.failureDest;
+  auto trueCount = initInfo.numTrueTaken;
+  auto falseCount = initInfo.numFalseTaken;
 
   // Create all of the blocks early so we can maintain a consistent ordering
   // (and update less tests). Break this at your fingers parallel.
@@ -1209,11 +1322,12 @@ void EnumElementPatternInitialization::emitEnumMatch(
   bool inferredBinaryEnum = false;
   if (auto *otherDecl = getOppositeBinaryDecl(SGF, eltDecl)) {
     inferredBinaryEnum = true;
-    switchBuilder.addCase(otherDecl, defaultBlock, nullptr, handler);
+    switchBuilder.addCase(otherDecl, defaultBlock, nullptr, handler,
+                          falseCount);
   } else {
     switchBuilder.addDefaultCase(
         defaultBlock, nullptr, handler,
-        SwitchEnumBuilder::DefaultDispatchTime::BeforeNormalCases);
+        SwitchEnumBuilder::DefaultDispatchTime::BeforeNormalCases, falseCount);
   }
 
   // Always insert the some case at the front of the list. In the default case,
@@ -1247,11 +1361,15 @@ void EnumElementPatternInitialization::emitEnumMatch(
 
         if (mv.getType().isAddress()) {
           // If the enum is address-only, take from the enum we have and load it
-          // if
-          // the element value is loadable.
-          assert((eltTL.isTrivial() || mv.hasCleanup()) &&
+          // if the element value is loadable.
+          assert((eltTL.isTrivial(&SGF.F) || mv.hasCleanup()) &&
                  "must be able to consume value");
-          mv = SGF.B.createUncheckedTakeEnumDataAddr(loc, mv, eltDecl, eltTy);
+          // Binding the payload of a ~C enum in a consuming switch
+	  // must consume the entire enum so that all other cases'
+	  // payloads are no longer live.
+          if (mv.getType().isMoveOnly(/*orWrapped*/ false))
+            mv = SGF.B.createOpaqueConsumeBeginAccess(loc, mv);
+          mv = SGF.B.createUncheckedEnumDataAddrForTake(loc, mv, eltDecl, eltTy);
           // Load a loadable data value.
           if (eltTL.isLoadable())
             mv = SGF.B.createLoadTake(loc, mv);
@@ -1268,7 +1386,7 @@ void EnumElementPatternInitialization::emitEnumMatch(
           // NOTE: The APIs that we are using here will ensure that if we have
           // a trivial value, the load_borrow will become a load [trivial] and
           // the copies will be "automagically" elided.
-          if (boxedTL.isLoadable() || !SGF.silConv.useLoweredAddresses()) {
+          if (boxedTL.isLoadableOrOpaque(SGF.F)) {
             UnenforcedAccess access;
             SILValue accessAddress = access.beginAccess(
                 SGF, loc, boxedValue.getValue(), SILAccessKind::Read);
@@ -1307,7 +1425,8 @@ void EnumElementPatternInitialization::emitEnumMatch(
         // Pass the +1 value down into the sub initialization.
         subInit->copyOrInitValueInto(SGF, loc, mv, /*is an init*/ true);
         expr.exitAndBranch(loc);
-      });
+      },
+      trueCount);
 
   std::move(switchBuilder).emit();
 
@@ -1336,13 +1455,22 @@ class IsPatternInitialization : public RefutablePatternInitialization {
 public:
   IsPatternInitialization(IsPattern *pattern,
                           InitializationPtr &&subInitialization,
-                          JumpDest patternFailDest)
-  : RefutablePatternInitialization(patternFailDest), pattern(pattern),
-    subInitialization(std::move(subInitialization)) {}
-    
-  void copyOrInitValueInto(SILGenFunction &SGF, SILLocation loc,
-                           ManagedValue value, bool isInit) override;
-  
+                          RefutablePatternInitInfo initInfo)
+      : RefutablePatternInitialization(initInfo), pattern(pattern),
+        subInitialization(std::move(subInitialization)) {}
+
+  void copyOrInitValueIntoImpl(SILGenFunction &SGF, SILLocation loc,
+                               ManagedValue value, bool isInit) override;
+
+  /// Emit the cast branching straight to our failure destination, without
+  /// building an intermediate Optional. Returns false if this shape isn't
+  /// supported, in which case the caller falls back to the Optional form.
+  bool tryEmitNoncopyablePatternMatch(SILGenFunction &SGF, SILLocation loc,
+                                     ManagedValue value);
+
+  bool tryInitializeFromStorageReference(SILGenFunction &SGF, Expr *initializer,
+                                         SILLocation loc) override;
+
   void finishInitialization(SILGenFunction &SGF) override {
     if (subInitialization.get())
       subInitialization->finishInitialization(SGF);
@@ -1350,11 +1478,262 @@ public:
 };
 } // end anonymous namespace
 
-void IsPatternInitialization::
-copyOrInitValueInto(SILGenFunction &SGF, SILLocation loc,
-                    ManagedValue value, bool isInit) {
+/// If \p e names storage that may be consumed out of, return the storage
+/// reference to emit as an lvalue; otherwise return null.
+///
+/// A LoadExpr means Sema resolved the reference as an rvalue load out of
+/// mutable lvalue storage -- a `var` local, a `var` stored property, an
+/// `inout`/`consuming` parameter -- which is always consumable. That is the
+/// case findStorageReferenceExprForMoveOnly(..., Consume) recognizes, and it is
+/// why that helper can't be reused here: it requires the LoadExpr
+/// unconditionally, so it rejects every immutable-storage case below.
+///
+/// Immutable storage is referenced directly, with no load, and consuming it is
+/// only *sometimes* legal -- so test the declaration rather than inferring from
+/// the shape. A local `let` may be consumed; a borrowing parameter may not.
+/// Getting that wrong is not merely a missed optimization: consuming a
+/// borrowing parameter emits SIL that mutates an @in_guaranteed argument, which
+/// the SIL verifier rejects outright rather than diagnosing. So this fails
+/// closed -- anything unrecognized returns null and the caller falls back to
+/// the ordinary rvalue path, which is always correct, just unable to preserve
+/// the subject across a failed cast.
+static Expr *findConsumableStorageReference(Expr *e) {
+  Expr *semantic = e->getSemanticsProvidingExpr();
+
+  if (auto *load = dyn_cast<LoadExpr>(semantic))
+    return load->getSubExpr();
+
+  if (auto *dre = dyn_cast<DeclRefExpr>(semantic)) {
+    auto *vd = dyn_cast<VarDecl>(dre->getDecl());
+    // A global or static `let` is only ever borrowed, never consumed.
+    if (!vd || vd->isGlobalStorage())
+      return nullptr;
+    if (auto *pd = dyn_cast<ParamDecl>(vd)) {
+      switch (pd->getSpecifier()) {
+      case ParamSpecifier::Consuming:
+      case ParamSpecifier::LegacyOwned:
+      case ParamSpecifier::ImplicitlyCopyableConsuming:
+        return dre;
+      case ParamSpecifier::Default:
+      case ParamSpecifier::InOut:
+      case ParamSpecifier::Borrowing:
+      case ParamSpecifier::LegacyShared:
+        // Note that Default means *borrowing* for a noncopyable parameter.
+        return nullptr;
+      }
+      // An ownership specifier we don't know about: fail closed.
+      return nullptr;
+    }
+    // A local `let`.
+    return dre;
+  }
+
+  // A `let` stored property is deliberately *not* handled here, even though it
+  // would be a partial consume of a consumable base. Requesting an
+  // OwnedAddressConsume lvalue for an immutable member yields the member's
+  // address under a `begin_access [read]`, so the take_on_success cast would
+  // then consume out of storage covered by a read-only access. Compare how
+  // SILGen otherwise consumes such a property (`eat(h.v)`), which uses
+  // `begin_access [modify]` plus a `copy_addr [take]` into a temporary -- but
+  // that eager take is exactly what makes preserve-on-failure impossible. So
+  // this case needs the access-kind plumbing sorted out first; until then it
+  // falls back to the ordinary rvalue path and diagnoses rather than emitting
+  // SIL whose access marker contradicts what the instruction does.
+
+  return nullptr;
+}
+
+// Try to use the original storage directly rather than a copy of it.
+bool IsPatternInitialization::tryInitializeFromStorageReference(
+    SILGenFunction &SGF, Expr *initializer, SILLocation loc) {
+  if (!subInitialization.get()) {
+    // A statically-satisfied test that binds nothing always matches. Borrow
+    // the subject (it may have side effects) and succeed without a test.
+    if (isWildcardIsPattern(pattern)) {
+      FormalEvaluationScope borrowScope(SGF);
+      return (bool)emitTypeTestOperand(SGF, initializer);
+    }
+
+    // `if case is T = box` or `if case _ as T = box` bind nothing
+    // so they just need to borrow the source within a borrow scope
+    // that is closed in the continuation block.
+    if (!canUseTypeTestForIsa(SGF, pattern->getType()->getCanonicalType(),
+                              pattern->getCastType()->getCanonicalType(),
+                              pattern->getCastKind()))
+      return false;
+
+    FormalEvaluationScope borrowScope(SGF);
+    ManagedValue borrowed = emitTypeTestOperand(SGF, initializer);
+    if (!borrowed || !borrowed.getType().isAddress())
+      return false;
+    return tryEmitNoncopyablePatternMatch(SGF, loc, borrowed);
+  }
+
+  // Binding the payload consumes the subject out of its own storage so that a
+  // *failed* cast can leave it intact. That is specific to a non-`Copyable`
+  // subject; a copyable one has no reason to avoid the ordinary copy.
+  if (!pattern->getType()->isNoncopyable())
+    return false;
+
+  // Ensure we have a plain address-based value cast before emitting anything
+  if (pattern->getCastKind() != CheckedCastKind::ValueCast)
+    return false;
+
+  // Is the subject stored where we can use it directly?  If not, return
+  // false and caller will copy it.
+  Expr *storageExpr = findConsumableStorageReference(initializer);
+  if (!storageExpr)
+    return false;
+
+  // Use the subject directly (not a copy) as the cast's source operand
+  // so a failed cast can leave the original intact for later use.
+  FormalEvaluationScope scope(SGF);
+  LValue lv = SGF.emitLValue(storageExpr, SGFAccessKind::OwnedAddressConsume);
+  ManagedValue addr = SGF.emitConsumedLValue(loc, std::move(lv));
+
+  return tryEmitNoncopyablePatternMatch(SGF, loc, addr);
+}
+
+/// Emit `checked_cast_addr_br [take_on_success]` from \p srcAddr, branching to
+/// \p failureDest on failure and initializing \p subInit with the payload on
+/// success. A failed cast leaves the source untouched.
+static bool emitTakeCastAndBind(SILGenFunction &SGF, SILLocation loc,
+                                ManagedValue srcAddr, CanType sourceType,
+                                CanType targetType,
+                                Initialization *subInitialization,
+                                const RefutablePatternInitInfo &initInfo,
+                                JumpDest failureDest) {
+  auto &targetTL = SGF.getTypeLowering(targetType);
+
+  // Destination buffer for the extracted payload. Note the target may be
+  // loadable (only the source has to actually be in memory).
+  // checked_cast_addr_br writes through an address either way.
+  SILValue destAddr = SGF.emitTemporaryAllocation(loc, targetTL.getLoweredType());
+
+  SILBasicBlock *contBB = SGF.B.splitBlockForFallthrough();
+  SILBasicBlock *failBB = SGF.Cleanups.emitBlockForCleanups(failureDest, loc);
+
+  SGF.B.createCheckedCastAddrBranch(
+      loc, CheckedCastInstOptions(), CastConsumptionKind::TakeOnSuccess,
+      srcAddr.forward(SGF), sourceType, destAddr, targetType, contBB, failBB,
+      initInfo.numTrueTaken, initInfo.numFalseTaken);
+
+  // On the success edge the payload has been moved into destAddr and is ours
+  // to bind.
+  SGF.B.setInsertionPoint(contBB);
+  ManagedValue payload;
+  if (!targetTL.isLoadableOrOpaque(SGF.F)) {
+    payload = SGF.emitManagedBufferWithCleanup(destAddr, targetTL);
+  } else {
+    payload = SGF.emitManagedRValueWithCleanup(
+        SGF.B.createTrivialLoadOr(loc, destAddr, LoadOwnershipQualifier::Take),
+        targetTL);
+  }
+  subInitialization->copyOrInitValueInto(SGF, loc, payload, /*isInit=*/true);
+  // Note: our own finishInitialization() forwards to subInitialization, so
+  // don't finish it here -- doing so would emit the local twice.
+  return true;
+}
+
+/// `if let v = x as? T` (and `guard let`, `while let`) over a non-`Copyable`
+/// subject. Rather than constructing an `Optional<T>` with the cast result
+/// (which would consume `x` even if the cast fails), emit it the same way as
+/// `if case let v as T = x`, using a conditional cast that only consumes on
+/// success.
+bool EnumElementPatternInitialization::tryInitializeFromStorageReference(
+    SILGenFunction &SGF, Expr *initializer, SILLocation loc) {
+  if (!subInitialization.get())
+    return false;
+
+  auto *cast =
+      dyn_cast<ConditionalCheckedCastExpr>(initializer->getSemanticsProvidingExpr());
+  if (!cast || cast->getCastKind() != CheckedCastKind::ValueCast)
+    return false;
+
+  Expr *subject = cast->getSubExpr();
+  Type sourceType = subject->getType();
+  if (!sourceType->isNoncopyable())
+    return false;
+
+  // Deliberately last: getOptionalSomeDecl() can force Optional's members to
+  // load, which ordinary `if let` over a Copyable subject must never trigger
+  // from here.
+  if (ElementDecl != SGF.getASTContext().getOptionalSomeDecl())
+    return false;
+
+  // The take-cast below produces exactly a T. Today an outermost `x as? T`
+  // always has type Optional<T>: CSApply splits an optional source into
+  // bind/inject layers around an inner cast, so it never reaches here. If that
+  // ever changes, fall back to the ordinary lowering rather than mis-bind.
+  CanType targetType = cast->getCastType()->getCanonicalType();
+  Type resultObject = cast->getType()->getOptionalObjectType();
+  if (!resultObject || resultObject->getCanonicalType() != targetType)
+    return false;
+
+  Expr *storageExpr = findConsumableStorageReference(subject);
+  if (!storageExpr)
+    return false;
+
+  FormalEvaluationScope scope(SGF);
+  LValue lv = SGF.emitLValue(storageExpr, SGFAccessKind::OwnedAddressConsume);
+  ManagedValue addr = SGF.emitConsumedLValue(loc, std::move(lv));
+  ASSERT(addr.getType().isAddress());
+
+  return emitTakeCastAndBind(SGF, loc, addr, sourceType->getCanonicalType(),
+                             targetType, subInitialization.get(), getInitInfo(),
+                             getFailureDest());
+}
+
+// If possible, emit a cast that consumes only on success.
+bool IsPatternInitialization::tryEmitNoncopyablePatternMatch(
+    SILGenFunction &SGF, SILLocation loc, ManagedValue value) {
+  // Only the plain address-based value cast is handled here; anything else
+  // (collection downcasts, loadable representations) keeps the existing path.
+  if (pattern->getCastKind() != CheckedCastKind::ValueCast)
+    return false;
+  if (!value.getType().isAddress())
+    return false;
+
+  CanType sourceType = pattern->getType()->getCanonicalType();
+  CanType targetType = pattern->getCastType()->getCanonicalType();
+
+  auto &initInfo = getInitInfo();
+
+  if (!subInitialization.get()) {
+    // `if case is T = box` or `if case _ as T = box`
+    // can use a simple type test.
+    SILBasicBlock *contBB = SGF.B.splitBlockForFallthrough();
+    SILBasicBlock *failBB =
+        SGF.Cleanups.emitBlockForCleanups(getFailureDest(), loc);
+
+    emitTypeTestForIsa(SGF, loc, value, sourceType, targetType, contBB,
+                       failBB, initInfo.numTrueTaken,
+                       initInfo.numFalseTaken);
+
+    SGF.B.setInsertionPoint(contBB);
+    return true;
+  }
+
+  return emitTakeCastAndBind(SGF, loc, value, sourceType, targetType,
+                             subInitialization.get(), initInfo,
+                             getFailureDest());
+}
+
+void IsPatternInitialization::copyOrInitValueIntoImpl(SILGenFunction &SGF,
+                                                      SILLocation loc,
+                                                      ManagedValue value,
+                                                      bool isInit) {
   assert(isInit && "Only initialization is supported for refutable patterns");
-  
+
+  // For a non-`Copyable` subject, first try emitting the direct-branch form
+  // without producing the intermediate optional.  That encodes the success
+  // status in the CFG which makes it possible to selectively consume only on
+  // success.
+  if (pattern->getType()->isNoncopyable() &&
+      tryEmitNoncopyablePatternMatch(SGF, loc, value)) {
+    return;
+  }
+
   // Try to perform the cast to the destination type, producing an optional that
   // indicates whether we succeeded.
   auto destType = OptionalType::get(pattern->getCastType());
@@ -1367,9 +1746,9 @@ copyOrInitValueInto(SILGenFunction &SGF, SILLocation loc,
 
   // Now that we have our result as an optional, we can use an enum projection
   // to do all the work.
-  EnumElementPatternInitialization::
-  emitEnumMatch(value, SGF.getASTContext().getOptionalSomeDecl(),
-                subInitialization.get(), getFailureDest(), loc, SGF);
+  EnumElementPatternInitialization::emitEnumMatch(
+      value, SGF.getASTContext().getOptionalSomeDecl(), subInitialization.get(),
+      getInitInfo(), loc, SGF);
 }
 
 namespace {
@@ -1377,17 +1756,18 @@ class BoolPatternInitialization : public RefutablePatternInitialization {
   BoolPattern *pattern;
 public:
   BoolPatternInitialization(BoolPattern *pattern,
-                            JumpDest patternFailDest)
-    : RefutablePatternInitialization(patternFailDest), pattern(pattern) {}
+                            RefutablePatternInitInfo initInfo)
+      : RefutablePatternInitialization(initInfo), pattern(pattern) {}
 
-  void copyOrInitValueInto(SILGenFunction &SGF, SILLocation loc,
-                           ManagedValue value, bool isInit) override;
+  void copyOrInitValueIntoImpl(SILGenFunction &SGF, SILLocation loc,
+                               ManagedValue value, bool isInit) override;
 };
 } // end anonymous namespace
 
-void BoolPatternInitialization::
-copyOrInitValueInto(SILGenFunction &SGF, SILLocation loc,
-                    ManagedValue value, bool isInit) {
+void BoolPatternInitialization::copyOrInitValueIntoImpl(SILGenFunction &SGF,
+                                                        SILLocation loc,
+                                                        ManagedValue value,
+                                                        bool isInit) {
   assert(isInit && "Only initialization is supported for refutable patterns");
 
   // Extract the i1 from the Bool struct.
@@ -1400,10 +1780,75 @@ copyOrInitValueInto(SILGenFunction &SGF, SILLocation loc,
 
   if (!pattern->getValue())
     std::swap(trueBB, falseBB);
-  SGF.B.createCondBranch(loc, i1Value, trueBB, falseBB);
+
+  auto &initInfo = getInitInfo();
+  SGF.B.createCondBranch(loc, i1Value, trueBB, falseBB, initInfo.numTrueTaken,
+                         initInfo.numFalseTaken);
   SGF.B.setInsertionPoint(contBB);
 }
 
+namespace {
+/// An initialization for a borrowing pattern binding (if let, if case, etc.)
+/// This handles borrowing similar to switch statement borrowing patterns.
+class BorrowBindingInitialization : public Initialization {
+  Pattern *pattern;
+  VarDecl *var;
+
+public:
+  BorrowBindingInitialization(Pattern *pattern, VarDecl *var)
+      : pattern(pattern), var(var) {
+    ASSERT(var->getIntroducer() == VarDecl::Introducer::Borrowing);
+  }
+
+  bool isBorrow() override { return true; }
+
+  void copyOrInitValueInto(SILGenFunction &SGF, SILLocation loc,
+                           ManagedValue value, bool isInit) override {
+
+    ManagedValue bindValue = value;
+    if (!SGF.useLoweredAddresses()) {
+      bindValue = bindValue.copy(SGF, loc);
+    }
+
+    // mark_unresolved_non_copyable_value drives the move-only checker, which
+    // has nothing to check for a copyable value. It also has to own the value
+    // it checks; a guaranteed value cannot be consumed to begin with.
+    if (bindValue.getType().isMoveOnly() &&
+        (bindValue.getType().isAddress() || bindValue.isPlusOne(SGF))) {
+      bindValue = SGF.B.createMarkUnresolvedNonCopyableValueInst(
+          pattern, bindValue,
+          MarkUnresolvedNonCopyableValueInst::CheckKind::NoConsumeOrAssign,
+          MarkUnresolvedNonCopyableValueInst::IsStrict);
+    }
+
+    SGF.VarLocs[var] = SILGenFunction::VarLoc(bindValue.getValue(),
+                                              SILAccessEnforcement::Unknown);
+
+    // Rewind to the bound value's definition so the buffer's insertion-point
+    // marker dominates it, while its cleanup is still pushed after the value's.
+    {
+      SavedInsertionPointRAII savedIP(SGF.B);
+      if (auto *def = bindValue.getValue()->getDefiningInstruction())
+        SGF.B.setInsertionPoint(def);
+      // The borrow ends with a formal access (see emitBorrowInto), so the
+      // buffer's scope has to as well.
+      SGF.enterLocalVariableAddressableBufferScope(
+          var, CleanupHandle::invalid(), /*endsWithFormalAccess=*/true);
+    }
+
+    // Emit debug info for the borrowed noncopyable binding.
+    if (EmitDebugValueOnInit) {
+      RegularLocation VarLoc(var);
+      SILDebugVariable DbgVar(var->getName().str(), var->isLet(), /*ArgNo=*/0);
+      SGF.B.emitDebugDescription(VarLoc, bindValue.getValue(), DbgVar);
+    }
+  }
+
+  void finishInitialization(SILGenFunction &SGF) override {
+    // Nothing special needed
+  }
+};
+} // end anonymous namespace
 
 namespace {
 
@@ -1419,15 +1864,15 @@ struct InitializationForPattern
 {
   SILGenFunction &SGF;
 
-  /// This is the place that should be jumped to if the pattern fails to match.
-  /// This is invalid for irrefutable pattern initializations.
-  JumpDest patternFailDest;
-
+  RefutablePatternInitInfo initInfo;
   bool generateDebugInfo = true;
 
   InitializationForPattern(SILGenFunction &SGF, JumpDest patternFailDest,
-                           bool generateDebugInfo)
-      : SGF(SGF), patternFailDest(patternFailDest),
+                           bool generateDebugInfo, ProfileCounter numTrueTaken,
+                           ProfileCounter numFalseTaken,
+                           std::optional<SILLocation> customInitLoc)
+      : SGF(SGF),
+        initInfo({patternFailDest, numTrueTaken, numFalseTaken, customInitLoc}),
         generateDebugInfo(generateDebugInfo) {}
 
   // Paren, Typed, and Var patterns are noops, just look through them.
@@ -1440,11 +1885,14 @@ struct InitializationForPattern
   InitializationPtr visitBindingPattern(BindingPattern *P) {
     return visit(P->getSubPattern());
   }
+  InitializationPtr visitOpaquePattern(OpaquePattern *P) {
+    return visit(P->getSubPattern());
+  }
 
   // AnyPatterns (i.e, _) don't require any storage. Any value bound here will
   // just be dropped.
   InitializationPtr visitAnyPattern(AnyPattern *P) {
-    return InitializationPtr(new BlackHoleInitialization());
+    return InitializationPtr(new BlackHoleInitialization(P->isBorrowing()));
   }
 
   // Bind to a named pattern by creating a memory location and initializing it
@@ -1456,8 +1904,13 @@ struct InitializationForPattern
       return InitializationPtr(new BlackHoleInitialization());
     }
 
-    return SGF.emitInitializationForVarDecl(P->getDecl(), P->getDecl()->isLet(),
-                                            generateDebugInfo);
+    if (P->getDecl()->getIntroducer() == VarDecl::Introducer::Borrowing) {
+      return InitializationPtr(
+          new BorrowBindingInitialization(P, P->getDecl()));
+    }
+
+    return SGF.emitInitializationForVarDecl(
+        P->getDecl(), P->getDecl()->isImmutable(), generateDebugInfo);
   }
 
   // Bind a tuple pattern by aggregating the component variables into a
@@ -1474,30 +1927,38 @@ struct InitializationForPattern
     InitializationPtr subInit;
     if (auto *subP = P->getSubPattern())
       subInit = visit(subP);
-    auto *res = new EnumElementPatternInitialization(P->getElementDecl(),
-                                                     std::move(subInit),
-                                                     patternFailDest);
+    auto *res = new EnumElementPatternInitialization(
+        P->getElementDecl(), std::move(subInit), initInfo);
     return InitializationPtr(res);
   }
   InitializationPtr visitOptionalSomePattern(OptionalSomePattern *P) {
     InitializationPtr subInit = visit(P->getSubPattern());
-    auto *res = new EnumElementPatternInitialization(P->getElementDecl(),
-                                                     std::move(subInit),
-                                                     patternFailDest);
+    auto *res = new EnumElementPatternInitialization(
+        P->getElementDecl(), std::move(subInit), initInfo);
     return InitializationPtr(res);
   }
   InitializationPtr visitIsPattern(IsPattern *P) {
+    // A statically-satisfied test that binds nothing matches any value, so it
+    // needs no test and no storage.  Copyable subjects behave exactly like `_`;
+    // noncopyable subjects get borrowed later on.
+    if (isWildcardIsPattern(P) && !P->getType()->isNoncopyable())
+      return InitializationPtr(new BlackHoleInitialization());
+
     InitializationPtr subInit;
     if (auto *subP = P->getSubPattern())
-      subInit = visit(subP);
-    return InitializationPtr(new IsPatternInitialization(P, std::move(subInit),
-                                                         patternFailDest));
+      if (!patternNeedsNoPayload(subP)) {
+	// Simplify `case _ as T` to `case is T` by handling it with no
+	// sub-initialization.
+        subInit = visit(subP);
+      }
+    return InitializationPtr(
+        new IsPatternInitialization(P, std::move(subInit), initInfo));
   }
   InitializationPtr visitBoolPattern(BoolPattern *P) {
-    return InitializationPtr(new BoolPatternInitialization(P, patternFailDest));
+    return InitializationPtr(new BoolPatternInitialization(P, initInfo));
   }
   InitializationPtr visitExprPattern(ExprPattern *P) {
-    return InitializationPtr(new ExprPatternInitialization(P, patternFailDest));
+    return InitializationPtr(new ExprPatternInitialization(P, initInfo));
   }
 };
 
@@ -1518,7 +1979,7 @@ SILGenFunction::emitInitializationForVarDecl(VarDecl *vd, bool forceImmutable,
     assert(SILDebugClient && "Debugger client doesn't support SIL");
     SILValue SV = SILDebugClient->emitLValueForVariable(vd, B);
 
-    VarLocs[vd] = VarLoc(SV, SILAccessEnforcement::Dynamic);
+    VarLocs[vd] = VarLoc(SV, SILAccessEnforcement::Unsafe);
     return InitializationPtr(new KnownAddressInitialization(SV));
   }
 
@@ -1528,8 +1989,10 @@ SILGenFunction::emitInitializationForVarDecl(VarDecl *vd, bool forceImmutable,
 
   // If this is a 'let' initialization for a copyable non-global, set up a let
   // binding, which stores the initialization value into VarLocs directly.
+  // So does a noncopyable 'let' that's bound as a value.
   if (forceImmutable && vd->getDeclContext()->isLocalContext() &&
-      !isa<ReferenceStorageType>(varType) && !varType->isNoncopyable())
+      !isa<ReferenceStorageType>(varType) &&
+      (varType->isCopyable() || isNoncopyableBoundAsValue(vd)))
     return InitializationPtr(new LetValueInitialization(vd, *this));
 
   // If the variable has no initial value, emit a mark_uninitialized instruction
@@ -1645,6 +2108,13 @@ void SILGenFunction::emitPatternBinding(PatternBindingDecl *PBD, unsigned idx,
     return initialization->finishUninitialized(*this);
   }
 
+  // In case of a borrowing binding, we do not want the scope to be limited to
+  // this function.
+  if (initialization.get()->isBorrow()) {
+    emitExprInto(initExpr, initialization.get());
+    return;
+  }
+
   // Otherwise, an initial value expression was specified by the decl... emit it
   // into the initialization.
   FullExpr Scope(Cleanups, CleanupLocation(initExpr));
@@ -1685,12 +2155,15 @@ void SILGenFunction::visitVarDecl(VarDecl *D) {
   if (D->getAttrs().hasAttribute<CustomAttr>()) {
     // Emit the property wrapper backing initializer if necessary.
     auto initInfo = D->getPropertyWrapperInitializerInfo();
-    if (initInfo.hasInitFromWrappedValue())
+    if (initInfo.hasInitFromWrappedValue()) {
       SGM.emitPropertyWrapperBackingInitializer(D);
+      // For local context emission
+      SGM.emitPropertyWrappedFieldInitAccessor(D);
+    }
   }
 
   // Emit lazy and property wrapper backing storage.
-  D->visitAuxiliaryDecls([&](VarDecl *var) {
+  D->visitAuxiliaryVars(/*forNameLookup*/ false, [&](VarDecl *var) {
     if (auto *patternBinding = var->getParentPatternBinding())
       visitPatternBindingDecl(patternBinding);
 
@@ -1705,12 +2178,12 @@ void SILGenFunction::visitVarDecl(VarDecl *D) {
 
 void SILGenFunction::visitMacroExpansionDecl(MacroExpansionDecl *D) {
   D->forEachExpandedNode([&](ASTNode node) {
-    if (auto *expr = node.dyn_cast<Expr *>())
+    if (auto *expr = dyn_cast<Expr *>(node))
       emitIgnoredExpr(expr);
-    else if (auto *stmt = node.dyn_cast<Stmt *>())
+    else if (auto *stmt = dyn_cast<Stmt *>(node))
       emitStmt(stmt);
     else
-      visit(node.get<Decl *>());
+      visit(cast<Decl *>(node));
   });
 }
 
@@ -1720,13 +2193,32 @@ void SILGenFunction::visitMacroExpansionDecl(MacroExpansionDecl *D) {
 /// condition has matched and any bound variables are in scope.
 ///
 void SILGenFunction::emitStmtCondition(StmtCondition Cond, JumpDest FalseDest,
-                                       SILLocation loc,
+                                       Stmt *parentStmt,
                                        ProfileCounter NumTrueTaken,
                                        ProfileCounter NumFalseTaken) {
+  // FIXME: The PGO counters here will be inaccurate when we have multiple
+  // conditions.
 
   assert(B.hasValidInsertionPoint() &&
          "emitting condition at unreachable point");
-  
+
+  ASSERT(parentStmt);
+  auto loc = SILLocation(parentStmt);
+
+  // If this is the implicit continue loop for a for-each statement, we
+  // want to treat the location of the condition (e.g the implicit `next()`
+  // unwrap) as being the explicit location of the loop header for debug info.
+  // This ensures that stepping-over in a loop includes the header.
+  std::optional<SILLocation> customInitLoc;
+  if (auto *WS = dyn_cast<WhileStmt>(parentStmt)) {
+    if (auto *FES = WS->getParentForEach()) {
+      if (!FES->isImplicit() && FES->getContinueTarget() == WS) {
+        loc.markExplicit();
+        customInitLoc.emplace(loc);
+      }
+    }
+  }
+
   for (const auto &elt : Cond) {
     SILLocation booleanTestLoc = loc;
     SILValue booleanTestValue;
@@ -1737,20 +2229,39 @@ void SILGenFunction::emitStmtCondition(StmtCondition Cond, JumpDest FalseDest,
           // scope ends. The cleanup location loc isn't the perfect source location
           // but it's close enough.
           B.getSILGenFunction().enterDebugScope(loc, /*isBindingScope=*/true);
-        InitializationPtr initialization =
-          emitPatternBindingInitialization(elt.getPattern(), FalseDest);
+          InitializationPtr initialization = emitPatternBindingInitialization(
+              elt.getPattern(), FalseDest, /*debugInfo*/ true, NumTrueTaken,
+              NumFalseTaken, customInitLoc);
 
-      // Emit the initial value into the initialization.
-      FullExpr Scope(Cleanups, CleanupLocation(elt.getInitializer()));
-      emitExprInto(elt.getInitializer(), initialization.get(), loc);
-      // Pattern bindings handle their own tests, we don't need a boolean test.
-      continue;
+          if (initialization->isBorrow()) {
+            emitExprInto(elt.getInitializer(), initialization.get(), loc);
+            continue;
+          }
+
+          // Try directly accessing the initializer's storage instead of copying
+          // into an rvalue, so that we can leave it unconsumed if the pattern
+          // fails.
+          if (initialization->tryInitializeFromStorageReference(
+                  *this, elt.getInitializer(), loc)) {
+            // We are now on the match-succeeded path, with the binding in
+            // place; finish it as forwardInto() would have.
+            initialization->finishInitialization(*this);
+            continue;
+          }
+
+          // Emit the initial value into the initialization.
+          FullExpr Scope(Cleanups, CleanupLocation(elt.getInitializer()));
+          emitExprInto(elt.getInitializer(), initialization.get(), loc);
+          // Pattern bindings handle their own tests, we don't need a boolean
+          // test.
+          continue;
     }
 
     case StmtConditionElement::CK_Boolean: { // Handle boolean conditions.
       auto *expr = elt.getBoolean();
       // Evaluate the condition as an i1 value (guaranteed by Sema).
       FullExpr Scope(Cleanups, CleanupLocation(expr));
+      FormalEvaluationScope EvalScope(*this);
       booleanTestValue = emitRValue(expr).forwardAsSingleValue(*this, expr);
       booleanTestValue = emitUnwrapIntegerResult(expr, booleanTestValue);
       booleanTestLoc = expr;
@@ -1802,8 +2313,8 @@ void SILGenFunction::emitStmtCondition(StmtCondition Cond, JumpDest FalseDest,
     // on success we fall through to a new block.
     auto FailBB = Cleanups.emitBlockForCleanups(FalseDest, loc);
     SILBasicBlock *ContBB = createBasicBlock();
-    B.createCondBranch(booleanTestLoc, booleanTestValue, ContBB, FailBB,
-                       NumTrueTaken, NumFalseTaken);
+    B.createCondBranch(customInitLoc.value_or(booleanTestLoc), booleanTestValue,
+                       ContBB, FailBB, NumTrueTaken, NumFalseTaken);
 
     // Finally, emit the continue block and keep emitting the rest of the
     // condition.
@@ -1812,9 +2323,20 @@ void SILGenFunction::emitStmtCondition(StmtCondition Cond, JumpDest FalseDest,
 }
 
 InitializationPtr SILGenFunction::emitPatternBindingInitialization(
-    Pattern *P, JumpDest failureDest, bool generateDebugInfo) {
+    Pattern *P, JumpDest failureDest, bool generateDebugInfo,
+    ProfileCounter numTrueTaken, ProfileCounter numFalseTaken,
+    std::optional<SILLocation> customInitLoc) {
+  // We only currently support PGO for single top-level refutable patterns
+  // since we don't track counters for individual refutable bits.
+  if (!P->getSemanticsProvidingPattern()->isSingleRefutablePattern(
+          /*allowIsPatternCoercion*/ false)) {
+    numTrueTaken = ProfileCounter();
+    numFalseTaken = ProfileCounter();
+  }
   auto init =
-      InitializationForPattern(*this, failureDest, generateDebugInfo).visit(P);
+      InitializationForPattern(*this, failureDest, generateDebugInfo,
+                               numTrueTaken, numFalseTaken, customInitLoc)
+          .visit(P);
   init->setEmitDebugValueOnInit(generateDebugInfo);
   return init;
 }
@@ -1829,6 +2351,34 @@ CleanupHandle SILGenFunction::enterDeallocStackCleanup(SILValue temp) {
 CleanupHandle SILGenFunction::enterDestroyCleanup(SILValue valueOrAddr) {
   Cleanups.pushCleanup<ReleaseValueCleanup>(valueOrAddr);
   return Cleanups.getTopCleanup();
+}
+
+namespace {
+class EndFormalScopeCleanup : public Cleanup {
+  SILValue v;
+public:
+  EndFormalScopeCleanup(SILValue v) : v(v) {
+    ASSERT(v && "formal scope value binding must be nonnull");
+  }
+
+  void emit(SILGenFunction &SGF, CleanupLocation l,
+            ForUnwind_t forUnwind) override {
+    SGF.B.createEndFormalScope(l, v);
+  }
+
+  void dump(SILGenFunction &) const override {
+#ifndef NDEBUG
+    llvm::errs() << "EndFormalScope\n"
+                 << "State:" << getState() << "\n"
+                 << "Value:" << v << "\n";
+#endif
+  }
+};
+}
+
+void SILGenFunction::enterFormalScopeCleanup(SILLocation loc,
+                                             SILValue value) {
+  Cleanups.pushCleanup<EndFormalScopeCleanup>(value);
 }
 
 namespace {
@@ -1876,6 +2426,7 @@ namespace {
     void emit(SILGenFunction &SGF, CleanupLocation l,
               ForUnwind_t forUnwind) override {
       switch (repr) {
+      case ExistentialRepresentation::COM:
       case ExistentialRepresentation::None:
       case ExistentialRepresentation::Class:
       case ExistentialRepresentation::Metatype:
@@ -1919,35 +2470,6 @@ CleanupHandle SILGenFunction::enterDeinitExistentialCleanup(
 }
 
 namespace {
-  /// A cleanup that cancels an asynchronous task.
-  class CancelAsyncTaskCleanup: public Cleanup {
-    SILValue task;
-  public:
-    CancelAsyncTaskCleanup(SILValue task) : task(task) { }
-
-    void emit(SILGenFunction &SGF, CleanupLocation l,
-              ForUnwind_t forUnwind) override {
-      SILValue borrowedTask = SGF.B.createBeginBorrow(l, task);
-      SGF.emitCancelAsyncTask(l, borrowedTask);
-      SGF.B.createEndBorrow(l, borrowedTask);
-    }
-
-    void dump(SILGenFunction &) const override {
-#ifndef NDEBUG
-      llvm::errs() << "CancelAsyncTaskCleanup\n"
-                   << "Task:" << task << "\n";
-#endif
-    }
-  };
-} // end anonymous namespace
-
-CleanupHandle SILGenFunction::enterCancelAsyncTaskCleanup(SILValue task) {
-  Cleanups.pushCleanupInState<CancelAsyncTaskCleanup>(
-      CleanupState::Active, task);
-  return Cleanups.getTopCleanup();
-}
-
-namespace {
 /// A cleanup that destroys the AsyncLet along with the child task and record.
 class AsyncLetCleanup: public Cleanup {
   SILValue alet;
@@ -1987,7 +2509,7 @@ InitializationPtr SILGenFunction::emitLocalVariableWithCleanup(
 }
 
 /// Create an Initialization for an uninitialized temporary.
-std::unique_ptr<TemporaryInitialization>
+TemporaryInitializationPtr
 SILGenFunction::emitTemporary(SILLocation loc, const TypeLowering &tempTL) {
   SILValue addr = emitTemporaryAllocation(loc, tempTL.getLoweredType());
   if (addr->getType().isMoveOnly())
@@ -1997,7 +2519,7 @@ SILGenFunction::emitTemporary(SILLocation loc, const TypeLowering &tempTL) {
   return useBufferAsTemporary(addr, tempTL);
 }
 
-std::unique_ptr<TemporaryInitialization>
+TemporaryInitializationPtr
 SILGenFunction::emitFormalAccessTemporary(SILLocation loc,
                                           const TypeLowering &tempTL) {
   SILValue addr = emitTemporaryAllocation(loc, tempTL.getLoweredType());
@@ -2007,23 +2529,23 @@ SILGenFunction::emitFormalAccessTemporary(SILLocation loc,
         MarkUnresolvedNonCopyableValueInst::CheckKind::ConsumableAndAssignable);
   CleanupHandle cleanup =
       enterDormantFormalAccessTemporaryCleanup(addr, loc, tempTL);
-  return std::unique_ptr<TemporaryInitialization>(
+  return TemporaryInitializationPtr(
       new TemporaryInitialization(addr, cleanup));
 }
 
 /// Create an Initialization for an uninitialized buffer.
-std::unique_ptr<TemporaryInitialization>
+TemporaryInitializationPtr
 SILGenFunction::useBufferAsTemporary(SILValue addr,
                                      const TypeLowering &tempTL) {
   CleanupHandle cleanup = enterDormantTemporaryCleanup(addr, tempTL);
-  return std::unique_ptr<TemporaryInitialization>(
+  return TemporaryInitializationPtr(
                                     new TemporaryInitialization(addr, cleanup));
 }
 
 CleanupHandle
 SILGenFunction::enterDormantTemporaryCleanup(SILValue addr,
                                              const TypeLowering &tempTL) {
-  if (tempTL.isTrivial())
+  if (tempTL.isTrivial(&F))
     return CleanupHandle::invalid();
 
   Cleanups.pushCleanupInState<ReleaseValueCleanup>(CleanupState::Dormant, addr);
@@ -2078,7 +2600,7 @@ SILGenFunction::emitFormalAccessManagedBufferWithCleanup(SILLocation loc,
                                                          SILValue addr) {
   assert(isInFormalEvaluationScope() && "Must be in formal evaluation scope");
   auto &lowering = getTypeLowering(addr->getType());
-  if (lowering.isTrivial())
+  if (lowering.isTrivial(&F))
     return ManagedValue::forTrivialAddressRValue(addr);
 
   auto &cleanup = Cleanups.pushCleanup<FormalAccessReleaseValueCleanup>();
@@ -2093,7 +2615,7 @@ SILGenFunction::emitFormalAccessManagedRValueWithCleanup(SILLocation loc,
                                                          SILValue value) {
   assert(isInFormalEvaluationScope() && "Must be in formal evaluation scope");
   auto &lowering = getTypeLowering(value->getType());
-  if (lowering.isTrivial())
+  if (lowering.isTrivial(&F))
     return ManagedValue::forRValueWithoutOwnership(value);
 
   auto &cleanup = Cleanups.pushCleanup<FormalAccessReleaseValueCleanup>();
@@ -2106,7 +2628,7 @@ SILGenFunction::emitFormalAccessManagedRValueWithCleanup(SILLocation loc,
 CleanupHandle SILGenFunction::enterDormantFormalAccessTemporaryCleanup(
     SILValue addr, SILLocation loc, const TypeLowering &tempTL) {
   assert(isInFormalEvaluationScope() && "Must be in formal evaluation scope");
-  if (tempTL.isTrivial())
+  if (tempTL.isTrivial(&F))
     return CleanupHandle::invalid();
 
   auto &cleanup = Cleanups.pushCleanup<FormalAccessReleaseValueCleanup>();
@@ -2139,6 +2661,8 @@ void SILGenFunction::destroyLocalVariable(SILLocation silLoc, VarDecl *vd) {
       B.emitDestroyValueOperation(silLoc, value);
     }
   };
+  
+  B.createEndFormalScope(silLoc, VarLocs[vd].value);
 
   // For a heap variable, the box is responsible for the value. We just need
   // to give up our retain count on it.
@@ -2235,25 +2759,85 @@ void SILGenFunction::destroyLocalVariable(SILLocation silLoc, VarDecl *vd) {
   llvm_unreachable("unhandled case");
 }
 
-void
-SILGenFunction::enterLocalVariableAddressableBufferScope(VarDecl *decl) {
+void SILGenFunction::enterLocalVariableAddressableBufferScope(
+    VarDecl *decl, CleanupHandle destroyCleanup, bool endsWithFormalAccess) {
   auto marker = B.createTuple(decl, {});
-  AddressableBuffers[decl] = marker;
-  Cleanups.pushCleanup<DeallocateLocalVariableAddressableBuffer>(decl);
+  AddressableBuffers[decl].insertPoint = marker;
+  Cleanups.pushCleanup<DeallocateLocalVariableAddressableBuffer>(decl, destroyCleanup);
+  if (endsWithFormalAccess) {
+    assert(isInFormalEvaluationScope() && "Must be in formal evaluation scope");
+    assert(!destroyCleanup.isValid() &&
+           "the formal access can't track the state of another cleanup");
+    FormalEvalContext.push<AddressableBufferFormalAccess>(
+        SILLocation(decl), Cleanups.getTopCleanup(), decl);
+  }
+}
+
+void SILGenFunction::emitLocalVariableAddressableBufferCleanup(
+    CleanupLocation l, ValueDecl *vd, CleanupHandle destroyVarHandle) {
+  auto addressableBuffer = getAddressableBufferInfo(vd);
+  if (!addressableBuffer) {
+    return;
+  }
+
+  // Reflect the state of the variable's original cleanup.
+  CleanupState cleanupState = CleanupState::Active;
+  if (destroyVarHandle.isValid()) {
+    cleanupState = Cleanups.getCleanup(destroyVarHandle).getState();
+  }
+
+  if (auto *state = addressableBuffer->getState()) {
+    // The addressable buffer was already forced, so clean up now.
+    deallocateAddressable(*this, l, *state, cleanupState);
+  } else {
+    // Remember this insert location in case we need to force the addressable
+    // buffer later.
+    SILInstruction *marker = B.createTuple(l, {});
+    addressableBuffer->cleanupPoints.push_back({marker, cleanupState});
+  }
+}
+
+static bool isFullyAbstractedLowering(SILGenFunction &SGF,
+                                      Type formalType, SILType loweredType) {
+  return SGF.getLoweredType(AbstractionPattern::getOpaque(), formalType)
+            .getASTType()
+    == loweredType.getASTType();
+}
+
+static bool isNaturallyFullyAbstractedType(SILGenFunction &SGF,
+                                           Type formalType) {
+  return isFullyAbstractedLowering(SGF, formalType, SGF.getLoweredType(formalType));
 }
 
 SILValue
-SILGenFunction::getLocalVariableAddressableBuffer(VarDecl *decl,
-                                                  SILLocation curLoc,
-                                                  ValueOwnership ownership) {
+SILGenFunction::getVariableAddressableBuffer(VarDecl *decl,
+                                             SILLocation curLoc,
+                                             ValueOwnership ownership) {
+  // For locals, we might be able to retroactively produce a local addressable
+  // representation. 
   auto foundVarLoc = VarLocs.find(decl);
   if (foundVarLoc == VarLocs.end()) {
+    // If it's not local, is it at least a global stored variable?
+    if (decl->isGlobalStorage()) {
+      // Is the global immutable?
+      if (!decl->isLet()) {
+        return SILValue();
+      }
+    
+      // Does the storage naturally have a fully abstracted representation?
+      if (!isNaturallyFullyAbstractedType(*this, decl->getTypeInContext())) {
+        return SILValue();
+      }
+
+      // We can get the stable address via the addressor.
+      return emitGlobalVariableRef(curLoc, decl, std::nullopt).getUnmanagedValue();
+    }
     return SILValue();
   }
   
   auto value = foundVarLoc->second.value;
   auto access = foundVarLoc->second.access;
-  auto *state = foundVarLoc->second.addressableBuffer.state.get();
+  auto *state = getAddressableBufferInfo(decl)->getState();
   
   SILType fullyAbstractedTy = getLoweredType(AbstractionPattern::getOpaque(),
                                      decl->getTypeInContext()->getRValueType());
@@ -2261,7 +2845,8 @@ SILGenFunction::getLocalVariableAddressableBuffer(VarDecl *decl,
   // Check whether the bound value is inherently suitable for addressability.
   // It must already be in memory and fully abstracted.
   if (value->getType().isAddress()
-      && fullyAbstractedTy.getASTType() == value->getType().getASTType()) {
+      && isFullyAbstractedLowering(*this, decl->getTypeInContext()->getRValueType(),
+                                   value->getType())) {
     SILValue address = value;
     // Begin an access if the address is mutable.
     if (access != SILAccessEnforcement::Unknown) {
@@ -2281,7 +2866,28 @@ SILGenFunction::getLocalVariableAddressableBuffer(VarDecl *decl,
   }
   
   assert(ownership == ValueOwnership::Shared);
-  
+
+  // The address of a guaranteed indirect argument is value_to_address of the
+  // argument. A buffer that holds a copy of it would have a different address.
+  if (auto *param = dyn_cast<ParamDecl>(decl)) {
+    auto found = GuaranteedIndirectArguments.find(param);
+    if (found != GuaranteedIndirectArguments.end() &&
+        isFullyAbstractedLowering(*this,
+                                  decl->getTypeInContext()->getRValueType(),
+                                  found->second->getType())) {
+      SILValue address = B.createValueToAddress(curLoc, found->second);
+      if (value->getType().isMoveOnlyWrapped()) {
+        address = B.createCopyableToMoveOnlyWrapperAddr(curLoc, address);
+      }
+      if (address->getType().isMoveOnly()) {
+        address = B.createMarkUnresolvedNonCopyableValueInst(
+            address.getLoc(), address,
+            MarkUnresolvedNonCopyableValueInst::CheckKind::NoConsumeOrAssign);
+      }
+      return address;
+    }
+  }
+
   // Check whether the in-memory representation has already been forced.
   if (state) {
     return state->storeBorrow;
@@ -2291,10 +2897,12 @@ SILGenFunction::getLocalVariableAddressableBuffer(VarDecl *decl,
   SILValue reabstraction, allocStack, storeBorrow;
   {
     SavedInsertionPointRAII save(B);
-    ASSERT(AddressableBuffers.find(decl) != AddressableBuffers.end()
-           && "local variable did not have an addressability scope set");
-    auto insertPoint = AddressableBuffers[decl].insertPoint;
-    B.setInsertionPoint(insertPoint);
+    auto *addressableBuffer = getAddressableBufferInfo(decl);
+
+    assert(addressableBuffer
+           && addressableBuffer->insertPoint
+           && "didn't find an insertion point for the addressable buffer");
+    B.setInsertionPoint(addressableBuffer->insertPoint);
     auto allocStackTy = fullyAbstractedTy;
     if (value->getType().isMoveOnlyWrapped()) {
       allocStackTy = allocStackTy.addingMoveOnlyWrapper();
@@ -2312,8 +2920,17 @@ SILGenFunction::getLocalVariableAddressableBuffer(VarDecl *decl,
     SavedInsertionPointRAII save(B);
     if (isa<ParamDecl>(decl)) {
       B.setInsertionPoint(allocStack->getNextInstruction());
+    } else if (auto inst = value->getDefiningInstruction()) {
+      B.setInsertionPoint(inst->getParent(), std::next(inst->getIterator()));
+    } else if (auto arg = dyn_cast<SILArgument>(value)) {
+      if (auto farg = dyn_cast<SILFunctionArgument>(value);
+          farg && farg->isClosureCapture()) {
+        B.setInsertionPoint(allocStack->getNextInstruction());
+      } else {
+        B.setInsertionPoint(arg->getParent()->begin());
+      }
     } else {
-      B.setInsertionPoint(value->getNextInstruction());
+      llvm_unreachable("unexpected value source!");
     }
     auto declarationLoc = value->getDefiningInsertionPoint()->getLoc();
     
@@ -2333,25 +2950,28 @@ SILGenFunction::getLocalVariableAddressableBuffer(VarDecl *decl,
   }
   
   // Record the addressable representation.
-  auto &addressableBuffer = VarLocs[decl].addressableBuffer;
-  addressableBuffer.state
-    = std::make_unique<VarLoc::AddressableBuffer::State>(reabstraction,
-                                                         allocStack,
-                                                         storeBorrow);
-  auto *newState = addressableBuffer.state.get();
+  auto *addressableBuffer = getAddressableBufferInfo(decl);
+  auto *newState
+    = new AddressableBuffer::State(reabstraction, allocStack, storeBorrow);
+  addressableBuffer->stateOrAlias = newState;
 
   // Emit cleanups on any paths where we previously would have cleaned up
   // the addressable representation if it had been forced earlier.
-  decltype(addressableBuffer.cleanupPoints) cleanupPoints;
-  cleanupPoints.swap(addressableBuffer.cleanupPoints);
+  decltype(addressableBuffer->cleanupPoints) cleanupPoints;
+  cleanupPoints.swap(addressableBuffer->cleanupPoints);
   
-  for (SILInstruction *cleanupPoint : cleanupPoints) {
-    SavedInsertionPointRAII insertCleanup(B, cleanupPoint);
-    deallocateAddressable(*this, cleanupPoint->getLoc(), *newState);
-    cleanupPoint->eraseFromParent();
+  for (auto &cleanupPoint : cleanupPoints) {
+    SavedInsertionPointRAII insertCleanup(B, cleanupPoint.inst);
+    deallocateAddressable(*this, cleanupPoint.inst->getLoc(), *newState,
+                          cleanupPoint.state);
+    cleanupPoint.inst->eraseFromParent();
   }
-  
-  return storeBorrow;
+
+  SILValue result = storeBorrow;
+  if (result->getType().isMoveOnly()) {
+    result = B.createMarkUnresolvedNonCopyableValueInst(result.getLoc(), result, MarkUnresolvedNonCopyableValueInst::CheckKind::NoConsumeOrAssign);
+  }
+  return result;
 }
 
 void BlackHoleInitialization::performPackExpansionInitialization(
@@ -2366,7 +2986,8 @@ void BlackHoleInitialization::performPackExpansionInitialization(
 void BlackHoleInitialization::copyOrInitValueInto(SILGenFunction &SGF, SILLocation loc,
                                                   ManagedValue value, bool isInit) {
   // If we do not have a noncopyable type, just insert an ignored use.
-  if (!value.getType().isMoveOnly()) {
+  // Similarly, if we have a borrowed noncopyable type, insert an ignored use.
+  if (!value.getType().isMoveOnly() || isBorrowing) {
     SGF.B.createIgnoredUse(loc, value.getValue());
     return;
   }
@@ -2386,8 +3007,14 @@ void BlackHoleInitialization::copyOrInitValueInto(SILGenFunction &SGF, SILLocati
   SGF.B.createIgnoredUse(loc, value.getValue());
 }
 
-SILGenFunction::VarLoc::AddressableBuffer::~AddressableBuffer() {
-  for (auto cleanupPoint : cleanupPoints) {
-    cleanupPoint->eraseFromParent();
+SILGenFunction::AddressableBuffer::~AddressableBuffer() {
+  if (insertPoint) {
+    insertPoint->eraseFromParent();
+  }
+  for (auto &cleanupPoint : cleanupPoints) {
+    cleanupPoint.inst->eraseFromParent();
+  }
+  if (auto state = dyn_cast_if_present<State *>(stateOrAlias)) {
+    delete state;
   }
 }

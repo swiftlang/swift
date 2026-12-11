@@ -43,6 +43,47 @@ SILGlobalVariable *SILGlobalVariable::create(SILModule &M, SILLinkage linkage,
   return var;
 }
 
+ModuleDecl *SILGlobalVariable::getParentModule() const {
+  if (auto parentModule =
+          dyn_cast_if_present<ModuleDecl *>(DeclCtxOrParentModule))
+    return parentModule;
+
+  if (auto declContext =
+          dyn_cast_if_present<DeclContext *>(DeclCtxOrParentModule))
+    return declContext->getParentModule();
+
+  return getModule().getSwiftModule();
+}
+
+DeclContext *SILGlobalVariable::getDeclContext() const {
+  if (auto var = getDecl())
+    return var->getDeclContext();
+
+  if (auto declContext =
+          dyn_cast_if_present<DeclContext *>(DeclCtxOrParentModule))
+    return declContext;
+
+  return nullptr;
+}
+
+static bool isGlobalLet(SILModule &mod, VarDecl *decl, SILType type) {
+  if (!decl)
+    return false;
+
+  if (!decl->isLet())
+    return false;
+
+  // Raw-layout storage may be mutated even for let-variables. Therefore don't
+  // treat such variables as `let` in SIL.
+  auto teCtxt = TypeExpansionContext::maximal(mod.getSwiftModule(),
+                                              mod.isWholeModule());
+  auto typeProps = mod.Types.getTypeProperties(type, teCtxt);
+  if (typeProps.isOrContainsRawLayout())
+    return false;
+
+  return true;
+}
+
 SILGlobalVariable::SILGlobalVariable(SILModule &Module, SILLinkage Linkage,
                                      SerializedKind_t serializedKind,
                                      StringRef Name, SILType LoweredType,
@@ -50,10 +91,28 @@ SILGlobalVariable::SILGlobalVariable(SILModule &Module, SILLinkage Linkage,
                                      VarDecl *Decl)
     : SwiftObjectHeader(registeredMetatype), Module(Module), Name(Name),
       LoweredType(LoweredType), Location(Loc.value_or(SILLocation::invalid())),
-      Linkage(unsigned(Linkage)), HasLocation(Loc.has_value()), VDecl(Decl) {
+      Linkage(unsigned(Linkage)), HasLocation(Loc.has_value()), CodeGenModel(0),
+      VDecl(Decl) {
   setSerializedKind(serializedKind);
   IsDeclaration = isAvailableExternally(Linkage);
-  setLet(Decl ? Decl->isLet() : false);
+  setLet(isGlobalLet(Module, Decl, LoweredType));
+  setMarkedAsUsed(Decl && (Decl->getAttrs().hasAttribute<UsedAttr>() ||
+                           getWasmExposeAttr()));
+  if (Decl) {
+    auto cgModel = Decl->getExplicitCodeGenerationModel();
+    if (!cgModel && Module.getOptions().EmbeddedSwift)
+      cgModel = Decl->getEffectiveCodeGenerationModel();
+    if (cgModel) {
+      switch (*cgModel) {
+      case CodeGenerationModel::Interface:
+      case CodeGenerationModel::Implementation:
+        setCodeGenerationModel(*cgModel);
+        break;
+      case CodeGenerationModel::Inlinable:
+        break;
+      }
+    }
+  }
   Module.silGlobals.push_back(this);
 }
 
@@ -61,12 +120,86 @@ SILGlobalVariable::~SILGlobalVariable() {
   clear();
 }
 
+void SILGlobalVariable::setAsmName(StringRef value) {
+  ASSERT((AsmName.empty() || value == AsmName) && "Cannot change asmname");
+  AsmName = value;
+
+  if (!value.empty()) {
+    // Update the variable-by-asm-name-table.
+    getModule().GlobalVariableByAsmNameMap.insert({AsmName, this});
+  }
+}
+
+const ExposeAttr *SILGlobalVariable::getWasmExposeAttr() const {
+  if (!VDecl)
+    return nullptr;
+  for (auto *attr : VDecl->getAttrs().getAttributes<ExposeAttr>())
+    if (attr->getExposureKind() == ExposureKind::Wasm)
+      return attr;
+  return nullptr;
+}
+
+std::optional<CodeGenerationModel>
+SILGlobalVariable::codeGenerationModel() const {
+  if (CodeGenModel == 0)
+    return std::nullopt;
+
+  return static_cast<CodeGenerationModel>(CodeGenModel - 1);
+}
+
+void SILGlobalVariable::setCodeGenerationModel(
+    std::optional<CodeGenerationModel> value) {
+  if (value)
+    CodeGenModel = static_cast<unsigned>(*value) + 1;
+  else
+    CodeGenModel = 0;
+}
+
 bool SILGlobalVariable::isPossiblyUsedExternally() const {
   if (shouldBePreservedForDebugger())
     return true;
 
+  if (markedAsUsed())
+    return true;
+
+  if (!section().empty())
+    return true;
+
   SILLinkage linkage = getLinkage();
   return swift::isPossiblyUsedExternally(linkage, getModule().isWholeModule());
+}
+
+bool SILGlobalVariable::hasNonUniqueDefinition() const {
+  // Non-uniqueness is a property of the Embedded linkage model.
+  auto &ctx = getModule().getASTContext();
+  if (!ctx.LangOpts.hasFeature(Feature::Embedded))
+    return false;
+
+  // If a code generation model was recorded on this SIL global (either set at
+  // SIL construction time or recovered from serialization), use it directly so
+  // the answer matches across module boundaries.
+  if (auto cgModel = codeGenerationModel()) {
+    switch (*cgModel) {
+    case CodeGenerationModel::Implementation:
+      return true;
+    case CodeGenerationModel::Interface:
+      return false;
+    case CodeGenerationModel::Inlinable:
+      break;
+    }
+  }
+
+  // If this is for a declaration, ask it.
+  if (auto decl = getDecl()) {
+    return SILDeclRef::declHasNonUniqueDefinition(decl);
+  }
+
+  // If this variable is from a different module than the one we are emitting
+  // code for, then it must have a non-unique definition.
+  if (getParentModule() != getModule().getSwiftModule())
+    return true;
+
+  return false;
 }
 
 bool SILGlobalVariable::shouldBePreservedForDebugger() const {
@@ -103,7 +236,7 @@ SILInstruction *SILGlobalVariable::getStaticInitializerValue() {
 }
 
 bool SILGlobalVariable::mustBeInitializedStatically() const {
-  if (getSectionAttr())
+  if (!section().empty())
     return true;
 
   auto *decl = getDecl();  

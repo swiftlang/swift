@@ -40,10 +40,8 @@ function(add_swift_unittest test_dirname)
   # *NOTE* The unittests are never built for the target, so we always enable LTO
   # *if we are asked to.
   _compute_lto_flag("${SWIFT_TOOLS_ENABLE_LTO}" _lto_flag_out)
-  if (_lto_flag_out)
-    set_property(TARGET "${test_dirname}" APPEND_STRING PROPERTY COMPILE_FLAGS " ${_lto_flag_out} ")
-    set_property(TARGET "${test_dirname}" APPEND_STRING PROPERTY LINK_FLAGS " ${_lto_flag_out} ")
-  endif()
+  set_property(TARGET "${test_dirname}" APPEND_STRING PROPERTY COMPILE_FLAGS " ${_lto_flag_out} ")
+  set_property(TARGET "${test_dirname}" APPEND_STRING PROPERTY LINK_FLAGS " ${_lto_flag_out} ")
 
   if("${CMAKE_SYSTEM_NAME}" STREQUAL "Darwin")
     # Add an @rpath to the swift library directory
@@ -51,17 +49,13 @@ function(add_swift_unittest test_dirname)
     # are not building ourselves (e.g Foundation overlay)
     set_target_properties(${test_dirname} PROPERTIES
       BUILD_RPATH "${SWIFT_LIBRARY_OUTPUT_INTDIR}/swift/macosx;${SWIFT_DARWIN_STDLIB_INSTALL_NAME_DIR}")
-    # Force all the swift libraries to be found via rpath.
-    add_custom_command(TARGET "${test_dirname}" POST_BUILD
-      COMMAND "${SWIFT_SOURCE_DIR}/utils/swift-rpathize.py"
-              "$<TARGET_FILE:${test_dirname}>")
   elseif("${SWIFT_HOST_VARIANT}" STREQUAL "android")
     set_property(TARGET "${test_dirname}" APPEND PROPERTY LINK_LIBRARIES "log")
   elseif("${CMAKE_SYSTEM_NAME}" STREQUAL "Linux")
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
       target_compile_options(${test_dirname} PRIVATE
         -march=core2)
-    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "armv5|armv6|armv7|i686")
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "mipsel|armv5|armv6|armv7|i686")
       set_property(TARGET "${test_dirname}" APPEND PROPERTY LINK_LIBRARIES
         "atomic")
     endif()
@@ -109,6 +103,12 @@ function(add_swift_unittest test_dirname)
       set_property(TARGET "${test_dirname}" APPEND_STRING PROPERTY
         LINK_FLAGS " -fsanitize=thread")
     endif()
+  endif()
+
+  if(SWIFT_STDLIB_ENABLE_LAZY_LINK)
+    set_property(TARGET "${test_dirname}" APPEND_STRING PROPERTY LINK_FLAGS " -Wl,-framework,CoreFoundation")
+    set_property(TARGET "${test_dirname}" APPEND_STRING PROPERTY LINK_FLAGS " -Wl,-framework,Foundation")
+    set_property(TARGET "${test_dirname}" APPEND_STRING PROPERTY LINK_FLAGS " -Wl,-lswiftObjectiveC")
   endif()
 
   is_build_type_with_debuginfo("${CMAKE_BUILD_TYPE}" HAS_DEBUG_INFO)
