@@ -1542,8 +1542,7 @@ SwiftDeclSynthesizer::makeCArrayProjectionAccessors(DeclContext *dc,
 }
 
 void SwiftDeclSynthesizer::registerCArrayProjections(
-    Decl *modern, Decl *counterpart, bool addAlternate,
-    CArrayProjection counterpartProjection) {
+    Decl *modern, Decl *counterpart, CArrayProjection counterpartProjection) {
   auto &ctx = ImporterImpl.SwiftContext;
   auto addAttrs = [&](ValueDecl *current, CArrayProjection projection,
                       ValueDecl *counterpart) {
@@ -1571,11 +1570,6 @@ void SwiftDeclSynthesizer::registerCArrayProjections(
     ASSERT(existing->getProjection() == CArrayProjection::Modern &&
            existing->getCounterpart() == counterpartVD &&
            "C array projections registered twice with different counterparts");
-
-    // If we're re-registering, the original registration may not have passed
-    // `addAlternate`, so add it before we return (it's idempotent anyway).
-    if (addAlternate && counterpartVD)
-      ImporterImpl.addAlternateDecl(modernVD, counterpartVD);
     return;
   }
 
@@ -1583,12 +1577,8 @@ void SwiftDeclSynthesizer::registerCArrayProjections(
   // the right availability.
   addAttrs(modernVD, CArrayProjection::Modern, counterpartVD);
 
-  if (counterpartVD) {
+  if (counterpartVD)
     addAttrs(counterpartVD, counterpartProjection, modernVD);
-
-    if (addAlternate)
-      ImporterImpl.addAlternateDecl(modernVD, counterpartVD);
-  }
 
   // If we imported a stored property or global, we need to create
   // accessors for the modern decl to forward to its stored counterpart.
@@ -1626,14 +1616,7 @@ void SwiftDeclSynthesizer::registerCArrayProjections(
     if (!modernStorage || modernStorage == counterpartStorage)
       return;
 
-    // ClangImporter ignores alternates of alternates, and `modernStorage` is an
-    // alternate of `modernVD`, so we'll need to do the `addAlternateDecl` by
-    // hand.
-    registerCArrayProjections(modernStorage, counterpartStorage,
-                              /*addAlternate=*/false);
-
-    if (counterpartStorage)
-      ImporterImpl.addAlternateDecl(modernVD, counterpartStorage);
+    registerCArrayProjections(modernStorage, counterpartStorage);
   };
 
   // Global functions turned into accessors using import-as-member.
@@ -1703,8 +1686,7 @@ void SwiftDeclSynthesizer::registerCArrayProjections(
         auto *counterpartOp = counterpartVD
                    ? ImporterImpl.getCXXSynthesizedOperatorFunc(counterpartVD)
                    : nullptr;
-        registerCArrayProjections(modernOp, counterpartOp,
-                                  /*addAlternate=*/false);
+        registerCArrayProjections(modernOp, counterpartOp);
       }
     }
   }

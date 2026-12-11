@@ -4665,16 +4665,16 @@ void ClangModuleUnit::lookupObjCMethods(
     if (objcMethod->isPropertyAccessor())
       (void)owner.importDecl(objcMethod->findPropertyDecl(true),
                              owner.CurrentVersion);
-    Decl *imported = owner.importDecl(objcMethod, owner.CurrentVersion);
-    if (!imported) continue;
-
-    if (auto func = dyn_cast<AbstractFunctionDecl>(imported))
-      results.push_back(func);
-
-    // If there is an alternate declaration, also look at it.
-    for (auto alternate : owner.getAlternateDecls(imported)) {
-      if (auto func = dyn_cast<AbstractFunctionDecl>(alternate))
+    for (auto *imported : getDeclsForAllCArrayProjections(
+             owner.importDecl(objcMethod, owner.CurrentVersion))) {
+      if (auto func = dyn_cast<AbstractFunctionDecl>(imported))
         results.push_back(func);
+
+      // If there is an alternate declaration, also look at it.
+      for (auto alternate : owner.getAlternateDecls(imported)) {
+        if (auto func = dyn_cast<AbstractFunctionDecl>(alternate))
+          results.push_back(func);
+      }
     }
   }
 }
@@ -6052,37 +6052,39 @@ bool ClangImporter::Implementation::lookupValue(SwiftLookupTable &table,
     // If the name matched, report this result.
     bool anyMatching = false;
 
-    // Use the base name for operators; they likely won't have parameters.
-    auto foundDeclName = decl->getName();
-    if (foundDeclName.isOperator())
-      foundDeclName = foundDeclName.getBaseName();
+    for (auto *projection : getDeclsForAllCArrayProjections(decl)) {
+      // Use the base name for operators; they likely won't have parameters.
+      auto foundDeclName = projection->getName();
+      if (foundDeclName.isOperator())
+        foundDeclName = foundDeclName.getBaseName();
 
-    if (foundDeclName.matchesRef(name) &&
-        decl->getDeclContext()->isModuleScopeContext()) {
-      consumer.foundDecl(decl, DeclVisibilityKind::VisibleAtTopLevel);
-      anyMatching = true;
-    }
-
-    // If there is an alternate declaration and the name matches,
-    // report this result.
-    for (auto alternate : getAlternateDecls(decl)) {
-      if (alternate->getName().matchesRef(name) &&
-          alternate->getDeclContext()->isModuleScopeContext()) {
-        consumer.foundDecl(alternate, DeclVisibilityKind::VisibleAtTopLevel);
+      if (foundDeclName.matchesRef(name) &&
+          projection->getDeclContext()->isModuleScopeContext()) {
+        consumer.foundDecl(projection, DeclVisibilityKind::VisibleAtTopLevel);
         anyMatching = true;
       }
-    }
 
-    // Visit auxiliary declarations to check for name matches.
-    decl->visitAuxiliaryDecls([&](Decl *aux) {
-      if (auto auxValue = dyn_cast<ValueDecl>(aux)) {
-        if (auxValue->getName().matchesRef(name) &&
-            auxValue->getDeclContext()->isModuleScopeContext()) {
-          consumer.foundDecl(auxValue, DeclVisibilityKind::VisibleAtTopLevel);
+      // If there is an alternate declaration and the name matches,
+      // report this result.
+      for (auto alternate : getAlternateDecls(projection)) {
+        if (alternate->getName().matchesRef(name) &&
+            alternate->getDeclContext()->isModuleScopeContext()) {
+          consumer.foundDecl(alternate, DeclVisibilityKind::VisibleAtTopLevel);
           anyMatching = true;
         }
       }
-    });
+
+      // Visit auxiliary declarations to check for name matches.
+      projection->visitAuxiliaryDecls([&](Decl *aux) {
+        if (auto auxValue = dyn_cast<ValueDecl>(aux)) {
+          if (auxValue->getName().matchesRef(name) &&
+              auxValue->getDeclContext()->isModuleScopeContext()) {
+            consumer.foundDecl(auxValue, DeclVisibilityKind::VisibleAtTopLevel);
+            anyMatching = true;
+          }
+        }
+      });
+    }
 
     // If we have a declaration and nothing matched so far, try the names used
     // in other versions of Swift.
@@ -6117,12 +6119,15 @@ bool ClangImporter::Implementation::lookupValue(SwiftLookupTable &table,
                                                    nameVersion));
         if (!alternateNamedDecl || alternateNamedDecl == decl)
           return;
-        assert(alternateNamedDecl->getName().matchesRef(name) &&
-               "importFullName behaved differently from importDecl");
-        if (alternateNamedDecl->getDeclContext()->isModuleScopeContext()) {
-          consumer.foundDecl(alternateNamedDecl,
-                             DeclVisibilityKind::VisibleAtTopLevel);
-          anyMatching = true;
+        for (auto *projection :
+                 getDeclsForAllCArrayProjections(alternateNamedDecl)) {
+          assert(projection->getName().matchesRef(name) &&
+                 "importFullName behaved differently from importDecl");
+          if (projection->getDeclContext()->isModuleScopeContext()) {
+            consumer.foundDecl(projection,
+                               DeclVisibilityKind::VisibleAtTopLevel);
+            anyMatching = true;
+          }
         }
       });
     }
@@ -6165,20 +6170,23 @@ void ClangImporter::Implementation::lookupObjCMembers(
       if (!decl)
         return false;
 
-      // If the name we found matches, report the declaration.
-      // FIXME: If we didn't need to check alternate decls here, we could avoid
-      // importing the member at all by checking importedName ahead of time.
-      if (decl->getName().matchesRef(name)) {
-        consumer.foundDecl(decl, DeclVisibilityKind::DynamicLookup,
-                           DynamicLookupInfo::AnyObject);
-      }
-
-      // Check for an alternate declaration; if its name matches,
-      // report it.
-      for (auto alternate : getAlternateDecls(decl)) {
-        if (alternate->getName().matchesRef(name)) {
-          consumer.foundDecl(alternate, DeclVisibilityKind::DynamicLookup,
+      for (auto *projection : getDeclsForAllCArrayProjections(decl)) {
+        // If the name we found matches, report the declaration.
+        // FIXME: If we didn't need to check alternate decls here, we could
+        // avoid importing the member at all by checking importedName ahead of
+        // time.
+        if (projection->getName().matchesRef(name)) {
+          consumer.foundDecl(projection, DeclVisibilityKind::DynamicLookup,
                              DynamicLookupInfo::AnyObject);
+        }
+
+        // Check for an alternate declaration; if its name matches,
+        // report it.
+        for (auto alternate : getAlternateDecls(projection)) {
+          if (alternate->getName().matchesRef(name)) {
+            consumer.foundDecl(alternate, DeclVisibilityKind::DynamicLookup,
+                               DynamicLookupInfo::AnyObject);
+          }
         }
       }
       return true;
@@ -9525,8 +9533,7 @@ ValueDecl *ClangImporter::Implementation::importBaseMemberDecl(
       [&](CArrayProjection projection) {
         return importBaseMemberDecl(decl, newContext, inherit, projection,
                                     memberAccess);
-      },
-      /*addAlternate=*/false);
+      });
 
   return getDeclForCArrayProjectionMatching(modernClone, decl);
 }

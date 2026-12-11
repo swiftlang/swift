@@ -85,23 +85,35 @@ public:
                        ClangImporter::Implementation &impl)
       : name(name), result(result), impl(impl) {}
 
+  /// Adds \p imported and its other C array projection (if any), along with
+  /// the alternates and macro-expanded auxiliary decls of each.
   void add(ValueDecl *imported) {
+    for (auto *projection : getDeclsForAllCArrayProjections(imported)) {
+      addExactly(projection);
+
+      // A Clang declaration can be imported under more than one name; the
+      // '__<name>Unsafe' migration stub of an unsafe C++ method is one such
+      // alternate, and only the alternate carries the name being looked up
+      // here.
+      //
+      // Only consider alternates declared alongside 'imported'. Other kinds of
+      // alternate are re-parented elsewhere -- an anonymous enum constant, for
+      // instance, is imported both at module scope and as a member of the
+      // enclosing struct.
+      for (auto *alternate : impl.getAlternateDecls(projection)) {
+        if (alternate->getBaseName() == name &&
+            alternate->getDeclContext() == imported->getDeclContext())
+          addExactly(alternate);
+      }
+    }
+  }
+
+  /// Adds just \p imported, along with its macro-expanded auxiliary decls, but
+  /// not its alternates or other C array projection. Use this when the caller
+  /// is already visiting every projection it wants reported.
+  void addExactly(ValueDecl *imported) {
     if (imported->getBaseName() == name)
       result.push_back(imported);
-
-    // A Clang declaration can be imported under more than one name; the
-    // '__<name>Unsafe' migration stub of an unsafe C++ method is one such
-    // alternate, and only the alternate carries the name being looked up here.
-    //
-    // Only consider alternates declared alongside 'imported'. Other kinds of
-    // alternate are re-parented elsewhere -- an anonymous enum constant, for
-    // instance, is imported both at module scope and as a member of the
-    // enclosing struct.
-    for (auto *alternate : impl.getAlternateDecls(imported)) {
-      if (alternate->getBaseName() == name &&
-          alternate->getDeclContext() == imported->getDeclContext())
-        result.push_back(alternate);
-    }
 
     // Expand any macros introduced by the Clang importer.
     imported->visitAuxiliaryDecls([&](Decl *decl) {
@@ -815,24 +827,37 @@ TinyPtrVector<ValueDecl *> ClangRecordMemberLookup::evaluate(
     // If this member is found due to inheritance, clone it from the base class
     // by synthesizing getters and setters.
     if (inheritance) {
+      auto clonedImported =
+          Importer.importBaseMemberDecl(imported, inheritingDecl, inheritance);
+      if (!clonedImported)
+        continue;
+
       // Alternate declarations are recorded against the base class's
       // declaration, so they have to be cloned separately.
-      for (auto *alternate : Importer.Impl.getAlternateDecls(imported)) {
-        if (alternate->getBaseName() != name.getBaseName() ||
-            alternate->getDeclContext() != imported->getDeclContext())
+      for (auto *importedProjection :
+               getDeclsForAllCArrayProjections(imported)) {
+        auto clonedImportedProjection =
+            getDeclForCArrayProjectionMatching(clonedImported,
+                                               importedProjection);
+        if (!clonedImportedProjection)
           continue;
-        if (auto *clonedAlternate = Importer.importBaseMemberDecl(
-                alternate, inheritingDecl, inheritance))
-          result.push_back(clonedAlternate);
+
+        for (auto *alternate :
+                Importer.Impl.getAlternateDecls(importedProjection)) {
+          if (alternate->getBaseName() != name.getBaseName() ||
+              alternate->getDeclContext() != imported->getDeclContext())
+            continue;
+          if (auto *clonedAlternate = Importer.importBaseMemberDecl(
+                  alternate, inheritingDecl, inheritance))
+            Importer.Impl.addAlternateDecl(clonedImportedProjection,
+                                           clonedAlternate);
+        }
       }
 
-      imported =
-          Importer.importBaseMemberDecl(imported, inheritingDecl, inheritance);
-      if (!imported)
-        continue;
+      collector.add(clonedImported);
+    } else {
+      collector.add(imported);
     }
-
-    collector.add(imported);
   }
 
   if (inheritance) {
@@ -872,7 +897,9 @@ TinyPtrVector<ValueDecl *> ClangRecordMemberLookup::evaluate(
       if (!imported)
         continue;
 
-      collector.add(imported);
+      // `namedMember` may be either C array projection of a member, so don't
+      // report the other one again.
+      collector.addExactly(imported);
     }
   }
 
@@ -941,7 +968,7 @@ TinyPtrVector<ValueDecl *> ClangRecordMemberLookup::evaluate(
           if (foundMethodNames.count(foundInBase->getName()))
             continue;
 
-          collector.add(foundInBase);
+          collector.addExactly(foundInBase);
         }
       }
     }
@@ -1262,8 +1289,7 @@ ClangImporter::Implementation::lookupAndImportPointeeAndOperatorStar(
         if (projectedPointee)
           Struct->addMember(projectedPointee);
         return projectedPointee;
-      },
-      /*addAlternate=*/false);
+      });
   if (!pointee)
     return {};
 
@@ -1541,8 +1567,7 @@ ClangImporter::Implementation::lookupAndImportSubscripts(
         }
         legacySubscript = addSubscript(legacyGetter, legacySetter);
       }
-      synth.registerCArrayProjections(subscript, legacySubscript,
-                                      /*addAlternate=*/false);
+      synth.registerCArrayProjections(subscript, legacySubscript);
 
       applyAvailabilityFloor(subscript);
     }

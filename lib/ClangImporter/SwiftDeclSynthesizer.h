@@ -275,21 +275,17 @@ public:
                                 VarDecl *forwardingDecl,
                                 VarDecl *storedDecl);
 
-  /// Mark \p modern and \p counterpart (if non-null) as alternate projections
+  /// Mark \p modern and \p counterpart (if non-null) as counterpart projections
   /// of the same declaration for the purposes of
   /// \c Feature::ModernImportedCArrays , synthesizing forwarding accessors
   /// between them if needed.
-  ///
-  /// \param addAlternate Whether to also record \p counterpart as an alternate
-  ///        declaration of \p modern . This should be \c false if the caller
-  ///        takes care of adding the counterpart itself.
   ///
   /// \param counterpartProjection What \p counterpart is: either the legacy
   ///        projection, or, for a variable with no legacy projection, the
   ///        hidden \c Builtin.FixedArray property that stores the array, which
   ///        \p modern forwards to.
   void registerCArrayProjections(
-      Decl *modern, Decl *counterpart, bool addAlternate = true,
+      Decl *modern, Decl *counterpart,
       CArrayProjection counterpartProjection = CArrayProjection::Legacy);
 
   /// Build the init(rawValue:) initializer for an imported NS_ENUM.

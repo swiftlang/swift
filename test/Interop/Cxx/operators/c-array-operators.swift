@@ -97,6 +97,20 @@ struct UsingOps : private BaseOps {
   using BaseOps::operator();
 };
 
+// Subscripts inherited from a base class are cloned onto the derived class too,
+// along with their other C array projection.
+struct DerivedSubIndex : SubIndex {};
+
+// This isn't `SubResult` because that subscript is `const`, and inheriting a
+// `const` subscript that returns a pointer currently crashes SILGen (whether or
+// not the pointee is a C array).
+// FIXME: Fold this into `SubResult` once that's fixed.
+struct BaseSubResult {
+  int (*operator[](int index))[4];
+};
+
+struct DerivedSubResult : BaseSubResult {};
+
 // C++23 allows `operator()` to be static.
 struct StaticCallParam {
   static int operator()(int (*array)[4]);
@@ -116,7 +130,8 @@ func test(
     subIndex: SubIndex, subResult: inout SubResult, ops: Ops,
     globalOps: GlobalOps, resultOps: inout ResultOps, callOps: CallOps,
     derivedOps: DerivedOps, usingOps: UsingOps, derefOps: DerefOps,
-    derefRefOps: inout DerefRefOps
+    derefRefOps: inout DerefRefOps, derivedSubIndex: DerivedSubIndex,
+    derivedSubResult: inout DerivedSubResult
 ) {
   _ = subIndex[tuple]
   // expected-modern-c-array-error@-1 {{cannot convert value of type 'UnsafeMutablePointer<(Int32, Int32, Int32, Int32)>' to expected argument type 'UnsafeMutablePointer<[4 of CInt]>' (aka 'UnsafeMutablePointer<InlineArray<4, Int32>>')}}
@@ -208,6 +223,20 @@ func test(
   // expected-modern-c-array-error@-1 {{cannot convert value of type '[4 of CInt]' (aka 'InlineArray<4, Int32>') to specified type '(Int32, Int32, Int32, Int32)'}}
   let _: InlineArray<4, Int32> = derefRefOps.pointee
   // expected-legacy-c-array-error@-1 {{cannot convert value of type '(CInt, CInt, CInt, CInt)' (aka '(Int32, Int32, Int32, Int32)') to specified type 'InlineArray<4, Int32>'}}
+
+  _ = derivedSubIndex[tuple]
+  // expected-modern-c-array-error@-1 {{cannot convert value of type 'UnsafeMutablePointer<(Int32, Int32, Int32, Int32)>' to expected argument type 'UnsafeMutablePointer<[4 of CInt]>' (aka 'UnsafeMutablePointer<InlineArray<4, Int32>>')}}
+  // expected-modern-c-array-note@-2 {{arguments to generic parameter 'Pointee' ('(Int32, Int32, Int32, Int32)' and '[4 of CInt]' (aka 'InlineArray<4, Int32>')) are expected to be equal}}
+  _ = derivedSubIndex[array]
+  // expected-legacy-c-array-error@-1 {{cannot convert value of type 'UnsafeMutablePointer<InlineArray<4, Int32>>' to expected argument type 'UnsafeMutablePointer<(CInt, CInt, CInt, CInt)>' (aka 'UnsafeMutablePointer<(Int32, Int32, Int32, Int32)>')}}
+  // expected-legacy-c-array-note@-2 {{arguments to generic parameter 'Pointee' ('InlineArray<4, Int32>' and '(CInt, CInt, CInt, CInt)' (aka '(Int32, Int32, Int32, Int32)')) are expected to be equal}}
+
+  let _: UnsafeMutablePointer<(Int32, Int32, Int32, Int32)>? = derivedSubResult[0]
+  // expected-modern-c-array-error@-1 {{cannot assign value of type 'UnsafeMutablePointer<[4 of CInt]>?' (aka 'Optional<UnsafeMutablePointer<InlineArray<4, Int32>>>') to type 'UnsafeMutablePointer<(Int32, Int32, Int32, Int32)>?'}}
+  // expected-modern-c-array-note@-2 {{arguments to generic parameter 'Pointee' ('[4 of CInt]' (aka 'InlineArray<4, Int32>') and '(Int32, Int32, Int32, Int32)') are expected to be equal}}
+  let _: UnsafeMutablePointer<InlineArray<4, Int32>>? = derivedSubResult[0]
+  // expected-legacy-c-array-error@-1 {{cannot assign value of type 'UnsafeMutablePointer<(CInt, CInt, CInt, CInt)>?' (aka 'Optional<UnsafeMutablePointer<(Int32, Int32, Int32, Int32)>>') to type 'UnsafeMutablePointer<InlineArray<4, Int32>>?'}}
+  // expected-legacy-c-array-note@-2 {{arguments to generic parameter 'Pointee' ('(CInt, CInt, CInt, CInt)' (aka '(Int32, Int32, Int32, Int32)') and 'InlineArray<4, Int32>') are expected to be equal}}
 }
 
 //--- availability.swift
@@ -266,7 +295,8 @@ func test(
     _ subIndex: SubIndex, _ subResult: inout SubResult, _ ops: Ops,
     _ globalOps: GlobalOps, _ resultOps: inout ResultOps, _ callOps: CallOps,
     _ derivedOps: DerivedOps, _ usingOps: UsingOps, _ derefOps: DerefOps,
-    _ derefRefOps: inout DerefRefOps, _ staticCallParam: StaticCallParam, _ staticCallResult: StaticCallResult
+    _ derefRefOps: inout DerefRefOps, _ staticCallParam: StaticCallParam, _ staticCallResult: StaticCallResult,
+    _ derivedSubIndex: DerivedSubIndex, _ derivedSubResult: inout DerivedSubResult
 ) {
   _ = subIndex[pointer]
   let _: UnsafeMutablePointer<CArray>? = subResult[0]
@@ -294,6 +324,9 @@ func test(
 
   _ = staticCallParam(pointer)
   let _: UnsafeMutablePointer<CArray>? = staticCallResult(0)
+
+  _ = derivedSubIndex[pointer]
+  let _: UnsafeMutablePointer<CArray>? = derivedSubResult[0]
 }
 
 // CHECK-LABEL: struct SubIndex

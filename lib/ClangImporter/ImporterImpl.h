@@ -1587,19 +1587,14 @@ public:
   ///        projection was requested for a declaration that doesn't have
   ///        storage.
   ///
-  /// \param addAlternate Whether to record the legacy projection as an
-  ///        alternate of the modern one.
-  ///
   /// \returns The result of importing \p version, or null if that failed.
   template <typename BodyFn>
   auto forEachCArrayProjection(const clang::NamedDecl *decl, Version version,
-                               BodyFn &&importVersion,
-                               bool addAlternate = true) {
+                               BodyFn &&importVersion) {
     using DeclTy =
         std::remove_pointer_t<std::invoke_result_t<BodyFn &, Version>>;
     return cast_or_null<DeclTy>(forEachCArrayProjectionImpl(
-        decl, version, [&](Version v) -> Decl * { return importVersion(v); },
-        addAlternate));
+        decl, version, [&](Version v) -> Decl * { return importVersion(v); }));
   }
 
   /// If \p needsBoth is true, imports a declaration for both the modern and
@@ -1613,16 +1608,12 @@ public:
   ///        unimportable, or if a \c HiddenStorage projection was requested for
   ///        a declaration that doesn't have storage.
   ///
-  /// \param addAlternate Whether to record the legacy projection as an
-  ///        alternate of the modern one.
-  ///
   /// \returns The result of importing \c Modern, or null if that failed.
   template <typename BodyFn>
-  auto forEachCArrayProjection(bool needsBoth, BodyFn &&importProjection,
-                               bool addAlternate = true) {
+  auto forEachCArrayProjection(bool needsBoth, BodyFn &&importProjection) {
     return forEachCArrayProjection(
         needsBoth ? CArrayProjection::Legacy : CArrayProjection::Modern,
-        std::move(importProjection), addAlternate);
+        std::move(importProjection));
   }
 
   /// Imports a declaration for both the modern C array projection and
@@ -1636,31 +1627,25 @@ public:
   ///        unimportable, or if a \c HiddenStorage projection was requested for
   ///        a declaration that doesn't have storage.
   ///
-  /// \param addAlternate Whether to record the counterpart projection as an
-  ///        alternate of the modern one.
-  ///
   /// \returns The result of importing \c Modern, or null if that failed.
   template <typename BodyFn>
   auto forEachCArrayProjection(CArrayProjection neededCounterpartProjection,
-                               BodyFn &&importProjection,
-                               bool addAlternate = true) {
+                               BodyFn &&importProjection) {
     using DeclTy =
         std::remove_pointer_t<std::invoke_result_t<BodyFn &, CArrayProjection>>;
     return cast_or_null<DeclTy>(forEachCArrayProjectionImpl(
         neededCounterpartProjection,
-        [&](CArrayProjection p) -> Decl * { return importProjection(p); },
-        addAlternate));
+        [&](CArrayProjection p) -> Decl * { return importProjection(p); }));
   }
 
 private:
   Decl *forEachCArrayProjectionImpl(
     const clang::NamedDecl *decl, Version version,
-    llvm::function_ref<Decl *(Version)> importVersion, bool addAlternate);
+    llvm::function_ref<Decl *(Version)> importVersion);
 
   Decl *forEachCArrayProjectionImpl(
       CArrayProjection neededProjection,
-      llvm::function_ref<Decl *(CArrayProjection)> importProjection,
-      bool addAlternate);
+      llvm::function_ref<Decl *(CArrayProjection)> importProjection);
 
 public:
   Decl *importDeclImpl(const clang::NamedDecl *ClangDecl, Version version,
