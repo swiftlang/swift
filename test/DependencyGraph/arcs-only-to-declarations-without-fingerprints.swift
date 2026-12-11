@@ -1,14 +1,15 @@
-// In the module graph and in the graph of each file, a declaration with a
-// fingerprint must not have an arc from the source-file node. A declaration
-// without one must keep the arc. Today every declaration has it, so any edit
-// at file scope invalidates every type in the file or module, and `String` if
-// the module extends it.
+// With -enable-fingerprint-only-invalidation, a declaration with a complete
+// fingerprint must not have an arc from the source-file node, in the module
+// graph and in the graph of each file. A declaration without one must keep the
+// arc. Without the flag, every declaration has it, so any edit at file scope
+// invalidates every type in the file or module, and `String` if the module
+// extends it.
 // rdar://188355949, rdar://71597463.
-// XFAIL: *
 
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
 // RUN: %target-swift-frontend -emit-module -module-name A -parse-as-library \
+// RUN:   -enable-fingerprint-only-invalidation \
 // RUN:   -experimental-skip-non-inlinable-function-bodies-without-types \
 // RUN:   -o %t/A.swiftmodule %t/Types.swift %t/Edit.swift
 // RUN: %swift-dependency-tool --to-yaml --input-filename=%t/A.swiftmodule --output-filename=%t/A.yaml
@@ -20,17 +21,18 @@
 // `String` gets a module of its own. In `A`, its nodes would come first, and
 // the checks that start at `kind:` would match them instead.
 // RUN: %target-swift-frontend -emit-module -module-name A -parse-as-library \
+// RUN:   -enable-fingerprint-only-invalidation \
 // RUN:   -experimental-skip-non-inlinable-function-bodies-without-types \
 // RUN:   -o %t/A-ext.swiftmodule %t/Ext.swift %t/Edit.swift
 // RUN: %swift-dependency-tool --to-yaml --input-filename=%t/A-ext.swiftmodule --output-filename=%t/Ext.yaml
 // RUN: %FileCheck --check-prefix=STRING %s < %t/Ext.yaml
 
 // The same checks on the graph of each file.
-// RUN: %target-swift-frontend -typecheck -module-name A -primary-file %t/Types.swift %t/Edit.swift \
+// RUN: %target-swift-frontend -typecheck -module-name A -enable-fingerprint-only-invalidation -primary-file %t/Types.swift %t/Edit.swift \
 // RUN:   -emit-reference-dependencies-path %t/Types.swiftdeps
-// RUN: %target-swift-frontend -typecheck -module-name A %t/Types.swift -primary-file %t/Edit.swift \
+// RUN: %target-swift-frontend -typecheck -module-name A -enable-fingerprint-only-invalidation %t/Types.swift -primary-file %t/Edit.swift \
 // RUN:   -emit-reference-dependencies-path %t/Edit.swiftdeps
-// RUN: %target-swift-frontend -typecheck -module-name A -primary-file %t/Ext.swift \
+// RUN: %target-swift-frontend -typecheck -module-name A -enable-fingerprint-only-invalidation -primary-file %t/Ext.swift \
 // RUN:   -emit-reference-dependencies-path %t/Ext.swiftdeps
 // RUN: %swift-dependency-tool --to-yaml --input-filename=%t/Types.swiftdeps --output-filename=%t/Types-file.yaml
 // RUN: %swift-dependency-tool --to-yaml --input-filename=%t/Edit.swiftdeps --output-filename=%t/Edit-file.yaml

@@ -141,6 +141,10 @@ def merge_modules
     HelpText<"Merge the input modules without otherwise processing them">;
 def emit_reference_dependencies : Flag<["-"], "emit-reference-dependencies">,
   HelpText<"Emit a Swift-style dependencies file">;
+def enable_fingerprint_only_invalidation
+  : Flag<["-"], "enable-fingerprint-only-invalidation">, Flags<[HelpHidden]>,
+    HelpText<"In dependency graphs, invalidate a declaration with a complete "
+             "fingerprint only when its fingerprint changes">;
 
 def serialize_module_interface_dependency_hashes
   : Flag<["-"], "serialize-module-interface-dependency-hashes">,

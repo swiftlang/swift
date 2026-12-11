@@ -31,16 +31,19 @@ using namespace fine_grained_dependencies;
 AbstractSourceFileDepGraphFactory::AbstractSourceFileDepGraphFactory(
     bool hadCompilationError, StringRef swiftDeps, Fingerprint fileFingerprint,
     bool emitDotFileAfterConstruction, DiagnosticEngine &diags,
-    llvm::vfs::OutputBackend &backend)
+    llvm::vfs::OutputBackend &backend, bool fingerprintOnlyInvalidation)
     : hadCompilationError(hadCompilationError), swiftDeps(swiftDeps.str()),
       fileFingerprint(fileFingerprint),
       emitDotFileAfterConstruction(emitDotFileAfterConstruction), diags(diags),
-      backend(backend) {}
+      backend(backend),
+      fingerprintOnlyInvalidation(fingerprintOnlyInvalidation) {}
 
 SourceFileDepGraph AbstractSourceFileDepGraphFactory::construct() {
   addSourceFileNodesToGraph();
   if (!hadCompilationError) {
     addAllDefinedDecls();
+    if (fingerprintOnlyInvalidation)
+      addArcsToIncompletelyFingerprintedDecls();
     addAllUsedDecls();
   }
   assert(g.verify());
@@ -60,10 +63,16 @@ void AbstractSourceFileDepGraphFactory::addSourceFileNodesToGraph() {
 }
 
 void AbstractSourceFileDepGraphFactory::addADefinedDecl(
-    const DependencyKey &interfaceKey, std::optional<Fingerprint> fingerprint) {
+    const DependencyKey &interfaceKey, std::optional<Fingerprint> fingerprint,
+    bool hasCompleteFingerprint) {
 
   auto nodePair =
       g.findExistingNodePairOrCreateAndAddIfNew(interfaceKey, fingerprint);
+  if (fingerprintOnlyInvalidation) {
+    if (!hasCompleteFingerprint)
+      incompletelyFingerprinted.insert(nodePair.getInterface());
+    return;
+  }
   // A type's fingerprint covers the tokens of its header and body, but not
   // the declarations that those tokens refer to, such as a typealias in
   // another file. When the interface hash changes, it is possible that the
@@ -108,9 +117,40 @@ AbstractSourceFileDepGraphFactory::getFingerprintOfValue(const ValueDecl *value)
 void AbstractSourceFileDepGraphFactory::addExtensionFingerprints(
     ArrayRef<const ExtensionDecl *> extensions) {
   for (const auto *ext : extensions) {
-    if (const auto *nominal = ext->getExtendedNominal())
-      extensionFingerprints[nominal].push_back(getFingerprintOfContext(ext));
+    const auto *nominal = ext->getExtendedNominal();
+    if (!nominal)
+      continue;
+    extensionFingerprints[nominal].push_back(getFingerprintOfContext(ext));
+    if (!ext->getHeaderFingerprint())
+      typesWithIncompleteExtensions.insert(nominal);
   }
+}
+
+void AbstractSourceFileDepGraphFactory::addArcsToIncompletelyFingerprintedDecls() {
+  auto *sourceFileInterface = g.getSourceFileNodePair().getInterface();
+  g.forEachNode([&](SourceFileDepGraphNode *n) {
+    if (n == sourceFileInterface || !n->getIsProvides() ||
+        !n->getKey().isInterface())
+      return;
+    if (!n->getFingerprint() || incompletelyFingerprinted.count(n))
+      g.addArc(sourceFileInterface, n);
+  });
+}
+
+bool AbstractSourceFileDepGraphFactory::hasCompleteFingerprint(const Decl *d) {
+  if (const auto *nominal = dyn_cast<NominalTypeDecl>(d))
+    if (typesWithIncompleteExtensions.count(nominal))
+      return false;
+  // Another module covers its own declarations: a change to one changes that
+  // module, which every client already depends on.
+  if (!d->getDeclContext()->getParentSourceFile())
+    return true;
+  if (const auto *idc = dyn_cast<IterableDeclContext>(d))
+    return idc->getHeaderFingerprint().has_value();
+  if (const auto *value = dyn_cast<ValueDecl>(d))
+    return AbstractSourceFileDepGraphFactory::getFingerprintOfValue(value)
+        .has_value();
+  return false;
 }
 
 std::optional<Fingerprint>

@@ -226,16 +226,19 @@ bool fine_grained_dependencies::withReferenceDependencies(
     llvm::PointerUnion<const ModuleDecl *, const SourceFile *> MSF,
     const DependencyTracker &depTracker, llvm::vfs::OutputBackend &backend,
     StringRef outputPath, bool alsoEmitDotFile,
+    bool fingerprintOnlyInvalidation,
     llvm::function_ref<bool(SourceFileDepGraph &&)> cont) {
   if (auto *MD = MSF.dyn_cast<const ModuleDecl *>()) {
-    SourceFileDepGraph g =
-        ModuleDepGraphFactory(backend, MD, alsoEmitDotFile).construct();
+    SourceFileDepGraph g = ModuleDepGraphFactory(backend, MD, alsoEmitDotFile,
+                                                 fingerprintOnlyInvalidation)
+                               .construct();
     return cont(std::move(g));
   } else {
     auto *SF = cast<const SourceFile *>(MSF);
     SourceFileDepGraph g =
         FrontendSourceFileDepGraphFactory(SF, backend, outputPath, depTracker,
-                                          alsoEmitDotFile)
+                                          alsoEmitDotFile,
+                                          fingerprintOnlyInvalidation)
             .construct();
     return cont(std::move(g));
   }
@@ -248,11 +251,11 @@ bool fine_grained_dependencies::withReferenceDependencies(
 FrontendSourceFileDepGraphFactory::FrontendSourceFileDepGraphFactory(
     const SourceFile *SF, llvm::vfs::OutputBackend &backend,
     StringRef outputPath, const DependencyTracker &depTracker,
-    const bool alsoEmitDotFile)
-    : AbstractSourceFileDepGraphFactory(SF->getASTContext().hadError(),
-                                        SF->getFilename(),
-                                        SF->getInterfaceHash(), alsoEmitDotFile,
-                                        SF->getASTContext().Diags, backend),
+    const bool alsoEmitDotFile, const bool fingerprintOnlyInvalidation)
+    : AbstractSourceFileDepGraphFactory(
+          SF->getASTContext().hadError(), SF->getFilename(),
+          SF->getInterfaceHash(), alsoEmitDotFile, SF->getASTContext().Diags,
+          backend, fingerprintOnlyInvalidation),
       SF(SF), depTracker(depTracker) {}
 
 //==============================================================================
@@ -620,10 +623,12 @@ combineInlinableBodies(std::optional<Fingerprint> base,
 
 ModuleDepGraphFactory::ModuleDepGraphFactory(llvm::vfs::OutputBackend &backend,
                                              const ModuleDecl *Mod,
-                                             bool emitDot)
+                                             bool emitDot,
+                                             bool fingerprintOnlyInvalidation)
     : AbstractSourceFileDepGraphFactory(
           Mod->getASTContext().hadError(), Mod->getNameStr(),
-          Mod->getFingerprint(), emitDot, Mod->getASTContext().Diags, backend),
+          Mod->getFingerprint(), emitDot, Mod->getASTContext().Diags, backend,
+          fingerprintOnlyInvalidation),
       Mod(Mod) {}
 
 std::optional<Fingerprint>

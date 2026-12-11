@@ -303,6 +303,7 @@ bool withReferenceDependencies(
     llvm::PointerUnion<const ModuleDecl *, const SourceFile *> MSF,
     const DependencyTracker &depTracker, llvm::vfs::OutputBackend &backend,
     StringRef outputPath, bool alsoEmitDotFile,
+    bool fingerprintOnlyInvalidation,
     llvm::function_ref<bool(SourceFileDepGraph &&)>);
 
 //==============================================================================

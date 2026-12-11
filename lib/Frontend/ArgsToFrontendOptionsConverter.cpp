@@ -172,6 +172,8 @@ bool ArgsToFrontendOptionsConverter::convert(
 
   Opts.DisableCrossModuleIncrementalBuild |=
       Args.hasArg(OPT_disable_incremental_imports);
+  Opts.EnableFingerprintOnlyInvalidation =
+      Args.hasArg(OPT_enable_fingerprint_only_invalidation);
 
   // Always track system dependencies when scanning dependencies.
   if (const Arg *ModeArg = Args.getLastArg(OPT_modes_Group)) {
