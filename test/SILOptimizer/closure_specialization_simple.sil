@@ -1059,3 +1059,94 @@ bb2:
 bb3(%11 : $Builtin.Int1):
   return %11
 }
+
+// tryDeleteDeadClosure doesn't delete a lexical move of an on-stack closure, so
+// an exactly-once closure behind one isn't specialized: the compensating
+// destroy would trap.
+// CHECK-LABEL: sil [ossa] @test_exactly_once_closure_lexical_move :
+// CHECK:         [[C:%.*]] = partial_apply [on_stack] [called_once]
+// CHECK:         [[M:%.*]] = move_value [lexical] [[C]]
+// CHECK:         [[CVT:%.*]] = convert_function [[M]]
+// CHECK:         [[F:%.*]] = function_ref @call_exactly_once_closure :
+// CHECK-NEXT:    apply [[F]]([[CVT]])
+// CHECK:       } // end sil function 'test_exactly_once_closure_lexical_move'
+sil [ossa] @test_exactly_once_closure_lexical_move : $@convention(thin) (Builtin.Int1) -> Builtin.Int1 {
+bb0(%0 : $Builtin.Int1):
+  %1 = function_ref @exactly_once_closure_fun : $@convention(thin) (Builtin.Int1) -> Builtin.Int1
+  %2 = partial_apply [on_stack] [called_once] %1(%0) : $@convention(thin) (Builtin.Int1) -> Builtin.Int1
+  %3 = move_value [lexical] %2
+  %4 = convert_function %3 to $@noescape @once @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>
+  %5 = function_ref @call_exactly_once_closure : $@convention(thin) (@owned @noescape @once @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  %6 = apply %5(%4) : $@convention(thin) (@owned @noescape @once @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  return %6
+}
+
+// Nor is a closure with a move-only capture, which the specialized apply would
+// take while the closure still owns it.
+// CHECK-LABEL: sil [ossa] @test_move_only_capture_lexical_move :
+// CHECK:         [[C:%.*]] = partial_apply [on_stack] [called_at_most_once] {{%.*}}(%0)
+// CHECK:         [[M:%.*]] = move_value [lexical] [[C]]
+// CHECK:         [[CVT:%.*]] = convert_function [[M]]
+// CHECK:         [[F:%.*]] = function_ref @call_at_most_once_closure :
+// CHECK-NEXT:    apply [[F]]([[CVT]])
+// CHECK:       } // end sil function 'test_move_only_capture_lexical_move'
+sil [ossa] @test_move_only_capture_lexical_move : $@convention(thin) (@owned ClosureCaptureNoncopyable) -> Builtin.Int1 {
+bb0(%0 : @owned $ClosureCaptureNoncopyable):
+  %1 = function_ref @at_most_once_closure_noncopyable_fun : $@convention(thin) (@owned ClosureCaptureNoncopyable) -> Builtin.Int1
+  %2 = partial_apply [on_stack] [called_at_most_once] %1(%0) : $@convention(thin) (@owned ClosureCaptureNoncopyable) -> Builtin.Int1
+  %3 = move_value [lexical] %2
+  %4 = convert_function %3 to $@noescape @callable(once) @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>
+  %5 = function_ref @call_at_most_once_closure : $@convention(thin) (@owned @noescape @callable(once) @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  %6 = apply %5(%4) : $@convention(thin) (@owned @noescape @callable(once) @callee_owned @substituted <τ_0_0> () -> τ_0_0 for <Builtin.Int1>) -> Builtin.Int1
+  return %6
+}
+
+sil [ossa] @call_escaping_exactly_once_closure : $@convention(thin) (@owned @once @callee_owned () -> Builtin.Int1) -> Builtin.Int1 {
+bb0(%0 : @owned $@once @callee_owned () -> Builtin.Int1):
+  %1 = apply %0() : $@once @callee_owned () -> Builtin.Int1
+  return %1
+}
+
+// tryDeleteDeadClosure deletes a lexical move of an escaping closure, so an
+// escaping exactly-once closure behind one is specialized.
+// CHECK-LABEL: sil [ossa] @test_escaping_exactly_once_closure_lexical_move :
+// CHECK-NOT:     partial_apply
+// CHECK-NOT:     move_value
+// CHECK:         [[F:%.*]] = function_ref @$s34call_escaping_exactly_once_closure0c1_d1_E4_funBi1_Tf1E_n
+// CHECK-NEXT:    apply [[F]](%0)
+// CHECK-NOT:     destroy_value
+// CHECK:       } // end sil function 'test_escaping_exactly_once_closure_lexical_move'
+sil [ossa] @test_escaping_exactly_once_closure_lexical_move : $@convention(thin) (Builtin.Int1) -> Builtin.Int1 {
+bb0(%0 : $Builtin.Int1):
+  %1 = function_ref @exactly_once_closure_fun : $@convention(thin) (Builtin.Int1) -> Builtin.Int1
+  %2 = partial_apply [called_once] %1(%0) : $@convention(thin) (Builtin.Int1) -> Builtin.Int1
+  %3 = move_value [lexical] %2
+  %4 = function_ref @call_escaping_exactly_once_closure : $@convention(thin) (@owned @once @callee_owned () -> Builtin.Int1) -> Builtin.Int1
+  %5 = apply %4(%3) : $@convention(thin) (@owned @once @callee_owned () -> Builtin.Int1) -> Builtin.Int1
+  return %5
+}
+
+sil @borrowing_noncopyable_fun : $@convention(thin) (@guaranteed ClosureCaptureNoncopyable) -> Builtin.Int1
+
+sil [ossa] @call_closure : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Builtin.Int1) -> Builtin.Int1 {
+bb0(%0 : @guaranteed $@noescape @callee_guaranteed () -> Builtin.Int1):
+  %1 = apply %0() : $@noescape @callee_guaranteed () -> Builtin.Int1
+  return %1
+}
+
+// A copyable closure behind a lexical move doesn't need to be deleted, even if
+// it borrows a move-only capture, so it's specialized.
+// CHECK-LABEL: sil [ossa] @test_borrowed_move_only_capture_lexical_move :
+// CHECK:         [[F:%.*]] = function_ref @$s12call_closure25borrowing_noncopyable_fun{{.*}}
+// CHECK-NEXT:    apply [[F]](%0)
+// CHECK:       } // end sil function 'test_borrowed_move_only_capture_lexical_move'
+sil [ossa] @test_borrowed_move_only_capture_lexical_move : $@convention(thin) (@guaranteed ClosureCaptureNoncopyable) -> Builtin.Int1 {
+bb0(%0 : @guaranteed $ClosureCaptureNoncopyable):
+  %1 = function_ref @borrowing_noncopyable_fun : $@convention(thin) (@guaranteed ClosureCaptureNoncopyable) -> Builtin.Int1
+  %2 = partial_apply [callee_guaranteed] [on_stack] %1(%0) : $@convention(thin) (@guaranteed ClosureCaptureNoncopyable) -> Builtin.Int1
+  %3 = move_value [lexical] %2
+  %4 = function_ref @call_closure : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Builtin.Int1) -> Builtin.Int1
+  %5 = apply %4(%3) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Builtin.Int1) -> Builtin.Int1
+  destroy_value %3
+  return %5
+}
