@@ -68,6 +68,10 @@ distributed actor ServiceOnNonsendingSystem {
   nonisolated(nonsending) distributed func typedThrowWhereAmI() async throws(ServiceError) {
     throw ServiceError(message: whereIsThis(#isolation))
   }
+
+  nonisolated(nonsending) distributed func echoNumber(_ number: Int) async -> Int {
+    number
+  }
 }
 
 distributed actor GenericServiceOnNonsendingSystem<Element: Codable & Sendable> {
@@ -190,6 +194,16 @@ func test() async throws {
   // CHECK: << remoteCall throw: ServiceError
   // LEGACY: caught: on the generic executor
   // ISOLATED: caught: on the caller's isolation
+
+  // Concurrent calls each get their own reply.
+  let numbers = try await withThrowingTaskGroup(of: (Int, Int).self) { group in
+    for number in 0..<100 {
+      group.addTask { (number, try await nsRef.echoNumber(number)) }
+    }
+    return try await group.reduce(into: [(Int, Int)]()) { $0.append($1) }
+  }
+  print("concurrent replies match: \(numbers.count == 100 && numbers.allSatisfy { $0.0 == $0.1 })")
+  // CHECK: concurrent replies match: true
 
   // The fake system assigns every actor the same ID, so use another one.
   let genericSystem = FakeNonsendingRoundtripActorSystem()
