@@ -458,7 +458,7 @@ public:
 
   /// Heuristic to detect the fake source locations generated for synthesized
   /// conformances.
-  bool isSynthesizedAST() {
+  bool isSynthesizedAST() const {
     return isASTNode() && getSourceLoc().isInvalid();
   }
 
