@@ -53,25 +53,51 @@ distributed actor Service {
 distributed actor ServiceOnNonsendingSystem {
   typealias ActorSystem = FakeNonsendingRoundtripActorSystem
 
-  // `#isolation` is the isolation value the function was called with, which
-  // alone doesn't prove it is running on that executor, so check both.
-  //
-  // Read `#isolation` outside of `precondition`'s autoclosure: inside it,
-  // `#isolation` does not evaluate to this function's isolation.
   nonisolated(nonsending) distributed func whereAmI() async -> String {
-    let isolation = #isolation
-#if CALLER_ISOLATED_ACCESSOR
-    precondition(isolation === MainActor.shared,
-                 "executeDistributedTarget did not pass on the caller's isolation")
-    MainActor.preconditionIsolated("not running on the caller's executor")
-    return "on the caller's isolation"
-#else
-    // The legacy accessor enters the target on the generic executor.
-    precondition(isolation == nil, "expected no isolation")
-    dispatchPrecondition(condition: .notOnQueue(.main))
-    return "on the generic executor"
-#endif
+    whereIsThis(#isolation)
   }
+
+  nonisolated(nonsending) distributed func genericWhereAmI<T: Codable & Sendable>(_ value: T) async -> String {
+    "\(value) \(whereIsThis(#isolation))"
+  }
+
+  nonisolated(nonsending) distributed func typedThrowWhereAmI() async throws(ServiceError) {
+    throw ServiceError(message: whereIsThis(#isolation))
+  }
+}
+
+distributed actor GenericServiceOnNonsendingSystem<Element: Codable & Sendable> {
+  typealias ActorSystem = FakeNonsendingRoundtripActorSystem
+
+  nonisolated(nonsending) distributed func whereAmI(_ element: Element) async -> String {
+    "\(element) \(whereIsThis(#isolation))"
+  }
+}
+
+struct ServiceError: Error, Codable {
+  let message: String
+}
+
+// Checks that a `nonisolated(nonsending)` target delivered through
+// `executeDistributedTarget` runs where it should. `isolation` is the
+// target's `#isolation`, the isolation value it was called with, which alone
+// doesn't prove it is running on that executor, so check both.
+//
+// Pass `#isolation` as an argument rather than reading it in `precondition`'s
+// autoclosure: inside it, `#isolation` does not evaluate to the function's
+// isolation.
+func whereIsThis(_ isolation: (any Actor)?) -> String {
+#if CALLER_ISOLATED_ACCESSOR
+  precondition(isolation === MainActor.shared,
+               "executeDistributedTarget did not pass on the caller's isolation")
+  MainActor.preconditionIsolated("not running on the caller's executor")
+  return "on the caller's isolation"
+#else
+  // The legacy accessor enters the target on the generic executor.
+  precondition(isolation == nil, "expected no isolation")
+  dispatchPrecondition(condition: .notOnQueue(.main))
+  return "on the generic executor"
+#endif
 }
 
 // ==== ------------------------------------------------------------------------
@@ -147,6 +173,27 @@ func test() async throws {
   print("received: \(try await nsRef.whereAmI())")
   // LEGACY: received: on the generic executor
   // ISOLATED: received: on the caller's isolation
+
+  // Generic targets and typed throws, through the same accessor.
+  print("received: \(try await nsRef.genericWhereAmI(42))")
+  // LEGACY: received: 42 on the generic executor
+  // ISOLATED: received: 42 on the caller's isolation
+  do {
+    try await nsRef.typedThrowWhereAmI()
+  } catch let error as ServiceError {
+    print("caught: \(error.message)")
+  }
+  // CHECK: << remoteCall throw: ServiceError
+  // LEGACY: caught: on the generic executor
+  // ISOLATED: caught: on the caller's isolation
+
+  // The fake system assigns every actor the same ID, so use another one.
+  let genericSystem = FakeNonsendingRoundtripActorSystem()
+  let genericLocal = GenericServiceOnNonsendingSystem<String>(actorSystem: genericSystem)
+  let genericRef = try GenericServiceOnNonsendingSystem<String>.resolve(id: genericLocal.id, using: genericSystem)
+  print("received: \(try await genericRef.whereAmI("element"))")
+  // LEGACY: received: element on the generic executor
+  // ISOLATED: received: element on the caller's isolation
 
   // Calls through protocol requirements go through the distributed thunk too.
   let anyService: any StatelessService = ref
