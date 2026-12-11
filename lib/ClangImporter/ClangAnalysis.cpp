@@ -1199,10 +1199,10 @@ static bool isUnsafePointer(const NominalTypeDecl *nominal) {
          nominal == ctx.getUnsafeMutableBufferPointerDecl();
 }
 
-/// Calls \p fn on each nominal type that values of \p type hold by value, i.e.,
-/// each nominal type in \p type except pointees of unsafe pointers, and
-/// parameter and result types of C function pointers. Stops when \p fn returns
-/// true.
+/// Calls \p fn on each nominal type that values of \p type hold by value,
+/// i.e., each nominal type in \p type except parent types of nested types,
+/// pointees of unsafe pointers, and parameter and result types of C function
+/// pointers. Stops when \p fn returns true.
 static void
 forEachNominalHeldByValue(Type type,
                           llvm::function_ref<bool(NominalTypeDecl *)> fn) {
@@ -1218,12 +1218,30 @@ forEachNominalHeldByValue(Type type,
             FunctionTypeRepresentation::CFunctionPointer)
           return Action::SkipNode;
 
-      auto *nominal = ty->getAnyNominal();
-      if (!nominal)
+      if (auto *nominal = ty->getAnyNominal()) {
+        if (Fn(nominal))
+          return Action::Stop;
+        if (isUnsafePointer(nominal))
+          return Action::SkipNode;
+      }
+
+      // A value of Outer<T>.Inner does not hold an Outer<T>, so do not visit
+      // parent types. Inner's storage may use T, though, so visit generic
+      // arguments of parent types.
+      auto *genericTy = ty->getAs<AnyGenericType>();
+      if (!genericTy)
         return Action::Continue;
-      if (Fn(nominal))
-        return Action::Stop;
-      return isUnsafePointer(nominal) ? Action::SkipNode : Action::Continue;
+      for (auto *level = genericTy; level;) {
+        if (auto *levelNominalTy = dyn_cast<NominalType>(level)) {
+          for (Type arg : levelNominalTy->getGenericArgs()) {
+            if (arg.walk(*this))
+              return Action::Stop;
+          }
+        }
+        Type parent = level->getParent();
+        level = parent ? parent->getAs<AnyGenericType>() : nullptr;
+      }
+      return Action::SkipNode;
     }
   };
 
