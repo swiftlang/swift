@@ -1,3 +1,6 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values -enable-library-evolution %s
+// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values -enable-library-evolution %s
+
 // RUN: %target-swift-emit-silgen -enable-library-evolution %s | %FileCheck %s
 @_silgen_name("use")
 public func use<T: ~Copyable>(_: borrowing T)

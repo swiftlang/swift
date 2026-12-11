@@ -27,6 +27,8 @@
 
 // A feature-ON client reading the deserialized '_read' property resolves to the
 // 'read' coroutine the producer exported (Sivr, not the remapped Sivy).
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %t/Client.swift -I %t -module-name Client -enable-experimental-feature CoroutineAccessors
+// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values %t/Client.swift -I %t -module-name Client -enable-experimental-feature CoroutineAccessors
 // RUN: %target-swift-emit-silgen                             \
 // RUN:     %t/Client.swift                                   \
 // RUN:     -I %t                                             \

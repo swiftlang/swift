@@ -1,5 +1,7 @@
 // RUN: %empty-directory(%t)
 // RUN: %target-swift-frontend -emit-module-path %t/COM.swiftmodule -module-name COM -enable-experimental-com-interop %S/../Inputs/COM.swift
+// RUN: %target-swift-frontend -o /dev/null -enable-sil-opaque-values -parse-as-library -module-name M -emit-silgen-ossa -sil-verify-all -enable-experimental-com-interop -I %t %s
+// RUN: %target-swift-frontend -o /dev/null -enable-sil-opaque-values -parse-as-library -module-name M -emit-sil -sil-verify-all -enable-experimental-com-interop -I %t %s
 // RUN: %target-swift-frontend -parse-as-library -module-name M -emit-silgen -enable-experimental-com-interop -I %t %s | %FileCheck %s
 
 // REQUIRES: PTRSIZE=64

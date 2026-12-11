@@ -1,3 +1,4 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values -module-name sy -enable-experimental-feature SingleYieldFunctions %s
 // RUN: %target-swift-emit-silgen -module-name sy -enable-experimental-feature SingleYieldFunctions %s | %FileCheck %s
 
 // REQUIRES: swift_feature_SingleYieldFunctions
