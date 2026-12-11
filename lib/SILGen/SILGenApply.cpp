@@ -2593,6 +2593,12 @@ SILGenFunction::tryEmitAddressableParameterAsAddress(ArgumentSource &&arg,
     if (takesByValue && !bind->getType()->isNoncopyable()) {
       return notAddressable();
     }
+    assert(bind->getDepth() < BindOptionalFailureDests.size());
+    auto failureDepth = BindOptionalFailureDests.size() - bind->getDepth() - 1;
+    if (BindOptionalChainResultEscapable[failureDepth] &&
+        !bind->getType()->isNoncopyable()) {
+      return notAddressable();
+    }
     auto optAddr = tryEmitAddressableParameterAsAddress(
         ArgumentSource(bind->getSubExpr()), ownership, takesByValue);
     if (!optAddr) {
@@ -2603,8 +2609,6 @@ SILGenFunction::tryEmitAddressableParameterAsAddress(ArgumentSource &&arg,
           B.createMoveOnlyWrapperToCopyableAddr(bind, optAddr.getValue()));
     }
 
-    assert(bind->getDepth() < BindOptionalFailureDests.size());
-    auto failureDepth = BindOptionalFailureDests.size() - bind->getDepth() - 1;
     auto failureDest = BindOptionalFailureDests[failureDepth];
     assert(failureDest.isValid() && "too big to fail");
 

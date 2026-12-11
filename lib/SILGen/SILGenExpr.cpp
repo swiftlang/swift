@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2014 - 2017 Apple Inc. and the Swift project authors
+// Copyright (c) 2014 - 2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -6891,17 +6891,20 @@ namespace {
     unsigned Depth;
 #endif
   public:
-    RestoreOptionalFailureDest(SILGenFunction &SGF, JumpDest &&dest)
+    RestoreOptionalFailureDest(SILGenFunction &SGF, JumpDest &&dest,
+                               Type chainType)
       : SGF(SGF)
 #ifndef NDEBUG
       , Depth(SGF.BindOptionalFailureDests.size())
 #endif
     {
       SGF.BindOptionalFailureDests.push_back(std::move(dest));
+      SGF.BindOptionalChainResultEscapable.push_back(chainType->isEscapable());
     }
     ~RestoreOptionalFailureDest() {
       assert(SGF.BindOptionalFailureDests.size() == Depth + 1);
       SGF.BindOptionalFailureDests.pop_back();
+      SGF.BindOptionalChainResultEscapable.pop_back();
     }
   };
 } // end anonymous namespace
@@ -7019,7 +7022,8 @@ void SILGenFunction::emitOptionalEvaluation(SILLocation loc, Type optType,
   SILBasicBlock *failureBB = createBasicBlock();
   RestoreOptionalFailureDest
     restoreFailureDest(*this, JumpDest(failureBB, Cleanups.getCleanupsDepth(),
-                                       CleanupLocation(loc)));
+                                       CleanupLocation(loc)),
+                       optType);
 
   generateNormalResults(results, SGFContext(normalInit.get()));
   assert(results.size() >= 1 && "didn't include a normal result");
@@ -7214,7 +7218,8 @@ RValue RValueEmitter::emitForceValue(ForceValueExpr *loc, Expr *E,
       failureDest = JumpDest(failureBB, SGF.Cleanups.getCleanupsDepth(),
                              cleanupLoc);
     }
-    RestoreOptionalFailureDest restoreFailureDest(SGF, std::move(failureDest));
+    RestoreOptionalFailureDest restoreFailureDest(SGF, std::move(failureDest),
+                                                  eval->getType());
     RValue result = emitForceValue(loc, eval->getSubExpr(),
                                    numOptionalEvaluations + 1, C);
 

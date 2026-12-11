@@ -285,11 +285,6 @@ func argumentConflict(_ b: inout Base?) {
   // expected-note @-1 {{conflicting access is here}}
 }
 
-func escapableResultArgumentConflict(_ b: inout Base?) -> Int? {
-  b?.makeView(mutateBase(&b)).p // expected-error {{overlapping accesses to 'b', but modification requires exclusive access}}
-  // expected-note @-1 {{conflicting access is here}}
-}
-
 // A parenthesized argument is borrowed in place.
 func parenthesizedConflict(_ b: inout Base) {
   let v = View((b)) // expected-note {{conflicting access is here}}

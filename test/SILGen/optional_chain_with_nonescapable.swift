@@ -71,14 +71,14 @@ struct NoAddr {
 
 func f(_ s: View?) {}
 
-// Non-Escapable value consumed inside a chain whose result is escapable.
+// The wrapped value of a chain with an Escapable result is copied.
 //
 // CHECK-LABEL: sil hidden [ossa] @$s4test8consumed{{.*}} : $@convention(thin) (@guaranteed Optional<Base>) -> Optional<Bool> {
-// CHECK:         [[BORROW:%.*]] = store_borrow %0 to
-// CHECK:         select_enum_addr [[BORROW]]
-// CHECK-NOT:     copy_value
-// CHECK:         [[BASE:%.*]] = unchecked_inplace_enum_data_addr [[BORROW]]
-// CHECK:         apply {{%.*}}([[BASE]]) : $@convention(method) (@in_guaranteed Base) -> @lifetime(borrow address_for_deps 0) @owned View
+// CHECK:         [[COPY:%.*]] = copy_value %0
+// CHECK:         switch_enum [[COPY]]
+// CHECK-NOT:     unchecked_inplace_enum_data_addr
+// CHECK:         [[BORROW:%.*]] = store_borrow
+// CHECK:         apply {{%.*}}([[BORROW]]) : $@convention(method) (@in_guaranteed Base) -> @lifetime(borrow address_for_deps 0) @owned View
 // CHECK-LABEL: } // end sil function '$s4test8consumed{{.*}}'
 func consumed(_ b: Base?) -> Bool? {
   b?.view.isEmpty
