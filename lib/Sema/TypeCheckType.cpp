@@ -1375,9 +1375,14 @@ bool TypeResolver::resolveGenericArguments(ValueDecl *decl,
   auto &ctx = getASTContext();
 
   auto genericParams = genCtx->getGenericParams();
-  auto hasParameterPack = llvm::any_of(*genericParams, [](auto *paramDecl) {
-    return paramDecl->isParameterPack();
+  auto paramDecls = genericParams->getParams();
+  auto prefix = paramDecls.take_until([](auto *param) {
+    return param->isParameterPack();
   });
+  auto suffix = paramDecls.drop_front(prefix.size());
+  bool hasParameterPack = !suffix.empty();
+  if (hasParameterPack)
+    suffix = suffix.drop_front();
 
   // If the type declares at least one parameter pack, allow pack expansions
   // anywhere in the argument list. We'll use the PackMatcher to ensure that
@@ -1386,13 +1391,12 @@ bool TypeResolver::resolveGenericArguments(ValueDecl *decl,
   auto argOptions = options.withoutContext().withContext(
       hasParameterPack ? TypeResolverContext::VariadicGenericArgument
                        : TypeResolverContext::ScalarGenericArgument);
-  auto genericResolution = resolution.withOptions(argOptions);
 
   // In SIL mode, Optional<T> interprets T as a SIL type.
   if (options.contains(TypeResolutionFlags::SILType)) {
     if (auto nominal = dyn_cast<NominalTypeDecl>(genCtx)) {
       if (nominal->isOptionalDecl()) {
-        genericResolution = resolution.withOptions(options);
+        argOptions = options;
       }
     }
   }
@@ -1401,9 +1405,20 @@ bool TypeResolver::resolveGenericArguments(ValueDecl *decl,
   auto loc = repr->getNameLoc().getBaseNameLoc();
 
   // Resolve the types of the generic arguments.
-  for (auto tyR : genericArgs) {
-    // Propagate failure.
-    Type substTy = genericResolution.resolveType(tyR, silContext);
+  for (auto [i, tyR] : llvm::enumerate(genericArgs)) {
+    auto tyOptions = argOptions;
+    // Scalar parameters before and after a pack bind from the corresponding
+    // ends of the argument list. The pack absorbs the remaining arguments.
+    auto remaining = genericArgs.size() - i;
+    if (i < prefix.size()) {
+      if (prefix[i]->isValue())
+        tyOptions |= TypeResolutionFlags::IntegerGenericArgument;
+    } else if (remaining <= suffix.size() &&
+               suffix[suffix.size() - remaining]->isValue()) {
+      tyOptions |= TypeResolutionFlags::IntegerGenericArgument;
+    }
+
+    Type substTy = resolution.withOptions(tyOptions).resolveType(tyR, silContext);
     if (!substTy || substTy->hasError())
       return true;
 
@@ -1443,7 +1458,7 @@ bool TypeResolver::resolveGenericArguments(ValueDecl *decl,
   // regular generic parameters. The parameter pack will absorb
   // zero or arguments.
   SmallVector<Type, 2> params;
-  for (auto paramDecl : genericParams->getParams()) {
+  for (auto paramDecl : paramDecls) {
     auto paramType = paramDecl->getDeclaredInterfaceType();
     params.push_back(paramDecl->isParameterPack()
                      ? PackExpansionType::get(paramType, paramType)
@@ -2143,12 +2158,17 @@ TypeResolver::diagnoseUnknownType(Type parentType, SourceRange parentRange,
       return I->second;
     }
     
-    // type-casting operators such as 'is' and 'as'.
-    if (options.is(TypeResolverContext::ExplicitCastExpr)) {
+    // Look for a value with this name to explain why it cannot be used here.
+    if (options.is(TypeResolverContext::ExplicitCastExpr) ||
+        options.contains(TypeResolutionFlags::IntegerGenericArgument)) {
       auto lookupResult = TypeChecker::lookupUnqualified(
           dc, repr->getNameRef(), repr->getLoc(), lookupOptions);
       if (!lookupResult.empty()) {
         auto first = lookupResult.front().getValueDecl();
+        if (options.contains(TypeResolutionFlags::IntegerGenericArgument)) {
+          diagnose(L, diag::invalid_integer_generic_argument, first).highlight(R);
+          return ErrorType::get(ctx);
+        }
         diagnose(L, diag::cannot_find_type_in_cast_expression, first)
             .highlight(R);
         diagnose(first, diag::decl_declared_here, first);
@@ -2237,9 +2257,12 @@ TypeResolver::diagnoseUnknownType(Type parentType, SourceRange parentRange,
     // Looks like this is not a member type, but simply a member of parent type.
     if (!results.empty()) {
       auto member = results[0];
-      diagnose(repr->getNameLoc(), diag::invalid_member_reference, member,
-               parentType)
-          .highlight(parentRange);
+      if (options.contains(TypeResolutionFlags::IntegerGenericArgument))
+        diagnose(repr->getNameLoc(), diag::invalid_integer_generic_argument,
+                 member).highlight(parentRange);
+      else
+        diagnose(repr->getNameLoc(), diag::invalid_member_reference, member,
+                 parentType).highlight(parentRange);
     } else {
       const auto kind = describeDeclOfType(parentType);
       diagnose(repr->getNameLoc(), diag::invalid_member_type,
@@ -5720,11 +5743,12 @@ TypeResolver::resolveDeclRefTypeReprRec(DeclRefTypeRepr *repr,
     auto *qualIdentTR = cast<QualifiedIdentTypeRepr>(repr);
     auto *baseTR = qualIdentTR->getBase();
 
+    auto baseOptions = options - TypeResolutionFlags::IntegerGenericArgument;
     Type baseTy;
     if (auto *declRefBaseTR = dyn_cast<DeclRefTypeRepr>(baseTR)) {
-      baseTy = resolveDeclRefTypeReprRec(declRefBaseTR, options);
+      baseTy = resolveDeclRefTypeReprRec(declRefBaseTR, baseOptions);
     } else {
-      baseTy = resolveType(baseTR, options);
+      baseTy = resolveType(baseTR, baseOptions);
     }
 
     if (baseTy->hasError()) {
@@ -6160,7 +6184,8 @@ TypeResolver::resolveInlineArrayType(InlineArrayTypeRepr *repr,
         .fixItExchange(countRepr->getSourceRange(), eltRepr->getSourceRange());
   }
 
-  auto countTy = resolveType(countRepr, argOptions);
+  auto countTy = resolveType(
+      countRepr, argOptions | TypeResolutionFlags::IntegerGenericArgument);
   if (countTy->hasError())
     return ErrorType::get(getASTContext());
 

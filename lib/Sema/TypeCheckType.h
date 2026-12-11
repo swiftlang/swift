@@ -103,6 +103,9 @@ enum class TypeResolutionFlags : uint32_t {
   /// extra optionals are implicitly unwrapped, which makes the test
   /// conditional even if the cast itself is a coercion.
   ImplicitlyUnwrappedIsPattern = 1 << 17,
+
+  /// The argument in this position corresponds to an integer generic parameter.
+  IntegerGenericArgument = 1 << 18,
 };
 
 /// Type resolution contexts that require special handling.
@@ -282,7 +285,8 @@ public:
   void setContext(Context newContext) {
     context = newContext;
     flags &= ~(unsigned(TypeResolutionFlags::Direct) |
-               unsigned(TypeResolutionFlags::DirectEscaping));
+               unsigned(TypeResolutionFlags::DirectEscaping) |
+               unsigned(TypeResolutionFlags::IntegerGenericArgument));
   }
   void setContext(std::nullopt_t) { setContext(Context::None); }
 
