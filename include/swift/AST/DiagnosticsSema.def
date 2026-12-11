@@ -6464,6 +6464,10 @@ NOTE(note_distributed_actor_isolated_method,none,
 ERROR(distributed_actor_isolated_method,none,
       "only 'distributed' instance methods can be called on a potentially remote distributed actor",
       ())
+ERROR(distributed_actor_func_partial_apply,none,
+      "distributed %kind0 can not be partially applied on a potentially "
+      "remote distributed actor",
+      (const ValueDecl *))
 ERROR(distributed_local_cannot_be_used,none,
       "'local' cannot be used in user-defined code currently",
       ())

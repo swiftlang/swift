@@ -3973,6 +3973,25 @@ namespace {
       NotDistributed, // fail: non-distributed declaration in distributed actor
     };
 
+    /// Determine whether a use of \p decl on \p base must go through the
+    /// distributed thunk even though \p decl is not isolated to its
+    /// distributed actor, e.g. a `@concurrent distributed func`.
+    ///
+    /// Such a function must still be invoked through its distributed thunk
+    /// when the actor may be remote, otherwise the function's body would run
+    /// locally on the remote actor's proxy.
+    bool isNonisolatedDistributedFuncOnPotentiallyRemoteActor(ValueDecl *decl,
+                                                              Expr *base) {
+      auto *func = dyn_cast_or_null<AbstractFunctionDecl>(decl);
+      if (!func || !func->isDistributed() || !func->hasAsync() || !base)
+        return false;
+
+      if (getActorIsolation(func).isActorIsolated())
+        return false;
+
+      return !getIsolatedActor(base).isKnownToBeLocal();
+    }
+
     /// Determine whether we can access the given declaration that is
     /// isolated to a distributed actor from a location that is potentially not
     /// local to this process.
@@ -4258,6 +4277,23 @@ namespace {
           unsatisfiedIsolation = ActorIsolation::forNonisolatedConcurrent();
       }
 
+      // A distributed function that is not isolated to its distributed actor
+      // must still be called through its distributed thunk, which may throw,
+      // when the actor may be remote. Such a function is always 'async', so
+      // there is no implicit hop to record.
+      bool callsNonisolatedDistributedFunc = false;
+      if (auto *selfApply = dyn_cast<SelfApplyExpr>(
+              apply->getFn()->getValueProvidingExpr())) {
+        callsNonisolatedDistributedFunc =
+            isNonisolatedDistributedFuncOnPotentiallyRemoteActor(
+                calleeDecl, selfApply->getBase());
+      }
+      if (callsNonisolatedDistributedFunc) {
+        markNearestCallAsImplicitly(/*setAsync=*/std::nullopt,
+                                    /*setThrows=*/true,
+                                    /*setDistributedThunk=*/true);
+      }
+
       // If there was no unsatisfied actor isolation, we're done.
       if (!unsatisfiedIsolation)
         return false;
@@ -4362,8 +4398,11 @@ namespace {
         std::tie(setThrows, usesDistributedThunk) = *distributedAccess;
       }
 
-      // Mark as implicitly async/throws/distributed thunk as needed.
-      if (requiresAsync || setThrows || usesDistributedThunk) {
+      // Mark as implicitly async/throws/distributed thunk as needed. A call to
+      // a nonisolated distributed function was already marked above.
+      assert(!(callsNonisolatedDistributedFunc && requiresAsync));
+      if (!callsNonisolatedDistributedFunc &&
+          (requiresAsync || setThrows || usesDistributedThunk)) {
         markNearestCallAsImplicitly(
             unsatisfiedIsolation, setThrows, usesDistributedThunk);
       }
@@ -4777,6 +4816,16 @@ namespace {
           if (!(isa<VarDecl>(decl) && cast<VarDecl>(decl)->isGlobalStorage()))
             return false;
         }
+      }
+
+      // A partial application of a nonisolated distributed function would
+      // bypass its distributed thunk, so the function can only be called
+      // directly on an actor that may be remote.
+      if (partialApply &&
+          isNonisolatedDistributedFuncOnPotentiallyRemoteActor(decl, base)) {
+        ctx.Diags.diagnose(loc, diag::distributed_actor_func_partial_apply,
+                           decl);
+        return true;
       }
 
       std::optional<ReferencedActor> isolatedActor;
