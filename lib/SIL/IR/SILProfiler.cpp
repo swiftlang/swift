@@ -666,7 +666,12 @@ struct PGOMapping : public ASTWalker {
     }
     uint64_t LV = L.getValue();
     uint64_t RV = R.getValue();
-    assert(LV >= RV && "Invalid counter subtraction");
+    // The profile is external input and its counters are not guaranteed to be
+    // consistent, e.g. non-atomic counter updates in multi-threaded code can
+    // lose increments, or the profile might have been edited. Clamp to zero
+    // instead of underflowing to a huge count.
+    if (LV < RV)
+      return 0;
     return LV - RV;
   }
 
