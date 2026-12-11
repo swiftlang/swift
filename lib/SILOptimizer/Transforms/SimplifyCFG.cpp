@@ -1940,6 +1940,12 @@ static FunctionTest SimplifyCFGSimplifySwitchEnumUnreachableBlocks(
     });
 } // end namespace swift::test
 
+/// Unlike onlyAffectsRefCount, accept copy_value. These block scans check for
+/// side effects, not escaping uses.
+static bool onlyAffectsRefCountOrCopies(SILInstruction *inst) {
+  return onlyAffectsRefCount(inst) || isa<CopyValueInst>(inst);
+}
+
 /// Checks that the someBB only contains obj_method calls (possibly chained) on
 /// the optional value.
 ///
@@ -1967,7 +1973,7 @@ static bool containsOnlyObjMethodCallOnOptional(SILValue optionalValue,
   SmallVector<SILValue, 4> objCApplies;
   for (auto &i : *someBB) {
     SILInstruction *inst = &i;
-    if (onlyAffectsRefCount(inst))
+    if (onlyAffectsRefCountOrCopies(inst))
       continue;
     if (inst->isDebugInstruction())
       continue;
@@ -2038,7 +2044,7 @@ static bool onlyForwardsNone(SILBasicBlock *noneBB, SILBasicBlock *someBB,
   while (noneBB->getSingleSuccessorBlock() != someBB->getSingleSuccessorBlock()) {
     for (auto &i : *noneBB) {
       auto *inst = &i;
-      if (isa<BranchInst>(inst) || onlyAffectsRefCount(inst) ||
+      if (isa<BranchInst>(inst) || onlyAffectsRefCountOrCopies(inst) ||
           inst->isDebugInstruction())
         continue;
       return false;
@@ -2049,7 +2055,7 @@ static bool onlyForwardsNone(SILBasicBlock *noneBB, SILBasicBlock *someBB,
   SILValue optionalNone;
   for (auto &i : *noneBB) {
     auto *inst = &i;
-    if (onlyAffectsRefCount(inst) || inst->isDebugInstruction())
+    if (onlyAffectsRefCountOrCopies(inst) || inst->isDebugInstruction())
       continue;
     if (auto *none = dyn_cast<EnumInst>(inst)) {
       if (none->getElement() !=
