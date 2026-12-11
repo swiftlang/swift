@@ -3083,8 +3083,27 @@ bool PlatformAvailability::treatDeprecatedAsUnavailable(
 
   case PlatformKind::macCatalyst:
   case PlatformKind::macCatalystApplicationExtension:
-    // ClangImporter does not yet support macCatalyst.
-    return false;
+    if (major == 13) {
+      // When synthesizing a "maccatalyst" availability attribute from an
+      // "ios" availability attribute, clang implicitly clamps
+      // the versions to 13.1. Unfortunately, since Swift checks for iOS 7
+      // as the deprecation version at which declarations should become
+      // unavailable, this causes declarations which should be treated
+      // as unavailable to be treated as deprecated under macCatalyst.
+      // To handle this, look for a clang iOS attribute indicating that
+      // the declaration was deprecated on iOS 7 or earlier. If found,
+      // treat the declaration as unavailable.
+      for (auto *attr : clangDecl->specific_attrs<clang::AvailabilityAttr>()) {
+        if (attr->getPlatform()->getName() != "ios")
+          continue;
+        llvm::VersionTuple iOSVersion = attr->getDeprecated();
+        if (iOSVersion.empty())
+          continue;
+        if (iOSVersion.getMajor() <= 7)
+          return true;
+      }
+    }
+    return major <= 7;
 
   case PlatformKind::watchOS:
   case PlatformKind::watchOSApplicationExtension:
