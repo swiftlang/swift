@@ -2553,6 +2553,10 @@ ManagedValue
 SILGenFunction::tryEmitAddressableParameterAsAddress(ArgumentSource &&arg,
                                                      ValueOwnership ownership,
                                                      bool takesByValue) {
+  if (ownership == ValueOwnership::Owned) {
+    return ManagedValue();
+  }
+
   if (!arg.isExpr()) {
     return ManagedValue();
   }

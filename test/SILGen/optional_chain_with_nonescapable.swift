@@ -1,9 +1,11 @@
 // RUN: %target-swift-emit-silgen -module-name test \
 // RUN:   -enable-experimental-feature Lifetimes \
-// RUN:   -enable-experimental-feature AddressableTypes %s | %FileCheck %s
+// RUN:   -enable-experimental-feature AddressableTypes \
+// RUN:   -enable-experimental-feature AddressableParameters %s | %FileCheck %s
 
 // REQUIRES: swift_feature_Lifetimes
 // REQUIRES: swift_feature_AddressableTypes
+// REQUIRES: swift_feature_AddressableParameters
 
 struct View: ~Escapable {
   var p: Int32
@@ -255,4 +257,21 @@ func consumingGetter() {
 // CHECK-LABEL: } // end sil function '$s4test23consumingGetterCopyable{{.*}}'
 func consumingGetterCopyable(_ b: borrowing CopyableConsuming?) {
   f(b?.view)
+}
+
+protocol Consumer {
+  @_addressableSelf @_lifetime(immortal) consuming func consume() -> View
+}
+
+// A consuming addressable parameter receives a copy of the wrapped value.
+//
+// CHECK-LABEL: sil hidden [ossa] @$s4test20consumingAddressable{{.*}} : $@convention(thin) <T where T : Consumer> (@in_guaranteed Optional<T>) -> () {
+// CHECK:         [[COPY:%.*]] = alloc_stack $Optional<T>
+// CHECK:         copy_addr %0 to [init] [[COPY]]
+// CHECK:         switch_enum_addr [[COPY]]
+// CHECK:         [[WRAPPED:%.*]] = unchecked_inplace_enum_data_addr [[COPY]]
+// CHECK:         apply {{%.*}}<T>([[WRAPPED]]) : $@convention(witness_method: Consumer) <τ_0_0 where τ_0_0 : Consumer> (@in τ_0_0) -> @lifetime(immortal) @owned View
+// CHECK-LABEL: } // end sil function '$s4test20consumingAddressable{{.*}}'
+func consumingAddressable<T: Consumer>(_ t: T?) {
+  f(t?.consume())
 }
