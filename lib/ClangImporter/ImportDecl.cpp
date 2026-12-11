@@ -4584,6 +4584,17 @@ namespace {
       if (decl->isDeleted())
         return nullptr;
 
+      if (!decl->isTemplated()) {
+        // Resolve a deferred exception specification before Swift lowers this
+        // function's type.
+        if (auto *fpt = decl->getType()->getAs<clang::FunctionProtoType>()) {
+          if (clang::isUnresolvedExceptionSpec(fpt->getExceptionSpecType())) {
+            (void)Impl.getClangSema().ResolveExceptionSpec(decl->getLocation(),
+                                                           fpt);
+          }
+        }
+      }
+
       // For now, we don't support non-subscript operators which are templated
       bool isOperator = decl->getDeclName().getNameKind() ==
                         clang::DeclarationName::CXXOperatorName;
