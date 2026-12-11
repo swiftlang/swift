@@ -3097,7 +3097,7 @@ void swift::swift_continuation_logFailedCheck(const char *message) {
 // This has moved; the implementation is now in the executor; the declaration
 // needs to be here because unlike other things implemented by the executor,
 // this function is a compatibility override hook.
-#if SWIFT_CONCURRENCY_EMBEDDED
+#if SWIFT_CONCURRENCY_EMBEDDED && SWIFT_USE_EMBEDDED_SWIFT_CONCURRENCY_PLATFORM
 SWIFT_RUNTIME_ATTRIBUTE_NORETURN SWIFT_CC(swift)
 static void swift_task_asyncMainDrainQueueImpl() {
   _swift_concurrency_asyncMain();

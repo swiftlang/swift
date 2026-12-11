@@ -46,7 +46,7 @@ using namespace swift;
 
 SWIFT_CC(swift) static void
 swift_task_enqueueGlobalOrig(Job *job) {
-#if SWIFT_CONCURRENCY_EMBEDDED
+#if SWIFT_CONCURRENCY_EMBEDDED && SWIFT_USE_EMBEDDED_SWIFT_CONCURRENCY_PLATFORM
   _swift_concurrency_enqueueGlobal(reinterpret_cast<SwiftJob *>(job));
 #else
   swift_task_enqueueGlobalImpl(reinterpret_cast<SwiftJob *>(job));
@@ -197,7 +197,7 @@ swift::swift_task_isOnExecutor(HeapObject *executor,
 
 SWIFT_CC(swift) static void
 swift_task_enqueueMainExecutorOrig(Job *job) {
-#if SWIFT_CONCURRENCY_EMBEDDED
+#if SWIFT_CONCURRENCY_EMBEDDED && SWIFT_USE_EMBEDDED_SWIFT_CONCURRENCY_PLATFORM
   _swift_concurrency_enqueueMainExecutor(reinterpret_cast<SwiftJob *>(job));
 #else
   swift_task_enqueueMainExecutorImpl(reinterpret_cast<SwiftJob *>(job));
@@ -216,7 +216,7 @@ swift::swift_task_enqueueMainExecutor(Job *job) {
 
 SWIFT_CC(swift) static swift::SerialExecutorRef
 swift_task_getMainExecutorOrig() {
-#if SWIFT_CONCURRENCY_EMBEDDED
+#if SWIFT_CONCURRENCY_EMBEDDED && SWIFT_USE_EMBEDDED_SWIFT_CONCURRENCY_PLATFORM
   auto ref = _swift_concurrency_getMainExecutor();
 #else
   auto ref = swift_task_getMainExecutorImpl();
@@ -235,7 +235,7 @@ swift::swift_task_getMainExecutor() {
 
 SWIFT_CC(swift) static bool
 swift_task_isMainExecutorOrig(SerialExecutorRef executor) {
-#if SWIFT_CONCURRENCY_EMBEDDED
+#if SWIFT_CONCURRENCY_EMBEDDED && SWIFT_USE_EMBEDDED_SWIFT_CONCURRENCY_PLATFORM
   return _swift_concurrency_isMainExecutor(
            *reinterpret_cast<SwiftExecutorRef *>(&executor));
 #else

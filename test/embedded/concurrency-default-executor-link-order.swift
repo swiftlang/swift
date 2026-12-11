@@ -14,6 +14,7 @@
 // REQUIRES: optimized_stdlib
 // REQUIRES: OS=wasip1
 // REQUIRES: swift_feature_Embedded
+// REQUIRES: swift_embedded_concurrency_platform
 
 // SWIFT-EXECUTOR: libswift_Concurrency.a(ExecutorImpl.cpp.o): definition of _swift_concurrency_enqueueGlobal{{$}}
 // CXX-EXECUTOR: libswift_ConcurrencyDefaultExecutor.a(CooperativeGlobalExecutor.cpp.o): definition of _swift_concurrency_enqueueGlobal{{$}}
