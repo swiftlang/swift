@@ -1610,6 +1610,63 @@ bb0(%0 : @owned $Klass, %1 : $Int):
   return %8 : $()
 }
 
+// A dead thunk of a noncopyable closure is deleted, and the closure that it
+// captures is destroyed where the thunk was destroyed, the way the thunk's
+// context would destroy it.
+//
+// CHECK-LABEL: sil [ossa] @test_dead_thunk_of_exactly_once_closure :
+// CHECK-NOT:     partial_apply
+// CHECK-NOT:     convert_function
+// CHECK:       bb1:
+// CHECK-NEXT:    destroy_value [dead_end] %0
+// CHECK-NEXT:    unreachable
+// CHECK:       bb2:
+// CHECK-NEXT:    destroy_value %0
+// CHECK:       } // end sil function 'test_dead_thunk_of_exactly_once_closure'
+sil [ossa] @test_dead_thunk_of_exactly_once_closure : $@convention(thin) (@owned @noescape @once @callee_owned (Int) -> Int, Builtin.Int1) -> () {
+bb0(%0 : @owned $@noescape @once @callee_owned (Int) -> Int, %1 : $Builtin.Int1):
+  %2 = function_ref @exactlyOnceThunk : $@convention(thin) (Int, @owned @noescape @once @callee_owned (Int) -> Int) -> @out Int
+  %3 = partial_apply [called_once] %2(%0) : $@convention(thin) (Int, @owned @noescape @once @callee_owned (Int) -> Int) -> @out Int
+  %4 = convert_function %3 : $@once @callee_owned (Int) -> @out Int to $@once @callee_owned @substituted <τ_0_0> (Int) -> @out τ_0_0 for <Int>
+  cond_br %1, bb1, bb2
+
+bb1:
+  destroy_value [dead_end] %4 : $@once @callee_owned @substituted <τ_0_0> (Int) -> @out τ_0_0 for <Int>
+  unreachable
+
+bb2:
+  destroy_value %4 : $@once @callee_owned @substituted <τ_0_0> (Int) -> @out τ_0_0 for <Int>
+  %8 = tuple ()
+  return %8 : $()
+}
+
+// A dead exactly-once closure's copyable capture is destroyed where the
+// closure was destroyed, too, so that the dead end keeps a dead-end destroy.
+//
+// CHECK-LABEL: sil [ossa] @test_dead_exactly_once_closure_copyable_capture :
+// CHECK-NOT:     partial_apply
+// CHECK:       bb1:
+// CHECK-NEXT:    destroy_value [dead_end] %0
+// CHECK-NEXT:    unreachable
+// CHECK:       bb2:
+// CHECK-NEXT:    destroy_value %0
+// CHECK:       } // end sil function 'test_dead_exactly_once_closure_copyable_capture'
+sil [ossa] @test_dead_exactly_once_closure_copyable_capture : $@convention(thin) (@owned Builtin.NativeObject, Builtin.Int1) -> () {
+bb0(%0 : @owned $Builtin.NativeObject, %1 : $Builtin.Int1):
+  %2 = function_ref @closureFunction : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %3 = partial_apply [called_once] %2(%0) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  cond_br %1, bb1, bb2
+
+bb1:
+  destroy_value [dead_end] %3 : $@once @callee_owned () -> ()
+  unreachable
+
+bb2:
+  destroy_value %3 : $@once @callee_owned () -> ()
+  %7 = tuple ()
+  return %7 : $()
+}
+
 // CHECK-LABEL: sil [ossa] @test_dead_closure_with_mark_dependence :
 // CHECK-NOT:     partial_apply
 // CHECK-LABEL: } // end sil function 'test_dead_closure_with_mark_dependence'

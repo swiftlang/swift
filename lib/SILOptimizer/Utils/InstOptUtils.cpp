@@ -1142,6 +1142,69 @@ bool swift::collectDestroys(SingleValueInstruction *inst,
   return collectDestroysRecursively(inst, inst, destroys, visited);
 }
 
+/// For a noncopyable \p pai, destroys the captures \p argsToHandle at each of
+/// its destroys, the way its context would. \p closureDestroys holds the uses
+/// of \p pai that collectDestroys() found. Returns false, without changing
+/// anything, if \p pai is copyable, a capture is an address, or the lifetime of
+/// \p pai doesn't end exactly at these destroys.
+///
+/// Unlike the rest of keepArgsOfPartialApplyAlive(), this doesn't copy the
+/// captures, so it works for a move-only capture.
+static bool destroyArgsAtClosureDestroys(PartialApplyInst *pai,
+                                         ArrayRef<Operand *> closureDestroys,
+                                         ArrayRef<Operand *> argsToHandle,
+                                         SILBuilderContext &builderCtxt,
+                                         InstModCallbacks callbacks) {
+  if (!pai->isNoncopyable())
+    return false;
+  for (Operand *argOp : argsToHandle) {
+    if (argOp->get()->getType().isAddress())
+      return false;
+  }
+
+  SmallVector<SILInstruction *, 8> lifetimeEnds;
+  for (Operand *use : closureDestroys) {
+    SILInstruction *user = use->getUser();
+    switch (user->getKind()) {
+    case SILInstructionKind::DestroyValueInst:
+    case SILInstructionKind::StrongReleaseInst:
+    case SILInstructionKind::ReleaseValueInst:
+      lifetimeEnds.push_back(user);
+      break;
+    case SILInstructionKind::CopyValueInst:
+    case SILInstructionKind::StrongRetainInst:
+    case SILInstructionKind::RetainValueInst:
+      return false;
+    case SILInstructionKind::MarkDependenceInst:
+      // The destroys of a mark_dependence that depends on the closure don't
+      // destroy the closure.
+      if (use->getOperandNumber() != MarkDependenceInst::Dependent)
+        return false;
+      break;
+    default:
+      break;
+    }
+  }
+
+  for (SILInstruction *end : lifetimeEnds) {
+    auto isDeadEnd = IsntDeadEnd;
+    if (auto *dvi = dyn_cast<DestroyValueInst>(end))
+      isDeadEnd = dvi->isDeadEnd();
+    SILBuilderWithScope builder(end, builderCtxt);
+    for (Operand *argOp : argsToHandle) {
+      // A capture that was transferred to a combined apply is undef. A value
+      // without ownership, such as a thin_to_thick_function, isn't destroyed.
+      SILValue arg = argOp->get();
+      if (isa<SILUndef>(arg) ||
+          (builder.getFunction().hasOwnership() &&
+           arg->getOwnershipKind() == OwnershipKind::None))
+        continue;
+      emitDestroyOperation(builder, end->getLoc(), arg, callbacks, isDeadEnd);
+    }
+  }
+  return true;
+}
+
 /// Move the original arguments of the partial_apply into newly created
 /// temporaries to extend the lifetime of the arguments until the partial_apply
 /// is finally destroyed.
@@ -1159,6 +1222,18 @@ static bool keepArgsOfPartialApplyAlive(PartialApplyInst *pai,
   if (argsToHandle.empty())
     return true;
 
+  // The destroys of a noncopyable closure end its lifetime, so destroy the
+  // arguments there instead of copying them.
+  if (destroyArgsAtClosureDestroys(pai, paiUses, argsToHandle, builderCtxt,
+                                   callbacks))
+    return true;
+
+  // We must not introduce copies for move only types.
+  for (Operand *argOp : argsToHandle) {
+    if (argOp->get()->getType().isMoveOnly())
+      return false;
+  }
+
   // Compute the set of endpoints, which will be used to insert destroys of
   // temporaries. This may fail if the frontier is located on a critical edge
   // which we may not split.
@@ -1168,14 +1243,6 @@ static bool keepArgsOfPartialApplyAlive(PartialApplyInst *pai,
   if (!vla.computeFrontier(partialApplyFrontier,
                            ValueLifetimeAnalysis::DontModifyCFG)) {
     return false;
-  }
-
-  // We must not introduce copies for move only types.
-  // TODO: in OSSA, instead of bailing, it's possible to destroy the arguments
-  //       without the need of copies.
-  for (Operand *argOp : argsToHandle) {
-    if (argOp->get()->getType().isMoveOnly())
-      return false;
   }
 
   for (Operand *argOp : argsToHandle) {
