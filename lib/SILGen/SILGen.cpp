@@ -16,6 +16,7 @@
 #include "RValue.h"
 #include "SILGenFunction.h"
 #include "SILGenFunctionBuilder.h"
+#include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/DiagnosticsSIL.h"
@@ -2559,6 +2560,11 @@ ASTLoweringRequest::evaluate(Evaluator &evaluator,
       SGM.pendingConformances.pop_front();
     }
   }
+
+  // SILGen can type-check code after the primary files were type-checked,
+  // e.g., function bodies with -experimental-lazy-typecheck.
+  if (auto *loader = ctx.getClangModuleLoader())
+    loader->diagnoseUnusableForeignTypes();
 
   return silMod;
 }

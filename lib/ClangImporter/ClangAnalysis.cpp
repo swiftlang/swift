@@ -3,13 +3,17 @@
 #include "ImporterImpl.h"
 #include "SwiftDeclSynthesizer.h"
 #include "swift/AST/ArgumentList.h"
+#include "swift/AST/ASTWalker.h"
 #include "swift/AST/Attr.h"
 #include "swift/AST/DiagnosticsClangImporter.h"
 #include "swift/AST/Expr.h"
+#include "swift/AST/Initializer.h"
 #include "swift/AST/ParameterList.h"
+#include "swift/AST/Pattern.h"
 #include "swift/AST/TypeWalker.h"
 #include "swift/AST/Types.h"
 #include "swift/Basic/Defer.h"
+#include "swift/Basic/Statistic.h"
 #include "swift/ClangImporter/ClangImporter.h"
 #include "swift/ClangImporter/ClangImporterRequests.h"
 #include "clang/AST/Attr.h"
@@ -1329,6 +1333,9 @@ private:
   }
 
   void visitStorage(NominalTypeDecl *nominal) {
+    if (auto *stats = Impl.SwiftContext.Stats)
+      ++stats->getFrontendCounters().UnusableForeignTypeStorageVisits;
+
     unsigned index = NextIndex++;
     Nodes[nominal] = {index, index, UnusableForeignType()};
     Stack.push_back(nominal);
@@ -1395,6 +1402,9 @@ ClangImporter::Implementation::exposesUnusableForeignType(Type type) {
   if (UnusableForeignTypes.empty() || !type || type->hasError())
     return UnusableForeignType();
 
+  if (auto *stats = SwiftContext.Stats)
+    ++stats->getFrontendCounters().UnusableForeignTypeQueries;
+
   UnusableForeignType found;
   forEachNominalHeldByValue(type, [&](NominalTypeDecl *nominal) {
     found = UnusableForeignTypeFinder(*this).find(nominal);
@@ -1403,8 +1413,202 @@ ClangImporter::Implementation::exposesUnusableForeignType(Type type) {
   return found;
 }
 
-UnusableForeignType ClangImporter::exposesUnusableForeignType(Type type) {
-  return Impl.exposesUnusableForeignType(type);
+/// Returns the outermost function, property, or top-level code enclosing \p DC,
+/// or null if \p DC is a type, an extension, or a file.
+///
+/// An accessor counts as the declaration of its storage, e.g., the getter of a
+/// lazy property, which contains the property's initializer.
+static const Decl *getOutermostEnclosingDecl(const DeclContext *DC) {
+  const Decl *result = nullptr;
+  for (; !DC->isModuleScopeContext() && !DC->isTypeContext();
+       DC = DC->getParent()) {
+    if (auto *accessor = dyn_cast_or_null<AccessorDecl>(DC->getAsDecl())) {
+      auto *storage = accessor->getStorage();
+      auto *var = dyn_cast<VarDecl>(storage);
+      auto *binding = var ? var->getParentPatternBinding() : nullptr;
+      result = binding ? static_cast<const Decl *>(binding) : storage;
+    } else if (auto *D = DC->getAsDecl()) {
+      result = D;
+    } else if (auto *init = dyn_cast<PatternBindingInitializer>(DC)) {
+      result = init->getBinding();
+    }
+  }
+  return result;
+}
+
+/// Diagnoses a use of \p type at \p loc in \p DC if it exposes an unusable
+/// foreign type, at most once per unusable type in the outermost declaration
+/// enclosing \p DC, or in \p fallbackEnclosing if there is none. Returns true
+/// if \p type exposes an unusable type.
+static bool diagnoseUnusableForeignTypeUse(ClangImporter::Implementation &Impl,
+                                           Type type, SourceLoc loc,
+                                           const DeclContext *DC,
+                                           const Decl *fallbackEnclosing) {
+  if (!type || type->hasError() || loc.isInvalid())
+    return false;
+  type = type->getWithoutSpecifierType();
+  UnusableForeignType unusable = Impl.exposesUnusableForeignType(type);
+  if (!unusable)
+    return false;
+
+  // Encountered some unusable foreign type. Diagnose it once per outermost
+  // enclosing declaration.
+  auto *decl = unusable.getDecl();
+  const Decl *enclosing = getOutermostEnclosingDecl(DC);
+  if (!enclosing)
+    enclosing = fallbackEnclosing;
+  if (enclosing &&
+      !Impl.DiagnosedUnusableForeignTypes.insert({enclosing, decl}).second)
+    return true; // Already diagnosed
+  Impl.SwiftContext.Diags.diagnose(loc, diag::unusable_foreign_type_use, type,
+                                   decl,
+                                   static_cast<unsigned>(unusable.getReason()));
+  return true;
+}
+
+/// Whether \c diagnoseUnusableForeignTypesInDecl checks the signature of \p D.
+static bool hasSignatureCheckedForUnusableForeignTypes(const Decl *D) {
+  // Accessors are covered by their storage declaration.
+  if (D->isImplicit() || isa<AccessorDecl>(D))
+    return false;
+
+  return isa<PatternBindingDecl, AbstractFunctionDecl, SubscriptDecl,
+             EnumElementDecl, ExtensionDecl, TypeAliasDecl>(D);
+}
+
+/// Diagnoses the types in the signature of \p D that expose unusable foreign
+/// types.
+static void
+diagnoseUnusableForeignTypesInDecl(ClangImporter::Implementation &Impl,
+                                   const Decl *D) {
+  if (!hasSignatureCheckedForUnusableForeignTypes(D) || D->isInvalid()) {
+    return;
+  }
+  auto check = [&](Type type, SourceLoc loc) {
+    diagnoseUnusableForeignTypeUse(Impl, type,
+                                   loc.isValid() ? loc : D->getLoc(),
+                                   D->getDeclContext(),
+                                   /*fallbackEnclosing=*/D);
+  };
+  auto checkParams = [&check](const ParameterList *params) {
+    if (params) {
+      for (auto *param : *params)
+        check(param->getInterfaceType(), param->getStartLoc());
+    }
+  };
+
+  if (auto *PBD = dyn_cast<PatternBindingDecl>(D)) {
+    for (auto i : range(PBD->getNumPatternEntries())) {
+      // The initializer expression is diagnosed instead.
+      if (PBD->isExplicitlyInitialized(i))
+        continue;
+      PBD->getPattern(i)->forEachVariable(
+          [&](VarDecl *var) { check(var->getInterfaceType(), var->getLoc()); });
+    }
+    return;
+  }
+
+  if (auto *AFD = dyn_cast<AbstractFunctionDecl>(D)) {
+    // 'self' is covered by the extension or type declaration.
+    checkParams(AFD->getParameters());
+    if (auto *FD = dyn_cast<FuncDecl>(AFD))
+      check(FD->getResultInterfaceType(), FD->getLoc());
+    return;
+  }
+
+  if (auto *SD = dyn_cast<SubscriptDecl>(D)) {
+    checkParams(SD->getIndices());
+    check(SD->getElementInterfaceType(), SD->getLoc());
+    return;
+  }
+
+  if (auto *EED = dyn_cast<EnumElementDecl>(D)) {
+    checkParams(EED->getParameterList());
+    return;
+  }
+
+  if (auto *ED = dyn_cast<ExtensionDecl>(D)) {
+    check(ED->getExtendedType(), ED->getLoc());
+    return;
+  }
+
+  if (auto *TAD = dyn_cast<TypeAliasDecl>(D)) {
+    check(TAD->getUnderlyingType(), TAD->getLoc());
+    return;
+  }
+}
+
+/// Diagnoses the innermost subexpression of \p E, a type-checked expression in
+/// \p DC, whose type exposes an unusable foreign type.
+static void
+diagnoseUnusableForeignTypesInExpr(ClangImporter::Implementation &Impl,
+                                   const Expr *E, const DeclContext *DC) {
+  class DiagnoseWalker : public ASTWalker {
+    ClangImporter::Implementation &Impl;
+    const DeclContext *DC;
+
+  public:
+    DiagnoseWalker(ClangImporter::Implementation &Impl, const DeclContext *DC)
+        : Impl(Impl), DC(DC) {}
+
+    // Nested local declarations other than pattern bindings, and macro
+    // expansions, are type-checked separately, so they are diagnosed
+    // separately.
+    PreWalkAction walkToDeclPre(Decl *D) override {
+      return Action::VisitChildrenIf(isa<PatternBindingDecl>(D) ||
+                                     isa<MacroExpansionDecl>(D));
+    }
+
+    MacroWalking getMacroWalkingBehavior() const override {
+      return MacroWalking::Arguments;
+    }
+
+    // Post-order, so that the error is on the innermost offending expression.
+    PostWalkResult<Expr *> walkToExprPost(Expr *E) override {
+      if (diagnoseUnusableForeignTypeUse(Impl, E->getType(), E->getLoc(), DC,
+                                         /*fallbackEnclosing=*/nullptr))
+        return Action::Stop();
+      return Action::Continue(E);
+    }
+  };
+
+  DiagnoseWalker walker(Impl, DC);
+  const_cast<Expr *>(E)->walk(walker);
+}
+
+void ClangImporter::recordDeclForUnusableForeignTypeCheck(const Decl *D) {
+  if (hasSignatureCheckedForUnusableForeignTypes(D))
+    Impl.PendingUnusableForeignTypeChecks.emplace_back(D);
+}
+
+void ClangImporter::recordExprForUnusableForeignTypeCheck(
+    const Expr *E, const DeclContext *DC) {
+  Impl.PendingUnusableForeignTypeChecks.emplace_back(E, DC);
+}
+
+void ClangImporter::diagnoseUnusableForeignTypes() {
+  // Nothing can expose an unusable type if no imported type is unusable.
+  // Keep the checks, in case a later call imports one.
+  auto &pending = Impl.PendingUnusableForeignTypeChecks;
+  if (pending.empty() || Impl.UnusableForeignTypes.empty())
+    return;
+
+  FrontendStatsTracer tracer(Impl.SwiftContext.Stats,
+                             "diagnose-unusable-foreign-types");
+  // A check may type-check code that was not type-checked yet, which records
+  // more checks.
+  while (!pending.empty()) {
+    std::vector<PendingUnusableForeignTypeCheck> checks;
+    checks.swap(pending);
+    for (auto &check : checks) {
+      if (auto *decl = check.getDecl()) {
+        diagnoseUnusableForeignTypesInDecl(Impl, decl);
+      } else {
+        auto [expr, dc] = check.getExpr();
+        diagnoseUnusableForeignTypesInExpr(Impl, expr, dc);
+      }
+    }
+  }
 }
 
 //===----------------------------------------------------------------------===//

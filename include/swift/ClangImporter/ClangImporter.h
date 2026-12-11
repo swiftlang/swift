@@ -835,7 +835,12 @@ public:
   std::pair<const clang::FunctionDecl *, const clang::FunctionDecl *>
   getForeignReferenceTypeOperations(const clang::RecordDecl *decl) override;
 
-  UnusableForeignType exposesUnusableForeignType(Type type) override;
+  void recordDeclForUnusableForeignTypeCheck(const Decl *D) override;
+
+  void recordExprForUnusableForeignTypeCheck(const Expr *E,
+                                             const DeclContext *DC) override;
+
+  void diagnoseUnusableForeignTypes() override;
 
   const clang::CXXMethodDecl *
   lookupCXXAssignmentOperator(const clang::CXXRecordDecl *decl, bool isMove);
