@@ -1,3 +1,4 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values -Xllvm -silgen-ownership-for-trivial %s
 // RUN: %target-swift-emit-silgen -Xllvm -silgen-ownership-for-trivial %s | %FileCheck %s
 
 // CHECK-LABEL: sil {{.*}} [ownership_for_trivial] {{.*}} @$s{{.*}}6borrow{{.*}} : $@convention(thin) (Int) -> ()

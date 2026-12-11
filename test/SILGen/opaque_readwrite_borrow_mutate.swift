@@ -1,5 +1,7 @@
 // RUN: %empty-directory(%t)
 // RUN: %target-swift-frontend -enable-library-evolution -emit-module -module-name Lib -o %t %S/Inputs/opaque_readwrite_borrow_mutate.swift
+// RUN: %target-swift-frontend -o /dev/null -enable-sil-opaque-values -I %t -module-name main -emit-silgen-ossa -sil-verify-all %s
+// RUN: %target-swift-frontend -o /dev/null -enable-sil-opaque-values -I %t -module-name main -emit-sil -sil-verify-all %s
 // RUN: %target-swift-frontend -I %t -module-name main -emit-silgen %s | %FileCheck %s
 
 // A ReadWrite access to a resilient property with borrow/mutate accessors uses

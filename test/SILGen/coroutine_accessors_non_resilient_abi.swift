@@ -7,6 +7,8 @@
 // compatible with, so it still emits only the new accessors.
 
 // Non-resilient: the new yield_once_2 accessors are present...
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s -enable-experimental-feature CoroutineAccessors -enable-callee-allocated-coro-abi -module-name main
+// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values %s -enable-experimental-feature CoroutineAccessors -enable-callee-allocated-coro-abi -module-name main
 // RUN: %target-swift-emit-silgen %s                          \
 // RUN:     -enable-experimental-feature CoroutineAccessors   \
 // RUN:     -enable-callee-allocated-coro-abi                 \

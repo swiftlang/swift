@@ -1,5 +1,7 @@
 // RUN: %empty-directory(%t)
 // RUN: %target-swift-frontend -enable-experimental-com-interop -enable-library-evolution -emit-module-path %t/COM.swiftmodule -module-name COM %S/../Inputs/COM.swift
+// RUN: %target-swift-frontend -o /dev/null -enable-sil-opaque-values -enable-experimental-com-interop -enable-library-evolution -I %t -emit-silgen-ossa -sil-verify-all %s
+// RUN: %target-swift-frontend -o /dev/null -enable-sil-opaque-values -enable-experimental-com-interop -enable-library-evolution -I %t -emit-sil -sil-verify-all %s
 // RUN: %target-swift-frontend -enable-experimental-com-interop -enable-library-evolution -I %t -emit-silgen %s | %FileCheck %s --check-prefix=SIL --implicit-check-not="sil_default_witness_table IBase" --implicit-check-not="sil_default_witness_table IDerived"
 // RUN: %target-swift-frontend -enable-experimental-com-interop -enable-library-evolution -I %t -D AST_ONLY -dump-ast %s | %FileCheck %s --check-prefix=AST
 // RUN: %target-swift-frontend -enable-experimental-com-interop -enable-library-evolution -module-name COM -emit-silgen %S/../Inputs/COM.swift | %FileCheck %s --check-prefix=IDENTITY

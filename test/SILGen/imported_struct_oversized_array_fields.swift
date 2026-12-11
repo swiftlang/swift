@@ -1,3 +1,5 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %clang-importer-sdk %s -target %target-has-inline-array-triple
+// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values %clang-importer-sdk %s -target %target-has-inline-array-triple
 // RUN: %target-swift-emit-silgen %clang-importer-sdk %s -target %target-has-inline-array-triple > %t.sil
 // RUN: %FileCheck %s --check-prefix=LEGACY --input-file %t.sil
 

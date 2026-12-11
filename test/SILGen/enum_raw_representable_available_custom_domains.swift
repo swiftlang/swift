@@ -5,6 +5,7 @@
 // DEFINE:   -define-disabled-availability-domain DisabledDomain \
 // DEFINE:   -define-dynamic-availability-domain DynamicDomain
 
+// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values %s -verify -Onone %{args}
 // RUN: %target-swift-emit-sil %s -verify -Onone %{args} > %t.sil
 // RUN: %FileCheck %s < %t.sil
 // RUN: %FileCheck %s --check-prefix=NEGATIVE < %t.sil

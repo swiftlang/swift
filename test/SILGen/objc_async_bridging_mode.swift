@@ -1,3 +1,5 @@
+// RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -o /dev/null -enable-sil-opaque-values -Xllvm -sil-print-types -emit-silgen-ossa -sil-verify-all -I %S/Inputs/custom-modules -target %target-swift-5.1-abi-triple %s
+// RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -o /dev/null -enable-sil-opaque-values -Xllvm -sil-print-types -emit-sil -sil-verify-all -I %S/Inputs/custom-modules -target %target-swift-5.1-abi-triple %s
 // RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -Xllvm -sil-print-types -emit-silgen -I %S/Inputs/custom-modules -target %target-swift-5.1-abi-triple %s | %FileCheck --check-prefix=CHECK-TASK %s
 // RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -Xllvm -sil-print-types -emit-silgen -I %S/Inputs/custom-modules -target %target-swift-5.1-abi-triple -enable-upcoming-feature ObjCAsyncBridgeImmediateTask %s | %FileCheck --check-prefix=CHECK-IMMEDIATE %s
 

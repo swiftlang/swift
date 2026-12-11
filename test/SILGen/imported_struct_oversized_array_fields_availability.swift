@@ -1,3 +1,6 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %clang-importer-sdk %s -enable-experimental-feature ModernImportedCArrays -target %target-has-inline-array-triple
+// FIXME: crashes under opaque values
+// RUN: not --crash %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values %clang-importer-sdk %s -enable-experimental-feature ModernImportedCArrays -target %target-has-inline-array-triple
 // RUN: %target-swift-emit-silgen %clang-importer-sdk %s -enable-experimental-feature ModernImportedCArrays -target %target-has-inline-array-triple | %FileCheck %s
 
 // REQUIRES: swift_feature_ModernImportedCArrays

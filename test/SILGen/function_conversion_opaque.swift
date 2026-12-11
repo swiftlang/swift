@@ -1,3 +1,5 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s
+// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values %s
 // RUN: %target-swift-emit-silgen-ossa %s
 
 func f0<V>(_: () -> any P<V>) {}

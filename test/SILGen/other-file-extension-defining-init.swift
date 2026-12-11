@@ -9,6 +9,9 @@
 // to some quirks with accessors and how Sema treats types in secondary files, we can see incorrect answers in SILGen.
 // https://github.com/swiftlang/swift/issues/91700
 
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values -primary-file %t/Extension.swift %t/Test.swift -module-name initaccessors
+// FIXME: crashes under opaque values
+// RUN: not --crash %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values -primary-file %t/Extension.swift %t/Test.swift -module-name initaccessors
 // RUN: %target-swift-emit-silgen -primary-file %t/Extension.swift %t/Test.swift -module-name initaccessors > %t/output.silgen
 // RUN: %FileCheck %s < %t/output.silgen
 // RUN: %target-swift-emit-sil -sil-verify-all -primary-file %t/Extension.swift %t/Test.swift -module-name initaccessors > /dev/null

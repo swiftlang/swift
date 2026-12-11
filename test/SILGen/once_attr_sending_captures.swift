@@ -1,3 +1,4 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values -Xllvm -sil-print-types -enable-experimental-feature OnceFunctions -swift-version 6 %s
 // RUN: %target-swift-emit-silgen -Xllvm -sil-print-types -enable-experimental-feature OnceFunctions -swift-version 6 %s | %FileCheck %s
 
 // REQUIRES: swift_feature_OnceFunctions

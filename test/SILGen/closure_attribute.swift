@@ -1,3 +1,5 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s -module-name A
+// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values %s -module-name A
 // RUN: %target-swift-emit-silgen %s -module-name A | %FileCheck %s
 
 // SILGen marks a closure [closure] when it creates its function: a closure

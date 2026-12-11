@@ -1,3 +1,5 @@
+// RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -o /dev/null -enable-sil-opaque-values -emit-silgen-ossa -sil-verify-all -import-objc-header %S/Inputs/c_implementation.h -swift-version 6 %s -target %target-stable-abi-triple
+// RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -o /dev/null -enable-sil-opaque-values -emit-sil -sil-verify-all -import-objc-header %S/Inputs/c_implementation.h -swift-version 6 %s -target %target-stable-abi-triple
 // RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -emit-silgen -import-objc-header %S/Inputs/c_implementation.h -swift-version 6 %s -target %target-stable-abi-triple > %t
 // RUN: %FileCheck --input-file %t %s
 
