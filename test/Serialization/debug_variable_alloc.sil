@@ -32,6 +32,7 @@ bb0:
 // CHECK: alloc_stack $Builtin.Int64, var, name "x"
 // CHECK: alloc_stack $Builtin.Int64, let, name "y", argno 1, loc "a.swift":3:5
 // CHECK: alloc_stack $Builtin.Int64, var, (name "w", loc "b.swift":7:9), loc "a.swift":4:5
+// CHECK: alloc_stack $Builtin.Int64, var, (name "v", loc null), loc "a.swift":5:5
 // CHECK: } // end sil function 'test_alloc_stack'
 // NODEBUG-LABEL: sil [serialized] [canonical] [stage=canonical] @test_alloc_stack :
 // NODEBUG-NOT: name
@@ -41,6 +42,8 @@ bb0:
   %0 = alloc_stack $Builtin.Int64, var, name "x"
   %1 = alloc_stack $Builtin.Int64, let, name "y", argno 1, loc "a.swift":3:5
   %2 = alloc_stack $Builtin.Int64, var, (name "w", loc "b.swift":7:9), loc "a.swift":4:5
+  %3 = alloc_stack $Builtin.Int64, var, (name "v", loc null), loc "a.swift":5:5
+  dealloc_stack %3
   dealloc_stack %2
   dealloc_stack %1
   dealloc_stack %0
