@@ -1112,7 +1112,10 @@ function(add_swift_target_library_single target name)
 
   if("${SWIFTLIB_SINGLE_SDK}" STREQUAL "embedded")
       # Flags required to build embedded libraries
-      list(APPEND SWIFTLIB_SINGLE_SWIFT_COMPILE_FLAGS -Xcc;-ffreestanding;-enable-experimental-feature;Embedded;-enable-experimental-feature;TailAllocatedAttribute)
+      list(APPEND SWIFTLIB_SINGLE_SWIFT_COMPILE_FLAGS -enable-experimental-feature;Embedded;-enable-experimental-feature;TailAllocatedAttribute)
+      if(NOT SWIFTLIB_SINGLE_NO_FREESTANDING_CXX)
+        list(APPEND SWIFTLIB_SINGLE_SWIFT_COMPILE_FLAGS -Xcc;-ffreestanding)
+      endif()
 
       # Two orthogonal per-triple opt-ins gate the departures from the
       # default embedded stdlib build:
@@ -3797,8 +3800,10 @@ endfunction()
 # where it doesn't apply).
 #
 # When NO_FREESTANDING_CXX is set, the embedded SDK's default -ffreestanding
-# C/C++ compile flag is suppressed for this library. The Swift driver's
-# -Xcc;-ffreestanding (which affects the clang importer) is left untouched.
+# is suppressed for this library, both in the C/C++ compile flags and in the
+# Swift driver's -Xcc flags (which affect the clang importer). Use this for
+# libraries that need a hosted environment, e.g., ones that import the hosted
+# C++ standard library headers.
 #
 # When NON_EMPTY_OBJECT_FILE is set, the embedded default
 # -Xfrontend;-emit-empty-object-file is suppressed. Use this for libraries
