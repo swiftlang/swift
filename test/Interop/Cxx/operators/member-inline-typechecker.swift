@@ -31,6 +31,15 @@ var writeOnlyIntArray = WriteOnlyIntArray()
 writeOnlyIntArray[2] = 654
 let writeOnlyValue = writeOnlyIntArray[2]
 
+// A pointer returned by operator[] is a value, so the subscript is get-only;
+// writes go through the returned pointer.
+var ptrByVal = PtrByVal()
+ptrByVal[0]![0] = 23
+ptrByVal[0] = ptrByVal[0] // expected-error {{cannot assign through subscript: subscript is get-only}}
+
+var refToPtr = RefToPtr()
+refToPtr[0] = refToPtr[0]
+
 var readOnlyRvalueParam = ReadOnlyRvalueParam()
 let readOnlyRvalueVal = readOnlyRvalueParam[consuming: 1]
 

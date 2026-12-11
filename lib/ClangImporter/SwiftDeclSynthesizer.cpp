@@ -2240,8 +2240,8 @@ SubscriptDecl *SwiftDeclSynthesizer::makeSubscript(FuncDecl *getter,
   assert((getter || setter) &&
          "getter or setter required to generate subscript");
 
-  // If only a setter (imported from non-const `operator[]`) is defined,
-  // generate both get & set accessors from it.
+  // If only a setter (an operator[] returning a non-const reference) is
+  // defined, generate both get & set accessors from it.
   FuncDecl *getterImpl = getter ? getter : setter;
   FuncDecl *setterImpl = setter;
 
@@ -2326,10 +2326,13 @@ SubscriptDecl *SwiftDeclSynthesizer::makeSubscript(FuncDecl *getter,
   // least as wide as the source's.
   ImporterImpl.recordForwardingSource(getterDecl, getterImpl);
 
-  if (getterImpl->isMutating()) {
-    getterDecl->setSelfAccessKind(SelfAccessKind::Mutating);
-    subscript->setIsGetterMutating(true);
-  }
+  // An accessor is mutating exactly when the C++ operator it calls is
+  // non-const. A const operator gives a non-mutating setter, even though the
+  // setter writes through the pointer or reference the operator returns.
+  bool getterIsMutating = getterImpl->isMutating();
+  getterDecl->setSelfAccessKind(getterIsMutating ? SelfAccessKind::Mutating
+                                                 : SelfAccessKind::NonMutating);
+  subscript->setIsGetterMutating(getterIsMutating);
   // Propagate @_addressableSelf to the new getter. We need to maintain the
   // ability to safely return inner pointers to 'this'.
   if (getterImpl->getAttrs().hasAttribute<AddressableSelfAttr>())
@@ -2366,10 +2369,16 @@ SubscriptDecl *SwiftDeclSynthesizer::makeSubscript(FuncDecl *getter,
                                        : synthesizeUnwrappingSetterBody,
                                    setterImpl);
 
-    if (setterImpl->isMutating()) {
-      setterDecl->setSelfAccessKind(SelfAccessKind::Mutating);
-      subscript->setIsSetterMutating(true);
-    }
+    // A setter defaults to mutating, so the non-mutating case must be explicit.
+    bool setterIsMutating = setterImpl->isMutating();
+    setterDecl->setSelfAccessKind(setterIsMutating
+                                      ? SelfAccessKind::Mutating
+                                      : SelfAccessKind::NonMutating);
+    subscript->setIsSetterMutating(setterIsMutating);
+    // A non-mutating setter must also write through the caller's storage, not
+    // a copy of it.
+    if (setterImpl->getAttrs().hasAttribute<AddressableSelfAttr>())
+      setterDecl->addAttribute(new (ctx) AddressableSelfAttr(/*Implicit=*/true));
   }
 
   ClangImporter::Implementation::makeComputed(subscript, getterDecl,
