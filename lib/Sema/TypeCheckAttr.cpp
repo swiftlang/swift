@@ -9460,13 +9460,25 @@ void AttributeChecker::visitNonisolatedAttr(NonisolatedAttr *attr) {
         // cross-actor, which means they might be accessing on a remote actor,
         // in which case the stored property storage does not exist.
         //
-        // The synthesized "id" and "actorSystem" are the only exceptions,
-        // because the implementation mirrors them.
+        // The synthesized "id" and "actorSystem" are exceptions, because the
+        // implementation mirrors them.
         //
         // Static storage is not part of the instance, so it exists regardless
         // of whether a reference is local or remote.
+        //
+        // With NonisolatedDistributedFunctions, plain stored properties may
+        // be 'nonisolated'. They are then local-only: every access must be on
+        // a reference that is known to be local. Lazy and property-wrapped
+        // storage stays banned, because their synthesized accessors have a
+        // 'self' that is not known to be local.
+        bool allowLocalOnlyStorage =
+            Ctx.LangOpts.hasFeature(
+                Feature::NonisolatedDistributedFunctions) &&
+            var->hasStorage() && !var->hasAttachedPropertyWrapper() &&
+            !var->getAttrs().hasAttribute<LazyAttr>();
         if (nominal->isDistributedActor() && !var->isStatic() &&
-            !var->isSpecialDistributedActorProperty()) {
+            !var->isSpecialDistributedActorProperty() &&
+            !allowLocalOnlyStorage) {
           diagnoseAndRemoveAttr(attr,
                                 diag::nonisolated_distributed_actor_storage);
           return;
@@ -9519,6 +9531,20 @@ void AttributeChecker::visitNonisolatedAttr(NonisolatedAttr *attr) {
 
         // 'nonisolated' without '(unsafe)' is not allowed on non-Sendable
         // variables, unless they are a member of a non-'Sendable' type.
+        //
+        // A local-only stored property of a distributed actor must have a
+        // 'Sendable' type in every language mode. The general check below
+        // is silent with minimal concurrency checking, for source
+        // compatibility of existing actor code, but distributed actors could
+        // not have 'nonisolated' storage before, so there is nothing to stay
+        // compatible with.
+        if (!attr->isUnsafe() && !type->hasError() && !var->isStatic() &&
+            isa<NominalTypeDecl>(dc) &&
+            cast<NominalTypeDecl>(dc)->isDistributedActor() &&
+            !type->isSendableType()) {
+          diagnoseAndRemoveAttr(attr, diag::nonisolated_non_sendable, type);
+          return;
+        }
         if (!attr->isUnsafe() && !type->hasError() && !canBeNonisolated) {
           bool diagnosed = diagnoseIfAnyNonSendableTypes(
               type, SendableCheckContext(dc), Type(), SourceLoc(),
@@ -9536,7 +9562,18 @@ void AttributeChecker::visitNonisolatedAttr(NonisolatedAttr *attr) {
         // '(unsafe)' is redundant for a public actor-isolated 'Sendable'
         // immutable.
         auto nominal = dyn_cast<NominalTypeDecl>(dc);
-        if (nominal && nominal->isActor()) {
+        if (nominal && nominal->isDistributedActor() && !var->isStatic()) {
+          // Removing 'nonisolated(unsafe)' altogether would make the property
+          // isolated, and thus inaccessible from nonisolated distributed
+          // functions, so suggest to only remove '(unsafe)'.
+          SourceLoc unsafeStart = Lexer::getLocForEndOfToken(
+              Ctx.SourceMgr, attr->getRange().Start);
+          diagnose(unsafeStart,
+                   diag::nonisolated_unsafe_sendable_distributed_actor_constant,
+                   type)
+              .fixItRemoveChars(unsafeStart,
+                                attr->getRange().End.getAdvancedLoc(1));
+        } else if (nominal && nominal->isActor()) {
           auto access = nominal->getFormalAccessScope(
               /*useDC=*/nullptr,
               /*treatUsableFromInlineAsPublic=*/true);

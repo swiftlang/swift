@@ -17,10 +17,10 @@ distributed actor Stateless {
   typealias ActorSystem = PortableRoundtripActorSystem
 
   var state: Int = 0
-  // expected-note@-1{{access to property 'state' is only permitted within distributed actor 'Stateless'}}
 
   nonisolated(nonsending) distributed func echo(name: String) async -> String {
-    _ = self.state // expected-error{{distributed actor-isolated property 'state' can not be accessed from a nonisolated context}}
+    // 'self' is known to be local here, so this is the ordinary actor isolation error.
+    _ = self.state // expected-error@:14{{actor-isolated property 'state' cannot be accessed from outside of the actor}}
     return name
   }
 

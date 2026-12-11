@@ -3746,6 +3746,24 @@ ConformanceChecker::checkActorIsolation(ValueDecl *requirement,
                                         ValueDecl *witness,
                                         bool &usesPreconcurrency) {
 
+  // A witness can be invoked through an existential or generic value that
+  // wraps a remote proxy, which has no storage for a local-only distributed
+  // actor property, so it can't witness any requirement.
+  if (auto *var = dyn_cast<VarDecl>(witness)) {
+    if (var->isLocalOnlyDistributedActorStorage()) {
+      auto *nominal = var->getDeclContext()->getSelfNominalTypeDecl();
+      auto *proto = Conformance->getProtocol();
+      SourceLoc diagLoc = var->getLoc();
+      if (diagLoc.isInvalid())
+        diagLoc = Conformance->getLoc();
+      auto &diags = witness->getASTContext().Diags;
+      diags.diagnose(diagLoc,
+                     diag::distributed_actor_nonisolated_storage_witness, var,
+                     nominal->getName(), requirement, proto);
+      return std::nullopt;
+    }
+  }
+
   // Determine the isolation of the requirement itself.
   auto requirementIsolation = getActorIsolation(requirement);
   if (requirementIsolation.requiresSubstitution()) {

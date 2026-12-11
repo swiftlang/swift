@@ -13,6 +13,9 @@
 // RUN: %target-build-swift -module-name main -target %target-future-triple -enable-experimental-feature NonisolatedDistributedFunctions -D CALLER_ISOLATED_ACCESSOR -j2 -parse-as-library -plugin-path %swift-plugin-dir -I %t %s %S/../Inputs/FakeDistributedActorSystems.swift %S/../Inputs/FakeNonsendingActorSystems.swift -o %t/a-isolated.out
 // RUN: %target-codesign %t/a-isolated.out
 // RUN: %target-run %t/a-isolated.out | %FileCheck %s --check-prefixes=CHECK,ISOLATED --enable-var-scope
+// RUN: %if tsan_runtime %{ %target-build-swift -module-name main -target %target-future-triple -enable-experimental-feature NonisolatedDistributedFunctions -D CALLER_ISOLATED_ACCESSOR -j2 -parse-as-library -sanitize=thread -plugin-path %swift-plugin-dir -I %t %s %S/../Inputs/FakeDistributedActorSystems.swift %S/../Inputs/FakeNonsendingActorSystems.swift -o %t/a.tsan.out %}
+// RUN: %if tsan_runtime %{ %target-codesign %t/a.tsan.out %}
+// RUN: %if tsan_runtime %{ %target-run %t/a.tsan.out | %FileCheck %s --check-prefixes=CHECK,ISOLATED --enable-var-scope %}
 
 // REQUIRES: executable_test
 // REQUIRES: concurrency
@@ -30,6 +33,7 @@ import Dispatch
 import Distributed
 import FakeDistributedActorSystems
 import FakeNonsendingActorSystems
+import Synchronization
 
 typealias DefaultDistributedActorSystem = FakeRoundtripActorSystem
 
@@ -233,8 +237,109 @@ func test() async throws {
   // ISOLATED: received through stub: on the caller's isolation
 }
 
+// ==== -----------------------------------------------------------------------
+// MARK: Local-only nonisolated state
+
+@available(SwiftStdlib 6.0, *)
+distributed actor Counter {
+  nonisolated let name: String
+  nonisolated let hits = Atomic<Int>(0)
+  nonisolated let log = Mutex<[Int]>([])
+
+  init(name: String, actorSystem: ActorSystem) {
+    self.name = name
+    self.actorSystem = actorSystem
+  }
+
+  // Must read the local state on the caller's executor
+  nonisolated(nonsending) distributed func greetOnMainActor() async -> String {
+    MainActor.preconditionIsolated()
+    let hits = hits.add(1, ordering: .relaxed).newValue
+    return "hello from \(name), hits: \(hits)"
+  }
+
+  nonisolated(nonsending) distributed func recordNonsending(_ value: Int) async {
+    hits.add(1, ordering: .relaxed)
+    log.withLock { $0.append(value) }
+  }
+
+  @concurrent distributed func recordConcurrent(_ value: Int) async {
+    hits.add(1, ordering: .relaxed)
+    log.withLock { $0.append(value) }
+  }
+
+  // Isolation does not protect the nonisolated state, so this takes the lock
+  distributed func loggedCount() -> Int {
+    log.withLock { $0.count }
+  }
+
+  nonisolated(nonsending) distributed func describeState() async -> String {
+    let (count, sum) = log.withLock { ($0.count, $0.reduce(0, +)) }
+    return "\(name): hits=\(hits.load(ordering: .relaxed)), logged=\(count), sum=\(sum)"
+  }
+}
+
+@available(SwiftStdlib 6.0, *)
+@MainActor
+func test_nonsending_reads_local_state_on_main_actor(
+    system: DefaultDistributedActorSystem
+) async throws {
+  let counter = Counter(name: "main", actorSystem: system)
+  let greeting = try await counter.greetOnMainActor()
+  print("greeting: \(greeting)")
+  // CHECK: greeting: hello from main, hits: 1
+}
+
+@available(SwiftStdlib 6.0, *)
+func test_concurrent_updates(system: DefaultDistributedActorSystem) async throws {
+  let counter = Counter(name: "concurrent", actorSystem: system)
+  let calls = 1000
+
+  try await withThrowingTaskGroup(of: Void.self) { group in
+    for i in 0..<calls {
+      group.addTask {
+        if i.isMultiple(of: 2) {
+          try await counter.recordNonsending(i)
+        } else {
+          try await counter.recordConcurrent(i)
+        }
+      }
+      // An isolated method reads the state concurrently
+      if i.isMultiple(of: 100) {
+        group.addTask { _ = try await counter.loggedCount() }
+      }
+    }
+    try await group.waitForAll()
+  }
+
+  let state = try await counter.describeState()
+  print("concurrent updates: \(state)")
+  // CHECK: concurrent updates: concurrent: hits=1000, logged=1000, sum=499500
+}
+
+@available(SwiftStdlib 6.0, *)
+func test_remote_roundtrip(system: DefaultDistributedActorSystem) async throws {
+  let local = Counter(name: "roundtrip", actorSystem: system)
+  let ref = try Counter.resolve(id: local.id, using: system)
+
+  // The body runs on the receiving local instance, never on the proxy
+  try await ref.recordNonsending(42)
+  // CHECK: >> remoteCall
+  let state = try await ref.describeState()
+  // CHECK: >> remoteCall
+  print("roundtrip: \(state)")
+  // CHECK: roundtrip: roundtrip: hits=1, logged=1, sum=42
+}
+
 @main struct Main {
   static func main() async {
     try! await test()
+
+    if #available(SwiftStdlib 6.0, *) {
+      let system = DefaultDistributedActorSystem()
+      try! await test_nonsending_reads_local_state_on_main_actor(system: system)
+      try! await test_concurrent_updates(system: system)
+      try! await test_remote_roundtrip(system: system)
+    }
   }
 }
