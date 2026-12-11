@@ -19,6 +19,7 @@
 #ifndef SWIFT_AST_CARRAYPROJECTION_H
 #define SWIFT_AST_CARRAYPROJECTION_H
 
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Casting.h"
 #include <cstdint>
@@ -105,6 +106,20 @@ DeclTy *getDeclForCArrayProjectionMatching(DeclTy *decl,
                                            const ValueDecl *reference) {
   return llvm::dyn_cast_or_null<DeclTy>(
       detail::getCArrayProjectionMatchingImpl(decl, reference));
+}
+
+/// Returns \p decl and its C array counterpart (if any), in that order; empty
+/// if \p decl is null.
+template <typename DeclTy>
+llvm::SmallVector<DeclTy *, 2> getDeclsForAllCArrayProjections(DeclTy *decl) {
+  auto counterpart = getDeclForCounterpartCArrayProjection(decl);
+
+  if (!decl)
+    return {};
+  else if (!counterpart)
+    return { decl };
+  else
+    return { decl, counterpart };
 }
 
 /// If \p storage is a computed C array property that forwards to a stored

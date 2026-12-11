@@ -5997,22 +5997,16 @@ bool ClangImporter::Implementation::lookupValue(SwiftLookupTable &table,
         if (isVisibleClangEntry(entry)) {
           if (auto func = dyn_cast_or_null<FuncDecl>(
                   importDeclReal(entry->getMostRecentDecl(), CurrentVersion))) {
-            if (auto synthesizedOperator =
-                    getCXXSynthesizedOperatorFunc(func)) {
-              consumer.foundDecl(synthesizedOperator,
-                                 DeclVisibilityKind::VisibleAtTopLevel);
-              declFound = true;
-            }
-
-            // The other C array projection of the function has an operator
-            // of its own.
-            if (auto *legacyFunc = getDeclForCounterpartCArrayProjection(func))
-              if (auto legacyOperator =
-                      getCXXSynthesizedOperatorFunc(legacyFunc)) {
-                consumer.foundDecl(legacyOperator,
+            // Each C array projection of the function has an operator of its
+            // own.
+            for (auto projection : getDeclsForAllCArrayProjections(func)) {
+              if (auto synthesizedOperator =
+                      getCXXSynthesizedOperatorFunc(projection)) {
+                consumer.foundDecl(synthesizedOperator,
                                    DeclVisibilityKind::VisibleAtTopLevel);
                 declFound = true;
               }
+            }
           }
         }
       }
@@ -8408,12 +8402,9 @@ ClangImporter::Implementation::loadNamedMembers(
       importInheritedConstructors(cast<clang::ObjCInterfaceDecl>(CD),
                                   classDecl, decls);
       for (auto decl : decls) {
-        auto *ctor = cast<ValueDecl>(decl);
-        Members.push_back(ctor);
-
         // An initializer with C arrays also has a legacy projection.
-        if (auto *legacy = getDeclForCounterpartCArrayProjection(ctor))
-          Members.push_back(legacy);
+        llvm::append_range(
+            Members, getDeclsForAllCArrayProjections(cast<ValueDecl>(decl)));
       }
     }
   }

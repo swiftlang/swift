@@ -3446,9 +3446,9 @@ namespace {
         // somehow translate unnamed contexts so that `SwiftLookupTable::lookup`
         // can find members in unnamed contexts.
         if (!decl->hasNameForLinkage()) {
-          result->addMemberToLookupTable(member);
-          if (auto legacyMember = getDeclForCounterpartCArrayProjection(member))
-            result->addMemberToLookupTable(legacyMember);
+          for (auto projection : getDeclsForAllCArrayProjections(member)) {
+            result->addMemberToLookupTable(projection);
+          }
         }
       }
 
@@ -9732,10 +9732,10 @@ void SwiftDeclConverter::importMirroredProtocolMembers(
         if (auto imported =
                 Impl.importMirroredDecl(objcProp, dc,
                                         getVersionWithoutProjection(), proto)) {
-          members.push_back(imported);
-          if (auto *legacy = getDeclForCounterpartCArrayProjection(imported))
-            if (legacy->getDeclContext() == dc)
-              members.push_back(legacy);
+          for (auto projection : getDeclsForAllCArrayProjections(imported)) {
+            if (projection == imported || projection->getDeclContext() == dc)
+              members.push_back(projection);
+          }
           // FIXME: We should mirror properties of the root class onto the
           // metatype.
         }
@@ -9979,9 +9979,7 @@ void SwiftDeclConverter::importNonOverriddenMirroredMethods(DeclContext *dc,
       if (imported) {
         importImplicitConstructorAttributes(Impl, objcMethod, imported,
                                             /*curObjCClass=*/nullptr);
-        members.push_back(imported);
-        if (auto *legacy = getDeclForCounterpartCArrayProjection(imported))
-          members.push_back(legacy);
+        llvm::append_range(members, getDeclsForAllCArrayProjections(imported));
       }
       continue;
     }

@@ -950,9 +950,7 @@ TinyPtrVector<ValueDecl *> ClangRecordMemberLookup::evaluate(
   if (result.empty() && !inheritance) {
     if (name.isSimpleName("pointee")) {
       if (auto *pointee = Importer.Impl.lookupAndImportPointee(inheritingDecl)){
-        result.push_back(pointee);
-        if (auto legacyPointee = getDeclForCounterpartCArrayProjection(pointee))
-          result.push_back(legacyPointee);
+        llvm::append_range(result, getDeclsForAllCArrayProjections(pointee));
       }
     } else if (name.getBaseName() == "successor" &&
                name.getArgumentNames().empty()) {
