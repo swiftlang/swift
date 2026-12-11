@@ -105,6 +105,7 @@ sil @use_a : $@convention(thin) (@owned A) -> ()
 sil @use_twofield : $@convention(thin) (@owned TwoField) -> ()
 sil @init_twofield : $@convention(thin) (@thin TwoField.Type) -> @owned TwoField
 sil @get_nontrivialstruct : $@convention(thin) () -> @owned NonTrivialStruct
+sil @consume_klass_in : $@convention(thin) (@in Klass) -> ()
 sil [ossa] @get_array : $@convention(thin) () -> @owned MyArray<MyStruct>
 
 // We have a bug in the old projection code which this test case exposes.
@@ -2302,4 +2303,40 @@ bb0(%0 : @owned $Klass, %1 : @owned $Klass):
   destroy_addr %8
   dealloc_stack %2
   return %7
+}
+
+// The available value of the `load [take]` is the store which immediately follows the load (via the
+// loop back-edge). Both, the store and the load are deleted. The pass must not visit the deleted load
+// when continuing the instruction iteration from the deleted store.
+// CHECK-LABEL: sil [ossa] @load_take_available_from_following_store :
+// CHECK:       bb1([[A:%.*]] : @owned $Klass, [[B:%.*]] : @owned $Klass):
+// CHECK-NEXT:    cond_br %2, bb2, bb3
+// CHECK:       bb2:
+// CHECK-NEXT:    br bb1([[B]] : $Klass, [[A]] : $Klass)
+// CHECK:       bb3:
+// CHECK-NEXT:    store [[A]] to [init] %3
+// CHECK-NEXT:    destroy_value [[B]]
+// CHECK-NOT:     load
+// CHECK:       } // end sil function 'load_take_available_from_following_store'
+sil [ossa] @load_take_available_from_following_store : $@convention(thin) (@owned Klass, @owned Klass, Builtin.Int1) -> () {
+bb0(%0 : @owned $Klass, %1 : @owned $Klass, %2 : $Builtin.Int1):
+  %3 = alloc_stack $Klass
+  store %0 to [init] %3
+  br bb1(%1)
+
+bb1(%5 : @owned $Klass):
+  %6 = load [take] %3
+  store %5 to [init] %3
+  cond_br %2, bb2, bb3
+
+bb2:
+  br bb1(%6)
+
+bb3:
+  destroy_value %6
+  %f = function_ref @consume_klass_in : $@convention(thin) (@in Klass) -> ()
+  %a = apply %f(%3) : $@convention(thin) (@in Klass) -> ()
+  dealloc_stack %3
+  %r = tuple ()
+  return %r
 }
