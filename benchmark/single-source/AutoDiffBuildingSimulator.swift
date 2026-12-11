@@ -18,7 +18,7 @@ import _Differentiation
 public let benchmarks = [
   BenchmarkInfo(
     name: "AutoDiffBuildingSimulator.Forward",
-    runFunction: run_AutoDiffBuildingSimulatorForward,
+    runFunction: { run_AutoDiffBuildingSimulatorForward(n: 10 * $0) },
     tags: [.regression, .differentiation]),
   BenchmarkInfo(
     name: "AutoDiffBuildingSimulator.Reverse",
