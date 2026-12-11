@@ -267,6 +267,68 @@ bb0(%0 : $*any P, %1 : $S):
   return %r
 }
 
+// CHECK-LABEL: begin running test 1 of 5 on address_def_use_open_existential_concrete: address_def_use_walker with: %0
+// CHECK-NEXT:  Def-use walk with path "": %0 = argument of bb0 : $*any P
+// CHECK-NEXT:  unmatchedPath "": operand #0 of   %1 = open_existential_addr immutable_access %0 : $*any P to $*@opened(1, any P) Self
+// CHECK-NEXT:  end running test 1 of 5 on address_def_use_open_existential_concrete: address_def_use_walker with: %0
+//
+// CHECK-LABEL: begin running test 2 of 5 on address_def_use_open_existential_concrete: address_def_use_walker with: %0, x
+// CHECK-NEXT:  Def-use walk with path "x": %0 = argument of bb0 : $*any P
+// CHECK-NEXT:  typeUse "": operand #0 of   %7 = metatype $@thick (@opened(1, any P) Self).Type
+// CHECK-NEXT:  unmatchedPath "": operand #0 of   %5 = struct_element_addr %2 : $*S, #S.b
+// CHECK-NEXT:  unmatchedPath "": operand #0 of   %3 = struct_element_addr %2 : $*S, #S.a
+// CHECK-NEXT:  end running test 2 of 5 on address_def_use_open_existential_concrete: address_def_use_walker with: %0, x
+//
+// CHECK-LABEL: begin running test 3 of 5 on address_def_use_open_existential_concrete: address_def_use_walker with: %0, x.s1
+// CHECK-NEXT:  Def-use walk with path "x.s1": %0 = argument of bb0 : $*any P
+// CHECK-NEXT:  typeUse "s1": operand #0 of   %7 = metatype $@thick (@opened(1, any P) Self).Type
+// CHECK-NEXT:  leafUse "": operand #0 of   %6 = load %5 : $*Builtin.Int64
+// CHECK-NEXT:  unmatchedPath "s1": operand #0 of   %3 = struct_element_addr %2 : $*S, #S.a
+// CHECK-NEXT:  end running test 3 of 5 on address_def_use_open_existential_concrete: address_def_use_walker with: %0, x.s1
+//
+// CHECK-LABEL: begin running test 4 of 5 on address_def_use_open_existential_concrete: address_def_use_walker with: %0, s0
+// CHECK-NEXT:  Def-use walk with path "s0": %0 = argument of bb0 : $*any P
+// CHECK-NEXT:  unmatchedPath "s0": operand #0 of   %1 = open_existential_addr immutable_access %0 : $*any P to $*@opened(1, any P) Self
+// CHECK-NEXT:  end running test 4 of 5 on address_def_use_open_existential_concrete: address_def_use_walker with: %0, s0
+//
+// CHECK-LABEL: begin running test 5 of 5 on address_def_use_open_existential_concrete: address_def_use_walker with: %0, v**
+// CHECK-NEXT:  Def-use walk with path "v**": %0 = argument of bb0 : $*any P
+// CHECK-NEXT:  typeUse "v**": operand #0 of   %7 = metatype $@thick (@opened(1, any P) Self).Type
+// CHECK-NEXT:  leafUse "v**": operand #0 of   %6 = load %5 : $*Builtin.Int64
+// CHECK-NEXT:  leafUse "v**": operand #0 of   %4 = load %3 : $*Builtin.Int64
+// CHECK-NEXT:  end running test 5 of 5 on address_def_use_open_existential_concrete: address_def_use_walker with: %0, v**
+sil @address_def_use_open_existential_concrete : $@convention(thin) (@in_guaranteed any P) -> () {
+bb0(%0 : $*any P):
+  specify_test "address_def_use_walker %0"
+  specify_test "address_def_use_walker %0 x"
+  specify_test "address_def_use_walker %0 x.s1"
+  specify_test "address_def_use_walker %0 s0"
+  specify_test "address_def_use_walker %0 v**"
+  %1 = open_existential_addr immutable_access %0 to $*@opened(1, any P) Self
+  %2 = unchecked_addr_cast %1 to $*S
+  %3 = struct_element_addr %2, #S.a
+  %4 = load %3
+  %5 = struct_element_addr %2, #S.b
+  %6 = load %5
+  %7 = metatype $@thick (@opened(1, any P) Self).Type
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: begin running test 1 of 1 on address_def_use_other_cast: address_def_use_walker with: %0
+// CHECK-NEXT:  Def-use walk with path "": %0 = argument of bb0 : $*S
+// CHECK-NEXT:  leafUse "": operand #0 of   %1 = unchecked_addr_cast %0 : $*S to $*Outer
+// CHECK-NEXT:  end running test 1 of 1 on address_def_use_other_cast: address_def_use_walker with: %0
+sil @address_def_use_other_cast : $@convention(thin) (@in_guaranteed S) -> () {
+bb0(%0 : $*S):
+  specify_test "address_def_use_walker %0"
+  %1 = unchecked_addr_cast %0 to $*Outer
+  %2 = struct_element_addr %1, #Outer.x
+  %3 = load %2
+  %r = tuple ()
+  return %r
+}
+
 // CHECK-LABEL: begin running test 1 of 3 on address_def_use_markers: address_def_use_walker with: %0, s0
 // CHECK-NEXT:  Def-use walk with path "s0": %0 = argument of bb0 : $*NC
 // CHECK-NEXT:  leafUse "": operand #0 of   %11 = load [trivial] %10 : $*Builtin.Int64
@@ -447,6 +509,41 @@ bb0(%0 : $*any P):
   %3 = init_existential_addr %2, $S
   specify_test "address_use_def_walker %3"
   dealloc_stack %2
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: begin running test 1 of 2 on address_use_def_open_existential_concrete: address_use_def_walker with: %2
+// CHECK-NEXT:  Use-def walk with path "":   %2 = unchecked_addr_cast %1 : $*@opened(2, any P) Self to $*S
+// CHECK-NEXT:  rootDef "x": %0 = argument of bb0 : $*any P
+// CHECK-NEXT:  end running test 1 of 2 on address_use_def_open_existential_concrete: address_use_def_walker with: %2
+//
+// CHECK-LABEL: begin running test 2 of 2 on address_use_def_open_existential_concrete: address_use_def_walker with: %3
+// CHECK-NEXT:  Use-def walk with path "":   %3 = struct_element_addr %2 : $*S, #S.b
+// CHECK-NEXT:  rootDef "x.s1": %0 = argument of bb0 : $*any P
+// CHECK-NEXT:  end running test 2 of 2 on address_use_def_open_existential_concrete: address_use_def_walker with: %3
+sil @address_use_def_open_existential_concrete : $@convention(thin) (@in_guaranteed any P) -> () {
+bb0(%0 : $*any P):
+  %1 = open_existential_addr immutable_access %0 to $*@opened(2, any P) Self
+  %2 = unchecked_addr_cast %1 to $*S
+  %3 = struct_element_addr %2, #S.b
+  specify_test "address_use_def_walker %2"
+  specify_test "address_use_def_walker %3"
+  %4 = load %3
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: begin running test 1 of 1 on address_use_def_other_cast: address_use_def_walker with: %2
+// CHECK-NEXT:  Use-def walk with path "":   %2 = struct_element_addr %1 : $*Outer, #Outer.x
+// CHECK-NEXT:  rootDef "s0":   %1 = unchecked_addr_cast %0 : $*S to $*Outer
+// CHECK-NEXT:  end running test 1 of 1 on address_use_def_other_cast: address_use_def_walker with: %2
+sil @address_use_def_other_cast : $@convention(thin) (@in_guaranteed S) -> () {
+bb0(%0 : $*S):
+  %1 = unchecked_addr_cast %0 to $*Outer
+  %2 = struct_element_addr %1, #Outer.x
+  specify_test "address_use_def_walker %2"
+  %3 = load %2
   %r = tuple ()
   return %r
 }

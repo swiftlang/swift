@@ -535,6 +535,17 @@ extension AddressDefUseWalker {
       } else {
         return unmatchedPath(address: operand, path: path)
       }
+    case let uac as UncheckedAddrCastInst where uac.fromAddress is OpenExistentialAddrInst:
+      // If the concrete type of an existential is known, the optimizer replaces the opened archetype
+      // of an `open_existential_addr` with the concrete type by inserting an `unchecked_addr_cast`:
+      //
+      //   %1 = open_existential_addr immutable_access %0 : $*any P to $*@opened("...", any P) Self
+      //   %2 = unchecked_addr_cast %1 to $*ConcreteType
+      //
+      // Such an instruction pair is effectively an "open_existential_addr to a concrete type".
+      // The `open_existential_addr` already popped the `existential` path component. So the cast
+      // is just a forwarding instruction which doesn't change the path.
+      return walkDownUses(ofAddress: uac, path: path)
     case let ia as IndexAddrInst where ia.isProjection:
       if let idx = ia.constantIndex {
         if let subPath = path.popIfMatches(.indexedElement, index: idx) {
@@ -855,6 +866,14 @@ extension AddressUseDefWalker {
       return walkUp(address: uteda.enum, path: path.push(.enumCase, index: uteda.caseIndex))
     case is InitExistentialAddrInst, is OpenExistentialAddrInst:
       return walkUp(address: (def as! Instruction).operands[0].value, path: path.push(.existential, index: 0))
+    case let uac as UncheckedAddrCastInst where uac.fromAddress is OpenExistentialAddrInst:
+      // An `open_existential_addr` - `unchecked_addr_cast` pair is effectively an
+      // "open_existential_addr to a concrete type" (see `AddressDefUseWalker.walkDownDefault`).
+      // The `existential` path component is pushed when walking up through the
+      // `open_existential_addr`. The cast itself doesn't change the path.
+      // Other `unchecked_addr_cast`s are not handled, because they can reinterpret
+      // the memory layout in an arbitrary way.
+      return walkUp(address: uac.fromAddress, path: path)
     case let ia as IndexAddrInst where ia.isProjection:
       if let idx = ia.constantIndex {
         return walkUp(address: ia.base, path: path.push(.indexedElement, index: idx))
