@@ -2336,6 +2336,14 @@ ERROR(cxx_self_ownership_unsupported,none,
       "'%select{borrowing|consuming}1'; a C++ method receives 'this' from its "
       "caller, so the implementation must take 'self' with default ownership",
       (const AbstractFunctionDecl *, unsigned))
+ERROR(cxx_func_requires_cxx_attr,none,
+      "%kind0 must be marked '@cxx' instead of %1 to implement C++ function "
+      "'%2'",
+      (ValueDecl *, DeclAttribute, StringRef))
+NOTE(cxx_func_cxx_linkage_here,none,
+     "'%0' has C++ language linkage; declare it 'extern \"C\"' to implement "
+     "it with %1",
+     (StringRef, DeclAttribute))
 ERROR(cxx_invalid_context,none,
       "%0 can only be applied to global functions or functions in extensions "
       "of C++ namespaces, structs, and classes", (DeclAttribute))
