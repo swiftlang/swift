@@ -4210,8 +4210,16 @@ public:
     if (tl.isTrivial())
       return getTrivialResultConvention(tl, Method);
 
-    // Otherwise, the return type had better be a retainable object pointer.
     auto resultType = Method->getReturnType();
+
+    // A non-retainable, non-CF record imports as a directly-returned
+    // loadable value; take ownership of it.
+    if (!resultType->isObjCRetainableType() &&
+        !isPointerImportedAsClass(tl, resultType) &&
+        isOwnedRecordResult(resultType, OwnedRecordPolicy::AnyRecord))
+      return ResultConvention::Owned;
+
+    // Otherwise, the return type had better be a retainable object pointer.
     assert(resultType->isObjCRetainableType() ||
            isPointerImportedAsClass(tl, resultType));
 
