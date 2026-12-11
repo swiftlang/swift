@@ -269,24 +269,6 @@ SILBasicBlock *SILBuilder::splitBlockForFallthrough() {
   return NewBB;
 }
 
-std::optional<SILDebugVariable>
-SILBuilder::substituteAnonymousArgs(llvm::SmallString<4> Name,
-                                    std::optional<SILDebugVariable> Var,
-                                    SILLocation Loc) {
-  if (Var && shouldDropVariable(*Var, Loc))
-    return {};
-  if (!Var || !Var->ArgNo || !Var->Name.empty())
-    return Var;
-
-  auto *VD = Var->Loc ? Var->getDecl() : Loc.getAsASTNode<VarDecl>();
-  if (VD && !VD->getName().empty())
-    return Var;
-
-  llvm::raw_svector_ostream(Name) << '_' << (Var->ArgNo - 1);
-  Var->Name = Name;
-  return Var;
-}
-
 static bool setAccessToDeinit(BeginAccessInst *beginAccess) {
   // It's possible that AllocBoxToStack could catch some cases that
   // AccessEnforcementSelection does not promote to [static]. Ultimately, this
@@ -653,17 +635,11 @@ DebugValueInst *SILBuilder::createDebugValue(SILLocation Loc,
                                              SILDebugVariable Var,
                                              UsesMoveableValueDebugInfo_t moved,
                                              bool trace) {
-  if (shouldDropVariable(Var, Loc))
-    return nullptr;
-
-  llvm::SmallString<4> Name;
   // Don't apply location overrides on variables.
   if (!Var.Loc)
     Var.Loc = Loc.strippedForDebugVariable();
   return insert(DebugValueInst::create(getSILDebugLocation(Loc, true), operands,
-                                       getModule(),
-                                       *substituteAnonymousArgs(Name, Var, Loc),
-                                       moved, trace));
+                                       getModule(), Var, moved, trace));
 }
 
 DebugValueInst *
@@ -675,8 +651,6 @@ SILBuilder::createKilledDebugValue(SILLocation Loc, SILDebugVariable Var,
 
   DebugValueInst *debugValue =
       createDebugValue(Loc, SILUndef::get(F, type), Var, wasMoved);
-  if (!debugValue)
-    return nullptr;
   // Kill the operand, replacing the operand with an undef whose type category
   // (address or object) matches the vartype, and stripping the op_deref if
   // the type is an object.

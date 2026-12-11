@@ -64,14 +64,88 @@ SILDebugLocation SILGenBuilder::getSILDebugLocation(SILLocation Loc,
 //                             SILValue APIs
 //===----------------------------------------------------------------------===//
 
+/// When the frontend generates synthesized conformances it generates a
+/// fully-typechecked AST without source locations. This means that the
+/// ASTScope-based mechanism to generate SILDebugScopes doesn't work, which
+/// means we can't disambiguate local variables in different lexical
+/// scopes. To avoid a verification error later in the pipeline, drop all
+/// variables without a proper source location. \p Var.Loc must be set.
+static bool shouldDropVariable(const SILDebugVariable &Var) {
+  ASSERT(Var.Loc && "the variable location must be set");
+  return !Var.ArgNo && Var.Loc->isSynthesizedAST();
+}
+
+/// Substitute anonymous function arguments with "_$ArgNo", or return nullopt
+/// if the variable is dropped. \p Var.Loc must be set. \p Name provides the
+/// storage for the new name and must outlive the returned variable.
+static std::optional<SILDebugVariable>
+substituteAnonymousArgs(llvm::SmallString<4> &Name,
+                        std::optional<SILDebugVariable> Var) {
+  if (!Var)
+    return Var;
+  if (shouldDropVariable(*Var))
+    return {};
+  if (!Var->ArgNo || !Var->Name.empty())
+    return Var;
+
+  auto *VD = Var->getDecl();
+  if (VD && !VD->getName().empty())
+    return Var;
+
+  llvm::raw_svector_ostream(Name) << '_' << (Var->ArgNo - 1);
+  Var->Name = Name;
+  return Var;
+}
+
 DebugValueInst *SILGenBuilder::emitDebugDescription(SILLocation Loc,
                                                     SILValue src,
                                                     SILDebugVariable Var) {
+  // Don't apply location overrides on variables.
+  if (!Var.Loc)
+    Var.Loc = Loc.strippedForDebugVariable();
+  if (shouldDropVariable(Var))
+    return nullptr;
+
   if (src->getType().isAddress()) {
     Var.DIExpr.prependElements(
         {SILDIExprElement::createOperator(SILDIExprOperator::Dereference)});
   }
-  return createDebugValue(Loc, src, Var);
+  llvm::SmallString<4> Name;
+  return createDebugValue(Loc, src, *substituteAnonymousArgs(Name, Var));
+}
+
+AllocStackInst *SILGenBuilder::createAllocStack(
+    SILLocation Loc, SILType elementType, std::optional<SILDebugVariable> Var,
+    HasDynamicLifetime_t dynamic, IsLexical_t isLexical,
+    IsFromVarDecl_t isFromVarDecl, UsesMoveableValueDebugInfo_t wasMoved,
+    bool skipVarDeclAssert) {
+  // Don't apply location overrides on variables.
+  if (Var && !Var->Loc)
+    Var->Loc = Loc.strippedForDebugVariable();
+  llvm::SmallString<4> Name;
+  std::optional<SILDebugVariable> SubstitutedVar =
+      substituteAnonymousArgs(Name, Var);
+  return SILBuilder::createAllocStack(Loc, elementType, SubstitutedVar, dynamic,
+                                      isLexical, isFromVarDecl, wasMoved,
+                                      skipVarDeclAssert);
+}
+
+AllocBoxInst *SILGenBuilder::createAllocBox(
+    SILLocation Loc, CanSILBoxType BoxType, std::optional<SILDebugVariable> Var,
+    HasDynamicLifetime_t hasDynamicLifetime, bool reflection,
+    UsesMoveableValueDebugInfo_t usesMoveableValueDebugInfo,
+    bool skipVarDeclAssert, HasPointerEscape_t hasPointerEscape,
+    bool inferredImmutable) {
+  // Don't apply location overrides on variables.
+  if (Var && !Var->Loc)
+    Var->Loc = Loc.strippedForDebugVariable();
+  llvm::SmallString<4> Name;
+  std::optional<SILDebugVariable> SubstitutedVar =
+      substituteAnonymousArgs(Name, Var);
+  return SILBuilder::createAllocBox(
+      Loc, BoxType, SubstitutedVar, hasDynamicLifetime, reflection,
+      usesMoveableValueDebugInfo, skipVarDeclAssert, hasPointerEscape,
+      inferredImmutable);
 }
 
 PartialApplyInst *SILGenBuilder::createPartialApply(
