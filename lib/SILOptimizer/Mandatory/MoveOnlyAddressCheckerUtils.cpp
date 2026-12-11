@@ -468,6 +468,20 @@ static bool visitScopeEndsRequiringInit(
 
   SILValue operand = unwrapMarkedAddrOperand(markedAddr);
 
+  // A field must be initialized wherever the struct containing it must be, but
+  // only on paths through the field's projection.
+  auto *field = noncopyable::getFieldOfCopyableStruct(operand);
+  auto visitIfDominatedByField = [domTree, field, visitAll = visit](
+                                     SILInstruction *inst,
+                                     ScopeRequiringFinalInit kind) {
+    if (domTree->properlyDominates(field, inst))
+      visitAll(inst, kind);
+  };
+  if (field) {
+    operand = getAccessScope(field->getOperand());
+    visit = visitIfDominatedByField;
+  }
+
   // Check for inout types of arguments that are marked with consumable and
   // assignable.
   if (auto *fArg = dyn_cast<SILFunctionArgument>(operand)) {
@@ -1194,8 +1208,10 @@ addressBeginsInitialized(MarkUnresolvedNonCopyableValueInst *address) {
   }
 
   // Check if our address is from a ref_element_addr. In such a case, we treat
-  // the mark_unresolved_non_copyable_value as the initialization.
-  if (isa<RefElementAddrInst>(stripAccessMarkers(operand))) {
+  // the mark_unresolved_non_copyable_value as the initialization. Likewise for
+  // a field of a copyable struct.
+  if (isa<RefElementAddrInst>(stripAccessMarkers(operand)) ||
+      noncopyable::getFieldOfCopyableStruct(operand)) {
     LLVM_DEBUG(llvm::dbgs()
                << "Found ref_element_addr use... "
                   "adding mark_unresolved_non_copyable_value as init!\n");
@@ -2083,7 +2099,8 @@ shouldEmitPartialMutationError(UseState &useState, PartialMutation::Kind kind,
   // We walk down from our ancestor to our projection, emitting an error if
   // any of our types have a deinit.
   auto iterType = useState.address->getType();
-  if (iterType.isMoveOnlyWrapped())
+  bool isCopyablePart = !useType.isMoveOnly(/*orWrapped=*/false);
+  if (iterType.isMoveOnlyWrapped() && isCopyablePart)
     return {};
 
   TypeOffsetSizePair pair(usedBits);
@@ -2129,9 +2146,9 @@ shouldEmitPartialMutationError(UseState &useState, PartialMutation::Kind kind,
   // Otherwise, walk the type looking for the deinit and visibility.
   while (iterType != targetType) {
     // If we have a nominal type as our parent type, see if it has a
-    // deinit. We know that it must be non-copyable since copyable types
-    // cannot contain non-copyable types and that our parent root type must be
-    // an enum, tuple, or struct.
+    // deinit. It must be non-copyable, unless it's a copyable C++ record with
+    // a non-copyable field, and our parent root type must be an enum, tuple, or
+    // struct.
     if (auto *nom = iterType.getNominalDecl()) {
       if (auto error = shouldEmitPartialMutationErrorForType(
               iterType, nom, user->getFunction())) {
@@ -2272,6 +2289,26 @@ void PartialReinitChecker::performPartialReinitChecking(
 //                   MARK: GatherLexicalLifetimeUseVisitor
 //===----------------------------------------------------------------------===//
 
+/// Diagnose \p user consuming the memory of \p markedValue, whose check kind
+/// doesn't allow it to be consumed.
+static void diagnoseConsumeOfNonConsumableAddress(
+    DiagnosticEmitter &diagnosticEmitter,
+    MarkUnresolvedNonCopyableValueInst *markedValue, SILInstruction *user) {
+  SILValue operand = stripAccessMarkers(markedValue->getOperand());
+  auto *fArg = dyn_cast<SILFunctionArgument>(operand);
+  if (fArg && fArg->isClosureCapture() && fArg->getType().isAddress()) {
+    diagnosticEmitter.emitPromotedBoxArgumentError(markedValue, fArg);
+    return;
+  }
+  // A value lent to us by a coroutine is borrowed, so this is the "borrowed
+  // and cannot be consumed" error rather than the escaping-closure catch-all.
+  if (operand->isGuaranteedCoroutineYield()) {
+    diagnosticEmitter.emitAddressDiagnosticNoCopy(markedValue, user);
+    return;
+  }
+  diagnosticEmitter.emitNonConsumableStorageConsumed(markedValue);
+}
+
 namespace {
 
 /// Visit all of the uses of value in preparation for running our algorithm.
@@ -2327,6 +2364,12 @@ struct GatherUsesVisitor : public TransitiveAddressWalker<GatherUsesVisitor> {
                    << *user);
         diagnosticEmitter.emitAddressEscapingClosureCaptureLoadedAndConsumed(
             markedValue);
+        return;
+      }
+
+      if (noncopyable::getFieldOfCopyableStruct(
+              stripAccessMarkers(markedValue->getOperand()))) {
+        diagnosticEmitter.emitNonConsumableStorageConsumed(markedValue);
         return;
       }
 
@@ -2696,7 +2739,8 @@ bool GatherUsesVisitor::visitUse(Operand *op) {
       if (moveChecker.canonicalizer.foundAnyConsumingUses()) {
         LLVM_DEBUG(llvm::dbgs()
                    << "Found mark must check [nocopy] error: " << *user);
-        auto operand = stripAccessAndIdentityCasts(markedValue->getOperand());
+        auto operand =
+            stripAccessAndIdentityCasts(unwrapMarkedAddrOperand(markedValue));
         auto *fArg = dyn_cast<SILFunctionArgument>(operand);
         auto *ptrToAddr = dyn_cast<PointerToAddressInst>(operand);
 
@@ -2730,14 +2774,8 @@ bool GatherUsesVisitor::visitUse(Operand *op) {
           return true;
         }
 
-        // Finally try to emit either a global or class field error...
-        if (!moveChecker.diagnosticEmitter
-                 .emitGlobalOrClassFieldLoadedAndConsumed(markedValue)) {
-          // And otherwise if we failed emit an escaping closure error.
-          moveChecker.diagnosticEmitter
-              .emitAddressEscapingClosureCaptureLoadedAndConsumed(markedValue);
-        }
-
+        moveChecker.diagnosticEmitter.emitNonConsumableStorageConsumed(
+            markedValue);
         return true;
       }
 
@@ -2893,16 +2931,8 @@ bool GatherUsesVisitor::visitUse(Operand *op) {
       // a capture of an escaping closure.
       using CheckKind = MarkUnresolvedNonCopyableValueInst::CheckKind;
       if (markedValue->getCheckKind() != CheckKind::ConsumableAndAssignable) {
-        auto *fArg = dyn_cast<SILFunctionArgument>(
-            stripAccessMarkers(markedValue->getOperand()));
-        if (fArg && fArg->isClosureCapture() && fArg->getType().isAddress()) {
-          moveChecker.diagnosticEmitter.emitPromotedBoxArgumentError(
-              markedValue, fArg);
-        } else if (!moveChecker.diagnosticEmitter
-                        .emitGlobalOrClassFieldLoadedAndConsumed(markedValue)) {
-          moveChecker.diagnosticEmitter
-              .emitAddressEscapingClosureCaptureLoadedAndConsumed(markedValue);
-        }
+        diagnoseConsumeOfNonConsumableAddress(moveChecker.diagnosticEmitter,
+                                              markedValue, user);
         return true;
       }
 
@@ -2948,22 +2978,8 @@ bool GatherUsesVisitor::visitUse(Operand *op) {
     // generally will only handle address only types.
     if (markedValue->getCheckKind() != MarkUnresolvedNonCopyableValueInst::
                                            CheckKind::ConsumableAndAssignable) {
-      auto *fArg = dyn_cast<SILFunctionArgument>(
-          stripAccessMarkers(markedValue->getOperand()));
-      if (fArg && fArg->isClosureCapture() && fArg->getType().isAddress()) {
-        moveChecker.diagnosticEmitter.emitPromotedBoxArgumentError(markedValue,
-                                                                   fArg);
-      } else if (stripAccessMarkers(markedValue->getOperand())
-                     ->isGuaranteedCoroutineYield()) {
-        // A value lent to us by a coroutine is borrowed, so this is the
-        // "borrowed and cannot be consumed" error rather than the
-        // escaping-closure catch-all below.
-        moveChecker.diagnosticEmitter.emitAddressDiagnosticNoCopy(markedValue,
-                                                                  user);
-      } else {
-        moveChecker.diagnosticEmitter
-            .emitAddressEscapingClosureCaptureLoadedAndConsumed(markedValue);
-      }
+      diagnoseConsumeOfNonConsumableAddress(moveChecker.diagnosticEmitter,
+                                            markedValue, user);
       return true;
     }
 

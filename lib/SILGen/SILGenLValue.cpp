@@ -923,6 +923,20 @@ namespace {
     }
   };
 
+  /// Whether \p addr is, or projects from, an address that the move checker
+  /// already checks.
+  static bool isWithinCheckedAddress(SILValue addr) {
+    while (true) {
+      if (addr->getType().isMoveOnly() ||
+          isa<MarkUnresolvedNonCopyableValueInst>(addr))
+        return true;
+      if (!isa<StructElementAddrInst, TupleElementAddrInst, BeginAccessInst,
+               MoveOnlyWrapperToCopyableAddrInst>(addr))
+        return false;
+      addr = cast<SingleValueInstruction>(addr)->getOperand(0);
+    }
+  }
+
   class StructElementComponent : public PhysicalPathComponent {
     VarDecl *Field;
     SILType SubstFieldType;
@@ -951,19 +965,30 @@ namespace {
       }
 
       // TODO: if the base is +1, break apart its cleanup.
-      auto Res = SGF.B.createStructElementAddr(loc, base.getValue(),
-                                               Field, SubstFieldType);
+      SILValue Res = SGF.B.createStructElementAddr(loc, base.getValue(),
+                                                   Field, SubstFieldType);
 
-      if (!Field->getPointerAuthQualifier().isPresent() ||
-          !SGF.getOptions().EnableImportPtrauthFieldFunctionPointers) {
-        return ManagedValue::forFormalAccessedAddress(Res,
-                                                      getAccessKind());
+      if (Field->getPointerAuthQualifier().isPresent() &&
+          SGF.getOptions().EnableImportPtrauthFieldFunctionPointers) {
+        Res = enterAccessScope(SGF, loc, base, Res, getTypeData(),
+                               getAccessKind(), SILAccessEnforcement::Signed,
+                               takeActorIsolation());
       }
-      auto beginAccess =
-          enterAccessScope(SGF, loc, base, Res, getTypeData(), getAccessKind(),
-                           SILAccessEnforcement::Signed, takeActorIsolation());
-      return ManagedValue::forFormalAccessedAddress(beginAccess,
-                                                    getAccessKind());
+
+      // A copyable C++ record can have a noncopyable field. Check it like a
+      // class's stored property, since nothing checks the base.
+      if (Res->getType().isMoveOnly(/*orWrapped=*/false) &&
+          !isWithinCheckedAddress(base.getValue())) {
+        auto checkKind = isReadAccess(getAccessKind())
+                             ? MarkUnresolvedNonCopyableValueInst::CheckKind::
+                                   NoConsumeOrAssign
+                             : MarkUnresolvedNonCopyableValueInst::CheckKind::
+                                   AssignableButNotConsumable;
+        Res = SGF.B.createMarkUnresolvedNonCopyableValueInst(loc, Res,
+                                                             checkKind);
+      }
+
+      return ManagedValue::forFormalAccessedAddress(Res, getAccessKind());
     }
 
     void dump(raw_ostream &OS, unsigned indent) const override {
