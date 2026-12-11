@@ -187,4 +187,32 @@ distributed actor Stateless {
   nonisolated(nonsending) distributed func echo() async -> String { "nonsending" }
   @concurrent distributed func concurrentEcho() async -> String { "concurrent" }
 }
+
+// A protocol requirement's distributed thunk follows the requirement's own
+// isolation, and so does the `$StatelessRequirements` stub. The witness thunks
+// adapt each witness to its requirement. `echoRequirement()` is
+// `nonisolated(nonsending)` with an isolated witness, `isolatedRequirement()`
+// the other way around.
+//
+// NONISOLATED-DAG: sil hidden [thunk] [distributed] {{.*}}@$s{{.*}}21StatelessRequirementsP{{.*}}ActorStubRzrlE15echoRequirementSSyYaKFTE : $@convention(method) @caller_isolated @async <Self where Self : _DistributedActorStub, Self : StatelessRequirements> (@sil_isolated @sil_implicit_leading_param @guaranteed Builtin.ImplicitActor, @guaranteed Self) -> (@owned String, @error any Error)
+// NONISOLATED-DAG: sil hidden [thunk] [distributed] {{.*}}@$s{{.*}}21StatelessRequirementsP{{.*}}ActorStubRzrlE19isolatedRequirementSSyYaKFTE : $@convention(method) @async <Self where Self : _DistributedActorStub, Self : StatelessRequirements> (@guaranteed Self) -> (@owned String, @error any Error)
+//
+// NONISOLATED-DAG: sil hidden [thunk] [distributed] {{.*}}@$s{{.*}}14MixedWitnessesC15echoRequirementSSyYaKFTE : $@convention(method) @async (@guaranteed MixedWitnesses) -> (@owned String, @error any Error)
+// NONISOLATED-DAG: sil private [transparent] [distributed_thunk] [ossa] @$s{{.*}}14MixedWitnessesCAA21StatelessRequirementsA2aDP15echoRequirementSSyYaKFTWTE : $@convention(witness_method: StatelessRequirements) @caller_isolated @async (@sil_isolated @sil_implicit_leading_param @guaranteed Builtin.ImplicitActor, @guaranteed MixedWitnesses) -> (@owned String, @error any Error)
+//
+// NONISOLATED-DAG: sil hidden [thunk] [distributed] {{.*}}@$s{{.*}}14MixedWitnessesC19isolatedRequirementSSyYaKFTE : $@convention(method) @caller_isolated @async (@sil_isolated @sil_implicit_leading_param @guaranteed Builtin.ImplicitActor, @guaranteed MixedWitnesses) -> (@owned String, @error any Error)
+// NONISOLATED-DAG: sil private [transparent] [distributed_thunk] [ossa] @$s{{.*}}14MixedWitnessesCAA21StatelessRequirementsA2aDP19isolatedRequirementSSyYaKFTWTE : $@convention(witness_method: StatelessRequirements) @async (@guaranteed MixedWitnesses) -> (@owned String, @error any Error)
+// NONISOLATED-DAG: sil private [transparent] [thunk] [ossa] @$s{{.*}}14MixedWitnessesCAA21StatelessRequirementsA2aDP19isolatedRequirementSSyYaFTW : $@convention(witness_method: StatelessRequirements) @async (@sil_isolated @guaranteed MixedWitnesses) -> @owned String
+@Resolvable
+protocol StatelessRequirements: DistributedActor where ActorSystem == FakeActorSystem {
+  nonisolated(nonsending) distributed func echoRequirement() async -> String
+  distributed func isolatedRequirement() async -> String
+}
+
+distributed actor MixedWitnesses: StatelessRequirements {
+  typealias ActorSystem = FakeActorSystem
+
+  distributed func echoRequirement() async -> String { "isolated witness" }
+  nonisolated(nonsending) distributed func isolatedRequirement() async -> String { "nonsending witness" }
+}
 #endif

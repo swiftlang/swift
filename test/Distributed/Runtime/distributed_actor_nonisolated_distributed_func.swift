@@ -4,13 +4,13 @@
 
 // Deploying to an older runtime emits the legacy accessor, which can't pass
 // on the caller's isolation. Only Apple platforms have older runtimes.
-// RUN: %if VENDOR=apple %{ %target-build-swift -module-name main -target %target-swift-6.0-abi-triple -enable-experimental-feature NonisolatedDistributedFunctions -j2 -parse-as-library -I %t %s %S/../Inputs/FakeDistributedActorSystems.swift %S/../Inputs/FakeNonsendingActorSystems.swift -o %t/a.out %}
+// RUN: %if VENDOR=apple %{ %target-build-swift -module-name main -target %target-swift-6.0-abi-triple -enable-experimental-feature NonisolatedDistributedFunctions -j2 -parse-as-library -plugin-path %swift-plugin-dir -I %t %s %S/../Inputs/FakeDistributedActorSystems.swift %S/../Inputs/FakeNonsendingActorSystems.swift -o %t/a.out %}
 // RUN: %if VENDOR=apple %{ %target-codesign %t/a.out %}
 // RUN: %if VENDOR=apple %{ %target-run %t/a.out | %FileCheck %s --check-prefixes=CHECK,LEGACY --enable-var-scope %}
 
 // Deploying to a runtime with swift_distributed_execute_target_with_isolation
 // passes the caller's isolation through executeDistributedTarget.
-// RUN: %target-build-swift -module-name main -target %target-future-triple -enable-experimental-feature NonisolatedDistributedFunctions -D CALLER_ISOLATED_ACCESSOR -j2 -parse-as-library -I %t %s %S/../Inputs/FakeDistributedActorSystems.swift %S/../Inputs/FakeNonsendingActorSystems.swift -o %t/a-isolated.out
+// RUN: %target-build-swift -module-name main -target %target-future-triple -enable-experimental-feature NonisolatedDistributedFunctions -D CALLER_ISOLATED_ACCESSOR -j2 -parse-as-library -plugin-path %swift-plugin-dir -I %t %s %S/../Inputs/FakeDistributedActorSystems.swift %S/../Inputs/FakeNonsendingActorSystems.swift -o %t/a-isolated.out
 // RUN: %target-codesign %t/a-isolated.out
 // RUN: %target-run %t/a-isolated.out | %FileCheck %s --check-prefixes=CHECK,ISOLATED --enable-var-scope
 
@@ -74,6 +74,43 @@ distributed actor ServiceOnNonsendingSystem {
   }
 }
 
+// ==== ------------------------------------------------------------------------
+// MARK: Protocol requirements
+
+@Resolvable
+protocol StatelessService: DistributedActor where ActorSystem == FakeRoundtripActorSystem {
+  nonisolated(nonsending) distributed func echo(name: String) async -> String
+  @concurrent distributed func concurrentEcho(name: String) async -> String
+}
+
+extension Service: StatelessService {}
+
+protocol MixedIsolation: DistributedActor where ActorSystem == FakeRoundtripActorSystem {
+  distributed func isolatedRequirement() async -> String
+  nonisolated(nonsending) distributed func nonsendingRequirement() async -> String
+}
+
+distributed actor MixedService: MixedIsolation {
+  // A `nonisolated(nonsending)` witness for an isolated requirement.
+  nonisolated(nonsending) distributed func isolatedRequirement() async -> String {
+    "nonsending witness"
+  }
+
+  // An isolated witness for a `nonisolated(nonsending)` requirement still
+  // runs on the actor.
+  distributed func nonsendingRequirement() async -> String {
+    self.preconditionIsolated("isolated witness is not running on its actor")
+    return "isolated witness"
+  }
+}
+
+@Resolvable
+protocol WhereAmI: DistributedActor where ActorSystem == FakeNonsendingRoundtripActorSystem {
+  nonisolated(nonsending) distributed func whereAmI() async -> String
+}
+
+extension ServiceOnNonsendingSystem: WhereAmI {}
+
 // ==== Test -------------------------------------------------------------------
 
 @MainActor
@@ -110,6 +147,43 @@ func test() async throws {
   print("received: \(try await nsRef.whereAmI())")
   // LEGACY: received: on the generic executor
   // ISOLATED: received: on the caller's isolation
+
+  // Calls through protocol requirements go through the distributed thunk too.
+  let anyService: any StatelessService = ref
+  print("through any: \(try await anyService.echo(name: "Any"))")
+  // CHECK: >> remoteCall
+  // CHECK: through any: Echo: Any (impl on: ActorAddress(address: "<unique-id>"))
+
+  let stub = try $StatelessService.resolve(id: local.id, using: system)
+  print("through stub: \(try await stub.echo(name: "Stub"))")
+  // CHECK: >> remoteCall
+  // CHECK: > execute distributed target: main.$StatelessService.echo(name:), identifier: $s4main17$StatelessServiceC4echo4nameS2S_tYaKFTE
+  // CHECK: through stub: Echo: Stub (impl on: ActorAddress(address: "<unique-id>"))
+  print("through stub: \(try await stub.concurrentEcho(name: "Stub"))")
+  // CHECK: >> remoteCall
+  // CHECK: > execute distributed target: main.$StatelessService.concurrentEcho(name:), identifier: $s4main17$StatelessServiceC14concurrentEcho4nameS2S_tYaKFTE
+  // CHECK: through stub: Concurrent echo: Stub (impl on: ActorAddress(address: "<unique-id>"))
+
+  let mixedLocal = MixedService(actorSystem: system)
+  let mixedRemote: any MixedIsolation = try MixedService.resolve(id: mixedLocal.id, using: system)
+  for mixed in [mixedLocal as any MixedIsolation, mixedRemote] {
+    print("mixed: \(try await mixed.isolatedRequirement())")
+    print("mixed: \(try await mixed.nonsendingRequirement())")
+  }
+  // CHECK: mixed: nonsending witness
+  // CHECK: mixed: isolated witness
+  // CHECK: >> remoteCall
+  // CHECK: mixed: nonsending witness
+  // CHECK: >> remoteCall
+  // CHECK: mixed: isolated witness
+
+  // A remote call through the stub is delivered with the protocol
+  // requirement's accessor, which also passes on the caller's isolation.
+  let whereStub = try $WhereAmI.resolve(id: nsLocal.id, using: nonsendingSystem)
+  print("received through stub: \(try await whereStub.whereAmI())")
+  // CHECK: > execute distributed target: main.$WhereAmI.whereAmI()
+  // LEGACY: received through stub: on the generic executor
+  // ISOLATED: received through stub: on the caller's isolation
 }
 
 @main struct Main {

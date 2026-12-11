@@ -108,3 +108,31 @@ func test_nonisolated_distributed_calls(da: DA) async throws {
   try await da.nonsendingDistributed()
   try await da.nonisolatedDistributed()
 }
+
+protocol NonisolatedRequirements: DistributedActor {
+  nonisolated(nonsending) distributed func nonsendingRequirement() async
+  // expected-disabled-error@-1{{cannot declare method 'nonsendingRequirement()' as both 'nonisolated' and 'distributed'}}{{3-27=}}
+
+  nonisolated distributed func syncRequirement()
+  // expected-disabled-error@-1{{cannot declare method 'syncRequirement()' as both 'nonisolated' and 'distributed'}}{{3-15=}}
+  // expected-enabled-error@-2{{'nonisolated' distributed instance method 'syncRequirement()' must be 'async'}}{{3-15=}}
+
+  @concurrent distributed func concurrentRequirement() async
+}
+
+func test_nonisolated_distributed_requirement_calls<T: NonisolatedRequirements>(_ t: T) async throws {
+  // The actor may be remote, so these calls go through the distributed thunk
+  // and can throw.
+  await t.nonsendingRequirement()
+  // expected-error@-1{{call can throw but is not marked with 'try'}}
+  // expected-note@-2{{did you mean to use 'try'?}}
+  // expected-note@-3{{did you mean to handle error as optional value?}}
+  // expected-note@-4{{did you mean to disable error propagation?}}
+  await t.concurrentRequirement()
+  // expected-error@-1{{call can throw but is not marked with 'try'}}
+  // expected-note@-2{{did you mean to use 'try'?}}
+  // expected-note@-3{{did you mean to handle error as optional value?}}
+  // expected-note@-4{{did you mean to disable error propagation?}}
+  try await t.nonsendingRequirement()
+  try await t.concurrentRequirement()
+}
