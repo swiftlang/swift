@@ -190,7 +190,7 @@ public func _deinitOnExecutorMainActorBackDeploy(
   _ work: @convention(thin) (__owned AnyObject) -> Void,
   _ executor: Builtin.Executor,
   _ flags: Builtin.Word) {
-  if #available(macOS 15.4, iOS 18.4, watchOS 11.4, tvOS 18.4, visionOS 2.4, *) {
+  if #available(anyAppleOS 26.4, *) {
     // On new-enough platforms, use the runtime functionality, which allocates
     // the task more efficiently.
     _deinitOnExecutor(object, work, executor, flags)

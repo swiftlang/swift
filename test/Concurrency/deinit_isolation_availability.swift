@@ -1,11 +1,11 @@
 // RUN: %target-typecheck-verify-swift %s -strict-concurrency=complete -target %target-swift-5.1-abi-triple -verify-additional-prefix deployment- -verify-additional-prefix inlining-
-// RUN: %target-typecheck-verify-swift %s -strict-concurrency=complete -target %target-swift-6.1-abi-triple
-// RUN: %target-typecheck-verify-swift %s -strict-concurrency=complete -target %target-swift-6.1-abi-triple -target-min-inlining-version min -verify-additional-prefix inlining-
+// RUN: %target-typecheck-verify-swift %s -strict-concurrency=complete -target %target-swift-6.3-abi-triple
+// RUN: %target-typecheck-verify-swift %s -strict-concurrency=complete -target %target-swift-6.3-abi-triple -target-min-inlining-version min -verify-additional-prefix inlining-
 
 // Test -emit-module configurations.
 
 // RUN: %target-swift-frontend -emit-module -verify %s -strict-concurrency=complete -target %target-swift-5.1-abi-triple -experimental-skip-non-inlinable-function-bodies -verify-additional-prefix inlining-
-// RUN: %target-swift-frontend -emit-module -verify %s -strict-concurrency=complete -target %target-swift-6.1-abi-triple -experimental-skip-non-inlinable-function-bodies -target-min-inlining-version min -verify-additional-prefix inlining-
+// RUN: %target-swift-frontend -emit-module -verify %s -strict-concurrency=complete -target %target-swift-6.3-abi-triple -experimental-skip-non-inlinable-function-bodies -target-min-inlining-version min -verify-additional-prefix inlining-
 
 // REQUIRES: concurrency
 // REQUIRES: OS=macosx
@@ -53,12 +53,12 @@ public actor SomeGlobalActor {
 @SomeGlobalActor class C4 {
   var x: Int = 0
 
-  isolated deinit { // expected-deployment-error{{isolated deinit is only available in macOS 15.4.0 or newer}}
+  isolated deinit { // expected-deployment-error{{isolated deinit is only available in macOS 26.4.0 or newer}}
     print(x)
   }
 }
 
-@available(SwiftStdlib 6.1, *)
+@available(SwiftStdlib 6.3, *)
 @SomeGlobalActor class C5 {
   var x: Int = 0
 
@@ -71,12 +71,12 @@ public actor SomeGlobalActor {
 @SomeGlobalActor public class C6 {
   var x: Int = 0
 
-  isolated deinit { // expected-deployment-error{{isolated deinit is only available in macOS 15.4.0 or newer}}
+  isolated deinit { // expected-deployment-error{{isolated deinit is only available in macOS 26.4.0 or newer}}
     print(x)
   }
 }
 
-@available(SwiftStdlib 6.1, *)
+@available(SwiftStdlib 6.3, *)
 @SomeGlobalActor public class C7 {
   var x: Int = 0
 
@@ -89,12 +89,12 @@ public actor SomeGlobalActor {
 @_fixed_layout @SomeGlobalActor public class C8 {
   @usableFromInline var x: Int = 0
 
-  @inlinable isolated deinit { // expected-inlining-error{{isolated deinit is only available in macOS 15.4.0 or newer}}
+  @inlinable isolated deinit { // expected-inlining-error{{isolated deinit is only available in macOS 26.4.0 or newer}}
     print(x)
   }
 }
 
-@available(SwiftStdlib 6.1, *)
+@available(SwiftStdlib 6.3, *)
 @_fixed_layout @SomeGlobalActor public class C9 {
   @usableFromInline var x: Int = 0
 
@@ -107,7 +107,7 @@ public actor SomeGlobalActor {
 actor A {
   var x: Int = 0
 
-  isolated deinit { // expected-deployment-error{{isolated deinit is only available in macOS 15.4.0 or newer}}
+  isolated deinit { // expected-deployment-error{{isolated deinit is only available in macOS 26.4.0 or newer}}
     print(x)
   }
 }
@@ -116,7 +116,7 @@ actor A {
 public actor A1 {
   var x: Int = 0
 
-  isolated deinit { // expected-deployment-error{{isolated deinit is only available in macOS 15.4.0 or newer}}
+  isolated deinit { // expected-deployment-error{{isolated deinit is only available in macOS 26.4.0 or newer}}
     print(x)
   }
 }
@@ -125,12 +125,12 @@ public actor A1 {
 public actor A2 {
   @usableFromInline var x: Int = 0
 
-  @inlinable isolated deinit { // expected-inlining-error{{isolated deinit is only available in macOS 15.4.0 or newer}}
+  @inlinable isolated deinit { // expected-inlining-error{{isolated deinit is only available in macOS 26.4.0 or newer}}
     print(x)
   }
 }
 
-@available(SwiftStdlib 6.1, *)
+@available(SwiftStdlib 6.3, *)
 public actor A3 {
   @usableFromInline var x: Int = 0
 
@@ -139,7 +139,7 @@ public actor A3 {
   }
 }
 
-@available(SwiftStdlib 6.1, *)
+@available(SwiftStdlib 6.3, *)
 actor A4 {
   var x: Int = 0
 
@@ -148,7 +148,7 @@ actor A4 {
   }
 }
 
-@available(SwiftStdlib 6.1, *)
+@available(SwiftStdlib 6.3, *)
 public actor A5 {
   var x: Int = 0
 
@@ -157,7 +157,7 @@ public actor A5 {
   }
 }
 
-@available(SwiftStdlib 6.1, *)
+@available(SwiftStdlib 6.3, *)
 public actor A6 {
   @usableFromInline var x: Int = 0
 
