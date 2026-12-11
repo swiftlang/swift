@@ -154,6 +154,9 @@ def build_foundation(args, toolchain, source_dir, build_dir,
         '_SwiftFoundationICU_SourceDIR',
         os.path.join(source_root, 'swift-foundation-icu'))
     foundation.cmake_options.define(
+        '_SwiftSystem_SourceDIR',
+        os.path.join(source_root, 'swift-system'))
+    foundation.cmake_options.define(
         'SwiftFoundation_MACRO',
         os.path.join(host_toolchain_path, 'lib', 'swift', 'host', 'plugins'))
     # Teach CMake to use the sysroot for finding packages through
