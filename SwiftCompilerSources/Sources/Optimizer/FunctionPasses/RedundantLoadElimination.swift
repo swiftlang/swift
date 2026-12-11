@@ -140,6 +140,15 @@ func eliminateRedundantLoads(in function: Function,
     var iter = block.instructions.reversed().first
     while let succ = iter, let inst = succ.previous {
 
+      // `succ` itself might have been deleted when optimizing the previous load, e.g. if `succ` was a
+      // store which is the available value of the load (via a loop back-edge). In this case
+      // `succ.previous` might be a deleted instruction as well, e.g. the optimized load itself.
+      // Like in `ReverseInstructionList`, skip deleted instructions.
+      if inst.isDeleted {
+        iter = inst
+        continue
+      }
+
       if let load = inst.asLoadingInstruction {
         if !context.continueWithNextSubpassRun(for: load) {
           return changed
