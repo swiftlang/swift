@@ -32,6 +32,10 @@ distributed actor Greeter: CustomStringConvertible {
     throw SomeError()
   }
 
+  @concurrent distributed func concurrentEcho(name: String) async -> String {
+    return "Concurrent echo: \(name) (impl on: \(self.id))"
+  }
+
   nonisolated var description: String {
     "\(Self.self)(\(id))"
   }
@@ -59,6 +63,19 @@ func test() async throws {
 
   print("got: \(reply)")
   // CHECK: got: Echo: Caplin (impl on: ActorAddress(address: "<unique-id>"))
+
+  // A '@concurrent distributed func' is not isolated to the actor, but a call
+  // on a remote reference must still be a remote call.
+  let concurrentReply = try await ref.concurrentEcho(name: "Caplin")
+  // CHECK: > encode argument name:name, value: Caplin
+  // CHECK: > encode return type: Swift.String
+  // CHECK: > done recording
+  // CHECK: >> remoteCall
+  // CHECK: > decode argument: Caplin
+  // CHECK: << onReturn: Concurrent echo: Caplin (impl on: ActorAddress(address: "<unique-id>"))
+
+  print("got: \(concurrentReply)")
+  // CHECK: got: Concurrent echo: Caplin (impl on: ActorAddress(address: "<unique-id>"))
 }
 
 @main struct Main {

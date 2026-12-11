@@ -85,3 +85,64 @@ func test_outside(distributed: D) async throws {
   _ = distributed.actorSystem // ok
 }
 
+
+// A '@concurrent distributed func' is not isolated to the actor, but it must
+// still be called through its distributed thunk, which may throw, whenever the
+// actor may be remote.
+
+protocol ConcurrentWorker: DistributedActor where ActorSystem == FakeActorSystem {
+  @concurrent distributed func requirement() async -> Int
+}
+
+distributed actor ConcurrentD: ConcurrentWorker {
+  typealias ActorSystem = FakeActorSystem
+
+  @concurrent distributed func concurrent() async -> Int { 1 }
+  @concurrent distributed func concurrentThrows() async throws -> Int { 2 }
+  @concurrent distributed func requirement() async -> Int { 3 }
+
+  func fromIsolated() async {
+    // 'self' is known to be local, so this is a direct call.
+    _ = await concurrent()
+    _ = await self.concurrent()
+  }
+
+  nonisolated func fromNonisolated() async throws {
+    _ = await self.concurrent() // expected-error{{call can throw but is not marked with 'try'}}
+    // expected-note@-1{{did you mean to use 'try'?}}
+    // expected-note@-2{{did you mean to disable error propagation?}}
+    // expected-note@-3{{did you mean to handle error as optional value?}}
+    _ = try await self.concurrent() // ok
+  }
+
+  @concurrent distributed func fromConcurrent() async throws -> Int {
+    // A nonisolated distributed function may be running on behalf of a remote
+    // caller, but 'self' is not known to be local in its body.
+    try await self.concurrent()
+  }
+}
+
+func test_concurrent_outside(d: ConcurrentD, w: some ConcurrentWorker, e: any ConcurrentWorker) async throws {
+  _ = await d.concurrent() // expected-error{{call can throw but is not marked with 'try'}}
+  // expected-note@-1{{did you mean to use 'try'?}}
+  // expected-note@-2{{did you mean to disable error propagation?}}
+  // expected-note@-3{{did you mean to handle error as optional value?}}
+  _ = try await d.concurrent() // ok
+  _ = try await d.concurrentThrows() // ok
+
+  _ = await w.requirement() // expected-error{{call can throw but is not marked with 'try'}}
+  // expected-note@-1{{did you mean to use 'try'?}}
+  // expected-note@-2{{did you mean to disable error propagation?}}
+  // expected-note@-3{{did you mean to handle error as optional value?}}
+  _ = try await w.requirement() // ok
+  _ = try await e.requirement() // ok
+
+  let f = d.concurrent // expected-error{{distributed instance method 'concurrent()' can not be partially applied on a potentially remote distributed actor}}
+  _ = f
+}
+
+func test_concurrent_isolated(d: isolated ConcurrentD) async {
+  _ = await d.concurrent() // ok, 'd' is known to be local
+  let f = d.concurrent // ok, 'd' is known to be local
+  _ = f
+}
