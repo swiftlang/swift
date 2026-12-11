@@ -1395,3 +1395,19 @@ Added: _$ss11MutableCellVMn
 
 // Removed: _createOffsetBasedKeyPath
 Removed: _$ss25_createOffsetBasedKeyPath4root5value6offsets03AnydE0CypXp_ypXpSitF
+
+// Unicode.Scalar.Properties.bidiClass and the Unicode.BidiClass enum
+Added: _$ss7UnicodeO6ScalarV10PropertiesV9bidiClassAB04BidiE0Ovg
+Added: _$ss7UnicodeO6ScalarV10PropertiesV9bidiClassAB04BidiE0OvpMV
+Added: _$ss7UnicodeO9BidiClassO8rawValueADSgs5UInt8V_tcfC
+Added: _$ss7UnicodeO9BidiClassO8rawValues5UInt8Vvg
+Added: _$ss7UnicodeO9BidiClassO8rawValues5UInt8VvpMV
+Added: _$ss7UnicodeO9BidiClassOMa
+Added: _$ss7UnicodeO9BidiClassOMn
+Added: _$ss7UnicodeO9BidiClassON
+Added: _$ss7UnicodeO9BidiClassOSHsMc
+Added: _$ss7UnicodeO9BidiClassOSHsWP
+Added: _$ss7UnicodeO9BidiClassOSQsMc
+Added: _$ss7UnicodeO9BidiClassOSQsWP
+Added: _$ss7UnicodeO9BidiClassOSYsMc
+Added: _$ss7UnicodeO9BidiClassOSYsWP
