@@ -3003,7 +3003,8 @@ UnconditionalCheckedCastInst *UnconditionalCheckedCastInst::create(
     SILFunction &F, ValueOwnershipKind forwardingOwnershipKind) {
   SILModule &Mod = F.getModule();
   SmallVector<SILValue, 8> TypeDependentOperands;
-  collectTypeDependentOperands(TypeDependentOperands, F, DestFormalTy);
+  collectTypeDependentOperands(TypeDependentOperands, F, SrcFormalTy,
+                               DestFormalTy);
   unsigned size =
       totalSizeToAlloc<swift::Operand>(1 + TypeDependentOperands.size());
   void *Buffer = Mod.allocateInst(size, alignof(UnconditionalCheckedCastInst));
