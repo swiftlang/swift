@@ -17,12 +17,16 @@ import _Differentiation
 
 public let benchmarks = [
   BenchmarkInfo(
-    name: "AutoDiffBuildingSimulator.Forward",
-    runFunction: { run_AutoDiffBuildingSimulatorForward(n: 10 * $0) },
+    name: "AutoDiffBuildingSimulator.Normal",
+    runFunction: { run_AutoDiffBuildingSimulatorNormal(n: 10 * $0) },
     tags: [.regression, .differentiation]),
   BenchmarkInfo(
-    name: "AutoDiffBuildingSimulator.Reverse",
-    runFunction: run_AutoDiffBuildingSimulatorReverse,
+    name: "AutoDiffBuildingSimulator.Forward",
+    runFunction: run_AutoDiffBuildingSimulatorForward,
+    tags: [.regression, .differentiation]),
+  BenchmarkInfo(
+    name: "AutoDiffBuildingSimulator.Forward+Reverse",
+    runFunction: run_AutoDiffBuildingSimulatorForwardReverse,
     tags: [.regression, .differentiation])
 ]
 
@@ -232,19 +236,27 @@ func fullPipe(simParams: SimParams) -> Float {
 }
 
 @inline(never)
-public func run_AutoDiffBuildingSimulatorForward(n: Int) {
+public func run_AutoDiffBuildingSimulatorNormal(n: Int) {
     for _ in 0 ..< n {
-        let forwardOnly = fullPipe(simParams: simParams)
-        blackHole(forwardOnly)
-      }
+        let val = fullPipe(simParams: simParams)
+        blackHole(val)
+    }
 }
 
 @inline(never)
-public func run_AutoDiffBuildingSimulatorReverse(n: Int) {
+public func run_AutoDiffBuildingSimulatorForward(n: Int) {
+    for _ in 0 ..< n {
+        let pb = pullback(at: simParams, of: fullPipe)
+        blackHole(pb)
+    }
+}
+
+@inline(never)
+public func run_AutoDiffBuildingSimulatorForwardReverse(n: Int) {
     for _ in 0 ..< n {
         let grad = gradient(at: simParams, of: fullPipe)
         blackHole(grad)
-      }
+    }
 }
 
 #endif
