@@ -7997,6 +7997,40 @@ static bool haveSameParameterTypes(const ValueDecl *a, const ValueDecl *b) {
   return true;
 }
 
+/// Whether \p func, a safe `@cxx @implementation`, has the parameters of the
+/// safe-interop signature derived for \p imported. Its parameters are not
+/// those of the imported function: a span stands for a pointer and its count.
+static bool haveSameSafeParameterTypes(const AbstractFunctionDecl *func,
+                                       const ValueDecl *imported) {
+  const auto *importedFunc = dyn_cast<AbstractFunctionDecl>(imported);
+  if (!importedFunc)
+    return false;
+
+  SmallVector<SafeFFImplParam, 8> expectedParams;
+  auto *loader = func->getASTContext().getClangModuleLoader();
+  if (!loader->deriveSafeFFImplParams(importedFunc, expectedParams))
+    return false;
+
+  const auto *params = func->getParameters();
+  if (params->size() != expectedParams.size())
+    return false;
+  const auto *importedParams = importedFunc->getParameters();
+  for (auto i : indices(expectedParams)) {
+    const ParamDecl *param = params->get(i);
+    const SafeFFImplParam &expected = expectedParams[i];
+    if (param->getInterfaceType()->getCanonicalType() !=
+        expected.type->getCanonicalType())
+      return false;
+    // `inout` tells a C++ reference from a value. A span is never `inout`,
+    // which the type checker diagnoses.
+    if (!expected.isTransformed &&
+        param->isInOut() !=
+            importedParams->get(expected.importedIndex)->isInOut())
+      return false;
+  }
+  return true;
+}
+
 /// Select, among the imported \p candidates sharing \p func's foreign name,
 /// the one(s) \p func implements. Parameter types pick the overload, except
 /// for a const/non-const pair, which shares them and imports as non-mutating
@@ -8007,10 +8041,16 @@ selectImplementedOverloads(const AbstractFunctionDecl *func,
   if (candidates.size() <= 1)
     return candidates;
 
+  bool isSafeCxxImpl =
+      func->getAttrs().hasAttribute<CxxDeclAttr>() && func->isSafeFFImpl();
+
   TinyPtrVector<Decl *> selected;
-  for (Decl *candidate : candidates)
-    if (haveSameParameterTypes(func, cast<ValueDecl>(candidate)))
+  for (Decl *candidate : candidates) {
+    const auto *imported = cast<ValueDecl>(candidate);
+    if (isSafeCxxImpl ? haveSameSafeParameterTypes(func, imported)
+                      : haveSameParameterTypes(func, imported))
       selected.push_back(candidate);
+  }
 
   if (selected.size() > 1) {
     auto isMutating = [](const Decl *decl) {

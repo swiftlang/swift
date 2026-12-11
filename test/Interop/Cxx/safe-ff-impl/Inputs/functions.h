@@ -207,12 +207,6 @@ extern "C" int swift_retain_n(const int *_Nonnull COUNTED_BY(n) NOESCAPE p,
 int sumUnavailable(const int *_Nonnull COUNTED_BY(n) NOESCAPE p, int n)
     __attribute__((availability(swift, unavailable)));
 
-// Overloads are not selected yet.
-
-int sumOverloaded(const int *_Nonnull COUNTED_BY(n) NOESCAPE p, int n);
-long long sumOverloaded(const long long *_Nonnull COUNTED_BY(n) NOESCAPE p,
-                        int n);
-
 // Effects
 
 int sumAsync(const int *_Nonnull COUNTED_BY(n) NOESCAPE p, int n);

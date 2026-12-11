@@ -391,13 +391,6 @@ func swift_retain_n(_ p: Span<Cell<CInt>>) -> CInt { 0 }
 func sumUnavailable(_ p: Span<Cell<CInt>>) -> CInt { 0 }
 
 
-// A member of an overload set is not found yet.
-
-// expected-error@+1{{could not find imported function 'sumOverloaded' matching global function 'sumOverloaded'}}
-@cxx @implementation
-func sumOverloaded(_ p: Span<Cell<CInt>>) -> CInt { 0 }
-
-
 // A C++ entry point is neither `async` nor throwing.
 
 // expected-error@+1{{'@cxx' global function cannot be asynchronous}}
