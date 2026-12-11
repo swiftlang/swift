@@ -33,6 +33,8 @@ def supplementary_output_file_map : Separate<["-"], "supplementary-output-file-m
 def index_unit_output_path_filelist : Separate<["-"], "index-unit-output-path-filelist">,
   HelpText<"Specify index unit output paths in a file rather than on the command line">;
 
+let Flags = [FrontendOption, NoDriverOption, CacheInvariant, ArgumentIsPath] in {
+
 def emit_module_doc_path
   : Separate<["-"], "emit-module-doc-path">, MetaVarName<"<path>">,
     HelpText<"Output module documentation file <path>">;
@@ -78,6 +80,8 @@ def ir_output_path
 def diagnostic_documentation_path
   : Separate<["-"], "diagnostic-documentation-path">, MetaVarName<"<path>">,
   HelpText<"Path to diagnostic documentation resources">;
+
+} // end let Flags = [FrontendOption, NoDriverOption, CacheInvariant, ArgumentIsPath]
 
 def dump_api_path : Separate<["-"], "dump-api-path">,
   HelpText<"The path to output swift interface files for the compiled source files">;
@@ -152,7 +156,7 @@ def serialize_parseable_module_interface_dependency_hashes
     Flags<[HelpHidden]>;
 
 def tbd_install_name
-  : Separate<["-"], "tbd-install_name">, MetaVarName<"<path>">,
+  : Separate<["-"], "tbd-install_name">, MetaVarName<"<install-name>">,
     HelpText<"The install_name to use in an emitted TBD file">;
 
 def tbd_install_name_EQ : Joined<["-"], "tbd-install_name=">,
@@ -1449,6 +1453,7 @@ def target_variant_sdk_version : Separate<["-"], "target-variant-sdk-version">,
 def target_sdk_name : Separate<["-"], "target-sdk-name">,
   HelpText<"Canonical name of the target SDK used for compilation">;
 
+let Flags = [FrontendOption, NoDriverOption, HelpHidden, ArgumentIsPath] in
 def candidate_module_file
   : Separate<["-"], "candidate-module-file">, MetaVarName<"<path>">,
     HelpText<"Specify Swift module may be ready to use for an interface">;
