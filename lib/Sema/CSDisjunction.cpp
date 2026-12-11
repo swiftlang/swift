@@ -759,6 +759,40 @@ void SolverDisjunction::pruneDisjunctionIfNeeded(ConstraintSystem &cs,
   if (cs.shouldAttemptFixes())
     return;
 
+  // FIXME: Clean this up
+  forEachDisjunctionChoice(
+    cs, disjunction,
+    [&](Constraint *choice, ValueDecl *decl, FunctionType *overloadType) {
+    if (choice->getKind() != ConstraintKind::BindOverload)
+      return;
+
+    if (choice->isDisabled())
+      return;
+
+    auto overload = choice->getOverloadChoice();
+    if (overload.getKind() == OverloadChoiceKind::Decl) {
+      auto *decl = overload.getDecl();
+      if (auto baseTy = overload.getBaseType()) {
+        if (auto *proto = decl->getDeclContext()->getSelfProtocolDecl()) {
+          baseTy = cs.simplifyType(baseTy)->getRValueType();
+          if (!decl->isInstanceMember()) {
+            if (!baseTy->is<AnyMetatypeType>())
+              return;
+            baseTy = baseTy->getMetatypeInstanceType();
+          }
+          if (!baseTy->isExistentialType() && !baseTy->hasTypeVariable()) {
+            if (!checkConformance(baseTy, proto)) {
+              if (cs.solverState)
+                cs.solverState->disableConstraint(choice);
+              else
+                choice->setDisabled();
+            }
+          }
+        }
+      }
+    }
+  });
+
   if (!applicableFn)
     return;
 
