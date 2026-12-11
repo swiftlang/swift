@@ -39,10 +39,6 @@ public struct Cell<Value: ~Copyable>: ~Copyable {
   }
 }
 
-/// The former name of `Cell`.
-@available(SwiftStdlib 5.0, *)
-public typealias ConstCell<Value: ~Copyable> = Cell<Value>
-
 extension Cell where Value: ~Copyable {
   @export(implementation)
   @_transparent

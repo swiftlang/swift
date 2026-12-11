@@ -1,8 +1,7 @@
-// RUN: %target-run-simple-swift(-enable-experimental-feature Cells -enable-experimental-feature Lifetimes)
-// RUN: %target-run-simple-swift(-O -enable-experimental-feature Cells -enable-experimental-feature Lifetimes)
+// RUN: %target-run-simple-swift(-enable-experimental-feature Lifetimes)
+// RUN: %target-run-simple-swift(-O -enable-experimental-feature Lifetimes)
 
 // REQUIRES: executable_test
-// REQUIRES: swift_feature_Cells
 // REQUIRES: swift_feature_Lifetimes
 // XFAIL: swift_test_mode_optimize_none_with_opaque_values
 
@@ -69,10 +68,6 @@ suite.test("Cell") {
 
   let token = Cell(Token(id: 3))
   expectEqual(unsafe token.unsafeBorrow.id, 3)
-
-  // The former name still works.
-  let alias: ConstCell<Person> = ConstCell(Person(age: 6))
-  expectEqual(alias.value.age, 6)
 }
 
 func bumpAll(_ people: Span<MutableCell<Person>>) {
