@@ -42,6 +42,12 @@ int readTotal(const Accumulator &acc);
 // Rejected: implementations with reference parameters that are not marked
 // `@unsafe`.
 
+struct Absorber {
+  int total;
+  // expected-note@+1{{'x' declared as a C++ reference here}}
+  void absorb(const int &x);
+};
+
 // expected-note@+1{{'x' declared as a C++ reference here}}
 int missingUnsafeParam(int &x);
 // expected-note@+1{{'x' declared as a C++ reference here}}

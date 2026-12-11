@@ -35,13 +35,13 @@ extension Vector {
   // Vector Vector::operator+(int k) const;
   // CHECK-SYSV-LABEL: define{{.*}} i32 @_ZNK6VectorplEi(ptr %0, i32 %1)
   // CHECK-WIN-LABEL: define{{.*}} @"??HVector@@QEBA?AU0@H@Z"(ptr %0, ptr {{[^,]*}}sret
-  @cxx(`operator+`) @implementation
+  @unsafe @cxx(`operator+`) @implementation
   public func plus(_ k: Int32) -> Vector { return Vector(x: x + k) }
 
   // Vector Vector::operator-() const;
   // CHECK-SYSV-LABEL: define{{.*}} i32 @_ZNK6VectorngEv(ptr %0)
   // CHECK-WIN-LABEL: define{{.*}} @"??GVector@@QEBA?AU0@XZ"(ptr %0, ptr {{[^,]*}}sret
-  @cxx(`operator-`) @implementation
+  @unsafe @cxx(`operator-`) @implementation
   public func negated() -> Vector { return Vector(x: -x) }
 
   // Vector Vector::operator-(const Vector &other) const;
@@ -62,13 +62,13 @@ extension Vector {
   // int Vector::operator[](int i) const;
   // CHECK-SYSV-LABEL: define{{.*}} i32 @_ZNK6VectorixEi(ptr %0, i32 %1)
   // CHECK-WIN-LABEL: define{{.*}} i32 @"??AVector@@QEBAHH@Z"(ptr %0, i32 %1)
-  @cxx(`operator[]`) @implementation
+  @unsafe @cxx(`operator[]`) @implementation
   public func element(_ i: Int32) -> Int32 { return x + i }
 
   // int Vector::operator()(int i) const;
   // CHECK-SYSV-LABEL: define{{.*}} i32 @_ZNK6VectorclEi(ptr %0, i32 %1)
   // CHECK-WIN-LABEL: define{{.*}} i32 @"??RVector@@QEBAHH@Z"(ptr %0, i32 %1)
-  @cxx(`operator()`) @implementation
+  @unsafe @cxx(`operator()`) @implementation
   public func call(_ i: Int32) -> Int32 { return x * i }
 
   // Vector &Vector::operator++();
@@ -83,7 +83,7 @@ extension Vector {
   // Vector Vector::operator++(int);
   // CHECK-SYSV-LABEL: define{{.*}} i32 @_ZN6VectorppEi(ptr %0, i32 %1)
   // CHECK-WIN-LABEL: define{{.*}} @"??EVector@@QEAA?AU0@H@Z"(ptr %0, ptr {{[^,]*}}sret
-  @cxx(`operator++`) @implementation
+  @unsafe @cxx(`operator++`) @implementation
   public mutating func postIncrement(_: Int32) -> Vector {
     let old = self
     x += 1

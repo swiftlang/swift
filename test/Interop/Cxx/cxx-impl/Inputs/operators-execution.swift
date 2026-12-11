@@ -14,11 +14,11 @@ extension Vector {
   public func plus(_ other: borrowing Vector) -> Vector { return Vector(x: x + other.x) }
 
   // Vector Vector::operator+(int k) const;
-  @cxx(`operator+`) @implementation
+  @unsafe @cxx(`operator+`) @implementation
   public func plus(_ k: Int32) -> Vector { return Vector(x: x + k) }
 
   // Vector Vector::operator-() const;
-  @cxx(`operator-`) @implementation
+  @unsafe @cxx(`operator-`) @implementation
   public func negated() -> Vector { return Vector(x: -x) }
 
   // Vector Vector::operator-(const Vector &other) const;
@@ -33,11 +33,11 @@ extension Vector {
   }
 
   // int Vector::operator[](int i) const;
-  @cxx(`operator[]`) @implementation
+  @unsafe @cxx(`operator[]`) @implementation
   public func element(_ i: Int32) -> Int32 { return x + i }
 
   // int Vector::operator()(int i) const;
-  @cxx(`operator()`) @implementation
+  @unsafe @cxx(`operator()`) @implementation
   public func call(_ i: Int32) -> Int32 { return x * i }
 
   // Vector &Vector::operator++();
@@ -48,7 +48,7 @@ extension Vector {
   }
 
   // Vector Vector::operator++(int);
-  @cxx(`operator++`) @implementation
+  @unsafe @cxx(`operator++`) @implementation
   public mutating func postIncrement(_: Int32) -> Vector {
     let old = self
     x += 1
