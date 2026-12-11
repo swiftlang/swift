@@ -83,6 +83,18 @@ distributed actor DA {
   nonisolated lazy var a = 0 // expected-error {{'nonisolated' can not be applied to distributed actor stored properties}}
   @P nonisolated var b = 0 // expected-error {{'nonisolated' can not be applied to distributed actor stored properties}}
 
+  // Static storage is not per instance, so it exists on remote references too
+  nonisolated static let staticConstant: Int = 1
+  nonisolated(unsafe) static var staticVariable: Int = 1
+  nonisolated static var staticMutable: Int = 1
+  // expected-error@-1{{'nonisolated' cannot be applied to mutable stored properties}}
+  // expected-note@-2{{convert 'staticMutable' to a 'let' constant or consider declaring it 'nonisolated(unsafe)' if manually managing concurrency safety}}
+
+}
+
+func test_nonisolated_static_storage() {
+  _ = DA.staticConstant
+  _ = DA.staticVariable
 }
 
 nonisolated extension DA { // expected-note{{isolation inherited from this extension}}

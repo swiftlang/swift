@@ -9462,7 +9462,10 @@ void AttributeChecker::visitNonisolatedAttr(NonisolatedAttr *attr) {
         //
         // The synthesized "id" and "actorSystem" are the only exceptions,
         // because the implementation mirrors them.
-        if (nominal->isDistributedActor() &&
+        //
+        // Static storage is not part of the instance, so it exists regardless
+        // of whether a reference is local or remote.
+        if (nominal->isDistributedActor() && !var->isStatic() &&
             !var->isSpecialDistributedActorProperty()) {
           diagnoseAndRemoveAttr(attr,
                                 diag::nonisolated_distributed_actor_storage);
