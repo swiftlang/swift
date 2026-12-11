@@ -579,6 +579,10 @@ EXPERIMENTAL_FEATURE(ForeignReferenceTypeSubclassing, true)
 /// Enable C++ existential wrappers for Swift protocol types.
 EXPERIMENTAL_FEATURE(CxxExistentialInterop, false)
 
+/// Emit all initializers of imported Clang modules, as Clang does with
+/// -fmodules, including strong external variable definitions.
+EXPERIMENTAL_FEATURE(EmitAllClangModuleInitializers, true)
+
 /// `yielding borrow`/`yielding mutate` single-yield coroutine accessors
 // TODO: When this is turned on by default, take care of:
 // * "TODO" around line 8100 of lib/Parse/ParseDecl.cpp

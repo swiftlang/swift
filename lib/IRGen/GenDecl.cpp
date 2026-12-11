@@ -1203,6 +1203,9 @@ void IRGenerator::emitGlobalTopLevel(
     return;
   }
 
+  // Emit once per module (or per file without WMO), as C++ does per TU.
+  PrimaryIGM->emitClangModuleInitializers();
+
   // Generate order numbers for the functions in the SIL module that
   // correspond to definitions in the LLVM module.
   unsigned nextOrderNumber = 0;
