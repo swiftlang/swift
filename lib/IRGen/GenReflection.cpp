@@ -47,6 +47,8 @@
 #include "LoadableTypeInfo.h"
 #include "MetadataRequest.h"
 
+#include "llvm/ADT/StringExtras.h"
+
 using namespace swift;
 using namespace irgen;
 using namespace reflection;
@@ -1740,8 +1742,23 @@ llvm::Constant *IRGenModule::getAddrOfFieldName(StringRef Name) {
   } else {
     ReflName = Name;
   }
+
+  bool pool = TargetInfo.OutputObjectFormat == llvm::Triple::MachO &&
+              Context.LangOpts.hasFeature(Feature::PoolReflectionNames);
+  std::string symbol;
+  if (pool) {
+    // Coalesce exact matches without changing the section type, so objects
+    // compiled with and without pooling can share a reflection section.
+    symbol = "swift.reflstr." + llvm::toHex(ReflName);
+    if (auto *existing = Module.getNamedGlobal(symbol)) {
+      entry = {existing, existing};
+      return entry.second;
+    }
+  }
   entry = createStringConstant(ReflName, /*willBeRelativelyAddressed*/ true,
-                               getReflectionStringsSectionName());
+                               getReflectionStringsSectionName(), symbol);
+  if (pool)
+    ApplyIRLinkage(IRLinkage::InternalLinkOnceODR).to(entry.first);
   disableAddressSanitizer(*this, entry.first);
   return entry.second;
 }
