@@ -34,6 +34,7 @@ Or upgrade all warnings except deprecated declaration to errors:
 - <doc:implementation-only-deprecated>
 - <doc:dynamic-exclusivity>
 - <doc:embedded-restrictions>
+- <doc:non-embedded-module-skipped>
 - <doc:existential-type>
 - <doc:explicit-sendable-annotations>
 - <doc:preconcurrency-import>
@@ -92,6 +93,7 @@ Or upgrade all warnings except deprecated declaration to errors:
 - <doc:implementation-only-deprecated>
 - <doc:dynamic-exclusivity>
 - <doc:embedded-restrictions>
+- <doc:non-embedded-module-skipped>
 - <doc:existential-type>
 - <doc:explicit-sendable-annotations>
 - <doc:preconcurrency-import>
