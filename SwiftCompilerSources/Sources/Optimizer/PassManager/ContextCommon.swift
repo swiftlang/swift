@@ -244,6 +244,15 @@ extension MutatingContext {
   }
 }
 
+extension PartialApplyInst {
+  /// The convert_escape_to_noescape that ClosureLifetimeFixup would use to promote this closure to
+  /// partial_apply [on_stack] given the current SIL, or nil. Prior to ClosureLifetimeFixup, this identifies a
+  /// non-escaping closure.
+  var nonEscapingClosureConversion: ConvertEscapeToNoEscapeInst? {
+    BridgedPassContext.getNonEscapingClosureConversion(bridged).instruction as! ConvertEscapeToNoEscapeInst?
+  }
+}
+
 extension Instruction {
   var arraySemanticsCallKind: ArrayCallKind {
     return BridgedPassContext.getArraySemanticsCallKind(self.bridged)
