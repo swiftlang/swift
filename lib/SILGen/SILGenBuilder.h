@@ -76,6 +76,12 @@ public:
   getSILDebugLocation(SILLocation Loc,
                       bool ForMetaInstruction = false) override;
 
+  /// Create a debug_value within SILGen. An op_deref will automatically be
+  /// added for address types. Returns null for non-argument variables with no
+  /// location.
+  DebugValueInst *emitDebugDescription(SILLocation Loc, SILValue src,
+                                       SILDebugVariable Var);
+
   using SILBuilder::createInitExistentialValue;
   ManagedValue
   createInitExistentialValue(SILLocation loc, SILType existentialType,
@@ -594,6 +600,10 @@ public:
 
   using SILBuilder::createUncheckedOwnership;
   ManagedValue createUncheckedOwnership(SILLocation loc, ManagedValue base);
+
+private:
+  // In SILGen, emitDebugDescription must be used instead.
+  using SILBuilder::createDebugValue;
 };
 
 } // namespace Lowering

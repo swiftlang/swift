@@ -1125,16 +1125,6 @@ public:
     return insert(new (getModule()) DebugStepInst(getSILDebugLocation(Loc)));
   }
 
-  /// Create a debug_value according to the type of \p src
-  DebugValueInst *emitDebugDescription(SILLocation Loc, SILValue src,
-                                       SILDebugVariable Var) {
-    if (src->getType().isAddress()) {
-      Var.DIExpr.prependElements(
-        {SILDIExprElement::createOperator(SILDIExprOperator::Dereference)});
-    }
-    return createDebugValue(Loc, src, Var);
-  }
-
   SpecifyTestInst *createSpecifyTestInst(SILLocation Loc,
                                          StringRef ArgumentsSpecification) {
     return insert(SpecifyTestInst::create(getSILDebugLocation(Loc),

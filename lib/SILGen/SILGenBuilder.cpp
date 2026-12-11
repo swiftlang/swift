@@ -64,6 +64,16 @@ SILDebugLocation SILGenBuilder::getSILDebugLocation(SILLocation Loc,
 //                             SILValue APIs
 //===----------------------------------------------------------------------===//
 
+DebugValueInst *SILGenBuilder::emitDebugDescription(SILLocation Loc,
+                                                    SILValue src,
+                                                    SILDebugVariable Var) {
+  if (src->getType().isAddress()) {
+    Var.DIExpr.prependElements(
+        {SILDIExprElement::createOperator(SILDIExprOperator::Dereference)});
+  }
+  return createDebugValue(Loc, src, Var);
+}
+
 PartialApplyInst *SILGenBuilder::createPartialApply(
     SILLocation Loc, SILValue Fn, SubstitutionMap Subs, ArrayRef<SILValue> Args,
     ParameterConvention CalleeConvention,
