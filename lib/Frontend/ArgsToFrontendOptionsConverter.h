@@ -73,6 +73,16 @@ public:
   bool convert(
       SmallVectorImpl<std::unique_ptr<llvm::MemoryBuffer>> *buffers);
 
+  /// Computes the inputs and outputs of the frontend invocation for \p Args,
+  /// as convert() does, without the other frontend options.
+  ///
+  /// This is for the compilation cache key, which depends on the outputs each
+  /// input produces.
+  static std::optional<FrontendInputsAndOutputs>
+  computeInputsAndOutputs(DiagnosticEngine &Diags,
+                          const llvm::opt::ArgList &Args,
+                          llvm::vfs::FileSystem &FS);
+
   static FrontendOptions::ActionType
   determineRequestedAction(const llvm::opt::ArgList &);
 };
