@@ -766,6 +766,9 @@ EXPERIMENTAL_FEATURE_EXCLUDED_FROM_MODULE_INTERFACE(NewMoveChecker, true)
 /// declarations.
 EXPERIMENTAL_FEATURE(ObjCAttrAllowsCArrays, true)
 
+/// Allow 'nonisolated' and 'nonisolated(nonsending)' on distributed functions.
+EXPERIMENTAL_FEATURE(NonisolatedDistributedFunctions, true)
+
 #undef EXPERIMENTAL_FEATURE_EXCLUDED_FROM_MODULE_INTERFACE
 #undef EXPERIMENTAL_FEATURE
 #undef UPCOMING_FEATURE

@@ -2,6 +2,7 @@
 // RUN: %target-swift-frontend-emit-module -emit-module-path %t/FakeDistributedActorSystems.swiftmodule -module-name FakeDistributedActorSystems -target %target-swift-6.0-abi-triple %S/../Inputs/FakeDistributedActorSystems.swift
 // RUN: %target-swift-frontend-emit-module -emit-module-path %t/FakeNonsendingActorSystems.swiftmodule -module-name FakeNonsendingActorSystems -target %target-swift-6.0-abi-triple -I %t %S/../Inputs/FakeNonsendingActorSystems.swift
 // RUN: %target-swift-emit-silgen %s -target %target-swift-6.0-abi-triple -plugin-path %swift-plugin-dir -I %t | %FileCheck %s
+// RUN: %if swift_feature_NonisolatedDistributedFunctions %{ %target-swift-emit-silgen %s -target %target-swift-6.0-abi-triple -plugin-path %swift-plugin-dir -I %t -enable-experimental-feature NonisolatedDistributedFunctions -D NONISOLATED_DISTRIBUTED_FUNCTIONS | %FileCheck %s --check-prefixes=CHECK,NONISOLATED %}
 // REQUIRES: swift_swift_parser
 // REQUIRES: concurrency
 // REQUIRES: distributed
@@ -147,3 +148,18 @@ distributed actor GenericWorker<ActorSystem>
   distributed func greet() -> String { "hi" } // uses 'remoteCall'
   distributed func ping() {}                  // uses 'remoteCallVoid'
 }
+
+#if NONISOLATED_DISTRIBUTED_FUNCTIONS
+// A `nonisolated(nonsending)` distributed func gets a `@caller_isolated` thunk
+// even with a hopping system, so that the thunk's local branch runs the function
+// on the caller's isolation. A `@concurrent` one keeps the `@concurrent` thunk.
+//
+// NONISOLATED-DAG: sil hidden [thunk] [distributed] {{.*}}@$s{{.*}}9StatelessC4echoSSyYaKFTE : $@convention(method) @caller_isolated @async (@sil_isolated @sil_implicit_leading_param @guaranteed Builtin.ImplicitActor, @guaranteed Stateless) -> (@owned String, @error any Error)
+// NONISOLATED-DAG: sil hidden [thunk] [distributed] {{.*}}@$s{{.*}}9StatelessC14concurrentEchoSSyYaKFTE : $@convention(method) @async (@guaranteed Stateless) -> (@owned String, @error any Error)
+distributed actor Stateless {
+  typealias ActorSystem = FakeActorSystem
+
+  nonisolated(nonsending) distributed func echo() async -> String { "nonsending" }
+  @concurrent distributed func concurrentEcho() async -> String { "concurrent" }
+}
+#endif
