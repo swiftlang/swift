@@ -51,6 +51,7 @@ extension Greeter {
   }
 }
 
+// A distributed func does not inherit 'nonisolated' from its extension.
 nonisolated extension Greeter {
   distributed func echoInNonisolatedExtension(name: String) -> String {
     return "Echo: \(name) (impl on: \(self.id))"

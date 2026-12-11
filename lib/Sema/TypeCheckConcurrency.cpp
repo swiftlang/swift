@@ -7232,7 +7232,15 @@ static InferredActorIsolation computeActorIsolation(Evaluator &evaluator,
     // If the declaration is in an extension that has isolation use that.
     if (auto ext = dyn_cast<ExtensionDecl>(value->getDeclContext())) {
       auto extIsolation = getInferredActorIsolation(ext);
-      if (!extIsolation.isolation.isUnspecified()) {
+      // A distributed member must stay isolated to its actor so calls on a
+      // potentially remote actor go through the distributed thunk, so it does
+      // not inherit 'nonisolated' from its extension.
+      bool ignoreNonisolatedExtension =
+          value->getAttrs().hasAttribute<DistributedActorAttr>() &&
+          (extIsolation.isolation.isNonisolatedOrConcurrent() ||
+           extIsolation.isolation.isNonisolatedNonsending());
+      if (!extIsolation.isolation.isUnspecified() &&
+          !ignoreNonisolatedExtension) {
         return {inferredIsolation(extIsolation.isolation, onlyGlobal),
                 extIsolation.source};
       }

@@ -58,6 +58,11 @@ distributed actor DA {
 
 }
 
+// A distributed member does not inherit 'nonisolated' from its extension.
+nonisolated extension DA {
+  distributed func inferredNonisolatedFunc() async {}
+}
+
 func invalidIsolatedCall<DA: DistributedActor> (
   to actor: DA,
   queue: AsyncStream<@Sendable (isolated DA) async -> Void>
