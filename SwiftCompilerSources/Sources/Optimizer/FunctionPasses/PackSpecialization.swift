@@ -291,7 +291,9 @@ private struct CallSiteSpecializer {
 
       self.apply.uses.replaceAll(with: specializedApply, self.context)
 
-    } else if !specializedApply.type.isTuple {
+    } else if specializedApply.functionConvention.directSILResultCount == 1 {
+      // Check the number of direct results rather than whether the result
+      // type is a tuple: the single direct result may itself be a tuple.
       assert(
         self.apply.type.isVoid,
         "Pack specialized function has fewer direct return values than original function.")
