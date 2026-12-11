@@ -274,6 +274,14 @@ SequenceTypeTests.test("enumerated()/Sequence") {
   }
 }
 
+SequenceTypeTests.test("enumerated()/underestimatedCount") {
+  let base = MinimalSequence(elements: [1, 2, 3, 4], underestimatedCount: .half)
+  let enumerated = base.enumerated()
+
+  expectEqual(2, enumerated.underestimatedCount)
+  expectEqual(0, base.timesMakeIteratorCalled.value)
+}
+
 SequenceTypeTests.test("enumerated()/Collection") {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
