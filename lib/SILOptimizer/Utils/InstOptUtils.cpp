@@ -1334,6 +1334,7 @@ static bool hasLexicalMove(SingleValueInstruction *value) {
       if (mvi->isLexical() || hasLexicalMove(mvi))
         return true;
     } else if (isa<ConvertFunctionInst>(user) ||
+               isa<ConvertEscapeToNoEscapeInst>(user) ||
                (isa<MarkDependenceInst>(user) &&
                 use->getOperandNumber() == MarkDependenceInst::Dependent)) {
       if (hasLexicalMove(cast<SingleValueInstruction>(user)))
@@ -1376,6 +1377,7 @@ collectUsesOfConsumedClosure(SingleValueInstruction *value,
       if (!allowDestroys)
         return false;
     } else if (isa<MoveValueInst>(user) || isa<ConvertFunctionInst>(user) ||
+               isa<ConvertEscapeToNoEscapeInst>(user) ||
                (isa<MarkDependenceInst>(user) &&
                 use->getOperandNumber() == MarkDependenceInst::Dependent)) {
       if (!collectUsesOfConsumedClosure(cast<SingleValueInstruction>(user),

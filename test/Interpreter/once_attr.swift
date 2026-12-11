@@ -1135,5 +1135,41 @@ testCheckAndForward(false, Resource("check and forward"))
 // CHECK-NEXT: Resource(check and forward) deinit
 // CHECK-NEXT: called
 
+// An exactly-once closure that the modify accessor of a generic subscript calls
+// before it decides whether to use the result. The closure is wrapped in a
+// re-abstraction thunk, whose call is combined once the accessor is inlined.
+
+struct ExactlyOnceReplacingWrapper<Value> {
+  var value: Value
+
+  subscript(replacingIf condition: Bool, with newValue: @once () -> Value) -> Value {
+    get {
+      let replacement = newValue()
+      return condition ? replacement : value
+    }
+    _modify {
+      let replacement = newValue()
+      if condition {
+        value = replacement
+      }
+      yield &value
+    }
+  }
+}
+
+@inline(never)
+func testModifyReplacingIf(_ condition: Bool, _ resource: consuming Resource) -> Int {
+  var wrapper = ExactlyOnceReplacingWrapper(value: 1)
+  wrapper[replacingIf: condition, with: { _ = consume resource; return 10 }] += 1
+  return wrapper.value
+}
+
+print(testModifyReplacingIf(true, Resource("modify replaced")))
+// CHECK-NEXT: Resource(modify replaced) deinit
+// CHECK-NEXT: 11
+print(testModifyReplacingIf(false, Resource("modify kept")))
+// CHECK-NEXT: Resource(modify kept) deinit
+// CHECK-NEXT: 2
+
 print("done")
 // CHECK-NEXT: done

@@ -1436,5 +1436,39 @@ func testCheckAndForward(_ fail: Bool, _ tag: String) {
 // CHECK-NEXT: Resource(check and forward) deinit
 testCheckAndForward(false, "check and forward")
 
+// An at-most-once closure that the modify accessor of a generic subscript calls
+// on one path and drops on the other. The closure is wrapped in a
+// re-abstraction thunk, whose call is combined once the accessor is inlined.
+
+struct AtMostOnceReplacingWrapper<Value> {
+  var value: Value
+
+  subscript(replacingIf condition: Bool, with newValue: @callable(once) () -> Value) -> Value {
+    get { value }
+    _modify {
+      if condition {
+        value = newValue()
+      }
+      yield &value
+    }
+  }
+}
+
+@inline(never)
+func testModifyReplacingIf(_ condition: Bool, _ tag: String) -> Int {
+  var wrapper = AtMostOnceReplacingWrapper(value: 1)
+  let r = Resource(tag)
+  wrapper[replacingIf: condition, with: { r.use(); return 10 }] += 1
+  return wrapper.value
+}
+
+// CHECK-NEXT: Resource(modify replaced) used
+// CHECK-NEXT: Resource(modify replaced) deinit
+// CHECK-NEXT: 11
+print(testModifyReplacingIf(true, "modify replaced"))
+// CHECK-NEXT: Resource(modify kept) deinit
+// CHECK-NEXT: 2
+print(testModifyReplacingIf(false, "modify kept"))
+
 print("done")
 // CHECK-NEXT: done
