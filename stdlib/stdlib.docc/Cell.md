@@ -1,10 +1,9 @@
 # ``/Swift/Cell``
-
 @Metadata {
     @DocumentationExtension(mergeBehavior: override)
 }
 
-A stored value that you can read and modify through a shared reference, even when other code might alias its memory.
+A stored value that Swift code can read but not modify, because code outside Swift might change its memory.
 
 ## Topics
 
@@ -15,7 +14,5 @@ A stored value that you can read and modify through a shared reference, even whe
 ### Accessing Cell Contents
 
 - ``value``
-- ``set(_:)``
-- ``replace(with:)``
-- ``withUnsafeMutablePointer(_:)``
+- ``withUnsafePointer(_:)``
 
