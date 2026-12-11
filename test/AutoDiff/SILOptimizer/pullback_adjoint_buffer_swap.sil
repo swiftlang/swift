@@ -1,0 +1,254 @@
+// RUN: %target-sil-opt -differentiation -sil-verify-all -sil-print-types %s | %FileCheck %s
+
+// Derived from test/AutoDiff/validation-test/pullback_adjoint_buffer_swap.swift.
+
+sil_stage raw
+
+import Builtin
+import Swift
+import _Differentiation
+
+sil_differentiability_witness hidden [reverse] [parameters 0 1] [results 0 1] <T where T : AdditiveArithmetic, T : Differentiable> @$s4main12applyOrResetySfxz_S3fKYjrXEts18AdditiveArithmeticRz16_Differentiation14DifferentiableRzlF : $@convention(thin) <T where T : AdditiveArithmetic, T : Differentiable> (@inout T, Float, @guaranteed @differentiable(reverse) @noescape @callee_guaranteed (Float) -> (Float, @error any Error)) -> Float {
+}
+
+// applyOrReset<A>(_:_:_:)
+sil hidden [ossa] @$s4main12applyOrResetySfxz_S3fKYjrXEts18AdditiveArithmeticRz16_Differentiation14DifferentiableRzlF : $@convention(thin) <T where T : AdditiveArithmetic, T : Differentiable> (@inout T, Float, @guaranteed @differentiable(reverse) @noescape @callee_guaranteed (Float) -> (Float, @error any Error)) -> Float {
+bb0(%0 : $*T, %1 : $Float, %2 : @guaranteed $@differentiable(reverse) @noescape @callee_guaranteed (Float) -> (Float, @error any Error)):
+  %6 = copy_value %2 : $@differentiable(reverse) @noescape @callee_guaranteed (Float) -> (Float, @error any Error)
+  try_apply %6(%1) : $@differentiable(reverse) @noescape @callee_guaranteed (Float) -> (Float, @error any Error), normal bb1, error bb3
+
+bb1(%8 : $Float):
+  destroy_value %6 : $@differentiable(reverse) @noescape @callee_guaranteed (Float) -> (Float, @error any Error)
+  br bb2(%8 : $Float)
+
+bb2(%11 : $Float):
+  return %11 : $Float
+
+bb3(%13 : @owned $any Error):
+  destroy_value %6 : $@differentiable(reverse) @noescape @callee_guaranteed (Float) -> (Float, @error any Error)
+  %15 = metatype $@thick T.Type
+  %16 = alloc_stack $T
+  %17 = witness_method $T, #AdditiveArithmetic.zero!getter : <Self where Self : AdditiveArithmetic> (Self.Type) -> () -> Self : $@convention(witness_method: AdditiveArithmetic) <τ_0_0 where τ_0_0 : AdditiveArithmetic> (@thick τ_0_0.Type) -> @out τ_0_0
+  %18 = apply %17<T>(%16, %15) : $@convention(witness_method: AdditiveArithmetic) <τ_0_0 where τ_0_0 : AdditiveArithmetic> (@thick τ_0_0.Type) -> @out τ_0_0
+  %19 = begin_access [modify] [static] %0 : $*T
+  copy_addr [take] %16 to %19 : $*T
+  end_access %19 : $*T
+  dealloc_stack %16 : $*T
+  destroy_value %13 : $any Error
+  br bb2(%1 : $Float)
+}
+
+// pullback of applyOrReset
+// CHECK-LABEL: sil private [ossa] @$s4main12applyOrResetySfxz_S3fKYjrXEts18AdditiveArithmeticRz16_Differentiation14DifferentiableRzlFsACRzAdERzlTJpSSUpSSr :
+// CHECK:       bb0(%[[#]] : $Float, %[[#SEED:]] : $*τ_0_0.TangentVector, %[[#PRED:]] : @owned $_AD__$s4main12applyOrResetySfxz_S3fKYjrXEts18AdditiveArithmeticRz16_Differentiation14DifferentiableRzlF_bb2__Pred__src_0_1_wrt_0_1_s18AdditiveArithmeticRz16_Differentiation14DifferentiableRzl<τ_0_0>):
+// CHECK:         copy_addr %[[#SEED]] to %[[#ERROR:]] : $*τ_0_0.TangentVector
+// CHECK:         copy_addr %[[#SEED]] to %[[#NORMAL:]] : $*τ_0_0.TangentVector
+// CHECK:         switch_enum %[[#PRED]] : $_AD__$s4main12applyOrResetySfxz_S3fKYjrXEts18AdditiveArithmeticRz16_Differentiation14DifferentiableRzlF_bb2__Pred__src_0_1_wrt_0_1_s18AdditiveArithmeticRz16_Differentiation14DifferentiableRzl<τ_0_0>,
+// CHECK-SAME:    case #_AD__$s4main12applyOrResetySfxz_S3fKYjrXEts18AdditiveArithmeticRz16_Differentiation14DifferentiableRzlF_bb2__Pred__src_0_1_wrt_0_1_s18AdditiveArithmeticRz16_Differentiation14DifferentiableRzl.bb3!enumelt: bb[[#]],
+// CHECK-SAME:    case #_AD__$s4main12applyOrResetySfxz_S3fKYjrXEts18AdditiveArithmeticRz16_Differentiation14DifferentiableRzlF_bb2__Pred__src_0_1_wrt_0_1_s18AdditiveArithmeticRz16_Differentiation14DifferentiableRzl.bb1!enumelt: bb[[#]]
+
+// CHECK-NOT:     copy_addr %[[#ERROR]] to %[[#]] : $*τ_0_0.TangentVector
+// CHECK:         switch_enum %[[#]] : $_AD__$s4main12applyOrResetySfxz_S3fKYjrXEts18AdditiveArithmeticRz16_Differentiation14DifferentiableRzlF_bb3__Pred__src_0_1_wrt_0_1_s18AdditiveArithmeticRz16_Differentiation14DifferentiableRzl<τ_0_0>,
+// CHECK-SAME:    case #_AD__$s4main12applyOrResetySfxz_S3fKYjrXEts18AdditiveArithmeticRz16_Differentiation14DifferentiableRzlF_bb3__Pred__src_0_1_wrt_0_1_s18AdditiveArithmeticRz16_Differentiation14DifferentiableRzl.bb0!enumelt: bb[[#ERROR_EDGE:]]
+// CHECK-NOT:     copy_addr %[[#NORMAL]] to %[[#]] : $*τ_0_0.TangentVector
+// CHECK:         switch_enum %[[#]] : $_AD__$s4main12applyOrResetySfxz_S3fKYjrXEts18AdditiveArithmeticRz16_Differentiation14DifferentiableRzlF_bb1__Pred__src_0_1_wrt_0_1_s18AdditiveArithmeticRz16_Differentiation14DifferentiableRzl<τ_0_0>,
+// CHECK-SAME:    case #_AD__$s4main12applyOrResetySfxz_S3fKYjrXEts18AdditiveArithmeticRz16_Differentiation14DifferentiableRzlF_bb1__Pred__src_0_1_wrt_0_1_s18AdditiveArithmeticRz16_Differentiation14DifferentiableRzl.bb0!enumelt: bb[[#NORMAL_EDGE:]]
+// CHECK:       bb[[#NORMAL_EDGE]](
+// CHECK-NEXT:    %[[#TMP:]] = alloc_stack $τ_0_0.TangentVector
+// CHECK-NEXT:    copy_addr [take] %[[#NORMAL]] to [init] %[[#TMP]] : $*τ_0_0.TangentVector
+// CHECK-NEXT:    copy_addr [take] %[[#ENTRY:]] to [init] %[[#NORMAL]] : $*τ_0_0.TangentVector
+// CHECK-NEXT:    copy_addr [take] %[[#TMP]] to [init] %[[#ENTRY]] : $*τ_0_0.TangentVector
+// CHECK:       bb[[#ERROR_EDGE]](
+// CHECK-NEXT:    %[[#TMP:]] = alloc_stack $τ_0_0.TangentVector
+// CHECK-NEXT:    copy_addr [take] %[[#ERROR]] to [init] %[[#TMP]] : $*τ_0_0.TangentVector
+// CHECK-NEXT:    copy_addr [take] %[[#ENTRY]] to [init] %[[#ERROR]] : $*τ_0_0.TangentVector
+// CHECK-NEXT:    copy_addr [take] %[[#TMP]] to [init] %[[#ENTRY]] : $*τ_0_0.TangentVector
+
+// CHECK:         copy_addr [take] %[[#ENTRY]] to %[[#SEED]] : $*τ_0_0.TangentVector
+// CHECK:       } // end sil function '$s4main12applyOrResetySfxz_S3fKYjrXEts18AdditiveArithmeticRz16_Differentiation14DifferentiableRzlFsACRzAdERzlTJpSSUpSSr'
+
+sil_differentiability_witness hidden [reverse] [parameters 0 1] [results 0 1] @$s4main8exchange__2ifySaySfGz_ADzSbtF : $@convention(thin) (@inout Array<Float>, @inout Array<Float>, Bool) -> () {
+}
+
+// exchange(_:_:if:)
+sil hidden [ossa] @$s4main8exchange__2ifySaySfGz_ADzSbtF : $@convention(thin) (@inout Array<Float>, @inout Array<Float>, Bool) -> () {
+bb0(%0 : $*Array<Float>, %1 : $*Array<Float>, %2 : $Bool):
+  %6 = struct_extract %2 : $Bool, #Bool._value
+  cond_br %6, bb1, bb2
+
+bb1:
+  %8 = begin_access [read] [static] %1 : $*Array<Float>
+  %9 = load [copy] %8 : $*Array<Float>
+  end_access %8 : $*Array<Float>
+  %11 = begin_access [read] [static] %0 : $*Array<Float>
+  %12 = load [copy] %11 : $*Array<Float>
+  end_access %11 : $*Array<Float>
+  %14 = begin_access [modify] [static] %0 : $*Array<Float>
+  store %9 to [assign] %14 : $*Array<Float>
+  end_access %14 : $*Array<Float>
+  %17 = begin_access [modify] [static] %1 : $*Array<Float>
+  store %12 to [assign] %17 : $*Array<Float>
+  end_access %17 : $*Array<Float>
+  br bb3
+
+bb2:
+  br bb3
+
+bb3:
+  %22 = tuple ()
+  return %22 : $()
+}
+
+// pullback of exchange
+// Negative test for !isa<AllocStackInst>(adjBuf). Both seeds are caller-owned.
+// CHECK-LABEL: sil private [ossa] @$s4main8exchange__2ifySaySfGz_ADzSbtFTJpSSUpSSr :
+// CHECK:       bb0(%[[#LEFT:]] : $*Array<Float>.DifferentiableView, %[[#RIGHT:]] : $*Array<Float>.DifferentiableView, %[[#]] : $_AD__$s4main8exchange__2ifySaySfGz_ADzSbtF_bb3__Pred__src_0_1_wrt_0_1):
+// CHECK-NOT:     copy_addr [take] %[[#LEFT]] to
+// CHECK-NOT:     copy_addr [take] %[[#RIGHT]] to
+// CHECK:       } // end sil function '$s4main8exchange__2ifySaySfGz_ADzSbtFTJpSSUpSSr'
+
+sil_differentiability_witness hidden [reverse] [parameters 0] [results 0] @$s4main7sumLoopySfSaySaySfGGF : $@convention(thin) (@guaranteed Array<Array<Float>>) -> Float {
+}
+
+// sumLoop(_:)
+sil hidden [ossa] @$s4main7sumLoopySfSaySaySfGGF : $@convention(thin) (@guaranteed Array<Array<Float>>) -> Float {
+bb0(%0 : @guaranteed $Array<Array<Float>>):
+  %1 = alloc_stack [var_decl] $Float, var, name "sum"
+  %2 = float_literal $Builtin.FPIEEE32, 0x0
+  %3 = struct $Float (%2 : $Builtin.FPIEEE32)
+  store %3 to [trivial] %1 : $*Float
+  %5 = metatype $@thin Int.Type
+  %6 = function_ref @$sSi22_builtinIntegerLiteralSiBI_tcfC : $@convention(method) (Builtin.IntLiteral, @thin Int.Type) -> Int
+  %7 = integer_literal $Builtin.IntLiteral, 0
+  %8 = apply %6(%7, %5) : $@convention(method) (Builtin.IntLiteral, @thin Int.Type) -> Int
+  %9 = integer_literal $Builtin.IntLiteral, 1
+  %10 = apply %6(%9, %5) : $@convention(method) (Builtin.IntLiteral, @thin Int.Type) -> Int
+  %11 = alloc_stack $Int
+  store %8 to [trivial] %11 : $*Int
+  br bb1
+
+bb1:
+  %14 = load [trivial] %11 : $*Int
+  %15 = function_ref @$sSa5countSivg : $@convention(method) <τ_0_0> (@guaranteed Array<τ_0_0>) -> Int
+  %16 = apply %15<Array<Float>>(%0) : $@convention(method) <τ_0_0> (@guaranteed Array<τ_0_0>) -> Int
+  %17 = function_ref @$sSi1loiySbSi_SitFZ : $@convention(method) (Int, Int, @thin Int.Type) -> Bool
+  %18 = apply %17(%14, %16, %5) : $@convention(method) (Int, Int, @thin Int.Type) -> Bool
+  %19 = struct_extract %18 : $Bool, #Bool._value
+  cond_br %19, bb2, bb5
+
+bb2:
+  %21 = alloc_stack $Array<Float>
+  %22 = function_ref @$sSayxSicig : $@convention(method) <τ_0_0> (Int, @guaranteed Array<τ_0_0>) -> @out τ_0_0
+  %23 = apply %22<Array<Float>>(%21, %14, %0) : $@convention(method) <τ_0_0> (Int, @guaranteed Array<τ_0_0>) -> @out τ_0_0
+  %24 = function_ref @$sSi2peoiyySiz_SitFZ : $@convention(method) (@inout Int, Int, @thin Int.Type) -> ()
+  %25 = apply %24(%11, %10, %5) : $@convention(method) (@inout Int, Int, @thin Int.Type) -> ()
+  %26 = load [take] %21 : $*Array<Float>
+  dealloc_stack %21 : $*Array<Float>
+  %28 = apply %15<Float>(%26) : $@convention(method) <τ_0_0> (@guaranteed Array<τ_0_0>) -> Int
+  %29 = apply %17(%28, %10, %5) : $@convention(method) (Int, Int, @thin Int.Type) -> Bool
+  %30 = struct_extract %29 : $Bool, #Bool._value
+  cond_br %30, bb3, bb4
+
+bb3:
+  destroy_value %26 : $Array<Float>
+  br bb1
+
+bb4:
+  %34 = alloc_stack $Float
+  %35 = apply %22<Float>(%34, %8, %26) : $@convention(method) <τ_0_0> (Int, @guaranteed Array<τ_0_0>) -> @out τ_0_0
+  %36 = load [trivial] %34 : $*Float
+  dealloc_stack %34 : $*Float
+  %38 = metatype $@thin Float.Type
+  %39 = function_ref @$sSf2peoiyySfz_SftFZ : $@convention(method) (@inout Float, Float, @thin Float.Type) -> ()
+  %40 = apply %39(%1, %36, %38) : $@convention(method) (@inout Float, Float, @thin Float.Type) -> ()
+  destroy_value %26 : $Array<Float>
+  br bb1
+
+bb5:
+  %43 = load [trivial] %1 : $*Float
+  dealloc_stack %11 : $*Int
+  dealloc_stack %1 : $*Float
+  return %43 : $Float
+}
+
+// pullback of sumLoop
+// Negative test for !domInfo->dominates(activeValue->getParentBlock(), origBB).
+// The row buffer is defined in the loop body and does not dominate the header.
+// CHECK-LABEL: sil private [ossa] @$s4main7sumLoopySfSaySaySfGGFTJpSpSr :
+// CHECK:         copy_addr %[[#]] to %[[#SUM:]] : $*Float
+// CHECK:       bb[[#]](%[[#]] : @owned $Array<Array<Float>.DifferentiableView>.DifferentiableView, %[[#]] : $(predecessor: _AD__$s4main7sumLoopySfSaySaySfGGF_bb1__Pred__src_0_wrt_0)):
+// CHECK:         copy_addr %[[#SUM]] to %[[#]] : $*Float
+// CHECK:         copy_addr %[[#ROW:]] to %[[#]] : $*Array<Float>.DifferentiableView
+// CHECK:         copy_addr %[[#SUM]] to %[[#]] : $*Float
+// CHECK:         copy_addr %[[#ROW]] to %[[#]] : $*Array<Float>.DifferentiableView
+// CHECK:         switch_enum %[[#]] : $_AD__$s4main7sumLoopySfSaySaySfGGF_bb1__Pred__src_0_wrt_0,
+// CHECK-SAME:    case #_AD__$s4main7sumLoopySfSaySaySfGGF_bb1__Pred__src_0_wrt_0.bb4!enumelt: bb[[#]],
+// CHECK-SAME:    case #_AD__$s4main7sumLoopySfSaySaySfGGF_bb1__Pred__src_0_wrt_0.bb3!enumelt: bb[[#]],
+// CHECK-SAME:    case #_AD__$s4main7sumLoopySfSaySaySfGGF_bb1__Pred__src_0_wrt_0.bb0!enumelt: bb[[#]]
+// CHECK:       } // end sil function '$s4main7sumLoopySfSaySaySfGGFTJpSpSr'
+
+sil_differentiability_witness hidden [reverse] [parameters 0] [results 0] @$s4main6paddedySaySfGACF : $@convention(thin) (@guaranteed Array<Float>) -> @owned Array<Float> {
+}
+
+// padded(_:)
+sil hidden [ossa] @$s4main6paddedySaySfGACF : $@convention(thin) (@guaranteed Array<Float>) -> @owned Array<Float> {
+bb0(%0 : @guaranteed $Array<Float>):
+  %1 = alloc_stack [var_decl] $Array<Float>, var, name "result"
+  %2 = copy_value %0 : $Array<Float>
+  store %2 to [init] %1 : $*Array<Float>
+  %4 = integer_literal $Builtin.Word, 0
+  %5 = integer_literal $Builtin.Word, 1
+  %6 = integer_literal $Builtin.Word, 2
+  br bb1(%4 : $Builtin.Word)
+
+bb1(%8 : $Builtin.Word):
+  %9 = builtin "cmp_ult_Word"(%8 : $Builtin.Word, %6 : $Builtin.Word) : $Builtin.Int1
+  cond_br %9, bb2, bb3
+
+bb2:
+  %11 = float_literal $Builtin.FPIEEE32, 0x0
+  %12 = struct $Float (%11 : $Builtin.FPIEEE32)
+  %13 = alloc_stack $Float
+  store %12 to [trivial] %13 : $*Float
+  %15 = begin_access [modify] [static] %1 : $*Array<Float>
+  %16 = function_ref @$sSa6appendyyxnF : $@convention(method) <τ_0_0> (@in τ_0_0, @inout Array<τ_0_0>) -> ()
+  %17 = apply %16<Float>(%13, %15) : $@convention(method) <τ_0_0> (@in τ_0_0, @inout Array<τ_0_0>) -> ()
+  end_access %15 : $*Array<Float>
+  dealloc_stack %13 : $*Float
+  %20 = builtin "add_Word"(%8 : $Builtin.Word, %5 : $Builtin.Word) : $Builtin.Word
+  br bb1(%20 : $Builtin.Word)
+
+bb3:
+  %22 = load [take] %1 : $*Array<Float>
+  dealloc_stack %1 : $*Array<Float>
+  return %22 : $Array<Float>
+}
+
+// pullback of padded
+// CHECK-LABEL: sil private [ossa] @$s4main6paddedySaySfGACFTJpSpSr :
+// CHECK-NOT:     copy_addr %[[#]] to %[[#]] : $*Array<Float>.DifferentiableView
+// CHECK:         switch_enum %[[#]] : $_AD__$s4main6paddedySaySfGACF_bb1__Pred__src_0_wrt_0,
+// CHECK-SAME:    case #_AD__$s4main6paddedySaySfGACF_bb1__Pred__src_0_wrt_0.bb2!enumelt: bb[[#EDGE:]],
+// CHECK-SAME:    case #_AD__$s4main6paddedySaySfGACF_bb1__Pred__src_0_wrt_0.bb0!enumelt: bb[[#]]
+// CHECK:       bb[[#EDGE]](%[[#]] : $Builtin.RawPointer):
+// CHECK:         copy_addr [take] %[[#HEADER:]] to [init] %[[#TMP:]] : $*[[TANGENT:Array<Float>\.DifferentiableView]]
+// CHECK-NEXT:    copy_addr [take] %[[#BODY:]] to [init] %[[#HEADER]] : $*[[TANGENT]]
+// CHECK-NEXT:    copy_addr [take] %[[#TMP]] to [init] %[[#BODY]] : $*[[TANGENT]]
+// CHECK-NOT:     copy_addr [take] %[[#HEADER]] to
+// CHECK:         br bb[[#LOOP_BODY:]](
+// CHECK:       bb[[#LOOP_BODY]]({{.*}}):
+// CHECK:         apply %[[#]](%[[#BODY]]) : $@callee_guaranteed (@inout [[TANGENT]]) -> ()
+// CHECK-NOT:     copy_addr %[[#BODY]] to
+// CHECK:       } // end sil function '$s4main6paddedySaySfGACFTJpSpSr'
+
+sil @$sSi22_builtinIntegerLiteralSiBI_tcfC : $@convention(method) (Builtin.IntLiteral, @thin Int.Type) -> Int
+sil @$sSa5countSivg : $@convention(method) <τ_0_0> (@guaranteed Array<τ_0_0>) -> Int
+sil @$sSi1loiySbSi_SitFZ : $@convention(method) (Int, Int, @thin Int.Type) -> Bool
+sil @$sSayxSicig : $@convention(method) <τ_0_0> (Int, @guaranteed Array<τ_0_0>) -> @out τ_0_0
+sil @$sSi2peoiyySiz_SitFZ : $@convention(method) (@inout Int, Int, @thin Int.Type) -> ()
+sil @$sSf2peoiyySfz_SftFZ : $@convention(method) (@inout Float, Float, @thin Float.Type) -> ()
+sil @$sSa6appendyyxnF : $@convention(method) <τ_0_0> (@in τ_0_0, @inout Array<τ_0_0>) -> ()
+
+sil_differentiability_witness [reverse] [parameters 0 1] [results 0] @$sSf2peoiyySfz_SftFZ : $@convention(method) (@inout Float, Float, @thin Float.Type) -> ()
+sil_differentiability_witness [reverse] [parameters 1] [results 0] <Element where Element : Differentiable> @$sSayxSicig : $@convention(method) <τ_0_0> (Int, @guaranteed Array<τ_0_0>) -> @out τ_0_0
+sil_differentiability_witness [reverse] [parameters 1] [results 0] <Element where Element : Differentiable> @$sSa6appendyyxnF : $@convention(method) <τ_0_0> (@in τ_0_0, @inout Array<τ_0_0>) -> ()
