@@ -371,8 +371,8 @@ private:
 /// `nonisolated(nonsending)` and the deployment target's runtime has
 /// `swift_distributed_execute_target_with_isolation`. In that case the
 /// accessor has a leading isolated `(any Actor)?` parameter carrying the
-/// target actor when it is local (or `nil` when it is remote, since we
-/// cannot isolate to a remote ref).
+/// isolation of the caller of `executeDistributedTarget`, which the accessor
+/// passes on to the thunk.
 static CanSILFunctionType getAccessorType(IRGenModule &IGM,
                                           bool hasIsolatedActorParameter) {
   auto &Context = IGM.Context;
@@ -385,9 +385,10 @@ static CanSILFunctionType getAccessorType(IRGenModule &IGM,
   //   UnsafeRawPointer?, <- witness tables
   //   UInt,              <- number of witness tables
   //   <actor>,           <- self of the actor to invoke the target on
-  //   isolated (any Actor)? <- same actor, erased to `any Actor` when local,
-  //                           nil when remote; only present when the target
-  //                           distributed thunk is `nonisolated(nonsending)`
+  //   isolated (any Actor)? <- isolation of the caller of
+  //                           `executeDistributedTarget`; only present when
+  //                           the target distributed thunk is
+  //                           `nonisolated(nonsending)`
   // ) async throws
 
   SmallVector<GenericFunctionType::Param, 8> parameters;
