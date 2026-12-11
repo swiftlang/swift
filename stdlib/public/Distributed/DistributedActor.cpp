@@ -127,13 +127,12 @@ using DistributedAccessorSignature =
                    /*throws=*/true>;
 
 /// Same as `DistributedAccessorSignature`, but with additional
-/// `isolatedActor`/`isolatedActorWTable` parameters right after `actor` --
-/// the same actor, erased to `(any Actor)?`, nil when remote. Used by
-/// accessors whose distributed thunk is `nonisolated(nonsending)`; the
-/// accessor is `isolated` to this pair and hops to it after decoding the
-/// arguments, right before calling the distributed thunk.
-/// Both pointers null means "no isolation", matching the legacy
-/// `DistributedAccessorSignature` behavior.
+/// `isolatedActor`/`isolatedActorWTable` parameters right after `actor`:
+/// the isolation of the caller of `executeDistributedTarget`, erased to
+/// `(any Actor)?`. Used by accessors whose distributed thunk is
+/// `nonisolated(nonsending)`, which pass it on to the thunk.
+/// The accessor must be called on the executor of this isolation, it does not
+/// switch executors itself. Both pointers null means no isolation.
 using DistributedAccessorWithIsolationSignature =
     AsyncSignature<void(/*argumentDecoder=*/HeapObject *,
                         /*argumentTypes=*/const Metadata *const *,
@@ -184,8 +183,8 @@ SwiftError* swift_distributed_makeDistributedTargetAccessorNotFoundError();
 /// Look up the accessor and dispatch to it.
 ///
 /// If the accessor has a leading isolated `(any Actor)?` parameter pass it the `(isolatedActor, isolatedActorWTable)`.
-/// The accessor decodes the arguments on the caller's executor, then hops to the requested isolation
-/// and executes the target method there without any further executor switch.
+/// The caller must be running on the executor of `isolatedActor`: the accessor decodes the arguments
+/// and calls the target there, without an executor switch.
 static void dispatchToDistributedAccessor(
     AsyncContext *callerContext,
     DefaultActor *actor,
