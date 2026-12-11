@@ -2920,6 +2920,7 @@ public:
       const auto *Pat = PBD->getPattern(i);
       Pat->forEachVariable([&](VarDecl *var) {
         this->visitBoundVariable(var);
+        TypeChecker::checkDistributedMemberIsolation(var);
 
         auto markVarAndPBDInvalid = [PBD, var] {
           PBD->setInvalid();
@@ -3947,6 +3948,7 @@ public:
 
     TypeChecker::checkDeclAttributes(FD);
     TypeChecker::checkDistributedFunc(FD);
+    TypeChecker::checkDistributedMemberIsolation(FD);
     checkEmbeddedRestrictionsInSignature(FD);
 
     // Untyped throws might need to be diagnosed.

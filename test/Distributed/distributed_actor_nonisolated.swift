@@ -58,6 +58,11 @@ distributed actor DA {
 
 }
 
+nonisolated extension DA { // expected-note{{isolation inherited from this extension}}
+  distributed func inferredNonisolatedFunc() async {}
+  // expected-error@-1{{distributed instance method 'inferredNonisolatedFunc()' cannot be 'nonisolated'}}
+}
+
 func invalidIsolatedCall<DA: DistributedActor> (
   to actor: DA,
   queue: AsyncStream<@Sendable (isolated DA) async -> Void>

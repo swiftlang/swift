@@ -6558,6 +6558,15 @@ ERROR(nonisolated_distributed_actor_storage,none,
 ERROR(distributed_actor_func_nonisolated, none,
       "cannot declare method %0 as both 'nonisolated' and 'distributed'",
       (DeclName))
+ERROR(distributed_member_global_actor_isolated, none,
+      "%kind0 cannot be isolated to global actor %1",
+      (const ValueDecl *, Type))
+ERROR(distributed_member_nonisolated, none,
+      "%kind0 cannot be 'nonisolated'",
+      (const ValueDecl *))
+NOTE(distributed_member_isolation_from_extension, none,
+     "isolation inherited from this extension",
+     ())
 ERROR(distributed_actor_func_inout, none,
       "cannot declare 'inout' argument %0 in %kind1",
       (DeclName, const ValueDecl *))
