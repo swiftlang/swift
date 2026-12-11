@@ -1,9 +1,10 @@
-// {"frontendArgs":["-emit-ir","-primary-file"],"kind":"custom","signature":"swift::irgen::emitWitnessMethodValue(swift::irgen::IRGenFunction&, llvm::Value*, swift::SILDeclRef)","signatureNext":"IRGenSILFunction::visitWitnessMethodInst","splits":[144]}
+// {"frontendArgs":["-emit-ir","-primary-file"],"kind":"custom","signature":"swift::irgen::ProtocolInfo::getFunctionIndex(swift::SILDeclRef) const","signatureNext":"emitWitnessMethodValue","splits":[144]}
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
-// RUN: not --crash %target-swift-frontend -emit-ir -primary-file %t/a.swift %t/b.swift
+// RUN: not --crash %target-swift-frontend -emit-ir -primary-file %t/main.swift %t/x1.swift
+// REQUIRES: OS=macosx
 // REQUIRES: differentiable_programming
-//--- a.swift
+//--- main.swift
 import _Differentiation
 protocol P {
   func f(_ x: Float) -> Float
@@ -12,7 +13,7 @@ protocol P {
 func g<T: P>(p: T, x: Float) -> Float {
   p.f(x)
 }
-//--- b.swift
+//--- x1.swift
 import _Differentiation
 extension P {
   @derivative(of: f)
