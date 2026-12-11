@@ -8880,6 +8880,15 @@ bool ExprRewriter::isDistributedThunk(ConcreteDeclRef ref, Expr *context) {
   // We only care about the "distributed" flag.
   ReferencedActor actorRef = ReferencedActor(
       actor, isPotentiallyIsolated, ReferencedActor::NonIsolatedContext);
+
+  // A distributed func that is not isolated to the actor, such as a
+  // `@concurrent` one, doesn't enter the actor, but is still called through
+  // its distributed thunk unless the actor is known to be local. This must
+  // match `checkApply` in TypeCheckConcurrency.cpp, and is needed here so that
+  // the caught error type of an enclosing `do` is inferred as `any Error`.
+  if (!getActorIsolation(FD).isActorIsolated())
+    return FD->hasAsync() && !actorRef.isKnownToBeLocal();
+
   auto refResult = ActorReferenceResult::forReference(
       ref, context->getLoc(), referenceDC, std::nullopt, actorRef);
   switch (refResult) {
