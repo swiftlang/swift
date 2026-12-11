@@ -10,6 +10,8 @@
 //
 //===----------------------------------------------------------------------===//
 
+#if canImport(_Differentiation)
+
 import TestsUtils
 import _Differentiation
 
@@ -17,12 +19,11 @@ public let benchmarks = [
   BenchmarkInfo(
     name: "AutoDiffBuildingSimulator.Forward",
     runFunction: run_AutoDiffBuildingSimulatorForward,
-    tags: [.validation, .api, .algorithm]),
+    tags: [.regression, .differentiation]),
   BenchmarkInfo(
     name: "AutoDiffBuildingSimulator.Reverse",
     runFunction: run_AutoDiffBuildingSimulatorReverse,
-    tags: [.validation, .api, .algorithm]),
-  
+    tags: [.regression, .differentiation])
 ]
 
 // Simulation parameters
@@ -223,12 +224,6 @@ func simulate(simParams: SimParams) -> Float {
     return slab.temp
 }
 
-var blackHole: Any?
-@inline(never)
-func dontLetTheCompilerOptimizeThisAway<T>(_ x: T) {
-    blackHole = x
-}
-
 @differentiable(reverse)
 func fullPipe(simParams: SimParams) -> Float {
     let pred = simulate(simParams: simParams)
@@ -238,16 +233,18 @@ func fullPipe(simParams: SimParams) -> Float {
 
 @inline(never)
 public func run_AutoDiffBuildingSimulatorForward(n: Int) {
-  for _ in 0 ..< n {
-    let forwardOnly = fullPipe(simParams: simParams)
-    dontLetTheCompilerOptimizeThisAway(forwardOnly)
-  }
+    for _ in 0 ..< n {
+        let forwardOnly = fullPipe(simParams: simParams)
+        blackHole(forwardOnly)
+      }
 }
 
 @inline(never)
 public func run_AutoDiffBuildingSimulatorReverse(n: Int) {
-  for _ in 0 ..< n {
-    let grad = gradient(at: simParams, of: fullPipe)
-    dontLetTheCompilerOptimizeThisAway(grad)
-  }
+    for _ in 0 ..< n {
+        let grad = gradient(at: simParams, of: fullPipe)
+        blackHole(grad)
+      }
 }
+
+#endif
