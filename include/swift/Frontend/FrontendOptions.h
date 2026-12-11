@@ -427,6 +427,11 @@ public:
   /// any merge-modules jobs.
   bool DisableCrossModuleIncrementalBuild = false;
 
+  /// In dependency graphs, don't add an arc from the source-file node to a
+  /// declaration whose fingerprint covers it completely, so that only a
+  /// change to that fingerprint invalidates it.
+  bool EnableFingerprintOnlyInvalidation = false;
+
   /// Best effort to output a .swiftmodule regardless of any compilation
   /// errors. SIL generation and serialization is skipped entirely when there
   /// are errors. The resulting serialized AST may include errors types and

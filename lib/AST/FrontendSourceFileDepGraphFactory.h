@@ -32,7 +32,8 @@ public:
                                     llvm::vfs::OutputBackend &backend,
                                     StringRef outputPath,
                                     const DependencyTracker &depTracker,
-                                    bool alsoEmitDotFile);
+                                    bool alsoEmitDotFile,
+                                    bool fingerprintOnlyInvalidation);
 
   ~FrontendSourceFileDepGraphFactory() override = default;
 
@@ -46,7 +47,8 @@ class ModuleDepGraphFactory : public AbstractSourceFileDepGraphFactory {
 
 public:
   ModuleDepGraphFactory(llvm::vfs::OutputBackend &backend,
-                        const ModuleDecl *Mod, bool emitDot);
+                        const ModuleDecl *Mod, bool emitDot,
+                        bool fingerprintOnlyInvalidation);
 
   ~ModuleDepGraphFactory() override = default;
 

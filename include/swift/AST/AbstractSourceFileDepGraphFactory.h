@@ -17,6 +17,7 @@
 #include "swift/AST/DeclContext.h"
 #include "swift/AST/FineGrainedDependencies.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/VirtualOutputBackend.h"
 #include <optional>
@@ -46,6 +47,10 @@ protected:
   /// OutputBackend.
   llvm::vfs::OutputBackend &backend;
 
+  /// Add an arc from the source-file node only to a declaration without a
+  /// complete fingerprint. See hasCompleteFingerprint.
+  const bool fingerprintOnlyInvalidation;
+
   /// Graph under construction
   SourceFileDepGraph g;
 
@@ -57,7 +62,8 @@ public:
                                     Fingerprint fileFingerprint,
                                     bool emitDotFileAfterConstruction,
                                     DiagnosticEngine &diags,
-                                    llvm::vfs::OutputBackend &outputBackend);
+                                    llvm::vfs::OutputBackend &outputBackend,
+                                    bool fingerprintOnlyInvalidation = false);
 
   virtual ~AbstractSourceFileDepGraphFactory() = default;
 
@@ -66,6 +72,12 @@ public:
 
 private:
   void addSourceFileNodesToGraph();
+
+  /// With fingerprint-only invalidation, add the arc from the source-file node
+  /// to each defined declaration without a complete fingerprint. This runs
+  /// after all declarations are added, because a later declaration with the
+  /// same key can erase a node's fingerprint.
+  void addArcsToIncompletelyFingerprintedDecls();
 
   /// Add the "provides" nodes when mocking up a graph
   virtual void addAllDefinedDecls() = 0;
@@ -84,7 +96,7 @@ protected:
                     .withContext(declOrPair)
                     .withName(declOrPair)
                     .build();
-      addADefinedDecl(key, fp);
+      addADefinedDecl(key, fp, hasCompleteFingerprint(declOrPair));
     }
   }
 
@@ -92,7 +104,18 @@ protected:
   /// represent some \c Decl defined in this source file. \param key the
   /// interface key of the pair
   void addADefinedDecl(const DependencyKey &key,
-                       std::optional<Fingerprint> fingerprint);
+                       std::optional<Fingerprint> fingerprint,
+                       bool hasCompleteFingerprint);
+
+  /// Whether the fingerprint of \p d covers the whole declaration: \p d comes
+  /// from another module, which covers it, or the parser recorded a header
+  /// hash for it. A type also needs a header hash for each of its extensions
+  /// in this graph.
+  bool hasCompleteFingerprint(const Decl *d);
+  bool hasCompleteFingerprint(
+      std::pair<const NominalTypeDecl *, const ValueDecl *>) {
+    return false;
+  }
 
   void addAUsedDecl(const DependencyKey &def, const DependencyKey &use);
 
@@ -143,6 +166,12 @@ private:
   llvm::DenseMap<const NominalTypeDecl *,
                  SmallVector<std::optional<Fingerprint>, 2>>
       extensionFingerprints;
+
+  /// The types with an extension in this graph that has no header hash.
+  llvm::DenseSet<const NominalTypeDecl *> typesWithIncompleteExtensions;
+
+  /// The defined nodes whose fingerprint doesn't cover the whole declaration.
+  llvm::DenseSet<const SourceFileDepGraphNode *> incompletelyFingerprinted;
 };
 
 } // namespace fine_grained_dependencies

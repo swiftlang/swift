@@ -648,7 +648,11 @@ static bool emitReferenceDependencies(CompilerInstance &Instance,
   using SourceFileDepGraph = fine_grained_dependencies::SourceFileDepGraph;
   return fine_grained_dependencies::withReferenceDependencies(
       SF, *Instance.getDependencyTracker(), Instance.getOutputBackend(),
-      outputPath, alsoEmitDotFile, [&](SourceFileDepGraph &&g) -> bool {
+      outputPath, alsoEmitDotFile,
+      Instance.getInvocation()
+          .getFrontendOptions()
+          .EnableFingerprintOnlyInvalidation,
+      [&](SourceFileDepGraph &&g) -> bool {
         const bool hadError =
             fine_grained_dependencies::writeFineGrainedDependencyGraphToPath(
                 Instance.getDiags(), Instance.getOutputBackend(), outputPath,
@@ -2684,7 +2688,9 @@ static bool performCompileStepsPostSILGenImpl(
       fine_grained_dependencies::withReferenceDependencies(
           Mod, *Instance.getDependencyTracker(),
           Instance.getOutputBackend(), Mod->getModuleFilename(),
-          alsoEmitDotFile, [&](SourceFileDepGraph &&g) {
+          alsoEmitDotFile,
+          Invocation.getFrontendOptions().EnableFingerprintOnlyInvalidation,
+          [&](SourceFileDepGraph &&g) {
             serialize(MSF, serializationOpts, Invocation.getSymbolGraphOptions(), SM.get(), &g);
             return false;
           });
