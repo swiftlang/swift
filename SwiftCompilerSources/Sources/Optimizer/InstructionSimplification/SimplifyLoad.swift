@@ -35,10 +35,16 @@ extension LoadInst : OnoneSimplifiable, SILCombineSimplifiable {
     if replaceTrivialLoadOfAddrCast(context) {
       return
     }
+    if replaceReferenceLoadOfMetatypeAddrCast(context) {
+      return
+    }
     if tryRemoveAddressCast(context) {
       return
     }
-    removeIfDead(context)
+    if removeIfDead(context) {
+      return
+    }
+    _ = tryConvertToDestroyAddr(context)
   }
 
   /// ```
@@ -214,6 +220,41 @@ extension LoadInst : OnoneSimplifiable, SILCombineSimplifiable {
     return true
   }
 
+  /// Replaces a load of a reference from an `unchecked_addr_cast` of a metatype address:
+  /// ```
+  ///   %1 = unchecked_addr_cast %0 : $*@thick AnyObject.Type to $*AnyObject
+  ///   %2 = load [copy] %1
+  /// ```
+  /// with a trivial load of the metatype followed by a value cast:
+  /// ```
+  ///   %1 = load [trivial] %0 : $*@thick AnyObject.Type
+  ///   %2 = unchecked_value_cast %1 to $AnyObject     // ownership: none
+  /// ```
+  /// Such code results from `unsafeBitCast(someClass.self, to: SomeRef.self)`.
+  /// This cast is only meaningful for Objective-C classes, whose class object is itself an
+  /// Objective-C object. The metatype of a native Swift class is _not_ a class instance.
+  /// The reference points to class metadata, which is immortal. Therefore the reference
+  /// doesn't need to be retained and released, which is expressed by the "none" ownership
+  /// of the forwarding `unchecked_value_cast`.
+  private func replaceReferenceLoadOfMetatypeAddrCast(_ context: SimplifyContext) -> Bool {
+    guard loadOwnership == .copy || loadOwnership == .take,
+          let addrCast = address as? UncheckedAddrCastInst,
+          addrCast.fromAddress.type.canonicalType.isMetatype ||
+            addrCast.fromAddress.type.canonicalType.isExistentialMetatype,
+          type.isReferenceCounted(in: parentFunction),
+          let fromSize = addrCast.fromAddress.type.objectType.getStaticSize(context: context),
+          let toSize = type.getStaticSize(context: context),
+          fromSize == toSize
+    else {
+      return false
+    }
+    let builder = Builder(before: self, context)
+    let newLoad = builder.createLoad(fromAddress: addrCast.fromAddress, ownership: .trivial)
+    let cast = builder.createUncheckedValueCast(from: newLoad, to: type)
+    replace(with: cast, context)
+    return true
+  }
+
   /// Replaces address casts of heap objects
   /// ```
   ///   %1 = unchecked_addr_cast %0 : $*SomeClass to $*OtherClass
@@ -349,22 +390,27 @@ extension LoadInst : OnoneSimplifiable, SILCombineSimplifiable {
   }
 
   /// Removes the `load [copy]` if the loaded value is just destroyed.
-  private func removeIfDead(_ context: SimplifyContext) {
+  private func removeIfDead(_ context: SimplifyContext) -> Bool {
     if loadOwnership == .copy,
-       loadedValueIsDead(context) {
-      for use in uses {
-        context.erase(instruction: use.instruction)
-      }
-      context.erase(instruction: self)
+       let destroy = next as? DestroyValueInst,
+       uses.singleUse?.instruction == destroy
+    {
+      context.erase(instructionIncludingAllUsers: self)
+      return true
     }
+    return false
   }
 
-  private func loadedValueIsDead(_ context: SimplifyContext) -> Bool {
-    if context.preserveDebugInfo {
-      return !uses.contains { !($0.instruction is DestroyValueInst) }
-    } else {
-      return !uses.ignoreDebugUses.contains { !($0.instruction is DestroyValueInst) }
+  private func tryConvertToDestroyAddr(_ context: SimplifyContext) -> Bool {
+    if loadOwnership == .take,
+       let destroy = next as? DestroyValueInst,
+       uses.singleUse?.instruction == destroy
+    {
+      Builder(before: self, context).createDestroyAddr(address: address)
+      context.erase(instructionIncludingAllUsers: self)
+      return true
     }
+    return false
   }
 }
 
@@ -376,7 +422,7 @@ extension LoadInst : DebugReconstructionBlockSimplifiable {
 }
 
 /// Returns the init value of a global which is loaded from `address`.
-private func getGlobalInitValue(address: Value, _ context: SimplifyContext) -> Value? {
+func getGlobalInitValue(address: Value, _ context: SimplifyContext) -> Value? {
   switch address {
   case let gai as GlobalAddrInst:
     if gai.global.isLet {
@@ -456,14 +502,21 @@ private func globalLoadedViaAddressor(pointer: Value) -> GlobalVariable? {
   return nil
 }
 
-private func transitivelyErase(load: LoadInst, _ context: SimplifyContext) {
+func transitivelyErase(load: SingleValueInstruction, _ context: SimplifyContext) {
   var inst: SingleValueInstruction = load
   while inst.uses.isEmpty {
-    if inst.operands.count != 1 {
+    let operand: Value
+    if let loadBorrow = inst as? LoadBorrowInst {
+      // Ignore the optional value hint operand.
+      operand = loadBorrow.address
+    } else if inst.operands.count == 1 {
+      operand = inst.operands[0].value
+    } else {
       context.erase(instruction: inst)
       return
     }
-    guard let operandInst = inst.operands[0].value as? SingleValueInstruction else {
+    guard let operandInst = operand as? SingleValueInstruction else {
+      context.erase(instruction: inst)
       return
     }
     context.erase(instruction: inst)
@@ -471,7 +524,7 @@ private func transitivelyErase(load: LoadInst, _ context: SimplifyContext) {
   }
 }
 
-private extension Value {
+extension Value {
   func canBeCopied(into function: Function, _ context: SimplifyContext) -> Bool {
     // Can't use `ValueSet` because the this value is inside a global initializer and
     // not inside a function.
