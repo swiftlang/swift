@@ -718,6 +718,12 @@ void checkDeclCircularity(NominalTypeDecl *decl);
 /// \param D The declaration to check.
 void checkObjCImplementation(Decl *D);
 
+/// The importer makes lvalue reference parameters and the `self` of C++
+/// methods addressable, so that Swift callers pass the C++ object itself.
+/// Mark those of \p fn the same way if it is a `@cxx @implementation`, so
+/// that its body sees the referent rather than a copy.
+void inferCxxImplementationAddressability(AbstractFunctionDecl *fn);
+
 /// Type check whether the given switch statement exhaustively covers
 /// its domain.
 ///
