@@ -788,6 +788,13 @@ public:
                                      getCategory());
   }
 
+  /// Whether this type and \p other are both addresses or both objects, and
+  /// differ only in concurrency annotations.
+  bool differsOnlyInConcurrency(SILType other) const {
+    return getCategory() == other.getCategory() &&
+           getASTType()->differsOnlyInConcurrency(other.getASTType());
+  }
+
   /// Return true if this type references a "ref" type that has a single pointer
   /// representation. Class existentials do not always qualify.
   bool isHeapObjectReferenceType() const;

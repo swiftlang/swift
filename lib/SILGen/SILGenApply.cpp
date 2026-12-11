@@ -2040,13 +2040,10 @@ static void emitRawApply(SILGenFunction &SGF,
   for (auto indResultTy : substFnConv.getIndirectSILResultTypes(SGF.getTypeExpansionContext())) {
     auto indResultAddr = indirectResultAddrs[resultIdx++];
 
-    if (indResultAddr->getType() != indResultTy) {
-      // Bitcast away differences in Sendable, global actor, etc.
-      if (indResultAddr->getType().stripConcurrency(/*recursive*/ true, /*dropGlobalActor*/ true)
-          == indResultTy.stripConcurrency(/*recursive*/ true, /*dropGlobalActor*/ true)) {
-        indResultAddr = SGF.B.createUncheckedAddrCast(loc, indResultAddr, indResultTy);
-      }
-    }
+    // Bitcast away differences in Sendable, global actor, etc.
+    if (indResultAddr->getType().differsOnlyInConcurrency(indResultTy))
+      indResultAddr =
+          SGF.B.createUncheckedAddrCast(loc, indResultAddr, indResultTy);
     assert(indResultTy == indResultAddr->getType());
 
     argValues.push_back(indResultAddr);
@@ -5452,6 +5449,10 @@ class CallEmission {
   bool implicitlyThrows;
   bool canUnwind;
 
+  /// The type of the call expression, which can lack concurrency annotations
+  /// that the callee's result type has.
+  CanType expectedResultType;
+
 public:
   /// Create an emission for a call of the given callee.
   CallEmission(SILGenFunction &SGF, Callee &&callee,
@@ -5490,6 +5491,8 @@ public:
 
     selfArg = CallSite(loc, std::move(preparedSelf));
   }
+
+  void setExpectedResultType(CanType type) { expectedResultType = type; }
 
   /// Is this a fully-applied enum element constructor call?
   bool isEnumElementConstructor() {
@@ -5990,6 +5993,11 @@ RValue CallEmission::applyNormalCall(SGFContext C) {
     }
   }
 
+  if (expectedResultType &&
+      expectedResultType->differsOnlyInConcurrency(
+          calleeTypeInfo.substResultType))
+    calleeTypeInfo.substResultType = expectedResultType;
+
   ResultPlanPtr resultPlan = ResultPlanBuilder::computeResultPlan(
       SGF, calleeTypeInfo, callSite->Loc, uncurriedContext);
 
@@ -6364,6 +6372,8 @@ CallEmission CallEmission::forApplyExpr(SILGenFunction &SGF, ApplyExpr *e) {
   // Pass the writeback scope on to CallEmission so it can thread scopes through
   // nested calls.
   CallEmission emission(SGF, apply.getCallee(), std::move(writebacks));
+
+  emission.setExpectedResultType(e->getType()->getCanonicalType());
 
   // Apply 'self' if provided.
   if (apply.selfParam) {
