@@ -779,9 +779,15 @@ static ManagedValue emitNativeToCBridgedNonoptionalValue(SILGenFunction &SGF,
 
     // Put the value into memory if necessary.
     assert(v.getOwnershipKind() == OwnershipKind::None || v.hasCleanup());
-    // bridgeAnything always takes an indirect argument as @in. Lacking the SIL
-    // type here, consult the function's lowered-addresses state.
-    if (v.getType().isObject() && SGF.useLoweredAddresses()) {
+    auto bridgeAnythingTy =
+        SGF.getConstantInfo(SGF.getTypeExpansionContext(),
+                            SILDeclRef(bridgeAnything))
+            .SILFnType->substGenericArgs(SGF.SGM.M, subMap,
+                                         SGF.getTypeExpansionContext());
+    SILFunctionConventions bridgeAnythingConv(
+        bridgeAnythingTy, SILAddressConventions::forFunction(SGF.F));
+    auto param = bridgeAnythingConv.getParameters()[0];
+    if (v.getType().isObject() && bridgeAnythingConv.isSILIndirect(param)) {
       auto tmp = SGF.emitTemporaryAllocation(loc, v.getType());
       v.forwardInto(SGF, loc, tmp);
       v = SGF.emitManagedBufferWithCleanup(tmp);
