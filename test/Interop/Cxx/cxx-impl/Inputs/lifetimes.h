@@ -20,4 +20,8 @@ struct SWIFT_NONESCAPABLE TrackedView {
 
 TrackedView viewTracked(const Tracked &t [[clang::lifetimebound]]);
 
+struct TrackedViewFactory {
+  static TrackedView view(const Tracked &t [[clang::lifetimebound]]);
+};
+
 #endif

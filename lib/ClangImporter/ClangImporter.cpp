@@ -7870,12 +7870,17 @@ static void lookupRelatedFuncs(AbstractFunctionDecl *func,
   }
 
   if (auto ty = func->getDeclContext()->getSelfNominalTypeDecl()) {
-    NLOptions options = {NLFlags::IgnoreAccessControl,
+    NLOptions options = {NLFlags::QualifiedDefault,
+                         NLFlags::IgnoreAccessControl,
                          NLFlags::IgnoreMissingImports};
+    // Lookup in the imported type's context applies module shadowing, which
+    // lets a C++ member shadow the Swift extension members implementing it.
+    if (importer::isClangNamespace(func->getDeclContext()) ||
+        importer::isClangCxxRecord(func->getDeclContext()))
+      options -= NLFlags::RemoveNonVisible;
     auto doLookup = [&](DeclName name) {
       SmallVector<ValueDecl *, 4> found;
-      ty->lookupQualified({ty}, DeclNameRef(name), loc,
-                          (NLFlags::QualifiedDefault) | options, found);
+      ty->lookupQualified({ty}, DeclNameRef(name), loc, options, found);
       for (ValueDecl *vd : found) {
         // Qualified lookup matches members by base name only, so a compound
         // query like `foo(_:)` also returns `foo(_:_:)`. Enforce the full
@@ -7911,13 +7916,6 @@ static void lookupRelatedFuncs(AbstractFunctionDecl *func,
                 importer->importDeclDirectly(member)))
           results.insert(imported);
     }
-
-    // Lookup in the imported type's context applies module shadowing, which
-    // can drop members that Swift extensions in the current module add. `func`
-    // is trivially related to itself, so add it to the candidate set.
-    if (importer::isClangNamespace(func->getDeclContext()) ||
-        importer::isClangCxxRecord(func->getDeclContext()))
-      results.insert(func);
   } else {
     UnqualifiedLookupOptions options =
         UnqualifiedLookupFlags::IgnoreAccessControl;
