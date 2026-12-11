@@ -46,15 +46,13 @@ endif()
 #
 # The overlay is fragile (i.e. it does not use library evolution)
 # as it's not ABI stable.
-add_swift_target_library(swiftCxxStdlib STATIC NO_LINK_NAME IS_STDLIB IS_SWIFT_ONLY
+set(swift_cxxstdlib_sources
     std.swift
     Chrono.swift
     String.swift
+)
 
-    SWIFT_MODULE_DEPENDS Cxx ${swift_cxxstdlib_dependencies}
-    SWIFT_MODULE_DEPENDS_ANDROID Android
-
-    SWIFT_COMPILE_FLAGS ${SWIFT_RUNTIME_SWIFT_COMPILE_FLAGS} ${SWIFT_STANDARD_LIBRARY_SWIFT_FLAGS}
+set(swift_cxxstdlib_flags
     -cxx-interoperability-mode=default
     -Xfrontend -module-interface-preserve-types-as-written
     -Xfrontend -disable-module-selectors-in-module-interface
@@ -72,6 +70,16 @@ add_swift_target_library(swiftCxxStdlib STATIC NO_LINK_NAME IS_STDLIB IS_SWIFT_O
     -disable-upcoming-feature MemberImportVisibility
 
     -Xfrontend -enable-sil-opaque-values
+)
+
+add_swift_target_library(swiftCxxStdlib STATIC NO_LINK_NAME IS_STDLIB IS_SWIFT_ONLY
+    ${swift_cxxstdlib_sources}
+
+    SWIFT_MODULE_DEPENDS Cxx ${swift_cxxstdlib_dependencies}
+    SWIFT_MODULE_DEPENDS_ANDROID Android
+
+    SWIFT_COMPILE_FLAGS ${SWIFT_RUNTIME_SWIFT_COMPILE_FLAGS} ${SWIFT_STANDARD_LIBRARY_SWIFT_FLAGS}
+    ${swift_cxxstdlib_flags}
 
     SWIFT_COMPILE_FLAGS_LINUX
     ${SWIFT_SDK_LINUX_CXX_OVERLAY_SWIFT_COMPILE_FLAGS}
@@ -89,3 +97,40 @@ add_swift_target_library(swiftCxxStdlib STATIC NO_LINK_NAME IS_STDLIB IS_SWIFT_O
     INSTALL_BINARY_SWIFTMODULE NON_DARWIN_ONLY
     INSTALL_WITH_SHARED
     DEPENDS libstdcxx-modulemap libcxxshim_modulemap CxxStdlib-apinotes)
+
+# stdlib-less builds skip the upper CMakeLists.txt, so the `embedded-libraries`
+# target never gets defined.
+if(SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB AND TARGET embedded-libraries)
+  # The C++ standard library requires a hosted environment, so only build the
+  # overlay for the embedded triples that correspond to the host, and build it
+  # without -ffreestanding (for both the Swift and C/C++ parts).
+  set(embedded_cxxstdlib_mod_regex)
+  set(embedded_cxxstdlib_flags)
+  set(embedded_cxxstdlib_depends embedded-cxx cxxshim-embedded CxxStdlib-apinotes)
+  if(SWIFT_HOST_VARIANT STREQUAL "macosx")
+    set(embedded_cxxstdlib_mod_regex "-apple-macos$")
+    # The embedded macOS triples have no SDK of their own; use the macOS SDK
+    # to find libc++.
+    list(APPEND embedded_cxxstdlib_flags -sdk "${SWIFT_SDK_OSX_PATH}")
+  elseif(SWIFT_HOST_VARIANT STREQUAL "linux")
+    set(embedded_cxxstdlib_mod_regex "-linux-gnu$")
+    list(APPEND embedded_cxxstdlib_depends libstdcxx-embedded)
+  endif()
+
+  if(embedded_cxxstdlib_mod_regex)
+    add_custom_target(embedded-cxxstdlib)
+    add_dependencies(embedded-libraries embedded-cxxstdlib)
+
+    add_embedded_swift_target_library(embedded-cxxstdlib swiftCxxStdlib
+        STATIC NO_LINK_NAME IS_STDLIB IS_FRAGILE
+        NO_FREESTANDING_CXX
+        ${swift_cxxstdlib_sources}
+
+        SWIFT_COMPILE_FLAGS ${swift_cxxstdlib_flags} ${embedded_cxxstdlib_flags}
+
+        ONLY_MOD_REGEX "${embedded_cxxstdlib_mod_regex}"
+        DEPENDS ${embedded_cxxstdlib_depends}
+        INSTALL_IN_COMPONENT stdlib
+    )
+  endif()
+endif()
