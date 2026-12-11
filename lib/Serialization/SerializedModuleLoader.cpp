@@ -14,6 +14,7 @@
 #include "ModuleFile.h"
 #include "ModuleFileSharedCore.h"
 #include "swift/AST/ASTContext.h"
+#include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/DiagnosticsSema.h"
 #include "swift/AST/ImportCache.h"
 #include "swift/AST/Module.h"
@@ -1596,6 +1597,34 @@ bool MemoryBufferSerializedModuleLoader::canImportModule(
   return true;
 }
 
+bool SerializedModuleLoaderBase::shouldSkipNonEmbeddedModuleWithClangModule(
+    ImportPath::Module path, const llvm::MemoryBuffer &moduleBuffer) {
+  if (!Ctx.LangOpts.hasFeature(Feature::Embedded))
+    return false;
+
+  // Only skip modules that were built without Embedded Swift.
+  serialization::ExtendedValidationInfo extendedInfo;
+  auto info = serialization::validateSerializedAST(
+      moduleBuffer.getBuffer(), Ctx.LangOpts.SDKName, &extendedInfo,
+      /*dependencies=*/nullptr, /*searchPaths=*/nullptr,
+      /*explicitSwiftModuleMap=*/nullptr, /*explicitClangModuleMap=*/nullptr,
+      /*target=*/std::nullopt, /*isEmbedded=*/true);
+  if (info.status != serialization::Status::EmbeddedMismatch)
+    return false;
+
+  // A non-embedded Swift module can never be imported in Embedded Swift. If
+  // there is a Clang module with the same name, the Swift module is an overlay
+  // on it, so ignore the overlay and use the Clang module by itself.
+  auto clangLoader = Ctx.getClangModuleLoader();
+  if (!clangLoader)
+    return false;
+
+  return clangLoader->canImportModule(path, SourceLoc(),
+                                      /*versionInfo=*/nullptr,
+                                      /*isTestableImport=*/false,
+                                      /*isSourceCanImport=*/false);
+}
+
 ModuleDecl *
 SerializedModuleLoaderBase::loadModule(SourceLoc importLoc,
                                        ImportPath::Module path,
@@ -1605,6 +1634,9 @@ SerializedModuleLoaderBase::loadModule(SourceLoc importLoc,
     return nullptr;
 
   auto moduleID = path[0];
+  if (SkippedNonEmbeddedModules.contains(moduleID.Item))
+    return nullptr;
+
   bool isFramework = false;
   bool isSystemModule = false;
 
@@ -1626,6 +1658,14 @@ SerializedModuleLoaderBase::loadModule(SourceLoc importLoc,
   }
 
   assert(moduleInputBuffer);
+
+  if (shouldSkipNonEmbeddedModuleWithClangModule(path, *moduleInputBuffer)) {
+    SkippedNonEmbeddedModules.insert(moduleID.Item);
+    Ctx.Diags.diagnose(moduleID.Loc,
+                       diag::skipping_non_embedded_module_for_clang_module,
+                       moduleID.Item);
+    return nullptr;
+  }
 
   LoadedFile *file = nullptr;
   auto *M = ModuleDecl::create(moduleID.Item, Ctx,
