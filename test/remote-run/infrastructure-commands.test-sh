@@ -1,0 +1,5 @@
+REQUIRES: rsync
+UNSUPPORTED: OS=windows-msvc
+
+# When `rm` and `mkdir` fail, remote-run reports their exit status, not a crash.
+RUN: %{python} %S/Inputs/infrastructure-commands.py %utils/remote-run
