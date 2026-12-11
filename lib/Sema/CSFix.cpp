@@ -26,6 +26,7 @@
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/Basic/Version.h"
+#include "swift/Parse/Lexer.h"
 #include "swift/Sema/ConstraintLocator.h"
 #include "swift/Sema/ConstraintSystem.h"
 #include "swift/Sema/CSFix.h"
@@ -2099,6 +2100,32 @@ ExplicitlyConstructRawRepresentable::create(ConstraintSystem &cs,
                                             ConstraintLocator *locator) {
   return new (cs.getAllocator()) ExplicitlyConstructRawRepresentable(
       cs, rawReprType, expectedType, locator);
+}
+
+bool RemoveRedundantRawRepresentableInit::diagnose(const Solution &solution,
+                                                   bool asNote) const {
+  if (asNote)
+    return false;
+  auto *call = castToExpr<CallExpr>(getAnchor());
+  auto *args = call->getArgs();
+  auto *arg = args->getExpr(0);
+  auto &ctx = getConstraintSystem().getASTContext();
+  auto type = solution.simplifyType(solution.getType(arg))->getRValueType();
+  auto diag = ctx.Diags.diagnose(call->getStartLoc(),
+                                 diag::redundant_raw_representable_init, type);
+  // Preserve the parentheses when removing them could change precedence.
+  if (arg->canAppendPostfixExpression()) {
+    diag.fixItRemove({call->getStartLoc(), args->getLParenLoc()});
+    diag.fixItRemove(args->getRParenLoc());
+  } else {
+    diag.fixItRemove(call->getFn()->getSourceRange());
+  }
+  auto end = Lexer::getLocForEndOfToken(ctx.SourceMgr, arg->getEndLoc());
+  auto next = Lexer::getTokenAtLocation(
+      ctx.SourceMgr, end, CommentRetentionMode::AttachToNextToken);
+  if (next.is(tok::comma))
+    diag.fixItRemove(next.getLoc());
+  return true;
 }
 
 bool UseRawValue::diagnose(const Solution &solution, bool asNote) const {

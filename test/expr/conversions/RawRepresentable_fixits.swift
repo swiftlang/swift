@@ -20,10 +20,42 @@ do {
     case a
   }
 
-  // TODO: A better fix-it is to remove the init call.
+  // https://github.com/swiftlang/swift/issues/81315
   _ = E(E.a)
-  // expected-error@-1:9 {{missing argument label 'rawValue:' in call}}{{9-9=rawValue: }}
-  // expected-error@-2:11 {{cannot convert value of type 'E' to expected argument type 'Int'}}{{12-12=.rawValue}}
+  // expected-error@-1 {{unnecessary initializer call: argument already has type 'E'}} {{7-9=}} {{12-13=}}
+
+  func take(_ e: E) {}
+  let value = E.a
+  take(E(value))
+  // expected-error@-1 {{unnecessary initializer call: argument already has type 'E'}} {{8-10=}} {{15-16=}}
+
+  let _: E = .init(value)
+  // expected-error@-1 {{unnecessary initializer call: argument already has type 'E'}} {{14-20=}} {{25-26=}}
+
+  _ = E(true ? E.a : value).rawValue
+  // expected-error@-1 {{unnecessary initializer call: argument already has type 'E'}} {{7-8=}}
+
+  _ = E.init(value,)
+  // expected-error@-1 {{unnecessary initializer call: argument already has type 'E'}} {{7-14=}} {{19-20=}} {{20-21=}}
+
+  _ = E(rawValue: 0)
+  _ = E(0)
+  // expected-error@-1 {{missing argument label 'rawValue:' in call}} {{9-9=rawValue: }}
+
+  enum Other: Int { case a }
+  _ = E(Other.a)
+  // expected-error@-1 {{missing argument label 'rawValue:' in call}} {{9-9=rawValue: }}
+  // expected-error@-2 {{cannot convert value of type 'Other' to expected argument type 'Int'}} {{16-16=.rawValue}}
+
+  // The call's optional result is needed here.
+  _ = E(value).map { $0.rawValue }
+  // expected-error@-1 {{missing argument label 'rawValue:' in call}} {{9-9=rawValue: }}
+  // expected-error@-2 {{cannot convert value of type 'E' to expected argument type 'Int'}} {{14-14=.rawValue}}
+
+  struct Code<Tag>: RawRepresentable { let rawValue: String }
+  let code = Code<Int>(rawValue: "Swift")
+  _ = Code<Int>(code)
+  // expected-error@-1 {{unnecessary initializer call: argument already has type 'Code<Int>'}} {{7-17=}} {{21-22=}}
 }
 
 // Fix-its for expectation of implicit RawRepresentable <-> RawValue cast.

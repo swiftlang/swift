@@ -236,6 +236,9 @@ enum class FixKind : uint8_t {
   /// using `.rawValue` member.
   UseRawValue,
 
+  /// Remove a raw-representable initializer around a value of the same type.
+  RemoveRedundantRawRepresentableInit,
+
   /// If an array was passed to a variadic argument, give a specific diagnostic
   /// and offer to drop the brackets if it's a literal.
   ExpandArrayIntoVarargs,
@@ -2722,6 +2725,20 @@ public:
   static bool classof(const ConstraintFix *fix) {
     return fix->getKind() == FixKind::ExplicitlyConstructRawRepresentable;
   }
+};
+
+class RemoveRedundantRawRepresentableInit final : public ConstraintFix {
+public:
+  RemoveRedundantRawRepresentableInit(ConstraintSystem &cs,
+                                      ConstraintLocator *locator)
+      : ConstraintFix(cs, FixKind::RemoveRedundantRawRepresentableInit,
+                      locator) {}
+
+  std::string getName() const override {
+    return "remove redundant raw-representable initializer";
+  }
+
+  bool diagnose(const Solution &solution, bool asNote = false) const override;
 };
 
 class UseRawValue final : public ConstraintFix {

@@ -16033,6 +16033,23 @@ ConstraintSystem::SolutionKind ConstraintSystem::simplifyFixConstraint(
     return recordFix(fix, impact) ? SolutionKind::Error : SolutionKind::Solved;
   }
 
+  case FixKind::RemoveRedundantRawRepresentableInit: {
+    auto *fn = type2->castTo<FunctionType>();
+    auto argTy = simplifyType(fn->getParams()[0].getPlainType())->getRValueType();
+    auto instanceTy = simplifyType(fn->getResult());
+    // Infer the argument independently. An implicit member such as .a may
+    // no longer have a contextual type once the initializer is removed.
+    if (argTy->hasTypeVariable() || instanceTy->hasTypeVariable())
+      return SolutionKind::Unsolved;
+    if (!argTy->isEqual(instanceTy) || recordFix(fix))
+      return SolutionKind::Error;
+
+    auto *identity =
+        FunctionType::get(AnyFunctionType::Param::bodyAccess(argTy),
+                          /*yields=*/{}, instanceTy, FunctionType::ExtInfo());
+    return matchTypes(type1, identity, matchKind, subflags, locator);
+  }
+
   case FixKind::UnwrapOptionalBase:
   case FixKind::UnwrapOptionalBaseWithOptionalResult: {
     if (recordFix(fix))
