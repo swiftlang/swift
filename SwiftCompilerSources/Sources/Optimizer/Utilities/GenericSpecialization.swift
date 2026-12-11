@@ -438,12 +438,9 @@ private func specializeWitnessTable(for conformance: Conformance,
     return false
   }
 
-  // In Embedded Swift, the witness tables of conformances in other modules are deserialized when
-  // the conformance is used (see `SILModule::linkWitnessTable`). In regular Swift this is not the
-  // case.
+  // Deserialize the table: it may only have become concrete here.
   let genericConf = baseConf.genericConformance
-  guard let witnessTable = isEmbedded ? context.lookupWitnessTable(for: genericConf)
-                                      : context.loadWitnessTable(for: genericConf),
+  guard let witnessTable = context.loadWitnessTable(for: genericConf),
         witnessTable.isDefinition
   else {
     // In regular Swift, the witness table of a conformance in another module is not available if
@@ -550,7 +547,8 @@ private func specializeDefaultMethods(for conformance: Conformance,
   // Avoid infinite recursion, which may happen if an associated conformance is the conformance itself.
   guard conformance.isConcrete,
         visited.insert(conformance).inserted,
-        let witnessTable = context.lookupWitnessTable(for: conformance.rootConformance)
+        // Deserialize the table: it may only have become concrete here.
+        let witnessTable = context.loadWitnessTable(for: conformance.rootConformance)
   else {
     return
   }
