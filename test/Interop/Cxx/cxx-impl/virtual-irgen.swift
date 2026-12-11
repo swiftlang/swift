@@ -53,13 +53,13 @@ extension Shape {
   // virtual int Shape::area() const; the key function.
   // CHECK-SYSV-LABEL: define{{.*}} i32 @_ZNK5Shape4areaEv(ptr {{.*}}%0)
   // CHECK-WIN-LABEL: define{{.*}} i32 @"?area@Shape@@UEBAHXZ"(ptr {{.*}}%0)
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public func area() -> Int32 { return sides * sides }
 
   // virtual void Shape::scale(int factor);
   // CHECK-SYSV-LABEL: define{{.*}} void @_ZN5Shape5scaleEi(ptr {{.*}}%0, i32 {{.*}}%1)
   // CHECK-WIN-LABEL: define{{.*}} void @"?scale@Shape@@UEAAXH@Z"(ptr {{.*}}%0, i32 {{.*}}%1)
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public mutating func scale(_ factor: Int32) { sides *= factor }
 
   // The inline Shape::perimeter(), named by the vtable.
@@ -70,7 +70,7 @@ extension SimpleBase {
   // virtual int SimpleBase::simple() const;
   // CHECK-SYSV-LABEL: define{{.*}} i32 @_ZNK10SimpleBase6simpleEv(ptr {{.*}}%0)
   // CHECK-WIN-LABEL: define{{.*}} i32 @"?simple@SimpleBase@@UEBAHXZ"(ptr {{.*}}%0)
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public func simple() -> Int32 { return stored }
 }
 
@@ -79,7 +79,7 @@ extension SimpleDerived {
   // int SimpleDerived::simple() const override;
   // CHECK-SYSV-LABEL: define{{.*}} i32 @_ZNK13SimpleDerived6simpleEv(ptr {{.*}}%0)
   // CHECK-WIN-LABEL: define{{.*}} i32 @"?simple@SimpleDerived@@UEBAHXZ"(ptr {{.*}}%0)
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public func simple() -> Int32 { return stored * 2 }
 }
 
@@ -87,7 +87,7 @@ extension Abstract {
   // virtual int Abstract::anchor() const; the key function.
   // CHECK-SYSV-LABEL: define{{.*}} i32 @_ZNK8Abstract6anchorEv(ptr {{.*}}%0)
   // CHECK-WIN-LABEL: define{{.*}} i32 @"?anchor@Abstract@@UEBAHXZ"(ptr {{.*}}%0)
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public func anchor() -> Int32 { return 7 }
 }
 
@@ -99,7 +99,7 @@ extension CloneDerived {
   // CHECK-SYSV:   getelementptr inbounds i8, ptr %call, i64 4
   // CHECK-WIN-LABEL: define{{.*}} ptr @"?clone@CloneDerived@@UEAAPEAURetC@@XZ"(ptr {{.*}}%0)
   // CHECK-WIN-LABEL: define weak_odr{{.*}} ptr @"?clone@CloneDerived@@QEAAPEAURetB@@XZ"(ptr {{.*}}%this)
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public mutating func clone() -> UnsafeMutablePointer<RetC> {
     return sharedRetC()
   }
@@ -113,13 +113,13 @@ extension MIDerived {
   // CHECK-SYSV: define linkonce_odr{{.*}} @[[MI_COMPLETE_DTOR]](
   // CHECK-SYSV: define linkonce_odr{{.*}} void @_ZN9MIDerivedD0Ev(
   // CHECK-WIN-LABEL: define{{.*}} void @"?miAnchor@MIDerived@@UEAAXXZ"(ptr {{.*}}%0)
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public mutating func miAnchor() {}
 
   // void MIDerived::firstA() override; primary base: no thunk.
   // CHECK-SYSV-LABEL: define{{.*}} void @_ZN9MIDerived6firstAEv(ptr {{.*}}%0)
   // CHECK-WIN-LABEL: define{{.*}} void @"?firstA@MIDerived@@UEAAXXZ"(ptr {{.*}}%0)
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public mutating func firstA() { a += 100 }
 
   // int MIDerived::fromB() const override; and its this-adjusting thunk.
@@ -132,7 +132,7 @@ extension MIDerived {
   // FIXME: The Microsoft ABI passes `this` pointing to the MIBaseB subobject,
   // but the definition does not adjust it back to the MIDerived.
   // CHECK-WIN-LABEL: define{{.*}} i32 @"?fromB@MIDerived@@UEBAHXZ"(ptr {{.*}}%0)
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public func fromB() -> Int32 { return a + b }
 }
 
@@ -140,7 +140,7 @@ extension VDerived {
   // virtual void VDerived::vAnchor(); the key function.
   // CHECK-SYSV-LABEL: define{{.*}} void @_ZN8VDerived7vAnchorEv(ptr {{.*}}%0)
   // CHECK-WIN-LABEL: define{{.*}} void @"?vAnchor@VDerived@@UEAAXXZ"(ptr {{.*}}%0)
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public mutating func vAnchor() {}
 
   // int VDerived::vbMethod() const override; and its vcall-offset thunk.
@@ -158,7 +158,7 @@ extension VDerived {
   // FIXME: The Microsoft ABI passes `this` pointing to the VBase subobject, but
   // the definition does not adjust it back to the VDerived.
   // CHECK-WIN-LABEL: define{{.*}} i32 @"?vbMethod@VDerived@@UEBAHXZ"(ptr {{.*}}%0)
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public func vbMethod() -> Int32 { return vd }
 }
 
@@ -191,7 +191,7 @@ extension Mixer {
   // virtual int Mixer::mix(int amount) const;
   // CHECK-SYSV-LABEL: define{{.*}} i32 @_ZNK5Mixer3mixEi(ptr %0, i32 %1)
   // CHECK-WIN-LABEL: define{{.*}} i32 @"?mix@Mixer@@UEBAHH@Z"(ptr %0, i32 %1)
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public func mix(_ amount: Int32) -> Int32 { return level + amount }
 }
 

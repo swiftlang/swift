@@ -24,11 +24,11 @@ extension Vector {
   @unsafe @cxx(`operator+`) @implementation
   func plus(_ other: borrowing Vector) -> Vector { return Vector(x: x + other.x) }
 
-  @cxx(`operator+`) @implementation
+  @unsafe @cxx(`operator+`) @implementation
   func plus(_ k: Int32) -> Vector { return Vector(x: x + k) }
 
   // ...and by arity.
-  @cxx(`operator-`) @implementation
+  @unsafe @cxx(`operator-`) @implementation
   func negated() -> Vector { return Vector(x: -x) }
 
   @unsafe @cxx(`operator-`) @implementation
@@ -41,10 +41,10 @@ extension Vector {
     return withUnsafeMutablePointer(to: &self) { $0 }
   }
 
-  @cxx(`operator[]`) @implementation
+  @unsafe @cxx(`operator[]`) @implementation
   func element(_ i: Int32) -> Int32 { return x + i }
 
-  @cxx(`operator()`) @implementation
+  @unsafe @cxx(`operator()`) @implementation
   func call(_ i: Int32) -> Int32 { return x * i }
 
   @unsafe @cxx(`operator++`) @implementation
@@ -54,7 +54,7 @@ extension Vector {
   }
 
   // Postfix has an `int` parameter.
-  @cxx(`operator++`) @implementation
+  @unsafe @cxx(`operator++`) @implementation
   mutating func postIncrement(_: Int32) -> Vector {
     let old = self
     x += 1
@@ -92,10 +92,10 @@ extension RawIdentifier {
   @unsafe @cxx @implementation
   func `operator==`(_ other: borrowing RawIdentifier) -> Bool { return x == other.x }
 
-  @cxx @implementation
+  @unsafe @cxx @implementation
   func `operator[]`(_ i: Int32) -> Int32 { return x + i }
 
-  @cxx @implementation
+  @unsafe @cxx @implementation
   func `operator()`(_ i: Int32) -> Int32 { return x * i }
 }
 

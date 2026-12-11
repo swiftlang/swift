@@ -54,6 +54,14 @@ public:
   void write(int v);
 };
 
+// Instance methods implemented without `@unsafe`
+
+struct UnsafeSelf {
+  int value;
+  int read() const;
+  void write(int v);
+};
+
 // Rejected matches
 
 struct Rejections {
