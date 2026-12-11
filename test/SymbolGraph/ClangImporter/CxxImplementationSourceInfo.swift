@@ -47,5 +47,5 @@ extension NS {
 
 extension Box {
   // STRUCT-NEXT: "line": [[@LINE]]
-  @cxx @implementation public func get() -> Int32 { 0 }
+  @unsafe @cxx @implementation public func get() -> Int32 { 0 }
 }
