@@ -73,6 +73,12 @@ struct SwiftModuleDetails: Codable {
   /// The module interface from which this module was built, if any.
   var moduleInterfacePath: String?
 
+  /// The path to the .swiftdoc file, if any.
+  var moduleDocPath: String?
+
+  /// The path to the .swiftsourceinfo file, if any.
+  var moduleSourceInfoPath: String?
+
   /// The paths of potentially ready-to-use compiled modules for the interface.
   var compiledModuleCandidates: [String]?
 

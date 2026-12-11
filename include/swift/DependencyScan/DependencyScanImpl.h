@@ -155,6 +155,18 @@ typedef struct {
   /// Chained bridging header content.
   swiftscan_string_ref_t chained_bridging_header_content;
 
+  /// The path to the .swiftdoc file, if any.
+  swiftscan_string_ref_t module_doc_path;
+
+  /// The path to the .swiftsourceinfo file, if any.
+  swiftscan_string_ref_t module_source_info_path;
+
+  /// The CASID for the .swiftdoc file blob, if any.
+  swiftscan_string_ref_t module_doc_cache_key;
+
+  /// The CASID for the .swiftsourceinfo file blob, if any.
+  swiftscan_string_ref_t module_source_info_cache_key;
+
 } swiftscan_swift_textual_details_t;
 
 /// Swift modules with only a binary module file.
@@ -195,6 +207,12 @@ typedef struct {
 
   /// User module version
   swiftscan_string_ref_t user_module_version;
+
+  /// The CASID for the .swiftdoc file blob, if any.
+  swiftscan_string_ref_t module_doc_cache_key;
+
+  /// The CASID for the .swiftsourceinfo file blob, if any.
+  swiftscan_string_ref_t module_source_info_cache_key;
 } swiftscan_swift_binary_details_t;
 
 /// Clang modules are built from a module map file.

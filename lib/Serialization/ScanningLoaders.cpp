@@ -57,8 +57,8 @@ std::error_code SwiftModuleScanner::findModuleFilesInDirectory(
     if (fs.exists(ModPath)) {
       // The module file will be loaded directly.
       auto dependencyInfo = scanBinaryModuleFile(
-          ModuleID.Item, ModPath, IsFramework, isTestableDependencyLookup,
-          /* isCandidateForTextualModule */ false);
+          ModuleID.Item, ModPath, &BaseName, IsFramework,
+          isTestableDependencyLookup, /* isCandidateForTextualModule */ false);
       if (dependencyInfo) {
         this->foundDependencyInfo = std::move(dependencyInfo.get());
         return std::error_code();
@@ -69,7 +69,8 @@ std::error_code SwiftModuleScanner::findModuleFilesInDirectory(
   }
   assert(InPath);
 
-  auto dependencyInfo = scanInterfaceFile(ModuleID.Item, *InPath, IsFramework,
+  auto dependencyInfo = scanInterfaceFile(ModuleID.Item, *InPath, BaseName,
+                                          IsFramework,
                                           isTestableDependencyLookup);
   if (dependencyInfo) {
     this->foundDependencyInfo = std::move(dependencyInfo.get());
@@ -89,9 +90,19 @@ bool SwiftModuleScanner::canImportModule(
   auto it =
       explicitSwiftModuleInputs.find(Ctx.getRealModuleName(mID.Item).str());
   if (it != explicitSwiftModuleInputs.end()) {
+    StringRef modulePath = it->getValue();
+    StringRef moduleExt = file_types::getExtension(file_types::TY_SwiftModuleFile);
+    std::optional<SerializedModuleBaseName> baseName;
+    if (modulePath.ends_with(moduleExt)) {
+      StringRef stem = modulePath.drop_back(moduleExt.size());
+      if (stem.consume_back(".") && !stem.empty() &&
+          !llvm::sys::path::is_separator(stem.back()))
+        baseName.emplace(stem);
+    }
     auto dependencyInfo = scanBinaryModuleFile(
-        mID.Item, it->getValue(), /* isFramework */ false,
-        isTestableDependencyLookup, /* isCandidateForTextualModule */ false);
+        mID.Item, modulePath, baseName ? &*baseName : nullptr,
+        /* isFramework */ false, isTestableDependencyLookup,
+        /* isCandidateForTextualModule */ false);
     if (dependencyInfo) {
       this->foundDependencyInfo = std::move(dependencyInfo.get());
       return true;
@@ -128,6 +139,7 @@ static std::vector<std::string> getCompiledCandidates(ASTContext &ctx,
 llvm::ErrorOr<ModuleDependencyInfo>
 SwiftModuleScanner::scanInterfaceFile(Identifier moduleID,
                                       Twine moduleInterfacePath,
+                                      const SerializedModuleBaseName &baseName,
                                       bool isFramework, bool isTestableImport) {
   // Create a module filename.
   // FIXME: Query the module interface loader to determine an appropriate
@@ -153,8 +165,8 @@ SwiftModuleScanner::scanInterfaceFile(Identifier moduleID,
           assert(compiledCandidates.size() == 1 &&
                  "Should only have 1 candidate module");
           auto BinaryDep = scanBinaryModuleFile(
-              moduleID, compiledCandidates[0], isFramework, isTestableImport,
-              /* isCandidateForTextualModule */ true);
+              moduleID, compiledCandidates[0], &baseName, isFramework,
+              isTestableImport, /* isCandidateForTextualModule */ true);
           if (BinaryDep) {
             Result = *BinaryDep;
             return std::error_code();
@@ -229,10 +241,15 @@ SwiftModuleScanner::scanInterfaceFile(Identifier moduleID,
                              .Default(LibraryLevel::Other);
         }
 
+        std::string moduleDocPath =
+            baseName.findModuleDocPath(fs).value_or("");
+        std::string sourceInfoPath =
+            baseName.findModuleSourceInfoPath(fs).value_or("");
+
         Result = ModuleDependencyInfo::forSwiftInterfaceModule(
-            InPath, compiledCandidatesRefs, ArgsRefs, {}, {}, linkLibraries,
-            isFramework, isStatic, isStrictMemorySafety, {},
-            /*module-cache-key*/ "", UserModVer);
+            InPath, moduleDocPath, sourceInfoPath, compiledCandidatesRefs,
+            ArgsRefs, {}, {}, linkLibraries, isFramework, isStatic,
+            isStrictMemorySafety, {}, /*module-cache-key*/ "", UserModVer);
         if (libraryLevel == LibraryLevel::IPI)
           Result->setLibraryLevel(libraryLevel);
 
@@ -302,14 +319,13 @@ SwiftModuleScanner::scanInterfaceFile(Identifier moduleID,
 }
 
 llvm::ErrorOr<ModuleDependencyInfo> SwiftModuleScanner::scanBinaryModuleFile(
-    Identifier moduleID, Twine binaryModulePath, bool isFramework,
+    Identifier moduleID, Twine binaryModulePath,
+    const SerializedModuleBaseName *baseName, bool isFramework,
     bool isTestableImport, bool isCandidateForTextualModule) {
-  const std::string moduleDocPath;
-  const std::string sourceInfoPath;
+  auto &fs = *Ctx.SourceMgr.getFileSystem();
 
   // Read and valid module.
-  auto moduleBuf =
-      Ctx.SourceMgr.getFileSystem()->getBufferForFile(binaryModulePath);
+  auto moduleBuf = fs.getBufferForFile(binaryModulePath);
   if (!moduleBuf)
     return moduleBuf.getError();
 
@@ -370,6 +386,11 @@ llvm::ErrorOr<ModuleDependencyInfo> SwiftModuleScanner::scanBinaryModuleFile(
   std::vector<serialization::SearchPath> serializedSearchPaths;
   llvm::copy(loadedModuleFile->getSearchPaths(),
              std::back_inserter(serializedSearchPaths));
+
+  std::string moduleDocPath =
+      baseName ? baseName->findModuleDocPath(fs).value_or("") : "";
+  std::string sourceInfoPath =
+      baseName ? baseName->findModuleSourceInfoPath(fs).value_or("") : "";
 
   // Map the set of dependencies over to the "module dependencies".
   auto dependencies = ModuleDependencyInfo::forSwiftBinaryModule(

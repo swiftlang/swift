@@ -260,13 +260,16 @@ struct ExplicitSwiftModuleInputInfo {
       std::optional<std::vector<std::string>> headerDependencyPaths,
       bool isFramework = false, bool isSystem = false,
       std::optional<std::string> moduleCacheKey = std::nullopt,
-      std::optional<std::string> libraryLevel = std::nullopt)
+      std::optional<std::string> libraryLevel = std::nullopt,
+      std::optional<std::string> moduleDocCacheKey = std::nullopt,
+      std::optional<std::string> moduleSourceInfoCacheKey = std::nullopt)
       : modulePath(modulePath), moduleAlias(moduleAlias),
         moduleDocPath(moduleDocPath),
         moduleSourceInfoPath(moduleSourceInfoPath),
         headerDependencyPaths(headerDependencyPaths), isFramework(isFramework),
         isSystem(isSystem), moduleCacheKey(moduleCacheKey),
-        libraryLevel(libraryLevel) {}
+        libraryLevel(libraryLevel), moduleDocCacheKey(moduleDocCacheKey),
+        moduleSourceInfoCacheKey(moduleSourceInfoCacheKey) {}
   /// Path of the .swiftmodule file.
   std::string modulePath;
   /// Any alias for this module.
@@ -281,10 +284,14 @@ struct ExplicitSwiftModuleInputInfo {
   bool isFramework = false;
   /// A flag that indicates whether this module is a system module
   bool isSystem = false;
-  /// The cache key for clang module.
+  /// The cache key for the swift module.
   std::optional<std::string> moduleCacheKey;
   /// The library level of this module (e.g. "api", "spi").
   std::optional<std::string> libraryLevel;
+  /// The CASID for the .swiftdoc file blob, if any.
+  std::optional<std::string> moduleDocCacheKey;
+  /// The CASID for the .swiftsourceinfo file blob, if any.
+  std::optional<std::string> moduleSourceInfoCacheKey;
 };
 
 /// Explicitly-specified Clang module inputs.
@@ -405,8 +412,9 @@ private:
       return llvm::createStringError("incorrect entry type");
     StringRef moduleName;
     std::optional<std::string> swiftModulePath, swiftModuleDocPath,
-        swiftModuleSourceInfoPath, swiftModuleCacheKey, clangModuleCacheKey,
-        moduleAlias, libraryLevel;
+        swiftModuleSourceInfoPath, swiftModuleCacheKey,
+        swiftModuleDocCacheKey, swiftModuleSourceInfoCacheKey,
+        clangModuleCacheKey, moduleAlias, libraryLevel;
     std::optional<std::vector<std::string>> headerDependencyPaths;
     std::string clangModuleMapPath = "", clangModulePath = "";
     bool isFramework = false, isSystem = false,
@@ -439,6 +447,10 @@ private:
           clangModulePath = val.str();
         } else if (key == "moduleCacheKey") {
           swiftModuleCacheKey = val.str();
+        } else if (key == "moduleDocCacheKey") {
+          swiftModuleDocCacheKey = val.str();
+        } else if (key == "moduleSourceInfoCacheKey") {
+          swiftModuleSourceInfoCacheKey = val.str();
         } else if (key == "clangModuleCacheKey") {
           clangModuleCacheKey = val.str();
         } else if (key == "isBridgingHeaderDependency") {
@@ -464,7 +476,8 @@ private:
       ExplicitSwiftModuleInputInfo entry(
           swiftModulePath.value(), moduleAlias, swiftModuleDocPath,
           swiftModuleSourceInfoPath, headerDependencyPaths, isFramework,
-          isSystem, swiftModuleCacheKey, libraryLevel);
+          isSystem, swiftModuleCacheKey, libraryLevel, swiftModuleDocCacheKey,
+          swiftModuleSourceInfoCacheKey);
       didInsert = swiftModuleMap.try_emplace(moduleName, std::move(entry)).second;
     } else {
       assert((!clangModuleMapPath.empty() ||

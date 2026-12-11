@@ -575,7 +575,43 @@ private:
       if (setupBinaryCacheKey(binaryDep->compiledModulePath,
                               dependencyInfoCopy))
         return true;
+      if (setupSidecarCacheKeys(binaryDep->moduleDocPath,
+                                binaryDep->sourceInfoPath, dependencyInfoCopy))
+        return true;
+    } else if (auto *textualDep =
+                   dependencyInfoCopy.getAsSwiftInterfaceModule()) {
+      if (setupSidecarCacheKeys(textualDep->moduleDocPath,
+                                textualDep->sourceInfoPath, dependencyInfoCopy))
+        return true;
     }
+    return false;
+  }
+
+  bool setupSidecarCacheKeys(StringRef docPath, StringRef sourceInfoPath,
+                             ModuleDependencyInfo &depInfo) {
+    auto &CASFS = scanner.getSharedCachingFS();
+    auto &CAS = scanner.getCAS();
+    auto ingestFile = [&](StringRef path, std::string &outKey) -> bool {
+      if (path.empty())
+        return false;
+      auto Ref = CASFS.getObjectRefForFileContent(path);
+      if (!Ref) {
+        instance.getDiags().diagnose(SourceLoc(), diag::error_cas_file_ref,
+                                     path, toString(Ref.takeError()));
+        return true;
+      }
+      outKey = CAS.getID(*Ref).toString();
+      return false;
+    };
+
+    std::string docKey, sourceInfoKey;
+    if (ingestFile(docPath, docKey) ||
+        ingestFile(sourceInfoPath, sourceInfoKey))
+      return true;
+    if (!docKey.empty())
+      depInfo.updateModuleDocCacheKey(docKey);
+    if (!sourceInfoKey.empty())
+      depInfo.updateModuleSourceInfoCacheKey(sourceInfoKey);
     return false;
   }
 
@@ -895,7 +931,11 @@ static swiftscan_dependency_graph_t generateFullDependencyGraph(
             createMacroDependencySet(swiftTextualDeps->macroDependencies),
             create_clone(swiftTextualDeps->userModuleVersion.c_str()),
             /*chained_bridging_header_path=*/create_clone(""),
-            /*chained_bridging_header_content=*/create_clone("")};
+            /*chained_bridging_header_content=*/create_clone(""),
+            create_clone(swiftTextualDeps->moduleDocPath.c_str()),
+            create_clone(swiftTextualDeps->sourceInfoPath.c_str()),
+            create_clone(swiftTextualDeps->moduleDocCacheKey.c_str()),
+            create_clone(swiftTextualDeps->moduleSourceInfoCacheKey.c_str())};
       } else if (swiftSourceDeps) {
         swiftscan_string_ref_t moduleInterfacePath = create_null();
         swiftscan_string_ref_t bridgingHeaderPath =
@@ -934,7 +974,11 @@ static swiftscan_dependency_graph_t generateFullDependencyGraph(
             /*userModuleVersion*/ create_clone(""),
             create_clone(swiftSourceDeps->chainedBridgingHeaderPath.c_str()),
             create_clone(
-                swiftSourceDeps->chainedBridgingHeaderContent.c_str())};
+                swiftSourceDeps->chainedBridgingHeaderContent.c_str()),
+            /*module_doc_path=*/create_clone(""),
+            /*module_source_info_path=*/create_clone(""),
+            /*module_doc_cache_key=*/create_clone(""),
+            /*module_source_info_cache_key=*/create_clone("")};
       } else if (swiftBinaryDeps) {
         details->kind = SWIFTSCAN_DEPENDENCY_INFO_SWIFT_BINARY;
         details->swift_binary_details = {
@@ -950,7 +994,9 @@ static swiftscan_dependency_graph_t generateFullDependencyGraph(
             swiftBinaryDeps->isStatic,
             createMacroDependencySet(swiftBinaryDeps->macroDependencies),
             create_clone(swiftBinaryDeps->moduleCacheKey.c_str()),
-            create_clone(swiftBinaryDeps->userModuleVersion.c_str())};
+            create_clone(swiftBinaryDeps->userModuleVersion.c_str()),
+            create_clone(swiftBinaryDeps->moduleDocCacheKey.c_str()),
+            create_clone(swiftBinaryDeps->moduleSourceInfoCacheKey.c_str())};
       } else {
         // Clang module details
         details->kind = SWIFTSCAN_DEPENDENCY_INFO_CLANG;
@@ -1818,7 +1864,7 @@ bool swift::dependencies::incremental::verifyModuleDependencyUpToDate(
   };
 
   auto verifyAndGetCASID =
-      [&](const std::string &casID) -> std::optional<llvm::cas::CASID> {
+      [&](StringRef casID) -> std::optional<llvm::cas::CASID> {
     if (!cas) {
       // If the wrong cache is passed.
       if (emitRemarks)
@@ -1835,7 +1881,7 @@ bool swift::dependencies::incremental::verifyModuleDependencyUpToDate(
     return *ID;
   };
 
-  auto verifyCASID = [&](const std::string &casID) {
+  auto verifyCASID = [&](StringRef casID) {
     auto ID = verifyAndGetCASID(casID);
     if (!ID)
       return false;
@@ -1853,6 +1899,13 @@ bool swift::dependencies::incremental::verifyModuleDependencyUpToDate(
       return false;
   if (const auto casID = moduleInfo.getCASFSRootID())
     if (!verifyCASID(*casID))
+      return false;
+  if (const auto docCasID = moduleInfo.getModuleDocCacheKey(); !docCasID.empty())
+    if (!verifyCASID(docCasID))
+      return false;
+  if (const auto sourceInfoCasID = moduleInfo.getModuleSourceInfoCacheKey();
+      !sourceInfoCasID.empty())
+    if (!verifyCASID(sourceInfoCasID))
       return false;
 
   // The cache key of a module built from source is referenced by the command
@@ -1881,17 +1934,32 @@ bool swift::dependencies::incremental::verifyModuleDependencyUpToDate(
       return false;
   }
 
-  // Check interface file for Swift textual modules
-  if (const auto &textualModuleDetails = moduleInfo.getAsSwiftInterfaceModule())
-    if (!verifyInputOlderThanCacheTimeStamp(
-            moduleID.ModuleName, textualModuleDetails->swiftInterfaceFile))
+  auto verifySwiftModuleInputs = [&](StringRef primaryPath, StringRef docPath,
+                                     StringRef sourceInfoPath) -> bool {
+    if (!verifyInputOlderThanCacheTimeStamp(moduleID.ModuleName, primaryPath))
       return false;
+    if (!docPath.empty() &&
+        !verifyInputOlderThanCacheTimeStamp(moduleID.ModuleName, docPath))
+      return false;
+    if (!sourceInfoPath.empty() &&
+        !verifyInputOlderThanCacheTimeStamp(moduleID.ModuleName,
+                                            sourceInfoPath))
+      return false;
+    return true;
+  };
 
-  // Check binary module file for Swift binary-only modules
-  if (const auto &binaryModuleDetails = moduleInfo.getAsSwiftBinaryModule())
-    if (!verifyInputOlderThanCacheTimeStamp(
-            moduleID.ModuleName, binaryModuleDetails->compiledModulePath))
+  if (const auto &textualModuleDetails = moduleInfo.getAsSwiftInterfaceModule()) {
+    if (!verifySwiftModuleInputs(textualModuleDetails->swiftInterfaceFile,
+                                 textualModuleDetails->moduleDocPath,
+                                 textualModuleDetails->sourceInfoPath))
       return false;
+  } else if (const auto &binaryModuleDetails =
+                 moduleInfo.getAsSwiftBinaryModule()) {
+    if (!verifySwiftModuleInputs(binaryModuleDetails->compiledModulePath,
+                                 binaryModuleDetails->moduleDocPath,
+                                 binaryModuleDetails->sourceInfoPath))
+      return false;
+  }
 
   // Check header input source files (bridging header etc.)
   for (const auto &headerInput : moduleInfo.getHeaderInputSourceFiles())

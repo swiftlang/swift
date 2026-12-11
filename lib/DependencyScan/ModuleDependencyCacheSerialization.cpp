@@ -544,19 +544,21 @@ bool ModuleDependenciesCacheDeserializer::readGraph(
       if (!hasCurrentModule)
         llvm::report_fatal_error(
             "Unexpected SWIFT_TEXTUAL_MODULE_DETAILS_NODE record");
-      unsigned outputPathFileID, interfaceFileID,
-          compiledModuleCandidatesArrayID, buildCommandLineArrayID,
-          contextHashID, isFramework, isStatic, isStrictMemorySafety,
-          bridgingHeaderFileID, sourceFilesArrayID, bridgingSourceFilesArrayID,
-          bridgingModuleDependenciesArrayID, CASFileSystemRootID,
-          bridgingHeaderIncludeTreeID, moduleCacheKeyID, userModuleVersionID;
+      unsigned outputPathFileID, interfaceFileID, moduleDocPathID,
+          moduleSourceInfoPathID, compiledModuleCandidatesArrayID,
+          buildCommandLineArrayID, contextHashID, isFramework, isStatic,
+          isStrictMemorySafety, bridgingHeaderFileID, sourceFilesArrayID,
+          bridgingSourceFilesArrayID, bridgingModuleDependenciesArrayID,
+          CASFileSystemRootID, bridgingHeaderIncludeTreeID, moduleCacheKeyID,
+          userModuleVersionID, moduleDocCacheKeyID, moduleSourceInfoCacheKeyID;
       SwiftInterfaceModuleDetailsLayout::readRecord(
-          Scratch, outputPathFileID, interfaceFileID,
-          compiledModuleCandidatesArrayID, buildCommandLineArrayID,
-          contextHashID, isFramework, isStatic, isStrictMemorySafety,
-          bridgingHeaderFileID, sourceFilesArrayID, bridgingSourceFilesArrayID,
-          bridgingModuleDependenciesArrayID, CASFileSystemRootID,
-          bridgingHeaderIncludeTreeID, moduleCacheKeyID, userModuleVersionID);
+          Scratch, outputPathFileID, interfaceFileID, moduleDocPathID,
+          moduleSourceInfoPathID, compiledModuleCandidatesArrayID,
+          buildCommandLineArrayID, contextHashID, isFramework, isStatic,
+          isStrictMemorySafety, bridgingHeaderFileID, sourceFilesArrayID,
+          bridgingSourceFilesArrayID, bridgingModuleDependenciesArrayID,
+          CASFileSystemRootID, bridgingHeaderIncludeTreeID, moduleCacheKeyID,
+          userModuleVersionID, moduleDocCacheKeyID, moduleSourceInfoCacheKeyID);
 
       auto outputModulePath = getIdentifier(outputPathFileID);
       if (!outputModulePath)
@@ -568,6 +570,12 @@ bool ModuleDependenciesCacheDeserializer::readGraph(
           llvm::report_fatal_error("Bad swift interface file path");
         optionalSwiftInterfaceFile = *swiftInterfaceFile;
       }
+      auto moduleDocPath = getIdentifier(moduleDocPathID);
+      if (!moduleDocPath)
+        llvm::report_fatal_error("Bad module doc path");
+      auto moduleSourceInfoPath = getIdentifier(moduleSourceInfoPathID);
+      if (!moduleSourceInfoPath)
+        llvm::report_fatal_error("Bad module source info path");
       auto compiledModuleCandidates =
           getStringArray(compiledModuleCandidatesArrayID);
       if (!compiledModuleCandidates)
@@ -596,13 +604,20 @@ bool ModuleDependenciesCacheDeserializer::readGraph(
       auto userModuleVersion = getIdentifier(userModuleVersionID);
       if (!userModuleVersion)
         llvm::report_fatal_error("Bad userModuleVersion");
+      auto moduleDocCacheKey = getIdentifier(moduleDocCacheKeyID);
+      if (!moduleDocCacheKey)
+        llvm::report_fatal_error("Bad moduleDocCacheKey");
+      auto moduleSourceInfoCacheKey = getIdentifier(moduleSourceInfoCacheKeyID);
+      if (!moduleSourceInfoCacheKey)
+        llvm::report_fatal_error("Bad moduleSourceInfoCacheKey");
 
       // Form the dependencies storage object
       auto moduleDep = ModuleDependencyInfo::forSwiftInterfaceModule(
-          *optionalSwiftInterfaceFile, compiledCandidatesRefs, buildCommandRefs,
-          importStatements, optionalImportStatements, linkLibraries,
-          isFramework, isStatic, isStrictMemorySafety, *rootFileSystemID,
-          *moduleCacheKey, *userModuleVersion);
+          *optionalSwiftInterfaceFile, *moduleDocPath, *moduleSourceInfoPath,
+          compiledCandidatesRefs, buildCommandRefs, importStatements,
+          optionalImportStatements, linkLibraries, isFramework, isStatic,
+          isStrictMemorySafety, *rootFileSystemID, *moduleCacheKey,
+          *userModuleVersion, *moduleDocCacheKey, *moduleSourceInfoCacheKey);
 
       moduleDep.setOutputPathAndHash(*outputModulePath, *contextHash);
       addCommonDependencyInfo(moduleDep);
@@ -698,14 +713,15 @@ bool ModuleDependenciesCacheDeserializer::readGraph(
           headerImportID, definingInterfacePathID, searchPathArrayID,
           headerModuleDependenciesArrayID, headerImportsSourceFilesArrayID,
           isFramework, isStatic, isBuiltWithCxxInterop, isResilient,
-          isStrictMemorySafety, moduleCacheKeyID, userModuleVersionID;
+          isStrictMemorySafety, moduleCacheKeyID, userModuleVersionID,
+          moduleDocCacheKeyID, moduleSourceInfoCacheKeyID;
       SwiftBinaryModuleDetailsLayout::readRecord(
           Scratch, compiledModulePathID, moduleDocPathID,
           moduleSourceInfoPathID, headerImportID, definingInterfacePathID,
           headerModuleDependenciesArrayID, headerImportsSourceFilesArrayID,
           searchPathArrayID, isFramework, isStatic, isBuiltWithCxxInterop,
           isResilient, isStrictMemorySafety, moduleCacheKeyID,
-          userModuleVersionID);
+          userModuleVersionID, moduleDocCacheKeyID, moduleSourceInfoCacheKeyID);
 
       auto compiledModulePath = getIdentifier(compiledModulePathID);
       if (!compiledModulePath)
@@ -722,6 +738,12 @@ bool ModuleDependenciesCacheDeserializer::readGraph(
       auto userModuleVersion = getIdentifier(userModuleVersionID);
       if (!userModuleVersion)
         llvm::report_fatal_error("Bad userModuleVersion");
+      auto moduleDocCacheKey = getIdentifier(moduleDocCacheKeyID);
+      if (!moduleDocCacheKey)
+        llvm::report_fatal_error("Bad moduleDocCacheKey");
+      auto moduleSourceInfoCacheKey = getIdentifier(moduleSourceInfoCacheKeyID);
+      if (!moduleSourceInfoCacheKey)
+        llvm::report_fatal_error("Bad moduleSourceInfoCacheKey");
       auto headerImport = getIdentifier(headerImportID);
       if (!headerImport)
         llvm::report_fatal_error(
@@ -741,7 +763,8 @@ bool ModuleDependenciesCacheDeserializer::readGraph(
           importStatements, optionalImportStatements, linkLibraries,
           *searchPaths, *headerImport, *definingInterfacePath, isFramework,
           isStatic, isBuiltWithCxxInterop, isResilient, isStrictMemorySafety,
-          *moduleCacheKey, *userModuleVersion);
+          *moduleCacheKey, *userModuleVersion, *moduleDocCacheKey,
+          *moduleSourceInfoCacheKey);
 
       addCommonDependencyInfo(moduleDep);
       addSwiftCommonDependencyInfo(moduleDep);
@@ -1616,6 +1639,8 @@ void ModuleDependenciesCacheSerializer::writeModuleInfo(
     SwiftInterfaceModuleDetailsLayout::emitRecord(
         Out, ScratchRecord, AbbrCodes[SwiftInterfaceModuleDetailsLayout::Code],
         outputModulePathFileId, swiftInterfaceFileId,
+        getIdentifier(swiftTextDeps->moduleDocPath),
+        getIdentifier(swiftTextDeps->sourceInfoPath),
         getIdentifierArrayID(
             moduleID, ModuleIdentifierArrayKind::CompiledModuleCandidates),
         getIdentifierArrayID(moduleID,
@@ -1632,7 +1657,9 @@ void ModuleDependenciesCacheSerializer::writeModuleInfo(
         getIdentifier(swiftTextDeps->textualModuleDetails
                           .CASBridgingHeaderIncludeTreeRootID),
         getIdentifier(swiftTextDeps->moduleCacheKey),
-        getIdentifier(swiftTextDeps->userModuleVersion));
+        getIdentifier(swiftTextDeps->userModuleVersion),
+        getIdentifier(swiftTextDeps->moduleDocCacheKey),
+        getIdentifier(swiftTextDeps->moduleSourceInfoCacheKey));
     break;
   }
   case swift::ModuleDependencyKind::SwiftSource: {
@@ -1685,7 +1712,9 @@ void ModuleDependenciesCacheSerializer::writeModuleInfo(
         swiftBinDeps->isStatic, swiftBinDeps->isBuiltWithCxxInterop,
         swiftBinDeps->isResilient, swiftBinDeps->isStrictMemorySafety,
         getIdentifier(swiftBinDeps->moduleCacheKey),
-        getIdentifier(swiftBinDeps->userModuleVersion));
+        getIdentifier(swiftBinDeps->userModuleVersion),
+        getIdentifier(swiftBinDeps->moduleDocCacheKey),
+        getIdentifier(swiftBinDeps->moduleSourceInfoCacheKey));
     break;
   }
   case swift::ModuleDependencyKind::Clang: {
@@ -1909,6 +1938,8 @@ void ModuleDependenciesCacheSerializer::collectStringsAndArrays(
         assert(swiftTextDeps);
         addIdentifier(swiftTextDeps->moduleOutputPath);
         addIdentifier(swiftTextDeps->swiftInterfaceFile);
+        addIdentifier(swiftTextDeps->moduleDocPath);
+        addIdentifier(swiftTextDeps->sourceInfoPath);
         addStringArray(moduleID,
                        ModuleIdentifierArrayKind::CompiledModuleCandidates,
                        swiftTextDeps->compiledModuleCandidates);
@@ -1930,7 +1961,8 @@ void ModuleDependenciesCacheSerializer::collectStringsAndArrays(
                           .CASBridgingHeaderIncludeTreeRootID);
         addIdentifier(swiftTextDeps->moduleCacheKey);
         addIdentifier(swiftTextDeps->userModuleVersion);
-        addIdentifier(swiftTextDeps->moduleCacheKey);
+        addIdentifier(swiftTextDeps->moduleDocCacheKey);
+        addIdentifier(swiftTextDeps->moduleSourceInfoCacheKey);
         break;
       }
       case swift::ModuleDependencyKind::SwiftBinary: {
@@ -1943,7 +1975,8 @@ void ModuleDependenciesCacheSerializer::collectStringsAndArrays(
         addIdentifier(swiftBinDeps->headerImport);
         addIdentifier(swiftBinDeps->definingModuleInterfacePath);
         addIdentifier(swiftBinDeps->userModuleVersion);
-        addIdentifier(swiftBinDeps->moduleCacheKey);
+        addIdentifier(swiftBinDeps->moduleDocCacheKey);
+        addIdentifier(swiftBinDeps->moduleSourceInfoCacheKey);
         addStringArray(moduleID,
                        ModuleIdentifierArrayKind::HeaderInputModuleDependencies,
                        clangHeaderDependencyNames);

@@ -2424,14 +2424,18 @@ bool ExplicitSwiftModuleLoader::findModule(
   *ModuleBuffer = std::move(moduleBuf.get());
 
   // Open .swiftdoc file
-  if (moduleInfo.moduleDocPath.has_value()) {
+  if (ModuleDocBuffer && moduleInfo.moduleDocPath.has_value() &&
+      !moduleInfo.moduleDocPath->empty()) {
     auto moduleDocBuf = fs.getBufferForFile(moduleInfo.moduleDocPath.value());
-    if (moduleBuf)
+    if (moduleDocBuf)
       *ModuleDocBuffer = std::move(moduleDocBuf.get());
   }
   // Open .swiftsourceinfo file
-  if (moduleInfo.moduleSourceInfoPath.has_value()) {
-    auto moduleSourceInfoBuf = fs.getBufferForFile(moduleInfo.moduleSourceInfoPath.value());
+  if (!IgnoreSwiftSourceInfoFile && ModuleSourceInfoBuffer &&
+      moduleInfo.moduleSourceInfoPath.has_value() &&
+      !moduleInfo.moduleSourceInfoPath->empty()) {
+    auto moduleSourceInfoBuf =
+        fs.getBufferForFile(moduleInfo.moduleSourceInfoPath.value());
     if (moduleSourceInfoBuf)
       *ModuleSourceInfoBuffer = std::move(moduleSourceInfoBuf.get());
   }
@@ -2570,7 +2574,9 @@ struct ExplicitCASModuleLoader::Implementation {
     }
   }
 
-  std::unique_ptr<llvm::MemoryBuffer> loadBuffer(StringRef ID) {
+  std::unique_ptr<llvm::MemoryBuffer> loadBuffer(StringRef ID,
+                                                 StringRef Name = "",
+                                                 bool DiagnoseMissing = false) {
     auto key = CAS.parseID(ID);
     if (!key) {
       Ctx.Diags.diagnose(SourceLoc(), diag::error_invalid_cas_id, ID,
@@ -2579,18 +2585,24 @@ struct ExplicitCASModuleLoader::Implementation {
     }
 
     auto ref = CAS.getReference(*key);
-    if (!ref)
+    if (!ref) {
+      if (DiagnoseMissing)
+        Ctx.Diags.diagnose(SourceLoc(), diag::error_cas,
+                           "loading object from CAS",
+                           "missing CAS object for '" + ID.str() + "'");
       return nullptr;
+    }
 
     auto loaded = CAS.getProxy(*ref);
     if (!loaded) {
       Ctx.Diags.diagnose(SourceLoc(), diag::error_cas,
-                         "loading module map from CAS",
+                         "loading object from CAS",
                          toString(loaded.takeError()));
       return nullptr;
     }
 
-    return loaded->getMemoryBuffer();
+    return Name.empty() ? loaded->getMemoryBuffer()
+                        : loaded->getMemoryBuffer(Name);
   }
 
   // Same as the regular explicit module map but must be loaded from
@@ -2803,10 +2815,45 @@ bool ExplicitCASModuleLoader::findModule(
     return false;
   }
 
-  // Move the opened module buffer to the caller.
-  *ModuleBuffer = std::move(moduleBuf);
+  auto sidecarBufferName = [](const std::optional<std::string> &path,
+                              StringRef cacheKey) -> StringRef {
+    if (path && !path->empty())
+      return *path;
+    return cacheKey;
+  };
 
-  // TODO: support .swiftdoc file and .swiftsourceinfo file
+  std::unique_ptr<llvm::MemoryBuffer> docBuf;
+  if (ModuleDocBuffer && moduleInfo.moduleDocCacheKey &&
+      !moduleInfo.moduleDocCacheKey->empty()) {
+    docBuf = Impl.loadBuffer(
+        *moduleInfo.moduleDocCacheKey,
+        sidecarBufferName(moduleInfo.moduleDocPath,
+                          *moduleInfo.moduleDocCacheKey),
+        /*DiagnoseMissing=*/true);
+    if (!docBuf)
+      return false;
+  }
+
+  std::unique_ptr<llvm::MemoryBuffer> sourceInfoBuf;
+  if (ModuleSourceInfoBuffer && !IgnoreSwiftSourceInfoFile &&
+      moduleInfo.moduleSourceInfoCacheKey &&
+      !moduleInfo.moduleSourceInfoCacheKey->empty()) {
+    sourceInfoBuf = Impl.loadBuffer(
+        *moduleInfo.moduleSourceInfoCacheKey,
+        sidecarBufferName(moduleInfo.moduleSourceInfoPath,
+                          *moduleInfo.moduleSourceInfoCacheKey),
+        /*DiagnoseMissing=*/true);
+    if (!sourceInfoBuf)
+      return false;
+  }
+
+  // Move the opened buffers to the caller.
+  *ModuleBuffer = std::move(moduleBuf);
+  if (docBuf)
+    *ModuleDocBuffer = std::move(docBuf);
+  if (sourceInfoBuf)
+    *ModuleSourceInfoBuffer = std::move(sourceInfoBuf);
+
   return true;
 }
 

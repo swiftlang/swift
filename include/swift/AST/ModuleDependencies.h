@@ -342,6 +342,18 @@ public:
   /// The Swift interface file to be used to generate the module file.
   const std::string swiftInterfaceFile;
 
+  /// The path to the .swiftdoc file, if any.
+  const std::string moduleDocPath;
+
+  /// The path to the .swiftsourceinfo file, if any.
+  const std::string sourceInfoPath;
+
+  /// The CASID for the .swiftdoc file blob, if caching is enabled.
+  std::string moduleDocCacheKey;
+
+  /// The CASID for the .swiftsourceinfo file blob, if caching is enabled.
+  std::string moduleSourceInfoCacheKey;
+
   /// Potentially ready-to-use compiled modules for the interface file.
   const std::vector<std::string> compiledModuleCandidates;
 
@@ -364,17 +376,20 @@ public:
   const std::string userModuleVersion;
 
   SwiftInterfaceModuleDependenciesStorage(
-      StringRef swiftInterfaceFile,
-      ArrayRef<StringRef> compiledModuleCandidates,
+      StringRef swiftInterfaceFile, StringRef moduleDocPath,
+      StringRef sourceInfoPath, ArrayRef<StringRef> compiledModuleCandidates,
       ArrayRef<ScannerImportStatementInfo> moduleImports,
       ArrayRef<ScannerImportStatementInfo> optionalModuleImports,
       ArrayRef<StringRef> buildCommandLine, ArrayRef<LinkLibrary> linkLibraries,
       bool isFramework, bool isStatic, bool isStrictMemorySafety,
-      StringRef RootID, StringRef moduleCacheKey, StringRef userModuleVersion)
+      StringRef RootID, StringRef moduleCacheKey, StringRef userModuleVersion,
+      StringRef moduleDocCacheKey = "", StringRef moduleSourceInfoCacheKey = "")
       : ModuleDependencyInfoStorageBase(ModuleDependencyKind::SwiftInterface,
                                         moduleImports, optionalModuleImports,
                                         linkLibraries, moduleCacheKey),
-        swiftInterfaceFile(swiftInterfaceFile),
+        swiftInterfaceFile(swiftInterfaceFile), moduleDocPath(moduleDocPath),
+        sourceInfoPath(sourceInfoPath), moduleDocCacheKey(moduleDocCacheKey),
+        moduleSourceInfoCacheKey(moduleSourceInfoCacheKey),
         compiledModuleCandidates(compiledModuleCandidates.begin(),
                                  compiledModuleCandidates.end()),
         isFramework(isFramework), isStatic(isStatic),
@@ -487,12 +502,15 @@ public:
       StringRef headerImport, StringRef definingModuleInterface,
       bool isFramework, bool isStatic, bool isBuiltWithCxxInterop,
       bool isResilient, bool isStrictMemorySafety, StringRef moduleCacheKey,
-      StringRef userModuleVersion)
+      StringRef userModuleVersion, StringRef moduleDocCacheKey = "",
+      StringRef moduleSourceInfoCacheKey = "")
       : ModuleDependencyInfoStorageBase(ModuleDependencyKind::SwiftBinary,
                                         moduleImports, optionalModuleImports,
                                         linkLibraries, moduleCacheKey),
         compiledModulePath(compiledModulePath), moduleDocPath(moduleDocPath),
-        sourceInfoPath(sourceInfoPath), headerImport(headerImport),
+        sourceInfoPath(sourceInfoPath), moduleDocCacheKey(moduleDocCacheKey),
+        moduleSourceInfoCacheKey(moduleSourceInfoCacheKey),
+        headerImport(headerImport),
         definingModuleInterfacePath(definingModuleInterface),
         serializedSearchPaths(serializedSearchPaths), isFramework(isFramework),
         isStatic(isStatic), isBuiltWithCxxInterop(isBuiltWithCxxInterop),
@@ -511,6 +529,12 @@ public:
 
   /// The path to the .swiftSourceInfo file.
   const std::string sourceInfoPath;
+
+  /// The CASID for the .swiftdoc file blob, if caching is enabled.
+  std::string moduleDocCacheKey;
+
+  /// The CASID for the .swiftsourceinfo file blob, if caching is enabled.
+  std::string moduleSourceInfoCacheKey;
 
   /// The path of the .h dependency of this module.
   const std::string headerImport;
@@ -654,19 +678,23 @@ public:
   /// Describe the module dependencies for a Swift module that can be
   /// built from a Swift interface file (\c .swiftinterface).
   static ModuleDependencyInfo forSwiftInterfaceModule(
-      StringRef swiftInterfaceFile, ArrayRef<StringRef> compiledCandidates,
+      StringRef swiftInterfaceFile, StringRef moduleDocPath,
+      StringRef sourceInfoPath, ArrayRef<StringRef> compiledCandidates,
       ArrayRef<StringRef> buildCommands,
       ArrayRef<ScannerImportStatementInfo> moduleImports,
       ArrayRef<ScannerImportStatementInfo> optionalModuleImports,
       ArrayRef<LinkLibrary> linkLibraries, bool isFramework, bool isStatic,
       bool isStrictMemorySafety, StringRef CASFileSystemRootID,
-      StringRef moduleCacheKey, StringRef userModuleVersion) {
+      StringRef moduleCacheKey, StringRef userModuleVersion,
+      StringRef moduleDocCacheKey = "",
+      StringRef moduleSourceInfoCacheKey = "") {
     return ModuleDependencyInfo(
         std::make_unique<SwiftInterfaceModuleDependenciesStorage>(
-            swiftInterfaceFile, compiledCandidates, moduleImports,
-            optionalModuleImports, buildCommands, linkLibraries, isFramework,
-            isStatic, isStrictMemorySafety, CASFileSystemRootID, moduleCacheKey,
-            userModuleVersion));
+            swiftInterfaceFile, moduleDocPath, sourceInfoPath,
+            compiledCandidates, moduleImports, optionalModuleImports,
+            buildCommands, linkLibraries, isFramework, isStatic,
+            isStrictMemorySafety, CASFileSystemRootID, moduleCacheKey,
+            userModuleVersion, moduleDocCacheKey, moduleSourceInfoCacheKey));
   }
 
   /// Describe the module dependencies for a serialized or parsed Swift module.
@@ -680,14 +708,16 @@ public:
       StringRef headerImport, StringRef definingModuleInterface,
       bool isFramework, bool isStatic, bool isBuiltWithCxxInterop,
       bool isResilient, bool isStrictMemorySafety, StringRef moduleCacheKey,
-      StringRef userModuleVer) {
+      StringRef userModuleVer, StringRef moduleDocCacheKey = "",
+      StringRef moduleSourceInfoCacheKey = "") {
     return ModuleDependencyInfo(
         std::make_unique<SwiftBinaryModuleDependencyStorage>(
             compiledModulePath, moduleDocPath, sourceInfoPath, moduleImports,
             optionalModuleImports, linkLibraries, serializedSearchPaths,
             headerImport, definingModuleInterface, isFramework, isStatic,
             isBuiltWithCxxInterop, isResilient, isStrictMemorySafety,
-            moduleCacheKey, userModuleVer));
+            moduleCacheKey, userModuleVer, moduleDocCacheKey,
+            moduleSourceInfoCacheKey));
   }
 
   /// Describe the main Swift module.
@@ -744,6 +774,50 @@ public:
 
   void updateModuleCacheKey(const std::string &key) {
     storage->moduleCacheKey = key;
+  }
+
+  StringRef getModuleDocCacheKey() const {
+    if (auto *textual = dyn_cast<SwiftInterfaceModuleDependenciesStorage>(
+            storage.get()))
+      return textual->moduleDocCacheKey;
+    if (auto *binary =
+            dyn_cast<SwiftBinaryModuleDependencyStorage>(storage.get()))
+      return binary->moduleDocCacheKey;
+    return "";
+  }
+
+  StringRef getModuleSourceInfoCacheKey() const {
+    if (auto *textual = dyn_cast<SwiftInterfaceModuleDependenciesStorage>(
+            storage.get()))
+      return textual->moduleSourceInfoCacheKey;
+    if (auto *binary =
+            dyn_cast<SwiftBinaryModuleDependencyStorage>(storage.get()))
+      return binary->moduleSourceInfoCacheKey;
+    return "";
+  }
+
+  void updateModuleDocCacheKey(const std::string &key) {
+    if (auto *textual = dyn_cast<SwiftInterfaceModuleDependenciesStorage>(
+            storage.get())) {
+      textual->moduleDocCacheKey = key;
+    } else if (auto *binary = dyn_cast<SwiftBinaryModuleDependencyStorage>(
+                   storage.get())) {
+      binary->moduleDocCacheKey = key;
+    } else {
+      llvm_unreachable("unexpected module dependency kind");
+    }
+  }
+
+  void updateModuleSourceInfoCacheKey(const std::string &key) {
+    if (auto *textual = dyn_cast<SwiftInterfaceModuleDependenciesStorage>(
+            storage.get())) {
+      textual->moduleSourceInfoCacheKey = key;
+    } else if (auto *binary = dyn_cast<SwiftBinaryModuleDependencyStorage>(
+                   storage.get())) {
+      binary->moduleSourceInfoCacheKey = key;
+    } else {
+      llvm_unreachable("unexpected module dependency kind");
+    }
   }
 
   void

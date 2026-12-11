@@ -730,3 +730,142 @@ TEST_F(ScanTest, TestConcurrentCachingQueries) {
   runConcurrentQueries(ScannerTool, CommandStr, LongWorkingDir);
 }
 
+TEST_F(ScanTest, TestCASModuleDocAndSourceInfoCAPI) {
+  SmallString<256> tempDir;
+  ASSERT_FALSE(llvm::sys::fs::createUniqueDirectory(
+      "ScanTest.TestCASModuleDocAndSourceInfoCAPI", tempDir));
+  SWIFT_DEFER { llvm::sys::fs::remove_directories(tempDir); };
+
+  std::string clientPath = createFilename(tempDir, "Client.swift");
+  ASSERT_FALSE(emitFileWithContents(clientPath, "import TextualDep\n"));
+
+  std::string modsDir = createFilename(tempDir, "mods");
+  std::string projectDir = createFilename(modsDir, "Project");
+  ASSERT_FALSE(llvm::sys::fs::create_directories(projectDir));
+
+  ASSERT_FALSE(emitFileWithContents(
+      modsDir, "TextualDep.swiftinterface",
+      "// swift-interface-format-version: 1.0\n"
+      "// swift-module-flags: -module-name TextualDep -swift-version 5 -parse-stdlib\n"
+      "public struct TextualThing {}\n"));
+
+  std::string docBytes = "textual-doc-bytes";
+  std::string siBytes = "textual-sourceinfo-bytes";
+  ASSERT_FALSE(emitFileWithContents(modsDir, "TextualDep.swiftdoc", docBytes));
+  ASSERT_FALSE(
+      emitFileWithContents(projectDir, "TextualDep.swiftsourceinfo", siBytes));
+
+  std::string casPath = createFilename(tempDir, "cas");
+  std::string moduleCachePath = createFilename(tempDir, "clang-module-cache");
+
+  // Compute expected CASIDs for the sidecar blobs in the same CAS.
+  auto casOpts = swiftscan_cas_options_create();
+  SWIFT_DEFER { swiftscan_cas_options_dispose(casOpts); };
+  swiftscan_cas_options_set_ondisk_path(casOpts, casPath.c_str());
+  swiftscan_string_ref_t casErr = {};
+  auto cas = swiftscan_cas_create_from_options(casOpts, &casErr);
+  ASSERT_NE(cas, nullptr);
+  ASSERT_EQ(casErr.data, nullptr);
+  SWIFT_DEFER { swiftscan_cas_dispose(cas); };
+
+  auto expectedDocID = swiftscan_cas_store(
+      cas, reinterpret_cast<uint8_t *>(docBytes.data()), docBytes.size(),
+      &casErr);
+  ASSERT_NE(expectedDocID.data, nullptr);
+  ASSERT_EQ(casErr.data, nullptr);
+  SWIFT_DEFER { swiftscan_string_dispose(expectedDocID); };
+
+  auto expectedSIID = swiftscan_cas_store(
+      cas, reinterpret_cast<uint8_t *>(siBytes.data()), siBytes.size(),
+      &casErr);
+  ASSERT_NE(expectedSIID.data, nullptr);
+  ASSERT_EQ(casErr.data, nullptr);
+  SWIFT_DEFER { swiftscan_string_dispose(expectedSIID); };
+
+  auto asStringRef = [](swiftscan_string_ref_t s) {
+    return s.data ? StringRef(static_cast<const char *>(s.data), s.length)
+                  : StringRef();
+  };
+  ASSERT_NE(asStringRef(expectedDocID), asStringRef(expectedSIID));
+
+  std::vector<std::string> cmdStr = {
+      "-scan-dependencies",
+      clientPath,
+      "-module-name",
+      "Client",
+      "-swift-version",
+      "5",
+      "-parse-stdlib",
+      "-disable-implicit-string-processing-module-import",
+      "-disable-implicit-concurrency-module-import",
+      "-cache-compile-job",
+      "-cas-path",
+      casPath,
+      "-module-cache-path",
+      moduleCachePath,
+      "-I",
+      modsDir,
+  };
+  for (auto &arg : cmdStr)
+    std::replace(arg.begin(), arg.end(), '\\', '/');
+  std::vector<const char *> cmd;
+  cmd.reserve(cmdStr.size());
+  for (const auto &arg : cmdStr)
+    cmd.push_back(arg.c_str());
+
+  auto depsOrErr = ScannerTool.getDependencies(cmd, tempDir);
+  ASSERT_FALSE(depsOrErr.getError());
+  auto *graph = depsOrErr.get();
+  SWIFT_DEFER { swiftscan_dependency_graph_dispose(graph); };
+
+  auto *diags = swiftscan_dependency_graph_get_diagnostics(graph);
+  for (size_t i = 0; i < diags->count; ++i)
+    ADD_FAILURE() << asStringRef(
+        swiftscan_diagnostic_get_message(diags->diagnostics[i])).str();
+
+  // Exercise textual C API getters on the real scanned dependency graph.
+  bool foundTextualDep = false;
+  auto *deps = swiftscan_dependency_graph_get_dependencies(graph);
+  for (size_t i = 0; i < deps->count; ++i) {
+    auto *mod = deps->modules[i];
+    if (asStringRef(swiftscan_module_info_get_module_name(mod)) !=
+        "swiftTextual:TextualDep")
+      continue;
+    auto *details = swiftscan_module_info_get_details(mod);
+    ASSERT_EQ(swiftscan_module_detail_get_kind(details),
+              SWIFTSCAN_DEPENDENCY_INFO_SWIFT_TEXTUAL);
+    EXPECT_TRUE(
+        asStringRef(swiftscan_swift_textual_detail_get_module_doc_path(details))
+            .ends_with("TextualDep.swiftdoc"));
+    EXPECT_TRUE(
+        asStringRef(
+            swiftscan_swift_textual_detail_get_module_source_info_path(details))
+            .ends_with("TextualDep.swiftsourceinfo"));
+    EXPECT_EQ(asStringRef(
+                  swiftscan_swift_textual_detail_get_module_doc_cache_key(
+                      details)),
+              asStringRef(expectedDocID));
+    EXPECT_EQ(
+        asStringRef(
+            swiftscan_swift_textual_detail_get_module_source_info_cache_key(
+                details)),
+        asStringRef(expectedSIID));
+    foundTextualDep = true;
+  }
+  EXPECT_TRUE(foundTextualDep);
+
+  // Exercise binary C API getters directly.
+  swiftscan_module_details_s binDetails = {};
+  binDetails.kind = SWIFTSCAN_DEPENDENCY_INFO_SWIFT_BINARY;
+  binDetails.swift_binary_details.module_doc_cache_key = expectedDocID;
+  binDetails.swift_binary_details.module_source_info_cache_key = expectedSIID;
+  EXPECT_EQ(
+      asStringRef(
+          swiftscan_swift_binary_detail_get_module_doc_cache_key(&binDetails)),
+      asStringRef(expectedDocID));
+  EXPECT_EQ(asStringRef(
+                swiftscan_swift_binary_detail_get_module_source_info_cache_key(
+                    &binDetails)),
+            asStringRef(expectedSIID));
+}
+
