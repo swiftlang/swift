@@ -13,13 +13,6 @@
 // CLAMPED-LABEL: "precise": "s:8Inferred7ClampedV",
 // CLAMPED: "availability": [
 // CLAMPED-NEXT:   {
-// CLAMPED-NEXT:     "domain": "iOS",
-// CLAMPED-NEXT:     "introduced": {
-// CLAMPED-NEXT:       "major": 13,
-// CLAMPED-NEXT:       "minor": 0
-// CLAMPED-NEXT:     }
-// CLAMPED-NEXT:   },
-// CLAMPED-NEXT:   {
 // CLAMPED-NEXT:     "domain": "visionOS",
 // CLAMPED-NEXT:     "introduced": {
 // CLAMPED-NEXT:       "major": 1,
@@ -33,13 +26,6 @@ public struct Clamped {}
 // MAPPED-LABEL: "precise": "s:8Inferred6MappedV",
 // MAPPED: "availability": [
 // MAPPED-NEXT:   {
-// MAPPED-NEXT:     "domain": "iOS",
-// MAPPED-NEXT:     "introduced": {
-// MAPPED-NEXT:       "major": 17,
-// MAPPED-NEXT:       "minor": 4
-// MAPPED-NEXT:     }
-// MAPPED-NEXT:   },
-// MAPPED-NEXT:   {
 // MAPPED-NEXT:     "domain": "visionOS",
 // MAPPED-NEXT:     "introduced": {
 // MAPPED-NEXT:       "major": 1,
@@ -52,18 +38,6 @@ public struct Mapped {}
 
 // DEPRECATED-LABEL: "precise": "s:8Inferred10DeprecatedV",
 // DEPRECATED: "availability": [
-// DEPRECATED-NEXT:   {
-// DEPRECATED-NEXT:     "domain": "iOS",
-// DEPRECATED-NEXT:     "introduced": {
-// DEPRECATED-NEXT:       "major": 13,
-// DEPRECATED-NEXT:       "minor": 0
-// DEPRECATED-NEXT:     },
-// DEPRECATED-NEXT:     "deprecated": {
-// DEPRECATED-NEXT:       "major": 17,
-// DEPRECATED-NEXT:       "minor": 4
-// DEPRECATED-NEXT:     },
-// DEPRECATED-NEXT:     "message": "Use Mapped instead."
-// DEPRECATED-NEXT:   },
 // DEPRECATED-NEXT:   {
 // DEPRECATED-NEXT:     "domain": "visionOS",
 // DEPRECATED-NEXT:     "introduced": {
@@ -84,13 +58,6 @@ public struct Deprecated {}
 // EXPLICIT-LABEL: "precise": "s:8Inferred8ExplicitV",
 // EXPLICIT: "availability": [
 // EXPLICIT-NEXT:   {
-// EXPLICIT-NEXT:     "domain": "iOS",
-// EXPLICIT-NEXT:     "introduced": {
-// EXPLICIT-NEXT:       "major": 13,
-// EXPLICIT-NEXT:       "minor": 0
-// EXPLICIT-NEXT:     }
-// EXPLICIT-NEXT:   },
-// EXPLICIT-NEXT:   {
 // EXPLICIT-NEXT:     "domain": "visionOS",
 // EXPLICIT-NEXT:     "introduced": {
 // EXPLICIT-NEXT:       "major": 1,
@@ -106,13 +73,6 @@ public struct Explicit {}
 public struct Outer {
   // INHERITED-LABEL: "precise": "s:8Inferred5OuterV6memberyyF",
   // INHERITED: "availability": [
-  // INHERITED-NEXT:   {
-  // INHERITED-NEXT:     "domain": "iOS",
-  // INHERITED-NEXT:     "introduced": {
-  // INHERITED-NEXT:       "major": 13,
-  // INHERITED-NEXT:       "minor": 0
-  // INHERITED-NEXT:     }
-  // INHERITED-NEXT:   },
   // INHERITED-NEXT:   {
   // INHERITED-NEXT:     "domain": "visionOS",
   // INHERITED-NEXT:     "introduced": {
