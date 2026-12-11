@@ -1160,7 +1160,7 @@ extension ContiguousArray {
       )
       // Update self.count even when `initializer` throws an error,
       // but avoid writing to _swiftEmptyArrayStorage.
-      if initializedCount > 0 {
+      if unsafeUninitializedCapacity > 0 {
         self._buffer.mutableCount = initializedCount
       }
       _endMutation()
