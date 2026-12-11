@@ -8010,6 +8010,46 @@ static bool haveSameParameterTypes(const ValueDecl *a, const ValueDecl *b) {
   return true;
 }
 
+/// Whether \p func, a safe `@cxx @implementation`, has the parameters of the
+/// declaration that a safe implementation of \p imported must match. They are
+/// not those of the imported function, as a span stands for a pointer and its
+/// count.
+static bool haveSameSafeParameterTypes(const AbstractFunctionDecl *func,
+                                       const ValueDecl *imported) {
+  const auto *importedFunc = dyn_cast<AbstractFunctionDecl>(imported);
+  if (!importedFunc)
+    return false;
+
+  FuncDecl *expected = evaluateOrDefault(
+      func->getASTContext().evaluator,
+      ExpectedSafeFFImplDeclRequest{importedFunc, /*isCxx=*/true}, nullptr);
+  if (!expected)
+    return false;
+
+  const auto *params = func->getParameters();
+  const auto *expectedParams = expected->getParameters();
+  if (params->size() != expectedParams->size())
+    return false;
+  const auto *importedParams = importedFunc->getParameters();
+  for (unsigned i = 0, n = params->size(); i != n; ++i) {
+    const ParamDecl *param = params->get(i);
+    const ParamDecl *expectedParam = expectedParams->get(i);
+    Type expectedType = expectedParam->getInterfaceType();
+    if (!param->getInterfaceType()->isEqual(expectedType))
+      return false;
+    // `inout` tells a C++ reference from a value. The type checker diagnoses
+    // the specifier of a transformed parameter.
+    const auto *clangParam =
+        cast<clang::ParmVarDecl>(expectedParam->getClangDecl());
+    const ParamDecl *importedParam =
+        importedParams->get(clangParam->getFunctionScopeIndex());
+    if (expectedType->isEqual(importedParam->getInterfaceType()) &&
+        param->isInOut() != importedParam->isInOut())
+      return false;
+  }
+  return true;
+}
+
 /// Select, among the imported \p candidates sharing \p func's foreign name,
 /// the one(s) \p func implements. Parameter types pick the overload, except
 /// for a const/non-const pair, which shares them and imports as non-mutating
@@ -8020,10 +8060,16 @@ selectImplementedOverloads(const AbstractFunctionDecl *func,
   if (candidates.size() <= 1)
     return candidates;
 
+  bool isSafeCxxImpl =
+      func->getAttrs().hasAttribute<CxxDeclAttr>() && func->isSafeFFImpl();
+
   TinyPtrVector<Decl *> selected;
-  for (Decl *candidate : candidates)
-    if (haveSameParameterTypes(func, cast<ValueDecl>(candidate)))
+  for (Decl *candidate : candidates) {
+    const auto *imported = cast<ValueDecl>(candidate);
+    if (isSafeCxxImpl ? haveSameSafeParameterTypes(func, imported)
+                      : haveSameParameterTypes(func, imported))
       selected.push_back(candidate);
+  }
 
   if (selected.size() > 1) {
     auto isMutating = [](const Decl *decl) {

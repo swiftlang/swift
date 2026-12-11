@@ -2034,8 +2034,8 @@ ERROR(attr_objc_implementation_func_not_found,none,
       (StringRef, ValueDecl*))
 ERROR(attr_objc_implementation_func_ambiguous_overload,none,
       "%kind0 could implement any of several imported overloads of '%1' that "
-      "have the same signature in Swift",
-      (ValueDecl*, StringRef))
+      "have the same %select{signature in Swift|safe-interop signature}2",
+      (ValueDecl*, StringRef, bool))
 NOTE(attr_objc_implementation_fixit_remove_category_name,none,
      "remove arguments to implement the main '@interface' for this class",
      ())

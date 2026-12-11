@@ -1832,8 +1832,12 @@ void swift::attachSafeFFImplPeerMacroIfNeeded(Decl *decl) {
       return;
   }
 
-  Decl *implDecl = AFD->getImplementedObjCDecl();
-  auto *importedAFD = dyn_cast_or_null<AbstractFunctionDecl>(implDecl);
+  // An implementation that could implement any of several overloads, which
+  // the attribute checker diagnoses, implements nothing.
+  auto interfaces = AFD->getAllImplementedObjCDecls();
+  if (interfaces.size() != 1)
+    return;
+  auto *importedAFD = dyn_cast<AbstractFunctionDecl>(interfaces.front());
   if (!importedAFD ||
       !isa_and_nonnull<clang::FunctionDecl>(importedAFD->getClangDecl()))
     return;
@@ -2086,7 +2090,7 @@ visitObjCImplementationAttr(ObjCImplementationAttr *attr) {
         // function could implement any of them.
         diagnose(attr->getLocation(),
                  diag::attr_objc_implementation_func_ambiguous_overload, AFD,
-                 AFD->getCDeclName());
+                 AFD->getCDeclName(), isSafe);
         for (auto *interface : interfaces)
           interface->diagnose(diag::found_candidate);
       }
