@@ -27,6 +27,56 @@ using namespace LiteralExprFolding;
 
 namespace {
 
+/// Determine whether the given call is to the standard library's
+/// `Cell.init(_:)` or `MutableCell.init(_:)`.
+static bool isCellInitializerCall(const CallExpr *callExpr) {
+  auto *ctor = dyn_cast_or_null<ConstructorDecl>(callExpr->getCalledValue());
+  if (!ctor || callExpr->getArgs()->size() != 1)
+    return false;
+
+  auto &ctx = ctor->getASTContext();
+  auto *nominal = ctor->getDeclContext()->getSelfNominalTypeDecl();
+  if (!nominal ||
+      (nominal != ctx.getCellDecl() && nominal != ctx.getMutableCellDecl()))
+    return false;
+
+  // Only the designated initializer that takes the initial value.
+  auto *params = ctor->getParameters();
+  return params->size() == 1 && params->get(0)->getArgumentName().empty();
+}
+
+/// Determine whether a value of the given type can be stored in a cell that
+/// is constant-initialized.
+///
+/// Excluded value types, each of which needs more support in static
+/// initialization:
+/// - Swift function values: a cell stores its value maximally abstracted,
+///   which requires a reabstraction thunk.
+/// - Metatypes: these aren't supported in static initializers of any global.
+/// - Nested cells: the inner cell is moved from a temporary, which static
+///   initialization can't follow.
+static bool isSupportedCellValueType(Type type) {
+  if (type->isStdlibInteger() || type->isFloat() || type->isDouble() ||
+      type->isBool())
+    return true;
+
+  if (auto *fnType = type->getAs<AnyFunctionType>())
+    return fnType->getExtInfo().getRepresentation() ==
+           FunctionTypeRepresentation::CFunctionPointer;
+
+  if (auto *tupleType = type->getAs<TupleType>()) {
+    for (auto eltType : tupleType->getElementTypes())
+      if (!isSupportedCellValueType(eltType))
+        return false;
+    return true;
+  }
+
+  if (type->isInlineArray())
+    return isSupportedCellValueType(type->getInlineArrayElementType());
+
+  return false;
+}
+
 // Per SE-0492:
 // A constant expression is syntactically one of:
 // - an integer literal using any of standard integer types (Int, UInt,
@@ -42,6 +92,8 @@ namespace {
 // - a tuple composed of only other constant expressions
 // - an array literal of type InlineArray composed of only other constant
 //   expressions
+// - a call to Cell.init(_:) or MutableCell.init(_:) whose argument is a
+//   constant expression of a type the cell can be constant-initialized with
 static std::optional<std::pair<const Expr *, IllegalConstError>>
 checkSupportedWithSectionAttribute(const Expr *expr,
                                    const DeclContext *declContext) {
@@ -232,6 +284,18 @@ checkSupportedWithSectionAttribute(const Expr *expr,
     if (const IdentityExpr *identityExpr = dyn_cast<IdentityExpr>(expr)) {
       expressionsToCheck.push_back(identityExpr->getSubExpr());
       continue;
+    }
+
+    // Initializing a Cell or MutableCell from a constant expression is
+    // allowed, because the cell has the same layout as its value.
+    if (const CallExpr *callExpr = dyn_cast<CallExpr>(expr)) {
+      if (isCellInitializerCall(callExpr)) {
+        auto *arg = callExpr->getArgs()->getExpr(0);
+        if (!isSupportedCellValueType(arg->getType()))
+          return std::make_pair(arg, IllegalConstError::TypeNotSupported);
+        expressionsToCheck.push_back(arg);
+        continue;
+      }
     }
 
     // Function calls and constructors are not allowed
