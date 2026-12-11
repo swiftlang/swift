@@ -88,7 +88,7 @@ extension SwitchEnumInst : OnoneSimplifiable, SILCombineSimplifiable {
   ///   bb2:
   /// ```
   /// This requires that the enum's lifetime ends in _all_ case blocks, either with an
-  /// `unchecked_enum_data` or with a `destroy_value`.
+  /// `unchecked_enum_data`, a `destroy_value` or an `end_lifetime`.
   private func forwardBorrowToOwned(_ context: SimplifyContext) -> Bool {
     guard let beginBorrow = enumOp as? BeginBorrowInst,
           beginBorrow.uses.ignoreDebugUses.ignore(user: self).hasOnlyUsers(ofType: EndBorrowInst.self),
@@ -127,6 +127,11 @@ extension SwitchEnumInst : OnoneSimplifiable, SILCombineSimplifiable {
         }
       case is DestroyValueInst:
         break
+      case is EndLifetimeInst:
+        // FIXME: Is it possible to have an owned payload argument here?
+        // If so, what should we do?
+        guard ownedPayloadArgument(of: block) == nil else { return false }
+        break
       default:
         return false
       }
@@ -162,6 +167,9 @@ extension SwitchEnumInst : OnoneSimplifiable, SILCombineSimplifiable {
           // itself consumes the enum and there is nothing left to destroy in the case block.
           context.erase(instruction: destroy)
         }
+      case let endLifetime as EndLifetimeInst:
+        // The switch consumes the enum
+        context.erase(instruction: endLifetime)
       default:
         fatalError("unexpected user of the owned enum")
       }
