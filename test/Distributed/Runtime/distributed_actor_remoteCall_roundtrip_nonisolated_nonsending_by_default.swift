@@ -51,12 +51,6 @@ extension Greeter {
   }
 }
 
-nonisolated extension Greeter {
-  distributed func echoInNonisolatedExtension(name: String) -> String {
-    return "Echo: \(name) (impl on: \(self.id))"
-  }
-}
-
 struct SomeError: Error {}
 
 // ==== Test -------------------------------------------------------------------
@@ -82,7 +76,6 @@ func test() async throws {
 
   // just double check there's no surprises with distributed thunks in extensions
   _ = try await ref.echoInExtension(name: "Bob")
-  _ = try await ref.echoInNonisolatedExtension(name: "Alice")
 
   print("OK") // CHECK: OK
 }

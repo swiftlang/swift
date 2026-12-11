@@ -287,3 +287,47 @@ func enclosingFunc() {
   // expected-error@-1{{distributed computed property can only be declared in 'DistributedActor' type}}
   _ = nestedDistributedVar
 }
+
+// ==== -----------------------------------------------------------------------
+// MARK: 'distributed' declarations not isolated to their actor
+
+// A distributed function or computed property must be isolated to its
+// distributed actor; with any other isolation a call on a potentially remote
+// actor would not go through the distributed thunk.
+
+@globalActor actor CustomGlobalActor {
+  static let shared = CustomGlobalActor()
+}
+
+protocol GlobalActorDistributedRequirement: DistributedActor {
+  @MainActor distributed func requirement() async
+  // expected-error@-1{{distributed instance method 'requirement()' cannot be isolated to global actor 'MainActor'}}{{3-14=}}
+}
+
+distributed actor GlobalActorIsolatedMembers {
+  @MainActor distributed func mainActorFunc() async {}
+  // expected-error@-1{{distributed instance method 'mainActorFunc()' cannot be isolated to global actor 'MainActor'}}{{3-14=}}
+
+  @CustomGlobalActor distributed func customGlobalActorFunc() {}
+  // expected-error@-1{{distributed instance method 'customGlobalActorFunc()' cannot be isolated to global actor 'CustomGlobalActor'}}{{3-22=}}
+
+  @MainActor distributed var mainActorVar: Int { 0 }
+  // expected-error@-1{{distributed property 'mainActorVar' cannot be isolated to global actor 'MainActor'}}{{3-14=}}
+
+  @MainActor func mainActorNotDistributed() {} // ok
+}
+
+@MainActor extension GlobalActorIsolatedMembers { // expected-note{{isolation inherited from this extension}}
+  distributed func inferredMainActorFunc() async {}
+  // expected-error@-1{{distributed instance method 'inferredMainActorFunc()' cannot be isolated to global actor 'MainActor'}}
+}
+
+distributed actor NonisolatedMembers {
+  nonisolated distributed var nonisolatedVar: Int { 0 }
+  // expected-error@-1{{distributed property 'nonisolatedVar' cannot be 'nonisolated'}}
+}
+
+nonisolated extension NonisolatedMembers { // expected-note{{isolation inherited from this extension}}
+  distributed var inferredNonisolatedVar: Int { 0 }
+  // expected-error@-1{{distributed property 'inferredNonisolatedVar' cannot be 'nonisolated'}}
+}
