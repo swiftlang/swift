@@ -1,6 +1,9 @@
 // RUN: %empty-directory(%t)
 // RUN: %target-swift-frontend-emit-module -emit-module-path %t/FakeDistributedActorSystems.swiftmodule -module-name FakeDistributedActorSystems -target %target-swift-5.7-abi-triple %S/Inputs/FakeDistributedActorSystems.swift
-// RUN: %target-swift-frontend -typecheck -verify -target %target-swift-5.7-abi-triple -I %t 2>&1 %s
+// The distributed thunk synthesized for the invalid synchronous
+// 'nonisolatedSyncDistributed()' produces an 'await' warning at an unknown location.
+// RUN: %target-swift-frontend -typecheck -verify -verify-ignore-unknown -verify-additional-prefix disabled- -target %target-swift-5.7-abi-triple -I %t 2>&1 %s
+// RUN: %if swift_feature_NonisolatedDistributedFunctions %{ %target-swift-frontend -typecheck -verify -verify-ignore-unknown -verify-additional-prefix enabled- -enable-experimental-feature NonisolatedDistributedFunctions -target %target-swift-5.7-abi-triple -I %t 2>&1 %s %}
 // REQUIRES: concurrency
 // REQUIRES: distributed
 
@@ -19,6 +22,11 @@ distributed actor DA {
   let local: Int = 42
   // expected-note@-1{{access to property 'local' is only permitted within distributed actor 'DA'}}
   // expected-note@-2{{access to property 'local' is only permitted within distributed actor 'DA'}}
+  // expected-note@-3{{access to property 'local' is only permitted within distributed actor 'DA'}}
+  // expected-note@-4{{access to property 'local' is only permitted within distributed actor 'DA'}}
+
+  var mutableState: Int = 0
+  // expected-note@-1{{access to property 'mutableState' is only permitted within distributed actor 'DA'}}
 
   nonisolated let nope: Int = 13
   // expected-error@-1{{'nonisolated' can not be applied to distributed actor stored properties}}
@@ -44,14 +52,33 @@ distributed actor DA {
   }
 
   nonisolated distributed func nonisolatedDistributed() async {
-    // expected-error@-1{{cannot declare method 'nonisolatedDistributed()' as both 'nonisolated' and 'distributed'}}{{3-15=}}
+    // expected-disabled-error@-1{{cannot declare method 'nonisolatedDistributed()' as both 'nonisolated' and 'distributed'}}{{3-15=}}
     fatalError()
   }
 
   distributed nonisolated func distributedNonisolated() async {
-    // expected-error@-1{{cannot declare method 'distributedNonisolated()' as both 'nonisolated' and 'distributed'}}{{15-27=}}
+    // expected-disabled-error@-1{{cannot declare method 'distributedNonisolated()' as both 'nonisolated' and 'distributed'}}{{15-27=}}
     fatalError()
   }
+
+  // With NonisolatedDistributedFunctions an 'async' distributed func may be
+  // 'nonisolated' or 'nonisolated(nonsending)'. It is not isolated to the
+  // actor, so it can't touch the actor's isolated state.
+  nonisolated(nonsending) distributed func nonsendingDistributed() async {
+    // expected-disabled-error@-1{{cannot declare method 'nonsendingDistributed()' as both 'nonisolated' and 'distributed'}}{{3-27=}}
+    _ = self.local // expected-error{{distributed actor-isolated property 'local' can not be accessed from a nonisolated context}}
+    self.mutableState = 1 // expected-error{{distributed actor-isolated property 'mutableState' can not be accessed from a nonisolated context}}
+    _ = self.id // ok, always available
+  }
+
+  nonisolated distributed func plainNonisolatedDistributed() async -> Int {
+    // expected-disabled-error@-1{{cannot declare method 'plainNonisolatedDistributed()' as both 'nonisolated' and 'distributed'}}{{3-15=}}
+    return self.local // expected-error{{distributed actor-isolated property 'local' can not be accessed from a nonisolated context}}
+  }
+
+  nonisolated distributed func nonisolatedSyncDistributed() {}
+  // expected-disabled-error@-1{{cannot declare method 'nonisolatedSyncDistributed()' as both 'nonisolated' and 'distributed'}}{{3-15=}}
+  // expected-enabled-error@-2{{'nonisolated' distributed instance method 'nonisolatedSyncDistributed()' must be 'async'}}{{3-15=}}
 
   nonisolated lazy var a = 0 // expected-error {{'nonisolated' can not be applied to distributed actor stored properties}}
   @P nonisolated var b = 0 // expected-error {{'nonisolated' can not be applied to distributed actor stored properties}}
@@ -74,4 +101,10 @@ func invalidIsolatedCall<DA: DistributedActor> (
       await closure(actor)
     }
   }
+}
+
+func test_nonisolated_distributed_calls(da: DA) async throws {
+  // Called through the distributed thunk either way.
+  try await da.nonsendingDistributed()
+  try await da.nonisolatedDistributed()
 }

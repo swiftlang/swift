@@ -6558,6 +6558,9 @@ ERROR(nonisolated_distributed_actor_storage,none,
 ERROR(distributed_actor_func_nonisolated, none,
       "cannot declare method %0 as both 'nonisolated' and 'distributed'",
       (DeclName))
+ERROR(distributed_actor_func_nonisolated_not_async, none,
+      "'nonisolated' %kind0 must be 'async'",
+      (const ValueDecl *))
 ERROR(distributed_member_global_actor_isolated, none,
       "%kind0 cannot be isolated to global actor %1",
       (const ValueDecl *, Type))

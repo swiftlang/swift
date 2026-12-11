@@ -959,6 +959,15 @@ static bool usesFeatureNondeinitableTypes(Decl *decl) {
 UNINTERESTING_FEATURE(ModernImportedCArrays)
 UNINTERESTING_FEATURE(ModernImportedCArraysOnly)
 
+static bool usesFeatureNonisolatedDistributedFunctions(Decl *decl) {
+  auto *func = dyn_cast<AbstractFunctionDecl>(decl);
+  if (!func || !func->isDistributed())
+    return false;
+
+  auto *attr = func->getAttrs().getAttribute<NonisolatedAttr>();
+  return attr && !attr->isImplicit();
+}
+
 
 // ----------------------------------------------------------------------------
 // MARK: - FeatureSet

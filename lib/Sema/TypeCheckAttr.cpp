@@ -9039,13 +9039,28 @@ void AttributeChecker::visitDistributedActorAttr(DistributedActorAttr *attr) {
       return;
     }
 
-    // distributed func cannot be simultaneously nonisolated
+    // A distributed func can only be 'nonisolated' or
+    // 'nonisolated(nonsending)' with NonisolatedDistributedFunctions. 
+    // It is then still called through its distributed thunk.
     if (auto nonisolated =
             funcDecl->getAttrs().getAttribute<NonisolatedAttr>()) {
-      diagnoseAndRemoveAttr(nonisolated,
-                            diag::distributed_actor_func_nonisolated,
-                            funcDecl->getName());
-      return;
+      if (!Ctx.LangOpts.hasFeature(
+              Feature::NonisolatedDistributedFunctions) ||
+          nonisolated->isUnsafe()) {
+        diagnoseAndRemoveAttr(nonisolated,
+                              diag::distributed_actor_func_nonisolated,
+                              funcDecl->getName());
+        return;
+      }
+
+      // 'nonisolated(nonsending)' on a synchronous function is diagnosed
+      // when checking that attribute.
+      if (!funcDecl->hasAsync() && !nonisolated->isNonSending()) {
+        diagnoseAndRemoveAttr(nonisolated,
+                              diag::distributed_actor_func_nonisolated_not_async,
+                              funcDecl);
+        return;
+      }
     }
 
     // distributed func must be declared inside an distributed actor

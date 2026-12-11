@@ -648,6 +648,12 @@ deriveBodyDistributed_thunk(AbstractFunctionDecl *thunk, void *context) {
 }
 
 bool swift::distributedThunkShouldBeNonisolatedNonsending(FuncDecl *func) {
+  // A 'nonisolated(nonsending)' distributed function runs on its caller's
+  // isolation, so the thunk must pass that isolation through to it.
+  if (!isa<AccessorDecl>(func) &&
+      getActorIsolation(func).isNonisolatedNonsending())
+    return true;
+
   auto *DC = func->getDeclContext();
   auto *actorNominal = DC->getSelfNominalTypeDecl();
   if (!actorNominal)
