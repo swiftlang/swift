@@ -1868,6 +1868,7 @@ public:
   emitCanonicalTypeProtocolConformance(const ConformanceDescription &record);
   void emitNestedTypeDecls(DeclRange members);
   void emitClangDecl(const clang::Decl *decl);
+  void emitClangModuleInitializers();
 
   void finalizeClangCodeGen();
   void finishEmitAfterTopLevel();

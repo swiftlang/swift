@@ -380,6 +380,58 @@ void IRGenModule::emitClangDecl(const clang::Decl *decl) {
   }
 }
 
+void IRGenModule::emitClangModuleInitializers() {
+  if (!Context.LangOpts.EnableCXXInterop)
+    return;
+
+  auto &clangContext = *const_cast<clang::ASTContext *>(ClangASTContext);
+  bool emitStrongExternal =
+      Context.LangOpts.hasFeature(Feature::EmitAllClangModuleInitializers);
+
+  llvm::SmallPtrSet<clang::Module *, 16> visited;
+
+  // Like Clang CodeGen, emit each module's initializers in order and visit an
+  // imported module at its ImportDecl, so initializers run in the order they
+  // would if the headers were included textually.
+  std::function<void(clang::Module *)> visit = [&](auto *mod) {
+    if (!mod || !visited.insert(mod).second)
+      return;
+
+    for (clang::Decl *init : clangContext.getModuleInitializers(mod)) {
+      if (auto *importDecl = dyn_cast<clang::ImportDecl>(init)) {
+        visit(importDecl->getImportedModule());
+        continue;
+      }
+
+      // Clang lists strong external definitions because another TU might
+      // need the symbol, not for their initializers. Emitting them would
+      // duplicate the definition in the library that owns the header.
+      if (auto *var = dyn_cast<clang::VarDecl>(init);
+          var && !emitStrongExternal &&
+          !clang::isDiscardableGVALinkage(
+              clangContext.GetGVALinkageForVariable(var))) {
+        continue;
+      }
+
+      emitClangDecl(init);
+    }
+
+    // Like Clang, skip explicit submodules; they must be imported explicitly.
+    for (clang::Module *submodule : mod->submodules()) {
+      if (!submodule->IsExplicit)
+        visit(submodule);
+    }
+  };
+
+  SmallVector<ImportedModule, 8> imports;
+  getSwiftModule()->getImportedModules(imports,
+                                       ModuleDecl::getImportFilterLocal());
+  for (auto &import : imports) {
+    visit(const_cast<clang::Module *>(
+        import.importedModule->findUnderlyingClangModule()));
+  }
+}
+
 llvm::Constant *
 IRGenModule::getAddrOfClangGlobalDecl(clang::GlobalDecl global,
                                       ForDefinition_t forDefinition) {
