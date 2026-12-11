@@ -23,7 +23,7 @@ func mutate(_ v: inout NC) {}
 
 // Where the global is first initialized, it doesn't start out initialized: in top-level code, or
 // in its lazy initializer.
-// SCRIPT-LABEL: sil [ossa] [opaque] @main :
+// SCRIPT-LABEL: sil [ossa] [opaque] @{{main|__main_argc_argv}} :
 // SCRIPT:         [[G:%.*]] = global_addr @$s7globals8globalNCAA0C0Vvp
 // SCRIPT:         store {{%.*}} to [init] [[G]]
 // LIBRARY-LABEL: sil private [global_init_once_fn] [ossa] [opaque] @$s7globals8globalNC_WZ :
