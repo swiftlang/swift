@@ -1151,24 +1151,48 @@ unsigned int TypeBase::getOptionalityDepth() {
 
 Type TypeBase::stripConcurrency(bool recurse, bool dropGlobalActor,
                                 bool dropIsolation) {
-  // FIXME: Can this not just be a recursive type transform?
+  return Type(this).transformRec(
+      [=](TypeBase *t) -> std::optional<Type> {
+    // A `Sendable` constraint carries no meaning once stripped.
+    if (auto *proto = dyn_cast<ProtocolType>(t)) {
+      if (proto->getDecl()->isSpecificProtocol(KnownProtocolKind::Sendable))
+        return t->getASTContext().TheAnyType;
+      return std::nullopt;
+    }
 
-  // Look through optionals.
-  if (Type optionalObject = getOptionalObjectType()) {
-    Type newOptionalObject = optionalObject->stripConcurrency(
-        recurse, dropGlobalActor, dropIsolation);
-    if (optionalObject->isEqual(newOptionalObject))
-      return Type(this);
+    // Unwrap an existential over a class type once its constraint is
+    // stripped; otherwise rebuild it below through the transform.
+    if (auto *existential = dyn_cast<ExistentialType>(t)) {
+      Type newConstraint = existential->getConstraintType()->stripConcurrency(
+          recurse, dropGlobalActor, dropIsolation);
+      if (newConstraint.getPointer() ==
+          existential->getConstraintType().getPointer())
+        return Type(t);
+      if (newConstraint->getClassDecl())
+        return newConstraint;
+      return Type(ExistentialType::get(newConstraint));
+    }
 
-    return OptionalType::get(newOptionalObject);
-  }
+    auto *fnType = dyn_cast<AnyFunctionType>(t);
+    if (!fnType) {
+      // Without recursion, nominal generic arguments and tuple elements
+      // keep their attributes; every other container still recurses
+      // through the transform below.
+      if (!recurse) {
+        if (isa<TupleType>(t))
+          return Type(t);
+        if (auto *nt = dyn_cast<NominalType>(t);
+            nt && nt->hasGenericArgs() && !nt->getOptionalObjectType())
+          return Type(t);
+      }
+      return std::nullopt;
+    }
 
-  // Function types.
-  if (auto fnType = getAs<AnyFunctionType>()) {
-    // Strip off Sendable and (possibly) the global actor.
+    // Strip Sendable, the preconcurrency bit, and (optionally) isolation
+    // from the ExtInfo itself.
     ASTExtInfo extInfo =
         fnType->hasExtInfo() ? fnType->getExtInfo() : ASTExtInfo();
-    extInfo = extInfo.withSendable(false);
+    extInfo = extInfo.withSendable(false).withPreconcurrency(false);
     if (dropGlobalActor && extInfo.getGlobalActor())
       extInfo = extInfo.withoutIsolation();
 
@@ -1212,7 +1236,8 @@ Type TypeBase::stripConcurrency(bool recurse, bool dropGlobalActor,
 
       for (auto yield : fnType->getYields()) {
         newYields.emplace_back(
-            yield.getType()->stripConcurrency(recurse, dropGlobalActor),
+            yield.getType()->stripConcurrency(recurse, dropGlobalActor,
+                                              dropIsolation),
             yield.getFlags());
       }
       yields = newYields;
@@ -1252,141 +1277,87 @@ Type TypeBase::stripConcurrency(bool recurse, bool dropGlobalActor,
     } else {
       newFnType = FunctionType::get(params, yields, resultType, extInfo);
     }
-    if (newFnType->isEqual(this))
-      return Type(this);
+    if (newFnType->isEqual(t))
+      return Type(t);
 
     return newFnType;
-  }
-
-  if (auto existentialType = getAs<ExistentialType>()) {
-    auto newConstraintType =
-        existentialType->getConstraintType()->stripConcurrency(
-            recurse, dropGlobalActor, dropIsolation);
-    if (newConstraintType.getPointer() ==
-            existentialType->getConstraintType().getPointer())
-      return Type(this);
-
-    if (newConstraintType->getClassDecl())
-      return newConstraintType;
-
-    return ExistentialType::get(newConstraintType);
-  }
-
-  if (auto protocolType = getAs<ProtocolType>()) {
-    if (protocolType->getDecl()->isSpecificProtocol(
-            KnownProtocolKind::Sendable))
-      return getASTContext().TheAnyType;
-
-    return Type(this);
-  }
-
-  if (auto protocolCompositionType = getAs<ProtocolCompositionType>()) {
-    SmallVector<Type, 4> newMembers;
-    auto members = protocolCompositionType->getMembers();
-    for (unsigned i : indices(members)) {
-      auto memberType = members[i];
-      auto newMemberType =
-          memberType->stripConcurrency(recurse, dropGlobalActor, dropIsolation);
-      if (!newMembers.empty()) {
-        newMembers.push_back(newMemberType);
-        continue;
-      }
-
-      if (memberType.getPointer() != newMemberType.getPointer()) {
-        newMembers.append(members.begin(), members.begin() + i);
-        newMembers.push_back(newMemberType);
-        continue;
-      }
-    }
-
-    if (!newMembers.empty()) {
-      return ProtocolCompositionType::get(
-          getASTContext(), newMembers,
-          protocolCompositionType->getInverses(),
-          protocolCompositionType->hasExplicitAnyObject());
-    }
-
-    return Type(this);
-  }
-
-  if (auto existentialMetatype = getAs<ExistentialMetatypeType>()) {
-    auto instanceType = existentialMetatype->getExistentialInstanceType();
-    auto newInstanceType =
-        instanceType->stripConcurrency(recurse, dropGlobalActor, dropIsolation);
-    if (instanceType.getPointer() != newInstanceType.getPointer()) {
-      std::optional<MetatypeRepresentation> repr;
-      if (existentialMetatype->hasRepresentation())
-        repr = existentialMetatype->getRepresentation();
-      return ExistentialMetatypeType::get(
-          newInstanceType, repr, getASTContext());
-    }
-
-    return Type(this);
-  }
-
-  if (auto *NT = getAs<NominalType>();
-      NT && NT->hasGenericArgs()) {
-    if (!recurse)
-      return Type(this);
-
-    bool anyChanged = false;
-    SmallVector<Type, 2> genericArgs;
-    llvm::transform(NT->getGenericArgs(), std::back_inserter(genericArgs),
-                    [&](Type argTy) {
-                      auto newArgTy = argTy->stripConcurrency(
-                          recurse, dropGlobalActor, dropIsolation);
-                      anyChanged |= !newArgTy->isEqual(argTy);
-                      return newArgTy;
-                    });
-
-    // FIXME: parent type
-
-    return anyChanged ? NominalType::get(NT->getDecl(), NT->getParent(),
-                                         genericArgs, NT->getASTContext())
-                      : Type(this);
-  }
-
-  if (auto *tuple = getAs<TupleType>()) {
-    if (!recurse)
-      return Type(this);
-
-    bool anyChanged = false;
-    SmallVector<TupleTypeElt, 2> elts;
-    llvm::transform(
-        tuple->getElements(), std::back_inserter(elts), [&](const auto &elt) {
-          auto eltTy = elt.getType();
-          auto strippedTy =
-              eltTy->stripConcurrency(recurse, dropGlobalActor, dropIsolation);
-          anyChanged |= !strippedTy->isEqual(eltTy);
-          return elt.getWithType(strippedTy);
-        });
-
-    return anyChanged ? TupleType::get(elts, getASTContext()) : Type(this);
-  }
-
-  if (auto *arrayTy = dyn_cast<ArraySliceType>(this)) {
-    auto newBaseTy = arrayTy->getBaseType()->stripConcurrency(
-        recurse, dropGlobalActor, dropIsolation);
-    return newBaseTy->isEqual(arrayTy->getBaseType())
-               ? Type(this)
-               : ArraySliceType::get(newBaseTy);
-  }
-
-  if (auto *dictTy = dyn_cast<DictionaryType>(this)) {
-    auto keyTy = dictTy->getKeyType();
-    auto strippedKeyTy =
-        keyTy->stripConcurrency(recurse, dropGlobalActor, dropIsolation);
-    auto valueTy = dictTy->getValueType();
-    auto strippedValueTy =
-        valueTy->stripConcurrency(recurse, dropGlobalActor, dropIsolation);
-
-    return keyTy->isEqual(strippedKeyTy) && valueTy->isEqual(strippedValueTy)
-               ? Type(this)
-               : DictionaryType::get(strippedKeyTy, strippedValueTy);
-  }
-
-  return Type(this);
+  });
 }
+
+Type TypeBase::stripPreconcurrencyBit(bool recurse) {
+  return Type(this).transformRec([=](TypeBase *t) -> std::optional<Type> {
+    auto *fnType = dyn_cast<AnyFunctionType>(t);
+    if (!fnType) {
+      // Without recursion, containers keep the bit in their elements;
+      // optionals still look through via the transform below.
+      if (!recurse) {
+        if (isa<TupleType>(t) || isa<ArraySliceType>(t) ||
+            isa<DictionaryType>(t))
+          return Type(t);
+        if (auto *nt = dyn_cast<NominalType>(t);
+            nt && nt->hasGenericArgs() && !nt->getOptionalObjectType())
+          return Type(t);
+      }
+      return std::nullopt;
+    }
+
+    ASTExtInfo extInfo =
+        fnType->hasExtInfo() ? fnType->getExtInfo() : ASTExtInfo();
+
+    ArrayRef<AnyFunctionType::Param> params = fnType->getParams();
+    ArrayRef<AnyFunctionType::Yield> yields = fnType->getYields();
+    Type resultType = fnType->getResult();
+
+    SmallVector<AnyFunctionType::Param, 4> newParams;
+    SmallVector<AnyFunctionType::Yield, 1> newYields;
+    if (recurse) {
+      for (unsigned paramIdx : indices(params)) {
+        const auto &param = params[paramIdx];
+        Type newParamType =
+            param.getPlainType()->stripPreconcurrencyBit(recurse);
+
+        if (!newParams.empty()) {
+          newParams.push_back(param.withType(newParamType));
+          continue;
+        }
+
+        if (newParamType->isEqual(param.getPlainType()))
+          continue;
+
+        newParams.append(params.begin(), params.begin() + paramIdx);
+        newParams.push_back(param.withType(newParamType));
+      }
+
+      if (!newParams.empty())
+        params = newParams;
+
+      for (auto yield : fnType->getYields()) {
+        newYields.emplace_back(
+            yield.getType()->stripPreconcurrencyBit(recurse),
+            yield.getFlags());
+      }
+      yields = newYields;
+
+      resultType =
+          resultType->stripPreconcurrencyBit(recurse);
+    }
+
+    Type newFnType;
+    if (auto genericFnType = dyn_cast<GenericFunctionType>(fnType)) {
+      newFnType = GenericFunctionType::get(
+          genericFnType->getGenericSignature(), params, yields, resultType,
+          extInfo.withPreconcurrency(false));
+    } else {
+      newFnType = FunctionType::get(params, yields, resultType,
+                                    extInfo.withPreconcurrency(false));
+    }
+    if (newFnType->isEqual(t))
+      return Type(t);
+
+    return newFnType;
+  });
+}
+
 
 bool TypeBase::isAnyObject() {
   auto canTy = getCanonicalType();
@@ -5361,6 +5332,11 @@ AnyFunctionType *AnyFunctionType::withExecutionSemantics(
     std::optional<ExecutionSemantics> newValue) const {
   auto info =
       getExtInfo().intoBuilder().withExecutionSemantics(newValue).build();
+  return withExtInfo(info);
+}
+
+AnyFunctionType *AnyFunctionType::withPreconcurrency(bool newValue) const {
+  auto info = getExtInfo().intoBuilder().withPreconcurrency(newValue).build();
   return withExtInfo(info);
 }
 

@@ -1735,7 +1735,10 @@ static bool isCombinableConversionImpl(CanType type1,
 /// innerSrcType to outerDestType, or does that lose information?
 static bool isCombinableConversion(const Conversion &inner,
                                    const Conversion &outer) {
-  assert(inner.getResultType() == outer.getSourceType() &&
+  // The preconcurrency bit is erased before SIL and carries no runtime
+  // meaning, so conversions that differ only by it still combine.
+  assert(inner.getResultType()->stripPreconcurrencyBit()->isEqual(
+             outer.getSourceType()->stripPreconcurrencyBit()) &&
          "unexpected intermediate conversion");
 
   return isCombinableConversionImpl(inner.getSourceType(),
@@ -1864,7 +1867,10 @@ combineBridging(SILGenFunction &SGF,
 
   CanType sourceType = inner.getSourceType();
   CanType intermediateType = inner.getResultType();
-  assert(intermediateType == outer.getSourceType());
+  // As above, ignore the erased preconcurrency bit when checking that the
+  // chained conversions agree on the intermediate type.
+  assert(intermediateType->stripPreconcurrencyBit()->isEqual(
+             outer.getSourceType()->stripPreconcurrencyBit()));
 
   // If we're doing a peephole involving a force, we want to propagate
   // the force to the source value.  If it's not in fact optional, that

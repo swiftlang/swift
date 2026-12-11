@@ -663,13 +663,12 @@ namespace {
       cs.cacheType(declRefExpr);
       declRefExpr->setFunctionRefInfo(choice.getFunctionRefInfo());
 
-      Expr *result = forceUnwrapIfExpected(declRefExpr, locator);
-
       if (auto *fnDecl = dyn_cast<AbstractFunctionDecl>(decl)) {
         if (AnyFunctionRef(fnDecl).hasExternalPropertyWrapperParameters() &&
             declRefExpr->getFunctionRefInfo().isUnapplied()) {
           // We don't need to do any further adjustment once we've built the
           // curry thunk.
+          Expr *result = forceUnwrapIfExpected(declRefExpr, locator);
           return buildSingleCurryThunk(result, fnDecl,
                                        adjustedFullType->castTo<FunctionType>(),
                                        adjustedFullType->castTo<FunctionType>(),
@@ -677,8 +676,15 @@ namespace {
         }
       }
 
-      result = adjustTypeForDeclReference(result, fullType, adjustedFullType,
-                                          locator);
+      // Adjust the reference type before inserting any implicit force-unwrap:
+      // the adjustment must see the declaration reference itself (whose type
+      // is `fullType`), and the unwrap must derive its object type from the
+      // adjusted type. Unwrapping first lets a retype-only adjustment stamp
+      // the still-optional adjusted type onto the `ForceValueExpr`, breaking
+      // AST invariants and downstream coercions.
+      Expr *result = adjustTypeForDeclReference(declRefExpr, fullType,
+                                                adjustedFullType, locator);
+      result = forceUnwrapIfExpected(result, locator);
       // If we have to load, do so now.
       if (loadImmediately)
         result = cs.addImplicitLoadExpr(result);
@@ -982,6 +988,17 @@ namespace {
       // If the types are the same, do nothing.
       if (openedType->isEqual(adjustedOpenedType))
         return expr;
+
+      // If the types differ only by the `@preconcurrency` compatibility bit,
+      // the declared concurrency attributes are already preserved in the
+      // type itself, so no conversion node is needed. Retype the expression
+      // to the adjusted type (exactly as a conversion would label it) to
+      // keep downstream invariants, e.g. TupleExpr verification.
+      if (openedType->stripPreconcurrencyBit()->isEqual(
+              adjustedOpenedType->stripPreconcurrencyBit())) {
+        cs.setType(expr, getNewType(adjustedOpenedType));
+        return expr;
+      }
 
       // For an RValue function type, use a standard function conversion.
       if (openedType->is<AnyFunctionType>()) {

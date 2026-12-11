@@ -55,35 +55,52 @@ func testInAsync(x: X, plainClosure: () -> Void) async { // expected-note 2{{par
   unsafelyDoEverythingClosure(plainClosure) // expected-warning {{passing non-Sendable parameter 'plainClosure' to function expecting a '@Sendable' closure}}
 }
 
+func takeSendableFn(_: @Sendable () -> Void) { }
+
+struct Y {
+  @preconcurrency var plainVar: () -> Void
+}
+
+func testPreservedSendableSatisfiesRequirement(x: X) {
+  // A preserved `@Sendable` satisfies an `@Sendable` requirement in every
+  // mode instead of asserting in the constraint solver.
+  takeSendableFn(x.sendableVar)
+}
+
+func testPreservedPlainStillDiagnosed(y: Y) {
+  takeSendableFn(y.plainVar) // expected-swift5-warning {{converting non-Sendable function value to '@Sendable () -> Void' may introduce data races}}
+  // expected-swift6plus-error@-1 {{converting non-Sendable function value to '@Sendable () -> Void' may introduce data races}}
+}
+
 func testElsewhere(x: X) {
-  let _: Int = unsafelySendableClosure // expected-minimal-targeted-error {{type '(() -> Void) -> ()'}}
+  let _: Int = unsafelySendableClosure // expected-minimal-targeted-error {{type '(@Sendable () -> Void) -> ()'}}
   // expected-complete-error @-1 {{type '(@Sendable () -> Void) -> ()'}}
   // expected-swift6plus-error@-2 {{cannot convert value of type '@Sendable (@Sendable () -> Void) -> ()' to specified type 'Int'}}
-  let _: Int = unsafelyMainActorClosure // expected-minimal-targeted-error {{type '(() -> Void) -> ()'}}
+  let _: Int = unsafelyMainActorClosure // expected-minimal-targeted-error {{type '(@MainActor () -> Void) -> ()'}}
   // expected-complete-error @-1 {{type '(@MainActor () -> Void) -> ()'}}
   // expected-swift6plus-error@-2 {{cannot convert value of type '@Sendable (@MainActor @Sendable () -> Void) -> ()' to specified type 'Int'}}
-  let _: Int = unsafelyDoEverythingClosure // expected-minimal-targeted-error {{type '(() -> Void) -> ()'}}
+  let _: Int = unsafelyDoEverythingClosure // expected-minimal-targeted-error {{type '(@MainActor @Sendable () -> Void) -> ()'}}
   // expected-complete-error @-1 {{type '(@MainActor @Sendable () -> Void) -> ()'}}
   // expected-swift6plus-error@-2 {{cannot convert value of type '@Sendable (@MainActor @Sendable () -> Void) -> ()' to specified type 'Int'}}
-  let _: Int = x.unsafelyDoEverythingClosure // expected-minimal-targeted-error{{type '(() -> Void) -> ()'}}
+  let _: Int = x.unsafelyDoEverythingClosure // expected-minimal-targeted-error{{type '(@MainActor @Sendable () -> Void) -> ()'}}
   // expected-complete-error @-1 {{type '(@MainActor @Sendable () -> Void) -> ()'}}
   // expected-swift6plus-error@-2 {{cannot convert value of type '@Sendable (@MainActor @Sendable () -> Void) -> ()' to specified type 'Int'}}
-  let _: Int = X.unsafelyDoEverythingClosure // expected-minimal-targeted-error{{type '(X) -> (() -> Void) -> ()'}}
+  let _: Int = X.unsafelyDoEverythingClosure // expected-minimal-targeted-error{{type '(X) -> (@MainActor @Sendable () -> Void) -> ()'}}
   // expected-complete-error @-1 {{type '(X) -> (@MainActor @Sendable () -> Void) -> ()'}}
   // expected-swift6plus-error@-2 {{cannot convert value of type '@Sendable (X) -> @Sendable (@MainActor @Sendable () -> Void) -> ()' to specified type 'Int'}}
-  let _: Int = (X.unsafelyDoEverythingClosure)(x) // expected-minimal-targeted-error{{type '(() -> Void) -> ()'}}
+  let _: Int = (X.unsafelyDoEverythingClosure)(x) // expected-minimal-targeted-error{{type '(@MainActor @Sendable () -> Void) -> ()'}}
   // expected-complete-error @-1 {{type '(@MainActor @Sendable () -> Void) -> ()'}}
   // expected-swift6plus-error@-2 {{cannot convert value of type '@Sendable (@MainActor @Sendable () -> Void) -> ()' to specified type 'Int'}}
-  let _: Int = x.sendableVar // expected-minimal-targeted-error {{type '() -> Void'}}
+  let _: Int = x.sendableVar // expected-minimal-targeted-error {{type '@Sendable () -> Void'}}
   // expected-complete-error @-1 {{type '@Sendable () -> Void'}}
   // expected-swift6plus-error@-2 {{cannot convert value of type '@Sendable () -> Void' to specified type 'Int'}}
-  let _: Int = x.mainActorVar // expected-minimal-targeted-error {{type '() -> Void'}}
+  let _: Int = x.mainActorVar // expected-minimal-targeted-error {{type '@MainActor () -> Void'}}
   // expected-complete-error @-1 {{type '@MainActor () -> Void'}}
   // expected-swift6plus-error@-2 {{cannot convert value of type '@MainActor @Sendable () -> Void' to specified type 'Int'}}
-  let _: Int = x[{ onMainActor() }] // expected-minimal-targeted-error {{type '() -> Void'}}
+  let _: Int = x[{ onMainActor() }] // expected-minimal-targeted-error {{type '@Sendable () -> Void'}}
   // expected-complete-error @-1 {{type '@Sendable () -> Void'}}
   // expected-swift6plus-error@-2 {{cannot convert value of type '@Sendable () -> Void' to specified type 'Int'}}
-  let _: Int = X[statically: { onMainActor() }] // expected-minimal-targeted-error {{type '() -> Void'}}
+  let _: Int = X[statically: { onMainActor() }] // expected-minimal-targeted-error {{type '@Sendable () -> Void'}}
   // expected-complete-error @-1 {{type '@Sendable () -> Void'}}
   // expected-swift6plus-error@-2 {{cannot convert value of type '@Sendable () -> Void' to specified type 'Int'}}
 }
@@ -202,12 +219,12 @@ public enum StringPlacement : Sendable {
 
 func testStringPlacement() {
   let fn1 = StringPlacement.position(before: "Test")
-  let _: Int = fn1   // expected-minimal-targeted-error{{cannot convert value of type '([String]) -> Int' to specified type 'Int'}}
+  let _: Int = fn1   // expected-minimal-targeted-error{{cannot convert value of type 'StringPlacement.StringPosition' (aka '@Sendable (Array<String>) -> Int') to specified type 'Int'}}
   // expected-complete-error @-1 {{type 'StringPlacement.StringPosition' (aka '@Sendable (Array<String>) -> Int')}}
   // expected-swift6plus-error@-2 {{cannot convert value of type 'StringPlacement.StringPosition' (aka '@Sendable (Array<String>) -> Int') to specified type 'Int'}}
 
   let fn2 = StringPlacement.position(before:)
-  let _: Int = fn2 // expected-minimal-targeted-error{{cannot convert value of type '(String) -> ([String]) -> Int' to specified type 'Int'}}
+  let _: Int = fn2 // expected-minimal-targeted-error{{cannot convert value of type '(String) -> StringPlacement.StringPosition' (aka '(String) -> @Sendable (Array<String>) -> Int') to specified type 'Int'}}
   // expected-complete-error @-1 {{type '(String) -> StringPlacement.StringPosition' (aka '(String) -> @Sendable (Array<String>) -> Int')}}
   // expected-swift6plus-error@-2 {{cannot convert value of type '@Sendable (String) -> StringPlacement.StringPosition' (aka '@Sendable (String) -> @Sendable (Array<String>) -> Int') to specified type 'Int'}}
 }
