@@ -89,7 +89,7 @@ final class AsyncDeferInGlobalActorClosure {
       MainActor.assertIsolated("Inside task")
       // CHECK-LABEL: // $defer #1 () in closure #1 in AsyncDeferInGlobalActorClosure.run()
       // CHECK-NEXT: // Isolation: global_actor. type: MainActor
-      // CHECK-NEXT: sil private [closure] [ossa] @$s24local_function_isolation30AsyncDeferInGlobalActorClosureC3runyyFyyYacfU_6$deferL_yyYaF : $@convention(thin) @async () -> () {
+      // CHECK-NEXT: sil private [closure] [ossa] @$s24local_function_isolation30AsyncDeferInGlobalActorClosureC3runyyFyyYa{{c|XO}}fU_6$deferL_yyYaF : $@convention(thin) @async () -> () {
       // CHECK-NEXT: bb0:
 
       // We must not randomly hop off:
@@ -102,7 +102,7 @@ final class AsyncDeferInGlobalActorClosure {
       // CHECK-NEXT: %2 = apply %1(%0) : $@convention(method) (@thick MainActor.Type) -> @owned MainActor
       // CHECK-NEXT: %3 = begin_borrow %2 : $MainActor
       // CHECK-NEXT: hop_to_executor %3 : $MainActor
-      // CHECK: } // end sil function '$s24local_function_isolation30AsyncDeferInGlobalActorClosureC3runyyFyyYacfU_6$deferL_yyYaF'
+      // CHECK: } // end sil function '$s24local_function_isolation30AsyncDeferInGlobalActorClosureC3runyyFyyYa{{c|XO}}fU_6$deferL_yyYaF'
       defer {
         MainActor.assertIsolated("Inside task")
         await test()
@@ -161,7 +161,7 @@ actor AsyncDeferInActorInstanceClosure {
       self.assertIsolated("Inside task")
       // CHECK-LABEL: // $defer #1 () in closure #1 in AsyncDeferInActorInstanceClosure.run()
       // CHECK-NEXT: // Isolation: actor_instance. name: 'self'
-      // CHECK-NEXT: sil private [closure] [ossa] @$s24local_function_isolation32AsyncDeferInActorInstanceClosureC3runyyFyyYacfU_6$deferL_yyYaF : $@convention(thin) @async (@sil_isolated @guaranteed AsyncDeferInActorInstanceClosure) -> () {
+      // CHECK-NEXT: sil private [closure] [ossa] @$s24local_function_isolation32AsyncDeferInActorInstanceClosureC3runyyFyyYa{{c|XO}}fU_6$deferL_yyYaF : $@convention(thin) @async (@sil_isolated @guaranteed AsyncDeferInActorInstanceClosure) -> () {
       // CHECK-NEXT: // %0 "self"
       // CHECK-NEXT: bb0(%0 : @closureCapture @guaranteed $AsyncDeferInActorInstanceClosure):
       // CHECK-NEXT: debug_value %0 : $AsyncDeferInActorInstanceClosure, let, name "self", argno 1
@@ -177,7 +177,7 @@ actor AsyncDeferInActorInstanceClosure {
       // CHECK-NEXT: end_formal_scope %0 : $AsyncDeferInActorInstanceClosure
       // CHECK-NEXT: %11 = tuple ()
       // CHECK-NEXT: return %11 : $()
-      // CHECK-NEXT: } // end sil function '$s24local_function_isolation32AsyncDeferInActorInstanceClosureC3runyyFyyYacfU_6$deferL_yyYaF'
+      // CHECK-NEXT: } // end sil function '$s24local_function_isolation32AsyncDeferInActorInstanceClosureC3runyyFyyYa{{c|XO}}fU_6$deferL_yyYaF'
       defer {
         await test()
       }
@@ -192,7 +192,7 @@ func asyncDeferInCapturedIsolatedParamClosure(isolated: isolated any Actor) asyn
     isolated.assertIsolated("Inside closure")
     // CHECK-LABEL: // $defer #1 () in closure #1 in asyncDeferInCapturedIsolatedParamClosure(isolated:)
     // CHECK-NEXT: // Isolation: actor_instance. name: 'isolated'
-    // CHECK-NEXT: sil private [closure] [ossa] @$s24local_function_isolation40asyncDeferInCapturedIsolatedParamClosure8isolatedyScA_pYi_tYaFyyYacfU_6$deferL_yyYaF : $@convention(thin) @async (@sil_isolated @guaranteed any Actor) -> () {
+    // CHECK-NEXT: sil private [closure] [ossa] @$s24local_function_isolation40asyncDeferInCapturedIsolatedParamClosure8isolatedyScA_pYi_tYaFyyYa{{c|XO}}fU_6$deferL_yyYaF : $@convention(thin) @async (@sil_isolated @guaranteed any Actor) -> () {
     // CHECK-NEXT: // %0 "isolated"
     // CHECK-NEXT: bb0(%0 : @closureCapture @guaranteed $any Actor):
     // CHECK-NEXT: debug_value %0 : $any Actor, let, name "isolated", argno 1
@@ -208,7 +208,7 @@ func asyncDeferInCapturedIsolatedParamClosure(isolated: isolated any Actor) asyn
     // CHECK-NEXT: end_formal_scope %0 : $any Actor
     // CHECK-NEXT: %11 = tuple ()
     // CHECK-NEXT: return %11 : $()
-    // CHECK-NEXT: } // end sil function '$s24local_function_isolation40asyncDeferInCapturedIsolatedParamClosure8isolatedyScA_pYi_tYaFyyYacfU_6$deferL_yyYaF'
+    // CHECK-NEXT: } // end sil function '$s24local_function_isolation40asyncDeferInCapturedIsolatedParamClosure8isolatedyScA_pYi_tYaFyyYa{{c|XO}}fU_6$deferL_yyYaF'
     defer {
       await test()
     }
@@ -222,10 +222,10 @@ final class NestedAsyncDeferInGlobalActorClosure {
   func run() {
     // CHECK-LABEL: // $defer #1 () in closure #1 in NestedAsyncDeferInGlobalActorClosure.run()
     // CHECK-NEXT: // Isolation: global_actor. type: MainActor
-    // CHECK-NEXT: sil private [closure] [ossa] @$s24local_function_isolation36NestedAsyncDeferInGlobalActorClosureC3runyyFyyYacfU_6$deferL_yyYaF : $@convention(thin) @async () -> () {
+    // CHECK-NEXT: sil private [closure] [ossa] @$s24local_function_isolation36NestedAsyncDeferInGlobalActorClosureC3runyyFyyYa{{c|XO}}fU_6$deferL_yyYaF : $@convention(thin) @async () -> () {
     // CHECK-NESTED-LABEL: // $defer #1 () in $defer #1 () in closure #1 in NestedAsyncDeferInGlobalActorClosure.run()
     // CHECK-NESTED-NEXT: // Isolation: global_actor. type: MainActor
-    // CHECK-NESTED-NEXT: sil private [closure] [ossa] @$s24local_function_isolation36NestedAsyncDeferInGlobalActorClosureC3runyyFyyYacfU_6$deferL_yyYaFAEL_yyYaF : $@convention(thin) @async () -> () {
+    // CHECK-NESTED-NEXT: sil private [closure] [ossa] @$s24local_function_isolation36NestedAsyncDeferInGlobalActorClosureC3runyyFyyYa{{c|XO}}fU_6$deferL_yyYaFAEL_yyYaF : $@convention(thin) @async () -> () {
     Task {
       defer {
         defer {
@@ -243,7 +243,7 @@ actor NestedAsyncDeferInActorInstanceClosure {
   func run() {
     // CHECK-LABEL: // $defer #1 () in closure #1 in NestedAsyncDeferInActorInstanceClosure.run()
     // CHECK-NEXT: // Isolation: actor_instance. name: 'self'
-    // CHECK-NEXT: sil private [closure] [ossa] @$s24local_function_isolation38NestedAsyncDeferInActorInstanceClosureC3runyyFyyYacfU_6$deferL_yyYaF : $@convention(thin) @async (@sil_isolated @guaranteed NestedAsyncDeferInActorInstanceClosure) -> () {
+    // CHECK-NEXT: sil private [closure] [ossa] @$s24local_function_isolation38NestedAsyncDeferInActorInstanceClosureC3runyyFyyYa{{c|XO}}fU_6$deferL_yyYaF : $@convention(thin) @async (@sil_isolated @guaranteed NestedAsyncDeferInActorInstanceClosure) -> () {
     // CHECK-NEXT: // %0 "self"
     // CHECK-NEXT: bb0(%0 : @closureCapture @guaranteed $NestedAsyncDeferInActorInstanceClosure):
     // CHECK-NEXT: debug_value %0 : $NestedAsyncDeferInActorInstanceClosure, let, name "self", argno 1
@@ -252,7 +252,7 @@ actor NestedAsyncDeferInActorInstanceClosure {
     // CHECK-NEXT: hop_to_executor %3 : $NestedAsyncDeferInActorInstanceClosure
     // CHECK-NESTED-LABEL: // $defer #1 () in $defer #1 () in closure #1 in NestedAsyncDeferInActorInstanceClosure.run()
     // CHECK-NESTED-NEXT: // Isolation: actor_instance. name: 'self'
-    // CHECK-NESTED-NEXT: sil private [closure] [ossa] @$s24local_function_isolation38NestedAsyncDeferInActorInstanceClosureC3runyyFyyYacfU_6$deferL_yyYaFAEL_yyYaF : $@convention(thin) @async (@sil_isolated @guaranteed NestedAsyncDeferInActorInstanceClosure) -> () {
+    // CHECK-NESTED-NEXT: sil private [closure] [ossa] @$s24local_function_isolation38NestedAsyncDeferInActorInstanceClosureC3runyyFyyYa{{c|XO}}fU_6$deferL_yyYaFAEL_yyYaF : $@convention(thin) @async (@sil_isolated @guaranteed NestedAsyncDeferInActorInstanceClosure) -> () {
     // CHECK-NESTED-NEXT: // %0 "self"
     // CHECK-NESTED-NEXT: bb0(%0 : @closureCapture @guaranteed $NestedAsyncDeferInActorInstanceClosure):
     // CHECK-NESTED-NEXT: debug_value %0 : $NestedAsyncDeferInActorInstanceClosure, let, name "self", argno 1
@@ -278,7 +278,7 @@ actor SyncDeferIsolationInActorInstanceClosure {
   func run() {
     // CHECK-LABEL: // $defer #1 () in closure #1 in SyncDeferIsolationInActorInstanceClosure.run()
     // CHECK-NEXT: // Isolation: actor_instance. name: 'self'
-    // CHECK-NEXT: sil private [closure] [ossa] @$s24local_function_isolation40SyncDeferIsolationInActorInstanceClosureC3runyyFyyYacfU_6$deferL_yyF : $@convention(thin) (@sil_isolated @guaranteed SyncDeferIsolationInActorInstanceClosure) -> () {
+    // CHECK-NEXT: sil private [closure] [ossa] @$s24local_function_isolation40SyncDeferIsolationInActorInstanceClosureC3runyyFyyYa{{c|XO}}fU_6$deferL_yyF : $@convention(thin) (@sil_isolated @guaranteed SyncDeferIsolationInActorInstanceClosure) -> () {
     // CHECK-NEXT: // %0 "self"
     // CHECK-NEXT: bb0(%0 : @closureCapture @guaranteed $SyncDeferIsolationInActorInstanceClosure):
     Task {
@@ -297,12 +297,12 @@ actor NestedSyncDeferIsolationInActorInstanceClosure {
   func run() {
     // CHECK-LABEL: // $defer #1 () in closure #1 in NestedSyncDeferIsolationInActorInstanceClosure.run()
     // CHECK-NEXT: // Isolation: actor_instance. name: 'self'
-    // CHECK-NEXT: sil private [closure] [ossa] @$s24local_function_isolation46NestedSyncDeferIsolationInActorInstanceClosureC3runyyFyyYacfU_6$deferL_yyF : $@convention(thin) (@sil_isolated @guaranteed NestedSyncDeferIsolationInActorInstanceClosure) -> () {
+    // CHECK-NEXT: sil private [closure] [ossa] @$s24local_function_isolation46NestedSyncDeferIsolationInActorInstanceClosureC3runyyFyyYa{{c|XO}}fU_6$deferL_yyF : $@convention(thin) (@sil_isolated @guaranteed NestedSyncDeferIsolationInActorInstanceClosure) -> () {
     // CHECK-NEXT: // %0 "self"
     // CHECK-NEXT: bb0(%0 : @closureCapture @guaranteed $NestedSyncDeferIsolationInActorInstanceClosure):
     // CHECK-NESTED-LABEL: // $defer #1 () in $defer #1 () in closure #1 in NestedSyncDeferIsolationInActorInstanceClosure.run()
     // CHECK-NESTED-NEXT: // Isolation: actor_instance. name: 'self'
-    // CHECK-NESTED-NEXT: sil private [closure] [ossa] @$s24local_function_isolation46NestedSyncDeferIsolationInActorInstanceClosureC3runyyFyyYacfU_6$deferL_yyFAEL_yyF : $@convention(thin) (@sil_isolated @guaranteed NestedSyncDeferIsolationInActorInstanceClosure) -> () {
+    // CHECK-NESTED-NEXT: sil private [closure] [ossa] @$s24local_function_isolation46NestedSyncDeferIsolationInActorInstanceClosureC3runyyFyyYa{{c|XO}}fU_6$deferL_yyFAEL_yyF : $@convention(thin) (@sil_isolated @guaranteed NestedSyncDeferIsolationInActorInstanceClosure) -> () {
     // CHECK-NESTED-NEXT: // %0 "self"
     // CHECK-NESTED-NEXT: bb0(%0 : @closureCapture @guaranteed $NestedSyncDeferIsolationInActorInstanceClosure):
     Task {
@@ -324,7 +324,7 @@ actor PlainSyncDeferInActorInstanceClosure {
   func run() {
     // CHECK-LABEL: // $defer #1 () in closure #1 in PlainSyncDeferInActorInstanceClosure.run()
     // CHECK-NEXT: // Isolation: actor_instance. name: 'self'
-    // CHECK-NEXT: sil private [closure] [ossa] @$s24local_function_isolation36PlainSyncDeferInActorInstanceClosureC3runyyFyyYacfU_6$deferL_yyF : $@convention(thin) () -> () {
+    // CHECK-NEXT: sil private [closure] [ossa] @$s24local_function_isolation36PlainSyncDeferInActorInstanceClosureC3runyyFyyYa{{c|XO}}fU_6$deferL_yyF : $@convention(thin) () -> () {
     // CHECK-NEXT: bb0:
     Task {
       self.assertIsolated("Inside task")
@@ -355,11 +355,11 @@ func asyncDeferInIsolatedAnyClosure() async {
     // The closure captures no isolation, so it and its defer are @concurrent
     // CHECK-LABEL: // $defer #1 () in closure #1 in asyncDeferInIsolatedAnyClosure()
     // CHECK-NEXT: // Isolation: @concurrent
-    // CHECK-NEXT: sil private [closure] [ossa] @$s24local_function_isolation30asyncDeferInIsolatedAnyClosureyyYaFyyYacfU_6$deferL_yyYaF : $@convention(thin) @async () -> () {
+    // CHECK-NEXT: sil private [closure] [ossa] @$s24local_function_isolation30asyncDeferInIsolatedAnyClosureyyYaFyyYa{{c|XO}}fU_6$deferL_yyYaF : $@convention(thin) @async () -> () {
     // CHECK-NEXT: bb0:
     // CHECK-NEXT: %0 = enum $Optional<any Actor>, #Optional.none!enumelt
     // CHECK-NEXT: hop_to_executor %0 : $Optional<any Actor>
-    // CHECK: } // end sil function '$s24local_function_isolation30asyncDeferInIsolatedAnyClosureyyYaFyyYacfU_6$deferL_yyYaF'
+    // CHECK: } // end sil function '$s24local_function_isolation30asyncDeferInIsolatedAnyClosureyyYaFyyYa{{c|XO}}fU_6$deferL_yyYaF'
     defer { await test() }
     await test()
   }

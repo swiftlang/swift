@@ -126,6 +126,7 @@ option(SwiftCore_ENABLE_FILESYSTEM_SUPPORT "Build for systems that have a filesy
 option(SwiftCore_ENABLE_OS_TRACE_LAZY_INIT "Use os_trace call to check if lazy init has been completed before making os_signpost calls." ${SwiftCore_HAS_OS_TRACE})
 option(SwiftCore_HAS_DARWIN_LIBMALLOC "Use Darwin malloc features" ${APPLE})
 option(SwiftCore_ENABLE_STDLIB_LAZY_LINK "Use lazy linking instead of dlsym for upward-linked symbols" OFF)
+option(SwiftCore_ENABLE_ONCE_FUNCTIONS "Adopt @once closures in the Concurrency library (requires a compiler that accepts the experimental OnceFunctions feature)" OFF)
 
 defaulted_option(SwiftCore_ENABLE_BACKTRACING "Enable backtracing runtime support")
 defaulted_set(SwiftCore_BACKTRACER_PATH STRING "Set a fixed path to the Swift backtracer")

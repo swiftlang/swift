@@ -1190,6 +1190,30 @@ BUILTIN_SIL_OPERATION(CreateTask, "createTask", Special)
 /// Create a new discarding task.
 BUILTIN_SIL_OPERATION(CreateDiscardingTask, "createDiscardingTask", Special)
 
+/// createOnceTask(flags: Int,
+///                initialSerialExecutor: (Builtin.Executor)? = nil,
+///                taskGroup: Builtin.RawPointer? = nil,
+///                initialTaskExecutor: (Builtin.Executor)? = nil,
+///                initialTaskExecutorConsuming: (any TaskExecutor)? = nil,
+///                taskName: Builtin.RawPointer? = nil,
+///                operation: sending consuming @escaping @once () async throws -> T)
+///  -> (Builtin.NativeObject, Builtin.RawPointer)
+///
+/// Like createTask, but the operation is a `@once` function.
+BUILTIN_SIL_OPERATION(CreateOnceTask, "createOnceTask", Special)
+
+/// createOnceDiscardingTask(flags: Int,
+///                          initialSerialExecutor: (Builtin.Executor)? = nil,
+///                          taskGroup: Builtin.RawPointer? = nil,
+///                          initialTaskExecutor: (Builtin.Executor)? = nil,
+///                          initialTaskExecutorConsuming: (any TaskExecutor)? = nil,
+///                          taskName: Builtin.RawPointer? = nil,
+///                          operation: sending consuming @escaping @once () async throws -> ())
+///  -> (Builtin.NativeObject, Builtin.RawPointer)
+///
+/// The discarding counterpart of createOnceTask.
+BUILTIN_SIL_OPERATION(CreateOnceDiscardingTask, "createOnceDiscardingTask", Special)
+
 /// createSynchronousDiscardingTask(
 ///     flags: Int,
 ///     initialSerialExecutor: (Builtin.Executor)? = nil,

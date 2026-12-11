@@ -1,9 +1,13 @@
 // RUN: %target-swift-frontend -Xllvm -sil-print-types -emit-silgen-ossa -o /dev/null -sil-verify-all -enable-sil-opaque-values %s -module-name test  -target %target-swift-5.1-abi-triple -parse-stdlib -sil-verify-all
 // RUN: %target-swift-frontend -Xllvm -sil-print-types -emit-silgen %s -module-name test  -target %target-swift-5.1-abi-triple -parse-stdlib -sil-verify-all | %FileCheck %s
+// RUN: %if swift_feature_OnceFunctions %{ %target-swift-frontend -Xllvm -sil-print-types -emit-silgen %s -module-name test -target %target-swift-6.1-abi-triple -parse-stdlib -sil-verify-all -enable-experimental-feature OnceFunctions -D ONCE | %FileCheck %s --check-prefix=ONCE %}
+// RUN: %if swift_feature_OnceFunctions %{ %target-swift-frontend -emit-ir %s -module-name test -target %target-swift-6.1-abi-triple -parse-stdlib -sil-verify-all -enable-experimental-feature OnceFunctions -D ONCE -D ONCE_IR_ONLY | %FileCheck %s --check-prefix=ONCE-IR %}
 // REQUIRES: concurrency
 
 import Swift
 import _Concurrency
+
+#if !ONCE_IR_ONLY
 
 public struct X {
   // CHECK-LABEL: sil hidden [ossa] @$s4test1XV14getCurrentTaskBoyYaF
@@ -359,3 +363,52 @@ public func pushDeadline<C: Clock & Identifiable>(clock: C, instant: C.Instant) 
   let record = Builtin.taskPushDeadline(clock: clock, instant: instant)
   Builtin.taskPopDeadline(record: record)
 }
+
+#endif // !ONCE_IR_ONLY
+
+#if ONCE
+
+// 'Builtin.createOnceTask' and 'Builtin.createOnceDiscardingTask' take a
+// '@once' operation and lower to 'createAsyncTask' with an owned operand. The
+// task consumes the operation by calling it, so IRGen sets the
+// Task_IsTaskFunctionConsumed flag (bit 15, 32768) for them, and only for them
+
+// The result type is generic, so the operation is reabstracted by a thunk that
+// keeps the '@once @callee_owned' shape, as 'createTask' does for plain closures.
+// ONCE-LABEL: sil hidden [ossa] @{{.*}}CreateOnceTask{{.*}}value{{.*}} :
+// ONCE:         [[CLOSURE:%.*]] = partial_apply [called_once]
+// ONCE:         [[CONVERTED:%.*]] = convert_function [[CLOSURE]]{{.*}} to $@async @once @callee_owned @substituted <τ_0_0> () -> (@out τ_0_0, @error any Error) for <T>
+// ONCE:         builtin "createAsyncTask"<T>({{.*}}[[CONVERTED]] : $@async @once @callee_owned @substituted <τ_0_0> () -> (@out τ_0_0, @error any Error) for <T>) : $(Builtin.NativeObject, Builtin.RawPointer)
+// ONCE-IR-LABEL: define {{.*}}swiftcc void @"$s4test{{.*}}CreateOnceTask{{.*}}value{{.*}}"(
+// Did set the Task_IsTaskFunctionConsumed bit:
+// ONCE-IR:         call swiftcc %swift.async_task_and_context @swift_task_create(i64 32768,
+func testCreateOnceTask<T>(value: T) {
+  _ = Builtin.createOnceTask(flags: 0) {
+    value
+  }
+}
+
+// The discarding operation needs no reabstraction.
+// ONCE-LABEL: sil hidden [ossa] @{{.*}}CreateOnceDiscardingTask{{.*}} :
+// ONCE-NOT:     partial_apply [callee_guaranteed]
+// ONCE:         builtin "createAsyncTask"({{.*}} : $@async @once @callee_owned () -> @error any Error) : $(Builtin.NativeObject, Builtin.RawPointer)
+// ONCE-IR-LABEL: define {{.*}}swiftcc void @"$s4test{{.*}}CreateOnceDiscardingTask{{.*}}"(
+// Did set the Task_IsTaskFunctionConsumed bit:
+// ONCE-IR:         call swiftcc %swift.async_task_and_context @swift_task_create(i64 32768,
+func testCreateOnceDiscardingTask() {
+  _ = Builtin.createOnceDiscardingTask(flags: 0) {
+  }
+}
+
+// The existing builtins don't consume their operation, so they leave the flag unset.
+// ONCE-IR-LABEL: define {{.*}}swiftcc void @"$s4test{{.*}}CreateTaskControl{{.*}}"(
+// Did not set the Task_IsTaskFunctionConsumed bit:
+// ONCE-IR-NOT:     swift_task_create(i64 32768
+// ONCE-IR:         call swiftcc %swift.async_task_and_context @swift_task_create(i64 0,
+func testCreateTaskControl<T>(value: T) {
+  _ = Builtin.createTask(flags: 0) {
+    value
+  }
+}
+
+#endif

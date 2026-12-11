@@ -1662,11 +1662,13 @@ Type swift::getAsyncTaskAndContextType(ASTContext &ctx) {
   return TupleType::get(resultTupleElements, ctx);
 }
 
-static ValueDecl *getCreateTask(ASTContext &ctx, Identifier id) {
+static ValueDecl *getCreateTask(ASTContext &ctx, Identifier id,
+                                bool hasOnceOperation) {
   auto taskExecutorIsAvailable =
       ctx.getProtocol(swift::KnownProtocolKind::TaskExecutor) != nullptr;
 
-  return getBuiltinFunction(
+  auto build = [&](auto operationType) {
+    return getBuiltinFunction(
       ctx, id, _thin, _generics(_unrestricted, _conformsToDefaults(0)),
       _parameters(
           _label("flags", _swiftInt),
@@ -1681,15 +1683,23 @@ static ValueDecl *getCreateTask(ASTContext &ctx, Identifier id) {
                                 /*else*/ _executor))),
                             _nil)),
           _label("taskName", _defaulted(_optional(_rawPointer), _nil)),
-          _label("operation",
-                 _sending(_function(_async(_throws(_thick)), _typeparam(0),
-                                    _parameters())))),
+          _label("operation", operationType)),
       _tuple(_nativeObject, _rawPointer));
+  };
+
+  if (hasOnceOperation) {
+    // The task consumes the operation, so it is passed `consuming`.
+    return build(_sending(_consuming(_function(
+        _once(_async(_throws(_thick))), _typeparam(0), _parameters()))));
+  }
+  return build(_sending(_function(_async(_throws(_thick)), _typeparam(0),
+                                  _parameters())));
 }
 
 /// Create of "discarding" tasks, i.e. those that discard their successful result.
 static ValueDecl *getCreateDiscardingTask(ASTContext &ctx, Identifier id,
-                                          bool hasSyncOperation) {
+                                          bool hasSyncOperation,
+                                          bool hasOnceOperation) {
   auto taskExecutorIsAvailable =
       ctx.getProtocol(swift::KnownProtocolKind::TaskExecutor) != nullptr;
 
@@ -1714,6 +1724,14 @@ static ValueDecl *getCreateDiscardingTask(ASTContext &ctx, Identifier id,
     return getBuiltinFunction(
         ctx, id, _thin,
         parameters(_function(_thick, _void, _parameters())),
+        _tuple(_nativeObject, _rawPointer));
+  }
+  if (hasOnceOperation) {
+    assert(!hasSyncOperation && "no synchronous once task");
+    return getBuiltinFunction(
+        ctx, id, _thin,
+        parameters(_consuming(_function(_once(_async(_throws(_thick))), _void,
+                                        _parameters()))),
         _tuple(_nativeObject, _rawPointer));
   }
   return getBuiltinFunction(
@@ -3817,13 +3835,26 @@ ValueDecl *swift::getBuiltinValueDecl(ASTContext &Context, Identifier Id) {
     return getGetCurrentExecutor(Context, Id);
 
   case BuiltinValueKind::CreateTask:
-    return getCreateTask(Context, Id);
+    return getCreateTask(Context, Id, /*hasOnceOperation=*/false);
 
   case BuiltinValueKind::CreateDiscardingTask:
-    return getCreateDiscardingTask(Context, Id, /*hasSyncOperation=*/false);
+    return getCreateDiscardingTask(Context, Id, /*hasSyncOperation=*/false,
+                                   /*hasOnceOperation=*/false);
 
   case BuiltinValueKind::CreateSynchronousDiscardingTask:
-    return getCreateDiscardingTask(Context, Id, /*hasSyncOperation=*/true);
+    return getCreateDiscardingTask(Context, Id, /*hasSyncOperation=*/true,
+                                   /*hasOnceOperation=*/false);
+
+  case BuiltinValueKind::CreateOnceTask:
+    if (!Context.LangOpts.hasFeature(Feature::OnceFunctions))
+      return nullptr;
+    return getCreateTask(Context, Id, /*hasOnceOperation=*/true);
+
+  case BuiltinValueKind::CreateOnceDiscardingTask:
+    if (!Context.LangOpts.hasFeature(Feature::OnceFunctions))
+      return nullptr;
+    return getCreateDiscardingTask(Context, Id, /*hasSyncOperation=*/false,
+                                   /*hasOnceOperation=*/true);
 
   case BuiltinValueKind::CreateAsyncTask:
     return getCreateAsyncTask(Context, Id, /*inGroup=*/false,

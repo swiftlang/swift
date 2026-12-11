@@ -1884,12 +1884,19 @@ static ManagedValue emitCreateAsyncTask(SILGenFunction &SGF, SILLocation loc,
 
     bool hasSending = ctx.LangOpts.hasFeature(Feature::SendingArgsAndResults);
 
+    // A `@once` operation (createOnceTask) keeps its execution semantics so the
+    // operand is passed as an owned, consumed-by-calling function
+    std::optional<ExecutionSemantics> semantics;
+    if (auto fnTy = fnArg.getSubstRValueType()->getAs<AnyFunctionType>())
+      semantics = fnTy->getExtInfo().getExecutionSemantics();
+
     auto extInfo =
         ASTExtInfoBuilder()
             .withAsync()
             .withThrows()
             .withSendable(!hasSending)
             .withRepresentation(GenericFunctionType::Representation::Swift)
+            .withExecutionSemantics(semantics)
             .build();
 
     auto genericSig = subs.getGenericSignature().getCanonicalSignature();
@@ -2004,6 +2011,23 @@ static ManagedValue emitBuiltinCreateDiscardingTask(
   return emitCreateAsyncTask(SGF, loc, subs, std::move(args),
       { CreateTaskOptions::OptionalEverything,
                   CreateTaskOptions::DiscardingResult });
+}
+
+// Emit SIL for the named builtin: createOnceTask.
+static ManagedValue emitBuiltinCreateOnceTask(
+    SILGenFunction &SGF, SILLocation loc, SubstitutionMap subs,
+    PreparedArguments &&args, SGFContext C) {
+  return emitCreateAsyncTask(SGF, loc, subs, std::move(args),
+      { CreateTaskOptions::OptionalEverything });
+}
+
+// Emit SIL for the named builtin: createOnceDiscardingTask.
+static ManagedValue emitBuiltinCreateOnceDiscardingTask(
+    SILGenFunction &SGF, SILLocation loc, SubstitutionMap subs,
+    PreparedArguments &&args, SGFContext C) {
+  return emitCreateAsyncTask(SGF, loc, subs, std::move(args),
+      { CreateTaskOptions::OptionalEverything,
+        CreateTaskOptions::DiscardingResult });
 }
 
 // Emit SIL for the named builtin: createSynchronousDiscardingTask.
