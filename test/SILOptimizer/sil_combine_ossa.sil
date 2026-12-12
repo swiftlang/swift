@@ -620,7 +620,7 @@ bb0(%0 : @guaranteed $C):
 sil [ossa] @downcast_upcast_roundtrip : $@convention(thin) <T_0_0, T_0_1> (@owned HeapBufferStorage<T_0_0, T_0_1>) -> @owned HeapBufferStorage<T_0_0, T_0_1> {
 bb0(%0 : @owned $HeapBufferStorage<T_0_0, T_0_1>):
   %2 = upcast %0 : $HeapBufferStorage<T_0_0, T_0_1> to $RawBuffer // user: %3
-  %3 = unconditional_checked_cast %2 : $RawBuffer to HeapBufferStorage<T_0_0, T_0_1>
+  %3 = unconditional_checked_cast RawBuffer in %2 : $RawBuffer to HeapBufferStorage<T_0_0, T_0_1>
   return %3 : $HeapBufferStorage<T_0_0, T_0_1>
 }
 
@@ -632,7 +632,7 @@ class Derived : C {}
 // CHECK: } // end sil function 'dead_unconditional_checked_cast'
 sil [ossa] @dead_unconditional_checked_cast : $@convention(thin) (@owned C) -> () {
 bb0(%0 : @owned $C):
-  %1 = unconditional_checked_cast %0 : $C to Derived
+  %1 = unconditional_checked_cast C in %0 : $C to Derived
   destroy_value %1 : $Derived
   %r = tuple ()
   return %r : $()

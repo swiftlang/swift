@@ -23,7 +23,7 @@ bb3(%result : @owned $Optional<any ITarget>):
 
 sil [ossa] @com_cast_forced : $@convention(thin) (@owned any ISource) -> @owned any ITarget {
 bb0(%source : @owned $any ISource):
-  %target = unconditional_checked_cast %source : $any ISource to any ITarget
+  %target = unconditional_checked_cast any ISource in %source : $any ISource to any ITarget
   return %target : $any ITarget
 }
 

@@ -929,7 +929,7 @@ bb0(%0 : @guaranteed $MyActor):
   // AnyObject casts do not guarantee reference-count identity, so the cast
   // needs its own source reference even though this value came from an actor.
   %0copy = copy_value %0a : $AnyObject
-  %0b = unconditional_checked_cast %0copy : $AnyObject to MyActor
+  %0b = unconditional_checked_cast AnyObject in %0copy : $AnyObject to MyActor
   %0c = unchecked_ref_cast %0b : $MyActor to $AnyObject
   %0d = unchecked_ref_cast %0c : $AnyObject to $MyActor
   %0e = enum $Optional<MyActor>, #Optional.some!enumelt, %0d : $MyActor

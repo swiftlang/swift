@@ -52,7 +52,7 @@ sil_vtable D {
 // CHECK:         ret { ptr, ptr } [[I2]]
 sil @unconditional_cast : $@convention(thin) (@owned C) -> @owned any Q {
 bb0(%0 : $C):
-  %1 = unconditional_checked_cast [prohibit_isolated_conformances] %0 to any Q
+  %1 = unconditional_checked_cast [prohibit_isolated_conformances] C in %0 to any Q
   return %1
 }
 

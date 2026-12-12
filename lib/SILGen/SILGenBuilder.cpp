@@ -716,12 +716,10 @@ ManagedValue SILGenBuilder::createEnum(SILLocation loc, ManagedValue payload,
 }
 
 ManagedValue SILGenBuilder::createUnconditionalCheckedCast(
-    SILLocation loc, CheckedCastInstOptions options,
-    ManagedValue op, SILType destLoweredTy, CanType destFormalTy) {
-  SILValue result =
-      createUnconditionalCheckedCast(loc, options,
-                                     op.forward(SGF),
-                                     destLoweredTy, destFormalTy);
+    SILLocation loc, CheckedCastInstOptions options, ManagedValue op,
+    CanType srcFormalTy, SILType destLoweredTy, CanType destFormalTy) {
+  SILValue result = createUnconditionalCheckedCast(
+      loc, options, op.forward(SGF), srcFormalTy, destLoweredTy, destFormalTy);
   return SGF.emitManagedRValueWithCleanup(result);
 }
 

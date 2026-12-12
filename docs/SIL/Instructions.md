@@ -5173,19 +5173,24 @@ on whether the cast succeeds or not.
 ```
 sil-instruction ::= 'unconditional_checked_cast' 
                     sil-prohibit-isolated-conformances?
-                    sil-operand 'to' sil-type
+                    sil-type 'in' sil-operand 'to' sil-type
 
-%1 = unconditional_checked_cast %0 : $A to $B
-%1 = unconditional_checked_cast %0 : $*A to $*B
+%1 = unconditional_checked_cast A in %0 : $A to $B
+%1 = unconditional_checked_cast A in %0 : $*A to $*B
 // $A and $B must be both objects or both addresses
 // %1 will be of type $B or $*B
 ```
 
 Performs a checked scalar conversion, causing a runtime failure if the
-conversion fails. For reference values, the cast consumes an owned operand and
-produces an owned result. It may forward a guaranteed operand only when the
-conversion preserves reference counts. In particular, COM casts can return a
-different interface or native object and must acquire ownership of the result.
+conversion fails. The type before `in` is the formal source type of the cast.
+It is usually the AST type of the operand, but it can differ when the operand's
+lowered type is not a formal type: for example, a function-typed operand has a
+lowered SIL function type, while the formal source type is the function type
+that the dynamic cast machinery inspects at runtime. For reference values, the
+cast consumes an owned operand and produces an owned result. It may forward a
+guaranteed operand only when the conversion preserves reference counts. In
+particular, COM casts can return a different interface or native object and
+must acquire ownership of the result.
 
 ### unconditional_checked_cast_addr
 

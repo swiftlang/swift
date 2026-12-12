@@ -2438,12 +2438,12 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
     auto CI = cast<UnconditionalCheckedCastInst>(&SI);
     unsigned flags = CI->getCheckedCastOptions().getStorage();
     ValueID listOfValues[] = {
-      addValueRef(CI->getOperand()),
-      S.addTypeRef(CI->getSourceLoweredType().getRawASTType()),
-      (unsigned)CI->getSourceLoweredType().getCategory(),
-      S.addTypeRef(CI->getTargetFormalType()),
-      flags
-    };
+        addValueRef(CI->getOperand()),
+        S.addTypeRef(CI->getSourceLoweredType().getRawASTType()),
+        (unsigned)CI->getSourceLoweredType().getCategory(),
+        S.addTypeRef(CI->getTargetFormalType()),
+        flags,
+        S.addTypeRef(CI->getSourceFormalType())};
 
     SILOneTypeValuesLayout::emitRecord(
         Out, ScratchRecord, SILAbbrCodes[SILOneTypeValuesLayout::Code],

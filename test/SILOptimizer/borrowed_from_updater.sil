@@ -139,7 +139,7 @@ sil [ossa] @testSelfIntroducer : $@convention(thin) (@guaranteed C) -> () {
 bb0(%0 : @guaranteed $C):
   specify_test "update_borrowed_from"
   %borrow = begin_borrow %0 : $C
-  %d = unconditional_checked_cast %borrow : $C to D
+  %d = unconditional_checked_cast C in %borrow : $C to D
   br bb1(%borrow : $C, %d : $D)
  
 bb1(%reborrow : @guaranteed $C, %phi : @guaranteed $D):

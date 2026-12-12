@@ -1632,25 +1632,20 @@ public:
         getSILDebugLocation(Loc), Operand, forwardingOwnershipKind));
   }
 
-  UnconditionalCheckedCastInst *
-  createUnconditionalCheckedCast(SILLocation Loc,
-                                 CheckedCastInstOptions options,
-                                 SILValue op,
-                                 SILType destLoweredTy,
-                                 CanType destFormalTy) {
-    return createUnconditionalCheckedCast(Loc, options, op,
+  UnconditionalCheckedCastInst *createUnconditionalCheckedCast(
+      SILLocation Loc, CheckedCastInstOptions options, SILValue op,
+      CanType srcFormalTy, SILType destLoweredTy, CanType destFormalTy) {
+    return createUnconditionalCheckedCast(Loc, options, op, srcFormalTy,
                                           destLoweredTy, destFormalTy,
                                           op->getOwnershipKind());
   }
 
-  UnconditionalCheckedCastInst *
-  createUnconditionalCheckedCast(SILLocation Loc,
-                                 CheckedCastInstOptions options,
-                                 SILValue op,
-                                 SILType destLoweredTy, CanType destFormalTy,
-                                 ValueOwnershipKind forwardingOwnershipKind) {
+  UnconditionalCheckedCastInst *createUnconditionalCheckedCast(
+      SILLocation Loc, CheckedCastInstOptions options, SILValue op,
+      CanType srcFormalTy, SILType destLoweredTy, CanType destFormalTy,
+      ValueOwnershipKind forwardingOwnershipKind) {
     return insert(UnconditionalCheckedCastInst::create(
-        getSILDebugLocation(Loc), options, op, destLoweredTy,
+        getSILDebugLocation(Loc), options, op, srcFormalTy, destLoweredTy,
         destFormalTy, getFunction(), forwardingOwnershipKind));
   }
 

@@ -3079,8 +3079,10 @@ llvm::Error SILDeserializer::readSILInstruction(
         getSILType(MF->getType(TyID), (SILValueCategory)TyCategory, Fn);
     CanType targetFormalType =
         MF->getType(ListOfValues[3])->getCanonicalType();
+    CanType sourceFormalType = MF->getType(ListOfValues[5])->getCanonicalType();
     ResultInst = Builder.createUnconditionalCheckedCast(
-        Loc, options, src, targetLoweredType, targetFormalType);
+        Loc, options, src, sourceFormalType, targetLoweredType,
+        targetFormalType);
     break;
   }
 

@@ -260,7 +260,7 @@ bb0:
   %a = upcast %D : $D to $C
 
 
-  %5 = unconditional_checked_cast %C : $C to D   // CHECK: unconditional_checked_cast
+  %5 = unconditional_checked_cast C in %C : $C to D   // CHECK: unconditional_checked_cast
   %6 = tuple ()
   return %6 : $()
 }
@@ -905,13 +905,13 @@ bb0:
 
 sil @test_super_to_archetype_ref : $@convention(thin) <T : Class1> (Class1) -> T {
 bb0(%c : $Class1):
-  %0 = unconditional_checked_cast %c : $Class1 to T
+  %0 = unconditional_checked_cast Class1 in %c : $Class1 to T
   return %0 : $T
 }
 
 sil @test_downcast_archetype_ref : $@convention(thin) <T:Class1, U:Class1> (T) -> () {
 bb0(%t : $T):
-  %0 = unconditional_checked_cast %t : $T to U
+  %0 = unconditional_checked_cast T in %t : $T to U
   %1 = tuple ()
   return %1 : $()
 }

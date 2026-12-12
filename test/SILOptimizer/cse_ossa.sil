@@ -1131,6 +1131,29 @@ bb2(%9 : @guaranteed $@opened(18, Proto) Self):
   return %15 : $()
 }
 
+// Check that CSE remaps the source formal type of an unconditional_checked_cast
+// when it merges away the open_existential_ref that defines the local
+// archetype that type names. The cast's result type (Proto) mentions no local
+// archetype, so its source formal type is the only thing tying the cast to the
+// redundant open_existential_ref. If that type is not a type-dependent operand,
+// CSE leaves the cast naming the erased archetype and the verifier rejects it,
+// because the operand no longer matches the cast's source formal type.
+// CHECK-LABEL: sil [ossa] @cse_open_existential_ref_checked_cast_source :
+// CHECK: [[OPEN:%.*]] = open_existential_ref %0
+// CHECK-NOT: open_existential_ref
+// CHECK: unconditional_checked_cast @opened([[ID:[0-9]+]], {{.*}}) Self in [[OPEN]] : $@opened([[ID]], {{.*}}) Self to
+// CHECK-LABEL: } // end sil function 'cse_open_existential_ref_checked_cast_source'
+sil [ossa] @cse_open_existential_ref_checked_cast_source : $@convention(thin) (@guaranteed Proto) -> () {
+bb0(%0 : @guaranteed $Proto):
+  %1 = open_existential_ref %0 : $Proto to $@opened(22, Proto) Self
+  %2 = witness_method $@opened(22, Proto) Self, #Proto.doThis, %1 : $@opened(22, Proto) Self : $@convention(witness_method: Proto) <τ_0_0 where τ_0_0 : Proto> (@guaranteed τ_0_0) -> ()
+  %3 = apply %2<@opened(22, Proto) Self>(%1) : $@convention(witness_method: Proto) <τ_0_0 where τ_0_0 : Proto> (@guaranteed τ_0_0) -> ()
+  %4 = open_existential_ref %0 : $Proto to $@opened(23, Proto) Self
+  %5 = unconditional_checked_cast @opened(23, Proto) Self in %4 : $@opened(23, Proto) Self to Proto
+  %6 = tuple ()
+  return %6 : $()
+}
+
 sil [ossa] [global_init] @$s4test10testGlobalSivau : $@convention(thin) () -> Builtin.RawPointer
 
 // CHECK-LABEL: sil [ossa] @cse_global_init :
