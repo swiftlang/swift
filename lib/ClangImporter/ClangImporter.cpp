@@ -7946,6 +7946,12 @@ static void lookupRelatedFuncs(AbstractFunctionDecl *func,
                 importer->importDeclDirectly(member)))
           results.insert(imported);
     }
+
+    // The generated peer of a safe implementation is not visible to name
+    // lookup, but `func` is trivially related to itself.
+    if (importer::isClangNamespace(func->getDeclContext()) ||
+        importer::isClangCxxRecord(func->getDeclContext()))
+      results.insert(func);
   } else {
     UnqualifiedLookupOptions options =
         UnqualifiedLookupFlags::IgnoreAccessControl;

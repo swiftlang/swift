@@ -172,16 +172,8 @@ int sumBytesAndSpan(const void *_Nonnull SIZED_BY(n) NOESCAPE p, int n,
 
 int unnamedParameter(const int *_Nonnull COUNTED_BY(n) NOESCAPE p, int n, int);
 
-// Not supported yet: members, and reference parameters.
+// Not supported yet: reference parameters.
 
-namespace SafeNS {
-int sumInNamespace(const int *_Nonnull COUNTED_BY(n) NOESCAPE p, int n);
-}
-struct SafeRecord {
-  int value;
-  static int sumStatic(const int *_Nonnull COUNTED_BY(n) NOESCAPE p, int n);
-  int sumMethod(const int *_Nonnull COUNTED_BY(n) NOESCAPE p, int n) const;
-};
 // expected-note@+2{{'value' declared as a C++ reference here}}
 void fillFromReference(int *_Nonnull COUNTED_BY(n) NOESCAPE p, int n,
                        const int &value);

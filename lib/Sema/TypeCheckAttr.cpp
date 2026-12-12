@@ -2030,12 +2030,11 @@ void swift::attachSafeFFImplPeerMacroIfNeeded(Decl *decl) {
   if (!ctx.LangOpts.hasFeature(Feature::SafeForeignFunctionImpl))
     return;
 
-  // A `@cxx @implementation` at the top level qualifies too.
+  // A `@cxx @implementation` qualifies too.
   bool isCxx = AFD->getAttrs().hasAttribute<CxxDeclAttr>();
   auto *cdeclAttr =
       AFD->getAttrs().getAttribute<CDeclAttr>(/*AllowInvalid=*/true);
-  if (isCxx ? AFD->getDeclContext()->isTypeContext()
-            : !cdeclAttr || cdeclAttr->Underscored)
+  if (!isCxx && (!cdeclAttr || cdeclAttr->Underscored))
     return;
 
   // An implementation that could implement any of several overloads, which
@@ -2052,6 +2051,11 @@ void swift::attachSafeFFImplPeerMacroIfNeeded(Decl *decl) {
   // ObjCImplementationChecker diagnoses that, so generate no entry point.
   if (!isCxx && cast<clang::FunctionDecl>(importedAFD->getClangDecl())
                         ->getLanguageLinkage() == clang::CXXLanguageLinkage)
+    return;
+
+  // A static implementation of an instance method, or the reverse, which the
+  // implementation checker diagnoses, implements nothing.
+  if (AFD->isInstanceMember() != importedAFD->isInstanceMember())
     return;
 
   // A duplicate implementation, which resolving it has just diagnosed,
@@ -2245,15 +2249,10 @@ visitObjCImplementationAttr(ObjCImplementationAttr *attr) {
       }
       auto *cdeclAttr = dyn_cast<CDeclAttr>(langAttr);
       if (isa<CxxDeclAttr>(langAttr)) {
-        // FIXME: Support members of C++ types and namespaces.
+        // `@cxx` is diagnosed in a type context that is not a C++ one.
         auto *dc = AFD->getDeclContext();
-        if (importer::isClangNamespace(dc) || importer::isClangCxxRecord(dc)) {
-          diagnoseAndRemoveAttr(attr, diag::cxx_safe_impl_unsupported, AFD,
-                                /*members*/ 0);
-          return;
-        }
-        // `@cxx` is diagnosed in any other type context.
-        if (dc->isTypeContext()) {
+        if (dc->isTypeContext() && !importer::isClangNamespace(dc) &&
+            !importer::isClangCxxRecord(dc)) {
           attr->setInvalid();
           return;
         }

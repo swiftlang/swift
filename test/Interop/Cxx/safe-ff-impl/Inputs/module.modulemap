@@ -7,3 +7,13 @@ module Overloads {
   header "overloads.h"
   requires cplusplus
 }
+
+module Namespaces {
+  header "namespaces.h"
+  requires cplusplus
+}
+
+module Methods {
+  header "methods.h"
+  requires cplusplus
+}

@@ -5217,6 +5217,13 @@ public:
     const auto *clangFD = cast<clang::FunctionDecl>(req->getClangDecl());
     StringRef cxxName = req->getCDeclName();
 
+    // FIXME: Support instance methods.
+    if (cand->isInstanceMember()) {
+      diagnose(cand, diag::cxx_safe_impl_unsupported, cand,
+               /*instance methods*/ 0);
+      return true;
+    }
+
     // The signature a safe implementation of `req` has.
     SmallVector<SafeFFImplParam, 8> expectedParams;
     if (!loader->deriveSafeFFImplParams(req, expectedParams)) {

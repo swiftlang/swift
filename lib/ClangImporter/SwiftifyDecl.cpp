@@ -1886,9 +1886,16 @@ void emitPeerSignature(llvm::raw_ostream &os,
   } else {
     os << "@c @implementation\n";
   }
-  if (StringRef access = getAccessLevelSpelling(safeDecl->getFormalAccess());
-      !access.empty())
-    os << access << " ";
+  // The access level an extension gives its members needs no modifier, which
+  // would be redundant there.
+  AccessLevel access = safeDecl->getFormalAccess();
+  auto *ext = dyn_cast<ExtensionDecl>(safeDecl->getDeclContext());
+  if (!ext || ext->getDefaultAccessLevel() != access)
+    if (StringRef spelling = getAccessLevelSpelling(access); !spelling.empty())
+      os << spelling << " ";
+  // A member of a C++ namespace, or a static method.
+  if (importedAFD->isStatic())
+    os << "static ";
   os << "func ";
   printSwiftIdentifier(importedAFD->getBaseIdentifier(), os);
   os << "(";
