@@ -1,0 +1,78 @@
+// RUN: %target-sil-opt -sil-print-types -enable-sil-verify-all -simplify-cfg %s | %FileCheck %s
+// RUN: %target-sil-opt -sil-print-types -enable-sil-verify-all -loop-rotate %s | %FileCheck %s
+
+// REQUIRES: concurrency
+
+// An await_async_continuation must directly use the getSplitContinuationAddr
+// builtin that it awaits, so the builtin must not be duplicated.
+
+sil_stage canonical
+
+import Builtin
+import Swift
+import _Concurrency
+
+sil @g1 : $@convention(thin) () -> ()
+sil @g2 : $@convention(thin) () -> ()
+
+// bb3 branches on a value that is known in each predecessor, which makes it a
+// jump threading candidate.
+// CHECK-LABEL: sil @split_jump_threading :
+// CHECK:         [[CONT:%.*]] = builtin "getSplitContinuationAddr"
+// CHECK-NOT:     builtin "getSplitContinuationAddr"
+// CHECK:         await_async_continuation [[CONT]] :
+// CHECK-LABEL: } // end sil function 'split_jump_threading'
+sil @split_jump_threading : $@convention(thin) @async (Builtin.RawUnsafeContinuation, Builtin.Int1) -> () {
+bb0(%k : $Builtin.RawUnsafeContinuation, %x : $Builtin.Int1):
+  %a = alloc_stack $Builtin.Int32
+  cond_br %x, bb1, bb2
+bb1:
+  %t = integer_literal $Builtin.Int1, -1
+  br bb3(%t : $Builtin.Int1)
+bb2:
+  %f = integer_literal $Builtin.Int1, 0
+  br bb3(%f : $Builtin.Int1)
+bb3(%c : $Builtin.Int1):
+  %cont = builtin "getSplitContinuationAddr"<Builtin.Int32>(%k : $Builtin.RawUnsafeContinuation, %a : $*Builtin.Int32) : $Builtin.RawUnsafeContinuation
+  cond_br %c, bb4, bb5
+bb4:
+  %g1 = function_ref @g1 : $@convention(thin) () -> ()
+  %r1 = apply %g1() : $@convention(thin) () -> ()
+  br bb6
+bb5:
+  %g2 = function_ref @g2 : $@convention(thin) () -> ()
+  %r2 = apply %g2() : $@convention(thin) () -> ()
+  br bb6
+bb6:
+  await_async_continuation %cont : $Builtin.RawUnsafeContinuation, resume bb7
+bb7:
+  dealloc_stack %a : $*Builtin.Int32
+  %u = tuple ()
+  return %u : $()
+}
+
+// The loop header bb1 is a loop rotation candidate.
+// CHECK-LABEL: sil @split_loop_header :
+// CHECK:         [[CONT:%.*]] = builtin "getSplitContinuationAddr"
+// CHECK-NOT:     builtin "getSplitContinuationAddr"
+// CHECK:         await_async_continuation [[CONT]] :
+// CHECK:         await_async_continuation [[CONT]] :
+// CHECK-LABEL: } // end sil function 'split_loop_header'
+sil @split_loop_header : $@convention(thin) @async (Builtin.RawUnsafeContinuation, Builtin.Int1) -> () {
+bb0(%k : $Builtin.RawUnsafeContinuation, %c : $Builtin.Int1):
+  %a = alloc_stack $Builtin.Int32
+  br bb1
+bb1:
+  %cont = builtin "getSplitContinuationAddr"<Builtin.Int32>(%k : $Builtin.RawUnsafeContinuation, %a : $*Builtin.Int32) : $Builtin.RawUnsafeContinuation
+  cond_br %c, bb2, bb4
+bb2:
+  await_async_continuation %cont : $Builtin.RawUnsafeContinuation, resume bb3
+bb3:
+  br bb1
+bb4:
+  await_async_continuation %cont : $Builtin.RawUnsafeContinuation, resume bb5
+bb5:
+  dealloc_stack %a : $*Builtin.Int32
+  %u = tuple ()
+  return %u : $()
+}
