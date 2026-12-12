@@ -244,3 +244,49 @@ void swift::diagnoseDynamicCastInEmbedded(
     return;
   }
 }
+
+void swift::diagnoseKeyPathProtocolMembersInEmbedded(
+    const DeclContext *dc, const KeyPathExpr *keyPath) {
+  // Complain about key paths that can't be statically instantiated for
+  // Embedded Swift.
+  auto behavior = shouldDiagnoseEmbeddedLimitations(
+      dc, keyPath->getLoc(), /*wasAlwaysEmbeddedError=*/true);
+  if (!behavior)
+    return;
+
+  Type baseTy = keyPath->getRootType();
+  for (const auto &component : keyPath->getComponents()) {
+    Type componentBaseTy = baseTy;
+    baseTy = component.getComponentType();
+    if (!component.hasDeclRef())
+      continue;
+
+    auto *member = component.getDeclRef().getDecl();
+    auto *memberDC = member->getDeclContext();
+
+    // Embedded Swift can't form a key path through a protocol member:
+    // - A requirement is identified by its witness table entry, which can't
+    //   be emitted as a constant. This applies to any base, including a type
+    //   parameter (`\T.x`) or an intermediate existential (`\Outer.p.x`).
+    // - A protocol extension member accessed through an existential needs a
+    //   specialization for the opened existential, and when the existential
+    //   is the root, `KeyPath<any P, ...>` needs a dynamic cast to `any P`.
+    bool isRequirement = isa<ProtocolDecl>(memberDC);
+    bool isExtensionMemberOfExistential =
+        memberDC->getExtendedProtocolDecl() && componentBaseTy &&
+        componentBaseTy->getWithoutSpecifierType()
+            ->lookThroughAllOptionalTypes()
+            ->isAnyExistentialType();
+    if (!isRequirement && !isExtensionMemberOfExistential)
+      continue;
+
+    SourceLoc loc = component.getLoc();
+    if (loc.isInvalid())
+      loc = keyPath->getLoc();
+    dc->getASTContext()
+        .Diags
+        .diagnose(loc, diag::keypath_protocol_member_in_embedded_swift, member)
+        .limitBehaviorIf(behavior);
+    return;
+  }
+}

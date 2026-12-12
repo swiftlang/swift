@@ -9693,6 +9693,11 @@ GROUPED_ERROR(dynamic_cast_involving_protocol_in_embedded_swift,
               "cannot perform a dynamic cast to a type involving %kind0 in Embedded Swift",
               (const Decl *))
 
+GROUPED_ERROR(keypath_protocol_member_in_embedded_swift,
+              EmbeddedRestrictions, none,
+              "cannot form a key path to protocol member %0 in Embedded Swift",
+              (const ValueDecl *))
+
 GROUPED_WARNING(open_existential_in_embedded_swift,
                 EmbeddedRestrictions, none,
                 "cannot open existential type %0 in Embedded Swift",
