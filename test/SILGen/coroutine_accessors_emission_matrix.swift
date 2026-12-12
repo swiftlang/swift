@@ -11,6 +11,8 @@
 // ABI-stable platform.)
 
 // Resilient: public/package before-feature get old+new; everything else new-only.
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s -enable-experimental-feature CoroutineAccessors -enable-library-evolution -module-name m -package-name pkg
+// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values %s -enable-experimental-feature CoroutineAccessors -enable-library-evolution -module-name m -package-name pkg
 // RUN: %target-swift-emit-silgen %s                          \
 // RUN:     -enable-experimental-feature CoroutineAccessors   \
 // RUN:     -enable-library-evolution -module-name m -package-name pkg \

@@ -1,5 +1,7 @@
 // RUN: %empty-directory(%t)
 // RUN: %target-swift-frontend -enable-experimental-com-interop -module-name COM -emit-module-path %t/COM.swiftmodule %S/../Inputs/COM.swift
+// RUN: %target-swift-frontend -o /dev/null -enable-sil-opaque-values -enable-experimental-com-interop -enable-builtin-module -I %t -emit-silgen-ossa -sil-verify-all -Xllvm -sil-print-types %s
+// RUN: %target-swift-frontend -o /dev/null -enable-sil-opaque-values -enable-experimental-com-interop -enable-builtin-module -I %t -emit-sil -sil-verify-all -Xllvm -sil-print-types %s
 // RUN: %target-swift-frontend -enable-experimental-com-interop -enable-builtin-module -I %t -emit-silgen -sil-verify-all -Xllvm -sil-print-types %s | %FileCheck %s
 // RUN: %target-swift-frontend -enable-experimental-com-interop -enable-builtin-module -I %t -emit-sil -sil-verify-all %s | %FileCheck %s --check-prefix=CANON
 

@@ -1,3 +1,5 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values -module-name type_of -Xllvm -sil-print-types %s
+// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values -module-name type_of -Xllvm -sil-print-types %s
 // RUN: %target-swift-emit-silgen -module-name type_of -Xllvm -sil-print-types %s | %FileCheck %s
 
 // `type(of:)` lowers to `value_metatype`/`existential_metatype`, neither of

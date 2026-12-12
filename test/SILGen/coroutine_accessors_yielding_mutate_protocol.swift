@@ -4,6 +4,8 @@
 // family).  This exercises `yielding mutate` requirements: witness-table
 // layout, and dispatch through both generic and existential access.
 
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s -enable-experimental-feature CoroutineAccessors -module-name m
+// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values %s -enable-experimental-feature CoroutineAccessors -module-name m
 // RUN: %target-swift-emit-silgen %s                          \
 // RUN:     -enable-experimental-feature CoroutineAccessors   \
 // RUN:     -module-name m                                    \

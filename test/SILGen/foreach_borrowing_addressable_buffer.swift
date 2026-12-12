@@ -1,3 +1,6 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s -enable-experimental-feature Lifetimes -disable-availability-checking -module-name test
+// FIXME: unexpected error diagnostic under opaque values
+// RUN: not %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values %s -enable-experimental-feature Lifetimes -disable-availability-checking -module-name test
 // RUN: %target-swift-emit-silgen %s \
 // RUN:   -enable-experimental-feature Lifetimes \
 // RUN:   -disable-availability-checking \

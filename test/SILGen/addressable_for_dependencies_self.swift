@@ -1,5 +1,7 @@
 // rdar://190060986
 
+// FIXME: unexpected error diagnostic under opaque values
+// RUN: not %target-swift-frontend -sil-verify-all -enable-sil-opaque-values -emit-sil -parse-as-library -enable-experimental-feature Lifetimes -enable-experimental-feature AddressableTypes %s -o /dev/null -verify
 // RUN: %target-swift-frontend -emit-sil -parse-as-library -enable-experimental-feature Lifetimes -enable-experimental-feature AddressableTypes %s -o /dev/null -verify
 // REQUIRES: swift_feature_Lifetimes
 // REQUIRES: swift_feature_AddressableTypes

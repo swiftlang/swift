@@ -1,3 +1,5 @@
+// FIXME: unexpected error diagnostic under opaque values
+// RUN: not %target-swift-frontend -sil-verify-all -enable-sil-opaque-values -emit-sil %s -module-name borrow_accessor_nested_result -o /dev/null -Xllvm -sil-print-after=SILGenCleanup
 // RUN: %target-swift-frontend -emit-sil %s -module-name borrow_accessor_nested_result -o /dev/null -Xllvm -sil-print-after=SILGenCleanup 2>&1 | %FileCheck %s
 // RUN: %target-swift-frontend -emit-silgen %s -module-name borrow_accessor_nested_result | %FileCheck %s --check-prefix=CHECK-SILGEN
 

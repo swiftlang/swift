@@ -4,6 +4,8 @@
 // the scoped-lifetime check this would fall through to the copyable-getter case
 // and synthesize an invalid getter that returns a borrowed value as owned.)
 
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s -enable-experimental-feature CoroutineAccessors -enable-experimental-feature Lifetimes -enable-callee-allocated-coro-abi -module-name m
+// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values %s -enable-experimental-feature CoroutineAccessors -enable-experimental-feature Lifetimes -enable-callee-allocated-coro-abi -module-name m
 // RUN: %target-swift-emit-silgen %s                          \
 // RUN:     -enable-experimental-feature CoroutineAccessors   \
 // RUN:     -enable-experimental-feature Lifetimes            \

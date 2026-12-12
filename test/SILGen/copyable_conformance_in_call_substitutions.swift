@@ -1,3 +1,5 @@
+// RUN: %target-swift-frontend -o /dev/null -enable-sil-opaque-values -emit-silgen-ossa -sil-verify-all -verify -swift-version 6 %s
+// RUN: %target-swift-frontend -o /dev/null -enable-sil-opaque-values -emit-sil -sil-verify-all -verify -swift-version 6 %s
 // RUN: %target-swift-frontend -emit-silgen -verify -swift-version 6 %s
 
 func checkFunctionCall<T, Arg0>(_ lhs: T, calling f: (T, Arg0) -> Bool, _ arg: Arg0) -> Bool {

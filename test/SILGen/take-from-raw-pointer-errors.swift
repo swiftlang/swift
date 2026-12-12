@@ -1,3 +1,5 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values -enable-builtin-module -verify %s
+// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values -enable-builtin-module -verify %s
 // RUN: %target-swift-emit-silgen -enable-builtin-module -verify %s
 
 import Builtin

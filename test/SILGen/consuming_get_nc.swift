@@ -1,3 +1,5 @@
+// FIXME: expected error not produced under opaque values
+// RUN: not %target-swift-frontend -sil-verify-all -o /dev/null -enable-sil-opaque-values -enable-experimental-feature Lifetimes -emit-sil -verify %s
 // RUN: %target-swift-frontend -enable-experimental-feature Lifetimes -emit-sil -verify %s
 // REQUIRES: swift_feature_Lifetimes
 

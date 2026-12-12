@@ -1,3 +1,5 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values -parse-stdlib -target %target-swift-5.7-abi-triple %s
+// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values -parse-stdlib -target %target-swift-5.7-abi-triple %s
 // RUN: %target-swift-emit-silgen -parse-stdlib -target %target-swift-5.7-abi-triple %s | %FileCheck %s
 
 // REQUIRES: concurrency
