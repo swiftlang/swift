@@ -934,9 +934,9 @@ extension Dictionary {
   ///     dictionary.
   /// - Returns: The value associated with `key` in the dictionary; otherwise,
   ///   `defaultValue`.
-  @inlinable
+  @export(implementation)
   public subscript(
-    key: Key, default defaultValue: @autoclosure () -> Value
+    key: Key, default defaultValue: @autoclosure @callable(once) () -> Value
   ) -> Value {
     @inline(__always)
     get {
@@ -953,6 +953,25 @@ extension Dictionary {
       let address = unsafe native._values + bucket.offset
       defer { _fixLifetime(self) }
       yield unsafe &address.pointee
+    }
+  }
+
+  // ABI: Preserves the accessors from before `defaultValue` was at-most-once.
+  @_spi(SwiftStdlibLegacyABI) @available(swift, obsoleted: 1)
+  @abi(
+    subscript(
+      key: Key, default defaultValue: @autoclosure () -> Value
+    ) -> Value
+  )
+  @usableFromInline
+  internal subscript(
+    __abi key: Key, __abi_default defaultValue: @autoclosure () -> Value
+  ) -> Value {
+    get {
+      return self[key, default: defaultValue()]
+    }
+    _modify {
+      yield &self[key, default: defaultValue()]
     }
   }
 

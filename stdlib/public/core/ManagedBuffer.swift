@@ -86,15 +86,15 @@ extension ManagedBuffer where Element: ~Copyable {
   /// `factory` on the partially-constructed object to generate
   /// an initial `Header`.
   @_preInverseGenerics
-  @inlinable
   #if $Embedded
   // Transparent in Embedded Swift to avoid needing "self" as a metatype. By
   // inlining into the caller, we'll know the concrete type instead.
   @_transparent
   #endif
+  @export(implementation)
   public final class func create(
     minimumCapacity: Int,
-    makingHeaderWith factory: (ManagedBuffer<Header, Element>) throws -> Header
+    makingHeaderWith factory: @once (ManagedBuffer<Header, Element>) throws -> Header
   ) rethrows -> ManagedBuffer<Header, Element> {
     let p = Builtin.allocWithTailElems_1(
          self,
@@ -112,6 +112,26 @@ extension ManagedBuffer where Element: ~Copyable {
     _fixLifetime(p)
     return p
   }
+
+#if !$Embedded
+  // ABI: Preserves the entry point from before `factory` was exactly-once.
+  @_spi(SwiftStdlibLegacyABI) @available(swift, obsoleted: 1)
+  @abi(
+    @_preInverseGenerics
+    final class func create(
+      minimumCapacity: Int,
+      makingHeaderWith factory: (ManagedBuffer<Header, Element>) throws -> Header
+    ) rethrows -> ManagedBuffer<Header, Element>
+  )
+  @usableFromInline
+  internal final class func __abi_create(
+    minimumCapacity: Int,
+    makingHeaderWith factory: (ManagedBuffer<Header, Element>) throws -> Header
+  ) rethrows -> ManagedBuffer<Header, Element> {
+    return try self.create(
+      minimumCapacity: minimumCapacity, makingHeaderWith: factory)
+  }
+#endif
 
   /// The actual number of elements that can be stored in this object.
   ///
@@ -159,7 +179,7 @@ extension ManagedBuffer where Element: ~Copyable {
   @inline(__always)
   @unsafe
   public final func withUnsafeMutablePointerToHeader<E: Error, R: ~Copyable>(
-    _ body: (UnsafeMutablePointer<Header>) throws(E) -> R
+    _ body: @once (UnsafeMutablePointer<Header>) throws(E) -> R
   ) throws(E) -> R {
     try unsafe withUnsafeMutablePointers { (v, _) throws(E) in try unsafe body(v) }
   }
@@ -175,7 +195,7 @@ extension ManagedBuffer where Element: ~Copyable {
   @inline(__always)
   @unsafe
   public final func withUnsafeMutablePointerToElements<E: Error, R: ~Copyable>(
-    _ body: (UnsafeMutablePointer<Element>) throws(E) -> R
+    _ body: @once (UnsafeMutablePointer<Element>) throws(E) -> R
   ) throws(E) -> R {
     try unsafe withUnsafeMutablePointers { (_, v) throws(E) in try unsafe body(v) }
   }
@@ -191,7 +211,7 @@ extension ManagedBuffer where Element: ~Copyable {
   @inline(__always)
   @unsafe
   public final func withUnsafeMutablePointers<E: Error, R: ~Copyable>(
-    _ body: (
+    _ body: @once (
       UnsafeMutablePointer<Header>, UnsafeMutablePointer<Element>
     ) throws(E) -> R
   ) throws(E) -> R {
@@ -293,14 +313,14 @@ public struct ManagedBufferPointer<
   ///   properties.  The `deinit` of `bufferClass` must destroy its
   ///   stored `Header` and any constructed `Element`s.
   @_preInverseGenerics
-  @inlinable
+  @export(implementation)
   @available(OpenBSD, unavailable, message: "malloc_size is unavailable.")
   @_unavailableInEmbedded
   public init(
     bufferClass: AnyClass,
     minimumCapacity: Int,
     makingHeaderWith factory:
-      (_ buffer: AnyObject, _ capacity: (AnyObject) -> Int) throws -> Header
+      @once (_ buffer: AnyObject, _ capacity: (AnyObject) -> Int) throws -> Header
   ) rethrows {
     self = ManagedBufferPointer(
       bufferClass: bufferClass, minimumCapacity: minimumCapacity)
@@ -315,6 +335,32 @@ public struct ManagedBufferPointer<
           }))
     }
   }
+
+#if !$Embedded
+  // ABI: Preserves the entry point from before `factory` was exactly-once.
+  @_spi(SwiftStdlibLegacyABI) @available(swift, obsoleted: 1)
+  @abi(
+    @_preInverseGenerics
+    init(
+      bufferClass: AnyClass,
+      minimumCapacity: Int,
+      makingHeaderWith factory:
+        (_ buffer: AnyObject, _ capacity: (AnyObject) -> Int) throws -> Header
+    ) rethrows
+  )
+  @available(OpenBSD, unavailable, message: "malloc_size is unavailable.")
+  @usableFromInline
+  internal init(
+    __abi_bufferClass bufferClass: AnyClass,
+    minimumCapacity: Int,
+    makingHeaderWith factory:
+      (_ buffer: AnyObject, _ capacity: (AnyObject) -> Int) throws -> Header
+  ) rethrows {
+    try self.init(
+      bufferClass: bufferClass, minimumCapacity: minimumCapacity,
+      makingHeaderWith: factory)
+  }
+#endif
 
   /// Manage the given `buffer`.
   ///
@@ -470,7 +516,7 @@ extension ManagedBufferPointer where Element: ~Copyable {
   @export(implementation)
   @unsafe
   public func withUnsafeMutablePointerToHeader<E: Error, R: ~Copyable>(
-    _ body: (UnsafeMutablePointer<Header>) throws(E) -> R
+    _ body: @once (UnsafeMutablePointer<Header>) throws(E) -> R
   ) throws(E) -> R {
     try unsafe withUnsafeMutablePointers { (v, _) throws(E) in try unsafe body(v) }
   }
@@ -484,7 +530,7 @@ extension ManagedBufferPointer where Element: ~Copyable {
   @export(implementation)
   @unsafe
   public func withUnsafeMutablePointerToElements<E: Error, R: ~Copyable>(
-    _ body: (UnsafeMutablePointer<Element>) throws(E) -> R
+    _ body: @once (UnsafeMutablePointer<Element>) throws(E) -> R
   ) throws(E) -> R {
     try unsafe withUnsafeMutablePointers { (_, v) throws(E) in try unsafe body(v) }
   }
@@ -499,7 +545,7 @@ extension ManagedBufferPointer where Element: ~Copyable {
   @export(implementation)
   @unsafe
   public func withUnsafeMutablePointers<E: Error, R: ~Copyable>(
-    _ body: (
+    _ body: @once (
       UnsafeMutablePointer<Header>, UnsafeMutablePointer<Element>
     ) throws(E) -> R
   ) throws(E) -> R {

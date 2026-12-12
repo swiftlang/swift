@@ -1205,7 +1205,10 @@ private struct Liverange {
     defer { scope.deinitialize() }
     scope.insert(contentsOf: loadBorrow.uses.endingLifetime.users)
 
-    return availableValues.allSatisfy { !scope.contains($0.instruction) }
+    // A lifetime border can be an `end_borrow` of the scope, e.g. if the instruction before the
+    // `end_borrow` may read the memory. The new load is inserted before the border, which is
+    // within the scope, so include the scope's ends.
+    return availableValues.allSatisfy { !scope.inclusiveRangeContains($0.instruction) }
   }
 
   private enum Result {

@@ -24,8 +24,8 @@ let (gc, gd) = ({ 3 }(), { 4 }()), ge = { 5 }()
 // CHECK: function_ref @$s26closure_inline_initializer2geSivpfiSiyXEfU_ : {{.*}}, loc "{{.*}}":[[@LINE-3]]:41
 
 let gf = opt() ?? 6, gg = opt() ?? 7
-// CHECK: function_ref @$s26closure_inline_initializer2gfSivpfiSiyKXEfu_ : {{.*}}, loc "{{.*}}":[[@LINE-1]]:19
-// CHECK: function_ref @$s26closure_inline_initializer2ggSivpfiSiyKXEfu_ : {{.*}}, loc "{{.*}}":[[@LINE-2]]:36
+// CHECK: function_ref @$s26closure_inline_initializer2gfSivpfiSiyKXEOofu_ : {{.*}}, loc "{{.*}}":[[@LINE-1]]:19
+// CHECK: function_ref @$s26closure_inline_initializer2ggSivpfiSiyKXEOofu_ : {{.*}}, loc "{{.*}}":[[@LINE-2]]:36
 
 struct S {
   var a = { 1 }(), b = { 2 }()
@@ -33,8 +33,8 @@ struct S {
   // CHECK: function_ref @$s26closure_inline_initializer1SV1bSivpfiSiyXEfU_ : {{.*}}, loc "{{.*}}":[[@LINE-2]]:24
 
   var c = opt() ?? 3, d = opt() ?? 4
-  // CHECK: function_ref @$s26closure_inline_initializer1SV1cSivpfiSiyKXEfu_ : {{.*}}, loc "{{.*}}":[[@LINE-1]]:20
-  // CHECK: function_ref @$s26closure_inline_initializer1SV1dSivpfiSiyKXEfu_ : {{.*}}, loc "{{.*}}":[[@LINE-2]]:36
+  // CHECK: function_ref @$s26closure_inline_initializer1SV1cSivpfiSiyKXEOofu_ : {{.*}}, loc "{{.*}}":[[@LINE-1]]:20
+  // CHECK: function_ref @$s26closure_inline_initializer1SV1dSivpfiSiyKXEOofu_ : {{.*}}, loc "{{.*}}":[[@LINE-2]]:36
 
   static let e = { 5 }(), f = { 6 }()
   // CHECK: function_ref @$s26closure_inline_initializer1SV1eSivpZfiSiyXEfU_ : {{.*}}, loc "{{.*}}":[[@LINE-1]]:18

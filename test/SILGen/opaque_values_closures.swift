@@ -152,13 +152,13 @@ func captureImmutableOwnedNoncopyable() {
 
 // CaptureKind::Immutable, settable: an autoclosure reads a `let` initialized
 // after its declaration as an lvalue, an owned read that copies the capture.
-// CHECK-LABEL: sil private [transparent] [closure] [ossa] [opaque] @$s22opaque_values_closures36captureImmutableInitializedAfterDeclySbx_xSbtSLRzlFSbyKXEfu_ : {{.*}} {
+// CHECK-LABEL: sil private [transparent] [closure] [ossa] [opaque] @$s22opaque_values_closures36captureImmutableInitializedAfterDeclySbx_xSbtSLRzlFSbyKXEOofu_ : {{.*}} {
 // CHECK:       bb0([[CAPTURE:%[^,]+]] : @closureCapture @guaranteed $T,
 // CHECK-NOT:     alloc_stack
 // CHECK:         [[COPY:%[^,]+]] = copy_value [[CAPTURE]]
 // CHECK:         apply {{%[^,]+}}<T>([[COPY]],
 // CHECK:         destroy_value [[COPY]]
-// CHECK-LABEL: } // end sil function '$s22opaque_values_closures36captureImmutableInitializedAfterDeclySbx_xSbtSLRzlFSbyKXEfu_'
+// CHECK-LABEL: } // end sil function '$s22opaque_values_closures36captureImmutableInitializedAfterDeclySbx_xSbtSLRzlFSbyKXEOofu_'
 func captureImmutableInitializedAfterDecl<T: Comparable>(_ a: T, _ b: T, _ c: Bool) -> Bool {
   let n: T
   if c {

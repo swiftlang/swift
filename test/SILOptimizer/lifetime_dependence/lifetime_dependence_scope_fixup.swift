@@ -119,7 +119,7 @@ func test1(_ a: Array<Int>) {
   }
 }
 
-// CHECK-LABEL: sil private [closure] @$s31lifetime_dependence_scope_fixup5test2yySaySiGFySWXEfU_ : $@convention(thin) @substituted <τ_0_0> (UnsafeRawBufferPointer, @guaranteed Array<Int>) -> (@out τ_0_0, @error any Error) for <()> {
+// CHECK-LABEL: sil private [closure] @$s31lifetime_dependence_scope_fixup5test2yySaySiGFySWXEOfU_ : $@convention(thin) @substituted <τ_0_0> (UnsafeRawBufferPointer, @guaranteed Array<Int>) -> (@out τ_0_0, @error any Error) for <()> {
 // CHECK:   [[CONT:%.*]] = alloc_stack [lexical] [var_decl] $NCContainer, var, name "x"
 // CHECK:   [[BA:%.*]] = begin_access [read] [static] [[CONT]] : $*NCContainer
 // CHECK:   [[LD:%.*]] = load [[BA]] : $*NCContainer
@@ -131,7 +131,7 @@ func test1(_ a: Array<Int>) {
 // CHECK:   [[CONSUME:%.*]] = function_ref @$s31lifetime_dependence_scope_fixup7consumeyyAA4ViewVnF : $@convention(thin) (@owned View) -> ()
 // CHECK:   apply [[CONSUME]]([[MDI]]) : $@convention(thin) (@owned View) -> ()
 // CHECK:   end_access [[BA]] : $*NCContainer
-// CHECK-LABEL: } // end sil function '$s31lifetime_dependence_scope_fixup5test2yySaySiGFySWXEfU_'
+// CHECK-LABEL: } // end sil function '$s31lifetime_dependence_scope_fixup5test2yySaySiGFySWXEOfU_'
 func test2(_ a: Array<Int>) {
   a.withUnsafeBytes {
     var x = NCContainer($0, a.count)
