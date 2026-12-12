@@ -1,5 +1,5 @@
 // {"kind":"emit-sil","original":"dddcce43","signature":"swift::verificationFailure(llvm::Twine const&, swift::SILInstruction const*, llvm::function_ref<void (swift::SILPrintContext&)>)","signatureNext":"SILVerifierBase::visitAssignOrInitInst"}
-// RUN: not --crash %target-swift-frontend -emit-sil %s
+// RUN: not %target-swift-frontend -emit-sil %s
 protocol a {
   init(b: Int)
 }

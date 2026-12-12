@@ -349,14 +349,18 @@ lowerAssignOrInitInstruction(SILBuilderWithScope &b,
     }
     case AssignOrInitInst::Unknown:
       // "Unknown" can be the case in a delegating initializer, where self was
-      // already assigned. Therefore it can only be a "set".
+      // already assigned. It is either a "set" or an already-reported-by-DI
+      // re-initialization call.
       LLVM_FALLTHROUGH;
     case AssignOrInitInst::Set: {
       SILValue setterFn = inst->getSetter();
 
       if (isa<SILUndef>(setterFn)) {
+        ASSERT(b.getASTContext().hadError() &&
+               "DI diagnoses a re-initialization without a setter");
+        b.emitDestroyOperation(loc, src);
         toDelete.insert(inst->getInitializer());
-        return;
+        break;
       }
 
       CanSILFunctionType fTy = setterFn->getType().castTo<SILFunctionType>();
