@@ -2375,18 +2375,23 @@ ERROR(cxx_const_ref_param_requires_borrowing,none,
       "'borrowing' to match a C++ 'const' reference",
       (ValueDecl *, StringRef, const ParamDecl *))
 ERROR(implementation_cell_requires_borrowing,none,
-      "%kind0 cannot implement %select{C|C++|Objective-C}4 function '%1' "
-      "because parameter %2 must be 'borrowing' to match a "
-      "%select{C++ reference|'__single' pointer}3",
-      (ValueDecl *, StringRef, const ParamDecl *, bool, ForeignLanguage))
+      "%kind0 cannot implement %select{C|C++|Objective-C}4 "
+      "%select{function|method}5 '%1' because parameter %2 must be "
+      "'borrowing' to match a %select{C++ reference|'__single' pointer}3",
+      (ValueDecl *, StringRef, const ParamDecl *, bool, ForeignLanguage, bool))
+ERROR(implementation_cell_async,none,
+      "'async' %kind0 cannot implement Objective-C method '%1' because "
+      "parameter %2 is a cell; the '__single' pointer is valid only until the "
+      "method returns",
+      (ValueDecl *, StringRef, const ParamDecl *))
 ERROR(cxx_rvalue_references_unsupported,none,
       "%kind0 cannot implement C++ function '%1' because rvalue reference "
       "parameters and return types are not yet supported",
       (ValueDecl *, StringRef))
 ERROR(cxx_references_require_unsafe,none,
       "%kind0 must be marked '@unsafe' to implement "
-      "%select{C|C++|Objective-C}2 function '%1'",
-      (ValueDecl *, StringRef, ForeignLanguage))
+      "%select{C|C++|Objective-C}2 %select{function|method}3 '%1'",
+      (ValueDecl *, StringRef, ForeignLanguage, bool))
 NOTE(cxx_reference_param_aliasing,none,
      "C++ callers may %select{modify %kind0 through another reference during "
      "the call|violate exclusive access to 'inout' %kind0}1",

@@ -40,12 +40,17 @@ clang::CanQualType IRGenModule::getClangType(SILParameterInfo params,
                                              CanSILFunctionType funcTy) {
   auto paramTy = params.getSILStorageType(getSILModule(), funcTy,
                                           getMaximalTypeExpansionContext());
-  auto clangType = getClangType(paramTy);
   // A cell is passed like the reference or pointer it spells, as a pointer to
-  // `T`.
+  // `T` or `const T`.
   bool isConst;
-  if (Type referent = importer::getCellReferent(paramTy.getASTType(), isConst))
-    clangType = getClangType(referent->getCanonicalType());
+  if (Type referent =
+          importer::getCellReferent(paramTy.getASTType(), isConst)) {
+    auto pointeeTy = getClangType(referent->getCanonicalType());
+    if (isConst)
+      pointeeTy = getClangASTContext().getCanonicalType(pointeeTy.withConst());
+    return getClangASTContext().getPointerType(pointeeTy);
+  }
+  auto clangType = getClangType(paramTy);
   // @block_storage types must be @inout_aliasable and have
   // special lowering
   if (!paramTy.is<SILBlockStorageType>()) {
