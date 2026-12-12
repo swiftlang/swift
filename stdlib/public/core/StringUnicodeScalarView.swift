@@ -495,6 +495,10 @@ extension String.UnicodeScalarView: CustomReflectable {
 extension String.UnicodeScalarView {
   public typealias SubSequence = Substring.UnicodeScalarView
 
+  /// Accesses a contiguous subrange of the collection's elements.
+  ///
+  /// - Parameter r: A range of the collection's indices. The bounds of the
+  ///   range must be valid indices of the collection.
   @available(swift, introduced: 4)
   public subscript(r: Range<Index>) -> String.UnicodeScalarView.SubSequence {
     let r = _guts.validateScalarRange(r)

@@ -21,7 +21,7 @@ Allocate and manage memory manually.
 ### Non-Exclusive Memory Access
 
 - ``Swift/Cell``
-- ``Swift/ConstCell``
+- ``Swift/MutableCell``
 
 ### Safe Access to Raw Bytes
 

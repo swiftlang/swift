@@ -394,7 +394,10 @@ void writeJSON(llvm::raw_ostream &out,
     if (swiftBinaryDeps)
       modulePath = get_C_string(swiftBinaryDeps->compiled_module_path);
     else if (clangDeps || swiftTextualDeps)
-      modulePath = get_C_string(moduleInfo.module_path);
+      // A module that failed to resolve has no module path.
+      modulePath = moduleInfo.module_path.data
+                       ? get_C_string(moduleInfo.module_path)
+                       : "";
     else
       modulePath = moduleName + modulePathSuffix;
 

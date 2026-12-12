@@ -533,6 +533,11 @@ def emit_tbd_path_EQ : Joined<["-"], "emit-tbd-path=">,
 def embed_tbd_for_module : Separate<["-"], "embed-tbd-for-module">,
   Flags<[FrontendOption]>,
   HelpText<"Embed symbols from the module in the emitted tbd file">;
+def previous_module_installname_map_file
+  : Separate<["-"], "previous-module-installname-map-file">,
+    Flags<[FrontendOption, NoInteractiveOption, HelpHidden, ArgumentIsPath]>,
+    MetaVarName<"<path>">,
+    HelpText<"Path to a Json file indicating module name to installname map for @_originallyDefinedIn">;
 
 def serialize_diagnostics : Flag<["-"], "serialize-diagnostics">,
   Flags<[FrontendOption, NoInteractiveOption, SupplementaryOutput, CacheInvariant]>,
@@ -888,7 +893,7 @@ def emit_clang_header_path : Separate<["-"], "emit-clang-header-path">,
   Alias<emit_objc_header_path>;
 
 def emit_clang_header_min_access : Separate<["-"], "emit-clang-header-min-access">,
-  Flags<[FrontendOption, NoInteractiveOption, CacheInvariant]>,
+  Flags<[FrontendOption, NoInteractiveOption]>,
   MetaVarName<"<access-level>">,
   HelpText<"The minimum access level of declarations to include in the emitted header">;
 

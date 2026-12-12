@@ -51,7 +51,7 @@ var suite = TestSuite("CellSpanReturn")
 suite.test("std::span") {
   var c = Container()
   do {
-    let s: Span<Cell<CInt>> = c.view()
+    let s: Span<MutableCell<CInt>> = c.view()
     expectEqual(s.count, 4)
     expectEqual(s[0].value, 1)
     s[0].value = 10
@@ -59,21 +59,21 @@ suite.test("std::span") {
   }
   expectEqual(c.sum(), 10 + 2 + 3 + 5)
 
-  let s: Span<ConstCell<CInt>> = c.cview()
+  let s: Span<Cell<CInt>> = c.cview()
   expectEqual(s.count, 4)
   expectEqual(s[0].value, 10)
 }
 
 suite.test("empty std::span") {
   var c = Container()
-  let s: Span<Cell<CInt>> = c.empty()
+  let s: Span<MutableCell<CInt>> = c.empty()
   expectEqual(s.count, 0)
 }
 
 suite.test("counted_by") {
   var c = Container()
   do {
-    let s: Span<Cell<CInt>> = countedView(&c, 4)
+    let s: Span<MutableCell<CInt>> = countedView(&c, 4)
     expectEqual(s.count, 4)
     s[1].value = 20
   }

@@ -119,6 +119,15 @@ bool BridgedPassContext::tryOptimizeApplyOfPartialApply(BridgedInstruction closu
   return ::tryOptimizeApplyOfPartialApply(pa, builder.getBuilderContext(), InstModCallbacks());
 }
 
+OptionalBridgedInstruction BridgedPassContext::getNonEscapingClosureConversion(
+    BridgedInstruction partialApply) {
+  auto *cvt = swift::getNonEscapingClosureConversion(
+      partialApply.getAs<PartialApplyInst>());
+  if (!cvt)
+    return {nullptr};
+  return {cvt->asSILNode()};
+}
+
 bool BridgedPassContext::tryDeleteDeadClosure(BridgedInstruction closure, bool needKeepArgsAlive) const {
   return ::tryDeleteDeadClosure(closure.getAs<SingleValueInstruction>(), InstModCallbacks(), needKeepArgsAlive);
 }

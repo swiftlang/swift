@@ -683,6 +683,10 @@ extension Float {
 
 
 extension Float {
+  /// Returns the additive inverse of the specified value.
+  ///
+  /// - Parameter x: The value to negate.
+  /// - Returns: The additive inverse of `x`.
   @_transparent
   public static prefix func - (x: Float) -> Float {
     return Float(Builtin.fneg_FPIEEE32(x._value))
@@ -699,6 +703,9 @@ extension Float: Sendable { }
 // Construction from other concrete types.
 
 extension Float {
+  /// Creates a new instance from the given integer.
+  ///
+  /// - Parameter v: The integer value to convert to this type.
   @_transparent
   public init(_ v: Int) {
 #if _pointerBitWidth(_64)
@@ -1032,6 +1039,10 @@ extension Float: Strideable {
     return other - self
   }
 
+  /// Returns a value that is offset the specified distance from this value.
+  ///
+  /// - Parameter amount: The distance to advance this value.
+  /// - Returns: A value that is offset from this value by `amount`.
   @_transparent
   public func advanced(by amount: Float) -> Float {
     return self + amount

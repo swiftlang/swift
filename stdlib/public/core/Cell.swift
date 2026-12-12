@@ -42,22 +42,27 @@ public struct Cell<Value: ~Copyable>: ~Copyable {
 extension Cell where Value: ~Copyable {
   @export(implementation)
   @_transparent
-  public func withUnsafeMutablePointer<Result: ~Copyable, E>(
-    _ body: (UnsafeMutablePointer<Value>) throws(E) -> Result
+  public func withUnsafePointer<Result: ~Copyable, E>(
+    _ body: (UnsafePointer<Value>) throws(E) -> Result
   ) throws(E) -> Result {
-    unsafe try body(_address)
+    unsafe try body(UnsafePointer(_address))
   }
+}
 
-  @discardableResult
+extension Cell where Value: ~Copyable {
+  /// Unsafely accesses the value within the cell through a borrow.
+  ///
+  /// This is unsafe because the value may be mutated outside of Swift while
+  /// borrows are outstanding, which is formally disallowed under the Law of
+  /// Exclusivity.
+  @unsafe
   @export(implementation)
-  @_transparent
-  public func replace(with newValue: consuming Value) -> Value {
-    unsafe exchange(&_address.pointee, with: newValue)
-  }
-
-  @export(implementation)
-  public func set(_ newValue: consuming Value) {
-    replace(with: newValue)
+  public var unsafeBorrow: Value {
+    @_transparent
+    @_unsafeSelfDependentResult
+    borrow {
+      unsafe _address.pointee
+    }
   }
 }
 
@@ -65,12 +70,53 @@ extension Cell where Value: Copyable {
   @export(implementation)
   @_transparent
   public var value: Value {
-    get {
-      unsafe _address.pointee
-    }
+    unsafe _address.pointee
+  }
+}
 
-    nonmutating set {
-      set(newValue)
-    }
+@available(SwiftCompatibilitySpan 5.0, *)
+extension Span where Element: ~Copyable {
+  /// Views the elements of this span as constant cells.
+  @export(implementation)
+  @_lifetime(copy self)
+  public func cells() -> Span<Cell<Element>> {
+    let span = unsafe Span<Cell<Element>>(
+      _unchecked: _pointer, count: _count
+    )
+    return unsafe _overrideLifetime(span, copying: self)
+  }
+}
+
+/// Returns the address of a value that is already borrowed in memory.
+///
+/// The returned pointer is only valid while the caller's borrow of `value`
+/// remains active, and only if `value` was passed in memory rather than as a
+/// temporary materialized for this call.
+@unsafe
+@export(implementation)
+@_transparent
+private func _addressOfBorrowedValue<T: ~Copyable>(
+  _ value: borrowing T
+) -> UnsafeRawPointer {
+  UnsafeRawPointer(Builtin.addressOfBorrow(value))
+}
+
+@available(SwiftStdlib 6.2, *)
+extension Ref where Value: ~Copyable {
+  /// Returns a reference to the referenced value as a constant cell.
+  ///
+  /// The result depends on a borrow of this reference rather than on the
+  /// referenced value, because a `Ref` may hold an inline copy of a small
+  /// referent instead of a pointer to it.
+  @export(implementation)
+  @_addressableSelf
+  @_lifetime(borrow self)
+  @_transparent
+  public func cell() -> Ref<Cell<Value>> {
+    unsafe Ref<Cell<Value>>(
+      unsafeAddress: _addressOfBorrowedValue(value)
+        .assumingMemoryBound(to: Cell<Value>.self),
+      borrowing: self
+    )
   }
 }
