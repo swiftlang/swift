@@ -26,6 +26,7 @@ class DeclContext;
 struct DiagnosticBehavior;
 class CheckedCastExpr;
 class Expr;
+class KeyPathExpr;
 class SourceLoc;
 class Type;
 class ValueDecl;
@@ -67,6 +68,11 @@ void diagnoseOpenedExistentialArgumentInEmbedded(
 /// in Embedded Swift.
 void diagnoseDynamicCastInEmbedded(
     const DeclContext *dc, const CheckedCastExpr *cast);
+
+/// Diagnose key path components that refer to protocol members, which are not
+/// available in Embedded Swift.
+void diagnoseKeyPathProtocolMembersInEmbedded(
+    const DeclContext *dc, const KeyPathExpr *keyPath);
 
 }
 #endif // SWIFT_SEMA_TYPECHECKEMBEDDED_H
