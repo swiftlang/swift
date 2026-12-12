@@ -2361,13 +2361,19 @@ ERROR(cxx_const_ref_param_requires_borrowing,none,
       "%kind0 cannot implement C++ function '%1' because parameter %2 must be "
       "'borrowing' to match a C++ 'const' reference",
       (ValueDecl *, StringRef, const ParamDecl *))
+ERROR(implementation_cell_requires_borrowing,none,
+      "%kind0 cannot implement %select{C|C++|Objective-C}4 function '%1' "
+      "because parameter %2 must be 'borrowing' to match a "
+      "%select{C++ reference|'__single' pointer}3",
+      (ValueDecl *, StringRef, const ParamDecl *, bool, ForeignLanguage))
 ERROR(cxx_rvalue_references_unsupported,none,
       "%kind0 cannot implement C++ function '%1' because rvalue reference "
       "parameters and return types are not yet supported",
       (ValueDecl *, StringRef))
 ERROR(cxx_references_require_unsafe,none,
-      "%kind0 must be marked '@unsafe' to implement C++ function '%1'",
-      (ValueDecl *, StringRef))
+      "%kind0 must be marked '@unsafe' to implement "
+      "%select{C|C++|Objective-C}2 function '%1'",
+      (ValueDecl *, StringRef, ForeignLanguage))
 NOTE(cxx_reference_param_aliasing,none,
      "C++ callers may %select{modify %kind0 through another reference during "
      "the call|violate exclusive access to 'inout' %kind0}1",
@@ -2376,9 +2382,15 @@ NOTE(cxx_self_aliasing,none,
      "C++ code may %select{modify 'self' through another reference during "
      "the call|violate exclusive access to 'self' during the call}0",
      (bool))
+NOTE(implementation_cell_aliasing,none,
+     "%select{C|C++|Objective-C}3 callers may pass a "
+     "%select{reference|pointer}2 into %select{'self'|an object of foreign "
+     "reference type}1 as %kind0",
+     (ValueDecl *, bool, bool, ForeignLanguage))
 NOTE(cxx_reference_param_declared_here,none,
-     "%select{parameter|%1}0 declared as a C++ reference here",
-     (bool, const clang::NamedDecl *))
+     "%select{parameter|%1}0 declared as a %select{C++ reference|'__single' "
+     "pointer}2 here",
+     (bool, const clang::NamedDecl *, bool))
 NOTE(cdecl_suggest_objc,none,
      "use '@objc' to expose this function to Objective-C",
      ())

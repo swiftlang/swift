@@ -1055,6 +1055,16 @@ StringRef getCxxOperatorName(clang::OverloadedOperatorKind op);
 /// The overloaded operator named \p name, e.g. "operator==", if any.
 std::optional<clang::OverloadedOperatorKind> getCxxOperatorKind(StringRef name);
 
+/// If \p type (possibly `inout`) is a `MutableCell<T>` or a `Cell<T>`, returns
+/// `T` and sets \p isConst.
+Type getCellReferent(Type type, bool &isConst);
+
+/// If \p type, a parameter type of an `@implementation` function, spells the
+/// reference or `__single` pointer \p clangType as a cell, returns the imported
+/// type of that parameter; for a pointer, the one it has when it cannot be
+/// null.
+Type getCellProjection(Type type, clang::QualType clangType);
+
 /// Enumerate and import all members of the C++ namespace represented by
 /// \p namespaceEnum, invoking \p emit once for each newly imported member.
 ///

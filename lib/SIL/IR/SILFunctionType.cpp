@@ -4580,11 +4580,13 @@ static CanSILFunctionType getSILFunctionTypeForAbstractCFunction(
                             constant, std::nullopt, ProtocolConformanceRef());
 }
 
-/// If \p decl is a `@cxx @implementation` function that implements a C++
-/// method, return that method.
-static const clang::CXXMethodDecl *
-getImplementedCXXMethod(const ValueDecl *decl) {
-  if (!decl->getAttrs().hasAttribute<CxxDeclAttr>())
+/// If \p decl is a `@c` or `@cxx` `@implementation` function, return the C or
+/// C++ function or method it implements.
+static const clang::FunctionDecl *
+getImplementedClangFunction(const ValueDecl *decl) {
+  const auto *cdecl = decl->getAttrs().getAttribute<CDeclAttr>();
+  if (!decl->getAttrs().hasAttribute<CxxDeclAttr>() &&
+      !(cdecl && !cdecl->Underscored))
     return nullptr;
   const Decl *interface = decl->getImplementedObjCDecl();
   if (!interface)
@@ -4594,7 +4596,15 @@ getImplementedCXXMethod(const ValueDecl *decl) {
                                    .getClangModuleLoader()
                                    ->getOriginalForVirtualThunk(thunk))
       interface = original;
-  return dyn_cast_or_null<clang::CXXMethodDecl>(interface->getClangDecl());
+  return dyn_cast_or_null<clang::FunctionDecl>(interface->getClangDecl());
+}
+
+/// If \p decl is a `@cxx @implementation` function that implements a C++
+/// method, return that method.
+static const clang::CXXMethodDecl *
+getImplementedCXXMethod(const ValueDecl *decl) {
+  return dyn_cast_or_null<clang::CXXMethodDecl>(
+      getImplementedClangFunction(decl));
 }
 
 /// Try to find a clang method declaration for the given function.
@@ -5543,6 +5553,17 @@ getAbstractionPatternForConstant(TypeConverter &converter, ASTContext &ctx,
              "C++ method implementation not curried?");
       return AbstractionPattern::getCurriedCXXMethod(
           fnType, cxxMethod, bridgedFn->getImportAsMemberStatus());
+    }
+
+    // So is a `@c` or `@cxx` implementation of a function or namespace
+    // member.
+    if (const auto *function = getImplementedClangFunction(bridgedFn)) {
+      if (numParameterLists == 1)
+        return AbstractionPattern(fnType, function->getType().getTypePtr());
+      if (const auto *interface = dyn_cast_or_null<AbstractFunctionDecl>(
+              bridgedFn->getImplementedObjCDecl()))
+        return AbstractionPattern::getCurriedCFunctionAsMethod(fnType,
+                                                               interface);
     }
 
     // If this function only has a C entrypoint, create a Clang type to
