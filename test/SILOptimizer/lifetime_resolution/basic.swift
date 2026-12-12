@@ -1,7 +1,7 @@
 // RUN: %target-swift-frontend -emit-sil -enable-lifetime-resolution -sil-verify-all -verify \
-// RUN:   -enable-experimental-feature LifetimeDependence %s
+// RUN:   -enable-experimental-feature Lifetimes %s -o /dev/null
 
-// REQUIRES: swift_feature_LifetimeDependence
+// REQUIRES: swift_feature_Lifetimes
 
 func returnOptionalGeneric<T>(_ t: T) -> T? {
   guard .random() else { return nil }
@@ -39,3 +39,11 @@ struct FieldName {
     self.init(rawName: s, canonicalName: s)
   }
 }
+
+struct NC: ~Copyable {
+  var x: Int
+  init<E: Error>(_ x: Int, body: (inout Int) throws(E) -> Void) throws(E) { self.x = x; try body(&self.x) }
+  var span: Span<Int> { @_lifetime(borrow self) get { fatalError() } }
+}
+func use(_ s: Span<Int>) {}
+func test() { let a = NC(1) { $0 += 1 }; use(a.span) }
