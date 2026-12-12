@@ -1,0 +1,252 @@
+// RUN: %target-sil-opt -enable-sil-verify-all -autodiff-closure-specialization %s -o - | %FileCheck %s
+
+// Trimmed from validation-test/closure_specialization/throwing_pullbacks.swift
+// at -O with -Xllvm -sil-disable-pass=autodiff-closure-specialization and
+// -Xllvm -sil-print-around=closure-specialization. As in multi_bb_bte.sil, ()
+// pads one-element tuples so their declarations round-trip through the SIL parser.
+
+sil_stage canonical
+import Builtin
+import Swift
+import _Differentiation
+
+struct Rejected: Error {}
+
+sil @$s5Trace9vjpSquareySf5value_S2fc8pullbacktSf_SbtKFS2fcfU_ : $@convention(thin) (Float, Float) -> Float
+
+sil @$sSf16_DifferentiationE12_vjpMultiply3lhs3rhsSf5value_Sf_SftSfc8pullbacktSf_SftFZSf_SftSfcfU_ : $@convention(thin) (Float, Float, Float) -> (Float, Float)
+
+enum _AD__$s5Trace11foldedErroryS2fF_bb1__Pred__src_0_wrt_0 {
+  case bb0(((Float) -> (Float, Float), Optional<(Float) -> Float>))
+}
+
+enum _AD__$s5Trace11foldedErroryS2fF_bb2__Pred__src_0_wrt_0 {
+  case bb3((predecessor: _AD__$s5Trace11foldedErroryS2fF_bb3__Pred__src_0_wrt_0, ()))
+  case bb1((predecessor: _AD__$s5Trace11foldedErroryS2fF_bb1__Pred__src_0_wrt_0, ()))
+}
+
+enum _AD__$s5Trace11foldedErroryS2fF_bb3__Pred__src_0_wrt_0 {
+  case bb0(((Float) -> (Float, Float), Optional<(Float) -> Float>))
+}
+
+// Only the success path constructs a BTE. Store the captures of both
+// the multiplication pullback and the optional square pullback.
+// CHECK-LABEL: // reverse-mode derivative of foldedError(_:)
+// CHECK-NOT:     partial_apply
+// CHECK:         enum $Optional<(_: Float)>, #Optional.some
+// CHECK-NOT:     partial_apply
+// CHECK:         // function_ref specialized pullback of foldedError
+sil [ossa] @$s5Trace11foldedErroryS2fFTJrSpSr : $@convention(thin) (Float) -> (Float, @owned @callee_guaranteed (Float) -> Float) {
+bb0(%0 : $Float):
+  %2 = struct_extract %0, #Float._value
+  %3 = builtin "fmul_FPIEEE32"(%2, %2) : $Builtin.FPIEEE32
+  %4 = struct $Float (%3)
+  %5 = function_ref @$sSf16_DifferentiationE12_vjpMultiply3lhs3rhsSf5value_Sf_SftSfc8pullbacktSf_SftFZSf_SftSfcfU_ : $@convention(thin) (Float, Float, Float) -> (Float, Float)
+  %6 = partial_apply [callee_guaranteed] %5(%0, %0) : $@convention(thin) (Float, Float, Float) -> (Float, Float)
+  %10 = builtin "fmul_FPIEEE32"(%3, %3) : $Builtin.FPIEEE32
+  %11 = struct $Float (%10)
+  %12 = function_ref @$s5Trace9vjpSquareySf5value_S2fc8pullbacktSf_SbtKFS2fcfU_ : $@convention(thin) (Float, Float) -> Float
+  %13 = partial_apply [callee_guaranteed] %12(%4) : $@convention(thin) (Float, Float) -> Float
+  %14 = enum $Optional<@callee_guaranteed (Float) -> Float>, #Optional.some!enumelt, %13
+  %15 = tuple (%6, %14)
+  %16 = enum $_AD__$s5Trace11foldedErroryS2fF_bb1__Pred__src_0_wrt_0, #_AD__$s5Trace11foldedErroryS2fF_bb1__Pred__src_0_wrt_0.bb0!enumelt, %15
+  %empty = tuple ()
+  %17 = tuple $(predecessor: _AD__$s5Trace11foldedErroryS2fF_bb1__Pred__src_0_wrt_0, ()) (%16, %empty)
+  %18 = enum $_AD__$s5Trace11foldedErroryS2fF_bb2__Pred__src_0_wrt_0, #_AD__$s5Trace11foldedErroryS2fF_bb2__Pred__src_0_wrt_0.bb1!enumelt, %17
+  %19 = function_ref @$s5Trace11foldedErroryS2fFTJpSpSr : $@convention(thin) (Float, @owned _AD__$s5Trace11foldedErroryS2fF_bb2__Pred__src_0_wrt_0) -> Float
+  %20 = partial_apply [callee_guaranteed] %19(%18) : $@convention(thin) (Float, @owned _AD__$s5Trace11foldedErroryS2fF_bb2__Pred__src_0_wrt_0) -> Float
+  %21 = tuple (%11, %20)
+  return %21
+}
+
+sil private [ossa] @$s5Trace11foldedErroryS2fFTJpSpSr : $@convention(thin) (Float, @owned _AD__$s5Trace11foldedErroryS2fF_bb2__Pred__src_0_wrt_0) -> Float {
+bb0(%0 : $Float, %1 : @owned $_AD__$s5Trace11foldedErroryS2fF_bb2__Pred__src_0_wrt_0):
+  %2 = float_literal $Builtin.FPIEEE32, 0x0
+  %3 = struct $Float (%2)
+  switch_enum %1, case #_AD__$s5Trace11foldedErroryS2fF_bb2__Pred__src_0_wrt_0.bb3!enumelt: bb1, case #_AD__$s5Trace11foldedErroryS2fF_bb2__Pred__src_0_wrt_0.bb1!enumelt: bb2
+
+bb1(%6 : @owned $(predecessor: _AD__$s5Trace11foldedErroryS2fF_bb3__Pred__src_0_wrt_0, ())):
+  (%7, %unused6) = destructure_tuple %6
+  %9 = unchecked_enum_data %7, #_AD__$s5Trace11foldedErroryS2fF_bb3__Pred__src_0_wrt_0.bb0!enumelt
+  %10 = struct_extract %0, #Float._value
+  br bb3(%10, %9)
+
+bb2(%12 : @owned $(predecessor: _AD__$s5Trace11foldedErroryS2fF_bb1__Pred__src_0_wrt_0, ())):
+  (%13, %unused12) = destructure_tuple %12
+  %15 = unchecked_enum_data %13, #_AD__$s5Trace11foldedErroryS2fF_bb1__Pred__src_0_wrt_0.bb0!enumelt
+  br bb3(%2, %15)
+
+bb3(%17 : $Builtin.FPIEEE32, %18 : @owned $(@callee_guaranteed (Float) -> (Float, Float), Optional<@callee_guaranteed (Float) -> Float>)):
+  (%19, %20) = destructure_tuple %18
+  switch_enum %20, case #Optional.some!enumelt: bb4, case #Optional.none!enumelt: bb5
+
+bb4(%22 : @owned $@callee_guaranteed (Float) -> Float):
+  %23 = apply %22(%0) : $@callee_guaranteed (Float) -> Float
+  destroy_value %22
+  %25 = struct_extract %23, #Float._value
+  %26 = builtin "fadd_FPIEEE32"(%25, %2) : $Builtin.FPIEEE32
+  %27 = struct $Float (%26)
+  br bb6(%27)
+
+bb5:
+  br bb6(%3)
+
+bb6(%30 : $Float):
+  %31 = apply %19(%30) : $@callee_guaranteed (Float) -> (Float, Float)
+  destroy_value %19
+  %33 = tuple_extract %31, 0
+  %34 = tuple_extract %31, 1
+  %35 = struct_extract %33, #Float._value
+  %36 = builtin "fadd_FPIEEE32"(%35, %17) : $Builtin.FPIEEE32
+  %37 = struct_extract %34, #Float._value
+  %38 = builtin "fadd_FPIEEE32"(%37, %36) : $Builtin.FPIEEE32
+  %39 = struct $Float (%38)
+  return %39
+}
+
+enum _AD__$s5Trace13foldedSuccessyS2fF_bb1__Pred__src_0_wrt_0 {
+  case bb0(((Float) -> (Float, Float), Optional<(Float) -> Float>))
+}
+
+enum _AD__$s5Trace13foldedSuccessyS2fF_bb2__Pred__src_0_wrt_0 {
+  case bb3((predecessor: _AD__$s5Trace13foldedSuccessyS2fF_bb3__Pred__src_0_wrt_0, ()))
+  case bb1((predecessor: _AD__$s5Trace13foldedSuccessyS2fF_bb1__Pred__src_0_wrt_0, ()))
+}
+
+enum _AD__$s5Trace13foldedSuccessyS2fF_bb3__Pred__src_0_wrt_0 {
+  case bb0(((Float) -> (Float, Float), Optional<(Float) -> Float>))
+}
+
+// Only the error path constructs a BTE. The adjacent multiplication
+// pullback can still be specialized when the optional callback is absent.
+// CHECK-LABEL: // reverse-mode derivative of foldedSuccess(_:)
+// CHECK-NOT:     partial_apply
+// CHECK:         #Optional.none
+// CHECK-NOT:     partial_apply
+// CHECK:         // function_ref specialized pullback of foldedSuccess
+sil [ossa] @$s5Trace13foldedSuccessyS2fFTJrSpSr : $@convention(thin) (Float) -> (Float, @owned @callee_guaranteed (Float) -> Float) {
+bb0(%0 : $Float):
+  %2 = function_ref @$sSf16_DifferentiationE12_vjpMultiply3lhs3rhsSf5value_Sf_SftSfc8pullbacktSf_SftFZSf_SftSfcfU_ : $@convention(thin) (Float, Float, Float) -> (Float, Float)
+  %3 = partial_apply [callee_guaranteed] %2(%0, %0) : $@convention(thin) (Float, Float, Float) -> (Float, Float)
+  %4 = enum $Optional<@callee_guaranteed (Float) -> Float>, #Optional.none!enumelt
+  %5 = tuple (%3, %4)
+  %6 = enum $_AD__$s5Trace13foldedSuccessyS2fF_bb3__Pred__src_0_wrt_0, #_AD__$s5Trace13foldedSuccessyS2fF_bb3__Pred__src_0_wrt_0.bb0!enumelt, %5
+  %empty = tuple ()
+  %8 = tuple $(predecessor: _AD__$s5Trace13foldedSuccessyS2fF_bb3__Pred__src_0_wrt_0, ()) (%6, %empty)
+  %9 = enum $_AD__$s5Trace13foldedSuccessyS2fF_bb2__Pred__src_0_wrt_0, #_AD__$s5Trace13foldedSuccessyS2fF_bb2__Pred__src_0_wrt_0.bb3!enumelt, %8
+  %10 = function_ref @$s5Trace13foldedSuccessyS2fFTJpSpSr : $@convention(thin) (Float, @owned _AD__$s5Trace13foldedSuccessyS2fF_bb2__Pred__src_0_wrt_0) -> Float
+  %11 = partial_apply [callee_guaranteed] %10(%9) : $@convention(thin) (Float, @owned _AD__$s5Trace13foldedSuccessyS2fF_bb2__Pred__src_0_wrt_0) -> Float
+  %12 = tuple (%0, %11)
+  return %12
+}
+
+sil private [ossa] @$s5Trace13foldedSuccessyS2fFTJpSpSr : $@convention(thin) (Float, @owned _AD__$s5Trace13foldedSuccessyS2fF_bb2__Pred__src_0_wrt_0) -> Float {
+bb0(%0 : $Float, %1 : @owned $_AD__$s5Trace13foldedSuccessyS2fF_bb2__Pred__src_0_wrt_0):
+  %2 = float_literal $Builtin.FPIEEE32, 0x0
+  %3 = struct $Float (%2)
+  switch_enum %1, case #_AD__$s5Trace13foldedSuccessyS2fF_bb2__Pred__src_0_wrt_0.bb3!enumelt: bb1, case #_AD__$s5Trace13foldedSuccessyS2fF_bb2__Pred__src_0_wrt_0.bb1!enumelt: bb2
+
+bb1(%6 : @owned $(predecessor: _AD__$s5Trace13foldedSuccessyS2fF_bb3__Pred__src_0_wrt_0, ())):
+  (%7, %unused6) = destructure_tuple %6
+  %9 = unchecked_enum_data %7, #_AD__$s5Trace13foldedSuccessyS2fF_bb3__Pred__src_0_wrt_0.bb0!enumelt
+  %10 = struct_extract %0, #Float._value
+  br bb3(%10, %9)
+
+bb2(%12 : @owned $(predecessor: _AD__$s5Trace13foldedSuccessyS2fF_bb1__Pred__src_0_wrt_0, ())):
+  (%13, %unused12) = destructure_tuple %12
+  %15 = unchecked_enum_data %13, #_AD__$s5Trace13foldedSuccessyS2fF_bb1__Pred__src_0_wrt_0.bb0!enumelt
+  br bb3(%2, %15)
+
+bb3(%17 : $Builtin.FPIEEE32, %18 : @owned $(@callee_guaranteed (Float) -> (Float, Float), Optional<@callee_guaranteed (Float) -> Float>)):
+  (%19, %20) = destructure_tuple %18
+  switch_enum %20, case #Optional.some!enumelt: bb4, case #Optional.none!enumelt: bb5
+
+bb4(%22 : @owned $@callee_guaranteed (Float) -> Float):
+  %23 = apply %22(%0) : $@callee_guaranteed (Float) -> Float
+  destroy_value %22
+  %25 = struct_extract %23, #Float._value
+  %26 = builtin "fadd_FPIEEE32"(%25, %2) : $Builtin.FPIEEE32
+  %27 = struct $Float (%26)
+  br bb6(%27)
+
+bb5:
+  br bb6(%3)
+
+bb6(%30 : $Float):
+  %31 = apply %19(%30) : $@callee_guaranteed (Float) -> (Float, Float)
+  destroy_value %19
+  %33 = tuple_extract %31, 0
+  %34 = tuple_extract %31, 1
+  %35 = struct_extract %33, #Float._value
+  %36 = builtin "fadd_FPIEEE32"(%35, %17) : $Builtin.FPIEEE32
+  %37 = struct_extract %34, #Float._value
+  %38 = builtin "fadd_FPIEEE32"(%37, %36) : $Builtin.FPIEEE32
+  %39 = struct $Float (%38)
+  return %39
+}
+
+enum _AD__$s5Trace9propagateyS2f_SbtKF_bb1__Pred__src_0_wrt_0 {
+  case bb0(((), Optional<(Float) -> Float>))
+}
+
+// The VJP returns a pullback only on success. Store the Float captured by
+// the callback in the sole case of the branch tracing enum.
+// CHECK-LABEL: // reverse-mode derivative of propagate(_:_:)
+// CHECK:         enum $Optional<(_: Float)>, #Optional.some
+// CHECK:         // function_ref specialized pullback of propagate
+sil [ossa] @$s5Trace9propagateyS2f_SbtKFTJrSUpSr : $@convention(thin) (Float, Bool) -> (Float, @owned @callee_guaranteed (Float) -> Float, @error any Error) {
+bb0(%0 : $Float, %1 : $Bool):
+  %8 = struct_extract %1, #Bool._value
+  cond_br %8, bb1, bb2
+
+bb1:
+  %11 = struct $Rejected ()
+  %12 = alloc_existential_box $any Error, $Rejected
+  %13 = project_existential_box $Rejected in %12
+  store %11 to [trivial] %13
+  %15 = builtin "willThrow"(%12) : $()
+  throw %12
+
+bb2:
+  %17 = struct_extract %0, #Float._value
+  %18 = builtin "fmul_FPIEEE32"(%17, %17) : $Builtin.FPIEEE32
+  %19 = struct $Float (%18)
+  %20 = function_ref @$s5Trace9vjpSquareySf5value_S2fc8pullbacktSf_SbtKFS2fcfU_ : $@convention(thin) (Float, Float) -> Float
+  %21 = partial_apply [callee_guaranteed] %20(%0) : $@convention(thin) (Float, Float) -> Float
+  %22 = enum $Optional<@callee_guaranteed (Float) -> Float>, #Optional.some!enumelt, %21
+  %empty = tuple ()
+  %23 = tuple (%empty, %22)
+  %24 = enum $_AD__$s5Trace9propagateyS2f_SbtKF_bb1__Pred__src_0_wrt_0, #_AD__$s5Trace9propagateyS2f_SbtKF_bb1__Pred__src_0_wrt_0.bb0!enumelt, %23
+  %25 = function_ref @$s5Trace9propagateyS2f_SbtKFTJpSUpSr : $@convention(thin) (Float, @owned _AD__$s5Trace9propagateyS2f_SbtKF_bb1__Pred__src_0_wrt_0) -> Float
+  %26 = partial_apply [callee_guaranteed] %25(%24) : $@convention(thin) (Float, @owned _AD__$s5Trace9propagateyS2f_SbtKF_bb1__Pred__src_0_wrt_0) -> Float
+  %27 = tuple (%19, %26)
+  return %27
+}
+
+// The pullback reads the case directly and calls the known callback.
+// CHECK-LABEL: // specialized pullback of propagate(_:_:)
+// CHECK:         unchecked_enum_data
+// CHECK:         %[[#CALLBACK:]] = function_ref @{{[^ ]+}}vjpSquare{{[^ ]+}}
+// CHECK:         apply %[[#CALLBACK]]({{.*}}) : $@convention(thin) (Float, Float) -> Float
+sil private [ossa] @$s5Trace9propagateyS2f_SbtKFTJpSUpSr : $@convention(thin) (Float, @owned _AD__$s5Trace9propagateyS2f_SbtKF_bb1__Pred__src_0_wrt_0) -> Float {
+bb0(%0 : $Float, %1 : @owned $_AD__$s5Trace9propagateyS2f_SbtKF_bb1__Pred__src_0_wrt_0):
+  %2 = float_literal $Builtin.FPIEEE32, 0x0
+  %3 = struct $Float (%2)
+  %4 = unchecked_enum_data %1, #_AD__$s5Trace9propagateyS2f_SbtKF_bb1__Pred__src_0_wrt_0.bb0!enumelt
+  (%unused, %5) = destructure_tuple %4
+  switch_enum %5, case #Optional.some!enumelt: bb1, case #Optional.none!enumelt: bb2
+
+bb1(%7 : @owned $@callee_guaranteed (Float) -> Float):
+  %8 = apply %7(%0) : $@callee_guaranteed (Float) -> Float
+  destroy_value %7
+  %10 = struct_extract %8, #Float._value
+  %11 = builtin "fadd_FPIEEE32"(%10, %2) : $Builtin.FPIEEE32
+  %12 = struct $Float (%11)
+  br bb3(%12)
+
+bb2:
+  br bb3(%3)
+
+bb3(%17 : $Float):
+  return %17
+}
