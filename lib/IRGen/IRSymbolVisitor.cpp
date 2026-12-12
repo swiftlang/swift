@@ -187,10 +187,9 @@ public:
     if (declRef.getAbstractFunctionDecl()->hasAsync())
       addLinkEntity(LinkEntity::forAsyncFunctionPointer(entity));
 
-    auto *accessor = dyn_cast<AccessorDecl>(declRef.getAbstractFunctionDecl());
-    if (accessor &&
-        requiresFeatureCoroutineAccessors(accessor->getAccessorKind()))
+    if (declRef.isCalleeAllocatedCoroutine()) {
       addLinkEntity(LinkEntity::forCoroFunctionPointer(entity));
+    }
   }
 
   void addDynamicFunction(AbstractFunctionDecl *AFD,

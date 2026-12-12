@@ -38,3 +38,16 @@ public final class C {
   public var n = 0
   public func borrowedN() -> yield borrow Int { yield n }
 }
+
+// With library evolution, the dispatch thunks of class methods and protocol
+// requirements have coroutine function pointers too.
+open class Base {
+  public var n = 0
+  public init() {}
+  open func borrowedN() -> yield borrow Int { yield n }
+  open func mutableN() -> yield inout Int { yield &n }
+}
+
+public protocol P {
+  func borrowedN() -> yield borrow Int
+}
