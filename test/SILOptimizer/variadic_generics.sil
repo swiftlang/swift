@@ -627,3 +627,157 @@ bb0:
   %result = tuple ()
   return %result
 }
+
+// Eliminating %ope1 clones %ope2, whose substitutions reference %ope1's
+// element archetype. Cloning %ope2 opens a new environment, so the users of
+// %ope2's original environment must be cloned too, or they keep referring to
+// the erased %ope2.
+//
+// CHECK-LABEL: sil [ossa] @reopened_open_pack_element : $@convention(thin) (Builtin.Word) -> () {
+// CHECK:         [[DPI:%[0-9]+]] = dynamic_pack_index %0 of $Pack{Int, Float}
+// CHECK:         open_pack_element [[DPI]] of <each U> at <Pack{Int, Float}>, shape $each U, id [[ID:[0-9]+]]
+// CHECK:         [[SLOT:%[0-9]+]] = alloc_stack $@pack_element([[ID]]) each U
+// CHECK:         dealloc_stack [[SLOT]] : $*@pack_element([[ID]]) each U
+// CHECK-LABEL: } // end sil function 'reopened_open_pack_element'
+sil [ossa] @reopened_open_pack_element : $@convention(thin) (Builtin.Word) -> () {
+bb0(%i : $Builtin.Word):
+  %spi = scalar_pack_index 0 of $Pack{Int}
+  %ope1 = open_pack_element %spi of <each T> at <Pack{Int}>, shape $each T, id 23
+  %dpi = dynamic_pack_index %i of $Pack{@pack_element(23) each T, Float}
+  %ope2 = open_pack_element %dpi of <each U> at <Pack{@pack_element(23) each T, Float}>, shape $each U, id 24
+  %slot = alloc_stack $@pack_element(24) each U
+  dealloc_stack %slot : $*@pack_element(24) each U
+  %result = tuple ()
+  return %result
+}
+
+// After substitution, %ope2 opens a homogeneous pack, its environment can also
+// be eliminated.
+//
+// CHECK-LABEL: sil [ossa] @reopened_open_pack_element_homogeneous : $@convention(thin) (Builtin.Word) -> () {
+// CHECK-NOT:     open_pack_element
+// CHECK:         [[SLOT:%[0-9]+]] = alloc_stack $Float
+// CHECK:         dealloc_stack [[SLOT]] : $*Float
+// CHECK-LABEL: } // end sil function 'reopened_open_pack_element_homogeneous'
+sil [ossa] @reopened_open_pack_element_homogeneous : $@convention(thin) (Builtin.Word) -> () {
+bb0(%i : $Builtin.Word):
+  %spi = scalar_pack_index 0 of $Pack{Float}
+  %ope1 = open_pack_element %spi of <each T> at <Pack{Float}>, shape $each T, id 25
+  %dpi = dynamic_pack_index %i of $Pack{@pack_element(25) each T, Float}
+  %ope2 = open_pack_element %dpi of <each U> at <Pack{@pack_element(25) each T, Float}>, shape $each U, id 26
+  %slot = alloc_stack $@pack_element(26) each U
+  dealloc_stack %slot : $*@pack_element(26) each U
+  %result = tuple ()
+  return %result
+}
+
+// Longer open_pack_element chains are also eliminated.
+//
+// CHECK-LABEL: sil [ossa] @reopened_open_pack_element_3 : $@convention(thin) (Builtin.Word) -> () {
+// CHECK-NOT:     open_pack_element
+// CHECK:         [[SLOT:%[0-9]+]] = alloc_stack $Float
+// CHECK:         dealloc_stack [[SLOT]] : $*Float
+// CHECK-LABEL: } // end sil function 'reopened_open_pack_element_3'
+sil [ossa] @reopened_open_pack_element_3 : $@convention(thin) (Builtin.Word) -> () {
+bb0(%i : $Builtin.Word):
+  %spi = scalar_pack_index 0 of $Pack{Float}
+  %ope1 = open_pack_element %spi of <each T> at <Pack{Float}>, shape $each T, id 27
+  %dpi = dynamic_pack_index %i of $Pack{@pack_element(27) each T, Float}
+  %ope2 = open_pack_element %dpi of <each U> at <Pack{@pack_element(27) each T, Float}>, shape $each U, id 28
+  %ope3 = open_pack_element %dpi of <each V> at <Pack{@pack_element(28) each U, Float}>, shape $each V, id 29
+  %slot = alloc_stack $@pack_element(29) each V
+  dealloc_stack %slot : $*@pack_element(29) each V
+  %result = tuple ()
+  return %result
+}
+
+// After substitution, %ope2 refers to a scalar index in a concrete pack, so its
+// archetype can be eliminated.
+//
+// CHECK-LABEL: sil [ossa] @reopened_open_pack_element_scalar : $@convention(thin) (Builtin.Word) -> () {
+// CHECK-NOT:     open_pack_element
+// CHECK:         [[SLOT:%[0-9]+]] = alloc_stack $Float
+// CHECK:         dealloc_stack [[SLOT]] : $*Float
+// CHECK-LABEL: } // end sil function 'reopened_open_pack_element_scalar'
+sil [ossa] @reopened_open_pack_element_scalar : $@convention(thin) (Builtin.Word) -> () {
+bb0(%i : $Builtin.Word):
+  %zero = integer_literal $Builtin.Word, 0
+  %spi = scalar_pack_index 0 of $Pack{Float}
+  %ope1 = open_pack_element %spi of <each T> at <Pack{Float}>, shape $each T, id 30
+  %dpi = dynamic_pack_index %zero of $Pack{@pack_element(30) each T, Int}
+  %ope2 = open_pack_element %dpi of <each U> at <Pack{@pack_element(30) each T, Int}>, shape $each U, id 31
+  %slot = alloc_stack $@pack_element(31) each U
+  dealloc_stack %slot : $*@pack_element(31) each U
+  %result = tuple ()
+  return %result
+}
+
+sil [ossa] @use_metatype : $@convention(thin) <T> (@thick T.Type) -> ()
+
+// Cloning %ope2 opens a new, non-concrete environment. The types of block
+// arguments in later blocks, both a switch_enum payload and a phi, must be
+// remapped to the cloned environment.
+//
+// CHECK-LABEL: sil [ossa] @reopened_open_pack_element_block_args : $@convention(thin) (Builtin.Word) -> () {
+// CHECK:         open_pack_element {{%[0-9]+}} of <each U> at <Pack{Int, Float}>, shape $each U, id [[ID:[0-9]+]]
+// CHECK:         switch_enum {{%[0-9]+}} : $Optional<@thick (@pack_element([[ID]]) each U).Type>
+// CHECK:       bb1({{.*}}$@thick (@pack_element([[ID]]) each U).Type):
+// CHECK:       bb3([[PHI:%[0-9]+]] : {{.*}}$@thick (@pack_element([[ID]]) each U).Type):
+// CHECK:         apply {{%[0-9]+}}<@pack_element([[ID]]) each U>([[PHI]])
+// CHECK-LABEL: } // end sil function 'reopened_open_pack_element_block_args'
+sil [ossa] @reopened_open_pack_element_block_args : $@convention(thin) (Builtin.Word) -> () {
+bb0(%i : $Builtin.Word):
+  %spi = scalar_pack_index 0 of $Pack{Int}
+  %ope1 = open_pack_element %spi of <each T> at <Pack{Int}>, shape $each T, id 32
+  %dpi = dynamic_pack_index %i of $Pack{@pack_element(32) each T, Float}
+  %ope2 = open_pack_element %dpi of <each U> at <Pack{@pack_element(32) each T, Float}>, shape $each U, id 33
+  %m = metatype $@thick (@pack_element(33) each U).Type
+  %e = enum $Optional<@thick (@pack_element(33) each U).Type>, #Optional.some!enumelt, %m
+  switch_enum %e, case #Optional.some!enumelt: bb1, case #Optional.none!enumelt: bb2
+
+bb1(%payload : $@thick (@pack_element(33) each U).Type):
+  br bb3(%payload)
+
+bb2:
+  br bb3(%m)
+
+bb3(%phi : $@thick (@pack_element(33) each U).Type):
+  %f = function_ref @use_metatype : $@convention(thin) <T> (@thick T.Type) -> ()
+  %r = apply %f<@pack_element(33) each U>(%phi) : $@convention(thin) <T> (@thick T.Type) -> ()
+  %result = tuple ()
+  return %result
+}
+
+// After substitution, %ope2 opens a homogeneous pack, so the block arguments
+// in later blocks become concrete.
+//
+// CHECK-LABEL: sil [ossa] @reopened_open_pack_element_homogeneous_block_args : $@convention(thin) (Builtin.Word) -> () {
+// CHECK-NOT:     open_pack_element
+// CHECK:         switch_enum {{%[0-9]+}} : $Optional<@thick Float.Type>
+// CHECK:       bb1({{.*}}$@thick Float.Type):
+// CHECK:       bb3([[PHI:%[0-9]+]] : {{.*}}$@thick Float.Type):
+// CHECK:         apply {{%[0-9]+}}<Float>([[PHI]])
+// CHECK-NOT:     open_pack_element
+// CHECK-LABEL: } // end sil function 'reopened_open_pack_element_homogeneous_block_args'
+sil [ossa] @reopened_open_pack_element_homogeneous_block_args : $@convention(thin) (Builtin.Word) -> () {
+bb0(%i : $Builtin.Word):
+  %spi = scalar_pack_index 0 of $Pack{Float}
+  %ope1 = open_pack_element %spi of <each T> at <Pack{Float}>, shape $each T, id 34
+  %dpi = dynamic_pack_index %i of $Pack{@pack_element(34) each T, Float}
+  %ope2 = open_pack_element %dpi of <each U> at <Pack{@pack_element(34) each T, Float}>, shape $each U, id 35
+  %m = metatype $@thick (@pack_element(35) each U).Type
+  %e = enum $Optional<@thick (@pack_element(35) each U).Type>, #Optional.some!enumelt, %m
+  switch_enum %e, case #Optional.some!enumelt: bb1, case #Optional.none!enumelt: bb2
+
+bb1(%payload : $@thick (@pack_element(35) each U).Type):
+  br bb3(%payload)
+
+bb2:
+  br bb3(%m)
+
+bb3(%phi : $@thick (@pack_element(35) each U).Type):
+  %f = function_ref @use_metatype : $@convention(thin) <T> (@thick T.Type) -> ()
+  %r = apply %f<@pack_element(35) each U>(%phi) : $@convention(thin) <T> (@thick T.Type) -> ()
+  %result = tuple ()
+  return %result
+}

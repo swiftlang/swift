@@ -95,94 +95,172 @@ private func tryRewriteToScalar(
   return true
 }
 
+/// Local archetype environments that have been remapped by the cloner. Their
+/// users must be cloned to map uses of the original environment to a concrete
+/// type or the new environment.
+private struct RemappedEnvironments {
+  private var environments = [GenericEnvironment]()
+  private var instructions = Set<OpenPackElementInst>()
+
+  mutating func add(env: GenericEnvironment, inst: OpenPackElementInst) {
+    environments.append(env)
+    instructions.insert(inst)
+  }
+
+  func mustClone(_ inst: Instruction) -> Bool {
+    if environments.isEmpty && instructions.isEmpty {
+      return false
+    }
+
+    // Instructions that use a mapped local archetype or open_pack_element must
+    // be cloned to eliminate the archetype.
+    let hasElementArchetype = { (value: Value) in
+      let canType = value.type.canonicalType
+      return canType.hasLocalArchetype
+        && environments.contains(where: { canType.hasLocalArchetype(from: $0) })
+    }
+
+    if !environments.isEmpty
+      && (inst.definedOperands.values.contains(where: hasElementArchetype)
+        || inst.results.contains(where: hasElementArchetype))
+    {
+      return true
+    }
+
+    if !instructions.isEmpty {
+      for case let value as OpenPackElementInst in inst.typeDependentOperands.values {
+        if instructions.contains(value) {
+          return true
+        }
+      }
+    }
+
+    return false
+  }
+}
+
 /// Returns true if the function was changed.
 func tryEliminateOpenedPackElementTypes(
   in function: Function, _ context: FunctionPassContext
 ) -> Bool {
+
+  if !function.instructions.contains(where: { $0 is OpenPackElementInst }) {
+    return false
+  }
+
   var changed = false
+
+  // The dominance-order block traversal only visits reachable blocks, missing
+  // potential uses of local archetypes in unreachable blocks. Remove
+  // unreachable blocks to avoid this.
+  changed = context.removeDeadBlocks(in: function) || changed
+
   var cloner = Cloner(in: function, context)
   defer { cloner.deinitialize() }
 
+  var remappedEnvironments = RemappedEnvironments()
+
+  // open_pack_element instructions whose archetypes have been mapped to
+  // concrete types, so they can be erased at the end of the function.
   var mappedOpenInsts = [OpenPackElementInst]()
 
-  // Collect open_pack_element instructions whose element archetypes can be
-  // eliminated, and register the SubstitutionMaps that will eliminate them with
-  // the cloner.
-  //
-  // Rewrite dynamic_pack_index and pack_pack_index to scalar_pack_index when
-  // possible to allow us to eliminate open_pack_element in more cases.
-  for inst in function.instructions {
-    switch inst {
-    case let opei as OpenPackElementInst:
-      if let map = opei.elementArchetypeSubstitutionMap {
-        cloner.registerConcreteLocalArchetypeMapping(from: opei.openedGenericEnvironment, to: map)
-        mappedOpenInsts.append(opei)
-      }
-      break
-    case let dpi as DynamicPackIndexInst:
-      changed = tryRewriteToScalar(dynamicPackIndex: dpi, in: function, context) || changed
-      break
-    case let ppi as PackPackIndexInst:
-      changed = tryRewriteToScalar(dynamicPackIndex: ppi, in: function, context) || changed
-      break
-    default:
-      break
-    }
-  }
+  // We need a valid dominator tree, even if the current pass (notably
+  // MandatoryPerformanceOptimizations) has changed the control flow.
+  context.updateAnalysis()
 
-  if mappedOpenInsts.isEmpty {
-    return changed
-  }
-
-  // Block arguments are not cloned. Instead, substitute the eliminated element
-  // archetypes in their types, e.g. in the payload argument of a switch_enum.
-  for block in function.blocks where block != function.entryBlock {
-    for index in 0..<block.arguments.count {
-      let arg = block.arguments[index]
-      if arg.type.hasLocalArchetype {
-        let newType = cloner.getOpType(arg.type)
-        if newType != arg.type {
-          _ = block.replacePhiArgumentAndReplaceAllUses(
-            at: index, type: newType, ownership: arg.ownership, decl: arg.decl, context)
+  // Traverse blocks in dominance order, so instructions that use a local
+  // archetype are processed after the open_pack_element that introduced it.
+  let blocks = context.dominatorTree.getDominanceOrder(startingAt: function.entryBlock)
+  for block in blocks {
+    // Apply substitutions to block arguments, skipping the entry block, whose
+    // arguments cannot use local archetypes.
+    if block != function.entryBlock {
+      // Block arguments are not cloned. Instead, substitute the eliminated element
+      // archetypes in their types, e.g. in the payload argument of a switch_enum.
+      for (index, arg) in block.arguments.enumerated() {
+        if arg.type.hasLocalArchetype {
+          let newType = cloner.getOpType(arg.type)
+          if newType != arg.type {
+            _ = block.replacePhiArgumentAndReplaceAllUses(
+              at: index, type: newType, ownership: arg.ownership, decl: arg.decl, context)
+            changed = true
+          }
         }
       }
     }
-  }
 
-  for inst in function.instructions {
-    if instUsesMappedArchetype(inst: inst, from: mappedOpenInsts) {
-      cloner.setInsertionPoint(before: inst)
-      let clone = cloner.clone(instruction: inst)
-      for (origResult, newResult) in zip(inst.results, clone.results) {
-        origResult.uses.replaceAll(with: newResult, context)
+    for origInst in block.instructions {
+      var inst = origInst
+
+      if remappedEnvironments.mustClone(inst) {
+        cloner.setInsertionPoint(before: origInst)
+
+        let clone = cloner.clone(instruction: origInst)
+        inst = clone
+        changed = true
+
+        // Cloning an open_pack_element opens a new environment. The users of
+        // the original environment must be cloned as well to be remapped to it.
+        if let opei = origInst as? OpenPackElementInst {
+          let clone = clone as! OpenPackElementInst
+          remappedEnvironments.add(env: opei.openedGenericEnvironment, inst: clone)
+
+          // We may be able to eliminate the cloned open_pack_element's
+          // archetype as well, since we have eliminated an archetype it uses.
+          if let map = clone.elementArchetypeSubstitutionMap {
+            // Register a mapping from the original instruction's generic
+            // environment, since that's what later instructions still use.
+            cloner.registerConcreteLocalArchetypeMapping(
+              from: opei.openedGenericEnvironment, to: map)
+            mappedOpenInsts.append(clone)
+          }
+
+          opei.replace(with: clone, context)
+
+          // We have already added clone to mappedOpenInsts. Skip the rest of
+          // the loop to avoid adding it again, since that would cause it to be
+          // erased twice.
+          continue
+        }
+
+        for (origResult, newResult) in zip(origInst.results, clone.results) {
+          origResult.uses.replaceAll(with: newResult, context)
+        }
+        context.erase(instruction: origInst)
       }
-      context.erase(instruction: inst)
+
+      // Collect open_pack_element instructions whose element archetypes can be
+      // eliminated, and register the SubstitutionMaps that will eliminate them with
+      // the cloner.
+      //
+      // Rewrite dynamic_pack_index and pack_pack_index to scalar_pack_index when
+      // possible to allow us to eliminate open_pack_element in more cases.
+      switch inst {
+      case let opei as OpenPackElementInst:
+        if let map = opei.elementArchetypeSubstitutionMap {
+          cloner.registerConcreteLocalArchetypeMapping(from: opei.openedGenericEnvironment, to: map)
+          remappedEnvironments.add(env: opei.openedGenericEnvironment, inst: opei)
+          mappedOpenInsts.append(opei)
+        }
+        break
+      case let dpi as DynamicPackIndexInst:
+        changed = tryRewriteToScalar(dynamicPackIndex: dpi, in: function, context) || changed
+        break
+      case let ppi as PackPackIndexInst:
+        changed = tryRewriteToScalar(dynamicPackIndex: ppi, in: function, context) || changed
+        break
+      default:
+        break
+      }
     }
   }
 
   // All uses of the mapped open_pack_element instructions have been eliminated.
   // We can now erase them.
+  changed = changed || !mappedOpenInsts.isEmpty
   for opei in mappedOpenInsts {
     context.erase(instruction: opei)
   }
-  return true
-}
 
-private func instUsesMappedArchetype(inst: Instruction, from mappedOpenInsts: [OpenPackElementInst])
-  -> Bool
-{
-  for opei in mappedOpenInsts {
-    let hasElementArchetype = { (value: Value) in
-      value.type.canonicalType.hasLocalArchetype(from: opei.openedGenericEnvironment)
-    }
-    if inst.definedOperands.map({ $0.value }).contains(where: hasElementArchetype)
-      || inst.typeDependentOperands.contains(where: { operand in
-        operand.value.definingInstruction == opei
-      })
-      || inst.results.contains(where: hasElementArchetype)
-    {
-      return true
-    }
-  }
-  return false
+  return changed
 }

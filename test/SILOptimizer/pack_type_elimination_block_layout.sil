@@ -1,0 +1,64 @@
+// RUN: %target-sil-opt -sil-print-types -enable-sil-verify-all %s -simplification | %FileCheck %s --check-prefix=LAYOUT
+// RUN: %target-sil-opt -sil-print-types -enable-sil-verify-all %s -simplification -pack-type-elimination | %FileCheck %s
+
+// The SIL parser requires an open_pack_element to precede all uses of its
+// element archetype in the textual (layout) order, but optimizations can move
+// a use to a block laid out before the dominating open_pack_element.
+// PackTypeElimination must still eliminate such uses.
+
+import Swift
+import Builtin
+
+sil @side_effect : $@convention(thin) () -> ()
+
+// bb1 is laid out before bb2, but is dominated by it. Simplification merges
+// bb5 into bb1, which moves the users of %ope before %ope in the block layout.
+//
+// LAYOUT-LABEL: sil [ossa] @use_laid_out_before_open_pack_element : $@convention(thin) (Builtin.Int1) -> () {
+// LAYOUT:         alloc_stack $@pack_element({{.*}}) each T
+// LAYOUT:         open_pack_element
+// LAYOUT-LABEL: } // end sil function 'use_laid_out_before_open_pack_element'
+//
+// CHECK-LABEL: sil [ossa] @use_laid_out_before_open_pack_element : $@convention(thin) (Builtin.Int1) -> () {
+// CHECK-NOT:     open_pack_element
+// CHECK:         [[SLOT:%[0-9]+]] = alloc_stack $Int
+// CHECK-NOT:     open_pack_element
+// CHECK:         dealloc_stack [[SLOT]] : $*Int
+// CHECK-NOT:     open_pack_element
+// CHECK-LABEL: } // end sil function 'use_laid_out_before_open_pack_element'
+sil [ossa] @use_laid_out_before_open_pack_element : $@convention(thin) (Builtin.Int1) -> () {
+bb0(%c : $Builtin.Int1):
+  cond_br %c, bb2, bb6
+
+// bb1 has two predecessors, so bb2's successors aren't merged into it. It has
+// at least as many instructions as bb5, so bb5 is merged into bb1 rather than
+// the other way around.
+bb1:
+  %f = function_ref @side_effect : $@convention(thin) () -> ()
+  %r1 = apply %f() : $@convention(thin) () -> ()
+  %r2 = apply %f() : $@convention(thin) () -> ()
+  br bb5
+
+bb2:
+  %spi = scalar_pack_index 0 of $Pack{Int}
+  %ope = open_pack_element %spi of <each T> at <Pack{Int}>, shape $each T, id 1
+  cond_br %c, bb3, bb4
+
+bb3:
+  br bb1
+
+bb4:
+  br bb1
+
+bb5:
+  %slot = alloc_stack $@pack_element(1) each T
+  dealloc_stack %slot : $*@pack_element(1) each T
+  br bb7
+
+bb6:
+  br bb7
+
+bb7:
+  %result = tuple ()
+  return %result
+}
