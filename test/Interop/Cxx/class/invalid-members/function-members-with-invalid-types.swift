@@ -30,7 +30,7 @@
 // RUN:   -module-to-print=Function | %FileCheck %s
 
 // FIXME: clang now diagnoses BadInit<Ken> and BadInheritor<Ken> in ok.cpp
-// UNSUPPORTED: *
+// REQUIRES: badInitAndBadInheritorFix
 
 //--- Inputs/module.modulemap
 module Function {
