@@ -232,7 +232,14 @@ static void addMandatoryDiagnosticOptPipeline(SILPassPipelinePlan &P) {
     }
   }
   P.addMandatoryInlining();
-  P.addMandatorySILLinker();
+
+  // Embedded Swift without WMO only happens in SourceKit, which SILGens a
+  // single primary file. Skip any passes that rely on whole-module information.
+  const bool embeddedWithoutWMO =
+      Options.EmbeddedSwift && !Options.EnableWMORequiredDiagnostics;
+
+  if (!embeddedWithoutWMO)
+    P.addMandatorySILLinker();
 
   // Promote loads as necessary to ensure we have enough SSA formation to emit
   // SSA based diagnostics.
@@ -243,7 +250,8 @@ static void addMandatoryDiagnosticOptPipeline(SILPassPipelinePlan &P) {
   // Pass dependencies: this pass depends on MandatoryInlining and Mandatory
   // Linking happening before this pass and ConstantPropagation happening after
   // this pass.
-  P.addOSLogOptimization();
+  if (!embeddedWithoutWMO)
+    P.addOSLogOptimization();
 
   // Diagnostic ConstantPropagation must be rerun on deserialized functions
   // because it is sensitive to the assert configuration.
@@ -280,6 +288,14 @@ static void addMandatoryDiagnosticOptPipeline(SILPassPipelinePlan &P) {
   // before the next module-pass (= MandatoryPerformanceOptimizations) after
   // OSLogOptimization and MandatoryDeadObjectElimination.
   P.addOnoneSimplification();
+
+  // Everything from here on specializes code, relies on specialized code, or
+  // diagnoses Embedded restrictions that only hold after specialization. The
+  // exception is inline(always) inlining, which diagnoses cycles.
+  if (embeddedWithoutWMO) {
+    P.addInlineAlwaysInlining();
+    return;
+  }
 
   // Create the specialized bodies exported by `@specialized(exported: true)`
   // before MandatoryPerformanceOptimizations so that
