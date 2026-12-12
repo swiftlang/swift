@@ -96,6 +96,11 @@ extension EnumeratedSequence: Sequence {
   public __consuming func makeIterator() -> Iterator {
     return Iterator(_base: _base.makeIterator())
   }
+
+  @export(implementation)
+  public var underestimatedCount: Int {
+    _base.underestimatedCount
+  }
 }
 
 @available(SwiftStdlib 6.2, *)
