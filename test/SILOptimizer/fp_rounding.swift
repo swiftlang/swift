@@ -7,9 +7,11 @@
 
 // CHECK-LABEL: sil @{{.*}}propagate_roundingmode
 // CHECK:      bb0:
-// CHECK-NEXT:   %0 = integer_literal {{.*}}, 0
-// CHECK-NEXT:   %1 = struct $Int (%0 {{.*}})
-// CHECK-NEXT:   return %1
+// CHECK-NEXT:   debug_value {{.*}}, let, name "rm"
+// CHECK-NEXT:   debug_value {{.*}}, let, name "rm"
+// CHECK-NEXT:   %2 = integer_literal {{.*}}, 0
+// CHECK-NEXT:   %3 = struct $Int (%2 {{.*}})
+// CHECK-NEXT:   return %3
 public func propagate_roundingmode() -> Int {
   let rm = FloatingPointRoundingRule.toNearestOrEven
   switch rm {
