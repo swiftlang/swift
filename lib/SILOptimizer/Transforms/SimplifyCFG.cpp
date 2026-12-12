@@ -977,7 +977,11 @@ bool SimplifyCFG::tryJumpThreading(BranchInst *BI) {
         // Jump threading a literal is only worth it if it can simplify the
         // branch condition. Otherwise we would just duplicate code, which can
         // lead to exponential code growth for chains of diamond-shaped CFGs.
-        if ((isa<IntegerLiteralInst>(V) || isa<FloatLiteralInst>(V)) &&
+        // Float literals are not considered: a floating point comparison is
+        // typically data dependent and LLVM can turn the diamond into a
+        // branch-free `select`. Jump threading would replace it with
+        // unpredictable branches.
+        if (isa<IntegerLiteralInst>(V) &&
             conditionDependsOnArgument(condBr, DestBB->getArgument(i))) {
           ThreadingBudget = 4;
           break;
@@ -1110,12 +1114,21 @@ bool SimplifyCFG::simplifyBranchOperands(OperandValueArrayRef Operands) {
   return callbacks.hadCallbackInvocation();
 }
 
-static bool onlyHasTerminatorAndDebugInsts(SILBasicBlock *BB) {
+/// Returns true if \p BB only contains debug instructions and a terminator.
+/// If \p endBorrows is not null, also `end_borrow` instructions are accepted
+/// and collected in \p endBorrows.
+static bool onlyHasTerminatorAndDebugInsts(
+    SILBasicBlock *BB, SmallVectorImpl<EndBorrowInst *> *endBorrows = nullptr) {
   TermInst *Terminator = BB->getTerminator();
   SILBasicBlock::iterator Iter = BB->begin();
   while (&*Iter != Terminator) {
-    if (!(&*Iter)->isDebugInstruction())
+    if (auto *ebi = dyn_cast<EndBorrowInst>(&*Iter)) {
+      if (!endBorrows)
+        return false;
+      endBorrows->push_back(ebi);
+    } else if (!(&*Iter)->isDebugInstruction()) {
       return false;
+    }
     ++Iter;
   }
   return true;
@@ -1129,9 +1142,16 @@ struct TrampolineDest {
   SILBasicBlock *destBB = nullptr;
   // Source block's branch args after bypassing targetBB.
   SmallVector<SILValue, 4> newSourceBranchArgs;
+  // `end_borrow` instructions in targetBB which must be copied to the end of
+  // the source block when bypassing targetBB.
+  SmallVector<EndBorrowInst *, 2> endBorrows;
 
   TrampolineDest() {}
-  TrampolineDest(SILBasicBlock *sourceBB, SILBasicBlock *targetBB);
+  /// If \p allowEndBorrows is true, targetBB may contain `end_borrow`
+  /// instructions. This requires that the source block ends with a `br`, so
+  /// that the `end_borrow`s can be copied into the source block.
+  TrampolineDest(SILBasicBlock *sourceBB, SILBasicBlock *targetBB,
+                 bool allowEndBorrows = false);
   TrampolineDest(const TrampolineDest &) = delete;
   TrampolineDest &operator=(const TrampolineDest &) = delete;
   TrampolineDest(TrampolineDest &&) = default;
@@ -1151,9 +1171,17 @@ struct TrampolineDest {
 } // end anonymous namespace
 
 TrampolineDest::TrampolineDest(SILBasicBlock *sourceBB,
-                               SILBasicBlock *targetBB) {
+                               SILBasicBlock *targetBB,
+                               bool allowEndBorrows) {
   // Ignore blocks with more than one instruction.
-  if (!onlyHasTerminatorAndDebugInsts(targetBB))
+  if (!onlyHasTerminatorAndDebugInsts(targetBB,
+                                      allowEndBorrows ? &endBorrows : nullptr))
+    return;
+
+  // Don't bother with block arguments in combination with `end_borrow`s:
+  // a block argument could be a value which is borrowed from one of the ended
+  // borrow scopes.
+  if (!endBorrows.empty() && targetBB->getNumArguments() != 0)
     return;
 
   auto *targetBranch = dyn_cast<BranchInst>(targetBB->getTerminator());
@@ -1437,14 +1465,20 @@ bool SimplifyCFG::simplifyBranchBlock(BranchInst *BI) {
 
   // If the destination block is a simple trampoline (jump to another block)
   // then jump directly.
-  if (auto trampolineDest = TrampolineDest(BB, DestBB)) {
+  if (auto trampolineDest =
+          TrampolineDest(BB, DestBB, /*allowEndBorrows=*/true)) {
     LLVM_DEBUG(llvm::dbgs()
                << "jump to trampoline from bb" << BB->getDebugID() << " to bb"
                << trampolineDest.destBB->getDebugID() << '\n');
     // Debug values from the bypassed trampoline are forwarded before the `br`.
     forwardTrampolineDebugValues(DestBB, BI);
-    SILBuilderWithScope(BI).createBranch(BI->getLoc(), trampolineDest.destBB,
-                                         trampolineDest.newSourceBranchArgs);
+
+    SILBuilderWithScope builder(BI);
+    for (EndBorrowInst *endBorrow : trampolineDest.endBorrows) {
+      builder.createEndBorrow(endBorrow->getLoc(), endBorrow->getOperand());
+    }
+    builder.createBranch(BI->getLoc(), trampolineDest.destBB,
+                         trampolineDest.newSourceBranchArgs);
     // Eliminating the trampoline can expose opportunities to improve the
     // new block we branch to.
     substitutedBlockPreds(DestBB, trampolineDest.destBB);
@@ -1494,6 +1528,21 @@ static SILValue skipInvert(SILValue Cond, bool &Inverted,
   return Cond;
 }
 
+/// Returns true if \p I may have side effects which prevent moving a cond_fail
+/// across it.
+///
+/// In OSSA, `end_borrow`s and dead-end `destroy_value`s - e.g. which complete
+/// lifetimes in a trap block - don't generate any code.
+static bool mayHaveSideEffectsForCondFail(SILInstruction *I) {
+  if (isa<EndBorrowInst>(I))
+    return false;
+  if (auto *DVI = dyn_cast<DestroyValueInst>(I)) {
+    if (DVI->isDeadEnd())
+      return false;
+  }
+  return I->mayHaveSideEffects();
+}
+
 /// Returns the first cond_fail if it is the first side-effect
 /// instruction in this block.
 static CondFailInst *getFirstCondFail(SILBasicBlock *BB) {
@@ -1501,7 +1550,7 @@ static CondFailInst *getFirstCondFail(SILBasicBlock *BB) {
   // Skip instructions that don't have side-effects.
   auto It = BB->begin();
   while (It != BB->end() && !(CondFail = dyn_cast<CondFailInst>(It))) {
-    if (It->mayHaveSideEffects())
+    if (mayHaveSideEffectsForCondFail(&*It))
       return nullptr;
     ++It;
   }
@@ -1522,7 +1571,7 @@ static CondFailInst *getUnConditionalFail(SILBasicBlock *BB, SILValue Cond,
   auto *condfailBB = BB;
   if (isa<BranchInst>(BB->getTerminator())) {
     for (auto It = BB->begin(); It != BB->end(); ++It) {
-      if (It->mayHaveSideEffects())
+      if (mayHaveSideEffectsForCondFail(&*It))
         return nullptr;
     }
     condfailBB = BB->getSingleSuccessorBlock();
