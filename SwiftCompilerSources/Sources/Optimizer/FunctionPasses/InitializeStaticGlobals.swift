@@ -282,6 +282,9 @@ private indirect enum GlobalInitValue {
     _ builder: Builder,
     _ function: Function
   ) -> Value {
+    // A `@_rawLayout` type has no fields of its own; its init value has the
+    // shape of the like-type.
+    let type = type.lookThroughRawLayout(in: function)
     switch self {
     case .undefined:
       fatalError("cannot materialize undefined init value")
@@ -618,16 +621,33 @@ private extension Value {
   ///   %2 = builtin "addressOfRawLayout"<S>(%1 : $*S) : $Builtin.RawPointer
   ///   %3 = pointer_to_address %2 to $*T
   /// ```
+  /// The like-type is compared in its maximally abstracted lowered form,
+  /// because that's how the raw-layout storage is laid out. E.g. the formal
+  /// like-type of a `@convention(c)` function differs from its lowered type.
   var lookThroughRawLayoutAddress: Value {
     if let ptr2Addr = self as? PointerToAddressInst,
        let builtin = ptr2Addr.pointer as? BuiltinInst, builtin.id == .AddressOfRawLayout,
        let likeType = builtin.arguments[0].type.rawLayoutSubstitutedLikeType,
        builtin.arguments[0].type.rawLayoutSubstitutedCountType == nil,
-       likeType.canonical == type.canonicalType
+       likeType.canonical.loweredType(in: parentFunction, maximallyAbstracted: true) == type.objectType
     {
       return builtin.arguments[0]
     }
     return self
+  }
+}
+
+private extension Type {
+  /// For a `@_rawLayout(like: T)` type, returns `T` lowered as it is laid
+  /// out in the raw-layout storage, i.e. maximally abstracted. Looks through
+  /// nested raw-layout types. Returns `self` for all other types.
+  func lookThroughRawLayout(in function: Function) -> Type {
+    var type = self
+    while let likeType = type.rawLayoutSubstitutedLikeType,
+          type.rawLayoutSubstitutedCountType == nil {
+      type = likeType.canonical.loweredType(in: function, maximallyAbstracted: true)
+    }
+    return type
   }
 }
 
