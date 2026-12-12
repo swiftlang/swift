@@ -271,6 +271,7 @@ add_library(swiftCore
   Mirror.swift
   PlaygroundDisplay.swift
   SwiftifyImport.swift
+  Pimpl.swift
   CommandLine.swift
   SliceBuffer.swift
   StaticBigInt.swift
