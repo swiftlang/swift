@@ -1668,33 +1668,39 @@ GeneratedModule IRGenModule::intoGeneratedModule() && {
       std::move(TargetMachine)};
 }
 
+bool irgen::isEmbeddedWitnessTableEmittedLazily(SILWitnessTable *wt,
+                                                SILModule &m) {
+  // Witness tables are always emitted lazily in embedded swift, except for
+  // @export(interface) conformances, which have a unique strong definition
+  // in the owning module.
+
+  // The module that owns an exported conformance specialization emits its
+  // witness table.
+  if (SpecializedAttr::isExportedConformanceSpecialization(
+          wt->getConformance()))
+    return SpecializedAttr::getExportedTypeSpecializationOwner(
+               wt->getConformance()->getType()->getCanonicalType()) !=
+           m.getSwiftModule();
+  if (auto *normal =
+          dyn_cast<NormalProtocolConformance>(wt->getConformance())) {
+    switch (normal->getEffectiveCodeGenerationModel()) {
+    case CodeGenerationModel::Interface:
+      return false;
+    case CodeGenerationModel::Implementation:
+    case CodeGenerationModel::Inlinable:
+      return true;
+    }
+  }
+
+  return true;
+}
+
 bool IRGenerator::canEmitWitnessTableLazily(SILWitnessTable *wt) {
   if (Opts.UseJIT)
     return false;
 
-  // witness tables are always emitted lazily in embedded swift, except for
-  // @export(interface) conformances, which have a unique strong definition
-  // in the owning module.
-  if (SIL.getASTContext().LangOpts.hasFeature(Feature::Embedded)) {
-    // The module that owns an exported conformance specialization emits its
-    // witness table.
-    if (SpecializedAttr::isExportedConformanceSpecialization(
-            wt->getConformance()))
-      return SpecializedAttr::getExportedTypeSpecializationOwner(
-                 wt->getConformance()->getType()->getCanonicalType()) !=
-             SIL.getSwiftModule();
-    if (auto *normal = dyn_cast<NormalProtocolConformance>(wt->getConformance())) {
-      switch (normal->getEffectiveCodeGenerationModel()) {
-        case CodeGenerationModel::Interface:
-          return false;
-        case CodeGenerationModel::Implementation:
-        case CodeGenerationModel::Inlinable:
-          return true;
-      }
-    }
-
-    return true;
-  }
+  if (SIL.getASTContext().LangOpts.hasFeature(Feature::Embedded))
+    return isEmbeddedWitnessTableEmittedLazily(wt, SIL);
 
   // The conformances of a back-deployed type from another module are only
   // emitted where the type is used, and must provide conformance records

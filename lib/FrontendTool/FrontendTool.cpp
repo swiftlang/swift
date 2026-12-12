@@ -832,6 +832,22 @@ static bool writeTBDIfNeeded(CompilerInstance &Instance) {
     return false;
   }
 
+  // In Embedded Swift, the SIL optimizer decides which symbols the module
+  // defines, so the TBD file is written from the SIL once it has run
+  // cross-module optimization. See performCompileStepsPostSILGenImpl.
+  if (Invocation.getLangOptions().hasFeature(Feature::Embedded)) {
+    auto action = frontendOpts.RequestedAction;
+    if (!FrontendOptions::doesActionGenerateSIL(action) ||
+        action == FrontendOptions::ActionType::EmitSILGen ||
+        action == FrontendOptions::ActionType::EmitSILGenOSSA ||
+        action == FrontendOptions::ActionType::EmitSIBGen) {
+      Instance.getDiags().diagnose(
+          SourceLoc(), diag::tbd_embedded_requires_sil_optimization);
+      return true;
+    }
+    return false;
+  }
+
   if (Invocation.getSILOptions().CMOMode ==
       CrossModuleOptimizationMode::Aggressive) {
     Instance.getDiags().diagnose(SourceLoc(),
@@ -2358,9 +2374,9 @@ static bool processCommandLineAndRunImmediately(CompilerInstance &Instance,
 }
 #endif
 
-static bool validateTBDIfNeeded(const CompilerInvocation &Invocation,
-                                ModuleOrSourceFile MSF,
-                                const llvm::Module &IRModule) {
+/// Whether the TBD file of the module should be validated against its IR.
+static bool shouldValidateTBD(const CompilerInvocation &Invocation,
+                              ModuleOrSourceFile MSF) {
   const auto mode = Invocation.getFrontendOptions().ValidateTBDAgainstIR;
   const bool canPerformTBDValidation = [&]() {
     // If the user has requested we skip validation, honor it.
@@ -2368,13 +2384,10 @@ static bool validateTBDIfNeeded(const CompilerInvocation &Invocation,
       return false;
     }
 
-    // Embedded Swift only validates the TBD when explicitly requested. It
-    // always uses cross-module optimization, which can give strong
-    // definitions to internal declarations that TBDGen cannot predict.
+    // Embedded Swift computes the TBD file from the SIL of the whole module.
     bool isEmbedded = Invocation.getLangOptions().hasFeature(Feature::Embedded);
-    if (isEmbedded && mode == FrontendOptions::TBDValidationMode::Default) {
+    if (isEmbedded && !isa<ModuleDecl *>(MSF))
       return false;
-    }
 
     // Cross-module optimization does not support TBD.
     if (!isEmbedded && (Invocation.getSILOptions().CMOMode ==
@@ -2422,10 +2435,22 @@ static bool validateTBDIfNeeded(const CompilerInvocation &Invocation,
     return true;
   }();
 
-  if (!canPerformTBDValidation) {
-    return false;
-  }
+  return canPerformTBDValidation;
+}
 
+/// Validates the TBD file of the module against its IR, if requested.
+///
+/// \param embeddedSymbols In Embedded Swift, the symbols of the TBD file,
+/// which were computed from the SIL of the module.
+static bool
+validateTBDIfNeeded(const CompilerInvocation &Invocation,
+                    ModuleOrSourceFile MSF, const llvm::Module &IRModule,
+                    const std::optional<std::vector<std::string>>
+                        &embeddedSymbols) {
+  if (!shouldValidateTBD(Invocation, MSF))
+    return false;
+
+  const auto mode = Invocation.getFrontendOptions().ValidateTBDAgainstIR;
   const bool diagnoseExtraSymbolsInTBD = [mode]() {
     switch (mode) {
     case FrontendOptions::TBDValidationMode::None:
@@ -2438,6 +2463,14 @@ static bool validateTBDIfNeeded(const CompilerInvocation &Invocation,
     }
     llvm_unreachable("invalid mode");
   }();
+
+  if (Invocation.getLangOptions().hasFeature(Feature::Embedded)) {
+    if (!embeddedSymbols)
+      return false;
+
+    return validateTBDSymbols(cast<ModuleDecl *>(MSF), *embeddedSymbols,
+                              IRModule, diagnoseExtraSymbolsInTBD);
+  }
 
   TBDGenOptions Opts = Invocation.getTBDGenOptions();
   // Ignore embedded symbols from external modules for validation to remove
@@ -2587,7 +2620,38 @@ static bool performCompileStepsPostSILGenImpl(
   // after high-level optimizations or after all optimizations are
   // done, depending on the compiler setting.
 
+  // In Embedded Swift, the symbols of the module are determined from the SIL
+  // after cross-module optimization.
+  std::optional<std::vector<std::string>> EmbeddedTBDSymbols;
+  auto ComputeEmbeddedTBDSymbols = [&]() {
+    if (!Context.LangOpts.hasFeature(Feature::Embedded))
+      return;
+
+    const bool emitTBD = opts.InputsAndOutputs.hasTBDPath() &&
+                         opts.InputsAndOutputs.isWholeModule();
+    if (!emitTBD && !shouldValidateTBD(Invocation, MSF))
+      return;
+
+    const auto &TBDOpts = Invocation.getTBDGenOptions();
+    if (!emitTBD) {
+      EmbeddedTBDSymbols = writeTBDFileFromSIL(*SM, /*os=*/nullptr, TBDOpts);
+      return;
+    }
+
+    withOutputPath(Instance.getDiags(), Instance.getOutputBackend(),
+                   Invocation.getTBDPathForWholeModule(),
+                   [&](raw_ostream &out) -> bool {
+                     EmbeddedTBDSymbols =
+                         writeTBDFileFromSIL(*SM, &out, TBDOpts);
+                     return false;
+                   });
+  };
+
   auto SerializeSILModuleAction = [&]() {
+    // Serialization happens right after cross-module optimization, which is
+    // when the symbols of an Embedded Swift module are known.
+    ComputeEmbeddedTBDSymbols();
+
     const SupplementaryOutputPaths &outs = PSPs.SupplementaryOutputs;
     if (outs.ModuleOutputPath.empty())
       return;
@@ -2800,7 +2864,8 @@ static bool performCompileStepsPostSILGenImpl(
   if (!IRModule)
     return Instance.getDiags().hadAnyError();
 
-  if (validateTBDIfNeeded(Invocation, MSF, *IRModule.getModule()))
+  if (validateTBDIfNeeded(Invocation, MSF, *IRModule.getModule(),
+                          EmbeddedTBDSymbols))
     return true;
 
   if (IRGenOpts.UseSingleModuleLLVMEmission) {

@@ -15,6 +15,9 @@
 
 #include "swift/Frontend/FrontendOptions.h"
 
+#include <string>
+#include <vector>
+
 namespace llvm {
 class StringRef;
 class Module;
@@ -38,6 +41,12 @@ bool validateTBD(FileUnit *M,
                  const llvm::Module &IRModule,
                  const TBDGenOptions &opts,
                  bool diagnoseExtraSymbolsInTBD);
+
+/// Validates the symbols of a TBD file that was computed from SIL against the
+/// IR.
+bool validateTBDSymbols(ModuleDecl *M, const std::vector<std::string> &symbols,
+                        const llvm::Module &IRModule,
+                        bool diagnoseExtraSymbolsInTBD);
 }
 
 #endif
