@@ -149,6 +149,9 @@ public:
 
   virtual bool finishProcessing() override;
 
+  /// The verifier checks 'expected-suppressed-warning' expectations.
+  virtual bool acceptsSuppressedDiagnostics() const override { return true; }
+
 private:
   /// Result of verifying a file.
   struct Result {
