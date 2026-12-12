@@ -97,6 +97,7 @@
 #include "clang/Sema/DelayedDiagnostic.h"
 #include "clang/Sema/Lookup.h"
 #include "clang/Sema/Sema.h"
+#include "clang/Sema/SemaObjC.h"
 #include "clang/Serialization/ASTReader.h"
 #include "clang/Serialization/ASTWriter.h"
 #include "clang/Serialization/InMemoryModuleCache.h"
@@ -3567,7 +3568,8 @@ isPotentiallyConflictingSetter(const clang::ObjCProtocolDecl *proto,
   return false;
 }
 
-bool importer::shouldSuppressDeclImport(const clang::Decl *decl) {
+bool importer::shouldSuppressDeclImport(clang::Sema &clangSema,
+                                        const clang::Decl *decl) {
   if (auto objcMethod = dyn_cast<clang::ObjCMethodDecl>(decl)) {
     // First check if we're actually in a Swift class.
     auto dc = decl->getDeclContext();
@@ -3584,7 +3586,7 @@ bool importer::shouldSuppressDeclImport(const clang::Decl *decl) {
       // Suppress the import of this method when the corresponding
       // property is not suppressed.
       return !shouldSuppressDeclImport(
-               objcMethod->findPropertyDecl(/*CheckOverrides=*/false));
+          clangSema, objcMethod->findPropertyDecl(/*CheckOverrides=*/false));
     }
 
     // If the method was declared within a protocol, check that it
@@ -3621,10 +3623,11 @@ bool importer::shouldSuppressDeclImport(const clang::Decl *decl) {
 
     if (objcClass) {
       if (auto objcSuperclass = objcClass->getSuperClass()) {
-        auto getterMethod =
-            objcSuperclass->lookupMethod(objcProperty->getGetterName(),
-                                         objcProperty->isInstanceProperty());
-        if (getterMethod && !shouldSuppressDeclImport(getterMethod))
+        // Only search the visible categories and protocol definitions.
+        auto getterMethod = clangSema.ObjC().LookupMethod(
+            objcSuperclass, objcProperty->getGetterName(),
+            objcProperty->isInstanceProperty());
+        if (getterMethod && !shouldSuppressDeclImport(clangSema, getterMethod))
           return true;
       }
     }
@@ -4579,10 +4582,10 @@ void ClangImporter::loadObjCMethods(
   clang::Selector clangSelector = Impl.exportSelector(selector);
 
   AbstractFunctionDecl *method = nullptr;
-  auto *objcMethod = objcClass->lookupMethod(
-      clangSelector, isInstanceMethod,
-      /*shallowCategoryLookup=*/false,
-      /*followSuper=*/false);
+  auto *objcMethod = getClangSema().ObjC().LookupMethod(
+      objcClass, clangSelector, isInstanceMethod,
+      /*ShallowCategoryLookup=*/false,
+      /*FollowSuper=*/false);
 
   if (objcMethod) {
     // If we found a property accessor, import the property.
@@ -4667,7 +4670,7 @@ void ClangModuleUnit::lookupObjCMethods(
     auto owningClangModule = getClangTopLevelOwningModule(objcMethod, clangCtx);
     if (owningClangModule != clangModule) continue;
 
-    if (shouldSuppressDeclImport(objcMethod))
+    if (shouldSuppressDeclImport(clangSema, objcMethod))
       continue;
 
     // If we found a property accessor, import the property.
@@ -8260,7 +8263,8 @@ ClangCategoryLookupRequest::evaluate(Evaluator &evaluator,
   }
 
   auto ident = &clangClass->getASTContext().Idents.get(categoryName.str());
-  auto clangCategory = clangClass->FindCategoryDeclaration(ident);
+  auto clangCategory =
+      impl.getClangSema().ObjC().FindCategoryDeclaration(clangClass, ident);
   if (!clangCategory)
     return {};
 
