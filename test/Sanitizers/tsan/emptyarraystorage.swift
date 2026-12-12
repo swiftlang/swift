@@ -49,8 +49,23 @@ runOnThread {
   var contiguousArray = ContiguousArray<Int>()
   contiguousArray.append(contentsOf: [])
 }
+runOnThread {
+  if #available(SwiftStdlib 6.2, *) {
+    var array = Array<Int>()
+    array.append(addingCapacity: 0) { _ in }
+  }
+}
+runOnThread {
+  if #available(SwiftStdlib 6.2, *) {
+    var contiguousArray = ContiguousArray<Int>()
+    contiguousArray.append(addingCapacity: 0) { _ in }
+  }
+}
+runOnThread {
+  _ = ContiguousArray<Int>(unsafeUninitializedCapacity: 0) { _, _ in }
+}
 
-for _ in 1...5 {
+for _ in 1...8 {
   sem.wait()
 }
 
