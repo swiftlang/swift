@@ -10,8 +10,6 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "clang/AST/DeclObjC.h"
-#include "clang/Basic/Module.h"
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/Comment.h"
@@ -19,6 +17,7 @@
 #include "swift/AST/Module.h"
 #include "swift/AST/ProtocolConformance.h"
 #include "swift/AST/USRGeneration.h"
+#include "swift/Basic/LanguageMode.h"
 #include "swift/Basic/Version.h"
 #include "swift/Sema/IDETypeChecking.h"
 #include "swift/SymbolGraphGen/DocumentationCategory.h"
@@ -391,7 +390,8 @@ void SymbolGraph::recordConformanceSynthesizedMemberRelationships(Symbol S) {
                 continue;
               }
 
-              if (isUnconditionallyUnavailableOnAllPlatforms(SynthMember)) {
+              if (isUnconditionallyUnavailableOnAllPlatforms(SynthMember) ||
+                  isObsoletedInAllSupportedLanguageModes(SynthMember)) {
                 continue;
               }
 
@@ -880,6 +880,22 @@ bool SymbolGraph::isUnconditionallyUnavailableOnAllPlatforms(const Decl *D) cons
   return false;
 }
 
+bool SymbolGraph::isObsoletedInAllSupportedLanguageModes(const Decl *D) const {
+  // Availability in the Swift domain is compared against the effective language
+  // version, which can be newer than the language mode itself.
+  const llvm::VersionTuple OldestEffectiveLanguageVersion =
+      LanguageMode::allSupportedModes().front().effectiveLanguageVersion();
+  for (auto Attr : D->getSemanticAvailableAttrs()) {
+    if (!Attr.getDomain().isSwiftLanguageMode())
+      continue;
+    if (auto Obsoleted = Attr.getObsoleted();
+        Obsoleted && *Obsoleted <= OldestEffectiveLanguageVersion)
+      return true;
+  }
+
+  return false;
+}
+
 /// Returns `true` if the symbol should be included as a node in the graph.
 bool SymbolGraph::canIncludeDeclAsNode(const Decl *D,
                                        const Decl *PublicAncestorDecl) const {
@@ -910,5 +926,6 @@ bool SymbolGraph::canIncludeDeclAsNode(const Decl *D,
   return !isImplicitlyPrivate(
              cast<ValueDecl>(D), /*IgnoreContext=*/
              [&](const Decl *P) { return P == PublicAncestorDecl; }) &&
-         !isUnconditionallyUnavailableOnAllPlatforms(cast<ValueDecl>(D));
+         !isUnconditionallyUnavailableOnAllPlatforms(cast<ValueDecl>(D)) &&
+         !isObsoletedInAllSupportedLanguageModes(D);
 }

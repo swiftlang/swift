@@ -15,5 +15,5 @@ public struct FutureSwift {}
 public struct FuturePackage {}
 
 // CHECK-SO: SwiftObsolete
-@available(swift, obsoleted: 1.0)
+@available(swift, obsoleted: 5.0)
 public struct SwiftObsolete {}
