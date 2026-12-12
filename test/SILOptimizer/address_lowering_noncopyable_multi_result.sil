@@ -1,0 +1,43 @@
+// RUN: %target-sil-opt -sil-print-types -address-lowering -enable-sil-opaque-values -sil-verify-all -module-name test %s | %FileCheck %s
+
+// A call with more than one loadable noncopyable `@out` result. Under opaque
+// values the results are direct, split by a destructure_tuple of the call's
+// owned pseudo-result. AddressLowering redirects every result to a load from
+// its new indirect storage, so the old destructure has no uses left and must
+// be deleted, even though a destructure of a noncopyable value isn't
+// "trivially dead" in general. This is the shape of an init accessor call
+// that initializes two noncopyable properties.
+
+sil_stage raw
+
+import Builtin
+import Swift
+
+struct R: ~Copyable {
+  var x: Builtin.Int64
+}
+
+sil [ossa] @twoResults : $@convention(thin) () -> (@out R, @out R)
+sil [ossa] @sink : $@convention(thin) (@owned R) -> ()
+
+// CHECK-LABEL: sil [ossa] @caller : $@convention(thin) () -> () {
+// CHECK:         [[A:%[^ ]+]] = alloc_stack $R
+// CHECK:         [[B:%[^ ]+]] = alloc_stack $R
+// CHECK:         apply {{%[^(]+}}([[A]], [[B]])
+// CHECK-NOT:     destructure_tuple
+// CHECK-DAG:     [[LA:%[^ ]+]] = load [take] [[A]] : $*R
+// CHECK-DAG:     [[LB:%[^ ]+]] = load [take] [[B]] : $*R
+// CHECK:         apply {{%[^(]+}}([[LA]])
+// CHECK:         apply {{%[^(]+}}([[LB]])
+// CHECK-LABEL: } // end sil function 'caller'
+sil [ossa] @caller : $@convention(thin) () -> () {
+bb0:
+  %f = function_ref @twoResults : $@convention(thin) () -> (@out R, @out R)
+  %r = apply %f() : $@convention(thin) () -> (@out R, @out R)
+  (%a, %b) = destructure_tuple %r : $(R, R)
+  %sink = function_ref @sink : $@convention(thin) (@owned R) -> ()
+  %0 = apply %sink(%a) : $@convention(thin) (@owned R) -> ()
+  %1 = apply %sink(%b) : $@convention(thin) (@owned R) -> ()
+  %t = tuple ()
+  return %t : $()
+}
