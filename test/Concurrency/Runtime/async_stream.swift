@@ -369,6 +369,44 @@ final class UncheckedExpectation: @unchecked Sendable {
         }
       }
 
+      tests.test("finish throwing with awaiting next throws once") {
+        let thrownError = SomeError()
+        let (controlStream, controlContinuation) = AsyncStream<Int>.makeStream()
+        var controlIterator = controlStream.makeAsyncIterator()
+        let (stream, continuation) = AsyncThrowingStream<Void, Error>.makeStream()
+        var iterator = stream.makeAsyncIterator()
+
+        // Set up consumer
+        let throwingConsumer = Task { @MainActor in
+          var iter = stream.makeAsyncIterator()
+          controlContinuation.yield(1)
+          return try await iter.next(isolation: #isolation)
+        }
+
+        // Ensure consumer is suspended
+        expectEqual(await controlIterator.next(isolation: #isolation), 1)
+        await MainActor.run {}
+
+        // Terminate stream with error
+        continuation.finish(throwing: thrownError)
+
+        // First consumer should throw
+        do {
+          _ = try await throwingConsumer.value
+          expectUnreachable("expected thrown error")
+        } catch {
+          expectEqual(error as? SomeError, thrownError)
+        }
+
+        // Subsequent calls to next() should return nil
+        do {
+          expectNil(try await iterator.next(isolation: #isolation))
+          expectNil(try await iterator.next(isolation: #isolation))
+        } catch {
+          expectUnreachable("error thrown more than once")
+        }
+      }
+
       tests.test("cancellation behavior on deinit with no values being awaited") {
         let expectation = UncheckedExpectation()
 
