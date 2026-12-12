@@ -29,6 +29,7 @@
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/DiagnosticsClangImporter.h"
 #include "swift/AST/DiagnosticsParse.h"
+#include "swift/AST/DiagnosticSuppression.h"
 #include "swift/AST/DiagnosticsSema.h"
 #include "swift/AST/ExistentialLayout.h"
 #include "swift/AST/Expr.h"
@@ -7256,133 +7257,34 @@ static void diagnoseCxxFunctionCalls(const Expr *E, const DeclContext *DC) {
   }
 }
 
-/// Returns the outermost function, property, or top-level code enclosing \p DC,
-/// or null if \p DC is a type, an extension, or a file.
-static const Decl *getOutermostEnclosingDecl(const DeclContext *DC) {
-  const Decl *result = nullptr;
-  for (; !DC->isModuleScopeContext() && !DC->isTypeContext();
-       DC = DC->getParent()) {
-    if (auto *D = DC->getAsDecl())
-      result = D;
-    else if (auto *init = dyn_cast<PatternBindingInitializer>(DC))
-      result = init->getBinding();
-  }
-  return result;
+// Checking whether a type exposes an unusable foreign type may request the
+// types of the stored properties of a struct, e.g., `kids` in
+// `struct Tree { var kids = [Tree]() }`. While type-checking, that request may
+// be the one being evaluated. So declarations and expressions are recorded as
+// they are type-checked, and checked once type-checking is done. Code that is
+// type-checked while diagnostics are suppressed is not recorded, since its
+// diagnostics would not be suppressed by then.
+
+static void recordExprForUnusableForeignTypeCheck(const Expr *E,
+                                                  const DeclContext *DC) {
+  auto &ctx = DC->getASTContext();
+  if (DiagnosticSuppression::isEnabled(ctx.Diags))
+    return;
+  if (auto *loader = ctx.getClangModuleLoader())
+    loader->recordExprForUnusableForeignTypeCheck(E, DC);
 }
 
-/// Diagnoses a use of \p type at \p loc if it exposes a foreign type that
-/// Swift code must not use, at most once per unusable type in \p enclosing.
-/// Returns true if \p type exposes such a type.
-static bool diagnoseUnusableForeignType(Type type, SourceLoc loc,
-                                        const Decl *enclosing, SourceFile *SF) {
-  if (!type || type->hasError() || loc.isInvalid())
-    return false;
-  auto &ctx = type->getASTContext();
-  type = type->getWithoutSpecifierType();
-  auto unusable = ctx.getClangModuleLoader()->exposesUnusableForeignType(type);
-  if (!unusable)
-    return false;
-  auto *decl = unusable.getDecl();
-  if (SF && enclosing &&
-      !SF->getExtras()
-           .DiagnosedUnusableForeignTypes.insert({enclosing, decl})
-           .second)
-    return true;
-  ctx.Diags.diagnose(loc, diag::unusable_foreign_type_use, type, decl,
-                     static_cast<unsigned>(unusable.getReason()));
-  return true;
+void swift::recordDeclForUnusableForeignTypeCheck(const Decl *D) {
+  auto &ctx = D->getASTContext();
+  if (DiagnosticSuppression::isEnabled(ctx.Diags))
+    return;
+  if (auto *loader = ctx.getClangModuleLoader())
+    loader->recordDeclForUnusableForeignTypeCheck(D);
 }
 
-static void diagnoseUnusableForeignTypesInExpr(const Expr *E,
-                                                const DeclContext *DC) {
-  if (!DC->getASTContext().LangOpts.EnableCXXInterop)
-    return;
-
-  class DiagnoseWalker : public BaseDiagnosticWalker {
-    const Decl *Enclosing;
-    SourceFile *SF;
-
-  public:
-    DiagnoseWalker(const Decl *enclosing, SourceFile *SF)
-        : Enclosing(enclosing), SF(SF) {}
-
-    // Post-order, so that the error is on the innermost offending expression.
-    PostWalkResult<Expr *> walkToExprPost(Expr *E) override {
-      if (diagnoseUnusableForeignType(E->getType(), E->getLoc(), Enclosing, SF))
-        return Action::Stop();
-      return Action::Continue(E);
-    }
-  };
-
-  DiagnoseWalker walker(getOutermostEnclosingDecl(DC),
-                        DC->getParentSourceFile());
-  const_cast<Expr *>(E)->walk(walker);
-}
-
-void swift::diagnoseUnusableForeignTypesInDecl(const Decl *D) {
-  if (D->isImplicit() || D->isInvalid() ||
-      !D->getASTContext().LangOpts.EnableCXXInterop)
-    return;
-
-  // A local declaration shares its errors with the declaration enclosing it.
-  const Decl *enclosing = getOutermostEnclosingDecl(D->getDeclContext());
-  if (!enclosing)
-    enclosing = D;
-  auto *SF = D->getDeclContext()->getParentSourceFile();
-
-  auto check = [&](Type type, SourceLoc loc) {
-    diagnoseUnusableForeignType(type, loc.isValid() ? loc : D->getLoc(),
-                                enclosing, SF);
-  };
-  auto checkParams = [&](const ParameterList *params) {
-    if (params)
-      for (auto *param : *params)
-        check(param->getInterfaceType(), param->getStartLoc());
-  };
-
-  if (auto *PBD = dyn_cast<PatternBindingDecl>(D)) {
-    for (auto i : range(PBD->getNumPatternEntries())) {
-      // The initializer expression is diagnosed instead.
-      if (PBD->isExplicitlyInitialized(i))
-        continue;
-      PBD->getPattern(i)->forEachVariable(
-          [&](VarDecl *var) { check(var->getInterfaceType(), var->getLoc()); });
-    }
-    return;
-  }
-
-  // Accessors are covered by their storage declaration.
-  if (isa<AccessorDecl>(D))
-    return;
-
-  if (auto *AFD = dyn_cast<AbstractFunctionDecl>(D)) {
-    // 'self' is covered by the extension or type declaration.
-    checkParams(AFD->getParameters());
-    if (auto *FD = dyn_cast<FuncDecl>(AFD))
-      check(FD->getResultInterfaceType(), FD->getLoc());
-    return;
-  }
-
-  if (auto *SD = dyn_cast<SubscriptDecl>(D)) {
-    checkParams(SD->getIndices());
-    check(SD->getElementInterfaceType(), SD->getLoc());
-    return;
-  }
-
-  if (auto *EED = dyn_cast<EnumElementDecl>(D)) {
-    checkParams(EED->getParameterList());
-    return;
-  }
-
-  if (auto *ED = dyn_cast<ExtensionDecl>(D)) {
-    check(ED->getExtendedType(), ED->getLoc());
-    return;
-  }
-
-  if (auto *TAD = dyn_cast<TypeAliasDecl>(D)) {
-    check(TAD->getUnderlyingType(), TAD->getLoc());
-    return;
-  }
+void swift::diagnoseUnusableForeignTypes(ASTContext &ctx) {
+  if (auto *loader = ctx.getClangModuleLoader())
+    loader->diagnoseUnusableForeignTypes();
 }
 
 /// Diagnose each implicit force unwrap, which occurs when referencing an
@@ -7682,7 +7584,7 @@ void swift::performSyntacticExprDiagnostics(const Expr *E,
   diagnoseDictionaryLiteralDuplicateKeyEntries(E, DC);
   diagnoseMissingMemberImports(E, DC);
   diagnoseCxxFunctionCalls(E, DC);
-  diagnoseUnusableForeignTypesInExpr(E, DC);
+  recordExprForUnusableForeignTypeCheck(E, DC);
   diagnoseInvalidSendingCaptureDeclarations(E, DC);
   diagnoseNondeinitableCaptureListEntries(E, DC);
   diagnoseImplicitForceUnwrap(E, DC);

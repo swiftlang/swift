@@ -53,6 +53,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/PointerIntPair.h"
+#include "llvm/ADT/PointerUnion.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/TinyPtrVector.h"
@@ -441,6 +442,64 @@ struct ImportDiagnosticHasher {
   std::size_t operator()(const ImportDiagnostic &diag) const {
     return llvm::hash_combine(diag.target.getOpaqueValue(), diag.diag.getID(),
                               diag.loc.getHashValue());
+  }
+};
+
+/// A foreign type that Swift code must not use and why.
+class UnusableForeignType {
+public:
+  /// Why ClangImporter considers a type unusable from Swift.
+  enum class Reason : uint8_t {
+    /// A shared foreign reference type whose definition (or base's definition)
+    /// is not reachable, so its retain/release operations cannot be resolved.
+    UnreachableForeignReferenceType,
+  };
+
+private:
+  llvm::PointerIntPair<NominalTypeDecl *, 3, Reason> declAndReason;
+
+public:
+  /// No unusable type.
+  explicit UnusableForeignType() : declAndReason(nullptr, Reason()) {}
+
+  UnusableForeignType(NominalTypeDecl *decl, Reason reason)
+      : declAndReason(decl, reason) {
+    ASSERT(decl && "use the default constructor for no type");
+  }
+
+  NominalTypeDecl *getDecl() const { return declAndReason.getPointer(); }
+  Reason getReason() const { return declAndReason.getInt(); }
+
+  explicit operator bool() const { return getDecl(); }
+};
+
+/// A declaration, or a type-checked expression and its context, to check for
+/// unusable foreign types once type-checking is done.
+class PendingUnusableForeignTypeCheck {
+  llvm::PointerUnion<const Decl *, const Expr *> Node;
+  /// The context of \c Node if it is an expression, and null otherwise.
+  const DeclContext *ExprContext;
+
+public:
+  explicit PendingUnusableForeignTypeCheck(const Decl *D)
+      : Node(D), ExprContext(nullptr) {
+    ASSERT(D && "Decl must not be null");
+  }
+
+  explicit PendingUnusableForeignTypeCheck(const Expr *E, const DeclContext *DC)
+      : Node(E), ExprContext(DC) {
+    ASSERT(E && DC && "Expr and DeclContext must not be null");
+  }
+
+  /// Returns the declaration to check, or null if this checks an expression.
+  const Decl *getDecl() const { return llvm::dyn_cast<const Decl *>(Node); }
+
+  /// Returns the expression to check and its context, or two nulls if this
+  /// checks a declaration.
+  std::pair<const Expr *, const DeclContext *> getExpr() const {
+    if (auto *expr = llvm::dyn_cast<const Expr *>(Node))
+      return {expr, ExprContext};
+    return {nullptr, nullptr};
   }
 };
 
@@ -1165,8 +1224,36 @@ public:
   llvm::DenseMap<const NominalTypeDecl *, UnusableForeignType>
       UnusableForeignTypes;
 
-  /// Returns the unusable foreign type exposed by values of \p type, if any.
+  /// If \p type exposes a foreign type that Swift code must not use, returns
+  /// that type and the reason. Otherwise, returns an empty result.
+  ///
+  /// A type T exposes an unusable type U if:
+  ///   - T is U; or
+  ///   - T is formed from a type that exposes U: a generic argument,
+  ///     a tuple element, a function parameter or result (except of a C
+  ///     function pointer), or the instance type of a metatype; or
+  ///   - T is a struct or enum that Swift copies and destroys field by field,
+  ///     and one of its stored properties, enum payloads, or C++ base classes
+  ///     exposes U.
+  ///
+  /// The last rule does not apply to:
+  ///   - classes, since copying a reference doesn't copy the object;
+  ///   - unsafe pointers (e.g. `UnsafePointer<U>`), since they don't copy or
+  ///     destroy U;
+  ///   - resilient types, since their storage is hidden; and
+  ///   - C++ records that C++ copies and destroys, i.e., records with a public
+  ///     copy constructor and a non-trivial destructor.
   UnusableForeignType exposesUnusableForeignType(Type type);
+
+  /// Declarations and expressions to check for unusable foreign types, in the
+  /// order they were type-checked.
+  std::vector<PendingUnusableForeignTypeCheck> PendingUnusableForeignTypeChecks;
+
+  /// (outermost enclosing declaration, unusable foreign type) pairs that have
+  /// been diagnosed, so that each declaration gets at most one error per
+  /// unusable type.
+  llvm::DenseSet<std::pair<const Decl *, const NominalTypeDecl *>>
+      DiagnosedUnusableForeignTypes;
 
   /// Calling AbstractFunctionDecl::getLifetimeDependencies before we added
   /// the conformances we want to all the imported types is problematic because
