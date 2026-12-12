@@ -275,14 +275,20 @@ extension UnsafePointer where Pointee: ~Copyable {
   @inlinable
   @_preInverseGenerics
   public func deallocate() {
+#if os(anyAppleOS) || os(Linux)
+    let align = Builtin.alignof(Pointee.self)
+#else
     // Passing zero alignment to the runtime forces "aligned
     // deallocation". Since allocation via `UnsafeMutable[Raw][Buffer]Pointer`
     // always uses the "aligned allocation" path, this ensures that the
     // runtime's allocation and deallocation paths are compatible.
+    let align = (0)._builtinWordValue
+#endif
+
 #if $BuiltinAllocRawTyped
-    Builtin.deallocRawTyped(_rawValue, (-1)._builtinWordValue, (0)._builtinWordValue, Pointee.self)
+    Builtin.deallocRawTyped(_rawValue, (-1)._builtinWordValue, align, Pointee.self)
 #else
-    Builtin.deallocRaw(_rawValue, (-1)._builtinWordValue, (0)._builtinWordValue)
+    Builtin.deallocRaw(_rawValue, (-1)._builtinWordValue, align)
 #endif
   }
 
@@ -290,14 +296,21 @@ extension UnsafePointer where Pointee: ~Copyable {
   @_preInverseGenerics
   internal func _deallocate(capacity: Int) {
     let size = MemoryLayout<Pointee>.stride * capacity
+
+#if os(anyAppleOS) || os(Linux)
+    let align = Builtin.alignof(Pointee.self)
+#else
     // Passing zero alignment to the runtime forces "aligned
     // deallocation". Since allocation via `UnsafeMutable[Raw][Buffer]Pointer`
     // always uses the "aligned allocation" path, this ensures that the
     // runtime's allocation and deallocation paths are compatible.
+    let align = (0)._builtinWordValue
+#endif
+
 #if $BuiltinAllocRawTyped
-    Builtin.deallocRawTyped(_rawValue, size._builtinWordValue, (0)._builtinWordValue, Pointee.self)
+    Builtin.deallocRawTyped(_rawValue, size._builtinWordValue, align, Pointee.self)
 #else
-    Builtin.deallocRaw(_rawValue, size._builtinWordValue, (0)._builtinWordValue)
+    Builtin.deallocRaw(_rawValue, size._builtinWordValue, align)
 #endif
   }
 }
@@ -833,6 +846,13 @@ extension UnsafeMutablePointer where Pointee: ~Copyable {
     capacity count: Int
   ) -> UnsafeMutablePointer<Pointee> {
     let size = MemoryLayout<Pointee>.stride * count
+
+    // For Darwin and Linux, always pass the alignment of the Pointee since
+    // malloc guarantees 16 byte alignment which is the maximum supported
+    // alignment for Swift types.
+#if os(anyAppleOS) || os(Linux)
+    let align = Builtin.alignof(Pointee.self)
+#else
     // For any alignment <= _minAllocationAlignment, force alignment = 0.
     // This forces the runtime's "aligned" allocation path so that
     // deallocation does not require the original alignment.
@@ -848,6 +868,8 @@ extension UnsafeMutablePointer where Pointee: ~Copyable {
     if Int(align) <= _minAllocationAlignment() {
       align = (0)._builtinWordValue
     }
+#endif
+
 #if $BuiltinAllocRawTyped
     let rawPtr = Builtin.allocRawTyped(size._builtinWordValue, align, Pointee.self)
 #else
@@ -865,14 +887,20 @@ extension UnsafeMutablePointer where Pointee: ~Copyable {
   @inlinable
   @_preInverseGenerics
   public func deallocate() {
+#if os(anyAppleOS) || os(Linux)
+    let align = Builtin.alignof(Pointee.self)
+#else
     // Passing zero alignment to the runtime forces "aligned
     // deallocation". Since allocation via `UnsafeMutable[Raw][Buffer]Pointer`
     // always uses the "aligned allocation" path, this ensures that the
     // runtime's allocation and deallocation paths are compatible.
+    let align = (0)._builtinWordValue
+#endif
+
 #if $BuiltinAllocRawTyped
-    Builtin.deallocRawTyped(_rawValue, (-1)._builtinWordValue, (0)._builtinWordValue, Pointee.self)
+    Builtin.deallocRawTyped(_rawValue, (-1)._builtinWordValue, align, Pointee.self)
 #else
-    Builtin.deallocRaw(_rawValue, (-1)._builtinWordValue, (0)._builtinWordValue)
+    Builtin.deallocRaw(_rawValue, (-1)._builtinWordValue, align)
 #endif
   }
 
@@ -880,14 +908,21 @@ extension UnsafeMutablePointer where Pointee: ~Copyable {
   @_preInverseGenerics
   internal func _deallocate(capacity: Int) {
     let size = MemoryLayout<Pointee>.stride * capacity
+
+#if os(anyAppleOS) || os(Linux)
+    let align = Builtin.alignof(Pointee.self)
+#else
     // Passing zero alignment to the runtime forces "aligned
     // deallocation". Since allocation via `UnsafeMutable[Raw][Buffer]Pointer`
     // always uses the "aligned allocation" path, this ensures that the
     // runtime's allocation and deallocation paths are compatible.
+    let align = (0)._builtinWordValue
+#endif
+
 #if $BuiltinAllocRawTyped
-    Builtin.deallocRawTyped(_rawValue, size._builtinWordValue, (0)._builtinWordValue, Pointee.self)
+    Builtin.deallocRawTyped(_rawValue, size._builtinWordValue, align, Pointee.self)
 #else
-    Builtin.deallocRaw(_rawValue, size._builtinWordValue, (0)._builtinWordValue)
+    Builtin.deallocRaw(_rawValue, size._builtinWordValue, align)
 #endif
   }
 }
