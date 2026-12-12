@@ -558,7 +558,11 @@ retry_after_fail:
             updateCommonResultType(choiceResultType);
           } else if (choiceFnType->isCoroutine()) {
             // A call to a single-yield function has the yielded type.
-            updateCommonResultType(choiceFnType->getSingleYield().getType());
+            auto yield = choiceFnType->getSingleYield();
+            updateCommonResultType(
+                yield.isInOut() && isOrCanBeLValueType(argFnType->getResult())
+                    ? LValueType::get(yield.getType())
+                    : yield.getType());
           } else {
             updateCommonResultType(choiceFnType->getResult());
           }
@@ -939,7 +943,11 @@ void SolverDisjunction::pruneDisjunction(ConstraintSystem &cs,
       auto overloadResultType = overloadType->getResult();
       if (overloadType->isCoroutine()) {
         // A call to a single-yield function has the yielded type.
-        overloadResultType = overloadType->getSingleYield().getType();
+        auto yield = overloadType->getSingleYield();
+        overloadResultType =
+            yield.isInOut() && isOrCanBeLValueType(argFuncType->getResult())
+                ? LValueType::get(yield.getType())
+                : yield.getType();
       }
       auto argResultType = argFuncType->getResult();
       auto *resultTypeVar = argResultType->getAs<TypeVariableType>();
@@ -990,4 +998,35 @@ void SolverDisjunction::pruneDisjunction(ConstraintSystem &cs,
         }
       }
     });
+
+  // Clear the lvalue flag on ApplyExpr if none of the choices can yield inout.
+  auto *resultTypeVar = argFuncType->getResult()->getAs<TypeVariableType>();
+  if (!resultTypeVar) {
+    return;
+  }
+  auto &impl = resultTypeVar->getImpl();
+
+  if (!impl.canBindToLValue()) {
+    return;
+  }
+  if (!impl.isFunctionResult()) {
+    return;
+  }
+
+  // Subscript and key path component results are function results too, and they
+  // can be l-values without yielding `inout`.
+  if (!isExpr<ApplyExpr>(impl.getLocator()->getAnchor())) {
+    return;
+  }
+
+  bool anyYieldsInOut = false;
+  forEachDisjunctionChoice(
+      cs, disjunction, [&](Constraint *, ValueDecl *, FunctionType *fnType) {
+        if (fnType->isCoroutine() && fnType->getSingleYield().isInOut()) {
+          anyYieldsInOut = true;
+        }
+      });
+  if (!anyYieldsInOut) {
+    impl.setCanBindToLValue(cs.getTrail(), /*enabled=*/false);
+  }
 }

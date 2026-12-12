@@ -1968,7 +1968,10 @@ public:
       // A call to a single-yield function has the yielded type.
       Type CallResultTy = FT->getResult();
       if (FT->isCoroutine()) {
-        CallResultTy = FT->getSingleYield().getType();
+        auto yield = FT->getSingleYield();
+        CallResultTy = yield.isInOut() && E->getType()->is<LValueType>()
+                           ? LValueType::get(yield.getType())
+                           : yield.getType();
       }
       Type ResultExprTy = E->getType();
       if (!ResultExprTy->isEqual(CallResultTy)) {

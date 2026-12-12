@@ -2830,6 +2830,55 @@ namespace {
       return expr->getType();
     }
 
+    /// Whether a call's result is used as an l-value.
+    bool isInLValuePosition(ApplyExpr *call) {
+      Expr *current = call;
+      while (auto *parent = CS.getParentExpr(current)) {
+        // The root of an assignment's destination is an l-value.
+        if (auto *assign = dyn_cast<AssignExpr>(parent)) {
+          return assign->getDest() == current;
+        }
+        // The operand of `&` is an l-value.
+        if (isa<InOutExpr>(parent)) {
+          return true;
+        }
+        // An operator's operand can be an l-value.
+        if (auto *apply = dyn_cast<ApplyExpr>(parent)) {
+          return isa<BinaryExpr, PrefixUnaryExpr, PostfixUnaryExpr>(apply) &&
+                 apply->getFn() != current;
+        }
+        Expr *base = nullptr;
+        if (auto *UDE = dyn_cast<UnresolvedDotExpr>(parent)) {
+          // The base of a member is an l-value if the member is.
+          base = UDE->getBase();
+        } else if (auto *member = dyn_cast<MemberRefExpr>(parent)) {
+          // The base of a member is an l-value if the member is.
+          base = member->getBase();
+        } else if (auto *subscript = dyn_cast<SubscriptExpr>(parent)) {
+          // The base of a subscript is an l-value if the subscript is.
+          base = subscript->getBase();
+        } else if (isa<ForceValueExpr, BindOptionalExpr, OptionalEvaluationExpr,
+                       ParenExpr>(parent)) {
+          // `!`, `?` and parentheses keep their operand's l-value-ness.
+          base = current;
+        }
+        // Anything else isn't an l-value use.
+        if (base != current) {
+          return false;
+        }
+        // The base of a method call can be an l-value, for a `mutating`
+        // method.
+        if (isa<UnresolvedDotExpr, MemberRefExpr>(parent)) {
+          auto *method = dyn_cast_or_null<ApplyExpr>(CS.getParentExpr(parent));
+          if (method && method->getFn() == parent) {
+            return true;
+          }
+        }
+        current = parent;
+      }
+      return false;
+    }
+
     Type visitApplyExpr(ApplyExpr *expr) {
       auto fnExpr = expr->getFn();
 
@@ -2841,10 +2890,16 @@ namespace {
           return resultOfTypeOperation(typeOperation, expr->getArgs());
       }
 
-      // The result type is a fresh type variable.
+      // The result type is a fresh type variable. When the call is used as an
+      // l-value, it can bind to one until disjunction pruning finds that no
+      // remaining callee yields `inout`.
+      unsigned resultOptions = TVO_CanBindToNoEscape;
+      if (isInLValuePosition(expr)) {
+        resultOptions |= TVO_CanBindToLValue;
+      }
       Type resultType = CS.createTypeVariable(
           CS.getConstraintLocator(expr, ConstraintLocator::FunctionResult),
-          TVO_CanBindToNoEscape);
+          resultOptions);
 
       // A direct call to a ClosureExpr makes it noescape.
       FunctionType::ExtInfo extInfo;

@@ -141,3 +141,57 @@ func testBetterMatch(_ m: BetterMatch) {
   let y: Int = m.pick(0)
   _ = y
 }
+
+struct Shelves {
+  var rows: [[String]] = [[]]
+  var total = 0
+  mutating func row(_ i: Int) -> yield inout [String] { yield &rows[i] }
+  mutating func count() -> yield inout Int { yield &total }
+  func peek() -> yield borrow Int { yield total }
+}
+
+struct Store {
+  var shelves = Shelves()
+  mutating func shelf() -> yield inout Shelves { yield &shelves }
+}
+
+func element(_ a: inout [Int], at i: Int) -> yield inout Int { yield &a[i] }
+func element(_ a: inout [String], at i: Int) -> yield inout String { yield &a[i] }
+func modifyInt(_ x: inout Int) {}
+
+// A call that yields `inout` is an l-value where it's used as one.
+func testInOutYields(_ s: inout Shelves, _ store: inout Store, _ a: inout [Int],
+                     _ b: inout [Int], _ names: inout [String]) {
+  // CHECK: (call_expr type="@lvalue Int" location={{.*}}single_yield_functions_calls.swift:[[@LINE+1]]:{{[0-9]+}}
+  element(&a, at: 0) = 42
+  element(&names, at: 0) = "pear"
+  element(&a, at: 0) += 1
+  s.count() -= 2
+  s.row(0)[0] = "pear"
+  s.row(0).append("kiwi")
+  modifyInt(&element(&a, at: 0))
+  swap(&element(&a, at: 0), &element(&b, at: 1))
+  // CHECK: (call_expr type="@lvalue Shelves" location={{.*}}single_yield_functions_calls.swift:[[@LINE+1]]:{{[0-9]+}}
+  store.shelf().count() = 1
+  // CHECK: original_init=call_expr type="Int" location={{.*}}single_yield_functions_calls.swift:[[@LINE+1]]:{{[0-9]+}}
+  let v = element(&a, at: 0)
+  show(s.count())
+  _ = v
+}
+
+struct Plain {
+  func value(_ i: Int) -> Int { i }
+  func value(_ s: String) -> String { s }
+}
+
+func testNotLValues(_ s: inout Shelves, _ p: Plain) {
+  s.peek() = 1 // expected-error {{expression is not assignable: function call returns immutable value}}
+  p.value(0) = 1 // expected-error {{expression is not assignable: function call returns immutable value}}
+  p.value("a").append("b") // expected-error {{cannot use mutating member on immutable value: function call returns immutable value}}
+  modifyInt(&p.value(0)) // expected-error {{cannot pass immutable value as inout argument: function call returns immutable value}}
+}
+
+// Subscript results stay l-values, though no subscript yields `inout`.
+func testSubscriptLValues(_ a: inout [Int]) {
+  a[0..<1].sort()
+}
