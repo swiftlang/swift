@@ -437,6 +437,9 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
     ///   - has effects.
     ///   - is a noncopyable type.
     void checkForInvalidKeyPath(KeyPathExpr *keyPath) {
+      // Embedded Swift can't form key paths to protocol members.
+      diagnoseKeyPathProtocolMembersInEmbedded(DC, keyPath);
+
       for (const auto &component : keyPath->getComponents()) {
         if (component.hasDeclRef()) {
           auto decl = component.getDeclRef().getDecl();
