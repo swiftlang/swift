@@ -1573,7 +1573,7 @@ private extension AccessPath {
       .index(let inst as Instruction),
       .pointer(let inst as Instruction), .stack(let inst as Instruction),
       .storeBorrow(let inst as Instruction), .borrowMutateAccessor(let inst as Instruction),
-      .tail(let inst as Instruction):
+      .tail(let inst as Instruction), .valueToAddress(let inst as Instruction):
       if loop.contains(block: inst.parentBlock) {
         return false
       }

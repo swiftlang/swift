@@ -307,7 +307,7 @@ private struct FindPointerOrGlobalWalker : AddressUseDefWalker {
   func rootDef(address: Value, path: UnusedWalkingPath) -> WalkResult {
     let accessBase = AccessBase(baseAddress: address)
     switch accessBase {
-    case .box, .stack, .class, .tail, .argument, .yield, .storeBorrow, .index:
+    case .box, .stack, .class, .tail, .argument, .valueToAddress, .yield, .storeBorrow, .index:
       return .continueWalk
     case .global, .pointer, .borrowMutateAccessor, .unidentified:
       return .abortWalk

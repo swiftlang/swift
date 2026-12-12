@@ -80,8 +80,8 @@ struct AddressWithAccessPath {
   /// True if the memory cannot be modified in the function, e.g. because it's an indirect-in-guaranteed argument.
   var isImmutable: Bool {
     switch accessPath.base {
-    case .argument(let arg):
-      return arg.convention == .indirectInGuaranteed
+    case .argument, .valueToAddress:
+      return accessPath.base.functionArgument?.convention == .indirectInGuaranteed
     default:
       return false
     }
@@ -513,7 +513,7 @@ struct AliasAnalysis {
     case .stack, .global, .argument, .storeBorrow:
       // Those access bases cannot be interior pointers of a borrowed value
       return .noEffects
-    case .pointer, .borrowMutateAccessor, .index, .unidentified, .yield:
+    case .pointer, .borrowMutateAccessor, .valueToAddress, .index, .unidentified, .yield:
       // We don't know anything about this address -> get the conservative effects
       return defaultEffects(of: endBorrow, on: memLoc)
     case .box, .class, .tail:

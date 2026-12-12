@@ -261,6 +261,11 @@ transformCalleeStorage(const StorageAccessInfo &storage,
   case AccessStorage::BorrowMutateAccessor:
     // Likewise, continue to hold on to accessor results from the callee.
     return storage;
+  case AccessStorage::ValueToAddress:
+    // The storage of a callee value has no address in the caller to map to.
+    return StorageAccessInfo(
+      AccessStorage(storage.getValue(), AccessStorage::Unidentified),
+      storage);
   case AccessStorage::Unidentified:
     // For unidentified storage, continue to reference the value in the callee
     // because we don't have any better placeholder for a callee-defined object.

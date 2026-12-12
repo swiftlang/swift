@@ -133,6 +133,8 @@ private func enclosingObjects(of address: Value) -> [Value] {
     objects.append(refElementAddr.instance)
   case let .tail(refTailAddr):
     objects.append(refTailAddr.instance)
+  case .valueToAddress(let vta):
+    objects.append(vta.operand.value)
   case .stack, .global, .argument, .yield, .storeBorrow, .pointer, .index, .unidentified:
     break
   }
