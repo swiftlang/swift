@@ -35,6 +35,7 @@
 #include "swift/AST/ASTMangler.h"
 #include "swift/AST/ASTPrinter.h"
 #include "swift/AST/AccessScope.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/ConcreteDeclRef.h"
 #include "swift/AST/ConformanceLookup.h"
@@ -2234,11 +2235,8 @@ RequirementCheck WitnessChecker::checkWitness(ValueDecl *requirement,
 /// Retrieve the Objective-C method key from the given function.
 ObjCRequirementMap::MethodKey
 ObjCRequirementMap::getObjCMethodKey(AbstractFunctionDecl *func) {
-  auto projection = CArrayProjection::Modern;
-  if (auto *attr = func->getAttrs().getAttribute<CArrayProjectionAttr>())
-    projection = attr->getProjection();
   return std::make_tuple(func->getObjCSelector(), func->isInstanceMember(),
-                         projection);
+                         getEffectiveCArrayProjection(func));
 }
 
 /// Precompute map for getObjCRequirements().
@@ -2259,18 +2257,6 @@ ObjCRequirementMapRequest::evaluate(Evaluator &evaluator,
   }
 
   return map;
-}
-
-/// Whether \p requirement is the projection of a requirement with C arrays that
-/// isn't visible in the current mode. Conformances only have to witness the
-/// visible projection.
-static bool isHiddenCArrayProjection(const ValueDecl *requirement) {
-  auto *attr = requirement->getAttrs().getAttribute<CArrayProjectionAttr>();
-  if (!attr)
-    return false;
-
-  auto *clangLoader = requirement->getASTContext().getClangModuleLoader();
-  return clangLoader->getVisibleCArrayProjection() != attr->getProjection();
 }
 
 /// @returns a non-null requirement if the given requirement is part of a

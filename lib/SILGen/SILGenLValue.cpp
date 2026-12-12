@@ -27,6 +27,7 @@
 #include "SILGenFunction.h"
 #include "Scope.h"
 #include "swift/AST/Builtins.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/DiagnosticsCommon.h"
 #include "swift/AST/DiagnosticsSIL.h"
@@ -3684,7 +3685,7 @@ namespace {
 
       // Peephole the (technically computed) modern projection of a stored C
       // array property so that it behaves like a stored property.
-      if (auto *stored = SILGenModule::findStoredCArrayCounterpart(Storage))
+      if (auto *stored = findStoredCArrayCounterpart(Storage))
         return asImpl().emitUsingUncheckedAddressCastOfStorage(stored);
 
       switch (strategy.getKind()) {

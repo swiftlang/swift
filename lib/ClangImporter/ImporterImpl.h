@@ -24,6 +24,7 @@
 #include "ImportName.h"
 #include "SwiftLookupTable.h"
 #include "swift/AST/ASTContext.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/ForeignErrorConvention.h"
 #include "swift/AST/Identifier.h"
@@ -1605,19 +1606,14 @@ public:
   ///        projection was requested for a declaration that doesn't have
   ///        storage.
   ///
-  /// \param addAlternate Whether to record the legacy projection as an
-  ///        alternate of the modern one.
-  ///
   /// \returns The result of importing \p version, or null if that failed.
   template <typename BodyFn>
   auto forEachCArrayProjection(const clang::NamedDecl *decl, Version version,
-                               BodyFn &&importVersion,
-                               bool addAlternate = true) {
+                               BodyFn &&importVersion) {
     using DeclTy =
         std::remove_pointer_t<std::invoke_result_t<BodyFn &, Version>>;
     return cast_or_null<DeclTy>(forEachCArrayProjectionImpl(
-        decl, version, [&](Version v) -> Decl * { return importVersion(v); },
-        addAlternate));
+        decl, version, [&](Version v) -> Decl * { return importVersion(v); }));
   }
 
   /// If \p needsBoth is true, imports a declaration for both the modern and
@@ -1631,16 +1627,12 @@ public:
   ///        unimportable, or if a \c HiddenStorage projection was requested for
   ///        a declaration that doesn't have storage.
   ///
-  /// \param addAlternate Whether to record the legacy projection as an
-  ///        alternate of the modern one.
-  ///
   /// \returns The result of importing \c Modern, or null if that failed.
   template <typename BodyFn>
-  auto forEachCArrayProjection(bool needsBoth, BodyFn &&importProjection,
-                               bool addAlternate = true) {
+  auto forEachCArrayProjection(bool needsBoth, BodyFn &&importProjection) {
     return forEachCArrayProjection(
         needsBoth ? CArrayProjection::Legacy : CArrayProjection::Modern,
-        std::move(importProjection), addAlternate);
+        std::move(importProjection));
   }
 
   /// Imports a declaration for both the modern C array projection and
@@ -1654,31 +1646,25 @@ public:
   ///        unimportable, or if a \c HiddenStorage projection was requested for
   ///        a declaration that doesn't have storage.
   ///
-  /// \param addAlternate Whether to record the counterpart projection as an
-  ///        alternate of the modern one.
-  ///
   /// \returns The result of importing \c Modern, or null if that failed.
   template <typename BodyFn>
   auto forEachCArrayProjection(CArrayProjection neededCounterpartProjection,
-                               BodyFn &&importProjection,
-                               bool addAlternate = true) {
+                               BodyFn &&importProjection) {
     using DeclTy =
         std::remove_pointer_t<std::invoke_result_t<BodyFn &, CArrayProjection>>;
     return cast_or_null<DeclTy>(forEachCArrayProjectionImpl(
         neededCounterpartProjection,
-        [&](CArrayProjection p) -> Decl * { return importProjection(p); },
-        addAlternate));
+        [&](CArrayProjection p) -> Decl * { return importProjection(p); }));
   }
 
 private:
   Decl *forEachCArrayProjectionImpl(
     const clang::NamedDecl *decl, Version version,
-    llvm::function_ref<Decl *(Version)> importVersion, bool addAlternate);
+    llvm::function_ref<Decl *(Version)> importVersion);
 
   Decl *forEachCArrayProjectionImpl(
       CArrayProjection neededProjection,
-      llvm::function_ref<Decl *(CArrayProjection)> importProjection,
-      bool addAlternate);
+      llvm::function_ref<Decl *(CArrayProjection)> importProjection);
 
 public:
   Decl *importDeclImpl(const clang::NamedDecl *ClangDecl, Version version,
@@ -2620,57 +2606,6 @@ computeLegacyCArrayType(ImportedType modernType,
 /// Determines which C array projection, besides the modern one, \p decl needs.
 /// \c Modern indicates that no C array projections are involved.
 CArrayProjection getNeededCArrayCounterpart(const clang::NamedDecl *decl);
-
-/// The other C array projection of \p decl, or null if \p decl has none (or
-/// has no projections at all). To tell a declaration with no projections apart
-/// from one with a modern projection only, check for a
-/// \c CArrayProjectionAttr ; to get only a legacy or only a hidden storage
-/// projection, use \c getDeclForCArrayProjection() .
-template <typename DeclTy>
-DeclTy *getDeclForCounterpartCArrayProjection(const DeclTy *decl) {
-  if (!decl)
-    return nullptr;
-  auto *attr = decl->getAttrs().template getAttribute<CArrayProjectionAttr>();
-  if (!attr || !attr->getCounterpart())
-    return nullptr;
-
-  return dyn_cast_or_null<DeclTy>(attr->getCounterpart());
-}
-
-/// Switch to the C array projection of \p decl that is \p projection.
-///
-/// \returns \p decl if it has no C array projections or is already the
-///          requested one; otherwise its counterpart if that is the requested
-///          projection, or null if the requested projection doesn't exist.
-template <typename DeclTy>
-DeclTy *getDeclForCArrayProjection(DeclTy *decl, CArrayProjection projection) {
-  if (!decl)
-    return nullptr;
-  auto *attr = decl->getAttrs().template getAttribute<CArrayProjectionAttr>();
-  if (!attr || attr->getProjection() == projection)
-    return decl;
-
-  auto *counterpart = getDeclForCounterpartCArrayProjection(decl);
-  if (!counterpart)
-    return nullptr;
-  auto *counterpartAttr =
-      counterpart->getAttrs().template getAttribute<CArrayProjectionAttr>();
-  return counterpartAttr && counterpartAttr->getProjection() == projection
-             ? counterpart : nullptr;
-}
-
-/// Switch to the C array projection of \p decl that is the same as the
-/// projection of \p reference.
-///
-/// \returns \p decl if \p reference has no C array projections; otherwise the
-///          same thing as \c getDeclForCArrayProjection() .
-template <typename DeclTy>
-DeclTy *getDeclForCArrayProjectionMatching(DeclTy *decl,
-                                           const ValueDecl *reference) {
-  auto *attr = reference->getAttrs().getAttribute<CArrayProjectionAttr>();
-  return attr ? getDeclForCArrayProjection(decl, attr->getProjection())
-              : decl;
-}
 
 /// Whether we should suppress the import of the given Clang declaration.
 bool shouldSuppressDeclImport(const clang::Decl *decl);

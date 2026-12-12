@@ -22,6 +22,7 @@
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTPrinter.h"
 #include "swift/AST/AvailabilityRestriction.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/ExistentialLayout.h"
 #include "swift/AST/ForeignErrorConvention.h"
@@ -3745,17 +3746,6 @@ private:
                                  LanguageMode::future);
 
     restriction->emitNoteForDecl(ext);
-  }
-
-  /// Is this member hidden because it doesn't match the visible C array
-  /// projection (e.g. it's a legacy projection and we're in modern mode)?
-  static bool isHiddenCArrayProjection(const ValueDecl *VD) {
-    auto *attr = VD->getAttrs().getAttribute<CArrayProjectionAttr>();
-    if (!attr)
-      return false;
-
-    auto *clangLoader = VD->getASTContext().getClangModuleLoader();
-    return clangLoader->getVisibleCArrayProjection() != attr->getProjection();
   }
 
   void addRequirement(Decl *D) {
