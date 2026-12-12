@@ -419,6 +419,13 @@ void TBDGenVisitor::addSymbol(StringRef name, SymbolSource source,
   }
 
   addSymbolInternal(mangled, kind, source, flags);
+
+  // When the symbols come from the SIL module, the linker directives come
+  // from the declarations instead, as IRGen emits them (see
+  // writeTBDFileFromSIL).
+  if (SILMod)
+    return;
+
   if (previousInstallNameMap) {
     addLinkerDirectiveSymbolsLdPrevious(mangled, kind);
   } else {
@@ -848,6 +855,16 @@ swift::writeTBDFileFromSIL(SILModule &SILMod, llvm::raw_ostream *os,
   TBDGenVisitor visitor(desc, recorder);
   visitor.setSILModule(&SILMod);
   visitor.visit(desc);
+
+  // The linker directives, e.g. for `@_originallyDefinedIn`, which IRGen emits
+  // as computed from the declarations (IRGenDescriptor::getLinkerDirectives).
+  auto directivesDesc = TBDGenDescriptor::forModule(M, opts);
+  directivesDesc.getOptions().LinkerDirectivesOnly = true;
+  for (const auto &directive : getPublicSymbols(directivesDesc)) {
+    file.addSymbol(EncodeKind::GlobalSymbol, directive, targets,
+                   SymbolFlags::Data);
+    symbols.push_back(directive);
+  }
 
   if (os) {
     llvm::cantFail(llvm::MachO::TextAPIWriter::writeToStream(*os, file),
