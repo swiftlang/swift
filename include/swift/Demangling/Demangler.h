@@ -477,6 +477,14 @@ protected:
   /// ample headroom for real symbols.
   static const size_t MaxIdentifierLength = 4 * 1024 * 1024;
 
+  /// Upper bound on how deeply nested a mangled name the demangler will parse.
+  ///
+  /// Matches Remangler::MaxDepth.
+  static const unsigned MaxDepth = 1024;
+
+  /// The nesting depth this demangler rejects at, never above \c MaxDepth.
+  unsigned DepthLimit = MaxDepth;
+
   std::function<SymbolicReferenceResolver_t> SymbolicReferenceResolver;
 
   bool nextIf(StringRef str) {
@@ -629,7 +637,7 @@ protected:
   NodePointer demangleBoundGenericType();
   NodePointer demangleBoundGenericArgs(NodePointer nominalType,
                                     const Vector<NodePointer> &TypeLists,
-                                    size_t TypeListIdx);
+                                    size_t TypeListIdx, unsigned depth);
   NodePointer popAnyProtocolConformanceList();
   NodePointer popRetroactiveConformances();
   NodePointer demangleRetroactiveConformance();
@@ -719,6 +727,14 @@ public:
   Demangler() {}
   
   void clear() override;
+
+  void setDepthLimit(unsigned limit) {
+    assert(limit <= MaxDepth && "cannot raise the demangler depth limit");
+    DepthLimit = limit < MaxDepth ? limit : MaxDepth;
+  }
+
+  /// The nesting depth at which demangling fails.
+  unsigned getDepthLimit() const { return DepthLimit; }
 
   /// Demangle the given symbol and return the parse tree.
   ///
