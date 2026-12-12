@@ -476,6 +476,10 @@ class BindingSet {
   /// and reduceBinding().
   bool IsConflicting : 1;
 
+  /// Set if the BindingSet is in Conflict to record why
+  // TODO: Introduce a Default conflict reason to use as the initial value.
+  ConflictReason ReasonForConflict = ConflictReason(ConflictFlag::Category);
+
   void setLValueState(KnownLValueKind kind) {
     LValueState = unsigned(kind);
   }
@@ -730,6 +734,9 @@ public:
 
   /// Handle diagnostics of unresolved member chains.
   void finalizeUnresolvedMemberChainResult();
+
+  /// Record the conflicting bindings and replace them with the hole.
+  void setConflictedBindings();
 
   static BindingScore formBindingScore(const BindingSet &b);
 

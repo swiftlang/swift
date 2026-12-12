@@ -17,7 +17,8 @@ struct Conditional<First: Keyframes, Second: Keyframes>: Keyframes
 }
 
 @resultBuilder
-struct KeyframesBuilder<Value> {
+struct KeyframesBuilder<Value> { // expected-note {{add 'buildOptional(_:)' to the result builder 'KeyframesBuilder<Value>' to add support for 'if' statements without an 'else'}}
+// expected-note@-1 {{generic struct 'KeyframesBuilder' declared here}}
   static func buildExpression<K: Keyframes>(_ expression: K) -> K
     where K.Value == Value { expression }
   static func buildPartialBlock<K: Keyframes>(first: K) -> K
@@ -47,8 +48,8 @@ struct Values {
 }
 
 func test() {
-  animate(initialValue: Values()) { _ in // expected-error {{failed to produce diagnostic for expression; please submit a bug report}}
-    if true {
+  animate(initialValue: Values()) { _ in
+    if true { // expected-error {{closure containing control flow statement cannot be used with result builder 'KeyframesBuilder'}}
       Track(\.scale)
     }
     if false {
