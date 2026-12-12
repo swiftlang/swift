@@ -44,6 +44,11 @@ let lifetimeResolutionPass = FunctionPass(name: "lifetime-resolution") {
     }
   }
 
+  // A global variable has no single defining value; it is resolved across all of the addresses that refer to it.
+  for global in ResolvableRoot.GlobalAddresses.all(in: function) {
+    resolver.resolve(ResolvableRoot(global, &indexCache))
+  }
+
   function.set(hasUnresolvedLifetimes: false, context)
 }
 
@@ -73,9 +78,12 @@ private struct Resolver {
       }
       return
     }
+    resolve(root)
+  }
 
-    log("\nResolver.run(on: \(value))")
-    log("StateIndexSpace of \(root.address.type): \n\(root.space)")
+  func resolve(_ root: ResolvableRoot) {
+    log("\nResolver.resolve(\(root.identity))")
+    log("StateIndexSpace of \(root.type): \n\(root.space)")
 
     // The reference to a class instance is itself an SSA value, whose copies and destroys are resolved first.
     if root.mode == .rootClassSelf {
@@ -107,7 +115,7 @@ private struct MultiDefResolver {
   init(_ root: ResolvableRoot, _ context: FunctionPassContext) {
     self.root = root
     self.context = context
-    self.function = root.address.parentFunction
+    self.function = root.function
     self.state = Self.createBlockState(root, context)
   }
 
@@ -259,7 +267,7 @@ private struct MultiDefResolver {
     case .use(_, .borrow) where someDemand:
       // A noncopyable type forces a load_borrow here, since there's demand for the memory
       // after this use no matter what nested accesses we may be nested within.
-      if root.address.type.objectType.isMoveOnly {
+      if root.type.objectType.isMoveOnly {
         newKind = transform(kind, to: .loadBorrow)
         break
       }
@@ -669,16 +677,18 @@ private struct MultiDefResolver {
         endInstanceLifetime(at: inst, avail, controlVar)
       case .destroy where root.mode == .derivedClassSelf:
         endDerivedSelfLifetime(at: inst, avail, controlVar)
-      case .destroy:
+      case .destroy(let op):
         // Replaced by destroys of the available elements. It stays until the control variable is updated before it.
-        destroyAvailableElements(avail, before: inst, controlVar)
+        destroyAvailableElements(avail, before: inst, controlVar, from: root.address(enclosing: op.value))
         replacedDestroys.append((kind, avail.indices))
+      case .def(let op):
+        destroyAvailableElements(avail, before: inst, controlVar, from: root.address(enclosing: op.value))
       case .dealloc(let deallocBox as DeallocBoxInst):
         // The box's contents are projected anew, as the borrow it was projected from has ended.
         let address = Builder(before: inst, context).createProjectBox(box: deallocBox.operand.value, fieldIndex: 0)
         destroyAvailableElements(avail, before: inst, controlVar, from: address)
       default:
-        destroyAvailableElements(avail, before: inst, controlVar)
+        destroyAvailableElements(avail, before: inst, controlVar, from: root.address)
       }
     }
 
@@ -759,7 +769,7 @@ private struct MultiDefResolver {
       }
     }
 
-    destroyAvailableElements(deallocAvail[space.fieldRange], before: deallocPoint, controlVar)
+    destroyAvailableElements(deallocAvail[space.fieldRange], before: deallocPoint, controlVar, from: root.address)
     let builder = Builder(before: deallocPoint, location: destroy.location, context)
     let metatype = builder.createMetatype(ofInstanceType: instance.type.canonicalType, representation: .thick)
     builder.createDeallocPartialRef(instance, metatype: metatype)
@@ -771,11 +781,10 @@ private struct MultiDefResolver {
     space.hasAddress(leaf) && !space.leafType(leaf).isTrivial(in: function)
   }
 
-  // Destroys only the available elements of partially available memory, testing the control variable
-  // for elements that are only conditionally available.
+  // Destroys only the available elements of partially available memory, projected from `base`, testing the
+  // control variable for elements that are only conditionally available.
   func destroyAvailableElements(_ current: ArraySlice<Availability>, before inst: Instruction,
-                                _ controlVar: ControlVariable, from address: Value? = nil) {
-    let address = address ?? root.address
+                                _ controlVar: ControlVariable, from base: Value) {
     log("destroying available elements before \(inst)")
 
     for leaf in current.indices where needsDestroy(leaf) {
@@ -785,7 +794,7 @@ private struct MultiDefResolver {
 
       if current[leaf] == .yes {
         let builder = Builder(before: inst, context)
-        space.withElementAddress(forIndex: leaf, from: address, builder) { builder.createDestroyAddr(address: $0) }
+        space.withElementAddress(forIndex: leaf, from: base, builder) { builder.createDestroyAddr(address: $0) }
         continue
       }
 
@@ -793,7 +802,7 @@ private struct MultiDefResolver {
 
       let (initialized, _) = context.splitIntoDiamond(before: inst, on: controlVar.test(leaf, before: inst))
       let builder = Builder(before: initialized, location: inst.location, context)
-      space.withElementAddress(forIndex: leaf, from: address, builder) { builder.createDestroyAddr(address: $0) }
+      space.withElementAddress(forIndex: leaf, from: base, builder) { builder.createDestroyAddr(address: $0) }
     }
   }
 
@@ -830,7 +839,7 @@ private struct MultiDefResolver {
       break
     }
 
-    destroyAvailableElements(avail[space.fieldRange], before: deallocPoint, controlVar)
+    destroyAvailableElements(avail[space.fieldRange], before: deallocPoint, controlVar, from: root.address)
     let builder = Builder(before: deallocPoint, location: destroy.location, context)
     let instance = builder.createLoad(fromAddress: root.address, ownership: .take)
     let metatype = builder.createMetatype(ofInstanceType: space.instanceType.canonicalType, representation: .thick)
@@ -850,7 +859,7 @@ private struct MultiDefResolver {
 
     init(_ root: ResolvableRoot, _ context: Context) {
       self.root = root
-      self.function = root.address.parentFunction
+      self.function = root.function
       self.context = context
     }
 
@@ -876,8 +885,7 @@ private struct MultiDefResolver {
     }
 
     mutating func collectUses() -> Bool {
-      let address = root.address
-      log("** starting collectUses on \(address) **")
+      log("** starting collectUses on \(root.bases) **")
 
       // Add the root use to detect uninitialized paths.
       for (range, initialized) in space.initialRanges {
@@ -1151,7 +1159,7 @@ private struct MultiDefResolver {
   }
 
   static func createBlockState(_ root: ResolvableRoot, _ context: FunctionPassContext) -> BlockState {
-    let function = root.address.parentFunction
+    let function = root.function
     let space = root.space
     var uc = UseCollector(root, context)
     guard uc.collectUses() else {
@@ -1488,7 +1496,7 @@ private final class ControlVariable {
     guard numBits <= UInt.bitWidth else {
       fatalError("TODO: control variable with more than \(UInt.bitWidth) bits")
     }
-    let function = root.address.parentFunction
+    let function = root.function
 
     // Use an auto-generated location so the alloc_stack doesn't look like the storage of a user variable.
     let loc = function.location.asAutoGenerated
@@ -1499,7 +1507,7 @@ private final class ControlVariable {
 
     // Initialize it at the root, which may be within a loop. An argument's root is the function entry.
     let initBuilder: Builder
-    if let rootInst = root.address.definingInstruction {
+    if let rootInst = root.definingInstruction {
       initBuilder = Builder(before: rootInst, location: loc, context)
     } else {
       initBuilder = entryBuilder
@@ -1585,8 +1593,15 @@ let lifetimeResolutionResolveTest = FunctionTest("lifetime_resolution_resolve") 
   function, arguments, context in
   let resolver = Resolver(context)
   var indexCache = FieldIndexTrieCache(for: function)
-  let root = arguments.takeValue()
-  resolver.run(on: root, &indexCache)
+  let value = arguments.takeValue()
+  if let global = ResolvableRoot.Global(backing: value) {
+    // A global variable is resolved across all of its addresses, any of which may name it.
+    if let addresses = ResolvableRoot.GlobalAddresses(of: global, in: function) {
+      resolver.resolve(ResolvableRoot(addresses, &indexCache))
+    }
+  } else {
+    resolver.run(on: value, &indexCache)
+  }
 
   // Assume the whole function has been resolved otherwise.
   // This ensures we get extra verification for unit tests.

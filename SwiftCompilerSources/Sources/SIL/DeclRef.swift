@@ -25,7 +25,8 @@ public struct DeclRef: CustomStringConvertible, NoReflectionChildren {
 
   public var description: String { String(taking: bridged.getDebugDescription()) }
 
-  public var decl: Decl { bridged.getDecl().decl }
+  /// Nil for a closure, or for the null reference of a function that wasn't derived from a declaration.
+  public var decl: Decl? { bridged.getDecl().decl }
 
   public static func ==(lhs: DeclRef, rhs: DeclRef) -> Bool {
     lhs.bridged.isEqualTo(rhs.bridged)

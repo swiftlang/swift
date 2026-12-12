@@ -172,12 +172,130 @@ struct StateIndexSpace: CustomStringConvertible {
 
 /// Identifies a resolvable storage root.
 struct ResolvableRoot {
-  let storage: Value
+  /// What identifies storage across all of its uses within a function.
+  enum Identity: Hashable {
+    /// An allocation, argument, or class instance, etc.
+    case value(HashableValue)
+    /// A global variable, which a function may address through many independent instructions.
+    case global(Global)
+  }
 
-  /// The address that all accesses project from: the `mark_uninitialized` itself for
+  /// A global variable, by its declaration if it has one. A global declared in another file or module needn't have a
+  /// SILGlobalVariable in this module, only an addressor.
+  enum Global: Hashable {
+    case decl(VarDecl)
+    case silGlobal(GlobalVariable)
+
+    init(_ global: GlobalVariable) {
+      if let decl = global.varDecl {
+        self = .decl(decl)
+      } else {
+        self = .silGlobal(global)
+      }
+    }
+
+    /// The global that `base` addresses: by a `global_addr`, or the result of calling the global's addressor.
+    init?(addressedBy base: Value) {
+      guard let globalBase = GlobalAccessBase(address: base) else {
+        return nil
+      }
+      if let decl = globalBase.varDecl {
+        self = .decl(decl)
+      } else if let global = globalBase.globalVariable {
+        self = .silGlobal(global)
+      } else {
+        return nil
+      }
+    }
+
+    /// The global that `address` is derived from, if any.
+    init?(backing address: Value) {
+      guard address.type.isAddress else {
+        return nil
+      }
+      var walker = GlobalAddressWalker()
+      _ = walker.walkUp(address: address, path: UnusedWalkingPath())
+      guard let base = walker.base else {
+        return nil
+      }
+      self.init(addressedBy: base)
+    }
+
+    var varDecl: VarDecl? {
+      if case .decl(let decl) = self { decl } else { nil }
+    }
+  }
+
+  /// Every address of one global variable within a function, and its allocation if the function first initializes
+  /// it: in top-level code, or in the global's lazy initializer.
+  struct GlobalAddresses {
+    let variable: Global
+    var addresses: [Value]
+    var allocation: AllocGlobalInst? = nil
+
+    /// Those of `variable`, if `function` accesses it and it is either nontrivial or allocated by `function`.
+    init?(of variable: Global, in function: Function) {
+      guard let found = Self.all(in: function).first(where: { $0.variable == variable }) else {
+        return nil
+      }
+      self = found
+    }
+
+    private init(_ variable: Global, _ firstAddress: Value) {
+      self.variable = variable
+      self.addresses = [firstAddress]
+    }
+
+    /// Those of each global variable that `function` accesses, in the order of their first appearance. A trivial
+    /// global is only included where `function` allocates it, since it can't otherwise be uninitialized.
+    static func all(in function: Function) -> [GlobalAddresses] {
+      // An addressor only hands out the address of its global.
+      if function.isGlobalInitFunction {
+        return []
+      }
+      var result: [GlobalAddresses] = []
+      var indices: [Global: Int] = [:]
+      var allocations: [Global: AllocGlobalInst] = [:]
+      for inst in function.instructions {
+        guard let address = inst as? SingleValueInstruction else {
+          if let allocGlobal = inst as? AllocGlobalInst {
+            allocations[Global(allocGlobal.global)] = allocGlobal
+          }
+          continue
+        }
+        guard let variable = Global(addressedBy: address) else {
+          continue
+        }
+        if let index = indices[variable] {
+          result[index].addresses.append(address)
+        } else {
+          indices[variable] = result.count
+          result.append(GlobalAddresses(variable, address))
+        }
+      }
+      for index in result.indices {
+        result[index].allocation = allocations[result[index].variable]
+      }
+      return result.filter { $0.allocation != nil || !$0.addresses[0].type.isTrivial(in: function) }
+    }
+  }
+
+  let identity: Identity
+
+  /// The allocation, argument, or class instance; nil for a global variable.
+  let storage: Value?
+
+  /// The addresses that all accesses project from. Only a global variable can have more than one: each `global_addr`
+  /// or result of its addressor, none of which need dominate the others.
+  let bases: [Value]
+
+  /// The sole base of storage that isn't a global variable: the `mark_uninitialized` itself for
   /// an `alloc_stack`, or the `project_box` for an `alloc_box`. For `self` in a root class
   /// initializer, it is instead the `mark_uninitialized` reference whose stored properties are projected.
-  let address: Value
+  var address: Value {
+    assert(global == nil, "a global variable has no single address")
+    return bases[0]
+  }
 
   /// How the elements of the storage's state are laid out.
   let mode: StateIndexSpace.Mode
@@ -199,18 +317,26 @@ struct ResolvableRoot {
   /// For derived class `self`, the store of the initializer's `self` argument into its memory.
   private let initialStoreOfDerivedSelf: StoreInst?
 
+  /// The instruction defining this root, or nil if it exists upon entry to the function. For a global variable,
+  /// that is where the function allocates it.
+  let definingInstruction: Instruction?
+
   /// An instruction requiring the whole root to be initialized, which is not found by walking uses of the address.
   enum ExtraLivenessUse {
-    /// The function exits, at which point an `inout` parameter or the contents of a borrowed box must be initialized.
+    /// The function exits, which are considered liveness uses for an `inout` access or equivalent.
     case functionExit(TermInst)
     /// The destroys of an initialized `alloc_box` that are treated as artificial liveness uses to ensure we don't
     /// take a contents out of the box without reinitializing it.
     case boxLifetimeEnd(Instruction)
+    /// The end of an access to a global variable that isn't statically enforced, after which other code may
+    /// observe it.
+    case accessEnd(EndAccessInst)
 
     var instruction: Instruction {
       switch self {
       case .functionExit(let exit): return exit
       case .boxLifetimeEnd(let end): return end
+      case .accessEnd(let end): return end
       }
     }
   }
@@ -219,14 +345,20 @@ struct ResolvableRoot {
   /// the address.
   let extraLivenessUses: [ExtraLivenessUse]
 
-  /// Either the instruction defining this root, or the very first instruction
-  /// after which it is defined.
-  var startInstruction: Instruction {
-    if let inst = address.definingInstruction {
-      return inst
-    }
-    return address.nextInstruction
+  var global: Global? {
+    if case .global(let global) = identity { global } else { nil }
   }
+
+  var function: Function { bases[0].parentFunction }
+
+  /// The type of the address, or of the class instance for `self` in a root class initializer.
+  var type: Type { bases[0].type }
+
+  /// For a global variable that the function first initializes, where it is allocated.
+  var globalAllocation: AllocGlobalInst? { definingInstruction as? AllocGlobalInst }
+
+  /// Either the instruction defining this root, or the very first instruction of the function.
+  var startInstruction: Instruction { definingInstruction ?? function.entryBlock.instructions.first! }
 
   /// The instruction after which markers for uses before initialization are inserted. For derived class `self`,
   /// it is the initial store of `self`, after which its stored properties can be projected.
@@ -261,8 +393,7 @@ struct ResolvableRoot {
   /// or the `let` stored properties of `self` in a struct or class initializer.
   func immutableLeaves() -> Set<Int> {
     if isRootSelf || mode == .derivedClassSelf {
-      let function = address.parentFunction
-      let type = address.type.objectType
+      let type = self.type.objectType
       guard let fields = type.getNominalFields(in: function) else {
         return []
       }
@@ -288,6 +419,7 @@ struct ResolvableRoot {
   /// with `allocation(backing:)`.
   init?(_ val: Value, _ indexCache: inout FieldIndexTrieCache) {
     let function = val.parentFunction
+    let address: Value
     var extraUses: [ExtraLivenessUse] = []
     var initialStore: StoreInst? = nil
     let startsInitialized: Bool
@@ -303,19 +435,19 @@ struct ResolvableRoot {
       if let mu = markUninitialized {
         address = mu
 
-        let indices = indexCache.fieldIndices(for: storage.type.objectType)
+        let indices = indexCache.fieldIndices(for: val.type.objectType)
 
         // If this is the 'self' for an empty Copyable type in its initializer, we don't have any fields to initialize.
         // We just treat the storage as being born initialized.
         // TODO: have SILGen emit an initializing store?
-        startsInitialized = mu.kind == .rootSelf && !indices.hasFields && !storage.type.isMoveOnly
+        startsInitialized = mu.kind == .rootSelf && !indices.hasFields && !val.type.isMoveOnly
 
         if mu.kind == .derivedSelf {
           initialStore = Self.findInitialStoreOfDerivedSelf(mu)
         }
         mode = initialStore != nil ? .derivedClassSelf : .storage
       } else {
-        address = storage
+        address = val
         startsInitialized = false
         mode = .storage
       }
@@ -336,7 +468,7 @@ struct ResolvableRoot {
       mode = .storage
 
       // Treat any lifetime ends or copies of the box itself as extra uses.
-      let box: Value = markUninitialized ?? storage
+      let box: Value = markUninitialized ?? allocBox
       // A `dealloc_box` frees a box whose contents are uninitialized, so it demands nothing.
       for end in box.uses.endingLifetime where !(end.instruction is DeallocBoxInst) {
         extraUses.append(.boxLifetimeEnd(end.instruction))
@@ -399,6 +531,9 @@ struct ResolvableRoot {
       return nil
     }
 
+    identity = .value(val.hashable)
+    bases = [address]
+    definingInstruction = address.definingInstruction
     extraLivenessUses = extraUses
     initialStoreOfDerivedSelf = initialStore
 
@@ -407,17 +542,59 @@ struct ResolvableRoot {
     space = StateIndexSpace(mode, fields: fields, instanceType: address.type.objectType,
                             initiallyInitialized: startsInitialized)
 
-    if let arg = storage as? FunctionArgument {
+    if let arg = val as? FunctionArgument {
       isNoImplicitCopy = arg.isNoImplicitCopy
     } else {
       // For `consuming` args, we typically store the result in memory because it's mutable, so look for that store.
       // TODO: For performance, it's worth investigating whether this set of addresses should be cached per-function.
-      let address = self.address
-      isNoImplicitCopy = address.parentFunction.arguments.contains { arg in
+      isNoImplicitCopy = function.arguments.contains { arg in
         arg.isNoImplicitCopy
           && arg.uses.users(ofType: StoreInst.self).contains { $0.source == arg && $0.destination == address }
       }
     }
+  }
+
+  /// Build from every address of a global variable within a function. Like an `inout` parameter, the global must be
+  /// initialized whenever the function exits. Unless the function allocates it, it is already initialized on entry.
+  init(_ global: GlobalAddresses, _ indexCache: inout FieldIndexTrieCache) {
+    let bases = global.addresses
+    let function = bases[0].parentFunction
+    identity = .global(global.variable)
+    storage = nil
+    self.bases = bases
+    definingInstruction = global.allocation
+    markUninitialized = nil
+    varDecl = global.variable.varDecl
+    isLexical = false
+    isNoImplicitCopy = false
+    mode = .storage
+    initialStoreOfDerivedSelf = nil
+
+    var extraUses: [ExtraLivenessUse] = function.exitingBlocks.map { .functionExit($0.terminator) }
+    // TODO: merge the accesses that leave the global uninitialized, so that it need only be initialized again
+    //       by the time the function exits.
+    for base in bases {
+      for access in base.uses.users(ofType: BeginAccessInst.self) where access.enforcement != .static {
+        extraUses += access.endAccessInstructions.map { .accessEnd($0) }
+      }
+    }
+    extraLivenessUses = extraUses
+
+    space = StateIndexSpace(.storage, fields: indexCache.fieldIndices(for: bases[0].type),
+                            instanceType: bases[0].type.objectType, initiallyInitialized: global.allocation == nil)
+  }
+
+  /// The nearest address of the whole root that `address` is projected from.
+  func address(enclosing address: Value) -> Value {
+    if global == nil {
+      return self.address
+    }
+    var walker = GlobalAddressWalker()
+    _ = walker.walkUp(address: address, path: UnusedWalkingPath())
+    guard let enclosing = walker.innermostWholeAccess ?? walker.base else {
+      fatalError("\(address) is not derived from a base of \(identity)")
+    }
+    return enclosing
   }
 
   /// The storage allocation (`alloc_box`, `alloc_stack`, or argument) backing `address`, via its access path,
@@ -513,6 +690,25 @@ private extension AllocStackInst {
   }
 }
 
+/// Walks up from an address that may be of a global variable to the address it projects from, i.e., the
+/// `global_addr` or addressor result, noting the innermost access to all of the global along the way.
+private struct GlobalAddressWalker: AddressUseDefWalker {
+  var base: Value? = nil
+  var innermostWholeAccess: BeginAccessInst? = nil
+
+  mutating func rootDef(address: Value, path: UnusedWalkingPath) -> WalkResult {
+    base = address
+    return .continueWalk
+  }
+
+  mutating func walkUp(address: Value, path: UnusedWalkingPath) -> WalkResult {
+    if innermostWholeAccess == nil, let access = address as? BeginAccessInst, access.projectionPathFromRoot.isEmpty {
+      innermostWholeAccess = access
+    }
+    return walkUpDefault(address: address, path: path)
+  }
+}
+
 //===----------------------------------------------------------------------===//
 //                            Class Instance Uses
 //===----------------------------------------------------------------------===//
@@ -568,8 +764,10 @@ extension ResolvableRootUseWalker {
   mutating func walkDownUses(of root: ResolvableRoot) -> WalkResult {
     switch root.mode {
     case .storage:
-      if walkDownUses(ofAddress: root.address, path: Path()) == .abortWalk {
-        return .abortWalk
+      for base in root.bases {
+        if walkDownUses(ofAddress: base, path: Path()) == .abortWalk {
+          return .abortWalk
+        }
       }
       return walkDeallocations(of: root)
     case .rootClassSelf:
@@ -753,9 +951,15 @@ enum LifetimeResolutionMarker {
   }
 
   static func markUsesBeforeInit(of leaves: [Int], in root: ResolvableRoot, _ context: some MutatingContext) {
+    if leaves.isEmpty {
+      return
+    }
     let builder = Builder(after: root.markerInsertionPoint, context)
+    // A global only has an address that dominates all of its uses where it's allocated.
+    let base = root.globalAllocation.map { builder.createGlobalAddr(global: $0.global, dependencyToken: nil) }
+      ?? root.address
     for leaf in leaves {
-      root.space.withElementAddress(forIndex: leaf, from: root.address, builder) { address in
+      root.space.withElementAddress(forIndex: leaf, from: base, builder) { address in
         let undef = Undef.get(type: address.type.objectType, context)
         builder.createAssign(source: undef, destination: address, ownership: .initialize)
       }
@@ -831,7 +1035,13 @@ let lifetimeResolutionStateSpaceTest = FunctionTest("lifetime_resolution_state_s
   function, arguments, context in
   var indexCache = FieldIndexTrieCache(for: function)
   let value = arguments.takeValue()
-  guard let root = ResolvableRoot(value, &indexCache) else {
+  let root: ResolvableRoot
+  if let global = ResolvableRoot.Global(backing: value),
+     let addresses = ResolvableRoot.GlobalAddresses(of: global, in: function) {
+    root = ResolvableRoot(addresses, &indexCache)
+  } else if let allocation = ResolvableRoot(value, &indexCache) {
+    root = allocation
+  } else {
     print("not a resolvable root: \(value)")
     return
   }
@@ -839,6 +1049,9 @@ let lifetimeResolutionStateSpaceTest = FunctionTest("lifetime_resolution_state_s
   print(space)
   print("instanceRange: \(space.instanceRange)")
   print("immutableLeaves: \(root.immutableLeaves().sorted())")
+  for use in root.extraLivenessUses {
+    print("extraLivenessUse: \(use.instruction)")
+  }
 
   assert(space.wholeRange == 0..<space.count)
   assert(space.fieldRange.lowerBound == 0 && space.fieldRange.upperBound <= space.count)

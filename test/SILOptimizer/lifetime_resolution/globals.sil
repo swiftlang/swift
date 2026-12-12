@@ -1,0 +1,135 @@
+// RUN: %target-sil-opt %s -test-runner | %FileCheck %s
+
+// A global variable is resolved across all of its addresses within a function, none of which
+// need dominate the others. Any one of them names the global to resolve.
+
+sil_stage raw
+
+import Builtin
+import Swift
+
+class K {}
+struct NC: ~Copyable { var k: K }
+struct Pair: ~Copyable { var a: NC; var b: NC }
+
+sil_global hidden @gNC : $NC
+sil_global hidden @gPair : $Pair
+
+sil @getNC : $@convention(thin) () -> @owned NC
+sil @getPair : $@convention(thin) () -> @owned Pair
+sil @useNC : $@convention(thin) (@guaranteed NC) -> ()
+sil @consumeNC : $@convention(thin) (@owned NC) -> ()
+
+sil [global_init] [ossa] @gNCAddressor : $@convention(thin) () -> Builtin.RawPointer {
+bb0:
+  %0 = global_addr @gNC : $*NC
+  %1 = address_to_pointer %0 : $*NC to $Builtin.RawPointer
+  return %1
+}
+
+// Where the function allocates the global, it starts out uninitialized, so a use before its
+// initialization is marked on a new address of it.
+
+// CHECK-LABEL: sil [ossa] @allocated_used_before_init : $@convention(thin) () -> () {
+// CHECK:         alloc_global @gNC
+// CHECK-NEXT:    [[MARKER:%.*]] = global_addr @gNC : $*NC
+// CHECK-NEXT:    [[K:%.*]] = struct_element_addr [[MARKER]], #NC.k
+// CHECK-NEXT:    assign undef to [init] [[K]]
+// CHECK:         store {{%.*}} to [init] {{%.*}}
+// CHECK-LABEL: } // end sil function 'allocated_used_before_init'
+sil [ossa] [unresolved] @allocated_used_before_init : $@convention(thin) () -> () {
+bb0:
+  alloc_global @gNC
+  %0 = global_addr @gNC : $*NC
+  specify_test "lifetime_resolution_resolve %0"
+  %1 = load [copy] %0 : $*NC
+  %2 = function_ref @useNC : $@convention(thin) (@guaranteed NC) -> ()
+  %3 = apply %2(%1) : $@convention(thin) (@guaranteed NC) -> ()
+  destroy_value %1 : $NC
+  %5 = function_ref @getNC : $@convention(thin) () -> @owned NC
+  %6 = apply %5() : $@convention(thin) () -> @owned NC
+  store %6 to [init] %0 : $*NC
+  %t = tuple ()
+  return %t
+}
+
+// Otherwise, the global must be initialized whenever the function exits, so neither take is
+// permitted.
+
+// CHECK-LABEL: sil [ossa] @consumed_twice : $@convention(thin) () -> () {
+// CHECK:         [[G1:%.*]] = global_addr @gNC : $*NC
+// CHECK-NEXT:    [[C1:%.*]] = load [copy] [[G1]]
+// CHECK-NEXT:    diagnose [unpermitted_copy] [[C1]]
+// CHECK:         [[G2:%.*]] = global_addr @gNC : $*NC
+// CHECK-NEXT:    [[C2:%.*]] = load [copy] [[G2]]
+// CHECK-NEXT:    diagnose [unpermitted_copy] [[C2]]
+// CHECK-LABEL: } // end sil function 'consumed_twice'
+sil [ossa] [unresolved] @consumed_twice : $@convention(thin) () -> () {
+bb0:
+  %0 = function_ref @consumeNC : $@convention(thin) (@owned NC) -> ()
+  %1 = global_addr @gNC : $*NC
+  %2 = load [take] %1 : $*NC
+  %3 = apply %0(%2) : $@convention(thin) (@owned NC) -> ()
+  %4 = global_addr @gNC : $*NC
+  specify_test "lifetime_resolution_resolve %4"
+  %5 = load [take] %4 : $*NC
+  %6 = apply %0(%5) : $@convention(thin) (@owned NC) -> ()
+  %t = tuple ()
+  return %t
+}
+
+// CHECK-LABEL: sil [ossa] @consumed_through_addressor : $@convention(thin) () -> () {
+// CHECK:         [[A:%.*]] = pointer_to_address {{%.*}} to [strict] $*NC
+// CHECK-NEXT:    [[C:%.*]] = load [copy] [[A]]
+// CHECK-NEXT:    diagnose [unpermitted_copy] [[C]]
+// CHECK-LABEL: } // end sil function 'consumed_through_addressor'
+sil [ossa] [unresolved] @consumed_through_addressor : $@convention(thin) () -> () {
+bb0:
+  %0 = function_ref @gNCAddressor : $@convention(thin) () -> Builtin.RawPointer
+  %1 = apply %0() : $@convention(thin) () -> Builtin.RawPointer
+  %2 = pointer_to_address %1 : $Builtin.RawPointer to [strict] $*NC
+  specify_test "lifetime_resolution_resolve %2"
+  %3 = load [take] %2 : $*NC
+  %4 = function_ref @consumeNC : $@convention(thin) (@owned NC) -> ()
+  %5 = apply %4(%3) : $@convention(thin) (@owned NC) -> ()
+  %t = tuple ()
+  return %t
+}
+
+// Before reinitializing the partially consumed global, whatever remains of it is destroyed through
+// the access enclosing the reinitialization, as the global has no single dominating address.
+
+// CHECK-LABEL: sil [ossa] @partially_consumed_then_reinitialized : $@convention(thin) (Builtin.Int1) -> () {
+// CHECK:       bb3:
+// CHECK:         [[ACCESS:%.*]] = begin_access [modify] [static] {{%.*}}
+// CHECK:         [[A:%.*]] = struct_element_addr [[ACCESS]], #Pair.a
+// CHECK-NEXT:    [[AK:%.*]] = struct_element_addr [[A]], #NC.k
+// CHECK-NEXT:    destroy_addr [[AK]]
+// CHECK:         [[B:%.*]] = struct_element_addr [[ACCESS]], #Pair.b
+// CHECK-NEXT:    [[BK:%.*]] = struct_element_addr [[B]], #NC.k
+// CHECK-NEXT:    destroy_addr [[BK]]
+// CHECK:         store {{%.*}} to [init] [[ACCESS]]
+// CHECK-LABEL: } // end sil function 'partially_consumed_then_reinitialized'
+sil [ossa] [unresolved] @partially_consumed_then_reinitialized : $@convention(thin) (Builtin.Int1) -> () {
+bb0(%c : $Builtin.Int1):
+  cond_br %c, bb1, bb2
+bb1:
+  %0 = global_addr @gPair : $*Pair
+  %1 = struct_element_addr %0 : $*Pair, #Pair.a
+  %2 = load [take] %1 : $*NC
+  %3 = function_ref @consumeNC : $@convention(thin) (@owned NC) -> ()
+  %4 = apply %3(%2) : $@convention(thin) (@owned NC) -> ()
+  br bb3
+bb2:
+  br bb3
+bb3:
+  %5 = function_ref @getPair : $@convention(thin) () -> @owned Pair
+  %6 = apply %5() : $@convention(thin) () -> @owned Pair
+  %7 = global_addr @gPair : $*Pair
+  specify_test "lifetime_resolution_resolve %7"
+  %8 = begin_access [modify] [static] %7 : $*Pair
+  store %6 to [assign] %8 : $*Pair
+  end_access %8 : $*Pair
+  %t = tuple ()
+  return %t
+}

@@ -526,13 +526,14 @@ public extension PointerToAddressInst {
     return walker.result
   }
 
-  var resultOfGlobalAddressorCall: GlobalVariable? {
+  /// The addressor of a global variable whose result this converts, if any. It may be only a declaration.
+  var globalAddressorCallee: Function? {
     if isStrict,
        let apply = pointer as? ApplyInst,
        let callee = apply.referencedFunction,
-       let global = callee.globalOfGlobalInitFunction
+       callee.isGlobalInitFunction
     {
-      return global
+      return callee
     }
     return nil
   }
@@ -549,6 +550,8 @@ public extension PointerToAddressInst {
     }
     return false
   }
+
+  var resultOfGlobalAddressorCall: GlobalVariable? { globalAddressorCallee?.globalOfGlobalInitFunction }
 }
 
 /// TODO: migrate AccessBase to use this instead of GlobalVariable because many utilities need to get back to a
@@ -561,7 +564,7 @@ public enum GlobalAccessBase {
     switch address {
     case let ga as GlobalAddrInst:
       self = .global(ga)
-    case let p2a as PointerToAddressInst where p2a.resultOfGlobalAddressorCall != nil:
+    case let p2a as PointerToAddressInst where p2a.globalAddressorCallee != nil:
       self = .initializer(p2a)
     default:
       return nil
@@ -574,6 +577,27 @@ public enum GlobalAccessBase {
         return ga
       case let .initializer(p2a):
         return p2a
+    }
+  }
+
+  /// The declaration of the global, which an addressor declared in another file or module still has.
+  public var varDecl: VarDecl? {
+    switch self {
+    case let .global(ga):
+      return ga.global.varDecl
+    case let .initializer(p2a):
+      let addressor = p2a.globalAddressorCallee!
+      return addressor.declRef.decl as? VarDecl ?? addressor.globalOfGlobalInitFunction?.varDecl
+    }
+  }
+
+  /// The global, if it is defined or declared in this module.
+  public var globalVariable: GlobalVariable? {
+    switch self {
+    case let .global(ga):
+      return ga.global
+    case let .initializer(p2a):
+      return p2a.resultOfGlobalAddressorCall
     }
   }
 }

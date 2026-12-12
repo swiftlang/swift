@@ -2686,7 +2686,7 @@ BridgedLocation BridgedDeclRef::getLocation() const {
   return swift::SILDebugLocation(unbridged().getDecl(), nullptr);
 }
 
-BridgedDeclObj BridgedDeclRef::getDecl() const {
+OptionalBridgedDeclObj BridgedDeclRef::getDecl() const {
   return {unbridged().getDecl()};
 }
 
