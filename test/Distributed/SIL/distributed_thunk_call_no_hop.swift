@@ -21,7 +21,22 @@ distributed actor TheWorker: Worker {
 
   distributed func work(_ item: String) -> String { item }
   distributed var name: String { "worker" }
+
+  @concurrent distributed func concurrentWork(_ item: String) async -> String { item }
+
+  func isolatedCaller() async -> String {
+    await concurrentWork("isolated")
+  }
 }
+
+// On 'self' in an isolated method the actor is known to be local, so the call
+// is a direct call to the function.
+// CHECK-LABEL: sil hidden {{.*}}@$s4main9TheWorkerC14isolatedCallerSSyYaF :
+// CHECK-NOT:     TE :
+// CHECK:         [[FN:%.*]] = function_ref @$s4main9TheWorkerC14concurrentWorkyS2SYaF :
+// CHECK-NOT:     TE :
+// CHECK:         apply [[FN]](
+// CHECK:       } // end sil function '$s4main9TheWorkerC14isolatedCallerSSyYaF'
 
 // CHECK-LABEL: sil hidden {{.*}}@$s4main6directySSAA9TheWorkerCYaKF :
 // CHECK:       bb0([[W:%.*]] : @guaranteed $TheWorker):
@@ -54,4 +69,17 @@ func generic<W: Worker>(_ w: W) async throws -> String where W.Item == String {
 // CHECK:       } // end sil function '$s4main8propertyySSAA9TheWorkerCYaKF'
 func property(_ w: TheWorker) async throws -> String {
   try await w.name
+}
+
+// A `@concurrent distributed func` is not isolated to the actor, but a call on a
+// potentially remote actor must still go through its distributed thunk.
+// CHECK-LABEL: sil hidden {{.*}}@$s4main10concurrentySSAA9TheWorkerCYaKF :
+// CHECK:       bb0([[W:%.*]] : @guaranteed $TheWorker):
+// CHECK-NOT:     hop_to_executor [[W]]
+// CHECK:         [[THUNK:%.*]] = function_ref @$s4main9TheWorkerC14concurrentWorkyS2SYaKFTE :
+// CHECK-NOT:     hop_to_executor [[W]]
+// CHECK:         try_apply [[THUNK]]({{%.*}}, [[W]])
+// CHECK:       } // end sil function '$s4main10concurrentySSAA9TheWorkerCYaKF'
+func concurrent(_ w: TheWorker) async throws -> String {
+  try await w.concurrentWork("concurrent")
 }

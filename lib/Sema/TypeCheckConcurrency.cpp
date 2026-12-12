@@ -603,13 +603,29 @@ static bool varIsSafeAcrossActors(const ModuleDecl *fromModule, VarDecl *var,
 
     // If it's distributed, but known to be local, it's ok
     // TODO: Check if this can be obtained from the isolation, without a need for separate argument
-    if (actorInstance && actorInstance->isKnownToBeLocal()) {
+    //
+    // The 'self' of a nonisolated distributed function is known to be local
+    // but not isolated, and such bodies may run concurrently with the actor,
+    // so it's handled below like a nonisolated access to a plain actor.
+    bool isNonisolatedDistributedFuncSelf =
+        actorInstance && actorInstance->actor &&
+        actorInstance->actor->isSelfOfNonisolatedDistributedFunc();
+    if (actorInstance && actorInstance->isKnownToBeLocal() &&
+        !isNonisolatedDistributedFuncSelf) {
       return true;
     }
     // If it's distributed, generally variable access is not okay...
     if (auto nominalParent = var->getDeclContext()->getSelfNominalTypeDecl()) {
-      if (nominalParent->isDistributedActor())
-        return false;
+      if (nominalParent->isDistributedActor()) {
+        // ...except on the known-local 'self' of a nonisolated distributed
+        // function, where the storage exists and, like for actors, an
+        // immutable 'Sendable' value within the same module is safe to read
+        // concurrently.
+        if (!isNonisolatedDistributedFuncSelf)
+          return false;
+
+        return accessWithinModule && var->getTypeInContext()->isSendableType();
+      }
     }
 
     // If the type is not 'Sendable', it's unsafe
@@ -1771,6 +1787,40 @@ bool ReferencedActor::isKnownToBeLocal() const {
     return true;
   }
   llvm_unreachable("covered switch");
+}
+
+/// Whether \p var is the 'self' of a non-delegating actor initializer or a
+/// deinitializer, or a capture of it, including in closures.
+///
+/// A delegating initializer may delegate to an initializer that resolves
+/// 'self' to a potentially remote actor, like the 'Decodable' initializer of
+/// distributed actors, so its 'self' is not known to be local.
+static bool isSelfOfActorInitOrDeinit(const VarDecl *var) {
+  if (!var)
+    return false;
+
+  const DeclContext *dc = nullptr;
+  if (var->isSelfParameter()) {
+    dc = var->getDeclContext();
+  } else if (var->isSelfParamCapture()) {
+    for (dc = var->getDeclContext(); dc; dc = dc->getParent()) {
+      if (auto *func = dyn_cast<AbstractFunctionDecl>(dc))
+        if (func->getImplicitSelfDecl())
+          break;
+    }
+  }
+
+  auto *func = dyn_cast_or_null<AbstractFunctionDecl>(dc);
+  if (!func || !(isa<ConstructorDecl>(func) || isa<DestructorDecl>(func)))
+    return false;
+
+  if (auto *ctor = dyn_cast<ConstructorDecl>(func)) {
+    if (ctor->getDelegatingOrChainedInitKind().initKind ==
+        BodyInitKind::Delegating)
+      return false;
+  }
+
+  return getSelfActorDecl(func->getDeclContext()) != nullptr;
 }
 
 const AbstractFunctionDecl *
@@ -3797,6 +3847,34 @@ namespace {
       ::noteIsolatedActorMember(decl, kindOfUsage(decl, context));
     }
 
+    /// Diagnose an access to local-only storage of a distributed actor, see
+    /// `VarDecl::isLocalOnlyDistributedActorStorage`, on a reference that is
+    /// not known to be local.
+    ///
+    /// \returns true if a diagnostic was emitted
+    bool diagnoseLocalOnlyStorageAccess(Expr *base, ValueDecl *decl,
+                                        SourceLoc loc) {
+      auto *var = dyn_cast<VarDecl>(decl);
+      if (!var || !var->isLocalOnlyDistributedActorStorage())
+        return false;
+
+      auto referencedActor = getIsolatedActor(base);
+      if (referencedActor.isKnownToBeLocal())
+        return false;
+
+      // Only a local instance runs its initializers and deinitializer
+      if (isSelfOfActorInitOrDeinit(referencedActor.actor))
+        return false;
+
+      auto *nominal = var->getDeclContext()->getSelfNominalTypeDecl();
+      ctx.Diags.diagnose(
+          loc, diag::distributed_actor_nonisolated_storage_remote_access, var,
+          nominal->getName());
+      ctx.Diags.diagnose(
+          loc, diag::distributed_actor_nonisolated_storage_remote_access_note);
+      return true;
+    }
+
     // Retrieve the nearest enclosing actor context.
     static NominalTypeDecl *getNearestEnclosingActorContext(
         const DeclContext *dc) {
@@ -3972,6 +4050,25 @@ namespace {
       SyncContext, // fail: a valid implicitly-async op, but in sync context
       NotDistributed, // fail: non-distributed declaration in distributed actor
     };
+
+    /// Determine whether a use of \p decl on \p base must go through the
+    /// distributed thunk even though \p decl is not isolated to its
+    /// distributed actor, e.g. a `@concurrent distributed func`.
+    ///
+    /// Such a function must still be invoked through its distributed thunk
+    /// when the actor may be remote, otherwise the function's body would run
+    /// locally on the remote actor's proxy.
+    bool isNonisolatedDistributedFuncOnPotentiallyRemoteActor(ValueDecl *decl,
+                                                              Expr *base) {
+      auto *func = dyn_cast_or_null<AbstractFunctionDecl>(decl);
+      if (!func || !func->isDistributed() || !func->hasAsync() || !base)
+        return false;
+
+      if (getActorIsolation(func).isActorIsolated())
+        return false;
+
+      return !getIsolatedActor(base).isKnownToBeLocal();
+    }
 
     /// Determine whether we can access the given declaration that is
     /// isolated to a distributed actor from a location that is potentially not
@@ -4258,6 +4355,23 @@ namespace {
           unsatisfiedIsolation = ActorIsolation::forNonisolatedConcurrent();
       }
 
+      // A distributed function that is not isolated to its distributed actor
+      // must still be called through its distributed thunk, which may throw,
+      // when the actor may be remote. Such a function is always 'async', so
+      // there is no implicit hop to record.
+      bool callsNonisolatedDistributedFunc = false;
+      if (auto *selfApply = dyn_cast<SelfApplyExpr>(
+              apply->getFn()->getValueProvidingExpr())) {
+        callsNonisolatedDistributedFunc =
+            isNonisolatedDistributedFuncOnPotentiallyRemoteActor(
+                calleeDecl, selfApply->getBase());
+      }
+      if (callsNonisolatedDistributedFunc) {
+        markNearestCallAsImplicitly(/*setAsync=*/std::nullopt,
+                                    /*setThrows=*/true,
+                                    /*setDistributedThunk=*/true);
+      }
+
       // If there was no unsatisfied actor isolation, we're done.
       if (!unsatisfiedIsolation)
         return false;
@@ -4362,8 +4476,11 @@ namespace {
         std::tie(setThrows, usesDistributedThunk) = *distributedAccess;
       }
 
-      // Mark as implicitly async/throws/distributed thunk as needed.
-      if (requiresAsync || setThrows || usesDistributedThunk) {
+      // Mark as implicitly async/throws/distributed thunk as needed. A call to
+      // a nonisolated distributed function was already marked above.
+      assert(!(callsNonisolatedDistributedFunc && requiresAsync));
+      if (!callsNonisolatedDistributedFunc &&
+          (requiresAsync || setThrows || usesDistributedThunk)) {
         markNearestCallAsImplicitly(
             unsatisfiedIsolation, setThrows, usesDistributedThunk);
       }
@@ -4668,6 +4785,21 @@ namespace {
         if (component.hasDeclRef()) {
           auto declRef = component.getDeclRef();
           auto decl = declRef.getDecl();
+
+          // A key path value can escape and be applied to a remote proxy,
+          // which has no storage for local-only distributed actor properties,
+          // so such key paths can't be formed, not even within the actor.
+          if (auto *var = dyn_cast<VarDecl>(decl)) {
+            if (var->isLocalOnlyDistributedActorStorage()) {
+              ctx.Diags.diagnose(
+                  component.getLoc(),
+                  diag::distributed_actor_nonisolated_storage_keypath, var,
+                  var->getDeclContext()->getSelfNominalTypeDecl()->getName());
+              diagnosed = true;
+              continue;
+            }
+          }
+
           auto isolation = getActorIsolationForReference(
               decl, getDeclContext());
           switch (isolation) {
@@ -4765,6 +4897,13 @@ namespace {
       checkIsolatedConformancesInContext(declRef, loc, getDeclContext(),
                                          RefineConformances{*this});
 
+      // Local-only storage of a distributed actor does not exist on a remote
+      // reference, so it may only be accessed on a known-local one. This is
+      // independent of isolation, and must be checked before the callee
+      // early return below, in case the property holds a function.
+      if (base && diagnoseLocalOnlyStorageAccess(base, decl, loc))
+        return true;
+
       // If this declaration is a callee from the enclosing application and not
       // a global VarDecl, it's already been checked via the call. VarDecls may
       // be isolated and store a function type with erased isolation, so the
@@ -4776,6 +4915,16 @@ namespace {
           if (!(isa<VarDecl>(decl) && cast<VarDecl>(decl)->isGlobalStorage()))
             return false;
         }
+      }
+
+      // A partial application of a nonisolated distributed function would
+      // bypass its distributed thunk, so the function can only be called
+      // directly on an actor that may be remote.
+      if (partialApply &&
+          isNonisolatedDistributedFuncOnPotentiallyRemoteActor(decl, base)) {
+        ctx.Diags.diagnose(loc, diag::distributed_actor_func_partial_apply,
+                           decl);
+        return true;
       }
 
       std::optional<ReferencedActor> isolatedActor;

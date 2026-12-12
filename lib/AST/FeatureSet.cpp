@@ -1027,6 +1027,26 @@ static bool usesFeatureObjCAttrAllowsCArrays(Decl *decl) {
   return usesFeatureIndirectly(decl, Feature::ObjCAttrAllowsCArrays);
 }
 
+static bool usesFeatureNonisolatedDistributedFunctions(Decl *decl) {
+  // Local-only 'nonisolated' stored properties of distributed actors
+  if (auto *var = dyn_cast<VarDecl>(decl))
+    return var->isLocalOnlyDistributedActorStorage();
+  if (auto *pbd = dyn_cast<PatternBindingDecl>(decl)) {
+    for (auto i : range(pbd->getNumPatternEntries()))
+      if (auto *anchorVar = pbd->getAnchoringVarDecl(i))
+        if (anchorVar->isLocalOnlyDistributedActorStorage())
+          return true;
+    return false;
+  }
+
+  auto *func = dyn_cast<AbstractFunctionDecl>(decl);
+  if (!func || !func->isDistributed())
+    return false;
+
+  auto *attr = func->getAttrs().getAttribute<NonisolatedAttr>();
+  return attr && !attr->isImplicit();
+}
+
 // ----------------------------------------------------------------------------
 // MARK: - FeatureSet
 // ----------------------------------------------------------------------------

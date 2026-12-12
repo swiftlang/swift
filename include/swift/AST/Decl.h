@@ -7193,6 +7193,21 @@ public:
   /// if so the implicit throwing and some isolation checks can be skipped.
   bool isKnownToBeLocal() const;
 
+  /// Is this the implicit 'self' of a 'nonisolated', 'nonisolated(nonsending)'
+  /// or '@concurrent' distributed function?
+  ///
+  /// Such a function body only ever runs on a local instance so the self
+  /// isKnownToBeLocal, but it is not isolated to the actor.
+  bool isSelfOfNonisolatedDistributedFunc() const;
+
+  /// Is this an explicitly 'nonisolated' (or 'nonisolated(unsafe)') stored
+  /// instance property of a distributed actor, other than the synthesized
+  /// special properties like 'id' and 'actorSystem'?
+  ///
+  /// The storage for such a property only exists on a local instance, so
+  /// every access must be on a reference that is known to be local.
+  bool isLocalOnlyDistributedActorStorage() const;
+
   /// Is this a stored property that will _not_ trigger any user-defined code
   /// upon any kind of access?
   bool isOrdinaryStoredProperty() const;

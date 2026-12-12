@@ -14,6 +14,8 @@
 # RUN: ln -s %t/destdir/swift-demangle %t/destdir/swift-api-digester
 # RUN: cp %t/swift-util.py %t/destdir/
 # RUN: chmod a+x %t/destdir/swift-util.py
+# RUN: cp %t/swift-util-wrapper %t/destdir/
+# RUN: chmod a+x %t/destdir/swift-util-wrapper
 # RUN: %swiftc_driver %t/dylib.swift -emit-library -o %t/destdir/libswiftDemangle.dylib
 # RUN: %swiftc_driver %t/dylib.swift -emit-library -static -o %t/destdir/libswiftASTSectionImporter.a 
 # Targets marked with INSTALL_WITH_SHARED are executable (e.g. compatibility libraries)
@@ -31,6 +33,7 @@
 # CHECK-LABEL: cpio
 # CHECK-DAG: swift-demangle
 # CHECK-DAG: swift-util.py
+# CHECK-DAG: swift-util-wrapper
 # CHECK-DAG: libswiftDemangle.dylib
 # CHECK-DAG: libswiftCompatibility51.a
 
@@ -62,11 +65,12 @@
 # CHECK-SKIPPED-NOT: libswiftASTSectionImporter.a
 
 # Ensure we don't extract symbols for static archives, symlinks
-# and Python scripts
+# and scripts, with or without a '.py' extension
 # CHECK-SKIPPED-LABEL: command": "dsymutil", "start"
 # CHECK-SKIPPED-NOT: dsymutil {{.*}}libswiftASTSectionImporter.a
 # CHECK-SKIPPED-NOT: dsymutil {{.*}}libswiftCompatibility51.a
 # CHECK-SKIPPED-NOT: dsymutil {{.*}}swift-util.py
+# CHECK-SKIPPED-NOT: dsymutil {{.*}}swift-util-wrapper
 # CHECK-SKIPPED-NOT: dsymutil {{.*}}swift-api-digester
 
 # Ensure we don't strip symlinks
@@ -91,3 +95,6 @@ func greet(person: String) -> String {
 }
 #--- swift-util.py
 print("hello")
+#--- swift-util-wrapper
+#!/bin/sh
+exec python3 "$(dirname "$0")/swift-util.py" "$@"

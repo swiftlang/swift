@@ -9656,7 +9656,61 @@ bool VarDecl::isAsyncLet() const {
 }
 
 bool VarDecl::isKnownToBeLocal() const {
-  return getAttrs().hasAttribute<KnownToBeLocalAttr>();
+  if (getAttrs().hasAttribute<KnownToBeLocalAttr>())
+    return true;
+
+  return isSelfOfNonisolatedDistributedFunc();
+}
+
+bool VarDecl::isSelfOfNonisolatedDistributedFunc() const {
+  const VarDecl *selfDecl = nullptr;
+  if (auto *param = dyn_cast<ParamDecl>(this);
+      param && param->isSelfParameter()) {
+    selfDecl = this;
+  } else if (isSelfParamCapture()) {
+    // A `[self]` capture list entry, find the 'self' that it captures
+    for (auto *dc = getDeclContext(); dc; dc = dc->getParent()) {
+      if (auto *func = dyn_cast<AbstractFunctionDecl>(dc)) {
+        if ((selfDecl = func->getImplicitSelfDecl()))
+          break;
+      }
+    }
+  }
+  if (!selfDecl)
+    return false;
+
+  auto *func = dyn_cast<AbstractFunctionDecl>(selfDecl->getDeclContext());
+  if (!func || !func->isDistributed())
+    return false;
+
+  // `@concurrent distributed func` exists without the feature, but its `self`
+  // only becomes known to be local with it, so that existing `try await`
+  // calls on `self` in such bodies don't start to warn
+  if (!getASTContext().LangOpts.hasFeature(
+          Feature::NonisolatedDistributedFunctions))
+    return false;
+
+  // Check the attributes directly rather than the computed isolation, to
+  // avoid request cycles
+  if (auto *nonisolated = func->getAttrs().getAttribute<NonisolatedAttr>())
+    return !nonisolated->isUnsafe();
+
+  return func->getAttrs().hasAttribute<ConcurrentAttr>();
+}
+
+bool VarDecl::isLocalOnlyDistributedActorStorage() const {
+  if (isStatic() || !hasStorage())
+    return false;
+
+  auto *nominal = getDeclContext()->getSelfNominalTypeDecl();
+  if (!nominal || !nominal->isDistributedActor())
+    return false;
+
+  if (isSpecialDistributedActorProperty())
+    return false;
+
+  auto *nonisolated = getAttrs().getAttribute<NonisolatedAttr>();
+  return nonisolated && !nonisolated->isNonSending();
 }
 
 bool VarDecl::isOrdinaryStoredProperty() const {

@@ -160,9 +160,6 @@ public final class FakeNonsendingRoundtripActorSystem: DistributedActorSystem, @
     .init()
   }
 
-  private var remoteCallResult: Any? = nil
-  private var remoteCallError: Error? = nil
-
   nonisolated(nonsending)
   public func remoteCall<Act, Err, Res>(
     on actor: Act,
@@ -185,13 +182,17 @@ public final class FakeNonsendingRoundtripActorSystem: DistributedActorSystem, @
       fatalError("Attempted to call mock 'roundtrip' on: \(actor.id) without active actor")
     }
 
-    func doIt<A: DistributedActor>(active: A) async throws -> Res {
+    // Must not hop off the caller's isolation before 'executeDistributedTarget',
+    // which passes that isolation on to 'nonisolated(nonsending)' targets.
+    nonisolated(nonsending) func doIt<A: DistributedActor>(active: A) async throws -> Res {
+      // Each call keeps its own reply, so concurrent calls don't see each other's.
+      let reply = RoundtripReply()
       let resultHandler = FakeRoundtripResultHandler { value in
-        self.remoteCallResult = value
-        self.remoteCallError = nil
+        reply.value = value
+        reply.error = nil
       } onError: { error in
-        self.remoteCallResult = nil
-        self.remoteCallError = error
+        reply.value = nil
+        reply.error = error
       }
 
       var decoder = invocation.makeDecoder()
@@ -204,10 +205,10 @@ public final class FakeNonsendingRoundtripActorSystem: DistributedActorSystem, @
         handler: resultHandler
       )
 
-      switch (remoteCallResult, remoteCallError) {
+      switch (reply.value, reply.error) {
       case (.some(let value), nil):
         print("  << remoteCall return: \(value)")
-        return remoteCallResult! as! Res
+        return reply.value! as! Res
       case (nil, .some(let error)):
         print("  << remoteCall throw: \(error)")
         throw error
@@ -238,13 +239,17 @@ public final class FakeNonsendingRoundtripActorSystem: DistributedActorSystem, @
       fatalError("Attempted to call mock 'roundtrip' on: \(actor.id) without active actor")
     }
 
-    func doIt<A: DistributedActor>(active: A) async throws {
+    // Must not hop off the caller's isolation before 'executeDistributedTarget',
+    // which passes that isolation on to 'nonisolated(nonsending)' targets.
+    nonisolated(nonsending) func doIt<A: DistributedActor>(active: A) async throws {
+      // Each call keeps its own reply, so concurrent calls don't see each other's.
+      let reply = RoundtripReply()
       let resultHandler = FakeRoundtripResultHandler { value in
-        self.remoteCallResult = value
-        self.remoteCallError = nil
+        reply.value = value
+        reply.error = nil
       } onError: { error in
-        self.remoteCallResult = nil
-        self.remoteCallError = error
+        reply.value = nil
+        reply.error = error
       }
 
       var decoder = invocation.makeDecoder()
@@ -257,7 +262,7 @@ public final class FakeNonsendingRoundtripActorSystem: DistributedActorSystem, @
         handler: resultHandler
       )
 
-      switch (remoteCallResult, remoteCallError) {
+      switch (reply.value, reply.error) {
       case (.some, nil):
         return
       case (nil, .some(let error)):
@@ -269,4 +274,10 @@ public final class FakeNonsendingRoundtripActorSystem: DistributedActorSystem, @
     }
     try await _openExistential(targetActor, do: doIt)
   }
+}
+
+/// The reply to one round-tripped call, filled in by its result handler.
+private final class RoundtripReply: @unchecked Sendable {
+  var value: Any? = nil
+  var error: (any Error)? = nil
 }

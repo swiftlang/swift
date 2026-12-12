@@ -19,6 +19,13 @@
 // RUN: %target-swift-frontend -typecheck -module-name Client \
 // RUN:     %t/Client.swift -I%t
 
+/// Nonisolated distributed funcs are guarded by their feature.
+// RUN: %if swift_feature_NonisolatedDistributedFunctions %{ %empty-directory(%t/nonisolated) %}
+// RUN: %if swift_feature_NonisolatedDistributedFunctions %{ %target-swift-frontend -emit-module -module-name Library -swift-version 5 -enable-library-evolution -enable-experimental-feature NonisolatedDistributedFunctions -D NONISOLATED_DISTRIBUTED_FUNCTIONS -o %t/nonisolated/Library.swiftmodule -emit-module-interface-path %t/nonisolated/Library.swiftinterface %t/Library.swift %}
+// RUN: %if swift_feature_NonisolatedDistributedFunctions %{ %FileCheck %s --check-prefix=NONISOLATED < %t/nonisolated/Library.swiftinterface %}
+// RUN: %if swift_feature_NonisolatedDistributedFunctions %{ rm %t/nonisolated/Library.swiftmodule %}
+// RUN: %if swift_feature_NonisolatedDistributedFunctions %{ %target-swift-frontend -typecheck -module-name Client -swift-version 5 -D NONISOLATED_DISTRIBUTED_FUNCTIONS %t/Client.swift -I%t/nonisolated %}
+
 // REQUIRES: distributed
 
 //--- Library.swift
@@ -76,6 +83,33 @@ public distributed actor DAG<ActorSystem> where ActorSystem: DistributedActorSys
 // CHECK:     @available(macOS 13.0, iOS 16.0, watchOS 9.0, tvOS 16.0, *)
 // CHECK-NEXT:extension Library::DA : Swift::Decodable {}
 
+#if NONISOLATED_DISTRIBUTED_FUNCTIONS
+// NONISOLATED:      distributed public actor Stateless {
+@available(SwiftStdlib 6.0, *)
+public distributed actor Stateless {
+  public typealias ActorSystem = LocalTestingDistributedActorSystem
+
+  // NONISOLATED:      #if compiler(>=5.3) && $AsyncExecutionBehaviorAttributes && $NonisolatedDistributedFunctions
+  // NONISOLATED-NEXT: nonisolated(nonsending) distributed public func echo(_ message: Swift::String) async -> Swift::String
+  // NONISOLATED-NEXT: #endif
+  nonisolated(nonsending) public distributed func echo(_ message: String) async -> String { message }
+
+  // NONISOLATED:      #if compiler(>=5.3) && $NonisolatedDistributedFunctions
+  // NONISOLATED-NEXT: nonisolated distributed public func plainEcho(_ message: Swift::String) async -> Swift::String
+  // NONISOLATED-NEXT: #endif
+  nonisolated public distributed func plainEcho(_ message: String) async -> String { message }
+}
+
+// NONISOLATED:      public protocol StatelessProtocol : Distributed::DistributedActor {
+// NONISOLATED:      #if compiler(>=5.3) && $AsyncExecutionBehaviorAttributes && $NonisolatedDistributedFunctions
+// NONISOLATED-NEXT: nonisolated(nonsending) distributed func echo(_ message: Swift::String) async -> Swift::String
+// NONISOLATED-NEXT: #endif
+@available(SwiftStdlib 6.0, *)
+public protocol StatelessProtocol: DistributedActor {
+  nonisolated(nonsending) distributed func echo(_ message: String) async -> String
+}
+#endif
+
 //--- Client.swift
 
 import Distributed
@@ -89,3 +123,12 @@ func main() {
   let dag: DAG<LocalTestingDistributedActorSystem>? = nil
   _ = dag
 }
+
+#if NONISOLATED_DISTRIBUTED_FUNCTIONS
+@available(SwiftStdlib 6.0, *)
+func callNonisolated(_ s: Stateless, _ p: some StatelessProtocol) async throws {
+  _ = try await s.echo("hi")
+  _ = try await s.plainEcho("hi")
+  _ = try await p.echo("hi")
+}
+#endif
