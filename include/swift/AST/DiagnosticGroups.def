@@ -86,6 +86,7 @@ GROUP(MutableGlobalVariable,none,"mutable-global-variable")
 GROUP(MutableNonEscapingFunction,none,"mutable-nonescaping-function")
 GROUP(NominalTypes,none,"nominal-types")
 GROUP(NonisolatedNonsendingByDefault,none,"nonisolated-nonsending-by-default")
+GROUP(NonUniqueTypeMetadata,none,"nonunique-type-metadata")
 GROUP(NoUsage,none,"no-usage")
 GROUP(OpaqueTypeInference,none,"opaque-type-inference")
 GROUP(OSLog,none,"oslog")
@@ -134,6 +135,7 @@ GROUP(StrictExhaustiveSwitches,DefaultIgnoreWarnings,"strict-exhaustive-switches
 
 GROUP_LINK(PerformanceHints,ExistentialType)
 GROUP_LINK(PerformanceHints,HeapAllocation)
+GROUP_LINK(PerformanceHints,NonUniqueTypeMetadata)
 GROUP_LINK(PerformanceHints,ReturnTypeImplicitCopy)
 GROUP_LINK(PerformanceHints,UntypedThrows)
 

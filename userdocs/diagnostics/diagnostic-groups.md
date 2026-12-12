@@ -39,6 +39,7 @@ Or upgrade all warnings except deprecated declaration to errors:
 - <doc:preconcurrency-import>
 - <doc:foreign-reference-type>
 - <doc:heap-allocation>
+- <doc:nonunique-type-metadata>
 - <doc:return-type-implicit-copy>
 - <doc:implicit-force-unwrap>
 - <doc:implicit-strong-capture>
@@ -99,6 +100,7 @@ Or upgrade all warnings except deprecated declaration to errors:
 - <doc:foreign-reference-type>
 - <doc:getting-non-sendable-values-out-of-actors>
 - <doc:heap-allocation>
+- <doc:nonunique-type-metadata>
 - <doc:return-type-implicit-copy>
 - <doc:implicit-force-unwrap>
 - <doc:implicit-strong-capture>

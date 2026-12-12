@@ -21,7 +21,7 @@
 import Swift
 
 // CHECK: define swiftcc ptr @"$e16typed_allocation7MyClassC1x1yACSi_SitcfC"(i64 [[P0:%.*]], i64 [[P1:%.*]], ptr swiftself [[PSELF:%.*]])
-// CHECK:   call noalias ptr @swift_allocObjectTyped(ptr getelementptr inbounds (%swift.embedded_existential_type, ptr @"$e16typed_allocation7MyClassCMf", i32 0, i32 1), i64 {{.*}}, i64 {{.*}}, i64 [[MYCLASS_TYPEID:.*]])
+// CHECK:   call noalias ptr @swift_allocObjectTyped(ptr getelementptr inbounds (%swift.embedded_existential_type, ptr @"$e16typed_allocation7MyClassCMf", i32 0, i32 2), i64 {{.*}}, i64 {{.*}}, i64 [[MYCLASS_TYPEID:.*]])
 // CHECK:   ret ptr {{%.*}}
 // CHECK: }
 //
@@ -39,7 +39,7 @@ public class MyClass {
 }
 
 // CHECK-LABEL: define swiftcc ptr @"$e16typed_allocation12MyOtherClassC1x1yACSi_AA0cE0CtcfC"(i64 %0, ptr %1, ptr swiftself %2)
-// CHECK:   call noalias ptr @swift_allocObjectTyped(ptr getelementptr inbounds (%swift.embedded_existential_type, ptr @"$e16typed_allocation12MyOtherClassCMf", i32 0, i32 1), i64 32, i64 7, i64 [[MYOTHERCLASS_TYPEID:.*]])
+// CHECK:   call noalias ptr @swift_allocObjectTyped(ptr getelementptr inbounds (%swift.embedded_existential_type, ptr @"$e16typed_allocation12MyOtherClassCMf", i32 0, i32 2), i64 32, i64 7, i64 [[MYOTHERCLASS_TYPEID:.*]])
 // CHECK:   ret ptr {{%.*}}
 // CHECK: }
 //

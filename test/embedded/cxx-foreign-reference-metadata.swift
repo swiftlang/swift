@@ -42,9 +42,9 @@ public func derivedAssocMetatype() -> Any.Type {
 public func derivedMetatype() -> Any.Type { DerivedRef.self }
 
 // CHECK: @"$eSo10DerivedRefVWV" = linkonce_odr hidden constant %swift.vwtable
-// CHECK: @"$eSo10DerivedRefVMf" = linkonce_odr hidden constant <{ ptr, i64 }> <{ ptr @"$eSo10DerivedRefVWV{{(\.ptrauth)?}}", i64 516 }>
+// CHECK: @"$eSo10DerivedRefVMf" = linkonce_odr hidden constant <{ ptr, ptr, i64 }> <{ ptr {{@[^,]*}}, ptr @"$eSo10DerivedRefVWV{{(\.ptrauth)?}}", i64 516 }>
 // CHECK: @"$eSo7BaseRefVWV" = linkonce_odr hidden constant %swift.vwtable
-// CHECK: @"$eSo7BaseRefVMf" = linkonce_odr hidden constant <{ ptr, i64 }> <{ ptr @"$eSo7BaseRefVWV{{(\.ptrauth)?}}", i64 516 }>
+// CHECK: @"$eSo7BaseRefVMf" = linkonce_odr hidden constant <{ ptr, ptr, i64 }> <{ ptr {{@[^,]*}}, ptr @"$eSo7BaseRefVWV{{(\.ptrauth)?}}", i64 516 }>
 
 // The value witnesses retain and release the object with the C++ functions.
 // CHECK-LABEL: define linkonce_odr hidden void @"$eSo10DerivedRefVwxx"(

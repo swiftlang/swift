@@ -172,6 +172,45 @@ llvm::Value *irgen::emitCheckedCast(IRGenFunction &IGF,
   return call;
 }
 
+llvm::Value *irgen::emitIsSameTypeMetadata(IRGenFunction &IGF, llvm::Value *lhs,
+                                           llvm::Value *rhs, CanType lhsType,
+                                           CanType rhsType) {
+  auto &IGM = IGF.IGM;
+  lhs = IGF.Builder.CreateBitCast(lhs, IGM.TypeMetadataPtrTy);
+  rhs = IGF.Builder.CreateBitCast(rhs, IGM.TypeMetadataPtrTy);
+  llvm::Value *isSamePointer = IGF.Builder.CreateICmpEQ(lhs, rhs);
+
+  if (!IGM.isEmbeddedWithExistentials())
+    return isSamePointer;
+
+  // Unique metadata is never equal to any other copy, so pointer equality is
+  // sufficient if either side is known to be unique.
+  auto isKnownUnique = [&](CanType type) {
+    return type && !type->hasArchetype() && !type->hasTypeParameter() &&
+           IGM.hasUniqueEmbeddedMetadata(type);
+  };
+  if (isKnownUnique(lhsType) || isKnownUnique(rhsType))
+    return isSamePointer;
+
+  // Otherwise compare names if the pointers differ.
+  auto *entryBB = IGF.Builder.GetInsertBlock();
+  auto *slowBB = IGF.createBasicBlock("metadata-name-compare");
+  auto *contBB = IGF.createBasicBlock("metadata-compare-cont");
+  IGF.Builder.CreateCondBr(isSamePointer, contBB, slowBB);
+
+  IGF.Builder.emitBlock(slowBB);
+  auto *call = IGF.Builder.CreateCall(
+      IGM.getIsSameTypeMetadataFunctionPointer(), {lhs, rhs});
+  call->setDoesNotThrow();
+  IGF.Builder.CreateBr(contBB);
+
+  IGF.Builder.emitBlock(contBB);
+  auto *phi = IGF.Builder.CreatePHI(IGM.Int1Ty, 2);
+  phi->addIncoming(llvm::ConstantInt::getTrue(IGM.getLLVMContext()), entryBB);
+  phi->addIncoming(call, slowBB);
+  return phi;
+}
+
 FailableCastResult irgen::emitClassIdenticalCast(IRGenFunction &IGF,
                                                  llvm::Value *from,
                                                  SILType fromType,
@@ -214,9 +253,9 @@ FailableCastResult irgen::emitClassIdenticalCast(IRGenFunction &IGF,
   llvm::Value *objectMetadata = isMetatype ? from :
     emitHeapMetadataRefForHeapObject(IGF, from, fromType);
 
-  objectMetadata = IGF.Builder.CreateBitCast(objectMetadata,
-                                             targetMetadata->getType());
-  llvm::Value *cond = IGF.Builder.CreateICmpEQ(objectMetadata, targetMetadata);
+  llvm::Value *cond =
+      emitIsSameTypeMetadata(IGF, objectMetadata, targetMetadata,
+                             /*lhsType=*/CanType(), toType.getASTType());
   return {cond, from};
 }
 
@@ -1294,16 +1333,16 @@ llvm::Value *irgen::emitFastClassCastIfPossible(
         IGF.emitGenericTypeMetadataAccessFunctionCall(accessor, {}, request);
     destMetadata = response.getMetadata();
   }
-  llvm::Value *lhs = IGF.Builder.CreateBitCast(destMetadata, IGF.IGM.Int8PtrTy);
-    
   // Load the isa pointer.
   llvm::Value *objMetadata = emitHeapMetadataRefForHeapObject(IGF, instance,
       sourceFormalType, /*suppress cast*/ true);
-  llvm::Value *rhs = IGF.Builder.CreateBitCast(objMetadata, IGF.IGM.Int8PtrTy);
-  
+
   // return isa_ptr == metadata_ptr ? instance : nullptr
-  llvm::Value *isNotEqual = IGF.Builder.CreateCmp(llvm::CmpInst::Predicate::ICMP_NE,
-                                              lhs, rhs);
+  llvm::Value *isNotEqual =
+      IGF.IGM.isEmbeddedWithExistentials()
+          ? IGF.Builder.CreateNot(emitIsSameTypeMetadata(
+                IGF, destMetadata, objMetadata, targetFormalType))
+          : IGF.Builder.CreateICmpNE(destMetadata, objMetadata);
   if (mode == CheckedCastMode::Unconditional) {
     IGF.emitConditionalTrap(isNotEqual, "Unconditional cast failed");
     return instance;

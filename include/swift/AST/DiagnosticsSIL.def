@@ -427,10 +427,11 @@ GROUPED_WARNING(perf_hint_keypath_captures_values,HeapAllocation,none,
       (unsigned))
 GROUPED_ERROR(embedded_swift_dynamic_cast,EmbeddedRestrictions,none,
       "cannot do dynamic casting in embedded Swift", ())
-GROUPED_WARNING(embedded_swift_cast_to_nonunique_type,EmbeddedRestrictions,none,
-      "casting to %0 across a module boundary in embedded Swift may fail at "
-      "runtime because its type metadata is not unique; mark %0 with "
-      "'@export(interface)' in its defining module", (Type))
+GROUPED_WARNING(perf_hint_cast_to_nonunique_type,NonUniqueTypeMetadata,none,
+      "casting to %0 may compare type names at runtime because its type "
+      "metadata is not unique in embedded Swift; mark %0 with "
+      "'@export(interface)' in its defining module to compare by address",
+      (Type))
 GROUPED_ERROR(embedded_call_generic_function,EmbeddedRestrictions,none,
       "cannot specialize generic function or default protocol method in this context", ())
 GROUPED_ERROR(embedded_call_generic_function_with_dynamic_self,EmbeddedRestrictions,none,

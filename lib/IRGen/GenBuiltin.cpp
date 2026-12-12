@@ -184,6 +184,24 @@ static bool emitLLVMIRIntrinsicCall(IRGenFunction &IGF, Identifier FnID,
 }
 
 /// emitBuiltinCall - Emit a call to a builtin function.
+/// If the metatype value \p metatype statically refers to the metadata of a
+/// single type, return that type.
+static CanType getStaticMetatypeInstanceType(SILValue metatype) {
+  while (auto *iemi = dyn_cast<InitExistentialMetatypeInst>(metatype))
+    metatype = iemi->getOperand();
+
+  auto metatypeTy = metatype->getType().getAs<MetatypeType>();
+  if (!metatypeTy)
+    return CanType();
+
+  // A class metatype can also refer to a subclass.
+  auto instanceTy = metatypeTy.getInstanceType();
+  if (instanceTy->mayHaveSuperclass() && !isa<MetatypeInst>(metatype))
+    return CanType();
+
+  return instanceTy;
+}
+
 void irgen::emitBuiltinCall(IRGenFunction &IGF, const BuiltinInfo &Builtin,
                             BuiltinInst *Inst, ArrayRef<SILType> argTypes,
                             Explosion &args, Explosion &out) {
@@ -1628,12 +1646,10 @@ void irgen::emitBuiltinCall(IRGenFunction &IGF, const BuiltinInfo &Builtin,
     auto metatypeLHS = args.claimNext();
     auto metatypeRHS = args.claimNext();
     (void)args.claimAll();
-    llvm::Value *metatypeLHSCasted =
-        IGF.Builder.CreateBitCast(metatypeLHS, IGF.IGM.Int8PtrTy);
-    llvm::Value *metatypeRHSCasted =
-        IGF.Builder.CreateBitCast(metatypeRHS, IGF.IGM.Int8PtrTy);
-
-    out.add(IGF.Builder.CreateICmpEQ(metatypeLHSCasted, metatypeRHSCasted));
+    out.add(emitIsSameTypeMetadata(
+        IGF, metatypeLHS, metatypeRHS,
+        getStaticMetatypeInstanceType(Inst->getArguments()[0]),
+        getStaticMetatypeInstanceType(Inst->getArguments()[1])));
     return;
   }
 

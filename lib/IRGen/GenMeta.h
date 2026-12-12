@@ -222,11 +222,13 @@ namespace irgen {
       // and the value witness table.
       Class = 3,
 
-      // In Embedded with existentials all metadata is a record with a value
-      // witness prepended.
+      // In Embedded Swift all type metadata is a record with a header
+      // prepended:
+      //   -2: mangled type name, or null if the metadata is unique
+      //       (see IRGenModule::getAddrOfEmbeddedMetadataTypeName)
       //   -1: vwt
-      //    0: metadata flags (unused)
-      EmbeddedWithExistentials = 1,
+      //    0: metadata flags (value types) or superclass (classes)
+      EmbeddedWithExistentials = 2,
       
       // Struct and enum metadata have one word of head-allocated data:
       // the value witness table.
