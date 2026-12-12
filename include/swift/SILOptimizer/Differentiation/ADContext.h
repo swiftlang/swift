@@ -49,6 +49,9 @@ struct NestedApplyInfo {
   /// The differentiation config that is used to differentiate this `apply`
   /// instruction.
   AutoDiffConfig config;
+  /// The differentiation config that corresponding VJP uses.
+  AutoDiffConfig vjpConfig;
+
   /// The original pullback type before reabstraction. `None` if the pullback
   /// type is not reabstracted.
   std::optional<CanSILFunctionType> originalPullbackType;
