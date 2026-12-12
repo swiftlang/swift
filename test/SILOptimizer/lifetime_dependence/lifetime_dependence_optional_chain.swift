@@ -379,6 +379,11 @@ func mutateBase(_ b: inout Base?) -> Int { 0 }
 func escapableResultArgumentMutation(_ b: inout Base?) -> Bool? {
   b?.makeView(mutateBase(&b)).isEmpty
 }
+
+// The wrapped value of a forced chain is copied.
+func forcedChainArgumentMutation(_ b: inout Base?) {
+  f((b?.makeView(mutateBase(&b)))!)
+}
 #endif
 
 func copyStep(_ b: Base?) {

@@ -2594,12 +2594,9 @@ SILGenFunction::tryEmitAddressableParameterAsAddress(ArgumentSource &&arg,
   // Borrow the base of an optional chain in place, and branch out of the chain
   // when the optional is nil.
   if (auto *bind = dyn_cast<BindOptionalExpr>(expr)) {
-    if (takesByValue && !bind->getType()->isNoncopyable()) {
-      return notAddressable();
-    }
     assert(bind->getDepth() < BindOptionalFailureDests.size());
     auto failureDepth = BindOptionalFailureDests.size() - bind->getDepth() - 1;
-    if (BindOptionalChainResultEscapable[failureDepth] &&
+    if ((takesByValue || BindOptionalChainCopiesBase[failureDepth]) &&
         !bind->getType()->isNoncopyable()) {
       return notAddressable();
     }

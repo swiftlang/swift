@@ -6892,19 +6892,19 @@ namespace {
 #endif
   public:
     RestoreOptionalFailureDest(SILGenFunction &SGF, JumpDest &&dest,
-                               Type chainType)
+                               bool copiesBase)
       : SGF(SGF)
 #ifndef NDEBUG
       , Depth(SGF.BindOptionalFailureDests.size())
 #endif
     {
       SGF.BindOptionalFailureDests.push_back(std::move(dest));
-      SGF.BindOptionalChainResultEscapable.push_back(chainType->isEscapable());
+      SGF.BindOptionalChainCopiesBase.push_back(copiesBase);
     }
     ~RestoreOptionalFailureDest() {
       assert(SGF.BindOptionalFailureDests.size() == Depth + 1);
       SGF.BindOptionalFailureDests.pop_back();
-      SGF.BindOptionalChainResultEscapable.pop_back();
+      SGF.BindOptionalChainCopiesBase.pop_back();
     }
   };
 } // end anonymous namespace
@@ -7023,7 +7023,7 @@ void SILGenFunction::emitOptionalEvaluation(SILLocation loc, Type optType,
   RestoreOptionalFailureDest
     restoreFailureDest(*this, JumpDest(failureBB, Cleanups.getCleanupsDepth(),
                                        CleanupLocation(loc)),
-                       optType);
+                       optType->isEscapable());
 
   generateNormalResults(results, SGFContext(normalInit.get()));
   assert(results.size() >= 1 && "didn't include a normal result");
@@ -7219,7 +7219,7 @@ RValue RValueEmitter::emitForceValue(ForceValueExpr *loc, Expr *E,
                              cleanupLoc);
     }
     RestoreOptionalFailureDest restoreFailureDest(SGF, std::move(failureDest),
-                                                  eval->getType());
+                                                  /*copiesBase=*/true);
     RValue result = emitForceValue(loc, eval->getSubExpr(),
                                    numOptionalEvaluations + 1, C);
 

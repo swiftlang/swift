@@ -446,9 +446,9 @@ public:
   /// BindOptionalExpr is a missing value.
   SmallVector<JumpDest, 2> BindOptionalFailureDests;
 
-  /// For each entry of BindOptionalFailureDests, whether the result of its
-  /// optional chain is Escapable.
-  SmallVector<bool, 2> BindOptionalChainResultEscapable;
+  /// For each entry of BindOptionalFailureDests, whether its BindOptionalExprs
+  /// copy the wrapped value.
+  SmallVector<bool, 2> BindOptionalChainCopiesBase;
 
   /// The cleanup depth and epilog BB for "return" statements.
   JumpDest ReturnDest = JumpDest::invalid();

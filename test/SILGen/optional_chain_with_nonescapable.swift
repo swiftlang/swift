@@ -73,6 +73,8 @@ struct NoAddr {
 
 func f(_ s: View?) {}
 
+func g(_ s: View) {}
+
 // The wrapped value of a chain with an Escapable result is copied.
 //
 // CHECK-LABEL: sil hidden [ossa] @$s4test8consumed{{.*}} : $@convention(thin) (@guaranteed Optional<Base>) -> Optional<Bool> {
@@ -84,6 +86,37 @@ func f(_ s: View?) {}
 // CHECK-LABEL: } // end sil function '$s4test8consumed{{.*}}'
 func consumed(_ b: Base?) -> Bool? {
   b?.view.isEmpty
+}
+
+// The wrapped value of a forced chain is copied.
+//
+// CHECK-LABEL: sil hidden [ossa] @$s4test11forcedChain{{.*}} : $@convention(thin) (@guaranteed Optional<Base>) -> () {
+// CHECK:         [[COPY:%.*]] = copy_value %0
+// CHECK:         switch_enum [[COPY]]
+// CHECK-NOT:     unchecked_inplace_enum_data_addr
+// CHECK:         [[BORROW:%.*]] = store_borrow
+// CHECK:         apply {{%.*}}([[BORROW]]) : $@convention(method) (@in_guaranteed Base) -> @lifetime(borrow address_for_deps 0) @owned View
+// CHECK-LABEL: } // end sil function '$s4test11forcedChain{{.*}}'
+func forcedChain(_ b: Base?) {
+  g((b?.view)!)
+}
+
+struct Table {
+  var base: UnsafePointer<Base?>
+
+  subscript(i: Int) -> Base? {
+    unsafeAddress { base + i }
+  }
+}
+
+func index() -> Int { 0 }
+
+// CHECK-LABEL: sil hidden [ossa] @$s4test15forcedSubscript{{.*}} : $@convention(thin) (Table) -> () {
+// CHECK:         function_ref @$s4test5indexSiyF
+// CHECK-NOT:     function_ref @$s4test5indexSiyF
+// CHECK-LABEL: } // end sil function '$s4test15forcedSubscript{{.*}}'
+func forcedSubscript(_ t: Table) {
+  g((t[index()]?.view)!)
 }
 
 // A method call borrows the optional in place.
