@@ -3116,6 +3116,18 @@ function grep_that_allows_no_matches() {
     grep "$@" || test $? = 1
 }
 
+function filter_out_scripts() {
+    # Drop the paths of scripts (files starting with '#!'), which are not
+    # object files, so tools like dsymutil can't process them.
+    { set +x; } 2>/dev/null
+    local path
+    while IFS= read -r path; do
+        if [[ "$(head -c 2 "${path}")" != "#!" ]]; then
+            echo "${path}"
+        fi
+    done
+}
+
 function filter_paths() {
     if [[ -n "$1" ]]; then
         local -a filters
@@ -3182,12 +3194,15 @@ for host in "${ALL_HOSTS[@]}"; do
 
             # Run dsymutil on executables and shared libraries.
             #
-            # Exclude shell scripts and static archives.
+            # Exclude scripts and static archives. Not every script has a
+            # '.py' extension (e.g. LLDB's 'crashlog' shell wrapper), so also
+            # check for a '#!' line.
             # Tweak carefully the amount of parallelism -- dsymutil can be memory intensive and
             # as such too many instance can exhaust the memory and slow down/panic the machine
             printJSONStartTimestamp dsymutil
             (cd "${host_symroot}" &&
              find ./"${CURRENT_PREFIX}" -perm -0111 -type f -not -name "*.a" -not -name "*.py" -print | \
+               filter_out_scripts | \
                xargs -t -n 1 -P ${DSYMUTIL_JOBS} ${dsymutil_path} --verify-dwarf=none ${EXTRA_DSYMUTIL_ARGS[@]})
             printJSONEndTimestamp dsymutil
 
