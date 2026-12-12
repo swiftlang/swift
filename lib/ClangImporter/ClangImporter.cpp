@@ -7635,6 +7635,10 @@ static ValueDecl *cloneBaseMemberDecl(ClangImporter::Implementation &Impl,
   }
 
   if (auto var = dyn_cast<VarDecl>(decl)) {
+    // If the type of the base failed to import, bail.
+    if (var->isInvalid())
+      return nullptr;
+
     auto oldContext = var->getDeclContext();
     auto oldTypeDecl = oldContext->getSelfNominalTypeDecl();
     // FIXME: this is a workaround for rdar://128013193
