@@ -480,7 +480,11 @@ public protocol AddressDefUseWalker {
   /// but for which the requested `path` does not allow the walk to continue.
   mutating func unmatchedPath(address: Operand, path: Path) -> WalkResult
 
+  /// `typeUse` is called from `walkDownUses` when it encounters a type-
+  /// dependent operand.
   mutating func typeUse(typeDependentOperand: Operand, path: Path) -> WalkResult
+  
+  mutating func dropDeinitUse(address: Operand, path: Path) -> WalkResult
 }
 
 extension AddressDefUseWalker {
@@ -493,6 +497,10 @@ extension AddressDefUseWalker {
   }
   
   public mutating func typeUse(typeDependentOperand: Operand, path: Path) -> WalkResult {
+    return .continueWalk
+  }
+  
+  public mutating func dropDeinitUse(address: Operand, path: Path) -> WalkResult {
     return .continueWalk
   }
 
@@ -546,11 +554,15 @@ extension AddressDefUseWalker {
         }
       }
       return unmatchedPath(address: operand, path: path)
+    case is DropDeinitInst:
+      if dropDeinitUse(address: operand, path: path) == .abortWalk {
+        return .abortWalk
+      }
+      return walkDownUses(ofAddress: instruction as! SingleValueInstruction, path: path)
     case is MarkUninitializedInst,
          is MoveOnlyWrapperToCopyableAddrInst,
          is CopyableToMoveOnlyWrapperAddrInst,
-         is MarkUnresolvedNonCopyableValueInst,
-         is DropDeinitInst:
+         is MarkUnresolvedNonCopyableValueInst:
       return walkDownUses(ofAddress: instruction as! SingleValueInstruction, path: path)
     case let ba as BeginAccessInst:
       // Don't treat `end_access` as leaf-use. Just ignore it.

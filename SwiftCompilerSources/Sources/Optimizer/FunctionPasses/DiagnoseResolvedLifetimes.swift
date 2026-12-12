@@ -64,6 +64,7 @@ private func diagnoseLifetimeViolations(_ function: Function, _ context: Functio
   var diagnoser = Diagnoser(function, markers, context)
   diagnoser.diagnoseUsesBeforeInit(markers)
   diagnoser.diagnoseLetReinits(markers)
+  diagnoser.diagnosePartiallyInitializedDeinits(markers)
   diagnoser.diagnoseUsesAfterConsume()
   diagnoser.diagnoseBorrowedConsumes(borrowedConsumes)
 
@@ -1029,6 +1030,25 @@ private struct Diagnoser {
     }
   }
 
+  //===--------------------------------------------------------------------===//
+  // `deinit` of partially-initialized values
+  //===--------------------------------------------------------------------===//
+
+  /// Diagnoses the `letReinit` markers.
+  mutating func diagnosePartiallyInitializedDeinits(_ markers: [LifetimeResolutionMarker]) {
+    // TODO: proper diagnostic
+    for case .partiallyInitializedDeinit(let marker) in markers {
+      let address = marker.operand.value
+      guard let storage = storage(backing: address) else {
+        diagnostics.diagnose(.definite_init_bug_unknown_storage, at: marker.location)
+        continue
+      }
+      let path = address.projectionPathFromRoot
+      
+      diagnostics.diagnose(.partially_initialized_deinit, storage.name(of: path), at: marker.location)
+    }
+  }
+  
   //===--------------------------------------------------------------------===//
   //                            Use after consume
   //===--------------------------------------------------------------------===//
