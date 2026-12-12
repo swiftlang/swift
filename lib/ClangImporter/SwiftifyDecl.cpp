@@ -2049,6 +2049,9 @@ synthesizeExpectedSafeFFImplDecl(ClangImporter::Implementation &Impl,
       importedFD->getResultInterfaceType(), dc);
   decl->setImplicitlyUnwrappedOptional(
       importedFD->isImplicitlyUnwrappedOptional());
+  // A method that is not const.
+  if (importedFD->isMutating())
+    decl->setSelfAccessKind(SelfAccessKind::Mutating);
   // Explicit, like the attributes the user writes, so that a diagnostic that
   // prints the declaration shows them.
   if (isCxx)
@@ -2091,6 +2094,10 @@ void emitPeerSignature(llvm::raw_ostream &os,
   // A member of a C++ namespace, or a static method.
   if (importedAFD->isStatic())
     os << "static ";
+  // A method that is not const.
+  if (const auto *importedFD = dyn_cast<FuncDecl>(importedAFD);
+      importedFD && importedFD->isMutating())
+    os << "mutating ";
   os << "func ";
   printSwiftIdentifier(importedAFD->getBaseIdentifier(), os);
   os << "(";

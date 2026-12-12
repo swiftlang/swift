@@ -3351,6 +3351,10 @@ void TypeChecker::inferCxxImplementationAddressability(
     AbstractFunctionDecl *fn) {
   if (!fn->getAttrs().hasAttribute<CxxDeclAttr>())
     return;
+  // A safe implementation has a Swift entry point, which its Swift callers
+  // also use. Its generated peer has the C++ one.
+  if (fn->isSafeFFImpl())
+    return;
   const auto *interface =
       dyn_cast_or_null<AbstractFunctionDecl>(fn->getImplementedObjCDecl());
   if (!interface)
@@ -4514,17 +4518,20 @@ private:
     StringRef cxxName = cast<ValueDecl>(interface)->getCDeclName();
     ArrayRef<ParamDecl *> params =
         cast<AbstractFunctionDecl>(cand)->getParameters()->getArray();
+    // The entry point generated for a safe implementation is `@unsafe` when
+    // the implementation is, and has its symbol. Both were checked on the
+    // implementation.
+    bool isPeer = cand->getCorrespondingSafeFFImpl() != nullptr;
     if (diagnoseCxxFuncDefined(clangFD, cand, cxxName) ||
         diagnoseCxxPureVirtual(clangFD, req, cand) ||
         diagnoseCxxMutatingMismatch(clangFD, req, cand) ||
         diagnoseCxxRValueReferences(clangFD, cand, cxxName) ||
         diagnoseCxxParamOwnership(clangFD, cand, cxxName, params) ||
-        diagnoseCxxRequiresUnsafe(clangFD, cand, cxxName, params))
+        (!isPeer && diagnoseCxxRequiresUnsafe(clangFD, cand, cxxName, params)))
       return true;
 
-    // A warning only. The entry point generated for a safe implementation has
-    // the symbol that was checked on the implementation.
-    if (!cand->getCorrespondingSafeFFImpl())
+    // A warning only.
+    if (!isPeer)
       diagnoseReservedSymbolName(clangFD, cand);
 
     return false;
@@ -5408,11 +5415,27 @@ public:
     const auto *clangFD = cast<clang::FunctionDecl>(req->getClangDecl());
     StringRef cxxName = req->getCDeclName();
 
-    // FIXME: Support instance methods.
+    // FIXME: Support methods of foreign reference types and virtual methods.
+    // A pure virtual method is diagnosed below.
     if (cand->isInstanceMember()) {
-      diagnose(cand, diag::cxx_safe_impl_unsupported, cand,
-               /*instance methods*/ 0);
-      return true;
+      // FIXME: Support a `self` that is a `Ref` of a cell.
+      bool isConstCell;
+      if (importer::getCellSelfRecord(cand->getDeclContext(), isConstCell)) {
+        diagnose(cand, diag::implementation_safe_cannot_lower, cand,
+                 /*isCxx=*/true);
+        return true;
+      }
+      const auto *method = dyn_cast<clang::CXXMethodDecl>(clangFD);
+      bool isForeignReference = cand->getDeclContext()
+                                    ->getSelfInterfaceType()
+                                    ->isForeignReferenceType();
+      if (isForeignReference ||
+          (method && method->isVirtual() && !method->isPureVirtual())) {
+        diagnose(cand, diag::cxx_safe_impl_unsupported, cand,
+                 isForeignReference ? /*foreign reference types*/ 0
+                                    : /*virtual methods*/ 2);
+        return true;
+      }
     }
 
     // A function that has a definition cannot be implemented at all, whatever
@@ -5535,6 +5558,23 @@ public:
     if (auto mismatch = getAvailabilityMismatch(req, cand)) {
       diagnoseAvailabilityMismatch(req, cand, *mismatch);
       return true;
+    }
+
+    if (diagnoseCxxPureVirtual(clangFD, req, cand) ||
+        diagnoseCxxMutatingMismatch(clangFD, req, cand))
+      return true;
+
+    // `self` has default ownership, as in any `@cxx` implementation. That is
+    // a rule of C++ representability, which is not checked for a safe
+    // implementation.
+    if (cand->isInstanceMember()) {
+      auto selfAccess = cand->getSelfAccessKind();
+      bool isConsuming = selfAccess == SelfAccessKind::Consuming ||
+                         selfAccess == SelfAccessKind::LegacyConsuming;
+      if (isConsuming || selfAccess == SelfAccessKind::Borrowing) {
+        diagnose(cand, diag::cxx_self_ownership_unsupported, cand, isConsuming);
+        return true;
+      }
     }
 
     if (diagnoseCxxParamOwnership(clangFD, cand, cxxName, params) ||

@@ -2410,7 +2410,8 @@ NOTE(cxx_reference_param_declared_here,none,
      (bool, const clang::NamedDecl *))
 ERROR(cxx_safe_impl_unsupported,none,
       "safe-interop '@implementation' of %kind0 does not support "
-      "%select{instance methods|C++ reference parameters}1 yet",
+      "%select{instance methods of foreign reference types|"
+      "C++ reference parameters|virtual methods}1 yet",
       (ValueDecl *, unsigned))
 ERROR(cxx_safe_impl_param_count_mismatch,none,
       "%kind0 cannot implement C++ function '%1' because it must have %2 "
