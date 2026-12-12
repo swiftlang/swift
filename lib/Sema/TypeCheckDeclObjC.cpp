@@ -3329,6 +3329,35 @@ void TypeChecker::checkObjCImplementation(Decl *D) {
                     evaluator::SideEffect());
 }
 
+void TypeChecker::inferCxxImplementationAddressability(
+    AbstractFunctionDecl *fn) {
+  if (!fn->getAttrs().hasAttribute<CxxDeclAttr>())
+    return;
+  const auto *interface =
+      dyn_cast_or_null<AbstractFunctionDecl>(fn->getImplementedObjCDecl());
+  if (!interface)
+    return;
+  auto &ctx = fn->getASTContext();
+  // A virtual method of a foreign reference type imports as a thunk.
+  if (const auto *thunk = dyn_cast<FuncDecl>(interface))
+    if (const auto *original =
+            ctx.getClangModuleLoader()->getOriginalForVirtualThunk(thunk))
+      interface = original;
+
+  if (interface->getAttrs().hasAttribute<AddressableSelfAttr>() &&
+      !fn->getAttrs().hasAttribute<AddressableSelfAttr>()) {
+    fn->addAttribute(new (ctx) AddressableSelfAttr(/*implicit=*/true));
+    if (auto *self = fn->getImplicitSelfDecl())
+      self->setAddressable();
+  }
+
+  auto *params = fn->getParameters();
+  const auto *interfaceParams = interface->getParameters();
+  for (unsigned i : range(std::min(params->size(), interfaceParams->size())))
+    if (interfaceParams->get(i)->isAddressable())
+      params->get(i)->setAddressable();
+}
+
 static std::optional<Located<StaticSpellingKind>>
 getLocatedStaticSpelling(ValueDecl *VD) {
   using Ret = std::optional<Located<StaticSpellingKind>>;
