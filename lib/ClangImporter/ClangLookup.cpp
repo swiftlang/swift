@@ -26,6 +26,7 @@
 #include "swift/AST/DiagnosticEngine.h"
 #include "swift/AST/Evaluator.h"
 #include "swift/AST/ImportCache.h"
+#include "swift/AST/LifetimeDependence.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/ModuleNameLookup.h"
 #include "swift/AST/NameLookup.h"
@@ -431,6 +432,59 @@ void ClangImporter::Implementation::declareImplicitConstructors(
   }
 }
 
+/// Look up the C++ constructors and static member functions of
+/// \a cxxRecordDecl, a value type, that are imported as its initializers,
+/// adding them to \a collector.
+static void lookupCXXConstructors(ClangImporter::Implementation &Impl,
+                                  const clang::CXXRecordDecl *cxxRecordDecl,
+                                  bool skipIfNonPublic,
+                                  CollectLookupResults &collector) {
+  Impl.declareImplicitConstructors(cxxRecordDecl);
+
+  for (const auto *member : cxxRecordDecl->decls()) {
+    if (isa<clang::FriendDecl>(member))
+      // SWIFT_NAME("init(...)") on a friend function is not supported
+      continue;
+
+    const auto *asWritten = member;
+    if (const auto *ftd = dyn_cast<clang::FunctionTemplateDecl>(member))
+      // Look through member function template at the underlying function decl
+      asWritten = ftd->getTemplatedDecl();
+
+    // Only a member function can be imported as an initializer: either a C++
+    // constructor or a static member function renamed to 'init(...)'
+    const auto *method = dyn_cast<clang::CXXMethodDecl>(asWritten);
+    if (!method)
+      continue;
+
+    if (auto *ctor = dyn_cast<clang::CXXConstructorDecl>(method)) {
+      if (ctor->isCopyOrMoveConstructor())
+        // Copy and move constructors are reflected in the value witness table
+        // rather than imported as initializers
+        continue;
+    } else if (!method->isStatic()) {
+      continue;
+    }
+
+    // Check that this member really is imported as an initializer
+    auto importedName = Impl.importFullName(method, Impl.CurrentVersion);
+    if (!importedName.getDeclName().getBaseName().isConstructor())
+      continue;
+
+    auto nonPublic = method->getAccess() == clang::AS_private ||
+                     method->getAccess() == clang::AS_protected;
+    if (skipIfNonPublic && nonPublic)
+      continue;
+
+    if (method->isInvalidDecl())
+      continue;
+
+    if (auto *imported = cast_or_null<ValueDecl>(Impl.importDecl(
+            cast<clang::NamedDecl>(member), Impl.CurrentVersion)))
+      collector.add(imported);
+  }
+}
+
 /// Look up the static member functions of \a cxxRecordDecl, a foreign reference
 /// type, that are imported as its initializers, adding them to \a collector.
 ///
@@ -488,68 +542,29 @@ lookupClangConstructors(ClangImporter::Implementation &Impl,
   CollectLookupResults collector(DeclBaseName::createConstructor(), result,
                                  Impl);
 
-  auto *cxxRecordDecl =
-      dyn_cast<clang::CXXRecordDecl>(recordDecl->getClangDecl());
-  if (!cxxRecordDecl)
-    // C records don't have constructors; Swift initializers are synthesized and
-    // added eagerly
-    return result;
-
-  cxxRecordDecl = cxxRecordDecl->getDefinition();
-  if (!cxxRecordDecl)
-    return result;
-
-  if (auto *classDecl = dyn_cast<ClassDecl>(recordDecl)) {
-    lookupUserProvidedFRTFactories(Impl, cxxRecordDecl, skipIfNonPublic,
-                                   collector);
-    for (auto *factory : Impl.lookupAndImportSynthesizedFactories(classDecl))
-      collector.add(factory);
-    return result;
+  if (auto *cxxRecordDecl =
+          dyn_cast<clang::CXXRecordDecl>(recordDecl->getClangDecl())) {
+    if (auto *definition = cxxRecordDecl->getDefinition()) {
+      if (isa<ClassDecl>(recordDecl))
+        lookupUserProvidedFRTFactories(Impl, definition, skipIfNonPublic,
+                                       collector);
+      else
+        lookupCXXConstructors(Impl, definition, skipIfNonPublic, collector);
+    }
   }
 
-  Impl.declareImplicitConstructors(cxxRecordDecl);
-
-  for (const auto *member : cxxRecordDecl->decls()) {
-    if (isa<clang::FriendDecl>(member))
-      // SWIFT_NAME("init(...)") on a friend function is not supported
-      continue;
-
-    const auto *asWritten = member;
-    if (const auto *ftd = dyn_cast<clang::FunctionTemplateDecl>(member))
-      // Look through member function template at the underlying function decl
-      asWritten = ftd->getTemplatedDecl();
-
-    // Only a member function can be imported as an initializer: either a C++
-    // constructor or a static member function renamed to 'init(...)'
-    const auto *method = dyn_cast<clang::CXXMethodDecl>(asWritten);
-    if (!method)
-      continue;
-
-    if (auto *ctor = dyn_cast<clang::CXXConstructorDecl>(method)) {
-      if (ctor->isCopyOrMoveConstructor())
-        // Copy and move constructors are reflected in the value witness table
-        // rather than imported as initializers
-        continue;
-    } else if (!method->isStatic()) {
-      continue;
-    }
-
-    // Check that this member really is imported as an initializer
-    auto importedName = Impl.importFullName(method, Impl.CurrentVersion);
-    if (!importedName.getDeclName().getBaseName().isConstructor())
-      continue;
-
-    auto nonPublic = method->getAccess() == clang::AS_private ||
-                     method->getAccess() == clang::AS_protected;
-    if (skipIfNonPublic && nonPublic)
-      continue;
-
-    if (method->isInvalidDecl())
-      continue;
-
-    if (auto *imported = cast_or_null<ValueDecl>(Impl.importDecl(
-            cast<clang::NamedDecl>(member), Impl.CurrentVersion)))
-      collector.add(imported);
+  if (auto *classDecl = dyn_cast<ClassDecl>(recordDecl)) {
+    for (auto *factory : Impl.lookupAndImportFRTFactories(classDecl))
+      collector.add(factory);
+  } else if (auto *structDecl = dyn_cast<StructDecl>(recordDecl)) {
+    if (auto *closureInit = Impl.lookupAndImportClosureInit(structDecl))
+      collector.add(closureInit);
+    for (auto *init : Impl.lookupAndImportUnionFieldInits(structDecl))
+      collector.add(init);
+    if (auto *zeroInit = Impl.lookupAndImportZeroInit(structDecl))
+      collector.add(zeroInit);
+    if (auto *memberwiseInit = Impl.lookupAndImportMemberwiseInit(structDecl))
+      collector.add(memberwiseInit);
   }
 
   return result;
@@ -759,14 +774,14 @@ static bool buildFRTFactoryBody(ClangImporter::Implementation &Impl,
 }
 
 /// Synthesize static factories for a C++ foreign reference type, one for each
-/// eligible constructor, appending them to \a clangFactories.
-static void synthesizeFRTFactories(
-    ClangImporter::Implementation &Impl, const clang::CXXRecordDecl *record,
-    llvm::SmallVectorImpl<clang::CXXMethodDecl *> &clangFactories) {
-
+/// eligible constructor.
+static SmallVector<clang::CXXMethodDecl *, 4>
+synthesizeFRTFactories(ClangImporter::Implementation &Impl,
+                       const clang::CXXRecordDecl *record) {
+  SmallVector<clang::CXXMethodDecl *, 4> clangFactories;
   auto candidates = getFRTFactoryCandidates(Impl, record);
   if (candidates.empty())
-    return;
+    return clangFactories;
 
   clang::ASTContext &clangCtx = record->getASTContext();
   clang::Sema &clangSema = Impl.getClangSema();
@@ -791,11 +806,31 @@ static void synthesizeFRTFactories(
       clangFactories.push_back(factory);
     }
   }
+  return clangFactories;
+}
+
+ClangImporter::Implementation::ClangRecordInfo &
+ClangImporter::Implementation::getRecordInfo(const clang::RecordDecl *record) {
+  auto *&info =
+      ImportedRecords[cast<clang::RecordDecl>(record->getCanonicalDecl())];
+  if (!info)
+    info = SwiftContext.Allocate<ClangRecordInfo>();
+  return *info;
+}
+
+void ClangImporter::Implementation::resetRecordInfo(
+    const clang::RecordDecl *record) {
+  // Reset the info in place rather than erasing it: the ASTContext never frees
+  // individual allocations, so erasing would only strand this info and
+  // allocate another one if the record is looked up again.
+  auto it =
+      ImportedRecords.find(cast<clang::RecordDecl>(record->getCanonicalDecl()));
+  if (it != ImportedRecords.end())
+    *it->second = ClangRecordInfo();
 }
 
 llvm::ArrayRef<ValueDecl *>
-ClangImporter::Implementation::lookupAndImportSynthesizedFactories(
-    ClassDecl *Record) {
+ClangImporter::Implementation::lookupAndImportFRTFactories(ClassDecl *Record) {
   // C foreign reference types don't have any constructors or operator new to
   // synthesize factories from.
   const auto *CXXRecord =
@@ -803,21 +838,21 @@ ClangImporter::Implementation::lookupAndImportSynthesizedFactories(
   if (!CXXRecord)
     return {};
 
-  if (auto [it, inserted] = frtFactoryCache.try_emplace(Record); !inserted)
-    return it->second;
+  auto &info = getRecordInfo(Record);
+  ASSERT(info.nominal == Record && "FRT factories cached for another type");
+  if (info.synthesizedInits.isLoaded())
+    return info.synthesizedInits.getElements();
 
   // From this point onward, if we return early, future calls to this function
-  // will return the empty vector we cached.
+  // will return no factories.
+  info.synthesizedInits.setEmpty();
 
   CXXRecord = CXXRecord->getDefinition();
   if (!CXXRecord)
     return {};
 
-  llvm::SmallVector<clang::CXXMethodDecl *, 4> clangFactories;
-  synthesizeFRTFactories(*this, CXXRecord, clangFactories);
-
-  TinyPtrVector<ValueDecl *> factories;
-  for (const auto *clangFactory : clangFactories) {
+  llvm::SmallVector<ValueDecl *, 4> factories;
+  for (const auto *clangFactory : synthesizeFRTFactories(*this, CXXRecord)) {
     auto *factory =
         cast_or_null<ValueDecl>(importDecl(clangFactory, CurrentVersion));
     if (!factory)
@@ -826,10 +861,266 @@ ClangImporter::Implementation::lookupAndImportSynthesizedFactories(
     factories.push_back(factory);
   }
 
-  // Importing may have inserted into the cache, so look up the entry again.
-  auto &cached = frtFactoryCache[Record];
-  cached = std::move(factories);
-  return cached;
+  return info.synthesizedInits.setElements(SwiftContext, factories);
+}
+
+ConstructorDecl *
+ClangImporter::Implementation::lookupAndImportClosureInit(StructDecl *Struct) {
+  const auto *CXXRecord =
+      dyn_cast<clang::CXXRecordDecl>(Struct->getClangDecl());
+  if (!CXXRecord || !needsClosureConstructor(CXXRecord))
+    return nullptr;
+
+  auto &info = getRecordInfo(Struct);
+  if (info.closureInit.isLoaded())
+    return info.closureInit.get();
+
+  // From this point onward, if we return early, future calls to this function
+  // will return null.
+  info.closureInit.set(nullptr);
+
+  auto *ctor = SwiftDeclSynthesizer(*this).makeClosureConstructor(Struct);
+  if (!ctor)
+    return nullptr;
+
+  Struct->addMember(ctor);
+  info.closureInit.set(ctor);
+  return ctor;
+}
+
+/// Mark \a fd, which returns a non-escapable value, as unsafe, and cache an
+/// immortal lifetime dependence for its result. This also prevents the
+/// implicit single-parameter lifetime-dependence inference from running for it.
+static void markReturnsUnsafeNonescapable(ASTContext &ctx,
+                                          AbstractFunctionDecl *fd) {
+  fd->addAttribute(new (ctx) UnsafeAttr(/*Implicit=*/true));
+  SmallVector<LifetimeDependenceInfo, 1> lifetimeDependencies;
+  lifetimeDependencies.push_back(LifetimeDependenceInfo::getImmortal(
+      fd->getLifetimeDependenceResultIndex(), LifetimeFlags().withAnnotated()));
+  ctx.evaluator.cacheOutput(LifetimeDependenceInfoRequest{fd},
+                            ctx.AllocateCopy(lifetimeDependencies));
+}
+
+/// The properties imported from the fields of \a Struct's Clang record, in
+/// declaration order.
+static SmallVector<VarDecl *, 4>
+getFieldProperties(ClangImporter::Implementation &Impl, StructDecl *Struct) {
+  SmallVector<VarDecl *, 4> properties;
+  auto *record = cast<clang::RecordDecl>(Struct->getClangDecl());
+  for (const auto *field : record->fields()) {
+    if (field->isUnnamedBitField())
+      continue;
+    if (auto *property =
+            cast_or_null<VarDecl>(Impl.importDecl(field, Impl.CurrentVersion)))
+      properties.push_back(property);
+  }
+  return properties;
+}
+
+llvm::ArrayRef<ValueDecl *>
+ClangImporter::Implementation::lookupAndImportUnionFieldInits(
+    StructDecl *Struct) {
+  if (!cast<clang::RecordDecl>(Struct->getClangDecl())->isUnion())
+    return {};
+
+  auto &info = getRecordInfo(Struct);
+  ASSERT(info.nominal == Struct && "union field inits cached for another type");
+  if (info.synthesizedInits.isLoaded())
+    return info.synthesizedInits.getElements();
+
+  // From this point onward, if we return early, future calls to this function
+  // will return no initializers.
+  info.synthesizedInits.setEmpty();
+
+  bool isNonEscapable = Struct->getAttrs().hasAttribute<NonEscapableAttr>();
+  SwiftDeclSynthesizer synth{*this};
+
+  SmallVector<ValueDecl *, 4> inits;
+  for (auto *field : getFieldProperties(*this, Struct)) {
+    if (cast<clang::FieldDecl>(field->getClangDecl())->isBitField())
+      continue;
+
+    auto cArrayAttr = field->getAttrs().getAttribute<CArrayProjectionAttr>();
+    auto *ctor = forEachCArrayProjection(
+        cArrayAttr != nullptr, [&](CArrayProjection proj) -> ConstructorDecl * {
+          auto *projected = importer::getDeclForCArrayProjection(field, proj);
+          if (!projected || proj == CArrayProjection::HiddenStorage)
+            return nullptr;
+
+          auto *ctor = synth.createValueConstructor(
+              Struct, projected,
+              {ValueConstructorFlags::WantParamNames,
+               ValueConstructorFlags::WantBody},
+              getMaxAccessLevel(proj, cArrayAttr != nullptr));
+
+          if (isNonEscapable)
+            markReturnsUnsafeNonescapable(SwiftContext, ctor);
+
+          Struct->addMember(ctor);
+          return ctor;
+        });
+
+    applyAvailabilityFloor(ctor);
+    inits.push_back(ctor);
+  }
+
+  return info.synthesizedInits.setElements(SwiftContext, inits);
+}
+
+ConstructorDecl *
+ClangImporter::Implementation::lookupAndImportZeroInit(StructDecl *Struct) {
+  auto *record = cast<clang::RecordDecl>(Struct->getClangDecl());
+  auto &info = getRecordInfo(record);
+  if (info.zeroInit.isLoaded())
+    return info.zeroInit.get();
+
+  // From this point onward, if we return early, future calls to this function
+  // will return null.
+  info.zeroInit.set(nullptr);
+
+  auto *cxxRecord = dyn_cast<clang::CXXRecordDecl>(record);
+
+  bool needsEmptyInitializer = true;
+  if (cxxRecord && SwiftContext.LangOpts.EnableCXXInterop) {
+    // Clang has declared a default constructor (possibly a constructor
+    // template) iff it has one that it does not still need to declare.
+    declareImplicitConstructors(cxxRecord);
+    bool hasDeclaredDefaultCtor = cxxRecord->hasDefaultConstructor() &&
+                                  !cxxRecord->needsImplicitDefaultConstructor();
+    needsEmptyInitializer = cxxRecord->isCompleteDefinition() &&
+                            !cxxRecord->isAbstract() && !hasDeclaredDefaultCtor;
+  }
+
+  // TODO: builtin "zeroInitializer" does not work with non-escapable
+  // types yet. Don't generate an initializer.
+  if (!info.hasZeroInitializableStorage || !needsEmptyInitializer ||
+      Struct->getAttrs().hasAttribute<NonEscapableAttr>())
+    return nullptr;
+
+  // Add default constructor for the struct if compiling in C mode.
+  // If we're compiling for C++:
+  // 1. If a default constructor is declared, don't synthesize one.
+  // 2. If a default constructor is deleted, don't try to synthesize one.
+  // 3. If there is no default constructor, synthesize a C-like default
+  //    constructor that zero-initializes the backing memory of the
+  //    struct. This is important to maintain source compatibility when a
+  //    client enables C++ interop in an existing project that uses C
+  //    interop and might rely on the fact that C structs have a default
+  //    constructor available in Swift.
+  ConstructorDecl *defaultCtor =
+      SwiftDeclSynthesizer(*this).createDefaultConstructor(Struct);
+  if (cxxRecord) {
+    auto attr = AvailableAttr::createUniversallyDeprecated(
+        SwiftContext,
+        "This zero-initializes the backing memory of the struct, which "
+        "is unsafe for some C++ structs. Consider adding an explicit "
+        "default initializer for this C++ struct.",
+        "");
+    defaultCtor->addAttribute(attr);
+    defaultCtor->addAttribute(new (SwiftContext) UnsafeAttr(/*implicit=*/true));
+  }
+
+  Struct->addMember(defaultCtor);
+  info.zeroInit.set(defaultCtor);
+  return defaultCtor;
+}
+
+ConstructorDecl *ClangImporter::Implementation::lookupAndImportMemberwiseInit(
+    StructDecl *Struct) {
+  auto *record = cast<clang::RecordDecl>(Struct->getClangDecl());
+  auto &info = getRecordInfo(record);
+  if (info.memberwiseInit.isLoaded())
+    return info.memberwiseInit.get();
+
+  // From this point onward, if we return early, future calls to this function
+  // will return null.
+  info.memberwiseInit.set(nullptr);
+
+  auto *cxxRecord = dyn_cast<clang::CXXRecordDecl>(record);
+
+  bool forceMemberwiseInitializer = false;
+  if (cxxRecord && cxxRecord->isInStdNamespace() &&
+      cxxRecord->getIdentifier() && cxxRecord->getName() == "pair") {
+    forceMemberwiseInitializer = true;
+  }
+
+  // The std::function closure initializer needs this wrapper's memberwise init
+  if (cxxRecord && isSwiftFunctionWrapper(cxxRecord))
+    forceMemberwiseInitializer = true;
+
+  // We can assume that it is possible to correctly construct the object by
+  // simply initializing its member variables to arbitrary supplied values
+  // only when the same is possible in C++. While we could check for that
+  // exactly, checking whether the C++ class is an aggregate
+  // (C++ [dcl.init.aggr]) has the same effect.
+  bool isAggregate = record->isCompleteDefinition() &&
+                     (!cxxRecord || cxxRecord->isAggregate());
+  bool canInitMembers = info.hasMemberwiseInitializer && isAggregate;
+  if (!canInitMembers && !forceMemberwiseInitializer)
+    return nullptr;
+
+  auto members = getFieldProperties(*this, Struct);
+  if (members.empty() && !forceMemberwiseInitializer)
+    return nullptr;
+
+  SmallVector<VarDecl *, 4> legacyMembers;
+  bool needsLegacyMemberwiseCtor = false;
+  bool hasModernOnlyMember = false;
+  for (auto *member : members) {
+    if (!member->getAttrs().hasAttribute<CArrayProjectionAttr>()) {
+      legacyMembers.push_back(member);
+    } else if (auto *legacyMember = importer::getDeclForCArrayProjection(
+                   member, CArrayProjection::Legacy)) {
+      legacyMembers.push_back(legacyMember);
+      needsLegacyMemberwiseCtor = true;
+    } else {
+      // No legacy projection, so we can't make a parameter for this member.
+      // We'll have to zero-initialize it instead.
+      hasModernOnlyMember = true;
+    }
+  }
+
+  // The default zero initializer suppresses the implicit value
+  // constructor that would normally be formed, so we have to add that
+  // explicitly as well.
+  //
+  // If we can completely represent the struct in SIL, leave the body
+  // implicit, otherwise synthesize one to call property setters.
+  bool isNonEscapable = Struct->getAttrs().hasAttribute<NonEscapableAttr>();
+  bool hasInlineArrayMember = needsLegacyMemberwiseCtor || hasModernOnlyMember;
+  SwiftDeclSynthesizer synth{*this};
+  auto *valueCtor = forEachCArrayProjection(
+      hasInlineArrayMember, [&](CArrayProjection proj) -> ConstructorDecl * {
+        if (proj != CArrayProjection::Modern && !needsLegacyMemberwiseCtor)
+          return nullptr;
+
+        ValueConstructorOptions valueCtorOptions =
+            ValueConstructorFlags::WantParamNames;
+
+        if (Struct->hasUnreferenceableStorage())
+          valueCtorOptions |= ValueConstructorFlags::WantBody;
+
+        if (proj != CArrayProjection::Modern && hasModernOnlyMember)
+          valueCtorOptions |= {ValueConstructorFlags::WantBody,
+                               ValueConstructorFlags::WantZeroInitPrologue};
+
+        auto *valueCtor = synth.createValueConstructor(
+            Struct, proj == CArrayProjection::Modern ? members : legacyMembers,
+            valueCtorOptions, getMaxAccessLevel(proj, hasInlineArrayMember));
+
+        if (!valueCtorOptions.contains(ValueConstructorFlags::WantBody))
+          valueCtor->setIsMemberwiseInitializer(MemberwiseInitKind::Regular);
+
+        if (isNonEscapable)
+          markReturnsUnsafeNonescapable(SwiftContext, valueCtor);
+
+        Struct->addMember(valueCtor);
+        return valueCtor;
+      });
+
+  applyAvailabilityFloor(valueCtor);
+  info.memberwiseInit.set(valueCtor);
+  return valueCtor;
 }
 
 TinyPtrVector<ValueDecl *> ClangRecordMemberLookup::evaluate(
@@ -1289,14 +1580,14 @@ ClangImporter::Implementation::lookupAndImportPointeeAndOperatorStar(
   if (!CXXRecord)
     return {};
 
-  if (auto [it, inserted] = importedPointeeCache.try_emplace(
-          Struct, std::make_tuple(nullptr, nullptr, nullptr));
-      !inserted)
-    return it->second;
+  auto &info = getRecordInfo(Struct);
+  if (info.pointee.isLoaded())
+    return {info.pointee.get(), info.operatorStar, info.mutatingOperatorStar};
 
   // From this point onward, if we encounter some error and return, future calls
-  // to this function will pick up the nullptr we cached using try_emplace. Note
-  // that this may silently suppress unintentional cycles.
+  // to this function will pick up the nullptr we cache here. Note that this may
+  // silently suppress unintentional cycles.
+  info.pointee.set(nullptr);
 
   auto &Ctx = getClangASTContext();
   auto &Sema = getClangSema();
@@ -1385,7 +1676,9 @@ ClangImporter::Implementation::lookupAndImportPointeeAndOperatorStar(
 
   auto pointeeAndOpStar =
       std::make_tuple(pointee, getter ? getter : setter, setter);
-  importedPointeeCache[Struct] = pointeeAndOpStar;
+  info.pointee.set(pointee);
+  info.operatorStar = getter ? getter : setter;
+  info.mutatingOperatorStar = setter;
   return pointeeAndOpStar;
 }
 
@@ -1405,13 +1698,14 @@ FuncDecl *ClangImporter::Implementation::lookupAndImportSuccessor(
     // which would be a ClassDecl rather than a StructDecl.
     return nullptr;
 
-  if (auto [it, inserted] = importedSuccessorCache.try_emplace(Struct, nullptr);
-      !inserted)
-    return it->second;
+  auto &info = getRecordInfo(Struct);
+  if (info.successor.isLoaded())
+    return info.successor.get();
 
   // From this point onward, if we encounter some error and return, future calls
-  // to this function will pick up the nullptr we cached using try_emplace. Note
-  // that this may silently suppress unintentional cycles.
+  // to this function will pick up the nullptr we cache here. Note that this may
+  // silently suppress unintentional cycles.
+  info.successor.set(nullptr);
 
   auto &Ctx = getClangASTContext();
   auto &Sema = getClangSema();
@@ -1459,7 +1753,7 @@ FuncDecl *ClangImporter::Implementation::lookupAndImportSuccessor(
   importAttributes(CXXMethod.method, succ);
 
   Struct->addMember(succ);
-  importedSuccessorCache[Struct] = succ;
+  info.successor.set(succ);
   return succ;
 }
 
@@ -1472,21 +1766,19 @@ ClangImporter::Implementation::lookupAndImportSubscripts(
   if (!CXXRecord)
     return {};
 
-  auto [it, inserted] = importedSubscriptsCache.try_emplace(
-      Struct, llvm::SmallVector<SubscriptDecl *, 1>{});
-  auto &result = it->second;
-
-  if (noSynthesize) {
-    ASSERT(result.empty() && "should not have cached synthesized subscripts");
-    return result;
+  auto &info = getRecordInfo(Struct);
+  if (info.subscripts.isLoaded()) {
+    ASSERT((!noSynthesize || info.subscripts.getElements().empty()) &&
+           "should not have cached synthesized subscripts");
+    return info.subscripts.getElements();
   }
 
-  if (!inserted)
-    return result;
-
   // From this point onward, if we encounter some error and return, future calls
-  // to this function will return (a reference to) the empty vector we cached.
-  // Note that this may silently suppress unintentional cycles.
+  // to this function will return no subscripts. Note that this may silently
+  // suppress unintentional cycles.
+  info.subscripts.setEmpty();
+  if (noSynthesize)
+    return {};
 
   auto &Ctx = getClangASTContext();
   auto &Sema = getClangSema();
@@ -1534,7 +1826,7 @@ ClangImporter::Implementation::lookupAndImportSubscripts(
       CXXGetter.pickPreferringConst(overload);
   }
 
-  llvm::SmallVector<SubscriptDecl *, 1> subscripts;
+  llvm::SmallVector<SubscriptDecl *, 1> result;
   for (auto &[_, pair] : CXXSubscripts) {
     auto CXXGetter = pair.first, CXXSetter = pair.second;
     ASSERT((CXXGetter || CXXSetter) &&
@@ -1665,7 +1957,7 @@ ClangImporter::Implementation::lookupAndImportSubscripts(
       importSubscriptAttributes(legacySubscript);
   }
 
-  return result;
+  return info.subscripts.setElements(SwiftContext, result);
 }
 
 FuncDecl *ClangImporter::Implementation::lookupAndImportOperatorBool(
@@ -1676,14 +1968,14 @@ FuncDecl *ClangImporter::Implementation::lookupAndImportOperatorBool(
   if (!CXXRecord)
     return nullptr;
 
-  if (auto [it, inserted] =
-          importedOperatorBoolCache.try_emplace(Struct, nullptr);
-      !inserted)
-    return it->second;
+  auto &info = getRecordInfo(Struct);
+  if (info.operatorBool.isLoaded())
+    return info.operatorBool.get();
 
   // From this point onward, if we encounter some error and return, future calls
-  // to this function will pick up the nullptr we cached using try_emplace. Note
-  // that this may silently suppress unintentional cycles.
+  // to this function will pick up the nullptr we cache here. Note that this may
+  // silently suppress unintentional cycles.
+  info.operatorBool.set(nullptr);
 
   auto &Ctx = getClangASTContext();
   auto &Sema = getClangSema();
@@ -1791,10 +2083,7 @@ FuncDecl *ClangImporter::Implementation::lookupAndImportOperatorBool(
   markMemberSynthesizedPerType(func);
   importAttributes(OpBool, func);
 
-  // The iterator from the try_emplace() at the beginning of this function may
-  // have been invalidated during importUnavailableMethod(), so we must perform
-  // the look up again:
-  importedOperatorBoolCache[Struct] = func;
+  info.operatorBool.set(func);
   return func;
 }
 
