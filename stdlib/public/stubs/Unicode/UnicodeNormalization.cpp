@@ -60,6 +60,33 @@ const __swift_uint8_t * const _swift_stdlib_nfd_decompositions = nullptr;
 #endif
 
 SWIFT_RUNTIME_STDLIB_INTERNAL
+__swift_bool _swift_stdlib_isNFCStarter(__swift_uint32_t scalar) {
+  // Every scalar below U+0300 is a starter.
+  if (scalar < 0x300) {
+    return true;
+  }
+
+#if !SWIFT_STDLIB_ENABLE_UNICODE_DATA
+  swift::swift_abortDisabledUnicodeSupport();
+#else
+  // Look up the scalar in the two-level bitmap. Indexing is done via the
+  // scalar's bit representation:
+  //
+  // ... 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+  // ───────────┬────────────┘ └──┬──┘ └────┬────┘
+  //            └── index         │         └── bitIndex
+  //                              └── wordIndex
+  auto index = scalar >> 10;
+  auto blockNumber = _swift_stdlib_nfcStarterBlockIndices[index];
+  auto wordIndex = (scalar >> 6) & 0xF;
+  auto blockIndex = blockNumber * 16 | wordIndex;
+  auto bitIndex = scalar & 0x3F;
+  auto word = _swift_stdlib_nfcStarterBlocks[blockIndex];
+  return (word >> bitIndex) & 1;
+#endif
+}
+
+SWIFT_RUNTIME_STDLIB_INTERNAL
 __swift_uint32_t _swift_stdlib_getDecompositionEntry(__swift_uint32_t scalar) {
 #if !SWIFT_STDLIB_ENABLE_UNICODE_DATA
   swift::swift_abortDisabledUnicodeSupport();
