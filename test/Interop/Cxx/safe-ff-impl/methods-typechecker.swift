@@ -1,5 +1,5 @@
-// A safe `@cxx @implementation` function may implement a static method of a
-// C++ class.
+// A safe `@cxx @implementation` function may implement a static method or an
+// instance method of a C++ class.
 
 // RUN: %target-typecheck-verify-swift \
 // RUN:   -cxx-interoperability-mode=default \
@@ -64,6 +64,15 @@ extension Tracked {
 
   @cxx @implementation
   static func hidden(_ p: Span<Cell<CInt>>) -> CInt { 0 }
+
+  @unsafe @cxx @implementation
+  func sumMethod(_ p: Span<Cell<CInt>>) -> CInt { value }
+
+  @unsafe @cxx @implementation
+  mutating func fillMethod(_ p: Span<MutableCell<CInt>>) { value += 1 }
+
+  @unsafe @cxx @implementation
+  func hiddenMethod(_ p: Span<Cell<CInt>>) -> CInt { 0 }
 }
 
 extension Node {
@@ -78,6 +87,9 @@ extension Node {
 public extension Geometry.Shape {
   @cxx @implementation
   static func area(_ p: Span<Cell<CInt>>) -> CInt { 0 }
+
+  @unsafe @cxx @implementation
+  func perimeter(_ p: Span<Cell<CInt>>) -> CInt { sides }
 }
 
 private extension Derived {
@@ -97,34 +109,142 @@ func callers(_ span: Span<Cell<CInt>>, _ p: UnsafePointer<CInt>) -> CInt {
 }
 
 
-// Instance methods are not supported yet.
+// A const method is implemented by a method that is not `mutating`, a method
+// that is not const by a `mutating` one. Both are `@unsafe`: C++ code may
+// access `self` during the call.
 
 extension Stats {
-  // expected-error@+2{{safe-interop '@implementation' of instance method 'sumMethod' does not support instance methods yet}}
   @unsafe @cxx @implementation
-  func sumMethod(_ p: Span<Cell<CInt>>) -> CInt { 0 }
+  func sumMethod(_ p: Span<Cell<CInt>>) -> CInt { bias }
 
-  // expected-error@+2{{safe-interop '@implementation' of instance method 'fillMethod' does not support instance methods yet}}
   @unsafe @cxx @implementation
-  mutating func fillMethod(_ p: Span<MutableCell<CInt>>) -> CInt { 0 }
-}
+  mutating func fillMethod(_ p: Span<MutableCell<CInt>>) { bias += 1 }
 
-extension Node {
-  // expected-error@+2{{safe-interop '@implementation' of instance method 'sumMethod' does not support instance methods yet}}
-  @cxx @implementation
-  func sumMethod(_ p: Span<Cell<CInt>>) -> CInt { 0 }
+  @unsafe @cxx(weightedMethod) @implementation
+  func scaleMethod(values p: Span<Cell<CInt>>, by weight: CInt) -> CInt { 0 }
 }
 
 
-// A static overload next to an instance overload.
+// A const and a non-const overload are told apart by `mutating`. Their
+// parameters are the same, so their Swift names differ.
 
 extension Stats {
+  @unsafe @cxx @implementation
+  func both(_ p: Span<Cell<CInt>>) -> CInt { 0 }
+
+  @unsafe @cxx(both) @implementation
+  mutating func bothInPlace(_ p: Span<Cell<CInt>>) -> CInt { 0 }
+}
+
+
+// Overloaded instance methods, and a static overload next to an instance
+// overload.
+
+extension Stats {
+  @unsafe @cxx @implementation
+  func count(_ p: Span<Cell<CInt>>) -> CInt { 0 }
+
+  @unsafe @cxx @implementation
+  func count(_ p: Span<Cell<CLongLong>>) -> CInt { 0 }
+
   @cxx @implementation
   static func mixed(_ p: Span<Cell<CInt>>) -> CInt { 0 }
 
-  // expected-error@+2{{safe-interop '@implementation' of instance method 'mixed' does not support instance methods yet}}
   @unsafe @cxx @implementation
   func mixed(_ p: Span<Cell<CLongLong>>) -> CInt { 0 }
+}
+
+
+// A method that is not virtual, of a class with virtual methods.
+
+extension Sensor {
+  @unsafe @cxx @implementation
+  func average(_ p: Span<Cell<CInt>>) -> CInt { offset }
+}
+
+
+// Swift callers reach the safe methods, which are `@unsafe`, and the C++
+// methods.
+
+func methodCallers(_ span: Span<Cell<CInt>>, _ p: UnsafePointer<CInt>) -> CInt {
+  var stats = Stats()
+  let safe = unsafe stats.sumMethod(span) + stats.both(span) +
+    stats.bothInPlace(span) + stats.scaleMethod(values: span, by: 2)
+  let imported = unsafe stats.sumMethod(p, 1) + stats.bothMutating(p, 1)
+  return safe + imported
+}
+
+
+// An instance method must be `@unsafe`.
+
+extension Stats {
+  // expected-error@+3{{instance method 'unmarkedConst' must be marked '@unsafe' to implement C++ function 'unmarkedConst'}}{{-1:3-3=@unsafe }}
+  // expected-note@+2{{C++ code may modify 'self' through another reference during the call}}
+  @cxx @implementation
+  func unmarkedConst(_ p: Span<Cell<CInt>>) -> CInt { 0 }
+
+  // expected-error@+3{{instance method 'unmarkedNonConst' must be marked '@unsafe' to implement C++ function 'unmarkedNonConst'}}{{-1:3-3=@unsafe }}
+  // expected-note@+2{{C++ code may violate exclusive access to 'self' during the call}}
+  @cxx @implementation
+  mutating func unmarkedNonConst(_ p: Span<Cell<CInt>>) -> CInt { 0 }
+}
+
+
+// `mutating` agrees with `const`.
+
+extension Stats {
+  // expected-error@+2{{instance method 'constMethod' should not be 'mutating' to match 'const' instance method declared by the header}}
+  @unsafe @cxx @implementation
+  mutating func constMethod(_ p: Span<Cell<CInt>>) -> CInt { 0 }
+
+  // expected-error@+2{{instance method 'nonConstMethod' should be 'mutating' to match non-'const' instance method declared by the header}}
+  @unsafe @cxx @implementation
+  func nonConstMethod(_ p: Span<Cell<CInt>>) -> CInt { 0 }
+}
+
+
+// `self` has default ownership.
+
+extension Stats {
+  // expected-error@+2{{instance method cannot be marked '@cxx' because 'self' is 'borrowing'; a C++ method receives 'this' from its caller, so the implementation must take 'self' with default ownership}}
+  @unsafe @cxx @implementation
+  borrowing func borrowed(_ p: Span<Cell<CInt>>) -> CInt { 0 }
+
+  // expected-error@+2{{instance method cannot be marked '@cxx' because 'self' is 'consuming'; a C++ method receives 'this' from its caller, so the implementation must take 'self' with default ownership}}
+  @unsafe @cxx @implementation
+  consuming func consumed(_ p: Span<Cell<CInt>>) -> CInt { 0 }
+}
+
+
+// Virtual methods are not supported yet, and a pure virtual method cannot be
+// implemented.
+
+extension Sensor {
+  // expected-error@+2{{safe-interop '@implementation' of instance method 'read' does not support virtual methods yet}}
+  @unsafe @cxx @implementation
+  func read(_ p: Span<Cell<CInt>>) -> CInt { 0 }
+}
+
+extension Thermometer {
+  // expected-error@+2{{safe-interop '@implementation' of instance method 'read' does not support virtual methods yet}}
+  @unsafe @cxx @implementation
+  func read(_ p: Span<Cell<CInt>>) -> CInt { 0 }
+}
+
+// expected-warning@+1{{'Abstract' is deprecated: abstract C++ classes cannot be used as values in Swift}}
+extension Abstract {
+  // expected-error@+2{{instance method 'pureMethod' cannot implement pure virtual C++ method 'pureMethod'}}
+  @unsafe @cxx @implementation
+  func pureMethod(_ p: Span<Cell<CInt>>) -> CInt { 0 }
+}
+
+
+// Instance methods of a foreign reference type are not supported yet.
+
+extension Node {
+  // expected-error@+2{{safe-interop '@implementation' of instance method 'sumMethod' does not support instance methods of foreign reference types yet}}
+  @cxx @implementation
+  func sumMethod(_ p: Span<Cell<CInt>>) -> CInt { 0 }
 }
 
 

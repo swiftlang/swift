@@ -1,5 +1,5 @@
 // The peer generated for a safe `@cxx @implementation` function in an
-// extension of a C++ class, which defines the static method of the class.
+// extension of a C++ class, which defines the method of the class.
 
 // RUN: %target-swift-frontend -typecheck -verify %s \
 // RUN:   -verify-ignore-unrelated -verify-ignore-macro-note \
@@ -48,6 +48,40 @@ extension Stats.Nested {
   //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
   //   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(p).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0)|}}
   //   expected-remark@6{{macro content: |    return add(all: _safeArg0)|}}
+  //   expected-remark@7{{macro content: |}|}}
+  // }}
+}
+
+// The peer of a method that is not const is `mutating`, and `@unsafe` as the
+// safe function.
+
+extension Stats {
+  @unsafe @cxx @implementation
+  public mutating func fillMethod(_ p: Span<MutableCell<CInt>>) {}
+  // expected-expansion@-1:67{{
+  //   expected-remark@1{{macro content: |@unsafe @cxx(fillMethod) @implementation|}}
+  //   expected-remark@2{{macro content: |public mutating func fillMethod(_ p: UnsafeMutablePointer<CInt>, _ n: CInt) {|}}
+  //   expected-remark@3{{macro content: |    let _count0 = Int(n)|}}
+  //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
+  //   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(p).assumingMemoryBound(to: Swift::MutableCell<CInt>.self), count: _count0)|}}
+  //   expected-remark@6{{macro content: |    unsafe fillMethod(_safeArg0)|}}
+  //   expected-remark@7{{macro content: |}|}}
+  // }}
+}
+
+// The peer of the non-const overload of a const and a non-const pair has the
+// name of the imported method.
+
+extension Stats {
+  @unsafe @cxx(both) @implementation
+  mutating func bothInPlace(_ p: Span<Cell<CInt>>) -> CInt { 0 }
+  // expected-expansion@-1:65{{
+  //   expected-remark@1{{macro content: |@unsafe @cxx(both) @implementation|}}
+  //   expected-remark@2{{macro content: |mutating func bothMutating(_ p: UnsafePointer<CInt>, _ n: CInt) -> CInt {|}}
+  //   expected-remark@3{{macro content: |    let _count0 = Int(n)|}}
+  //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
+  //   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(p).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0)|}}
+  //   expected-remark@6{{macro content: |    return unsafe bothInPlace(_safeArg0)|}}
   //   expected-remark@7{{macro content: |}|}}
   // }}
 }

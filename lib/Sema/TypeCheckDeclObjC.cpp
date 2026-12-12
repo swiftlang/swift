@@ -3333,6 +3333,10 @@ void TypeChecker::inferCxxImplementationAddressability(
     AbstractFunctionDecl *fn) {
   if (!fn->getAttrs().hasAttribute<CxxDeclAttr>())
     return;
+  // A safe implementation has a Swift entry point, which its Swift callers
+  // also use; its generated peer has the C++ one.
+  if (fn->isSafeFFImpl())
+    return;
   const auto *interface =
       dyn_cast_or_null<AbstractFunctionDecl>(fn->getImplementedObjCDecl());
   if (!interface)
@@ -4471,6 +4475,40 @@ private:
     return false;
   }
 
+  /// \p req is the imported declaration of \p clangFD.
+  bool diagnoseCxxMethod(const clang::FunctionDecl *clangFD, ValueDecl *req,
+                         ValueDecl *cand) {
+    const auto *method = dyn_cast<clang::CXXMethodDecl>(clangFD);
+    if (!method)
+      return false;
+
+    // A pure virtual method's vtable slot never names its definition.
+    if (method->isPureVirtual()) {
+      diagnose(cand, diag::cxx_pure_virtual_unsupported, cand, method);
+      auto *loader = req->getASTContext().getClangModuleLoader();
+      diagnose(getCxxInterface(req), diag::cxx_pure_virtual_declared_here,
+               method)
+          .highlight({loader->importSourceLocation(method->getBeginLoc()),
+                      loader->importSourceLocation(method->getEndLoc())});
+      return true;
+    }
+
+    // The importer maps a const method to a non-mutating Swift method and a
+    // non-const one to a `mutating` method (of a value type; the methods of
+    // a foreign reference type, a class, are never `mutating`). The
+    // implementation must agree with the imported declaration on this as on
+    // the rest of the signature.
+    auto *reqFD = dyn_cast<FuncDecl>(req);
+    auto *candFD = dyn_cast<FuncDecl>(cand);
+    if (method->isInstance() && reqFD && candFD &&
+        reqFD->isMutating() != candFD->isMutating()) {
+      unsigned which = candFD->isMutating() ? 2 : method->isConst() ? 1 : 0;
+      diagnose(cand, diag::cxx_mutating_mismatch, cand, which, req);
+      return true;
+    }
+    return false;
+  }
+
   /// Extra validity checks for a successfully matched `@cxx @implementation`
   /// pair. Returns true if an error was diagnosed (the match is invalid).
   bool diagnoseInvalidCxxMatch(ValueDecl *req, ValueDecl *cand) {
@@ -4486,36 +4524,9 @@ private:
       return false;
     StringRef cxxName = cast<ValueDecl>(interface)->getCDeclName();
 
-    if (diagnoseCxxFuncDefined(clangFD, cand, cxxName))
-      return true;
-
-    if (const auto *method = dyn_cast<clang::CXXMethodDecl>(clangFD)) {
-      // A pure virtual method's vtable slot never names its definition.
-      if (method->isPureVirtual()) {
-        diagnose(cand, diag::cxx_pure_virtual_unsupported, cand, method);
-        auto *loader = req->getASTContext().getClangModuleLoader();
-        diagnose(interface, diag::cxx_pure_virtual_declared_here, method)
-            .highlight({loader->importSourceLocation(method->getBeginLoc()),
-                        loader->importSourceLocation(method->getEndLoc())});
-        return true;
-      }
-
-      // The importer maps a const method to a non-mutating Swift method and a
-      // non-const one to a `mutating` method (of a value type; the methods of
-      // a foreign reference type, a class, are never `mutating`). The
-      // implementation must agree with the imported declaration on this as on
-      // the rest of the signature.
-      auto *reqFD = dyn_cast<FuncDecl>(req);
-      auto *candFD = dyn_cast<FuncDecl>(cand);
-      if (method->isInstance() && reqFD && candFD &&
-          reqFD->isMutating() != candFD->isMutating()) {
-        unsigned which = candFD->isMutating() ? 2 : method->isConst() ? 1 : 0;
-        diagnose(cand, diag::cxx_mutating_mismatch, cand, which, req);
-        return true;
-      }
-    }
-
-    if (diagnoseCxxRValueReferences(clangFD, cand, cxxName))
+    if (diagnoseCxxFuncDefined(clangFD, cand, cxxName) ||
+        diagnoseCxxMethod(clangFD, req, cand) ||
+        diagnoseCxxRValueReferences(clangFD, cand, cxxName))
       return true;
 
     ArrayRef<ParamDecl *> params =
@@ -5217,11 +5228,20 @@ public:
     const auto *clangFD = cast<clang::FunctionDecl>(req->getClangDecl());
     StringRef cxxName = req->getCDeclName();
 
-    // FIXME: Support instance methods.
+    // FIXME: Support methods of foreign reference types and virtual methods.
+    // A pure virtual method is diagnosed below.
     if (cand->isInstanceMember()) {
-      diagnose(cand, diag::cxx_safe_impl_unsupported, cand,
-               /*instance methods*/ 0);
-      return true;
+      const auto *method = dyn_cast<clang::CXXMethodDecl>(clangFD);
+      bool isForeignReference = cand->getDeclContext()
+                                    ->getSelfInterfaceType()
+                                    ->isForeignReferenceType();
+      if (isForeignReference ||
+          (method && method->isVirtual() && !method->isPureVirtual())) {
+        diagnose(cand, diag::cxx_safe_impl_unsupported, cand,
+                 isForeignReference ? /*foreign reference types*/ 0
+                                    : /*virtual methods*/ 2);
+        return true;
+      }
     }
 
     // The signature a safe implementation of `req` has.
@@ -5345,7 +5365,22 @@ public:
     }
 
     if (diagnoseCxxFuncDefined(clangFD, cand, cxxName) ||
-        diagnoseCxxParamOwnership(clangFD, cand, cxxName, params) ||
+        diagnoseCxxMethod(clangFD, req, cand))
+      return true;
+
+    // `self` has default ownership, as in any `@cxx` implementation: a rule
+    // of C++ representability, which is not checked for a safe implementation.
+    if (cand->isInstanceMember()) {
+      auto selfAccess = cand->getSelfAccessKind();
+      bool isConsuming = selfAccess == SelfAccessKind::Consuming ||
+                         selfAccess == SelfAccessKind::LegacyConsuming;
+      if (isConsuming || selfAccess == SelfAccessKind::Borrowing) {
+        diagnose(cand, diag::cxx_self_ownership_unsupported, cand, isConsuming);
+        return true;
+      }
+    }
+
+    if (diagnoseCxxParamOwnership(clangFD, cand, cxxName, params) ||
         diagnoseCxxRequiresUnsafe(clangFD, cand, cxxName, params))
       return true;
     diagnoseReservedSymbolName(clangFD, cand);

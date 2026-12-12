@@ -1896,6 +1896,10 @@ void emitPeerSignature(llvm::raw_ostream &os,
   // A member of a C++ namespace, or a static method.
   if (importedAFD->isStatic())
     os << "static ";
+  // A method that is not const.
+  if (const auto *importedFD = dyn_cast<FuncDecl>(importedAFD);
+      importedFD && importedFD->isMutating())
+    os << "mutating ";
   os << "func ";
   printSwiftIdentifier(importedAFD->getBaseIdentifier(), os);
   os << "(";

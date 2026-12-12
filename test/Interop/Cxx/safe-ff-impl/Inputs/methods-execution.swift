@@ -82,6 +82,77 @@ extension Node {
   }
 }
 
+// Instance methods.
+
+extension Stats {
+  // int Stats::sumMethod(const int *p, int n) const;
+  @unsafe @cxx @implementation
+  public func sumMethod(_ p: Span<Cell<CInt>>) -> CInt {
+    return Stats.sum(p) + bias
+  }
+
+  // void Stats::fillMethod(int *p, int n);
+  @unsafe @cxx @implementation
+  public mutating func fillMethod(_ p: Span<MutableCell<CInt>>) {
+    for i in p.indices { p[i].value = bias }
+    bias += CInt(p.count)
+  }
+
+  // int Stats::weightedMethod(const int *p, int n, int weight) const;
+  @unsafe @cxx(weightedMethod) @implementation
+  public func scaleMethod(
+    values p: Span<Cell<CInt>>, by weight: CInt
+  ) -> CInt {
+    return Stats.sum(p) * weight + bias
+  }
+
+  // int Stats::both(const int *p, int n) const;
+  @unsafe @cxx @implementation
+  public func both(_ p: Span<Cell<CInt>>) -> CInt {
+    return 100 + bias
+  }
+
+  // int Stats::both(const int *p, int n);
+  @unsafe @cxx(both) @implementation
+  public mutating func bothInPlace(_ p: Span<Cell<CInt>>) -> CInt {
+    bias += 1
+    return 200 + bias
+  }
+
+  // int Stats::count(const int *p, int n) const;
+  @unsafe @cxx @implementation
+  public func count(_ p: Span<Cell<CInt>>) -> CInt {
+    return CInt(p.count)
+  }
+
+  // int Stats::count(const long long *p, int n) const;
+  @unsafe @cxx @implementation
+  public func count(_ p: Span<Cell<CLongLong>>) -> CInt {
+    return -CInt(p.count)
+  }
+
+  // int Stats::mixed(const long long *p, int n) const;
+  @unsafe @cxx @implementation
+  public func mixed(_ p: Span<Cell<CLongLong>>) -> CInt {
+    return CInt(p.count) + bias
+  }
+}
+
+extension Tracked {
+  // int Tracked::sumMethod(const int *p, int n) const;
+  @unsafe @cxx @implementation
+  public func sumMethod(_ p: Span<Cell<CInt>>) -> CInt {
+    return Stats.sum(p) + value
+  }
+
+  // void Tracked::fillMethod(int *p, int n);
+  @unsafe @cxx @implementation
+  public mutating func fillMethod(_ p: Span<MutableCell<CInt>>) {
+    for i in p.indices { p[i].value = value }
+    value += CInt(p.count)
+  }
+}
+
 // Swift callers: the safe functions by their parameter types, the C++
 // function by its own.
 
@@ -95,6 +166,21 @@ extension Stats {
     result += 100 * scale(values: ints.span.cells(), by: 2)
     ints.withUnsafeBufferPointer { buffer in
       result += unsafe 1000 * sum(buffer.baseAddress!, count)
+    }
+    return result
+  }
+}
+
+extension Stats {
+  // int Stats::sumMethodFromSwift(int count) const;
+  @unsafe @cxx @implementation
+  public func sumMethodFromSwift(_ count: CInt) -> CInt {
+    let ints = Array(1...count)
+    var copy = self
+    var result = unsafe sumMethod(ints.span.cells())
+    result += unsafe 10 * copy.bothInPlace(ints.span.cells())
+    ints.withUnsafeBufferPointer { buffer in
+      result += unsafe 100 * sumMethod(buffer.baseAddress!, count)
     }
     return result
   }

@@ -1,6 +1,6 @@
 // A safe `@cxx @implementation` function in an extension of a C++ class is a
-// static method with a Swift symbol; its generated peer defines the static
-// method of the class and calls it. No macro plugin is needed.
+// method with a Swift symbol; its generated peer defines the method of the
+// class and calls it. No macro plugin is needed.
 
 // RUN: %target-swift-emit-ir \
 // RUN:   -module-name main \
@@ -108,6 +108,62 @@ extension Node {
   public static func sum(_ p: Span<Cell<CInt>>) -> CInt { 0 }
 }
 
+// Instance methods. The peer of a const method of a trivial class passes a
+// copy of the object on as `self`; the peer of a method that is not const
+// passes the object itself.
+
+extension Stats {
+  // int Stats::sumMethod(const int *p, int n) const;
+  // CHECK-SYSV-LABEL: define {{.*}}i32 @_ZNK5Stats9sumMethodEPKii(ptr %0, ptr %1, i32 %2)
+  // CHECK-WIN-LABEL: define {{.*}}i32 @"?sumMethod@Stats@@QEBAHPEBHH@Z"(ptr %0, ptr %1, i32 %2)
+  // CHECK: call swiftcc i32 @"$sSo5StatsV4mainE9sumMethodys5Int32Vs4SpanVys4CellVyAFGGF"(
+  // CHECK: define {{.*}}swiftcc i32 @"$sSo5StatsV4mainE9sumMethodys5Int32Vs4SpanVys4CellVyAFGGF"(ptr %0, i{{32|64}} %1, i32 %2)
+  @unsafe @cxx @implementation
+  public func sumMethod(_ p: Span<Cell<CInt>>) -> CInt { 0 }
+
+  // void Stats::fillMethod(int *p, int n);
+  // CHECK-SYSV-LABEL: define {{.*}}void @_ZN5Stats10fillMethodEPii(ptr %0, ptr %1, i32 %2)
+  // CHECK-WIN-LABEL: define {{.*}}void @"?fillMethod@Stats@@QEAAXPEAHH@Z"(ptr %0, ptr %1, i32 %2)
+  // CHECK: call swiftcc void @"$sSo5StatsV4mainE10fillMethodyys4SpanVys11MutableCellVys5Int32VGGF"({{.*}}, ptr {{.*}}swiftself {{.*}}%0)
+  // CHECK: define {{.*}}swiftcc void @"$sSo5StatsV4mainE10fillMethodyys4SpanVys11MutableCellVys5Int32VGGF"(
+  @unsafe @cxx @implementation
+  public mutating func fillMethod(_ p: Span<MutableCell<CInt>>) {}
+}
+
+// A const and a non-const overload.
+
+extension Stats {
+  // int Stats::both(const int *p, int n) const;
+  // CHECK-SYSV-LABEL: define {{.*}}i32 @_ZNK5Stats4bothEPKii(ptr %0, ptr %1, i32 %2)
+  // CHECK-WIN-LABEL: define {{.*}}i32 @"?both@Stats@@QEBAHPEBHH@Z"(ptr %0, ptr %1, i32 %2)
+  // CHECK: call swiftcc i32 @"$sSo5StatsV4mainE4bothys5Int32Vs4SpanVys4CellVyAFGGF"(
+  // CHECK: define {{.*}}swiftcc i32 @"$sSo5StatsV4mainE4bothys5Int32Vs4SpanVys4CellVyAFGGF"(
+  @unsafe @cxx @implementation
+  public func both(_ p: Span<Cell<CInt>>) -> CInt { 0 }
+
+  // int Stats::both(const int *p, int n);
+  // CHECK-SYSV-LABEL: define {{.*}}i32 @_ZN5Stats4bothEPKii(ptr %0, ptr %1, i32 %2)
+  // CHECK-WIN-LABEL: define {{.*}}i32 @"?both@Stats@@QEAAHPEBHH@Z"(ptr %0, ptr %1, i32 %2)
+  // CHECK: call swiftcc i32 @"$sSo5StatsV4mainE11bothInPlaceys5Int32Vs4SpanVys4CellVyAFGGF"(
+  // CHECK: define {{.*}}swiftcc i32 @"$sSo5StatsV4mainE11bothInPlaceys5Int32Vs4SpanVys4CellVyAFGGF"(
+  @unsafe @cxx(both) @implementation
+  public mutating func bothInPlace(_ p: Span<Cell<CInt>>) -> CInt { 0 }
+}
+
+// A class that is not trivially copyable: the peer of a const method passes
+// the object itself on as `self`, without a copy.
+
+extension Tracked {
+  // int Tracked::sumMethod(const int *p, int n) const;
+  // CHECK-SYSV-LABEL: define {{.*}}i32 @_ZNK7Tracked9sumMethodEPKii(ptr %0, ptr %1, i32 %2)
+  // CHECK-WIN-LABEL: define {{.*}}i32 @"?sumMethod@Tracked@@QEBAHPEBHH@Z"(ptr %0, ptr %1, i32 %2)
+  // CHECK-NOT: {{_ZN7TrackedC|[?][?]0Tracked@@}}
+  // CHECK: call swiftcc i32 @"$sSo7TrackedV4mainE9sumMethodys5Int32Vs4SpanVys4CellVyAFGGF"({{.*}}, ptr {{.*}}swiftself {{.*}}%0)
+  // CHECK: define {{.*}}swiftcc i32 @"$sSo7TrackedV4mainE9sumMethodys5Int32Vs4SpanVys4CellVyAFGGF"(
+  @unsafe @cxx @implementation
+  public func sumMethod(_ p: Span<Cell<CInt>>) -> CInt { 0 }
+}
+
 
 // A Swift caller reaches the static method directly, not through C++.
 
@@ -117,4 +173,14 @@ extension Node {
 // CHECK: ret i32
 public func callSum(_ span: Span<Cell<CInt>>) -> CInt {
   return Stats.sum(span)
+}
+
+// And so for a method.
+
+// CHECK-LABEL: define {{.*}}swiftcc i32 @"$s4main13callSumMethodys5Int32VSo5StatsV_s4SpanVys4CellVyADGGtF"(
+// CHECK: call swiftcc i32 @"$sSo5StatsV4mainE9sumMethodys5Int32Vs4SpanVys4CellVyAFGGF"(
+// CHECK-NOT: {{Stats9sumMethodEPKii|[?]sumMethod@Stats@@}}
+// CHECK: ret i32
+public func callSumMethod(_ stats: Stats, _ span: Span<Cell<CInt>>) -> CInt {
+  return unsafe stats.sumMethod(span)
 }
