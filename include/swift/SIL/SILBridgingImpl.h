@@ -2119,6 +2119,24 @@ void BridgedInstruction::TupleAddrConstructorInst_setIsInitializationOfDest(bool
       isInitializationOfDest ? swift::IsInitialization : swift::IsNotInitialization);
 }
 
+bool BridgedInstruction::StoreWeakInst_isInitializationOfDest() const {
+  return getAs<swift::StoreWeakInst>()->isInitializationOfDest();
+}
+
+void BridgedInstruction::StoreWeakInst_setIsInitializationOfDest(bool isInitializationOfDest) const {
+  getAs<swift::StoreWeakInst>()->setIsInitializationOfDest(
+      isInitializationOfDest ? swift::IsInitialization : swift::IsNotInitialization);
+}
+
+bool BridgedInstruction::StoreUnownedInst_isInitializationOfDest() const {
+  return getAs<swift::StoreUnownedInst>()->isInitializationOfDest();
+}
+
+void BridgedInstruction::StoreUnownedInst_setIsInitializationOfDest(bool isInitializationOfDest) const {
+  getAs<swift::StoreUnownedInst>()->setIsInitializationOfDest(
+      isInitializationOfDest ? swift::IsInitialization : swift::IsNotInitialization);
+}
+
 bool BridgedInstruction::DeallocBoxInst_isDeadEnd() const {
   return getAs<swift::DeallocBoxInst>()->isDeadEnd();
 }

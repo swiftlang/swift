@@ -1025,6 +1025,10 @@ struct BridgedInstruction {
   BRIDGED_INLINE void CopyAddrInst_setIsInitializationOfDest(bool isInitializationOfDest) const;
   BRIDGED_INLINE bool TupleAddrConstructorInst_isInitializationOfDest() const;
   BRIDGED_INLINE void TupleAddrConstructorInst_setIsInitializationOfDest(bool isInitializationOfDest) const;
+  BRIDGED_INLINE bool StoreWeakInst_isInitializationOfDest() const;
+  BRIDGED_INLINE void StoreWeakInst_setIsInitializationOfDest(bool isInitializationOfDest) const;
+  BRIDGED_INLINE bool StoreUnownedInst_isInitializationOfDest() const;
+  BRIDGED_INLINE void StoreUnownedInst_setIsInitializationOfDest(bool isInitializationOfDest) const;
   BRIDGED_INLINE bool DeallocBoxInst_isDeadEnd() const;
   BRIDGED_INLINE bool ExplicitCopyAddrInst_isTakeOfSrc() const;
   BRIDGED_INLINE bool ExplicitCopyAddrInst_isInitializationOfDest() const;

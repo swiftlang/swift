@@ -1,0 +1,77 @@
+// RUN: %target-sil-opt %s -lifetime-resolution -sil-verify-all | %FileCheck %s --implicit-check-not assign --implicit-check-not diagnose
+
+// A dead-end `destroy_value` of a box places no requirement on its contents, which may be uninitialized there.
+
+sil_stage raw
+
+import Builtin
+import Swift
+
+class Kl {}
+
+sil @getK : $@convention(thin) () -> @owned Kl
+sil @useK : $@convention(thin) (@guaranteed Kl) -> ()
+
+// CHECK-LABEL: sil [ossa] @box_dead_end_uninitialized :
+// CHECK:       bb2:
+// CHECK-NEXT:    end_borrow
+// CHECK-NEXT:    destroy_value [dead_end]
+// CHECK-NEXT:    unreachable
+// CHECK-LABEL: } // end sil function 'box_dead_end_uninitialized'
+sil [ossa] [unresolved] @box_dead_end_uninitialized : $@convention(thin) (Builtin.Int1) -> () {
+bb0(%c : $Builtin.Int1):
+  %getFn = function_ref @getK : $@convention(thin) () -> @owned Kl
+  %useFn = function_ref @useK : $@convention(thin) (@guaranteed Kl) -> ()
+  %box = alloc_box ${ let Kl }, let, name "x"
+  %bb = begin_borrow [lexical] [var_decl] %box
+  %pb = project_box %bb, 0
+  cond_br %c, bb1, bb2
+
+bb1:
+  %k = apply %getFn() : $@convention(thin) () -> @owned Kl
+  store %k to [init] %pb
+  %b = load_borrow %pb
+  apply %useFn(%b) : $@convention(thin) (@guaranteed Kl) -> ()
+  end_borrow %b
+  end_borrow %bb
+  destroy_value %box
+  %t = tuple ()
+  return %t
+
+bb2:
+  end_borrow %bb
+  destroy_value [dead_end] %box
+  unreachable
+}
+
+// CHECK-LABEL: sil [ossa] @box_dead_end_initialized :
+// CHECK:       bb2:
+// CHECK-NEXT:    end_borrow
+// CHECK-NEXT:    destroy_value [dead_end]
+// CHECK-NEXT:    unreachable
+// CHECK-LABEL: } // end sil function 'box_dead_end_initialized'
+sil [ossa] [unresolved] @box_dead_end_initialized : $@convention(thin) (Builtin.Int1) -> () {
+bb0(%c : $Builtin.Int1):
+  %getFn = function_ref @getK : $@convention(thin) () -> @owned Kl
+  %useFn = function_ref @useK : $@convention(thin) (@guaranteed Kl) -> ()
+  %box = alloc_box ${ let Kl }, let, name "x"
+  %bb = begin_borrow [lexical] [var_decl] %box
+  %pb = project_box %bb, 0
+  %k = apply %getFn() : $@convention(thin) () -> @owned Kl
+  store %k to [init] %pb
+  cond_br %c, bb1, bb2
+
+bb1:
+  %b = load_borrow %pb
+  apply %useFn(%b) : $@convention(thin) (@guaranteed Kl) -> ()
+  end_borrow %b
+  end_borrow %bb
+  destroy_value %box
+  %t = tuple ()
+  return %t
+
+bb2:
+  end_borrow %bb
+  destroy_value [dead_end] %box
+  unreachable
+}
