@@ -2817,11 +2817,13 @@ TranslationPathComponent::get(SILGenFunction &SGF, SILLocation loc,
       return RValue(SGF, loc, getSubstFormalType(), base);
     }
 
-    // Otherwise, load the value and put it into an RValue.
+    // Otherwise, load the value and put it into an RValue. A noncopyable value
+    // that's projected for modification is moved out of the base.
     return RValue(SGF, loc, getSubstFormalType(),
                   SGF.emitLoad(loc, base.getValue(),
                                SGF.getTypeLowering(base.getType()),
-                               SGFContext(), IsNotTake));
+                               SGFContext(),
+                               IsTake_t(movesValueOutOfBase(base))));
   }();
 
   // Map the base value to its substituted representation.
@@ -2833,13 +2835,45 @@ void TranslationPathComponent::set(SILGenFunction &SGF, SILLocation loc,
                                    ManagedValue base) && {
   assert(base.getType().isAddress() &&
          "Only support setting bases that have addresses");
+  bool isBaseUninitialized = movesValueOutOfBase(base);
   RValue value = std::move(valueSource).getAsRValue(SGF);
 
   // Map the value to the original pattern.
   RValue newValue = std::move(*this).untranslate(SGF, loc, std::move(value));
 
-  // Store to the base.
+  // Store to the base. If the value was moved out of the base to be modified,
+  // move the new value back in.
+  if (isBaseUninitialized) {
+    std::move(newValue).getAsSingleValue(SGF, loc).forwardInto(SGF, loc,
+                                                               base.getValue());
+    return;
+  }
   std::move(newValue).assignInto(SGF, loc, base.getValue());
+}
+
+bool TranslationPathComponent::movesValueOutOfBase(ManagedValue base) const {
+  // A noncopyable value can't be copied out of the base and assigned over.
+  return !isReadAccess(getAccessKind()) && !isConsumeAccess(getAccessKind()) &&
+         base.getType().isAddress() &&
+         base.getType().isMoveOnly(/*orWrapped=*/false);
+}
+
+ManagedValue TranslationPathComponent::project(SILGenFunction &SGF,
+                                               SILLocation loc,
+                                               ManagedValue base) && {
+  // Modifying a translation of a noncopyable value moves the value out of the
+  // base, and the writeback moves the result back in, so the base is
+  // uninitialized in between. Do this within an opaque access, which the move
+  // checker treats as a modification of the base in place. Otherwise, it would
+  // diagnose a consumption of storage that can't be consumed, such as a class
+  // property, or a reinitialization of part of a value.
+  if (movesValueOutOfBase(base)) {
+    base = enterAccessScope(SGF, loc, ManagedValue(), base, getTypeData(),
+                            getAccessKind(), SILAccessEnforcement::Static,
+                            /*actorIso*/ std::nullopt,
+                            /*no nested conflict*/ true);
+  }
+  return std::move(*this).LogicalPathComponent::project(SGF, loc, base);
 }
 
 namespace {
