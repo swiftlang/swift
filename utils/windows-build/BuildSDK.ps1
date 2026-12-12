@@ -57,6 +57,13 @@ Default: Architectures
 The kinds of runtime libraries to build: dynamic, static or both.
 Default: dynamic, static
 
+.PARAMETER Steps
+What to build, by default all of it:
+- CDispatch: only the C libdispatch of the dynamic SDK of each architecture,
+  which the Stage2 compilers use, so that they can be configured while the
+  rest of the SDK builds.
+- SDK: the SDK, including the C libdispatch.
+
 .PARAMETER EnableCaching
 Enable build caching using LLVM CAS to speed up rebuilds.
 
@@ -120,6 +127,8 @@ param
   [string[]] $SupportedArchitectures = @(),
   [ValidatePattern("^(dynamic|static)(,(dynamic|static))*$")]
   [string[]] $LinkModes = @("dynamic", "static"),
+  [ValidatePattern("^(CDispatch|SDK)(,(CDispatch|SDK))*$")]
+  [string[]] $Steps = @("CDispatch", "SDK"),
 
   [switch] $EnableCaching,
 
@@ -150,6 +159,8 @@ if ($Architectures.Length -eq 1) { $Architectures = $Architectures[0].Split(",")
 if ($SupportedArchitectures.Length -eq 1) { $SupportedArchitectures = $SupportedArchitectures[0].Split(",") }
 
 if ($LinkModes.Length -eq 1) { $LinkModes = $LinkModes[0].Split(",") }
+
+if ($Steps.Length -eq 1) { $Steps = $Steps[0].Split(",") }
 
 if ($UseHostToolchain -is [string]) {
   $UseHostToolchain = [System.Convert]::ToBoolean($UseHostToolchain)
@@ -859,10 +870,8 @@ function Build-SDK([Hashtable] $Platform, [Hashtable] $Context) {
     # Match Build-SDKDependencies: pick GNU drivers for non-Windows targets.
     $CDispatchC   = if ($Platform.OS -eq [OS]::Windows) { "$Compilers.C"   } else { "$Compilers.GNUC"   }
     $CDispatchCXX = if ($Platform.OS -eq [OS]::Windows) { "$Compilers.CXX" } else { "$Compilers.GNUCXX" }
+    # The dependencies of Foundation are built before the SDKs.
     Build-CDispatch $Platform -CCompiler $CDispatchC -CXXCompiler $CDispatchCXX -Phase $Variant
-    if ($BuildFoundation) {
-      Build-SDKDependencies @($Platform) -Compilers $Compilers
-    }
 
     # ── Core ──────────────────────────────────────────────────────────────────
     Measure-OperationTime $Platform "Build-${Variant}Runtime" {
@@ -1328,6 +1337,17 @@ function Build-Inspect([Hashtable] $Platform,
 
 try {
 
+if ($Steps -notcontains "SDK") {
+  foreach ($Build in $SDKBuilds) {
+    $C = if ($Build.OS -eq [OS]::Windows) { "Stage1.C" } else { "Stage1.GNUC" }
+    $CXX = if ($Build.OS -eq [OS]::Windows) { "Stage1.CXX" } else { "Stage1.GNUCXX" }
+    Measure-OperationTime $Build Build-CDispatch -SummaryVariant "Dynamic" {
+      Build-CDispatch $Build -CCompiler $C -CXXCompiler $CXX -Phase "Dynamic"
+    }
+  }
+  exit 0
+}
+
 if ($IncludeDS2) {
   # The builds of the other platforms share the build tree of this tool.
   Invoke-Exclusively "RegsGen2" {
@@ -1454,5 +1474,5 @@ if ($OS -eq [OS]::Windows) {
   Write-BuildError $_
   exit 1
 } finally {
-  Write-BuildTimings "$BinaryCache\build-timings-BuildSDK-$Platform-$($Architectures -join "-").json"
+  Write-BuildTimings "$BinaryCache\build-timings-BuildSDK-$Platform-$($Architectures -join "-")$(if ($Steps -notcontains "SDK") { "-CDispatch" }).json"
 }
