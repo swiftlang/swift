@@ -5408,6 +5408,13 @@ public:
     const auto *clangFD = cast<clang::FunctionDecl>(req->getClangDecl());
     StringRef cxxName = req->getCDeclName();
 
+    // FIXME: Support instance methods.
+    if (cand->isInstanceMember()) {
+      diagnose(cand, diag::cxx_safe_impl_unsupported, cand,
+               /*instance methods*/ 0);
+      return true;
+    }
+
     // A function that has a definition cannot be implemented at all, whatever
     // the implementation's signature.
     if (diagnoseCxxFuncDefined(clangFD, cand, cxxName))

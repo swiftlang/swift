@@ -603,7 +603,10 @@ void Decl::attachInternalMacro(MacroDecl *macro, MacroRole role) {
   // source lookup cache may already have been populated. The normal
   // cache-population path won't find it; register the names it introduces
   // explicitly so unqualified lookup of those names finds the expanded peer.
-  getModuleContext()->recordMacroIntroducedNames(this, customAttr, macro, role);
+  // The peer of a member is not a top-level declaration.
+  if (getDeclContext()->isModuleScopeContext())
+    getModuleContext()->recordMacroIntroducedNames(this, customAttr, macro,
+                                                   role);
 }
 
 unsigned Decl::getAttachedMacroDiscriminator(DeclBaseName macroName,

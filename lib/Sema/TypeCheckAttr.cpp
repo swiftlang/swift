@@ -1819,18 +1819,12 @@ void swift::attachSafeFFImplPeerMacroIfNeeded(Decl *decl) {
   if (!ctx.LangOpts.hasFeature(Feature::SafeForeignFunctionImpl))
     return;
 
-  // A `@cxx @implementation` at the top level qualifies too.
+  // A `@cxx @implementation` qualifies too.
   bool isCxx = AFD->getAttrs().hasAttribute<CxxDeclAttr>();
-  if (isCxx) {
-    // FIXME: Support members of C++ types and namespaces.
-    if (AFD->getDeclContext()->isTypeContext())
-      return;
-  } else {
-    auto *cdeclAttr =
-        AFD->getAttrs().getAttribute<CDeclAttr>(/*AllowInvalid=*/true);
-    if (!cdeclAttr || cdeclAttr->Underscored)
-      return;
-  }
+  auto *cdeclAttr =
+      AFD->getAttrs().getAttribute<CDeclAttr>(/*AllowInvalid=*/true);
+  if (!isCxx && (!cdeclAttr || cdeclAttr->Underscored))
+    return;
 
   // An implementation that could implement any of several overloads, which
   // the attribute checker diagnoses, implements nothing.
@@ -1846,6 +1840,11 @@ void swift::attachSafeFFImplPeerMacroIfNeeded(Decl *decl) {
   // ObjCImplementationChecker diagnoses that, so generate no entry point.
   if (!isCxx && cast<clang::FunctionDecl>(importedAFD->getClangDecl())
                         ->getLanguageLinkage() == clang::CXXLanguageLinkage)
+    return;
+
+  // A static implementation of an instance method, or the reverse, which the
+  // implementation checker diagnoses, implements nothing.
+  if (AFD->isInstanceMember() != importedAFD->isInstanceMember())
     return;
 
   // A duplicate implementation, which resolving it has just diagnosed,
@@ -2040,20 +2039,14 @@ visitObjCImplementationAttr(ObjCImplementationAttr *attr) {
       }
       auto *cdeclAttr = dyn_cast<CDeclAttr>(langAttr);
       if (isa<CxxDeclAttr>(langAttr)) {
-        // FIXME: Support members of C++ types and namespaces. An instance
-        // method in an extension of a `Ref` of a cell is one too.
+        // visitCxxDeclAttr diagnoses `@cxx` in a type context that it does not
+        // allow.
         auto *dc = AFD->getDeclContext();
         bool isConstCell;
         bool hasCellSelf = isa<FuncDecl>(AFD) && AFD->isInstanceMember() &&
                            importer::getCellSelfRecord(dc, isConstCell);
-        if (importer::isClangNamespace(dc) || importer::isClangCxxRecord(dc) ||
-            hasCellSelf) {
-          diagnoseAndRemoveAttr(attr, diag::cxx_safe_impl_unsupported, AFD,
-                                /*members*/ 0);
-          return;
-        }
-        // visitCxxDeclAttr diagnoses `@cxx` in any other type context.
-        if (dc->isTypeContext()) {
+        if (dc->isTypeContext() && !importer::isClangNamespace(dc) &&
+            !importer::isClangCxxRecord(dc) && !hasCellSelf) {
           attr->setInvalid();
           return;
         }

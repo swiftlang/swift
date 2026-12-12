@@ -2037,9 +2037,13 @@ synthesizeExpectedSafeFFImplDecl(ClangImporter::Implementation &Impl,
     labels.push_back(importedParam->getArgumentName());
   }
 
+  // A member of a C++ namespace, or a static method.
+  auto staticSpelling = importedFD->isStatic()
+                            ? StaticSpellingKind::KeywordStatic
+                            : StaticSpellingKind::None;
   auto *decl = FuncDecl::createImplicit(
-      ctx, StaticSpellingKind::None,
-      DeclName(ctx, importedFD->getBaseName(), labels), SourceLoc(),
+      ctx, staticSpelling, DeclName(ctx, importedFD->getBaseName(), labels),
+      SourceLoc(),
       /*Async=*/false, /*Throws=*/false, /*ThrownType=*/Type(),
       /*GenericParams=*/nullptr, ParameterList::create(ctx, params),
       importedFD->getResultInterfaceType(), dc);
@@ -2077,9 +2081,16 @@ void emitPeerSignature(llvm::raw_ostream &os,
   } else {
     os << "@c @implementation\n";
   }
-  if (StringRef access = getAccessLevelSpelling(safeDecl->getFormalAccess());
-      !access.empty())
-    os << access << " ";
+  // The access level an extension gives its members needs no modifier, which
+  // would be redundant there.
+  AccessLevel access = safeDecl->getFormalAccess();
+  auto *ext = dyn_cast<ExtensionDecl>(safeDecl->getDeclContext());
+  if (!ext || ext->getDefaultAccessLevel() != access)
+    if (StringRef spelling = getAccessLevelSpelling(access); !spelling.empty())
+      os << spelling << " ";
+  // A member of a C++ namespace, or a static method.
+  if (importedAFD->isStatic())
+    os << "static ";
   os << "func ";
   printSwiftIdentifier(importedAFD->getBaseIdentifier(), os);
   os << "(";
@@ -2257,10 +2268,9 @@ std::string SafeFFImplMacro::expandAttached(ASTContext &ctx,
   auto *sourceParams = safeDecl->getParameters();
 
   // The forwarding loop below indexes `infos` (clang parameter domain) by the
-  // imported Swift parameter position. The signatures always align for a plain
-  // top level C or C++ function, but a `swift_name`/`swift_error` remapping
-  // could make them diverge in the future when ObjC or C++ member support is
-  // added.
+  // imported Swift parameter position. The signatures always align for a C or
+  // C++ function, but a `swift_name`/`swift_error` remapping could make them
+  // diverge in the future when ObjC support is added.
   if (targetParams->size() != clangFD->getNumParams()) {
     DLOG("Mismatching parameter lists between Swift and clang decls\n");
     return cannotLower(safeDecl);

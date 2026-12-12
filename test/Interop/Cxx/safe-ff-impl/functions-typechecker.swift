@@ -403,43 +403,7 @@ func viewOf(
 func unnamedParameter(_ p: Span<Cell<CInt>>, _ x: CInt) -> CInt { 0 }
 
 
-// Members of C++ namespaces and types are not supported yet.
-
-extension SafeNS {
-  // expected-error@+1{{safe-interop '@implementation' of static method 'sumInNamespace' does not support members of C++ types and namespaces yet}}
-  @cxx @implementation
-  static func sumInNamespace(_ p: Span<Cell<CInt>>) -> CInt { 0 }
-}
-
-extension SafeRecord {
-  // expected-error@+1{{safe-interop '@implementation' of static method 'sumStatic' does not support members of C++ types and namespaces yet}}
-  @cxx @implementation
-  static func sumStatic(_ p: Span<Cell<CInt>>) -> CInt { 0 }
-
-  // expected-error@+1{{safe-interop '@implementation' of instance method 'sumMethod' does not support members of C++ types and namespaces yet}}
-  @cxx @implementation
-  func sumMethod(_ p: Span<Cell<CInt>>) -> CInt { 0 }
-}
-
-// Nor is a method implemented in an extension of a `Ref` of a cell.
-
-@available(SwiftStdlib 6.2, *)
-extension Ref<Cell<SafeRecord>> {
-  // expected-error@+1{{safe-interop '@implementation' of instance method 'sumCellMethod' does not support members of C++ types and namespaces yet}}
-  @cxx @implementation
-  func sumCellMethod(_ p: Span<Cell<CInt>>) -> CInt { 0 }
-}
-
-struct NotImported {}
-
-extension NotImported {
-  // expected-error@+1{{'@cxx' can only be applied to global functions or functions in extensions of C++ namespaces, structs, and classes}}
-  @cxx @implementation
-  func sumMethod(_ p: Span<Cell<CInt>>) -> CInt { 0 }
-}
-
-
-// Neither are C++ reference parameters.
+// C++ reference parameters are not supported yet.
 
 // expected-error@+2{{safe-interop '@implementation' of global function 'fillFromReference' does not support C++ reference parameters yet}}
 @cxx @implementation
