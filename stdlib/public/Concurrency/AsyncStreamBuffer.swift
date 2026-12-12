@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2020-2021 Apple Inc. and the Swift project authors
+// Copyright (c) 2020-2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -52,489 +52,674 @@ func _lock(_ ptr: UnsafeRawPointer)
 func _unlock(_ ptr: UnsafeRawPointer)
 #endif
 
-@available(SwiftStdlib 5.1, *)
-extension AsyncStream {
+fileprivate func _lockCreate() -> UnsafeRawPointer {
+  let ptr = unsafe UnsafeMutableRawPointer.allocate(
+    byteCount: _lockWordCount() * MemoryLayout<UnsafeRawPointer>.stride,
+    alignment: MemoryLayout<UnsafeRawPointer>.alignment
+  )
+
+  unsafe _lockInit(ptr)
+
+  return UnsafeRawPointer(ptr)
+}
+
+/// The state machine backing the continuation-based variant of `Async{Throwing}Stream`.
+///
+/// States:
+///
+///   - `idle`: The stream buffers new elements depending on its `BufferingPolicy`.
+///   **The buffer can be empty.**
+///   - `waiting`: The stream enqueues new consumers.
+///   **The queue is never empty.**
+///   - `draining`:  New consumers drain the buffer. **The stream rejects new elements.**
+///   **The buffer starts with at least one element.**
+///   - `terminating`: New consumers are enqueued. **The stream rejects new elements.**
+///   **The queue can be empty.**
+///   - `terminated`: **The stream rejects new elements.**
+///   **New consumers are resumed immediately.**
+///
+/// Transitions:
+///
+/// ```text
+/// Current State   Possible Next State
+/// -------------   -------------------
+/// idle          ->  idle, waiting, draining, terminating, terminated
+/// waiting       ->  idle, waiting, terminating
+/// draining      ->  draining, terminating, terminated
+/// terminating   ->  terminating, terminated
+/// terminated    ->  terminated
+/// ```
+///
+/// Actions:
+///
+/// - `YieldAction`:
+///   - `resume`:  The oldest queued consumer is resumed with the newly yielded value.
+///   - `none`:  No action is taken.
+///
+/// - `NextAction`:
+///   - `resume`: The new consumer is resumed with the oldest buffered element or `nil`.
+///   - `throw`: The new consumer is resumed by throwing an error of type `Failure`.
+///   - `none`:  No action is taken.
+///
+/// - `TerminateAction`:
+///   - `finalize`: The `TerminationHandler` and `finalize()` are invoked.
+///   - `none`: No action is taken.
+///
+/// - `FinalizeAction`:
+///   - `resume`: All queued consumers are resumed.
+///   - `none`: No action is taken.
+///
+/// Concurrent Behavior:
+///
+/// The state machine delivers each yielded element to only a **single consumer;**
+/// during concurrent iteration, it enqueues new consumers in a **FIFO queue** and
+/// **eventually resumes** them.
+///
+/// Finishing Behavior:
+///
+/// A stream **terminated due to cancellation is unfinished**,
+/// and can be **finished once during finalization** by calling one of the `finish` methods.
+/// If no such call occurs during finalization (e.g., in `onTermination`),
+/// the stream is **finished automatically** after `onTermination` returns.
+@safe
+internal final class _AsyncStreamStorage<
+  Element, Failure: Error, OnTermination
+>: @unchecked Sendable {
+  struct Continuation {
+    enum BufferingPolicy {
+      case unbounded
+
+      case bufferingOldest(Int)
+
+      case bufferingNewest(Int)
+    }
+
+    enum YieldResult {
+      case enqueued(remaining: Int)
+
+      case dropped(Element)
+
+      case terminated
+    }
+
+    enum Termination {
+      case finished(Failure?)
+
+      case cancelled
+    }
+  }
+
   @safe
-  internal final class _Storage: @unchecked Sendable {
-    typealias TerminationHandler = @Sendable (Continuation.Termination) -> Void
+  struct StateMachine: ~Copyable {
+    typealias Buffer = _Deque<Element>
+    typealias Consumer = UnsafeContinuation<Result<Element?, Failure>, Never> // TODO: Switch to ~Copyable Continuation
+    typealias Consumers = _Deque<Consumer> // TODO: Switch to UniqueDeque
+    typealias TerminationReason = Continuation.Termination
+    typealias TerminationHandler = OnTerminationBox<Element, Failure, OnTermination>
 
-    @unsafe struct State {
-      var continuations = unsafe [UnsafeContinuation<Element?, Never>]()
-      var pending = _Deque<Element>()
-      let limit: Continuation.BufferingPolicy
-      var onTermination: TerminationHandler?
-      var terminal: Bool = false
-
-      init(limit: Continuation.BufferingPolicy) {
-        unsafe self.limit = limit
-      }
-    }
-    // Stored as a singular structured assignment for initialization
-    var state: State
-
-    private init(_doNotCallMe: ()) {
-      fatalError("Storage must be initialized by create")
-    }
-
-    deinit {
-      unsafe state.onTermination?(.cancelled)
-    }
-
-    private func lock() {
-      let ptr =
-        unsafe UnsafeRawPointer(Builtin.projectTailElems(self, UnsafeRawPointer.self))
-      unsafe _lock(ptr)
-    }
-
-    private func unlock() {
-      let ptr =
-        unsafe UnsafeRawPointer(Builtin.projectTailElems(self, UnsafeRawPointer.self))
-      unsafe _unlock(ptr)
-    }
-
-    func getOnTermination() -> TerminationHandler? {
-      lock()
-      let handler = unsafe state.onTermination
-      unlock()
-      return handler
-    }
-
-    func setOnTermination(_ newValue: TerminationHandler?) {
-      lock()
-      unsafe withExtendedLifetime(state.onTermination) {
-        unsafe state.onTermination = newValue
-        unlock()
-      }
-    }
-
-    @Sendable func cancel() {
-      lock()
-      // swap out the handler before we invoke it to prevent double cancel
-      let handler = unsafe state.onTermination
-      unsafe state.onTermination = nil
-      unlock()
-
-      // handler must be invoked before yielding nil for termination
-      handler?(.cancelled)
-
-      finish()
-    }
-
-    func yield(_ value: __owned Element) -> Continuation.YieldResult {
-      var result: Continuation.YieldResult
-      lock()
-      let limit = unsafe state.limit
-      let count = unsafe state.pending.count
-
-      if unsafe !state.continuations.isEmpty {
-        let continuation = unsafe state.continuations.removeFirst()
-        if count > 0 {
-          if unsafe !state.terminal {
-            switch limit {
-            case .unbounded:
-              unsafe state.pending.append(value)
-              result = .enqueued(remaining: .max)
-            case .bufferingOldest(let limit):
-              if count < limit {
-                unsafe state.pending.append(value)
-                result = .enqueued(remaining: limit - (count + 1))
-              } else {
-                result = .dropped(value)
-              }
-            case .bufferingNewest(let limit):
-              if count < limit {
-                unsafe state.pending.append(value)
-                result = .enqueued(remaining: limit - (count + 1))
-              } else if count > 0 {
-                result = unsafe .dropped(state.pending.removeFirst())
-                unsafe state.pending.append(value)
-              } else {
-                result = .dropped(value)
-              }
-            }
-          } else {
-            result = .terminated
-          }
-          let toSend = unsafe state.pending.removeFirst()
-          unlock()
-          unsafe continuation.resume(returning: toSend)
-        } else if unsafe state.terminal {
-          result = .terminated
-          unlock()
-          unsafe continuation.resume(returning: nil)
-        } else {
-          switch limit {
-          case .unbounded:
-            result = .enqueued(remaining: .max)
-          case .bufferingNewest(let limit):
-            result = .enqueued(remaining: limit)
-          case .bufferingOldest(let limit):
-            result = .enqueued(remaining: limit)
-          }
-
-          unlock()
-          unsafe continuation.resume(returning: value)
-        }
-      } else {
-        if unsafe !state.terminal {
-          switch limit {
-          case .unbounded:
-            result = .enqueued(remaining: .max)
-            unsafe state.pending.append(value)
-          case .bufferingOldest(let limit):
-            if count < limit {
-              result = .enqueued(remaining: limit - (count + 1))
-              unsafe state.pending.append(value)
-            } else {
-              result = .dropped(value)
-            }
-          case .bufferingNewest(let limit):
-            if count < limit {
-              unsafe state.pending.append(value)
-              result = .enqueued(remaining: limit - (count + 1))
-            } else if count > 0 {
-              result = unsafe .dropped(state.pending.removeFirst())
-              unsafe state.pending.append(value)
-            } else {
-              result = .dropped(value)
-            }
-          }
-        } else {
-          result = .terminated
-        }
-        unlock()
-      }
-      return result
-    }
-
-    func finish() {
-      lock()
-      let handler = unsafe state.onTermination
-      unsafe state.onTermination = nil
-      unsafe state.terminal = true
-
-      guard unsafe !state.continuations.isEmpty else {
-        unlock()
-        handler?(.finished)
-        return
+    @unsafe
+    enum State: ~Copyable {
+      struct Idle: ~Copyable {
+        var buffer: Buffer
+        let bufferingPolicy: Continuation.BufferingPolicy
+        var terminationHandler: TerminationHandler?
       }
 
-      // Hold on to the continuations to resume outside the lock.
-      let continuations = unsafe state.continuations
-      unsafe state.continuations.removeAll()
-
-      unlock()
-      handler?(.finished)
-
-      for unsafe continuation in unsafe continuations {
-        unsafe continuation.resume(returning: nil)
-      }
-    }
-
-    func next(_ continuation: UnsafeContinuation<Element?, Never>) {
-      lock()
-      unsafe state.continuations.append(continuation)
-      if unsafe state.pending.count > 0 {
-        let cont = unsafe state.continuations.removeFirst()
-        let toSend = unsafe state.pending.removeFirst()
-        unlock()
-        unsafe cont.resume(returning: toSend)
-      } else if unsafe state.terminal {
-        let cont = unsafe state.continuations.removeFirst()
-        unlock()
-        unsafe cont.resume(returning: nil)
-      } else {
-        unlock()
+      @unsafe
+      struct Waiting: ~Copyable {
+        var consumers: Consumers
+        let bufferingPolicy: Continuation.BufferingPolicy
+        var terminationHandler: TerminationHandler?
       }
 
-    }
-
-    func next() async -> Element? {
-      await withTaskCancellationHandler {
-        unsafe await withUnsafeContinuation {
-          unsafe next($0)
-        }
-      } onCancel: { [cancel] in
-        cancel()
+      struct Draining: ~Copyable {
+        var buffer: Buffer
+        var terminationReason: TerminationReason
+        var terminationHandler: TerminationHandler? // TODO: Remove this in a follow-up PR
       }
+
+      @unsafe
+      struct Terminating: ~Copyable {
+        var consumers: Consumers
+        var terminationReason: TerminationReason
+        var terminationHandler: TerminationHandler? // TODO: Remove this in a follow-up PR
+      }
+
+      struct Terminated: ~Copyable {
+        var failure: Failure?
+        var terminationHandler: TerminationHandler? // TODO: Remove this in a follow-up PR
+      }
+
+      case idle(Idle)
+
+      case waiting(Waiting)
+
+      case draining(Draining)
+
+      case terminating(Terminating)
+
+      case terminated(Terminated)
     }
 
-    static func create(limit: Continuation.BufferingPolicy) -> _Storage {
-      let minimumCapacity = _lockWordCount()
-      let storage = unsafe Builtin.allocWithTailElems_1(
-        _Storage.self,
-          minimumCapacity._builtinWordValue,
-          UnsafeRawPointer.self
+    @unsafe
+    enum YieldAction: ~Copyable {
+      case resume(
+        consumer: Consumer,
+        element: Element,
+        yieldResult: Continuation.YieldResult
       )
 
-      let state =
-        unsafe UnsafeMutablePointer<State>(Builtin.addressof(&storage.state))
-      unsafe state.initialize(to: State(limit: limit))
-      let ptr = unsafe UnsafeRawPointer(
-        Builtin.projectTailElems(storage, UnsafeRawPointer.self))
-      unsafe _lockInit(ptr)
-      return storage
+      case none(yieldResult: Continuation.YieldResult)
+    }
+
+    @unsafe
+    enum NextAction: ~Copyable {
+      case resume(
+        consumer: Consumer,
+        element: Element?
+      )
+
+      case `throw`(
+        consumer: Consumer,
+        failure: Failure
+      )
+
+      case none
+    }
+
+    enum TerminateAction: ~Copyable {
+      case finalize(terminationHandler: TerminationHandler?)
+
+      case none
+    }
+
+    @unsafe
+    enum FinalizeAction: ~Copyable {
+      case resume(
+        consumers: Consumers,
+        failure: Failure?
+      )
+
+      case none
+    }
+
+    private var state: State
+
+    init(state: consuming State) {
+      unsafe self.state = unsafe state
+    }
+
+    init(bufferingPolicy: Continuation.BufferingPolicy) {
+      unsafe self.state = unsafe .idle(.init(
+        buffer: [],
+        bufferingPolicy: bufferingPolicy
+      ))
+    }
+  }
+
+  private let lock: UnsafeRawPointer
+  private var stateMachine: StateMachine
+
+  init(bufferingPolicy: Continuation.BufferingPolicy) {
+    unsafe self.lock = _lockCreate()
+    self.stateMachine = StateMachine(
+      bufferingPolicy: bufferingPolicy
+    )
+  }
+
+  deinit {
+    self.terminate(.cancelled)
+    unsafe self.lock.deallocate()
+  }
+}
+
+extension _AsyncStreamStorage.StateMachine {
+  enum BufferingNewestDecision {
+    case append
+
+    case dropOldestValue
+
+    case dropNewValue
+
+    init(bufferCount: Int, limit: Int) {
+      if bufferCount < limit && limit > .zero {
+        self = .append
+
+      } else if bufferCount >= limit && limit > .zero {
+        self = .dropOldestValue
+
+      } else {
+        self = .dropNewValue
+      }
+    }
+  }
+
+  func getOnTermination() -> TerminationHandler? {
+    switch unsafe self.state { // TODO: Return a TerminationHandler only in certain states
+    case .idle(let idle):
+      return idle.terminationHandler
+
+    case .waiting(let waiting):
+      return unsafe waiting.terminationHandler
+
+    case .draining(let draining):
+      return draining.terminationHandler
+
+    case .terminating(let terminating):
+      return unsafe terminating.terminationHandler
+
+    case .terminated(let terminated):
+      return terminated.terminationHandler
+    }
+  }
+
+  mutating func setOnTermination(_ newValue: consuming TerminationHandler?) -> TerminationHandler? {
+    let previous: TerminationHandler?
+
+    switch unsafe consume self.state { // TODO: Set a TerminationHandler only in certain states
+    case .idle(var idle):
+      previous = idle.terminationHandler
+      idle.terminationHandler = newValue
+      unsafe self = .init(state: .idle(idle))
+
+    case .waiting(var waiting):
+      previous = unsafe waiting.terminationHandler
+      unsafe waiting.terminationHandler = newValue
+      unsafe self = .init(state: .waiting(waiting))
+
+    case .draining(var draining):
+      previous = draining.terminationHandler
+      draining.terminationHandler = newValue
+      unsafe self = .init(state: .draining(draining))
+
+    case .terminating(var terminating):
+      previous = unsafe terminating.terminationHandler
+      unsafe terminating.terminationHandler = newValue
+      unsafe self = .init(state: .terminating(terminating))
+
+    case .terminated(var terminated):
+      previous = terminated.terminationHandler
+      terminated.terminationHandler = newValue
+      unsafe self = .init(state: .terminated(terminated))
+    }
+
+    return previous
+  }
+
+  mutating func yield(_ value: consuming sending Element) -> YieldAction {
+    switch unsafe consume self.state {
+    case .idle(var idle):
+      switch idle.bufferingPolicy {
+      case .unbounded:
+        idle.buffer.append(value)
+        unsafe self = .init(state: .idle(idle))
+        return unsafe .none(yieldResult: .enqueued(remaining: .max))
+
+      case .bufferingOldest(let limit):
+        if idle.buffer.count < limit {
+          idle.buffer.append(value)
+          let count = idle.buffer.count
+          unsafe self = .init(state: .idle(idle))
+          return unsafe .none(yieldResult: .enqueued(remaining: limit - count))
+
+        } else {
+          unsafe self = .init(state: .idle(idle))
+          return unsafe .none(yieldResult: .dropped(value))
+        }
+
+      case .bufferingNewest(let limit):
+        let decision = BufferingNewestDecision(
+          bufferCount: idle.buffer.count,
+          limit: limit
+        )
+
+        switch decision {
+        case .append:
+          idle.buffer.append(value)
+          let count = idle.buffer.count
+          unsafe self = .init(state: .idle(idle))
+          return unsafe .none(yieldResult: .enqueued(remaining: limit - count))
+
+        case .dropOldestValue:
+          let droppedValue = idle.buffer.removeFirst()
+          idle.buffer.append(value)
+          unsafe self = .init(state: .idle(idle))
+          return unsafe .none(yieldResult: .dropped(droppedValue))
+
+        case .dropNewValue:
+          unsafe self = .init(state: .idle(idle))
+          return unsafe .none(yieldResult: .dropped(value))
+        }
+      }
+
+    case .waiting(var waiting):
+      let bufferingPolicy = unsafe waiting.bufferingPolicy
+      let consumer = unsafe waiting.consumers.removeFirst()
+
+      if unsafe waiting.consumers.isEmpty {
+        unsafe self = .init(state: .idle(.init(
+          buffer: [],
+          bufferingPolicy: waiting.bufferingPolicy,
+          terminationHandler: waiting.terminationHandler.take()
+        )))
+
+      } else {
+        unsafe self = .init(state: .waiting(waiting))
+      }
+
+      switch bufferingPolicy {
+      case .unbounded:
+        return unsafe .resume(
+          consumer: consumer,
+          element: value,
+          yieldResult: .enqueued(remaining: .max)
+        )
+
+      case .bufferingOldest(let limit), .bufferingNewest(let limit):
+        return unsafe .resume(
+          consumer: consumer,
+          element: value,
+          yieldResult: .enqueued(remaining: limit)
+        )
+      }
+
+    case .draining(let draining):
+      unsafe self = .init(state: .draining(draining))
+      return unsafe .none(yieldResult: .terminated)
+
+    case .terminating(let terminating):
+      unsafe self = .init(state: .terminating(terminating))
+      return unsafe .none(yieldResult: .terminated)
+
+    case .terminated(let terminated):
+      unsafe self = .init(state: .terminated(terminated))
+      return unsafe .none(yieldResult: .terminated)
+    }
+  }
+
+  mutating func next(_ consumer: consuming Consumer) -> NextAction {
+    switch unsafe consume self.state {
+    case .idle(var idle):
+      if idle.buffer.isEmpty {
+        unsafe self = .init(state: .waiting(.init(
+          consumers: [consumer],
+          bufferingPolicy: idle.bufferingPolicy,
+          terminationHandler: idle.terminationHandler.take()
+        )))
+        return unsafe .none
+
+      } else {
+        let element = idle.buffer.removeFirst()
+        unsafe self = .init(state: .idle(idle))
+        return unsafe .resume(
+          consumer: consumer,
+          element: element
+        )
+      }
+
+    case .waiting(var waiting):
+      unsafe waiting.consumers.append(consumer)
+      unsafe self = .init(state: .waiting(waiting))
+      return unsafe .none
+
+    case .draining(var draining):
+      let element = draining.buffer.removeFirst()
+
+      switch draining.terminationReason {
+      case .finished(let failure) where draining.buffer.isEmpty:
+        unsafe self = .init(state: .terminated(.init(
+          failure: failure,
+          terminationHandler: draining.terminationHandler.take()
+        )))
+
+      case .cancelled where draining.buffer.isEmpty:
+        unsafe self = .init(state: .terminating(.init(
+          consumers: [],
+          terminationReason: draining.terminationReason,
+          terminationHandler: draining.terminationHandler.take()
+        )))
+
+      default:
+        unsafe self = .init(state: .draining(draining))
+      }
+
+      return unsafe .resume(
+        consumer: consumer,
+        element: element
+      )
+
+    case .terminating(var terminating):
+      unsafe terminating.consumers.append(consumer)
+      unsafe self = .init(state: .terminating(terminating))
+      return unsafe .none
+
+    case .terminated(let terminated):
+      unsafe self = .init(state: .terminated(.init()))
+
+      switch terminated.failure {
+      case .some(let failure):
+        return unsafe .throw(
+          consumer: consumer,
+          failure: failure
+        )
+
+      case .none:
+        return unsafe .resume(
+          consumer: consumer,
+          element: nil
+        )
+      }
+    }
+  }
+
+  mutating func terminate(_ terminationReason: TerminationReason) -> TerminateAction {
+    switch unsafe consume self.state {
+    case .idle(var idle):
+      switch terminationReason {
+      case .finished(let failure) where idle.buffer.isEmpty:
+        unsafe self = .init(state: .terminated(.init(
+          failure: failure
+        )))
+
+      case .cancelled where idle.buffer.isEmpty:
+        unsafe self = .init(state: .terminating(.init(
+          consumers: [],
+          terminationReason: terminationReason
+        )))
+
+      default:
+        unsafe self = .init(state: .draining(.init(
+          buffer: idle.buffer,
+          terminationReason: terminationReason
+        )))
+      }
+
+      return .finalize(
+        terminationHandler: idle.terminationHandler.take()
+      )
+
+    case .waiting(var waiting):
+      unsafe self = .init(state: .terminating(.init(
+        consumers: waiting.consumers,
+        terminationReason: terminationReason
+      )))
+      return unsafe .finalize(
+        terminationHandler: waiting.terminationHandler.take()
+      )
+
+    case .draining(var draining):
+      if case .cancelled = draining.terminationReason {
+        draining.terminationReason = terminationReason
+      }
+      unsafe self = .init(state: .draining(draining))
+      return .none
+
+    case .terminating(var terminating):
+      if case .cancelled = unsafe terminating.terminationReason {
+        unsafe terminating.terminationReason = terminationReason
+      }
+      unsafe self = .init(state: .terminating(terminating))
+      return .none
+
+    case .terminated(let terminated):
+      unsafe self = .init(state: .terminated(terminated))
+      return .none
+    }
+  }
+
+  mutating func finalize() -> FinalizeAction {
+    switch unsafe consume self.state {
+    case .idle(let idle):
+      unsafe self = .init(state: .idle(idle))
+      return unsafe .none
+
+    case .waiting(let waiting):
+      unsafe self = .init(state: .waiting(waiting))
+      return unsafe .none
+
+    case .draining(var draining):
+      if case .cancelled = draining.terminationReason {
+        draining.terminationReason = .finished(nil)
+      }
+      unsafe self = .init(state: .draining(draining))
+      return unsafe .none
+
+    case .terminating(var terminating):
+      let failure: Failure?
+
+      switch unsafe terminating.terminationReason {
+      case .finished(let withFailure):
+        failure = withFailure
+
+      case .cancelled:
+        failure = nil
+      }
+
+      if unsafe terminating.consumers.isEmpty {
+        unsafe self = .init(state: .terminated(.init(
+          failure: failure,
+          terminationHandler: terminating.terminationHandler.take()
+        )))
+        return unsafe .none
+
+      } else {
+        unsafe self = .init(state: .terminated(.init(
+          terminationHandler: terminating.terminationHandler.take()
+        )))
+        return unsafe .resume(
+          consumers: terminating.consumers,
+          failure: failure
+        )
+      }
+
+    case .terminated(let terminated):
+      unsafe self = .init(state: .terminated(terminated))
+      return unsafe .none
     }
   }
 }
 
-@available(SwiftStdlib 5.1, *)
-extension AsyncThrowingStream {
+extension _AsyncStreamStorage {
+  func getOnTermination() -> StateMachine.TerminationHandler? {
+    return withLock { state in
+      return state.getOnTermination()
+    }
+  }
+
+  func setOnTermination(_ newValue: StateMachine.TerminationHandler?) {
+    // The handler we're replacing must be released after the lock is
+    // dropped: an adopter may have composed a chain of handlers, and releasing
+    // that chain can run arbitrary `deinit` code
+    let previous = withLock { state in
+      return state.setOnTermination(newValue)
+    }
+    withExtendedLifetime(previous) {}
+  }
+
+  func yield(_ value: consuming sending Element) -> Continuation.YieldResult {
+    unsafe _lock(self.lock)
+    let action = unsafe self.stateMachine.yield(value)
+    unsafe _unlock(self.lock)
+
+    switch unsafe consume action {
+    case .resume(let consumer, let element, let yieldResult):
+      unsafe consumer.resume(returning: .success(element))
+      return yieldResult
+
+    case .none(let yieldResult):
+      return yieldResult
+    }
+  }
+
+  func next(_ consumer: consuming StateMachine.Consumer) {
+    let action = withLock { state in
+      return unsafe state.next(consumer)
+    }
+
+    switch unsafe consume action {
+    case .resume(let consumer, let element):
+      unsafe consumer.resume(returning: .success(element))
+
+    case .throw(let consumer, let failure):
+      unsafe consumer.resume(returning: .failure(failure))
+
+    case .none:
+      return
+    }
+  }
+
+  nonisolated(nonsending) func next() async throws(Failure) -> Element? {
+    return try await withTaskCancellationHandler {
+      return unsafe await withUnsafeContinuation { consumer in
+        unsafe self.next(consumer)
+      }
+    } onCancel: {
+      self.terminate(.cancelled)
+    }.get()
+  }
+
+  func terminate(_ terminationReason: Continuation.Termination) {
+    let terminateAction = withLock { state in
+      return state.terminate(terminationReason)
+    }
+
+    guard
+      case .finalize(let terminationHandler) = consume terminateAction
+    else { return }
+
+    terminationHandler?.call(terminationReason)
+
+    let finalizeAction = withLock { state in
+      return unsafe state.finalize()
+    }
+
+    switch unsafe consume finalizeAction {
+    case .resume(var consumers, let failure):
+      if let failure {
+        let consumer = unsafe consumers.removeFirst()
+        unsafe consumer.resume(returning: .failure(failure))
+      }
+
+      while let consumer = unsafe consumers.popFirst() {
+        unsafe consumer.resume(returning: .success(nil))
+      }
+
+    case .none:
+      return
+    }
+  }
+}
+
+extension _AsyncStreamStorage {
   @safe
-  internal final class _Storage: @unchecked Sendable {
-    typealias TerminationHandler = @Sendable (Continuation.Termination) -> Void
-    enum Terminal {
-      case finished
-      case failed(Failure)
-    }
+  private func withLock<Value: ~Copyable>(
+    _ body: (inout StateMachine) -> Value
+  ) -> Value {
+    unsafe _lock(self.lock)
 
-    @unsafe struct State {
-      var continuation: UnsafeContinuation<Element?, Error>?
-      var pending = _Deque<Element>()
-      let limit: Continuation.BufferingPolicy
-      var onTermination: TerminationHandler?
-      var terminal: Terminal?
+    defer { unsafe _unlock(self.lock) }
 
-      init(limit: Continuation.BufferingPolicy) {
-        unsafe self.limit = limit
-      }
-    }
-    // Stored as a singular structured assignment for initialization
-    var state: State
-
-    private init(_doNotCallMe: ()) {
-      fatalError("Storage must be initialized by create")
-    }
-
-    deinit {
-      unsafe state.onTermination?(.cancelled)
-    }
-
-    private func lock() {
-      let ptr =
-        unsafe UnsafeRawPointer(Builtin.projectTailElems(self, UnsafeRawPointer.self))
-      unsafe _lock(ptr)
-    }
-
-    private func unlock() {
-      let ptr =
-        unsafe UnsafeRawPointer(Builtin.projectTailElems(self, UnsafeRawPointer.self))
-      unsafe _unlock(ptr)
-    }
-
-    func getOnTermination() -> TerminationHandler? {
-      lock()
-      let handler = unsafe state.onTermination
-      unlock()
-      return handler
-    }
-
-    func setOnTermination(_ newValue: TerminationHandler?) {
-      lock()
-      unsafe withExtendedLifetime(state.onTermination) {
-        unsafe state.onTermination = newValue
-        unlock()
-      }
-    }
-
-    @Sendable func cancel() {
-      lock()
-      // swap out the handler before we invoke it to prevent double cancel
-      let handler = unsafe state.onTermination
-      unsafe state.onTermination = nil
-      unlock()
-
-      // handler must be invoked before yielding nil for termination
-      handler?(.cancelled)
-
-      finish()
-    }
-
-    func yield(_ value: __owned Element) -> Continuation.YieldResult {
-      var result: Continuation.YieldResult
-      lock()
-      let limit = unsafe state.limit
-      let count = unsafe state.pending.count
-      if let continuation = unsafe state.continuation {
-        if count > 0 {
-          if unsafe state.terminal == nil {
-            switch limit {
-            case .unbounded:
-              result = .enqueued(remaining: .max)
-              unsafe state.pending.append(value)
-            case .bufferingOldest(let limit):
-              if count < limit {
-                result = .enqueued(remaining: limit - (count + 1))
-                unsafe state.pending.append(value)
-              } else {
-                result = .dropped(value)
-              }
-            case .bufferingNewest(let limit):
-              if count < limit {
-                unsafe state.pending.append(value)
-                result = .enqueued(remaining: limit - (count + 1))
-              } else if count > 0 {
-                result = unsafe .dropped(state.pending.removeFirst())
-                unsafe state.pending.append(value)
-              } else {
-                result = .dropped(value)
-              }
-            }
-          } else {
-            result = .terminated
-          }
-          unsafe state.continuation = nil
-          let toSend = unsafe state.pending.removeFirst()
-          unlock()
-          unsafe continuation.resume(returning: toSend)
-        } else if let terminal = unsafe state.terminal {
-          result = .terminated
-          unsafe state.continuation = nil
-          unsafe state.terminal = .finished
-          unlock()
-          switch terminal {
-          case .finished:
-            unsafe continuation.resume(returning: nil)
-          case .failed(let error):
-            unsafe continuation.resume(throwing: error)
-          }
-        } else {
-          switch limit {
-          case .unbounded:
-            result = .enqueued(remaining: .max)
-          case .bufferingOldest(let limit):
-            result = .enqueued(remaining: limit)
-          case .bufferingNewest(let limit):
-            result = .enqueued(remaining: limit)
-          }
-
-          unsafe state.continuation = nil
-          unlock()
-          unsafe continuation.resume(returning: value)
-        }
-      } else {
-        if unsafe state.terminal == nil {
-          switch limit {
-          case .unbounded:
-            result = .enqueued(remaining: .max)
-            unsafe state.pending.append(value)
-          case .bufferingOldest(let limit):
-            if count < limit {
-              result = .enqueued(remaining: limit - (count + 1))
-              unsafe state.pending.append(value)
-            } else {
-              result = .dropped(value)
-            }
-          case .bufferingNewest(let limit):
-            if count < limit {
-              unsafe state.pending.append(value)
-              result = .enqueued(remaining: limit - (count + 1))
-            } else if count > 0 {
-              result = unsafe .dropped(state.pending.removeFirst())
-              unsafe state.pending.append(value)
-            } else {
-              result = .dropped(value)
-            }
-          }
-        } else {
-          result = .terminated
-        }
-        unlock()
-      }
-      return result
-    }
-
-    func finish(throwing error: __owned Failure? = nil) {
-      lock()
-      let handler = unsafe state.onTermination
-      unsafe state.onTermination = nil
-      if unsafe state.terminal == nil {
-        if let failure = error {
-          unsafe state.terminal = .failed(failure)
-        } else {
-          unsafe state.terminal = .finished
-        }
-      }
-
-      if let continuation = unsafe state.continuation {
-        if unsafe state.pending.count > 0 {
-          unsafe state.continuation = nil
-          let toSend = unsafe state.pending.removeFirst()
-          unlock()
-          handler?(.finished(error))
-          unsafe continuation.resume(returning: toSend)
-        } else if let terminal = unsafe state.terminal {
-          unsafe state.continuation = nil
-          unlock()
-          handler?(.finished(error))
-          switch terminal {
-          case .finished:
-            unsafe continuation.resume(returning: nil)
-          case .failed(let error):
-            unsafe continuation.resume(throwing: error)
-          }
-        } else {
-          unlock()
-          handler?(.finished(error))
-        }
-      } else {
-        unlock()
-        handler?(.finished(error))
-      }
-    }
-
-    func next(_ continuation: UnsafeContinuation<Element?, Error>) {
-      lock()
-      if unsafe state.continuation == nil {
-        if unsafe state.pending.count > 0 {
-          let toSend = unsafe state.pending.removeFirst()
-          unlock()
-          unsafe continuation.resume(returning: toSend)
-        } else if let terminal = unsafe state.terminal {
-          unsafe state.terminal = .finished
-          unlock()
-          switch terminal {
-          case .finished:
-            unsafe continuation.resume(returning: nil)
-          case .failed(let error):
-            unsafe continuation.resume(throwing: error)
-          }
-        } else {
-          unsafe state.continuation = unsafe continuation
-          unlock()
-        }
-      } else {
-        unlock()
-        fatalError("attempt to await next() on more than one task")
-      }
-    }
-
-    func next() async throws -> Element? {
-      try await withTaskCancellationHandler {
-        try unsafe await withUnsafeThrowingContinuation {
-          unsafe next($0)
-        }
-      } onCancel: { [cancel] in
-        cancel()
-      }
-    }
-
-    static func create(limit: Continuation.BufferingPolicy) -> _Storage {
-      let minimumCapacity = _lockWordCount()
-      let storage = unsafe Builtin.allocWithTailElems_1(
-        _Storage.self,
-          minimumCapacity._builtinWordValue,
-          UnsafeRawPointer.self
-      )
-
-      let state =
-        unsafe UnsafeMutablePointer<State>(Builtin.addressof(&storage.state))
-      unsafe state.initialize(to: State(limit: limit))
-      let ptr = unsafe UnsafeRawPointer(
-        Builtin.projectTailElems(storage, UnsafeRawPointer.self))
-      unsafe _lockInit(ptr)
-      return storage
-    }
+    return body(&self.stateMachine)
   }
 }
 

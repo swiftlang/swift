@@ -98,6 +98,10 @@ import Swift
 ///
 @available(SwiftStdlib 5.1, *)
 public struct AsyncStream<Element> {
+  internal typealias Storage = _AsyncStreamStorage<
+    Element, Never, Continuation.Termination
+  >
+
   /// A mechanism to interface between synchronous code and an asynchronous
   /// stream.
   ///
@@ -122,7 +126,7 @@ public struct AsyncStream<Element> {
       /// The stream finished as a result of cancellation.
       case cancelled
     }
-    
+
     /// A type that indicates the result of yielding a value to a client, by
     /// way of the continuation.
     ///
@@ -181,7 +185,7 @@ public struct AsyncStream<Element> {
       case bufferingNewest(Int)
     }
 
-    let storage: _Storage
+    let storage: Storage
 
     /// Resume the task awaiting the next iteration point by having it return
     /// normally from its suspension point with a given element.
@@ -197,7 +201,7 @@ public struct AsyncStream<Element> {
     /// without blocking for any awaiting consumption from the iteration.
     @discardableResult
     public func yield(_ value: sending Element) -> YieldResult {
-      storage.yield(value)
+      storage.yield(value).asStreamYieldResult()
     }
 
     /// Resume the task awaiting the next iteration point by having it return
@@ -207,7 +211,7 @@ public struct AsyncStream<Element> {
     /// finish, the stream enters a terminal state and doesn't produce any
     /// additional elements.
     public func finish() {
-      storage.finish()
+      storage.terminate(.finished(nil))
     }
 
     /// A callback to invoke when canceling iteration of an asynchronous
@@ -229,30 +233,32 @@ public struct AsyncStream<Element> {
     /// ``withTaskCancellationHandler(operation:onCancel:)-(_,()->Void)``.
     public var onTermination: (@Sendable (Termination) -> Void)? {
       get {
-        return storage.getOnTermination()
+        return unbox(storage.getOnTermination())
       }
       nonmutating set {
-        storage.setOnTermination(newValue)
+        storage.setOnTermination(box(newValue))
       }
     }
   }
 
   final class _Context {
-    let storage: _Storage?
+    let storage: Storage?
     let produce: () async -> Element?
 
-    init(storage: _Storage? = nil, produce: @escaping () async -> Element?) {
+    init(
+      storage: Storage? = nil,
+      produce: @escaping () async -> Element?
+    ) {
       self.storage = storage
       self.produce = produce
     }
 
     deinit {
-      storage?.cancel()
+      storage?.terminate(.cancelled)
     }
   }
 
   let context: _Context
-  
 
   /// Constructs an asynchronous stream for an element type, using the
   /// specified buffering policy and element-producing closure.
@@ -301,11 +307,12 @@ public struct AsyncStream<Element> {
     bufferingPolicy limit: Continuation.BufferingPolicy = .unbounded,
     _ build: (Continuation) -> Void
   ) {
-    let storage: _Storage = .create(limit: limit)
+    let storage: Storage = .init(
+      bufferingPolicy: limit.asStorageBufferingPolicy()
+    )
     context = _Context(storage: storage, produce: storage.next)
     build(Continuation(storage: storage))
   }
-
   
   /// Constructs an asynchronous stream from a given element-producing
   /// closure, with an optional closure to handle cancellation.
@@ -442,7 +449,7 @@ extension AsyncStream.Continuation {
   ) -> YieldResult {
     switch result {
     case .success(let val):
-      return storage.yield(val)
+      return storage.yield(val).asStreamYieldResult()
     }
   }
 
@@ -460,7 +467,7 @@ extension AsyncStream.Continuation {
   /// blocking for any awaiting consumption from the iteration.
   @discardableResult
   public func yield() -> YieldResult where Element == Void {
-    return storage.yield(())
+    return storage.yield(()).asStreamYieldResult()
   }
 }
 
