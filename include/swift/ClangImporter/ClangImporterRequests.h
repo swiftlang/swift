@@ -595,14 +595,18 @@ enum class CxxValueSemanticsKind { Unknown, Copyable, MoveOnly };
 struct CxxValueSemanticsDescriptor final {
   const clang::Type *type;
   ClangImporter::Implementation *importerImpl;
+  /// Whether to check \c type as a base class of another record, i.e., treat
+  /// its own protected special members (but not those of its fields or bases)
+  /// as accessible.
+  bool asBase = false;
 
   friend llvm::hash_code hash_value(const CxxValueSemanticsDescriptor &desc) {
-    return llvm::hash_combine(desc.type);
+    return llvm::hash_combine(desc.type, desc.asBase);
   }
 
   friend bool operator==(const CxxValueSemanticsDescriptor &lhs,
                          const CxxValueSemanticsDescriptor &rhs) {
-    return lhs.type == rhs.type;
+    return lhs.type == rhs.type && lhs.asBase == rhs.asBase;
   }
 
   friend bool operator!=(const CxxValueSemanticsDescriptor &lhs,
