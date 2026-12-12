@@ -3171,12 +3171,19 @@ namespace {
       }
       Impl.cacheImportedDecl(canonicalKey, result, /*isComplete=*/false);
       SWIFT_DEFER { Impl.markImportedDeclComplete(canonicalKey); };
+      auto &recordInfo = Impl.getRecordInfo(decl);
+      ASSERT((!recordInfo.nominal || recordInfo.nominal == result) &&
+             "imported one Clang record as two Swift types");
+      recordInfo.nominal = result;
       // We've written a partial entry into ImportedDecls so that nested
       // member imports (especially those that recurse into us via
       // VisitRecordDecl) can find this StructDecl/ClassDecl instead of
       // looping. If we later decide to bail out and return nullptr, we need to
-      // erase the partial entry.
-      auto eraseCacheOnBailOut = [&] { Impl.eraseImportedDecl(canonicalKey); };
+      // erase the partial entry, and anything recorded for it.
+      auto eraseCacheOnBailOut = [&] {
+        Impl.eraseImportedDecl(canonicalKey);
+        Impl.resetRecordInfo(decl);
+      };
 
       if (getCxxValueSemanticsKind(declTy, Impl) !=
           CxxValueSemanticsKind::Copyable) {
@@ -3411,21 +3418,13 @@ namespace {
         }
 
         auto nd = cast<clang::NamedDecl>(member->getClangDecl());
-        // Bitfields are imported as computed properties with Clang-generated
-        // accessors.
-        bool isBitField = false;
-        if (auto field = dyn_cast<clang::FieldDecl>(nd)) {
-          if (field->isBitField()) {
-            // We can't represent this struct completely in SIL anymore,
-            // but we're still able to define a memberwise initializer.
-            hasUnreferenceableStorage = true;
-            isBitField = true;
-
-            synthesizer.makeBitFieldAccessors(
-                const_cast<clang::RecordDecl *>(decl), result,
-                const_cast<clang::FieldDecl *>(field), member);
-          }
-        }
+        // Bitfields are imported as computed properties, so we can't represent
+        // this struct completely in SIL anymore, but we're still able to define
+        // a memberwise initializer.
+        auto *field = dyn_cast<clang::FieldDecl>(nd);
+        bool isBitField = field && field->isBitField();
+        if (isBitField)
+          hasUnreferenceableStorage = true;
 
         if (!isa<clang::IndirectFieldDecl>(nd) && decl->isUnion() &&
                 !isBitField) {
@@ -5783,10 +5782,14 @@ namespace {
       ClangImporter::Implementation::recordImplicitUnwrapForDecl(
           result, importedType.isImplicitlyUnwrapped());
 
-      // Union fields should only be available indirectly via a computed
-      // property. Since the union is made of all of the fields at once, this
-      // is a trivial accessor that casts self to the correct field type.
-      if (decl->getParent()->isUnion() && !decl->isBitField()) {
+      if (decl->isBitField()) {
+        // Bitfields are imported as computed properties.
+        synthesizer.makeBitFieldAccessors(cast<NominalTypeDecl>(dc), result);
+      } else if (decl->getParent()->isUnion()) {
+        // Union fields should only be available indirectly via a computed
+        // property. Since the union is made of all of the fields at once,
+        // this is a trivial accessor that casts self to the correct field
+        // type.
         synthesizer.makeUnionFieldAccessors(cast<NominalTypeDecl>(dc), result);
 
         // Union accessors are always unsafe.
@@ -12369,7 +12372,7 @@ void ClangRecordMemberLoader::load(const clang::RecordDecl *clangRecord,
     (void)Impl.lookupAndImportSubscripts(swiftDecl);
     (void)Impl.lookupAndImportAsReference(swiftDecl);
     if (auto *classDecl = dyn_cast<ClassDecl>(swiftDecl))
-      (void)Impl.lookupAndImportSynthesizedFactories(classDecl);
+      (void)Impl.lookupAndImportFRTFactories(classDecl);
   }
 }
 } // namespace
