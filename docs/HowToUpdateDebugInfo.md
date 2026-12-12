@@ -133,7 +133,7 @@ be dereferenced.
 debug_value %0 : $*T, var, name "value", expr op_deref
 ```
 
-SILGen should always use `SILBuilder::emitDebugDescription` to create debug
+SILGen must always use `SILBuilder::emitDebugDescription` to create debug
 values, which will automatically add an op_deref depending on the type of the
 SSA value. As there are no pointers in Swift, this will always do the right
 thing. In SIL passes, use `DebugValueInst::prependDeref` to prepend a deref
