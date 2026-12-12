@@ -15,6 +15,13 @@ struct OptionsStruct {
 
 @end
 
+@protocol OptionsProtocolObjC
+- (float)doProtocolThingWithOptions:(const OptionsStruct &)options;
+@optional
+- (void)doAsyncThingWithOptions:(const OptionsStruct &)options
+              completionHandler:(void (^_Nonnull)(void))completionHandler;
+@end
+
 struct OptionsConsumerCxx {
   OptionsConsumerCxx(const OptionsStruct &options);
   static OptionsConsumerCxx build(const OptionsStruct &options);

@@ -1339,8 +1339,7 @@ static llvm::Constant *getObjCEncodingForTypes(IRGenModule &IGM,
   // TODO. Encode type qualifier, 'in', 'inout', etc. for the parameter.
   std::string paramsString;
   for (auto param : params) {
-    auto clangType = IGM.getClangType(param.getArgumentType(
-        IGM.getSILModule(), fnType, IGM.getMaximalTypeExpansionContext()));
+    auto clangType = IGM.getClangType(param, fnType);
     if (clangType.isNull())
       return llvm::ConstantPointerNull::get(IGM.Int8PtrTy);
     
