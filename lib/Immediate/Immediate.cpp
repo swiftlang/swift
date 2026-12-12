@@ -56,7 +56,11 @@ using namespace swift::immediate;
 
 static void *loadRuntimeLib(StringRef runtimeLibPathWithName) {
 #if defined(_WIN32)
-  return LoadLibraryA(runtimeLibPathWithName.str().c_str());
+  auto path = runtimeLibPathWithName.str();
+  auto flags = llvm::sys::path::is_absolute(path)
+                   ? LOAD_WITH_ALTERED_SEARCH_PATH
+                   : 0;
+  return LoadLibraryExA(path.c_str(), nullptr, flags);
 #else
   return dlopen(runtimeLibPathWithName.str().c_str(), RTLD_LAZY | RTLD_GLOBAL);
 #endif
