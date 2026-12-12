@@ -955,16 +955,29 @@ private struct SpecializationInfo {
 
   /// Deletes the closures that were passed for `closureArguments`, whose values were `argumentValues`.
   func deleteDeadClosures(passedAs argumentValues: [Value], _ context: FunctionPassContext) {
-    for ((_, closure), argumentValue) in zip(closureArguments, argumentValues) where !closure.isDeleted {
+    // Find all thunks before deleting any: two arguments can share a thunk, which deleting the thunks
+    // of the first one deletes.
+    let thunksOfArguments = zip(closureArguments, argumentValues).map { (closureArgument, argumentValue) in
+      thunks(from: argumentValue, to: closureArgument.1)
+    }
+    let mustDeleteArguments = zip(closureArguments, argumentValues).map { (closureArgument, argumentValue) in
+      mustDelete(from: argumentValue, to: closureArgument.1)
+    }
+    for (((_, closure), thunks), mustDelete) in zip(zip(closureArguments, thunksOfArguments), mustDeleteArguments)
+    where !closure.isDeleted {
       // A nondeinitable closure traps when it's destroyed, so the compensating destroy of the argument
-      // must not survive: move it up to the root closure, which can then be deleted.
-      foldDeadForwardingChain(from: argumentValue, to: closure, context)
+      // must not survive: delete the re-abstraction thunks that forward the root closure, which can
+      // then be deleted.
+      let deletedThunks = deleteDeadThunks(thunks, context)
       if let partialApply = closure as? PartialApplyInst {
         takeTransferredCaptures(from: partialApply, context)
       }
-      if context.tryDeleteDeadClosure(closure: closure) {
+      let deletedClosure = context.tryDeleteDeadClosure(closure: closure)
+      if deletedClosure {
         context.notifyInvalidatedStackNesting()
       }
+      // `isOnlyForwarded` checked that the chain can be deleted.
+      assert(!mustDelete || (deletedThunks && deletedClosure), "closure argument wasn't deleted")
     }
   }
 
@@ -1218,7 +1231,7 @@ private extension PartialApplyInst {
 /// Returns the operand from which `value` forwards a closure, if `value` is a conversion or a
 /// re-abstraction thunk of a closure. `findSpecializableClosure` uses this to look through
 /// conversions, and adds checks of its own for `mark_dependence` and thunks. `isOnlyForwarded` and
-/// `foldDeadForwardingChain` use it to walk the chain that `findSpecializableClosure` found.
+/// `thunks(from:to:)` use it to walk the chain that `findSpecializableClosure` found.
 private func forwardedClosureOperand(of value: Value) -> Operand? {
   switch value {
   case let conversion as ConvertFunctionInst:
@@ -1243,18 +1256,21 @@ private func forwardedClosureOperand(of value: Value) -> Operand? {
   }
 }
 
-/// Specializing for a closure argument replaces the argument with a destroy of it, which
-/// `foldDeadForwardingChain` then moves up the chain of conversions and re-abstraction thunks from
-/// `closure` to `argOp`. If the chain contains a nondeinitable closure, or `closure` has a move-only
-/// capture, each noncopyable value in the chain must not have any other use, and the fold must be
-/// able to reach `closure`. Otherwise a nondeinitable closure would be destroyed on the path to the
-/// specialized apply, which traps, or deleted together with a destroy on another path, which skips
-/// a trap. And a move-only capture would be transferred to the specialized apply while another use
-/// still needs it.
+/// Specializing for a closure argument replaces the argument with a destroy of it, and then
+/// `deleteDeadThunks` and `tryDeleteDeadClosure` delete the chain of conversions and re-abstraction
+/// thunks from `closure` to `argOp`. If the chain contains a nondeinitable closure, or `closure` has
+/// a move-only capture, each noncopyable value in the chain must not have any other use, and the
+/// deletion must be able to reach `closure`. Otherwise a nondeinitable closure would be destroyed on
+/// the path to the specialized apply, which traps, or deleted together with a destroy on another
+/// path, which skips a trap. And a move-only capture would be transferred to the specialized apply
+/// while another use still needs it.
 private func isOnlyForwarded(to argOp: Operand, from closure: Closure) -> Bool {
   var hasNondeinitableClosure = false
-  // True if each noncopyable value in the chain has no other use and the fold can reach `closure`.
-  var canFold = true
+  // True if each noncopyable value in the chain has no other use and the deletion can reach
+  // `closure`.
+  var canDelete = true
+  // True if a lexical move of a noncopyable value forwards the next closure in the chain.
+  var hasLexicalMove = false
   var use = argOp
   while true {
     let value = use.value
@@ -1266,7 +1282,17 @@ private func isOnlyForwarded(to argOp: Operand, from closure: Closure) -> Bool {
     if value.type.isMoveOnly, value.ownership != .none,
        !use.endsLifetime || !value.uses.ignoreDebugUses.allSatisfy({ $0 == use || $0.isDeadEndDestroy })
     {
-      canFold = false
+      canDelete = false
+    }
+    if let move = value as? MoveValueInst, move.isLexical, move.type.isMoveOnly {
+      hasLexicalMove = true
+    }
+    if let partialApply = value as? PartialApplyInst {
+      // `tryDeleteDeadClosure` doesn't delete an on-stack closure behind a lexical move.
+      if partialApply.isOnStack, hasLexicalMove {
+        canDelete = false
+      }
+      hasLexicalMove = false
     }
     if value == closure {
       break
@@ -1274,52 +1300,73 @@ private func isOnlyForwarded(to argOp: Operand, from closure: Closure) -> Bool {
     guard let operand = forwardedClosureOperand(of: value) else {
       return false
     }
-    if value.type.isMoveOnly, !canMoveDestroys(to: operand) {
-      canFold = false
+    if value.type.isMoveOnly, !forwardingEndsLifetime(operand) {
+      canDelete = false
     }
     use = operand
   }
   let hasMoveOnlyCapture = (closure as? PartialApplyInst).map { !$0.allArgumentsCanBeCopied } ?? false
-  return canFold || !(hasNondeinitableClosure || hasMoveOnlyCapture)
+  return canDelete || !(hasNondeinitableClosure || hasMoveOnlyCapture)
 }
 
-/// True if the destroys of the value that `operand`'s instruction forwards can be replaced with
-/// destroys of `operand`'s value, because the instruction consumes it or it has no ownership.
-private func canMoveDestroys(to operand: Operand) -> Bool {
+/// True if the destroys of the value that `operand`'s instruction forwards end the lifetime of
+/// `operand`'s value, because the instruction consumes it or it has no ownership. Then deleting the
+/// instruction with those destroys doesn't leak `operand`'s value.
+private func forwardingEndsLifetime(_ operand: Operand) -> Bool {
   operand.endsLifetime || operand.value.ownership == .none
 }
 
-/// Replaces the destroys of each noncopyable value in the chain of conversions and re-abstraction
-/// thunks from `closure` to `value` with destroys of the value it forwards, and deletes it, so that
-/// `closure` can be deleted.
-///
-/// FIXME: This works around `tryDeleteDeadClosure`, which can't look through a `convert_function`
-/// or delete a thunk that captures a noncopyable closure. Teach it to, and remove this
-/// (rdar://192503315).
-///
-/// FIXME: The steps for conversions repeat `tryRemoveForwardingInstruction` in
-/// SimplifyDestroyValue.swift. Share it once it works in any pass and with these instructions.
-private func foldDeadForwardingChain(from value: Value, to closure: Closure, _ context: FunctionPassContext) {
+/// Returns the noncopyable re-abstraction thunks in the chain of conversions and thunks from
+/// `closure` to `value`, outermost first. A copyable thunk is left to later passes, as before
+/// specialization.
+private func thunks(from value: Value, to closure: Closure) -> [PartialApplyInst] {
+  var thunks: [PartialApplyInst] = []
   var value = value
-  while value != closure, value.type.isMoveOnly,
-        let operand = forwardedClosureOperand(of: value),
-        canMoveDestroys(to: operand),
-        value.uses.ignoreDebugUses.allSatisfy({ $0.instruction is DestroyValueInst })
-  {
-    let forwardedValue = operand.value
-    for destroy in value.uses.users(ofType: DestroyValueInst.self) {
-      // A value without ownership is never destroyed.
-      if forwardedValue.ownership != .none {
-        Builder(before: destroy, context).createDestroyValue(operand: forwardedValue, isDeadEnd: destroy.isDeadEnd)
-      }
-      context.erase(instruction: destroy)
+  while value != closure, let operand = forwardedClosureOperand(of: value) {
+    if let thunk = value as? PartialApplyInst, thunk.isNoncopyable {
+      thunks.append(thunk)
     }
-    if let thunk = value as? PartialApplyInst, thunk.isOnStack {
+    value = operand.value
+  }
+  return thunks
+}
+
+/// True if the closures in the chain from `closure` to `value` must be deleted after specializing for
+/// `value`: the chain contains a nondeinitable closure, or `closure` is noncopyable and has a
+/// move-only capture, which is transferred to the specialized apply. See `isOnlyForwarded`.
+private func mustDelete(from value: Value, to closure: Closure) -> Bool {
+  if let partialApply = closure as? PartialApplyInst, partialApply.isNoncopyable,
+     !partialApply.allArgumentsCanBeCopied
+  {
+    return true
+  }
+  var value = value
+  while true {
+    if value is PartialApplyInst, !value.type.isImplicitlyDestroyable(in: value.parentFunction) {
+      return true
+    }
+    guard value != closure, let operand = forwardedClosureOperand(of: value) else {
+      return false
+    }
+    value = operand.value
+  }
+}
+
+/// Deletes `thunks`, which `thunks(from:to:)` returned, so that the root closure can be deleted.
+/// Deleting a thunk destroys the closure that it captures where the thunk was destroyed. Skips a
+/// thunk that's already deleted. Returns false if a thunk isn't dead, and stops there.
+private func deleteDeadThunks(_ thunks: [PartialApplyInst], _ context: FunctionPassContext) -> Bool {
+  for thunk in thunks where !thunk.isDeleted {
+    // Deleting a heap-allocated thunk can move an address capture to a stack temporary.
+    let mayChangeStackNesting = thunk.isOnStack || thunk.arguments.contains { $0.type.isAddress }
+    guard context.tryDeleteDeadClosure(closure: thunk) else {
+      return false
+    }
+    if mayChangeStackNesting {
       context.notifyInvalidatedStackNesting()
     }
-    context.erase(instruction: value.definingInstruction!)
-    value = forwardedValue
   }
+  return true
 }
 
 private extension PartialApplyInst {

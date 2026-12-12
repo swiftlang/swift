@@ -896,6 +896,10 @@ static bool useHasTransitiveOwnership(const SILInstruction *inst) {
   if (isa<MarkDependenceInst>(inst))
     return true;
 
+  // convert_function forwards the function value with another function type.
+  if (isa<ConvertFunctionInst>(inst))
+    return true;
+
   // Look through copy_value, begin_borrow, move_value. They are inert for our
   // purposes, but we need to look through it.
   return isa<CopyValueInst>(inst) || isa<BeginBorrowInst>(inst) ||
@@ -1024,24 +1028,40 @@ bool swift::isCaptureOwnedByOnStackClosure(Operand &argOp) {
   return !pai->contextBorrowsArgument(argOp);
 }
 
-static bool
-deadMarkDependenceUser(Operand *use,
-                       SmallVectorImpl<SILInstruction *> &deleteInsts) {
-  auto *mdi = dyn_cast<MarkDependenceInst>(use->getUser());
-  // If the closure is the base operand, another value depends on it. Deleting
-  // the mark_dependence and the destroys of its result would leak that value.
-  if (!mdi || use->getOperandNumber() != MarkDependenceInst::Dependent)
+/// If the user of \p use forwards the on-stack closure to its result, so that
+/// the result is the same closure, returns that result.
+static SingleValueInstruction *getForwardedOnStackClosure(Operand *use) {
+  auto *user = use->getUser();
+  if (auto *mdi = dyn_cast<MarkDependenceInst>(user)) {
+    // If the closure is the base operand, another value depends on it. Deleting
+    // the mark_dependence and the destroys of its result would leak that value.
+    if (use->getOperandNumber() != MarkDependenceInst::Dependent)
+      return nullptr;
+    return mdi;
+  }
+  // A lexical move keeps the closure alive (see isLexicalPartialApply()).
+  if (auto *mvi = dyn_cast<MoveValueInst>(user))
+    return mvi->isLexical() ? nullptr : mvi;
+  if (auto *cfi = dyn_cast<ConvertFunctionInst>(user))
+    return cfi;
+  return nullptr;
+}
+
+static bool deadForwardingUser(Operand *use,
+                               SmallVectorImpl<SILInstruction *> &deleteInsts) {
+  auto *forwarded = getForwardedOnStackClosure(use);
+  if (!forwarded)
     return false;
-  deleteInsts.push_back(mdi);
-  for (auto *mdiUse : mdi->getUses()) {
-    // In OSSA the closure is destroyed via the forwarding mark_dependence.
-    if (isDeadOnStackClosureUser(mdiUse->getUser())) {
+  deleteInsts.push_back(forwarded);
+  for (auto *forwardedUse : forwarded->getUses()) {
+    // In OSSA the closure is destroyed via the forwarded value.
+    if (isDeadOnStackClosureUser(forwardedUse->getUser())) {
       // Debug uses are salvaged rather than deleted.
-      if (!isa<DebugValueInst>(mdiUse->getUser()))
-        deleteInsts.push_back(mdiUse->getUser());
+      if (!isa<DebugValueInst>(forwardedUse->getUser()))
+        deleteInsts.push_back(forwardedUse->getUser());
       continue;
     }
-    if (!deadMarkDependenceUser(mdiUse, deleteInsts))
+    if (!deadForwardingUser(forwardedUse, deleteInsts))
       return false;
   }
   return true;
@@ -1064,16 +1084,47 @@ void swift::getConsumedPartialApplyArgs(PartialApplyInst *pai,
   }
 }
 
+/// Returns true if \p value is \p closure, or a value that forwards it through
+/// instructions that useHasTransitiveOwnership() looks through.
+static bool isForwardedClosure(SILValue value, SILValue closure) {
+  while (value != closure) {
+    auto *inst = value->getDefiningInstruction();
+    if (!inst || !useHasTransitiveOwnership(inst))
+      return false;
+    if (auto *mdi = dyn_cast<MarkDependenceInst>(inst))
+      value = mdi->getValue();
+    else
+      value = inst->getOperand(0);
+  }
+  return true;
+}
+
+/// Returns true if \p use, a use of \p closure or of a value that forwards
+/// it, is the base of a mark_dependence whose value doesn't forward \p closure.
+/// That value depends on the closure, and deleting the mark_dependence and the
+/// destroys of its result would leak it.
+static bool isBaseOfOtherDependence(Operand *use, SILValue closure) {
+  auto *mdi = dyn_cast<MarkDependenceInst>(use->getUser());
+  return mdi && use->getOperandNumber() == MarkDependenceInst::Base &&
+         !isForwardedClosure(mdi->getValue(), closure);
+}
+
 static bool collectDestroysRecursively(SingleValueInstruction *inst,
+                                       SILValue closure,
                                        SmallVectorImpl<Operand *> &destroys,
                                        InstructionSet &visited) {
   bool isDead = true;
   for (Operand *use : inst->getUses()) {
     SILInstruction *user = use->getUser();
+    // Still collect the uses through the mark_dependence, which
+    // copyArgsToTemporaries() needs for the closure's lifetime.
+    if (isBaseOfOtherDependence(use, closure))
+      isDead = false;
     if (!visited.insert(user))
       continue;
     if (useHasTransitiveOwnership(user)) {
-      if (!collectDestroysRecursively(cast<SingleValueInstruction>(user), destroys, visited))
+      if (!collectDestroysRecursively(cast<SingleValueInstruction>(user),
+                                      closure, destroys, visited))
         isDead = false;
       destroys.push_back(use);
     } else if (useDoesNotKeepValueAlive(user)) {
@@ -1088,7 +1139,70 @@ static bool collectDestroysRecursively(SingleValueInstruction *inst,
 bool swift::collectDestroys(SingleValueInstruction *inst,
                             SmallVectorImpl<Operand *> &destroys) {
   InstructionSet visited(inst->getFunction());
-  return collectDestroysRecursively(inst, destroys, visited);
+  return collectDestroysRecursively(inst, inst, destroys, visited);
+}
+
+/// For a noncopyable \p pai, destroys the captures \p argsToHandle at each of
+/// its destroys, the way its context would. \p closureDestroys holds the uses
+/// of \p pai that collectDestroys() found. Returns false, without changing
+/// anything, if \p pai is copyable, a capture is an address, or the lifetime of
+/// \p pai doesn't end exactly at these destroys.
+///
+/// Unlike the rest of keepArgsOfPartialApplyAlive(), this doesn't copy the
+/// captures, so it works for a move-only capture.
+static bool destroyArgsAtClosureDestroys(PartialApplyInst *pai,
+                                         ArrayRef<Operand *> closureDestroys,
+                                         ArrayRef<Operand *> argsToHandle,
+                                         SILBuilderContext &builderCtxt,
+                                         InstModCallbacks callbacks) {
+  if (!pai->isNoncopyable())
+    return false;
+  for (Operand *argOp : argsToHandle) {
+    if (argOp->get()->getType().isAddress())
+      return false;
+  }
+
+  SmallVector<SILInstruction *, 8> lifetimeEnds;
+  for (Operand *use : closureDestroys) {
+    SILInstruction *user = use->getUser();
+    switch (user->getKind()) {
+    case SILInstructionKind::DestroyValueInst:
+    case SILInstructionKind::StrongReleaseInst:
+    case SILInstructionKind::ReleaseValueInst:
+      lifetimeEnds.push_back(user);
+      break;
+    case SILInstructionKind::CopyValueInst:
+    case SILInstructionKind::StrongRetainInst:
+    case SILInstructionKind::RetainValueInst:
+      return false;
+    case SILInstructionKind::MarkDependenceInst:
+      // The destroys of a mark_dependence that depends on the closure don't
+      // destroy the closure.
+      if (use->getOperandNumber() != MarkDependenceInst::Dependent)
+        return false;
+      break;
+    default:
+      break;
+    }
+  }
+
+  for (SILInstruction *end : lifetimeEnds) {
+    auto isDeadEnd = IsntDeadEnd;
+    if (auto *dvi = dyn_cast<DestroyValueInst>(end))
+      isDeadEnd = dvi->isDeadEnd();
+    SILBuilderWithScope builder(end, builderCtxt);
+    for (Operand *argOp : argsToHandle) {
+      // A capture that was transferred to a combined apply is undef. A value
+      // without ownership, such as a thin_to_thick_function, isn't destroyed.
+      SILValue arg = argOp->get();
+      if (isa<SILUndef>(arg) ||
+          (builder.getFunction().hasOwnership() &&
+           arg->getOwnershipKind() == OwnershipKind::None))
+        continue;
+      emitDestroyOperation(builder, end->getLoc(), arg, callbacks, isDeadEnd);
+    }
+  }
+  return true;
 }
 
 /// Move the original arguments of the partial_apply into newly created
@@ -1108,6 +1222,18 @@ static bool keepArgsOfPartialApplyAlive(PartialApplyInst *pai,
   if (argsToHandle.empty())
     return true;
 
+  // The destroys of a noncopyable closure end its lifetime, so destroy the
+  // arguments there instead of copying them.
+  if (destroyArgsAtClosureDestroys(pai, paiUses, argsToHandle, builderCtxt,
+                                   callbacks))
+    return true;
+
+  // We must not introduce copies for move only types.
+  for (Operand *argOp : argsToHandle) {
+    if (argOp->get()->getType().isMoveOnly())
+      return false;
+  }
+
   // Compute the set of endpoints, which will be used to insert destroys of
   // temporaries. This may fail if the frontier is located on a critical edge
   // which we may not split.
@@ -1117,14 +1243,6 @@ static bool keepArgsOfPartialApplyAlive(PartialApplyInst *pai,
   if (!vla.computeFrontier(partialApplyFrontier,
                            ValueLifetimeAnalysis::DontModifyCFG)) {
     return false;
-  }
-
-  // We must not introduce copies for move only types.
-  // TODO: in OSSA, instead of bailing, it's possible to destroy the arguments
-  //       without the need of copies.
-  for (Operand *argOp : argsToHandle) {
-    if (argOp->get()->getType().isMoveOnly())
-      return false;
   }
 
   for (Operand *argOp : argsToHandle) {
@@ -1147,7 +1265,7 @@ static bool keepArgsOfPartialApplyAlive(PartialApplyInst *pai,
 }
 
 /// Returns true if each use of the on-stack closure \p value, which is the
-/// closure itself or a mark_dependence of it, is removed or dead.
+/// closure itself or a value that forwards it, is removed or dead.
 static bool areOnStackClosureUsesDeadOrRemoved(
     SingleValueInstruction *value,
     function_ref<bool(SILInstruction *)> isRemoved) {
@@ -1155,10 +1273,9 @@ static bool areOnStackClosureUsesDeadOrRemoved(
     auto *user = use->getUser();
     if (isRemoved(user) || isDeadOnStackClosureUser(user))
       continue;
-    // See deadMarkDependenceUser().
-    auto *mdi = dyn_cast<MarkDependenceInst>(user);
-    if (!mdi || use->getOperandNumber() != MarkDependenceInst::Dependent ||
-        !areOnStackClosureUsesDeadOrRemoved(mdi, isRemoved))
+    // See deadForwardingUser().
+    auto *forwarded = getForwardedOnStackClosure(use);
+    if (!forwarded || !areOnStackClosureUsesDeadOrRemoved(forwarded, isRemoved))
       return false;
   }
   return true;
@@ -1167,16 +1284,18 @@ static bool areOnStackClosureUsesDeadOrRemoved(
 /// Returns true if each use of \p value, which is the closure or a value with
 /// transitive ownership of it, is removed or doesn't keep it alive.
 static bool
-areClosureUsesDeadOrRemoved(SingleValueInstruction *value,
+areClosureUsesDeadOrRemoved(SingleValueInstruction *value, SILValue closure,
                             function_ref<bool(SILInstruction *)> isRemoved) {
   // See collectDestroysRecursively().
   for (auto *use : value->getUses()) {
     auto *user = use->getUser();
+    if (isBaseOfOtherDependence(use, closure))
+      return false;
     if (isRemoved(user) || useDoesNotKeepValueAlive(user))
       continue;
     if (!useHasTransitiveOwnership(user) ||
         !areClosureUsesDeadOrRemoved(cast<SingleValueInstruction>(user),
-                                     isRemoved))
+                                     closure, isRemoved))
       return false;
   }
   return true;
@@ -1190,7 +1309,7 @@ bool swift::canDeleteDeadClosure(
     return false;
   if (pa && pa->isOnStack())
     return areOnStackClosureUsesDeadOrRemoved(pa, isRemoved);
-  return areClosureUsesDeadOrRemoved(closure, isRemoved);
+  return areClosureUsesDeadOrRemoved(closure, closure, isRemoved);
 }
 
 bool swift::tryDeleteDeadClosure(SingleValueInstruction *closure,
@@ -1205,7 +1324,8 @@ bool swift::tryDeleteDeadClosure(SingleValueInstruction *closure,
 
   // A stack allocated partial apply does not have any release users. Delete it
   // if the only users are the dealloc_stack, debug_value and destroy_value
-  // instructions, either directly or forwarded through mark_dependence.
+  // instructions, either directly or forwarded through mark_dependence,
+  // convert_function, or a non-lexical move_value.
   if (pa && pa->isOnStack()) {
     SmallVector<SILInstruction *, 8> deleteInsts;
     for (auto *use : pa->getUses()) {
@@ -1213,7 +1333,7 @@ bool swift::tryDeleteDeadClosure(SingleValueInstruction *closure,
         // Debug uses are salvaged rather than deleted.
         if (!isa<DebugValueInst>(use->getUser()))
           deleteInsts.push_back(use->getUser());
-      } else if (!deadMarkDependenceUser(use, deleteInsts)) {
+      } else if (!deadForwardingUser(use, deleteInsts)) {
         return false;
       }
     }
@@ -1224,11 +1344,30 @@ bool swift::tryDeleteDeadClosure(SingleValueInstruction *closure,
 
     // A noncopyable on-stack closure can also own (consume) its
     // captures, and is responsible for releasing them via its destructor.
-    // Release such captures here to make up for that.
+    // Release such captures to make up for that. In OSSA, release them where
+    // the closure is destroyed, so that their deinits stay in place. If the
+    // closure isn't destroyed, each path from it ends in a dead end, so a
+    // dead-end release at the closure is enough. Without ownership, release
+    // them at the closure.
     if (pa->isNoncopyable()) {
-      SILBuilderWithScope builder(pa);
-      emitDestroysOfCapturesOwnedByClosure(pa, builder, pa->getLoc(),
-                                           callbacks);
+      bool isDestroyed = false;
+      if (pa->getFunction()->hasOwnership()) {
+        for (auto *inst : deleteInsts) {
+          auto *dvi = dyn_cast<DestroyValueInst>(inst);
+          if (!dvi)
+            continue;
+          isDestroyed = true;
+          SILBuilderWithScope builder(dvi);
+          emitDestroysOfCapturesOwnedByClosure(pa, builder, dvi->getLoc(),
+                                               callbacks, dvi->isDeadEnd());
+        }
+      }
+      if (!isDestroyed) {
+        SILBuilderWithScope builder(pa);
+        emitDestroysOfCapturesOwnedByClosure(
+            pa, builder, pa->getLoc(), callbacks,
+            IsDeadEnd_t(pa->getFunction()->hasOwnership()));
+      }
     }
 
     for (auto *inst : reverse(deleteInsts)) {
