@@ -914,13 +914,54 @@ emitKeyPathComponent(IRGenModule &IGM,
           break;
         }
       
-        idKind = KeyPathComponentHeader::VTableOffset;
         auto methodProto = cast<ProtocolDecl>(dc);
         auto &protoInfo = IGM.getProtocolInfo(methodProto,
                                               ProtocolInfoKind::Full);
         auto index = protoInfo.getFunctionIndex(declRef);
-        idValue = llvm::ConstantInt::getSigned(IGM.SizeTy, -index.getValue());
-        idResolution = KeyPathComponentHeader::Resolved;
+
+        // Embedded Swift doesn't emit protocol descriptors, so keep using the
+        // witness table offset there.
+        if (IGM.Context.LangOpts.hasFeature(Feature::Embedded)) {
+          idKind = KeyPathComponentHeader::VTableOffset;
+          idValue = llvm::ConstantInt::getSigned(IGM.SizeTy, -index.getValue());
+          idResolution = KeyPathComponentHeader::Resolved;
+          break;
+        }
+
+        // A witness table offset is only unique within its protocol, and
+        // requirements of different protocols (e.g. a protocol and one it
+        // inherits from) can have the same offset. Use the address of the
+        // requirement's descriptor instead, which we can get from the
+        // protocol's requirements base descriptor.
+        idKind = KeyPathComponentHeader::Pointer;
+        unsigned reqIndex = index.forProtocolWitnessTable().getValue();
+        auto baseRef = IGM.getAddrOfLLVMVariableOrGOTEquivalent(
+            LinkEntity::forProtocolRequirementsBaseDescriptor(methodProto));
+        if (!baseRef.isIndirect()) {
+          idValue = llvm::ConstantExpr::getGetElementPtr(
+              IGM.ProtocolRequirementStructTy, baseRef.getValue(),
+              llvm::ConstantInt::get(IGM.Int32Ty, reqIndex));
+          idResolution = KeyPathComponentHeader::Resolved;
+          break;
+        }
+
+        // The base descriptor is in another image. We need to apply the
+        // offset after loading through the GOT entry, so resolve it with a
+        // helper function, like we do for selectors above.
+        auto fnName = "keypath_get_requirement_" +
+                      LinkEntity::forMethodDescriptor(declRef).mangleAsString(
+                          IGM.Context);
+        idValue = IGM.getOrCreateHelperFunction(
+            fnName, IGM.Int8PtrTy, {IGM.Int8PtrTy},
+            [methodProto, reqIndex](IRGenFunction &subIGF) {
+              auto &subIGM = subIGF.IGM;
+              auto base = subIGM.getAddrOfProtocolRequirementsBaseDescriptor(
+                  methodProto);
+              subIGF.Builder.CreateRet(llvm::ConstantExpr::getGetElementPtr(
+                  subIGM.ProtocolRequirementStructTy, base,
+                  llvm::ConstantInt::get(subIGM.Int32Ty, reqIndex)));
+            });
+        idResolution = KeyPathComponentHeader::FunctionCall;
       }
       break;
     }
