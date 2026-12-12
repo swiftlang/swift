@@ -47,6 +47,23 @@ func rethrowing(_ f: () throws -> Void) rethrows -> yield Klass { yield Klass() 
 func asyncYield() async -> yield Klass { yield Klass() } // expected-error {{single-yield functions cannot be 'async'}}
 func asyncThrowing() async throws -> yield Klass { yield Klass() } // expected-error {{single-yield functions cannot be 'async'}}
 
+typealias Pair = (Int, Int)
+
+struct Tuples {
+  var pair = (1, 2)
+  var labeled = (a: 1, b: 2)
+  var unit: Void = ()
+
+  func ownedTuple() -> yield (Int, Int) { yield pair } // expected-error {{single-yield functions cannot yield a tuple}}
+  func borrowTuple() -> yield borrow (Int, Int) { yield pair } // expected-error {{single-yield functions cannot yield a tuple}}
+  mutating func inoutTuple() -> yield inout (Int, Int) { yield &pair } // expected-error {{single-yield functions cannot yield a tuple}}
+  func labeledTuple() -> yield borrow (a: Int, b: Int) { yield labeled } // expected-error {{single-yield functions cannot yield a tuple}}
+  func aliasedTuple() -> yield borrow Pair { yield pair } // expected-error {{single-yield functions cannot yield a tuple}}
+  func void() -> yield borrow Void { yield unit } // expected-error {{single-yield functions cannot yield a tuple}}
+  func parenthesized() -> yield borrow (Int) { yield pair.0 }
+  func function() -> yield (Int) -> Int { yield { $0 } }
+}
+
 func takesFunction(_ f: () -> yield Klass) {} // expected-error {{single-yield function types are not yet supported}}
 
 func constrained<T: Equatable>(_ t: T) -> yield Bool { yield t == t }
