@@ -594,7 +594,6 @@ enum class CxxValueSemanticsKind { Unknown, Copyable, MoveOnly };
 
 struct CxxValueSemanticsDescriptor final {
   const clang::Type *type;
-  ClangImporter::Implementation *importerImpl;
 
   friend llvm::hash_code hash_value(const CxxValueSemanticsDescriptor &desc) {
     return llvm::hash_combine(desc.type);

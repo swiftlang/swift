@@ -2916,6 +2916,10 @@ CxxValueSemanticsKind
 getCxxValueSemanticsKind(const clang::Type *type,
                          ClangImporter::Implementation &Impl);
 
+/// Emit the diagnostics related to the copyability of \p type.
+void diagnoseCxxValueSemantics(const clang::Type *type,
+                               ClangImporter::Implementation &Impl);
+
 /// Create the implicit 'newValue' parameter of a synthesized setter.
 ParamDecl *createNewValueParam(ASTContext &ctx, Type type, DeclContext *dc);
 
