@@ -1157,7 +1157,17 @@ getWitnessMethodSubstitutions(
             return std::nullopt;
           }));
 
-          return baseSubMap.lookupConformance(type->getCanonicalType(), proto);
+          auto baseConformance =
+              baseSubMap.lookupConformance(type->getCanonicalType(), proto);
+          if (!baseConformance.isInvalid())
+            return baseConformance;
+
+          // The requirement can add a conformance requirement to a generic
+          // parameter of the conforming type, which the conformance doesn't
+          // provide, e.g. `A: Hashable` with
+          //   func get<U: Hashable>(_ u: U) where U == A
+          // Look up the conformance of the replacement type instead.
+          return lookupConformance(type.subst(baseSubMap), proto);
         }
 
         depth = depth - baseDepth + 1;
