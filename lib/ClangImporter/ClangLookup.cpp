@@ -455,17 +455,17 @@ lookupUserProvidedFRTFactories(ClangImporter::Implementation &Impl,
     if (!method || !method->isStatic())
       continue;
 
-    // Check that this member really is imported as an initializer
-    auto importedName = Impl.importFullName(method, Impl.CurrentVersion);
-    if (!importedName.getDeclName().getBaseName().isConstructor())
-      continue;
-
     auto nonPublic = method->getAccess() == clang::AS_private ||
                      method->getAccess() == clang::AS_protected;
     if (skipIfNonPublic && nonPublic)
       continue;
 
     if (method->isInvalidDecl())
+      continue;
+
+    // Check that this member really is imported as an initializer
+    auto importedName = Impl.importFullName(method, Impl.CurrentVersion);
+    if (!importedName.getDeclName().getBaseName().isConstructor())
       continue;
 
     if (auto *imported = cast_or_null<ValueDecl>(Impl.importDecl(
