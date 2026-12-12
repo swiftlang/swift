@@ -1388,6 +1388,17 @@ Type TypeBase::stripConcurrency(bool recurse, bool dropGlobalActor,
   return Type(this);
 }
 
+bool TypeBase::differsOnlyInConcurrency(Type other) {
+  auto type = getCanonicalType();
+  auto otherType = other->getCanonicalType();
+  return type != otherType &&
+         type->stripConcurrency(/*recurse*/ true, /*dropGlobalActor*/ true)
+                 ->getCanonicalType() ==
+             otherType
+                 ->stripConcurrency(/*recurse*/ true, /*dropGlobalActor*/ true)
+                 ->getCanonicalType();
+}
+
 bool TypeBase::isAnyObject() {
   auto canTy = getCanonicalType();
 

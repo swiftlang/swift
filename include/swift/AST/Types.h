@@ -1388,6 +1388,10 @@ public:
   Type stripConcurrency(bool recurse, bool dropGlobalActor,
                         bool dropIsolation = false);
 
+  /// Whether this type differs from \p other only in what
+  /// `stripConcurrency(/*recurse*/ true, /*dropGlobalActor*/ true)` removes.
+  bool differsOnlyInConcurrency(Type other);
+
   /// Whether this is the AnyObject type.
   bool isAnyObject();
 
