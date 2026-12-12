@@ -1149,6 +1149,14 @@ void checkDistributedActor(SourceFile *SF, NominalTypeDecl *decl);
 /// Returns `true` if there was an error.
 bool checkDistributedFunc(FuncDecl *func);
 
+/// Diagnose a 'distributed' function or computed property that is not
+/// isolated to its distributed actor, e.g. because it is isolated to a global
+/// actor or inferred to be 'nonisolated'. An explicit
+/// '@concurrent distributed func' is allowed.
+///
+/// Returns `true` if there was an error.
+bool checkDistributedMemberIsolation(ValueDecl *decl);
+
 /// If `LangOptions::DebugForbidTypecheckPrefixes` is set and the given decl
 /// name starts with any of those prefixes, an llvm fatal error is triggered.
 /// This is for testing purposes.
