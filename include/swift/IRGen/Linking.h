@@ -1124,6 +1124,11 @@ public:
 
   static LinkEntity forSILGlobalVariable(SILGlobalVariable *G, IRGenModule &IGM);
 
+  /// The global variable \p G, or the read-only object that IRGen emits for it
+  /// when \p isReadOnlyObject.
+  static LinkEntity forSILGlobalVariable(SILGlobalVariable *G,
+                                         bool isReadOnlyObject);
+
   static LinkEntity
   forDifferentiabilityWitness(const SILDifferentiabilityWitness *witness) {
     LinkEntity entity;

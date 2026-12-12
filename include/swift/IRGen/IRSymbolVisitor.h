@@ -25,14 +25,22 @@ namespace irgen {
 class IRSymbolVisitorContext {
   const UniversalLinkageInfo &LinkInfo;
   const SILSymbolVisitorContext &SILCtx;
+  bool SILEntitiesFromSILModule;
 
 public:
   IRSymbolVisitorContext(const UniversalLinkageInfo &LinkInfo,
-                         const SILSymbolVisitorContext &SILCtx)
-      : LinkInfo{LinkInfo}, SILCtx{SILCtx} {}
+                         const SILSymbolVisitorContext &SILCtx,
+                         bool SILEntitiesFromSILModule = false)
+      : LinkInfo{LinkInfo}, SILCtx{SILCtx},
+        SILEntitiesFromSILModule{SILEntitiesFromSILModule} {}
 
   const UniversalLinkageInfo &getLinkInfo() const { return LinkInfo; }
   const SILSymbolVisitorContext &getSILCtx() const { return SILCtx; }
+
+  /// Whether the symbols of entities that the SIL module defines (functions,
+  /// global variables, and witness tables) are enumerated from the SIL module
+  /// itself, in which case the declaration visitor skips them.
+  bool areSILEntitiesFromSILModule() const { return SILEntitiesFromSILModule; }
 };
 
 /// A visitor class which may be used to enumerate the entities representing

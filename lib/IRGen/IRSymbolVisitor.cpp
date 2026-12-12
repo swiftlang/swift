@@ -20,6 +20,8 @@
 #include "swift/Basic/CodeGenerationModel.h"
 #include "swift/SIL/SILSymbolVisitor.h"
 
+#include "GenDecl.h"
+
 using namespace swift;
 using namespace irgen;
 
@@ -37,11 +39,7 @@ static bool shouldUseAllocatorMangling(const AbstractFunctionDecl *AFD) {
          constructor->isConvenienceInit();
 }
 
-/// Determine whether values of the given type are known to occupy no storage
-/// in Embedded Swift, where IRGen does not emit storage for them. Embedded
-/// Swift has no resilience, so this is structural. Answers conservatively:
-/// "false" when unsure.
-static bool isKnownEmptyInEmbedded(Type type) {
+bool irgen::isKnownEmptyInEmbedded(Type type) {
   if (auto tuple = type->getAs<TupleType>()) {
     return llvm::all_of(tuple->getElementTypes(),
                         [](Type elt) { return isKnownEmptyInEmbedded(elt); });
@@ -93,6 +91,10 @@ class IRSymbolVisitorImpl : public SILSymbolVisitor {
   /// definitions only to those with a unique definition in this module.
   bool IsEmbedded;
 
+  /// Whether the symbols of functions, global variables, and witness tables
+  /// come from the SIL module rather than from the declarations.
+  bool SILEntitiesFromSILModule;
+
   /// Emits the given `LinkEntity` to the downstream visitor as long as the
   /// entity has the required linkage.
   ///
@@ -135,7 +137,8 @@ public:
             Ctx.getSILCtx().getOpts().PublicOrPackageSymbolsOnly},
         IsEmbedded{
             Ctx.getSILCtx().getModule()->getASTContext().LangOpts.hasFeature(
-                Feature::Embedded)} {}
+                Feature::Embedded)},
+        SILEntitiesFromSILModule{Ctx.areSILEntitiesFromSILModule()} {}
 
   bool willVisitDecl(Decl *D) override {
     return Visitor.willVisitDecl(D);
@@ -156,6 +159,9 @@ public:
   }
 
   void addAsyncFunctionPointer(SILDeclRef declRef) override {
+    if (SILEntitiesFromSILModule)
+      return;
+
     addLinkEntity(LinkEntity::forAsyncFunctionPointer(declRef),
                   /*ignoreVisibility=*/true);
   }
@@ -171,6 +177,9 @@ public:
   }
 
   void addCoroFunctionPointer(SILDeclRef declRef) override {
+    if (SILEntitiesFromSILModule)
+      return;
+
     addLinkEntity(LinkEntity::forCoroFunctionPointer(declRef),
                   /*ignoreVisibility=*/true);
   }
@@ -223,6 +232,9 @@ public:
   }
 
   void addFunction(SILDeclRef declRef) override {
+    if (SILEntitiesFromSILModule)
+      return;
+
     // In Embedded Swift, a function without a unique definition in this module
     // is emitted on demand into each module that uses it.
     if (IsEmbedded && declRef.hasNonUniqueDefinition())
@@ -232,10 +244,16 @@ public:
   }
 
   void addFunction(StringRef name, SILDeclRef declRef) override {
+    if (SILEntitiesFromSILModule)
+      return;
+
     Visitor.addFunction(name, declRef);
   }
 
   void addGlobalVar(VarDecl *VD) override {
+    if (SILEntitiesFromSILModule)
+      return;
+
     // In Embedded Swift, a global variable without a unique definition in this
     // module is emitted on demand into each module that uses it.
     if (IsEmbedded && SILDeclRef::declHasNonUniqueDefinition(VD))
@@ -327,6 +345,9 @@ public:
   }
 
   void addProtocolWitnessTable(RootProtocolConformance *C) override {
+    if (SILEntitiesFromSILModule)
+      return;
+
     // IRGen emits a private witness table pattern in place of the witness
     // table of a dependent conformance in a generic context. Ask the question
     // as IRGen did when it emitted the conformance's own module, which lazily

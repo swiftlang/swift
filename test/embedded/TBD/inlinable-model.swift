@@ -7,8 +7,8 @@
 
 // The other code generation models can emit a TBD file, as can non-Embedded
 // Swift.
-// RUN: %target-swift-frontend -typecheck %s -parse-as-library -module-name Lib -enable-experimental-feature Embedded -enable-experimental-feature CodeGenerationModel=interface -emit-tbd-path %t/Lib.tbd -tbd-install_name Lib
-// RUN: %target-swift-frontend -typecheck %s -parse-as-library -module-name Lib -enable-experimental-feature Embedded -enable-experimental-feature CodeGenerationModel=implementation -emit-tbd-path %t/Lib.tbd -tbd-install_name Lib
+// RUN: %target-swift-frontend -emit-module -o %t/Lib.swiftmodule %s -parse-as-library -module-name Lib -enable-experimental-feature Embedded -enable-experimental-feature CodeGenerationModel=interface -emit-tbd-path %t/Lib.tbd -tbd-install_name Lib
+// RUN: %target-swift-frontend -emit-module -o %t/Lib.swiftmodule %s -parse-as-library -module-name Lib -enable-experimental-feature Embedded -enable-experimental-feature CodeGenerationModel=implementation -emit-tbd-path %t/Lib.tbd -tbd-install_name Lib
 // RUN: %target-swift-frontend -typecheck %s -parse-as-library -module-name Lib -emit-tbd-path %t/Lib.tbd -tbd-install_name Lib
 
 // REQUIRES: swift_feature_Embedded

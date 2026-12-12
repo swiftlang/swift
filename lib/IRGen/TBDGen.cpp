@@ -45,6 +45,7 @@
 #include "llvm/TextAPI/TextAPIWriter.h"
 
 #include "APIGen.h"
+#include "GenDecl.h"
 #include "TBDGenVisitor.h"
 
 using namespace swift;
@@ -557,7 +558,9 @@ void TBDGenVisitor::visit(const TBDGenDescriptor &desc) {
   opts.RelativeProtocolWitnessTables = Opts.RelativeProtocolWitnessTables;
 
   auto silVisitorCtx = SILSymbolVisitorContext(SwiftModule, opts);
-  auto visitorCtx = IRSymbolVisitorContext{UniversalLinkInfo, silVisitorCtx};
+  auto visitorCtx = IRSymbolVisitorContext{
+      UniversalLinkInfo, silVisitorCtx,
+      /*SILEntitiesFromSILModule=*/SILMod != nullptr};
 
   // Add any autolinking force_load symbols.
   addFirstFileSymbols();
@@ -566,6 +569,8 @@ void TBDGenVisitor::visit(const TBDGenDescriptor &desc) {
     assert(SwiftModule == singleFile->getParentModule() &&
            "mismatched file and module");
     visitFile(singleFile, visitorCtx);
+    if (SILMod)
+      visitSILModule(*SILMod);
     return;
   }
 
@@ -587,6 +592,115 @@ void TBDGenVisitor::visit(const TBDGenDescriptor &desc) {
 
   // Collect symbols in each module.
   visitModules(Modules, visitorCtx);
+
+  if (SILMod)
+    visitSILModule(*SILMod);
+}
+
+bool TBDGenVisitor::addLinkEntityIfExported(LinkEntity entity,
+                                            SymbolFlags flags) {
+  auto linkage =
+      LinkInfo::get(UniversalLinkInfo, SwiftModule, entity, ForDefinition);
+  if (!llvm::GlobalValue::isExternalLinkage(linkage.getLinkage()) ||
+      linkage.getVisibility() == llvm::GlobalValue::HiddenVisibility)
+    return false;
+
+  addSymbol(linkage.getName(), SymbolSource::forIRLinkEntity(entity), flags);
+  return true;
+}
+
+void TBDGenVisitor::visitSILModule(SILModule &M) {
+  // Functions, along with the async and coroutine function pointers that
+  // IRGen emits next to them.
+  for (SILFunction &F : M) {
+    if (!F.isDefinition() || isLazilyEmittedFunction(F, M))
+      continue;
+
+    auto entity = LinkEntity::forSILFunction(&F);
+    if (!addLinkEntityIfExported(entity, SymbolFlags::Text))
+      continue;
+
+    if (F.isAsync())
+      addLinkEntityIfExported(LinkEntity::forAsyncFunctionPointer(entity),
+                              SymbolFlags::Data);
+    else if (F.getLoweredFunctionType()->isCalleeAllocatedCoroutine())
+      addLinkEntityIfExported(LinkEntity::forCoroFunctionPointer(entity),
+                              SymbolFlags::Data);
+  }
+
+  // Functions that were deleted but whose symbols may still be referenced, e.g.
+  // from vtables. IRGen emits an alias to a stub for each of them, mirroring
+  // the checks in IRGenModule::emitVTableStubs.
+  for (auto I = M.zombies_begin(), E = M.zombies_end(); I != E; ++I) {
+    auto &F = const_cast<SILFunction &>(*I);
+    if (!F.isExternallyUsedSymbol() || F.hasNonUniqueDefinition())
+      continue;
+
+    auto entity = LinkEntity::forSILFunction(&F);
+    if (F.isAsync())
+      addLinkEntityIfExported(LinkEntity::forAsyncFunctionPointer(entity),
+                              SymbolFlags::Data);
+    else if (F.getLoweredFunctionType()->isCalleeAllocatedCoroutine())
+      addLinkEntityIfExported(LinkEntity::forCoroFunctionPointer(entity),
+                              SymbolFlags::Data);
+    else
+      addLinkEntityIfExported(entity, SymbolFlags::Text);
+  }
+
+  // Global variables. IRGen emits no storage for an empty one.
+  for (SILGlobalVariable &G : M.getSILGlobals()) {
+    if (!G.isDefinition() || isLazilyEmittedGlobalVariable(G, M))
+      continue;
+    if (isKnownEmptyInEmbedded(G.getLoweredType().getASTType()))
+      continue;
+
+    addLinkEntityIfExported(
+        LinkEntity::forSILGlobalVariable(&G, /*isReadOnlyObject=*/false),
+        SymbolFlags::Data);
+  }
+
+  // Witness tables. As in IRGenModule::emitSILWitnessTable, the module that
+  // owns an `@export(interface)` conformance defines its witness table, and
+  // the modules that import it only reference it.
+  for (SILWitnessTable &WT : M.getWitnessTableList()) {
+    if (WT.isDeclaration() || isAvailableExternally(WT.getLinkage()) ||
+        isEmbeddedWitnessTableEmittedLazily(&WT, M))
+      continue;
+    if (isa<NormalProtocolConformance>(WT.getConformance()) &&
+        WT.getDeclContext()->getParentModule() != M.getSwiftModule())
+      continue;
+
+    // A conformance can have both an unspecialized witness table and a
+    // specialized one, e.g. when a default implementation in a protocol
+    // extension had to be specialized for the conforming type. Both have the
+    // same symbol, and IRGen emits only the specialized one.
+    if (!WT.isSpecialized() &&
+        M.lookUpWitnessTable(WT.getConformance(), /*isSpecialized=*/true))
+      continue;
+
+    addLinkEntityIfExported(
+        LinkEntity::forProtocolWitnessTable(WT.getConformance()),
+        SymbolFlags::Data);
+  }
+
+  // The metadata of the exported type specializations that this module owns,
+  // which IRGen emits so that clients can reference it instead of emitting
+  // their own copies.
+  for (CanType type : M.getExportedTypeSpecializations()) {
+    auto *owner = SpecializedAttr::getExportedTypeSpecializationOwner(type);
+    if (owner && owner != M.getSwiftModule())
+      continue;
+
+    addLinkEntityIfExported(
+        LinkEntity::forTypeMetadata(type, TypeMetadataAddress::FullMetadata),
+        SymbolFlags::Data);
+    addLinkEntityIfExported(
+        LinkEntity::forTypeMetadata(type, TypeMetadataAddress::AddressPoint),
+        SymbolFlags::Data);
+    if (!type->getClassDecl())
+      addLinkEntityIfExported(LinkEntity::forValueWitnessTable(type),
+                              SymbolFlags::Data);
+  }
 }
 
 /// The kind of version being parsed, used for diagnostics.
@@ -636,10 +750,11 @@ static bool isApplicationExtensionSafe(const LangOptions &LangOpts) {
          llvm::sys::Process::GetEnv("LD_APPLICATION_EXTENSION_SAFE");
 }
 
-TBDFile GenerateTBDRequest::evaluate(Evaluator &evaluator,
-                                     TBDGenDescriptor desc) const {
-  auto *M = desc.getParentModule();
-  auto &opts = desc.getOptions();
+/// Creates an empty TBD file for the given module, returning the targets that
+/// its symbols should have in \p targets.
+static llvm::MachO::InterfaceFile
+createInterfaceFile(ModuleDecl *M, const TBDGenOptions &opts,
+                    llvm::MachO::TargetList &targets) {
   auto &ctx = M->getASTContext();
 
   llvm::MachO::InterfaceFile file;
@@ -661,13 +776,22 @@ TBDFile GenerateTBDRequest::evaluate(Evaluator &evaluator,
 
   llvm::MachO::Target target(ctx.LangOpts.Target);
   file.addTarget(target);
-  llvm::MachO::TargetList targets{target};
+  targets.push_back(target);
   // Add target variant
   if (ctx.LangOpts.TargetVariant.has_value()) {
     llvm::MachO::Target targetVar(*ctx.LangOpts.TargetVariant);
     file.addTarget(targetVar);
     targets.push_back(targetVar);
   }
+
+  return file;
+}
+
+TBDFile GenerateTBDRequest::evaluate(Evaluator &evaluator,
+                                     TBDGenDescriptor desc) const {
+  llvm::MachO::TargetList targets;
+  auto file = createInterfaceFile(desc.getParentModule(), desc.getOptions(),
+                                  targets);
 
   auto addSymbol = [&](StringRef symbol, EncodeKind kind, SymbolSource source,
                        Decl *decl, SymbolFlags flags) {
@@ -703,6 +827,35 @@ std::vector<std::string> swift::getPublicSymbols(TBDGenDescriptor desc) {
   auto &evaluator = desc.getParentModule()->getASTContext().evaluator;
   return evaluateOrFatal(evaluator, PublicSymbolsRequest{desc});
 }
+
+std::vector<std::string>
+swift::writeTBDFileFromSIL(SILModule &SILMod, llvm::raw_ostream *os,
+                           const TBDGenOptions &opts) {
+  auto *M = SILMod.getSwiftModule();
+  auto desc = TBDGenDescriptor::forModule(M, opts);
+
+  llvm::MachO::TargetList targets;
+  auto file = createInterfaceFile(M, opts, targets);
+
+  std::vector<std::string> symbols;
+  auto addSymbol = [&](StringRef symbol, EncodeKind kind, SymbolSource source,
+                       Decl *decl, SymbolFlags flags) {
+    file.addSymbol(kind, symbol, targets, flags);
+    if (kind == EncodeKind::GlobalSymbol)
+      symbols.push_back(symbol.str());
+  };
+  SimpleAPIRecorder recorder(addSymbol);
+  TBDGenVisitor visitor(desc, recorder);
+  visitor.setSILModule(&SILMod);
+  visitor.visit(desc);
+
+  if (os) {
+    llvm::cantFail(llvm::MachO::TextAPIWriter::writeToStream(*os, file),
+                   "TBD writing should be error-free");
+  }
+  return symbols;
+}
+
 void swift::writeTBDFile(ModuleDecl *M, llvm::raw_ostream &os,
                          const TBDGenOptions &opts) {
   auto &evaluator = M->getASTContext().evaluator;

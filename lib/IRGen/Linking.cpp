@@ -98,11 +98,18 @@ UniversalLinkageInfo::UniversalLinkageInfo(const llvm::Triple &triple,
 
 LinkEntity LinkEntity::forSILGlobalVariable(SILGlobalVariable *G,
                                             IRGenModule &IGM) {
+  return forSILGlobalVariable(
+      G, G->isInitializedObject() &&
+             IGM.canMakeStaticObjectReadOnly(G->getLoweredType()));
+}
+
+LinkEntity LinkEntity::forSILGlobalVariable(SILGlobalVariable *G,
+                                            bool isReadOnlyObject) {
   LinkEntity entity;
   entity.Pointer = G;
   entity.SecondaryPointer = nullptr;
-  auto kind = (G->isInitializedObject() && IGM.canMakeStaticObjectReadOnly(G->getLoweredType()) ?
-                Kind::ReadOnlyGlobalObject : Kind::SILGlobalVariable);
+  auto kind = isReadOnlyObject ? Kind::ReadOnlyGlobalObject
+                               : Kind::SILGlobalVariable;
   entity.Data = unsigned(kind) << KindShift;
   return entity;
 }

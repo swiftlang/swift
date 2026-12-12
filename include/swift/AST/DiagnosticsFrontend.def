@@ -362,6 +362,15 @@ ERROR(tbd_not_supported_with_empty_object_file,none,
       "an object file without any symbols",
       ())
 
+ERROR(tbd_embedded_requires_sil_optimization,none,
+      "cannot emit a TBD file in Embedded Swift without optimizing SIL, "
+      "which decides the symbols that the module defines",
+      ())
+
+ERROR(tbd_embedded_embed_symbols_from_modules,none,
+      "'-embed-tbd-for-module' is not supported in Embedded Swift",
+      ())
+
 ERROR(tbd_not_supported_with_inlinable_code_generation,none,
       "cannot emit a TBD file with the 'inlinable' code generation model of "
       "Embedded Swift; use '-enable-experimental-feature "
