@@ -55,6 +55,20 @@ Diagnostics in the `EmbeddedRestrictions` group describe those language features
         acceptAny(value as any P)     // okay, passes the existential itself
       }
 
+* Key paths to protocol members, such as `\P.x` or `\(any P).x`, because Embedded Swift has no runtime metadata with which to identify a protocol requirement or to cast a value to a protocol type. Key paths to members of concrete types, and to protocol extension members accessed on a generic type, are fine. Where a key path is used as a function, a closure can be used instead. For example:
+
+      protocol P { var x: Int { get } }
+      struct S: P { var x: Int }
+
+      func apply(_ fn: (any P) -> Int) { }
+
+      func testKeyPaths<T: P>(_: T) {
+        _ = \S.x               // okay, a member of a concrete type
+        _ = \T.x               // error: cannot form a key path to protocol member 'x' in Embedded Swift
+        apply(\.x)             // error: cannot form a key path to protocol member 'x' in Embedded Swift
+        apply { $0.x }         // okay
+      }
+
 * `dynamic` declarations and `@_dynamicReplacement`, because Embedded Swift does not include the runtime support for replacing the implementation of a declaration. Both are ignored, so calls always use the original implementation, and a replacement is an ordinary declaration. For example:
 
       dynamic func greet() { }        // warning: global function 'greet()' cannot be 'dynamic' in Embedded Swift; 'dynamic' will be ignored
