@@ -1,0 +1,38 @@
+// RUN: %target-sil-opt -enable-sil-verify-all -function-signature-opts -sil-print-debuginfo %s | %FileCheck %s
+// RUN: %target-sil-opt -enable-sil-verify-all -function-signature-optimization -sil-print-debuginfo %s | %FileCheck %s
+
+// Test that the scopes of inlined code are deep cloned to the specialized function.
+
+sil_stage canonical
+
+import Builtin
+import Swift
+
+sil_scope 1 { loc "t.swift":10:6 parent @inlined_scopes : $@convention(thin) (Builtin.Int64, Builtin.Int64) -> Builtin.Int1 }
+sil_scope 2 { loc "t.swift":11:3 parent 1 }
+sil_scope 3 { loc "t.swift":1:6 parent @inner : $@convention(thin) () -> () inlined_at 2 }
+sil_scope 4 { loc "t.swift":2:3 parent 3 inlined_at 2 }
+
+sil @inner : $@convention(thin) () -> ()
+
+// CHECK:       sil_scope [[FN:[0-9]+]] { loc "t.swift":10:6 parent @$s14inlined_scopesTf4nd_n :
+// CHECK-NEXT:  sil_scope [[CALL:[0-9]+]] { loc "t.swift":11:3 parent [[FN]] }
+// CHECK-NEXT:  sil_scope [[ROOT:[0-9]+]] { loc "t.swift":1:6 parent @inner : {{.*}} inlined_at [[CALL]] }
+// CHECK-NEXT:  sil_scope [[BLOCK:[0-9]+]] { loc "t.swift":2:3 parent [[ROOT]] inlined_at [[CALL]] }
+// CHECK-LABEL: sil shared [ossa] @$s14inlined_scopesTf4nd_n :
+// CHECK:         debug_value %0, let, name "v", loc "t.swift":1:20, scope [[ROOT]]
+// CHECK-NEXT:    builtin "cmp_eq_Int64"(%0, %0) : $Builtin.Int1, loc "t.swift":2:5, scope [[BLOCK]]
+// CHECK-LABEL: } // end sil function '$s14inlined_scopesTf4nd_n'
+sil [ossa] @inlined_scopes : $@convention(thin) (Builtin.Int64, Builtin.Int64) -> Builtin.Int1 {
+bb0(%0 : $Builtin.Int64, %1 : $Builtin.Int64):
+  debug_value %0 : $Builtin.Int64, let, name "v", loc "t.swift":1:20, scope 3
+  %3 = builtin "cmp_eq_Int64"(%0 : $Builtin.Int64, %0 : $Builtin.Int64) : $Builtin.Int1, loc "t.swift":2:5, scope 4
+  return %3 : $Builtin.Int1, loc "t.swift":12:1, scope 1
+}
+
+sil [ossa] @call_inlined_scopes : $@convention(thin) (Builtin.Int64) -> Builtin.Int1 {
+bb0(%0 : $Builtin.Int64):
+  %1 = function_ref @inlined_scopes : $@convention(thin) (Builtin.Int64, Builtin.Int64) -> Builtin.Int1
+  %2 = apply %1(%0, %0) : $@convention(thin) (Builtin.Int64, Builtin.Int64) -> Builtin.Int1
+  return %2 : $Builtin.Int1
+}
