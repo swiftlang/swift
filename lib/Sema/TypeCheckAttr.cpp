@@ -1971,7 +1971,7 @@ diagnoseSwiftifyPeerOverload(AbstractFunctionDecl *safeAFD,
       loc = implAttr->getLocation();
     ctx.Diags.diagnoseWithNotes(
         ctx.Diags.diagnose(loc, diag::implementation_safe_no_annotations,
-                           safeAFD),
+                           safeAFD, /*isCxx=*/false),
         [&]() {
           ctx.Diags.diagnose(importedAFD->getLoc(),
                              diag::implementation_safe_no_swiftify_peer_here);
@@ -2030,15 +2030,25 @@ void swift::attachSafeFFImplPeerMacroIfNeeded(Decl *decl) {
   if (!ctx.LangOpts.hasFeature(Feature::SafeForeignFunctionImpl))
     return;
 
+  // A `@cxx @implementation` at the top level qualifies too.
+  bool isCxx = AFD->getAttrs().hasAttribute<CxxDeclAttr>();
   auto *cdeclAttr =
       AFD->getAttrs().getAttribute<CDeclAttr>(/*AllowInvalid=*/true);
-  if (!cdeclAttr || cdeclAttr->Underscored)
+  if (isCxx ? AFD->getDeclContext()->isTypeContext()
+            : !cdeclAttr || cdeclAttr->Underscored)
     return;
 
   Decl *implDecl = AFD->getImplementedObjCDecl();
   auto *importedAFD = dyn_cast_or_null<AbstractFunctionDecl>(implDecl);
   if (!importedAFD ||
       !isa_and_nonnull<clang::FunctionDecl>(importedAFD->getClangDecl()))
+    return;
+
+  // A duplicate implementation, which resolving it has just diagnosed,
+  // implements nothing.
+  if (AFD->getAttrs()
+          .getAttribute<ObjCImplementationAttr>(/*AllowInvalid=*/true)
+          ->isInvalid())
     return;
 
   // A safe-interop result type is not yet supported: the inverse transform
@@ -2060,7 +2070,12 @@ void swift::attachSafeFFImplPeerMacroIfNeeded(Decl *decl) {
   // Now that the user has supplied their own safe `@implementation`, walk
   // the swiftify expansion and diagnose any structural signature mismatch
   // against the safe wrapper.
-  if (diagnoseSwiftifyPeerOverload(AFD, importedAFD))
+  //
+  // A `@cxx` implementation is compared with the signature derived from the
+  // C++ declaration instead, and has to satisfy the rules of `@cxx` before its
+  // entry point is generated.
+  if (isCxx ? diagnoseSafeCxxImplementation(AFD, importedAFD)
+            : diagnoseSwiftifyPeerOverload(AFD, importedAFD))
     return;
 
   // A matching `_SwiftifyImport` peer exists (verified above), so the C
@@ -2219,7 +2234,20 @@ visitObjCImplementationAttr(ObjCImplementationAttr *attr) {
         return;
       }
       auto *cdeclAttr = dyn_cast<CDeclAttr>(langAttr);
-      if (!cdeclAttr || cdeclAttr->Underscored) {
+      if (isa<CxxDeclAttr>(langAttr)) {
+        // FIXME: Support members of C++ types and namespaces.
+        auto *dc = AFD->getDeclContext();
+        if (importer::isClangNamespace(dc) || importer::isClangCxxRecord(dc)) {
+          diagnoseAndRemoveAttr(attr, diag::cxx_safe_impl_unsupported, AFD,
+                                /*members*/ 0);
+          return;
+        }
+        // `@cxx` is diagnosed in any other type context.
+        if (dc->isTypeContext()) {
+          attr->setInvalid();
+          return;
+        }
+      } else if (!cdeclAttr || cdeclAttr->Underscored) {
         diagnoseAndRemoveAttr(attr, diag::implementation_safe_requires_c, AFD);
         return;
       }

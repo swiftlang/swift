@@ -2040,21 +2040,23 @@ ERROR(attr_objc_implementation_no_category_for_func,none,
       (ValueDecl*))
 ERROR(implementation_safe_requires_c,none,
       "'@implementation' of %kind0 with a safe-interop parameter or result "
-      "type requires a non-underscored '@c' attribute",
+      "type requires '@cxx' or a non-underscored '@c' attribute",
       (ValueDecl*))
 ERROR(implementation_safe_requires_feature,none,
       "'@implementation' of %kind0 with a safe-interop parameter or result "
       "type requires the experimental feature 'SafeForeignFunctionImpl'",
       (ValueDecl *))
 ERROR(implementation_safe_no_annotations,none,
-      "cannot lower safe-interop '@implementation' of %kind0 to a C signature",
-      (ValueDecl *))
+      "cannot lower safe-interop '@implementation' of %kind0 to a "
+      "%select{C|C++}1 signature",
+      (ValueDecl *, bool))
 NOTE(implementation_safe_no_swiftify_peer_here,none,
      "no safe wrapper was generated for the matching C declaration", ())
 ERROR(implementation_safe_cannot_lower,none,
-      "cannot generate a C entry point for safe-interop '@implementation' of "
-      "%kind0; its parameters do not correspond to the generated safe wrapper",
-      (ValueDecl *))
+      "cannot generate a %select{C|C++}1 entry point for safe-interop "
+      "'@implementation' of %kind0%select{; its parameters do not correspond "
+      "to the generated safe wrapper|}1",
+      (ValueDecl *, bool))
 ERROR(implementation_safe_param_type_mismatch,none,
       "'@implementation' %kind0 parameter %1 has type %2, but the corresponding"
       " safe wrapper has parameter type %3",
@@ -2379,6 +2381,36 @@ NOTE(cxx_self_aliasing,none,
 NOTE(cxx_reference_param_declared_here,none,
      "%select{parameter|%1}0 declared as a C++ reference here",
      (bool, const clang::NamedDecl *))
+ERROR(cxx_safe_impl_unsupported,none,
+      "safe-interop '@implementation' of %kind0 does not support "
+      "%select{members of C++ types and namespaces|C++ reference parameters}1 "
+      "yet",
+      (ValueDecl *, unsigned))
+NOTE(cxx_safe_impl_no_signature_here,none,
+     "no safe-interop signature can be derived from the declaration of '%0'",
+     (StringRef))
+ERROR(cxx_safe_impl_param_count_mismatch,none,
+      "%kind0 cannot implement C++ function '%1' because it must have %2 "
+      "parameter%s2",
+      (ValueDecl *, StringRef, unsigned))
+ERROR(cxx_safe_impl_param_type_mismatch,none,
+      "%kind0 cannot implement C++ function '%1' because parameter %2 must "
+      "have type %3",
+      (ValueDecl *, StringRef, const ParamDecl *, Type))
+ERROR(cxx_safe_impl_param_ownership_mismatch,none,
+      "%kind0 cannot implement C++ function '%1' because parameter %2 must "
+      "not be '%3'",
+      (ValueDecl *, StringRef, const ParamDecl *, StringRef))
+ERROR(cxx_safe_impl_result_type_mismatch,none,
+      "%kind0 cannot implement C++ function '%1' because its result type "
+      "must be %2",
+      (ValueDecl *, StringRef, Type))
+NOTE(cxx_safe_impl_param_declared_here,none,
+     "%select{parameter|%1}0 declared here",
+     (bool, const clang::NamedDecl *))
+NOTE(cxx_safe_impl_signature_here,none,
+     "the safe-interop signature of '%0' is '%1'",
+     (StringRef, StringRef))
 NOTE(cdecl_suggest_objc,none,
      "use '@objc' to expose this function to Objective-C",
      ())

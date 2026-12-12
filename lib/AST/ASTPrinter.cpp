@@ -1693,6 +1693,8 @@ void PrintAST::printAttributes(const Decl *D) {
     if (AFD->isSafeFFImpl() &&
         Options.excludeAttrKind(DeclAttrKind::ObjCImplementation)) {
       scope.Options.ExcludeAttrList.push_back(DeclAttrKind::CDecl);
+      // Likewise @cxx, which is never allowed without @implementation.
+      scope.Options.ExcludeAttrList.push_back(DeclAttrKind::CxxDecl);
     }
   }
 
