@@ -229,6 +229,11 @@ static DeclRefTypeRepr *translateExprToDeclRefTypeRepr(Expr *E, ASTContext &C) {
     }
 
     DeclRefTypeRepr *visitUnresolvedDotExpr(UnresolvedDotExpr *ude) {
+      if (!ude->getName().isSimpleName() ||
+          ude->getName().isOperator() ||
+          ude->getName().isSpecial())
+        return nullptr;
+
       auto *base = visit(ude->getBase());
       if (!base) {
         return nullptr;
@@ -528,7 +533,7 @@ public:
   }
 
   // Call syntax forms a pattern if:
-  // - the callee in 'Element(x...)' or '.Element(x...)'
+  // - the callee in 'Element(x...)', '.Element(x...)' or 'T.Element(x...)'
   //   references an enum element. The arguments then form a tuple
   //   pattern matching the element's data.
   // - the callee in 'T(...)' is a struct or class type. The argument tuple is
@@ -552,73 +557,34 @@ public:
       return P;
     }
 
+    // In 'T.Element(x...)', the element is looked up by name in 'T', so its
+    // name does not have to be a valid type name, as in 'E.a(x:)(...)'.
+    if (isa<UnresolvedDotExpr>(ce->getFn())) {
+      auto *P = visit(ce->getFn());
+      if (!P)
+        return nullptr;
+
+      cast<EnumElementPattern>(P)->setSubPattern(
+          composeTupleOrParenPattern(ce->getArgs()));
+      return P;
+    }
+
     DeclRefTypeRepr *repr =
         translateExprToDeclRefTypeRepr(ce->getFn(), Context);
     if (!repr) {
       return nullptr;
     }
 
-    EnumElementDecl *referencedElement = nullptr;
-    TypeExpr *baseTE = nullptr;
+    // Not qualified. Try looking up an enum element in context.
+    auto *referencedElement = lookupUnqualifiedEnumMemberElement(
+        DC, repr->getNameRef(), repr->getLoc());
+    if (!referencedElement)
+      return nullptr;
 
-    if (isa<UnqualifiedIdentTypeRepr>(repr)) {
-      // Not qualified. Try looking up an enum element in context.
-      referencedElement = lookupUnqualifiedEnumMemberElement(
-          DC, repr->getNameRef(), repr->getLoc());
-      if (!referencedElement)
-        return nullptr;
+    auto *enumDecl = referencedElement->getParentEnum();
+    auto *baseTE = TypeExpr::createImplicit(
+        enumDecl->getDeclaredTypeInContext(), Context);
 
-      auto *enumDecl = referencedElement->getParentEnum();
-      baseTE = TypeExpr::createImplicit(enumDecl->getDeclaredTypeInContext(),
-                                        Context);
-    } else {
-      // Otherwise, see whether we had an enum type as the penultimate
-      // component, and look up an element inside it.
-      auto *qualIdentTR = cast<QualifiedIdentTypeRepr>(repr);
-
-      const auto options = TypeResolutionOptions(std::nullopt) |
-                           TypeResolutionFlags::SilenceDiagnostics;
-
-      // See first if the entire repr resolves to a type.
-      auto *baseRepr = qualIdentTR->getBase();
-      const Type enumTy = TypeResolution::resolveContextualType(
-          baseRepr, DC, options,
-          // FIXME: Don't let unbound generic types escape type resolution.
-          // For now, just return the unbound generic type.
-          TypeResolution::defaultUnboundTypeOpener,
-          // FIXME: Don't let placeholder types escape type resolution.
-          // For now, just return the placeholder type.
-          PlaceholderType::get,
-          /*packElementOpener*/ nullptr);
-
-      auto *enumDecl = dyn_cast_or_null<EnumDecl>(enumTy->getAnyNominal());
-      if (!enumDecl)
-        return nullptr;
-
-      referencedElement = lookupEnumMemberElement(
-          DC, enumTy, qualIdentTR->getNameRef(), qualIdentTR->getLoc());
-      if (!referencedElement)
-        return nullptr;
-
-      // Re-resolve the base type to produce diagnostics. CSGen and
-      // `coercePatternToType` will handle unbound generics, placeholders are
-      // not currently handled correctly so are rejected for now.
-      // FIXME: Once we properly sink patterns into the constraint system we
-      // should aim to handle the EnumElementPattern resolution there instead of
-      // here.
-      auto baseTy = TypeResolution::resolveContextualType(
-          baseRepr, DC, TypeResolverContext::InExpression,
-          // FIXME: Don't let unbound generic types escape type resolution.
-          // For now, just return the unbound generic type.
-          TypeResolution::defaultUnboundTypeOpener,
-          /*placeholderOpener*/ nullptr,
-          /*packElementOpener*/ nullptr);
-
-      baseTE = new (Context) TypeExpr(baseRepr);
-      baseTE->setType(MetatypeType::get(baseTy));
-    }
-
-    assert(baseTE && baseTE->getType() && "Didn't initialize base expression?");
     assert(!repr->hasGenericArgList() && "should be handled above");
 
     auto *subPattern = composeTupleOrParenPattern(ce->getArgs());

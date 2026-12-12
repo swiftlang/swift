@@ -1328,3 +1328,30 @@ func testAsPatternImplicitOptionalUnwrap(maybeInt: Int?, int: Int, doubleOpt: In
   if case let x as Int = doubleOpt { _ = x } // no warning
   if case let x as Int?? = doubleOpt { _ = x } // expected-warning {{'as' test is always true}} expected-warning {{'if' condition is always true}}
 }
+
+// https://github.com/swiftlang/swift/issues/94646
+// A qualified callee whose member is not a type name, such as 'init' or a
+// compound name, is looked up as an enum element of the base type, or else
+// forms an expression pattern.
+func testQualifiedCalleeWithNonTypeName(x: Int, c: UInt8?) {
+  enum E: Equatable {
+    case a(x: Int)
+    init(v: Int) { self = .a(x: v) }
+  }
+  struct S {
+    static func make(x: Int) -> Int { x }
+  }
+
+  switch x {
+  case Int.init(13): break
+  case S.make(x:)(1): break
+  default: break
+  }
+  if case Int.init(89) = x {}
+  if case UInt8.init(ascii: "a")? = c {}
+
+  let e = E.a(x: 1)
+  if case E.a(x:)(let v) = e { _ = v }
+  if case E.init(v: 1) = e {}
+  if case Int.init.max = x {} // expected-error {{static member 'max' cannot be used on instance of type 'Int'}} expected-error {{method 'init' was used as a property; add () to call it}}
+}
