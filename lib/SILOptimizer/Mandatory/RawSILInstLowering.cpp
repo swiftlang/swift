@@ -252,25 +252,35 @@ lowerAssignOrInitInstruction(SILBuilderWithScope &b,
 
       // Set-up the arguments for the apply.
       SmallVector<SILValue> arguments;
+      SmallVector<SILValue> initializedFieldRefs;
       SILValue selfRef = nullptr;
       bool needInsertEndAccess = false;
+      unsigned numInitialized = inst->getNumInitializedProperties();
+      bool needsSelf =
+          numInitialized > 0 || !inst->getAccessedProperties().empty();
+
+      // The `accesses` and `initializes` projections here and below need self
+      // in both address-lowering modes, so open the access before building
+      // arguments, if there is something to project.
+      if (!inLocalContext && needsSelf) {
+        std::tie(selfRef, needInsertEndAccess) = emitBeginModifyOfSelf();
+
+        unsigned index = 0;
+        inst->forEachInitializedProperty([&](VarDecl *property) {
+          initializedFieldRefs.push_back(emitFieldReference(
+              selfRef, property,
+              /*emitDestroy=*/inst->isPropertyAlreadyInitialized(index)));
+          index++;
+        });
+      }
 
       if (convention.useLoweredAddresses()) {
-        // First, emit all of the properties listed in `initializes`. They
-        // are passed as indirect results.
+        // Pass the `initializes` fields, projected above, as indirect results.
         if (inLocalContext) {
-          // add the local projection which is for the _x backing local storage
+          // add the local projection which is for the _x backing local storage.
           arguments.push_back(selfOrLocalValue);
         } else {
-          std::tie(selfRef, needInsertEndAccess) = emitBeginModifyOfSelf();
-
-          unsigned index = 0;
-          inst->forEachInitializedProperty([&](VarDecl *property) {
-            arguments.push_back(emitFieldReference(
-                selfRef, property,
-                /*emitDestroy=*/inst->isPropertyAlreadyInitialized(index)));
-            index++;
-          });
+          arguments.append(initializedFieldRefs);
         }
       }
 
@@ -286,8 +296,6 @@ lowerAssignOrInitInstruction(SILBuilderWithScope &b,
 
       // Actually emit the apply.
       auto apply = b.createApply(loc, initFn, SubstitutionMap(), arguments);
-      ASSERT(apply->getNumResults() == 1 && "multi-result not handled yet");
-
 
       // Handle direct results in the case of -enable-sil-opaque-values
       if (!convention.useLoweredAddresses()) {
@@ -295,26 +303,20 @@ lowerAssignOrInitInstruction(SILBuilderWithScope &b,
         if (inLocalContext) {
           initializeAddress(loc, apply->getResult(0), selfOrLocalValue);
         } else {
-          std::tie(selfRef, needInsertEndAccess) = emitBeginModifyOfSelf();
-
           SILValue result = apply->getResult(0);
-
-          ASSERT(!result->getType().isTuple() && "insert destructure_tuple?");
-
           SmallVector<SILValue> results;
-          results.push_back(result);
 
-          ASSERT(results.size() == inst->getNumInitializedProperties());
+          if (numInitialized == 1)
+            results.push_back(result);
+          else if (numInitialized > 1) {
+            ASSERT(result->getType().is<TupleType>());
+            auto *dti = b.createDestructureTuple(loc, result);
+            llvm::append_range(results, dti->getAllResults());
+          }
 
-          unsigned index = 0;
-          inst->forEachInitializedProperty([&](VarDecl *property) {
-            auto fieldRef = emitFieldReference(
-                selfRef, property,
-                /*emitDestroy=*/inst->isPropertyAlreadyInitialized(index));
-
+          ASSERT(results.size() == numInitialized);
+          for (auto [index, fieldRef] : llvm::enumerate(initializedFieldRefs))
             initializeAddress(loc, results[index], fieldRef);
-            index++;
-          });
         }
       }
 
