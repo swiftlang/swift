@@ -19,6 +19,7 @@
 #include "swift/AST/ModuleLoader.h"
 #include "swift/AST/SearchPathOptions.h"
 #include "swift/Serialization/Validation.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/PrefixMapper.h"
 #include "llvm/TargetParser/Triple.h"
@@ -87,6 +88,11 @@ class SerializedModuleLoaderBase : public ModuleLoader {
   std::vector<LoadedModulePair> LoadedModuleFiles;
 
   SmallVector<std::unique_ptr<ModuleFile>, 2> OrphanedModuleFiles;
+
+  /// Modules that were skipped because they were built without Embedded
+  /// Swift and have an underlying Clang module. Later requests for these
+  /// modules are skipped without validating the module or diagnosing again.
+  llvm::SmallDenseSet<Identifier, 2> SkippedNonEmbeddedModules;
 
 protected:
   ASTContext &Ctx;
@@ -226,6 +232,13 @@ public:
           std::unique_ptr<llvm::MemoryBuffer> moduleDocInputBuffer,
           std::unique_ptr<llvm::MemoryBuffer> moduleSourceInfoInputBuffer,
           bool isFramework);
+
+  /// Whether to ignore the serialized module in \p moduleBuffer because it
+  /// was built without Embedded Swift, the current compilation uses Embedded
+  /// Swift, and a Clang module with the same name exists. The Clang module
+  /// is then imported without its overlay.
+  bool shouldSkipNonEmbeddedModuleWithClangModule(
+      ImportPath::Module path, const llvm::MemoryBuffer &moduleBuffer);
 
   /// Check whether the module with a given name can be imported without
   /// importing it.

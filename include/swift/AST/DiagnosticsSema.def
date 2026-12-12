@@ -1035,6 +1035,11 @@ ERROR(cannot_import_embedded_module,none,
 ERROR(cannot_import_non_embedded_module,none,
       "module %0 cannot be imported in embedded Swift mode",
       (Identifier))
+GROUPED_WARNING(skipping_non_embedded_module_for_clang_module,
+                NonEmbeddedModuleSkipped, none,
+                "skipping non-embedded Swift module %0 and loading underlying "
+                "Clang module instead",
+                (Identifier))
 ERROR(volatile_is_experimental,none,
       "importing _Volatile module requires '-enable-experimental-feature Volatile'", ())
 
