@@ -457,6 +457,18 @@ GROUPED_WARNING(returns_independent_value_has_no_effect,
       "anything",
       (const clang::NamedDecl *, unsigned, const clang::Type *))
 
+GROUPED_WARNING(stable_view_not_on_function, ClangDeclarationImport, none,
+      "SWIFT_STABLE_VIEW is ignored; it can only be applied to a C or C++ "
+      "function", ())
+
+GROUPED_WARNING(stable_view_has_no_effect, ClangDeclarationImport, none,
+      "SWIFT_STABLE_VIEW has no effect on %0; %select{its result does not "
+      "depend on a pointer or reference to a foreign reference type through "
+      "'lifetimebound'|it does not return a std::span, a __counted_by pointer "
+      "or a reference|it is a constructor|it is an overloaded operator|it is "
+      "imported as a property accessor}1",
+      (const clang::NamedDecl *, unsigned))
+
 GROUPED_WARNING(unannotated_cxx_func_returning_frt, ForeignReferenceType, none,
         "cannot infer ownership of foreign reference value returned by %0",
         (const ValueDecl *))
