@@ -1223,6 +1223,15 @@ bool DeclAttribute::printImpl(ASTPrinter &Printer, const PrintOptions &Options,
   case DeclAttrKind::Reasync:
   case DeclAttrKind::Infix:
     return false;
+  case DeclAttrKind::Nonisolated:
+    // An interface can't preserve that a requirement's `nonisolated(nonsending)`
+    // was defaulted, which matters for witness isolation inference. Building
+    // from the interface infers it again.
+    if (Options.IsForSwiftInterface && isImplicit() &&
+        cast<NonisolatedAttr>(this)->isNonSending() && D &&
+        isa<ProtocolDecl>(D->getDeclContext()))
+      return false;
+    break;
   case DeclAttrKind::Override: {
     if (!Options.IsForSwiftInterface)
       break;

@@ -5702,6 +5702,15 @@ getIsolationFromWitnessedRequirements(ValueDecl *value) {
         llvm_unreachable("requirement cannot have erased isolation");
 
       case ActorIsolation::NonisolatedNonsending: {
+        // Only an explicit `nonisolated` or `nonisolated(nonsending)` is a
+        // source of inference. Defaulted isolation is treated as unspecified
+        // as it is without NonisolatedNonsendingByDefault.
+        auto *nonisolated =
+            requirement->getAttrs().getAttribute<NonisolatedAttr>();
+        ASSERT(nonisolated);
+        if (nonisolated->isImplicit())
+          continue;
+
         if (value->isAsync())
           break;
 
@@ -6707,8 +6716,7 @@ computeDefaultInferredActorIsolation(ValueDecl *value) {
   // If we have an async function or storage... by default we inherit isolation.
   if (ctx.LangOpts.hasFeature(Feature::NonisolatedNonsendingByDefault)) {
     if (value->isAsync() && value->getModuleContext() == ctx.MainModule) {
-      return {
-          {ActorIsolation::forNonisolatedNonsending(), {}}, nullptr, {}};
+      return {{ActorIsolation::forNonisolatedNonsending(), {}}, nullptr, {}};
     }
   }
 
@@ -6919,11 +6927,14 @@ static InferredActorIsolation computeActorIsolation(Evaluator &evaluator,
   if (isolationFromAttr && isolationFromAttr->getKind() ==
           ActorIsolation::NonisolatedNonsending) {
     auto nonisolated = value->getAttrs().getAttribute<NonisolatedAttr>();
+    ASSERT(nonisolated);
     // Replace `nonisolated` with `nonisolated(nonsending)`
-    if (!nonisolated || !nonisolated->isNonSending()) {
+    if (!nonisolated->isNonSending()) {
       value->getAttrs().removeAttribute(nonisolated);
-      value->addAttribute(NonisolatedAttr::createImplicit(
-          ctx, NonIsolatedModifier::NonSending));
+      // Witnesses infer isolation only from a written attribute.
+      value->addAttribute(new (ctx) NonisolatedAttr(
+          nonisolated->AtLoc, nonisolated->getRange(),
+          NonIsolatedModifier::NonSending, nonisolated->isImplicit()));
     }
   }
 
