@@ -707,12 +707,16 @@ private struct MultiDefResolver {
       copyAddr.set(isInitializationOfDestination: initialization, context)
     case let tupleAddrConstructor as TupleAddrConstructorInst:
       tupleAddrConstructor.set(isInitializationOfDestination: initialization, context)
+    case let storeWeak as StoreWeakInst:
+      storeWeak.set(isInitializationOfDestination: initialization, context)
+    case let storeUnowned as StoreUnownedInst:
+      storeUnowned.set(isInitializationOfDestination: initialization, context)
     case is FullApplySite, is InjectEnumAddrInst:
       return initialization
     case let builtin as BuiltinInst where builtin.id == .PrepareInitialization:
       return initialization
     default:
-      // TODO: handle assign_or_init, store_weak, store_unowned, etc.
+      // TODO: handle assign_or_init, etc.
       log("unhandled def: \(inst)")
     }
     return true
