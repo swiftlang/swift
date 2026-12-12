@@ -15,9 +15,6 @@
 // UNSUPPORTED: use_os_stdlib
 // UNSUPPORTED: back_deployment_runtime
 
-// FIXME(distributed): Distributed actors currently have some issues on windows, isRemote always returns false. rdar://82593574
-// UNSUPPORTED: OS=windows-msvc
-
 import Distributed
 import FakeDistributedActorSystems
 
@@ -68,17 +65,17 @@ distributed actor DistributedNotificationServiceImpl: DistributedNotificationSer
 
     // CHECK: Record name: $s15ActorsFramework30DistributedNotificationServicePAA0C001_C9ActorStubRzrlE8getArray2a12a2SayAA8ResponseVGSaySiG_SSSgtYaKFTE
     // CHECK:  Demangled: distributed thunk (extension in ActorsFramework):ActorsFramework.DistributedNotificationService< where A: Distributed._DistributedActorStub>.getArray(a1: Swift.Array<Swift.Int>, a2: Swift.Optional<Swift.String>) async throws -> Swift.Array<ActorsFramework.Response>
-    // CHECK:  Function Ptr: [[PTR:0x.*]]
+    // CHECK:  Function Ptr: [[PTR:(0x)?[0-9a-fA-F]+]]
     // CHECK:  Flags.IsDistributed: 1
 
     // CHECK: Record name: $s15ActorsFramework34DistributedNotificationServiceImplC8getArray2a12a2SayAA8ResponseVGSaySiG_SSSgtYaKFTE
     // CHECK:  Demangled: distributed thunk ActorsFramework.DistributedNotificationServiceImpl.getArray(a1: Swift.Array<Swift.Int>, a2: Swift.Optional<Swift.String>) async throws -> Swift.Array<ActorsFramework.Response>
-    // CHECK:  Function Ptr: [[PTR:0x.*]]
+    // CHECK:  Function Ptr: [[PTR:(0x)?[0-9a-fA-F]+]]
     // CHECK:  Flags.IsDistributed: 1
 
     // CHECK: Record name: $s15ActorsFramework31$DistributedNotificationServiceC8getArray2a12a2SayAA8ResponseVGSaySiG_SSSgtYaKFTE
     // CHECK:  Demangled: distributed thunk ActorsFramework.$DistributedNotificationService.getArray(a1: Swift.Array<Swift.Int>, a2: Swift.Optional<Swift.String>) async throws -> Swift.Array<ActorsFramework.Response>
-    // CHECK:  Function Ptr: [[PTR:0x.*]]
+    // CHECK:  Function Ptr: [[PTR:(0x)?[0-9a-fA-F]+]]
     // CHECK:  Flags.IsDistributed: 1
 
     // CHECK: Record count: 3
