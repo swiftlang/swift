@@ -22,3 +22,25 @@ import Lifetimes
 func viewTracked(_ t: borrowing Tracked) -> TrackedView {
   return TrackedView(value: nil)
 }
+
+// The duplicate check finds every implementation of a C++ method, even ones
+// that only differ from it in the addressability of a `borrowing` parameter,
+// which the C++ method would otherwise shadow.
+
+extension TrackedViewFactory {
+  // expected-note@+3{{previously implemented here}}
+  @unsafe @cxx @implementation
+  @_lifetime(borrow t)
+  static func view(_ t: borrowing Tracked) -> TrackedView {
+    return TrackedView(value: nil)
+  }
+}
+
+extension TrackedViewFactory {
+  // expected-error@+1{{duplicate implementation of imported static method 'view'}}
+  @unsafe @cxx(view) @implementation
+  @_lifetime(borrow t)
+  static func viewAlias(_ t: borrowing Tracked) -> TrackedView {
+    return TrackedView(value: nil)
+  }
+}

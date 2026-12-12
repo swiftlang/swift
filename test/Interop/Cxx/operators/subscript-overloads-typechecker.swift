@@ -130,3 +130,10 @@ let _ = tri[CInt(0)]
 var tti = TemplatedTakingInt()
 tti[CInt(0)] = CInt(4)
 let _: CInt = tti[CInt(0)]
+
+// A Swift subscript with the same signature as the one synthesized from a C++
+// operator[] shadows it, even though the C++ `const T &` index is addressable.
+extension ConstRefIndex {
+  subscript(_ n: Num) -> CUnsignedInt { 0 }
+}
+let _: CUnsignedInt = ConstRefIndex()[val]
