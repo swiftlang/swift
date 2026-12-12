@@ -3365,6 +3365,11 @@ ConstraintSystem::matchFunctionTypes(FunctionType *func1, FunctionType *func2,
   // () -> sending T can be a subtype of () -> T... but not vis-a-versa.
   if (func1->hasSendingResult() != func2->hasSendingResult() &&
       (!func1->hasSendingResult() || kind < ConstraintKind::Subtype)) {
+    // Exact matches have no conversion to bridge a sending difference at
+    // apply time, so fail instead of recording a fix that solution
+    // application could not honor.
+    if (kind < ConstraintKind::Subtype)
+      return SolutionKind::Error;
     auto *fix = AllowSendingMismatch::create(*this, func1, func2,
                                              getConstraintLocator(locator));
     if (recordFix(fix))
@@ -3805,6 +3810,10 @@ ConstraintSystem::matchFunctionTypes(FunctionType *func1, FunctionType *func2,
       // with a function that expects a non-sending parameter.
       if (func1Param.getParameterFlags().isSending() &&
           !func2Param.getParameterFlags().isSending()) {
+        // As for sending results above, exact matches cannot bridge the
+        // difference at apply time.
+        if (subKind < ConstraintKind::Subtype)
+          return SolutionKind::Error;
         auto *fix = AllowSendingMismatch::create(
             *this, func1, func2, getConstraintLocator(argumentLocator));
         if (recordFix(fix))
