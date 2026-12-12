@@ -490,9 +490,10 @@ private struct CollectedEffects {
           // In this case it's in fact the original argument value which is destroyed.
           globalEffects.ownership.merge(with: effects.ownership)
           return
-        case .argument(let arg):
+        case .argument,
+             .valueToAddress where accessPath.base.functionArgument != nil:
           // The `value` is an address projection of an indirect argument.
-          argumentEffects[arg.index].merge(effects, with: accessPath.projectionPath)
+          argumentEffects[accessPath.base.functionArgument!.index].merge(effects, with: accessPath.projectionPath)
           return
         default:
           // Handle address `value`s which are are field projections from class references in direct arguments.
