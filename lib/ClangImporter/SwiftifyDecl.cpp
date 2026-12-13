@@ -108,6 +108,26 @@ static clang::QualType getStdSpanElementType(clang::QualType clangType) {
   return decl ? decl->getTemplateArgs()[0].getAsType() : clang::QualType();
 }
 
+/// The element type of the `std::span` \p clangType with the type aliases it
+/// is written with, which Swift source can name where it cannot name the
+/// template instantiation behind them.
+static clang::QualType
+getStdSpanElementTypeAsWritten(const clang::ASTContext &ctx,
+                               clang::QualType clangType) {
+  clang::QualType element = getStdSpanElementType(clangType);
+  if (element.isNull())
+    return element;
+  const auto *written = clangType->getAs<clang::TemplateSpecializationType>();
+  if (!written || written->template_arguments().empty())
+    return element;
+  // The arguments of an alias template are not those of `std::span`.
+  const clang::TemplateArgument &argument = written->template_arguments()[0];
+  if (argument.getKind() != clang::TemplateArgument::Type ||
+      !ctx.hasSameType(argument.getAsType(), element))
+    return element;
+  return argument.getAsType();
+}
+
 /// Returns the index of the Swift parameter that the clang parameter at
 /// \p clangIndex was imported as, or std::nullopt if it was imported as `self`.
 static std::optional<size_t>
@@ -1522,6 +1542,14 @@ struct SafeFFImplParamInfo : ClangBoundsInfo {
   /// The span has cells for elements: C++ callers guarantee neither that its
   /// memory is not written to nor exclusive access to it.
   bool hasCellElements = false;
+  /// The element type of a `std::span` that does not escape, which carries
+  /// its own bounds, and whether its elements can be written to.
+  Type stdSpanElement;
+  bool isStdSpanMutable = false;
+
+  bool isStdSpan() const { return !stdSpanElement.isNull(); }
+  /// Whether the parameter is a span in the safe signature.
+  bool isTransformed() const { return hasBoundsAnnotation() || isStdSpan(); }
 };
 
 /// The classification of a (possibly optional) pointer type.
@@ -1574,7 +1602,15 @@ struct SafeBufferSpelling {
   /// Select the type for a parameter based on its bounds flags and mutability.
   static SafeBufferSpelling forParam(const SafeFFImplParamInfo &info,
                                      Type pty) {
-    ASSERT(info.CAT && "std::span not yet supported in _AddSafeFFImplPeer");
+    // A `std::span` is rebound from its `data()`.
+    if (info.isStdSpan())
+      return {"Span",
+              "_unsafeStart",
+              "count",
+              info.stdSpanElement,
+              /*castToRawPointer=*/false,
+              info.isStdSpanMutable ? "MutableCell" : "Cell"};
+    ASSERT(info.CAT && "neither a counted pointer nor a std::span");
     auto [pointee, isMutable] = classifyPointerType(pty);
     bool span = info.nonescaping;
     bool raw = info.CAT->isCountInBytes();
@@ -1694,14 +1730,31 @@ std::string emitSafeValueBinding(ClangImporter::Implementation &Impl,
                                  const SafeFFImplParamInfo &info,
                                  const ParamDecl *targetParam, Type safeType,
                                  std::string bindingName, std::string countName,
-                                 bool isInout, llvm::raw_ostream &os) {
+                                 std::string dataName, bool isInout,
+                                 llvm::raw_ostream &os) {
   DLOG_SCOPE("Binding safe buffer\n");
-  ASSERT(info.CAT && "std::span not yet supported in _AddSafeFFImplPeer");
   std::string pointerName = escapeSwiftIdentifier(targetParam->getName());
   Type pty = targetParam->getInterfaceType();
   StringRef bindKeyword = isInout ? "var" : "let";
 
   SafeBufferSpelling typeInfo = SafeBufferSpelling::forParam(info, pty);
+
+  // A `std::span` holds its pointer and its count. An empty one may have no
+  // pointer, which gives an empty span.
+  if (info.isStdSpan()) {
+    os << "    let " << countName << " = Int(" << pointerName << ".size())\n";
+    os << "    let " << bindingName << " = if let " << dataName << " = unsafe "
+       << pointerName << ".data() { ";
+    typeInfo.printInitializer(os, dataName, countName);
+    os << " } else { ";
+    // A cell of a pointer, for one, is itself unsafe.
+    if (info.stdSpanElement->isUnsafe())
+      os << "unsafe ";
+    typeInfo.printTypeName(os);
+    os << "() }\n";
+    return bindingName;
+  }
+  ASSERT(info.CAT && "neither a counted pointer nor a std::span");
 
   bool isOptionalPointer = !pty->getOptionalObjectType().isNull();
 
@@ -1795,8 +1848,8 @@ void deriveParamInfo(const clang::FunctionDecl *clangFD,
 
 /// The `@cxx` counterpart of deriveParamInfo. A counted pointer that does not
 /// escape becomes a span of cells, and a parameter that is only its count is
-/// dropped; every other parameter stays as imported. Returns false if
-/// \p importedAFD has no safe signature.
+/// dropped; so does a `std::span` that does not escape. Every other parameter
+/// stays as imported. Returns false if \p importedAFD has no safe signature.
 bool deriveCxxParamInfo(ClangImporter::Implementation &Impl,
                         const AbstractFunctionDecl *importedAFD,
                         const clang::FunctionDecl *clangFD,
@@ -1831,9 +1884,21 @@ bool deriveCxxParamInfo(ClangImporter::Implementation &Impl,
     if (hasUnaliasedTemplate(clangParam->getType()))
       return false;
     SafeFFImplParamInfo info{ClangBoundsInfo::forParam(clangParam)};
-    // FIXME: Support std::span.
-    if (info.nonescaping && isStdSpanType(clangParam->getType()))
-      return false;
+    if (info.nonescaping && isStdSpanType(clangParam->getType())) {
+      clang::QualType element = getStdSpanElementTypeAsWritten(
+          clangFD->getASTContext(), clangParam->getType());
+      // The generated source names the element type.
+      if (element.isNull() || hasUnaliasedTemplate(element))
+        return false;
+      info.stdSpanElement = Impl.importTypeIgnoreIUO(
+          element.getUnqualifiedType(), ImportTypeKind::Value,
+          [](Diagnostic &&) {}, /*allowNSUIntegerAsInt=*/false,
+          Bridgeability::None, ImportTypeAttrs());
+      if (!info.stdSpanElement)
+        return false;
+      info.isStdSpanMutable = !element.isConstQualified();
+      info.hasCellElements = true;
+    }
     if (info.CAT) {
       SwiftCountExprEmitter emitter(Impl, importedAFD);
       if (isSupportedCountedByPointer(
@@ -1867,7 +1932,7 @@ bool deriveCxxParamInfo(ClangImporter::Implementation &Impl,
     infos[index].isElidedBoundsParam = true;
 
   return llvm::any_of(infos, [](const SafeFFImplParamInfo &info) {
-    return info.hasBoundsAnnotation();
+    return info.isTransformed();
   });
 }
 
@@ -1977,15 +2042,19 @@ bool emitArgumentBindings(llvm::raw_ostream &os,
     const ParamDecl *sourceParam = sourceParams->get(callArgIdx);
     bool isInout = sourceParam->isInOut();
     Identifier label = sourceParam->getArgumentName();
-    if (info.hasBoundsAnnotation()) {
+    if (info.isTransformed()) {
       Type srcType = sourceParam->getInterfaceType();
+      std::string dataName;
+      if (info.isStdSpan())
+        dataName = uniqueLocalName("_data" + llvm::Twine(localIdx));
       callArgs.emplace_back(
           label,
           emitSafeValueBinding(
               Impl, importedAFD, info, param, srcType,
               uniqueLocalName("_safeArg" + llvm::Twine(localIdx)),
-              uniqueLocalName("_count" + llvm::Twine(localIdx)), isInout, os),
-          isInout, /*isUnsafe=*/!info.nonescaping);
+              uniqueLocalName("_count" + llvm::Twine(localIdx)), dataName,
+              isInout, os),
+          isInout, /*isUnsafe=*/!info.nonescaping || srcType->isUnsafe());
       ++localIdx;
     } else {
       // A C++ reference that is not const is forwarded 'inout'.
@@ -2172,7 +2241,7 @@ bool ClangImporter::Implementation::deriveSafeFFImplParams(
     if (info.isElidedBoundsParam)
       continue;
     Type type = param->getInterfaceType();
-    if (!info.hasBoundsAnnotation()) {
+    if (!info.isTransformed()) {
       params.push_back({unsigned(index), type, /*isTransformed=*/false});
       continue;
     }
@@ -2183,7 +2252,7 @@ bool ClangImporter::Implementation::deriveSafeFFImplParams(
       return false;
     // Only an `_or_null` pointer keeps its optionality, unless it is
     // implicitly unwrapped.
-    if (info.CAT->isOrNull() && type->getOptionalObjectType() &&
+    if (info.CAT && info.CAT->isOrNull() && type->getOptionalObjectType() &&
         !param->isImplicitlyUnwrappedOptional())
       safeType = OptionalType::get(safeType);
     params.push_back({unsigned(index), safeType, /*isTransformed=*/true});
