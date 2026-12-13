@@ -23,7 +23,7 @@ func foo() {}
 // CHECK: @"$s11SectionCell5tuples0B0VySi_SbtGvp" = {{.*}}global <{ %TSi, %TSb }> <{ %TSi <{ {{i64|i32}} 1 }>, %TSb zeroinitializer }>, section "mysection"
 @section("mysection") let tuple = Cell((1, false))
 
-// CHECK: @"$s11SectionCell7cFuncPts0B0VyyyXCGvp" = {{.*}}global ptr @"$s11SectionCell3fooyyFTo", section "mysection"
+// CHECK: @"$s11SectionCell7cFuncPts0B0VyyyXCGvp" = {{.*}}global ptr @"$s11SectionCell3fooyyFTo{{(\.ptrauth)?}}", section "mysection"
 @section("mysection") let cFuncPt = Cell<@convention(c) () -> Void>(foo)
 
 // CHECK: @"$s11SectionCell11inlineArrays07MutableB0Vys06InlineD0Vy$1_SiGGvp" = {{.*}}global %"Ts11InlineArrayVy$1_SiG" <{ [2 x %TSi] [%TSi <{ {{i64|i32}} 6 }>, %TSi <{ {{i64|i32}} 7 }>] }>, section "mysection"
