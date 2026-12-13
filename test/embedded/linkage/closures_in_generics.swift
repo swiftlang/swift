@@ -6,11 +6,8 @@
 // RUN: split-file %s %t
 
 // RUN: %target-swift-frontend -emit-ir -o %t/Lib.ll %t/Lib.swift -parse-as-library -module-name Lib -enable-experimental-feature Embedded -enable-experimental-feature CodeGenerationModel=interface
-// TEMPORARY: show how the closures are emitted, to debug a failure on wasm.
-// RUN: grep -E '^(define|declare|@).*(WithClosure|genericMethod)' %t/Lib.ll || true
 // RUN: %FileCheck -check-prefixes LIBRARY-IR,INTERFACE-IR %s < %t/Lib.ll
 // RUN: %target-swift-frontend -emit-ir -o %t/Lib-impl.ll %t/Lib.swift -parse-as-library -module-name Lib -enable-experimental-feature Embedded -enable-experimental-feature CodeGenerationModel=implementation
-// RUN: grep -E '^(define|declare|@).*(WithClosure|genericMethod)' %t/Lib-impl.ll || true
 // RUN: %FileCheck -check-prefixes LIBRARY-IR,IMPLEMENTATION-IR %s < %t/Lib-impl.ll
 
 // Clients emit their own copies of the closures.
