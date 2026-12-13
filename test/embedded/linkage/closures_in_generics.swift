@@ -18,6 +18,7 @@
 
 // REQUIRES: executable_test
 // REQUIRES: swift_feature_Embedded
+// UNSUPPORTED: CPU=wasm32
 
 //--- Lib.swift
 @usableFromInline func helper(_ x: Int) -> Int { x &+ 1 }
