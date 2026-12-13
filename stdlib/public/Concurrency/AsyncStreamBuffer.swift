@@ -687,7 +687,7 @@ extension _AsyncStreamStorage {
       case .finalize(let terminationHandler) = consume terminateAction
     else { return }
 
-    terminationHandler?.call(terminationReason)
+    terminationHandler?(terminationReason)
 
     let finalizeAction = withLock { state in
       return unsafe state.finalize()

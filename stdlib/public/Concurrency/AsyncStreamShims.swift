@@ -32,7 +32,7 @@ internal final class OnTerminationBox<
     self.map = map
   }
 
-  func call(_ terminationReason: Storage.Continuation.Termination) {
+  func callAsFunction(_ terminationReason: Storage.Continuation.Termination) {
     onTermination(map(terminationReason))
   }
 }
