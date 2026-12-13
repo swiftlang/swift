@@ -208,7 +208,7 @@ public actor ProcessReproducers {
     return inputPaths
   }
 
-  private func getAllNewCrashers(
+  func getAllNewCrashers(
     for inputs: [AbsolutePath]
   ) async throws -> ([Crasher], Set<Signature>) {
     let count = inputs.count
@@ -550,7 +550,8 @@ public actor ProcessReproducers {
     let compileBatch = Batch.firstOf([
       .base(.typecheck(input).withSolverLimits()),
       .lastOf([
-        .emitIR(input), .emitSIL(input), .emitSILGen(input)
+        .emitObject(input), .emitIR(input), .emitIRGen(input), .emitSIL(input),
+        .emitSILGen(input)
       ].map(Batch.base))
     ])
 
