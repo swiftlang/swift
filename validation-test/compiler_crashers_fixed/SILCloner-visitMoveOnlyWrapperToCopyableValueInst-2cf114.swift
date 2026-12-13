@@ -1,5 +1,5 @@
 // {"kind":"emit-sil","signature":"swift::SILCloner<swift::BridgedClonerImpl>::visitMoveOnlyWrapperToCopyableValueInst(swift::MoveOnlyWrapperToCopyableValueInst*)","signatureAssert":"Assertion failed: (inst->getOwnershipKind() == OwnershipKind::Guaranteed), function visitMoveOnlyWrapperToCopyableValueInst","signatureNext":"SILCloner::visitBlocksDepthFirst"}
-// RUN: not --crash %target-swift-frontend -emit-sil %s
+// RUN: %target-swift-frontend -emit-sil %s
 struct b {
   var a: Int
 }
