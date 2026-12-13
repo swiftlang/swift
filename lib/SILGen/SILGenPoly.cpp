@@ -1624,6 +1624,16 @@ public:
     OuterArgs.finish();
   }
 
+  /// Expand a single argument at its natural abstraction level into the
+  /// parameters required by the callee's original tuple type.
+  void processTuple(AbstractionPattern origType, CanTupleType substType) {
+    expandSingleOuterInnerTuple(origType, substType,
+                                AbstractionPattern(substType), substType,
+                                claimNextOuterArg());
+    OuterArgs.finish();
+    assert(InnerTypes.empty() && "unclaimed tuple parameters");
+  }
+
   /// This is used for translating yields.
   void process(ArrayRef<AbstractionPattern> innerOrigTypes,
                AnyFunctionType::CanParamArrayRef innerSubstTypes,
@@ -2495,6 +2505,16 @@ private:
 };
 
 } // end anonymous namespace
+
+void SILGenFunction::emitExpandedTupleArgument(
+    SILLocation loc, ManagedValue tuple, AbstractionPattern origType,
+    CanTupleType substType, ArrayRef<SILParameterInfo> params,
+    SmallVectorImpl<ManagedValue> &args) {
+  // The caller has already substituted the parameter types into this context.
+  TranslateArguments translator(*this, loc, tuple, args, CanSILFunctionType(),
+                                params);
+  translator.processTuple(origType, substType);
+}
 
 ManagedValue
 TupleElementAddressGenerator::projectElementAddress(SILGenFunction &SGF,

@@ -4154,6 +4154,22 @@ private:
     auto substType = arg.getSubstRValueType();
     bool doesTupleVanish = origParamType.doesTupleVanish();
 
+    // A non-literal tuple containing a pack expansion is represented as a
+    // single value. Project its components from storage instead of asking
+    // RValue to explode the expansion into a fixed number of elements.
+    if (!doesTupleVanish &&
+        cast<TupleType>(substType).containsPackExpansionType() &&
+        !arg.isTupleLiteral()) {
+      auto loc = arg.getLocation();
+      auto tuple = std::move(arg).getAsSingleValue(SGF);
+      auto claimed =
+          claimNextParameters(origParamType.getFlattenedValueCount());
+      SmallVector<SILParameterInfo, 4> params(claimed.begin(), claimed.end());
+      SGF.emitExpandedTupleArgument(loc, tuple, origParamType,
+                                    cast<TupleType>(substType), params, Args);
+      return;
+    }
+
     ArgumentSourceExpansion expander(SGF, std::move(arg), doesTupleVanish);
     origParamType.forEachTupleElement(substType,
                                       [&](TupleElementGenerator &origElt) {
