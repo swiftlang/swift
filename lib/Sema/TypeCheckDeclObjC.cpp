@@ -5405,7 +5405,9 @@ public:
   }
 
   /// Diagnoses a safe implementation that has the name and type of a method
-  /// of a superclass, because a call of it by name would be ambiguous.
+  /// of a superclass, because a call of it by name would be ambiguous. The
+  /// safe implementation of a virtual method is skipped, since only its own
+  /// entry point calls it.
   bool diagnoseSafeCxxSuperclassConflict(FuncDecl *cand, StringRef cxxName) {
     auto *classDecl = cand->getDeclContext()->getSelfClassDecl();
     if (!classDecl)
@@ -5417,7 +5419,8 @@ public:
       for (auto *member : superclass->lookupDirect(cand->getName())) {
         auto *method = dyn_cast<FuncDecl>(member);
         if (!method || method->isStatic() != cand->isStatic() ||
-            !method->getMethodInterfaceType()->isEqual(type))
+            !method->getMethodInterfaceType()->isEqual(type) ||
+            method->isSafeFFImplOfVirtualMethod())
           continue;
         diagnose(cand, diag::cxx_safe_impl_superclass_conflict, cand, cxxName,
                  superclass);
@@ -5436,8 +5439,11 @@ public:
     auto *cand = cast<FuncDecl>(decl);
     ASTContext &ctx = cand->getASTContext();
     auto *loader = ctx.getClangModuleLoader();
-    const auto *clangFD = cast<clang::FunctionDecl>(req->getClangDecl());
-    StringRef cxxName = req->getCDeclName();
+    // A virtual method of a foreign reference type is imported as a thunk.
+    // The method the thunk calls has the C++ declaration.
+    const auto *interface = cast<AbstractFunctionDecl>(getCxxInterface(req));
+    const auto *clangFD = cast<clang::FunctionDecl>(interface->getClangDecl());
+    StringRef cxxName = interface->getCDeclName();
 
     // FIXME: Support a `self` that is a `Ref` of a cell.
     bool isConstCell;
@@ -5448,30 +5454,21 @@ public:
       return true;
     }
 
-    // FIXME: Support virtual methods. One of a foreign reference type is
-    // imported as a thunk, from which no signature can be derived.
-    const auto *method = dyn_cast_or_null<clang::CXXMethodDecl>(
-        getCxxInterface(req)->getClangDecl());
-    if (method && method->isVirtual()) {
-      // A pure virtual method cannot be implemented at all.
-      if (!diagnoseCxxPureVirtual(method, req, cand))
-        diagnose(cand, diag::cxx_safe_impl_virtual_unsupported, cand);
-      return true;
-    }
-
-    // A function that has a definition cannot be implemented at all, whatever
-    // the implementation's signature.
-    if (diagnoseCxxFuncDefined(clangFD, cand, cxxName))
+    // A function that has a definition or is pure virtual cannot be
+    // implemented at all, whatever the implementation's signature.
+    if (diagnoseCxxFuncDefined(clangFD, cand, cxxName) ||
+        diagnoseCxxPureVirtual(clangFD, req, cand))
       return true;
 
     // The declaration a safe implementation of `req` must match.
     FuncDecl *expected = evaluateOrDefault(
-        ctx.evaluator, ExpectedSafeFFImplDeclRequest{req, /*isCxx=*/true},
+        ctx.evaluator, ExpectedSafeFFImplDeclRequest{interface, /*isCxx=*/true},
         nullptr);
     if (!expected) {
       diagnose(getAttr()->getLocation(),
                diag::implementation_safe_no_annotations, cand, /*isCxx=*/true);
-      diagnose(req, diag::implementation_safe_no_signature_here, req);
+      diagnose(interface, diag::implementation_safe_no_signature_here,
+               interface);
       return true;
     }
 
@@ -5479,7 +5476,7 @@ public:
     // match a C++ declaration that has one.
     // FIXME: Accept the dependence of an `inout` parameter on itself, which
     // the entry point has by default.
-    if (req->getInterfaceType()
+    if (interface->getInterfaceType()
             ->castTo<AnyFunctionType>()
             ->hasLifetimeDependencies()) {
       diagnose(cand, diag::implementation_safe_cannot_lower, cand,
@@ -5503,7 +5500,7 @@ public:
     if (candParams->size() != expectedParams->size()) {
       diagnose(cand, diag::cxx_safe_impl_param_count_mismatch, cand, cxxName,
                expectedParams->size());
-      noteExpectedSafeFFImplDecl(req, expected);
+      noteExpectedSafeFFImplDecl(interface, expected);
       return true;
     }
 
@@ -5518,7 +5515,8 @@ public:
       unsigned importedIndex = clangParam->getFunctionScopeIndex();
       params[importedIndex] = param;
 
-      const ParamDecl *importedParam = req->getParameters()->get(importedIndex);
+      const ParamDecl *importedParam =
+          interface->getParameters()->get(importedIndex);
       Type expectedType = expectedParams->get(i)->getInterfaceType();
       bool isTransformed =
           !expectedType->isEqual(importedParam->getInterfaceType());
@@ -5585,7 +5583,7 @@ public:
       diagnose(cand, diag::cxx_safe_impl_result_type_mismatch, cand, cxxName,
                expectedResult)
           .highlight(cand->getResultTypeSourceRange());
-      noteExpectedSafeFFImplDecl(req, expected);
+      noteExpectedSafeFFImplDecl(interface, expected);
       mismatched = true;
     }
     if (mismatched)

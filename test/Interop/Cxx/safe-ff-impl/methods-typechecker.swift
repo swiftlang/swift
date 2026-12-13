@@ -235,17 +235,16 @@ extension Stats {
 }
 
 
-// Virtual methods are not supported yet, and a pure virtual method cannot be
-// implemented.
+// A virtual method is implemented like one that is not virtual.
+// `virtual-typechecker.swift` has what is particular to it. A pure virtual
+// method cannot be implemented.
 
 extension Sensor {
-  // expected-error@+2{{safe-interop '@implementation' of instance method 'read' does not support virtual methods yet}}
   @unsafe @cxx @implementation
   func read(_ p: Span<Cell<CInt>>) -> CInt { 0 }
 }
 
 extension Thermometer {
-  // expected-error@+2{{safe-interop '@implementation' of instance method 'read' does not support virtual methods yet}}
   @unsafe @cxx @implementation
   func read(_ p: Span<Cell<CInt>>) -> CInt { 0 }
 }

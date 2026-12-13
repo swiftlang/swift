@@ -95,8 +95,7 @@ __attribute__((swift_attr("release:immortal"))) Singleton {
                              int n) const;
 };
 
-// Virtual methods, which are not supported yet, and a method that is not
-// virtual.
+// Virtual methods, and a method that is not virtual.
 
 struct Polymorphic;
 void retainPolymorphic(Polymorphic *_Nonnull);

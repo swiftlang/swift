@@ -8968,6 +8968,11 @@ public:
   /// Note: This does not check whether the peer function exists.
   bool isSafeFFImpl() const;
 
+  /// Whether this is the SafeFFImpl of a virtual C++ method. Only its peer
+  /// function calls it. A call from other Swift code would not be dispatched,
+  /// so name lookup finds the imported method instead.
+  bool isSafeFFImplOfVirtualMethod() const;
+
   bool hasImplicitSelfDecl() const {
     return Bits.AbstractFunctionDecl.HasImplicitSelfDecl;
   }

@@ -148,8 +148,7 @@ struct Shape {
 
 } // namespace Geometry
 
-// Virtual methods, which are not supported yet, and a method that is not
-// virtual.
+// Virtual methods, and a method that is not virtual.
 
 struct Sensor {
   int offset;
