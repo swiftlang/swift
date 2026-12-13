@@ -45,11 +45,11 @@ struct ReduceCommand: AsyncParsableCommand {
   )
   var toDir: AnyPath?
 
-  @Option(
-    name: .customLong("ide-crashers"),
-    help: "The directory to place IDE crashers."
+  @Flag(
+    inversion: .prefixedNo,
+    help: "Whether to categorize the output crashers into subdirectories"
   )
-  var ideCrashersPath: AnyPath?
+  var categorize: Bool?
 
   @Option(help: "Path to the Swift compiler to use")
   var swiftPath: AnyPath
@@ -108,13 +108,7 @@ extension ReduceCommand {
   private static let inferredRepoPath = AbsolutePath(#filePath).dropLast(5)
 
   var defaultCrasherOutputPath: AbsolutePath {
-    Self.inferredRepoPath.appending("validation-test/compiler_crashers")
-  }
-  var defaultIDECrasherOutputPath: AbsolutePath {
-    Self.inferredRepoPath.appending("validation-test/IDE/crashers")
-  }
-  var defaultCxxCrasherOutputPath: AbsolutePath {
-    defaultCrasherOutputPath.appending("CxxInterop")
+    Self.inferredRepoPath.appending("validation-test/crashers")
   }
 
   func computeSDKPath() async throws -> AbsolutePath {
@@ -141,15 +135,14 @@ extension ReduceCommand {
   }
 
   func run() async throws {
-    let fromDir = self.fromDir.map(\.absoluteInWorkingDir)
-    let toDir = self.toDir.map(\.absoluteInWorkingDir)
-    let ideCrashersPath = self.ideCrashersPath.map(\.absoluteInWorkingDir)
+    let fromDir = self.fromDir.map(\.absoluteInWorkingDir)?.realPath
+    let toDir = self.toDir.map(\.absoluteInWorkingDir)?.realPath
     try await ProcessReproducers(
       from: fromDir,
-      to: OutputDirs(
-        main: toDir ?? defaultCrasherOutputPath,
-        ideCrashers: ideCrashersPath ?? toDir ?? defaultIDECrasherOutputPath,
-        cxxCrashers: toDir ?? defaultCxxCrasherOutputPath,
+      to: OutputDir(
+        toDir ?? defaultCrasherOutputPath,
+        // By default categorize if the user doesn't specify an output path.
+        categorized: categorize ?? (toDir == nil)
       ),
       otherInputs: self.otherInputs.map(\.absoluteInWorkingDir),
       toolchain: Toolchain(

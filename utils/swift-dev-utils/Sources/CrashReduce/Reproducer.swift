@@ -116,7 +116,6 @@ public struct Reproducer: Sendable {
       static let noAsan = Self("no_asan")
       static let objcInterop = Self("objc_interop")
       static let swiftParser = Self("swift_swift_parser")
-      static let autoDiff = Self("differentiable_programming")
 
       static func feature(_ name: String) -> Self {
         Self("swift_feature_\(name)")
@@ -134,9 +133,6 @@ public struct Reproducer: Sendable {
     }
     if signatures.sigs.contains(where: { $0.symbol?.hasPrefix("$s") ?? false }) {
       requirements.insert(.swiftParser)
-    }
-    if isForAutoDiff {
-      requirements.insert(.autoDiff)
     }
     for feature in features {
       requirements.insert(.feature(feature))
@@ -221,7 +217,7 @@ public struct Reproducer: Sendable {
   }
 
   var isForAutoDiff: Bool {
-    buffers.contains(where: \.code.hasAutoDiffImport)
+    buffers.contains(where: \.code.usesAutoDiff)
   }
 
   var features: [String] {
@@ -581,20 +577,30 @@ final class ReproducerFile {
     }
     self.path = path
     self.reproducer = reproducer
-    self.checkFilename(warn: true)
   }
 
-  func checkFilename(warn: Bool) {
-    guard !path.fileName.contains("issue-"),
-          case let defaultFileName = Self.computeDefaultFileName(from: reproducer),
-          defaultFileName != path.fileName else { return }
-    if warn {
-      log.warning("""
+  func checkFilename(outputDir: OutputDir, warn: Bool) throws {
+    if case let defaultFileName = Self.computeDefaultFileName(from: reproducer),
+       defaultFileName != path.fileName {
+      if warn {
+        log.warning("""
           '\(path.fileName)' does not have expected name, \
           expected '\(defaultFileName)'
           """)
+      }
+      path = path.parentDir!.appending(defaultFileName)
     }
-    path = path.parentDir!.appending(defaultFileName)
+    if case let newOutputDir = outputDir.outputDir(for: reproducer),
+       newOutputDir != path.parentDir {
+      if warn {
+        log.warning("""
+          '\(path.fileName)' is not categorized correctly, \
+          expected '\(newOutputDir.fileName)'
+          """)
+      }
+      try newOutputDir.makeDir()
+      path = newOutputDir.appending(path.fileName)
+    }
   }
 
   func write() throws {
