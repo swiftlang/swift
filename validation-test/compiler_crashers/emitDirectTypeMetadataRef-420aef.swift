@@ -1,5 +1,5 @@
-// {"extraArgs":["-enable-sil-opaque-values"],"kind":"emit-ir","original":"d7d633e4","signature":"emitDirectTypeMetadataRef(swift::irgen::IRGenFunction&, swift::CanType, swift::irgen::DynamicMetadataRequest)","signatureNext":"IRGenFunction::emitTypeMetadataRef"}
-// RUN: not --crash %target-swift-frontend -emit-ir -enable-sil-opaque-values %s
+// {"extraArgs":["-enable-sil-opaque-values"],"kind":"emit-irgen","original":"d7d633e4","signature":"emitDirectTypeMetadataRef(swift::irgen::IRGenFunction&, swift::CanType, swift::irgen::DynamicMetadataRequest)","signatureNext":"IRGenFunction::emitTypeMetadataRef"}
+// RUN: not --crash %target-swift-frontend -emit-irgen -enable-sil-opaque-values %s
 protocol a {
   associatedtype b
   func c() -> b

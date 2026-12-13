@@ -1,5 +1,5 @@
-// {"kind":"emit-ir","signature":"swift::irgen::emitArchetypeTypeMetadataRef(swift::irgen::IRGenFunction&, swift::CanTypeWrapper<swift::ArchetypeType>, swift::irgen::DynamicMetadataRequest)","signatureAssert":"Assertion failed: (isa<To>(Val) && \"cast<Ty>() argument of incompatible type!\"), function cast","signatureNext":"emitDirectTypeMetadataRef"}
-// RUN: not --crash %target-swift-frontend -emit-ir %s
+// {"kind":"emit-irgen","signature":"swift::irgen::emitArchetypeTypeMetadataRef(swift::irgen::IRGenFunction&, swift::CanTypeWrapper<swift::ArchetypeType>, swift::irgen::DynamicMetadataRequest)","signatureAssert":"Assertion failed: (isa<To>(Val) && \"cast<Ty>() argument of incompatible type!\"), function cast","signatureNext":"emitDirectTypeMetadataRef"}
+// RUN: not --crash %target-swift-frontend -emit-irgen %s
 infix operator <+>
 protocol a: Equatable {
   func b(c: Self) -> Self

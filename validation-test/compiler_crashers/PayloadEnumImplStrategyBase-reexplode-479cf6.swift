@@ -1,5 +1,5 @@
-// {"kind":"emit-ir","signature":"(anonymous namespace)::PayloadEnumImplStrategyBase::reexplode(swift::irgen::Explosion&, swift::irgen::Explosion&) const","signatureAssert":"Assertion failed: (NextValue + n <= Values.size()), function claim","signatureNext":"RecordTypeInfo::reexplode"}
-// RUN: not --crash %target-swift-frontend -emit-ir %s
+// {"kind":"emit-irgen","signature":"(anonymous namespace)::PayloadEnumImplStrategyBase::reexplode(swift::irgen::Explosion&, swift::irgen::Explosion&) const","signatureAssert":"Assertion failed: (NextValue + n <= Values.size()), function claim","signatureNext":"RecordTypeInfo::reexplode"}
+// RUN: not --crash %target-swift-frontend -emit-irgen %s
 class a {
   var b: Int
   init(b: Int) {

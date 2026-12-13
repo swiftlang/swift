@@ -1,5 +1,5 @@
-// {"kind":"emit-ir","signature":"swift::irgen::reemitAsUnsubstituted(swift::irgen::IRGenFunction&, swift::SILType, swift::SILType, swift::irgen::Explosion&, swift::irgen::Explosion&)","signatureAssert":"Assertion failed: (NextValue < Values.size()), function claimNext","signatureNext":"emitApplyArgument"}
-// RUN: not --crash %target-swift-frontend -emit-ir %s
+// {"kind":"emit-irgen","signature":"swift::irgen::reemitAsUnsubstituted(swift::irgen::IRGenFunction&, swift::SILType, swift::SILType, swift::irgen::Explosion&, swift::irgen::Explosion&)","signatureAssert":"Assertion failed: (NextValue < Values.size()), function claimNext","signatureNext":"emitApplyArgument"}
+// RUN: not --crash %target-swift-frontend -emit-irgen %s
 func f(z: () -> Double) -> Double {
   z()
 }

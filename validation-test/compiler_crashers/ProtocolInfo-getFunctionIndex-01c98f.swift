@@ -1,7 +1,7 @@
-// {"frontendArgs":["-emit-ir","-primary-file"],"kind":"custom","signature":"swift::irgen::ProtocolInfo::getFunctionIndex(swift::SILDeclRef) const","signatureNext":"emitWitnessMethodValue","splits":[144]}
+// {"frontendArgs":["-emit-irgen","-primary-file"],"kind":"custom","signature":"swift::irgen::ProtocolInfo::getFunctionIndex(swift::SILDeclRef) const","signatureNext":"emitWitnessMethodValue","splits":[144]}
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
-// RUN: not --crash %target-swift-frontend -emit-ir -primary-file %t/main.swift %t/x1.swift
+// RUN: not --crash %target-swift-frontend -emit-irgen -primary-file %t/main.swift %t/x1.swift
 // REQUIRES: OS=macosx
 // REQUIRES: differentiable_programming
 //--- main.swift

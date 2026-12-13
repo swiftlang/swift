@@ -1,5 +1,5 @@
-// {"extraArgs":["-g","-enable-experimental-feature","TupleConformances"],"kind":"emit-ir","signature":"(anonymous namespace)::IRGenDebugInfoImpl::getMangledName(swift::irgen::DebugTypeInfo)","signatureNext":"IRGenDebugInfoImpl::getOrCreateType"}
-// RUN: not --crash %target-swift-frontend -emit-ir -g -enable-experimental-feature TupleConformances %s
+// {"extraArgs":["-g","-enable-experimental-feature","TupleConformances"],"kind":"emit-irgen","signature":"(anonymous namespace)::IRGenDebugInfoImpl::getMangledName(swift::irgen::DebugTypeInfo)","signatureNext":"IRGenDebugInfoImpl::getOrCreateType"}
+// RUN: not --crash %target-swift-frontend -emit-irgen -g -enable-experimental-feature TupleConformances %s
 // REQUIRES: swift_feature_TupleConformances
 public protocol a {
   associatedtype b

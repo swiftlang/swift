@@ -1,5 +1,5 @@
-// {"extraArgs":["-sil-verify-all"],"kind":"emit-ir","signature":"swift::verificationFailure(llvm::Twine const&, swift::SILInstruction const*, llvm::function_ref<void (swift::SILPrintContext&)>)","signatureNext":"BBState::handleJoinPoint"}
-// RUN: not --crash %target-swift-frontend -emit-ir -sil-verify-all %s
+// {"extraArgs":["-sil-verify-all"],"kind":"emit-irgen","signature":"swift::verificationFailure(llvm::Twine const&, swift::SILInstruction const*, llvm::function_ref<void (swift::SILPrintContext&)>)","signatureNext":"BBState::handleJoinPoint"}
+// RUN: not --crash %target-swift-frontend -emit-irgen -sil-verify-all %s
 protocol a {
   associatedtype b
   func c() -> b

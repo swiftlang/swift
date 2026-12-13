@@ -1,5 +1,5 @@
-// {"extraArgs":["-enable-experimental-feature","BuiltinModule","-enable-experimental-feature","Lifetimes"],"kind":"emit-ir","signature":"rewriteFunction((anonymous namespace)::StructLoweringState&, (anonymous namespace)::LoadableStorageAllocation&)","signatureNext":"LoadableByAddress::run"}
-// RUN: not --crash %target-swift-frontend -emit-ir -enable-experimental-feature BuiltinModule -enable-experimental-feature Lifetimes %s
+// {"extraArgs":["-enable-experimental-feature","BuiltinModule","-enable-experimental-feature","Lifetimes"],"kind":"emit-irgen","signature":"rewriteFunction((anonymous namespace)::StructLoweringState&, (anonymous namespace)::LoadableStorageAllocation&)","signatureNext":"LoadableByAddress::run"}
+// RUN: not --crash %target-swift-frontend -emit-irgen -enable-experimental-feature BuiltinModule -enable-experimental-feature Lifetimes %s
 // REQUIRES: OS=macosx
 // REQUIRES: swift_feature_BuiltinModule
 // REQUIRES: swift_feature_Lifetimes

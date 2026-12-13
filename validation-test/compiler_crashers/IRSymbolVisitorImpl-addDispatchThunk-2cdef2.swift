@@ -1,5 +1,5 @@
-// {"extraArgs":["-enable-library-evolution"],"kind":"emit-ir","original":"96621aeb","signature":"IRSymbolVisitorImpl::addDispatchThunk(swift::SILDeclRef)","signatureNext":"SILSymbolVisitorImpl::visitClassDecl::VTableVisitor::addMethod"}
-// RUN: not --crash %target-swift-frontend -emit-ir -enable-library-evolution %s
+// {"extraArgs":["-enable-library-evolution"],"kind":"emit-irgen","original":"96621aeb","signature":"IRSymbolVisitorImpl::addDispatchThunk(swift::SILDeclRef)","signatureNext":"SILSymbolVisitorImpl::visitClassDecl::VTableVisitor::addMethod"}
+// RUN: not --crash %target-swift-frontend -emit-irgen -enable-library-evolution %s
 // REQUIRES: OS=macosx
 // REQUIRES: differentiable_programming
 import _Differentiation

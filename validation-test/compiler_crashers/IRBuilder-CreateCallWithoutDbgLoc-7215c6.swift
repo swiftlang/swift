@@ -1,5 +1,5 @@
-// {"kind":"emit-ir","original":"cdd5f4fe","signature":"swift::irgen::IRBuilder::CreateCallWithoutDbgLoc(llvm::FunctionType*, llvm::Constant*, llvm::ArrayRef<llvm::Value*>, llvm::Twine const&, llvm::MDNode*)","signatureAssert":"Assertion failed: ((Args.size() == FTy->getNumParams() || (FTy->isVarArg() && Args.size() > FTy->getNumParams())) && \"Calling a function with bad signature!\"), function init","signatureNext":"MultiPayloadEnumImplStrategy::consume"}
-// RUN: not --crash %target-swift-frontend -emit-ir %s
+// {"kind":"emit-irgen","original":"cdd5f4fe","signature":"swift::irgen::IRBuilder::CreateCallWithoutDbgLoc(llvm::FunctionType*, llvm::Constant*, llvm::ArrayRef<llvm::Value*>, llvm::Twine const&, llvm::MDNode*)","signatureAssert":"Assertion failed: ((Args.size() == FTy->getNumParams() || (FTy->isVarArg() && Args.size() > FTy->getNumParams())) && \"Calling a function with bad signature!\"), function init","signatureNext":"MultiPayloadEnumImplStrategy::consume"}
+// RUN: not --crash %target-swift-frontend -emit-irgen %s
 struct a<b> {
   struct c {
     var d: Int

@@ -1,5 +1,5 @@
-// {"extraArgs":["-enable-experimental-feature","BuiltinModule"],"kind":"emit-ir","signature":"(anonymous namespace)::IRGenSILFunction::visitBeginCOWMutationInst(swift::BeginCOWMutationInst*)","signatureAssert":"Assertion failed: (isa<To>(Val) && \"cast<Ty>() argument of incompatible type!\"), function cast","signatureNext":"IRGenSILFunction::emitSILFunction"}
-// RUN: not --crash %target-swift-frontend -emit-ir -enable-experimental-feature BuiltinModule %s
+// {"extraArgs":["-enable-experimental-feature","BuiltinModule"],"kind":"emit-irgen","signature":"(anonymous namespace)::IRGenSILFunction::visitBeginCOWMutationInst(swift::BeginCOWMutationInst*)","signatureAssert":"Assertion failed: (isa<To>(Val) && \"cast<Ty>() argument of incompatible type!\"), function cast","signatureNext":"IRGenSILFunction::emitSILFunction"}
+// RUN: not --crash %target-swift-frontend -emit-irgen -enable-experimental-feature BuiltinModule %s
 // REQUIRES: OS=macosx
 // REQUIRES: swift_feature_BuiltinModule
 import Builtin

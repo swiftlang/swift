@@ -1,5 +1,5 @@
-// {"extraArgs":["-enable-experimental-feature","NewMoveChecker"],"kind":"emit-ir","original":"427f2e9c","signature":"swift::irgen::emitBuiltinCall(swift::irgen::IRGenFunction&, swift::BuiltinInfo const&, swift::BuiltinInst*, llvm::ArrayRef<swift::SILType>, swift::irgen::Explosion&, swift::irgen::Explosion&)","signatureNext":"IRGenSILFunction::visitBuiltinInst"}
-// RUN: not --crash %target-swift-frontend -emit-ir -enable-experimental-feature NewMoveChecker %s
+// {"extraArgs":["-enable-experimental-feature","NewMoveChecker"],"kind":"emit-irgen","original":"427f2e9c","signature":"swift::irgen::emitBuiltinCall(swift::irgen::IRGenFunction&, swift::BuiltinInfo const&, swift::BuiltinInst*, llvm::ArrayRef<swift::SILType>, swift::irgen::Explosion&, swift::irgen::Explosion&)","signatureNext":"IRGenSILFunction::visitBuiltinInst"}
+// RUN: not --crash %target-swift-frontend -emit-irgen -enable-experimental-feature NewMoveChecker %s
 // REQUIRES: swift_feature_NewMoveChecker
 class a {
   func e<b>(

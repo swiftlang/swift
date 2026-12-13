@@ -1,5 +1,5 @@
-// {"kind":"emit-ir","signature":"swift::irgen::IRBuilder::CreateCallOrInvoke(swift::irgen::FunctionPointer const&, llvm::ArrayRef<llvm::Value*>, llvm::BasicBlock*, llvm::BasicBlock*)","signatureAssert":"Assertion failed: ((Args.size() == FTy->getNumParams() || (FTy->isVarArg() && Args.size() > FTy->getNumParams())) && \"Calling a function with bad signature!\"), function init","signatureNext":"IRBuilder::CreateCall"}
-// RUN: not --crash %target-swift-frontend -emit-ir %s
+// {"kind":"emit-irgen","signature":"swift::irgen::IRBuilder::CreateCallOrInvoke(swift::irgen::FunctionPointer const&, llvm::ArrayRef<llvm::Value*>, llvm::BasicBlock*, llvm::BasicBlock*)","signatureAssert":"Assertion failed: ((Args.size() == FTy->getNumParams() || (FTy->isVarArg() && Args.size() > FTy->getNumParams())) && \"Calling a function with bad signature!\"), function init","signatureNext":"IRBuilder::CreateCall"}
+// RUN: not --crash %target-swift-frontend -emit-irgen %s
 struct a<b, c, d>: CustomStringConvertible {
   let e: b
   let f: c

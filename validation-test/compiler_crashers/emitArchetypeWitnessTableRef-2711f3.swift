@@ -1,5 +1,5 @@
-// {"kind":"emit-ir","signature":"swift::irgen::emitArchetypeWitnessTableRef(swift::irgen::IRGenFunction&, swift::CanTypeWrapper<swift::ArchetypeType>, swift::ProtocolDecl*)","signatureAssert":"Assertion failed: (rootWTable && \"root witness table not bound in local context!\"), function emitArchetypeWitnessTableRef","signatureNext":"emitArchetypeTypeMetadataRef"}
-// RUN: not --crash %target-swift-frontend -emit-ir %s
+// {"kind":"emit-irgen","signature":"swift::irgen::emitArchetypeWitnessTableRef(swift::irgen::IRGenFunction&, swift::CanTypeWrapper<swift::ArchetypeType>, swift::ProtocolDecl*)","signatureAssert":"Assertion failed: (rootWTable && \"root witness table not bound in local context!\"), function emitArchetypeWitnessTableRef","signatureNext":"emitArchetypeTypeMetadataRef"}
+// RUN: not --crash %target-swift-frontend -emit-irgen %s
 infix operator +++
 protocol a {
   static func +++ (b: Self, c: Self) -> Self

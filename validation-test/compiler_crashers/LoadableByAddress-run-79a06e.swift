@@ -1,5 +1,5 @@
-// {"kind":"emit-ir","signature":"(anonymous namespace)::LoadableByAddress::run()","signatureNext":"SILPassManager::runTransformBody"}
-// RUN: not --crash %target-swift-frontend -emit-ir %s
+// {"kind":"emit-irgen","signature":"(anonymous namespace)::LoadableByAddress::run()","signatureNext":"SILPassManager::runTransformBody"}
+// RUN: not --crash %target-swift-frontend -emit-irgen %s
 struct b {
   var c, d, e, f, g: Int
 }

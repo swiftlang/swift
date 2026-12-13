@@ -1,5 +1,5 @@
-// {"extraArgs":["-enable-library-evolution"],"kind":"emit-ir","original":"96621aeb","signature":"swift::irgen::IRGenModule::getAddrOfAsyncFunctionPointer(swift::irgen::LinkEntity)","signatureNext":"emitAsyncFunctionEntry"}
-// RUN: not --crash %target-swift-frontend -emit-ir -enable-library-evolution %s
+// {"extraArgs":["-enable-library-evolution"],"kind":"emit-irgen","original":"96621aeb","signature":"swift::irgen::IRGenModule::getAddrOfAsyncFunctionPointer(swift::irgen::LinkEntity)","signatureNext":"emitAsyncFunctionEntry"}
+// RUN: not --crash %target-swift-frontend -emit-irgen -enable-library-evolution %s
 // REQUIRES: OS=macosx
 // REQUIRES: differentiable_programming
 import _Differentiation

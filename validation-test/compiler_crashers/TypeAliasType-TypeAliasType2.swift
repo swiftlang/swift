@@ -1,7 +1,7 @@
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
 // RUN: %target-swift-frontend -emit-module -enable-library-evolution -module-name Lib -o %t/Lib.swiftmodule %t/Lib.swift
-// RUN: not --crash %target-swift-frontend -emit-ir -I %t -I %t/Inputs %t/main.swift
+// RUN: not --crash %target-swift-frontend -emit-irgen -I %t -I %t/Inputs %t/main.swift
 // REQUIRES: objc_interop
 
 //--- Inputs/module.modulemap

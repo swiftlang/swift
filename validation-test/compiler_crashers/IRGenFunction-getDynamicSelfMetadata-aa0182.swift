@@ -1,5 +1,5 @@
-// {"kind":"emit-ir","signature":"swift::irgen::IRGenFunction::getDynamicSelfMetadata()","signatureAssert":"Assertion failed: (SelfValue && \"no local self metadata\"), function getDynamicSelfMetadata","signatureNext":"emitDirectTypeMetadataRef"}
-// RUN: not --crash %target-swift-frontend -emit-ir %s
+// {"kind":"emit-irgen","signature":"swift::irgen::IRGenFunction::getDynamicSelfMetadata()","signatureAssert":"Assertion failed: (SelfValue && \"no local self metadata\"), function getDynamicSelfMetadata","signatureNext":"emitDirectTypeMetadataRef"}
+// RUN: not --crash %target-swift-frontend -emit-irgen %s
 struct a<b>: ~Copyable {
   deinit {}
 }

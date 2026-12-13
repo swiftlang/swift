@@ -1,5 +1,5 @@
-// {"extraArgs":["-O"],"kind":"emit-ir","signature":"(anonymous namespace)::IRGenSILFunction::emitSILFunction()","signatureAssert":"Assertion failed: (isa<To>(Val) && \"cast<Ty>() argument of incompatible type!\"), function cast","signatureNext":"IRGenModule::emitSILFunction"}
-// RUN: not --crash %target-swift-frontend -emit-ir -O %s
+// {"extraArgs":["-O"],"kind":"emit-irgen","signature":"(anonymous namespace)::IRGenSILFunction::emitSILFunction()","signatureAssert":"Assertion failed: (isa<To>(Val) && \"cast<Ty>() argument of incompatible type!\"), function cast","signatureNext":"IRGenModule::emitSILFunction"}
+// RUN: not --crash %target-swift-frontend -emit-irgen -O %s
 protocol a {
 }
 protocol b {

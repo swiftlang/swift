@@ -1,5 +1,5 @@
-// {"kind":"emit-ir","signature":"swift::Mangle::ASTMangler::appendType(swift::Type, swift::GenericSignature, swift::ValueDecl const*)","signatureNext":"IRGenMangler::withSymbolicReferences"}
-// RUN: not --crash %target-swift-frontend -emit-ir %s
+// {"kind":"emit-irgen","signature":"swift::Mangle::ASTMangler::appendType(swift::Type, swift::GenericSignature, swift::ValueDecl const*)","signatureNext":"IRGenMangler::withSymbolicReferences"}
+// RUN: not --crash %target-swift-frontend -emit-irgen %s
 class a {
   func b(l: @escaping (a) -> Void) {
   }

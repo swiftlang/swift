@@ -1,5 +1,5 @@
-// {"kind":"emit-ir","signature":"swift::irgen::IRBuilder::CreateStructGEP(swift::irgen::Address, unsigned int, swift::irgen::Size, llvm::Twine const&)","signatureAssert":"Assertion failed: (N < NumContainedTys && \"Element number out of range!\"), function getElementType","signatureNext":"ElementLayout::project"}
-// RUN: not --crash %target-swift-frontend -emit-ir %s
+// {"kind":"emit-irgen","signature":"swift::irgen::IRBuilder::CreateStructGEP(swift::irgen::Address, unsigned int, swift::irgen::Size, llvm::Twine const&)","signatureAssert":"Assertion failed: (N < NumContainedTys && \"Element number out of range!\"), function getElementType","signatureNext":"ElementLayout::project"}
+// RUN: not --crash %target-swift-frontend -emit-irgen %s
 struct c: Error {
   let k: Int
 }

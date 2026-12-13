@@ -1,5 +1,5 @@
-// {"extraArgs":["-enable-experimental-feature","RawLayout"],"kind":"emit-ir","signature":"(anonymous namespace)::LoadableStructTypeInfo::addToAggLowering(swift::irgen::IRGenModule&, clang::CodeGen::swiftcall::SwiftAggLowering&, swift::irgen::Size) const","signatureAssert":"Assertion failed: (isa<To>(Val) && \"cast<Ty>() argument of incompatible type!\"), function cast","signatureNext":"NativeConventionSchema::NativeConventionSchema"}
-// RUN: not --crash %target-swift-frontend -emit-ir -enable-experimental-feature RawLayout %s
+// {"extraArgs":["-enable-experimental-feature","RawLayout"],"kind":"emit-irgen","signature":"(anonymous namespace)::LoadableStructTypeInfo::addToAggLowering(swift::irgen::IRGenModule&, clang::CodeGen::swiftcall::SwiftAggLowering&, swift::irgen::Size) const","signatureAssert":"Assertion failed: (isa<To>(Val) && \"cast<Ty>() argument of incompatible type!\"), function cast","signatureNext":"NativeConventionSchema::NativeConventionSchema"}
+// RUN: not --crash %target-swift-frontend -emit-irgen -enable-experimental-feature RawLayout %s
 // REQUIRES: swift_feature_RawLayout
 struct a {
 }

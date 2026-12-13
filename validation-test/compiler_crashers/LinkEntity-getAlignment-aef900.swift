@@ -1,5 +1,5 @@
-// {"kind":"emit-ir","signature":"swift::irgen::LinkEntity::getAlignment(swift::irgen::IRGenModule&) const","signatureNext":"IRGenModule::getAddrOfLLVMVariable"}
-// RUN: not --crash %target-swift-frontend -emit-ir %s
+// {"kind":"emit-irgen","signature":"swift::irgen::LinkEntity::getAlignment(swift::irgen::IRGenModule&) const","signatureNext":"IRGenModule::getAddrOfLLVMVariable"}
+// RUN: not --crash %target-swift-frontend -emit-irgen %s
 // REQUIRES: OS=macosx
 // REQUIRES: differentiable_programming
 import _Differentiation

@@ -1,5 +1,5 @@
-// {"kind":"emit-ir","original":"266a2700","signature":"swift::irgen::Explosion::transferInto(swift::irgen::Explosion&, unsigned int)","signatureAssert":"Assertion failed: (NextValue + n <= Values.size()), function claim","signatureNext":"RecordTypeInfo::reexplode"}
-// RUN: not --crash %target-swift-frontend -emit-ir %s
+// {"kind":"emit-irgen","original":"266a2700","signature":"swift::irgen::Explosion::transferInto(swift::irgen::Explosion&, unsigned int)","signatureAssert":"Assertion failed: (NextValue + n <= Values.size()), function claim","signatureNext":"RecordTypeInfo::reexplode"}
+// RUN: not --crash %target-swift-frontend -emit-irgen %s
 protocol a {
   associatedtype b
 }

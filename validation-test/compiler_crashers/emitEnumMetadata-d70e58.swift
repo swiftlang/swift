@@ -1,5 +1,5 @@
-// {"kind":"emit-ir","original":"7ea6bbca","signature":"swift::irgen::emitEnumMetadata(swift::irgen::IRGenModule&, swift::EnumDecl*)","signatureAssert":"Assertion failed: ((!enumTI.isFixedSize(ResilienceExpansion::Minimal) || enumDecl->isGenericContext()) && \"non-generic, non-resilient enums don't need payload size in metadata\"), function getConstantPayloadSize","signatureNext":"IRGenModule::emitEnumDecl"}
-// RUN: not --crash %target-swift-frontend -emit-ir %s
+// {"kind":"emit-irgen","original":"7ea6bbca","signature":"swift::irgen::emitEnumMetadata(swift::irgen::IRGenModule&, swift::EnumDecl*)","signatureAssert":"Assertion failed: ((!enumTI.isFixedSize(ResilienceExpansion::Minimal) || enumDecl->isGenericContext()) && \"non-generic, non-resilient enums don't need payload size in metadata\"), function getConstantPayloadSize","signatureNext":"IRGenModule::emitEnumDecl"}
+// RUN: not --crash %target-swift-frontend -emit-irgen %s
 protocol a {
   func b() -> Int
 }

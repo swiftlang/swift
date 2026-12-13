@@ -1,5 +1,5 @@
-// {"extraArgs":["-g"],"kind":"emit-ir","signature":"swift::Mangle::ASTMangler::appendAnyProtocolConformance(swift::GenericSignature, swift::CanType, swift::ProtocolConformanceRef)","signatureAssert":"Assertion failed: (genericSig && \"Need a generic signature to resolve conformance\"), function appendAnyProtocolConformance","signatureNext":"Mangle::ASTMangler::appendConcreteProtocolConformance"}
-// RUN: not --crash %target-swift-frontend -emit-ir -g %s
+// {"extraArgs":["-g"],"kind":"emit-irgen","signature":"swift::Mangle::ASTMangler::appendAnyProtocolConformance(swift::GenericSignature, swift::CanType, swift::ProtocolConformanceRef)","signatureAssert":"Assertion failed: (genericSig && \"Need a generic signature to resolve conformance\"), function appendAnyProtocolConformance","signatureNext":"Mangle::ASTMangler::appendConcreteProtocolConformance"}
+// RUN: not --crash %target-swift-frontend -emit-irgen -g %s
 extension Array: Error where Element: Error {
 }
 struct a<b: Error> {

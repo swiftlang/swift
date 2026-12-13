@@ -1,5 +1,5 @@
-// {"kind":"emit-ir","signature":"swift::irgen::emitPhysicalStructMemberFixedOffset(swift::irgen::IRGenModule&, swift::SILType, swift::VarDecl*)","signatureNext":"emitKeyPathComponent"}
-// RUN: not --crash %target-swift-frontend -emit-ir %s
+// {"kind":"emit-irgen","signature":"swift::irgen::emitPhysicalStructMemberFixedOffset(swift::irgen::IRGenModule&, swift::SILType, swift::VarDecl*)","signatureNext":"emitKeyPathComponent"}
+// RUN: not --crash %target-swift-frontend -emit-irgen %s
 protocol a {
   associatedtype b
 }
