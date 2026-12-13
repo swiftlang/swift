@@ -2394,10 +2394,6 @@ NOTE(cxx_self_aliasing,none,
 NOTE(cxx_reference_param_declared_here,none,
      "%select{parameter|%1}0 declared as a C++ reference here",
      (bool, const clang::NamedDecl *))
-ERROR(cxx_safe_impl_virtual_unsupported,none,
-      "safe-interop '@implementation' of %kind0 does not support virtual "
-      "methods yet",
-      (ValueDecl *))
 ERROR(cxx_safe_impl_superclass_conflict,none,
       "%kind0 cannot implement C++ function '%1' because superclass %2 has a "
       "method with the same name and type",

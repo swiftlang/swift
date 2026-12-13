@@ -492,8 +492,9 @@ public:
                                          DeclName introducedPeerName) = 0;
 
   /// Derives the parameters of the safe-interop signature of the imported
-  /// function \p imported from its Clang declaration. Returns false if no
-  /// parameter is transformed.
+  /// function \p imported from its Clang declaration. For the thunk that a
+  /// virtual method of a foreign reference type is imported as, that is the
+  /// method's declaration. Returns false if no parameter is transformed.
   virtual bool
   deriveSafeFFImplParams(const AbstractFunctionDecl *imported,
                          SmallVectorImpl<SafeFFImplParam> &params) = 0;

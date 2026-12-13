@@ -1880,7 +1880,8 @@ void emitPeerSignature(llvm::raw_ostream &os,
                        const AbstractFunctionDecl *safeDecl,
                        const AbstractFunctionDecl *importedAFD,
                        const clang::FunctionDecl *clangFD,
-                       const ParameterList *targetParams, Type resultTy) {
+                       const ParameterList *targetParams, Type resultTy,
+                       Identifier name) {
   DLOG_SCOPE("Emitting peer signature\n");
   if (safeDecl->getAttrs().hasAttribute<CxxDeclAttr>()) {
     if (safeDecl->getExplicitSafety() == ExplicitSafety::Unsafe)
@@ -1906,8 +1907,12 @@ void emitPeerSignature(llvm::raw_ostream &os,
   if (const auto *importedFD = dyn_cast<FuncDecl>(importedAFD);
       importedFD && importedFD->isMutating())
     os << "mutating ";
+  // A method that overrides a method of a Swift superclass.
+  auto *loader = safeDecl->getASTContext().getClangModuleLoader();
+  if (loader->getOverriddenSuperclassMember(importedAFD))
+    os << "override ";
   os << "func ";
-  printSwiftIdentifier(importedAFD->getBaseIdentifier(), os);
+  printSwiftIdentifier(name, os);
   os << "(";
   unsigned index = 0;
   llvm::interleaveComma(*targetParams, os, [&](auto *param) {
@@ -2003,6 +2008,10 @@ void emitForwardingCall(llvm::raw_ostream &os, ArrayRef<CallArg> callArgs,
       llvm::any_of(callArgs, [](const CallArg &arg) { return arg.isUnsafe; });
   os << "    " << (resultTy ? "return " : "")
      << (forwardsUnsafe ? "unsafe " : "");
+  // Only this peer can name the safe original of a virtual method, which
+  // unqualified lookup does not take into account.
+  if (safeDecl->isSafeFFImplOfVirtualMethod())
+    os << "self.";
   // A `@c` safe original has the imported function's base name; a `@cxx` one
   // may have any name.
   printSwiftIdentifier(safeDecl->getBaseIdentifier(), os);
@@ -2072,6 +2081,12 @@ std::string SafeFFImplMacro::expandAttached(ASTContext &ctx,
     DLOG("Cannot find original C function\n");
     return cannotLower(safeDecl);
   }
+  // A virtual method of a foreign reference type is imported as a thunk,
+  // which has its Swift name. The peer implements the method the thunk calls.
+  Identifier peerName = importedAFD->getBaseIdentifier();
+  if (auto *thunk = dyn_cast<FuncDecl>(importedAFD))
+    if (auto *method = Impl.getOriginalForVirtualThunk(thunk))
+      importedAFD = method;
   const auto *clangFD =
       dyn_cast_or_null<clang::FunctionDecl>(importedAFD->getClangDecl());
   if (!clangFD) {
@@ -2120,7 +2135,8 @@ std::string SafeFFImplMacro::expandAttached(ASTContext &ctx,
   // Emit directly into the final buffer, in source order.
   std::string result;
   llvm::raw_string_ostream os(result);
-  emitPeerSignature(os, safeDecl, importedAFD, clangFD, targetParams, resultTy);
+  emitPeerSignature(os, safeDecl, importedAFD, clangFD, targetParams, resultTy,
+                    peerName);
   llvm::SmallVector<CallArg, 16> callArgs;
   if (!emitArgumentBindings(os, Impl, importedAFD, targetParams, sourceParams,
                             infos, callArgs)) {
@@ -2136,6 +2152,11 @@ std::string SafeFFImplMacro::expandAttached(ASTContext &ctx,
 bool ClangImporter::Implementation::deriveSafeFFImplParams(
     const AbstractFunctionDecl *imported,
     SmallVectorImpl<SafeFFImplParam> &params) {
+  // The thunk of a virtual method has no bounds of its own.
+  if (const auto *thunk = dyn_cast<FuncDecl>(imported))
+    if (const auto *method = getOriginalForVirtualThunk(thunk))
+      imported = method;
+
   const auto *clangFD =
       dyn_cast_or_null<clang::FunctionDecl>(imported->getClangDecl());
   auto *importedParams = imported->getParameters();

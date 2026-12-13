@@ -1,5 +1,5 @@
 // A safe `@cxx @implementation` function may implement a method of a C++
-// foreign reference type that is not virtual.
+// foreign reference type.
 
 // RUN: %target-typecheck-verify-swift \
 // RUN:   -cxx-interoperability-mode=default \
@@ -124,11 +124,11 @@ extension Singleton {
 }
 
 
-// Virtual methods are not supported yet, and a pure virtual method cannot be
-// implemented. A method that is not virtual, of the same class, can.
+// A virtual method is implemented like one that is not virtual;
+// `virtual-typechecker.swift` has what is particular to it. A pure virtual
+// method cannot be implemented.
 
 extension Polymorphic {
-  // expected-error@+2{{safe-interop '@implementation' of instance method 'virtualSum' does not support virtual methods yet}}
   @cxx @implementation
   func virtualSum(_ p: Span<Cell<CInt>>) -> CInt { 0 }
 

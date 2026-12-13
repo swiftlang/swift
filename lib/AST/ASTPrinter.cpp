@@ -382,11 +382,12 @@ PrintOptions PrintOptions::printSwiftInterfaceFile(ModuleDecl *ModuleToPrint,
       //
       // A Safe Foreign Function Implementation (SafeFFImpl) is the exception:
       // no C declaration declares its Swift signature, and clients can call it
-      // directly, so print it.
+      // directly, so print it. Not that of a virtual C++ method, which
+      // clients cannot call.
       if (auto AFD = dyn_cast<AbstractFunctionDecl>(D)) {
         if (options.excludeAttrKind(DeclAttrKind::ObjCImplementation) &&
             AFD->isObjCImplementation() && AFD->getCDeclKind() &&
-            !AFD->isSafeFFImpl())
+            (!AFD->isSafeFFImpl() || AFD->isSafeFFImplOfVirtualMethod()))
           return false;
       }
 

@@ -5220,7 +5220,9 @@ public:
 
   /// A safe implementation is called by its name, by its entry point as by
   /// Swift code. A method of a superclass with the same name and type, which
-  /// it cannot override, would make every such call ambiguous.
+  /// it cannot override, would make every such call ambiguous, unless that
+  /// method is the safe implementation of a virtual method, which only its
+  /// own entry point calls.
   bool diagnoseSafeCxxSuperclassConflict(FuncDecl *cand, StringRef cxxName) {
     auto *classDecl = cand->getDeclContext()->getSelfClassDecl();
     if (!classDecl)
@@ -5232,7 +5234,8 @@ public:
       for (auto *member : superclass->lookupDirect(cand->getName())) {
         auto *method = dyn_cast<FuncDecl>(member);
         if (!method || method->isStatic() != cand->isStatic() ||
-            !method->getMethodInterfaceType()->isEqual(type))
+            !method->getMethodInterfaceType()->isEqual(type) ||
+            method->isSafeFFImplOfVirtualMethod())
           continue;
         diagnose(cand, diag::cxx_safe_impl_superclass_conflict, cand, cxxName,
                  superclass);
@@ -5250,33 +5253,31 @@ public:
   bool diagnoseSafeCxxImplementation(AbstractFunctionDecl *req) {
     auto *cand = cast<FuncDecl>(decl);
     auto *loader = cand->getASTContext().getClangModuleLoader();
-    const auto *clangFD = cast<clang::FunctionDecl>(req->getClangDecl());
-    StringRef cxxName = req->getCDeclName();
+    // A virtual method of a foreign reference type is imported as a thunk.
+    // The method the thunk calls has the C++ declaration.
+    const auto *interface = cast<AbstractFunctionDecl>(getCxxInterface(req));
+    const auto *clangFD = cast<clang::FunctionDecl>(interface->getClangDecl());
+    StringRef cxxName = interface->getCDeclName();
 
-    // FIXME: Support virtual methods. One of a foreign reference type is
-    // imported as a thunk, from which no signature can be derived.
-    const auto *method = dyn_cast_or_null<clang::CXXMethodDecl>(
-        getCxxInterface(req)->getClangDecl());
-    if (method && method->isVirtual()) {
-      // A pure virtual method cannot be implemented at all.
-      if (method->isPureVirtual())
-        diagnoseCxxMethod(method, req, cand);
-      else
-        diagnose(cand, diag::cxx_safe_impl_virtual_unsupported, cand);
+    // A pure virtual method cannot be implemented at all, whatever the
+    // implementation's signature.
+    const auto *method = dyn_cast<clang::CXXMethodDecl>(clangFD);
+    if (method && method->isPureVirtual()) {
+      diagnoseCxxMethod(method, req, cand);
       return true;
     }
 
     // The signature a safe implementation of `req` has.
     SmallVector<SafeFFImplParam, 8> expectedParams;
-    if (!loader->deriveSafeFFImplParams(req, expectedParams)) {
+    if (!loader->deriveSafeFFImplParams(interface, expectedParams)) {
       diagnose(getAttr()->getLocation(),
                diag::implementation_safe_no_annotations, cand, /*isCxx=*/true);
-      diagnose(req, diag::cxx_safe_impl_no_signature_here, cxxName);
+      diagnose(interface, diag::cxx_safe_impl_no_signature_here, cxxName);
       return true;
     }
 
     // The generated entry point cannot state a lifetime dependence.
-    if (req->getInterfaceType()
+    if (interface->getInterfaceType()
             ->castTo<AnyFunctionType>()
             ->hasLifetimeDependencies()) {
       diagnose(cand, diag::implementation_safe_cannot_lower, cand,
@@ -5303,7 +5304,8 @@ public:
           expectedParams, os,
           [&](const SafeFFImplParam &param) { os << param.type; });
       os << ") -> " << expectedResult;
-      diagnose(req, diag::cxx_safe_impl_signature_here, cxxName, signature);
+      diagnose(interface, diag::cxx_safe_impl_signature_here, cxxName,
+               signature);
     };
 
     auto *candParams = cand->getParameters();
@@ -5327,7 +5329,7 @@ public:
                               clangType->getPointeeType().isConstQualified();
       // A C++ reference that is not const imports as `inout`.
       bool isImportedInOut =
-          req->getParameters()->get(expected.importedIndex)->isInOut();
+          interface->getParameters()->get(expected.importedIndex)->isInOut();
 
       bool hasType = param->getInterfaceType()->isEqual(expected.type);
       // A parameter that is not transformed is `inout` exactly when the
