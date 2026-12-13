@@ -172,14 +172,8 @@ int sumBytesAndSpan(const void *_Nonnull SIZED_BY(n) NOESCAPE p, int n,
 
 int unnamedParameter(const int *_Nonnull COUNTED_BY(n) NOESCAPE p, int n, int);
 
-// Not supported yet: reference parameters.
+// Not supported: an rvalue reference parameter.
 
-// expected-note@+2{{'value' declared as a C++ reference here}}
-void fillFromReference(int *_Nonnull COUNTED_BY(n) NOESCAPE p, int n,
-                       const int &value);
-// expected-note@+2{{'counter' declared as a C++ reference here}}
-int countInto(const int *_Nonnull COUNTED_BY(n) NOESCAPE p, int n,
-              int &counter);
 int sumRValue(const int *_Nonnull COUNTED_BY(n) NOESCAPE p, int n, int &&x);
 
 // The rules of any `@cxx` implementation.

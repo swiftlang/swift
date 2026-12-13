@@ -272,12 +272,6 @@ extension Stats {
   // expected-error@+1{{cannot lower safe-interop '@implementation' of static method 'plain' to a C++ signature}}
   @cxx @implementation
   static func plain(_ p: Span<Cell<CInt>>) -> CInt { 0 }
-
-  // expected-error@+2{{safe-interop '@implementation' of static method 'byReference' does not support C++ reference parameters yet}}
-  @unsafe @cxx @implementation
-  static func byReference(
-    _ p: Span<Cell<CInt>>, _ widget: inout Widget
-  ) -> CInt { 0 }
 }
 
 

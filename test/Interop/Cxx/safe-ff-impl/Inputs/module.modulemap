@@ -17,3 +17,8 @@ module Methods {
   header "methods.h"
   requires cplusplus
 }
+
+module References {
+  header "references.h"
+  requires cplusplus
+}

@@ -71,6 +71,15 @@ int main() {
          generic(doubles[1]));
   // CHECK: generic=4,30,1.5
 
+  // Overloads by a C++ reference.
+  Widget widget = {5};
+  const Widget &constWidget = widget;
+  int changed = byReference(ints, 4, widget);
+  printf("byReference(Widget &)=%d,%d\n", changed, widget.value);
+  // CHECK: byReference(Widget &)=9,9
+  printf("byReference(const Widget &)=%d\n", byReference(ints, 4, constWidget));
+  // CHECK: byReference(const Widget &)=-13
+
   // Swift callers.
   printf("totalFromSwift=%d\n", totalFromSwift(4));
   // CHECK: totalFromSwift=3154

@@ -5239,7 +5239,7 @@ public:
           (method && method->isVirtual() && !method->isPureVirtual())) {
         diagnose(cand, diag::cxx_safe_impl_unsupported, cand,
                  isForeignReference ? /*foreign reference types*/ 0
-                                    : /*virtual methods*/ 2);
+                                    : /*virtual methods*/ 1);
         return true;
       }
     }
@@ -5269,24 +5269,8 @@ public:
                       loader->importSourceLocation(clangParam->getEndLoc())));
     };
 
-    // The parameter lists cannot be compared yet for a function that takes a
-    // reference: the implementation has to spell it as any `@cxx`
-    // implementation does.
     if (diagnoseCxxRValueReferences(clangFD, cand, cxxName))
       return true;
-    // FIXME: Support C++ reference parameters.
-    for (const auto *clangParam : clangFD->parameters()) {
-      if (!clangParam->getType()->isLValueReferenceType())
-        continue;
-      diagnose(cand, diag::cxx_safe_impl_unsupported, cand,
-               /*reference parameters*/ 1);
-      highlightClangParam(
-          diagnose(loader->importSourceLocation(clangParam->getLocation()),
-                   diag::cxx_reference_param_declared_here,
-                   clangParam->getIdentifier() != nullptr, clangParam),
-          clangParam);
-      return true;
-    }
 
     Type expectedResult = cast<FuncDecl>(req)->getResultInterfaceType();
     auto noteExpectedSignature = [&] {
@@ -5315,32 +5299,48 @@ public:
       auto *param = candParams->get(i);
       params[expected.importedIndex] = param;
 
+      const auto *clangParam = clangFD->getParamDecl(expected.importedIndex);
+      clang::QualType clangType = clangParam->getType();
+      bool isConstReference = clangType->isLValueReferenceType() &&
+                              clangType->getPointeeType().isConstQualified();
+      // A C++ reference that is not const imports as `inout`.
+      bool isImportedInOut =
+          req->getParameters()->get(expected.importedIndex)->isInOut();
+
       bool hasType = param->getInterfaceType()->isEqual(expected.type);
-      // Only `inout` is rejected for a parameter that is not transformed; the
-      // rules below cover its ownership, as for any `@cxx` implementation.
-      bool hasOwnership = expected.isTransformed
-                              ? param->getSpecifier() == ParamSpecifier::Default
-                              : !param->isInOut();
+      // A parameter that is not transformed is `inout` exactly when the
+      // imported one is; the rules below cover the rest of its ownership, as
+      // for any `@cxx` implementation, and `borrowing` for a const reference.
+      bool hasOwnership =
+          expected.isTransformed
+              ? param->getSpecifier() == ParamSpecifier::Default
+              : isConstReference || param->isInOut() == isImportedInOut;
       if (hasType && hasOwnership)
         continue;
       mismatched = true;
 
       const auto *repr = param->getTypeRepr();
+      const auto *ownershipRepr = dyn_cast_or_null<OwnershipTypeRepr>(repr);
       if (!hasType) {
         auto diag = diagnose(param, diag::cxx_safe_impl_param_type_mismatch,
                              cand, cxxName, param, expected.type);
         if (repr)
           diag.fixItReplace(repr->getSourceRange(), expected.type->getString());
+      } else if (isImportedInOut) {
+        auto diag = diagnose(param, diag::cxx_safe_impl_param_requires_inout,
+                             cand, cxxName, param);
+        if (ownershipRepr)
+          diag.fixItReplace(ownershipRepr->getSpecifierLoc(), "inout");
+        else if (repr)
+          diag.fixItInsert(repr->getStartLoc(), "inout ");
       } else {
         auto diag = diagnose(
             param, diag::cxx_safe_impl_param_ownership_mismatch, cand, cxxName,
             param, getNameForParamSpecifier(param->getSpecifier()));
-        if (const auto *ownershipRepr =
-                dyn_cast_or_null<OwnershipTypeRepr>(repr))
+        if (ownershipRepr)
           diag.fixItRemoveChars(ownershipRepr->getSpecifierLoc(),
                                 ownershipRepr->getBase()->getStartLoc());
       }
-      const auto *clangParam = clangFD->getParamDecl(expected.importedIndex);
       highlightClangParam(
           diagnose(loader->importSourceLocation(clangParam->getLocation()),
                    diag::cxx_safe_impl_param_declared_here,

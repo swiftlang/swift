@@ -74,15 +74,13 @@ int twice(const long long *_Nonnull COUNTED_BY(n) NOESCAPE p, int n);
 int twice(const float *_Nonnull COUNTED_BY(n) NOESCAPE p, int n);
 int twice(const double *_Nonnull COUNTED_BY(n) NOESCAPE p, int n);
 
-// Overloads by a C++ reference, which is not supported yet.
+// Overloads by a C++ reference.
 
 struct Widget {
   int value;
 };
-// expected-note@+2{{'w' declared as a C++ reference here}}
 int byReference(const int *_Nonnull COUNTED_BY(n) NOESCAPE p, int n,
                 Widget &w);
-// expected-note@+2{{'w' declared as a C++ reference here}}
 int byReference(const int *_Nonnull COUNTED_BY(n) NOESCAPE p, int n,
                 const Widget &w);
 

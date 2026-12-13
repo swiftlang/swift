@@ -81,3 +81,23 @@ public func countInts(in p: Span<Cell<CInt>>) -> CInt { 0 }
 // CHECK: call swiftcc i32 @"$s4main10countLongs2ins5Int32Vs4SpanVys4CellVys5Int64VGG_tF"(
 @cxx(count) @implementation
 public func countLongs(in p: Span<Cell<CLongLong>>) -> CInt { 0 }
+
+// Overloads by a C++ reference.
+
+// int byReference(const int *p, int n, Widget &w);
+// CHECK: define {{.*}}swiftcc i32 @"$s4main11byReferenceys5Int32Vs4SpanVys4CellVyADGG_So6WidgetVztF"(ptr %0, i{{32|64}} %1, ptr {{.*}}%2)
+// CHECK-SYSV-LABEL: define {{.*}}i32 @_Z11byReferencePKiiR6Widget(ptr %0, i32 %1, ptr %2)
+// CHECK-WIN-LABEL: define {{.*}}i32 @"?byReference@@YAHPEBHHAEAUWidget@@@Z"(ptr %0, i32 %1, ptr %2)
+// CHECK: call swiftcc i32 @"$s4main11byReferenceys5Int32Vs4SpanVys4CellVyADGG_So6WidgetVztF"(
+@unsafe @cxx @implementation
+public func byReference(_ p: Span<Cell<CInt>>, _ w: inout Widget) -> CInt { 0 }
+
+// int byReference(const int *p, int n, const Widget &w);
+// CHECK: define {{.*}}swiftcc i32 @"$s4main16byConstReferenceys5Int32Vs4SpanVys4CellVyADGG_So6WidgetVtF"(ptr %0, i{{32|64}} %1, i32 %2)
+// CHECK-SYSV-LABEL: define {{.*}}i32 @_Z11byReferencePKiiRK6Widget(ptr %0, i32 %1, ptr %2)
+// CHECK-WIN-LABEL: define {{.*}}i32 @"?byReference@@YAHPEBHHAEBUWidget@@@Z"(ptr %0, i32 %1, ptr %2)
+// CHECK: call swiftcc i32 @"$s4main16byConstReferenceys5Int32Vs4SpanVys4CellVyADGG_So6WidgetVtF"(
+@unsafe @cxx(byReference) @implementation
+public func byConstReference(
+  _ p: Span<Cell<CInt>>, _ w: borrowing Widget
+) -> CInt { 0 }

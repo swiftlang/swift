@@ -4,10 +4,6 @@
 #define COUNTED_BY(n) __attribute__((__counted_by__(n)))
 #define NOESCAPE __attribute__((noescape))
 
-struct Widget {
-  int value;
-};
-
 struct Stats {
   int bias;
 
@@ -92,12 +88,6 @@ struct Stats {
   static int mismatched(const int *_Nonnull COUNTED_BY(n) NOESCAPE p, int n);
   // expected-note@+1{{no safe-interop signature can be derived from the declaration of 'plain'}}
   static int plain(const int *_Nonnull p, int n);
-
-  // A C++ reference, which is not supported yet.
-
-  // expected-note@+2{{'widget' declared as a C++ reference here}}
-  static int byReference(const int *_Nonnull COUNTED_BY(n) NOESCAPE p, int n,
-                         Widget &widget);
 
   // Implemented twice.
 
