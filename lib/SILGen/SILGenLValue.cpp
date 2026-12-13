@@ -1588,14 +1588,36 @@ static bool takesBaseByValue(AbstractStorageDecl *storage,
   llvm_unreachable("bad self-access kind");
 }
 
+/// Whether the accessor's result is known not to depend on a borrow of the
+/// base.
+static bool resultNotScopedToBase(AbstractStorageDecl *storage,
+                                  AccessStrategy strategy) {
+  if (!strategy.hasAccessor())
+    return false;
+  auto *accessor = storage->getAccessor(strategy.getAccessor());
+  if (!accessor || accessor->isStatic())
+    return false;
+  auto deps = accessor->getLifetimeDependencies();
+  if (!deps)
+    return false;
+  unsigned selfIndex = accessor->getParameters()->size();
+  for (auto &dep : *deps) {
+    if (dep.checkScope(selfIndex))
+      return false;
+  }
+  return true;
+}
+
 static LValueOptions getBaseOptions(LValueOptions options,
+                                    AbstractStorageDecl *storage,
                                     AccessStrategy strategy,
-                                    bool tryAddressable, bool byValue) {
+                                    bool tryAddressable) {
   return (strategy.getKind() == AccessStrategy::Storage
             ? options.forProjectedBaseLValue()
             : options.forComputedBaseLValue())
     .withAddressable(tryAddressable)
-    .withBaseTakenByValue(byValue);
+    .withBaseTakenByValue(takesBaseByValue(storage, strategy))
+    .withResultNotScopedToBase(resultNotScopedToBase(storage, strategy));
 }
 
 static ArgumentSource emitBaseValueForAccessor(SILGenFunction &SGF,
@@ -3450,8 +3472,7 @@ public:
         e->getBase(),
         getBaseAccessKind(SGF.SGM, storage, accessKind, strategy, baseFormalType,
                           /*for borrow*/ true),
-        getBaseOptions(options, strategy, addressable,
-                       takesBaseByValue(storage, strategy)));
+        getBaseOptions(options, storage, strategy, addressable));
   }
 
   LValue visitSubscriptExpr(SubscriptExpr *e, SGFAccessKind accessKind,
@@ -3609,7 +3630,8 @@ LValue SILGenLValue::visitRec(Expr *e, SGFAccessKind accessKind,
     auto ownership = mapAddressableValueOwnership(accessKind);
     if (auto addressable
           = SGF.tryEmitAddressableParameterAsAddress(
-              e, ownership, options.TakesBaseByValue)) {
+              e, ownership,
+              options.TakesBaseByValue || options.ResultNotScopedToBase)) {
       LValue lv;
       auto typeData = LValueTypeData{
         accessKind,
@@ -4656,8 +4678,7 @@ LValue SILGenLValue::visitMemberRefExpr(MemberRefExpr *e,
                        getBaseAccessKind(SGF.SGM, var, accessKind, strategy,
                                          baseTy,
                                          /* for borrow */ false),
-                       getBaseOptions(options, strategy, addressable,
-                                      takesBaseByValue(var, strategy)),
+                       getBaseOptions(options, var, strategy, addressable),
                        orig);
   assert(lv.isValid());
 
@@ -4886,8 +4907,7 @@ LValue SILGenLValue::visitSubscriptExpr(SubscriptExpr *e,
                        getBaseAccessKind(SGF.SGM, decl, accessKind, strategy,
                                          baseTy,
                                          /*for borrow*/ false),
-                       getBaseOptions(options, strategy, addressable,
-                                      takesBaseByValue(decl, strategy)),
+                       getBaseOptions(options, decl, strategy, addressable),
                        orig);
   assert(lv.isValid());
 

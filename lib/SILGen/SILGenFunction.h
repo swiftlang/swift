@@ -58,6 +58,7 @@ struct LValueOptions {
   bool IsNonAccessing = false;
   bool TryAddressable = false;
   bool TakesBaseByValue = false;
+  bool ResultNotScopedToBase = false;
   bool ForGuaranteedReturn = false;
   bool ForGuaranteedAddressReturn = false;
 
@@ -87,6 +88,12 @@ struct LValueOptions {
   LValueOptions withBaseTakenByValue(bool byValue) const {
     auto copy = *this;
     copy.TakesBaseByValue = byValue;
+    return copy;
+  }
+
+  LValueOptions withResultNotScopedToBase(bool notScoped) const {
+    auto copy = *this;
+    copy.ResultNotScopedToBase = notScoped;
     return copy;
   }
 
@@ -1696,11 +1703,12 @@ public:
   /// \c ownership is not compatible with the parameter's ownership. \c arg
   /// is consumed only if the operation succeeds.
   ///
-  /// When \c takesByValue is set, an argument that binds the payload of a
-  /// copyable optional yields a null ManagedValue.
-  ManagedValue tryEmitAddressableParameterAsAddress(ArgumentSource &&arg,
-                                                    ValueOwnership ownership,
-                                                    bool takesByValue = false);
+  /// When \c copiesCopyableBase is set, an argument that binds the payload of
+  /// a copyable optional yields a null ManagedValue.
+  ManagedValue
+  tryEmitAddressableParameterAsAddress(ArgumentSource &&arg,
+                                       ValueOwnership ownership,
+                                       bool copiesCopyableBase = false);
   
   //===--------------------------------------------------------------------===//
   // Type conversions for expr emission and thunks

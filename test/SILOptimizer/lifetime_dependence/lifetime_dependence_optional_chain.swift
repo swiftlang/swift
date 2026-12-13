@@ -85,6 +85,11 @@ struct Base {
     @_lifetime(borrow self)
     borrowing get { View(self) }
   }
+
+  subscript(detached i: Int) -> View {
+    @_lifetime(immortal)
+    borrowing get { View() }
+  }
 }
 
 @_addressableForDependencies
@@ -371,9 +376,9 @@ func consumedInChainInout(_ b: inout Base?) -> Bool? {
   b?.view.isEmpty
 }
 
-#if !LIFETIME_RESOLUTION
 func mutateBase(_ b: inout Base?) -> Int { 0 }
 
+#if !LIFETIME_RESOLUTION
 // The wrapped value is copied when the chain's result is Escapable.
 // -enable-lifetime-resolution reports a conflict.
 func escapableResultArgumentMutation(_ b: inout Base?) -> Bool? {
@@ -385,6 +390,11 @@ func forcedChainArgumentMutation(_ b: inout Base?) {
   f((b?.makeView(mutateBase(&b)))!)
 }
 #endif
+
+// A result that does not depend on the base does not hold a read access to it.
+func detachedSubscriptArgumentMutation(_ b: inout Base?) {
+  f(b?[detached: mutateBase(&b)])
+}
 
 func copyStep(_ b: Base?) {
   g(b?.view.window)

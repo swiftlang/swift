@@ -84,6 +84,11 @@ struct Base {
     @_lifetime(borrow self)
     borrowing get { View(self) }
   }
+
+  subscript(i: Int) -> View {
+    @_lifetime(borrow self)
+    borrowing get { View(self) }
+  }
 }
 
 @_addressableForDependencies
@@ -282,6 +287,12 @@ func mutateBase(_ b: inout Base?) -> Int { 0 }
 // The chain holds a read access to the base while its arguments are evaluated.
 func argumentConflict(_ b: inout Base?) {
   f(b?.makeView(mutateBase(&b))) // expected-error {{overlapping accesses to 'b', but modification requires exclusive access}}
+  // expected-note @-1 {{conflicting access is here}}
+}
+
+// A result that depends on the base holds a read access to it.
+func subscriptArgumentConflict(_ b: inout Base?) {
+  f(b?[mutateBase(&b)]) // expected-error {{overlapping accesses to 'b', but modification requires exclusive access}}
   // expected-note @-1 {{conflicting access is here}}
 }
 

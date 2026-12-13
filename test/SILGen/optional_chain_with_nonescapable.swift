@@ -61,6 +61,24 @@ struct CopyableConsuming {
   }
 }
 
+@_addressableForDependencies
+struct Detached {
+  var token: Token
+
+  var view: View {
+    @_lifetime(immortal)
+    borrowing get { View() }
+  }
+}
+
+struct ExplicitAddr {
+  var token: Token
+
+  @_addressableSelf
+  @_lifetime(immortal)
+  borrowing func makeView() -> View { View() }
+}
+
 // A base with no addressable storage.
 struct NoAddr {
   var n: Int32
@@ -203,6 +221,30 @@ func mutatingMethod(_ b: inout Base?) {
 // CHECK-LABEL: } // end sil function '$s4test6nested{{.*}}'
 func nested(_ o: Outer?) {
   f(o?.base?.view)
+}
+
+// The wrapped value is copied when the result does not depend on it.
+//
+// CHECK-LABEL: sil hidden [ossa] @$s4test14detachedGetter{{.*}} : $@convention(thin) (@inout Optional<Detached>) -> () {
+// CHECK:         [[ACCESS:%.*]] = begin_access [read] {{.*}} %0
+// CHECK:         [[PAYLOAD:%.*]] = unchecked_inplace_enum_data_addr [[ACCESS]]
+// CHECK:         {{%.*}} = load [copy] [[PAYLOAD]]
+// CHECK-NEXT:    end_access [[ACCESS]]
+// CHECK:         apply {{%.*}}({{%.*}}) : $@convention(method) (@guaranteed Detached) -> @lifetime(immortal) @owned View
+// CHECK-LABEL: } // end sil function '$s4test14detachedGetter{{.*}}'
+func detachedGetter(_ b: inout Detached?) {
+  f(b?.view)
+}
+
+// CHECK-LABEL: sil hidden [ossa] @$s4test14detachedMethod{{.*}} : $@convention(thin) (@inout Optional<ExplicitAddr>) -> () {
+// CHECK:         [[ACCESS:%.*]] = begin_access [read] {{.*}} %0
+// CHECK:         [[PAYLOAD:%.*]] = unchecked_inplace_enum_data_addr [[ACCESS]]
+// CHECK:         {{%.*}} = load [copy] [[PAYLOAD]]
+// CHECK-NEXT:    end_access [[ACCESS]]
+// CHECK:         apply {{%.*}}({{%.*}}) : $@convention(method) (@in_guaranteed ExplicitAddr) -> @lifetime(immortal) @owned View
+// CHECK-LABEL: } // end sil function '$s4test14detachedMethod{{.*}}'
+func detachedMethod(_ b: inout ExplicitAddr?) {
+  f(b?.makeView())
 }
 
 // CHECK-LABEL: sil hidden [ossa] @$s4test6noAddr{{.*}} : $@convention(thin) (Optional<NoAddr>) -> () {
