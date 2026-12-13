@@ -5404,6 +5404,30 @@ public:
     return diagnosed;
   }
 
+  /// Diagnoses a safe implementation that has the name and type of a method
+  /// of a superclass, because a call of it by name would be ambiguous.
+  bool diagnoseSafeCxxSuperclassConflict(FuncDecl *cand, StringRef cxxName) {
+    auto *classDecl = cand->getDeclContext()->getSelfClassDecl();
+    if (!classDecl)
+      return false;
+
+    Type type = cand->getMethodInterfaceType();
+    for (auto *superclass = classDecl->getSuperclassDecl(); superclass;
+         superclass = superclass->getSuperclassDecl()) {
+      for (auto *member : superclass->lookupDirect(cand->getName())) {
+        auto *method = dyn_cast<FuncDecl>(member);
+        if (!method || method->isStatic() != cand->isStatic() ||
+            !method->getMethodInterfaceType()->isEqual(type))
+          continue;
+        diagnose(cand, diag::cxx_safe_impl_superclass_conflict, cand, cxxName,
+                 superclass);
+        diagnose(method, diag::decl_declared_here, method);
+        return true;
+      }
+    }
+    return false;
+  }
+
   /// Checks the safe `@cxx` implementation this checker was created for
   /// against \p req, the C++ function it implements. Its parameters are not
   /// those of \p req, so matchRequirements() cannot compare the two. Returns
@@ -5415,27 +5439,24 @@ public:
     const auto *clangFD = cast<clang::FunctionDecl>(req->getClangDecl());
     StringRef cxxName = req->getCDeclName();
 
-    // FIXME: Support methods of foreign reference types and virtual methods.
-    // A pure virtual method is diagnosed below.
-    if (cand->isInstanceMember()) {
-      // FIXME: Support a `self` that is a `Ref` of a cell.
-      bool isConstCell;
-      if (importer::getCellSelfRecord(cand->getDeclContext(), isConstCell)) {
-        diagnose(cand, diag::implementation_safe_cannot_lower, cand,
-                 /*isCxx=*/true);
-        return true;
-      }
-      const auto *method = dyn_cast<clang::CXXMethodDecl>(clangFD);
-      bool isForeignReference = cand->getDeclContext()
-                                    ->getSelfInterfaceType()
-                                    ->isForeignReferenceType();
-      if (isForeignReference ||
-          (method && method->isVirtual() && !method->isPureVirtual())) {
-        diagnose(cand, diag::cxx_safe_impl_unsupported, cand,
-                 isForeignReference ? /*foreign reference types*/ 0
-                                    : /*virtual methods*/ 1);
-        return true;
-      }
+    // FIXME: Support a `self` that is a `Ref` of a cell.
+    bool isConstCell;
+    if (cand->isInstanceMember() &&
+        importer::getCellSelfRecord(cand->getDeclContext(), isConstCell)) {
+      diagnose(cand, diag::implementation_safe_cannot_lower, cand,
+               /*isCxx=*/true);
+      return true;
+    }
+
+    // FIXME: Support virtual methods. One of a foreign reference type is
+    // imported as a thunk, from which no signature can be derived.
+    const auto *method = dyn_cast_or_null<clang::CXXMethodDecl>(
+        getCxxInterface(req)->getClangDecl());
+    if (method && method->isVirtual()) {
+      // A pure virtual method cannot be implemented at all.
+      if (!diagnoseCxxPureVirtual(method, req, cand))
+        diagnose(cand, diag::cxx_safe_impl_virtual_unsupported, cand);
+      return true;
     }
 
     // A function that has a definition cannot be implemented at all, whatever
@@ -5575,8 +5596,8 @@ public:
       return true;
     }
 
-    if (diagnoseCxxPureVirtual(clangFD, req, cand) ||
-        diagnoseCxxMutatingMismatch(clangFD, req, cand))
+    if (diagnoseCxxMutatingMismatch(clangFD, req, cand) ||
+        diagnoseSafeCxxSuperclassConflict(cand, cxxName))
       return true;
 
     // `self` has default ownership, as in any `@cxx` implementation. That is
@@ -5596,7 +5617,10 @@ public:
         diagnoseCxxRequiresUnsafe(clangFD, cand, cxxName, params))
       return true;
     diagnoseReservedSymbolName(clangFD, cand);
-    return diagnoseUnretainedForeignResult(req, cand);
+    if (diagnoseUnretainedForeignResult(req, cand))
+      return true;
+    diagnoseCxxOverrideKeyword(req, cand);
+    return false;
   }
 };
 }

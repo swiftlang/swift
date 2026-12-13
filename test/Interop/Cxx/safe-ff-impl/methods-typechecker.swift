@@ -81,6 +81,9 @@ extension Tracked {
 extension Node {
   @cxx @implementation
   static func sum(_ p: Span<Cell<CInt>>) -> CInt { 0 }
+
+  @cxx @implementation
+  func sumMethod(_ p: Span<Cell<CInt>>) -> CInt { 0 }
 }
 
 
@@ -255,16 +258,8 @@ extension Abstract {
 }
 
 
-// Instance methods of a foreign reference type are not supported yet.
-
-extension Node {
-  // expected-error@+2{{safe-interop '@implementation' of instance method 'sumMethod' does not support instance methods of foreign reference types yet}}
-  @cxx @implementation
-  func sumMethod(_ p: Span<Cell<CInt>>) -> CInt { 0 }
-}
-
-
-// Neither is a method implemented in an extension of a `Ref` of a cell.
+// A method implemented in an extension of a `Ref` of a cell is not supported
+// yet.
 
 @available(SwiftStdlib 6.2, *)
 extension Ref<Cell<Stats>> {
