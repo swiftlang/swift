@@ -78,6 +78,9 @@ extension Tracked {
 extension Node {
   @cxx @implementation
   static func sum(_ p: Span<Cell<CInt>>) -> CInt { 0 }
+
+  @cxx @implementation
+  func sumMethod(_ p: Span<Cell<CInt>>) -> CInt { 0 }
 }
 
 
@@ -236,15 +239,6 @@ extension Abstract {
   // expected-error@+2{{instance method 'pureMethod' cannot implement pure virtual C++ method 'pureMethod'}}
   @unsafe @cxx @implementation
   func pureMethod(_ p: Span<Cell<CInt>>) -> CInt { 0 }
-}
-
-
-// Instance methods of a foreign reference type are not supported yet.
-
-extension Node {
-  // expected-error@+2{{safe-interop '@implementation' of instance method 'sumMethod' does not support instance methods of foreign reference types yet}}
-  @cxx @implementation
-  func sumMethod(_ p: Span<Cell<CInt>>) -> CInt { 0 }
 }
 
 

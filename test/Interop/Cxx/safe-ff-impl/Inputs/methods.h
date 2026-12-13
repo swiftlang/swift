@@ -150,7 +150,7 @@ struct Abstract {
                          int n) const = 0;
 };
 
-// A foreign reference type, whose instance methods are not supported yet.
+// A foreign reference type.
 
 struct __attribute__((swift_attr("import_reference")))
 __attribute__((swift_attr("retain:immortal")))

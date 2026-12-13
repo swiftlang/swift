@@ -5218,6 +5218,31 @@ public:
     fixDeclarationObjCName(diag, decl, ObjCSelector(), correctSelector);
   }
 
+  /// A safe implementation is called by its name, by its entry point as by
+  /// Swift code. A method of a superclass with the same name and type, which
+  /// it cannot override, would make every such call ambiguous.
+  bool diagnoseSafeCxxSuperclassConflict(FuncDecl *cand, StringRef cxxName) {
+    auto *classDecl = cand->getDeclContext()->getSelfClassDecl();
+    if (!classDecl)
+      return false;
+
+    Type type = cand->getMethodInterfaceType();
+    for (auto *superclass = classDecl->getSuperclassDecl(); superclass;
+         superclass = superclass->getSuperclassDecl()) {
+      for (auto *member : superclass->lookupDirect(cand->getName())) {
+        auto *method = dyn_cast<FuncDecl>(member);
+        if (!method || method->isStatic() != cand->isStatic() ||
+            !method->getMethodInterfaceType()->isEqual(type))
+          continue;
+        diagnose(cand, diag::cxx_safe_impl_superclass_conflict, cand, cxxName,
+                 superclass);
+        diagnose(method, diag::decl_declared_here, method);
+        return true;
+      }
+    }
+    return false;
+  }
+
   /// Checks the safe `@cxx` implementation this checker was created for
   /// against \p req, the C++ function it implements. Its parameters are not
   /// those of \p req, so matchRequirements() cannot compare the two. Returns
@@ -5228,20 +5253,17 @@ public:
     const auto *clangFD = cast<clang::FunctionDecl>(req->getClangDecl());
     StringRef cxxName = req->getCDeclName();
 
-    // FIXME: Support methods of foreign reference types and virtual methods.
-    // A pure virtual method is diagnosed below.
-    if (cand->isInstanceMember()) {
-      const auto *method = dyn_cast<clang::CXXMethodDecl>(clangFD);
-      bool isForeignReference = cand->getDeclContext()
-                                    ->getSelfInterfaceType()
-                                    ->isForeignReferenceType();
-      if (isForeignReference ||
-          (method && method->isVirtual() && !method->isPureVirtual())) {
-        diagnose(cand, diag::cxx_safe_impl_unsupported, cand,
-                 isForeignReference ? /*foreign reference types*/ 0
-                                    : /*virtual methods*/ 1);
-        return true;
-      }
+    // FIXME: Support virtual methods. One of a foreign reference type is
+    // imported as a thunk, from which no signature can be derived.
+    const auto *method = dyn_cast_or_null<clang::CXXMethodDecl>(
+        getCxxInterface(req)->getClangDecl());
+    if (method && method->isVirtual()) {
+      // A pure virtual method cannot be implemented at all.
+      if (method->isPureVirtual())
+        diagnoseCxxMethod(method, req, cand);
+      else
+        diagnose(cand, diag::cxx_safe_impl_virtual_unsupported, cand);
+      return true;
     }
 
     // The signature a safe implementation of `req` has.
@@ -5365,7 +5387,8 @@ public:
     }
 
     if (diagnoseCxxFuncDefined(clangFD, cand, cxxName) ||
-        diagnoseCxxMethod(clangFD, req, cand))
+        diagnoseCxxMethod(clangFD, req, cand) ||
+        diagnoseSafeCxxSuperclassConflict(cand, cxxName))
       return true;
 
     // `self` has default ownership, as in any `@cxx` implementation: a rule
@@ -5384,7 +5407,10 @@ public:
         diagnoseCxxRequiresUnsafe(clangFD, cand, cxxName, params))
       return true;
     diagnoseReservedSymbolName(clangFD, cand);
-    return diagnoseUnretainedForeignResult(req, cand);
+    if (diagnoseUnretainedForeignResult(req, cand))
+      return true;
+    diagnoseCxxOverrideKeyword(req, cand);
+    return false;
   }
 };
 }
