@@ -117,3 +117,30 @@ endforeach()
 add_custom_target(libstdcxx-modulemap DEPENDS ${libstdcxx_modulemap_target_list})
 set_property(TARGET libstdcxx-modulemap PROPERTY FOLDER "Miscellaneous")
 add_dependencies(sdk-overlay libstdcxx-modulemap)
+
+# Embedded Swift looks for the libstdc++ module map in the embedded resource
+# directory (lib/swift/embedded) rather than the platform-specific one, so
+# copy it there as well when the host uses libstdc++.
+if(SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB AND
+   SWIFT_HOST_VARIANT_SDK IN_LIST SWIFT_LIBSTDCXX_PLATFORMS)
+  set(module_dir "${SWIFTLIB_DIR}/embedded")
+  set(outputs)
+  foreach(source libstdcxx.modulemap libstdcxx.h)
+    add_custom_command(OUTPUT ${module_dir}/${source}
+                       DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${source}
+                       COMMAND ${CMAKE_COMMAND} "-E" "make_directory" "${module_dir}"
+                       COMMAND ${CMAKE_COMMAND} "-E" "copy_if_different" "${CMAKE_CURRENT_SOURCE_DIR}/${source}" "${module_dir}/${source}"
+                       COMMENT "Copying ${source} to ${module_dir}")
+    list(APPEND outputs "${module_dir}/${source}")
+  endforeach()
+  add_custom_target(libstdcxx-embedded ALL
+                    DEPENDS ${outputs}
+                    COMMENT "Copying libstdcxx modulemap to ${module_dir}")
+  swift_install_in_component(FILES libstdcxx.modulemap libstdcxx.h
+                             DESTINATION "lib/swift/embedded"
+                             COMPONENT compiler)
+
+  if(TARGET embedded-libraries)
+    add_dependencies(embedded-libraries libstdcxx-embedded)
+  endif()
+endif()
