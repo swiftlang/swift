@@ -32,3 +32,9 @@ module Virtual {
   header "virtual.h"
   requires cplusplus
 }
+
+module StdSpan {
+  header "std-span.h"
+  requires cplusplus
+  export *
+}
