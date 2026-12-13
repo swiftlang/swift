@@ -2462,11 +2462,9 @@ private:
   }
 
   ParamInfo getInnerPackExpansionSlot(ManagedValue packAddr) {
-    // Ignore the ownership of the pack address --- it'll be an
-    // l-value or r-value depending on what kind of argument we're
-    // producing, but there's no meaningful ownership yet, and in
-    // any case it won't have any cleanups attached.
-    assert(!packAddr.hasCleanup());
+    // An owned pack may already have a cleanup for preceding components.
+    assert(!packAddr.hasCleanup() ||
+           getInnerPackConvention() == ParameterConvention::Pack_Owned);
 
     return ParamInfo(IndirectSlot(packAddr.getValue()),
                      getInnerPackConvention());
@@ -2664,7 +2662,7 @@ void ExpandedTupleInputGenerator::setPackComponent(SILGenFunction &SGF,
     break;
   case SILArgumentConvention::Pack_Owned:
     assert(!packValue.isLValue());
-    assert(!packValue.hasCleanup());
+    assert(!packValue.hasCleanup() || componentIndex != 0);
     assert(eltValue.isPlusOneOrTrivial(SGF) &&
            "putting borrowed value in owned pack");
     break;
@@ -4305,7 +4303,8 @@ ManagedValue TranslateArguments::expandPackExpansion(
                                                       innerTemporaryAddr,
                                                       innerEltTy);
     } else {
-      innerEltAddr = outerEltAddr;
+      // The pack takes over any ownership of the forwarded element.
+      innerEltAddr = outerEltMV.forward(SGF);
     }
 
     // Translate the outer into the destination address.
@@ -4750,16 +4749,15 @@ void ExpanderBase<Impl, InnerSlotType>::expandParallelTuplesOuterIndirect(
 
     auto innerExpansionSlot =
       asImpl().getInnerPackExpansionSlot(innerElt.getPackValue());
-    asImpl().expandPackExpansion(innerElt.getOrigType(),
-         cast<PackExpansionType>(innerElt.getSubstType()),
-                                 outerElt.getOrigType(),
-         cast<PackExpansionType>(outerElt.getSubstType()),
-                                 innerElt.getFormalPackType(),
-                                 innerExpansionSlot,
-                                 innerElt.getPackComponentIndex(),
-                                 outerElt.getInducedPackType(),
-                                 outerEltAddr,
-                                 outerElt.getSubstElementIndex());
+    auto component = asImpl().expandPackExpansion(
+        innerElt.getOrigType(),
+        cast<PackExpansionType>(innerElt.getSubstType()),
+        outerElt.getOrigType(),
+        cast<PackExpansionType>(outerElt.getSubstType()),
+        innerElt.getFormalPackType(), innerExpansionSlot,
+        innerElt.getPackComponentIndex(), outerElt.getInducedPackType(),
+        outerEltAddr, outerElt.getSubstElementIndex());
+    innerElt.setPackComponent(SGF, Loc, component);
   }
   innerElt.finish();
   outerElt.finish();
