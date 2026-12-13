@@ -2903,9 +2903,11 @@ SILGenFunction::getVariableAddressableBuffer(VarDecl *decl,
     SavedInsertionPointRAII save(B);
     auto *addressableBuffer = getAddressableBufferInfo(decl);
 
-    assert(addressableBuffer
-           && addressableBuffer->insertPoint
-           && "didn't find an insertion point for the addressable buffer");
+    // A variable bound by a catch clause or shared by several case labels has
+    // no insertion point for an addressable buffer.
+    if (!addressableBuffer || !addressableBuffer->insertPoint) {
+      return SILValue();
+    }
     B.setInsertionPoint(addressableBuffer->insertPoint);
     auto allocStackTy = fullyAbstractedTy;
     if (value->getType().isMoveOnlyWrapped()) {

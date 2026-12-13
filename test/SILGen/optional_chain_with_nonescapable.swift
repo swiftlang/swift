@@ -247,6 +247,28 @@ func detachedMethod(_ b: inout ExplicitAddr?) {
   f(b?.makeView())
 }
 
+struct Failure: Error {
+  var base: Base?
+}
+
+// A variable bound by a catch clause has no addressable buffer, so the wrapped
+// value is copied.
+//
+// CHECK-LABEL: sil hidden [ossa] @$s4test11catchBinder{{.*}} : $@convention(thin) () -> () {
+// CHECK:         switch_enum {{%.*}}, case #Optional.some!enumelt: [[SOME:bb[0-9]+]], case #Optional.none!enumelt: {{bb[0-9]+}}
+// CHECK:       [[SOME]]({{.*}} : @owned $Base):
+// CHECK-NOT:     unchecked_inplace_enum_data_addr
+// CHECK:         store_borrow
+// CHECK:         apply {{%.*}}({{%.*}}) : $@convention(method) (@in_guaranteed Base) -> @lifetime(borrow address_for_deps 0) @owned View
+// CHECK-LABEL: } // end sil function '$s4test11catchBinder{{.*}}'
+func catchBinder() {
+  do {
+    throw Failure(base: nil)
+  } catch let e as Failure {
+    f(e.base?.view)
+  } catch {}
+}
+
 // CHECK-LABEL: sil hidden [ossa] @$s4test6noAddr{{.*}} : $@convention(thin) (Optional<NoAddr>) -> () {
 // CHECK:         switch_enum %0, case #Optional.some!enumelt: [[SOME:bb[0-9]+]], case #Optional.none!enumelt: {{bb[0-9]+}}
 // CHECK:       [[SOME]]({{.*}} : $NoAddr):
