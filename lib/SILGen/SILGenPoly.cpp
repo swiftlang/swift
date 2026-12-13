@@ -4312,12 +4312,10 @@ ManagedValue TranslateArguments::expandPackExpansion(
     if (innerIsTuple || needsInnerTemporary) {
       auto innerEltSlot =
         ParamInfo(innerEltAddr, ParameterConvention::Indirect_In);
+      // The generators already selected the pattern types for this expansion.
       ManagedValue innerEltMV =
-        expandSingleIndirect(innerOrigType.getPackExpansionPatternType(),
-                             innerSubstEltType,
-                             outerOrigType.getPackExpansionPatternType(),
-                             outerSubstEltType,
-                             innerEltSlot, outerEltMV);
+          expandSingleIndirect(innerOrigType, innerSubstEltType, outerOrigType,
+                               outerSubstEltType, innerEltSlot, outerEltMV);
       assert(innerEltMV.getValue() == innerEltAddr);
       assert(innerEltMV.isPlusOneOrTrivial(SGF));
 
