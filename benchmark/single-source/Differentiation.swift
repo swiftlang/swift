@@ -32,6 +32,11 @@ public let benchmarks = [
     tags: [.regression, .differentiation],
     setUpFunction: { blackHole(onesArray) }
   ),
+  BenchmarkInfo(
+    name: "DifferentiationArrayAppend",
+    runFunction: run_DifferentiationArrayAppend,
+    tags: [.regression, .differentiation]
+  ),
 ]
 
 @inline(never)
@@ -67,6 +72,22 @@ public func run_DifferentiationArraySum(n: Int) {
   }
   for _ in 0..<n {
     blackHole(valueWithGradient(at: onesArray, of: sum))
+  }
+}
+
+@inline(never)
+public func run_DifferentiationArrayAppend(n: Int) {
+  let values = [Float](repeating: 1, count: 4096)
+  let seed = [Float].TangentVector(values)
+  func scaled(by factor: Float) -> [Float] {
+    var result: [Float] = []
+    for value in values {
+      result.append(value * factor)
+    }
+    return result
+  }
+  for _ in 0..<n {
+    blackHole(pullback(at: Float(2), of: scaled)(seed))
   }
 }
 
