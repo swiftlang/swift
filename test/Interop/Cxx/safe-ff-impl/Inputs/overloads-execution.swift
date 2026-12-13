@@ -89,6 +89,21 @@ public func generic(_ p: Span<Cell<CLongLong>>) -> CInt {
   return CInt(p.count) * 10
 }
 
+// int byReference(const int *p, int n, Widget &w);
+@unsafe @cxx @implementation
+public func byReference(_ p: Span<Cell<CInt>>, _ w: inout Widget) -> CInt {
+  w.value += CInt(p.count)
+  return w.value
+}
+
+// int byReference(const int *p, int n, const Widget &w);
+@unsafe @cxx(byReference) @implementation
+public func byConstReference(
+  _ p: Span<Cell<CInt>>, _ w: borrowing Widget
+) -> CInt {
+  return -w.value - CInt(p.count)
+}
+
 // Swift callers reach the safe functions by their parameter types and the
 // C++ function by its own.
 

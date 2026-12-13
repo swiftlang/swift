@@ -1966,8 +1966,14 @@ bool deriveParamInfo(ClangImporter::Implementation &Impl,
   // A bound may refer to a later parameter, so the elided parameters can only
   // be flagged once every entry exists.
   for (const SafeFFImplParamInfo &info : infos)
-    if (std::optional<unsigned> idx = info.getReferencedParamIndex())
+    if (std::optional<unsigned> idx = info.getReferencedParamIndex()) {
+      // FIXME: Support a count that is passed by reference.
+      if (clangFD->getParamDecl(*idx)->getType()->isReferenceType()) {
+        DLOG("Count passed by reference\n");
+        return false;
+      }
       infos[*idx].isElidedBoundsParam = true;
+    }
 
   // Without a `__counted_by` or `__sized_by` parameter, nothing is made safe,
   // so there's no safe signature: such a C function is implemented with an
@@ -2008,7 +2014,15 @@ synthesizeExpectedSafeFFImplDecl(ClangImporter::Implementation &Impl,
     if (info.isElidedBoundsParam)
       continue;
     Type type = importedParam->getInterfaceType();
+    // A C++ reference is spelled as in any `@cxx` implementation, `inout` or,
+    // if it is const, `borrowing`.
     auto specifier = ParamSpecifier::Default;
+    clang::QualType clangType = clangParam->getType();
+    if (importedParam->isInOut())
+      specifier = ParamSpecifier::InOut;
+    else if (clangType->isLValueReferenceType() &&
+             clangType->getPointeeType().isConstQualified())
+      specifier = ParamSpecifier::Borrowing;
     bool isIUO = importedParam->isImplicitlyUnwrappedOptional();
     if (info.hasBoundsAnnotation()) {
       SafeBufferSpelling spelling = SafeBufferSpelling::forParam(info, type);
@@ -2068,10 +2082,12 @@ synthesizeExpectedSafeFFImplDecl(ClangImporter::Implementation &Impl,
 /// Emit the generated peer's `@c @implementation func NAME(PARAMS) -> RET {`
 /// header, inheriting access from the safe original \p safeDecl and taking the
 /// signature \p targetParams of the imported C entry point. The peer of a
-/// `@cxx` safe original is a `@cxx @implementation`.
+/// `@cxx` safe original is a `@cxx @implementation`, which spells a C++
+/// reference of \p clangFD as `inout` or `borrowing`.
 void emitPeerSignature(llvm::raw_ostream &os,
                        const AbstractFunctionDecl *safeDecl,
                        const AbstractFunctionDecl *importedAFD,
+                       const clang::FunctionDecl *clangFD,
                        const ParameterList *targetParams, Type resultTy) {
   DLOG_SCOPE("Emitting peer signature\n");
   if (safeDecl->getAttrs().hasAttribute<CxxDeclAttr>()) {
@@ -2101,11 +2117,19 @@ void emitPeerSignature(llvm::raw_ostream &os,
   os << "func ";
   printSwiftIdentifier(importedAFD->getBaseIdentifier(), os);
   os << "(";
-  llvm::interleaveComma(*targetParams, os, [&os](auto *param) {
+  unsigned index = 0;
+  llvm::interleaveComma(*targetParams, os, [&](auto *param) {
     os << "_ ";
     printSwiftIdentifier(param->getName(), os,
                          PrintNameContext::FunctionParameterLocal);
-    os << ": " << param->getInterfaceType();
+    os << ": ";
+    clang::QualType clangType = clangFD->getParamDecl(index++)->getType();
+    if (param->isInOut())
+      os << "inout ";
+    else if (clangType->isLValueReferenceType() &&
+             clangType->getPointeeType().isConstQualified())
+      os << "borrowing ";
+    os << param->getInterfaceType();
   });
   os << ")";
   if (resultTy)
@@ -2171,9 +2195,12 @@ bool emitArgumentBindings(llvm::raw_ostream &os,
           isInout, /*isUnsafe=*/!info.nonescaping);
       ++localIdx;
     } else {
-      assert(!isInout); // plain C params should never be 'inout'
+      // A C++ reference that is not const is forwarded 'inout'. Plain C params
+      // are never 'inout'.
+      if (!assertExpr(isInout == param->isInOut()))
+        return false;
       callArgs.emplace_back(label, escapeSwiftIdentifier(param->getName()),
-                            false, param->getInterfaceType()->isUnsafe());
+                            isInout, param->getInterfaceType()->isUnsafe());
     }
     ++callArgIdx;
   }
@@ -2302,7 +2329,7 @@ std::string SafeFFImplMacro::expandAttached(ASTContext &ctx,
   // Emit directly into the final buffer, in source order.
   std::string result;
   llvm::raw_string_ostream os(result);
-  emitPeerSignature(os, safeDecl, importedAFD, targetParams, resultTy);
+  emitPeerSignature(os, safeDecl, importedAFD, clangFD, targetParams, resultTy);
   llvm::SmallVector<CallArg, 16> callArgs;
   if (!emitArgumentBindings(os, Impl, importedAFD, targetParams, sourceParams,
                             infos, callArgs)) {

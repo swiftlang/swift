@@ -5433,7 +5433,7 @@ public:
           (method && method->isVirtual() && !method->isPureVirtual())) {
         diagnose(cand, diag::cxx_safe_impl_unsupported, cand,
                  isForeignReference ? /*foreign reference types*/ 0
-                                    : /*virtual methods*/ 2);
+                                    : /*virtual methods*/ 1);
         return true;
       }
     }
@@ -5454,6 +5454,18 @@ public:
       return true;
     }
 
+    // The generated entry point states no lifetime dependence, so it would not
+    // match a C++ declaration that has one.
+    // FIXME: Accept the dependence of an `inout` parameter on itself, which
+    // the entry point has by default.
+    if (req->getInterfaceType()
+            ->castTo<AnyFunctionType>()
+            ->hasLifetimeDependencies()) {
+      diagnose(cand, diag::implementation_safe_cannot_lower, cand,
+               /*isCxx=*/true);
+      return true;
+    }
+
     auto highlightClangParam = [&](InFlightDiagnostic &&diag,
                                    const clang::ParmVarDecl *clangParam) {
       diag.highlight(
@@ -5461,22 +5473,8 @@ public:
                       loader->importSourceLocation(clangParam->getEndLoc())));
     };
 
-    // The comparison below does not know C++ references yet.
     if (diagnoseCxxRValueReferences(clangFD, cand, cxxName))
       return true;
-    // FIXME: Support C++ reference parameters.
-    for (const auto *clangParam : clangFD->parameters()) {
-      if (!clangParam->getType()->isLValueReferenceType())
-        continue;
-      diagnose(cand, diag::cxx_safe_impl_unsupported, cand,
-               /*reference parameters*/ 1);
-      highlightClangParam(
-          diagnose(loader->importSourceLocation(clangParam->getLocation()),
-                   diag::cxx_reference_param_declared_here,
-                   clangParam->getIdentifier() != nullptr, clangParam),
-          clangParam);
-      return true;
-    }
 
     Type expectedResult = expected->getResultInterfaceType();
     auto *candParams = cand->getParameters();
@@ -5499,23 +5497,33 @@ public:
       unsigned importedIndex = clangParam->getFunctionScopeIndex();
       params[importedIndex] = param;
 
+      const ParamDecl *importedParam = req->getParameters()->get(importedIndex);
       Type expectedType = expectedParams->get(i)->getInterfaceType();
-      bool isTransformed = !expectedType->isEqual(
-          req->getParameters()->get(importedIndex)->getInterfaceType());
+      bool isTransformed =
+          !expectedType->isEqual(importedParam->getInterfaceType());
+      clang::QualType clangType = clangParam->getType();
+      bool isConstReference = clangType->isLValueReferenceType() &&
+                              clangType->getPointeeType().isConstQualified();
+      // A C++ reference that is not const imports as `inout`.
+      bool isImportedInOut = importedParam->isInOut();
+
       bool hasType = param->getInterfaceType()->isEqual(expectedType);
       // A transformed parameter has the expected specifier, which is `inout`
-      // for a mutable span. One that is not transformed must not be `inout`,
-      // and the `@cxx` rules below check the rest.
+      // for a mutable span. One that is not transformed is `inout` exactly
+      // when the imported one is. The `@cxx` rules below check the rest of
+      // its ownership, and `borrowing` for a const reference.
       auto expectedSpecifier = expectedParams->get(i)->getSpecifier();
-      bool hasOwnership = isTransformed
-                              ? param->getSpecifier() == expectedSpecifier
-                              : !param->isInOut();
+      bool hasOwnership =
+          isTransformed
+              ? param->getSpecifier() == expectedSpecifier
+              : isConstReference || param->isInOut() == isImportedInOut;
       if (hasType && hasOwnership)
         continue;
       mismatched = true;
 
-      bool mustBeInout =
-          isTransformed && expectedSpecifier == ParamSpecifier::InOut;
+      bool mustBeInout = isTransformed
+                             ? expectedSpecifier == ParamSpecifier::InOut
+                             : isImportedInOut;
       const auto *repr = param->getTypeRepr();
       const auto *ownershipRepr = dyn_cast_or_null<OwnershipTypeRepr>(repr);
       if (!hasType) {
@@ -5523,17 +5531,24 @@ public:
                              cand, cxxName, param, expectedType);
         if (repr)
           diag.fixItReplace(repr->getSourceRange(), expectedType->getString());
-      } else {
-        auto diag = diagnose(
-            param, diag::cxx_safe_impl_param_ownership_mismatch, cand, cxxName,
-            param, mustBeInout,
-            mustBeInout ? "inout"
-                        : getNameForParamSpecifier(param->getSpecifier()));
-        if (mustBeInout && ownershipRepr)
+      } else if (mustBeInout) {
+        // A C++ reference has a diagnostic that says why.
+        auto diag =
+            isTransformed
+                ? diagnose(param, diag::cxx_safe_impl_param_ownership_mismatch,
+                           cand, cxxName, param, /*mustBe=*/true, "inout")
+                : diagnose(param, diag::cxx_safe_impl_param_requires_inout,
+                           cand, cxxName, param);
+        if (ownershipRepr)
           diag.fixItReplace(ownershipRepr->getSpecifierLoc(), "inout");
-        else if (mustBeInout && repr)
+        else if (repr)
           diag.fixItInsert(repr->getStartLoc(), "inout ");
-        else if (ownershipRepr)
+      } else {
+        auto diag =
+            diagnose(param, diag::cxx_safe_impl_param_ownership_mismatch, cand,
+                     cxxName, param, /*mustBe=*/false,
+                     getNameForParamSpecifier(param->getSpecifier()));
+        if (ownershipRepr)
           diag.fixItRemoveChars(ownershipRepr->getSpecifierLoc(),
                                 ownershipRepr->getBase()->getStartLoc());
       }

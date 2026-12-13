@@ -403,15 +403,7 @@ func viewOf(
 func unnamedParameter(_ p: Span<Cell<CInt>>, _ x: CInt) -> CInt { 0 }
 
 
-// C++ reference parameters are not supported yet.
-
-// expected-error@+2{{safe-interop '@implementation' of global function 'fillFromReference' does not support C++ reference parameters yet}}
-@cxx @implementation
-func fillFromReference(_ p: Span<MutableCell<CInt>>, _ value: borrowing CInt) {}
-
-// expected-error@+2{{safe-interop '@implementation' of global function 'countInto' does not support C++ reference parameters yet}}
-@cxx @implementation
-func countInto(_ p: Span<Cell<CInt>>, _ counter: inout CInt) -> CInt { 0 }
+// An rvalue reference parameter is not supported.
 
 // expected-error@+2{{global function 'sumRValue' cannot implement C++ function 'sumRValue' because rvalue reference parameters and return types are not yet supported}}
 @cxx @implementation

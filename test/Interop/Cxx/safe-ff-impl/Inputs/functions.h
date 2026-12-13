@@ -223,14 +223,8 @@ View viewOf(const int *_Nonnull src LIFETIMEBOUND,
 
 int unnamedParameter(const int *_Nonnull COUNTED_BY(n) NOESCAPE p, int n, int);
 
-// Reference parameters are not supported yet.
+// An rvalue reference parameter is not supported.
 
-// expected-note@+2{{'value' declared as a C++ reference here}}
-void fillFromReference(int *_Nonnull COUNTED_BY(n) NOESCAPE p, int n,
-                       const int &value);
-// expected-note@+2{{'counter' declared as a C++ reference here}}
-int countInto(const int *_Nonnull COUNTED_BY(n) NOESCAPE p, int n,
-              int &counter);
 int sumRValue(const int *_Nonnull COUNTED_BY(n) NOESCAPE p, int n, int &&x);
 
 // The rules of any `@cxx` implementation.

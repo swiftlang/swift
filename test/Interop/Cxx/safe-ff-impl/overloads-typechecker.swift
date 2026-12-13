@@ -169,13 +169,11 @@ func twiceAgain(_ p: Span<Cell<Float>>) -> CInt { 0 }
 func twice(_ p: Span<Cell<Double>>) -> CInt { 0 }
 
 
-// `inout` selects the overload that takes a C++ reference.
+// `inout` selects the overload that takes a C++ reference that is not const.
 
-// expected-error@+2{{safe-interop '@implementation' of global function 'byReference' does not support C++ reference parameters yet}}
 @unsafe @cxx @implementation
 func byReference(_ p: Span<Cell<CInt>>, _ w: inout Widget) -> CInt { 0 }
 
-// expected-error@+2{{safe-interop '@implementation' of global function 'byConstReference' does not support C++ reference parameters yet}}
 @unsafe @cxx(byReference) @implementation
 func byConstReference(_ p: Span<Cell<CInt>>, _ w: borrowing Widget) -> CInt { 0 }
 
