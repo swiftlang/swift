@@ -1,4 +1,4 @@
-// RUN: not --crash %target-swift-frontend -emit-sil -sil-verify-all %s
+// RUN: %target-swift-frontend -emit-sil -sil-verify-all %s
 
 // A `switch consume` over a loadable non-Copyable enum with a `case is` whose
 // cast is statically known to fail. SILGen emits one `begin_borrow [fixed]` of
