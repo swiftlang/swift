@@ -16,7 +16,7 @@ func stop() async {}
 func run(_ body: sending @escaping () -> Void) {}
 
 // CHECK-LABEL: sil hidden @$s{{.*}}1fyyYaF :
-// CHECK:         debug_value undef : $*NC, let, name "value", type $NC, expr op_deref
+// CHECK:         debug_value undef : $*NC, let, (name "value", loc {{.*}}), type $NC, expr op_deref
 // CHECK-LABEL: } // end sil function '$s{{.*}}1fyyYaF'
 func f() async {
   defer { await stop() }

@@ -772,7 +772,7 @@ public:
   BridgedClonerImpl(SILInstruction *insertionPoint, SILDebugLocation loc)
     : SILCloner<BridgedClonerImpl>(*insertionPoint->getFunction()),
       hasFixedLocation(true),
-      fixedLocation(loc) {
+      fixedLocation(BridgedLocation(loc).getRegularLocation().getLoc()) {
     Builder.setInsertionPoint(insertionPoint);
   }
 

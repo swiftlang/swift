@@ -155,6 +155,8 @@ PASS(DebugReconstructionBlockSimplification, "debug-reconstruction-block-simplif
     "Simplify instructions in debug reconstruction blocks")
 PASS(CleanupDebugSteps, "cleanup-debug-steps",
     "Cleanup debug_step instructions for Onone")
+PASS(MovedAsyncVarDebugInfoPropagator, "sil-moved-async-var-dbginfo-propagator",
+    "Propagate debug info from moved async vars after coroutine funclet boundaries")
 PASS(KillInvalidDebugValues, "kill-invalid-debug-values",
     "Kill debug_value instructions that appear after destroying consumers")
 PASS(DeadDebugVariableElimination, "dead-debug-variable-elimination",
@@ -492,8 +494,6 @@ LEGACY_PASS(PartialApplySimplification, "partial-apply-simplification",
      "Transform partial_apply instructions into explicit closure box constructions")
 LEGACY_PASS(RegionAnalysisInvalidationTransform, "region-analysis-invalidation-transform",
      "Delete the analysis state associated with region analysis")
-LEGACY_PASS(MovedAsyncVarDebugInfoPropagator, "sil-moved-async-var-dbginfo-propagator",
-     "Propagate debug info from moved async vars after coroutine funclet boundaries")
 LEGACY_PASS(MoveOnlyBorrowToDestructureTransform,
      "sil-move-only-borrow-to-destructure",
      "Pass that is phased ordered before move only object checking that is "

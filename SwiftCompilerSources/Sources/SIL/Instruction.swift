@@ -793,6 +793,14 @@ final public class DebugValueInst : Instruction, DebugVariableInstruction, MetaI
   /// reconstruction block or, otherwise, the operand type.
   public var varType: Type { bridged.DebugValue_getVarType().type }
 
+  public var usesMoveableValueDebugInfo: Bool { bridged.DebugValue_usesMoveableValueDebugInfo() }
+
+  public func setUsesMoveableValueDebugInfo(_ context: some MutatingContext) {
+    context.notifyInstructionsChanged()
+    bridged.DebugValue_setUsesMoveableValueDebugInfo()
+    context.notifyInstructionChanged(self)
+  }
+
   public var debugReconstructionBlock: BasicBlock? {
     bridged.DebugValue_getDebugReconstructionBlock().block
   }
@@ -2018,6 +2026,12 @@ final public class AllocStackInst : SingleValueInstruction, Allocation, DebugVar
   }
   public var isFromVarDecl: Bool { bridged.AllocStackInst_isFromVarDecl() }
   public var usesMoveableValueDebugInfo: Bool { bridged.AllocStackInst_usesMoveableValueDebugInfo() }
+
+  public func invalidateVarInfo(_ context: some MutatingContext) {
+    context.notifyInstructionsChanged()
+    bridged.AllocStackInst_invalidateVarInfo()
+    context.notifyInstructionChanged(self)
+  }
   public override var isLexical: Bool { bridged.AllocStackInst_isLexical() }
 
   public var varDecl: VarDecl? {
@@ -2096,6 +2110,14 @@ final public class AllocBoxInst : SingleValueInstruction, Allocation, DebugVaria
 
   public var debugVariable: DebugVariable? {
     return bridged.AllocBox_hasVarInfo() ? bridged.AllocBox_getVarInfo() : nil
+  }
+
+  public var usesMoveableValueDebugInfo: Bool { bridged.AllocBoxInst_usesMoveableValueDebugInfo() }
+
+  public func invalidateVarInfo(_ context: some MutatingContext) {
+    context.notifyInstructionsChanged()
+    bridged.AllocBoxInst_invalidateVarInfo()
+    context.notifyInstructionChanged(self)
   }
 
   public var hasDynamicLifetime: Bool { bridged.AllocBoxInst_hasDynamicLifetime() }

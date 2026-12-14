@@ -183,10 +183,22 @@ struct ReachingDebugValues<Client: ReachingDebugValuesClient> {
   /// `region` must contain the block of `begin`.
   init(of variables: TrackedVariables, in region: BasicBlockSet, startingAt begin: Instruction,
        client: Client, _ context: some Context) {
+    self.init(of: variables, blocks: reversePostOrder(of: region, from: begin.parentBlock, context),
+              startingAt: begin, client: client)
+  }
+
+  /// The region is the whole function, starting at its first instruction.
+  init(of variables: TrackedVariables, in function: Function, client: Client, _ context: some Context) {
+    self.init(of: variables, blocks: function.postOrderBlocks(context).reversed(),
+              startingAt: function.entryBlock.instructions.first!, client: client)
+  }
+
+  /// `blocks` are the blocks of the region in reverse post-order, starting with the block of `begin`.
+  private init(of variables: TrackedVariables, blocks: [BasicBlock], startingAt begin: Instruction,
+               client: Client) {
     self.variables = variables
     self.client = client
     self.begin = begin
-    let blocks = reversePostOrder(of: region, from: begin.parentBlock, context)
     self.blocks = blocks
     self.entryStates = Array(repeating: nil, count: blocks.count)
     self.exitStates = Array(repeating: nil, count: blocks.count)
