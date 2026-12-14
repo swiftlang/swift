@@ -146,6 +146,8 @@ class ConstantTracker {
   
   // Get the stored value for a load. The loadInst can be a load, a load_borrow
   // or a copy_addr.
+  // If no stored value is found, `projStack` may be left in a modified state
+  // and the caller must not continue the def-use walk with it.
   SILValue getStoredValue(SILInstruction *loadInst,
                           ProjectionPath &projStack);
 
