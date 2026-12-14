@@ -1228,9 +1228,12 @@ private:
 
       // If the #available() is not useless then there is a potential false
       // flow and we need to potentially expand the range covered by the false
-      // flow branch.
+      // flow branch. If the current context doesn't constrain the domain, then
+      // the false flow can't be represented.
       if (falseRange)
         falseFlowBuilder.unionWithRange(*falseRange, domain);
+      else
+        falseFlowBuilder.setUndefined();
 
       auto *scope = AvailabilityScope::createForConditionFollowingQuery(
           Context, query, lastElement, getCurrentDeclContext(), currentScope,
