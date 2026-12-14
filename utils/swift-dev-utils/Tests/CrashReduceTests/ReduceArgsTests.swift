@@ -17,7 +17,7 @@ import Testing
 struct ReduceArgsTests {
   /// Defines a shell function `crash <symbol>` that makes the stand-in
   /// compiler crash with a stack dump whose signature is `<symbol>`.
-  private static let crashFunction = """
+  static let crashFunction = """
     crash() {
       echo 'Stack dump without symbol names:' >&2
       echo "0  swift-frontend 0x0000000100000000 $1 + 12" >&2
@@ -25,13 +25,13 @@ struct ReduceArgsTests {
     }
     """
 
-  private static func reproducers(
+  static func reproducers(
     using toolchain: Toolchain, in dir: AbsolutePath
   ) throws -> ProcessReproducers {
     let outputDir = dir.appending("out")
     return try ProcessReproducers(
       from: nil,
-      to: OutputDirs(main: outputDir, ideCrashers: outputDir, cxxCrashers: outputDir),
+      to: OutputDir(outputDir, categorized: false),
       otherInputs: [], toolchain: toolchain, quickMode: false,
       deleteInputs: false, reprocess: false, ignoreExisting: true,
       fileIssues: false, frontendArgs: [], checkOnly: false
