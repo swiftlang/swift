@@ -33,6 +33,9 @@
 #include "swift/Basic/FileSystem.h"
 #include "swift/Basic/LLVM.h"
 #include "swift/Basic/ReferenceDependencyKeys.h"
+#include "swift/Basic/Statistic.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Support/VirtualOutputBackend.h"
 #include "llvm/Support/YAMLParser.h"
 
@@ -222,6 +225,43 @@ StringRef DependencyKey::Builder::getTopLevelName(const Decl *decl) {
 }
 
 //==============================================================================
+// MARK: Dependency graph statistics
+//==============================================================================
+
+/// Count all nodes in a `SourceFileDepGraph` with arcs from the source file
+/// interface (node 0) _and_ a fingerprint. Each of these nodes, we suppose,
+/// has dependents that invalidate too often, given the redundancy of both a
+/// fingerprint and node 0 arc.
+static void recordDepGraphStats(const SourceFileDepGraph &g,
+                                UnifiedStatsReporter *stats) {
+  if (!stats)
+    return;
+  auto &counters = stats->getFrontendCounters();
+  const auto *sourceFileInterface = g.getSourceFileNodePair().getInterface();
+  const size_t sourceFileIdx = sourceFileInterface->getSequenceNumber();
+
+  g.forEachNode([&](const SourceFileDepGraphNode *n) {
+    if (!n->getIsProvides())
+      return;
+    if (n->getKey().getKind() == NodeKind::sourceFileProvide)
+      return;
+    if (n->getKey().getAspect() != DeclAspect::interface)
+      return;
+
+    ++counters.NumDepGraphProvidedDecls;
+    if (n->getFingerprint().has_value()) {
+      bool hasSourceArc = false;
+      n->forEachDefIDependUpon([&](size_t defIdx) {
+        if (defIdx == sourceFileIdx)
+          hasSourceArc = true;
+      });
+      if (hasSourceArc)
+        ++counters.NumDepGraphFingerprintedDeclsWithSourceArc;
+    }
+  });
+}
+
+//==============================================================================
 // MARK: Entry point into frontend graph construction
 //==============================================================================
 
@@ -233,6 +273,7 @@ bool fine_grained_dependencies::withReferenceDependencies(
   if (auto *MD = dyn_cast<const ModuleDecl *>(MSF)) {
     SourceFileDepGraph g =
         ModuleDepGraphFactory(backend, MD, alsoEmitDotFile).construct();
+    recordDepGraphStats(g, MD->getASTContext().Stats);
     return cont(std::move(g));
   } else {
     auto *SF = cast<const SourceFile *>(MSF);
@@ -240,6 +281,7 @@ bool fine_grained_dependencies::withReferenceDependencies(
         FrontendSourceFileDepGraphFactory(SF, backend, outputPath, depTracker,
                                           alsoEmitDotFile)
             .construct();
+    recordDepGraphStats(g, SF->getASTContext().Stats);
     return cont(std::move(g));
   }
 }
@@ -583,6 +625,68 @@ void FrontendSourceFileDepGraphFactory::addAllUsedDecls() {
 // MARK: ModuleDepGraphFactory
 //==============================================================================
 
+static AccessLevel effectiveAccessForValue(const ValueDecl *VD) {
+  AccessScope scope =
+      VD->getFormalAccessScope(/*useDC=*/nullptr,
+                               /*treatUsableFromInlineAsPublic=*/true);
+  if (scope.isPublicOrPackage())
+    return AccessLevel::Public;
+  if (scope.isInternal())
+    return AccessLevel::Internal;
+  return AccessLevel::FilePrivate;
+}
+
+static void countNonExportedAccess(
+    AccessLevel effectiveAccess, const ModuleDecl *Mod,
+    UnifiedStatsReporter::AlwaysOnFrontendCounters &counters) {
+  if (effectiveAccess <= AccessLevel::FilePrivate) {
+    ++counters.NumDepGraphNonExportedPrivateModuleDecls;
+  } else if (effectiveAccess == AccessLevel::Internal &&
+             !Mod->isTestingEnabled()) {
+    ++counters.NumDepGraphNonExportedInternalModuleDecls;
+  }
+}
+
+static AccessLevel effectiveAccessForExtension(const ExtensionDecl *ED,
+                                               const NominalTypeDecl *nominal) {
+  AccessLevel nominalAccess = nominal->isExposedToClients()
+                                  ? AccessLevel::Public
+                                  : effectiveAccessForValue(nominal);
+  AccessLevel contentAccess = AccessLevel::Private;
+  bool hasContent = false;
+  for (const Decl *member : ED->getMembers()) {
+    if (auto *VD = dyn_cast<ValueDecl>(member)) {
+      hasContent = true;
+      AccessLevel memberAccess = VD->isExposedToClients()
+                                     ? AccessLevel::Public
+                                     : effectiveAccessForValue(VD);
+      contentAccess = std::max(contentAccess, memberAccess);
+    }
+  }
+  for (const ProtocolDecl *proto :
+       ED->getLocalProtocols(ConformanceLookupKind::All)) {
+    hasContent = true;
+    AccessLevel protoAccess = proto->isExposedToClients()
+                                  ? AccessLevel::Public
+                                  : effectiveAccessForValue(proto);
+    contentAccess = std::max(contentAccess, protoAccess);
+  }
+  if (!hasContent)
+    contentAccess = ED->getDefaultAccessLevel();
+  return std::min(nominalAccess, contentAccess);
+}
+
+static void recordNonExportedModuleDecl(
+    const ValueDecl *VD, const ModuleDecl *Mod,
+    llvm::SmallPtrSetImpl<const Decl *> &seen,
+    UnifiedStatsReporter::AlwaysOnFrontendCounters &counters) {
+  if (!seen.insert(VD).second)
+    return;
+  if (VD->isExposedToClients())
+    return;
+  countNonExportedAccess(effectiveAccessForValue(VD), Mod, counters);
+}
+
 ModuleDepGraphFactory::ModuleDepGraphFactory(llvm::vfs::OutputBackend &backend,
                                              const ModuleDecl *Mod,
                                              bool emitDot)
@@ -617,4 +721,42 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
       declFinder.potentialMemberHolders);
   addAllDefinedDeclsOfAGivenType<NodeKind::member>(
       declFinder.valuesInExtensions);
+
+  if (auto *stats = Mod->getASTContext().Stats;
+      stats && !Mod->arePrivateImportsEnabled()) {
+    auto &counters = stats->getFrontendCounters();
+    llvm::SmallPtrSet<const Decl *, 32> seen;
+    // Track the highest effective access among Mod's extensions of each
+    // foreign type; if none is exported, the foreign nominal itself is
+    // redundantly present in Mod's module graph.
+    llvm::DenseMap<const NominalTypeDecl *, AccessLevel> foreignExtAccess;
+    // Precedence groups and standalone operators are always exported, and
+    // topNominals and potentialMemberHolders duplicate allNominals.
+    for (const ValueDecl *D : declFinder.memberOperatorDecls)
+      recordNonExportedModuleDecl(D, Mod, seen, counters);
+    for (const ValueDecl *D : declFinder.topValues)
+      recordNonExportedModuleDecl(D, Mod, seen, counters);
+    for (const NominalTypeDecl *D : declFinder.allNominals) {
+      if (D->getModuleContext() == Mod)
+        recordNonExportedModuleDecl(D, Mod, seen, counters);
+    }
+    for (const ExtensionDecl *ED : declFinder.extensions) {
+      const auto *nominal = ED->getExtendedNominal();
+      if (!nominal || !seen.insert(ED).second)
+        continue;
+      AccessLevel extAccess = effectiveAccessForExtension(ED, nominal);
+      countNonExportedAccess(extAccess, Mod, counters);
+      if (nominal->getModuleContext() != Mod) {
+        auto [it, inserted] = foreignExtAccess.try_emplace(nominal, extAccess);
+        if (!inserted)
+          it->second = std::max(it->second, extAccess);
+      }
+    }
+    for (const auto &[nominal, maxAccess] : foreignExtAccess) {
+      if (seen.insert(nominal).second)
+        countNonExportedAccess(maxAccess, Mod, counters);
+    }
+    for (const auto &pair : declFinder.valuesInExtensions)
+      recordNonExportedModuleDecl(pair.second, Mod, seen, counters);
+  }
 }
