@@ -173,3 +173,42 @@ bb1:
   end_apply %4 as $()
   return %9999 : $()
 }
+
+// A loop must not invalidate the variable.
+//
+// CHECK-LABEL: sil @testLoop : $@convention(thin) (@guaranteed Klass) -> () {
+// CHECK: bb0([[ARG:%.*]] :
+// CHECK:   debug_value [moveable_value_debuginfo] [[ARG]]
+// CHECK:   br [[BB_HEADER:bb[0-9]+]]
+//
+// CHECK: [[BB_HEADER]]:
+// CHECK-NEXT:   cond_br undef, [[BB_BODY:bb[0-9]+]], [[BB_EXIT:bb[0-9]+]]
+//
+// CHECK: [[BB_BODY]]:
+// CHECK-NEXT:   br [[BB_HEADER]]
+//
+// CHECK: [[BB_EXIT]]:
+// CHECK:   begin_apply
+// CHECK-NEXT:   debug_value [moveable_value_debuginfo] [[ARG]]
+// CHECK:   end_apply
+// CHECK-NEXT:   debug_value [moveable_value_debuginfo] [[ARG]]
+// CHECK-NOT: undef : $Klass
+// CHECK: } // end sil function 'testLoop'
+sil @testLoop : $@convention(thin) (@guaranteed Klass) -> () {
+bb0(%0 : $Klass):
+  debug_value [moveable_value_debuginfo] %0 : $Klass, let, name "arg"
+  br bb1
+
+bb1:
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb1
+
+bb3:
+  %f = function_ref @yieldOnceCoroutine : $@yield_once @convention(method) (@guaranteed Klass) -> @yields @inout Int64
+  (%3, %4) = begin_apply %f(%0) : $@yield_once @convention(method) (@guaranteed Klass) -> @yields @inout Int64
+  end_apply %4 as $()
+  %9999 = tuple()
+  return %9999 : $()
+}
