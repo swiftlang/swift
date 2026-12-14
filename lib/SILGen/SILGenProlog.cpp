@@ -522,9 +522,10 @@ public:
           return true;
       }
 
-      // If SIL opaque values are disabled, we always need a temporary to
-      // reconstitute an address-only tuple.
-      if (SGF.silConv.useLoweredAddresses())
+      // Reconstitute an indirect address-only tuple in a temporary: under
+      // opaque values, an element containing a pack arrives as an address.
+      if (SGF.silConv.isTypeIndirectForIndirectParamConvention(
+              substTL.getLoweredType().getASTType()))
         return true;
 
       // Otherwise, we don't need a temporary.
