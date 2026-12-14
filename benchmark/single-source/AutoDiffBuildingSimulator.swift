@@ -17,16 +17,16 @@ import _Differentiation
 
 public let benchmarks = [
   BenchmarkInfo(
-    name: "AutoDiffBuildingSimulator.Normal",
-    runFunction: { run_AutoDiffBuildingSimulatorNormal(n: 10 * $0) },
+    name: "AutoDiff.BuildingSimulator.Normal",
+    runFunction: { run_AutoDiffBuildingSimulatorNormal(n: 150 * $0) },
     tags: [.regression, .differentiation]),
   BenchmarkInfo(
-    name: "AutoDiffBuildingSimulator.Forward",
-    runFunction: run_AutoDiffBuildingSimulatorForward,
+    name: "AutoDiff.BuildingSimulator.Forward",
+    runFunction: { run_AutoDiffBuildingSimulatorForward(n: 10 * $0) },
     tags: [.regression, .differentiation]),
   BenchmarkInfo(
-    name: "AutoDiffBuildingSimulator.Forward+Reverse",
-    runFunction: run_AutoDiffBuildingSimulatorForwardReverse,
+    name: "AutoDiff.BuildingSimulator.FullDeriv",
+    runFunction: { run_AutoDiffBuildingSimulatorForwardReverse(n: 10 * $0) },
     tags: [.regression, .differentiation])
 ]
 
