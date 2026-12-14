@@ -574,6 +574,68 @@ static void diagnoseRemovedDecl(const SDKNodeDecl *D) {
   D->emitDiag(SourceLoc(), diag::removed_decl, false);
 }
 
+/// The USR of a standard library protocol whose name has \p NameLength
+/// characters: "s:s", the length of the name, the name, and "P".
+template <size_t NameLength>
+class StdlibProtocolUsr {
+  static constexpr size_t countDigits(size_t N) {
+    return N < 10 ? 1 : 1 + countDigits(N / 10);
+  }
+  static constexpr size_t Length = 3 + countDigits(NameLength) + NameLength + 1;
+  char Chars[Length] = {};
+
+public:
+  constexpr StdlibProtocolUsr(const char *Name) {
+    size_t I = 0;
+    for (char C : {'s', ':', 's'})
+      Chars[I++] = C;
+    for (size_t Power = 1, Digits = countDigits(NameLength); Digits > 0;
+         --Digits, Power *= 10)
+      Chars[I + Digits - 1] = '0' + (NameLength / Power) % 10;
+    I += countDigits(NameLength);
+    for (size_t J = 0; J < NameLength; ++J)
+      Chars[I++] = Name[J];
+    Chars[I] = 'P';
+  }
+
+  constexpr operator StringRef() const { return StringRef(Chars, Length); }
+};
+
+/// Returns the USR of the standard library protocol named \p Name.
+template <size_t N>
+static constexpr StdlibProtocolUsr<N - 1>
+getStdlibProtocolUsr(const char (&Name)[N]) {
+  return StdlibProtocolUsr<N - 1>(Name);
+}
+
+#define INVERTIBLE_PROTOCOL(Name, Bit)                                         \
+  static constexpr auto Name##Usr = getStdlibProtocolUsr(#Name);
+#include "swift/ABI/InvertibleProtocols.def"
+static constexpr auto SendableUsr = getStdlibProtocolUsr("Sendable");
+static constexpr auto SendableMetatypeUsr =
+    getStdlibProtocolUsr("SendableMetatype");
+
+/// If \p Usr names a standard library protocol that the compiler makes
+/// protocols inherit implicitly, returns the USR of the protocol that stands
+/// for its group. Otherwise, returns an empty string.
+///
+/// The implicitly inherited protocols are the invertible protocols, which every
+/// protocol inherits unless it suppresses them, and `SendableMetatype`, which
+/// `Sendable` implies. `Copyable` and `Escapable` form one group, because the
+/// same compiler release introduced them, and a baseline that lists either one
+/// has no reason to omit the other.
+static StringRef getImplicitProtocolGroup(StringRef Usr) {
+  if (Usr == EscapableUsr)
+    return CopyableUsr;
+#define INVERTIBLE_PROTOCOL(Name, Bit)                                         \
+  if (Usr == Name##Usr)                                                        \
+    return Name##Usr;
+#include "swift/ABI/InvertibleProtocols.def"
+  if (Usr == SendableMetatypeUsr)
+    return SendableMetatypeUsr;
+  return StringRef();
+}
+
 // This is first pass on two given SDKNode trees. This pass removes the common part
 // of two versions of SDK, leaving only the changed part.
 class PrunePass : public MatchedNodeListener, public SDKTreeDiffPass {
@@ -595,6 +657,49 @@ class PrunePass : public MatchedNodeListener, public SDKTreeDiffPass {
   SDKNodeRoot *LeftRoot;
   SDKNodeRoot *RightRoot;
   bool DebugMapping;
+
+  /// The groups of the implicitly inherited protocols that some conformance in
+  /// the baseline names.
+  llvm::StringSet<> BaselineImplicitProtocolGroups;
+
+  void collectBaselineImplicitProtocolGroups() {
+    struct ConformanceCollector : public SDKNodeVisitor {
+      llvm::StringSet<> &Groups;
+      ConformanceCollector(llvm::StringSet<> &Groups) : Groups(Groups) {}
+      void visit(NodePtr Node) override {
+        if (const auto *TD = dyn_cast<SDKNodeDeclType>(Node))
+          for (auto *C : TD->getConformances()) {
+            auto Group =
+                getImplicitProtocolGroup(cast<SDKNodeConformance>(C)->getUsr());
+            if (!Group.empty())
+              Groups.insert(Group);
+          }
+      }
+    };
+    BaselineImplicitProtocolGroups.clear();
+    ConformanceCollector Collector(BaselineImplicitProtocolGroups);
+    SDKNode::preorderVisit(LeftRoot, Collector);
+  }
+
+  /// Whether \p Conf, an inherited protocol that a protocol added, is one that
+  /// the compiler supplies implicitly and that no conformance in the baseline
+  /// names, together with the rest of its group.
+  bool isImplicitProtocolUnlistedInBaseline(SDKNodeConformance *Conf) const {
+    auto Group = getImplicitProtocolGroup(Conf->getUsr());
+    if (Group.empty())
+      return false;
+
+    // A protocol that inherits `SendableMetatype` without `Sendable` inherits
+    // it explicitly.
+    if (Conf->getUsr() == SendableMetatypeUsr) {
+      const auto *TD = Conf->getNominalTypeDecl();
+      if (llvm::none_of(TD->getConformances(), [](const SDKNode *C) {
+            return cast<SDKNodeConformance>(C)->getUsr() == SendableUsr;
+          }))
+        return false;
+    }
+    return !BaselineImplicitProtocolGroups.contains(Group);
+  }
 
   static void printSpaces(llvm::raw_ostream &OS, SDKNode *N) {
     assert(N);
@@ -737,7 +842,13 @@ public:
       if (auto *Conf = dyn_cast<SDKNodeConformance>(Right)) {
         auto *TD = Conf->getNominalTypeDecl();
         if (TD->isProtocol()) {
-          TD->emitDiag(TD->getLoc(), diag::conformance_added, Conf->getName());
+          // A baseline that doesn't list an implicitly inherited protocol
+          // anywhere gives no evidence that a protocol suppressed it, for
+          // example because the compiler that generated the baseline predates
+          // the protocol. Don't report it as added.
+          if (!isImplicitProtocolUnlistedInBaseline(Conf))
+            TD->emitDiag(TD->getLoc(), diag::conformance_added,
+                         Conf->getName());
         } else {
           // Adding conformance to an existing type can be ABI breaking.
           if (Ctx.checkingABI() &&
@@ -884,6 +995,8 @@ public:
   void pass(NodePtr Left, NodePtr Right) override {
     LeftRoot = Left->getAs<SDKNodeRoot>();
     RightRoot = Right->getAs<SDKNodeRoot>();
+    // Collect before matching removes the decls that didn't change.
+    collectBaselineImplicitProtocolGroups();
     foundMatch(Left, Right, NodeMatchReason::Root);
   }
 };
