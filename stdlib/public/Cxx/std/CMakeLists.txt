@@ -107,11 +107,16 @@ if(SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB AND TARGET embedded-libraries)
   set(embedded_cxxstdlib_mod_regex)
   set(embedded_cxxstdlib_flags)
   set(embedded_cxxstdlib_depends embedded-cxx cxxshim-embedded CxxStdlib-apinotes)
+  if(swift_cxxstdlib_dependencies)
+    list(APPEND embedded_cxxstdlib_depends embedded-builtin_float)
+  endif()
   if(SWIFT_HOST_VARIANT STREQUAL "macosx")
     set(embedded_cxxstdlib_mod_regex "-apple-macos$")
     # The embedded macOS triples have no SDK of their own; use the macOS SDK
-    # to find libc++.
-    list(APPEND embedded_cxxstdlib_flags -sdk "${SWIFT_SDK_OSX_PATH}")
+    # to find libc++. Its Swift overlays are never embedded modules, and
+    # Embedded Swift can't rebuild them from their interfaces, so keep them
+    # off the search path to import the underlying Clang modules directly.
+    list(APPEND embedded_cxxstdlib_flags -sdk "${SWIFT_SDK_OSX_PATH}" -nostdlibimport)
   elseif(SWIFT_HOST_VARIANT STREQUAL "linux")
     set(embedded_cxxstdlib_mod_regex "-linux-gnu$")
     list(APPEND embedded_cxxstdlib_depends libstdcxx-embedded)
