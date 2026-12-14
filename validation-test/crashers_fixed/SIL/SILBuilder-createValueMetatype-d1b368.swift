@@ -1,5 +1,5 @@
 // {"extraArgs":["-O"],"kind":"emit-sil","signature":"swift::SILBuilder::createValueMetatype(swift::SILLocation, swift::SILType, swift::SILValue)","signatureAssert":"Assertion failed: (Base->getType().isLoweringOf( getTypeExpansionContext(), getModule(), MetatypeTy.castTo<MetatypeType>().getInstanceType()) && \"value_metatype result must be formal metatype of the lowered operand \" \"type\"), function createValueMetatype","signatureNext":"SILCloner::visitValueMetatypeInst"}
-// RUN: not --crash %target-swift-frontend -emit-sil -O %s
+// RUN: %target-swift-frontend -emit-sil -O %s
 protocol e {
   static var f: String {
     get

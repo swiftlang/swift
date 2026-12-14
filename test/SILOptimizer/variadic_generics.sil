@@ -627,3 +627,84 @@ bb0:
   %result = tuple ()
   return %result
 }
+
+// Pack element archetypes whose substitution is an opaque result type.
+//
+// The associated type `OpaqueProducer.H` is an opaque result type whose
+// underlying type is `ConcreteHandle`. Lowered types in these functions (e.g.
+// the tuple of handles) use the underlying type, while pack element archetypes
+// opened at a pack containing `OpaqueProducer` substitute to the opaque type.
+
+protocol Handle {
+  func invalidate()
+}
+
+protocol Producer {
+  associatedtype H : Handle
+  func make() -> H
+}
+
+struct ConcreteHandle : Handle {
+  func invalidate()
+}
+
+struct OpaqueProducer : Producer {
+  func make() -> some Handle { return ConcreteHandle() }
+}
+
+struct ConcreteProducer : Producer {
+  func make() -> ConcreteHandle
+}
+
+// Eliminating the element archetype must look through the opaque result type,
+// so that the cloned instructions agree with the lowered tuple element type.
+
+// CHECK-LABEL: sil [ossa] @eliminate_opaque_element : $@convention(thin) (@in_guaranteed (ConcreteHandle, ConcreteHandle)) -> () {
+// CHECK-NOT:     open_pack_element
+// CHECK:         [[INDEX:%.*]] = scalar_pack_index 0 of $Pack{ConcreteHandle, ConcreteHandle}
+// CHECK:         [[ELEMENT:%.*]] = tuple_pack_element_addr [[INDEX]] of %0 : $*(ConcreteHandle, ConcreteHandle) as $*ConcreteHandle
+// CHECK:         [[STACK:%.*]] = alloc_stack $ConcreteHandle
+// CHECK:         copy_addr [[ELEMENT]] to [init] [[STACK]] : $*ConcreteHandle
+// CHECK:         [[METHOD:%.*]] = witness_method $ConcreteHandle, #Handle.invalidate
+// CHECK:         apply [[METHOD]]<ConcreteHandle>([[STACK]])
+// CHECK-NOT:     @_opaqueReturnTypeOf
+// CHECK-LABEL: } // end sil function 'eliminate_opaque_element'
+sil [ossa] @eliminate_opaque_element : $@convention(thin) (@in_guaranteed (ConcreteHandle, ConcreteHandle)) -> () {
+bb0(%0 : $*(ConcreteHandle, ConcreteHandle)):
+  %1 = integer_literal $Builtin.Word, 0
+  %2 = dynamic_pack_index %1 of $Pack{ConcreteHandle, ConcreteHandle}
+  %3 = open_pack_element %2 of <each P where repeat each P : Producer> at <Pack{OpaqueProducer, OpaqueProducer}>, shape $each P, id 23
+  %4 = tuple_pack_element_addr %2 of %0 : $*(ConcreteHandle, ConcreteHandle) as $*@pack_element(23) (each P).H
+  %5 = alloc_stack $@pack_element(23) (each P).H
+  copy_addr %4 to [init] %5 : $*@pack_element(23) (each P).H
+  %7 = witness_method $@pack_element(23) (each P).H, #Handle.invalidate, %3 : $Builtin.SILToken : $@convention(witness_method: Handle) <τ_0_0 where τ_0_0 : Handle> (@in_guaranteed τ_0_0) -> ()
+  %8 = apply %7<@pack_element(23) (each P).H>(%5) : $@convention(witness_method: Handle) <τ_0_0 where τ_0_0 : Handle> (@in_guaranteed τ_0_0) -> ()
+  destroy_addr %5 : $*@pack_element(23) (each P).H
+  dealloc_stack %5 : $*@pack_element(23) (each P).H
+  %11 = tuple ()
+  return %11 : $()
+}
+
+// The element archetype can't be eliminated here: the pack is heterogeneous and
+// the index is dynamic. The verifier's lanewise check of the element type
+// against the lowered tuple must look through the opaque result type.
+
+// CHECK-LABEL: sil [ossa] @keep_opaque_element : $@convention(thin) (@in_guaranteed (ConcreteHandle, ConcreteHandle), Builtin.Word) -> () {
+// CHECK:         [[INDEX:%.*]] = dynamic_pack_index %1 of $Pack{ConcreteHandle, ConcreteHandle}
+// CHECK:         open_pack_element [[INDEX]] of <each P where repeat each P : Producer> at <Pack{OpaqueProducer, ConcreteProducer}>, shape $each P, id [[UUID:[0-9]+]]
+// CHECK:         tuple_pack_element_addr [[INDEX]] of %0 : $*(ConcreteHandle, ConcreteHandle) as $*@pack_element([[UUID]]) (each P).H
+// CHECK-LABEL: } // end sil function 'keep_opaque_element'
+sil [ossa] @keep_opaque_element : $@convention(thin) (@in_guaranteed (ConcreteHandle, ConcreteHandle), Builtin.Word) -> () {
+bb0(%0 : $*(ConcreteHandle, ConcreteHandle), %1 : $Builtin.Word):
+  %2 = dynamic_pack_index %1 of $Pack{ConcreteHandle, ConcreteHandle}
+  %3 = open_pack_element %2 of <each P where repeat each P : Producer> at <Pack{OpaqueProducer, ConcreteProducer}>, shape $each P, id 24
+  %4 = tuple_pack_element_addr %2 of %0 : $*(ConcreteHandle, ConcreteHandle) as $*@pack_element(24) (each P).H
+  %5 = alloc_stack $@pack_element(24) (each P).H
+  copy_addr %4 to [init] %5 : $*@pack_element(24) (each P).H
+  %7 = witness_method $@pack_element(24) (each P).H, #Handle.invalidate, %3 : $Builtin.SILToken : $@convention(witness_method: Handle) <τ_0_0 where τ_0_0 : Handle> (@in_guaranteed τ_0_0) -> ()
+  %8 = apply %7<@pack_element(24) (each P).H>(%5) : $@convention(witness_method: Handle) <τ_0_0 where τ_0_0 : Handle> (@in_guaranteed τ_0_0) -> ()
+  destroy_addr %5 : $*@pack_element(24) (each P).H
+  dealloc_stack %5 : $*@pack_element(24) (each P).H
+  %11 = tuple ()
+  return %11 : $()
+}
