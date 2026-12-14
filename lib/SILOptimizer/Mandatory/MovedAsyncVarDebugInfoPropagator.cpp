@@ -655,6 +655,11 @@ void DebugInfoPropagator::performGlobalDataflow() {
         }
       }
 
+      // If no predecessor has been visited yet, skip this iteration. This
+      // block will be added to the worklist when its predecessor is visited.
+      if (!visitedFirstPred && !block->pred_empty())
+        continue;
+
       // Now we have our input set for the top of our block. Copy it into
       // tmpData and then prepare to update it based off of the gen state of
       // the block.
