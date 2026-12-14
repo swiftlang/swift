@@ -1598,6 +1598,44 @@ bb3:
   return %4 : $Klass
 }
 
+// A lifetime border is located at an `end_borrow` of the `load_borrow`, because the instruction
+// before it reads the memory. The `load_borrow` is not fully contained in the liverange and
+// therefore the `load [take]` cannot be optimized.
+// CHECK-LABEL: @load_take_with_lifetime_border_at_end_borrow :
+// CHECK:         store %0 to [init] [[S:%.*]] : $*Klass
+// CHECK-NEXT:    [[LB:%.*]] = load_borrow [[S]]
+// CHECK:       bb1:
+// CHECK:         apply
+// CHECK-NEXT:    end_borrow [[LB]]
+// CHECK:       bb2:
+// CHECK-NEXT:    end_borrow [[LB]]
+// CHECK:       bb3:
+// CHECK-NEXT:    [[L:%.*]] = load [take] [[S]]
+// CHECK:         return [[L]]
+// CHECK:       } // end sil function 'load_take_with_lifetime_border_at_end_borrow'
+sil [ossa] @load_take_with_lifetime_border_at_end_borrow : $@convention(thin) (@owned Klass, Builtin.Int1) -> @owned Klass {
+bb0(%0 : @owned $Klass, %1 : $Builtin.Int1):
+  %2 = alloc_stack $Klass
+  store %0 to [init] %2 : $*Klass
+  %3 = load_borrow %2 : $*Klass
+  cond_br %1, bb1, bb2
+
+bb1:
+  %5 = function_ref @test_rle_in_guaranteed_callee : $@convention(thin) (@in_guaranteed Klass) -> ()
+  %6 = apply %5(%2) : $@convention(thin) (@in_guaranteed Klass) -> ()
+  end_borrow %3 : $Klass
+  br bb3
+
+bb2:
+  end_borrow %3 : $Klass
+  br bb3
+
+bb3:
+  %10 = load [take] %2 : $*Klass
+  dealloc_stack %2 : $*Klass
+  return %10 : $Klass
+}
+
 // With multiple available values the contained `load_borrow` borrows the phi which the
 // SSA updater creates for the available values.
 // CHECK-LABEL: @load_take_with_contained_load_borrow_multiple_available_values :

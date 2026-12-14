@@ -1205,7 +1205,7 @@ private struct Liverange {
     defer { scope.deinitialize() }
     scope.insert(contentsOf: loadBorrow.uses.endingLifetime.users)
 
-    return availableValues.allSatisfy { !scope.contains($0.instruction) }
+    return availableValues.allSatisfy { !scope.inclusiveRangeContains($0.instruction) }
   }
 
   private enum Result {
