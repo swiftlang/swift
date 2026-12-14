@@ -199,10 +199,10 @@ struct OneField {
 };
 
 template <typename F, typename S>
-struct SWIFT_COPYABLE_IF(F, S) NoFields {};
+struct SWIFT_COPYABLE_IF(F, S) CopyableIfBoth {};
 
 struct FieldDependsOnMe { // used to trigger a request cycle
-  OneField<NoFields<FieldDependsOnMe, NonCopyable>> field;
+  OneField<CopyableIfBoth<FieldDependsOnMe, NonCopyable>> field;
 };
 
 struct HasConstSubscript {
@@ -221,6 +221,19 @@ struct MY_COPYABLE_IF("T") EmptyMyCopyableIf {};
 // no warning expected
 // 'T' used to be ignored here
 using EmptyMyCopyableIfWithInt = EmptyMyCopyableIf<int>;
+
+// expected-error@+2 {{template parameter 'N' expected to be a type parameter}}
+template <int N>
+struct SWIFT_COPYABLE_IF(N) MalformedCopyableIf {};
+static_assert(sizeof(MalformedCopyableIf<0>) == 1, "");
+
+// NonCopyable is visited first and settles that this is ~Copyable before
+// MalformedCopyableIf<0> is reached, which must still be diagnosed.
+CopyableIfBoth<MalformedCopyableIf<0>, NonCopyable> r1();
+
+// Both reach MalformedCopyableIf<0>, which must be diagnosed only once.
+CopyableIfBoth<MalformedCopyableIf<0>, int> r2(); // expected-note {{'r2()' has been explicitly marked unavailable here}}
+CopyableIfBoth<MalformedCopyableIf<0>, float> r3(); // expected-note {{'r3()' has been explicitly marked unavailable here}}
 
 //--- test.swift
 import Test
@@ -323,4 +336,10 @@ func useConstSubscript() {
 func useStructWithEmptyCopyableIf() {
   _ = EmptyCopyableIfWithInt()
   _ = EmptyMyCopyableIfWithInt()
+}
+
+func diagnoseMalformedCopyableIfArguments() {
+  takeCopyable(r1()) // expected-error {{global function 'takeCopyable' requires that 'CopyableIfBoth<MalformedCopyableIf<_CInt_0>, NonCopyable>' conform to 'Copyable'}}
+  _ = r2() // expected-error {{'r2()' is unavailable: return type is unavailable in Swift}}
+  _ = r3() // expected-error {{'r3()' is unavailable: return type is unavailable in Swift}}
 }
