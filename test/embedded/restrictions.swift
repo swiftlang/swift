@@ -1,6 +1,6 @@
 // RUN: %target-typecheck-verify-swift -Wwarning EmbeddedRestrictions -verify-additional-prefix nonembedded-
 // RUN: %target-typecheck-verify-swift -enable-experimental-feature Embedded -verify-additional-prefix embedded-
-// RUN: %target-swift-frontend -typecheck %s -suppress-warnings -enable-experimental-feature Embedded -DSUPPRESS_CASTS
+// RUN: %target-swift-frontend -typecheck %s -suppress-warnings -enable-experimental-feature Embedded -DSUPPRESS_CASTS -DSUPPRESS_KEYPATHS
 // REQUIRES: swift_feature_Embedded
 
 // ---------------------------------------------------------------------------
@@ -187,3 +187,66 @@ class HasDynamicMethod {
 
 @_dynamicReplacement(for: dynamicFunc()) // expected-warning{{global function 'replacementFunc()' cannot be a dynamic replacement in Embedded Swift; '@_dynamicReplacement' will be ignored}}{{1-42=}}
 func replacementFunc() { }
+
+// ---------------------------------------------------------------------------
+// Key paths to protocol members
+// ---------------------------------------------------------------------------
+
+protocol KeyPathProto {
+  var requirement: Int { get }
+}
+
+extension KeyPathProto {
+  var extensionMember: Int { requirement }
+}
+
+protocol KeyPathClassProto: AnyObject {
+  var requirement: Int { get }
+}
+
+struct KeyPathConformer: KeyPathProto {
+  var requirement: Int
+}
+
+struct HoldsExistential {
+  var p: any KeyPathProto
+}
+
+func takesFunction(_ fn: (any KeyPathProto) -> Int) { }
+
+func keyPathsToConcreteMembers<T: KeyPathProto>(_: T) {
+  // The conforming type's own members, and protocol extension members on a
+  // type parameter, are fine.
+  _ = \KeyPathConformer.requirement
+  _ = \KeyPathConformer.extensionMember
+  _ = \T.extensionMember
+  takesFunction { $0.requirement }
+}
+
+#if !SUPPRESS_KEYPATHS
+func keyPathsToProtocolMembers<T: KeyPathProto>(_: T) {
+  // expected-nonembedded-warning@+2{{cannot form a key path to protocol member 'requirement' in Embedded Swift}}
+  // expected-embedded-error@+1{{cannot form a key path to protocol member 'requirement' in Embedded Swift}}
+  _ = \(any KeyPathProto).requirement
+
+  // expected-nonembedded-warning@+2{{cannot form a key path to protocol member 'requirement' in Embedded Swift}}
+  // expected-embedded-error@+1{{cannot form a key path to protocol member 'requirement' in Embedded Swift}}
+  _ = \(any KeyPathClassProto).requirement
+
+  // expected-nonembedded-warning@+2{{cannot form a key path to protocol member 'requirement' in Embedded Swift}}
+  // expected-embedded-error@+1{{cannot form a key path to protocol member 'requirement' in Embedded Swift}}
+  _ = \T.requirement
+
+  // expected-nonembedded-warning@+2{{cannot form a key path to protocol member 'extensionMember' in Embedded Swift}}
+  // expected-embedded-error@+1{{cannot form a key path to protocol member 'extensionMember' in Embedded Swift}}
+  _ = \(any KeyPathProto).extensionMember
+
+  // expected-nonembedded-warning@+2{{cannot form a key path to protocol member 'requirement' in Embedded Swift}}
+  // expected-embedded-error@+1{{cannot form a key path to protocol member 'requirement' in Embedded Swift}}
+  _ = \HoldsExistential.p.requirement
+
+  // expected-nonembedded-warning@+2{{cannot form a key path to protocol member 'requirement' in Embedded Swift}}
+  // expected-embedded-error@+1{{cannot form a key path to protocol member 'requirement' in Embedded Swift}}
+  takesFunction(\.requirement)
+}
+#endif
