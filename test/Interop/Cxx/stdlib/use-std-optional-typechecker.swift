@@ -6,10 +6,11 @@ import CxxStdlib
 func takeCopyable<T: Copyable>(_ x: T) {} // expected-note* {{'where T: Copyable' is implicit here}}
 
 func takeCxxOptional<T: CxxOptional>(_ x: T) {
-  // The standard library may declare 'optional' in an inline namespace, so
-  // only match from 'optional' onwards.
-  // expected-note@-3 {{optional<HasDeletedCopyCtor>.Wrapped' (aka 'HasDeletedCopyCtor')}}
-  // expected-note@-4 {{'where T: Copyable' is implicit here}}
+  // The standard library may declare 'optional' in an inline namespace, e.g.
+  // 'std.__1.optional' with libc++, so the diagnostics in this file that
+  // mention it only match from 'optional' onwards.
+  // expected-note@-4 {{optional<HasDeletedCopyCtor>.Wrapped' (aka 'HasDeletedCopyCtor')}}
+  // expected-note@-5 {{'where T: Copyable' is implicit here}}
   _ = x.hasValue
 }
 
@@ -33,7 +34,7 @@ takeNonCopyableCxxOptional(nonNilOptNonCopyable)
 // By default, a generic 'CxxOptional' has a copyable 'Wrapped' type.
 takeCxxOptional(nonNilOptNonCopyable)
 // expected-error@-1 {{optional<HasDeletedCopyCtor>.Wrapped' (aka 'HasDeletedCopyCtor') conform to 'Copyable'}}
-// expected-error@-2 {{global function 'takeCxxOptional' requires that 'StdOptionalHasDeletedCopyCtor' (aka 'std.}}
+// expected-error@-2 {{optional<HasDeletedCopyCtor>') conform to 'Copyable'}}
 
 let _: StdOptionalHasDeletedCopyCtor = nil
 let _ = StdOptionalHasDeletedCopyCtor(HasDeletedCopyCtor(1))

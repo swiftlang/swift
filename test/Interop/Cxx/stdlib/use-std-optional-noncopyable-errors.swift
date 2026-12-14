@@ -10,4 +10,6 @@ import CxxStdlib
 let opt = getNonNilOptionalHasDeletedCopyCtor()
 
 _ = Optional(fromCxx: opt)
-// expected-error@-1 {{referencing initializer 'init(fromCxx:)' on 'Optional' requires that 'std.}}
+// The standard library may declare 'optional' in an inline namespace, e.g.
+// 'std.__1.optional' with libc++, so only match from 'optional' onwards.
+// expected-error@-3 {{optional<HasDeletedCopyCtor>.Wrapped' (aka 'HasDeletedCopyCtor') conform to 'Copyable'}}

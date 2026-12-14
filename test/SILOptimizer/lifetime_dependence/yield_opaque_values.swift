@@ -1,9 +1,9 @@
-// RUN: %target-swift-frontend -emit-sil %s -o /dev/null \
+// RUN: %target-swift-frontend -emit-sil %s -o /dev/null -verify \
 // RUN:   -enable-sil-opaque-values \
 // RUN:   -sil-verify-all \
 // RUN:   -enable-experimental-feature Lifetimes
 
-// RUN: %target-swift-frontend -emit-sil %s -o /dev/null \
+// RUN: %target-swift-frontend -emit-sil %s -o /dev/null -verify \
 // RUN:   -enable-sil-opaque-values \
 // RUN:   -enable-library-evolution \
 // RUN:   -sil-verify-all \
@@ -27,7 +27,15 @@ public protocol P: ~Copyable, ~Escapable {
 extension P where Self: ~Copyable & ~Escapable, Wrapped: Copyable & ~Escapable {
   public var value: Wrapped {
     @_lifetime(borrow self)
+    // FIXME: This is accepted without opaque values. With them, 'self' is
+    // passed to the read coroutine as a 'load_borrow' of 'value_to_address
+    // self', which ends before the return, so the dependence of the yielded
+    // value on the coroutine is not extended to cover the return.
     get { pointee }
+    // expected-error@-1 {{lifetime-dependent value escapes its scope}}
+    // expected-note@-2 {{error in compiler-generated 'get'}}
+    // expected-note@-3 {{it depends on the lifetime of this parent value}}
+    // expected-note@-4 {{this use causes the lifetime-dependent value to escape}}
   }
 }
 
