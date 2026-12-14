@@ -3,6 +3,11 @@ module Addressable {
   requires cplusplus
 }
 
+module CImplementation {
+  header "c-implementation.h"
+  requires cplusplus
+}
+
 module ForeignReference {
   header "foreign-reference.h"
   requires cplusplus

@@ -2041,6 +2041,12 @@ void swift::attachSafeFFImplPeerMacroIfNeeded(Decl *decl) {
       !isa_and_nonnull<clang::FunctionDecl>(importedAFD->getClangDecl()))
     return;
 
+  // `@c` cannot implement a function with C++ language linkage; the
+  // ObjCImplementationChecker diagnoses that, so generate no entry point.
+  if (cast<clang::FunctionDecl>(importedAFD->getClangDecl())
+          ->getLanguageLinkage() == clang::CXXLanguageLinkage)
+    return;
+
   // A safe-interop result type is not yet supported: the inverse transform
   // emits no result conversion, so the generated C entry point would forward
   // to itself (infinite recursion). Diagnose and stop before attaching the
