@@ -12,17 +12,20 @@
 // rdar://194598590.
 // XFAIL: *
 
-// DEFINE: %{emit-module} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types
+// DEFINE: %{emit-module} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -print-zero-stats
 // DEFINE: %{to-yaml} = %swift-dependency-tool --to-yaml
 
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
+// RUN: mkdir -p %t/stats-testable %t/stats-nontestable
 
-// RUN: %{emit-module} -enable-testing -module-name Testable -o %t/Testable.swiftmodule %t/testable.swift
+// RUN: %{emit-module} -enable-testing -module-name Testable -o %t/Testable.swiftmodule -stats-output-dir %t/stats-testable %t/testable.swift
 // RUN: %{to-yaml} --input-filename=%t/Testable.swiftmodule --output-filename=%t/testable.yaml
+// RUN: %{python} %utils/process-stats-dir.py --set-csv-baseline %t/stats-testable.csv %t/stats-testable
 
-// RUN: %{emit-module} -module-name NonTestable -o %t/NonTestable.swiftmodule %t/non-testable.swift
+// RUN: %{emit-module} -module-name NonTestable -o %t/NonTestable.swiftmodule -stats-output-dir %t/stats-nontestable %t/non-testable.swift
 // RUN: %{to-yaml} --input-filename=%t/NonTestable.swiftmodule --output-filename=%t/non-testable.yaml
+// RUN: %{python} %utils/process-stats-dir.py --set-csv-baseline %t/stats-nontestable.csv %t/stats-nontestable
 
 // RUN: %FileCheck --check-prefix=KEEP-PUBLIC-INT %s < %t/testable.yaml
 // RUN: %FileCheck --check-prefix=KEEP-INTERNAL-FLOAT %s < %t/testable.yaml
@@ -31,6 +34,16 @@
 // RUN: %FileCheck --check-prefix=KEEP-USABLE-FROM-INLINE-UINT %s < %t/non-testable.yaml
 // RUN: %FileCheck --check-prefix=NO-PRIVATE-STRING %s < %t/testable.yaml
 // RUN: %FileCheck --check-prefix=NO-INTERNAL-BOOL %s < %t/non-testable.yaml
+// RUN: %FileCheck -input-file %t/stats-testable.csv --check-prefix=STATS-TESTABLE %s
+// RUN: %FileCheck -input-file %t/stats-nontestable.csv --check-prefix=STATS-NONTESTABLE %s
+
+// STATS-TESTABLE:    {{"AST.NumDepGraphNonExportedInternalModuleDecls"	0$}}
+// STATS-TESTABLE:    {{"AST.NumDepGraphNonExportedPrivateModuleDecls"	0$}}
+// STATS-TESTABLE:    {{"AST.NumDepGraphProvidedDecls"	8$}}
+
+// STATS-NONTESTABLE: {{"AST.NumDepGraphNonExportedInternalModuleDecls"	0$}}
+// STATS-NONTESTABLE: {{"AST.NumDepGraphNonExportedPrivateModuleDecls"	0$}}
+// STATS-NONTESTABLE: {{"AST.NumDepGraphProvidedDecls"	14$}}
 
 // `Si` is `Swift.Int`, `Sf` is `Swift.Float`, `SS` is `Swift.String`,
 // `Sb` is `Swift.Bool`, `Sd` is `Swift.Double`, `Su` is `Swift.UInt`.
