@@ -16,12 +16,13 @@ and runs the steps that do not depend on each other at the same time:
 - The package tests run in the background. The test suites of the compilers
   build what they need once, then check-swift runs while the other tests run
   in the background.
+- The installer builds in the background while the tests run.
 
-The SDKs build at a lower priority. The steps after Get-Dependencies log to
-<BinaryCache>\BuildMulti\<name>.log. This script prints the log of the step
-that it waits for as the step writes it, and the log of each background process
-in one piece once the process ended and that step is done, so that no log is
-split by another. When nothing was printed for a minute, it prints the last line
+The SDKs and the installer build at a lower priority. The steps after
+Get-Dependencies log to <BinaryCache>\BuildMulti\<name>.log. This script prints
+the log of the step that it waits for as the step writes it, and the log of
+each background process in one piece once the process ended and that step is
+done, so that no log is split by another. When nothing was printed for a minute, it prints the last line
 that the processes that it waits for logged. After a failure, it also prints the
 logs of the processes that it stops. At the end, after the summary, it prints
 the lines of the logs of the processes that failed that report their failures,
@@ -690,8 +691,10 @@ if ($Test -and -not $Toolchain -and -not $IsCrossCompiling) {
   Invoke-PrimaryBuildJob "FinishToolchain" FinishToolchain.ps1
 }
 
+# The installer does not change the image, so it builds while the tests run.
+$InstallerJobs = @()
 if ($Package) {
-  Invoke-PrimaryBuildJob "BuildInstaller" BuildInstaller.ps1 @{
+  $InstallerJobs += Start-BuildJob "BuildInstaller" BuildInstaller.ps1 -Priority BelowNormal @{
     WindowsSDKArchitectures = $SelectedWindowsSDKArchitectures;
     AndroidSDKArchitectures = $SelectedAndroidSDKArchitectures;
   }
@@ -699,6 +702,8 @@ if ($Package) {
   Write-Warning "The SBoM is only generated with the installer, with -Package."
 }
 
+$TestJobs = @()
+$SwiftTestJob = $null
 if ($Test -and -not $IsCrossCompiling) {
   $CompilerTests = @($Test | Where-Object { $_ -in "clang", "lld", "lldb", "lldb-swift", "llvm", "swift" })
   $PackageTests = @($Test | Where-Object { $_ -in "foundation", "swift-format", "sourcekit-lsp", "swiftpm", "llbuild" })
@@ -709,7 +714,6 @@ if ($Test -and -not $IsCrossCompiling) {
   # The package tests build in their own trees, with the toolchain of the image.
   # They run at the same priority as the tests of the compilers, as the tests of
   # SourceKit-LSP time out when they wait for processors.
-  $TestJobs = @()
   if ($PackageTests) {
     $TestJobs += Start-BuildJob "TestToolchain-Packages" TestToolchain.ps1 @{
       Test = $PackageTests;
@@ -736,7 +740,6 @@ if ($Test -and -not $IsCrossCompiling) {
   # check-swift, the longest suite, runs many tests at the same time, so it runs
   # at the lowest priority, as the background indexing of SourceKit-LSP does,
   # which its tests wait for.
-  $SwiftTestJob = $null
   if ($CompilerTests -contains "swift") {
     $SwiftTestJob = Start-BuildJob "TestToolchain-swift" TestToolchain.ps1 -Priority Idle @{
       Test = @("swift");
@@ -744,7 +747,6 @@ if ($Test -and -not $IsCrossCompiling) {
     }
     $TestJobs += $SwiftTestJob
   }
-  Wait-TestJobs $TestJobs $SwiftTestJob
 
   # TODO: restore Android Swift runtime tests against the new Runtimes/* layout.
   # The previous `Test-Runtime` reconfigured the in-tree stdlib build (built by
@@ -758,6 +760,13 @@ if ($Test -and -not $IsCrossCompiling) {
   if ($Test -contains "swift" -and $Android) {
     Write-Warning "Android Swift runtime tests are not currently wired up to the new SDK layout; skipping."
   }
+}
+
+# All the failures of the tests and of the installer are reported. The log of
+# the installer is printed as it is written when no test streams its log.
+if ($TestJobs -or $InstallerJobs) {
+  $Stream = if ($SwiftTestJob) { $SwiftTestJob } elseif (-not $TestJobs -and $InstallerJobs) { $InstallerJobs[0] } else { $null }
+  Wait-TestJobs ($TestJobs + $InstallerJobs) $Stream
 }
 
 } catch {
