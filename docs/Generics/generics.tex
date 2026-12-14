@@ -205,11 +205,23 @@
 \newenvironment{derivation}{\begin{gather*}}{\end{gather*}}
 
 % Generic environments in Archetypes
-
 \newenvironment{tightcenter}{%
 \setlength\topsep{2pt}%
 \setlength\parskip{0pt}\begin{center}%
 }{%
+\end{center}%
+}
+
+% Property map environment
+\newenvironment{propertymap}{%
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+\textbf{Term} & \textbf{Properties} \\
+\midrule%
+}{%
+\bottomrule
+\end{tabular}
 \end{center}%
 }
 
@@ -314,9 +326,8 @@
 \newcommand{\TU}{\SameReq{T}{U}}
 \newcommand{\TX}{\SameReq{T}{X}}
 
-\newcommand{\Tprime}{\texttt{T}'}
-\newcommand{\Xprime}{\texttt{X}'}
-\newcommand{\Cprime}{\texttt{C}'}
+\newcommand{\Xprime}{\tX_{\{\tSelf \mapsto \tT\}}}
+\newcommand{\Cprime}{\texttt{C}_{\{\tSelf \mapsto \tT\}}}
 
 % Derivation step definitions for induction proofs and Appendix B
 \newcommand{\GenericStepDef}{\ttgp{d}{i}\tag{\textsc{Generic}}}
@@ -551,6 +562,7 @@
 \newcommand{\AssocRule}[2]{\protosym{#1}\cdot\texttt{#2} \Eq \assocsym{#1}{#2}}
 
 \newcommand{\CRule}[1]{\diamond\, #1}
+\newcommand{\PRule}[1]{\circ\, #1}
 
 \newcommand{\AssocIntro}[2]{\protosym{#1}\cdot\texttt{#2}\Red\assocsym{#1}{#2}}
 \newcommand{\AssocIntroInv}[2]{\assocsym{#1}{#2}\Red\protosym{#1}\cdot\texttt{#2}}

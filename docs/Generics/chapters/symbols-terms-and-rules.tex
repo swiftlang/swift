@@ -201,7 +201,7 @@ Note that $\Rule\,\TU=(\Term(\tT),\,\Term(\tU))\in R$. The path is a single rewr
 
 A \IndexStep{Reflex}\textsc{Reflex} step derives a trivial same-type requirement from a valid type parameter:
 \[\ReflexStepDef\]
-We don't need the fact that $G\vdash\tT$ at all, because in a finitely-presented monoid, every word is already equivalent to itself via the \index{empty rewrite path}empty rewrite path, so we let $t := \Term(\tT)$, and we set:
+We don't need the fact that $G\vdash\tT$ at all, because in a finitely presented monoid, every word is already equivalent to itself via the \index{empty rewrite path}empty rewrite path, so we let $t := \Term(\tT)$, and we set:
 \[\Path \SameReq{T}{T} := 1_t\]
 
 \InductiveStep In each case, the ``$\mathsf{path}$'' of the conclusion is defined from the ``$\mathsf{path}$'' of the step's assumptions. For an \IndexStep{AssocConf}\textsc{AssocConf} step, the induction hypothesis gives us $p_1 := \Path\TP$, so $\Src(p_1)=\Term(\tT)\cdot\pP$ and $\Dst(p_1)=\Term(\tT)$:
@@ -807,17 +807,17 @@ We also mentioned the \verb|_NativeClass| layout constraint in \SecRef{sec:queri
 \end{ceqn}
 We're forming the symbol because we're translating an explicit or associated requirement into a rewrite rule, so we use the ``$\Term$'' or ``$\TermP{P}$'' mapping as appropriate to translate each type parameter appearing in our concrete type. (The next section will introduce \AlgRef{build term generic} and \AlgRef{build term protocol} used for this purpose, but for now, the definitions from the start of this chapter remain valid.) We then replace each type parameter with a ``phantom'' generic parameter \ttgp{0}{i}, where the \index{depth!substitution term}depth is always zero, and the \index{index}index~$i\in\NN$ is the index of the corresponding substitution term in the list.
 
-\begin{algorithm}[Build concrete type symbol]\label{concretesymbolcons}
+\begin{algorithm}[Build concrete type symbol]\label{alg:build concrete symbol}
 Receives an interface type~\tX\ as input, and optionally, a protocol~\tP. As output, returns a pattern type together with a list of substitution terms. Note that the type \tX\ must not itself be a type parameter.
 \begin{enumerate}
 \item (Initialize) Set $S\leftarrow\{\}$. Set $i\leftarrow 0$.
-\item (Recurse) Perform a pre-order walk over the tree structure of \tX\ and transform every type parameter~\tT\ that occurs in \tX\ as follows, to form a new type~\texttt{Y}:
+\item (Recurse) Perform a pre-order walk over the tree structure of \tX, and transform every type parameter~\tT\ that occurs in \tX\ as follows, to form a new type~\texttt{Y}:
 \begin{enumerate}
 \item (Record) If we're lowering a generic signature requirement, let $t := \Term(\tT)$. Otherwise, let $t := \TermP{P}(\tT)$. Set $S\leftarrow S + \{t\}$. (Thus, $S[i]=t$.)
 \item (Transform) Replace this occurrence of \tT\ with \ttgp{0}{i}.
 \item (Next) Set $i\leftarrow i + 1$. (Now, $|S|=i$.)
 \end{enumerate}
-\item Return the pattern type \texttt{Y}, and the array of substitution terms~$S$.
+\item Return the pattern type \tY, and the array of substitution terms~$S$.
 \end{enumerate}
 \end{algorithm}
 
@@ -833,8 +833,8 @@ We can then form the concrete type symbol $\concretesubstsym{Array<\rT>}{\rU\cdo
 If we have a \index{fully-concrete type}fully concrete type that does not contain type parameters, then our list of substitution terms will be empty. For example, the right-hand side of the superclass requirement $\ConfReq{Self}{NSObject}$ defines the symbol $\supersym{NSObject}$.
 \end{example}
 
-\begin{example}
-The pattern type output by \AlgRef{concretesymbolcons} satisfies certain conditions:
+\begin{definition}\label{def:pattern type}
+The pattern type output by \AlgRef{alg:build concrete symbol} satisfies the following conditions:
 \begin{enumerate}
 \item The pattern type itself cannot be a type parameter.
 \item The pattern type does not contain any dependent member types.
@@ -842,7 +842,7 @@ The pattern type output by \AlgRef{concretesymbolcons} satisfies certain conditi
 \item Every generic parameter type has a unique index.
 \item Indices are consecutive and start from zero.
 \end{enumerate}
-None of the following are valid pattern types:
+For example, none of the following are valid pattern types:
 \begin{gather*}
 \rT\\
 \texttt{Array<\rT.Element>}\\
@@ -850,7 +850,8 @@ None of the following are valid pattern types:
 \texttt{Dictionary<\rT,~\rT>}\\
 \texttt{(\rU) -> \rT}
 \end{gather*}
-\end{example}
+\end{definition}
+
 To compare a pair of superclass or concrete type symbols, we first compare their pattern types for canonical type equality, and then compare their substitution terms using the reduction order on terms, which we define in the next section. Note that this is a \index{partial order}partial order; symbols with distinct pattern types are \index{incomparable elements}incomparable.
 
 \begin{algorithm}[Concrete type reduction order]\label{concrete reduction order}
@@ -867,7 +868,7 @@ Takes two \IndexDefinition{superclass symbol!reduction order}superclass or \Inde
 
 While superclass and concrete type symbols may contain terms, those terms cannot themselves contain superclass and concrete type symbols, because terms corresponding to type parameters only contain generic parameter, name, protocol, and associated type symbols.
 
-\paragraph{Concrete conformance symbols.} The notation for a \index{concrete conformance symbol}concrete conformance symbol looks like a concrete type symbol, but it also stores a protocol declaration. We will see in \SecRef{sec:concrete conformances} that when a type parameter \tT\ is subject to the combination of a \index{conformance requirement!concrete conformance}conformance requirement $\TP$ and a concrete \index{same-type requirement!concrete conformance}same-type requirement $\TX$, we introduce a rewrite rule containing a concrete conformance symbol:
+\paragraph{Concrete conformance symbols.} The notation for a \index{concrete conformance symbol}concrete conformance symbol looks like a concrete type symbol, but it also stores a protocol declaration. We will see in \SecRef{sec:rqm type witnesses} that when a type parameter \tT\ is subject to the combination of a \index{conformance requirement!concrete conformance}conformance requirement $\TP$ and a concrete \index{same-type requirement!concrete conformance}same-type requirement $\TX$, we introduce a rewrite rule containing a concrete conformance symbol:
 \[\Term(\tT)\cdot\concreteconfsubstsym{X}{P}{\ldots} \Eq \Term(\tT)\]
 To compare two concrete conformance symbols, we first compare their protocol, then we compare their pattern type and substitution terms.
 \begin{algorithm}[Concrete conformance reduction order]\label{concrete conformance reduction order}
@@ -1086,8 +1087,8 @@ Takes a desugared requirement as input, and outputs a pair of terms.
 \begin{enumerate}
 \item For a \index{conformance requirement!in requirement machine}\textbf{conformance requirement} $\TP$, return the pair $(\Term(\tT)\cdot p,\,\Term(\tT))$ where~$p$ is the \index{protocol symbol}protocol symbol $\pP$.
 \item For a \index{layout requirement!in requirement machine}\textbf{layout requirement} $\TAnyObject$, return the pair $(\Term(\tT)\cdot p,\,\Term(\tT))$ where~$p$ is the \index{layout symbol}layout symbol $\layoutsym{AnyObject}$.
-\item For a \index{superclass requirement!in requirement machine}\textbf{superclass requirement} $\TC$, return the pair $(\Term(\tT)\cdot p,\,\Term(\tT))$ where~$p$ is the \index{superclass symbol}superclass symbol obtained by applying \AlgRef{concretesymbolcons} to \tC.
-\item For a \index{same-type requirement!in requirement machine}\textbf{same-type requirement} $\TX$ with \tX\ a \textbf{concrete type}, return the pair $(\Term(\tT)\cdot p,\,\Term(\tT))$ where~$p$ is the \index{concrete type symbol}concrete type symbol obtained by applying \AlgRef{concretesymbolcons} to \tX.
+\item For a \index{superclass requirement!in requirement machine}\textbf{superclass requirement} $\TC$, return the pair $(\Term(\tT)\cdot p,\,\Term(\tT))$ where~$p$ is the \index{superclass symbol}superclass symbol obtained by applying \AlgRef{alg:build concrete symbol} to \tC.
+\item For a \index{same-type requirement!in requirement machine}\textbf{same-type requirement} $\TX$ with \tX\ a \textbf{concrete type}, return the pair $(\Term(\tT)\cdot p,\,\Term(\tT))$ where~$p$ is the \index{concrete type symbol}concrete type symbol obtained by applying \AlgRef{alg:build concrete symbol} to \tX.
 \item For a \textbf{same-type requirement} $\TU$ with \tU\ a \textbf{type parameter}, return the pair $(\Term(\tT),\,\Term(\tU))$.
 \end{enumerate}
 \end{algorithm}
@@ -1118,8 +1119,8 @@ Takes a desugared requirement and a protocol declaration~\tP\ as input, and outp
 \begin{enumerate}
 \item For an \index{conformance requirement!in requirement machine}\textbf{associated conformance requirement} $\AssocConfReq{Self.U}{Q}{P}$, return the pair $(\TermP{P}(\SelfU)\cdot p,\,\TermP{P}(\SelfU))$ where $p$ is the protocol symbol $\pQ$.
 \item For an \index{layout requirement!in requirement machine}\textbf{associated layout requirement} $\AssocConfReq{Self.U}{AnyObject}{P}$, return the pair $(\TermP{P}(\SelfU)\cdot p,\,\TermP{P}(\SelfU))$ where $p$ is the symbol $\layoutsym{AnyObject}$.
-\item For an \index{superclass requirement!in requirement machine}\textbf{associated superclass requirement} $\AssocConfReq{Self.U}{C}{P}$, return the pair of $(\TermP{P}(\SelfU)\cdot p,\,\TermP{P}(\SelfU))$ where $p$ is the superclass symbol obtained by applying \AlgRef{concretesymbolcons} to \tC.
-\item For an \index{same-type requirement!in requirement machine}\textbf{associated same-type requirement} $\AssocSameReq{Self.U}{X}{P}$ with \tX\ a \textbf{concrete type}, return the pair $(\TermP{P}(\SelfU)\cdot p,\,\TermP{P}(\SelfU))$ where $p$ is the concrete type symbol obtained by applying \AlgRef{concretesymbolcons} to \tX.
+\item For an \index{superclass requirement!in requirement machine}\textbf{associated superclass requirement} $\AssocConfReq{Self.U}{C}{P}$, return the pair of $(\TermP{P}(\SelfU)\cdot p,\,\TermP{P}(\SelfU))$ where $p$ is the superclass symbol obtained by applying \AlgRef{alg:build concrete symbol} to \tC.
+\item For an \index{same-type requirement!in requirement machine}\textbf{associated same-type requirement} $\AssocSameReq{Self.U}{X}{P}$ with \tX\ a \textbf{concrete type}, return the pair $(\TermP{P}(\SelfU)\cdot p,\,\TermP{P}(\SelfU))$ where $p$ is the concrete type symbol obtained by applying \AlgRef{alg:build concrete symbol} to \tX.
 \item For an \textbf{associated same-type requirement} $\AssocSameReq{Self.U}{Self.V}{P}$ with \texttt{Self.V} a \textbf{type parameter}, return the pair $(\TermP{P}(\SelfU),\, \TermP{P}(\texttt{Self.V}))$.
 \end{enumerate}
 \end{algorithm}
@@ -1282,7 +1283,7 @@ Takes a protocol \tP, and a type alias declaration \nA, understood to be a membe
 
 \item If this is a \index{protocol machine}\textbf{protocol machine}, we already have a \index{requirement signature}requirement signature for the protocol. Look up the underlying type for~\nA\ in the protocol's requirement signature.
 \end{itemize}
-\item If the underlying type of \nA\ is some concrete type \tX, use \AlgRef{concretesymbolcons} to build a concrete type symbol, and return this pair representing a property rule:
+\item If the underlying type of \nA\ is some concrete type \tX, use \AlgRef{alg:build concrete symbol} to build a concrete type symbol, and return this pair representing a property rule:
 \[(\pP \cdot \nA \cdot \concretesubstsym{X}{\ldots},\, \pP \cdot \nA)\]
 \item If the underlying type of \nA\ is some other type parameter \SelfU, use \AlgRef{build term protocol} to translate it into a term, and return this pair representing a same-type rule:
 \[(\pP \cdot \nA,\, \TermP{P}(\SelfU))\]
@@ -1673,7 +1674,7 @@ See also \SecRef{src:basic operation}.
 \begin{itemize}
 \item \texttt{compareProtocols()} implements \AlgRef{protocol reduction order}.
 \item \texttt{getGenericParamIndex()} takes a \texttt{Type} that must be a \texttt{GenericTypeParamType} with depth 0, and returns its index. This is a very specific operation, but it comes up frequently when working with the pattern type of a superclass, concrete type, or concrete conformance symbol.
-\item \texttt{getSubstitutionSchemaFromType()} takes an arbitrary concrete \texttt{Type} and builds the pattern type and substitution terms, used when forming a concrete type, superclass, or concrete conformance symbol. This implements \AlgRef{concretesymbolcons}.
+\item \texttt{getSubstitutionSchemaFromType()} takes an arbitrary concrete \texttt{Type} and builds the pattern type and substitution terms, used when forming a concrete type, superclass, or concrete conformance symbol. This implements \AlgRef{alg:build concrete symbol}.
 \end{itemize}
 
 \subsection*{Terms}

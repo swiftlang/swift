@@ -51,12 +51,11 @@ The book makes use of internal hyperlinks so it is best to use PDF reader with s
 
 The font size and link targets are probably too small for a smartphone display, so I recommend using something bigger.
 
-## Current Status
+## Current status
 
 This is a work in progress. The following chapters are unfinished:
 
 - Part III:
-  - The Property Map
   - Minimization
 
 ## Citing the book

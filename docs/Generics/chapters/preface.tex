@@ -7,7 +7,7 @@
 % Emit this before the first citation to customize bibliography
 \bstctlcite{IEEEexample:BSTcontrol}
 
-\lettrine{T}{his is a book} about the implementation of generic programming---also known as parametric polymorphism---in the \index{Swift}Swift compiler. You won't learn how to \emph{write} generic code in Swift here; the best reference for that is, of course, the official language guide \cite{tspl}. Rather, this book is intended for Swift compiler developers who interact with the generics implementation, other language designers who wish to understand how Swift evolved, Swift programmers curious to peek under the hood, and last but not least, mathematicians interested in a practical application of finitely-presented monoids and finite complete rewriting systems.
+\lettrine{T}{his is a book} about the implementation of generic programming---also known as parametric polymorphism---in the \index{Swift}Swift compiler. You won't learn how to \emph{write} generic code in Swift here; the best reference for that is, of course, the official language guide \cite{tspl}. Rather, this book is intended for Swift compiler developers who interact with the generics implementation, other language designers who wish to understand how Swift evolved, Swift programmers curious to peek under the hood, and last but not least, mathematicians interested in a practical application of finitely presented monoids and finite complete rewriting systems.
 
 From the compiler developer's point of view, the \emph{user} is the developer writing the code being compiled. The declarations, types, statements, and expressions that make up the user's program become \emph{data structures} the compiler must then analyze and manipulate. I assume some basic familiarity with these concepts. If you want to learn about compiler construction first, I recommend \cite{muchnick1997advanced,cooper2004engineering,appel,incrementalracket,craftinginterpreter}.
 
@@ -44,13 +44,13 @@ The next three chapters focus on the \emph{semantic objects} of Swift generics:
 \item \ChapRef{chap:existential types} describes \emph{existential types}, which provide another kind of abstraction for situations where the concrete type stored within a value can vary dynamically. As with opaque result types, existential types are implemented by re-assembling the same fundamental abstractions of the generics system in a new way.
 \end{itemize}
 
-\PartRef{part:rqm} is devoted to the Requirement Machine, a \emph{decision procedure} for the generic signature queries from \ChapRef{chap:generic signatures} and requirement minimization from \ChapRef{chap:building generic signatures}. The main result is that, once recursive conformances are permitted, generic signature queries and requirement minimization become questions about \emph{finitely-presented monoids}:
+\PartRef{part:rqm} is devoted to the Requirement Machine, a \emph{decision procedure} for the generic signature queries from \ChapRef{chap:generic signatures} and requirement minimization from \ChapRef{chap:building generic signatures}. The main result is that, once recursive conformances are permitted, generic signature queries and requirement minimization become questions about \emph{finitely presented monoids}:
 \begin{itemize}
 \item \ChapRef{chap:basic operation} gives a high level overview of how both generic signature queries and requirement minimization recursively build a \emph{requirement machine} for a generic signature from the requirement machines of its \emph{protocol components}.
 
-\item \ChapRef{chap:monoids} introduces finitely-presented monoids and the \emph{word problem}, and then presents the theoretical result that a finitely-presented monoid can be encoded as a generic signature, such that word problems become generic signature queries. Therefore, generic signature queries are \emph{at least} as hard as the word problem, so \emph{undecidable} in the general case.
+\item \ChapRef{chap:monoids} introduces finitely presented monoids and the \emph{word problem}, and then presents the theoretical result that a finitely presented monoid can be encoded as a generic signature, such that word problems become generic signature queries. Therefore, generic signature queries are \emph{at least} as hard as the word problem, so \emph{undecidable} in the general case.
 
-\item \ChapRef{chap:symbols terms rules} goes in the other direction and shows that a generic signature can be encoded in the form of a finitely-presented monoid, such that generic signature queries become word problems. Thus, derived requirements are \emph{at most} as hard as the word problem. This is the heart of the Requirement Machine.
+\item \ChapRef{chap:symbols terms rules} goes in the other direction and shows that a generic signature can be encoded in the form of a finitely presented monoid, such that generic signature queries become word problems. Thus, derived requirements are \emph{at most} as hard as the word problem. This is the heart of the Requirement Machine.
 
 \item \ChapRef{chap:completion} describes the Knuth-Bendix algorithm, which attempts to solve the word problem by constructing a \emph{finite complete rewriting system} from a monoid presentation. Simple generic signature queries can then be answered via the \emph{normal form algorithm}. This is the brain of the Requirement Machine.
 
@@ -74,7 +74,7 @@ To grasp the mathematical asides, it helps to have some experience working with 
 \item Directed graphs (\SecRef{type parameter graph}, \SecRef{finding conformance paths}, \SecRef{sec:recursive conformances}, \SecRef{protocol component}).
 \item Proof by induction (\SecRef{generic signature validity}).
 \item Computability theory (\SecRef{sec:halting problem}, \SecRef{sec:word problem}).
-\item Finitely-presented monoids (\ChapRef{chap:monoids}, \ChapRef{chap:completion}).
+\item Finitely presented monoids (\ChapRef{chap:monoids}, \ChapRef{chap:completion}).
 \item Regular languages and the pumping lemma (\SecRef{sec:regular languages}).
 \end{itemize}
 
