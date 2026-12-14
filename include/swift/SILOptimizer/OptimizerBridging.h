@@ -202,6 +202,15 @@ struct BridgedPassContext {
   BridgedDiagnosticEngine getDiagnosticEngine() const;
   BRIDGED_INLINE bool isWholeModule() const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedDeclObj getModuleDecl() const;
+  SWIFT_IMPORT_UNSAFE BridgedNullableSourceFile
+  getParentSourceFileOfAssociatedContext() const;
+  void lookupValue(BridgedStringRef name, void *_Nonnull context,
+                   void (*_Nonnull append)(void *_Nonnull,
+                                           BridgedDeclObj)) const;
+  SWIFT_IMPORT_UNSAFE static BridgedDeclContext
+  getOrCreateSynthesizedFileContext(BridgedSourceFile sourceFile);
+  static BridgedDeclObj
+  createSingleElementEnumCase(BridgedDeclObj elementDecl);
 
   // SIL modifications
 
@@ -285,6 +294,13 @@ struct BridgedPassContext {
       BridgedArrayRef bridgedDifferentiableFunctionArgs,
       BridgedFunction applySiteCallee) const;
   BridgedOwnedString mangleWithChangedRepresentation(BridgedFunction applySiteCallee) const;
+
+  BridgedOwnedString mangleWithAutoDiffBranchTracingEnum(
+      BridgedType enumType, SwiftInt argIdx, BridgedFunction vjp,
+      BridgedFunction pullback) const;
+  BridgedOwnedString mangleAutoDiffBranchTracingEnum(
+      BridgedStringRef prefix, BridgedASTType schema, BridgedFunction vjp,
+      BridgedSourceFile sourceFile) const;
 
   bool inlineFunction(BridgedInstruction apply, bool mandatoryInline) const;
   void eraseFunction(BridgedFunction function) const;

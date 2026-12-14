@@ -1,4 +1,5 @@
 import AST
+import OptimizerBridging
 import SIL
 
 extension Type {
@@ -7,22 +8,23 @@ extension Type {
   }
 }
 
-extension EnumCase {
-  func enumType(in function: Function) -> Type {
-    remapType(type: self.enumElementDecl.parentEnum.declaredInterfaceType.loweredTypeWithAbstractionPattern(in: function), function: function)
-  }
-}
-
 // Information required to specialize one closure stored in a payload tuple of a branch tracing enum case.
 struct ClosureInBTE : Equatable {
   let closure: SingleValueInstruction
-  let subsetThunk: PartialApplyInst?
+  // Ordered from the root closure to the stored closure.
+  let adapters: [SingleValueInstruction]
   let optionalWrapper: EnumInst?
   let useInPayload: Operand
+  let enumType: Type
   let enumCase: EnumCase
 
   var payloadTuple: TupleInst { useInPayload.instruction as! TupleInst }
   var indexInPayload: Int { useInPayload.index }
+
+  func hasSameClosureReconstruction(as other: ClosureInBTE) -> Bool {
+    // The .some and .none constructors share the recipe used on the .some edge.
+    closure == other.closure && adapters == other.adapters && optionalWrapper?.type == other.optionalWrapper?.type
+  }
 }
 
 private func getCapturedArgTypesTupleForClosure(
@@ -46,48 +48,35 @@ private func getCapturedArgTypesTupleForClosure(
 //     case bbB((predecessor: _AD__$xxx_bbB__Pred__xxx, /* closure types */))
 //     case bbC((predecessor: _AD__$xxx_bbC__Pred__xxx, /* closure types */))
 //   }
-private func getBranchTracingEnumPreds(bteType: Type, in vjp: Function) -> Set<Type> {
+private func getBranchTracingEnumPreds(bteType: Type, in vjp: Function) -> [Type]? {
   guard let enumCases = bteType.getEnumCases(in: vjp) else {
-    return []
+    return nil
   }
 
-  var btePreds = Set<Type>()
+  var btePreds = [Type]()
   for enumCase in enumCases {
-    guard let firstTupleElementType = enumCase.payload!.tupleElements.first else {
+    guard let payload = enumCase.payload, payload.isTuple else { return nil }
+    guard let firstTupleElementType = payload.tupleElements.first else {
       continue
     }
     if firstTupleElementType.isBranchTracingEnum(in: vjp) {
-      btePreds.insert(firstTupleElementType)
+      btePreds.append(firstTupleElementType)
     }
   }
 
   return btePreds
 }
 
-private func iterateOverBranchTracingEnumPreds(
-  bteToPredsDict: inout [Type: Set<Type>],
-  currentBTEType: Type,
-  in vjp: Function
-) {
-  let currentBTEPreds = getBranchTracingEnumPreds(bteType: currentBTEType, in: vjp)
-  bteToPredsDict[currentBTEType] = currentBTEPreds
-  for currentBTEPred in currentBTEPreds {
-    if bteToPredsDict[currentBTEPred] == nil {
-      iterateOverBranchTracingEnumPreds(
-        bteToPredsDict: &bteToPredsDict, currentBTEType: currentBTEPred, in: vjp)
-    }
-  }
-}
-
 // Get branch tracing enum type queue for further specialization. The types in the queue
 // are ordered from most nested ones (which contain no predecessor branch tracing enums in their
 // case payloads) to least nested ones (which are not stored as predecessor elements in other
 // branch tracing enums).
+// Visit sibling predecessors in enum case order to keep declaration order deterministic.
 //
 // For the enums below, an example of the correct order might be:
 // 1. _AD__$xxx_bbD__Pred__xxx
-// 2. _AD__$xxx_bbC__Pred__xxx
-// 3. _AD__$xxx_bbB__Pred__xxx
+// 2. _AD__$xxx_bbB__Pred__xxx
+// 3. _AD__$xxx_bbC__Pred__xxx
 // 4. _AD__$xxx_bbA__Pred__xxx
 //
 //   enum _AD__$xxx_bbA__Pred__xxx {
@@ -103,54 +92,52 @@ private func iterateOverBranchTracingEnumPreds(
 //   enum _AD__$xxx_bbD__Pred__xxx {
 //     case bbE((/* closure types */))
 //   }
-private func getBranchTracingEnumSpecializationQueue(topBTEType: Type, in vjp: Function) -> [Type] {
-  var bteToPredsDict = [Type: Set<Type>]()
-  iterateOverBranchTracingEnumPreds(
-    bteToPredsDict: &bteToPredsDict,
-    currentBTEType: topBTEType,
-    in: vjp)
+func getBranchTracingEnumSpecializationQueue(topBTEType: Type?, in vjp: Function) -> [Type]? {
+  guard let topBTEType else { return [] }
+  var active = Set<Type>()
+  var finished = Set<Type>()
   var bteSpecializationQueue = [Type]()
-  let bteCount = bteToPredsDict.count
 
-  for _ in 0..<bteCount {
-    for (bteType, btePreds) in bteToPredsDict {
-      guard btePreds.isEmpty else {
-        continue
-      }
-      bteSpecializationQueue.append(bteType)
-      break
+  func visit(_ type: Type) -> Bool {
+    if finished.contains(type) { return true }
+    guard active.insert(type).inserted,
+          let predecessors = getBranchTracingEnumPreds(bteType: type, in: vjp)
+    else { return false }
+
+    for predecessor in predecessors {
+      guard visit(predecessor) else { return false }
     }
-    bteToPredsDict.removeValue(forKey: bteSpecializationQueue.last!)
-    for bteType in bteToPredsDict.keys {
-      bteToPredsDict[bteType]!.remove(bteSpecializationQueue.last!)
-    }
+    active.remove(type)
+    finished.insert(type)
+    bteSpecializationQueue.append(type)
+    return true
   }
-  assert(bteSpecializationQueue.count == bteCount)
 
-  return bteSpecializationQueue
+  return visit(topBTEType) ? bteSpecializationQueue : nil
 }
 
 // NOTE: this is adopted from lib/SILOptimizer/Differentiation/PullbackCloner.cpp.
 // Remap any archetypes into the current function's context.
-private func remapType(type: Type, function: Function) -> Type {
-  let silType =
-    if type.rawType.hasArchetype { type.mapOutOfEnvironment(in: function) }
-    else { type }
-  let remappedCanType = silType.rawType.getReducedType(
+func remapType(type: Type, function: Function) -> Type {
+  let astType =
+    if type.rawType.hasArchetype { type.rawType.mapOutOfEnvironment() }
+    else { type.rawType }
+  var remappedCanType = astType.getReducedType(
     of: function.loweredFunctionType.substitutedGenericSignatureOfFunctionType.genericSignature)
-  let remappedSILType = remappedCanType.loweredTypeWithAbstractionPattern(in: function)
+  // Enter the function's generic environment before lowering the type.
   if !function.genericSignature.isEmpty {
-    return function.mapTypeIntoEnvironment(remappedSILType)
+    remappedCanType = function.mapTypeIntoEnvironment(remappedCanType.rawType).canonical
   }
-  return remappedSILType
+  return remappedCanType.loweredTypeWithAbstractionPattern(in: function)
 }
 
 private func getBranchTracingEnumLoweredType(ed: EnumDecl, vjp: Function) -> Type {
-  ed.declaredInterfaceType.canonical.loweredTypeWithAbstractionPattern(in: vjp)
+  vjp.mapTypeIntoEnvironment(ed.declaredInterfaceType).canonical.loweredTypeWithAbstractionPattern(in: vjp)
 }
 
-private func getSourceFileFor(derivative: Function) -> SourceFile {
-  if let sourceFile = derivative.sourceFile {
+private func getSourceFileFor(derivative: Function, context: FunctionPassContext) -> SourceFile {
+  // Prefer the primary file so IRGen emits the specialized enum in this compilation unit.
+  if let sourceFile = context.parentSourceFileOfAssociatedContext {
     return sourceFile
   }
   return derivative.bridged.getFilesForModule().withElements(ofType: FileUnit.self) {
@@ -192,25 +179,17 @@ private func cloneGenericParameters(
 // Assuming that the closure at index 1 is capturing one Float argument and the closure at index 2 is
 // capturing two Float arguments, the specialized case would look like this:
 //   case bbB((predecessor: _AD__$xxx_bbB__Pred__xxx_spec, (Float), Optional<(Float, Float)>))
-private func getSpecializedParamDeclForEnumCase(
-  enumCase: EnumCase,
-  closuresInBTE: [ClosureInBTE],
-  newEDName: inout String,
-  specializedBTEDict: [Type: Type],
-  topVJP: Function,
-  context: FunctionPassContext
-) -> ParamDecl {
+private func specializedCaseLayout(
+  _ enumCase: EnumCase, fields: [ClosureInBTE], specializedEnums: [Type: Type], context: FunctionPassContext
+) -> (payloadType: AST.`Type`, nameSuffix: String) {
+  assert(Set(fields.map(\.indexInPayload)).count == fields.count)
   let oldPayloadTupleElementTypes = enumCase.payload!.tupleElements
-  let closuresInBTEForCase = closuresInBTE.filter{ $0.enumCase.index == enumCase.index }
-
-  var nameSuffix: String = ""
+  var nameSuffix = ""
   var newPayloadTupleElementTypes = [(label: Identifier, type: AST.`Type`)]()
 
   for (elementIndex, oldElementType) in oldPayloadTupleElementTypes.enumerated() {
     var newElementType: AST.`Type`
-    let closuresInBTEForCaseAndPayloadIndex = closuresInBTEForCase.filter({ $0.indexInPayload == elementIndex })
-    assert(closuresInBTEForCaseAndPayloadIndex.count <= 1)
-    if let closureInBTE = closuresInBTEForCaseAndPayloadIndex.singleElement {
+    if let closureInBTE = fields.first(where: { $0.indexInPayload == elementIndex }) {
       nameSuffix += "_\(elementIndex)"
       newElementType = getCapturedArgTypesTupleForClosure(
         closure: closureInBTE.closure, context: context)
@@ -220,70 +199,66 @@ private func getSpecializedParamDeclForEnumCase(
       }
     } else {
       newElementType = oldElementType.rawType
-      if elementIndex == 0 && oldElementType.isBranchTracingEnum(in: topVJP) {
-        let predED = newElementType.nominal as! EnumDecl
-        let predBTEType = remapType(
-          type: getBranchTracingEnumLoweredType(ed: predED, vjp: topVJP),
-          function: topVJP)
-        newElementType = specializedBTEDict[predBTEType]!.rawType
+      if elementIndex == 0, let predecessor = specializedEnums[oldElementType] {
+        newElementType = predecessor.rawType
       }
     }
     newPayloadTupleElementTypes.append((label: oldPayloadTupleElementTypes.label(at: elementIndex), type: newElementType))
   }
-
-  let enumElementDecl = enumCase.enumElementDecl
-
-  if !nameSuffix.isEmpty {
-    newEDName += "_\(enumElementDecl.name)\(nameSuffix)"
-  }
-
-  let newParamDecl = enumElementDecl.parameterList.singleElement!.cloneWithoutType()
-  newParamDecl.setInterfaceType(type:
-    context.getTupleType(elements: newPayloadTupleElementTypes)
-    .mapOutOfEnvironment())
-
-  return newParamDecl
+  let payloadType = context.getTupleType(elements: newPayloadTupleElementTypes).mapOutOfEnvironment()
+  return (payloadType, nameSuffix.isEmpty ? "" : "_\(enumCase.enumElementDecl.name)\(nameSuffix)")
 }
 
-// Create a specialized EnumDecl for a given branch tracing enum. See getSpecializedParamDeclForEnumCase
-// for more info on how each enum case payload is specialized.
 // The specialized enum type contains a suffix with info on what was specialized. Consider:
-//   _AD__$xxx_bbA__Pred__xxx_spec_bbB_1_bbC_0_1
+//   _AD__$xxx_bbA__Pred__xxx_spec_bbB_1_bbC_0_1_<schema digest>
 // This means that for enum case bbB closure at index 1 in payload tuple was replaced with
 // its captured arguments tuple, and for enum case bbC closures at indexes 0 and 1 were
 // replaced the same way.
+// The digest covers the schema and emitting file.
 private func autodiffSpecializeBranchTracingEnum(
   bteType: Type, topVJP: Function,
-  closuresInBTE: [ClosureInBTE],
+  fieldsByCase: [BTECaseKey: [ClosureInBTE]],
   specializedBTEDict: [Type: Type],
   context: FunctionPassContext
-) -> Type {
+) -> Type? {
   assert(specializedBTEDict[bteType] == nil)
-  closuresInBTE.forEach { assert($0.enumCase.enumType(in: topVJP) == bteType) }
+  let cases = bteType.getEnumCases(in: topVJP)!
+  func fields(for enumCase: EnumCase) -> [ClosureInBTE] {
+    fieldsByCase[BTECaseKey(type: bteType, index: enumCase.index)] ?? []
+  }
+  guard cases.contains(where: { enumCase in
+    if !fields(for: enumCase).isEmpty { return true }
+    guard let predecessor = enumCase.payload!.tupleElements.first else { return false }
+    return specializedBTEDict[predecessor] != nil
+  }) else { return nil }
 
   let oldED = bteType.nominal as! EnumDecl
-  let declContext = oldED.parentDeclContext!
-  let astContext = declContext.astContext
-
-  var newEDName: String = oldED.name.string + "_spec"
-
-  let newPLs = bteType.getEnumCases(in: topVJP)!.map{
-    ParameterList.create(
-      leftParenLoc: nil,
-      parameters: [
-        getSpecializedParamDeclForEnumCase(
-          enumCase: $0,
-          closuresInBTE: closuresInBTE,
-          newEDName: &newEDName,
-          specializedBTEDict: specializedBTEDict,
-          topVJP: topVJP,
-          context: context
-        )
-      ],
-      rightParenLoc: nil, astContext
-    )
+  // An imported enum's specialization belongs to the current module.
+  let sourceFile = getSourceFileFor(derivative: topVJP, context: context)
+  let layouts = cases.map {
+    specializedCaseLayout($0, fields: fields(for: $0), specializedEnums: specializedBTEDict, context: context)
+  }
+  let namePrefix = oldED.name.string + "_spec" + layouts.map(\.nameSuffix).joined()
+  let newPayloadTypes = layouts.map(\.payloadType)
+  // Include the original instantiation even when its generic arguments do not
+  // occur in a payload.
+  let schema = context.getTupleType(elements:
+    [bteType.rawType.mapOutOfEnvironment()] + newPayloadTypes)
+  let newEDName = context.mangleBranchTracingEnum(
+    prefix: namePrefix, schema: schema, in: topVJP, sourceFile: sourceFile)
+  let matches = context.lookupValue(newEDName)
+  assert(matches.count <= 1, "expected an unambiguous specialized enum name")
+  if let existingDecl = matches.first {
+    let existing = existingDecl as! EnumDecl
+    let existingType = getBranchTracingEnumLoweredType(ed: existing, vjp: topVJP)
+    assert(existingType.getEnumCases(in: topVJP)!.map {
+      $0.payload!.rawType.mapOutOfEnvironment().canonical
+    } == newPayloadTypes.map { $0.canonical })
+    return existingType
   }
 
+  let declContext = context.getOrCreateSynthesizedFileContext(for: sourceFile)
+  let astContext = declContext.astContext
   let canonicalGenericSig = topVJP.genericSignature.canonicalSignature
   let genericParams =
     if canonicalGenericSig.isEmpty { GenericParameterList?(nil) }
@@ -305,50 +280,41 @@ private func autodiffSpecializeBranchTracingEnum(
     newED.setGenericSignature(canonicalGenericSig.genericSignature)
   }
 
-  for (idx, enumCase) in bteType.getEnumCases(in: topVJP)!.enumerated() {
+  for (enumCase, payloadType) in zip(cases, newPayloadTypes) {
+    let parameter = enumCase.enumElementDecl.parameterList.singleElement!.cloneWithoutType()
+    parameter.setInterfaceType(type: payloadType)
+    let parameters = ParameterList.create(
+      leftParenLoc: nil, parameters: [parameter], rightParenLoc: nil, astContext)
     let newEED = EnumElementDecl.create(
       declContext: newED,
       name: enumCase.enumElementDecl.baseIdentifier, nameLoc: nil,
-      parameterList: newPLs[idx],
+      parameterList: parameters,
       equalsLoc: nil, rawValue: nil, astContext)
+    // BitwiseCopyable inference inspects case declarations for payload types.
+    let caseDecl = BridgedPassContext.createSingleElementEnumCase(newEED.bridged).getAs(EnumCaseDecl.self)
     newEED.setImplicit()
     newED.add(member: newEED)
+    caseDecl.setImplicit()
+    newED.add(member: caseDecl)
   }
 
-  // TODO: we should probably copy access level from old EnumDecl, but
-  // for some reason it results in crashes for many existing tests
-  newED.setAccess(swift.AccessLevel.public)
-  getSourceFileFor(derivative: topVJP).addTopLevelDecl(newED.bridgedDecl)
+  // Only nonserialized derivative bodies use the specialized enum.
+  newED.setAccess(swift.AccessLevel.internal)
+  sourceFile.addTopLevelDecl(newED.bridgedDecl)
 
-  let newBTEType = remapType(
-    type: getBranchTracingEnumLoweredType(ed: newED, vjp: topVJP),
-    function: topVJP)
-
-  return newBTEType
+  return getBranchTracingEnumLoweredType(ed: newED, vjp: topVJP)
 }
 
-// Specialize all branch tracing enums which store control-flow graph info in topVJP.
+// Specialize the branch tracing enums which store control-flow graph info in topVJP.
 func autodiffSpecializeBranchTracingEnums(
-  topVJP: Function, topBTE: Type, closuresInBTE: [ClosureInBTE],
+  topVJP: Function, bteSpecializationQueue: [Type], fieldsByCase: [BTECaseKey: [ClosureInBTE]],
   context: FunctionPassContext
 ) -> [Type: Type] {
-  let bteSpecializationQueue: [Type] = getBranchTracingEnumSpecializationQueue(topBTEType: topBTE, in: topVJP)
-
-  var closuresInBTEByBTE = [Type: [ClosureInBTE]]()
-  for closureInBTE in closuresInBTE {
-    let enumType = closureInBTE.enumCase.enumType(in: topVJP)
-    closuresInBTEByBTE[enumType] = (closuresInBTEByBTE[enumType] ?? []) + [closureInBTE]
-  }
-
   var specializedBTEDict = [Type: Type]()
   for bteType in bteSpecializationQueue {
-    let ed = bteType.nominal as! EnumDecl
-    let remappedBTEType = remapType(
-      type: getBranchTracingEnumLoweredType(ed: ed, vjp: topVJP), function: topVJP)
-
-    specializedBTEDict[remappedBTEType] = autodiffSpecializeBranchTracingEnum(
-      bteType: remappedBTEType, topVJP: topVJP,
-      closuresInBTE: closuresInBTEByBTE[bteType] ?? [],
+    specializedBTEDict[bteType] = autodiffSpecializeBranchTracingEnum(
+      bteType: bteType, topVJP: topVJP,
+      fieldsByCase: fieldsByCase,
       specializedBTEDict: specializedBTEDict, context: context)
   }
 
