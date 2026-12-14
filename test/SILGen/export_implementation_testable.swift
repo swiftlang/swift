@@ -1,3 +1,5 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values -enable-testing -module-name Test -package-name Package %s
+// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values -enable-testing -module-name Test -package-name Package %s
 // RUN: %target-swift-emit-silgen -enable-testing -module-name Test -package-name Package %s | %FileCheck %s --check-prefixes=CHECK,TESTING
 // RUN: %target-swift-emit-silgen -module-name Test -package-name Package %s | %FileCheck %s --check-prefixes=CHECK,NO-TESTING
 

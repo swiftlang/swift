@@ -1,3 +1,5 @@
+// FIXME: crashes under opaque values
+// RUN: not --crash %target-swift-frontend -sil-verify-all -o /dev/null -enable-sil-opaque-values -emit-sil -parse-stdlib -module-name Swift -verify %s
 // RUN: %target-swift-frontend -emit-sil -parse-stdlib -module-name Swift -verify %s
 
 @_marker protocol Copyable {}

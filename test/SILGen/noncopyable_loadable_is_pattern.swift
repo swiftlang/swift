@@ -1,3 +1,5 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s -target %target-future-triple -enable-experimental-feature NoncopyableCasting -verify
+// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values %s -target %target-future-triple -enable-experimental-feature NoncopyableCasting -verify
 // RUN: %target-swift-emit-silgen %s -target %target-future-triple -enable-experimental-feature NoncopyableCasting -verify | %FileCheck %s
 
 // REQUIRES: swift_feature_NoncopyableCasting

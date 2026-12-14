@@ -5,6 +5,8 @@
 // synthesized where one would be invalid (a noncopyable value) or where it must
 // stay absent (a protocol requirement, which stays symmetric with '@_borrowed').
 
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s -enable-experimental-feature CoroutineAccessors -enable-callee-allocated-coro-abi -module-name m
+// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values %s -enable-experimental-feature CoroutineAccessors -enable-callee-allocated-coro-abi -module-name m
 // RUN: %target-swift-emit-silgen %s                          \
 // RUN:     -enable-experimental-feature CoroutineAccessors   \
 // RUN:     -enable-callee-allocated-coro-abi                 \

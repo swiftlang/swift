@@ -5,6 +5,8 @@
 // present), and the old yield_once_1 accessors appear only additively when the
 // module is resilient AND built for an ABI-stable platform.
 
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s -enable-experimental-feature CoroutineAccessors -enable-callee-allocated-coro-abi -module-name m
+// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values %s -enable-experimental-feature CoroutineAccessors -enable-callee-allocated-coro-abi -module-name m
 // RUN: %target-swift-emit-silgen %s                          \
 // RUN:     -enable-experimental-feature CoroutineAccessors   \
 // RUN:     -enable-callee-allocated-coro-abi                 \

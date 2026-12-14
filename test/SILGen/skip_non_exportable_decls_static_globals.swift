@@ -19,6 +19,7 @@
 // RUN:   -experimental-skip-non-inlinable-function-bodies \
 // RUN:   -emit-module-path %t/TestLazy.swiftmodule
 
+// RUN: %target-swift-frontend -sil-verify-all -o /dev/null -enable-sil-opaque-values -emit-sil %s -parse-as-library -enable-library-evolution -module-name Test -enable-experimental-feature CompileTimeValues -experimental-skip-non-exportable-decls
 // RUN: %target-swift-frontend -emit-sil %s -parse-as-library \
 // RUN:   -enable-library-evolution -module-name Test \
 // RUN:   -enable-experimental-feature CompileTimeValues \

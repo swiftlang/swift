@@ -1,3 +1,5 @@
+// RUN: %target-swift-frontend -o /dev/null -enable-sil-opaque-values -Xllvm -sil-print-types -emit-silgen-ossa -sil-verify-all -emit-sorted-sil %s -swift-version 4 -enable-experimental-feature DeriveConformancesViaMacros -load-plugin-library %swift-plugin-dir/%target-library-name(SwiftMacros)
+// RUN: %target-swift-frontend -o /dev/null -enable-sil-opaque-values -Xllvm -sil-print-types -emit-sil -sil-verify-all -emit-sorted-sil %s -swift-version 4 -enable-experimental-feature DeriveConformancesViaMacros -load-plugin-library %swift-plugin-dir/%target-library-name(SwiftMacros)
 // RUN: %target-swift-frontend -Xllvm -sil-print-types -emit-silgen -emit-sorted-sil %s -swift-version 4 -enable-experimental-feature DeriveConformancesViaMacros -load-plugin-library %swift-plugin-dir/%target-library-name(SwiftMacros) | %FileCheck %s
 
 // REQUIRES: swift_feature_DeriveConformancesViaMacros

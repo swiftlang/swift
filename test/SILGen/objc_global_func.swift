@@ -1,3 +1,5 @@
+// RUN: %target-swift-emit-silgen-ossa(mock-sdk: %clang-importer-sdk) -o /dev/null -enable-sil-opaque-values %s -module-name objc_global_func
+// RUN: %target-swift-emit-sil(mock-sdk: %clang-importer-sdk) -sil-verify-all -o /dev/null -enable-sil-opaque-values %s -module-name objc_global_func
 // RUN: %target-swift-emit-silgen(mock-sdk: %clang-importer-sdk) %s -module-name objc_global_func | %FileCheck %s
 
 // REQUIRES: objc_interop

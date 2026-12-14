@@ -1,3 +1,6 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values -module-name coro %s -enable-experimental-feature CoroutineFunctions
+// FIXME: crashes under opaque values
+// RUN: not --crash %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values -module-name coro %s -enable-experimental-feature CoroutineFunctions
 // RUN: %target-swift-emit-silgen -module-name coro %s -enable-experimental-feature CoroutineFunctions | %FileCheck %s
 
 // REQUIRES: swift_feature_CoroutineFunctions
