@@ -468,7 +468,12 @@ SimpleMathTests.test("SubsetIndices") {
   func grad(_ lossFunction: @differentiable(reverse) (Float, Float) -> Float) -> Float {
     return gradient(at: 1) { x in lossFunction(x * x, 10.0) }
   }
-  expectEqual(2, grad { x, y in x + y })
+  func grad2(_ lossFunction: @differentiable(reverse) (Float, Float) -> Float) -> Float {
+      return gradient(at: 1) { x in lossFunction(10.0, x * x) }
+  }
+
+  expectEqual(20, grad { x, y in x * y })
+  expectEqual(20, grad2 { x, y in x * y })
 
   func gradWRTNonDiff(_ lossFunction: @differentiable(reverse) (Float, @noDerivative Int) -> Float) -> Float {
     return gradient(at: 2) { x in lossFunction(x * x, 10) }

@@ -459,9 +459,7 @@ getOrCreateSubsetParametersThunkForLinearMap(
       linearMapType->mapTypeOutOfEnvironment()->getCanonicalType();
 
   auto thunkName = mangler.mangleLinearMapSubsetParametersThunk(
-      fromInterfaceType, kind.getLinearMapKind(),
-      actualConfig.parameterIndices, actualConfig.resultIndices,
-      desiredConfig.parameterIndices);
+      fromInterfaceType, kind.getLinearMapKind(), actualConfig, desiredConfig);
 
   auto loc = parentThunk->getLocation();
   auto *thunk = fb.getOrCreateSharedFunction(
