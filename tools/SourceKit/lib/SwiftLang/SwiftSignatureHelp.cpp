@@ -67,8 +67,7 @@ void SwiftLangSupport::getSignatureHelp(
   }
 
   performWithParamsToCompletionLikeOperation(
-      InputBuffer.get(), Offset, /*InsertCodeCompletionToken=*/true, Args,
-      fileSystem, CancellationToken,
+      InputBuffer.get(), Offset, Args, fileSystem, CancellationToken,
       [&](CancellableResult<CompletionLikeOperationParams> ParmsResult) {
         ParmsResult.mapAsync<SignatureHelpResults>(
             [&](auto &Params, auto DeliverTransformed) {

@@ -40,12 +40,6 @@ class PluginRegistry;
 
 namespace ide {
 
-/// Copy a memory buffer inserting '\0' at the position of \c origBuf.
-std::unique_ptr<llvm::MemoryBuffer>
-makeCodeCompletionMemoryBuffer(const llvm::MemoryBuffer *origBuf,
-                               unsigned &Offset,
-                               llvm::StringRef bufferIdentifier);
-
 /// The result returned via the callback from the perform*Operation methods.
 struct IDEInspectionInstanceResult {
   /// The compiler instance that is prepared for the second pass.
@@ -169,11 +163,15 @@ class IDEInspectionInstance {
   /// NOTE: \p Args is only used for checking the equaity of the invocation.
   /// Since this function assumes that it is already normalized, exact the same
   /// arguments including their order is considered as the same invocation.
+  ///
+  /// If \p InsertCodeCompletionToken is \c true, the operation parses a copy
+  /// of \p ideInspectionTargetBuffer with the code completion token inserted
+  /// at \p Offset.
   void performOperation(
       swift::CompilerInvocation &Invocation, llvm::ArrayRef<const char *> Args,
       llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> FileSystem,
       llvm::MemoryBuffer *ideInspectionTargetBuffer, unsigned int Offset,
-      DiagnosticConsumer *DiagC,
+      bool InsertCodeCompletionToken, DiagnosticConsumer *DiagC,
       std::shared_ptr<std::atomic<bool>> CancellationFlag,
       llvm::function_ref<void(CancellableResult<IDEInspectionInstanceResult>)>
           Callback);
@@ -188,6 +186,10 @@ public:
 
   // Update options with \c NewOpts. (Thread safe.)
   void setOptions(Options NewOpts);
+
+  // The operations below take the source text of the file as is in
+  // \p ideInspectionTargetBuffer, and the position of the inspection target as
+  // \p Offset.
 
   void codeComplete(
       swift::CompilerInvocation &Invocation, llvm::ArrayRef<const char *> Args,

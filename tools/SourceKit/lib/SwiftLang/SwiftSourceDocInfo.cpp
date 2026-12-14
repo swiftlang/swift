@@ -2243,9 +2243,7 @@ void SwiftLangSupport::getCursorInfo(
     };
 
     performWithParamsToCompletionLikeOperation(
-        InputBuffer.get(), Offset,
-        /*InsertCodeCompletionToken=*/false, Args, fileSystem,
-        CancellationToken,
+        InputBuffer.get(), Offset, Args, fileSystem, CancellationToken,
         [&](CancellableResult<CompletionLikeOperationParams> ParmsResult) {
           ParmsResult.mapAsync<CursorInfoResults>(
               [&](auto &Params, auto DeliverTransformed) {
