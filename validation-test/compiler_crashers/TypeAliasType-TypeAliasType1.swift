@@ -1,6 +1,6 @@
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
-// RUN: not --crash %target-swift-frontend -emit-ir -I %t/Inputs %t/main.swift
+// RUN: not --crash %target-swift-frontend -emit-irgen -I %t/Inputs %t/main.swift
 // REQUIRES: OS=macosx
 
 //--- Inputs/module.modulemap

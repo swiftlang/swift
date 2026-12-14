@@ -1,5 +1,5 @@
-// {"kind":"emit-ir","signature":"(anonymous namespace)::EmitTypeLayoutRef::visitType(swift::CanType, swift::irgen::DynamicMetadataRequest)","stackOverflow":true}
-// RUN: not --crash %target-swift-frontend -emit-ir %s
+// {"kind":"emit-irgen","signature":"(anonymous namespace)::EmitTypeLayoutRef::visitType(swift::CanType, swift::irgen::DynamicMetadataRequest)","stackOverflow":true}
+// RUN: not --crash %target-swift-frontend -emit-irgen %s
 protocol a {
   associatedtype b
 }

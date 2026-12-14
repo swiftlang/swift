@@ -1,5 +1,5 @@
-// {"kind":"emit-ir","signature":"swift::irgen::Explosion::transferInto(swift::irgen::Explosion&, unsigned int)","signatureAssert":"Assertion failed: (NextValue + n <= Values.size()), function claim","signatureNext":"emitApplyArgument"}
-// RUN: not --crash %target-swift-frontend -emit-ir %s
+// {"kind":"emit-irgen","signature":"swift::irgen::Explosion::transferInto(swift::irgen::Explosion&, unsigned int)","signatureAssert":"Assertion failed: (NextValue + n <= Values.size()), function claim","signatureNext":"emitApplyArgument"}
+// RUN: not --crash %target-swift-frontend -emit-irgen %s
 class b<c> {
   var d: c
   init(d: c) {

@@ -1,5 +1,5 @@
-// {"kind":"emit-ir","signature":"emitApplyArgument(swift::irgen::IRGenFunction&, swift::CanTypeWrapper<swift::SILFunctionType>, swift::SILParameterInfo, swift::CanTypeWrapper<swift::SILFunctionType>, swift::SILParameterInfo, swift::irgen::Explosion&, swift::irgen::Explosion&)","signatureAssert":"Assertion failed: (NextValue < Values.size()), function claimNext","signatureNext":"emitPartialApplicationForwarder"}
-// RUN: not --crash %target-swift-frontend -emit-ir %s
+// {"kind":"emit-irgen","signature":"emitApplyArgument(swift::irgen::IRGenFunction&, swift::CanTypeWrapper<swift::SILFunctionType>, swift::SILParameterInfo, swift::CanTypeWrapper<swift::SILFunctionType>, swift::SILParameterInfo, swift::irgen::Explosion&, swift::irgen::Explosion&)","signatureAssert":"Assertion failed: (NextValue < Values.size()), function claimNext","signatureNext":"emitPartialApplicationForwarder"}
+// RUN: not --crash %target-swift-frontend -emit-irgen %s
 struct a: ~Copyable {
   deinit {
   }

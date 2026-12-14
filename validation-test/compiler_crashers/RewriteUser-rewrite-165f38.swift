@@ -1,5 +1,5 @@
-// {"kind":"emit-ir","signature":"(anonymous namespace)::RewriteUser::rewrite()","signatureAssert":"Assertion failed: (srcAddr->getType() == destAddr->getType()), function createCopyAddr","signatureNext":"runPeepholesAndReg2Mem"}
-// RUN: not --crash %target-swift-frontend -emit-ir %s
+// {"kind":"emit-irgen","signature":"(anonymous namespace)::RewriteUser::rewrite()","signatureAssert":"Assertion failed: (srcAddr->getType() == destAddr->getType()), function createCopyAddr","signatureNext":"runPeepholesAndReg2Mem"}
+// RUN: not --crash %target-swift-frontend -emit-irgen %s
 struct h {
   var a, b, d, e, f, g: Int
 }

@@ -1,5 +1,5 @@
-// {"kind":"emit-ir","original":"68961feb","signature":"(anonymous namespace)::Generalizer::generalizeStructure(swift::CanType)","signatureAssert":"Assertion failed: (!origType->hasRepresentation()), function visitExistentialMetatypeType","signatureNext":"ExistentialTypeGeneralization::get"}
-// RUN: not --crash %target-swift-frontend -emit-ir %s
+// {"kind":"emit-irgen","original":"68961feb","signature":"(anonymous namespace)::Generalizer::generalizeStructure(swift::CanType)","signatureAssert":"Assertion failed: (!origType->hasRepresentation()), function visitExistentialMetatypeType","signatureNext":"ExistentialTypeGeneralization::get"}
+// RUN: not --crash %target-swift-frontend -emit-irgen %s
 protocol a<b> {
   associatedtype b
 }

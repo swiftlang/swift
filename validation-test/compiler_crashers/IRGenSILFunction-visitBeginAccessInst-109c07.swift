@@ -1,5 +1,5 @@
-// {"kind":"emit-ir","original":"b54cee14","signature":"(anonymous namespace)::IRGenSILFunction::visitBeginAccessInst(swift::BeginAccessInst*)","signatureNext":"IRGenSILFunction::emitSILFunction"}
-// RUN: not --crash %target-swift-frontend -emit-ir %s
+// {"kind":"emit-irgen","original":"b54cee14","signature":"(anonymous namespace)::IRGenSILFunction::visitBeginAccessInst(swift::BeginAccessInst*)","signatureNext":"IRGenSILFunction::emitSILFunction"}
+// RUN: not --crash %target-swift-frontend -emit-irgen %s
 struct a {
   var b: Int
 }

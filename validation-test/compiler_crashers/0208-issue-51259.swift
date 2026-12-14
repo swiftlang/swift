@@ -1,5 +1,5 @@
-// {"issueID":51259,"kind":"emit-ir","signature":"swift::Lowering::SILGenModule::useConformance(swift::SILInstruction*, swift::ProtocolConformanceRef)","signatureNext":"SILGenConformance"}
-// RUN: not --crash %target-swift-frontend -emit-ir %s
+// {"issueID":51259,"kind":"emit-irgen","signature":"swift::Lowering::SILGenModule::useConformance(swift::SILInstruction*, swift::ProtocolConformanceRef)","signatureNext":"SILGenConformance"}
+// RUN: not --crash %target-swift-frontend -emit-irgen %s
 // https://github.com/swiftlang/swift/issues/51259
 protocol TreeProtocol {
     typealias NodeProtocol = _TreeNodeProtocol

@@ -1,5 +1,5 @@
-// {"extraArgs":["-O","-sil-verify-all"],"kind":"emit-ir","signature":"swift::verificationFailure(llvm::Twine const&, swift::SILInstruction const*, llvm::function_ref<void (swift::SILPrintContext&)>)","signatureNext":"SILVerifierBase::visitDebugValueInst"}
-// RUN: not --crash %target-swift-frontend -emit-ir -O -sil-verify-all %s
+// {"extraArgs":["-O","-sil-verify-all"],"kind":"emit-irgen","signature":"swift::verificationFailure(llvm::Twine const&, swift::SILInstruction const*, llvm::function_ref<void (swift::SILPrintContext&)>)","signatureNext":"SILVerifierBase::visitDebugValueInst"}
+// RUN: not --crash %target-swift-frontend -emit-irgen -O -sil-verify-all %s
 public struct c {
   var d: Double
   var e, f, g, h: Double

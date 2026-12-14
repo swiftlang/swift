@@ -1,5 +1,5 @@
-// {"kind":"emit-ir","signature":"(anonymous namespace)::IRGenSILFunction::visitStructElementAddrInst(swift::StructElementAddrInst*)","signatureNext":"IRGenSILFunction::emitSILFunction"}
-// RUN: not --crash %target-swift-frontend -emit-ir %s
+// {"kind":"emit-irgen","signature":"(anonymous namespace)::IRGenSILFunction::visitStructElementAddrInst(swift::StructElementAddrInst*)","signatureNext":"IRGenSILFunction::emitSILFunction"}
+// RUN: not --crash %target-swift-frontend -emit-irgen %s
 protocol a {
   associatedtype b
 }
