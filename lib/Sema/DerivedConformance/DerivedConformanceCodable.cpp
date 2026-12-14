@@ -157,6 +157,15 @@ addImplicitCodingKeys(NominalTypeDecl *target,
   enumDecl->setSynthesized();
   enumDecl->setAccess(AccessLevel::Private);
 
+  // Codable is unavailable in Embedded Swift, so the synthesized coding keys
+  // are as well.
+  if (C.LangOpts.hasFeature(Feature::Embedded)) {
+    auto *attr = AvailableAttr::createUnavailableInEmbedded(C, SourceLoc(),
+                                                            SourceRange());
+    attr->setImplicit();
+    enumDecl->addAttribute(attr);
+  }
+
   // For classes which inherit from something Encodable or Decodable, we
   // provide case `super` as the first key (to be used in encoding super).
   auto *classDecl = dyn_cast<ClassDecl>(target);
@@ -423,6 +432,36 @@ static bool validateCodingKeysEnum_enum(const DerivedConformance &derived,
   }
 
   return casesAreValid;
+}
+
+/// Synthesizes the CodingKeys enum (and, for enums, the per-case CodingKeys
+/// enums) in Embedded Swift, where Codable is unavailable.
+///
+/// The synthesized witnesses don't use the keys, but they're still created so
+/// that unavailable code can refer to them. Unlike \c validateCodingKeysEnum,
+/// this doesn't check that the stored properties are Codable, because the
+/// standard library types don't conform to Codable in Embedded Swift.
+static void
+addImplicitCodingKeysForEmbedded(const DerivedConformance &derived) {
+  auto &C = derived.Context;
+  auto *nominal = derived.Nominal;
+
+  if (nominal->lookupDirect(DeclName(C.Id_CodingKeys)).empty())
+    addImplicitCodingKeys(nominal);
+
+  auto *enumDecl = dyn_cast<EnumDecl>(nominal);
+  if (!enumDecl)
+    return;
+
+  auto *codingKeysEnum = lookupEvaluatedCodingKeysEnum(C, enumDecl);
+  if (!codingKeysEnum)
+    return;
+
+  for (auto *elementDecl : enumDecl->getAllElements()) {
+    auto cckIdentifier = caseCodingKeysIdentifier(C, elementDecl);
+    if (enumDecl->lookupDirect(DeclName(cckIdentifier)).empty())
+      (void)addImplicitCaseCodingKeys(enumDecl, elementDecl, codingKeysEnum);
+  }
 }
 
 /// Looks up and validates a CodingKeys enum for the given DerivedConformance.
@@ -786,6 +825,24 @@ static Expr *createEncodeCall(ASTContext &C, Type codingKeysType,
   auto *tryExpr = new (C) TryExpr(SourceLoc(), callExpr, Type(),
                                   /*Implicit=*/true);
   return wrapInUnsafe(C, tryExpr);
+}
+
+/// Synthesizes a trapping body for `encode(to:)` or `init(from:)` in
+/// Embedded Swift.
+///
+/// Codable is not supported in Embedded Swift. The standard library only
+/// provides unavailable stubs for the protocols, so conformances can only
+/// exist in code that is unavailable in Embedded Swift and the real
+/// encoding/decoding logic could not be type-checked. The witnesses still
+/// need bodies, so they just trap.
+static std::pair<BraceStmt *, bool>
+deriveBodyCodable_embedded(AbstractFunctionDecl *funcDecl, void *) {
+  auto &C = funcDecl->getASTContext();
+  auto *callExpr =
+      DerivedConformance::createDiagnoseUnavailableCodeReachedCallExpr(C);
+  auto *body = BraceStmt::create(C, SourceLoc(), {callExpr}, SourceLoc(),
+                                 /*implicit=*/true);
+  return {body, /*isTypeChecked=*/true};
 }
 
 /// Synthesizes the body for `func encode(to encoder: Encoder) throws`.
@@ -1223,7 +1280,9 @@ static FuncDecl *deriveEncodable_encode(DerivedConformance &derived) {
       conformanceDC);
   encodeDecl->setSynthesized();
 
-  if (dyn_cast<EnumDecl>(derived.Nominal)) {
+  if (C.LangOpts.hasFeature(Feature::Embedded)) {
+    encodeDecl->setBodySynthesizer(deriveBodyCodable_embedded);
+  } else if (dyn_cast<EnumDecl>(derived.Nominal)) {
     encodeDecl->setBodySynthesizer(deriveBodyEncodable_enum_encode);
   } else {
     encodeDecl->setBodySynthesizer(deriveBodyEncodable_encode);
@@ -1867,7 +1926,9 @@ static ValueDecl *deriveDecodable_init(DerivedConformance &derived) {
   initDecl->setImplicit();
   initDecl->setSynthesized();
 
-  if (dyn_cast<EnumDecl>(derived.Nominal)) {
+  if (C.LangOpts.hasFeature(Feature::Embedded)) {
+    initDecl->setBodySynthesizer(&deriveBodyCodable_embedded);
+  } else if (dyn_cast<EnumDecl>(derived.Nominal)) {
     initDecl->setBodySynthesizer(&deriveBodyDecodable_enum_init);
   } else {
     initDecl->setBodySynthesizer(&deriveBodyDecodable_init);
@@ -2082,6 +2143,14 @@ ValueDecl *DerivedConformance::deriveEncodable(ValueDecl *requirement) {
   if (checkAndDiagnoseDisallowedContext(requirement))
     return nullptr;
 
+  // Codable is not supported in Embedded Swift, so the witness only traps.
+  // Synthesize CodingKeys, but don't check the stored properties: the
+  // standard library types don't conform to Codable there.
+  if (Context.LangOpts.hasFeature(Feature::Embedded)) {
+    addImplicitCodingKeysForEmbedded(*this);
+    return deriveEncodable_encode(*this);
+  }
+
   // Check other preconditions for synthesized conformance.
   // This synthesizes a CodingKeys enum if possible.
   DelayedNotes delayedNotes;
@@ -2112,6 +2181,14 @@ ValueDecl *DerivedConformance::deriveDecodable(ValueDecl *requirement) {
 
   if (checkAndDiagnoseDisallowedContext(requirement))
     return nullptr;
+
+  // Codable is not supported in Embedded Swift, so the witness only traps.
+  // Synthesize CodingKeys, but don't check the stored properties: the
+  // standard library types don't conform to Codable there.
+  if (Context.LangOpts.hasFeature(Feature::Embedded)) {
+    addImplicitCodingKeysForEmbedded(*this);
+    return deriveDecodable_init(*this);
+  }
 
   // Check other preconditions for synthesized conformance.
   // This synthesizes a CodingKeys enum if possible.
