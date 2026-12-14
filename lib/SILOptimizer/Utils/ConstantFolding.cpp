@@ -378,6 +378,7 @@ static SILValue constantFoldIntrinsic(BuiltinInst *BI, llvm::Intrinsic::ID ID,
                                           /* ReportOverflow */ false,
                                           ResultsInError);
   case llvm::Intrinsic::rint:
+  case llvm::Intrinsic::roundeven:
     if (auto *floatLiteral = dyn_cast<FloatLiteralInst>(BI->getArguments()[0])) {
       SILBuilderWithScope builder(BI);
       APFloat result = floatLiteral->getValue();
@@ -385,6 +386,7 @@ static SILValue constantFoldIntrinsic(BuiltinInst *BI, llvm::Intrinsic::ID ID,
       result.roundToIntegral(APFloat::rmNearestTiesToEven);
       return builder.createFloatLiteral(BI->getLoc(), BI->getType(), result);
     }
+    break;
   }
   return nullptr;
 }
