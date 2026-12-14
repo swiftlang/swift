@@ -274,9 +274,20 @@ public:
                        AbstractionPattern origType, CanType substType,
                        Initialization *init,
                        SILFunctionTypeRepresentation rep) {
+    SILType loweredResultTy = SGF.getLoweredType(substType);
+
+    // substType can lack concurrency annotations that the callee's result has.
+    if (value.getType().getObjectType().differsOnlyInConcurrency(
+            loweredResultTy.getObjectType())) {
+      value = value.getType().isAddress()
+                  ? SGF.B.createUncheckedAddrCast(
+                        loc, value, loweredResultTy.getAddressType())
+                  : SGF.B.createUncheckedForwardingCast(loc, value,
+                                                        loweredResultTy);
+    }
+
     // Reabstract the value if the types don't match.  This can happen
     // due to either substitution reabstractions or bridging.
-    SILType loweredResultTy = SGF.getLoweredType(substType);
     if (value.getType().hasAbstractionDifference(rep, loweredResultTy)) {
       Conversion conversion = [&] {
         // Assume that a C-language API doesn't have substitution
@@ -1235,13 +1246,16 @@ ResultPlanPtr ResultPlanBuilder::buildForScalar(Initialization *init,
   auto calleeTy = calleeTypeInfo.substFnType;
   
   // If the result is indirect, and we have an address to emit into, and
-  // there are no abstraction differences, then just do it.
-  if (init && init->canPerformInPlaceInitialization() && isIndirect &&
-      !SGF.getLoweredType(substType).getAddressType().hasAbstractionDifference(
-          calleeTypeInfo.getOverrideRep(),
-          result.getSILStorageType(SGF.SGM.M, calleeTy,
-                                   SGF.getTypeExpansionContext()))) {
-    return ResultPlanPtr(new InPlaceInitializationResultPlan(init));
+  // there are no abstraction differences, then just do it. emitRawApply casts
+  // away differences in concurrency annotations.
+  if (init && init->canPerformInPlaceInitialization() && isIndirect) {
+    auto destTy = SGF.getLoweredType(substType).getAddressType();
+    auto resultTy = result.getSILStorageType(SGF.SGM.M, calleeTy,
+                                             SGF.getTypeExpansionContext());
+    if (destTy.differsOnlyInConcurrency(resultTy) ||
+        !destTy.hasAbstractionDifference(calleeTypeInfo.getOverrideRep(),
+                                         resultTy))
+      return ResultPlanPtr(new InPlaceInitializationResultPlan(init));
   }
 
   // Otherwise, we need to:
