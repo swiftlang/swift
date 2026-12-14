@@ -173,18 +173,23 @@ SILInstruction *ConstantTracker::getDef(SILValue val,
         projStack.pop_back();
         val = member;
         continue;
+      } else if (auto *lbi = dyn_cast<LoadBorrowInst>(inst);
+                 lbi && lbi->hasValueHint()) {
+        // A `load_borrow` which RLE could not eliminate records the loaded
+        // value in its value hint. It lets us continue the def-use walk
+        // without having to reason about the memory location.
+        // The value hint is exact, whereas `getStoredValue` is only an
+        // estimation. Therefore the value hint is preferred.
+        val = lbi->getValueHint();
+        continue;
       } else if (SILValue loadedVal = getStoredValue(inst, projStack)) {
         // A value loaded from memory.
         val = loadedVal;
         continue;
-      } else if (auto *lbi = dyn_cast<LoadBorrowInst>(inst)) {
-        // A `load_borrow` which RLE could not eliminate records the loaded
-        // value in its value hint. It lets us continue the def-use walk
-        // without having to reason about the memory location.
-        if (!lbi->hasValueHint())
-          return inst;
-        val = lbi->getValueHint();
-        continue;
+      } else if (isa<LoadInst>(inst) || isa<LoadBorrowInst>(inst)) {
+        // Note that `getStoredValue` may have modified `projStack` even if it
+        // failed. Therefore the walk must not be continued.
+        return inst;
       } else if (auto base = stripFunctionConversions(inst)) {
         val = base;
         continue;
