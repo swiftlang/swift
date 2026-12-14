@@ -403,18 +403,17 @@ ScopeCloner::getOrCreateClonedScope(const SILDebugScope *OrigScope) {
     return it->second;
 
   auto ClonedScope = new (NewFn.getModule()) SILDebugScope(*OrigScope);
-  if (OrigScope->InlinedCallSite) {
-    // For inlined functions, we need to rewrite the inlined call site.
-    ClonedScope->InlinedCallSite =
-        getOrCreateClonedScope(OrigScope->InlinedCallSite);
-  } else {
-    if (auto *ParentScope = dyn_cast<const SILDebugScope *>(OrigScope->Parent))
-      ClonedScope->Parent = getOrCreateClonedScope(ParentScope);
-    else
-      ClonedScope->Parent = &NewFn;
-  }
-  // Create an inline scope for the cloned instruction.
-  assert(ClonedScopeCache.find(OrigScope) == ClonedScopeCache.end());
+  // Remap the inlined call site, if any.
+  ClonedScope->InlinedCallSite =
+      getOrCreateClonedScope(OrigScope->InlinedCallSite);
+  // Remap the parent scope.
+  if (auto *ParentScope = dyn_cast<const SILDebugScope *>(OrigScope->Parent))
+    ClonedScope->Parent = getOrCreateClonedScope(ParentScope);
+  else if (!OrigScope->InlinedCallSite)
+    // The root scope of the function. The root scope of an inlined function
+    // keeps the inlined function as its parent.
+    ClonedScope->Parent = &NewFn;
+
   ClonedScopeCache.insert({OrigScope, ClonedScope});
   return ClonedScope;
 }
