@@ -399,6 +399,8 @@ extension Set: Collection {
   }
 
   /// A Boolean value that indicates whether the set is empty.
+  ///
+  /// - Complexity: O(1)
   @inlinable
   public var isEmpty: Bool {
     return count == 0
@@ -552,6 +554,9 @@ extension Set: SetAlgebra {
   ///   element that was equal to `newMember`. In some cases, `oldMember` may
   ///   be distinguishable from `newMember` by identity comparison or some
   ///   other means.
+  ///
+  /// - Complexity: Amortized O(1) if the set does not wrap a bridged `NSSet`.
+  ///   If the set wraps a bridged `NSSet`, the performance is unspecified.
   @inlinable
   @discardableResult
   public mutating func insert(
@@ -580,6 +585,9 @@ extension Set: SetAlgebra {
   ///   such a member; otherwise, `nil`. In some cases, the returned element
   ///   may be distinguishable from `newMember` by identity comparison or some
   ///   other means.
+  ///
+  /// - Complexity: Amortized O(1) if the set does not wrap a bridged `NSSet`.
+  ///   If the set wraps a bridged `NSSet`, the performance is unspecified.
   @inlinable
   @discardableResult
   public mutating func update(with newMember: __owned Element) -> Element? {
@@ -600,6 +608,9 @@ extension Set: SetAlgebra {
   /// - Parameter member: The element to remove from the set.
   /// - Returns: The value of the `member` parameter if it was a member of the
   ///   set; otherwise, `nil`.
+  ///
+  /// - Complexity: Amortized O(1) if the set does not wrap a bridged `NSSet`.
+  ///   If the set wraps a bridged `NSSet`, the performance is unspecified.
   @inlinable
   @discardableResult
   public mutating func remove(_ member: Element) -> Element? {
@@ -612,6 +623,9 @@ extension Set: SetAlgebra {
   ///   be a valid index of the set, and must not be equal to the set's end
   ///   index.
   /// - Returns: The element that was removed from the set.
+  ///
+  /// - Complexity: Amortized O(1) if the set does not wrap a bridged `NSSet`.
+  ///   If the set wraps a bridged `NSSet`, the performance is unspecified.
   @inlinable
   @discardableResult
   public mutating func remove(at position: Index) -> Element {
