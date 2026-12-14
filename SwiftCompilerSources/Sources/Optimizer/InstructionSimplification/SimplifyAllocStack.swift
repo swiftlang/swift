@@ -282,6 +282,11 @@ private extension AllocStackInst {
         break
       case let dealloc as DeallocStackInst where dealloc.allocatedValue == self:
         break
+      case let inject as InjectEnumAddrInst
+             where inject.enum == self && !inject.element.hasAssociatedValues:
+        // The enum holds a payload-less case after this instruction. Therefore the payload's liverange cannot
+        // continue past it, e.g. if the payload was taken in a previous iteration of a loop.
+        break
       default:
         payloadLiverange.pushSuccessors(of: inst, isTransparent: { !interstingBlocks.contains($0) })
       }
