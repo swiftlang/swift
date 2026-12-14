@@ -534,9 +534,10 @@ std::error_code OnDiskCodeCompletionCache::set(const Key &K, ValueRefCntPtr V) {
   std::string name = getName(cacheDirectory, K);
 
   // Create a temporary file to write the results into.
-  SmallString<128> tmpName(name + "-%%%%%%");
+  SmallString<128> tmpName;
   int tmpFD;
-  if (auto err = llvm::sys::fs::createUniqueFile(tmpName.str(), tmpFD, tmpName))
+  if (auto err = llvm::sys::fs::createUniqueFile(Twine(name) + "-%%%%%%",
+                                                 tmpFD, tmpName))
     return err;
 
   // Write the contents of the buffer.
