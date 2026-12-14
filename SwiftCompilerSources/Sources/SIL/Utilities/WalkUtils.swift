@@ -535,6 +535,17 @@ extension AddressDefUseWalker {
       } else {
         return unmatchedPath(address: operand, path: path)
       }
+    case let uac as UncheckedAddrCastInst where uac.fromAddress is OpenExistentialAddrInst:
+      // If the concrete type of an existential is known, the optimizer replaces the opened archetype
+      // of an `open_existential_addr` with the concrete type by inserting an `unchecked_addr_cast`:
+      //
+      //   %1 = open_existential_addr immutable_access %0 : $*any P to $*@opened("...", any P) Self
+      //   %2 = unchecked_addr_cast %1 to $*ConcreteType
+      //
+      // Such an instruction pair is effectively an "open_existential_addr to a concrete type".
+      // The `open_existential_addr` already popped the `existential` path component. So the cast
+      // is just a forwarding instruction which doesn't change the path.
+      return walkDownUses(ofAddress: uac, path: path)
     case let ia as IndexAddrInst where ia.isProjection:
       if let idx = ia.constantIndex {
         if let subPath = path.popIfMatches(.indexedElement, index: idx) {
@@ -855,6 +866,14 @@ extension AddressUseDefWalker {
       return walkUp(address: uteda.enum, path: path.push(.enumCase, index: uteda.caseIndex))
     case is InitExistentialAddrInst, is OpenExistentialAddrInst:
       return walkUp(address: (def as! Instruction).operands[0].value, path: path.push(.existential, index: 0))
+    case let uac as UncheckedAddrCastInst where uac.fromAddress is OpenExistentialAddrInst:
+      // An `open_existential_addr` - `unchecked_addr_cast` pair is effectively an
+      // "open_existential_addr to a concrete type" (see `AddressDefUseWalker.walkDownDefault`).
+      // The `existential` path component is pushed when walking up through the
+      // `open_existential_addr`. The cast itself doesn't change the path.
+      // Other `unchecked_addr_cast`s are not handled, because they can reinterpret
+      // the memory layout in an arbitrary way.
+      return walkUp(address: uac.fromAddress, path: path)
     case let ia as IndexAddrInst where ia.isProjection:
       if let idx = ia.constantIndex {
         return walkUp(address: ia.base, path: path.push(.indexedElement, index: idx))
@@ -872,5 +891,110 @@ extension AddressUseDefWalker {
     default:
       return rootDef(address: def, path: path)
     }
+  }
+}
+
+//===----------------------------------------------------------------------===//
+//                                  Tests
+//===----------------------------------------------------------------------===//
+
+private extension TestArguments {
+  /// Takes an optional projection path argument, e.g. `s0.x`. Returns an empty path if there are
+  /// no more arguments.
+  func takeOptionalProjectionPath() -> SmallProjectionPath {
+    if !hasUntaken {
+      return SmallProjectionPath()
+    }
+    var parser = StringParser(takeString().string)
+    return try! parser.parseProjectionPathFromSIL()
+  }
+}
+
+let addressDefUseWalkerTest = Test("address_def_use_walker") { function, arguments, context in
+  let address = arguments.takeValue()
+  let path = arguments.takeOptionalProjectionPath()
+  print("Def-use walk with path \"\(path)\": \(address)")
+  var walker = TestAddressDefUseWalker()
+  _ = walker.walkDownUses(ofAddress: address, path: path)
+}
+
+let addressUseDefWalkerTest = Test("address_use_def_walker") { function, arguments, context in
+  let address = arguments.takeValue()
+  let path = arguments.takeOptionalProjectionPath()
+  print("Use-def walk with path \"\(path)\": \(address)")
+  var walker = TestAddressUseDefWalker()
+  _ = walker.walkUp(address: address, path: path)
+}
+
+let valueDefUseWalkerTest = Test("value_def_use_walker") { function, arguments, context in
+  let value = arguments.takeValue()
+  let path = arguments.takeOptionalProjectionPath()
+  print("Def-use walk with path \"\(path)\": \(value)")
+  var walker = TestValueDefUseWalker()
+  _ = walker.walkDownUses(ofValue: value, path: path)
+}
+
+let valueUseDefWalkerTest = Test("value_use_def_walker") { function, arguments, context in
+  let value = arguments.takeValue()
+  let path = arguments.takeOptionalProjectionPath()
+  print("Use-def walk with path \"\(path)\": \(value)")
+  var walker = TestValueUseDefWalker()
+  _ = walker.walkUp(value: value, path: path)
+}
+
+private struct TestAddressDefUseWalker : AddressDefUseWalker {
+  mutating func leafUse(address: Operand, path: SmallProjectionPath) -> WalkResult {
+    print("  leafUse \"\(path)\": \(address)")
+    return .continueWalk
+  }
+
+  mutating func unmatchedPath(address: Operand, path: SmallProjectionPath) -> WalkResult {
+    print("  unmatchedPath \"\(path)\": \(address)")
+    return .continueWalk
+  }
+
+  mutating func typeUse(typeDependentOperand: Operand, path: SmallProjectionPath) -> WalkResult {
+    print("  typeUse \"\(path)\": \(typeDependentOperand)")
+    return .continueWalk
+  }
+}
+
+private struct TestAddressUseDefWalker : AddressUseDefWalker {
+  mutating func rootDef(address: Value, path: SmallProjectionPath) -> WalkResult {
+    print("  rootDef \"\(path)\": \(address)")
+    return .continueWalk
+  }
+
+  mutating func unmatchedPath(address: Value, path: SmallProjectionPath) -> WalkResult {
+    print("  unmatchedPath \"\(path)\": \(address)")
+    return .continueWalk
+  }
+}
+
+private struct TestValueDefUseWalker : ValueDefUseWalker {
+  var walkDownCache = WalkerCache<SmallProjectionPath>()
+
+  mutating func leafUse(value: Operand, path: SmallProjectionPath) -> WalkResult {
+    print("  leafUse \"\(path)\": \(value)")
+    return .continueWalk
+  }
+
+  mutating func unmatchedPath(value: Operand, path: SmallProjectionPath) -> WalkResult {
+    print("  unmatchedPath \"\(path)\": \(value)")
+    return .continueWalk
+  }
+}
+
+private struct TestValueUseDefWalker : ValueUseDefWalker {
+  var walkUpCache = WalkerCache<SmallProjectionPath>()
+
+  mutating func rootDef(value: Value, path: SmallProjectionPath) -> WalkResult {
+    print("  rootDef \"\(path)\": \(value)")
+    return .continueWalk
+  }
+
+  mutating func unmatchedPath(value: Value, path: SmallProjectionPath) -> WalkResult {
+    print("  unmatchedPath \"\(path)\": \(value)")
+    return .continueWalk
   }
 }

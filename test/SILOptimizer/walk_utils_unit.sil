@@ -1,0 +1,1201 @@
+// RUN: %target-sil-opt -test-runner %s -o /dev/null 2>&1 | %FileCheck %s
+
+sil_stage raw
+
+import Builtin
+import Swift
+
+protocol P {}
+
+struct S : P {
+  var a: Builtin.Int64
+  var b: Builtin.Int64
+}
+
+struct Outer {
+  var x: Builtin.Int64
+  var s: S
+}
+
+struct TS {
+  var t: (Builtin.Int64, S)
+}
+
+struct VS {
+  var v: Builtin.FixedArray<4, Builtin.Int64>
+}
+
+enum E {
+  case a(Builtin.Int64)
+  case b(S)
+  case c
+}
+
+struct NC : ~Copyable {
+  var i: Builtin.Int64
+  deinit
+}
+
+class C {}
+class D : C {}
+
+sil_witness_table hidden S: P module walk_utils_unit {}
+
+sil @use_s : $@convention(thin) (S) -> ()
+sil @use_c : $@convention(thin) (@guaranteed C) -> ()
+sil @coroutine : $@yield_once @convention(thin) () -> (@yields Builtin.Int64, @yields Builtin.Int64)
+
+//===----------------------------------------------------------------------===//
+//                           AddressDefUseWalker
+//===----------------------------------------------------------------------===//
+
+// Struct projections and begin_access (end_access is not a leaf use).
+// CHECK-LABEL: begin running test 1 of 5 on address_def_use_projections: address_def_use_walker with: %0
+// CHECK-NEXT:  Def-use walk with path "": %0 = argument of bb0 : $*Outer
+// CHECK-NEXT:  unmatchedPath "": operand #0 of   %3 = struct_element_addr %0 : $*Outer, #Outer.s
+// CHECK-NEXT:  unmatchedPath "": operand #0 of   %1 = struct_element_addr %0 : $*Outer, #Outer.x
+// CHECK-NEXT:  end running test 1 of 5 on address_def_use_projections: address_def_use_walker with: %0
+//
+// CHECK-LABEL: begin running test 2 of 5 on address_def_use_projections: address_def_use_walker with: %0, s1
+// CHECK-NEXT:  Def-use walk with path "s1": %0 = argument of bb0 : $*Outer
+// CHECK-NEXT:  unmatchedPath "": operand #0 of   %7 = struct_element_addr %4 : $*S, #S.b
+// CHECK-NEXT:  unmatchedPath "": operand #0 of   %5 = struct_element_addr %4 : $*S, #S.a
+// CHECK-NEXT:  unmatchedPath "s1": operand #0 of   %1 = struct_element_addr %0 : $*Outer, #Outer.x
+// CHECK-NEXT:  end running test 2 of 5 on address_def_use_projections: address_def_use_walker with: %0, s1
+//
+// CHECK-LABEL: begin running test 3 of 5 on address_def_use_projections: address_def_use_walker with: %0, s1.s0
+// CHECK-NEXT:  Def-use walk with path "s1.s0": %0 = argument of bb0 : $*Outer
+// CHECK-NEXT:  unmatchedPath "s0": operand #0 of   %7 = struct_element_addr %4 : $*S, #S.b
+// CHECK-NEXT:  leafUse "": operand #0 of   %6 = load %5 : $*Builtin.Int64
+// CHECK-NEXT:  unmatchedPath "s1.s0": operand #0 of   %1 = struct_element_addr %0 : $*Outer, #Outer.x
+// CHECK-NEXT:  end running test 3 of 5 on address_def_use_projections: address_def_use_walker with: %0, s1.s0
+//
+// CHECK-LABEL: begin running test 4 of 5 on address_def_use_projections: address_def_use_walker with: %0, s0
+// CHECK-NEXT:  Def-use walk with path "s0": %0 = argument of bb0 : $*Outer
+// CHECK-NEXT:  unmatchedPath "s0": operand #0 of   %3 = struct_element_addr %0 : $*Outer, #Outer.s
+// CHECK-NEXT:  leafUse "": operand #0 of   %2 = load %1 : $*Builtin.Int64
+// CHECK-NEXT:  end running test 4 of 5 on address_def_use_projections: address_def_use_walker with: %0, s0
+//
+// CHECK-LABEL: begin running test 5 of 5 on address_def_use_projections: address_def_use_walker with: %0, v**
+// CHECK-NEXT:  Def-use walk with path "v**": %0 = argument of bb0 : $*Outer
+// CHECK-NEXT:  leafUse "v**": operand #0 of   %8 = load %7 : $*Builtin.Int64
+// CHECK-NEXT:  leafUse "v**": operand #0 of   %6 = load %5 : $*Builtin.Int64
+// CHECK-NEXT:  leafUse "v**": operand #0 of   %2 = load %1 : $*Builtin.Int64
+// CHECK-NEXT:  end running test 5 of 5 on address_def_use_projections: address_def_use_walker with: %0, v**
+sil @address_def_use_projections : $@convention(thin) (@in_guaranteed Outer) -> () {
+bb0(%0 : $*Outer):
+  specify_test "address_def_use_walker %0"
+  specify_test "address_def_use_walker %0 s1"
+  specify_test "address_def_use_walker %0 s1.s0"
+  specify_test "address_def_use_walker %0 s0"
+  specify_test "address_def_use_walker %0 v**"
+  %1 = struct_element_addr %0, #Outer.x
+  %2 = load %1
+  %3 = struct_element_addr %0, #Outer.s
+  %4 = begin_access [read] [static] %3
+  %5 = struct_element_addr %4, #S.a
+  %6 = load %5
+  %7 = struct_element_addr %4, #S.b
+  %8 = load %7
+  end_access %4
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: begin running test 1 of 2 on address_def_use_tuple: address_def_use_walker with: %0, s0.1.s1
+// CHECK-NEXT:  Def-use walk with path "s0.1.s1": %0 = argument of bb0 : $*TS
+// CHECK-NEXT:  leafUse "": operand #0 of   %4 = load %3 : $*Builtin.Int64
+// CHECK-NEXT:  end running test 1 of 2 on address_def_use_tuple: address_def_use_walker with: %0, s0.1.s1
+//
+// CHECK-LABEL: begin running test 2 of 2 on address_def_use_tuple: address_def_use_walker with: %0, s0.0
+// CHECK-NEXT:  Def-use walk with path "s0.0": %0 = argument of bb0 : $*TS
+// CHECK-NEXT:  unmatchedPath "0": operand #0 of   %2 = tuple_element_addr %1 : $*(Builtin.Int64, S), 1
+// CHECK-NEXT:  end running test 2 of 2 on address_def_use_tuple: address_def_use_walker with: %0, s0.0
+sil @address_def_use_tuple : $@convention(thin) (@in_guaranteed TS) -> () {
+bb0(%0 : $*TS):
+  specify_test "address_def_use_walker %0 s0.1.s1"
+  specify_test "address_def_use_walker %0 s0.0"
+  %1 = struct_element_addr %0, #TS.t
+  %2 = tuple_element_addr %1, 1
+  %3 = struct_element_addr %2, #S.b
+  %4 = load %3
+  %r = tuple ()
+  return %r
+}
+
+// Only `index_addr [projection]` is handled.
+// CHECK-LABEL: begin running test 1 of 4 on address_def_use_vector_index: address_def_use_walker with: %0, s0.b.i2
+// CHECK-NEXT:  Def-use walk with path "s0.b.i2": %0 = argument of bb0 : $*VS
+// CHECK-NEXT:  leafUse "i2": operand #0 of   %9 = index_addr %3 : $*Builtin.Int64, %4 : $Builtin.Word
+// CHECK-NEXT:  leafUse "": operand #0 of   %8 = load %7 : $*Builtin.Int64
+// CHECK-NEXT:  leafUse "": operand #0 of   %6 = load %5 : $*Builtin.Int64
+// CHECK-NEXT:  end running test 1 of 4 on address_def_use_vector_index: address_def_use_walker with: %0, s0.b.i2
+//
+// CHECK-LABEL: begin running test 2 of 4 on address_def_use_vector_index: address_def_use_walker with: %0, s0.b.i*
+// CHECK-NEXT:  Def-use walk with path "s0.b.i*": %0 = argument of bb0 : $*VS
+// CHECK-NEXT:  leafUse "i*": operand #0 of   %9 = index_addr %3 : $*Builtin.Int64, %4 : $Builtin.Word
+// CHECK-NEXT:  leafUse "": operand #0 of   %8 = load %7 : $*Builtin.Int64
+// CHECK-NEXT:  leafUse "": operand #0 of   %6 = load %5 : $*Builtin.Int64
+// CHECK-NEXT:  end running test 2 of 4 on address_def_use_vector_index: address_def_use_walker with: %0, s0.b.i*
+//
+// CHECK-LABEL: begin running test 3 of 4 on address_def_use_vector_index: address_def_use_walker with: %0, s0.b
+// CHECK-NEXT:  Def-use walk with path "s0.b": %0 = argument of bb0 : $*VS
+// CHECK-NEXT:  leafUse "": operand #0 of   %9 = index_addr %3 : $*Builtin.Int64, %4 : $Builtin.Word
+// CHECK-NEXT:  unmatchedPath "": operand #0 of   %7 = index_addr [projection] %3 : $*Builtin.Int64, %1 : $Builtin.Word
+// CHECK-NEXT:  unmatchedPath "": operand #0 of   %5 = index_addr [projection] %3 : $*Builtin.Int64, %4 : $Builtin.Word
+// CHECK-NEXT:  end running test 3 of 4 on address_def_use_vector_index: address_def_use_walker with: %0, s0.b
+//
+// CHECK-LABEL: begin running test 4 of 4 on address_def_use_vector_index: address_def_use_walker with: %0, s0
+// CHECK-NEXT:  Def-use walk with path "s0": %0 = argument of bb0 : $*VS
+// CHECK-NEXT:  unmatchedPath "": operand #0 of   %3 = vector_base_addr %2 : $*Builtin.FixedArray<4, Builtin.Int64>
+// CHECK-NEXT:  end running test 4 of 4 on address_def_use_vector_index: address_def_use_walker with: %0, s0
+sil @address_def_use_vector_index : $@convention(thin) (@in_guaranteed VS, Builtin.Word) -> () {
+bb0(%0 : $*VS, %1 : $Builtin.Word):
+  specify_test "address_def_use_walker %0 s0.b.i2"
+  specify_test "address_def_use_walker %0 s0.b.i*"
+  specify_test "address_def_use_walker %0 s0.b"
+  specify_test "address_def_use_walker %0 s0"
+  %2 = struct_element_addr %0, #VS.v
+  %3 = vector_base_addr %2
+  %4 = integer_literal $Builtin.Word, 2
+  %5 = index_addr [projection] %3, %4
+  %6 = load %5
+  %7 = index_addr [projection] %3, %1
+  %8 = load %7
+  %9 = index_addr %3, %4
+  %10 = load %9
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: begin running test 1 of 3 on address_def_use_enum: address_def_use_walker with: %0, e1
+// CHECK-NEXT:  Def-use walk with path "e1": %0 = argument of bb0 : $*E
+// CHECK-NEXT:  unmatchedPath "": operand #0 of   %6 = struct_element_addr %5 : $*S, #S.a
+// CHECK-NEXT:  leafUse "e1": operand #0 of   inject_enum_addr %0 : $*E, #E.b!enumelt
+// CHECK-NEXT:  leafUse "": operand #1 of   store %1 to %2 : $*S
+// CHECK-NEXT:  end running test 1 of 3 on address_def_use_enum: address_def_use_walker with: %0, e1
+//
+// CHECK-LABEL: begin running test 2 of 3 on address_def_use_enum: address_def_use_walker with: %0, e1.s0
+// CHECK-NEXT:  Def-use walk with path "e1.s0": %0 = argument of bb0 : $*E
+// CHECK-NEXT:  leafUse "": operand #0 of   %7 = load %6 : $*Builtin.Int64
+// CHECK-NEXT:  leafUse "e1.s0": operand #0 of   inject_enum_addr %0 : $*E, #E.b!enumelt
+// CHECK-NEXT:  leafUse "s0": operand #1 of   store %1 to %2 : $*S
+// CHECK-NEXT:  end running test 2 of 3 on address_def_use_enum: address_def_use_walker with: %0, e1.s0
+//
+// CHECK-LABEL: begin running test 3 of 3 on address_def_use_enum: address_def_use_walker with: %0, e0
+// CHECK-NEXT:  Def-use walk with path "e0": %0 = argument of bb0 : $*E
+// CHECK-NEXT:  unmatchedPath "e0": operand #0 of   %5 = unchecked_take_enum_data_addr %0 : $*E, #E.b!enumelt
+// CHECK-NEXT:  leafUse "e0": operand #0 of   inject_enum_addr %0 : $*E, #E.b!enumelt
+// CHECK-NEXT:  unmatchedPath "e0": operand #0 of   %2 = init_enum_data_addr %0 : $*E, #E.b!enumelt
+// CHECK-NEXT:  end running test 3 of 3 on address_def_use_enum: address_def_use_walker with: %0, e0
+sil @address_def_use_enum : $@convention(thin) (@inout E, S) -> () {
+bb0(%0 : $*E, %1 : $S):
+  specify_test "address_def_use_walker %0 e1"
+  specify_test "address_def_use_walker %0 e1.s0"
+  specify_test "address_def_use_walker %0 e0"
+  %2 = init_enum_data_addr %0, #E.b!enumelt
+  store %1 to %2
+  inject_enum_addr %0, #E.b!enumelt
+  %4 = unchecked_take_enum_data_addr %0, #E.b!enumelt
+  %5 = struct_element_addr %4, #S.a
+  %6 = load %5
+  %r = tuple ()
+  return %r
+}
+
+// The `in` operand of `unchecked_borrow_enum_data_addr` is a leaf use.
+// CHECK-LABEL: begin running test 1 of 2 on address_def_use_inplace_enum: address_def_use_walker with: %0, e1
+// CHECK-NEXT:  Def-use walk with path "e1": %0 = argument of bb0 : $*Optional<S>
+// CHECK-NEXT:  leafUse "": operand #0 of   %5 = load %4 : $*S
+// CHECK-NEXT:  leafUse "": operand #0 of   %2 = load %1 : $*S
+// CHECK-NEXT:  end running test 1 of 2 on address_def_use_inplace_enum: address_def_use_walker with: %0, e1
+//
+// CHECK-LABEL: begin running test 2 of 2 on address_def_use_inplace_enum: address_def_use_walker with: %3, e1
+// CHECK-NEXT:  Def-use walk with path "e1":   %3 = alloc_stack $Optional<S>
+// CHECK-NEXT:  leafUse "e1": operand #0 of   dealloc_stack %3 : $*Optional<S>
+// CHECK-NEXT:  leafUse "e1": operand #1 of   %4 = unchecked_borrow_enum_data_addr %0 : $*Optional<S>, #Optional.some!enumelt in %3 : $*Optional<S>
+// CHECK-NEXT:  end running test 2 of 2 on address_def_use_inplace_enum: address_def_use_walker with: %3, e1
+sil @address_def_use_inplace_enum : $@convention(thin) (@inout Optional<S>) -> () {
+bb0(%0 : $*Optional<S>):
+  specify_test "address_def_use_walker %0 e1"
+  %1 = unchecked_inplace_enum_data_addr %0, #Optional.some!enumelt
+  %2 = load %1
+  %3 = alloc_stack $Optional<S>
+  specify_test "address_def_use_walker %3 e1"
+  %4 = unchecked_borrow_enum_data_addr %0, #Optional.some!enumelt in %3
+  %5 = load %4
+  dealloc_stack %3
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: begin running test 1 of 4 on address_def_use_existential: address_def_use_walker with: %0, x
+// CHECK-NEXT:  Def-use walk with path "x": %0 = argument of bb0 : $*any P
+// CHECK-NEXT:  leafUse "": operand #0 of   fix_lifetime %2 : $*@opened(3, any P) Self
+// CHECK-NEXT:  end running test 1 of 4 on address_def_use_existential: address_def_use_walker with: %0, x
+//
+// CHECK-LABEL: begin running test 2 of 4 on address_def_use_existential: address_def_use_walker with: %0, s0
+// CHECK-NEXT:  Def-use walk with path "s0": %0 = argument of bb0 : $*any P
+// CHECK-NEXT:  unmatchedPath "s0": operand #0 of   %2 = open_existential_addr immutable_access %0 : $*any P to $*@opened(3, any P) Self
+// CHECK-NEXT:  end running test 2 of 4 on address_def_use_existential: address_def_use_walker with: %0, s0
+//
+// CHECK-LABEL: begin running test 3 of 4 on address_def_use_existential: address_def_use_walker with: %4, x.s1
+// CHECK-NEXT:  Def-use walk with path "x.s1":   %4 = alloc_stack $any P
+// CHECK-NEXT:  leafUse "x.s1": operand #0 of   dealloc_stack %4 : $*any P
+// CHECK-NEXT:  leafUse "": operand #0 of   %7 = load %6 : $*Builtin.Int64
+// CHECK-NEXT:  end running test 3 of 4 on address_def_use_existential: address_def_use_walker with: %4, x.s1
+//
+// CHECK-LABEL: begin running test 4 of 4 on address_def_use_existential: address_def_use_walker with: %4, s0
+// CHECK-NEXT:  Def-use walk with path "s0":   %4 = alloc_stack $any P
+// CHECK-NEXT:  leafUse "s0": operand #0 of   dealloc_stack %4 : $*any P
+// CHECK-NEXT:  unmatchedPath "s0": operand #0 of   %5 = init_existential_addr %4 : $*any P, $S
+// CHECK-NEXT:  end running test 4 of 4 on address_def_use_existential: address_def_use_walker with: %4, s0
+sil @address_def_use_existential : $@convention(thin) (@in_guaranteed any P, S) -> () {
+bb0(%0 : $*any P, %1 : $S):
+  specify_test "address_def_use_walker %0 x"
+  specify_test "address_def_use_walker %0 s0"
+  %2 = open_existential_addr immutable_access %0 to $*@opened(3, any P) Self
+  fix_lifetime %2
+  %4 = alloc_stack $any P
+  specify_test "address_def_use_walker %4 x.s1"
+  specify_test "address_def_use_walker %4 s0"
+  %5 = init_existential_addr %4, $S
+  %6 = struct_element_addr %5, #S.b
+  %7 = load %6
+  dealloc_stack %4
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: begin running test 1 of 5 on address_def_use_open_existential_concrete: address_def_use_walker with: %0
+// CHECK-NEXT:  Def-use walk with path "": %0 = argument of bb0 : $*any P
+// CHECK-NEXT:  unmatchedPath "": operand #0 of   %1 = open_existential_addr immutable_access %0 : $*any P to $*@opened(1, any P) Self
+// CHECK-NEXT:  end running test 1 of 5 on address_def_use_open_existential_concrete: address_def_use_walker with: %0
+//
+// CHECK-LABEL: begin running test 2 of 5 on address_def_use_open_existential_concrete: address_def_use_walker with: %0, x
+// CHECK-NEXT:  Def-use walk with path "x": %0 = argument of bb0 : $*any P
+// CHECK-NEXT:  typeUse "": operand #0 of   %7 = metatype $@thick (@opened(1, any P) Self).Type
+// CHECK-NEXT:  unmatchedPath "": operand #0 of   %5 = struct_element_addr %2 : $*S, #S.b
+// CHECK-NEXT:  unmatchedPath "": operand #0 of   %3 = struct_element_addr %2 : $*S, #S.a
+// CHECK-NEXT:  end running test 2 of 5 on address_def_use_open_existential_concrete: address_def_use_walker with: %0, x
+//
+// CHECK-LABEL: begin running test 3 of 5 on address_def_use_open_existential_concrete: address_def_use_walker with: %0, x.s1
+// CHECK-NEXT:  Def-use walk with path "x.s1": %0 = argument of bb0 : $*any P
+// CHECK-NEXT:  typeUse "s1": operand #0 of   %7 = metatype $@thick (@opened(1, any P) Self).Type
+// CHECK-NEXT:  leafUse "": operand #0 of   %6 = load %5 : $*Builtin.Int64
+// CHECK-NEXT:  unmatchedPath "s1": operand #0 of   %3 = struct_element_addr %2 : $*S, #S.a
+// CHECK-NEXT:  end running test 3 of 5 on address_def_use_open_existential_concrete: address_def_use_walker with: %0, x.s1
+//
+// CHECK-LABEL: begin running test 4 of 5 on address_def_use_open_existential_concrete: address_def_use_walker with: %0, s0
+// CHECK-NEXT:  Def-use walk with path "s0": %0 = argument of bb0 : $*any P
+// CHECK-NEXT:  unmatchedPath "s0": operand #0 of   %1 = open_existential_addr immutable_access %0 : $*any P to $*@opened(1, any P) Self
+// CHECK-NEXT:  end running test 4 of 5 on address_def_use_open_existential_concrete: address_def_use_walker with: %0, s0
+//
+// CHECK-LABEL: begin running test 5 of 5 on address_def_use_open_existential_concrete: address_def_use_walker with: %0, v**
+// CHECK-NEXT:  Def-use walk with path "v**": %0 = argument of bb0 : $*any P
+// CHECK-NEXT:  typeUse "v**": operand #0 of   %7 = metatype $@thick (@opened(1, any P) Self).Type
+// CHECK-NEXT:  leafUse "v**": operand #0 of   %6 = load %5 : $*Builtin.Int64
+// CHECK-NEXT:  leafUse "v**": operand #0 of   %4 = load %3 : $*Builtin.Int64
+// CHECK-NEXT:  end running test 5 of 5 on address_def_use_open_existential_concrete: address_def_use_walker with: %0, v**
+sil @address_def_use_open_existential_concrete : $@convention(thin) (@in_guaranteed any P) -> () {
+bb0(%0 : $*any P):
+  specify_test "address_def_use_walker %0"
+  specify_test "address_def_use_walker %0 x"
+  specify_test "address_def_use_walker %0 x.s1"
+  specify_test "address_def_use_walker %0 s0"
+  specify_test "address_def_use_walker %0 v**"
+  %1 = open_existential_addr immutable_access %0 to $*@opened(1, any P) Self
+  %2 = unchecked_addr_cast %1 to $*S
+  %3 = struct_element_addr %2, #S.a
+  %4 = load %3
+  %5 = struct_element_addr %2, #S.b
+  %6 = load %5
+  %7 = metatype $@thick (@opened(1, any P) Self).Type
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: begin running test 1 of 1 on address_def_use_other_cast: address_def_use_walker with: %0
+// CHECK-NEXT:  Def-use walk with path "": %0 = argument of bb0 : $*S
+// CHECK-NEXT:  leafUse "": operand #0 of   %1 = unchecked_addr_cast %0 : $*S to $*Outer
+// CHECK-NEXT:  end running test 1 of 1 on address_def_use_other_cast: address_def_use_walker with: %0
+sil @address_def_use_other_cast : $@convention(thin) (@in_guaranteed S) -> () {
+bb0(%0 : $*S):
+  specify_test "address_def_use_walker %0"
+  %1 = unchecked_addr_cast %0 to $*Outer
+  %2 = struct_element_addr %1, #Outer.x
+  %3 = load %2
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: begin running test 1 of 3 on address_def_use_markers: address_def_use_walker with: %0, s0
+// CHECK-NEXT:  Def-use walk with path "s0": %0 = argument of bb0 : $*NC
+// CHECK-NEXT:  leafUse "": operand #0 of   %11 = load [trivial] %10 : $*Builtin.Int64
+// CHECK-NEXT:  end running test 1 of 3 on address_def_use_markers: address_def_use_walker with: %0, s0
+//
+// CHECK-LABEL: begin running test 2 of 3 on address_def_use_markers: address_def_use_walker with: %2, s0
+// CHECK-NEXT:  Def-use walk with path "s0":   %2 = alloc_stack $S
+// CHECK-NEXT:  leafUse "s0": operand #0 of   dealloc_stack %2 : $*S
+// CHECK-NEXT:  leafUse "": operand #1 of   store %1 to [trivial] %6 : $*Builtin.Int64
+// CHECK-NEXT:  end running test 2 of 3 on address_def_use_markers: address_def_use_walker with: %2, s0
+//
+// CHECK-LABEL: begin running test 3 of 3 on address_def_use_markers: address_def_use_walker with: %2, s1
+// CHECK-NEXT:  Def-use walk with path "s1":   %2 = alloc_stack $S
+// CHECK-NEXT:  leafUse "s1": operand #0 of   dealloc_stack %2 : $*S
+// CHECK-NEXT:  unmatchedPath "s1": operand #0 of   %6 = struct_element_addr %5 : $*S, #S.a
+// CHECK-NEXT:  end running test 3 of 3 on address_def_use_markers: address_def_use_walker with: %2, s1
+sil [ossa] @address_def_use_markers : $@convention(thin) (@inout NC, Builtin.Int64) -> () {
+bb0(%0 : $*NC, %1 : $Builtin.Int64):
+  specify_test "address_def_use_walker %0 s0"
+  %2 = alloc_stack $S
+  specify_test "address_def_use_walker %2 s0"
+  specify_test "address_def_use_walker %2 s1"
+  %3 = mark_uninitialized [var] %2
+  %4 = copyable_to_moveonlywrapper_addr %3
+  %5 = moveonlywrapper_to_copyable_addr %4
+  %6 = struct_element_addr %5, #S.a
+  store %1 to [trivial] %6
+  %8 = mark_unresolved_non_copyable_value [consumable_and_assignable] %0
+  %9 = drop_deinit %8
+  %10 = struct_element_addr %9, #NC.i
+  %11 = load [trivial] %10
+  dealloc_stack %2
+  %r = tuple ()
+  return %r
+}
+
+// Only the first operand of `mark_dependence` and `mark_dependence_addr` is walked.
+// CHECK-LABEL: begin running test 1 of 2 on address_def_use_mark_dependence: address_def_use_walker with: %0, s0
+// CHECK-NEXT:  Def-use walk with path "s0": %0 = argument of bb0 : $*S
+// CHECK-NEXT:  leafUse "s0": operand #0 of   mark_dependence_addr %0 : $*S on %1 : $*S
+// CHECK-NEXT:  leafUse "": operand #0 of   %4 = load [trivial] %3 : $*Builtin.Int64
+// CHECK-NEXT:  end running test 1 of 2 on address_def_use_mark_dependence: address_def_use_walker with: %0, s0
+//
+// CHECK-LABEL: begin running test 2 of 2 on address_def_use_mark_dependence: address_def_use_walker with: %1, s0
+// CHECK-NEXT:  Def-use walk with path "s0": %1 = argument of bb0 : $*S
+// CHECK-NEXT:  unmatchedPath "s0": operand #1 of   mark_dependence_addr %0 : $*S on %1 : $*S
+// CHECK-NEXT:  unmatchedPath "s0": operand #1 of   %2 = mark_dependence %0 : $*S on %1 : $*S
+// CHECK-NEXT:  end running test 2 of 2 on address_def_use_mark_dependence: address_def_use_walker with: %1, s0
+sil [ossa] @address_def_use_mark_dependence : $@convention(thin) (@inout S, @inout S) -> () {
+bb0(%0 : $*S, %1 : $*S):
+  specify_test "address_def_use_walker %0 s0"
+  specify_test "address_def_use_walker %1 s0"
+  %2 = mark_dependence %0 on %1
+  %3 = struct_element_addr %2, #S.a
+  %4 = load [trivial] %3
+  mark_dependence_addr %0 on %1
+  %r = tuple ()
+  return %r
+}
+
+//===----------------------------------------------------------------------===//
+//                           AddressUseDefWalker
+//===----------------------------------------------------------------------===//
+
+// CHECK-LABEL: begin running test 1 of 2 on address_use_def_projections: address_use_def_walker with: %3
+// CHECK-NEXT:  Use-def walk with path "":   %3 = struct_element_addr %2 : $*S, #S.b
+// CHECK-NEXT:  rootDef "s1.s1": %0 = argument of bb0 : $*Outer
+// CHECK-NEXT:  end running test 1 of 2 on address_use_def_projections: address_use_def_walker with: %3
+//
+// CHECK-LABEL: begin running test 2 of 2 on address_use_def_projections: address_use_def_walker with: %3, v**
+// CHECK-NEXT:  Use-def walk with path "v**":   %3 = struct_element_addr %2 : $*S, #S.b
+// CHECK-NEXT:  rootDef "s1.s1.v**": %0 = argument of bb0 : $*Outer
+// CHECK-NEXT:  end running test 2 of 2 on address_use_def_projections: address_use_def_walker with: %3, v**
+sil @address_use_def_projections : $@convention(thin) (@in_guaranteed Outer) -> () {
+bb0(%0 : $*Outer):
+  %1 = struct_element_addr %0, #Outer.s
+  %2 = begin_access [read] [static] %1
+  %3 = struct_element_addr %2, #S.b
+  specify_test "address_use_def_walker %3"
+  specify_test "address_use_def_walker %3 v**"
+  %4 = load %3
+  end_access %2
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: begin running test 1 of 4 on address_use_def_tuple_vector_index: address_use_def_walker with: %4
+// CHECK-NEXT:  Use-def walk with path "":   %4 = tuple_element_addr %3 : $*(Builtin.Int64, S), 1
+// CHECK-NEXT:  rootDef "s0.1": %0 = argument of bb0 : $*TS
+// CHECK-NEXT:  end running test 1 of 4 on address_use_def_tuple_vector_index: address_use_def_walker with: %4
+//
+// CHECK-LABEL: begin running test 2 of 4 on address_use_def_tuple_vector_index: address_use_def_walker with: %8
+// CHECK-NEXT:  Use-def walk with path "":   %8 = index_addr [projection] %6 : $*Builtin.Int64, %7 : $Builtin.Word
+// CHECK-NEXT:  rootDef "s0.b.i2": %1 = argument of bb0 : $*VS
+// CHECK-NEXT:  end running test 2 of 4 on address_use_def_tuple_vector_index: address_use_def_walker with: %8
+//
+// CHECK-LABEL: begin running test 3 of 4 on address_use_def_tuple_vector_index: address_use_def_walker with: %9
+// CHECK-NEXT:  Use-def walk with path "":   %9 = index_addr [projection] %6 : $*Builtin.Int64, %2 : $Builtin.Word
+// CHECK-NEXT:  rootDef "s0.b.i*": %1 = argument of bb0 : $*VS
+// CHECK-NEXT:  end running test 3 of 4 on address_use_def_tuple_vector_index: address_use_def_walker with: %9
+//
+// CHECK-LABEL: begin running test 4 of 4 on address_use_def_tuple_vector_index: address_use_def_walker with: %10
+// CHECK-NEXT:  Use-def walk with path "":   %10 = index_addr %6 : $*Builtin.Int64, %7 : $Builtin.Word
+// CHECK-NEXT:  rootDef "":   %10 = index_addr %6 : $*Builtin.Int64, %7 : $Builtin.Word
+// CHECK-NEXT:  end running test 4 of 4 on address_use_def_tuple_vector_index: address_use_def_walker with: %10
+sil @address_use_def_tuple_vector_index : $@convention(thin) (@in_guaranteed TS, @in_guaranteed VS, Builtin.Word) -> () {
+bb0(%0 : $*TS, %1 : $*VS, %2 : $Builtin.Word):
+  %3 = struct_element_addr %0, #TS.t
+  %4 = tuple_element_addr %3, 1
+  specify_test "address_use_def_walker %4"
+  %5 = struct_element_addr %1, #VS.v
+  %6 = vector_base_addr %5
+  %7 = integer_literal $Builtin.Word, 2
+  %8 = index_addr [projection] %6, %7
+  specify_test "address_use_def_walker %8"
+  %9 = index_addr [projection] %6, %2
+  specify_test "address_use_def_walker %9"
+  %10 = index_addr %6, %7
+  specify_test "address_use_def_walker %10"
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: begin running test 1 of 2 on address_use_def_enum: address_use_def_walker with: %1
+// CHECK-NEXT:  Use-def walk with path "":   %1 = init_enum_data_addr %0 : $*E, #E.b!enumelt
+// CHECK-NEXT:  rootDef "e1": %0 = argument of bb0 : $*E
+// CHECK-NEXT:  end running test 1 of 2 on address_use_def_enum: address_use_def_walker with: %1
+//
+// CHECK-LABEL: begin running test 2 of 2 on address_use_def_enum: address_use_def_walker with: %2
+// CHECK-NEXT:  Use-def walk with path "":   %2 = unchecked_take_enum_data_addr %0 : $*E, #E.a!enumelt
+// CHECK-NEXT:  rootDef "e0": %0 = argument of bb0 : $*E
+// CHECK-NEXT:  end running test 2 of 2 on address_use_def_enum: address_use_def_walker with: %2
+sil @address_use_def_enum : $@convention(thin) (@inout E) -> () {
+bb0(%0 : $*E):
+  %1 = init_enum_data_addr %0, #E.b!enumelt
+  specify_test "address_use_def_walker %1"
+  %2 = unchecked_take_enum_data_addr %0, #E.a!enumelt
+  specify_test "address_use_def_walker %2"
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: begin running test 1 of 2 on address_use_def_inplace_enum: address_use_def_walker with: %1
+// CHECK-NEXT:  Use-def walk with path "":   %1 = unchecked_inplace_enum_data_addr %0 : $*Optional<S>, #Optional.some!enumelt
+// CHECK-NEXT:  rootDef "e1": %0 = argument of bb0 : $*Optional<S>
+// CHECK-NEXT:  end running test 1 of 2 on address_use_def_inplace_enum: address_use_def_walker with: %1
+//
+// CHECK-LABEL: begin running test 2 of 2 on address_use_def_inplace_enum: address_use_def_walker with: %3
+// CHECK-NEXT:  Use-def walk with path "":   %3 = unchecked_borrow_enum_data_addr %0 : $*Optional<S>, #Optional.some!enumelt in %2 : $*Optional<S>
+// CHECK-NEXT:  rootDef "e1": %0 = argument of bb0 : $*Optional<S>
+// CHECK-NEXT:  end running test 2 of 2 on address_use_def_inplace_enum: address_use_def_walker with: %3
+sil @address_use_def_inplace_enum : $@convention(thin) (@inout Optional<S>) -> () {
+bb0(%0 : $*Optional<S>):
+  %1 = unchecked_inplace_enum_data_addr %0, #Optional.some!enumelt
+  specify_test "address_use_def_walker %1"
+  %2 = alloc_stack $Optional<S>
+  %3 = unchecked_borrow_enum_data_addr %0, #Optional.some!enumelt in %2
+  specify_test "address_use_def_walker %3"
+  dealloc_stack %2
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: begin running test 1 of 2 on address_use_def_existential: address_use_def_walker with: %1
+// CHECK-NEXT:  Use-def walk with path "":   %1 = open_existential_addr immutable_access %0 : $*any P to $*@opened(4, any P) Self
+// CHECK-NEXT:  rootDef "x": %0 = argument of bb0 : $*any P
+// CHECK-NEXT:  end running test 1 of 2 on address_use_def_existential: address_use_def_walker with: %1
+//
+// CHECK-LABEL: begin running test 2 of 2 on address_use_def_existential: address_use_def_walker with: %3
+// CHECK-NEXT:  Use-def walk with path "":   %3 = init_existential_addr %2 : $*any P, $S
+// CHECK-NEXT:  rootDef "x":   %2 = alloc_stack $any P
+// CHECK-NEXT:  end running test 2 of 2 on address_use_def_existential: address_use_def_walker with: %3
+sil @address_use_def_existential : $@convention(thin) (@in_guaranteed any P) -> () {
+bb0(%0 : $*any P):
+  %1 = open_existential_addr immutable_access %0 to $*@opened(4, any P) Self
+  specify_test "address_use_def_walker %1"
+  %2 = alloc_stack $any P
+  %3 = init_existential_addr %2, $S
+  specify_test "address_use_def_walker %3"
+  dealloc_stack %2
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: begin running test 1 of 2 on address_use_def_open_existential_concrete: address_use_def_walker with: %2
+// CHECK-NEXT:  Use-def walk with path "":   %2 = unchecked_addr_cast %1 : $*@opened(2, any P) Self to $*S
+// CHECK-NEXT:  rootDef "x": %0 = argument of bb0 : $*any P
+// CHECK-NEXT:  end running test 1 of 2 on address_use_def_open_existential_concrete: address_use_def_walker with: %2
+//
+// CHECK-LABEL: begin running test 2 of 2 on address_use_def_open_existential_concrete: address_use_def_walker with: %3
+// CHECK-NEXT:  Use-def walk with path "":   %3 = struct_element_addr %2 : $*S, #S.b
+// CHECK-NEXT:  rootDef "x.s1": %0 = argument of bb0 : $*any P
+// CHECK-NEXT:  end running test 2 of 2 on address_use_def_open_existential_concrete: address_use_def_walker with: %3
+sil @address_use_def_open_existential_concrete : $@convention(thin) (@in_guaranteed any P) -> () {
+bb0(%0 : $*any P):
+  %1 = open_existential_addr immutable_access %0 to $*@opened(2, any P) Self
+  %2 = unchecked_addr_cast %1 to $*S
+  %3 = struct_element_addr %2, #S.b
+  specify_test "address_use_def_walker %2"
+  specify_test "address_use_def_walker %3"
+  %4 = load %3
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: begin running test 1 of 1 on address_use_def_other_cast: address_use_def_walker with: %2
+// CHECK-NEXT:  Use-def walk with path "":   %2 = struct_element_addr %1 : $*Outer, #Outer.x
+// CHECK-NEXT:  rootDef "s0":   %1 = unchecked_addr_cast %0 : $*S to $*Outer
+// CHECK-NEXT:  end running test 1 of 1 on address_use_def_other_cast: address_use_def_walker with: %2
+sil @address_use_def_other_cast : $@convention(thin) (@in_guaranteed S) -> () {
+bb0(%0 : $*S):
+  %1 = unchecked_addr_cast %0 to $*Outer
+  %2 = struct_element_addr %1, #Outer.x
+  specify_test "address_use_def_walker %2"
+  %3 = load %2
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: begin running test 1 of 3 on address_use_def_markers: address_use_def_walker with: %7
+// CHECK-NEXT:  Use-def walk with path "":   %7 = struct_element_addr %6 : $*S, #S.a
+// CHECK-NEXT:  rootDef "s0":   %3 = alloc_stack $S
+// CHECK-NEXT:  end running test 1 of 3 on address_use_def_markers: address_use_def_walker with: %7
+//
+// CHECK-LABEL: begin running test 2 of 3 on address_use_def_markers: address_use_def_walker with: %10
+// CHECK-NEXT:  Use-def walk with path "":   %11 = struct_element_addr %10 : $*NC, #NC.i
+// CHECK-NEXT:  rootDef "s0": %0 = argument of bb0 : $*NC
+// CHECK-NEXT:  end running test 2 of 3 on address_use_def_markers: address_use_def_walker with: %10
+//
+// CHECK-LABEL: begin running test 3 of 3 on address_use_def_markers: address_use_def_walker with: %13
+// CHECK-NEXT:  Use-def walk with path "":   %14 = struct_element_addr %13 : $*S, #S.b
+// CHECK-NEXT:  rootDef "s1": %1 = argument of bb0 : $*S
+// CHECK-NEXT:  end running test 3 of 3 on address_use_def_markers: address_use_def_walker with: %13
+sil [ossa] @address_use_def_markers : $@convention(thin) (@inout NC, @inout S, Builtin.Int64) -> () {
+bb0(%0 : $*NC, %1 : $*S, %2 : $Builtin.Int64):
+  %3 = alloc_stack $S
+  %4 = mark_uninitialized [var] %3
+  %5 = copyable_to_moveonlywrapper_addr %4
+  %6 = moveonlywrapper_to_copyable_addr %5
+  %7 = struct_element_addr %6, #S.a
+  specify_test "address_use_def_walker %7"
+  store %2 to [trivial] %7
+  %8 = mark_unresolved_non_copyable_value [consumable_and_assignable] %0
+  %9 = drop_deinit %8
+  %10 = struct_element_addr %9, #NC.i
+  specify_test "address_use_def_walker %10"
+  %11 = load [trivial] %10
+  %12 = mark_dependence %1 on %0
+  %13 = struct_element_addr %12, #S.b
+  specify_test "address_use_def_walker %13"
+  %14 = load [trivial] %13
+  dealloc_stack %3
+  %r = tuple ()
+  return %r
+}
+
+//===----------------------------------------------------------------------===//
+//                            ValueDefUseWalker
+//===----------------------------------------------------------------------===//
+
+// CHECK-LABEL: begin running test 1 of 3 on value_def_use: value_def_use_walker with: %0
+// CHECK-NEXT:  Def-use walk with path "": %0 = argument of bb0 : $S
+// CHECK-NEXT:  leafUse "s1": operand #0 of   return %2 : $Outer
+// CHECK-NEXT:  unmatchedPath "": operand #0 of   %1 = struct_extract %0 : $S, #S.a
+// CHECK-NEXT:  end running test 1 of 3 on value_def_use: value_def_use_walker with: %0
+//
+// CHECK-LABEL: begin running test 2 of 3 on value_def_use: value_def_use_walker with: %0, s1
+// CHECK-NEXT:  Def-use walk with path "s1": %0 = argument of bb0 : $S
+// CHECK-NEXT:  leafUse "s1.s1": operand #0 of   return %2 : $Outer
+// CHECK-NEXT:  unmatchedPath "s1": operand #0 of   %1 = struct_extract %0 : $S, #S.a
+// CHECK-NEXT:  end running test 2 of 3 on value_def_use: value_def_use_walker with: %0, s1
+//
+// CHECK-LABEL: begin running test 3 of 3 on value_def_use: value_def_use_walker with: %0, s0
+// CHECK-NEXT:  Def-use walk with path "s0": %0 = argument of bb0 : $S
+// CHECK-NEXT:  leafUse "s1.s0": operand #0 of   return %2 : $Outer
+// CHECK-NEXT:  leafUse "s0": operand #0 of   return %2 : $Outer
+// CHECK-NEXT:  end running test 3 of 3 on value_def_use: value_def_use_walker with: %0, s0
+sil @value_def_use : $@convention(thin) (S) -> Outer {
+bb0(%0 : $S):
+  specify_test "value_def_use_walker %0"
+  specify_test "value_def_use_walker %0 s1"
+  specify_test "value_def_use_walker %0 s0"
+  %1 = struct_extract %0, #S.a
+  %2 = struct $Outer (%1, %0)
+  return %2
+}
+
+// CHECK-LABEL: begin running test 1 of 3 on value_def_use_tuple_enum: value_def_use_walker with: %0
+// CHECK-NEXT:  Def-use walk with path "": %0 = argument of bb0 : $S
+// CHECK-NEXT:  unmatchedPath "1": operand #0 of   %5 = tuple_extract %2 : $(Builtin.Int64, S), 0
+// CHECK-NEXT:  unmatchedPath "": operand #0 of   %4 = struct_extract %3 : $S, #S.a
+// CHECK-NEXT:  end running test 1 of 3 on value_def_use_tuple_enum: value_def_use_walker with: %0
+//
+// CHECK-LABEL: begin running test 2 of 3 on value_def_use_tuple_enum: value_def_use_walker with: %0, s0
+// CHECK-NEXT:  Def-use walk with path "s0": %0 = argument of bb0 : $S
+// CHECK-NEXT:  unmatchedPath "1.s0": operand #0 of   %5 = tuple_extract %2 : $(Builtin.Int64, S), 0
+// CHECK-NEXT:  leafUse "": operand #0 of   fix_lifetime %4 : $Builtin.Int64
+// CHECK-NEXT:  end running test 2 of 3 on value_def_use_tuple_enum: value_def_use_walker with: %0, s0
+//
+// CHECK-LABEL: begin running test 3 of 3 on value_def_use_tuple_enum: value_def_use_walker with: %1
+// CHECK-NEXT:  Def-use walk with path "": %1 = argument of bb0 : $Builtin.Int64
+// CHECK-NEXT:  unmatchedPath "e0": operand #0 of   %8 = unchecked_enum_data %6 : $E, #E.b!enumelt
+// CHECK-NEXT:  leafUse "": operand #0 of   fix_lifetime %7 : $Builtin.Int64
+// CHECK-NEXT:  leafUse "": operand #0 of   fix_lifetime %5 : $Builtin.Int64
+// CHECK-NEXT:  unmatchedPath "0": operand #0 of   %3 = tuple_extract %2 : $(Builtin.Int64, S), 1
+// CHECK-NEXT:  end running test 3 of 3 on value_def_use_tuple_enum: value_def_use_walker with: %1
+sil @value_def_use_tuple_enum : $@convention(thin) (S, Builtin.Int64) -> () {
+bb0(%0 : $S, %1 : $Builtin.Int64):
+  specify_test "value_def_use_walker %0"
+  specify_test "value_def_use_walker %0 s0"
+  specify_test "value_def_use_walker %1"
+  %2 = tuple (%1, %0)
+  %3 = tuple_extract %2, 1
+  %4 = struct_extract %3, #S.a
+  %5 = tuple_extract %2, 0
+  %6 = enum $E, #E.a!enumelt, %1
+  %7 = unchecked_enum_data %6, #E.a!enumelt
+  %8 = unchecked_enum_data %6, #E.b!enumelt
+  fix_lifetime %4
+  fix_lifetime %5
+  fix_lifetime %7
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: begin running test 1 of 4 on value_def_use_destructure: value_def_use_walker with: %0
+// CHECK-NEXT:  Def-use walk with path "": %0 = argument of bb0 : $S
+// CHECK-NEXT:  unmatchedPath "": operand #0 of   (%5, %6) = destructure_struct %4 : $S
+// CHECK-NEXT:  end running test 1 of 4 on value_def_use_destructure: value_def_use_walker with: %0
+//
+// CHECK-LABEL: begin running test 2 of 4 on value_def_use_destructure: value_def_use_walker with: %0, s1
+// CHECK-NEXT:  Def-use walk with path "s1": %0 = argument of bb0 : $S
+// CHECK-NEXT:  leafUse "": operand #0 of   fix_lifetime %6 : $Builtin.Int64
+// CHECK-NEXT:  end running test 2 of 4 on value_def_use_destructure: value_def_use_walker with: %0, s1
+//
+// CHECK-LABEL: begin running test 3 of 4 on value_def_use_destructure: value_def_use_walker with: %2, v**
+// CHECK-NEXT:  Def-use walk with path "v**":   %2 = tuple (%1 : $Builtin.Int64, %0 : $S)
+// CHECK-NEXT:  leafUse "v**": operand #0 of   fix_lifetime %3 : $Builtin.Int64
+// CHECK-NEXT:  leafUse "v**": operand #0 of   fix_lifetime %5 : $Builtin.Int64
+// CHECK-NEXT:  leafUse "v**": operand #0 of   fix_lifetime %6 : $Builtin.Int64
+// CHECK-NEXT:  end running test 3 of 4 on value_def_use_destructure: value_def_use_walker with: %2, v**
+//
+// CHECK-LABEL: begin running test 4 of 4 on value_def_use_destructure: value_def_use_walker with: %2, s0
+// CHECK-NEXT:  Def-use walk with path "s0":   %2 = tuple (%1 : $Builtin.Int64, %0 : $S)
+// CHECK-NEXT:  unmatchedPath "s0": operand #0 of   (%3, %4) = destructure_tuple %2 : $(Builtin.Int64, S)
+// CHECK-NEXT:  end running test 4 of 4 on value_def_use_destructure: value_def_use_walker with: %2, s0
+sil [ossa] @value_def_use_destructure : $@convention(thin) (S, Builtin.Int64) -> () {
+bb0(%0 : $S, %1 : $Builtin.Int64):
+  specify_test "value_def_use_walker %0"
+  specify_test "value_def_use_walker %0 s1"
+  specify_test "value_def_use_walker %2 v**"
+  specify_test "value_def_use_walker %2 s0"
+  %2 = tuple (%1, %0)
+  (%3, %4) = destructure_tuple %2
+  (%5, %6) = destructure_struct %4
+  fix_lifetime %3
+  fix_lifetime %5
+  fix_lifetime %6
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: begin running test 1 of 2 on value_def_use_existential: value_def_use_walker with: %0
+// CHECK-NEXT:  Def-use walk with path "": %0 = argument of bb0 : $C
+// CHECK-NEXT:  leafUse "x": operand #0 of   %6 = unchecked_ref_cast %1 : $AnyObject to $C
+// CHECK-NEXT:  leafUse "": operand #1 of   %5 = apply %3(%4) : $@convention(thin) (@guaranteed C) -> ()
+// CHECK-NEXT:  end running test 1 of 2 on value_def_use_existential: value_def_use_walker with: %0
+//
+// CHECK-LABEL: begin running test 2 of 2 on value_def_use_existential: value_def_use_walker with: %1, c0
+// CHECK-NEXT:  Def-use walk with path "c0":   %1 = init_existential_ref %0 : $C : $C, $AnyObject
+// CHECK-NEXT:  leafUse "c0": operand #0 of   %6 = unchecked_ref_cast %1 : $AnyObject to $C
+// CHECK-NEXT:  unmatchedPath "c0": operand #0 of   %2 = open_existential_ref %1 : $AnyObject to $@opened(5, AnyObject) Self
+// CHECK-NEXT:  end running test 2 of 2 on value_def_use_existential: value_def_use_walker with: %1, c0
+sil @value_def_use_existential : $@convention(thin) (@guaranteed C) -> () {
+bb0(%0 : $C):
+  specify_test "value_def_use_walker %0"
+  specify_test "value_def_use_walker %1 c0"
+  %1 = init_existential_ref %0 : $C : $C, $AnyObject
+  %2 = open_existential_ref %1 to $@opened(5, AnyObject) Self
+  %3 = function_ref @use_c : $@convention(thin) (@guaranteed C) -> ()
+  %4 = unchecked_ref_cast %2 to $C
+  %5 = apply %3(%4) : $@convention(thin) (@guaranteed C) -> ()
+  // Casting from a class existential is a leaf use.
+  %6 = unchecked_ref_cast %1 to $C
+  %7 = apply %3(%6) : $@convention(thin) (@guaranteed C) -> ()
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: begin running test 1 of 3 on value_def_use_ref_casts: value_def_use_walker with: %0, c0
+// CHECK-NEXT:  Def-use walk with path "c0": %0 = argument of bb0 : $D
+// CHECK-NEXT:  leafUse "c0": operand #1 of   %7 = apply %6(%4) : $@convention(thin) (@guaranteed C) -> ()
+// CHECK-NEXT:  leafUse "e1.c0": operand #0 of   fix_lifetime %3 : $Optional<C>
+// CHECK-NEXT:  end running test 1 of 3 on value_def_use_ref_casts: value_def_use_walker with: %0, c0
+//
+// CHECK-LABEL: begin running test 2 of 3 on value_def_use_ref_casts: value_def_use_walker with: %1, e1.c0
+// CHECK-NEXT:  Def-use walk with path "e1.c0": %1 = argument of bb0 : $Optional<C>
+// CHECK-NEXT:  leafUse "c0": operand #1 of   %8 = apply %6(%5) : $@convention(thin) (@guaranteed C) -> ()
+// CHECK-NEXT:  end running test 2 of 3 on value_def_use_ref_casts: value_def_use_walker with: %1, e1.c0
+//
+// CHECK-LABEL: begin running test 3 of 3 on value_def_use_ref_casts: value_def_use_walker with: %1, e0
+// CHECK-NEXT:  Def-use walk with path "e0": %1 = argument of bb0 : $Optional<C>
+// CHECK-NEXT:  unmatchedPath "e0": operand #0 of   %5 = unchecked_ref_cast %1 : $Optional<C> to $C
+// CHECK-NEXT:  end running test 3 of 3 on value_def_use_ref_casts: value_def_use_walker with: %1, e0
+sil @value_def_use_ref_casts : $@convention(thin) (@guaranteed D, @guaranteed Optional<C>) -> () {
+bb0(%0 : $D, %1 : $Optional<C>):
+  specify_test "value_def_use_walker %0 c0"
+  specify_test "value_def_use_walker %1 e1.c0"
+  specify_test "value_def_use_walker %1 e0"
+  %2 = upcast %0 to $C
+  %3 = unchecked_ref_cast %2 to $Optional<C>
+  %4 = unchecked_ref_cast %0 to $C
+  %5 = unchecked_ref_cast %1 to $C
+  %6 = function_ref @use_c : $@convention(thin) (@guaranteed C) -> ()
+  %7 = apply %6(%4) : $@convention(thin) (@guaranteed C) -> ()
+  %8 = apply %6(%5) : $@convention(thin) (@guaranteed C) -> ()
+  fix_lifetime %3
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: begin running test 1 of 3 on value_def_use_forwarding: value_def_use_walker with: %0, c0
+// CHECK-NEXT:  Def-use walk with path "c0": %0 = argument of bb0 : $C
+// CHECK-NEXT:  leafUse "c0": operand #0 of   end_borrow %3 : $C
+// CHECK-NEXT:  leafUse "c0": operand #0 of   destroy_value %6 : $C
+// CHECK-NEXT:  unmatchedPath "c0": operand #1 of   %9 = mark_dependence %8 : $C on %6 : $C
+// CHECK-NEXT:  leafUse "c0": operand #0 of   destroy_value %9 : $C
+// CHECK-NEXT:  end running test 1 of 3 on value_def_use_forwarding: value_def_use_walker with: %0, c0
+//
+// CHECK-LABEL: begin running test 2 of 3 on value_def_use_forwarding: value_def_use_walker with: %1, c0
+// CHECK-NEXT:  Def-use walk with path "c0": %1 = argument of bb0 : $C
+// CHECK-NEXT:  leafUse "c0": operand #0 of   destroy_value %16 : $C
+// CHECK-NEXT:  end running test 2 of 3 on value_def_use_forwarding: value_def_use_walker with: %1, c0
+//
+// CHECK-LABEL: begin running test 3 of 3 on value_def_use_forwarding: value_def_use_walker with: %2
+// CHECK-NEXT:  Def-use walk with path "": %2 = argument of bb0 : $Builtin.Word
+// CHECK-NEXT:  leafUse "": operand #0 of   destroy_value %6 : $C
+// CHECK-NEXT:  unmatchedPath "": operand #1 of   %9 = mark_dependence %8 : $C on %6 : $C
+// CHECK-NEXT:  leafUse "": operand #0 of   destroy_value %9 : $C
+// CHECK-NEXT:  end running test 3 of 3 on value_def_use_forwarding: value_def_use_walker with: %2
+sil [ossa] @value_def_use_forwarding : $@convention(thin) (@guaranteed C, @owned C, Builtin.Word) -> () {
+bb0(%0 : @guaranteed $C, %1 : @owned $C, %2 : $Builtin.Word):
+  specify_test "value_def_use_walker %0 c0"
+  specify_test "value_def_use_walker %1 c0"
+  // Note: the walk also continues from the "bits" operand of `ref_to_bridge_object`.
+  specify_test "value_def_use_walker %2"
+  %3 = begin_borrow %0
+  %4 = ref_to_bridge_object %3, %2
+  %5 = bridge_object_to_ref %4 to $C
+  %6 = unchecked_ownership_conversion %5, @guaranteed to @owned
+  %7 = copy_value %6
+  %8 = move_value %7
+  %9 = mark_dependence %8 on %6
+  destroy_value %9
+  destroy_value %6
+  end_borrow %3
+  %13 = end_init_let_ref %1
+  (%14, %15) = begin_cow_mutation %13
+  %16 = end_cow_mutation %15
+  destroy_value %16
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: begin running test 1 of 1 on value_def_use_noncopyable: value_def_use_walker with: %0, s0
+// CHECK-NEXT:  Def-use walk with path "s0": %0 = argument of bb0 : $NC
+// CHECK-NEXT:  leafUse "s0": operand #0 of   destroy_value %1 : $NC
+// CHECK-NEXT:  leafUse "s0": operand #0 of   end_borrow %2 : $NC
+// CHECK-NEXT:  leafUse "": operand #0 of   fix_lifetime %3 : $Builtin.Int64
+// CHECK-NEXT:  end running test 1 of 1 on value_def_use_noncopyable: value_def_use_walker with: %0, s0
+sil [ossa] @value_def_use_noncopyable : $@convention(thin) (@owned NC) -> () {
+bb0(%0 : @owned $NC):
+  specify_test "value_def_use_walker %0 s0"
+  %1 = mark_unresolved_non_copyable_value [consumable_and_assignable] %0
+  %2 = begin_borrow %1
+  %3 = struct_extract %2, #NC.i
+  fix_lifetime %3
+  end_borrow %2
+  destroy_value %1
+  %r = tuple ()
+  return %r
+}
+
+// Only the first operand of `begin_dealloc_ref` is walked.
+// CHECK-LABEL: begin running test 1 of 2 on value_def_use_dealloc: value_def_use_walker with: %0
+// CHECK-NEXT:  Def-use walk with path "": %0 = argument of bb0 : $C
+// CHECK-NEXT:  leafUse "": operand #0 of   dealloc_ref %2 : $C
+// CHECK-NEXT:  end running test 1 of 2 on value_def_use_dealloc: value_def_use_walker with: %0
+//
+// CHECK-LABEL: begin running test 2 of 2 on value_def_use_dealloc: value_def_use_walker with: %1
+// CHECK-NEXT:  Def-use walk with path "":   %1 = alloc_ref $C
+// CHECK-NEXT:  leafUse "": operand #0 of   dealloc_ref %1 : $C
+// CHECK-NEXT:  end running test 2 of 2 on value_def_use_dealloc: value_def_use_walker with: %1
+sil @value_def_use_dealloc : $@convention(thin) (@owned C) -> () {
+bb0(%0 : $C):
+  specify_test "value_def_use_walker %0"
+  %1 = alloc_ref $C
+  specify_test "value_def_use_walker %1"
+  %2 = begin_dealloc_ref %0 of %1
+  dealloc_ref %2
+  dealloc_ref %1
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: begin running test 1 of 5 on value_def_use_control_flow: value_def_use_walker with: %0
+// CHECK-NEXT:  Def-use walk with path "": %0 = argument of bb0 : $S
+// CHECK-NEXT:  unmatchedPath "": operand #0 of   %13 = struct_extract %12 : $S, #S.b
+// CHECK-NEXT:  unmatchedPath "": operand #0 of   %7 = struct_extract %6 : $S, #S.a
+// CHECK-NEXT:  end running test 1 of 5 on value_def_use_control_flow: value_def_use_walker with: %0
+//
+// CHECK-LABEL: begin running test 2 of 5 on value_def_use_control_flow: value_def_use_walker with: %0, s0
+// CHECK-NEXT:  Def-use walk with path "s0": %0 = argument of bb0 : $S
+// CHECK-NEXT:  unmatchedPath "s0": operand #0 of   %13 = struct_extract %12 : $S, #S.b
+// CHECK-NEXT:  leafUse "": operand #0 of   fix_lifetime %7 : $Builtin.Int64
+// CHECK-NEXT:  end running test 2 of 5 on value_def_use_control_flow: value_def_use_walker with: %0, s0
+//
+// CHECK-LABEL: begin running test 3 of 5 on value_def_use_control_flow: value_def_use_walker with: %1, v**
+// CHECK-NEXT:  Def-use walk with path "v**":   %1 = enum $E, #E.b!enumelt, %0 : $S
+// CHECK-NEXT:  leafUse "v**": operand #0 of   fix_lifetime %3 : $Builtin.Int64
+// CHECK-NEXT:  leafUse "v**": operand #0 of   fix_lifetime %13 : $Builtin.Int64
+// CHECK-NEXT:  leafUse "v**": operand #0 of   fix_lifetime %7 : $Builtin.Int64
+// CHECK-NEXT:  end running test 3 of 5 on value_def_use_control_flow: value_def_use_walker with: %1, v**
+//
+// CHECK-LABEL: begin running test 4 of 5 on value_def_use_control_flow: value_def_use_walker with: %1, e0
+// CHECK-NEXT:  Def-use walk with path "e0":   %1 = enum $E, #E.b!enumelt, %0 : $S
+// CHECK-NEXT:  leafUse "": operand #0 of   fix_lifetime %3 : $Builtin.Int64
+// CHECK-NEXT:  end running test 4 of 5 on value_def_use_control_flow: value_def_use_walker with: %1, e0
+//
+// CHECK-LABEL: begin running test 5 of 5 on value_def_use_control_flow: value_def_use_walker with: %1, s0
+// CHECK-NEXT:  Def-use walk with path "s0":   %1 = enum $E, #E.b!enumelt, %0 : $S
+// CHECK-NEXT:  unmatchedPath "s0": operand #0 of   switch_enum %1 : $E, case #E.a!enumelt: bb1, case #E.b!enumelt: bb2, case #E.c!enumelt: bb3
+// CHECK-NEXT:  end running test 5 of 5 on value_def_use_control_flow: value_def_use_walker with: %1, s0
+sil @value_def_use_control_flow : $@convention(thin) (S) -> () {
+bb0(%0 : $S):
+  specify_test "value_def_use_walker %0"
+  specify_test "value_def_use_walker %0 s0"
+  specify_test "value_def_use_walker %1 v**"
+  specify_test "value_def_use_walker %1 e0"
+  specify_test "value_def_use_walker %1 s0"
+  %1 = enum $E, #E.b!enumelt, %0
+  switch_enum %1, case #E.a!enumelt: bb1, case #E.b!enumelt: bb2, case #E.c!enumelt: bb3
+
+bb1(%3 : $Builtin.Int64):
+  fix_lifetime %3
+  br bb4
+
+bb2(%5 : $S):
+  %6 = struct_extract %5, #S.a
+  fix_lifetime %6
+  br bb5(%5)
+
+bb3:
+  br bb4
+
+bb4:
+  br bb5(%0)
+
+bb5(%10 : $S):
+  %11 = struct_extract %10, #S.b
+  fix_lifetime %11
+  %r = tuple ()
+  return %r
+}
+
+//===----------------------------------------------------------------------===//
+//                            ValueUseDefWalker
+//===----------------------------------------------------------------------===//
+
+// Note that a `struct` or `tuple` with an empty path is reported as `unmatchedPath`.
+// CHECK-LABEL: begin running test 1 of 8 on value_use_def: value_use_def_walker with: %4
+// CHECK-NEXT:  Use-def walk with path "":   %4 = struct_extract %3 : $S, #S.b
+// CHECK-NEXT:  rootDef "s1": %1 = argument of bb0 : $S
+// CHECK-NEXT:  end running test 1 of 8 on value_use_def: value_use_def_walker with: %4
+//
+// CHECK-LABEL: begin running test 2 of 8 on value_use_def: value_use_def_walker with: %5
+// CHECK-NEXT:  Use-def walk with path "":   %5 = tuple (%0 : $Builtin.Int64, %3 : $S)
+// CHECK-NEXT:  unmatchedPath "":   %5 = tuple (%0 : $Builtin.Int64, %3 : $S)
+// CHECK-NEXT:  end running test 2 of 8 on value_use_def: value_use_def_walker with: %5
+//
+// CHECK-LABEL: begin running test 3 of 8 on value_use_def: value_use_def_walker with: %2, s0.s1
+// CHECK-NEXT:  Use-def walk with path "s0.s1":   %2 = struct $Outer (%0 : $Builtin.Int64, %1 : $S)
+// CHECK-NEXT:  rootDef "s1": %0 = argument of bb0 : $Builtin.Int64
+// CHECK-NEXT:  end running test 3 of 8 on value_use_def: value_use_def_walker with: %2, s0.s1
+//
+// CHECK-LABEL: begin running test 4 of 8 on value_use_def: value_use_def_walker with: %2, v**
+// CHECK-NEXT:  Use-def walk with path "v**":   %2 = struct $Outer (%0 : $Builtin.Int64, %1 : $S)
+// CHECK-NEXT:  rootDef "v**": %0 = argument of bb0 : $Builtin.Int64
+// CHECK-NEXT:  rootDef "v**": %1 = argument of bb0 : $S
+// CHECK-NEXT:  end running test 4 of 8 on value_use_def: value_use_def_walker with: %2, v**
+//
+// CHECK-LABEL: begin running test 5 of 8 on value_use_def: value_use_def_walker with: %5, v**
+// CHECK-NEXT:  Use-def walk with path "v**":   %5 = tuple (%0 : $Builtin.Int64, %3 : $S)
+// CHECK-NEXT:  rootDef "v**": %0 = argument of bb0 : $Builtin.Int64
+// CHECK-NEXT:  rootDef "v**": %1 = argument of bb0 : $S
+// CHECK-NEXT:  end running test 5 of 8 on value_use_def: value_use_def_walker with: %5, v**
+//
+// CHECK-LABEL: begin running test 6 of 8 on value_use_def: value_use_def_walker with: %6
+// CHECK-NEXT:  Use-def walk with path "":   %6 = tuple_extract %5 : $(Builtin.Int64, S), 1
+// CHECK-NEXT:  rootDef "": %1 = argument of bb0 : $S
+// CHECK-NEXT:  end running test 6 of 8 on value_use_def: value_use_def_walker with: %6
+//
+// CHECK-LABEL: begin running test 7 of 8 on value_use_def: value_use_def_walker with: %2, s2
+// CHECK-NEXT:  Use-def walk with path "s2":   %2 = struct $Outer (%0 : $Builtin.Int64, %1 : $S)
+// CHECK-NEXT:  unmatchedPath "":   %2 = struct $Outer (%0 : $Builtin.Int64, %1 : $S)
+// CHECK-NEXT:  end running test 7 of 8 on value_use_def: value_use_def_walker with: %2, s2
+//
+// CHECK-LABEL: begin running test 8 of 8 on value_use_def: value_use_def_walker with: %7, s0.2
+// CHECK-NEXT:  Use-def walk with path "s0.2":   %7 = struct $TS (%5 : $(Builtin.Int64, S))
+// CHECK-NEXT:  unmatchedPath "":   %5 = tuple (%0 : $Builtin.Int64, %3 : $S)
+// CHECK-NEXT:  end running test 8 of 8 on value_use_def: value_use_def_walker with: %7, s0.2
+sil @value_use_def : $@convention(thin) (Builtin.Int64, S) -> Builtin.Int64 {
+bb0(%0 : $Builtin.Int64, %1 : $S):
+  %2 = struct $Outer (%0, %1)
+  %3 = struct_extract %2, #Outer.s
+  %4 = struct_extract %3, #S.b
+  %5 = tuple (%0, %3)
+  specify_test "value_use_def_walker %4"
+  specify_test "value_use_def_walker %5"
+  specify_test "value_use_def_walker %2 s0.s1"
+  specify_test "value_use_def_walker %2 v**"
+  specify_test "value_use_def_walker %5 v**"
+  %6 = tuple_extract %5, 1
+  specify_test "value_use_def_walker %6"
+  // A path which doesn't match the type, e.g. if two different concrete types of an existential
+  // are visited for the same path.
+  specify_test "value_use_def_walker %2 s2"
+  %7 = struct $TS (%5)
+  specify_test "value_use_def_walker %7 s0.2"
+  return %4
+}
+
+// Each value is only visited once per path.
+// CHECK-LABEL: begin running test 1 of 1 on value_use_def_cache: value_use_def_walker with: %3, v**
+// CHECK-NEXT:  Use-def walk with path "v**":   %3 = tuple (%0 : $Builtin.Int64, %1 : $Builtin.Int64, %2 : $Builtin.Int64, %2 : $Builtin.Int64, %1 : $Builtin.Int64, %0 : $Builtin.Int64)
+// CHECK-NEXT:  rootDef "v**": %0 = argument of bb0 : $Builtin.Int64
+// CHECK-NEXT:  rootDef "v**": %1 = argument of bb0 : $Builtin.Int64
+// CHECK-NEXT:  rootDef "v**": %2 = argument of bb0 : $Builtin.Int64
+// CHECK-NEXT:  end running test 1 of 1 on value_use_def_cache: value_use_def_walker with: %3, v**
+sil @value_use_def_cache : $@convention(thin) (Builtin.Int64, Builtin.Int64, Builtin.Int64) -> () {
+bb0(%0 : $Builtin.Int64, %1 : $Builtin.Int64, %2 : $Builtin.Int64):
+  %3 = tuple (%0, %1, %2, %2, %1, %0)
+  specify_test "value_use_def_walker %3 v**"
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: begin running test 1 of 4 on value_use_def_enum: value_use_def_walker with: %2
+// CHECK-NEXT:  Use-def walk with path "":   %2 = unchecked_enum_data %1 : $E, #E.b!enumelt
+// CHECK-NEXT:  rootDef "": %0 = argument of bb0 : $S
+// CHECK-NEXT:  end running test 1 of 4 on value_use_def_enum: value_use_def_walker with: %2
+//
+// CHECK-LABEL: begin running test 2 of 4 on value_use_def_enum: value_use_def_walker with: %1, v**
+// CHECK-NEXT:  Use-def walk with path "v**":   %1 = enum $E, #E.b!enumelt, %0 : $S
+// CHECK-NEXT:  rootDef "v**": %0 = argument of bb0 : $S
+// CHECK-NEXT:  end running test 2 of 4 on value_use_def_enum: value_use_def_walker with: %1, v**
+//
+// CHECK-LABEL: begin running test 3 of 4 on value_use_def_enum: value_use_def_walker with: %1, e0
+// CHECK-NEXT:  Use-def walk with path "e0":   %1 = enum $E, #E.b!enumelt, %0 : $S
+// CHECK-NEXT:  unmatchedPath "e0":   %1 = enum $E, #E.b!enumelt, %0 : $S
+// CHECK-NEXT:  end running test 3 of 4 on value_use_def_enum: value_use_def_walker with: %1, e0
+//
+// CHECK-LABEL: begin running test 4 of 4 on value_use_def_enum: value_use_def_walker with: %3, v**
+// CHECK-NEXT:  Use-def walk with path "v**":   %3 = enum $E, #E.c!enumelt
+// CHECK-NEXT:  rootDef "v**":   %3 = enum $E, #E.c!enumelt
+// CHECK-NEXT:  end running test 4 of 4 on value_use_def_enum: value_use_def_walker with: %3, v**
+sil @value_use_def_enum : $@convention(thin) (S) -> () {
+bb0(%0 : $S):
+  %1 = enum $E, #E.b!enumelt, %0
+  %2 = unchecked_enum_data %1, #E.b!enumelt
+  specify_test "value_use_def_walker %2"
+  specify_test "value_use_def_walker %1 v**"
+  specify_test "value_use_def_walker %1 e0"
+  %3 = enum $E, #E.c!enumelt
+  specify_test "value_use_def_walker %3 v**"
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: begin running test 1 of 3 on value_use_def_multiple_values: value_use_def_walker with: %7
+// CHECK-NEXT:  Use-def walk with path "": (%6, **%7**) = destructure_struct %5 : $S
+// CHECK-NEXT:  rootDef "s1": %0 = argument of bb0 : $S
+// CHECK-NEXT:  end running test 1 of 3 on value_use_def_multiple_values: value_use_def_walker with: %7
+//
+// CHECK-LABEL: begin running test 2 of 3 on value_use_def_multiple_values: value_use_def_walker with: %9, c0
+// CHECK-NEXT:  Use-def walk with path "c0": (%8, **%9**) = begin_cow_mutation %2 : $C
+// CHECK-NEXT:  rootDef "c0": %2 = argument of bb0 : $C
+// CHECK-NEXT:  end running test 2 of 3 on value_use_def_multiple_values: value_use_def_walker with: %9, c0
+//
+// CHECK-LABEL: begin running test 3 of 3 on value_use_def_multiple_values: value_use_def_walker with: %13
+// CHECK-NEXT:  Use-def walk with path "": (%12, **%13**, %14) = begin_apply %11() : $@yield_once @convention(thin) () -> (@yields Builtin.Int64, @yields Builtin.Int64)
+// CHECK-NEXT:  rootDef "": (%12, **%13**, %14) = begin_apply %11() : $@yield_once @convention(thin) () -> (@yields Builtin.Int64, @yields Builtin.Int64)
+// CHECK-NEXT:  end running test 3 of 3 on value_use_def_multiple_values: value_use_def_walker with: %13
+sil [ossa] @value_use_def_multiple_values : $@convention(thin) (S, Builtin.Int64, @owned C) -> () {
+bb0(%0 : $S, %1 : $Builtin.Int64, %2 : @owned $C):
+  %3 = tuple (%1, %0)
+  (%4, %5) = destructure_tuple %3
+  (%6, %7) = destructure_struct %5
+  specify_test "value_use_def_walker %7"
+  (%8, %9) = begin_cow_mutation %2
+  specify_test "value_use_def_walker %9 c0"
+  destroy_value %9
+  %11 = function_ref @coroutine : $@yield_once @convention(thin) () -> (@yields Builtin.Int64, @yields Builtin.Int64)
+  (%12, %13, %14) = begin_apply %11() : $@yield_once @convention(thin) () -> (@yields Builtin.Int64, @yields Builtin.Int64)
+  specify_test "value_use_def_walker %13"
+  end_apply %14 as $()
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: begin running test 1 of 4 on value_use_def_existential: value_use_def_walker with: %1, x.c0
+// CHECK-NEXT:  Use-def walk with path "x.c0":   %1 = init_existential_ref %0 : $C : $C, $AnyObject
+// CHECK-NEXT:  rootDef "c0": %0 = argument of bb0 : $C
+// CHECK-NEXT:  end running test 1 of 4 on value_use_def_existential: value_use_def_walker with: %1, x.c0
+//
+// CHECK-LABEL: begin running test 2 of 4 on value_use_def_existential: value_use_def_walker with: %1, c0
+// CHECK-NEXT:  Use-def walk with path "c0":   %1 = init_existential_ref %0 : $C : $C, $AnyObject
+// CHECK-NEXT:  unmatchedPath "c0":   %1 = init_existential_ref %0 : $C : $C, $AnyObject
+// CHECK-NEXT:  end running test 2 of 4 on value_use_def_existential: value_use_def_walker with: %1, c0
+//
+// CHECK-LABEL: begin running test 3 of 4 on value_use_def_existential: value_use_def_walker with: %2, c0
+// CHECK-NEXT:  Use-def walk with path "c0":   %2 = open_existential_ref %1 : $AnyObject to $@opened(6, AnyObject) Self
+// CHECK-NEXT:  rootDef "c0": %0 = argument of bb0 : $C
+// CHECK-NEXT:  end running test 3 of 4 on value_use_def_existential: value_use_def_walker with: %2, c0
+//
+// CHECK-LABEL: begin running test 4 of 4 on value_use_def_existential: value_use_def_walker with: %3
+// CHECK-NEXT:  Use-def walk with path "":   %3 = unchecked_ref_cast %1 : $AnyObject to $C
+// CHECK-NEXT:  rootDef "":   %3 = unchecked_ref_cast %1 : $AnyObject to $C
+// CHECK-NEXT:  end running test 4 of 4 on value_use_def_existential: value_use_def_walker with: %3
+sil @value_use_def_existential : $@convention(thin) (@guaranteed C) -> () {
+bb0(%0 : $C):
+  %1 = init_existential_ref %0 : $C : $C, $AnyObject
+  specify_test "value_use_def_walker %1 x.c0"
+  specify_test "value_use_def_walker %1 c0"
+  %2 = open_existential_ref %1 to $@opened(6, AnyObject) Self
+  specify_test "value_use_def_walker %2 c0"
+  // Casting from a class existential is a root.
+  %3 = unchecked_ref_cast %1 to $C
+  specify_test "value_use_def_walker %3"
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: begin running test 1 of 4 on value_use_def_ref_casts: value_use_def_walker with: %3, e1.c0
+// CHECK-NEXT:  Use-def walk with path "e1.c0":   %3 = unchecked_ref_cast %2 : $C to $Optional<C>
+// CHECK-NEXT:  rootDef "c0": %0 = argument of bb0 : $D
+// CHECK-NEXT:  end running test 1 of 4 on value_use_def_ref_casts: value_use_def_walker with: %3, e1.c0
+//
+// CHECK-LABEL: begin running test 2 of 4 on value_use_def_ref_casts: value_use_def_walker with: %3, e0
+// CHECK-NEXT:  Use-def walk with path "e0":   %3 = unchecked_ref_cast %2 : $C to $Optional<C>
+// CHECK-NEXT:  unmatchedPath "e0":   %2 = upcast %0 : $D to $C
+// CHECK-NEXT:  end running test 2 of 4 on value_use_def_ref_casts: value_use_def_walker with: %3, e0
+//
+// CHECK-LABEL: begin running test 3 of 4 on value_use_def_ref_casts: value_use_def_walker with: %4, c0
+// CHECK-NEXT:  Use-def walk with path "c0":   %4 = unchecked_ref_cast %1 : $Optional<C> to $C
+// CHECK-NEXT:  rootDef "e1.c0": %1 = argument of bb0 : $Optional<C>
+// CHECK-NEXT:  end running test 3 of 4 on value_use_def_ref_casts: value_use_def_walker with: %4, c0
+//
+// CHECK-LABEL: begin running test 4 of 4 on value_use_def_ref_casts: value_use_def_walker with: %5
+// CHECK-NEXT:  Use-def walk with path "":   %5 = unchecked_ref_cast %2 : $C to $D
+// CHECK-NEXT:  rootDef "": %0 = argument of bb0 : $D
+// CHECK-NEXT:  end running test 4 of 4 on value_use_def_ref_casts: value_use_def_walker with: %5
+sil @value_use_def_ref_casts : $@convention(thin) (@guaranteed D, @guaranteed Optional<C>) -> () {
+bb0(%0 : $D, %1 : $Optional<C>):
+  %2 = upcast %0 to $C
+  %3 = unchecked_ref_cast %2 to $Optional<C>
+  specify_test "value_use_def_walker %3 e1.c0"
+  specify_test "value_use_def_walker %3 e0"
+  %4 = unchecked_ref_cast %1 to $C
+  specify_test "value_use_def_walker %4 c0"
+  %5 = unchecked_ref_cast %2 to $D
+  specify_test "value_use_def_walker %5"
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: begin running test 1 of 2 on value_use_def_forwarding: value_use_def_walker with: %9, c0
+// CHECK-NEXT:  Use-def walk with path "c0":   %9 = mark_dependence %8 : $C on %6 : $C
+// CHECK-NEXT:  rootDef "c0": %0 = argument of bb0 : $C
+// CHECK-NEXT:  end running test 1 of 2 on value_use_def_forwarding: value_use_def_walker with: %9, c0
+//
+// CHECK-LABEL: begin running test 2 of 2 on value_use_def_forwarding: value_use_def_walker with: %14, c0
+// CHECK-NEXT:  Use-def walk with path "c0":   %14 = end_cow_mutation %13 : $C
+// CHECK-NEXT:  rootDef "c0": %1 = argument of bb0 : $C
+// CHECK-NEXT:  end running test 2 of 2 on value_use_def_forwarding: value_use_def_walker with: %14, c0
+sil [ossa] @value_use_def_forwarding : $@convention(thin) (@guaranteed C, @owned C, Builtin.Word) -> () {
+bb0(%0 : @guaranteed $C, %1 : @owned $C, %2 : $Builtin.Word):
+  %3 = begin_borrow %0
+  %4 = ref_to_bridge_object %3, %2
+  %5 = bridge_object_to_ref %4 to $C
+  %6 = unchecked_ownership_conversion %5, @guaranteed to @owned
+  %7 = copy_value %6
+  %8 = move_value %7
+  %9 = mark_dependence %8 on %6
+  specify_test "value_use_def_walker %9 c0"
+  destroy_value %9
+  destroy_value %6
+  end_borrow %3
+  %13 = end_init_let_ref %1
+  %14 = end_cow_mutation %13
+  specify_test "value_use_def_walker %14 c0"
+  destroy_value %14
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: begin running test 1 of 1 on value_use_def_dealloc: value_use_def_walker with: %2
+// CHECK-NEXT:  Use-def walk with path "":   %2 = begin_dealloc_ref %0 : $C of %1 : $C
+// CHECK-NEXT:  rootDef "": %0 = argument of bb0 : $C
+// CHECK-NEXT:  end running test 1 of 1 on value_use_def_dealloc: value_use_def_walker with: %2
+sil @value_use_def_dealloc : $@convention(thin) (@owned C) -> () {
+bb0(%0 : $C):
+  %1 = alloc_ref $C
+  %2 = begin_dealloc_ref %0 of %1
+  specify_test "value_use_def_walker %2"
+  dealloc_ref %2
+  dealloc_ref %1
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: begin running test 1 of 1 on value_use_def_noncopyable: value_use_def_walker with: %1, s0
+// CHECK-NEXT:  Use-def walk with path "s0":   %1 = mark_unresolved_non_copyable_value [consumable_and_assignable] %0 : $NC
+// CHECK-NEXT:  rootDef "s0": %0 = argument of bb0 : $NC
+// CHECK-NEXT:  end running test 1 of 1 on value_use_def_noncopyable: value_use_def_walker with: %1, s0
+sil [ossa] @value_use_def_noncopyable : $@convention(thin) (@owned NC) -> () {
+bb0(%0 : @owned $NC):
+  %1 = mark_unresolved_non_copyable_value [consumable_and_assignable] %0
+  specify_test "value_use_def_walker %1 s0"
+  destroy_value %1
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: begin running test 1 of 3 on value_use_def_control_flow: value_use_def_walker with: %4
+// CHECK-NEXT:  Use-def walk with path "": %4 = argument of bb1 : $Builtin.Int64
+// CHECK-NEXT:  unmatchedPath "e0":   %2 = enum $E, #E.b!enumelt, %0 : $S
+// CHECK-NEXT:  end running test 1 of 3 on value_use_def_control_flow: value_use_def_walker with: %4
+//
+// CHECK-LABEL: begin running test 2 of 3 on value_use_def_control_flow: value_use_def_walker with: %6, s0
+// CHECK-NEXT:  Use-def walk with path "s0": %6 = argument of bb2 : $S
+// CHECK-NEXT:  rootDef "s0": %0 = argument of bb0 : $S
+// CHECK-NEXT:  end running test 2 of 3 on value_use_def_control_flow: value_use_def_walker with: %6, s0
+//
+// CHECK-LABEL: begin running test 3 of 3 on value_use_def_control_flow: value_use_def_walker with: %9, s1
+// CHECK-NEXT:  Use-def walk with path "s1": %9 = argument of bb4 : $S
+// CHECK-NEXT:  rootDef "s1": %0 = argument of bb0 : $S
+// CHECK-NEXT:  rootDef "s1": %0 = argument of bb0 : $S
+// CHECK-NEXT:  end running test 3 of 3 on value_use_def_control_flow: value_use_def_walker with: %9, s1
+sil @value_use_def_control_flow : $@convention(thin) (S, Builtin.Int64) -> () {
+bb0(%0 : $S, %1 : $Builtin.Int64):
+  %2 = enum $E, #E.b!enumelt, %0
+  switch_enum %2, case #E.a!enumelt: bb1, case #E.b!enumelt: bb2, case #E.c!enumelt: bb3
+
+bb1(%4 : $Builtin.Int64):
+  specify_test "value_use_def_walker %4"
+  br bb4(%0)
+
+bb2(%6 : $S):
+  specify_test "value_use_def_walker %6 s0"
+  br bb4(%6)
+
+bb3:
+  br bb4(%0)
+
+bb4(%9 : $S):
+  specify_test "value_use_def_walker %9 s1"
+  %r = tuple ()
+  return %r
+}

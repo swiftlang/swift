@@ -92,3 +92,27 @@ bb0(%value : $IInterface):
   %result = tuple ()
   return %result : $()
 }
+
+// The walkers in WalkUtils handle `open_com_existential` like `open_existential_ref`.
+// FORWARD-LABEL: begin running test 1 of 3 on walk_utils: value_def_use_walker with: %value, x
+// FORWARD-NEXT:  Def-use walk with path "x": %0 = argument of bb0 : $any IInterface
+// FORWARD-NEXT:  leafUse "": operand #0 of   fix_lifetime %1 : $@opened(5, any IInterface) Self
+// FORWARD-NEXT:  end running test 1 of 3 on walk_utils
+// FORWARD-LABEL: begin running test 2 of 3 on walk_utils: value_def_use_walker with: %value, s0
+// FORWARD-NEXT:  Def-use walk with path "s0": %0 = argument of bb0 : $any IInterface
+// FORWARD-NEXT:  unmatchedPath "s0": operand #0 of   %1 = open_com_existential %0 : $any IInterface to $@opened(5, any IInterface) Self
+// FORWARD-NEXT:  end running test 2 of 3 on walk_utils
+// FORWARD-LABEL: begin running test 3 of 3 on walk_utils: value_use_def_walker with: %opened
+// FORWARD-NEXT:  Use-def walk with path "":   %1 = open_com_existential %0 : $any IInterface to $@opened(5, any IInterface) Self
+// FORWARD-NEXT:  rootDef "x": %0 = argument of bb0 : $any IInterface
+// FORWARD-NEXT:  end running test 3 of 3 on walk_utils
+sil @walk_utils : $@convention(thin) (@guaranteed IInterface) -> () {
+bb0(%value : $IInterface):
+  specify_test "value_def_use_walker %value x"
+  specify_test "value_def_use_walker %value s0"
+  %opened = open_com_existential %value : $IInterface to $@opened(5, IInterface) Self
+  specify_test "value_use_def_walker %opened"
+  fix_lifetime %opened : $@opened(5, IInterface) Self
+  %result = tuple ()
+  return %result : $()
+}
