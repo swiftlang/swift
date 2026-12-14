@@ -222,7 +222,7 @@ Here are the existential generic signatures for the existential types we looked 
 \end{enumerate}
 \end{example}
 
-\section{Opening Existentials}\label{sec:opening existentials}
+\section{Existential Opening}\label{sec:existential opening}
 
 To do anything interesting with a value of existential type, the existential must first be \IndexDefinition{existential opening}\emph{opened} to reveal the concrete type payload inside. This existential opening operation is implicit in Swift's surface syntax. There are two kinds of existential opening:
 \begin{enumerate}
@@ -872,7 +872,7 @@ The next set of conversions are the basic conversions on values in terms of whic
 \begin{itemize}
 \item \index{existential type!subtype relation}\textbf{Concrete type to existential conversions} wrap concrete types in existential types, as long as the concrete type satisfies the existential's constraint type. Note that conversions of archetypes to existential types are part of this case as well.
 
-Informally, this means the concrete type conforms to each protocol, is a subclass of the superclass bound if one is specified, and has the appropriate type witness for each primary associated type. Formally, we can \index{requirement decomposition}decompose the constraint type into a list of requirements with \AlgRef{expand conformance req algorithm}, \index{substituted requirement}substitute the subject type of each one with the concrete type, and apply \AlgRef{reqissatisfied}.
+Informally, this means the concrete type conforms to each protocol, is a subclass of the superclass bound if one is specified, and has the appropriate type witness for each primary associated type. Formally, we can \index{requirement decomposition}decompose the constraint type into a list of requirements with \AlgRef{expand conformance req algorithm}, \index{substituted requirement}substitute the subject type of each one with the concrete type, and apply \AlgRef{alg:req satisfied}.
 
 For example:
 \begin{itemize}
@@ -963,7 +963,7 @@ Finally, while the full set of supported conversions is rather complex, we take 
 
 \section{Runtime Representation}\label{sec:existential representation}
 
-The \index{existential type!runtime representation}runtime representation of an existential value depends on its constraint type; we try to use the most specialized representation that can still hold any possible concrete type. To determine this representation, we begin by breaking down the constraint type into its constituent parts. We get a structure known as an \IndexDefinition{existential layout}\emph{existential layout}, which consists of the following:
+The \index{existential type!runtime representation}runtime representation of an existential value depends on its constraint type; we try to use the most specialized representation that can still hold any possible concrete type that can satisfy the constraint. To determine this representation, we begin by breaking down the constraint type into its constituent parts. We get a structure known as an \IndexDefinition{existential layout}\emph{existential layout}, which consists of the following:
 \begin{enumerate}
 \item A list of \index{protocol declaration!existential layout}protocol declarations, minimal with respect to protocol inheritance, and sorted using \AlgRef{linear protocol order}.
 \item A \index{superclass bound!existential layout}superclass bound, if there is one.
@@ -1288,9 +1288,9 @@ Key source files:
 \apiref{TypeBase}{class}
 See also \SecRef{src:types}.
 \begin{itemize}
-\item \texttt{isConstraintType()} answers if this is a valid \IndexSource{constraint type}protocol type, protocol composition type, or parameterized protocol type. (This specifically excludes the case of a class type from \DefRef{def:constraint type}, because a bare class type cannot be the constraint type of an existential type.)
-\item \texttt{isExistentialType()} answers if this is a constraint type that is not a class type, or an \texttt{ExistentialType}. This predicate is anachronistic, because bare constraint types should no longer appear as the types of expressions. New code should be written to check \texttt{is<ExistentialType>()} instead.
-\item \texttt{isAnyExistentialType()} answers if this is a constraint type, \texttt{ExistentialType}, or \texttt{ExistentialMetatypeType}. Once again, the bare constraint type behavior is deprecated.
+\item \texttt{isConstraintType()} answers if this type is a \IndexSource{constraint type}protocol, protocol composition, or parameterized protocol type. (Unlike \DefRef{def:constraint type}, this returns false with a class type, because a bare class type cannot be the constraint type of an existential.)
+\item \texttt{isExistentialType()} answers if this is a constraint type that is not a class type, or an \texttt{ExistentialType}. It is usually better to check one or the other instead.
+\item \texttt{isAnyExistentialType()} answers if this is a constraint type, \texttt{ExistentialType}, or \texttt{ExistentialMetatypeType}. Once again, its use is discouraged.
 \item \texttt{getExistentialLayout()} returns this type's \texttt{ExistentialLayout} if this is an existential type or existential metatype, otherwise signals an assertion.
 \end{itemize}
 
@@ -1316,7 +1316,7 @@ A \IndexSource{protocol type}protocol type.
 A \IndexSource{protocol composition type}protocol composition type.
 \begin{enumerate}
 \item \texttt{getMembers()} returns an \texttt{ArrayRef<Type>} containing all of the existential type's members.
-\item \texttt{getMinimalCanonicalType()} returns a more strongly minimized form of this protocol composition type, which omits any protocol term made redundant by a conformance of a superclass. This is only used for \IndexSource{redeclaration checking}redeclaration checking.
+\item \texttt{getMinimalCanonicalType()} returns a minimized form which omits any protocol term redundant by a conformance of a superclass. This is used for \IndexSource{redeclaration checking}redeclaration checking.
 \item \texttt{hasExplicitAnyObject()} answers if this is a canonical protocol composition type with an explicit \IndexSource{AnyObject@\texttt{AnyObject}!existential type}\texttt{AnyObject} member.
 \end{enumerate}
 
@@ -1364,7 +1364,6 @@ Key source files:
 \begin{itemize}
 \item \SourceFile{include/swift/AST/GenericEnvironment.h}
 \item \SourceFile{include/swift/AST/GenericSignature.h}
-\item \SourceFile{lib/AST/ASTContext.cpp}
 \item \SourceFile{lib/AST/GenericEnvironment.cpp}
 \item \SourceFile{lib/AST/GenericSignature.cpp}
 \end{itemize}
@@ -1380,10 +1379,13 @@ See also \SecRef{src:archetypes}.
 \begin{itemize}
 \item \texttt{forOpenedExistential()} creates a fresh \IndexSource{existential generic environment}existential generic environment. There are two overloads; the first takes the original existential type together with a unique identifier, the second takes the \IndexSource{existential generic signature}existential generic signature, \IndexSource{generalized existential type}generalized existential type, and \IndexSource{generalization substitution map}generalization substitution map. The first calls the second with the result of \texttt{getOpenedExistentialSignature()}.
 \item \texttt{getKind()} returns \texttt{GenericEnvironment::Kind::Existential} in this case.
-\item \texttt{getOpenedExistentialType()} returns the original existential type for this existential environment.
-\item \texttt{getOpenedExistentialID()} returns the unique identifier for this existential environment.
-\item \texttt{getOuterSubstitutions()} returns the generalization substitution map for this existential environment. This is rarely used, because \texttt{mapTypeIntoEnvironment()} applies it when necessary.
 \item \texttt{mapTypeIntoEnvironment()} implements \AlgRef{alg:map into existential environment}.
+\end{itemize}
+The below are only valid with an existential environment:
+\begin{itemize}
+\item \texttt{getOpenedExistentialType()} returns the original existential type.
+\item \texttt{getOpenedExistentialID()} returns the unique identifier.
+\item \texttt{getOuterSubstitutions()} returns the generalization substitution map. This is rarely used, because \texttt{mapTypeIntoEnvironment()} applies it when necessary.
 \end{itemize}
 
 \apiref{ArchetypeType}{class}
@@ -1395,8 +1397,8 @@ See also \SecRef{src:archetypes}.
 \apiref{ExistentialArchetypeType}{class}
 Subclass of \texttt{ArchetypeType} representing an \IndexSource{existential archetype}existential archetype.
 \begin{itemize}
-\item \texttt{getGenericEnvironment()} returns this archetype's generic environment, which will always be an existential generic environment in the case of an existential archetype.
-\item \texttt{get()} creates a new existential generic environment with a fresh unique identifier for the given existential type, and returns the existential archetype that represents the \IndexSource{existential Self type@existential \tSelf\ type}\tSelf\ in this environment. To get the existential archetype for \tSelf\ from an existing existential generic environment, use \texttt{mapTypeIntoEnvironment()} on that environment instead.
+\item \texttt{getGenericEnvironment()} returns this archetype's generic environment, which will always be an existential environment in the case of an existential archetype.
+\item \texttt{get()} creates a new existential generic environment with a fresh unique identifier for the given existential type, and returns the existential archetype that represents \IndexSource{existential Self type@existential \tSelf\ type}\tSelf\ in this environment. To get the existential archetype for \tSelf\ from an existing existential environment, use \texttt{mapTypeIntoEnvironment()} instead.
 \item \texttt{getAny()} is like \texttt{get()}, but also handles the case where the given constraint type is wrapped in any number of levels of \IndexSource{existential metatype}\texttt{ExistentialMetatypeType}, by unwrapping each existential metatype, forming an existential archetype, and wrapping the result with a (concrete) \texttt{MetatypeType}.
 \end{itemize}
 
@@ -1408,13 +1410,10 @@ Key source files:
 \item \SourceFile{lib/Sema/OpenedExistentials.cpp}
 \end{itemize}
 
-The actual implementation of existential opening and erasure is slightly more involved than the idealized description in \SecRef{sec:opening existentials} and \SecRef{sec:existential erasure}. The main difference is that instead of opening an existential and then checking if the opened function type is a subtype of the erased function type, we attempt to evaluate if opening can take place before we open the existential.
+The actual implementation of existential opening and erasure differs from the idealized description in \SecRef{sec:existential opening} and \SecRef{sec:existential erasure}. The primary difference is that instead of opening an existential and then checking if the opened function type is a subtype of the erased function type, we attempt to evaluate if opening can take place before we open the existential.
 
 \apiref{swift::findGenericParameterReferences()}{function}
 Finds all references to the given generic parameter type in the interface type of a value declaration. Also takes a parameter index to skip, which is the case when opening an arbitrary existential argument in a call to a generic function.
-
-\apiref{swift::findExistentialSelfReferences()}{function}
-Wrapper around the above that performs this check with the \IndexSource{protocol Self type@protocol \tSelf\ type}protocol \tSelf\ type. This entry point is used from protocol conformance checking, to enforce some restrictions on the appearance of the protocol \tSelf\ type in the value requirements of a protocol conformed to by a class.
 
 \apiref{GenericParameterReferenceInfo}{struct}
 Return type of the two functions above.
@@ -1445,7 +1444,6 @@ Transform a type containing existential archetypes into a type containing the co
 Key source files:
 \begin{itemize}
 \item \SourceFile{include/swift/AST/ExistentialLayout.h}
-\item \SourceFile{lib/AST/Type.cpp}
 \end{itemize}
 
 \apiref{ExistentialLayout}{class}
