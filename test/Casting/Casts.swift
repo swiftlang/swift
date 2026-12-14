@@ -1215,4 +1215,45 @@ CastsTests.test("Metatype satisfies a conformance declared on its metaclass root
 }
 #endif
 
+// rdar://195116718
+// `NSError` conforms to `CustomStringConvertible`, but a cast from an `Error`
+// to a protocol doesn't bridge to `NSError`.  The compiler used to claim that
+// `error is CustomStringConvertible` was always true.
+#if _runtime(_ObjC)
+enum ErrorWithoutDescription: Error { case a }
+enum ErrorWithDescription: Error, CustomStringConvertible {
+  case a
+  var description: String { "described" }
+}
+CastsTests.test("Error to a protocol only NSError conforms to") {
+  func isDescribed(_ e: any Error) -> Bool { e is CustomStringConvertible }
+  func asDescribed(_ e: any Error) -> CustomStringConvertible? {
+    e as? CustomStringConvertible
+  }
+  func isNSObjectProtocol(_ e: any Error) -> Bool { e is NSObjectProtocol }
+  func isDescribedGeneric<T: Error>(_ t: T) -> Bool {
+    t is CustomStringConvertible
+  }
+
+  expectFalse(isDescribed(ErrorWithoutDescription.a))
+  expectNil(asDescribed(ErrorWithoutDescription.a))
+  expectFalse(isNSObjectProtocol(ErrorWithoutDescription.a))
+  expectFalse(isDescribedGeneric(ErrorWithoutDescription.a))
+  expectFalse(ErrorWithoutDescription.a is CustomStringConvertible)
+  expectNil(runtimeCast(ErrorWithoutDescription.a as any Error,
+                        to: CustomStringConvertible.self))
+
+  expectTrue(isDescribed(ErrorWithDescription.a))
+  expectEqual("described", asDescribed(ErrorWithDescription.a)?.description)
+  expectTrue(isDescribedGeneric(ErrorWithDescription.a))
+
+  let nsError = NSError(domain: "d", code: 1)
+  expectTrue(isDescribed(nsError))
+  expectTrue(isNSObjectProtocol(nsError))
+
+  // A cast to `NSError` itself does bridge.
+  expectTrue((ErrorWithoutDescription.a as any Error) is NSError)
+}
+#endif
+
 runAllTests()
