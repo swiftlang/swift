@@ -261,7 +261,7 @@ Type substitution treats a dependent member type as an indivisible atomic elemen
 \[ \texttt{Array<\rT.Element>} \otimes \Sigma = \texttt{Array<Int>} \]
 \FigRef{subst fig dmt} illustrates the transformation.
 
-\paragraph{Archetypes.} In \ChapRef{chap:archetypes}, we will meet \index{archetype type}\emph{archetypes}, an alternate representation which combines a type parameter with a generic signature. There are three kinds of archetype. A \emph{primary} archetype acts like the type parameter it represents, as far as type substitution is concerned. Substitution of \emph{opaque} and \emph{existential} archetypes is different, and will be described in \SecRef{sec:opaque archetypes} and \SecRef{sec:opening existentials}.
+\paragraph{Archetypes.} In \ChapRef{chap:archetypes}, we will meet \index{archetype type}\emph{archetypes}, an alternate representation which combines a type parameter with a generic signature. There are three kinds of archetype. A \emph{primary} archetype acts like the type parameter it represents, as far as type substitution is concerned. Substitution of \emph{opaque} and \emph{existential} archetypes is different, and will be described in \SecRef{sec:opaque archetypes} and \SecRef{sec:existential opening}.
 
 \paragraph{Substitution failure.}
 Type substitution outputs an error type if the original type contains a type parameter that is not valid in the substitution map's input generic signature. Type substitution might also produce an error type if the substitution map's replacement types contain error types, or if one of the conformances stored in the substitution map is invalid. This is called \IndexDefinition{substitution failure}\emph{substitution failure}, and it indicates an error was diagnosed elsewhere in the user's program. The compiler does not proceed to \index{SILGen}SILGen if errors were diagnosed, and so error types should not appear after type checking.
@@ -627,7 +627,7 @@ This happens to be a \emph{concrete} category, where every object is a set and e
 
 \section{Generic Classes}\label{sec:generic classes}
 
-The Swift language supports \IndexDefinition{subclassing}\emph{subclassing}, or \index{inheritance|see{subclassing}}\emph{inheritance}. After some preliminaries, we will use the type substitution algebra to describe the interaction between subclassing and generics. This will be useful when we discuss the semantics of \index{superclass requirements}superclass requirements in later chapters. Since superclass requirements are not an essential part of the core Swift generics model, the reader can safely skip this section on a first reading.
+The Swift language supports \index{inheritance|see{class inheritance}}\IndexDefinition{class inheritance}\emph{class inheritance}. After some preliminaries, we will use the type substitution algebra to describe the interaction between subclassing and generics. This will be useful when we discuss the semantics of \index{superclass requirements}superclass requirements in later chapters. Since superclass requirements are not an essential part of the core Swift generics model, the reader can safely skip this section on a first reading.
 
 An inheritance relationship is established when some \index{class declaration!superclass type}class declaration, known as the \emph{subclass}, states a \IndexDefinition{superclass type}\emph{superclass type} in its \index{inheritance clause!class declaration}inheritance clause. Unlike \index{C++}C++, Swift does not allow multiple inheritance, so a class declaration can have at most one superclass type. Unlike \index{Java}Java, there is no distinguished \texttt{Object} class at the root of the hierarchy, so it is common to have class declarations with no superclass type at all.
 \begin{example}
@@ -803,13 +803,14 @@ We can generalize this as follows. We are given a class type together with the p
 
 This algorithm returns the type of the \Index{self parameter@\texttt{self} parameter}\texttt{self} parameter as seen ``inside'' the referenced member. To get the substitution map for the reference, we ask this type for its context substitution map. This is known as the \IndexDefinition{superclass substitution map}\emph{superclass substitution map}.
 
-This wraps up our discussion of subclassing for now. In later chapters, we will learn more about this topic, and in particular, we will see how this all intersects with superclass requirements in a generic signature:
+This wraps up our discussion of class discussion for now. In later chapters, we will learn more about this topic:
 \begin{itemize}
 \item \ChapRef{chap:conformances} explains how a subclass inherits conformances from its superclass.
 \item \SecRef{sec:local requirements} explains how archetypes behave when their type parameter is subject to a superclass requirement.
 \item \SecRef{identtyperepr} explains how type resolution resolves a reference to a member type declared in the superclass of a base type.
-\item \SecRef{checking generic arguments} explains how we can check if a substitution map satisfies a superclass requirement.
-\item \SecRef{sec:requirement desugaring} and \SecRef{minimal requirements} explain what it means for the user's program to state a superclass requirement that is either redundant or in conflict with some other requirement.
+\item \SecRef{checking generic arguments} shows how we can check if a substitution map satisfies a superclass requirement.
+\item \SecRef{sec:requirement desugaring} discusses how we build generic signatures that involve superclass requirements.
+\item \SecRef{sec:concrete types} and \SecRef{sec:rqm type witnesses} explain further implementation details of superclass requirements, such as deducing consequences and checking for conflicts.
 \end{itemize}
 
 \section{SIL Type Lowering}\label{sec:type lowering}
@@ -1246,7 +1247,7 @@ if (subMap1.getCanonical() == subMap2.getCanonical()) ...;
 \end{Verbatim}
 However, unlike types, checking two substitution maps for equality is rare. The fact that they are uniquely-allocated is more of a performance optimization than anything else.
 
-\subsection*{Subclassing}
+\subsection*{Generic Classes}
 
 \apiref{ClassDecl}{class}
 See also \SecRef{src:declarations}.
