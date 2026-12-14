@@ -103,6 +103,8 @@ ERROR(error_option_missing_required_argument, none,
       "option '%0' is missing a required argument (%1)", (StringRef, StringRef))
 ERROR(error_option_missing_required_output_kind, none,
       "option '%0' is missing required '%1' output", (StringRef, StringRef))
+ERROR(error_option_requires_option, none,
+      "option '%0' requires '%1'", (StringRef, StringRef))
 
 ERROR(cannot_open_file,none,
       "cannot open file '%0' (%1)", (StringRef, StringRef))

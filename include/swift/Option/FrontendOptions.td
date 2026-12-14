@@ -1743,13 +1743,16 @@ def scanner_debug_write_output: Flag<["-"], "scanner-debug-write-output">,
   HelpText<"Write generated output from scanner for debugging purpose">,
   Flags<[HelpHidden]>;
 
-def gen_reproducer : Flag<["-"], "gen-reproducer">,
-                     HelpText<"Generate a reproducer for current compilation.">;
-def gen_reproducer_dir
-    : Separate<["-"], "gen-reproducer-dir">,
-      HelpText<"Path to directory where reproducers write to.">;
-
 } // end let Flags = [FrontendOption, NoDriverOption, HelpHidden]
+
+// Generating a reproducer doesn't change the compilation, so the cache key
+// computed for it is the key of the compilation being reproduced.
+def gen_reproducer : Flag<["-"], "gen-reproducer">,
+  HelpText<"Generate a reproducer for current compilation.">,
+  Flags<[FrontendOption, NoDriverOption, HelpHidden, CacheInvariant]>;
+def gen_reproducer_dir : Separate<["-"], "gen-reproducer-dir">,
+  HelpText<"Path to directory where reproducers write to.">,
+  Flags<[FrontendOption, NoDriverOption, HelpHidden, CacheInvariant]>;
 
 def disable_experimental_parser_round_trip : Flag<["-"],
   "disable-experimental-parser-round-trip">,

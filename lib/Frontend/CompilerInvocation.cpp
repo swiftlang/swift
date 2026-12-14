@@ -3946,9 +3946,8 @@ ParseIRGenArgs(IRGenOptions &Opts, ArgList &Args, DiagnosticEngine &Diags,
         Diags.diagnose(SourceLoc(),
                        diag::error_option_missing_required_output_kind,
                        A->getAsString(Args), "swiftmodule");
-      if (!Args.hasArg(OPT_cache_compile_job))
-        Diags.diagnose(SourceLoc(),
-                       diag::error_option_missing_required_argument,
+      if (!CASOpts.EnableCaching)
+        Diags.diagnose(SourceLoc(), diag::error_option_requires_option,
                        A->getAsString(Args), "-cache-compile-job");
       Opts.DebugModuleSelfKey = true;
     } else
