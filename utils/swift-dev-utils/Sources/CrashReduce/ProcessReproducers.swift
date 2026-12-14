@@ -22,7 +22,7 @@ public actor ProcessReproducers {
   let inputDir: AbsolutePath?
   let otherInputs: [AbsolutePath]
 
-  let outputDirs: OutputDirs
+  let outputDir: OutputDir
 
   let executablePath: AbsolutePath
 
@@ -36,7 +36,7 @@ public actor ProcessReproducers {
   let checkOnly: Bool
 
   public init(
-    from inputDir: AbsolutePath?, to outputDirs: OutputDirs,
+    from inputDir: AbsolutePath?, to outputDir: OutputDir,
     otherInputs: [AbsolutePath], toolchain: Toolchain, quickMode: Bool,
     deleteInputs: Bool, reprocess: Bool, ignoreExisting: Bool, fileIssues: Bool,
     frontendArgs: [Command.Argument], checkOnly: Bool
@@ -44,7 +44,7 @@ public actor ProcessReproducers {
     self.toolchain = toolchain
     self.inputDir = inputDir
     self.otherInputs = otherInputs
-    self.outputDirs = outputDirs
+    self.outputDir = outputDir
     guard let execPath = Bundle.main.executablePath else {
       struct CannotFindExecutableError: Error {}
       throw CannotFindExecutableError()
@@ -62,7 +62,7 @@ public actor ProcessReproducers {
   func writeReproducer(_ reproducer: Reproducer) throws {
     guard firstNewSignature(reproducer.signatures) != nil else { return }
     let repoFile = ReproducerFile(
-      in: outputDirs.outputDir(for: reproducer), reproducer: reproducer
+      in: outputDir.outputDir(for: reproducer), reproducer: reproducer
     )
     recordReproducer(repoFile)
     try repoFile.write()
@@ -146,7 +146,7 @@ public actor ProcessReproducers {
     log.info("re-processing reproducers...")
     let worklist = TaskWorklist<Void>()
     for repro in reproFiles {
-      worklist.addTask {
+      worklist.addTask { [outputDir] in
         do {
           guard let crash = try await self.getCrash(for: repro) else {
             // FIXME: Workaround https://github.com/swiftlang/swift/issues/86623
@@ -166,7 +166,7 @@ public actor ProcessReproducers {
           if oldSigs.primary != crash.signatures.primary ||
               oldSigs != crash.signatures ||
               oldIsStackOverflow != crash.primary.isStackOverflow {
-            repro.checkFilename(warn: false)
+            try repro.checkFilename(outputDir: outputDir, warn: false)
             try repro.write()
           }
         } catch {
@@ -179,15 +179,19 @@ public actor ProcessReproducers {
 
   private func importExistingReproducers() async throws {
     var reproFiles: [ReproducerFile] = []
-    for outputPath in outputDirs.allPaths {
-      for file in try outputPath.getDirContents() where file.hasExtension(.swift) {
-        let absPath = outputPath.appending(file)
-        do {
-          guard let reproFile = try ReproducerFile(from: absPath) else { continue }
-          reproFiles.append(reproFile)
-        } catch {
-          log.warning("skipping \(absPath), unable to decode header: \(error)")
+    let subpaths = try FileManager.default.subpathsOfDirectory(
+      atPath: outputDir.path.rawPath
+    )
+    for file in subpaths where file.hasExtension(.swift) {
+      let absPath = outputDir.path.appending(file)
+      do {
+        guard let reproFile = try ReproducerFile(from: absPath) else {
+          continue
         }
+        try reproFile.checkFilename(outputDir: outputDir, warn: true)
+        reproFiles.append(reproFile)
+      } catch {
+        log.warning("skipping \(absPath), unable to decode header: \(error)")
       }
     }
     if reprocess {
@@ -208,7 +212,7 @@ public actor ProcessReproducers {
     return inputPaths
   }
 
-  private func getAllNewCrashers(
+  func getAllNewCrashers(
     for inputs: [AbsolutePath]
   ) async throws -> ([Crasher], Set<Signature>) {
     let count = inputs.count
@@ -550,7 +554,8 @@ public actor ProcessReproducers {
     let compileBatch = Batch.firstOf([
       .base(.typecheck(input).withSolverLimits()),
       .lastOf([
-        .emitIR(input), .emitSIL(input), .emitSILGen(input)
+        .emitObject(input), .emitIR(input), .emitIRGen(input), .emitSIL(input),
+        .emitSILGen(input)
       ].map(Batch.base))
     ])
 

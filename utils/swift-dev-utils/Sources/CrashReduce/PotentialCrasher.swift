@@ -73,8 +73,16 @@ struct PotentialCrasher: Hashable {
     .init(input, options: .emitSIL)
   }
 
+  static func emitIRGen(_ input: FuzzerInput) -> Self {
+    .init(input, options: .emitIRGen)
+  }
+
   static func emitIR(_ input: FuzzerInput) -> Self {
     .init(input, options: .emitIR)
+  }
+
+  static func emitObject(_ input: FuzzerInput) -> Self {
+    .init(input, options: .emitObject)
   }
 
   static func completion(_ input: FuzzerInput) throws -> Self? {
