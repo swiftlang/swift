@@ -1332,10 +1332,9 @@ public:
   }
 
   /// Are we expected to produce an address?
-  bool shouldProduceAddress(SILGenFunction &SGF) const {
+  bool shouldProduceAddress() const {
     return hasAddress() ||
-           (isIndirectFormalParameter(convention) &&
-            SGF.silConv.useLoweredAddresses());
+           (isIndirectFormalParameter(convention) && getType().isAddress());
   }
 
   void print(llvm::raw_ostream &os) const {
@@ -1755,7 +1754,7 @@ private:
 
     // Otherwise, the inner type had better be a tuple.
     auto innerTupleType = cast<TupleType>(innerSubstType);
-    if (innerParam.shouldProduceAddress(SGF)) {
+    if (innerParam.shouldProduceAddress()) {
       return expandParallelTuplesInnerIndirect(innerOrigType, innerTupleType,
                                                outerOrigType, outerSubstType,
                                                innerParam);
@@ -1932,7 +1931,7 @@ private:
     auto someDecl = SGF.getASTContext().getOptionalSomeDecl();
 
     // Use the scalar pattern unless we need to emit into a slot.
-    bool produceAddress = innerParam.shouldProduceAddress(SGF);
+    bool produceAddress = innerParam.shouldProduceAddress();
     if (!produceAddress) {
       // 'enum' can construct payloads of borrowed values, at least in
       // some cases, but let's not try to rely on that here.
@@ -2195,7 +2194,7 @@ private:
   ManagedValue maybeBorrowTemporary(ManagedValue innerValue, ParamInfo innerSlot) {
     auto convention = innerSlot.getConvention();
     assert(!isPackParameter(convention));
-    assert(innerSlot.shouldProduceAddress(SGF) == innerValue.getType().isAddress());
+    assert(innerSlot.shouldProduceAddress() == innerValue.getType().isAddress());
     if (innerValue.hasCleanup() && !isConsumedParameterInCaller(convention)) {
       return innerValue.borrow(SGF, Loc);
     }
@@ -2254,7 +2253,7 @@ private:
                                    outer, innerTy);
     case ParameterConvention::Indirect_In_CXX:
     case ParameterConvention::Indirect_In: {
-      if (SGF.silConv.useLoweredAddresses()) {
+      if (innerTy.isAddress()) {
         return processIndirect(innerOrigType, innerSubstType,
                                outerOrigType, outerSubstType,
                                outer, innerParam);
@@ -2264,7 +2263,7 @@ private:
                               outer, innerTy);
     }
     case ParameterConvention::Indirect_In_Guaranteed: {
-      if (SGF.silConv.useLoweredAddresses()) {
+      if (innerTy.isAddress()) {
         return processIndirect(innerOrigType, innerSubstType,
                                outerOrigType, outerSubstType,
                                outer, innerParam);
@@ -3116,7 +3115,7 @@ static ManagedValue manageYield(SILGenFunction &SGF, SILValue value,
       return ManagedValue::forObjectRValueWithoutOwnership(value);
     return ManagedValue::forBorrowedObjectRValue(value);
   case ParameterConvention::Indirect_In_Guaranteed: {
-    if (SGF.silConv.useLoweredAddresses()) {
+    if (value->getType().isAddress()) {
       return ManagedValue::forBorrowedAddressRValue(value);
     }
     if (value->getType().isTrivial(SGF.F)) {
@@ -3151,20 +3150,21 @@ static void translateYields(SILGenFunction &SGF, SILLocation loc,
 
   FullExpr scope(SGF.Cleanups, CleanupLocation(loc));
 
-  // Map the SILYieldInfos into the local context and incidentally turn
-  // them into SILParameterInfos.
+  // Map the yields into the local context and incidentally turn them into
+  // SILParameterInfos. The pattern substitutions decide whether a yield is
+  // indirect under opaque values.
+  auto outerFnTy = SGF.F.getLoweredFunctionType()->substGenericArgs(
+      SGF.SGM.M, SGF.F.getForwardingSubstitutionMap(),
+      SGF.getTypeExpansionContext());
   SmallVector<SILParameterInfo, 4> outerLoweredTypesAsParameters;
-  for (auto unmappedInfo : outerInfos.getLoweredTypes()) {
-    auto mappedTy = SGF.F.mapTypeIntoEnvironment(
-                                     unmappedInfo.getSILStorageInterfaceType());
-    outerLoweredTypesAsParameters.push_back({mappedTy.getASTType(),
-                                             unmappedInfo.getConvention()});
+  for (auto yield : outerFnTy->getYields()) {
+    outerLoweredTypesAsParameters.push_back(
+        {yield.getInterfaceType(), yield.getConvention()});
   }
 
   // Translate the yields as if they were arguments.
   SmallVector<ManagedValue, 4> outerMVs;
-  TranslateArguments translator(SGF, loc, innerMVs, outerMVs,
-                                CanSILFunctionType(),
+  TranslateArguments translator(SGF, loc, innerMVs, outerMVs, outerFnTy,
                                 outerLoweredTypesAsParameters);
 
   // Note that we intentionally reverse the outer and inner types here.
