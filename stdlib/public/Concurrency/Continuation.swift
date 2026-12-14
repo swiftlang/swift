@@ -247,7 +247,7 @@ public struct ContinuationWaiter<Success: ~Copyable, Failure: Error>: ~Copyable,
   /// call does not suspend at all and returns the value immediately.
   @export(implementation)
   public nonisolated(nonsending) consuming func wait() async throws(Failure) -> sending Success {
-    #if $BuiltinSplitContinuations
+    #if $BuiltinSplitContinuationsUnboxedError
     return try await Builtin.awaitSplitThrowingContinuation(
       _takeContext(), Failure.self, nil, nil)
     #else
@@ -300,7 +300,7 @@ public struct ContinuationWaiter<Success: ~Copyable, Failure: Error>: ~Copyable,
   ) async throws(Failure) -> sending Success {
     // The handlers are wrapped so the runtime can hand them a raw reason and
     // raw priorities.
-    #if $BuiltinSplitContinuations
+    #if $BuiltinSplitContinuationsUnboxedError
     return try await Builtin.awaitSplitThrowingContinuation(
       _takeContext(), Failure.self,
       { reason in
@@ -336,7 +336,7 @@ public struct ContinuationWaiter<Success: ~Copyable, Failure: Error>: ~Copyable,
     onCancel handleCancellation: sending (CancellationError.Reason) -> Void
   ) async throws(Failure) -> sending Success {
     // The handler is wrapped so the runtime can hand it a raw reason.
-    #if $BuiltinSplitContinuations
+    #if $BuiltinSplitContinuationsUnboxedError
     return try await Builtin.awaitSplitThrowingContinuation(
       _takeContext(), Failure.self,
       { reason in
@@ -384,7 +384,7 @@ public struct ContinuationWaiter<Success: ~Copyable, Failure: Error>: ~Copyable,
   ) async throws(Failure) -> sending Success {
     // The escalation handler is wrapped so the runtime can hand it raw
     // priorities.
-    #if $BuiltinSplitContinuations
+    #if $BuiltinSplitContinuationsUnboxedError
     return try await Builtin.awaitSplitThrowingContinuation(
       _takeContext(), Failure.self,
       nil,
@@ -438,7 +438,7 @@ public nonisolated(nonsending) func withContinuation<
     consuming ContinuationWaiter<Success, Failure>
   ) async throws(BodyFailure) -> BodyResult
 ) async throws(BodyFailure) -> BodyResult {
-  #if $BuiltinSplitContinuations
+  #if $BuiltinSplitContinuationsUnboxedError
   // Create the split continuation once and vend both halves from it: the resume
   // half (given to whoever performs the work) and the wait half (waited on by
   // `body`). The continuation is destroyed when this scope exits, after the
@@ -732,7 +732,7 @@ internal func _continuationResumeThrowing<E: Error>(
   _ continuation: Builtin.RawUnsafeContinuation,
   _ error: consuming E
 ) {
-  #if $BuiltinSplitContinuations
+  #if $BuiltinSplitContinuationsUnboxedError
   if Bool(Builtin.continuationHasUnboxedError(continuation)) {
     Builtin.initializeContinuationUnboxedError(continuation, error)
     _continuationThrowingResume(continuation)
@@ -749,7 +749,7 @@ internal func _continuationInitializeResult<T: ~Copyable>(
   _ continuation: Builtin.RawUnsafeContinuation,
   _ value: consuming T
 ) {
-  #if $BuiltinSplitContinuations
+  #if $BuiltinSplitContinuationsUnboxedError
   Builtin.initializeContinuationResult(continuation, value)
   #else
   fatalError("Swift compiler is incompatible with this SDK version")
@@ -764,7 +764,7 @@ internal func _continuationInitializeError<E: Error>(
   _ continuation: Builtin.RawUnsafeContinuation,
   _ error: consuming E
 ) {
-  #if $BuiltinSplitContinuations
+  #if $BuiltinSplitContinuationsUnboxedError
   if Bool(Builtin.continuationHasUnboxedError(continuation)) {
     Builtin.initializeContinuationUnboxedError(continuation, error)
   } else {
