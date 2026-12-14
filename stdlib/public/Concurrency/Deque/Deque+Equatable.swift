@@ -20,6 +20,10 @@ extension _Deque: Equatable where Element: Equatable {
   /// order.
   ///
   /// - Complexity: O(`min(left.count, right.count)`)
+  ///
+  /// - Parameters:
+  ///   - left: A value to compare.
+  ///   - right: Another value to compare.
   static func ==(left: Self, right: Self) -> Bool {
     return left.elementsEqual(right)
   }

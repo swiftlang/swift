@@ -20,6 +20,7 @@
 
 #include "swift/Basic/LLVM.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/IntrusiveRefCntPtr.h"
 #include "llvm/CAS/CASReference.h"
 #include "llvm/CAS/ObjectStore.h"
 #include "llvm/Support/Error.h"
@@ -54,10 +55,9 @@ enum class CompileJobBaseKeyRef : unsigned {
 /// it is an error if the referenced object is not in the CAS.
 // TODO: switch to create key from CompilerInvocation after we can canonicalize
 // arguments.
-llvm::Expected<llvm::cas::ObjectRef>
-createCompileJobBaseCacheKey(llvm::cas::ObjectStore &CAS,
-                             ArrayRef<const char *> Args,
-                             llvm::vfs::FileSystem &FS);
+llvm::Expected<llvm::cas::ObjectRef> createCompileJobBaseCacheKey(
+    llvm::cas::ObjectStore &CAS, ArrayRef<const char *> Args,
+    llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> FS);
 
 /// Compute CompileJobKey for the compiler outputs. The key for the output
 /// is computed from the base key for the compilation and the input file index

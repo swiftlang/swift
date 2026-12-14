@@ -787,15 +787,36 @@ private:
     }
   }
 
-  /// Returns the enum element matched by \p pattern, or null if the pattern
-  /// does not bind to a single enum element. The pattern is expected to have
-  /// already been resolved to an `EnumElementPattern` with a resolved decl
-  /// (which is the state after switch type-checking has run).
-  static const EnumElementDecl *getMatchedEnumElement(const Pattern *pattern) {
-    auto *p = pattern->getSemanticsProvidingPattern();
-    if (auto *eep = dyn_cast<EnumElementPattern>(p))
-      return eep->getElementDecl();
-    return nullptr;
+  /// Returns the availability of \p enclosing constrained by the availability
+  /// of every enum element that a value must match in order to match
+  /// \p pattern. Every node of a pattern must match for the pattern as a whole
+  /// to match, so this looks through optional patterns (including the
+  /// implicit one synthesized when `.a` is matched against an `Optional`
+  /// value), `is` patterns, enum element payloads, and tuple elements. The
+  /// pattern is expected to have already been type-checked; if it contains an
+  /// unresolved enum element, returns `std::nullopt`.
+  static std::optional<AvailabilityContext>
+  getAvailabilityForMatchedPattern(const Pattern *pattern,
+                                   const AvailabilityContext &enclosing) {
+    if (!pattern)
+      return std::nullopt;
+
+    auto availability = enclosing;
+    bool isResolved = true;
+    pattern->forEachNode([&](const Pattern *node) {
+      auto *eep = dyn_cast<EnumElementPattern>(node);
+      if (!eep)
+        return;
+
+      if (auto *element = eep->getElementDecl())
+        availability.constrainWithDecl(element);
+      else
+        isResolved = false;
+    });
+
+    if (!isResolved)
+      return std::nullopt;
+    return availability;
   }
 
   /// Builds the children of a switch statement's placeholder availability
@@ -834,17 +855,16 @@ private:
       // every item produces the same availability context.
       std::optional<AvailabilityContext> bodyAvailability;
       for (auto &item : caseStmt->getCaseLabelItems()) {
-        auto *element = getMatchedEnumElement(item.getPattern());
-        if (!element) {
+        auto itemAvailability = getAvailabilityForMatchedPattern(
+            item.getPattern(), enclosingAvailability);
+        if (!itemAvailability) {
           bodyAvailability = std::nullopt;
           break;
         }
-        auto itemAvailability = enclosingAvailability;
-        itemAvailability.constrainWithDecl(element);
 
         if (!bodyAvailability) {
           bodyAvailability = itemAvailability;
-        } else if (*bodyAvailability != itemAvailability) {
+        } else if (*bodyAvailability != *itemAvailability) {
           bodyAvailability = std::nullopt;
           break;
         }

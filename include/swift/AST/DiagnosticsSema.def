@@ -1035,6 +1035,11 @@ ERROR(cannot_import_embedded_module,none,
 ERROR(cannot_import_non_embedded_module,none,
       "module %0 cannot be imported in embedded Swift mode",
       (Identifier))
+GROUPED_WARNING(skipping_non_embedded_module_for_clang_module,
+                NonEmbeddedModuleSkipped, none,
+                "skipping non-embedded Swift module %0 and loading underlying "
+                "Clang module instead",
+                (Identifier))
 ERROR(volatile_is_experimental,none,
       "importing _Volatile module requires '-enable-experimental-feature Volatile'", ())
 
@@ -4566,12 +4571,6 @@ ERROR(dynamic_self_stored_property_init,none,
       "covariant 'Self' type cannot be referenced from a stored property initializer", ())
 ERROR(dynamic_self_default_arg,none,
       "covariant 'Self' type cannot be referenced from a default argument expression", ())
-
-// Experimental types
-
-ERROR(type_requires_experimental_feature,none,
-      "using '%0' requires an experimental feature; use '-enable-experimental-feature %1'",
-      (StringRef, StringRef))
 
 //------------------------------------------------------------------------------
 // MARK: Type Check Attributes
@@ -8328,6 +8327,10 @@ NOTE(change_caller_default_to_match_callee, none,
      (Identifier, StringRef))
 NOTE(silence_default_magic_identifier_mismatch, none,
      "add parentheses to silence this warning", ())
+GROUPED_WARNING(magic_file_path_prefix_mapped, PrefixMappedFilePath, none,
+                "'%0' evaluates to the prefix-mapped path '%1', not the "
+                "original path of the source file",
+                (StringRef, StringRef))
 
 
 //------------------------------------------------------------------------------
@@ -9434,6 +9437,10 @@ ERROR(lifetime_dependence_cannot_infer_no_candidates, none,
       "non-'Escapable' or 'Escapable' with a borrowing ownership", (StringRef))
 ERROR(lifetime_dependence_cannot_infer_ambiguous_candidate, none,
       "cannot infer lifetime dependence%0, multiple parameters qualify as a candidate", (StringRef))
+ERROR(lifetime_dependence_borrowing_getter_with_setter, none,
+      "a getter that borrows 'self' cannot be combined with a setter on a "
+      "non-'Escapable' type; use '@_lifetime(copy self)' on the getter",
+      ())
 
 //===----------------------------------------------------------------------===//
 //                             MARK: Sending
@@ -9622,6 +9629,11 @@ GROUPED_ERROR(dynamic_cast_involving_protocol_in_embedded_swift,
               EmbeddedRestrictions, none,
               "cannot perform a dynamic cast to a type involving %kind0 in Embedded Swift",
               (const Decl *))
+
+GROUPED_ERROR(keypath_protocol_member_in_embedded_swift,
+              EmbeddedRestrictions, none,
+              "cannot form a key path to protocol member %0 in Embedded Swift",
+              (const ValueDecl *))
 
 GROUPED_WARNING(open_existential_in_embedded_swift,
                 EmbeddedRestrictions, none,

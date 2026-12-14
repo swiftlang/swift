@@ -71,6 +71,9 @@ class CrossModuleOptimization {
   typedef llvm::DenseMap<SILFunction *, bool> FunctionFlags;
   FunctionFlags canSerializeFlags;
 
+  /// The functions whose instructions serializeFunction() has visited.
+  llvm::SmallPtrSet<SILFunction *, 16> functionsVisitedForSerialization;
+
 public:
   CrossModuleOptimization(SILModule &M, bool conservative, bool everything)
       : M(M), conservative(conservative), everything(everything) {}
@@ -470,9 +473,10 @@ bool CrossModuleOptimization::isEmittedIntoClients(SILFunction *function) {
     return false;
 
   // Any module that uses a generic function can create the same
-  // specialization of it.
-  if (function->isSpecialization())
-    return true;
+  // specialization of it, so clients only need the body of a specialization
+  // that serialized code refers to.
+  if (function->isSpecialization() && !function->isExportedSpecialization())
+    return false;
 
   // A closure is emitted wherever the declaration containing it is.
   if (auto declRef = function->getDeclRef()) {
@@ -1119,31 +1123,75 @@ bool CrossModuleOptimization::canUseFromInline(SILFunction *function) {
   return true;
 }
 
+/// Determine whether \p function is a specialization that clients can create
+/// themselves, which is serialized only along with code that refers to it.
+static bool isNonExportedSpecialization(const SILFunction *function) {
+  return function->isSpecialization() && !function->isExportedSpecialization();
+}
+
+/// Determine whether \p inst refers to a specialization that clients can
+/// create themselves. Besides function references, a key path pattern can
+/// refer to specialized accessor thunks.
+static bool isReferenceToSpecialization(const SILInstruction &inst) {
+  if (auto *FRI = dyn_cast<FunctionRefBaseInst>(&inst))
+    return isNonExportedSpecialization(FRI->getInitiallyReferencedFunction());
+
+  if (auto *KPI = dyn_cast<KeyPathInst>(&inst)) {
+    bool refersToSpecialization = false;
+    KPI->getPattern()->visitReferencedFunctionsAndMethods(
+        [&](SILFunction *func) {
+          if (isNonExportedSpecialization(func))
+            refersToSpecialization = true;
+        },
+        [](SILDeclRef) {});
+    return refersToSpecialization;
+  }
+
+  return false;
+}
+
 /// Serialize \p function and recursively all referenced functions which are
 /// marked in \p canSerializeFlags.
 void CrossModuleOptimization::serializeFunction(
     SILFunction *function, FunctionFlags &canSerializeFlags) {
-  if (isSerializedWithRightKind(M, function))
+  // A function that is already serialized needs no further work, except in
+  // Embedded Swift: a function of this module that was serialized before this
+  // pass, such as a witness thunk emitted by SILGen, still needs the loop below
+  // to visit its references to specializations.
+  bool wasSerialized = isSerializedWithRightKind(M, function);
+  if (wasSerialized &&
+      (!everything || !isEmbedded() || function->isAvailableExternally()))
     return;
 
-  if (!canSerializeFlags.lookup(function))
+  if (!wasSerialized && !canSerializeFlags.lookup(function))
     return;
 
-  if (isPackageCMOEnabled(M.getSwiftModule())) {
-    // If a private thunk (such as a protocol witness method for
-    // a package protocol member) does not reference any private
-    // or internal symbols, thus is serialized, it's set to shared
-    // linkage, so that functions that reference the thunk can be
-    // serialized as well.
-    if (function->getLinkage() == SILLinkage::Private ||
-        function->getLinkage() == SILLinkage::Hidden)
-      function->setLinkage(SILLinkage::Shared);
+  // Avoid infinite recursion in case of a cycle in the call graph.
+  if (!functionsVisitedForSerialization.insert(function).second)
+    return;
+
+  if (!wasSerialized) {
+    if (isPackageCMOEnabled(M.getSwiftModule())) {
+      // If a private thunk (such as a protocol witness method for
+      // a package protocol member) does not reference any private
+      // or internal symbols, thus is serialized, it's set to shared
+      // linkage, so that functions that reference the thunk can be
+      // serialized as well.
+      if (function->getLinkage() == SILLinkage::Private ||
+          function->getLinkage() == SILLinkage::Hidden)
+        function->setLinkage(SILLinkage::Shared);
+    }
+    function->setSerializedKind(getRightSerializedKind(M));
   }
-  function->setSerializedKind(getRightSerializedKind(M));
 
   InstructionVisitor visitor(*function, *this, InstructionVisitor::VisitMode::SerializeInst);
   for (SILBasicBlock &block : *function) {
     for (SILInstruction &inst : block) {
+      // Anything else that an already serialized function refers to can
+      // already be referenced from serialized code.
+      if (wasSerialized && !isReferenceToSpecialization(inst))
+        continue;
+
       visitor.getBuilder().setInsertionPoint(&inst);
       visitor.visit(&inst);
       serializeInstruction(&inst, canSerializeFlags);
@@ -1216,7 +1264,14 @@ void CrossModuleOptimization::serializeInstruction(
   }
   if (auto *KPI = dyn_cast<KeyPathInst>(inst)) {
     KPI->getPattern()->visitReferencedFunctionsAndMethods(
-        [this](SILFunction *func) { makeFunctionUsableFromInline(func); },
+        [&](SILFunction *func) {
+          makeFunctionUsableFromInline(func);
+          // In Embedded Swift, the specialized accessor thunks of a
+          // specialized key path pattern are serialized along with it.
+          if (everything && isEmbedded() && isNonExportedSpecialization(func) &&
+              canSerializeFunction(func, canSerializeFlags, /*maxDepth=*/64))
+            serializeFunction(func, canSerializeFlags);
+        },
         [this](SILDeclRef method) { keepMethodAlive(method); });
     return;
   }
@@ -1230,16 +1285,28 @@ void CrossModuleOptimization::serializeInstruction(
 }
 
 void CrossModuleOptimization::serializeGlobal(SILGlobalVariable *global) {
-  if (isSerializedWithRightKind(M, global))
+  // As in serializeFunction(), a global of this module that is already
+  // serialized still needs its static initializer's references to
+  // specializations visited in Embedded Swift.
+  bool wasSerialized = isSerializedWithRightKind(M, global);
+  if (wasSerialized && (!everything || !isEmbedded() ||
+                        isAvailableExternally(global->getLinkage())))
     return;
-  for (const SILInstruction &initInst : *global) {
+
+  global->setSerializedKind(getRightSerializedKind(M));
+  for (SILInstruction &initInst : *global) {
+    if (everything && isEmbedded() && isReferenceToSpecialization(initInst)) {
+      serializeInstruction(&initInst, canSerializeFlags);
+      continue;
+    }
+    if (wasSerialized)
+      continue;
     if (auto *FRI = dyn_cast<FunctionRefInst>(&initInst)) {
       SILFunction *callee = FRI->getReferencedFunction();
       if (callee->isDefinition() && !callee->isAvailableExternally())
         makeFunctionUsableFromInline(callee);
     }
   }
-  global->setSerializedKind(getRightSerializedKind(M));
 }
 
 void CrossModuleOptimization::keepMethodAlive(SILDeclRef method) {

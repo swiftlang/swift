@@ -277,6 +277,11 @@ SwiftInt SILFunctionType_getNumPackResults(BridgedCanType funcTy) {
     ->getNumPackResults();
 }
 
+SwiftInt SILFunctionType_getNumDirectFormalResults(BridgedCanType funcTy) {
+  return funcTy.unbridged()->castTo<swift::SILFunctionType>()
+    ->getNumDirectFormalResults();
+}
+
 OptionalBridgedResultInfo SILFunctionType_getErrorResult(BridgedCanType funcTy) {
   auto fnTy = funcTy.unbridged()->castTo<swift::SILFunctionType>();
   auto resultInfo = fnTy->getOptionalErrorResult();
@@ -1846,15 +1851,6 @@ bool BridgedInstruction::PartialApplyInst_isOnStack() const {
 bool BridgedInstruction::PartialApplyInst_hasUnknownResultIsolation() const {
   return getAs<swift::PartialApplyInst>()->getResultIsolation() ==
          swift::SILFunctionTypeIsolation::forUnknown();
-}
-
-OptionalBridgedInstruction
-BridgedInstruction::PartialApplyInst_getNonEscapingClosureConversion() const {
-  auto *cvt =
-      swift::getNonEscapingClosureConversion(getAs<swift::PartialApplyInst>());
-  if (!cvt)
-    return {nullptr};
-  return {cvt->asSILNode()};
 }
 
 bool BridgedInstruction::PartialApplyInst_isStackAllocationNested() const {

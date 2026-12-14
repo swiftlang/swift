@@ -1,5 +1,10 @@
 // RUN: %target-swift-frontend -stack-promotion-limit 48 -Onone -emit-ir %s | %FileCheck %s -DINT=i%target-ptrsize
 
+// Use canonical OSSA here, to allow for moving OSSA lowering
+// later in the pipeline. Raw SIL would go through the
+// mandatory OSSA passes, which rewrite some of these shapes
+// (for example, the struct phis below disappear).
+sil_stage canonical
 
 import Builtin
 import Swift
@@ -13,6 +18,10 @@ struct TestStruct {
   @_hasStorage var a : Int64
   @_hasStorage var b : Int64
   @_hasStorage var c : Int64
+}
+
+struct ClassWrapper {
+  @_hasStorage var c : TestClass
 }
 
 class BigClass {
@@ -38,10 +47,10 @@ sil_vtable BigClass {}
 //   No lifetime marker: the operand is the result of swift_initStackObject,
 //   not a static alloca, and lifetime markers are only valid on allocas.
 // CHECK-NEXT: ret void
-sil @simple_promote : $@convention(thin) () -> () {
+sil [ossa] @simple_promote : $@convention(thin) () -> () {
 bb0:
   %o1 = alloc_ref [stack] $TestClass
-  strong_release %o1 : $TestClass
+  destroy_value %o1 : $TestClass
   dealloc_stack_ref %o1 : $TestClass
 
   %r = tuple()
@@ -58,7 +67,7 @@ bb0:
 // CHECK: call ptr @swift_initStackObject
 // CHECK: call noalias ptr @swift_allocObject
 // CHECK: ret void
-sil @exceed_limit : $@convention(thin) () -> () {
+sil [ossa] @exceed_limit : $@convention(thin) () -> () {
 bb0:
   %o1 = alloc_ref [stack] $TestClass
   %o2 = alloc_ref [stack] $TestClass
@@ -70,8 +79,8 @@ bb0:
 
   dealloc_stack %s1 : $*TestStruct
 
-  strong_release %o1 : $TestClass
-  strong_release %o2 : $TestClass
+  destroy_value %o1 : $TestClass
+  destroy_value %o2 : $TestClass
   dealloc_stack_ref %o2 : $TestClass
   dealloc_stack_ref %o1 : $TestClass
 
@@ -89,12 +98,12 @@ bb0:
 //   No lifetime marker: the operand is the result of swift_initStackObject,
 //   not a static alloca, and lifetime markers are only valid on allocas.
 // CHECK-NEXT: ret void
-sil @promoted_with_devirtualized_release : $@convention(thin) () -> () {
+sil [ossa] @promoted_with_devirtualized_release : $@convention(thin) () -> () {
 bb0:
   %o1 = alloc_ref [stack] $TestClass
   %d = begin_dealloc_ref %o1 : $TestClass of %o1 : $TestClass
-  %f = function_ref @not_inlined_destructor :  $@convention(thin) (TestClass) -> ()
-  %a = apply %f(%d) : $@convention(thin) (TestClass) -> ()
+  %f = function_ref @not_inlined_destructor :  $@convention(thin) (@owned TestClass) -> ()
+  %a = apply %f(%d) : $@convention(thin) (@owned TestClass) -> ()
   dealloc_stack_ref %o1 : $TestClass
 
   %r = tuple()
@@ -105,10 +114,11 @@ bb0:
 // CHECK:         %reference.raw = alloca %[[C:[a-zA-Z0-9_]+]], align 8
 // CHECK-NEXT:    call void @llvm.lifetime.end.p0(ptr %reference.raw)
 // CHECK-NEXT:    ret void
-sil @bare_alloc_ref : $@convention(thin) () -> () {
+sil [ossa] @bare_alloc_ref : $@convention(thin) () -> () {
 bb0:
   %o1 = alloc_ref [bare] [stack] $TestClass
   %d = begin_dealloc_ref %o1 : $TestClass of %o1 : $TestClass
+  end_lifetime %d : $TestClass
   dealloc_stack_ref %o1 : $TestClass
   %r = tuple()
   return %r : $()
@@ -123,7 +133,7 @@ bb0:
 //   No lifetime marker: the operand is the result of swift_initStackObject,
 //   not a static alloca, and lifetime markers are only valid on allocas.
 // CHECK: ret void
-sil @promoted_with_inlined_devirtualized_release : $@convention(thin) () -> () {
+sil [ossa] @promoted_with_inlined_devirtualized_release : $@convention(thin) () -> () {
 bb0:
   %o1 = alloc_ref [stack] $TestClass
   %d = begin_dealloc_ref %o1 : $TestClass of %o1 : $TestClass
@@ -139,7 +149,7 @@ bb0:
 // CHECK-NEXT: call {{.*}} @swift_setDeallocating(ptr [[O]])
 // CHECK-NEXT: call void @swift_deallocClassInstance(ptr [[O]], {{.*}})
 // CHECK-NEXT: ret void
-sil @not_promoted_with_inlined_devirtualized_release : $@convention(thin) () -> () {
+sil [ossa] @not_promoted_with_inlined_devirtualized_release : $@convention(thin) () -> () {
 bb0:
   %o1 = alloc_ref [stack] $BigClass
   %d = begin_dealloc_ref %o1 : $BigClass of %o1 : $BigClass
@@ -155,7 +165,7 @@ bb0:
 // CHECK:     @swift_initStackObject
 // CHECK-NOT: call void @swift_deallocClassInstance
 // CHECK:     ret void
-sil @promoted_dealloc_ref_through_phi : $@convention(thin) (Builtin.Int1) -> () {
+sil [ossa] @promoted_dealloc_ref_through_phi : $@convention(thin) (Builtin.Int1) -> () {
 bb0(%c : $Builtin.Int1):
   %o1 = alloc_ref [stack] $TestClass
   cond_br %c, bb1, bb2
@@ -165,7 +175,7 @@ bb1:
 bb2:
   %d2 = begin_dealloc_ref %o1 : $TestClass of %o1 : $TestClass
   br bb3(%d2 : $TestClass)
-bb3(%p : $TestClass):
+bb3(%p : @owned $TestClass):
   dealloc_ref %p : $TestClass
   dealloc_stack_ref %o1 : $TestClass
 
@@ -179,7 +189,7 @@ bb3(%p : $TestClass):
 // CHECK:     %reference.raw = alloca
 // CHECK-NOT: call {{.*}} @swift_
 // CHECK:     ret void
-sil @bare_dealloc_ref_through_phi : $@convention(thin) (Builtin.Int1) -> () {
+sil [ossa] @bare_dealloc_ref_through_phi : $@convention(thin) (Builtin.Int1) -> () {
 bb0(%c : $Builtin.Int1):
   %o1 = alloc_ref [bare] [stack] $TestClass
   cond_br %c, bb1, bb2
@@ -189,7 +199,7 @@ bb1:
 bb2:
   %d2 = begin_dealloc_ref %o1 : $TestClass of %o1 : $TestClass
   br bb3(%d2 : $TestClass)
-bb3(%p : $TestClass):
+bb3(%p : @owned $TestClass):
   dealloc_ref %p : $TestClass
   dealloc_stack_ref %o1 : $TestClass
 
@@ -201,7 +211,7 @@ bb3(%p : $TestClass):
 // CHECK:     @swift_allocObject
 // CHECK:     call void @swift_deallocClassInstance
 // CHECK:     ret void
-sil @not_promoted_dealloc_ref_through_phi : $@convention(thin) (Builtin.Int1) -> () {
+sil [ossa] @not_promoted_dealloc_ref_through_phi : $@convention(thin) (Builtin.Int1) -> () {
 bb0(%c : $Builtin.Int1):
   %o1 = alloc_ref [stack] $BigClass
   cond_br %c, bb1, bb2
@@ -211,7 +221,7 @@ bb1:
 bb2:
   %d2 = begin_dealloc_ref %o1 : $BigClass of %o1 : $BigClass
   br bb3(%d2 : $BigClass)
-bb3(%p : $BigClass):
+bb3(%p : @owned $BigClass):
   dealloc_ref %p : $BigClass
   dealloc_stack_ref %o1 : $BigClass
 
@@ -219,6 +229,91 @@ bb3(%p : $BigClass):
   return %r : $()
 }
 
-sil @not_inlined_destructor :  $@convention(thin) (TestClass) -> ()
+// The reference operand of begin_dealloc_ref reaches the allocation only
+// through a struct phi, which findReferenceRoot does not look through.
+// The allocation operand of begin_dealloc_ref identifies it directly.
+// CHECK-LABEL: define{{( dllexport)?}}{{( protected)?}} swiftcc void @bare_dealloc_ref_through_aggregate_phi
+// CHECK:     %reference.raw = alloca
+// CHECK-NOT: call {{.*}} @swift_
+// CHECK:     ret void
+sil [ossa] @bare_dealloc_ref_through_aggregate_phi : $@convention(thin) (Builtin.Int1) -> () {
+bb0(%c : $Builtin.Int1):
+  %o1 = alloc_ref [bare] [stack] $TestClass
+  %s = struct $ClassWrapper (%o1 : $TestClass)
+  br bb1(%s : $ClassWrapper)
+bb1(%p : @owned $ClassWrapper):
+  cond_br %c, bb2, bb3
+bb2:
+  br bb1(%p : $ClassWrapper)
+bb3:
+  (%e) = destructure_struct %p : $ClassWrapper
+  %d = begin_dealloc_ref %e : $TestClass of %o1 : $TestClass
+  dealloc_ref %d : $TestClass
+  dealloc_stack_ref %o1 : $TestClass
+
+  %r = tuple()
+  return %r : $()
+}
+
+// As above, and the begin_dealloc_refs also reach dealloc_ref through a phi.
+// CHECK-LABEL: define{{( dllexport)?}}{{( protected)?}} swiftcc void @bare_dealloc_ref_through_aggregate_phi_and_phi
+// CHECK:     %reference.raw = alloca
+// CHECK-NOT: call {{.*}} @swift_
+// CHECK:     ret void
+sil [ossa] @bare_dealloc_ref_through_aggregate_phi_and_phi : $@convention(thin) (Builtin.Int1, Builtin.Int1) -> () {
+bb0(%c : $Builtin.Int1, %c2 : $Builtin.Int1):
+  %o1 = alloc_ref [bare] [stack] $TestClass
+  %s = struct $ClassWrapper (%o1 : $TestClass)
+  br bb1(%s : $ClassWrapper)
+bb1(%p : @owned $ClassWrapper):
+  cond_br %c, bb2, bb3
+bb2:
+  br bb1(%p : $ClassWrapper)
+bb3:
+  (%e) = destructure_struct %p : $ClassWrapper
+  cond_br %c2, bb4, bb5
+bb4:
+  %d1 = begin_dealloc_ref %e : $TestClass of %o1 : $TestClass
+  br bb6(%d1 : $TestClass)
+bb5:
+  %d2 = begin_dealloc_ref %e : $TestClass of %o1 : $TestClass
+  br bb6(%d2 : $TestClass)
+bb6(%d : @owned $TestClass):
+  dealloc_ref %d : $TestClass
+  dealloc_stack_ref %o1 : $TestClass
+
+  %r = tuple()
+  return %r : $()
+}
+
+// The dealloc_ref may deallocate either a stack or a heap object, so it must
+// not be dropped.
+// CHECK-LABEL: define{{( dllexport)?}}{{( protected)?}} swiftcc void @dealloc_ref_of_stack_or_heap_object
+// CHECK:     @swift_initStackObject
+// CHECK:     @swift_allocObject
+// CHECK:     call void @swift_deallocClassInstance
+// CHECK:     ret void
+sil [ossa] @dealloc_ref_of_stack_or_heap_object : $@convention(thin) (Builtin.Int1) -> () {
+bb0(%c : $Builtin.Int1):
+  %o1 = alloc_ref [stack] $TestClass
+  %o2 = alloc_ref $TestClass
+  cond_br %c, bb1, bb2
+bb1:
+  %d1 = begin_dealloc_ref %o1 : $TestClass of %o1 : $TestClass
+  destroy_value %o2 : $TestClass
+  br bb3(%d1 : $TestClass)
+bb2:
+  %d2 = begin_dealloc_ref %o2 : $TestClass of %o2 : $TestClass
+  destroy_value %o1 : $TestClass
+  br bb3(%d2 : $TestClass)
+bb3(%p : @owned $TestClass):
+  dealloc_ref %p : $TestClass
+  dealloc_stack_ref %o1 : $TestClass
+
+  %r = tuple()
+  return %r : $()
+}
+
+sil @not_inlined_destructor :  $@convention(thin) (@owned TestClass) -> ()
 sil @unknown_func :  $@convention(thin) (@inout TestStruct) -> ()
 

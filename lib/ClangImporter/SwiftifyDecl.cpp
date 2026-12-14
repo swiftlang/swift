@@ -665,22 +665,22 @@ struct SwiftifyInfoFunctionPrinter : public SwiftifyInfoPrinter {
   }
 
   // Makes printRefAvailability pass refAvailability, which makes the macro
-  // expose a returned span as Span<[Const]Cell<T>>.
+  // expose a returned span as Span<[Mutable]Cell<T>>.
   void requestCellSpanReturn() { refAvailabilityDecl = "Cell"; }
 
-  // Whether the macro can wrap C++ references in Ref<Cell<T>>.
+  // Whether the macro can wrap C++ references in Ref<[Mutable]Cell<T>>.
   bool hasReferenceSupport() {
     return hasSwiftifyInfoCase("reference") &&
            hasMacroParameter("refAvailability");
   }
 
-  // Whether the macro can expose returned spans as Span<[Const]Cell<T>>.
+  // Whether the macro can expose returned spans as Span<[Mutable]Cell<T>>.
   bool hasCellSpanSupport() {
     return hasMacroParameter("refAvailability") &&
-           getKnownSingleDecl(SwiftContext, "Cell");
+           getKnownSingleDecl(SwiftContext, "MutableCell");
   }
 
-  // Ref is newer than Cell, ConstCell and Span, and Cell's availability is
+  // Ref is newer than Cell, MutableCell and Span, and Cell's availability is
   // equivalent to Span's, so this covers the whole wrapper. It is printed even
   // without availability info, since it also selects the Cell-based wrapper.
   void printRefAvailability() {
@@ -936,6 +936,12 @@ static bool wouldBeIllegalInitializer(const AbstractFunctionDecl *MappedDecl) {
   return ParentClass->getForeignClassKind() != ClassDecl::ForeignKind::Normal;
 }
 
+template <typename T>
+static bool
+getFirstImplicitObjectParamAnnotation(const clang::ObjCMethodDecl *D) {
+  return false; // Only C++ methods have implicit params
+}
+
 static bool shouldSkipModule(ModuleDecl *M) {
   if (M->isClangBridgingHeaderImportModule()) {
     DLOG("is from bridging header (or C++ namespace)\n");
@@ -1021,7 +1027,7 @@ static bool swiftifyImpl(ClangImporter::Implementation &Self,
       ABORT("Unexpected AbstractFunctionDecl subclass.");
 
     // A C++ lvalue reference imported as Unsafe[Mutable]Pointer<T> can be
-    // wrapped in Ref<[Const]Cell<T>> if it has lifetime info. Functions
+    // wrapped in Ref<[Mutable]Cell<T>> if it has lifetime info. Functions
     // returning a reference that are imported as initializers return a copy,
     // so only plain functions qualify.
     bool returnIsReference = false;
@@ -1048,7 +1054,7 @@ static bool swiftifyImpl(ClangImporter::Implementation &Self,
     const bool LegacyLifetimebound =
         Self.SwiftContext.LangOpts.hasFeature(Feature::SafeInteropWrappers);
     // Outside the legacy SafeInteropWrappers mode, a returned std::span or
-    // __counted_by pointer is exposed as Span<[Const]Cell<T>>, since C++ may
+    // __counted_by pointer is exposed as Span<[Mutable]Cell<T>>, since C++ may
     // mutate the elements through aliases while the span is alive. Functions
     // imported as initializers cannot bind the result to a variable.
     bool returnIsCellSpan = false;
@@ -1292,8 +1298,39 @@ void ClangImporter::Implementation::swiftify(AbstractFunctionDecl *MappedDecl) {
   }
 
   auto ClangFuncDecl = dyn_cast_or_null<clang::FunctionDecl>(ClangDecl);
-  if (!ClangFuncDecl)
+  auto ClangObjCMethodDecl = dyn_cast_or_null<clang::ObjCMethodDecl>(ClangDecl);
+  if (!ClangFuncDecl && !ClangObjCMethodDecl)
     return;
+  ASSERT(!ClangFuncDecl || !ClangObjCMethodDecl);
+
+  // Protocol requirements cannot get a safe wrapper yet, because wrappers have
+  // to be `final` and protocol members cannot be `final`.
+  if (isa<ProtocolDecl>(MappedDecl->getParent()))
+    return;
+  // The importer also copies a protocol's requirements onto each conforming
+  // class. Such a copy is a member of the Swift class, so the check above
+  // cannot tell that it originally comes from a protocol, but its Clang decl
+  // is still the protocol's method. A copy could get a `final` wrapper like any
+  // class method, but swiftifyImpl takes the owning module from the Clang decl,
+  // i.e. the protocol's module rather than the class's module where the wrapper
+  // would live. Check the Clang decl to skip those copies until that is fixed.
+  // FIXME: support safe wrappers for protocol requirements copied onto classes.
+  if (ClangObjCMethodDecl &&
+      isa<clang::ObjCProtocolDecl>(ClangObjCMethodDecl->getDeclContext())) {
+    DLOG("ObjC protocol requirement (possibly mirrored onto a class); "
+         "protocols are not supported yet\n");
+    return;
+  }
+  // ObjC methods from categories and class extensions are imported into an
+  // extension that the importer synthesizes for the category and marks @objc
+  // (VisitObjCCategoryDecl). Thus, Swift would try to expose the wrapper to
+  // ObjC and fail, since its parameter types cannot be represented in
+  // Objective-C.
+  // FIXME: mark wrappers in such extensions @nonobjc instead of skipping them.
+  if (ClangObjCMethodDecl && isa<ExtensionDecl>(MappedDecl->getDeclContext())) {
+    DLOG("ObjC method in an extension; not supported yet\n");
+    return;
+  }
 
   MacroDecl *SwiftifyImportDecl = dyn_cast_or_null<MacroDecl>(getKnownSingleDecl(SwiftContext, "_SwiftifyImport"));
   if (!SwiftifyImportDecl) {
@@ -1356,7 +1393,10 @@ void ClangImporter::Implementation::swiftify(AbstractFunctionDecl *MappedDecl) {
         getClangASTContext(), SwiftContext, out, *SwiftifyImportDecl,
         typeMapping, DiagnosedMissingNullableAsEmptySpanParam, *this,
         MappedDecl);
-    if (!swiftifyImpl(*this, printer, MappedDecl, ClangFuncDecl)) {
+    bool foundInfo = ClangFuncDecl ?
+      swiftifyImpl(*this, printer, MappedDecl, ClangFuncDecl) :
+      swiftifyImpl(*this, printer, MappedDecl, ClangObjCMethodDecl);
+    if (!foundInfo) {
       DLOG("No relevant bounds or lifetime info found\n");
       return;
     }

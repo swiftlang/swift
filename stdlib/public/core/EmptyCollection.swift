@@ -126,12 +126,32 @@ extension EmptyCollection: RandomAccessCollection, MutableCollection {
     return 0
   }
 
+  /// Returns an index that is the specified distance from the given index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  /// - Returns: An index offset by `n` from the index `i`.
   @inlinable // trivial-implementation
   public func index(_ i: Index, offsetBy n: Int) -> Index {
     _debugPrecondition(i == startIndex && n == 0, "Index out of range")
     return i
   }
 
+  /// Returns an index that is the specified distance from the given index,
+  /// unless that distance is beyond a given limiting index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  ///   - limit: A valid index of the collection to use as a limit. If `n > 0`,
+  ///     a limit that is less than `i` has no effect. Likewise, if `n < 0`, a
+  ///     limit that is greater than `i` has no effect.
+  /// - Returns: An index offset by `n` from the index `i`, unless that index
+  ///   would be beyond `limit` in the direction of movement. In that case, the
+  ///   method returns `nil`.
   @inlinable // trivial-implementation
   public func index(
     _ i: Index, offsetBy n: Int, limitedBy limit: Index

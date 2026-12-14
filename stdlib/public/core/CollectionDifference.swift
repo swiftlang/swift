@@ -263,6 +263,11 @@ extension CollectionDifference: Collection {
     return Index(_offset: removals.count + insertions.count)
   }
 
+  /// Returns the position immediately after the given index.
+  ///
+  /// - Parameter index: A valid index of the collection. `index` must be less
+  ///   than `endIndex`.
+  /// - Returns: The index value immediately after `index`.
   public func index(after index: Index) -> Index {
     return Index(_offset: index._offset + 1)
   }
@@ -274,6 +279,11 @@ extension CollectionDifference: Collection {
     return insertions[position._offset - removals.count]
   }
 
+  /// Returns the position immediately before the given index.
+  ///
+  /// - Parameter index: A valid index of the collection. `index` must be
+  ///   greater than `startIndex`.
+  /// - Returns: The index value immediately before `index`.
   public func index(before index: Index) -> Index {
     return Index(_offset: index._offset - 1)
   }

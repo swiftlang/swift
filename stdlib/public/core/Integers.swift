@@ -294,6 +294,8 @@ public protocol SignedNumeric: Numeric {
   ///     // Overflow error
   ///
   /// - Returns: The additive inverse of this value.
+  ///
+  /// - Parameter operand: The value to negate.
   static prefix func - (_ operand: Self) -> Self
 
   /// Replaces this value with its additive inverse.
@@ -316,6 +318,9 @@ public protocol SignedNumeric: Numeric {
 }
 
 extension SignedNumeric {
+  /// Returns the additive inverse of the specified value.
+  ///
+  /// - Parameter operand: The value to negate.
   @_transparent
   public static prefix func - (_ operand: Self) -> Self {
     var result = operand
@@ -363,6 +368,8 @@ extension AdditiveArithmetic {
   ///     // y == 21
   ///
   /// - Returns: The given argument without any changes.
+  ///
+  /// - Parameter x: The value to return.
   @_transparent
   public static prefix func + (x: Self) -> Self {
     return x
@@ -938,6 +945,8 @@ public protocol BinaryInteger :
   ///     let allOnes = ~UInt8.min   // 0b11111111
   ///
   /// - Complexity: O(1).
+  ///
+  /// - Parameter x: The value to complement.
   static prefix func ~ (_ x: Self) -> Self
 
   /// Returns the result of performing a bitwise AND operation on the two given
@@ -2963,6 +2972,9 @@ extension FixedWidthInteger {
 //===----------------------------------------------------------------------===//
 
 extension FixedWidthInteger {
+  /// Returns the bitwise complement of the specified value.
+  ///
+  /// - Parameter x: The value to complement.
   @_transparent
   public static prefix func ~ (x: Self) -> Self {
     return 0 &- x &- 1

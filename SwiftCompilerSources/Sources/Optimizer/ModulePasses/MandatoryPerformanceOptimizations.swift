@@ -257,9 +257,10 @@ private func optimize(function: Function, _ context: FunctionPassContext, _ modu
         // In Embedded Swift, specialize the functions that are referenced
         // by the key path.
         if context.options.enableEmbeddedSwift,
-           context.specializeKeyPathInst(kpi) {
-          // `kpi` has been replaced and erased; the replacement is visited on
-          // the next simplification round.
+           let specialized = context.specializeKeyPathInst(kpi) {
+          // `kpi` has been replaced and erased. Add it to the worklist so
+          // the vtable of the static instance class is specialized.
+          simplifyCtxt.notifyInstructionChanged(specialized)
           return
         }
         // In embedded Swift, IRGen may emit a `keypath` inst as an immortal

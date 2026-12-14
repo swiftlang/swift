@@ -210,23 +210,17 @@ Type LinearMapInfo::getLinearMapType(ADContext &context, FullApplySite fai) {
   if (!hasActiveResults && !hasActiveSemanticResultArgument)
     return {};
 
-  // Compute differentiability parameters.
-  // - If the callee has `@differentiable` function type, use differentiation
-  //   parameters from the function type.
-  // - Otherwise, use the active parameters.
-  IndexSubset *parameters;
+  // Compute differentiability parameters. Always use active parameters here.
+  // If the callee has `@differentiable` function type, then vjp cloner is
+  // responsible for subset parameter thunks if necessary.
   auto origFnSubstTy = fai.getSubstCalleeType();
   auto remappedOrigFnSubstTy =
       remapTypeInDerivative(SILType::getPrimitiveObjectType(origFnSubstTy))
           .castTo<SILFunctionType>()
           ->getUnsubstitutedType(original->getModule());
-  if (remappedOrigFnSubstTy->isDifferentiable()) {
-    parameters = remappedOrigFnSubstTy->getDifferentiabilityParameterIndices();
-  } else {
-    parameters = IndexSubset::get(
-        original->getASTContext(),
-        fai.getArgumentsWithoutIndirectResults().size(), activeParamIndices);
-  }
+  auto *parameters = IndexSubset::get(
+      original->getASTContext(),
+      fai.getArgumentsWithoutIndirectResults().size(), activeParamIndices);
   // Compute differentiability results.
   auto *results = IndexSubset::get(original->getASTContext(),
                                    remappedOrigFnSubstTy->getNumAutoDiffSemanticResults(),
@@ -306,19 +300,28 @@ Type LinearMapInfo::getLinearMapType(ADContext &context, FullApplySite fai) {
     params.push_back(AnyFunctionType::Param::bodyAccess(
         param.getInterfaceType(), Identifier(), flags));
   }
+  SmallVector<AnyFunctionType::Yield, 1> yields;
+  for (auto &yield : silFnTy->getYields()) {
+    YieldTypeFlags flags;
+    if (yield.isAutoDiffSemanticResult())
+      flags = flags.withInOut(true);
+    yields.push_back(AnyFunctionType::Yield(yield.getInterfaceType(), flags));
+  }
 
   AnyFunctionType *astFnTy;
   if (auto genSig = silFnTy->getSubstGenericSignature()) {
     // FIXME: Verify ExtInfo state is correct, not working by accident.
     GenericFunctionType::ExtInfo info;
+    info = info.withCoroutine(silFnTy->isCoroutine());
     astFnTy = GenericFunctionType::get(
-        genSig, params, /* yields */ {},
+        genSig, params, yields,
         silFnTy->getAllResultsInterfaceType().getASTType(), info);
   } else {
     FunctionType::ExtInfo info;
+    info = info.withCoroutine(silFnTy->isCoroutine());
     astFnTy = FunctionType::get(
-        params, /* yields */ {},
-        silFnTy->getAllResultsInterfaceType().getASTType(), info);
+        params, yields, silFnTy->getAllResultsInterfaceType().getASTType(),
+        info);
   }
 
   Type resultType =

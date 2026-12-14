@@ -416,9 +416,21 @@ static SILInstruction *lookThroughRebastractionUsers(
   return inst;
 }
 
+/// Returns true if ClosureLifetimeFixup tries to promote the closure converted
+/// by \p cvt to a partial_apply [on_stack]: \p cvt is [not_guaranteed], or the
+/// closure is noncopyable.
+static bool isStackPromotionCandidate(ConvertEscapeToNoEscapeInst *cvt) {
+  // A noncopyable conversion forwards its operand so it's always lifetime
+  // guaranteed, but that only means no extra `destroy_value`. Stack promotion
+  // should still be attempted where the call that takes it is a lifetime ending
+  // use.
+  return !cvt->isLifetimeGuaranteed() ||
+         cvt->getType().castTo<SILFunctionType>()->isNoncopyable();
+}
+
 /// If the closure converted by \p cvt has a single user that allows promotion
 /// to a partial_apply [on_stack], return that user: a full apply (other than
-/// begin_apply), a StartAsyncLetWithLocalBuffer builtin, or a begin_borrow.
+/// begin_apply) or a StartAsyncLetWithLocalBuffer builtin.
 static SILInstruction *getStackPromotableClosureUser(
     ConvertEscapeToNoEscapeInst *cvt,
     llvm::DenseMap<SILInstruction *, SILInstruction *> *memoized) {
@@ -433,8 +445,6 @@ static SILInstruction *getStackPromotableClosureUser(
     return singleUser;
   }
   if (isBuiltinInst(singleUser, BuiltinValueKind::StartAsyncLetWithLocalBuffer))
-    return singleUser;
-  if (isa<BeginBorrowInst>(singleUser))
     return singleUser;
   return nullptr;
 }
@@ -477,10 +487,7 @@ swift::getNonEscapingClosureConversion(PartialApplyInst *pai) {
   if (!cvt)
     return nullptr;
 
-  // Only a [not_guaranteed] conversion is promoted unless the closure is
-  // noncopyable. See fixupClosureLifetimes.
-  if (cvt->isLifetimeGuaranteed() &&
-      !cvt->getType().castTo<SILFunctionType>()->isNoncopyable())
+  if (!isStackPromotionCandidate(cvt))
     return nullptr;
 
   if (getStackPromotablePartialApply(cvt) != pai)
@@ -750,13 +757,13 @@ static SILValue tryRewriteToPartialApplyStack(
     deleter.forceDelete(i);
   };
 
-  // getStackPromotablePartialApply checked that the closure has a single non
-  // ref count user.
   SmallVector<SILInstruction *, 8> refCountInsts;
   for (auto *use : getNonDebugUses(convertOrPartialApply)) {
     auto *user = use->getUser();
     if (onlyAffectsRefCount(user))
       refCountInsts.push_back(user);
+    else
+      ASSERT(user == cvt);
   }
 
   SILBuilderWithScope b(cvt);
@@ -1239,8 +1246,6 @@ static bool tryExtendLifetimeToLastUse(
     const bool &modifiedCFG) {
   // If there is a single user, this is simple: extend the
   // lifetime of the operand until the use ends.
-  //
-  // Handle apply instructions, startAsyncLet, and begin_borrow.
   auto *singleUser = getStackPromotableClosureUser(cvt, &memoized);
   if (!singleUser)
     return false;
@@ -1706,13 +1711,7 @@ static bool fixupClosureLifetimes(SILFunction &fn,
       if (!cvt)
         continue;
 
-      // A noncopyable conversion forwards its operand so it's always lifetime
-      // guaranteed, but that only means no extra `destroy_value`. Stack
-      // promotion should still be attempted were call that takes it is a
-      // lifetime ending use.
-      bool isNoncopyable =
-          cvt->getType().castTo<SILFunctionType>()->isNoncopyable();
-      if (cvt->isLifetimeGuaranteed() && !isNoncopyable)
+      if (!isStackPromotionCandidate(cvt))
         continue;
 
       // First try to peephole a known pattern.
@@ -1734,7 +1733,7 @@ static bool fixupClosureLifetimes(SILFunction &fn,
 
       // A noncopyable conversion's ownership is already fully
       // accounted for even when on-stack promotion above didn't apply.
-      if (isNoncopyable) {
+      if (cvt->getType().castTo<SILFunctionType>()->isNoncopyable()) {
         assert(cvt->isLifetimeGuaranteed());
         continue;
       }

@@ -51,7 +51,6 @@ add_library(swiftCore
   CollectionAlgorithms.swift
   Comparable.swift
   CompilerProtocols.swift
-  ConstCell.swift
   Sendable.swift
   ContiguousArray.swift
   ContiguouslyStored.swift
@@ -112,6 +111,7 @@ add_library(swiftCore
   UnicodeScalar.swift # ORDER DEPENDENCY: Must precede Mirrors.swift
   Mirrors.swift
   Misc.swift
+  MutableCell.swift
   MutableCollection.swift
   MutableRef.swift
   NativeDictionary.swift

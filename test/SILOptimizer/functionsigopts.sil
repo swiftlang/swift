@@ -1855,6 +1855,46 @@ bb0(%0 : $ValueGenericType<N>):
   return %2 : $Int
 }
 
+// The formal pack type of a `pack_length` keeps the specialized function generic.
+// CHECK-LABEL: sil [noinline] @pack_length_count_caller :
+// CHECK:         function_ref @$s17pack_length_countTf4d_n : $@convention(thin) <each τ_0_0> () -> Builtin.Word
+// CHECK:         apply
+// CHECK: } // end sil function 'pack_length_count_caller'
+sil [noinline] @pack_length_count : $@convention(thin) <each T> (@in_guaranteed (repeat each T)) -> Builtin.Word {
+bb0(%0 : $*(repeat each T)):
+  %1 = pack_length $Pack{repeat each T}
+  return %1 : $Builtin.Word
+}
+
+sil [noinline] @pack_length_count_caller : $@convention(thin) (@in_guaranteed (Int, Int)) -> Builtin.Word {
+bb0(%0 : $*(Int, Int)):
+  %1 = function_ref @pack_length_count : $@convention(thin) <each T> (@in_guaranteed (repeat each T)) -> Builtin.Word
+  %2 = apply %1<Pack{Int, Int}>(%0) : $@convention(thin) <each T> (@in_guaranteed (repeat each T)) -> Builtin.Word
+  return %2 : $Builtin.Word
+}
+
+// The indexed pack type of a pack index instruction keeps the specialized function generic.
+// CHECK-LABEL: sil [noinline] @pack_index_caller :
+// CHECK:         function_ref @$s10pack_indexTf4d_n : $@convention(thin) <each τ_0_0> () -> ()
+// CHECK:         apply
+// CHECK: } // end sil function 'pack_index_caller'
+sil [noinline] @pack_index : $@convention(thin) <each T> (@in_guaranteed (repeat each T)) -> () {
+bb0(%0 : $*(repeat each T)):
+  %1 = integer_literal $Builtin.Word, 0
+  %2 = dynamic_pack_index %1 of $Pack{repeat each T}
+  fix_lifetime %2 : $Builtin.PackIndex
+  %r = tuple ()
+  return %r : $()
+}
+
+sil [noinline] @pack_index_caller : $@convention(thin) (@in_guaranteed (Int, Int)) -> () {
+bb0(%0 : $*(Int, Int)):
+  %1 = function_ref @pack_index : $@convention(thin) <each T> (@in_guaranteed (repeat each T)) -> ()
+  %2 = apply %1<Pack{Int, Int}>(%0) : $@convention(thin) <each T> (@in_guaranteed (repeat each T)) -> ()
+  %r = tuple ()
+  return %r : $()
+}
+
 struct NE<T> : ~Escapable where T : ~Escapable {
   @_lifetime(copy t)
   init(_ t: borrowing T)

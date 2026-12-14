@@ -304,6 +304,10 @@ namespace {
     /// trailing SIL_DEBUG_RECONSTRUCTION_BLOCK records.
     std::vector<DebugValueInst *> DebugBBWorklist;
 
+    /// Results of instructions in the current debug reconstruction block that
+    /// aren't serialized; references to them are serialized as undef.
+    llvm::SmallPtrSet<const ValueBase *, 2> DroppedDebugBlockValues;
+
     /// String storage for temporarily created strings which are referenced from
     /// the tables.
     llvm::BumpPtrAllocator StringTable;
@@ -338,6 +342,7 @@ namespace {
     void writeSILBasicBlock(const SILBasicBlock &BB);
     void writeBlockArgs(const SILBasicBlock &BB, SmallVectorImpl<DeclID> &Args);
     void writeDebugReconstructionBlock(const SILBasicBlock &DebugBB);
+    bool isDroppedDebugBlockReference(const SILInstruction &SI);
     void writeSILInstruction(const SILInstruction &SI);
     void writeSILVTable(const SILVTable &vt);
     void writeSILMoveOnlyDeinit(const SILMoveOnlyDeinit &deinit);
@@ -367,9 +372,8 @@ namespace {
       unsigned Line, Column;
       IdentifierID FNameID;
     };
-    /// Encode \p Loc's position, or std::nullopt if it has none.
-    std::optional<EncodedLoc> encodeLoc(SILLocation Loc,
-                                        const SourceManager &SM);
+    /// Encode \p Loc's position.
+    EncodedLoc encodeLoc(SILLocation Loc, const SourceManager &SM);
     /// Write a SIL_DEBUG_VALUE record: \p ListOfValues followed by \p Var.
     void writeDebugVariable(const SILInstruction &SI,
                             std::optional<SILDebugVariable> Var,
@@ -516,6 +520,8 @@ ValueID SILSerializer::addValueRef(const ValueBase *Val) {
     assert(Undef->getOwnershipKind() == OwnershipKind::Owned);
     return 1;
   }
+  if (DroppedDebugBlockValues.count(Val))
+    return 0;
   ValueID id = ValueIDs[Val];
   assert(id != 0 && "We should have assigned a value ID to each value.");
   return id;
@@ -843,9 +849,26 @@ void SILSerializer::writeSILBasicBlock(const SILBasicBlock &BB) {
   }
 }
 
+/// Determine whether \p SI, in a debug reconstruction block, refers to a
+/// shared function whose body isn't serialized.
+///
+/// A debug reconstruction block doesn't keep the functions it refers to alive,
+/// as dead function elimination treats it: a client would drop a reference to
+/// a function whose body it doesn't have. Such a reference is serialized as
+/// undef instead.
+bool SILSerializer::isDroppedDebugBlockReference(const SILInstruction &SI) {
+  auto *FRI = dyn_cast<FunctionRefInst>(&SI);
+  if (!FRI)
+    return false;
+  const SILFunction *F = FRI->getReferencedFunction();
+  return !shouldEmitFunctionBody(F) && F->getLinkage() == SILLinkage::Shared &&
+         !F->isAnySerialized() && !F->hasForeignBody();
+}
+
 void SILSerializer::writeDebugReconstructionBlock(const SILBasicBlock &DebugBB) {
   // Set up fresh ValueIDs for the debug BB's local values.
   ValueIDs.clear();
+  DroppedDebugBlockValues.clear();
   InstID = 0;
   unsigned ValueID = 2; // 0 and 1 reserved for SILUndef.
 
@@ -854,9 +877,15 @@ void SILSerializer::writeDebugReconstructionBlock(const SILBasicBlock &DebugBB) 
     ValueIDs.insert({static_cast<const ValueBase *>(Arg), ValueID++});
 
   // Assign IDs to instruction results.
-  for (const SILInstruction &SI : DebugBB)
+  for (const SILInstruction &SI : DebugBB) {
+    if (isDroppedDebugBlockReference(SI)) {
+      for (auto result : SI.getResults())
+        DroppedDebugBlockValues.insert(result);
+      continue;
+    }
     for (auto result : SI.getResults())
       ValueIDs[result] = ValueID++;
+  }
 
   // Emit the debug reconstruction block header with block args.
   SmallVector<DeclID, 4> Args;
@@ -869,6 +898,9 @@ void SILSerializer::writeDebugReconstructionBlock(const SILBasicBlock &DebugBB) 
   // Emit each instruction in the debug BB, with source locations.
   auto &SM = DebugBB.getParent()->getModule().getSourceManager();
   for (const SILInstruction &SI : DebugBB) {
+    if (isDroppedDebugBlockReference(SI))
+      continue;
+
     // Although source locations within a debug reconstruction block are not
     // useful, the deserializer will use the last valid SourceLoc for
     // instructions. If not serialized, the last valid SourceLoc is usually
@@ -877,6 +909,7 @@ void SILSerializer::writeDebugReconstructionBlock(const SILBasicBlock &DebugBB) 
     writeSourceLoc(SI.getLoc(), SM);
     writeSILInstruction(SI);
   }
+  DroppedDebugBlockValues.clear();
 }
 
 /// Add SILDeclRef to ListOfValues, so we can reconstruct it at
@@ -3565,6 +3598,11 @@ void SILSerializer::writeSourceLoc(SILLocation Loc, const SourceManager &SM) {
   const void *OpaquePtr = Loc.isFilenameAndLocation()
                               ? Loc.getFilenameAndLocation()
                               : Loc.getSourceLoc().getOpaquePointerValue();
+  if (!OpaquePtr) {
+    // Emit an empty source loc reference.
+    SourceLocRefLayout::emitRecord(Out, ScratchRecord, SILAbbrCodes[SourceLocRefLayout::Code], 0, 0, (unsigned)0);
+    return;
+  }
   if (SourceLocMap.find(OpaquePtr) != SourceLocMap.end()) {
     SourceLocRefLayout::emitRecord(Out, ScratchRecord,
                                    SILAbbrCodes[SourceLocRefLayout::Code],
@@ -3573,20 +3611,14 @@ void SILSerializer::writeSourceLoc(SILLocation Loc, const SourceManager &SM) {
   }
 
   auto Encoded = encodeLoc(Loc, SM);
-  if (!Encoded) {
-    //emit empty source loc
-    SourceLocRefLayout::emitRecord(Out, ScratchRecord, SILAbbrCodes[SourceLocRefLayout::Code], 0, 0, (unsigned)0);
-    return;
-  }
-
   SourceLocMap.insert({OpaquePtr, SourceLocMap.size() + 1});
   SourceLocLayout::emitRecord(Out, ScratchRecord,
                               SILAbbrCodes[SourceLocLayout::Code],
-                              Encoded->Line, Encoded->Column, Encoded->FNameID,
+                              Encoded.Line, Encoded.Column, Encoded.FNameID,
                               LocationKind, (unsigned)Loc.isImplicit());
 }
 
-std::optional<SILSerializer::EncodedLoc>
+SILSerializer::EncodedLoc
 SILSerializer::encodeLoc(SILLocation Loc, const SourceManager &SM) {
   SourceLoc SLoc = Loc.getSourceLoc();
   if (SLoc.isValid()) {
@@ -3601,7 +3633,7 @@ SILSerializer::encodeLoc(SILLocation Loc, const SourceManager &SM) {
     return EncodedLoc{FNameLoc->line, FNameLoc->column,
                       S.addUniquedStringRef(FNameLoc->filename)};
   }
-  return std::nullopt;
+  return EncodedLoc{0, 0, 0};
 }
 
 void SILSerializer::writeApplyArgLocs(ApplySite AS, const SourceManager &SM) {
@@ -3667,12 +3699,11 @@ void SILSerializer::writeDebugVariable(const SILInstruction &SI,
     }
 
     if (DebugVar->Loc) {
-      if (auto Encoded = encodeLoc(*DebugVar->Loc, SM)) {
-        attrs |= 1 << 7;
-        ListOfValues.push_back(Encoded->Line);
-        ListOfValues.push_back(Encoded->Column);
-        ListOfValues.push_back(Encoded->FNameID);
-      }
+      auto Encoded = encodeLoc(*DebugVar->Loc, SM);
+      attrs |= 1 << 7;
+      ListOfValues.push_back(Encoded.Line);
+      ListOfValues.push_back(Encoded.Column);
+      ListOfValues.push_back(Encoded.FNameID);
     }
 
     for (auto &Expr : DebugVar->DIExpr.elements()) {
@@ -3756,15 +3787,11 @@ void SILSerializer::writeDebugScopes(const SILDebugScope *Scope,
     InlinedID = DebugScopeMap[Inlined];
   }
 
-  ValueID Line = 0;
-  ValueID Column = 0;
-  ValueID FNameID = 0;
   // TODO: we can emit SourceLocRef here
-  if (auto Encoded = encodeLoc(Scope->getLoc(), SM)) {
-    Line = Encoded->Line;
-    Column = Encoded->Column;
-    FNameID = Encoded->FNameID;
-  }
+  auto Encoded = encodeLoc(Scope->getLoc(), SM);
+  ValueID Line = Encoded.Line;
+  ValueID Column = Encoded.Column;
+  ValueID FNameID = Encoded.FNameID;
 
   DebugScopeMap.insert({Scope, DebugScopeMap.size() + 1});
 
@@ -4189,6 +4216,8 @@ void SILSerializer::writeSILBlock(const SILModule *SILMod) {
   // Now write function declarations for every function we've
   // emitted a reference to without emitting a function body for.
   auto resilience = SILMod->getSwiftModule()->getResilienceStrategy();
+  bool isEmbedded =
+      SILMod->getASTContext().LangOpts.hasFeature(Feature::Embedded);
   for (const SILFunction &F : *SILMod) {
     auto iter = FuncsToEmit.find(&F);
     if (iter != FuncsToEmit.end()) {
@@ -4200,7 +4229,9 @@ void SILSerializer::writeSILBlock(const SILModule *SILMod) {
       }
     } else if (F.getLinkage() == SILLinkage::Public &&
                resilience != ResilienceStrategy::Resilient &&
-               F.hasArgumentEffects()) {
+               F.hasArgumentEffects() &&
+               !(isEmbedded && F.isSpecialization() &&
+                 !F.isExportedSpecialization())) {
       writeSILFunction(F, true);
     }
   }

@@ -64,6 +64,18 @@ enum class ModuleDependencyKind : int8_t {
   LastKind = SwiftSource + 1
 };
 
+/// Advance to the next kind, to iterate over the kinds from \c FirstKind up to
+/// \c LastKind.
+inline ModuleDependencyKind &operator++(ModuleDependencyKind &e) {
+  if (e == ModuleDependencyKind::LastKind) {
+    llvm_unreachable(
+        "Attempting to increment last enum value on ModuleDependencyKind");
+  }
+  e = ModuleDependencyKind(
+      static_cast<std::underlying_type<ModuleDependencyKind>::type>(e) + 1);
+  return e;
+}
+
 /// This is used to idenfity a specific macro plugin dependency.
 struct MacroPluginDependency {
   std::string LibraryPath;

@@ -141,6 +141,11 @@ extension String.UTF16View: BidirectionalCollection {
   @inline(__always)
   internal var _breadcrumbStride: Int { _StringBreadcrumbs.breadcrumbStride }
 
+  /// Returns the index value immediately after the index you provide.
+  ///
+  /// - Parameter idx: A valid index of the collection. `idx` must be less than
+  ///   `endIndex`.
+  /// - Returns: The index value immediately after `idx`.
   @inlinable @inline(__always)
   public func index(after idx: Index) -> Index {
     var idx = _guts.ensureMatchingEncoding(idx)
@@ -169,6 +174,11 @@ extension String.UTF16View: BidirectionalCollection {
       ._knownUTF8
   }
 
+  /// Returns the index value immediately before the index you provide.
+  ///
+  /// - Parameter idx: A valid index of the collection. `idx` must be greater
+  ///   than `startIndex`.
+  /// - Returns: The index value immediately before `idx`.
   @inlinable @inline(__always)
   public func index(before idx: Index) -> Index {
     var idx = _guts.ensureMatchingEncoding(idx)
@@ -197,6 +207,13 @@ extension String.UTF16View: BidirectionalCollection {
     return idx.encoded(offsetBy: -len)._scalarAligned._knownUTF8
   }
 
+  /// Returns an index that is the specified distance from the given index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  /// - Returns: An index offset by `n` from the index `i`.
   @_effects(releasenone)
   public func index(_ i: Index, offsetBy n: Int) -> Index {
     var i = _guts.ensureMatchingEncoding(i)
@@ -226,6 +243,19 @@ extension String.UTF16View: BidirectionalCollection {
     return result
   }
 
+  /// Returns an index that is the specified distance from the given index,
+  /// unless that distance is beyond a given limiting index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  ///   - limit: A valid index of the collection to use as a limit. If `n > 0`,
+  ///     a limit that is less than `i` has no effect. Likewise, if `n < 0`, a
+  ///     limit that is greater than `i` has no effect.
+  /// - Returns: An index offset by `n` from the index `i`, unless that index
+  ///   would be beyond `limit` in the direction of movement. In that case, the
+  ///   method returns `nil`.
   @_effects(releasenone)
   public func index(
     _ i: Index, offsetBy n: Int, limitedBy limit: Index
@@ -677,6 +707,10 @@ extension String.UTF16View: CustomReflectable {
 extension String.UTF16View {
   public typealias SubSequence = Substring.UTF16View
 
+  /// Accesses a contiguous subrange of the collection's elements.
+  ///
+  /// - Parameter r: A range of the collection's indices. The bounds of the
+  ///   range must be valid indices of the collection.
   public subscript(r: Range<Index>) -> Substring.UTF16View {
     let r = _guts.validateSubscalarRange(r)
     return Substring.UTF16View(self, _bounds: r)

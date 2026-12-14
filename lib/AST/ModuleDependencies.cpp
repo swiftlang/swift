@@ -42,17 +42,6 @@ bool ModuleDependencyInfo::isTextualSwiftModule() const {
   return isSwiftInterfaceModule() || isSwiftSourceModule();
 }
 
-namespace {
-  ModuleDependencyKind &operator++(ModuleDependencyKind &e) {
-    if (e == ModuleDependencyKind::LastKind) {
-      llvm_unreachable(
-                       "Attempting to increment last enum value on ModuleDependencyKind");
-    }
-    e = ModuleDependencyKind(
-                             static_cast<std::underlying_type<ModuleDependencyKind>::type>(e) + 1);
-    return e;
-  }
-}
 bool ModuleDependencyInfo::isSwiftInterfaceModule() const {
   return isa<SwiftInterfaceModuleDependenciesStorage>(storage.get());
 }

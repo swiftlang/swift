@@ -79,6 +79,11 @@ extension DiscontiguousSlice {
 
 @available(SwiftStdlib 6.0, *)
 extension DiscontiguousSlice.Index: Equatable {
+  /// Returns a Boolean value that indicates whether two values are equal.
+  ///
+  /// - Parameters:
+  ///   - left: A value to compare.
+  ///   - right: Another value to compare.
   public static func == (left: Self, right: Self) -> Bool {
     left.base == right.base
   }
@@ -93,6 +98,11 @@ extension DiscontiguousSlice.Index: Hashable where Base.Index: Hashable {
 
 @available(SwiftStdlib 6.0, *)
 extension DiscontiguousSlice.Index: Comparable {
+  /// Returns a Boolean value that indicates whether the first value is less than the second.
+  ///
+  /// - Parameters:
+  ///   - left: The first value to compare.
+  ///   - right: The second value to compare.
   public static func < (left: Self, right: Self) -> Bool {
     left.base < right.base
   }
@@ -188,6 +198,10 @@ extension DiscontiguousSlice: Collection {
       _rangeOffset: nextOffset, base: subranges.ranges[nextOffset].lowerBound)
   }
 
+  /// Accesses the element at the specified position.
+  ///
+  /// - Parameter i: The position of the element to access. `i` must be a valid
+  ///   index of the collection that is not equal to the `endIndex` property.
   public subscript(i: Index) -> Base.Element {
     // Note: index validation performed by the base collection only
     _base[subranges.ranges[i._rangeOffset]][i.base]

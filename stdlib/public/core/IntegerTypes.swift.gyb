@@ -269,6 +269,15 @@ public struct ${Self}
 
 %       for x in chain(*binaryArithmetic.values()):
 
+  /// Returns the result of `self ${x.operator} other`, along with a Boolean
+  /// value that indicates whether overflow occurred in the operation.
+  ///
+  /// - Parameter other: The right-hand-side value of the operation.
+  /// - Returns: A tuple containing the result of the operation along with a
+  ///   Boolean value that indicates whether overflow occurred. If the `overflow`
+  ///   component is `false`, the `partialValue` component contains the entire
+  ///   result. If the `overflow` component is `true`, an overflow occurred and
+  ///   the `partialValue` component contains the truncated result.
   @_transparent
   public func ${x.name}ReportingOverflow(
     ${x.firstArg} other: ${Self}

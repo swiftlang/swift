@@ -21,7 +21,7 @@
 //
 // Once creduce fully reduces a test case, we save it to a file named
 // 'crash-NNN.swift', with a RUN: line suitable for placing the test case in
-// 'validation-tests/IDE/crashers_2'.
+// 'validation-test/crashers/IDE'.
 //
 // The overall script execution stops once all source locations in the file
 // have been tested.

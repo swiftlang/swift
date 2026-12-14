@@ -35,7 +35,9 @@ sil_differentiability_witness [reverse] [parameters 0] [results 0] <T where T : 
 // object, and the callee's differential returns an object.
 // CHECK-LABEL: sil private [ossa] [opaque] @caller{{.*}}TJdSpSr : $@convention(thin) <τ_0_0 where τ_0_0 : Differentiable> (@in_guaranteed τ_0_0.TangentVector, @owned @callee_guaranteed @substituted <τ_0_0, τ_0_1> (@in_guaranteed τ_0_0) -> @out τ_0_1 for <τ_0_0.TangentVector, τ_0_0.TangentVector>) -> @out τ_0_0.TangentVector {
 // CHECK:       bb0([[DX:%.*]] : @guaranteed $τ_0_0.TangentVector, [[CALLEE_DIFFERENTIAL:%.*]] : @owned $@callee_guaranteed @substituted <τ_0_0, τ_0_1> (@in_guaranteed τ_0_0) -> @out τ_0_1 for <τ_0_0.TangentVector, τ_0_0.TangentVector>):
-// CHECK-NEXT:    [[RESULT:%.*]] = apply [[CALLEE_DIFFERENTIAL]]([[DX]])
+// CHECK:         [[CONVERTED_DIFF:%.*]] = convert_function [[CALLEE_DIFFERENTIAL]]
+// CHECK:         [[SUBSET_DIFF:%.*]] = partial_apply [callee_guaranteed] {{.*}}<τ_0_0>([[CONVERTED_DIFF]])
+// CHECK-NEXT:    [[RESULT:%.*]] = apply [[SUBSET_DIFF]]([[DX]])
 // CHECK:         return [[RESULT]] : $τ_0_0.TangentVector
 
 // The JVP is in address form. It calls the callee's JVP with an indirect
@@ -49,7 +51,9 @@ sil_differentiability_witness [reverse] [parameters 0] [results 0] <T where T : 
 // Address lowering turns the differential into address form too.
 // LOWERED-LABEL: sil private [ossa] @caller{{.*}}TJdSpSr : $@convention(thin)
 // LOWERED:       bb0([[LOWERED_RESULT:%.*]] : $*τ_0_0.TangentVector, [[LOWERED_DX:%.*]] : $*τ_0_0.TangentVector, [[LOWERED_CALLEE:%.*]] : @owned
-// LOWERED:         apply [[LOWERED_CALLEE]]([[LOWERED_RESULT]], [[LOWERED_DX]])
+// LOWERED:         [[CONVERTED_CALLEE:%.*]] = convert_function [[LOWERED_CALLEE]]
+// LOWERED:         [[THUNKED_CALLEE:%.*]] = partial_apply [callee_guaranteed] %{{.*}}<τ_0_0>([[CONVERTED_CALLEE]])
+// LOWERED:         apply [[THUNKED_CALLEE]]([[LOWERED_RESULT]], [[LOWERED_DX]])
 sil [ossa] @caller : $@convention(thin) <T where T : Differentiable> (@in_guaranteed T) -> @out T {
 bb0(%0 : @guaranteed $T):
   debug_value %0 : $T, let, name "x", argno 1

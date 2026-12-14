@@ -28,7 +28,7 @@ import Swift
 /// the continuation can only be used once.
 ///
 /// To create a continuation
-/// call ``withContinuation(of:throwing:_:)``.
+/// call ``withContinuation(of:throwing:_:)->Success``.
 ///
 /// To resume the task, suspended on a continuation, call ``resume(returning:)-5fa8w``,
 /// ``resume(throwing:)``, ``resume(with:)``, or ``resume()``.
@@ -216,7 +216,7 @@ public nonisolated(nonsending) func withContinuation<Success: ~Copyable>(
 /// the continuation is resumed.
 ///
 /// It must be waited on exactly once and cannot leave the
-/// ``withContinuation(of:throwing:_:)`` scope it was passed into, and it traps
+/// ``withContinuation(of:throwing:_:)->BodyResult`` scope it was passed into, and it traps
 /// if it is destroyed without being waited on.
 @available(SwiftStdlib 6.5, *)
 @safe
@@ -247,7 +247,7 @@ public struct ContinuationWaiter<Success: ~Copyable, Failure: Error>: ~Copyable,
   /// call does not suspend at all and returns the value immediately.
   @export(implementation)
   public nonisolated(nonsending) consuming func wait() async throws(Failure) -> sending Success {
-    #if $BuiltinSplitContinuations
+    #if $BuiltinSplitContinuationsUnboxedError
     return try await Builtin.awaitSplitThrowingContinuation(
       _takeContext(), Failure.self, nil, nil)
     #else
@@ -284,10 +284,10 @@ public struct ContinuationWaiter<Success: ~Copyable, Failure: Error>: ~Copyable,
   /// ```
   ///
   /// - Parameters:
-  ///   - onCancel: Run with the reason the task was cancelled with when it is
+  ///   - handleCancellation: Run with the reason the task was cancelled with when it is
   ///     cancelled while suspended here. It may run concurrently with the
   ///     resumption, and on any thread.
-  ///   - onPriorityEscalated: Run once before the task suspends, and then when
+  ///   - handlePriorityEscalation: Run once before the task suspends, and then when
   ///     the task's priority is escalated while suspended here. The first
   ///     argument is the old priority (before escalation), and the second
   ///     argument is the new escalated priority. It may run concurrently with
@@ -300,7 +300,7 @@ public struct ContinuationWaiter<Success: ~Copyable, Failure: Error>: ~Copyable,
   ) async throws(Failure) -> sending Success {
     // The handlers are wrapped so the runtime can hand them a raw reason and
     // raw priorities.
-    #if $BuiltinSplitContinuations
+    #if $BuiltinSplitContinuationsUnboxedError
     return try await Builtin.awaitSplitThrowingContinuation(
       _takeContext(), Failure.self,
       { reason in
@@ -328,7 +328,7 @@ public struct ContinuationWaiter<Success: ~Copyable, Failure: Error>: ~Copyable,
   /// function suspends.
   ///
   /// - Parameters:
-  ///   - onCancel: Run with the reason the task was cancelled with when it is
+  ///   - handleCancellation: Run with the reason the task was cancelled with when it is
   ///     cancelled while suspended here. It may run concurrently with the
   ///     resumption, and on any thread.
   @export(implementation)
@@ -336,7 +336,7 @@ public struct ContinuationWaiter<Success: ~Copyable, Failure: Error>: ~Copyable,
     onCancel handleCancellation: sending (CancellationError.Reason) -> Void
   ) async throws(Failure) -> sending Success {
     // The handler is wrapped so the runtime can hand it a raw reason.
-    #if $BuiltinSplitContinuations
+    #if $BuiltinSplitContinuationsUnboxedError
     return try await Builtin.awaitSplitThrowingContinuation(
       _takeContext(), Failure.self,
       { reason in
@@ -372,7 +372,7 @@ public struct ContinuationWaiter<Success: ~Copyable, Failure: Error>: ~Copyable,
   /// ```
   ///
   /// - Parameters:
-  ///   - onPriorityEscalated: Run once before the task suspends, and then when
+  ///   - handlePriorityEscalation: Run once before the task suspends, and then when
   ///     the task's priority is escalated while suspended here. The first
   ///     argument is the old priority (before escalation), and the second
   ///     argument is the new escalated priority. It may run concurrently with
@@ -384,7 +384,7 @@ public struct ContinuationWaiter<Success: ~Copyable, Failure: Error>: ~Copyable,
   ) async throws(Failure) -> sending Success {
     // The escalation handler is wrapped so the runtime can hand it raw
     // priorities.
-    #if $BuiltinSplitContinuations
+    #if $BuiltinSplitContinuationsUnboxedError
     return try await Builtin.awaitSplitThrowingContinuation(
       _takeContext(), Failure.self,
       nil,
@@ -438,7 +438,7 @@ public nonisolated(nonsending) func withContinuation<
     consuming ContinuationWaiter<Success, Failure>
   ) async throws(BodyFailure) -> BodyResult
 ) async throws(BodyFailure) -> BodyResult {
-  #if $BuiltinSplitContinuations
+  #if $BuiltinSplitContinuationsUnboxedError
   // Create the split continuation once and vend both halves from it: the resume
   // half (given to whoever performs the work) and the wait half (waited on by
   // `body`). The continuation is destroyed when this scope exits, after the
@@ -732,7 +732,7 @@ internal func _continuationResumeThrowing<E: Error>(
   _ continuation: Builtin.RawUnsafeContinuation,
   _ error: consuming E
 ) {
-  #if $BuiltinSplitContinuations
+  #if $BuiltinSplitContinuationsUnboxedError
   if Bool(Builtin.continuationHasUnboxedError(continuation)) {
     Builtin.initializeContinuationUnboxedError(continuation, error)
     _continuationThrowingResume(continuation)
@@ -749,7 +749,7 @@ internal func _continuationInitializeResult<T: ~Copyable>(
   _ continuation: Builtin.RawUnsafeContinuation,
   _ value: consuming T
 ) {
-  #if $BuiltinSplitContinuations
+  #if $BuiltinSplitContinuationsUnboxedError
   Builtin.initializeContinuationResult(continuation, value)
   #else
   fatalError("Swift compiler is incompatible with this SDK version")
@@ -764,7 +764,7 @@ internal func _continuationInitializeError<E: Error>(
   _ continuation: Builtin.RawUnsafeContinuation,
   _ error: consuming E
 ) {
-  #if $BuiltinSplitContinuations
+  #if $BuiltinSplitContinuationsUnboxedError
   if Bool(Builtin.continuationHasUnboxedError(continuation)) {
     Builtin.initializeContinuationUnboxedError(continuation, error)
   } else {

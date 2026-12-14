@@ -178,7 +178,7 @@ struct CountedBy: ParamInfo {
 }
 
 /// A C++ lvalue reference, imported as `Unsafe[Mutable]Pointer<T>`. When the value has lifetime
-/// info, it is exposed as `Ref<Cell<T>>` (or `Ref<ConstCell<T>>` for const references).
+/// info, it is exposed as `Ref<MutableCell<T>>` (or `Ref<Cell<T>>` for const references).
 struct CxxReference: ParamInfo {
   var pointerIndex: SwiftifyExpr
   // Required by ParamInfo, but unused: it only applies to parameters.
@@ -458,14 +458,14 @@ func getPointeeType(_ type: TypeSyntax) -> TypeSyntax? {
   return firstArg.argument.as(TypeSyntax.self)
 }
 
-// `Swift::Cell<T>`, or `Swift::ConstCell<T>` if not mutable. The stdlib types use a module
+// `Swift::MutableCell<T>`, or `Swift::Cell<T>` if not mutable. The stdlib types use a module
 // selector, because `Cell` is a common name for C++ types too, and a type named `Swift` would
 // shadow the module in `Swift.Cell`.
 func getCellType(pointee: TypeSyntax, mutable: Bool) -> TypeSyntax {
-  return TypeSyntax("Swift::\(raw: mutable ? "Cell" : "ConstCell")<\(pointee.trimmed)>")
+  return TypeSyntax("Swift::\(raw: mutable ? "MutableCell" : "Cell")<\(pointee.trimmed)>")
 }
 
-// `Swift::Cell<T>` for `UnsafeMutablePointer<T>`, `Swift::ConstCell<T>` for `UnsafePointer<T>`,
+// `Swift::MutableCell<T>` for `UnsafeMutablePointer<T>`, `Swift::Cell<T>` for `UnsafePointer<T>`,
 // looking through Optional, implicitly unwrapped Optional and attributes.
 func getCellType(_ pointerType: TypeSyntax) -> TypeSyntax? {
   guard let pointee = getPointeeType(pointerType) else {
@@ -745,11 +745,13 @@ struct CxxSpanReturnThunkBuilder: SpanBoundsThunkBuilder {
   }
 }
 
-/// Wraps a C++ reference return value, imported as `Unsafe[Mutable]Pointer<T>`, in a
-/// `Ref<Cell<T>>` (or `Ref<ConstCell<T>>` for const references). `Cell` and `ConstCell` have the
-/// same layout as `T`, so the pointer can be rebound. The cells give interior mutability, so the
-/// `Ref` stays sound even when C++ mutates the referenced value while it is alive. The stdlib types
-/// are qualified, because `Ref` and `Cell` are common names for C++ types too.
+/// Wraps a C++ reference return value, imported as
+/// `Unsafe[Mutable]Pointer<T>`, in a `Ref<MutableCell<T>>` (or `Ref<Cell<T>>`
+/// for const references). `MutableCell` and `Cell` have the same layout as
+/// `T`, so the pointer can be rebound. The cells give interior mutability, so
+/// the `Ref` stays sound even when C++ mutates the referenced value while it
+/// is alive. The stdlib types are qualified, because `Ref` and `Cell` are
+/// common names for C++ types too.
 struct CxxReferenceReturnThunkBuilder: ForwardingThunkBuilder {
   public let base: BoundsCheckedThunkBuilder
   public let funcDecl: FunctionParts
@@ -1693,8 +1695,8 @@ func setLifetimeDependencies(
   }
 }
 
-// Exposes a lifetime-dependent std::span or countedBy return value as Span<[Const]Cell<T>>
-// rather than MutableSpan<T> (or Span<T>). Cell and ConstCell have the same layout as T, so the
+// Exposes a lifetime-dependent std::span or countedBy return value as Span<[Mutable]Cell<T>>
+// rather than MutableSpan<T> (or Span<T>). MutableCell and Cell have the same layout as T, so the
 // elements can be rebound. Returns whether there is such a return value.
 func setCellSpanReturn(_ args: inout [ParamInfo]) -> Bool {
   for i in args.indices where args[i].pointerIndex == .return && !args[i].dependencies.isEmpty {
@@ -1873,14 +1875,15 @@ func isAnySpan(_ type: TypeSyntax) -> Bool {
     || name == "MutableRawSpan"
 }
 
-// `refAvailability` is the availability of Ref<Cell<T>> or Span<[Const]Cell<T>>, if the wrapper
-// returns one. It is empty when there is no availability info.
+// `refAvailability` is the availability of Ref<[Mutable]Cell<T>> or
+// Span<[Mutable]Cell<T>>, if the wrapper returns one. It is empty when there
+// is no availability info.
 func getAvailability(
   _ newSignature: FunctionSignatureSyntax, _ spanAvailability: String?,
   _ refAvailability: String?
 ) throws -> [AttributeListSyntax.Element] {
-  // Ref<Cell<T>> is newer than Span, and Span<[Const]Cell<T>> is as new as Span, so its
-  // availability also covers any Span parameters.
+  // Ref<[Mutable]Cell<T>> is newer than Span, and Span<[Mutable]Cell<T>> is as
+  // new as Span, so its availability also covers any Span parameters.
   if let refAvailability {
     if refAvailability.isEmpty {
       return []

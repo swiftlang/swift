@@ -254,6 +254,8 @@ SILFunctionType_getNumIndirectFormalResultsWithError(BridgedCanType);
 
 BRIDGED_INLINE SwiftInt SILFunctionType_getNumPackResults(BridgedCanType);
 
+BRIDGED_INLINE SwiftInt SILFunctionType_getNumDirectFormalResults(BridgedCanType);
+
 SWIFT_IMPORT_UNSAFE BRIDGED_INLINE OptionalBridgedResultInfo SILFunctionType_getErrorResult(BridgedCanType);
 
 SWIFT_IMPORT_UNSAFE BRIDGED_INLINE
@@ -961,8 +963,6 @@ struct BridgedInstruction {
   PartialApplyInst_getExecutionSemantics() const;
   BRIDGED_INLINE bool PartialApplyInst_isOnStack() const;
   BRIDGED_INLINE bool PartialApplyInst_hasUnknownResultIsolation() const;
-  SWIFT_IMPORT_UNSAFE BRIDGED_INLINE OptionalBridgedInstruction
-  PartialApplyInst_getNonEscapingClosureConversion() const;
   BRIDGED_INLINE bool PartialApplyInst_isStackAllocationNested() const;
   BRIDGED_INLINE void PartialApplyInst_setStackAllocationIsNested(bool) const;
   BRIDGED_INLINE bool AllocStackInst_hasDynamicLifetime() const;

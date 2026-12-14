@@ -79,6 +79,11 @@ extension AtomicLoadOrdering {
 
 @available(SwiftStdlib 6.0, *)
 extension AtomicLoadOrdering: Equatable {
+  /// Returns a Boolean value that indicates whether two values are equal.
+  ///
+  /// - Parameters:
+  ///   - left: A value to compare.
+  ///   - right: Another value to compare.
   @available(SwiftStdlib 6.0, *)
   @_transparent
   public static func ==(left: Self, right: Self) -> Bool {
@@ -176,6 +181,11 @@ extension AtomicStoreOrdering {
 
 @available(SwiftStdlib 6.0, *)
 extension AtomicStoreOrdering: Equatable {
+  /// Returns a Boolean value that indicates whether two values are equal.
+  ///
+  /// - Parameters:
+  ///   - left: A value to compare.
+  ///   - right: Another value to compare.
   @_transparent
   public static func ==(left: Self, right: Self) -> Bool {
     left._rawValue == right._rawValue
@@ -300,6 +310,11 @@ extension AtomicUpdateOrdering {
 
 @available(SwiftStdlib 6.0, *)
 extension AtomicUpdateOrdering: Equatable {
+  /// Returns a Boolean value that indicates whether two values are equal.
+  ///
+  /// - Parameters:
+  ///   - left: A value to compare.
+  ///   - right: Another value to compare.
   @available(SwiftStdlib 6.0, *)
   @_transparent
   public static func ==(left: Self, right: Self) -> Bool {
