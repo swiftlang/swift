@@ -3130,6 +3130,18 @@ function filter_paths() {
     fi
 }
 
+function filter_mach_o_files() {
+    # Read paths one per line and only print those of Mach-O files.
+    local file_path
+    local kind
+    while IFS= read -r file_path; do
+        kind=$(file -b "${file_path}")
+        if [[ "${kind}" == Mach-O* ]]; then
+            echo "${file_path}"
+        fi
+    done
+}
+
 for host in "${ALL_HOSTS[@]}"; do
     # Check if we should perform this action.
     if ! [[ $(should_execute_action "${host}-extractsymbols") ]]; then
@@ -3182,12 +3194,14 @@ for host in "${ALL_HOSTS[@]}"; do
 
             # Run dsymutil on executables and shared libraries.
             #
-            # Exclude shell scripts and static archives.
+            # Only pass it Mach-O files: dsymutil fails on anything else with
+            # the execute bit set, like scripts and static archives.
             # Tweak carefully the amount of parallelism -- dsymutil can be memory intensive and
             # as such too many instance can exhaust the memory and slow down/panic the machine
             printJSONStartTimestamp dsymutil
             (cd "${host_symroot}" &&
-             find ./"${CURRENT_PREFIX}" -perm -0111 -type f -not -name "*.a" -not -name "*.py" -print | \
+             find ./"${CURRENT_PREFIX}" -perm -0111 -type f -print | \
+               filter_mach_o_files | \
                xargs -t -n 1 -P ${DSYMUTIL_JOBS} ${dsymutil_path} --verify-dwarf=none ${EXTRA_DSYMUTIL_ARGS[@]})
             printJSONEndTimestamp dsymutil
 
