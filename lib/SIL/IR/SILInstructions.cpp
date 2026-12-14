@@ -709,8 +709,10 @@ void DebugValueInst::killOperand(unsigned operandIdx, SILType operandType) {
   // refer to the project_box. Undef debug_values, however, should always
   // have the type of the variable.
   if (!operandType)
-    if (auto *abi = dyn_cast<AllocBoxInst>(operand))
+    if (auto *abi = dyn_cast<AllocBoxInst>(operand)) {
       origType = abi->getAddressType().getObjectType();
+      prependDeref(operandIdx);
+    }
 
   bool addressOnly = !origType.isLoadableOrOpaque(*getFunction());
 
