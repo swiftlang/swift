@@ -230,6 +230,7 @@ set(SWIFT_BENCH_MODULES
     single-source/Concurrency/AsyncStreamYield
     single-source/Concurrency/ChildTaskCreation
     single-source/Concurrency/ClockMeasure
+    single-source/Concurrency/ClockNow
     single-source/Concurrency/ContinuationResume
     single-source/Concurrency/SplitContinuation
     single-source/Concurrency/TaskIsCancelledCancellationScopes
