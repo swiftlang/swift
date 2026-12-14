@@ -254,6 +254,8 @@ SILFunctionType_getNumIndirectFormalResultsWithError(BridgedCanType);
 
 BRIDGED_INLINE SwiftInt SILFunctionType_getNumPackResults(BridgedCanType);
 
+BRIDGED_INLINE SwiftInt SILFunctionType_getNumDirectFormalResults(BridgedCanType);
+
 SWIFT_IMPORT_UNSAFE BRIDGED_INLINE OptionalBridgedResultInfo SILFunctionType_getErrorResult(BridgedCanType);
 
 SWIFT_IMPORT_UNSAFE BRIDGED_INLINE

@@ -277,6 +277,11 @@ SwiftInt SILFunctionType_getNumPackResults(BridgedCanType funcTy) {
     ->getNumPackResults();
 }
 
+SwiftInt SILFunctionType_getNumDirectFormalResults(BridgedCanType funcTy) {
+  return funcTy.unbridged()->castTo<swift::SILFunctionType>()
+    ->getNumDirectFormalResults();
+}
+
 OptionalBridgedResultInfo SILFunctionType_getErrorResult(BridgedCanType funcTy) {
   auto fnTy = funcTy.unbridged()->castTo<swift::SILFunctionType>();
   auto resultInfo = fnTy->getOptionalErrorResult();

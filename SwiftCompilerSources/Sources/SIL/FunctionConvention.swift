@@ -83,6 +83,14 @@ public struct FunctionConvention : CustomStringConvertible {
     : SILFunctionType_getNumPackResults(functionType.bridged)
   }
 
+  /// Number of results returned directly, excluding the error.
+  /// Matches SILFunctionConventions::getNumDirectSILResults.
+  public var directSILResultCount: Int {
+    return hasLoweredAddresses
+    ? SILFunctionType_getNumDirectFormalResults(functionType.bridged)
+    : formalResults.count - SILFunctionType_getNumPackResults(functionType.bridged)
+  }
+
   /// Returns the indirect result - including the error - at `index`.
   public func indirectSILResult(at index: Int) -> ResultInfo {
     let indirectResults = resultsWithError.lazy.filter {
