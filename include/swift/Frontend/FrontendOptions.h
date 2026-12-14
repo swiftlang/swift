@@ -660,6 +660,14 @@ public:
     llvm::SmallVector<std::string> DisabledDomains;
     /// Domains defined with `-define-dynamic-availability-domain=`.
     llvm::SmallVector<std::string> DynamicDomains;
+
+    struct DynamicVersionedDomain {
+      std::string Name;
+      /// The name of the C function that is called to query availability.
+      std::string PredicateSymbol;
+    };
+    /// Domains defined with `-define-dynamic-versioned-availability-domain=`.
+    llvm::SmallVector<DynamicVersionedDomain> DynamicVersionedDomains;
   };
 
   /// The collection of AvailabilityDomain definitions specified as arguments.

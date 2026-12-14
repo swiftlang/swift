@@ -6588,7 +6588,8 @@ const AvailabilityContext::Storage *AvailabilityContext::Storage::get(
 const CustomAvailabilityDomain *
 CustomAvailabilityDomain::get(StringRef name, Kind kind, ModuleDecl *mod,
                               ValueDecl *decl, FuncDecl *predicateFunc,
-                              const ASTContext &ctx) {
+                              const ASTContext &ctx, bool versioned,
+                              StringRef predicateSymbol) {
   auto identifier = ctx.getIdentifier(name);
   llvm::FoldingSetNodeID id;
   CustomAvailabilityDomain::Profile(id, identifier, mod);
@@ -6601,8 +6602,10 @@ CustomAvailabilityDomain::get(StringRef name, Kind kind, ModuleDecl *mod,
 
   void *mem = ctx.Allocate(sizeof(CustomAvailabilityDomain),
                            alignof(CustomAvailabilityDomain));
-  auto *newNode = ::new (mem)
-      CustomAvailabilityDomain(identifier, kind, mod, decl, predicateFunc);
+  auto *newNode = ::new (mem) CustomAvailabilityDomain(
+      identifier, kind, mod, decl, predicateFunc, versioned,
+      predicateSymbol.empty() ? Identifier()
+                              : ctx.getIdentifier(predicateSymbol));
   foldingSet.insert(newNode, insertToken);
 
   return newNode;

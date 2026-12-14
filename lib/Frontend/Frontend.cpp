@@ -1614,9 +1614,12 @@ static void configureAvailabilityDomains(const ASTContext &ctx,
                                          ModuleDecl *mainModule) {
   llvm::SmallDenseMap<Identifier, const CustomAvailabilityDomain *> domainMap;
   auto createAndInsertDomain = [&](const std::string &name,
-                                   CustomAvailabilityDomain::Kind kind) {
-    auto *domain = CustomAvailabilityDomain::get(name, kind, mainModule,
-                                                 nullptr, nullptr, ctx);
+                                   CustomAvailabilityDomain::Kind kind,
+                                   bool versioned = false,
+                                   StringRef predicateSymbol = StringRef()) {
+    auto *domain =
+        CustomAvailabilityDomain::get(name, kind, mainModule, nullptr, nullptr,
+                                      ctx, versioned, predicateSymbol);
     bool inserted = domainMap.insert({domain->getName(), domain}).second;
     ASSERT(inserted); // Domains must be unique.
   };
@@ -1630,6 +1633,10 @@ static void configureAvailabilityDomains(const ASTContext &ctx,
     createAndInsertDomain(disabled, CustomAvailabilityDomain::Kind::Disabled);
   for (auto dynamic : opts.AvailabilityDomains.DynamicDomains)
     createAndInsertDomain(dynamic, CustomAvailabilityDomain::Kind::Dynamic);
+  for (auto &versioned : opts.AvailabilityDomains.DynamicVersionedDomains)
+    createAndInsertDomain(versioned.Name,
+                          CustomAvailabilityDomain::Kind::Dynamic,
+                          /*versioned=*/true, versioned.PredicateSymbol);
 
   // If we didn't see the UnicodeNormalization availability domain, set it
   // appropriately.

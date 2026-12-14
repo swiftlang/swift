@@ -619,23 +619,35 @@ bool ArgsToFrontendOptionsConverter::computeAvailabilityDomains() {
   bool hadError = false;
   llvm::SmallSet<std::string, 4> seenDomains;
 
-  for (const Arg *A :
-       Args.filtered_reverse(OPT_define_enabled_availability_domain,
-                             OPT_define_always_enabled_availability_domain,
-                             OPT_define_disabled_availability_domain,
-                             OPT_define_dynamic_availability_domain)) {
-    std::string domain = A->getValue();
-    if (!seenDomains.insert(domain).second)
-      continue;
+  for (const Arg *A : Args.filtered_reverse(
+           OPT_define_enabled_availability_domain,
+           OPT_define_always_enabled_availability_domain,
+           OPT_define_disabled_availability_domain,
+           OPT_define_dynamic_availability_domain,
+           OPT_define_dynamic_versioned_availability_domain)) {
+    auto &option = A->getOption();
+    bool isVersioned =
+        option.matches(OPT_define_dynamic_versioned_availability_domain);
 
-    if (!Lexer::isIdentifier(domain)) {
+    // Versioned domains are specified as `<domain>=<predicate>`.
+    StringRef domain = A->getValue();
+    StringRef predicate;
+    if (isVersioned)
+      std::tie(domain, predicate) = domain.split('=');
+
+    // Diagnose every malformed value, including values that are overridden by
+    // a later definition of the same domain.
+    if (!Lexer::isIdentifier(domain) ||
+        (isVersioned && !Lexer::isIdentifier(predicate))) {
       Diags.diagnose(SourceLoc(), diag::error_invalid_arg_value,
                      A->getAsString(Args), A->getValue());
       hadError = true;
       continue;
     }
 
-    auto &option = A->getOption();
+    if (!seenDomains.insert(domain.str()).second)
+      continue;
+
     if (option.matches(OPT_define_enabled_availability_domain))
       Opts.AvailabilityDomains.EnabledDomains.emplace_back(domain);
     if (option.matches(OPT_define_always_enabled_availability_domain))
@@ -644,6 +656,9 @@ bool ArgsToFrontendOptionsConverter::computeAvailabilityDomains() {
       Opts.AvailabilityDomains.DisabledDomains.emplace_back(domain);
     else if (option.matches(OPT_define_dynamic_availability_domain))
       Opts.AvailabilityDomains.DynamicDomains.emplace_back(domain);
+    else if (isVersioned)
+      Opts.AvailabilityDomains.DynamicVersionedDomains.push_back(
+          {domain.str(), predicate.str()});
   }
 
   return hadError;

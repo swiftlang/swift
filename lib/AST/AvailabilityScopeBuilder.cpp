@@ -1008,7 +1008,12 @@ private:
     };
 
     auto primaryRange = runtimeRangeForSpec(spec);
-    auto variantRange = runtimeRangeForSpec(variantSpec);
+
+    // Only platform specs have a variant version. For a query in a
+    // non-platform domain, the variant spec is the same as the primary spec.
+    std::optional<AvailabilityRange> variantRange;
+    if (variantSpec && variantSpec->getDomain().isPlatform())
+      variantRange = runtimeRangeForSpec(variantSpec);
 
     if (domain.isUniversal()) {
       DEBUG_ASSERT(spec.isWildcard());

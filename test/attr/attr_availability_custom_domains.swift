@@ -5,7 +5,8 @@
 // RUN:  -define-enabled-availability-domain RedefinedDomain \
 // RUN:  -define-disabled-availability-domain DisabledDomain \
 // RUN:  -define-dynamic-availability-domain DynamicDomain \
-// RUN:  -define-disabled-availability-domain RedefinedDomain
+// RUN:  -define-disabled-availability-domain RedefinedDomain \
+// RUN:  -define-dynamic-versioned-availability-domain VersionedDomain=versioned_domain_is_available
 
 // REQUIRES: swift_feature_CustomAvailability
 
@@ -74,3 +75,24 @@ func availableInEnabledDomainTwice() { }
 @available(EnabledDomain)
 @available(EnabledDomain, unavailable)
 func availableAndUnavailableInEnabledDomain() { }
+
+@available(VersionedDomain 1.0)
+func introducedInVersionedDomainShort() { }
+
+@available(VersionedDomain 1.0, *) // expected-error {{VersionedDomain version availability must be specified alone}}
+func introducedInVersionedDomainShortWithWildcard() { }
+
+@available(VersionedDomain, introduced: 1.0, deprecated: 2.0, obsoleted: 3.0)
+func introducedDeprecatedAndObsoletedInVersionedDomain() { }
+
+@available(VersionedDomain) // expected-warning {{expected 'introduced', 'deprecated', or 'obsoleted' in '@available' attribute for VersionedDomain}}
+func availableInVersionedDomainWithoutVersion() { }
+
+@available(VersionedDomain, unavailable)
+func unavailableInVersionedDomain() { }
+
+@available(VersionedDomain, deprecated)
+func deprecatedInVersionedDomain() { }
+
+@available(macOS 10.10, VersionedDomain 1.0, *) // expected-error {{VersionedDomain version availability must be specified alone}}
+func introducedInMacOSAndVersionedDomain() { }
