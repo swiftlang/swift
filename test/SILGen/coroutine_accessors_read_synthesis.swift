@@ -10,6 +10,8 @@
 // resilient AND built for an ABI-stable platform (there is no prebuilt binary
 // to stay compatible with otherwise).
 
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s -enable-experimental-feature CoroutineAccessors -enable-callee-allocated-coro-abi -module-name m
+// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values %s -enable-experimental-feature CoroutineAccessors -enable-callee-allocated-coro-abi -module-name m
 // RUN: %target-swift-emit-silgen %s                          \
 // RUN:     -enable-experimental-feature CoroutineAccessors   \
 // RUN:     -enable-callee-allocated-coro-abi                 \

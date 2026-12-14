@@ -5,6 +5,8 @@
 // modules for one. Swift functions named exit must not be chosen.
 
 // RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -emit-module %t/Lib.swift -module-name Lib -o %t/Lib.swiftmodule
+// RUN: %target-swift-emit-silgen-ossa(mock-sdk: %clang-importer-sdk) -o /dev/null -enable-sil-opaque-values -parse-as-library -I %t %t/ImportsExit.swift -module-name ImportsExit
+// RUN: %target-swift-emit-sil(mock-sdk: %clang-importer-sdk) -sil-verify-all -o /dev/null -enable-sil-opaque-values -parse-as-library -I %t %t/ImportsExit.swift -module-name ImportsExit
 // RUN: %target-swift-emit-silgen(mock-sdk: %clang-importer-sdk) -parse-as-library -I %t %t/ImportsExit.swift -module-name ImportsExit | %FileCheck %s --implicit-check-not=4exitys5NeverOs5Int32VFTo
 // RUN: %target-swift-emit-silgen(mock-sdk: %clang-importer-sdk) -parse-as-library %t/DeclaresExit.swift -module-name DeclaresExit | %FileCheck %s --implicit-check-not=4exitys5NeverOs5Int32VFTo
 // RUN: %target-swift-emit-silgen(mock-sdk: %clang-importer-sdk) %t/main.swift -module-name TopLevel | %FileCheck %s --implicit-check-not=4exitys5NeverOs5Int32VFTo
