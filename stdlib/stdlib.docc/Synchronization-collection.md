@@ -18,3 +18,8 @@ Build synchronization constructs using low-level, primitive operations.
 - ``Synchronization/AtomicStoreOrdering``
 - ``Synchronization/AtomicUpdateOrdering``
 - ``Synchronization/atomicMemoryFence(ordering:)``
+
+### Structures
+
+- ``Synchronization/Mutex``
+- ``Synchronization/Disconnected``
