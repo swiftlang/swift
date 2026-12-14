@@ -7066,6 +7066,14 @@ public:
                                      SubstFlags::PreservePackExpansionLevel |
                                      SubstFlags::SubstitutePrimaryArchetypes |
                                      SubstFlags::SubstituteLocalArchetypes);
+        // The pack's element types have been lowered with opaque result types
+        // looked through in this function's expansion context, but the
+        // lanewise substitution can produce them again (e.g. via an associated
+        // type whose witness is `some P`).
+        substTargetElementSILType =
+            SILType::getPrimitiveObjectType(substOpaqueTypesWithUnderlyingTypes(
+                substTargetElementSILType.getASTType(),
+                F.getTypeExpansionContext()));
         requireSameType(indexedElementSILType, substTargetElementSILType,
                         "lanewise-substituted pack element type didn't "
                         "match expected element type");

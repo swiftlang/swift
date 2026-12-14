@@ -100,7 +100,11 @@ func tryEliminateOpenedPackElementTypes(
   in function: Function, _ context: FunctionPassContext
 ) -> Bool {
   var changed = false
-  var cloner = Cloner(in: function, context)
+  // Substituting a concrete pack element for an element archetype can produce
+  // an opaque result type, e.g. an associated type whose witness is `some P`.
+  // The function's lowered types already look through opaque result types in
+  // its type expansion context, so the cloned instructions must as well.
+  var cloner = Cloner(in: function, substOpaqueArchetypes: true, context)
   defer { cloner.deinitialize() }
 
   var mappedOpenInsts = [OpenPackElementInst]()
