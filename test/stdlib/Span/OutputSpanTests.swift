@@ -633,3 +633,69 @@ suite.test("ContiguousArray.append underflow")
   }
   expectUnreachable("ContiguousArray.append should have trapped.")
 }
+
+suite.test("Equatable and Hashable")
+.require(.stdlib_6_5).code {
+  guard #available(SwiftStdlib 6.5, *) else { return }
+
+  var allocation1 = Allocation(of: 4, Int.self)
+  var allocation2 = Allocation(of: 8, Int.self)
+  allocation1.initialize { span1 in
+    allocation2.initialize { span2 in
+      checkEquatableHashable(expectedEqual: true, span1, span1)
+      checkEquatableHashable(expectedEqual: true, span1, span2)
+      checkEquatableHashable(expectedEqual: true, span1, OutputSpan<Int>())
+      for i in 0..<3 {
+        span1.append(i)
+        span2.append(i)
+      }
+      checkEquatableHashable(expectedEqual: true, span1, span2)
+      span2.append(3)
+      checkEquatableHashable(expectedEqual: false, span1, span2)
+    }
+  }
+}
+
+private struct NCInt: ~Copyable, Hashable {
+  var value: Int
+}
+
+suite.test("Equatable and Hashable with noncopyable elements")
+.require(.stdlib_6_5).code {
+  guard #available(SwiftStdlib 6.5, *) else { return }
+
+  var array1 = UniqueArray<NCInt>(capacity: 2)
+  var array2 = UniqueArray<NCInt>(capacity: 4)
+  array1.edit { span1 in
+    array2.edit { span2 in
+      span1.append(NCInt(value: 1))
+      span2.append(NCInt(value: 1))
+      checkEquatableHashable(expectedEqual: true, span1, span2)
+      span1.append(NCInt(value: 2))
+      span2.append(NCInt(value: 3))
+      checkEquatableHashable(expectedEqual: false, span1, span2)
+    }
+  }
+}
+
+suite.test("hash(into:) includes the count")
+.require(.stdlib_6_5).code {
+  guard #available(SwiftStdlib 6.5, *) else { return }
+
+  func hashOutputSpan(of elements: [Int], into hasher: inout Hasher) {
+    var allocation = Allocation(of: elements.count, Int.self)
+    allocation.initialize { span in
+      for element in elements { span.append(element) }
+      hasher.combine(span)
+    }
+  }
+
+  // Hashing [0, 1] then [2] vs [0] then [1, 2]
+  var hasher1 = Hasher()
+  hashOutputSpan(of: [0, 1], into: &hasher1)
+  hashOutputSpan(of: [2], into: &hasher1)
+  var hasher2 = Hasher()
+  hashOutputSpan(of: [0], into: &hasher2)
+  hashOutputSpan(of: [1, 2], into: &hasher2)
+  expectNotEqual(hasher1.finalize(), hasher2.finalize())
+}

@@ -1663,3 +1663,58 @@ extension MutableRawSpan: Iterable {
   }
 }
 #endif // !SPAN_COMPATIBILITY_STUB
+
+#if !SPAN_COMPATIBILITY_STUB
+@available(SwiftStdlib 6.5, *)
+extension MutableRawSpan: Equatable {}
+
+@available(SwiftStdlib 6.5, *)
+extension MutableRawSpan: Hashable {}
+
+@available(SwiftCompatibilitySpan 5.0, *)
+extension MutableRawSpan {
+  /// Returns a Boolean value indicating whether two mutable raw spans
+  /// contain the same bytes in the same order.
+  ///
+  /// `==` compares the bytes the spans contain, not the memory regions they
+  /// view. Two spans over different memory regions are equal when
+  /// their bytes are equal. Empty spans are equal regardless of the
+  /// memory region they refer to:
+  ///
+  ///     var numbers1 = [1, 2, 3]
+  ///     var numbers2 = [1, 2, 3]
+  ///     var span1 = numbers1.mutableSpan
+  ///     var span2 = numbers2.mutableSpan
+  ///     span1.mutableBytes == span2.mutableBytes // true
+  ///
+  ///     var empty: [Int] = []
+  ///     var emptySpan = empty.mutableSpan
+  ///     emptySpan.mutableBytes == MutableRawSpan() // true
+  ///
+  /// Comparing bytes is not the same as comparing the values those bytes
+  /// represent. For example, the bytes of `0.0` and `-0.0` differ, though
+  /// the two values compare as equal. And if the bytes belong to values of a
+  /// type whose memory representation includes padding, any internal or
+  /// trailing padding takes part in the comparison.
+  ///
+  /// - Parameters:
+  ///   - lhs: A mutable raw span to compare.
+  ///   - rhs: Another mutable raw span to compare.
+  ///
+  /// - Complexity: O(*n*), where *n* is the number of bytes in the spans.
+  @export(implementation)
+  public static func ==(lhs: borrowing Self, rhs: borrowing Self) -> Bool {
+    lhs.bytes == rhs.bytes
+  }
+
+  /// Hashes the bytes of this mutable raw span by feeding them into the
+  /// given hasher.
+  ///
+  /// - Parameter hasher: The hasher to use when combining the bytes
+  ///   of this mutable raw span.
+  @export(implementation)
+  public func hash(into hasher: inout Hasher) {
+    self.bytes.hash(into: &hasher)
+  }
+}
+#endif // !SPAN_COMPATIBILITY_STUB

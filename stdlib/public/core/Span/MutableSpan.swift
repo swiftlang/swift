@@ -1624,3 +1624,52 @@ extension MutableSpan: Iterable where Element: ~Copyable {
   }
 }
 #endif // !SPAN_COMPATIBILITY_STUB
+
+#if !SPAN_COMPATIBILITY_STUB
+@available(SwiftStdlib 6.5, *)
+extension MutableSpan: Equatable where Element: Equatable & ~Copyable {}
+
+@available(SwiftStdlib 6.5, *)
+extension MutableSpan: Hashable where Element: Hashable & ~Copyable {}
+
+@available(SwiftCompatibilitySpan 5.0, *)
+extension MutableSpan where Element: Equatable & ~Copyable {
+  /// Returns a Boolean value indicating whether two mutable spans contain
+  /// the same elements in the same order.
+  ///
+  /// `==` compares the elements the spans contain, not the memory regions they
+  /// view. Two spans over different memory regions are equal when
+  /// their elements are equal. Empty spans are equal regardless of the
+  /// memory region they refer to:
+  ///
+  ///     var numbers1 = [1, 2, 3]
+  ///     var numbers2 = [1, 2, 3]
+  ///     numbers1.mutableSpan == numbers2.mutableSpan // true
+  ///
+  ///     var empty: [Int] = []
+  ///     empty.mutableSpan == MutableSpan<Int>() // true
+  ///
+  /// - Parameters:
+  ///   - lhs: A mutable span to compare.
+  ///   - rhs: Another mutable span to compare.
+  ///
+  /// - Complexity: O(*n*), where *n* is the number of elements in the spans.
+  @export(implementation)
+  public static func ==(lhs: borrowing Self, rhs: borrowing Self) -> Bool {
+    lhs.span == rhs.span
+  }
+}
+
+@available(SwiftCompatibilitySpan 5.0, *)
+extension MutableSpan where Element: Hashable & ~Copyable {
+  /// Hashes the elements of this mutable span by feeding them into the
+  /// given hasher.
+  ///
+  /// - Parameter hasher: The hasher to use when combining the elements
+  ///   of this mutable span.
+  @export(implementation)
+  public func hash(into hasher: inout Hasher) {
+    self.span.hash(into: &hasher)
+  }
+}
+#endif // !SPAN_COMPATIBILITY_STUB

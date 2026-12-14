@@ -545,3 +545,72 @@ suite.test("Typed Span")
   let i64 = bytes.load(fromByteOffset: 59, as: Int64.self)
   expectEqual(i64, 0)
 }
+
+suite.test("Equatable and Hashable")
+.require(.stdlib_6_5).code {
+  guard #available(SwiftStdlib 6.5, *) else { return }
+
+  let bytes1 = Array<UInt8>(0..<16).span.bytes
+  let bytes2 = Array<UInt8>(0..<16).span.bytes
+  var c = Array<UInt8>(0..<16)
+  c[15] = 0
+  let bytes3 = c.span.bytes
+
+  expectFalse(bytes1.isIdentical(to: bytes2))
+  checkEquatableHashable(expectedEqual: true, bytes1, bytes1)
+  checkEquatableHashable(expectedEqual: true, bytes1, bytes2)
+  checkEquatableHashable(expectedEqual: false, bytes1, bytes3)
+  checkEquatableHashable(
+    expectedEqual: false, bytes1, bytes1.extracting(first: 15)
+  )
+  checkEquatableHashable(
+    expectedEqual: true,
+    bytes1.extracting(first: 15), bytes3.extracting(first: 15)
+  )
+  checkEquatableHashable(
+    expectedEqual: true, RawSpan(), bytes1.extracting(8..<8)
+  )
+}
+
+suite.test("Equality compares bytes, not the values they represent")
+.require(.stdlib_6_5).code {
+  guard #available(SwiftStdlib 6.5, *) else { return }
+
+  let ones16 = Array<UInt16>(repeating: 0x0101, count: 8)
+  let ones8 = Array<UInt8>(repeating: 0x01, count: 16)
+  expectEqual(ones16[0], 257)
+  expectEqual(ones8[0], 1)
+  checkEquatableHashable(
+    expectedEqual: true, ones16.span.bytes, ones8.span.bytes
+  )
+
+  let zero: [Double] = [0.0]
+  let negativeZero: [Double] = [-0.0]
+  expectTrue(zero.span == negativeZero.span)
+  checkEquatableHashable(
+    expectedEqual: false, zero.span.bytes, negativeZero.span.bytes
+  )
+
+  let nan: [Double] = [.nan]
+  let otherNaN: [Double] = [.nan]
+  expectFalse(nan.span == otherNaN.span)
+  checkEquatableHashable(
+    expectedEqual: true, nan.span.bytes, otherNaN.span.bytes
+  )
+}
+
+suite.test("hash(into:) includes the byte count")
+.require(.stdlib_6_5).code {
+  guard #available(SwiftStdlib 6.5, *) else { return }
+
+  // Hashing [0, 1] then [2] vs [0] then [1, 2]
+  let array = Array<UInt8>(0..<3)
+  let bytes = array.span.bytes
+  var hasher1 = Hasher()
+  hasher1.combine(bytes.extracting(0..<2))
+  hasher1.combine(bytes.extracting(2..<3))
+  var hasher2 = Hasher()
+  hasher2.combine(bytes.extracting(0..<1))
+  hasher2.combine(bytes.extracting(1..<3))
+  expectNotEqual(hasher1.finalize(), hasher2.finalize())
+}

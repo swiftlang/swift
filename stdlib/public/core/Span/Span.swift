@@ -1090,3 +1090,55 @@ extension Span where Element: Hashable & ~Copyable {
     }
   }
 }
+
+#if !SPAN_COMPATIBILITY_STUB
+@available(SwiftStdlib 6.5, *)
+extension Span: Equatable where Element: Equatable & ~Copyable {}
+
+@available(SwiftStdlib 6.5, *)
+extension Span: Hashable where Element: Hashable & ~Copyable {}
+
+@available(SwiftCompatibilitySpan 5.0, *)
+extension Span where Element: Equatable & ~Copyable {
+  /// Returns a Boolean value indicating whether two spans contain the same
+  /// elements in the same order.
+  ///
+  /// `==` compares the elements the spans contain, not the memory regions they
+  /// view. Two spans over different memory regions are equal when
+  /// their elements are equal. To check whether two spans refer to the same
+  /// memory region, use `isIdentical(to:)`. Empty spans are equal regardless
+  /// of the memory region they refer to:
+  ///
+  ///     let numbers1 = [1, 2, 3]
+  ///     let numbers2 = [1, 2, 3]
+  ///     numbers1.span == numbers2.span // true
+  ///     numbers1.span.isIdentical(to: numbers2.span) // false
+  ///
+  ///     let empty: [Int] = []
+  ///     empty.span == Span<Int>() // true
+  ///     empty.span.isIdentical(to: Span<Int>()) // false
+  ///
+  /// - Parameters:
+  ///   - lhs: A span to compare.
+  ///   - rhs: Another span to compare.
+  ///
+  /// - Complexity: O(*n*), where *n* is the number of elements in the spans.
+  @export(implementation)
+  public static func ==(lhs: borrowing Self, rhs: borrowing Self) -> Bool {
+    lhs._elementsEqual(to: rhs)
+  }
+}
+
+@available(SwiftCompatibilitySpan 5.0, *)
+extension Span where Element: Hashable & ~Copyable {
+  /// Hashes the elements of this span by feeding them into the given hasher.
+  ///
+  /// - Parameter hasher: The hasher to use when combining the elements
+  ///   of this span.
+  @export(implementation)
+  public func hash(into hasher: inout Hasher) {
+    hasher.combine(count) // discriminator
+    _hashContents(into: &hasher)
+  }
+}
+#endif
