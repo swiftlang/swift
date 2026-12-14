@@ -17,6 +17,7 @@
 #include "swift/Basic/SourceManager.h"
 #include "swift/Basic/LLVMInitialize.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/JSON.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/Support/VirtualOutputBackends.h"
@@ -170,9 +171,56 @@ void MappingTraits<SourceFileDepGraph>::mapping(IO &io, SourceFileDepGraph &g) {
 } // namespace yaml
 } // namespace llvm
 
+static llvm::json::Value jsonUTF8(StringRef s) {
+  return llvm::json::isUTF8(s) ? llvm::json::Value(s)
+                               : llvm::json::Value(llvm::json::fixUTF8(s));
+}
+
+static void writeDepGraphJSON(const SourceFileDepGraph &fg,
+                              llvm::raw_ostream &out) {
+  llvm::json::OStream J(out);
+  J.object([&] {
+    J.attributeArray("allNodes", [&] {
+      fg.forEachNode([&](const SourceFileDepGraphNode *node) {
+        J.object([&] {
+          const auto &key = node->getKey();
+          J.attributeObject("key", [&] {
+            assert(size_t(key.getKind()) < size_t(NodeKind::kindCount));
+            J.attribute("kind", NodeKindNames[size_t(key.getKind())]);
+            J.attribute("aspect", key.aspectName());
+            J.attribute("context", jsonUTF8(key.getContext()));
+            J.attribute("name", jsonUTF8(key.getName()));
+          });
+          if (auto fp = node->getFingerprint())
+            J.attribute("fingerprint", fp->getRawValue());
+          J.attribute("sequenceNumber",
+                      static_cast<int64_t>(node->getSequenceNumber()));
+          J.attributeArray("defsIDependUpon", [&] {
+            node->forEachDefIDependUpon([&](size_t def) {
+              J.value(static_cast<int64_t>(def));
+            });
+          });
+          J.attribute("isProvides", node->getIsProvides());
+        });
+      });
+    });
+  });
+  out << '\n';
+}
+
+static std::optional<SourceFileDepGraph>
+loadDepGraph(StringRef path, llvm::vfs::FileSystem &fs) {
+  auto fg = SourceFileDepGraph::loadFromPath(path, fs, true);
+  if (!fg)
+    llvm::errs() << "Failed to read dependency file '" << path << "'\n";
+  return fg;
+}
+
 enum class ActionType : unsigned {
   None,
   BinaryToYAML,
+  BinaryToJSON,
+  BinaryToJSONL,
   YAMLToBinary
 };
 
@@ -181,14 +229,15 @@ int swift_dependency_tool_main(ArrayRef<const char *> argv, void *MainAddr) {
 
   llvm::cl::OptionCategory Category("swift-dependency-tool Options");
 
-  llvm::cl::opt<std::string>
-  InputFilename("input-filename",
-                llvm::cl::desc("Name of the input file"),
-                llvm::cl::cat(Category));
+  llvm::cl::list<std::string>
+  InputFilenames("input-filename",
+                 llvm::cl::desc("Name of the input file"),
+                 llvm::cl::cat(Category));
 
   llvm::cl::opt<std::string>
   OutputFilename("output-filename",
                  llvm::cl::desc("Name of the output file"),
+                 llvm::cl::init("-"),
                  llvm::cl::cat(Category));
 
   llvm::cl::opt<ActionType>
@@ -197,11 +246,18 @@ int swift_dependency_tool_main(ArrayRef<const char *> argv, void *MainAddr) {
          llvm::cl::values(
              clEnumValN(ActionType::BinaryToYAML,
                         "to-yaml", "Convert new binary .swiftdeps format to YAML"),
+             clEnumValN(ActionType::BinaryToJSON,
+                        "to-json", "Convert new binary .swiftdeps format to JSON"),
+             clEnumValN(ActionType::BinaryToJSONL,
+                        "to-jsonl",
+                        "Convert one or more binary .swiftdeps files to JSON Lines"),
              clEnumValN(ActionType::YAMLToBinary,
                         "from-yaml", "Convert YAML to new binary .swiftdeps format")));
 
   llvm::cl::HideUnrelatedOptions(Category);
   llvm::cl::ParseCommandLineOptions(argv.size(), argv.data(), "Swift Dependency Tool\n");
+  if (OutputFilename.empty())
+    OutputFilename = "-";
 
   SourceManager sourceMgr;
   DiagnosticEngine diags(sourceMgr);
@@ -215,30 +271,88 @@ int swift_dependency_tool_main(ArrayRef<const char *> argv, void *MainAddr) {
   }
 
   case ActionType::BinaryToYAML: {
-    auto fg = SourceFileDepGraph::loadFromPath(
-        InputFilename, *llvm::vfs::createPhysicalFileSystem(), true);
-    if (!fg) {
-      llvm::errs() << "Failed to read dependency file\n";
+    if (InputFilenames.size() != 1) {
+      llvm::errs() << "Expected exactly one --input-filename\n";
       return 1;
     }
+    auto fs = llvm::vfs::createPhysicalFileSystem();
+    auto fg = loadDepGraph(InputFilenames.front(), *fs);
+    if (!fg)
+      return 1;
 
-    bool hadError =
-      withOutputPath(diags, outputBackend, OutputFilename,
+    bool hadError = withOutputPath(
+        diags, outputBackend, OutputFilename,
         [&](llvm::raw_pwrite_stream &out) {
           out << "# Fine-grained v0\n";
           llvm::yaml::Output yamlWriter(out);
           yamlWriter << *fg;
           return false;
         });
-
     if (hadError) {
       llvm::errs() << "Failed to write YAML swiftdeps\n";
+      return 1;
+    }
+    break;
+  }
+
+  case ActionType::BinaryToJSON: {
+    if (InputFilenames.size() != 1) {
+      llvm::errs() << "Expected exactly one --input-filename\n";
+      return 1;
+    }
+    auto fs = llvm::vfs::createPhysicalFileSystem();
+    auto fg = loadDepGraph(InputFilenames.front(), *fs);
+    if (!fg)
+      return 1;
+
+    bool hadError = withOutputPath(
+        diags, outputBackend, OutputFilename,
+        [&](llvm::raw_pwrite_stream &out) {
+          writeDepGraphJSON(*fg, out);
+          return false;
+        });
+    if (hadError) {
+      llvm::errs() << "Failed to write JSON swiftdeps\n";
+      return 1;
+    }
+    break;
+  }
+
+  case ActionType::BinaryToJSONL: {
+    if (InputFilenames.empty()) {
+      llvm::errs() << "Expected at least one --input-filename\n";
+      return 1;
+    }
+    auto fs = llvm::vfs::createPhysicalFileSystem();
+    bool readError = false;
+    bool hadError = withOutputPath(
+        diags, outputBackend, OutputFilename,
+        [&](llvm::raw_pwrite_stream &out) {
+          for (const std::string &path : InputFilenames) {
+            auto fg = loadDepGraph(path, *fs);
+            if (!fg) {
+              readError = true;
+              return true;
+            }
+            writeDepGraphJSON(*fg, out);
+          }
+          return false;
+        });
+    if (readError)
+      return 1;
+    if (hadError) {
+      llvm::errs() << "Failed to write JSONL swiftdeps\n";
+      return 1;
     }
     break;
   }
 
   case ActionType::YAMLToBinary: {
-    auto bufferOrError = llvm::MemoryBuffer::getFile(InputFilename);
+    if (InputFilenames.size() != 1) {
+      llvm::errs() << "Expected exactly one --input-filename\n";
+      return 1;
+    }
+    auto bufferOrError = llvm::MemoryBuffer::getFile(InputFilenames.front());
     if (!bufferOrError) {
       llvm::errs() << "Failed to read dependency file\n";
       return 1;
