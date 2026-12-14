@@ -350,7 +350,7 @@ sil [ossa] @viaCast : $@convention(thin) <T where T : Differentiable> (@in_guara
 bb0(%0 : @guaranteed $T):
   debug_value %0 : $T, let, name "x", argno 1
   %2 = copy_value %0 : $T
-  %3 = unconditional_checked_cast %2 : $T to T
+  %3 = unconditional_checked_cast T in %2 : $T to T
   return %3 : $T
 }
 

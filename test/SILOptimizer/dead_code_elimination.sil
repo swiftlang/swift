@@ -285,7 +285,7 @@ sil @dead_unconditional_checked_cast : $@convention(thin) (B, B) -> () {
 bb0(%0 : $B, %1: $B):
   strong_retain %0: $B
   apply undef() : $@convention(thin) () -> ()
-  %3 = unconditional_checked_cast %0 : $B to Builtin.NativeObject
+  %3 = unconditional_checked_cast B in %0 : $B to Builtin.NativeObject
   strong_release %0: $B
   %5 = tuple()
   return %5 : $()

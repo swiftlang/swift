@@ -36,6 +36,6 @@ func objectCastToPQ(_ value: AnyObject) {
 
 // CHECK-LABEL: sil hidden [ossa] @$s24isolated_conformance_sil19objectForceCastToPQyyyXlF
 func objectForceCastToPQ(_ value: AnyObject) {
-  // CHECK: unconditional_checked_cast [prohibit_isolated_conformances] [[SOURCE:%[0-9]+]] : $AnyObject to any P & Q & AnyObject
+  // CHECK: unconditional_checked_cast [prohibit_isolated_conformances] AnyObject in [[SOURCE:%[0-9]+]] : $AnyObject to any P & Q & AnyObject
   _ = value as! any AnyObject & P & Q
 }
