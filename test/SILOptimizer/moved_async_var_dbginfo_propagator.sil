@@ -137,8 +137,8 @@ bb3:
   return %9999 : $()
 }
 
-// A debug_value with a debug reconstruction block cannot currently be
-// propagated, as it would crash when there is no operand to clone.
+// A debug_value with a debug reconstruction block is propagated like any other,
+// including when it has no operand to clone.
 //
 // CHECK-LABEL: sil @testConstantDebugReconstructionBlock : $@convention(thin) (@guaranteed Klass) -> () {
 // CHECK: bb0(%0 :
@@ -148,13 +148,20 @@ bb3:
 // CHECK:     %0 = integer_literal $Builtin.Int64, 42
 // CHECK:     return %0 : $Builtin.Int64
 // CHECK:   }
-// CHECK-NOT: name "const"
 // CHECK:   begin_apply
+// CHECK-NEXT:   debug_value (), let, name "const", transform {
+// CHECK:   bb0:
+// CHECK:     %0 = integer_literal $Builtin.Int64, 42
+// CHECK:     return %0 : $Builtin.Int64
+// CHECK:   }
 // CHECK-NEXT:   debug_value [moveable_value_debuginfo] %0 : $Klass, let, name "arg"
-// CHECK-NOT: name "const"
 // CHECK:   end_apply
+// CHECK-NEXT:   debug_value (), let, name "const", transform {
+// CHECK:   bb0:
+// CHECK:     %0 = integer_literal $Builtin.Int64, 42
+// CHECK:     return %0 : $Builtin.Int64
+// CHECK:   }
 // CHECK-NEXT:   debug_value [moveable_value_debuginfo] %0 : $Klass, let, name "arg"
-// CHECK-NOT: name "const"
 // CHECK: } // end sil function 'testConstantDebugReconstructionBlock'
 sil @testConstantDebugReconstructionBlock : $@convention(thin) (@guaranteed Klass) -> () {
 bb0(%0 : $Klass):
