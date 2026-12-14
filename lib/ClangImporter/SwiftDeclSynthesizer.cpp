@@ -1661,11 +1661,10 @@ void SwiftDeclSynthesizer::registerCArrayProjections(
   // Subscripts synthesized from ObjC object subscript methods.
   if (isa<FuncDecl>(modernVD)) {
     auto findSubscript = [&](ValueDecl *func) -> SubscriptDecl * {
-      if (func)
-        for (auto *alternate : ImporterImpl.getAlternateDecls(func))
-          if (auto *subscript = dyn_cast<SubscriptDecl>(alternate))
-            return subscript;
-      return nullptr;
+      if (!func)
+        return nullptr;
+      return dyn_cast_or_null<SubscriptDecl>(ImporterImpl
+                 .getAlternateDecls(func)[AlternateDeclKind::ImplicitStorage]);
     };
     registerImplicitStorage(findSubscript(modernVD),
                             findSubscript(counterpartVD));
