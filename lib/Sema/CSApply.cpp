@@ -8726,10 +8726,7 @@ Expr *ExprRewriter::finishApply(ApplyExpr *apply, Type openedType,
     // A call to a single-yield function has the yielded type.
     Type resultTy = fnType->getResult();
     if (fnType->isCoroutine()) {
-      auto yield = fnType->getSingleYield();
-      resultTy = yield.isInOut() && simplifyType(openedType)->is<LValueType>()
-                     ? LValueType::get(yield.getType())
-                     : yield.getType();
+      resultTy = getSingleYieldCallType(fnType, simplifyType(openedType));
     }
     cs.setType(apply, resultTy);
 

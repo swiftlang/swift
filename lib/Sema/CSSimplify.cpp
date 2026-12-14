@@ -14047,10 +14047,7 @@ ConstraintSystem::SolutionKind ConstraintSystem::simplifyApplicableFnConstraint(
     // A call to a single-yield function has the yielded type.
     Type result2 = func2->getResult();
     if (func2->isCoroutine()) {
-      auto yield = func2->getSingleYield();
-      result2 = yield.isInOut() && isOrCanBeLValueType(func1->getResult())
-                    ? LValueType::get(yield.getType())
-                    : yield.getType();
+      result2 = getSingleYieldCallType(func2, func1->getResult());
     }
 
     // Erase all of the opened existentials.

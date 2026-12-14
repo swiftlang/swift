@@ -558,11 +558,8 @@ retry_after_fail:
             updateCommonResultType(choiceResultType);
           } else if (choiceFnType->isCoroutine()) {
             // A call to a single-yield function has the yielded type.
-            auto yield = choiceFnType->getSingleYield();
             updateCommonResultType(
-                yield.isInOut() && isOrCanBeLValueType(argFnType->getResult())
-                    ? LValueType::get(yield.getType())
-                    : yield.getType());
+                getSingleYieldCallType(choiceFnType, argFnType->getResult()));
           } else {
             updateCommonResultType(choiceFnType->getResult());
           }
@@ -943,11 +940,8 @@ void SolverDisjunction::pruneDisjunction(ConstraintSystem &cs,
       auto overloadResultType = overloadType->getResult();
       if (overloadType->isCoroutine()) {
         // A call to a single-yield function has the yielded type.
-        auto yield = overloadType->getSingleYield();
         overloadResultType =
-            yield.isInOut() && isOrCanBeLValueType(argFuncType->getResult())
-                ? LValueType::get(yield.getType())
-                : yield.getType();
+            getSingleYieldCallType(overloadType, argFuncType->getResult());
       }
       auto argResultType = argFuncType->getResult();
       auto *resultTypeVar = argResultType->getAs<TypeVariableType>();
