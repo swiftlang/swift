@@ -242,8 +242,8 @@ bb0:
 
   // Checked Conversions
 
-  // CHECK: unconditional_checked_cast undef : $C to C
-  unconditional_checked_cast undef : $C to C
+  // CHECK: unconditional_checked_cast C in undef : $C to C
+  unconditional_checked_cast C in undef : $C to C
   // CHECK: unconditional_checked_cast_addr C in undef : $*C to C in undef : $*C
   unconditional_checked_cast_addr C in undef : $*C to C in undef : $*C
 

@@ -5530,6 +5530,17 @@ public:
                       CI->getOperand()->getType(),
                       CI->getType());
     verifyLocalArchetype(CI, CI->getType().getASTType());
+
+    // The cast examines the operand through its source formal type, so the
+    // operand must be the maximally-abstracted lowering of that formal type,
+    // which is how SILGen produces it. This rejects an operand at the wrong
+    // abstraction level.
+    auto loweredSrcTy = F.getLoweredType(AbstractionPattern::getOpaque(),
+                                         CI->getSourceFormalType());
+    requireSameType(CI->getOperand()->getType().getObjectType(),
+                    loweredSrcTy.getObjectType(),
+                    "unconditional_checked_cast operand must be the "
+                    "maximally-abstracted lowering of its source formal type");
   }
 
   // Make sure that opcodes handled by isRCIdentityPreservingCast cannot cast

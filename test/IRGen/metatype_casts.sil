@@ -95,7 +95,7 @@ end:
 // CHECK:         ret ptr [[RESULT0]]
 sil @checked_cast_to_anyobject_type : $@convention(thin) (@thick Any.Type) -> @thick AnyObject.Type {
 entry(%0 : $@thick Any.Type):
-  %2 = unconditional_checked_cast %0 : $@thick Any.Type to @thick AnyObject.Type
+  %2 = unconditional_checked_cast @thick Any.Type in %0 : $@thick Any.Type to @thick AnyObject.Type
   return %2 : $@thick AnyObject.Type
 }
 
@@ -109,6 +109,6 @@ entry(%0 : $@thick Any.Type):
 sil @checked_cast_class_to_anyobject_type : $@convention(thin) () -> @thick AnyObject.Type {
 entry:
   %1 = metatype $@thick SomeClass.Type
-  %2 = unconditional_checked_cast %1 : $@thick SomeClass.Type to @thick AnyObject.Type
+  %2 = unconditional_checked_cast @thick SomeClass.Type in %1 : $@thick SomeClass.Type to @thick AnyObject.Type
   return %2 : $@thick AnyObject.Type
 }

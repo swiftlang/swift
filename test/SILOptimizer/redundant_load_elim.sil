@@ -1482,19 +1482,19 @@ final class CastSibling3 : CastBase {
 // Properties of sibling classes with the same field index are different properties, even if the
 // class references are derived from the same root value.
 // CHECK-LABEL: sil @dont_forward_sibling_class_property_same_type :
-// CHECK:         [[C1:%.*]] = unconditional_checked_cast %0 : $CastBase to CastSibling1
+// CHECK:         [[C1:%.*]] = unconditional_checked_cast CastBase in %0 : $CastBase to CastSibling1
 // CHECK:         [[X:%.*]] = ref_element_addr [[C1]] : $CastSibling1, #CastSibling1.x
 // CHECK:         load [[X]]
-// CHECK:         [[C2:%.*]] = unconditional_checked_cast %0 : $CastBase to CastSibling2
+// CHECK:         [[C2:%.*]] = unconditional_checked_cast CastBase in %0 : $CastBase to CastSibling2
 // CHECK:         [[Y:%.*]] = ref_element_addr [[C2]] : $CastSibling2, #CastSibling2.y
 // CHECK:         load [[Y]]
 // CHECK-LABEL: } // end sil function 'dont_forward_sibling_class_property_same_type'
 sil @dont_forward_sibling_class_property_same_type : $@convention(thin) (@guaranteed CastBase) -> (Int, Int) {
 bb0(%0 : $CastBase):
-  %1 = unconditional_checked_cast %0 to CastSibling1
+  %1 = unconditional_checked_cast CastBase in %0 to CastSibling1
   %2 = ref_element_addr %1, #CastSibling1.x
   %3 = load %2
-  %4 = unconditional_checked_cast %0 to CastSibling2
+  %4 = unconditional_checked_cast CastBase in %0 to CastSibling2
   %5 = ref_element_addr %4, #CastSibling2.y
   %6 = load %5
   %7 = tuple (%3, %6)
@@ -1502,19 +1502,19 @@ bb0(%0 : $CastBase):
 }
 
 // CHECK-LABEL: sil @dont_forward_sibling_class_property_different_type :
-// CHECK:         [[C1:%.*]] = unconditional_checked_cast %0 : $CastBase to CastSibling1
+// CHECK:         [[C1:%.*]] = unconditional_checked_cast CastBase in %0 : $CastBase to CastSibling1
 // CHECK:         [[X:%.*]] = ref_element_addr [[C1]] : $CastSibling1, #CastSibling1.x
 // CHECK:         load [[X]]
-// CHECK:         [[C3:%.*]] = unconditional_checked_cast %0 : $CastBase to CastSibling3
+// CHECK:         [[C3:%.*]] = unconditional_checked_cast CastBase in %0 : $CastBase to CastSibling3
 // CHECK:         [[Z:%.*]] = ref_element_addr [[C3]] : $CastSibling3, #CastSibling3.z
 // CHECK:         load [[Z]]
 // CHECK-LABEL: } // end sil function 'dont_forward_sibling_class_property_different_type'
 sil @dont_forward_sibling_class_property_different_type : $@convention(thin) (@guaranteed CastBase) -> (Int, Int32) {
 bb0(%0 : $CastBase):
-  %1 = unconditional_checked_cast %0 to CastSibling1
+  %1 = unconditional_checked_cast CastBase in %0 to CastSibling1
   %2 = ref_element_addr %1, #CastSibling1.x
   %3 = load %2
-  %4 = unconditional_checked_cast %0 to CastSibling3
+  %4 = unconditional_checked_cast CastBase in %0 to CastSibling3
   %5 = ref_element_addr %4, #CastSibling3.z
   %6 = load %5
   %7 = tuple (%3, %6)
@@ -1528,10 +1528,10 @@ bb0(%0 : $CastBase):
 // CHECK-LABEL: } // end sil function 'forward_same_class_property_via_casts'
 sil @forward_same_class_property_via_casts : $@convention(thin) (@guaranteed CastBase) -> (Int, Int) {
 bb0(%0 : $CastBase):
-  %1 = unconditional_checked_cast %0 to CastSibling1
+  %1 = unconditional_checked_cast CastBase in %0 to CastSibling1
   %2 = ref_element_addr %1, #CastSibling1.x
   %3 = load %2
-  %4 = unconditional_checked_cast %0 to CastSibling1
+  %4 = unconditional_checked_cast CastBase in %0 to CastSibling1
   %5 = ref_element_addr %4, #CastSibling1.x
   %6 = load %5
   %7 = tuple (%3, %6)

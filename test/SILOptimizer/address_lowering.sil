@@ -3475,7 +3475,7 @@ bb0(%0 : @guaranteed $T):
 // CHECK: } // end sil function 'test_unconditional_checked_cast1'
 sil hidden [ossa] @test_unconditional_checked_cast1 : $@convention(thin) <T> (Int) -> @out T {
 bb0(%0 : $Int):
-  %2 = unconditional_checked_cast %0 : $Int to T
+  %2 = unconditional_checked_cast Int in %0 : $Int to T
   return %2 : $T
 }
 
@@ -3491,7 +3491,7 @@ bb0(%0 : $Int):
 sil hidden [ossa] @test_unconditional_checked_cast2 : $@convention(thin) <T> (@in_guaranteed T) -> Int {
 bb0(%0 : @guaranteed $T):
   %2 = copy_value %0 : $T
-  %3 = unconditional_checked_cast %2 : $T to Int
+  %3 = unconditional_checked_cast T in %2 : $T to Int
   return %3 : $Int
 }
 
@@ -3511,7 +3511,7 @@ bb0(%0 : @guaranteed $T):
 sil hidden [ossa] @test_unconditional_checked_cast3 : $@convention(thin) <T, U> (@in_guaranteed T) -> @out U {
 bb0(%0 : @guaranteed $T):
   %2 = copy_value %0 : $T
-  %3 = unconditional_checked_cast %2 : $T to U
+  %3 = unconditional_checked_cast T in %2 : $T to U
   %4 = begin_borrow [lexical] %3 : $U
   %6 = copy_value %4 : $U
   end_borrow %4 : $U
@@ -3531,7 +3531,7 @@ bb0(%0 : @guaranteed $T):
 // CHECK-LABEL: } // end sil function 'test_unconditional_checked_cast4'
 sil hidden [ossa] @test_unconditional_checked_cast4 : $@convention(thin) (@owned AnyObject) -> () {
 entry(%instance : @owned $AnyObject):
-  %casted = unconditional_checked_cast %instance : $AnyObject to any AnyObject.Type
+  %casted = unconditional_checked_cast AnyObject in %instance : $AnyObject to any AnyObject.Type
   %retval = tuple ()
   return %retval : $()
 }
@@ -3547,7 +3547,7 @@ entry(%instance : @owned $AnyObject):
 // CHECK-LABEL: } // end sil function 'test_unconditional_checked_cast5'
 sil [ossa] @test_unconditional_checked_cast5 : $@convention(thin) <T> (@in T) -> () {
 entry(%instance : @owned $T):
-  %casted = unconditional_checked_cast %instance : $T to any AnyObject.Type
+  %casted = unconditional_checked_cast T in %instance : $T to any AnyObject.Type
   %retval = tuple ()
   return %retval : $()
 }
@@ -3561,7 +3561,7 @@ entry(%instance : @owned $T):
 // CHECK-LABEL: } // end sil function 'test_unconditional_checked_cast6'
 sil [ossa] @test_unconditional_checked_cast6 : $@convention(method) <T> (@in T) -> () {
 bb0(%instance : @owned $T):
-  %klass = unconditional_checked_cast %instance : $T to Klass
+  %klass = unconditional_checked_cast T in %instance : $T to Klass
   destroy_value %klass : $Klass
   %retval = tuple ()
   return %retval : $()

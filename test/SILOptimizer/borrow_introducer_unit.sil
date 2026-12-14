@@ -144,7 +144,7 @@ none(%2 : @guaranteed $FakeOptional<C>):
 // CHECK-NEXT: introducer_single: borrow_introducers with: %aggregate2
 sil [ossa] @introducer_single : $@convention(thin) (@guaranteed C) -> () {
 entry(%0 : @guaranteed $C):
-  %cast = unconditional_checked_cast %0 : $C to D
+  %cast = unconditional_checked_cast C in %0 : $C to D
   %some = enum $FakeOptional<D>, #FakeOptional.some!enumelt, %cast : $D
   br switch(%some : $FakeOptional<D>)
 
@@ -362,7 +362,7 @@ bb0(%0 : @owned $C,
 sil [ossa] @testSelfIntroducer : $@convention(thin) (@guaranteed C) -> () {
 bb0(%0 : @guaranteed $C):
   %borrow = begin_borrow %0 : $C
-  %d = unconditional_checked_cast %borrow : $C to D
+  %d = unconditional_checked_cast C in %borrow : $C to D
   br bb1(%borrow : $C, %d : $D)
  
 bb1(%4 : @guaranteed $C, %5 : @guaranteed $D):
