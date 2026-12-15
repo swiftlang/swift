@@ -7,9 +7,8 @@
 // RUN: %target-verify-safe-ff-impl %t/test.swift -import-bridging-header %t/test.h -verify-additional-file %t/test.h -enable-experimental-feature SafeForeignFunctionImpl
 
 //--- test.h
-// The extra (redundant) parentheses results in _SwiftifyImport not eliding the
-// count parameter from the safe wrapper. _AddSafeFFImplPeer needs to match
-// this behavior.
+// The extra (redundant) parentheses keep the count parameter, both in the
+// SafeFFCall overload and in the safe `@c @implementation`'s signature.
 #define CB __attribute__((__counted_by__((n))))
 
 void redundant_parens(int * _Nonnull CB p, int n);
