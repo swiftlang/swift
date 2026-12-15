@@ -945,7 +945,8 @@ void importer::getNormalInvocationArguments(
     llvm::append_values(invocationArgStrs,
                         "-fswift-version-independent-apinotes");
 
-  if (!LangOpts.DisableSafeInteropWrappers)
+  if (!LangOpts.DisableSafeInteropWrappers ||
+      LangOpts.hasFeature(Feature::SafeForeignFunctionImpl))
     invocationArgStrs.push_back("-fexperimental-bounds-safety-attributes");
 
   // Forward sanitizer flags to the Clang importer so C++ code imported by it
