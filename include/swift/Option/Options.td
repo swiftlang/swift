@@ -1024,7 +1024,8 @@ def disable_safe_interop_wrappers :
   Flag<["-"], "disable-safe-interop-wrappers">,
   Flags<[FrontendOption, SwiftSymbolGraphExtractOption,
          SwiftSynthesizeInterfaceOption, HelpHidden]>,
-  HelpText<"Disable safe interop wrapper generation and bounds attribute parsing">;
+  HelpText<"Disable safe interop wrapper generation, and bounds attribute "
+           "parsing unless SafeForeignFunctionImpl is enabled">;
 // Diagnostic control options
 def suppress_warnings : Flag<["-"], "suppress-warnings">,
   Flags<[FrontendOption]>,
