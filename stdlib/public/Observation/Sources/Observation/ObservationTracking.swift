@@ -380,7 +380,7 @@ struct AccessListResult<T: ~Copyable>: ~Copyable {
 
 @available(SwiftStdlib 5.9, *)
 fileprivate func generateAccessList<T: ~Copyable, Failure: Error>(
-  _ apply: () throws(Failure) -> T
+  _ apply: @once () throws(Failure) -> T
 ) throws(Failure) -> AccessListResult<T> {
   var accessList: ObservationTracking._AccessList?
   let result = try withUnsafeMutablePointer(to: &accessList) { (ptr: UnsafeMutablePointer<ObservationTracking._AccessList?>) throws(Failure) -> T in

@@ -2,7 +2,7 @@
 
 struct S { let i: Int }
 
-// CHECK: define {{.*}}s4mainAAyyFySRyAA1SVGXEfU_
+// CHECK: define {{.*}}s4mainAAyyFySRyAA1SVGXEOfU_
 public func main() {
   // UnsafeBufferPointer
   let array = [S(i: 1)]

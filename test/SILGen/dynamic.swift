@@ -467,13 +467,13 @@ public class Base {
 public class Sub : Base {
   // CHECK-LABEL: sil hidden [ossa] @$s7dynamic3SubC1xSbvg : $@convention(method) (@guaranteed Sub) -> Bool {
   // CHECK: bb0([[SELF:%.*]] : @guaranteed $Sub):
-  // CHECK:     [[AUTOCLOSURE:%.*]] = function_ref @$s7dynamic3SubC1xSbvgSbyKXEfu_ : $@convention(thin) (@guaranteed Sub) -> (Bool, @error any Error)
+  // CHECK:     [[AUTOCLOSURE:%.*]] = function_ref @$s7dynamic3SubC1xSbvgSbyKXEOofu_ : $@convention(thin) (@guaranteed Sub) -> (Bool, @error any Error)
   // CHECK:     [[SELF_COPY:%.*]] = copy_value [[SELF]]
-  // CHECK:     = partial_apply [callee_guaranteed] [[AUTOCLOSURE]]([[SELF_COPY]])
+  // CHECK:     = partial_apply [called_at_most_once] [[AUTOCLOSURE]]([[SELF_COPY]])
   // CHECK:     return {{%.*}} : $Bool
   // CHECK: } // end sil function '$s7dynamic3SubC1xSbvg'
 
-  // CHECK-LABEL: sil private [transparent] [closure] [ossa] @$s7dynamic3SubC1xSbvgSbyKXEfu_ : $@convention(thin) (@guaranteed Sub) -> (Bool, @error any Error) {
+  // CHECK-LABEL: sil private [transparent] [closure] [ossa] @$s7dynamic3SubC1xSbvgSbyKXEOofu_ : $@convention(thin) (@guaranteed Sub) -> (Bool, @error any Error) {
   // CHECK: bb0([[VALUE:%.*]] : @closureCapture @guaranteed $Sub):
   // CHECK:     [[VALUE_COPY:%.*]] = copy_value [[VALUE]]
   // CHECK:     [[CAST_VALUE_COPY:%.*]] = upcast [[VALUE_COPY]]
@@ -483,7 +483,7 @@ public class Sub : Base {
   // CHECK:     = apply [[SUPER]]([[BORROWED_CAST_VALUE_COPY]])
   // CHECK:     end_borrow [[BORROWED_CAST_VALUE_COPY]]
   // CHECK:     destroy_value [[CAST_VALUE_COPY]]
-  // CHECK: } // end sil function '$s7dynamic3SubC1xSbvgSbyKXEfu_'
+  // CHECK: } // end sil function '$s7dynamic3SubC1xSbvgSbyKXEOofu_'
   override var x: Bool { return false || super.x }
 }
 
