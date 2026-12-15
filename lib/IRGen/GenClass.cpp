@@ -19,6 +19,7 @@
 #include "swift/ABI/Class.h"
 #include "swift/ABI/MetadataValues.h"
 #include "swift/AST/ASTContext.h"
+#include "swift/AST/ASTMangler.h"
 #include "swift/AST/AttrKind.h"
 #include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/Decl.h"
@@ -34,10 +35,12 @@
 #include "swift/ClangImporter/ClangImporter.h"
 #include "swift/ClangImporter/ClangModule.h"
 #include "swift/IRGen/Linking.h"
+#include "swift/SIL/FormalLinkage.h"
 #include "swift/SIL/SILDefaultOverrideTable.h"
 #include "swift/SIL/SILModule.h"
 #include "swift/SIL/SILType.h"
 #include "clang/AST/ASTContext.h"
+#include "clang/AST/Attr.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclObjC.h"
 #include "clang/AST/GlobalDecl.h"
@@ -939,6 +942,60 @@ static SmallVector<SILType, 4> getTailAllocatedElementTypes(IRGenModule &IGM,
   return result;
 }
 
+static clang::FunctionDecl *
+getForeignReferenceSubclassDestroyFieldsThunk(IRGenModule &IGM,
+                                              ClassDecl *classDecl) {
+  Mangle::ASTMangler mangler(IGM.Context);
+  auto importer =
+      static_cast<ClangImporter *>(IGM.Context.getClangModuleLoader());
+  return importer->getForeignReferenceSubclassDestroyFieldsThunk(
+      mangler.mangleForeignReferenceSubclassDestroyFieldsThunk(classDecl));
+}
+
+/// Define the `DestroyFields` thunk of \p classDecl. It is defined by the
+/// module of the class, and is exported along with the class: other modules
+/// that inline its initializer instantiate its shim, which refers to the thunk.
+static void emitForeignReferenceSubclassDestroyFieldsThunk(IRGenModule &IGM,
+                                                           ClassDecl *classDecl) {
+  auto thunkDecl = getForeignReferenceSubclassDestroyFieldsThunk(IGM, classDecl);
+  auto fn = cast<llvm::Function>(
+      IGM.getAddrOfClangGlobalDecl(clang::GlobalDecl(thunkDecl), ForDefinition));
+  if (!fn->isDeclaration())
+    return;
+
+  fn->setLinkage(llvm::GlobalValue::ExternalLinkage);
+  auto linkage = getDeclLinkage(classDecl);
+  if (linkage == FormalLinkage::PublicUnique ||
+      linkage == FormalLinkage::PackageUnique) {
+    fn->setVisibility(llvm::GlobalValue::DefaultVisibility);
+    if (IGM.Triple.isOSBinFormatCOFF()) {
+      if (!thunkDecl->hasAttr<clang::DLLExportAttr>())
+        thunkDecl->addAttr(
+            clang::DLLExportAttr::CreateImplicit(thunkDecl->getASTContext()));
+      fn->setDLLStorageClass(llvm::GlobalValue::DLLExportStorageClass);
+    }
+  } else {
+    fn->setVisibility(llvm::GlobalValue::HiddenVisibility);
+  }
+  fn->setDoesNotThrow();
+
+  IRGenFunction IGF(IGM, fn);
+  if (IGM.DebugInfo)
+    IGM.DebugInfo->emitArtificialFunction(IGF, fn);
+
+  SILDeclRef ivarDestroyerRef(classDecl, SILDeclRef::Kind::IVarDestroyer);
+  if (auto ivarDestroyer =
+          IGM.getSILModule().lookUpFunction(ivarDestroyerRef)) {
+    auto ivarDestroyerFn =
+        IGM.getAddrOfSILFunction(ivarDestroyer, NotForDefinition);
+    auto ivarDestroyerFP = FunctionPointer::forDirect(
+        IGM, ivarDestroyerFn, /*secondaryValue=*/nullptr,
+        ivarDestroyer->getLoweredFunctionType());
+    IGF.Builder.CreateCall(ivarDestroyerFP, {fn->getArg(0)});
+  }
+  IGF.Builder.CreateRetVoid();
+}
+
 static const clang::CXXRecordDecl *
 getForeignReferenceSubclassShim(IRGenFunction &IGF, SILType selfType,
                                 const ClassLayout &classLayout) {
@@ -970,8 +1027,10 @@ getForeignReferenceSubclassShim(IRGenFunction &IGF, SILType selfType,
   uint64_t addedSize = instanceSize - baseDataSize;
   uint64_t addedAlign = classLayout.getAlignment().getValue();
 
+  auto destroyThunk =
+      getForeignReferenceSubclassDestroyFieldsThunk(IGM, classDecl);
   auto shim = importer->instantiateForeignReferenceSubclassShim(
-      baseRecord, addedSize, addedAlign);
+      baseRecord, addedSize, addedAlign, destroyThunk);
   assert(shim && "could not instantiate foreign reference subclass shim");
 
   // The shim is allocated, and deallocated, at its own size, so it must hold
@@ -1304,6 +1363,7 @@ void IRGenModule::emitClassDecl(ClassDecl *D) {
   if (!D->isForeignReferenceType() && D->getForeignReferenceSuperclassOrSelf()) {
     diagnoseNonFixedSizeForeignReferenceSubclassFields(*this, D);
     emitForeignReferenceSubclassMetadata(*this, D);
+    emitForeignReferenceSubclassDestroyFieldsThunk(*this, D);
     emitNestedTypeDecls(D->getMembers());
     return;
   }
