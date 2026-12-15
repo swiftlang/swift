@@ -519,10 +519,12 @@ emitTypeCheck(SILBasicBlock *FailedTypeCheckBB, SubstitutableType *ParamTy,
   Builder.emitBlock(SuccessBB);
 }
 
-static SubstitutionMap getSingleSubstitutionMap(SILFunction *F, Type Ty) {
-  return SubstitutionMap::get(
-    F->getGenericEnvironment()->getGenericSignature(), Ty,
-    LookUpConformanceInModule());
+/// Returns a substitution map for a builtin which is generic over exactly one
+/// type parameter `<T>`, e.g. `Builtin.ispod`, `Builtin.sizeof` or
+/// `Builtin.canBeClass`.
+static SubstitutionMap getSingleSubstitutionMap(ASTContext &Ctx, Type Ty) {
+  return SubstitutionMap::get(Ctx.getSingleGenericParameterSignature(), Ty,
+                              LookUpConformanceInModule());
 }
 
 void EagerDispatch::emitIsTrivialCheck(SILBasicBlock *FailedTypeCheckBB,
@@ -534,7 +536,7 @@ void EagerDispatch::emitIsTrivialCheck(SILBasicBlock *FailedTypeCheckBB,
   auto GenericMT = Builder.createMetatype(
       Loc, getThickMetatypeType(ContextTy->getCanonicalType()));
   auto BoolTy = SILType::getBuiltinIntegerType(1, Ctx);
-  SubstitutionMap SubMap = getSingleSubstitutionMap(GenericFunc, ContextTy);
+  SubstitutionMap SubMap = getSingleSubstitutionMap(Ctx, ContextTy);
 
   // Emit a check that it is a pod object.
   auto IsPOD = Builder.createBuiltin(Loc, Ctx.getIdentifier("ispod"), BoolTy,
@@ -561,7 +563,7 @@ void EagerDispatch::emitTrivialAndSizeCheck(SILBasicBlock *FailedTypeCheckBB,
 
   auto WordTy = SILType::getBuiltinWordType(Ctx);
   auto BoolTy = SILType::getBuiltinIntegerType(1, Ctx);
-  SubstitutionMap SubMap = getSingleSubstitutionMap(GenericFunc, ContextTy);
+  SubstitutionMap SubMap = getSingleSubstitutionMap(Ctx, ContextTy);
   auto ParamSize = Builder.createBuiltin(Loc, Ctx.getIdentifier("sizeof"),
                                          WordTy, SubMap, { GenericMT });
   auto LayoutSize =
@@ -600,7 +602,7 @@ void EagerDispatch::emitRefCountedObjectCheck(SILBasicBlock *FailedTypeCheckBB,
 
   auto Int8Ty = SILType::getBuiltinIntegerType(8, Ctx);
   auto BoolTy = SILType::getBuiltinIntegerType(1, Ctx);
-  SubstitutionMap SubMap = getSingleSubstitutionMap(GenericFunc, ContextTy);
+  SubstitutionMap SubMap = getSingleSubstitutionMap(Ctx, ContextTy);
 
   // Emit a check that it is a reference-counted object.
   // TODO: Perform this check before all fixed size checks.
@@ -636,7 +638,12 @@ void EagerDispatch::emitRefCountedObjectCheck(SILBasicBlock *FailedTypeCheckBB,
   Builder.emitBlock(IsClassCheckBB);
 
   auto *FRI = Builder.createFunctionRef(Loc, IsClassF);
-  auto IsClassRuntimeCheck = Builder.createApply(Loc, FRI, SubMap,
+  // `_swift_isClassOrObjCExistentialType<T>` has its own generic signature
+  // (which includes the Copyable/Escapable requirements).
+  SubstitutionMap IsClassSubMap = SubstitutionMap::get(
+      IsClassF->getLoweredFunctionType()->getInvocationGenericSignature(),
+      ContextTy, LookUpConformanceInModule());
+  auto IsClassRuntimeCheck = Builder.createApply(Loc, FRI, IsClassSubMap,
                                                  {GenericMT});
   // Extract the i1 from the Bool struct.
   StructDecl *BoolStruct = cast<StructDecl>(Ctx.getBoolDecl());
