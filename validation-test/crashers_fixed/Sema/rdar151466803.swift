@@ -1,4 +1,4 @@
-// RUN: not %target-swift-frontend -typecheck
+// RUN: not %target-swift-frontend -typecheck %s
 
 enum E: Error, Equatable {
     case error1
