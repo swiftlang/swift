@@ -860,9 +860,6 @@ function Build-SDK([Hashtable] $Platform, [Hashtable] $Context) {
     $CDispatchC   = if ($Platform.OS -eq [OS]::Windows) { "$Compilers.C"   } else { "$Compilers.GNUC"   }
     $CDispatchCXX = if ($Platform.OS -eq [OS]::Windows) { "$Compilers.CXX" } else { "$Compilers.GNUCXX" }
     Build-CDispatch $Platform -CCompiler $CDispatchC -CXXCompiler $CDispatchCXX -Phase $Variant
-    if ($BuildFoundation) {
-      Build-SDKDependencies @($Platform) -Compilers $Compilers
-    }
 
     # ── Core ──────────────────────────────────────────────────────────────────
     Measure-OperationTime $Platform "Build-${Variant}Runtime" {
