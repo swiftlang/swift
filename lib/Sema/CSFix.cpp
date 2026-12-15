@@ -2113,16 +2113,49 @@ bool RemoveRedundantRawRepresentableInit::diagnose(const Solution &solution,
   auto type = solution.simplifyType(solution.getType(arg))->getRValueType();
   auto diag = ctx.Diags.diagnose(call->getStartLoc(),
                                  diag::redundant_raw_representable_init, type);
-  // Preserve the parentheses when removing them could change precedence.
-  if (arg->canAppendPostfixExpression()) {
-    diag.fixItRemove({call->getStartLoc(), args->getLParenLoc()});
-    diag.fixItRemove(args->getRParenLoc());
-  } else {
-    diag.fixItRemove(call->getFn()->getSourceRange());
+
+  auto &SM = ctx.SourceMgr;
+  auto lParen = args->getLParenLoc();
+  auto rParen = args->getRParenLoc();
+  auto start = arg->getStartLoc();
+  auto end = Lexer::getLocForEndOfToken(SM, arg->getEndLoc());
+  if (start.isInvalid() || end.isInvalid() ||
+      !SM.rangeContains({lParen.getAdvancedLoc(1), rParen}, {start, end}))
+    return true;
+
+  // Don't discard comments in the callee or between it and the '('.
+  auto callee = SM.extractText({SM, call->getStartLoc(), lParen});
+  if (callee.contains("/*") || callee.contains("//"))
+    return true;
+
+  // In a condition, a trailing closure (even in a member access base)
+  // could be parsed as the body of the statement.
+  bool hasTrailingClosure = false;
+  arg->forEachChildExpr([&](Expr *expr) -> Expr * {
+    auto *args = expr->getArgs();
+    if (args && args->hasAnyTrailingClosures()) {
+      hasTrailingClosure = true;
+      return nullptr;
+    }
+    return expr;
+  });
+
+  // Remove whitespace inside the call, not outside it: E(value )==other
+  // must become value==other, not value ==other.
+  auto leading = SM.extractText({SM, lParen.getAdvancedLoc(1), start});
+  auto trailing = SM.extractText({SM, end, rParen}).trim();
+  if (!hasTrailingClosure &&
+      arg->canAppendPostfixExpression(/*appendingPostfixOperator=*/true) &&
+      leading.trim().empty() && (trailing.empty() || trailing == ",")) {
+    diag.fixItRemoveChars(call->getStartLoc(), start);
+    diag.fixItRemoveChars(end, rParen.getAdvancedLoc(1));
+    return true;
   }
-  auto end = Lexer::getLocForEndOfToken(ctx.SourceMgr, arg->getEndLoc());
+
+  // Keep the parentheses to preserve grouping and any comments.
+  diag.fixItRemoveChars(call->getStartLoc(), lParen);
   auto next = Lexer::getTokenAtLocation(
-      ctx.SourceMgr, end, CommentRetentionMode::AttachToNextToken);
+      SM, end, CommentRetentionMode::AttachToNextToken);
   if (next.is(tok::comma))
     diag.fixItRemove(next.getLoc());
   return true;

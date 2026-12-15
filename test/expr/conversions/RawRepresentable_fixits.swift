@@ -15,6 +15,9 @@ do {
   // expected-error@-1:17 {{cannot convert value of type 'Int' to specified type 'Mask'}}{{none}}
 }
 
+postfix operator +++
+postfix func +++ <T>(x: T) -> T { x }
+
 do {
   enum E: Int {
     case a
@@ -29,6 +32,33 @@ do {
   take(E(value))
   // expected-error@-1 {{unnecessary initializer call: argument already has type 'E'}} {{8-10=}} {{15-16=}}
 
+  // Removing the call must not change the spacing around the operator.
+  _ = E(value )==value
+  // expected-error@-1 {{unnecessary initializer call}} {{7-9=}} {{14-16=}}
+  _ = value==E( value)
+  // expected-error@-1 {{unnecessary initializer call}} {{14-17=}} {{22-23=}}
+  _ = E( value ) == value
+  // expected-error@-1 {{unnecessary initializer call}} {{7-10=}} {{15-17=}}
+  _ = E(value, )==value
+  // expected-error@-1 {{unnecessary initializer call}} {{7-9=}} {{14-17=}}
+  _ = E(value /* keep */)==value
+  // expected-error@-1 {{unnecessary initializer call}} {{7-8=}}
+  _ = value==E/* keep */(value)
+  // expected-error@-1 {{unnecessary initializer call}} {{none}}
+
+  // Keep the two operators from forming a single token.
+  _ = E(value+++)==value
+  // expected-error@-1 {{unnecessary initializer call}} {{7-8=}}
+
+  // The trailing closure must not become the body of the 'if'.
+  func make(_ f: () -> E) -> E { f() }
+  if E(make {
+    E.a
+  }) == value {}
+  // expected-error@-3 {{unnecessary initializer call}} {{6-7=}}
+  if E(make { E.a }.self)==value {}
+  // expected-error@-1 {{unnecessary initializer call}} {{6-7=}}
+
   let _: E = .init(value)
   // expected-error@-1 {{unnecessary initializer call: argument already has type 'E'}} {{14-20=}} {{25-26=}}
 
@@ -36,7 +66,7 @@ do {
   // expected-error@-1 {{unnecessary initializer call: argument already has type 'E'}} {{7-8=}}
 
   _ = E.init(value,)
-  // expected-error@-1 {{unnecessary initializer call: argument already has type 'E'}} {{7-14=}} {{19-20=}} {{20-21=}}
+  // expected-error@-1 {{unnecessary initializer call: argument already has type 'E'}} {{7-14=}} {{19-21=}}
 
   _ = E(rawValue: 0)
   _ = E(0)
