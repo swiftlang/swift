@@ -84,6 +84,170 @@ public func sb_opaque_const_ne(_ p: RawSpan) {}
 // }}
 
 // -----------------------------------------------------------------------
+// Implementations with safe parameters that the peer must still call with
+// `unsafe`, because their result type is unsafe or they're marked `@unsafe`.
+// -----------------------------------------------------------------------
+@c @implementation
+public func sb_void_mut_ne_nonnull_result_nonnull(_ p: inout MutableRawSpan) -> UnsafePointer<CChar> {
+  fatalError()
+}
+// expected-expansion@-1:2{{
+//   expected-remark@1{{macro content: |@c @implementation|}}
+//   expected-remark@2{{macro content: |public func sb_void_mut_ne_nonnull_result_nonnull(_ p: UnsafeMutableRawPointer, _ n: CInt) -> UnsafePointer<CChar> {|}}
+//   expected-remark@3{{macro content: |    let _count0 = Int(n)|}}
+//   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
+//   expected-remark@5{{macro content: |    var _safeArg0 = unsafe MutableRawSpan(_unsafeStart: p, byteCount: _count0)|}}
+//   expected-remark@6{{macro content: |    return unsafe sb_void_mut_ne_nonnull_result_nonnull(&_safeArg0)|}}
+//   expected-remark@7{{macro content: |}|}}
+// }}
+
+@c @implementation
+public func sb_void_mut_ne_nonnull_result_nullable(_ p: inout MutableRawSpan) -> UnsafePointer<CChar>? {
+  fatalError()
+}
+// expected-expansion@-1:2{{
+//   expected-remark@1{{macro content: |@c @implementation|}}
+//   expected-remark@2{{macro content: |public func sb_void_mut_ne_nonnull_result_nullable(_ p: UnsafeMutableRawPointer, _ n: CInt) -> UnsafePointer<CChar>? {|}}
+//   expected-remark@3{{macro content: |    let _count0 = Int(n)|}}
+//   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
+//   expected-remark@5{{macro content: |    var _safeArg0 = unsafe MutableRawSpan(_unsafeStart: p, byteCount: _count0)|}}
+//   expected-remark@6{{macro content: |    return unsafe sb_void_mut_ne_nonnull_result_nullable(&_safeArg0)|}}
+//   expected-remark@7{{macro content: |}|}}
+// }}
+
+@unsafe @c @implementation
+public func sb_void_mut_ne_nonnull_impl_explicit_unsafe(_ p: inout MutableRawSpan) {}
+// expected-expansion@-1:86{{
+//   expected-remark@1{{macro content: |@c @implementation|}}
+//   expected-remark@2{{macro content: |public func sb_void_mut_ne_nonnull_impl_explicit_unsafe(_ p: UnsafeMutableRawPointer, _ n: CInt) {|}}
+//   expected-remark@3{{macro content: |    let _count0 = Int(n)|}}
+//   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
+//   expected-remark@5{{macro content: |    var _safeArg0 = unsafe MutableRawSpan(_unsafeStart: p, byteCount: _count0)|}}
+//   expected-remark@6{{macro content: |    unsafe sb_void_mut_ne_nonnull_impl_explicit_unsafe(&_safeArg0)|}}
+//   expected-remark@7{{macro content: |}|}}
+// }}
+
+@c @implementation
+public func sb_void_const_ne_nonnull_result_nonnull(_ p: RawSpan) -> UnsafePointer<CChar> {
+  fatalError()
+}
+// expected-expansion@-1:2{{
+//   expected-remark@1{{macro content: |@c @implementation|}}
+//   expected-remark@2{{macro content: |public func sb_void_const_ne_nonnull_result_nonnull(_ p: UnsafeRawPointer, _ n: CInt) -> UnsafePointer<CChar> {|}}
+//   expected-remark@3{{macro content: |    let _count0 = Int(n)|}}
+//   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe RawSpan(_unsafeStart: p, byteCount: _count0)|}}
+//   expected-remark@6{{macro content: |    return unsafe sb_void_const_ne_nonnull_result_nonnull(_safeArg0)|}}
+//   expected-remark@7{{macro content: |}|}}
+// }}
+
+@c @implementation
+public func sb_void_const_ne_nonnull_result_nullable(_ p: RawSpan) -> UnsafePointer<CChar>? {
+  fatalError()
+}
+// expected-expansion@-1:2{{
+//   expected-remark@1{{macro content: |@c @implementation|}}
+//   expected-remark@2{{macro content: |public func sb_void_const_ne_nonnull_result_nullable(_ p: UnsafeRawPointer, _ n: CInt) -> UnsafePointer<CChar>? {|}}
+//   expected-remark@3{{macro content: |    let _count0 = Int(n)|}}
+//   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe RawSpan(_unsafeStart: p, byteCount: _count0)|}}
+//   expected-remark@6{{macro content: |    return unsafe sb_void_const_ne_nonnull_result_nullable(_safeArg0)|}}
+//   expected-remark@7{{macro content: |}|}}
+// }}
+
+@unsafe @c @implementation
+public func sb_void_const_ne_nonnull_impl_explicit_unsafe(_ p: RawSpan) {}
+// expected-expansion@-1:75{{
+//   expected-remark@1{{macro content: |@c @implementation|}}
+//   expected-remark@2{{macro content: |public func sb_void_const_ne_nonnull_impl_explicit_unsafe(_ p: UnsafeRawPointer, _ n: CInt) {|}}
+//   expected-remark@3{{macro content: |    let _count0 = Int(n)|}}
+//   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe RawSpan(_unsafeStart: p, byteCount: _count0)|}}
+//   expected-remark@6{{macro content: |    unsafe sb_void_const_ne_nonnull_impl_explicit_unsafe(_safeArg0)|}}
+//   expected-remark@7{{macro content: |}|}}
+// }}
+
+@c @implementation
+public func sbon_void_mut_ne_nonnull_result_nonnull(_ p: inout MutableRawSpan) -> UnsafePointer<CChar> {
+  fatalError()
+}
+// expected-expansion@-1:2{{
+//   expected-remark@1{{macro content: |@c @implementation|}}
+//   expected-remark@2{{macro content: |public func sbon_void_mut_ne_nonnull_result_nonnull(_ p: UnsafeMutableRawPointer, _ n: CInt) -> UnsafePointer<CChar> {|}}
+//   expected-remark@3{{macro content: |    let _count0 = Int(n)|}}
+//   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
+//   expected-remark@5{{macro content: |    var _safeArg0 = unsafe MutableRawSpan(_unsafeStart: p, byteCount: _count0)|}}
+//   expected-remark@6{{macro content: |    return unsafe sbon_void_mut_ne_nonnull_result_nonnull(&_safeArg0)|}}
+//   expected-remark@7{{macro content: |}|}}
+// }}
+
+@c @implementation
+public func sbon_void_mut_ne_nonnull_result_nullable(_ p: inout MutableRawSpan) -> UnsafePointer<CChar>? {
+  fatalError()
+}
+// expected-expansion@-1:2{{
+//   expected-remark@1{{macro content: |@c @implementation|}}
+//   expected-remark@2{{macro content: |public func sbon_void_mut_ne_nonnull_result_nullable(_ p: UnsafeMutableRawPointer, _ n: CInt) -> UnsafePointer<CChar>? {|}}
+//   expected-remark@3{{macro content: |    let _count0 = Int(n)|}}
+//   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
+//   expected-remark@5{{macro content: |    var _safeArg0 = unsafe MutableRawSpan(_unsafeStart: p, byteCount: _count0)|}}
+//   expected-remark@6{{macro content: |    return unsafe sbon_void_mut_ne_nonnull_result_nullable(&_safeArg0)|}}
+//   expected-remark@7{{macro content: |}|}}
+// }}
+
+@unsafe @c @implementation
+public func sbon_void_mut_ne_nonnull_impl_explicit_unsafe(_ p: inout MutableRawSpan) {}
+// expected-expansion@-1:88{{
+//   expected-remark@1{{macro content: |@c @implementation|}}
+//   expected-remark@2{{macro content: |public func sbon_void_mut_ne_nonnull_impl_explicit_unsafe(_ p: UnsafeMutableRawPointer, _ n: CInt) {|}}
+//   expected-remark@3{{macro content: |    let _count0 = Int(n)|}}
+//   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
+//   expected-remark@5{{macro content: |    var _safeArg0 = unsafe MutableRawSpan(_unsafeStart: p, byteCount: _count0)|}}
+//   expected-remark@6{{macro content: |    unsafe sbon_void_mut_ne_nonnull_impl_explicit_unsafe(&_safeArg0)|}}
+//   expected-remark@7{{macro content: |}|}}
+// }}
+
+@c @implementation
+public func sbon_void_const_ne_nonnull_result_nonnull(_ p: RawSpan) -> UnsafePointer<CChar> {
+  fatalError()
+}
+// expected-expansion@-1:2{{
+//   expected-remark@1{{macro content: |@c @implementation|}}
+//   expected-remark@2{{macro content: |public func sbon_void_const_ne_nonnull_result_nonnull(_ p: UnsafeRawPointer, _ n: CInt) -> UnsafePointer<CChar> {|}}
+//   expected-remark@3{{macro content: |    let _count0 = Int(n)|}}
+//   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe RawSpan(_unsafeStart: p, byteCount: _count0)|}}
+//   expected-remark@6{{macro content: |    return unsafe sbon_void_const_ne_nonnull_result_nonnull(_safeArg0)|}}
+//   expected-remark@7{{macro content: |}|}}
+// }}
+
+@c @implementation
+public func sbon_void_const_ne_nonnull_result_nullable(_ p: RawSpan) -> UnsafePointer<CChar>? {
+  fatalError()
+}
+// expected-expansion@-1:2{{
+//   expected-remark@1{{macro content: |@c @implementation|}}
+//   expected-remark@2{{macro content: |public func sbon_void_const_ne_nonnull_result_nullable(_ p: UnsafeRawPointer, _ n: CInt) -> UnsafePointer<CChar>? {|}}
+//   expected-remark@3{{macro content: |    let _count0 = Int(n)|}}
+//   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe RawSpan(_unsafeStart: p, byteCount: _count0)|}}
+//   expected-remark@6{{macro content: |    return unsafe sbon_void_const_ne_nonnull_result_nullable(_safeArg0)|}}
+//   expected-remark@7{{macro content: |}|}}
+// }}
+
+@unsafe @c @implementation
+public func sbon_void_const_ne_nonnull_impl_explicit_unsafe(_ p: RawSpan) {}
+// expected-expansion@-1:77{{
+//   expected-remark@1{{macro content: |@c @implementation|}}
+//   expected-remark@2{{macro content: |public func sbon_void_const_ne_nonnull_impl_explicit_unsafe(_ p: UnsafeRawPointer, _ n: CInt) {|}}
+//   expected-remark@3{{macro content: |    let _count0 = Int(n)|}}
+//   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe RawSpan(_unsafeStart: p, byteCount: _count0)|}}
+//   expected-remark@6{{macro content: |    unsafe sbon_void_const_ne_nonnull_impl_explicit_unsafe(_safeArg0)|}}
+//   expected-remark@7{{macro content: |}|}}
+// }}
+
+// -----------------------------------------------------------------------
 // Every other combination of attribute, pointee, const, __noescape,
 // nullability and count shape.
 // -----------------------------------------------------------------------
@@ -3891,7 +4055,7 @@ public func sbon_opaque_const_ne_nullable_neg(_ p: RawSpan?, _ size: CInt) {}
 
 //--- test.h
 #define __sized_by(x) __attribute__((__sized_by__(x)))
-// expected-note@+1 48{{expanded from macro '__sized_by_or_null'}}
+// expected-note@+1 54{{expanded from macro '__sized_by_or_null'}}
 #define __sized_by_or_null(x) __attribute__((__sized_by_or_null__(x)))
 #define __counted_by(x) __attribute__((__counted_by__(x)))
 #define __noescape __attribute__((noescape))
@@ -3906,6 +4070,36 @@ void sb_char_const_ne_nullable(const char * _Nullable __sized_by(n) __noescape p
 
 struct fwd_t;
 void sb_opaque_const_ne(const struct fwd_t * __sized_by(n) __noescape p, int n);
+
+const char * _Nonnull sb_void_mut_ne_nonnull_result_nonnull(void * _Nonnull __sized_by(n) __noescape p, int n);
+
+const char * _Nullable sb_void_mut_ne_nonnull_result_nullable(void * _Nonnull __sized_by(n) __noescape p, int n);
+
+void sb_void_mut_ne_nonnull_impl_explicit_unsafe(void * _Nonnull __sized_by(n) __noescape p, int n);
+
+const char * _Nonnull sb_void_const_ne_nonnull_result_nonnull(const void * _Nonnull __sized_by(n) __noescape p, int n);
+
+const char * _Nullable sb_void_const_ne_nonnull_result_nullable(const void * _Nonnull __sized_by(n) __noescape p, int n);
+
+void sb_void_const_ne_nonnull_impl_explicit_unsafe(const void * _Nonnull __sized_by(n) __noescape p, int n);
+
+// expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
+const char * _Nonnull sbon_void_mut_ne_nonnull_result_nonnull(void * _Nonnull __sized_by_or_null(n) __noescape p, int n);
+
+// expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
+const char * _Nullable sbon_void_mut_ne_nonnull_result_nullable(void * _Nonnull __sized_by_or_null(n) __noescape p, int n);
+
+// expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
+void sbon_void_mut_ne_nonnull_impl_explicit_unsafe(void * _Nonnull __sized_by_or_null(n) __noescape p, int n);
+
+// expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
+const char * _Nonnull sbon_void_const_ne_nonnull_result_nonnull(const void * _Nonnull __sized_by_or_null(n) __noescape p, int n);
+
+// expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
+const char * _Nullable sbon_void_const_ne_nonnull_result_nullable(const void * _Nonnull __sized_by_or_null(n) __noescape p, int n);
+
+// expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
+void sbon_void_const_ne_nonnull_impl_explicit_unsafe(const void * _Nonnull __sized_by_or_null(n) __noescape p, int n);
 
 // Every other combination of attribute, pointee, const, __noescape,
 // nullability and count shape:

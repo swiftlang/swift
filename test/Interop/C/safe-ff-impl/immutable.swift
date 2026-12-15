@@ -176,7 +176,8 @@ public func cbon_int_const_ne_nonnull(_ x: Span<CInt>) {}
 // }}
 
 // -----------------------------------------------------------------------
-// "Safe" implementations that require `unsafe` when called
+// Implementations with safe parameters that the peer must still call with
+// `unsafe`, because their result type is unsafe or they're marked `@unsafe`.
 // -----------------------------------------------------------------------
 @c @implementation
 public func cb_int_const_ne_nonnull_result_nonnull(_ x: Span<CInt>) -> UnsafePointer<CChar> {
@@ -207,14 +208,54 @@ public func cb_int_const_ne_nonnull_result_nullable(_ x: Span<CInt>) -> UnsafePo
 // }}
 
 @unsafe @c @implementation
-public func cb_int_const_ne_nonnull_explicit_unsafe(_ x: Span<CInt>) {}
-// expected-expansion@-1:72{{
+public func cb_int_const_ne_nonnull_impl_explicit_unsafe(_ x: Span<CInt>) {}
+// expected-expansion@-1:77{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
-//   expected-remark@2{{macro content: |public func cb_int_const_ne_nonnull_explicit_unsafe(_ x: UnsafePointer<CInt>, _ len: CInt) {|}}
+//   expected-remark@2{{macro content: |public func cb_int_const_ne_nonnull_impl_explicit_unsafe(_ x: UnsafePointer<CInt>, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(len)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
 //   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
-//   expected-remark@6{{macro content: |    unsafe cb_int_const_ne_nonnull_explicit_unsafe(_safeArg0)|}}
+//   expected-remark@6{{macro content: |    unsafe cb_int_const_ne_nonnull_impl_explicit_unsafe(_safeArg0)|}}
+//   expected-remark@7{{macro content: |}|}}
+// }}
+
+@c @implementation
+public func cbon_int_const_ne_nonnull_result_nonnull(_ x: Span<CInt>) -> UnsafePointer<CChar> {
+  fatalError()
+}
+// expected-expansion@-1:2{{
+//   expected-remark@1{{macro content: |@c @implementation|}}
+//   expected-remark@2{{macro content: |public func cbon_int_const_ne_nonnull_result_nonnull(_ x: UnsafePointer<CInt>, _ len: CInt) -> UnsafePointer<CChar> {|}}
+//   expected-remark@3{{macro content: |    let _count0 = Int(len)|}}
+//   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@6{{macro content: |    return unsafe cbon_int_const_ne_nonnull_result_nonnull(_safeArg0)|}}
+//   expected-remark@7{{macro content: |}|}}
+// }}
+
+@c @implementation
+public func cbon_int_const_ne_nonnull_result_nullable(_ x: Span<CInt>) -> UnsafePointer<CChar>? {
+  fatalError()
+}
+// expected-expansion@-1:2{{
+//   expected-remark@1{{macro content: |@c @implementation|}}
+//   expected-remark@2{{macro content: |public func cbon_int_const_ne_nonnull_result_nullable(_ x: UnsafePointer<CInt>, _ len: CInt) -> UnsafePointer<CChar>? {|}}
+//   expected-remark@3{{macro content: |    let _count0 = Int(len)|}}
+//   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@6{{macro content: |    return unsafe cbon_int_const_ne_nonnull_result_nullable(_safeArg0)|}}
+//   expected-remark@7{{macro content: |}|}}
+// }}
+
+@unsafe @c @implementation
+public func cbon_int_const_ne_nonnull_impl_explicit_unsafe(_ x: Span<CInt>) {}
+// expected-expansion@-1:79{{
+//   expected-remark@1{{macro content: |@c @implementation|}}
+//   expected-remark@2{{macro content: |public func cbon_int_const_ne_nonnull_impl_explicit_unsafe(_ x: UnsafePointer<CInt>, _ len: CInt) {|}}
+//   expected-remark@3{{macro content: |    let _count0 = Int(len)|}}
+//   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@6{{macro content: |    unsafe cbon_int_const_ne_nonnull_impl_explicit_unsafe(_safeArg0)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
@@ -1997,7 +2038,7 @@ public func cbon_struct_const_ne_nullable_neg(_ x: Span<point>?, _ size: CInt) {
 
 //--- test.h
 #define __counted_by(x) __attribute__((__counted_by__(x)))
-// expected-note@+1 24{{expanded from macro '__counted_by_or_null'}}
+// expected-note@+1 27{{expanded from macro '__counted_by_or_null'}}
 #define __counted_by_or_null(x) __attribute__((__counted_by_or_null__(x)))
 #define __noescape __attribute__((noescape))
 #define __sized_by(x) __attribute__((__sized_by__(x)))
@@ -2029,7 +2070,14 @@ const char * _Nullable cb_int_const_ne_nonnull_result_nullable(const int * _Nonn
 
 // A function that is explicitly `@unsafe` in Swift must be called with `unsafe`
 // even though its only argument is a `Span`.
-void cb_int_const_ne_nonnull_explicit_unsafe(const int * _Nonnull __counted_by(len) __noescape x, int len);
+void cb_int_const_ne_nonnull_impl_explicit_unsafe(const int * _Nonnull __counted_by(len) __noescape x, int len);
+
+// expected-warning@+1{{combining '__counted_by_or_null' and '_Nonnull'; did you mean '__counted_by' instead?}}
+const char * _Nonnull cbon_int_const_ne_nonnull_result_nonnull(const int * _Nonnull __counted_by_or_null(len) __noescape x, int len);
+// expected-warning@+1{{combining '__counted_by_or_null' and '_Nonnull'; did you mean '__counted_by' instead?}}
+const char * _Nullable cbon_int_const_ne_nonnull_result_nullable(const int * _Nonnull __counted_by_or_null(len) __noescape x, int len);
+// expected-warning@+1{{combining '__counted_by_or_null' and '_Nonnull'; did you mean '__counted_by' instead?}}
+void cbon_int_const_ne_nonnull_impl_explicit_unsafe(const int * _Nonnull __counted_by_or_null(len) __noescape x, int len);
 
 // Every other combination of attribute, pointee, __noescape, nullability and
 // count shape:
