@@ -7,7 +7,7 @@
 // RUN: %target-swift-frontend -emit-ir -o %t/Lib-force.ll %s -parse-as-library -module-name Lib -module-link-name Lib -autolink-force-load -enable-experimental-feature Embedded -enable-experimental-feature CodeGenerationModel=interface -validate-tbd-against-ir=all
 // RUN: %FileCheck -check-prefix NO-FORCE-LOAD %s < %t/Lib-force.ll
 
-// RUN: %target-swift-frontend -typecheck %s -parse-as-library -module-name Lib -module-link-name Lib -autolink-force-load -enable-experimental-feature Embedded -enable-experimental-feature CodeGenerationModel=interface -emit-tbd-path %t/Lib.tbd -tbd-install_name Lib
+// RUN: %target-swift-frontend -emit-module -o %t/Lib.swiftmodule %s -parse-as-library -module-name Lib -module-link-name Lib -autolink-force-load -enable-experimental-feature Embedded -enable-experimental-feature CodeGenerationModel=interface -emit-tbd-path %t/Lib.tbd -tbd-install_name Lib
 // RUN: %FileCheck -check-prefix NO-FORCE-LOAD %s < %t/Lib.tbd
 
 // A client of a module built with -autolink-force-load doesn't refer to its

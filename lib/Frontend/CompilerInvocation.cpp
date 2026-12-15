@@ -3615,7 +3615,10 @@ static bool ParseSILArgs(SILOptions &Opts, ArgList &Args,
       OPT_disable_previous_implementation_calls_in_dynamic_replacements);
   Opts.ParseStdlib = FEOpts.ParseStdlib;
 
-  Opts.emitTBD = FEOpts.InputsAndOutputs.hasTBDPath();
+  // Embedded Swift computes the TBD file from the SIL after cross-module
+  // optimization, so emitting one must not change what CMO does.
+  Opts.emitTBD = FEOpts.InputsAndOutputs.hasTBDPath() &&
+                 !LangOpts.hasFeature(Feature::Embedded);
 
   if (const Arg *A = Args.getLastArg(OPT_save_optimization_record_EQ)) {
     llvm::Expected<llvm::remarks::Format> formatOrErr =
@@ -3865,6 +3868,14 @@ static bool ParseTBDGenArgs(TBDGenOptions &Opts, ArgList &Args,
   }
   for (auto A : Args.getAllArgValues(OPT_embed_tbd_for_module)) {
     Opts.embedSymbolsFromModules.push_back(StringRef(A).str());
+  }
+
+  // Embedded Swift computes the TBD file from the SIL of this module, which
+  // says nothing about the symbols of other modules.
+  if (!Opts.embedSymbolsFromModules.empty() &&
+      Invocation.getLangOptions().hasFeature(Feature::Embedded)) {
+    Diags.diagnose(SourceLoc(), diag::tbd_embedded_embed_symbols_from_modules);
+    return true;
   }
   return false;
 }

@@ -130,6 +130,14 @@ bool swift::validateTBD(ModuleDecl *M,
                          diagnoseExtraSymbolsInTBD);
 }
 
+bool swift::validateTBDSymbols(ModuleDecl *M,
+                               const std::vector<std::string> &symbols,
+                               const llvm::Module &IRModule,
+                               bool diagnoseExtraSymbolsInTBD) {
+  return validateSymbols(M->getASTContext().Diags, symbols, IRModule,
+                         diagnoseExtraSymbolsInTBD);
+}
+
 bool swift::validateTBD(FileUnit *file,
                         const llvm::Module &IRModule,
                         const TBDGenOptions &opts,

@@ -77,6 +77,25 @@ namespace irgen {
                                          llvm::ArrayRef<llvm::Value *> args);
 
   bool hasValidSignatureForEmbedded(SILFunction *f);
+
+  /// Whether IRGen emits the given function only when something in the module
+  /// uses it, rather than eagerly.
+  bool isLazilyEmittedFunction(SILFunction &f, SILModule &m);
+
+  /// Whether IRGen emits the given global variable only when something in the
+  /// module uses it, rather than eagerly.
+  bool isLazilyEmittedGlobalVariable(SILGlobalVariable &v, SILModule &m);
+
+  /// Whether Embedded Swift emits the given witness table only when something
+  /// in the module uses it. A witness table that is emitted eagerly is the
+  /// unique, strong definition of the conformance.
+  bool isEmbeddedWitnessTableEmittedLazily(SILWitnessTable *wt, SILModule &m);
+
+  /// Determine whether values of the given type are known to occupy no
+  /// storage in Embedded Swift, where IRGen does not emit storage for them.
+  /// Embedded Swift has no resilience, so this is structural. Answers
+  /// conservatively: "false" when unsure.
+  bool isKnownEmptyInEmbedded(Type type);
 }
 }
 
