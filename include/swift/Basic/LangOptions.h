@@ -724,7 +724,8 @@ namespace swift {
     DefaultIsolation DefaultIsolationBehavior = DefaultIsolation::Nonisolated;
 
     /// Whether to enable generation of safe wrappers and parsing of bounds
-    /// attributes (default enabled) or not.
+    /// attributes (default enabled) or not. Bounds attributes are still parsed
+    /// when the SafeForeignFunctionImpl feature is enabled.
     bool DisableSafeInteropWrappers = false;
 
     /// Whether or not to allow experimental features that are only available
