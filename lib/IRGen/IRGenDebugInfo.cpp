@@ -1399,7 +1399,8 @@ private:
       DebugTypeInfo DbgTy, NominalTypeDecl *Decl, Type UnsubstitutedType,
       llvm::DIScope *Scope, llvm::DIFile *File, unsigned Line,
       llvm::DINode::DIFlags Flags, llvm::DIType *DerivedFrom,
-      unsigned RuntimeLang, StringRef UniqueID) {
+      unsigned RuntimeLang, StringRef UniqueID,
+      llvm::DINodeArray Annotations = nullptr) {
     // FIXME: ideally, we'd like to emit this type with no size and alignment at
     // all (instead of emitting them as 0). Fix this by changing DIBuilder to
     // allow for struct types that have optional size and alignment.
@@ -1430,7 +1431,8 @@ private:
 
     llvm::DICompositeType *DITy = DBuilder.createStructType(
         Scope, Name, File, Line, SizeInBits, AlignInBits, Flags, DerivedFrom,
-        DBuilder.getOrCreateArray(Members), RuntimeLang, nullptr, UniqueID);
+        DBuilder.getOrCreateArray(Members), RuntimeLang, nullptr, UniqueID,
+        /*Specification=*/nullptr, /*NumExtraInhabitants=*/0, Annotations);
 
     if (auto SuperClassTy = UnsubstitutedType->getSuperclass()) {
       auto SuperClassDbgTy = DebugTypeInfo::getFromTypeInfo(
@@ -1516,7 +1518,8 @@ private:
     if (IsUnsubstitued) {
       return createUnsubstitutedGenericStructOrClassType(
           UnsubstitutedDbgTy, Decl, UnsubstitutedType, Scope, File, Line, Flags,
-          nullptr, llvm::dwarf::DW_LANG_Swift, MangledName);
+          nullptr, llvm::dwarf::DW_LANG_Swift, MangledName,
+          getLayoutAttrAnnotations(Decl));
     }
 
     // Force the creation of the unsubstituted type, don't create it
@@ -2046,6 +2049,18 @@ private:
     return llvm::MDNode::get(IGM.getLLVMContext(), Ops);
   }
 
+  /// The annotations of a type whose layout an attribute, such as @_alignment
+  /// or @_rawLayout, dictates instead of its stored properties. The debugger
+  /// can't recompute such a layout from the members, so it must take the size
+  /// and alignment from DWARF.
+  llvm::DINodeArray getLayoutAttrAnnotations(const NominalTypeDecl *Decl) {
+    if (!Decl->getAttrs().hasAttribute<AlignmentAttr>() &&
+        !Decl->getAttrs().hasAttribute<RawLayoutAttr>())
+      return nullptr;
+    return DBuilder.getOrCreateArray(
+        {createFlagAnnotation("swift.LayoutAttribute")});
+  }
+
   llvm::DICompositeType *
   createStruct(llvm::DIScope *Scope, StringRef Name, llvm::DIFile *File,
                unsigned Line, unsigned SizeInBits, unsigned AlignInBits,
@@ -2267,7 +2282,9 @@ private:
               StructTy, Scope, L.File, L.Line, SizeInBits, AlignInBits,
               Flags, MangledName);
         return createStructType(StructTy, Decl, Scope, L.File, L.Line,
-                                SizeInBits, AlignInBits, Flags, MangledName);
+                                SizeInBits, AlignInBits, Flags, MangledName,
+                                /*SpecificationOf=*/nullptr,
+                                getLayoutAttrAnnotations(Decl));
       }
 
       if (StructTy->hasGenericArgs()) {
