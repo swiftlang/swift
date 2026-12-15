@@ -1358,8 +1358,8 @@ private struct DebugValueRewriter {
     }
   }
 
-  /// Step 2: replaces the memory operands which read the memory at the access group at `path`,
-  /// by the value of the group at that debug value, as computed by `ssaUpdater`.
+  /// Step 2: replaces the memory operands which read the memory at, or within, the access group at
+  /// `path`, by the value of the group at that debug value, as computed by `ssaUpdater`.
   ///
   /// A variable whose debug value reads the memory at `path` is described again at each phi argument
   /// inserted by `ssaUpdater`.
@@ -1368,24 +1368,45 @@ private struct DebugValueRewriter {
     describeVariables(atPhis: ssaUpdater.insertedPhis, readingMemoryAt: path)
 
     // Pop the pending indices for `path`, and rewrite each operand.
-    for index in pendingIndices.removeValue(forKey: path) ?? [] {
+    // Nested materializable child paths that haven't been updated with their own SSAUpdater are
+    // included and rewritten with a projection inside their debug reconstruction block.
+    // The paths are sorted so the output is deterministic if a debug_value has multiple rewritten operands.
+    let readPaths = pendingIndices.keys.compactMap { $0 }.filter {
+      path.subtract(from: $0)?.isMaterializable ?? false
+    }.sorted { $0.shouldBePlaced(before: $1) }
+    for index in readPaths.flatMap({ pendingIndices.removeValue(forKey: $0)! }) {
       let operand = operandsToRewrite[index]
+      let projection = path.subtract(from: operand.accessPath!)!
       let operandAddressValue = operand.debugValue.operands[operand.operandIndex].value
       // Kill the operand if it cannot be rewritten: address-only values cannot have SSA values,
       // if it was already killed, if the type would change (e.g. an existential archetype), or
       // if there is no existing value.
       guard valueType.isLoadable(in: operand.debugValue.parentFunction),
             !(operandAddressValue is Undef),
-            operandAddressValue.type.objectType == valueType,
+            operandAddressValue.type.objectType == valueType.project(path: projection,
+                                                                     in: operand.debugValue.parentFunction),
             let value = ssaUpdater.getExistingValue(before: operand.debugValue),
             !(value is Undef) else {
         operand.debugValue.killOperand(index: operand.operandIndex, context)
         continue
       }
+      // A reconstruction block is needed to create a projection. This is created before the operand is changed,
+      // so the argument continues matching the old operand type.
+      let reconstructionBlock = projection.isEmpty ? nil : operand.debugValue.getOrCreateDebugReconstructionBlock()
       // Set the operand to the SSA value and strip the deref. `stripDeref` will kill
       // the operand if the reconstruction block doesn't use the value.
       operand.debugValue.operands[operand.operandIndex].set(to: value, context)
       operand.debugValue.stripDeref(index: operand.operandIndex)
+      // If `stripDeref` didn't kill the operand, add the projection to the reconstruction block.
+      if let reconstructionBlock, !(operand.debugValue.operands[operand.operandIndex].value is Undef) {
+        let oldArg = reconstructionBlock.arguments[operand.operandIndex]
+        let newArg = reconstructionBlock.insertPhiArgument(atPosition: operand.operandIndex, type: value.type,
+                                                           ownership: .none, context)
+        let builder = Builder(atBeginOf: reconstructionBlock, context)
+        let projectedValue = newArg.createProjection(path: projection, builder: builder)
+        oldArg.uses.replaceAll(with: projectedValue, context)
+        reconstructionBlock.eraseArgument(at: operand.operandIndex + 1, context)
+      }
     }
   }
 
