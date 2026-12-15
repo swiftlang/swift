@@ -14904,6 +14904,13 @@ ConstraintSystem::simplifyLValueObjectConstraint(
   }
 
   if (!isOrCanBeLValueType(lvalueTy)) {
+    // A call is an lvalue if its callee yields `inout`, so wait for the
+    // callee.
+    auto *typeVar = lvalueTy->getAs<TypeVariableType>();
+    if (typeVar && typeVar->getImpl().isCallResult()) {
+      return formUnsolved();
+    }
+
     if (!shouldAttemptFixes())
       return SolutionKind::Error;
 

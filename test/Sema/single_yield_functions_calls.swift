@@ -162,6 +162,9 @@ func modifyInt(_ x: inout Int) {}
 // A call that yields `inout` is an lvalue.
 func testInOutYields(_ s: inout Shelves, _ store: inout Store, _ a: inout [Int],
                      _ b: inout [Int], _ names: inout [String]) {
+  // CHECK: (call_expr type="@lvalue Int" location={{.*}}single_yield_functions_calls.swift:[[@LINE+1]]:{{[0-9]+}}
+  element(&a, at: 0) = 42
+  element(&names, at: 0) = "pear"
   element(&a, at: 0) += 1
   s.count() -= 2
   s.row(0)[0] = "pear"

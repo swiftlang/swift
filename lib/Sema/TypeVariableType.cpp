@@ -159,6 +159,10 @@ bool TypeVariableType::Implementation::isFunctionResult() const {
   return locator && locator->isLastElement<LocatorPathElt::FunctionResult>();
 }
 
+bool TypeVariableType::Implementation::isCallResult() const {
+  return isFunctionResult() && isExpr<ApplyExpr>(locator->getAnchor());
+}
+
 bool TypeVariableType::Implementation::isTernary() const {
   return locator && locator->directlyAt<TernaryExpr>();
 }
