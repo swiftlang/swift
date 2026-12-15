@@ -515,6 +515,22 @@ template <>
 View viewFromEither<int>(const Owner &a,
                          const Owner &b [[clang::lifetimebound]], int);
 
+// Constructors from C arrays have modern and legacy C array projections, whose
+// lifetime dependencies the (asserts-only) projection verifier compares. A
+// dependency on an Escapable result is not recorded.
+struct SWIFT_NONESCAPABLE ViewOfCArray {
+    ViewOfCArray(const int (&arr [[clang::lifetimebound]])[2]) : p(arr) {}
+    const int *p;
+};
+struct EscapableViewOfCArray {
+    EscapableViewOfCArray(const int (&arr [[clang::lifetimebound]])[2])
+        : p(arr) {}
+    const int *p;
+};
+inline const int *firstOfCArray(const int (&arr [[clang::lifetimebound]])[2]) {
+    return arr;
+}
+
 // CHECK: sil {{.*}}[clang makeOwner] {{.*}}: $@convention(c) () -> Owner
 // CHECK: sil {{.*}}[clang getView] {{.*}} : $@convention(c) (@in_guaranteed Owner) -> @lifetime(borrow address 0) @owned View
 // CHECK: sil {{.*}}[clang getViewFromFirst] {{.*}} : $@convention(c) (@in_guaranteed Owner, @in_guaranteed Owner) -> @lifetime(borrow address 0) @owned View
@@ -571,6 +587,9 @@ View viewFromEither<int>(const Owner &a,
 // An explicit specialization inherits the primary template's annotations.
 // CHECK: sil {{.*}}[clang viewFromPrimary] {{.*}} : $@convention(c) (@in_guaranteed Owner, Int32) -> @lifetime(borrow address 0) @owned View
 // CHECK: sil {{.*}}[clang viewFromEither] {{.*}} : $@convention(c) (@in_guaranteed Owner, @in_guaranteed Owner, Int32) -> @lifetime(borrow address 0, borrow address 1) @owned View
+// CHECK: sil {{.*}}[clang ViewOfCArray.init] {{.*}} : $@convention(c) (@in_guaranteed (Int32, Int32)) -> @lifetime(borrow address 0) @out ViewOfCArray
+// CHECK: sil {{.*}}[clang EscapableViewOfCArray.init] {{.*}} : $@convention(c) (@in_guaranteed (Int32, Int32)) -> @out EscapableViewOfCArray
+// CHECK: sil {{.*}}[clang firstOfCArray] {{.*}} : $@convention(c) (@in_guaranteed (Int32, Int32)) -> Optional<UnsafePointer<Int32>>
 // CHECK: sil {{.*}}[clang TemplateOwner.__swift_specializedThunk_{{.*}}viewOfMetatype{{.*}}] {{.*}} : $@convention(cxx_method) (@in_guaranteed TemplateOwner) -> @lifetime(borrow address_for_deps 0) @owned View
 // CHECK: sil {{.*}}[clang TemplateOwner.__swift_specializedThunk_{{.*}}staticViewOfMetatype{{.*}}] {{.*}} : $@convention(c) (@in_guaranteed Owner) -> @lifetime(borrow address 0) @owned View
 // CHECK: sil {{.*}}[clang TemplateCapture.__swift_specializedThunk_{{.*}}] {{.*}} : $@convention(cxx_method) (View, @lifetime(copy 0, copy 1) @inout TemplateCapture) -> ()
@@ -685,6 +704,12 @@ func templates(_ o: Owner, _ t: TemplateOwner, _ v: View,
 func explicitSpecializations(_ o: Owner, _ o2: Owner) {
     let _ = viewFromPrimary(o, CInt(0))
     let _ = viewFromEither(o, o2, CInt(0))
+}
+
+func cArrays(_ a: (CInt, CInt)) {
+    let _ = ViewOfCArray(a)
+    let _ = EscapableViewOfCArray(a)
+    let _ = firstOfCArray(a)
 }
 
 //--- escaping_scopes.swift
@@ -979,6 +1004,22 @@ func viaConstructorTemplate() -> TemplateCtorView {
 @_lifetime(borrow x)
 func viaExplicitSpecialization(_ x: borrowing Owner) -> View {
   return viewFromEither(x, globalOwner, CInt(0))
+  // expected-error @-1 {{lifetime-dependent value escapes its scope}}
+  // expected-note @-2 {{it depends on this scoped access to variable 'globalOwner'}}
+  // expected-note @-3 {{this use causes the lifetime-dependent value to escape}}
+}
+
+// An unapplied reference to a C++ constructor keeps its dependencies.
+@_lifetime(borrow o)
+func viaUnappliedConstructor(_ o: borrowing Owner) -> RefCapturingCtor {
+  let makeView = RefCapturingCtor.init
+  return makeView(o)
+}
+
+@_lifetime(immortal)
+func viaUnappliedConstructorEscapes() -> RefCapturingCtor {
+  let makeView = RefCapturingCtor.init
+  return makeView(globalOwner)
   // expected-error @-1 {{lifetime-dependent value escapes its scope}}
   // expected-note @-2 {{it depends on this scoped access to variable 'globalOwner'}}
   // expected-note @-3 {{this use causes the lifetime-dependent value to escape}}

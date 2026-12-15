@@ -5694,6 +5694,11 @@ TypeConverter::getLoweredFormalTypes(SILDeclRef constant,
   // Replace the type in the abstraction pattern with the curried type.
   bridgingFnPattern.rewriteType(genericSig, curried);
 
+  // If this is a C++ constructor, the metatype "self" parameter is dropped
+  // below.
+  bool isCxxConstructor = isa_and_nonnull<clang::CXXConstructorDecl>(
+      constant.getDecl()->getClangDecl());
+
   // Build the uncurried function type.
   if (innerExtInfo.isThrowing())
     extInfo = extInfo.withThrows(true, innerExtInfo.getThrownError());
@@ -5705,10 +5710,14 @@ TypeConverter::getLoweredFormalTypes(SILDeclRef constant,
            "We only support uncurrying function types where at most one of the "
            "inner and outer type has lifetime dependencies.");
 
-    auto uncurriedLifetimes = LifetimeDependenceInfo::uncurry(
-        Context, innerExtInfo.getLifetimeDependencies(),
-        /* numInnerParams */ inner.getParams().size(),
-        /* numOuterParams */ curried.getParams().size());
+    // A C++ constructor's dependencies don't index its dropped metatype 'self'.
+    auto uncurriedLifetimes =
+        isCxxConstructor
+            ? innerExtInfo.getLifetimeDependencies()
+            : LifetimeDependenceInfo::uncurry(
+                  Context, innerExtInfo.getLifetimeDependencies(),
+                  /* numInnerParams */ inner.getParams().size(),
+                  /* numOuterParams */ curried.getParams().size());
     extInfo = extInfo.withLifetimeDependencies(uncurriedLifetimes);
   }
   if (innerExtInfo.isCoroutine())
@@ -5725,8 +5734,7 @@ TypeConverter::getLoweredFormalTypes(SILDeclRef constant,
 
   // If this is a C++ constructor, don't add the metatype "self" parameter
   // because we'll never use it and it will cause problems in IRGen.
-  if (isa_and_nonnull<clang::CXXConstructorDecl>(
-          constant.getDecl()->getClangDecl())) {
+  if (isCxxConstructor) {
     // But, make sure it is actually a metatype that we're not adding. If
     // changes to the self parameter are made in the future, this logic may
     // need to be updated.

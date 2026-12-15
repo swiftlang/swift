@@ -12175,8 +12175,11 @@ ParamDecl *AbstractFunctionDecl::getImplicitSelfDecl(bool createIfNeeded) {
 }
 
 bool AbstractFunctionDecl::hasSelfInLifetimeDependenceIndices() const {
+  // A constructor template's Clang node is its FunctionTemplateDecl.
+  auto *clangDecl = getClangDecl();
   return isInstanceMethod() &&
-         !isa_and_nonnull<clang::CXXConstructorDecl>(getClangDecl());
+         !isa_and_nonnull<clang::CXXConstructorDecl>(
+             clangDecl ? clangDecl->getAsFunction() : nullptr);
 }
 
 unsigned AbstractFunctionDecl::getLifetimeDependenceResultIndex() const {
