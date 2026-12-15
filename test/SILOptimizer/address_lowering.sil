@@ -2786,9 +2786,9 @@ enum PairEnum<T> {
 // CHECK:         [[INSTANCE:%[^,]+]] = unchecked_inplace_enum_data_addr
 // CHECK:         [[KLASS_ADDR:%[^,]+]] = tuple_element_addr [[INSTANCE]] {{.*}}, 0
 // CHECK:         [[KLASS:%[^,]+]] = load_borrow [[KLASS_ADDR]]
+// CHECK:         end_borrow [[KLASS]]
 // CHECK:         [[ANY_ADDR:%[^,]+]] = tuple_element_addr [[INSTANCE]] {{.*}}, 1
 // CHECK:         apply undef<Any>([[ANY_ADDR]])
-// CHECK:         end_borrow [[KLASS]]
 // CHECK:         destroy_addr [[INSTANCE]]
 // CHECK-LABEL: } // end sil function 'test_destructure_tuple_1_guaranteed'
 sil [ossa] @test_destructure_tuple_1_guaranteed : $@convention(thin) () -> () {
@@ -4178,4 +4178,83 @@ bb2:
 bb3:
   %11 = tuple ()
   return %11 : $()
+}
+
+// A destructure that is only executed on one path must end the load_borrow of
+// a loadable element where the load_borrow dominates. The enclosing
+// @guaranteed argument's scope ends at the return, which bb2 doesn't dominate.
+//
+// CHECK-LABEL: sil [ossa] @zziDestructureTupleLoadableElementConditional : $@convention(thin) <T> (@in_guaranteed (Klass, T), Builtin.Int1) -> () {
+// CHECK:       bb0(%0 : $*(Klass, T), %1 : $Builtin.Int1):
+// CHECK:         cond_br %1, [[THEN:bb[0-9]+]], [[ELSE:bb[0-9]+]]
+// CHECK:       [[THEN]]:
+// CHECK:         [[ELT:%[^ ]+]] = tuple_element_addr %0 : $*(Klass, T), 0
+// CHECK:         [[LB:%[^ ]+]] = load_borrow [[ELT]] : $*Klass
+// CHECK:         apply {{%[^(]+}}([[LB]])
+// CHECK-NEXT:    end_borrow [[LB]] : $Klass
+// CHECK-NEXT:    br [[JOIN:bb[0-9]+]]
+// CHECK:       [[JOIN]]:
+// CHECK-NOT:     end_borrow
+// CHECK:       } // end sil function 'zziDestructureTupleLoadableElementConditional'
+sil [ossa] @zziDestructureTupleLoadableElementConditional : $@convention(thin) <T> (@in_guaranteed (Klass, T), Bool) -> () {
+bb0(%0 : @guaranteed $(Klass, T), %1 : $Bool):
+  cond_br %1, bb1, bb2
+
+bb1:
+  (%3, %4) = destructure_tuple %0 : $(Klass, T)
+  %5 = function_ref @zzbExtractUseKlass : $@convention(thin) (@guaranteed Klass) -> ()
+  %6 = apply %5(%3) : $@convention(thin) (@guaranteed Klass) -> ()
+  br bb3
+
+bb2:
+  br bb3
+
+bb3:
+  %9 = tuple ()
+  return %9 : $()
+}
+
+// A destructure that is only executed on one path, whose loadable element is an
+// indirect enum, must keep the element's load_borrow alive until the address
+// projected out of the payload box has been used. The enclosing @guaranteed
+// argument's scope ends at the return, which the destructure doesn't dominate,
+// so the end_borrow can't be placed there.
+//
+// CHECK-LABEL: sil [ossa] @zziDestructureTupleProjectedBoxConditional : {{.*}} {
+// CHECK:       bb0(%0 : $*(RE<T>, T), %1 : $Builtin.Int1):
+// CHECK:         [[ELT_ADDR:%[^,]+]] = tuple_element_addr %0 : $*(RE<T>, T), 0
+// CHECK:         [[ELT:%[^,]+]] = load_borrow [[ELT_ADDR]] : $*RE<T>
+// CHECK:         switch_enum [[ELT]] : $RE<T>, case #RE.recursive!enumelt: [[RECURSIVE:bb[0-9]+]], case #RE.other!enumelt: [[OTHER:bb[0-9]+]]
+// CHECK:       [[OTHER]]([[BOX:%[^,]+]] :
+// CHECK:         [[BOX_ADDR:%[^,]+]] = project_box [[BOX]]
+// CHECK:         [[OBJ:%[^,]+]] = load_borrow [[BOX_ADDR]] : $*AnyObject
+// CHECK:         [[COPY:%[^,]+]] = copy_value [[OBJ]] : $AnyObject
+// CHECK:         end_borrow [[OBJ]] : $AnyObject
+// CHECK:         end_borrow [[ELT]] : $RE<T>
+// CHECK-LABEL: } // end sil function 'zziDestructureTupleProjectedBoxConditional'
+sil [ossa] @zziDestructureTupleProjectedBoxConditional : $@convention(thin) <T> (@in_guaranteed (RE<T>, T), Bool) -> () {
+bb0(%0 : @guaranteed $(RE<T>, T), %1 : $Bool):
+  cond_br %1, bb1, bb5
+
+bb1:
+  (%3, %4) = destructure_tuple %0 : $(RE<T>, T)
+  switch_enum %3 : $RE<T>, case #RE.recursive!enumelt: bb2, case #RE.other!enumelt: bb3
+
+bb2(%6 : @guaranteed $<Tau> { var (RE<Tau>, Tau) } <T>):
+  br bb4
+
+bb3(%8 : @guaranteed $<Tau> { var AnyObject } <T>):
+  %9 = project_box %8 : $<Tau> { var AnyObject } <T>, 0
+  %10 = load_borrow %9 : $*AnyObject
+  %11 = copy_value %10 : $AnyObject
+  end_borrow %10 : $AnyObject
+  destroy_value %11 : $AnyObject
+  br bb4
+
+bb5:
+  br bb4
+
+bb4:
+  %14 = tuple ()
+  return %14 : $()
 }
