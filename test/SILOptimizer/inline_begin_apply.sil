@@ -939,3 +939,37 @@ bb0(%0 : $*SomeClass):
   end_borrow %token : $Builtin.SILToken
   unreachable
 }
+
+sil [transparent] [ossa] @transparent_throwing_coroutine : $@yield_once_2 @convention(thin) () -> (@yields Builtin.Int32, @error any Error) {
+bb0:
+  %0 = integer_literal $Builtin.Int32, 0
+  yield %0 : $Builtin.Int32, resume bb1, unwind bb2
+
+bb1:
+  %r = tuple ()
+  return %r : $()
+
+bb2:
+  unwind
+}
+
+// try_begin_apply is not inlined yet.
+//
+// CHECK-LABEL: sil [ossa] @dont_inline_try_begin_apply :
+// CHECK:         [[F:%[0-9]+]] = function_ref @transparent_throwing_coroutine
+// CHECK-NEXT:    try_begin_apply [[F]]() : $@yield_once_2 @convention(thin) () -> (@yields Builtin.Int32, @error any Error), normal bb1, error bb2
+// CHECK-LABEL: } // end sil function 'dont_inline_try_begin_apply'
+sil [ossa] @dont_inline_try_begin_apply : $@convention(thin) () -> @error any Error {
+bb0:
+  %f = function_ref @transparent_throwing_coroutine : $@yield_once_2 @convention(thin) () -> (@yields Builtin.Int32, @error any Error)
+  try_begin_apply %f() : $@yield_once_2 @convention(thin) () -> (@yields Builtin.Int32, @error any Error), normal bb1, error bb2
+
+bb1(%yield : $Builtin.Int32, %token : @guaranteed $Builtin.SILToken, %alloc : $*Builtin.SILToken):
+  end_apply %token as $()
+  dealloc_stack %alloc : $*Builtin.SILToken
+  %r = tuple ()
+  return %r : $()
+
+bb2(%error : @owned $any Error):
+  throw %error : $any Error
+}

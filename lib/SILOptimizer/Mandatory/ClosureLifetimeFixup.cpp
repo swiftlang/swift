@@ -439,8 +439,8 @@ static SILInstruction *getStackPromotableClosureUser(
     return nullptr;
 
   if (FullApplySite::isa(singleUser)) {
-    // TODO: Enable begin_apply/end_apply. It should work, but is not tested yet.
-    if (isa<BeginApplyInst>(singleUser))
+    // TODO: Enable begin_apply/end_apply and try_begin_apply.
+    if (isa<BeginApplyInst, TryBeginApplyInst>(singleUser))
       return nullptr;
     return singleUser;
   }

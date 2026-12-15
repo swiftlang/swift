@@ -212,7 +212,10 @@ private func createEndCOWMutationIfNeeded(lifetimeDep: LifetimeDependence, _ con
       }
       scoped = beginAccess
     case let .yield(value):
-      let beginApply = value.definingInstruction as! BeginApplyInst
+      // TODO: Insert end_cow_mutation_addr for an inout yield of try_begin_apply.
+      guard let beginApply = value.definingInstruction as? BeginApplyInst else {
+        return
+      }
       if value == beginApply.token {
         return
       }

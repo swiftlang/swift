@@ -447,6 +447,11 @@ private func shouldInline(apply: FullApplySite, callee: Function, alreadyInlined
     return false
   }
 
+  // TODO: Inline try_begin_apply.
+  if apply is TryBeginApplyInst {
+    return false
+  }
+
   // In embedded Swift, a non-final class conforming to a protocol via a
   // protocol-extension default implementation gets a witness thunk that is
   // generic over its (class-constrained) conforming type — the covariant-Self
