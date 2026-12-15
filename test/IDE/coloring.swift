@@ -557,6 +557,15 @@ struct FreeWhere<T> {
   typealias Alias = Int where T == Int
 }
 
+enum ColoredError: Error { case failed }
+
+func coloredCaughtType() {
+  // CHECK: <kw>do</kw> <kw>throws</kw>(<type>ColoredError</type>) {
+  do throws(ColoredError) {
+    throw .failed
+  } catch {}
+}
+
 // Renamed attribute ('fixed' to @available by the parser after emitting an error, so not treated as a custom attribute)
 // CHECK: @availability(macOS <float>10.11</float>, *)
 @availability(macOS 10.11, *)
