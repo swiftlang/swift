@@ -1,5 +1,7 @@
 #pragma once
-#include <iostream>
+// NOTE: use printf (not std::cout) in destructors so that the executable test
+// does not depend on the C++ dynamic initializers of iostreams.
+#include <cstdio>
 #include <vector>
 
 // NOTE: expected notes are suppressed due to -suppress-notes.
@@ -8,7 +10,7 @@
 struct ProtectedDtor {
   int fromBase = 111;
 protected:
-  ~ProtectedDtor() { std::cout << "~ProtectedDtor(fromBase = " << fromBase << ")\n"; }
+  ~ProtectedDtor() { printf("~ProtectedDtor(fromBase = %d)\n", fromBase); }
 };
 
 struct InheritsProtectedDtor : ProtectedDtor {

@@ -67,6 +67,11 @@ protected:
   /// That can happen for "sensitive" structs.
   bool convertDirectToIndirectReturn = false;
 
+  /// For C functions: if the SIL result is an indirect C++ record that the C
+  /// function returns directly, the address of the indirect SIL result, which
+  /// the returned value is stored to.
+  llvm::Value *directlyReturnedCxxRecordAddress = nullptr;
+
   unsigned LastArgWritten;
 
   /// Whether this is a coroutine invocation.

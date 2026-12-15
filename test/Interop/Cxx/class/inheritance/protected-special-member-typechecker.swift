@@ -1,9 +1,6 @@
 // RUN: %target-typecheck-verify-swift -I %S/Inputs -cxx-interoperability-mode=default \
 // RUN:     -verify-additional-file %S/Inputs/protected-special-member.h \
 // RUN:     -suppress-notes -verify-ignore-unrelated
-//
-// UNSUPPORTED: OS=windows-msvc
-// Fails on Windows due to https://github.com/swiftlang/swift/issues/67288
 
 import ProtectedSpecialMember
 

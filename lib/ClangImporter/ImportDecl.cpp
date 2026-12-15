@@ -1012,6 +1012,48 @@ bool importer::canDeclareSpecialMembers(const clang::CXXRecordDecl *record) {
   return !record->isDependentContext() && areRecordFieldsComplete(record);
 }
 
+/// Whether the special members of \p decl are non-trivial only because it,
+/// or one of its fields, has fields with ObjC ARC ownership.
+///
+/// Swift copies and destroys such a class field by field. A non-trivial base
+/// class makes this false, because base class fields are not stored
+/// properties in Swift.
+static bool isNonTrivialOnlyForObjCOwnership(const clang::CXXRecordDecl *decl) {
+  if (decl->hasAttr<clang::TrivialABIAttr>())
+    return false;
+  if (auto *destructor = decl->getDestructor();
+      destructor && destructor->isUserProvided())
+    return false;
+  for (const auto *ctor : decl->ctors())
+    if ((ctor->isCopyConstructor() || ctor->isMoveConstructor()) &&
+        ctor->isUserProvided())
+      return false;
+  for (const auto &base : decl->bases()) {
+    auto *baseDecl = base.getType()->getAsCXXRecordDecl();
+    baseDecl = baseDecl ? baseDecl->getDefinition() : nullptr;
+    if (baseDecl && importer::isNonTrivialCxxRecord(baseDecl))
+      return false;
+  }
+
+  bool hasOwnership = false;
+  for (const auto *field : decl->fields()) {
+    auto elementType =
+        decl->getASTContext().getBaseElementType(field->getType());
+    if (elementType.hasNonTrivialObjCLifetime()) {
+      hasOwnership = true;
+      continue;
+    }
+    auto *fieldDecl = elementType->getAsCXXRecordDecl();
+    fieldDecl = fieldDecl ? fieldDecl->getDefinition() : nullptr;
+    if (!fieldDecl || !importer::isNonTrivialCxxRecord(fieldDecl))
+      continue;
+    if (!isNonTrivialOnlyForObjCOwnership(fieldDecl))
+      return false;
+    hasOwnership = true;
+  }
+  return hasOwnership;
+}
+
 /// Whether \a record's C++ default constructor is imported, including an
 /// implicit one that is not declared yet (see declareImplicitConstructors()).
 static bool hasImportedDefaultConstructor(const clang::CXXRecordDecl *record) {
@@ -3615,26 +3657,17 @@ namespace {
             result->addAttribute(attr);
           }
 
-          // Address-only type is a type that can't be passed in registers.
-          // Address-only types are typically non-trivial, however some
-          // non-trivial types can be loadable as well (although such types
-          // are not yet available in Swift).
+          // Non-trivial C++ classes are address-only in Swift, including
+          // those that C++ passes in registers (small classes with a trivial
+          // copy constructor under the MSVC ABI, and trivial_abi classes).
+          // IRGen passes those in registers at C call boundaries. A class
+          // that is non-trivial only because of ObjC ARC fields is copied and
+          // destroyed field by field instead.
           bool isAddressOnly = !cxxRecordDecl->canPassInRegisters();
-          // Check if the given type is non-trivial to ensure we can
-          // still perform the right copy/move/destroy even if it's
-          // not an address-only type.
-          if (!isAddressOnly &&
-              Impl.SwiftContext.LangOpts.Target.isWindowsMSVCEnvironment() &&
-              isNonTrivialCxxRecord(cxxRecordDecl)) {
-            // MSVC ABI allows non-trivially destroyed C++ types
-            // to be passed in register. This is not supported, as such
-            // type wouldn't be destroyed in Swift correctly. Therefore,
-            // mark this type as unavailable.
-            // FIXME: Support can pass in registers for MSVC correctly.
-            Impl.markUnavailable(result, "non-trivial C++ class with trivial "
-                                         "ABI is not yet available in Swift");
-          }
-          structResult->setIsCxxNonTrivial(isAddressOnly);
+          structResult->setIsCxxNonTrivial(
+              isAddressOnly ||
+              (isNonTrivialCxxRecord(cxxRecordDecl) &&
+               !isNonTrivialOnlyForObjCOwnership(cxxRecordDecl)));
         }
 
         SmallVector<std::pair<FuncDecl *, FuncDecl *>, 4> gettersAndSetters;
@@ -3898,17 +3931,6 @@ namespace {
       auto result = VisitRecordDecl(decl);
       if (!result)
         return nullptr;
-
-      if (decl->hasAttr<clang::TrivialABIAttr>()) {
-        // We cannot yet represent trivial_abi C++ records in Swift.
-        // Clang tells us such type can be passed in registers, so
-        // we avoid using AddressOnly type-layout for such type, which means
-        // that it then does not use C++'s copy and destroy semantics from
-        // Swift.
-        Impl.markUnavailable(cast<ValueDecl>(result),
-                             "C++ classes with `trivial_abi` Clang attribute "
-                             "are not yet available in Swift");
-      }
 
       validatePrivateFileIDAttributes(decl);
 

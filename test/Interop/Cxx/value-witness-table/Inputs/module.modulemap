@@ -22,3 +22,13 @@ module WitnessLifetimeOperations {
   header "witness-lifetime-operations.h"
   requires cplusplus
 }
+
+module CustomDestructorsTrivialAbi {
+  header "custom-destructors-trivial-abi.h"
+  requires cplusplus
+}
+
+module TrivialAbiAttribute {
+  header "trivial-abi-attribute.h"
+  requires cplusplus
+}

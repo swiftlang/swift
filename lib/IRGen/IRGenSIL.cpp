@@ -441,6 +441,12 @@ public:
   // value which would be returned directly cannot fit into registers.
   Address IndirectReturn;
 
+  // If valid, the temporary for an indirect SIL result that the IR-level
+  // calling convention returns directly, and its size. This happens for a C++
+  // record that C++ can pass in registers, which is address-only in Swift.
+  Address DirectlyReturnedIndirectResult;
+  Size DirectlyReturnedIndirectResultSize;
+
   // A cached dominance analysis.
   std::unique_ptr<DominanceInfo> Dominance;
 
@@ -2558,12 +2564,31 @@ static void emitEntryPointArgumentsCOrObjC(IRGenSILFunction &IGF,
     thisValue = params.claimNext();
 
   // First, claim all the indirect results.
-  ArrayRef<SILArgument *> args = emitEntryPointIndirectReturn(
-      *emission, IGF, entry, funcTy, [&](SILType directResultType) -> bool {
-        // Indirect at the IR level but direct at the SIL level.
-        return FI.getReturnInfo().isIndirect() &&
-               !funcTy->hasIndirectFormalResults();
-      });
+  ArrayRef<SILArgument *> args;
+  SILArgument *firstArg =
+      entry->getArguments().empty() ? nullptr : entry->getArguments()[0];
+  if (funcTy->hasIndirectFormalResults() && !FI.getReturnInfo().isIndirect() &&
+      firstArg && isNonTrivialCxxRecordPassedInRegisters(firstArg->getType())) {
+    // A C++ record that C++ can pass in registers is an indirect result in
+    // SIL, but returned according to its own C ABI. Bind the indirect result
+    // to a temporary, which the return loads the returned value from.
+    auto &resultTI = cast<FixedTypeInfo>(IGF.getTypeInfo(firstArg->getType()));
+    Address temp = IGF.createAlloca(resultTI.getStorageType(),
+                                    resultTI.getFixedAlignment(), "cxx.result");
+    IGF.setLoweredAddress(firstArg, temp);
+    auto [resultAddr, resultSize] = projectDirectOffset(
+        IGF, FI.getReturnInfo(), temp, resultTI.getFixedSize());
+    IGF.DirectlyReturnedIndirectResult = resultAddr;
+    IGF.DirectlyReturnedIndirectResultSize = resultSize;
+    args = entry->getArguments().slice(1);
+  } else {
+    args = emitEntryPointIndirectReturn(
+        *emission, IGF, entry, funcTy, [&](SILType directResultType) -> bool {
+          // Indirect at the IR level but direct at the SIL level.
+          return FI.getReturnInfo().isIndirect() &&
+                 !funcTy->hasIndirectFormalResults();
+        });
+  }
 
   unsigned nextArgTyIdx = 0;
 
@@ -2648,6 +2673,16 @@ static void emitEntryPointArgumentsCOrObjC(IRGenSILFunction &IGF,
     SILArgument *arg = args[i];
     auto argTyIdx = i + nextArgTyIdx;
     auto &argTI = IGF.getTypeInfo(arg->getType());
+
+    // A C++ record that C++ can pass in registers is passed according to its
+    // own C ABI, but address-only in SIL.
+    if (isCxxRecordParameterPassedByValue(funcTy->getParameters()[i],
+                                          arg->getType())) {
+      IGF.setLoweredAddress(arg, emitForeignCxxRecordParameterByValue(
+                                     IGF, params, foreignInfo, argTyIdx,
+                                     cast<FixedTypeInfo>(argTI)));
+      continue;
+    }
 
     // Bitcast indirect argument pointers to the right storage type.
     if (arg->getType().isAddress()) {
@@ -4917,6 +4952,20 @@ static void emitReturnInst(IRGenSILFunction &IGF,
 
       return emitAsyncReturn(IGF, asyncLayout, fnType, std::nullopt);
     }
+  }
+
+  // An indirect SIL result that the C ABI returns directly is loaded from its
+  // temporary.
+  if (IGF.DirectlyReturnedIndirectResult.isValid()) {
+    auto *returnTy = IGF.CurFn->getReturnType();
+    if (returnTy->isVoidTy()) {
+      IGF.Builder.CreateRetVoid();
+      return;
+    }
+    IGF.Builder.CreateRet(
+        emitCoercedLoad(IGF, IGF.DirectlyReturnedIndirectResult,
+                        IGF.DirectlyReturnedIndirectResultSize, returnTy));
+    return;
   }
 
   auto funcResultType = IGF.CurSILFn->mapTypeIntoEnvironment(

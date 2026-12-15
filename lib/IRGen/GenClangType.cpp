@@ -14,6 +14,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "GenCall.h"
 #include "IRGenModule.h"
 
 #include "swift/AST/ASTContext.h"
@@ -47,9 +48,12 @@ clang::CanQualType IRGenModule::getClangType(SILParameterInfo params,
       return getClangASTContext().getPointerType(clangType);
     }
     if (params.isFormalIndirect() &&
-        // Sensitive return types are represented as indirect return value in SIL,
-        // but are returned as values (if small) in LLVM IR.
-        !paramTy.isSensitive()) {
+        // Sensitive return types are represented as indirect return value in
+        // SIL, but are returned as values (if small) in LLVM IR.
+        !paramTy.isSensitive() &&
+        // A C++ record that C++ can pass in registers is address-only in SIL,
+        // but passed by value according to its own C ABI.
+        !isCxxRecordParameterPassedByValue(params, paramTy)) {
       auto constTy =
         getClangASTContext().getCanonicalType(clangType.withConst());
       return getClangASTContext().getPointerType(constTy);

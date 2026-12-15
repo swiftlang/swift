@@ -39,6 +39,9 @@ namespace llvm {
 namespace clang {
   template <class> class CanQual;
   class Type;
+  namespace CodeGen {
+  class ABIArgInfo;
+  }
 }
 
 namespace swift {
@@ -175,6 +178,47 @@ namespace irgen {
                             unsigned foreignParamIndex, SILType paramTy,
                             const LoadableTypeInfo &paramTI,
                             Explosion &paramExplosion, bool isOutlined);
+
+  /// Whether \p type is a non-trivial C++ record that C++ can pass in
+  /// registers (e.g., a class with the trivial_abi attribute, or a small class
+  /// with a trivial copy constructor under the MSVC ABI).
+  ///
+  /// Swift lowers such a record as an address-only type, so it is indirect in
+  /// SIL. At a C call boundary, it is passed and returned according to the C
+  /// ABI of the record type itself.
+  bool isNonTrivialCxxRecordPassedInRegisters(SILType type);
+
+  /// Whether \p param of a C function type is a record that
+  /// \c isNonTrivialCxxRecordPassedInRegisters describes, passed by value
+  /// rather than by reference. The callee consumes such a parameter.
+  bool isCxxRecordParameterPassedByValue(SILParameterInfo param,
+                                         SILType paramType);
+
+  /// Bind the parameter \p foreignParamIndex of a C function implemented in
+  /// Swift, for which \c isCxxRecordParameterPassedByValue holds, to memory,
+  /// and return its address.
+  Address emitForeignCxxRecordParameterByValue(IRGenFunction &IGF,
+                                               Explosion &params,
+                                               ForeignFunctionInfo foreignInfo,
+                                               unsigned foreignParamIndex,
+                                               const FixedTypeInfo &paramTI);
+
+  /// Load a value of the C ABI type \p coercedTy from the first \p size bytes
+  /// at \p addr, like Clang's coerced loads.
+  llvm::Value *emitCoercedLoad(IRGenFunction &IGF, Address addr, Size size,
+                               llvm::Type *coercedTy);
+
+  /// Store \p value, of a C ABI type, into the first \p size bytes at \p addr,
+  /// like Clang's coerced stores.
+  void emitCoercedStore(IRGenFunction &IGF, llvm::Value *value, Address addr,
+                        Size size);
+
+  /// Returns the address and size of the part of the value at \p addr, of
+  /// size \p size, that the direct C ABI \p AI passes: the part that starts
+  /// at the direct offset of \p AI.
+  std::pair<Address, Size>
+  projectDirectOffset(IRGenFunction &IGF, const clang::CodeGen::ABIArgInfo &AI,
+                      Address addr, Size size);
 
   void emitClangExpandedParameter(IRGenFunction &IGF,
                                   Explosion &in, Explosion &out,
