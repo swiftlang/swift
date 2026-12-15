@@ -9,7 +9,9 @@
 
 //--- test.swift
 @c @implementation
-// expected-error@-1{{could not find imported function 'cb_opaque_mut' matching global function 'cb_opaque_mut'; make sure you import the module or header that declares it}}
+// expected-error@-1{{cannot lower safe-interop '@implementation' of global function 'cb_opaque_mut' to a C signature}} {{children:
+//   expected-note@#cb_opaque_mut{{no safe-interop signature can be derived from the declaration of 'cb_opaque_mut'}}
+// }}
 public func cb_opaque_mut(_ x: UnsafeRawBufferPointer) {}
 
 @c @implementation
@@ -19,7 +21,9 @@ public func cb_opaque_mut(_ x: UnsafeRawBufferPointer) {}
 public func cb_opaque_mut_compound(_ x: UnsafeRawBufferPointer, _ size: CInt, _ len: CInt) {}
 
 @c @implementation
-// expected-error@-1{{could not find imported function 'cbon_opaque_mut' matching global function 'cbon_opaque_mut'; make sure you import the module or header that declares it}}
+// expected-error@-1{{cannot lower safe-interop '@implementation' of global function 'cbon_opaque_mut' to a C signature}} {{children:
+//   expected-note@#cbon_opaque_mut{{no safe-interop signature can be derived from the declaration of 'cbon_opaque_mut'}}
+// }}
 public func cbon_opaque_mut(_ x: UnsafeRawBufferPointer) {}
 
 @c @implementation
@@ -43,7 +47,7 @@ public func cbon_opaque_mut_compound(_ x: UnsafeRawBufferPointer, _ size: CInt, 
 // `__sized_by` would turn these errors into accepted implementations.
 struct fwd_t;
 
-void cb_opaque_mut(struct fwd_t *__counted_by(len) x, int len);
+void cb_opaque_mut(struct fwd_t *__counted_by(len) x, int len); // #cb_opaque_mut
 void cb_opaque_mut_compound(struct fwd_t *__counted_by(size * len) x, int size, int len); // #cb_opaque_mut_compound
-void cbon_opaque_mut(struct fwd_t *__counted_by_or_null(len) x, int len);
+void cbon_opaque_mut(struct fwd_t *__counted_by_or_null(len) x, int len); // #cbon_opaque_mut
 void cbon_opaque_mut_compound(struct fwd_t *__counted_by_or_null(size * len) x, int size, int len); // #cbon_opaque_mut_compound
