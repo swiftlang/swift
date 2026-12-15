@@ -709,8 +709,10 @@ void DebugValueInst::killOperand(unsigned operandIdx, SILType operandType) {
   // refer to the project_box. Undef debug_values, however, should always
   // have the type of the variable.
   if (!operandType)
-    if (auto *abi = dyn_cast<AllocBoxInst>(operand))
+    if (auto *abi = dyn_cast<AllocBoxInst>(operand)) {
       origType = abi->getAddressType().getObjectType();
+      prependDeref(operandIdx);
+    }
 
   bool addressOnly = !origType.isLoadableOrOpaque(*getFunction());
 
@@ -2998,19 +3000,19 @@ UncheckedBitwiseCastInst::create(SILDebugLocation DebugLoc, SILValue Operand,
 }
 
 UnconditionalCheckedCastInst *UnconditionalCheckedCastInst::create(
-    SILDebugLocation DebugLoc, CheckedCastInstOptions options,
-    SILValue Operand, SILType DestLoweredTy,
-    CanType DestFormalTy, SILFunction &F,
-    ValueOwnershipKind forwardingOwnershipKind) {
+    SILDebugLocation DebugLoc, CheckedCastInstOptions options, SILValue Operand,
+    CanType SrcFormalTy, SILType DestLoweredTy, CanType DestFormalTy,
+    SILFunction &F, ValueOwnershipKind forwardingOwnershipKind) {
   SILModule &Mod = F.getModule();
   SmallVector<SILValue, 8> TypeDependentOperands;
-  collectTypeDependentOperands(TypeDependentOperands, F, DestFormalTy);
+  collectTypeDependentOperands(TypeDependentOperands, F, SrcFormalTy,
+                               DestFormalTy);
   unsigned size =
       totalSizeToAlloc<swift::Operand>(1 + TypeDependentOperands.size());
   void *Buffer = Mod.allocateInst(size, alignof(UnconditionalCheckedCastInst));
   return ::new (Buffer) UnconditionalCheckedCastInst(
-      DebugLoc, options, Operand, TypeDependentOperands, DestLoweredTy,
-      DestFormalTy, forwardingOwnershipKind,
+      DebugLoc, options, Operand, TypeDependentOperands, SrcFormalTy,
+      DestLoweredTy, DestFormalTy, forwardingOwnershipKind,
       doesCastPreserveOwnershipForTypes(Mod, Operand->getType().getASTType(),
                                         DestFormalTy));
 }

@@ -1393,8 +1393,5 @@ Added: _$ss4CellVMn
 Added: _$ss11MutableCellVMa
 Added: _$ss11MutableCellVMn
 
-// Removed: _createOffsetBasedKeyPath
-Removed: _$ss25_createOffsetBasedKeyPath4root5value6offsets03AnydE0CypXp_ypXpSitF
-
 // property descriptor for Swift.EnumeratedSequence.underestimatedCount : Swift.Int
 Added: _$ss18EnumeratedSequenceV19underestimatedCountSivpMV

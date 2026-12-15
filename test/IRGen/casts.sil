@@ -66,7 +66,7 @@ entry(%n : $Builtin.NativeObject):
 // CHECK:         call void @llvm.trap()
 sil @u_cast_to_class_existential : $@convention(thin) (@owned AnyObject) -> @owned CP {
 entry(%a : $AnyObject):
-  %p = unconditional_checked_cast %a : $AnyObject to CP
+  %p = unconditional_checked_cast AnyObject in %a : $AnyObject to CP
   return %p : $CP
 }
 
@@ -74,7 +74,7 @@ entry(%a : $AnyObject):
 // CHECK:         call { ptr, ptr } @dynamic_cast_existential_1_unconditional(ptr %0, ptr %0, {{.*}} @"$s5casts2CPMp"
 sil @u_cast_to_existential_metatype : $@convention(thin) (@owned @thick Any.Type) -> @owned @thick CP.Type {
 entry(%a : $@thick Any.Type):
-  %p = unconditional_checked_cast %a : $@thick Any.Type to @thick CP.Type
+  %p = unconditional_checked_cast @thick Any.Type in %a : $@thick Any.Type to @thick CP.Type
   return %p : $@thick CP.Type
 }
 
@@ -94,7 +94,7 @@ entry(%a : $@thick Any.Type):
 // CHECK:         call void @llvm.trap()
 sil @u_cast_to_class_existential_2 : $@convention(thin) (@owned AnyObject) -> @owned CP & CP2 {
 entry(%a : $AnyObject):
-  %p = unconditional_checked_cast %a : $AnyObject to CP & CP2
+  %p = unconditional_checked_cast AnyObject in %a : $AnyObject to CP & CP2
   return %p : $CP & CP2
 }
 
@@ -103,7 +103,7 @@ entry(%a : $AnyObject):
 // CHECK:         call { ptr, ptr, ptr } @dynamic_cast_existential_2_unconditional(ptr {{%.*}}, ptr {{%.*}}, {{.*}} @"$s5casts2CPMp"{{[^,]*}}, {{.*}} @"$s5casts3CP2Mp"
 sil @u_cast_to_class_existential_mixed : $@convention(thin) (@owned AnyObject) -> @owned CP & OP & CP2 {
 entry(%a : $AnyObject):
-  %p = unconditional_checked_cast %a : $AnyObject to CP & OP & CP2
+  %p = unconditional_checked_cast AnyObject in %a : $AnyObject to CP & OP & CP2
   return %p : $CP & OP & CP2
 }
 
@@ -114,7 +114,7 @@ entry(%a : $AnyObject):
 // CHECK:         insertvalue {{.*}} [[OBJPTR]]
 sil @u_cast_to_existential_metatype_mixed : $@convention(thin) (@owned @thick Any.Type) -> @owned @thick (CP & OP & CP2).Type {
 entry(%a : $@thick Any.Type):
-  %p = unconditional_checked_cast %a : $@thick Any.Type to @thick (CP & OP & CP2).Type
+  %p = unconditional_checked_cast @thick Any.Type in %a : $@thick Any.Type to @thick (CP & OP & CP2).Type
   return %p : $@thick (CP & OP & CP2).Type
 }
 
@@ -129,7 +129,7 @@ entry(%a : $@thick Any.Type):
 // CHECK-NEXT:    call void @llvm.trap()
 sil @unconditional_fast_class_cast : $@convention(thin) (@owned A) -> @owned F {
 entry(%0 : $A):
-  %1 = unconditional_checked_cast %0 to F
+  %1 = unconditional_checked_cast A in %0 to F
   return %1
 }
 
@@ -150,7 +150,7 @@ entry(%0 : $A):
 // CHECK-NEXT:    call void @llvm.trap()
 sil @unconditional_optional_fast_class_cast : $@convention(thin) (@owned Optional<A>) -> @owned F {
 entry(%0 : $Optional<A>):
-  %1 = unconditional_checked_cast %0 to F
+  %1 = unconditional_checked_cast Optional<A> in %0 to F
   return %1
 }
 
@@ -374,7 +374,7 @@ entry(%x : $OB):
 // CHECK:         @swift_dynamicCastClassUnconditional
 sil @checked_object_to_object_casts : $@convention(thin) (A) -> B {
 entry(%a : $A):
-  %b = unconditional_checked_cast %a : $A to B
+  %b = unconditional_checked_cast A in %a : $A to B
   return %b : $B
 }
 
@@ -382,7 +382,7 @@ entry(%a : $A):
 // CHECK:         @swift_dynamicCastClassUnconditional
 sil @checked_objc_object_to_object_casts : $@convention(thin) (OA) -> OB {
 entry(%a : $OA):
-  %b = unconditional_checked_cast %a : $OA to OB
+  %b = unconditional_checked_cast OA in %a : $OA to OB
   return %b : $OB
 }
 

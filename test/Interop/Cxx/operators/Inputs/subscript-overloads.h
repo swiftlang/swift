@@ -101,3 +101,8 @@ struct TemplatedTakingInt {
     // This template doesn't instantiate unless I is int. Bogus but valid.
     template<typename I> I &operator[](int x) { return data[x]; }
 };
+
+/// Shadowed by a Swift subscript with the same signature.
+struct ConstRefIndex {
+    unsigned operator[](const Num &n) const { return n.val; }
+};

@@ -2191,6 +2191,94 @@ bb0(%0 : @owned $RC):
   return %self
 }
 
+// Stores to weak and unowned reference storage.
+
+sil @getOptK : $@convention(thin) () -> @owned Optional<K>
+
+// CHECK-LABEL: sil [ossa] @weak_var_init_then_assign :
+// CHECK:          [[ROOT:%.*]] = mark_uninitialized [var]
+// CHECK:          store_weak {{%.*}} to [init] [[ROOT]]
+// CHECK:          store_weak {{%.*}} to [[ROOT]]
+// CHECK-NEXT:     destroy_value
+// CHECK-NEXT:     destroy_addr [[ROOT]]
+// CHECK:       } // end sil function
+sil [ossa] [unresolved] @weak_var_init_then_assign : $@convention(thin) () -> () {
+bb0:
+  %0 = alloc_stack [lexical] [var_decl] $@sil_weak Optional<K>, var, name "w"
+  %root = mark_uninitialized [var] %0
+  specify_test "lifetime_resolution_resolve %0"
+  %getOptK = function_ref @getOptK : $@convention(thin) () -> @owned Optional<K>
+  %v1 = apply %getOptK() : $@convention(thin) () -> @owned Optional<K>
+  store_weak %v1 to %root : $*@sil_weak Optional<K>
+  destroy_value %v1
+  %v2 = apply %getOptK() : $@convention(thin) () -> @owned Optional<K>
+  store_weak %v2 to %root : $*@sil_weak Optional<K>
+  destroy_value %v2
+  destroy_addr %root
+  dealloc_stack %0
+  %t = tuple ()
+  return %t
+}
+
+// A store to conditionally initialized weak storage destroys it first, if initialized.
+// CHECK-LABEL: sil [ossa] @weak_var_conditional_init :
+// CHECK:          [[ROOT:%.*]] = mark_uninitialized [var]
+// CHECK:          store_weak {{%.*}} to [init] [[ROOT]]
+// CHECK:        bb3:
+// CHECK:          cond_br {{%.*}}, [[YES:bb[0-9]+]], {{bb[0-9]+}}
+// CHECK:        [[YES]]:
+// CHECK-NEXT:     destroy_addr [[ROOT]]
+// CHECK:          store_weak {{%.*}} to [init] [[ROOT]]
+// CHECK:       } // end sil function
+sil [ossa] [unresolved] @weak_var_conditional_init : $@convention(thin) () -> () {
+bb0:
+  %0 = alloc_stack [lexical] [var_decl] $@sil_weak Optional<K>, var, name "w"
+  %root = mark_uninitialized [var] %0
+  specify_test "lifetime_resolution_resolve %0"
+  %getOptK = function_ref @getOptK : $@convention(thin) () -> @owned Optional<K>
+  cond_br undef, bb1, bb2
+bb1:
+  %v1 = apply %getOptK() : $@convention(thin) () -> @owned Optional<K>
+  store_weak %v1 to %root : $*@sil_weak Optional<K>
+  destroy_value %v1
+  br bb3
+bb2:
+  br bb3
+bb3:
+  %v2 = apply %getOptK() : $@convention(thin) () -> @owned Optional<K>
+  store_weak %v2 to %root : $*@sil_weak Optional<K>
+  destroy_value %v2
+  destroy_addr %root
+  dealloc_stack %0
+  %t = tuple ()
+  return %t
+}
+
+protocol P: AnyObject {}
+final class PK: P {}
+
+class UC {
+  unowned(safe) let u: any P
+  init()
+}
+
+// CHECK-LABEL: sil [ossa] @rootself_unowned_field :
+// CHECK:          [[U:%.*]] = ref_element_addr [immutable] {{.*}} #UC.u
+// CHECK-NEXT:     store_unowned {{%.*}} to [init] [[U]]
+// CHECK:       } // end sil function
+sil [ossa] [unresolved] @rootself_unowned_field : $@convention(method) (@owned PK, @owned UC) -> @owned UC {
+bb0(%0 : @owned $PK, %1 : @owned $UC):
+  %self = mark_uninitialized [rootself] %1
+  specify_test "lifetime_resolution_resolve %1"
+  %e = init_existential_ref %0 : $PK : $PK, $any P
+  %b = begin_borrow %self
+  %u = ref_element_addr [immutable] %b, #UC.u
+  store_unowned %e to %u : $*@sil_unowned any P
+  end_borrow %b
+  destroy_value %e
+  return %self
+}
+
 class DBase {
   init()
 }

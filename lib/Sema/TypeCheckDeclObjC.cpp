@@ -3329,6 +3329,35 @@ void TypeChecker::checkObjCImplementation(Decl *D) {
                     evaluator::SideEffect());
 }
 
+void TypeChecker::inferCxxImplementationAddressability(
+    AbstractFunctionDecl *fn) {
+  if (!fn->getAttrs().hasAttribute<CxxDeclAttr>())
+    return;
+  const auto *interface =
+      dyn_cast_or_null<AbstractFunctionDecl>(fn->getImplementedObjCDecl());
+  if (!interface)
+    return;
+  auto &ctx = fn->getASTContext();
+  // A virtual method of a foreign reference type imports as a thunk.
+  if (const auto *thunk = dyn_cast<FuncDecl>(interface))
+    if (const auto *original =
+            ctx.getClangModuleLoader()->getOriginalForVirtualThunk(thunk))
+      interface = original;
+
+  if (interface->getAttrs().hasAttribute<AddressableSelfAttr>() &&
+      !fn->getAttrs().hasAttribute<AddressableSelfAttr>()) {
+    fn->addAttribute(new (ctx) AddressableSelfAttr(/*implicit=*/true));
+    if (auto *self = fn->getImplicitSelfDecl())
+      self->setAddressable();
+  }
+
+  auto *params = fn->getParameters();
+  const auto *interfaceParams = interface->getParameters();
+  for (unsigned i : range(std::min(params->size(), interfaceParams->size())))
+    if (interfaceParams->get(i)->isAddressable())
+      params->get(i)->setAddressable();
+}
+
 static std::optional<Located<StaticSpellingKind>>
 getLocatedStaticSpelling(ValueDecl *VD) {
   using Ret = std::optional<Located<StaticSpellingKind>>;
@@ -4527,13 +4556,35 @@ private:
     }
 
     // An lvalue reference parameter is implemented by an `inout` or a
-    // `borrowing` parameter. C++ callers may pass aliasing references, which
-    // such parameters let the optimizer assume away, so the implementation
-    // must be marked `@unsafe`. A reference to a foreign reference type is
-    // exempt: the parameter carries the object, not the reference.
+    // `borrowing` parameter, and the `this` of a method of a C++ value type
+    // by `self`. The optimizer assumes nothing else accesses them during the
+    // call, but C++ code may, e.g. through an aliasing reference or from a
+    // callback, so the implementation must be marked `@unsafe`. Foreign
+    // reference types are exempt: the parameter or `self` is the object
+    // itself.
     if (cand->getExplicitSafety() != ExplicitSafety::Unsafe) {
-      auto *loader = cand->getASTContext().getClangModuleLoader();
       bool diagnosed = false;
+      auto diagnoseMissingUnsafe = [&] {
+        if (diagnosed)
+          return;
+        diagnose(cand, diag::cxx_references_require_unsafe, cand, cxxName)
+            .fixItInsert(cand->getAttributeInsertionLoc(/*forModifier=*/false),
+                         "@unsafe ");
+        diagnosed = true;
+      };
+
+      const auto *method = dyn_cast<clang::CXXMethodDecl>(clangFD);
+      if (method && method->isInstance() &&
+          !isa<clang::CXXConstructorDecl>(method) && cand->isInstanceMember() &&
+          !cand->getDeclContext()
+               ->getSelfInterfaceType()
+               ->isForeignReferenceType()) {
+        diagnoseMissingUnsafe();
+        const auto *fn = dyn_cast<FuncDecl>(cand);
+        diagnose(cand, diag::cxx_self_aliasing, fn && fn->isMutating());
+      }
+
+      auto *loader = cand->getASTContext().getClangModuleLoader();
       for (unsigned i = 0, n = clangFD->getNumParams(); i != n; ++i) {
         const auto *clangParam = clangFD->getParamDecl(i);
         const auto *refType =
@@ -4545,13 +4596,7 @@ private:
             param->getInterfaceType()->isForeignReferenceType())
           continue;
 
-        if (!diagnosed) {
-          diagnose(cand, diag::cxx_references_require_unsafe, cand, cxxName)
-              .fixItInsert(
-                  cand->getAttributeInsertionLoc(/*forModifier=*/false),
-                  "@unsafe ");
-          diagnosed = true;
-        }
+        diagnoseMissingUnsafe();
         diagnose(param, diag::cxx_reference_param_aliasing, param,
                  param->isInOut());
         diagnose(loader->importSourceLocation(clangParam->getLocation()),
@@ -4561,6 +4606,7 @@ private:
                 loader->importSourceLocation(clangParam->getBeginLoc()),
                 loader->importSourceLocation(clangParam->getEndLoc())));
       }
+
       if (diagnosed)
         return true;
     }
@@ -4651,6 +4697,47 @@ private:
     return true;
   }
 
+  /// Reject a `@c`, `@_cdecl` or `@objc` implementation of a function with
+  /// C++ language linkage, which only `@cxx` can implement. Returns true if an
+  /// error was diagnosed.
+  bool diagnoseCxxFunctionWithoutCxxAttr(ValueDecl *req, ValueDecl *cand) {
+    const auto *clangFD =
+        dyn_cast_or_null<clang::FunctionDecl>(req->getClangDecl());
+    if (!clangFD ||
+        clangFD->getLanguageLinkage() != clang::CXXLanguageLinkage ||
+        cand->getAttrs().hasAttribute<CxxDeclAttr>(/*AllowInvalid=*/true))
+      return false;
+
+    // In an extension of a C++ type or namespace the attribute itself is
+    // already an error.
+    if (!cand->getDeclContext()->isModuleScopeContext())
+      return false;
+
+    const DeclAttribute *langAttr =
+        cand->getAttrs().getAttribute<CDeclAttr>(/*AllowInvalid=*/true);
+    if (!langAttr)
+      langAttr = cand->getAttrs().getAttribute<ObjCAttr>(/*AllowInvalid=*/true);
+    if (!langAttr)
+      return false;
+
+    StringRef cxxName = req->getCDeclName();
+    {
+      auto diag = diagnose(cand, diag::cxx_func_requires_cxx_attr, cand,
+                           langAttr, cxxName);
+      // `@_cdecl` names the function with a string literal, which `@cxx`
+      // does not take.
+      bool isUnderscored =
+          isa<CDeclAttr>(langAttr) && cast<CDeclAttr>(langAttr)->Underscored;
+      if (cand->getASTContext().LangOpts.hasFeature(
+              Feature::CxxImplementation) &&
+          !isUnderscored && !langAttr->isImplicit() &&
+          langAttr->getLocation().isValid())
+        diag.fixItReplace(SourceRange(langAttr->getLocation()), "cxx");
+    }
+    diagnose(req, diag::cxx_func_cxx_linkage_here, cxxName, langAttr);
+    return true;
+  }
+
   void diagnoseOutcome(MatchOutcome outcome, ValueDecl *req, ValueDecl *cand,
                        ObjCSelector explicitObjCName) {
     // If the candidate was invalid, we've already diagnosed the likely cause of
@@ -4659,6 +4746,11 @@ private:
       hasDiagnosed = true;
       return;
     }
+
+    // Whether the signatures match does not matter for a function the
+    // attribute cannot implement.
+    if (diagnoseCxxFunctionWithoutCxxAttr(req, cand))
+      return;
 
     // `@c @implementation` originals intentionally have a different
     // signature from the C header declaration (safe Swift types vs. unsafe C

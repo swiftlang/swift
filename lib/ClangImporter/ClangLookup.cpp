@@ -367,6 +367,113 @@ void importer::forEachCXXNamespaceMember(
   }
 }
 
+void ClangImporter::Implementation::defineConstructorIfNeeded(
+    const clang::CXXConstructorDecl *ctor) {
+  if (ctor->isDeleted() || ctor->isInvalidDecl())
+    return;
+  auto *mutableCtor = const_cast<clang::CXXConstructorDecl *>(ctor);
+  // Note: we check doesThisDeclarationHaveABody() here because that's what
+  // DefineImplicitDefaultConstructor() checks.
+  if (ctor->isDefaultConstructor() && ctor->isDefaulted() &&
+      !ctor->doesThisDeclarationHaveABody()) {
+    getClangSema().DefineImplicitDefaultConstructor(ctor->getLocation(),
+                                                    mutableCtor);
+  } else if (ctor->isInheritingConstructor() && !ctor->isDefined()) {
+    getClangSema().DefineInheritingConstructor(
+        ctor->getInheritedConstructor().getShadowDecl()->getLocation(),
+        mutableCtor);
+  }
+}
+
+void ClangImporter::Implementation::declareImplicitConstructors(
+    const clang::CXXRecordDecl *record) {
+  // LLDB can import C++ records without C++ interop (e.g., from DWARF), where
+  // declaring their members can crash Clang's Sema.
+  if (!SwiftContext.LangOpts.EnableCXXInterop)
+    return;
+
+  record = record->getDefinition();
+  if (!record)
+    return;
+
+  bool needsDefaultCtor = record->needsImplicitDefaultConstructor(),
+       hasInheritedCtors = record->hasInheritedConstructor();
+  if (!needsDefaultCtor && !hasInheritedCtors)
+    return;
+
+  if (!importer::canDeclareSpecialMembers(record))
+    return;
+
+  if (needsDefaultCtor) {
+    getClangSema().DeclareImplicitDefaultConstructor(
+        const_cast<clang::CXXRecordDecl *>(record));
+  }
+
+  if (hasInheritedCtors) {
+    llvm::SmallVector<clang::ConstructorUsingShadowDecl *, 4> shadows;
+    for (auto *member : record->decls()) {
+      auto *shadow = dyn_cast<clang::ConstructorUsingShadowDecl>(member);
+      if (!shadow)
+        continue;
+      auto *tgt = dyn_cast<clang::CXXConstructorDecl>(shadow->getTargetDecl());
+      if (tgt && !tgt->isDeleted() && !tgt->isCopyConstructor() &&
+          !tgt->isMoveConstructor()) {
+        shadows.push_back(shadow);
+      }
+    }
+
+    for (auto *shadow : shadows) {
+      // Declares the inherited constructor, or returns the existing one.
+      (void)getClangSema().findInheritingConstructor(
+          shadow->getLocation(),
+          cast<clang::CXXConstructorDecl>(shadow->getTargetDecl()), shadow);
+    }
+  }
+}
+
+/// Look up the static member functions of \a cxxRecordDecl, a foreign reference
+/// type, that are imported as its initializers, adding them to \a collector.
+///
+/// An FRT's C++ constructors are not imported as initializers directly (though
+/// its initializers are static factories synthesized from them).
+static void
+lookupUserProvidedFRTFactories(ClangImporter::Implementation &Impl,
+                               const clang::CXXRecordDecl *cxxRecordDecl,
+                               bool skipIfNonPublic,
+                               CollectLookupResults &collector) {
+  for (const auto *member : cxxRecordDecl->decls()) {
+    if (isa<clang::FriendDecl>(member))
+      // SWIFT_NAME("init(...)") on a friend function is not supported
+      continue;
+
+    const auto *asWritten = member;
+    // Look through member function template at the underlying function decl
+    if (const auto *ftd = dyn_cast<clang::FunctionTemplateDecl>(member))
+      asWritten = ftd->getTemplatedDecl();
+
+    const auto *method = dyn_cast<clang::CXXMethodDecl>(asWritten);
+    if (!method || !method->isStatic())
+      continue;
+
+    auto nonPublic = method->getAccess() == clang::AS_private ||
+                     method->getAccess() == clang::AS_protected;
+    if (skipIfNonPublic && nonPublic)
+      continue;
+
+    if (method->isInvalidDecl())
+      continue;
+
+    // Check that this member really is imported as an initializer
+    auto importedName = Impl.importFullName(method, Impl.CurrentVersion);
+    if (!importedName.getDeclName().getBaseName().isConstructor())
+      continue;
+
+    if (auto *imported = cast_or_null<ValueDecl>(Impl.importDecl(
+            cast<clang::NamedDecl>(member), Impl.CurrentVersion)))
+      collector.add(imported);
+  }
+}
+
 /// Look up the initializers of \a recordDecl, i.e., the members that are
 /// imported under the base name 'init', including constructors of value types
 /// and static factory functions of foreign reference types.
@@ -392,7 +499,15 @@ lookupClangConstructors(ClangImporter::Implementation &Impl,
   if (!cxxRecordDecl)
     return result;
 
-  bool isForeignReference = isa<ClassDecl>(recordDecl);
+  if (auto *classDecl = dyn_cast<ClassDecl>(recordDecl)) {
+    lookupUserProvidedFRTFactories(Impl, cxxRecordDecl, skipIfNonPublic,
+                                   collector);
+    for (auto *factory : Impl.lookupAndImportSynthesizedFactories(classDecl))
+      collector.add(factory);
+    return result;
+  }
+
+  Impl.declareImplicitConstructors(cxxRecordDecl);
 
   for (const auto *member : cxxRecordDecl->decls()) {
     if (isa<clang::FriendDecl>(member))
@@ -411,10 +526,6 @@ lookupClangConstructors(ClangImporter::Implementation &Impl,
       continue;
 
     if (auto *ctor = dyn_cast<clang::CXXConstructorDecl>(method)) {
-      if (isForeignReference)
-        // An FRT's C++ constructors are not imported as initializers directly
-        // (though its initializers are static factories synthesized from them).
-        continue;
       if (ctor->isCopyOrMoveConstructor())
         // Copy and move constructors are reflected in the value witness table
         // rather than imported as initializers
@@ -433,26 +544,13 @@ lookupClangConstructors(ClangImporter::Implementation &Impl,
     if (skipIfNonPublic && nonPublic)
       continue;
 
-    if (auto *ctor = dyn_cast<clang::CXXConstructorDecl>(method);
-        ctor && ctor->isDefaultConstructor() && ctor->isDefaulted() &&
-        !ctor->isDeleted() && !ctor->isInvalidDecl() &&
-        !ctor->doesThisDeclarationHaveABody()) {
-      // Note: we check doesThisDeclarationHaveABody() here because that's what
-      // DefineImplicitDefaultConstructor() checks.
-      Impl.getClangSema().DefineImplicitDefaultConstructor(
-          {}, const_cast<clang::CXXConstructorDecl *>(ctor));
-      if (ctor->isInvalidDecl())
-        continue;
-    }
+    if (method->isInvalidDecl())
+      continue;
 
     if (auto *imported = cast_or_null<ValueDecl>(Impl.importDecl(
             cast<clang::NamedDecl>(member), Impl.CurrentVersion)))
       collector.add(imported);
   }
-
-  if (auto *classDecl = dyn_cast<ClassDecl>(recordDecl))
-    for (auto *factory : Impl.lookupAndImportSynthesizedFactories(classDecl))
-      collector.add(factory);
 
   return result;
 }
@@ -472,6 +570,8 @@ getFRTFactoryCandidates(ClangImporter::Implementation &Impl,
                         const clang::CXXRecordDecl *record) {
   if (!record->isCompleteDefinition() || record->isAbstract())
     return {};
+
+  Impl.declareImplicitConstructors(record);
 
   SmallVector<clang::CXXConstructorDecl *, 4> candidates;
   for (auto *ctor : record->ctors())
@@ -615,6 +715,9 @@ createFRTFactoryDecl(ClangImporter::Implementation &Impl,
 static bool buildFRTFactoryBody(ClangImporter::Implementation &Impl,
                                 clang::CXXMethodDecl *factory,
                                 clang::CXXConstructorDecl *ctor) {
+  if (ctor->isInvalidDecl())
+    return false;
+
   clang::ASTContext &clangCtx = factory->getASTContext();
   clang::Sema &S = Impl.getClangSema();
   const clang::CXXRecordDecl *record = factory->getParent();
@@ -627,9 +730,10 @@ static bool buildFRTFactoryBody(ClangImporter::Implementation &Impl,
                                 ctorArgsToAdd))
     return false;
 
+  // Clang defines ctor here if needed, so pass a valid location for diagnostics
   clang::ExprResult ctorExpr = S.BuildCXXConstructExpr(
-      clang::SourceLocation(), recordTy, ctor, /*Elidable=*/false,
-      ctorArgsToAdd, /*HadMultipleCandidates=*/false,
+      ctor->getLocation(), recordTy, ctor, /*Elidable=*/false, ctorArgsToAdd,
+      /*HadMultipleCandidates=*/false,
       /*IsListInitialization=*/false, /*IsStdInitListInitialization=*/false,
       /*RequiresZeroInit=*/false, clang::CXXConstructionKind::Complete,
       clang::SourceRange());

@@ -42,18 +42,18 @@ public func takesPolymorphic(_ p: Polymorphic) -> Int32 { return p.value + p.tag
 
 extension Box {
   // int Box::take(Tracked t) const;
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public func take(_ t: Tracked) -> Int32 { return base + t.value }
 
   // int Box::add(Tracked t);
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public mutating func add(_ t: Tracked) -> Int32 {
     base += t.value
     return base
   }
 
   // Tracked Box::produce() const;
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public func produce() -> Tracked { return Tracked(base) }
 
   // static Tracked Box::wrap(int v);

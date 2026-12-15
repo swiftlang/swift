@@ -335,13 +335,19 @@ struct ResolvableRoot {
       startsInitialized = false
       mode = .storage
 
-      // Treat any lifetime ends or copies of the box itself as extra uses.
+      // Treat any lifetime ending instructions that assume the box is fully initialized as extra uses.
+      // TODO: We could drop this and handle destroys of partially initialized boxes, if there is no copy of the box.
       let box: Value = markUninitialized ?? storage
-      // A `dealloc_box` frees a box whose contents are uninitialized, so it demands nothing.
-      for end in box.uses.endingLifetime where !(end.instruction is DeallocBoxInst) {
-        extraUses.append(.boxLifetimeEnd(end.instruction))
+      for end in box.uses.endingLifetime {
+        switch end.instruction {
+        case is DeallocBoxInst:
+          continue
+        case let destroy as DestroyValueInst where destroy.isDeadEnd:
+          continue
+        default:
+          extraUses.append(.boxLifetimeEnd(end.instruction))
+        }
       }
-      // TODO: add copies of the box too
 
     case let arg as FunctionArgument where arg.type.isBox && arg.ownership == .guaranteed:
       // A box captured by a closure, whose contents may be consumed only if reinitialized before the function exits.

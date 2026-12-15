@@ -16,9 +16,6 @@
 // UNSUPPORTED: back_deployment_runtime
 // UNSUPPORTED: freestanding
 
-// FIXME(distributed): Distributed actors currently have some issues on windows rdar://82593574
-// UNSUPPORTED: OS=windows-msvc
-
 import StdlibUnittest
 import Distributed
 import FakeDistributedActorSystems

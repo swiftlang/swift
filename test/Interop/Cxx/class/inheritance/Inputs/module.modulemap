@@ -64,3 +64,8 @@ module AbstractClassValueType {
   header "abstract-class-value-type.h"
   requires cplusplus
 }
+
+module InheritedInvalidStaticMember {
+  header "inherited-invalid-static-member.h"
+  requires cplusplus
+}

@@ -277,6 +277,11 @@ SwiftInt SILFunctionType_getNumPackResults(BridgedCanType funcTy) {
     ->getNumPackResults();
 }
 
+SwiftInt SILFunctionType_getNumDirectFormalResults(BridgedCanType funcTy) {
+  return funcTy.unbridged()->castTo<swift::SILFunctionType>()
+    ->getNumDirectFormalResults();
+}
+
 OptionalBridgedResultInfo SILFunctionType_getErrorResult(BridgedCanType funcTy) {
   auto fnTy = funcTy.unbridged()->castTo<swift::SILFunctionType>();
   auto resultInfo = fnTy->getOptionalErrorResult();
@@ -2114,6 +2119,24 @@ void BridgedInstruction::TupleAddrConstructorInst_setIsInitializationOfDest(bool
       isInitializationOfDest ? swift::IsInitialization : swift::IsNotInitialization);
 }
 
+bool BridgedInstruction::StoreWeakInst_isInitializationOfDest() const {
+  return getAs<swift::StoreWeakInst>()->isInitializationOfDest();
+}
+
+void BridgedInstruction::StoreWeakInst_setIsInitializationOfDest(bool isInitializationOfDest) const {
+  getAs<swift::StoreWeakInst>()->setIsInitializationOfDest(
+      isInitializationOfDest ? swift::IsInitialization : swift::IsNotInitialization);
+}
+
+bool BridgedInstruction::StoreUnownedInst_isInitializationOfDest() const {
+  return getAs<swift::StoreUnownedInst>()->isInitializationOfDest();
+}
+
+void BridgedInstruction::StoreUnownedInst_setIsInitializationOfDest(bool isInitializationOfDest) const {
+  getAs<swift::StoreUnownedInst>()->setIsInitializationOfDest(
+      isInitializationOfDest ? swift::IsInitialization : swift::IsNotInitialization);
+}
+
 bool BridgedInstruction::DeallocBoxInst_isDeadEnd() const {
   return getAs<swift::DeallocBoxInst>()->isDeadEnd();
 }
@@ -2452,6 +2475,21 @@ void BridgedSILDebugVariable::clearType() {
 
 void BridgedSILDebugVariable::clearDIExpr() {
   reinterpret_cast<swift::SILDebugVariable *>(&storage)->DIExpr = {};
+}
+
+/// Strip values from the debug variable which are not used for equality: its type and deref.
+inline swift::SILDebugVariable getVariableIdentity(swift::SILDebugVariable var) {
+  var.Type = {};
+  var.DIExpr = var.DIExpr.getFragmentPart();
+  return var;
+}
+
+bool BridgedSILDebugVariable::isSameVariable(const BridgedSILDebugVariable &other) const {
+  return getVariableIdentity(unbridge()) == getVariableIdentity(other.unbridge());
+}
+
+SwiftInt BridgedSILDebugVariable::getVariableHash() const {
+  return (SwiftInt)hash_value(getVariableIdentity(unbridge()));
 }
 
 OptionalBridgedDeclObj BridgedInstruction::DebugValue_getDecl() const {

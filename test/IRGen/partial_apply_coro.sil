@@ -1644,7 +1644,7 @@ sil public_external @receive_closure2 : $@yield_once @convention(thin) <C where 
 //
 sil @parametric_casting_closure : $@yield_once @convention(thin) <C where C : Base> (@guaranteed Base) -> (@owned C, @yields C) {
 bb0(%0 : $Base):
-  %1 = unconditional_checked_cast %0 : $Base to C
+  %1 = unconditional_checked_cast Base in %0 : $Base to C
   yield (%1 : $C), resume bb1, unwind bb2
 
 bb1:

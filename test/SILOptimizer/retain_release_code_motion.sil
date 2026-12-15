@@ -777,7 +777,7 @@ bb4:
 sil @unconditional_metatype_cast : $@convention(thin) () -> AnyObject {
 bb0:
   %0 = metatype $@thick Int.Type
-  %6 = unconditional_checked_cast %0 : $@thick Int.Type to AnyObject
+  %6 = unconditional_checked_cast @thick Int.Type in %0 : $@thick Int.Type to AnyObject
   strong_retain %6 : $AnyObject
   %9 = alloc_stack $AnyObject
   store %6 to %9 : $*AnyObject
@@ -1139,7 +1139,7 @@ sil @dont_hoist_release_accross_cast : $@convention(thin) (B, B) -> () {
 bb0(%0 : $B, %1: $B):
   strong_retain %0: $B
   apply undef() : $@convention(thin) () -> ()
-  %3 = unconditional_checked_cast %0 : $B to Builtin.NativeObject
+  %3 = unconditional_checked_cast B in %0 : $B to Builtin.NativeObject
   strong_release %0: $B
   %5 = tuple()
   return %5 : $()

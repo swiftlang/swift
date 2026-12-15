@@ -1,0 +1,315 @@
+// RUN: %target-sil-opt -enable-sil-verify-all -definite-init -raw-sil-inst-lowering %s | %FileCheck %s
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -definite-init -raw-sil-inst-lowering %s | %FileCheck %s
+
+// Lowering of `assign_or_init` for an init accessor with `accesses` and no
+// `initializes`: each accessed property is passed as an `@inout` field
+// address, projected from `self` inside its access (or borrow) scope.
+// The CHECK lines hold in both modes.
+
+// CHECK-LABEL: sil hidden {{.*}}@$s21init_accessors_opaque12AccessesOnlyV1vACSi_tcfC :
+// CHECK-NOT:     assign_or_init
+// The access that stores `self.x = 0` comes first.
+// CHECK:         end_access
+// CHECK:         [[SELF:%.*]] = begin_access [modify]
+// CHECK:         [[INIT:%.*]] = function_ref @$s21init_accessors_opaque12AccessesOnlyV1pSivi :
+// CHECK:         [[INIT_PA:%.*]] = partial_apply [callee_guaranteed] [on_stack] [[INIT]](
+// CHECK:         [[X:%.*]] = struct_element_addr [[SELF]], #AccessesOnly.x
+// CHECK-NEXT:    apply [[INIT_PA]](%0, [[X]])
+// CHECK-NEXT:    end_access [[SELF]]
+// CHECK-NOT:     assign_or_init
+// CHECK-LABEL: } // end sil function '$s21init_accessors_opaque12AccessesOnlyV1vACSi_tcfC'
+
+// CHECK-LABEL: sil hidden {{.*}}@$s21init_accessors_opaque17AccessesOnlyClassC1vACSi_tcfc :
+// CHECK-NOT:     assign_or_init
+// CHECK:         [[INIT:%.*]] = function_ref @$s21init_accessors_opaque17AccessesOnlyClassC1pSivi :
+// CHECK:         [[INIT_PA:%.*]] = partial_apply [callee_guaranteed] [on_stack] [[INIT]](
+// CHECK:         [[X:%.*]] = ref_element_addr [[SELF:%.*]], #AccessesOnlyClass.x
+// CHECK-NEXT:    apply [[INIT_PA]](%0, [[X]])
+// CHECK:         end_borrow [[SELF]]
+// CHECK-NOT:     assign_or_init
+// CHECK-LABEL: } // end sil function '$s21init_accessors_opaque17AccessesOnlyClassC1vACSi_tcfc'
+
+sil_stage raw
+
+import Builtin
+import Swift
+import SwiftShims
+
+struct AccessesOnly {
+  @_hasStorage var x: Int { get set }
+  var p: Int {
+    @storageRestrictions(accesses: x) init
+    get
+    set
+  }
+  init(v: Int)
+}
+
+final class AccessesOnlyClass {
+  @_hasStorage final var x: Int { get set }
+  final var p: Int {
+    @storageRestrictions(accesses: x) init
+    get
+    set
+  }
+  init(v: Int)
+  deinit
+}
+
+// main
+sil [ossa] @main : $@convention(c) (Int32, UnsafeMutablePointer<Optional<UnsafeMutablePointer<Int8>>>) -> Int32 {
+bb0(%0 : $Int32, %1 : $UnsafeMutablePointer<Optional<UnsafeMutablePointer<Int8>>>):
+  %2 = integer_literal $Builtin.Int32, 0
+  %3 = struct $Int32 (%2)
+  return %3
+} // end sil function 'main'
+
+// AccessesOnly.x.getter
+sil hidden [transparent] [ossa] @$s21init_accessors_opaque12AccessesOnlyV1xSivg : $@convention(method) (AccessesOnly) -> Int {
+bb0(%0 : $AccessesOnly):
+  debug_value %0, let, name "self", argno 1
+  %2 = struct_extract %0, #AccessesOnly.x
+  end_formal_scope %0
+  return %2
+} // end sil function '$s21init_accessors_opaque12AccessesOnlyV1xSivg'
+
+// AccessesOnly.x.setter
+sil hidden [transparent] [ossa] @$s21init_accessors_opaque12AccessesOnlyV1xSivs : $@convention(method) (Int, @inout AccessesOnly) -> () {
+bb0(%0 : $Int, %1 : $*AccessesOnly):
+  debug_value %0, let, name "value", argno 1
+  debug_value %1, var, name "self", argno 2, expr op_deref
+  %4 = begin_access [modify] [unknown] %1
+  %5 = struct_element_addr %4, #AccessesOnly.x
+  assign %0 to %5
+  end_access %4
+  end_formal_scope %1
+  end_formal_scope %0
+  %10 = tuple ()
+  return %10
+} // end sil function '$s21init_accessors_opaque12AccessesOnlyV1xSivs'
+
+// AccessesOnly.p.init
+sil hidden [ossa] @$s21init_accessors_opaque12AccessesOnlyV1pSivi : $@convention(thin) (Int, @inout Int, @thin AccessesOnly.Type) -> () {
+bb0(%0 : $Int, %1 : $*Int, %2 : $@thin AccessesOnly.Type):
+  debug_value %0, let, name "newValue", argno 1
+  %4 = begin_access [modify] [unknown] %1
+  assign %0 to %4
+  end_access %4
+  end_formal_scope %0
+  %8 = tuple ()
+  return %8
+} // end sil function '$s21init_accessors_opaque12AccessesOnlyV1pSivi'
+
+// AccessesOnly.p.getter
+sil hidden [ossa] @$s21init_accessors_opaque12AccessesOnlyV1pSivg : $@convention(method) (AccessesOnly) -> Int {
+bb0(%0 : $AccessesOnly):
+  debug_value %0, let, name "self", argno 1
+  %2 = struct_extract %0, #AccessesOnly.x
+  end_formal_scope %0
+  return %2
+} // end sil function '$s21init_accessors_opaque12AccessesOnlyV1pSivg'
+
+// AccessesOnly.p.setter
+sil hidden [ossa] @$s21init_accessors_opaque12AccessesOnlyV1pSivs : $@convention(method) (Int, @inout AccessesOnly) -> () {
+bb0(%0 : $Int, %1 : $*AccessesOnly):
+  debug_value %0, let, name "newValue", argno 1
+  debug_value %1, var, name "self", argno 2, expr op_deref
+  %4 = begin_access [modify] [unknown] %1
+  %5 = struct_element_addr %4, #AccessesOnly.x
+  assign %0 to %5
+  end_access %4
+  end_formal_scope %1
+  end_formal_scope %0
+  %10 = tuple ()
+  return %10
+} // end sil function '$s21init_accessors_opaque12AccessesOnlyV1pSivs'
+
+// AccessesOnly.init(v:)
+sil hidden [ossa] @$s21init_accessors_opaque12AccessesOnlyV1vACSi_tcfC : $@convention(method) (Int, @thin AccessesOnly.Type) -> AccessesOnly {
+bb0(%0 : $Int, %1 : $@thin AccessesOnly.Type):
+  %2 = alloc_box ${ var AccessesOnly }, var, name "self"
+  %3 = mark_uninitialized [rootself] %2
+  %4 = begin_borrow [var_decl] %3
+  %5 = project_box %4, 0
+  debug_value %0, let, name "v", argno 1
+  %7 = integer_literal $Builtin.IntLiteral, 0
+  %8 = metatype $@thin Int.Type
+  // function_ref Int.init(_builtinIntegerLiteral:)
+  %9 = function_ref @$sSi22_builtinIntegerLiteralSiBI_tcfC : $@convention(method) (Builtin.IntLiteral, @thin Int.Type) -> Int
+  %10 = apply %9(%7, %8) : $@convention(method) (Builtin.IntLiteral, @thin Int.Type) -> Int
+  %11 = begin_access [modify] [unknown] %5
+  %12 = struct_element_addr %11, #AccessesOnly.x
+  assign %10 to %12
+  end_access %11
+  %15 = begin_access [modify] [unknown] %5
+  // function_ref AccessesOnly.p.init
+  %16 = function_ref @$s21init_accessors_opaque12AccessesOnlyV1pSivi : $@convention(thin) (Int, @inout Int, @thin AccessesOnly.Type) -> ()
+  %17 = metatype $@thin AccessesOnly.Type
+  %18 = partial_apply [callee_guaranteed] [on_stack] %16(%17) : $@convention(thin) (Int, @inout Int, @thin AccessesOnly.Type) -> ()
+  // function_ref AccessesOnly.p.setter
+  %19 = function_ref @$s21init_accessors_opaque12AccessesOnlyV1pSivs : $@convention(method) (Int, @inout AccessesOnly) -> ()
+  %20 = partial_apply [callee_guaranteed] [on_stack] %19(%15) : $@convention(method) (Int, @inout AccessesOnly) -> ()
+  assign_or_init #AccessesOnly.p, self %15, value %0, init %18, set %20
+  end_access %15
+  destroy_value %20
+  destroy_value %18
+  %25 = load [trivial] %5
+  end_formal_scope %0
+  end_formal_scope %5
+  end_borrow %4
+  destroy_value %3
+  return %25
+} // end sil function '$s21init_accessors_opaque12AccessesOnlyV1vACSi_tcfC'
+
+// Int.init(_builtinIntegerLiteral:)
+sil [transparent] [serialized] @$sSi22_builtinIntegerLiteralSiBI_tcfC : $@convention(method) (Builtin.IntLiteral, @thin Int.Type) -> Int
+
+// AccessesOnlyClass.x.getter
+sil hidden [transparent] [ossa] @$s21init_accessors_opaque17AccessesOnlyClassC1xSivg : $@convention(method) (@guaranteed AccessesOnlyClass) -> Int {
+bb0(%0 : @guaranteed $AccessesOnlyClass):
+  debug_value %0, let, name "self", argno 1
+  %2 = ref_element_addr %0, #AccessesOnlyClass.x
+  %3 = begin_access [read] [dynamic] %2
+  %4 = load [trivial] %3
+  end_access %3
+  end_formal_scope %0
+  return %4
+} // end sil function '$s21init_accessors_opaque17AccessesOnlyClassC1xSivg'
+
+// AccessesOnlyClass.x.setter
+sil hidden [transparent] [ossa] @$s21init_accessors_opaque17AccessesOnlyClassC1xSivs : $@convention(method) (Int, @guaranteed AccessesOnlyClass) -> () {
+bb0(%0 : $Int, %1 : @guaranteed $AccessesOnlyClass):
+  debug_value %0, let, name "value", argno 1
+  debug_value %1, let, name "self", argno 2
+  %4 = ref_element_addr %1, #AccessesOnlyClass.x
+  %5 = begin_access [modify] [dynamic] %4
+  assign %0 to %5
+  end_access %5
+  end_formal_scope %1
+  end_formal_scope %0
+  %10 = tuple ()
+  return %10
+} // end sil function '$s21init_accessors_opaque17AccessesOnlyClassC1xSivs'
+
+// AccessesOnlyClass.p.init
+sil hidden [ossa] @$s21init_accessors_opaque17AccessesOnlyClassC1pSivi : $@convention(thin) (Int, @inout Int, @thick AccessesOnlyClass.Type) -> () {
+bb0(%0 : $Int, %1 : $*Int, %2 : $@thick AccessesOnlyClass.Type):
+  debug_value %0, let, name "newValue", argno 1
+  %4 = begin_access [modify] [unknown] %1
+  assign %0 to %4
+  end_access %4
+  end_formal_scope %0
+  %8 = tuple ()
+  return %8
+} // end sil function '$s21init_accessors_opaque17AccessesOnlyClassC1pSivi'
+
+// AccessesOnlyClass.p.getter
+sil hidden [ossa] @$s21init_accessors_opaque17AccessesOnlyClassC1pSivg : $@convention(method) (@guaranteed AccessesOnlyClass) -> Int {
+bb0(%0 : @guaranteed $AccessesOnlyClass):
+  debug_value %0, let, name "self", argno 1
+  %2 = ref_element_addr %0, #AccessesOnlyClass.x
+  %3 = begin_access [read] [dynamic] %2
+  %4 = load [trivial] %3
+  end_access %3
+  end_formal_scope %0
+  return %4
+} // end sil function '$s21init_accessors_opaque17AccessesOnlyClassC1pSivg'
+
+// AccessesOnlyClass.p.setter
+sil hidden [ossa] @$s21init_accessors_opaque17AccessesOnlyClassC1pSivs : $@convention(method) (Int, @guaranteed AccessesOnlyClass) -> () {
+bb0(%0 : $Int, %1 : @guaranteed $AccessesOnlyClass):
+  debug_value %0, let, name "newValue", argno 1
+  debug_value %1, let, name "self", argno 2
+  %4 = ref_element_addr %1, #AccessesOnlyClass.x
+  %5 = begin_access [modify] [dynamic] %4
+  assign %0 to %5
+  end_access %5
+  end_formal_scope %1
+  end_formal_scope %0
+  %10 = tuple ()
+  return %10
+} // end sil function '$s21init_accessors_opaque17AccessesOnlyClassC1pSivs'
+
+// AccessesOnlyClass.__allocating_init(v:)
+sil hidden [exact_self_class] [ossa] @$s21init_accessors_opaque17AccessesOnlyClassC1vACSi_tcfC : $@convention(method) (Int, @thick AccessesOnlyClass.Type) -> @owned AccessesOnlyClass {
+bb0(%0 : $Int, %1 : $@thick AccessesOnlyClass.Type):
+  %2 = alloc_ref $AccessesOnlyClass
+  // function_ref AccessesOnlyClass.init(v:)
+  %3 = function_ref @$s21init_accessors_opaque17AccessesOnlyClassC1vACSi_tcfc : $@convention(method) (Int, @owned AccessesOnlyClass) -> @owned AccessesOnlyClass
+  %4 = apply %3(%0, %2) : $@convention(method) (Int, @owned AccessesOnlyClass) -> @owned AccessesOnlyClass
+  return %4
+} // end sil function '$s21init_accessors_opaque17AccessesOnlyClassC1vACSi_tcfC'
+
+// AccessesOnlyClass.init(v:)
+sil hidden [ossa] @$s21init_accessors_opaque17AccessesOnlyClassC1vACSi_tcfc : $@convention(method) (Int, @owned AccessesOnlyClass) -> @owned AccessesOnlyClass {
+bb0(%0 : $Int, %1 : @owned $AccessesOnlyClass):
+  debug_value %0, let, name "v", argno 1
+  debug_value %1, let, name "self", argno 2
+  %4 = mark_uninitialized [rootself] %1
+  %5 = begin_borrow %4
+  %6 = integer_literal $Builtin.IntLiteral, 0
+  %7 = metatype $@thin Int.Type
+  // function_ref Int.init(_builtinIntegerLiteral:)
+  %8 = function_ref @$sSi22_builtinIntegerLiteralSiBI_tcfC : $@convention(method) (Builtin.IntLiteral, @thin Int.Type) -> Int
+  %9 = apply %8(%6, %7) : $@convention(method) (Builtin.IntLiteral, @thin Int.Type) -> Int
+  %10 = ref_element_addr %5, #AccessesOnlyClass.x
+  %11 = begin_access [modify] [dynamic] %10
+  assign %9 to %11
+  end_access %11
+  end_borrow %5
+  %15 = begin_borrow %4
+  // function_ref AccessesOnlyClass.p.init
+  %16 = function_ref @$s21init_accessors_opaque17AccessesOnlyClassC1pSivi : $@convention(thin) (Int, @inout Int, @thick AccessesOnlyClass.Type) -> ()
+  %17 = value_metatype $@thick AccessesOnlyClass.Type, %15
+  %18 = partial_apply [callee_guaranteed] [on_stack] %16(%17) : $@convention(thin) (Int, @inout Int, @thick AccessesOnlyClass.Type) -> ()
+  // function_ref AccessesOnlyClass.p.setter
+  %19 = function_ref @$s21init_accessors_opaque17AccessesOnlyClassC1pSivs : $@convention(method) (Int, @guaranteed AccessesOnlyClass) -> ()
+  %20 = partial_apply [callee_guaranteed] [on_stack] %19(%15) : $@convention(method) (Int, @guaranteed AccessesOnlyClass) -> ()
+  assign_or_init #AccessesOnlyClass.p, self %15, value %0, init %18, set %20
+  destroy_value %20
+  destroy_value %18
+  end_borrow %15
+  %25 = copy_value %4
+  destroy_value %4
+  end_formal_scope %1
+  end_formal_scope %0
+  return %25
+} // end sil function '$s21init_accessors_opaque17AccessesOnlyClassC1vACSi_tcfc'
+
+// AccessesOnlyClass.deinit
+sil hidden [ossa] @$s21init_accessors_opaque17AccessesOnlyClassCfd : $@convention(method) (@guaranteed AccessesOnlyClass) -> @owned Builtin.NativeObject {
+bb0(%0 : @guaranteed $AccessesOnlyClass):
+  debug_value %0, let, name "self", argno 1
+  end_formal_scope %0
+  %3 = unchecked_ref_cast %0 to $Builtin.NativeObject
+  %4 = unchecked_ownership_conversion %3, @guaranteed to @owned
+  return %4
+} // end sil function '$s21init_accessors_opaque17AccessesOnlyClassCfd'
+
+// AccessesOnlyClass.__deallocating_deinit
+sil hidden [ossa] @$s21init_accessors_opaque17AccessesOnlyClassCfD : $@convention(method) (@owned AccessesOnlyClass) -> () {
+bb0(%0 : @owned $AccessesOnlyClass):
+  debug_value %0, let, name "self", argno 1
+  // function_ref AccessesOnlyClass.deinit
+  %2 = function_ref @$s21init_accessors_opaque17AccessesOnlyClassCfd : $@convention(method) (@guaranteed AccessesOnlyClass) -> @owned Builtin.NativeObject
+  %3 = begin_borrow %0
+  %4 = apply %2(%3) : $@convention(method) (@guaranteed AccessesOnlyClass) -> @owned Builtin.NativeObject
+  end_borrow %3
+  end_lifetime %0
+  %7 = unchecked_ref_cast %4 to $AccessesOnlyClass
+  dealloc_ref %7
+  %9 = tuple ()
+  return %9
+} // end sil function '$s21init_accessors_opaque17AccessesOnlyClassCfD'
+
+sil_vtable AccessesOnlyClass {
+  #AccessesOnlyClass.init!allocator: (AccessesOnlyClass.Type) -> (Int) -> AccessesOnlyClass : @$s21init_accessors_opaque17AccessesOnlyClassC1vACSi_tcfC	// AccessesOnlyClass.__allocating_init(v:)
+  #AccessesOnlyClass.deinit!deallocator: @$s21init_accessors_opaque17AccessesOnlyClassCfD	// AccessesOnlyClass.__deallocating_deinit
+}
+
+
+
+// Mappings from '#fileID' to '#filePath':
+//   'init_accessors_opaque/f4.swift' => 'f4.swift'
+
+

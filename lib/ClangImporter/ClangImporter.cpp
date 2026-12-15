@@ -527,7 +527,7 @@ static inline bool isPCHFilenameExtension(StringRef path) {
 
 /// Disables the IO sandbox for running the Clang driver, which is not
 /// sandboxed, as in clang. A direct cc1 module build only runs the driver to
-/// compute the code generation options for -clang-target.
+/// compute the target options for -clang-target.
 static llvm::sys::sandbox::ScopedSetting
 bypassSandboxForClangDriver(const ASTContext &ctx) {
   ASSERT((!ctx.ClangImporterOpts.DirectClangCC1ModuleBuild ||
@@ -1742,6 +1742,7 @@ std::unique_ptr<ClangImporter> ClangImporter::create(
   auto actualDiagClient = std::make_unique<ClangDiagnosticConsumer>(
       importer->Impl, instance.getDiagnosticOpts(),
       importerOpts.DumpClangDiagnostics);
+  importer->Impl.DiagClient = actualDiagClient.get();
   instance.createVirtualFileSystem(std::move(vfs), actualDiagClient.get());
   instance.createFileManager();
   instance.createDiagnostics(actualDiagClient.release());
@@ -1770,6 +1771,12 @@ std::unique_ptr<ClangImporter> ClangImporter::create(
         ctx, instance.getVirtualFileSystemPtr(), /*forCodeGen=*/true);
     if (!swiftTargetClangInvocation)
       return nullptr;
+    // In direct cc1 mode, ExtraArgs are cc1 arguments and are not passed to
+    // the driver building this invocation. Take the CodeGen options from the
+    // cc1 arguments so options such as '-Xcc -O2' still apply.
+    if (importerOpts.DirectClangCC1ModuleBuild)
+      swiftTargetClangInvocation->getCodeGenOpts() =
+          importer->Impl.Invocation->getCodeGenOpts();
   }
   importer->Impl.configureOptionsForCodeGen(clangDiags, IRGenOpts,
                                             swiftTargetClangInvocation.get());
@@ -2413,7 +2420,15 @@ ClangImporter::cloneCompilerInstanceForPrecompiling() {
   clonedInstance->setVirtualFileSystem(
       Impl.Instance->getVirtualFileSystemPtr());
   clonedInstance->setFileManager(Impl.Instance->getFileManagerPtr());
-  clonedInstance->createDiagnostics(&Impl.Instance->getDiagnosticClient(),
+
+  // When createDiagnostics was called on the original instance, it may
+  // have chained our diagnostic consumer with one of its own (e.g. for
+  // -serialize-diagnostics). It will do so again when we call createDiagnostics
+  // on the clone, so we pass only our DiagClient here (and not the
+  // instance's current diagnostic consumer) to ensure the clone only
+  // has one copy of any "additional" diagnostics consumers.
+  ASSERT(Impl.DiagClient && "Clang diagnostic consumer not set up");
+  clonedInstance->createDiagnostics(Impl.DiagClient,
                                     /*ShouldOwnClient=*/false);
   clonedInstance->createSourceManager();
   clonedInstance->setTarget(&Impl.Instance->getTarget());
@@ -2755,8 +2770,8 @@ ModuleDecl *ClangImporter::Implementation::loadModuleClang(
   }
 
   auto &diagEngine = Instance->getDiagnostics();
-  auto &rawDiagClient = *diagEngine.getClient();
-  auto &diagClient = static_cast<ClangDiagnosticConsumer &>(rawDiagClient);
+  ASSERT(DiagClient && "Clang diagnostic consumer not set up");
+  auto &diagClient = *DiagClient;
 
   auto loadModule = [&](clang::ModuleIdPath path,
                         clang::Module::NameVisibilityKind visibility)
@@ -3083,8 +3098,27 @@ bool PlatformAvailability::treatDeprecatedAsUnavailable(
 
   case PlatformKind::macCatalyst:
   case PlatformKind::macCatalystApplicationExtension:
-    // ClangImporter does not yet support macCatalyst.
-    return false;
+    if (major == 13) {
+      // When synthesizing a "maccatalyst" availability attribute from an
+      // "ios" availability attribute, clang implicitly clamps
+      // the versions to 13.1. Unfortunately, since Swift checks for iOS 7
+      // as the deprecation version at which declarations should become
+      // unavailable, this causes declarations which should be treated
+      // as unavailable to be treated as deprecated under macCatalyst.
+      // To handle this, look for a clang iOS attribute indicating that
+      // the declaration was deprecated on iOS 7 or earlier. If found,
+      // treat the declaration as unavailable.
+      for (auto *attr : clangDecl->specific_attrs<clang::AvailabilityAttr>()) {
+        if (attr->getPlatform()->getName() != "ios")
+          continue;
+        llvm::VersionTuple iOSVersion = attr->getDeprecated();
+        if (iOSVersion.empty())
+          continue;
+        if (iOSVersion.getMajor() <= 7)
+          return true;
+      }
+    }
+    return major <= 7;
 
   case PlatformKind::watchOS:
   case PlatformKind::watchOSApplicationExtension:
@@ -6437,7 +6471,7 @@ getConditionalAttrParams(clang::SwiftAttrAttr *swiftAttr, StringRef attrName) {
 
 static ConditionalAttrParams
 getConditionalAttrParams(const clang::NamedDecl *decl, StringRef attrName) {
-  for (auto *swiftAttr : decl->specific_attrs<clang::SwiftAttrAttr>()) {
+  for (auto *swiftAttr : getSwiftAttrs(decl)) {
     if (swiftAttr->getAttribute().starts_with(attrName))
       return getConditionalAttrParams(swiftAttr, attrName);
   }
@@ -7626,6 +7660,10 @@ static ValueDecl *cloneBaseMemberDecl(ClangImporter::Implementation &Impl,
   }
 
   if (auto var = dyn_cast<VarDecl>(decl)) {
+    // If the type of the base failed to import, bail.
+    if (var->isInvalid())
+      return nullptr;
+
     auto oldContext = var->getDeclContext();
     auto oldTypeDecl = oldContext->getSelfNominalTypeDecl();
     // FIXME: this is a workaround for rdar://128013193
@@ -7870,12 +7908,17 @@ static void lookupRelatedFuncs(AbstractFunctionDecl *func,
   }
 
   if (auto ty = func->getDeclContext()->getSelfNominalTypeDecl()) {
-    NLOptions options = {NLFlags::IgnoreAccessControl,
+    NLOptions options = {NLFlags::QualifiedDefault,
+                         NLFlags::IgnoreAccessControl,
                          NLFlags::IgnoreMissingImports};
+    // Lookup in the imported type's context applies module shadowing, which
+    // lets a C++ member shadow the Swift extension members implementing it.
+    if (importer::isClangNamespace(func->getDeclContext()) ||
+        importer::isClangCxxRecord(func->getDeclContext()))
+      options -= NLFlags::RemoveNonVisible;
     auto doLookup = [&](DeclName name) {
       SmallVector<ValueDecl *, 4> found;
-      ty->lookupQualified({ty}, DeclNameRef(name), loc,
-                          (NLFlags::QualifiedDefault) | options, found);
+      ty->lookupQualified({ty}, DeclNameRef(name), loc, options, found);
       for (ValueDecl *vd : found) {
         // Qualified lookup matches members by base name only, so a compound
         // query like `foo(_:)` also returns `foo(_:_:)`. Enforce the full
@@ -7911,13 +7954,6 @@ static void lookupRelatedFuncs(AbstractFunctionDecl *func,
                 importer->importDeclDirectly(member)))
           results.insert(imported);
     }
-
-    // Lookup in the imported type's context applies module shadowing, which
-    // can drop members that Swift extensions in the current module add. `func`
-    // is trivially related to itself, so add it to the candidate set.
-    if (importer::isClangNamespace(func->getDeclContext()) ||
-        importer::isClangCxxRecord(func->getDeclContext()))
-      results.insert(func);
   } else {
     UnqualifiedLookupOptions options =
         UnqualifiedLookupFlags::IgnoreAccessControl;
@@ -9688,6 +9724,11 @@ bool ClangImporter::isMemberSynthesizedPerType(const ValueDecl *decl) {
   return Impl.isMemberSynthesizedPerType(decl);
 }
 
+void ClangImporter::defineConstructorIfNeeded(
+    const clang::CXXConstructorDecl *ctor) {
+  Impl.defineConstructorIfNeeded(ctor);
+}
+
 std::pair<const clang::FunctionDecl *, const clang::FunctionDecl *>
 ClangImporter::getForeignReferenceTypeOperations(
     const clang::RecordDecl *decl) {
@@ -9832,11 +9873,10 @@ importer::getValueDeclsForName(NominalTypeDecl *decl, StringRef name) {
 
 bool importer::hasSwiftAttribute(const clang::Decl *decl,
                                  ArrayRef<StringRef> attrs) {
-  if (llvm::any_of(decl->specific_attrs<clang::SwiftAttrAttr>(),
-                   [&](const clang::SwiftAttrAttr *swiftAttr) {
-                     return llvm::is_contained(attrs,
-                                               swiftAttr->getAttribute());
-                   }))
+  if (llvm::any_of(
+          getSwiftAttrs(decl), [&](const clang::SwiftAttrAttr *swiftAttr) {
+            return llvm::is_contained(attrs, swiftAttr->getAttribute());
+          }))
     return true;
 
   if (auto *P = dyn_cast<clang::ParmVarDecl>(decl)) {
@@ -9944,7 +9984,7 @@ CxxValueSemanticsKind
 importer::getCxxValueSemanticsKind(const clang::Type *type,
                                    ClangImporter::Implementation &Impl) {
   return evaluateOrDefault(Impl.SwiftContext.evaluator,
-                           CxxValueSemantics({type, &Impl}), {});
+                           CxxValueSemantics({type}), {});
 }
 
 /// Recursively checks that there are no pointers in any fields or base classes.
@@ -10112,9 +10152,17 @@ CxxRecordAsSwiftType::evaluate(Evaluator &evaluator,
   return nullptr;
 }
 
-CxxValueSemanticsKind
-CxxValueSemantics::evaluate(Evaluator &evaluator,
-                            CxxValueSemanticsDescriptor desc) const {
+/// The shared implementation of CxxValueSemantics and
+/// diagnoseCxxValueSemantics.
+///
+/// Without \p importerImpl, the traversal stops as soon as the answer is
+/// settled. With it, the traversal visits every type the answer depends on and
+/// emits the diagnostics for each, so that none is skipped because the answer
+/// was settled first.
+static CxxValueSemanticsKind
+computeCxxValueSemantics(Evaluator &evaluator, const clang::Type *type,
+                         ClangImporter::Implementation *importerImpl,
+                         bool diagnoseAll = false) {
 
   // A C++ type can be imported to Swift as Copyable or ~Copyable.
   // We assume a type can be imported as Copyable unless:
@@ -10125,8 +10173,10 @@ CxxValueSemantics::evaluate(Evaluator &evaluator,
   // - It is one of the STL types in `getSTLConditionalParams`, and at least one
   // of its revelant types is ~Copyable
 
-  const auto *type = desc.type->getUnqualifiedDesugaredType();
-  auto *importerImpl = desc.importerImpl;
+  ASSERT((!diagnoseAll || importerImpl) &&
+         "cannot emit diagnostics without importerImpl");
+
+  type = type->getUnqualifiedDesugaredType();
 
   using DeclToCheck = llvm::PointerIntPair<const clang::RecordDecl *, 1, bool>;
 
@@ -10165,6 +10215,7 @@ CxxValueSemantics::evaluate(Evaluator &evaluator,
   maybePushToStack(type, false);
 
   bool hasUnknown = false;
+  bool hasMoveOnly = false;
 
   while (!stack.empty()) {
     auto [recordDecl, isBase] = stack.back();
@@ -10177,8 +10228,7 @@ CxxValueSemantics::evaluate(Evaluator &evaluator,
       auto conditionalParams = getConditionalCopyableAttrParams(recordDecl);
 
       if (!STLParams.empty() || !conditionalParams.empty()) {
-        if (isa<clang::ClassTemplateSpecializationDecl>(recordDecl) &&
-            importerImpl) {
+        if (isa<clang::ClassTemplateSpecializationDecl>(recordDecl)) {
           hasUnknown |= checkConditionalParams<CxxValueSemanticsKind>(
               recordDecl, importerImpl, STLParams, conditionalParams,
               maybePushToStack);
@@ -10189,8 +10239,11 @@ CxxValueSemantics::evaluate(Evaluator &evaluator,
 
     const auto cxxRecordDecl = dyn_cast<clang::CXXRecordDecl>(recordDecl);
     if (!cxxRecordDecl || !recordDecl->isCompleteDefinition()) {
-      if (isExplicitlyNonCopyable)
-        return CxxValueSemanticsKind::MoveOnly;
+      if (isExplicitlyNonCopyable) {
+        hasMoveOnly = true;
+        if (!diagnoseAll)
+          return CxxValueSemanticsKind::MoveOnly;
+      }
       continue;
     }
 
@@ -10232,8 +10285,8 @@ CxxValueSemantics::evaluate(Evaluator &evaluator,
     bool isDestructible = hasDestroyTypeOperations(cxxRecordDecl, isBase);
 
     if (!isDestructible || (!isCopyable && !isMovable)) {
-      if (hasConstructorWithUnsupportedDefaultArgs(cxxRecordDecl) &&
-          importerImpl)
+      if (diagnoseAll &&
+          hasConstructorWithUnsupportedDefaultArgs(cxxRecordDecl))
         importerImpl->addImportDiagnostic(
             cxxRecordDecl, Diagnostic(diag::record_unsupported_default_args),
             cxxRecordDecl->getLocation());
@@ -10241,20 +10294,41 @@ CxxValueSemantics::evaluate(Evaluator &evaluator,
       continue;
     }
 
-    if (isExplicitlyNonCopyable && isMovable)
-      return CxxValueSemanticsKind::MoveOnly;
+    if (isExplicitlyNonCopyable && isMovable) {
+      hasMoveOnly = true;
+      if (!diagnoseAll)
+        return CxxValueSemanticsKind::MoveOnly;
+      continue;
+    }
 
     if (isCopyable)
       continue;
 
-    if (isMovable)
-      return CxxValueSemanticsKind::MoveOnly;
+    if (isMovable) {
+      hasMoveOnly = true;
+      if (!diagnoseAll)
+        return CxxValueSemanticsKind::MoveOnly;
+      continue;
+    }
 
     llvm_unreachable("Could not classify C++ type.");
   }
 
+  if (hasMoveOnly)
+    return CxxValueSemanticsKind::MoveOnly;
   return hasUnknown ? CxxValueSemanticsKind::Unknown
                     : CxxValueSemanticsKind::Copyable;
+}
+
+CxxValueSemanticsKind
+CxxValueSemantics::evaluate(Evaluator &evaluator,
+                            CxxValueSemanticsDescriptor desc) const {
+  return computeCxxValueSemantics(evaluator, desc.type, /*importerImpl=*/nullptr);
+}
+
+void importer::diagnoseCxxValueSemantics(const clang::Type *type,
+                                         ClangImporter::Implementation &Impl) {
+  computeCxxValueSemantics(Impl.SwiftContext.evaluator, type, &Impl, true);
 }
 
 void swift::simple_display(llvm::raw_ostream &out,
@@ -10777,7 +10851,7 @@ importer::getPrivateFileIDAttrs(const clang::CXXRecordDecl *decl) {
   llvm::SmallVector<std::pair<StringRef, clang::SourceLocation>, 1> files;
   constexpr llvm::StringLiteral prefix = "private_fileid:";
 
-  for (const auto *swiftAttr : decl->specific_attrs<clang::SwiftAttrAttr>()) {
+  for (const auto *swiftAttr : getSwiftAttrs(decl)) {
     StringRef attribute = swiftAttr->getAttribute();
     if (attribute.consume_front(prefix))
       files.push_back({attribute, swiftAttr->getLocation()});

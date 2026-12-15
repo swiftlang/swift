@@ -1,3 +1,5 @@
+// RUN: %target-swift-emit-silgen-ossa(mock-sdk: %clang-importer-sdk) -o /dev/null -enable-sil-opaque-values -module-name objc_thunk_nonisolated_nonsending_args -target %target-swift-5.1-abi-triple %s
+// RUN: %target-swift-emit-sil(mock-sdk: %clang-importer-sdk) -sil-verify-all -o /dev/null -enable-sil-opaque-values -module-name objc_thunk_nonisolated_nonsending_args -target %target-swift-5.1-abi-triple %s
 // RUN: %target-swift-emit-silgen(mock-sdk: %clang-importer-sdk) -module-name objc_thunk_nonisolated_nonsending_args -target %target-swift-5.1-abi-triple %s | %FileCheck %s
 // RUN: %target-swift-emit-sil(mock-sdk: %clang-importer-sdk) -module-name objc_thunk_nonisolated_nonsending_args -target %target-swift-5.1-abi-triple %s -o /dev/null
 // RUN: %target-swift-emit-silgen(mock-sdk: %clang-importer-sdk) -module-name objc_thunk_nonisolated_nonsending_args -target %target-swift-5.1-abi-triple -enable-upcoming-feature NonisolatedNonsendingByDefault %s | %FileCheck --check-prefixes=CHECK,NNBD %s

@@ -339,6 +339,11 @@ public:
   /// clone it for the derived classes.
   virtual bool isMemberSynthesizedPerType(const ValueDecl *decl) = 0;
 
+  /// Define \p ctor if it is a defaulted or inheriting constructor that Clang
+  /// has declared but not defined, so that code calling it can be emitted.
+  virtual void
+  defineConstructorIfNeeded(const clang::CXXConstructorDecl *ctor) = 0;
+
   /// Check and emit diagnostics for calls to \param funcDecl.
   virtual void checkCalledClangFunction(const ValueDecl *funcDecl,
                                         SourceLoc callSiteLoc) = 0;

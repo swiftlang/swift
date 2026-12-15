@@ -1,3 +1,6 @@
+// RUN: %target-swift-frontend -o /dev/null -enable-sil-opaque-values -emit-silgen-ossa -sil-verify-all %s
+// FIXME: crashes under opaque values
+// RUN: not --crash %target-swift-frontend -o /dev/null -enable-sil-opaque-values -emit-sil -sil-verify-all %s
 // RUN: %target-swift-frontend -emit-silgen %s | %FileCheck %s
 // RUN: %target-swift-frontend -emit-sil %s -module-name borrow_accessor_thunk_result -o /dev/null -Xllvm -sil-print-after=SILGenCleanup 2>&1 | %FileCheck %s --check-prefix=CHECK-SIL
 

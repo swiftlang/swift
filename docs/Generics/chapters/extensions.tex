@@ -565,7 +565,7 @@ Global conformance lookup purposely does not check conditional requirements, all
 \item Does this specialized type with its specific list of generic arguments conform to the protocol?
 \item What requirements should a list of generic arguments satisfy to make the type conform?
 \end{enumerate}
-When the first interpretation is desired, a convenience entry point can be used that combines global conformance lookup with \AlgRef{reqissatisfied} to check any conditional requirements.
+When the first interpretation is desired, a convenience entry point can be used that combines global conformance lookup with \AlgRef{alg:req satisfied} to check any conditional requirements.
 
 Checking conditional requirements is more subtle than checking for the presence of invalid conformances in the conformance substitution map. It is true that their presence indicates a conditional requirement is unsatisfied; for example, \texttt{Array<AnyObject>} does not conditionally conform to \texttt{Equatable}, since an \texttt{AnyObject} is not \texttt{Equatable}, and we get the following specialized conformance:
 \begin{gather*} % I couldn't get align* working here...
@@ -581,7 +581,7 @@ protocol Diagonal {}
 struct Pair<T, U> {}
 extension Pair: Diagonal where T == U {}
 \end{Verbatim}
-Thus, conditional requirements must always be checked by~\AlgRef{reqissatisfied}, and not in some ``ad-hoc'' manner by digging through the substitution map.
+Thus, conditional requirements must always be checked by~\AlgRef{alg:req satisfied}, and not in some ``ad-hoc'' manner by digging through the substitution map.
 
 \paragraph{Protocol inheritance.}
 We model \index{protocol inheritance}protocol inheritance by introducing an \index{associated conformance requirement!protocol inheritance}associated conformance requirement with a subject type of \tSelf, so for instance \texttt{Derived} below has an associated conformance requirement $\ConfReq{Self}{Base}$:
@@ -620,7 +620,7 @@ To each associated requirement, we apply the \index{protocol substitution map}pr
 \ConfReq{Self}{Base}\otimes\Sigma_{\ConfReq{Pair}{Derived}}\otimes 1_{\EquivClass{G_2}} = \ConfReq{Pair<Int, $\archetype{U}$>}{Base}
 \]
 
-Next, we ask \AlgRef{reqissatisfied} if the substituted requirement is satisfied. This performs a global conformance lookup and checks its conditional requirements:
+Next, we ask \AlgRef{alg:req satisfied} if the substituted requirement is satisfied. This performs a global conformance lookup and checks its conditional requirements:
 \[
 \Proto{Base}\otimes \texttt{Pair<Int, $\archetype{U}$>} = \ConfReq{\texttt{Pair<Int, $\archetype{U}$>}}{Base}
 \]
@@ -693,7 +693,7 @@ Our example only encodes an infinite loop, but conditional conformances can actu
 \paragraph{Soundness.}
 In a valid program, we expect every substitution map to correctly model its input generic signature.
 \begin{definition}\label{valid subst map}
-Let $\Sigma$ be a substitution map with \index{input generic signature}input generic signature~$G$, and \index{fully-concrete type}fully concrete replacement types, meaning they do not contain any type parameters. We say that $\Sigma$ is \IndexDefinition{well-formed substitution map}\emph{well-formed}, if for each derived requirement~$R$ of~$G$, the \index{substituted requirement}substituted requirement $R\otimes\Sigma$ is satisfied according to \AlgRef{reqissatisfied}.
+Let $\Sigma$ be a substitution map with \index{input generic signature}input generic signature~$G$, and \index{fully-concrete type}fully concrete replacement types, meaning they do not contain any type parameters. We say that $\Sigma$ is \IndexDefinition{well-formed substitution map}\emph{well-formed}, if for each derived requirement~$R$ of~$G$, the \index{substituted requirement}substituted requirement $R\otimes\Sigma$ is satisfied according to \AlgRef{alg:req satisfied}.
 \end{definition}
 
 The restriction on the replacement types above is not a real limitation; as we saw in \SecRef{checking generic arguments}, we can first compose $\Sigma$ with the \index{forwarding substitution map}forwarding substitution map~$1_{\EquivClass{H}}$ for some generic signature~$H$, to replace type parameters with archetypes.

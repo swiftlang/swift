@@ -1008,6 +1008,21 @@ static bool areRecordFieldsComplete(const clang::CXXRecordDecl *decl) {
   return true;
 }
 
+bool importer::canDeclareSpecialMembers(const clang::CXXRecordDecl *record) {
+  return !record->isDependentContext() && areRecordFieldsComplete(record);
+}
+
+/// Whether \a record's C++ default constructor is imported, including an
+/// implicit one that is not declared yet (see declareImplicitConstructors()).
+static bool hasImportedDefaultConstructor(const clang::CXXRecordDecl *record) {
+  if (!record->hasDefaultConstructor())
+    return false;
+  if (!record->ctors().empty())
+    return true;
+  return record->needsImplicitDefaultConstructor() &&
+         canDeclareSpecialMembers(record);
+}
+
 static bool hasComputedPropertyAttr(const clang::Decl *decl) {
   return hasSwiftAttribute(decl, {"import_computed_property"});
 }
@@ -3133,7 +3148,7 @@ namespace {
         // (SWIFT_VIEW was rejected above), and neither do copyability
         // annotations: the class is imported as usual, and references to it
         // are copied freely.
-        for (auto *swiftAttr : decl->specific_attrs<clang::SwiftAttrAttr>()) {
+        for (auto *swiftAttr : getSwiftAttrs(decl)) {
           if (importer::isEscapabilityAnnotation(swiftAttr))
             Impl.diagnose(HeaderLoc(decl->getLocation()),
                           diag::escapable_foreign_reference_type,
@@ -3471,11 +3486,10 @@ namespace {
       }
 
       bool needsEmptyInitializer = true;
-      if (cxxRecordDecl) {
+      if (cxxRecordDecl && Impl.SwiftContext.LangOpts.EnableCXXInterop) {
         needsEmptyInitializer = cxxRecordDecl->isCompleteDefinition() &&
                                 !cxxRecordDecl->isAbstract() &&
-                                (!cxxRecordDecl->hasDefaultConstructor() ||
-                                 cxxRecordDecl->ctors().empty());
+                                !hasImportedDefaultConstructor(cxxRecordDecl);
       }
 
       // TODO: builtin "zeroInitializer" does not work with non-escapable
@@ -3807,45 +3821,10 @@ namespace {
         return nullptr;
 
       auto &clangSema = Impl.getClangSema();
-      // Make Clang declare any implicit constructors it may need (copy,
-      // default). Make sure we only do this if the class has been fully defined
-      // with complete fields, and we're not in a dependent context(this is
-      // equivalent to the logic in CanDeclareSpecialMemberFunction in Clang's
-      // SemaLookup.cpp).
+      // Declare the implicit special members we look for among the record's
+      // members, which Clang only declares lazily.
       assert(!decl->isBeingDefined() && "can only import fully defined decls");
-      if (!decl->isDependentContext() && areRecordFieldsComplete(decl)) {
-        if (decl->hasInheritedConstructor()) {
-          for (auto member : decl->decls()) {
-            if (auto usingDecl = dyn_cast<clang::UsingDecl>(member)) {
-              for (auto usingShadowDecl : usingDecl->shadows()) {
-                if (auto ctorUsingShadowDecl =
-                        dyn_cast<clang::ConstructorUsingShadowDecl>(
-                            usingShadowDecl)) {
-                  auto baseCtorDecl = dyn_cast<clang::CXXConstructorDecl>(
-                      ctorUsingShadowDecl->getTargetDecl());
-                  if (!baseCtorDecl || baseCtorDecl->isDeleted() ||
-                      baseCtorDecl->isCopyConstructor() ||
-                      baseCtorDecl->isMoveConstructor())
-                    continue;
-                  auto loc = ctorUsingShadowDecl->getLocation();
-
-                  auto derivedCtorDecl = clangSema.findInheritingConstructor(
-                      loc, baseCtorDecl, ctorUsingShadowDecl);
-                  if (!derivedCtorDecl->isDefined() &&
-                      !derivedCtorDecl->isDeleted())
-                    clangSema.DefineInheritingConstructor(loc, derivedCtorDecl);
-                }
-              }
-            }
-          }
-        }
-        // Declare the implicit default constructor so that it can be looked up
-        // in lookupClangConstructors() (which defines it)
-        if (decl->needsImplicitDefaultConstructor()) {
-          clangSema.DeclareImplicitDefaultConstructor(
-              const_cast<clang::CXXRecordDecl *>(decl));
-        }
-
+      if (canDeclareSpecialMembers(decl)) {
         // If the C++ struct is annotated as non-copyable, we should not try to
         // instantiate its copy constructor.
         bool isExplicitlyNonCopyable = hasNonCopyableAttr(decl);
@@ -3871,6 +3850,9 @@ namespace {
       // any of its members or cache the decl.
       auto *const declTy =
           Impl.getClangASTContext().getCanonicalTagType(decl).getTypePtr();
+
+      diagnoseCxxValueSemantics(declTy, Impl);
+
       auto valueSemanticsKind = getCxxValueSemanticsKind(declTy, Impl);
       if (valueSemanticsKind == CxxValueSemanticsKind::Unknown) {
 
@@ -3883,7 +3865,7 @@ namespace {
         // indirectly (e.g. through std::shared_ptr), so do not warn then.
         bool hasEscapabilityAnnotation =
             hasEscapableAttr(decl) ||
-            llvm::any_of(decl->specific_attrs<clang::SwiftAttrAttr>(),
+            llvm::any_of(getSwiftAttrs(decl),
                          [](const clang::SwiftAttrAttr *attr) {
                            return attr->getAttribute().starts_with(
                                "escapable_if:");
@@ -4340,6 +4322,8 @@ namespace {
       if (foreignReferenceTypePassedByRef(decl))
         return nullptr;
 
+      diagnoseStableView(decl, importedName.getAccessorKind());
+
       switch (importedName.getAccessorKind()) {
       case ImportedAccessorKind::None:
       case ImportedAccessorKind::SubscriptGetter:
@@ -4366,6 +4350,43 @@ namespace {
 
       return importFunctionDecl(decl, importedName, correctSwiftName,
                                 std::nullopt);
+    }
+
+    /// Warn if SWIFT_STABLE_VIEW is on a parameter or the result type of
+    /// \p decl, or has no effect on \p decl.
+    void diagnoseStableView(const clang::FunctionDecl *decl,
+                            ImportedAccessorKind accessorKind) {
+      auto diagnoseIfStableView = [&](const clang::SwiftAttrAttr *attr) {
+        if (attr->getAttribute() == "stable_view")
+          Impl.diagnoseMisplacedStableView(attr);
+      };
+      for (const auto *param : decl->parameters()) {
+        for (const auto *attr : param->specific_attrs<clang::SwiftAttrAttr>())
+          diagnoseIfStableView(attr);
+        findSwiftAttributes(param->getOriginalType(), diagnoseIfStableView);
+      }
+      findSwiftAttributes(decl->getReturnType(), diagnoseIfStableView);
+
+      std::optional<importer::RedundantStableView> redundant;
+      // Functions imported as property accessors get no safe wrappers.
+      if ((accessorKind == ImportedAccessorKind::PropertyGetter ||
+           accessorKind == ImportedAccessorKind::PropertySetter) &&
+          !decl->isImplicit() && importer::getStableViewAttr(decl))
+        redundant = importer::RedundantStableView::PropertyAccessor;
+      else
+        redundant = importer::getRedundantStableView(decl, Impl.SwiftContext);
+      // Every instantiation of a template shares the location of the
+      // annotation, so this diagnoses a template once.
+      if (!redundant ||
+          !Impl.shouldDiagnoseStableView(importer::getStableViewAttr(decl)))
+        return;
+      const clang::FunctionDecl *diagnosed =
+          decl->getTemplateInstantiationPattern();
+      if (!diagnosed)
+        diagnosed = decl;
+      Impl.diagnose(HeaderLoc(decl->getLocation()),
+                    diag::stable_view_has_no_effect, diagnosed,
+                    static_cast<unsigned>(*redundant));
     }
 
     /// Warn if SWIFT_RETURNS_INDEPENDENT_VALUE has no effect on \p decl.
@@ -4554,6 +4575,17 @@ namespace {
 
       if (decl->isDeleted())
         return nullptr;
+
+      if (!decl->isTemplated()) {
+        // Resolve a deferred exception specification before Swift lowers this
+        // function's type.
+        if (auto *fpt = decl->getType()->getAs<clang::FunctionProtoType>()) {
+          if (clang::isUnresolvedExceptionSpec(fpt->getExceptionSpecType())) {
+            (void)Impl.getClangSema().ResolveExceptionSpec(decl->getLocation(),
+                                                           fpt);
+          }
+        }
+      }
 
       // For now, we don't support non-subscript operators which are templated
       bool isOperator = decl->getDeclName().getNameKind() ==
@@ -10437,6 +10469,20 @@ void ClangImporter::Implementation::importNontrivialAttribute(
   }
 }
 
+bool ClangImporter::Implementation::shouldDiagnoseStableView(
+    const clang::SwiftAttrAttr *attr) {
+  // Diagnostics are dropped while printing a declaration, so don't record
+  // the annotation as diagnosed then.
+  return !SwiftContext.Diags.isPrettyPrintingDecl() &&
+         DiagnosedStableViewAttrs.insert(attr->getLocation()).second;
+}
+
+void ClangImporter::Implementation::diagnoseMisplacedStableView(
+    const clang::SwiftAttrAttr *attr) {
+  if (shouldDiagnoseStableView(attr))
+    diagnose(HeaderLoc(attr->getLocation()), diag::stable_view_not_on_function);
+}
+
 /// The `swift_attr` prefix introducing an explicit protocol conformance,
 /// e.g. `SWIFT_CONFORMS_TO_PROTOCOL(Module.Protocol)`.
 constexpr static llvm::StringLiteral conformsToPrefix = "conforms_to:";
@@ -10466,7 +10512,7 @@ ClangImporter::Implementation::importSwiftAttrAttributes(Decl *MappedDecl) {
     // __attribute__((swift_attr("attribute")))
     //
     std::optional<bool> seenUnsafe;
-    for (auto swiftAttr : ClangDecl->specific_attrs<clang::SwiftAttrAttr>()) {
+    for (auto swiftAttr : getSwiftAttrs(ClangDecl)) {
       // FIXME: Hard-code @MainActor and @UIActor, because we don't have a
       // point at which to do name lookup for imported entities.
       if (isMainActorAttr(swiftAttr)) {
@@ -10567,6 +10613,13 @@ ClangImporter::Implementation::importSwiftAttrAttributes(Decl *MappedDecl) {
           continue;
         auto attr = new (SwiftContext) SensitiveAttr(/*implicit=*/true);
         MappedDecl->addAttribute(attr);
+        continue;
+      }
+
+      if (swiftAttr->getAttribute() == "stable_view") {
+        // Interpreted when generating safe interop wrappers.
+        if (!isa<clang::FunctionDecl>(ClangDecl))
+          diagnoseMisplacedStableView(swiftAttr);
         continue;
       }
 
@@ -10772,8 +10825,7 @@ void ClangImporter::Implementation::addExplicitProtocolConformancesFromBases(
 
   if (isBase) {
     llvm::SmallSet<ProtocolDecl *, 4> alreadyAdded;
-    for (auto *swiftAttr :
-         cxxRecordDecl->specific_attrs<clang::SwiftAttrAttr>()) {
+    for (auto *swiftAttr : getSwiftAttrs(cxxRecordDecl)) {
       if (swiftAttr->getAttribute().starts_with(conformsToPrefix))
         addExplicitProtocolConformance(nominal, swiftAttr, alreadyAdded);
     }
@@ -12175,6 +12227,11 @@ void ClangRecordMemberLoader::load(const clang::RecordDecl *clangRecord,
                              Feature::ImportNonPublicCxxMembers) &&
                          baseRecord &&
                          importer::getPrivateFileIDAttrs(baseRecord).empty();
+
+  // A value type's C++ constructors are among its members (unlike an FRT's).
+  if (auto *cxxRecord = dyn_cast<clang::CXXRecordDecl>(clangRecord);
+      cxxRecord && isa<StructDecl>(swiftDecl) && !storage && !inheritance)
+    Impl.declareImplicitConstructors(cxxRecord);
 
   // Import all of the members.
   llvm::SmallVector<Decl *, 16> members;

@@ -95,17 +95,18 @@ tryToOpenTemporaryFile(std::optional<llvm::raw_fd_ostream> &openedStream,
   // Insert a placeholder for a random suffix before the extension (if any).
   // Then because some tools glob for build artifacts (such as clang's own
   // GlobalModuleIndex.cpp), also append .tmp.
-  llvm::SmallString<128> tempPath;
+  llvm::SmallString<128> tempPathModel;
   const llvm::StringRef outputExtension =
       llvm::sys::path::extension(outputPath);
-  tempPath = outputPath.drop_back(outputExtension.size());
-  tempPath += "-%%%%%%%%";
-  tempPath += outputExtension;
-  tempPath += ".tmp";
+  tempPathModel = outputPath.drop_back(outputExtension.size());
+  tempPathModel += "-%%%%%%%%";
+  tempPathModel += outputExtension;
+  tempPathModel += ".tmp";
 
   int fd;
+  llvm::SmallString<128> tempPath;
   const unsigned perms = fs::all_read | fs::all_write;
-  std::error_code EC = fs::createUniqueFile(tempPath, fd, tempPath,
+  std::error_code EC = fs::createUniqueFile(tempPathModel, fd, tempPath,
                                             fs::OF_None, perms);
 
   if (EC) {

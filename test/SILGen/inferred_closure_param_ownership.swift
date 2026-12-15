@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -sil-verify-all -o /dev/null -enable-sil-opaque-values -emit-sil -verify %s
 // RUN: %target-swift-frontend -emit-sil -verify %s
 
 // rdar://191403517

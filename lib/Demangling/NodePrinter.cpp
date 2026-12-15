@@ -2362,14 +2362,15 @@ NodePointer NodePrinter::print(NodePointer Node, unsigned depth,
     return nullptr;
   }
   case Node::Kind::AutoDiffSubsetParametersThunk: {
-    // The four trailing children are the kind and three index subsets, and at
+    // The five trailing children are the kind and four index subsets, and at
     // least one child ahead of them names the thing being thunked.
-    if (Node->getNumChildren() < 5) {
+    if (Node->getNumChildren() < 6) {
       setInvalid();
       return nullptr;
     }
     Printer << "autodiff subset parameters thunk for ";
     auto currentIndex = Node->getNumChildren() - 1;
+    auto toResultIndices = Node->getChild(currentIndex--);
     auto toParamIndices = Node->getChild(currentIndex--);
     auto resultIndices = Node->getChild(currentIndex--);
     auto paramIndices = Node->getChild(currentIndex--);
@@ -2397,6 +2398,8 @@ NodePointer NodePrinter::print(NodePointer Node, unsigned depth,
     print(resultIndices, depth + 1);
     Printer << " to parameters ";
     print(toParamIndices, depth + 1);
+    Printer << " and results ";
+    print(toResultIndices, depth + 1);
     if (optionalGenSig && Options.DisplayWhereClauses) {
       Printer << " with ";
       print(optionalGenSig, depth + 1);

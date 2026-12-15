@@ -1,3 +1,5 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values -Xllvm -sil-print-types -enable-experimental-feature OnceFunctions -swift-version 6 %s
+// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values -Xllvm -sil-print-types -enable-experimental-feature OnceFunctions -swift-version 6 %s
 // RUN: %target-swift-emit-silgen -Xllvm -sil-print-types -enable-experimental-feature OnceFunctions -swift-version 6 %s | %FileCheck %s
 // RUN: %target-swift-frontend -dump-ast -enable-experimental-feature OnceFunctions -swift-version 6 %s | %FileCheck %s --check-prefix=AST
 // RUN: %target-swift-frontend -emit-sil -verify -sil-verify-all -enable-experimental-feature OnceFunctions -swift-version 6 %s -o /dev/null

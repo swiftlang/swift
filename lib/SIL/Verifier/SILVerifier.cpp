@@ -1229,6 +1229,9 @@ private:
   /// fix this for each of its uses.
   llvm::DenseSet<std::pair<SILValue, const Operand *>> isOperandInValueUsesCache;
 
+  /// Debug scopes that have already been checked.
+  llvm::DenseSet<const SILDebugScope *> verifiedDebugScopes;
+
   /// Used for checking all equivalent variables have the same type
   using VarID = std::tuple<const SILDebugScope *, llvm::StringRef, SILLocation>;
   llvm::DenseMap<VarID, SILType> DebugVarTypes;
@@ -1864,8 +1867,7 @@ public:
     SILType DebugVarTy = *varInfo->Type;
 
     auto *varScope = varInfo->Scope;
-    require(varScope->getParentFunction() == inst->getFunction(),
-            "debug variable scope belongs to a different function");
+    checkDebugScope(varScope);
     if (varInfo->ArgNo)
       require(!varInfo->Name.empty(), "function argument without a name");
 
@@ -2093,6 +2095,20 @@ public:
     return valueType;
   }
 
+  /// Check that \p scope and every parent and inlined call site are valid
+  void checkDebugScope(const SILDebugScope *scope) {
+    if (!scope || !verifiedDebugScopes.insert(scope).second)
+      return;
+    require(scope->getParentFunction() == &F,
+            "debug scope belongs to a different function");
+    checkDebugScope(scope->InlinedCallSite);
+    if (auto *parent = scope->Parent.dyn_cast<const SILDebugScope *>()) {
+      require(parent->InlinedCallSite == scope->InlinedCallSite,
+              "debug scope and its parent are inlined at different call sites");
+      checkDebugScope(parent);
+    }
+  }
+
   void checkInstructionsDebugInfo(SILInstruction *inst) {
     // First verify structural debug info information.
     inst->verifyDebugInfo();
@@ -2101,9 +2117,7 @@ public:
     auto *debugScope = inst->getDebugScope();
     if (debugScope && !maybeScopeless(*inst))
       require(debugScope, "instruction has a location, but no scope");
-    require(!debugScope ||
-                debugScope->getParentFunction() == inst->getFunction(),
-            "debug scope of instruction belongs to a different function");
+    checkDebugScope(debugScope);
 
     checkDebugVariable(inst);
   }
@@ -5530,6 +5544,17 @@ public:
                       CI->getOperand()->getType(),
                       CI->getType());
     verifyLocalArchetype(CI, CI->getType().getASTType());
+
+    // The cast examines the operand through its source formal type, so the
+    // operand must be the maximally-abstracted lowering of that formal type,
+    // which is how SILGen produces it. This rejects an operand at the wrong
+    // abstraction level.
+    auto loweredSrcTy = F.getLoweredType(AbstractionPattern::getOpaque(),
+                                         CI->getSourceFormalType());
+    requireSameType(CI->getOperand()->getType().getObjectType(),
+                    loweredSrcTy.getObjectType(),
+                    "unconditional_checked_cast operand must be the "
+                    "maximally-abstracted lowering of its source formal type");
   }
 
   // Make sure that opcodes handled by isRCIdentityPreservingCast cannot cast

@@ -38,7 +38,7 @@ The constituent parts of a normal conformance are the following:
 \item The \textbf{protocol declaration} being conformed to.
 \item The \textbf{conforming context} where this normal conformance is declared, either the nominal type declaration itself, or one of its extensions. This is a \index{declaration context!normal conformance}declaration context (\ChapRef{chap:decls}).
 \item The \index{generic signature!normal conformance}\textbf{generic signature} of the conforming context. If the conformance context is a constrained extension, this generic signature has additional requirements not present in the extended type's generic signature; we say that we have a \emph{conditional conformance} (\SecRef{sec:conditional conformances}).
-\item A \textbf{type witness} for each associated type declared by the protocol. This is an interface type written using the generic signature of the conformance (\SecRef{type witnesses}).
+\item A \textbf{type witness} for each associated type declared by the protocol. This is an interface type written using the generic signature of the conformance (\SecRef{sec:type witnesses}).
 \item An \textbf{associated conformance} for each associated conformance requirement of the protocol. This is another conformance, with the appropriate subject type. Among other things, given a conformance to a derived protocol, this allows us to recover the conformance of the same type to a base protocol (\SecRef{associated conformances}).
 \item A \textbf{value witness} for each \index{value requirement}value requirement of the protocol. This is a reference to a value declaration, together with a substitution map. The value declaration is either a member of the conforming nominal type, an extension, a \index{superclass type}superclass, or a \index{protocol extension}protocol extension.
 \end{itemize}
@@ -54,7 +54,7 @@ protocol Shape {}
 class Polygon: Shape {}
 class Square: Polygon {}
 \end{Verbatim}
-When building the conformance lookup table for a subclass, we wrap each superclass conformance in a new \index{subclassing}\IndexDefinition{inherited conformance}\emph{inherited conformance} structure, which consists of the subclass type, together with the superclass conformance:
+When building the conformance lookup table for a subclass, we wrap each superclass conformance in a new \index{class inheritance}\IndexDefinition{inherited conformance}\emph{inherited conformance} structure, which consists of the subclass type, together with the superclass conformance:
 \begin{center}
 \begin{tikzpicture}[node distance=0.5cm]
 \node (SquareShape) [type, rectangle split, rectangle split parts=2] {\vphantom{p}inherited conformance\nodepart{two}\texttt{Square:~Shape}};
@@ -120,7 +120,7 @@ Suppose we declare a concrete \texttt{MyKey} type in a common module, and then t
 
 We run into the same problem at run time, with library evolution. Suppose a vendor publishes \texttt{MyKey} in a shared library, and a third party defines a retroactive conformance of \texttt{MyKey} to \texttt{Hashable} in their binary. If the vendor then updates their library to include a conformance of \texttt{MyKey} to \texttt{Hashable} and the client runs their binary without recompiling, both witness tables will be visible to the Swift runtime. A \index{dynamic cast}dynamic cast of \texttt{MyKey} to \texttt{Hashable} may end up using the witness table for either conformance.
 
-Avoiding the declaration of conformances which require the \verb|@retroactive| attribute mostly eliminates this possibility, but it does not foreclose it entirely, because \index{subclassing!coherence}subclassing, in conjunction with library evolution, can \index{limitation!conformance coherence and subclassing}introduce overlapping conformances. Suppose that a vendor publishes a \texttt{Farm} shared library which declares an open class and a protocol:
+Avoiding the declaration of conformances which require the \verb|@retroactive| attribute mostly eliminates this possibility, but it does not foreclose it entirely, because \index{class inheritance!coherence}subclassing, in conjunction with library evolution, can \index{limitation!coherence with class inheritance}introduce overlapping conformances. Suppose that a vendor publishes a \texttt{Farm} shared library which declares an open class and a protocol:
 \begin{Verbatim}
 public protocol Crop {}
 
@@ -286,7 +286,7 @@ We can look up conformances, where \IndexSetDefinition{proto}{\ProtoObj}$\ProtoO
 \[\ProtoObj \otimes \TypeObj{G} \longrightarrow \ConfObj{G}\]
 Furthermore, we saw that the $\otimes$ operator is associative, so parentheses are never required to disambiguate the result of an expression.
 
-\section{Type Witnesses}\label{type witnesses}
+\section{Type Witnesses}\label{sec:type witnesses}
 
 In order to conform to a protocol with associated types, a nominal type declaration must declare a \IndexDefinition{type witness}\emph{type witness} for each \index{associated type declaration!type witness}associated type. There are four ways to declare a type witness in the source language:
 \begin{enumerate}
@@ -721,7 +721,7 @@ Hence the four fundamental semantic objects in the Swift generics implementation
 
 The final section of this chapter is about \IndexDefinition{associated type inference}\emph{associated type inference}. A more accurate name for it would be ``type witness inference,'' because we're actually inferring the type witnesses in a conformance; but the current name is what we use. What follows is not a complete description of this language feature, but it is sufficient to serve as a quick reference, and also to demonstrate an important theoretical result.
 
-The reader may wish to review \SecRef{type witnesses}, which listed four ways of declaring type witnesses. Associated type inference handles cases 2, 3, and 4 in that list. Therefore, we end up here if we are unable to resolve at least one type witness of a \index{normal conformance!associated type inference}normal conformance by case 1, that is, a qualified lookup into the conforming type. We proceed as follows:
+The reader may wish to review \SecRef{sec:type witnesses}, which listed four ways of declaring type witnesses. Associated type inference handles cases 2, 3, and 4 in that list. Therefore, we end up here if we are unable to resolve at least one type witness of a \index{normal conformance!associated type inference}normal conformance by case 1, that is, a qualified lookup into the conforming type. We proceed as follows:
 \begin{enumerate}
 \item We build a data structure to describe our problem.
 \item We find all solutions to the problem described by this data structure.

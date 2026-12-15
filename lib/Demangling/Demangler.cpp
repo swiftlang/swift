@@ -1679,19 +1679,26 @@ NodePointer Demangler::demangleExtensionContext() {
 /// return type they refer back to.
 /// Implementation for \c setParentForOpaqueReturnTypeNodes. Don't invoke
 /// directly.
-static void setParentForOpaqueReturnTypeNodesImpl(
+///
+/// Returns false if we reached max recursion depth, or \p getParentID failed.
+static bool setParentForOpaqueReturnTypeNodesImpl(
     Demangler &D, Node &visitedNode,
-    llvm::function_ref<StringRef()> getParentID) {
+    llvm::function_ref<StringRef()> getParentID, unsigned depth) {
+  if (depth > D.getDepthLimit())
+    return false;
+
   if (visitedNode.getKind() == Node::Kind::OpaqueReturnType) {
     // If this node is not already parented, parent it.
     if (visitedNode.hasChildren() && visitedNode.getLastChild()->getKind() ==
                                          Node::Kind::OpaqueReturnTypeParent) {
-      return;
+      return true;
     }
-    visitedNode.addChild(D.createNode(Node::Kind::OpaqueReturnTypeParent,
-                                      StringRef(getParentID())),
-                         D);
-    return;
+    StringRef parentID = getParentID();
+    if (parentID.empty())
+      return false;
+    visitedNode.addChild(
+        D.createNode(Node::Kind::OpaqueReturnTypeParent, parentID), D);
+    return true;
   }
 
   // If this node is one that may in turn define its own opaque return type,
@@ -1700,13 +1707,16 @@ static void setParentForOpaqueReturnTypeNodesImpl(
   if (visitedNode.getKind() == Node::Kind::Function ||
       visitedNode.getKind() == Node::Kind::Variable ||
       visitedNode.getKind() == Node::Kind::Subscript) {
-    return;
+    return true;
   }
 
   for (Node *child : visitedNode) {
     assert(child);
-    setParentForOpaqueReturnTypeNodesImpl(D, *child, getParentID);
+    if (!setParentForOpaqueReturnTypeNodesImpl(D, *child, getParentID,
+                                               depth + 1))
+      return false;
   }
+  return true;
 }
 
 /// Associate any \c OpaqueReturnType nodes with the declaration whose opaque
@@ -1717,14 +1727,20 @@ static Node *setParentForOpaqueReturnTypeNodes(Demangler &D, Node *parent,
   if (!parent || !visitedNode)
     return nullptr;
   std::string parentID;
-  setParentForOpaqueReturnTypeNodesImpl(D, *visitedNode, [&] {
-    if (!parentID.empty())
-      return StringRef(parentID);
-    const auto mangleResult = mangleNode(parent, Flavor);
-    assert(mangleResult.isSuccess());
-    parentID = mangleResult.result();
+  auto getParentID = [&]() -> StringRef {
+    if (parentID.empty()) {
+      // A declaration nested too deeply to remangle has no parent ID to give
+      // its opaque return types, so the demangling fails.
+      const auto mangleResult = mangleNode(parent, Flavor);
+      if (!mangleResult.isSuccess())
+        return StringRef();
+      parentID = mangleResult.result();
+    }
     return StringRef(parentID);
-  });
+  };
+  if (!setParentForOpaqueReturnTypeNodesImpl(D, *visitedNode, getParentID,
+                                             /*depth=*/0))
+    return nullptr;
   return parent;
 }
 
@@ -2240,7 +2256,9 @@ NodePointer Demangler::demangleBoundGenericType() {
   NodePointer Nominal = popTypeAndGetAnyGeneric();
   if (!Nominal)
     return nullptr;
-  NodePointer BoundNode = demangleBoundGenericArgs(Nominal, TypeListList, 0);
+  NodePointer BoundNode = demangleBoundGenericArgs(Nominal, TypeListList,
+                                                   /*TypeListIdx=*/0,
+                                                   /*depth=*/0);
   if (!BoundNode)
     return nullptr;
   addChild(BoundNode, RetroactiveConformances);
@@ -2269,11 +2287,14 @@ bool Demangle::nodeConsumesGenericArgs(Node *node) {
 
 NodePointer Demangler::demangleBoundGenericArgs(NodePointer Nominal,
                                     const Vector<NodePointer> &TypeLists,
-                                    size_t TypeListIdx) {
+                                    size_t TypeListIdx, unsigned depth) {
   // TODO: This would be a lot easier if we represented bound generic args
   // flatly in the demangling tree, since that's how they're mangled and also
   // how the runtime generally wants to consume them.
-  
+
+  if (depth > DepthLimit)
+    return nullptr;
+
   if (!Nominal)
     return nullptr;
 
@@ -2313,7 +2334,7 @@ NodePointer Demangler::demangleBoundGenericArgs(NodePointer Nominal,
     NodePointer BoundParent = nullptr;
     if (Context->getKind() == Node::Kind::Extension) {
       BoundParent = demangleBoundGenericArgs(Context->getChild(1), TypeLists,
-                                             TypeListIdx);
+                                             TypeListIdx, depth + 1);
       BoundParent = createWithChildren(Node::Kind::Extension,
                                        Context->getFirstChild(),
                                        BoundParent);
@@ -2322,7 +2343,8 @@ NodePointer Demangler::demangleBoundGenericArgs(NodePointer Nominal,
         addChild(BoundParent, Context->getChild(2));
       }
     } else {
-      BoundParent = demangleBoundGenericArgs(Context, TypeLists, TypeListIdx);
+      BoundParent = demangleBoundGenericArgs(Context, TypeLists, TypeListIdx,
+                                             depth + 1);
     }
     // Rebuild this type with the new parent type, which may have
     // had its generic arguments applied.
@@ -3395,6 +3417,9 @@ NodePointer Demangler::demangleAutoDiffSubsetParametersThunk() {
     return nullptr;
   result = addChild(result, demangleIndexSubset());
   if (!nextIf('P'))
+    return nullptr;
+  result = addChild(result, demangleIndexSubset());
+  if (!nextIf('R'))
     return nullptr;
   return result;
 }

@@ -63,7 +63,7 @@ func class_archetype_to_class_archetype
 <T:ClassBound, U:ClassBound>(_ t:T) -> U {
   return t as! U
   // Error bridging can change the identity of class-constrained archetypes.
-  // CHECK: [[DOWNCAST:%.*]] = unconditional_checked_cast {{%.*}} : $T to U
+  // CHECK: [[DOWNCAST:%.*]] = unconditional_checked_cast T in {{%.*}} : $T to U
   // CHECK: return [[DOWNCAST]] : $U
 }
 
@@ -110,7 +110,7 @@ func opaque_archetype_is_loadable_concrete
 func class_archetype_to_class
 <T:ClassBound>(_ t:T) -> C {
   return t as! C
-  // CHECK: [[DOWNCAST:%.*]] = unconditional_checked_cast {{%.*}} to C
+  // CHECK: [[DOWNCAST:%.*]] = unconditional_checked_cast {{.*}} in {{%.*}} to C
   // CHECK: return [[DOWNCAST]] : $C
 }
 
@@ -162,7 +162,7 @@ func opaque_existential_is_class_archetype
 func class_existential_to_class_archetype
 <T:ClassBound>(_ p:ClassBound) -> T {
   return p as! T
-  // CHECK: [[DOWNCAST:%.*]] = unconditional_checked_cast {{%.*}} : $any ClassBound to T
+  // CHECK: [[DOWNCAST:%.*]] = unconditional_checked_cast any ClassBound in {{%.*}} : $any ClassBound to T
   // CHECK: return [[DOWNCAST]] : $T
 }
 
@@ -203,7 +203,7 @@ func opaque_existential_is_loadable_concrete(_ p: NotClassBound) -> Bool {
 // CHECK-LABEL: sil hidden [ossa] @$s13generic_casts021class_existential_to_C0{{[_0-9a-zA-Z]*}}F
 func class_existential_to_class(_ p: ClassBound) -> C {
   return p as! C
-  // CHECK: [[DOWNCAST:%.*]] = unconditional_checked_cast {{%.*}} to C
+  // CHECK: [[DOWNCAST:%.*]] = unconditional_checked_cast {{.*}} in {{%.*}} to C
   // CHECK: return [[DOWNCAST]] : $C
 }
 

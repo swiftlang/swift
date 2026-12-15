@@ -254,6 +254,8 @@ SILFunctionType_getNumIndirectFormalResultsWithError(BridgedCanType);
 
 BRIDGED_INLINE SwiftInt SILFunctionType_getNumPackResults(BridgedCanType);
 
+BRIDGED_INLINE SwiftInt SILFunctionType_getNumDirectFormalResults(BridgedCanType);
+
 SWIFT_IMPORT_UNSAFE BRIDGED_INLINE OptionalBridgedResultInfo SILFunctionType_getErrorResult(BridgedCanType);
 
 SWIFT_IMPORT_UNSAFE BRIDGED_INLINE
@@ -789,6 +791,8 @@ struct BridgedSILDebugVariable {
   BRIDGED_INLINE bool isLet() const;
   BRIDGED_INLINE void clearType();
   BRIDGED_INLINE void clearDIExpr();
+  BRIDGED_INLINE bool isSameVariable(const BridgedSILDebugVariable &other) const;
+  BRIDGED_INLINE SwiftInt getVariableHash() const;
 };
 
 struct BridgedInstruction {
@@ -1023,6 +1027,10 @@ struct BridgedInstruction {
   BRIDGED_INLINE void CopyAddrInst_setIsInitializationOfDest(bool isInitializationOfDest) const;
   BRIDGED_INLINE bool TupleAddrConstructorInst_isInitializationOfDest() const;
   BRIDGED_INLINE void TupleAddrConstructorInst_setIsInitializationOfDest(bool isInitializationOfDest) const;
+  BRIDGED_INLINE bool StoreWeakInst_isInitializationOfDest() const;
+  BRIDGED_INLINE void StoreWeakInst_setIsInitializationOfDest(bool isInitializationOfDest) const;
+  BRIDGED_INLINE bool StoreUnownedInst_isInitializationOfDest() const;
+  BRIDGED_INLINE void StoreUnownedInst_setIsInitializationOfDest(bool isInitializationOfDest) const;
   BRIDGED_INLINE bool DeallocBoxInst_isDeadEnd() const;
   BRIDGED_INLINE bool ExplicitCopyAddrInst_isTakeOfSrc() const;
   BRIDGED_INLINE bool ExplicitCopyAddrInst_isInitializationOfDest() const;

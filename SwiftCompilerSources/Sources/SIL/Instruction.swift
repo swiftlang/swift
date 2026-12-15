@@ -477,8 +477,27 @@ final public class StoreInst : Instruction, StoringInstruction {
   public override var mayCallFunction: Bool { storeOwnership == .assign }
 }
 
-final public class StoreWeakInst : Instruction, StoringInstruction { }
-final public class StoreUnownedInst : Instruction, StoringInstruction { }
+final public class StoreWeakInst : Instruction, StoringInstruction {
+  public var isInitializationOfDestination: Bool {
+    bridged.StoreWeakInst_isInitializationOfDest()
+  }
+  public func set(isInitializationOfDestination: Bool, _ context: some MutatingContext) {
+    context.notifyInstructionsChanged()
+    bridged.StoreWeakInst_setIsInitializationOfDest(isInitializationOfDestination)
+    context.notifyInstructionChanged(self)
+  }
+}
+
+final public class StoreUnownedInst : Instruction, StoringInstruction {
+  public var isInitializationOfDestination: Bool {
+    bridged.StoreUnownedInst_isInitializationOfDest()
+  }
+  public func set(isInitializationOfDestination: Bool, _ context: some MutatingContext) {
+    context.notifyInstructionsChanged()
+    bridged.StoreUnownedInst_setIsInitializationOfDest(isInitializationOfDestination)
+    context.notifyInstructionChanged(self)
+  }
+}
 
 final public class AssignInst : Instruction, StoringInstruction {
   // must match with enum class swift::AssignOwnershipQualifier

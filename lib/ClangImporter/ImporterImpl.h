@@ -82,6 +82,8 @@ class ModuleFile;
 
 namespace swift {
 
+class ClangDiagnosticConsumer;
+
 class ASTContext;
 class ClassDecl;
 class ConstructorDecl;
@@ -591,6 +593,13 @@ private:
   /// modules.
   std::unique_ptr<clang::CompilerInstance> Instance;
 
+  /// The Swift diagnostic consumer installed on \c Instance. Clang may wrap
+  /// the consumer in a \c ChainedDiagnosticConsumer (e.g. when
+  /// -serialize-diagnostics is given), so the diagnostics engine's client
+  /// must not be assumed to be a \c ClangDiagnosticConsumer. Owned by the
+  /// diagnostics engine of \c Instance.
+  ClangDiagnosticConsumer *DiagClient = nullptr;
+
   /// Clang compiler action, which is used to actually run the
   /// parser.
   std::unique_ptr<clang::FrontendAction> Action;
@@ -761,6 +770,19 @@ public:
   /// The declarations, or templates, with SWIFT_NOESCAPE annotations that were
   /// already diagnosed. Unannotated declarations are not recorded.
   llvm::DenseSet<const clang::Decl *> CheckedNoEscapeAnnotations;
+
+  /// The locations of the SWIFT_STABLE_VIEW annotations already diagnosed. A
+  /// declaration can be imported more than once, and every template
+  /// instantiation has its own copy of the annotation at the same location.
+  llvm::DenseSet<clang::SourceLocation> DiagnosedStableViewAttrs;
+
+  /// Whether a diagnostic about the SWIFT_STABLE_VIEW annotation \p attr should
+  /// be emitted, i.e. it has not been diagnosed yet. Records it as diagnosed.
+  bool shouldDiagnoseStableView(const clang::SwiftAttrAttr *attr);
+
+  /// Warn that the SWIFT_STABLE_VIEW annotation \p attr is ignored because it
+  /// is not on a function.
+  void diagnoseMisplacedStableView(const clang::SwiftAttrAttr *attr);
 
   // Caches used by ObjCInterfaceAndImplementationRequest.
   llvm::DenseMap<Decl *, Decl *> ImplementationsByInterface;
@@ -938,6 +960,16 @@ public:
   /// factories that it returns are members of \a Record.
   llvm::ArrayRef<ValueDecl *>
   lookupAndImportSynthesizedFactories(ClassDecl *Record);
+
+  /// Define \a ctor if it is a defaulted or inheriting constructor that Clang
+  /// has declared but not defined, so that it can be called from Swift.
+  ///
+  /// Clang only defines these by itself when they are ODR-used from C++.
+  void defineConstructorIfNeeded(const clang::CXXConstructorDecl *ctor);
+
+  /// Declare the constructors of \a record that Clang only declares when they
+  /// are needed, so that they are among \a record's members.
+  void declareImplicitConstructors(const clang::CXXRecordDecl *record);
 
   /// Info about a Clang record decl possibly annotated with REFCOUNTED_PTR.
   ///
@@ -2846,6 +2878,13 @@ Identifier getOperatorName(ASTContext &ctx, Identifier op);
 TinyPtrVector<ValueDecl *> lookupDirectWithoutExtensions(NominalTypeDecl *decl,
                                                          DeclName name);
 
+/// Whether Clang can declare the implicit special members of \a record.
+/// Requires that \a record is complete and not dependent.
+bool canDeclareSpecialMembers(const clang::CXXRecordDecl *record);
+
+/// Whether \p decl carries one of the given swift_attrs. For a class template
+/// specialization that has not been instantiated yet, this reads the
+/// attributes of its template; see getSwiftAttrSource.
 bool hasSwiftAttribute(const clang::Decl *decl, ArrayRef<StringRef> attrs);
 bool hasOwnedValueAttr(const clang::RecordDecl *decl);
 bool hasUnsafeAPIAttr(const clang::Decl *decl);
@@ -2892,6 +2931,10 @@ bool isCopyabilityAnnotation(const clang::SwiftAttrAttr *attr);
 CxxValueSemanticsKind
 getCxxValueSemanticsKind(const clang::Type *type,
                          ClangImporter::Implementation &Impl);
+
+/// Emit the diagnostics related to the copyability of \p type.
+void diagnoseCxxValueSemantics(const clang::Type *type,
+                               ClangImporter::Implementation &Impl);
 
 /// Create the implicit 'newValue' parameter of a synthesized setter.
 ParamDecl *createNewValueParam(ASTContext &ctx, Type type, DeclContext *dc);
@@ -2995,6 +3038,33 @@ struct RedundantReturnsIndependentValue {
 std::optional<RedundantReturnsIndependentValue>
 getRedundantReturnsIndependentValue(const clang::FunctionDecl *decl,
                                     ASTContext &ctx);
+
+/// Whether \p type is a pointer or reference to a foreign reference type.
+bool clangTypeIsForeignReference(clang::QualType type, ASTContext &ctx);
+
+/// The SWIFT_STABLE_VIEW annotation of \p decl or any of its redeclarations,
+/// if there is one.
+const clang::SwiftAttrAttr *getStableViewAttr(const clang::FunctionDecl *decl);
+
+/// Why SWIFT_STABLE_VIEW has no effect on a function. The order of the cases
+/// matches stable_view_has_no_effect.
+enum class RedundantStableView : unsigned {
+  NoForeignReferenceSource,
+  UnsupportedResult,
+  Constructor,
+  OverloadedOperator,
+  PropertyAccessor,
+};
+
+/// Why SWIFT_STABLE_VIEW on \p decl has no effect: it only affects functions
+/// returning a std::span, a __counted_by pointer or a reference that depends on
+/// a foreign reference type through 'lifetimebound' on 'this' or a parameter.
+/// Returns nothing if the annotation is absent or has an effect, and for a
+/// declaration the importer synthesized. In a template instantiation, a result
+/// or source type that depends on a template parameter is not reported, since
+/// the annotation may have an effect for other template arguments.
+std::optional<RedundantStableView>
+getRedundantStableView(const clang::FunctionDecl *decl, ASTContext &ctx);
 
 inline clang::QualType desugarIfBoundsAttributed(clang::QualType type) {
   if (auto BAT = dyn_cast<clang::BoundsAttributedType>(type))

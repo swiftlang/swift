@@ -1795,7 +1795,7 @@ bb0(%0 : @guaranteed $ChildClass):
   %4 = function_ref @copyParentClass : $@convention(thin) (@guaranteed ParentClass) -> @owned ParentClass
   %5 = apply %4(%3) : $@convention(thin) (@guaranteed ParentClass) -> @owned ParentClass
   %6 = unchecked_ref_cast %5 : $ParentClass to $ChildClass
-  %7 = unconditional_checked_cast %6 : $ChildClass to @dynamic_self ChildClass
+  %7 = unconditional_checked_cast ChildClass in %6 : $ChildClass to @dynamic_self ChildClass
   %8 = move_value [lexical] [var_decl] %7 : $ChildClass
   debug_value %8 : $ChildClass, let, name "copy"
   destroy_value %3 : $ParentClass

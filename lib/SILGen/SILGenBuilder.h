@@ -326,11 +326,8 @@ public:
 
   using SILBuilder::createUnconditionalCheckedCast;
   ManagedValue createUnconditionalCheckedCast(
-      SILLocation loc,
-      CheckedCastInstOptions options,
-      ManagedValue op,
-      SILType destLoweredTy,
-      CanType destFormalTy);
+      SILLocation loc, CheckedCastInstOptions options, ManagedValue op,
+      CanType srcFormalTy, SILType destLoweredTy, CanType destFormalTy);
 
   using SILBuilder::createCheckedCastBranch;
   void createCheckedCastBranch(SILLocation loc, bool isExact,

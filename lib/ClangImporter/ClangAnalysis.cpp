@@ -34,11 +34,45 @@ bool importer::hasImportReferenceAttr(const clang::RecordDecl *decl) {
   return hasSwiftAttribute(decl, {"import_reference"});
 }
 
+const clang::Decl *importer::getSwiftAttrSource(const clang::Decl *decl) {
+  // An explicit specialization has its own attributes, and an instantiated one
+  // has those of its pattern.
+  auto *spec = dyn_cast<clang::ClassTemplateSpecializationDecl>(decl);
+  if (!spec || spec->getSpecializationKind() != clang::TSK_Undeclared ||
+      spec->hasDefinition())
+    return decl;
+
+  auto *tmpl = spec->getSpecializedTemplate();
+  llvm::SmallVector<clang::ClassTemplatePartialSpecializationDecl *, 1>
+      partialSpecs;
+  tmpl->getPartialSpecializations(partialSpecs);
+  if (!partialSpecs.empty())
+    return decl;
+
+  // A member template of a class template specialization is instantiated
+  // without its swift_attrs, so find the template it was instantiated from, as
+  // Sema does when picking the pattern.
+  while (!tmpl->isMemberSpecialization()) {
+    auto *from = tmpl->getInstantiatedFromMemberTemplate();
+    if (!from)
+      break;
+    tmpl = from;
+  }
+
+  // Attributes propagate to later redeclarations only, and the template seen
+  // when the specialization was named may be an earlier one.
+  auto *pattern = tmpl->getTemplatedDecl();
+  if (auto *definition = pattern->getDefinition())
+    return definition;
+  return pattern->getMostRecentDecl();
+}
+
 bool importer::hasSwiftAttributeOnAnyRedecl(const clang::RecordDecl *decl,
                                             ArrayRef<StringRef> attrs) {
-  return llvm::any_of(decl->redecls(), [&](const clang::Decl *redecl) {
-    return hasSwiftAttribute(redecl, attrs);
-  });
+  return llvm::any_of(getSwiftAttrSource(decl)->redecls(),
+                      [&](const clang::Decl *redecl) {
+                        return hasSwiftAttribute(redecl, attrs);
+                      });
 }
 
 bool importer::isForeignReferenceRecord(const clang::RecordDecl *decl,
@@ -57,11 +91,7 @@ bool importer::isForeignReferenceRecord(const clang::RecordDecl *decl,
 }
 
 bool importer::hasImportAsOpaquePointerAttr(const clang::RecordDecl *decl) {
-  return llvm::any_of(decl->specific_attrs<clang::SwiftAttrAttr>(),
-                      [](const clang::SwiftAttrAttr *swiftAttr) {
-                        return swiftAttr->getAttribute() ==
-                               "import_opaque_pointer";
-                      });
+  return hasSwiftAttribute(decl, {"import_opaque_pointer"});
 }
 
 //===----------------------------------------------------------------------===//
@@ -178,7 +208,7 @@ struct RetainReleaseInfo {
     // the whole chain. Key on the attribute string, so that a copy inherited by
     // a later redeclaration is not counted as a second annotation.
     llvm::SmallDenseSet<StringRef, 2> seen;
-    for (auto *redecl : decl->redecls()) {
+    for (auto *redecl : getSwiftAttrSource(decl)->redecls()) {
       for (auto *attr : redecl->specific_attrs<clang::SwiftAttrAttr>()) {
         StringRef attrStr = attr->getAttribute();
         StringRef name = attrStr;
@@ -1414,17 +1444,12 @@ UnusableForeignType ClangImporter::exposesUnusableForeignType(Type type) {
 // Unsafe projection ("__fooUnsafe") analysis
 //===----------------------------------------------------------------------===//
 
-/// Is \a type a pointer or reference to a foreign reference type?
-static bool clangTypeIsForeignReference(const clang::QualType type,
-                                        ASTContext &ctx) {
+bool importer::clangTypeIsForeignReference(const clang::QualType type,
+                                           ASTContext &ctx) {
   if (!type->isPointerOrReferenceType())
     return false;
   auto *pointee = type->getPointeeType().getCanonicalType()->getAsRecordDecl();
-  if (!pointee)
-    return false;
-  auto info = evaluateOrDefault(ctx.evaluator,
-                                ForeignReferenceTypeInfoRequest({pointee}), {});
-  return info.isReference();
+  return pointee && isForeignReferenceRecord(pointee, ctx.evaluator);
 }
 
 static bool hasCustomCopyOrMoveConstructor(const clang::CXXRecordDecl *decl) {
@@ -1638,6 +1663,81 @@ importer::getRedundantReturnsIndependentValue(const clang::FunctionDecl *decl,
       return std::nullopt;
 
   return result;
+}
+
+const clang::SwiftAttrAttr *
+importer::getStableViewAttr(const clang::FunctionDecl *decl) {
+  // The importer may import an earlier redeclaration than the annotated one,
+  // e.g. the declaration of a member function rather than its out-of-line
+  // definition. The most recent one inherits the annotations of all others.
+  for (const auto *attr :
+       decl->getMostRecentDecl()->specific_attrs<clang::SwiftAttrAttr>())
+    if (attr->getAttribute() == "stable_view")
+      return attr;
+  return nullptr;
+}
+
+std::optional<importer::RedundantStableView>
+importer::getRedundantStableView(const clang::FunctionDecl *decl,
+                                 ASTContext &ctx) {
+  if (decl->isImplicit() || !getStableViewAttr(decl))
+    return std::nullopt;
+
+  using Kind = RedundantStableView;
+  if (isa<clang::CXXConstructorDecl>(decl))
+    return Kind::Constructor;
+
+  const clang::FunctionDecl *pattern = decl->getTemplateInstantiationPattern();
+
+  // Only a std::span, a __counted_by pointer or a reference can be wrapped in
+  // cells, which C++ can mutate through aliases.
+  if (!pattern || !pattern->getReturnType()->isInstantiationDependentType()) {
+    clang::QualType resultType = decl->getReturnType();
+    if (resultType->isLValueReferenceType()) {
+      if (decl->isOverloadedOperator())
+        return Kind::OverloadedOperator;
+    } else {
+      const auto *CAT = resultType->getAs<clang::CountAttributedType>();
+      const auto *record = resultType->getAsTagDecl();
+      bool isStdSpan =
+          record && record->isInStdNamespace() && record->getName() == "span";
+      if (!isStdSpan && (!CAT || CAT->isCountInBytes()))
+        return Kind::UnsupportedResult;
+    }
+  }
+
+  // The type of 'this' if it is a 'lifetimebound' source.
+  auto getLifetimeboundThisType = [](const clang::FunctionDecl *fn) {
+    const auto *method = dyn_cast<clang::CXXMethodDecl>(fn);
+    if (!method || !method->isImplicitObjectMemberFunction() ||
+        !getFirstImplicitObjectParamAnnotation<clang::LifetimeBoundAttr>(
+            method))
+      return clang::QualType();
+    return method->getThisType();
+  };
+
+  // Whether a 'lifetimebound' source is a foreign reference type may depend on
+  // the template arguments. This includes 'this' in a member of a class
+  // template.
+  if (pattern) {
+    clang::QualType thisType = getLifetimeboundThisType(pattern);
+    if (!thisType.isNull() && thisType->isInstantiationDependentType())
+      return std::nullopt;
+    for (const auto *param : pattern->parameters())
+      if (param->hasAttr<clang::LifetimeBoundAttr>() &&
+          param->getType()->isInstantiationDependentType())
+        return std::nullopt;
+  }
+
+  clang::QualType thisType = getLifetimeboundThisType(decl);
+  if (!thisType.isNull() && clangTypeIsForeignReference(thisType, ctx))
+    return std::nullopt;
+  if (llvm::any_of(decl->parameters(), [&](const clang::ParmVarDecl *param) {
+        return param->hasAttr<clang::LifetimeBoundAttr>() &&
+               clangTypeIsForeignReference(param->getType(), ctx);
+      }))
+    return std::nullopt;
+  return Kind::NoForeignReferenceSource;
 }
 
 /// Whether a note at \p loc would land in a system header. Such a note names
@@ -1909,11 +2009,10 @@ CustomAttr *importer::getRefCountedPtrAttr(Decl *decl) {
 
 /// Whether \p decl is annotated with SWIFT_REFCOUNTED_PTR
 static bool hasRefCountedPtrSwiftAttr(const clang::CXXRecordDecl *decl) {
-  return llvm::any_of(decl->specific_attrs<clang::SwiftAttrAttr>(),
-                      [](const clang::SwiftAttrAttr *attr) {
-                        return attr->getAttribute().starts_with(
-                            "@_refCountedPtr");
-                      });
+  return llvm::any_of(
+      getSwiftAttrs(decl), [](const clang::SwiftAttrAttr *attr) {
+        return attr->getAttribute().starts_with("@_refCountedPtr");
+      });
 }
 
 ClangImporter::Implementation::RefCountedPtrInfo
@@ -1984,6 +2083,7 @@ ClangImporter::Implementation::validateRefCountedPtr(NominalTypeDecl *Record) {
     // deleted ctors aren't bridgeable. The selected constructor is
     // relied on during SILGen to introduce implicit bridging.
     std::optional<int> selectedRank;
+    declareImplicitConstructors(clangRecord);
     for (auto *clangCtor : clangRecord->ctors()) {
       if (clangCtor->isDeleted() || clangCtor->getNumParams() != 1)
         continue;
@@ -1998,6 +2098,9 @@ ClangImporter::Implementation::validateRefCountedPtr(NominalTypeDecl *Record) {
         // Not a pointer or lvalue reference (e.g., rvalue ref).
         continue;
       }
+
+      if (clangCtor->isInvalidDecl())
+        continue;
 
       auto *ctor = dyn_cast_or_null<ConstructorDecl>(
           importDecl(clangCtor, CurrentVersion));

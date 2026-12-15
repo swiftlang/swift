@@ -888,6 +888,30 @@ static CanType removeExecutionSemantics(CanType type) {
       ->getCanonicalType();
 }
 
+static CanType removeAddressableParams(CanType type) {
+  auto fnType = dyn_cast<AnyFunctionType>(type);
+  if (!fnType)
+    return type;
+
+  auto newResult = removeAddressableParams(fnType.getResult());
+  if (newResult == fnType.getResult() &&
+      llvm::none_of(fnType->getParams(),
+                    [](const auto &param) { return param.isAddressable(); }))
+    return type;
+
+  SmallVector<AnyFunctionType::Param, 4> newParams;
+  for (const auto &param : fnType->getParams())
+    newParams.push_back(
+        param.withFlags(param.getParameterFlags().withAddressable(false)));
+
+  std::optional<AnyFunctionType::ExtInfo> extInfo;
+  if (fnType->hasExtInfo())
+    extInfo = fnType->getExtInfo();
+  return CanAnyFunctionType::get(fnType.getOptGenericSignature(),
+                                 AnyFunctionType::CanParamArrayRef(newParams),
+                                 fnType.getYields(), newResult, extInfo);
+}
+
 /// Given a set of declarations whose names and generic signatures have matched,
 /// figure out which of these declarations have been shadowed by others.
 static void recordShadowedDeclsAfterSignatureMatch(
@@ -914,6 +938,11 @@ static void recordShadowedDeclsAfterSignatureMatch(
     else
       type = removeExecutionSemantics(
           removeThrownError(decl->getInterfaceType()->getCanonicalType()));
+
+    // Addressability doesn't distinguish overloads. Ignore it so that, e.g., a
+    // Swift declaration shadows an imported C++ one whose `const T &`
+    // parameters (or `self`) the importer marks `@_addressable`.
+    type = removeAddressableParams(type);
 
     // Strip `@Sendable` annotations for declarations that come from
     // or are exposed to Objective-C to make it possible to introduce

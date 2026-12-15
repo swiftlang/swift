@@ -422,6 +422,8 @@ T.A == T.D
 
 How does this example work? \ExRef{ex:reduced type vs reduced parameter}
 
+If two requirements are unordered wrt. \AlgRef{requirement order}, they conflict!
+
 \section{Compatibility Hacks}\label{sec:concrete contraction}
 
 \IndexFlag{disable-requirement-machine-concrete-contraction}
@@ -436,7 +438,7 @@ extension Box where Contents == Array<Int> {}
 \end{Verbatim}
 To build the generic signature of the extension, we take the generic signature of \texttt{Box}, and add the requirement $\SameReq{Contents}{Array<Int>}$, so requirement minimization starts with this list of requirements:
 \[\{\ConfReq{Contents}{Sequence},\,\SameReq{Contents}{Array<Int>}\}\]
-By \DefRef{conflicting req def}, we can understand the interaction between the two requirements by desugaring the requirement $\ConfReq{Array<Int>}{Sequence}$. We look up the conformance and see that this requirement is satisfied, so our original requirement $\ConfReq{Contents}{Sequence}$ is redundant. We're left with the same-type requirement $\SameReq{Contents}{Array<Int>}$, so here is our extension's generic signature:
+We can understand the interaction between the two requirements by desugaring the requirement $\ConfReq{Array<Int>}{Sequence}$. We look up the conformance and see that this requirement is satisfied, so our original requirement $\ConfReq{Contents}{Sequence}$ is redundant. We're left with the same-type requirement $\SameReq{Contents}{Array<Int>}$, so here is our extension's generic signature:
 \begin{quote}
 \begin{verbatim}
 <Contents where Contents == Array<Int>>
@@ -473,6 +475,7 @@ The experimental-string-processing generic signature that motivated concrete equ
 
 Key source files:
 \begin{itemize}
+\item \SourceFile{lib/AST/RequirementMachine/Diagnostics.cpp}
 \item \SourceFile{lib/AST/RequirementMachine/HomotopyReduction.cpp}
 \item \SourceFile{lib/AST/RequirementMachine/MinimalConformances.cpp}
 \item \SourceFile{lib/AST/RequirementMachine/NormalizeRewritePath.cpp}
@@ -483,5 +486,8 @@ Key source files:
 
 \apiref{rewriting::RewriteSystem}{class}
 See also \SecRef{src:symbols terms rules} and \SecRef{src:completion}.
+
+\apiref{RequirementError}{class}
+Represents a conflicting requirement detected by \IndexSource{requirement desugaring}requirement desugaring or property map construction.
 
 \end{document}

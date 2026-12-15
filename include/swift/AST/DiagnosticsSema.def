@@ -1035,6 +1035,11 @@ ERROR(cannot_import_embedded_module,none,
 ERROR(cannot_import_non_embedded_module,none,
       "module %0 cannot be imported in embedded Swift mode",
       (Identifier))
+GROUPED_WARNING(skipping_non_embedded_module_for_clang_module,
+                NonEmbeddedModuleSkipped, none,
+                "skipping non-embedded Swift module %0 and loading underlying "
+                "Clang module instead",
+                (Identifier))
 ERROR(volatile_is_experimental,none,
       "importing _Volatile module requires '-enable-experimental-feature Volatile'", ())
 
@@ -2336,6 +2341,14 @@ ERROR(cxx_self_ownership_unsupported,none,
       "'%select{borrowing|consuming}1'; a C++ method receives 'this' from its "
       "caller, so the implementation must take 'self' with default ownership",
       (const AbstractFunctionDecl *, unsigned))
+ERROR(cxx_func_requires_cxx_attr,none,
+      "%kind0 must be marked '@cxx' instead of %1 to implement C++ function "
+      "'%2'",
+      (ValueDecl *, DeclAttribute, StringRef))
+NOTE(cxx_func_cxx_linkage_here,none,
+     "'%0' has C++ language linkage; declare it 'extern \"C\"' to implement "
+     "it with %1",
+     (StringRef, DeclAttribute))
 ERROR(cxx_invalid_context,none,
       "%0 can only be applied to global functions or functions in extensions "
       "of C++ namespaces, structs, and classes", (DeclAttribute))
@@ -2372,6 +2385,10 @@ NOTE(cxx_reference_param_aliasing,none,
      "C++ callers may %select{modify %kind0 through another reference during "
      "the call|violate exclusive access to 'inout' %kind0}1",
      (ValueDecl *, bool))
+NOTE(cxx_self_aliasing,none,
+     "C++ code may %select{modify 'self' through another reference during "
+     "the call|violate exclusive access to 'self' during the call}0",
+     (bool))
 NOTE(cxx_reference_param_declared_here,none,
      "%select{parameter|%1}0 declared as a C++ reference here",
      (bool, const clang::NamedDecl *))
@@ -9692,6 +9709,11 @@ GROUPED_ERROR(dynamic_cast_involving_protocol_in_embedded_swift,
               EmbeddedRestrictions, none,
               "cannot perform a dynamic cast to a type involving %kind0 in Embedded Swift",
               (const Decl *))
+
+GROUPED_ERROR(keypath_protocol_member_in_embedded_swift,
+              EmbeddedRestrictions, none,
+              "cannot form a key path to protocol member %0 in Embedded Swift",
+              (const ValueDecl *))
 
 GROUPED_WARNING(open_existential_in_embedded_swift,
                 EmbeddedRestrictions, none,
