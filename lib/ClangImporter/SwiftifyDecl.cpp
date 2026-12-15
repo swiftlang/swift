@@ -571,6 +571,16 @@ SwiftifiableSizedByPointerType(const clang::ASTContext &ctx, Type swiftType,
   return isByteSized;
 }
 
+// Whether _SwiftifyImport can transform a pointer of type \p swiftType with
+// this attribute.
+static bool isSupportedCountedByPointer(const clang::ASTContext &ctx,
+                                        const clang::CountAttributedType *CAT,
+                                        Type swiftType) {
+  return CAT->isCountInBytes()
+             ? SwiftifiableSizedByPointerType(ctx, swiftType, CAT)
+             : !ConcretePointeeType(swiftType).isNull();
+}
+
 struct SwiftifyInfoPrinter {
   static const ssize_t SELF_PARAM_INDEX = -2;
   static const ssize_t RETURN_VALUE_INDEX = -1;
@@ -678,18 +688,10 @@ struct SwiftifyInfoFunctionPrinter : public SwiftifyInfoPrinter {
                             DiagnosedMissingNullableAsEmptySpanParam),
         Impl(Impl), MappedDecl(MappedDecl) {}
 
-  // Whether printCountedBy supports the type of this attribute's pointer.
-  bool isSupportedCountedByPointer(const clang::CountAttributedType *CAT,
-                                   Type swiftType) {
-    return CAT->isCountInBytes()
-               ? SwiftifiableSizedByPointerType(ctx, swiftType, CAT)
-               : !ConcretePointeeType(swiftType).isNull();
-  }
-
   // Whether printCountedBy supports this attribute.
   bool canPrintCountedBy(const clang::CountAttributedType *CAT,
                          Type swiftType) {
-    return isSupportedCountedByPointer(CAT, swiftType) &&
+    return isSupportedCountedByPointer(ctx, CAT, swiftType) &&
            SwiftCountExprEmitter(Impl, MappedDecl)
                .computeSwiftCountExpr(CAT->getCountExpr());
   }
@@ -697,7 +699,7 @@ struct SwiftifyInfoFunctionPrinter : public SwiftifyInfoPrinter {
   bool printCountedBy(const clang::CountAttributedType *CAT, Type swiftType,
                       ssize_t pointerIndex, bool isImplicitlyUnwrapped) {
     // Step 1: check if we support this attribute
-    if (!isSupportedCountedByPointer(CAT, swiftType))
+    if (!isSupportedCountedByPointer(ctx, CAT, swiftType))
       return false;
     bool isSizedBy = CAT->isCountInBytes();
     SwiftCountExprEmitter emitter(Impl, MappedDecl);
@@ -1733,22 +1735,52 @@ std::string emitSafeValueBinding(ClangImporter::Implementation &Impl,
   return bindingName;
 }
 
-/// Derive per-parameter bounds/nonescaping info by walking \p clangFD into
-/// \p infos, and flag the parameters referenced purely as another parameter's
-/// count (which are dropped from the forwarding call). \p infos is indexed by
-/// clang parameter position (`clangFD->getNumParams()` entries).
-void deriveParamInfo(const clang::FunctionDecl *clangFD,
+/// Derive per-parameter bounds/nonescaping info by walking \p clangFD, which
+/// is imported as \p importedAFD, into \p infos, and flag the parameters
+/// referenced purely as another parameter's count (which are dropped from the
+/// forwarding call). \p infos is indexed by clang parameter position
+/// (`clangFD->getNumParams()` entries). Returns false if a parameter has a
+/// bounds annotation that can't be transformed.
+bool deriveParamInfo(ClangImporter::Implementation &Impl,
+                     const AbstractFunctionDecl *importedAFD,
+                     const clang::FunctionDecl *clangFD,
                      llvm::SmallVectorImpl<SafeFFImplParamInfo> &infos) {
   DLOG_SCOPE("Deriving parameter info\n");
   assert(infos.empty());
-  for (const clang::ParmVarDecl *clangParam : clangFD->parameters())
-    infos.push_back(SafeFFImplParamInfo{ClangBoundsInfo::forParam(clangParam)});
+  SwiftCountExprEmitter SCEE(Impl, importedAFD);
+  for (const clang::ParmVarDecl *clangParam : clangFD->parameters()) {
+    SafeFFImplParamInfo info{ClangBoundsInfo::forParam(clangParam)};
+    if (!info.CAT) {
+      infos.push_back(info);
+      continue;
+    }
+
+    // _SwiftifyImport keeps a pointer it can't transform with its imported
+    // type. Don't replicate that here.
+    // Supporting a partially safe `@c @implementation` interface that could be
+    // made safe in the future doesn't make sense. If we allowed them now it
+    // would result in a source break for adopters of SafeFFImpl when we add
+    // support for more kinds of counted_by-like parameters in the future.
+    Type importedParamTy = getImportedParamType(importedAFD, clangParam);
+    if (!isSupportedCountedByPointer(clangFD->getASTContext(), info.CAT,
+                                     importedParamTy)) {
+      DLOG("Not a supported counted_by-like annotation\n");
+      return false;
+    }
+    if (!SCEE.computeSwiftCountExpr(info.CAT->getCountExpr())) {
+      DLOG("Count expression cannot be represented in Swift\n");
+      return false;
+    }
+
+    infos.push_back(info);
+  }
 
   // A bound may refer to a later parameter, so the elided parameters can only
   // be flagged once every entry exists.
   for (const SafeFFImplParamInfo &info : infos)
     if (std::optional<unsigned> idx = info.getReferencedParamIndex())
       infos[*idx].isElidedBoundsParam = true;
+  return true;
 }
 
 /// Emit the generated peer's `@c @implementation func NAME(PARAMS) -> RET {`
@@ -1949,7 +1981,8 @@ std::string SafeFFImplMacro::expandAttached(ASTContext &ctx,
   }
 
   llvm::SmallVector<SafeFFImplParamInfo, 16> infos;
-  deriveParamInfo(clangFD, infos);
+  if (!deriveParamInfo(Impl, importedAFD, clangFD, infos))
+    return cannotLower(safeDecl);
 
   Type resultTy = importedFD->getResultInterfaceType();
   if (resultTy && resultTy->isVoid())
