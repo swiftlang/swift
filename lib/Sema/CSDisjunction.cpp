@@ -558,8 +558,13 @@ retry_after_fail:
             updateCommonResultType(choiceResultType);
           } else if (choiceFnType->isCoroutine()) {
             // A call to a single-yield function has the yielded type.
-            updateCommonResultType(
-                getSingleYieldCallType(choiceFnType, argFnType->getResult()));
+            auto yield = choiceFnType->getSingleYield();
+            if (yield.isInOut()) {
+              // The call is an lvalue only once an overload is chosen.
+              markFailure();
+            } else {
+              updateCommonResultType(yield.getType());
+            }
           } else {
             updateCommonResultType(choiceFnType->getResult());
           }

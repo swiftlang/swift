@@ -169,12 +169,34 @@ func testInOutYields(_ s: inout Shelves, _ store: inout Store, _ a: inout [Int],
   s.count() -= 2
   s.row(0)[0] = "pear"
   s.row(0).append("kiwi")
+  modifyInt(&element(&a, at: 0))
+  swap(&element(&a, at: 0), &element(&b, at: 1))
   // CHECK: (call_expr type="@lvalue Shelves" location={{.*}}single_yield_functions_calls.swift:[[@LINE+1]]:{{[0-9]+}}
   store.shelf().count() = 1
   // CHECK: original_init=call_expr type="@lvalue Int" location={{.*}}single_yield_functions_calls.swift:[[@LINE+1]]:{{[0-9]+}}
   let v = element(&a, at: 0)
   show(s.count())
   _ = v
+}
+
+struct Grid {
+  var cells = [0]
+  mutating func cell(_ i: Int) -> yield inout Int { yield &cells[i] }
+  mutating func cell(_ name: String) -> yield inout Int { yield &cells[0] }
+}
+
+struct Floor {
+  var main = Grid()
+  mutating func grid(_ i: Int) -> yield inout Grid { yield &main }
+  mutating func grid(_ name: String) -> yield inout Grid { yield &main }
+}
+
+// Calls to overloads that yield the same `inout` type are lvalues too.
+func testSameYieldOverloads(_ g: inout Grid, _ f: inout Floor) {
+  g.cell(0) = 1
+  modifyInt(&g.cell("a"))
+  f.grid(0).cell(0) = 1
+  modifyInt(&f.grid("a").cell(0))
 }
 
 struct Plain {
