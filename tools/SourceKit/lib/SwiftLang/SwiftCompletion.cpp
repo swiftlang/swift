@@ -100,8 +100,7 @@ static void swiftCodeCompleteImpl(
   CompletionContext.setVerifyUSRToDecl(opts.verifyUSRToDecl);
 
   Lang.performWithParamsToCompletionLikeOperation(
-      UnresolvedInputFile, Offset, /*InsertCodeCompletionToken=*/true, Args,
-      FileSystem, CancellationToken,
+      UnresolvedInputFile, Offset, Args, FileSystem, CancellationToken,
       [&](CancellableResult<SwiftLangSupport::CompletionLikeOperationParams>
               ParamsResult) {
         ParamsResult.mapAsync<CodeCompleteResult>(
