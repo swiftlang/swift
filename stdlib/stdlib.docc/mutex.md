@@ -4,7 +4,7 @@
 
 ### Creating a Mutex
 
-- ``init_:)`
+- ``init_:)``
 
 ### Acquiring the lock
 
