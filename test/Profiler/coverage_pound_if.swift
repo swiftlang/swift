@@ -152,3 +152,20 @@ func poundIf10() -> Int {
 // CHECK-NEXT:    [[@LINE-7]]:3 -> [[@LINE-7]]:11 : skipped
 // CHECK-NEXT:    [[@LINE-6]]:3 -> [[@LINE-5]]:17 : skipped
 // CHECK-NEXT:  }
+
+// Clauses nested in an inactive clause, including version checks, are part of
+// the outer skipped region.
+func poundIf11() -> Int {
+  #if false
+    #if compiler(>=5)
+    return 1
+    #else
+    return 2
+    #endif
+  #endif
+  return 0
+}
+// CHECK-LABEL: sil_coverage_map {{.*}} "$s17coverage_pound_if0B4If11SiyF"
+// CHECK-NEXT:    [[@LINE-11]]:25 -> [[@LINE-2]]:2 : 0
+// CHECK-NEXT:    [[@LINE-11]]:3 -> [[@LINE-5]]:9 : skipped
+// CHECK-NEXT:  }
