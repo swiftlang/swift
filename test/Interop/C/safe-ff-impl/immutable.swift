@@ -13,6 +13,36 @@
 // functions, so no wrapper is expanded.
 // RUN: %target-verify-safe-ff-impl %t/header_diagnostics.swift -import-bridging-header %t/test.h -verify-additional-file %t/test.h -enable-experimental-feature SafeForeignFunctionImpl
 
+// Checks the expansion of the `_AddSafeFFImplPeer` macro for
+// `@c @implementation` functions implementing C functions with a
+// `__counted_by` or `__counted_by_or_null` pointer parameter whose pointee is
+// `const`.
+//
+// Each test function is named after its C declaration:
+//
+//   <attribute>_<pointee>_const[_ne][_<nullability>][_<count>]
+//       [_<result>][_impl_explicit_unsafe]
+//
+// All parts except <result> and `impl_explicit_unsafe` describe the
+// `__counted_by` or `__counted_by_or_null` parameter.
+//
+// - <attribute>: `cb` for `__counted_by`, `cbon` for `__counted_by_or_null`.
+// - <pointee>: `int`, `byte` (`unsigned char`) or `struct` (`struct point`).
+// - `const`: the pointee is `const`.
+// - `ne`: the parameter is `__noescape`.
+// - <nullability>: `nonnull` for `_Nonnull` or `nullable` for `_Nullable`.
+//   Omitted if the nullability is unspecified.
+// - <count>: `compound` for `size * len`; `compound_half_shared` for
+//   `size * len`, where `len` also bounds another pointer parameter,
+//   `void *__sized_by(len) y`; or `neg` for `-size`. Omitted for a plain
+//   count, `len`.
+// - <result>: `result_nonnull` for a `const char * _Nonnull` result or
+//   `result_nullable` for a `const char * _Nullable` one. Omitted for a
+//   `void` result.
+// - `impl_explicit_unsafe`: the Swift implementation is explicitly marked
+//   `@unsafe`. `impl` marks a part that describes the Swift implementation
+//   rather than the C declaration.
+
 //--- test.swift
 
 // -----------------------------------------------------------------------

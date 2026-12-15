@@ -13,6 +13,36 @@
 // functions, so no wrapper is expanded.
 // RUN: %target-verify-safe-ff-impl %t/header_diagnostics.swift -import-bridging-header %t/test.h -verify-additional-file %t/test.h -enable-experimental-feature SafeForeignFunctionImpl
 
+// Checks the expansion of the `_AddSafeFFImplPeer` macro for
+// `@c @implementation` functions implementing C functions with a
+// `__sized_by` or `__sized_by_or_null` pointer parameter.
+//
+// Each test function is named after its C declaration:
+//
+//   <attribute>_<pointee>_<mut|const>[_ne][_<nullability>][_<count>]
+//       [_<result>][_impl_explicit_unsafe]
+//
+// All parts except <result> and `impl_explicit_unsafe` describe the
+// `__sized_by` or `__sized_by_or_null` parameter.
+//
+// - <attribute>: `sb` for `__sized_by`, `sbon` for `__sized_by_or_null`.
+// - <pointee>: `void`, `char`, `byte` (`unsigned char`) or `opaque`
+//   (`struct fwd_t`, an incomplete type).
+// - `mut` or `const`: the pointee is mutable or `const`.
+// - `ne`: the parameter is `__noescape`.
+// - <nullability>: `nonnull` for `_Nonnull` or `nullable` for `_Nullable`.
+//   Omitted if the nullability is unspecified.
+// - <count>: `compound` for `size * len`; `compound_half_shared` for
+//   `size * len`, where `len` also bounds another pointer parameter,
+//   `int *__counted_by(len) p2`; or `neg` for `-size`. Omitted for a plain
+//   count, `n`.
+// - <result>: `result_nonnull` for a `const char * _Nonnull` result or
+//   `result_nullable` for a `const char * _Nullable` one. Omitted for a
+//   `void` result.
+// - `impl_explicit_unsafe`: the Swift implementation is explicitly marked
+//   `@unsafe`. `impl` marks a part that describes the Swift implementation
+//   rather than the C declaration.
+
 //--- test.swift
 @c @implementation
 public func sb_void_mut_compound(_ p: UnsafeMutableRawBufferPointer, _ size: CInt, _ len: CInt) {}
