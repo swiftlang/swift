@@ -1226,8 +1226,7 @@ namespace {
           DE.diagnose(startLoc,
                       diag::exhaustive_switch_replace_default_with_unknown,
                       subjectType)
-              .fixItInsert(defaultCase->getStartLoc(), "@unknown ")
-              .warnUntilLanguageMode(languageModeForError());
+              .fixItInsert(defaultCase->getStartLoc(), "@unknown ");
         } else {
           auto diag =
               DE.diagnose(startLoc, diag::non_exhaustive_switch_unknown_only,
