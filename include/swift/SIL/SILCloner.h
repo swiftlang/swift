@@ -578,7 +578,15 @@ protected:
     return getOpScope(DS);
   }
 
-  bool shouldSubstOpaqueArchetypes() const { return false; }
+  /// Replacing a local archetype with a concrete type (see
+  /// registerConcreteLocalArchetypeMapping) can produce opaque archetypes,
+  /// e.g. when an associated type witness is an opaque result type. Like
+  /// TypeSubstCloner, replace them with their underlying types if the
+  /// function's expansion context can see through them; otherwise the
+  /// cloned SIL disagrees with type lowering and IRGen.
+  bool shouldSubstOpaqueArchetypes() const {
+    return !Functor.ConcreteLocalArchetypeSubs.empty();
+  }
 
   SILType remapType(SILType Ty) {
     if (Functor.SubsMap || Ty.hasLocalArchetype()) {
