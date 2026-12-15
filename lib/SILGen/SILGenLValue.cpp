@@ -2527,6 +2527,17 @@ public:
     return value;
   }
 
+  /// Is the result of this accessor an address, rather than an object?
+  ///
+  /// A mutate accessor returns @inout, which is an address in every mode. A
+  /// borrow accessor returns @guaranteed, which is an object, or
+  /// @guaranteed_address, which is an address only once addresses are lowered.
+  bool projectsAddress(SILGenFunction &SGF) const {
+    auto fnTy = SGF.SGM.Types.getConstantFunctionType(
+        SGF.getTypeExpansionContext(), Accessor);
+    return SGF.silConv.isAddressResult(fnTy->getSingleResult());
+  }
+
   void dump(raw_ostream &OS, unsigned indent) const override {
     printBase(OS, indent, "BorrowMutateAccessorComponent");
   }
@@ -6444,6 +6455,24 @@ void SILGenFunction::emitAssignToLValue(SILLocation loc,
   argScope.pop();
 }
 
+/// Does a borrow accessor in \p src return a result that isn't an address?
+///
+/// A physical component is expected to project an address, but the result of a
+/// borrow accessor is an object, unless it is @guaranteed_address and addresses
+/// are lowered. There is no address to take of such an lvalue.
+static bool hasBorrowAccessorObjectResult(SILGenFunction &SGF,
+                                          const LValue &src) {
+  for (auto &component : src) {
+    if (component->getKind() != PathComponent::BorrowMutateKind)
+      continue;
+    auto &accessor =
+        static_cast<const BorrowMutateAccessorComponent &>(*component);
+    if (!accessor.projectsAddress(SGF))
+      return true;
+  }
+  return false;
+}
+
 void SILGenFunction::emitCopyLValueInto(SILLocation loc, LValue &&src,
                                         Initialization *dest) {
   auto skipPeephole = [&]{
@@ -6456,6 +6485,10 @@ void SILGenFunction::emitCopyLValueInto(SILLocation loc, LValue &&src,
   // and there's no semantic conversion necessary, do a copy_addr from the
   // lvalue into the destination.
   if (!src.isPhysical())
+    return skipPeephole();
+  // There is no address to copy from if a borrow accessor returns an object.
+  // Loading from the lvalue handles either kind of result.
+  if (hasBorrowAccessorObjectResult(*this, src))
     return skipPeephole();
   if (!dest->canPerformInPlaceInitialization())
     return skipPeephole();
