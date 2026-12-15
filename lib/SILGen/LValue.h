@@ -334,6 +334,14 @@ public:
   void set(SILGenFunction &SGF, SILLocation loc,
            ArgumentSource &&value, ManagedValue base) && override;
 
+  ManagedValue project(SILGenFunction &SGF, SILLocation loc,
+                       ManagedValue base) && override;
+
+  /// Whether projecting this component for modification moves the value out
+  /// of \p base instead of copying it, leaving the writeback to move the
+  /// modified value back in.
+  bool movesValueOutOfBase(ManagedValue base) const;
+
   /// Transform from the original pattern.
   virtual RValue translate(SILGenFunction &SGF, SILLocation loc,
                            RValue &&value,
