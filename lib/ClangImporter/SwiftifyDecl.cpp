@@ -1640,6 +1640,24 @@ struct SafeBufferSpelling {
     if (pointee)
       os << "<" << pointee << ">";
   }
+
+  /// The type printTypeName spells, or a null type if the standard library
+  /// lacks it.
+  Type getType(ASTContext &ctx) const {
+    auto *nominal =
+        dyn_cast_or_null<NominalTypeDecl>(getKnownSingleDecl(ctx, name));
+    if (!nominal)
+      return Type();
+    if (!pointee)
+      return nominal->getDeclaredInterfaceType();
+    return NominalType::get(nominal, Type(), {pointee}, ctx);
+  }
+
+  /// Whether the type is `MutableSpan` or `MutableRawSpan`, which a parameter
+  /// takes `inout`.
+  bool isMutableSpan() const {
+    return name == "MutableSpan" || name == "MutableRawSpan";
+  }
 };
 
 /// One argument of the forwarding call the generated peer makes to the safe
@@ -1850,6 +1868,70 @@ bool deriveParamInfo(ClangImporter::Implementation &Impl,
   return llvm::any_of(infos, [](const SafeFFImplParamInfo &info) {
     return info.hasBoundsAnnotation();
   });
+}
+
+/// Synthesizes the declaration that a safe `@c @implementation` of
+/// \p importedAFD must match, or returns null if there's no safe signature.
+///
+/// Currently the parameters of the returned `FuncDecl` are those of the
+/// `importedAFD` except:
+///
+/// * Appropriately annotated pointer types are replaced with a safer types
+/// * Count parameters used by __counted_by like types might be removed.
+FuncDecl *
+synthesizeExpectedSafeFFImplDecl(ClangImporter::Implementation &Impl,
+                                 const AbstractFunctionDecl *importedAFD) {
+  const auto *importedFD = dyn_cast<FuncDecl>(importedAFD);
+  const auto *clangFD =
+      dyn_cast_or_null<clang::FunctionDecl>(importedAFD->getClangDecl());
+  if (!importedFD || !clangFD)
+    return nullptr;
+  llvm::SmallVector<SafeFFImplParamInfo, 16> infos;
+  if (!deriveParamInfo(Impl, importedFD, clangFD, infos))
+    return nullptr;
+
+  ASTContext &ctx = Impl.SwiftContext;
+  DeclContext *dc = importedFD->getDeclContext();
+  llvm::SmallVector<ParamDecl *, 8> params;
+  llvm::SmallVector<Identifier, 8> labels;
+  for (auto [info, importedParam] :
+       llvm::zip_equal(infos, *importedFD->getParameters())) {
+    if (info.isElidedBoundsParam)
+      continue;
+    Type type = importedParam->getInterfaceType();
+    auto specifier = ParamSpecifier::Default;
+    bool isIUO = importedParam->isImplicitlyUnwrappedOptional();
+    if (info.hasBoundsAnnotation()) {
+      SafeBufferSpelling spelling = SafeBufferSpelling::forParam(info, type);
+      Type safeType = spelling.getType(ctx);
+      if (!safeType)
+        return nullptr;
+      // Only an `_or_null` pointer keeps its optionality, unless it is
+      // implicitly unwrapped.
+      if (info.CAT->isOrNull() && type->getOptionalObjectType() && !isIUO)
+        safeType = OptionalType::get(safeType);
+      type = safeType;
+      isIUO = false;
+      if (spelling.isMutableSpan())
+        specifier = ParamSpecifier::InOut;
+    }
+    auto *param = ParamDecl::createImplicit(
+        ctx, importedParam->getArgumentName(),
+        importedParam->getParameterName(), type, dc, specifier);
+    param->setImplicitlyUnwrappedOptional(isIUO);
+    params.push_back(param);
+    labels.push_back(importedParam->getArgumentName());
+  }
+
+  auto *decl = FuncDecl::createImplicit(
+      ctx, StaticSpellingKind::None,
+      DeclName(ctx, importedFD->getBaseName(), labels), SourceLoc(),
+      /*Async=*/false, /*Throws=*/false, /*ThrownType=*/Type(),
+      /*GenericParams=*/nullptr, ParameterList::create(ctx, params),
+      importedFD->getResultInterfaceType(), dc);
+  decl->setImplicitlyUnwrappedOptional(
+      importedFD->isImplicitlyUnwrappedOptional());
+  return decl;
 }
 
 /// Emit the generated peer's `@c @implementation func NAME(PARAMS) -> RET {`
@@ -2072,6 +2154,13 @@ std::string SafeFFImplMacro::expandAttached(ASTContext &ctx,
 }
 
 } // namespace
+
+FuncDecl *ExpectedSafeFFImplDeclRequest::evaluate(
+    Evaluator &evaluator, const AbstractFunctionDecl *imported) const {
+  auto *importer = static_cast<ClangImporter *>(
+      imported->getASTContext().getClangModuleLoader());
+  return synthesizeExpectedSafeFFImplDecl(importer->Impl, imported);
+}
 
 MacroDecl *ClangImporter::Implementation::createSafeFFImplMacroDecl(
     DeclName introducedName) {
