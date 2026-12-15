@@ -280,6 +280,11 @@ std::string ASTMangler::mangleNominalType(const NominalTypeDecl *decl) {
   return finalize();
 }
 
+std::string ASTMangler::mangleForeignReferenceSubclassDestroyFieldsThunk(
+    const ClassDecl *decl) {
+  return "__swift_frt_subclass_destroy_fields_" + mangleNominalType(decl);
+}
+
 std::string ASTMangler::mangleVTableThunk(const FuncDecl *Base,
                                           const FuncDecl *Derived) {
   beginMangling();

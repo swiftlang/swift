@@ -1,7 +1,10 @@
+// RUN: %empty-directory(%t)
 // RUN: %target-swift-emit-irgen %s -I %S/Inputs -cxx-interoperability-mode=default \
 // RUN:   -target %target-swift-5.8-abi-triple -Xcc -fignore-exceptions \
 // RUN:   -enable-experimental-feature ForeignReferenceTypeSubclassing \
-// RUN:   | %FileCheck %s --check-prefixes=CHECK,CHECK-%target-ptrauth,CHECK-%target-abi,CHECK-%target-ptrauth-%target-abi
+// RUN:   -o %t/subclass-irgen.ll
+// RUN: %FileCheck %s --check-prefixes=CHECK,CHECK-%target-ptrauth,CHECK-%target-abi,CHECK-%target-ptrauth-%target-abi < %t/subclass-irgen.ll
+// RUN: %FileCheck %s --check-prefix=CHECK-THUNK < %t/subclass-irgen.ll
 
 // REQUIRES: swift_feature_ForeignReferenceTypeSubclassing
 // XFAIL: OS=linux-androideabi
@@ -23,8 +26,8 @@ import InheritFRTSubclassing
 // CHECK-SYSV: %T{{.*}}13TailPaddedSubC = type <{ [8 x i8], %Ts5Int32V, %Ts5Int32V, %Ts5Int32V }>
 // CHECK-WIN:  %T{{.*}}13TailPaddedSubC = type <{ [8 x i8], %Ts5Int32V, [4 x i8], %Ts5Int32V, %Ts5Int32V }>
 
-// CHECK-SYSV: @_ZTV19__SwiftSubclassShimI20ReferenceConstructed{{.*}} = linkonce_odr {{(unnamed_addr )?}}constant { [4 x ptr] }
-// CHECK-SYSV: @_ZTV19__SwiftSubclassShimI23MultiplyInheritedShared{{.*}} = linkonce_odr {{(unnamed_addr )?}}constant { [4 x ptr], [5 x ptr] }
+// CHECK-SYSV: @"_ZTV19__SwiftSubclassShimI20ReferenceConstructed{{.*}} = linkonce_odr {{(unnamed_addr )?}}constant { [4 x ptr] }
+// CHECK-SYSV: @"_ZTV19__SwiftSubclassShimI23MultiplyInheritedShared{{.*}} = linkonce_odr {{(unnamed_addr )?}}constant { [4 x ptr], [5 x ptr] }
 
 // CHECK-SYSV: @"$s{{.*}}3SubCMf" = internal constant <{ ptr, ptr, i64, ptr, ptr }> <{ ptr null, ptr @"$s{{.*}}3SubCWV{{(\.ptrauth)?}}", i64 516, ptr @"$s{{.*}}3SubCMn{{(\.ptrauth)?}}", ptr null }>
 // CHECK-WIN:  @"$s{{.*}}3SubCMf" = internal global <{ ptr, ptr, i64, ptr, ptr }> <{ ptr null, ptr @"$s{{.*}}3SubCWV", i64 516, ptr @"$s{{.*}}3SubCMn", ptr null }>
@@ -97,7 +100,7 @@ public final class ConstRefArgSub: ReferenceConstructed {
 // CHECK-WIN-NOT:  ??0ReferenceConstructed@@QEAA@AEBH@Z
 // CHECK-SYSV:    [[SELF:%[0-9]+]] = call ptr @__swift_cxx_base_ctor_ZN20ReferenceConstructedC2ERKi(ptr {{%[0-9]+}}, ptr [[TEMP]])
 // CHECK-WIN:     [[SELF:%[0-9]+]] = call ptr @"__swift_cxx_base_ctor??0ReferenceConstructed@@QEAA@AEBH@Z"(ptr {{%[0-9]+}}, ptr [[TEMP]])
-// CHECK-SYSV-NEXT: call void @[[CR_INIT:__clang_vtable_ptr_init\._ZTS19__SwiftSubclassShimI20ReferenceConstructed[^(]*]](ptr [[SELF]])
+// CHECK-SYSV-NEXT: call void @[[CR_INIT:"__clang_vtable_ptr_init\._ZTS19__SwiftSubclassShimI20ReferenceConstructed[^"]*"]](ptr [[SELF]])
 // CHECK-WIN-NEXT:  call void @[[CR_INIT:"__clang_vtable_ptr_init\.\?AU\?\$__SwiftSubclassShim@UReferenceConstructed@@[^"]*"]](ptr [[SELF]])
 // CHECK:         ret
 
@@ -108,15 +111,15 @@ public final class ConstRefArgSub: ReferenceConstructed {
 // CHECK-WIN-NEXT:  call ptr @"??0ReferenceConstructed@@QEAA@AEBH@Z"(ptr %0, ptr %1)
 // CHECK-NEXT:    ret ptr %0
 
-// CHECK-SYSV:  define linkonce_odr void @_ZN19__SwiftSubclassShimI20ReferenceConstructed{{.*}}D0Ev(
+// CHECK-SYSV:  define linkonce_odr void @"_ZN19__SwiftSubclassShimI20ReferenceConstructed{{.*}}D0Ev"(
 // CHECK:       define linkonce_odr hidden void @[[CR_INIT]](ptr {{.*}})
 // CHECK:         [[THIS:%.*]] = load ptr, ptr
 // CHECK:         [[VPTR:%.*]] = getelementptr inbounds i8, ptr [[THIS]], i64 0
-// CHECK-noptrauth-SYSV-NEXT: store ptr getelementptr inbounds inrange(-16, 16) (i8, ptr @_ZTV19__SwiftSubclassShimI20ReferenceConstructed{{.*}}, i64 16), ptr [[VPTR]]
+// CHECK-noptrauth-SYSV-NEXT: store ptr getelementptr inbounds inrange(-16, 16) (i8, ptr @"_ZTV19__SwiftSubclassShimI20ReferenceConstructed{{.*}}, i64 16), ptr [[VPTR]]
 // CHECK-WIN-NEXT:       store ptr @"??_7?$__SwiftSubclassShim@UReferenceConstructed@@{{.*}}@@6B@", ptr [[VPTR]]
 // CHECK-ptrauth-NEXT:   [[VPTR_ADDR:%.*]] = ptrtoint ptr [[VPTR]] to i64
 // CHECK-ptrauth-NEXT:   [[VPTR_DISC:%.*]] = call i64 @llvm.ptrauth.blend(i64 [[VPTR_ADDR]], i64 24441)
-// CHECK-ptrauth-NEXT:   [[VPTR_SIGNED:%.*]] = call i64 @llvm.ptrauth.sign(i64 ptrtoint (ptr getelementptr inbounds inrange(-16, 16) (i8, ptr @_ZTV19__SwiftSubclassShimI20ReferenceConstructed{{.*}}, i64 16) to i64), i32 2, i64 [[VPTR_DISC]])
+// CHECK-ptrauth-NEXT:   [[VPTR_SIGNED:%.*]] = call i64 @llvm.ptrauth.sign(i64 ptrtoint (ptr getelementptr inbounds inrange(-16, 16) (i8, ptr @"_ZTV19__SwiftSubclassShimI20ReferenceConstructed{{.*}}, i64 16) to i64), i32 2, i64 [[VPTR_DISC]])
 // CHECK-ptrauth-NEXT:   [[VPTR_VAL:%.*]] = inttoptr i64 [[VPTR_SIGNED]] to ptr
 // CHECK-ptrauth-NEXT:   store ptr [[VPTR_VAL]], ptr [[VPTR]]
 // CHECK-NEXT:    ret void
@@ -155,7 +158,7 @@ public final class MultiplyInheritedSub: MultiplyInheritedShared {
 // CHECK-SYSV:    [[SELF:%[0-9]+]] = call ptr @__swift_cxx_base_ctor_ZN23MultiplyInheritedSharedC2Ev(ptr {{%[0-9]+}})
 // CHECK-WIN:     [[SELF:%[0-9]+]] = call ptr @"__swift_cxx_base_ctor??0MultiplyInheritedShared@@QEAA@XZ"(ptr {{%[0-9]+}})
 // CHECK-NEXT:    call void @{{.*}}retainMultiplyInheritedShared{{.*}}(ptr [[SELF]])
-// CHECK-SYSV-NEXT: call void @[[MI_INIT:__clang_vtable_ptr_init\._ZTS19__SwiftSubclassShimI23MultiplyInheritedShared[^(]*]](ptr [[SELF]])
+// CHECK-SYSV-NEXT: call void @[[MI_INIT:"__clang_vtable_ptr_init\._ZTS19__SwiftSubclassShimI23MultiplyInheritedShared[^"]*"]](ptr [[SELF]])
 // CHECK-WIN-NEXT:  call void @[[MI_INIT:"__clang_vtable_ptr_init\.\?AU\?\$__SwiftSubclassShim@UMultiplyInheritedShared@@[^"]*"]](ptr [[SELF]])
 // CHECK:         ret
 
@@ -166,8 +169,8 @@ public final class MultiplyInheritedSub: MultiplyInheritedShared {
 // CHECK-WIN-NEXT:  call ptr @"??0MultiplyInheritedShared@@QEAA@XZ"(ptr %0)
 // CHECK-NEXT:    ret ptr %0
 
-// CHECK-SYSV: define linkonce_odr void @_ZN19__SwiftSubclassShimI23MultiplyInheritedShared{{.*}}D0Ev(
-// CHECK-SYSV: define linkonce_odr void @_ZThn16_N19__SwiftSubclassShimI23MultiplyInheritedShared{{.*}}D0Ev(
+// CHECK-SYSV: define linkonce_odr void @"_ZN19__SwiftSubclassShimI23MultiplyInheritedShared{{.*}}D0Ev"(
+// CHECK-SYSV: define linkonce_odr void @"_ZThn16_N19__SwiftSubclassShimI23MultiplyInheritedShared{{.*}}D0Ev"(
 // CHECK-WIN:  define linkonce_odr {{.*}} @"??_E?$__SwiftSubclassShim@UMultiplyInheritedShared@@{{.*}}@@WBA@EAAPEAXI@Z"(
 
 // The v-table pointer at offset 0 is discriminated by `SubclassableShared`,
@@ -176,19 +179,19 @@ public final class MultiplyInheritedSub: MultiplyInheritedShared {
 // CHECK:       define linkonce_odr hidden void @[[MI_INIT]](ptr
 // CHECK:         [[THIS:%.*]] = load ptr, ptr
 // CHECK:         [[PRIMARY:%.*]] = getelementptr inbounds i8, ptr [[THIS]], i64 0
-// CHECK-noptrauth-SYSV-NEXT: store ptr getelementptr inbounds inrange(-16, 16) (i8, ptr @_ZTV19__SwiftSubclassShimI23MultiplyInheritedShared{{.*}}, i64 16), ptr [[PRIMARY]]
+// CHECK-noptrauth-SYSV-NEXT: store ptr getelementptr inbounds inrange(-16, 16) (i8, ptr @"_ZTV19__SwiftSubclassShimI23MultiplyInheritedShared{{.*}}, i64 16), ptr [[PRIMARY]]
 // CHECK-WIN-NEXT:       store ptr @"??_7?$__SwiftSubclassShim@UMultiplyInheritedShared@@{{.*}}@@6BSubclassableShared@@@", ptr [[PRIMARY]]
 // CHECK-ptrauth-NEXT:   [[PRIMARY_ADDR:%.*]] = ptrtoint ptr [[PRIMARY]] to i64
 // CHECK-ptrauth-NEXT:   [[PRIMARY_DISC:%.*]] = call i64 @llvm.ptrauth.blend(i64 [[PRIMARY_ADDR]], i64 16555)
-// CHECK-ptrauth-NEXT:   [[PRIMARY_SIGNED:%.*]] = call i64 @llvm.ptrauth.sign(i64 ptrtoint (ptr getelementptr inbounds inrange(-16, 16) (i8, ptr @_ZTV19__SwiftSubclassShimI23MultiplyInheritedShared{{.*}}, i64 16) to i64), i32 2, i64 [[PRIMARY_DISC]])
+// CHECK-ptrauth-NEXT:   [[PRIMARY_SIGNED:%.*]] = call i64 @llvm.ptrauth.sign(i64 ptrtoint (ptr getelementptr inbounds inrange(-16, 16) (i8, ptr @"_ZTV19__SwiftSubclassShimI23MultiplyInheritedShared{{.*}}, i64 16) to i64), i32 2, i64 [[PRIMARY_DISC]])
 // CHECK-ptrauth-NEXT:   [[PRIMARY_VPTR:%.*]] = inttoptr i64 [[PRIMARY_SIGNED]] to ptr
 // CHECK-ptrauth-NEXT:   store ptr [[PRIMARY_VPTR]], ptr [[PRIMARY]]
 // CHECK-NEXT:    [[SECONDARY:%.*]] = getelementptr inbounds i8, ptr [[THIS]], i64 16
-// CHECK-noptrauth-SYSV-NEXT: store ptr getelementptr inbounds inrange(-16, 24) (i8, ptr @_ZTV19__SwiftSubclassShimI23MultiplyInheritedShared{{.*}}, i64 48), ptr [[SECONDARY]]
+// CHECK-noptrauth-SYSV-NEXT: store ptr getelementptr inbounds inrange(-16, 24) (i8, ptr @"_ZTV19__SwiftSubclassShimI23MultiplyInheritedShared{{.*}}, i64 48), ptr [[SECONDARY]]
 // CHECK-WIN-NEXT:       store ptr @"??_7?$__SwiftSubclassShim@UMultiplyInheritedShared@@{{.*}}@@6BSecondaryPolymorphic@@@", ptr [[SECONDARY]]
 // CHECK-ptrauth-NEXT:   [[SECONDARY_ADDR:%.*]] = ptrtoint ptr [[SECONDARY]] to i64
 // CHECK-ptrauth-NEXT:   [[SECONDARY_DISC:%.*]] = call i64 @llvm.ptrauth.blend(i64 [[SECONDARY_ADDR]], i64 63745)
-// CHECK-ptrauth-NEXT:   [[SECONDARY_SIGNED:%.*]] = call i64 @llvm.ptrauth.sign(i64 ptrtoint (ptr getelementptr inbounds inrange(-16, 24) (i8, ptr @_ZTV19__SwiftSubclassShimI23MultiplyInheritedShared{{.*}}, i64 48) to i64), i32 2, i64 [[SECONDARY_DISC]])
+// CHECK-ptrauth-NEXT:   [[SECONDARY_SIGNED:%.*]] = call i64 @llvm.ptrauth.sign(i64 ptrtoint (ptr getelementptr inbounds inrange(-16, 24) (i8, ptr @"_ZTV19__SwiftSubclassShimI23MultiplyInheritedShared{{.*}}, i64 48) to i64), i32 2, i64 [[SECONDARY_DISC]])
 // CHECK-ptrauth-NEXT:   [[SECONDARY_VPTR:%.*]] = inttoptr i64 [[SECONDARY_SIGNED]] to ptr
 // CHECK-ptrauth-NEXT:   store ptr [[SECONDARY_VPTR]], ptr [[SECONDARY]]
 // CHECK-NEXT:    ret void
@@ -199,10 +202,10 @@ public final class TailPaddedSub: TailPaddedShared {
   public init() { super.init() }
 }
 // CHECK-LABEL: define {{.*}} @"$s{{.*}}13TailPaddedSubCACycfC"()
-// CHECK-SYSV:    call {{.*}} @[[ALLOC:_ZN19__SwiftSubclassShimI16TailPaddedShared.*16__swift_allocateEv]]()
+// CHECK-SYSV:    call {{.*}} @[[ALLOC:"_ZN19__SwiftSubclassShimI16TailPaddedShared.*16__swift_allocateEv"]]()
 // CHECK-WIN:     call {{.*}} @[[ALLOC:"\?__swift_allocate@\?\$__SwiftSubclassShim@UTailPaddedShared@@[^"]*"]]()
 // CHECK:       define linkonce_odr {{.*}} @[[ALLOC]]()
-// CHECK-SYSV:    call {{.*}} @[[NEW:_ZN29__swift_subclassShimAllocatorI19__SwiftSubclassShimI16TailPaddedShared[^(]*]](
+// CHECK-SYSV:    call {{.*}} @[[NEW:"_ZN29__swift_subclassShimAllocatorI19__SwiftSubclassShimI16TailPaddedShared[^"]*"]](
 // CHECK-WIN:     call {{.*}} @[[NEW:"\?allocate@\?\$__swift_subclassShimAllocator@U\?\$__SwiftSubclassShim@UTailPaddedShared@@[^"]*"]](
 
 public final class ClassAllocatedSub: ClassAllocatedShared {
@@ -210,12 +213,12 @@ public final class ClassAllocatedSub: ClassAllocatedShared {
   public init() { super.init() }
 }
 // CHECK-LABEL: define {{.*}} @"$s{{.*}}17ClassAllocatedSubCACycfC"()
-// CHECK-SYSV:    call {{.*}} @[[CA_ALLOC:_ZN19__SwiftSubclassShimI20ClassAllocatedShared.*16__swift_allocateEv]]()
+// CHECK-SYSV:    call {{.*}} @[[CA_ALLOC:"_ZN19__SwiftSubclassShimI20ClassAllocatedShared.*16__swift_allocateEv"]]()
 // CHECK-WIN:     call {{.*}} @[[CA_ALLOC:"\?__swift_allocate@\?\$__SwiftSubclassShim@UClassAllocatedShared@@[^"]*"]]()
 // CHECK:       define linkonce_odr {{.*}} @[[CA_ALLOC]]()
-// CHECK-SYSV:    call {{.*}} @[[CA_NEW:_ZN29__swift_subclassShimAllocatorI19__SwiftSubclassShimI20ClassAllocatedShared[^(]*]](
+// CHECK-SYSV:    call {{.*}} @[[CA_NEW:"_ZN29__swift_subclassShimAllocatorI19__SwiftSubclassShimI20ClassAllocatedShared[^"]*"]](
 // CHECK-WIN:     call {{.*}} @[[CA_NEW:"\?allocate@\?\$__swift_subclassShimAllocator@U\?\$__SwiftSubclassShim@UClassAllocatedShared@@[^"]*"]](
-// CHECK-SYSV:  define linkonce_odr void @_ZN19__SwiftSubclassShimI20ClassAllocatedShared{{.*}}D0Ev(
+// CHECK-SYSV:  define linkonce_odr void @"_ZN19__SwiftSubclassShimI20ClassAllocatedShared{{.*}}D0Ev"(
 // CHECK-SYSV:    call void @_ZN20ClassAllocatedShareddlEPv(
 
 // CHECK-LABEL: define {{.*}} @"$s{{.*}}3SubCMa"(i64 %0)
@@ -233,3 +236,19 @@ public final class ClassAllocatedSub: ClassAllocatedShared {
 // CHECK-WIN:     call {{.*}} @"??2ClassAllocatedShared@@SAPEAX_K@Z"(i64 noundef 24)
 // CHECK-WIN:   define linkonce_odr {{.*}} @"??_G?$__SwiftSubclassShim@UClassAllocatedShared@@{{.*}}@@UEAAPEAXI@Z"(
 // CHECK-WIN:     call void @"??3ClassAllocatedShared@@SAXPEAX@Z"(
+
+// Every subclass defines the thunk that the destructor of its C++ shim calls to
+// destroy its stored properties. It is exported with the class, and calls the
+// ivar destroyer of the class if the class has stored properties to destroy.
+public final class Payload {}
+public final class NonTrivialFieldSub: TailPaddedShared {
+  public var p = Payload()
+  public init() { super.init() }
+}
+// CHECK-THUNK:       define{{( dllexport)?}} void @"__swift_frt_subclass_destroy_fields_$s4main3SubC"(ptr noundef %0)
+// CHECK-THUNK-NEXT:  entry:
+// CHECK-THUNK-NEXT:    ret void
+// CHECK-THUNK:       define{{( dllexport)?}} void @"__swift_frt_subclass_destroy_fields_$s4main18NonTrivialFieldSubC"(ptr noundef %0)
+// CHECK-THUNK-NEXT:  entry:
+// CHECK-THUNK-NEXT:    call swiftcc void @"$s4main18NonTrivialFieldSubCfE"(ptr swiftself %0)
+// CHECK-THUNK-NEXT:    ret void
