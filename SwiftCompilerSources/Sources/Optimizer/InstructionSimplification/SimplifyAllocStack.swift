@@ -44,6 +44,9 @@ private extension AllocStackInst {
   /// ```
   func optimizeEnum(_ context: SimplifyContext) -> Bool {
     guard let payloadType = getUniqueEnumPayloadType(),
+          // The `alloc_stack` of the payload would not run the enum's deinit.
+          !type.isValueTypeWithDeinit,
+          let storedEnumDestroys = getStoredEnumDestroysInOtherSuccessors(),
           let nonPayloadDestroys = getNonPayloadDestroys(context)
     else {
       return false
@@ -63,9 +66,9 @@ private extension AllocStackInst {
     }
     self.replace(with: newAlloc, context)
 
-    context.erase(instructions: nonPayloadDestroys)
+    newAlloc.rewriteStore(insertingDestroysBefore: storedEnumDestroys, context)
 
-    newAlloc.rewriteStore(context)
+    context.erase(instructions: nonPayloadDestroys)
 
     // Find the unique enum case index before the loop erases these instructions.
     // If multiple different case indices exist, we can't reconstruct the enum in debug info.
@@ -95,8 +98,8 @@ private extension AllocStackInst {
     return true
   }
 
-  /// Returns the unique enum case index among all `init_enum_data_addr` and
-  /// `unchecked_take_enum_data_addr` users, or nil if there are multiple
+  /// Returns the unique enum case index among all `init_enum_data_addr`,
+  /// `unchecked_take_enum_data_addr` and `inject_enum_addr` users, or nil if there are multiple
   /// different case indices.
   private func getUniqueCaseIndex() -> Int? {
     var caseIndex: Int? = nil
@@ -107,6 +110,9 @@ private extension AllocStackInst {
         idx = ieda.caseIndex
       case let uteda as UncheckedEnumDataAddrInstBase where uteda.enum == use.value:
         idx = uteda.caseIndex
+      case let inject as InjectEnumAddrInst:
+        // This includes payload-less cases, which cannot be reconstructed from the payload.
+        idx = inject.caseIndex
       default:
         continue
       }
@@ -127,7 +133,8 @@ private extension AllocStackInst {
   ///   %p = unchecked_enum_data %enum, #E.a
   ///   store %p to %newAlloc
   /// ```
-  private func rewriteStore(_ context: SimplifyContext) {
+  private func rewriteStore(insertingDestroysBefore storedEnumDestroys: [DestroyAddrInst],
+                            _ context: SimplifyContext) {
     // Handle a `store` before replacing all other uses because we need the `unchecked_take_enum_data_addr`
     // not to be replaced, yet.
     guard let store = uses.users(ofType: StoreInst.self).singleElement else {
@@ -161,14 +168,9 @@ private extension AllocStackInst {
 
     assert(store.storeOwnership != .assign, "single store can only initialize")
 
-    if store.parentBlock != take.parentBlock && store.storeOwnership == .initialize {
-      assert(store.parentBlock == ued.parentBlock.singlePredecessor)
-      // Insert compensating destroys for all branches where the enum is not used
-      for succ in store.parentBlock.successors {
-        if succ != ued.parentBlock {
-          Builder(atBeginOf: succ, context).createDestroyValue(operand: store.source)
-        }
-      }
+    // Insert compensating destroys for all branches where the enum is not used
+    for destroy in storedEnumDestroys {
+      Builder(before: destroy, context).createDestroyValue(operand: store.source)
     }
 
     // Even if the enum itself is not trivial, the specific case value can be trivial.
@@ -280,6 +282,11 @@ private extension AllocStackInst {
         break
       case let dealloc as DeallocStackInst where dealloc.allocatedValue == self:
         break
+      case let inject as InjectEnumAddrInst
+             where inject.enum == self && !inject.element.hasAssociatedValues:
+        // The enum holds a payload-less case after this instruction. Therefore the payload's liverange cannot
+        // continue past it, e.g. if the payload was taken in a previous iteration of a loop.
+        break
       default:
         payloadLiverange.pushSuccessors(of: inst, isTransparent: { !interstingBlocks.contains($0) })
       }
@@ -356,6 +363,25 @@ private extension AllocStackInst {
     // we know that the enum has the `unchecked_*_enum_data_addr`'s case.
     let take = uses.users(ofType: UncheckedEnumDataAddrInstBase.self).singleElement!
     return useBlocks.blocks.contains(take.parentBlock)
+  }
+
+  private func getStoredEnumDestroysInOtherSuccessors() -> [DestroyAddrInst]? {
+    guard let store = uses.users(ofType: StoreInst.self).singleElement else {
+      return []
+    }
+    let take = uses.users(ofType: UncheckedEnumDataAddrInstBase.self).singleElement!
+    if store.parentBlock == take.parentBlock || store.storeOwnership != .initialize {
+      return []
+    }
+    var destroys = [DestroyAddrInst]()
+    for succ in store.parentBlock.successors where succ != take.parentBlock {
+      guard let destroy = uses.users(ofType: DestroyAddrInst.self).filter({ $0.parentBlock == succ }).singleElement
+      else {
+        return nil
+      }
+      destroys.append(destroy)
+    }
+    return destroys
   }
 
   /// Replaces an alloc_stack of an existential by an alloc_stack of the concrete type.
