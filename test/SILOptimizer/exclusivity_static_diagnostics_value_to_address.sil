@@ -1,0 +1,58 @@
+// RUN: %target-sil-opt -module-name test -enable-sil-opaque-values -enable-sil-verify-all -diagnose-static-exclusivity -verify %s -o /dev/null
+
+sil_stage raw
+
+import Builtin
+
+struct S<T> {
+  var t: T
+}
+
+sil [ossa] @readFieldOfArgument : $@convention(thin) <T> (@in_guaranteed S<T>) -> () {
+bb0(%0 : @guaranteed $S<T>):
+  %1 = value_to_address %0 : $S<T>
+  %2 = struct_element_addr %1 : $*S<T>, #S.t
+  %3 = begin_access [read] [static] %2 : $*T
+  end_access %3 : $*T
+  %4 = tuple ()
+  return %4 : $()
+}
+
+sil [ossa] @overlappingModifiesOfArgument : $@convention(thin) <T> (@in S<T>) -> () {
+bb0(%0 : @owned $S<T>):
+  %1 = value_to_address %0 : $S<T>
+  %2 = begin_access [modify] [static] %1 : $*S<T> // expected-error {{overlapping accesses, but modification requires exclusive access; consider copying to a local variable}}
+  %3 = begin_access [modify] [static] %1 : $*S<T> // expected-note {{conflicting access is here}}
+  end_access %3 : $*S<T>
+  end_access %2 : $*S<T>
+  destroy_value %0 : $S<T>
+  %4 = tuple ()
+  return %4 : $()
+}
+
+sil [ossa] @overlappingModifiesOfSeparateValueToAddress : $@convention(thin) <T> (@in S<T>) -> () {
+bb0(%0 : @owned $S<T>):
+  %1 = value_to_address %0 : $S<T>
+  %2 = begin_access [modify] [static] %1 : $*S<T> // expected-error {{overlapping accesses, but modification requires exclusive access; consider copying to a local variable}}
+  %3 = value_to_address %0 : $S<T>
+  %4 = begin_access [modify] [static] %3 : $*S<T> // expected-note {{conflicting access is here}}
+  end_access %4 : $*S<T>
+  end_access %2 : $*S<T>
+  destroy_value %0 : $S<T>
+  %5 = tuple ()
+  return %5 : $()
+}
+
+sil [ossa] @modifiesOfDifferentArguments : $@convention(thin) <T> (@in S<T>, @in S<T>) -> () {
+bb0(%0 : @owned $S<T>, %1 : @owned $S<T>):
+  %2 = value_to_address %0 : $S<T>
+  %3 = begin_access [modify] [static] %2 : $*S<T>
+  %4 = value_to_address %1 : $S<T>
+  %5 = begin_access [modify] [static] %4 : $*S<T>
+  end_access %5 : $*S<T>
+  end_access %3 : $*S<T>
+  destroy_value %1 : $S<T>
+  destroy_value %0 : $S<T>
+  %6 = tuple ()
+  return %6 : $()
+}

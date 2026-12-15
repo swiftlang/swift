@@ -168,6 +168,10 @@ struct AddressBaseComputingVisitor
     return box;
   }
 
+  SILValue visitValueToAddressAccess(ValueToAddressInst *vta) {
+    return vta->getOperand();
+  }
+
   /// If we have an unknown base, do not look through it and set
   /// hasImmutablePrefixProjectionPath to false so we are conservative.
   ///
@@ -207,9 +211,6 @@ struct AddressBaseComputingVisitor
       isProjectedFromAggregate = true;
       return v->getOperand();
     }
-
-    if (auto *v = dyn_cast<ValueToAddressInst>(value))
-      return v->getOperand();
 
     // If we have an unknown non-access, then set immutable prefix projection
     // path to false to be conservative.

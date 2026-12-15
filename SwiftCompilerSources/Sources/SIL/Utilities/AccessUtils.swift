@@ -70,10 +70,11 @@ public enum AccessBase : CustomStringConvertible, Hashable {
   case tail(RefTailAddrInst)
 
   /// An indirect function argument, like `@inout`.
-  ///
-  /// With opaque values, a guaranteed address-only argument is an object until AddressLowering. Its address is
-  /// `value_to_address` of the argument, which is also an `argument` base.
   case argument(FunctionArgument)
+
+  /// A `value_to_address`. With opaque values, an address-only value or an indirect argument is an object until
+  /// AddressLowering.
+  case valueToAddress(ValueToAddressInst)
   
   /// An indirect result of a `begin_apply`.
   case yield(MultipleValueInstructionResult)
@@ -116,12 +117,7 @@ public enum AccessBase : CustomStringConvertible, Hashable {
         self = .unidentified
       }
     case let vta as ValueToAddressInst:
-      // The address of an indirect argument that opaque values represent as an object.
-      if let arg = vta.operand.value as? FunctionArgument {
-        self = .argument(arg)
-      } else {
-        self = .unidentified
-      }
+      self = .valueToAddress(vta)
     case let sb as StoreBorrowInst:
       self = .storeBorrow(sb)
     case let p2a as PointerToAddressInst:
@@ -146,6 +142,7 @@ public enum AccessBase : CustomStringConvertible, Hashable {
       case .class(let rea):      return rea
       case .tail(let rta):       return rta
       case .argument(let arg):   return arg
+      case .valueToAddress(let vta): return vta
       case .yield(let result):   return result
       case .storeBorrow(let sb): return sb
       case .pointer(let p):      return p
@@ -163,6 +160,7 @@ public enum AccessBase : CustomStringConvertible, Hashable {
       case .class(let rea):    return "class  - \(rea)"
       case .tail(let rta):     return "tail - \(rta.instance)"
       case .argument(let arg): return "argument - \(arg)"
+      case .valueToAddress(let vta): return "valueToAddress - \(vta)"
       case .yield(let result): return "yield - \(result)"
       case .storeBorrow(let sb): return "storeBorrow - \(sb)"
       case .pointer(let p):    return "pointer - \(p)"
@@ -176,8 +174,8 @@ public enum AccessBase : CustomStringConvertible, Hashable {
     switch self {
       case .class, .tail:
         return true
-      case .box, .stack, .global, .argument, .yield, .storeBorrow, .pointer, .borrowMutateAccessor, .index,
-           .unidentified:
+      case .box, .stack, .global, .argument, .valueToAddress, .yield, .storeBorrow, .pointer, .borrowMutateAccessor,
+           .index, .unidentified:
         return false
     }
   }
@@ -188,7 +186,8 @@ public enum AccessBase : CustomStringConvertible, Hashable {
       case .box(let pbi):      return pbi.box
       case .class(let rea):    return rea.instance
       case .tail(let rta):     return rta.instance
-      case .stack, .global, .argument, .yield, .storeBorrow, .pointer, .borrowMutateAccessor, .index, .unidentified:
+      case .stack, .global, .argument, .valueToAddress, .yield, .storeBorrow, .pointer, .borrowMutateAccessor, .index,
+           .unidentified:
         return nil
     }
   }
@@ -217,7 +216,8 @@ public enum AccessBase : CustomStringConvertible, Hashable {
       case .class(let rea):    return rea.fieldIsLet
       case .global(let g):     return g.isLet
       case .pointer(let p2a):  return p2a.isResultOfGlobalLetAddressorCall
-      case .box, .stack, .tail, .argument, .yield, .storeBorrow, .borrowMutateAccessor, .index, .unidentified:
+      case .box, .stack, .tail, .argument, .valueToAddress, .yield, .storeBorrow, .borrowMutateAccessor, .index,
+           .unidentified:
         return false
     }
   }
@@ -229,7 +229,7 @@ public enum AccessBase : CustomStringConvertible, Hashable {
     case .class(let rea):    return rea.instance.referenceRoot is AllocRefInstBase
     case .tail(let rta):     return rta.instance.referenceRoot is AllocRefInstBase
     case .stack, .storeBorrow: return true
-    case .global, .argument, .yield, .pointer, .borrowMutateAccessor, .index, .unidentified:
+    case .global, .argument, .valueToAddress, .yield, .pointer, .borrowMutateAccessor, .index, .unidentified:
       return false
     }
   }
@@ -239,7 +239,7 @@ public enum AccessBase : CustomStringConvertible, Hashable {
     switch self {
       case .box, .class, .tail, .stack, .storeBorrow, .global:
         return true
-      case .argument, .yield, .pointer, .borrowMutateAccessor, .index, .unidentified:
+      case .argument, .valueToAddress, .yield, .pointer, .borrowMutateAccessor, .index, .unidentified:
         return false
     }
   }
@@ -248,6 +248,8 @@ public enum AccessBase : CustomStringConvertible, Hashable {
     switch self {
     case .argument(let arg):
       return arg.isLexical
+    case .valueToAddress(let vta):
+      return (vta.storageValue as? FunctionArgument)?.isLexical ?? false
     case .stack(let allocStack):
       return allocStack.isLexical
     case .global:
@@ -283,6 +285,9 @@ public enum AccessBase : CustomStringConvertible, Hashable {
       return gl1 == gl2
     case (.argument(let arg1), .argument(let arg2)):
       return arg1 == arg2
+    case (.valueToAddress(let vta1), .valueToAddress(let vta2)):
+      // AddressLowering guarantees that `value_to_address` of the same operand always resolves to the same address.
+      return vta1.storageValue == vta2.storageValue
     case (.yield(let baResult1), .yield(let baResult2)):
       return baResult1 == baResult2
     case (.storeBorrow(let sb1), .storeBorrow(let sb2)):
@@ -364,12 +369,35 @@ public enum AccessBase : CustomStringConvertible, Hashable {
       return false
     case (.argument(let arg), .argument(let otherArg)):
       return (arg.convention.isExclusiveIndirect || otherArg.convention.isExclusiveIndirect) && arg != otherArg
+    case (.argument(let arg), .valueToAddress(let vta)), (.valueToAddress(let vta), .argument(let arg)):
+      if let otherArg = vta.storageValue as? FunctionArgument {
+        return (arg.convention.isExclusiveIndirect || otherArg.convention.isExclusiveIndirect) && arg != otherArg
+      }
+      return false
       
     // Handle arguments vs non-arguments
     case (.argument(let arg), _):
       return argIsDistinct(arg, from: other)
     case (_, .argument(let otherArg)):
       return argIsDistinct(otherArg, from: self)
+
+    // Before AddressLowering, only an argument's storage is known. Any other value may end up in memory that another
+    // base addresses: a callee's returned or yielded address, an enclosing aggregate, or an indirect result.
+    case (.valueToAddress(let vta), .valueToAddress(let otherVta)):
+      if let arg = vta.storageValue as? FunctionArgument, let otherArg = otherVta.storageValue as? FunctionArgument {
+        return (arg.convention.isExclusiveIndirect || otherArg.convention.isExclusiveIndirect) && arg != otherArg
+      }
+      return false
+    case (.valueToAddress(let vta), _):
+      if let arg = vta.storageValue as? FunctionArgument {
+        return argIsDistinct(arg, from: other)
+      }
+      return false
+    case (_, .valueToAddress(let otherVta)):
+      if let otherArg = otherVta.storageValue as? FunctionArgument {
+        return argIsDistinct(otherArg, from: self)
+      }
+      return false
 
     case (.storeBorrow(let arg), .storeBorrow(let otherArg)):
       return arg.allocStack != otherArg.allocStack
@@ -386,6 +414,18 @@ public enum AccessBase : CustomStringConvertible, Hashable {
       // E.g. a class property address cannot alias with a global variable address.
       return hasKnownStorageKind && other.hasKnownStorageKind
     }
+  }
+}
+
+extension ValueToAddressInst {
+  /// The variable whose storage this addresses. The verifier also accepts a `begin_borrow` of it that is not a
+  /// variable.
+  public var storageValue: Value {
+    var value = operand.value
+    while let borrow = value as? BeginBorrowInst, !borrow.isFromVarDecl {
+      value = borrow.borrowedValue
+    }
+    return value
   }
 }
 
@@ -906,7 +946,8 @@ extension ValueUseDefWalker where Path == SmallProjectionPath {
         return walkUp(value: rea.instance, path: path.push(.classField, index: rea.fieldIndex)) != .abortWalk
       case .tail(let rta):
         return walkUp(value: rta.instance, path: path.push(.tailElements, index: 0)) != .abortWalk
-      case .stack, .global, .argument, .yield, .storeBorrow, .pointer, .borrowMutateAccessor, .index, .unidentified:
+      case .stack, .global, .argument, .valueToAddress, .yield, .storeBorrow, .pointer, .borrowMutateAccessor, .index,
+           .unidentified:
         return false
     }
   }
