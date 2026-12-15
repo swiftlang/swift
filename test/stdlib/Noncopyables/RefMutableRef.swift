@@ -136,8 +136,8 @@ suite.test("BitwiseCopyability")
   expectFalse(isBitwiseCopyable(MutableRef<Int>.self))
 }
 
-// A span of Ref.value inherits the dependence of the Ref, so the access to the owner must cover the call that uses the
-// span.
+// A span of Ref.value or of a Span element inherits the dependence of the Ref or Span, so the access to the owner must
+// cover the call that uses the span.
 
 var modifyOwner: () -> () = {}
 
@@ -158,6 +158,17 @@ suite.test("RefValueSpanAcrossModification")
   spanAcrossModification(ref.value.span)
 }
 
+suite.test("SpanElementSpanAcrossModification")
+.require(.stdlib_6_4).code {
+  guard #available(SwiftStdlib 6.4, *) else { return }
+
+  var matrix = [[1], [2]]
+  modifyOwner = { matrix.append([3]) }
+  let span = matrix.span
+  expectCrashLater(withMessage: "Simultaneous accesses")
+  spanAcrossModification(span[0].span)
+}
+
 // Nothing depends on a by-value argument, so the referent is copied and the owner may be modified during the call.
 
 @inline(never)
@@ -174,6 +185,16 @@ suite.test("RefValueCopiedAcrossModification")
   modifyOwner = { array.append(4) }
   expectEqual(valueAcrossModification(Ref(array).value), 3)
   expectEqual(array.count, 4)
+}
+
+suite.test("SpanElementCopiedAcrossModification")
+.require(.stdlib_6_4).code {
+  guard #available(SwiftStdlib 6.4, *) else { return }
+
+  var matrix = [[1, 2], [3]]
+  modifyOwner = { matrix.append([4]) }
+  expectEqual(valueAcrossModification(matrix.span[0]), 2)
+  expectEqual(matrix.count, 3)
 }
 
 runAllTests()

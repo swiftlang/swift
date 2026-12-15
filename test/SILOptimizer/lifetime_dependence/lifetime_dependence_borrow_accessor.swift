@@ -751,6 +751,41 @@ func refValueOutlivesRef() -> Int {
   return span[0]
 }
 
+// MARK: - Span subscripts
+
+// rdar://178846338: Span's element subscripts return memory outside the Span. A value borrowed through them inherits
+// the Span's dependence.
+
+@_lifetime(borrow span)
+func refOfFirstBorrowing<T: ~Copyable>(_ span: borrowing Span<T>) -> Ref<T> {
+  Ref(span[0])
+}
+
+@_lifetime(copy span)
+func refOfFirstCopying<T: ~Copyable>(_ span: Span<T>) -> Ref<T> {
+  Ref(span[0])
+}
+
+@_lifetime(copy span)
+func spanElementSpan(_ span: Span<[Int]>) -> Span<Int> {
+  span[0].span
+}
+
+@_lifetime(copy span)
+func spanUncheckedElementSpan(_ span: Span<[Int]>) -> Span<Int> {
+  unsafe span[unchecked: 0].span
+}
+
+@_lifetime(copy span)
+func spanElementBorrowAccessor(_ span: Span<GuaranteedBox>) -> Span<Int> {
+  span[0].array.span
+}
+
+@_lifetime(copy span)
+func spanElementMethod(_ span: Span<ItemsAndCount>) -> Span<Int> {
+  span[0].itemsSpan()
+}
+
 // MARK: - Rejected
 
 // The base is a local: the accessor's result is only valid while that local is,
@@ -854,6 +889,20 @@ func refValueAddressBorrowAccessorWrongDependence(_ ref: Ref<GenericBox<[Int]>>,
   ref.value.value.span // expected-error {{lifetime-dependent value escapes its scope}}
 } // expected-note {{this use causes the lifetime-dependent value to escape}}
 
+// The access to a MutableSpan enforces exclusivity on its elements, so they remain scoped to the MutableSpan.
+@_lifetime(copy span)
+func mutableSpanElementSpan(_ span: borrowing MutableSpan<[Int]>) -> Span<Int> {
+  // expected-note @-1 {{it depends on the lifetime of argument 'span'}}
+  span[0].span // expected-error {{lifetime-dependent value escapes its scope}}
+} // expected-note {{this use causes the lifetime-dependent value to escape}}
+
+// A value borrowed through a Span subscript depends on 'span', not 'other'.
+@_lifetime(borrow other)
+func spanElementWrongDependence(_ span: Span<[Int]>, _ other: borrowing [Int]) -> Span<Int> {
+  // expected-note @-1 {{it depends on the lifetime of argument 'span'}}
+  span[0].span // expected-error {{lifetime-dependent value escapes its scope}}
+} // expected-note {{this use causes the lifetime-dependent value to escape}}
+
 // A value borrowed through Ref.value inherits the Ref's dependence on 'local'.
 @_lifetime(borrow other)
 func refOfLocalEscapes(_ other: borrowing [Int]) -> Span<Int> {
@@ -896,6 +945,13 @@ func refValueSpanWithCapturingClosure() {
   takeSpanAndClosure(ref.value.span) { array.append(4) } // expected-error {{overlapping accesses to 'array', but modification requires exclusive access; consider copying to a local variable}}
 }
 
+func takeSpanAndInoutMatrix(_ span: Span<Int>, _ matrix: inout [[Int]]) {}
+
+func spanElementSpanWithInoutOwner() {
+  var matrix = [[1], [2]]
+  takeSpanAndInoutMatrix(matrix.span[0].span, &matrix) // expected-error {{overlapping accesses to 'matrix', but modification requires exclusive access; consider copying to a local variable}} expected-note {{conflicting access is here}}
+}
+
 // Nothing depends on a by-value argument, so the referent is copied, and the access to the owner ends before the call.
 
 func takeValueAndInout(_ items: [Int], _ array: inout [Int]) {}
@@ -908,6 +964,18 @@ func temporaryRefValueWithInoutOwner() {
 func temporaryRefValueWithMutatingMethod() {
   var string = "abc"
   string.append(Ref(string).value)
+}
+
+func takeRowAndInoutMatrix(_ row: [Int], _ matrix: inout [[Int]]) {}
+
+func spanElementWithInoutOwner() {
+  var matrix = [[1], [2]]
+  takeRowAndInoutMatrix(matrix.span[0], &matrix)
+}
+
+func spanElementWithMutatingMethod() {
+  var names = ["a", "b"]
+  names[1].append(names.span[0])
 }
 
 // A copy of the referent is independent, so the access to 'array' ends before the call.
