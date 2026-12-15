@@ -113,7 +113,7 @@ set(SWIFT_RUNTIME_CONCURRENCY_C_SOURCES
   TaskLocal.cpp
   TaskRegistry.cpp
   ThreadingError.cpp
-  TracingSignpost.cpp
+  TracingConcurrencySignpost.cpp
   AsyncStream.cpp
 )
 
