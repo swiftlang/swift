@@ -238,6 +238,8 @@ FuncDecl *AvailabilityQuery::getDynamicQueryDeclAndArguments(
   case AvailabilityDomain::Kind::Platform:
     return getOSAvailabilityDeclAndArguments(*this, arguments, ctx);
   case AvailabilityDomain::Kind::Custom:
+    if (domain.isVersioned())
+      unpackVersion(getPrimaryArgument().value(), arguments);
     return domain.getCustomDomain()->getPredicateFunc();
   }
   llvm_unreachable("covered switch");

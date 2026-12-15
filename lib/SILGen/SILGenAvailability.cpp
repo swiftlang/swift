@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "SILGenFunction.h"
+#include "SILGenFunctionBuilder.h"
 #include "Scope.h"
 #include "swift/AST/AvailabilityContext.h"
 #include "swift/Basic/Assertions.h"
@@ -31,6 +32,98 @@ static void emitIntegerLiterals(SILLocation loc, SILGenBuilder &B,
   }
 }
 
+/// Returns the declaration of the C function named `name` that queries the
+/// availability of a versioned custom domain. The function has the signature
+/// `int name(unsigned major, unsigned minor, unsigned patch)`.
+static SILFunction *getVersionedCustomDomainPredicate(SILGenModule &SGM,
+                                                      SILLocation loc,
+                                                      StringRef name) {
+  if (auto *fn = SGM.M.lookUpFunction(name))
+    return fn;
+
+  auto &ctx = SGM.getASTContext();
+  auto uint32Type = ctx.getUInt32Type();
+  auto int32Type = ctx.getInt32Type();
+  ASSERT(uint32Type && int32Type);
+
+  SILParameterInfo versionParam(uint32Type->getCanonicalType(),
+                                ParameterConvention::Direct_Unowned);
+  SILParameterInfo params[] = {versionParam, versionParam, versionParam};
+  SILResultInfo result(int32Type->getCanonicalType(),
+                       ResultConvention::Unowned);
+
+  auto repr = SILFunctionType::Representation::CFunctionPointer;
+  auto *clangFnType = ctx.getCanonicalClangFunctionType(params, result, repr);
+  auto extInfo = SILFunctionType::ExtInfoBuilder()
+                     .withRepresentation(repr)
+                     .withClangFunctionType(clangFnType)
+                     .build();
+  auto fnType = SILFunctionType::get(
+      /*genericSig=*/nullptr, extInfo, SILCoroutineKind::None,
+      ParameterConvention::Direct_Unowned, params, /*yields=*/{}, result,
+      /*errorResult=*/std::nullopt, SubstitutionMap(), SubstitutionMap(), ctx);
+
+  SILGenFunctionBuilder builder(SGM);
+  return builder.getOrCreateFunction(
+      loc, name, SILLinkage::PublicExternal, fnType,
+      ActorIsolation::forUnspecified(), IsBare, IsNotTransparent,
+      IsNotSerialized, IsNotDynamic, IsNotDistributed, IsNotRuntimeAccessible);
+}
+
+/// Emits a call to the predicate of a versioned custom domain that was defined
+/// with `-define-dynamic-versioned-availability-domain`, passing `rawArgs` as
+/// the components of the queried version. Returns the `Builtin.Int1` result.
+static SILValue
+emitVersionedCustomDomainPredicateCall(SILGenFunction &SGF, SILLocation loc,
+                                       const CustomAvailabilityDomain *domain,
+                                       ArrayRef<unsigned> rawArgs) {
+  auto *predicate = getVersionedCustomDomainPredicate(
+      SGF.SGM, loc, domain->getPredicateSymbol().str());
+
+  auto fnConv = predicate->getConventions();
+  ASSERT(rawArgs.size() == fnConv.getNumSILArguments());
+
+  llvm::SmallVector<SILValue, 3> args;
+  for (auto i : indices(rawArgs))
+    args.push_back(SGF.emitWrapIntegerLiteral(
+        loc, fnConv.getSILArgumentType(i, SGF.B.getTypeExpansionContext()),
+        rawArgs[i]));
+
+  auto *fnRef = SGF.B.createFunctionRef(loc, predicate);
+  SILValue result = SGF.emitUnwrapIntegerResult(
+      loc, SGF.B.createApply(loc, fnRef, SubstitutionMap(), args));
+
+  // The predicate returns a C `int` that is nonzero if the domain is available.
+  auto resultType = result->getType();
+  auto *zero = SGF.B.createIntegerLiteral(loc, resultType, 0);
+  return SGF.B.createBuiltinBinaryFunction(
+      loc, "cmp_ne", resultType,
+      SILType::getBuiltinIntegerType(1, SGF.getASTContext()), {result, zero});
+}
+
+/// Emits a call to `queryDecl`, a function that takes `Builtin.Word` arguments
+/// and returns `Builtin.Int1`.
+static SILValue emitQueryDeclCall(SILGenFunction &SGF, SILLocation loc,
+                                  FuncDecl *queryDecl,
+                                  ArrayRef<unsigned> rawArgs) {
+  auto queryType = queryDecl->getInterfaceType()->getAs<FunctionType>();
+  ASSERT(queryType);
+  ASSERT(queryType->getResult()->getAs<BuiltinIntegerType>());
+
+  auto queryParams = queryType->getParams();
+  ASSERT(rawArgs.size() == queryParams.size());
+
+  llvm::SmallVector<SILValue, 6> silArgs;
+  emitIntegerLiterals(loc, SGF.B, SGF.getASTContext(), rawArgs, silArgs);
+
+  auto declRef = SILDeclRef(queryDecl);
+  SILValue availabilityGTEFn = SGF.emitGlobalFunctionRef(
+      loc, declRef,
+      SGF.getConstantInfo(SGF.getTypeExpansionContext(), declRef));
+
+  return SGF.B.createApply(loc, availabilityGTEFn, SubstitutionMap(), silArgs);
+}
+
 static SILValue emitAvailabilityCheck(SILGenFunction &SGF, SILLocation loc,
                                       const AvailabilityQuery &query) {
   auto &ctx = SGF.getASTContext();
@@ -42,34 +135,25 @@ static SILValue emitAvailabilityCheck(SILGenFunction &SGF, SILLocation loc,
     return B.createIntegerLiteral(loc, i1, *constantResult);
 
   llvm::SmallVector<unsigned, 6> rawArgs;
-  auto queryDecl = query.getDynamicQueryDeclAndArguments(rawArgs, ctx);
-
-  // FIXME: [availability] Once dynamic custom domains have decls, DEBUG_ASSERT.
-  if (!queryDecl)
+  SILValue result;
+  if (auto queryDecl = query.getDynamicQueryDeclAndArguments(rawArgs, ctx)) {
+    result = emitQueryDeclCall(SGF, loc, queryDecl, rawArgs);
+  } else if (auto *customDomain = query.getDomain().getCustomDomain();
+             customDomain && customDomain->isVersioned() &&
+             !customDomain->getPredicateSymbol().empty()) {
+    // Versioned custom domains that are defined on the command line are
+    // queried by calling the C function that was named in the definition.
+    result =
+        emitVersionedCustomDomainPredicateCall(SGF, loc, customDomain, rawArgs);
+  } else {
+    // FIXME: [availability] Once dynamic custom domains have decls,
+    // DEBUG_ASSERT.
     return B.createIntegerLiteral(loc, i1, !query.isUnavailability());
-
-  auto queryType = queryDecl->getInterfaceType()->getAs<FunctionType>();
-  ASSERT(queryType);
-  ASSERT(queryType->getResult()->getAs<BuiltinIntegerType>());
-
-  auto queryParams = queryType->getParams();
-  ASSERT(rawArgs.size() == queryParams.size());
-
-  llvm::SmallVector<SILValue, 6> silArgs;
-  emitIntegerLiterals(loc, B, ctx, rawArgs, silArgs);
-
-  auto declRef = SILDeclRef(queryDecl);
-  SILValue availabilityGTEFn = SGF.emitGlobalFunctionRef(
-      loc, declRef,
-      SGF.getConstantInfo(SGF.getTypeExpansionContext(), declRef));
-
-  SILValue result =
-      B.createApply(loc, availabilityGTEFn, SubstitutionMap(), silArgs);
+  }
 
   // If this is an unavailability check, invert the result using 1-bit xor
   // with 1.
   if (query.isUnavailability()) {
-    SILType i1 = SILType::getBuiltinIntegerType(1, ctx);
     SILValue one = B.createIntegerLiteral(loc, i1, 1);
     result = B.createBuiltinBinaryFunction(loc, "xor", i1, i1, {result, one});
   }

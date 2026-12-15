@@ -3,12 +3,14 @@
 // DEFINE:   -enable-experimental-feature CustomAvailability \
 // DEFINE:   -define-enabled-availability-domain EnabledDomain \
 // DEFINE:   -define-disabled-availability-domain DisabledDomain \
-// DEFINE:   -define-dynamic-availability-domain DynamicDomain
+// DEFINE:   -define-dynamic-availability-domain DynamicDomain \
+// DEFINE:   -define-dynamic-versioned-availability-domain VersionedDomain=versioned_domain_is_available
 
 // RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values %s -verify -Onone %{args}
 // RUN: %target-swift-emit-sil %s -verify -Onone %{args} > %t.sil
 // RUN: %FileCheck %s < %t.sil
 // RUN: %FileCheck %s --check-prefix=NEGATIVE < %t.sil
+// RUN: %FileCheck %s --check-prefix=QUERY < %t.sil
 
 // REQUIRES: swift_feature_CustomAvailability
 
@@ -38,6 +40,9 @@ public enum E: String {
 
   @available(DynamicDomain, unavailable)
   case hiddenByDynamic
+
+  @available(VersionedDomain 2.0)
+  case introducedByVersioned
 }
 
 // The reachable cases keep their raw values. A case that a dynamic domain
@@ -48,6 +53,17 @@ public enum E: String {
 // CHECK-DAG: string_literal utf8 "hiddenByDisabled"
 // CHECK-DAG: string_literal utf8 "introducedByDynamic"
 // CHECK-DAG: string_literal utf8 "hiddenByDynamic"
+// CHECK-DAG: string_literal utf8 "introducedByVersioned"
+
+// A case that a versioned domain introduces is guarded by a call to the
+// domain's predicate.
+
+// QUERY-LABEL: sil {{.*}}@$s4main1EO8rawValueACSgSS_tcfC :
+// QUERY:         [[MAJOR:%.*]] = integer_literal $Builtin.Int32, 2
+// QUERY:         [[MAJOR_U32:%.*]] = struct $UInt32 ([[MAJOR]])
+// QUERY:         [[FN:%.*]] = function_ref @versioned_domain_is_available : $@convention(c) (UInt32, UInt32, UInt32) -> Int32
+// QUERY:         apply [[FN]]([[MAJOR_U32]],
+// QUERY:       } // end sil function '$s4main1EO8rawValueACSgSS_tcfC'
 
 // A case that an enabled domain marks unavailable, and a case that only a
 // disabled domain introduces, can never be reached. Neither the raw value nor a
