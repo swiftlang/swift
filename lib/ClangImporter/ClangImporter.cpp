@@ -7925,7 +7925,7 @@ static void lookupRelatedFuncs(AbstractFunctionDecl *func,
     doLookup(swiftName);
     if (foreignName)
       doLookup(foreignName);
-    // A safe `@c` implementation that drops a count has fewer parameters than
+    // A safe `@c @implementation` that drops a count has fewer parameters than
     // the C function it implements, so look that function up by base name too.
     if (!foreignName && func->isSafeFFImpl())
       doLookup(swiftName.getBaseName());

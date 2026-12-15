@@ -440,14 +440,14 @@ public:
   virtual bool isSwiftFunctionWrapper(const clang::RecordDecl *decl) const = 0;
   virtual bool isDeconstructedSwiftClosure(const clang::Type* type) const = 0;
 
-  /// For a safe-interop `@c @implementation` Swift function \p safeSwiftDecl
-  /// (whose matched imported C declaration carries bounds/lifetime info to
-  /// invert), synthesize and attach an implicit `@_AddSafeFFImplPeer` peer
-  /// macro that expands to the C-callable bridge. \p introducedPeerName is the
-  /// compound name of the C interface the generated peer exposes.
+  /// For a safe-interop `@c @implementation` Swift function \p safeSwiftDecl,
+  /// synthesize and attach an implicit `@_AddSafeFFImplPeer` peer macro that
+  /// expands to the C-callable bridge. \p introducedPeerName is the compound
+  /// name of the C interface the generated peer exposes.
   ///
-  /// The caller must have already established that a corresponding
-  /// `_SwiftifyImport` peer exists on the imported decl.
+  /// The caller must have already checked that \p safeSwiftDecl has the
+  /// signature of the expected declaration of the C function it implements
+  /// (see ExpectedSafeFFImplDeclRequest).
   virtual void attachSafeFFImplPeerMacro(AbstractFunctionDecl *safeSwiftDecl,
                                          DeclName introducedPeerName) = 0;
 

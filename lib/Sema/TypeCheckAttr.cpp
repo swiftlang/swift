@@ -1809,7 +1809,7 @@ void swift::attachSafeFFImplPeerMacroIfNeeded(Decl *decl) {
     return;
 
   // An `async`/`throws` safe original is rejected at its source location by
-  // TypeCheckCDeclFunctionRequest (the generated C entry point cannot be
+  // TypeCheckForeignFunctionRequest (the generated C entry point cannot be
   // async or throwing). Don't synthesize a peer that would merely fail to
   // compile with a confusing diagnostic inside the expansion buffer.
   if (AFD->hasAsync() || AFD->hasThrows())
@@ -1836,10 +1836,9 @@ void swift::attachSafeFFImplPeerMacroIfNeeded(Decl *decl) {
           ->getLanguageLinkage() == clang::CXXLanguageLinkage)
     return;
 
-  // A safe-interop result type is not yet supported: the inverse transform
-  // emits no result conversion, so the generated C entry point would forward
-  // to itself (infinite recursion). Diagnose and stop before attaching the
-  // peer.
+  // A safe-interop result type isn't supported yet (#95186). Diagnose that
+  // specifically, rather than as a mismatch with the expected declaration's
+  // result.
   if (AFD->hasSafeInteropResultType()) {
     ctx.Diags.diagnose(AFD->getLoc(), diag::implementation_safe_result, AFD,
                        cast<FuncDecl>(AFD)->getResultInterfaceType());
@@ -1853,8 +1852,8 @@ void swift::attachSafeFFImplPeerMacroIfNeeded(Decl *decl) {
   if (diagnoseSafeFFImplSignature(AFD, importedAFD))
     return;
 
-  // The safe original has the signature expected for the C function, so the C
-  // function has bounds info to invert; synthesize the unsafe entry point.
+  // The safe `@c @implementation` has the expected declaration's signature, so
+  // synthesize SafeFFImpl's C entry point.
   clangLoader->attachSafeFFImplPeerMacro(AFD, importedAFD->getName());
 }
 
