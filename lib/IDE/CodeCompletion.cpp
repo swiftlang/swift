@@ -88,17 +88,29 @@ std::string swift::ide::removeCodeCompletionTokens(
 
 namespace {
 
-class CodeCompletionCallbacksImpl : public CodeCompletionCallbacks,
-                                    public ReadyForTypeCheckingCallback {
-  CodeCompletionContext &CompletionContext;
-  CodeCompletionConsumer &Consumer;
-  CodeCompletionExpr *CodeCompleteTokenExpr = nullptr;
+/// What the parser determined about the code completion position: the kind
+/// of completion, and the AST nodes and syntactic facts that
+/// \c CodeCompletionPerformer needs to produce the results.
+struct CodeCompletionDescriptor {
   CompletionKind Kind = CompletionKind::None;
-  Expr *ParsedExpr = nullptr;
-  SourceLoc DotLoc;
-  TypeLoc ParsedTypeLoc;
+
+  /// The declaration context to perform the completion in.
   DeclContext *CurDeclContext = nullptr;
-  ParameterizedDeclAttributeKind AttrKind;
+
+  /// The declaration parsed during delayed parsing that contains the
+  /// completion position, if any.
+  Decl *ParsedDecl = nullptr;
+
+  /// The code completion expression for completions that type check an
+  /// expression.
+  CodeCompletionExpr *CodeCompleteTokenExpr = nullptr;
+
+  /// The expression the completion is performed on, e.g. the base of a member
+  /// access or the key path being completed.
+  Expr *ParsedExpr = nullptr;
+
+  /// The type the completion is performed on, for type member completions.
+  TypeLoc ParsedTypeLoc;
 
   /// When the code completion token occurs in a custom attribute, the attribute
   /// it occurs in. Used so we can complete inside the attribute even if it's
@@ -106,60 +118,91 @@ class CodeCompletionCallbacksImpl : public CodeCompletionCallbacks,
   /// attached to.
   CustomAttr *AttrWithCompletion = nullptr;
 
-  /// In situations when \c SyntaxKind hints or determines
-  /// completions, i.e. a precedence group attribute, this
-  /// can be set and used to control the code completion scenario.
-  CodeCompletionCallbacks::PrecedenceGroupCompletionKind SyntxKind;
-
-  int AttrParamIndex;
-  bool AttrParamHasLabel;
-  bool IsInSil = false;
-  bool HasSpace = false;
-  bool AttTargetIsIndependent = false;
-  std::optional<DeclKind> AttTargetDK;
-  std::optional<StmtKind> ParentStmtKind;
-
-  SmallVector<StringRef, 3> ParsedKeywords;
-  SourceLoc introducerLoc;
-
+  /// For completions after '.' in an import declaration, the submodule names
+  /// of the imported module and whether each of them is loaded.
   std::vector<std::pair<std::string, bool>> SubModuleNameVisibilityPairs;
 
+  /// For completions in an attribute argument, the attribute kind, the index
+  /// of the argument and whether it has a label.
+  ParameterizedDeclAttributeKind AttrKind = {};
+  int AttrParamIndex = 0;
+  bool AttrParamHasLabel = false;
+
+  /// For completions at the beginning of a declaration attribute, whether the
+  /// declaration is in SIL, and the kind of the declaration the attribute is
+  /// attached to.
+  bool IsInSil = false;
+  std::optional<DeclKind> AttTargetDK;
+
+  /// For completions in a precedence group, which part of it is completed.
+  CodeCompletionCallbacks::PrecedenceGroupCompletionKind PrecedenceGroupKind =
+      {};
+
+  /// Whether the completion position is inside a \c #selector expression.
+  bool IsInsideObjCSelector = false;
+
+  /// For postfix expression completions, whether there is a space between the
+  /// expression and the completion position.
+  bool HasSpace = false;
+
+  /// For completions after '#' and statement label completions, the kind of
+  /// the enclosing statement.
+  std::optional<StmtKind> ParentStmtKind;
+
+  /// Keywords already written before the completion position, e.g. in a
+  /// declaration introducer or an effects specifier list.
+  SmallVector<StringRef, 3> ParsedKeywords;
+
+  /// The location of the '.' preceding the completion position, if any.
+  SourceLoc DotLoc;
+
+  /// For completions at the beginning of a type member, the location of the
+  /// declaration introducer.
+  SourceLoc IntroducerLoc;
+};
+
+/// Produces code completion results for a \c CodeCompletionDescriptor.
+class CodeCompletionPerformer {
+  CodeCompletionContext &CompletionContext;
+  CodeCompletionConsumer &Consumer;
+  ASTContext &Context;
+  CodeCompletionDescriptor Desc;
+
+public:
+  CodeCompletionPerformer(CodeCompletionContext &CompletionContext,
+                          CodeCompletionConsumer &Consumer, ASTContext &Context,
+                          CodeCompletionDescriptor Desc)
+      : CompletionContext(CompletionContext), Consumer(Consumer),
+        Context(Context), Desc(std::move(Desc)) {}
+
+  void perform();
+
+private:
   /// \returns true on success, false on failure.
-  bool typecheckParsedType() {
-    assert(ParsedTypeLoc.getTypeRepr() && "should have a TypeRepr");
-    if (ParsedTypeLoc.wasValidated() && !ParsedTypeLoc.isError()) {
-      return true;
-    }
+  bool typecheckParsedType();
 
-    const auto ty = swift::performTypeResolution(
-        ParsedTypeLoc.getTypeRepr(), P.Context,
-        CurDeclContext->getGenericSignatureOfContext(),
-        /*SILContext=*/nullptr,
-        CurDeclContext,
-        /*ProduceDiagnostics=*/false);
-    if (!ty->hasError()) {
-      ParsedTypeLoc.setType(CurDeclContext->mapTypeIntoEnvironment(ty));
-      return true;
-    }
+  void addKeywords(CodeCompletionResultSink &Sink, bool MaybeFuncBody);
 
-    ParsedTypeLoc.setType(ty);
+  void typeCheckWithLookup(TypeCheckCompletionCallback &Lookup,
+                           SourceLoc CompletionLoc);
+  void postfixCompletion(SourceLoc CompletionLoc, bool MaybeFuncBody);
+  void unresolvedMemberCompletion(SourceLoc CompletionLoc, bool MaybeFuncBody);
+  void keyPathExprCompletion(SourceLoc CompletionLoc, bool MaybeFuncBody);
+  void callCompletion(SourceLoc CompletionLoc, bool MaybeFuncBody);
+  void globalCompletion(SourceLoc CompletionLoc, bool MaybeFuncBody);
+  void afterPoundCompletion(SourceLoc CompletionLoc, bool MaybeFuncBody);
+};
 
-    // It doesn't type check as a type, so see if it's a qualifying module name.
-    if (auto *declRefTR =
-            dyn_cast<DeclRefTypeRepr>(ParsedTypeLoc.getTypeRepr())) {
-      // If it has more than one component, it can't be a module name.
-      if (isa<QualifiedIdentTypeRepr>(declRefTR))
-        return false;
+/// Records the \c CodeCompletionDescriptor while the parser parses the code
+/// completion token, and passes it to \c CodeCompletionPerformer when the AST
+/// is ready for type checking.
+class CodeCompletionCallbacksImpl : public CodeCompletionCallbacks,
+                                    public ReadyForTypeCheckingCallback {
+  CodeCompletionContext &CompletionContext;
+  CodeCompletionConsumer &Consumer;
+  CodeCompletionDescriptor Desc;
 
-      ImportPath::Module::Builder builder(
-          declRefTR->getNameRef().getBaseIdentifier(), declRefTR->getLoc());
-
-      if (auto Module = Context.getLoadedModule(builder.get()))
-        ParsedTypeLoc.setType(ModuleType::get(Module));
-      return true;
-    }
-    return false;
-  }
+  bool AttTargetIsIndependent = false;
 
 public:
   CodeCompletionCallbacksImpl(Parser &P,
@@ -176,12 +219,12 @@ public:
       AttTargetIsIndependent = false;
 
     if (!AttTargetIsIndependent)
-      AttTargetDK = DK;
+      Desc.AttTargetDK = DK;
   }
 
   void setCompletingInAttribute(CustomAttr *Attr) override {
-    AttrWithCompletion = Attr;
-    CurDeclContext = P.CurDeclContext;
+    Desc.AttrWithCompletion = Attr;
+    Desc.CurDeclContext = P.CurDeclContext;
   }
 
   void completeDotExpr(CodeCompletionExpr *E, SourceLoc DotLoc) override;
@@ -242,18 +285,6 @@ public:
   void completeOptionalBinding() override;
 
   void readyForTypeChecking(SourceFile *SrcFile) override;
-
-private:
-  void addKeywords(CodeCompletionResultSink &Sink, bool MaybeFuncBody);
-
-  void typeCheckWithLookup(TypeCheckCompletionCallback &Lookup,
-                           SourceLoc CompletionLoc);
-  void postfixCompletion(SourceLoc CompletionLoc, bool MaybeFuncBody);
-  void unresolvedMemberCompletion(SourceLoc CompletionLoc, bool MaybeFuncBody);
-  void keyPathExprCompletion(SourceLoc CompletionLoc, bool MaybeFuncBody);
-  void callCompletion(SourceLoc CompletionLoc, bool MaybeFuncBody);
-  void globalCompletion(SourceLoc CompletionLoc, bool MaybeFuncBody);
-  void afterPoundCompletion(SourceLoc CompletionLoc, bool MaybeFuncBody);
 };
 } // end anonymous namespace
 
@@ -279,21 +310,21 @@ void CodeCompletionCallbacksImpl::completeDotExpr(CodeCompletionExpr *E,
   if (InEnumElementRawValue)
     return;
 
-  Kind = CompletionKind::DotExpr;
+  Desc.Kind = CompletionKind::DotExpr;
   if (ParseExprSelectorContext != ObjCSelectorContext::None)
     CompleteExprSelectorContext = ParseExprSelectorContext;
 
-  ParsedExpr = E->getBase();
-  this->DotLoc = DotLoc;
-  CurDeclContext = P.CurDeclContext;
-  CodeCompleteTokenExpr = E;
+  Desc.ParsedExpr = E->getBase();
+  Desc.DotLoc = DotLoc;
+  Desc.CurDeclContext = P.CurDeclContext;
+  Desc.CodeCompleteTokenExpr = E;
 }
 
 void CodeCompletionCallbacksImpl::completeStmtOrExpr(CodeCompletionExpr *E) {
   assert(P.Tok.is(tok::code_complete));
-  Kind = CompletionKind::StmtOrExpr;
-  CurDeclContext = P.CurDeclContext;
-  CodeCompleteTokenExpr = E;
+  Desc.Kind = CompletionKind::StmtOrExpr;
+  Desc.CurDeclContext = P.CurDeclContext;
+  Desc.CodeCompleteTokenExpr = E;
 }
 
 void CodeCompletionCallbacksImpl::completePostfixExprBeginning(CodeCompletionExpr *E) {
@@ -303,7 +334,7 @@ void CodeCompletionCallbacksImpl::completePostfixExprBeginning(CodeCompletionExp
   if (InEnumElementRawValue)
     return;
 
-  Kind = CompletionKind::PostfixExprBeginning;
+  Desc.Kind = CompletionKind::PostfixExprBeginning;
   if (ParseExprSelectorContext != ObjCSelectorContext::None) {
     CompleteExprSelectorContext = ParseExprSelectorContext;
     if (CompleteExprSelectorContext == ObjCSelectorContext::MethodSelector) {
@@ -311,23 +342,22 @@ void CodeCompletionCallbacksImpl::completePostfixExprBeginning(CodeCompletionExp
     }
   }
 
-
-  CurDeclContext = P.CurDeclContext;
-  CodeCompleteTokenExpr = E;
+  Desc.CurDeclContext = P.CurDeclContext;
+  Desc.CodeCompleteTokenExpr = E;
 }
 
 void CodeCompletionCallbacksImpl::completeForEachSequenceBeginning(
     CodeCompletionExpr *E) {
   assert(P.Tok.is(tok::code_complete));
-  Kind = CompletionKind::ForEachSequence;
-  CurDeclContext = P.CurDeclContext;
-  CodeCompleteTokenExpr = E;
+  Desc.Kind = CompletionKind::ForEachSequence;
+  Desc.CurDeclContext = P.CurDeclContext;
+  Desc.CodeCompleteTokenExpr = E;
 }
 
 void CodeCompletionCallbacksImpl::completeForEachInKeyword() {
   assert(P.Tok.is(tok::code_complete));
-  Kind = CompletionKind::ForEachInKw;
-  CurDeclContext = P.CurDeclContext;
+  Desc.Kind = CompletionKind::ForEachInKw;
+  Desc.CurDeclContext = P.CurDeclContext;
 }
 
 void CodeCompletionCallbacksImpl::completePostfixExpr(CodeCompletionExpr *E,
@@ -338,80 +368,80 @@ void CodeCompletionCallbacksImpl::completePostfixExpr(CodeCompletionExpr *E,
   if (InEnumElementRawValue)
     return;
 
-  HasSpace = hasSpace;
-  Kind = CompletionKind::PostfixExpr;
+  Desc.HasSpace = hasSpace;
+  Desc.Kind = CompletionKind::PostfixExpr;
   if (ParseExprSelectorContext != ObjCSelectorContext::None)
     CompleteExprSelectorContext = ParseExprSelectorContext;
 
-  ParsedExpr = E->getBase();
-  CodeCompleteTokenExpr = E;
-  CurDeclContext = P.CurDeclContext;
+  Desc.ParsedExpr = E->getBase();
+  Desc.CodeCompleteTokenExpr = E;
+  Desc.CurDeclContext = P.CurDeclContext;
 }
 
 void CodeCompletionCallbacksImpl::completeExprKeyPath(KeyPathExpr *KPE,
                                                       SourceLoc DotLoc) {
-  Kind = (!KPE || KPE->isObjC()) ? CompletionKind::KeyPathExprObjC
-                                 : CompletionKind::KeyPathExprSwift;
-  ParsedExpr = KPE;
-  this->DotLoc = DotLoc;
-  CurDeclContext = P.CurDeclContext;
+  Desc.Kind = (!KPE || KPE->isObjC()) ? CompletionKind::KeyPathExprObjC
+                                      : CompletionKind::KeyPathExprSwift;
+  Desc.ParsedExpr = KPE;
+  Desc.DotLoc = DotLoc;
+  Desc.CurDeclContext = P.CurDeclContext;
 }
 
 void CodeCompletionCallbacksImpl::completePoundAvailablePlatform() {
-  Kind = CompletionKind::PoundAvailablePlatform;
-  CurDeclContext = P.CurDeclContext;
+  Desc.Kind = CompletionKind::PoundAvailablePlatform;
+  Desc.CurDeclContext = P.CurDeclContext;
 }
 
 void CodeCompletionCallbacksImpl::completeTypePossibleFunctionParamBeginning() {
-  Kind = CompletionKind::TypePossibleFunctionParamBeginning;
-  CurDeclContext = P.CurDeclContext;
+  Desc.Kind = CompletionKind::TypePossibleFunctionParamBeginning;
+  Desc.CurDeclContext = P.CurDeclContext;
 }
 
 void CodeCompletionCallbacksImpl::completeTypeDeclResultBeginning() {
-  Kind = CompletionKind::TypeDeclResultBeginning;
-  CurDeclContext = P.CurDeclContext;
+  Desc.Kind = CompletionKind::TypeDeclResultBeginning;
+  Desc.CurDeclContext = P.CurDeclContext;
 }
 
 void CodeCompletionCallbacksImpl::completeTypeBeginning() {
-  Kind = CompletionKind::TypeBeginning;
-  CurDeclContext = P.CurDeclContext;
+  Desc.Kind = CompletionKind::TypeBeginning;
+  Desc.CurDeclContext = P.CurDeclContext;
 }
 
 void CodeCompletionCallbacksImpl::completeTypeSimpleOrComposition() {
-  Kind = CompletionKind::TypeSimpleOrComposition;
-  CurDeclContext = P.CurDeclContext;
+  Desc.Kind = CompletionKind::TypeSimpleOrComposition;
+  Desc.CurDeclContext = P.CurDeclContext;
 }
 
 void CodeCompletionCallbacksImpl::completeTypeSimpleBeginning() {
-  Kind = CompletionKind::TypeSimpleBeginning;
-  CurDeclContext = P.CurDeclContext;
+  Desc.Kind = CompletionKind::TypeSimpleBeginning;
+  Desc.CurDeclContext = P.CurDeclContext;
 }
 
 void CodeCompletionCallbacksImpl::completeDeclAttrParam(
     ParameterizedDeclAttributeKind DK, int Index, bool HasLabel) {
-  Kind = CompletionKind::AttributeDeclParen;
-  AttrKind = DK;
-  AttrParamIndex = Index;
-  AttrParamHasLabel = HasLabel;
-  CurDeclContext = P.CurDeclContext;
+  Desc.Kind = CompletionKind::AttributeDeclParen;
+  Desc.AttrKind = DK;
+  Desc.AttrParamIndex = Index;
+  Desc.AttrParamHasLabel = HasLabel;
+  Desc.CurDeclContext = P.CurDeclContext;
 }
 
 void CodeCompletionCallbacksImpl::completeEffectsSpecifier(bool hasAsync,
                                                            bool hasThrows) {
-  Kind = CompletionKind::EffectsSpecifier;
-  CurDeclContext = P.CurDeclContext;
-  ParsedKeywords.clear();
+  Desc.Kind = CompletionKind::EffectsSpecifier;
+  Desc.CurDeclContext = P.CurDeclContext;
+  Desc.ParsedKeywords.clear();
   if (hasAsync)
-    ParsedKeywords.emplace_back("async");
+    Desc.ParsedKeywords.emplace_back("async");
   if (hasThrows)
-    ParsedKeywords.emplace_back("throws");
+    Desc.ParsedKeywords.emplace_back("throws");
 }
 
 void CodeCompletionCallbacksImpl::completeDeclAttrBeginning(
     bool Sil, bool isIndependent) {
-  Kind = CompletionKind::AttributeBegin;
-  IsInSil = Sil;
-  CurDeclContext = P.CurDeclContext;
+  Desc.Kind = CompletionKind::AttributeBegin;
+  Desc.IsInSil = Sil;
+  Desc.CurDeclContext = P.CurDeclContext;
   AttTargetIsIndependent = isIndependent;
 }
 
@@ -419,182 +449,181 @@ void CodeCompletionCallbacksImpl::completeInPrecedenceGroup(
     CodeCompletionCallbacks::PrecedenceGroupCompletionKind SK) {
   assert(P.Tok.is(tok::code_complete));
 
-  SyntxKind = SK;
-  Kind = CompletionKind::PrecedenceGroup;
-  CurDeclContext = P.CurDeclContext;
+  Desc.PrecedenceGroupKind = SK;
+  Desc.Kind = CompletionKind::PrecedenceGroup;
+  Desc.CurDeclContext = P.CurDeclContext;
 }
 
 void CodeCompletionCallbacksImpl::completeTypeSimpleWithDot(TypeRepr *TR) {
   assert(TR);
-  Kind = CompletionKind::TypeSimpleWithDot;
-  ParsedTypeLoc = TypeLoc(TR);
-  CurDeclContext = P.CurDeclContext;
+  Desc.Kind = CompletionKind::TypeSimpleWithDot;
+  Desc.ParsedTypeLoc = TypeLoc(TR);
+  Desc.CurDeclContext = P.CurDeclContext;
 }
 
 void CodeCompletionCallbacksImpl::completeTypeSimpleWithoutDot(TypeRepr *TR) {
   assert(TR);
-  Kind = CompletionKind::TypeSimpleWithoutDot;
-  ParsedTypeLoc = TypeLoc(TR);
-  CurDeclContext = P.CurDeclContext;
+  Desc.Kind = CompletionKind::TypeSimpleWithoutDot;
+  Desc.ParsedTypeLoc = TypeLoc(TR);
+  Desc.CurDeclContext = P.CurDeclContext;
 }
 
 void CodeCompletionCallbacksImpl::completeTypeSimpleInverted() {
-  Kind = CompletionKind::TypeSimpleInverted;
-  CurDeclContext = P.CurDeclContext;
+  Desc.Kind = CompletionKind::TypeSimpleInverted;
+  Desc.CurDeclContext = P.CurDeclContext;
 }
 
 void CodeCompletionCallbacksImpl::completeCaseStmtKeyword() {
-  Kind = CompletionKind::CaseStmtKeyword;
-  CurDeclContext = P.CurDeclContext;
+  Desc.Kind = CompletionKind::CaseStmtKeyword;
+  Desc.CurDeclContext = P.CurDeclContext;
 }
 
 void CodeCompletionCallbacksImpl::completeCaseStmtBeginning(CodeCompletionExpr *E) {
   assert(!InEnumElementRawValue);
 
-  Kind = CompletionKind::CaseStmtBeginning;
-  CurDeclContext = P.CurDeclContext;
-  CodeCompleteTokenExpr = E;
+  Desc.Kind = CompletionKind::CaseStmtBeginning;
+  Desc.CurDeclContext = P.CurDeclContext;
+  Desc.CodeCompleteTokenExpr = E;
 }
 
 void CodeCompletionCallbacksImpl::completeImportDecl(
     ImportPath::Builder &Path) {
-  Kind = CompletionKind::Import;
-  CurDeclContext = P.CurDeclContext;
-  DotLoc = Path.empty() ? SourceLoc() : Path.back().Loc;
-  if (DotLoc.isInvalid())
+  Desc.Kind = CompletionKind::Import;
+  Desc.CurDeclContext = P.CurDeclContext;
+  Desc.DotLoc = Path.empty() ? SourceLoc() : Path.back().Loc;
+  if (Desc.DotLoc.isInvalid())
     return;
-  auto Importer = static_cast<ClangImporter *>(CurDeclContext->getASTContext().
-                                               getClangModuleLoader());
+  auto Importer = static_cast<ClangImporter *>(
+      Desc.CurDeclContext->getASTContext().getClangModuleLoader());
   std::vector<std::string> SubNames;
   Importer->collectSubModuleNames(Path.get().getModulePath(false), SubNames);
-  ASTContext &Ctx = CurDeclContext->getASTContext();
+  ASTContext &Ctx = Desc.CurDeclContext->getASTContext();
   Path.push_back(Identifier());
   for (StringRef Sub : SubNames) {
     Path.back().Item = Ctx.getIdentifier(Sub);
-    SubModuleNameVisibilityPairs.push_back(
-      std::make_pair(Sub.str(),
-                     Ctx.getLoadedModule(Path.get().getModulePath(false))));
+    Desc.SubModuleNameVisibilityPairs.push_back(std::make_pair(
+        Sub.str(), Ctx.getLoadedModule(Path.get().getModulePath(false))));
   }
   Path.pop_back();
 }
 
 void CodeCompletionCallbacksImpl::completeFileDefaultDecl() {
-  Kind = CompletionKind::FileDefault;
-  CurDeclContext = P.CurDeclContext;
+  Desc.Kind = CompletionKind::FileDefault;
+  Desc.CurDeclContext = P.CurDeclContext;
 }
 
 void CodeCompletionCallbacksImpl::completeUnresolvedMember(CodeCompletionExpr *E,
     SourceLoc DotLoc) {
-  Kind = CompletionKind::UnresolvedMember;
-  CurDeclContext = P.CurDeclContext;
-  CodeCompleteTokenExpr = E;
-  this->DotLoc = DotLoc;
+  Desc.Kind = CompletionKind::UnresolvedMember;
+  Desc.CurDeclContext = P.CurDeclContext;
+  Desc.CodeCompleteTokenExpr = E;
+  Desc.DotLoc = DotLoc;
 }
 
 void CodeCompletionCallbacksImpl::completeCallArg(CodeCompletionExpr *E) {
-  CurDeclContext = P.CurDeclContext;
-  CodeCompleteTokenExpr = E;
-  Kind = CompletionKind::CallArg;
+  Desc.CurDeclContext = P.CurDeclContext;
+  Desc.CodeCompleteTokenExpr = E;
+  Desc.Kind = CompletionKind::CallArg;
 }
 
 void CodeCompletionCallbacksImpl::completeReturnStmt(CodeCompletionExpr *E) {
-  CurDeclContext = P.CurDeclContext;
-  CodeCompleteTokenExpr = E;
-  Kind = CompletionKind::ReturnStmtExpr;
+  Desc.CurDeclContext = P.CurDeclContext;
+  Desc.CodeCompleteTokenExpr = E;
+  Desc.Kind = CompletionKind::ReturnStmtExpr;
 }
 
 void CodeCompletionCallbacksImpl::completeThenStmt(CodeCompletionExpr *E) {
-  CurDeclContext = P.CurDeclContext;
-  CodeCompleteTokenExpr = E;
-  Kind = CompletionKind::ThenStmtExpr;
+  Desc.CurDeclContext = P.CurDeclContext;
+  Desc.CodeCompleteTokenExpr = E;
+  Desc.Kind = CompletionKind::ThenStmtExpr;
 }
 
 void CodeCompletionCallbacksImpl::completeYieldStmt(
     CodeCompletionExpr *E, std::optional<unsigned> index) {
-  CurDeclContext = P.CurDeclContext;
-  CodeCompleteTokenExpr = E;
+  Desc.CurDeclContext = P.CurDeclContext;
+  Desc.CodeCompleteTokenExpr = E;
   // TODO: use a different completion kind when completing without an index
   // in a multiple-value context.
-  Kind = CompletionKind::YieldStmtExpr;
+  Desc.Kind = CompletionKind::YieldStmtExpr;
 }
 
 void CodeCompletionCallbacksImpl::completeAfterPoundExpr(
     CodeCompletionExpr *E, std::optional<StmtKind> ParentKind) {
-  CurDeclContext = P.CurDeclContext;
-  CodeCompleteTokenExpr = E;
-  Kind = CompletionKind::AfterPoundExpr;
-  ParentStmtKind = ParentKind;
+  Desc.CurDeclContext = P.CurDeclContext;
+  Desc.CodeCompleteTokenExpr = E;
+  Desc.Kind = CompletionKind::AfterPoundExpr;
+  Desc.ParentStmtKind = ParentKind;
 }
 
 void CodeCompletionCallbacksImpl::completeAfterPoundDirective() {
-  CurDeclContext = P.CurDeclContext;
-  Kind = CompletionKind::AfterPoundDirective;
+  Desc.CurDeclContext = P.CurDeclContext;
+  Desc.Kind = CompletionKind::AfterPoundDirective;
 }
 
 void CodeCompletionCallbacksImpl::completePlatformCondition() {
-  CurDeclContext = P.CurDeclContext;
-  Kind = CompletionKind::PlatformConditon;
+  Desc.CurDeclContext = P.CurDeclContext;
+  Desc.Kind = CompletionKind::PlatformConditon;
 }
 
 void CodeCompletionCallbacksImpl::completeAfterIfStmtElse() {
-  CurDeclContext = P.CurDeclContext;
-  Kind = CompletionKind::AfterIfStmtElse;
+  Desc.CurDeclContext = P.CurDeclContext;
+  Desc.Kind = CompletionKind::AfterIfStmtElse;
 }
 
 void CodeCompletionCallbacksImpl::completeGenericRequirement() {
-  CurDeclContext = P.CurDeclContext;
-  Kind = CompletionKind::GenericRequirement;
+  Desc.CurDeclContext = P.CurDeclContext;
+  Desc.Kind = CompletionKind::GenericRequirement;
 }
 
 void CodeCompletionCallbacksImpl::completeNominalMemberBeginning(
     SmallVectorImpl<StringRef> &Keywords, SourceLoc introducerLoc) {
   assert(!InEnumElementRawValue);
-  this->introducerLoc = introducerLoc;
-  ParsedKeywords.clear();
-  ParsedKeywords.append(Keywords.begin(), Keywords.end());
-  Kind = CompletionKind::NominalMemberBeginning;
-  CurDeclContext = P.CurDeclContext;
+  Desc.IntroducerLoc = introducerLoc;
+  Desc.ParsedKeywords.clear();
+  Desc.ParsedKeywords.append(Keywords.begin(), Keywords.end());
+  Desc.Kind = CompletionKind::NominalMemberBeginning;
+  Desc.CurDeclContext = P.CurDeclContext;
 }
 
 void CodeCompletionCallbacksImpl::completeAccessorBeginning(
     CodeCompletionExpr *E) {
-  Kind = CompletionKind::AccessorBeginning;
-  CurDeclContext = P.CurDeclContext;
-  CodeCompleteTokenExpr = E;
+  Desc.Kind = CompletionKind::AccessorBeginning;
+  Desc.CurDeclContext = P.CurDeclContext;
+  Desc.CodeCompleteTokenExpr = E;
 }
 
 void CodeCompletionCallbacksImpl::completeStmtLabel(StmtKind ParentKind) {
-  CurDeclContext = P.CurDeclContext;
-  Kind = CompletionKind::StmtLabel;
-  ParentStmtKind = ParentKind;
+  Desc.CurDeclContext = P.CurDeclContext;
+  Desc.Kind = CompletionKind::StmtLabel;
+  Desc.ParentStmtKind = ParentKind;
 }
 
 void CodeCompletionCallbacksImpl::completeForEachPatternBeginning(
     bool hasTry, bool hasAwait, bool hasUnsafe) {
-  CurDeclContext = P.CurDeclContext;
-  Kind = CompletionKind::ForEachPatternBeginning;
-  ParsedKeywords.clear();
+  Desc.CurDeclContext = P.CurDeclContext;
+  Desc.Kind = CompletionKind::ForEachPatternBeginning;
+  Desc.ParsedKeywords.clear();
   if (hasTry)
-    ParsedKeywords.emplace_back("try");
+    Desc.ParsedKeywords.emplace_back("try");
   if (hasAwait)
-    ParsedKeywords.emplace_back("await");
+    Desc.ParsedKeywords.emplace_back("await");
   if (hasUnsafe)
-    ParsedKeywords.emplace_back("unsafe");
+    Desc.ParsedKeywords.emplace_back("unsafe");
 }
 
 void CodeCompletionCallbacksImpl::completeOptionalBinding() {
-  CurDeclContext = P.CurDeclContext;
-  Kind = CompletionKind::OptionalBinding;
+  Desc.CurDeclContext = P.CurDeclContext;
+  Desc.Kind = CompletionKind::OptionalBinding;
 }
 
 void CodeCompletionCallbacksImpl::completeTypeAttrBeginning() {
-  CurDeclContext = P.CurDeclContext;
-  Kind = CompletionKind::TypeAttrBeginning;
+  Desc.CurDeclContext = P.CurDeclContext;
+  Desc.Kind = CompletionKind::TypeAttrBeginning;
 }
 
 void CodeCompletionCallbacksImpl::completeTypeAttrInheritanceBeginning() {
-  CurDeclContext = P.CurDeclContext;
-  Kind = CompletionKind::TypeAttrInheritanceBeginning;
+  Desc.CurDeclContext = P.CurDeclContext;
+  Desc.Kind = CompletionKind::TypeAttrInheritanceBeginning;
 }
 
 bool swift::ide::isDynamicLookup(Type T) {
@@ -907,16 +936,16 @@ addClosureSignatureKeywordsIfApplicable(CodeCompletionResultSink &Sink,
              CodeCompletionFlairBit::CommonKeywordAtCurrentPosition);
 }
 
-void CodeCompletionCallbacksImpl::addKeywords(CodeCompletionResultSink &Sink,
-                                              bool MaybeFuncBody) {
+void CodeCompletionPerformer::addKeywords(CodeCompletionResultSink &Sink,
+                                          bool MaybeFuncBody) {
   auto addEffectsSpecifierKeywords = [&] {
-    if (!llvm::is_contained(ParsedKeywords, "async"))
+    if (!llvm::is_contained(Desc.ParsedKeywords, "async"))
       addKeyword(Sink, "async", CodeCompletionKeywordKind::None);
-    if (!llvm::is_contained(ParsedKeywords, "throws"))
+    if (!llvm::is_contained(Desc.ParsedKeywords, "throws"))
       addKeyword(Sink, "throws", CodeCompletionKeywordKind::kw_throws);
   };
 
-  switch (Kind) {
+  switch (Desc.Kind) {
   case CompletionKind::None:
   case CompletionKind::DotExpr:
   case CompletionKind::AttributeDeclParen:
@@ -948,23 +977,23 @@ void CodeCompletionCallbacksImpl::addKeywords(CodeCompletionResultSink &Sink,
     addAccessorKeywords(Sink);
 
     // Only 'var' for non-protocol context can have 'willSet' and 'didSet'.
-    assert(ParsedDecl);
-    VarDecl *var = dyn_cast<VarDecl>(ParsedDecl);
-    if (auto accessor = dyn_cast<AccessorDecl>(ParsedDecl))
+    assert(Desc.ParsedDecl);
+    VarDecl *var = dyn_cast<VarDecl>(Desc.ParsedDecl);
+    if (auto accessor = dyn_cast<AccessorDecl>(Desc.ParsedDecl))
       var = dyn_cast<VarDecl>(accessor->getStorage());
     if (var && !var->getDeclContext()->getSelfProtocolDecl())
       addObserverKeywords(Sink);
 
-    if (!isa<AccessorDecl>(ParsedDecl))
+    if (!isa<AccessorDecl>(Desc.ParsedDecl))
       break;
 
     MaybeFuncBody = true;
     LLVM_FALLTHROUGH;
   }
   case CompletionKind::StmtOrExpr:
-    addDeclKeywords(Sink, CurDeclContext, Context.LangOpts);
-    addStmtKeywords(Sink, CurDeclContext, MaybeFuncBody);
-    addClosureSignatureKeywordsIfApplicable(Sink, CurDeclContext);
+    addDeclKeywords(Sink, Desc.CurDeclContext, Context.LangOpts);
+    addStmtKeywords(Sink, Desc.CurDeclContext, MaybeFuncBody);
+    addClosureSignatureKeywordsIfApplicable(Sink, Desc.CurDeclContext);
 
     LLVM_FALLTHROUGH;
   case CompletionKind::PostfixExprBeginning:
@@ -976,23 +1005,23 @@ void CodeCompletionCallbacksImpl::addKeywords(CodeCompletionResultSink &Sink,
 
     LLVM_FALLTHROUGH;
   case CompletionKind::ReturnStmtExpr:
-    addKeywordsAfterReturn(Sink, CurDeclContext);
+    addKeywordsAfterReturn(Sink, Desc.CurDeclContext);
     LLVM_FALLTHROUGH;
   case CompletionKind::ThenStmtExpr:
   case CompletionKind::YieldStmtExpr:
   case CompletionKind::ForEachSequence:
-    addSuperKeyword(Sink, CurDeclContext);
-    addExprKeywords(Sink, CurDeclContext);
-    addAnyTypeKeyword(Sink, CurDeclContext->getASTContext().TheAnyType);
-    if (Kind == CompletionKind::ForEachSequence)
+    addSuperKeyword(Sink, Desc.CurDeclContext);
+    addExprKeywords(Sink, Desc.CurDeclContext);
+    addAnyTypeKeyword(Sink, Desc.CurDeclContext->getASTContext().TheAnyType);
+    if (Desc.Kind == CompletionKind::ForEachSequence)
       addKeyword(Sink, "repeat", CodeCompletionKeywordKind::kw_repeat);
     break;
 
   case CompletionKind::CallArg:
     // Note that we don't add keywords here as the completion might be for
-    // an argument list pattern. We instead add keywords later in
-    // CodeCompletionCallbacksImpl::doneParsing when we know we're not
-    // completing for a argument list pattern.
+    // an argument label. ArgumentTypeCheckCompletionCallback::collectResults
+    // adds the keywords after type checking when the completion is not for an
+    // argument label.
     break;
 
   case CompletionKind::CaseStmtKeyword:
@@ -1001,8 +1030,8 @@ void CodeCompletionCallbacksImpl::addKeywords(CodeCompletionResultSink &Sink,
 
   case CompletionKind::PostfixExpr:
     // Suggest 'in' for '{ value <HERE>'.
-    if (HasSpace)
-      addClosureSignatureKeywordsIfApplicable(Sink, CurDeclContext);
+    if (Desc.HasSpace)
+      addClosureSignatureKeywordsIfApplicable(Sink, Desc.CurDeclContext);
 
     break;
   case CompletionKind::CaseStmtBeginning:
@@ -1013,7 +1042,7 @@ void CodeCompletionCallbacksImpl::addKeywords(CodeCompletionResultSink &Sink,
   case CompletionKind::TypeSimpleWithoutDot:
     // Suggest effects specifiers after a tuple type because it may be
     // intended as a parameter list.
-    if (isa_and_nonnull<TupleTypeRepr>(ParsedTypeLoc.getTypeRepr())) {
+    if (isa_and_nonnull<TupleTypeRepr>(Desc.ParsedTypeLoc.getTypeRepr())) {
       addEffectsSpecifierKeywords();
     }
     break;
@@ -1029,7 +1058,7 @@ void CodeCompletionCallbacksImpl::addKeywords(CodeCompletionResultSink &Sink,
     LLVM_FALLTHROUGH;
   case CompletionKind::TypeBeginning:
     // Not technically allowed after '->', since you need to write in parens.
-    if (Kind != CompletionKind::TypeDeclResultBeginning)
+    if (Desc.Kind != CompletionKind::TypeDeclResultBeginning)
       addKeyword(Sink, "repeat", CodeCompletionKeywordKind::None);
     LLVM_FALLTHROUGH;
   case CompletionKind::TypeSimpleOrComposition:
@@ -1038,33 +1067,34 @@ void CodeCompletionCallbacksImpl::addKeywords(CodeCompletionResultSink &Sink,
     addKeyword(Sink, "each", CodeCompletionKeywordKind::None);
     LLVM_FALLTHROUGH;
   case CompletionKind::TypeSimpleBeginning:
-    addAnyTypeKeyword(Sink, CurDeclContext->getASTContext().TheAnyType);
+    addAnyTypeKeyword(Sink, Desc.CurDeclContext->getASTContext().TheAnyType);
     break;
 
   case CompletionKind::NominalMemberBeginning: {
-    bool HasDeclIntroducer = llvm::find_if(ParsedKeywords,
-                                           [this](const StringRef kw) {
-      return llvm::StringSwitch<bool>(kw)
-        .Case("associatedtype", true)
-        .Case("class", !CurDeclContext || !isa<ClassDecl>(CurDeclContext))
-        .Case("deinit", true)
-        .Case("enum", true)
-        .Case("extension", true)
-        .Case("func", true)
-        .Case("import", true)
-        .Case("init", true)
-        .Case("let", true)
-        .Case("operator", true)
-        .Case("precedencegroup", true)
-        .Case("protocol", true)
-        .Case("struct", true)
-        .Case("subscript", true)
-        .Case("typealias", true)
-        .Case("var", true)
-        .Default(false);
-    }) != ParsedKeywords.end();
+    bool HasDeclIntroducer =
+        llvm::find_if(Desc.ParsedKeywords, [this](const StringRef kw) {
+          return llvm::StringSwitch<bool>(kw)
+              .Case("associatedtype", true)
+              .Case("class", !Desc.CurDeclContext ||
+                                 !isa<ClassDecl>(Desc.CurDeclContext))
+              .Case("deinit", true)
+              .Case("enum", true)
+              .Case("extension", true)
+              .Case("func", true)
+              .Case("import", true)
+              .Case("init", true)
+              .Case("let", true)
+              .Case("operator", true)
+              .Case("precedencegroup", true)
+              .Case("protocol", true)
+              .Case("struct", true)
+              .Case("subscript", true)
+              .Case("typealias", true)
+              .Case("var", true)
+              .Default(false);
+        }) != Desc.ParsedKeywords.end();
     if (!HasDeclIntroducer) {
-      addDeclKeywords(Sink, CurDeclContext, Context.LangOpts);
+      addDeclKeywords(Sink, Desc.CurDeclContext, Context.LangOpts);
       addLetVarKeywords(Sink);
     }
     break;
@@ -1074,9 +1104,9 @@ void CodeCompletionCallbacksImpl::addKeywords(CodeCompletionResultSink &Sink,
     addKeyword(Sink, "if", CodeCompletionKeywordKind::kw_if);
     break;
   case CompletionKind::ForEachPatternBeginning:
-    if (!llvm::is_contained(ParsedKeywords, "try"))
+    if (!llvm::is_contained(Desc.ParsedKeywords, "try"))
       addKeyword(Sink, "try", CodeCompletionKeywordKind::kw_try);
-    if (!llvm::is_contained(ParsedKeywords, "await"))
+    if (!llvm::is_contained(Desc.ParsedKeywords, "await"))
       addKeyword(Sink, "await", CodeCompletionKeywordKind::None);
     addKeyword(Sink, "var", CodeCompletionKeywordKind::kw_var);
     addKeyword(Sink, "case", CodeCompletionKeywordKind::kw_case);
@@ -1392,65 +1422,102 @@ void swift::ide::collectCompletionResults(
                                           CanCurrDeclContextHandleAsync);
 }
 
-void CodeCompletionCallbacksImpl::typeCheckWithLookup(
+bool CodeCompletionPerformer::typecheckParsedType() {
+  assert(Desc.ParsedTypeLoc.getTypeRepr() && "should have a TypeRepr");
+  if (Desc.ParsedTypeLoc.wasValidated() && !Desc.ParsedTypeLoc.isError()) {
+    return true;
+  }
+
+  const auto ty = swift::performTypeResolution(
+      Desc.ParsedTypeLoc.getTypeRepr(), Context,
+      Desc.CurDeclContext->getGenericSignatureOfContext(),
+      /*SILContext=*/nullptr, Desc.CurDeclContext,
+      /*ProduceDiagnostics=*/false);
+  if (!ty->hasError()) {
+    Desc.ParsedTypeLoc.setType(Desc.CurDeclContext->mapTypeIntoEnvironment(ty));
+    return true;
+  }
+
+  Desc.ParsedTypeLoc.setType(ty);
+
+  // It doesn't type check as a type, so see if it's a qualifying module name.
+  if (auto *declRefTR =
+          dyn_cast<DeclRefTypeRepr>(Desc.ParsedTypeLoc.getTypeRepr())) {
+    // If it has more than one component, it can't be a module name.
+    if (isa<QualifiedIdentTypeRepr>(declRefTR))
+      return false;
+
+    ImportPath::Module::Builder builder(
+        declRefTR->getNameRef().getBaseIdentifier(), declRefTR->getLoc());
+
+    if (auto Module = Context.getLoadedModule(builder.get()))
+      Desc.ParsedTypeLoc.setType(ModuleType::get(Module));
+    return true;
+  }
+  return false;
+}
+
+void CodeCompletionPerformer::typeCheckWithLookup(
     TypeCheckCompletionCallback &Lookup, SourceLoc CompletionLoc) {
   llvm::SaveAndRestore<TypeCheckCompletionCallback *> CompletionCollector(
       Context.CompletionCallback, &Lookup);
-  if (AttrWithCompletion) {
+  if (Desc.AttrWithCompletion) {
     /// The attribute might not be attached to the AST if there is no var
     /// decl it could be attached to. Type check it standalone.
 
-    auto &ctx = CurDeclContext->getASTContext();
+    auto &ctx = Desc.CurDeclContext->getASTContext();
 
     // First try to check it as an attached macro.
-    (void)AttrWithCompletion->getResolvedMacro();
+    (void)Desc.AttrWithCompletion->getResolvedMacro();
 
     // If that fails, type check as a call to the attribute's type. This is
     // how, e.g., property wrappers are modelled.
     if (!Lookup.gotCallback()) {
-      ASTNode Call =
-          CallExpr::create(ctx, AttrWithCompletion->getTypeExpr(),
-                           AttrWithCompletion->getArgs(), /*implicit=*/true);
+      ASTNode Call = CallExpr::create(
+          ctx, Desc.AttrWithCompletion->getTypeExpr(),
+          Desc.AttrWithCompletion->getArgs(), /*implicit=*/true);
       swift::typeCheckASTNodeAtLoc(
-          TypeCheckASTNodeAtLocContext::node(CurDeclContext, Call),
+          TypeCheckASTNodeAtLocContext::node(Desc.CurDeclContext, Call),
           CompletionLoc);
     }
   } else {
     swift::typeCheckASTNodeAtLoc(
-        TypeCheckASTNodeAtLocContext::declContext(CurDeclContext),
+        TypeCheckASTNodeAtLocContext::declContext(Desc.CurDeclContext),
         CompletionLoc);
   }
 }
 
-void CodeCompletionCallbacksImpl::postfixCompletion(SourceLoc CompletionLoc,
-                                                    bool MaybeFuncBody) {
-  assert(CodeCompleteTokenExpr);
-  assert(CurDeclContext);
+void CodeCompletionPerformer::postfixCompletion(SourceLoc CompletionLoc,
+                                                bool MaybeFuncBody) {
+  assert(Desc.CodeCompleteTokenExpr);
+  assert(Desc.CurDeclContext);
 
-  PostfixCompletionCallback Lookup(CodeCompleteTokenExpr, CurDeclContext);
+  PostfixCompletionCallback Lookup(Desc.CodeCompleteTokenExpr,
+                                   Desc.CurDeclContext);
   typeCheckWithLookup(Lookup, CompletionLoc);
 
   addKeywords(CompletionContext.getResultSink(), MaybeFuncBody);
 
-  bool IncludeOperators = (Kind == CompletionKind::PostfixExpr);
+  bool IncludeOperators = (Desc.Kind == CompletionKind::PostfixExpr);
 
-  Lookup.collectResults(DotLoc, isInsideObjCSelector(), IncludeOperators,
-                        HasSpace, CompletionContext);
+  Lookup.collectResults(Desc.DotLoc, Desc.IsInsideObjCSelector,
+                        IncludeOperators, Desc.HasSpace, CompletionContext);
 
   // Check if we are completing after a call that already has a trailing
   // closure. In that case, also suggest labels for additional trailing
   // closures.
-  if (auto AE = dyn_cast<ApplyExpr>(ParsedExpr)) {
+  if (auto AE = dyn_cast<ApplyExpr>(Desc.ParsedExpr)) {
     if (AE->getArgs()->hasAnyTrailingClosures() &&
-        Kind == CompletionKind::PostfixExpr) {
-      ASTContext &Ctx = CurDeclContext->getASTContext();
+        Desc.Kind == CompletionKind::PostfixExpr) {
+      ASTContext &Ctx = Desc.CurDeclContext->getASTContext();
 
       // Modify the call that has the code completion expression as an
       // additional argument, restore the original arguments afterwards.
       auto OriginalArgs = AE->getArgs();
       llvm::SmallVector<Argument> ArgsWithCC(OriginalArgs->begin(),
                                              OriginalArgs->end());
-      auto CC = new (Ctx) CodeCompletionExpr(CodeCompleteTokenExpr->getLoc());
+      auto CC =
+          new (Ctx) CodeCompletionExpr(Desc.CodeCompleteTokenExpr->getLoc());
       ArgsWithCC.emplace_back(SourceLoc(), Identifier(), CC);
       auto ArgList =
           ArgumentList::create(Ctx, OriginalArgs->getLParenLoc(), ArgsWithCC,
@@ -1461,68 +1528,68 @@ void CodeCompletionCallbacksImpl::postfixCompletion(SourceLoc CompletionLoc,
       SWIFT_DEFER { AE->setArgs(OriginalArgs); };
 
       // Perform argument label completions on the newly created call.
-      ArgumentTypeCheckCompletionCallback Lookup(CC, CurDeclContext);
+      ArgumentTypeCheckCompletionCallback Lookup(CC, Desc.CurDeclContext);
 
       llvm::SaveAndRestore<TypeCheckCompletionCallback *> CompletionCollector(
           Context.CompletionCallback, &Lookup);
       swift::typeCheckASTNodeAtLoc(
-          TypeCheckASTNodeAtLocContext::node(CurDeclContext, AE),
+          TypeCheckASTNodeAtLocContext::node(Desc.CurDeclContext, AE),
           CompletionLoc);
       Lookup.collectResults(/*IsLabeledTrailingClosure=*/true, CompletionLoc,
-                            CurDeclContext, CompletionContext);
+                            Desc.CurDeclContext, CompletionContext);
     }
   }
 
   Consumer.handleResults(CompletionContext);
 }
 
-void CodeCompletionCallbacksImpl::unresolvedMemberCompletion(
+void CodeCompletionPerformer::unresolvedMemberCompletion(
     SourceLoc CompletionLoc, bool MaybeFuncBody) {
-  assert(CodeCompleteTokenExpr);
-  assert(CurDeclContext);
+  assert(Desc.CodeCompleteTokenExpr);
+  assert(Desc.CurDeclContext);
 
-  UnresolvedMemberTypeCheckCompletionCallback Lookup(CodeCompleteTokenExpr,
-                                                     CurDeclContext);
+  UnresolvedMemberTypeCheckCompletionCallback Lookup(Desc.CodeCompleteTokenExpr,
+                                                     Desc.CurDeclContext);
   typeCheckWithLookup(Lookup, CompletionLoc);
 
   addKeywords(CompletionContext.getResultSink(), MaybeFuncBody);
-  Lookup.collectResults(CurDeclContext, DotLoc, CompletionContext);
+  Lookup.collectResults(Desc.CurDeclContext, Desc.DotLoc, CompletionContext);
   Consumer.handleResults(CompletionContext);
 }
 
-void CodeCompletionCallbacksImpl::keyPathExprCompletion(SourceLoc CompletionLoc,
-                                                        bool MaybeFuncBody) {
-  assert(CurDeclContext);
+void CodeCompletionPerformer::keyPathExprCompletion(SourceLoc CompletionLoc,
+                                                    bool MaybeFuncBody) {
+  assert(Desc.CurDeclContext);
 
   // CodeCompletionCallbacks::completeExprKeyPath takes a \c KeyPathExpr,
-  // so we can safely cast the \c ParsedExpr back to a \c KeyPathExpr.
-  auto KeyPath = cast<KeyPathExpr>(ParsedExpr);
+  // so we can safely cast the \c Desc.ParsedExpr back to a \c KeyPathExpr.
+  auto KeyPath = cast<KeyPathExpr>(Desc.ParsedExpr);
   KeyPathTypeCheckCompletionCallback Lookup(KeyPath);
   typeCheckWithLookup(Lookup, CompletionLoc);
 
-  Lookup.collectResults(CurDeclContext, DotLoc, CompletionContext);
+  Lookup.collectResults(Desc.CurDeclContext, Desc.DotLoc, CompletionContext);
   Consumer.handleResults(CompletionContext);
 }
 
-void CodeCompletionCallbacksImpl::callCompletion(SourceLoc CompletionLoc,
-                                                 bool MaybeFuncBody) {
-  assert(CodeCompleteTokenExpr);
-  assert(CurDeclContext);
-  ArgumentTypeCheckCompletionCallback Lookup(CodeCompleteTokenExpr,
-                                             CurDeclContext);
+void CodeCompletionPerformer::callCompletion(SourceLoc CompletionLoc,
+                                             bool MaybeFuncBody) {
+  assert(Desc.CodeCompleteTokenExpr);
+  assert(Desc.CurDeclContext);
+  ArgumentTypeCheckCompletionCallback Lookup(Desc.CodeCompleteTokenExpr,
+                                             Desc.CurDeclContext);
   typeCheckWithLookup(Lookup, CompletionLoc);
 
   Lookup.collectResults(/*IsLabeledTrailingClosure=*/false, CompletionLoc,
-                        CurDeclContext, CompletionContext);
+                        Desc.CurDeclContext, CompletionContext);
   Consumer.handleResults(CompletionContext);
 }
 
-void CodeCompletionCallbacksImpl::globalCompletion(SourceLoc CompletionLoc,
-                                                   bool MaybeFuncBody) {
-  assert(CurDeclContext);
+void CodeCompletionPerformer::globalCompletion(SourceLoc CompletionLoc,
+                                               bool MaybeFuncBody) {
+  assert(Desc.CurDeclContext);
 
   bool AddUnresolvedMemberCompletions = false;
-  switch (Kind) {
+  switch (Desc.Kind) {
   case CompletionKind::CaseStmtBeginning:
   case CompletionKind::ThenStmtExpr:
     AddUnresolvedMemberCompletions = true;
@@ -1530,35 +1597,36 @@ void CodeCompletionCallbacksImpl::globalCompletion(SourceLoc CompletionLoc,
   default:
     break;
   }
-  ExprTypeCheckCompletionCallback Lookup(CodeCompleteTokenExpr, CurDeclContext,
+  ExprTypeCheckCompletionCallback Lookup(Desc.CodeCompleteTokenExpr,
+                                         Desc.CurDeclContext,
                                          AddUnresolvedMemberCompletions);
-  if (CodeCompleteTokenExpr) {
-    // 'CodeCompletionTokenExpr == nullptr' happens when completing e.g.
+  if (Desc.CodeCompleteTokenExpr) {
+    // 'Desc.CodeCompleteTokenExpr == nullptr' happens when completing e.g.
     //   var x: Int {
     //     get { ... }
     //     #^COMPLETE^#
     //   }
     // In this case we don't want to provide any expression results. We still
     // need to have a TypeCheckCompletionCallback so we can call
-    // deliverResults on it to deliver the keyword results from the completion
-    // context's result sink to the consumer.
+    // collectResults on it to collect the keyword results in the completion
+    // context's result sink.
     typeCheckWithLookup(Lookup, CompletionLoc);
   }
 
   addKeywords(CompletionContext.getResultSink(), MaybeFuncBody);
 
-  SourceLoc CCLoc = P.Context.SourceMgr.getIDEInspectionTargetLoc();
+  SourceLoc CCLoc = Context.SourceMgr.getIDEInspectionTargetLoc();
   Lookup.collectResults(CCLoc, CompletionContext);
   Consumer.handleResults(CompletionContext);
 }
 
-void CodeCompletionCallbacksImpl::afterPoundCompletion(SourceLoc CompletionLoc,
-                                                       bool MaybeFuncBody) {
-  assert(CodeCompleteTokenExpr);
-  assert(CurDeclContext);
+void CodeCompletionPerformer::afterPoundCompletion(SourceLoc CompletionLoc,
+                                                   bool MaybeFuncBody) {
+  assert(Desc.CodeCompleteTokenExpr);
+  assert(Desc.CurDeclContext);
 
-  AfterPoundExprCompletion Lookup(CodeCompleteTokenExpr, CurDeclContext,
-                                  ParentStmtKind);
+  AfterPoundExprCompletion Lookup(Desc.CodeCompleteTokenExpr,
+                                  Desc.CurDeclContext, Desc.ParentStmtKind);
   typeCheckWithLookup(Lookup, CompletionLoc);
 
   addKeywords(CompletionContext.getResultSink(), MaybeFuncBody);
@@ -1567,33 +1635,33 @@ void CodeCompletionCallbacksImpl::afterPoundCompletion(SourceLoc CompletionLoc,
   Consumer.handleResults(CompletionContext);
 }
 
-void CodeCompletionCallbacksImpl::readyForTypeChecking(SourceFile *SrcFile) {
-  CompletionContext.CodeCompletionKind = Kind;
+void CodeCompletionPerformer::perform() {
+  CompletionContext.CodeCompletionKind = Desc.Kind;
 
-  if (Kind == CompletionKind::None) {
+  if (Desc.Kind == CompletionKind::None) {
     return;
   }
 
   bool MaybeFuncBody = true;
-  if (CurDeclContext) {
-    auto *CD = CurDeclContext->getLocalContext();
+  if (Desc.CurDeclContext) {
+    auto *CD = Desc.CurDeclContext->getLocalContext();
     if (!CD || CD->getContextKind() == DeclContextKind::Initializer ||
         CD->getContextKind() == DeclContextKind::TopLevelCodeDecl)
       MaybeFuncBody = false;
   }
 
-  if (auto *DC = dyn_cast_or_null<DeclContext>(ParsedDecl)) {
-    if (DC->isChildContextOf(CurDeclContext))
-      CurDeclContext = DC;
+  if (auto *DC = dyn_cast_or_null<DeclContext>(Desc.ParsedDecl)) {
+    if (DC->isChildContextOf(Desc.CurDeclContext))
+      Desc.CurDeclContext = DC;
   }
 
-  assert(ParsedExpr || CurDeclContext);
+  assert(Desc.ParsedExpr || Desc.CurDeclContext);
 
-  auto &Ctx = CurDeclContext->getASTContext();
-  SourceLoc CompletionLoc = ParsedExpr
-                                ? ParsedExpr->getLoc()
+  auto &Ctx = Desc.CurDeclContext->getASTContext();
+  SourceLoc CompletionLoc = Desc.ParsedExpr
+                                ? Desc.ParsedExpr->getLoc()
                                 : Ctx.SourceMgr.getIDEInspectionTargetLoc();
-  switch (Kind) {
+  switch (Desc.Kind) {
   case CompletionKind::PostfixExpr:
   case CompletionKind::DotExpr: 
     postfixCompletion(CompletionLoc, MaybeFuncBody);
@@ -1626,19 +1694,20 @@ void CodeCompletionCallbacksImpl::readyForTypeChecking(SourceFile *SrcFile) {
   // FIXME: We ought to enable the below assertion to make sure expressions
   // are handled using solver-based completion, but that can be tripped up by
   // lookaheads in the parser (https://github.com/swiftlang/swift/issues/87338).
-  //  ASSERT(!ParsedExpr || Kind == CompletionKind::KeyPathExprObjC
-  //         && "Should use solver-based completion for expressions");
+  //   ASSERT(!Desc.ParsedExpr ||
+  //          Desc.Kind == CompletionKind::KeyPathExprObjC &&
+  //              "Should use solver-based completion for expressions");
 
   // Add keywords even if type checking fails completely.
   addKeywords(CompletionContext.getResultSink(), MaybeFuncBody);
 
-  if (!ParsedTypeLoc.isNull() && !typecheckParsedType())
+  if (!Desc.ParsedTypeLoc.isNull() && !typecheckParsedType())
     return;
 
-  CompletionLookup Lookup(CompletionContext.getResultSink(), P.Context,
-                          CurDeclContext, &CompletionContext);
+  CompletionLookup Lookup(CompletionContext.getResultSink(), Context,
+                          Desc.CurDeclContext, &CompletionContext);
 
-  switch (Kind) {
+  switch (Desc.Kind) {
   case CompletionKind::None:
   case CompletionKind::DotExpr:
   case CompletionKind::UnresolvedMember:
@@ -1658,21 +1727,21 @@ void CodeCompletionCallbacksImpl::readyForTypeChecking(SourceFile *SrcFile) {
     return;
 
   case CompletionKind::KeyPathExprObjC: {
-    if (DotLoc.isValid())
-      Lookup.setHaveDot(DotLoc);
+    if (Desc.DotLoc.isValid())
+      Lookup.setHaveDot(Desc.DotLoc);
     Lookup.setIsKeyPathExpr();
     Lookup.includeInstanceMembers();
 
     // If we have a parsed expression we're doing member completion, otherwise
     // unqualified completion.
-    if (auto *KeyPath = cast_or_null<KeyPathExpr>(ParsedExpr)) {
+    if (auto *KeyPath = cast_or_null<KeyPathExpr>(Desc.ParsedExpr)) {
       // Compute the Obj-C string, which will also type-check the key path.
-      (void)evaluateOrDefault(Ctx.evaluator,
-                              ObjCKeyPathStringRequest{KeyPath, CurDeclContext},
-                              nullptr);
+      (void)evaluateOrDefault(
+          Ctx.evaluator, ObjCKeyPathStringRequest{KeyPath, Desc.CurDeclContext},
+          nullptr);
       if (auto BaseTy = KeyPath->getComponents().back().getComponentType()) {
         // Use the Obj-C bridged type of the base if available.
-        if (auto BridgedTy = Ctx.getBridgedToObjC(CurDeclContext, BaseTy))
+        if (auto BridgedTy = Ctx.getBridgedToObjC(Desc.CurDeclContext, BaseTy))
           BaseTy = BridgedTy;
 
         if (isDynamicLookup(BaseTy))
@@ -1695,18 +1764,18 @@ void CodeCompletionCallbacksImpl::readyForTypeChecking(SourceFile *SrcFile) {
     auto Loc = Context.SourceMgr.getIDEInspectionTargetLoc();
     Lookup.getTypeCompletionsInDeclContext(Loc);
     Lookup.getSelfTypeCompletionInDeclContext(
-        Loc, Kind == CompletionKind::TypeDeclResultBeginning);
+        Loc, Desc.Kind == CompletionKind::TypeDeclResultBeginning);
     break;
   }
 
   case CompletionKind::TypeSimpleWithDot: {
     Lookup.setHaveDot(SourceLoc());
-    Lookup.getTypeCompletions(ParsedTypeLoc.getType());
+    Lookup.getTypeCompletions(Desc.ParsedTypeLoc.getType());
     break;
   }
 
   case CompletionKind::TypeSimpleWithoutDot: {
-    Lookup.getTypeCompletions(ParsedTypeLoc.getType());
+    Lookup.getTypeCompletions(Desc.ParsedTypeLoc.getType());
     break;
   }
 
@@ -1716,18 +1785,18 @@ void CodeCompletionCallbacksImpl::readyForTypeChecking(SourceFile *SrcFile) {
   }
 
   case CompletionKind::NominalMemberBeginning: {
-    CompletionOverrideLookup OverrideLookup(CompletionContext.getResultSink(),
-                                            P.Context, CurDeclContext,
-                                            ParsedKeywords, introducerLoc);
+    CompletionOverrideLookup OverrideLookup(
+        CompletionContext.getResultSink(), Context, Desc.CurDeclContext,
+        Desc.ParsedKeywords, Desc.IntroducerLoc);
     OverrideLookup.getOverrideCompletions(SourceLoc());
     break;
   }
 
   case CompletionKind::AttributeBegin: {
-    Lookup.getAttributeDeclCompletions(IsInSil, AttTargetDK);
+    Lookup.getAttributeDeclCompletions(Desc.IsInSil, Desc.AttTargetDK);
     OptionSet<CustomAttributeKind> ExpectedCustomAttributeKinds;
-    if (AttTargetDK) {
-      switch (*AttTargetDK) {
+    if (Desc.AttTargetDK) {
+      switch (*Desc.AttTargetDK) {
       case DeclKind::Var:
         ExpectedCustomAttributeKinds |= CustomAttributeKind::GlobalActor;
         LLVM_FALLTHROUGH;
@@ -1743,7 +1812,7 @@ void CodeCompletionCallbacksImpl::readyForTypeChecking(SourceFile *SrcFile) {
         break;
       }
 
-      switch (*AttTargetDK) {
+      switch (*Desc.AttTargetDK) {
       case DeclKind::Var:
       case DeclKind::Subscript:
         ExpectedCustomAttributeKinds |= CustomAttributeKind::VarMacro;
@@ -1758,10 +1827,10 @@ void CodeCompletionCallbacksImpl::readyForTypeChecking(SourceFile *SrcFile) {
       default:
         break;
       }
-      if (*AttTargetDK != DeclKind::Param) {
+      if (*Desc.AttTargetDK != DeclKind::Param) {
         ExpectedCustomAttributeKinds |= CustomAttributeKind::DeclMacro;
       }
-      if (AbstractFunctionDecl::isKind(*AttTargetDK))
+      if (AbstractFunctionDecl::isKind(*Desc.AttTargetDK))
         ExpectedCustomAttributeKinds |= CustomAttributeKind::FunctionMacro;
     } else {
       // If we don't know on which decl kind we are completing, suggest all
@@ -1782,10 +1851,11 @@ void CodeCompletionCallbacksImpl::readyForTypeChecking(SourceFile *SrcFile) {
     // TypeName at attribute position after '@'.
     // - VarDecl: Property Wrappers.
     // - ParamDecl/VarDecl/FuncDecl: Result Builders.
-    if (!AttTargetDK || *AttTargetDK == DeclKind::Var ||
-        *AttTargetDK == DeclKind::Param || *AttTargetDK == DeclKind::Func)
+    if (!Desc.AttTargetDK || *Desc.AttTargetDK == DeclKind::Var ||
+        *Desc.AttTargetDK == DeclKind::Param ||
+        *Desc.AttTargetDK == DeclKind::Func)
       Lookup.getTypeCompletionsInDeclContext(
-          P.Context.SourceMgr.getIDEInspectionTargetLoc());
+          Context.SourceMgr.getIDEInspectionTargetLoc());
 
     // Macro name at attribute position after '@'.
     CodeCompletionMacroRoles macroRoles =
@@ -1796,8 +1866,8 @@ void CodeCompletionCallbacksImpl::readyForTypeChecking(SourceFile *SrcFile) {
     break;
   }
   case CompletionKind::AttributeDeclParen: {
-    Lookup.getAttributeDeclParamCompletions(AttrKind, AttrParamIndex,
-                                            AttrParamHasLabel);
+    Lookup.getAttributeDeclParamCompletions(Desc.AttrKind, Desc.AttrParamIndex,
+                                            Desc.AttrParamHasLabel);
     break;
   }
   case CompletionKind::PoundAvailablePlatform: {
@@ -1805,8 +1875,8 @@ void CodeCompletionCallbacksImpl::readyForTypeChecking(SourceFile *SrcFile) {
     break;
   }
   case CompletionKind::Import: {
-    if (DotLoc.isValid())
-      Lookup.addSubModuleNames(SubModuleNameVisibilityPairs);
+    if (Desc.DotLoc.isValid())
+      Lookup.addSubModuleNames(Desc.SubModuleNameVisibilityPairs);
     else
       Lookup.addImportModuleNames();
     break;
@@ -1819,7 +1889,7 @@ void CodeCompletionCallbacksImpl::readyForTypeChecking(SourceFile *SrcFile) {
     addPoundDirectives(CompletionContext.getResultSink());
 
     CodeCompletionMacroRoles roles;
-    if (!CurDeclContext || !CurDeclContext->isTypeContext()) {
+    if (!Desc.CurDeclContext || !Desc.CurDeclContext->isTypeContext()) {
       roles |= CodeCompletionMacroRole::Expression;
       roles |= CodeCompletionMacroRole::CodeItem;
     }
@@ -1833,35 +1903,36 @@ void CodeCompletionCallbacksImpl::readyForTypeChecking(SourceFile *SrcFile) {
 
   case CompletionKind::PlatformConditon: {
     addPlatformConditions(CompletionContext.getResultSink());
-    addConditionalCompilationFlags(CurDeclContext->getASTContext(),
+    addConditionalCompilationFlags(Desc.CurDeclContext->getASTContext(),
                                    CompletionContext.getResultSink());
     break;
   }
 
   case CompletionKind::GenericRequirement: {
     auto Loc = Context.SourceMgr.getIDEInspectionTargetLoc();
-    Lookup.getGenericRequirementCompletions(CurDeclContext, Loc);
+    Lookup.getGenericRequirementCompletions(Desc.CurDeclContext, Loc);
     break;
   }
   case CompletionKind::PrecedenceGroup:
-    Lookup.getPrecedenceGroupCompletions(SyntxKind);
+    Lookup.getPrecedenceGroupCompletions(Desc.PrecedenceGroupKind);
     break;
   case CompletionKind::StmtLabel: {
-    SourceLoc Loc = P.Context.SourceMgr.getIDEInspectionTargetLoc();
-    Lookup.getStmtLabelCompletions(Loc, ParentStmtKind == StmtKind::Continue);
+    SourceLoc Loc = Context.SourceMgr.getIDEInspectionTargetLoc();
+    Lookup.getStmtLabelCompletions(Loc,
+                                   Desc.ParentStmtKind == StmtKind::Continue);
     break;
   }
   case CompletionKind::TypeAttrBeginning:
   case CompletionKind::TypeAttrInheritanceBeginning: {
-    Lookup.getTypeAttributeKeywordCompletions(Kind);
+    Lookup.getTypeAttributeKeywordCompletions(Desc.Kind);
 
     // Type names at attribute position after '@'.
     Lookup.getTypeCompletionsInDeclContext(
-      P.Context.SourceMgr.getIDEInspectionTargetLoc());
+        Context.SourceMgr.getIDEInspectionTargetLoc());
     break;
   }
   case CompletionKind::OptionalBinding: {
-    SourceLoc Loc = P.Context.SourceMgr.getIDEInspectionTargetLoc();
+    SourceLoc Loc = Context.SourceMgr.getIDEInspectionTargetLoc();
     Lookup.getOptionalBindingCompletions(Loc);
     break;
   }
@@ -1875,10 +1946,17 @@ void CodeCompletionCallbacksImpl::readyForTypeChecking(SourceFile *SrcFile) {
     break;
   }
 
-  collectCompletionResults(CompletionContext, Lookup, CurDeclContext,
+  collectCompletionResults(CompletionContext, Lookup, Desc.CurDeclContext,
                            *Lookup.getExpectedTypeContext(),
                            Lookup.canCurrDeclContextHandleAsync());
   Consumer.handleResults(CompletionContext);
+}
+
+void CodeCompletionCallbacksImpl::readyForTypeChecking(SourceFile *SrcFile) {
+  Desc.ParsedDecl = ParsedDecl;
+  Desc.IsInsideObjCSelector = isInsideObjCSelector();
+  CodeCompletionPerformer(CompletionContext, Consumer, Context, std::move(Desc))
+      .perform();
 }
 
 namespace {
