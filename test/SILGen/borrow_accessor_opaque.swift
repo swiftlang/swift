@@ -347,3 +347,37 @@ func readMutableRefIntoVar() {
   var r = MutableRef(&x)
   var i = r.value
 }
+
+// The same with a generic, address-only result. AddressLowering copies the
+// borrow accessor's result within the borrow, since the store into the variable
+// is after it has ended.
+// CHECK-LABEL: sil hidden [ossa] [opaque] @$s22borrow_accessor_opaque022readGenericVarBaseIntoF0yyxlF : $@convention(thin) <T> (@in_guaranteed T) -> () {
+// CHECK:   [[ACCESS:%.*]] = begin_access [read] [unknown]
+// CHECK:   [[SELF:%.*]] = load_borrow [[ACCESS]]
+// CHECK:   [[RESULT:%.*]] = apply {{%.*}}<T>([[SELF]]) : $@convention(method) <τ_0_0> (@in_guaranteed SimpleWrapper<τ_0_0>) -> @guaranteed_address τ_0_0
+// CHECK:   [[COPY:%.*]] = copy_value [[RESULT]]
+// CHECK:   end_borrow [[RESULT]]
+// CHECK:   end_access [[ACCESS]]
+// CHECK:   store [[COPY]] to [init]
+// CHECK-NOT: copy_addr
+// CHECK: } // end sil function '$s22borrow_accessor_opaque022readGenericVarBaseIntoF0yyxlF'
+func readGenericVarBaseIntoVar<T>(_ t: T) {
+  var w = SimpleWrapper(_prop: t)
+  var p = w.prop
+}
+
+// Assigning the result to an existing variable instead.
+// CHECK-LABEL: sil hidden [ossa] [opaque] @$s22borrow_accessor_opaque20assignGenericVarBaseyyxlF : $@convention(thin) <T> (@in_guaranteed T) -> () {
+// CHECK:   [[ACCESS:%.*]] = begin_access [read] [unknown]
+// CHECK:   [[SELF:%.*]] = load_borrow [[ACCESS]]
+// CHECK:   [[RESULT:%.*]] = apply {{%.*}}<T>([[SELF]]) : $@convention(method) <τ_0_0> (@in_guaranteed SimpleWrapper<τ_0_0>) -> @guaranteed_address τ_0_0
+// CHECK:   [[COPY:%.*]] = copy_value [[RESULT]]
+// CHECK:   end_borrow [[RESULT]]
+// CHECK:   end_access [[ACCESS]]
+// CHECK:   assign [[COPY]] to
+// CHECK: } // end sil function '$s22borrow_accessor_opaque20assignGenericVarBaseyyxlF'
+func assignGenericVarBase<T>(_ t: T) {
+  var w = SimpleWrapper(_prop: t)
+  var p = t
+  p = w.prop
+}

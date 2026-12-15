@@ -1,5 +1,5 @@
 // {"extraArgs":["-enable-sil-opaque-values"],"kind":"emit-sil","original":"b15da347","signature":"(anonymous namespace)::AddressMaterialization::materializeDefProjection(swift::SILValue)","signatureAssert":"Assertion failed: (isStoreCopy(origValue)), function materializeDefProjection","signatureNext":"AddressMaterialization::materializeAddress"}
-// RUN: not --crash %target-swift-frontend -emit-sil -enable-sil-opaque-values %s
+// RUN: not %target-swift-frontend -emit-sil -enable-sil-opaque-values %s
 struct a<b> {
   var c: b
   init(_: b) {
