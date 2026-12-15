@@ -124,6 +124,7 @@ public:
   void visitFunctionRefInst(FunctionRefInst *FRI);
   void visitDynamicFunctionRefInst(DynamicFunctionRefInst *FRI);
   void visitPreviousDynamicFunctionRefInst(PreviousDynamicFunctionRefInst *FRI);
+  void visitKeyPathInst(KeyPathInst *KPI);
   void visitProtocolConformance(ProtocolConformanceRef C,
                                 bool referencedFromInitExistential);
   void visitApplySubstitutions(SubstitutionMap subs);
