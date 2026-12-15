@@ -140,6 +140,9 @@ struct Box<T: ~Copyable>: ~Copyable {
 struct Window: ~Escapable {
   var p: Int
 
+  @_lifetime(immortal)
+  init() { p = 0 }
+
   @_lifetime(copy view)
   init(_ view: borrowing View) { p = view.p }
 }
@@ -148,6 +151,14 @@ extension View {
   var window: Window {
     @_lifetime(copy self)
     get { Window(self) }
+  }
+
+  @_lifetime(immortal)
+  borrowing func detached(_ n: Int) -> Window { Window() }
+
+  subscript(detached n: Int) -> Window {
+    @_lifetime(immortal)
+    borrowing get { Window() }
   }
 }
 
@@ -233,6 +244,10 @@ struct AddressorHolder {
 
   var element: ConsumingBase {
     unsafeAddress { unsafe UnsafePointer(storage) }
+  }
+
+  subscript(i: Int) -> ConsumingBase {
+    unsafeAddress { unsafe UnsafePointer(storage) + i }
   }
 }
 
@@ -378,6 +393,8 @@ func consumedInChainInout(_ b: inout Base?) -> Bool? {
 
 func mutateBase(_ b: inout Base?) -> Int { 0 }
 
+func mutateAddressorHolder(_ h: inout AddressorHolder?) -> Int { 0 }
+
 #if !LIFETIME_RESOLUTION
 // The wrapped value is copied when the chain's result is Escapable.
 // -enable-lifetime-resolution reports a conflict.
@@ -389,11 +406,37 @@ func escapableResultArgumentMutation(_ b: inout Base?) -> Bool? {
 func forcedChainArgumentMutation(_ b: inout Base?) {
   f((b?.makeView(mutateBase(&b)))!)
 }
+
+func detachedMethodArgumentMutation(_ b: inout Base?) {
+  g(b?.view.detached(mutateBase(&b)))
+}
+
+func detachedMethodArgumentMutationLocal() {
+  var b: Base? = make()
+  g(b?.view.detached(mutateBase(&b)))
+  b = nil
+}
+
+func detachedViewSubscriptArgumentMutation(_ b: inout Base?) {
+  g(b?.view[detached: mutateBase(&b)])
+}
 #endif
 
 // A result that does not depend on the base does not hold a read access to it.
 func detachedSubscriptArgumentMutation(_ b: inout Base?) {
   f(b?[detached: mutateBase(&b)])
+}
+
+func detachedSubscriptArgumentMutationConsuming(_ b: consuming Base?) {
+  f(b?[detached: mutateBase(&b)])
+}
+
+func detachedMethodBorrowing(_ b: borrowing Base?) {
+  g(b?.view.detached(0))
+}
+
+func detachedMethodConsuming(_ b: consuming Base?) {
+  g(b?.makeView().detached(0))
 }
 
 func copyStep(_ b: Base?) {
@@ -771,4 +814,9 @@ func consumingFieldBorrowingNoncopyable(_ h: borrowing ConsumingNoncopyableHolde
 // A consuming accessor copies the value an addressor returns for a borrowed base.
 func consumingThroughAddressor(_ h: borrowing AddressorHolder?) {
   f(unsafe h?.element.consumedView)
+}
+
+// A consuming accessor does not hold a read access to a base that can change.
+func consumingThroughAddressorArgumentMutation(_ h: inout AddressorHolder?) {
+  f(unsafe h?[mutateAddressorHolder(&h)].consumedView)
 }

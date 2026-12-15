@@ -14,6 +14,9 @@ struct View: ~Escapable {
   init() { p = 0 }
 
   var isEmpty: Bool { p == 0 }
+
+  @_lifetime(immortal)
+  borrowing func detached(_ n: Int32) -> View { View() }
 }
 
 final class Token {}
@@ -245,6 +248,26 @@ func detachedGetter(_ b: inout Detached?) {
 // CHECK-LABEL: } // end sil function '$s4test14detachedMethod{{.*}}'
 func detachedMethod(_ b: inout ExplicitAddr?) {
   f(b?.makeView())
+}
+
+// CHECK-LABEL: sil hidden [ossa] @$s4test10droppedHop{{.*}} : $@convention(thin) (@inout Optional<Base>) -> () {
+// CHECK:         [[ACCESS:%.*]] = begin_access [read] {{.*}} %0
+// CHECK:         [[PAYLOAD:%.*]] = unchecked_inplace_enum_data_addr [[ACCESS]]
+// CHECK:         {{%.*}} = load [copy] [[PAYLOAD]]
+// CHECK-NEXT:    end_access [[ACCESS]]
+// CHECK:         apply {{%.*}}({{%.*}}, {{%.*}}) : $@convention(method) (Int32, @guaranteed View) -> @lifetime(immortal) @owned View
+// CHECK-LABEL: } // end sil function '$s4test10droppedHop{{.*}}'
+func droppedHop(_ b: inout Base?) {
+  f(b?.view.detached(0))
+}
+
+// CHECK-LABEL: sil hidden [ossa] @$s4test19droppedHopBorrowing{{.*}} : $@convention(thin) (@guaranteed Optional<Base>) -> () {
+// CHECK:         [[PAYLOAD:%.*]] = unchecked_inplace_enum_data_addr
+// CHECK-NOT:     load [copy]
+// CHECK:         apply {{%.*}}([[PAYLOAD]]) : $@convention(method) (@in_guaranteed Base) -> @lifetime(borrow address_for_deps 0) @owned View
+// CHECK-LABEL: } // end sil function '$s4test19droppedHopBorrowing{{.*}}'
+func droppedHopBorrowing(_ b: borrowing Base?) {
+  f(b?.view.detached(0))
 }
 
 struct Failure: Error {

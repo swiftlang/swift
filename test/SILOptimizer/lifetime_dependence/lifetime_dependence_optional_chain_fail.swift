@@ -29,6 +29,9 @@ struct View: ~Escapable {
 
   @_lifetime(immortal)
   init() { p = 0 }
+
+  @_lifetime(copy self)
+  borrowing func same(_ n: Int) -> View { copy self }
 }
 
 struct ConsumingBase: ~Copyable {
@@ -293,6 +296,11 @@ func argumentConflict(_ b: inout Base?) {
 // A result that depends on the base holds a read access to it.
 func subscriptArgumentConflict(_ b: inout Base?) {
   f(b?[mutateBase(&b)]) // expected-error {{overlapping accesses to 'b', but modification requires exclusive access}}
+  // expected-note @-1 {{conflicting access is here}}
+}
+
+func copiedDependenceArgumentConflict(_ b: inout Base?) {
+  f(b?.view.same(mutateBase(&b))) // expected-error {{overlapping accesses to 'b', but modification requires exclusive access}}
   // expected-note @-1 {{conflicting access is here}}
 }
 

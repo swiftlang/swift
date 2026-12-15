@@ -2679,7 +2679,7 @@ public:
 
   void emitOptionalEvaluation(SILLocation loc, Type optionalType,
                               SmallVectorImpl<ManagedValue> &results,
-                              SGFContext C,
+                              SGFContext C, Expr *chainBody,
                       llvm::function_ref<void(SmallVectorImpl<ManagedValue> &,
                                               SGFContext primaryC)>
                                 generateNormalResults);

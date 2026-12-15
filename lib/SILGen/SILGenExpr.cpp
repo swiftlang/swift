@@ -6948,7 +6948,7 @@ RValue RValueEmitter::visitOptionalEvaluationExpr(OptionalEvaluationExpr *E,
   }
 
   SmallVector<ManagedValue, 1> results;
-  SGF.emitOptionalEvaluation(E, E->getType(), results, C,
+  SGF.emitOptionalEvaluation(E, E->getType(), results, C, E->getSubExpr(),
     [&](SmallVectorImpl<ManagedValue> &results, SGFContext primaryC) {
       // Generate each result in its own evaluation scope.
       FormalEvaluationScope evalScope(SGF);
@@ -6969,9 +6969,71 @@ RValue RValueEmitter::visitOptionalEvaluationExpr(OptionalEvaluationExpr *E,
   }
 }
 
+/// Whether the result of the instance accessor or method \p decl is independent
+/// of its base.
+static bool resultIndependentOfBase(ValueDecl *decl) {
+  AbstractFunctionDecl *fn = dyn_cast<AbstractFunctionDecl>(decl);
+  if (auto *storage = dyn_cast<AbstractStorageDecl>(decl))
+    fn = storage->getAccessor(AccessorKind::Get);
+  auto *func = dyn_cast_or_null<FuncDecl>(fn);
+  if (!func || !func->isInstanceMember())
+    return false;
+  auto deps = func->getLifetimeDependencies();
+  if (!deps || deps->empty())
+    return false;
+  unsigned selfIndex = func->getParameters()->size();
+  for (auto &dep : *deps) {
+    if (dep.checkScope(selfIndex) || dep.checkInherit(selfIndex))
+      return false;
+  }
+  return true;
+}
+
+/// Whether some member access in the optional chain \p expr has a result
+/// independent of its base, and the chain starts at a variable that the
+/// chain's arguments can modify.
+static bool optionalChainDropsBaseDependence(Expr *expr) {
+  bool dropped = false;
+  VarDecl *root = nullptr;
+  while (expr) {
+    expr = expr->getSemanticsProvidingExpr();
+    if (auto *bind = dyn_cast<BindOptionalExpr>(expr)) {
+      expr = bind->getSubExpr();
+    } else if (auto *conv = dyn_cast<ImplicitConversionExpr>(expr)) {
+      expr = conv->getSubExpr();
+    } else if (auto *lookup = dyn_cast<LookupExpr>(expr)) {
+      if (auto *decl = lookup->getMember().getDecl())
+        dropped |= resultIndependentOfBase(decl);
+      expr = lookup->getBase();
+    } else if (auto *apply = dyn_cast<ApplyExpr>(expr)) {
+      auto *self = isa<SelfApplyExpr>(apply)
+        ? nullptr
+        : dyn_cast<SelfApplyExpr>(apply->getSemanticFn());
+      if (!self)
+        break;
+      if (auto *decl = self->getFn()->getReferencedDecl().getDecl())
+        dropped |= resultIndependentOfBase(decl);
+      expr = self->getBase();
+    } else {
+      if (auto *ref = dyn_cast<DeclRefExpr>(expr))
+        root = dyn_cast<VarDecl>(ref->getDecl());
+      break;
+    }
+  }
+  if (!dropped)
+    return false;
+  if (!root)
+    return true;
+  if (root->isImmutable())
+    return false;
+  // A consuming parameter keeps borrowing its payload in place.
+  auto *param = dyn_cast<ParamDecl>(root);
+  return !(param && param->getValueOwnership() == ValueOwnership::Owned);
+}
+
 void SILGenFunction::emitOptionalEvaluation(SILLocation loc, Type optType,
                                        SmallVectorImpl<ManagedValue> &results,
-                                            SGFContext C,
+                                            SGFContext C, Expr *chainBody,
                         llvm::function_ref<void(SmallVectorImpl<ManagedValue> &,
                                                 SGFContext primaryC)>
                                               generateNormalResults) {
@@ -7023,7 +7085,8 @@ void SILGenFunction::emitOptionalEvaluation(SILLocation loc, Type optType,
   RestoreOptionalFailureDest
     restoreFailureDest(*this, JumpDest(failureBB, Cleanups.getCleanupsDepth(),
                                        CleanupLocation(loc)),
-                       optType->isEscapable());
+                       optType->isEscapable()
+                         || optionalChainDropsBaseDependence(chainBody));
 
   generateNormalResults(results, SGFContext(normalInit.get()));
   assert(results.size() >= 1 && "didn't include a normal result");
