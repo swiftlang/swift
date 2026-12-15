@@ -23,8 +23,24 @@ module _fenv [system] {
   export *
 }
 
-module _float [system] {
+// Both the SDK and Clang define the macros from <float.h>, and each definition
+// would otherwise be imported as a separate declaration.  __float is the SDK's
+// header; undef_clang_macros removes the macros that Clang also defines, so
+// that Clang's are the only ones that clients see.  It has to be a submodule
+// because a module only has one macro of a given name; a later header in the
+// same module cannot undefine an earlier one.  _float includes Clang's <float.h>
+// (which includes the SDK's) and is the module that other modules should use.
+module __float [system] {
   header "float.h"
+  export *
+
+  module undef_clang_macros {
+    header "SwiftFloatUndef.h"
+  }
+}
+
+module _float [system] {
+  header "SwiftFloat.h"
   export *
 }
 

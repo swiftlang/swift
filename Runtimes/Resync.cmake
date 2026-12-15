@@ -218,6 +218,8 @@ copy_files(public/Platform Overlay/Windows/clang
   FILES
     ucrt.modulemap
     SwiftUCRT.h
+    SwiftFloat.h
+    SwiftFloatUndef.h
     SwiftWinRT.h
     WinSDK.apinotes
     winrt.modulemap
