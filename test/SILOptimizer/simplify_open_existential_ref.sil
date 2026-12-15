@@ -273,3 +273,181 @@ bb0(%0 : @guaranteed $AnyObject):
   %r = tuple ()
   return %r : $()
 }
+
+//===----------------------------------------------------------------------===//
+// open_existential_ref(init_existential_ref(open_existential_ref)) round-trips
+//===----------------------------------------------------------------------===//
+
+protocol P : AnyObject {}
+protocol Q : AnyObject {}
+
+sil @use_P : $@convention(thin) <T where T : P> (@guaranteed T) -> ()
+
+// The outer opened archetype is remapped to the inner one, in substitution maps
+// (type-dependent operands) as well as in result types (copy_value).
+// CHECK-LABEL: sil [ossa] @reopen_owned :
+// CHECK:         [[O1:%.*]] = open_existential_ref %0 : $any P to $@opened([[A:[0-9]+]], any P) Self
+// CHECK-NOT:     init_existential_ref
+// CHECK-NOT:     open_existential_ref
+// CHECK:         apply {{%[0-9]+}}<@opened([[A]], any P) Self>([[O1]])
+// CHECK:         [[C:%.*]] = copy_value [[O1]] : $@opened([[A]], any P) Self
+// CHECK:         apply {{%[0-9]+}}<@opened([[A]], any P) Self>([[C]])
+// CHECK:         destroy_value [[C]]
+// CHECK:         destroy_value [[O1]]
+// CHECK-LABEL: } // end sil function 'reopen_owned'
+sil [ossa] @reopen_owned : $@convention(thin) (@owned any P) -> () {
+bb0(%0 : @owned $any P):
+  %1 = open_existential_ref %0 : $any P to $@opened(20, any P) Self
+  %2 = init_existential_ref %1 : $@opened(20, any P) Self : $@opened(20, any P) Self, $any P
+  %3 = open_existential_ref %2 : $any P to $@opened(21, any P) Self
+  %f = function_ref @use_P : $@convention(thin) <T where T : P> (@guaranteed T) -> ()
+  %4 = apply %f<@opened(21, any P) Self>(%3) : $@convention(thin) <T where T : P> (@guaranteed T) -> ()
+  %5 = copy_value %3 : $@opened(21, any P) Self
+  %6 = apply %f<@opened(21, any P) Self>(%5) : $@convention(thin) <T where T : P> (@guaranteed T) -> ()
+  destroy_value %5 : $@opened(21, any P) Self
+  destroy_value %3 : $@opened(21, any P) Self
+  %r = tuple ()
+  return %r : $()
+}
+
+// CHECK-LABEL: sil [ossa] @reopen_guaranteed :
+// CHECK:         [[O1:%.*]] = open_existential_ref %0 : $any P to $@opened([[A:[0-9]+]], any P) Self
+// CHECK-NOT:     init_existential_ref
+// CHECK-NOT:     open_existential_ref
+// CHECK:         apply {{%[0-9]+}}<@opened([[A]], any P) Self>([[O1]])
+// CHECK-LABEL: } // end sil function 'reopen_guaranteed'
+sil [ossa] @reopen_guaranteed : $@convention(thin) (@guaranteed any P) -> () {
+bb0(%0 : @guaranteed $any P):
+  %1 = open_existential_ref %0 : $any P to $@opened(22, any P) Self
+  %2 = init_existential_ref %1 : $@opened(22, any P) Self : $@opened(22, any P) Self, $any P
+  %3 = open_existential_ref %2 : $any P to $@opened(23, any P) Self
+  %f = function_ref @use_P : $@convention(thin) <T where T : P> (@guaranteed T) -> ()
+  %4 = apply %f<@opened(23, any P) Self>(%3) : $@convention(thin) <T where T : P> (@guaranteed T) -> ()
+  %r = tuple ()
+  return %r : $()
+}
+
+// A block argument whose type mentions the outer archetype gets re-typed.
+// CHECK-LABEL: sil [ossa] @reopen_phi :
+// CHECK:         [[O1:%.*]] = open_existential_ref %0 : $any P to $@opened([[A:[0-9]+]], any P) Self
+// CHECK-NOT:     open_existential_ref
+// CHECK:         br bb1([[O1]] : $@opened([[A]], any P) Self)
+// CHECK:       bb1([[ARG:%.*]] : @owned $@opened([[A]], any P) Self):
+// CHECK:         apply {{%[0-9]+}}<@opened([[A]], any P) Self>([[ARG]])
+// CHECK:         destroy_value [[ARG]]
+// CHECK-LABEL: } // end sil function 'reopen_phi'
+sil [ossa] @reopen_phi : $@convention(thin) (@owned any P) -> () {
+bb0(%0 : @owned $any P):
+  %1 = open_existential_ref %0 : $any P to $@opened(24, any P) Self
+  %2 = init_existential_ref %1 : $@opened(24, any P) Self : $@opened(24, any P) Self, $any P
+  %3 = open_existential_ref %2 : $any P to $@opened(25, any P) Self
+  br bb1(%3 : $@opened(25, any P) Self)
+
+bb1(%4 : @owned $@opened(25, any P) Self):
+  %f = function_ref @use_P : $@convention(thin) <T where T : P> (@guaranteed T) -> ()
+  %5 = apply %f<@opened(25, any P) Self>(%4) : $@convention(thin) <T where T : P> (@guaranteed T) -> ()
+  destroy_value %4 : $@opened(25, any P) Self
+  %r = tuple ()
+  return %r : $()
+}
+
+sil @use_opt_and_metatype : $@convention(thin) <T> (@guaranteed Optional<T>, @thick T.Type) -> ()
+
+// The outer archetype is also remapped in derived types (Optional<B>, B.Type),
+// through a multi-predecessor phi, and in debug_value operands.
+// CHECK-LABEL: sil [ossa] @reopen_derived_types :
+// CHECK:         [[O1:%.*]] = open_existential_ref %0 : $any P to $@opened([[A:[0-9]+]], any P) Self
+// CHECK-NOT:     init_existential_ref
+// CHECK-NOT:     open_existential_ref
+// CHECK:         debug_value [[O1]] : $@opened([[A]], any P) Self, let, name "y"
+// CHECK:         [[E:%.*]] = enum $Optional<@opened([[A]], any P) Self>, #Optional.some!enumelt, [[O1]]
+// CHECK:         [[M:%.*]] = metatype $@thick (@opened([[A]], any P) Self).Type
+// CHECK:         apply {{%[0-9]+}}<@opened([[A]], any P) Self>([[E]], [[M]])
+// CHECK:         br bb3([[E]] : $Optional<@opened([[A]], any P) Self>)
+// CHECK:         br bb3([[E]] : $Optional<@opened([[A]], any P) Self>)
+// CHECK:       bb3([[ARG:%.*]] : @owned $Optional<@opened([[A]], any P) Self>):
+// CHECK:         destroy_value [[ARG]]
+// CHECK-LABEL: } // end sil function 'reopen_derived_types'
+sil [ossa] @reopen_derived_types : $@convention(thin) (@owned any P) -> () {
+bb0(%0 : @owned $any P):
+  %1 = open_existential_ref %0 : $any P to $@opened(32, any P) Self
+  %2 = init_existential_ref %1 : $@opened(32, any P) Self : $@opened(32, any P) Self, $any P
+  debug_value %2 : $any P, let, name "x"
+  %3 = open_existential_ref %2 : $any P to $@opened(33, any P) Self
+  debug_value %3 : $@opened(33, any P) Self, let, name "y"
+  %4 = enum $Optional<@opened(33, any P) Self>, #Optional.some!enumelt, %3 : $@opened(33, any P) Self
+  %m = metatype $@thick (@opened(33, any P) Self).Type
+  %f = function_ref @use_opt_and_metatype : $@convention(thin) <T> (@guaranteed Optional<T>, @thick T.Type) -> ()
+  %5 = apply %f<@opened(33, any P) Self>(%4, %m) : $@convention(thin) <T> (@guaranteed Optional<T>, @thick T.Type) -> ()
+  cond_br undef, bb1, bb2
+
+bb1:
+  br bb3(%4 : $Optional<@opened(33, any P) Self>)
+
+bb2:
+  br bb3(%4 : $Optional<@opened(33, any P) Self>)
+
+bb3(%6 : @owned $Optional<@opened(33, any P) Self>):
+  destroy_value %6 : $Optional<@opened(33, any P) Self>
+  %r = tuple ()
+  return %r : $()
+}
+
+// CHECK-LABEL: sil @reopen_non_ossa :
+// CHECK:         [[O1:%.*]] = open_existential_ref %0 : $any P to $@opened([[A:[0-9]+]], any P) Self
+// CHECK-NOT:     open_existential_ref
+// CHECK:         apply {{%[0-9]+}}<@opened([[A]], any P) Self>([[O1]])
+// CHECK-LABEL: } // end sil function 'reopen_non_ossa'
+sil @reopen_non_ossa : $@convention(thin) (@guaranteed any P) -> () {
+bb0(%0 : $any P):
+  %1 = open_existential_ref %0 : $any P to $@opened(26, any P) Self
+  %2 = init_existential_ref %1 : $@opened(26, any P) Self : $@opened(26, any P) Self, $any P
+  %3 = open_existential_ref %2 : $any P to $@opened(27, any P) Self
+  %f = function_ref @use_P : $@convention(thin) <T where T : P> (@guaranteed T) -> ()
+  %4 = apply %f<@opened(27, any P) Self>(%3) : $@convention(thin) <T where T : P> (@guaranteed T) -> ()
+  %r = tuple ()
+  return %r : $()
+}
+
+// Negative: the owned re-wrapping init_existential_ref has another use, so
+// forwarding to the inner value would create two consumers of it.
+// CHECK-LABEL: sil [ossa] @dont_reopen_owned_ier_extra_use :
+// CHECK:         [[IER:%.*]] = init_existential_ref
+// CHECK:         [[O2:%.*]] = open_existential_ref [[IER]]
+// CHECK:         apply {{%[0-9]+}}<@opened({{.*}}, any P) Self>([[O2]])
+// CHECK-LABEL: } // end sil function 'dont_reopen_owned_ier_extra_use'
+sil [ossa] @dont_reopen_owned_ier_extra_use : $@convention(thin) (@owned any P) -> () {
+bb0(%0 : @owned $any P):
+  %1 = open_existential_ref %0 : $any P to $@opened(28, any P) Self
+  %2 = init_existential_ref %1 : $@opened(28, any P) Self : $@opened(28, any P) Self, $any P
+  %g = function_ref @use_generic_obj_guaranteed : $@convention(thin) <T> (@guaranteed T) -> ()
+  %5 = apply %g<any P>(%2) : $@convention(thin) <T> (@guaranteed T) -> ()
+  %3 = open_existential_ref %2 : $any P to $@opened(29, any P) Self
+  %f = function_ref @use_P : $@convention(thin) <T where T : P> (@guaranteed T) -> ()
+  %4 = apply %f<@opened(29, any P) Self>(%3) : $@convention(thin) <T where T : P> (@guaranteed T) -> ()
+  destroy_value %3 : $@opened(29, any P) Self
+  %r = tuple ()
+  return %r : $()
+}
+
+// The inner (`any P & Q`) and outer (`any P`) archetypes have different generic
+// signatures and cannot be remapped onto each other. The generic
+// unchecked_ref_cast redirection still applies, though.
+// CHECK-LABEL: sil [ossa] @reopen_different_signature :
+// CHECK:         [[O1:%.*]] = open_existential_ref %0 : $any P & Q to $@opened([[A:[0-9]+]], any P & Q) Self
+// CHECK-NOT:     init_existential_ref
+// CHECK-NOT:     open_existential_ref
+// CHECK:         [[C:%.*]] = unchecked_ref_cast [[O1]] : $@opened([[A]], any P & Q) Self to $Klass
+// CHECK:         apply {{%[0-9]+}}([[C]])
+// CHECK-LABEL: } // end sil function 'reopen_different_signature'
+sil [ossa] @reopen_different_signature : $@convention(thin) (@guaranteed any P & Q) -> () {
+bb0(%0 : @guaranteed $any P & Q):
+  %1 = open_existential_ref %0 : $any P & Q to $@opened(30, any P & Q) Self
+  %2 = init_existential_ref %1 : $@opened(30, any P & Q) Self : $@opened(30, any P & Q) Self, $any P
+  %3 = open_existential_ref %2 : $any P to $@opened(31, any P) Self
+  %4 = unchecked_ref_cast %3 : $@opened(31, any P) Self to $Klass
+  %f = function_ref @takeKlass : $@convention(thin) (@guaranteed Klass) -> ()
+  %5 = apply %f(%4) : $@convention(thin) (@guaranteed Klass) -> ()
+  %r = tuple ()
+  return %r : $()
+}
