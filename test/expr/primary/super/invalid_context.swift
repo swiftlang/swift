@@ -6,6 +6,9 @@ class Root {
   // expected-error@+1 {{'super' cannot be used outside of a class computed property, method, initializer, deinitializer, or subscript}}
   let testStoredRoot = super.x
 
+  // expected-error@+1 {{'super' cannot be used in class 'Root' because it has no superclass}}
+  lazy var testLazyRoot = super.x
+
   var testComputedRoot: Int {
     // expected-error@+1 {{'super' cannot be used in class 'Root' because it has no superclass}}
     let _ = super.x
@@ -42,6 +45,13 @@ extension Root {
 class Derived: Root {
   // expected-error@+1 {{'super' cannot be used outside of a class computed property, method, initializer, deinitializer, or subscript}}
   let testStoredDerived = super.x
+
+  lazy var testLazyDerived = super.x
+  lazy var testLazyClosureDerived: Int = { super.x }()
+  lazy var testLazyLocalFuncDerived: Int = {
+    func local() -> Int { super.x }
+    return local()
+  }()
 
   var testComputedDerived: Int {
     super.x
@@ -83,6 +93,9 @@ enum E {
 struct S {
   // expected-error@+1 {{'super' cannot be used in non-class type 'S'}}
   let testStoredRoot = super.undef
+
+  // expected-error@+1 {{'super' cannot be used in non-class type 'S'}}
+  lazy var testLazy = super.undef
 
   init() {
     // expected-error@+1 {{'super' cannot be used in non-class type 'S'}}

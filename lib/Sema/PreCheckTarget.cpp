@@ -2254,8 +2254,28 @@ void PreCheckTarget::markAcceptableDiscardExprs(Expr *E) {
   // Otherwise, we can't support this.
 }
 
+/// If \p DC is the initializer of a lazy property, or is nested within one
+/// (e.g. in a closure), returns the implicit 'self' of that initializer.
+static ParamDecl *getLazyInitializerSelfDecl(DeclContext *DC) {
+  for (; DC; DC = DC->getParent()) {
+    if (auto *PBI = dyn_cast<PatternBindingInitializer>(DC))
+      return PBI->getImplicitSelfDecl();
+
+    // Look through local functions, but stop at any other declaration.
+    if (auto *decl = DC->getAsDecl())
+      if (!isa<AbstractFunctionDecl>(decl))
+        return nullptr;
+  }
+
+  return nullptr;
+}
+
 VarDecl *PreCheckTarget::getImplicitSelfDeclForSuperContext(SourceLoc Loc) {
-  auto *methodContext = DC->getInnermostMethodContext();
+  VarDecl *contextSelf = nullptr;
+  if (auto *methodContext = DC->getInnermostMethodContext())
+    contextSelf = methodContext->getImplicitSelfDecl();
+  else
+    contextSelf = getLazyInitializerSelfDecl(DC);
 
   if (auto *typeContext = DC->getInnermostTypeContext()) {
     auto *nominal = typeContext->getSelfNominalTypeDecl();
@@ -2267,7 +2287,7 @@ VarDecl *PreCheckTarget::getImplicitSelfDeclForSuperContext(SourceLoc Loc) {
     if (!classDecl) {
       Ctx.Diags.diagnose(Loc, diag::super_in_nonclass_type, nominal);
       return nullptr;
-    } else if (!methodContext) {
+    } else if (!contextSelf) {
       Ctx.Diags.diagnose(Loc, diag::super_invalid_context);
       return nullptr;
     } else if (!classDecl->hasSuperclass()) {
@@ -2283,11 +2303,10 @@ VarDecl *PreCheckTarget::getImplicitSelfDeclForSuperContext(SourceLoc Loc) {
   }
 
   // Do an actual lookup for 'self' in case it shows up in a capture list.
-  auto *methodSelf = methodContext->getImplicitSelfDecl();
   auto *lookupSelf = ASTScope::lookupSingleLocalDecl(
                                    DC->getParentSourceFile(),
                                    DeclNameRef::createSelf(Ctx), Loc);
-  if (lookupSelf && lookupSelf != methodSelf) {
+  if (lookupSelf && lookupSelf != contextSelf) {
     // FIXME: This is the wrong diagnostic for if someone manually declares a
     // variable named 'self' using backticks.
     Ctx.Diags.diagnose(Loc, diag::super_in_closure_with_capture);
@@ -2296,7 +2315,7 @@ VarDecl *PreCheckTarget::getImplicitSelfDeclForSuperContext(SourceLoc Loc) {
     return nullptr;
   }
 
-  return methodSelf;
+  return contextSelf;
 }
 
 /// Check whether this expression refers to the ~ operator.
