@@ -397,6 +397,22 @@ struct VariadicOwner {
     View view(int n, ...) const [[clang::lifetimebound]];
 };
 
+// Constructors from C arrays have modern and legacy C array projections, whose
+// lifetime dependencies the (asserts-only) projection verifier compares. A
+// dependency on an Escapable result is not recorded.
+struct SWIFT_NONESCAPABLE ViewOfCArray {
+    ViewOfCArray(const int (&arr [[clang::lifetimebound]])[2]) : p(arr) {}
+    const int *p;
+};
+struct EscapableViewOfCArray {
+    EscapableViewOfCArray(const int (&arr [[clang::lifetimebound]])[2])
+        : p(arr) {}
+    const int *p;
+};
+inline const int *firstOfCArray(const int (&arr [[clang::lifetimebound]])[2]) {
+    return arr;
+}
+
 // CHECK: sil {{.*}}[clang makeOwner] {{.*}}: $@convention(c) () -> Owner
 // CHECK: sil {{.*}}[clang getView] {{.*}} : $@convention(c) (@in_guaranteed Owner) -> @lifetime(borrow address 0) @owned View
 // CHECK: sil {{.*}}[clang getViewFromFirst] {{.*}} : $@convention(c) (@in_guaranteed Owner, @in_guaranteed Owner) -> @lifetime(borrow address 0) @owned View
@@ -441,6 +457,9 @@ struct VariadicOwner {
 // CHECK: sil {{.*}}[clang IndependentCaptures.capture] {{.*}} : $@convention(cxx_method) (View, @lifetime(copy 0, copy 1) @inout IndependentCaptures) -> @lifetime(immortal) @owned View
 // CHECK: sil {{.*}}[clang IndependentCapturingCtor.init] {{.*}} : $@convention(c) (View) -> @lifetime(copy 0) @out IndependentCapturingCtor
 // CHECK: sil {{.*}}[clang RefCapturingCtor.init] {{.*}} : $@convention(c) (@in_guaranteed Owner) -> @lifetime(borrow {{.*}}0) @out RefCapturingCtor
+// CHECK: sil {{.*}}[clang ViewOfCArray.init] {{.*}} : $@convention(c) (@in_guaranteed (Int32, Int32)) -> @lifetime(borrow address 0) @out ViewOfCArray
+// CHECK: sil {{.*}}[clang EscapableViewOfCArray.init] {{.*}} : $@convention(c) (@in_guaranteed (Int32, Int32)) -> @out EscapableViewOfCArray
+// CHECK: sil {{.*}}[clang firstOfCArray] {{.*}} : $@convention(c) (@in_guaranteed (Int32, Int32)) -> Optional<UnsafePointer<Int32>>
 
 //--- test.swift
 
@@ -533,6 +552,12 @@ func independentCaptures(_ o: Owner, _ v: View) {
     let _ = ic.capture(v)
     let _ = IndependentCapturingCtor(v)
     let _ = RefCapturingCtor(o)
+}
+
+func cArrays(_ a: (CInt, CInt)) {
+    let _ = ViewOfCArray(a)
+    let _ = EscapableViewOfCArray(a)
+    let _ = firstOfCArray(a)
 }
 
 //--- escaping_scopes.swift
@@ -783,6 +808,22 @@ func independentCaptureEscapesLocal() -> View {
 @_lifetime(immortal)
 func independentCtorCaptureEscapes() -> IndependentCapturingCtor {
   return IndependentCapturingCtor(globalOwner.handOutView())
+  // expected-error @-1 {{lifetime-dependent value escapes its scope}}
+  // expected-note @-2 {{it depends on this scoped access to variable 'globalOwner'}}
+  // expected-note @-3 {{this use causes the lifetime-dependent value to escape}}
+}
+
+// An unapplied reference to a C++ constructor keeps its dependencies.
+@_lifetime(borrow o)
+func viaUnappliedConstructor(_ o: borrowing Owner) -> RefCapturingCtor {
+  let makeView = RefCapturingCtor.init
+  return makeView(o)
+}
+
+@_lifetime(immortal)
+func viaUnappliedConstructorEscapes() -> RefCapturingCtor {
+  let makeView = RefCapturingCtor.init
+  return makeView(globalOwner)
   // expected-error @-1 {{lifetime-dependent value escapes its scope}}
   // expected-note @-2 {{it depends on this scoped access to variable 'globalOwner'}}
   // expected-note @-3 {{this use causes the lifetime-dependent value to escape}}
