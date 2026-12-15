@@ -1,5 +1,6 @@
-// FIXME: crashes under opaque values
+// FIXME: crashes (assertion failure) under opaque values
 // RUN: not --crash %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values -verify %s
+// REQUIRES: asserts
 
 // RUN: %target-swift-emit-silgen -verify %s
 // RUN: %target-swift-emit-sil %s | %FileCheck --check-prefix=AFTER-MANDATORY-PASSES %s
