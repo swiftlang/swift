@@ -7974,6 +7974,10 @@ static void lookupRelatedFuncs(AbstractFunctionDecl *func,
     doLookup(swiftName);
     if (foreignName)
       doLookup(foreignName);
+    // A safe `@c` implementation that drops a count has fewer parameters than
+    // the C function it implements, so look that function up by base name too.
+    if (!foreignName && func->isSafeFFImpl())
+      doLookup(swiftName.getBaseName());
   }
 }
 
@@ -8092,37 +8096,12 @@ findFunctionInterfaceAndImplementation(AbstractFunctionDecl *func) {
 
   ASTContext &ctx = func->getASTContext();
   auto *importer = static_cast<ClangImporter *>(ctx.getClangModuleLoader());
-  bool safeImplEnabled =
-      ctx.LangOpts.hasFeature(Feature::SafeForeignFunctionImpl);
+  bool isSafeImpl = func->isSafeFFImpl();
 
   for (ValueDecl *result : results) {
     AbstractFunctionDecl *resultFunc = asFunc(result);
     if (!resultFunc)
       continue;
-
-    // Remap _SwiftifyImport wrapper back to clang import.
-    //
-    // Note: isInMacroExpansionFromClangHeader() is guarded to avoid a request
-    // cycle. For a result loaded from a `.swiftmodule`, it might read the
-    // location from a `.swiftsourceinfo` file, which can cause the cycle
-    // described in lookupRelatedFuncs (#95237). The guard checks for a location
-    // without reading the `.swiftsourceinfo`, so it skips such results. That's
-    // fine: each compilation generates its own Swiftify wrappers for the C
-    // declarations it imports, so a result loaded from a .swiftmodule is never
-    // a wrapper.
-    if (safeImplEnabled &&
-        resultFunc->getLoc(/*SerializedOK=*/false).isValid() &&
-        resultFunc->isInMacroExpansionFromClangHeader()) {
-      const GeneratedSourceInfo *GSI = ctx.SourceMgr.getGeneratedSourceInfo(
-          ctx.SourceMgr.findBufferContainingLoc(resultFunc->getLoc()));
-      if (GSI && GSI->macroName == "_SwiftifyImport") {
-        if (auto headerFunc = dyn_cast_or_null<AbstractFunctionDecl>(
-                resultFunc->getMacroExpansionOriginatingDecl())) {
-          resultFunc = headerFunc;
-          result = resultFunc;
-        }
-      }
-    }
 
     // A virtual method of a foreign reference type is imported as a
     // synthesized `__synthesizedVirtualCall_` dynamic-dispatch thunk; it is
@@ -8134,19 +8113,44 @@ findFunctionInterfaceAndImplementation(AbstractFunctionDecl *func) {
     if (named->getCDeclName() != clangName)
       continue;
 
-    if (resultFunc->hasClangNode()) {
-      // The _SwiftifyImport remapping above can map a safe wrapper back to
-      // the same C decl that is also reached directly, so avoid registering it
-      // as a candidate twice. Finding both only happens when the wrapper keeps
-      // the C function's full name, e.g. with a constant count:
-      //   void foo(const int * __counted_by(4) p);
-      // imports as `foo(_ p: UnsafePointer<CInt>)`, and its wrapper is
-      // `foo(_ p: UnsafeBufferPointer<CInt>)`. Both are `foo(_:)`.
-      if (!llvm::is_contained(candidates, result))
-        candidates.push_back(result);
-    } else if (resultFunc->isObjCImplementation() &&
-               (resultFunc->hasSafeInteropSignature() ==
-                func->hasSafeInteropSignature()))
+    // SafeFFImpl: here `func` is a safe `@c @implementation`, such as
+    // `span_sum(_ p: Span<CInt>)`, and we're looking for the imported C
+    // function it implements, `span_sum(_:_:)`. When the safe function drops a
+    // count, as here, their full names (`getName()`: the base name with the
+    // argument labels) differ, so lookupRelatedFuncs also looks up the base
+    // name, `span_sum`, which finds the C function, but also every Swift
+    // function named `span_sum`. (When no count is dropped, the names are the
+    // same, and the C function is found by its full name.) The checks below go
+    // through the results whose full name differs from `func`'s, and keep only
+    // the C function that `func` implements.
+    if (isSafeImpl && resultFunc->getName() != func->getName()) {
+      // Not imported from C, so it's another Swift function, such as a second
+      // `@c @implementation` named `span_sum(x:)`. It doesn't conflict with
+      // `func`, because implementations only conflict if they have the same
+      // full name, and this one's differs.
+      if (!resultFunc->hasClangNode())
+        continue;
+      // The C function. Which C function `func` implements is decided by name,
+      // as for any `@implementation`. The types are compared later, so
+      // diagnostics can then say what's wrong. The name to match is the
+      // expected declaration's, `span_sum(_:)` here. If it differs (wrong
+      // labels, or a count kept that should be dropped), `func` doesn't
+      // implement this C function, so skip it, which gives "could not find" as
+      // for any `@implementation` with the wrong name. If there's no expected
+      // declaration, there's no name to compare `func`'s with, so keep it:
+      // diagnostics can then say it can't be implemented, rather than "could
+      // not find".
+      FuncDecl *expected = evaluateOrDefault(
+          ctx.evaluator, ExpectedSafeFFImplDeclRequest{resultFunc}, nullptr);
+      if (expected && expected->getName() != func->getName())
+        continue;
+    }
+
+    if (resultFunc->hasClangNode())
+      candidates.push_back(result);
+    else if (resultFunc->isObjCImplementation() &&
+             (resultFunc->hasSafeInteropSignature() ==
+              func->hasSafeInteropSignature()))
       impls.push_back(result);
   }
 
