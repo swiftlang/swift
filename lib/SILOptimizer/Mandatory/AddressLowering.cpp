@@ -435,7 +435,11 @@ static bool isStoreCopy(SILValue value) {
     // The store may not be in the coroutine's range. The result would be
     // attempting to access invalid storage.
     SmallVector<SILValue, 4> roots;
-    findGuaranteedReferenceRoots(source, /*lookThroughNestedBorrows=*/true,
+    // Don't look through nested borrows. In particular, don't look through a
+    // borrow accessor's result to its self operand. That operand is a
+    // load_borrow when storage is allocated but an address once the apply is
+    // rewritten, so the roots, and with them the answer, would change.
+    findGuaranteedReferenceRoots(source, /*lookThroughNestedBorrows=*/false,
                                  roots);
     // TODO: Rather than checking whether the store is out of range of any
     // guaranteed root's SSAPrunedLiveness, instead check whether it is out of
@@ -451,7 +455,10 @@ static bool isStoreCopy(SILValue value) {
           if (SILArgument::asPhi(root) && !BorrowedValue(root))
             return true;
 
-          if (isa<BeginApplyInst>(root->getDefiningInstruction())) {
+          // The guaranteed result of an apply is a borrow accessor's result.
+          // Like a begin_apply, its borrow ends before the store.
+          SILInstruction *def = root->getDefiningInstruction();
+          if (isa<BeginApplyInst>(def) || isa<ApplyInst>(def)) {
             return true;
           }
           return isStoreOutOfRange(root);

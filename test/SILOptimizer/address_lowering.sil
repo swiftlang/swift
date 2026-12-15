@@ -1831,6 +1831,78 @@ bb0(%0 : @owned $T):
   return %4 : $()
 }
 
+// A borrow accessor's result copied into a variable. The store into the
+// variable is after end_access, so the copy must be made within the borrow
+// rather than deferred to the store.
+// CHECK-LABEL: sil [ossa] @f275_borrow_accessor_result_stored_to_var : $@convention(thin) <T> (@inout Box<T>) -> () {
+// CHECK: bb0(%0 : $*Box<T>):
+// CHECK:   [[TMP:%.*]] = alloc_stack $T
+// CHECK:   [[VAR:%.*]] = alloc_stack [lexical] [var_decl] $T, var, name "p"
+// CHECK:   [[ACCESS:%.*]] = begin_access [read] [static] %0 : $*Box<T>
+// CHECK:   [[FN:%.*]] = function_ref @f062_borrow_accessor : $@convention(method) <τ_0_0> (@in_guaranteed Box<τ_0_0>) -> @guaranteed_address τ_0_0
+// CHECK:   [[BORROWED:%.*]] = apply [[FN]]<T>([[ACCESS]]) : $@convention(method) <τ_0_0> (@in_guaranteed Box<τ_0_0>) -> @guaranteed_address τ_0_0
+// CHECK:   copy_addr [[BORROWED]] to [init] [[TMP]] : $*T
+// CHECK:   end_access [[ACCESS]] : $*Box<T>
+// CHECK:   copy_addr [take] [[TMP]] to [init] [[VAR]] : $*T
+// CHECK-LABEL: } // end sil function 'f275_borrow_accessor_result_stored_to_var'
+sil [ossa] @f275_borrow_accessor_result_stored_to_var : $@convention(thin) <T> (@inout Box<T>) -> () {
+bb0(%0 : $*Box<T>):
+  %1 = alloc_stack [lexical] [var_decl] $T, var, name "p"
+  %2 = begin_access [read] [static] %0 : $*Box<T>
+  %3 = function_ref @f062_borrow_accessor : $@convention(method) <T> (@in_guaranteed Box<T>) -> @guaranteed_address T
+  %4 = load_borrow %2 : $*Box<T>
+  %5 = apply %3<T>(%4) : $@convention(method) <T> (@in_guaranteed Box<T>) -> @guaranteed_address T
+  %6 = copy_value %5 : $T
+  end_borrow %5 : $T
+  end_access %2 : $*Box<T>
+  store %6 to [init] %1 : $*T
+  end_borrow %4 : $Box<T>
+  destroy_addr %1 : $*T
+  dealloc_stack %1 : $*T
+  %7 = tuple ()
+  return %7 : $()
+}
+
+// A borrow accessor returning a struct, whose field is then copied into a
+// variable. The field is extracted from the borrowed result. The store into the
+// variable is after end_access, so the copy must be made within the borrow.
+sil [ossa] @f276_borrow_accessor_pair : $@convention(method) <T> (@in_guaranteed Box<Pair<T>>) -> @guaranteed_address Pair<T> {
+bb0(%0 : @guaranteed $Box<Pair<T>>):
+  %1 = struct_extract %0 : $Box<Pair<T>>, #Box.t
+  return %1 : $Pair<T>
+}
+
+// CHECK-LABEL: sil [ossa] @f277_borrow_accessor_result_field_stored_to_var : $@convention(thin) <T> (@inout Box<Pair<T>>) -> () {
+// CHECK: bb0(%0 : $*Box<Pair<T>>):
+// CHECK:   [[TMP:%.*]] = alloc_stack $T
+// CHECK:   [[VAR:%.*]] = alloc_stack [lexical] [var_decl] $T, var, name "p"
+// CHECK:   [[ACCESS:%.*]] = begin_access [read] [static] %0 : $*Box<Pair<T>>
+// CHECK:   [[FN:%.*]] = function_ref @f276_borrow_accessor_pair : $@convention(method) <τ_0_0> (@in_guaranteed Box<Pair<τ_0_0>>) -> @guaranteed_address Pair<τ_0_0>
+// CHECK:   [[BORROWED:%.*]] = apply [[FN]]<T>([[ACCESS]]) : $@convention(method) <τ_0_0> (@in_guaranteed Box<Pair<τ_0_0>>) -> @guaranteed_address Pair<τ_0_0>
+// CHECK:   [[FIELD:%.*]] = struct_element_addr [[BORROWED]] : $*Pair<T>, #Pair.x
+// CHECK:   copy_addr [[FIELD]] to [init] [[TMP]] : $*T
+// CHECK:   end_access [[ACCESS]] : $*Box<Pair<T>>
+// CHECK:   copy_addr [take] [[TMP]] to [init] [[VAR]] : $*T
+// CHECK-LABEL: } // end sil function 'f277_borrow_accessor_result_field_stored_to_var'
+sil [ossa] @f277_borrow_accessor_result_field_stored_to_var : $@convention(thin) <T> (@inout Box<Pair<T>>) -> () {
+bb0(%0 : $*Box<Pair<T>>):
+  %1 = alloc_stack [lexical] [var_decl] $T, var, name "p"
+  %2 = begin_access [read] [static] %0 : $*Box<Pair<T>>
+  %3 = function_ref @f276_borrow_accessor_pair : $@convention(method) <T> (@in_guaranteed Box<Pair<T>>) -> @guaranteed_address Pair<T>
+  %4 = load_borrow %2 : $*Box<Pair<T>>
+  %5 = apply %3<T>(%4) : $@convention(method) <T> (@in_guaranteed Box<Pair<T>>) -> @guaranteed_address Pair<T>
+  %6 = struct_extract %5 : $Pair<T>, #Pair.x
+  %7 = copy_value %6 : $T
+  end_borrow %5 : $Pair<T>
+  end_access %2 : $*Box<Pair<T>>
+  store %7 to [init] %1 : $*T
+  end_borrow %4 : $Box<Pair<T>>
+  destroy_addr %1 : $*T
+  dealloc_stack %1 : $*T
+  %8 = tuple ()
+  return %8 : $()
+}
+
 // CHECK-LABEL: sil [ossa] @fixeeLifetime : {{.*}} {
 // CHECK:       {{bb[0-9]+}}([[ADDR:%[^,]+]] : $*T):
 // CHECK:         fix_lifetime [[ADDR]]
