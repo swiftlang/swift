@@ -11000,17 +11000,26 @@ static const std::vector<std::vector<std::pair<StringRef, StringRef>>>
          {"escapable_if:", "SWIFT_SELF_CONTAINED_IF"}},
         {{"~Copyable", "SWIFT_NONCOPYABLE"},
          {"copyable_if:", "SWIFT_COPYABLE_IF"}},
-        {{"mutating", "SWIFT_MUTATING"}, {"nonmutating", "'nonmutating'"}}};
+        {{"mutating", "SWIFT_MUTATING"}, {"nonmutating", "'nonmutating'"}},
+        {{"@Sendable", "SWIFT_UNCHECKED_SENDABLE"},
+         {"~Sendable", "'~Sendable'"}}};
 
 static bool isConditionalAttr(StringRef attrName) {
   return attrName == "escapable_if:" || attrName == "copyable_if:";
+}
+
+/// Whether \p attr spells the annotation \p attrName. Conditional annotations
+/// are followed by their parameters.
+static bool matchesSwiftAttr(StringRef attr, StringRef attrName) {
+  return isConditionalAttr(attrName) ? attr.starts_with(attrName)
+                                     : attr == attrName;
 }
 
 StringRef
 importer::getPrettySwiftAttributeName(const clang::SwiftAttrAttr *attr) {
   for (const auto &groupOfAttrs : ConflictingSwiftAttrs)
     for (auto [attrName, annotationName] : groupOfAttrs)
-      if (attr->getAttribute().starts_with(attrName))
+      if (matchesSwiftAttr(attr->getAttribute(), attrName))
         return annotationName;
 
   return attr->getAttribute();
@@ -11020,7 +11029,7 @@ importer::getPrettySwiftAttributeName(const clang::SwiftAttrAttr *attr) {
 static bool isInSwiftAttrGroup(const clang::SwiftAttrAttr *attr,
                                unsigned group) {
   return llvm::any_of(ConflictingSwiftAttrs[group], [&](auto attrAndName) {
-    return attr->getAttribute().starts_with(attrAndName.first);
+    return matchesSwiftAttr(attr->getAttribute(), attrAndName.first);
   });
 }
 
@@ -11040,7 +11049,7 @@ void ClangImporter::Implementation::validateSwiftAttributes(
     unsigned count = 0;
     for (auto [attrName, annotationName] : groupOfAttrs) {
       for (auto *swiftAttr : decl->specific_attrs<clang::SwiftAttrAttr>()) {
-        if (swiftAttr->getAttribute().starts_with(attrName)) {
+        if (matchesSwiftAttr(swiftAttr->getAttribute(), attrName)) {
           found[annotationName].push_back(swiftAttr);
           count += 1;
 
