@@ -81,7 +81,7 @@ func throwsBox() throws(Box<WillBeError>) { }
 struct NeverError { }
 
 @available(*, unavailable)
-// expected-note@-1{{conformance of 'NeverError' to 'Error' has been explicitly marked unavailable here}}
+// expected-note@-1 2 {{conformance of 'NeverError' to 'Error' has been explicitly marked unavailable here}}
 extension NeverError: Error { }
 
 func throwsNeverError() throws(NeverError) { }
@@ -109,7 +109,7 @@ enum ExplicitlyUnavailableError: Error { case failed }
 @available(*, deprecated, message: "use something else")
 enum DeprecatedError: Error { case failed }
 
-func doCatchErrorTypes() { // expected-note 2 {{add '@available' attribute to enclosing global function}}
+func doCatchErrorTypes() { // expected-note 5 {{add '@available' attribute to enclosing global function}}
   do throws(ExplicitlyUnavailableError) { throw .failed } catch { }
   // expected-error@-1 {{'ExplicitlyUnavailableError' is unavailable}}
 
@@ -124,18 +124,38 @@ func doCatchErrorTypes() { // expected-note 2 {{add '@available' attribute to en
   // expected-error@-1 {{'MyError' is only available in macOS 99 or newer}}
   // expected-note@-2 {{add 'if #available' version check}}
 
+  // The conformance of the caught error type to 'Error' must be available too.
+
+  do throws(WillBeError) { throw WillBeError() } catch { }
+  // expected-warning@-1 {{conformance of 'WillBeError' to 'Error' is only available in macOS 99 or newer}}
+  // expected-note@-2 {{add 'if #available' version check}}
+
+  do throws(Box<WillBeError>) { throw Box() } catch { }
+  // expected-warning@-1 {{conformance of 'WillBeError' to 'Error' is only available in macOS 99 or newer}}
+  // expected-note@-2 {{add 'if #available' version check}}
+
+  do throws(NeverError) { throw NeverError() } catch { }
+  // expected-error@-1 {{conformance of 'NeverError' to 'Error' is unavailable}}
+
   if #available(macOS 99, *) {
     do throws(MyError) { throw .fail } catch { }
+    do throws(WillBeError) { throw WillBeError() } catch { }
+    do throws(Box<WillBeError>) { throw Box() } catch { }
   }
 
   // Statements in closures are checked separately.
   _ = {
     do throws(ExplicitlyUnavailableError) { throw .failed } catch { }
     // expected-error@-1 {{'ExplicitlyUnavailableError' is unavailable}}
+
+    do throws(WillBeError) { throw WillBeError() } catch { }
+    // expected-warning@-1 {{conformance of 'WillBeError' to 'Error' is only available in macOS 99 or newer}}
+    // expected-note@-2 {{add 'if #available' version check}}
   }
 }
 
 @available(macOS 99, *)
 func guardedDoCatchErrorTypes() {
   do throws(MyError) { throw .fail } catch { }
+  do throws(WillBeError) { throw WillBeError() } catch { }
 }

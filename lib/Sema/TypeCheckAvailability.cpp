@@ -3173,7 +3173,13 @@ public:
   PreWalkResult<Stmt *> walkToStmtPre(Stmt *S) override {
     // `diagnoseStmtAvailability` is called for every statement, so we don't
     // want to walk into any nested statements.
-    return Action::VisitNodeIf(S == TopLevelStmt, S);
+    if (S != TopLevelStmt)
+      return Action::SkipNode(S);
+
+    if (auto *doCatch = dyn_cast<DoCatchStmt>(S))
+      diagnoseCaughtTypeAvailability(doCatch);
+
+    return Action::Continue(S);
   }
 
   PreWalkResult<Expr *> walkToExprPre(Expr *E) override {
@@ -3187,6 +3193,11 @@ public:
   }
 
   PreWalkAction walkToTypeReprPre(TypeRepr *T) override {
+    // Handled by diagnoseCaughtTypeAvailability().
+    if (auto *doCatch = dyn_cast<DoCatchStmt>(TopLevelStmt))
+      if (T == doCatch->getCaughtTypeRepr())
+        return Action::SkipNode();
+
     auto where = ExportContext::forFunctionBody(DC, T->getStartLoc());
     diagnoseTypeReprAvailability(T, where);
     return Action::SkipNode();
@@ -3206,6 +3217,28 @@ public:
     }
 
     return Action::Continue(P);
+  }
+
+private:
+  /// Diagnose the caught error type of a `do throws(...)` statement, along
+  /// with its conformance to `Error`, which the `throws` clause requires.
+  void diagnoseCaughtTypeAvailability(DoCatchStmt *doCatch) {
+    auto *typeRepr = doCatch->getCaughtTypeRepr();
+    if (!typeRepr)
+      return;
+
+    auto where = ExportContext::forFunctionBody(DC, typeRepr->getStartLoc());
+    auto type = doCatch->getExplicitCaughtType();
+    if (type && type->hasError())
+      type = Type();
+
+    // If the caught error type is itself unavailable then diagnosing the
+    // availability of its conformance to `Error` would be redundant.
+    if (diagnoseTypeAvailability(typeRepr, type, typeRepr->getLoc(), where))
+      return;
+
+    (void)diagnoseConformanceAvailability(
+        typeRepr->getLoc(), type, DC->getASTContext().getErrorDecl(), where);
   }
 };
 }
