@@ -724,7 +724,7 @@ static bool buildFRTFactoryBody(ClangImporter::Implementation &Impl,
   clang::QualType recordTy = clangCtx.getCanonicalTagType(record);
 
   auto ctorArgs = importer::buildClangForwardingArgs(
-      clangCtx, S, factory->parameters(), Impl);
+      clangCtx, S, factory->parameters(), factory->getLocation(), Impl);
   llvm::SmallVector<clang::Expr *, 4> ctorArgsToAdd;
   if (S.CompleteConstructorCall(ctor, recordTy, ctorArgs, ctor->getLocation(),
                                 ctorArgsToAdd))

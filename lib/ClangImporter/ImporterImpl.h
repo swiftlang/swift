@@ -2941,10 +2941,12 @@ ParamDecl *createNewValueParam(ASTContext &ctx, Type type, DeclContext *dc);
 
 /// Build forwarding argument expressions for a set of clang parameters.
 /// Parameters with rvalue reference types or move-only value types are wrapped
-/// in a static_cast to preserve move semantics.
+/// in a static_cast to preserve move semantics. \p loc must be valid: checking
+/// the cast may instantiate the parameter type there.
 SmallVector<clang::Expr *>
 buildClangForwardingArgs(clang::ASTContext &clangCtx, clang::Sema &clangSema,
                          ArrayRef<clang::ParmVarDecl *> params,
+                         clang::SourceLocation loc,
                          ClangImporter::Implementation &impl);
 
 /// Print the name of \p decl for a request's \c simple_display, falling back
