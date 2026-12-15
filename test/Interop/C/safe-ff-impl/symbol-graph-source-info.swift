@@ -12,8 +12,7 @@
 // `@c @implementation`, so reading its location from the .swiftsourceinfo
 // must not cause a request cycle (#95237; see
 // SymbolGraph/ClangImporter/ImplementationSourceInfo.swift). Run the tool with
-// and without the feature: with it, finding the C declaration also checks the
-// lookup results for `_SwiftifyImport` wrappers, which reads their locations.
+// and without the feature.
 // RUN: %empty-directory(%t/without-feature)
 // RUN: %target-swift-symbolgraph-extract -module-name Impl -I %t -plugin-path %swift-plugin-dir \
 // RUN:   -pretty-print -output-dir %t/without-feature 2>&1 | %FileCheck %s --check-prefix=DIAGS --allow-empty

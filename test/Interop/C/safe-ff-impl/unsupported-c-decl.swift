@@ -47,7 +47,9 @@
 
 //--- test.swift
 @c @implementation
-// expected-error@-1{{could not find imported function 'cb_int_mut_deref' matching global function 'cb_int_mut_deref'; make sure you import the module or header that declares it}}
+// expected-error@-1{{cannot lower safe-interop '@implementation' of global function 'cb_int_mut_deref' to a C signature}} {{children:
+//   expected-note@#cb_int_mut_deref{{no safe-interop signature can be derived from the declaration of 'cb_int_mut_deref'}}
+// }}
 public func cb_int_mut_deref(_ p: UnsafeMutableBufferPointer<CInt>) {}
 
 @c @implementation
@@ -61,19 +63,27 @@ public func cb_int_const_result_cb_impl_optional_result(_ p: UnsafeBufferPointer
 public func cb_int_const_ne_result_cb(_ p: Span<CInt>) -> UnsafePointer<CInt>! {}
 
 @c @implementation
-// expected-error@-1{{could not find imported function 'cb_int_const_ne_lifetimebound' matching global function 'cb_int_const_ne_lifetimebound'; make sure you import the module or header that declares it}}
+// expected-error@-1{{cannot lower safe-interop '@implementation' of global function 'cb_int_const_ne_lifetimebound' to a C signature}} {{children:
+//   expected-note@#cb_int_const_ne_lifetimebound{{no safe-interop signature can be derived from the declaration of 'cb_int_const_ne_lifetimebound'}}
+// }}
 public func cb_int_const_ne_lifetimebound(_ p: Span<CInt>) -> UnsafePointer<CInt>! {}
 
 @c @implementation
-// expected-error@-1{{could not find imported function 'cb_int_const_ne_owner_lifetimebound' matching global function 'cb_int_const_ne_owner_lifetimebound'; make sure you import the module or header that declares it}}
+// expected-error@-1{{cannot lower safe-interop '@implementation' of global function 'cb_int_const_ne_owner_lifetimebound' to a C signature}} {{children:
+//   expected-note@#cb_int_const_ne_owner_lifetimebound{{no safe-interop signature can be derived from the declaration of 'cb_int_const_ne_owner_lifetimebound'}}
+// }}
 public func cb_int_const_ne_owner_lifetimebound(_ p: Span<CInt>, _ owner: UnsafeMutablePointer<CInt>!) -> UnsafeMutablePointer<CInt>! {}
 
 @c @implementation
-// expected-error@-1{{could not find imported function 'sb_int_mut' matching global function 'sb_int_mut'; make sure you import the module or header that declares it}}
+// expected-error@-1{{cannot lower safe-interop '@implementation' of global function 'sb_int_mut' to a C signature}} {{children:
+//   expected-note@#sb_int_mut{{no safe-interop signature can be derived from the declaration of 'sb_int_mut'}}
+// }}
 public func sb_int_mut(_ p: UnsafeMutableRawBufferPointer) {}
 
 @c @implementation
-// expected-error@-1{{could not find imported function 'sbon_int_mut' matching global function 'sbon_int_mut'; make sure you import the module or header that declares it}}
+// expected-error@-1{{cannot lower safe-interop '@implementation' of global function 'sbon_int_mut' to a C signature}} {{children:
+//   expected-note@#sbon_int_mut{{no safe-interop signature can be derived from the declaration of 'sbon_int_mut'}}
+// }}
 public func sbon_int_mut(_ p: UnsafeMutableRawBufferPointer) {}
 
 @c @implementation
@@ -83,7 +93,9 @@ public func sbon_int_mut(_ p: UnsafeMutableRawBufferPointer) {}
 public func single_int_const(_ p: UnsafeBufferPointer<CInt>) {}
 
 @c @implementation
-// expected-error@-1{{could not find imported function 'ended_by_int_const' matching global function 'ended_by_int_const'; make sure you import the module or header that declares it}}
+// expected-error@-1{{cannot lower safe-interop '@implementation' of global function 'ended_by_int_const' to a C signature}} {{children:
+//   expected-note@#ended_by_int_const{{no safe-interop signature can be derived from the declaration of 'ended_by_int_const'}}
+// }}
 public func ended_by_int_const(_ p: UnsafeBufferPointer<CInt>) {}
 
 @c @implementation
@@ -105,7 +117,9 @@ public func terminated_by_int_const(_ p: UnsafeBufferPointer<CInt>) {}
 public func unsafe_indexable_int_const(_ p: UnsafeBufferPointer<CInt>, _ n: CInt) {}
 
 @c @implementation
-// expected-error@-1{{could not find imported function 'unannotated_int_const' matching global function 'unannotated_int_const'; make sure you import the module or header that declares it}}
+// expected-error@-1{{cannot lower safe-interop '@implementation' of global function 'unannotated_int_const' to a C signature}} {{children:
+//   expected-note@#unannotated_int_const{{no safe-interop signature can be derived from the declaration of 'unannotated_int_const'}}
+// }}
 public func unannotated_int_const(_ p: UnsafeBufferPointer<CInt>) {}
 
 // The selector error is #95187.
@@ -139,7 +153,7 @@ public func cb_int_const_ne_other_unnamed(_ p: Span<CInt>, _ x: CInt) {}
 #include <ptrcheck.h>
 #include <lifetimebound.h>
 
-void cb_int_mut_deref(int * __counted_by(*len) p, int *len);
+void cb_int_mut_deref(int * __counted_by(*len) p, int *len); // #cb_int_mut_deref
 
 const int * __counted_by(n) cb_int_const_result_cb_impl_optional_result(const int * __counted_by(n) p, int n);
 // expected-expansion@-1:109{{
@@ -165,17 +179,17 @@ const int * __counted_by(n) cb_int_const_ne_result_cb(const int * __counted_by(n
 //   expected-remark@11{{macro content: |}|}}
 // }}
 
-const int *cb_int_const_ne_lifetimebound(const int * __counted_by(n) __noescape p __lifetimebound, int n);
+const int *cb_int_const_ne_lifetimebound(const int * __counted_by(n) __noescape p __lifetimebound, int n); // #cb_int_const_ne_lifetimebound
 
-int *cb_int_const_ne_owner_lifetimebound(const int * __counted_by(n) __noescape p, int n, int *owner __lifetimebound);
+int *cb_int_const_ne_owner_lifetimebound(const int * __counted_by(n) __noescape p, int n, int *owner __lifetimebound); // #cb_int_const_ne_owner_lifetimebound
 
-void sb_int_mut(int * __sized_by(n) p, int n);
+void sb_int_mut(int * __sized_by(n) p, int n); // #sb_int_mut
 
-void sbon_int_mut(int * __sized_by_or_null(n) p, int n);
+void sbon_int_mut(int * __sized_by_or_null(n) p, int n); // #sbon_int_mut
 
 void single_int_const(const int * __single p); // #single_int_const
 
-void ended_by_int_const(const int * __ended_by(end) start, const int *end);
+void ended_by_int_const(const int * __ended_by(end) start, const int *end); // #ended_by_int_const
 
 void null_terminated_char_const(const char * __null_terminated s); // #null_terminated_char_const
 
@@ -183,7 +197,7 @@ void terminated_by_int_const(const int * __terminated_by(-1) p); // #terminated_
 
 void unsafe_indexable_int_const(const int * __unsafe_indexable p, int n); // #unsafe_indexable_int_const
 
-void unannotated_int_const(const int *p, int n);
+void unannotated_int_const(const int *p, int n); // #unannotated_int_const
 
 const int *unannotated_int_const_impl_safe_result(const int *p, int n);
 
