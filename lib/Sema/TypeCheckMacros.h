@@ -94,10 +94,9 @@ bool isInvalidAttachedMacro(MacroRole role,
                             Decl *attachedTo);
 
 /// If \p decl is a safe-interop `@c @implementation` (its signature uses
-/// safe-interop types), run the safe-mode processing: match the imported C
-/// declaration, synthesize and attach the `@_AddSafeFFImplPeer` peer macro
-/// invocation, and disable the corresponding `@_SwiftifyImport`-generated peer
-/// overload.
+/// safe-interop types), run the safe-mode processing: check it against the
+/// expected declaration of the C function it implements, then synthesize and
+/// attach the `@_AddSafeFFImplPeer` peer macro invocation.
 ///
 /// The sole caller is `ExpandPeerMacroRequest::evaluate`, whose cached result
 /// makes this run exactly once per decl (before peer-macro lookup inspects the
