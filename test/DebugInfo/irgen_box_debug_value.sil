@@ -6,17 +6,17 @@ import Builtin
 
 sil_scope 1 { parent @test_box_debug : $@convention(thin) @async (Builtin.Int64) -> () }
 
-// Verify that an alloc_box gets duplicated after a hop_to_executor, and that it generates
-// correctly, as a debug_value on the projection.
+// Verify that a moved alloc_box is described with a #dbg_value on the
+// projection at its allocation, and that the description is duplicated after a
+// hop_to_executor.
 
 // CHECK-LABEL: define {{.*}} @test_box_debug
 sil @test_box_debug : $@convention(thin) @async (Builtin.Int64) -> () {
 bb0(%0 : $Builtin.Int64):
-  // The alloc_box emits a #dbg_declare_value in the entry block (hoisted).
-  // CHECK: #dbg_declare_value(ptr [[PROJ:%.+]], ![[KVAR:[0-9]+]], !DIExpression()
-
+  // CHECK-NOT: #dbg_declare
   // CHECK: [[BOX:%[0-9]+]] = call {{.*}} @swift_allocObject
-  // CHECK: [[PROJ]] = getelementptr inbounds {{.*}} [[BOX]], i32 0, i32 1
+  // CHECK: [[PROJ:%[0-9]+]] = getelementptr inbounds {{.*}} [[BOX]], i32 0, i32 1
+  // CHECK-NEXT: #dbg_value(ptr [[PROJ]], ![[KVAR:[0-9]+]], !DIExpression(DW_OP_deref)
   %1 = alloc_box [moveable_value_debuginfo] ${ var Builtin.Int64 }, var, name "k", scope 1
   %2 = project_box %1 : ${ var Builtin.Int64 }, 0, scope 1
   store %0 to %2 : $*Builtin.Int64, scope 1
