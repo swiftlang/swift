@@ -30,6 +30,7 @@
 #include "swift/SILOptimizer/Analysis/PostOrderAnalysis.h"
 #include "swift/SILOptimizer/PassManager/Passes.h"
 #include "swift/SILOptimizer/PassManager/Transforms.h"
+#include "swift/SILOptimizer/Utils/DebugOptUtils.h"
 #include "swift/SILOptimizer/Utils/InstOptUtils.h"
 #include "llvm/ADT/Statistic.h"
 
@@ -70,11 +71,12 @@ public:
     SILBasicBlock *Dest = nullptr;
     unsigned InitialLoopDepth = LoopInfo->getLoopDepth(CurrentBlock);
 
-    // TODO: We may want to delete debug instructions to allow us to sink more
-    // instructions.
     for (auto result : II->getResults()) {
       for (auto *Operand : result->getUses()) {
         SILInstruction *User = Operand->getUser();
+        // Debug uses don't block the optimization. They are salvaged instead.
+        if (User->isDebugInstruction())
+          continue;
 
         // Check if the instruction is already in the user's block.
         if (User->getParent() == CurrentBlock) return false;
@@ -110,6 +112,10 @@ public:
         return false;
     }
 
+    // Debug uses that are not dominated by the new location must be salvaged.
+    // All debug uses are salvaged, as there is no API to only salvage part of
+    // the debug_value instructions.
+    salvageDebugInfo(II);
     II->moveBefore(&*Dest->begin());
     ++NumInstrSunk;
     return true;

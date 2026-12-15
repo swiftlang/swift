@@ -262,3 +262,31 @@ sil_vtable Y {
   #X.init!initializer: @_TFC14devirt_access21YcfMS0_FT_S0_ [override]
 }
 
+
+// A debug_value in the original block does not block the optimization: it is
+// sunk, and the debug_value is salvaged.
+// CHECK-LABEL: sil @sink_with_debug_use
+// CHECK:       bb0(%0 : $Int, %1 : $Builtin.Int1):
+// CHECK-NEXT:    debug_value %0 : $Int, let, name "v", transform {
+// CHECK:           struct_extract %0 : $Int, #Int._value
+// CHECK:         }
+// CHECK-NEXT:    cond_br
+// CHECK:       bb1:
+// CHECK-NEXT:    [[EXTRACT:%[0-9]+]] = struct_extract %0 : $Int, #Int._value
+// CHECK-NEXT:    br bb3([[EXTRACT]] : $Builtin.Int64)
+sil @sink_with_debug_use : $@convention(thin) (Int, Builtin.Int1) -> Builtin.Int64 {
+bb0(%0 : $Int, %1 : $Builtin.Int1):
+  %2 = struct_extract %0 : $Int, #Int._value
+  debug_value %2 : $Builtin.Int64, let, name "v"
+  cond_br %1, bb1, bb2
+
+bb1:
+  br bb3(%2 : $Builtin.Int64)
+
+bb2:
+  %5 = integer_literal $Builtin.Int64, 0
+  br bb3(%5 : $Builtin.Int64)
+
+bb3(%7 : $Builtin.Int64):
+  return %7 : $Builtin.Int64
+}
