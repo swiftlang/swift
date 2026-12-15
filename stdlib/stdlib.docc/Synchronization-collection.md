@@ -19,7 +19,11 @@ Build synchronization constructs using low-level, primitive operations.
 - ``Synchronization/AtomicUpdateOrdering``
 - ``Synchronization/atomicMemoryFence(ordering:)``
 
-### Structures
+
+### Mutual Exclusion 
 
 - ``Synchronization/Mutex``
+
+### Disconnected Values
+
 - ``Synchronization/Disconnected``
