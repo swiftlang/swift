@@ -95,3 +95,28 @@ struct NEAddressed: ~Escapable, NEProjecting {
     unsafeAddress { fatalError() }
   }
 }
+
+protocol NCNEProjecting: ~Copyable, ~Escapable {
+  associatedtype Projected: ~Copyable, ~Escapable
+
+  var projected: Projected {
+    @_lifetime(borrow self)
+    get
+  }
+}
+
+// The read synthesized for an 'unsafeAddress' accessor, here to witness the
+// requirement, yields an address projected out of the borrowed 'self', so it
+// borrows 'self'. Inferring a copied dependence instead was diagnosed as an
+// escape when 'self' is address-only.
+struct NCNEAddressed<T>: ~Copyable, ~Escapable, NCNEProjecting {
+  let _t: T
+
+  @_lifetime(immortal)
+  init(_ t: consuming T) { _t = t }
+
+  var projected: NCNE {
+    // CHECK-LABEL: sil hidden [transparent] @$s9accessors13NCNEAddressedV9projectedAA4NCNEVvr : $@yield_once @convention(method) <T> (@in_guaranteed NCNEAddressed<T>) -> @lifetime(borrow address_for_deps 0) @yields @guaranteed NCNE {
+    unsafeAddress { fatalError() }
+  }
+}

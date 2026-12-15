@@ -5019,20 +5019,16 @@ namespace {
     // Inject lifetime annotations selectively for some STL types so we can use
     // unsafeAddress to avoid copies.
     bool inferSelfDependence(const clang::FunctionDecl *decl,
-                             AbstractFunctionDecl *result, size_t returnIdx) {
+                             AbstractFunctionDecl *result) {
       const auto *method = dyn_cast<clang::CXXMethodDecl>(decl);
       if (!method)
         return false;
       if (isSmartPointerDereference(method)) {
-        SmallVector<LifetimeDependenceInfo, 1> lifetimeDependencies;
-        SmallBitVector dependenciesOfRet(returnIdx);
-        dependenciesOfRet[result->getSelfIndex()] = true;
-        lifetimeDependencies.emplace_back(
-            nullptr, IndexSubset::get(Impl.SwiftContext, dependenciesOfRet),
-            returnIdx, LifetimeFlags().withAnnotated());
+        // The result is a reference, imported as an Escapable pointer, so
+        // record no dependency on it; this also prevents inference.
         Impl.SwiftContext.evaluator.cacheOutput(
             LifetimeDependenceInfoRequest{result},
-            Impl.SwiftContext.AllocateCopy(lifetimeDependencies));
+            ArrayRef<LifetimeDependenceInfo>());
         Impl.returnsSelfDependentValue.insert(result);
         return true;
       }
@@ -5041,17 +5037,13 @@ namespace {
 
     static bool isReturnDependsOnSelf(
         AbstractFunctionDecl *f,
-        const ArrayRef<LifetimeDependenceInfo> &lifetimeDeps) {
+        const std::optional<LifetimeDependenceInfo> &resultDependence) {
       if (isa<ConstructorDecl>(f) || !f->getImportAsMemberStatus().isInstance())
         return false;
-      for (auto dependence : lifetimeDeps) {
-        auto returnIdx = f->getParameters()->size() + !isa<ConstructorDecl>(f);
-        if (!dependence.hasInheritLifetimeParamIndices() &&
-            dependence.hasScopeLifetimeParamIndices() &&
-            dependence.getTargetIndex() == returnIdx)
-          return dependence.getScopeIndices()->contains(f->getSelfIndex());
-      }
-      return false;
+      return resultDependence &&
+             !resultDependence->hasInheritLifetimeParamIndices() &&
+             resultDependence->hasScopeLifetimeParamIndices() &&
+             resultDependence->getScopeIndices()->contains(f->getSelfIndex());
     }
 
     void addLifetimeDependencies(const clang::FunctionDecl *decl,
@@ -5100,7 +5092,7 @@ namespace {
 
       auto returnIdx = result->getLifetimeDependenceResultIndex();
 
-      if (inferSelfDependence(decl, result, returnIdx) ||
+      if (inferSelfDependence(decl, result) ||
           inferStdOptionalConstructorDependence(Impl, decl, result, returnIdx))
         return;
 
@@ -5354,7 +5346,9 @@ namespace {
               toIndexSubset(depIndices.inheritIndices),
               toIndexSubset(depIndices.scopeIndices), idx,
               LifetimeFlags().withAnnotated(depIndices.annotated));
-        if (resultDependence)
+        // Swift drops dependencies on Escapable results, so do not record one
+        // (e.g. for std::span's constructors).
+        if (resultDependence && !isEscapable(resultTypeForEscapability))
           lifetimeDependencies.push_back(*resultDependence);
         Impl.SwiftContext.evaluator.cacheOutput(
             LifetimeDependenceInfoRequest{result},
@@ -5404,7 +5398,7 @@ namespace {
 
       Impl.diagnoseTargetDirectly(decl);
 
-      if (isReturnDependsOnSelf(result, lifetimeDependencies)) {
+      if (isReturnDependsOnSelf(result, resultDependence)) {
         Impl.returnsSelfDependentValue.insert(result);
       }
     }
