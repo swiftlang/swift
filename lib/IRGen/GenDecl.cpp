@@ -1162,7 +1162,7 @@ void IRGenModule::emitGlobalLists() {
 
 // Eagerly emit functions that are externally visible. Functions that are
 // dynamic replacements must also be eagerly emitted.
-static bool isLazilyEmittedFunction(SILFunction &f, SILModule &m) {
+bool irgen::isLazilyEmittedFunction(SILFunction &f, SILModule &m) {
   // Embedded Swift only emits specialized function (except when they are
   // protocol witness methods). So don't emit generic functions, even if they're
   // externally visible. A function whose type is only generic because of
@@ -1183,7 +1183,8 @@ static bool isLazilyEmittedFunction(SILFunction &f, SILModule &m) {
 }
 
 // Eagerly emit global variables that are externally visible.
-static bool isLazilyEmittedGlobalVariable(SILGlobalVariable &v, SILModule &m) {
+bool irgen::isLazilyEmittedGlobalVariable(SILGlobalVariable &v,
+                                          SILModule &m) {
   if (v.isPossiblyUsedExternally()) {
     // Globals that come from a different module will be lazily emitted unless
     // explicitly marked @used.
