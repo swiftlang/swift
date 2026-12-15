@@ -1,5 +1,5 @@
 // {"extraArgs":["-O"],"kind":"emit-sil","signature":"swift::Projection::Projection(swift::SingleValueInstruction*)","signatureAssert":"Assertion failed: (s), function getParentDecl","signatureNext":"CanonicalizeInstruction::canonicalize"}
-// RUN: not --crash %target-swift-frontend -emit-sil -O %s
+// RUN: %target-swift-frontend -emit-sil -O %s
 protocol a {
   associatedtype b
   var c: Int {

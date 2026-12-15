@@ -16,6 +16,7 @@
 #include "swift/AST/ASTPrinter.h"
 #include "FeatureSet.h"
 #include "swift/AST/ASTContext.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/ASTMangler.h"
 #include "swift/AST/ASTVisitor.h"
 #include "swift/AST/ActorIsolation.h"
@@ -2707,11 +2708,8 @@ bool ShouldPrintChecker::shouldPrint(const Decl *D,
     }
   }
 
-  if (Options.SkipHiddenCArrayProjections) {
-    if (auto cArrayAttr = D->getAttrs().getAttribute<CArrayProjectionAttr>())
-      if (!cArrayAttr->isVisible(D->getASTContext()))
-        return false;
-  }
+  if (Options.SkipHiddenCArrayProjections && isHiddenCArrayProjection(D))
+    return false;
 
   if (Options.SkipPrivateSystemDecls &&
       D->isPrivateSystemDecl(!Options.SkipUnderscoredSystemProtocols))

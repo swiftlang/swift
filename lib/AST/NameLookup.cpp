@@ -17,6 +17,7 @@
 #include "swift/AST/NameLookup.h"
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTWalker.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/ConformanceAttributes.h"
 #include "swift/AST/DebuggerClient.h"
@@ -1013,16 +1014,13 @@ static void recordShadowedDecls(ArrayRef<ValueDecl *> decls,
   // its counterpart if that one is visible, even if access control would let
   // it through. Hidden storage always loses to the modern projection it backs.
   for (auto decl : decls) {
-    auto *attr = decl->getAttrs().getAttribute<CArrayProjectionAttr>();
-    if (!attr || attr->isVisible(decl->getASTContext()))
+    if (!isHiddenCArrayProjection(decl))
       continue;
-    auto *counterpart = attr->getCounterpart();
+    auto *counterpart = getDeclForCounterpartCArrayProjection(decl);
     if (!counterpart || !llvm::is_contained(decls, counterpart))
       continue;
-    auto *counterpartAttr =
-        counterpart->getAttrs().getAttribute<CArrayProjectionAttr>();
-    if (attr->getProjection() == CArrayProjection::HiddenStorage ||
-        (counterpartAttr && counterpartAttr->isVisible(decl->getASTContext())))
+    if (getEffectiveCArrayProjection(decl) == CArrayProjection::HiddenStorage ||
+        !isHiddenCArrayProjection(counterpart))
       shadowed.insert(decl);
   }
 

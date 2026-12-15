@@ -111,6 +111,7 @@ protected:
 };
 
 class DeclAttributes;
+enum class CArrayProjection : uint8_t;
 enum class DeclKind : uint8_t;
 
 enum : unsigned {
@@ -4005,26 +4006,6 @@ public:
   }
 };
 
-/// Which of the C array projections the declaration in question belongs to.
-///
-/// This type is sometimes used to indicate which counterpart projections ought
-/// to be imported; in that context, \c Modern is a sentinel indicating that
-/// no C arrays are involved and no special behavior is needed. The order of
-/// the cases is significant for this type of logic.
-enum class CArrayProjection : uint8_t {
-  /// The modern projection, using an \c InlineArray . To avoid introducing
-  /// dependencies on \c InlineArray 's type metadata, a modern projection of a
-  /// \c VarDecl is always computed, never stored.
-  Modern = 0,
-  /// The legacy projection, using a homogeneous tuple.
-  Legacy = 1,
-  /// The hidden storage projection, using \c Builtin.FixedArray . Hidden
-  /// storage is used when a stored C array property has no legacy projection.
-  HiddenStorage = 2
-};
-
-StringRef getCArrayProjectionSpelling(CArrayProjection value);
-
 /// Indicates that the declaration contains an imported C array and therefore
 /// may be one of two projections.
 class CArrayProjectionAttr : public DeclAttribute {
@@ -4047,9 +4028,6 @@ public:
   ValueDecl *getCounterpart() const {
     return counterpart;
   }
-
-  /// Whether this projection is the one visible in the current compilation.
-  bool isVisible(const ASTContext &ctx) const;
 
   static bool classof(const DeclAttribute *DA) {
     return DA->getKind() == DeclAttrKind::CArrayProjection;

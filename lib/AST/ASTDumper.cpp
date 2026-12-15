@@ -21,6 +21,7 @@
 #include "swift/AST/Attr.h"
 #include "swift/AST/AutoDiff.h"
 #include "swift/AST/AvailabilitySpec.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/ForeignAsyncConvention.h"
@@ -5094,15 +5095,6 @@ public:
 //===----------------------------------------------------------------------===//
 // Dumping for DeclAttributes
 //===----------------------------------------------------------------------===//
-
-StringRef swift::getCArrayProjectionSpelling(CArrayProjection value) {
-  switch (value) {
-  case CArrayProjection::Modern: return "modern";
-  case CArrayProjection::Legacy: return "legacy";
-  case CArrayProjection::HiddenStorage: return "hiddenStorage";
-  }
-  llvm_unreachable("unknown CArrayProjection");
-}
 
 namespace {
 class PrintAttribute : public AttributeVisitor<PrintAttribute, void, Label>,

@@ -751,6 +751,11 @@ class BridgedClonerImpl : public SILCloner<BridgedClonerImpl> {
   /// cloning a whole region.
   bool identityMapping = false;
 
+  /// When true, remapped types, conformances, and substitution maps have their
+  /// opaque result types replaced by their underlying types in the target
+  /// function's type expansion context.
+  bool substOpaqueArchetypes = false;
+
   union {
     SILDebugLocation fixedLocation;
     ScopeCloner scopeCloner;
@@ -776,10 +781,14 @@ public:
       hasFixedLocation(false),
       scopeCloner(ScopeCloner(emptyFunction)) {}
 
-  BridgedClonerImpl(SILFunction &function, bool identityMapping)
+  BridgedClonerImpl(SILFunction &function, bool identityMapping,
+                    bool substOpaqueArchetypes)
       : SILCloner<BridgedClonerImpl>(function), hasFixedLocation(true),
         identityMapping(identityMapping),
+        substOpaqueArchetypes(substOpaqueArchetypes),
         fixedLocation(ArtificialUnreachableLocation(), nullptr) {}
+
+  bool shouldSubstOpaqueArchetypes() const { return substOpaqueArchetypes; }
 
   ~BridgedClonerImpl() {
     if (hasFixedLocation) {
@@ -884,9 +893,11 @@ BridgedCloner::BridgedCloner(BridgedFunction emptyFunction, BridgedContext conte
 }
 
 BridgedCloner::BridgedCloner(BridgedFunction function, BridgedContext context,
-                             bool forLocalArchetypeRemapping)
+                             bool forLocalArchetypeRemapping,
+                             bool substOpaqueArchetypes)
     : cloner(new BridgedClonerImpl(*function.getFunction(),
-                                   forLocalArchetypeRemapping)) {
+                                   forLocalArchetypeRemapping,
+                                   substOpaqueArchetypes)) {
   context.context->notifyNewCloner();
 }
 

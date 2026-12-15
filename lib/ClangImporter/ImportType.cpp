@@ -4206,12 +4206,9 @@ static Type computeLegacyCArrayTypeImpl(Type modernType,
     // marked as a modern projection with no legacy counterpart to indicate that
     // it cannot be used in legacy projections. Bail out to stop ClangImporter
     // from generating whatever legacy projection was trying to use it.
-    if (auto *nominal = desugaredType->getAnyNominal()) {
-      auto *attr = nominal->getAttrs().getAttribute<CArrayProjectionAttr>();
-      if (attr && attr->getProjection() == CArrayProjection::Modern
-            && !attr->getCounterpart() && !substituteBuiltinStorage)
-        return Type();
-    }
+    if (!substituteBuiltinStorage &&
+        isModernOnlyCArrayProjection(desugaredType->getAnyNominal()))
+      return Type();
 
     // Special case for pointers: If the pointee is a C array that *can't* be
     // imported as a legacy type, we need to map to OpaquePointer.

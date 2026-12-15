@@ -1832,8 +1832,10 @@ struct BridgedCloner {
   /// Unlike the other constructors, operands and successor blocks that are
   /// not themselves being cloned are reused unchanged, i.e. this does not
   /// clone a region.
+  /// If `substOpaqueArchetypes` is true, opaque result types are replaced by
+  /// their underlying types in `function`'s type expansion context.
   BridgedCloner(BridgedFunction function, BridgedContext context,
-                bool forLocalArchetypeRemapping);
+                bool forLocalArchetypeRemapping, bool substOpaqueArchetypes);
   void destroy(BridgedContext context);
   SWIFT_IMPORT_UNSAFE BridgedFunction getCloned() const;
   SWIFT_IMPORT_UNSAFE BridgedBasicBlock getClonedBasicBlock(BridgedBasicBlock originalBasicBlock) const;

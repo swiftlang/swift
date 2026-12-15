@@ -22,6 +22,7 @@
 #include "TypoCorrection.h"
 #include "swift/AST/ASTVisitor.h"
 #include "swift/AST/ASTWalker.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/DiagnosticsParse.h"
@@ -689,10 +690,12 @@ static Expr *resolveDeclRefExpr(UnresolvedDeclRefExpr *UDRE, DeclContext *DC,
       const ValueDecl *first = inaccessibleResults.front().getValueDecl();
       auto accessLevel =
           first->getFormalAccessScope().accessLevelForDiagnostics();
-      if (accessLevel == AccessLevel::Internal
-            && first->getAttrs().hasAttribute<CArrayProjectionAttr>()) {
-        // This is a modern C array projection with no matching legacy
-        // projection.
+      if (accessLevel == AccessLevel::Internal &&
+          isHiddenCArrayProjection(first)) {
+        // This is a C array projection that isn't visible in the current
+        // mode. (Hidden projections are limited to `internal`, so a member
+        // that's inaccessible for another reason, like `private` in C++,
+        // isn't one.)
         Context.Diags.diagnose(Loc, diag::candidate_inaccessible_c_array,
                                first);
       } else {
