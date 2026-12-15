@@ -1172,8 +1172,6 @@ static bool performWithCompletionLikeOperationParams(
   llvm::outs() << "found code completion token " << CodeCompletionToken
                << " at offset " << Offset << "\n";
 
-  auto CompletionBuffer = ide::makeCodeCompletionMemoryBuffer(CleanFile.get(), Offset, CleanFile->getBufferIdentifier());
-
   CompilerInvocation Invocation(InitInvok);
 
   if (!SecondSourceFileName.empty()) {
@@ -1186,7 +1184,7 @@ static bool performWithCompletionLikeOperationParams(
   CompletionLikeOperationParams Params{Invocation,
                                        /*Args=*/{},
                                        llvm::vfs::createPhysicalFileSystem(),
-                                       CompletionBuffer.get(),
+                                       CleanFile.get(),
                                        Offset,
                                        CodeCompletionDiagnostics ? &PrintDiags
                                                                  : nullptr};
@@ -1800,8 +1798,6 @@ static int doBatchCodeCompletion(const CompilerInvocation &InitInvok,
     OS << "// Token: "  << Token.Name << "\n";
 
     auto Offset = Token.Offset;
-    auto completionBuffer = ide::makeCodeCompletionMemoryBuffer(
-        CleanFile.get(), Offset, CleanFile->getBufferIdentifier());
 
     ide::CodeCompletionContext CompletionContext(CompletionCache);
     CompletionContext.setAnnotateResult(CodeCompletionAnnotateResults);
@@ -1816,7 +1812,7 @@ static int doBatchCodeCompletion(const CompilerInvocation &InitInvok,
     std::string completionError = "";
     bool CallbackCalled = false;
     IDEInspectionInst.codeComplete(
-        Invocation, /*Args=*/{}, FileSystem, completionBuffer.get(), Offset,
+        Invocation, /*Args=*/{}, FileSystem, CleanFile.get(), Offset,
         CodeCompletionDiagnostics ? &PrintDiags : nullptr, CompletionContext,
         /*CancellationFlag=*/nullptr,
         [&](CancellableResult<CodeCompleteResult> Result) {

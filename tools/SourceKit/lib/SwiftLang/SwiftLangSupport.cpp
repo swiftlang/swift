@@ -1052,7 +1052,7 @@ SwiftLangSupport::getFileSystem(const std::optional<VFSOptions> &vfsOptions,
 
 void SwiftLangSupport::performWithParamsToCompletionLikeOperation(
     llvm::MemoryBuffer *UnresolvedInputFile, unsigned Offset,
-    bool InsertCodeCompletionToken, ArrayRef<const char *> Args,
+    ArrayRef<const char *> Args,
     llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> FileSystem,
     SourceKitCancellationToken CancellationToken,
     llvm::function_ref<void(CancellableResult<CompletionLikeOperationParams>)>
@@ -1067,21 +1067,12 @@ void SwiftLangSupport::performWithParamsToCompletionLikeOperation(
           UnresolvedInputFile->getBufferIdentifier(), bufferIdentifier))
     bufferIdentifier = UnresolvedInputFile->getBufferIdentifier();
 
-  // Create a buffer for code completion. This contains '\0' at 'Offset'
-  // position of 'UnresolvedInputFile' buffer.
-  auto origOffset = Offset;
-
-  // If we inserted a code completion token into the buffer, this keeps the
-  // buffer alive. Should never be accessed, `buffer` should be used instead.
-  std::unique_ptr<llvm::MemoryBuffer> codeCompletionBuffer;
-  llvm::MemoryBuffer *buffer;
-  if (InsertCodeCompletionToken) {
-    codeCompletionBuffer = ide::makeCodeCompletionMemoryBuffer(
-        UnresolvedInputFile, Offset, bufferIdentifier);
-    buffer = codeCompletionBuffer.get();
-  } else {
-    buffer = UnresolvedInputFile;
-  }
+  // Refer to the contents of 'UnresolvedInputFile' with the resolved path as
+  // the buffer identifier. 'IDEInspectionInstance' copies the contents, so
+  // this doesn't need to be null-terminated.
+  std::unique_ptr<llvm::MemoryBuffer> buffer = llvm::MemoryBuffer::getMemBuffer(
+      UnresolvedInputFile->getBuffer(), bufferIdentifier,
+      /*RequiresNullTerminator=*/false);
 
   SourceManager SM;
   DiagnosticEngine Diags(SM);
@@ -1098,10 +1089,8 @@ void SwiftLangSupport::performWithParamsToCompletionLikeOperation(
         [&](SmallVectorImpl<DiagnosticEntryInfo> &diags) {
           TraceDiags.getAllDiagnostics(diags);
         });
-    TracedOp.start(
-        SwiftArgs,
-        {std::make_pair("OriginalOffset", std::to_string(origOffset)),
-         std::make_pair("Offset", std::to_string(Offset))});
+    TracedOp.start(SwiftArgs,
+                   {std::make_pair("Offset", std::to_string(Offset))});
   }
   ForwardingDiagnosticConsumer CIDiags(Diags);
 
@@ -1129,7 +1118,7 @@ void SwiftLangSupport::performWithParamsToCompletionLikeOperation(
     CancellationFlag->store(true, std::memory_order_relaxed);
   });
 
-  CompletionLikeOperationParams Params = {Invocation, buffer, &CIDiags,
+  CompletionLikeOperationParams Params = {Invocation, buffer.get(), &CIDiags,
                                           CancellationFlag};
   PerformOperation(
       CancellableResult<CompletionLikeOperationParams>::success(Params));

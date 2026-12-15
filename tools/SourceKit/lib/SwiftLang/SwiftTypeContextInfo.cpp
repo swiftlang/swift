@@ -144,8 +144,7 @@ void SwiftLangSupport::getExpressionContextInfo(
   }
 
   performWithParamsToCompletionLikeOperation(
-      UnresolvedInputFile, Offset, /*InsertCodeCompletionToken=*/true, Args,
-      fileSystem, CancellationToken,
+      UnresolvedInputFile, Offset, Args, fileSystem, CancellationToken,
       [&](CancellableResult<CompletionLikeOperationParams> ParamsResult) {
         ParamsResult.mapAsync<TypeContextInfoResult>(
             [&](auto &CIParams, auto DeliverTransformed) {

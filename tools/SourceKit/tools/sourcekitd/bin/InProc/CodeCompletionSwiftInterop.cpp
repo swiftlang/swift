@@ -354,11 +354,6 @@ void Connection::codeComplete(
     return;
   }
 
-  // Create a buffer for code completion. This contains '\0' at 'Offset'
-  // position of 'UnresolvedInputFile' buffer.
-  auto newBuffer = ide::makeCodeCompletionMemoryBuffer(
-      inputBuffer.get().get(), offset, bufferIdentifier);
-
   CompilerInvocation invocation;
   SourceManager SM;
   DiagnosticEngine diags(SM);
@@ -385,7 +380,7 @@ void Connection::codeComplete(
       });
 
   ideInspectionInstance->codeComplete(
-      invocation, args, fileSystem, newBuffer.get(), offset, &ciDiags,
+      invocation, args, fileSystem, inputBuffer.get().get(), offset, &ciDiags,
       completionContext, cancellationFlag, callback);
 }
 
