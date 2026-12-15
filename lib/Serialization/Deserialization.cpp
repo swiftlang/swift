@@ -44,6 +44,7 @@
 #include "swift/ClangImporter/ClangModule.h"
 #include "swift/ClangImporter/SwiftAbstractBasicReader.h"
 #include "swift/Serialization/SerializedModuleLoader.h"
+#include "clang/AST/DeclObjC.h"
 #include "clang/AST/DeclTemplate.h"
 #include "clang/AST/Attr.h"
 #include "clang/Basic/SourceManager.h"
@@ -2320,6 +2321,28 @@ static void lookupTopLevelXRef(ModuleDecl *module, DeclBaseName name,
   }
 }
 
+/// Returns true if \p decl is an imported Objective-C class or protocol, and
+/// the Clang module of \p module also declares it, for example with
+/// `@class X;` or `@protocol X;`. A module built when only this forward
+/// declaration was visible refers to the placeholder that the ClangImporter
+/// creates for it in \p module.
+static bool isObjCForwardDeclaredIn(const ValueDecl *decl,
+                                    const ModuleDecl *module) {
+  const clang::Module *expected = module->findUnderlyingClangModule();
+  const clang::Decl *clangDecl = decl->getClangDecl();
+  if (!expected || !clangDecl ||
+      !isa<clang::ObjCInterfaceDecl, clang::ObjCProtocolDecl>(clangDecl))
+    return false;
+  expected = expected->getTopLevelModule();
+  auto *loader = decl->getASTContext().getClangModuleLoader();
+  for (const clang::Decl *redecl : clangDecl->redecls()) {
+    const clang::Module *owner = loader->getClangOwningModule(redecl);
+    if (owner && owner->getTopLevelModule() == expected)
+      return true;
+  }
+  return false;
+}
+
 Expected<Decl *>
 ModuleFile::resolveCrossReference(ModuleID MID, uint32_t pathLen) {
   using namespace decls_block;
@@ -2647,10 +2670,14 @@ ModuleFile::resolveCrossReference(ModuleID MID, uint32_t pathLen) {
          baseModule->isClangBridgingHeaderImportModule()) &&
         foundIn->findUnderlyingClangModule() &&
         !values.empty()) {
-      if (baseModule->isClangBridgingHeaderImportModule()) {
+      if (baseModule->isClangBridgingHeaderImportModule() ||
+          isObjCForwardDeclaredIn(values.front(), baseModule)) {
         // C++ namespaces are placed in the '__ObjC' header import module
         // but are found in their actual Clang module during deserialization.
-        // This is expected, so recover silently.
+        // An Objective-C class or protocol that the base module only
+        // forward-declares was a placeholder when the module was built, and
+        // it is found in its defining module now. It is the same Clang
+        // entity. Both cases are expected, so recover silently.
         llvm::consumeError(std::move(error));
       } else {
         // Print the error as a warning and notify of the recovery attempt.
