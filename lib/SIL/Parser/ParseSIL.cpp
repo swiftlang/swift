@@ -746,6 +746,7 @@ struct DeclSILOptional {
     ForceEnableLexicalLifetimes_t *forceEnableLexicalLifetimes = nullptr;
     UseStackForPackMetadata_t *useStackForPackMetadata = nullptr;
     bool *hasUnsafeNonEscapableResult = nullptr;
+    bool *isDereferencing = nullptr;
     IsExactSelfClass_t *isExactSelfClass = nullptr;
     SILFunction **dynamicallyReplacedFunction = nullptr;
     SILFunction **usedAdHocRequirementWitness = nullptr;
@@ -810,6 +811,8 @@ static bool parseDeclSILOptional(
     else if (options.hasUnsafeNonEscapableResult &&
              SP.P.Tok.getText() == "unsafe_nonescapable_result")
       *options.hasUnsafeNonEscapableResult = true;
+    else if (options.isDereferencing && SP.P.Tok.getText() == "dereferencing")
+      *options.isDereferencing = true;
     else if (options.isExactSelfClass && SP.P.Tok.getText() == "exact_self_class")
       *options.isExactSelfClass = IsExactSelfClass;
     else if (options.isCanonical && SP.P.Tok.getText() == "canonical")
@@ -7930,6 +7933,7 @@ bool SILParserState::parseDeclSIL(Parser &P) {
       DoNotForceEnableLexicalLifetimes;
   UseStackForPackMetadata_t useStackForPackMetadata = DoUseStackForPackMetadata;
   bool hasUnsafeNonEscapableResult = false;
+  bool isDereferencing = false;
   IsExactSelfClass_t isExactSelfClass = IsNotExactSelfClass;
   bool hasOwnershipSSA = false;
   bool hasLoweredAddresses = false;
@@ -7965,6 +7969,7 @@ bool SILParserState::parseDeclSIL(Parser &P) {
           &hasLoweredAddresses, &hasUnresolvedLifetimes, &isThunk, &isDynamic,
           &isDistributed, &isRuntimeAccessible, &forceEnableLexicalLifetimes,
           &useStackForPackMetadata, &hasUnsafeNonEscapableResult,
+          &isDereferencing,
           &isExactSelfClass, &DynamicallyReplacedFunction,
           &AdHocWitnessFunction, &objCReplacementFor, &specialPurpose,
           &inlineStrategy, &optimizationMode, &perfConstr,
@@ -8015,6 +8020,7 @@ bool SILParserState::parseDeclSIL(Parser &P) {
     FunctionState.F->setUseStackForPackMetadata(useStackForPackMetadata);
     FunctionState.F->setHasUnsafeNonEscapableResult(
       hasUnsafeNonEscapableResult);
+    FunctionState.F->setIsDereferencing(isDereferencing);
     FunctionState.F->setOwnershipForTrivialValues(hasOwnershipForTrivial);
     FunctionState.F->setIsExactSelfClass(isExactSelfClass);
     FunctionState.F->setDynamicallyReplacedFunction(

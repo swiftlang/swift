@@ -976,7 +976,12 @@ DECL_ATTR(_tailAllocated, TailAllocated,
   184)
 DECL_ATTR_FEATURE_REQUIREMENT(TailAllocated, TailAllocatedAttribute)
 
-LAST_DECL_ATTR(TailAllocated)
+SIMPLE_DECL_ATTR(_dereferencing, Dereferencing,
+  OnAccessor,
+  UserInaccessible | ABIStableToAdd | ABIStableToRemove | APIStableToAdd | APIBreakingToRemove | EquivalentInABIAttr,
+  185)
+
+LAST_DECL_ATTR(Dereferencing)
 
 #undef DECL_ATTR_ALIAS
 #undef CONTEXTUAL_DECL_ATTR_ALIAS

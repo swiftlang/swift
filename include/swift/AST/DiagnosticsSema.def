@@ -10152,6 +10152,17 @@ NOTE(perf_hint_add_thrown_error_type,none,
 
 ERROR(unsafe_self_dependent_result_attr_on_invalid_decl,none,
       "invalid use of @_unsafeSelfDependentResult", ())
+ERROR(dereferencing_not_borrow_accessor,none,
+      "'@_dereferencing' is only valid on a 'borrow' accessor", ())
+ERROR(dereferencing_with_unsafe_self_dependent_result,none,
+      "'@_dereferencing' cannot be combined with '@_unsafeSelfDependentResult'",
+      ())
+ERROR(dereferencing_escapable_self,none,
+      "'@_dereferencing' requires a non-Escapable 'Self'", ())
+ERROR(dereferencing_noncopyable_self,none,
+      "'@_dereferencing' requires a Copyable 'Self'", ())
+ERROR(dereferencing_nonescapable_result,none,
+      "'@_dereferencing' requires an Escapable result", ())
 
 REMARK(macro_expansion_line, none, "macro content: |%0|", (StringRef))
 

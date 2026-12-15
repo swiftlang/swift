@@ -732,6 +732,17 @@ static bool usesFeatureBorrowAndMutateAccessors(Decl *decl) {
   }
 }
 
+static bool usesFeatureDereferencing(Decl *decl) {
+  auto hasAttr = [](AccessorDecl *accessor) {
+    return accessor->getAttrs().hasAttribute<DereferencingAttr>();
+  };
+  if (auto *storage = dyn_cast<AbstractStorageDecl>(decl))
+    return llvm::any_of(storage->getAllAccessors(), hasAttr);
+  if (auto *accessor = dyn_cast<AccessorDecl>(decl))
+    return hasAttr(accessor);
+  return false;
+}
+
 static bool usesFeatureInlineAlways(Decl *decl) {
   if (auto *inlineAttr = decl->getAttrs().getAttribute<InlineAttr>()) {
     return inlineAttr->getKind() == InlineKind::Always;

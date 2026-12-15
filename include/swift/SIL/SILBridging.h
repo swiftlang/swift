@@ -632,6 +632,7 @@ struct BridgedFunction {
   BRIDGED_INLINE bool isDistributedAdHocSerializationRequirementWitness() const;
   BRIDGED_INLINE bool hasSemanticsAttr(BridgedStringRef attrName) const;
   BRIDGED_INLINE bool hasUnsafeNonEscapableResult() const;
+  BRIDGED_INLINE bool isDereferencing() const;
   BRIDGED_INLINE bool hasDynamicSelfMetadata() const;
   BRIDGED_INLINE EffectsKind getEffectAttribute() const;
   BRIDGED_INLINE PerformanceConstraints getPerformanceConstraints() const;
