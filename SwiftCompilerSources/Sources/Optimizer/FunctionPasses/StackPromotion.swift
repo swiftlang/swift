@@ -69,13 +69,20 @@ private func tryPromoteAlloc(_ allocRef: AllocRefInstBase,
     return false
   }
 
-  // Usually resilient classes cannot be promoted anyway, because their initializers are
-  // not visible and let the object appear to escape.
-  if allocRef.type.nominal!.isResilient(in: allocRef.parentFunction) {
+  // The type of an `alloc_ref_dynamic` can be an archetype, e.g. `alloc_ref_dynamic %m, $T`
+  // where `T: SomeClass`. In this case we don't know the actual class - it can be any subclass
+  // which is e.g. resilient or has an isolated deinit.
+  guard let nominal = allocRef.type.nominal else {
     return false
   }
 
-  if let dtor = (allocRef.type.nominal as? ClassDecl)?.destructor {
+  // Usually resilient classes cannot be promoted anyway, because their initializers are
+  // not visible and let the object appear to escape.
+  if nominal.isResilient(in: allocRef.parentFunction) {
+    return false
+  }
+
+  if let dtor = (nominal as? ClassDecl)?.destructor {
     if dtor.isIsolated {
       // Classes (including actors) with isolated deinit can escape implicitly.
       //
