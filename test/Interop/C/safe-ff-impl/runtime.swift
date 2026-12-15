@@ -25,6 +25,17 @@
 // RUN: %target-codesign %t/c-caller.out
 // RUN: %target-run %t/c-caller.out | %FileCheck %s --check-prefix=C-CALLER
 
+// Build impl.swift again with SafeFFCall disabled
+// (`-disable-safe-interop-wrappers`), and check that caller.c behaves the same
+// with SafeFFImpl's C entry points from it.
+
+// RUN: %target-build-swift -strict-memory-safety %t/impl.swift -I %t -target %target-swift-6.2-abi-triple \
+// RUN:   -enable-experimental-feature SafeForeignFunctionImpl -plugin-path %swift-plugin-dir -parse-as-library -c \
+// RUN:   -Xfrontend -disable-safe-interop-wrappers -o %t/impl-no-wrappers.o
+// RUN: %target-build-swift %t/caller.o %t/impl-no-wrappers.o -target %target-swift-6.2-abi-triple -o %t/c-caller-no-wrappers.out
+// RUN: %target-codesign %t/c-caller-no-wrappers.out
+// RUN: %target-run %t/c-caller-no-wrappers.out | %FileCheck %s --check-prefix=C-CALLER
+
 // C-CALLER: all C entry point checks passed
 
 // Quote string closed by %{check-optnone-trap-message}
