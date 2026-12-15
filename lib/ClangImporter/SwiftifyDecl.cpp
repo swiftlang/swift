@@ -520,9 +520,9 @@ public:
   }
 
   /// Emit the bound (an element count for `__counted_by`, a byte size for
-  /// `__sized_by`) as a Swift expression. Currently only used by
-  /// _AddSafeFFImplPeer, which is only invoked if this has already been
-  /// successfully processed by swiftify, so this should never fail.
+  /// `__sized_by`) as a Swift expression. Currently only used by SafeFFImpl's
+  /// C entry point, which is only generated after deriveParamInfo has checked
+  /// that every count can be expressed in Swift, so this should never fail.
   /// \p MappedDecl is the imported function whose parameters the count
   /// expression refers to.
   void emitBoundsExpr(ClangImporter::Implementation &Impl,
@@ -594,8 +594,8 @@ SwiftifiableSizedByPointerType(const clang::ASTContext &ctx, Type swiftType,
   return isByteSized;
 }
 
-// Whether _SwiftifyImport can transform a pointer of type \p swiftType with
-// this attribute.
+// Whether a pointer of type \p swiftType with this attribute can be
+// transformed into a buffer pointer or span.
 static bool isSupportedCountedByPointer(const clang::ASTContext &ctx,
                                         const clang::CountAttributedType *CAT,
                                         Type swiftType) {
@@ -1577,8 +1577,8 @@ PointerClassification classifyPointerType(Type ty) {
   return {pointee, isMutable};
 }
 
-/// The buffer/span type the swiftify transform maps an annotated pointer
-/// to, and the information necessary to construct one.
+/// The buffer/span type a transformed pointer parameter has in the expected
+/// declaration, and the information necessary to construct one.
 struct SafeBufferSpelling {
   StringRef name;       // "Span", "UnsafeBufferPointer", ...
   StringRef initLabel;  // "start" or "_unsafeStart".
@@ -1814,7 +1814,7 @@ bool deriveParamInfo(ClangImporter::Implementation &Impl,
   }
   SwiftCountExprEmitter SCEE(Impl, importedAFD);
   for (const clang::ParmVarDecl *clangParam : clangFD->parameters()) {
-    // SafeFFCall doesn't create a safe wrapper when a parameter is annotated
+    // SafeFFCall doesn't generate an overload when a parameter is annotated
     // with `__lifetimebound` (outside its legacy `SafeInteropWrappers` mode),
     // because `__lifetimebound` doesn't guarantee that the parameter doesn't
     // also escape some other way. Replicate that rule for now, so that
@@ -2104,8 +2104,8 @@ std::string SafeFFImplMacro::expandAttached(ASTContext &ctx,
     return cannotLower(attachedTo);
   }
 
-  // Fetch the unsafe signature directly from the safe overload: its imported
-  // clang counterpart is the unsafe C entry point we must expose.
+  // SafeFFImpl's C entry point has the signature of the imported C function
+  // that the safe `@c @implementation` implements.
   auto *importedAFD = dyn_cast_or_null<AbstractFunctionDecl>(
       safeDecl->getImplementedObjCDecl());
   if (!importedAFD) {
