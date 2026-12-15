@@ -39,6 +39,8 @@ SWIFT_REQUEST(ClangImporter, CxxRecordAsSwiftType,
 SWIFT_REQUEST(ClangImporter, ClangTypeEscapability,
               CxxEscapability(EscapabilityLookupDescriptor), Cached,
               NoLocationInfo)
+SWIFT_REQUEST(ClangImporter, ClangTypeSendability,
+              CxxSendability(CxxSendabilityDescriptor), Cached, NoLocationInfo)
 SWIFT_REQUEST(ClangImporter, CxxValueSemantics,
               CxxValueSemanticsKind(CxxValueSemanticsDescriptor), Cached,
               NoLocationInfo)

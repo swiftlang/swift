@@ -47,6 +47,7 @@
 #include "swift/AST/ProtocolConformance.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/Basic/Assertions.h"
+#include "swift/ClangImporter/ClangImporterRequests.h"
 #include "swift/Sema/IDETypeChecking.h"
 #include "swift/Strings.h"
 #include "llvm/ADT/STLExtras.h"
@@ -8235,6 +8236,19 @@ static void addUnavailableAttrs(ExtensionDecl *ext, NominalTypeDecl *nominal) {
       AvailableAttr::createUniversallyUnavailable(ctx, /*Message=*/""));
 }
 
+/// If \p nominal is a Clang record, call the ClangImporter Sendability
+/// inference, to decide whether a record is Sendable based on the Clang decl.
+static CxxSendability getRecordSendability(const NominalTypeDecl *nominal) {
+  if (auto *record =
+          dyn_cast_or_null<clang::RecordDecl>(nominal->getClangDecl())) {
+    ASTContext &ctx = nominal->getASTContext();
+    if (ctx.LangOpts.hasFeature(Feature::StrictInteropConcurrency))
+      return evaluateOrDefault(ctx.evaluator, ClangTypeSendability({record}),
+                               CxxSendability::Unknown);
+  }
+  return CxxSendability::Unknown;
+}
+
 ProtocolConformance *swift::deriveImplicitSendableConformance(
     Evaluator &evaluator, NominalTypeDecl *nominal) {
   // Protocols never get implicit Sendable conformances.
@@ -8415,6 +8429,17 @@ ProtocolConformance *swift::deriveImplicitSendableConformance(
   } else {
     // No inference.
     return nullptr;
+  }
+
+  // If this is a Clang record, call the ClangImporter Sendability inference.
+  // When it cannot decide, fall back to checking the instance storage.
+  switch (getRecordSendability(nominal)) {
+  case CxxSendability::NonSendable:
+    return nullptr;
+  case CxxSendability::Sendable:
+    return formConformance(nullptr);
+  case CxxSendability::Unknown:
+    break;
   }
 
   // Check the instance storage for Sendable conformance.
