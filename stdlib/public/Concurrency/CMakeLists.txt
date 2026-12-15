@@ -451,8 +451,7 @@ if(SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB AND SWIFT_SHOULD_BUILD_EMBEDDED_CONCURRENC
       INSTALL_IN_COMPONENT stdlib
       )
 
-    if("${triple}" MATCHES "-wasip1-threads$|-linux-gnu$" OR
-       ("${triple}" MATCHES "-apple-" AND NOT "${triple}" MATCHES "-none-"))
+    if("${triple}" MATCHES "-wasip1-threads$|-linux-gnu$|-apple-|-none-")
       # lib/swift/embedded/<triple>/libswift_ConcurrencyThreadPoolExecutor.a
       add_embedded_swift_target_library(
         embedded-concurrency-thread-pool-executor
