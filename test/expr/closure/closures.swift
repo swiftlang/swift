@@ -423,6 +423,12 @@ var closureWithObservedProperty: () -> () = {
 
 {}() // expected-error{{top-level statement cannot begin with a closure expression}}
 
+// rdar://18988151 (Poor diagnostics for unintended trailing closures)
+var topLevelStrBeforeClosure = "x"
+{ return 1; } ()
+// expected-error@-1 {{top-level statement cannot begin with a closure expression}} {{none}} <-- FIXME: Add '_ =' fix-it
+// expected-warning@-2 {{result of call to closure returning 'Int' is unused}}
+
 
 
 // rdar://19179412 - Crash on valid code.

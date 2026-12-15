@@ -1695,9 +1695,9 @@ private:
         // If we have an outer enclosing call, update the outer nodes if needed.
         if (auto EnclosingCall = EnclosingCallAndArg.first) {
           if (!OuterExpr)
-            OuterExpr = EnclosingCall.dyn_cast<Expr *>();
+            OuterExpr = dyn_cast<Expr *>(EnclosingCall);
           if (!OuterDecl)
-            OuterDecl = EnclosingCall.dyn_cast<Decl *>();
+            OuterDecl = dyn_cast<Decl *>(EnclosingCall);
         }
 
         EnclosingCallAndArg = {Enclosing, Args};
