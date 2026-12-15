@@ -14044,10 +14044,19 @@ ConstraintSystem::SolutionKind ConstraintSystem::simplifyApplicableFnConstraint(
       break;
     }
 
-    // A call to a single-yield function has the yielded type.
+    // A call to a single-yield function has the yielded type. A call that
+    // yields `inout` can be an lvalue.
     Type result2 = func2->getResult();
     if (func2->isCoroutine()) {
-      result2 = getSingleYieldCallType(func2, func1->getResult());
+      Type result1 = func1->getResult();
+      if (func2->getSingleYield().isInOut()) {
+        if (auto *typeVar = result1->getAs<TypeVariableType>()) {
+          typeVar = getRepresentative(typeVar);
+          typeVar->getImpl().setCanBindToLValue(getTrail(), /*enabled=*/true);
+          result1 = typeVar;
+        }
+      }
+      result2 = getSingleYieldCallType(func2, result1);
     }
 
     // Erase all of the opened existentials.
