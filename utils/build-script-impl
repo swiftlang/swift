@@ -3194,13 +3194,15 @@ for host in "${ALL_HOSTS[@]}"; do
 
             # Run dsymutil on executables and shared libraries.
             #
-            # Only pass it Mach-O files: dsymutil fails on anything else with
-            # the execute bit set, like scripts and static archives.
+            # Only pass it Mach-O files, since it fails on anything else with
+            # the execute bit set, like scripts. Static archives are excluded by
+            # name: dsymutil fails on them too, and `file` reports universal
+            # ones as Mach-O.
             # Tweak carefully the amount of parallelism -- dsymutil can be memory intensive and
             # as such too many instance can exhaust the memory and slow down/panic the machine
             printJSONStartTimestamp dsymutil
             (cd "${host_symroot}" &&
-             find ./"${CURRENT_PREFIX}" -perm -0111 -type f -print | \
+             find ./"${CURRENT_PREFIX}" -perm -0111 -type f -not -name "*.a" -print | \
                filter_mach_o_files | \
                xargs -t -n 1 -P ${DSYMUTIL_JOBS} ${dsymutil_path} --verify-dwarf=none ${EXTRA_DSYMUTIL_ARGS[@]})
             printJSONEndTimestamp dsymutil
