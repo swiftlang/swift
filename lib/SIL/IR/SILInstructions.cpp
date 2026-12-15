@@ -942,6 +942,34 @@ BeginApplyInst::BeginApplyInst(
   assert(substCalleeTy.castTo<SILFunctionType>()->isCoroutine());
 }
 
+static void getCoroutineApplyResultTypes(
+    SILFunction &parentFunction, CanSILFunctionType substCalleeType,
+    SILFunctionConventions conv, SmallVectorImpl<SILType> &resultTypes,
+    SmallVectorImpl<ValueOwnershipKind> &resultOwnerships) {
+  for (auto &yield : substCalleeType->getYields()) {
+    auto yieldType =
+        conv.getSILType(yield, parentFunction.getTypeExpansionContext());
+    auto argConvention = SILArgumentConvention(yield.getConvention());
+    resultTypes.push_back(yieldType);
+    resultOwnerships.push_back(ValueOwnershipKind(parentFunction, yieldType,
+                                                  argConvention,
+                                                  conv.silConv));
+  }
+
+  auto tokenTy = SILType::getSILTokenType(parentFunction.getASTContext());
+  resultTypes.push_back(tokenTy);
+  // The begin_apply token represents the borrow scope of all owned and
+  // guaranteed call arguments. Although SILToken is (currently) trivially
+  // typed, it must have guaranteed ownership so end_apply and abort_apply will
+  // be recognized as lifetime-ending uses.
+  resultOwnerships.push_back(OwnershipKind::Guaranteed);
+
+  if (substCalleeType->isCalleeAllocatedCoroutine()) {
+    resultTypes.push_back(tokenTy.getAddressType());
+    resultOwnerships.push_back(OwnershipKind::None);
+  }
+}
+
 BeginApplyInst *BeginApplyInst::create(
     SILDebugLocation loc, SILValue callee, SubstitutionMap subs,
     ArrayRef<SILValue> args, ApplyOptions options,
@@ -967,29 +995,8 @@ BeginApplyInst *BeginApplyInst::create(
 
   SmallVector<SILType, 8> resultTypes;
   SmallVector<ValueOwnershipKind, 8> resultOwnerships;
-
-  for (auto &yield : substCalleeType->getYields()) {
-    auto yieldType =
-        conv.getSILType(yield, parentFunction.getTypeExpansionContext());
-    auto argConvention = SILArgumentConvention(yield.getConvention());
-    resultTypes.push_back(yieldType);
-    resultOwnerships.push_back(ValueOwnershipKind(parentFunction, yieldType,
-                                                  argConvention,
-                                                  conv.silConv));
-  }
-
-  auto tokenTy = SILType::getSILTokenType(parentFunction.getASTContext());
-  resultTypes.push_back(tokenTy);
-  // The begin_apply token represents the borrow scope of all owned and
-  // guaranteed call arguments. Although SILToken is (currently) trivially
-  // typed, it must have guaranteed ownership so end_apply and abort_apply will
-  // be recognized as lifetime-ending uses.
-  resultOwnerships.push_back(OwnershipKind::Guaranteed);
-
-  if (substCalleeType->isCalleeAllocatedCoroutine()) {
-    resultTypes.push_back(tokenTy.getAddressType());
-    resultOwnerships.push_back(OwnershipKind::None);
-  }
+  getCoroutineApplyResultTypes(parentFunction, substCalleeType, conv,
+                               resultTypes, resultOwnerships);
 
   SmallVector<SILValue, 32> typeDependentOperands;
   collectTypeDependentOperands(typeDependentOperands, parentFunction,
