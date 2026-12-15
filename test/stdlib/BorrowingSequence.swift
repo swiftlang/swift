@@ -592,6 +592,40 @@ func testConformances() {
   func outputRawSpan(_ x: borrowing OutputRawSpan) { takesIterable(x) }
 }
 
+// MARK: - Custom skip(by:) dispatch tests
+
+suite.test("BorrowingIterator/skip-dispatches-to-custom-inout-skip")
+.require(.stdlib_6_4).code {
+  guard #available(SwiftStdlib 6.5, *) else { return }
+
+  let arr = [1, 2, 3, 4, 5, 6]
+  let span = arr.span
+  var iter = CountingSkipIterator(span.makeBorrowingIterator())
+
+  inoutSkipCalls = 0
+  expectEqual(iter.skip(by: 2), 2)
+  expectEqual(inoutSkipCalls, 1)
+
+  let rest = iter.nextSpan(maxCount: .max)
+  expectEqual(rest.count, 4)
+  expectEqual(rest[0], 3)
+}
+
+suite.test("BorrowingIterator/generic-inout-skip-dispatches-to-custom")
+.require(.stdlib_6_4).code {
+  guard #available(SwiftStdlib 6.5, *) else { return }
+
+  let arr = [1, 2, 3, 4, 5, 6]
+  let span = arr.span
+  var iter = CountingSkipIterator(span.makeBorrowingIterator())
+
+  inoutSkipCalls = 0
+  var offset = 100
+  expectEqual(skipThroughRequirement(&iter, by: &offset), 6)
+  expectEqual(offset, 94)
+  expectEqual(inoutSkipCalls, 1)
+}
+
 // MARK: - Throwing Iterable tests
 
 suite.test("ThrowingIterable/success-no-throw")
@@ -1031,6 +1065,43 @@ extension Iterable where Self: ~Escapable & ~Copyable, Element: Equatable & ~Cop
       }
     }
   }
+}
+
+// MARK: - Custom skip(by:) helpers
+
+nonisolated(unsafe) var inoutSkipCalls = 0
+
+@available(SwiftStdlib 6.5, *)
+struct CountingSkipIterator: BorrowingIteratorProtocol, ~Copyable, ~Escapable {
+  typealias Element = Int
+  typealias Failure = Never
+
+  var _inner: Span<Int>.BorrowingIterator
+
+  @_lifetime(copy inner)
+  init(_ inner: consuming Span<Int>.BorrowingIterator) {
+    _inner = inner
+  }
+
+  @_lifetime(&self)
+  @_lifetime(self: copy self)
+  mutating func nextSpan(maxCount: Int) -> Span<Int> {
+    _inner.nextSpan(maxCount: maxCount)
+  }
+
+  @_lifetime(self: copy self)
+  mutating func skip(by offset: inout Int) -> Int {
+    inoutSkipCalls += 1
+    return _inner.skip(by: &offset)
+  }
+}
+
+@available(SwiftStdlib 6.5, *)
+func skipThroughRequirement<I: BorrowingIteratorProtocol & ~Copyable & ~Escapable>(
+  _ iterator: inout I,
+  by offset: inout Int
+) -> Int where I.Failure == Never {
+  iterator.skip(by: &offset)
 }
 
 // MARK: - Throwing sequence helpers
