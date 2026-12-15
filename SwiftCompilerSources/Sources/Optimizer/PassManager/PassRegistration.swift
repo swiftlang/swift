@@ -28,7 +28,7 @@ func registerPass(
       _ pass: ModulePass,
       _ runFn: @escaping (@convention(c) (BridgedContext) -> ())) {
   pass.name._withBridgedStringRef { nameStr in
-    SILPassManager_registerModulePass(nameStr, runFn)
+    SILPassManager_registerModulePass(nameStr, runFn, pass.recordsDeserializedFunctions)
   }
 }
 

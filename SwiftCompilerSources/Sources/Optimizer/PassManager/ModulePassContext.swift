@@ -150,6 +150,13 @@ struct ModulePassContext : Context, CustomStringConvertible {
     bridgedPassContext.deserializeAllCallees(function.bridged, mode == .allFunctions ? true : false)
   }
 
+  /// Removes and returns a function whose body was deserialized during this
+  /// pass, or nil if there is none. Functions are returned in no particular
+  /// order. The pass must be declared with `recordsDeserializedFunctions`.
+  func popDeserializedFunction() -> Function? {
+    return bridgedPassContext.popDeserializedFunction().function
+  }
+
   @discardableResult
   func createSpecializedWitnessTable(entries: [WitnessTable.Entry],
                           conformance: Conformance,

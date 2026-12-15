@@ -239,6 +239,7 @@ struct BridgedPassContext {
                                                                  bool convertIndirectToDirect,
                                                                  bool isMandatory) const;
   void deserializeAllCallees(BridgedFunction function, bool deserializeAll) const;
+  SWIFT_IMPORT_UNSAFE OptionalBridgedFunction popDeserializedFunction() const;
   bool specializeClassMethodInst(BridgedInstruction cm) const;
   bool specializeWitnessMethodInst(BridgedInstruction wm) const;
   bool specializeKeyPathInst(BridgedInstruction kpi) const;
@@ -415,7 +416,8 @@ typedef void (* _Nonnull BridgedFunctionPassRunFn)(BridgedFunctionPassCtxt);
 typedef void (* _Nonnull BridgedInstructionPassRunFn)(BridgedInstructionPassCtxt);
 
 void SILPassManager_registerModulePass(BridgedStringRef name,
-                                       BridgedModulePassRunFn runFn);
+                                       BridgedModulePassRunFn runFn,
+                                       bool recordsDeserializedFunctions);
 void SILPassManager_registerFunctionPass(BridgedStringRef name,
                                          BridgedFunctionPassRunFn runFn);
 void SILCombine_registerInstructionPass(BridgedStringRef instClassName,

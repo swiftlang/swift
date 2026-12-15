@@ -27,7 +27,8 @@ import SIL
 /// The pass starts with performance-annotated functions / globals and transitively handles
 /// called functions.
 ///
-let mandatoryPerformanceOptimizations = ModulePass(name: "mandatory-performance-optimizations") {
+let mandatoryPerformanceOptimizations = ModulePass(name: "mandatory-performance-optimizations",
+                                                    recordsDeserializedFunctions: true) {
   (moduleContext: ModulePassContext) in
 
   var worklist = FunctionWorklist()
@@ -92,7 +93,17 @@ private func optimizeFunctionsTopDown(using worklist: inout FunctionWorklist,
                                       _ handledDeinitTypes: inout Set<Type>,
                                       _ specializationHistory: inout SpecializationHistory,
                                       _ moduleContext: ModulePassContext) {
-  while let f = worklist.pop() {
+  while true {
+    // In embedded Swift, optimizing a function can deserialize functions that
+    // aren't reachable from any function on the worklist. Add them now.
+    if moduleContext.options.enableEmbeddedSwift {
+      worklist.addDeserializedFunctions(moduleContext)
+    }
+
+    guard let f = worklist.pop() else {
+      break
+    }
+
     moduleContext.transform(function: f) { context in
       if context.loadFunction(function: f, loadCalleesRecursively: true) {
         optimize(function: f, context, moduleContext, &worklist, &handledDeinitTypes,
@@ -681,11 +692,24 @@ extension FunctionWorklist {
   /// gives the inliner a chance to fold in those default-impl calls.
   mutating func addAllNonGenericFunctionsAndEmbeddedThunks(of moduleContext: ModulePassContext) {
     for f in moduleContext.functions {
-      if !f.isGeneric {
-        pushIfNotVisited(f)
-      } else if f.thunkKind == .thunk && f.genericSignature.canBeEmittedInEmbeddedSwift {
-        pushIfNotVisited(f)
-      }
+      pushIfNonGenericOrEmbeddedThunk(f)
+    }
+  }
+
+  /// Adds the functions whose bodies were deserialized since the last call.
+  mutating func addDeserializedFunctions(_ moduleContext: ModulePassContext) {
+    while let f = moduleContext.popDeserializedFunction() {
+      pushIfNonGenericOrEmbeddedThunk(f)
+    }
+  }
+
+  /// Pushes `f` if it's non-generic, or if it's a generic thunk which can be
+  /// emitted in embedded Swift.
+  private mutating func pushIfNonGenericOrEmbeddedThunk(_ f: Function) {
+    if !f.isGeneric {
+      pushIfNotVisited(f)
+    } else if f.thunkKind == .thunk && f.genericSignature.canBeEmittedInEmbeddedSwift {
+      pushIfNotVisited(f)
     }
   }
 

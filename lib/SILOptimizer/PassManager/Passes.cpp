@@ -31,6 +31,7 @@
 #include "swift/SILOptimizer/PassManager/PassManager.h"
 #include "swift/SILOptimizer/PassManager/Transforms.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/Debug.h"
 
@@ -255,6 +256,8 @@ void swift::runSILLoweringPasses(SILModule &Module) {
 /// Registered briged pass run functions.
 static llvm::StringMap<BridgedModulePassRunFn> bridgedModulePassRunFunctions;
 static llvm::StringMap<BridgedFunctionPassRunFn> bridgedFunctionPassRunFunctions;
+/// The bridged module passes which record deserialized functions.
+static llvm::StringSet<> passesRecordingDeserializedFunctions;
 static bool passesRegistered = false;
 
 /// Runs a bridged module pass.
@@ -304,8 +307,11 @@ static void runBridgedFunctionPass(BridgedFunctionPassRunFn &runFunction,
 
 // Called from initializeSwiftModules().
 void SILPassManager_registerModulePass(BridgedStringRef name,
-                                       BridgedModulePassRunFn runFn) {
+                                       BridgedModulePassRunFn runFn,
+                                       bool recordsDeserializedFunctions) {
   bridgedModulePassRunFunctions[name.unbridged()] = runFn;
+  if (recordsDeserializedFunctions)
+    passesRecordingDeserializedFunctions.insert(name.unbridged());
   passesRegistered = true;
 }
 
@@ -332,6 +338,9 @@ class ID##Pass : public SILModuleTransform {                               \
   static BridgedModulePassRunFn runFunction;                               \
   void run() override {                                                    \
     runBridgedModulePass(runFunction, PM, TAG);                            \
+  }                                                                        \
+  bool recordsDeserializedFunctions() const override {                     \
+    return passesRecordingDeserializedFunctions.contains(TAG);             \
   }                                                                        \
 };                                                                         \
 BridgedModulePassRunFn ID##Pass::runFunction = nullptr;                    \
