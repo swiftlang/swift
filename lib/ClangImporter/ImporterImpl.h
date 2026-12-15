@@ -771,6 +771,19 @@ public:
   /// already diagnosed. Unannotated declarations are not recorded.
   llvm::DenseSet<const clang::Decl *> CheckedNoEscapeAnnotations;
 
+  /// The locations of the SWIFT_STABLE_VIEW annotations already diagnosed. A
+  /// declaration can be imported more than once, and every template
+  /// instantiation has its own copy of the annotation at the same location.
+  llvm::DenseSet<clang::SourceLocation> DiagnosedStableViewAttrs;
+
+  /// Whether a diagnostic about the SWIFT_STABLE_VIEW annotation \p attr should
+  /// be emitted, i.e. it has not been diagnosed yet. Records it as diagnosed.
+  bool shouldDiagnoseStableView(const clang::SwiftAttrAttr *attr);
+
+  /// Warn that the SWIFT_STABLE_VIEW annotation \p attr is ignored because it
+  /// is not on a function.
+  void diagnoseMisplacedStableView(const clang::SwiftAttrAttr *attr);
+
   // Caches used by ObjCInterfaceAndImplementationRequest.
   llvm::DenseMap<Decl *, Decl *> ImplementationsByInterface;
   llvm::DenseMap<Decl *, llvm::TinyPtrVector<Decl*>> InterfacesByImplementation;
@@ -2928,10 +2941,12 @@ ParamDecl *createNewValueParam(ASTContext &ctx, Type type, DeclContext *dc);
 
 /// Build forwarding argument expressions for a set of clang parameters.
 /// Parameters with rvalue reference types or move-only value types are wrapped
-/// in a static_cast to preserve move semantics.
+/// in a static_cast to preserve move semantics. \p loc must be valid: checking
+/// the cast may instantiate the parameter type there.
 SmallVector<clang::Expr *>
 buildClangForwardingArgs(clang::ASTContext &clangCtx, clang::Sema &clangSema,
                          ArrayRef<clang::ParmVarDecl *> params,
+                         clang::SourceLocation loc,
                          ClangImporter::Implementation &impl);
 
 /// Print the name of \p decl for a request's \c simple_display, falling back
@@ -3025,6 +3040,33 @@ struct RedundantReturnsIndependentValue {
 std::optional<RedundantReturnsIndependentValue>
 getRedundantReturnsIndependentValue(const clang::FunctionDecl *decl,
                                     ASTContext &ctx);
+
+/// Whether \p type is a pointer or reference to a foreign reference type.
+bool clangTypeIsForeignReference(clang::QualType type, ASTContext &ctx);
+
+/// The SWIFT_STABLE_VIEW annotation of \p decl or any of its redeclarations,
+/// if there is one.
+const clang::SwiftAttrAttr *getStableViewAttr(const clang::FunctionDecl *decl);
+
+/// Why SWIFT_STABLE_VIEW has no effect on a function. The order of the cases
+/// matches stable_view_has_no_effect.
+enum class RedundantStableView : unsigned {
+  NoForeignReferenceSource,
+  UnsupportedResult,
+  Constructor,
+  OverloadedOperator,
+  PropertyAccessor,
+};
+
+/// Why SWIFT_STABLE_VIEW on \p decl has no effect: it only affects functions
+/// returning a std::span, a __counted_by pointer or a reference that depends on
+/// a foreign reference type through 'lifetimebound' on 'this' or a parameter.
+/// Returns nothing if the annotation is absent or has an effect, and for a
+/// declaration the importer synthesized. In a template instantiation, a result
+/// or source type that depends on a template parameter is not reported, since
+/// the annotation may have an effect for other template arguments.
+std::optional<RedundantStableView>
+getRedundantStableView(const clang::FunctionDecl *decl, ASTContext &ctx);
 
 inline clang::QualType desugarIfBoundsAttributed(clang::QualType type) {
   if (auto BAT = dyn_cast<clang::BoundsAttributedType>(type))

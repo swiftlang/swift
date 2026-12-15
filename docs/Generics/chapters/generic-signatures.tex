@@ -234,12 +234,12 @@ From each \index{associated type declaration!inference rule}associated type decl
 \AssocNameStepDef
 \end{gather*}
 
-From each \index{associated conformance requirement!inference rule}associated conformance requirement of~\tP, the \IndexStepDefinition{AssocConf}\textsc{AssocConf} inference rule derives the conformance requirement obtained by substituting~\tT\ in place of \IndexSelf \tSelf. An arbitrary associated conformance requirement takes the form $\AssocConfReq{Self.U}{Q}{P}$ for some type parameter \SelfU\ and protocol~\tQ. The substituted type parameter we described above is denoted by ``\texttt{T.U}'':
+From each \index{associated conformance requirement!inference rule}associated conformance requirement of~\tP, the \IndexStepDefinition{AssocConf}\textsc{AssocConf} inference rule derives the conformance requirement obtained by replacing \IndexSelf\tSelf\ with \tT\ in the subject type. An arbitrary associated conformance requirement takes the form $\AssocConfReq{Self.U}{Q}{P}$ for some type parameter \SelfU\ and protocol~\tQ. The substituted type parameter we described above is denoted by ``\texttt{T.U}'':
 \begin{gather*}
 \AssocConfStepDef
 \end{gather*}
 
-From each \index{associated same-type requirement!inference rule}associated same-type requirement of~\tP, the \IndexStepDefinition{AssocSame}\textsc{AssocSame} inference rule derives a new same-type requirement by substituting \tT\ in place of \tSelf. The most general form of an associated same-type requirement is $\AssocSameReq{Self.U}{Self.V}{P}$ for type parameters \SelfU\ and \texttt{Self.V}, so we're forming a same-type requirement from the two substituted type parameters ``\texttt{T.U}'' and ``\texttt{T.V}'':
+From each \index{associated same-type requirement!inference rule}associated same-type requirement of~\tP, the \IndexStepDefinition{AssocSame}\textsc{AssocSame} inference rule derives a new same-type requirement by replacing \tSelf\ with \tT\ on both sides. The most general form of an associated same-type requirement is $\AssocSameReq{Self.U}{Self.V}{P}$ for type parameters \SelfU\ and \texttt{Self.V}, so we're forming a same-type requirement from the two substituted type parameters ``\texttt{T.U}'' and ``\texttt{T.V}'':
 \begin{gather*}
 \AssocSameStepDef
 \end{gather*}
@@ -248,7 +248,7 @@ We will omit the associated requirement from the list of assumptions when listin
 
 A few words about the meta-syntactic variables used above, such as ``\tT'' and ``\tU'' and so on. In the conclusion of an elementary derivation step, they specify the most general form of an explicit requirement of~$G$; we're saying that we have a fixed set of elementary derivation steps, and each one can be obtained from the schema by suitable substitution of concrete entities in place of \tT, \tU, and \tP. When meta-syntactic variables appear in the assumptions of a derivation step as above, they mean something else---we're defining the inference rule by pattern matching, and we can make use of the rule as long as a suitable substitution of the meta-syntactic variables matches each assumption to the conclusion of a previous step.
 
-The general form of a type parameter inside an associated requirement is denoted by ``\SelfU'' because it's a type parameter for the protocol generic signature~$\GP$, so it must be \tSelf\ recursively wrapped in dependent member types, \emph{zero} or more times. This means that \tSelf\ itself is a valid substitution for ``\SelfU''. This comes up with \index{protocol inheritance}protocol inheritance. If \texttt{Derived} inherits from \texttt{Base}, we have the associated requirement $\AssocConfReq{Self}{Base}{Derived}$. Given a derivation of $\ConfReq{T}{Derived}$, we get a derivation of $\ConfReq{T}{Base}$ by adding an \textsc{AssocConf} derivation step for $\AssocConfReq{Self}{Base}{Derived}$.
+The general form of a type parameter inside an associated requirement is denoted by ``\SelfU'' because it's a type parameter for the protocol generic signature~$\GP$, so it must be \tSelf\ recursively wrapped in dependent member types, \emph{zero} or more times. This means that \tSelf\ itself matches ``\SelfU''. This comes up with \index{protocol inheritance}protocol inheritance. If \texttt{Derived} inherits from \texttt{Base}, we have the associated requirement $\AssocConfReq{Self}{Base}{Derived}$. Given a derivation of $\ConfReq{T}{Derived}$, we get a derivation of $\ConfReq{T}{Base}$ by adding an \textsc{AssocConf} derivation step for $\AssocConfReq{Self}{Base}{Derived}$.
 
 \begin{example}\label{motivating derived equiv}
 The inference rules presented so far can already prove some interesting statements, but they're not sufficient to explain everything in the informal overview from \ExRef{motivating derived reqs}. Let's revisit the generic signature from that example:
@@ -311,7 +311,7 @@ We add some more elementary statements. Let $G$ be a generic signature. \IndexSt
 \begin{gather*}
 \ConcreteStepDef
 \end{gather*}
-\IndexStepDefinition{Super}If $\TC$ is an explicit \index{superclass requirement!elementary statement}superclass requirement of~$G$, so \tC\ is a \index{class type}class type:
+\IndexStepDefinition{Super}If $\TC$ is an explicit \index{superclass requirement!elementary statement}superclass requirement of~$G$, where \tC\ is a \index{class type}class type:
 \begin{gather*}
 \SuperStepDef
 \end{gather*}
@@ -321,15 +321,15 @@ We add some more elementary statements. Let $G$ be a generic signature. \IndexSt
 \end{gather*}
 We also have inference rules for the \index{associated requirement!inference rule}associated requirement forms of the above, so in what follows, we assume we can derive $\TP$ for some \tT~and~\tP.
 
-Suppose that \tP\ declares an \index{associated same-type requirement!inference rule}associated same-type requirement $\AssocSameReq{Self.U}{X}{P}$, for some \SelfU\ and concrete type~\tX. We substitute \tT\ for \tSelf\ inside \SelfU\ to get a type parameter \texttt{T.U}, and inside \tX\ to get a concrete type~$\Xprime$. We can then \IndexStepDefinition{AssocConcrete}derive:
+Suppose that \tP\ declares an \index{associated same-type requirement!inference rule}associated same-type requirement $\AssocSameReq{Self.U}{X}{P}$, for some type parameter \SelfU\ and concrete type~\tX. We replace \tSelf\ with \tT\ in \SelfU\ to get \texttt{T.U}, and we replace any occurrences of \tSelf\ with \tT\ in \tX\ to get a concrete type that we denote by~$\Xprime$. We can then \IndexStepDefinition{AssocConcrete}derive:
 \begin{gather*}
 \AssocConcreteStepDef
 \end{gather*}
-For an \index{associated superclass requirement!inference rule}associated \IndexStepDefinition{AssocSuper}superclass requirement $\AssocConfReq{Self.U}{C}{P}$, we substitute \tT\ for \tSelf\ in \tC\ to get $\tC'$:
+For an \index{associated superclass requirement!inference rule}associated \IndexStepDefinition{AssocSuper}superclass requirement $\AssocConfReq{Self.U}{C}{P}$, we replace any occurrences of \tSelf\ with \tT\ in the class type \tC\ to get a class type that we denote by $\Cprime$:
 \begin{gather*}
 \AssocSuperStepDef
 \end{gather*}
-Finally, an \IndexStepDefinition{AssocLayout}\index{associated layout requirement!inference rule}associated layout requirement does not have anything to substitute on the right-hand side, so we derive the same statement about \texttt{T.U}:
+Finally, an \IndexStepDefinition{AssocLayout}\index{associated layout requirement!inference rule}associated layout requirement does not have any occurrences of \tSelf\ on the right-hand side, so we just derive the same statement about \texttt{T.U}:
 \begin{gather*}
 \AssocLayoutStepDef
 \end{gather*}
@@ -583,7 +583,7 @@ We can read the associated requirements as follows:
 \item The first same-type requirement states that a subsequence of an arbitrary collection always has the same element type as the original.
 \item The second same-type requirement states that a subsequence of a subsequence must have the same type as a subsequence of the original collection.
 \end{enumerate}
-For example, the \texttt{SubSequence} of \texttt{Array<Int>} is \texttt{ArraySlice<Int>}, and \texttt{SubSequence} of \texttt{ArraySlice<Int>} is again \texttt{ArraySlice<Int>}. (Type witnesses of concrete conformances are discussed in \SecRef{type witnesses}).
+For example, the \texttt{SubSequence} of \texttt{Array<Int>} is \texttt{ArraySlice<Int>}, and \texttt{SubSequence} of \texttt{ArraySlice<Int>} is again \texttt{ArraySlice<Int>}. (Type witnesses of concrete conformances are discussed in \SecRef{sec:type witnesses}).
 
 We're going to look at the protocol generic signature $G_\texttt{Collection}$ and attempt to understand its equivalence classes. We can use the protocol inheritance relationship to derive \texttt{\rT.Iterator}:
 \begin{gather*}
@@ -800,7 +800,7 @@ So far, we've only used our formal system to derive concrete statements \emph{in
 \begin{itemize}
 \item In \ChapRef{chap:building generic signatures}, we describe how we diagnose invalid requirements, and show that if no diagnostics are emitted, our formal system has a particularly nice theory.
 \item In \ChapRef{chap:conformance paths}, we take a closer look at derived conformance requirements, to describe substitution of dependent member types; in particular, we prove that a certain algorithm must terminate.
-\item In \ChapRef{chap:monoids}, we use derived requirements to show that a Swift protocol can encode an arbitrary finitely-presented monoid, which demonstrates that a generic signature can have an undecidable theory.
+\item In \ChapRef{chap:monoids}, we use derived requirements to show that a Swift protocol can encode an arbitrary finitely presented monoid, which demonstrates that a generic signature can have an undecidable theory.
 \item In \ChapRef{chap:symbols terms rules}, we will translate the explicit requirements of a generic signature into rewrite rules, and then show that derived requirements correspond to \emph{rewrite paths} under this mapping. This provides a correctness proof for the implementation.
 \end{itemize}
 

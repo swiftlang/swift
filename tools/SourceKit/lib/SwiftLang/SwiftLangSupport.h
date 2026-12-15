@@ -512,12 +512,9 @@ public:
 
   /// Execute \p PerformOperation synchronously with the parameters necessary to
   /// invoke a completion-like operation on \c IDEInspectionInstance.
-  /// If \p InsertCodeCompletionToken is \c true, a code completion token will
-  /// be inserted into the source buffer, if \p InsertCodeCompletionToken is \c
-  /// false, the buffer is left as-is.
   void performWithParamsToCompletionLikeOperation(
       llvm::MemoryBuffer *UnresolvedInputFile, unsigned Offset,
-      bool InsertCodeCompletionToken, ArrayRef<const char *> Args,
+      ArrayRef<const char *> Args,
       llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> FileSystem,
       SourceKitCancellationToken CancellationToken,
       llvm::function_ref<

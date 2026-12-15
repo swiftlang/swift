@@ -398,7 +398,7 @@ However, it is possible that the ``repeatedly'' part might not terminate, if eve
 \item Left-simplify all rules with \AlgRef{alg:simplify left}.
 \item For each overlap in the list produced by Step~2, resolve the critical pair with \AlgRef{critical pair algo}. If that algorithm reports that a rule was added, set the flag.
 \item Right-simplify all rewrite rules with \AlgRef{alg:simplify right}.
-\item Substitution-simplify all rewrite rules with \AlgRef{alg:simplify subst}.
+\item Substitution-simplify all rewrite rules as described in \SecRef{sec:concrete types}.
 \item Check if the rule count, rule length, or concrete nesting limits have been exceeded; if so, report failure.
 \item If the flag is set, go back to Step~1. Otherwise, report success.
 \end{enumerate}
@@ -2171,7 +2171,7 @@ We found two distinct irreducible words in the same equivalence class, a contrad
 \end{proof}
 
 \paragraph{Future directions.}
-It would certainly be nice if the Requirement Machine could solve the word problem in~$M$. There has been some research into techniques for constructing infinite presentations with unique normal forms for finitely-presented \index{group}\emph{groups}, which as we recall are monoids where each element $x$ has a two-sided inverse $y$ such that $xy \Eq yx \Eq \varepsilon$ \cite{NEEDHAM1996195,prefixrewriting,groupsinfinitelyrules}. However, it appears that in the more general setting of finitely-presented monoids, the following problem is still \index{unsolved problem}unsolved:
+It would certainly be nice if the Requirement Machine could solve the word problem in~$M$. There has been some research into techniques for constructing infinite presentations with unique normal forms for finitely presented \index{group}\emph{groups}, which as we recall are monoids where each element $x$ has a two-sided inverse $y$ such that $xy \Eq yx \Eq \varepsilon$ \cite{NEEDHAM1996195,prefixrewriting,groupsinfinitelyrules}. However, it appears that in the more general setting of finitely presented monoids, the following problem is still \index{unsolved problem}unsolved:
 \begin{quote}
 Is there a generalization of Knuth-Bendix completion which outputs some description of the infinite complete presentation $\Pres{A}{\RInf}$, when given our original presentation of monoid $M$?
 \end{quote}

@@ -372,7 +372,7 @@ Finally, a note about terminology. This usage of ``dependent'' comes from C++, a
 \paragraph{Archetype types.}
 Type parameters derive their meaning from the requirements of a generic signature; they are only ``names'' of external entities, in a sense. \IndexDefinition{archetype type}Archetypes are an alternate ``self-describing'' representation. Archetypes are instantiated from a \emph{generic environment}, which stores a generic signature together with other information (\ChapRef{chap:archetypes}). A \index{contextual type}\emph{contextual type} is a type that might contain archetypes but is not necessarily an archetype itself.
 
-Archetypes occur inside \index{expression}expressions and \index{SIL}SIL instructions. Archetypes also represent references to opaque result types (\SecRef{sec:opaque archetypes}) and the type of the payload inside of an existential (\SecRef{sec:opening existentials}). In \index{diagnostic!printing archetype type}diagnostics, an archetype is printed as the type parameter it represents. We will denote by $\archetype{T}$ the archetype for the type parameter \tT\ in some generic environment understood from context.
+Archetypes occur inside \index{expression}expressions and \index{SIL}SIL instructions. Archetypes also represent references to opaque result types (\SecRef{sec:opaque archetypes}) and the type of the payload inside of an existential (\SecRef{sec:existential opening}). In \index{diagnostic!printing archetype type}diagnostics, an archetype is printed as the type parameter it represents. We will denote by $\archetype{T}$ the archetype for the type parameter \tT\ in some generic environment understood from context.
 
 \medskip
 
