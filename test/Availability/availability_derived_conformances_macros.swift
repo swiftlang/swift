@@ -6,6 +6,7 @@
 // DEFINE:   -define-disabled-availability-domain DisabledDomain \
 // DEFINE:   -define-dynamic-availability-domain DynamicDomain \
 // DEFINE:   -define-dynamic-availability-domain OtherDynamicDomain \
+// DEFINE:   -define-dynamic-versioned-availability-domain VersionedDomain=versioned_domain_is_available \
 // DEFINE:   -load-plugin-library %swift-plugin-dir/%target-library-name(SwiftMacros)
 
 // RUN: %empty-directory(%t)
@@ -189,6 +190,9 @@ public enum CustomDomainEnum: Int {
   @available(DynamicDomain, deprecated, message: "use something else")
   case deprecatedInDynamicDomain = 7
 
+  @available(VersionedDomain 2.0)
+  case availableInVersionedDomain = 8
+
   // RAW-LABEL:   var rawValue: Int {
   // RAW-NEXT:     get {
   // RAW-NEXT:       switch self {
@@ -208,6 +212,8 @@ public enum CustomDomainEnum: Int {
   // RAW-NEXT:         return 6
   // RAW-NEXT:       case .deprecatedInDynamicDomain:
   // RAW-NEXT:         return 7
+  // RAW-NEXT:       case .availableInVersionedDomain:
+  // RAW-NEXT:         return 8
   // RAW-NEXT:       }
   // RAW-NEXT:     }
   // RAW-NEXT:   }
@@ -244,6 +250,11 @@ public enum CustomDomainEnum: Int {
   // INIT-NEXT:       self = {{[A-Za-z]*}}.availableInTwoDynamicDomains
   // INIT-NEXT:     case 7:
   // INIT-NEXT:       self = {{[A-Za-z]*}}.deprecatedInDynamicDomain
+  // INIT-NEXT:     case 8:
+  // INIT-NEXT:       guard #available(VersionedDomain 2.0) else {
+  // INIT-NEXT:         return nil
+  // INIT-NEXT:       }
+  // INIT-NEXT:       self = {{[A-Za-z]*}}.availableInVersionedDomain
   // INIT-NEXT:     default:
   // INIT-NEXT:       return nil
   // INIT-NEXT:     }
