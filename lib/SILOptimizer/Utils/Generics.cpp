@@ -2683,6 +2683,22 @@ static void fixUpUsesOfRetypedClosure(SILValue closure, SILType oldType) {
   }
 }
 
+/// Replaces the uses of \p oldYield, a yield of the original callee, with
+/// \p newYield, the same yield of the specialized callee, converted back to
+/// \p originalType.
+static void replaceSpecializedYield(SILValue oldYield, SILValue newYield,
+                                    CanType originalType, SILLocation loc,
+                                    SILBuilder &builder) {
+  SILType newType;
+  if (newYield->getType().isObject()) {
+    newType = SILType::getPrimitiveObjectType(originalType);
+  } else {
+    newType = SILType::getPrimitiveAddressType(originalType);
+  }
+  auto converted = fixSpecializedReturnType(newYield, newType, loc, builder);
+  oldYield->replaceAllUsesWith(converted);
+}
+
 /// Create a new apply based on an old one, but with a different
 /// function being applied.
 ApplySite
@@ -2815,15 +2831,7 @@ swift::replaceWithSpecializedCallee(ApplySite applySite, SILValue callee,
 
       auto it = typeReplacements.getYieldTypeReplacements().find(index);
       if (it != typeReplacements.getYieldTypeReplacements().end()) {
-        SILType newType;
-        if (newYield->getType().isObject()) {
-          newType = SILType::getPrimitiveObjectType(it->second);
-        } else {
-          newType = SILType::getPrimitiveAddressType(it->second);
-        }
-        auto converted =
-            fixSpecializedReturnType(newYield, newType, loc, builder);
-        oldYield->replaceAllUsesWith(converted);
+        replaceSpecializedYield(oldYield, newYield, it->second, loc, builder);
       }
     }
     bai->replaceAllUsesPairwiseWith(newBAI);
