@@ -19,6 +19,7 @@
 
 #include "swift/SILOptimizer/Utils/KeyPathProjector.h"
 
+#include "swift/AST/CArrayProjection.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/SIL/SILInstruction.h"
 #include "swift/SIL/InstructionUtils.h"
@@ -117,7 +118,7 @@ public:
 
         // The modern projection of a C array reinterprets its stored
         // counterpart as a different type.
-        if (storedProperty->getAttrs().hasAttribute<CArrayProjectionAttr>()) {
+        if (getFormalCArrayProjection(storedProperty)) {
           SILType componentTy =
               builder.getFunction()
                   .getLoweredType(Lowering::AbstractionPattern::getOpaque(),

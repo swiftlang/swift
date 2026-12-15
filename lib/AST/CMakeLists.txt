@@ -36,6 +36,7 @@ add_swift_host_library(swiftAST STATIC
   AvailabilitySpec.cpp
   Builtins.cpp
   CaptureInfo.cpp
+  CArrayProjection.cpp
   ClangSwiftTypeCorrespondence.cpp
   ClangTypeConverter.cpp
   Concurrency.cpp

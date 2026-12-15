@@ -23,6 +23,7 @@
 #include "TypoCorrection.h"
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTPrinter.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Decl.h"
@@ -6760,9 +6761,11 @@ bool InaccessibleMemberFailure::diagnoseAsError() {
 
   auto loc = nameLoc.isValid() ? nameLoc.getStartLoc() : ::getLoc(anchor);
   auto accessLevel = Member->getFormalAccessScope().accessLevelForDiagnostics();
-  if (accessLevel == AccessLevel::Internal
-        && Member->getAttrs().hasAttribute<CArrayProjectionAttr>()) {
-    // This is a modern C array projection with no matching legacy projection.
+  if (accessLevel == AccessLevel::Internal &&
+      isHiddenCArrayProjection(Member)) {
+    // This is a C array projection that isn't visible in the current mode.
+    // (Hidden projections are limited to `internal`, so a member that's
+    // inaccessible for another reason, like `private` in C++, isn't one.)
     emitDiagnosticAt(loc, diag::candidate_inaccessible_c_array, Member)
         .highlight(nameLoc.getSourceRange());
   } else if (auto *CD = dyn_cast<ConstructorDecl>(Member)) {

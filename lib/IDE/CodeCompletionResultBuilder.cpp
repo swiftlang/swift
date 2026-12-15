@@ -14,6 +14,7 @@
 #include "CodeCompletionDiagnostics.h"
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTDemangler.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/USRGeneration.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/LLVM.h"
@@ -97,17 +98,11 @@ static NullTerminatedStringRef copySwiftUSR(llvm::BumpPtrAllocator &Allocator,
 
 static bool isSameDeclAfterReconstruction(const Decl *orig,
                                           const Decl *reconstructed) {
-  if (orig == reconstructed)
-    return true;
-
   // The C array projection feature may create two different declarations with
   // the same USR, but they are interchangeable and only one is visible at a
   // time.
-  if (auto origAttr = orig->getAttrs().getAttribute<CArrayProjectionAttr>())
-    if (origAttr->getCounterpart() == reconstructed)
-      return true;
-
-  return false;
+  return orig == reconstructed ||
+         getDeclForCounterpartCArrayProjection(orig) == reconstructed;
 }
 
 /// Tries to reconstruct the provided \p D declaration using \c
