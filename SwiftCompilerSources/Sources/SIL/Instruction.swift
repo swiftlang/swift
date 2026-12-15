@@ -150,6 +150,10 @@ public class Instruction : CustomStringConvertible, Hashable {
     return bridged.isAllocatingStack()
   }
 
+  public final var isDeallocatingStack: Bool {
+    return bridged.isDeallocatingStack()
+  }
+
   public final var hasUnspecifiedSideEffects: Bool {
     return bridged.mayHaveSideEffects()
   }
