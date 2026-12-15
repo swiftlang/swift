@@ -1600,8 +1600,9 @@ RValue RValueEmitter::visitMetatypeConversionExpr(MetatypeConversionExpr *E,
 static bool elementConversionNeedsThunk(CanType fromType, CanType toType);
 static ManagedValue createValueConversionThunk(SILGenFunction &SGF,
                                                SILLocation loc,
-                                               CanType fromType,
-                                               CanType toType);
+                                               CanType fromType, CanType toType,
+                                               AbstractionPattern origFnType,
+                                               CanType substFnType);
 
 RValue SILGenFunction::emitCollectionConversion(
     SILLocation loc, CanType fromCollection, CanType toCollection,
@@ -1612,8 +1613,8 @@ RValue SILGenFunction::emitCollectionConversion(
   auto toArgs = toNominal.getGenericArgs();
 
   FuncDecl *fn = nullptr;
-  ManagedValue keyConversion;
-  ManagedValue valueConversion;
+  // The element conversions, if any, passed as closures to the intrinsic.
+  SmallVector<std::pair<CanType, CanType>, 2> conversions;
 
   bool isArray = fromCollection->isArray();
   bool isDictionary = fromCollection->isDictionary();
@@ -1626,8 +1627,7 @@ RValue SILGenFunction::emitCollectionConversion(
     if (isArray) {
       if (elementConversionNeedsThunk(fromArgs[0], toArgs[0])) {
         fn = SGM.getArrayWitnessCast(loc);
-        valueConversion =
-            createValueConversionThunk(*this, loc, fromArgs[0], toArgs[0]);
+        conversions.push_back({fromArgs[0], toArgs[0]});
       } else {
         fn = SGM.getArrayForceCast(loc);
       }
@@ -1635,18 +1635,15 @@ RValue SILGenFunction::emitCollectionConversion(
       if (elementConversionNeedsThunk(fromArgs[0], toArgs[0]) ||
           elementConversionNeedsThunk(fromArgs[1], toArgs[1])) {
         fn = SGM.getDictionaryWitnessCast(loc);
-        keyConversion =
-            createValueConversionThunk(*this, loc, fromArgs[0], toArgs[0]);
-        valueConversion =
-            createValueConversionThunk(*this, loc, fromArgs[1], toArgs[1]);
+        conversions.push_back({fromArgs[0], toArgs[0]});
+        conversions.push_back({fromArgs[1], toArgs[1]});
       } else {
         fn = SGM.getDictionaryUpCast(loc);
       }
     } else {
       if (elementConversionNeedsThunk(fromArgs[0], toArgs[0])) {
         fn = SGM.getSetWitnessCast(loc);
-        valueConversion =
-            createValueConversionThunk(*this, loc, fromArgs[0], toArgs[0]);
+        conversions.push_back({fromArgs[0], toArgs[0]});
       } else {
         fn = SGM.getSetUpCast(loc);
       }
@@ -1686,23 +1683,18 @@ RValue SILGenFunction::emitCollectionConversion(
 
   SmallVector<ManagedValue, 3> args = {mv};
   unsigned argIndex = 1;
-  for (ManagedValue thunk : {keyConversion, valueConversion}) {
-    if (!thunk)
-      continue;
-
+  for (auto [fromType, toType] : conversions) {
     CanType origParamType = fn->getParameters()
                                 ->get(argIndex)
                                 ->getInterfaceType()
                                 ->getCanonicalType();
     CanType substParamType = origParamType.subst(subMap)->getCanonicalType();
 
-    // Reabstract the thunk to the stdlib function's expected abstraction
-    // pattern.
     AbstractionPattern origParam(
         fn->getGenericSignature().getCanonicalSignature(), origParamType);
 
-    auto value = emitSubstToOrigValue(loc, thunk, origParam, substParamType);
-    args.push_back(value);
+    args.push_back(createValueConversionThunk(*this, loc, fromType, toType,
+                                              origParam, substParamType));
     argIndex++;
   }
 
@@ -1760,16 +1752,29 @@ static ManagedValue convertFunctionRepresentation(
     CanAnyFunctionType sourceFormalTy, CanAnyFunctionType resultFormalTy);
 
 /// Build the body of a value conversion thunk that converts a value of
-/// fromType to toType using emitTransformedValue.
+/// fromType to toType using emitTransformedValue. The thunk's parameter and
+/// result are abstracted according to origFromType and origToType.
 static void buildValueConversionThunkBody(SILGenFunction &SGF, SILLocation loc,
-                                          CanType fromType, CanType toType) {
+                                          AbstractionPattern origFromType,
+                                          CanType fromType,
+                                          AbstractionPattern origToType,
+                                          CanType toType) {
   FullExpr scope(SGF.Cleanups, CleanupLocation(loc));
 
   SmallVector<ManagedValue, 1> params;
   SmallVector<ManagedValue, 1> indirectResults;
   SGF.collectThunkParams(loc, params, &indirectResults);
 
-  ManagedValue input = params[0];
+  // The transformation may consume its input.
+  ManagedValue input = params[0].ensurePlusOne(SGF, loc);
+
+  std::optional<TemporaryInitialization> resultInit;
+  SGFContext resultCtx;
+  if (!indirectResults.empty()) {
+    resultInit.emplace(indirectResults[0].getLValueAddress(),
+                       CleanupHandle::invalid());
+    resultCtx = SGFContext(&*resultInit);
+  }
 
   ManagedValue output;
   auto fromFnType = dyn_cast<AnyFunctionType>(fromType);
@@ -1779,6 +1784,7 @@ static void buildValueConversionThunkBody(SILGenFunction &SGF, SILLocation loc,
       fromFnType->getRepresentation() != toFnType->getRepresentation()) {
     // Cross-representation function conversion: decompose into signature
     // change + representation bridge, mirroring visitFunctionConversionExpr.
+    input = SGF.emitOrigToSubstValue(loc, input, origFromType, fromType);
     switch (fromFnType->getRepresentation()) {
     case AnyFunctionType::Representation::Swift:
     case AnyFunctionType::Representation::Thin: {
@@ -1806,12 +1812,17 @@ static void buildValueConversionThunkBody(SILGenFunction &SGF, SILLocation loc,
       break;
     }
     }
+    output = SGF.emitSubstToOrigValue(loc, output, origToType, toType,
+                                      resultCtx);
   } else {
-    output = SGF.emitTransformedValue(loc, input, fromType, toType);
+    output = SGF.emitTransformedValue(
+        loc, input, origFromType, fromType, origToType, toType,
+        SGF.getLoweredType(origToType, toType), resultCtx);
   }
 
   if (!indirectResults.empty()) {
-    output.forwardInto(SGF, loc, indirectResults[0].getLValueAddress());
+    if (!output.isInContext())
+      output.forwardInto(SGF, loc, indirectResults[0].getLValueAddress());
     scope.pop();
     SGF.B.createReturn(loc, SGF.emitEmptyTuple(loc));
   } else {
@@ -1821,34 +1832,28 @@ static void buildValueConversionThunkBody(SILGenFunction &SGF, SILLocation loc,
   }
 }
 
-/// Create a SIL thunk that converts a value of fromType to toType and
-/// return a ManagedValue for a thick function reference to it.
+/// Create a SIL thunk that converts a value of fromType to toType, and return
+/// a reference to it as a value of the lowered type of substFnType at the
+/// abstraction pattern origFnType.
 static ManagedValue createValueConversionThunk(SILGenFunction &SGF,
                                                SILLocation loc,
-                                               CanType fromType,
-                                               CanType toType) {
+                                               CanType fromType, CanType toType,
+                                               AbstractionPattern origFnType,
+                                               CanType substFnType) {
   auto &SGM = SGF.SGM;
   auto &ctx = SGF.getASTContext();
 
-  auto loweredFromTy = SGF.getLoweredType(fromType);
-  auto loweredToTy = SGF.getLoweredType(toType);
-
-  // Build parameter info. Use owned convention because the thunk body
-  // may consume the input (e.g., when creating a function conversion thunk).
-  auto paramConvention = loweredFromTy.isAddressOnly(SGF.F)
-                             ? ParameterConvention::Indirect_In
-                             : ParameterConvention::Direct_Owned;
-  SILParameterInfo param(loweredFromTy.getASTType(), paramConvention);
-
-  // Build result info.
-  SmallVector<SILResultInfo, 1> results;
-  auto resultConvention = loweredToTy.isAddressOnly(SGF.F)
-                              ? ResultConvention::Indirect
-                              : ResultConvention::Owned;
-  results.push_back({loweredToTy.getASTType(), resultConvention});
-
-  // Build the thin noescape function type for the thunk.
-  auto extInfo = SILFunctionType::ExtInfo::getThin();
+  auto expectedTy = SGF.getLoweredType(origFnType, substFnType);
+  auto expectedFnTy = expectedTy.castTo<SILFunctionType>();
+  // The thunk may be shared with, or serialized for, other contexts.
+  auto loweredFnTy = SGM.Types
+                         .getLoweredType(origFnType, substFnType,
+                                         TypeExpansionContext::minimal())
+                         .castTo<SILFunctionType>()
+                         ->getUnsubstitutedType(SGM.M);
+  assert(loweredFnTy->getNumParameters() == 1 &&
+         loweredFnTy->getNumResults() == 1 && !loweredFnTy->hasErrorResult() &&
+         "unexpected collection conversion closure type");
 
   // Handle generic signature if types involve archetypes.
   CanGenericSignature genericSig;
@@ -1856,6 +1861,8 @@ static ManagedValue createValueConversionThunk(SILGenFunction &SGF,
   SubstitutionMap interfaceSubs;
   CanType manglingFromType = fromType;
   CanType manglingToType = toType;
+  SILParameterInfo param = loweredFnTy->getParameters()[0];
+  SILResultInfo result = loweredFnTy->getResults()[0];
 
   bool hasArchetypes = fromType->hasArchetype() || toType->hasArchetype();
   if (hasArchetypes) {
@@ -1896,36 +1903,14 @@ static ManagedValue createValueConversionThunk(SILGenFunction &SGF,
     };
     manglingFromType = mapToInterface(fromType);
     manglingToType = mapToInterface(toType);
-
-    auto interfaceFromTy = SGF.getLoweredType(
-        AbstractionPattern(genericSig, manglingFromType), fromType);
-    auto interfaceToTy = SGF.getLoweredType(
-        AbstractionPattern(genericSig, manglingToType), toType);
-
-    auto interfaceFromLowered =
-        SGF.SGM.Types
-            .getLoweredType(AbstractionPattern(genericSig, manglingFromType),
-                            manglingFromType, TypeExpansionContext::minimal())
-            .getASTType();
-    auto interfaceToLowered =
-        SGF.SGM.Types
-            .getLoweredType(AbstractionPattern(genericSig, manglingToType),
-                            manglingToType, TypeExpansionContext::minimal())
-            .getASTType();
-
-    param = {interfaceFromLowered, interfaceFromTy.isAddressOnly(SGF.F)
-                                       ? ParameterConvention::Indirect_In
-                                       : ParameterConvention::Direct_Owned};
-    auto resConv = interfaceToTy.isAddressOnly(SGF.F)
-                       ? ResultConvention::Indirect
-                       : ResultConvention::Owned;
-    results.clear();
-    results.push_back({interfaceToLowered, resConv});
+    param = param.getWithInterfaceType(mapToInterface(param.getInterfaceType()));
+    result =
+        result.getWithInterfaceType(mapToInterface(result.getInterfaceType()));
   }
 
   auto thunkType = SILFunctionType::get(
-      genericSig, extInfo, SILCoroutineKind::None,
-      ParameterConvention::Direct_Unowned, {param}, /*yields*/ {}, results,
+      genericSig, SILFunctionType::ExtInfo::getThin(), SILCoroutineKind::None,
+      ParameterConvention::Direct_Unowned, {param}, /*yields*/ {}, {result},
       /*errorResult*/ std::nullopt, SubstitutionMap(), SubstitutionMap(), ctx);
 
   SILFunction *thunk = SGM.getOrCreateConversionThunk(
@@ -1950,34 +1935,36 @@ static ManagedValue createValueConversionThunk(SILGenFunction &SGF,
 
     SILGenFunction thunkSGF(SGM, *thunk, SGF.FunctionDC);
     auto thunkLoc = RegularLocation::getAutoGeneratedLocation();
-    buildValueConversionThunkBody(thunkSGF, thunkLoc, thunkFromType,
-                                  thunkToType);
+    buildValueConversionThunkBody(
+        thunkSGF, thunkLoc, origFnType.getFunctionParamType(0),
+        thunkFromType, origFnType.getFunctionResultType(), thunkToType);
     SGM.emitLazyConformancesForFunction(thunk);
   }
 
-  // Create a reference to the thunk.
+  // Form an escaping thick reference to the thunk; generic thunks capture
+  // their type metadata via partial_apply.
   auto thunkRef = SGF.B.createFunctionRef(loc, thunk);
-
+  ManagedValue thickRef;
   if (hasArchetypes) {
-    // For generic thunks, partial_apply to capture type metadata.
-    return SGF.B.createPartialApply(loc, thunkRef, interfaceSubs,
-                                    ArrayRef<ManagedValue>{},
-                                    ParameterConvention::Direct_Guaranteed);
+    thickRef = SGF.B.createPartialApply(loc, thunkRef, interfaceSubs,
+                                        ArrayRef<ManagedValue>{},
+                                        ParameterConvention::Direct_Guaranteed);
+  } else {
+    auto thunkRefType = thunkRef->getType().castTo<SILFunctionType>();
+    auto thickType = thunkRefType->getWithExtInfo(
+        thunkRefType->getExtInfo().withRepresentation(
+            SILFunctionTypeRepresentation::Thick));
+    thickRef = SGF.emitManagedRValueWithCleanup(SGF.B.createThinToThickFunction(
+        loc, thunkRef, SILType::getPrimitiveObjectType(thickType)));
   }
 
-  // For non-generic thunks, thin_to_thick_function to get a thick escaping
-  // function, then convert_escape_to_noescape.
-  auto escapingThickType =
-      thunkType->getWithExtInfo(thunkType->getExtInfo().withRepresentation(
-          SILFunctionTypeRepresentation::Thick));
-  auto thickRef = SGF.B.createThinToThickFunction(
-      loc, thunkRef, SILType::getPrimitiveObjectType(escapingThickType));
-  auto escapingMV = SGF.emitManagedRValueWithCleanup(thickRef);
-
-  auto noescapeType = escapingThickType->getWithExtInfo(
-      escapingThickType->getExtInfo().withNoEscape());
-  return SGF.B.createConvertEscapeToNoEscape(
-      loc, escapingMV, SILType::getPrimitiveObjectType(noescapeType));
+  auto escapingTy = SILType::getPrimitiveObjectType(expectedFnTy->getWithExtInfo(
+      expectedFnTy->getExtInfo().withNoEscape(false)));
+  if (thickRef.getType() != escapingTy)
+    thickRef = SGF.B.createConvertFunction(loc, thickRef, escapingTy);
+  if (escapingTy == expectedTy)
+    return thickRef;
+  return SGF.B.createConvertEscapeToNoEscape(loc, thickRef, expectedTy);
 }
 
 RValue RValueEmitter::visitCollectionUpcastConversionExpr(
