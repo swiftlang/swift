@@ -1557,8 +1557,10 @@ public:
 
   AvailabilityRange getAvailabilityForLinkage() const;
 
-  /// Whether this declaration or one of its outer contexts has the
-  /// @_weakLinked attribute.
+  /// Whether this declaration or one of its outer contexts must be weak linked
+  /// regardless of the deployment target. This is the case if it has the
+  /// @_weakLinked attribute, if it is unavailable, or if it is introduced in a
+  /// dynamic custom availability domain.
   bool isAlwaysWeakImported() const;
 
   /// Whether this declaration is weak-imported from the given module,
