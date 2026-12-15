@@ -450,8 +450,8 @@ private:
 
 public:
   /// Returns the domain named `name` in `mod`. If `versioned` is true, the
-  /// domain must be `Dynamic` and the version of the domain that code runs with
-  /// is queried at runtime by calling the C function named `predicateSymbol`.
+  /// domain must be `Dynamic`. A `Dynamic` domain may be queried at runtime by
+  /// calling the C function named `predicateSymbol`.
   static const CustomAvailabilityDomain *
   get(StringRef name, Kind kind, ModuleDecl *mod, ValueDecl *decl,
       FuncDecl *predicateFunc, const ASTContext &ctx, bool versioned = false,
@@ -475,7 +475,9 @@ public:
   /// determine whether the domain is available, or an empty identifier if
   /// there isn't one. For a versioned domain, the function takes the major,
   /// minor, and patch components of a version as arguments and returns a
-  /// nonzero `int` if the domain is available at that version.
+  /// nonzero `int` if the domain is available at that version. Otherwise, the
+  /// function takes no arguments and returns a nonzero `int` if the domain is
+  /// available.
   Identifier getPredicateSymbol() const { return predicateSymbol; }
 
   /// Uniquing for `ASTContext`.

@@ -1,4 +1,4 @@
-// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values -module-name Test %s -verify -enable-experimental-feature CustomAvailability -define-enabled-availability-domain EnabledDomain -define-always-enabled-availability-domain AlwaysEnabledDomain -define-disabled-availability-domain DisabledDomain -define-dynamic-availability-domain DynamicDomain -define-dynamic-versioned-availability-domain VersionedDomain=versioned_domain_is_available
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values -module-name Test %s -verify -enable-experimental-feature CustomAvailability -define-enabled-availability-domain EnabledDomain -define-always-enabled-availability-domain AlwaysEnabledDomain -define-disabled-availability-domain DisabledDomain -define-dynamic-availability-domain DynamicDomain -define-dynamic-versioned-availability-domain VersionedDomain=versioned_domain_is_available -define-dynamic-availability-domain DynamicDomainWithPredicate=dynamic_domain_is_available
 // RUN: %target-swift-emit-silgen -module-name Test %s -verify \
 // RUN:   -enable-experimental-feature CustomAvailability \
 // RUN:   -define-enabled-availability-domain EnabledDomain \
@@ -6,6 +6,7 @@
 // RUN:   -define-disabled-availability-domain DisabledDomain \
 // RUN:   -define-dynamic-availability-domain DynamicDomain \
 // RUN:   -define-dynamic-versioned-availability-domain VersionedDomain=versioned_domain_is_available \
+// RUN:   -define-dynamic-availability-domain DynamicDomainWithPredicate=dynamic_domain_is_available \
 // RUN:   | %FileCheck %s
 
 // REQUIRES: swift_feature_CustomAvailability
@@ -38,6 +39,12 @@ public func unavailableInDynamicDomain() { }
 public func availableInVersionedDomain2() { }
 
 public func unrestrictedInVersionedDomain() { }
+
+@available(DynamicDomainWithPredicate)
+public func availableInDynamicDomainWithPredicate() { }
+
+@available(DynamicDomainWithPredicate, unavailable)
+public func unavailableInDynamicDomainWithPredicate() { }
 
 // CHECK-LABEL: sil{{.*}}$s4Test28testIfAvailableEnabledDomainyyF : $@convention(thin) () -> ()
 public func testIfAvailableEnabledDomain() {
@@ -770,3 +777,53 @@ public func testInlinableIfAvailableVersionedDomain() {
   }
 }
 // CHECK: end sil function '$s4Test39testInlinableIfAvailableVersionedDomainyyF'
+
+// CHECK-LABEL: sil{{.*}}$s4Test41testIfAvailableDynamicDomainWithPredicateyyF : $@convention(thin) () -> ()
+public func testIfAvailableDynamicDomainWithPredicate() {
+  // CHECK: bb0:
+  // CHECK:   [[FN:%.*]] = function_ref @dynamic_domain_is_available : $@convention(c) () -> Int32
+  // CHECK:   [[RESULT:%.*]] = apply [[FN]]() : $@convention(c) () -> Int32
+  // CHECK:   [[VALUE:%.*]] = struct_extract [[RESULT]], #Int32._value
+  // CHECK:   [[ZERO:%.*]] = integer_literal $Builtin.Int32, 0
+  // CHECK:   [[PRED:%.*]] = builtin "cmp_ne_Int32"([[VALUE]], [[ZERO]]) : $Builtin.Int1
+  // CHECK:   cond_br [[PRED]], [[TRUE_BB:bb[0-9]+]], [[FALSE_BB:bb[0-9]+]]
+
+  // CHECK: [[TRUE_BB]]:
+  // CHECK:   function_ref @$s4Test37availableInDynamicDomainWithPredicateyyF
+
+  // CHECK: [[FALSE_BB]]:
+  // CHECK:   function_ref @$s4Test39unavailableInDynamicDomainWithPredicateyyF
+  if #available(DynamicDomainWithPredicate) {
+    availableInDynamicDomainWithPredicate()
+  } else {
+    unavailableInDynamicDomainWithPredicate()
+  }
+}
+// CHECK: end sil function '$s4Test41testIfAvailableDynamicDomainWithPredicateyyF'
+
+// CHECK: sil @dynamic_domain_is_available : $@convention(c) () -> Int32{{$}}
+
+// CHECK-LABEL: sil{{.*}}$s4Test43testIfUnavailableDynamicDomainWithPredicateyyF : $@convention(thin) () -> ()
+public func testIfUnavailableDynamicDomainWithPredicate() {
+  // CHECK: bb0:
+  // CHECK:   [[FN:%.*]] = function_ref @dynamic_domain_is_available : $@convention(c) () -> Int32
+  // CHECK:   [[RESULT:%.*]] = apply [[FN]]() : $@convention(c) () -> Int32
+  // CHECK:   [[VALUE:%.*]] = struct_extract [[RESULT]], #Int32._value
+  // CHECK:   [[ZERO:%.*]] = integer_literal $Builtin.Int32, 0
+  // CHECK:   [[PRED:%.*]] = builtin "cmp_ne_Int32"([[VALUE]], [[ZERO]]) : $Builtin.Int1
+  // CHECK:   [[ONE:%.*]] = integer_literal $Builtin.Int1, -1
+  // CHECK:   [[INVERTED:%.*]] = builtin "xor_Int1"([[PRED]], [[ONE]]) : $Builtin.Int1
+  // CHECK:   cond_br [[INVERTED]], [[TRUE_BB:bb[0-9]+]], [[FALSE_BB:bb[0-9]+]]
+
+  // CHECK: [[TRUE_BB]]:
+  // CHECK:   function_ref @$s4Test39unavailableInDynamicDomainWithPredicateyyF
+
+  // CHECK: [[FALSE_BB]]:
+  // CHECK:   function_ref @$s4Test37availableInDynamicDomainWithPredicateyyF
+  if #unavailable(DynamicDomainWithPredicate) {
+    unavailableInDynamicDomainWithPredicate()
+  } else {
+    availableInDynamicDomainWithPredicate()
+  }
+}
+// CHECK: end sil function '$s4Test43testIfUnavailableDynamicDomainWithPredicateyyF'

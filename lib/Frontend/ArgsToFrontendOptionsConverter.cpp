@@ -618,6 +618,9 @@ bool ArgsToFrontendOptionsConverter::computeAvailabilityDomains() {
 
   bool hadError = false;
   llvm::SmallSet<std::string, 4> seenDomains;
+  // The predicates of versioned and unversioned domains have different
+  // signatures, so a predicate can't be shared between them.
+  llvm::StringMap<const Arg *> predicateArgs;
 
   for (const Arg *A : Args.filtered_reverse(
            OPT_define_enabled_availability_domain,
@@ -626,19 +629,22 @@ bool ArgsToFrontendOptionsConverter::computeAvailabilityDomains() {
            OPT_define_dynamic_availability_domain,
            OPT_define_dynamic_versioned_availability_domain)) {
     auto &option = A->getOption();
+    bool isDynamic = option.matches(OPT_define_dynamic_availability_domain);
     bool isVersioned =
         option.matches(OPT_define_dynamic_versioned_availability_domain);
 
-    // Versioned domains are specified as `<domain>=<predicate>`.
+    // Versioned domains are specified as `<domain>=<predicate>`. Dynamic
+    // domains may optionally specify a predicate the same way.
     StringRef domain = A->getValue();
     StringRef predicate;
-    if (isVersioned)
+    bool hasPredicate = isVersioned || (isDynamic && domain.contains('='));
+    if (hasPredicate)
       std::tie(domain, predicate) = domain.split('=');
 
     // Diagnose every malformed value, including values that are overridden by
     // a later definition of the same domain.
     if (!Lexer::isIdentifier(domain) ||
-        (isVersioned && !Lexer::isIdentifier(predicate))) {
+        (hasPredicate && !Lexer::isIdentifier(predicate))) {
       Diags.diagnose(SourceLoc(), diag::error_invalid_arg_value,
                      A->getAsString(Args), A->getValue());
       hadError = true;
@@ -648,17 +654,27 @@ bool ArgsToFrontendOptionsConverter::computeAvailabilityDomains() {
     if (!seenDomains.insert(domain.str()).second)
       continue;
 
+    if (!predicate.empty()) {
+      auto [iter, inserted] = predicateArgs.insert({predicate, A});
+      if (!inserted && iter->second->getOption().matches(
+                           OPT_define_dynamic_versioned_availability_domain) !=
+                           isVersioned) {
+        Diags.diagnose(SourceLoc(), diag::error_invalid_arg_combination,
+                       A->getAsString(Args), iter->second->getAsString(Args));
+        hadError = true;
+        continue;
+      }
+    }
+
     if (option.matches(OPT_define_enabled_availability_domain))
       Opts.AvailabilityDomains.EnabledDomains.emplace_back(domain);
     if (option.matches(OPT_define_always_enabled_availability_domain))
       Opts.AvailabilityDomains.AlwaysEnabledDomains.emplace_back(domain);
     else if (option.matches(OPT_define_disabled_availability_domain))
       Opts.AvailabilityDomains.DisabledDomains.emplace_back(domain);
-    else if (option.matches(OPT_define_dynamic_availability_domain))
-      Opts.AvailabilityDomains.DynamicDomains.emplace_back(domain);
-    else if (isVersioned)
-      Opts.AvailabilityDomains.DynamicVersionedDomains.push_back(
-          {domain.str(), predicate.str()});
+    else if (isDynamic || isVersioned)
+      Opts.AvailabilityDomains.DynamicDomains.push_back(
+          {domain.str(), predicate.str(), isVersioned});
   }
 
   return hadError;

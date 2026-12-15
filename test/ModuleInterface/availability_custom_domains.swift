@@ -5,6 +5,7 @@
 // RUN:   -I %S/../Inputs/custom-modules/availability-domains \
 // RUN:   -enable-experimental-feature CustomAvailability \
 // RUN:   -define-dynamic-versioned-availability-domain VersionedDomain=versioned_domain_is_available \
+// RUN:   -define-dynamic-availability-domain DynamicDomainWithPredicate=dynamic_domain_is_available \
 // RUN:   -module-name Test
 
 // RUN: %target-swift-typecheck-module-from-interface(%t/Test.swiftinterface) \
@@ -19,6 +20,7 @@ import Oceans // re-exports Rivers
 
 // CHECK:      swift-module-flags-ignorable:
 // CHECK-SAME: -define-dynamic-versioned-availability-domain VersionedDomain=versioned_domain_is_available
+// CHECK-SAME: -define-dynamic-availability-domain DynamicDomainWithPredicate=dynamic_domain_is_available
 
 // CHECK-NOT:  $CustomAvailability
 
@@ -42,6 +44,16 @@ public func deprecatedInVersionedDomain() { }
 @inlinable
 public func inlinableQueryInVersionedDomain() -> Bool {
   if #available(VersionedDomain 3.0) {
+    return true
+  }
+  return false
+}
+
+// CHECK:      @inlinable public func inlinableQueryInDynamicDomainWithPredicate() -> Swift::Bool {
+// CHECK-NEXT:   if #available(DynamicDomainWithPredicate) {
+@inlinable
+public func inlinableQueryInDynamicDomainWithPredicate() -> Bool {
+  if #available(DynamicDomainWithPredicate) {
     return true
   }
   return false

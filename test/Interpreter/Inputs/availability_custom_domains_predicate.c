@@ -13,3 +13,18 @@ int versioned_domain_is_available(unsigned major, unsigned minor,
     return minor < 1;
   return patch == 0;
 }
+
+// The predicates of dynamic custom availability domains. They log each query
+// that they answer.
+int enabled_domain_is_available(void) {
+  printf("query EnabledAtRuntime\n");
+  fflush(stdout);
+  // Any nonzero value means that the domain is available.
+  return 2;
+}
+
+int disabled_domain_is_available(void) {
+  printf("query DisabledAtRuntime\n");
+  fflush(stdout);
+  return 0;
+}

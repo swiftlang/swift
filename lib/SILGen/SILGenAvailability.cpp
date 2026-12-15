@@ -32,12 +32,15 @@ static void emitIntegerLiterals(SILLocation loc, SILGenBuilder &B,
   }
 }
 
-/// Returns the declaration of the C function named `name` that queries the
-/// availability of a versioned custom domain. The function has the signature
-/// `int name(unsigned major, unsigned minor, unsigned patch)`.
-static SILFunction *getVersionedCustomDomainPredicate(SILGenModule &SGM,
-                                                      SILLocation loc,
-                                                      StringRef name) {
+/// Returns the declaration of the C function that queries the availability of
+/// `domain`, a custom domain that was defined on the command line. For a
+/// versioned domain, the function has the signature
+/// `int predicate(unsigned major, unsigned minor, unsigned patch)`. Otherwise,
+/// it has the signature `int predicate(void)`.
+static SILFunction *
+getCustomDomainPredicate(SILGenModule &SGM, SILLocation loc,
+                         const CustomAvailabilityDomain *domain) {
+  auto name = domain->getPredicateSymbol().str();
   if (auto *fn = SGM.M.lookUpFunction(name))
     return fn;
 
@@ -46,9 +49,10 @@ static SILFunction *getVersionedCustomDomainPredicate(SILGenModule &SGM,
   auto int32Type = ctx.getInt32Type();
   ASSERT(uint32Type && int32Type);
 
-  SILParameterInfo versionParam(uint32Type->getCanonicalType(),
-                                ParameterConvention::Direct_Unowned);
-  SILParameterInfo params[] = {versionParam, versionParam, versionParam};
+  llvm::SmallVector<SILParameterInfo, 3> params;
+  if (domain->isVersioned())
+    params.assign(3, SILParameterInfo(uint32Type->getCanonicalType(),
+                                      ParameterConvention::Direct_Unowned));
   SILResultInfo result(int32Type->getCanonicalType(),
                        ResultConvention::Unowned);
 
@@ -70,15 +74,14 @@ static SILFunction *getVersionedCustomDomainPredicate(SILGenModule &SGM,
       IsNotSerialized, IsNotDynamic, IsNotDistributed, IsNotRuntimeAccessible);
 }
 
-/// Emits a call to the predicate of a versioned custom domain that was defined
-/// with `-define-dynamic-versioned-availability-domain`, passing `rawArgs` as
-/// the components of the queried version. Returns the `Builtin.Int1` result.
+/// Emits a call to the predicate of `domain`, a custom domain that was defined
+/// on the command line, passing `rawArgs` as the components of the queried
+/// version, if any. Returns the `Builtin.Int1` result.
 static SILValue
-emitVersionedCustomDomainPredicateCall(SILGenFunction &SGF, SILLocation loc,
-                                       const CustomAvailabilityDomain *domain,
-                                       ArrayRef<unsigned> rawArgs) {
-  auto *predicate = getVersionedCustomDomainPredicate(
-      SGF.SGM, loc, domain->getPredicateSymbol().str());
+emitCustomDomainPredicateCall(SILGenFunction &SGF, SILLocation loc,
+                              const CustomAvailabilityDomain *domain,
+                              ArrayRef<unsigned> rawArgs) {
+  auto *predicate = getCustomDomainPredicate(SGF.SGM, loc, domain);
 
   auto fnConv = predicate->getConventions();
   ASSERT(rawArgs.size() == fnConv.getNumSILArguments());
@@ -139,12 +142,10 @@ static SILValue emitAvailabilityCheck(SILGenFunction &SGF, SILLocation loc,
   if (auto queryDecl = query.getDynamicQueryDeclAndArguments(rawArgs, ctx)) {
     result = emitQueryDeclCall(SGF, loc, queryDecl, rawArgs);
   } else if (auto *customDomain = query.getDomain().getCustomDomain();
-             customDomain && customDomain->isVersioned() &&
-             !customDomain->getPredicateSymbol().empty()) {
-    // Versioned custom domains that are defined on the command line are
-    // queried by calling the C function that was named in the definition.
-    result =
-        emitVersionedCustomDomainPredicateCall(SGF, loc, customDomain, rawArgs);
+             customDomain && !customDomain->getPredicateSymbol().empty()) {
+    // Custom domains that are defined on the command line are queried by
+    // calling the C function that was named in the definition.
+    result = emitCustomDomainPredicateCall(SGF, loc, customDomain, rawArgs);
   } else {
     // FIXME: [availability] Once dynamic custom domains have decls,
     // DEBUG_ASSERT.

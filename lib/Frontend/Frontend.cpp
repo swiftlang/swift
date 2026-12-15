@@ -1631,12 +1631,9 @@ static void configureAvailabilityDomains(const ASTContext &ctx,
                           CustomAvailabilityDomain::Kind::AlwaysEnabled);
   for (auto disabled : opts.AvailabilityDomains.DisabledDomains)
     createAndInsertDomain(disabled, CustomAvailabilityDomain::Kind::Disabled);
-  for (auto dynamic : opts.AvailabilityDomains.DynamicDomains)
-    createAndInsertDomain(dynamic, CustomAvailabilityDomain::Kind::Dynamic);
-  for (auto &versioned : opts.AvailabilityDomains.DynamicVersionedDomains)
-    createAndInsertDomain(versioned.Name,
-                          CustomAvailabilityDomain::Kind::Dynamic,
-                          /*versioned=*/true, versioned.PredicateSymbol);
+  for (auto &dynamic : opts.AvailabilityDomains.DynamicDomains)
+    createAndInsertDomain(dynamic.Name, CustomAvailabilityDomain::Kind::Dynamic,
+                          dynamic.IsVersioned, dynamic.PredicateSymbol);
 
   // If we didn't see the UnicodeNormalization availability domain, set it
   // appropriately.

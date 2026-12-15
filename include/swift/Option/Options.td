@@ -660,10 +660,16 @@ def define_disabled_availability_domain : Separate<["-"], "define-disabled-avail
     HelpText<"Defines a custom availability domain that is unavailable at compile time">,
     MetaVarName<"<domain>">;
 
-def define_dynamic_availability_domain : Separate<["-"], "define-dynamic-availability-domain">,
-    Flags<[HelpHidden, FrontendOption, NoInteractiveOption, ModuleInterfaceOptionIgnorable]>,
-    HelpText<"Defines a custom availability domain that can be enabled or disabled at runtime">,
-    MetaVarName<"<domain>">;
+def define_dynamic_availability_domain
+    : Separate<["-"], "define-dynamic-availability-domain">,
+      Flags<[HelpHidden, FrontendOption, NoInteractiveOption,
+             ModuleInterfaceOptionIgnorable]>,
+      HelpText<
+          "Defines a custom availability domain that can be enabled or "
+          "disabled at runtime, "
+          "optionally determined by calling a C function with the signature "
+          "'int predicate(void)'">,
+      MetaVarName<"<domain>[=<predicate>]">;
 
 def define_dynamic_versioned_availability_domain
     : Separate<["-"], "define-dynamic-versioned-availability-domain">,

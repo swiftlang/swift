@@ -4,6 +4,7 @@
 // RUN:   -define-always-enabled-availability-domain AlwaysEnabledDomain \
 // RUN:   -define-disabled-availability-domain DisabledDomain \
 // RUN:   -define-dynamic-versioned-availability-domain VersionedDomain=versioned_domain_is_available \
+// RUN:   -define-dynamic-availability-domain DynamicDomainWithPredicate=dynamic_domain_is_available \
 // RUN:   -Onone | %FileCheck %s
 
 // RUN: %target-swift-emit-irgen -module-name Test %s -verify \
@@ -12,6 +13,7 @@
 // RUN:   -define-always-enabled-availability-domain AlwaysEnabledDomain \
 // RUN:   -define-disabled-availability-domain DisabledDomain \
 // RUN:   -define-dynamic-versioned-availability-domain VersionedDomain=versioned_domain_is_available \
+// RUN:   -define-dynamic-availability-domain DynamicDomainWithPredicate=dynamic_domain_is_available \
 // RUN:   -O | %FileCheck %s
 
 // REQUIRES: swift_feature_CustomAvailability
@@ -115,6 +117,24 @@ public func ifAvailableVersionedDomain() {
 // CHECK: ret void
 public func ifUnavailableVersionedDomain() {
   if #unavailable(VersionedDomain 3.0) {
+    always()
+  } else {
+    never()
+  }
+}
+
+// The predicate of an unversioned dynamic domain is a C function that takes no
+// arguments.
+
+// CHECK-LABEL: define {{.*}}swiftcc void @"$s4Test37ifAvailableDynamicDomainWithPredicateyyF"()
+// CHECK: [[RESULT:%.*]] = {{(tail )?}}call {{(signext )?}}i32 @dynamic_domain_is_available()
+// CHECK: [[COND:%.*]] = icmp {{ne|eq}} i32 [[RESULT]], 0
+// CHECK: br i1 [[COND]]
+// CHECK-DAG: call swiftcc void @always()
+// CHECK-DAG: call swiftcc void @never()
+// CHECK: ret void
+public func ifAvailableDynamicDomainWithPredicate() {
+  if #available(DynamicDomainWithPredicate) {
     always()
   } else {
     never()
