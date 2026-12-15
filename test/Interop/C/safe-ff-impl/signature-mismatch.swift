@@ -5,7 +5,7 @@
 // RUN: split-file --leading-lines %s %t
 
 // The expected notes point at the C declarations, so test.h is verified too,
-// including the SafeFFCall wrappers of the C functions.
+// including the expansions of the SafeFFCall overloads of the C functions.
 // RUN: %target-verify-safe-ff-impl %t/test.swift -import-bridging-header %t/test.h -verify-additional-file %t/test.h -enable-experimental-feature SafeForeignFunctionImpl
 
 // Checks the errors for `@c @implementation` functions with safe parameter
