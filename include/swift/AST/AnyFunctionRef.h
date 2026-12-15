@@ -230,10 +230,10 @@ public:
 #pragma warning(disable: 4996)
 #endif
   SWIFT_DEBUG_DUMP {
-    if (auto afd = TheFunction.dyn_cast<AbstractFunctionDecl *>()) {
+    if (auto afd = dyn_cast<AbstractFunctionDecl *>(TheFunction)) {
       return afd->dump();
     }
-    if (auto ce = TheFunction.dyn_cast<AbstractClosureExpr *>()) {
+    if (auto ce = dyn_cast<AbstractClosureExpr *>(TheFunction)) {
       return ce->dump();
     }
     llvm_unreachable("unexpected AnyFunctionRef representation");

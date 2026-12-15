@@ -21,4 +21,5 @@ final class Player<Content> {
 func test(player: Player<Int>) {
   player.play() // expected-error {{failed to produce diagnostic for expression; please submit a bug report}}
   _ = player.nonexistentProperty // expected-error {{failed to produce diagnostic for expression; please submit a bug report}}
+  _ = player.nonexistentProperty < 2 // expected-error {{failed to produce diagnostic for expression; please submit a bug report}}
 }

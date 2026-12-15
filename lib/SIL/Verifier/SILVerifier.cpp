@@ -2102,7 +2102,7 @@ public:
     require(scope->getParentFunction() == &F,
             "debug scope belongs to a different function");
     checkDebugScope(scope->InlinedCallSite);
-    if (auto *parent = scope->Parent.dyn_cast<const SILDebugScope *>()) {
+    if (auto *parent = dyn_cast<const SILDebugScope *>(scope->Parent)) {
       require(parent->InlinedCallSite == scope->InlinedCallSite,
               "debug scope and its parent are inlined at different call sites");
       checkDebugScope(parent);

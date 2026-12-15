@@ -1424,3 +1424,18 @@ do {
       .reduce([:], { x, y in x.merging(y, uniquingKeysWith: +) })
       .mapValues { Set($0) }
 }
+
+// rdar://33204573 (The closure failed to infer the type of the parameter if it is passed in with inout)
+do {
+  func withInoutValue<T, Result>(_ value: inout T, _ execute: (inout T) -> Result) -> Result {}
+
+  struct InoutNamedPerson {
+    var name: String
+  }
+
+  var inoutNamedPerson = InoutNamedPerson(name: "a")
+
+  withInoutValue(&inoutNamedPerson) { (v) in
+    v.name = "1"
+  }
+}
