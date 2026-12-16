@@ -2292,6 +2292,8 @@ static ValueDecl *getObjCRequirementSibling(
   return nullptr;
 }
 
+static void checkWitnessExportability(NormalProtocolConformance *conformance);
+
 static void emitDelayedDiags(NormalProtocolConformance *conformance) {
   auto *dc = conformance->getDeclContext();
   auto diags = dc->getASTContext().takeDelayedConformanceDiags(conformance);
@@ -3001,6 +3003,7 @@ checkIndividualConformance(NormalProtocolConformance *conformance) {
     }
   }
 
+  checkWitnessExportability(conformance);
   diagnoseConformanceIsolationErrors(conformance);
 }
 
@@ -3696,6 +3699,139 @@ static void emitDeclaredHereIfNeeded(DiagnosticEngine &diags,
   if (mainDiagLoc == value->getLoc())
     return;
   diags.diagnose(value, diag::decl_declared_here, value);
+}
+
+/// Checks that the witnesses of \p conformance come from modules that are
+/// imported at least as visibly as the conformance itself. A conformance that
+/// is printed in a module interface must be satisfiable using only the imports
+/// that are printed alongside it. Otherwise, a different witness may be
+/// selected when the module is built from its interface, or the conformance may
+/// fail to type-check.
+static void checkWitnessExportability(NormalProtocolConformance *conformance) {
+  if (conformance->isInvalid())
+    return;
+
+  auto *dc = conformance->getDeclContext();
+  if (!dc->isInSwiftSourceFile())
+    return;
+
+  auto *nominal = dc->getSelfNominalTypeDecl();
+  if (!nominal)
+    return;
+
+  // Determine which module interfaces print the conformance.
+  auto *proto = conformance->getProtocol();
+  auto &ctx = dc->getASTContext();
+  auto [requiredAccessScope, mustBeUsableFromInline] =
+      evaluateOrDefault(ctx.evaluator, ConformanceAccessScopeRequest{dc, proto},
+                        std::make_pair(AccessScope::getPublic(), false));
+  AccessLevel requiredImportAccess;
+  if (requiredAccessScope.isPublic() || mustBeUsableFromInline)
+    requiredImportAccess = AccessLevel::Public;
+  else if (requiredAccessScope.isPackage())
+    requiredImportAccess = AccessLevel::Package;
+  else
+    return;
+
+  // If the conforming type or the protocol is hidden then the conformance
+  // is either omitted from the module interface or diagnosed elsewhere.
+  auto where = ExportContext::forConformance(dc, proto);
+  if (getDisallowedOriginKind(nominal, where) != DisallowedOriginKind::None ||
+      getDisallowedOriginKind(proto, where) != DisallowedOriginKind::None)
+    return;
+
+  // FIXME: Diagnose hidden witnesses of package conformances, which are
+  // printed in the package module interface.
+  bool shouldDiagnose = requiredImportAccess == AccessLevel::Public;
+
+  // SPI conformances are only printed in the private module interface.
+  bool isSPIConformance =
+      dc->getAsDecl()->isSPI() || nominal->isSPI() || proto->isSPI();
+
+  auto checkWitness = [&](ValueDecl *requirement, ValueDecl *witness) {
+    if (!witness || witness == requirement)
+      return;
+
+    auto *definingModule = witness->getModuleContextForImportAccess();
+    if (definingModule == dc->getParentModule())
+      return;
+
+    // Witnesses that are not accessible enough are diagnosed elsewhere.
+    bool isSetter = false;
+    if (checkWitnessAccess(dc, requirement, witness, &isSetter))
+      return;
+    if (mustBeUsableFromInline &&
+        !witness->getFormalAccessScope(dc, /*usableFromInlineAsPublic=*/true)
+             .isPublic())
+      return;
+
+    // Remember that the module defining the witness must be imported with
+    // the access level of the conformance.
+    recordRequiredImportAccessLevelForDecl(witness, dc, requiredImportAccess,
+                                           conformance->getLoc());
+
+    if (!shouldDiagnose)
+      return;
+
+    // Only diagnose witnesses that are hidden by the way their defining module
+    // is imported.
+    auto originKind = getDisallowedOriginKind(witness, where);
+    switch (originKind) {
+    case DisallowedOriginKind::ImplementationOnly:
+    case DisallowedOriginKind::NonPublicImport:
+    case DisallowedOriginKind::InternalBridgingHeaderImport:
+      break;
+    case DisallowedOriginKind::SPIImported:
+    case DisallowedOriginKind::SPIOnly:
+      // An SPI requirement is only visible in the private module interface,
+      // which also includes SPI.
+      if (requirement->isSPI())
+        return;
+      break;
+    case DisallowedOriginKind::SPILocal:
+    case DisallowedOriginKind::MissingImport:
+    case DisallowedOriginKind::FragileCxxAPI:
+    case DisallowedOriginKind::ImplementationOnlyMemoryLayout:
+    case DisallowedOriginKind::None:
+      return;
+    }
+
+    if (where.behaviorForReferenceToOrigin(witness, originKind) ==
+        DiagnosticBehavior::Ignore)
+      return;
+
+    ctx.Diags
+        .diagnose(conformance->getLoc(), diag::witness_from_hidden_module,
+                  witness, proto, isSPIConformance, definingModule->getName(),
+                  static_cast<unsigned>(originKind))
+        .warnUntilLanguageMode(LanguageMode::future);
+    witness->diagnose(diag::kind_declared_here, witness->getDescriptiveKind());
+    requirement->diagnose(diag::requirement_declared_here, requirement);
+
+    // If limited by an import, note which one.
+    if (originKind == DisallowedOriginKind::NonPublicImport) {
+      ImportAccessLevel import = witness->getImportAccessFrom(dc);
+      if (import.has_value())
+        ctx.Diags.diagnose(
+            import->importLoc, diag::decl_import_via_here, witness,
+            import->accessLevel, import->module.importedModule,
+            import->module.importedModule->isClangBridgingHeaderImportModule());
+    }
+  };
+
+  conformance->forEachTypeWitness(
+      [&](AssociatedTypeDecl *assocType, Type type, TypeDecl *typeDecl) {
+        if (typeDecl && !typeDecl->isImplicit())
+          checkWitness(assocType, typeDecl);
+        return false;
+      });
+
+  for (auto *requirement : proto->getProtocolRequirements()) {
+    if (isa<TypeDecl>(requirement))
+      continue;
+    if (auto witness = conformance->getWitnessUncached(requirement))
+      checkWitness(requirement, witness.getDecl());
+  }
 }
 
 /// Whether this declaration has the 'distributed' modifier on it.

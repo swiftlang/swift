@@ -130,6 +130,7 @@ GROUP(UselessAvailabilityCheck,none,"useless-availability-check")
 GROUP(UselessConditionalStatement,none,"useless-conditional-statement")
 GROUP(VariableNeverMutated,none,"variable-never-mutated")
 GROUP(WeakMutability,none,"weak-mutability")
+GROUP(WitnessFromHiddenImport,none,"witness-from-hidden-import")
 GROUP(OldSuppressedAssociatedTypes,none,"old-suppressed-associatedtypes")
 GROUP(StrictExhaustiveSwitches,DefaultIgnoreWarnings,"strict-exhaustive-switches")
 
