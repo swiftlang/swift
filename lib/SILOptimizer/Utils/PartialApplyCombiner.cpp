@@ -273,6 +273,10 @@ void PartialApplyCombiner::processSingleApply(FullApplySite paiAI,
                                             argList, bai->getApplyOptions());
     callbacks.replaceAllInstUsesPairwiseWith(bai, newBAI);
     newAI = newBAI;
+  } else if (auto *tbai = dyn_cast<TryBeginApplyInst>(paiAI)) {
+    newAI = builder.createTryBeginApply(paiAI.getLoc(), callee, subs, argList,
+                                        tbai->getNormalBB(), tbai->getErrorBB(),
+                                        tbai->getApplyOptions());
   } else {
     auto *apply = cast<ApplyInst>(paiAI);
     auto *newApply = builder.createApply(paiAI.getLoc(), callee, subs, argList,
@@ -287,10 +291,10 @@ void PartialApplyCombiner::processSingleApply(FullApplySite paiAI,
   // After the new apply, destroy the partial_apply if the old apply consumed
   // it, and deallocate the copies of consumed address arguments.
   //
-  // FIXME: The partial_apply of a begin_apply isn't destroyed
-  // (rdar://192326109).
+  // FIXME: The partial_apply of a begin_apply or try_begin_apply isn't
+  // destroyed (rdar://192326109).
   bool destroyClosure = !deletesClosure && !pai->hasCalleeGuaranteedContext() &&
-                        !isa<BeginApplyInst>(newAI);
+                        !isa<BeginApplyInst, TryBeginApplyInst>(newAI);
   if (!destroyClosure && argCopies.empty())
     return;
   newAI.insertAfterApplication([&](SILBuilder &builder) {

@@ -2352,6 +2352,7 @@ bool swift::memInstMustInitialize(Operand *memOper) {
     return cast<InitBorrowAddrInst>(memInst)->getDest() == address;
 
   case SILInstructionKind::BeginApplyInst:
+  case SILInstructionKind::TryBeginApplyInst:
   case SILInstructionKind::TryApplyInst:
   case SILInstructionKind::ApplyInst: {
     FullApplySite applySite(memInst);

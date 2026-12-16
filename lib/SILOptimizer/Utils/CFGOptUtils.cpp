@@ -420,6 +420,7 @@ bool isSafeNonExitTerminator(TermInst *ti) {
   case TermKind::AwaitAsyncContinuationInst:
     return false;
   case TermKind::TryApplyInst:
+  case TermKind::TryBeginApplyInst:
     return true;
   }
 

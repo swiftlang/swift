@@ -392,6 +392,11 @@ public:
     SGM.useConformancesFromSubstitutions(TAI, TAI->getSubstitutionMap());
   }
 
+  void visitTryBeginApplyInst(TryBeginApplyInst *TBAI) {
+    SGM.useConformancesFromObjectiveCType(TBAI, TBAI->getSubstCalleeType());
+    SGM.useConformancesFromSubstitutions(TBAI, TBAI->getSubstitutionMap());
+  }
+
   void visitTupleElementAddrInst(TupleElementAddrInst *TEAI) {
     SGM.useConformancesFromType(TEAI, TEAI->getOperand()->getType().getASTType());
   }
