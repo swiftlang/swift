@@ -19,6 +19,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+import AST
 import SIL
 import OptimizerBridging
 
@@ -79,6 +80,7 @@ public func registerOptimizerTests() {
     variableIntroducerTest,
     destroyBarrierTest,
     deadEndBlockTest,
+    diagnoseWarnUntilLanguageModeTest,
     escapeInfoTest,
     addressEscapeInfoTest,
     aliasingTest,
@@ -140,4 +142,33 @@ private func castToOpaquePointer(fromInvocation invocation: FunctionTestInvocati
 /// via the functionTestThunk.
 private func castToInvocation(fromOpaquePointer erasedInvocation: UnsafeMutableRawPointer) -> FunctionTestInvocation {
   return unsafeBitCast(erasedInvocation, to: FunctionTestInvocation.self)
+}
+
+/// Emits an error at the given instruction, limited to a warning until the
+/// given language mode, both directly and via a `Diagnostic` value.
+///
+/// Arguments:
+/// - instruction: the location to emit the diagnostics at
+/// - string: the language mode: a language mode name (e.g. "v6"), "future",
+///   or "none" for no limit
+let diagnoseWarnUntilLanguageModeTest = FunctionTest("diagnose_warn_until_language_mode") {
+  function, arguments, context in
+
+  let location = arguments.takeInstruction().location
+  let modeName = arguments.takeString()
+  let mode: BridgedLanguageMode
+  switch modeName.string {
+  case "v4": mode = .v4
+  case "v4_2": mode = .v4_2
+  case "v5": mode = .v5
+  case "v6": mode = .v6
+  case "future": mode = .future
+  case "none": mode = BridgedLanguageMode.none
+  default: fatalError("unknown language mode '\(modeName)'")
+  }
+
+  context.diagnosticEngine.diagnose(.bridged_error, "direct", at: location,
+                                    warnUntilLanguageMode: mode)
+  context.diagnosticEngine.diagnose(Diagnostic(.bridged_error, "via Diagnostic", at: location,
+                                               warnUntilLanguageMode: mode))
 }

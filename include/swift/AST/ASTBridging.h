@@ -596,12 +596,16 @@ public:
 };
 
 // FIXME: Can we bridge InFlightDiagnostic?
+/// If \p warnUntilLanguageMode is not \c BridgedLanguageMode_none, the
+/// diagnostic is limited to a warning in earlier language modes, as with
+/// \c InFlightDiagnostic::warnUntilLanguageMode.
 SWIFT_NAME("BridgedDiagnosticEngine.diagnose(self:at:_:_:highlightAt:"
-           "highlightLength:fixIts:)")
+           "highlightLength:fixIts:warnUntilLanguageMode:)")
 void BridgedDiagnosticEngine_diagnose(
     BridgedDiagnosticEngine, swift::SourceLoc loc, swift::DiagID diagID,
     BridgedArrayRef arguments, swift::SourceLoc highlightStart,
-    uint32_t hightlightLength, BridgedArrayRef fixIts);
+    uint32_t hightlightLength, BridgedArrayRef fixIts,
+    BridgedLanguageMode warnUntilLanguageMode);
 
 SWIFT_NAME("BridgedDiagnosticEngine.getLocationFromExternalSource(self:path:line:column:)")
 swift::SourceLoc BridgedDiagnostic_getLocationFromExternalSource(

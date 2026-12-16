@@ -166,7 +166,8 @@ extension ASTGenVisitor {
             BridgedArrayRef(data: arguments.baseAddress, count: arguments.count),
             highlightAt: highlightRange?.getStart() ?? nil,
             highlightLength: highlightRange?.getByteLength() ?? 0,
-            fixIts: BridgedArrayRef(data: fixIts.baseAddress, count: fixIts.count)
+            fixIts: BridgedArrayRef(data: fixIts.baseAddress, count: fixIts.count),
+            warnUntilLanguageMode: .none
           )
         }
       }
