@@ -587,6 +587,8 @@ class BuildScriptInvocation(object):
             impl_args += ["--skip-build-linux"]
         if args.build_linux_static:
             impl_args += ["--build-linux-static"]
+        if args.build_alpine:
+            impl_args += ["--build-alpine"]
 
         # Compute the set of host-specific variables, which we pass through to
         # the build script via environment variables.
