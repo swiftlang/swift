@@ -482,9 +482,8 @@ function Invoke-PrimaryBuildJob([string] $Name, [string] $Script, [Hashtable] $O
   Wait-PrimaryBuildJob (Start-BuildJob $Name $Script $Overrides)
 }
 
-# Stops the jobs that are still running after a failure, and prints the logs
-# that were not printed yet, as only the output of this script is kept.
-function Stop-BuildJobs {
+# Stops the jobs that are still running.
+function Stop-RunningBuildJobs {
   foreach ($Job in $Jobs.ToArray()) {
     if (-not $Job.Process.HasExited) {
       Write-Host -ForegroundColor Red "Stopping $($Job.Name), which logs to $($Job.Log)"
@@ -493,6 +492,12 @@ function Stop-BuildJobs {
       $Job.Stopped = $true
     }
   }
+}
+
+# Stops the jobs that are still running after a failure, and prints the logs
+# that were not printed yet, as only the output of this script is kept.
+function Stop-BuildJobs {
+  Stop-RunningBuildJobs
   foreach ($Job in $Jobs.ToArray()) {
     if (-not $Job.Printed) {
       try {
@@ -773,6 +778,9 @@ if ($TestJobs -or $InstallerJobs) {
   Stop-BuildJobs
   $BuildFailure = $_
 } finally {
+  # Ctrl+C ends this script without an error, and the jobs do not receive it:
+  # `start /b` starts them.
+  Stop-RunningBuildJobs
   if ($Summary) {
     Write-Summary
   }
