@@ -99,3 +99,24 @@ func usePair(arr: MyArray) {
   p = Pair.make(MyRef())
   use(p.first())
 }
+
+// FIXME: Stored properties and accessors don't have their type's scopes, so
+// mutating through one converts between types that differ only in scopes.
+@_scopeParams(s)
+struct Counter: ~Escapable {
+  var n = 0
+  init() {}
+  mutating func bump() {}
+  mutating func bumpSelf() { bump() }
+}
+
+@_scopeParams(s)
+struct HasCounter: ~Escapable {
+  var counter: Counter
+  mutating func bump() { counter.bump() }
+}
+
+func bumpInout(_ c: inout @_scoped(immortal) Counter) {
+  c.bump()
+  c.n = 0
+}

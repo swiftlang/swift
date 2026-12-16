@@ -483,11 +483,7 @@ bool scopeRestrictionsEnabled(const DeclContext *dc);
 /// arguments for its declaration's scope parameters.
 bool hasScopeUnsaturatedType(Type ty);
 
-// FIXME: Types that differ only in scopes are reconciled after solving with a
-// cast, which doesn't cover lvalues or function conversions yet.
-/// \p ty without its scopes, which the constraint solver ignores: its nominal
-/// types' scope arguments, and the access scopes of its function types'
-/// parameters.
+/// Get \p ty without any scopes.
 Type eraseScopes(Type ty);
 
 } // end namespace swift
