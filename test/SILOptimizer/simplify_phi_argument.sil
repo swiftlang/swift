@@ -290,3 +290,39 @@ bb3(%5 : @owned $E):
   %6 = unchecked_enum_data %5 : $E, #E.a!enumelt
   return %6 : $C
 }
+
+// The "unwrap" may be nested in a `copy_value` of the phi, and a `destroy_value` of the phi does not
+// prevent the hoist. The `copy_value` is re-created on the unwrapped element, because its result
+// type still refers to the aggregate.
+// CHECK-LABEL: sil [ossa] @unwrap_phi_with_copy_and_destroy
+// CHECK:       bb1:
+// CHECK-NEXT:    destroy_value %1 : $C
+// CHECK-NEXT:    br bb3(%0 : $C)
+// CHECK:       bb2:
+// CHECK-NEXT:    destroy_value %0 : $C
+// CHECK-NEXT:    br bb3(%1 : $C)
+// CHECK:       bb3([[A:%.*]] : @owned $C):
+// CHECK-NEXT:    [[CP:%.*]] = copy_value [[A]] : $C
+// CHECK-NEXT:    destroy_value [[A]] : $C
+// CHECK-NEXT:    return [[CP]] : $C
+// CHECK:       } // end sil function 'unwrap_phi_with_copy_and_destroy'
+sil [ossa] @unwrap_phi_with_copy_and_destroy : $@convention(thin) (@owned C, @owned C) -> @owned C {
+bb0(%0 : @owned $C, %1 : @owned $C):
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %1 : $C
+  %2 = struct $S (%0 : $C)
+  br bb3(%2 : $S)
+
+bb2:
+  destroy_value %0 : $C
+  %3 = struct $S (%1 : $C)
+  br bb3(%3 : $S)
+
+bb3(%4 : @owned $S):
+  %5 = copy_value %4 : $S
+  %6 = destructure_struct %5 : $S
+  destroy_value %4 : $S
+  return %6 : $C
+}

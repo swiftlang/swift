@@ -143,13 +143,27 @@ extension Phi {
       return false
     }
 
+    let aggregate: Value = borrowedFrom ?? value
     var uniqueUnwrap: Unwrap? = nil
-    guard collectUnwraps(of: borrowedFrom ?? value, into: &uniqueUnwrap),
+    guard collectUnwraps(of: aggregate, into: &uniqueUnwrap),
           let uniqueUnwrap
     else {
       return false
     }
     let elementType = uniqueUnwrap.element.type
+
+    // A `destroy_value` of the phi or a `copy_value` (and its `destroy_value`) keeps all elements
+    // of the aggregate alive. After unwrapping, only the extracted element is kept alive - the
+    // lifetimes of all other elements would be shortened, potentially over deinit barriers.
+    // Also, for an owned struct or tuple, the hoisted "unwrap" is a `destructure`, which would leak
+    // the other non-trivial elements in the predecessors.
+    // Without copies and destroys, an owned phi is consumed by a `destructure` with a single used
+    // result. In this case the other elements are trivial anyway.
+    if aggregate.isCopiedOrDestroyed,
+       !uniqueUnwrap.otherElementsAreTrivial(of: value.type, in: value.parentFunction)
+    {
+      return false
+    }
 
     // Hoist the "unwrap" into all predecessors: pass the element instead of the aggregate.
     for incomingOp in incomingOperands {
@@ -169,9 +183,9 @@ extension Phi {
       at: value.index, type: elementType, ownership: newOwnership, context)
 
     if isTrivialElement {
-      // A trivial value cannot be borrowed. Therefore the borrow scopes of the phi are not
-      // needed anymore.
-      removeBorrowScopes(of: newArgument, context)
+      // A trivial value cannot be borrowed, copied or destroyed. Therefore the borrow scopes,
+      // copies and destroys of the phi are not needed anymore.
+      removeOwnershipInstructions(of: newArgument, context)
     }
     removeUnwraps(of: newArgument, context)
 
@@ -215,9 +229,6 @@ private struct Unwrap {
     self.instruction = instruction
   }
 
-  /// The aggregate from which the element is extracted.
-  var aggregate: Value { instruction.operands[0].value }
-
   /// The extracted element.
   var element: Value {
     if let singleValueInst = instruction as? SingleValueInstruction {
@@ -226,12 +237,29 @@ private struct Unwrap {
     return instruction.results[elementIndex]
   }
 
+  /// Returns true if all elements of `aggregateType` - except the extracted one - are trivial.
+  func otherElementsAreTrivial(of aggregateType: Type, in function: Function) -> Bool {
+    switch instruction {
+    case is StructExtractInst, is DestructureStructInst:
+      return aggregateType.getNominalFields(in: function)!.enumerated().allSatisfy {
+        $0.offset == elementIndex || $0.element.isTrivial(in: function)
+      }
+    case is TupleExtractInst, is DestructureTupleInst:
+      return aggregateType.tupleElements.enumerated().allSatisfy {
+        $0.offset == elementIndex || $0.element.isTrivial(in: function)
+      }
+    default:
+      // An enum has only a single payload.
+      return true
+    }
+  }
+
   /// Creates an instruction which extracts the same element as this unwrap - but from `aggregate` -
   /// and returns the extracted element.
   ///
   /// If `aggregate` is owned it must be consumed by the new instruction, which means that a
-  /// `destructure` is needed for structs and tuples. All the other - not extracted - elements are
-  /// destroyed right away.
+  /// `destructure` is needed for structs and tuples. This requires that all the other - not
+  /// extracted - elements are trivial (see `otherElementsAreTrivial`).
   func createHoistedUnwrap(of aggregate: Value, resultType: Type,
                            before insertionPoint: Instruction, _ context: SimplifyContext) -> Value {
     let builder = Builder(before: insertionPoint, context)
@@ -269,7 +297,11 @@ private func collectUnwraps(of aggregate: Value, into uniqueUnwrap: inout Unwrap
       if !collectUnwraps(of: beginBorrow, into: &uniqueUnwrap) {
         return false
       }
-    case is EndBorrowInst:
+    case let copy as CopyValueInst:
+      if !collectUnwraps(of: copy, into: &uniqueUnwrap) {
+        return false
+      }
+    case is EndBorrowInst, is DestroyValueInst:
       break
     default:
       guard use.index == 0, let unwrap = Unwrap(use.instruction) else {
@@ -287,15 +319,40 @@ private func collectUnwraps(of aggregate: Value, into uniqueUnwrap: inout Unwrap
   return true
 }
 
-/// Removes all borrow scopes of `value`, which cannot be borrowed anymore because it became
-/// trivial.
-private func removeBorrowScopes(of value: Value, _ context: SimplifyContext) {
+private extension Value {
+  /// True if this value or any of its (nested) borrow scopes is copied or destroyed.
+  var isCopiedOrDestroyed: Bool {
+    return uses.contains {
+      switch $0.instruction {
+      case is CopyValueInst, is DestroyValueInst:
+        return true
+      case let beginBorrow as BeginBorrowInst:
+        return beginBorrow.isCopiedOrDestroyed
+      default:
+        return false
+      }
+    }
+  }
+}
+
+/// Removes all borrow scopes, copies and destroys of `value`, which cannot be borrowed, copied or
+/// destroyed anymore because it became trivial.
+private func removeOwnershipInstructions(of value: Value, _ context: SimplifyContext) {
   for use in value.uses {
-    if let beginBorrow = use.instruction as? BeginBorrowInst {
-      // Remove nested borrow scopes first, so that all their uses end up at `beginBorrow`.
-      removeBorrowScopes(of: beginBorrow, context)
+    switch use.instruction {
+    case let beginBorrow as BeginBorrowInst:
+      // Remove nested instructions first, so that all their uses end up at `beginBorrow`.
+      removeOwnershipInstructions(of: beginBorrow, context)
       context.erase(instructions: beginBorrow.uses.users(ofType: EndBorrowInst.self))
       beginBorrow.replace(with: value, context)
+    case let copy as CopyValueInst:
+      // This also removes the destroys of `copy`.
+      removeOwnershipInstructions(of: copy, context)
+      copy.replace(with: value, context)
+    case let destroy as DestroyValueInst:
+      context.erase(instruction: destroy)
+    default:
+      break
     }
   }
 }
@@ -316,7 +373,11 @@ private func removeUnwraps(of value: Value, _ context: SimplifyContext) {
         isFromVarDecl: beginBorrow.isFromVarDecl)
       beginBorrow.replace(with: newBorrow, context)
       removeUnwraps(of: newBorrow, context)
-    case is EndBorrowInst:
+    case let copy as CopyValueInst:
+      let newCopy = Builder(before: copy, context).createCopyValue(operand: copy.fromValue)
+      copy.replace(with: newCopy, context)
+      removeUnwraps(of: newCopy, context)
+    case is EndBorrowInst, is DestroyValueInst:
       break
     default:
       let unwrap = Unwrap(use.instruction)!
