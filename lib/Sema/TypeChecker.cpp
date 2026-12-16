@@ -341,6 +341,7 @@ TypeCheckPrimaryFileRequest::evaluate(Evaluator &eval, SourceFile *SF) const {
     diagnoseUnnecessaryPreconcurrencyImports(*SF);
   diagnoseUnnecessaryPublicImports(*SF);
   diagnoseMissingImports(*SF);
+  diagnoseUnusableForeignTypes(Ctx);
 
   // Check to see if there are any inconsistent imports.
   // Whole-module @_implementationOnly imports.
