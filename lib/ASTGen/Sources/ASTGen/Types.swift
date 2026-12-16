@@ -62,9 +62,6 @@ extension ASTGenVisitor {
       return self.generate(tupleType: node).asTypeRepr
     case .yieldType(let node):
       return self.generate(yieldType: node).asTypeRepr
-    default:
-      // for staging out '.namedOpaqueReturnType(_)'
-      fatalError("deliberately unhandled node")
     }
   }
 
