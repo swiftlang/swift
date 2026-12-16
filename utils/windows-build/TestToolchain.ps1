@@ -487,6 +487,7 @@ function Test-Compilers([Hashtable] $Platform, [string[]] $Suites, [switch] $Bui
         CXXCompiler   = "Stage1.CXX"
         CacheScript   = [IO.Path]::Combine($SourceCache, "swift", "cmake", "caches", "Windows-$($Platform.Architecture.LLVMName).cmake")
         Defines       = $TestingDefines
+        IncrementalConfigure = $true
       }
 
       Invoke-CMakeProject $BuildConfig @BuildCMakeArgs -BuildTargets @(
@@ -611,6 +612,7 @@ function Test-Dispatch {
       -SwiftCompiler "Stage1.Swift" `
       -SwiftSDK (Get-SwiftSDK $BuildConfig -OS $BuildPlatform.OS) `
       -BuildTargets default,ExperimentalTest `
+      -IncrementalConfigure `
       -Defines @{
         BUILD_TESTING = "YES";
         ENABLE_SWIFT = "YES";
@@ -668,6 +670,7 @@ function Test-XCTest {
       -SwiftCompiler "Stage1.Swift" `
       -SwiftSDK (Get-SwiftSDK $BuildConfig -OS $HostPlatform.OS) `
       -BuildTargets default,check-xctest `
+      -IncrementalConfigure `
       -Defines @{
         ENABLE_TESTING = "YES";
         LLVM_DIR = "$(Get-ProjectBinaryCache $BuildConfig $HostPlatform Stage2Compilers)\lib\cmake\llvm";
@@ -703,6 +706,7 @@ function Test-LLBuild([Hashtable] $Platform) {
       -SwiftCompiler "Stage1.Swift" `
       -SwiftSDK (Get-SwiftSDK $BuildConfig -OS $BuildPlatform.OS) `
       -BuildTargets default,test-llbuild `
+      -IncrementalConfigure `
       -Defines @{
         BUILD_SHARED_LIBS = "YES";
         # Build-LLBuild configures this same directory with BUILD_TESTING=NO,
