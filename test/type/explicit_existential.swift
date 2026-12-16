@@ -101,6 +101,16 @@ do {
   }
 }
 
+func testCaughtErrorType() {
+  enum CaughtError: Error { case failed }
+
+  do throws(Error) { throw CaughtError.failed } catch {}
+  // expected-explicit-any-warning@-1 {{use of protocol 'Error' as a type must be written 'any Error'; this will be an error in a future Swift language mode}}{{13-18=any Error}}
+  // expected-explicit-any-adopt-warning@-2 {{use of protocol 'Error' as a type must be written 'any Error'}}{{documentation-file=existential-any}}{{13-18=any Error}}
+
+  do throws(any Error) { throw CaughtError.failed } catch {}
+}
+
 func testHasAssoc(_ x: Any, _: any HasAssoc) {
   if let p = x as? any HasAssoc {
     p.foo()

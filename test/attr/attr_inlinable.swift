@@ -161,6 +161,22 @@ enum InternalEnum {
   // expected-error@-2 {{enum case 'orange' is internal and cannot be referenced from an '@inlinable' function}}
 }
 
+enum InternalError: Error { case failed }
+// expected-note@-1 {{enum 'InternalError' is not '@usableFromInline' or public}}
+
+@usableFromInline enum VersionedError: Error { case failed }
+
+@inlinable public func usesInternalErrorAsCaughtType() {
+  // The 'do' body doesn't throw, since referencing a case of 'InternalError'
+  // would be diagnosed too.
+  do throws(InternalError) {}
+  // expected-error@-1 {{enum 'InternalError' is internal and cannot be referenced from an '@inlinable' function}}
+  catch {}
+  // expected-warning@-1 {{'catch' block is unreachable because no errors are thrown in 'do' block}}
+
+  do throws(VersionedError) { throw .failed } catch {}
+}
+
 @usableFromInline enum VersionedEnum {
   case apple
   case orange

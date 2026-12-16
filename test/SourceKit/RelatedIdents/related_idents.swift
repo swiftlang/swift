@@ -105,6 +105,13 @@ func ifLet(test: Int?) {
   }
 }
 
+func catchesLocalError() {
+  struct LocalError: Error {}
+  do throws(LocalError) {
+    throw LocalError()
+  } catch {}
+}
+
 // REQUIRES: swift_swift_parser
 
 // RUN: %sourcekitd-test -req=related-idents -pos=6:17 %s -- -module-name related_idents %s | %FileCheck -check-prefix=CHECK1 %s
@@ -247,3 +254,10 @@ func ifLet(test: Int?) {
 // CHECK17-NEXT: 103:10 - 4
 // CHECK17-NEXT: 104:11 - 4
 // CHECK17-NEXT: END RANGES
+
+// RUN: %sourcekitd-test -req=related-idents -pos=110:13 %s -- -module-name related_idents %s | %FileCheck -check-prefix=CHECK18 %s
+// CHECK18:      START RANGES
+// CHECK18-NEXT: 109:10 - 10 - source.syntacticrename.definition
+// CHECK18-NEXT: 110:13 - 10 - source.syntacticrename.reference
+// CHECK18-NEXT: 111:11 - 10 - source.syntacticrename.reference
+// CHECK18-NEXT: END RANGES
