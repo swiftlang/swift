@@ -1,6 +1,4 @@
-// RUN: %target-swift-frontend -emit-sil -O -sil-verify-all -parse-as-library -module-name main -target %target-future-triple -enable-experimental-feature NoncopyableCasting %s | %FileCheck %s
-
-// REQUIRES: swift_feature_NoncopyableCasting
+// RUN: %target-swift-frontend -emit-sil -O -sil-verify-all -parse-as-library -module-name main -target %target-future-triple %s | %FileCheck %s
 
 // Regression test: when SimplifyAllocStack replaced an existential alloc_stack
 // with its concrete (here: generic) type, it retyped the debug_value of the

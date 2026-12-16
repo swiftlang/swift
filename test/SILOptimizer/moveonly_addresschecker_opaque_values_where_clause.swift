@@ -1,7 +1,5 @@
-// RUN: %target-swift-frontend -emit-sil -sil-verify-all -verify -target %target-future-triple -enable-experimental-feature NoncopyableCasting %s
-// RUN: %target-swift-frontend -emit-sil -sil-verify-all -verify -target %target-future-triple -enable-experimental-feature NoncopyableCasting -enable-sil-opaque-values %s
-
-// REQUIRES: swift_feature_NoncopyableCasting
+// RUN: %target-swift-frontend -emit-sil -sil-verify-all -verify -target %target-future-triple %s
+// RUN: %target-swift-frontend -emit-sil -sil-verify-all -verify -target %target-future-triple -enable-sil-opaque-values %s
 
 // Regression test: under opaque values, a `where` clause in a `switch consume`
 // over a non-Copyable existential crashed the move-only address checker.

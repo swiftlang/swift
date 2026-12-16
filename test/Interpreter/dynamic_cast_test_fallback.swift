@@ -9,12 +9,11 @@
 // deployment target -- which is exactly what makes the fallback's copy safe.
 
 // The IR check tests back-deployment on ABI-stable platforms
-// RUN: %if VENDOR=apple %{ %target-swift-frontend -emit-ir %s -enable-experimental-feature NoncopyableCasting | %FileCheck %s --check-prefix=IR %}
-// RUN: %target-run-simple-swift(-enable-experimental-feature NoncopyableCasting) | %FileCheck %s
-// RUN: %target-run-simple-swift(-O -enable-experimental-feature NoncopyableCasting) | %FileCheck %s
+// RUN: %if VENDOR=apple %{ %target-swift-frontend -emit-ir %s | %FileCheck %s --check-prefix=IR %}
+// RUN: %target-run-simple-swift | %FileCheck %s
+// RUN: %target-run-simple-swift(-O) | %FileCheck %s
 
 // REQUIRES: executable_test
-// REQUIRES: swift_feature_NoncopyableCasting
 
 // The fallback must go to the general entry point, not the dedicated one.
 //

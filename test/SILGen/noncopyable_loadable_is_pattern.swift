@@ -1,8 +1,6 @@
-// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s -target %target-future-triple -enable-experimental-feature NoncopyableCasting -verify
-// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values %s -target %target-future-triple -enable-experimental-feature NoncopyableCasting -verify
-// RUN: %target-swift-emit-silgen %s -target %target-future-triple -enable-experimental-feature NoncopyableCasting -verify | %FileCheck %s
-
-// REQUIRES: swift_feature_NoncopyableCasting
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s -target %target-future-triple -verify
+// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values %s -target %target-future-triple -verify
+// RUN: %target-swift-emit-silgen %s -target %target-future-triple -verify | %FileCheck %s
 
 // A `case is T` subject does not have to arrive as an address. A loadable
 // non-`Copyable` type -- a concrete struct, not an existential -- reaches the

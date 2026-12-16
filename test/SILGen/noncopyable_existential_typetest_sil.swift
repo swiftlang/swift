@@ -1,8 +1,6 @@
-// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s -target %target-future-triple -enable-experimental-feature NoncopyableCasting
-// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values %s -target %target-future-triple -enable-experimental-feature NoncopyableCasting
-// RUN: %target-swift-emit-silgen %s -target %target-future-triple -enable-experimental-feature NoncopyableCasting | %FileCheck %s
-
-// REQUIRES: swift_feature_NoncopyableCasting
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s -target %target-future-triple
+// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values %s -target %target-future-triple
+// RUN: %target-swift-emit-silgen %s -target %target-future-triple | %FileCheck %s
 
 // The point of `checked_cast_addr_br test_only` is what it *doesn't* emit. The
 // ordinary lowering answers a cast question by materialising the payload and

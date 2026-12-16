@@ -1,7 +1,5 @@
-// RUN: %target-swift-emit-silgen %s -target %target-future-triple -enable-experimental-feature NoncopyableCasting | %FileCheck %s --check-prefix=ADDRESSES
-// RUN: %target-swift-emit-silgen %s -target %target-future-triple -enable-sil-opaque-values -enable-experimental-feature NoncopyableCasting | %FileCheck %s --check-prefix=OPAQUE
-
-// REQUIRES: swift_feature_NoncopyableCasting
+// RUN: %target-swift-emit-silgen %s -target %target-future-triple | %FileCheck %s --check-prefix=ADDRESSES
+// RUN: %target-swift-emit-silgen %s -target %target-future-triple -enable-sil-opaque-values | %FileCheck %s --check-prefix=OPAQUE
 
 // `case is T:` has to reach the non-consuming test in both SIL lowerings.
 //

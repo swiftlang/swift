@@ -1,6 +1,4 @@
-// RUN: %target-swift-emit-sil %s -target %target-future-triple -sil-verify-all -verify -enable-experimental-feature NoncopyableCasting
-
-// REQUIRES: swift_feature_NoncopyableCasting
+// RUN: %target-swift-emit-sil %s -target %target-future-triple -sil-verify-all -verify
 
 // `is` and `case is T` on a noncopyable existential go through a non-consuming
 // type test (`checked_cast_addr_br test_only`), so they impose no consumability

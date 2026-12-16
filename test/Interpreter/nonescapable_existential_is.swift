@@ -7,11 +7,10 @@
 // applies to them at all, which makes the non-consuming lowering the only way to
 // ask this question.
 
-// RUN: %target-run-simple-swift(-target %target-future-triple -enable-experimental-feature NoncopyableCasting -enable-experimental-feature NonescapableTypes -enable-experimental-feature LifetimeDependence -enable-experimental-feature Lifetimes) | %FileCheck %s
-// RUN: %target-run-simple-swift(-O -target %target-future-triple -enable-experimental-feature NoncopyableCasting -enable-experimental-feature NonescapableTypes -enable-experimental-feature LifetimeDependence -enable-experimental-feature Lifetimes) | %FileCheck %s
+// RUN: %target-run-simple-swift(-target %target-future-triple -enable-experimental-feature NonescapableTypes -enable-experimental-feature LifetimeDependence -enable-experimental-feature Lifetimes) | %FileCheck %s
+// RUN: %target-run-simple-swift(-O -target %target-future-triple -enable-experimental-feature NonescapableTypes -enable-experimental-feature LifetimeDependence -enable-experimental-feature Lifetimes) | %FileCheck %s
 
 // REQUIRES: executable_test
-// REQUIRES: swift_feature_NoncopyableCasting
 // REQUIRES: swift_feature_NonescapableTypes
 // REQUIRES: swift_feature_LifetimeDependence
 // REQUIRES: swift_feature_Lifetimes
