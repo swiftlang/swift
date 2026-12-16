@@ -25,6 +25,7 @@
 // RUN: %{python} %S/../CAS/Inputs/BuildCommandExtractor.py %t/deps.json clang:corecrt > %t/corecrt.cmd
 // RUN: %{python} %S/../CAS/Inputs/BuildCommandExtractor.py %t/deps.json clang:_corecrt_terminate > %t/_corecrt_terminate.cmd
 // RUN: %{python} %S/../CAS/Inputs/BuildCommandExtractor.py %t/deps.json clang:std_config > %t/std_config.cmd
+// RUN: %{python} %S/../CAS/Inputs/BuildCommandExtractor.py %t/deps.json clang:__float > %t/__float.cmd
 // RUN: %{python} %S/../CAS/Inputs/BuildCommandExtractor.py %t/deps.json clang:_float > %t/_float.cmd
 // RUN: %{python} %S/../CAS/Inputs/BuildCommandExtractor.py %t/deps.json clang:_fenv > %t/_fenv.cmd
 // RUN: %{python} %S/../CAS/Inputs/BuildCommandExtractor.py %t/deps.json clang:_stdlib > %t/_stdlib.cmd
@@ -52,6 +53,7 @@
 // RUN: %swift_frontend_plain @%t/corecrt.cmd 2>&1
 // RUN: %swift_frontend_plain @%t/_corecrt_terminate.cmd 2>&1
 // RUN: %swift_frontend_plain @%t/std_config.cmd 2>&1
+// RUN: %swift_frontend_plain @%t/__float.cmd 2>&1
 // RUN: %swift_frontend_plain @%t/_float.cmd 2>&1
 // RUN: %swift_frontend_plain @%t/_fenv.cmd 2>&1
 // RUN: %swift_frontend_plain @%t/_stdlib.cmd 2>&1

@@ -16,6 +16,13 @@
 // Macros that both the SDK's <float.h> and Clang's <float.h> define.  Clang's
 // definitions are the ones that clients should see.  The test in
 // test/ClangImporter/windows-ucrt-float-macros.swift checks this list.
+//
+// This only makes sense if Clang's <float.h> is going to redefine the macros.
+// If the Clang builtin headers aren't available (for instance because the
+// resource directory doesn't contain them), the SDK's definitions are the only
+// ones there are, so leave them alone.
+
+#if __has_include(<__float_float.h>)
 
 #undef DBL_DECIMAL_DIG
 #undef DBL_DIG
@@ -56,5 +63,7 @@
 #undef LDBL_MIN_10_EXP
 #undef LDBL_MIN_EXP
 #undef LDBL_TRUE_MIN
+
+#endif // __has_include(<__float_float.h>)
 
 #endif
