@@ -283,6 +283,7 @@ public:
     case SILInstructionKind::StoreBorrowInst:
       return Kind::StoreBorrow;
     case SILInstructionKind::BeginApplyInst:
+    case SILInstructionKind::TryBeginApplyInst:
       return Kind::BeginApply;
     case SILInstructionKind::BranchInst:
       return Kind::Branch;
@@ -509,6 +510,9 @@ public:
     case ValueKind::SILFunctionArgument:
       return Kind::SILFunctionArgument;
     case ValueKind::SILPhiArgument: {
+      if (value->isBeginApplyToken()) {
+        return Kind::BeginApplyToken;
+      }
       if (llvm::any_of(value->getParentBlock()->getPredecessorBlocks(),
                        [](SILBasicBlock *block) {
                          return !isa<BranchInst>(block->getTerminator());
@@ -829,12 +833,12 @@ inline AddressUseKind findTransitiveUsesForAddress(
         }
       }
 
-      // If we have a begin_apply, we want to use the token results if we have
-      // any. If it doesn't have any token results, we just make our use the
-      // begin_apply use itself below.
-      if (auto *bai = dyn_cast<BeginApplyInst>(use->getUser())) {
-        if (!bai->getTokenResult()->use_empty()) {
-          for (auto *use : bai->getTokenResult()->getUses()) {
+      // If we have a begin_apply or try_begin_apply, we want to use the token
+      // uses if we have any. If the token doesn't have any uses, we just make
+      // our use the apply itself below.
+      if (auto coroutine = CoroutineApplySite::isa(use->getUser())) {
+        if (!coroutine.getToken()->use_empty()) {
+          for (auto *use : coroutine.getToken()->getUses()) {
             foundUses->push_back(use);
           }
           return true;
@@ -1241,6 +1245,9 @@ public:
       auto *phiArg = cast<SILPhiArgument>(value);
       if (dyn_cast_or_null<TryApplyInst>(phiArg->getSingleTerminator())) {
         return Kind::TryApply;
+      }
+      if (CoroutineApplySite::forYieldedValue(phiArg)) {
+        return Kind::BeginApply;
       }
       if (llvm::all_of(phiArg->getParent()->getPredecessorBlocks(),
                        [](SILBasicBlock *block) {

@@ -117,7 +117,7 @@ extension FullApplySite {
 
 extension EndApplyInst {
   fileprivate func isBarrier(_ analysis: CalleeAnalysis) -> Bool {
-    return (operand.value.definingInstruction as! FullApplySite).isBarrier(analysis)
+    return beginApply.isBarrier(analysis)
   }
 }
 

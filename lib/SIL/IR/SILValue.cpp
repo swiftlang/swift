@@ -222,19 +222,17 @@ bool ValueBase::isBorrowAccessorResult() const {
 }
 
 bool ValueBase::isGuaranteedCoroutineYield() const {
-  auto *result = isaResultOf<BeginApplyInst>(this);
-  if (!result)
+  auto *self = const_cast<ValueBase *>(this);
+  auto coroutine = CoroutineApplySite::forYieldedValue(self);
+  if (!coroutine)
     return false;
 
-  // Only the yielded values are interesting; skip the token and the
-  // callee-allocation result.
-  auto *bai = result->getParent<BeginApplyInst>();
-  auto yieldedValues = bai->getYieldedValues();
-  unsigned index = result->getIndex();
-  if (index >= yieldedValues.size())
-    return false;
-
-  return bai->getSubstCalleeConv().getYields()[index].isGuaranteedInCallee();
+  for (unsigned i : range(coroutine.getNumYields())) {
+    if (coroutine.getYieldedValue(i) == self) {
+      return coroutine.getSubstCalleeConv().getYields()[i].isGuaranteedInCallee();
+    }
+  }
+  return false;
 }
 
 bool ValueBase::hasDebugTrace() const {

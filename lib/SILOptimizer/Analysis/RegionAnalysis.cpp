@@ -3301,10 +3301,10 @@ public:
 
     if (auto *eai = dyn_cast<EndApplyInst>(inst)) {
       // FIXME: This might not be not entirely correct.
-      auto *bai = eai->getBeginApply();
+      auto *coroutine = eai->getBeginApply().getInstruction();
       return translateSILMultiAssign(
           eai->getResults(), ArrayRef<Operand *>(),
-          makeOperandRefRange(bai->getAllOperands()), {});
+          makeOperandRefRange(coroutine->getAllOperands()), {});
     }
 
     auto fas = FullApplySite::isa(inst);

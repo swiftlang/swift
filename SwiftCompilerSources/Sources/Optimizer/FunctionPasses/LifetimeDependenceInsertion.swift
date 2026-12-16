@@ -110,7 +110,7 @@ extension LifetimeDependentApply {
       return nil
     }
     var info = LifetimeSourceInfo()
-    if let beginApply = applySite as? BeginApplyInst {
+    if let beginApply = applySite as? any CoroutineApplySite {
       return getYieldDependenceSources(beginApply: beginApply)
     }
     // applySite.captureDependence is ignored here because captures are always an inherited dependence relative to the
@@ -126,7 +126,7 @@ extension LifetimeDependentApply {
     return info
   }
 
-  func getYieldDependenceSources(beginApply: BeginApplyInst) -> LifetimeSourceInfo? {
+  func getYieldDependenceSources(beginApply: any CoroutineApplySite) -> LifetimeSourceInfo? {
     var info = LifetimeSourceInfo()
     let hasScopedYield = applySite.parameterOperands.contains {
       if let dep = applySite.resultDependence(on: $0) {

@@ -441,8 +441,8 @@ extension FullApplySite {
   /// (end_apply results).
   public var resultOrYields: SingleInlineArray<Value> {
     var values = SingleInlineArray<Value>()
-    if let beginApply = self as? BeginApplyInst {
-      beginApply.yieldedValues.forEach { values.push($0) }
+    if let coroutine = self as? any CoroutineApplySite {
+      coroutine.yieldedValues.forEach { values.push($0) }
     } else {
       let result = singleDirectResult!
       if !result.type.isVoid {

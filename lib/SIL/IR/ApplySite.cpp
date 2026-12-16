@@ -28,11 +28,17 @@ void ApplySite::insertAfterApplication(
   case ApplySiteKind::PartialApplyInst:
     return insertAfterInvocation(func);
   case ApplySiteKind::BeginApplyInst:
+  case ApplySiteKind::TryBeginApplyInst:
     SmallVector<EndApplyInst *, 2> endApplies;
     SmallVector<AbortApplyInst *, 2> abortApplies;
     SmallVector<EndBorrowInst *, 2> endBorrows;
-    auto *bai = cast<BeginApplyInst>(getInstruction());
-    bai->getCoroutineEndPoints(endApplies, abortApplies, &endBorrows);
+    CoroutineApplySite(getInstruction())
+        .getCoroutineEndPoints(endApplies, abortApplies, &endBorrows);
+    // On the error edge, the coroutine has already finished.
+    if (auto *tbai = dyn_cast<TryBeginApplyInst>(getInstruction())) {
+      SILBuilderWithScope builder(tbai->getErrorBB()->begin());
+      func(builder);
+    }
     for (auto *eai : endApplies) {
       SILBuilderWithScope builder(std::next(eai->getIterator()));
       func(builder);

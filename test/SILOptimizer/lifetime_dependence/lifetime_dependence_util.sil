@@ -713,3 +713,29 @@ bb0(%0 : @owned $NEWrap):
   %99 = tuple()
   return %99 : $()
 }
+
+protocol Error {}
+
+sil @throwing_coroutine_of_address : $@yield_once_2 @convention(thin) (@in_guaranteed NE) -> (@yields Builtin.Int64, @error any Error)
+
+// An address argument of a try_begin_apply is used until the coroutine ends.
+//
+// CHECK-LABEL: dependence_try_coroutine_address: lifetime_dependence_use with: %0
+// CHECK: LifetimeDependence uses of: %0 = argument of bb0 : $*NE
+// CHECK-NEXT: Leaf use: operand #0 of   %{{.*}} = end_apply %{{.*}} as $()
+// CHECK-NEXT: dependence_try_coroutine_address: lifetime_dependence_use with: %0
+sil [ossa] @dependence_try_coroutine_address : $@convention(thin) (@in_guaranteed NE) -> @error any Error {
+bb0(%0 : $*NE):
+  specify_test "lifetime_dependence_use %0"
+  %coroutine = function_ref @throwing_coroutine_of_address : $@yield_once_2 @convention(thin) (@in_guaranteed NE) -> (@yields Builtin.Int64, @error any Error)
+  try_begin_apply %coroutine(%0) : $@yield_once_2 @convention(thin) (@in_guaranteed NE) -> (@yields Builtin.Int64, @error any Error), normal bb1, error bb2
+
+bb1(%yield : $Builtin.Int64, %token : @guaranteed $Builtin.SILToken, %alloc : $*Builtin.SILToken):
+  end_apply %token as $()
+  dealloc_stack %alloc : $*Builtin.SILToken
+  %99 = tuple ()
+  return %99 : $()
+
+bb2(%error : @owned $any Error):
+  throw %error : $any Error
+}

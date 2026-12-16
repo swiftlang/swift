@@ -510,16 +510,17 @@ static bool visitScopeEndsRequiringInit(
     }
   }
   // Check for yields from a modify coroutine.
-  if (auto bai =
-          dyn_cast_or_null<BeginApplyInst>(operand->getDefiningInstruction())) {
+  if (auto coroutine = CoroutineApplySite::forYieldedValue(operand)) {
     // The caller owns a value yielded @in, so it needn't be reinitialized.
-    auto index = *bai->getIndexOfResult(operand);
-    if (bai->getSubstCalleeConv()
-            .getYieldInfoForOperandIndex(index)
-            .isConsumedInCaller()) {
-      return false;
+    for (unsigned i : range(coroutine.getNumYields())) {
+      if (coroutine.getYieldedValue(i) == operand &&
+          coroutine.getSubstCalleeConv()
+              .getYieldInfoForOperandIndex(i)
+              .isConsumedInCaller()) {
+        return false;
+      }
     }
-    for (auto *use : bai->getEndApplyUses()) {
+    for (auto *use : coroutine.getEndApplyUses()) {
       auto *inst = use->getUser();
       assert(isa<EndApplyInst>(inst) || isa<AbortApplyInst>(inst) ||
              isa<EndBorrowInst>(inst));
@@ -1068,10 +1069,10 @@ static bool findNonEscapingPartialApplyUses(PartialApplyInst *pai,
         // end_apply as liveness uses since once we execute one of those
         // instructions, we have returned control to the coroutine which means
         // that we could then access the captured variable again.
-        auto *bai = cast<BeginApplyInst>(user);
         SmallVector<EndApplyInst *, 4> endApplies;
         SmallVector<AbortApplyInst *, 4> abortApplies;
-        bai->getCoroutineEndPoints(endApplies, abortApplies);
+        CoroutineApplySite::isa(user).getCoroutineEndPoints(endApplies,
+                                                            abortApplies);
         for (auto *eai : endApplies)
           useState.recordLivenessUse(eai, leafRange);
         for (auto *aai : abortApplies)
@@ -1236,8 +1237,7 @@ addressBeginsInitialized(MarkUnresolvedNonCopyableValueInst *address) {
     return true;
   }
 
-  if (isa_and_nonnull<BeginApplyInst>(
-          stripAccessMarkers(operand)->getDefiningInstruction())) {
+  if (CoroutineApplySite::forYieldedValue(stripAccessMarkers(operand))) {
     LLVM_DEBUG(llvm::dbgs()
                << "Adding accessor coroutine begin_apply as init!\n");
     return true;

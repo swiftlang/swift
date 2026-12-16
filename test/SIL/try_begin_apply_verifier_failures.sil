@@ -78,3 +78,26 @@ bb2(%error : @owned $any Error):
   dealloc_stack %stack : $*Builtin.Int64
   throw %error : $any Error
 }
+
+// CHECK-LABEL: Begin Error in function store_borrow_ends_before_end_apply
+// CHECK:       SIL verification failed: Ill formed store_borrow scope
+// CHECK-LABEL: End Error in function store_borrow_ends_before_end_apply
+sil [ossa] @store_borrow_ends_before_end_apply : $@convention(thin) (@guaranteed Builtin.NativeObject) -> @error any Error {
+bb0(%0 : @guaranteed $Builtin.NativeObject):
+  %stack = alloc_stack $Builtin.NativeObject
+  %borrow = store_borrow %0 to %stack : $*Builtin.NativeObject
+  try_begin_apply undef(%borrow) : $@yield_once_2 @convention(thin) (@in_guaranteed Builtin.NativeObject) -> (@yields Builtin.Int64, @error any Error), normal bb1, error bb2
+
+bb1(%yield : $Builtin.Int64, %token : @guaranteed $Builtin.SILToken, %alloc : $*Builtin.SILToken):
+  end_borrow %borrow : $*Builtin.NativeObject
+  end_apply %token as $()
+  dealloc_stack %alloc : $*Builtin.SILToken
+  dealloc_stack %stack : $*Builtin.NativeObject
+  %t = tuple ()
+  return %t : $()
+
+bb2(%error : @owned $any Error):
+  end_borrow %borrow : $*Builtin.NativeObject
+  dealloc_stack %stack : $*Builtin.NativeObject
+  throw %error : $any Error
+}
