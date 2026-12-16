@@ -152,7 +152,6 @@ Func UnsafeMutablePointer.update(from:count:) is a new API without '@available'
 Func UnsafeMutablePointer.assign(repeating:count:) has been removed
 Func UnsafeMutablePointer.update(repeating:count:) is a new API without '@available'
 Func UnsafeMutablePointer.moveAssign(from:count:) has been removed
-Func UnsafeMutablePointer.moveUpdate(from:count:) is a new API without '@available'
 
 // These haven't actually been removed; they were renamed at the source level while
 // retaining their old mangled name. The source break was accepted as part of se-0370.
