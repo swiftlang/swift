@@ -2,9 +2,15 @@
 
 // REQUIRES: OS=windows-msvc
 
+// With WIN_TRIVIAL, these classes have a trivial copy constructor and a
+// non-trivial destructor, so the MSVC ABI passes them in registers.
+// https://github.com/swiftlang/swift/issues/67288
+
 import CustomDestructor
 
-_ = HasUserProvidedDestructor() // expected-error {{non-trivial C++ class with trivial ABI is not yet available in Swift}}
-_ = HasEmptyDestructorAndMemberWithUserDefinedConstructor() // expected-error {{non-trivial C++ class with trivial ABI is not yet available in Swift}}
-_ = HasNonTrivialImplicitDestructor() // expected-error {{non-trivial C++ class with trivial ABI is not yet available in Swift}}
-_ = HasNonTrivialDefaultedDestructor() // expected-error {{non-trivial C++ class with trivial ABI is not yet available in Swift}}
+func copy<T: Copyable>(_ _: T) {}
+
+copy(HasUserProvidedDestructor())
+copy(HasEmptyDestructorAndMemberWithUserDefinedConstructor())
+copy(HasNonTrivialImplicitDestructor())
+copy(HasNonTrivialDefaultedDestructor())

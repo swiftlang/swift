@@ -2798,6 +2798,36 @@ static void emitCxxVirtualMethodTables(IRGenModule &IGM, SILFunction *f) {
     clang::CodeGen::emitVirtualMethodTables(IGM.getClangCGM(), method);
 }
 
+/// Diagnoses a C function implemented in Swift, e.g. a closure passed to C++
+/// as a function pointer, that takes or returns by value a C++ record that C++
+/// passes in registers. IRGen doesn't support such C entry points yet.
+// FIXME: Bind such arguments and results in emitEntryPointArgumentsCOrObjC.
+static bool diagnoseUnsupportedCEntryPoint(IRGenModule &IGM, SILFunction *f) {
+  auto fnType = f->getLoweredFunctionType();
+  if (fnType->getLanguage() != SILFunctionLanguage::C)
+    return false;
+
+  auto conv = f->getConventions();
+  auto context = IGM.getMaximalTypeExpansionContext();
+  std::optional<SILType> unsupportedType;
+  for (auto resultType : conv.getIndirectSILResultTypes(context))
+    if (isNonTrivialCxxRecordPassedInRegisters(resultType))
+      unsupportedType = resultType;
+  for (auto param : fnType->getParameters()) {
+    auto paramType = conv.getSILType(param, context);
+    if (isCxxRecordParameterPassedByValue(param, paramType))
+      unsupportedType = paramType;
+  }
+  if (!unsupportedType)
+    return false;
+
+  IGM.Context.Diags.diagnose(
+      f->getLocation().getSourceLoc(),
+      diag::cxx_record_in_registers_in_c_entry_point_unsupported,
+      unsupportedType->getASTType());
+  return true;
+}
+
 /// Emit the definition for the given SIL constant.
 void IRGenModule::emitSILFunction(SILFunction *f) {
   if (f->isExternalDeclaration())
@@ -2829,6 +2859,13 @@ void IRGenModule::emitSILFunction(SILFunction *f) {
   // Mark as llvm.used if @used.
   if (f->markedAsUsed())
     addUsedGlobal(llvmF);
+
+  if (diagnoseUnsupportedCEntryPoint(*this, f)) {
+    // Emit a well-formed body, which is never run.
+    auto *entry = llvm::BasicBlock::Create(getLLVMContext(), "entry", llvmF);
+    llvm::IRBuilder<>(entry).CreateUnreachable();
+    return;
+  }
 
   IRGenSILFunction(*this, f, llvmF).emitSILFunction();
 

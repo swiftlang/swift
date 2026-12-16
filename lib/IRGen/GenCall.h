@@ -176,6 +176,21 @@ namespace irgen {
                             const LoadableTypeInfo &paramTI,
                             Explosion &paramExplosion, bool isOutlined);
 
+  /// Whether \p type is a non-trivial C++ record that C++ passes in registers
+  /// (e.g., a class with the trivial_abi attribute, or a small class with a
+  /// trivial copy constructor under the MSVC ABI).
+  ///
+  /// Swift lowers such a record as an address-only type, so it is indirect in
+  /// SIL. At a C call boundary, it is passed and returned according to the C
+  /// ABI of the record type itself.
+  bool isNonTrivialCxxRecordPassedInRegisters(SILType type);
+
+  /// Whether \p param of a C function type is a record that
+  /// \c isNonTrivialCxxRecordPassedInRegisters describes, passed by value
+  /// rather than by reference. The callee consumes such a parameter.
+  bool isCxxRecordParameterPassedByValue(SILParameterInfo param,
+                                         SILType paramType);
+
   void emitClangExpandedParameter(IRGenFunction &IGF,
                                   Explosion &in, Explosion &out,
                                   clang::CanQual<clang::Type> clangType,

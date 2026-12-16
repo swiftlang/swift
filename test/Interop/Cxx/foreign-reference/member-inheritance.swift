@@ -93,15 +93,12 @@ if #available(SwiftStdlib 5.8, *) {
   }
 }
 
-#if !os(Windows) 
-// FIXME in Windows, non-trivial C++ class with trivial ABI is not yet available in Swift
 FunctionsTestSuite.test("C++ virtual method with complex parameter") {
   @available(SwiftStdlib 5.8, *)
   func f(simpleClass: HasDestructor, immortalClass: Immortal2) {
     immortalClass.virtualMethod(simpleClass)
   }
 }
-#endif
 
 if #available(SwiftStdlib 5.8, *) {
   FunctionsTestSuite.test("renamed C++ virtual method") {

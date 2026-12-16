@@ -1216,17 +1216,16 @@ std::pair<FuncDecl *, FuncDecl *> SwiftDeclSynthesizer::makeBitFieldAccessors(
   clang::ASTContext &Ctx = ImporterImpl.getClangASTContext();
 
   // Getter: static inline FieldType get(RecordType self);
-  // C++ records that are move-only or can't be passed in registers are taken
-  // by const reference instead, so that reading the field neither consumes nor
-  // copies the record.
+  // C++ records that are move-only or non-trivial are taken by const reference
+  // instead, so that reading the field neither consumes nor copies the record.
   auto recordType = Ctx.getCanonicalTagType(structDecl);
   auto recordPointerType = Ctx.getPointerType(recordType);
   auto fieldType = fieldDecl->getType();
   bool getterSelfByRef = false;
   if (isa<clang::CXXRecordDecl>(structDecl)) {
-    auto *def = structDecl->getDefinitionOrSelf();
+    auto *def = cast<clang::CXXRecordDecl>(structDecl->getDefinitionOrSelf());
     getterSelfByRef =
-        !def->canPassInRegisters() ||
+        !def->canPassInRegisters() || importer::isNonTrivialCxxRecord(def) ||
         getCxxValueSemanticsKind(recordType.getTypePtr(), ImporterImpl) ==
             CxxValueSemanticsKind::MoveOnly;
   }

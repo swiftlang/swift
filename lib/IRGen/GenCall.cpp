@@ -27,6 +27,7 @@
 #include "swift/SIL/SILModule.h"
 #include "swift/SIL/SILType.h"
 #include "clang/AST/ASTContext.h"
+#include "clang/AST/DeclCXX.h"
 #include "clang/AST/GlobalDecl.h"
 #include "clang/AST/RecordLayout.h"
 #include "clang/Basic/TargetInfo.h"
@@ -1744,7 +1745,9 @@ void SignatureExpansion::expandExternalSignatureTypes() {
   bool formalIndirectResult = FnType->getNumResults() > 0 &&
                               FnType->getSingleResult().isFormalIndirect();
   assert(
-      (cxxCtorDecl || !formalIndirectResult || returnInfo.isIndirect() || SILResultTy.isSensitive()) &&
+      (cxxCtorDecl || !formalIndirectResult || returnInfo.isIndirect() ||
+       SILResultTy.isSensitive() ||
+       isNonTrivialCxxRecordPassedInRegisters(SILResultTy)) &&
       "swift and clang disagree on whether the result is returned indirectly");
 #endif
 
@@ -2947,6 +2950,12 @@ static bool returnsIndirectResultDirectly(const Callee &callee) {
          fnType->getSingleResult().isFormalIndirect();
 }
 
+static void
+emitCxxRecordResultToMemory(IRGenFunction &IGF,
+                            const clang::CodeGen::ABIArgInfo &returnInfo,
+                            llvm::Value *result, Address addr,
+                            const FixedTypeInfo &resultTI);
+
 namespace {
 
 class SyncCallEmission final : public CallEmission {
@@ -3241,6 +3250,16 @@ public:
       resultType = SILType::getPrimitiveObjectType(
               origFnType->getSingleResult().getReturnValueType(
               IGF.IGM.getSILModule(), origFnType, TypeExpansionContext::minimal()));
+
+      // A C++ record that C++ passes in registers is address-only in SIL, so
+      // it has no native return value schema.
+      if (isNonTrivialCxxRecordPassedInRegisters(resultType)) {
+        emitCxxRecordResultToMemory(
+            IGF, getCallee().getForeignInfo().ClangInfo->getReturnInfo(),
+            result, indirectReturnAddress,
+            cast<FixedTypeInfo>(IGF.getTypeInfo(resultType)));
+        return;
+      }
     } else {
       // Get the natural IR type in the body of the function that makes
       // the call. This may be different than the IR type returned by the
@@ -4763,6 +4782,151 @@ Address getForwardableAlloca(const TypeInfo &TI, bool isForwardableArgument,
   return TI.getAddressForPointer(alloca);
 }
 
+bool irgen::isNonTrivialCxxRecordPassedInRegisters(SILType type) {
+  auto *structDecl = type.getStructDecl();
+  if (!structDecl || !structDecl->isCxxNonTrivial())
+    return false;
+  auto *cxxRecordDecl =
+      dyn_cast_or_null<clang::CXXRecordDecl>(structDecl->getClangDecl());
+  return cxxRecordDecl && cxxRecordDecl->canPassInRegisters();
+}
+
+bool irgen::isCxxRecordParameterPassedByValue(SILParameterInfo param,
+                                              SILType paramType) {
+  // A C++ record passed by reference is never @in, and a record that C++
+  // passes in registers is always @in when passed by value (see
+  // getIndirectCParameterConvention).
+  return param.getConvention() == ParameterConvention::Indirect_In &&
+         isNonTrivialCxxRecordPassedInRegisters(paramType);
+}
+
+/// Pass the C++ record at \p addr, for which
+/// \c isCxxRecordParameterPassedByValue holds, as an argument with the C ABI
+/// \p AI. The callee takes ownership of the record, which C++ relocates
+/// bitwise.
+static void externalizeCxxRecordArgument(IRGenFunction &IGF,
+                                         const clang::CodeGen::ABIArgInfo &AI,
+                                         clang::CanQualType clangType,
+                                         SILType type, Address addr,
+                                         TemporarySet &temporaries,
+                                         Explosion &out) {
+  auto &ti = cast<FixedTypeInfo>(IGF.getTypeInfo(type));
+  switch (AI.getKind()) {
+  case clang::CodeGen::ABIArgInfo::Direct: {
+    ASSERT(AI.getDirectOffset() == 0 &&
+           "passing a C++ record at a direct offset is not supported");
+    // The coerced type can be larger than the record, e.g. when the C ABI
+    // rounds it up to whole registers. Load it from a large enough temporary
+    // then.
+    llvm::Type *coercedTy = AI.getCoerceToType();
+    Size coercedSize(
+        IGF.IGM.DataLayout.getTypeStoreSize(coercedTy).getFixedValue());
+    if (coercedSize <= ti.getFixedSize()) {
+      emitDirectExternalArgumentFromMemory(IGF, AI, addr, out);
+      return;
+    }
+    StackAddress temp =
+        allocateForCoercion(IGF, ti.getStorageType(), coercedTy, "cxx-arg");
+    IGF.Builder.CreateMemCpy(temp.getAddress(), addr, ti.getFixedSize());
+    emitDirectExternalArgumentFromMemory(IGF, AI, temp.getAddress(), out);
+    IGF.emitDeallocateStaticAlloca(temp);
+    return;
+  }
+  case clang::CodeGen::ABIArgInfo::Indirect: {
+    // The callee takes over the memory, or a byval copy of it. If the memory
+    // is less aligned than the C ABI requires, move the record to a suitably
+    // aligned temporary first.
+    Alignment abiAlign(AI.getIndirectAlign().getQuantity());
+    if (abiAlign > addr.getAlignment()) {
+      auto temp = ti.allocateStack(IGF, type, "indirect-temporary");
+      temporaries.add({temp, type});
+      auto *alloca = cast<llvm::AllocaInst>(temp.getAddress().getAddress());
+      alloca->setAlignment(llvm::MaybeAlign(abiAlign.getValue()).valueOrOne());
+      Address tempAddr(alloca, temp.getAddress().getElementType(), abiAlign);
+      IGF.Builder.CreateMemCpy(tempAddr, addr, ti.getFixedSize());
+      addr = tempAddr;
+    }
+    out.add(addr.getAddress());
+    return;
+  }
+  case clang::CodeGen::ABIArgInfo::CoerceAndExpand:
+    emitCoerceAndExpandInMemory(IGF, addr, AI.getCoerceAndExpandType(),
+                                AI.getCoerceAndExpandTypeSequence(),
+                                TranslationDirection::ToForeign, out);
+    return;
+  case clang::CodeGen::ABIArgInfo::Expand:
+    ClangExpandLoadEmitter(IGF, out).visit(
+        clangType, IGF.Builder.CreateElementBitCast(addr, IGF.IGM.Int8Ty));
+    return;
+  case clang::CodeGen::ABIArgInfo::Ignore:
+    return;
+  case clang::CodeGen::ABIArgInfo::InAlloca:
+    ABORT("passing a non-trivial C++ record as an inalloca argument is not "
+          "supported yet");
+  case clang::CodeGen::ABIArgInfo::Extend:
+  case clang::CodeGen::ABIArgInfo::IndirectAliased:
+  case clang::CodeGen::ABIArgInfo::TargetSpecific:
+    ABORT("unexpected C ABI for a C++ record passed by value");
+  }
+  llvm_unreachable("bad ABIArgInfo kind");
+}
+
+/// Store \p result, which a C function returned directly according to the C
+/// ABI \p returnInfo, to the indirect SIL result at \p addr, a C++ record for
+/// which \c isNonTrivialCxxRecordPassedInRegisters holds.
+static void
+emitCxxRecordResultToMemory(IRGenFunction &IGF,
+                            const clang::CodeGen::ABIArgInfo &returnInfo,
+                            llvm::Value *result, Address addr,
+                            const FixedTypeInfo &resultTI) {
+  switch (returnInfo.getKind()) {
+  case clang::CodeGen::ABIArgInfo::Direct: {
+    ASSERT(returnInfo.getDirectOffset() == 0 &&
+           "returning a C++ record at a direct offset is not supported");
+    // The returned type can be larger than the record, e.g. when the C ABI
+    // rounds it up to whole registers. Store it to a large enough temporary
+    // then.
+    llvm::Type *resultTy = result->getType();
+    Size resultSize(
+        IGF.IGM.DataLayout.getTypeStoreSize(resultTy).getFixedValue());
+    if (resultSize <= resultTI.getFixedSize()) {
+      IGF.Builder.CreateStore(
+          result, IGF.Builder.CreateElementBitCast(addr, resultTy));
+      return;
+    }
+    StackAddress temp = allocateForCoercion(
+        IGF, resultTy, resultTI.getStorageType(), "cxx-result");
+    IGF.Builder.CreateStore(
+        result, IGF.Builder.CreateElementBitCast(temp.getAddress(), resultTy));
+    IGF.Builder.CreateMemCpy(addr, temp.getAddress(),
+                             resultTI.getFixedSize());
+    IGF.emitDeallocateStaticAlloca(temp);
+    return;
+  }
+  case clang::CodeGen::ABIArgInfo::CoerceAndExpand: {
+    // The returned value is a struct of the expanded values, without padding.
+    Explosion values;
+    extractScalarResults(IGF, result->getType(), result, values);
+    emitCoerceAndExpandInMemory(IGF, addr, returnInfo.getCoerceAndExpandType(),
+                                returnInfo.getCoerceAndExpandTypeSequence(),
+                                TranslationDirection::ToNative, values);
+    return;
+  }
+  case clang::CodeGen::ABIArgInfo::Ignore:
+    return;
+  case clang::CodeGen::ABIArgInfo::InAlloca:
+    ABORT("returning a non-trivial C++ record in an inalloca argument is not "
+          "supported yet");
+  case clang::CodeGen::ABIArgInfo::Indirect:
+  case clang::CodeGen::ABIArgInfo::IndirectAliased:
+  case clang::CodeGen::ABIArgInfo::Expand:
+  case clang::CodeGen::ABIArgInfo::Extend:
+  case clang::CodeGen::ABIArgInfo::TargetSpecific:
+    ABORT("unexpected C ABI for a C++ record returned directly");
+  }
+  llvm_unreachable("bad ABIArgInfo kind");
+}
+
 void CallEmission::externalizeArguments(IRGenFunction &IGF, const Callee &callee,
                                  Explosion &in, Explosion &out,
                                  TemporarySet &temporaries,
@@ -4837,6 +5001,16 @@ void CallEmission::externalizeArguments(IRGenFunction &IGF, const Callee &callee
         paramInfo, IGF.IGM.getMaximalTypeExpansionContext());
 
     bool isForwardableArgument = IGF.isForwardableArgument(i - firstParam);
+
+    // A C++ record that C++ passes in registers is address-only in SIL, but
+    // passed according to its own C ABI.
+    if (isCxxRecordParameterPassedByValue(paramInfo, paramType)) {
+      auto &ti = cast<FixedTypeInfo>(IGF.getTypeInfo(paramType));
+      externalizeCxxRecordArgument(IGF, AI, clangParamTy, paramType,
+                                   ti.getAddressForPointer(in.claimNext()),
+                                   temporaries, out);
+      continue;
+    }
 
     bool passIndirectToDirect = paramInfo.isIndirectInGuaranteed() && paramType.isSensitive();
     if (passIndirectToDirect) {

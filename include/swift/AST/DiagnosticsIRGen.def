@@ -144,5 +144,10 @@ ERROR(ir_function_redefinition_external,none,
       "multiple definitions of symbol '%0'",
       (StringRef))
 
+ERROR(cxx_record_in_registers_in_c_entry_point_unsupported,none,
+      "a Swift function called from C or C++ cannot yet take or return %0 by "
+      "value, because C++ passes it in registers on this target",
+      (Type))
+
 #define UNDEFINE_DIAGNOSTIC_MACROS
 #include "DefineDiagnosticMacros.h"

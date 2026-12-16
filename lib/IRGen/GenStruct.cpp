@@ -913,6 +913,7 @@ namespace {
     AddressOnlyCXXClangRecordTypeInfo(ArrayRef<ClangFieldInfo> fields,
                                       llvm::Type *storageType, Size size,
                                       Alignment align,
+                                      IsBitwiseTakable_t bitwiseTakable,
                                       IsCopyable_t isCopyable,
                                       const clang::RecordDecl *clangDecl)
         : StructTypeInfoBase(StructTypeInfoKind::AddressOnlyClangRecordTypeInfo,
@@ -921,8 +922,7 @@ namespace {
                              // with user-defined special member functions.
                              SpareBitVector(std::optional<APInt>{
                                  llvm::APInt(size.getValueInBits(), 0)}),
-                             align, IsNotTriviallyDestroyable,
-                             IsNotBitwiseTakable,
+                             align, IsNotTriviallyDestroyable, bitwiseTakable,
                              isCopyable, IsFixedSize, IsABIAccessible),
           ClangDecl(clangDecl) {
       (void)ClangDecl;
@@ -1068,6 +1068,16 @@ namespace {
     void initializeWithTake(IRGenFunction &IGF, Address dest, Address src,
                             SILType T, bool isOutlined,
                             bool zeroizeIfSensitive) const override {
+      // A record that C++ passes in registers is relocated bitwise, as C++
+      // relocates it when it passes it by value.
+      if (isBitwiseTakable(ResilienceExpansion::Maximal)) {
+        StructTypeInfoBase<
+            AddressOnlyCXXClangRecordTypeInfo, FixedTypeInfo,
+            ClangFieldInfo>::initializeWithTake(IGF, dest, src, T, isOutlined,
+                                                zeroizeIfSensitive);
+        return;
+      }
+
       if (auto moveConstructor = findMoveConstructor()) {
         emitCopyWithCopyOrMoveConstructor(IGF, T, moveConstructor,
                                           src.getAddress(), dest.getAddress());
@@ -1093,6 +1103,13 @@ namespace {
               lookupAssignmentOperator(IGF.IGM, /*isMove=*/true)) {
         emitAssignmentOperatorCall(IGF, moveOrCopyAssign, dest, src);
         destroy(IGF, src, T, isOutlined);
+        return;
+      }
+
+      if (isBitwiseTakable(ResilienceExpansion::Maximal)) {
+        destroy(IGF, dest, T, isOutlined);
+        initializeWithTake(IGF, dest, src, T, isOutlined,
+                           /*zeroizeIfSensitive=*/false);
         return;
       }
 
@@ -1687,8 +1704,15 @@ public:
   const TypeInfo *createTypeInfo(llvm::StructType *llvmType) {
     llvmType->setBody(LLVMFields, /*packed*/ true);
     if (SwiftType.getStructDecl()->isCxxNonTrivial()) {
+      // C++ relocates a record that it passes in registers bitwise, so Swift
+      // takes values of such a record bitwise. This doesn't make copies
+      // bitwise: they still call the C++ copy constructor.
+      auto *cxxRecordDecl = dyn_cast<clang::CXXRecordDecl>(ClangDecl);
+      bool passedInRegisters =
+          cxxRecordDecl && cxxRecordDecl->canPassInRegisters();
       return AddressOnlyCXXClangRecordTypeInfo::create(
           FieldInfos, llvmType, TotalStride, TotalAlignment,
+          passedInRegisters ? IsBitwiseTakableOnly : IsNotBitwiseTakable,
           (SwiftDecl && !SwiftDecl->canBeCopyable())
             ? IsNotCopyable : IsCopyable,
           ClangDecl);

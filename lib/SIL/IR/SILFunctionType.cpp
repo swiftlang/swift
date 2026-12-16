@@ -4047,7 +4047,11 @@ static ParameterConvention getIndirectCParameterConvention(clang::QualType type)
     }
   }
   if (auto *decl = type->getAsRecordDecl()) {
-    if (!decl->isParamDestroyedInCallee())
+    // C++ passes a record that it can pass in registers bitwise, and either
+    // destroys it in the callee or doesn't need to destroy it at all, so the
+    // callee consumes the argument. IRGen relies on this convention to pass
+    // such a record by value even though it is address-only in Swift.
+    if (!decl->isParamDestroyedInCallee() && !decl->canPassInRegisters())
       return ParameterConvention::Indirect_In_CXX;
     return ParameterConvention::Indirect_In;
   }
