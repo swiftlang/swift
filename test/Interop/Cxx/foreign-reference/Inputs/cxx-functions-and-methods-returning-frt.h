@@ -524,6 +524,29 @@ void retainDefRetainedOverUnretained(
 void releaseDefRetainedOverUnretained(
     DefaultRetainedOwnership::RetainedOverUnretained *v) {};
 
+namespace ConflictingDefaultOwnership {
+
+struct __attribute__((swift_attr("import_reference")))
+__attribute__((swift_attr("retain:retainConflictingDefault")))
+__attribute__((swift_attr("release:releaseConflictingDefault")))
+__attribute__((swift_attr("returned_as_retained_by_default")))
+__attribute__((swift_attr("returned_as_unretained_by_default")))
+RetainedAndUnretained {};
+// expected-error@-1 {{multiple conflicting annotations found on 'RetainedAndUnretained'}}
+// expected-note@-4 {{SWIFT_RETURNED_AS_RETAINED_BY_DEFAULT annotation found here}}
+// expected-note@-4 {{SWIFT_RETURNED_AS_UNRETAINED_BY_DEFAULT annotation found here}}
+
+RetainedAndUnretained *returnRetainedAndUnretained() {
+  return new RetainedAndUnretained();
+}
+
+} // namespace ConflictingDefaultOwnership
+
+void retainConflictingDefault(
+    ConflictingDefaultOwnership::RetainedAndUnretained *v) {};
+void releaseConflictingDefault(
+    ConflictingDefaultOwnership::RetainedAndUnretained *v) {};
+
 namespace SourceLocationCaching {
 
 struct __attribute__((swift_attr("import_reference")))

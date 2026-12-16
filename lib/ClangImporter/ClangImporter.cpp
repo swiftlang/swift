@@ -11021,7 +11021,11 @@ static const std::vector<std::vector<std::pair<StringRef, StringRef>>>
          {"escapable_if:", "SWIFT_SELF_CONTAINED_IF"}},
         {{"~Copyable", "SWIFT_NONCOPYABLE"},
          {"copyable_if:", "SWIFT_COPYABLE_IF"}},
-        {{"mutating", "SWIFT_MUTATING"}, {"nonmutating", "'nonmutating'"}}};
+        {{"mutating", "SWIFT_MUTATING"}, {"nonmutating", "'nonmutating'"}},
+        {{"returned_as_retained_by_default",
+          "SWIFT_RETURNED_AS_RETAINED_BY_DEFAULT"},
+         {"returned_as_unretained_by_default",
+          "SWIFT_RETURNED_AS_UNRETAINED_BY_DEFAULT"}}};
 
 static bool isConditionalAttr(StringRef attrName) {
   return attrName == "escapable_if:" || attrName == "copyable_if:";
