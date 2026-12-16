@@ -5,6 +5,7 @@
 ### Creating a Continuation-Based Stream
 
 - ``Swift/AsyncStream/init(_:bufferingPolicy:_:)``
+- ``Swift/AsyncStream/makeStream(of:bufferingPolicy:)``
 - ``Swift/AsyncStream/Continuation/BufferingPolicy``
 - ``Swift/AsyncStream/Continuation``
 

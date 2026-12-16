@@ -5,8 +5,13 @@
 ### Creating a Continuation-Based Stream
 
 - ``Swift/AsyncThrowingStream/init(_:bufferingPolicy:_:)``
+- ``Swift/AsyncThrowingStream/makeStream(of:throwing:bufferingPolicy:)``
 - ``Swift/AsyncThrowingStream/Continuation/BufferingPolicy``
 - ``Swift/AsyncThrowingStream/Continuation``
+
+### Creating a Stream from an Asynchronous Function
+
+- ``Swift/AsyncThrowingStream/init(unfolding:)``
 
 ### Finding Elements
 
