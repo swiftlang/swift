@@ -30,8 +30,7 @@ fileprivate func emitDiagnosticParts(
   highlights: [Syntax] = [],
   edits: [SourceEdit] = [],
   canonicalizeEdits: Bool = false,
-  trimEdits: Bool = true,
-  trimEverything: Bool = false
+  trimEdits: Bool = true
 ) {
   // Map severity
   let bridgedSeverity = severity.bridged
@@ -120,34 +119,32 @@ fileprivate func emitDiagnosticParts(
       {
         prefix -= 1
       }
-      if !trimEverything {
-        // Only drop trivia that the edit repeats: leading whitespace, and
-        // trailing whitespace and comments. A fix-it that replaces a node
-        // together with the comment after it should not edit that comment.
-        func isSpace(_ byte: UInt8) -> Bool {
-          byte == UInt8(ascii: " ") || byte == UInt8(ascii: "\t") || byte == UInt8(ascii: "\n")
-            || byte == UInt8(ascii: "\r")
-        }
-        var leadingSpaces = 0
-        while leadingSpaces < prefix, isSpace(original[leadingSpaces]) { leadingSpaces += 1 }
-        prefix = leadingSpaces
-        let suffixStart = original.count - suffix
-        var keep = suffix
-        var i = suffixStart
-        keep = 0
-        while i < original.count {
-          var j = i
-          while j < original.count, isSpace(original[j]) { j += 1 }
-          let isComment = j + 1 < original.count && original[j] == UInt8(ascii: "/")
-            && (original[j + 1] == UInt8(ascii: "/") || original[j + 1] == UInt8(ascii: "*"))
-          if j == original.count || isComment {
-            keep = original.count - i
-            break
-          }
-          i += 1
-        }
-        suffix = keep
+      // Only drop trivia that the edit repeats: leading whitespace, and
+      // trailing whitespace and comments. A fix-it that replaces a node
+      // together with the comment after it should not edit that comment.
+      func isSpace(_ byte: UInt8) -> Bool {
+        byte == UInt8(ascii: " ") || byte == UInt8(ascii: "\t") || byte == UInt8(ascii: "\n")
+          || byte == UInt8(ascii: "\r")
       }
+      var leadingSpaces = 0
+      while leadingSpaces < prefix, isSpace(original[leadingSpaces]) { leadingSpaces += 1 }
+      prefix = leadingSpaces
+      let suffixStart = original.count - suffix
+      var keep = suffix
+      var i = suffixStart
+      keep = 0
+      while i < original.count {
+        var j = i
+        while j < original.count, isSpace(original[j]) { j += 1 }
+        let isComment = j + 1 < original.count && original[j] == UInt8(ascii: "/")
+          && (original[j + 1] == UInt8(ascii: "/") || original[j + 1] == UInt8(ascii: "*"))
+        if j == original.count || isComment {
+          keep = original.count - i
+          break
+        }
+        i += 1
+      }
+      suffix = keep
       lower = lower.advanced(by: prefix)
       upper = upper.advanced(by: -suffix)
       replacement = Array(replacement[prefix..<(replacement.count - suffix)])
@@ -206,8 +203,7 @@ public func emitDiagnostic(
     position: diagnostic.position,
     offset: sourceFileBufferOffset,
     highlights: diagnostic.highlights,
-    edits: attachFixIt ? (diagnostic.fixIts.first?.edits ?? []) : [],
-    trimEverything: ["replace non-breaking space with ' '", "insert 'if'"].contains(diagnostic.fixIts.first?.message.message ?? "")
+    edits: attachFixIt ? (diagnostic.fixIts.first?.edits ?? []) : []
   )
 
   if !attachFixIt {

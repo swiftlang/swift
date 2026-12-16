@@ -24,7 +24,7 @@ do {
 
   do {
     if something() {
-    // expected-error@+1:7 {{expected '{' or 'if' after 'else'; did you mean to write 'if'?}}{{11-11= if}}
+    // expected-cparser-error@+1:7 {{expected '{' or 'if' after 'else'; did you mean to write 'if'?}}{{11-11= if}} expected-astgen-error@+1:7 {{expected '{' or 'if' after 'else'; did you mean to write 'if'?}}{{7-11=else if}}
     } else something() { // Fix-it because all on one line.
     }
   }
