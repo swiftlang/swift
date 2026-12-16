@@ -1628,6 +1628,52 @@ TypeChecker::noncopyableOptionalPayloadCastKind(Type fromType, Type toType,
                               CheckedCastContextKind::None, dc);
 }
 
+/// Whether a dynamic cast from \p fromType to \p toType takes the bridging
+/// conversion that `isObjCBridgedTo()` accepts.
+///
+/// An explicit `x as P` may bridge `x` to its Objective-C class and then
+/// convert that object to the existential `P`.  A dynamic cast takes that path
+/// only if `P` is class-bound and `x` conforms to `_ObjectiveCBridgeable`.  The
+/// runtime bridges an `Error` to `NSError` only for an `NSError` or `NSObject`
+/// destination, and it does not box a value to satisfy a protocol.  So
+/// `error is CustomStringConvertible` is false for an error type that does not
+/// conform, even though `NSError` does.
+static bool dynamicCastFollowsObjCBridging(Type fromType, Type toType,
+                                           DeclContext *dc) {
+  fromType = fromType->lookThroughAllOptionalTypes();
+  toType = toType->lookThroughAllOptionalTypes();
+
+  // Collections are bridged element by element.
+  if (auto fromElt = fromType->getArrayElementType())
+    if (auto toElt = toType->getArrayElementType())
+      return dynamicCastFollowsObjCBridging(fromElt, toElt, dc);
+  if (auto fromKeyValue = ConstraintSystem::isDictionaryType(fromType))
+    if (auto toKeyValue = ConstraintSystem::isDictionaryType(toType))
+      return dynamicCastFollowsObjCBridging(fromKeyValue->first,
+                                            toKeyValue->first, dc) &&
+             dynamicCastFollowsObjCBridging(fromKeyValue->second,
+                                            toKeyValue->second, dc);
+  if (auto fromElt = ConstraintSystem::isSetType(fromType))
+    if (auto toElt = ConstraintSystem::isSetType(toType))
+      return dynamicCastFollowsObjCBridging(*fromElt, *toElt, dc);
+
+  // Only a conversion into an existential is in question.
+  if (!toType->isExistentialType() || toType->isAnyObject())
+    return true;
+
+  // A collection's elements might convert without bridging.
+  if (TypeChecker::isConvertibleTo(fromType, toType, dc))
+    return true;
+
+  if (!toType->getExistentialLayout().requiresClass())
+    return false;
+
+  auto *bridgeable = dc->getASTContext().getProtocol(
+      KnownProtocolKind::ObjectiveCBridgeable);
+  return bridgeable &&
+         checkConformance(fromType, bridgeable, /*allowMissing=*/false);
+}
+
 CheckedCastKind
 TypeChecker::typeCheckCheckedCast(Type fromType, Type toType,
                                   CheckedCastContextKind contextKind,
@@ -1681,7 +1727,10 @@ TypeChecker::typeCheckCheckedCast(Type fromType, Type toType,
     return CheckedCastKind::BridgingCoercion;
   }
 
-  if (isObjCBridgedTo(fromType, toType, dc)){
+  // A bridging conversion always succeeds only if the runtime takes it too.
+  // Otherwise, treat this like any other dynamic cast.
+  if (isObjCBridgedTo(fromType, toType, dc) &&
+      dynamicCastFollowsObjCBridging(fromType, toType, dc)) {
     return CheckedCastKind::BridgingCoercion;
   }
 
