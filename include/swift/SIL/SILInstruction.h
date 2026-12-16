@@ -9483,6 +9483,10 @@ public:
     /// The marked address holds `self` in a derived class initializer, which
     /// may be used before `super.init` initializes its superclass part.
     MissingSuperInit,
+    
+    /// The marked address was left partially initialized with an active
+    /// deinit.
+    PartiallyInitializedDeinit,
   };
 
 private:

@@ -300,6 +300,8 @@ NOTE(initial_value_provided_in_let_decl,none,
 ERROR(definite_init_bug_unknown_storage,none,
       "initialization of this value cannot be verified. This is a compiler bug. "
       "Please file a bug with a small example of the bug", ())
+ERROR(partially_initialized_deinit,none,
+      "noncopyable value '%0' has a 'deinit', so its members cannot be consumed from without being reinitialized", (StringRef))
 ERROR(mutation_of_property_of_immutable_value,none,
       "cannot mutate %select{property %0|subscript}1 of immutable value '%2'",
       (DeclBaseName, bool, StringRef))
