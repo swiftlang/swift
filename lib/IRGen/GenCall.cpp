@@ -5289,6 +5289,33 @@ bool irgen::addNativeArgument(IRGenFunction &IGF,
   }
 }
 
+/// Store the direct C ABI parameter \p AI from \p in to memory at \p addr,
+/// which must be at least as large as the coerced type of \p AI.
+static void
+emitDirectForeignParameterToMemory(IRGenFunction &IGF, Explosion &in,
+                                   const clang::CodeGen::ABIArgInfo &AI,
+                                   Address addr) {
+  bool IsDirectFlattened = AI.isDirect() && AI.getCanBeFlattened();
+  llvm::Type *coercionTy = AI.getCoerceToType();
+
+  Address coercedAddr = IGF.Builder.CreateElementBitCast(addr, coercionTy);
+
+  // Break down a struct expansion if necessary.
+  if (IsDirectFlattened && isa<llvm::StructType>(coercionTy)) {
+    auto expansionTy = cast<llvm::StructType>(coercionTy);
+    auto layout = IGF.IGM.DataLayout.getStructLayout(expansionTy);
+    for (unsigned i = 0, e = expansionTy->getNumElements(); i != e; ++i) {
+      auto fieldOffset = Size(layout->getElementOffset(i));
+      auto fieldAddr = IGF.Builder.CreateStructGEP(coercedAddr, i, fieldOffset);
+      IGF.Builder.CreateStore(in.claimNext(), fieldAddr);
+    }
+
+  // Otherwise, store the single scalar.
+  } else {
+    IGF.Builder.CreateStore(in.claimNext(), coercedAddr);
+  }
+}
+
 /// Emit a direct parameter that was passed under a C-based CC.
 static void emitDirectForeignParameter(IRGenFunction &IGF, Explosion &in,
                                        const clang::CodeGen::ABIArgInfo &AI,
@@ -5335,24 +5362,8 @@ static void emitDirectForeignParameter(IRGenFunction &IGF, Explosion &in,
   StackAddress temporary =
     allocateForCoercion(IGF, coercionTy, paramTI.getStorageType(), "");
 
-  // Write the input parameters into the temporary:
-  Address coercedAddr =
-    IGF.Builder.CreateElementBitCast(temporary.getAddress(), coercionTy);
-
-  // Break down a struct expansion if necessary.
-  if (IsDirectFlattened && isa<llvm::StructType>(coercionTy)) {
-    auto expansionTy = cast<llvm::StructType>(coercionTy);
-    auto layout = IGF.IGM.DataLayout.getStructLayout(expansionTy);
-    for (unsigned i = 0, e = expansionTy->getNumElements(); i != e; ++i) {
-      auto fieldOffset = Size(layout->getElementOffset(i));
-      auto fieldAddr = IGF.Builder.CreateStructGEP(coercedAddr, i, fieldOffset);
-      IGF.Builder.CreateStore(in.claimNext(), fieldAddr);
-    }
-
-  // Otherwise, store the single scalar.
-  } else {
-    IGF.Builder.CreateStore(in.claimNext(), coercedAddr);
-  }
+  // Write the input parameters into the temporary.
+  emitDirectForeignParameterToMemory(IGF, in, AI, temporary.getAddress());
 
   // Pull out the elements.
   auto paramAddress =
