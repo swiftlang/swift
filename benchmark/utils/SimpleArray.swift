@@ -11,9 +11,8 @@ struct Header {
 public final class SimpleArray<T> {
   @usableFromInline let storage: ManagedBuffer<Header, T>
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(__always)
-  @inlinable
   var count: Int {
     get {
       return self.storage.withUnsafeMutablePointerToHeader { return $0.pointee.count }
@@ -23,9 +22,8 @@ public final class SimpleArray<T> {
     }
   }
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(__always)
-  @inlinable
   var capacity: Int {
     return self.storage.withUnsafeMutablePointerToHeader { return $0.pointee.capacity }
   }
@@ -36,9 +34,8 @@ public final class SimpleArray<T> {
     }
   }
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(__always)
-  @inlinable
   func append_internal(_ element: __owned T) {
     guard count < capacity else {
       fatalError("Array is full")

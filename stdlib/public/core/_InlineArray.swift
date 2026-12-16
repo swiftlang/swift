@@ -577,14 +577,14 @@ extension _InlineArray where Element: ~Copyable & Equatable {
   /// - Parameters:
   ///   - lhs: An array to compare.
   ///   - rhs: Another array to compare.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal static func ==(lhs: borrowing Self, rhs: borrowing Self) -> Bool {
     lhs.span._elementsEqual(to: rhs.span)
   }
 }
 
 extension _InlineArray where Element: ~Copyable & Hashable {
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal func hash(into hasher: inout Hasher) {
     span._hashContents(into: &hasher)
   }
