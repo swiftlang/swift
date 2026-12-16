@@ -79,13 +79,13 @@ var c = C().map
 
 var c2 = C().map // expected-note {{callee is here}}
 
-{ // expected-warning {{braces here form a trailing closure separated from its callee by multiple newlines}} expected-astgen-note {{did you mean to use a 'do' statement?}}
+{ // expected-warning {{braces here form a trailing closure separated from its callee by multiple newlines}}
   $0 + 1
 }
 
 var c3 = C().map // expected-note {{callee is here}}
 // blah blah blah
-{ // expected-warning {{braces here form a trailing closure separated from its callee by multiple newlines}} expected-astgen-note {{did you mean to use a 'do' statement?}}
+{ // expected-warning {{braces here form a trailing closure separated from its callee by multiple newlines}}
   $0 + 1
 }
 

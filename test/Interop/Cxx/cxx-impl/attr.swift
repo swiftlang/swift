@@ -29,11 +29,11 @@ func keywordName() {}
 
 // C++ operator names must be enclosed in backticks.
 // expected-cparser-error@+1{{C++ operator name in 'cxx' attribute must be enclosed in backticks}} expected-astgen-error@+1 {{unexpected code '@cxx(' before operator declaration}}
-@cxx(operator+) // expected-astgen-error {{operator must be declared as 'prefix', 'postfix', or 'infix'}} expected-astgen-error {{')' is not allowed in operator names}}
+@cxx(operator+) // expected-astgen-error {{operator must be declared as 'prefix', 'postfix', or 'infix'}} expected-astgen-error {{')' is not allowed in operator names}} expected-astgen-note {{insert 'prefix'}} expected-astgen-note {{insert 'infix'}} expected-astgen-note {{insert 'postfix'}}
 func plainOperatorName(x: Int32) -> Int32 { return x }
 
 // expected-cparser-error@+1{{C++ operator name in 'cxx' attribute must be enclosed in backticks}} expected-astgen-error@+1 {{unexpected code '@cxx(' before operator declaration}}
-@cxx(operator()) // expected-astgen-error {{operator must be declared as 'prefix', 'postfix', or 'infix'}} expected-astgen-error {{'())' is not allowed in operator names}}
+@cxx(operator()) // expected-astgen-error {{operator must be declared as 'prefix', 'postfix', or 'infix'}} expected-astgen-error {{'())' is not allowed in operator names}} expected-astgen-note {{insert 'prefix'}} expected-astgen-note {{insert 'infix'}} expected-astgen-note {{insert 'postfix'}}
 func plainCallOperatorName(x: Int32) -> Int32 { return x }
 
 

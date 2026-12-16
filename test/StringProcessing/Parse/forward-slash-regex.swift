@@ -65,11 +65,11 @@ _ = (!/x/)
 // expected-error@-1 {{cannot convert value of type 'Regex<Substring>' to expected argument type 'Bool'}}
 
 _ = !/ /
-// expected-cparser-error@-1 {{regex literal may not start with space; add backslash to escape}} expected-astgen-error@-1 {{bare slash regex literal may not start with space}}
+// expected-cparser-error@-1 {{regex literal may not start with space; add backslash to escape}} expected-astgen-error@-1 {{bare slash regex literal may not start with space}} expected-astgen-note@-1 {{convert to extended regex literal with '#'}} expected-astgen-note@-1 {{insert '\\'}}
 // expected-error@-2 {{cannot convert value of type 'Regex<Substring>' to expected argument type 'Bool'}}
 
 _ = !!/ /
-// expected-cparser-error@-1 {{regex literal may not start with space; add backslash to escape}} expected-astgen-error@-1 {{bare slash regex literal may not start with space}}
+// expected-cparser-error@-1 {{regex literal may not start with space; add backslash to escape}} expected-astgen-error@-1 {{bare slash regex literal may not start with space}} expected-astgen-note@-1 {{convert to extended regex literal with '#'}} expected-astgen-note@-1 {{insert '\\'}}
 
 _ = !!/x/
 _ = (!!/x/)
@@ -131,7 +131,7 @@ _ = /x/...
 // expected-error@-1 {{unary operator '...' cannot be applied to an operand of type 'Regex<Substring>'}}
 
 do {
-  _ = /x /... // expected-astgen-error {{'/' is not a prefix unary operator}} expected-astgen-error {{unexpected code '...' in 'do' statement}}
+  _ = /x /... // expected-astgen-error {{'/' is not a prefix unary operator}} expected-astgen-error {{unexpected code '...' in 'do' statement}} expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
   // expected-error@-1 {{'/' is not a prefix unary operator}}
   // expected-cparser-error@-2 {{consecutive statements on a line must be separated by ';'}} expected-astgen-error@-2 {{expected expression in operator}}
   // expected-cparser-error@-3 {{operator with postfix spacing cannot start a subexpression}} expected-astgen-error@-3 {{consecutive statements on a line must be separated by newline or ';'}}
@@ -437,11 +437,11 @@ _ = (^/x)/
 
 _ = (!!/x/)
 
-_ = ^/"/" // expected-astgen-note {{to match this opening}} expected-astgen-warning {{string literal is unused}} expected-astgen-error {{to end string literal}}
+_ = ^/"/" // expected-astgen-note {{to match this opening}} expected-astgen-warning {{string literal is unused}} expected-astgen-error {{to end string literal}} expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
 // expected-error@-1 {{'^' is not a prefix unary operator}}
 // expected-cparser-error@-2 {{unterminated string literal}} expected-astgen-error@-2 {{consecutive statements on a line must be separated by newline or ';'}}
 
-_ = ^/"[/" // expected-astgen-note {{to match this opening}} expected-astgen-warning {{string literal is unused}} expected-astgen-error {{to end string literal}}
+_ = ^/"[/" // expected-astgen-note {{to match this opening}} expected-astgen-warning {{string literal is unused}} expected-astgen-error {{to end string literal}} expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
 // expected-error@-1 {{'^' is not a prefix unary operator}}
 // expected-cparser-error@-2 {{unterminated string literal}} expected-astgen-error@-2 {{consecutive statements on a line must be separated by newline or ';'}}
 // expected-error@-3 {{cannot parse regular expression: expected custom character class members}}
@@ -455,7 +455,7 @@ _ = /./
 
 // You need to escape if you want a regex literal to start with these characters.
 _ = /\ /
-_ = / / // expected-cparser-error {{regex literal may not start with space; add backslash to escape}} {{6-6=\}} expected-astgen-error {{bare slash regex literal may not start with space}}
+_ = / / // expected-cparser-error {{regex literal may not start with space; add backslash to escape}} {{6-6=\}} expected-astgen-error {{bare slash regex literal may not start with space}} expected-astgen-note {{convert to extended regex literal with '#'}} expected-astgen-note {{insert '\\'}}
 _ = /  /
 // expected-cparser-error@-1 {{regex literal may not start with space; add backslash to escape}} {{6-6=\}}
 // expected-cparser-error@-2 {{regex literal may not end with space; use extended literal instead}} {{5-5=#}} {{9-9=#}} expected-astgen-error@-2 {{bare slash regex literal may not start with space}}
@@ -464,7 +464,7 @@ _ = /x\ /
 _ = /\ \ /
 
 // There are intentionally trailing spaces here
-_ = / // expected-astgen-note {{to match this opening '/'}}
+_ = / // expected-astgen-note {{to match this opening '/'}} expected-astgen-note {{convert to extended regex literal with '#'}} expected-astgen-note {{insert '\\'}}
 // expected-cparser-error@-1 {{unterminated regex literal}} expected-astgen-error@-1 {{expected '/' to end regex literal}}
 // expected-cparser-error@-2 {{regex literal may not start with space; add backslash to escape}} {{6-6=\}} expected-astgen-error@-2 {{bare slash regex literal may not start with space}}
 
