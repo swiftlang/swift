@@ -1652,6 +1652,10 @@ if(SWIFT_ENABLE_DISPATCH)
   include(Libdispatch)
 endif()
 
+# Keep C/C++ linker flags away from swiftc. Do this after Libdispatch, which
+# forwards CMAKE_SHARED_LINKER_FLAGS to its external project.
+swift_restrict_linker_flags_to_non_swift_targets()
+
 # Add all of the subdirectories, where we actually do work.
 add_subdirectory(include)
 if(SWIFT_INCLUDE_TOOLS)

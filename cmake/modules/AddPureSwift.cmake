@@ -102,21 +102,26 @@ function(_add_host_swift_compile_options name)
   # Note: This is safe at the moment because the 5.6 compat library only
   #       contains concurrency runtime fixes, and the compiler frontend does not
   #       use concurrency at the moment.
-  target_compile_options(${name} PRIVATE
-    $<$<COMPILE_LANGUAGE:Swift>:-runtime-compatibility-version>
-    $<$<COMPILE_LANGUAGE:Swift>:none>)
-
-  target_compile_options(${name} PRIVATE $<$<COMPILE_LANGUAGE:Swift>:-target;${SWIFT_HOST_TRIPLE}>)
+  set(driver_options
+    -runtime-compatibility-version none
+    -target ${SWIFT_HOST_TRIPLE})
   if(BOOTSTRAPPING_MODE STREQUAL "CROSSCOMPILE")
     add_dependencies(${name} swift-stdlib-${SWIFT_SDK_${SWIFT_HOST_VARIANT_SDK}_LIB_SUBDIR}-${SWIFT_HOST_VARIANT_ARCH})
-    target_compile_options(${name} PRIVATE
-      $<$<COMPILE_LANGUAGE:Swift>:-sdk;${SWIFT_SDK_${SWIFT_HOST_VARIANT_SDK}_ARCH_${SWIFT_HOST_VARIANT_ARCH}_PATH};>
-      $<$<COMPILE_LANGUAGE:Swift>:-resource-dir;${SWIFTLIB_DIR};>)
+    list(APPEND driver_options
+      -sdk ${SWIFT_SDK_${SWIFT_HOST_VARIANT_SDK}_ARCH_${SWIFT_HOST_VARIANT_ARCH}_PATH}
+      -resource-dir ${SWIFTLIB_DIR})
     if(SWIFT_HOST_VARIANT_SDK STREQUAL "ANDROID" AND NOT "${SWIFT_ANDROID_NDK_PATH}" STREQUAL "")
       swift_android_tools_path(${SWIFT_HOST_VARIANT_ARCH} tools_path)
-      target_compile_options(${name} PRIVATE $<$<COMPILE_LANGUAGE:Swift>:-tools-directory;${tools_path};>)
+      list(APPEND driver_options -tools-directory ${tools_path})
     endif()
   endif()
+  # With CMP0157 NEW, Swift targets are linked in a separate step which doesn't
+  # receive the compile options. These options also affect linking, e.g. the
+  # architecture to link for or the compatibility libraries to link against.
+  target_compile_options(${name} PRIVATE
+    "$<$<COMPILE_LANGUAGE:Swift>:${driver_options}>")
+  target_link_options(${name} PRIVATE
+    "$<$<LINK_LANGUAGE:Swift>:${driver_options}>")
 
   target_compile_options(${name} PRIVATE
     $<$<COMPILE_LANGUAGE:Swift>:-color-diagnostics>
