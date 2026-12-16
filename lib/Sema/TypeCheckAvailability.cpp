@@ -2050,13 +2050,8 @@ checkNoncopyableCastingAvailability(Type srcType, Type targetType,
   if (!target->isNoncopyable() && !target->isAnyExistentialType())
     return false;
 
-  // Without NoncopyableCasting, we can't reach casts that
-  // aren't supported in old runtimes
-  auto &ctx = refDC->getASTContext();
-  if (!ctx.LangOpts.hasFeature(Feature::NoncopyableCasting))
-    return false;
-
   // Check whether the new runtime support is present
+  auto &ctx = refDC->getASTContext();
   return TypeChecker::checkAvailability(
       refLoc,
       ctx.getDynamicCastTestAvailability(),

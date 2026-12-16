@@ -22,6 +22,30 @@
 
 ## Swift 6.5
 
+* [SE-0572][]:
+  Noncopyable values can now be the source or the destination of a dynamic
+  cast. `is`, `as?`, `as!`, and cast patterns in `switch`, `if case`,
+  `if let`, and `guard let` work with noncopyable concrete types, generic
+  parameters, and existentials such as `any P & ~Copyable`. An `is` test only
+  borrows its operand, and a cast consumes its source only when it succeeds,
+  so the original value is still available after a failed cast:
+
+  ```swift
+  protocol Shape: ~Copyable {}
+  struct Circle: Shape, ~Copyable { var radius: Double }
+
+  func area(_ shape: consuming any Shape & ~Copyable) -> Double {
+    if let circle = shape as? Circle {
+      return .pi * circle.radius * circle.radius
+    }
+    // `shape` was not consumed by the failed cast.
+    return measure(consume shape)
+  }
+  ```
+
+  Some forms require updated runtime support and the compiler
+  will emit an error for these forms if you attempt to back-deploy.
+
 * [SE-0558][]:
   Introduced bulk update operations for `MutableSpan` and `MutableRawSpan`.
   `updateAll(copying:)` and `updateSubrange(_:copying:)` copy from a `Span`
@@ -11456,6 +11480,7 @@ using the `.dynamicType` member to retrieve the type of an expression should mig
 [SE-0552]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0552-float-pi-rounding.md
 [SE-0558]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0558-mutablespan-bulk-updates.md
 [SE-0564]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0564-split-continuations.md
+[SE-0572]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0572-dynamic-casting-of-noncopyable-values.md
 [#64927]: <https://github.com/apple/swift/issues/64927>
 [#42697]: <https://github.com/apple/swift/issues/42697>
 [#42728]: <https://github.com/apple/swift/issues/42728>

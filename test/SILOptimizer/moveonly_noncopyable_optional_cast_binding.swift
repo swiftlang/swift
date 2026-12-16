@@ -1,6 +1,4 @@
-// RUN: %target-swift-emit-sil %s -target %target-future-triple -sil-verify-all -verify -enable-experimental-feature NoncopyableCasting
-
-// REQUIRES: swift_feature_NoncopyableCasting
+// RUN: %target-swift-emit-sil %s -target %target-future-triple -sil-verify-all -verify
 
 // `if let v = x as? T` over a non-`Copyable` subject consumes the subject only
 // on success (the same operation as `if case let v as T = x`), so a chain of

@@ -1,6 +1,5 @@
-// RUN: %target-run-simple-swift(-target %target-future-triple -enable-experimental-feature NoncopyableCasting) | %FileCheck %s
+// RUN: %target-run-simple-swift(-target %target-future-triple) | %FileCheck %s
 
-// REQUIRES: swift_feature_NoncopyableCasting
 // REQUIRES: executable_test
 
 // Testing a noncopyable existential's type without consuming it requires

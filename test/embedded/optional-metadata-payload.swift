@@ -1,7 +1,6 @@
-// RUN: %target-swift-emit-ir %s -enable-experimental-feature Embedded -enable-experimental-feature NoncopyableCasting -parse-as-library -module-name main | %FileCheck %s
+// RUN: %target-swift-emit-ir %s -enable-experimental-feature Embedded -parse-as-library -module-name main | %FileCheck %s
 
 // REQUIRES: swift_feature_Embedded
-// REQUIRES: swift_feature_NoncopyableCasting
 
 // A cast whose source is an Optional of a non-`Copyable` existential is a cast
 // of the Optional itself, which the runtime unwraps. Embedded Optional metadata

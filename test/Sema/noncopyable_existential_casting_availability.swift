@@ -1,6 +1,5 @@
-// RUN: %target-typecheck-verify-swift -target %target-cpu-apple-macosx13.0 -enable-experimental-feature NoncopyableCasting
+// RUN: %target-typecheck-verify-swift -target %target-cpu-apple-macosx13.0
 
-// REQUIRES: swift_feature_NoncopyableCasting
 // REQUIRES: OS=macosx
 
 // Casting out of a non-'Copyable' existential needs runtime support that older

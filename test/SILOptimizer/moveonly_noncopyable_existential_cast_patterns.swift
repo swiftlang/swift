@@ -1,6 +1,4 @@
-// RUN: %target-swift-emit-sil %s -target %target-future-triple -sil-verify-all -verify -enable-experimental-feature NoncopyableCasting
-
-// REQUIRES: swift_feature_NoncopyableCasting
+// RUN: %target-swift-emit-sil %s -target %target-future-triple -sil-verify-all -verify
 
 // A cast pattern over a noncopyable existential consumes its subject directly
 // out of the subject's own storage, so that a *failed* cast can leave the

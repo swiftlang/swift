@@ -15,13 +15,12 @@
 // the default target uses the fallback (general entry point plus a scratch
 // buffer), the future target uses `swift_dynamicCastTest`.
 
-// RUN: %target-run-simple-swift(-enable-experimental-feature NoncopyableCasting) | %FileCheck %s
-// RUN: %target-run-simple-swift(-O -enable-experimental-feature NoncopyableCasting) | %FileCheck %s
-// RUN: %target-run-simple-swift(-target %target-future-triple -enable-experimental-feature NoncopyableCasting) | %FileCheck %s
-// RUN: %target-run-simple-swift(-O -target %target-future-triple -enable-experimental-feature NoncopyableCasting) | %FileCheck %s
+// RUN: %target-run-simple-swift | %FileCheck %s
+// RUN: %target-run-simple-swift(-O) | %FileCheck %s
+// RUN: %target-run-simple-swift(-target %target-future-triple) | %FileCheck %s
+// RUN: %target-run-simple-swift(-O -target %target-future-triple) | %FileCheck %s
 
 // REQUIRES: executable_test
-// REQUIRES: swift_feature_NoncopyableCasting
 
 // The future-triple lines need `swift_dynamicCastTest`, which only a new enough
 // runtime has.
