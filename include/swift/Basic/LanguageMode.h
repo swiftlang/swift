@@ -75,6 +75,9 @@ public:
   /// with `-swift-version`.
   std::string versionString() const;
 
+  /// Returns the effective language version for this language mode.
+  version::Version effectiveLanguageVersion() const;
+
   SWIFT_DEBUG_DUMP;
 };
 
