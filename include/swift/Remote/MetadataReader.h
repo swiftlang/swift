@@ -2957,7 +2957,8 @@ private:
           }
 
           case GenericRequirementKind::SameType:
-          case GenericRequirementKind::BaseClass: {
+          case GenericRequirementKind::BaseClass:
+          case GenericRequirementKind::SameShape: {
             // Demangle the right-hand type.
             auto typeAddress = resolveRelativeField(descriptor, req.Type);
             swift::Demangle::NodePointer type =
@@ -2970,6 +2971,8 @@ private:
             Node::Kind nodeKind;
             if (req.Flags.getKind() == GenericRequirementKind::SameType)
               nodeKind = Node::Kind::DependentGenericSameTypeRequirement;
+            else if (req.Flags.getKind() == GenericRequirementKind::SameShape)
+              nodeKind = Node::Kind::DependentGenericSameShapeRequirement;
             else
               nodeKind = Node::Kind::DependentGenericConformanceRequirement;
 
@@ -3011,10 +3014,56 @@ private:
             break;
           }
 
-          case GenericRequirementKind::SameShape:
-            llvm_unreachable("Implement me");
-          case GenericRequirementKind::InvertedProtocols:
-            llvm_unreachable("Implement me");
+          case GenericRequirementKind::InvertedProtocols: {
+            auto protocols = req.InvertedProtocols.Protocols;
+            if (req.InvertedProtocols.GenericParamIndex == 0xFFFF) {
+              // InvertibleProtocolSet::allExcept(*invertible) encodes a
+              // positive conformance to the single omitted invertible protocol.
+              const char *protoName = nullptr;
+#define INVERTIBLE_PROTOCOL(Name, Bit)                                         \
+              if (protocols == InvertibleProtocolSet::allExcept(               \
+                                   InvertibleProtocolKind::Name))              \
+                protoName = #Name;
+#include "swift/ABI/InvertibleProtocols.def"
+              if (!protoName) {
+                failed = true;
+                break;
+              }
+              auto protoNode = dem.createNode(Node::Kind::Protocol);
+              protoNode->addChild(
+                  dem.createNode(Node::Kind::Module, "Swift"), dem);
+              protoNode->addChild(
+                  dem.createNode(Node::Kind::Identifier, protoName), dem);
+              auto typeNode = dem.createNode(Node::Kind::Type);
+              typeNode->addChild(protoNode, dem);
+
+              auto reqNode = dem.createNode(
+                  Node::Kind::DependentGenericConformanceRequirement);
+              reqNode->addChild(subject, dem);
+              reqNode->addChild(typeNode, dem);
+              signatureNode->addChild(reqNode, dem);
+            } else {
+#define INVERTIBLE_PROTOCOL(Name, Bit)                                         \
+              if (protocols.contains(InvertibleProtocolKind::Name)) {          \
+                auto reqNode = dem.createNode(                                 \
+                    Node::Kind::DependentGenericInverseConformanceRequirement); \
+                reqNode->addChild(subject, dem);                               \
+                reqNode->addChild(                                             \
+                    dem.createNode(                                            \
+                        Node::Kind::Index,                                     \
+                        static_cast<uint64_t>(InvertibleProtocolKind::Name)),  \
+                    dem);                                                      \
+                signatureNode->addChild(reqNode, dem);                         \
+                protocols.remove(InvertibleProtocolKind::Name);                \
+              }
+#include "swift/ABI/InvertibleProtocols.def"
+              if (!protocols.empty()) {
+                failed = true;
+                break;
+              }
+            }
+            break;
+          }
           }
         }
 

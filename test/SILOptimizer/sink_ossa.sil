@@ -1,0 +1,850 @@
+// RUN: %target-sil-opt -enable-sil-verify-all %s -code-sinking | %FileCheck %s
+
+sil_stage canonical
+
+import Builtin
+import Swift
+import SwiftShims
+
+class X {
+  @_hasStorage var i: Int
+  func ping() -> Int
+}
+
+class Y : X {
+}
+
+class Z {
+  @_hasStorage var i: Builtin.Int64
+}
+
+struct S {
+  var x: X
+  var i: Int
+}
+
+sil @use_int : $@convention(thin) (Int) -> ()
+sil @use_x : $@convention(thin) (@guaranteed X) -> ()
+sil @use_ptr : $@convention(thin) (Builtin.RawPointer) -> ()
+
+sil_global private @global_object : $Z = {
+  %0 = integer_literal $Builtin.Int64, 0
+  %initval = object $Z (%0 : $Builtin.Int64)
+}
+
+// CHECK-LABEL: sil [ossa] @sink_guaranteed_forwarding :
+// CHECK:       bb0(%0 : @guaranteed $Y):
+// CHECK-NEXT:    cond_br undef, bb1, bb2
+// CHECK:       bb1:
+// CHECK-NEXT:    upcast %0
+// CHECK-NEXT:    class_method
+// CHECK-NEXT:    apply
+// CHECK:       } // end sil function 'sink_guaranteed_forwarding'
+sil [ossa] @sink_guaranteed_forwarding : $@convention(thin) (@guaranteed Y) -> () {
+bb0(%0 : @guaranteed $Y):
+  %1 = upcast %0 to $X
+  %2 = class_method %1, #X.ping : (X) -> () -> Int, $@convention(method) (@guaranteed X) -> Int
+  cond_br undef, bb1, bb2
+
+bb1:
+  %3 = apply %2(%1) : $@convention(method) (@guaranteed X) -> Int
+  br bb3
+
+bb2:
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @sink_into_borrow_scope :
+// CHECK:       bb0(%0 : @owned $X):
+// CHECK-NEXT:    begin_borrow
+// CHECK-NEXT:    cond_br undef, bb1, bb2
+// CHECK:       bb1:
+// CHECK-NEXT:    ref_element_addr
+// CHECK-NEXT:    load [trivial]
+// CHECK:       } // end sil function 'sink_into_borrow_scope'
+sil [ossa] @sink_into_borrow_scope : $@convention(thin) (@owned X) -> () {
+bb0(%0 : @owned $X):
+  %1 = begin_borrow %0
+  %2 = ref_element_addr %1, #X.i
+  cond_br undef, bb1, bb2
+
+bb1:
+  %3 = load [trivial] %2
+  end_borrow %1
+  br bb3
+
+bb2:
+  end_borrow %1
+  br bb3
+
+bb3:
+  destroy_value %0
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @sink_guaranteed_struct_extract :
+// CHECK:       bb0(%0 : @guaranteed $S):
+// CHECK-NEXT:    cond_br undef, bb1, bb2
+// CHECK:       bb1:
+// CHECK-NEXT:    struct_extract %0, #S.x
+// CHECK:         function_ref @use_x
+// CHECK-NEXT:    apply
+// CHECK:       } // end sil function 'sink_guaranteed_struct_extract'
+sil [ossa] @sink_guaranteed_struct_extract : $@convention(thin) (@guaranteed S) -> () {
+bb0(%0 : @guaranteed $S):
+  %1 = struct_extract %0, #S.x
+  %f = function_ref @use_x : $@convention(thin) (@guaranteed X) -> ()
+  cond_br undef, bb1, bb2
+
+bb1:
+  %3 = apply %f(%1) : $@convention(thin) (@guaranteed X) -> ()
+  br bb3
+
+bb2:
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// A trivial result is not bound to the borrow scope.
+// CHECK-LABEL: sil [ossa] @dont_sink_trivial_extract_out_of_borrow_scope :
+// CHECK:         begin_borrow
+// CHECK-NEXT:    struct_extract
+// CHECK-NEXT:    end_borrow
+// CHECK:       } // end sil function 'dont_sink_trivial_extract_out_of_borrow_scope'
+sil [ossa] @dont_sink_trivial_extract_out_of_borrow_scope : $@convention(thin) (@owned S) -> () {
+bb0(%0 : @owned $S):
+  %1 = begin_borrow %0
+  %2 = struct_extract %1, #S.i
+  end_borrow %1
+  destroy_value %0
+  cond_br undef, bb1, bb2
+
+bb1:
+  %f = function_ref @use_int : $@convention(thin) (Int) -> ()
+  %3 = apply %f(%2) : $@convention(thin) (Int) -> ()
+  br bb3
+
+bb2:
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @dont_sink_pointer_escape :
+// CHECK:         begin_borrow
+// CHECK-NEXT:    ref_to_raw_pointer
+// CHECK-NEXT:    end_borrow
+// CHECK:       } // end sil function 'dont_sink_pointer_escape'
+sil [ossa] @dont_sink_pointer_escape : $@convention(thin) (@owned X) -> () {
+bb0(%0 : @owned $X):
+  %1 = begin_borrow %0
+  %2 = ref_to_raw_pointer %1 to $Builtin.RawPointer
+  end_borrow %1
+  destroy_value %0
+  cond_br undef, bb1, bb2
+
+bb1:
+  %f = function_ref @use_ptr : $@convention(thin) (Builtin.RawPointer) -> ()
+  %3 = apply %f(%2) : $@convention(thin) (Builtin.RawPointer) -> ()
+  br bb3
+
+bb2:
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @sink_instantaneous_use_within_borrow_scope :
+// CHECK:       bb0(%0 : @owned $X):
+// CHECK-NEXT:    begin_borrow
+// CHECK-NEXT:    cond_br undef, bb1, bb2
+// CHECK:       bb1:
+// CHECK-NEXT:    class_method
+// CHECK-NEXT:    apply
+// CHECK:       } // end sil function 'sink_instantaneous_use_within_borrow_scope'
+sil [ossa] @sink_instantaneous_use_within_borrow_scope : $@convention(thin) (@owned X) -> () {
+bb0(%0 : @owned $X):
+  %1 = begin_borrow %0
+  %2 = class_method %1, #X.ping : (X) -> () -> Int, $@convention(method) (@guaranteed X) -> Int
+  cond_br undef, bb1, bb2
+
+bb1:
+  %3 = apply %2(%1) : $@convention(method) (@guaranteed X) -> Int
+  end_borrow %1
+  br bb3
+
+bb2:
+  end_borrow %1
+  br bb3
+
+bb3:
+  destroy_value %0
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @sink_instantaneous_use_before_end_borrow :
+// CHECK:       bb1:
+// CHECK-NEXT:    ref_to_raw_pointer
+// CHECK-NEXT:    end_borrow
+// CHECK:       } // end sil function 'sink_instantaneous_use_before_end_borrow'
+sil [ossa] @sink_instantaneous_use_before_end_borrow : $@convention(thin) (@owned X) -> () {
+bb0(%0 : @owned $X):
+  %1 = begin_borrow %0
+  %2 = ref_to_raw_pointer %1 to $Builtin.RawPointer
+  cond_br undef, bb1, bb2
+
+bb1:
+  end_borrow %1
+  %f = function_ref @use_ptr : $@convention(thin) (Builtin.RawPointer) -> ()
+  %3 = apply %f(%2) : $@convention(thin) (Builtin.RawPointer) -> ()
+  br bb3
+
+bb2:
+  end_borrow %1
+  br bb3
+
+bb3:
+  destroy_value %0
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @dont_sink_address_escape_out_of_borrow_scope :
+// CHECK:         ref_element_addr
+// CHECK-NEXT:    address_to_pointer
+// CHECK-NEXT:    end_borrow
+// CHECK:       } // end sil function 'dont_sink_address_escape_out_of_borrow_scope'
+sil [ossa] @dont_sink_address_escape_out_of_borrow_scope : $@convention(thin) (@owned X) -> () {
+bb0(%0 : @owned $X):
+  %1 = begin_borrow %0
+  %2 = ref_element_addr %1, #X.i
+  %3 = address_to_pointer %2 to $Builtin.RawPointer
+  end_borrow %1
+  destroy_value %0
+  cond_br undef, bb1, bb2
+
+bb1:
+  %f = function_ref @use_ptr : $@convention(thin) (Builtin.RawPointer) -> ()
+  %4 = apply %f(%3) : $@convention(thin) (Builtin.RawPointer) -> ()
+  br bb3
+
+bb2:
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @sink_address_escape_within_borrow_scope :
+// CHECK:       bb1:
+// CHECK-NEXT:    ref_element_addr
+// CHECK-NEXT:    address_to_pointer
+// CHECK:       } // end sil function 'sink_address_escape_within_borrow_scope'
+sil [ossa] @sink_address_escape_within_borrow_scope : $@convention(thin) (@guaranteed X) -> () {
+bb0(%0 : @guaranteed $X):
+  %1 = ref_element_addr %0, #X.i
+  %2 = address_to_pointer %1 to $Builtin.RawPointer
+  cond_br undef, bb1, bb2
+
+bb1:
+  %f = function_ref @use_ptr : $@convention(thin) (Builtin.RawPointer) -> ()
+  %3 = apply %f(%2) : $@convention(thin) (Builtin.RawPointer) -> ()
+  br bb3
+
+bb2:
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @dont_sink_unchecked_ownership_out_of_borrow_scope :
+// CHECK:         load_borrow
+// CHECK-NEXT:    unchecked_ownership
+// CHECK-NEXT:    end_borrow
+// CHECK:       } // end sil function 'dont_sink_unchecked_ownership_out_of_borrow_scope'
+sil [ossa] @dont_sink_unchecked_ownership_out_of_borrow_scope : $@convention(thin) (@inout S, @owned S) -> () {
+bb0(%0 : $*S, %1 : @owned $S):
+  %2 = load_borrow %0
+  %3 = unchecked_ownership %2, forwarding: @none
+  end_borrow %2
+  store %1 to [assign] %0
+  cond_br undef, bb1, bb2
+
+bb1:
+  %4 = struct_extract %3, #S.i
+  %f = function_ref @use_int : $@convention(thin) (Int) -> ()
+  %5 = apply %f(%4) : $@convention(thin) (Int) -> ()
+  br bb3
+
+bb2:
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @dont_sink_consuming :
+// CHECK:       bb0(%0 : @owned $Y):
+// CHECK-NEXT:    upcast %0
+// CHECK-NEXT:    cond_br
+// CHECK:       } // end sil function 'dont_sink_consuming'
+sil [ossa] @dont_sink_consuming : $@convention(thin) (@owned Y) -> () {
+bb0(%0 : @owned $Y):
+  %1 = upcast %0 to $X
+  cond_br undef, bb1, bb2
+
+bb1:
+  %f = function_ref @use_x : $@convention(thin) (@guaranteed X) -> ()
+  %3 = apply %f(%1) : $@convention(thin) (@guaranteed X) -> ()
+  destroy_value %1
+  br bb3
+
+bb2:
+  destroy_value %1
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @dont_sink_instantaneous_use_of_owned :
+// CHECK:       bb0(%0 : @owned $X):
+// CHECK-NEXT:    class_method %0
+// CHECK-NEXT:    destroy_value %0
+// CHECK:       } // end sil function 'dont_sink_instantaneous_use_of_owned'
+sil [ossa] @dont_sink_instantaneous_use_of_owned : $@convention(thin) (@owned X) -> () {
+bb0(%0 : @owned $X):
+  %1 = class_method %0, #X.ping : (X) -> () -> Int, $@convention(method) (@guaranteed X) -> Int
+  destroy_value %0
+  cond_br undef, bb1, bb2
+
+bb1:
+  %2 = enum $Optional<@convention(method) (@guaranteed X) -> Int>, #Optional.some!enumelt, %1
+  br bb3
+
+bb2:
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @sink_chain :
+// CHECK:       bb0(%0 : $Builtin.RawPointer, %1 : $Builtin.Word):
+// CHECK-NEXT:    cond_br undef, bb1, bb2
+// CHECK:       bb1:
+// CHECK-NEXT:    pointer_to_address
+// CHECK-NEXT:    index_addr
+// CHECK-NEXT:    load [trivial]
+// CHECK:       } // end sil function 'sink_chain'
+sil [ossa] @sink_chain : $@convention(thin) (Builtin.RawPointer, Builtin.Word) -> () {
+bb0(%0 : $Builtin.RawPointer, %1 : $Builtin.Word):
+  %2 = pointer_to_address %0 to [strict] $*Int
+  %3 = index_addr %2, %1
+  cond_br undef, bb1, bb2
+
+bb1:
+  %4 = load [trivial] %3
+  br bb3
+
+bb2:
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @dont_sink_into_loop :
+// CHECK:       bb0(%0 : $Builtin.RawPointer, %1 : $Builtin.Word):
+// CHECK-NEXT:    pointer_to_address
+// CHECK-NEXT:    index_addr
+// CHECK-NEXT:    br bb1
+// CHECK:       } // end sil function 'dont_sink_into_loop'
+sil [ossa] @dont_sink_into_loop : $@convention(thin) (Builtin.RawPointer, Builtin.Word) -> () {
+bb0(%0 : $Builtin.RawPointer, %1 : $Builtin.Word):
+  %2 = pointer_to_address %0 to [strict] $*Int
+  %3 = index_addr %2, %1
+  br bb1
+
+bb1:
+  %4 = load [trivial] %3
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb1
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @sink_within_loop :
+// CHECK:       bb1:
+// CHECK-NEXT:    cond_br undef, bb2, bb3
+// CHECK:       bb2:
+// CHECK-NEXT:    index_addr
+// CHECK-NEXT:    load [trivial]
+// CHECK:       } // end sil function 'sink_within_loop'
+sil [ossa] @sink_within_loop : $@convention(thin) (Builtin.RawPointer, Builtin.Word) -> () {
+bb0(%0 : $Builtin.RawPointer, %1 : $Builtin.Word):
+  %2 = pointer_to_address %0 to [strict] $*Int
+  br bb1
+
+bb1:
+  %3 = index_addr %2, %1
+  cond_br undef, bb2, bb3
+
+bb2:
+  %4 = load [trivial] %3
+  br bb1
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @sink_out_of_loop :
+// CHECK:       bb1:
+// CHECK-NEXT:    cond_br undef, bb2, bb3
+// CHECK:       bb3:
+// CHECK-NEXT:    pointer_to_address
+// CHECK-NEXT:    index_addr
+// CHECK-NEXT:    load [trivial]
+// CHECK:       } // end sil function 'sink_out_of_loop'
+sil [ossa] @sink_out_of_loop : $@convention(thin) (Builtin.RawPointer, Builtin.Word) -> () {
+bb0(%0 : $Builtin.RawPointer, %1 : $Builtin.Word):
+  %2 = pointer_to_address %0 to [strict] $*Int
+  br bb1
+
+bb1:
+  %3 = index_addr %2, %1
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb1
+
+bb3:
+  %4 = load [trivial] %3
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @dont_sink_into_other_loop :
+// CHECK:       bb1:
+// CHECK-NEXT:    cond_br undef, bb2, bb3
+// CHECK:       bb3:
+// CHECK-NEXT:    pointer_to_address
+// CHECK-NEXT:    index_addr
+// CHECK-NEXT:    br bb4
+// CHECK:       } // end sil function 'dont_sink_into_other_loop'
+sil [ossa] @dont_sink_into_other_loop : $@convention(thin) (Builtin.RawPointer, Builtin.Word) -> () {
+bb0(%0 : $Builtin.RawPointer, %1 : $Builtin.Word):
+  %2 = pointer_to_address %0 to [strict] $*Int
+  br bb1
+
+bb1:
+  %3 = index_addr %2, %1
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb1
+
+bb3:
+  br bb4
+
+bb4:
+  %4 = load [trivial] %3
+  cond_br undef, bb5, bb6
+
+bb5:
+  br bb4
+
+bb6:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @sink_with_debug_value :
+// CHECK:       bb0(%0 : @guaranteed $Y):
+// CHECK-NEXT:    debug_value %0, let, name "x", transform {
+// CHECK:           upcast
+// CHECK:         }
+// CHECK-NEXT:    cond_br undef, bb1, bb2
+// CHECK:       bb1:
+// CHECK-NEXT:    upcast %0
+// CHECK-NEXT:    class_method
+// CHECK-NEXT:    apply
+// CHECK:       bb2:
+// CHECK-NEXT:    br bb3
+// CHECK:       } // end sil function 'sink_with_debug_value'
+sil [ossa] @sink_with_debug_value : $@convention(thin) (@guaranteed Y) -> () {
+bb0(%0 : @guaranteed $Y):
+  %1 = upcast %0 to $X
+  debug_value %1, let, name "x"
+  %2 = class_method %1, #X.ping : (X) -> () -> Int, $@convention(method) (@guaranteed X) -> Int
+  cond_br undef, bb1, bb2
+
+bb1:
+  %3 = apply %2(%1) : $@convention(method) (@guaranteed X) -> Int
+  br bb3
+
+bb2:
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @sink_with_debug_value_in_other_blocks :
+// CHECK:       bb0(%0 : @guaranteed $Y):
+// CHECK-NEXT:    cond_br undef, bb1, bb4
+// CHECK:       bb1:
+// CHECK-NEXT:    cond_br undef, bb2, bb3
+// CHECK:       bb2:
+// CHECK-NEXT:    upcast %0
+// CHECK-NEXT:    debug_value %0, let, name "y", transform {
+// CHECK:           upcast
+// CHECK:         }
+// CHECK:         = function_ref
+// CHECK-NEXT:    apply
+// CHECK:       bb4:
+// CHECK-NEXT:    debug_value %0, let, name "x", transform {
+// CHECK:           upcast
+// CHECK:         }
+// CHECK-NEXT:    br bb5
+// CHECK:       } // end sil function 'sink_with_debug_value_in_other_blocks'
+sil [ossa] @sink_with_debug_value_in_other_blocks : $@convention(thin) (@guaranteed Y) -> () {
+bb0(%0 : @guaranteed $Y):
+  %1 = upcast %0 to $X
+  cond_br undef, bb1, bb4
+
+bb1:
+  cond_br undef, bb2, bb3
+
+bb2:
+  debug_value %1, let, name "y"
+  %f = function_ref @use_x : $@convention(thin) (@guaranteed X) -> ()
+  %a = apply %f(%1) : $@convention(thin) (@guaranteed X) -> ()
+  br bb5
+
+bb3:
+  br bb5
+
+bb4:
+  debug_value %1, let, name "x"
+  br bb5
+
+bb5:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @dont_sink_only_debug_uses :
+// CHECK:       bb0(%0 : @guaranteed $Y):
+// CHECK-NEXT:    upcast
+// CHECK-NEXT:    cond_br
+// CHECK:       } // end sil function 'dont_sink_only_debug_uses'
+sil [ossa] @dont_sink_only_debug_uses : $@convention(thin) (@guaranteed Y) -> () {
+bb0(%0 : @guaranteed $Y):
+  %1 = upcast %0 to $X
+  cond_br undef, bb1, bb2
+
+bb1:
+  debug_value %1, let, name "x"
+  br bb3
+
+bb2:
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @sink_with_multi_operand_debug_value :
+// CHECK:       [[B:%.*]] = builtin "ssub_with_overflow_Int64"
+// CHECK:       bb1:
+// CHECK-NEXT:    tuple_extract [[B]], 1
+// CHECK:       bb3:
+// CHECK-NEXT:    [[E0:%.*]] = tuple_extract [[B]], 0
+// CHECK-NEXT:    debug_value (%0, [[B]]), let, name "x", transform {
+// CHECK:           tuple_extract
+// CHECK:         }
+// CHECK-NEXT:    debug_value ([[E0]], [[B]]), let, name "y", transform {
+// CHECK:           tuple_extract
+// CHECK:         }
+// CHECK-NEXT:    return [[E0]]
+// CHECK:       } // end sil function 'sink_with_multi_operand_debug_value'
+sil [ossa] @sink_with_multi_operand_debug_value : $@convention(thin) (Builtin.Int64, Builtin.Int1) -> Builtin.Int64 {
+bb0(%0 : $Builtin.Int64, %c : $Builtin.Int1):
+  %1 = builtin "ssub_with_overflow_Int64"(%0, %0, %c) : $(Builtin.Int64, Builtin.Int1)
+  %2 = tuple_extract %1, 1
+  cond_br %c, bb1, bb2
+
+bb1:
+  %3 = builtin "int_expect_Int1"(%2, %c) : $Builtin.Int1
+  br bb3
+
+bb2:
+  br bb3
+
+bb3:
+  %4 = tuple_extract %1, 0
+  debug_value (%2 : $Builtin.Int1, %0 : $Builtin.Int64), let, name "x", transform {
+  bb0(%t0 : $Builtin.Int1, %t1 : $Builtin.Int64):
+    %t2 = tuple (%t1, %t0)
+    return %t2
+  }
+  debug_value (%2 : $Builtin.Int1, %4 : $Builtin.Int64), let, name "y", transform {
+  bb0(%t0 : $Builtin.Int1, %t1 : $Builtin.Int64):
+    %t2 = tuple (%t1, %t0)
+    return %t2
+  }
+  return %4
+}
+
+// CHECK-LABEL: sil [ossa] @dont_sink_over_reborrow :
+// CHECK:       bb0(%0 : @owned $X):
+// CHECK-NEXT:    begin_borrow
+// CHECK-NEXT:    ref_to_raw_pointer
+// CHECK-NEXT:    cond_br undef, bb1, bb3
+// CHECK:       } // end sil function 'dont_sink_over_reborrow'
+sil [ossa] @dont_sink_over_reborrow : $@convention(thin) (@owned X) -> () {
+bb0(%0 : @owned $X):
+  %1 = begin_borrow %0
+  %2 = ref_to_raw_pointer %1 to $Builtin.RawPointer
+  cond_br undef, bb1, bb3
+
+bb1:
+  br bb2(%1)
+
+bb2(%3 : @reborrow $X):
+  %4 = borrowed %3 from (%0)
+  %f = function_ref @use_ptr : $@convention(thin) (Builtin.RawPointer) -> ()
+  %5 = apply %f(%2) : $@convention(thin) (Builtin.RawPointer) -> ()
+  end_borrow %4
+  br bb4
+
+bb3:
+  end_borrow %1
+  br bb4
+
+bb4:
+  destroy_value %0
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @sink_address_escape_of_global_object :
+// CHECK:       bb0:
+// CHECK-NEXT:    cond_br undef, bb1, bb2
+// CHECK:       bb1:
+// CHECK-NEXT:    global_value
+// CHECK-NEXT:    ref_element_addr
+// CHECK-NEXT:    address_to_pointer
+// CHECK:       } // end sil function 'sink_address_escape_of_global_object'
+sil [ossa] @sink_address_escape_of_global_object : $@convention(thin) () -> () {
+bb0:
+  %0 = global_value @global_object : $Z
+  %1 = ref_element_addr %0, #Z.i
+  %2 = address_to_pointer %1 to $Builtin.RawPointer
+  cond_br undef, bb1, bb2
+
+bb1:
+  %f = function_ref @use_ptr : $@convention(thin) (Builtin.RawPointer) -> ()
+  %3 = apply %f(%2) : $@convention(thin) (Builtin.RawPointer) -> ()
+  br bb3
+
+bb2:
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @dont_sink_address_escape_of_owned_box :
+// CHECK:       bb0(%0 : @owned ${ var Int }):
+// CHECK-NEXT:    project_box
+// CHECK-NEXT:    address_to_pointer
+// CHECK-NEXT:    destroy_value
+// CHECK:       } // end sil function 'dont_sink_address_escape_of_owned_box'
+sil [ossa] @dont_sink_address_escape_of_owned_box : $@convention(thin) (@owned { var Int }) -> () {
+bb0(%0 : @owned ${ var Int }):
+  %1 = project_box %0, 0
+  %2 = address_to_pointer %1 to $Builtin.RawPointer
+  destroy_value %0
+  cond_br undef, bb1, bb2
+
+bb1:
+  %f = function_ref @use_ptr : $@convention(thin) (Builtin.RawPointer) -> ()
+  %3 = apply %f(%2) : $@convention(thin) (Builtin.RawPointer) -> ()
+  br bb3
+
+bb2:
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @sink_address_escape_of_argument :
+// CHECK:       bb0(%0 : $*Int):
+// CHECK-NEXT:    cond_br undef, bb1, bb2
+// CHECK:       bb1:
+// CHECK-NEXT:    address_to_pointer
+// CHECK:       } // end sil function 'sink_address_escape_of_argument'
+sil [ossa] @sink_address_escape_of_argument : $@convention(thin) (@inout Int) -> () {
+bb0(%0 : $*Int):
+  %1 = address_to_pointer %0 to $Builtin.RawPointer
+  cond_br undef, bb1, bb2
+
+bb1:
+  %f = function_ref @use_ptr : $@convention(thin) (Builtin.RawPointer) -> ()
+  %2 = apply %f(%1) : $@convention(thin) (Builtin.RawPointer) -> ()
+  br bb3
+
+bb2:
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @dont_sink_address_escape_of_store_borrow :
+// CHECK:         store_borrow
+// CHECK-NEXT:    address_to_pointer
+// CHECK-NEXT:    end_borrow
+// CHECK:       } // end sil function 'dont_sink_address_escape_of_store_borrow'
+sil [ossa] @dont_sink_address_escape_of_store_borrow : $@convention(thin) (@guaranteed X) -> () {
+bb0(%0 : @guaranteed $X):
+  %1 = alloc_stack $X
+  %2 = store_borrow %0 to %1
+  %3 = address_to_pointer %2 to $Builtin.RawPointer
+  end_borrow %2
+  dealloc_stack %1
+  cond_br undef, bb1, bb2
+
+bb1:
+  %f = function_ref @use_ptr : $@convention(thin) (Builtin.RawPointer) -> ()
+  %4 = apply %f(%3) : $@convention(thin) (Builtin.RawPointer) -> ()
+  br bb3
+
+bb2:
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// A debug_value which is not dominated by the new location must not be moved there, because that
+// would reorder it with the other debug_value of the same variable.
+// CHECK-LABEL: sil [ossa] @dont_reorder_debug_values_of_same_variable :
+// CHECK:       bb0(%0 : $Builtin.Int64):
+// CHECK-NEXT:    debug_value %0, var, name "x", transform {
+// CHECK:           builtin "add_Int64"
+// CHECK:         }
+// CHECK-NEXT:    debug_value %0, var, name "x"
+// CHECK-NEXT:    cond_br undef, bb1, bb2
+// CHECK:       bb1:
+// CHECK-NEXT:    builtin "add_Int64"
+// CHECK:       } // end sil function 'dont_reorder_debug_values_of_same_variable'
+sil [ossa] @dont_reorder_debug_values_of_same_variable : $@convention(thin) (Builtin.Int64) -> Builtin.Int64 {
+bb0(%0 : $Builtin.Int64):
+  %1 = builtin "add_Int64"(%0, %0) : $Builtin.Int64
+  debug_value %1, var, name "x"
+  debug_value %0, var, name "x"
+  cond_br undef, bb1, bb2
+
+bb1:
+  br bb3(%1)
+
+bb2:
+  br bb3(%0)
+
+bb3(%r : $Builtin.Int64):
+  return %r
+}
+
+// All debug uses are dominated by the new location: no need to salvage them.
+// CHECK-LABEL: sil [ossa] @sink_with_dominated_debug_value :
+// CHECK:       bb0(%0 : @guaranteed $Y):
+// CHECK-NEXT:    cond_br undef, bb1, bb2
+// CHECK:       bb1:
+// CHECK-NEXT:    [[U:%.*]] = upcast %0
+// CHECK-NEXT:    debug_value [[U]], let, name "x"
+// CHECK-NOT:     transform
+// CHECK:       } // end sil function 'sink_with_dominated_debug_value'
+sil [ossa] @sink_with_dominated_debug_value : $@convention(thin) (@guaranteed Y) -> () {
+bb0(%0 : @guaranteed $Y):
+  %1 = upcast %0 to $X
+  cond_br undef, bb1, bb2
+
+bb1:
+  debug_value %1, let, name "x"
+  %f = function_ref @use_x : $@convention(thin) (@guaranteed X) -> ()
+  %a = apply %f(%1) : $@convention(thin) (@guaranteed X) -> ()
+  br bb3
+
+bb2:
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// The first instruction of the destination block is a debug_value of the sunk instruction, which
+// is replaced by salvaging. Check that the instruction is still inserted at the begin of the block.
+// CHECK-LABEL: sil [ossa] @sink_before_salvaged_debug_value :
+// CHECK:       bb1:
+// CHECK-NEXT:    [[S:%.*]] = builtin "lshr_Int64"
+// CHECK-NEXT:    debug_value (%0, %1), var, name "y", transform {
+// CHECK:           builtin "lshr_Int64"
+// CHECK:         }
+// CHECK-NEXT:    br bb3([[S]])
+// CHECK:       } // end sil function 'sink_before_salvaged_debug_value'
+sil [ossa] @sink_before_salvaged_debug_value : $@convention(thin) (Builtin.Int64, Builtin.Int64) -> Builtin.Int64 {
+bb0(%0 : $Builtin.Int64, %1 : $Builtin.Int64):
+  %2 = builtin "lshr_Int64"(%0, %1) : $Builtin.Int64
+  debug_value %2, let, name "x"
+  cond_br undef, bb1, bb2
+
+bb1:
+  debug_value %2, var, name "y", transform {
+  bb0(%a : $Builtin.Int64):
+    %t = tuple (%a)
+    return %t
+  }
+  br bb3(%2)
+
+bb2:
+  br bb3(%0)
+
+bb3(%r : $Builtin.Int64):
+  return %r
+}

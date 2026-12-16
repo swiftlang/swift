@@ -83,6 +83,7 @@ private func registerSwiftPasses() {
   registerPass(letPropertyLowering, { letPropertyLowering.run($0) })
   registerPass(mergeBorrowScopes, { mergeBorrowScopes.run($0) })
   registerPass(mergeCondFailsPass, { mergeCondFailsPass.run($0) })
+  registerPass(codeSinking, { codeSinking.run($0) })
   registerPass(constantCapturePropagation, { constantCapturePropagation.run($0) })
   registerPass(computeEscapeEffects, { computeEscapeEffects.run($0) })
   registerPass(computeSideEffects, { computeSideEffects.run($0) })
