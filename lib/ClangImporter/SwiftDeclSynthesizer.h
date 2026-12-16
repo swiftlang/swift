@@ -211,11 +211,8 @@ public:
   ///   }
   /// }
   /// \endcode
-  ///
-  /// \returns a pair of the getter and setter function decls.
-  std::pair<AccessorDecl *, AccessorDecl *>
-  makeUnionFieldAccessors(NominalTypeDecl *importedUnionDecl,
-                          VarDecl *importedFieldDecl);
+  void makeUnionFieldAccessors(NominalTypeDecl *importedUnionDecl,
+                               VarDecl *importedFieldDecl);
 
   /// Build the bitfield getter and setter using Clang.
   ///
@@ -227,11 +224,8 @@ public:
   ///   self->field = newValue;
   /// }
   /// \endcode
-  ///
-  /// \returns a pair of the getter and setter function decls.
-  std::pair<FuncDecl *, FuncDecl *> makeBitFieldAccessors(
-      clang::RecordDecl *structDecl, NominalTypeDecl *importedStructDecl,
-      clang::FieldDecl *fieldDecl, VarDecl *importedFieldDecl);
+  void makeBitFieldAccessors(NominalTypeDecl *importedStructDecl,
+                             VarDecl *importedFieldDecl);
 
   /// Build the indirect field getter and setter.
   ///
@@ -243,10 +237,10 @@ public:
   ///   var __Anonymous_field_1 :           // passed as `anonymousStorageDecl`
   ///           __Unnamed_struct___Anonymous_field_1
   ///   var myField : Int {                 // passed as `importedFieldDecl`
-  ///     get {                             // created, added, and returned
+  ///     get {                             // created and added
   ///       __Anonymous_field_1.myField
   ///     }
-  ///     set(newValue) {                   // created, added, and returned
+  ///     set(newValue) {                   // created and added
   ///       __Anonymous_field_1.myField = newValue
   ///     }
   ///   }
@@ -260,12 +254,9 @@ public:
   ///        use and that this function will install accessors on.
   /// \param anonymousStorageDecl The property that contains the anonymous
   ///        instance that the accessors should forward to.
-  ///
-  /// \returns a pair of getter and setter function decls.
-  std::pair<AccessorDecl *, AccessorDecl *>
-  makeIndirectFieldAccessors(NominalTypeDecl *importedStructDecl,
-                             VarDecl *importedFieldDecl,
-                             VarDecl *anonymousStorageDecl);
+  void makeIndirectFieldAccessors(NominalTypeDecl *importedStructDecl,
+                                  VarDecl *importedFieldDecl,
+                                  VarDecl *anonymousStorageDecl);
 
   /// Turn \p forwardingDecl , one projection of an imported C array variable,
   /// into a computed property whose accessors forward to \p storedDecl , the

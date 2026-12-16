@@ -2023,10 +2023,12 @@ ClangImporter::Implementation::validateRefCountedPtr(NominalTypeDecl *Record) {
   if (!customAttr)
     return RefCountedPtrInfo::notAnnotated();
 
-  auto [it, inserted] = refCountedPtrInfoCache.try_emplace(
-      Record, RefCountedPtrInfo::notAnnotated());
-  if (!inserted)
-    return it->second;
+  auto &info = getRecordInfo(Record);
+  if (info.refCountedPtr.isValidated())
+    return info.refCountedPtr;
+
+  // Until we cache the result below, reentrant calls return this placeholder.
+  info.refCountedPtr = RefCountedPtrInfo::notAnnotated();
 
   StringRef toRawPtrName;
   for (auto arg : *customAttr->getArgs()) {
@@ -2037,8 +2039,8 @@ ClangImporter::Implementation::validateRefCountedPtr(NominalTypeDecl *Record) {
   }
 
   if (toRawPtrName.empty()) {
-    it->second = RefCountedPtrInfo::missingRawPtr();
-    return it->second;
+    info.refCountedPtr = RefCountedPtrInfo::missingRawPtr();
+    return info.refCountedPtr;
   }
 
   // What we will build RefCountedPtrInfo result out of
@@ -2130,13 +2132,10 @@ ClangImporter::Implementation::validateRefCountedPtr(NominalTypeDecl *Record) {
     }
   }
 
-  // The iterator from the try_emplace() above may have been invalidated by now,
-  // so look up Record again
-  return refCountedPtrInfoCache
-      .insert_or_assign(Record, RefCountedPtrInfo(toRawPtrName, toRawPtrFunc,
-                                                  toRawPtrError, toSmartPtrCtor,
-                                                  toSmartPtrError))
-      .first->second;
+  info.refCountedPtr =
+      RefCountedPtrInfo(toRawPtrName, toRawPtrFunc, toRawPtrError,
+                        toSmartPtrCtor, toSmartPtrError);
+  return info.refCountedPtr;
 }
 
 bool ClangImporter::Implementation::RefCountedPtrInfo::diagnose(
@@ -2171,6 +2170,8 @@ bool ClangImporter::Implementation::RefCountedPtrInfo::diagnose(
     note(diag::refcounted_ptr_torawpointer_wrong_signature,
          toRawPtrAndError.getPointer());
     break;
+  case Error::NotYetValidated:
+    llvm_unreachable("diagnosing an unvalidated annotation");
   }
 
   switch (toSmartPtrAndError.getInt()) {
@@ -2188,6 +2189,8 @@ bool ClangImporter::Implementation::RefCountedPtrInfo::diagnose(
     break;
   case Error::NotAFunction:
     llvm_unreachable("a constructor is always a function");
+  case Error::NotYetValidated:
+    llvm_unreachable("diagnosing an unvalidated annotation");
   }
 
   return diagnosed;
@@ -2208,13 +2211,13 @@ VarDecl *ClangImporter::Implementation::lookupAndImportAsReference(
     // and SWIFT_REFCOUNTED_PTR annotations
     return nullptr;
 
-  if (auto [it, inserted] =
-          importedAsReferenceCache.try_emplace(Record, nullptr);
-      !inserted)
-    return it->second;
+  auto &info = getRecordInfo(Record);
+  if (info.asReference.isLoaded())
+    return info.asReference.get();
 
   // Note: from here onward, if we return early or re-enter this function for
-  // Record before returning, callers will pick up the nullptr cached earlier
+  // Record before returning, callers will pick up the nullptr cached here
+  info.asReference.set(nullptr);
 
   FuncDecl *toRawPtrFunc = nullptr;
   if (isAnnotated) {
@@ -2272,8 +2275,7 @@ VarDecl *ClangImporter::Implementation::lookupAndImportAsReference(
   markMemberSynthesizedPerType(asReference);
   Record->addMember(asReference);
 
-  // The iterator from the try_emplace() above may have been invalidated
-  importedAsReferenceCache[Record] = asReference;
+  info.asReference.set(asReference);
   return asReference;
 }
 
