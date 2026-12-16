@@ -419,17 +419,24 @@ bool AvailabilityContext::isContainedIn(const AvailabilityContext other) const {
   if (!storage->isDeprecated && other.storage->isDeprecated)
     return false;
 
-  // Every unavailable domain in the other context should be contained in some
-  // unavailable domain in this context.
-  bool disjointUnavailability = llvm::any_of(
+  // The availability of every domain in the other context should be the same
+  // or more constrained in this context. Either this context has the same or a
+  // smaller range for the domain, or the domain is contained by a domain that
+  // is unavailable in this context.
+  bool isLessConstrained = llvm::any_of(
       other.storage->getDomainInfos(), [&](const DomainInfo &otherDomainInfo) {
-        return llvm::none_of(storage->getDomainInfos(),
-                             [&otherDomainInfo](const DomainInfo &domainInfo) {
-                               return domainInfo.getDomain().contains(
-                                   otherDomainInfo.getDomain());
-                             });
+        auto otherDomain = otherDomainInfo.getDomain();
+        return llvm::none_of(
+            storage->getDomainInfos(), [&](const DomainInfo &domainInfo) {
+              if (domainInfo.getDomain() == otherDomain)
+                return domainInfo.getRange().isContainedIn(
+                    otherDomainInfo.getRange());
+
+              return domainInfo.isUnavailable() &&
+                     domainInfo.getDomain().contains(otherDomain);
+            });
       });
-  if (disjointUnavailability)
+  if (isLessConstrained)
     return false;
 
   return true;
@@ -768,7 +775,7 @@ void AvailabilityContext::print(llvm::raw_ostream &os) const {
             domainInfo.getDomain().print(os);
             if (domainInfo.getDomain().isVersioned() &&
                 domainInfo.getRange().hasMinimumVersion())
-              os << ">=" << domainInfo.getRange().getAsString();
+              os << ">=" << domainInfo.getRange().getVersionString();
           },
           ",");
     }

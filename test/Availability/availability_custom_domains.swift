@@ -3,7 +3,8 @@
 // RUN:  -define-enabled-availability-domain EnabledDomain \
 // RUN:  -define-always-enabled-availability-domain AlwaysEnabledDomain \
 // RUN:  -define-disabled-availability-domain DisabledDomain \
-// RUN:  -define-dynamic-availability-domain DynamicDomain
+// RUN:  -define-dynamic-availability-domain DynamicDomain \
+// RUN:  -define-dynamic-versioned-availability-domain VersionedDomain=versioned_domain_is_available
 
 // REQUIRES: swift_feature_CustomAvailability
 
@@ -938,4 +939,78 @@ enum HasAssociatedValueCasesWithAvailabilityRestrictions {
   // FIXME: [availability] This should be rejected
   @available(DynamicDomain, unavailable)
   case unavailable(Int)
+}
+
+// MARK: - Versioned domains
+
+@available(VersionedDomain 1.0)
+func availableInVersionedDomain1() { }
+
+@available(VersionedDomain 2.0)
+func availableInVersionedDomain2() { }
+
+@available(VersionedDomain, introduced: 1.0, deprecated: 2.0)
+func deprecatedInVersionedDomain2() { }
+
+@available(VersionedDomain, introduced: 1.0, obsoleted: 2.0) // expected-note 2 {{'obsoletedInVersionedDomain2()' was obsoleted in VersionedDomain 2.0}}
+func obsoletedInVersionedDomain2() { }
+
+@available(VersionedDomain, unavailable) // expected-note {{'unavailableInVersionedDomain()' has been explicitly marked unavailable here}}
+func unavailableInVersionedDomain() { }
+
+func testVersionedDomain() { // expected-note 5 {{add '@available' attribute to enclosing global function}}
+  availableInVersionedDomain1() // expected-error {{'availableInVersionedDomain1()' is only available in VersionedDomain 1.0 or newer}}
+  // expected-note@-1 {{add 'if #available' version check}}
+  unavailableInVersionedDomain() // expected-error {{'unavailableInVersionedDomain()' is unavailable}}
+
+  if #available(VersionedDomain 1.0) { // expected-note 2 {{enclosing scope here}}
+    availableInVersionedDomain1()
+    availableInVersionedDomain2() // expected-error {{'availableInVersionedDomain2()' is only available in VersionedDomain 2.0 or newer}}
+    // expected-note@-1 {{add 'if #available' version check}}
+    deprecatedInVersionedDomain2()
+    obsoletedInVersionedDomain2()
+
+    if #available(VersionedDomain 2.0) {
+      availableInVersionedDomain1()
+      availableInVersionedDomain2()
+      deprecatedInVersionedDomain2() // expected-warning {{'deprecatedInVersionedDomain2()' is deprecated}}
+      obsoletedInVersionedDomain2() // expected-error {{'obsoletedInVersionedDomain2()' is unavailable}}
+    } else {
+      availableInVersionedDomain1()
+      availableInVersionedDomain2() // expected-error {{'availableInVersionedDomain2()' is only available in VersionedDomain 2.0 or newer}}
+      // expected-note@-1 {{add 'if #available' version check}}
+    }
+
+    if #available(VersionedDomain 1.0) {} // expected-warning {{unnecessary check for 'VersionedDomain'; enclosing scope ensures guard will always be true}}
+    if #available(VersionedDomain 0.5) {} // expected-warning {{unnecessary check for 'VersionedDomain'; enclosing scope ensures guard will always be true}}
+  } else {
+    availableInVersionedDomain1() // expected-error {{'availableInVersionedDomain1()' is only available in VersionedDomain 1.0 or newer}}
+    // expected-note@-1 {{add 'if #available' version check}}
+  }
+
+  if #unavailable(VersionedDomain 2.0) {
+    availableInVersionedDomain2() // expected-error {{'availableInVersionedDomain2()' is only available in VersionedDomain 2.0 or newer}}
+    // expected-note@-1 {{add 'if #available' version check}}
+  } else {
+    availableInVersionedDomain2()
+  }
+
+  guard #available(VersionedDomain 2.0) else { return }
+  availableInVersionedDomain2()
+}
+
+@available(VersionedDomain 2.0)
+func testAvailableInVersionedDomain2() { // expected-note {{enclosing scope here}}
+  availableInVersionedDomain1()
+  availableInVersionedDomain2()
+  deprecatedInVersionedDomain2() // expected-warning {{'deprecatedInVersionedDomain2()' is deprecated}}
+  obsoletedInVersionedDomain2() // expected-error {{'obsoletedInVersionedDomain2()' is unavailable}}
+
+  if #available(VersionedDomain 1.0) {} // expected-warning {{unnecessary check for 'VersionedDomain'; enclosing scope ensures guard will always be true}}
+}
+
+func testVersionedDomainFixIts() {
+  // expected-note@-1 {{add '@available' attribute to enclosing global function}}{{1-1=@available(VersionedDomain 2.0)\n}}
+  availableInVersionedDomain2() // expected-error {{'availableInVersionedDomain2()' is only available in VersionedDomain 2.0 or newer}}
+  // expected-note@-1 {{add 'if #available' version check}}{{3-32=if #available(VersionedDomain 2.0) {\n      availableInVersionedDomain2()\n  \} else {\n      // Fallback on earlier versions\n  \}}}
 }

@@ -2,6 +2,7 @@
 // RUN:   -enable-experimental-feature CustomAvailability \
 // RUN:   -define-enabled-availability-domain EnabledDomain \
 // RUN:   -define-disabled-availability-domain DisabledDomain \
+// RUN:   -define-dynamic-versioned-availability-domain VersionedDomain=versioned_domain_is_available \
 // RUN:   -target %target-cpu-apple-macosx13 \
 // RUN:   -target-variant %target-cpu-apple-ios16-macabi \
 // RUN:   -Onone | %FileCheck %s --check-prefixes=CHECK
@@ -10,6 +11,7 @@
 // RUN:   -enable-experimental-feature CustomAvailability \
 // RUN:   -define-enabled-availability-domain EnabledDomain \
 // RUN:   -define-disabled-availability-domain DisabledDomain \
+// RUN:   -define-dynamic-versioned-availability-domain VersionedDomain=versioned_domain_is_available \
 // RUN:   -target %target-cpu-apple-macosx13 \
 // RUN:   -target-variant %target-cpu-apple-ios16-macabi \
 // RUN:   -O | %FileCheck %s --check-prefixes=CHECK
@@ -61,6 +63,21 @@ public func ifUnavailableEnabledDomain() {
 // CHECK-NOT: call swiftcc void @never()
 public func ifUnavailableDisabledDomain() {
   if #unavailable(DisabledDomain) {
+    always()
+  } else {
+    never()
+  }
+}
+
+// A query in a versioned custom domain only passes the domain's version to its
+// predicate, regardless of the target variant.
+
+// CHECK-LABEL: define swiftcc void @"$s4Test26ifAvailableVersionedDomainyyF"()
+// CHECK: [[RESULT:%.*]] = {{(tail )?}}call {{(signext )?}}i32 @versioned_domain_is_available(i32 2, i32 0, i32 0)
+// CHECK: [[COND:%.*]] = icmp {{ne|eq}} i32 [[RESULT]], 0
+// CHECK: br i1 [[COND]]
+public func ifAvailableVersionedDomain() {
+  if #available(VersionedDomain 2.0) {
     always()
   } else {
     never()

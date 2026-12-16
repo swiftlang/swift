@@ -1961,6 +1961,21 @@ bool Decl::isAlwaysWeakImported() const {
   if (isUnavailable())
     return true;
 
+  // A declaration that is introduced in a dynamic custom availability domain
+  // may be missing at runtime, regardless of how the client is deployed, since
+  // custom domains don't have deployment targets. This matches how Clang weak
+  // imports declarations in dynamic domains.
+  // FIXME: [availability] Compare with a deployment target for the domain.
+  auto &ctx = getASTContext();
+  if (hasAnyMatchingActiveAvailableAttr([&](SemanticAvailableAttr attr) {
+        auto *customDomain = attr.getDomain().getCustomDomain();
+        return customDomain &&
+               customDomain->getKind() ==
+                   CustomAvailabilityDomain::Kind::Dynamic &&
+               attr.getIntroducedDomainAndRange(ctx);
+      }))
+    return true;
+
   if (auto *accessor = dyn_cast<AccessorDecl>(this))
     return accessor->getStorage()->isAlwaysWeakImported();
 

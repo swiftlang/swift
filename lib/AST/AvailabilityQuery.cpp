@@ -57,8 +57,12 @@ AvailabilityQuery::AvailabilityQuery(
     break;
 
   case AvailabilityDomain::Kind::Custom:
-    // Custom availability domains do not support versioned queries at all yet.
-    DEBUG_ASSERT(!primaryRange);
+    // Dynamic queries of versioned custom domains take just a primary version
+    // argument. Other custom domain queries take no version arguments.
+    if (domain.isVersioned() && kind == ResultKind::Dynamic)
+      DEBUG_ASSERT(primaryRange);
+    else
+      DEBUG_ASSERT(!primaryRange);
     DEBUG_ASSERT(!variantRange);
 
     // A valid custom domain object is required.
@@ -234,6 +238,8 @@ FuncDecl *AvailabilityQuery::getDynamicQueryDeclAndArguments(
   case AvailabilityDomain::Kind::Platform:
     return getOSAvailabilityDeclAndArguments(*this, arguments, ctx);
   case AvailabilityDomain::Kind::Custom:
+    if (domain.isVersioned())
+      unpackVersion(getPrimaryArgument().value(), arguments);
     return domain.getCustomDomain()->getPredicateFunc();
   }
   llvm_unreachable("covered switch");
