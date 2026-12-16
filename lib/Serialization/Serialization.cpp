@@ -5378,18 +5378,21 @@ public:
     for (Type dependency : collectDependenciesFromType(ty->getCanonicalType()))
       nameComponentsAndDependencies.push_back(S.addTypeRef(dependency));
 
-    // We only serialize the raw values of @objc enums, because they're part
-    // of the ABI. That isn't the case for Swift enums.
+    // We only serialize the raw values of @objc and @c enums, because they're
+    // part of the ABI. That isn't the case for Swift enums.
     auto rawValueKind = EnumElementRawValueKind::None;
     bool isNegative = false, isRawValueImplicit = false;
     StringRef RawValueText;
-    if (elem->getParentEnum()->isObjC()) {
-      // Currently ObjC enums always have integer raw values.
-      rawValueKind = EnumElementRawValueKind::IntegerLiteral;
-      auto ILE = cast<IntegerLiteralExpr>(elem->getRawValueExpr());
-      RawValueText = ILE->getDigitsText();
-      isNegative = ILE->isNegative();
-      isRawValueImplicit = ILE->isImplicit();
+    if (elem->getParentEnum()->isCCompatibleEnum()) {
+      // Valid C-compatible enums always have integer raw values. An invalid
+      // enum, or a @c enum that was loaded from a module interface, may not.
+      if (auto ILE =
+              dyn_cast_or_null<IntegerLiteralExpr>(elem->getRawValueExpr())) {
+        rawValueKind = EnumElementRawValueKind::IntegerLiteral;
+        RawValueText = ILE->getDigitsText();
+        isNegative = ILE->isNegative();
+        isRawValueImplicit = ILE->isImplicit();
+      }
     }
 
     unsigned abbrCode = S.DeclTypeAbbrCodes[EnumElementLayout::Code];

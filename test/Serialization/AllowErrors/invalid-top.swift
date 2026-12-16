@@ -31,6 +31,15 @@ public func invalidFuncRet() -> undefined {} // expected-error {{cannot find typ
 
 public func invalidFuncParam(_ p: undefined) {} // expected-error {{cannot find type 'undefined'}}
 
+@c public enum CEnumMissingRawType { case a } // expected-error {{'@c' enum must declare an integer raw type}}
+
+@c public enum CEnumNonIntegerRawType: String { case a } // expected-error {{'@c' enum raw type 'String' must be an integer type expressible in C}}
+
+@c public enum CEnumWithPayload: Int32 { case a(Int) } // expected-error {{enum with raw type cannot have cases with arguments}}
+// expected-error@-1 {{'CEnumWithPayload' declares raw type 'Int32', but does not conform to RawRepresentable and conformance could not be synthesized}}
+// expected-note@-2 {{add stubs for conformance}}
+// expected-note@-3 {{declared raw type 'Int32' here}}
+
 
 // BEGIN valid-uses.swift
 import errors
