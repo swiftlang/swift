@@ -157,6 +157,8 @@ if '@SWIFT_USE_SWIFT_EMBEDDED_PLATFORM@' == 'TRUE':
 # Per-triple opt-in for the embedded platform abstraction layer,
 # derived in `test/lit.cfg`.
 config.swift_embedded_platform_abstraction_layer_triple_regex = "@SWIFT_EMBEDDED_PLATFORM_ABSTRACTION_LAYER_TRIPLE_REGEX@"
+if '@SWIFT_USE_EMBEDDED_SWIFT_CONCURRENCY_PLATFORM@' == 'TRUE':
+  config.available_features.add('swift_embedded_concurrency_platform')
 # Configured in DarwinSDKs.cmake
 config.freestanding_sdk_name = "@SWIFT_SDK_FREESTANDING_LIB_SUBDIR@"
 
