@@ -27,6 +27,7 @@
 #include "swift/AST/ScopeRestrictions.h"
 #include "swift/AST/TypeAlignments.h"
 #include "llvm/ADT/PointerIntPair.h"
+#include "llvm/ADT/bit.h"
 #include "llvm/Support/raw_ostream.h"
 #include <optional>
 
@@ -906,44 +907,49 @@ public:
     return isThickRepresentation(getSILRepresentation());
   }
 
+private:
+  template <unsigned Mask>
+  ASTExtInfoBuilder withBits(unsigned value) const {
+    auto result = *this;
+    result.bits = (bits & ~Mask) | (value << llvm::countr_zero_constexpr(Mask));
+    return result;
+  }
+
+  template <auto Field, typename T>
+  ASTExtInfoBuilder withField(T value) const {
+    auto result = *this;
+    result.*Field = value;
+    return result;
+  }
+
+public:
   // Note that we don't have setters. That is by design, use
   // the following with methods instead of mutating these objects.
   [[nodiscard]]
   ASTExtInfoBuilder withRepresentation(Representation rep) const {
-    return ASTExtInfoBuilder(
-        (bits & ~RepresentationMask) | (unsigned)rep,
-        shouldStoreClangType(rep) ? clangTypeInfo : ClangTypeInfo(),
-        globalActor, thrownError, typeDependencies, lifetimeDependencies,
-        scopeSignature);
+    auto result = withBits<RepresentationMask>(unsigned(rep));
+    if (!shouldStoreClangType(rep))
+      result.clangTypeInfo = ClangTypeInfo();
+    return result;
   }
   [[nodiscard]]
   ASTExtInfoBuilder withNoEscape(bool noEscape = true) const {
-    return ASTExtInfoBuilder(
-        noEscape ? (bits | NoEscapeMask) : (bits & ~NoEscapeMask),
-        clangTypeInfo, globalActor, thrownError, typeDependencies,
-        lifetimeDependencies, scopeSignature);
+    return withBits<NoEscapeMask>(noEscape);
   }
   [[nodiscard]]
   ASTExtInfoBuilder withSendable(bool concurrent = true) const {
-    return ASTExtInfoBuilder(
-        concurrent ? (bits | SendableMask) : (bits & ~SendableMask),
-        clangTypeInfo, globalActor, thrownError, typeDependencies,
-        lifetimeDependencies, scopeSignature);
+    return withBits<SendableMask>(concurrent);
   }
   [[nodiscard]]
   ASTExtInfoBuilder withAsync(bool async = true) const {
-    return ASTExtInfoBuilder(
-        async ? (bits | AsyncMask) : (bits & ~AsyncMask), clangTypeInfo,
-        globalActor, thrownError, typeDependencies, lifetimeDependencies,
-        scopeSignature);
+    return withBits<AsyncMask>(async);
   }
   [[nodiscard]]
   ASTExtInfoBuilder withThrows(bool throws, Type thrownError) const {
     assert(throws || !thrownError);
-    return ASTExtInfoBuilder(
-        throws ? (bits | ThrowsMask) : (bits & ~ThrowsMask), clangTypeInfo,
-        globalActor, thrownError, typeDependencies, lifetimeDependencies,
-        scopeSignature);
+    auto result = withBits<ThrowsMask>(throws);
+    result.thrownError = thrownError;
+    return result;
   }
 
   /// Sets the type that \p kind depends on, or removes the dependence if
@@ -957,34 +963,22 @@ public:
   }
 
   [[nodiscard]] ASTExtInfoBuilder withSendingResult(bool sending = true) const {
-    return ASTExtInfoBuilder(
-        sending ? (bits | SendingResultMask) : (bits & ~SendingResultMask),
-        clangTypeInfo, globalActor, thrownError, typeDependencies,
-        lifetimeDependencies, scopeSignature);
+    return withBits<SendingResultMask>(sending);
   }
 
   [[nodiscard]]
   ASTExtInfoBuilder withCoroutine(bool coroutine = true) const {
-    return ASTExtInfoBuilder(
-        coroutine ? (bits | CoroutineMask) : (bits & ~CoroutineMask),
-        clangTypeInfo, globalActor, thrownError, typeDependencies,
-        lifetimeDependencies, scopeSignature);
+    return withBits<CoroutineMask>(coroutine);
   }
 
   [[nodiscard]]
   ASTExtInfoBuilder
   withDifferentiabilityKind(DifferentiabilityKind differentiability) const {
-    return ASTExtInfoBuilder(
-        (bits & ~DifferentiabilityMask) |
-            ((unsigned)differentiability << DifferentiabilityMaskOffset),
-        clangTypeInfo, globalActor, thrownError, typeDependencies,
-        lifetimeDependencies, scopeSignature);
+    return withBits<DifferentiabilityMask>(unsigned(differentiability));
   }
   [[nodiscard]]
   ASTExtInfoBuilder withClangFunctionType(const clang::Type *type) const {
-    return ASTExtInfoBuilder(bits, ClangTypeInfo(type), globalActor,
-                             thrownError, typeDependencies,
-                             lifetimeDependencies, scopeSignature);
+    return withField<&ASTExtInfoBuilder::clangTypeInfo>(ClangTypeInfo(type));
   }
 
   /// Put a SIL representation in the ExtInfo.
@@ -995,11 +989,10 @@ public:
   [[nodiscard]]
   ASTExtInfoBuilder
   withSILRepresentation(SILFunctionTypeRepresentation rep) const {
-    return ASTExtInfoBuilder(
-        (bits & ~RepresentationMask) | (unsigned)rep,
-        shouldStoreClangType(rep) ? clangTypeInfo : ClangTypeInfo(),
-        globalActor, thrownError, typeDependencies, lifetimeDependencies,
-        scopeSignature);
+    auto result = withBits<RepresentationMask>(unsigned(rep));
+    if (!shouldStoreClangType(rep))
+      result.clangTypeInfo = ClangTypeInfo();
+    return result;
   }
 
   /// \p lifetimeDependencies should be arena allocated and not a temporary
@@ -1007,9 +1000,8 @@ public:
   /// valid throughout their lifetime.
   [[nodiscard]] ASTExtInfoBuilder withLifetimeDependencies(
       llvm::ArrayRef<LifetimeDependenceInfo> lifetimeDependencies) const {
-    return ASTExtInfoBuilder(
-        bits, clangTypeInfo, globalActor, thrownError, typeDependencies,
-        lifetimeDependencies, scopeSignature);
+    return withField<&ASTExtInfoBuilder::lifetimeDependencies>(
+        lifetimeDependencies);
   }
 
   [[nodiscard]] ASTExtInfoBuilder withLifetimeDependencies(
@@ -1018,35 +1010,24 @@ public:
 
   [[nodiscard]]
   ASTExtInfoBuilder withIsolation(FunctionTypeIsolation isolation) const {
-    return ASTExtInfoBuilder(
-        (bits & ~IsolationMask) |
-            (unsigned(isolation.getKind()) << IsolationMaskOffset),
-        clangTypeInfo, isolation.getOpaqueType(), thrownError,
-        typeDependencies,
-        lifetimeDependencies, scopeSignature);
+    auto result = withBits<IsolationMask>(unsigned(isolation.getKind()));
+    result.globalActor = isolation.getOpaqueType();
+    return result;
   }
 
   [[nodiscard]] ASTExtInfoBuilder withHasInOutResult() const {
-    return ASTExtInfoBuilder((bits | InOutResultMask), clangTypeInfo,
-                             globalActor, thrownError, typeDependencies,
-                             lifetimeDependencies, scopeSignature);
+    return withBits<InOutResultMask>(true);
   }
 
   [[nodiscard]] ASTExtInfoBuilder withExecutionSemantics(
       std::optional<ExecutionSemantics> executionSemantics) const {
-    return ASTExtInfoBuilder(
-        (bits & ~ExecutionSemanticsMask) |
-            (encodeExecutionSemantics(executionSemantics)
-             << ExecutionSemanticsMaskOffset),
-        clangTypeInfo, globalActor, thrownError, typeDependencies,
-        lifetimeDependencies, scopeSignature);
+    return withBits<ExecutionSemanticsMask>(
+        encodeExecutionSemantics(executionSemantics));
   }
 
   [[nodiscard]] ASTExtInfoBuilder
   withScopeSignature(ScopeSignature scopeSignature) const {
-    return ASTExtInfoBuilder(bits, clangTypeInfo, globalActor, thrownError,
-                             typeDependencies, lifetimeDependencies,
-                             scopeSignature);
+    return withField<&ASTExtInfoBuilder::scopeSignature>(scopeSignature);
   }
 
   void Profile(llvm::FoldingSetNodeID &ID) const {
@@ -1591,61 +1572,63 @@ public:
     llvm_unreachable("Unhandled Representation in switch.");
   }
 
+private:
+  template <unsigned Mask>
+  SILExtInfoBuilder withBits(unsigned value) const {
+    auto result = *this;
+    result.bits = (bits & ~Mask) | (value << llvm::countr_zero_constexpr(Mask));
+    return result;
+  }
+
+  template <auto Field, typename T>
+  SILExtInfoBuilder withField(T value) const {
+    auto result = *this;
+    result.*Field = value;
+    return result;
+  }
+
+public:
   // Note that we don't have setters. That is by design, use
   // the following with methods instead of mutating these objects.
   [[nodiscard]]
   SILExtInfoBuilder withRepresentation(Representation rep) const {
-    return SILExtInfoBuilder((bits & ~RepresentationMask) | (unsigned)rep,
-                             shouldStoreClangType(rep) ? clangTypeInfo
-                                                       : ClangTypeInfo(),
-                             lifetimeDependencies);
+    auto result = withBits<RepresentationMask>(unsigned(rep));
+    if (!shouldStoreClangType(rep))
+      result.clangTypeInfo = ClangTypeInfo();
+    return result;
   }
   [[nodiscard]]
   SILExtInfoBuilder withIsPseudogeneric(bool isPseudogeneric = true) const {
-    return SILExtInfoBuilder(isPseudogeneric ? (bits | PseudogenericMask)
-                                             : (bits & ~PseudogenericMask),
-                             clangTypeInfo, lifetimeDependencies);
+    return withBits<PseudogenericMask>(isPseudogeneric);
   }
   [[nodiscard]]
   SILExtInfoBuilder withNoEscape(bool noEscape = true) const {
-    return SILExtInfoBuilder(noEscape ? (bits | NoEscapeMask)
-                                      : (bits & ~NoEscapeMask),
-                             clangTypeInfo, lifetimeDependencies);
+    return withBits<NoEscapeMask>(noEscape);
   }
   [[nodiscard]]
   SILExtInfoBuilder withSendable(bool isSendable = true) const {
-    return SILExtInfoBuilder(isSendable ? (bits | SendableMask)
-                                        : (bits & ~SendableMask),
-                             clangTypeInfo, lifetimeDependencies);
+    return withBits<SendableMask>(isSendable);
   }
 
   [[nodiscard]]
   SILExtInfoBuilder withAsync(bool isAsync = true) const {
-    return SILExtInfoBuilder(isAsync ? (bits | AsyncMask) : (bits & ~AsyncMask),
-                             clangTypeInfo, lifetimeDependencies);
+    return withBits<AsyncMask>(isAsync);
   }
 
   [[nodiscard]]
   SILExtInfoBuilder withNonisolatedNonsending(bool isolated = true) const {
-    return SILExtInfoBuilder(isolated
-                                 ? (bits | NonisolatedNonsendingIsolationMask)
-                                 : (bits & ~NonisolatedNonsendingIsolationMask),
-                             clangTypeInfo, lifetimeDependencies);
+    return withBits<NonisolatedNonsendingIsolationMask>(isolated);
   }
 
   [[nodiscard]] SILExtInfoBuilder withExecutionSemantics(
       std::optional<ExecutionSemantics> executionSemantics) const {
-    return SILExtInfoBuilder((bits & ~ExecutionSemanticsMask) |
-                                 (encodeExecutionSemantics(executionSemantics)
-                                  << ExecutionSemanticsMaskOffset),
-                             clangTypeInfo, lifetimeDependencies);
+    return withBits<ExecutionSemanticsMask>(
+        encodeExecutionSemantics(executionSemantics));
   }
 
   [[nodiscard]]
   SILExtInfoBuilder withErasedIsolation(bool erased = true) const {
-    return SILExtInfoBuilder(erased ? (bits | ErasedIsolationMask)
-                                    : (bits & ~ErasedIsolationMask),
-                             clangTypeInfo, lifetimeDependencies);
+    return withBits<ErasedIsolationMask>(erased);
   }
   [[nodiscard]]
   SILExtInfoBuilder withIsolation(SILFunctionTypeIsolation isolation) const {
@@ -1661,23 +1644,18 @@ public:
   }
   [[nodiscard]]
   SILExtInfoBuilder withUnimplementable(bool isUnimplementable = true) const {
-    return SILExtInfoBuilder(isUnimplementable ? (bits | UnimplementableMask)
-                                               : (bits & ~UnimplementableMask),
-                             clangTypeInfo, lifetimeDependencies);
+    return withBits<UnimplementableMask>(isUnimplementable);
   }
 
   [[nodiscard]]
   SILExtInfoBuilder
   withDifferentiabilityKind(DifferentiabilityKind differentiability) const {
-    return SILExtInfoBuilder(
-        (bits & ~DifferentiabilityMask) |
-            ((unsigned)differentiability << DifferentiabilityMaskOffset),
-        clangTypeInfo, lifetimeDependencies);
+    return withBits<DifferentiabilityMask>(unsigned(differentiability));
   }
   [[nodiscard]]
   SILExtInfoBuilder withClangFunctionType(const clang::Type *type) const {
-    return SILExtInfoBuilder(bits, ClangTypeInfo(type).getCanonical(),
-                             lifetimeDependencies);
+    return withField<&SILExtInfoBuilder::clangTypeInfo>(
+        ClangTypeInfo(type).getCanonical());
   }
 
   /// \p lifetimeDependencies should be arena allocated and not a temporary
@@ -1685,7 +1663,8 @@ public:
   /// valid throughout their lifetime.
   [[nodiscard]] SILExtInfoBuilder withLifetimeDependencies(
       ArrayRef<LifetimeDependenceInfo> lifetimeDependenceInfo) const {
-    return SILExtInfoBuilder(bits, clangTypeInfo, lifetimeDependenceInfo);
+    return withField<&SILExtInfoBuilder::lifetimeDependencies>(
+        lifetimeDependenceInfo);
   }
 
   [[nodiscard]] ASTExtInfoBuilder withLifetimeDependencies(

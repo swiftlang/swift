@@ -206,8 +206,7 @@ ASTExtInfoBuilder ASTExtInfoBuilder::withTypeDependency(TypeDependenceKind kind,
         newTypeDependencies, AllocationArena::ConstraintSolver);
   }
 
-  return ASTExtInfoBuilder(bits, clangTypeInfo, globalActor, thrownError,
-                           allocated, lifetimeDependencies, scopeSignature);
+  return withField<&ASTExtInfoBuilder::typeDependencies>(allocated);
 }
 
 ASTExtInfo ASTExtInfoBuilder::build() const {
