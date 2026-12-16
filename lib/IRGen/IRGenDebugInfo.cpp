@@ -4138,7 +4138,7 @@ void IRGenDebugInfoImpl::emitVariableDeclaration(
       Scope = cast<llvm::DILexicalBlock>(Scope)->getScope();
   }
   assert(isa_and_nonnull<llvm::DIScope>(Scope) && "variable has no scope");
-  llvm::DIFile *Unit = getFile(Scope);
+  llvm::DIFile *Unit = VarLoc.File ? VarLoc.File : getFile(Scope);
   llvm::DIType *DITy = getOrCreateType(DbgTy);
   assert(DITy && "could not determine debug type of variable");
   if (VarInfo.Constant)
