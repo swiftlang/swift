@@ -4628,10 +4628,13 @@ printParameterFlags(ASTPrinter &printer, const PrintOptions &options,
 void PrintAST::visitVarDecl(VarDecl *decl) {
   printDocumentationComment(decl);
   // Print @_hasStorage when the attribute is not already
-  // on, decl has storage and it is on a class.
+  // on, decl has storage and it is in a struct or class. An ABI-only
+  // counterpart reports the storage of its API counterpart, but `@abi`
+  // forbids the attribute.
   if (Options.PrintForSIL && decl->hasStorage() &&
       isStructOrClassContext(decl->getDeclContext()) &&
-      !decl->getAttrs().hasAttribute<HasStorageAttr>())
+      !decl->getAttrs().hasAttribute<HasStorageAttr>() &&
+      ABIRoleInfo(decl).providesAPI())
     Printer << "@_hasStorage ";
   printAttributes(decl);
   printAccess(decl);
