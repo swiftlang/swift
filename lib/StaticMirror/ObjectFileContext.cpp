@@ -22,8 +22,10 @@
 #include "llvm/Object/MachOUniversal.h"
 #include "llvm/Object/RelocationResolver.h"
 #include "llvm/Object/Wasm.h"
+#include "llvm/Support/Endian.h"
 #include "llvm/Support/Error.h"
 
+#include <optional>
 
 using namespace llvm::object;
 
@@ -105,13 +107,15 @@ void Image::scanMachO(const llvm::object::MachOObjectFile *O) {
   }
 }
 
-// We only support these for AArch64, ARM and x86-64 at present
+// We only support these for AArch64, ARM, i386 and x86-64 at present
 static uint32_t getELFGlobDatRelocationType(uint32_t machine) {
   switch (machine) {
   case llvm::ELF::EM_AARCH64:
     return llvm::ELF::R_AARCH64_GLOB_DAT;
   case llvm::ELF::EM_ARM:
     return llvm::ELF::R_ARM_GLOB_DAT;
+  case llvm::ELF::EM_386:
+    return llvm::ELF::R_386_GLOB_DAT;
   case llvm::ELF::EM_X86_64:
     return llvm::ELF::R_X86_64_GLOB_DAT;
   default:
@@ -150,9 +154,76 @@ void Image::scanELFType(const llvm::object::ELFObjectFile<ELFT> *O) {
   if (!resolverSupports || !resolve)
     return;
 
-  auto machine = O->getELFFile().getHeader().e_machine;
+  const auto &elf = O->getELFFile();
+  auto machine = elf.getHeader().e_machine;
   auto relativeRelocType = llvm::object::getELFRelativeRelocationType(machine);
   auto globDatRelocType = getELFGlobDatRelocationType(machine);
+
+  // `getSymbolName` returns an empty name for relocations without a symbol.
+  // `addend` is ignored for REL relocations.
+  auto addRelocation = [&](uint32_t type, uint64_t relocOffset, int64_t addend,
+                           bool isRela, auto getSymbolName) {
+    // `getRelocationResolver` doesn't handle RELATIVE relocations, so we
+    // have to do that ourselves. REL ones keep the address they resolve to in
+    // the relocated word, where `readPointer` finds it.
+    // FIXME: Record REL and RELR relative relocations too. Callers of
+    // `getDynamicSymbol` that don't fall back to reading the word miss them.
+    if (isRela && type == relativeRelocType) {
+      DynamicRelocations.insert({relocOffset, {{}, HeaderAddress + addend}});
+      return;
+    }
+
+    // An empty symbol name in `DynamicRelocations` means that the entry holds
+    // an absolute address, so relocations without a named symbol are skipped.
+    auto symbolName = [&]() -> std::optional<llvm::StringRef> {
+      llvm::Expected<llvm::StringRef> name = getSymbolName();
+      if (!name) {
+        llvm::consumeError(name.takeError());
+        return std::nullopt;
+      }
+      if (name->empty())
+        return std::nullopt;
+      return *name;
+    };
+
+    // `getRelocationResolver` doesn't handle GLOB_DAT relocations, so we
+    // also have to do that ourselves.
+    if (globDatRelocType && type == globDatRelocType) {
+      auto name = symbolName();
+      if (!name)
+        return;
+
+      // On x86-64, this is just S, but on other architectures it is
+      // usually S + A.
+      uint64_t symbolAddend = 0;
+      if (isRela && machine != llvm::ELF::EM_X86_64)
+        symbolAddend = addend;
+
+      DynamicRelocations.insert({relocOffset, {*name, symbolAddend}});
+      return;
+    }
+
+    if (!resolverSupports(type))
+      return;
+    auto name = symbolName();
+    if (!name)
+      return;
+
+    // The resolver takes a RELA relocation's addend in `Addend` and a REL
+    // relocation's in `LocData`, and expects the other one to be 0.
+    uint64_t locData = 0;
+    if (!isRela) {
+      llvm::StringRef word =
+          getContentsAtAddress(relocOffset, sizeof(typename ELFT::uint));
+      if (word.empty())
+        return;
+      locData = llvm::support::endian::read<typename ELFT::uint>(
+          word.data(), ELFT::Endianness);
+    }
+    uint64_t offset =
+        resolve(type, relocOffset, /*S=*/0, locData, isRela ? addend : 0);
+    DynamicRelocations.insert({relocOffset, {*name, offset}});
+  };
 
   for (auto &S : static_cast<const llvm::object::ELFObjectFileBase *>(O)
                      ->dynamic_relocation_sections()) {
@@ -160,47 +231,61 @@ void Image::scanELFType(const llvm::object::ELFObjectFile<ELFT> *O) {
         O->getSection(S.getRawDataRefImpl())->sh_type == llvm::ELF::SHT_RELA;
 
     for (const llvm::object::RelocationRef &R : S.relocations()) {
-      // `getRelocationResolver` doesn't handle RELATIVE relocations, so we
-      // have to do that ourselves.
-      if (isRela && R.getType() == relativeRelocType) {
-        auto rela = O->getRela(R.getRawDataRefImpl());
-        DynamicRelocations.insert(
-            {R.getOffset(), {{}, HeaderAddress + rela->r_addend}});
-        continue;
-      }
+      int64_t addend = 0;
+      if (isRela)
+        addend = O->getRela(R.getRawDataRefImpl())->r_addend;
+      addRelocation(R.getType(), R.getOffset(), addend, isRela,
+                    [&]() -> llvm::Expected<llvm::StringRef> {
+                      llvm::object::symbol_iterator symbol = R.getSymbol();
+                      if (symbol == O->symbol_end())
+                        return llvm::StringRef();
+                      return symbol->getName();
+                    });
+    }
+  }
 
-      // `getRelocationResolver` doesn't handle GLOB_DAT relocations, so we
-      // also have to do that ourselves.
-      if (globDatRelocType && R.getType() == globDatRelocType) {
-        auto symbol = R.getSymbol();
-        auto name = symbol->getName();
-        if (!name) {
-          llvm::consumeError(name.takeError());
-          continue;
-        }
+  // FIXME: Remove once LLVM's `dynamic_relocation_sections` also returns
+  // sections in Android's packed relocation format (lld's
+  // --pack-dyn-relocs=android). RELR sections aren't read: RELR relocations
+  // are always relative and, like REL ones, keep their addends in the
+  // relocated words.
+  auto sections = elf.sections();
+  if (!sections) {
+    llvm::consumeError(sections.takeError());
+    return;
+  }
+  for (const auto &section : *sections) {
+    if (section.sh_type != SHT_ANDROID_REL &&
+        section.sh_type != SHT_ANDROID_RELA)
+      continue;
+    bool isRela = section.sh_type == SHT_ANDROID_RELA;
 
-        // On x86-64, this is just S, but on other architectures it is
-        // usually S + A.
-        uint64_t addend = 0;
-        if (isRela && machine != llvm::ELF::EM_X86_64) {
-          auto rela = O->getRela(R.getRawDataRefImpl());
-          addend = rela->r_addend;
-        }
+    auto relocations = elf.android_relas(section);
+    if (!relocations) {
+      llvm::consumeError(relocations.takeError());
+      continue;
+    }
+    auto symbolTable = elf.getSection(section.sh_link);
+    if (!symbolTable) {
+      llvm::consumeError(symbolTable.takeError());
+      continue;
+    }
+    auto stringTable = elf.getStringTableForSymtab(**symbolTable);
+    if (!stringTable) {
+      llvm::consumeError(stringTable.takeError());
+      continue;
+    }
 
-        DynamicRelocations.insert({R.getOffset(), {*name, addend}});
-        continue;
-      }
-
-      if (!resolverSupports(R.getType()))
-        continue;
-      auto symbol = R.getSymbol();
-      auto name = symbol->getName();
-      if (!name) {
-        llvm::consumeError(name.takeError());
-        continue;
-      }
-      uint64_t offset = resolve(R.getType(), R.getOffset(), 0, 0, 0);
-      DynamicRelocations.insert({R.getOffset(), {*name, offset}});
+    for (const auto &R : *relocations) {
+      addRelocation(R.getType(elf.isMips64EL()), R.r_offset, R.r_addend, isRela,
+                    [&]() -> llvm::Expected<llvm::StringRef> {
+                      auto symbol = elf.getRelocationSymbol(R, *symbolTable);
+                      if (!symbol)
+                        return symbol.takeError();
+                      if (!*symbol)
+                        return llvm::StringRef();
+                      return (*symbol)->getName(*stringTable);
+                    });
     }
   }
 }
