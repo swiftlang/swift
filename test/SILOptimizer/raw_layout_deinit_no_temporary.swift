@@ -1,6 +1,9 @@
 // RUN: %target-swift-frontend -Onone -enable-experimental-feature BuiltinModule -enable-experimental-feature RawLayout -parse-as-library -module-name test -emit-sil %s | %FileCheck %s
 // RUN: %target-swift-frontend -O -enable-experimental-feature BuiltinModule -enable-experimental-feature RawLayout -parse-as-library -module-name test -emit-sil %s | %FileCheck %s
 // RUN: %target-swift-frontend -O -g -enable-library-evolution -enable-experimental-feature BuiltinModule -enable-experimental-feature RawLayout -parse-as-library -module-name test -emit-sil %s | %FileCheck %s
+// RUN: %target-swift-frontend -Onone -enable-sil-opaque-values -sil-verify-all -enable-experimental-feature BuiltinModule -enable-experimental-feature RawLayout -parse-as-library -module-name test -emit-sil %s | %FileCheck %s
+// RUN: %target-swift-frontend -O -enable-sil-opaque-values -sil-verify-all -enable-experimental-feature BuiltinModule -enable-experimental-feature RawLayout -parse-as-library -module-name test -emit-sil %s | %FileCheck %s
+// RUN: %target-swift-frontend -O -g -enable-library-evolution -enable-sil-opaque-values -sil-verify-all -enable-experimental-feature BuiltinModule -enable-experimental-feature RawLayout -parse-as-library -module-name test -emit-sil %s | %FileCheck %s
 
 // REQUIRES: swift_feature_BuiltinModule
 // REQUIRES: swift_feature_RawLayout
