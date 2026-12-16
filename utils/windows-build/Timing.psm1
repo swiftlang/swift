@@ -186,6 +186,14 @@ function Write-Summary {
   }
 
   @($Result) + $TotalRow | Format-Table -AutoSize
+
+  # CMake configures each project before building it, one at a time.
+  $Configures = @($TimingData | Where-Object { $_."Build Step" -eq "Configure" })
+  if ($Configures) {
+    $ConfigureTicks = ($Configures | ForEach-Object { $_."Elapsed Time".Ticks } | Measure-Object -Sum).Sum
+    $FormattedConfigureTime = "{0:hh\:mm\:ss\.ff}" -f [TimeSpan]::FromTicks($ConfigureTicks)
+    Write-Host "Configuring the $($Configures.Count) CMake projects took $FormattedConfigureTime in total, some of them at the same time."
+  }
 }
 
 # Writes the timing data in the Chrome Trace Event format, which can be loaded

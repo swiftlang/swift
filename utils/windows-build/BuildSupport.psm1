@@ -918,6 +918,21 @@ function Get-CMakeConfigureArguments {
   return $cmakeGenerateArgs
 }
 
+# Records the time of the configure or the build of a CMake project as a step of
+# the build, named after its build tree, with the Timing module that the script
+# imported, if any.
+function Measure-CMakeOperationTime([Hashtable] $Platform, [string] $BuildStep, [string] $Bin, [ScriptBlock] $ScriptBlock) {
+  $Timing = Get-Module Timing
+  if (-not $Timing) {
+    & $ScriptBlock
+    return
+  }
+  & $Timing {
+    param($Platform, $BuildStep, $Project, $ScriptBlock)
+    Measure-OperationTime $Platform $BuildStep -SummaryVariant $Project $ScriptBlock
+  } $Platform $BuildStep (Split-Path -Leaf $Bin) $ScriptBlock
+}
+
 <#
 .SYNOPSIS
 Configures a CMake project, unless it is configured with the same arguments.
@@ -1027,11 +1042,13 @@ function Invoke-CMakeConfigure {
   Write-Host -ForegroundColor Cyan "[$([DateTime]::Now.ToString("yyyy-MM-dd HH:mm:ss"))] Configuring '$Src' to '$Bin' ..."
   $Stopwatch = [Diagnostics.Stopwatch]::StartNew()
 
-  Invoke-IsolatingEnvVars {
-    Set-CMakeEnvironment $BuildConfig $Platform
+  Measure-CMakeOperationTime $Platform "Configure" $Bin {
+    Invoke-IsolatingEnvVars {
+      Set-CMakeEnvironment $BuildConfig $Platform
 
-    Write-Host "$CMakeBin $Fresh $ConfigureArguments"
-    Invoke-Program $CMakeBin ($Fresh + $ConfigureArguments)
+      Write-Host "$CMakeBin $Fresh $ConfigureArguments"
+      Invoke-Program $CMakeBin ($Fresh + $ConfigureArguments)
+    }
   }
 
   if ($Incremental) {
@@ -1065,18 +1082,20 @@ function Invoke-CMakeBuild {
   Write-Host -ForegroundColor Cyan "[$([DateTime]::Now.ToString("yyyy-MM-dd HH:mm:ss"))] Building '$Bin' ..."
   $Stopwatch = [Diagnostics.Stopwatch]::StartNew()
 
-  Invoke-IsolatingEnvVars {
-    Set-CMakeEnvironment $BuildConfig $Platform
-    $CMakeBin = $BuildConfig.Dependencies.CMake.Path
+  Measure-CMakeOperationTime $Platform "Build" $Bin {
+    Invoke-IsolatingEnvVars {
+      Set-CMakeEnvironment $BuildConfig $Platform
+      $CMakeBin = $BuildConfig.Dependencies.CMake.Path
 
-    # Build all requested targets in one invocation. Test targets such as
-    # ExperimentalTest do not depend on the default target, so build it first.
-    if ($BuildTargets -contains "default") {
-      Invoke-Program $CMakeBin @("--build", $Bin)
-    }
-    $Targets = @($BuildTargets | Where-Object { $_ -ne "default" })
-    if ($Targets.Length -gt 0) {
-      Invoke-Program $CMakeBin (@("--build", $Bin, "--target") + $Targets)
+      # Build all requested targets in one invocation. Test targets such as
+      # ExperimentalTest do not depend on the default target, so build it first.
+      if ($BuildTargets -contains "default") {
+        Invoke-Program $CMakeBin @("--build", $Bin)
+      }
+      $Targets = @($BuildTargets | Where-Object { $_ -ne "default" })
+      if ($Targets.Length -gt 0) {
+        Invoke-Program $CMakeBin (@("--build", $Bin, "--target") + $Targets)
+      }
     }
   }
 
