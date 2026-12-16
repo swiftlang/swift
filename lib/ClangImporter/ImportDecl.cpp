@@ -1013,9 +1013,11 @@ bool importer::canDeclareSpecialMembers(const clang::CXXRecordDecl *record) {
 }
 
 /// Whether the special members of \p decl are non-trivial only because it, or
-/// one of its bases or fields, has fields with ObjC ARC ownership.
+/// one of its fields, has fields with ObjC ARC ownership.
 ///
-/// Swift copies and destroys such a class field by field.
+/// Swift copies and destroys such a class field by field. A non-trivial base
+/// class makes this false, because base class fields are not stored
+/// properties in Swift.
 static bool isNonTrivialOnlyForObjCOwnership(const clang::CXXRecordDecl *decl) {
   if (decl->hasAttr<clang::TrivialABIAttr>())
     return false;
@@ -1026,6 +1028,12 @@ static bool isNonTrivialOnlyForObjCOwnership(const clang::CXXRecordDecl *decl) {
     if ((ctor->isCopyConstructor() || ctor->isMoveConstructor()) &&
         ctor->isUserProvided())
       return false;
+  for (const auto &base : decl->bases()) {
+    auto *baseDecl = base.getType()->getAsCXXRecordDecl();
+    baseDecl = baseDecl ? baseDecl->getDefinition() : nullptr;
+    if (baseDecl && importer::isNonTrivialCxxRecord(baseDecl))
+      return false;
+  }
 
   bool hasOwnership = false;
   // Returns false if a subobject of type \p type makes \p decl non-trivial for
@@ -1045,11 +1053,6 @@ static bool isNonTrivialOnlyForObjCOwnership(const clang::CXXRecordDecl *decl) {
     hasOwnership = true;
     return true;
   };
-  // FIXME: Base class fields are not stored properties in Swift, so Swift
-  // copies them bitwise, without retaining their ARC fields.
-  for (const auto &base : decl->bases())
-    if (!visitSubobject(base.getType()))
-      return false;
   for (const auto *field : decl->fields())
     if (!visitSubobject(field->getType()))
       return false;

@@ -7,7 +7,8 @@
 // C++ passes all of these classes in registers. Classes that are non-trivial
 // only because of ObjC ARC fields, including in arrays and fields of class
 // type, are loadable in Swift. Classes that are also non-trivial for another
-// reason are address-only.
+// reason are address-only. So are classes with ARC fields in a base class,
+// because base class fields are not stored properties in Swift.
 
 //--- Inputs/header.h
 
@@ -25,6 +26,14 @@ struct HasStrongBaseMember {
   StrongBase member;
 };
 
+struct DerivesFromStrongBase : StrongBase {
+  int value;
+};
+
+struct HasDerivesFromStrongBaseMember {
+  DerivesFromStrongBase member;
+};
+
 struct __attribute__((trivial_abi)) TrivialABIStrong {
   NSObject *_Nullable object;
   ~TrivialABIStrong() {}
@@ -36,6 +45,8 @@ struct HasTrivialABIStrongMember {
 
 inline void takeStrongArray(StrongArray) {}
 inline void takeHasStrongBaseMember(HasStrongBaseMember) {}
+inline void takeDerivesFromStrongBase(DerivesFromStrongBase) {}
+inline void takeHasDerivesFromStrongBaseMember(HasDerivesFromStrongBaseMember) {}
 inline void takeTrivialABIStrong(TrivialABIStrong) {}
 inline void takeHasTrivialABIStrongMember(HasTrivialABIStrongMember) {}
 
@@ -54,6 +65,8 @@ import ARCFields
 func test() {
   takeStrongArray(StrongArray())
   takeHasStrongBaseMember(HasStrongBaseMember())
+  takeDerivesFromStrongBase(DerivesFromStrongBase())
+  takeHasDerivesFromStrongBaseMember(HasDerivesFromStrongBaseMember())
   takeTrivialABIStrong(TrivialABIStrong())
   takeHasTrivialABIStrongMember(HasTrivialABIStrongMember())
 }
@@ -61,5 +74,7 @@ func test() {
 // CHECK-LABEL: sil hidden @$s4testAAyyF
 // CHECK: function_ref @{{.*}}takeStrongArray{{.*}} : $@convention(c) (@owned StrongArray) -> ()
 // CHECK: function_ref @{{.*}}takeHasStrongBaseMember{{.*}} : $@convention(c) (@owned HasStrongBaseMember) -> ()
+// CHECK: function_ref @{{.*}}takeDerivesFromStrongBase{{.*}} : $@convention(c) (@in DerivesFromStrongBase) -> ()
+// CHECK: function_ref @{{.*}}takeHasDerivesFromStrongBaseMember{{.*}} : $@convention(c) (@in HasDerivesFromStrongBaseMember) -> ()
 // CHECK: function_ref @{{.*}}takeTrivialABIStrong{{.*}} : $@convention(c) (@in TrivialABIStrong) -> ()
 // CHECK: function_ref @{{.*}}takeHasTrivialABIStrongMember{{.*}} : $@convention(c) (@in HasTrivialABIStrongMember) -> ()
