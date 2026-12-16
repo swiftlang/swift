@@ -42,7 +42,7 @@ public enum E: String {
   @available(DynamicDomain, unavailable)
   case hiddenByDynamic
 
-  @available(VersionedDomain 2.0)
+  @available(VersionedDomain 42.0)
   case introducedByVersioned
 
   @available(DynamicDomainWithPredicate)
@@ -61,11 +61,13 @@ public enum E: String {
 // CHECK-DAG: string_literal utf8 "introducedByDynamicWithPredicate"
 
 // A case that a versioned domain or a dynamic domain with a predicate
-// introduces is guarded by a call to the domain's predicate.
+// introduces is guarded by a call to the domain's predicate. The major version
+// of the versioned domain is distinct from every other integer in the function,
+// because on 32-bit targets `Int` is also built from a `Builtin.Int32` literal.
 
 // QUERY-LABEL: sil {{.*}}@$s4main1EO8rawValueACSgSS_tcfC :
-// QUERY:         [[MAJOR:%.*]] = integer_literal $Builtin.Int32, 2
-// QUERY:         [[MAJOR_U32:%.*]] = struct $UInt32 ([[MAJOR]])
+// QUERY:         [[MAJOR:%.*]] = integer_literal $Builtin.Int32, 42
+// QUERY-NEXT:    [[MAJOR_U32:%.*]] = struct $UInt32 ([[MAJOR]])
 // QUERY:         [[FN:%.*]] = function_ref @versioned_domain_is_available : $@convention(c) (UInt32, UInt32, UInt32) -> Int32
 // QUERY:         apply [[FN]]([[MAJOR_U32]],
 // QUERY:         [[DYNAMIC_FN:%.*]] = function_ref @dynamic_domain_is_available : $@convention(c) () -> Int32
