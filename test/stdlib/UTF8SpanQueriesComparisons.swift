@@ -69,11 +69,33 @@ if #available(SwiftStdlib 6.2, *) {
   }
 
   suite.test("UTF8Span/Sequence equal") {
-    // // A string and its canonical equivalent
-    // let testCases: [(String, String?)] = [
-    //   ("abdefg", nil)
-    //   ("café", "cafe\u{301}")
-    // ]
+    let testCases: [(lhs: String, rhs: String, bytes: Bool, scalars: Bool, chars: Bool)] = [
+      ("", "", true, true, true),
+      ("", "a", false, false, false),
+      ("a", "", false, false, false),
+      ("a", "a", true, true, true),
+      ("a", "ab", false, false, false),
+      ("ab", "a", false, false, false),
+      ("ab", "ac", false, false, false),
+      ("abcdefg", "abcdefg", true, true, true),
+      ("abcdef", "abcdefg", false, false, false),
+      ("abcdefg", "abcdef", false, false, false),
+      ("café", "café", true, true, true),
+      ("café", "cafe\u{301}", false, false, true),
+      ("cafe\u{301}", "café", false, false, true),
+      ("cafe", "cafe\u{301}", false, false, false),
+      ("cafe\u{301}", "cafe", false, false, false),
+      ("café", "café!", false, false, false),
+      ("café!", "café", false, false, false),
+    ]
+
+    for (lhs, rhs, expectedBytes, expectedScalars, expectedChars) in testCases {
+      Array(lhs.utf8).withUTF8Span { span in
+        expectEqual(expectedBytes, span.bytesEqual(to: rhs.utf8))
+        expectEqual(expectedScalars, span.unicodeScalarsEqual(to: rhs.unicodeScalars))
+        expectEqual(expectedChars, span.charactersEqual(to: rhs))
+      }
+    }
   }
 
   suite.test("UTF8Span/isKnownASCII") {
