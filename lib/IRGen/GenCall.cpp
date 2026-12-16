@@ -5433,6 +5433,126 @@ void irgen::emitForeignParameter(IRGenFunction &IGF, Explosion &params,
   }
 }
 
+Address irgen::emitForeignCxxRecordParameter(IRGenFunction &IGF,
+                                             Explosion &params,
+                                             ForeignFunctionInfo foreignInfo,
+                                             unsigned foreignParamIndex,
+                                             const FixedTypeInfo &paramTI) {
+  assert(foreignInfo.ClangInfo);
+  auto &FI = *foreignInfo.ClangInfo;
+  auto clangArgTy = FI.arg_begin()[foreignParamIndex].type;
+  const auto &AI = FI.arg_begin()[foreignParamIndex].info;
+
+  // Drop padding arguments.
+  if (AI.getPaddingType())
+    params.claimNext();
+
+  // The callee owns the memory, or a byval copy of it.
+  if (AI.isIndirect())
+    return paramTI.getAddressForPointer(params.claimNext());
+
+  // Otherwise, bind the parameter to a temporary, which the function owns.
+  Address temp = IGF.createAlloca(paramTI.getStorageType(),
+                                  paramTI.getFixedAlignment(), "cxx-param");
+  switch (AI.getKind()) {
+  case clang::CodeGen::ABIArgInfo::Direct: {
+    ASSERT(AI.getDirectOffset() == 0 &&
+           "receiving a C++ record at a direct offset is not supported");
+    // The coerced type can be larger than the record, e.g. when the C ABI
+    // rounds it up to whole registers. Store it to a large enough temporary
+    // then.
+    llvm::Type *coercedTy = AI.getCoerceToType();
+    Size coercedSize(
+        IGF.IGM.DataLayout.getTypeStoreSize(coercedTy).getFixedValue());
+    if (coercedSize <= paramTI.getFixedSize()) {
+      emitDirectForeignParameterToMemory(IGF, params, AI, temp);
+      return temp;
+    }
+    StackAddress coerced = allocateForCoercion(
+        IGF, coercedTy, paramTI.getStorageType(), "cxx-param");
+    emitDirectForeignParameterToMemory(IGF, params, AI, coerced.getAddress());
+    IGF.Builder.CreateMemCpy(temp, coerced.getAddress(),
+                             paramTI.getFixedSize());
+    IGF.emitDeallocateStaticAlloca(coerced);
+    return temp;
+  }
+  case clang::CodeGen::ABIArgInfo::CoerceAndExpand:
+    emitCoerceAndExpandInMemory(IGF, temp, AI.getCoerceAndExpandType(),
+                                AI.getCoerceAndExpandTypeSequence(),
+                                TranslationDirection::ToNative, params);
+    return temp;
+  case clang::CodeGen::ABIArgInfo::Expand:
+    ClangExpandStoreEmitter(IGF, params).visit(
+        clangArgTy, IGF.Builder.CreateElementBitCast(temp, IGF.IGM.Int8Ty));
+    return temp;
+  case clang::CodeGen::ABIArgInfo::Ignore:
+    return temp;
+  case clang::CodeGen::ABIArgInfo::InAlloca:
+    ABORT("receiving a non-trivial C++ record as an inalloca argument is not "
+          "supported yet");
+  case clang::CodeGen::ABIArgInfo::Indirect:
+  case clang::CodeGen::ABIArgInfo::Extend:
+  case clang::CodeGen::ABIArgInfo::IndirectAliased:
+  case clang::CodeGen::ABIArgInfo::TargetSpecific:
+    ABORT("unexpected C ABI for a C++ record passed by value");
+  }
+  llvm_unreachable("bad ABIArgInfo kind");
+}
+
+llvm::Value *
+irgen::emitForeignCxxRecordResult(IRGenFunction &IGF,
+                                  const clang::CodeGen::ABIArgInfo &returnInfo,
+                                  llvm::Type *returnTy, Address addr,
+                                  const FixedTypeInfo &resultTI) {
+  switch (returnInfo.getKind()) {
+  case clang::CodeGen::ABIArgInfo::Direct: {
+    ASSERT(returnInfo.getDirectOffset() == 0 &&
+           "returning a C++ record at a direct offset is not supported");
+    // The returned type can be larger than the record, e.g. when the C ABI
+    // rounds it up to whole registers. Load it from a large enough temporary
+    // then.
+    Size returnSize(
+        IGF.IGM.DataLayout.getTypeStoreSize(returnTy).getFixedValue());
+    if (returnSize <= resultTI.getFixedSize())
+      return IGF.Builder.CreateLoad(
+          IGF.Builder.CreateElementBitCast(addr, returnTy));
+    StackAddress temp = allocateForCoercion(IGF, resultTI.getStorageType(),
+                                            returnTy, "cxx-result");
+    IGF.Builder.CreateMemCpy(temp.getAddress(), addr,
+                             resultTI.getFixedSize());
+    llvm::Value *result = IGF.Builder.CreateLoad(
+        IGF.Builder.CreateElementBitCast(temp.getAddress(), returnTy));
+    IGF.emitDeallocateStaticAlloca(temp);
+    return result;
+  }
+  case clang::CodeGen::ABIArgInfo::CoerceAndExpand: {
+    // Return a struct of the expanded values, without padding.
+    Explosion values;
+    emitCoerceAndExpandInMemory(IGF, addr, returnInfo.getCoerceAndExpandType(),
+                                returnInfo.getCoerceAndExpandTypeSequence(),
+                                TranslationDirection::ToForeign, values);
+    auto *structTy = dyn_cast<llvm::StructType>(returnTy);
+    if (!structTy)
+      return values.claimNext();
+    llvm::Value *result = llvm::UndefValue::get(structTy);
+    for (unsigned i : range(structTy->getNumElements()))
+      result = IGF.Builder.CreateInsertValue(result, values.claimNext(), i);
+    return result;
+  }
+  case clang::CodeGen::ABIArgInfo::InAlloca:
+    ABORT("returning a non-trivial C++ record in an inalloca argument is not "
+          "supported yet");
+  case clang::CodeGen::ABIArgInfo::Ignore:
+  case clang::CodeGen::ABIArgInfo::Indirect:
+  case clang::CodeGen::ABIArgInfo::IndirectAliased:
+  case clang::CodeGen::ABIArgInfo::Expand:
+  case clang::CodeGen::ABIArgInfo::Extend:
+  case clang::CodeGen::ABIArgInfo::TargetSpecific:
+    ABORT("unexpected C ABI for a C++ record returned directly");
+  }
+  llvm_unreachable("bad ABIArgInfo kind");
+}
+
 std::pair<PointerAuthSchema, PointerAuthEntity>
 irgen::getCoroutineResumeFunctionPointerAuth(IRGenModule &IGM,
                                              CanSILFunctionType fnType) {

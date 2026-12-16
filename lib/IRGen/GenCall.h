@@ -39,6 +39,9 @@ namespace llvm {
 namespace clang {
   template <class> class CanQual;
   class Type;
+  namespace CodeGen {
+  class ABIArgInfo;
+  }
 }
 
 namespace swift {
@@ -50,6 +53,7 @@ namespace irgen {
   class CalleeInfo;
   class Explosion;
   class ExplosionSchema;
+  class FixedTypeInfo;
   class ForeignFunctionInfo;
   class IRGenFunction;
   class IRGenModule;
@@ -190,6 +194,24 @@ namespace irgen {
   /// rather than by reference. The callee consumes such a parameter.
   bool isCxxRecordParameterPassedByValue(SILParameterInfo param,
                                          SILType paramType);
+
+  /// Bind the parameter \p foreignParamIndex of a C function implemented in
+  /// Swift, for which \c isCxxRecordParameterPassedByValue holds, to memory,
+  /// and return its address. The function owns the record.
+  Address emitForeignCxxRecordParameter(IRGenFunction &IGF, Explosion &params,
+                                        ForeignFunctionInfo foreignInfo,
+                                        unsigned foreignParamIndex,
+                                        const FixedTypeInfo &paramTI);
+
+  /// Load the value that a C function implemented in Swift returns, of the
+  /// LLVM type \p returnTy and with the direct C ABI \p returnInfo, from its
+  /// indirect SIL result at \p addr, a C++ record for which
+  /// \c isNonTrivialCxxRecordPassedInRegisters holds.
+  llvm::Value *
+  emitForeignCxxRecordResult(IRGenFunction &IGF,
+                             const clang::CodeGen::ABIArgInfo &returnInfo,
+                             llvm::Type *returnTy, Address addr,
+                             const FixedTypeInfo &resultTI);
 
   void emitClangExpandedParameter(IRGenFunction &IGF,
                                   Explosion &in, Explosion &out,

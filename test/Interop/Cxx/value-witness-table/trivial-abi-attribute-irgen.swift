@@ -2,6 +2,8 @@
 // RUN: %target-swift-frontend -cxx-interoperability-mode=default -I %S/Inputs %s -emit-ir -Onone -module-name main -o %t/out.ll
 // RUN: %FileCheck %s --check-prefix=ARGUMENT < %t/out.ll
 // RUN: %FileCheck %s --check-prefix=RESULT < %t/out.ll
+// RUN: %FileCheck %s --check-prefix=CALLBACK < %t/out.ll
+// RUN: %FileCheck %s --check-prefix=PRODUCER < %t/out.ll
 //
 // REQUIRES: PTRSIZE=64
 // REQUIRES: CPU=x86_64 || CPU=arm64 || CPU=arm64e || CPU=aarch64
@@ -28,4 +30,23 @@ public func passToCxx() {
 // RESULT:         store i64 [[VALUE]], ptr %{{.*}}
 public func returnFromCxx() -> Int32 {
   return returnPairByValue().first
+}
+
+// A Swift closure called from C++ receives an argument in a register, stores it
+// to memory, and destroys it.
+// CALLBACK-LABEL: define {{.*}}void @"$s4main16passClosureToCxxyyF{{.*}}To"(
+// CALLBACK-SAME:    i64 [[ARG:%[^)]+]])
+// CALLBACK:         store i64 [[ARG]], ptr [[PARAM:%[^,]+]]
+// CALLBACK:         {{call|invoke}} {{.*}}@{{.*}}TrivialABIPairD{{.*}}(ptr [[PARAM]])
+public func passClosureToCxx() {
+  takePairCallback { pair in _ = pair.first }
+}
+
+// A Swift closure called from C++ returns its result in a register, loaded from
+// memory.
+// PRODUCER-LABEL: define {{.*}}i64 @"$s4main22returnFromClosureToCxxyyF{{.*}}To"()
+// PRODUCER:         [[VALUE:%.*]] = load i64, ptr %{{.*}}
+// PRODUCER-NEXT:    ret i64 [[VALUE]]
+public func returnFromClosureToCxx() {
+  takePairProducer { TrivialABIPair(3, 4) }
 }

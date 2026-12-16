@@ -74,6 +74,19 @@ func observeMutatedDerivedCopy(of original: DerivesFromTrivialABI) {
   observe(copy.value + copy.extra)
 }
 
+// C++ calls a Swift closure, which receives the argument in a register.
+@inline(never)
+func passClosureToCxx() {
+  callWithCopyable { c in observe(c.value) }
+  observe(0)
+}
+
+// C++ calls a Swift closure, which returns the result in a register.
+@inline(never)
+func returnFromClosureToCxx() {
+  observe(callCopyableProducer { TrivialABICopyable(21) })
+}
+
 observeMutatedCopy(of: TrivialABICopyable(1))
 // CHECK:      copy(1 -> 2)
 // CHECK-NEXT: observe(12)
@@ -121,6 +134,15 @@ observeMutatedDerivedCopy(of: DerivesFromTrivialABI(12))
 // CHECK-NEXT: observe(14)
 // CHECK-NEXT: ~TrivialABICopyable(13)
 // CHECK-NEXT: ~TrivialABICopyable(12)
+
+passClosureToCxx()
+// CHECK-NEXT: observe(20)
+// CHECK-NEXT: ~TrivialABICopyable(20)
+// CHECK-NEXT: observe(0)
+
+returnFromClosureToCxx()
+// CHECK-NEXT: ~TrivialABICopyable(21)
+// CHECK-NEXT: observe(21)
 
 observe(-1)
 // CHECK-NEXT: observe(-1)

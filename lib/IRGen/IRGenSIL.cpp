@@ -441,6 +441,11 @@ public:
   // value which would be returned directly cannot fit into registers.
   Address IndirectReturn;
 
+  // If valid, the temporary that an indirect SIL result, which the C ABI
+  // returns directly, is bound to. This happens for a C++ record that C++
+  // passes in registers, which is address-only in Swift.
+  Address DirectlyReturnedCxxRecord;
+
   // A cached dominance analysis.
   std::unique_ptr<DominanceInfo> Dominance;
 
@@ -2558,12 +2563,27 @@ static void emitEntryPointArgumentsCOrObjC(IRGenSILFunction &IGF,
     thisValue = params.claimNext();
 
   // First, claim all the indirect results.
-  ArrayRef<SILArgument *> args = emitEntryPointIndirectReturn(
-      *emission, IGF, entry, funcTy, [&](SILType directResultType) -> bool {
-        // Indirect at the IR level but direct at the SIL level.
-        return FI.getReturnInfo().isIndirect() &&
-               !funcTy->hasIndirectFormalResults();
-      });
+  ArrayRef<SILArgument *> args = entry->getArguments();
+  if (funcTy->hasIndirectFormalResults() && !FI.getReturnInfo().isIndirect() &&
+      isNonTrivialCxxRecordPassedInRegisters(args.front()->getType())) {
+    // A C++ record that C++ passes in registers is an indirect result in SIL,
+    // but returned according to its own C ABI. Bind the indirect result to a
+    // temporary, which emitReturnInst returns.
+    auto &resultTI =
+        cast<FixedTypeInfo>(IGF.getTypeInfo(args.front()->getType()));
+    Address temp = IGF.createAlloca(resultTI.getStorageType(),
+                                    resultTI.getFixedAlignment(), "cxx-result");
+    IGF.setLoweredAddress(args.front(), temp);
+    IGF.DirectlyReturnedCxxRecord = temp;
+    args = args.drop_front();
+  } else {
+    args = emitEntryPointIndirectReturn(
+        *emission, IGF, entry, funcTy, [&](SILType directResultType) -> bool {
+          // Indirect at the IR level but direct at the SIL level.
+          return FI.getReturnInfo().isIndirect() &&
+                 !funcTy->hasIndirectFormalResults();
+        });
+  }
 
   unsigned nextArgTyIdx = 0;
 
@@ -2648,6 +2668,16 @@ static void emitEntryPointArgumentsCOrObjC(IRGenSILFunction &IGF,
     SILArgument *arg = args[i];
     auto argTyIdx = i + nextArgTyIdx;
     auto &argTI = IGF.getTypeInfo(arg->getType());
+
+    // A C++ record that C++ passes in registers is passed according to its
+    // own C ABI, but address-only in SIL.
+    if (isCxxRecordParameterPassedByValue(funcTy->getParameters()[i],
+                                          arg->getType())) {
+      IGF.setLoweredAddress(arg, emitForeignCxxRecordParameter(
+                                     IGF, params, foreignInfo, argTyIdx,
+                                     cast<FixedTypeInfo>(argTI)));
+      continue;
+    }
 
     // Bitcast indirect argument pointers to the right storage type.
     if (arg->getType().isAddress()) {
@@ -2798,36 +2828,6 @@ static void emitCxxVirtualMethodTables(IRGenModule &IGM, SILFunction *f) {
     clang::CodeGen::emitVirtualMethodTables(IGM.getClangCGM(), method);
 }
 
-/// Diagnoses a C function implemented in Swift, e.g. a closure passed to C++
-/// as a function pointer, that takes or returns by value a C++ record that C++
-/// passes in registers. IRGen doesn't support such C entry points yet.
-// FIXME: Bind such arguments and results in emitEntryPointArgumentsCOrObjC.
-static bool diagnoseUnsupportedCEntryPoint(IRGenModule &IGM, SILFunction *f) {
-  auto fnType = f->getLoweredFunctionType();
-  if (fnType->getLanguage() != SILFunctionLanguage::C)
-    return false;
-
-  auto conv = f->getConventions();
-  auto context = IGM.getMaximalTypeExpansionContext();
-  std::optional<SILType> unsupportedType;
-  for (auto resultType : conv.getIndirectSILResultTypes(context))
-    if (isNonTrivialCxxRecordPassedInRegisters(resultType))
-      unsupportedType = resultType;
-  for (auto param : fnType->getParameters()) {
-    auto paramType = conv.getSILType(param, context);
-    if (isCxxRecordParameterPassedByValue(param, paramType))
-      unsupportedType = paramType;
-  }
-  if (!unsupportedType)
-    return false;
-
-  IGM.Context.Diags.diagnose(
-      f->getLocation().getSourceLoc(),
-      diag::cxx_record_in_registers_in_c_entry_point_unsupported,
-      unsupportedType->getASTType());
-  return true;
-}
-
 /// Emit the definition for the given SIL constant.
 void IRGenModule::emitSILFunction(SILFunction *f) {
   if (f->isExternalDeclaration())
@@ -2859,13 +2859,6 @@ void IRGenModule::emitSILFunction(SILFunction *f) {
   // Mark as llvm.used if @used.
   if (f->markedAsUsed())
     addUsedGlobal(llvmF);
-
-  if (diagnoseUnsupportedCEntryPoint(*this, f)) {
-    // Emit a well-formed body, which is never run.
-    auto *entry = llvm::BasicBlock::Create(getLLVMContext(), "entry", llvmF);
-    llvm::IRBuilder<>(entry).CreateUnreachable();
-    return;
-  }
 
   IRGenSILFunction(*this, f, llvmF).emitSILFunction();
 
@@ -4954,6 +4947,24 @@ static void emitReturnInst(IRGenSILFunction &IGF,
 
       return emitAsyncReturn(IGF, asyncLayout, fnType, std::nullopt);
     }
+  }
+
+  // An indirect SIL result that the C ABI returns directly is returned from
+  // the temporary that the entry point bound it to.
+  if (IGF.DirectlyReturnedCxxRecord.isValid()) {
+    auto *returnTy = IGF.CurFn->getReturnType();
+    if (returnTy->isVoidTy()) {
+      IGF.Builder.CreateRetVoid();
+      return;
+    }
+    auto foreignInfo = IGF.IGM.getForeignFunctionInfo(fnType);
+    auto &resultTI = cast<FixedTypeInfo>(
+        IGF.getTypeInfo(conv.getSingleSILResultType(
+            IGF.IGM.getMaximalTypeExpansionContext())));
+    IGF.Builder.CreateRet(emitForeignCxxRecordResult(
+        IGF, foreignInfo.ClangInfo->getReturnInfo(), returnTy,
+        IGF.DirectlyReturnedCxxRecord, resultTI));
+    return;
   }
 
   auto funcResultType = IGF.CurSILFn->mapTypeIntoEnvironment(
