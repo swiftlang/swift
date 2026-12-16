@@ -1054,13 +1054,10 @@ private:
       default:
         return MainFile;
       }
-      if (Scope)
+      if (!Scope)
         return MainFile;
     }
-    if (Scope)
-      return cast<llvm::DIFile>(Scope);
-
-    return MainFile;
+    return cast<llvm::DIFile>(Scope);
   }
 
   static unsigned getStorageSizeInBits(const llvm::DataLayout &DL,
