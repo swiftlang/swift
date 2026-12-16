@@ -1341,6 +1341,10 @@ static llvm::Constant *getObjCEncodingForTypes(IRGenModule &IGM,
   for (auto param : params) {
     auto clangType = IGM.getClangType(param.getArgumentType(
         IGM.getSILModule(), fnType, IGM.getMaximalTypeExpansionContext()));
+    // A cell is encoded as the pointer it spells.
+    bool isConst;
+    if (importer::getCellReferent(param.getInterfaceType(), isConst))
+      clangType = IGM.getClangType(param, fnType);
     if (clangType.isNull())
       return llvm::ConstantPointerNull::get(IGM.Int8PtrTy);
     

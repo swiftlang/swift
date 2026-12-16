@@ -18,6 +18,7 @@
 
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/Types.h"
+#include "swift/ClangImporter/ClangImporter.h"
 
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/CanonicalType.h"
@@ -39,6 +40,16 @@ clang::CanQualType IRGenModule::getClangType(SILParameterInfo params,
                                              CanSILFunctionType funcTy) {
   auto paramTy = params.getSILStorageType(getSILModule(), funcTy,
                                           getMaximalTypeExpansionContext());
+  // A cell is passed like the reference or pointer it spells, as a pointer to
+  // `T` or `const T`.
+  bool isConst;
+  if (Type referent =
+          importer::getCellReferent(paramTy.getASTType(), isConst)) {
+    auto pointeeTy = getClangType(referent->getCanonicalType());
+    if (isConst)
+      pointeeTy = getClangASTContext().getCanonicalType(pointeeTy.withConst());
+    return getClangASTContext().getPointerType(pointeeTy);
+  }
   auto clangType = getClangType(paramTy);
   // @block_storage types must be @inout_aliasable and have
   // special lowering

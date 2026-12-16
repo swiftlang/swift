@@ -1456,6 +1456,15 @@ emitObjCThunkArguments(SILGenFunction &SGF, SILLocation loc, SILDeclRef thunk,
       continue;
     }
 
+    // A noncopyable argument that the native function borrows, such as a
+    // cell, is passed as is: it can't be copied, and a cell must be the
+    // caller's object.
+    if (argTy.isMoveOnly() && inputs[i].isIndirectInGuaranteed() &&
+        nativeInputs[bridgedArgs.size()].isGuaranteedInCaller()) {
+      bridgedArgs.push_back(ManagedValue::forBorrowedRValue(arg));
+      continue;
+    }
+
     // If the argument is a block, copy it.
     if (argTy.isBlockPointerCompatible()) {
       auto copy = SGF.B.createCopyBlock(loc, arg);
@@ -2342,6 +2351,11 @@ void SILGenFunction::emitForeignToNativeThunk(SILDeclRef thunk) {
           param = emitManagedRValueWithCleanup(paramValue);
           break;
         case ParameterConvention::Indirect_In_Guaranteed: {
+          // A noncopyable argument, such as a cell, is passed as is.
+          if (paramValue->getType().isMoveOnly()) {
+            param = ManagedValue::forBorrowedRValue(paramValue);
+            break;
+          }
           // With opaque values the parameter is an object, not an address.
           if (!useLoweredAddresses()) {
             param = emitManagedCopy(fd, paramValue);
@@ -2399,7 +2413,11 @@ void SILGenFunction::emitForeignToNativeThunk(SILDeclRef thunk) {
         auto bridged = emitNativeToBridgedValue(fd, param, nativeFormalType,
                                                 foreignFormalType,
                                                 foreignLoweredTy);
-        if (useLoweredAddresses() &&
+        bool isBorrowedNoncopyable =
+            foreignParam.getConvention() ==
+                ParameterConvention::Indirect_In_Guaranteed &&
+            bridged.getType().isAddress() && bridged.getType().isMoveOnly();
+        if (useLoweredAddresses() && !isBorrowedNoncopyable &&
             (foreignParam.getConvention() == ParameterConvention::Indirect_In ||
              foreignParam.getConvention() ==
                  ParameterConvention::Indirect_In_Guaranteed)) {
