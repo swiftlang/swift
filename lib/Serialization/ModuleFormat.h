@@ -58,7 +58,7 @@ const uint16_t SWIFTMODULE_VERSION_MAJOR = 0;
 /// it just ensures a conflict if two people change the module format.
 /// Don't worry about adhering to the 80-column limit for this line.
 const uint16_t SWIFTMODULE_VERSION_MINOR =
-    1055; // unconditional_checked_cast takes a source formal type
+    1056; // originally defined in module names
 
 /// A standard hash seed used for all string hashes in a serialized module.
 ///
@@ -1032,6 +1032,7 @@ namespace options_block {
     OSLOG_STRING_SECTION_NAME,
     AGGRESSIVE_CMO,
     LIBRARY_LEVEL,
+    ORIGINALLY_DEFINED_IN_MODULE_NAME,
     // Internal sentinel. MUST remain the last enumerator in this block.
     // Equal to one past the last real record kind. Used by
     // Serialization.cpp to statically assert that OPTIONS_BLOCK's
@@ -1165,6 +1166,12 @@ namespace options_block {
   using LibraryLevelLayout = BCRecordLayout<
     LIBRARY_LEVEL,
     BCFixed<2>
+  >;
+
+  // One record per name of a module that decls were originally defined in.
+  using OriginallyDefinedInModuleNameLayout = BCRecordLayout<
+    ORIGINALLY_DEFINED_IN_MODULE_NAME,
+    BCBlob // module name
   >;
 }
 

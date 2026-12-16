@@ -135,6 +135,7 @@ class ExtendedValidationInfo {
   StringRef ExportAsName;
   StringRef PublicModuleName;
   StringRef OSLogStringSectionName;
+  SmallVector<StringRef, 1> OriginallyDefinedInModuleNames;
   CXXStdlibKind CXXStdlib;
   version::Version SwiftInterfaceCompilerVersion;
   struct {
@@ -244,6 +245,13 @@ public:
 
   StringRef getPublicModuleName() const { return PublicModuleName; }
   void setPublicModuleName(StringRef name) { PublicModuleName = name; }
+
+  ArrayRef<StringRef> getOriginallyDefinedInModuleNames() const {
+    return OriginallyDefinedInModuleNames;
+  }
+  void addOriginallyDefinedInModuleName(StringRef name) {
+    OriginallyDefinedInModuleNames.push_back(name);
+  }
 
   StringRef getOSLogStringSectionName() const { return OSLogStringSectionName; }
   void setOSLogStringSectionName(StringRef name) {

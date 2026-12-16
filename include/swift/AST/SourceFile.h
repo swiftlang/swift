@@ -636,6 +636,9 @@ public:
   virtual void
   collectLinkLibraries(ModuleDecl::LinkLibraryCallback callback) const override;
 
+  void collectOriginallyDefinedInModuleNames(
+      llvm::SetVector<Identifier> &names) const override;
+
   Identifier getDiscriminatorForPrivateDecl(const Decl *D) const override;
   Identifier getPrivateDiscriminator(bool createIfMissing = false) const;
   std::optional<ExternalSourceLocs::RawLocs>

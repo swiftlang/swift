@@ -327,6 +327,12 @@ public:
   virtual void
   collectLinkLibraries(ModuleDecl::LinkLibraryCallback callback) const {}
 
+  /// Collect the names of the modules that decls in this file were originally
+  /// defined in, according to their `@_originallyDefinedIn` attributes for the
+  /// target platform.
+  virtual void collectOriginallyDefinedInModuleNames(
+      llvm::SetVector<Identifier> &names) const {}
+
   /// Load extra dependencies of this module to satisfy a testable import.
   virtual void loadDependenciesForTestable(SourceLoc diagLoc) const {}
 
