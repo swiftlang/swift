@@ -138,7 +138,7 @@ bb4:
 //CHECK: bb1:
 //CHECK-NEXT: apply
 //CHECK-NEXT: br bb1
-//CHECK: return
+//CHECK: } // end sil function 'sink_loop'
 sil @sink_loop : $@convention(thin) (@owned Y) -> Int {
 bb0(%0 : $Y):
   debug_value %0 : $Y
@@ -163,7 +163,7 @@ bb2:
 //CHECK-NEXT: upcast
 //CHECK-NEXT: class_method
 //CHECK-NEXT: br bb1
-//CHECK: return
+//CHECK: } // end sil function 'sink_nested_loop'
 sil @sink_nested_loop : $@convention(thin) (@owned Y) -> Int {
 bb0(%0 : $Y):
   %3 = upcast %0 : $Y to $X
@@ -238,6 +238,9 @@ public protocol P : class {
 // CHECK-NOT: witness_method
 // CHECK: open_existential_ref
 // CHECK: metatype
+// CHECK: bb1:
+// CHECK-NEXT: witness_method
+// CHECK-NEXT: apply
 sil @dont_sink_open_existential : $@convention(thin) (@owned P) -> () {
 bb0(%0 : $P):
   %1 = open_existential_ref %0 : $P to $@opened(1, P) Self
@@ -262,3 +265,71 @@ sil_vtable Y {
   #X.init!initializer: @_TFC14devirt_access21YcfMS0_FT_S0_ [override]
 }
 
+
+sil @use_ptr : $@convention(thin) (Builtin.RawPointer) -> ()
+
+// CHECK-LABEL: sil @dont_sink_into_unreachable_block :
+// CHECK:       bb0(%0 : $Builtin.RawPointer, %1 : $Builtin.Word):
+// CHECK-NEXT:    index_raw_pointer
+// CHECK-NEXT:    br bb1
+// CHECK:       } // end sil function 'dont_sink_into_unreachable_block'
+sil @dont_sink_into_unreachable_block : $@convention(thin) (Builtin.RawPointer, Builtin.Word) -> () {
+bb0(%0 : $Builtin.RawPointer, %1 : $Builtin.Word):
+  %2 = index_raw_pointer %0 : $Builtin.RawPointer, %1 : $Builtin.Word
+  br bb1
+
+bb1:
+  %r = tuple ()
+  return %r : $()
+
+bb2:
+  %f = function_ref @use_ptr : $@convention(thin) (Builtin.RawPointer) -> ()
+  %3 = apply %f(%2) : $@convention(thin) (Builtin.RawPointer) -> ()
+  unreachable
+}
+
+// CHECK-LABEL: sil @dont_sink_load :
+// CHECK:       bb0(%0 : $*Builtin.Int64):
+// CHECK-NEXT:    load %0
+// CHECK:         store
+// CHECK:       } // end sil function 'dont_sink_load'
+sil @dont_sink_load : $@convention(thin) (@inout Builtin.Int64) -> Builtin.Int64 {
+bb0(%0 : $*Builtin.Int64):
+  %1 = load %0 : $*Builtin.Int64
+  %3 = integer_literal $Builtin.Int64, 0
+  store %3 to %0 : $*Builtin.Int64
+  cond_br undef, bb1, bb2
+
+bb1:
+  br bb3(%1 : $Builtin.Int64)
+
+bb2:
+  br bb3(%3 : $Builtin.Int64)
+
+bb3(%r : $Builtin.Int64):
+  return %r : $Builtin.Int64
+}
+
+// CHECK-LABEL: sil @dont_sink_mark_dependence :
+// CHECK:       bb0(%0 : $Builtin.RawPointer, %1 : $X):
+// CHECK-NEXT:    mark_dependence
+// CHECK-NEXT:    strong_release
+// CHECK:       } // end sil function 'dont_sink_mark_dependence'
+sil @dont_sink_mark_dependence : $@convention(thin) (Builtin.RawPointer, @owned X) -> () {
+bb0(%0 : $Builtin.RawPointer, %1 : $X):
+  %2 = mark_dependence %0 : $Builtin.RawPointer on %1 : $X
+  strong_release %1 : $X
+  cond_br undef, bb1, bb2
+
+bb1:
+  %f = function_ref @use_ptr : $@convention(thin) (Builtin.RawPointer) -> ()
+  %3 = apply %f(%2) : $@convention(thin) (Builtin.RawPointer) -> ()
+  br bb3
+
+bb2:
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r : $()
+}
