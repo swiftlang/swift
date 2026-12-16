@@ -68,6 +68,11 @@ module References {
   requires cplusplus
 }
 
+module TrivialABI {
+  header "trivial-abi.h"
+  requires cplusplus
+}
+
 module Virtual {
   header "virtual.h"
   requires cplusplus

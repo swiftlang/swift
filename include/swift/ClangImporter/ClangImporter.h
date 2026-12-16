@@ -1037,8 +1037,8 @@ inline bool isNonTrivialCxxRecord(const clang::CXXRecordDecl *decl) {
          decl->hasNonTrivialDestructor();
 }
 
-/// Whether \p type is an imported C++ class that C++ cannot pass in registers
-/// (a non-trivial copy or move constructor, or a non-trivial destructor).
+/// Whether \p type is an imported C++ class that is non-trivial (a non-trivial
+/// copy or move constructor, or a non-trivial destructor).
 inline bool isNonTrivialCxxRecord(Type type) {
   const auto *structDecl = type->getStructDecl();
   if (!structDecl)

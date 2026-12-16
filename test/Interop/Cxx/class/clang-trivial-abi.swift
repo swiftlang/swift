@@ -21,13 +21,16 @@ public:
 }
 __attribute__((trivial_abi));
 
-// CHECK: @available(*, unavailable, message: "C++ classes with `trivial_abi` Clang attribute are not yet available in Swift")
-// CHECK-NEXT: struct TrivialABIRecord {
+// CHECK-NOT: @available
+// CHECK: struct TrivialABIRecord {
 
 //--- test.swift
 
 import Test
 
+func copy<T: Copyable>(_ _: T) {}
+
 func test() {
-    let _ = TrivialABIRecord() // expected-error{{'TrivialABIRecord' is unavailable: C++ classes with `trivial_abi` Clang attribute are not yet available in Swift}}
+    let r = TrivialABIRecord()
+    copy(r)
 }
