@@ -7855,11 +7855,25 @@ Type ExplicitCaughtTypeRequest::evaluate(
       return ctx.getErrorExistentialType();
     }
 
-    return TypeResolution::resolveContextualType(
+    auto caughtType = TypeResolution::resolveContextualType(
         typeRepr, doCatch->getDeclContext(),
         TypeResolutionOptions(TypeResolverContext::None),
         /*unboundTyOpener*/ nullptr, /*placeholderOpener*/ nullptr,
         /*packElementOpener*/ nullptr);
+
+    // The caught error type must conform to `Error`. An existential whose
+    // protocols refine `Error`, such as `any P` where `P: Error`, is accepted
+    // too, even though it doesn't conform to `Error` itself.
+    if (!caughtType->hasError()) {
+      auto result =
+          TypeChecker::containsProtocol(caughtType, ctx.getErrorDecl());
+      if (!result.first && result.second.isInvalid()) {
+        ctx.Diags.diagnose(typeRepr->getLoc(), diag::thrown_type_not_error,
+                           caughtType);
+      }
+    }
+
+    return caughtType;
   }
 
   llvm_unreachable("Unhandled catch node");

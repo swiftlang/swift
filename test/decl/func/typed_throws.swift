@@ -240,3 +240,32 @@ func badThrownTypeInEnumElementPattern(_ x: Any) {
     }
   }
 }
+
+protocol RefinesError: Error { }
+protocol NotRefiningError { }
+struct ConformsToRefinesError: RefinesError, NotRefiningError { }
+
+func badCaughtTypes<T>(_ t: T) {
+  do throws(Int) { throw 1 } catch { }
+  // expected-error@-1 {{thrown type 'Int' does not conform to the 'Error' protocol}}
+
+  do throws(NotAnError<T>) { throw NotAnError() } catch { }
+  // expected-error@-1 {{thrown type 'NotAnError<T>' does not conform to the 'Error' protocol}}
+
+  do throws(T) { throw t } catch { }
+  // expected-error@-1 {{thrown type 'T' does not conform to the 'Error' protocol}}
+
+  do throws(GenericError<T>) { throw GenericError() } catch { }
+
+  // An existential is accepted if its protocols refine 'Error'.
+  do throws(any RefinesError) { throw ConformsToRefinesError() } catch { }
+  do throws(any RefinesError & Sendable) { throw ConformsToRefinesError() } catch { }
+
+  do throws(any NotRefiningError) { throw ConformsToRefinesError() } catch { }
+  // expected-error@-1 {{thrown type 'any NotRefiningError' does not conform to the 'Error' protocol}}
+
+  _ = {
+    do throws(Int) { throw 1 } catch { }
+    // expected-error@-1 {{thrown type 'Int' does not conform to the 'Error' protocol}}
+  }
+}

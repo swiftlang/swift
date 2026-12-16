@@ -2073,6 +2073,11 @@ Stmt *Traversal::visitDoStmt(DoStmt *DS) {
 }
 
 Stmt *Traversal::visitDoCatchStmt(DoCatchStmt *stmt) {
+  if (auto *caughtTypeRepr = stmt->getCaughtTypeRepr()) {
+    if (doIt(caughtTypeRepr))
+      return nullptr;
+  }
+
   // Transform the body of the 'do'.
   if (Stmt *newBody = doIt(stmt->getBody())) {
     stmt->setBody(newBody);
