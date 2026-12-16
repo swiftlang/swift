@@ -160,6 +160,13 @@ set(SWIFT_EMBEDDED_PLATFORM_ABSTRACTION_LAYER_TRIPLE_REGEX "" CACHE STRING
     uses the abstraction layer when either the global option is TRUE or the
     regex matches.")
 
+option(SWIFT_USE_EMBEDDED_SWIFT_CONCURRENCY_PLATFORM
+       "Whether Embedded Swift Concurrency calls the executor entry points of
+       the Concurrency PAL (`_swift_concurrency_*`) instead of the
+       `swift_task_*Impl` ones. Independent of
+       SWIFT_USE_SWIFT_EMBEDDED_PLATFORM."
+       TRUE)
+
 set(SWIFT_EMBEDDED_STDLIB_INTERFACE_CGM_TRIPLE_REGEX "" CACHE STRING
     "If non-empty, embedded Swift target triples matching this regex are
     built using the Interface code-generation model. Their libraries' object

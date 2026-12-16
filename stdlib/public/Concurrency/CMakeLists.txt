@@ -229,6 +229,7 @@ endif()
 set(LLVM_OPTIONAL_SOURCES
   DispatchGlobalExecutor.cpp
   CooperativeGlobalExecutor.cpp
+  ExecutorImplForwarders.cpp
   DispatchGlobalExecutor.cpp
   CFExecutor.cpp
   ThreadPoolGlobalExecutor.cpp
@@ -384,6 +385,11 @@ if(SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB AND SWIFT_SHOULD_BUILD_EMBEDDED_CONCURRENC
       list(APPEND extra_c_compile_flags "-DSWIFT_USE_EMBEDDED_SWIFT_PLATFORM=1")
     endif()
 
+    if(SWIFT_USE_EMBEDDED_SWIFT_CONCURRENCY_PLATFORM)
+      list(APPEND extra_c_compile_flags
+        "-DSWIFT_USE_EMBEDDED_SWIFT_CONCURRENCY_PLATFORM=1")
+    endif()
+
     if("${arch}" MATCHES "wasm32")
       set(SWIFT_RUNTIME_CONCURRENCY_EMBEDDED_SWIFT_SOURCES
         ExecutorImpl.swift
@@ -444,6 +450,7 @@ if(SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB AND SWIFT_SHOULD_BUILD_EMBEDDED_CONCURRENC
       swift_ConcurrencyDefaultExecutor
 
       CooperativeGlobalExecutor.cpp
+      ExecutorImplForwarders.cpp
 
       C_COMPILE_FLAGS
         ${extra_c_compile_flags} ${SWIFT_RUNTIME_CONCURRENCY_C_FLAGS}
@@ -485,6 +492,7 @@ if(SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB AND SWIFT_SHOULD_BUILD_EMBEDDED_CONCURRENC
         NO_FREESTANDING_CXX
 
         DispatchGlobalExecutor.cpp
+        ExecutorImplForwarders.cpp
 
         SWIFT_COMPILE_FLAGS
           -Xfrontend -enable-sil-opaque-values

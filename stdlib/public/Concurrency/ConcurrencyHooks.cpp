@@ -46,7 +46,7 @@ using namespace swift;
 
 SWIFT_CC(swift) static void
 swift_task_enqueueGlobalOrig(Job *job) {
-#if SWIFT_CONCURRENCY_EMBEDDED
+#if SWIFT_CONCURRENCY_EMBEDDED && SWIFT_USE_EMBEDDED_SWIFT_CONCURRENCY_PLATFORM
   _swift_concurrency_enqueueGlobal(reinterpret_cast<SwiftJob *>(job));
 #else
   swift_task_enqueueGlobalImpl(reinterpret_cast<SwiftJob *>(job));
@@ -197,7 +197,7 @@ swift::swift_task_isOnExecutor(HeapObject *executor,
 
 SWIFT_CC(swift) static void
 swift_task_enqueueMainExecutorOrig(Job *job) {
-#if SWIFT_CONCURRENCY_EMBEDDED
+#if SWIFT_CONCURRENCY_EMBEDDED && SWIFT_USE_EMBEDDED_SWIFT_CONCURRENCY_PLATFORM
   _swift_concurrency_enqueueMainExecutor(reinterpret_cast<SwiftJob *>(job));
 #else
   swift_task_enqueueMainExecutorImpl(reinterpret_cast<SwiftJob *>(job));
