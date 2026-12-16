@@ -2,10 +2,12 @@
 
 ## Topics
 
-### Declaring Iterator Topography
+### Declaring AsyncIterator Topography
 
 - ``Swift/AsyncIteratorProtocol/Element``
+- ``Swift/AsyncIteratorProtocol/Failure``
 
-### Producing Iterator Values
+### Producing AsyncIterator Values
 
+- ``Swift/AsyncIteratorProtocol/next(isolation:)``
 - ``Swift/AsyncIteratorProtocol/next()``

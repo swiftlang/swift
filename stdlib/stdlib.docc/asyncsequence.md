@@ -2,12 +2,16 @@
 
 ## Topics
 
-### Creating an Iterator
+### Creating an AsyncIterator 
 
 - ``Swift/AsyncSequence/makeAsyncIterator()``
+
+### Implementing the AsyncIterator
+
+- ``Swift/AsyncSequence/Element``
+- ``Swift/AsyncSequence/Failure``
 - ``Swift/AsyncSequence/AsyncIterator``
 - ``Swift/AsyncIteratorProtocol``
-- ``Swift/AsyncSequence/Element``
 
 ### Finding Elements
 
