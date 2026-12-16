@@ -3100,7 +3100,7 @@ public:
       if (auto fnTy = ty->lookThroughAllOptionalTypes()
                         ->getAs<AnyFunctionType>())
         if (fnTy->isNoEscape())
-          os << "SWIFT_NOESCAPE ";
+          os << "SWIFT_CLANG_NOESCAPE ";
 
     PrintMultiPartType multiPart(*this);
     visitPart(ty, optionalKind);
