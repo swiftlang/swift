@@ -1105,7 +1105,7 @@ public:
     // it; keep the existing shadow copy instead. rdar://181840734
     auto existingSlot =
         ShadowStackSlots.find(getShadowStackSlotKey(VarInfo));
-    if (!WasMoved && existingSlot != ShadowStackSlots.end() &&
+    if (existingSlot != ShadowStackSlots.end() &&
         existingSlot->second.getElementType() != Storage->getType() &&
         existingSlot->second.getElementType() !=
             Storage->stripPointerCasts()->getType()) {
@@ -7492,8 +7492,8 @@ void IRGenSILFunction::visitAllocBoxInst(swift::AllocBoxInst *i) {
   auto &ti = getTypeInfo(SILTy);
   auto Storage =
       emitShadowCopyIfNeeded(boxWithAddr.getAddressPointer(), ti.getStorageType(),
-                             *VarInfo, IsAnonymous, false /*was moved*/,
-                             &VarInfo->DIExpr);
+                             *VarInfo, IsAnonymous,
+                             i->usesMoveableValueDebugInfo(), &VarInfo->DIExpr);
 
   if (!IGM.DebugInfo)
     return;
@@ -7503,7 +7503,9 @@ void IRGenSILFunction::visitAllocBoxInst(swift::AllocBoxInst *i) {
       {SILDIExprElement::createOperator(SILDIExprOperator::Dereference)});
 
   IGM.DebugInfo->emitVariableDeclaration(
-      Builder, Storage, DbgTy, *VarInfo, InCoroContext(*CurSILFn, VarInfo->Scope));
+      Builder, Storage, DbgTy, *VarInfo,
+      InCoroContext(*CurSILFn, VarInfo->Scope), ArtificialKind::RealValue,
+      AddrDbgInstrKind(i->usesMoveableValueDebugInfo()));
 }
 
 void IRGenSILFunction::visitProjectBoxInst(swift::ProjectBoxInst *i) {
