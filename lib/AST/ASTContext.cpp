@@ -6121,7 +6121,7 @@ CanSILFunctionType SILFunctionType::get(
   // Canonicalize all thin functions to be escaping (to keep compatibility
   // with generic parameters)
   if (isThinRepresentation(ext.getRepresentation()))
-    ext = ext.intoBuilder().withNoEscape(false);
+    ext = ext.withNoEscape(false);
 
   llvm::FoldingSetNodeID id;
   SILFunctionType::Profile(id, genericSig, ext, coroutineKind, callee, params,
