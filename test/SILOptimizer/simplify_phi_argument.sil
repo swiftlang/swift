@@ -16,6 +16,11 @@ struct S {
   var c: C
 }
 
+struct S2 {
+  var a: C
+  var b: C
+}
+
 enum E {
   case a(C)
   case b
@@ -289,6 +294,152 @@ bb2:
 bb3(%5 : @owned $E):
   %6 = unchecked_enum_data %5 : $E, #E.a!enumelt
   return %6 : $C
+}
+
+// If all elements of an owned aggregate phi are used, the phi is split into one phi per element.
+// The hoisted `destructure_tuple` folds with the `tuple` in the predecessors.
+// CHECK-LABEL: sil [ossa] @split_tuple_phi
+// CHECK:       bb1:
+// CHECK-NEXT:    br bb3(%0 : $C, %1 : $C)
+// CHECK:       bb2:
+// CHECK-NEXT:    br bb3(%1 : $C, %0 : $C)
+// CHECK:       bb3([[A:%.*]] : @owned $C, [[B:%.*]] : @owned $C):
+// CHECK-NEXT:    [[T:%.*]] = tuple ([[A]] : $C, [[B]] : $C)
+// CHECK-NEXT:    return [[T]]
+// CHECK:       } // end sil function 'split_tuple_phi'
+sil [ossa] @split_tuple_phi : $@convention(thin) (@owned C, @owned C) -> @owned (C, C) {
+bb0(%0 : @owned $C, %1 : @owned $C):
+  cond_br undef, bb1, bb2
+
+bb1:
+  %2 = tuple (%0 : $C, %1 : $C)
+  br bb3(%2 : $(C, C))
+
+bb2:
+  %3 = tuple (%1 : $C, %0 : $C)
+  br bb3(%3 : $(C, C))
+
+bb3(%4 : @owned $(C, C)):
+  (%5, %6) = destructure_tuple %4 : $(C, C)
+  %7 = tuple (%5 : $C, %6 : $C)
+  return %7 : $(C, C)
+}
+
+// Same as above, but for a `struct` aggregate.
+// CHECK-LABEL: sil [ossa] @split_struct_phi
+// CHECK:       bb1:
+// CHECK-NEXT:    br bb3(%0 : $C, %1 : $C)
+// CHECK:       bb2:
+// CHECK-NEXT:    br bb3(%1 : $C, %0 : $C)
+// CHECK:       bb3([[A:%.*]] : @owned $C, [[B:%.*]] : @owned $C):
+// CHECK-NEXT:    [[T:%.*]] = tuple ([[A]] : $C, [[B]] : $C)
+// CHECK-NEXT:    return [[T]]
+// CHECK:       } // end sil function 'split_struct_phi'
+sil [ossa] @split_struct_phi : $@convention(thin) (@owned C, @owned C) -> @owned (C, C) {
+bb0(%0 : @owned $C, %1 : @owned $C):
+  cond_br undef, bb1, bb2
+
+bb1:
+  %2 = struct $S2 (%0 : $C, %1 : $C)
+  br bb3(%2 : $S2)
+
+bb2:
+  %3 = struct $S2 (%1 : $C, %0 : $C)
+  br bb3(%3 : $S2)
+
+bb3(%4 : @owned $S2):
+  (%5, %6) = destructure_struct %4 : $S2
+  %7 = tuple (%5 : $C, %6 : $C)
+  return %7 : $(C, C)
+}
+
+// If an incoming value is not an aggregate instruction, the hoisted `destructure_tuple` remains
+// in the predecessor. Splitting is still beneficial, because the phi passes the elements directly.
+// CHECK-LABEL: sil [ossa] @split_phi_with_non_aggregate_incoming
+// CHECK:       bb1:
+// CHECK-NEXT:    destroy_value %2
+// CHECK-NEXT:    br bb3(%0 : $C, %1 : $C)
+// CHECK:       bb2:
+// CHECK-NEXT:    destroy_value %0
+// CHECK-NEXT:    destroy_value %1
+// CHECK-NEXT:    ([[A:%.*]], [[B:%.*]]) = destructure_tuple %2
+// CHECK-NEXT:    br bb3([[A]] : $C, [[B]] : $C)
+// CHECK:       bb3({{%.*}} : @owned $C, {{%.*}} : @owned $C):
+// CHECK:       } // end sil function 'split_phi_with_non_aggregate_incoming'
+sil [ossa] @split_phi_with_non_aggregate_incoming : $@convention(thin) (@owned C, @owned C, @owned (C, C)) -> @owned (C, C) {
+bb0(%0 : @owned $C, %1 : @owned $C, %2 : @owned $(C, C)):
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %2 : $(C, C)
+  %3 = tuple (%0 : $C, %1 : $C)
+  br bb3(%3 : $(C, C))
+
+bb2:
+  destroy_value %0 : $C
+  destroy_value %1 : $C
+  br bb3(%2 : $(C, C))
+
+bb3(%4 : @owned $(C, C)):
+  (%5, %6) = destructure_tuple %4 : $(C, C)
+  %7 = tuple (%5 : $C, %6 : $C)
+  return %7 : $(C, C)
+}
+
+// The aggregate cannot be split if it has other uses than the `destructure`, because it would
+// have to be re-formed in the phi's block.
+// CHECK-LABEL: sil [ossa] @dont_split_phi_with_other_uses
+// CHECK:       bb3({{%.*}} : @owned $(C, C)):
+// CHECK-NEXT:    copy_value
+// CHECK:       } // end sil function 'dont_split_phi_with_other_uses'
+sil [ossa] @dont_split_phi_with_other_uses : $@convention(thin) (@owned C, @owned C) -> @owned (C, C) {
+bb0(%0 : @owned $C, %1 : @owned $C):
+  cond_br undef, bb1, bb2
+
+bb1:
+  %2 = tuple (%0 : $C, %1 : $C)
+  br bb3(%2 : $(C, C))
+
+bb2:
+  %3 = tuple (%1 : $C, %0 : $C)
+  br bb3(%3 : $(C, C))
+
+bb3(%4 : @owned $(C, C)):
+  %5 = copy_value %4 : $(C, C)
+  destroy_value %5 : $(C, C)
+  (%6, %7) = destructure_tuple %4 : $(C, C)
+  %8 = tuple (%6 : $C, %7 : $C)
+  return %8 : $(C, C)
+}
+
+// A re-borrow phi must not be split: a `destructure` of a guaranteed value does not end the
+// borrow scope, so the hoisted "unwrap" would not be a borrow introducer.
+// CHECK-LABEL: sil [ossa] @dont_split_reborrow_phi
+// CHECK:       bb3({{%.*}} : @reborrow $(C, C)):
+// CHECK-NEXT:    [[BF:%.*]] = borrowed
+// CHECK-NEXT:    tuple_extract [[BF]] : $(C, C), 0
+// CHECK-NEXT:    tuple_extract [[BF]] : $(C, C), 1
+// CHECK:       } // end sil function 'dont_split_reborrow_phi'
+sil [ossa] @dont_split_reborrow_phi : $@convention(thin) (@guaranteed (C, C), @guaranteed (C, C)) -> () {
+bb0(%0 : @guaranteed $(C, C), %1 : @guaranteed $(C, C)):
+  cond_br undef, bb1, bb2
+
+bb1:
+  %2 = begin_borrow %0 : $(C, C)
+  br bb3(%2 : $(C, C))
+
+bb2:
+  %3 = begin_borrow %1 : $(C, C)
+  br bb3(%3 : $(C, C))
+
+bb3(%4 : @reborrow $(C, C)):
+  %5 = borrowed %4 : $(C, C) from (%0 : $(C, C), %1 : $(C, C))
+  (%6, %7) = destructure_tuple %5 : $(C, C)
+  fix_lifetime %6 : $C
+  fix_lifetime %7 : $C
+  end_borrow %5 : $(C, C)
+  %t = tuple ()
+  return %t : $()
 }
 
 // The "unwrap" may be nested in a `copy_value` of the phi, and a `destroy_value` of the phi does not
