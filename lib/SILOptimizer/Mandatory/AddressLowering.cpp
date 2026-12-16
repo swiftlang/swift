@@ -145,6 +145,7 @@
 #include "swift/SIL/DebugUtils.h"
 #include "swift/SIL/DynamicCasts.h"
 #include "swift/SIL/MemAccessUtils.h"
+#include "swift/SIL/OwnershipLiveness.h"
 #include "swift/SIL/OwnershipUtils.h"
 #include "swift/SIL/PrettyStackTrace.h"
 #include "swift/SIL/PrunedLiveness.h"
@@ -3186,13 +3187,6 @@ void ApplyRewriter::rewriteApply(ArrayRef<SILValue> newCallArgs) {
 /// ending uses.
 static void emitEndBorrows(SILValue value, AddressLoweringState &pass);
 
-/// Emit end_borrows at the lifetime ends of the guaranteed value which
-/// encloses \p enclosingValue.
-static void
-emitEndBorrowsAtEnclosingGuaranteedBoundary(SILValue lifetimeToEnd,
-                                            SILValue enclosingValue,
-                                            AddressLoweringState &pass);
-
 /// Top-level entry: Replace an apply of a loadable @guaranteed_address result
 /// with an apply that returns the address, and reload the result from it. The
 /// original apply remains in place, with no uses.
@@ -5020,8 +5014,7 @@ void UseRewriter::rewriteDestructure(SILInstruction *destructure) {
       }
       result->replaceAllUsesWith(loadElement);
       if (guaranteed) {
-        emitEndBorrowsAtEnclosingGuaranteedBoundary(
-            loadElement, destructure->getOperand(0), pass);
+        emitEndBorrows(loadElement, pass);
       }
     }
   }
@@ -5148,70 +5141,18 @@ static void emitEndBorrows(SILValue value, AddressLoweringState &pass) {
   // borrow scope exists for the outer value, which is now in memory, then
   // its alloc_stack will be marked lexical, and the in-memory values will be
   // kept alive until the end of the outer scope.
-  SmallVector<Operand *, 4> usePoints;
-  findInnerTransitiveGuaranteedUses(value, &usePoints);
-
-  SmallVector<SILBasicBlock *, 4> discoveredBlocks;
-  SSAPrunedLiveness liveness(value->getFunction(), &discoveredBlocks);
-  liveness.initializeDef(value);
-  for (auto *use : usePoints) {
-    assert(!use->isLifetimeEnding() || isa<EndBorrowInst>(use->getUser()));
-    liveness.updateForUse(use->getUser(), /*lifetimeEnding*/ false);
-  }
+  //
+  // The borrow must outlive the uses of any address projected out of it, such
+  // as a project_box or ref_element_addr of a loaded box or class reference.
+  // InteriorLiveness follows those address uses.
+  InteriorLiveness liveness(value);
+  liveness.compute();
   PrunedLivenessBoundary guaranteedBoundary;
   liveness.computeBoundary(guaranteedBoundary);
   guaranteedBoundary.visitInsertionPoints(
       [&](SILBasicBlock::iterator insertPt) {
         pass.getBuilder(insertPt).createEndBorrow(pass.genLoc(), value);
       });
-}
-
-/// Emit end_borrows at the lifetime ends of the guaranteed value which
-/// encloses \p enclosingValue.
-///
-/// precondition: \p enclosingValue must be of opaque type
-static void
-emitEndBorrowsAtEnclosingGuaranteedBoundary(SILValue lifetimeToEnd,
-                                            SILValue enclosingValue,
-                                            AddressLoweringState &pass) {
-  /// It's necessary that enclosingValue be of opaque type.  In practice, this
-  /// is the only situation in which AddressLowering needs to create a borrow
-  /// scope corresponding to some guaranteed value: the enclosingValue is the
-  /// opaque value that AddressLowering is rewriting.
-  ///
-  /// It's required in order to ensure that no introducer of enclosingValue has
-  /// a phi scope-ending use.  That enables just visiting the local scope ending
-  /// uses.
-  ///
-  /// Given: enclosingValue is opaque.
-  ///
-  /// Then every introducer is opaque.  In fact every introducer's type is some
-  /// aggregate in which enclosingValue's type appears.  The reason is that
-  /// representation-changing forwarding guaranteed operations are not allowed
-  /// on opaque values.  (See SIL.rst, Forwarding Address-Only Values).
-  ///
-  /// Thus no introducer is reborrowed.  For suppose that some introducer were
-  /// reborrowed.  Then it would appear as an operand of some phi with
-  /// guaranteed ownership. And that phi would be of opaque type. But that's
-  /// invalid! (See SILVerifier::visitSILPhiArgument.)
-  assert(enclosingValue->getType().isAddressOnly(*pass.function));
-  TinyPtrVector<SILValue> introducers;
-  visitBorrowIntroducers(enclosingValue, [&](SILValue introducer) {
-    introducers.push_back(introducer);
-    return true;
-  });
-  /// Since aggregating instructions (struct, tuple, enum) change
-  /// representation, there can only be a single introducer.
-  assert(introducers.size() == 1);
-  auto introducer = introducers[0];
-  assert(introducer->getType().isAddressOnly(*pass.function));
-  auto borrow = BorrowedValue(introducer);
-  borrow.visitLocalScopeEndingUses([&](Operand *use) {
-    assert(!PhiOperand(use));
-    pass.getBuilder(use->getUser()->getIterator())
-        .createEndBorrow(pass.genLoc(), lifetimeToEnd);
-    return true;
-  });
 }
 
 // Extract from an opaque struct or tuple.
@@ -5386,8 +5327,8 @@ void UseRewriter::visitSwitchEnumInst(SwitchEnumInst * switchEnum) {
       // deleteRewrittenInstructions.
       pass.valueStorageMap.replaceValue(caseArg, caseLoad);
       markRewritten(caseLoad, caseAddr);
-      // emitEndBorrowsAtEnclosingGuaranteedBoundary ends borrows of
-      // destructured payload elements where the dummy load's borrow ends.
+      // endCaseBorrow ends the dummy load's borrow. Borrows of destructured
+      // payload elements end at their own liveness boundaries.
       endCaseBorrow(caseLoad);
     } else if (isa<LoadBorrowInst>(caseLoad)) {
       endCaseBorrow(caseLoad);
