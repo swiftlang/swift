@@ -1276,6 +1276,8 @@ static void printAvailabilityQuery(llvm::raw_ostream &out,
   out << ", constantResult: ";
   auto constantResult = query.getConstantResult();
   out << (constantResult ? ((*constantResult) ? "true" : "false") : "nil");
+  out << ", mustBeSpecifiedAlone: "
+      << (query.getDomain().mustBeSpecifiedAlone() ? "true" : "false");
   out << ")";
 }
 

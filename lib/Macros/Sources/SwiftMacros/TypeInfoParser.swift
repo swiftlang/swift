@@ -86,6 +86,10 @@ public struct AvailabilityQuery {
   /// Whether this is an `#unavailable` query rather than an `#available` one.
   var isUnavailability: Bool
   var constantResult: Bool?
+
+  /// Whether the domain must be the only one in the query, which rules out a
+  /// `*` wildcard.
+  var mustBeSpecifiedAlone: Bool
 }
 
 extension AvailabilityQuery {
@@ -97,7 +101,7 @@ extension AvailabilityQuery {
       spec += " \(primaryRange)"
     }
     var specs = [spec]
-    if !isUnavailability && primaryRange != nil {
+    if !isUnavailability && !mustBeSpecifiedAlone && primaryRange != nil {
       specs.append("*")
     }
 
@@ -636,7 +640,10 @@ extension EnumCaseInfo: TypeInfoProtocol {
 
 extension AvailabilityQuery: TypeInfoProtocol {
   public static func fromSyntax(node: ExprSyntax) throws -> Self {
-    let (domain, primaryRange, variantRange, isUnavailability, constantResult) =
+    let (
+      domain, primaryRange, variantRange, isUnavailability, constantResult,
+      mustBeSpecifiedAlone
+    ) =
       try getNamedFuncallArgs(
         node: node, name: "AvailabilityQuery"
       ).expect(
@@ -644,11 +651,13 @@ extension AvailabilityQuery: TypeInfoProtocol {
         .stringArg("primaryRange").toOptional(),
         .stringArg("variantRange").toOptional(),
         .boolArg("isUnavailability"),
-        .boolArg("constantResult").toOptional()
+        .boolArg("constantResult").toOptional(),
+        .boolArg("mustBeSpecifiedAlone")
       )
     return Self(
       domain: domain, primaryRange: primaryRange, variantRange: variantRange,
-      isUnavailability: isUnavailability, constantResult: constantResult)
+      isUnavailability: isUnavailability, constantResult: constantResult,
+      mustBeSpecifiedAlone: mustBeSpecifiedAlone)
   }
 
   public var syntax: ExprSyntax {
@@ -659,7 +668,8 @@ extension AvailabilityQuery: TypeInfoProtocol {
         primaryRange: \(optionalSyntax(primaryRange, stringlit)),
         variantRange: \(optionalSyntax(variantRange, stringlit)),
         isUnavailability: \(boollit(isUnavailability)),
-        constantResult: \(optionalSyntax(constantResult, boollit)))
+        constantResult: \(optionalSyntax(constantResult, boollit)),
+        mustBeSpecifiedAlone: \(boollit(mustBeSpecifiedAlone)))
       """
   }
 }

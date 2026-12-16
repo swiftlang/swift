@@ -1008,7 +1008,12 @@ private:
     };
 
     auto primaryRange = runtimeRangeForSpec(spec);
-    auto variantRange = runtimeRangeForSpec(variantSpec);
+
+    // Only platform specs have a variant version. For a query in a
+    // non-platform domain, the variant spec is the same as the primary spec.
+    std::optional<AvailabilityRange> variantRange;
+    if (variantSpec && variantSpec->getDomain().isPlatform())
+      variantRange = runtimeRangeForSpec(variantSpec);
 
     if (domain.isUniversal()) {
       DEBUG_ASSERT(spec.isWildcard());
@@ -1223,9 +1228,12 @@ private:
 
       // If the #available() is not useless then there is a potential false
       // flow and we need to potentially expand the range covered by the false
-      // flow branch.
+      // flow branch. If the current context doesn't constrain the domain, then
+      // the false flow can't be represented.
       if (falseRange)
         falseFlowBuilder.unionWithRange(*falseRange, domain);
+      else
+        falseFlowBuilder.setUndefined();
 
       auto *scope = AvailabilityScope::createForConditionFollowingQuery(
           Context, query, lastElement, getCurrentDeclContext(), currentScope,
