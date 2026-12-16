@@ -359,6 +359,18 @@ bool ProtocolConformanceRef::forEachMissingConformance(
   if (auto builtinConformance = dyn_cast<BuiltinProtocolConformance>(rootConf)){
     if (builtinConformance->isMissing() && fn(builtinConformance))
       return true;
+
+    // Builtin conformances record their conditional requirements directly
+    // rather than in a substitution map, so check those conformances here.
+    for (auto req : builtinConformance->getConditionalRequirements()) {
+      if (req.getKind() != RequirementKind::Conformance)
+        continue;
+
+      auto conformance = lookupConformance(
+          req.getFirstType(), req.getProtocolDecl(), /*allowMissing=*/true);
+      if (conformance.forEachMissingConformance(fn))
+        return true;
+    }
   }
 
   // Check conformances that are part of this conformance.

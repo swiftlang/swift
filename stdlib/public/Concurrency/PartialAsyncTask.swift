@@ -59,7 +59,9 @@ internal func _swiftJobRunOnTaskExecutor(_ job: UnownedJob,
 /// Not doing so is effectively going to leak and "hang" the work that the job represents (e.g. a ``Task``).
 @available(SwiftStdlib 5.1, *)
 @frozen
-public struct UnownedJob: Sendable {
+public struct UnownedJob: @unchecked Sendable {
+  // context is a reference to a self-owning runtime job that is handed off to an executor and
+  // run exactly once. So, sharing it across isolations is safe, even though Builtin.Job is not Sendable.
   private var context: Builtin.Job
 
   @usableFromInline
@@ -206,7 +208,9 @@ extension UnownedJob: CustomStringConvertible {
 @available(StdlibDeploymentTarget 5.9, *)
 @available(*, deprecated, renamed: "ExecutorJob")
 @frozen
-public struct Job: Sendable, ~Copyable {
+public struct Job: @unchecked Sendable, ~Copyable {
+  // context is a reference to a self-owning runtime job that is handed off to an executor and
+  // run exactly once. So, sharing it across isolations is safe, even though Builtin.Job is not Sendable.
   internal var context: Builtin.Job
 
   @usableFromInline
@@ -280,7 +284,9 @@ extension Job {
 /// you don't generally interact with jobs directly.
 @available(StdlibDeploymentTarget 5.9, *)
 @frozen
-public struct ExecutorJob: Sendable, ~Copyable {
+public struct ExecutorJob: @unchecked Sendable, ~Copyable {
+  // context is a reference to a self-owning runtime job that is handed off to an executor and
+  // run exactly once. So, sharing it across isolations is safe, even though Builtin.Job is not Sendable.
   internal var context: Builtin.Job
 
   // Workaround for inability to annotate stored property with availability
