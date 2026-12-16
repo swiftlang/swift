@@ -1685,18 +1685,12 @@ TypeChecker::typeCheckCheckedCast(Type fromType, Type toType,
   }
 
   // Everything remaining is some form of dynamic cast.
-  bool noncopyableCastingEnabled =
-      dc->getASTContext().LangOpts.hasFeature(Feature::NoncopyableCasting);
   bool involvesMetatype =
       fromType->is<AnyMetatypeType>() || toType->is<AnyMetatypeType>();
   bool involvesNoncopyable =
       fromType->getMetatypeInstanceType()->isNoncopyable() ||
       toType->getMetatypeInstanceType()->isNoncopyable();
 
-  if (involvesNoncopyable && !noncopyableCastingEnabled) {
-    // A noncopyable cast got here without being enabled...
-    return CheckedCastKind::Unresolved;
-  }
   if (involvesMetatype && involvesNoncopyable) {
     // Noncopyable metatypes and casts between noncopyables and metatypes
     return CheckedCastKind::Unresolved;

@@ -1,10 +1,8 @@
-// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s -target %target-future-triple -enable-experimental-feature NoncopyableCasting
-// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values %s -target %target-future-triple -enable-experimental-feature NoncopyableCasting
-// RUN: %target-swift-emit-silgen %s -target %target-future-triple -enable-experimental-feature NoncopyableCasting | %FileCheck %s
-// RUN: %target-swift-frontend -emit-sil -sil-verify-all %s -target %target-future-triple -enable-experimental-feature NoncopyableCasting -o /dev/null
-// RUN: %target-swift-frontend -emit-sil -O -sil-verify-all %s -target %target-future-triple -enable-experimental-feature NoncopyableCasting -o /dev/null
-
-// REQUIRES: swift_feature_NoncopyableCasting
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s -target %target-future-triple
+// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values %s -target %target-future-triple
+// RUN: %target-swift-emit-silgen %s -target %target-future-triple | %FileCheck %s
+// RUN: %target-swift-frontend -emit-sil -sil-verify-all %s -target %target-future-triple -o /dev/null
+// RUN: %target-swift-frontend -emit-sil -O -sil-verify-all %s -target %target-future-triple -o /dev/null
 
 // A cast whose subject is an Optional of a non-`Copyable` type is a cast of the
 // Optional itself (Sema doesn't unwrap it), so the runtime unwraps the payload

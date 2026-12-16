@@ -1,6 +1,4 @@
-// RUN: %target-swift-frontend -O -Xllvm -sil-print-types -emit-sil %s -target %target-future-triple -enable-experimental-feature NoncopyableCasting | %FileCheck %s
-
-// REQUIRES: swift_feature_NoncopyableCasting
+// RUN: %target-swift-frontend -O -Xllvm -sil-print-types -emit-sil %s -target %target-future-triple | %FileCheck %s
 
 // A `checked_cast_addr_br test_only` whose outcome is statically known should
 // fold to a constant, exactly as the value-producing cast kinds do -- see

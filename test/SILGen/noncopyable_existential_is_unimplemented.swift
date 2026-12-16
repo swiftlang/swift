@@ -1,8 +1,6 @@
-// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s -target %target-future-triple -verify -enable-experimental-feature NoncopyableCasting
-// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values %s -target %target-future-triple -verify -enable-experimental-feature NoncopyableCasting
-// RUN: %target-swift-emit-silgen %s -target %target-future-triple -verify -enable-experimental-feature NoncopyableCasting
-
-// REQUIRES: swift_feature_NoncopyableCasting
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s -target %target-future-triple -verify
+// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values %s -target %target-future-triple -verify
+// RUN: %target-swift-emit-silgen %s -target %target-future-triple -verify
 
 // Cast-pattern shapes over a non-`Copyable` subject that are not supported.
 // Each must produce an ordinary diagnostic: the failure mode for getting these

@@ -306,6 +306,7 @@ LANGUAGE_FEATURE(BorrowInout, 519, "Ref and MutableRef")
 LANGUAGE_FEATURE(BuiltinAllocRawTyped, 0, "Builtin.allocRawTyped/deallocRawTyped")
 LANGUAGE_FEATURE(BuiltinTypedAllocationID, 0, "Builtin.typedAllocationID")
 LANGUAGE_FEATURE(SubscriptParametersWithOwnership, 562, "Ownership of subscript parameters")
+LANGUAGE_FEATURE(NoncopyableCasting, 572, "Dynamic casting of noncopyable values")
 
 // The stdlib's CChar32 is a typealias for UInt32 rather than Unicode.Scalar.
 // Compilers without this feature ship a CxxStdlib overlay that requires
@@ -388,10 +389,6 @@ EXPERIMENTAL_FEATURE(MoveOnlyEnumDeinits, true)
 EXPERIMENTAL_FEATURE(MoveOnlyTuples, true)
 EXPERIMENTAL_FEATURE(MoveOnlyPartialReinitialization, true)
 EXPERIMENTAL_FEATURE(ConsumeSelfInDeinit, true)
-
-// Whether `as?`/`as!`/`is` are permitted from a noncopyable existential
-// value to a concrete type.
-EXPERIMENTAL_FEATURE(NoncopyableCasting, false)
 
 EXPERIMENTAL_FEATURE(AccessLevelOnImport, true)
 

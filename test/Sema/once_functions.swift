@@ -987,8 +987,8 @@ func copyOperator(
 
 // MARK: - Casts
 
-// Casting a value of a non-'Copyable' type requires NoncopyableCasting (see
-// test/SIL/callable_once_attr_consuming_captures.swift).
+// A once function is non-'Copyable', so a cast of one to a 'Copyable' type
+// always fails (see also test/SIL/callable_once_attr_consuming_captures.swift).
 
 func casts(
   _ exactlyOnce: @once () -> Void,
@@ -996,22 +996,16 @@ func casts(
 ) {
   _ = exactlyOnce is Int
   // expected-warning@-1 {{cast from '@once () -> Void' to unrelated type 'Int' always fails}}
-  // expected-error@-2 {{non-'Copyable' types cannot be conditionally cast}}
   _ = atMostOnce is Int
   // expected-warning@-1 {{cast from '@callable(once) () -> Void' to unrelated type 'Int' always fails}}
-  // expected-error@-2 {{non-'Copyable' types cannot be conditionally cast}}
   _ = exactlyOnce as? Int
   // expected-warning@-1 {{cast from '@once () -> Void' to unrelated type 'Int' always fails}}
-  // expected-error@-2 {{non-'Copyable' types cannot be conditionally cast}}
   _ = atMostOnce as? Int
   // expected-warning@-1 {{cast from '@callable(once) () -> Void' to unrelated type 'Int' always fails}}
-  // expected-error@-2 {{non-'Copyable' types cannot be conditionally cast}}
   _ = exactlyOnce as! Int
   // expected-warning@-1 {{cast from '@once () -> Void' to unrelated type 'Int' always fails}}
-  // expected-error@-2 {{non-'Copyable' types cannot be conditionally cast}}
   _ = atMostOnce as! Int
   // expected-warning@-1 {{cast from '@callable(once) () -> Void' to unrelated type 'Int' always fails}}
-  // expected-error@-2 {{non-'Copyable' types cannot be conditionally cast}}
 }
 
 func andAtMostOnce(
@@ -1028,10 +1022,8 @@ func isCheckInAtMostOnceAutoclosure(
   _ = andAtMostOnce(true, exactlyOnce is Int)
   // expected-error@-1 {{consumed capture 'exactlyOnce' of 'Deinitable'-conforming closure has non-'Deinitable' type '@once () -> Void'}}
   // expected-warning@-2 {{cast from '@once () -> Void' to unrelated type 'Int' always fails}}
-  // expected-error@-3 {{non-'Copyable' types cannot be conditionally cast}}
   _ = andAtMostOnce(true, atMostOnce is Int)
   // expected-warning@-1 {{cast from '@callable(once) () -> Void' to unrelated type 'Int' always fails}}
-  // expected-error@-2 {{non-'Copyable' types cannot be conditionally cast}}
 }
 
 // MARK: - rethrows

@@ -1,6 +1,4 @@
-// RUN: %target-swift-emit-sil %s -target %target-future-triple -sil-verify-all -verify -enable-experimental-feature NoncopyableCasting
-
-// REQUIRES: swift_feature_NoncopyableCasting
+// RUN: %target-swift-emit-sil %s -target %target-future-triple -sil-verify-all -verify
 
 // Similar to moveonly_noncopyable_existential_cast_patterns.swift
 // but for a general noncopyable subject, not just an existential.

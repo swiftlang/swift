@@ -471,18 +471,6 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
       if (!castType)
         return;
 
-      Type fromType = cast->getSubExpr()->getType();
-      bool explicitNoncopyable = castType->isNoncopyable() ||
-                                 (fromType && fromType->isNoncopyable());
-      bool hasFeatureEnabled =
-	  Ctx.LangOpts.hasFeature(Feature::NoncopyableCasting);
-
-      // Reject noncopyable casts without the feature enabled
-      if (explicitNoncopyable && !hasFeatureEnabled) {
-        Ctx.Diags.diagnose(cast->getLoc(), diag::noncopyable_cast);
-        return;
-      }
-
       // Embedded Swift places restrictions on dynamic casting.
       diagnoseDynamicCastInEmbedded(DC, cast);
 

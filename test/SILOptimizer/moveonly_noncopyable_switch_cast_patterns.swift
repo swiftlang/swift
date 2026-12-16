@@ -1,6 +1,4 @@
-// RUN: %target-swift-emit-sil %s -target %target-future-triple -sil-verify-all -verify -enable-experimental-feature NoncopyableCasting
-
-// REQUIRES: swift_feature_NoncopyableCasting
+// RUN: %target-swift-emit-sil %s -target %target-future-triple -sil-verify-all -verify
 
 // `switch consume x { case let v as T: ... }` over a non-`Copyable` subject.
 // A consuming switch tests the cases under a borrow and binds the payload only

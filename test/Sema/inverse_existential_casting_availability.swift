@@ -16,12 +16,11 @@
 // distinguish the two thresholds, and conflating them is exactly how this was
 // first written.
 
-// RUN: %target-typecheck-verify-swift -target %target-cpu-apple-macosx12.0 -enable-experimental-feature NoncopyableCasting -enable-experimental-feature Lifetimes -verify-additional-prefix pre57- -verify-additional-prefix below60-
-// RUN: %target-typecheck-verify-swift -target %target-cpu-apple-macosx13.0 -enable-experimental-feature NoncopyableCasting -enable-experimental-feature Lifetimes -verify-additional-prefix below60-
-// RUN: %target-typecheck-verify-swift -target %target-cpu-apple-macosx14.0 -enable-experimental-feature NoncopyableCasting -enable-experimental-feature Lifetimes -verify-additional-prefix below60-
-// RUN: %target-typecheck-verify-swift -target %target-cpu-apple-macosx15.0 -enable-experimental-feature NoncopyableCasting -enable-experimental-feature Lifetimes
+// RUN: %target-typecheck-verify-swift -target %target-cpu-apple-macosx12.0 -enable-experimental-feature Lifetimes -verify-additional-prefix pre57- -verify-additional-prefix below60-
+// RUN: %target-typecheck-verify-swift -target %target-cpu-apple-macosx13.0 -enable-experimental-feature Lifetimes -verify-additional-prefix below60-
+// RUN: %target-typecheck-verify-swift -target %target-cpu-apple-macosx14.0 -enable-experimental-feature Lifetimes -verify-additional-prefix below60-
+// RUN: %target-typecheck-verify-swift -target %target-cpu-apple-macosx15.0 -enable-experimental-feature Lifetimes
 
-// REQUIRES: swift_feature_NoncopyableCasting
 // REQUIRES: swift_feature_Lifetimes
 // REQUIRES: OS=macosx
 

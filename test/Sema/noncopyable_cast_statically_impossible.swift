@@ -1,7 +1,5 @@
-// RUN: %target-typecheck-verify-swift -target %target-future-triple -enable-experimental-feature NoncopyableCasting
-// RUN: %if OS=macosx %{ %target-typecheck-verify-swift -target %target-cpu-apple-macosx13.0 -enable-experimental-feature NoncopyableCasting -verify-additional-prefix older- %}
-
-// REQUIRES: swift_feature_NoncopyableCasting
+// RUN: %target-typecheck-verify-swift -target %target-future-triple
+// RUN: %if OS=macosx %{ %target-typecheck-verify-swift -target %target-cpu-apple-macosx13.0 -verify-additional-prefix older- %}
 
 // A cast between a fully concrete non-`Copyable` type and a type that can only
 // hold `Copyable` values can never succeed, whatever the dynamic type. It is
