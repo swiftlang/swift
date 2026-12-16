@@ -17,6 +17,7 @@
 #include "ASTVisitor.h"
 #include "ArgumentScope.h"
 #include "ArgumentSource.h"
+#include "CallEmission.h"
 #include "Conversion.h"
 #include "ExecutorBreadcrumb.h"
 #include "Initialization.h"
@@ -26,6 +27,7 @@
 #include "SILGen.h"
 #include "SILGenFunction.h"
 #include "Scope.h"
+#include "StorageRefResult.h"
 #include "swift/AST/Builtins.h"
 #include "swift/AST/CArrayProjection.h"
 #include "swift/AST/Decl.h"
@@ -823,6 +825,48 @@ static void copyBorrowedYieldsIntoTemporary(SILGenFunction &SGF,
                                     substEltType, eltInits[i].get());
   }
   init->finishInitialization(SGF);
+}
+
+/// Project the values a coroutine yielded for a read of \p component.
+static ManagedValue projectYields(SILGenFunction &SGF, SILLocation loc,
+                                  ArrayRef<ManagedValue> yields,
+                                  const PathComponent &component) {
+  // Use the yield value directly if it's the right type.
+  if (!component.getOrigFormalType().isTuple()) {
+    assert(yields.size() == 1);
+    auto value = yields[0];
+    if (value.getType().isAddress() ||
+        !isReadAccessResultAddress(component.getAccessKind()))
+      return value;
+
+    // If we have a guaranteed object and our read access result requires an
+    // address, store it using a store_borrow.
+    if (value.getType().isObject() &&
+        value.getOwnershipKind() == OwnershipKind::Guaranteed) {
+      SILValue alloc =
+          SGF.emitTemporaryAllocation(loc, component.getTypeOfRValue());
+      if (alloc->getType().isMoveOnly())
+        alloc = SGF.B.createMarkUnresolvedNonCopyableValueInst(
+            loc, alloc,
+            MarkUnresolvedNonCopyableValueInst::CheckKind::
+                NoConsumeOrAssign);
+      return SGF.B.createFormalAccessStoreBorrow(loc, value, alloc);
+    }
+  }
+
+  // Otherwise, we need to make a temporary.
+  // TODO: This needs to be changed to use actual store_borrows. Noncopyable
+  // types do not support tuples today, so we can avoid this for now.
+  // TODO: build a scalar tuple if possible.
+  auto temporary = SGF.emitFormalAccessTemporary(
+      loc, SGF.getTypeLowering(component.getTypeOfRValue()));
+  auto yieldsAsArray = llvm::ArrayRef(yields);
+  copyBorrowedYieldsIntoTemporary(SGF, loc, yieldsAsArray,
+                                  component.getOrigFormalType(),
+                                  component.getSubstFormalType(),
+                                  temporary.get());
+  assert(yieldsAsArray.empty() && "didn't claim all yields");
+  return temporary->getManagedAddress();
 }
 
 namespace {
@@ -2406,45 +2450,44 @@ namespace {
 
       // 'read' returns a borrowed r-value, which might or might not be
       // an address of the right type.
-
-      // Use the yield value directly if it's the right type.
-      if (!getOrigFormalType().isTuple()) {
-        assert(yields.size() == 1);
-        auto value = yields[0];
-        if (value.getType().isAddress() ||
-            !isReadAccessResultAddress(getAccessKind()))
-          return value;
-
-        // If we have a guaranteed object and our read access result requires an
-        // address, store it using a store_borrow.
-        if (value.getType().isObject() &&
-            value.getOwnershipKind() == OwnershipKind::Guaranteed) {
-          SILValue alloc = SGF.emitTemporaryAllocation(loc, getTypeOfRValue());
-          if (alloc->getType().isMoveOnly())
-            alloc = SGF.B.createMarkUnresolvedNonCopyableValueInst(
-                loc, alloc,
-                MarkUnresolvedNonCopyableValueInst::CheckKind::
-                    NoConsumeOrAssign);
-          return SGF.B.createFormalAccessStoreBorrow(loc, value, alloc);
-        }
-      }
-
-      // Otherwise, we need to make a temporary.
-      // TODO: This needs to be changed to use actual store_borrows. Noncopyable
-      // types do not support tuples today, so we can avoid this for now.
-      // TODO: build a scalar tuple if possible.
-      auto temporary = SGF.emitFormalAccessTemporary(
-          loc, SGF.getTypeLowering(getTypeOfRValue()));
-      auto yieldsAsArray = llvm::ArrayRef(yields);
-      copyBorrowedYieldsIntoTemporary(SGF, loc, yieldsAsArray,
-                                      getOrigFormalType(), getSubstFormalType(),
-                                      temporary.get());
-      assert(yieldsAsArray.empty() && "didn't claim all yields");
-      return temporary->getManagedAddress();
+      return projectYields(SGF, loc, yields, *this);
     }
 
     void dump(raw_ostream &OS, unsigned indent) const override {
       printBase(OS, indent, "CoroutineAccessorComponent");
+    }
+  };
+
+  /// A physical component which calls a single-yield function and projects
+  /// the value it yields.
+  class CoroutineFunctionCallComponent : public PhysicalPathComponent {
+    CallEmission Emission;
+    EvaluatedArguments Arguments;
+
+  public:
+    CoroutineFunctionCallComponent(LValueTypeData typeData,
+                                   CallEmission &&emission,
+                                   EvaluatedArguments &&arguments)
+        : PhysicalPathComponent(typeData, CoroutineFunctionCallKind),
+          Emission(std::move(emission)), Arguments(std::move(arguments)) {}
+
+    ManagedValue project(SILGenFunction &SGF, SILLocation loc,
+                         ManagedValue base) && override {
+      ASSERT(!base && "a single-yield call is the root of its l-value");
+      ASSERT(SGF.isInFormalEvaluationScope() &&
+             "calling a single-yield function without a writeback scope");
+
+      SmallVector<ManagedValue, 1> yields;
+      auto endApplyHandle =
+          Emission.applyPreparedCoroutine(std::move(Arguments), yields);
+      pushEndApplyWriteback(SGF, loc, endApplyHandle, getTypeData());
+
+      ASSERT(yields.size() == 1);
+      return projectYields(SGF, loc, yields, *this);
+    }
+
+    void dump(raw_ostream &OS, unsigned indent) const override {
+      OS.indent(indent) << "CoroutineFunctionCallComponent\n";
     }
   };
 }
@@ -3527,6 +3570,14 @@ LValue SILGenLValue::visitRec(Expr *e, SGFAccessKind accessKind,
     return visitRecInOut(*this, e, accessKind, options, orig);
   }
   
+  // A call that yields a noncopyable value borrowed or inout is the root of
+  // the l-value.
+  if (auto *apply = dyn_cast<ApplyExpr>(e)) {
+    if (StorageRefResult::yieldsNoncopyableLValue(apply)) {
+      return visitApplyExpr(apply, accessKind, options);
+    }
+  }
+
   // If the component wants an addressable base, see whether we can provide
   // one.
   if (options.TryAddressable) {
@@ -3578,6 +3629,22 @@ LValue SILGenLValue::visitRec(Expr *e, SGFAccessKind accessKind,
 
 LValue SILGenLValue::visitApplyExpr(ApplyExpr *e, SGFAccessKind accessKind,
                                     LValueOptions options) {
+  // Evaluate a single-yield call's `self` and arguments now, up to their
+  // formal accesses.
+  auto fnType = e->getFn()->getType()->getAs<AnyFunctionType>();
+  if (fnType && fnType->isCoroutine()) {
+    auto emission = CallEmission::forApplyExpr(SGF, e);
+    emission.deferWritebackScope();
+    auto arguments = emission.prepareCoroutine();
+    auto typeData = getAbstractedTypeData(
+        SGF.getTypeExpansionContext(), SGF.SGM, accessKind,
+        emission.getOrigSingleYieldType(), emission.getSubstSingleYieldType());
+    LValue lv;
+    lv.add<CoroutineFunctionCallComponent>(typeData, std::move(emission),
+                                           std::move(arguments));
+    return lv;
+  }
+
   // Some builtins serve to produce borrowable values as special cases.
   auto builtin = e->getFn()->getReferencedDecl();
   ASSERT(builtin && builtin.getDecl()->getModuleContext()->isBuiltinModule()
