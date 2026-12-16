@@ -19,6 +19,7 @@
 #define SWIFT_SILOPTIMIZER_UTILS_LOOPUTILS_H
 
 #include "llvm/ADT/STLFunctionalExtras.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 
 namespace swift {
@@ -27,6 +28,7 @@ class SILFunction;
 class SILBasicBlock;
 class SILInstruction;
 class SILLoop;
+class ValueBase;
 class DominanceInfo;
 class SILLoopInfo;
 class DeadEndBlocks;
@@ -53,9 +55,17 @@ bool rotateLoopAtMostUpToLatch(SILLoop *loop, DominanceInfo *domInfo,
 /// Check whether it is safe to duplicate this instruction when duplicating a
 /// region of code which contains it. \p isInRegion returns whether an
 /// instruction is in the region.
+///
+/// If \p DerivedStackAddresses is given, the addresses derived from each stack
+/// allocation in the region whose transitive uses are all in the region are
+/// added to it, so that they can be duplicated along with the allocation. Pass
+/// the same set for every instruction in the region, and check each stack
+/// allocation before the addresses derived from it. Otherwise, derived
+/// addresses which are used outside their block can't be duplicated.
 bool canDuplicateRegionInstruction(
     SILInstruction *Inst, DeadEndBlocks *deb,
-    llvm::function_ref<bool(SILInstruction *)> isInRegion);
+    llvm::function_ref<bool(SILInstruction *)> isInRegion,
+    llvm::SmallPtrSetImpl<ValueBase *> *DerivedStackAddresses = nullptr);
 
 /// A visitor that visits loops in a function in a bottom up order. It only
 /// performs the visit.
