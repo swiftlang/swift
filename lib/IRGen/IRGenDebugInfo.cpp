@@ -2325,7 +2325,7 @@ private:
               ClassTy, Scope, L.File, L.Line, SizeInBits, AlignInBits,
               Flags, MangledName);
 
-        auto *DIType = createStructType(ClassTy, Decl, Scope, File, L.Line,
+        auto *DIType = createStructType(ClassTy, Decl, Scope, L.File, L.Line,
                                         SizeInBits, AlignInBits, Flags,
                                         MangledName, nullptr, Annotations);
         assert(DIType && "Unexpected null DIType!");
