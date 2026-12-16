@@ -615,7 +615,7 @@ extension Float80: BinaryFloatingPoint {
   
   // Need to have an explicit implementation of these; we cannot just depend
   // on the default implementations provided by FloatingPoint because they
-  // have 6.5 availability and we want these to be unconditionally available.
+  // have 6.6 availability and we want these to be unconditionally available.
   
   /// The sum of `a` and `b` evaluated with relaxed floating-point semantics.
   ///
