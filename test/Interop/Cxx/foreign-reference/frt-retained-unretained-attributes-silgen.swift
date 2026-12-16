@@ -277,6 +277,23 @@ func testDefaultOwnershipAnnotation() {
   // CHECK: function_ref @$sSo27DefaultOwnershipInheritanceO020createDerivedTypeNonA10UnretainedAB0efgA0VyFZTo : $@convention(c) () -> DefaultOwnershipInheritance.DerivedTypeNonDefault
 }
 
+func testDefaultRetainedOwnershipAnnotation() {
+  let _ = DefaultRetainedOwnership.returnRefTyDefRetained()
+  // CHECK: function_ref @{{.*}} : $@convention(c) () -> @owned DefaultRetainedOwnership.RefTyDefRetained
+
+  let _ = DefaultRetainedOwnership.returnRefTyDefRetainedAnnotatedUnretained()
+  // CHECK: function_ref @{{.*}} : $@convention(c) () -> DefaultRetainedOwnership.RefTyDefRetained
+
+  let _ = DefaultRetainedOwnership.returnRetainedBase()
+  // CHECK: function_ref @{{.*}} : $@convention(c) () -> @owned DefaultRetainedOwnership.RetainedBase
+
+  let _ = DefaultRetainedOwnership.returnRetainedDerived()
+  // CHECK: function_ref @{{.*}} : $@convention(c) () -> @owned DefaultRetainedOwnership.RetainedDerived
+
+  let _ = DefaultRetainedOwnership.returnRetainedOverUnretained()
+  // CHECK: function_ref @{{.*}} : $@convention(c) () -> @owned DefaultRetainedOwnership.RetainedOverUnretained
+}
+
 func testTemplateMemberFunctions() {
   let refTemplate = FRTStructRef()
 
