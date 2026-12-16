@@ -3,17 +3,17 @@
 // RUN: %target-swift-emit-silgen %clang-importer-sdk %s -target %target-has-inline-array-triple > %t.sil
 // RUN: %FileCheck %s --check-prefix=LEGACY --input-file %t.sil
 
-// RUN: %target-swift-emit-silgen %clang-importer-sdk %s -enable-experimental-feature ModernImportedCArrays -target %target-has-inline-array-triple > %t.sil
+// RUN: %target-swift-emit-silgen %clang-importer-sdk %s -enable-experimental-feature ImportInlineArrays -target %target-has-inline-array-triple > %t.sil
 // RUN: %FileCheck %s --check-prefix=MODERN --input-file %t.sil
 
-// RUN: %target-swift-emit-silgen %clang-importer-sdk %s -enable-experimental-feature ModernImportedCArrays -target %target-has-inline-array-triple -Xllvm -sil-print-types > %t.types.sil
+// RUN: %target-swift-emit-silgen %clang-importer-sdk %s -enable-experimental-feature ImportInlineArrays -target %target-has-inline-array-triple -Xllvm -sil-print-types > %t.types.sil
 // RUN: %FileCheck %s --check-prefix=TYPES --input-file %t.types.sil
 
-// REQUIRES: swift_feature_ModernImportedCArrays
+// REQUIRES: swift_feature_ImportInlineArrays
 
 import ctypes
 
-#if hasFeature(ModernImportedCArrays)
+#if hasFeature(ImportInlineArrays)
 
 // If a struct or union has C arrays but its memberwise init doesn't have a
 // legacy projection, the modern projection must still be emitted. (Its

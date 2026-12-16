@@ -1,8 +1,8 @@
 // RUN: %target-run-simple-swift(-I %S/Inputs -Xfrontend -enable-experimental-cxx-interop)
-// RUN: %target-run-simple-swift(-I %S/Inputs -Xfrontend -enable-experimental-cxx-interop -enable-experimental-feature ModernImportedCArrays -DMODERN_C_ARRAYS -target %target-has-inline-array-triple)
+// RUN: %target-run-simple-swift(-I %S/Inputs -Xfrontend -enable-experimental-cxx-interop -enable-experimental-feature ImportInlineArrays -DMODERN_C_ARRAYS -target %target-has-inline-array-triple)
 //
 // REQUIRES: executable_test
-// REQUIRES: swift_feature_ModernImportedCArrays
+// REQUIRES: swift_feature_ImportInlineArrays
 
 import ClassTemplateNonTypeParameter
 import StdlibUnittest

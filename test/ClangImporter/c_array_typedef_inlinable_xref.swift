@@ -2,7 +2,7 @@
 // signatures during deserialization even when the C array is in a typedef.
 // Reproducer for rdar://190152857.
 
-// REQUIRES: swift_feature_ModernImportedCArrays
+// REQUIRES: swift_feature_ImportInlineArrays
 
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
@@ -13,8 +13,8 @@
 // RUN: %target-swift-frontend -c -O -primary-file %t/Client.swift -module-name Client -I %t/legacy -I %t/include -o /dev/null -target %target-has-inline-array-triple
 
 // RUN: %empty-directory(%t/modern)
-// RUN: %target-swift-frontend -emit-module -emit-module-interface-path %t/modern/Lib.swiftinterface -module-name Lib -enable-library-evolution -parse-as-library %t/Lib.swift -I %t/include -o %t/modern/Lib.swiftmodule -enable-experimental-feature ModernImportedCArrays -target %target-has-inline-array-triple
-// RUN: %target-swift-frontend -c -O -primary-file %t/Client.swift -module-name Client -I %t/modern -I %t/include -o /dev/null -enable-experimental-feature ModernImportedCArrays -target %target-has-inline-array-triple
+// RUN: %target-swift-frontend -emit-module -emit-module-interface-path %t/modern/Lib.swiftinterface -module-name Lib -enable-library-evolution -parse-as-library %t/Lib.swift -I %t/include -o %t/modern/Lib.swiftmodule -enable-experimental-feature ImportInlineArrays -target %target-has-inline-array-triple
+// RUN: %target-swift-frontend -c -O -primary-file %t/Client.swift -module-name Client -I %t/modern -I %t/include -o /dev/null -enable-experimental-feature ImportInlineArrays -target %target-has-inline-array-triple
 
 //--- include/module.modulemap
 module CLib {

@@ -54,6 +54,10 @@ GROUPED_WARNING(feature_not_experimental, UnrecognizedStrictLanguageFeatures, no
                 "use -%select{disable|enable}1-upcoming-feature instead",
                 (StringRef, bool))
 
+GROUPED_WARNING(feature_renamed, StrictLanguageFeatures, none,
+                "feature '%0' has been renamed to '%1'",
+                (StringRef, StringRef))
+
 GROUPED_WARNING(invalid_feature_mode, StrictLanguageFeatures, none,
                 "'%0' is not a recognized mode for feature '%1'"
                 "%select{|; did you mean '%2'?}3",

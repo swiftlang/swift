@@ -3,7 +3,7 @@
 // requires that both projections be imported (even if one is hidden) and that
 // XRef and SIL deserialization not mix them up.
 
-// REQUIRES: swift_feature_ModernImportedCArrays
+// REQUIRES: swift_feature_ImportInlineArrays
 // REQUIRES: swift_feature_ObjCAttrAllowsCArrays
 // REQUIRES: executable_test
 // UNSUPPORTED: back_deployment_runtime || use_os_stdlib
@@ -237,9 +237,9 @@ import CLib
 
 //--- src/ModernLib.swift
 
-// RUN: %target-swift-frontend %t/src/ModernLib.swift -I %t/include -c -module-name ModernLib -o %t/fragile/ModernLib.o -emit-module-path %t/fragile/ModernLib.swiftmodule -parse-as-library -module-cache-path %t/module-cache -enable-experimental-feature ModernImportedCArrays -target %target-has-inline-array-triple
+// RUN: %target-swift-frontend %t/src/ModernLib.swift -I %t/include -c -module-name ModernLib -o %t/fragile/ModernLib.o -emit-module-path %t/fragile/ModernLib.swiftmodule -parse-as-library -module-cache-path %t/module-cache -enable-experimental-feature ImportInlineArrays -target %target-has-inline-array-triple
 
-// RUN: %target-swift-frontend %t/src/ModernLib.swift -I %t/include -c -module-name ModernLib -o %t/resilient/ModernLib.o -emit-module-path %t/resilient/ModernLib.swiftmodule -parse-as-library -module-cache-path %t/module-cache -enable-experimental-feature ModernImportedCArrays -target %target-has-inline-array-triple -emit-module-interface-path %t/resilient/ModernLib.swiftinterface -enable-library-evolution
+// RUN: %target-swift-frontend %t/src/ModernLib.swift -I %t/include -c -module-name ModernLib -o %t/resilient/ModernLib.o -emit-module-path %t/resilient/ModernLib.swiftmodule -parse-as-library -module-cache-path %t/module-cache -enable-experimental-feature ImportInlineArrays -target %target-has-inline-array-triple -emit-module-interface-path %t/resilient/ModernLib.swiftinterface -enable-library-evolution
 
 import CLib
 
@@ -413,16 +413,16 @@ print_nested_huge(&nh)
 
 //--- src/ModernExec.swift
 
-// RUN: %target-build-swift -emit-sil %t/src/ModernExec.swift -g -o %t/fragile/ModernExec.sil -I %t/include -I %t/fragile -module-cache-path %t/module-cache -target %target-has-inline-array-triple -enable-experimental-feature ModernImportedCArrays -Onone
+// RUN: %target-build-swift -emit-sil %t/src/ModernExec.swift -g -o %t/fragile/ModernExec.sil -I %t/include -I %t/fragile -module-cache-path %t/module-cache -target %target-has-inline-array-triple -enable-experimental-feature ImportInlineArrays -Onone
 // RUN: %FileCheck --input-file %t/fragile/ModernExec.sil --check-prefix SIL %s
-// RUN: %target-build-swift -emit-executable %t/src/ModernExec.swift %t/fragile/LegacyLib.o %t/fragile/ModernLib.o -g -o %t/fragile/ModernExec -I %t/include -I %t/fragile -module-cache-path %t/module-cache -target %target-has-inline-array-triple -enable-experimental-feature ModernImportedCArrays
+// RUN: %target-build-swift -emit-executable %t/src/ModernExec.swift %t/fragile/LegacyLib.o %t/fragile/ModernLib.o -g -o %t/fragile/ModernExec -I %t/include -I %t/fragile -module-cache-path %t/module-cache -target %target-has-inline-array-triple -enable-experimental-feature ImportInlineArrays
 // RUN: %target-codesign %t/fragile/ModernExec
 // RUN: %target-run %t/fragile/ModernExec > %t/fragile/ModernExec.txt
 // RUN: %FileCheck --input-file %t/fragile/ModernExec.txt --check-prefix OUTPUT %s
 
-// RUN: %target-build-swift -emit-sil %t/src/ModernExec.swift -g -o %t/resilient/ModernExec.sil -I %t/include -I %t/resilient -module-cache-path %t/module-cache -target %target-has-inline-array-triple -enable-experimental-feature ModernImportedCArrays -Onone
+// RUN: %target-build-swift -emit-sil %t/src/ModernExec.swift -g -o %t/resilient/ModernExec.sil -I %t/include -I %t/resilient -module-cache-path %t/module-cache -target %target-has-inline-array-triple -enable-experimental-feature ImportInlineArrays -Onone
 // RUN: %FileCheck --input-file %t/resilient/ModernExec.sil --check-prefix SIL %s
-// RUN: %target-build-swift -emit-executable %t/src/ModernExec.swift %t/resilient/LegacyLib.o %t/resilient/ModernLib.o -g -o %t/resilient/ModernExec -I %t/include -I %t/resilient -module-cache-path %t/module-cache -target %target-has-inline-array-triple -enable-experimental-feature ModernImportedCArrays
+// RUN: %target-build-swift -emit-executable %t/src/ModernExec.swift %t/resilient/LegacyLib.o %t/resilient/ModernLib.o -g -o %t/resilient/ModernExec -I %t/include -I %t/resilient -module-cache-path %t/module-cache -target %target-has-inline-array-triple -enable-experimental-feature ImportInlineArrays
 // RUN: %target-codesign %t/resilient/ModernExec
 // RUN: %target-run %t/resilient/ModernExec > %t/resilient/ModernExec.txt
 // RUN: %FileCheck --input-file %t/resilient/ModernExec.txt --check-prefix OUTPUT %s

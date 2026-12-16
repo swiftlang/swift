@@ -3167,11 +3167,11 @@ bool PlatformAvailability::treatDeprecatedAsUnavailable(
 
 static CArrayProjection selectCArrayProjection(ASTContext &ctx) {
   // Unconditionally enable modern types.
-  if (ctx.LangOpts.hasFeature(Feature::ModernImportedCArraysOnly))
+  if (ctx.LangOpts.hasFeature(Feature::ImportInlineArraysOnly))
     return CArrayProjection::Modern;
 
   // Enable only if target is high enough to guarantee support.
-  if (ctx.LangOpts.hasFeature(Feature::ModernImportedCArrays)) {
+  if (ctx.LangOpts.hasFeature(Feature::ImportInlineArrays)) {
     auto targetAvailability = AvailabilityRange::forInliningTarget(ctx);
     auto typeAvailability = ctx.getInlineArrayAvailability();
 
@@ -3180,11 +3180,10 @@ static CArrayProjection selectCArrayProjection(ASTContext &ctx) {
     } else {
       // Did the user explicitly enable this? If so, we should warn them they're
       // not getting it.
-      auto langMode = Feature::ModernImportedCArrays.getLanguageMode()
+      auto langMode = Feature::ImportInlineArrays.getLanguageMode()
                           .value_or(LanguageMode::future);
       if (!ctx.LangOpts.isLanguageModeAtLeast(langMode)) {
-        ctx.Diags.diagnose(SourceLoc(),
-                           diag::cannot_enable_modern_imported_c_arrays,
+        ctx.Diags.diagnose(SourceLoc(), diag::cannot_enable_inline_arrays,
                            ctx.getTargetAvailabilityDomain(),
                            targetAvailability, typeAvailability);
       }

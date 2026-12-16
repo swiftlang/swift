@@ -1,7 +1,7 @@
 // RUN: %target-typecheck-verify-swift -verify-ignore-unrelated %clang-importer-sdk -verify-ignore-unknown -verify-additional-prefix legacy-c-array-
-// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated %clang-importer-sdk -verify-ignore-unknown -verify-additional-prefix modern-c-array- -enable-experimental-feature ModernImportedCArrays -target %target-has-inline-array-triple
+// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated %clang-importer-sdk -verify-ignore-unknown -verify-additional-prefix modern-c-array- -enable-experimental-feature ImportInlineArrays -target %target-has-inline-array-triple
 
-// REQUIRES: swift_feature_ModernImportedCArrays
+// REQUIRES: swift_feature_ImportInlineArrays
 
 import ctypes
 

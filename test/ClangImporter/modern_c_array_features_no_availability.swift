@@ -4,11 +4,11 @@
 // On these platforms, the standard library always has InlineArray, so the
 // feature is never disabled and nothing is ever partially available.
 
-// RUN: %target-typecheck-verify-swift %clang-importer-sdk -enable-experimental-feature ModernImportedCArrays
-// RUN: %target-typecheck-verify-swift %clang-importer-sdk -enable-experimental-feature ModernImportedCArraysOnly
+// RUN: %target-typecheck-verify-swift %clang-importer-sdk -enable-experimental-feature ImportInlineArrays
+// RUN: %target-typecheck-verify-swift %clang-importer-sdk -enable-experimental-feature ImportInlineArraysOnly
 
-// REQUIRES: swift_feature_ModernImportedCArrays
-// REQUIRES: swift_feature_ModernImportedCArraysOnly
+// REQUIRES: swift_feature_ImportInlineArrays
+// REQUIRES: swift_feature_ImportInlineArraysOnly
 // UNSUPPORTED: VENDOR=apple
 
 // expected-warning@<unknown> * {{libc not found for }}

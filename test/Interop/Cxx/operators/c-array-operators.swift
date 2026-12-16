@@ -3,19 +3,19 @@
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
 
-// RUN: %target-swift-frontend -typecheck -verify -verify-ignore-unrelated %t/typecheck.swift -I %t/include -cxx-interoperability-mode=default -Xcc -std=c++23 -enable-experimental-feature ModernImportedCArrays -target %target-has-inline-array-triple -verify-additional-prefix modern-c-array-
-// RUN: %target-swift-frontend -emit-sil %t/codegen.swift -I %t/include -cxx-interoperability-mode=default -Xcc -std=c++23 -enable-experimental-feature ModernImportedCArrays -target %target-has-inline-array-triple -DMODERN_C_ARRAYS -o /dev/null
+// RUN: %target-swift-frontend -typecheck -verify -verify-ignore-unrelated %t/typecheck.swift -I %t/include -cxx-interoperability-mode=default -Xcc -std=c++23 -enable-experimental-feature ImportInlineArrays -target %target-has-inline-array-triple -verify-additional-prefix modern-c-array-
+// RUN: %target-swift-frontend -emit-sil %t/codegen.swift -I %t/include -cxx-interoperability-mode=default -Xcc -std=c++23 -enable-experimental-feature ImportInlineArrays -target %target-has-inline-array-triple -DMODERN_C_ARRAYS -o /dev/null
 
 // RUN: %target-swift-frontend -typecheck -verify -verify-ignore-unrelated %t/typecheck.swift -I %t/include -cxx-interoperability-mode=default -Xcc -std=c++23 -verify-additional-prefix legacy-c-array-
 // RUN: %target-swift-frontend -emit-sil %t/codegen.swift -I %t/include -cxx-interoperability-mode=default -Xcc -std=c++23 -o /dev/null
 
 // Availability can only be tested on Apple platforms.
-// RUN: %if VENDOR=apple %{ %target-swift-frontend -typecheck -verify -verify-ignore-unrelated %t/availability.swift -I %t/include -cxx-interoperability-mode=default -Xcc -std=c++23 -enable-experimental-feature ModernImportedCArraysOnly %}
+// RUN: %if VENDOR=apple %{ %target-swift-frontend -typecheck -verify -verify-ignore-unrelated %t/availability.swift -I %t/include -cxx-interoperability-mode=default -Xcc -std=c++23 -enable-experimental-feature ImportInlineArraysOnly %}
 
-// RUN: %target-swift-ide-test -print-module -module-to-print=CArrays -source-filename=x -I %t/include -cxx-interoperability-mode=default -Xcc -std=c++23 --access-filter-private -enable-experimental-feature ModernImportedCArraysOnly -target %target-has-inline-array-triple | %FileCheck %s %if VENDOR=apple %{ --check-prefixes CHECK,APPLE %}
+// RUN: %target-swift-ide-test -print-module -module-to-print=CArrays -source-filename=x -I %t/include -cxx-interoperability-mode=default -Xcc -std=c++23 --access-filter-private -enable-experimental-feature ImportInlineArraysOnly -target %target-has-inline-array-triple | %FileCheck %s %if VENDOR=apple %{ --check-prefixes CHECK,APPLE %}
 
-// REQUIRES: swift_feature_ModernImportedCArrays
-// REQUIRES: swift_feature_ModernImportedCArraysOnly
+// REQUIRES: swift_feature_ImportInlineArrays
+// REQUIRES: swift_feature_ImportInlineArraysOnly
 
 //--- include/module.modulemap
 module CArrays {

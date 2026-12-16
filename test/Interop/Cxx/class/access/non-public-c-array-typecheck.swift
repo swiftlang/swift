@@ -5,12 +5,12 @@
 // RUN: split-file %s %t
 
 // RUN: %target-swift-frontend -typecheck -verify -verify-ignore-unrelated %t/typecheck.swift -I %t/include -cxx-interoperability-mode=default -enable-experimental-feature ImportNonPublicCxxMembers
-// RUN: %target-swift-frontend -typecheck -verify -verify-ignore-unrelated %t/typecheck.swift -I %t/include -cxx-interoperability-mode=default -enable-experimental-feature ImportNonPublicCxxMembers -enable-experimental-feature ModernImportedCArrays -target %target-has-inline-array-triple
-// RUN: %target-swift-frontend -typecheck -verify -verify-ignore-unrelated %t/typecheck.swift -I %t/include -cxx-interoperability-mode=default -enable-experimental-feature ImportNonPublicCxxMembers -enable-experimental-feature ModernImportedCArraysOnly -target %target-has-inline-array-triple
+// RUN: %target-swift-frontend -typecheck -verify -verify-ignore-unrelated %t/typecheck.swift -I %t/include -cxx-interoperability-mode=default -enable-experimental-feature ImportNonPublicCxxMembers -enable-experimental-feature ImportInlineArrays -target %target-has-inline-array-triple
+// RUN: %target-swift-frontend -typecheck -verify -verify-ignore-unrelated %t/typecheck.swift -I %t/include -cxx-interoperability-mode=default -enable-experimental-feature ImportNonPublicCxxMembers -enable-experimental-feature ImportInlineArraysOnly -target %target-has-inline-array-triple
 
 // REQUIRES: swift_feature_ImportNonPublicCxxMembers
-// REQUIRES: swift_feature_ModernImportedCArrays
-// REQUIRES: swift_feature_ModernImportedCArraysOnly
+// REQUIRES: swift_feature_ImportInlineArrays
+// REQUIRES: swift_feature_ImportInlineArraysOnly
 
 //--- include/module.modulemap
 module CArrays {
