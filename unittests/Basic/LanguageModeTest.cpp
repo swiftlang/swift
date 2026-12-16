@@ -47,6 +47,19 @@ TEST(LanguageMode, version) {
   EXPECT_EQ(LanguageMode::v6.version(), (std::pair<unsigned, unsigned>(6, 0)));
 }
 
+TEST(LanguageMode, effectiveLanguageVersion) {
+  EXPECT_EQ(LanguageMode::v4.effectiveLanguageVersion(),
+            (version::Version{4, 1, 50}));
+  EXPECT_EQ(LanguageMode::v4_2.effectiveLanguageVersion(),
+            (version::Version{4, 2}));
+  EXPECT_EQ(LanguageMode::v5.effectiveLanguageVersion(),
+            (version::Version{5, 10}));
+  EXPECT_EQ(LanguageMode::v6.effectiveLanguageVersion(),
+            version::Version::getCurrentLanguageVersion());
+  EXPECT_EQ(LanguageMode::future.effectiveLanguageVersion(),
+            (version::Version{7}));
+}
+
 TEST(LanguageMode, isEffectiveIn) {
   EXPECT_FALSE(LanguageMode::v4.isEffectiveIn({}));
   EXPECT_FALSE(LanguageMode::v4.isEffectiveIn({1}));
