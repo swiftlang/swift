@@ -112,7 +112,7 @@ suite.test("check interesting index values") {
   // make sure that the extreme values do not cause runtime crashes
   let v = laneVec(SIMD16<UInt8>.self)
   func check<Index: FixedWidthInteger & SIMDScalar>(_: Index.Type) {
-    for raw in [Index.min, Index.max, 1, 0, 0 &- 1] {
+    for raw in [Index.min, Index.max, 1, 0, ~0] {
       let lane = v[SIMD2<Index>(repeating: raw)][0]
       expectTrue(v.indices.contains(Int(lane)), "\(Index.self) \(raw)")
     }
