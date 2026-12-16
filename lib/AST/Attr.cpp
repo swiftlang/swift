@@ -304,8 +304,7 @@ static void printScope(ASTPrinter &printer, ScopeRepr scope) {
   llvm_unreachable("unhandled kind");
 }
 
-static void printScopeParams(ASTPrinter &printer,
-                             ArrayRef<Located<ScopeName>> params) {
+static void printScopeParams(ASTPrinter &printer, ScopeParamNames params) {
   printer.printAttrName("@_scopeParams");
   printer << "(";
   interleave(

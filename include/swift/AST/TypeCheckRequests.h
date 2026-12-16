@@ -5667,16 +5667,13 @@ public:
 /// Intermediate representation of the scopes of the accesses of a function's
 /// parameters and `self`, before being written into `Param`s.
 struct ParamAccessScopes {
-  /// For each parameter index, what access scope should it have relative to
-  /// the declaration's type. These can be error scopes if there was a
-  /// problem resolving the parameter.
+  /// The scopes of the declaration's parameters' accesses, relative to its own
+  /// function type. The scope at index `i` is parameter `i`'s. A scope will be
+  /// an error scope if resolving it led to diagnostics.
   ArrayRef<ScopeRef> Params;
   /// Whether something refers to the access of `self`, requiring the outer
   /// function type to have a scope parameter.
   bool IsSelfReferenced = false;
-  /// The declared `@_scopeParams`, plus the accesses that are referenced
-  /// without being bound by `@_accessScope`.
-  ScopeSignature Signature;
 };
 
 /// Resolves the scopes of the accesses of the parameters and `self` of a

@@ -142,6 +142,9 @@ public:
   ScopeRepr getScope() const { return Scope; }
 };
 
+/// The names of scope parameters as written, with their locations.
+using ScopeParamNames = ArrayRef<Located<ScopeName>>;
+
 /// The scope parameters declared by a `@_scopeParams` attribute as written, e.g.
 /// `a` and `b` in `@_scopeParams(a, b)`.
 class ScopeParamListRepr final
@@ -150,15 +153,13 @@ class ScopeParamListRepr final
 
   unsigned NumParams;
 
-  explicit ScopeParamListRepr(ArrayRef<Located<ScopeName>> params);
+  explicit ScopeParamListRepr(ScopeParamNames params);
 
 public:
   static ScopeParamListRepr *create(const ASTContext &ctx,
-                                    ArrayRef<Located<ScopeName>> params);
+                                    ScopeParamNames params);
 
-  ArrayRef<Located<ScopeName>> getParams() const {
-    return getTrailingObjects(NumParams);
-  }
+  ScopeParamNames getParams() const { return getTrailingObjects(NumParams); }
 };
 
 /// The number of function types between a position in a type and an enclosing

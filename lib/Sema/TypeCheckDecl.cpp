@@ -2294,13 +2294,10 @@ ResultTypeRequest::evaluate(Evaluator &evaluator, ValueDecl *decl) const {
     if (funcDecl->isCoroutine())
       options |= TypeResolutionFlags::Coroutine;
 
-  // An opaque result type isn't resolved with scopes. That's decided from
-  // syntax, as `ParamAccessScopesRequest` decides it, since the syntax can have
-  // an opaque type that doesn't declare one, like within a variadic parameter.
-  std::optional<ScopeBinder> scopeBinder;
+  std::optional<FunctionScopeBinders> scopeBinders;
   if (appliesScopes && !decl->getOpaqueResultTypeRepr()) {
-    scopeBinder.emplace(func);
-    options.setScopeBinder(&*scopeBinder);
+    scopeBinders.emplace(func);
+    options.setScopeBinder(&scopeBinders->getDeclBinder());
   }
 
   auto *const dc = decl->getInnermostDeclContext();
@@ -2309,7 +2306,7 @@ ResultTypeRequest::evaluate(Evaluator &evaluator, ValueDecl *decl) const {
                                                /*placeholderOpener*/ nullptr,
                                                /*packElementOpener*/ nullptr)
                       .resolveType(resultTyRepr);
-  if (scopeBinder)
+  if (scopeBinders)
     return checkScopeSaturated(func, resultTyRepr, resultTy);
   if (appliesScopes)
     return checkOpaqueResultScopes(func, resultTyRepr, resultTy);
@@ -2525,13 +2522,13 @@ static Type validateParameterType(ParamDecl *decl) {
   if (dc->isInSpecializeExtensionContext())
     options |= TypeResolutionFlags::AllowUsableFromInline;
 
-  // The scopes written in the signature of a function that supports them are
-  // applied as its types are resolved.
-  std::optional<ScopeBinder> scopeBinder;
-  if (auto *fn = dyn_cast<AbstractFunctionDecl>(dc);
-      fn && resolvesScopesInSignature(fn)) {
-    scopeBinder.emplace(fn);
-    options.setScopeBinder(&*scopeBinder);
+  auto *fn = dyn_cast<AbstractFunctionDecl>(dc);
+  std::optional<FunctionScopeBinders> scopeBinders;
+  if (fn && resolvesScopesInSignature(fn)) {
+    // TODO: We should reuse FunctionScopeBinders between params of the same
+    // function.
+    scopeBinders.emplace(fn);
+    options.setScopeBinder(&scopeBinders->getDeclBinder());
   }
 
   Type Ty;
@@ -2583,9 +2580,8 @@ static Type validateParameterType(ParamDecl *decl) {
     Ty = resolution.resolveType(decl->getTypeRepr());
   }
 
-  if (scopeBinder) {
-    Ty = checkScopeSaturated(scopeBinder->getFunction(), decl->getTypeRepr(),
-                             Ty);
+  if (scopeBinders) {
+    Ty = checkScopeSaturated(fn, decl->getTypeRepr(), Ty);
   } else if (ctx.LangOpts.hasFeature(Feature::ScopeRestrictions) &&
              !Ty->hasError() && hasScopeUnsaturatedType(Ty)) {
     // TODO: Support accessors, closures, subscripts, and enum elements.
