@@ -4849,6 +4849,10 @@ void TypeChecker::checkYieldList(YieldList *yields, AbstractFunctionDecl *AFD) {
                        FD->getAttrs().hasAttribute<ReasyncAttr>() ? "reasync"
                                                                   : "async");
   }
+
+  if (FD->getSingleYieldType().getType()->is<TupleType>()) {
+    ctx.Diags.diagnose(yieldLoc, diag::single_yield_tuple_unsupported);
+  }
 }
 
 std::optional<unsigned>

@@ -31,6 +31,10 @@ func addInout(_ x: inout Int, _ y: Int) {
   x += y
 }
 
+func showResource(_ r: borrowing ResilientResource, _ x: Int) {
+  print("showResource \(r.name) \(x)")
+}
+
 @inline(never)
 func testResilient() {
   print("-- resilient")
@@ -67,6 +71,25 @@ func testFrozen() {
 // CHECK-NEXT: frozen
 // CHECK-NEXT: -- frozen done
 // CHECK-NEXT: deinit frozen
+
+@inline(never)
+func testNoncopyable() {
+  print("-- noncopyable")
+  let t = ResilientTable()
+  showResource(t.borrowedRow(), other("other"))
+  showResource(t.borrowedRow(), 2)
+  print("-- noncopyable done")
+}
+// CHECK-LABEL: -- noncopyable
+// CHECK-NEXT: other
+// CHECK-NEXT: row: begin
+// CHECK-NEXT: showResource row 1
+// CHECK-NEXT: row: end
+// CHECK-NEXT: row: begin
+// CHECK-NEXT: showResource row 2
+// CHECK-NEXT: row: end
+// CHECK-NEXT: -- noncopyable done
+// CHECK-NEXT: deinit row
 
 @inline(never)
 func testOwnedResilient() {
@@ -106,6 +129,7 @@ func testFreeFunctions() {
 
 testResilient()
 testFrozen()
+testNoncopyable()
 testOwnedResilient()
 testFreeFunctions()
 print("done")

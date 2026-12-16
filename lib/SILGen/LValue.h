@@ -109,6 +109,7 @@ public:
     BorrowValueKind,  // load_borrow the base rvalue for a projection
     BorrowMutateKind, // borrow and mutate accessor
     UncheckedAddressCastKind,       // unchecked_addr_cast of a physical base
+    CoroutineFunctionCallKind,      // single-yield function call
 
     // Logical LValue kinds
     GetterSetterKind, // property or subscript getter/setter
