@@ -5,6 +5,10 @@
 // A: each field is compared in turn, with an early exit to the result if the
 // fields differ.
 
+// Debug values are salvaged in a different way with an unoptimized standard
+// library. rdar://195128453
+// REQUIRES: optimized_stdlib
+
 enum ComparisonResult {
   case orderedAscending
   case orderedDescending
