@@ -2932,6 +2932,21 @@ irgen::getCoroFunctionValues(IRGenFunction &IGF,
   return {fn, size, typeID};
 }
 
+/// Whether the C function \p callee returns its formally indirect SIL result
+/// directly, rather than through a pointer argument, e.g. a sensitive struct.
+/// The caller then stores the returned value to the indirect result itself.
+static bool returnsIndirectResultDirectly(const Callee &callee) {
+  auto *clangInfo = callee.getForeignInfo().ClangInfo;
+  if (!clangInfo || clangInfo->getReturnInfo().isIndirect() ||
+      // A C++ constructor also has an indirect SIL result, which it takes as
+      // `this`, but a void C return type.
+      clangInfo->getReturnType()->isVoidType())
+    return false;
+  auto fnType = callee.getOrigFunctionType();
+  return fnType->getNumResults() > 0 &&
+         fnType->getSingleResult().isFormalIndirect();
+}
+
 namespace {
 
 class SyncCallEmission final : public CallEmission {
@@ -3073,9 +3088,11 @@ public:
         original.transferInto(adjusted, fnConv.getNumIndirectSILResults());
     };
     // Indirect results for C++ methods can come
-    // after `this`.
+    // after `this`. A C function that returns its indirect result directly
+    // doesn't take its address.
     if (getCallee().getRepresentation() !=
-        SILFunctionTypeRepresentation::CXXMethod)
+            SILFunctionTypeRepresentation::CXXMethod &&
+        !returnsIndirectResultDirectly(getCallee()))
       passIndirectResults();
 
     switch (origCalleeType->getCoroutineKind()) {
@@ -4469,6 +4486,49 @@ static llvm::Type *getOutputType(TranslationDirection direction, unsigned index,
             : nativeSchema[index].getScalarType());
 }
 
+/// Translate between the coerce-and-expand C ABI \p coercionTy and memory at
+/// \p addr: when translating *to* the foreign expansion, load its values from
+/// memory into \p values; otherwise, store them from \p values into memory.
+static void emitCoerceAndExpandInMemory(IRGenFunction &IGF, Address addr,
+                                        llvm::StructType *coercionTy,
+                                        ArrayRef<llvm::Type *> expandedTys,
+                                        TranslationDirection direction,
+                                        Explosion &values) {
+  auto coercionTyLayout = IGF.IGM.DataLayout.getStructLayout(coercionTy);
+  Address coercedAddr = IGF.Builder.CreateElementBitCast(addr, coercionTy);
+
+#ifndef NDEBUG
+  size_t expandedTyIndex = 0;
+#endif
+
+  for (auto eltIndex : indices(coercionTy->elements())) {
+    auto eltTy = coercionTy->getElementType(eltIndex);
+
+    // Skip padding fields.
+    if (eltTy->isArrayTy()) continue;
+    assert(expandedTys[expandedTyIndex++] == eltTy);
+
+    // Project down to the field.
+    Address eltAddr =
+      IGF.Builder.CreateStructGEP(coercedAddr, eltIndex, coercionTyLayout);
+
+    // If we're translating *to* the foreign expansion, pull the value out
+    // of the field and add it to the output.
+    if (direction == TranslationDirection::ToForeign) {
+      llvm::Value *value = IGF.Builder.CreateLoad(eltAddr);
+      values.add(value);
+
+    // Otherwise, claim the next value from the input and store that
+    // in the field.
+    } else {
+      llvm::Value *value = values.claimNext();
+      IGF.Builder.CreateStore(value, eltAddr);
+    }
+  }
+
+  assert(expandedTyIndex == expandedTys.size());
+}
+
 static void emitCoerceAndExpand(IRGenFunction &IGF, Explosion &in,
                                 Explosion &out, SILType paramTy,
                                 const LoadableTypeInfo &paramTI,
@@ -4512,52 +4572,49 @@ static void emitCoerceAndExpand(IRGenFunction &IGF, Explosion &in,
   }
 
   // If we're translating *to* the foreign expansion, do an ordinary
-  // initialization from the input explosion.
+  // initialization from the input explosion, and load the expansion from the
+  // temporary.
   if (direction == TranslationDirection::ToForeign) {
     paramTI.initialize(IGF, in, temporary, isOutlined);
-  }
+    emitCoerceAndExpandInMemory(IGF, temporary, coercionTy, expandedTys,
+                                direction, out);
 
-  Address coercedTemporary =
-    IGF.Builder.CreateElementBitCast(temporary, coercionTy);
-
-#ifndef NDEBUG
-  size_t expandedTyIndex = 0;
-#endif
-
-  for (auto eltIndex : indices(coercionTy->elements())) {
-    auto eltTy = coercionTy->getElementType(eltIndex);
-
-    // Skip padding fields.
-    if (eltTy->isArrayTy()) continue;
-    assert(expandedTys[expandedTyIndex++] == eltTy);
-
-    // Project down to the field.
-    Address eltAddr =
-      IGF.Builder.CreateStructGEP(coercedTemporary, eltIndex, coercionTyLayout);
-
-    // If we're translating *to* the foreign expansion, pull the value out
-    // of the field and add it to the output.
-    if (direction == TranslationDirection::ToForeign) {
-      llvm::Value *value = IGF.Builder.CreateLoad(eltAddr);
-      out.add(value);
-
-    // Otherwise, claim the next value from the input and store that
-    // in the field.
-    } else {
-      llvm::Value *value = in.claimNext();
-      IGF.Builder.CreateStore(value, eltAddr);
-    }
-  }
-
-  assert(expandedTyIndex == expandedTys.size());
-
-  // If we're translating *from* the foreign expansion, do an ordinary
-  // load into the output explosion.
-  if (direction == TranslationDirection::ToNative) {
+  // Otherwise, store the expansion to the temporary, and do an ordinary load
+  // into the output explosion.
+  } else {
+    emitCoerceAndExpandInMemory(IGF, temporary, coercionTy, expandedTys,
+                                direction, in);
     paramTI.loadAsTake(IGF, temporary, out);
   }
 
   paramTI.deallocateStack(IGF, temporaryAlloc, paramTy);
+}
+
+/// Load the direct C ABI argument \p AI from memory at \p addr, which must be
+/// at least as large as the coerced type of \p AI, into \p out.
+static void
+emitDirectExternalArgumentFromMemory(IRGenFunction &IGF,
+                                     const clang::CodeGen::ABIArgInfo &AI,
+                                     Address addr, Explosion &out) {
+  bool IsDirectFlattened = AI.isDirect() && AI.getCanBeFlattened();
+  llvm::Type *coercedTy = AI.getCoerceToType();
+
+  // Bitcast the memory to the expected type.
+  Address coercedAddr = IGF.Builder.CreateElementBitCast(addr, coercedTy);
+
+  if (IsDirectFlattened && isa<llvm::StructType>(coercedTy)) {
+    // Project out individual elements if necessary.
+    auto *ST = cast<llvm::StructType>(coercedTy);
+    const auto *layout = IGF.IGM.DataLayout.getStructLayout(ST);
+    for (unsigned EI : range(ST->getNumElements())) {
+      auto offset = Size(layout->getElementOffset(EI));
+      auto address = IGF.Builder.CreateStructGEP(coercedAddr, EI, offset);
+      out.add(IGF.Builder.CreateLoad(address));
+    }
+  } else {
+    // Otherwise, collect the single scalar.
+    out.add(IGF.Builder.CreateLoad(coercedAddr));
+  }
 }
 
 static void emitDirectExternalArgument(IRGenFunction &IGF, SILType argType,
@@ -4599,23 +4656,7 @@ static void emitDirectExternalArgument(IRGenFunction &IGF, SILType argType,
                                        argTI.getStorageType());
   argTI.initializeFromParams(IGF, in, tempOfArgTy, argType, isOutlined);
 
-  // Bitcast the temporary to the expected type.
-  Address coercedAddr =
-    IGF.Builder.CreateElementBitCast(temporary.getAddress(), coercedTy);
-
-  if (IsDirectFlattened && isa<llvm::StructType>(coercedTy)) {
-    // Project out individual elements if necessary.
-    auto *ST = cast<llvm::StructType>(coercedTy);
-    const auto *layout = IGF.IGM.DataLayout.getStructLayout(ST);
-    for (unsigned EI : range(ST->getNumElements())) {
-      auto offset = Size(layout->getElementOffset(EI));
-      auto address = IGF.Builder.CreateStructGEP(coercedAddr, EI, offset);
-      out.add(IGF.Builder.CreateLoad(address));
-    }
-  } else {
-    // Otherwise, collect the single scalar.
-    out.add(IGF.Builder.CreateLoad(coercedAddr));
-  }
+  emitDirectExternalArgumentFromMemory(IGF, AI, temporary.getAddress(), out);
 
   IGF.emitDeallocateStaticAlloca(temporary);
 }
@@ -4764,25 +4805,18 @@ void CallEmission::externalizeArguments(IRGenFunction &IGF, const Callee &callee
 
   bool formalIndirectResult = fnType->getNumResults() > 0 &&
                               fnType->getSingleResult().isFormalIndirect();
-  if (!FI.getReturnInfo().isIndirect() && formalIndirectResult) {
-    // clang returns directly and swift returns indirectly
-
-    SILType returnTy = SILType::getPrimitiveObjectType(
-        fnType->getSingleResult().getReturnValueType(
-            IGF.IGM.getSILModule(), fnType, TypeExpansionContext::minimal()));
-
-    if (returnTy.isSensitive()) {
-      // Sensitive return types are represented as indirect return value in SIL,
-      // but are returned as values (if small) in LLVM IR.
-      assert(out.size() == 1 && "expect a single address for the return value");
-      llvm::Value *returnAddr = out.claimNext();
-      out.reset();
-      assert(returnAddr == indirectReturnAddress.getAddress());
-      convertDirectToIndirectReturn = true;
-    } else {
-      // This must be a constructor call. In that case, skip the "self" param.
-      firstParam += 1;
-    }
+  if (returnsIndirectResultDirectly(callee)) {
+    // Clang returns directly and Swift returns indirectly, e.g. a sensitive
+    // struct, which is returned as a value (if small) in LLVM IR. setArgs left
+    // the address of the indirect result in `in`. The returned value is stored
+    // there after the call.
+    llvm::Value *returnAddr = in.claimNext();
+    assert(returnAddr == indirectReturnAddress.getAddress());
+    (void)returnAddr;
+    convertDirectToIndirectReturn = true;
+  } else if (!FI.getReturnInfo().isIndirect() && formalIndirectResult) {
+    // This must be a constructor call. In that case, skip the "self" param.
+    firstParam += 1;
   }
 
   for (unsigned i = firstParam; i != paramEnd; ++i) {
