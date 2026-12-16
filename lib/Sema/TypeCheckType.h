@@ -811,7 +811,8 @@ bool resolvesScopesInSignature(AbstractFunctionDecl *fn);
 /// has an outer binder, for the curried function type `self` is passed to.
 ///
 /// Each binds the scope parameters declared explicitly, then the referenced
-/// accesses of its parameters. Named scope parameters come before accesses so
+/// accesses of its parameters. The outermost binder first binds the scope
+/// parameters of `self`'s type. Named scope parameters come before accesses so
 /// that their indices don't depend on which accesses something refers to.
 class ScopeBinder {
 public:
@@ -841,9 +842,15 @@ private:
   /// The names of the scope parameters it binds ahead of its accesses. The name
   /// at index `i` corresponds to scope parameter `i`.
   SmallVector<Located<ScopeName>> Named;
+  /// The index in `Named` of the first scope parameter it declares.
+  unsigned FirstDeclaredIndex = 0;
   /// The scopes of its parameters' accesses. The scope at index `i` is
   /// parameter `i`'s. Empty for `Nested`.
   SmallVector<ScopeRef> Accesses;
+
+  /// Bind the scope parameters of `self`'s type if it's the outermost, then
+  /// \p declared.
+  void bindScopeParams(ScopeParamNames declared);
 
 public:
   /// The binder of the instance member \p fn's outer function type. It binds
@@ -861,10 +868,10 @@ public:
   ScopeBinder(const ScopeBinder &parent, FunctionTypeRepr *repr,
               ScopeParamNames declared)
       : TheKind(Kind::Nested), Fn(parent.Fn), Repr(repr), Parent(&parent),
-        DeclBinder(parent.DeclBinder), Depth(parent.Depth.deeper()),
-        Named(declared.begin(), declared.end()) {
+        DeclBinder(parent.DeclBinder), Depth(parent.Depth.deeper()) {
     ASSERT(parent.getKind() != Kind::Outer &&
            "parent should be a declaration or nested function type");
+    bindScopeParams(declared);
   }
 
   // A binder is referred to by address.
@@ -879,6 +886,12 @@ public:
   /// The names of the scope parameters it binds ahead of its accesses. The name
   /// at index `i` corresponds to scope parameter `i`.
   ScopeParamNames getNamed() const { return Named; }
+  /// The scope parameters it declares, which end `Named`.
+  ScopeParamNames getDeclared() const {
+    return ArrayRef(Named).drop_front(FirstDeclaredIndex);
+  }
+  /// The index in `Named` of the first scope parameter it declares.
+  unsigned getFirstDeclaredIndex() const { return FirstDeclaredIndex; }
   /// The scopes of its parameters' accesses. The scope at index `i` is
   /// parameter `i`'s. The outer function type's only parameter is `self`. Only
   /// for `Outer` and `Decl` binders.
@@ -922,7 +935,8 @@ public:
 /// type builds in place, and "scopes not applicable" can be represented by an
 /// optional `FunctionScopeBinders`.
 class FunctionScopeBinders {
-  /// The binder of an instance member's outer function type. It binds `&self`.
+  /// The binder of an instance member's outer function type. It binds the scope
+  /// parameters of `self`'s type, then `&self`.
   std::optional<ScopeBinder> OuterBinder;
   /// The binder of the declaration's own function type.
   ScopeBinder DeclBinder;
@@ -971,23 +985,30 @@ Type checkScopeSaturated(AbstractFunctionDecl *fn, TypeRepr *repr, Type ty);
 /// and returning an error type if it does.
 Type checkOpaqueResultScopes(FuncDecl *fn, TypeRepr *repr, Type ty);
 
-/// Diagnose the scope parameters \p binder declares that are redeclared or
-/// unused in its function type \p fnTy.
+/// Diagnose the scope parameters \p binder declares that are redeclared,
+/// shadow its type's, or are unused in its function type \p fnTy.
 void checkDeclaredScopeParams(const ScopeBinder &binder, Type fnTy);
 
 /// Add the scopes of the accesses of \p fn's parameters to \p params, and the
 /// number of scope parameters its type binds to \p info, if its signature
 /// resolves scopes. \p params and \p result are the types of its parameters and
-/// result.
+/// result. Restricts an initializer's \p result to its type's scope parameters.
 ///
 /// DISCUSSION: This exists to avoid exposing implementation details about scope
 /// representation outside of TypeCheckScopeRestrictions.
 void addScopes(AbstractFunctionDecl *fn, AnyFunctionType::ExtInfoBuilder &info,
-               MutableArrayRef<AnyFunctionType::Param> params, Type result);
+               MutableArrayRef<AnyFunctionType::Param> params, Type &result);
+
+/// Get \p selfTy, the type of the instance member or initializer \p fn's
+/// `self`, applied to its own scope parameters if \p fn's signature resolves
+/// scopes, the scope analogue of a declared interface type. Assumes the
+/// function type it's directly in binds them first.
+Type getScopedSelfType(AbstractFunctionDecl *fn, Type selfTy);
 
 /// Add the scope of the access of the method \p fn's `self` to \p self, and the
 /// number of scope parameters the outer function type of its curried type binds
-/// to \p info, if its signature resolves scopes.
+/// to \p info, if its signature resolves scopes. Restricts \p self to the
+/// scope parameters of its type.
 ///
 /// DISCUSSION: This exists to avoid exposing implementation details about scope
 /// representation outside of TypeCheckScopeRestrictions.
@@ -995,9 +1016,10 @@ void addSelfScopes(AbstractFunctionDecl *fn,
                    AnyFunctionType::ExtInfoBuilder &info,
                    AnyFunctionType::Param &self);
 
-/// Diagnose the scope parameters \p fn declares that are redeclared or unused,
-/// and the scopes in its signature that refer to or bind the accesses of
-/// consumed parameters. Does nothing if its signature doesn't resolve scopes.
+/// Diagnose the scope parameters \p fn declares that are redeclared, unused, or
+/// shadow its type's, and the scopes in its signature that refer to or bind
+/// the accesses of consumed parameters. Does nothing if its signature doesn't
+/// resolve scopes.
 void checkScopedSignature(AbstractFunctionDecl *fn);
 
 /// Diagnose \p storage if it's a computed property or subscript whose type

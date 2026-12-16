@@ -59,6 +59,12 @@
 using namespace swift;
 using namespace constraints;
 
+/// Whether \p fromType and \p toType are equal but for their scopes.
+static bool differOnlyInScopes(ASTContext &ctx, Type fromType, Type toType) {
+  return ctx.LangOpts.hasFeature(Feature::ScopeRestrictions) &&
+         eraseScopes(fromType)->isEqual(eraseScopes(toType));
+}
+
 static bool isClosureLiteralExpr(Expr *expr) {
   expr = expr->getSemanticsProvidingExpr();
   return (isa<CaptureListExpr>(expr) || isa<ClosureExpr>(expr));
@@ -7311,10 +7317,9 @@ Expr *ExprRewriter::coerceToType(Expr *expr, Type toType,
       }
 
       // TODO: Record the relationship between scopes instead.
-      // FIXME: Lvalues and function conversions equal up to scopes
-      // aren't coersed so they crash in the AST verifier / SILGen.
-      if (ctx.LangOpts.hasFeature(Feature::ScopeRestrictions) &&
-          eraseScopes(fromType)->isEqual(eraseScopes(toType)))
+      // FIXME: Function conversions equal up to scopes aren't coerced, so
+      // they crash in the AST verifier / SILGen.
+      if (differOnlyInScopes(ctx, fromType, toType))
         return cs.cacheType(new (ctx) UnsafeCastExpr(expr, toType));
 
       auto &err = llvm::errs();
@@ -8160,6 +8165,12 @@ Expr *ExprRewriter::coerceToType(Expr *expr, Type toType,
       }
     }
   }
+
+  // FIXME: The solver doesn't open scope parameters yet, so it can miss a
+  // restriction between types that differ only in scopes, like an initializer
+  // overload's result and its base type.
+  if (differOnlyInScopes(ctx, fromType, toType))
+    return cs.cacheType(new (ctx) UnsafeCastExpr(expr, toType));
 
   ABORT([&](auto &out) {
     out << "Unhandled coercion:\n";

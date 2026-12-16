@@ -5746,8 +5746,9 @@ TypeConverter::getLoweredFormalTypes(SILDeclRef constant,
   if (innerExtInfo.hasSendingResult())
     extInfo = extInfo.withSendingResult();
 
-  // FIXME: Bring the scopes bound by the curried function types, like
-  // `self`'s access, into the uncurried one.
+  // FIXME: Bring the scopes bound by the curried function types into the
+  // uncurried one. Like an initializer's, it should bind the type's scope
+  // parameters, the declared ones, then the accesses, with `self`'s last.
   auto uncurried = CanAnyFunctionType::get(
       genericSig, llvm::ArrayRef(bridgedParams), llvm::ArrayRef(bridgedYields),
       bridgedResultType, extInfo);

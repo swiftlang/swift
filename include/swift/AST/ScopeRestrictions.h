@@ -205,7 +205,9 @@ public:
 
 /// A reference to a scope from within a type.
 ///
-/// Indexing is explicit `@_scopeParams`, then accesses of `&foo` parameters.
+/// A binder's scope parameters are indexed in order: those of `self`'s type if
+/// it's the outermost, then its `@_scopeParams`, then the accesses something
+/// refers to.
 ///
 /// Uses de Bruijn indexing, not levels, so that it's cheap to pass function
 /// types without rewriting.

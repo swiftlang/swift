@@ -8,6 +8,7 @@
 
 struct MyArray {}
 
+@_scopeParams(s)
 struct MyRef: ~Escapable {
   init() {}
 }
@@ -70,4 +71,31 @@ func withMutation(_ a: inout MyArray, _ body: (borrowing @_accessScope(&a) MyArr
 func convertAccessScopes() {
   let mutations = [withMutation]
   let _: [(inout MyArray, (borrowing MyArray) -> Void) -> ()] = mutations
+}
+
+@_scopeParams(s)
+struct OverloadedRef: ~Escapable {
+  init() {}
+  init(_ x: Int) {}
+}
+
+// FIXME: The solver gives a call to an overloaded initializer its base type,
+// which has no scopes, so it relies on CSApply's fallback for types that differ
+// only in scopes.
+func returnOverloadedInit() -> @_scoped(immortal) OverloadedRef { OverloadedRef() }
+
+@_scopeParams(a, b)
+struct Pair: ~Escapable {
+  init(first: @_scoped(a) MyRef, second: @_scoped(b) MyRef) {}
+  func first() -> @_scoped(a) MyRef { fatalError() }
+  mutating func mutate() {}
+  @_scopeParams(c) static func make(_ r: @_scoped(c) MyRef) -> @_scoped(c, c) Pair { fatalError() }
+}
+
+func usePair(arr: MyArray) {
+  var p = Pair(first: first(of: arr), second: MyRef())
+  use(p.first())
+  p.mutate()
+  p = Pair.make(MyRef())
+  use(p.first())
 }

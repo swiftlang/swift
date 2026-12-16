@@ -10,12 +10,23 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Resolves scopes in function signatures to be referenced in types.
+// Resolves the scopes written in function signatures into their types, and
+// computes the scope parameters of nominal types.
 //
-// A function type binds scope parameters for each of `@_scopeParams` and then
-// accesses the signature refers to that don't correspond to a written scope.
-// The scopes of parameter access are determined syntactically to avoid really
-// messy cycles, which we will need to revisit to support elision in types.
+// Each function type in a signature binds scope parameters: its explicitly
+// named `@_scopeParams`, then the implicit access scopes the signature refers
+// to.
+//
+// Methods have curried signatures, `(Self) -> (Params) -> Result`. The
+// outer function type binds the scope parameters of `self`'s type, then
+// `&self`.
+//
+// Each call to an initializer can produce a value with different scopes, so
+// unlike methods its inner function type binds the scope parameters of `self`'s
+// type, ahead of its `@_scopeParams`.
+//
+// The scopes of parameters' accesses are determined syntactically to avoid
+// cycles, which we will need to revisit to support elision in types.
 //
 //===----------------------------------------------------------------------===//
 
@@ -198,13 +209,40 @@ static AccessScopeTypeAttr *getAccessBinding(DiagnosticEngine &diags,
 // MARK: - Binders
 //===----------------------------------------------------------------------===//
 
+/// Get the names of \p nominal's scope parameters. The name at index `i`
+/// corresponds to scope parameter `i` in its scope signature.
+static ScopeParamNames getScopeParamNames(NominalTypeDecl *nominal) {
+  auto signature = nominal->getScopeSignature();
+  // A type whose `@_scopeParams` is rejected has no scope parameters.
+  if (signature.empty())
+    return {};
+  auto names = getWrittenScopeParams(nominal);
+  ASSERT(names.size() == signature.getNumParams() &&
+         "a type's scope signature has its written scope parameters");
+  return names;
+}
+
+/// Get the scope parameters of `Self` that \p fn's signature can refer to; the
+/// scopes of the nominal type for instance members and initializers.
+static ScopeParamNames getSelfTypeScopeParams(AbstractFunctionDecl *fn) {
+  // TODO: Decide whether a static member can refer to its type's scope
+  // parameters.
+  if (fn->isStatic())
+    return {};
+  auto *nominal = fn->getDeclContext()->getSelfNominalTypeDecl();
+  if (!nominal)
+    return {};
+  return getScopeParamNames(nominal);
+}
+
 ScopeBinder::ScopeBinder(AbstractFunctionDecl *fn, bool isSelfReferenced)
     : TheKind(Kind::Outer), Fn(fn), Repr(nullptr), Parent(nullptr),
       DeclBinder(nullptr), Depth(ScopeDepth::zero()) {
   ASSERT(fn->isInstanceMember() &&
          "only an instance member has an outer function type");
+  bindScopeParams(/*declared=*/{});
   Accesses.push_back(isSelfReferenced
-                         ? ScopeRef::forParam(ScopeDepth::zero(), /*index=*/0)
+                         ? ScopeRef::forParam(ScopeDepth::zero(), Named.size())
                          : ScopeRef::forCallBody());
 }
 
@@ -218,7 +256,16 @@ ScopeBinder::ScopeBinder(AbstractFunctionDecl *fn, const ScopeBinder *outer,
   ASSERT((paramAccesses.empty() ||
           paramAccesses.size() == fn->getParameters()->size()) &&
          "each parameter has an access, unless they aren't resolved yet");
-  auto declared = getWrittenScopeParams(fn);
+  bindScopeParams(getWrittenScopeParams(fn));
+}
+
+void ScopeBinder::bindScopeParams(ScopeParamNames declared) {
+  ASSERT(Named.empty() && "binds its scope parameters once");
+  if (!Parent) {
+    auto typeParams = getSelfTypeScopeParams(Fn);
+    Named.append(typeParams.begin(), typeParams.end());
+  }
+  FirstDeclaredIndex = Named.size();
   Named.append(declared.begin(), declared.end());
 }
 
@@ -375,16 +422,30 @@ static SmallBitVector diagnoseRedeclaredScopeParams(DiagnosticEngine &diags,
 void swift::checkDeclaredScopeParams(const ScopeBinder &binder, Type fnTy) {
   auto *fn = binder.getFunction();
   auto &diags = fn->getASTContext().Diags;
-  auto declared = binder.getNamed();
-  auto redeclared = diagnoseRedeclaredScopeParams(diags, declared);
+  auto declared = binder.getDeclared();
+  auto diagnosed = diagnoseRedeclaredScopeParams(diags, declared);
+  // A function type written in the signature can shadow any scope parameter.
+  auto typeParams = binder.getKind() == ScopeBinder::Kind::Nested
+                        ? ScopeParamNames()
+                        : getSelfTypeScopeParams(fn);
+  // Like with outer generic parameters, the shadowed one couldn't be named.
+  for (auto [index, param] : llvm::enumerate(declared)) {
+    if (auto shadowed = findScopeParam(typeParams, param.Item)) {
+      auto name = param.Item.getIdentifier();
+      diags.diagnose(param.Loc, diag::scope_param_shadows_outer, name);
+      diags.diagnose(typeParams[*shadowed].Loc, diag::invalid_redecl_prev_name,
+                     name);
+      diagnosed.set(index);
+    }
+  }
 
   // Resolving a type that was diagnosed drops the scopes written in it.
   if (declared.empty() || canOmitScopes(fn) || fnTy->hasError())
     return;
   auto used = getUsedScopeParams(fnTy->castTo<AnyFunctionType>());
-  // A name refers to its first declaration, so a redeclaration is never used.
+  // A redeclared or shadowing scope parameter is already diagnosed.
   for (auto [index, param] : llvm::enumerate(declared))
-    if (!used[index] && !redeclared[index])
+    if (!used[binder.getFirstDeclaredIndex() + index] && !diagnosed[index])
       diags.diagnose(param.Loc, diag::scope_param_unused,
                      param.Item.getIdentifier());
 }
@@ -466,41 +527,46 @@ Type swift::applyScopedAttr(const ScopeBinder &binder, ScopedTypeAttr *attr,
   // FIXME: Diagnose scope restrictions on types without scope parameters,
   // such as escapable types and function types.
   auto *nominal = ty->getAs<NominalType>();
-  if (!nominal || nominal->getDecl()->getScopeSignature().empty())
+  if (!nominal)
     return ty;
-  // TODO: Whether a type with several scope parameters elides each argument
-  // into its own scope parameter decides whether a type's scope also needs
-  // the argument's index.
-  ASSERT(nominal->getDecl()->getScopeSignature().getNumParams() == 1 &&
-         "a type has at most one scope parameter");
+  auto numParams = nominal->getDecl()->getScopeSignature().getNumParams();
+  if (!numParams)
+    return ty;
 
   if (nominal->hasScopeArgs()) {
     diags.diagnose(attr->getAttrLoc(), diag::scoped_applied_repeatedly);
     return ErrorType::get(ctx);
   }
-  // FIXME: Support types with several scope parameters.
   auto restrictions = attr->getRestrictions();
-  if (restrictions.size() > 1) {
-    diags.diagnose(restrictions[1].getScope().getLoc(), diag::scoped_multiple);
+  for (auto restriction : restrictions) {
+    if (auto label = restriction.getLabel()) {
+      diags.diagnose(label->Loc, diag::scoped_labeled);
+      return ErrorType::get(ctx);
+    }
+  }
+  if (restrictions.size() != numParams) {
+    bool tooMany = restrictions.size() > numParams;
+    auto loc = tooMany ? restrictions[numParams].getScope().getLoc()
+                       : attr->getAttrLoc();
+    diags.diagnose(loc, diag::scoped_arg_count_mismatch, tooMany, ty,
+                   restrictions.size(), numParams);
     return ErrorType::get(ctx);
   }
-  auto restriction = restrictions.front();
-  if (auto label = restriction.getLabel()) {
-    diags.diagnose(label->Loc, diag::scoped_labeled);
-    return ErrorType::get(ctx);
-  }
-  auto scope = resolveWrittenScope(binder, restriction.getScope());
+
+  SmallVector<ScopeRef, 2> scopes;
+  for (auto restriction : restrictions)
+    scopes.push_back(resolveWrittenScope(binder, restriction.getScope()));
 
   // FIXME [nested-errors]: The general rule in type resolution is that errors
   // in nested positions monadically propagate to make the entire type an
   // ErrorType rather than preserving the original error in its position.
   // It'd probably be better if we didn't do that (for one, we'd probably get
   // better diagnostics in invalid code), but for now, don't rock the boat.
-  if (scope.isError())
+  if (llvm::any_of(scopes, std::mem_fn(&ScopeRef::isError)))
     return ErrorType::get(ctx);
 
   return NominalType::get(nominal->getDecl(), nominal->getParent(),
-                          nominal->getGenericArgs(), ctx, scope);
+                          nominal->getGenericArgs(), ctx, scopes);
 }
 
 //===----------------------------------------------------------------------===//
@@ -665,7 +731,7 @@ static bool areScopesSaturated(AbstractFunctionDecl *fn,
 void swift::addScopes(AbstractFunctionDecl *fn,
                       AnyFunctionType::ExtInfoBuilder &info,
                       MutableArrayRef<AnyFunctionType::Param> params,
-                      Type result) {
+                      Type &result) {
   if (!resolvesScopesInSignature(fn))
     return;
   CONDITIONAL_ASSERT(areScopesSaturated(fn, params, result) &&
@@ -682,6 +748,31 @@ void swift::addScopes(AbstractFunctionDecl *fn,
                                       ? access
                                       : ScopeRef::forCallBody());
   info = info.withScopeSignature(binder.getSignature());
+
+  if (isa<ConstructorDecl>(fn))
+    result = getScopedSelfType(fn, result);
+}
+
+Type swift::getScopedSelfType(AbstractFunctionDecl *fn, Type selfTy) {
+  if (!resolvesScopesInSignature(fn))
+    return selfTy;
+  // FIXME: A failable initializer's result is an optional, whose generic
+  // argument can't have scopes, so neither does its `self`.
+  if (auto *ctor = dyn_cast<ConstructorDecl>(fn))
+    if (ctor->isFailable())
+      return selfTy;
+  auto numParams = getSelfTypeScopeParams(fn).size();
+  if (!numParams)
+    return selfTy;
+  auto *declared = selfTy->castTo<NominalType>();
+  ASSERT(declared->isEqual(fn->getDeclContext()->getDeclaredInterfaceType()) &&
+         "`self` has its type's declared type");
+  SmallVector<ScopeRef, 2> scopes;
+  for (unsigned index : range(numParams))
+    scopes.push_back(ScopeRef::forParam(ScopeDepth::zero(), index));
+  return NominalType::get(declared->getDecl(), declared->getParent(),
+                          declared->getGenericArgs(), fn->getASTContext(),
+                          scopes);
 }
 
 void swift::addSelfScopes(AbstractFunctionDecl *fn,
@@ -691,6 +782,7 @@ void swift::addSelfScopes(AbstractFunctionDecl *fn,
     return;
   FunctionScopeBinders binders(fn);
   auto &outer = binders.getOuterBinder();
+  self = self.withType(getScopedSelfType(fn, self.getPlainType()));
   // FIXME: Like a consumed parameter, a consumed `self` that's referenced still
   // binds `&self`'s scope parameter, which is then unconstrained.
   info = info.withScopeSignature(outer.getSignature());
@@ -776,18 +868,36 @@ NominalScopeSignatureRequest::evaluate(Evaluator &evaluator,
     return ScopeSignature();
   if (!isa<StructDecl>(decl) && !isa<EnumDecl>(decl))
     return ScopeSignature();
+  auto *attr = decl->getAttrs().getAttribute<ScopeParamsAttr>();
+  auto &diags = decl->getASTContext().Diags;
   // FIXME: Support scope parameters on generic types. Code that rebuilds a
   // nominal type with new generic arguments drops its scopes (e.g.
   // `stripConcurrency`, `TypeOfReference`, `SILTypeSubstitution`).
-  if (decl->isGenericContext())
+  if (decl->isGenericContext()) {
+    if (attr) {
+      diags.diagnose(attr->getLocation(), diag::scope_params_generic_context);
+      attr->setInvalid();
+    }
     return ScopeSignature();
-  // A conditionally non-escapable type is restricted by the scopes of its
-  // generic arguments instead.
-  if (decl->canBeEscapable() != TypeDecl::CanBeInvertible::Never)
+  }
+  // TODO: Make a type with scope parameters non-escapable.
+  if (decl->canBeEscapable() != TypeDecl::CanBeInvertible::Never) {
+    if (attr) {
+      diags.diagnose(attr->getLocation(), diag::scope_params_escapable_type);
+      attr->setInvalid();
+    }
     return ScopeSignature();
-  // TODO: Give a type one scope parameter per independently scoped stored
-  // property.
-  return ScopeSignature(1);
+  }
+  // TODO: Give an undeclared non-escapable type an implicit scope parameter
+  // when translating another module or migrating.
+  if (!attr) {
+    diags.diagnose(decl->getLoc(), diag::scope_params_required,
+                   decl->getName());
+    return ScopeSignature();
+  }
+  auto declared = attr->getParamList()->getParams();
+  diagnoseRedeclaredScopeParams(diags, declared);
+  return ScopeSignature(declared.size());
 }
 
 //===----------------------------------------------------------------------===//

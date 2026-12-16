@@ -2722,7 +2722,7 @@ InterfaceTypeRequest::evaluate(Evaluator &eval, ValueDecl *D) const {
                                         /*isInitializingCtor*/true,
                                         /*wantDynamicSelf*/true);
       PD->setIsolated(selfParam.isIsolated());
-      return selfParam.getPlainType();
+      return getScopedSelfType(AFD, selfParam.getPlainType());
     }
 
     if (auto *accessor = dyn_cast<AccessorDecl>(PD->getDeclContext())) {

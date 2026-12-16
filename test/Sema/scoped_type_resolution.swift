@@ -2,6 +2,7 @@
 // RUN: split-file --leading-lines %s %t
 // RUN: %target-swift-frontend -dump-ast -enable-experimental-feature ScopeRestrictions %t/types.swift -primary-file %t/resolved.swift -o - | %FileCheck %s
 // RUN: %target-swift-frontend -dump-ast -enable-experimental-feature ScopeRestrictions -enable-experimental-feature Lifetimes %t/types.swift -primary-file %t/resolved.swift -o - | %FileCheck %s
+// RUN: %target-swift-frontend -emit-silgen -enable-experimental-feature ScopeRestrictions %t/types.swift -primary-file %t/resolved.swift -o /dev/null
 // RUN: %target-swift-frontend -typecheck -verify -enable-experimental-feature ScopeRestrictions %t/types.swift %t/invalid.swift %t/unsupported.swift
 // RUN: %target-swift-frontend -typecheck -verify -enable-experimental-feature ScopeRestrictions -enable-experimental-feature Lifetimes %t/types.swift %t/invalid.swift %t/unsupported.swift
 // RUN: %target-swift-frontend -typecheck -enable-experimental-feature ScopeRestrictions %t/types.swift %t/secondary.swift -primary-file %t/primary.swift
@@ -14,20 +15,23 @@
 
 struct MyArray {}
 
-// FIXME: An unconditionally non-escapable nominal gets one anonymous scope
-// parameter.
-// TODO: @_scopeParams(dep) ?
+@_scopeParams(s)
 struct MyRef: ~Escapable {
   init() {}
 }
 
+@_scopeParams(s)
 enum MyEnumRef: ~Escapable {
   case none
 }
 
 struct Container {
+  @_scopeParams(s)
   struct NestedRef: ~Escapable {}
 }
+
+@_scopeParams(a, b)
+struct Pair: ~Escapable {}
 
 //--- resolved.swift
 
@@ -231,6 +235,81 @@ extension MyArray {
   func visit(_ visitor: (borrowing @_accessScope(&self) MyArray) -> Void) {}
 }
 
+// MARK: - Scope parameters of types
+
+// A type's scope parameters can be named in its members' signatures. A
+// method's outer function type binds them, then `&self`, and they restrict
+// `self`.
+extension Pair {
+  // CHECK: (func_decl{{.*}}"first()" interface_type="@_scopeParams(σ_0, σ_1) (@_scoped(σ_0, σ_1) Pair) -> () -> @_scoped(σ_0) MyRef"
+  func first() -> @_scoped(a) MyRef { fatalError() }
+
+  // CHECK: (func_decl{{.*}}"second(_:)" interface_type="@_scopeParams(σ_0, σ_1) (@_scoped(σ_0, σ_1) Pair) -> ((@_scoped(σ_1) MyRef) -> Void) -> ()"
+  func second(_ body: (@_scoped(b) MyRef) -> Void) {}
+
+  // CHECK: (func_decl{{.*}}"swapped()" interface_type="@_scopeParams(σ_0, σ_1) (@_scoped(σ_0, σ_1) Pair) -> () -> @_scoped(σ_1, σ_0) Pair"
+  func swapped() -> @_scoped(b, a) Pair { fatalError() }
+
+  // CHECK: (func_decl{{.*}}"borrowed()" interface_type="@_scopeParams(σ_0, σ_1, σ_2) (@_accessScope(σ_2) @_scoped(σ_0, σ_1) Pair) -> () -> @_scoped(σ_2) MyRef"
+  func borrowed() -> @_scoped(&self) MyRef { fatalError() }
+
+  // CHECK: (func_decl{{.*}}"mutate()" interface_type="@_scopeParams(σ_0, σ_1) (inout @_scoped(σ_0, σ_1) Pair) -> () -> ()"
+  mutating func mutate() {}
+
+  // CHECK: (func_decl{{.*}}"own(_:)" interface_type="@_scopeParams(σ_0, σ_1) (@_scoped(σ_0, σ_1) Pair) -> @_scopeParams(σ_2) (@_scoped(σ_2) MyRef) -> @_scoped(σ_0) MyRef"
+  @_scopeParams(c) func own(_ x: @_scoped(c) MyRef) -> @_scoped(a) MyRef { fatalError() }
+
+  // Each call to an initializer can produce a value with different scopes, so
+  // its inner function type binds the type's scope parameters, ahead of its
+  // explicit `@_scopeParams`.
+  // CHECK: (constructor_decl{{.*}}"init(first:second:)" interface_type="(Pair.Type) -> @_scopeParams(σ_0, σ_1) (@_scoped(σ_0) MyRef, @_scoped(σ_1) MyRef) -> @_scoped(σ_0, σ_1) Pair"
+  init(first: @_scoped(a) MyRef, second: @_scoped(b) MyRef) {}
+
+  // CHECK: (constructor_decl{{.*}}"init(_:array:ref:)" interface_type="(Pair.Type) -> @_scopeParams(σ_0, σ_1, σ_2, σ_3) (@_scoped(σ_2) MyRef, borrowing @_accessScope(σ_3) MyArray, @_scoped(σ_3) MyRef) -> @_scoped(σ_0, σ_1) Pair"
+  @_scopeParams(c) init(_ x: @_scoped(c) MyRef, array: borrowing MyArray, ref: @_scoped(&array) MyRef) {}
+
+  // CHECK: (constructor_decl{{.*}}"init(array:)" interface_type="(Pair.Type) -> @_scopeParams(σ_0, σ_1) (borrowing @_accessScope(σ_0) MyArray) -> @_scoped(σ_0, σ_1) Pair"
+  init(array: borrowing @_accessScope(a) MyArray) {}
+
+  // FIXME: A failable initializer's result is an optional, whose generic
+  // argument can't have scopes yet.
+  // CHECK: (constructor_decl{{.*}}"init(failable:)" interface_type="(Pair.Type) -> @_scopeParams(σ_0, σ_1) (@_scoped(σ_0) MyRef) -> Pair?"
+  init?(failable: @_scoped(a) MyRef) {}
+
+  // CHECK: (constructor_decl{{.*}}"init(visitFirst:)" interface_type="(Pair.Type) -> @_scopeParams(σ_0, σ_1) ((@_scoped(σ_0) MyRef) -> Void) -> @_scoped(σ_0, σ_1) Pair"
+  init(visitFirst: (@_scoped(a) MyRef) -> Void) {}
+
+  // A static member doesn't see the type's scope parameters, so it doesn't
+  // bind them.
+  // TODO: How can static members work?
+  // CHECK: (func_decl{{.*}}"count()" interface_type="(Pair.Type) -> () -> Int"
+  static func count() -> Int { 0 }
+
+  // CHECK: (func_decl{{.*}}"make(_:)" interface_type="(Pair.Type) -> @_scopeParams(σ_0) (@_scoped(σ_0) MyRef) -> @_scoped(σ_0, σ_0) Pair"
+  @_scopeParams(c) static func make(_ r: @_scoped(c) MyRef) -> @_scoped(c, c) Pair { fatalError() }
+}
+
+@_scopeParams(s)
+enum Choice: ~Escapable {
+  case none
+
+  // CHECK: (func_decl{{.*}}"get()" interface_type="@_scopeParams(σ_0) (@_scoped(σ_0) Choice) -> () -> @_scoped(σ_0) MyRef"
+  func get() -> @_scoped(s) MyRef { fatalError() }
+}
+
+// A type's scope parameter doesn't need to be used. No PhantomData needed!
+// CHECK-LABEL: (struct_decl{{.*}}"Token"
+// CHECK: (constructor_decl{{.*}}implicit{{.*}}"init()" interface_type="(Token.Type) -> @_scopeParams(σ_0) () -> @_scoped(σ_0) Token"
+@_scopeParams(s)
+struct Token: ~Escapable {}
+
+// CHECK-LABEL: (struct_decl{{.*}}"Unique"
+// CHECK: (destructor_decl{{.*}}interface_type="@_scopeParams(σ_0) (@_scoped(σ_0) Unique) -> () -> ()"
+@_scopeParams(s)
+struct Unique: ~Copyable, ~Escapable {
+  deinit {}
+}
+
 // MARK: - Ownership and isolation
 
 actor MyActor {
@@ -308,26 +387,17 @@ class InheritedScopesBase {
 // CHECK: (constructor_decl{{.*}}implicit{{.*}}"init(_:)" interface_type="(InheritedScopes.Type) -> (@_scoped(^0.0) MyRef) -> InheritedScopes"
 class InheritedScopes: InheritedScopesBase {}
 
-// FIXME: Diagnose the parameters of a memberwise initializer of a
-// non-escapable type, which aren't written.
+// FIXME: The parameters of a memberwise initializer of a non-escapable type
+// aren't written, so they aren't diagnosed for missing scopes, and the type's
+// scope parameter it binds is unconstrained.
 // FIXME: The accessors of a stored property have neither scopes nor lifetime
 // dependencies.
 // CHECK-LABEL: (struct_decl{{.*}}"MemberwiseScopes"
 // CHECK: (accessor_decl{{.*}}implicit{{.*}}interface_type="(MemberwiseScopes) -> () -> MyRef" access=internal get for="r"
-// CHECK: (constructor_decl{{.*}}implicit{{.*}}"init(r:)" interface_type="(MemberwiseScopes.Type) -> (MyRef) -> MemberwiseScopes"
+// CHECK: (constructor_decl{{.*}}implicit{{.*}}"init(r:)" interface_type="(MemberwiseScopes.Type) -> @_scopeParams(σ_0) (MyRef) -> @_scoped(σ_0) MemberwiseScopes"
+@_scopeParams(s)
 struct MemberwiseScopes: ~Escapable {
   var r: MyRef
-}
-
-extension MyRef {
-  // FIXME: Nothing restricts an initializer's result.
-  // CHECK: (constructor_decl{{.*}}"init(a:)" interface_type="(MyRef.Type) -> (borrowing MyArray) -> MyRef"
-  init(a: borrowing MyArray) {}
-
-  // FIXME: Nothing restricts what a mutating method assigns to a non-escapable
-  // `self`.
-  // CHECK: (func_decl{{.*}}"mutate()" interface_type="(inout MyRef) -> () -> ()"
-  mutating func mutate() {}
 }
 
 // FIXME: Nothing restricts a non-escapable type without scope parameters, like
@@ -384,6 +454,107 @@ func onlyBoundInFunctionType(_ body: @_scopeParams(s) (borrowing @_accessScope(s
 // The function type's own `a` shadows the outer one.
 @_scopeParams(a) func shadowedUnused(body: @_scopeParams(a) (@_scoped(a) MyRef) -> Void) {}
 // expected-error@-1:15 {{scope parameter 'a' is not used in function signature}}
+
+extension Pair {
+  @_scopeParams(c) init(unused: Int) {}
+  // expected-error@-1:17 {{scope parameter 'c' is not used in function signature}}
+
+  // Using the type's scope parameter doesn't use the initializer's own.
+  @_scopeParams(c) init(typeScopeOnly: @_scoped(a) MyRef) {}
+  // expected-error@-1:17 {{scope parameter 'c' is not used in function signature}}
+
+  // TODO: Decide how a static member relates to the type's scope parameters.
+  static func staticTypeScope(_ r: @_scoped(a) MyRef) {}
+  // expected-error@-1:45 {{cannot find scope 'a'}}
+}
+
+@_scopeParams(s)
+// expected-note@-1:15 2 {{'s' previously declared here}}
+struct Shadowed: ~Escapable {
+  @_scopeParams(s) func shadows(_ r: @_scoped(s) MyRef) {}
+  // expected-error@-1:17 {{scope parameter 's' shadows scope parameter from outer scope with the same name}}
+
+  @_scopeParams(s) init(_ r: @_scoped(s) MyRef) {}
+  // expected-error@-1:17 {{scope parameter 's' shadows scope parameter from outer scope with the same name}}
+
+  // A function type's scope parameter can shadow one of the type's.
+  func shadowedByFunctionType(_ body: @_scopeParams(s) (@_scoped(s) MyRef) -> Void) {}
+}
+
+// MARK: - Declaring scope parameters of types
+
+// TODO: Give a non-escapable type without declared scope parameters an implicit
+// one when translating it from another module or migrating it. Or maybe always?
+struct Undeclared: ~Escapable {}
+// expected-error@-1:8 {{non-escapable type 'Undeclared' must declare its scope parameters with '@_scopeParams'}}
+
+enum UndeclaredEnum: ~Escapable {}
+// expected-error@-1:6 {{non-escapable type 'UndeclaredEnum' must declare its scope parameters with '@_scopeParams'}}
+
+struct NoncopyableUndeclared: ~Copyable, ~Escapable {}
+// expected-error@-1:8 {{non-escapable type 'NoncopyableUndeclared' must declare its scope parameters with '@_scopeParams'}}
+
+// FIXME: A type in a generic context can't declare scope parameters yet, so it
+// isn't required to.
+struct GenericUndeclared<T>: ~Escapable {}
+
+// TODO: Support scope parameters on types in a generic context.
+struct GenericOuter<T> {
+  @_scopeParams(s) struct NestedScoped: ~Escapable {
+    func get(_ r: @_scoped(s) MyRef) {}
+    // expected-error@-1:28 {{cannot find scope 's'}}
+  }
+  // expected-error@-4:4 {{explicit scope parameters are not supported on types in a generic context}}
+
+  struct NestedUndeclared: ~Escapable {}
+}
+
+@_scopeParams(a) struct GenericScoped<T>: ~Escapable {}
+// expected-error@-1:2 {{explicit scope parameters are not supported on types in a generic context}}
+
+@_scopeParams(a) struct ConditionallyEscapableScoped<T: ~Escapable>: ~Escapable {}
+// expected-error@-1:2 {{explicit scope parameters are not supported on types in a generic context}}
+extension ConditionallyEscapableScoped: Escapable where T: Escapable {}
+
+// Ensure a member can't refer to its type's rejected scope parameters, even when it's
+// checked before its type.
+extension EscapableScoped {
+  func get(_ r: @_scoped(a) MyRef) {}
+  // expected-error@-1:26 {{cannot find scope 'a'}}
+}
+
+// TODO: Make a type with scope parameters non-escapable.
+@_scopeParams(a) struct EscapableScoped {}
+// expected-error@-1:2 {{explicit scope parameters are only supported on non-escapable types}}
+
+@_scopeParams(a) enum EscapableScopedEnum {}
+// expected-error@-1:2 {{explicit scope parameters are only supported on non-escapable types}}
+
+@_scopeParams(a, a) struct RedeclaredScoped: ~Escapable {}
+// expected-error@-1:18 {{invalid redeclaration of scope parameter 'a'}}
+// expected-note@-2:15 {{'a' previously declared here}}
+
+// TODO: Decide whether a nested type can refer to the scope parameters of the
+// type it's nested in.
+extension Pair {
+  struct Nested {
+    func first() -> @_scoped(a) MyRef { fatalError() }
+    // expected-error@-1:30 {{cannot find scope 'a'}}
+  }
+}
+
+// MARK: - Scope arguments
+
+// TODO: Better diagnostics for arity mismatch.
+@_scopeParams(s) func tooFewScopes(_ p: @_scoped(s) Pair) {}
+// expected-error@-1:42 {{too few scope restrictions for 'Pair' (got 1, but expected 2)}}
+
+func tooManyScopes(_ a: MyArray) -> @_scoped(&a, immortal) MyRef { fatalError() }
+// expected-error@-1:50 {{too many scope restrictions for 'MyRef' (got 2, but expected 1)}}
+
+// TODO: Maybe stop parsing this? 
+@_scopeParams(s, t) func labeledScopes(_ p: @_scoped(x: s, y: t) Pair) {}
+// expected-error@-1:54 {{labeled scope restrictions are not supported}}
 
 // MARK: - Elided scopes
 
@@ -643,9 +814,6 @@ extension MyArray {
 func labeled(_ a: MyArray) -> @_scoped(x: &a) MyRef { fatalError() }
 // expected-error@-1:40 {{labeled scope restrictions are not supported}}
 
-func multiple(_ a: MyArray) -> @_scoped(&a, immortal) MyRef { fatalError() }
-// expected-error@-1:45 {{multiple scope restrictions are not supported}}
-
 func restricted(_ a: MyArray) -> @_scoped(&a) (@_scoped(immortal) MyRef) { fatalError() }
 // expected-error@-1:35 {{scope restrictions cannot be specified more than once}}
 
@@ -697,6 +865,7 @@ extension MyArray {
   // expected-error@-1:16 {{non-escapable parameters are only supported in functions and initializers when scope restrictions are enabled}}
 }
 
+@_scopeParams(s)
 enum Payload: ~Escapable {
   case ref(MyRef)
   // expected-error@-1:12 {{non-escapable parameters are only supported in functions and initializers when scope restrictions are enabled}}
@@ -753,18 +922,27 @@ func localComputed() {
   // expected-error@-1:12 {{non-escapable type in a computed property is not supported when scope restrictions are enabled}}
 }
 
+@_scopeParams(s)
 struct LazyStorage: ~Escapable {
   lazy var ref = MyRef()
   // expected-error@-1:12 {{non-escapable type in a computed property is not supported when scope restrictions are enabled}}
 }
 
-// Stored properties are allowed.
+// FIXME: Stored properties are allowed, but their types can't have scopes yet,
+// so their storage is totally unrestricted.
+@_scopeParams(s)
 struct StoredStorage: ~Escapable {
   var ref: MyRef
   let constant: MyRef
   var observed: MyRef {
     didSet {}
   }
+}
+
+@_scopeParams(s)
+struct StoredScoped: ~Escapable {
+  var ref: @_scoped(s) MyRef
+  // expected-error@-1:13 {{'@_scoped' is not supported here}}
 }
 
 struct StoredFunction {

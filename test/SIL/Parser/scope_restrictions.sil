@@ -7,7 +7,7 @@ sil_stage raw
 import Swift
 
 struct E {}
-enum NE: ~Escapable { case none }
+@_scopeParams(s) enum NE: ~Escapable { case none }
 
 // Lowered functions don't have parameter names, so all used scopes need to appear in scopeParams
 

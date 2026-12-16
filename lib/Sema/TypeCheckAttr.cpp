@@ -241,6 +241,7 @@ public:
   IGNORED_ATTR(Safe)
   IGNORED_ATTR(Diagnose)
   IGNORED_ATTR(CArrayProjection)
+  IGNORED_ATTR(ScopeParams)
 #undef IGNORED_ATTR
 
   void visitABIAttr(ABIAttr *attr) {
@@ -562,7 +563,6 @@ public:
   void visitUnsafeSelfDependentResultAttr(UnsafeSelfDependentResultAttr *attr);
 
   void visitCoroutineAttr(CoroutineAttr *attr);
-  void visitScopeParamsAttr(ScopeParamsAttr *attr);
 };
 
 } // end anonymous namespace
@@ -10216,16 +10216,6 @@ void AttributeChecker::visitUnsafeSelfDependentResultAttr(
   }
   Ctx.Diags.diagnose(attr->getLocation(),
                      diag::unsafe_self_dependent_result_attr_on_invalid_decl);
-}
-
-void AttributeChecker::visitScopeParamsAttr(ScopeParamsAttr *attr) {
-  // `checkScopedSignature` diagnoses the scope parameters for functions where
-  // scopes are supported.
-  if (auto *fn = dyn_cast<AbstractFunctionDecl>(D);
-      fn && resolvesScopesInSignature(fn))
-    return;
-  // TODO: Support explicit scope parameters of types and accessors.
-  diagnoseAndRemoveAttr(attr, diag::scope_params_unsupported);
 }
 
 namespace {

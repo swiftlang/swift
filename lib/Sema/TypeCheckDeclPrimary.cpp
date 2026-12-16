@@ -3427,6 +3427,10 @@ public:
     (void) ED->getGenericSignature();
     dumpGenericSignature(Ctx, ED);
 
+    // Force diagnostics for scope parameters, which otherwise won't run if the
+    // type is unused.
+    (void)ED->getScopeSignature();
+
     // Temporary restriction until we figure out pattern matching and
     // enum case construction with packs.
     if (!ED->isSynthesized()) {
@@ -3520,6 +3524,10 @@ public:
     // Force creation of the generic signature.
     (void) SD->getGenericSignature();
     dumpGenericSignature(Ctx, SD);
+
+    // Force diagnostics for scope parameters, which otherwise won't run if the
+    // type is unused.
+    (void)SD->getScopeSignature();
 
     checkGenericParams(SD);
 
