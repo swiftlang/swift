@@ -25,8 +25,8 @@ struct Cont2 {
 }
 
 struct InnerPair {
-  var x: Int
-  var y: Int
+  var x: Int64
+  var y: Int64
   var obj: C
 }
 
@@ -187,14 +187,14 @@ bb0(%0 : $*OuterPair, %1 : @guaranteed $InnerPair):
   %2 = struct_element_addr %0 : $*OuterPair, #OuterPair.inner
   %3 = struct_element_addr %2 : $*InnerPair, #InnerPair.x
   %4 = integer_literal $Builtin.Int64, 1
-  %5 = struct $Int (%4 : $Builtin.Int64)
-  store %5 to [trivial] %3 : $*Int
+  %5 = struct $Int64 (%4 : $Builtin.Int64)
+  store %5 to [trivial] %3 : $*Int64
   %6 = struct $OuterPair (%1 : $InnerPair)
   %7 = unchecked_ownership %6, forwarding: @none
   %8 = load_borrow %0 : $*OuterPair, value_hint %7 : $OuterPair
   %9 = struct_extract %8 : $OuterPair, #OuterPair.inner
   %10 = struct_extract %9 : $InnerPair, #InnerPair.y
-  %11 = struct_extract %10 : $Int, #Int._value
+  %11 = struct_extract %10 : $Int64, #Int64._value
   end_borrow %8 : $OuterPair
   %13 = builtin "cmp_eq_Int64"(%11 : $Builtin.Int64, %4 : $Builtin.Int64) : $Builtin.Int1
   cond_br %13, bb1, bb2
