@@ -3118,7 +3118,7 @@ bool PlatformAvailability::treatDeprecatedAsUnavailable(
           return true;
       }
     }
-    return major <= 7;
+    return false;
 
   case PlatformKind::watchOS:
   case PlatformKind::watchOSApplicationExtension:
