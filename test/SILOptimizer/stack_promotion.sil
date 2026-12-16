@@ -1354,3 +1354,17 @@ bb0(%0 : $Int):
   return %7
 }
 
+
+// The type of alloc_ref_dynamic can be an archetype. Don't crash and don't promote,
+// because the actual class is not known.
+// CHECK-LABEL: sil [ossa] @alloc_ref_dynamic_of_archetype :
+// CHECK:         alloc_ref_dynamic %0 : $@thick T.Type, $T
+// CHECK-NOT:     dealloc_stack_ref
+// CHECK-LABEL: } // end sil function 'alloc_ref_dynamic_of_archetype'
+sil [ossa] @alloc_ref_dynamic_of_archetype : $@convention(thin) <T where T : C> (@thick T.Type) -> () {
+bb0(%0 : $@thick T.Type):
+  %1 = alloc_ref_dynamic %0, $T
+  destroy_value %1
+  %3 = tuple ()
+  return %3
+}
