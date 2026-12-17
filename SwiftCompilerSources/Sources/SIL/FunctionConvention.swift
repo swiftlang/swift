@@ -63,15 +63,7 @@ public struct FunctionConvention : CustomStringConvertible {
       return false
     }
     let errorType = errorResult.getReturnValueType(ofFunctionType: functionType, in: function)
-    guard errorType.isStructurallyUninhabited else {
-      return false
-    }
-    if let enumDecl = errorType.nominal as? EnumDecl {
-      // Being case-less today is not enough: a resilient enum can gain cases in a future version of
-      // its module, and cases which are unavailable during lowering can still exist at runtime.
-      return !enumDecl.hasCasesUnavailableDuringLowering && enumDecl.isEffectivelyExhaustive(in: function)
-    }
-    return true
+    return errorType.isStructurallyUninhabited(in: function)
   }
 
   /// Number of indirect results including the error.

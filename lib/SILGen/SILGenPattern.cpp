@@ -3455,21 +3455,6 @@ static void emitDiagnoseOfUnexpectedEnumCase(SILGenFunction &SGF,
                                   metatype, SGFContext());
 }
 
-bool SILGenFunction::isUninhabitedInContext(Type type) {
-  if (type->isUninhabited()) {
-    auto *enumDecl = cast<EnumDecl>(type->getAnyNominal());
-    return enumDecl->isEffectivelyExhaustive(SGM.M.getSwiftModule(),
-                                             F.getResilienceExpansion());
-  }
-
-  if (auto *tupleTy = type->getAs<TupleType>())
-    for (auto eltTy : tupleTy->getElementTypes())
-      if (isUninhabitedInContext(eltTy))
-        return true;
-
-  return false;
-}
-
 void SILGenFunction::emitTrapForUnexpectedEnumCase(SILLocation loc,
                                                    CanType type) {
   auto metatypeTy = CanMetatypeType::get(type, MetatypeRepresentation::Thick);
@@ -3730,21 +3715,18 @@ void SILGenFunction::emitSwitchStmt(SwitchStmt *S) {
 
   // If the subject expression is uninhabited, we're already dead.
   // Emit an unreachable in place of the switch statement.
-  //
-  // A future version of a resilient enum's module may add cases to an enum
-  // with no cases, though. When the subject is uninhabited only because of
-  // such an enum, emit the switch normally if it has cases, so that a catch-all
-  // case handles a value from the future version. Otherwise, trap.
-  if (subjectTy->isStructurallyUninhabited()) {
-    bool isUninhabited = isUninhabitedInContext(subjectTy);
-    if (isUninhabited || S->getCases().empty()) {
-      emitIgnoredExpr(S->getSubjectExpr());
-      if (isUninhabited)
-        B.createUnreachable(S);
-      else
-        emitTrapForUnexpectedEnumCase(S, subjectTy->getCanonicalType());
-      return;
-    }
+  if (isStructurallyUninhabited(subjectTy)) {
+    emitIgnoredExpr(S->getSubjectExpr());
+    B.createUnreachable(S);
+    return;
+  }
+
+  // A switch with no cases over an inhabited type, such as a resilient enum
+  // with no cases from another module, doesn't match any value.
+  if (S->getCases().empty()) {
+    emitIgnoredExpr(S->getSubjectExpr());
+    emitTrapForUnexpectedEnumCase(S, subjectTy->getCanonicalType());
+    return;
   }
 
   // If the subject is noncopyable, then we have to know beforehand whether the

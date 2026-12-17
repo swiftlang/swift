@@ -1788,7 +1788,8 @@ void DeclAndTypeClangFunctionPrinter::printCxxThunkBody(
       os << "    return swift::Expected<void>(swift::Error(opaqueError));\n";
       os << "#endif\n";
       const auto *funcDecl = dyn_cast<FuncDecl>(FD);
-      if (funcDecl && funcDecl->getResultInterfaceType()->isUninhabited()) {
+      if (funcDecl &&
+          funcDecl->getResultInterfaceType()->isUninhabitedInDefiningModule()) {
         os << "  abort();\n";
       } else {
         os << "#ifndef __cpp_exceptions\n";
@@ -1856,7 +1857,7 @@ void DeclAndTypeClangFunctionPrinter::printCxxMethod(
 
   if (const auto *funcDecl = dyn_cast<FuncDecl>(FD)) {
     if (funcDecl->hasThrows() &&
-        funcDecl->getResultInterfaceType()->isUninhabited())
+        funcDecl->getResultInterfaceType()->isUninhabitedInDefiningModule())
       os << " SWIFT_NORETURN_EXCEPT_ERRORS";
   }
   printCxxReturnsRetainedAttribute(os, resultTy);

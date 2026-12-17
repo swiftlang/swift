@@ -1892,7 +1892,8 @@ private:
       auto target = *cs.getTargetFor(expr);
       if (auto rewrittenTarget = rewriter.rewriteTarget(target)) {
         node = rewrittenTarget->getAsExpr();
-        TypeChecker::checkIgnoredExpr(castToExpr(node));
+        TypeChecker::checkIgnoredExpr(castToExpr(node),
+                                      context.getAsDeclContext());
       } else {
         hadError = true;
       }
@@ -2045,7 +2046,7 @@ private:
     case coerceToVoid: {
       // Evaluate the expression, then produce a return statement that
       // returns nothing.
-      TypeChecker::checkIgnoredExpr(resultExpr);
+      TypeChecker::checkIgnoredExpr(resultExpr, context.getAsDeclContext());
 
       // For a single expression closure, we can just preserve the result expr,
       // and leave the return as implied. This avoids neededing to jump through
@@ -2092,7 +2093,7 @@ private:
     // If the expression was typed as Void, its branches are effectively
     // discarded, so treat them as ignored expressions.
     if (ty->lookThroughAllOptionalTypes()->isVoid()) {
-      TypeChecker::checkIgnoredExpr(resultExpr);
+      TypeChecker::checkIgnoredExpr(resultExpr, context.getAsDeclContext());
     }
     return thenStmt;
   }

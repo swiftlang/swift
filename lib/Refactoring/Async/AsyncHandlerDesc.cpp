@@ -56,7 +56,8 @@ AsyncHandlerDesc AsyncHandlerDesc::get(const ValueDecl *Handler,
       auto GenericArgs = ParamTy->getGenericArgs();
       assert(GenericArgs.size() == 2 && "Result should have two params");
       HandlerDesc.Type = HandlerType::RESULT;
-      HandlerDesc.HasError = !GenericArgs.back()->isUninhabited();
+      HandlerDesc.HasError =
+          !GenericArgs.back()->isUninhabited(Handler->getDeclContext());
     }
   }
 

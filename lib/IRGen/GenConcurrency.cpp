@@ -882,7 +882,9 @@ void IRGenFunction::emitAwaitSplitContinuation(
   // the creator's error buffer; move it into the caller-provided error buffer.
   // An error type that is uninhabited, like Never, can't be thrown, so there is
   // nothing to check.
-  if (optionalErrorBB && !errorTy.getASTType()->isUninhabited()) {
+  if (optionalErrorBB &&
+      !errorTy.getASTType()->isUninhabited(IGM.getSwiftModule(),
+                                           ResilienceExpansion::Maximal)) {
     auto normalContBB = createBasicBlock("await.split.normal");
     auto errorContBB = createBasicBlock("await.split.error");
     auto typeWord = Builder.CreateLoad(

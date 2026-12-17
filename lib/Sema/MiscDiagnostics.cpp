@@ -1675,7 +1675,7 @@ DeferredDiags swift::findSyntacticErrorForConsume(
   return result;
 }
 
-static bool isDiscardableType(Type type) {
+static bool isDiscardableType(Type type, const DeclContext *DC) {
   // If type is `(_: repeat ...)`, it can be discardable.
   if (auto *tuple = type->getAs<TupleType>()) {
     if (constraints::isSingleUnlabeledPackExpansionTuple(tuple)) {
@@ -1684,7 +1684,7 @@ static bool isDiscardableType(Type type) {
   }
 
   if (auto *expansion = type->getAs<PackExpansionType>())
-    return isDiscardableType(expansion->getPatternType());
+    return isDiscardableType(expansion->getPatternType(), DC);
 
   if (type->hasError())
     return true;
@@ -1692,7 +1692,7 @@ static bool isDiscardableType(Type type) {
   // Look through optionality and check if the type is either `Void` or
   // 'structurally uninhabited'. Treat either as discardable.
   auto nonOptionalType = type->lookThroughAllOptionalTypes();
-  return (nonOptionalType->isStructurallyUninhabited() ||
+  return (nonOptionalType->isStructurallyUninhabited(DC) ||
           nonOptionalType->isVoid());
 }
 
@@ -1703,7 +1703,7 @@ static void diagnoseIgnoredLiteral(ASTContext &Ctx, LiteralExpr *LE) {
       .highlight(LE->getSourceRange());
 }
 
-void TypeChecker::checkIgnoredExpr(Expr *E) {
+void TypeChecker::checkIgnoredExpr(Expr *E, const DeclContext *DC) {
   // Skip if we failed to type-check.
   auto Ty = E->getType();
   if (!Ty || Ty->hasError())
@@ -1842,7 +1842,7 @@ void TypeChecker::checkIgnoredExpr(Expr *E) {
 
   // If the result of this expression is either "structurally uninhabited" or
   // `Void`, (potentially wrapped in optionals) then it is safe to ignore.
-  if (isDiscardableType(valueE->getType()))
+  if (isDiscardableType(valueE->getType(), DC))
     return;
 
   // Complain about '#selector'.
@@ -1917,7 +1917,7 @@ void TypeChecker::checkIgnoredExpr(Expr *E) {
         // throws(Never) is fine to discard, don't warn. Bare `throws` has
         // a null thrown-error type and always warns.
         auto thrownError = fnTy->getThrownError();
-        if (thrownError && thrownError->isUninhabited())
+        if (thrownError && thrownError->isUninhabited(DC))
           continue;
 
         DE.diagnose(fn->getLoc(),

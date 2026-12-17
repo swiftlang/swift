@@ -113,27 +113,64 @@ bool TypeBase::hasReferenceSemantics() {
   return getCanonicalType().hasReferenceSemantics();
 }
 
-bool TypeBase::isUninhabited() {
-  // Empty enum declarations are uninhabited
-  if (auto nominalDecl = getAnyNominal())
-    if (auto enumDecl = dyn_cast<EnumDecl>(nominalDecl))
-      // Objective-C enums may be allowed to hold any value representable by
-      // the underlying type, but only if they come from clang.
-      if (enumDecl->getAllElements().empty() &&
-          !(enumDecl->isObjC() && enumDecl->hasClangNode()))
+/// If the given type is an enum with no cases that may be uninhabited,
+/// returns the enum's declaration.
+static EnumDecl *getEnumWithNoCases(TypeBase *type) {
+  auto *enumDecl = dyn_cast_or_null<EnumDecl>(type->getAnyNominal());
+  if (!enumDecl || !enumDecl->getAllElements().empty())
+    return nullptr;
+
+  // Objective-C enums may be allowed to hold any value representable by the
+  // underlying type, but only if they come from clang.
+  if (enumDecl->isObjC() && enumDecl->hasClangNode())
+    return nullptr;
+
+  return enumDecl;
+}
+
+bool TypeBase::isUninhabited(ModuleDecl *useModule,
+                             ResilienceExpansion expansion) {
+  // Empty enum declarations are uninhabited, unless a future version of a
+  // resilient enum's module may add cases.
+  auto *enumDecl = getEnumWithNoCases(this);
+  return enumDecl && !enumDecl->isResilient(useModule, expansion);
+}
+
+bool TypeBase::isUninhabited(const DeclContext *useDC) {
+  // Avoid computing the resilience expansion for types that aren't enums.
+  if (!is<EnumType>())
+    return false;
+
+  return isUninhabited(useDC->getParentModule(),
+                       useDC->getResilienceExpansion());
+}
+
+bool TypeBase::isUninhabitedInDefiningModule() {
+  // An enum is never resilient in the module that defines it.
+  return getEnumWithNoCases(this) != nullptr;
+}
+
+bool TypeBase::isStructurallyUninhabited(ModuleDecl *useModule,
+                                         ResilienceExpansion expansion) {
+  if (isUninhabited(useModule, expansion))
+    return true;
+
+  // Tuples of uninhabited types are uninhabited
+  if (auto *TTy = getAs<TupleType>())
+    for (auto eltTy : TTy->getElementTypes())
+      if (eltTy->isStructurallyUninhabited(useModule, expansion))
         return true;
   return false;
 }
 
-bool TypeBase::isStructurallyUninhabited() {
-  if (isUninhabited()) return true;
-  
-  // Tuples of uninhabited types are uninhabited
-  if (auto *TTy = getAs<TupleType>())
-    for (auto eltTy : TTy->getElementTypes())
-      if (eltTy->isStructurallyUninhabited())
-        return true;
-  return false;
+bool TypeBase::isStructurallyUninhabited(const DeclContext *useDC) {
+  // Avoid computing the resilience expansion for types that aren't enums or
+  // tuples.
+  if (!is<EnumType, TupleType>())
+    return false;
+
+  return isStructurallyUninhabited(useDC->getParentModule(),
+                                   useDC->getResilienceExpansion());
 }
 
 bool TypeBase::isAny() {

@@ -211,16 +211,13 @@ public func resilientIfCase(_ e: MyResilientEnum) -> Bool {
 }
 
 // A future version of a module may add cases to a resilient enum with no cases,
-// so neither a parameter of the enum's type nor a switch over the enum is
-// unreachable. Each one traps on a value with an unknown case.
+// so the enum is inhabited. A function with a parameter of the enum's type
+// runs normally, and a switch with no cases over the enum traps on a value with
+// an unknown case.
 
 // CHECK-LABEL: sil hidden [ossa] @$s15enum_resilience25resilientParameterNoCasesys5Int32V0c1_A0017ResilientEnumWitheF0OF : $@convention(thin) (@in_guaranteed ResilientEnumWithNoCases) -> Int32
-// CHECK:       bb0(%0 : $*ResilientEnumWithNoCases):
-// CHECK:         [[METATYPE:%.+]] = metatype $@thick ResilientEnumWithNoCases.Type
-// CHECK-NEXT:    // function_ref
-// CHECK-NEXT:    [[DIAGNOSE:%.+]] = function_ref @$ss27_diagnoseUnexpectedEnumCase
-// CHECK-NEXT:    = apply [[DIAGNOSE]]<ResilientEnumWithNoCases>([[METATYPE]]) : $@convention(thin) <τ_0_0> (@thick τ_0_0.Type) -> Never
-// CHECK-NEXT:    unreachable
+// CHECK-NOT:     unreachable
+// CHECK:         return
 // CHECK-LABEL: } // end sil function '$s15enum_resilience25resilientParameterNoCasesys5Int32V0c1_A0017ResilientEnumWitheF0OF'
 func resilientParameterNoCases(_ e: ResilientEnumWithNoCases) -> Int32 {
   return 0
@@ -277,12 +274,9 @@ public func parameterNoCasesSameModule(_ e: MyResilientEnumWithNoCases) -> Int32
 }
 
 // CHECK-LABEL: sil [serialized] [ossa] @$s15enum_resilience25inlinableParameterNoCases{{.*}} : $@convention(thin) (@in_guaranteed MyResilientEnumWithNoCases) -> Int32
-// CHECK:       bb0(%0 : $*MyResilientEnumWithNoCases):
-// CHECK:         [[METATYPE:%.+]] = metatype $@thick MyResilientEnumWithNoCases.Type
-// CHECK-NEXT:    // function_ref
-// CHECK-NEXT:    [[DIAGNOSE:%.+]] = function_ref @$ss27_diagnoseUnexpectedEnumCase
-// CHECK-NEXT:    = apply [[DIAGNOSE]]<MyResilientEnumWithNoCases>([[METATYPE]]) : $@convention(thin) <τ_0_0> (@thick τ_0_0.Type) -> Never
-// CHECK-NEXT:    unreachable
+// CHECK-NOT:     unreachable
+// CHECK:         return
+// CHECK-LABEL: } // end sil function '$s15enum_resilience25inlinableParameterNoCases{{.*}}'
 @inlinable public func inlinableParameterNoCases(_ e: MyResilientEnumWithNoCases) -> Int32 {
   return 0
 }

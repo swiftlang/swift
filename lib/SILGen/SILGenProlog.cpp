@@ -1668,20 +1668,13 @@ void SILGenFunction::emitProlog(
   // IMPORTANT: This block should be the last one in `emitProlog`,
   // since it terminates BB and no instructions should be insterted after it.
   // Emit an unreachable instruction if a parameter type is
-  // uninhabited. If the parameter type is uninhabited only because of a
-  // resilient enum with no cases, a future version of the enum's module may
-  // add cases, so trap instead.
+  // uninhabited
   if (paramList) {
     for (auto *param : *paramList) {
-      auto paramTy = param->getTypeInContext();
-      if (paramTy->isStructurallyUninhabited()) {
+      if (isStructurallyUninhabited(param->getTypeInContext())) {
         SILLocation unreachableLoc(param);
         unreachableLoc.markAsPrologue();
-        if (isUninhabitedInContext(paramTy))
-          B.createUnreachable(unreachableLoc);
-        else
-          emitTrapForUnexpectedEnumCase(unreachableLoc,
-                                        paramTy->getCanonicalType());
+        B.createUnreachable(unreachableLoc);
         break;
       }
     }
