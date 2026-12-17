@@ -541,18 +541,6 @@ NullablePtr<const ASTScopeImpl> ExtensionScope::getLookupLimitForDecl() const {
   return parentIfNotChildOfTopScope();
 }
 
-NullablePtr<const ASTScopeImpl> ASTScopeImpl::ancestorWithDeclSatisfying(
-    function_ref<bool(const Decl *)> predicate) const {
-  for (NullablePtr<const ASTScopeImpl> s = getParent(); s;
-       s = s.get()->getParent()) {
-    if (Decl *d = s.get()->getDeclIfAny().getPtrOrNull()) {
-      if (predicate(d))
-        return s;
-    }
-  }
-  return nullptr;
-}
-
 #pragma mark isLabeledStmtLookupTerminator implementations
 bool ASTScopeImpl::isLabeledStmtLookupTerminator() const {
   return true;
