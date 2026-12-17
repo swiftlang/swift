@@ -5,8 +5,8 @@
 // NOTE: The non-zero NumDepGraphFingerprintedDeclsWithSourceArc and
 // NumDepGraphNonExported* counts below pin current compiler behavior
 // (rdar://194598590). Update them when
-// test/DependencyGraph/internal-extension-has-no-source-arc.swift and
-// test/DependencyGraph/non-exported-extension-omitted-from-module-graph.swift
+// test/DependencyGraph/Fingerprints/internal-extension-has-no-source-arc.swift and
+// test/DependencyGraph/Fingerprints/non-exported-extension-omitted-from-module-graph.swift
 // stop XFAILing.
 
 // DEFINE: %{emit-module} = %target-swift-frontend -emit-module -parse-as-library -experimental-skip-non-inlinable-function-bodies-without-types -print-zero-stats
