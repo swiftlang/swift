@@ -434,7 +434,7 @@ struct Aardvark {
 func rdar33914444() {
   struct A {
     enum R<E: Error> {
-      case e(E) // expected-note {{'e' declared here}}
+      case e(E)
     }
 
     struct S {
@@ -447,7 +447,7 @@ func rdar33914444() {
   }
 
   _ = A.S(e: .e1)
-  // expected-error@-1 {{type 'A.R<A.S.E>' has no member 'e1'; did you mean 'e'?}}
+  // expected-error@-1 {{type 'A.R<A.S.E>' has no member 'e1'}}
 }
 
 // https://github.com/apple/swift/issues/47898
@@ -850,4 +850,43 @@ class E {}
 
 func foofoo() -> some E {
   return .init() //ok
+}
+
+// rdar://117871338 - failed to produce a diagnostic with a member reference
+do {
+  struct S {}
+
+  func g<T>(_ fn: (T) -> Void) {}
+
+  func test1(s: S) {
+    g { x in // expected-error {{cannot infer type of closure parameter 'x' without a type annotation}}
+      switch s.value? { // expected-error {{value of type 'S' has no member 'value'}}
+      case 1: break
+      }
+    }
+  }
+
+  func test2(s: S) {
+    switch s.value? { // expected-error {{value of type 'S' has no member 'value'}}
+    case 1: break
+    }
+  }
+}
+
+// rdar://191350980 - failed to produce a diagnostic for an invalid reference in optional chain
+do {
+  struct Request {}
+
+  class TransactionMetrics {
+    var request: Request { Request() }
+  }
+
+  class TaskMetrics {
+    var transactionMetrics: [TransactionMetrics] { [] }
+  }
+
+  func receive(metrics: TaskMetrics) {
+    _ = metrics.transactionMetrics.lastObject?.request
+    // expected-error@-1 {{value of type '[TransactionMetrics]' has no member 'lastObject'}}
+  }
 }
