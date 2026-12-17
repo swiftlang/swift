@@ -1021,6 +1021,27 @@ public:
   /// factories that it returns are members of \a Record.
   llvm::ArrayRef<ValueDecl *> lookupAndImportFRTFactories(ClassDecl *Record);
 
+  /// Attempt to synthesize and import the initializer of a std::function that
+  /// takes a Swift closure.
+  ///
+  /// Returns null unless \a Struct is imported from a std::function.
+  ///
+  /// This function is idempotent, and if successful, ensures the synthesized
+  /// initializer that it returns is a member of \a Struct.
+  ConstructorDecl *lookupAndImportClosureInit(StructDecl *Struct);
+
+  /// Synthesize the initializers of \a Struct, imported from a union, that
+  /// each initialize one of its fields, and add them to \a Struct's members.
+  void synthesizeUnionFieldInits(StructDecl *Struct);
+
+  /// Synthesize the init() of \a Struct that zero-initializes its storage, if
+  /// it needs one, and add it to \a Struct's members.
+  void synthesizeZeroInit(StructDecl *Struct);
+
+  /// Synthesize the memberwise initializer of \a Struct, if it gets one, and
+  /// add it to \a Struct's members.
+  void synthesizeMemberwiseInits(StructDecl *Struct);
+
   /// Define \a ctor if it is a defaulted or inheriting constructor that Clang
   /// has declared but not defined, so that it can be called from Swift.
   ///
@@ -1204,7 +1225,13 @@ public:
     /// a C++ constructor.
     LazyFixedArray<ValueDecl> synthesizedInits;
 
+    /// The initializer of a std::function that takes a Swift closure.
+    LazyMember<ConstructorDecl> closureInit;
+
     RefCountedPtrInfo refCountedPtr;
+
+    bool hasMemberwiseInitializer = false;
+    bool hasZeroInitializableStorage = false;
   };
   static_assert(std::is_trivially_destructible_v<ClangRecordInfo>,
                 "ClangRecordInfo is allocated in the ASTContext");
