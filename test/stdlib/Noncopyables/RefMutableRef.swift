@@ -136,4 +136,44 @@ suite.test("BitwiseCopyability")
   expectFalse(isBitwiseCopyable(MutableRef<Int>.self))
 }
 
+// A span of Ref.value inherits the dependence of the Ref, so the access to the owner must cover the call that uses the
+// span.
+
+var modifyOwner: () -> () = {}
+
+@inline(never)
+func spanAcrossModification(_ span: Span<Int>) {
+  modifyOwner()
+  _ = span.count
+}
+
+suite.test("RefValueSpanAcrossModification")
+.require(.stdlib_6_4).code {
+  guard #available(SwiftStdlib 6.4, *) else { return }
+
+  var array = [1, 2, 3]
+  modifyOwner = { array.append(4) }
+  let ref = Ref(array)
+  expectCrashLater(withMessage: "Simultaneous accesses")
+  spanAcrossModification(ref.value.span)
+}
+
+// Nothing depends on a by-value argument, so the referent is copied and the owner may be modified during the call.
+
+@inline(never)
+func valueAcrossModification(_ items: [Int]) -> Int {
+  modifyOwner()
+  return items.count
+}
+
+suite.test("RefValueCopiedAcrossModification")
+.require(.stdlib_6_4).code {
+  guard #available(SwiftStdlib 6.4, *) else { return }
+
+  var array = [1, 2, 3]
+  modifyOwner = { array.append(4) }
+  expectEqual(valueAcrossModification(Ref(array).value), 3)
+  expectEqual(array.count, 4)
+}
+
 runAllTests()

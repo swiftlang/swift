@@ -61,6 +61,7 @@ extension Ref where Value: ~Copyable {
   @export(implementation)
   @_transparent
   public var value: Value {
+    @_dereferencing
     borrow {
       Builtin.dereferenceBorrow(builtin)
     }
