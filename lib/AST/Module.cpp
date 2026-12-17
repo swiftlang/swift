@@ -2347,6 +2347,28 @@ void ModuleDecl::collectLinkLibraries(LinkLibraryCallback callback) const {
 void
 SourceFile::collectLinkLibraries(ModuleDecl::LinkLibraryCallback callback) const {}
 
+void ModuleDecl::collectOriginallyDefinedInModuleNames(
+    llvm::SetVector<Identifier> &names) const {
+  for (auto *file : getFiles())
+    file->collectOriginallyDefinedInModuleNames(names);
+}
+
+void SourceFile::collectOriginallyDefinedInModuleNames(
+    llvm::SetVector<Identifier> &names) const {
+  auto &ctx = getASTContext();
+  auto *module = getParentModule();
+
+  // The attribute is only allowed on top-level decls. Skip the module's own
+  // names, which already find the module.
+  for (auto *decl : getTopLevelDecls()) {
+    auto name = decl->getAlternateModuleName();
+    if (name.empty() || name == module->getRealName().str() ||
+        name == module->getABIName().str())
+      continue;
+    names.insert(ctx.getIdentifier(name));
+  }
+}
+
 bool ModuleDecl::walk(ASTWalker &Walker) {
   llvm::SaveAndRestore<ASTWalker::ParentTy> SAR(Walker.Parent, this);
   for (auto SF : getFiles())

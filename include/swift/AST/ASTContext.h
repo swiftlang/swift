@@ -1373,6 +1373,12 @@ public:
   /// is no efficient way to lazily load a module by ABI name.
   llvm::ArrayRef<ModuleDecl *> getModulesByRealOrABIName(StringRef ModuleName);
 
+  /// Looks up all loaded modules that contain decls with an
+  /// `@_originallyDefinedIn` attribute naming ModuleName as the module they
+  /// were originally defined in.
+  llvm::ArrayRef<ModuleDecl *>
+  getModulesByOriginalModuleName(Identifier ModuleName);
+
   /// Notifies the AST context that a loaded module's ABI name will change.
   void moduleABINameWillChange(ModuleDecl *module, Identifier newName);
 

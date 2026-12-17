@@ -255,6 +255,7 @@ public protocol Countable {
 }
 
 extension Extended: Countable { // expected-remark {{struct 'Extended' is imported via 'RetroactiveConformance'}}
+// expected-remark@-1 {{property 'count' is imported via 'RetroactiveConformance'}}
 }
 
 extension ExtendedPackageType { // expected-remark {{struct 'ExtendedPackageType' is imported via 'ExtendedPackageTypeImport'}}

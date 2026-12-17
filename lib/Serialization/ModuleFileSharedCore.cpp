@@ -245,6 +245,9 @@ static bool readOptionsBlock(llvm::BitstreamCursor &cursor,
       extendedInfo.setLibraryLevel(LibraryLevel(rawLevel));
       break;
     }
+    case options_block::ORIGINALLY_DEFINED_IN_MODULE_NAME:
+      extendedInfo.addOriginallyDefinedInModuleName(blobData);
+      break;
     default:
       // Unknown options record, possibly for use by a future version of the
       // module format.
@@ -1637,6 +1640,8 @@ ModuleFileSharedCore::ModuleFileSharedCore(
       ModulePackageName = extInfo.getModulePackageName();
       ModuleExportAsName = extInfo.getExportAsName();
       PublicModuleName = extInfo.getPublicModuleName();
+      llvm::append_range(OriginallyDefinedInModuleNames,
+                         extInfo.getOriginallyDefinedInModuleNames());
       OSLogStringSectionName = extInfo.getOSLogStringSectionName();
       
       SwiftInterfaceCompilerVersion =

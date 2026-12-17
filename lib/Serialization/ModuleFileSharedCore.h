@@ -106,6 +106,10 @@ class ModuleFileSharedCore {
   /// Name to use in public facing diagnostics and documentation.
   StringRef PublicModuleName;
 
+  /// The names of the modules that decls in this module were originally
+  /// defined in, according to their `@_originallyDefinedIn` attributes.
+  SmallVector<StringRef, 1> OriginallyDefinedInModuleNames;
+
   /// Section name to use for OSLog strings.
   StringRef OSLogStringSectionName;
 
