@@ -1172,8 +1172,13 @@ static bool isRedundantMainActorCheck(ApplyInst *inst, SILFunction *caller) {
 
   auto *callee = inst->getReferencedFunctionOrNull();
   if (!callee || callee->getName() != "swift_task_isCurrentExecutor" ||
-      inst->getNumArguments() != 1 ||
-      !caller->getActorIsolation().isMainActor() ||
+      inst->getNumArguments() != 1)
+    return false;
+
+  // A synchronous call to a @preconcurrency declaration can cross isolation
+  // with only a warning, so the caller may not be on the main actor.
+  auto isolation = caller->getActorIsolation();
+  if (!isolation.isMainActor() || isolation.preconcurrency() ||
       !closure->getActorIsolation().isMainActor())
     return false;
 
@@ -1195,6 +1200,7 @@ void SILInlineCloner::visitApplyInst(ApplyInst *inst) {
     return SuperTy::visitApplyInst(inst);
 
   auto &builder = getBuilder();
+  builder.setCurrentDebugScope(getOpScope(inst->getDebugScope()));
   auto loc = getOpLocation(inst->getLoc());
   auto i1 = SILType::getBuiltinIntegerType(1, builder.getASTContext());
   auto *one = builder.createIntegerLiteral(loc, i1, 1);
