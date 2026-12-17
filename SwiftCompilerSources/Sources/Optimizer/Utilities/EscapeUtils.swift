@@ -199,6 +199,24 @@ extension EscapeVisitorWithResult {
 // in debug builds (rdar://117413192)
 struct DefaultVisitor : EscapeVisitor {}
 
+extension Operand {
+  /// True if the instruction forms a weak reference to the object which is the value of this
+  /// operand, e.g. `store_weak %object to %weakAddr`.
+  ///
+  /// Except in Embedded Swift, forming a weak reference to an object allocates a side table
+  /// for the object, which the object owns until its memory is freed.
+  var formsWeakReference: Bool {
+    switch instruction {
+    case let storeWeak as StoreWeakInst:
+      return self == storeWeak.sourceOperand
+    case is WeakCopyValueInst:
+      return true
+    default:
+      return false
+    }
+  }
+}
+
 struct EscapeUtilityTypes {
 
   enum WalkingDirection {
