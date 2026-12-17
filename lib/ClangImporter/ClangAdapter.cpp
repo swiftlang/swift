@@ -87,8 +87,32 @@ static bool isInLocalScope(const clang::Decl *D) {
   return LDC->isFunctionOrMethod();
 }
 
-const clang::Decl *
-importer::getFirstNonLocalDecl(const clang::Decl *D) {
+/// Returns the first redeclaration of \p D outside of a function.
+///
+/// C allows redeclaring most declarations in function bodies, as so:
+///
+///     void usefulPublicFunction(void) {
+///       extern void importantInternalFunction(int code);
+///       importantInternalFunction(42);
+///     }
+///
+/// This should allow clients to call \c usefulPublicFunction without exposing
+/// \c importantInternalFunction . However, if there is another declaration of
+/// \c importantInternalFunction later, Clang still needs to treat them as the
+/// same function. This is normally fine...except that if the local declaration
+/// is the \e first declaration, it'll also get used as the "canonical"
+/// declaration that Clang (and Swift) use for uniquing purposes.
+///
+/// Every imported declaration gets assigned to a module in Swift, and for
+/// declarations without definitions that choice is somewhat arbitrary. But it
+/// would be better not to pick a local declaration like the one above, and
+/// therefore this method should be used instead of
+/// clang::Decl::getCanonicalDecl when the containing module is important.
+///
+/// If there are no non-local redeclarations, returns null.
+/// If \p D is not a kind of declaration that supports being redeclared, just
+/// returns \p D itself.
+static const clang::Decl *getFirstNonLocalDecl(const clang::Decl *D) {
   D = D->getCanonicalDecl();
   auto iter = llvm::find_if(D->redecls(), [](const clang::Decl *next) -> bool {
     return !isInLocalScope(next);

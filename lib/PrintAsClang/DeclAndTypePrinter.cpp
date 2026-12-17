@@ -108,6 +108,8 @@ static bool looksLikeInitMethod(ObjCSelector selector) {
   return !(firstPiece.size() > 4 && clang::isLowercase(firstPiece[4]));
 }
 
+namespace {
+
 // Enters and leaves a new lexical scope when emitting
 // members of a Swift type.
 struct CxxEmissionScopeRAII {
@@ -121,6 +123,8 @@ struct CxxEmissionScopeRAII {
   }
   ~CxxEmissionScopeRAII() { printer.setCxxDeclEmissionScope(prevScope); }
 };
+
+} // end anonymous namespace
 
 class DeclAndTypePrinter::Implementation
     : private DeclVisitor<DeclAndTypePrinter::Implementation>,

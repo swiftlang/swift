@@ -2910,17 +2910,6 @@ getBuiltinTypeSwiftName(const clang::BuiltinType *bt);
   return std::nullopt;
 }
 
-/// Add command-line arguments for a normal import of Clang code.
-void getNormalInvocationArguments(std::vector<std::string> &invocationArgStrs,
-                                  ASTContext &ctx, bool ignoreClangTarget);
-
-/// Add command-line arguments common to all imports of Clang code.
-void addCommonInvocationArguments(std::vector<std::string> &invocationArgStrs,
-                                  ASTContext &ctx,
-                                  bool requiresBuiltinHeadersInSystemModules,
-                                  bool needSystemVFSOverlay,
-                                  bool ignoreClangTarget);
-
 /// Finds a particular kind of nominal by looking through typealiases.
 template <typename T>
 T *dynCastIgnoringCompatibilityAlias(Decl *D) {
@@ -2980,71 +2969,6 @@ public:
 /// Determines whether the given swift_attr attribute describes the main
 /// actor.
 bool isMainActorAttr(const clang::SwiftAttrAttr *swiftAttr);
-
-/// Determines whether the given swift_attr controls mutability
-bool isMutabilityAttr(const clang::SwiftAttrAttr *swiftAttr);
-
-/// Apply an attribute to a function type.
-static inline Type applyToFunctionType(
-    Type type, llvm::function_ref<ASTExtInfo(ASTExtInfo)> transform) {
-  // Recurse into optional types.
-  if (Type objectType = type->getOptionalObjectType()) {
-    return OptionalType::get(applyToFunctionType(objectType, transform));
-  }
-
-  // Apply transform to function types.
-  if (auto funcType = type->getAs<FunctionType>()) {
-    auto newExtInfo = transform(funcType->getExtInfo());
-    if (!newExtInfo.isEqualTo(funcType->getExtInfo(), /*useClangTypes=*/true))
-      return FunctionType::get(funcType->getParams(), /* yields */ {},
-                               funcType->getResult(), newExtInfo);
-  }
-
-  return type;
-}
-
-inline std::optional<const clang::EnumDecl *>
-findAnonymousEnumForTypedef(ClangImporter::Implementation &Impl,
-                            const clang::TypedefType *typedefType) {
-  auto *typedefDecl = typedefType->getDecl();
-  auto *lookupTable = Impl.findLookupTable(typedefDecl->getOwningModule());
-
-  auto foundDecls = lookupTable->lookup(
-      SerializedSwiftName(typedefDecl->getName()), EffectiveClangContext());
-
-  auto found =
-      llvm::find_if(foundDecls, [](SwiftLookupTable::SingleEntry decl) {
-        return isa<clang::NamedDecl *>(decl) &&
-               isa<clang::EnumDecl>(cast<clang::NamedDecl *>(decl));
-      });
-
-  if (found != foundDecls.end()) {
-    return cast<clang::EnumDecl>(cast<clang::NamedDecl *>(*found));
-  }
-
-  // If a swift_private attribute has been attached to the enum, its name will
-  // be prefixed with two underscores
-  llvm::SmallString<32> swiftPrivateName;
-  swiftPrivateName += "__";
-  swiftPrivateName += typedefDecl->getName();
-  foundDecls = lookupTable->lookup(
-      SerializedSwiftName(Impl.SwiftContext.getIdentifier(swiftPrivateName)),
-      EffectiveClangContext());
-
-  auto swiftPrivateFound =
-      llvm::find_if(foundDecls, [](SwiftLookupTable::SingleEntry decl) {
-        return isa<clang::NamedDecl *>(decl) &&
-               isa<clang::EnumDecl>(cast<clang::NamedDecl *>(decl)) &&
-               cast<clang::NamedDecl *>(decl)
-                   ->hasAttr<clang::SwiftPrivateAttr>();
-      });
-
-  if (swiftPrivateFound != foundDecls.end()) {
-    return cast<clang::EnumDecl>(cast<clang::NamedDecl *>(*swiftPrivateFound));
-  }
-
-  return std::nullopt;
-}
 
 /// Construct the imported Swift name for an imported Clang operator kind,
 /// e.g., \c "__operatorPlus" for Clang::OO_Plus.
@@ -3255,22 +3179,6 @@ enum class RedundantStableView : unsigned {
 /// the annotation may have an effect for other template arguments.
 std::optional<RedundantStableView>
 getRedundantStableView(const clang::FunctionDecl *decl, ASTContext &ctx);
-
-inline clang::QualType desugarIfBoundsAttributed(clang::QualType type) {
-  if (auto BAT = dyn_cast<clang::BoundsAttributedType>(type))
-    return BAT->desugar();
-  if (auto VT = dyn_cast<clang::ValueTerminatedType>(type))
-    return VT->desugar();
-  if (auto AT = dyn_cast<clang::AttributedType>(type))
-    switch (AT->getAttrKind()) {
-      case clang::attr::PtrUnsafeIndexable:
-      case clang::attr::PtrSingle:
-        return AT->desugar();
-      default:
-        break;
-    }
-  return type;
-}
 
 /// Whether \p type is a `__single` pointer, i.e. one that is either null or
 /// points to a single element. `__terminated_by` and `__counted_by` pointers

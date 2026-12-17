@@ -43,6 +43,8 @@
 using namespace swift;
 using namespace swift::importer;
 
+namespace {
+
 /// Known C++ stdlib types, for which we can assume conformance to the standard
 /// (e.g., std::map has template parameters for key and value types, and has
 /// members like key_type, size_type, and operator[]).
@@ -59,6 +61,8 @@ enum class CxxStdType {
   vector,
   span,
 };
+
+} // end anonymous namespace
 
 static CxxStdType identifyCxxStdTypeByName(StringRef name) {
 #define CaseStd(name) Case(#name, CxxStdType::name)
