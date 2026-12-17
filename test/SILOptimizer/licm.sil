@@ -3082,6 +3082,32 @@ bb3:
   return %3
 }
 
+// The hoisted ref_element_addr must stay above the speculatively hoisted store which uses it.
+
+// CHECK-LABEL:   sil [ossa] @hoist_dominating_store_to_ref_element_addr :
+// CHECK:         {{^}}bb0([[C:%[0-9]+]] : @guaranteed $RefElemClass, [[V:%[0-9]+]] : $Int32):
+// CHECK-NEXT:      [[A:%[0-9]+]] = ref_element_addr [[C]] : $RefElemClass, #RefElemClass.x
+// CHECK-NEXT:      store [[V]] to [trivial] [[A]]
+// CHECK-NEXT:      br bb1
+// CHECK-NOT:       store
+// CHECK:         } // end sil function 'hoist_dominating_store_to_ref_element_addr'
+sil [ossa] @hoist_dominating_store_to_ref_element_addr : $@convention(thin) (@guaranteed RefElemClass, Int32) -> () {
+bb0(%0 : @guaranteed $RefElemClass, %1 : $Int32):
+  br bb1
+
+bb1:
+  %2 = ref_element_addr %0, #RefElemClass.x
+  store %1 to [trivial] %2
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb1
+
+bb3:
+  %r = tuple ()
+  return %r : $()
+}
+
 
 // CHECK-LABEL:   sil [ossa] @dont_hoist_multi_store
 // CHECK:         {{^}}bb0

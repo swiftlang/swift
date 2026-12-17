@@ -123,8 +123,6 @@ private func analyzeLoopAndSplitLoads(loop: Loop, _ context: FunctionPassContext
 
   collectProjectableAccessPathsAndSplitLoads(in: loop, &analyzedInstructions, &movableInstructions, context)
 
-  collectSpeculativelyMovableInstructions(in: loop, analyzedInstructions, &movableInstructions, context)
-
   collectMovableInstructions(in: loop, analyzedInstructions, &movableInstructions, context)
     
   return movableInstructions
@@ -200,60 +198,55 @@ private func collectProjectableAccessPathsAndSplitLoads(
   }
 }
 
-/// Collect movable instructions, even if they are not executed in every loop iteration.
-private func collectSpeculativelyMovableInstructions(in loop: Loop,
-                                                     _ analyzedInstructions: AnalyzedInstructions,
-                                                     _ movableInstructions: inout MovableInstructions,
-                                                     _ context: FunctionPassContext) {
+/// How `optimizeLoop` moves an instruction out of the loop.
+private enum Movement {
+  /// By `speculativelyHoistInstructions`, before `hoistAndSinkLoadsAndStores`.
+  case hoistBeforePromotion
 
-  var storeCounter = 0
+  /// By `speculativelyHoistInstructions`, after `allocation`, the stack allocation in the loop which the store
+  /// initializes.
+  case hoistStoreBeforePromotion(allocation: AllocStackInst?)
 
-  for bb in loop.loopBlocks {
-    for inst in bb.instructions {
-      switch inst {
-      case is LoadInst, is LoadBorrowInst:
-        movableInstructions.loadsAndStores.append(inst)
-      case let storeInst as StoreInst:
-        // Avoid quadratic complexity in corner cases. Usually, this limit will not be exceeded.
-        if storeCounter * analyzedInstructions.loopSideEffects.count < 8000 {
-          storeCounter += 1
-          // `hoistAndSinkLoadsAndStores` would erase a store after `speculativelyHoistInstructions` hoisted it.
-          if collectSpeculativelyHoistableStoreInstruction(in: loop, storeInst: storeInst, analyzedInstructions, &movableInstructions, context) {
-            break
-          }
-        }
-        movableInstructions.loadsAndStores.append(inst)
+  /// By `hoistAndSinkLoadsAndStores`.
+  case loadStorePromotion
 
-      case let refElementAddrInst as RefElementAddrInst:
-        movableInstructions.speculativelyHoistable.append(refElementAddrInst)
-      default:
-        break
-      }
-    }
-  }
+  /// By `hoistInstructions`.
+  case hoist
+
+  /// By `hoistWithSinkScopedInstructions`.
+  case hoistScope(ScopedInstruction)
+
+  /// By `hoistStackAllocations`.
+  case hoistStackAllocation(AllocStackInst)
+
+  case stay
 }
 
-/// Collect a `store` instruction as speculatively hoistable if appropriate. If
-/// its destination is (part of) a stack allocation inside the loop, also
-/// potentially hoist that. Returns true if the store is collected.
-private func collectSpeculativelyHoistableStoreInstruction(
+private enum BlockExecution {
+  /// The block dominates all exiting and latch blocks.
+  case everyIteration
+  case conditionally
+}
+
+/// Returns how `storeInst` is hoisted speculatively, or `nil` if it can't be.
+private func speculativeMovement(
+  of storeInst: StoreInst,
+  executed: BlockExecution,
   in loop: Loop,
-  storeInst: StoreInst,
   _ analyzedInstructions: AnalyzedInstructions,
-  _ movableInstructions: inout MovableInstructions,
   _ context: FunctionPassContext
-) -> Bool {
+) -> Movement? {
 
   // Only attempt to hoist trivial stores for now. Hoisting an init or assign
   // store could have visible side effects depending on the type's inits and
   // deinit.
   if storeInst.storeOwnership != .trivial {
-    return false
+    return nil
   }
 
   // If the stored value is produced inside the loop, we cannot hoist the store.
   if loop.contains(block: storeInst.source.parentBlock) {
-    return false
+    return nil
   }
 
   let accessPath = storeInst.destination.accessPath
@@ -267,13 +260,13 @@ private func collectSpeculativelyHoistableStoreInstruction(
   guard let baseAddress = accessPath.base.address
   else {
     log("Access base is unknown. Cannot hoist.")
-    return false
+    return nil
   }
 
   guard baseAddress.type.isTrivial(in: storeInst.parentFunction)
   else {
     log("Access base is non-trivial. Cannot hoist.\n\(baseAddress).")
-    return false
+    return nil
   }
 
   if !storesUniqueReadableValue(
@@ -281,7 +274,7 @@ private func collectSpeculativelyHoistableStoreInstruction(
     accessPath: accessPath, storeInst: storeInst, context)
   {
     log("Found an instruction with a read or write effect that prevents store hoisting.")
-    return false
+    return nil
   }
 
   // We can only hoist the store if doing so would have no observable effects on
@@ -318,22 +311,19 @@ private func collectSpeculativelyHoistableStoreInstruction(
     // if the store writes directly to the alloc_stack.
     if storeInst.destination != allocStackInst {
       log("Store destination is not the alloc_stack. Cannot hoist.\n\(storeInst.destination)")
-      return false
+      return nil
     }
     log("Hoisting alloc_stack and store.")
-    movableInstructions.speculativelyHoistable.append(allocStackInst)
-    movableInstructions.speculativelyHoistable.append(storeInst)
-    return true
+    return .hoistStoreBeforePromotion(allocation: allocStackInst)
   }
 
-  if !analyzedInstructions.dominatingBlocks.contains(storeInst.parentBlock) {
+  if executed != .everyIteration {
     log("Store writes to an address outside the loop. Not safe to hoist speculatively.")
-    return false
+    return nil
   }
 
   log("Store dominates all loop exits and latches. Safe to hoist.")
-  movableInstructions.speculativelyHoistable.append(storeInst)
-  return true
+  return .hoistStoreBeforePromotion(allocation: nil)
 }
 
 
@@ -404,91 +394,164 @@ private func storesUniqueReadableValue(
   return true
 }
 
-/// Collect movable instructions. Only includes instructions which are executed in every loop iteration.
+/// Avoid quadratic complexity in corner cases. Usually, these limits will not be exceeded.
+private struct ClassificationLimits {
+  var stores = 0
+  var loads = 0
+  var readOnlyApplies = 0
+
+  func reachedStoreLimit(_ analyzedInstructions: AnalyzedInstructions) -> Bool {
+    return stores * analyzedInstructions.loopSideEffects.count >= 8000
+  }
+
+  func reachedLoadLimit(_ analyzedInstructions: AnalyzedInstructions) -> Bool {
+    return loads * analyzedInstructions.loopSideEffects.count >= 8000
+  }
+
+  func reachedReadOnlyApplyLimit(_ analyzedInstructions: AnalyzedInstructions) -> Bool {
+    return readOnlyApplies * analyzedInstructions.loopSideEffects.count >= 8000
+  }
+}
+
+/// Collect each instruction which can be moved out of the loop into the list of the step which moves it.
 private func collectMovableInstructions(
   in loop: Loop,
   _ analyzedInstructions: AnalyzedInstructions,
   _ movableInstructions: inout MovableInstructions,
   _ context: FunctionPassContext
 ) {
-  var loadInstCounter = 0
-  var readOnlyApplyCounter = 0
+  var limits = ClassificationLimits()
+  var allocationsHoistedWithStores = InstructionSet(context)
+  defer { allocationsHoistedWithStores.deinitialize() }
+
   for bb in loop.loopBlocks {
-    // Skip blocks which are not executed in every loop iteration
-    guard analyzedInstructions.dominatingBlocks.contains(bb) else {
-      continue
-    }
-
+    let executed: BlockExecution = analyzedInstructions.dominatingBlocks.contains(bb) ? .everyIteration : .conditionally
     for inst in bb.instructions {
-      switch inst {
-      case let loadInst as LoadInst:
-        // Avoid quadratic complexity in corner cases. Usually, this limit will not be exceeded.
-        if loadInstCounter * analyzedInstructions.loopSideEffects.count < 8000,
-           !analyzedInstructions.sideEffectsMayWrite(to: loadInst.address, context.aliasAnalysis),
-
-           // Usually `load [take]` is not hoisted anyway, because there must be another instruction in the
-           // loop which re-initializes the loaded memory location.
-           // However, this is not necessarily true for alloc_stack locations with dynamic lifetime, e.g. a
-           // pack-loop which is specialized for a single pack element (at runtime the loop is only executed once).
-           loadInst.loadOwnership != .take
-        {
-          movableInstructions.hoistUp.append(loadInst)
+      switch movement(of: inst, executed: executed, in: loop, analyzedInstructions,
+                      movableInstructions.loadAndStoreAccessPaths, &limits, context) {
+      case .hoistBeforePromotion:
+        movableInstructions.speculativelyHoistable.append(inst)
+      case .hoistStoreBeforePromotion(let allocation):
+        if let allocation {
+          movableInstructions.speculativelyHoistable.append(allocation)
+          allocationsHoistedWithStores.insert(allocation)
         }
-        
-        loadInstCounter += 1
-      case is UncheckedOwnershipConversionInst:
-        break // TODO: Add support
-      case is StoreInst:
-          // Stores are moved out of the loop in `hoistAndSinkLoadsAndStores` and `speculativelyHoistInstructions`.
-          break
-      case let condFailInst as CondFailInst:
-        // We can (and must) hoist cond_fail instructions if the operand is
-        // invariant. We must hoist them so that we preserve memory safety. A
-        // cond_fail that would have protected (executed before) a memory access
-        // must - after hoisting - also be executed before said access.
-        movableInstructions.hoistUp.append(condFailInst)
-      case let beginAccessInst as BeginAccessInst:
-        if beginAccessInst.canScopedInstructionBeHoisted(outOf: loop, analyzedInstructions: analyzedInstructions, context) {
-          movableInstructions.scopedInsts.append(beginAccessInst)
-        }
-      case let beginBorrowInst as BeginBorrowInstruction:
-        if !beginBorrowInst.isLexical && beginBorrowInst.canScopedInstructionBeHoisted(outOf: loop, analyzedInstructions: analyzedInstructions, context) {
-          movableInstructions.scopedInsts.append(beginBorrowInst)
-        }
-      case let allocStackInst as AllocStackInst:
-        // An allocation in a loop never carries a value into the next iteration. Hoisting it only pays off by keeping
-        // it alive over the uses of a copy's destination, which lets TempRValueElimination remove the copy.
-        if analyzedInstructions.copiedStackAllocations.contains(allocStackInst) {
-          movableInstructions.stackAllocations.append(allocStackInst)
-        } else {
-          log("Not hoisting stack allocation \(allocStackInst)")
-        }
-      case let fullApplySite as FullApplySite:
-        // Avoid quadratic complexity in corner cases. Usually, this limit will not be exceeded.
-        if readOnlyApplyCounter * analyzedInstructions.loopSideEffects.count < 8000,
-           fullApplySite.isSafeReadOnlyApply(for: analyzedInstructions.loopSideEffects, in: loop, context)
-        {
-          if let beginApplyInst = fullApplySite as? BeginApplyInst {
-            movableInstructions.scopedInsts.append(beginApplyInst)
-          } else {
-            movableInstructions.hoistUp.append(fullApplySite)
-          }
-          readOnlyApplyCounter += 1
-        } else if let callee = fullApplySite.referencedFunction,
-                  callee.isGlobalInitFunction,
-                  !fullApplySite.globalInitMayConflictWith(analyzedInstructions.loopSideEffects, context) {
-          movableInstructions.hoistUp.append(fullApplySite)
-        }
-      case let builtin as BuiltinInst where builtin.id == .Once || builtin.id == .OnceWithContext:
-        if !builtin.globalInitMayConflictWith(analyzedInstructions.loopSideEffects, context) {
-          movableInstructions.hoistUp.append(builtin)
-        }
-      default:
-        if inst.canBeHoisted(outOf: loop, context) {
-          movableInstructions.hoistUp.append(inst)
-        }
+        movableInstructions.speculativelyHoistable.append(inst)
+      case .loadStorePromotion:
+        movableInstructions.loadsAndStores.append(inst)
+      case .hoist:
+        movableInstructions.hoistUp.append(inst)
+      case .hoistScope(let scopedInst):
+        movableInstructions.scopedInsts.append(scopedInst)
+      case .hoistStackAllocation(let allocStackInst):
+        movableInstructions.stackAllocations.append(allocStackInst)
+      case .stay:
+        break
       }
     }
+  }
+  movableInstructions.stackAllocations.removeAll { allocationsHoistedWithStores.contains($0) }
+}
+
+private func movement(
+  of inst: Instruction,
+  executed: BlockExecution,
+  in loop: Loop,
+  _ analyzedInstructions: AnalyzedInstructions,
+  _ loadAndStoreAccessPaths: [AccessPath],
+  _ limits: inout ClassificationLimits,
+  _ context: FunctionPassContext
+) -> Movement {
+  // Moved out of any loop block.
+  switch inst {
+  case is RefElementAddrInst:
+    return .hoistBeforePromotion
+  case let storeInst as StoreInst:
+    if !limits.reachedStoreLimit(analyzedInstructions) {
+      limits.stores += 1
+      if let movement = speculativeMovement(of: storeInst, executed: executed, in: loop, analyzedInstructions,
+                                            context) {
+        return movement
+      }
+    }
+    return loadAndStoreAccessPaths.contains(where: { storeInst.storesTo($0) }) ? .loadStorePromotion : .stay
+  case let loadInst as LoadInst where loadAndStoreAccessPaths.contains(where: { loadInst.loadsFrom($0) }):
+    return .loadStorePromotion
+  case let loadBorrowInst as LoadBorrowInst
+         where loadAndStoreAccessPaths.contains(where: {
+           $0.getProjection(to: loadBorrowInst.address.accessPath) != nil
+         }):
+    return .loadStorePromotion
+  default:
+    break
+  }
+
+  guard executed == .everyIteration else {
+    return .stay
+  }
+
+  switch inst {
+  case let loadInst as LoadInst:
+    if !limits.reachedLoadLimit(analyzedInstructions) {
+      limits.loads += 1
+      if !analyzedInstructions.sideEffectsMayWrite(to: loadInst.address, context.aliasAnalysis),
+        // Usually `load [take]` is not hoisted anyway, because there must be another instruction in the
+        // loop which re-initializes the loaded memory location.
+        // However, this is not necessarily true for alloc_stack locations with dynamic lifetime, e.g. a
+        // pack-loop which is specialized for a single pack element (at runtime the loop is only executed once).
+        loadInst.loadOwnership != .take
+      {
+        return .hoist
+      }
+    }
+
+    return .stay
+  case is UncheckedOwnershipConversionInst:
+    return .stay // TODO: Add support
+  case is CondFailInst:
+    // We can (and must) hoist cond_fail instructions if the operand is
+    // invariant. We must hoist them so that we preserve memory safety. A
+    // cond_fail that would have protected (executed before) a memory access
+    // must - after hoisting - also be executed before said access.
+    return .hoist
+  case let beginAccessInst as BeginAccessInst:
+    if beginAccessInst.canScopedInstructionBeHoisted(outOf: loop, analyzedInstructions: analyzedInstructions, context) {
+      return .hoistScope(beginAccessInst)
+    }
+    return .stay
+  case let beginBorrowInst as BeginBorrowInstruction:
+    if !beginBorrowInst.isLexical && beginBorrowInst.canScopedInstructionBeHoisted(outOf: loop, analyzedInstructions: analyzedInstructions, context) {
+      return .hoistScope(beginBorrowInst)
+    }
+    return .stay
+  case let allocStackInst as AllocStackInst:
+    // An allocation in a loop never carries a value into the next iteration. Hoisting it only pays off by keeping
+    // it alive over the uses of a copy's destination, which lets TempRValueElimination remove the copy.
+    if analyzedInstructions.copiedStackAllocations.contains(allocStackInst) {
+      return .hoistStackAllocation(allocStackInst)
+    }
+    log("Not hoisting stack allocation \(allocStackInst)")
+    return .stay
+  case let fullApplySite as FullApplySite:
+    if !limits.reachedReadOnlyApplyLimit(analyzedInstructions),
+       fullApplySite.isSafeReadOnlyApply(for: analyzedInstructions.loopSideEffects, in: loop, context)
+    {
+      limits.readOnlyApplies += 1
+      if let beginApplyInst = fullApplySite as? BeginApplyInst {
+        return .hoistScope(beginApplyInst)
+      }
+      return .hoist
+    }
+    if let callee = fullApplySite.referencedFunction,
+       callee.isGlobalInitFunction,
+       !fullApplySite.globalInitMayConflictWith(analyzedInstructions.loopSideEffects, context) {
+      return .hoist
+    }
+    return .stay
+  case let builtin as BuiltinInst where builtin.id == .Once || builtin.id == .OnceWithContext:
+    return builtin.globalInitMayConflictWith(analyzedInstructions.loopSideEffects, context) ? .stay : .hoist
+  default:
+    return inst.canBeHoisted(outOf: loop, context) ? .hoist : .stay
   }
 }
 
