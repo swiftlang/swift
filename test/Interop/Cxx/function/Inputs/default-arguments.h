@@ -92,6 +92,9 @@ struct __attribute__((swift_attr("import_reference"),
                       swift_attr("release:immortal")))
 FRTWithVirtualMethodWithDefaultArg {
   virtual int sum(int a, int b = 5) { return a * 100 + b; }
+  virtual int sumOfThree(int a = 1, int b = 2, int c = 3) {
+    return a * 100 + b * 10 + c;
+  }
   virtual int getValue(int a = kVirtualDefaultValue) { return a; }
   virtual const char *getStr(const char *s = nullptr) { return s; }
   int nonVirtualSum(int a, int b = 5) { return a * 100 + b; }
@@ -184,6 +187,15 @@ public:
   static ArgTy &customTy;
   static bool isArgZeroRef(ArgTy &a = customTy) { return a.value == 0; }
 };
+
+struct HasStaticCallOperatorWithDefaultArgs {
+  static int operator()(int a, int b = 2, int c = 3) {
+    return a * 100 + b * 10 + c;
+  }
+};
+
+struct DerivedFromHasStaticCallOperatorWithDefaultArgs
+    : HasStaticCallOperatorWithDefaultArgs {};
 
 struct HasCtorWithDefaultArg {
   int value;
