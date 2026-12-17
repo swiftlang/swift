@@ -8064,20 +8064,80 @@ RValue RValueEmitter::visitNowaitExpr(NowaitExpr *E, SGFContext C) {
     return SGF.B.createEnum(loc, exec, ctx.getOptionalSomeDecl(), executorOptTy);
   };
 
-  // Set 'actorTy's serial executor as the task's initial serial executor.
-  // Only default actors are handled this way; custom executors fall back to
-  // no initial executor (no FIFO, still correct via the operation closure's
-  // own 'await'). Returns whether an executor was derived
-  auto deriveDefaultActorExecutor = [&](ManagedValue actorMV,
-                                        Type actorTy) -> bool {
-    auto *cd = actorTy ? actorTy->getClassDecl() : nullptr;
-    if (!cd || !cd->isDefaultActor(SGF.SGM.SwiftModule,
-                                   SGF.F.getResilienceExpansion()))
-      return false;
-    SILValue someExec = buildSomeDefaultActorExecutor(actorMV, actorTy);
+  // Set the serial executor of 'actorMV', a value of the actor type
+  // 'actorTy', as the task's initial serial executor. The executor of a
+  // default actor is built directly. Any other actor, like an existential or
+  // generic one, or an actor with a custom executor, is asked for its
+  // 'unownedExecutor' by 'extract_executor'
+  auto deriveActorExecutor = [&](ManagedValue actorMV, Type actorTy) {
+    auto *cd = actorTy->getClassDecl();
+    SILValue someExec;
+    if (cd && cd->isDefaultActor(SGF.SGM.SwiftModule,
+                                 SGF.F.getResilienceExpansion())) {
+      someExec = buildSomeDefaultActorExecutor(actorMV, actorTy);
+    } else {
+      SILValue actor = actorMV.borrow(SGF, loc).getValue();
+      SILValue exec = SGF.B.createExtractExecutor(loc, actor);
+      someExec = SGF.B.createEnum(loc, exec, ctx.getOptionalSomeDecl(),
+                                  executorOptTy);
+    }
     initialSerialExecutor =
         ManagedValue::forObjectRValueWithoutOwnership(someExec);
-    return true;
+  };
+
+  // Set the serial executor of the global actor 'globalActor'
+  auto deriveGlobalActorExecutor = [&](Type globalActor) {
+    globalActor = SGF.F.mapTypeIntoEnvironment(globalActor);
+    auto *globalActorDecl = globalActor->getAnyNominal();
+    if (globalActorDecl && globalActorDecl->isMainActor()) {
+      // The main actor is a singleton with a dedicated builtin (it does not
+      // go through the default-actor executor scheme)
+      auto builtinID = ctx.getIdentifier(
+          getBuiltinName(BuiltinValueKind::BuildMainActorExecutorRef));
+      SILValue exec = SGF.B.createBuiltin(
+          loc, builtinID, SILType::getPrimitiveObjectType(ctx.TheExecutorType),
+          SubstitutionMap(), {});
+      SILValue someExec =
+          SGF.B.createEnum(loc, exec, ctx.getOptionalSomeDecl(), executorOptTy);
+      initialSerialExecutor =
+          ManagedValue::forObjectRValueWithoutOwnership(someExec);
+      return;
+    }
+    auto shared =
+        SGF.emitLoadOfGlobalActorShared(loc, globalActor->getCanonicalType());
+    deriveActorExecutor(shared.first, shared.second);
+  };
+
+  // Set the serial executor of the actor which 'actorExpr' evaluates to, if
+  // it is a reference to a variable, usually the capture variable which the
+  // receiver or an argument of the call was evaluated into at the call site.
+  // Other expressions are not evaluated a second time, as they might have
+  // side effects. A distributed actor gets its executor the same way as for
+  // a hop to it: a local one runs the call, a remote one cannot be enqueued
+  // on, just like an 'await' of the same call
+  auto deriveActorExpressionExecutor = [&](Expr *actorExpr) {
+    // Look through the conversions of an argument to the type of an
+    // 'isolated' parameter, like 'any Actor' or 'any DistributedActor'
+    Expr *semantic = actorExpr;
+    while (semantic) {
+      semantic = semantic->getSemanticsProvidingExpr();
+      if (isa<LoadExpr>(semantic) || isa<ErasureExpr>(semantic) ||
+          isa<DerivedToBaseExpr>(semantic) ||
+          isa<ArchetypeToSuperExpr>(semantic))
+        semantic = cast<ImplicitConversionExpr>(semantic)->getSubExpr();
+      else
+        break;
+    }
+    if (!semantic || !isa<DeclRefExpr>(semantic))
+      return;
+    Type actorTy = actorExpr->getType();
+    if (!actorTy)
+      return;
+    actorTy = actorTy->getRValueType();
+    if (!actorTy->isAnyActorType())
+      return;
+    ManagedValue actorMV = SGF.emitRValueAsSingleValue(actorExpr);
+    deriveActorExecutor(actorMV, actorTy);
   };
 
   // FIFO: when we can statically tell the target's serial executor, pass it
@@ -8088,78 +8148,87 @@ RValue RValueEmitter::visitNowaitExpr(NowaitExpr *E, SGFContext C) {
     auto *closure = dyn_cast<ClosureExpr>(operation);
     if (!closure)
       return;
-    if (Expr *body = closure->getSingleExpressionBody()) {
-      if (auto *anyTry = dyn_cast<AnyTryExpr>(body))
-        body = anyTry->getSubExpr();
-      if (auto *call = dyn_cast<ApplyExpr>(body->getSemanticsProvidingExpr())) {
-        bool done = false;
+    Expr *body = closure->getSingleExpressionBody();
+    if (!body)
+      return;
+    if (auto *anyTry = dyn_cast<AnyTryExpr>(body))
+      body = anyTry->getSubExpr();
+    body = body->getSemanticsProvidingExpr();
 
-        // The outer call's getCalledValue() is null for a method call; get
-        // the method from the inner 'self'-apply (the dot-syntax call)
-        ValueDecl *calleeVD =
-            call->getCalledValue(/*skipFunctionConversions=*/true);
-        if (!calleeVD) {
-          if (auto *selfApply = dyn_cast<SelfApplyExpr>(call->getFn()))
-            calleeVD =
-                selfApply->getCalledValue(/*skipFunctionConversions=*/true);
-        }
-        auto *calleeFn = dyn_cast_or_null<AbstractFunctionDecl>(calleeVD);
-        std::optional<ActorIsolation> calleeIsolation;
-        if (calleeFn)
-          calleeIsolation = swift::getActorIsolation(calleeFn);
+    // A call on an existential receiver is made on the opened existential
+    Expr *existentialReceiver = nullptr;
+    if (auto *open = dyn_cast<OpenExistentialExpr>(body)) {
+      existentialReceiver = open->getExistentialValue();
+      body = open->getSubExpr()->getSemanticsProvidingExpr();
+    }
 
-        // (1) actor-instance target: the callee is isolated to its 'self',
-        // and the call's 'self' base is an actor instance referenced without
-        // side effects, usually the capture variable the receiver was
-        // evaluated into at the call site. A 'nonisolated' method of an
-        // actor does not run on the actor, so it has no initial serial
-        // executor. Neither does a distributed actor, which may be remote,
-        // the task hops to it when it starts
-        bool isIsolatedToSelf = calleeIsolation &&
-                                calleeIsolation->isActorInstanceIsolated() &&
-                                calleeIsolation->isActorInstanceForSelfParameter();
-        auto *selfApply = dyn_cast<SelfApplyExpr>(call->getFn());
-        if (selfApply && isIsolatedToSelf) {
-          Expr *selfExpr = selfApply->getBase();
-          Expr *selfSemantic =
-              selfExpr ? selfExpr->getSemanticsProvidingExpr() : nullptr;
-          if (selfSemantic && isa<DeclRefExpr>(selfSemantic)) {
-            Type selfTy = selfExpr->getType();
-            if (auto *nominal = selfTy ? selfTy->getAnyNominal() : nullptr) {
-              if (nominal->isActor() && !nominal->isDistributedActor()) {
-                ManagedValue actorMV = SGF.emitRValueAsSingleValue(selfExpr);
-                done = deriveDefaultActorExecutor(actorMV, selfTy);
-              }
-            }
-          }
-        }
+    auto *call = dyn_cast<ApplyExpr>(body);
+    if (!call)
+      return;
 
-        // (2) global-actor target: the callee is isolated to a global actor;
-        // enqueue on that global actor's shared instance's executor
-        if (!done) {
-          if (calleeIsolation) {
-            auto isolation = *calleeIsolation;
-            if (isolation.isMainActor()) {
-              // The main actor is a singleton with a dedicated builtin (it
-              // does not go through the default-actor executor scheme)
-              auto builtinID = ctx.getIdentifier(
-                  getBuiltinName(BuiltinValueKind::BuildMainActorExecutorRef));
-              SILValue exec = SGF.B.createBuiltin(
-                  loc, builtinID,
-                  SILType::getPrimitiveObjectType(ctx.TheExecutorType),
-                  SubstitutionMap(), {});
-              SILValue someExec = SGF.B.createEnum(
-                  loc, exec, ctx.getOptionalSomeDecl(), executorOptTy);
-              initialSerialExecutor =
-                  ManagedValue::forObjectRValueWithoutOwnership(someExec);
-            } else if (isolation.isGlobalActor()) {
-              Type gaTy =
-                  SGF.F.mapTypeIntoEnvironment(isolation.getGlobalActor());
-              auto shared = SGF.emitLoadOfGlobalActorShared(
-                  loc, gaTy->getCanonicalType());
-              deriveDefaultActorExecutor(shared.first, shared.second);
-            }
-          }
+    // A method call's receiver is the base of the inner 'self'-apply (the
+    // dot-syntax call). The method reference may be converted, like in the
+    // lowering of the 'nowait' in CSApply, which finds the receiver the same way
+    Expr *fn = call->getFn();
+    while (auto *conversion = dyn_cast<ImplicitConversionExpr>(fn))
+      fn = conversion->getSubExpr();
+    auto *selfApply = dyn_cast<SelfApplyExpr>(fn);
+    ValueDecl *calleeVD = call->getCalledValue(/*skipFunctionConversions=*/true);
+    if (!calleeVD && selfApply)
+      calleeVD = selfApply->getCalledValue(/*skipFunctionConversions=*/true);
+
+    if (auto *calleeFn = dyn_cast_or_null<AbstractFunctionDecl>(calleeVD)) {
+      // A distributed function may be called on a remote actor, which only
+      // its distributed thunk can make the call to
+      if (calleeFn->isDistributed())
+        return;
+
+      ActorIsolation isolation = swift::getActorIsolation(calleeFn);
+
+      // (1) actor-instance target: the callee is isolated to its 'self', the
+      // actor which the call is made on. A 'nonisolated' method of an actor
+      // does not run on the actor, so it has no initial serial executor
+      if (isolation.isActorInstanceIsolated() &&
+          isolation.isActorInstanceForSelfParameter()) {
+        if (selfApply)
+          deriveActorExpressionExecutor(
+              existentialReceiver ? existentialReceiver : selfApply->getBase());
+        return;
+      }
+
+      // (2) the callee is isolated to the actor passed to its 'isolated'
+      // parameter
+      if (isolation.isActorInstanceIsolated() &&
+          !isolation.isActorInstanceForCapture()) {
+        unsigned index = isolation.getActorInstanceParameterIndex();
+        if (index < call->getArgs()->size())
+          deriveActorExpressionExecutor(call->getArgs()->getExpr(index));
+        return;
+      }
+
+      // (3) global-actor target: the callee is isolated to a global actor
+      if (isolation.isGlobalActor())
+        deriveGlobalActorExecutor(isolation.getGlobalActor());
+      return;
+    }
+
+    // (4) a function value whose type is isolated to a global actor, or to
+    // the actor passed to its 'isolated' parameter
+    Type fnTy = call->getFn()->getType();
+    auto *anyFnTy = fnTy ? fnTy->getAs<AnyFunctionType>() : nullptr;
+    if (!anyFnTy)
+      return;
+    FunctionTypeIsolation fnIsolation = anyFnTy->getIsolation();
+    if (fnIsolation.isGlobalActor()) {
+      deriveGlobalActorExecutor(fnIsolation.getGlobalActorType());
+      return;
+    }
+    if (fnIsolation.isParameter()) {
+      auto params = anyFnTy->getParams();
+      for (unsigned index : indices(params)) {
+        if (params[index].isIsolated() && index < call->getArgs()->size()) {
+          deriveActorExpressionExecutor(call->getArgs()->getExpr(index));
+          return;
         }
       }
     }

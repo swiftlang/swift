@@ -49,6 +49,24 @@ func isolatedParameter(_ c: isolated Collector, _ line: String) {
   c.add(line)
 }
 
+// Runs its jobs on the thread which enqueues them
+final class InlineTaskExecutor: TaskExecutor {
+  func enqueue(_ job: consuming ExecutorJob) {
+    job.runSynchronously(on: asUnownedTaskExecutor())
+  }
+}
+
+// Records whether its methods run in a task with a task executor preference
+actor PreferenceProbe {
+  var hasPreference: [Bool] = []
+  func record() {
+    hasPreference.append(
+        withUnsafeCurrentTask { $0?.unownedTaskExecutor != nil } ?? false)
+  }
+  func recordAsync() async { record() }
+  func all() -> [Bool] { hasPreference }
+}
+
 // Polls until 'done' returns true, and fails instead of hanging forever if the
 // fire-and-forget calls never run
 func waitUntil(_ done: () async -> Bool) async {
@@ -98,5 +116,18 @@ func waitUntil(_ done: () async -> Bool) async {
     // CHECK: [swift] isolatedParameter(isolated parameter)
     print("[swift] \(await collector.all())")
     // CHECK: [swift] ["mainActorFunction 7", "isolated parameter"]
+
+    // The task of a 'nowait' does not inherit the task executor preference of
+    // the caller, just like an unstructured 'Task'
+    let probe = PreferenceProbe()
+    let executor = InlineTaskExecutor()
+    await withTaskExecutorPreference(executor) {
+      await probe.record()
+      nowait probe.record()
+      nowait probe.recordAsync()
+    }
+    await waitUntil { await probe.all().count == 3 }
+    print("[swift] task executor preference: \(await probe.all())")
+    // CHECK: [swift] task executor preference: [true, false, false]
   }
 }

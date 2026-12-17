@@ -72,6 +72,8 @@ func argument(_ value: Int) -> Int {
   return value
 }
 
+@MainActor var handlerRan = false
+
 @main struct Main {
   static func main() async {
     let logger = Logger()
@@ -97,6 +99,7 @@ func argument(_ value: Int) -> Int {
     // A function value is read at the call site
     var handler: @MainActor (Int) -> Void = { value in
       print("first handler \(value)")
+      handlerRan = true
     }
     nowait handler(argument(3))
     handler = { value in print("second handler \(value)") }
@@ -140,6 +143,14 @@ func argument(_ value: Int) -> Int {
       attempts += 1
     }
     print("logged \(logged.sorted())")
+
+    // The handler is enqueued on the main actor, which this function is
+    // isolated to, so it only runs once this function yields the main actor
+    attempts = 0
+    while !handlerRan && attempts < 10_000 {
+      await Task.yield()
+      attempts += 1
+    }
     // CHECK-DAG: first handler 3
     // CHECK-DAG: logged [1, 4, 5, 6, 7]
   }

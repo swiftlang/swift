@@ -15,6 +15,20 @@ actor Worker {
 
 @MainActor func mainActorFunction() {}
 func isolatedParameter(_ w: isolated Worker) {}
+func isolatedParameterAsync(_ w: isolated Worker) async {}
+
+protocol Workable: Actor {
+  func workAsync() async
+}
+
+// An actor with a custom executor: it runs on the executor of another actor
+actor CustomExecutorWorker {
+  let host = Worker()
+  nonisolated var unownedExecutor: UnownedSerialExecutor {
+    host.unownedExecutor
+  }
+  func workAsync() async {}
+}
 
 // A synchronous method which is isolated to the actor is enqueued on the
 // actor, in a task whose operation is synchronous
@@ -47,11 +61,71 @@ func nowaitMainActor() {
 }
 
 // A function isolated to an actor through an 'isolated' parameter runs in a
-// task
+// task, which starts on the actor passed to the parameter
 // CHECK-LABEL: sil hidden [ossa] @$s4main23nowaitIsolatedParameteryyAA6WorkerCF :
-// CHECK: builtin "createAsyncTask"
+// CHECK: [[EXEC:%.*]] = builtin "buildDefaultActorExecutorRef"<Worker>
+// CHECK: [[SOME_EXEC:%.*]] = enum $Optional<Builtin.Executor>, #Optional.some!enumelt, [[EXEC]] : $Builtin.Executor
+// CHECK: builtin "createAsyncTask"({{.*}} : $Int, [[SOME_EXEC]] : $Optional<Builtin.Executor>,
 // CHECK: } // end sil function '$s4main23nowaitIsolatedParameteryyAA6WorkerCF'
 func nowaitIsolatedParameter(_ w: Worker) {
   nowait isolatedParameter(w)
+}
+
+// CHECK-LABEL: sil hidden [ossa] @$s4main28nowaitIsolatedParameterAsyncyyAA6WorkerCF :
+// CHECK: [[EXEC:%.*]] = builtin "buildDefaultActorExecutorRef"<Worker>
+// CHECK: [[SOME_EXEC:%.*]] = enum $Optional<Builtin.Executor>, #Optional.some!enumelt, [[EXEC]] : $Builtin.Executor
+// CHECK: builtin "createAsyncTask"({{.*}} : $Int, [[SOME_EXEC]] : $Optional<Builtin.Executor>,
+// CHECK: } // end sil function '$s4main28nowaitIsolatedParameterAsyncyyAA6WorkerCF'
+func nowaitIsolatedParameterAsync(_ w: Worker) {
+  nowait isolatedParameterAsync(w)
+}
+
+// An existential actor, and an actor with a custom executor, are asked for
+// their executor
+// CHECK-LABEL: sil hidden [ossa] @$s4main17nowaitExistentialyyAA8Workable_pF :
+// CHECK: [[EXEC:%.*]] = extract_executor {{%.*}} : $any Workable
+// CHECK: [[SOME_EXEC:%.*]] = enum $Optional<Builtin.Executor>, #Optional.some!enumelt, [[EXEC]] : $Builtin.Executor
+// CHECK: builtin "createAsyncTask"({{.*}} : $Int, [[SOME_EXEC]] : $Optional<Builtin.Executor>,
+// CHECK: } // end sil function '$s4main17nowaitExistentialyyAA8Workable_pF'
+func nowaitExistential(_ w: any Workable) {
+  nowait w.workAsync()
+}
+
+// CHECK-LABEL: sil hidden [ossa] @$s4main20nowaitCustomExecutoryyAA0cD6WorkerCF :
+// CHECK: [[EXEC:%.*]] = extract_executor {{%.*}} : $CustomExecutorWorker
+// CHECK: [[SOME_EXEC:%.*]] = enum $Optional<Builtin.Executor>, #Optional.some!enumelt, [[EXEC]] : $Builtin.Executor
+// CHECK: builtin "createAsyncTask"({{.*}} : $Int, [[SOME_EXEC]] : $Optional<Builtin.Executor>,
+// CHECK: } // end sil function '$s4main20nowaitCustomExecutoryyAA0cD6WorkerCF'
+func nowaitCustomExecutor(_ w: CustomExecutorWorker) {
+  nowait w.workAsync()
+}
+
+// The operation closure is not isolated, and does not hop off the callee's
+// executor, which the task starts on, before it makes the call
+// CHECK-LABEL: sil private [closure] [ossa] @$s4main20nowaitCustomExecutoryyAA0cD6WorkerCFyyYaKXOfU_ :
+// CHECK-NOT: hop_to_executor
+// CHECK: apply {{%.*}}({{%.*}}) : $@convention(method) @async (@sil_isolated @guaranteed CustomExecutorWorker) -> ()
+// CHECK-NOT: hop_to_executor
+// CHECK: } // end sil function '$s4main20nowaitCustomExecutoryyAA0cD6WorkerCFyyYaKXOfU_'
+
+// A function value isolated to a global actor, or through an 'isolated'
+// parameter
+// CHECK-LABEL: sil hidden [ossa] @$s4main20nowaitMainActorValueyyyyScMYccF :
+// CHECK: [[EXEC:%.*]] = builtin "buildMainActorExecutorRef"()
+// CHECK: [[SOME_EXEC:%.*]] = enum $Optional<Builtin.Executor>, #Optional.some!enumelt, [[EXEC]] : $Builtin.Executor
+// CHECK: builtin "createAsyncTask"({{.*}} : $Int, [[SOME_EXEC]] : $Optional<Builtin.Executor>,
+// CHECK: } // end sil function '$s4main20nowaitMainActorValueyyyyScMYccF'
+func nowaitMainActorValue(_ f: @escaping @MainActor () -> Void) {
+  nowait f()
+}
+
+// CHECK-LABEL: sil hidden [ossa] @$s4main28nowaitIsolatedParameterValueyyyAA6WorkerCYic_ADtF :
+// CHECK: [[EXEC:%.*]] = builtin "buildDefaultActorExecutorRef"<Worker>
+// CHECK: [[SOME_EXEC:%.*]] = enum $Optional<Builtin.Executor>, #Optional.some!enumelt, [[EXEC]] : $Builtin.Executor
+// CHECK: builtin "createAsyncTask"({{.*}} : $Int, [[SOME_EXEC]] : $Optional<Builtin.Executor>,
+// CHECK: } // end sil function '$s4main28nowaitIsolatedParameterValueyyyAA6WorkerCYic_ADtF'
+func nowaitIsolatedParameterValue(_ f: @escaping (isolated Worker) -> Void,
+                                _ w: Worker) {
+  nowait f(w)
 }
 
