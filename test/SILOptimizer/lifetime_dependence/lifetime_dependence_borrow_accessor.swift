@@ -436,6 +436,48 @@ struct ElementSpan<Element: ~Copyable>: ~Copyable, ~Escapable {
 
 extension ElementSpan: ElementContainer where Element: ~Copyable {}
 
+// MARK: - @_dereferencing
+
+// A value borrowed from the result of a @_dereferencing accessor inherits the dependence of the accessor's 'self'.
+
+// SILGen borrows a noncopyable referent in place, so the span inherits the dependence of 'ref'.
+struct NCItems: ~Copyable {
+  var items: [Int]
+
+  var span: Span<Int> {
+    @_lifetime(borrow self)
+    get { items.span }
+  }
+
+  @_lifetime(borrow self)
+  func itemsSpan() -> Span<Int> { items.span }
+}
+
+struct PointerRef<T: ~Copyable>: ~Escapable {
+  let pointer: UnsafePointer<T>
+
+  @_lifetime(borrow owner)
+  init(unsafeAddress pointer: UnsafePointer<T>, borrowing owner: borrowing T) {
+    unsafe self.pointer = pointer
+  }
+
+  var value: T {
+    @_dereferencing
+    borrow { unsafe pointer.pointee }
+  }
+}
+
+@_lifetime(copy ref)
+func noncopyableReferent(_ ref: PointerRef<NCItems>) -> Span<Int> {
+  ref.value.span
+}
+
+// SILGen borrows a noncopyable method 'self' with a load [copy], which the move-only checker rewrites to a borrow.
+@_lifetime(copy ref)
+func noncopyableReferentMethod(_ ref: PointerRef<NCItems>) -> Span<Int> {
+  ref.value.itemsSpan()
+}
+
 // MARK: - Rejected
 
 // The base is a local: the accessor's result is only valid while that local is,
@@ -481,6 +523,19 @@ func escapingAccessorAddressResultOfLocal<T: ~Escapable>(
   let local = x // expected-error {{lifetime-dependent variable 'local' escapes its scope}}
   return local.inner // expected-note {{this use causes the lifetime-dependent value to escape}}
 }
+
+// A value borrowed through PointerRef.value depends on 'ref', not 'other'.
+@_lifetime(borrow other)
+func noncopyableReferentWrongDependence(_ ref: PointerRef<NCItems>, _ other: borrowing [Int]) -> Span<Int> {
+  // expected-note @-1 {{it depends on the lifetime of argument 'ref'}}
+  ref.value.span // expected-error {{lifetime-dependent value escapes its scope}}
+} // expected-note {{this use causes the lifetime-dependent value to escape}}
+
+@_lifetime(borrow other)
+func noncopyableReferentMethodWrongDependence(_ ref: PointerRef<NCItems>, _ other: borrowing [Int]) -> Span<Int> {
+  // expected-note @-1 {{it depends on the lifetime of argument 'ref'}}
+  ref.value.itemsSpan() // expected-error {{lifetime-dependent value escapes its scope}}
+} // expected-note {{this use causes the lifetime-dependent value to escape}}
 
 struct Composite: ~Copyable {
   var items: UniqueArray<UniqueArray<Int>>

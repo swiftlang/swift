@@ -287,6 +287,96 @@ private func guaranteedResultBase(of value: Value) -> Value? {
   return guaranteedReferenceRoot(of: selfArgument) ?? selfArgument
 }
 
+/// A use-def walk that returns the [dereferencing] borrow accessor that `value` is derived from, or nil. The accessor
+/// is a "dereference" of 'self', meaning that the borrowed return `value` depends on the lifetime that the ~Escapable
+/// 'self' depends on rather than on an access to 'self'.
+///
+/// A value is derived from the accessor through each step that stays within the borrow scope of the accessor's result:
+/// an address through its access base, and a guaranteed value through load_borrow, begin_borrow, forwarding, and the
+/// result of a borrow accessor whose 'self' is derived, but not through a variable declaration (see
+/// dereferencedBorrowOperand(of:)). An owned or trivial value is never derived, because it has no dependence, and
+/// neither is a non-Escapable value, which has a dependence of its own.
+///
+/// The def-use equivalent is LifetimeDependenceDefUseWalker.visitDereferencedBorrow, which must find all transitive
+/// uses of an accessor for which dereferencingAccessor(of:) returns that accessor. To fulfill this, it relies on:
+/// - visitAccessUses(of:_:_:) is the inverse of Value.accessBase used here.
+/// - isDereferencedBorrowResult(_:of:), defined below, is the inverse of each step, using dereferencedBorrowOperand(of:)
+///   for values.
+func dereferencingAccessor(of value: Value) -> ApplyInst? {
+  if !value.isEscapable {
+    return nil
+  }
+  if value.type.isAddress {
+    guard case let .borrowMutateAccessor(apply) = value.accessBase else {
+      return nil
+    }
+    if apply.isDereferencingAccessor {
+      return apply
+    }
+    return dereferencingAccessor(of: apply.addressResultBaseOperand!.value)
+  }
+  if let apply = value as? ApplyInst, apply.isDereferencingAccessor {
+    return apply
+  }
+  guard let operand = dereferencedBorrowOperand(of: value) else {
+    return nil
+  }
+  // Single def recursive walk.
+  return dereferencingAccessor(of: operand.value)
+}
+
+/// Returns the operand whose borrow scope contains `value`, one step up, or nil. Addresses are derived through their
+/// access base instead (see dereferencingAccessor(of:)).
+private func dereferencedBorrowOperand(of value: Value) -> Operand? {
+  if !value.isEscapable || VariableScopeInstruction(value.definingInstruction) != nil {
+    return nil
+  }
+  switch value.ownership {
+  case .guaranteed:
+    if let beginBorrow = BeginBorrowValue(value) {
+      switch beginBorrow {
+      case .beginBorrow, .loadBorrow, .borrowAccessor:
+        return beginBorrow.baseOperand
+      case .dereferenceBorrow, .beginApply, .uncheckOwnershipConversion, .functionArgument, .reborrow:
+        return nil
+      }
+    }
+    return (value.definingInstruction as? ForwardingInstruction)?.singleForwardedOperand
+  case .owned where value.type.isMoveOnly:
+    // SILGen borrows a noncopyable value with a copy, which the move-only checker rewrites to a borrow.
+    switch value.definingInstruction {
+    case let load as LoadInst where load.loadOwnership == .copy:
+      return load.addressOperand
+    case let copy as CopyValueInst:
+      return copy.operand
+    case let mark as MarkUnresolvedNonCopyableValueInst:
+      return mark.operand
+    default:
+      return nil
+    }
+  default:
+    return nil
+  }
+}
+
+/// Returns true if `result` is derived in one step from the referent that `use` uses. This is the inverse of the steps in
+/// dereferencingAccessor(of:).
+private func isDereferencedBorrowResult(_ result: Value, of use: Operand) -> Bool {
+  if result.type.isAddress {
+    return result.isEscapable && (result as? ApplyInst)?.addressResultBaseOperand == use
+  }
+  return dereferencedBorrowOperand(of: result) == use
+}
+
+private extension ApplyInst {
+  var isDereferencingAccessor: Bool { referencedFunction?.isDereferencing ?? false }
+
+  /// The 'self' operand of a borrow or mutate accessor with an address result.
+  var addressResultBaseOperand: Operand? {
+    selfOfBorrowMutateAccessorAddressResult != nil ? selfArgumentOperand : nil
+  }
+}
+
 // Scope initialization.
 extension LifetimeDependence.Scope {
   /// Construct a lifetime dependence scope from the base value that other values depend on. This derives the kind of
@@ -982,6 +1072,9 @@ extension LifetimeDependenceDefUseWalker {
 
   mutating func interiorPointerUse(of: Operand, into address: Value)
     -> WalkResult {
+    if let apply = address as? ApplyInst, apply.isDereferencingAccessor {
+      return visitDereferencedBorrow(apply)
+    }
     return walkDownAddressUses(of: address)
   }
 
@@ -1052,6 +1145,9 @@ extension LifetimeDependenceDefUseWalker {
       return walkDownUses(of: load, using: operand)
     case let apply as ApplyInst:
       assert(apply.selfAddressOfGuaranteedBorrowAccessorResult! == operand.value)
+      if apply.isDereferencingAccessor {
+        return visitDereferencedBorrow(apply)
+      }
       return walkDownUses(of: apply, using: operand)
     default:
       fatalError("Unrecognized scoped address use: \(operand.instruction)")
@@ -1104,6 +1200,9 @@ extension LifetimeDependenceDefUseWalker {
   mutating func dependentAddressUse(of operand: Operand, dependentAddress address: Value) -> WalkResult {
     if let apply = operand.instruction as? ApplyInst {
       assert(apply.selfAddressOfBorrowMutateAccessorAddressResult! == operand.value)
+      if apply.isDereferencingAccessor {
+        return visitDereferencedBorrow(address)
+      }
       return walkDownAddressUses(of: address)
     }
     return dependentUse(of: operand, dependentAddress: address)
@@ -1141,6 +1240,9 @@ extension LifetimeDependenceDefUseWalker {
     case let .beginBorrow(bbi):
       return walkDownUses(of: bbi, using: operand)
     case let .borrowAccessor(apply):
+      if apply.isDereferencingAccessor {
+        return visitDereferencedBorrow(apply)
+      }
       return walkDownUses(of: apply, using: operand)
     case let .borrowedFrom(bfi):
       return walkDownUses(of: bfi, using: operand)
@@ -1332,7 +1434,40 @@ extension LifetimeDependenceDefUseWalker {
     }
   }
 
-  private mutating func visitAppliedUse(of operand: Operand, by apply: FullApplySite) -> WalkResult {
+  /// Visits the uses of `referent`, the result of a [dereferencing] accessor or a value or address derived from it. For
+  /// an address, visits the uses of every address with the same access base.
+  private mutating func visitDereferencedBorrow(_ referent: Value) -> WalkResult {
+    if referent.type.isAddress {
+      return visitAccessUses(of: referent, walkerContext) { visitDereferencedBorrowUse($0) }
+    }
+    return referent.uses.walk { visitDereferencedBorrowUse($0) }
+  }
+
+  /// The referent is Escapable, so it has no dependence of its own. A call that borrows it inherits the dependence of
+  /// the accessor's 'self'.
+  private mutating func visitDereferencedBorrowUse(_ use: Operand) -> WalkResult {
+    assert(use.value.isEscapable, "Sema requires an Escapable result for @_dereferencing")
+    if let apply = use.instruction as? FullApplySite {
+      // This call uses the referent, so extend the borrow across the call and any of its lifetime dependent results.
+      if visitAppliedUse(of: use, by: apply, operandIsDereferencedBorrow: true) == .abortWalk {
+        return .abortWalk
+      }
+    } else if leafUse(of: use) == .abortWalk {
+      return .abortWalk
+    }
+    // Walk into values and addresses derived from the referent, including the result of a borrow accessor on it.
+    for result in use.instruction.results where isDereferencedBorrowResult(result, of: use) {
+      if visitDereferencedBorrow(result) == .abortWalk {
+        return .abortWalk
+      }
+    }
+    return .continueWalk
+  }
+
+  /// If `operandIsDereferencedBorrow` is true, then `operand` is the value returned by a [dereferencing] accessor or
+  /// derived from it (see visitDereferencedBorrow), so a scoped dependence on it is inherited.
+  private mutating func visitAppliedUse(of operand: Operand, by apply: FullApplySite,
+                                        operandIsDereferencedBorrow: Bool = false) -> WalkResult {
     if let conv = apply.convention(of: operand), conv.isIndirectOut {
       // This apply initializes an allocation.
       return dependentUse(of: operand, dependentAddress: operand.value)
@@ -1342,13 +1477,13 @@ extension LifetimeDependenceDefUseWalker {
     }
     // Find any copied dependence on this source operand, either targeting the result or an inout parameter. If the
     // lifetime dependence is scoped, then we can ignore it because a mark_dependence [nonescaping] represents the
-    // dependence.
+    // dependence, unless LifetimeDependenceInsertion omitted it because the scope is inherited.
     for targetOperand in apply.argumentOperands {
       guard !targetOperand.value.isEscapable else {
         continue
       }
       if let dep = apply.parameterDependence(target: targetOperand, source: operand),
-         !dep.isScoped {
+         !dep.isScoped || operandIsDereferencedBorrow {
         let targetAddress = targetOperand.value
         assert(targetAddress.type.isAddress, "a parameter dependence target must be 'inout'")
         if dependentUse(of: operand, dependentAddress: targetAddress) == .abortWalk {
@@ -1356,8 +1491,7 @@ extension LifetimeDependenceDefUseWalker {
         }
       }
     }
-    if let dep = apply.resultDependence(on: operand),
-       !dep.isScoped {
+    if let dep = apply.resultDependence(on: operand), !dep.isScoped || operandIsDereferencedBorrow {
       // Operand is nonescapable and passed as a call argument. If the
       // result inherits its lifetime, then consider any nonescapable
       // result value to be a dependent use.

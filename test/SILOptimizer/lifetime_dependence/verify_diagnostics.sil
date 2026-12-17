@@ -567,3 +567,96 @@ bb0(%0 : $*NEPairForAccessor, %1 : @guaranteed $NE):
   %12 = tuple ()
   return %12
 }
+
+// rdar://195167236: a borrow of the referent returned by a [dereferencing] accessor inherits the dependence of the
+// accessor's 'self'. LifetimeDependenceInsertion creates no mark_dependence for it, so the walk from 'self' must reach
+// the borrow.
+
+struct DereferencingRef : ~Escapable {
+  var p: Builtin.RawPointer
+
+  @_lifetime(immortal)
+  init()
+}
+
+sil [dereferencing] @dereferencingRefValue : $@convention(method) (@in_guaranteed DereferencingRef) -> @guaranteed_address Holder
+sil @borrowNEFromHolder : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+
+// The referent's address round-trips through a pointer. Its accessBase is still the accessor.
+sil [ossa] @dereferencedBorrowPointerRoundTrip : $@convention(thin) (@in_guaranteed DereferencingRef, @guaranteed Holder) -> @lifetime(borrow 1) @owned NE {
+bb0(%0 : $*DereferencingRef, %1 : @guaranteed $Holder):
+  %2 = function_ref @dereferencingRefValue : $@convention(method) (@in_guaranteed DereferencingRef) -> @guaranteed_address Holder
+  %3 = apply %2(%0) : $@convention(method) (@in_guaranteed DereferencingRef) -> @guaranteed_address Holder
+  %4 = address_to_pointer %3 : $*Holder to $Builtin.RawPointer
+  %5 = pointer_to_address %4 : $Builtin.RawPointer to [strict] $*Holder
+  %6 = load_borrow %5 : $*Holder
+  %7 = function_ref @borrowNEFromHolder : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+  %8 = apply %7(%6) : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+  // expected-error @-1{{lifetime-dependent value escapes its scope}}
+  // expected-note @-10{{it depends on the lifetime of an argument of 'dereferencedBorrowPointerRoundTrip'}}
+  end_borrow %6 : $Holder
+  return %8 : $NE // expected-note {{this use causes the lifetime-dependent value to escape}}
+}
+
+// A mark_dependence whose value and base both derive from the referent. The result derives through its value.
+sil [ossa] @dereferencedBorrowDiamond : $@convention(thin) (@in_guaranteed DereferencingRef) -> @lifetime(copy 0) @owned NE {
+bb0(%0 : $*DereferencingRef):
+  %1 = function_ref @dereferencingRefValue : $@convention(method) (@in_guaranteed DereferencingRef) -> @guaranteed_address Holder
+  %2 = apply %1(%0) : $@convention(method) (@in_guaranteed DereferencingRef) -> @guaranteed_address Holder
+  %3 = load_borrow %2 : $*Holder
+  %4 = load_borrow %2 : $*Holder
+  %5 = mark_dependence %3 : $Holder on %4 : $Holder
+  %6 = function_ref @borrowNEFromHolder : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+  %7 = apply %6(%5) : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+  end_borrow %4 : $Holder
+  end_borrow %3 : $Holder
+  return %7 : $NE
+}
+
+sil [dereferencing] @dereferencingRefObjectValue : $@convention(method) (@guaranteed DereferencingRef) -> @guaranteed_address Holder
+
+// An object 'self' with an address result, like Span's subscripts.
+sil [ossa] @dereferencedBorrowObjectSelf : $@convention(thin) (@guaranteed DereferencingRef, @guaranteed Holder) -> @lifetime(borrow 1) @owned NE {
+bb0(%0 : @guaranteed $DereferencingRef, %1 : @guaranteed $Holder):
+  %2 = function_ref @dereferencingRefObjectValue : $@convention(method) (@guaranteed DereferencingRef) -> @guaranteed_address Holder
+  %3 = apply %2(%0) : $@convention(method) (@guaranteed DereferencingRef) -> @guaranteed_address Holder
+  %4 = load_borrow %3 : $*Holder
+  %5 = function_ref @borrowNEFromHolder : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+  %6 = apply %5(%4) : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE // expected-error {{lifetime-dependent value escapes its scope}}
+  // expected-note @-7{{it depends on the lifetime of an argument of 'dereferencedBorrowObjectSelf'}}
+  end_borrow %4 : $Holder
+  return %6 : $NE // expected-note {{this use causes the lifetime-dependent value to escape}}
+}
+
+sil @holderOfHolder : $@convention(method) (@guaranteed Holder) -> @guaranteed Holder
+sil @holderAddressOfHolder : $@convention(method) (@in_guaranteed Holder) -> @guaranteed_address Holder
+
+// The result of a borrow accessor applied to the referent is within the referent's borrow scope.
+sil [ossa] @dereferencedBorrowAccessorObject : $@convention(thin) (@in_guaranteed DereferencingRef, @guaranteed Holder) -> @lifetime(borrow 1) @owned NE {
+bb0(%0 : $*DereferencingRef, %1 : @guaranteed $Holder):
+  %2 = function_ref @dereferencingRefValue : $@convention(method) (@in_guaranteed DereferencingRef) -> @guaranteed_address Holder
+  %3 = apply %2(%0) : $@convention(method) (@in_guaranteed DereferencingRef) -> @guaranteed_address Holder
+  %4 = load_borrow %3 : $*Holder
+  %5 = function_ref @holderOfHolder : $@convention(method) (@guaranteed Holder) -> @guaranteed Holder
+  %6 = apply %5(%4) : $@convention(method) (@guaranteed Holder) -> @guaranteed Holder
+  %7 = function_ref @borrowNEFromHolder : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+  %8 = apply %7(%6) : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE // expected-error {{lifetime-dependent value escapes its scope}}
+  // expected-note @-9{{it depends on the lifetime of an argument of 'dereferencedBorrowAccessorObject'}}
+  end_borrow %6 : $Holder
+  end_borrow %4 : $Holder
+  return %8 : $NE // expected-note {{this use causes the lifetime-dependent value to escape}}
+}
+
+sil [ossa] @dereferencedBorrowAccessorAddress : $@convention(thin) (@in_guaranteed DereferencingRef, @guaranteed Holder) -> @lifetime(borrow 1) @owned NE {
+bb0(%0 : $*DereferencingRef, %1 : @guaranteed $Holder):
+  %2 = function_ref @dereferencingRefValue : $@convention(method) (@in_guaranteed DereferencingRef) -> @guaranteed_address Holder
+  %3 = apply %2(%0) : $@convention(method) (@in_guaranteed DereferencingRef) -> @guaranteed_address Holder
+  %4 = function_ref @holderAddressOfHolder : $@convention(method) (@in_guaranteed Holder) -> @guaranteed_address Holder
+  %5 = apply %4(%3) : $@convention(method) (@in_guaranteed Holder) -> @guaranteed_address Holder
+  %6 = load_borrow %5 : $*Holder
+  %7 = function_ref @borrowNEFromHolder : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+  %8 = apply %7(%6) : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE // expected-error {{lifetime-dependent value escapes its scope}}
+  // expected-note @-9{{it depends on the lifetime of an argument of 'dereferencedBorrowAccessorAddress'}}
+  end_borrow %6 : $Holder
+  return %8 : $NE // expected-note {{this use causes the lifetime-dependent value to escape}}
+}

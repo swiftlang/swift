@@ -12,6 +12,7 @@
 
 sil_stage raw
 
+import Builtin
 import Swift
 
 struct NE: ~Escapable {
@@ -701,4 +702,266 @@ bb0(%0 : @guaranteed $NCWrapper):
   end_borrow %3
   destroy_value %2
   return %14
+}
+
+// rdar://195167236: a borrow of the result of a [dereferencing] borrow accessor inherits the
+// dependence of the accessor's 'self'. No scoped dependence is inserted.
+
+struct SharedRef: ~Escapable {
+  var p: UnsafeRawPointer
+
+  @_lifetime(immortal)
+  init()
+}
+
+// CHECK-LABEL: sil [dereferencing] @inheritingAccessor : $@convention(method) (@in_guaranteed SharedRef) -> @guaranteed_address Holder
+sil [dereferencing] @inheritingAccessor : $@convention(method) (@in_guaranteed SharedRef) -> @guaranteed_address Holder
+
+sil @selfDependentAccessor : $@convention(method) (@in_guaranteed SharedRef) -> @guaranteed_address Holder
+
+// CHECK-LABEL: sil [ossa] @testInheritsSelfDependence : $@convention(thin) (@in_guaranteed SharedRef) -> @lifetime(copy 0) @owned NE {
+// CHECK:   [[NE:%.*]] = apply %{{.*}}(%{{.*}}) : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+// CHECK-NOT: mark_dependence
+// CHECK-LABEL: } // end sil function 'testInheritsSelfDependence'
+sil [ossa] @testInheritsSelfDependence : $@convention(thin) (@in_guaranteed SharedRef) -> @lifetime(copy 0) @owned NE {
+bb0(%0 : $*SharedRef):
+  %1 = function_ref @inheritingAccessor : $@convention(method) (@in_guaranteed SharedRef) -> @guaranteed_address Holder
+  %2 = apply %1(%0) : $@convention(method) (@in_guaranteed SharedRef) -> @guaranteed_address Holder
+  %3 = load_borrow %2
+  %4 = function_ref @getNEFromHolder : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+  %5 = apply %4(%3) : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+  end_borrow %3
+  return %5
+}
+
+// Without the attribute, the borrow depends on the accessor's 'self'.
+//
+// CHECK-LABEL: sil [ossa] @testSelfDependentAccessor : $@convention(thin) (@in_guaranteed SharedRef) -> @lifetime(borrow 0) @owned NE {
+// CHECK:   [[NE:%.*]] = apply %{{.*}}(%{{.*}}) : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+// CHECK:   mark_dependence [unresolved] [[NE]] on %0
+// CHECK-LABEL: } // end sil function 'testSelfDependentAccessor'
+sil [ossa] @testSelfDependentAccessor : $@convention(thin) (@in_guaranteed SharedRef) -> @lifetime(borrow 0) @owned NE {
+bb0(%0 : $*SharedRef):
+  %1 = function_ref @selfDependentAccessor : $@convention(method) (@in_guaranteed SharedRef) -> @guaranteed_address Holder
+  %2 = apply %1(%0) : $@convention(method) (@in_guaranteed SharedRef) -> @guaranteed_address Holder
+  %3 = load_borrow %2
+  %4 = function_ref @getNEFromHolder : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+  %5 = apply %4(%3) : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+  end_borrow %3
+  return %5
+}
+
+struct HolderPair {
+  var holder: Holder
+  var other: Holder
+}
+
+sil [dereferencing] @inheritingObjectAccessor : $@convention(method) (@guaranteed SharedRef) -> @guaranteed HolderPair
+
+// A guaranteed object result, projected as SILGen emits it.
+//
+// CHECK-LABEL: sil [ossa] @testInheritsSelfDependenceObject : $@convention(thin) (@guaranteed SharedRef) -> @lifetime(copy 0) @owned NE {
+// CHECK:   [[NE:%.*]] = apply %{{.*}}(%{{.*}}) : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+// CHECK-NOT: mark_dependence
+// CHECK-LABEL: } // end sil function 'testInheritsSelfDependenceObject'
+sil [ossa] @testInheritsSelfDependenceObject : $@convention(thin) (@guaranteed SharedRef) -> @lifetime(copy 0) @owned NE {
+bb0(%0 : @guaranteed $SharedRef):
+  %1 = function_ref @inheritingObjectAccessor : $@convention(method) (@guaranteed SharedRef) -> @guaranteed HolderPair
+  %2 = apply %1(%0) : $@convention(method) (@guaranteed SharedRef) -> @guaranteed HolderPair
+  %3 = struct_extract %2, #HolderPair.holder
+  %4 = function_ref @getNEFromHolder : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+  %5 = apply %4(%3) : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+  end_borrow %2
+  return %5
+}
+
+sil @holderOfPair : $@convention(method) (@guaranteed HolderPair) -> @guaranteed Holder
+sil @holderOfPairAddress : $@convention(method) (@in_guaranteed HolderPair) -> @guaranteed_address Holder
+sil [dereferencing] @inheritingPairAccessor : $@convention(method) (@in_guaranteed SharedRef) -> @guaranteed_address HolderPair
+
+// The result of a borrow accessor on the referent is within the referent's borrow scope.
+//
+// CHECK-LABEL: sil [ossa] @testBorrowAccessorOnReferentObject : $@convention(thin) (@guaranteed SharedRef) -> @lifetime(copy 0) @owned NE {
+// CHECK:   [[NE:%.*]] = apply %{{.*}}(%{{.*}}) : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+// CHECK-NOT: mark_dependence
+// CHECK-LABEL: } // end sil function 'testBorrowAccessorOnReferentObject'
+sil [ossa] @testBorrowAccessorOnReferentObject : $@convention(thin) (@guaranteed SharedRef) -> @lifetime(copy 0) @owned NE {
+bb0(%0 : @guaranteed $SharedRef):
+  %1 = function_ref @inheritingObjectAccessor : $@convention(method) (@guaranteed SharedRef) -> @guaranteed HolderPair
+  %2 = apply %1(%0) : $@convention(method) (@guaranteed SharedRef) -> @guaranteed HolderPair
+  %3 = function_ref @holderOfPair : $@convention(method) (@guaranteed HolderPair) -> @guaranteed Holder
+  %4 = apply %3(%2) : $@convention(method) (@guaranteed HolderPair) -> @guaranteed Holder
+  %5 = function_ref @getNEFromHolder : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+  %6 = apply %5(%4) : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+  end_borrow %4
+  end_borrow %2
+  return %6
+}
+
+// CHECK-LABEL: sil [ossa] @testBorrowAccessorOnReferentAddress : $@convention(thin) (@in_guaranteed SharedRef) -> @lifetime(copy 0) @owned NE {
+// CHECK:   [[NE:%.*]] = apply %{{.*}}(%{{.*}}) : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+// CHECK-NOT: mark_dependence
+// CHECK-LABEL: } // end sil function 'testBorrowAccessorOnReferentAddress'
+sil [ossa] @testBorrowAccessorOnReferentAddress : $@convention(thin) (@in_guaranteed SharedRef) -> @lifetime(copy 0) @owned NE {
+bb0(%0 : $*SharedRef):
+  %1 = function_ref @inheritingPairAccessor : $@convention(method) (@in_guaranteed SharedRef) -> @guaranteed_address HolderPair
+  %2 = apply %1(%0) : $@convention(method) (@in_guaranteed SharedRef) -> @guaranteed_address HolderPair
+  %3 = function_ref @holderOfPairAddress : $@convention(method) (@in_guaranteed HolderPair) -> @guaranteed_address Holder
+  %4 = apply %3(%2) : $@convention(method) (@in_guaranteed HolderPair) -> @guaranteed_address Holder
+  %5 = load_borrow %4
+  %6 = function_ref @getNEFromHolder : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+  %7 = apply %6(%5) : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+  end_borrow %5
+  return %7
+}
+
+// A copy of the referent does not inherit the dependence. A borrow of the copy depends on the accessor's 'self', as it
+// does without the attribute.
+//
+// CHECK-LABEL: sil [ossa] @testCopyOfReferentObject : $@convention(thin) (@guaranteed SharedRef) -> @lifetime(copy 0) @owned NE {
+// CHECK:   [[COPY:%.*]] = copy_value
+// CHECK:   begin_borrow [[COPY]]
+// CHECK:   [[NE:%.*]] = apply %{{.*}}(%{{.*}}) : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+// CHECK:   mark_dependence [unresolved] [[NE]] on %0
+// CHECK-LABEL: } // end sil function 'testCopyOfReferentObject'
+sil [ossa] @testCopyOfReferentObject : $@convention(thin) (@guaranteed SharedRef) -> @lifetime(copy 0) @owned NE {
+bb0(%0 : @guaranteed $SharedRef):
+  %1 = function_ref @inheritingObjectAccessor : $@convention(method) (@guaranteed SharedRef) -> @guaranteed HolderPair
+  %2 = apply %1(%0) : $@convention(method) (@guaranteed SharedRef) -> @guaranteed HolderPair
+  %3 = copy_value %2
+  end_borrow %2
+  %5 = begin_borrow %3
+  %6 = struct_extract %5, #HolderPair.holder
+  %7 = function_ref @getNEFromHolder : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+  %8 = apply %7(%6) : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+  end_borrow %5
+  destroy_value %3
+  return %8
+}
+
+// CHECK-LABEL: sil [ossa] @testCopyOfReferent : $@convention(thin) (@in_guaranteed SharedRef) -> @lifetime(copy 0) @owned NE {
+// CHECK:   [[COPY:%.*]] = load [copy]
+// CHECK:   [[BORROW:%.*]] = begin_borrow [[COPY]]
+// CHECK:   [[NE:%.*]] = apply %{{.*}}([[BORROW]]) : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+// CHECK:   mark_dependence [unresolved] [[NE]] on %0
+// CHECK-LABEL: } // end sil function 'testCopyOfReferent'
+sil [ossa] @testCopyOfReferent : $@convention(thin) (@in_guaranteed SharedRef) -> @lifetime(copy 0) @owned NE {
+bb0(%0 : $*SharedRef):
+  %1 = function_ref @inheritingAccessor : $@convention(method) (@in_guaranteed SharedRef) -> @guaranteed_address Holder
+  %2 = apply %1(%0) : $@convention(method) (@in_guaranteed SharedRef) -> @guaranteed_address Holder
+  %3 = load [copy] %2
+  %4 = begin_borrow %3
+  %5 = function_ref @getNEFromHolder : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+  %6 = apply %5(%4) : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+  end_borrow %4
+  destroy_value %3
+  return %6
+}
+
+struct NCHolder: ~Copyable {
+  var object: AnyObject
+}
+
+sil [dereferencing] @inheritingNCAccessor : $@convention(method) (@in_guaranteed SharedRef) -> @guaranteed_address NCHolder
+sil @getNEFromNCHolder : $@convention(thin) (@guaranteed NCHolder) -> @lifetime(borrow 0) @owned NE
+
+// SILGen borrows a noncopyable referent with a load [copy], which the move-only checker rewrites to a borrow, so it
+// inherits the dependence.
+//
+// CHECK-LABEL: sil [ossa] @testMoveOnlyCopyOfReferent : $@convention(thin) (@in_guaranteed SharedRef) -> @lifetime(copy 0) @owned NE {
+// CHECK:   [[NE:%.*]] = apply %{{.*}}(%{{.*}}) : $@convention(thin) (@guaranteed NCHolder) -> @lifetime(borrow 0) @owned NE
+// CHECK-NOT: mark_dependence
+// CHECK-LABEL: } // end sil function 'testMoveOnlyCopyOfReferent'
+sil [ossa] @testMoveOnlyCopyOfReferent : $@convention(thin) (@in_guaranteed SharedRef) -> @lifetime(copy 0) @owned NE {
+bb0(%0 : $*SharedRef):
+  %1 = function_ref @inheritingNCAccessor : $@convention(method) (@in_guaranteed SharedRef) -> @guaranteed_address NCHolder
+  %2 = apply %1(%0) : $@convention(method) (@in_guaranteed SharedRef) -> @guaranteed_address NCHolder
+  %3 = mark_unresolved_non_copyable_value [no_consume_or_assign] %2
+  %4 = load [copy] %3
+  %5 = function_ref @getNEFromNCHolder : $@convention(thin) (@guaranteed NCHolder) -> @lifetime(borrow 0) @owned NE
+  %6 = apply %5(%4) : $@convention(thin) (@guaranteed NCHolder) -> @lifetime(borrow 0) @owned NE
+  destroy_value %4
+  return %6
+}
+
+// An addressable dependence on the referent's own address is inherited.
+//
+// CHECK-LABEL: sil [ossa] @testAddressableReferent : $@convention(thin) (@in_guaranteed SharedRef) -> @lifetime(copy 0) @owned NE {
+// CHECK:   [[NE:%.*]] = apply %{{.*}}(%{{.*}}) : $@convention(thin) (@in_guaranteed Holder) -> @lifetime(borrow address 0) @owned NE
+// CHECK-NOT: mark_dependence
+// CHECK-LABEL: } // end sil function 'testAddressableReferent'
+sil [ossa] @testAddressableReferent : $@convention(thin) (@in_guaranteed SharedRef) -> @lifetime(copy 0) @owned NE {
+bb0(%0 : $*SharedRef):
+  %1 = function_ref @inheritingAccessor : $@convention(method) (@in_guaranteed SharedRef) -> @guaranteed_address Holder
+  %2 = apply %1(%0) : $@convention(method) (@in_guaranteed SharedRef) -> @guaranteed_address Holder
+  %3 = function_ref @addressableArg : $@convention(thin) (@in_guaranteed Holder) -> @lifetime(borrow address 0) @owned NE
+  %4 = apply %3(%2) : $@convention(thin) (@in_guaranteed Holder) -> @lifetime(borrow address 0) @owned NE
+  return %4
+}
+
+// An addressable dependence on a copy of the referent depends on the copy's memory, not the referent. The copy's
+// address has a stack access base, so the scoped dependence remains.
+//
+// CHECK-LABEL: sil [ossa] @testAddressableCopyOfReferentObject : $@convention(thin) (@guaranteed SharedRef) -> @lifetime(copy 0) @owned NE {
+// CHECK:   [[SB:%.*]] = store_borrow
+// CHECK:   [[NE:%.*]] = apply %{{.*}}([[SB]]) : $@convention(thin) (@in_guaranteed Holder) -> @lifetime(borrow address 0) @owned NE
+// CHECK:   mark_dependence [unresolved] [[NE]] on [[SB]]
+// CHECK-LABEL: } // end sil function 'testAddressableCopyOfReferentObject'
+sil [ossa] @testAddressableCopyOfReferentObject : $@convention(thin) (@guaranteed SharedRef) -> @lifetime(copy 0) @owned NE {
+bb0(%0 : @guaranteed $SharedRef):
+  %1 = function_ref @inheritingObjectAccessor : $@convention(method) (@guaranteed SharedRef) -> @guaranteed HolderPair
+  %2 = apply %1(%0) : $@convention(method) (@guaranteed SharedRef) -> @guaranteed HolderPair
+  %3 = copy_value %2
+  end_borrow %2
+  %5 = begin_borrow %3
+  %6 = struct_extract %5, #HolderPair.holder
+  %7 = alloc_stack $Holder
+  %8 = store_borrow %6 to %7
+  %9 = function_ref @addressableArg : $@convention(thin) (@in_guaranteed Holder) -> @lifetime(borrow address 0) @owned NE
+  %10 = apply %9(%8) : $@convention(thin) (@in_guaranteed Holder) -> @lifetime(borrow address 0) @owned NE
+  end_borrow %8
+  dealloc_stack %7
+  end_borrow %5
+  destroy_value %3
+  return %10
+}
+
+// The copy is loaded from the referent's address and stored to a temporary.
+//
+// CHECK-LABEL: sil [ossa] @testAddressableCopyOfReferent : $@convention(thin) (@in_guaranteed SharedRef) -> @lifetime(copy 0) @owned NE {
+// CHECK:   [[ALLOC:%.*]] = alloc_stack $Holder
+// CHECK:   [[NE:%.*]] = apply %{{.*}}([[ALLOC]]) : $@convention(thin) (@in_guaranteed Holder) -> @lifetime(borrow address 0) @owned NE
+// CHECK:   mark_dependence [unresolved] [[NE]] on [[ALLOC]]
+// CHECK-LABEL: } // end sil function 'testAddressableCopyOfReferent'
+sil [ossa] @testAddressableCopyOfReferent : $@convention(thin) (@in_guaranteed SharedRef) -> @lifetime(copy 0) @owned NE {
+bb0(%0 : $*SharedRef):
+  %1 = function_ref @inheritingAccessor : $@convention(method) (@in_guaranteed SharedRef) -> @guaranteed_address Holder
+  %2 = apply %1(%0) : $@convention(method) (@in_guaranteed SharedRef) -> @guaranteed_address Holder
+  %3 = load [copy] %2
+  %4 = alloc_stack $Holder
+  store %3 to [init] %4
+  %6 = function_ref @addressableArg : $@convention(thin) (@in_guaranteed Holder) -> @lifetime(borrow address 0) @owned NE
+  %7 = apply %6(%4) : $@convention(thin) (@in_guaranteed Holder) -> @lifetime(borrow address 0) @owned NE
+  destroy_addr %4
+  dealloc_stack %4
+  return %7
+}
+
+// The referent's address round-trips through a pointer. Its accessBase is still the accessor.
+//
+// CHECK-LABEL: sil [ossa] @testInheritsSelfDependencePointerRoundTrip : $@convention(thin) (@in_guaranteed SharedRef) -> @lifetime(copy 0) @owned NE {
+// CHECK:   [[NE:%.*]] = apply %{{.*}}(%{{.*}}) : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+// CHECK-NOT: mark_dependence
+// CHECK-LABEL: } // end sil function 'testInheritsSelfDependencePointerRoundTrip'
+sil [ossa] @testInheritsSelfDependencePointerRoundTrip : $@convention(thin) (@in_guaranteed SharedRef) -> @lifetime(copy 0) @owned NE {
+bb0(%0 : $*SharedRef):
+  %1 = function_ref @inheritingAccessor : $@convention(method) (@in_guaranteed SharedRef) -> @guaranteed_address Holder
+  %2 = apply %1(%0) : $@convention(method) (@in_guaranteed SharedRef) -> @guaranteed_address Holder
+  %3 = address_to_pointer %2 to $Builtin.RawPointer
+  %4 = pointer_to_address %3 to [strict] $*Holder
+  %5 = load_borrow %4
+  %6 = function_ref @getNEFromHolder : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+  %7 = apply %6(%5) : $@convention(thin) (@guaranteed Holder) -> @lifetime(borrow 0) @owned NE
+  end_borrow %5
+  return %7
 }
