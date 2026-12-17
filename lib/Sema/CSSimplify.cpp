@@ -8368,19 +8368,19 @@ ConstraintSystem::matchTypes(Type type1, Type type2, ConstraintKind kind,
       if (desugar1->isArray() && desugar2->isArray()) {
         // Array -> Array.
         auto elementType = type1->getArrayElementType();
-        if (!elementType->isForeignReferenceType())
+        if (!elementType->isForeignReferenceTypeOrSubclass())
           conversionsOrFixes.push_back(ConversionRestrictionKind::ArrayUpcast);
       } else if (isDictionaryType(desugar1) && isDictionaryType(desugar2)) {
         // Dictionary -> Dictionary.
         auto keyValueTypes = *isDictionaryType(desugar1);
-        if (!keyValueTypes.first->isForeignReferenceType() &&
-            !keyValueTypes.second->isForeignReferenceType())
+        if (!keyValueTypes.first->isForeignReferenceTypeOrSubclass() &&
+            !keyValueTypes.second->isForeignReferenceTypeOrSubclass())
           conversionsOrFixes.push_back(
               ConversionRestrictionKind::DictionaryUpcast);
       } else if (isSetType(desugar1) && isSetType(desugar2)) {
         // Set -> Set.
         auto elementType = *isSetType(desugar1);
-        if (!elementType->isForeignReferenceType())
+        if (!elementType->isForeignReferenceTypeOrSubclass())
           conversionsOrFixes.push_back(ConversionRestrictionKind::SetUpcast);
       }
     }
@@ -16820,9 +16820,11 @@ void ConstraintSystem::addConstraint(Requirement req,
       }
     }
 
-    // Native classes conform to AnyObject, but foreign reference types do not,
-    // so only imply the AnyObject requirement when the bound isn't an FRT.
-    conformsToAnyObject = !req.getSecondType()->isForeignReferenceType();
+    // Native classes conform to AnyObject, but foreign reference types and
+    // their Swift subclasses do not, so only imply the AnyObject requirement
+    // when the bound is neither.
+    conformsToAnyObject =
+        !req.getSecondType()->isForeignReferenceTypeOrSubclass();
     kind = ConstraintKind::Subtype;
     break;
   }

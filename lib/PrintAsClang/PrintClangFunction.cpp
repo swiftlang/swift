@@ -700,7 +700,7 @@ static std::string encodeTypeInfo(const T &abiTypeInfo,
         addABIRecordToTypeEncoding(typeEncodingOS, offset, end, t, typeMapping,
                                    moduleContext->getASTContext());
       });
-  return std::move(typeEncodingOS.str());
+  return typeEncoding;
 }
 
 static bool isOptionalObjCExistential(Type ty) {

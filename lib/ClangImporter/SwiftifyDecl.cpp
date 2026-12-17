@@ -924,7 +924,7 @@ struct ForwardDeclaredConcreteTypeVisitor : public TypeWalker {
   const clang::Module *Owner;
 
   explicit ForwardDeclaredConcreteTypeVisitor(const clang::Module *Owner)
-      : Owner(Owner){};
+      : Owner(Owner) {}
 
   Action walkToTypePre(Type ty) override {
     DLOG("Walking type:\n");
