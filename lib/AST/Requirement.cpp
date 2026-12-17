@@ -275,21 +275,26 @@ checkRequirementsImpl(ArrayRef<Requirement> requirements,
 
     // Check preconditions.
     auto firstType = req.getFirstType();
-    ASSERT((allowTypeParameters || !firstType->hasTypeParameter())
-           && "must take a contextual type. if you really are ok with an "
-            "indefinite answer (and usually YOU ARE NOT), then consider whether "
-            "you really, definitely are ok with an indefinite answer, and "
-            "use `checkRequirementsWithoutContext` instead");
-    ASSERT(!firstType->hasTypeVariable());
-
-    if (req.getKind() != RequirementKind::Layout) {
-      auto secondType = req.getSecondType();
-      ASSERT((allowTypeParameters || !secondType->hasTypeParameter())
+    bool firstTypeDependent = (firstType->hasTypeParameter() ||
+                               firstType->hasTypeVariable());
+    bool secondTypeDependent = false;
+    if (!allowTypeParameters) {
+      ASSERT(!firstTypeDependent
              && "must take a contextual type. if you really are ok with an "
               "indefinite answer (and usually YOU ARE NOT), then consider whether "
               "you really, definitely are ok with an indefinite answer, and "
               "use `checkRequirementsWithoutContext` instead");
-      ASSERT(!secondType->hasTypeVariable());
+
+      if (req.getKind() != RequirementKind::Layout) {
+        auto secondType = req.getSecondType();
+        secondTypeDependent = (secondType->hasTypeParameter() ||
+                               secondType->hasTypeVariable());
+        ASSERT(!secondTypeDependent
+               && "must take a contextual type. if you really are ok with an "
+                "indefinite answer (and usually YOU ARE NOT), then consider whether "
+                "you really, definitely are ok with an indefinite answer, and "
+                "use `checkRequirementsWithoutContext` instead");
+      }
     }
 
     switch (req.checkRequirement(worklist, /*allowMissing=*/true)) {
@@ -299,11 +304,26 @@ checkRequirementsImpl(ArrayRef<Requirement> requirements,
       break;
 
     case CheckRequirementResult::RequirementFailure:
-      // If a requirement failure was caused by a context-free type parameter,
-      // then we can't definitely know whether it would have satisfied the
-      // requirement without context.
-      if (req.getFirstType()->isTypeParameter()) {
-        return std::nullopt;
+      // Handle failure by possibly downgrading to "maybe".
+      switch (req.getKind()) {
+      case RequirementKind::Conformance:
+      case RequirementKind::Layout:
+        // Conformance and layout requirements only look at the outermost type
+        // constructor, so only downgrade failure to "maybe" if the subject
+        // type was itself a type parameter.
+        if (req.getFirstType()->isTypeParameter() ||
+            req.getFirstType()->is<TypeVariableType>()) {
+          return std::nullopt;
+        }
+        break;
+
+      case RequirementKind::SameType:
+      case RequirementKind::Superclass:
+      case RequirementKind::SameShape:
+        // Otherwise, report "maybe" if either type was dependent.
+        if (firstTypeDependent || secondTypeDependent) {
+          return std::nullopt;
+        }
       }
       return CheckRequirementsResult::RequirementFailure;
 
