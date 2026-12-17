@@ -115,3 +115,27 @@ print("agree", exprForm(Both() as any P & ~Copyable),
 print("agree", exprForm(OnlyP() as any P & ~Copyable),
       switchForm(OnlyP() as any P & ~Copyable),
       ifCaseForm(OnlyP() as any P & ~Copyable))
+
+// MARK: - D. generic, Optional and ~Escapable existential sources, Any target
+
+// Sema used to report these as always failing. But `any P & ~Copyable`
+// can hold a copyable value, and `any E & ~Escapable` can hold an escapable
+// value, so after SE-0572, these can succeed at runtime.
+
+protocol E: ~Escapable {}
+struct Esc: E { var t = 5 }
+
+func genericIsAny<T: ~Copyable>(_ x: borrowing T) -> Bool { x is Any }
+func optionalIsAny(_ x: borrowing (any P & ~Copyable)?) -> Bool { x is Any }
+func nonescapableIsAny(_ x: borrowing any E & ~Escapable) -> Bool { x is Any }
+
+// CHECK: D T=Copy  is Any: true
+print("D T=Copy  is Any:", genericIsAny(Copy()))
+// CHECK: D T=OnlyP is Any: false
+print("D T=OnlyP is Any:", genericIsAny(OnlyP()))
+// CHECK: D Copy?   is Any: true
+print("D Copy?   is Any:", optionalIsAny(Copy() as any P & ~Copyable))
+// CHECK: D OnlyP?  is Any: false
+print("D OnlyP?  is Any:", optionalIsAny(OnlyP() as any P & ~Copyable))
+// CHECK: D Esc     is Any: true
+print("D Esc     is Any:", nonescapableIsAny(Esc()))
