@@ -295,7 +295,8 @@ private func guaranteedResultBase(of value: Value) -> Value? {
 /// an address through its access base, and a guaranteed value through load_borrow, begin_borrow, forwarding, and the
 /// result of a borrow accessor whose 'self' is derived, but not through a variable declaration (see
 /// dereferencedBorrowOperand(of:)). An owned or trivial value is never derived, because it has no dependence, and
-/// neither is a non-Escapable value, which has a dependence of its own.
+/// neither is a non-Escapable value, which has a dependence of its own. When the referent is the source of a scoped
+/// dependence, SILGen borrows it in place rather than copying it (see Lowering::isDereferencedBorrow).
 ///
 /// The def-use equivalent is LifetimeDependenceDefUseWalker.visitDereferencedBorrow, which must find all transitive
 /// uses of an accessor for which dereferencingAccessor(of:) returns that accessor. To fulfill this, it relies on:

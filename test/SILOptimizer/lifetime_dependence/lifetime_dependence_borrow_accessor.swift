@@ -478,6 +478,32 @@ func noncopyableReferentMethod(_ ref: PointerRef<NCItems>) -> Span<Int> {
   ref.value.itemsSpan()
 }
 
+struct ItemsAndCount {
+  var items: [Int]
+  var count: Int
+}
+
+// A loadable 'self' makes the accessor return a guaranteed object. SILGen projects 'items' from it in place rather than
+// from a copy, so the span inherits the dependence of 'ref'.
+struct ObjectRef: ~Escapable {
+  let pointer: UnsafePointer<ItemsAndCount>
+
+  @_lifetime(borrow owner)
+  init(unsafeAddress pointer: UnsafePointer<ItemsAndCount>, borrowing owner: borrowing ItemsAndCount) {
+    unsafe self.pointer = pointer
+  }
+
+  var value: ItemsAndCount {
+    @_dereferencing
+    borrow { unsafe pointer.pointee }
+  }
+}
+
+@_lifetime(copy ref)
+func objectRefValue(_ ref: ObjectRef) -> Span<Int> {
+  ref.value.items.span
+}
+
 // MARK: - Rejected
 
 // The base is a local: the accessor's result is only valid while that local is,
@@ -535,6 +561,13 @@ func noncopyableReferentWrongDependence(_ ref: PointerRef<NCItems>, _ other: bor
 func noncopyableReferentMethodWrongDependence(_ ref: PointerRef<NCItems>, _ other: borrowing [Int]) -> Span<Int> {
   // expected-note @-1 {{it depends on the lifetime of argument 'ref'}}
   ref.value.itemsSpan() // expected-error {{lifetime-dependent value escapes its scope}}
+} // expected-note {{this use causes the lifetime-dependent value to escape}}
+
+// A value borrowed through ObjectRef.value depends on 'ref', not 'other'.
+@_lifetime(borrow other)
+func objectRefWrongDependence(_ ref: ObjectRef, _ other: borrowing [Int]) -> Span<Int> {
+  // expected-note @-1 {{it depends on the lifetime of argument 'ref'}}
+  ref.value.items.span // expected-error {{lifetime-dependent value escapes its scope}}
 } // expected-note {{this use causes the lifetime-dependent value to escape}}
 
 struct Composite: ~Copyable {

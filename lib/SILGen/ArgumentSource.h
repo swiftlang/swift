@@ -226,6 +226,7 @@ public:
   Expr *findStorageReferenceExprForMoveOnly(SILGenFunction &SGF,
                                       StorageReferenceOperationKind refKind) &&;
   Expr *findStorageReferenceExprForBorrowExpr(SILGenFunction &SGF) &&;
+  Expr *findDereferencedBorrowExpr() &&;
 
   /// Given that this source is an expression, extract and clear
   /// that expression.
