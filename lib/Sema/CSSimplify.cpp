@@ -11059,8 +11059,7 @@ performMemberLookup(ConstraintKind constraintKind, DeclNameRef memberName,
     if (!shouldAttemptFixes()) {
       if (auto *proto = decl->getDeclContext()->getSelfProtocolDecl()) {
         if (!instanceTy->isExistentialType()) {
-          if (auto conformance = checkConformanceWithoutContext(instanceTy, proto,
-                                                                /*allowMissing=*/true)) {
+          if (auto conformance = CC.checkConformanceWithoutContext(instanceTy, proto)) {
             if (conformance->isInvalid()) {
               result.addUnviable(
                   candidate,
