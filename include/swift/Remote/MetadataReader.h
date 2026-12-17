@@ -2701,6 +2701,11 @@ private:
     // Low bit set in the offset indicates that the offset leads to the absolute
     // address in memory.
     if (indirect) {
+      // The hook's contract only covers offsets whose low bit encodes
+      // directness; ObjC references also encode isObjC in the next bit.
+      if (!isObjC)
+        resultAddress = Reader->resolveIndirectAddressAtOffset(
+            targetAddress, signext, /*directnessEncodedInOffset=*/true);
       if (!Reader->template readRemoteAddress<StoredPointer>(resultAddress,
                                                              resultAddress))
         return RemoteAddress();
