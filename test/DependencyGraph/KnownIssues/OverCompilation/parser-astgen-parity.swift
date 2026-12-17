@@ -1,7 +1,9 @@
 // C++ parser and `ParserASTGen` must emit identical fingerprints for the same
 // unchanged source so downstream clients do not over-compile when a module or
-// file switches parsers. Today ASTGen diverges on token framing, type bodies,
-// and closure control-flow blocks (rdar://195095019).
+// file switches parsers. Today the C++ parser hashes some tokens twice (e.g.
+// those it skips while looking ahead for a declaration), so the source file
+// interface hashes differ (rdar://195095019). The C++ runs disable
+// `ParserASTGen` so they stay C++ under `--param swift_parser_astgen`.
 // REQUIRES: swift_feature_ParserASTGen
 // REQUIRES: swift_swift_parser
 // XFAIL: *
@@ -10,7 +12,9 @@
 // RUN: split-file %s %t
 
 // Cross-module (consumer `client-Use` keeps identical flags):
-// RUN: %emit-module-deps -module-name A -o %t/cpp/A.swiftmodule %t/Corpus.swift
+// RUN: %emit-module-deps -module-name A \
+// RUN:   -disable-experimental-feature ParserASTGen \
+// RUN:   -o %t/cpp/A.swiftmodule %t/Corpus.swift
 // RUN: %emit-module-deps -module-name A \
 // RUN:   -enable-experimental-feature ParserASTGen \
 // RUN:   -o %t/astgen/A.swiftmodule %t/Corpus.swift
@@ -22,8 +26,10 @@
 // RUN:   --users %t/client-Use.swiftdeps | %FileCheck --check-prefix=CROSS %s
 
 // Intra-module:
-// RUN: %compile-deps -module-name A -primary-file %t/Corpus.swift \
-// RUN:   %t/Use.swift -emit-reference-dependencies-path %t/Corpus-cpp.swiftdeps
+// RUN: %compile-deps -module-name A \
+// RUN:   -disable-experimental-feature ParserASTGen \
+// RUN:   -primary-file %t/Corpus.swift %t/Use.swift \
+// RUN:   -emit-reference-dependencies-path %t/Corpus-cpp.swiftdeps
 // RUN: %compile-deps -module-name A \
 // RUN:   -enable-experimental-feature ParserASTGen \
 // RUN:   -primary-file %t/Corpus.swift %t/Use.swift \
