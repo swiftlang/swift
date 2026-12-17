@@ -509,6 +509,12 @@ ERROR(specialized_declaration_body_unavailable,none,
       "built with cross-module optimization|which can't be specialized, e.g. "
       "because it's 'dynamic' or '@_optimize(none)'}1", (DeclName, bool))
 
+ERROR(specialize_target_body_unavailable,none,
+      "cannot export a specialization of '%0' because its body is not "
+      "available in this compilation unit; it requires whole-module "
+      "compilation, or '@inlinable' if defined in another module",
+      (StringRef))
+
 // Arithmetic diagnostics.
 ERROR(integer_conversion_overflow,none,
       "integer overflows when converted from %0 to %1",
