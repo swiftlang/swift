@@ -1226,6 +1226,27 @@ swift::deriveRequirementViaMacro(DerivedConformance &derived,
   return witness;
 }
 
+AvailabilityContext
+swift::availabilityContextForDerivedMembers(const DeclContext *conformanceDC) {
+  auto &ctx = conformanceDC->getASTContext();
+  auto deploymentTarget = AvailabilityContext::forDeploymentTarget(ctx);
+
+  // A derived member can only run where the enum or extension that declares
+  // the conformance is available, so the restrictions on an element that it
+  // already imposes don't need to be checked again at runtime.
+  auto availability =
+      AvailabilityContext::forDeclSignature(conformanceDC->getAsDecl());
+  availability.constrainWithContext(deploymentTarget, ctx);
+
+  // An unavailable context ignores the unavailability of the elements, but the
+  // derived members must still leave out the elements that can never be
+  // reached. Compare the elements with the deployment target instead.
+  if (availability.isUnavailable())
+    return deploymentTarget;
+
+  return availability;
+}
+
 bool swift::checkAvailabilityForElement(
     const EnumElementDecl *elt, AvailabilityContext availabilityContext,
     SmallVectorImpl<AvailabilityQuery> &availabilityQueries) {
@@ -1358,8 +1379,8 @@ static void printRawValueLiteral(llvm::raw_ostream &out,
 /// Prints a string containing swift syntax describing the case \p  decl with
 /// relevant information to \p out.
 static void printEnumCaseInfo(llvm::raw_ostream &out,
-                              const EnumElementDecl *decl) {
-  auto &C = decl->getASTContext();
+                              const EnumElementDecl *decl,
+                              AvailabilityContext availabilityContext) {
   // Escape names as they must appear in source so a keyword-named case or
   // label (`init`, `class`, ...) round-trips as a valid reference in the
   // macros.
@@ -1378,7 +1399,6 @@ static void printEnumCaseInfo(llvm::raw_ostream &out,
                   name.str(), PrintNameContext::FunctionParameterExternal));
         }
       });
-  auto availabilityContext = AvailabilityContext::forDeploymentTarget(C);
   SmallVector<AvailabilityQuery, 2> availabilityQueries;
   bool isConstructible = checkAvailabilityForElement(decl, availabilityContext,
                                                      availabilityQueries);
@@ -1404,14 +1424,18 @@ static void printEnumCaseInfo(llvm::raw_ostream &out,
   out << "])";
 }
 
-std::string swift::getEnumTypeInfoString(EnumDecl *decl) {
+std::string swift::getEnumTypeInfoString(EnumDecl *decl,
+                                         const DeclContext *conformanceDC) {
   std::string s;
   llvm::raw_string_ostream out(s);
   out << "EnumTypeInfo(isObjC: " << (decl->isObjC() ? "true" : "false")
       << ", cases: [";
-  llvm::interleaveComma(
-      decl->getAllElements(), out,
-      [&](const EnumElementDecl *elem) { printEnumCaseInfo(out, elem); });
+  auto availabilityContext =
+      availabilityContextForDerivedMembers(conformanceDC);
+  llvm::interleaveComma(decl->getAllElements(), out,
+                        [&](const EnumElementDecl *elem) {
+                          printEnumCaseInfo(out, elem, availabilityContext);
+                        });
   out << "], rawTypeName: ";
   if (Type rawType = decl->getRawType()) {
     out << QuotedString(rawType->getString());
@@ -1424,8 +1448,9 @@ std::string swift::getEnumTypeInfoString(EnumDecl *decl) {
 
 /// Prints a string containing swift syntax describing the enum \p
 /// decl with relevant information to \p out.
-static void printEnumTypeKind(llvm::raw_ostream &out, EnumDecl *decl) {
-  out << "enumLike(" << getEnumTypeInfoString(decl) << ")";
+static void printEnumTypeKind(llvm::raw_ostream &out, EnumDecl *decl,
+                              const DeclContext *conformanceDC) {
+  out << "enumLike(" << getEnumTypeInfoString(decl, conformanceDC) << ")";
 }
 
 /// Prints a string containing swift syntax describing the stored property \p
@@ -1457,10 +1482,10 @@ static void printStructTypeKind(llvm::raw_ostream &out, StructDecl *decl) {
 /// Prints a string containing swift syntax describing \p decl with relevant
 /// information to \p out. For the moment, only struct and enum types are
 /// supported.
-static void printNominalTypeKind(llvm::raw_ostream &out,
-                                 NominalTypeDecl *decl) {
+static void printNominalTypeKind(llvm::raw_ostream &out, NominalTypeDecl *decl,
+                                 const DeclContext *conformanceDC) {
   if (auto *enumDecl = dyn_cast<EnumDecl>(decl)) {
-    printEnumTypeKind(out, enumDecl);
+    printEnumTypeKind(out, enumDecl, conformanceDC);
     return;
   }
 
@@ -1488,7 +1513,7 @@ std::string swift::getNominalTypeInfoString(DerivedConformance &derived) {
   llvm::raw_string_ostream out(res);
   out << "NominalTypeInfo(name: " << QuotedString(derived.Nominal->getNameStr())
       << ", kind: ";
-  printNominalTypeKind(out, derived.Nominal);
+  printNominalTypeKind(out, derived.Nominal, derived.getConformanceContext());
   out << ", isUnsafe: " << (isUnsafe ? "true" : "false")
       << ", isNoncopyable: " << (isNoncopyable ? "true" : "false") << ")";
   return res;

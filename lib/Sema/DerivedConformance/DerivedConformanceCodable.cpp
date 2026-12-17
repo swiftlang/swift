@@ -1110,7 +1110,8 @@ deriveBodyEncodable_enum_encode(AbstractFunctionDecl *encodeDecl, void *) {
 
   auto *funcDC = cast<DeclContext>(encodeDecl);
   auto &C = funcDC->getASTContext();
-  auto availabilityContext = AvailabilityContext::forDeploymentTarget(C);
+  auto availabilityContext =
+      availabilityContextForDerivedMembers(conformanceDC);
 
   // We'll want the CodingKeys enum for this type, potentially looking through
   // a typealias.
@@ -1661,7 +1662,8 @@ deriveBodyDecodable_enum_init(AbstractFunctionDecl *initDecl, void *) {
 
   auto *funcDC = cast<DeclContext>(initDecl);
   auto &C = funcDC->getASTContext();
-  auto availabilityContext = AvailabilityContext::forDeploymentTarget(C);
+  auto availabilityContext =
+      availabilityContextForDerivedMembers(conformanceDC);
 
   // We'll want the CodingKeys enum for this type, potentially looking through
   // a typealias.

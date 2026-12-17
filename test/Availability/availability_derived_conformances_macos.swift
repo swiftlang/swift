@@ -446,3 +446,123 @@ public enum DecodableEnum: Decodable {
   // CHECK-NEXT:      }
   // CHECK-NEXT:    }
 }
+
+// The availability of the enum or extension that declares the conformance
+// already restricts where a derived member can run, so only restrictions beyond
+// it need a guard.
+
+// CHECK-LABEL:  public enum IntroducedAfterDeploymentEnum : Int {
+
+@available(macOS 10.55, *)
+public enum IntroducedAfterDeploymentEnum: Int {
+  case inheritsAvailability = 0
+
+  @available(macOS 10.55, *)
+  case introducedWithEnum = 1
+
+  @available(macOS 10.56, *)
+  case introducedAfterEnum = 2
+
+  // CHECK-LABEL:   public init?(rawValue: Int) {
+  // CHECK-NEXT:     switch rawValue {
+  // CHECK-NEXT:     case 0:
+  // CHECK-NEXT:       self = IntroducedAfterDeploymentEnum.inheritsAvailability
+  // CHECK-NEXT:     case 1:
+  // CHECK-NEXT:       self = IntroducedAfterDeploymentEnum.introducedWithEnum
+  // CHECK-NEXT:     case 2:
+  // CHECK-NEXT:       guard #available(macOS 10.56, *) else {
+  // CHECK-NEXT:         return nil
+  // CHECK-NEXT:       }
+  // CHECK-NEXT:       self = IntroducedAfterDeploymentEnum.introducedAfterEnum
+  // CHECK-NEXT:     default:
+  // CHECK-NEXT:       return nil
+  // CHECK-NEXT:     }
+  // CHECK-NEXT:   }
+}
+
+// CHECK-LABEL:  public enum ExtensionConformanceEnum {
+
+public enum ExtensionConformanceEnum {
+  case alwaysAvailable
+
+  @available(macOS 10.55, *)
+  case introducedWithExtension
+
+  @available(macOS 10.56, *)
+  case introducedAfterExtension
+}
+
+// CHECK-LABEL:  extension ExtensionConformanceEnum : CodingKey {
+// CHECK:          public init?(stringValue: String) {
+// CHECK-NEXT:       switch stringValue {
+// CHECK-NEXT:       case "alwaysAvailable":
+// CHECK-NEXT:         self = ExtensionConformanceEnum.alwaysAvailable
+// CHECK-NEXT:       case "introducedWithExtension":
+// CHECK-NEXT:         self = ExtensionConformanceEnum.introducedWithExtension
+// CHECK-NEXT:       case "introducedAfterExtension":
+// CHECK-NEXT:         guard #available(macOS 10.56, *) else {
+// CHECK-NEXT:           return nil
+// CHECK-NEXT:         }
+// CHECK-NEXT:         self = ExtensionConformanceEnum.introducedAfterExtension
+// CHECK-NEXT:       default:
+// CHECK-NEXT:         return nil
+// CHECK-NEXT:       }
+// CHECK-NEXT:     }
+
+@available(macOS 10.55, *)
+extension ExtensionConformanceEnum: CodingKey {}
+
+// CHECK-LABEL:  extension ExtensionConformanceEnum : Decodable {
+// CHECK:          public init(from decoder: any Decoder) throws {
+// CHECK:            switch onlyKey {
+// CHECK-NEXT:       case .alwaysAvailable:
+// CHECK-NEXT:         let nestedContainer = {{.*}}
+// CHECK-EMPTY:
+// CHECK-NEXT:         unsafe self = ExtensionConformanceEnum.alwaysAvailable
+// CHECK-NEXT:       case .introducedWithExtension:
+// CHECK-NEXT:         let nestedContainer = {{.*}}
+// CHECK-EMPTY:
+// CHECK-NEXT:         unsafe self = ExtensionConformanceEnum.introducedWithExtension
+// CHECK-NEXT:       case .introducedAfterExtension:
+// CHECK-NEXT:         guard #available(macOS 10.56, *) else {
+// CHECK-NEXT:           throw DecodingError.dataCorrupted({{.*}}"Unavailable enum element encountered."{{.*}})
+// CHECK-NEXT:         }
+// CHECK-NEXT:         let nestedContainer = {{.*}}
+// CHECK-EMPTY:
+// CHECK-NEXT:         unsafe self = ExtensionConformanceEnum.introducedAfterExtension
+// CHECK-NEXT:       }
+// CHECK-NEXT:     }
+
+@available(macOS 10.55, *)
+extension ExtensionConformanceEnum: Decodable {}
+
+// The elements of an unavailable enum are compared with the deployment target,
+// so the derived members still leave out the elements that can never be
+// reached.
+
+// CHECK-LABEL:  public enum UnavailableOnMacOSEnum : Int {
+
+@available(macOS, unavailable)
+public enum UnavailableOnMacOSEnum: Int {
+  case inheritsAvailability = 0
+
+  @available(macOS, unavailable)
+  case unavailableOnMacOS = 1
+
+  @available(macOS 10.55, *)
+  case introducedAfterDeployment = 2
+
+  // CHECK-LABEL:   public init?(rawValue: Int) {
+  // CHECK-NEXT:     switch rawValue {
+  // CHECK-NEXT:     case 0:
+  // CHECK-NEXT:       self = UnavailableOnMacOSEnum.inheritsAvailability
+  // CHECK-NEXT:     case 2:
+  // CHECK-NEXT:       guard #available(macOS 10.55, *) else {
+  // CHECK-NEXT:         return nil
+  // CHECK-NEXT:       }
+  // CHECK-NEXT:       self = UnavailableOnMacOSEnum.introducedAfterDeployment
+  // CHECK-NEXT:     default:
+  // CHECK-NEXT:       return nil
+  // CHECK-NEXT:     }
+  // CHECK-NEXT:   }
+}

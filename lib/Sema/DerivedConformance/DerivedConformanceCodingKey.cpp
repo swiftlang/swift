@@ -254,10 +254,10 @@ deriveBodyCodingKey_init_stringValue(AbstractFunctionDecl *initDecl, void *) {
   // }
   auto *parentDC = initDecl->getDeclContext();
   auto &C = parentDC->getASTContext();
-  auto availabilityContext = AvailabilityContext::forDeploymentTarget(C);
 
   auto *enumDecl = parentDC->getSelfEnumDecl();
   Type enumType = parentDC->getDeclaredTypeInContext();
+  auto availabilityContext = availabilityContextForDerivedMembers(parentDC);
 
   auto elements = enumDecl->getAllElements();
   if (elements.empty() /* empty enum */) {

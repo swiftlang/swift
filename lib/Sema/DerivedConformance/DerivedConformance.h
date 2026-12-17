@@ -493,6 +493,12 @@ deriveRequirementViaMacro(DerivedConformance &derived, ValueDecl *requirement,
 /// for by producing valid swift syntax.
 std::string getNominalTypeInfoString(DerivedConformance &derived);
 
+/// Returns the availability context in which to check the elements of an enum
+/// that a member derived in \p conformanceDC refers to. \p conformanceDC is
+/// the enum or the extension that declares the conformance.
+AvailabilityContext
+availabilityContextForDerivedMembers(const DeclContext *conformanceDC);
+
 /// Checks whether the case may be reached at runtime. If it can never be
 /// reached, returns false. Otherwise, returns true and appends a query to
 /// \c availabilityQueries for each domain that the case must be checked in at
@@ -503,7 +509,8 @@ bool checkAvailabilityForElement(
 
 /// Get a string describing the enum type we are deriving a conformance
 /// for by producing valid swift syntax.
-std::string getEnumTypeInfoString(EnumDecl *decl);
+std::string getEnumTypeInfoString(EnumDecl *decl,
+                                  const DeclContext *conformanceDC);
 } // namespace swift
 
 #endif
