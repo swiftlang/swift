@@ -2008,7 +2008,8 @@ struct PartitionOpBuilder {
   }
 
   void addMerge(TrackableValue destValue, Operand *srcOperand,
-                RegionMergeReason reason = RegionMergeReason::Unknown) {
+                RegionMergeReason reason = RegionMergeReason::Unknown,
+                RegionFeatures features = {}) {
     if (destValue.isSendable())
       return;
     auto rep = destValue.getRepresentative().getValue();
@@ -2021,20 +2022,21 @@ struct PartitionOpBuilder {
 
     currentInstPartitionOps->emplace_back(
         PartitionOp::Merge(lookupValueID(rep), lookupValueID(srcOperand->get()),
-                           reason, srcOperand));
+                           reason, srcOperand, features));
   }
 
   /// Mark \p value artifically as being part of an actor-isolated region by
   /// introducing a new fake actor introducing representative and merging them.
   void addActorIntroducingInst(TrackableValue sourceValue,
                                Operand *sourceOperand,
-                               SILIsolationInfo actorIsolation) {
+                               SILIsolationInfo actorIsolation,
+                               RegionFeatures features = {}) {
     auto elt = getActorIntroducingRepresentative(actorIsolation);
     currentInstPartitionOps->emplace_back(
         PartitionOp::AssignFresh(elt, currentInst));
     currentInstPartitionOps->emplace_back(PartitionOp::Merge(
         elt, sourceValue.getID(), RegionMergeReason::ActorIntroducingInst,
-        sourceOperand));
+        sourceOperand, features));
   }
 
   void addActorIntroducingInst(
@@ -2508,9 +2510,13 @@ class PartitionOpTranslator {
   /// noncopyable closure, which are merged into the closure's region, they are
   /// merged with each other and with the other non-sending arguments and
   /// results of the call, \p nonSendingOperands and \p nonSendingResults.
+  ///
+  /// If the call's callee is a closure, \p calleeClosure, it can also tie the
+  /// captures to its own captures through the parameters or result of the
+  /// closure, so they are merged with it as well.
   void tryUndoSendOfValuesCapturedByNonescapingNoncopyableClosure(
       Operand *argument, ArrayRef<Operand *> nonSendingOperands,
-      ArrayRef<SILValue> nonSendingResults) {
+      ArrayRef<SILValue> nonSendingResults, Operand *calleeClosure) {
     // Dig up partial_apply that represents the closure.
     auto *pai = getUnderlyingPartialApply(argument->get());
     if (!pai || !pai->hasCalledAtMostOnceSemantics())
@@ -2554,7 +2560,8 @@ class PartitionOpTranslator {
 
     // The other non-sending arguments and results of the call are already in
     // the closure's region, so merge into any one of them. If there are none,
-    // don't merge into the closure's region, which is actor-isolated.
+    // don't merge into the closure's region, which is actor-isolated, unless
+    // a closure callee could tie the captures to it (see below).
     auto isNonSendable = [&](SILValue value) {
       auto trackedValue = tryToTrackValue(value);
       return trackedValue && trackedValue->value.isNonSendable();
@@ -2573,6 +2580,11 @@ class PartitionOpTranslator {
         dest = result;
     }
 
+    // translateClosureCalleeMerge has already merged a closure callee with the
+    // other non-sending arguments and results of the call, so we only need to
+    // merge it with the captures if there are none.
+    bool mergeCalleeClosure = calleeClosure && !dest;
+
     auto capturesToMerge = ArrayRef(unsentCaptures);
     if (!dest) {
       dest = capturesToMerge.front()->get();
@@ -2580,6 +2592,14 @@ class PartitionOpTranslator {
     }
     translateSILMerge(dest, capturesToMerge, /*requireOperands=*/false,
                       RegionMergeReason::NonisolatedFunction);
+
+    if (mergeCalleeClosure) {
+      auto calleeResult = tryToTrackValue(calleeClosure->get());
+      if (calleeResult && calleeResult->value.isNonSendable())
+        builder.addMerge(tryToTrackValue(dest)->value, calleeClosure,
+                         RegionMergeReason::NonisolatedFunction,
+                         RegionFeature::ClosureCalleeMerge);
+    }
   }
 
 public:
@@ -3167,18 +3187,24 @@ public:
     // of their un-sent captures.
     SmallVector<Operand *, 2> nonescapingCalledAtMostOnceArguments;
     SmallVector<Operand *, 8> sendingIndirectResults;
+    Operand *calleeClosure = nullptr;
 
     // NOTE: We want to process indirect parameters as if they are
     // parameters... so we process them in nonSendingParameters.
     for (auto &op : fas->getAllOperands()) {
-      // If op is the callee operand or type dependent operand, skip it.
+      // If op is a type dependent operand, skip it.
       if (op.isTypeDependent())
         continue;
 
       if (fas.isCalleeOperand(op)) {
-        if (auto calleeResult = tryToTrackValue(op.get())) {
+        if (auto calleeResult = tryToTrackValue(op.get()))
           builder.addRequire(*calleeResult);
-        }
+
+        // A closure may capture non-Sendable state that the call could connect
+        // with its arguments and results. As such, we need to conservatively
+        // merge it with them below.
+        if (op.get()->getType().isFunctionTypeWithContext())
+          calleeClosure = &op;
         continue;
       }
 
@@ -3236,15 +3262,19 @@ public:
         nonSendingResults = applyResults;
       for (Operand *op : nonescapingCalledAtMostOnceArguments) {
         tryUndoSendOfValuesCapturedByNonescapingNoncopyableClosure(
-            op, nonSendingParameters, nonSendingResults);
+            op, nonSendingParameters, nonSendingResults, calleeClosure);
       }
     };
 
     // If our result is not a 'sending' result, just do the normal multi-assign.
     if (!type->hasSendingResult()) {
-      return translateSILMultiAssign(
+      translateSILMultiAssign(
           applyResults, ArrayRef<Operand *>(), nonSendingParameters,
           RegionMergeReason::NonisolatedFunction, isolationInfo);
+      if (calleeClosure)
+        translateClosureCalleeMerge(calleeClosure, nonSendingParameters,
+                                    applyResults, isolationInfo);
+      return;
     }
 
     // If our result is a 'sending' result, then pass in empty as our results,
@@ -3252,6 +3282,9 @@ public:
     ArrayRef<SILValue> empty;
     translateSILMultiAssign(empty, ArrayRef<Operand *>(), nonSendingParameters,
                             {});
+    if (calleeClosure)
+      translateClosureCalleeMerge(calleeClosure, nonSendingParameters, empty,
+                                  {});
 
     // Sending direct results.
     for (SILValue result : applyResults) {
@@ -3266,6 +3299,53 @@ public:
         builder.addAssignFresh(lookupResult->value);
       }
     }
+  }
+
+  /// Merge the region of \p calleeOperand, a called closure, with the regions
+  /// of the non-'sending' \p parameters and \p results of the call, which
+  /// translateSILMultiAssign has already merged together.
+  ///
+  /// We mark the merged region with RegionFeature::ClosureCalleeMerge so that
+  /// we can tell apart the errors that we find only because of this merge.
+  ///
+  /// If there are no parameters or results to merge with but the call has
+  /// \p isolationInfo, we instead merge the callee with that isolation like
+  /// translateSILMultiAssign does for its operands. This gives the callee's
+  /// region the isolation of the call, which we name in diagnostics.
+  void translateClosureCalleeMerge(Operand *calleeOperand,
+                                   ArrayRef<Operand *> parameters,
+                                   ArrayRef<SILValue> results,
+                                   SILIsolationInfo isolationInfo) {
+    auto calleeResult = tryToTrackValue(calleeOperand->get());
+    if (!calleeResult || calleeResult->value.isSendable())
+      return;
+
+    // Merge into the region of the first parameter, or the first result if we
+    // do not have any. This matters when that parameter is a 'sending' indirect
+    // result since we diagnose merges of non-disconnected regions into it.
+    auto mergeInto = [&](SILValue value) -> bool {
+      auto lookupResult = tryToTrackValue(value);
+      if (!lookupResult || lookupResult->value.isSendable())
+        return false;
+
+      builder.addMerge(lookupResult->value, calleeOperand,
+                       RegionMergeReason::NonisolatedFunction,
+                       RegionFeature::ClosureCalleeMerge);
+      return true;
+    };
+
+    for (Operand *parameter : parameters)
+      if (mergeInto(parameter->get()))
+        return;
+
+    for (SILValue result : results)
+      if (mergeInto(result))
+        return;
+
+    if (isolationInfo)
+      builder.addActorIntroducingInst(calleeResult->value, calleeOperand,
+                                      isolationInfo,
+                                      RegionFeature::ClosureCalleeMerge);
   }
 
   void translateSILApply(SILInstruction *inst) {
