@@ -61,7 +61,9 @@ follows:
 +-----------------+---------+--------------------------------------------------+
 | unwind          | auto    | Specifies which unwind algorithm to use.         |
 |                 |         | ``auto`` means to choose appropriately for the   |
-|                 |         | platform.                                        |
+|                 |         | platform; ``fast`` and ``precise`` currently     |
+|                 |         | behave the same as ``auto``.  ``fp`` walks the   |
+|                 |         | frame pointers without following async frames.   |
 +-----------------+---------+--------------------------------------------------+
 | preset          | auto    | Specifies which set of preset formatting options |
 |                 |         | to use.  Options are ``friendly``, ``medium`` or |

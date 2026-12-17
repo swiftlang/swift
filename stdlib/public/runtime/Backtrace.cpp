@@ -296,6 +296,7 @@ const char *algorithmToString(UnwindAlgorithm algorithm) {
   case UnwindAlgorithm::Auto: return "Auto";
   case UnwindAlgorithm::Fast: return "Fast";
   case UnwindAlgorithm::Precise: return "Precise";
+  case UnwindAlgorithm::FramePointer: return "FramePointer";
   }
 }
 
@@ -722,6 +723,8 @@ _swift_processBacktracingSetting(llvm::StringRef key,
       _swift_backtraceSettings.algorithm = UnwindAlgorithm::Fast;
     else if (value.equals_insensitive("precise"))
       _swift_backtraceSettings.algorithm = UnwindAlgorithm::Precise;
+    else if (value.equals_insensitive("fp"))
+      _swift_backtraceSettings.algorithm = UnwindAlgorithm::FramePointer;
     else if (!_swift_backtraceSettings.suppressWarnings) {
       swift::warning(0,
                      "swift runtime: unknown unwind algorithm '%.*s'\n",
@@ -1392,6 +1395,9 @@ _swift_spawnBacktracer(CrashInfo *crashInfo)
   switch (_swift_backtraceSettings.algorithm) {
   case UnwindAlgorithm::Fast:
     backtracer_argv[2] = "fast";
+    break;
+  case UnwindAlgorithm::FramePointer:
+    backtracer_argv[2] = "fp";
     break;
   default:
     backtracer_argv[2] = "precise";

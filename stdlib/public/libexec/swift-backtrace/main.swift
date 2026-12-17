@@ -26,6 +26,7 @@ import WinSDK
 @_spi(Formatting) import Runtime
 @_spi(Contexts) import Runtime
 @_spi(Registers) import Runtime
+@_spi(Unwinders) import Runtime
 @_spi(MemoryReaders) import Runtime
 @_spi(CrashLog) import Runtime
 
@@ -34,6 +35,18 @@ internal struct SwiftBacktrace {
   enum UnwindAlgorithm {
     case fast
     case precise
+    case framePointer
+
+    var backtraceAlgorithm: Backtrace.UnwindAlgorithm {
+      switch self {
+        case .fast:
+          return .fast
+        case .precise:
+          return .precise
+        case .framePointer:
+          return .framePointer
+      }
+    }
   }
 
   enum Preset {
@@ -165,7 +178,8 @@ Generate a backtrace for the parent process.
 
 --unwind <algorithm>
 -u <algorithm>          Set the unwind algorithm to use.  Supported algorithms
-                        are "fast" and "precise".
+                        are "fast", "precise" and "fp".  "fp" walks the frame
+                        pointers without following async frames.
 
 --demangle [<bool>]
 -d [<bool>]             Set whether or not to demangle identifiers.
@@ -254,6 +268,8 @@ Generate a backtrace for the parent process.
               args.unwindAlgorithm = .fast
             case "precise":
               args.unwindAlgorithm = .precise
+            case "fp":
+              args.unwindAlgorithm = .framePointer
             default:
               print("swift-backtrace: unknown unwind algorithm '\(v)'",
                     to: &standardError)
@@ -606,12 +622,14 @@ Generate a backtrace for the parent process.
                       crashInfoAddr: crashInfoAddr,
                       limit: args.limit, top: args.top,
                       cache: args.cache,
-                      symbolicate: args.symbolicate)
+                      symbolicate: args.symbolicate,
+                      unwind: args.unwindAlgorithm.backtraceAlgorithm)
       #else
       target = Target(crashInfoAddr: crashInfoAddr,
                       limit: args.limit, top: args.top,
                       cache: args.cache,
-                      symbolicate: args.symbolicate)
+                      symbolicate: args.symbolicate,
+                      unwind: args.unwindAlgorithm.backtraceAlgorithm)
       #endif
 
       currentThread = target!.crashingThreadNdx
