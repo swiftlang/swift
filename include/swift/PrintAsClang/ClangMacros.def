@@ -110,7 +110,7 @@ CLANG_MACRO_CONDITIONAL("SWIFT_METHOD_FAMILY", \
                         "__has_attribute(objc_method_family)",
                         "__attribute__((objc_method_family(X)))")
 
-CLANG_MACRO_CONDITIONAL("SWIFT_NOESCAPE", , \
+CLANG_MACRO_CONDITIONAL("SWIFT_CLANG_NOESCAPE", , \
                         "__has_attribute(noescape)", \
                         "__attribute__((noescape))")
 

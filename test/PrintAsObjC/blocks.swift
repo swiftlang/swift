@@ -27,18 +27,18 @@ typealias MyBlockWithNoescapeParam = (() -> ()) -> Int
   // CHECK-NEXT: - (void)manyArguments:(void (^ _Nonnull)(float, float, double, double))input;
   @objc func manyArguments(_ input: @escaping (Float, Float, Double, Double) -> ()) {}
 
-  // CHECK-NEXT: - (void)blockTakesBlock:(void (^ _Nonnull)(SWIFT_NOESCAPE void (^ _Nonnull)(void)))input;
+  // CHECK-NEXT: - (void)blockTakesBlock:(void (^ _Nonnull)(SWIFT_CLANG_NOESCAPE void (^ _Nonnull)(void)))input;
   @objc func blockTakesBlock(_ input: @escaping (() -> ()) -> ()) {}
   
   // CHECK-NEXT: - (void)blockReturnsBlock:(void (^ _Nonnull (^ _Nonnull)(void))(void))input;
   @objc func blockReturnsBlock(_ input: @escaping () -> () -> ()) {}
   
-  // CHECK-NEXT: - (void)blockTakesAndReturnsBlock:(SWIFT_NOESCAPE uint8_t (^ _Nonnull (^ _Nonnull)(SWIFT_NOESCAPE uint16_t (^ _Nonnull)(int16_t)))(int8_t))input;
+  // CHECK-NEXT: - (void)blockTakesAndReturnsBlock:(SWIFT_CLANG_NOESCAPE uint8_t (^ _Nonnull (^ _Nonnull)(SWIFT_CLANG_NOESCAPE uint16_t (^ _Nonnull)(int16_t)))(int8_t))input;
   @objc func blockTakesAndReturnsBlock(_ input:
     ((Int16) -> (UInt16)) ->
                 ((Int8) -> (UInt8))) {}
   
-  // CHECK-NEXT: - (void)blockTakesTwoBlocksAndReturnsBlock:(SWIFT_NOESCAPE uint8_t (^ _Nonnull (^ _Nonnull)(SWIFT_NOESCAPE uint16_t (^ _Nonnull)(int16_t), SWIFT_NOESCAPE uint32_t (^ _Nonnull)(int32_t)))(int8_t))input;
+  // CHECK-NEXT: - (void)blockTakesTwoBlocksAndReturnsBlock:(SWIFT_CLANG_NOESCAPE uint8_t (^ _Nonnull (^ _Nonnull)(SWIFT_CLANG_NOESCAPE uint16_t (^ _Nonnull)(int16_t), SWIFT_CLANG_NOESCAPE uint32_t (^ _Nonnull)(int32_t)))(int8_t))input;
   @objc func blockTakesTwoBlocksAndReturnsBlock(_ input:
     ((Int16) -> (UInt16),
                  (Int32) -> (UInt32)) ->
@@ -65,7 +65,7 @@ typealias MyBlockWithNoescapeParam = (() -> ()) -> Int
   // CHECK-NEXT: - (void)namedArguments:(void (^ _Nonnull)(float, float, double, double))input;
   @objc func namedArguments(_ input: @escaping (_ f1: Float, _ f2: Float, _ d1: Double, _ d2: Double) -> ()) {}
   
-  // CHECK-NEXT: - (void)blockTakesNamedBlock:(void (^ _Nonnull)(SWIFT_NOESCAPE void (^ _Nonnull)(void)))input;
+  // CHECK-NEXT: - (void)blockTakesNamedBlock:(void (^ _Nonnull)(SWIFT_CLANG_NOESCAPE void (^ _Nonnull)(void)))input;
   @objc func blockTakesNamedBlock(_ input: @escaping (_ block: () -> ()) -> ()) {}
   
   // CHECK-NEXT: - (void (^ _Nullable)(NSObject * _Nonnull))returnsBlockWithNamedInput SWIFT_WARN_UNUSED_RESULT;
@@ -73,7 +73,7 @@ typealias MyBlockWithNoescapeParam = (() -> ()) -> Int
     return nil
   }
 
-  // CHECK-NEXT: - (void)blockWithKeyword:(SWIFT_NOESCAPE NSInteger (^ _Nonnull)(NSInteger))_Nullable_;
+  // CHECK-NEXT: - (void)blockWithKeyword:(SWIFT_CLANG_NOESCAPE NSInteger (^ _Nonnull)(NSInteger))_Nullable_;
   @objc func blockWithKeyword(_ _Nullable: (_ `class`: Int) -> Int) {}
 
   // CHECK-NEXT: - (NSInteger (* _Nonnull)(NSInteger))functionPointers:(NSInteger (* _Nonnull)(NSInteger))input SWIFT_WARN_UNUSED_RESULT;
@@ -82,16 +82,16 @@ typealias MyBlockWithNoescapeParam = (() -> ()) -> Int
     return input
   }
 
-  // CHECK-NEXT: - (void)blockWithBlockTypealias:(SWIFT_NOESCAPE NSInteger (^ _Nonnull)(void (^ _Nonnull)(void)))block;
+  // CHECK-NEXT: - (void)blockWithBlockTypealias:(SWIFT_CLANG_NOESCAPE NSInteger (^ _Nonnull)(void (^ _Nonnull)(void)))block;
   @objc func blockWithBlockTypealias(_ block: MyBlockWithEscapingParam) {}
 
   // CHECK-NEXT: - (void)blockWithBlockTypealias2:(NSInteger (^ _Nonnull)(void (^ _Nonnull)(void)))block;
   @objc func blockWithBlockTypealias2(_ block: @escaping MyBlockWithEscapingParam) {}
 
-  // CHECK-NEXT: - (void)blockWithBlockTypealias3:(SWIFT_NOESCAPE NSInteger (^ _Nonnull)(SWIFT_NOESCAPE void (^ _Nonnull)(void)))block;
+  // CHECK-NEXT: - (void)blockWithBlockTypealias3:(SWIFT_CLANG_NOESCAPE NSInteger (^ _Nonnull)(SWIFT_CLANG_NOESCAPE void (^ _Nonnull)(void)))block;
   @objc func blockWithBlockTypealias3(_ block: MyBlockWithNoescapeParam) {}
 
-  // CHECK-NEXT: - (void)blockWithBlockTypealias4:(NSInteger (^ _Nonnull)(SWIFT_NOESCAPE void (^ _Nonnull)(void)))block;
+  // CHECK-NEXT: - (void)blockWithBlockTypealias4:(NSInteger (^ _Nonnull)(SWIFT_CLANG_NOESCAPE void (^ _Nonnull)(void)))block;
   @objc func blockWithBlockTypealias4(_ block: @escaping MyBlockWithNoescapeParam) {}
 
   // CHECK-NEXT: - (void)functionPointerTakesAndReturnsFunctionPointer:(NSInteger (* _Nonnull (^ _Nonnull (* _Nonnull)(NSInteger))(NSInteger))(NSInteger))input;

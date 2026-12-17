@@ -18,11 +18,11 @@ import ObjectiveC
   // FIXME: The importer loses __attribute__((noescape)) for params of imported function types.
   // https://github.com/apple/swift/issues/45134
   
-  // CHECK-NEXT: - (void)noescapeParam1:(SWIFT_NOESCAPE PlainBlock _Nonnull)input;
-  // CHECK-NEXT: - (void)noescapeParam2:(SWIFT_NOESCAPE BlockWithEscapingParam _Nonnull)input;
-  // CHECK-NEXT: - (void)noescapeParam3:(SWIFT_NOESCAPE BlockWithNoescapeParam _Nonnull)input;
-  // CHECK-NEXT: - (void)noescapeParam4:(SWIFT_NOESCAPE BlockReturningBlockWithEscapingParam _Nonnull)input;
-  // CHECK-NEXT: - (void)noescapeParam5:(SWIFT_NOESCAPE BlockReturningBlockWithNoescapeParam _Nonnull)input;
+  // CHECK-NEXT: - (void)noescapeParam1:(SWIFT_CLANG_NOESCAPE PlainBlock _Nonnull)input;
+  // CHECK-NEXT: - (void)noescapeParam2:(SWIFT_CLANG_NOESCAPE BlockWithEscapingParam _Nonnull)input;
+  // CHECK-NEXT: - (void)noescapeParam3:(SWIFT_CLANG_NOESCAPE BlockWithNoescapeParam _Nonnull)input;
+  // CHECK-NEXT: - (void)noescapeParam4:(SWIFT_CLANG_NOESCAPE BlockReturningBlockWithEscapingParam _Nonnull)input;
+  // CHECK-NEXT: - (void)noescapeParam5:(SWIFT_CLANG_NOESCAPE BlockReturningBlockWithNoescapeParam _Nonnull)input;
   @objc func noescapeParam1(_ input: PlainBlock) {}
   @objc func noescapeParam2(_ input: BlockWithEscapingParam) {}
   @objc func noescapeParam3(_ input: BlockWithNoescapeParam) {}
@@ -40,11 +40,11 @@ import ObjectiveC
   @objc func escapingParam4(_ input: @escaping BlockReturningBlockWithEscapingParam) {}
   @objc func escapingParam5(_ input: @escaping BlockReturningBlockWithNoescapeParam) {}
   
-  // CHECK-NEXT: - (void (^ _Nonnull)(SWIFT_NOESCAPE PlainBlock _Nonnull))resultHasNoescapeParam1 SWIFT_WARN_UNUSED_RESULT;
-  // CHECK-NEXT: - (void (^ _Nonnull)(SWIFT_NOESCAPE BlockWithEscapingParam _Nonnull))resultHasNoescapeParam2 SWIFT_WARN_UNUSED_RESULT;
-  // CHECK-NEXT: - (void (^ _Nonnull)(SWIFT_NOESCAPE BlockWithNoescapeParam _Nonnull))resultHasNoescapeParam3 SWIFT_WARN_UNUSED_RESULT;
-  // CHECK-NEXT: - (void (^ _Nonnull)(SWIFT_NOESCAPE BlockReturningBlockWithEscapingParam _Nonnull))resultHasNoescapeParam4 SWIFT_WARN_UNUSED_RESULT;
-  // CHECK-NEXT: - (void (^ _Nonnull)(SWIFT_NOESCAPE BlockReturningBlockWithNoescapeParam _Nonnull))resultHasNoescapeParam5 SWIFT_WARN_UNUSED_RESULT;
+  // CHECK-NEXT: - (void (^ _Nonnull)(SWIFT_CLANG_NOESCAPE PlainBlock _Nonnull))resultHasNoescapeParam1 SWIFT_WARN_UNUSED_RESULT;
+  // CHECK-NEXT: - (void (^ _Nonnull)(SWIFT_CLANG_NOESCAPE BlockWithEscapingParam _Nonnull))resultHasNoescapeParam2 SWIFT_WARN_UNUSED_RESULT;
+  // CHECK-NEXT: - (void (^ _Nonnull)(SWIFT_CLANG_NOESCAPE BlockWithNoescapeParam _Nonnull))resultHasNoescapeParam3 SWIFT_WARN_UNUSED_RESULT;
+  // CHECK-NEXT: - (void (^ _Nonnull)(SWIFT_CLANG_NOESCAPE BlockReturningBlockWithEscapingParam _Nonnull))resultHasNoescapeParam4 SWIFT_WARN_UNUSED_RESULT;
+  // CHECK-NEXT: - (void (^ _Nonnull)(SWIFT_CLANG_NOESCAPE BlockReturningBlockWithNoescapeParam _Nonnull))resultHasNoescapeParam5 SWIFT_WARN_UNUSED_RESULT;
   @objc func resultHasNoescapeParam1() -> (PlainBlock) -> () { fatalError() }
   @objc func resultHasNoescapeParam2() -> (BlockWithEscapingParam) -> () { fatalError() }
   @objc func resultHasNoescapeParam3() -> (BlockWithNoescapeParam) -> () { fatalError() }
