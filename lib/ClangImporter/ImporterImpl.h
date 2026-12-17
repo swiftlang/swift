@@ -515,7 +515,7 @@ class LLVM_LIBRARY_VISIBILITY ClangImporter::Implementation final
 
 public:
   Implementation(ASTContext &ctx, DependencyTracker *dependencyTracker);
-  ~Implementation();
+  ~Implementation() override;
 
   void setDWARFImporterDelegate(DWARFImporterDelegate *dwarfImporterDelegate) {
     DWARFImporter = dwarfImporterDelegate;

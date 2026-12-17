@@ -72,10 +72,10 @@ public:
                      ModuleDecl::ImportFilter filter) const override {}
 
   virtual void getImportedModulesForLookup(
-      SmallVectorImpl<ImportedModule> &imports) const override {};
+      SmallVectorImpl<ImportedModule> &imports) const override {}
 
   virtual void collectLinkLibraries(
-      ModuleDecl::LinkLibraryCallback callback) const override {};
+      ModuleDecl::LinkLibraryCallback callback) const override {}
 
   Identifier
   getDiscriminatorForPrivateDecl(const Decl *D) const override {

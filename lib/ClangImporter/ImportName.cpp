@@ -1977,19 +1977,7 @@ ImportedName NameImporter::importNameImpl(const clang::NamedDecl *D,
           std::string name;
           llvm::raw_string_ostream nameStream(name);
 
-          const char *kind;
-          if (fieldTagDecl->isStruct())
-            kind = "struct";
-          else if (fieldTagDecl->isClass())
-            kind = "class";
-          else if (fieldTagDecl->isUnion())
-            kind = "union";
-          else if  (fieldTagDecl->isEnum())
-            kind = "enum";
-          else
-            llvm_unreachable("unknown decl kind");
-
-          nameStream << "__Unnamed_" << kind << "_";
+          nameStream << "__Unnamed_" << fieldTagDecl->getKindName() << "_";
           if (field->isAnonymousStructOrUnion()) {
             nameStream << "__Anonymous_field" << field->getFieldIndex();
           } else {

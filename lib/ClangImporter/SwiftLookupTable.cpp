@@ -792,7 +792,7 @@ SwiftLookupTable::lookupGlobalsAsMembers(SerializedSwiftName baseName,
   std::optional<StoredContext> storedContext = translateContext(searchContext);
   if (!storedContext) return { };
 
-  return lookupGlobalsAsMembersImpl(baseName, *storedContext);
+  return lookupGlobalsAsMembersImpl(baseName, storedContext);
 }
 
 SmallVector<SwiftLookupTable::SingleEntry, 4>

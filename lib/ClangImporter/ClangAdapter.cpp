@@ -80,17 +80,11 @@ importer::getDefinitionForClangTypeDecl(const clang::Decl *D) {
 
 static bool isInLocalScope(const clang::Decl *D) {
   const clang::DeclContext *LDC = D->getLexicalDeclContext();
-  while (true) {
-    if (LDC->isFunctionOrMethod())
-      return true;
-    if (!isa<clang::TagDecl>(LDC))
-      return false;
+  for (; isa<clang::TagDecl>(LDC); LDC = LDC->getLexicalParent())
     if (const auto *CRD = dyn_cast<clang::CXXRecordDecl>(LDC))
       if (CRD->isLambda())
         return true;
-    LDC = LDC->getLexicalParent();
-  }
-  return false;
+  return LDC->isFunctionOrMethod();
 }
 
 const clang::Decl *
