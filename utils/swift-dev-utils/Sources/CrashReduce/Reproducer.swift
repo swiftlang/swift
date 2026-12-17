@@ -28,6 +28,11 @@ public struct Reproducer: Sendable {
   var isStackOverflow: Bool
   var issueID: Int?
 
+  enum InputKind: String, Sendable, Codable {
+    case swift, sil
+  }
+  var inputKind: InputKind
+
   var kind: Options.Kind { options.kind }
 
   var primarySig: Signature {
@@ -40,14 +45,15 @@ public struct Reproducer: Sendable {
     self.init(
       signatures: crash.signatures, options: input.options, buffers: input.buffers,
       originalID: input.id, originalPath: crasher.path, crashInfo: crash,
-      isStackOverflow: crash.primary.isStackOverflow, issueID: nil
+      isStackOverflow: crash.primary.isStackOverflow, issueID: nil,
+      inputKind: .swift,
     )
   }
 
   init(
     signatures: KnownSignatures, options: Options, buffers: [Buffer],
     originalID: String?, originalPath: AbsolutePath?, crashInfo: CrashInfo?,
-    isStackOverflow: Bool, issueID: Int?
+    isStackOverflow: Bool, issueID: Int?, inputKind: InputKind
   ) {
     self.signatures = signatures
     self.options = options
@@ -57,9 +63,12 @@ public struct Reproducer: Sendable {
     self.issueID = issueID
     self.originalID = originalID
     self.originalPath = originalPath
+    self.inputKind = inputKind
   }
 
-  static func decoding(_ data: Data) throws -> Self? {
+  static func decoding(
+    _ data: Data, as kind: InputKind = .swift
+  ) throws -> Self? {
     let code = try Code(decoding: data)
     guard let header = try code.reproHeader else { return nil }
     let buffers = try Buffer.makeDefault(
@@ -101,7 +110,8 @@ public struct Reproducer: Sendable {
       originalPath: nil,
       crashInfo: nil,
       isStackOverflow: header.stackOverflow ?? false,
-      issueID: header.issueID
+      issueID: header.issueID,
+      inputKind: kind
     )
   }
 
@@ -564,7 +574,7 @@ final class ReproducerFile {
     let suffix = computeFileHashPrefix(
       from: repro, length: prefix.isEmpty ? 8 : 3
     )
-    return "\(prefix)\(suffix).swift"
+    return "\(prefix)\(suffix).\(repro.inputKind.rawValue)"
   }
 
   init(in directory: AbsolutePath, reproducer: Reproducer) {
@@ -578,7 +588,9 @@ final class ReproducerFile {
   }
 
   init?(from path: AbsolutePath) throws {
-    guard let reproducer = try Reproducer.decoding(path.read()) else {
+    guard let reproducer = try Reproducer.decoding(
+      path.read(), as: path.hasExtension(.sil) ? .sil : .swift
+    ) else {
       return nil
     }
     self.path = path
