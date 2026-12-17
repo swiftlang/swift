@@ -245,7 +245,7 @@ extension OuterProtocol {
     protocol Invalid_0 {} // expected-error{{type 'Invalid_0' cannot be nested in generic function 'f()'}}
 
     struct SomeType { // expected-error{{type 'SomeType' cannot be nested in generic function 'f()'}}
-      protocol Invalid_1 {} // expected-error{{protocol 'Invalid_1' cannot be nested in a generic context}}
+      protocol Invalid_1 {}
     }
   }
   func g<T>(_: T) {

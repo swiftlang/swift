@@ -78,7 +78,6 @@ func function_with_type() {
 
 func function_with_type_generic<T>() -> T {
   class MyClass { // expected-error {{type 'MyClass' cannot be nested in generic function}}
-    @section("__TEXT,__mysection") static var member: Int = 1 // expected-error {{static stored properties not supported in generic types}}
-    // expected-error@-1 {{'@section' cannot be used in a generic context}}
+    @section("__TEXT,__mysection") static var member: Int = 1
   }
 }

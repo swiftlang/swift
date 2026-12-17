@@ -527,19 +527,12 @@ GenericTypeOrExtensionScope::getLookupLimitForDecl() const {
 
 NullablePtr<const ASTScopeImpl>
 NominalTypeScope::getLookupLimitForDecl() const {
-  // If a protocol is (invalidly) nested in a generic context,
-  // do not look in to those outer generic contexts,
-  // as types found there may contain implicitly inferred generic parameters.
-  if (isa<ProtocolDecl>(decl) && decl->getDeclContext()->isGenericContext())
+  if (decl->isUnsupportedNestedProtocol() ||
+      decl->isUnsupportedNestedNominal())
     return getLookupParent();
 
   // Otherwise, nominals can be nested inside anything but a ProtocolDecl.
-  return ancestorWithDeclSatisfying(
-      [&](const Decl *const d) -> bool {
-        if (auto *dc = dyn_cast<DeclContext>(d))
-          return dc->getSelfProtocolDecl();
-        return false;
-      });
+  return nullptr;
 }
 
 NullablePtr<const ASTScopeImpl> ExtensionScope::getLookupLimitForDecl() const {
