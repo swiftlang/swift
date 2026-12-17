@@ -1043,7 +1043,8 @@ Expr *TypeChecker::resolveDeclRefExpr(UnresolvedDeclRefExpr *UDRE,
         Type SelfType = typeContext->getSelfInterfaceType();
 
         if (typeContext->getSelfClassDecl() &&
-            !typeContext->getSelfClassDecl()->isForeignReferenceType())
+            !typeContext->getSelfClassDecl()
+                 ->getForeignReferenceSuperclassOrSelf())
           SelfType = DynamicSelfType::get(SelfType, Context);
         return new (Context)
             TypeExpr(new (Context) SelfTypeRepr(SelfType, Loc));

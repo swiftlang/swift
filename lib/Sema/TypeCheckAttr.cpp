@@ -6978,12 +6978,12 @@ Type TypeChecker::checkReferenceOwnershipAttr(VarDecl *var, Type type,
           .fixItRemove(attr->getRange());
       attr->setInvalid();
     }
-    // Foreign reference types cannot be held as weak references, since the
-    // Swift runtime has no way to make the pointer null when the object is
-    // deallocated.
+    // Foreign reference types and their Swift subclasses cannot be held as
+    // weak references, since the Swift runtime has no way to make the pointer
+    // null when the object is deallocated.
     // Unowned references to foreign reference types are supported.
     if (ownershipKind == ReferenceOwnership::Weak &&
-        underlyingClass->isForeignReferenceType()) {
+        underlyingClass->getForeignReferenceSuperclassOrSelf()) {
       Diags
           .diagnose(attr->getLocation(),
                     diag::invalid_ownership_incompatible_foreign_reference_type,
