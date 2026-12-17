@@ -3796,12 +3796,15 @@ public:
       return;
 
     auto castValue = tryToTrackValue(termInst->getOperand());
+    bool castValueIsNonSendable =
+        castValue && castValue->value.isNonSendable();
 
     if (termInst->getSuccessBB() == basicBlock) {
       if (auto argValue =
-              tryToTrackValue(basicBlock->getSILPhiArguments()[0])) {
+              tryToTrackValue(basicBlock->getSILPhiArguments()[0]);
+          argValue && argValue->value.isNonSendable()) {
         builder.addAssignFresh(argValue->value);
-        if (castValue) {
+        if (castValueIsNonSendable) {
           builder.addMerge(argValue->value, &termInst->getOperandRef(),
                            RegionMergeReason::Cast);
         }
@@ -3811,9 +3814,10 @@ public:
 
     // Along the non-success path for simplicity today, we just assign fresh and
     // assign. TODO: We could make this lookthrough.
-    if (auto argValue = tryToTrackValue(basicBlock->getSILPhiArguments()[0])) {
+    if (auto argValue = tryToTrackValue(basicBlock->getSILPhiArguments()[0]);
+        argValue && argValue->value.isNonSendable()) {
       builder.addAssignFresh(argValue->value);
-      if (castValue) {
+      if (castValueIsNonSendable) {
         builder.addAssignDirectResult(argValue->value,
                                       &termInst->getOperandRef());
       }

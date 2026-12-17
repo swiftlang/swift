@@ -2173,6 +2173,62 @@ bb3:
   return %r : $()
 }
 
+// CHECK-LABEL: begin running test 1 of 1 on test_checked_cast_br_sendable_field_of_nonsendable_struct_success_block: sil_regionanalysis_partitionoptranslation_block with: @block
+// CHECK-NEXT: %%0: TrackableValue. State: TrackableValueState[id: 0][is_no_alias: yes][is_sendable: no][region_value_kind: task-isolated].
+// CHECK-NEXT:     Rep Value: %0 = argument of bb0 : $*MixedFieldStruct          // user: %1
+// CHECK-NEXT: %%1: TrackableValue. State: TrackableValueState[id: 1][is_no_alias: no][is_sendable: yes][region_value_kind: disconnected].
+// CHECK-NEXT:     Rep Value:   %1 = struct_element_addr %0 : $*MixedFieldStruct, #MixedFieldStruct.sLet // user: %2
+// CHECK-NEXT: %%2: TrackableValue. State: TrackableValueState[id: 2][is_no_alias: no][is_sendable: no][region_value_kind: task-isolated isolated-conformance-to(NonSendableClassProtocol)].
+// CHECK-NEXT:     Rep Value: %4 = argument of bb1 : $any NonSendableClassProtocol // user: %5
+// CHECK-NEXT: assign_fresh %%2:   destroy_value %4 : $any NonSendableClassProtocol // id: %5
+// CHECK-NEXT: end running test 1 of 1 on test_checked_cast_br_sendable_field_of_nonsendable_struct_success_block: sil_regionanalysis_partitionoptranslation_block with: @block
+sil [ossa] @test_checked_cast_br_sendable_field_of_nonsendable_struct_success_block : $@convention(thin) (@in_guaranteed MixedFieldStruct) -> () {
+bb0(%0 : $*MixedFieldStruct):
+  %1 = struct_element_addr %0, #MixedFieldStruct.sLet
+  %2 = load [copy] %1
+  checked_cast_br SendableKlass in %2 to NonSendableClassProtocol, bb1, bb2
+
+bb1(%casted : @owned $any NonSendableClassProtocol):
+  specify_test "sil_regionanalysis_partitionoptranslation_block @block"
+  destroy_value %casted
+  br bb3
+
+bb2(%original : @owned $SendableKlass):
+  destroy_value %original
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r : $()
+}
+
+// CHECK-LABEL: begin running test 1 of 1 on test_checked_cast_br_mutable_sendable_field_of_nonsendable_struct_require: sil_regionanalysis_partitionoptranslation with: @instruction
+// CHECK-NEXT: %%0: TrackableValue. State: TrackableValueState[id: 0][is_no_alias: yes][is_sendable: no][region_value_kind: task-isolated].
+// CHECK-NEXT:     Rep Value: %0 = argument of bb0 : $*MixedFieldStruct          // user: %1
+// CHECK-NEXT: %%1: TrackableValue. State: TrackableValueState[id: 1][is_no_alias: no][is_sendable: yes][region_value_kind: disconnected].
+// CHECK-NEXT:     Rep Value:   %1 = struct_element_addr %0 : $*MixedFieldStruct, #MixedFieldStruct.sVar // user: %2
+// CHECK-NEXT: require %%0:   checked_cast_br SendableKlass in %2 : $SendableKlass to any NonSendableClassProtocol, bb1, bb2 // id: %3
+// CHECK-NEXT: end running test 1 of 1 on test_checked_cast_br_mutable_sendable_field_of_nonsendable_struct_require: sil_regionanalysis_partitionoptranslation with: @instruction
+sil [ossa] @test_checked_cast_br_mutable_sendable_field_of_nonsendable_struct_require : $@convention(thin) (@in_guaranteed MixedFieldStruct) -> () {
+bb0(%0 : $*MixedFieldStruct):
+  %1 = struct_element_addr %0, #MixedFieldStruct.sVar
+  %2 = load [copy] %1
+  specify_test "sil_regionanalysis_partitionoptranslation @instruction"
+  checked_cast_br SendableKlass in %2 to NonSendableClassProtocol, bb1, bb2
+
+bb1(%casted : @owned $any NonSendableClassProtocol):
+  destroy_value %casted
+  br bb3
+
+bb2(%original : @owned $SendableKlass):
+  destroy_value %original
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r : $()
+}
+
 //===----------------------------------------------------------------------===//
 // MARK: Additional Instructions
 //===----------------------------------------------------------------------===//

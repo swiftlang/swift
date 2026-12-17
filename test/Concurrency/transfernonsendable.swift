@@ -2427,3 +2427,23 @@ actor ActorWithNonisolatedExistentialSequenceMethod {
     }
   }
 }
+
+// https://github.com/swiftlang/swift/issues/94313
+// Conditional cast from a Sendable field projected out of an address-only
+// non-Sendable struct to a non-Sendable type must not crash in RegionAnalysis.
+protocol Issue94313_P {
+  static func make() -> Int
+}
+
+protocol Issue94313_Q {}
+
+struct Issue94313_Holder {
+  let type: Any.Type
+  let value: Any
+
+  func make() -> Int {
+    guard let p = self.type as? any Issue94313_P.Type else { return 0 }
+    guard self.value as? any Issue94313_Q != nil else { return 0 }
+    return p.make()
+  }
+}
