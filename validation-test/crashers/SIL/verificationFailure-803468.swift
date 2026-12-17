@@ -1,5 +1,5 @@
-// {"extraArgs":["-O","-module-name","main","-parse-as-library"],"kind":"emit-sil","signature":"swift::verificationFailure(llvm::Twine const&, swift::SILInstruction const*, llvm::function_ref<void (swift::SILPrintContext&)>)","signatureNext":"SILVerifierBase::visitTryApplyInst"}
-// RUN: not --crash %target-swift-frontend -emit-sil -O -module-name main -parse-as-library %s
+// {"extraArgs":["-O"],"kind":"emit-sil","signature":"swift::verificationFailure(llvm::Twine const&, swift::SILInstruction const*, llvm::function_ref<void (swift::SILPrintContext&)>)","signatureNext":"SILVerifierBase::visitTryApplyInst"}
+// RUN: not --crash %target-swift-frontend -emit-sil -o /dev/null -O %s
 protocol a: Error {
 }
 class b: a {

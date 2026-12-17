@@ -1,5 +1,5 @@
-// {"aliases":["(anonymous namespace)::ClassLayoutBuilder::ClassLayoutBuilder(swift::irgen::IRGenModule&, swift::SILType, swift::ReferenceCounting, bool, std::__1::optional<llvm::ArrayRef<swift::SILType>>)"],"extraArgs":["-enable-experimental-feature","BuiltinModule"],"kind":"emit-irgen","original":"05393b98","signature":"(anonymous namespace)::ClassLayoutBuilder::ClassLayoutBuilder(swift::irgen::IRGenModule&, swift::SILType, swift::ReferenceCounting, bool, std::__1::optional<llvm::ArrayRef<swift::SILType>>)","signatureAssert":"Assertion failed: (theClass), function ClassLayoutBuilder","signatureNext":"ClassTypeInfo::generateLayout"}
-// RUN: not --crash %target-swift-frontend -emit-irgen -enable-experimental-feature BuiltinModule %s
+// {"extraArgs":["-enable-experimental-feature","BuiltinModule"],"kind":"emit-irgen","original":"05393b98","signature":"(anonymous namespace)::ClassLayoutBuilder::ClassLayoutBuilder(swift::irgen::IRGenModule&, swift::SILType, swift::ReferenceCounting, bool, std::__1::optional<llvm::ArrayRef<swift::SILType>>)","signatureAssert":"Assertion failed: (theClass), function ClassLayoutBuilder","signatureNext":"ClassTypeInfo::generateLayout"}
+// RUN: not --crash %target-swift-frontend -emit-irgen -o /dev/null -enable-experimental-feature BuiltinModule %s
 // REQUIRES: OS=macosx
 // REQUIRES: swift_feature_BuiltinModule
 import Builtin

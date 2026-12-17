@@ -1,5 +1,5 @@
-// {"extraArgs":["-enable-sil-opaque-values"],"kind":"emit-silgen","signature":"swift::Lowering::SILGenFunction::emitEpilogBB(swift::SILLocation)","signatureAssert":"Assertion failed: (directResults.size() == F.getConventions().getNumExpandedDirectSILResults( getTypeExpansionContext())), function emitEpilogBB","signatureNext":"Lowering::SILGenFunction::emitEpilog"}
-// RUN: not --crash %target-swift-frontend -emit-silgen -enable-sil-opaque-values %s
+// {"extraArgs":["-enable-sil-opaque-values"],"kind":"emit-silgen","signature":"swift::Lowering::SILGenFunction::emitEpilogBB(swift::SILLocation)","signatureAssert":"Assertion failed: (directResults.size() == fnConv.getNumExpandedDirectSILResults(getTypeExpansionContext())), function emitEpilogBB","signatureNext":"Lowering::SILGenFunction::emitEpilog"}
+// RUN: not --crash %target-swift-frontend -emit-silgen -o /dev/null -enable-sil-opaque-values %s
 struct a<b, c> {
   init(d: (b) -> c) {
   }
