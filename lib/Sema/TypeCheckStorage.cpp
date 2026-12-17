@@ -1072,6 +1072,12 @@ OpaqueReadOwnershipRequest::evaluate(Evaluator &evaluator,
   if (storage->getAttrs().hasAttribute<OwnedAttr>())
     return OpaqueReadOwnership::Owned;
 
+  if (auto getter = storage->getAccessor(AccessorKind::Get)) {
+    if (getter->getAttrs().hasAttribute<ConsumingAttr>()) {
+      return OpaqueReadOwnership::Owned;
+    }
+  }
+
   if (storage->getInnermostDeclContext()->mapTypeIntoEnvironment(
         storage->getValueInterfaceType())->isNoncopyable())
     return usesBorrowed(DiagKind::NoncopyableType);
