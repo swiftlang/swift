@@ -1601,79 +1601,49 @@ void ConstraintSystem::print(raw_ostream &out) const {
 
 /// Determine the semantics of a checked cast operation.
 
-static bool isConcreteNoncopyable(Type type) {
-  type = type->getWithoutSpecifierType();
-  return type->isNoncopyable() && !type->getOptionalObjectType() &&
-         !type->isAnyExistentialType() && !type->hasArchetype() &&
-         !type->hasTypeParameter() && !type->hasOpenedExistential() &&
-         !type->hasError();
-}
-
-bool TypeChecker::isStaticallyImpossibleNoncopyableCast(Type fromType,
-                                                        Type toType) {
-  // A concrete non-`Copyable` value can't become a `Copyable` one, and a
-  // `Copyable` value (or container) can't hold a concrete non-`Copyable` one.
-  return (isConcreteNoncopyable(fromType) && toType->isCopyable()) ||
-         (fromType->isCopyable() && isConcreteNoncopyable(toType));
-}
-
 static bool conformsTo(Type type, InvertibleProtocolKind ip) {
   return ip == InvertibleProtocolKind::Copyable ? type->isCopyable()
                                                 : type->isEscapable();
 }
 
-/// Whether \p type might conform to the invertible protocol \p ip once the
-/// generic parameters it involves are bound, even if it doesn't now.
+/// Whether a value of the given type can't conform to the invertible protocol
+/// \p ip, whatever its dynamic type.
 ///
-/// A generic parameter can be bound to a type that conforms, and a tuple or a
-/// generic type that conditionally conforms can conform as a result. A
-/// concrete type, a function type, or a type that never conforms can't.
-static bool mayConformOnceSubstituted(Type type, InvertibleProtocolKind ip) {
-  if (conformsTo(type, ip) || type->is<ArchetypeType>() ||
-      type->isTypeParameter())
-    return true;
-
-  if (auto *tuple = type->getAs<TupleType>()) {
-    return llvm::all_of(tuple->getElementTypes(), [&](Type element) {
-      return mayConformOnceSubstituted(element, ip);
-    });
-  }
-
-  if (auto *nominal = type->getAnyNominal()) {
-    return (type->hasArchetype() || type->hasTypeParameter()) &&
-           nominal->canConformTo(ip) != TypeDecl::CanBeInvertible::Never;
-  }
-
-  return false;
-}
-
-/// Whether a value of the given type might have a dynamic type that conforms
-/// to the invertible protocol \p ip, even if its static type doesn't.
-static bool mayDynamicallyConformTo(Type type, InvertibleProtocolKind ip) {
+/// An Optional, an existential, or a type involving generic parameters might
+/// have a dynamic type that conforms, except for a function type, whose
+/// conformance doesn't depend on its generic arguments, or a generic type that
+/// never conforms.
+static bool isConcretelyNonconforming(Type type, InvertibleProtocolKind ip) {
   type = type->getWithoutSpecifierType();
-  if (conformsTo(type, ip) || type->hasError())
+  if (conformsTo(type, ip) || type->getOptionalObjectType() ||
+      type->isAnyExistentialType() || type->hasError())
+    return false;
+
+  if (!type->hasArchetype() && !type->hasTypeParameter() &&
+      !type->hasOpenedExistential())
     return true;
 
-  // A cast looks through an Optional source to its payload.
-  if (auto objectType = type->getOptionalObjectType())
-    return mayDynamicallyConformTo(objectType, ip);
-
-  // An existential can hold a payload that conforms. (One that's only part of
-  // a larger type, like a tuple element, can't change that type.)
-  if (type->isAnyExistentialType())
+  if (type->is<AnyFunctionType>())
     return true;
-
-  // Otherwise the dynamic type differs from the static one only in the
-  // bindings of the generic parameters it involves.
-  return mayConformOnceSubstituted(type, ip);
+  auto *nominal = type->getAnyNominal();
+  return nominal &&
+         nominal->canConformTo(ip) == TypeDecl::CanBeInvertible::Never;
 }
 
-/// Whether a value of the given type, which isn't statically both `Copyable`
-/// and `Escapable`, might still have a dynamic type that is, as a cast to
-/// `Any` or `AnyObject` requires.
-static bool mayBeDynamicallyCopyableAndEscapable(Type type) {
-  return mayDynamicallyConformTo(type, InvertibleProtocolKind::Copyable) &&
-         mayDynamicallyConformTo(type, InvertibleProtocolKind::Escapable);
+/// Whether a cast from \p fromType to \p toType can never succeed because of
+/// the invertible protocol \p ip: a value that can't conform can't become one
+/// that does, and a value that conforms (or a container) can't hold one that
+/// can't.
+static bool isStaticallyImpossibleCast(Type fromType, Type toType,
+                                       InvertibleProtocolKind ip) {
+  return (isConcretelyNonconforming(fromType, ip) && conformsTo(toType, ip)) ||
+         (conformsTo(fromType, ip) && isConcretelyNonconforming(toType, ip));
+}
+
+bool TypeChecker::isStaticallyImpossibleNoncopyableCast(Type fromType,
+                                                        Type toType) {
+  return isStaticallyImpossibleCast(fromType, toType,
+                                    InvertibleProtocolKind::Copyable);
 }
 
 std::optional<CheckedCastKind>
@@ -1757,28 +1727,18 @@ TypeChecker::typeCheckCheckedCast(Type fromType, Type toType,
 
   // A cast the runtime would always answer "no" is reported as such, so the
   // caller warns that it always fails.
-  if (involvesNoncopyable &&
-      isStaticallyImpossibleNoncopyableCast(fromType, toType))
+  if (isStaticallyImpossibleCast(fromType, toType,
+                                 InvertibleProtocolKind::Copyable) ||
+      isStaticallyImpossibleCast(fromType, toType,
+                                 InvertibleProtocolKind::Escapable))
     return CheckedCastKind::Unresolved;
 
-  // (Almost) anything bridges to AnyObject...
-  if (toType->isAnyObject()) {
-    // Anything (Copyable & Escapable) can be boxed...
-    if (fromType->isCopyable() && fromType->isEscapable()) {
-      return CheckedCastKind::BridgingCoercion;
-    }
-
-    // If it can never be (Copyable & Escapable),
-    // then it cannot be boxed.
-    if (!mayBeDynamicallyCopyableAndEscapable(fromType)) {
-      return CheckedCastKind::Unresolved;
-    }
-
-    // Otherwise, let the runtime decide.  For example,
-    // a ~Copyable existential might hold a Copyable value,
-    // or a generic can be conditionally (Copyable & Escapable)
-    return CheckedCastKind::ValueCast;
-  }
+  // Anything that's `Copyable` and `Escapable` bridges to AnyObject. Anything
+  // else that gets this far might still have a dynamic type that is, so it's
+  // left to the runtime like any other cast to an existential (see below).
+  if (toType->isAnyObject() && fromType->isCopyable() &&
+      fromType->isEscapable())
+    return CheckedCastKind::BridgingCoercion;
 
   // A bridging conversion always succeeds only if the runtime takes it too.
   // Otherwise, treat this like any other dynamic cast.
@@ -2001,24 +1961,6 @@ TypeChecker::typeCheckCheckedCast(Type fromType, Type toType,
       return CheckedCastKind::ValueCast;
     }
   }
-
-  // We've almost exhausted the possible casts to `Any`...
-  if (toType->isAny()) {
-    if ((fromType->isNoncopyable() || !fromType->isEscapable()) &&
-        mayBeDynamicallyCopyableAndEscapable(fromType)) {
-      // We can successfully cast to Any:
-      // * Sources that are statically ~Copyable or ~Escapable but
-      //   might carry a Copyable & Escapable value.
-      // * Generic sources that might be conditionally Copyable & Escapable
-      // These cases have to go to the runtime.
-      return CheckedCastKind::ValueCast;
-    }
-    // We're casting to Any and it can't succeed...
-    return failed();
-  }
-
-  assert(!toType->isAnyObject() &&
-         "casts to 'AnyObject' should've been handled above");
 
   // A cast from a function type to an existential type (except `Any`)
   // or an archetype type (with constraints) cannot succeed

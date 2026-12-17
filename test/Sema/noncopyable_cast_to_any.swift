@@ -89,3 +89,28 @@ func neverCopyableGeneric<T>(_ b: borrowing NCBox<T>) {
 func existentialArgument(_ w: borrowing Wrapper<any P & ~Copyable>) {
   _ = w is Any // expected-warning {{cast from 'Wrapper<any P & ~Copyable>' to unrelated type 'Any' always fails}}
 }
+
+// MARK: - The same reasoning applies to any existential
+
+// `Any` and `AnyObject` are just existentials that require `Copyable` and
+// `Escapable`, as a protocol existential does.
+protocol Q {}
+
+func protocolExistentialTargets<T: ~Copyable>(
+  _ nc: borrowing any P & ~Copyable, _ ne: borrowing any E & ~Escapable,
+  _ t: borrowing T, _ concreteNC: borrowing NC, _ concreteNE: borrowing NE
+) {
+  _ = nc is any Q
+  _ = ne is any Q
+  _ = t is any Q
+  _ = concreteNC is any Q // expected-warning {{cast from 'NC' to unrelated type 'any Q' always fails}}
+  _ = concreteNE is any Q // expected-warning {{cast from 'NE' to unrelated type 'any Q' always fails}}
+}
+
+// ... and in the other direction: a container that requires `Copyable` or
+// `Escapable` can't hold a value that can't be.
+func protocolExistentialSources(_ q: any Q, _ a: Any) {
+  _ = q is NC // expected-warning {{cast from 'any Q' to unrelated type 'NC' always fails}}
+  _ = q is NE // expected-warning {{cast from 'any Q' to unrelated type 'NE' always fails}}
+  _ = a is NE // expected-warning {{cast from 'Any' to unrelated type 'NE' always fails}}
+}
