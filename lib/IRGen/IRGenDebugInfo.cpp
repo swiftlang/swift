@@ -1054,13 +1054,10 @@ private:
       default:
         return MainFile;
       }
-      if (Scope)
+      if (!Scope)
         return MainFile;
     }
-    if (Scope)
-      return cast<llvm::DIFile>(Scope);
-
-    return MainFile;
+    return cast<llvm::DIFile>(Scope);
   }
 
   static unsigned getStorageSizeInBits(const llvm::DataLayout &DL,
@@ -2342,7 +2339,7 @@ private:
               ClassTy, Scope, L.File, L.Line, SizeInBits, AlignInBits,
               Flags, MangledName);
 
-        auto *DIType = createStructType(ClassTy, Decl, Scope, File, L.Line,
+        auto *DIType = createStructType(ClassTy, Decl, Scope, L.File, L.Line,
                                         SizeInBits, AlignInBits, Flags,
                                         MangledName, nullptr, Annotations);
         assert(DIType && "Unexpected null DIType!");
@@ -4155,7 +4152,7 @@ void IRGenDebugInfoImpl::emitVariableDeclaration(
       Scope = cast<llvm::DILexicalBlock>(Scope)->getScope();
   }
   assert(isa_and_nonnull<llvm::DIScope>(Scope) && "variable has no scope");
-  llvm::DIFile *Unit = getFile(Scope);
+  llvm::DIFile *Unit = VarLoc.File ? VarLoc.File : getFile(Scope);
   llvm::DIType *DITy = getOrCreateType(DbgTy);
   assert(DITy && "could not determine debug type of variable");
   if (VarInfo.Constant)
