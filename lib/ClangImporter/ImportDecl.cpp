@@ -9162,7 +9162,7 @@ SwiftDeclConverter::importSubscript(Decl *decl,
 
   // Check whether we've already created a subscript operation for
   // this getter/setter pair.
-  if (auto subscript = Impl.Subscripts[{getter, setter}]) {
+  if (auto subscript = Impl.Subscripts.lookup({getter, setter})) {
     return subscript->getDeclContext() == decl->getDeclContext() ? subscript
                                                                  : nullptr;
   }
@@ -9194,7 +9194,7 @@ SwiftDeclConverter::importSubscript(Decl *decl,
   if (setter) {
     // Whether there is an existing read-only subscript for which
     // we have now found a setter.
-    SubscriptDecl *existingSubscript = Impl.Subscripts[{getter, nullptr}];
+    auto existingSubscript = Impl.Subscripts.lookup({getter, nullptr});
 
     // Are the getter and the setter in the same type.
     getterAndSetterInSameType =
