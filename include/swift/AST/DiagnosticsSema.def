@@ -3449,6 +3449,11 @@ ERROR(type_is_not_a_class,none,
       "%0 requires that %1 be a class type", (Type, Type, Type))
 NOTE(anyobject_requirement,none,
      "requirement specified as %0 : 'AnyObject'%2", (Type, Type, StringRef))
+ERROR(type_is_not_a_reference, none,
+      "%0 requires that %1 be a class or foreign reference type",
+      (Type, Type, Type))
+NOTE(anyreference_requirement, none,
+     "requirement specified as %0 : '_AnyReference'%2", (Type, Type, StringRef))
 ERROR(non_class_cannot_conform_to_class_protocol,none,
       "non-class type %0 cannot conform to class protocol %1",
       (Type, Type))
@@ -4646,6 +4651,10 @@ ERROR(dynamic_self_stored_property_init,none,
       "covariant 'Self' type cannot be referenced from a stored property initializer", ())
 ERROR(dynamic_self_default_arg,none,
       "covariant 'Self' type cannot be referenced from a default argument expression", ())
+ERROR(type_requires_experimental_feature, none,
+      "using '%0' requires an experimental feature; use "
+      "'-enable-experimental-feature %1'",
+      (StringRef, StringRef))
 
 //------------------------------------------------------------------------------
 // MARK: Type Check Attributes
