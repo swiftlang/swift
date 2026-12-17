@@ -29,6 +29,10 @@
 // KEYS-DAG: "Sema.NumConstraintScopes":
 // KEYS-DAG: "Sema.NumSolverBytesAllocated":
 // KEYS-DAG: "AST.NumReferencedTopLevelNames": {{[1-9]}}
+// KEYS-DAG: "AST.NumDepGraphProvidedDecls":
+// KEYS-DAG: "AST.NumDepGraphFingerprintedDeclsWithSourceArc":
+// KEYS-DAG: "AST.NumDepGraphNonExportedPrivateModuleDecls":
+// KEYS-DAG: "AST.NumDepGraphNonExportedInternalModuleDecls":
 // KEYS-DAG: "SILModule.NumSILGenFunctions":
 // KEYS-DAG: "SILModule.NumSILGenWitnessTables":
 // KEYS-DAG: "SILModule.NumSILGenVtables":
