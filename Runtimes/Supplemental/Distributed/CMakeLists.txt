@@ -100,7 +100,18 @@ add_library(swiftDistributed
   DistributedDefaultExecutor.swift
   DistributedMacros.swift
   DistributedMetadata.swift
-  LocalTestingDistributedActorSystem.swift)
+  LocalTestingDistributedActorSystem.swift
+
+  # Tracing
+  TracingDistributed.swift
+  TracingDistributed.cpp)
+
+if(SwiftCore_ENABLE_STDLIB_TRACING)
+  target_compile_definitions(swiftDistributed
+    PRIVATE SWIFT_STDLIB_TRACING)
+  target_sources(swiftDistributed
+    PRIVATE TracingDistributedSignpost.cpp)
+endif()
 
 set_target_properties(swiftDistributed PROPERTIES
   Swift_MODULE_NAME Distributed)

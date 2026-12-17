@@ -133,3 +133,19 @@ Added: _swift_distributed_execute_target_with_isolation
 Added: _$s11Distributed0A11ActorSystemPAAE08_executeA16TargetNonsending2on6target17invocationDecoder7handleryqd___AA010RemoteCallE0V010InvocationJ0Qzz13ResultHandlerQztYaKAA0aB0Rd__lF
 // async function pointer to (extension in Distributed):Distributed.DistributedActorSystem._executeDistributedTargetNonsending<A where A1: Distributed.DistributedActor>(on: A1, target: Distributed.RemoteCallTarget, invocationDecoder: inout A.InvocationDecoder, handler: A.ResultHandler) async throws -> ()
 Added: _$s11Distributed0A11ActorSystemPAAE08_executeA16TargetNonsending2on6target17invocationDecoder7handleryqd___AA010RemoteCallE0V010InvocationJ0Qzz13ResultHandlerQztYaKAA0aB0Rd__lFTu
+
+// === signpost tracing entry points
+// Called from the '@_alwaysEmitIntoClient' '_traceDistributed*' wrappers, which
+// are emitted into client code, including the synthesized distributed thunks
+Added: _swift_distributed_trace_decode_arguments_begin
+Added: _swift_distributed_trace_decode_arguments_end
+Added: _swift_distributed_trace_encode_arguments_begin
+Added: _swift_distributed_trace_encode_arguments_end
+Added: _swift_distributed_trace_execute_target_begin
+Added: _swift_distributed_trace_execute_target_end
+Added: _swift_distributed_trace_invoke_result_handler
+Added: _swift_distributed_trace_invoke_target_begin
+Added: _swift_distributed_trace_invoke_target_end
+Added: _swift_distributed_trace_is_enabled
+Added: _swift_distributed_trace_remote_call_outbound_begin
+Added: _swift_distributed_trace_remote_call_outbound_end

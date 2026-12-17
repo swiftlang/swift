@@ -684,252 +684,317 @@ extension DistributedActorSystem {
     let targetName = target.identifier
     let targetNameUTF8 = Array(targetName.utf8)
 
-    // Swift 6.5 adds the pre-check `_getDistributedAccessibleRecord` function,
-    // so we don't re-fetch the same record multiple times below.
-    let accessorRecord: UnsafeRawPointer?
-    if #available(StdlibDeploymentTarget 6.5, *) {
-      unsafe accessorRecord = targetNameUTF8.withUnsafeBufferPointer { targetNameUTF8 in
-        unsafe _getDistributedAccessibleRecord(
-          targetNameUTF8.baseAddress!,
-          UInt(targetNameUTF8.endIndex))
-      }
-
-      // Reject an unknown target before demangling or instantiating any metadata.
-      if unsafe accessorRecord == nil {
-        throw _makeDistributedTargetAccessorNotFoundError()
-      }
+    // Measure the whole inbound execution: decoding, invoking the target and
+    // the result handler. The nested phases (decode, invoke) draw inside it.
+    // TODO: include more information like the number of decoded args etc?
+    var executeIntervalID: UInt64 = _traceDistributedExecuteTarget(
+      targetActor: actor, targetIdentifier: target.identifier)
+    func tryEndExecuteInterval(error: (any Error)? = nil) {
+      guard executeIntervalID != 0 else { return }
+      _traceDistributedExecuteTargetEnd(executeIntervalID, error: error)
+      executeIntervalID = 0
     }
 
-    // Gen the generic environment (if any) associated with the target.
-    let genericEnv =
-      targetNameUTF8.withUnsafeBufferPointer { targetNameUTF8 in
-        unsafe _getGenericEnvironmentOfDistributedTarget(
-          targetNameUTF8.baseAddress!,
-          UInt(targetNameUTF8.endIndex))
-      }
-
-    var substitutionsBuffer: UnsafeMutablePointer<Any.Type>? = nil
-    var witnessTablesBuffer: UnsafeRawPointer? = nil
-    var numWitnessTables: Int = 0
-
-    defer {
-      unsafe substitutionsBuffer?.deallocate()
-      unsafe witnessTablesBuffer?.deallocate()
+    // Measure how long decoding the incoming invocation takes. Note that the
+    // individual argument values are decoded by the distributed accessor
+    // (via 'decodeNextArgument'), so they are not part of this interval.
+    var decodeIntervalID: UInt64 = _traceDistributedDecodeArgumentsBegin(
+      targetActor: actor, targetIdentifier: target.identifier)
+    func tryEndDecodeInterval(_ argumentCount: Int, error: (any Error)? = nil) {
+      guard decodeIntervalID != 0 else { return }
+      _traceDistributedDecodeArgumentsEnd(
+        decodeIntervalID, argumentCount: argumentCount, error: error)
+      decodeIntervalID = 0
     }
 
-    if let genericEnv = unsafe genericEnv {
-      let subs = try invocationDecoder.decodeGenericSubstitutions()
-      if subs.isEmpty {
-        throw ExecuteDistributedTargetError(
-          message: "Cannot call generic method without generic argument substitutions",
-          errorCode: .missingGenericSubstitutions)
+    // Measure the execution of the target itself, begun once decoding is done
+    var invokeIntervalID: UInt64 = 0
+    func tryEndInvokeInterval(error: (any Error)? = nil) {
+      guard invokeIntervalID != 0 else { return }
+      _traceDistributedInvokeTargetEnd(invokeIntervalID, error: error)
+      invokeIntervalID = 0
+    }
+
+    do {
+
+      // Swift 6.5 adds the pre-check `_getDistributedAccessibleRecord` function,
+      // so we don't re-fetch the same record multiple times below.
+      let accessorRecord: UnsafeRawPointer?
+      if #available(StdlibDeploymentTarget 6.5, *) {
+        unsafe accessorRecord = targetNameUTF8.withUnsafeBufferPointer { targetNameUTF8 in
+          unsafe _getDistributedAccessibleRecord(
+            targetNameUTF8.baseAddress!,
+            UInt(targetNameUTF8.endIndex))
+        }
+
+        // Reject an unknown target before demangling or instantiating any metadata.
+        if unsafe accessorRecord == nil {
+          throw _makeDistributedTargetAccessorNotFoundError()
+        }
       }
 
-      unsafe substitutionsBuffer = .allocate(capacity: subs.count)
-      let numSubstitutions = subs.count
+      // Gen the generic environment (if any) associated with the target.
+      let genericEnv =
+        targetNameUTF8.withUnsafeBufferPointer { targetNameUTF8 in
+          unsafe _getGenericEnvironmentOfDistributedTarget(
+            targetNameUTF8.baseAddress!,
+            UInt(targetNameUTF8.endIndex))
+        }
 
-      for (offset, substitution) in subs.enumerated() {
-        let element = unsafe substitutionsBuffer?.advanced(by: offset)
-        unsafe element?.initialize(to: substitution)
+      var substitutionsBuffer: UnsafeMutablePointer<Any.Type>? = nil
+      var witnessTablesBuffer: UnsafeRawPointer? = nil
+      var numWitnessTables: Int = 0
+
+      defer {
+        unsafe substitutionsBuffer?.deallocate()
+        unsafe witnessTablesBuffer?.deallocate()
       }
 
-      if #available(SwiftStdlib 6.5, *) {
-        let requiredKeySubsCount = unsafe _getGenericEnvironmentKeyArgumentCount(genericEnv)
-        if numSubstitutions < requiredKeySubsCount {
+      if let genericEnv = unsafe genericEnv {
+        let subs = try invocationDecoder.decodeGenericSubstitutions()
+        if subs.isEmpty {
           throw ExecuteDistributedTargetError(
-            message: """
-                     Generic substitutions \(subs) do not satisfy generic \
-                     requirements of \(target) (\(targetName)): expected at \
-                     least \(requiredKeySubsCount) substitutions, got \(numSubstitutions)
-                     """,
+            message: "Cannot call generic method without generic argument substitutions",
+            errorCode: .missingGenericSubstitutions)
+        }
+
+        unsafe substitutionsBuffer = .allocate(capacity: subs.count)
+        let numSubstitutions = subs.count
+
+        for (offset, substitution) in subs.enumerated() {
+          let element = unsafe substitutionsBuffer?.advanced(by: offset)
+          unsafe element?.initialize(to: substitution)
+        }
+
+        if #available(SwiftStdlib 6.5, *) {
+          let requiredKeySubsCount = unsafe _getGenericEnvironmentKeyArgumentCount(genericEnv)
+          if numSubstitutions < requiredKeySubsCount {
+            throw ExecuteDistributedTargetError(
+              message: """
+                       Generic substitutions \(subs) do not satisfy generic \
+                       requirements of \(target) (\(targetName)): expected at \
+                       least \(requiredKeySubsCount) substitutions, got \(numSubstitutions)
+                       """,
+              errorCode: .invalidGenericSubstitutions)
+          }
+        }
+
+        unsafe (witnessTablesBuffer, numWitnessTables) = unsafe _getWitnessTablesFor(environment: genericEnv,
+          genericArguments: substitutionsBuffer!)
+        if numWitnessTables < 0 {
+          throw ExecuteDistributedTargetError(
+            message: "Generic substitutions \(subs) do not satisfy generic requirements of \(target) (\(targetName))",
             errorCode: .invalidGenericSubstitutions)
         }
       }
 
-      unsafe (witnessTablesBuffer, numWitnessTables) = unsafe _getWitnessTablesFor(environment: genericEnv,
-        genericArguments: substitutionsBuffer!)
-      if numWitnessTables < 0 {
+      let paramCount =
+        targetNameUTF8.withUnsafeBufferPointer { targetNameUTF8 in
+          unsafe __getParameterCount(
+            targetNameUTF8.baseAddress!,
+            UInt(targetNameUTF8.endIndex))
+        }
+
+      guard paramCount >= 0 else {
         throw ExecuteDistributedTargetError(
-          message: "Generic substitutions \(subs) do not satisfy generic requirements of \(target) (\(targetName))",
-          errorCode: .invalidGenericSubstitutions)
+          message: """
+                   Failed to decode distributed invocation target expected parameter count,
+                   error code: \(paramCount)
+                   mangled name: \(targetName)
+                   """,
+          errorCode: .invalidParameterCount)
       }
-    }
 
-    let paramCount =
-      targetNameUTF8.withUnsafeBufferPointer { targetNameUTF8 in
-        unsafe __getParameterCount(
+      // Prepare buffer for the parameter types to be decoded into:
+      let argumentTypesBuffer = UnsafeMutableBufferPointer<Any.Type>.allocate(capacity: Int(paramCount))
+      defer {
+        unsafe argumentTypesBuffer.deallocate()
+      }
+
+      // Demangle and write all parameter types into the prepared buffer
+      let decodedNum = targetNameUTF8.withUnsafeBufferPointer { targetNameUTF8 in
+        unsafe __getParameterTypeInfo(
           targetNameUTF8.baseAddress!,
-          UInt(targetNameUTF8.endIndex))
+          UInt(targetNameUTF8.endIndex),
+          genericEnv,
+          substitutionsBuffer,
+          argumentTypesBuffer.baseAddress!._rawValue, Int(paramCount))
       }
 
-    guard paramCount >= 0 else {
-      throw ExecuteDistributedTargetError(
-        message: """
-                 Failed to decode distributed invocation target expected parameter count,
-                 error code: \(paramCount)
-                 mangled name: \(targetName)
-                 """,
-        errorCode: .invalidParameterCount)
-    }
-
-    // Prepare buffer for the parameter types to be decoded into:
-    let argumentTypesBuffer = UnsafeMutableBufferPointer<Any.Type>.allocate(capacity: Int(paramCount))
-    defer {
-      unsafe argumentTypesBuffer.deallocate()
-    }
-
-    // Demangle and write all parameter types into the prepared buffer
-    let decodedNum = targetNameUTF8.withUnsafeBufferPointer { targetNameUTF8 in
-      unsafe __getParameterTypeInfo(
-        targetNameUTF8.baseAddress!,
-        UInt(targetNameUTF8.endIndex),
-        genericEnv,
-        substitutionsBuffer,
-        argumentTypesBuffer.baseAddress!._rawValue, Int(paramCount))
-    }
-
-    // Fail if the decoded parameter types count seems off and fishy
-    guard decodedNum == paramCount else {
-      throw ExecuteDistributedTargetError(
-        message: """
-                 Failed to decode the expected number of params of distributed invocation target, error code: \(decodedNum)
-                 decoded: \(decodedNum), expected params: \(paramCount)
-                 mangled name: \(targetName)
-                 """,
-        errorCode: .invalidParameterCount)
-    }
-
-    // Copy the types from the buffer into a Swift Array
-    var argumentTypes: [Any.Type] = []
-    do {
-      argumentTypes.reserveCapacity(Int(decodedNum))
-      for unsafe argumentType in unsafe argumentTypesBuffer {
-        argumentTypes.append(argumentType)
+      // Fail if the decoded parameter types count seems off and fishy
+      guard decodedNum == paramCount else {
+        throw ExecuteDistributedTargetError(
+          message: """
+                   Failed to decode the expected number of params of distributed invocation target, error code: \(decodedNum)
+                   decoded: \(decodedNum), expected params: \(paramCount)
+                   mangled name: \(targetName)
+                   """,
+          errorCode: .invalidParameterCount)
       }
-    }
 
-    // Decode the return type
-    func doAllocateReturnTypeBuffer<R>(_: R.Type) -> UnsafeMutableRawPointer? {
-      return UnsafeMutableRawPointer(UnsafeMutablePointer<R>.allocate(capacity: 1))
-    }
-
-    let maybeReturnTypeFromTypeInfo =
-      targetNameUTF8.withUnsafeBufferPointer { targetNameUTF8 in
-        unsafe __getReturnTypeInfo(
-          /*targetName:*/targetNameUTF8.baseAddress!,
-          /*targetLength:*/UInt(targetNameUTF8.endIndex),
-          /*genericEnv:*/genericEnv,
-          /*genericArguments:*/substitutionsBuffer)
+      // Copy the types from the buffer into a Swift Array
+      var argumentTypes: [Any.Type] = []
+      do {
+        argumentTypes.reserveCapacity(Int(decodedNum))
+        for unsafe argumentType in unsafe argumentTypesBuffer {
+          argumentTypes.append(argumentType)
+        }
       }
-    guard let returnTypeFromTypeInfo: Any.Type = maybeReturnTypeFromTypeInfo else {
-      throw ExecuteDistributedTargetError(
-        message: "Failed to decode distributed target return type",
-        errorCode: .typeDeserializationFailure)
-    }
 
-    guard let resultBuffer = unsafe _openExistential(returnTypeFromTypeInfo, do: doAllocateReturnTypeBuffer) else {
-      throw ExecuteDistributedTargetError(
-        message: "Failed to allocate buffer for distributed target return type",
-        errorCode: .typeDeserializationFailure)
-    }
-
-    // we start out assuming we may have thrown,
-    // and set this to false when we return without having thrown
-    var executeDistributedTargetHasThrown = true
-
-    func doDestroyReturnTypeBuffer<R>(_: R.Type) {
-      let buf = unsafe resultBuffer.assumingMemoryBound(to: R.self)
-
-      if !executeDistributedTargetHasThrown {
-        // since the _execute function has NOT thrown,
-        // there must be a value in the result buffer that we must deinitialize
-        unsafe buf.deinitialize(count: 1)
-      } // otherwise, the _execute has thrown and not populated the result buffer
-
-      // finally, deallocate the buffer
-      unsafe buf.deallocate()
-    }
-
-    defer {
-      _openExistential(returnTypeFromTypeInfo, do: doDestroyReturnTypeBuffer)
-    }
-
-    do {
-      let returnType = try invocationDecoder.decodeReturnType() ?? returnTypeFromTypeInfo
-      // let errorType = try invocationDecoder.decodeErrorType() // TODO(distributed): decide how to use when typed throws are done
-
-      // If the target actor is a local instance, tell the runtime to enter
-      // the distributed accessor with the target actor as its isolation.
-      // An accessor whose thunk is `nonisolated(nonsending)` switches onto
-      // the target actor's executor itself, directly from the executor this
-      // function is running on (the caller's, since it is nonsending), and
-      // the thunk and target then run without any further switch.
-      // After the accessor returns we switch back to the caller's isolation.
-      //
-      // The distributed accessor is `isolated` to this actor, so it needs
-      // an `any Actor` here. `Act` is statically known at this call site,
-      // so this works even for generic distributed actor types - no
-      // witness-table lookup is required in IRGen for this. `asLocalActor`
-      // itself is actor-isolated (it can only be read from a context
-      // already isolated to the actor), so its underlying builtin is used
-      // directly here instead.
-      //
-      // Critical safety property: we must never pass a real actor here for
-      // a remote actor reference - the accessor would then attempt to hop
-      // onto a remote reference. `__isLocalActor` gates that.
-      //
-      // The `_executeDistributedTargetWithIsolation` runtime entry point is
-      // only available on SwiftStdlib 6.5 and later. This check only exists
-      // for the compiler: this function ships in the same library as that
-      // entry point, so the legacy branch is not taken at runtime.
-      if #available(SwiftStdlib 6.5, *) {
-        let isolatedActor: (any Actor)? =
-          if __isLocalActor(actor) {
-            Builtin.distributedActorAsAnyActor(actor)
-          } else {
-            nil
-          }
-
-        try unsafe await _executeDistributedTargetWithIsolation(
-          on: actor,
-          isolatedActor: isolatedActor,
-          /*targetNameData:*/targetName,
-          /*targetNameLength:*/UInt(targetName.utf8.count),
-          argumentDecoder: &invocationDecoder,
-          argumentTypes: argumentTypesBuffer.baseAddress!._rawValue,
-          resultBuffer: resultBuffer._rawValue,
-          substitutions: UnsafeRawPointer(substitutionsBuffer),
-          witnessTables: witnessTablesBuffer,
-          numWitnessTables: UInt(numWitnessTables)
-        )
-      } else {
-        try unsafe await _executeDistributedTarget(
-          on: actor,
-          /*targetNameData:*/targetName,
-          /*targetNameLength:*/UInt(targetName.utf8.count),
-          argumentDecoder: &invocationDecoder,
-          argumentTypes: argumentTypesBuffer.baseAddress!._rawValue,
-          resultBuffer: resultBuffer._rawValue,
-          substitutions: UnsafeRawPointer(substitutionsBuffer),
-          witnessTables: witnessTablesBuffer,
-          numWitnessTables: UInt(numWitnessTables)
-        )
+      // Decode the return type
+      func doAllocateReturnTypeBuffer<R>(_: R.Type) -> UnsafeMutableRawPointer? {
+        return UnsafeMutableRawPointer(UnsafeMutablePointer<R>.allocate(capacity: 1))
       }
-      // execute has not thrown, so the result buffer has been filled with some value,
-      // we must properly deinitialize it.
-      executeDistributedTargetHasThrown = false
 
-      if returnType == Void.self {
-        try await handler.onReturnVoid()
-      } else {
-        try unsafe await self.invokeHandlerOnReturn(
-          handler: handler,
-          resultBuffer: resultBuffer,
-          metatype: returnType
-        )
+      let maybeReturnTypeFromTypeInfo =
+        targetNameUTF8.withUnsafeBufferPointer { targetNameUTF8 in
+          unsafe __getReturnTypeInfo(
+            /*targetName:*/targetNameUTF8.baseAddress!,
+            /*targetLength:*/UInt(targetNameUTF8.endIndex),
+            /*genericEnv:*/genericEnv,
+            /*genericArguments:*/substitutionsBuffer)
+        }
+      guard let returnTypeFromTypeInfo: Any.Type = maybeReturnTypeFromTypeInfo else {
+        throw ExecuteDistributedTargetError(
+          message: "Failed to decode distributed target return type",
+          errorCode: .typeDeserializationFailure)
+      }
+
+      guard let resultBuffer = unsafe _openExistential(returnTypeFromTypeInfo, do: doAllocateReturnTypeBuffer) else {
+        throw ExecuteDistributedTargetError(
+          message: "Failed to allocate buffer for distributed target return type",
+          errorCode: .typeDeserializationFailure)
+      }
+
+      // we start out assuming we may have thrown,
+      // and set this to false when we return without having thrown
+      var executeDistributedTargetHasThrown = true
+
+      func doDestroyReturnTypeBuffer<R>(_: R.Type) {
+        let buf = unsafe resultBuffer.assumingMemoryBound(to: R.self)
+
+        if !executeDistributedTargetHasThrown {
+          // since the _execute function has NOT thrown,
+          // there must be a value in the result buffer that we must deinitialize
+          unsafe buf.deinitialize(count: 1)
+        } // otherwise, the _execute has thrown and not populated the result buffer
+
+        // finally, deallocate the buffer
+        unsafe buf.deallocate()
+      }
+
+      defer {
+        _openExistential(returnTypeFromTypeInfo, do: doDestroyReturnTypeBuffer)
+      }
+
+      do {
+        let returnType = try invocationDecoder.decodeReturnType() ?? returnTypeFromTypeInfo
+        // let errorType = try invocationDecoder.decodeErrorType() // TODO(distributed): decide how to use when typed throws are done
+
+        // Decoding of the invocation is complete
+        tryEndDecodeInterval(argumentTypes.count)
+
+        invokeIntervalID = _traceDistributedInvokeTargetBegin(
+          targetActor: actor, targetIdentifier: target.identifier)
+
+        // If the target actor is a local instance, tell the runtime to enter
+        // the distributed accessor with the target actor as its isolation.
+        // An accessor whose thunk is `nonisolated(nonsending)` switches onto
+        // the target actor's executor itself, directly from the executor this
+        // function is running on (the caller's, since it is nonsending), and
+        // the thunk and target then run without any further switch.
+        // After the accessor returns we switch back to the caller's isolation.
+        //
+        // The distributed accessor is `isolated` to this actor, so it needs
+        // an `any Actor` here. `Act` is statically known at this call site,
+        // so this works even for generic distributed actor types - no
+        // witness-table lookup is required in IRGen for this. `asLocalActor`
+        // itself is actor-isolated (it can only be read from a context
+        // already isolated to the actor), so its underlying builtin is used
+        // directly here instead.
+        //
+        // Critical safety property: we must never pass a real actor here for
+        // a remote actor reference - the accessor would then attempt to hop
+        // onto a remote reference. `__isLocalActor` gates that.
+        //
+        // The `_executeDistributedTargetWithIsolation` runtime entry point is
+        // only available on SwiftStdlib 6.5 and later. This check only exists
+        // for the compiler: this function ships in the same library as that
+        // entry point, so the legacy branch is not taken at runtime.
+
+        if #available(SwiftStdlib 6.5, *) {
+          let isolatedActor: (any Actor)? =
+            if __isLocalActor(actor) {
+              Builtin.distributedActorAsAnyActor(actor)
+            } else {
+              nil
+            }
+
+          try unsafe await _executeDistributedTargetWithIsolation(
+            on: actor,
+            isolatedActor: isolatedActor,
+            /*targetNameData:*/targetName,
+            /*targetNameLength:*/UInt(targetName.utf8.count),
+            argumentDecoder: &invocationDecoder,
+            argumentTypes: argumentTypesBuffer.baseAddress!._rawValue,
+            resultBuffer: resultBuffer._rawValue,
+            substitutions: UnsafeRawPointer(substitutionsBuffer),
+            witnessTables: witnessTablesBuffer,
+            numWitnessTables: UInt(numWitnessTables)
+          )
+        } else {
+          try unsafe await _executeDistributedTarget(
+            on: actor,
+            /*targetNameData:*/targetName,
+            /*targetNameLength:*/UInt(targetName.utf8.count),
+            argumentDecoder: &invocationDecoder,
+            argumentTypes: argumentTypesBuffer.baseAddress!._rawValue,
+            resultBuffer: resultBuffer._rawValue,
+            substitutions: UnsafeRawPointer(substitutionsBuffer),
+            witnessTables: witnessTablesBuffer,
+            numWitnessTables: UInt(numWitnessTables)
+          )
+        }
+        // execute has not thrown, so the result buffer has been filled with some value,
+        // we must properly deinitialize it.
+        executeDistributedTargetHasThrown = false
+
+        // The target ran to completion; the result handler is invoked next
+        tryEndInvokeInterval()
+
+        if returnType == Void.self {
+          try await handler.onReturnVoid()
+        } else {
+          try unsafe await self.invokeHandlerOnReturn(
+            handler: handler,
+            resultBuffer: resultBuffer,
+            metatype: returnType
+          )
+        }
+
+        _traceDistributedInvokeResultHandler(
+          targetActor: actor, targetIdentifier: target.identifier, error: nil)
+
+        // The whole inbound execution ran to completion
+        tryEndExecuteInterval()
+      } catch {
+        tryEndInvokeInterval(error: error)
+
+        _traceDistributedInvokeResultHandler(
+          targetActor: actor, targetIdentifier: target.identifier, error: error)
+
+        tryEndExecuteInterval(error: error)
+
+        try await handler.onThrow(error: error)
       }
     } catch {
-      try await handler.onThrow(error: error)
+      // Every error leaving this function, including the ones thrown before
+      // the invocation is started, ends the open intervals with the error in
+      // hand. Intervals which were already closed are left alone.
+      tryEndDecodeInterval(0, error: error)
+      tryEndInvokeInterval(error: error)
+      tryEndExecuteInterval(error: error)
+      throw error
     }
   }
 #endif // $Embedded
@@ -1041,7 +1106,7 @@ private let _immortalStaticStorage: Int = 0
 /// a `String`. Target identifiers are only ever compared byte-wise -- never
 /// decoded -- and going through `String` would pull the whole of `String`, its
 /// UTF-8 view and Unicode machinery into the binary, costing roughly 18KB of
-/// `__text` for what is a memcmp. Storing a span makes `RemoteCallTarget`
+/// `__text` for what is a memcmp. Storing a interval makes `RemoteCallTarget`
 /// non-escapable, so an actor system must serialize the bytes it needs rather
 /// than store the target itself.
 ///
@@ -1067,7 +1132,7 @@ public struct RemoteCallTarget: ~Escapable {
 
   /// Create a target from bytes received off the wire.
   ///
-  /// The caller owns the storage the span refers to, and must keep it alive for
+  /// The caller owns the storage the interval refers to, and must keep it alive for
   /// as long as the resulting target is in use
   @_lifetime(copy identifier)
   public init(_ identifier: RawSpan) {
