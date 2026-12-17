@@ -83,7 +83,7 @@ public func _traceDistributedRemoteCall(
 
   let targetActorID = "\(targetActor.id)"
   return targetActorID.withCString { actorIDPtr in
-    unsafe targetIdentifier.withCString { identifierPtr in
+    targetIdentifier.withCString { identifierPtr in
       unsafe _traceRemoteCallOutboundBegin(targetActor, actorIDPtr, identifierPtr)
     }
   }
@@ -199,7 +199,7 @@ public func _traceDistributedExecuteTarget(
 
   let targetActorID = "\(targetActor.id)"
   return targetActorID.withCString { actorIDPtr in
-    unsafe targetIdentifier.withCString { identifierPtr in
+    targetIdentifier.withCString { identifierPtr in
       unsafe _traceExecuteDistributedTargetBegin(targetActor, actorIDPtr, identifierPtr)
     }
   }
