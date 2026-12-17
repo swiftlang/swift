@@ -13,10 +13,10 @@
 // RUN:     -typecheck -verify                               \
 // RUN:     -enable-builtin-module                           \
 // RUN:     -debug-diagnostic-names                          \
-// RUN:     -enable-experimental-feature ModernImportedCArrays -DMODERN_C_ARRAYS -target %target-has-inline-array-triple \
+// RUN:     -enable-experimental-feature ImportInlineArrays -DMODERN_C_ARRAYS -target %target-has-inline-array-triple \
 // RUN:     -import-objc-header %t/Library.h
 
-// REQUIRES: swift_feature_ModernImportedCArrays
+// REQUIRES: swift_feature_ImportInlineArrays
 
 //--- Library.h
 

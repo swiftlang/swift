@@ -10,13 +10,13 @@
 
 // RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) %t/src/main.swift \
 // RUN:   -import-bridging-header %t/src/test.h \
-// RUN:   -enable-experimental-feature ModernImportedCArrays -target %target-has-inline-array-triple \
+// RUN:   -enable-experimental-feature ImportInlineArrays -target %target-has-inline-array-triple \
 // RUN:   -module-name main -I %t -emit-sil -serialize-diagnostics -serialize-diagnostics-path %t/test.modern.diag > %t/out.modern.txt
 // RUN: %FileCheck --input-file %t/out.modern.txt %s
 
 // RUN: c-index-test -read-diagnostics %t/test.modern.diag 2>&1 | %FileCheck --check-prefix CHECK-DIAG %t/src/test.h
 
-// REQUIRES: swift_feature_ModernImportedCArrays
+// REQUIRES: swift_feature_ImportInlineArrays
 
 //--- test.h
 #include <stdbool.h>

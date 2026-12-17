@@ -2,15 +2,15 @@
 
 // REQUIRES: objc_interop
 // REQUIRES: executable_test
-// REQUIRES: swift_feature_ModernImportedCArrays
+// REQUIRES: swift_feature_ImportInlineArrays
 // REQUIRES: swift_feature_ObjCAttrAllowsCArrays
 
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
 
 // Modern projection visible
-// RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -typecheck -disable-objc-attr-requires-foundation-module -verify -verify-ignore-unrelated %t/wrong.swift -I %t/include -enable-experimental-feature ModernImportedCArrays -target %target-has-inline-array-triple -DMODERN_C_ARRAYS -verify-additional-prefix modern-c-array- -enable-experimental-feature ObjCAttrAllowsCArrays
-// RUN: %target-build-swift -emit-executable -Xfrontend -disable-objc-attr-requires-foundation-module %t/impl.swift %t/main.swift -o %t/modern -I %t/include -module-cache-path %t/module-cache -enable-experimental-feature ModernImportedCArrays -target %target-has-inline-array-triple -DMODERN_C_ARRAYS -enable-experimental-feature ObjCAttrAllowsCArrays
+// RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -typecheck -disable-objc-attr-requires-foundation-module -verify -verify-ignore-unrelated %t/wrong.swift -I %t/include -enable-experimental-feature ImportInlineArrays -target %target-has-inline-array-triple -DMODERN_C_ARRAYS -verify-additional-prefix modern-c-array- -enable-experimental-feature ObjCAttrAllowsCArrays
+// RUN: %target-build-swift -emit-executable -Xfrontend -disable-objc-attr-requires-foundation-module %t/impl.swift %t/main.swift -o %t/modern -I %t/include -module-cache-path %t/module-cache -enable-experimental-feature ImportInlineArrays -target %target-has-inline-array-triple -DMODERN_C_ARRAYS -enable-experimental-feature ObjCAttrAllowsCArrays
 // RUN: %target-codesign %t/modern
 // RUN: %target-run %t/modern | %FileCheck %s
 

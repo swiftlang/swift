@@ -1,7 +1,7 @@
-// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated %clang-importer-sdk -verify-ignore-unknown -enable-experimental-feature ModernImportedCArraysOnly -enable-objc-interop
+// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated %clang-importer-sdk -verify-ignore-unknown -enable-experimental-feature ImportInlineArraysOnly -enable-objc-interop
 
 // REQUIRES: objc_interop
-// REQUIRES: swift_feature_ModernImportedCArraysOnly
+// REQUIRES: swift_feature_ImportInlineArraysOnly
 
 import Foundation
 

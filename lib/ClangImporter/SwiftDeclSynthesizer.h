@@ -268,7 +268,7 @@ public:
 
   /// Mark \p modern and \p counterpart (if non-null) as counterpart projections
   /// of the same declaration for the purposes of
-  /// \c Feature::ModernImportedCArrays , synthesizing forwarding accessors
+  /// \c Feature::ImportInlineArrays , synthesizing forwarding accessors
   /// between them if needed.
   ///
   /// \param counterpartProjection What \p counterpart is: either the legacy

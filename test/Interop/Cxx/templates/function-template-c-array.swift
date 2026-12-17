@@ -6,10 +6,10 @@
 // RUN: %target-swift-frontend -typecheck -verify %t/test.swift -I %t/include -cxx-interoperability-mode=default -verify-additional-prefix legacy-c-array-
 // RUN: %target-swift-frontend -emit-sil %t/codegen.swift -I %t/include -cxx-interoperability-mode=default -o /dev/null
 
-// RUN: %target-swift-frontend -typecheck -verify %t/test.swift -I %t/include -cxx-interoperability-mode=default -enable-experimental-feature ModernImportedCArrays -target %target-has-inline-array-triple -verify-additional-prefix modern-c-array-
-// RUN: %target-swift-frontend -emit-sil %t/codegen.swift -I %t/include -cxx-interoperability-mode=default -enable-experimental-feature ModernImportedCArrays -target %target-has-inline-array-triple -DMODERN_C_ARRAYS -o /dev/null
+// RUN: %target-swift-frontend -typecheck -verify %t/test.swift -I %t/include -cxx-interoperability-mode=default -enable-experimental-feature ImportInlineArrays -target %target-has-inline-array-triple -verify-additional-prefix modern-c-array-
+// RUN: %target-swift-frontend -emit-sil %t/codegen.swift -I %t/include -cxx-interoperability-mode=default -enable-experimental-feature ImportInlineArrays -target %target-has-inline-array-triple -DMODERN_C_ARRAYS -o /dev/null
 
-// REQUIRES: swift_feature_ModernImportedCArrays
+// REQUIRES: swift_feature_ImportInlineArrays
 
 //--- include/module.modulemap
 module CArrays {
