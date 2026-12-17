@@ -1020,11 +1020,13 @@ NativeConventionSchema::getCoercionTypes(
   llvm::SmallSet<unsigned, 8> overlappedWithSuccessor;
   unsigned idx = 0;
 
-  // Mark overlapping ranges.
+  // Mark overlapping ranges. The set holds the index of each component that
+  // overlaps its successor; readers check both idx and idx - 1.
   enumerateComponents(
       [&](clang::CharUnits offset, clang::CharUnits end, llvm::Type *type) {
         if (offset < lastEnd) {
-          overlappedWithSuccessor.insert(idx);
+          assert(idx > 0 && "first component can't overlap a predecessor");
+          overlappedWithSuccessor.insert(idx - 1);
         }
         lastEnd = end;
         ++idx;
