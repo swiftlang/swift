@@ -738,7 +738,8 @@ enum class ReferentAccess {
   None,
   /// `pointee` or a subscript of an `UnsafePointer` or `UnsafeMutablePointer`.
   Pointer,
-  /// `Builtin.dereferenceBorrow`.
+  /// `Builtin.dereferenceBorrow`, or another borrow accessor marked
+  /// `@_dereferencing`.
   Borrow,
 };
 } // end anonymous namespace
@@ -748,6 +749,9 @@ enum class ReferentAccess {
 static ReferentAccess classifyReferentAccess(SILModule &M, Expr *expr) {
   auto &ctx = M.getASTContext();
   auto classifyLookup = [&](LookupExpr *lookupExpr) {
+    if (isDereferencingLookup(lookupExpr)) {
+      return ReferentAccess::Borrow;
+    }
     auto *member = lookupExpr->getMember().getDecl();
     if (member == ctx.getPointerPointeePropertyDecl(PTK_UnsafePointer) ||
         member == ctx.getPointerPointeePropertyDecl(PTK_UnsafeMutablePointer)) {

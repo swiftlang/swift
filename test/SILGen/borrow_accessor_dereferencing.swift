@@ -99,20 +99,43 @@ struct PointerRef: ~Escapable {
   var pointeeSum: Int {
     @_dereferencing
     borrow { unsafe pointer.pointee.sum } // expected-error {{invalid return value from a borrow accessor with '@_dereferencing'}}
-    // expected-note @-1 {{the result must be dereferenced from a 'Builtin.Borrow' or an unsafe pointer}}
+    // expected-note @-1 {{the result must be dereferenced from a 'Builtin.Borrow' or an unsafe pointer, or returned by another '@_dereferencing' accessor}}
   }
 
   var storedValue: Int {
     @_dereferencing
     borrow { stored } // expected-error {{invalid return value from a borrow accessor with '@_dereferencing'}}
-    // expected-note @-1 {{the result must be dereferenced from a 'Builtin.Borrow' or an unsafe pointer}}
+    // expected-note @-1 {{the result must be dereferenced from a 'Builtin.Borrow' or an unsafe pointer, or returned by another '@_dereferencing' accessor}}
   }
 
   // The pointer itself is stored in 'self'.
   var pointerValue: UnsafePointer<Pair> {
     @_dereferencing
     borrow { pointer } // expected-error {{invalid return value from a borrow accessor with '@_dereferencing'}}
-    // expected-note @-1 {{the result must be dereferenced from a 'Builtin.Borrow' or an unsafe pointer}}
+    // expected-note @-1 {{the result must be dereferenced from a 'Builtin.Borrow' or an unsafe pointer, or returned by another '@_dereferencing' accessor}}
+  }
+#endif
+}
+
+// Forwarding to another '@_dereferencing' accessor returns the same referent.
+extension PointerRef {
+  // CHECK-LABEL: sil hidden [dereferencing] [ossa] @$s4main10PointerRefV15forwardedSecondSivb :
+  var forwardedSecond: Int {
+    @_dereferencing
+    borrow { element.second }
+  }
+
+#if ERRORS
+  var selfDependentPair: Pair {
+    @_unsafeSelfDependentResult
+    borrow { unsafe pointer.pointee }
+  }
+
+  // 'selfDependentPair' does not promise to return a referent.
+  var forwardedSelfDependent: Int {
+    @_dereferencing
+    borrow { selfDependentPair.first } // expected-error {{invalid return value from a borrow accessor with '@_dereferencing'}}
+    // expected-note @-1 {{the result must be dereferenced from a 'Builtin.Borrow' or an unsafe pointer, or returned by another '@_dereferencing' accessor}}
   }
 #endif
 }
