@@ -109,15 +109,24 @@ final class FingerprintVisitor: SyntaxVisitor {
   }
 
   override func visit(_ node: CodeBlockSyntax) -> SyntaxVisitorContinueKind {
-    // Skip function bodies.
-    // FIXME: Don't skip closure bodies or other control flow statement blocks.
-    //        E.g. 'var val = { if condition { "foo" } else { "bar" } }()'
     if includesBodies {
       return .visitChildren
     }
-    hasher.combine(text: node.leftBrace.rawText)
-    hasher.combine(text: node.rightBrace.rawText)
-    return .skipChildren
+    switch node.parent?.kind {
+    case .functionDecl, .initializerDecl, .deinitializerDecl, .accessorDecl:
+      // Like `Parser::parseAbstractFunctionBody`, record only the braces of a
+      // function body.
+      hasher.combine(text: node.leftBrace.rawText)
+      hasher.combine(text: node.rightBrace.rawText)
+      return .skipChildren
+    case .deferStmt:
+      // The C++ parser hashes a 'defer' body, braces included, separately.
+      return .skipChildren
+    default:
+      // Control flow blocks, e.g. those of an 'if' expression initializing a
+      // global, are part of the interface hash.
+      return .visitChildren
+    }
   }
 
   override func visit(_ node: IfConfigDeclSyntax) -> SyntaxVisitorContinueKind {
