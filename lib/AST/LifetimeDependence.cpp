@@ -2254,15 +2254,16 @@ void LifetimeDependenceInfo::dump() const {
 LifetimeDependentInterface::LifetimeDependentInterface(
     AbstractFunctionDecl *afd, AnyFunctionType *interface)
     : interface(interface),
-      implicitSelfType(afd->isInstanceMethod()
+      implicitSelfType(afd->hasSelfInLifetimeDependenceIndices()
                            ? std::optional(afd->getImplicitSelfDecl()
                                                ->toFunctionParam()
                                                .getPlainType())
                            : std::nullopt),
       // Instance methods' lifetime dependencies are attached to the outer type
       // of the method's interface (see LifetimeDependentInterface), so we must
-      // get them from there, rather than the normal interface type.
-      lifetimes(afd->isInstanceMethod()
+      // get them from there, rather than the normal interface type. Imported
+      // C++ constructors are like static methods.
+      lifetimes(afd->hasSelfInLifetimeDependenceIndices()
                     ? afd->getInterfaceType()
                           ->castTo<AnyFunctionType>()
                           ->getLifetimeDependencies()
