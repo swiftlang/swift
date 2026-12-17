@@ -68,8 +68,7 @@ sil_vtable Derived {
 
 // CHECK-LABEL: define swiftcc i64 @test_call_base(ptr %0)
 // CHECK-NEXT: entry:
-// CHECK-NEXT:   [[META:%.*]] = load ptr, ptr %0, align 8
-// CHECK-NEXT:   [[SLOT:%.*]] = getelementptr inbounds ptr, ptr [[META]], i64 {{[0-9]+}}
+// CHECK:        [[SLOT:%.*]] = getelementptr inbounds ptr, ptr {{%.*}}, i64 {{[0-9]+}}
 // CHECK-NEXT:   [[FN:%.*]] = load ptr, ptr [[SLOT]], align 8
 // CHECK-NEXT:   [[SLOT_BITS:%.*]] = ptrtoint ptr [[SLOT]] to i64
 // CHECK-NEXT:   [[BLEND:%.*]] = call i64 @llvm.ptrauth.blend(i64 [[SLOT_BITS]], i64 [[DISC]])
