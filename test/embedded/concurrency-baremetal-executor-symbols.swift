@@ -3,6 +3,7 @@
 // REQUIRES: OS=macosx
 // REQUIRES: CODEGENERATOR=ARM
 // REQUIRES: embedded_stdlib_cross_compiling
+// REQUIRES: optimized_stdlib
 
 // CHECK-LABEL: Actor.cpp.o:
 // CHECK: U _swift_task_enqueueOnExecutor
