@@ -1,4 +1,4 @@
-// {"kind":"complete","original":"9aacdbe7","signature":"(anonymous namespace)::StmtChecker::typeCheckASTNode(swift::ASTNode&)","signatureNext":"TypeChecker::typeCheckASTNode"}
+// {"kind":"complete","original":"9aacdbe7","signature":"swift::TypeChecker::typeCheckASTNode(swift::ASTNode&, swift::DeclContext*, swift::BraceStmtChecking)","signatureNext":"NamingPatternRequest::evaluate"}
 // RUN: not --crash %target-swift-ide-test -code-completion -batch-code-completion -skip-filecheck -code-completion-diagnostics -source-filename %s
 @resultBuilder struct a {
   static buildPartialBlock(first b
