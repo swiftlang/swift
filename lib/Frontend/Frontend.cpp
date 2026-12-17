@@ -85,34 +85,6 @@ std::string CompilerInvocation::getPCHHash() const {
   return llvm::toString(llvm::APInt(64, Code), 36, /*Signed=*/false);
 }
 
-std::string CompilerInvocation::getModuleScanningHash() const {
-  using llvm::hash_combine;
-
-  // The compiler version is folded into the hash so that swapping the
-  // swift-frontend binary forces the serialized scanner cache to be
-  // discarded. Without this, a Clang module's contextHash can shift
-  // (for example because ClangImporter injects -D__SWIFT_COMPILER_VERSION
-  // into every Clang invocation), causing the live scan to produce a new
-  // variant of a module already in the loaded cache.
-  static const char *forcedDependencyScanVersion =
-      ::getenv("SWIFT_DEBUG_FORCE_DEPENDENCY_SCAN_VERSION");
-  std::string compilerVersion = forcedDependencyScanVersion
-                                    ? std::string(forcedDependencyScanVersion)
-                                    : version::getSwiftFullVersion();
-
-  auto Code = hash_combine(compilerVersion,
-                           LangOpts.getModuleScanningHashComponents(),
-                           FrontendOpts.getModuleScanningHashComponents(),
-                           ClangImporterOpts.getModuleScanningHashComponents(),
-                           SearchPathOpts.getModuleScanningHashComponents(),
-                           DiagnosticOpts.getModuleScanningHashComponents(),
-                           SILOpts.getModuleScanningHashComponents(),
-                           IRGenOpts.getModuleScanningHashComponents(),
-                           CASOpts.getModuleScanningHashComponents());
-
-  return llvm::toString(llvm::APInt(64, Code), 36, /*Signed=*/false);
-}
-
 const PrimarySpecificPaths &
 CompilerInvocation::getPrimarySpecificPathsForAtMostOnePrimary() const {
   return getFrontendOptions().getPrimarySpecificPathsForAtMostOnePrimary();
@@ -324,6 +296,45 @@ SerializationOptions CompilerInvocation::computeSerializationOptions(
       getLangOptions().EnableHiddenTypeLayoutSerializationRemarks;
 
   return serializationOpts;
+}
+
+std::string CompilerInstance::getModuleScanningHash() const {
+  using llvm::hash_combine;
+
+  // The compiler version is folded into the hash so that swapping the
+  // swift-frontend binary forces the serialized scanner cache to be
+  // discarded. Without this, a Clang module's contextHash can shift
+  // (for example because ClangImporter injects -D__SWIFT_COMPILER_VERSION
+  // into every Clang invocation), causing the live scan to produce a new
+  // variant of a module already in the loaded cache.
+  static const char *forcedDependencyScanVersion =
+      ::getenv("SWIFT_DEBUG_FORCE_DEPENDENCY_SCAN_VERSION");
+  std::string compilerVersion = forcedDependencyScanVersion
+                                    ? std::string(forcedDependencyScanVersion)
+                                    : version::getSwiftFullVersion();
+
+  // Include ImplicitModulesValidationKeys to invalidate the serialized scanner
+  // cache when they change.
+  const auto &clangValidationKeys = getASTContext()
+                                        .getClangModuleLoader()
+                                        ->getClangInstance()
+                                        .getHeaderSearchOpts()
+                                        .ImplicitModulesValidationKeys;
+
+  auto Code = hash_combine(
+      compilerVersion,
+      Invocation.getLangOptions().getModuleScanningHashComponents(),
+      Invocation.getFrontendOptions().getModuleScanningHashComponents(),
+      Invocation.getClangImporterOptions().getModuleScanningHashComponents(),
+      Invocation.getSearchPathOptions().getModuleScanningHashComponents(),
+      Invocation.getDiagnosticOptions().getModuleScanningHashComponents(),
+      Invocation.getSILOptions().getModuleScanningHashComponents(),
+      Invocation.getIRGenOptions().getModuleScanningHashComponents(),
+      Invocation.getCASOptions().getModuleScanningHashComponents(),
+      llvm::hash_combine_range(clangValidationKeys.begin(),
+                               clangValidationKeys.end()));
+
+  return llvm::toString(llvm::APInt(64, Code), 36, /*Signed=*/false);
 }
 
 Lowering::TypeConverter &CompilerInstance::getSILTypes() {
