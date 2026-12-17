@@ -1,0 +1,7 @@
+// {"extraArgs":["-experimental-allow-module-with-compiler-errors"],"kind":"emit-module","original":"16928868","signature":"swift::ParamDecl::getDefaultValueStringRepresentation(llvm::SmallVectorImpl<char>&) const","signatureAssert":"Assertion failed: (DefaultValueAndFlags.getPointer() && \"default value not provided yet\"), function getDefaultValueStringRepresentation","signatureNext":"Serializer::DeclSerializer::visitParamDecl"}
+// RUN: not --crash %target-swift-frontend -emit-module -o /dev/null -experimental-allow-module-with-compiler-errors %s
+class a {
+  init(
+    a  =
+      #b
+  class c: a
