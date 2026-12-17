@@ -3748,7 +3748,8 @@ static void checkWitnessExportability(NormalProtocolConformance *conformance) {
   bool isSPIConformance =
       dc->getAsDecl()->isSPI() || nominal->isSPI() || proto->isSPI();
 
-  auto checkWitness = [&](ValueDecl *requirement, ValueDecl *witness) {
+  auto checkWitness = [&, mustBeUsableFromInline = mustBeUsableFromInline](
+                          ValueDecl *requirement, ValueDecl *witness) {
     if (!witness || witness == requirement)
       return;
 

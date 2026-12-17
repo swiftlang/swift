@@ -180,7 +180,7 @@ extension BridgedSILDebugVariable {
 ///
 /// Equality identifies the variable, not how its value is described: the type and the `op_deref` in the expression
 /// are ignored.
-extension BridgedSILDebugVariable : /*@retroactive*/ Hashable {
+extension BridgedSILDebugVariable : /*@retroactive*/ Swift.Hashable {
   public static func ==(lhs: BridgedSILDebugVariable, rhs: BridgedSILDebugVariable) -> Bool {
     lhs.isSameVariable(rhs)
   }
