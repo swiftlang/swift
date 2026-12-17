@@ -106,10 +106,9 @@ void ClangSyntaxPrinter::printClangTypeReference(const clang::Decl *typeDecl) {
     os << osObjectName << "_t";
     return;
   }
-  if (cast<clang::NamedDecl>(typeDecl)->getDeclName().isEmpty() &&
-      isa<clang::TagDecl>(typeDecl)) {
-    if (auto *tnd =
-            cast<clang::TagDecl>(typeDecl)->getTypedefNameForAnonDecl()) {
+  auto *tagDecl = dyn_cast<clang::TagDecl>(typeDecl);
+  if (tagDecl && tagDecl->getDeclName().isEmpty()) {
+    if (auto *tnd = tagDecl->getTypedefNameForAnonDecl()) {
       printClangTypeReference(tnd);
       return;
     }
@@ -211,8 +210,8 @@ void ClangSyntaxPrinter::printNamespace(
 void ClangSyntaxPrinter::printParentNamespaceForNestedTypes(
     const ValueDecl *D, llvm::function_ref<void(raw_ostream &OS)> bodyPrinter,
     NamespaceTrivia trivia) const {
-  if ((!isa_and_nonnull<NominalTypeDecl>(D->getDeclContext()->getAsDecl()) &&
-       !isa_and_nonnull<ExtensionDecl>(D->getDeclContext()->getAsDecl())) ||
+  if (!isa_and_nonnull<NominalTypeDecl, ExtensionDecl>(
+          D->getDeclContext()->getAsDecl()) ||
       importer::isClangNamespace(D->getDeclContext())) {
     bodyPrinter(os);
     return;
