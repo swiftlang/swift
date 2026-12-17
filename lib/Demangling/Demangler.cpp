@@ -3379,6 +3379,9 @@ NodePointer Demangler::demangleAutoDiffSubsetParametersThunk() {
   result = addChild(result, demangleIndexSubset());
   if (!nextIf('P'))
     return nullptr;
+  result = addChild(result, demangleIndexSubset());
+  if (!nextIf('R'))
+    return nullptr;
   return result;
 }
 
