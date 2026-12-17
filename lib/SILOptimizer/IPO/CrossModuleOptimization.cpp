@@ -582,10 +582,11 @@ void CrossModuleOptimization::serializeVTablesInModule() {
     for (SILVTable *vt : M.getVTables()) {
       // In Embedded Swift, a class with the "interface" model has unique
       // metadata in this module, which clients refer to by symbol.
-      if (isEmbedded() && hasInterfaceModel(vt->getClass()))
+      if (!isEmbedded() || !hasInterfaceModel(vt->getClass()))
+        vt->setSerializedKind(IsSerialized);
+      if (!vt->isAnySerialized())
         continue;
 
-      vt->setSerializedKind(IsSerialized);
       for (auto &entry : vt->getEntries()) {
         makeFunctionUsableFromInline(entry.getImplementation());
       }
@@ -1361,10 +1362,7 @@ void CrossModuleOptimization::makeDeclUsableFromInline(ValueDecl *decl) {
       //
       // With non-package CMO, serialize vtables, their superclass
       // vtables, and make all vfunctions usable from inline.
-      auto *classDecl = dyn_cast<ClassDecl>(decl);
-      if (classDecl && isEmbedded() && hasInterfaceModel(classDecl))
-        classDecl = nullptr;
-      if (classDecl) {
+      if (auto *classDecl = dyn_cast<ClassDecl>(decl)) {
         auto *vTable = M.lookUpVTable(classDecl);
         vTable->setSerializedKind(IsSerialized);
         for (auto &entry : vTable->getEntries()) {
