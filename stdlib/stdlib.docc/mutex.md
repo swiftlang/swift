@@ -6,7 +6,7 @@
 
 - ``init_:)``
 
-### Acquiring the lock
+### Acquiring the Lock
 
 - ``withLock(_:)``
 - ``withLockIfAvailable(_:)``
