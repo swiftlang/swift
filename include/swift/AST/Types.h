@@ -991,6 +991,10 @@ public:
   /// If this is a class, check if this class is a foreign reference type.
   bool isForeignReferenceType();
 
+  /// If this is a class, check if this class is a foreign reference type or a
+  /// Swift class that inherits from one.
+  bool isForeignReferenceTypeOrSubclass();
+
   /// Determine whether this type is spelled as the C type \c CFTypeRef, or as
   /// some typealias thereof.
   ///
