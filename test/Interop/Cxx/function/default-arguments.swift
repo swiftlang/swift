@@ -126,6 +126,10 @@ DefaultArgTestSuite.test("virtual method of a foreign reference type") {
   let s = getFRTWithVirtualMethod()!
   expectEqual(105, s.sum(1))
   expectEqual(102, s.sum(1, 2))
+  expectEqual(123, s.sumOfThree())
+  expectEqual(523, s.sumOfThree(5))
+  expectEqual(563, s.sumOfThree(5, 6))
+  expectEqual(567, s.sumOfThree(5, 6, 7))
   expectEqual(42, s.getValue())
   expectNil(s.getStr())
   expectEqual(105, s.nonVirtualSum(1))
@@ -135,6 +139,8 @@ DefaultArgTestSuite.test("virtual method of a foreign reference type") {
 DefaultArgTestSuite.test("derived virtual method of a foreign reference type") {
   let s = getDerivedFromFRTWithVirtualMethod()!
   expectEqual(105, s.sum(1))
+  expectEqual(123, s.sumOfThree())
+  expectEqual(563, s.sumOfThree(5, 6))
   expectEqual(42, s.getValue())
   expectEqual(1002, s.overridden())
 
@@ -225,6 +231,17 @@ DefaultArgTestSuite.test("static method with parameter referring to field") {
   expectFalse(z2)
   let z3 = HasStaticMethodWithDefaultArg.isNonZeroCounter()
   expectTrue(z3)
+}
+
+DefaultArgTestSuite.test("static call operator") {
+  let s = HasStaticCallOperatorWithDefaultArgs()
+  expectEqual(523, s(5))
+  expectEqual(563, s(5, 6))
+  expectEqual(567, s(5, 6, 7))
+
+  let d = DerivedFromHasStaticCallOperatorWithDefaultArgs()
+  expectEqual(523, d(5))
+  expectEqual(563, d(5, 6))
 }
 
 runAllTests()

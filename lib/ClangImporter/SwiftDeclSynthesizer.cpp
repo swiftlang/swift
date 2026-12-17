@@ -2840,6 +2840,10 @@ clang::CXXMethodDecl *SwiftDeclSynthesizer::synthesizeCXXForwardingMethod(
         clangCtx, newMethod, param->getSourceRange().getBegin(),
         param->getLocation(), param->getIdentifier(), param->getType(),
         param->getTypeSourceInfo(), param->getStorageClass(), defaultArg);
+    // Keep the parameter's position: the default argument generator is named
+    // after it, so parameters that all claim index 0 would share a generator.
+    newParam->setScopeInfo(param->getFunctionScopeDepth(),
+                           param->getFunctionScopeIndex());
     // The forwarding method is imported in its own right, so carry over the
     // annotations that tell Swift what a parameter's lifetime means, alongside
     // the method-level ones copied above. Without them the importer infers a
