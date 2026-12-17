@@ -1,7 +1,7 @@
 // RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -emit-ir %s
-// RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -emit-ir %s -enable-experimental-feature ModernImportedCArrays -DMODERN_C_ARRAYS -target %target-has-inline-array-triple
+// RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -emit-ir %s -enable-experimental-feature ImportInlineArrays -DMODERN_C_ARRAYS -target %target-has-inline-array-triple
 
-// REQUIRES: swift_feature_ModernImportedCArrays
+// REQUIRES: swift_feature_ImportInlineArrays
 
 import ctypes
 

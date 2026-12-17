@@ -4,10 +4,10 @@
 
 // RUN: %target-typecheck-verify-swift %clang-importer-sdk -disable-access-control -target %target-has-inline-array-triple
 // RUN: %target-typecheck-verify-swift %clang-importer-sdk -D TESTABLE -target %target-has-inline-array-triple
-// RUN: %target-typecheck-verify-swift %clang-importer-sdk -disable-access-control -D MODERN -enable-experimental-feature ModernImportedCArraysOnly -target %target-has-inline-array-triple
-// RUN: %target-typecheck-verify-swift %clang-importer-sdk -D TESTABLE -D MODERN -enable-experimental-feature ModernImportedCArraysOnly -target %target-has-inline-array-triple
+// RUN: %target-typecheck-verify-swift %clang-importer-sdk -disable-access-control -D MODERN -enable-experimental-feature ImportInlineArraysOnly -target %target-has-inline-array-triple
+// RUN: %target-typecheck-verify-swift %clang-importer-sdk -D TESTABLE -D MODERN -enable-experimental-feature ImportInlineArraysOnly -target %target-has-inline-array-triple
 
-// REQUIRES: swift_feature_ModernImportedCArraysOnly
+// REQUIRES: swift_feature_ImportInlineArraysOnly
 
 // expected-warning@<unknown> * {{libc not found for }}
 

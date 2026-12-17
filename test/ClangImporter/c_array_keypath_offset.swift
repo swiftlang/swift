@@ -2,7 +2,7 @@
 // C array projections.
 
 // REQUIRES: executable_test
-// REQUIRES: swift_feature_ModernImportedCArrays
+// REQUIRES: swift_feature_ImportInlineArrays
 // UNSUPPORTED: back_deployment_runtime || use_os_stdlib
 
 // RUN: %empty-directory(%t)
@@ -12,7 +12,7 @@
 // RUN: %target-codesign %t/legacy
 // RUN: %target-run %t/legacy | %FileCheck %s
 
-// RUN: %target-build-swift -emit-executable %t/main.swift -o %t/modern -I %t/include -module-cache-path %t/module-cache -enable-experimental-feature ModernImportedCArrays -target %target-has-inline-array-triple
+// RUN: %target-build-swift -emit-executable %t/main.swift -o %t/modern -I %t/include -module-cache-path %t/module-cache -enable-experimental-feature ImportInlineArrays -target %target-has-inline-array-triple
 // RUN: %target-codesign %t/modern
 // RUN: %target-run %t/modern | %FileCheck %s
 
@@ -22,7 +22,7 @@
 // RUN: %target-codesign %t/legacy-opt
 // RUN: %target-run %t/legacy-opt | %FileCheck %s
 
-// RUN: %target-build-swift -O -emit-executable %t/main.swift -o %t/modern-opt -I %t/include -module-cache-path %t/module-cache -enable-experimental-feature ModernImportedCArrays -target %target-has-inline-array-triple
+// RUN: %target-build-swift -O -emit-executable %t/main.swift -o %t/modern-opt -I %t/include -module-cache-path %t/module-cache -enable-experimental-feature ImportInlineArrays -target %target-has-inline-array-triple
 // RUN: %target-codesign %t/modern-opt
 // RUN: %target-run %t/modern-opt | %FileCheck %s
 

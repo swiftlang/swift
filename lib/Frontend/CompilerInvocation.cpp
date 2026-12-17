@@ -933,11 +933,21 @@ static bool ParseCASArgs(CASOptions &Opts, ArgList &Args,
   return false;
 }
 
+/// Given a feature name written on the command line, returns the current name
+/// if it is the old name of a feature that has been renamed, or \c nullopt
+/// otherwise. (The old name will be treated as the new one with a diagnostic.)
+static std::optional<StringRef> getRenamedFeature(StringRef featureName) {
+  return llvm::StringSwitch<std::optional<StringRef>>(featureName)
+      .Case("ModernImportedCArrays", "ImportInlineArrays")
+      .Case("ModernImportedCArraysOnly", "ImportInlineArraysOnly")
+      .Default(std::nullopt);
+}
+
 /// Additional feature to enable by default when \p specifiedFeature is enabled.
 static std::optional<Feature> getImpliedFeature(Feature specifiedFeature) {
   switch (specifiedFeature) {
-  case Feature::ModernImportedCArrays:
-  case Feature::ModernImportedCArraysOnly:
+  case Feature::ImportInlineArrays:
+  case Feature::ImportInlineArraysOnly:
     return Feature::ObjCAttrAllowsCArrays;
 
   case Feature::StandaloneSwiftAvailability:
@@ -999,6 +1009,12 @@ bool swift::parseFeatureArgs(LangOptions &Opts, llvm::opt::ArgList &Args,
     std::tie(featureName, featureMode) = argValue.rsplit(':');
     if (featureMode.value().empty()) {
       featureMode = std::nullopt;
+    }
+
+    if (auto newFeatureName = getRenamedFeature(featureName)) {
+      Diags.diagnose(SourceLoc(), diag::feature_renamed, featureName,
+                     *newFeatureName);
+      featureName = *newFeatureName;
     }
 
     auto feature = Feature::getUpcomingFeature(featureName);

@@ -1,7 +1,7 @@
 // RUN: %target-typecheck-verify-swift -verify-ignore-unrelated %clang-importer-sdk -verify-ignore-unknown -verify-additional-prefix legacy-
-// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated %clang-importer-sdk -verify-ignore-unknown -verify-additional-prefix modern- -enable-experimental-feature ModernImportedCArrays -target %target-has-inline-array-triple
+// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated %clang-importer-sdk -verify-ignore-unknown -verify-additional-prefix modern- -enable-experimental-feature ImportInlineArrays -target %target-has-inline-array-triple
 
-// REQUIRES: swift_feature_ModernImportedCArrays
+// REQUIRES: swift_feature_ImportInlineArrays
 
 import ctypes
 
@@ -11,7 +11,7 @@ import ctypes
 
 func acceptSwiftNewtypeWrapper<T: _SwiftNewtypeWrapper>(_: T) {}
 
-#if hasFeature(ModernImportedCArrays)
+#if hasFeature(ImportInlineArrays)
 
 let smallValue = SmallArrayNewtype(rawValue: InlineArray<4, Int32>(repeating: 0))
 acceptSwiftNewtypeWrapper(smallValue)
