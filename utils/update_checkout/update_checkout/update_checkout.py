@@ -1084,11 +1084,57 @@ def repo_hashes(args: CliArguments, config: Dict[str, Any]) -> Dict[str, str]:
     return repos
 
 
+def describe_local_merge_commit(repo_path: Path, commit: str) -> Optional[str]:
+    """If `commit` is a merge commit that is not reachable from any remote
+    branch, describe its parents.
+
+    CI checks out pull requests as temporary merge commits of the PR into its
+    base branch (e.g. GitHub's `pull/<id>/merge` refs). Those commits do not
+    exist upstream, so printing only their hash makes it hard to tell which
+    base branch commit a build was based on.
+
+    Returns:
+        str | None: a description of the merge commit's base and PR head, or
+        `None` if `commit` is not such a merge commit.
+    """
+
+    def is_on_upstream_branch(rev: str) -> bool:
+        # PR refs (e.g. 'origin/pull/<id>/merge' fetched by `get_pr_branch`,
+        # or 'origin/pr/<id>' fetched by CI) are remote-tracking branches too,
+        # but they do not count as upstream history.
+        output, _, _ = Git.run(
+            repo_path,
+            ["branch", "--remotes", "--format=%(refname:short)", "--contains", rev],
+        )
+        return any(
+            not re.match(r"^[^/]+/(pull|pr)/", branch)
+            for branch in output.splitlines()
+        )
+
+    try:
+        parents, _, _ = Git.run(repo_path, ["log", "-1", "--format=%P", commit])
+        parents = parents.split()
+        if len(parents) < 2 or is_on_upstream_branch(commit):
+            return None
+        base = next((p for p in parents if is_on_upstream_branch(p)), parents[0])
+    except Exception:
+        return None
+    others = ", ".join(p for p in parents if p != base)
+    return f"(local merge of {others} into base {base})"
+
+
 def print_repo_hashes(args: CliArguments, config: Dict[str, Any]):
     repos = repo_hashes(args, config)
     max_length = max(len(name) for name in repos.keys())
     for repo_name, repo_hash in sorted(repos.items(), key=lambda x: x[0]):
-        print(f"{repo_name:<{max_length + 1}}: {repo_hash}")
+        line = f"{repo_name:<{max_length + 1}}: {repo_hash}"
+        if repo_hash != "skip":
+            merge_description = describe_local_merge_commit(
+                args.source_root.joinpath(repo_name), repo_hash
+            )
+            if merge_description:
+                line += f" {merge_description}"
+        print(line)
 
 
 def merge_no_duplicates(
