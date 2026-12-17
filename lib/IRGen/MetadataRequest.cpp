@@ -825,8 +825,7 @@ bool irgen::isSpecializedNominalTypeMetadataStaticallyAddressable(
       return false;
     }
     if (theClass->getSuperclassDecl()) {
-      auto superclassType =
-          type->getSuperclass(/*useArchetypes=*/false)->getCanonicalType();
+      auto superclassType = type->getSuperclass()->getCanonicalType();
       if (!isCanonicalInitializableTypeMetadataStaticallyAddressable(
               IGM, superclassType) &&
           !tryEmitConstantHeapMetadataRef(
@@ -2876,7 +2875,7 @@ irgen::emitCanonicalSpecializedGenericTypeMetadataAccessFunction(
           IGF, argument, initializedTypes);
     }
   }
-  Type superclassType = theType->getSuperclass(/*useArchetypes=*/false);
+  Type superclassType = theType->getSuperclass();
   if (superclassType) {
     emitIdempotentCanonicalSpecializedClassMetadataInitializationComponent(
         IGF, superclassType->getCanonicalType(), initializedTypes);

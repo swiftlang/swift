@@ -1635,9 +1635,7 @@ namespace {
       auto rootClass = getRootClassForMetaclass(IGM, getClass());
       Type rootType;
       if (specializedGenericType && rootClass->isGenericContext()) {
-        rootType =
-            (*specializedGenericType)->getRootClass(
-               /*useArchetypes=*/false);
+        rootType = (*specializedGenericType)->getRootClass();
       } else {
         rootType = Type();
       }
@@ -1653,8 +1651,7 @@ namespace {
       if (auto base = getSuperclassDeclForMetadata(IGM, getClass())) {
         if (specializedGenericType && base->isGenericContext()) {
           superPtr = getMetaclassRefOrNull(
-              getSuperclassForMetadata(IGM, *specializedGenericType,
-                                       /*useArchetypes=*/false),
+              getSuperclassForMetadata(IGM, *specializedGenericType),
               base);
         } else {
           superPtr = getMetaclassRefOrNull(Type(), base);
@@ -3206,14 +3203,13 @@ CanType irgen::getSuperclassForMetadata(IRGenModule &IGM, ClassDecl *C) {
   return CanType();
 }
 
-CanType irgen::getSuperclassForMetadata(IRGenModule &IGM, CanType type,
-                                        bool useArchetypes) {
+CanType irgen::getSuperclassForMetadata(IRGenModule &IGM, CanType type) {
   auto cls = type->getClassDecl();
   if (cls->isNativeNSObjectSubclass()) {
     return getSuperclassDeclForMetadata(IGM, cls)->getDeclaredInterfaceType()
                                                  ->getCanonicalType();
   }
-  if (auto superclass = type->getSuperclass(useArchetypes))
+  if (auto superclass = type->getSuperclass())
     return superclass->getCanonicalType();
   return CanType();
 }

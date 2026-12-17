@@ -422,8 +422,7 @@ OverrideSubsInfo::OverrideSubsInfo(const NominalTypeDecl *baseNominal,
           derivedNominalTy);
     }
 
-    BaseSubMap = derivedNominalTy->getContextSubstitutionMap(
-        baseNominal, genericEnv);
+    BaseSubMap = derivedNominalTy->getContextSubstitutionMap(baseNominal);
 
     BaseSubMap = BaseSubMap.mapReplacementTypesOutOfEnvironment();
   }
