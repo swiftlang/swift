@@ -1500,12 +1500,11 @@ public:
   }
 
   /// Set the alternative decl of the given kind. A declaration can only have
-  /// one alternate of each kind, but setting the same one again is harmless.
+  /// one alternate of each kind.
   void insertAlternateDecl(Decl *forDecl, ValueDecl *altDecl,
                            AlternateDeclKind kind) {
     auto &slot = AlternateDecls[forDecl][kind];
-    ASSERT((!slot || slot == altDecl) &&
-           "declaration already has a different alternate of this kind");
+    ASSERT(!slot && "declaration already has an alternate of this kind");
     slot = altDecl;
   }
 

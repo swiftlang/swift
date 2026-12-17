@@ -9595,14 +9595,29 @@ ValueDecl *ClangImporter::Implementation::importBaseMemberDecl(
   // result in multiple definitions of the same symbol.
   std::pair<ValueDecl *, DeclContext *> key = {decl, newContext};
   auto known = clonedBaseMembers.find(key);
-  if (known == clonedBaseMembers.end()) {
-    ValueDecl *cloned =
-        cloneBaseMemberDecl(*this, decl, newContext, inherit, memberAccess);
-    known = clonedBaseMembers.try_emplace(key, cloned).first;
-    clonedMembers.try_emplace(cloned, decl);
+  if (known != clonedBaseMembers.end())
+    return known->second;
+
+  ValueDecl *cloned =
+      cloneBaseMemberDecl(*this, decl, newContext, inherit, memberAccess);
+  clonedBaseMembers.try_emplace(key, cloned);
+  clonedMembers.try_emplace(cloned, decl);
+
+  if (!cloned)
+    return nullptr;
+
+  // Clone the original member's alternates, too.
+  auto alternates = getAlternateDecls(decl);
+  for (auto [kind, alternate] :
+           llvm::zip_equal(allAlternateDeclKinds(), alternates)) {
+    if (!alternate || alternate->getDeclContext() != decl->getDeclContext())
+      continue;
+    if (auto *clonedAlternate = importBaseMemberDecl(
+            alternate, newContext, inherit, projection, memberAccess))
+      insertAlternateDecl(cloned, clonedAlternate, kind);
   }
 
-  return known->second;
+  return cloned;
 }
 
 ValueDecl *ClangImporter::Implementation::importBaseMemberDecl(

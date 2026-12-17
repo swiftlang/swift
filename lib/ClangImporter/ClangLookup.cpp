@@ -1202,31 +1202,6 @@ TinyPtrVector<ValueDecl *> ClangRecordMemberLookup::evaluate(
       if (!clonedImported)
         continue;
 
-      // Alternate declarations are recorded against the base class's
-      // declaration, so they have to be cloned separately.
-      for (auto *importedProjection :
-               getDeclsForAllCArrayProjections(imported)) {
-        auto clonedImportedProjection =
-            getDeclForCArrayProjectionMatching(clonedImported,
-                                               importedProjection);
-        if (!clonedImportedProjection)
-          continue;
-
-        // Copy the alt decls list because we might mutate the map it's in.
-        auto altDecls = Importer.Impl.getAlternateDecls(importedProjection);
-        for (auto [alternateKind, alternate] :
-                 llvm::zip_equal(allAlternateDeclKinds(), altDecls)) {
-          if (!alternate ||
-              alternate->getBaseName() != name.getBaseName() ||
-              alternate->getDeclContext() != imported->getDeclContext())
-            continue;
-          if (auto *clonedAlternate = Importer.importBaseMemberDecl(
-                  alternate, inheritingDecl, inheritance))
-            Importer.Impl.insertAlternateDecl(
-                clonedImportedProjection, clonedAlternate, alternateKind);
-        }
-      }
-
       collector.add(clonedImported);
     } else {
       collector.add(imported);
