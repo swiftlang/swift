@@ -19,6 +19,7 @@ swift_compiler_sources(Optimizer
   LifetimeResolutionUtils.swift
   LocalVariableUtils.swift
   OptUtils.swift
+  OwnedToGuaranteedConversion.swift
   OwnershipLiveness.swift
   OwnershipUtilities.swift
   ReachingDebugValues.swift

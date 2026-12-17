@@ -1127,8 +1127,13 @@ SILPassPipelinePlan::getPerformancePassPipeline(const SILOptions &Options) {
 
   P.addKillInvalidDebugValues();
 
-  // Must run right before the OwnershipModelEliminator because it inserts unsafe ownership conversions.
+  // Must run after all other OSSA optimizations - right before the OwnershipModelEliminator (only
+  // followed by UnownedCopyElimination) - because it inserts unsafe ownership conversions.
   P.addLateCopyToBorrowOptimization();
+
+  // Must run immediately before ownership is lowered: it decides which of the copies which OSSA
+  // requires for unowned values actually need to become a retain/release pair.
+  P.addUnownedCopyElimination();
 
   P.addOwnershipModelEliminator();
 
