@@ -1,5 +1,5 @@
 // {"kind":"emit-irgen","signature":"swift::irgen::LocalTypeDataCache::tryGet(swift::irgen::IRGenFunction&, swift::irgen::LocalTypeDataKey, bool, swift::irgen::DynamicMetadataRequest)","signatureNext":"IRGenFunction::tryGetLocalTypeMetadata"}
-// RUN: not --crash %target-swift-frontend -emit-irgen -o /dev/null %s
+// RUN: %target-swift-frontend -emit-irgen -o /dev/null %s
 sil_stage canonical
 
 import Swift
