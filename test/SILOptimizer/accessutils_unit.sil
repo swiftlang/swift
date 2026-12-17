@@ -381,6 +381,39 @@ bb0:
   return %7 : $()
 }
 
+sil @throwingYieldTwoAddresses : $@yield_once_2 @convention(thin) () -> (@yields @in_guaranteed String, @yields @in_guaranteed Int64, @error any Error)
+
+// CHECK-LABEL: Accesses for testTryBeginApply
+// CHECK-NEXT: Value: [[Y1:%[0-9]+]] = argument of bb1 : $*String
+// CHECK-NEXT:   Scope: base
+// CHECK-NEXT:   Base: yield - [[Y1]] = argument of bb1 : $*String
+// CHECK-NEXT:   Path: ""
+// CHECK-NEXT:    no Storage paths
+// CHECK-NEXT: Value: [[Y2:%[0-9]+]] = argument of bb1 : $*Int64
+// CHECK-NEXT:   Scope: base
+// CHECK-NEXT:   Base: yield - [[Y2]] = argument of bb1 : $*Int64
+// CHECK-NEXT:   Path: ""
+// CHECK-NEXT:    no Storage paths
+// CHECK-NEXT:  End accesses for testTryBeginApply
+sil [ossa] @testTryBeginApply : $@convention(thin) () -> @error any Error {
+bb0:
+  specify_test "access_path"
+  %0 = function_ref @throwingYieldTwoAddresses : $@yield_once_2 @convention(thin) () -> (@yields @in_guaranteed String, @yields @in_guaranteed Int64, @error any Error)
+  try_begin_apply %0() : $@yield_once_2 @convention(thin) () -> (@yields @in_guaranteed String, @yields @in_guaranteed Int64, @error any Error), normal bb1, error bb2
+
+bb1(%2 : $*String, %3 : $*Int64, %4 : @guaranteed $Builtin.SILToken, %5 : $*Builtin.SILToken):
+  %6 = load [copy] %2 : $*String
+  %7 = load [trivial] %3 : $*Int64
+  destroy_value %6 : $String
+  end_apply %4 as $()
+  dealloc_stack %5 : $*Builtin.SILToken
+  %11 = tuple ()
+  return %11 : $()
+
+bb2(%13 : @owned $any Error):
+  throw %13 : $any Error
+}
+
 
 sil_global @global1 : $Int64
 sil_global @global2 : $Int64

@@ -397,7 +397,7 @@ struct AliasAnalysis {
 
     case let endApply as EndApplyInst:
       let beginApply = endApply.beginApply
-      if case .yield(let addr) = memLoc.accessBase, addr.parentInstruction == beginApply {
+      if case .yield(let addr) = memLoc.accessBase, addr.coroutine == beginApply {
         // The lifetime of yielded values always end at the end_apply. This is required because a yielded
         // address is non-aliasing inside the begin/end_apply scope, but might be aliasing after the end_apply.
         // For example, if the callee yields an `ref_element_addr` (which is encapsulated in a begin/end_access).
@@ -408,7 +408,7 @@ struct AliasAnalysis {
 
     case let abortApply as AbortApplyInst:
       let beginApply = abortApply.beginApply
-      if case .yield(let addr) = memLoc.accessBase, addr.parentInstruction == beginApply {
+      if case .yield(let addr) = memLoc.accessBase, addr.coroutine == beginApply {
         // See the comment for `end_apply` above.
         return .worstEffects
       }

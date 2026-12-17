@@ -493,6 +493,29 @@ bb2:
   unreachable
 }
 
+sil [readnone] @read_none_throwing_coroutine : $@yield_once_2 @convention(thin) () -> (@yields @inout Int32, @error any Error)
+
+// CHECK-LABEL:  @read_none_try_end_apply
+// CHECK:        PAIR #2.
+// CHECK-NEXT:       %5 = end_apply %3 as $()
+// CHECK-NEXT:     %2 = argument of bb1 : $*Int32
+// CHECK-NEXT:     r=1,w=1
+sil [ossa] @read_none_try_end_apply : $@convention(thin) () -> @error any Error {
+bb0:
+  specify_test "memory_effects"
+  %0 = function_ref @read_none_throwing_coroutine : $@yield_once_2 @convention(thin) () -> (@yields @inout Int32, @error any Error)
+  try_begin_apply %0() : $@yield_once_2 @convention(thin) () -> (@yields @inout Int32, @error any Error), normal bb1, error bb2
+
+bb1(%yield : $*Int32, %token : @guaranteed $Builtin.SILToken, %alloc : $*Builtin.SILToken):
+  end_apply %token as $()
+  dealloc_stack %alloc : $*Builtin.SILToken
+  %r = tuple ()
+  return %r : $()
+
+bb2(%error : @owned $any Error):
+  throw %error : $any Error
+}
+
 // CHECK-LABEL: @refelementaddr_and_reference
 // CHECK:       PAIR #0.
 // CHECK-NEXT:      %3 = apply %2(%0) : $@convention(thin) (@guaranteed X) -> Int32

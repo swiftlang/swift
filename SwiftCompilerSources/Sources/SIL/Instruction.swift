@@ -2394,6 +2394,47 @@ extension Value {
   }
 }
 
+/// An address yielded by a begin_apply or a try_begin_apply.
+public struct YieldedAddress : Hashable {
+  public let value: Value
+  private let index: Int
+
+  public init?(_ value: Value) {
+    guard value.type.isAddress else {
+      return nil
+    }
+    switch value {
+    case let result as MultipleValueInstructionResult:
+      guard let beginApply = result.parentInstruction as? BeginApplyInst,
+            result.index < beginApply.yieldedValues.count else {
+        return nil
+      }
+      self.index = result.index
+    case let arg as Argument:
+      guard let tryBeginApply = arg.coroutineApplySite as? TryBeginApplyInst,
+            arg.index < tryBeginApply.yieldedValues.count else {
+        return nil
+      }
+      self.index = arg.index
+    default:
+      return nil
+    }
+    self.value = value
+  }
+
+  public var coroutine: any CoroutineApplySite { value.coroutineApplySite! }
+
+  public var convention: ArgumentConvention { coroutine.yieldConventions[index] }
+
+  public static func ==(lhs: YieldedAddress, rhs: YieldedAddress) -> Bool {
+    lhs.value == rhs.value
+  }
+
+  public func hash(into hasher: inout Hasher) {
+    hasher.combine(value.hashable)
+  }
+}
+
 extension BeginApplyInst : ScopedInstruction {
   public var scopeEndingOperands: LazyFilterSequence<UseList> {
     return token.uses.lazy.filter { $0.isScopeEndingUse }

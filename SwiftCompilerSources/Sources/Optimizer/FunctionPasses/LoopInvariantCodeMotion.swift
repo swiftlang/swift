@@ -1580,7 +1580,7 @@ private extension AccessPath {
     case .global, .argument:
       break
     case .yield(let beginApplyResult):
-      if loop.contains(block: beginApplyResult.parentBlock) {
+      if loop.contains(block: beginApplyResult.value.parentBlock) {
         return false
       }
     case .unidentified:
