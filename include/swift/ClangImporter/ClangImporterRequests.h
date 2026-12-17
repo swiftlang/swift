@@ -460,7 +460,7 @@ public:
 
   bool isCached() const { return true; }
 
-  SourceLoc getNearestLoc() const { return SourceLoc(); };
+  SourceLoc getNearestLoc() const { return SourceLoc(); }
 
 private:
   friend SimpleRequest;
@@ -518,7 +518,7 @@ public:
   using SimpleRequest::SimpleRequest;
 
   // Source location
-  SourceLoc getNearestLoc() const { return SourceLoc(); };
+  SourceLoc getNearestLoc() const { return SourceLoc(); }
 
 private:
   friend SimpleRequest;
@@ -537,7 +537,7 @@ public:
   using SimpleRequest::SimpleRequest;
 
   // Source location
-  SourceLoc getNearestLoc() const { return SourceLoc(); };
+  SourceLoc getNearestLoc() const { return SourceLoc(); }
 
 private:
   friend SimpleRequest;
@@ -666,7 +666,7 @@ public:
   using SimpleRequest::SimpleRequest;
 
   // Source location
-  SourceLoc getNearestLoc() const { return SourceLoc(); };
+  SourceLoc getNearestLoc() const { return SourceLoc(); }
   bool isCached() const;
 
 private:

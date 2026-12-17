@@ -258,7 +258,7 @@ namespace {
         Impl.getClangInstance()->getPreprocessorOpts().ImplicitPCHInclude =
             PCH.value();
         Impl.IsReadingBridgingPCH = true;
-        Impl.setSinglePCHImport(PCH.value());
+        Impl.setSinglePCHImport(PCH);
       }
 
       return true;
@@ -1356,7 +1356,7 @@ ClangImporter::getOrCreatePCH(const ClangImporterOptions &ImporterOptions,
     }
   }
 
-  return PCHFilename.value();
+  return PCHFilename;
 }
 
 std::string
@@ -6416,12 +6416,9 @@ static bool checkConditionalParams(
     const auto &argList = specDecl->getTemplateArgs();
     for (auto argToCheck : argumentsToCheck) {
       auto arg = argList[argToCheck.first];
-      llvm::SmallVector<clang::TemplateArgument, 1> nonPackArgs;
-      if (arg.getKind() == clang::TemplateArgument::Pack) {
-        auto pack = arg.getPackAsArray();
-        nonPackArgs.assign(pack.begin(), pack.end());
-      } else
-        nonPackArgs.push_back(arg);
+      auto nonPackArgs = arg.getKind() == clang::TemplateArgument::Pack
+                             ? arg.getPackAsArray()
+                             : ArrayRef<clang::TemplateArgument>(arg);
       for (auto nonPackArg : nonPackArgs) {
         if (nonPackArg.getKind() != clang::TemplateArgument::Type) {
           if (impl && impl->DiagnosedConditionalAttrParams

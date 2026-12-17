@@ -681,10 +681,10 @@ swift::importer::getOwnershipOfReturnedFRT(const clang::NamedDecl *decl,
     if (auto convention = importer::matchSwiftAttr<ResultConvention>(
             recordDecl,
             {{"returned_as_unretained_by_default", ResultConvention::Unowned}}))
-      return convention.value();
+      return convention;
 
     if (auto convention = getLibkernOwnershipOfReturnedFRT(decl, ctx))
-      return convention.value();
+      return convention;
 
     // FIXME: this is only here to preserve legacy behavior; we really shouldn't
     //        consider returned_as_unretained_by_default annotations on anything

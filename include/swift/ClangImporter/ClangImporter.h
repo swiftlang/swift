@@ -332,7 +332,7 @@ public:
   ClangImporter &operator=(const ClangImporter &) = delete;
   ClangImporter &operator=(ClangImporter &&) = delete;
 
-  ~ClangImporter();
+  ~ClangImporter() override;
 
   /// Create a new clang::DependencyCollector customized to
   /// ClangImporter's specific uses.

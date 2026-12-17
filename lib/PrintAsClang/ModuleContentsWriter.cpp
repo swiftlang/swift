@@ -170,7 +170,7 @@ static std::string getLocString(const Decl *afd) {
   std::string res;
   llvm::raw_string_ostream os(res);
   afd->getLoc().print(os, afd->getASTContext().SourceMgr);
-  return std::move(os.str());
+  return res;
 }
 
 static std::string getMangledNameString(const Decl *D) {
@@ -1138,7 +1138,7 @@ public:
         llvm::raw_string_ostream os(sortKey);
         vd->getName().print(os);
         os << ' ' << (unsigned)vd->getDescriptiveKind();
-        return std::move(os.str());
+        return sortKey;
       };
       return getSortKey(lhs) < getSortKey(rhs);
     });
