@@ -2857,6 +2857,10 @@ namespace importer {
 /// declarations in certain cases, and instead process the real declarations.
 bool isForwardDeclOfType(const clang::Decl *decl);
 
+/// Whether \p decl is an \c AbstractStorageDecl implicitly created from a clang
+/// function that was imported as an accessor.
+bool isImplicitStorageFromAccessor(Decl *decl);
+
 /// Checks whether this type is bool or is a C++ enum with a bool underlying
 /// type.
 bool isBoolOrBoolEnumType(Type ty);

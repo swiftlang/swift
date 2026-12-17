@@ -10716,7 +10716,7 @@ void ClangImporter::Implementation::applyAvailabilityFloor(Decl *decl) {
   applyAvailableAttribute(decl, getAvailabilityFloor(decl));
 }
 
-static bool isImplicitStorageFromAccessor(Decl *mappedDecl) {
+bool importer::isImplicitStorageFromAccessor(Decl *mappedDecl) {
   // All (imported) subscripts are implicitly created from accessors.
   if (isa<SubscriptDecl>(mappedDecl))
     return true;

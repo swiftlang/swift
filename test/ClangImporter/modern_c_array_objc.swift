@@ -43,6 +43,11 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, null_unspecified) int (*prop)[4];
 @end
 
+__attribute__((objc_root_class))
+@interface Root
+- (void)fill:(int (* _Null_unspecified)[4])p;
+@end
+
 // Redeclaring a property with a C array refines both projections.
 @interface Base : NSObject
 @property (readonly, nonatomic, null_unspecified) int (*buf)[4];
@@ -448,6 +453,24 @@ func testDecayedArrayParameters(
   // expected-legacy-c-array-note@-2 {{arguments to generic parameter 'Pointee' ('InlineArray<6, Float>' and '(CFloat /* ... repeated 6 times ... */)' (aka '(Float /* ... repeated 6 times ... */)')) are expected to be equal}}
 }
 
+@available(anyAppleOS 26, *)
+func testRootClass(
+    root: Root,
+    tuple: UnsafeMutablePointer<(Int32, Int32, Int32, Int32)>,
+    array: UnsafeMutablePointer<InlineArray<4, Int32>>
+) {
+  root.fill(tuple)
+  // expected-modern-c-array-error@-1 {{cannot convert value of type 'UnsafeMutablePointer<(Int32, Int32, Int32, Int32)>' to expected argument type 'UnsafeMutablePointer<[4 of CInt]>' (aka 'UnsafeMutablePointer<InlineArray<4, Int32>>')}}
+  // expected-modern-c-array-note@-2 {{arguments to generic parameter 'Pointee' ('(Int32, Int32, Int32, Int32)' and '[4 of CInt]' (aka 'InlineArray<4, Int32>')) are expected to be equal}}
+  Root.fill(tuple)
+  // expected-modern-c-array-error@-1 {{cannot convert value of type 'UnsafeMutablePointer<(Int32, Int32, Int32, Int32)>' to expected argument type 'Root'}}
+  root.fill(array)
+  // expected-legacy-c-array-error@-1 {{cannot convert value of type 'UnsafeMutablePointer<InlineArray<4, Int32>>' to expected argument type 'UnsafeMutablePointer<(CInt, CInt, CInt, CInt)>' (aka 'UnsafeMutablePointer<(Int32, Int32, Int32, Int32)>')}}
+  // expected-legacy-c-array-note@-2 {{arguments to generic parameter 'Pointee' ('InlineArray<4, Int32>' and '(CInt, CInt, CInt, CInt)' (aka '(Int32, Int32, Int32, Int32)')) are expected to be equal}}
+  Root.fill(array)
+  // expected-legacy-c-array-error@-1 {{cannot convert value of type 'UnsafeMutablePointer<InlineArray<4, Int32>>' to expected argument type 'Root'}}
+}
+
 //--- availability.swift
 import CLib
 
@@ -574,6 +597,12 @@ func testDecayedArrayParameters(
 ) {
   _ = Matrix(identifier: 0, informationMatrixSymmetric: mutable)
   _ = Matrix(source: 0, informationMatrixSymmetric: immutable)
+}
+
+@available(anyAppleOS 26, *)
+func useRootClass(_ root: Root, _ pointer: UnsafeMutablePointer<CArray>) {
+  root.fill(pointer)
+  Root.fill(pointer)
 }
 
 //--- representability.swift
