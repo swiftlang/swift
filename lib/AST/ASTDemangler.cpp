@@ -175,8 +175,7 @@ Decl *ASTBuilder::findDecl(
       return findTopLevelClangDecl(importer, name, isMatchingValueDecl);
     }
 
-    ModuleDecl *scratch;
-    auto potentialModules = findPotentialModules(contextNode, scratch);
+    auto potentialModules = findPotentialModules(contextNode);
 
     for (auto *module : potentialModules) {
       module->lookupMember(candidates, module, name, privateDiscriminator);
@@ -381,12 +380,14 @@ OpaqueTypeDecl *ASTBuilder::resolveOpaqueTypeDecl(NodePointer opaqueDescriptor) 
   if (!moduleNode)
     return nullptr;
 
-  ModuleDecl *scratch;
-  auto potentialParentModules = findPotentialModules(moduleNode, scratch);
-  if (potentialParentModules.empty())
-    return nullptr;
+  // The mangled name identifies exactly one decl, so it's safe to search the
+  // modules whose decls were originally defined in the named module. Search
+  // them first, since finding the named module can load it.
+  for (auto *module : findModulesByOriginalModuleName(moduleNode))
+    if (auto decl = module->lookupOpaqueResultType(mangledName))
+      return decl;
 
-  for (auto module : potentialParentModules)
+  for (auto *module : findPotentialModules(moduleNode))
     if (auto decl = module->lookupOpaqueResultType(mangledName))
       return decl;
 
@@ -1551,8 +1552,8 @@ ASTBuilder::createTypeDecl(NodePointer node,
   return dyn_cast<GenericTypeDecl>(DC);
 }
 
-llvm::ArrayRef<ModuleDecl *>
-ASTBuilder::findPotentialModules(NodePointer node, ModuleDecl *&scratch) {
+SmallVector<ModuleDecl *, 2>
+ASTBuilder::findPotentialModules(NodePointer node) {
   assert(node->getKind() == Demangle::Node::Kind::Module);
 
   // Round-trip the module name through getIdentifier to normalize it if a raw
@@ -1561,11 +1562,24 @@ ASTBuilder::findPotentialModules(NodePointer node, ModuleDecl *&scratch) {
 
   if (moduleName == CLANG_HEADER_MODULE_NAME) {
     auto *importer = Ctx.getClangModuleLoader();
-    scratch = importer->getImportedHeaderModule();
-    return ArrayRef(&scratch, 1);
+    return {importer->getImportedHeaderModule()};
   }
 
-  return Ctx.getModulesByRealOrABIName(moduleName);
+  // Copy the modules, since looking up more modules can invalidate the
+  // returned array.
+  auto modules = Ctx.getModulesByRealOrABIName(moduleName);
+  return SmallVector<ModuleDecl *, 2>(modules.begin(), modules.end());
+}
+
+SmallVector<ModuleDecl *, 2>
+ASTBuilder::findModulesByOriginalModuleName(NodePointer node) {
+  assert(node->getKind() == Demangle::Node::Kind::Module);
+
+  // Copy the modules, since looking up more modules can invalidate the
+  // returned array.
+  auto modules =
+      Ctx.getModulesByOriginalModuleName(getIdentifier(node->getText()));
+  return SmallVector<ModuleDecl *, 2>(modules.begin(), modules.end());
 }
 
 Demangle::NodePointer
@@ -1672,8 +1686,7 @@ ASTBuilder::findDeclContext(NodePointer node) {
     // debugger or USR together with the OriginallyDefinedIn attribute for
     // example.
     assert(false && "Looked up module as decl context directly!");
-    ModuleDecl *scratch;
-    auto modules = findPotentialModules(node, scratch);
+    auto modules = findPotentialModules(node);
     return modules.empty() ? nullptr : modules[0];
   }
 
@@ -1691,18 +1704,20 @@ ASTBuilder::findDeclContext(NodePointer node) {
       if (!moduleNode)
         return nullptr;
 
-      ModuleDecl *scratch;
-      auto potentialModules = findPotentialModules(moduleNode, scratch);
-      if (potentialModules.empty())
-        return nullptr;
-
       // Look up the local type by its mangling.
       auto mangling = Demangle::mangleNode(node, ManglingFlavor);
       if (!mangling.isSuccess())
         return nullptr;
       auto mangledName = mangling.result();
 
-      for (auto *module : potentialModules)
+      // The mangled name identifies exactly one decl, so it's safe to search
+      // the modules whose decls were originally defined in the named module.
+      // Search them first, since finding the named module can load it.
+      for (auto *module : findModulesByOriginalModuleName(moduleNode))
+        if (auto *decl = module->lookupLocalType(mangledName))
+          return dyn_cast<DeclContext>(decl);
+
+      for (auto *module : findPotentialModules(moduleNode))
         if (auto *decl = module->lookupLocalType(mangledName))
           return dyn_cast<DeclContext>(decl);
 
@@ -1728,8 +1743,7 @@ ASTBuilder::findDeclContext(NodePointer node) {
 
     auto child = node->getFirstChild();
     if (child->getKind() == Node::Kind::Module) {
-      ModuleDecl *scratch;
-      auto potentialModules = findPotentialModules(child, scratch);
+      auto potentialModules = findPotentialModules(child);
       if (potentialModules.empty())
         return nullptr;
 
@@ -1752,8 +1766,7 @@ ASTBuilder::findDeclContext(NodePointer node) {
     return findDeclContext(node->getChild(0));
 
   case Demangle::Node::Kind::Extension: {
-    ModuleDecl *scratch;
-    auto moduleDecls = findPotentialModules(node->getFirstChild(), scratch);
+    auto moduleDecls = findPotentialModules(node->getFirstChild());
     if (moduleDecls.empty())
       return nullptr;
 

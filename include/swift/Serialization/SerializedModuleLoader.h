@@ -554,6 +554,9 @@ public:
   virtual void
   collectLinkLibraries(ModuleDecl::LinkLibraryCallback callback) const override;
 
+  void collectOriginallyDefinedInModuleNames(
+      llvm::SetVector<Identifier> &names) const override;
+
   virtual void loadDependenciesForTestable(SourceLoc diagLoc) const override;
 
   Identifier getDiscriminatorForPrivateDecl(const Decl *D) const override;

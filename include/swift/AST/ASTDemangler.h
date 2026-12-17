@@ -315,8 +315,14 @@ private:
   /// The module name encoded in the node is either the module's real or ABI
   /// name. Multiple modules can share the same name. This function returns
   /// all modules that contain that name.
-  llvm::ArrayRef<ModuleDecl *> findPotentialModules(NodePointer node,
-                                                    ModuleDecl *&scratch);
+  SmallVector<ModuleDecl *, 2> findPotentialModules(NodePointer node);
+
+  /// Find the loaded modules containing decls with an `@_originallyDefinedIn`
+  /// attribute that names the module node's identifier. Only use these
+  /// modules to look up a decl by its complete mangled name. The other decls
+  /// in these modules aren't mangled with the module node's identifier.
+  SmallVector<ModuleDecl *, 2>
+  findModulesByOriginalModuleName(NodePointer node);
 
   Demangle::NodePointer findModuleNode(NodePointer node);
 
