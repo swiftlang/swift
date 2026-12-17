@@ -112,17 +112,22 @@ extension Conformance {
 }
 
 extension DiagnosticEngine {
-  public func diagnose(_ id: DiagID, _ args: DiagnosticArgument..., at location: Location) {
-    diagnose(id, args, at: location.getSourceLocation(diagnosticEngine: self))
+  public func diagnose(_ id: DiagID, _ args: DiagnosticArgument..., at location: Location,
+                       warnUntilLanguageMode: BridgedLanguageMode = .none) {
+    diagnose(id, args, at: location.getSourceLocation(diagnosticEngine: self),
+             warnUntilLanguageMode: warnUntilLanguageMode)
   }
 
-  public func diagnose(_ id: DiagID, _ args: [DiagnosticArgument], at location: Location) {
-    diagnose(id, args, at: location.getSourceLocation(diagnosticEngine: self))
+  public func diagnose(_ id: DiagID, _ args: [DiagnosticArgument], at location: Location,
+                       warnUntilLanguageMode: BridgedLanguageMode = .none) {
+    diagnose(id, args, at: location.getSourceLocation(diagnosticEngine: self),
+             warnUntilLanguageMode: warnUntilLanguageMode)
   }
 }
 
 extension Diagnostic where SourceLocation == Location {
-  public init(_ id: DiagID, _ arguments: DiagnosticArgument..., at location: Location) {
-    self.init(id, arguments, at: location)
+  public init(_ id: DiagID, _ arguments: DiagnosticArgument..., at location: Location,
+              warnUntilLanguageMode: BridgedLanguageMode = .none) {
+    self.init(id, arguments, at: location, warnUntilLanguageMode: warnUntilLanguageMode)
   }
 }

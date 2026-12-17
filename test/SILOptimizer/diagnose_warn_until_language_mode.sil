@@ -1,0 +1,48 @@
+// RUN: %target-sil-opt %s -test-runner -swift-version 5 -verify -verify-additional-prefix swift5- -o /dev/null
+// RUN: %target-sil-opt %s -test-runner -swift-version 6 -verify -verify-additional-prefix swift6- -o /dev/null
+
+// Checks that `warnUntilLanguageMode` on diagnostics emitted from Swift
+// (SwiftCompilerSources) limits them to warnings in earlier language modes,
+// both via `DiagnosticEngine.diagnose` and via a `Diagnostic` value.
+
+sil_stage canonical
+
+import Builtin
+
+sil [ossa] @until_v6 : $@convention(thin) () -> () {
+bb0:
+  specify_test "diagnose_warn_until_language_mode @instruction v6"
+  // expected-swift5-warning@+4 {{direct; this is an error in the Swift 6 language mode}}
+  // expected-swift5-warning@+3 {{via Diagnostic; this is an error in the Swift 6 language mode}}
+  // expected-swift6-error@+2 {{direct}}
+  // expected-swift6-error@+1 {{via Diagnostic}}
+  %0 = tuple ()
+  return %0 : $()
+}
+
+sil [ossa] @until_v5 : $@convention(thin) () -> () {
+bb0:
+  specify_test "diagnose_warn_until_language_mode @instruction v5"
+  // expected-error@+2 {{direct}}
+  // expected-error@+1 {{via Diagnostic}}
+  %0 = tuple ()
+  return %0 : $()
+}
+
+sil [ossa] @until_future : $@convention(thin) () -> () {
+bb0:
+  specify_test "diagnose_warn_until_language_mode @instruction future"
+  // expected-warning@+2 {{direct; this will be an error in a future Swift language mode}}
+  // expected-warning@+1 {{via Diagnostic; this will be an error in a future Swift language mode}}
+  %0 = tuple ()
+  return %0 : $()
+}
+
+sil [ossa] @no_limit : $@convention(thin) () -> () {
+bb0:
+  specify_test "diagnose_warn_until_language_mode @instruction none"
+  // expected-error@+2 {{direct}}
+  // expected-error@+1 {{via Diagnostic}}
+  %0 = tuple ()
+  return %0 : $()
+}

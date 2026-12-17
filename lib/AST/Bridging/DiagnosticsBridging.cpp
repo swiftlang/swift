@@ -14,6 +14,7 @@
 
 #include "swift/AST/DiagnosticEngine.h"
 #include "swift/AST/DiagnosticsCommon.h"
+#include "swift/Basic/LanguageMode.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/Basic/WarningGroupBehaviorRule.h"
 
@@ -53,11 +54,26 @@ BridgedDiagnosticFixIt::BridgedDiagnosticFixIt(SourceLoc start, uint32_t length,
                                        llvm::ArrayRef<DiagnosticArgument>());
 }
 
+static std::optional<LanguageMode> unbridge(BridgedLanguageMode mode) {
+  switch (mode) {
+#define LANGUAGE_MODE(NAME, MAJOR_VERSION, MINOR_VERSION)                      \
+  case BridgedLanguageMode_##NAME:                                             \
+    return LanguageMode::NAME;
+#include "swift/Basic/LanguageModes.def"
+  case BridgedLanguageMode_future:
+    return LanguageMode::future;
+  case BridgedLanguageMode_none:
+    return std::nullopt;
+  }
+  llvm_unreachable("unhandled language mode");
+}
+
 void BridgedDiagnosticEngine_diagnose(
     BridgedDiagnosticEngine bridgedEngine, SourceLoc loc, DiagID diagID,
     BridgedArrayRef /*BridgedDiagnosticArgument*/ bridgedArguments,
     SourceLoc highlightStart, uint32_t hightlightLength,
-    BridgedArrayRef /*BridgedDiagnosticFixIt*/ bridgedFixIts) {
+    BridgedArrayRef /*BridgedDiagnosticFixIt*/ bridgedFixIts,
+    BridgedLanguageMode warnUntilLanguageMode) {
   auto *D = bridgedEngine.unbridged();
 
   SmallVector<DiagnosticArgument, 2> arguments;
@@ -65,6 +81,9 @@ void BridgedDiagnosticEngine_diagnose(
     arguments.push_back(arg.unbridged());
   }
   auto inflight = D->diagnose(loc, diagID, arguments);
+
+  // Limit to a warning in language modes before the given one, if any.
+  inflight.warnUntilLanguageMode(unbridge(warnUntilLanguageMode));
 
   // Add highlight.
   if (highlightStart.isValid()) {
