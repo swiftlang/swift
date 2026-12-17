@@ -126,6 +126,7 @@ private func registerSwiftPasses() {
   registerPass(diagnoseResolvedLifetimesPass, { diagnoseResolvedLifetimesPass.run($0) })
   registerPass(copyToBorrowOptimization, { copyToBorrowOptimization.run($0) })
   registerPass(lateCopyToBorrowOptimization, { lateCopyToBorrowOptimization.run($0) })
+  registerPass(unownedCopyElimination, { unownedCopyElimination.run($0) })
   registerPass(tempRValueElimination, { tempRValueElimination.run($0) })
   registerPass(mandatoryTempRValueElimination, { mandatoryTempRValueElimination.run($0) })
   registerPass(tempLValueElimination, { tempLValueElimination.run($0) })
