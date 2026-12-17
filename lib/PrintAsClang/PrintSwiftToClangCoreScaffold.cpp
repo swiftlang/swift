@@ -153,9 +153,10 @@ static void printTypeMetadataResponseType(SwiftToClangInteropContext &ctx,
                  funcSig.parameterTypes[0]);
 }
 
-void printPrimitiveGenericTypeTraits(raw_ostream &os, ASTContext &astContext,
-                                     PrimitiveTypeMapping &typeMapping,
-                                     bool isCForwardDefinition) {
+static void printPrimitiveGenericTypeTraits(raw_ostream &os,
+                                            ASTContext &astContext,
+                                            PrimitiveTypeMapping &typeMapping,
+                                            bool isCForwardDefinition) {
   SmallVector<Type, 16> supportedPrimitiveTypes = {
       astContext.getBoolType(),
 

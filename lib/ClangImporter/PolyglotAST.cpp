@@ -25,6 +25,8 @@
 
 using namespace swift;
 
+namespace {
+
 class PolyglotAPIVisitor : public clang::ConstDeclVisitor<PolyglotAPIVisitor> {
   ClangImporter &clangImporter;
   PrintOptions printOptions;
@@ -202,6 +204,8 @@ public:
     });
   }
 };
+
+} // end anonymous namespace
 
 void ClangImporter::Implementation::lookupImplementationFileDecls(
          llvm::function_ref<bool(ClangNode)> filter,

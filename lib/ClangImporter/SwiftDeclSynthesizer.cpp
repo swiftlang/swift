@@ -614,6 +614,8 @@ SwiftDeclSynthesizer::createDefaultConstructor(NominalTypeDecl *structDecl) {
 
 // MARK: Struct value initializers
 
+namespace {
+
 /// Context blob for \c synthesizeValueConstructorBody , with the
 /// constructor's members stored as a trailing array.
 class ValueConstructorBodyContext final
@@ -648,6 +650,8 @@ public:
     return {getTrailingObjects(), NumMembers};
   }
 };
+
+} // end anonymous namespace
 
 /// Synthesizer callback for the body of a struct value constructor.
 static std::pair<BraceStmt *, bool>

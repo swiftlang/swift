@@ -613,9 +613,10 @@ static void addDefaultPICArgument(std::vector<std::string> &invocationArgStrs,
     llvm::append_values(invocationArgStrs, "-fPIC");
 }
 
-void importer::getNormalInvocationArguments(
-    std::vector<std::string> &invocationArgStrs, ASTContext &ctx,
-    bool ignoreClangTarget) {
+/// Add command-line arguments for a normal import of Clang code.
+static void
+getNormalInvocationArguments(std::vector<std::string> &invocationArgStrs,
+                             ASTContext &ctx, bool ignoreClangTarget) {
   const auto &LangOpts = ctx.LangOpts;
   llvm::Triple triple = LangOpts.Target;
   // Use clang specific target triple if given.
@@ -1011,7 +1012,8 @@ getEmbedBitcodeInvocationArguments(std::vector<std::string> &invocationArgStrs,
   addDefaultPICArgument(invocationArgStrs, ctx.LangOpts, ctx.LangOpts.Target);
 }
 
-void importer::addCommonInvocationArguments(
+/// Add command-line arguments common to all imports of Clang code.
+static void addCommonInvocationArguments(
     std::vector<std::string> &invocationArgStrs, ASTContext &ctx,
     bool requiresBuiltinHeadersInSystemModules, bool needSystemVFSOverlay,
     bool ignoreClangTarget) {
@@ -6527,6 +6529,8 @@ canDeriveNonEscapabilityFromMembers(const clang::CXXRecordDecl *decl) {
   return true;
 }
 
+namespace {
+
 /// An escapability verdict, with the reason behind it when it is Unknown.
 ///
 /// The reason is absent on paths that reach Unknown without recording one -- an
@@ -6537,6 +6541,8 @@ struct EscapabilityResult {
   CxxEscapability escapability;
   std::optional<importer::CxxUnknownEscapability> unknown;
 };
+
+} // end anonymous namespace
 
 /// The shared implementation of ClangTypeEscapability.
 static EscapabilityResult
@@ -7868,6 +7874,20 @@ findContextInterfaceAndImplementation(DeclContext *dc) {
   return constructResult(interfaceDecls, implDecls, classDecl, categoryName);
 }
 
+/// The overloaded operator named \p name, e.g. "operator==", if any.
+static std::optional<clang::OverloadedOperatorKind>
+getCxxOperatorKind(StringRef name) {
+  if (!name.starts_with("operator"))
+    return std::nullopt;
+  for (unsigned i = clang::OO_None + 1; i < clang::NUM_OVERLOADED_OPERATORS;
+       ++i) {
+    auto op = static_cast<clang::OverloadedOperatorKind>(i);
+    if (name == getCxxOperatorName(op))
+      return op;
+  }
+  return std::nullopt;
+}
+
 static void lookupRelatedFuncs(AbstractFunctionDecl *func,
                                llvm::SmallSetVector<ValueDecl *, 4> &results) {
   DeclName swiftName;
@@ -7898,7 +7918,7 @@ static void lookupRelatedFuncs(AbstractFunctionDecl *func,
   std::optional<clang::OverloadedOperatorKind> opKind;
   if (func->getAttrs().hasAttribute<CxxDeclAttr>()) {
     StringRef cxxName = func->getCDeclName();
-    opKind = importer::getCxxOperatorKind(cxxName);
+    opKind = getCxxOperatorKind(cxxName);
     if (opKind)
       foreignName =
           DeclName(ctx.getIdentifier(clang::getOperatorSpelling(*opKind)));
@@ -10423,11 +10443,15 @@ SourceLoc swift::extractNearestSourceLoc(ClangDeclExplicitSafetyDescriptor desc)
   return SourceLoc();
 }
 
+namespace {
+
 /// A safety verdict, with the reason behind it when it is Unsafe.
 struct SafetyResult {
   ExplicitSafety safety;
   std::optional<importer::CxxUnsafetyExplanation> unsafe;
 };
+
+} // end anonymous namespace
 
 /// Whether a pointer or reference to \p pointeeType is unsafe. It is, unless it
 /// points to a function or to a foreign reference type, whose lifetime is
@@ -10805,8 +10829,10 @@ ImportPath::Builder ClangImporter::Implementation::getSwiftModulePath(
   return builder;
 }
 
-std::optional<clang::QualType>
-importer::getCxxReferencePointeeTypeOrNone(const clang::Type *type) {
+/// Returns the pointee type if the given type is a C++ `const`
+/// reference type, `None` otherwise.
+static std::optional<clang::QualType>
+getCxxReferencePointeeTypeOrNone(const clang::Type *type) {
   if (type->isReferenceType())
     return type->getPointeeType();
   return {};
@@ -10963,19 +10989,6 @@ StringRef importer::getCxxOperatorName(clang::OverloadedOperatorKind op) {
 #include "clang/Basic/OperatorKinds.def"
   }
   llvm_unreachable("unknown overloaded operator kind");
-}
-
-std::optional<clang::OverloadedOperatorKind>
-importer::getCxxOperatorKind(StringRef name) {
-  if (!name.starts_with("operator"))
-    return std::nullopt;
-  for (unsigned i = clang::OO_None + 1; i < clang::NUM_OVERLOADED_OPERATORS;
-       ++i) {
-    auto op = static_cast<clang::OverloadedOperatorKind>(i);
-    if (name == getCxxOperatorName(op))
-      return op;
-  }
-  return std::nullopt;
 }
 
 bool importer::isSymbolicCircularBase(const clang::CXXRecordDecl *symbolicClass,
