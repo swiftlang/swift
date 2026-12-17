@@ -3,13 +3,15 @@ import Swift
 
 func foo(_ x: Int)
 func bar(_ x: Int)
+func baz(_ x: Int)
+func inner()
 
 sil_scope 1 { loc "file.swift":2:6 parent @foo : $@convention(thin) (Int) -> () }
 sil_scope 2 { loc "file.swift":6:2 parent @bar : $@convention(thin) (Int) -> () }
 
 // The scope of the instruction needs to belong to the correct function.
 // CHECK:      Begin Error in function foo
-// CHECK-NEXT: SIL verification failed: debug scope of instruction belongs to a different function
+// CHECK-NEXT: SIL verification failed: debug scope belongs to a different function
 // CHECK:      End Error in function foo
 sil hidden @foo : $@convention(thin) (Int) -> () {
 bb0(%0 : $Int):
@@ -20,11 +22,28 @@ bb0(%0 : $Int):
 
 // The scope of the debug variable needs to belong to the correct function.
 // CHECK:      Begin Error in function bar
-// CHECK-NEXT: SIL verification failed: debug variable scope belongs to a different function
+// CHECK-NEXT: SIL verification failed: debug scope belongs to a different function
 // CHECK:      End Error in function bar
 sil hidden @bar : $@convention(thin) (Int) -> () {
 bb0(%0 : $Int):
   debug_value %0 : $Int, let, (name "x", loc "file.swift":8:7, scope 1), loc "file.swift":9:4, scope 2
+  %r = tuple()
+  return %r : $()
+}
+
+sil_scope 3 { loc "file.swift":10:6 parent @baz : $@convention(thin) (Int) -> () }
+sil_scope 4 { loc "file.swift":11:3 parent 3 }
+sil_scope 5 { loc "file.swift":20:6 parent @inner : $@convention(thin) () -> () inlined_at 4 }
+sil_scope 6 { loc "file.swift":12:3 parent 3 }
+sil_scope 7 { loc "file.swift":22:3 parent 5 inlined_at 6 } // <- parent has different call site!
+
+// A scope and its parent scope need to be inlined at the same call site.
+// CHECK:      Begin Error in function baz
+// CHECK-NEXT: SIL verification failed: debug scope and its parent are inlined at different call sites
+// CHECK:      End Error in function baz
+sil hidden @baz : $@convention(thin) (Int) -> () {
+bb0(%0 : $Int):
+  debug_value %0 : $Int, let, (name "x", loc "file.swift":8:7, scope 7), loc "file.swift":9:4, scope 7
   %r = tuple()
   return %r : $()
 }
