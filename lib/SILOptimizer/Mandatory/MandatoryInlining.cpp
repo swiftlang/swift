@@ -889,6 +889,28 @@ runOnFunctionRecursively(SILOptFunctionBuilder &FuncBuilder, SwiftPassInvocation
 
   SwiftPassInvocation *nestedPi = pi->initializeNestedSwiftPassInvocation(F);
 
+  // Fixes up F after inlining and finishes the nested pass invocation.
+  // Must be called on all exit paths.
+  auto finalizeFunction = [&]() {
+    if (invalidatedStackNesting) {
+      StackNesting::fixNesting(F);
+      changedFunctions.insert(F);
+    }
+
+    if (F->isDefinition()) {
+      removeUnreachableBlocks(*F);
+
+      if (F->needBreakInfiniteLoops())
+        breakInfiniteLoops(pi->getPassManager(), F);
+
+      if (F->needCompleteLifetimes()) {
+        pi->getPassManager()->invalidateAnalysis(F, SILAnalysis::InvalidationKind::FunctionBody);
+        completeAllLifetimes(pi->getPassManager(), F);
+      }
+    }
+    pi->deinitializeNestedSwiftPassInvocation();
+  };
+
   // Visiting blocks in reverse order avoids revisiting instructions after block
   // splitting, which would be quadratic.
   for (auto BI = F->rbegin(), BE = F->rend(), nextBB = BI; BI != BE;
@@ -949,7 +971,9 @@ runOnFunctionRecursively(SILOptFunctionBuilder &FuncBuilder, SwiftPassInvocation
           diagnose(F->getModule().getASTContext(), L.getStartSourceLoc(),
                    diag::note_while_inlining);
         }
-        pi->deinitializeNestedSwiftPassInvocation();
+        // Even if inlining fails, F may already have been modified by
+        // previous inlinings. Bring it into a consistent state.
+        finalizeFunction();
         return false;
       }
 
@@ -1098,24 +1122,7 @@ runOnFunctionRecursively(SILOptFunctionBuilder &FuncBuilder, SwiftPassInvocation
     }
   }
 
-  if (invalidatedStackNesting) {
-    StackNesting::fixNesting(F);
-    changedFunctions.insert(F);
-  }
-
-  if (F->isDefinition()) {
-    removeUnreachableBlocks(*F);
-
-    if (F->needBreakInfiniteLoops())
-      breakInfiniteLoops(pi->getPassManager(), F);
-
-    if (F->needCompleteLifetimes()) {
-      pi->getPassManager()->invalidateAnalysis(F, SILAnalysis::InvalidationKind::FunctionBody);
-      completeAllLifetimes(pi->getPassManager(), F);
-    }
-
-  }
-  pi->deinitializeNestedSwiftPassInvocation();
+  finalizeFunction();
 
   // Keep track of full inlined functions so we don't waste time recursively
   // reprocessing them.
