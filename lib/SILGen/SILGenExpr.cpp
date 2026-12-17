@@ -4968,7 +4968,10 @@ getOrCreateKeyPathEqualsAndHash(SILGenModule &SGM,
                subSGF.getTypeLowering(AbstractionPattern::getOpaque(), formalTy),
                SGFContext(), IsNotTake);
 
-        if (!lhsArg.getType().isAddress()) {
+        SILFunctionConventions equalsConv(
+            equalsSubstTy, SILAddressConventions::forFunction(subSGF.F));
+        if (!lhsArg.getType().isAddress() &&
+            equalsConv.isSILIndirect(equalsSubstTy->getParameters()[0])) {
           auto lhsBuf = subSGF.emitTemporaryAllocation(loc, lhsArg.getType());
           lhsArg.forwardInto(subSGF, loc, lhsBuf);
           lhsArg = subSGF.emitManagedBufferWithCleanup(lhsBuf);

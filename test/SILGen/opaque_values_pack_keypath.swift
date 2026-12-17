@@ -106,3 +106,29 @@ public func readAny<each T>(_ s: S<repeat each T>, _ kp: AnyKeyPath) -> Any? {
 public func readGeneric<T, V>(_ t: T, _ kp: KeyPath<T, V>) -> V {
   t[keyPath: kp]
 }
+
+// The key path equality thunk passes each index the way its == takes it: a
+// pack-free index by value and one containing a pack by address.
+
+public struct Index<each T: Hashable>: Hashable {
+  var t: (repeat each T)
+  public static func == (a: Self, b: Self) -> Bool { true }
+  public func hash(into h: inout Hasher) {}
+}
+
+public struct Indexed {
+  public subscript<each T: Hashable>(i: Int, p: Index<repeat each T>) -> Int { 0 }
+}
+
+// CHECK-LABEL: sil shared [thunk] [ossa] [opaque] @$sSi4main5IndexVyxxQp_QPGRvzSHRzlTH :
+// CHECK:       bb0({{%.*}} : $*(Int, Index<repeat each T>), {{%.*}} : $*(Int, Index<repeat each T>)):
+// CHECK:         [[LHS_INT:%.*]] = load [trivial] {{%.*}} : $*Int
+// CHECK:         [[RHS_INT:%.*]] = load [trivial] {{%.*}} : $*Int
+// CHECK:         apply {{%.*}}<Int>([[LHS_INT]], [[RHS_INT]], {{%.*}})
+// CHECK:         [[LHS_TMP:%.*]] = alloc_stack $Index<repeat each T>
+// CHECK:         [[RHS_TMP:%.*]] = alloc_stack $Index<repeat each T>
+// CHECK:         apply {{%.*}}<Index<repeat each T>>([[LHS_TMP]], [[RHS_TMP]], {{%.*}})
+// CHECK-LABEL: } // end sil function '$sSi4main5IndexVyxxQp_QPGRvzSHRzlTH'
+public func mixedIndices<each T: Hashable>(_ p: Index<repeat each T>) -> KeyPath<Indexed, Int> {
+  \Indexed.[1, p]
+}
