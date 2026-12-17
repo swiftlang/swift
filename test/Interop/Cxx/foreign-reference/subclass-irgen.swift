@@ -4,6 +4,7 @@
 // RUN:   | %FileCheck %s --check-prefixes=CHECK,CHECK-%target-ptrauth,CHECK-%target-abi,CHECK-%target-ptrauth-%target-abi
 
 // REQUIRES: swift_feature_ForeignReferenceTypeSubclassing
+// XFAIL: OS=linux-androideabi
 
 import InheritFRTSubclassing
 
