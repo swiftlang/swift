@@ -3571,3 +3571,24 @@ public struct MultiRolePeerMacro: PeerMacro, MemberMacro, MemberAttributeMacro,
     return [ext.cast(ExtensionDeclSyntax.self)]
   }
 }
+
+public struct BodyAndPeerMacro: BodyMacro, PeerMacro {
+  public static func expansion(
+    of node: AttributeSyntax,
+    providingBodyFor declaration: some DeclSyntaxProtocol & WithOptionalCodeBlockSyntax,
+    in context: some MacroExpansionContext
+  ) throws -> [CodeBlockItemSyntax] {
+    if declaration.is(FunctionDeclSyntax.self) {
+      return ["print(\"body macro ran\")"]
+    }
+    return ["return 42"]
+  }
+
+  public static func expansion(
+    of node: AttributeSyntax,
+    providingPeersOf declaration: some DeclSyntaxProtocol,
+    in context: some MacroExpansionContext
+  ) throws -> [DeclSyntax] {
+    []
+  }
+}

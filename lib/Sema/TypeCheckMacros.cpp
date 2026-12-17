@@ -2007,11 +2007,17 @@ ExpandBodyMacroRequest::evaluate(Evaluator &evaluator,
   };
 
   // Body macros on a computed getter-only var are attached to the VarDecl,
-  // not to the implicit getter accessor.
+  // not to the implicit getter accessor. A macro inhabiting several roles is
+  // valid to attach to other types of var decls (e.g. stored). Ensure we don't
+  // expand in those cases.
   if (auto *functionDecl = fn.getAbstractFunctionDecl()) {
     if (auto *accessor = dyn_cast<AccessorDecl>(functionDecl)) {
       if (auto *var = dyn_cast<VarDecl>(accessor->getStorage())) {
-        var->forEachAttachedMacro(MacroRole::Body, expandMacro);
+        var->forEachAttachedMacro(
+            MacroRole::Body, [&](CustomAttr *customAttr, MacroDecl *macro) {
+              if (!isInvalidAttachedMacro(MacroRole::Body, var))
+                expandMacro(customAttr, macro);
+            });
 
         if (bufferID) {
           return bufferID;
