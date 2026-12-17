@@ -405,14 +405,23 @@ static bool isParamListRepresentableInLanguage(const AbstractFunctionDecl *AFD,
     if (param->getTypeInContext()->hasError())
       return false;
 
+    // A `Ref` of a `MutableCell<T>` or `Cell<T>` spells a reference or
+    // `__single` pointer to `T` of the declaration that the function
+    // implements.
+    Type paramType = param->getTypeInContext();
+    bool isConst;
+    if (language == ForeignLanguage::Cxx ||
+        (language == ForeignLanguage::C && AFD->isObjCImplementation()))
+      if (Type referent = importer::getCellReferent(paramType, isConst))
+        paramType = referent;
+
     if (param->hasAttachedPropertyWrapper()) {
       if (param->getPropertyWrapperBackingPropertyType()->isRepresentableIn(
           language,
           const_cast<AbstractFunctionDecl *>(AFD)))
         continue;
-    } else if (param->getTypeInContext()->isRepresentableIn(
-          language,
-          const_cast<AbstractFunctionDecl *>(AFD))) {
+    } else if (paramType->isRepresentableIn(
+                   language, const_cast<AbstractFunctionDecl *>(AFD))) {
       // Warn about Unicode.Scalar parameters in C/Objective-C-bound decl,
       // which is exposed as 'char32_t' and can hold invalid Unicode values.
       if (param->getTypeInContext()->getCanonicalType()->isUnicodeScalar()) {
@@ -4259,6 +4268,46 @@ private:
     return restoreCxxOperatorResult(decl, type);
   }
 
+  /// Whether \p param, at \p index of an implementation of \p req, is a cell.
+  static bool isCellParameter(const ValueDecl *req, const ParamDecl *param,
+                              unsigned index) {
+    const auto *clangFD = dyn_cast_or_null<clang::FunctionDecl>(
+        getCxxInterface(req)->getClangDecl());
+    return clangFD && index < clangFD->getNumParams() &&
+           importer::getCellParameterProjection(
+               param->getInterfaceType(),
+               clangFD->getParamDecl(index)->getType());
+  }
+
+  /// Returns \p type, the member type of an implementation of \p req, with
+  /// each cell parameter replaced by the imported type of the parameter it
+  /// spells.
+  static Type projectCellParameters(const ValueDecl *req, Type type) {
+    const auto *clangFD = dyn_cast_or_null<clang::FunctionDecl>(
+        getCxxInterface(req)->getClangDecl());
+    auto *fnTy = type->getAs<FunctionType>();
+    if (!clangFD || !fnTy)
+      return type;
+    SmallVector<AnyFunctionType::Param, 4> params(fnTy->getParams());
+    bool changed = false;
+    for (auto [index, param] : llvm::enumerate(params)) {
+      if (index >= clangFD->getNumParams())
+        break;
+      Type projected = importer::getCellParameterProjection(
+          param.getOldType(), clangFD->getParamDecl(index)->getType());
+      if (!projected)
+        continue;
+      param = param.withType(projected->getInOutObjectType())
+                  .withFlags(param.getParameterFlags().withInOut(
+                      projected->is<InOutType>()));
+      changed = true;
+    }
+    if (!changed)
+      return type;
+    return FunctionType::get(params, fnTy->getYields(), fnTy->getResult(),
+                             fnTy->getExtInfo());
+  }
+
   /// Describes an availability mismatch between a requirement and a candidate
   /// that implements it.
   struct AvailabilityMismatch {
@@ -4362,8 +4411,8 @@ private:
     if (cand->getKind() != req->getKind())
       return MatchOutcome::WrongDeclKind;
 
-    auto matchTypesOutcome =
-        matchTypes(getMemberType(req), getMemberType(cand), cand);
+    Type candTy = projectCellParameters(req, getMemberType(cand));
+    auto matchTypesOutcome = matchTypes(getMemberType(req), candTy, cand);
     if (matchTypesOutcome == MatchOutcome::WrongType)
       return MatchOutcome::WrongType;
 
@@ -4381,8 +4430,12 @@ private:
       if (reqAFD->getForeignErrorConvention() !=
           candAFD->getForeignErrorConvention())
         return MatchOutcome::WrongForeignErrorConvention;
-      for (auto [reqParam, candParam] :
-           llvm::zip(*reqAFD->getParameters(), *candAFD->getParameters())) {
+      for (auto [index, params] : llvm::enumerate(llvm::zip(
+               *reqAFD->getParameters(), *candAFD->getParameters()))) {
+        auto [reqParam, candParam] = params;
+        // A cell is passed as a `Ref`, by value.
+        if (isCellParameter(req, candParam, index))
+          continue;
         // In case the ObjC owership is unowned and the swift is owned, the ObjC
         // thunk will make the necessary adjustment.
         if (reqParam->getValueOwnership() != candParam->getValueOwnership() &&
@@ -4513,6 +4566,11 @@ private:
       auto ownership = param->getValueOwnership();
       clang::QualType clangType = clangFD->getParamDecl(i)->getType();
 
+      // A cell is passed as a `Ref`, by value.
+      if (importer::getCellParameterProjection(param->getInterfaceType(),
+                                               clangType))
+        continue;
+
       // A `const T &` parameter is borrowed for the call, so the implementation
       // must spell it `borrowing`.
       if (clangType->isLValueReferenceType() &&
@@ -4549,9 +4607,10 @@ private:
     // `borrowing` parameter, and the `this` of a method of a C++ value type
     // by `self`. The optimizer assumes nothing else accesses them during the
     // call, but C++ code may, e.g. through an aliasing reference or from a
-    // callback, so the implementation must be marked `@unsafe`. Foreign
-    // reference types are exempt: the parameter or `self` is the object
-    // itself.
+    // callback, so the implementation must be marked `@unsafe`. Two spellings
+    // are exempt: a foreign reference type, where the parameter or `self` is
+    // the object itself, and a `Ref` of a cell, which carries no such
+    // assumption.
     if (cand->getExplicitSafety() != ExplicitSafety::Unsafe) {
       bool diagnosed = false;
       auto diagnoseMissingUnsafe = [&] {
@@ -4584,6 +4643,9 @@ private:
         auto *param = params->get(i);
         if (refType->getPointeeType()->isRecordType() &&
             param->getInterfaceType()->isForeignReferenceType())
+          continue;
+        if (importer::getCellParameterProjection(param->getInterfaceType(),
+                                                 clangParam->getType()))
           continue;
 
         diagnoseMissingUnsafe();
