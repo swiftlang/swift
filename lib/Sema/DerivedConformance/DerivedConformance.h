@@ -418,6 +418,13 @@ public:
   returnNilIfAvailabilityQueryFailsGuard(ASTContext &C,
                                          const AvailabilityQuery &query);
 
+  /// Returns a generated guard statement that runs \p exitStmt if the given
+  /// availability query fails, e.g.
+  /// `guard #available(iOS 10, *) else { throw error }`.
+  static GuardStmt *createAvailabilityQueryGuard(ASTContext &C,
+                                                 const AvailabilityQuery &query,
+                                                 Stmt *exitStmt);
+
   // return lhs < rhs
   static GuardStmt *
   returnComparisonIfNotEqualGuard(ASTContext &C, Expr *lhsExpr, Expr *rhsExpr);

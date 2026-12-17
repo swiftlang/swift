@@ -722,6 +722,13 @@ GuardStmt *DerivedConformance::returnNilIfFalseGuardTypeChecked(ASTContext &C,
 
 GuardStmt *DerivedConformance::returnNilIfAvailabilityQueryFailsGuard(
     ASTContext &C, const AvailabilityQuery &query) {
+  // "return nil"
+  auto earlyReturn = new (C) FailStmt(SourceLoc(), SourceLoc());
+  return createAvailabilityQueryGuard(C, query, earlyReturn);
+}
+
+GuardStmt *DerivedConformance::createAvailabilityQueryGuard(
+    ASTContext &C, const AvailabilityQuery &query, Stmt *exitStmt) {
   auto domain = query.getDomain();
   bool isUnavailability = query.isUnavailability();
 
@@ -752,14 +759,13 @@ GuardStmt *DerivedConformance::returnNilIfAvailabilityQueryFailsGuard(
   // has invalid source locations.
   availableInfo->setAvailabilityQuery(query);
 
-  // earlyReturnBody = "{ return nil }"
-  auto earlyReturn = new (C) FailStmt(SourceLoc(), SourceLoc());
-  auto earlyReturnBody = BraceStmt::create(C, SourceLoc(), ASTNode(earlyReturn),
-                                           SourceLoc(), /*implicit=*/true);
+  // exitBody = "{ \(exitStmt) }"
+  auto exitBody = BraceStmt::create(C, SourceLoc(), ASTNode(exitStmt),
+                                    SourceLoc(), /*implicit=*/true);
 
-  // guardStmt = "guard \(availableInfo) else \(earlyReturnBody)"
+  // guardStmt = "guard \(availableInfo) else \(exitBody)"
   StmtConditionElement conds[1] = {availableInfo};
-  return new (C) GuardStmt(SourceLoc(), C.AllocateCopy(conds), earlyReturnBody,
+  return new (C) GuardStmt(SourceLoc(), C.AllocateCopy(conds), exitBody,
                            /*implicit=*/true);
 }
 

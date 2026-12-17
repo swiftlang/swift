@@ -379,3 +379,70 @@ public enum CodingKeyEnum: Int, CodingKey {
   // EXT-NEXT:     }
   // EXT-NEXT:   }
 }
+
+// CHECK-LABEL:  public enum DecodableEnum : Decodable {
+
+public enum DecodableEnum: Decodable {
+  case alwaysAvailable
+
+  @available(macOS 10.51, *)
+  case introducedBeforeDeployment
+
+  @available(macOS 10.55, *)
+  case introducedAfterDeployment
+
+  @available(macOSApplicationExtension 10.56, *)
+  case introducedAfterDeploymentForAppExtensions
+
+  @available(macOS, unavailable)
+  case unavailableOnMacOS
+
+  @available(macOSApplicationExtension, unavailable)
+  case unavailableForAppExtensions
+
+  @available(macOS, obsoleted: 10.51)
+  case alreadyObsolete
+
+  @available(macOS, deprecated: 10.51)
+  case alreadyDeprecated
+
+  // CHECK-LABEL:   public init(from decoder: any Decoder) throws {
+  // CHECK:           switch onlyKey {
+  // CHECK-NEXT:      case .alwaysAvailable:
+  // CHECK-NEXT:        let nestedContainer = {{.*}}
+  // CHECK-EMPTY:
+  // CHECK-NEXT:        unsafe self = DecodableEnum.alwaysAvailable
+  // CHECK-NEXT:      case .introducedBeforeDeployment:
+  // CHECK-NEXT:        let nestedContainer = {{.*}}
+  // CHECK-EMPTY:
+  // CHECK-NEXT:        unsafe self = DecodableEnum.introducedBeforeDeployment
+  // CHECK-NEXT:      case .introducedAfterDeployment:
+  // CHECK-NEXT:        guard #available(macOS 10.55, *) else {
+  // CHECK-NEXT:          throw DecodingError.dataCorrupted({{.*}}"Unavailable enum element encountered."{{.*}})
+  // CHECK-NEXT:        }
+  // CHECK-NEXT:        let nestedContainer = {{.*}}
+  // CHECK-EMPTY:
+  // CHECK-NEXT:        unsafe self = DecodableEnum.introducedAfterDeployment
+  // CHECK-NEXT:      case .introducedAfterDeploymentForAppExtensions:
+  // EXT-NEXT:          guard #available(macOSApplicationExtension 10.56, *) else {
+  // EXT-NEXT:            throw DecodingError.dataCorrupted({{.*}}"Unavailable enum element encountered."{{.*}})
+  // EXT-NEXT:          }
+  // CHECK-NEXT:        let nestedContainer = {{.*}}
+  // CHECK-EMPTY:
+  // CHECK-NEXT:        unsafe self = DecodableEnum.introducedAfterDeploymentForAppExtensions
+  // CHECK-NEXT:      case .unavailableOnMacOS:
+  // CHECK-NEXT:        throw DecodingError.dataCorrupted({{.*}}"Unavailable enum element encountered."{{.*}})
+  // CHECK-NEXT:      case .unavailableForAppExtensions:
+  // EXT-NEXT:          throw DecodingError.dataCorrupted({{.*}}"Unavailable enum element encountered."{{.*}})
+  // NOEXT-NEXT:        let nestedContainer = {{.*}}
+  // NOEXT-EMPTY:
+  // NOEXT-NEXT:        unsafe self = DecodableEnum.unavailableForAppExtensions
+  // CHECK-NEXT:      case .alreadyObsolete:
+  // CHECK-NEXT:        throw DecodingError.dataCorrupted({{.*}}"Unavailable enum element encountered."{{.*}})
+  // CHECK-NEXT:      case .alreadyDeprecated:
+  // CHECK-NEXT:        let nestedContainer = {{.*}}
+  // CHECK-EMPTY:
+  // CHECK-NEXT:        unsafe self = DecodableEnum.alreadyDeprecated
+  // CHECK-NEXT:      }
+  // CHECK-NEXT:    }
+}

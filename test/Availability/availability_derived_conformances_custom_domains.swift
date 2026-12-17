@@ -393,3 +393,59 @@ public enum CodingKeyEnum: CodingKey {
   // CHECK-NEXT:     }
   // CHECK-NEXT:   }
 }
+
+// CHECK-LABEL:  public enum CodableEnum : Codable {
+
+public enum CodableEnum: Codable {
+  case alwaysAvailable
+
+  @available(DisabledDomain)
+  case availableInDisabledDomain
+
+  @available(DynamicDomain)
+  case availableInDynamicDomain
+
+  @available(DynamicDomain, unavailable)
+  case unavailableInDynamicDomain
+
+  // A case that may be unavailable at runtime can be decoded, so it must be
+  // encodable, too.
+  // CHECK-LABEL:   public func encode(to encoder: any Encoder) throws {
+  // CHECK:           switch unsafe self {
+  // CHECK-NEXT:      case .alwaysAvailable:
+  // CHECK-NEXT:        var nestedContainer = {{.*}}
+  // CHECK-EMPTY:
+  // CHECK-NEXT:      case .availableInDynamicDomain:
+  // CHECK-NEXT:        var nestedContainer = {{.*}}
+  // CHECK-EMPTY:
+  // CHECK-NEXT:      case .unavailableInDynamicDomain:
+  // CHECK-NEXT:        var nestedContainer = {{.*}}
+  // CHECK-EMPTY:
+  // CHECK-NEXT:      }
+  // CHECK-NEXT:    }
+
+  // CHECK-LABEL:   public init(from decoder: any Decoder) throws {
+  // CHECK:           switch onlyKey {
+  // CHECK-NEXT:      case .alwaysAvailable:
+  // CHECK-NEXT:        let nestedContainer = {{.*}}
+  // CHECK-EMPTY:
+  // CHECK-NEXT:        unsafe self = CodableEnum.alwaysAvailable
+  // CHECK-NEXT:      case .availableInDisabledDomain:
+  // CHECK-NEXT:        throw DecodingError.dataCorrupted({{.*}}"Unavailable enum element encountered."{{.*}})
+  // CHECK-NEXT:      case .availableInDynamicDomain:
+  // CHECK-NEXT:        guard #available(DynamicDomain) else {
+  // CHECK-NEXT:          throw DecodingError.dataCorrupted({{.*}}"Unavailable enum element encountered."{{.*}})
+  // CHECK-NEXT:        }
+  // CHECK-NEXT:        let nestedContainer = {{.*}}
+  // CHECK-EMPTY:
+  // CHECK-NEXT:        unsafe self = CodableEnum.availableInDynamicDomain
+  // CHECK-NEXT:      case .unavailableInDynamicDomain:
+  // CHECK-NEXT:        guard #unavailable(DynamicDomain) else {
+  // CHECK-NEXT:          throw DecodingError.dataCorrupted({{.*}}"Unavailable enum element encountered."{{.*}})
+  // CHECK-NEXT:        }
+  // CHECK-NEXT:        let nestedContainer = {{.*}}
+  // CHECK-EMPTY:
+  // CHECK-NEXT:        unsafe self = CodableEnum.unavailableInDynamicDomain
+  // CHECK-NEXT:      }
+  // CHECK-NEXT:    }
+}
