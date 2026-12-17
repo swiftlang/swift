@@ -1970,11 +1970,15 @@ static bool canSynthesize(DerivedConformance &derived, ValueDecl *requirement,
   // synthesize CodingKeys.
   auto proto = derived.Protocol;
   auto *classDecl = dyn_cast<ClassDecl>(derived.Nominal);
+
   if (proto->isSpecificProtocol(KnownProtocolKind::Decodable) && classDecl) {
-    if (auto *superclassDecl = classDecl->getSuperclassDecl()) {
+    if (auto superclassType = classDecl->getSuperclass()) {
       DeclName memberName;
-      auto superType = superclassDecl->getDeclaredInterfaceType();
-      if (checkConformance(superType, proto)) {
+
+      auto superclassTypeInContext = classDecl->mapTypeIntoEnvironment(superclassType);
+      auto *superclassDecl = superclassType->getAnyNominal();
+
+      if (checkConformance(superclassTypeInContext, proto)) {
         // super.init(from:) must be accessible.
         memberName = cast<ConstructorDecl>(requirement)->getName();
       } else {
@@ -1986,8 +1990,10 @@ static bool canSynthesize(DerivedConformance &derived, ValueDecl *requirement,
                      ArrayRef<Identifier>());
       }
 
+      // Perform the lookup from inside the superclass, so that we can find
+      // inaccessible members below and diagnose them specially below.
       auto result =
-          TypeChecker::lookupMember(superclassDecl, superType,
+          TypeChecker::lookupMember(superclassDecl, superclassTypeInContext,
                                     DeclNameRef(memberName));
 
       if (result.empty()) {
