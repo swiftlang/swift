@@ -1,5 +1,5 @@
-// {"kind":"emit-sil","extraArgs":["-language-mode", "5"],"signature":"swift::ConstExprStepEvaluator::tryEvaluateOrElseMakeEffectsNonConstant(llvm::ilist_iterator<llvm::ilist_detail::compute_node_options<swift::SILInstruction>::type, false, false>)","signatureAssert":"Assertion failed: (errorVal.isUnknown()), function isFailStopError","signatureNext":"constantFold"}
-// RUN: not --crash %target-swift-frontend -emit-sil -language-mode 5 %s
+// {"kind":"emit-sil","signature":"swift::ConstExprStepEvaluator::tryEvaluateOrElseMakeEffectsNonConstant(llvm::ilist_iterator<llvm::ilist_detail::compute_node_options<swift::SILInstruction>::type, false, false>)","signatureAssert":"Assertion failed: (errorVal.isUnknown()), function isFailStopError","signatureNext":"constantFold"}
+// RUN: not --crash %target-swift-frontend -emit-sil -o /dev/null %s
 struct a: StringInterpolationProtocol {
   var b: UInt16
   @_semantics("constant_evaluable")

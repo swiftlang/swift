@@ -1,5 +1,5 @@
-// {"kind":"emit-sil","extraArgs":["-language-mode", "5"],"signature":"(anonymous namespace)::emitCodeForSymbolicValue(swift::SymbolicValue, swift::Type, swift::SILBuilder&, swift::SILLocation&, (anonymous namespace)::StringSILInfo&)","signatureAssert":"Assertion failed: (expectedFnType->getUnsubstitutedType(module) == resultType->getUnsubstitutedType(module)), function emitCodeForSymbolicValue","signatureNext":"constantFold"}
-// RUN: not --crash %target-swift-frontend -emit-sil -language-mode 5 %s
+// {"kind":"emit-sil","signature":"(anonymous namespace)::emitCodeForSymbolicValue(swift::SymbolicValue, swift::Type, swift::SILBuilder&, swift::SILLocation&, (anonymous namespace)::StringSILInfo&)","signatureAssert":"Assertion failed: (expectedFnType->getUnsubstitutedType(module) == resultType->getUnsubstitutedType(module)), function emitCodeForSymbolicValue","signatureNext":"constantFold"}
+// RUN: not --crash %target-swift-frontend -emit-sil -o /dev/null %s
 func a(_: () -> Int) {
 }
 struct b: StringInterpolationProtocol {

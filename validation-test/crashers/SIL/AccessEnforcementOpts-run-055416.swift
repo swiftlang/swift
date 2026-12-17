@@ -1,5 +1,5 @@
-// {"extraArgs":["-O","-parse-as-library","-module-name","main"],"kind":"emit-sil","signature":"(anonymous namespace)::AccessEnforcementOpts::run()","signatureAssert":"Assertion failed: (accessKind == SILAccessKind::Read || accessKind == SILAccessKind::Modify && \"uninitialized info\"), function mergeFrom","signatureNext":"SILPassManager::runPassOnFunction"}
-// RUN: not --crash %target-swift-frontend -emit-sil -O -parse-as-library -module-name main %s
+// {"extraArgs":["-O"],"kind":"emit-sil","signature":"(anonymous namespace)::AccessEnforcementOpts::run()","signatureAssert":"Assertion failed: (accessKind == SILAccessKind::Read || accessKind == SILAccessKind::Modify && \"uninitialized info\"), function mergeFrom","signatureNext":"SILPassManager::runPassOnFunction"}
+// RUN: not --crash %target-swift-frontend -emit-sil -o /dev/null -O %s
 struct a: ~Copyable {
   var b: Int
   consuming func c() {

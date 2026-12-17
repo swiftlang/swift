@@ -35,6 +35,7 @@ public struct OutputDir {
     case .emitSIL: path.appending("SIL")
     case .emitIRGen: path.appending("IRGen")
     case .emitIR, .emitObject: path.appending("LLVM")
+    case .emitModule: path.appending("Serialization")
     case .complete: path.appending("IDE")
     case .custom: path.appending("Misc")
     }

@@ -69,6 +69,10 @@ struct PotentialCrasher: Hashable {
     .init(input, options: .emitSILGen)
   }
 
+  static func emitModule(_ input: FuzzerInput) -> Self {
+    .init(input, options: .emitModule)
+  }
+
   static func emitSIL(_ input: FuzzerInput) -> Self {
     .init(input, options: .emitSIL)
   }
