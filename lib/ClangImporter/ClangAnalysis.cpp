@@ -599,117 +599,42 @@ getReturnTypeAsRecordDeclPtr(const clang::NamedDecl *ND) {
   return retTy->getPointeeType()->getAsRecordDecl();
 }
 
-static void diagnoseMissingReturnsRetained(ClangImporter::Implementation &Impl,
-                                           const ValueDecl *func,
-                                           SourceLoc callSiteLoc) {
-  auto &ctx = Impl.SwiftContext;
-  auto *clangFunc = cast<clang::NamedDecl>(func->getClangDecl());
+/// Match a `[[swift_attr("...")]]` annotation on the given Clang decl.
+///
+/// \param decl The Clang declaration to inspect.
+/// \param patterns List of (attribute name, value) pairs.
+/// \returns The value for the first matching attribute, or `std::nullopt`.
+template <typename T>
+static std::optional<T>
+matchSwiftAttr(const clang::Decl *decl,
+               llvm::ArrayRef<std::pair<llvm::StringRef, T>> patterns) {
+  if (!decl)
+    return std::nullopt;
 
-  if (!isa<clang::FunctionDecl, clang::ObjCMethodDecl>(clangFunc))
-    // Ownership attrs are not yet supported for non-(functions|ObjCMethods),
-    // in particular clang::BlockDecls and clang::VarDecls of function/block
-    // pointers, so we exclude them from these diagnostics.
-    //
-    // Furthermore, we do not diagnose clang::FunctionTemplateDecls here;
-    // instead, we need to diagnose calls to their specializations.
-    return;
-
-  if (const auto *methodDecl = dyn_cast<clang::CXXMethodDecl>(clangFunc)) {
-    ASSERT((!isa<clang::CXXDeductionGuideDecl, clang::CXXDestructorDecl>(
-               clangFunc)) &&
-           "C++ deduction guides and destructors can't be called in Swift");
-
-    if (methodDecl->isOverloadedOperator())
-      return; // Ownership attrs are not yet supported for overloaded operators
-
-    if (!methodDecl->isUserProvided())
-      return; // Implicit methods shouldn't be diagnosed because users can't
-              // annotate them
-  }
-
-  auto attrInfo = importer::ReturnOwnershipInfo(clangFunc);
-  if (attrInfo.hasRetainAttr())
-    return; // function is annotated, so it can't be missing
-
-  auto *recordDecl = getReturnTypeAsRecordDeclPtr(clangFunc);
-  if (!recordDecl)
-    return; // Not returning a pointer to a clang::RecordDecl
-
-  auto info =
-      evaluateOrDefault(Impl.SwiftContext.evaluator,
-                        ForeignReferenceTypeInfoRequest({recordDecl}), {});
-  if (!info.isReference() || info.isImmortal())
-    return; // recordDecl is not a shared reference type
-
-  if (importer::matchSwiftAttr<bool>(
-          info.getDecl(), {{"returned_as_unretained_by_default", true}}))
-    return;
-
-  // If this returns OSMetaClassBase or one of its subclasses, rely on libkern's
-  // ownership rules.
-  if (importer::getLibkernOwnershipOfReturnedFRT(clangFunc, ctx))
-    return;
-
-  // If we reached here, then we have a call to an unannotated, Clang-imported
-  // function that returns a pointer to a shared reference type that doesn't
-  // have a default return ownership convention. Emit diagnostics.
-
-  ctx.Diags.diagnose(callSiteLoc, diag::unannotated_cxx_func_returning_frt,
-                     func);
-
-  Impl.diagnose(HeaderLoc{clangFunc->getLocation()},
-                diag::unannotated_cxx_func_returning_frt_suggestion, func);
-}
-
-void ClangImporter::checkCalledClangFunction(const ValueDecl *func,
-                                             SourceLoc callSiteLoc) {
-  diagnoseMissingReturnsRetained(Impl, func, callSiteLoc);
-}
-
-std::optional<ResultConvention>
-swift::importer::getOwnershipOfReturnedFRT(const clang::NamedDecl *decl,
-                                           ASTContext &ctx) {
-
-  auto attrInfo = importer::ReturnOwnershipInfo(decl);
-  if (attrInfo.hasReturnsUnretained)
-    return ResultConvention::Unowned;
-
-  if (attrInfo.hasReturnsRetained)
-    return ResultConvention::Owned;
-
-  if (auto *recordDecl = getReturnTypeAsRecordDeclPtr(decl)) {
-    if (auto convention = importer::matchSwiftAttr<ResultConvention>(
-            recordDecl,
-            {{"returned_as_unretained_by_default", ResultConvention::Unowned}}))
-      return convention.value();
-
-    if (auto convention = getLibkernOwnershipOfReturnedFRT(decl, ctx))
-      return convention.value();
-
-    // FIXME: this is only here to preserve legacy behavior; we really shouldn't
-    //        consider returned_as_unretained_by_default annotations on anything
-    //        other than the "canonical" FRT base (the one whose retain/release
-    //        methods we use)
-    if (auto *cxxRecordDecl = dyn_cast<clang::CXXRecordDecl>(recordDecl);
-        cxxRecordDecl && cxxRecordDecl->hasDefinition()) {
-      auto hasAttr = false;
-      cxxRecordDecl->forallBases([&hasAttr](auto *base) {
-        hasAttr =
-            hasAttr || importer::matchSwiftAttr<bool>(
-                           base, {{"returned_as_unretained_by_default", true}});
-        return true;
-      });
-      if (hasAttr)
-        return ResultConvention::Unowned;
+  for (const auto *swiftAttr : getSwiftAttrs(decl)) {
+    for (const auto &p : patterns) {
+      if (swiftAttr->getAttribute() == p.first)
+        return p.second;
     }
   }
-
   return std::nullopt;
 }
 
-std::optional<ResultConvention>
-swift::importer::getLibkernOwnershipOfReturnedFRT(const clang::NamedDecl *decl,
-                                                  ASTContext &ctx) {
+/// Determines the ownership convention of functions that return libkern's
+/// OSMetaClassBase or one of its subclasses.
+///
+/// - Methods which start with "get" or "Get" are assumed to be getters.
+///   They return at "+0" and the caller is not responsible for releasing the
+///   returned object.
+///
+/// - All other methods are assumed to return at "+1", and the caller is
+///   responsible for releasing the returned object.
+///
+/// \param decl The Clang function or method declaration to inspect.
+/// \returns Matched `ResultConvention`, or `std::nullopt` if none applies.
+static std::optional<ResultConvention>
+getLibkernOwnershipOfReturnedFRT(const clang::NamedDecl *decl,
+                                 ASTContext &ctx) {
   auto *func = dyn_cast<clang::FunctionDecl>(decl);
   if (!func)
     return std::nullopt;
@@ -761,6 +686,114 @@ swift::importer::getLibkernOwnershipOfReturnedFRT(const clang::NamedDecl *decl,
     return ResultConvention::Owned;
 
   return ResultConvention::Unowned;
+}
+
+static void diagnoseMissingReturnsRetained(ClangImporter::Implementation &Impl,
+                                           const ValueDecl *func,
+                                           SourceLoc callSiteLoc) {
+  auto &ctx = Impl.SwiftContext;
+  auto *clangFunc = cast<clang::NamedDecl>(func->getClangDecl());
+
+  if (!isa<clang::FunctionDecl, clang::ObjCMethodDecl>(clangFunc))
+    // Ownership attrs are not yet supported for non-(functions|ObjCMethods),
+    // in particular clang::BlockDecls and clang::VarDecls of function/block
+    // pointers, so we exclude them from these diagnostics.
+    //
+    // Furthermore, we do not diagnose clang::FunctionTemplateDecls here;
+    // instead, we need to diagnose calls to their specializations.
+    return;
+
+  if (const auto *methodDecl = dyn_cast<clang::CXXMethodDecl>(clangFunc)) {
+    ASSERT((!isa<clang::CXXDeductionGuideDecl, clang::CXXDestructorDecl>(
+               clangFunc)) &&
+           "C++ deduction guides and destructors can't be called in Swift");
+
+    if (methodDecl->isOverloadedOperator())
+      return; // Ownership attrs are not yet supported for overloaded operators
+
+    if (!methodDecl->isUserProvided())
+      return; // Implicit methods shouldn't be diagnosed because users can't
+              // annotate them
+  }
+
+  auto attrInfo = importer::ReturnOwnershipInfo(clangFunc);
+  if (attrInfo.hasRetainAttr())
+    return; // function is annotated, so it can't be missing
+
+  auto *recordDecl = getReturnTypeAsRecordDeclPtr(clangFunc);
+  if (!recordDecl)
+    return; // Not returning a pointer to a clang::RecordDecl
+
+  auto info =
+      evaluateOrDefault(Impl.SwiftContext.evaluator,
+                        ForeignReferenceTypeInfoRequest({recordDecl}), {});
+  if (!info.isReference() || info.isImmortal())
+    return; // recordDecl is not a shared reference type
+
+  if (matchSwiftAttr<bool>(
+          info.getDecl(), {{"returned_as_unretained_by_default", true}}))
+    return;
+
+  // If this returns OSMetaClassBase or one of its subclasses, rely on libkern's
+  // ownership rules.
+  if (getLibkernOwnershipOfReturnedFRT(clangFunc, ctx))
+    return;
+
+  // If we reached here, then we have a call to an unannotated, Clang-imported
+  // function that returns a pointer to a shared reference type that doesn't
+  // have a default return ownership convention. Emit diagnostics.
+
+  ctx.Diags.diagnose(callSiteLoc, diag::unannotated_cxx_func_returning_frt,
+                     func);
+
+  Impl.diagnose(HeaderLoc{clangFunc->getLocation()},
+                diag::unannotated_cxx_func_returning_frt_suggestion, func);
+}
+
+void ClangImporter::checkCalledClangFunction(const ValueDecl *func,
+                                             SourceLoc callSiteLoc) {
+  diagnoseMissingReturnsRetained(Impl, func, callSiteLoc);
+}
+
+std::optional<ResultConvention>
+swift::importer::getOwnershipOfReturnedFRT(const clang::NamedDecl *decl,
+                                           ASTContext &ctx) {
+
+  auto attrInfo = importer::ReturnOwnershipInfo(decl);
+  if (attrInfo.hasReturnsUnretained)
+    return ResultConvention::Unowned;
+
+  if (attrInfo.hasReturnsRetained)
+    return ResultConvention::Owned;
+
+  if (auto *recordDecl = getReturnTypeAsRecordDeclPtr(decl)) {
+    if (auto convention = matchSwiftAttr<ResultConvention>(
+            recordDecl,
+            {{"returned_as_unretained_by_default", ResultConvention::Unowned}}))
+      return convention.value();
+
+    if (auto convention = getLibkernOwnershipOfReturnedFRT(decl, ctx))
+      return convention.value();
+
+    // FIXME: this is only here to preserve legacy behavior; we really shouldn't
+    //        consider returned_as_unretained_by_default annotations on anything
+    //        other than the "canonical" FRT base (the one whose retain/release
+    //        methods we use)
+    if (auto *cxxRecordDecl = dyn_cast<clang::CXXRecordDecl>(recordDecl);
+        cxxRecordDecl && cxxRecordDecl->hasDefinition()) {
+      auto hasAttr = false;
+      cxxRecordDecl->forallBases([&hasAttr](auto *base) {
+        hasAttr =
+            hasAttr || matchSwiftAttr<bool>(
+                           base, {{"returned_as_unretained_by_default", true}});
+        return true;
+      });
+      if (hasAttr)
+        return ResultConvention::Unowned;
+    }
+  }
+
+  return std::nullopt;
 }
 
 //===----------------------------------------------------------------------===//
