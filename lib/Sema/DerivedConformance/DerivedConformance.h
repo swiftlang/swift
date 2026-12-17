@@ -411,6 +411,13 @@ public:
                                                      Expr *testExpr,
                                                      Type optionalWrappedType);
 
+  /// Returns a generated guard statement that returns `nil` from a failable
+  /// initializer if the given availability query fails, e.g.
+  /// `guard #available(iOS 10, *) else { return nil }`.
+  static GuardStmt *
+  returnNilIfAvailabilityQueryFailsGuard(ASTContext &C,
+                                         const AvailabilityQuery &query);
+
   // return lhs < rhs
   static GuardStmt *
   returnComparisonIfNotEqualGuard(ASTContext &C, Expr *lhsExpr, Expr *rhsExpr);

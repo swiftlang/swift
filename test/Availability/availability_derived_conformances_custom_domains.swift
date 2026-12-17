@@ -303,3 +303,93 @@ public enum PayloadEnum: Hashable {
   // CHECK-NEXT:     }
   // CHECK-NEXT:   }
 }
+
+// CHECK-LABEL:  public enum CodingKeyEnum : CodingKey {
+
+public enum CodingKeyEnum: CodingKey {
+  case alwaysAvailable
+
+  @available(EnabledDomain)
+  case availableInEnabledDomain
+
+  @available(EnabledDomain, unavailable)
+  case unavailableInEnabledDomain
+
+  @available(AlwaysEnabledDomain)
+  case availableInAlwaysEnabledDomain
+
+  @available(AlwaysEnabledDomain, unavailable)
+  case unavailableInAlwaysEnabledDomain
+
+  @available(DisabledDomain)
+  case availableInDisabledDomain
+
+  @available(DisabledDomain, unavailable)
+  case unavailableInDisabledDomain
+
+  @available(DynamicDomain)
+  case availableInDynamicDomain
+
+  @available(DynamicDomain, unavailable)
+  case unavailableInDynamicDomain
+
+  @available(EnabledDomain)
+  @available(DynamicDomain)
+  case availableInEnabledAndDynamicDomains
+
+  @available(DynamicDomain)
+  @available(OtherDynamicDomain)
+  case availableInTwoDynamicDomains
+
+  @available(DynamicDomain, deprecated)
+  case deprecatedInDynamicDomain
+
+  // CHECK-LABEL:   public init?(stringValue: String) {
+  // CHECK-NEXT:     switch stringValue {
+  // CHECK-NEXT:     case "alwaysAvailable":
+  // CHECK-NEXT:       self = CodingKeyEnum.alwaysAvailable
+  // CHECK-NEXT:     case "availableInEnabledDomain":
+  // CHECK-NEXT:       guard #available(EnabledDomain) else {
+  // CHECK-NEXT:         return nil
+  // CHECK-NEXT:       }
+  // CHECK-NEXT:       self = CodingKeyEnum.availableInEnabledDomain
+  // CHECK-NEXT:     case "availableInAlwaysEnabledDomain":
+  // CHECK-NEXT:       self = CodingKeyEnum.availableInAlwaysEnabledDomain
+  // CHECK-NEXT:     case "unavailableInDisabledDomain":
+  // CHECK-NEXT:       guard #unavailable(DisabledDomain) else {
+  // CHECK-NEXT:         return nil
+  // CHECK-NEXT:       }
+  // CHECK-NEXT:       self = CodingKeyEnum.unavailableInDisabledDomain
+  // CHECK-NEXT:     case "availableInDynamicDomain":
+  // CHECK-NEXT:       guard #available(DynamicDomain) else {
+  // CHECK-NEXT:         return nil
+  // CHECK-NEXT:       }
+  // CHECK-NEXT:       self = CodingKeyEnum.availableInDynamicDomain
+  // CHECK-NEXT:     case "unavailableInDynamicDomain":
+  // CHECK-NEXT:       guard #unavailable(DynamicDomain) else {
+  // CHECK-NEXT:         return nil
+  // CHECK-NEXT:       }
+  // CHECK-NEXT:       self = CodingKeyEnum.unavailableInDynamicDomain
+  // CHECK-NEXT:     case "availableInEnabledAndDynamicDomains":
+  // CHECK-NEXT:       guard #available(DynamicDomain) else {
+  // CHECK-NEXT:         return nil
+  // CHECK-NEXT:       }
+  // CHECK-NEXT:       guard #available(EnabledDomain) else {
+  // CHECK-NEXT:         return nil
+  // CHECK-NEXT:       }
+  // CHECK-NEXT:       self = CodingKeyEnum.availableInEnabledAndDynamicDomains
+  // CHECK-NEXT:     case "availableInTwoDynamicDomains":
+  // CHECK-NEXT:       guard #available(OtherDynamicDomain) else {
+  // CHECK-NEXT:         return nil
+  // CHECK-NEXT:       }
+  // CHECK-NEXT:       guard #available(DynamicDomain) else {
+  // CHECK-NEXT:         return nil
+  // CHECK-NEXT:       }
+  // CHECK-NEXT:       self = CodingKeyEnum.availableInTwoDynamicDomains
+  // CHECK-NEXT:     case "deprecatedInDynamicDomain":
+  // CHECK-NEXT:       self = CodingKeyEnum.deprecatedInDynamicDomain
+  // CHECK-NEXT:     default:
+  // CHECK-NEXT:       return nil
+  // CHECK-NEXT:     }
+  // CHECK-NEXT:   }
+}

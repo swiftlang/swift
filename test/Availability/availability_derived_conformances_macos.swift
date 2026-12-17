@@ -297,3 +297,85 @@ public enum PayloadEnum: Hashable {
   // CHECK-NEXT:     }
   // CHECK-NEXT:   }
 }
+
+// CHECK-LABEL:  public enum CodingKeyEnum : Int, CodingKey {
+
+public enum CodingKeyEnum: Int, CodingKey {
+  case alwaysAvailable = 0
+
+  @available(macOS 10.51, *)
+  case introducedBeforeDeployment = 1
+
+  @available(macOS 10.55, *)
+  case introducedAfterDeployment = 2
+
+  @available(macOSApplicationExtension 10.56, *)
+  case introducedAfterDeploymentForAppExtensions = 3
+
+  @available(macOS, unavailable)
+  case unavailableOnMacOS = 4
+
+  @available(macOSApplicationExtension, unavailable)
+  case unavailableForAppExtensions = 5
+
+  @available(*, unavailable)
+  case universallyUnavailable = 6
+
+  @available(macOS, obsoleted: 10.99)
+  case notObsoleteYet = 7
+
+  @available(macOS, obsoleted: 10.51)
+  case alreadyObsolete = 8
+
+  @available(macOS, deprecated: 10.51)
+  case alreadyDeprecated = 9
+
+  // NOEXT-LABEL:   public init?(stringValue: String) {
+  // NOEXT-NEXT:     switch stringValue {
+  // NOEXT-NEXT:     case "alwaysAvailable":
+  // NOEXT-NEXT:       self = CodingKeyEnum.alwaysAvailable
+  // NOEXT-NEXT:     case "introducedBeforeDeployment":
+  // NOEXT-NEXT:       self = CodingKeyEnum.introducedBeforeDeployment
+  // NOEXT-NEXT:     case "introducedAfterDeployment":
+  // NOEXT-NEXT:       guard #available(macOS 10.55, *) else {
+  // NOEXT-NEXT:         return nil
+  // NOEXT-NEXT:       }
+  // NOEXT-NEXT:       self = CodingKeyEnum.introducedAfterDeployment
+  // NOEXT-NEXT:     case "introducedAfterDeploymentForAppExtensions":
+  // NOEXT-NEXT:       self = CodingKeyEnum.introducedAfterDeploymentForAppExtensions
+  // NOEXT-NEXT:     case "unavailableForAppExtensions":
+  // NOEXT-NEXT:       self = CodingKeyEnum.unavailableForAppExtensions
+  // NOEXT-NEXT:     case "notObsoleteYet":
+  // NOEXT-NEXT:       self = CodingKeyEnum.notObsoleteYet
+  // NOEXT-NEXT:     case "alreadyDeprecated":
+  // NOEXT-NEXT:       self = CodingKeyEnum.alreadyDeprecated
+  // NOEXT-NEXT:     default:
+  // NOEXT-NEXT:       return nil
+  // NOEXT-NEXT:     }
+  // NOEXT-NEXT:   }
+
+  // EXT-LABEL:   public init?(stringValue: String) {
+  // EXT-NEXT:     switch stringValue {
+  // EXT-NEXT:     case "alwaysAvailable":
+  // EXT-NEXT:       self = CodingKeyEnum.alwaysAvailable
+  // EXT-NEXT:     case "introducedBeforeDeployment":
+  // EXT-NEXT:       self = CodingKeyEnum.introducedBeforeDeployment
+  // EXT-NEXT:     case "introducedAfterDeployment":
+  // EXT-NEXT:       guard #available(macOS 10.55, *) else {
+  // EXT-NEXT:         return nil
+  // EXT-NEXT:       }
+  // EXT-NEXT:       self = CodingKeyEnum.introducedAfterDeployment
+  // EXT-NEXT:     case "introducedAfterDeploymentForAppExtensions":
+  // EXT-NEXT:       guard #available(macOSApplicationExtension 10.56, *) else {
+  // EXT-NEXT:         return nil
+  // EXT-NEXT:       }
+  // EXT-NEXT:       self = CodingKeyEnum.introducedAfterDeploymentForAppExtensions
+  // EXT-NEXT:     case "notObsoleteYet":
+  // EXT-NEXT:       self = CodingKeyEnum.notObsoleteYet
+  // EXT-NEXT:     case "alreadyDeprecated":
+  // EXT-NEXT:       self = CodingKeyEnum.alreadyDeprecated
+  // EXT-NEXT:     default:
+  // EXT-NEXT:       return nil
+  // EXT-NEXT:     }
+  // EXT-NEXT:   }
+}

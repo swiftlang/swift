@@ -15,6 +15,7 @@
 #include "TypeCheckConcurrency.h"
 #include "TypeChecker.h"
 #include "swift/AST/ASTPrinter.h"
+#include "swift/AST/AvailabilitySpec.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/Expr.h"
@@ -718,6 +719,50 @@ GuardStmt *DerivedConformance::returnNilIfFalseGuardTypeChecked(ASTContext &C,
   auto body = BraceStmt::create(C, SourceLoc(), statements, SourceLoc());
   return new (C) GuardStmt(SourceLoc(), C.AllocateCopy(conditions), body);
 }
+
+GuardStmt *DerivedConformance::returnNilIfAvailabilityQueryFailsGuard(
+    ASTContext &C, const AvailabilityQuery &query) {
+  auto domain = query.getDomain();
+  bool isUnavailability = query.isUnavailability();
+
+  // domainSpec = "\(domain) \(version)", e.g. "iOS 10". Domains that don't
+  // support versioned availability have no version, e.g. "MyDomain".
+  llvm::VersionTuple version;
+  if (auto primaryRange = query.getPrimaryRange()) {
+    if (primaryRange->hasMinimumVersion())
+      version = primaryRange->getRawMinimumVersion();
+  }
+  auto domainSpec = AvailabilitySpec::createForDomain(C, domain, SourceLoc(),
+                                                      version, SourceLoc());
+
+  SmallVector<AvailabilitySpec *, 2> specs;
+  specs.push_back(domainSpec);
+
+  // Availability in some domains, like custom domains, must be specified alone,
+  // and an "#unavailable" query never takes a wildcard. For the rest, add the
+  // wildcard spec "*".
+  if (!isUnavailability && !domain.mustBeSpecifiedAlone())
+    specs.push_back(AvailabilitySpec::createWildcard(C, SourceLoc()));
+
+  // availableInfo = "#available(\(specs))", or "#unavailable(\(specs))"
+  auto availableInfo = PoundAvailableInfo::create(
+      C, SourceLoc(), SourceLoc(), specs, SourceLoc(), isUnavailability);
+
+  // This won't be filled in by TypeCheckAvailability because synthesized code
+  // has invalid source locations.
+  availableInfo->setAvailabilityQuery(query);
+
+  // earlyReturnBody = "{ return nil }"
+  auto earlyReturn = new (C) FailStmt(SourceLoc(), SourceLoc());
+  auto earlyReturnBody = BraceStmt::create(C, SourceLoc(), ASTNode(earlyReturn),
+                                           SourceLoc(), /*implicit=*/true);
+
+  // guardStmt = "guard \(availableInfo) else \(earlyReturnBody)"
+  StmtConditionElement conds[1] = {availableInfo};
+  return new (C) GuardStmt(SourceLoc(), C.AllocateCopy(conds), earlyReturnBody,
+                           /*implicit=*/true);
+}
+
 /// Returns a generated guard statement that checks whether the given lhs and
 /// rhs expressions are equal. If not equal, the else block for the guard
 /// returns lhs < rhs.
