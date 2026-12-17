@@ -67,8 +67,9 @@ ParamDecl *importer::createNewValueParam(ASTContext &ctx, Type type,
 /// in a static_cast to preserve move semantics.
 static SmallVector<clang::Expr *> buildClangForwardingArgs(
     clang::ASTContext &clangCtx, clang::Sema &clangSema,
-    ArrayRef<clang::ParmVarDecl *> params,
+    ArrayRef<clang::ParmVarDecl *> params, clang::SourceLocation loc,
     ClangImporter::Implementation &impl) {
+  ASSERT(loc.isValid() && "forwarding cast requires a valid location");
   SmallVector<clang::Expr *> args;
   args.reserve(params.size());
   for (auto *param : params) {
@@ -80,13 +81,13 @@ static SmallVector<clang::Expr *> buildClangForwardingArgs(
         getCxxValueSemanticsKind(type.getTypePtr(), impl) ==
             CxxValueSemanticsKind::MoveOnly;
     if (type->isRValueReferenceType() || isMoveOnly) {
+      auto *typeSourceInfo = clangCtx.getTrivialTypeSourceInfo(
+          isMoveOnly ? clangCtx.getRValueReferenceType(type) : type, loc);
       argExpr = clangSema
-                    .BuildCXXNamedCast(
-                        clang::SourceLocation(), clang::tok::kw_static_cast,
-                        clangCtx.getTrivialTypeSourceInfo(
-                            isMoveOnly ? clangCtx.getRValueReferenceType(type)
-                                       : type),
-                        argExpr, clang::SourceRange(), clang::SourceRange())
+                    .BuildCXXNamedCast(loc, clang::tok::kw_static_cast,
+                                       typeSourceInfo, argExpr,
+                                       clang::SourceRange(loc),
+                                       clang::SourceRange(loc))
                     .get();
     }
     args.push_back(argExpr);
@@ -2913,8 +2914,13 @@ clang::CXXMethodDecl *SwiftDeclSynthesizer::synthesizeCXXForwardingMethod(
                                   clang::AS_public),
       /*HadMultipleCandidates=*/false, method->getNameInfo(),
       memberExprTy, clang::VK_PRValue, clang::OK_Ordinary);
-  auto args = buildClangForwardingArgs(clangCtx, clangSema,
-                                       newMethod->parameters(), ImporterImpl);
+  auto argsLoc = method->getLocation();
+  if (argsLoc.isInvalid())
+    argsLoc = method->getBeginLoc();
+  if (argsLoc.isInvalid())
+    argsLoc = derivedClass->getLocation();
+  auto args = buildClangForwardingArgs(
+      clangCtx, clangSema, newMethod->parameters(), argsLoc, ImporterImpl);
   auto memberCall = clangSema.BuildCallExpr(
       nullptr, memberExpr, clang::SourceLocation(), args,
       clang::SourceLocation());
@@ -3697,8 +3703,9 @@ SwiftDeclSynthesizer::synthesizeStaticFactoryForCXXForeignRef(
     synthCxxMethodDecl->addAttr(
         clang::SwiftNameAttr::Create(clangCtx, swiftInitStr));
 
-    auto ctorArgs = buildClangForwardingArgs(clangCtx, clangSema, synthParams,
-                                             ImporterImpl);
+    auto ctorArgs = buildClangForwardingArgs(
+        clangCtx, clangSema, synthParams, selectedCtorDecl->getLocation(),
+        ImporterImpl);
     llvm::SmallVector<clang::Expr *, 4> ctorArgsToAdd;
 
     if (clangSema.CompleteConstructorCall(
