@@ -5176,11 +5176,11 @@ void ResultPlanner::planExpandedFromDirect(AbstractionPattern innerOrigType,
   assert(innerSubstType->containsPackExpansionType() ==
            outerSubstType->containsPackExpansionType());
   if (innerSubstType->containsPackExpansionType()) {
-    auto innerResultAddr =
-      expandParallelTuplesInnerIndirect(innerOrigType, innerSubstType,
-                                        outerOrigType, outerSubstType,
-                                        IndirectSlot(innerResultTy));
-    addDirectToIndirect(innerResult, innerResultAddr.getLValueAddress());
+    auto innerResultAddr = SGF.emitTemporaryAllocation(Loc, innerResultTy);
+    addDirectToIndirect(innerResult, innerResultAddr);
+    expandParallelTuplesInnerIndirect(innerOrigType, innerSubstType,
+                                      outerOrigType, outerSubstType,
+                                      IndirectSlot(innerResultAddr));
     return;
   }
 
