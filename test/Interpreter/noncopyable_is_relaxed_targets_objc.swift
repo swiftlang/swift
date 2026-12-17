@@ -33,3 +33,30 @@ func concreteIsAnyObject(_ x: consuming OnlyP) -> Bool { x is AnyObject }
 
 // CHECK: B OnlyP is AnyObject: false
 print("B OnlyP is AnyObject:", concreteIsAnyObject(OnlyP()))
+
+// MARK: - D. generic and ~Escapable existential sources, AnyObject target
+
+// Sema used to report these as always failing.  But after SE-0572,
+// Escapable values can be cast out of ~Escapable existential boxes.
+
+protocol E: ~Escapable {}
+struct Esc: E { var t = 5 }
+final class EscRef: E {}
+
+func genericIsAnyObject<T: ~Copyable>(_ x: borrowing T) -> Bool {
+  x is AnyObject
+}
+func nonescapableIsAnyObject(_ x: borrowing any E & ~Escapable) -> Bool {
+  x is AnyObject
+}
+
+// CHECK: D T=Ref   is AnyObject: true
+print("D T=Ref   is AnyObject:", genericIsAnyObject(Ref()))
+// CHECK: D T=Copy  is AnyObject: true
+print("D T=Copy  is AnyObject:", genericIsAnyObject(Copy()))
+// CHECK: D T=OnlyP is AnyObject: false
+print("D T=OnlyP is AnyObject:", genericIsAnyObject(OnlyP()))
+// CHECK: D Esc     is AnyObject: true
+print("D Esc     is AnyObject:", nonescapableIsAnyObject(Esc()))
+// CHECK: D EscRef  is AnyObject: true
+print("D EscRef  is AnyObject:", nonescapableIsAnyObject(EscRef()))
