@@ -1744,6 +1744,11 @@ bool isFormallyThrownIndirectly(TypeConverter &TC,
 static bool isClangTypeMoreIndirectThanSubstType(TypeConverter &TC,
                                                  const clang::Type *clangTy,
                                                  CanType substTy) {
+  // A `Ref` of a cell is the reference or pointer itself.
+  bool isConstCell;
+  if (importer::getCellReferent(substTy, isConstCell))
+    return false;
+
   // A const pointer argument might have been imported as
   // UnsafePointer, COpaquePointer, or a CF foreign class.
   // (An ObjC class type wouldn't be const-qualified.)
@@ -2195,6 +2200,13 @@ private:
         Foreign.self.isInstance() &&
         formalParamIndex == (int)Foreign.self.getSelfIndex() &&
         !substType->hasReferenceSemantics();
+
+    // A `Ref` of a cell that spells a reference or pointer is borrowed from
+    // the caller, which keeps it from escaping.
+    bool isConstCell;
+    if (ownership == ValueOwnership::Default && origType.isClangType() &&
+        importer::getCellReferent(substType, isConstCell))
+      ownership = ValueOwnership::Shared;
 
     ParameterConvention convention;
     if (ownership == ValueOwnership::InOut) {
@@ -4588,11 +4600,13 @@ static CanSILFunctionType getSILFunctionTypeForAbstractCFunction(
                             constant, std::nullopt, ProtocolConformanceRef());
 }
 
-/// If \p decl is a `@cxx @implementation` function that implements a C++
-/// method, return that method.
-static const clang::CXXMethodDecl *
-getImplementedCXXMethod(const ValueDecl *decl) {
-  if (!decl->getAttrs().hasAttribute<CxxDeclAttr>())
+/// If \p decl is a `@c` or `@cxx` `@implementation` function, return the C or
+/// C++ function or method it implements.
+static const clang::FunctionDecl *
+getImplementedClangFunction(const ValueDecl *decl) {
+  const auto *cdeclAttr = decl->getAttrs().getAttribute<CDeclAttr>();
+  if (!decl->getAttrs().hasAttribute<CxxDeclAttr>() &&
+      !(cdeclAttr && !cdeclAttr->Underscored))
     return nullptr;
   const Decl *interface = decl->getImplementedObjCDecl();
   if (!interface)
@@ -4602,7 +4616,15 @@ getImplementedCXXMethod(const ValueDecl *decl) {
                                    .getClangModuleLoader()
                                    ->getOriginalForVirtualThunk(thunk))
       interface = original;
-  return dyn_cast_or_null<clang::CXXMethodDecl>(interface->getClangDecl());
+  return dyn_cast_or_null<clang::FunctionDecl>(interface->getClangDecl());
+}
+
+/// If \p decl is a `@cxx @implementation` function that implements a C++
+/// method, return that method.
+static const clang::CXXMethodDecl *
+getImplementedCXXMethod(const ValueDecl *decl) {
+  return dyn_cast_or_null<clang::CXXMethodDecl>(
+      getImplementedClangFunction(decl));
 }
 
 /// Find the imported Objective-C method that Objective-C callers of \p fn
@@ -5582,6 +5604,17 @@ getAbstractionPatternForConstant(TypeConverter &converter, ASTContext &ctx,
              "C++ method implementation not curried?");
       return AbstractionPattern::getCurriedCXXMethod(
           fnType, cxxMethod, bridgedFn->getImportAsMemberStatus());
+    }
+
+    // So is a `@c` or `@cxx` implementation of a function or namespace
+    // member.
+    if (const auto *function = getImplementedClangFunction(bridgedFn)) {
+      if (numParameterLists == 1)
+        return AbstractionPattern(fnType, function->getType().getTypePtr());
+      if (const auto *interface = dyn_cast_or_null<AbstractFunctionDecl>(
+              bridgedFn->getImplementedObjCDecl()))
+        return AbstractionPattern::getCurriedCFunctionAsMethod(fnType,
+                                                               interface);
     }
 
     // If this function only has a C entrypoint, create a Clang type to
