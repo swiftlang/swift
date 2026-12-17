@@ -333,7 +333,7 @@ extension InlineArray where Element: ~Copyable {
       // a stack-protection guard.
       unsafe buffer._unprotectedInitializeElement(
         at: 0,
-        to: o.take()._unsafelyUnwrappedUnchecked
+        to: o.take()._consumingUncheckedUnwrapped()
       )
 
       for i in 1 ..< count {
