@@ -3429,9 +3429,9 @@ static void emitDiagnoseOfUnexpectedEnumCaseValue(SILGenFunction &SGF,
 }
 
 static void emitDiagnoseOfUnexpectedEnumCase(SILGenFunction &SGF,
-                                             SILLocation loc,
-                                             UnexpectedEnumCaseInfo ueci) {
-  if (ueci.subjectTy->isNoncopyable()) {
+                                             SILLocation loc, CanType subjectTy,
+                                             ManagedValue metatype) {
+  if (subjectTy->isNoncopyable()) {
     // TODO: The DiagnoseUnexpectedEnumCase intrinsic currently requires a
     // Copyable parameter. For noncopyable enums it should be impossible to
     // reach an unexpected case statically, so just emit a trap for now.
@@ -3448,11 +3448,35 @@ static void emitDiagnoseOfUnexpectedEnumCase(SILGenFunction &SGF,
   auto diagnoseSignature = diagnoseFailure->getGenericSignature();
   auto genericArgsMap = SubstitutionMap::get(
       diagnoseSignature,
-      [&](SubstitutableType *type) -> Type { return ueci.subjectTy; },
+      [&](SubstitutableType *type) -> Type { return subjectTy; },
       LookUpConformanceInModule());
 
   SGF.emitApplyOfLibraryIntrinsic(loc, diagnoseFailure, genericArgsMap,
-                                  ueci.metatype, SGFContext());
+                                  metatype, SGFContext());
+}
+
+bool SILGenFunction::isUninhabitedInContext(Type type) {
+  if (type->isUninhabited()) {
+    auto *enumDecl = cast<EnumDecl>(type->getAnyNominal());
+    return enumDecl->isEffectivelyExhaustive(SGM.M.getSwiftModule(),
+                                             F.getResilienceExpansion());
+  }
+
+  if (auto *tupleTy = type->getAs<TupleType>())
+    for (auto eltTy : tupleTy->getElementTypes())
+      if (isUninhabitedInContext(eltTy))
+        return true;
+
+  return false;
+}
+
+void SILGenFunction::emitTrapForUnexpectedEnumCase(SILLocation loc,
+                                                   CanType type) {
+  auto metatypeTy = CanMetatypeType::get(type, MetatypeRepresentation::Thick);
+  auto metatype = ManagedValue::forObjectRValueWithoutOwnership(
+      B.createMetatype(loc, getLoweredType(metatypeTy)));
+  emitDiagnoseOfUnexpectedEnumCase(*this, loc, type, metatype);
+  B.createUnreachable(loc);
 }
 
 static void switchCaseStmtSuccessCallback(SILGenFunction &SGF,
@@ -3706,10 +3730,21 @@ void SILGenFunction::emitSwitchStmt(SwitchStmt *S) {
 
   // If the subject expression is uninhabited, we're already dead.
   // Emit an unreachable in place of the switch statement.
+  //
+  // A future version of a resilient enum's module may add cases to an enum
+  // with no cases, though. When the subject is uninhabited only because of
+  // such an enum, emit the switch normally if it has cases, so that a catch-all
+  // case handles a value from the future version. Otherwise, trap.
   if (subjectTy->isStructurallyUninhabited()) {
-    emitIgnoredExpr(S->getSubjectExpr());
-    B.createUnreachable(S);
-    return;
+    bool isUninhabited = isUninhabitedInContext(subjectTy);
+    if (isUninhabited || S->getCases().empty()) {
+      emitIgnoredExpr(S->getSubjectExpr());
+      if (isUninhabited)
+        B.createUnreachable(S);
+      else
+        emitTrapForUnexpectedEnumCase(S, subjectTy->getCanonicalType());
+      return;
+    }
   }
 
   // If the subject is noncopyable, then we have to know beforehand whether the
@@ -4085,7 +4120,9 @@ void SILGenFunction::emitSwitchStmt(SwitchStmt *S) {
                                             unexpectedEnumCaseInfo);
       return;
     }
-    emitDiagnoseOfUnexpectedEnumCase(*this, location, unexpectedEnumCaseInfo);
+    emitDiagnoseOfUnexpectedEnumCase(*this, location,
+                                     unexpectedEnumCaseInfo.subjectTy,
+                                     unexpectedEnumCaseInfo.metatype);
   };
 
   // Set up an initial clause matrix.
