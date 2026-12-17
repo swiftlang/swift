@@ -160,3 +160,4 @@ Or upgrade all warnings except deprecated declaration to errors:
 - <doc:useless-conditional-statement>
 - <doc:existential-member-access-limitations>
 - <doc:variable-never-mutated>
+- <doc:witness-from-hidden-import>

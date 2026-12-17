@@ -4401,6 +4401,19 @@ ERROR(conformance_from_implementation_only_module,none,
       (Type, Identifier, unsigned, Identifier, unsigned))
 NOTE(assoc_conformance_from_implementation_only_module,none,
      "in associated type %0 (inferred as %1)", (Type, Type))
+GROUPED_ERROR(witness_from_hidden_module,WitnessFromHiddenImport,none,
+      "cannot use %kind0 to satisfy a requirement of protocol %1 in "
+      "%select{a public or '@usableFromInline'|an SPI}2 conformance; "
+      "%select{%3 has been imported as implementation-only|"
+      "it is an SPI imported from %3|"
+      "%error|"
+      "%3 was imported for SPI only|"
+      "%error|"
+      "%error|"
+      "it was imported via the internal bridging header|"
+      "%3 was not imported publicly|"
+      "%error}4",
+      (const ValueDecl *, const ValueDecl *, bool, Identifier, unsigned))
 ERROR(unexportable_clang_function_type,none,
       "cannot export the underlying C type of the function type %0; "
       "it may use anonymous types or types defined outside of a module",
