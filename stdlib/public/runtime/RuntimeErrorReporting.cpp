@@ -19,8 +19,6 @@
 #define NOMINMAX
 #include <windows.h>
 
-#pragma comment(lib, "User32.Lib")
-
 #include <mutex>
 #endif
 
@@ -535,19 +533,3 @@ void swift::swift_abortDisabledUnicodeSupport() {
                     "platform\n");
 
 }
-
-#if defined(_WIN32)
-SWIFT_ALLOWED_RUNTIME_GLOBAL_CTOR_BEGIN
-// On Windows, exceptions may be swallowed in some cases and the
-// process may not terminate as expected on crashes. For example,
-// illegal instructions used by llvm.trap. Disable the exception
-// swallowing so that the error handling works as expected.
-__attribute__((__constructor__))
-static void ConfigureExceptionPolicy() {
-  BOOL Suppress = FALSE;
-  SetUserObjectInformationA(GetCurrentProcess(),
-                            UOI_TIMERPROC_EXCEPTION_SUPPRESSION,
-                            &Suppress, sizeof(Suppress));
-}
-SWIFT_ALLOWED_RUNTIME_GLOBAL_CTOR_END
-#endif
