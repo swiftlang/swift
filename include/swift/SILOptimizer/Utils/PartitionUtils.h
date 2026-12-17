@@ -700,6 +700,10 @@ enum class PartitionOpKind : uint8_t {
   /// no longer sent.
   UndoSend,
 
+  /// Undo only the sends by a set of operands. A region stays sent if other
+  /// operands also sent it. Takes no args.
+  UndoSendByOperands,
+
   /// Require the region of a value to be non-sent, takes one arg.
   Require,
 
@@ -804,6 +808,9 @@ private:
   std::optional<Element> opArg2;
   std::optional<Element> opArg3;
 
+  /// The operands whose sends an UndoSendByOperands op undoes.
+  ImmutablePointerSet<Operand *> *sendingOps = nullptr;
+
   PartitionOpKind opKind;
 
   uint8_t options;
@@ -863,6 +870,14 @@ private:
               Options options = {})
       : source(sourceInst), opKind(opKind), options(options) {}
 
+  PartitionOp(PartitionOpKind opKind,
+              ImmutablePointerSet<Operand *> *sendingOps,
+              SILInstruction *sourceInst)
+      : source(sourceInst), sendingOps(sendingOps), opKind(opKind), options(0) {
+    assert(opKind == PartitionOpKind::UndoSendByOperands && sourceInst &&
+           !sendingOps->empty() && "Only supported for undo_send_by_operands");
+  }
+
   friend class Partition;
 
 public:
@@ -903,6 +918,16 @@ public:
     return PartitionOp(PartitionOpKind::UndoSend, tgt, unsendingInst);
   }
 
+  /// Undo only the sends by \p sendingOps, unlike UndoSend, which undoes every
+  /// send of a value's region. \p unsendingInst is the instruction after which
+  /// the sends are undone.
+  static PartitionOp
+  UndoSendByOperands(ImmutablePointerSet<Operand *> *sendingOps,
+                     SILInstruction *unsendingInst) {
+    return PartitionOp(PartitionOpKind::UndoSendByOperands, sendingOps,
+                       unsendingInst);
+  }
+
   static PartitionOp Merge(Element destElement, Element srcElement,
                            RegionMergeReason reason,
                            Operand *sourceOperand = nullptr) {
@@ -935,7 +960,8 @@ public:
   bool operator==(const PartitionOp &other) const {
     return opKind == other.opKind && opArg1 == other.opArg1 &&
            opArg2 == other.opArg2 && opArg3 == other.opArg3 &&
-           source == other.source && options == other.options;
+           sendingOps == other.sendingOps && source == other.source &&
+           options == other.options;
   };
 
   bool operator<(const PartitionOp &other) const {
@@ -971,6 +997,9 @@ public:
         return false;
       return *opArg3 < other.opArg3;
     }
+
+    if (sendingOps != other.sendingOps)
+      return std::less<>()(sendingOps, other.sendingOps);
 
     if (source != other.source) {
       return source < other.source;
@@ -1021,6 +1050,12 @@ public:
   bool hasSourceInst() const { return isa<SILInstruction *>(source); }
 
   Operand *getSourceOp() const { return cast<Operand *>(source); }
+
+  /// The operands whose sends an UndoSendByOperands op undoes.
+  ImmutablePointerSet<Operand *> *getSendingOps() const {
+    assert(opKind == PartitionOpKind::UndoSendByOperands);
+    return sendingOps;
+  }
 
   SILLocation getSourceLoc() const { return getSourceInst()->getLoc(); }
 
@@ -1118,6 +1153,11 @@ public:
   /// If val was marked as sent, unmark it as sent. Returns true if we found
   /// that \p val was sent. We return false otherwise.
   bool undoSend(Element val);
+
+  /// Remove \p sendingOps from the operands that sent each region. A region
+  /// stays sent if other operands also sent it.
+  void undoSendByOperands(SendingOperandSet *sendingOps,
+                          SendingOperandSetFactory &ptrSetFactory);
 
   /// If \p newElt is not being tracked, create a new region for \p newElt. If
   /// \p newElt is already being tracked, remove it from its old region as well.
@@ -2348,6 +2388,9 @@ public:
       p.undoSend(op.getOpArg1());
       return;
     }
+    case PartitionOpKind::UndoSendByOperands:
+      p.undoSendByOperands(op.getSendingOps(), ptrSetFactory);
+      return;
     case PartitionOpKind::Merge: {
       auto destElement = op.getOpArg1();
       auto srcElement = op.getOpArg2();

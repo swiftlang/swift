@@ -724,3 +724,65 @@ func storeResult(_ wrapper: Wrapper, _ f: @once () -> NS) {
   storeResult(wrapper) { ns }
   sendValue(ns) // expected-error {{sending 'ns' risks causing data races}} expected-note {{main actor-isolated 'ns' is passed as a 'sending' parameter; Uses in callee may race with later main actor-isolated uses}}
 }
+
+// Undoing the send of an unsent capture of an isolated closure only undoes the
+// send by the closure. The capture's region can also be sent by something else.
+
+func mergeValues(_ x: NS, _ y: NS) {}
+
+func sendAndRun(_ x: sending NS, _ f: @once () -> Void) { f() }
+
+func runBoth(_ f: @once () -> Void, _ g: @once () -> Void) {
+  f()
+  g()
+}
+
+@MainActor func testUnsentCaptureInRegionOfSendingArgument() {
+  let x = NS()
+  let y = NS()
+  mergeValues(x, y)
+  sendAndRun(y) { useValue(x) } // expected-error {{sending 'y' risks causing data races}} expected-note {{'y' used after being passed as a 'sending' parameter; Later uses could race}}
+  useValue(y) // expected-note {{access can happen concurrently}}
+}
+
+@MainActor func testUnsentCaptureInRegionOfSentCapture() {
+  let x = NS()
+  let y = NS()
+  mergeValues(x, y)
+  runClosure { // expected-error {{sending 'y' risks causing data races}} expected-note {{'y' used after being passed as a 'sending' parameter; Later uses could race}}
+    useValue(x)
+    sendValue(y)
+  }
+  useValue(x) // expected-note {{access can happen concurrently}}
+}
+
+@MainActor func testUnsentCaptureNotInRegionOfSendingArgument() {
+  let x = NS()
+  let y = NS()
+  sendAndRun(y) { useValue(x) }
+  useValue(x)
+}
+
+@MainActor func testUnsentCapturesInSameRegionOfTwoClosures() {
+  let x = NS()
+  let y = NS()
+  mergeValues(x, y)
+  runBoth({ useValue(x) }, { useValue(y) })
+  useValue(x)
+  useValue(y)
+}
+
+func sendAndRunOnMainActor(_ x: sending NS, _ f: @MainActor @once () -> Void) async {
+  await f()
+}
+
+func testUnsentCaptureOfMainActorClosureInRegionOfSendingArgument() async {
+  let x = NS()
+  let y = NS()
+  mergeValues(x, y)
+  // expected-error @+3 {{sending 'y' risks causing data races}}
+  // expected-note @+2 {{'y' used after being passed as a 'sending' parameter; Later uses could race}}
+  // expected-error @+1 {{sending 'x' risks causing data races}}
+  await sendAndRunOnMainActor(y) { print(x) } // expected-note {{'x' is captured by a main actor-isolated closure. main actor-isolated uses in closure may race against later nonisolated uses}} expected-note {{access can happen concurrently}}
+  useValue(y) // expected-note {{access can happen concurrently}}
+}
