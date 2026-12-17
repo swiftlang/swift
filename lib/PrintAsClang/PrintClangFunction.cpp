@@ -1054,8 +1054,6 @@ ClangRepresentation DeclAndTypeClangFunctionPrinter::printFunctionSignature(
   ClangSyntaxPrinter(FD->getASTContext(), functionSignatureOS).printIdentifier(name);
   functionSignatureOS << '(';
 
-  bool HasParams = false;
-
   if (kind == FunctionSignatureKind::CFunctionProto) {
     // First, verify that the C++ param types are representable.
     for (auto param : *FD->getParameters()) {
@@ -1205,9 +1203,6 @@ ClangRepresentation DeclAndTypeClangFunctionPrinter::printFunctionSignature(
     return false;
   };
   if (params->size()) {
-    if (HasParams)
-      functionSignatureOS << ", ";
-    HasParams = true;
     size_t paramIndex = 1;
     llvm::interleaveComma(
         *params, functionSignatureOS, [&](const ParamDecl *param) {

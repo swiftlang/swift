@@ -720,7 +720,6 @@ OptionalTypeKind importer::translateNullability(
   }
 
   llvm_unreachable("Invalid NullabilityKind.");
-  return OptionalTypeKind::OTK_Optional;
 }
 
 bool importer::isRequiredInitializer(const clang::ObjCMethodDecl *method) {
