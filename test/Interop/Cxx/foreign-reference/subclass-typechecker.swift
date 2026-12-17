@@ -234,3 +234,18 @@ final class CallsConvenienceInit: SharedConstructed {
 final class NoDefaultInitFromFunction: SharedWithFunctionDefaultInit { // expected-error {{class 'NoDefaultInitFromFunction' has no initializers}}
   let x: Int64 = 42
 }
+
+func requiresAnyObject<T: AnyObject>(_: T) {} // expected-note {{where 'T' = 'SwiftSub'}}
+func requiresSwiftSub<T: SwiftSub>(_: T) {}
+protocol RequiresAnyObject: AnyObject {}
+extension SwiftSub: RequiresAnyObject {} // expected-error {{type 'SwiftSub' does not conform to protocol 'RequiresAnyObject'}}
+// expected-error@-1 {{'RequiresAnyObject' requires that 'SwiftSub' be a class type}}
+// expected-note@-2 {{requirement specified as 'Self' : 'AnyObject' [with Self = SwiftSub]}}
+
+func usesAnyObject(_ s: SwiftSub, _ arr: [SwiftSub]) {
+  requiresAnyObject(s) // expected-error {{global function 'requiresAnyObject' requires that 'SwiftSub' be a class type}}
+  requiresSwiftSub(s)
+  let _: AnyObject = s // expected-error {{value of type 'SwiftSub' expected to be instance of class or class-constrained type}}
+  let _: [SubclassableShared] = arr // expected-error {{cannot assign value of type '[SwiftSub]' to type '[SubclassableShared]'}}
+  // expected-note@-1 {{arguments to generic parameter 'Element' ('SwiftSub' and 'SubclassableShared') are expected to be equal}}
+}

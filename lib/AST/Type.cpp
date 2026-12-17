@@ -2665,8 +2665,9 @@ bool TypeBase::mayHaveSuperclass() {
 
 bool TypeBase::satisfiesClassConstraint() {
   // Foreign reference types are imported as ClassDecls but are not Swift
-  // ref-counted objects, so they do not satisfy AnyObject.
-  if (isForeignReferenceType())
+  // ref-counted objects, so neither they nor their Swift subclasses satisfy
+  // AnyObject.
+  if (isForeignReferenceTypeOrSubclass())
     return false;
   return mayHaveSuperclass() || isObjCExistentialType();
 }
@@ -3261,9 +3262,9 @@ static bool hasRetainablePointerRepresentation(CanType type) {
     type = objType;
   }
 
-  // C++ imported `SWIFT_SHARED_REFERENCE` classes are not compatible with
-  // Swift's retain/release runtime functions.
-  if (type.isForeignReferenceType())
+  // C++ imported `SWIFT_SHARED_REFERENCE` classes and their Swift subclasses
+  // are not compatible with Swift's retain/release runtime functions.
+  if (type->isForeignReferenceTypeOrSubclass())
     return false;
 
   return isBridgeableObjectType(type);
@@ -5083,8 +5084,9 @@ bool TypeBase::hasBareError() {
 TypeTraitResult TypeBase::canBeClass() {
   // Foreign reference types are represented as Swift classes in the AST,
   // however, they use custom retain/release operations, and therefore aren't
-  // AnyObjects.
-  if (isForeignReferenceType())
+  // AnyObjects. The same applies to Swift subclasses of foreign reference
+  // types.
+  if (isForeignReferenceTypeOrSubclass())
     return TypeTraitResult::IsNot;
 
   // Any bridgeable object type can be a class.
@@ -5471,6 +5473,12 @@ TypeBase::getAutoDiffTangentSpace(LookupConformanceFn lookupConformance) {
 bool TypeBase::isForeignReferenceType() {
   if (auto *classDecl = lookThroughAllOptionalTypes()->getClassDecl())
     return classDecl->isForeignReferenceType();
+  return false;
+}
+
+bool TypeBase::isForeignReferenceTypeOrSubclass() {
+  if (auto *classDecl = lookThroughAllOptionalTypes()->getClassDecl())
+    return classDecl->getForeignReferenceSuperclassOrSelf() != nullptr;
   return false;
 }
 
