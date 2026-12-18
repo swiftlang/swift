@@ -307,6 +307,11 @@ namespace irgen {
                         const NativeConventionSchema &errorSchema,
                         SILType silErrorTy, Explosion &errorResult,
                         bool forAsync, Explosion &out);
+
+  /// Suspend a callee-allocated (yield_once_2) coroutine, yielding the given
+  /// values.  Returns whether it was resumed to unwind.
+  llvm::Value *emitCalleeAllocatedCoroutineSuspend(
+      IRGenFunction &IGF, ArrayRef<llvm::Value *> yieldedValues);
 } // end namespace irgen
 } // end namespace swift
 

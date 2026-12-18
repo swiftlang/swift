@@ -934,9 +934,11 @@ void SignatureExpansion::expandCoroutineContinuationParameters() {
   addCoroutineContextParameter();
 
   if (FnType->isCalleeAllocatedCoroutine()) {
-    // Whether this is an unwind resumption.
+    // The allocator.
     ParamIRTypes.push_back(IGM.CoroAllocatorPtrTy);
     IGM.addSwiftCoroAttributes(Attrs, ParamIRTypes.size() - 1);
+    // Whether this is an unwind resumption.
+    ParamIRTypes.push_back(IGM.Int1Ty);
   } else {
     // Whether this is an unwind resumption.
     ParamIRTypes.push_back(IGM.Int1Ty);
@@ -5511,6 +5513,17 @@ void irgen::emitDeallocCoroStaticFrame(IRGenFunction &IGF, StackAddress frame) {
                                   /*forCalleeCoroutineFrame*/ true);
 }
 
+llvm::Value *irgen::emitCalleeAllocatedCoroutineSuspend(
+    IRGenFunction &IGF, ArrayRef<llvm::Value *> yieldedValues) {
+  // The continuation receives the allocator and whether this is an unwind
+  // resumption.
+  auto *resumeTy = llvm::StructType::get(
+      IGF.IGM.getLLVMContext(), {IGF.IGM.CoroAllocatorPtrTy, IGF.IGM.Int1Ty});
+  auto *resumed = IGF.Builder.CreateIntrinsicCall(
+      llvm::Intrinsic::coro_suspend_retcon, {resumeTy}, yieldedValues);
+  return IGF.Builder.CreateExtractValue(resumed, 1);
+}
+
 llvm::Value *irgen::emitYield(IRGenFunction &IGF,
                               CanSILFunctionType coroutineType,
                               Explosion &substValues) {
@@ -5578,9 +5591,7 @@ llvm::Value *irgen::emitYield(IRGenFunction &IGF,
   // Perform the yield.
   llvm::Value *isUnwind = nullptr;
   if (coroutineType->isCalleeAllocatedCoroutine()) {
-    IGF.Builder.CreateIntrinsicCall(llvm::Intrinsic::coro_suspend_retcon,
-                                    {IGF.IGM.CoroAllocatorPtrTy}, yieldArgs);
-    isUnwind = llvm::ConstantInt::get(IGF.IGM.Int1Ty, 0);
+    isUnwind = emitCalleeAllocatedCoroutineSuspend(IGF, yieldArgs);
   } else {
     isUnwind = IGF.Builder.CreateIntrinsicCall(
         llvm::Intrinsic::coro_suspend_retcon, {IGF.IGM.Int1Ty}, yieldArgs);

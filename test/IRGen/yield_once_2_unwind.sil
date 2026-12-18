@@ -1,0 +1,68 @@
+// RUN: %target-swift-frontend -emit-irgen %s \
+// RUN:     -enable-callee-allocated-coro-abi \
+// RUN: | %FileCheck %s
+
+// A callee-allocated (yield_once_2) coroutine's continuation takes the
+// allocator and an i1 that is true when the caller is aborting (unwinding)
+// the coroutine.
+
+
+sil_stage canonical
+
+import Builtin
+import Swift
+
+sil @resumed : $@convention(thin) () -> ()
+sil @unwound : $@convention(thin) () -> ()
+
+// CHECK-LABEL: define{{.*}} @coro(
+// CHECK:         [[RESUMED:%.*]] = call { ptr, i1 } (...) @llvm.coro.suspend.retcon.sl_p0i1s(i32 %{{.*}})
+// CHECK:         [[IS_UNWIND:%.*]] = extractvalue { ptr, i1 } [[RESUMED]], 1
+// CHECK:         br i1 [[IS_UNWIND]], label %[[UNWIND:[^,]+]], label %[[RESUME:[^,]+]]
+// CHECK:       [[RESUME]]:
+// CHECK:         call swiftcc void @resumed()
+// CHECK:       [[UNWIND]]:
+// CHECK:         call swiftcc void @unwound()
+// CHECK:       }
+sil @coro : $@yield_once_2 @convention(thin) (Builtin.Int32) -> @yields Builtin.Int32 {
+bb0(%0 : $Builtin.Int32):
+  yield %0 : $Builtin.Int32, resume bb1, unwind bb2
+bb1:
+  %f = function_ref @resumed : $@convention(thin) () -> ()
+  %r = apply %f() : $@convention(thin) () -> ()
+  %ret = tuple ()
+  return %ret : $()
+bb2:
+  %g = function_ref @unwound : $@convention(thin) () -> ()
+  %u = apply %g() : $@convention(thin) () -> ()
+  unwind
+}
+
+// The continuation's declared type includes the unwind flag.
+// CHECK-LABEL: declare{{.*}} swiftcc void @"{{.*}}"(ptr noalias, ptr swiftcoro, i1)
+
+// CHECK-LABEL: define{{.*}} void @end(
+// CHECK:         call swiftcc void %{{.*}}(ptr noalias %{{.*}}, ptr swiftcoro {{.*}}, i1 false)
+// CHECK:       }
+sil @end : $@convention(thin) (Builtin.Int32) -> () {
+bb0(%0 : $Builtin.Int32):
+  %f = function_ref @coro : $@yield_once_2 @convention(thin) (Builtin.Int32) -> @yields Builtin.Int32
+  (%y, %token, %allocation) = begin_apply %f(%0) : $@yield_once_2 @convention(thin) (Builtin.Int32) -> @yields Builtin.Int32
+  end_apply %token as $()
+  dealloc_stack %allocation : $*Builtin.SILToken
+  %ret = tuple ()
+  return %ret : $()
+}
+
+// CHECK-LABEL: define{{.*}} void @abort(
+// CHECK:         call swiftcc void %{{.*}}(ptr noalias %{{.*}}, ptr swiftcoro {{.*}}, i1 true)
+// CHECK:       }
+sil @abort : $@convention(thin) (Builtin.Int32) -> () {
+bb0(%0 : $Builtin.Int32):
+  %f = function_ref @coro : $@yield_once_2 @convention(thin) (Builtin.Int32) -> @yields Builtin.Int32
+  (%y, %token, %allocation) = begin_apply %f(%0) : $@yield_once_2 @convention(thin) (Builtin.Int32) -> @yields Builtin.Int32
+  abort_apply %token
+  dealloc_stack %allocation : $*Builtin.SILToken
+  %ret = tuple ()
+  return %ret : $()
+}

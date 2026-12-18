@@ -205,7 +205,7 @@ public var o: any AnyObject
 public var _i: Int = 0
 
 public var irm: Int {
-// CHECK-LABEL: declare{{.*}} swiftcc void @"$s19coroutine_accessors1SVSiIetMIlYl_TC"(ptr noalias, ptr swiftcoro)
+// CHECK-LABEL: declare{{.*}} swiftcc void @"$s19coroutine_accessors1SVSiIetMIlYl_TC"(ptr noalias, ptr swiftcoro, i1)
 
 // CHECK-LABEL:     define{{.*}} { ptr, {{i64|i32}} } @"$s19coroutine_accessors1SV3irmSivy"(
 // CHECK-SAME:          ptr noalias [[FRAME:%[^,]+]],
@@ -228,8 +228,9 @@ public var irm: Int {
 // CHECK-SAME:                   token [[ID]],
 // CHECK-SAME:                   ptr null
 // CHECK-SAME:               )
-// CHECK:               call ptr (...) @llvm.coro.suspend.retcon.p0([[INT]] [[S_FIELD__I]])
-// CHECK:               br i1 false, label %[[UNWIND:[^,]+]], label %[[NORMAL:[^,]+]]
+// CHECK:               [[RESUMED:%[^,]+]] = call { ptr, i1 } (...) @llvm.coro.suspend.retcon.sl_p0i1s([[INT]] [[S_FIELD__I]])
+// CHECK:               [[IS_UNWIND:%[^,]+]] = extractvalue { ptr, i1 } [[RESUMED]], 1
+// CHECK:               br i1 [[IS_UNWIND]], label %[[UNWIND:[^,]+]], label %[[NORMAL:[^,]+]]
 // CHECK:             [[NORMAL]]:
 // CHECK:               br label %coro.end
 // CHECK:             [[UNWIND]]:
@@ -269,10 +270,11 @@ public var irm: Int {
 // CHECK-SAME:                     ptr [[SELF]],
 // CHECK-SAME:                     i32 0,
 // CHECK-SAME:                     i32 1
-// CHECK:               call ptr (...) @llvm.coro.suspend.retcon.p0(
+// CHECK:               [[RESUMED:%[^,]+]] = call { ptr, i1 } (...) @llvm.coro.suspend.retcon.sl_p0i1s(
 // CHECK-SAME:              ptr [[S_FIELD__I]]
 // CHECK-SAME:          )
-// CHECK:               br i1 false, label %[[UNWIND:[^,]+]], label %[[NORMAL:[^,]+]]
+// CHECK:               [[IS_UNWIND:%[^,]+]] = extractvalue { ptr, i1 } [[RESUMED]], 1
+// CHECK:               br i1 [[IS_UNWIND]], label %[[UNWIND:[^,]+]], label %[[NORMAL:[^,]+]]
 // CHECK:             [[NORMAL]]:
 // CHECK:               br label %coro.end
 // CHECK:             [[UNWIND]]:
