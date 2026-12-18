@@ -1680,8 +1680,11 @@ extension Array {
       let initializedCount = unsafe span.finalize(for: buffer)
       span = OutputSpan()
 
-      // Update mutableCount even when `initializer` throws an error.
-      _buffer.mutableCount += initializedCount
+      // Update mutableCount even when `initializer` throws an error,
+      // but avoid writing to _swiftEmptyArrayStorage.
+      if initializedCount > 0 {
+        _buffer.mutableCount += initializedCount
+      }
       _endMutation()
     }
 
