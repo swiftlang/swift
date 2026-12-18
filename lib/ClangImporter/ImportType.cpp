@@ -385,19 +385,6 @@ namespace {
 #define TYPE(Class, Base)
 #include "clang/AST/TypeNodes.inc"
 
-    // Given a loaded type like CInt, look through the type alias sugar that the
-    // stdlib uses to show the underlying type.  We want to import the signature
-    // of the exit(3) libc function as "func exit(Int32)", not as
-    // "func exit(CInt)".
-    static Type unwrapCType(Type T) {
-      // Handle missing or invalid stdlib declarations
-      if (!T || T->hasError())
-        return Type();
-      if (auto *NAT = dyn_cast<TypeAliasType>(T.getPointer()))
-        return NAT->getSinglyDesugaredType();
-      return T;
-    }
-
     ImportResult VisitBuiltinType(const clang::BuiltinType *type) {
       const clang::BuiltinType::Kind kind = type->getKind();
       if (kind == clang::BuiltinType::Void)
@@ -725,13 +712,6 @@ namespace {
         addImportDiagnostic(Diagnostic(diag::bridged_pointer_type_not_found,
                                        pointerKind));
       return {pointerType, ImportHint::None};
-    }
-
-    ImportResult VisitMemberPointer(const clang::MemberPointerType *type) {
-      // FIXME: Member function pointers can be mapped to curried functions,
-      // but only when we can express the notion of a function that does
-      // not capture anything from its enclosing context.
-      return Type();
     }
 
     ImportResult VisitArrayType(const clang::ArrayType *type) {

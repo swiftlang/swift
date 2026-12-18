@@ -265,25 +265,6 @@ namespace {
     }
   };
 
-  class StdStringMemBuffer : public llvm::MemoryBuffer {
-    const std::string storage;
-    const std::string name;
-  public:
-    StdStringMemBuffer(std::string &&source, StringRef name)
-        : storage(std::move(source)), name(name.str()) {
-      init(storage.data(), storage.data() + storage.size(),
-           /*null-terminated=*/true);
-    }
-
-    StringRef getBufferIdentifier() const override {
-      return name;
-    }
-
-    BufferKind getBufferKind() const override {
-      return MemoryBuffer_Malloc;
-    }
-  };
-
   class ZeroFilledMemoryBuffer : public llvm::MemoryBuffer {
     const std::string name;
   public:
@@ -3475,11 +3456,6 @@ ClangImporter::Implementation::importSourceLoc(clang::SourceLocation loc) {
   return BuffersForDiagnostics.resolveSourceLocation(Instance->getSourceManager(), loc);
 }
 
-SourceRange
-ClangImporter::Implementation::importSourceRange(clang::SourceRange range) {
-  return SourceRange(importSourceLoc(range.getBegin()), importSourceLoc(range.getEnd()));
-}
-
 #pragma mark Importing names
 
 clang::DeclarationName
@@ -3837,27 +3813,6 @@ static bool isVisibleFromModule(const ClangModuleUnit *ModuleFilter,
 
 
 namespace {
-class ClangVectorDeclConsumer : public clang::VisibleDeclConsumer {
-  std::vector<clang::NamedDecl *> results;
-public:
-  ClangVectorDeclConsumer() = default;
-
-  void FoundDecl(clang::NamedDecl *ND, clang::NamedDecl *Hiding,
-                 clang::DeclContext *Ctx, bool InBaseClass) override {
-    if (!ND->getIdentifier())
-      return;
-
-    if (ND->isModulePrivate())
-      return;
-
-    results.push_back(ND);
-  }
-
-  llvm::MutableArrayRef<clang::NamedDecl *> getResults() {
-    return results;
-  }
-};
-
 class FilteringVisibleDeclConsumer : public swift::VisibleDeclConsumer {
   swift::VisibleDeclConsumer &NextConsumer;
   const ClangModuleUnit *ModuleFilter;
@@ -5385,7 +5340,7 @@ void CArrayProjectionVerifier::verifyCounterpartConsistency(
   // Check the accessors on a stored variable's modern projection. Since they
   // have no counterparts, we must work starting from the stored property.
   if (auto *storedVar = dyn_cast<VarDecl>(counterpart)) {
-    if (storedVar && storedVar->hasStorage()) {
+    if (storedVar->hasStorage()) {
       auto *modernVar = cast<VarDecl>(modern);
       auto *getter = modernVar->getAccessor(AccessorKind::Get);
       auto *setter = modernVar->getAccessor(AccessorKind::Set);
@@ -11128,8 +11083,7 @@ void ClangImporter::Implementation::validateSwiftAttributes(
 
             while (specDecl && !conditionalParams.empty()) {
               auto templateDecl = specDecl->getSpecializedTemplate();
-              for (auto [idx, param] :
-                   llvm::enumerate(*templateDecl->getTemplateParameters()))
+              for (auto *param : *templateDecl->getTemplateParameters())
                 conditionalParams.erase(param->getName());
 
               const clang::DeclContext *dc = specDecl;

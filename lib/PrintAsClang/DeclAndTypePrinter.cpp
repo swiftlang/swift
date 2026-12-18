@@ -44,7 +44,6 @@
 #include "swift/IRGen/Linking.h"
 #include "swift/Parse/Lexer.h"
 
-#include "SwiftToClangInteropContext.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/Decl.h"
@@ -143,11 +142,6 @@ class DeclAndTypePrinter::Implementation
 
   ASTContext &getASTContext() const {
     return owningPrinter.M.getASTContext();
-  }
-
-  // Returns an implementation that prints to the module's prologue.
-  Implementation getModuleProloguePrinter() {
-    return Implementation(owningPrinter.prologueOS, owningPrinter, outputLang);
   }
 
 public:
@@ -2009,7 +2003,6 @@ public:
       case PlatformKind::Swift:
         // FIXME: [runtime availability] Figure out how to support this.
         llvm::report_fatal_error("unsupported platform kind");
-        break;
       case PlatformKind::anyAppleOS:
         plat = "anyappleos";
         break;
