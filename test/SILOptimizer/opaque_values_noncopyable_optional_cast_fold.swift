@@ -1,6 +1,4 @@
-// RUN: %target-swift-frontend -emit-sil -O -enable-sil-opaque-values -sil-verify-all %s -target %target-future-triple -enable-experimental-feature NoncopyableCasting -o /dev/null
-
-// REQUIRES: swift_feature_NoncopyableCasting
+// RUN: %target-swift-frontend -emit-sil -O -enable-sil-opaque-values -sil-verify-all %s -target %target-future-triple -o /dev/null
 
 // After specialization this cast is from Optional<any P & ~Copyable> to the
 // same type, which the cast optimizer folds into a move of the value. With

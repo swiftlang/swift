@@ -109,7 +109,7 @@ public:
 
   bool isDynamicSelfMetadata() const { return !Value; }
 
-  bool isExpr() const { return Value.dyn_cast<Expr *>(); }
+  bool isExpr() const { return dyn_cast_if_present<Expr *>(Value); }
 
   bool isPackElement() const;
   bool isOpaqueValue() const;
@@ -124,9 +124,9 @@ public:
     return CapturedValue(Value, getFlags() & flags, Loc);
   }
 
-  ValueDecl *getDecl() const { return Value.dyn_cast<ValueDecl *>(); }
+  ValueDecl *getDecl() const { return dyn_cast_if_present<ValueDecl *>(Value); }
 
-  Expr *getExpr() const { return Value.dyn_cast<Expr *>(); }
+  Expr *getExpr() const { return dyn_cast_if_present<Expr *>(Value); }
 
   OpaqueValueExpr *getOpaqueValue() const;
 

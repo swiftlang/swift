@@ -27,6 +27,7 @@
 namespace swift {
   class AbstractFunctionDecl;
   class ApplyExpr;
+  class ASTContext;
   class CallExpr;
   class ClosureExpr;
   enum ContextualTypePurpose : uint8_t;
@@ -52,8 +53,14 @@ namespace swift {
   /// Perform diagnostics on the top level code declaration.
   void performTopLevelDeclDiagnostics(TopLevelCodeDecl *TLCD);
 
-  /// Diagnose a declaration whose type exposes an unusable foreign type.
-  void diagnoseUnusableForeignTypesInDecl(const Decl *D);
+  /// Records \p D to be checked by \c diagnoseUnusableForeignTypes. Call when
+  /// \p D is type-checked.
+  void recordDeclForUnusableForeignTypeCheck(const Decl *D);
+
+  /// Diagnoses the recorded declarations and expressions whose types expose
+  /// unusable foreign types. Call once a file is type-checked, not nested in
+  /// a request that infers declaration types.
+  void diagnoseUnusableForeignTypes(ASTContext &ctx);
 
   /// Emit a fix-it to set the access of \p VD to \p desiredAccess.
   ///

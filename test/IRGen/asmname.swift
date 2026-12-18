@@ -105,6 +105,59 @@ public var api_ABIAttrVarEffects: Int { get async throws { fatalError() } }
 // CHECK: define{{( dllexport)?}}{{( protected)?}} swifttailcc void @"$s7asmname21abi_ABIAttrVarEffectsSivg"
 // CHECK: define internal swifttailcc void @"$s7asmname21abi_ABIAttrVarEffectsSivgTY0_"
 
+public struct ABIAttrAccessors {
+  var storage: Int = 0
+
+  @abi(subscript(abi_modify i: Int) -> Int)
+  public subscript(api_modify i: Int) -> Int {
+    get { 0 }
+    _modify { yield &storage }
+  }
+  // CHECK: define{{( dllexport)?}}{{( protected)?}} swiftcc {{.*}} @"$s7asmname16ABIAttrAccessorsV10abi_modifyS2i_tcig"
+  // CHECK: define{{( dllexport)?}}{{( protected)?}} swiftcc {{.*}} @"$s7asmname16ABIAttrAccessorsV10abi_modifyS2i_tciM"
+
+  @abi(var abi_nonmutatingModify: Int)
+  public var api_nonmutatingModify: Int {
+    get { 0 }
+    nonmutating _modify { var x = 0; yield &x }
+  }
+  // CHECK: define{{( dllexport)?}}{{( protected)?}} swiftcc {{.*}} @"$s7asmname16ABIAttrAccessorsV21abi_nonmutatingModifySivM"
+
+  @abi(var abi_read: Int)
+  public var api_read: Int {
+    _read { yield storage }
+    _modify { yield &storage }
+  }
+  // CHECK: define{{( dllexport)?}}{{( protected)?}} swiftcc {{.*}} @"$s7asmname16ABIAttrAccessorsV8abi_readSivr"
+  // CHECK: define{{( dllexport)?}}{{( protected)?}} swiftcc {{.*}} @"$s7asmname16ABIAttrAccessorsV8abi_readSivM"
+  // CHECK: define{{( dllexport)?}}{{( protected)?}} swiftcc {{.*}} @"$s7asmname16ABIAttrAccessorsV8abi_readSivg"
+
+  @abi(var abi_address: Int)
+  public var api_address: Int {
+    unsafeAddress { fatalError() }
+    unsafeMutableAddress { fatalError() }
+  }
+  // CHECK: define{{( dllexport)?}}{{( protected)?}} swiftcc ptr @"$s7asmname16ABIAttrAccessorsV11abi_addressSivlu"
+  // CHECK: define{{( dllexport)?}}{{( protected)?}} swiftcc ptr @"$s7asmname16ABIAttrAccessorsV11abi_addressSivau"
+  // CHECK: define{{( dllexport)?}}{{( protected)?}} swiftcc {{.*}} @"$s7asmname16ABIAttrAccessorsV11abi_addressSivg"
+
+  @abi(var abi_didSet: Int)
+  public var api_didSet: Int = 0 {
+    didSet {}
+  }
+  // CHECK: define internal swiftcc void @"$s7asmname16ABIAttrAccessorsV10abi_didSetSivW"
+  // CHECK: define{{( dllexport)?}}{{( protected)?}} swiftcc void @"$s7asmname16ABIAttrAccessorsV10abi_didSetSivs"
+}
+
+public class ABIAttrAccessorsClass {
+  @abi(var abi_modify: Int)
+  public var api_modify: Int {
+    get { 0 }
+    _modify { var x = 0; yield &x }
+  }
+  // CHECK: define{{( dllexport)?}}{{( protected)?}} swiftcc {{.*}} @"$s7asmname21ABIAttrAccessorsClassC10abi_modifySivM"
+}
+
 extension X {
 // CHECK: define{{( dllexport)?}}{{( protected)?}} swiftcc { i64, i8 } @"$s7asmname1XO8abi_blahACs5Int64V_tcfC"
   @abi(init(abi_blah: Int64))

@@ -22,6 +22,7 @@
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTPrinter.h"
 #include "swift/AST/AvailabilityRestriction.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/ExistentialLayout.h"
 #include "swift/AST/ForeignErrorConvention.h"
@@ -404,14 +405,23 @@ static bool isParamListRepresentableInLanguage(const AbstractFunctionDecl *AFD,
     if (param->getTypeInContext()->hasError())
       return false;
 
+    // A `Ref` of a `MutableCell<T>` or `Cell<T>` spells a reference or
+    // `__single` pointer to `T` of the declaration that the function
+    // implements.
+    Type paramType = param->getTypeInContext();
+    bool isConst;
+    if (language == ForeignLanguage::Cxx ||
+        (language == ForeignLanguage::C && AFD->isObjCImplementation()))
+      if (Type referent = importer::getCellReferent(paramType, isConst))
+        paramType = referent;
+
     if (param->hasAttachedPropertyWrapper()) {
       if (param->getPropertyWrapperBackingPropertyType()->isRepresentableIn(
           language,
           const_cast<AbstractFunctionDecl *>(AFD)))
         continue;
-    } else if (param->getTypeInContext()->isRepresentableIn(
-          language,
-          const_cast<AbstractFunctionDecl *>(AFD))) {
+    } else if (paramType->isRepresentableIn(
+                   language, const_cast<AbstractFunctionDecl *>(AFD))) {
       // Warn about Unicode.Scalar parameters in C/Objective-C-bound decl,
       // which is exposed as 'char32_t' and can hold invalid Unicode values.
       if (param->getTypeInContext()->getCanonicalType()->isUnicodeScalar()) {
@@ -737,10 +747,9 @@ bool swift::isRepresentableInLanguage(
     const AbstractFunctionDecl *AFD, ObjCReason Reason,
     std::optional<ForeignAsyncConvention> &asyncConvention,
     std::optional<ForeignErrorConvention> &errorConvention) {
-  auto abiRole = ABIRoleInfo(AFD);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return isRepresentableInLanguage(abiRole.getCounterpart(), Reason,
-                                     asyncConvention, errorConvention);
+  if (auto *api = ABIRoleInfo(AFD).getAPICounterpart())
+    return isRepresentableInLanguage(api, Reason, asyncConvention,
+                                     errorConvention);
 
   // Clear out the async and error conventions. They will be added later if
   // needed.
@@ -1278,9 +1287,8 @@ bool swift::isRepresentableInObjC(const VarDecl *VD, ObjCReason Reason) {
   if (VD->isInvalid())
     return false;
 
-  auto abiRole = ABIRoleInfo(VD);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return isRepresentableInObjC(abiRole.getCounterpart(), Reason);
+  if (auto *api = ABIRoleInfo(VD).getAPICounterpart())
+    return isRepresentableInObjC(api, Reason);
 
   Type T = VD->getDeclContext()->mapTypeIntoEnvironment(VD->getInterfaceType());
   if (auto *RST = T->getAs<ReferenceStorageType>()) {
@@ -1340,9 +1348,8 @@ bool swift::isRepresentableInObjC(const VarDecl *VD, ObjCReason Reason) {
 
 bool swift::isRepresentableInObjC(const SubscriptDecl *SD, ObjCReason Reason) {
   // If you change this function, you must add or modify a test in PrintAsClang.
-  auto abiRole = ABIRoleInfo(SD);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return isRepresentableInObjC(abiRole.getCounterpart(), Reason);
+  if (auto *api = ABIRoleInfo(SD).getAPICounterpart())
+    return isRepresentableInObjC(api, Reason);
 
   ASTContext &ctx = SD->getASTContext();
   DiagnosticStateRAII diagState(ctx.Diags);
@@ -1971,9 +1978,8 @@ bool IsObjCRequest::evaluate(Evaluator &evaluator, ValueDecl *VD) const {
   DiagnosticStateRAII diagState(VD->getASTContext().Diags);
 
   // ABI-only decls inherit objc-ness from their API.
-  auto abiRole = ABIRoleInfo(VD);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return abiRole.getCounterpart()->isObjC();
+  if (auto *api = ABIRoleInfo(VD).getAPICounterpart())
+    return api->isObjC();
 
   // Access notes may add attributes that affect this calculus.
   TypeChecker::applyAccessNote(VD);
@@ -3333,6 +3339,35 @@ void TypeChecker::checkObjCImplementation(Decl *D) {
                     evaluator::SideEffect());
 }
 
+void TypeChecker::inferCxxImplementationAddressability(
+    AbstractFunctionDecl *fn) {
+  if (!fn->getAttrs().hasAttribute<CxxDeclAttr>())
+    return;
+  const auto *interface =
+      dyn_cast_or_null<AbstractFunctionDecl>(fn->getImplementedObjCDecl());
+  if (!interface)
+    return;
+  auto &ctx = fn->getASTContext();
+  // A virtual method of a foreign reference type imports as a thunk.
+  if (const auto *thunk = dyn_cast<FuncDecl>(interface))
+    if (const auto *original =
+            ctx.getClangModuleLoader()->getOriginalForVirtualThunk(thunk))
+      interface = original;
+
+  if (interface->getAttrs().hasAttribute<AddressableSelfAttr>() &&
+      !fn->getAttrs().hasAttribute<AddressableSelfAttr>()) {
+    fn->addAttribute(new (ctx) AddressableSelfAttr(/*implicit=*/true));
+    if (auto *self = fn->getImplicitSelfDecl())
+      self->setAddressable();
+  }
+
+  auto *params = fn->getParameters();
+  const auto *interfaceParams = interface->getParameters();
+  for (unsigned i : range(std::min(params->size(), interfaceParams->size())))
+    if (interfaceParams->get(i)->isAddressable())
+      params->get(i)->setAddressable();
+}
+
 static std::optional<Located<StaticSpellingKind>>
 getLocatedStaticSpelling(ValueDecl *VD) {
   using Ret = std::optional<Located<StaticSpellingKind>>;
@@ -3720,17 +3755,6 @@ private:
                                  LanguageMode::future);
 
     restriction->emitNoteForDecl(ext);
-  }
-
-  /// Is this member hidden because it doesn't match the visible C array
-  /// projection (e.g. it's a legacy projection and we're in modern mode)?
-  static bool isHiddenCArrayProjection(const ValueDecl *VD) {
-    auto *attr = VD->getAttrs().getAttribute<CArrayProjectionAttr>();
-    if (!attr)
-      return false;
-
-    auto *clangLoader = VD->getASTContext().getClangModuleLoader();
-    return clangLoader->getVisibleCArrayProjection() != attr->getProjection();
   }
 
   void addRequirement(Decl *D) {
@@ -4244,6 +4268,46 @@ private:
     return restoreCxxOperatorResult(decl, type);
   }
 
+  /// Whether \p param, at \p index of an implementation of \p req, is a cell.
+  static bool isCellParameter(const ValueDecl *req, const ParamDecl *param,
+                              unsigned index) {
+    const auto *clangFD = dyn_cast_or_null<clang::FunctionDecl>(
+        getCxxInterface(req)->getClangDecl());
+    return clangFD && index < clangFD->getNumParams() &&
+           importer::getCellParameterProjection(
+               param->getInterfaceType(),
+               clangFD->getParamDecl(index)->getType());
+  }
+
+  /// Returns \p type, the member type of an implementation of \p req, with
+  /// each cell parameter replaced by the imported type of the parameter it
+  /// spells.
+  static Type projectCellParameters(const ValueDecl *req, Type type) {
+    const auto *clangFD = dyn_cast_or_null<clang::FunctionDecl>(
+        getCxxInterface(req)->getClangDecl());
+    auto *fnTy = type->getAs<FunctionType>();
+    if (!clangFD || !fnTy)
+      return type;
+    SmallVector<AnyFunctionType::Param, 4> params(fnTy->getParams());
+    bool changed = false;
+    for (auto [index, param] : llvm::enumerate(params)) {
+      if (index >= clangFD->getNumParams())
+        break;
+      Type projected = importer::getCellParameterProjection(
+          param.getOldType(), clangFD->getParamDecl(index)->getType());
+      if (!projected)
+        continue;
+      param = param.withType(projected->getInOutObjectType())
+                  .withFlags(param.getParameterFlags().withInOut(
+                      projected->is<InOutType>()));
+      changed = true;
+    }
+    if (!changed)
+      return type;
+    return FunctionType::get(params, fnTy->getYields(), fnTy->getResult(),
+                             fnTy->getExtInfo());
+  }
+
   /// Describes an availability mismatch between a requirement and a candidate
   /// that implements it.
   struct AvailabilityMismatch {
@@ -4347,8 +4411,8 @@ private:
     if (cand->getKind() != req->getKind())
       return MatchOutcome::WrongDeclKind;
 
-    auto matchTypesOutcome =
-        matchTypes(getMemberType(req), getMemberType(cand), cand);
+    Type candTy = projectCellParameters(req, getMemberType(cand));
+    auto matchTypesOutcome = matchTypes(getMemberType(req), candTy, cand);
     if (matchTypesOutcome == MatchOutcome::WrongType)
       return MatchOutcome::WrongType;
 
@@ -4366,8 +4430,12 @@ private:
       if (reqAFD->getForeignErrorConvention() !=
           candAFD->getForeignErrorConvention())
         return MatchOutcome::WrongForeignErrorConvention;
-      for (auto [reqParam, candParam] :
-           llvm::zip(*reqAFD->getParameters(), *candAFD->getParameters())) {
+      for (auto [index, params] : llvm::enumerate(llvm::zip(
+               *reqAFD->getParameters(), *candAFD->getParameters()))) {
+        auto [reqParam, candParam] = params;
+        // A cell is passed as a `Ref`, by value.
+        if (isCellParameter(req, candParam, index))
+          continue;
         // In case the ObjC owership is unowned and the swift is owned, the ObjC
         // thunk will make the necessary adjustment.
         if (reqParam->getValueOwnership() != candParam->getValueOwnership() &&
@@ -4498,6 +4566,11 @@ private:
       auto ownership = param->getValueOwnership();
       clang::QualType clangType = clangFD->getParamDecl(i)->getType();
 
+      // A cell is passed as a `Ref`, by value.
+      if (importer::getCellParameterProjection(param->getInterfaceType(),
+                                               clangType))
+        continue;
+
       // A `const T &` parameter is borrowed for the call, so the implementation
       // must spell it `borrowing`.
       if (clangType->isLValueReferenceType() &&
@@ -4531,13 +4604,36 @@ private:
     }
 
     // An lvalue reference parameter is implemented by an `inout` or a
-    // `borrowing` parameter. C++ callers may pass aliasing references, which
-    // such parameters let the optimizer assume away, so the implementation
-    // must be marked `@unsafe`. A reference to a foreign reference type is
-    // exempt: the parameter carries the object, not the reference.
+    // `borrowing` parameter, and the `this` of a method of a C++ value type
+    // by `self`. The optimizer assumes nothing else accesses them during the
+    // call, but C++ code may, e.g. through an aliasing reference or from a
+    // callback, so the implementation must be marked `@unsafe`. Two spellings
+    // are exempt: a foreign reference type, where the parameter or `self` is
+    // the object itself, and a `Ref` of a cell, which carries no such
+    // assumption.
     if (cand->getExplicitSafety() != ExplicitSafety::Unsafe) {
-      auto *loader = cand->getASTContext().getClangModuleLoader();
       bool diagnosed = false;
+      auto diagnoseMissingUnsafe = [&] {
+        if (diagnosed)
+          return;
+        diagnose(cand, diag::cxx_references_require_unsafe, cand, cxxName)
+            .fixItInsert(cand->getAttributeInsertionLoc(/*forModifier=*/false),
+                         "@unsafe ");
+        diagnosed = true;
+      };
+
+      const auto *method = dyn_cast<clang::CXXMethodDecl>(clangFD);
+      if (method && method->isInstance() &&
+          !isa<clang::CXXConstructorDecl>(method) && cand->isInstanceMember() &&
+          !cand->getDeclContext()
+               ->getSelfInterfaceType()
+               ->isForeignReferenceType()) {
+        diagnoseMissingUnsafe();
+        const auto *fn = dyn_cast<FuncDecl>(cand);
+        diagnose(cand, diag::cxx_self_aliasing, fn && fn->isMutating());
+      }
+
+      auto *loader = cand->getASTContext().getClangModuleLoader();
       for (unsigned i = 0, n = clangFD->getNumParams(); i != n; ++i) {
         const auto *clangParam = clangFD->getParamDecl(i);
         const auto *refType =
@@ -4548,14 +4644,11 @@ private:
         if (refType->getPointeeType()->isRecordType() &&
             param->getInterfaceType()->isForeignReferenceType())
           continue;
+        if (importer::getCellParameterProjection(param->getInterfaceType(),
+                                                 clangParam->getType()))
+          continue;
 
-        if (!diagnosed) {
-          diagnose(cand, diag::cxx_references_require_unsafe, cand, cxxName)
-              .fixItInsert(
-                  cand->getAttributeInsertionLoc(/*forModifier=*/false),
-                  "@unsafe ");
-          diagnosed = true;
-        }
+        diagnoseMissingUnsafe();
         diagnose(param, diag::cxx_reference_param_aliasing, param,
                  param->isInOut());
         diagnose(loader->importSourceLocation(clangParam->getLocation()),
@@ -4565,6 +4658,7 @@ private:
                 loader->importSourceLocation(clangParam->getBeginLoc()),
                 loader->importSourceLocation(clangParam->getEndLoc())));
       }
+
       if (diagnosed)
         return true;
     }
@@ -4655,6 +4749,47 @@ private:
     return true;
   }
 
+  /// Reject a `@c`, `@_cdecl` or `@objc` implementation of a function with
+  /// C++ language linkage, which only `@cxx` can implement. Returns true if an
+  /// error was diagnosed.
+  bool diagnoseCxxFunctionWithoutCxxAttr(ValueDecl *req, ValueDecl *cand) {
+    const auto *clangFD =
+        dyn_cast_or_null<clang::FunctionDecl>(req->getClangDecl());
+    if (!clangFD ||
+        clangFD->getLanguageLinkage() != clang::CXXLanguageLinkage ||
+        cand->getAttrs().hasAttribute<CxxDeclAttr>(/*AllowInvalid=*/true))
+      return false;
+
+    // In an extension of a C++ type or namespace the attribute itself is
+    // already an error.
+    if (!cand->getDeclContext()->isModuleScopeContext())
+      return false;
+
+    const DeclAttribute *langAttr =
+        cand->getAttrs().getAttribute<CDeclAttr>(/*AllowInvalid=*/true);
+    if (!langAttr)
+      langAttr = cand->getAttrs().getAttribute<ObjCAttr>(/*AllowInvalid=*/true);
+    if (!langAttr)
+      return false;
+
+    StringRef cxxName = req->getCDeclName();
+    {
+      auto diag = diagnose(cand, diag::cxx_func_requires_cxx_attr, cand,
+                           langAttr, cxxName);
+      // `@_cdecl` names the function with a string literal, which `@cxx`
+      // does not take.
+      bool isUnderscored =
+          isa<CDeclAttr>(langAttr) && cast<CDeclAttr>(langAttr)->Underscored;
+      if (cand->getASTContext().LangOpts.hasFeature(
+              Feature::CxxImplementation) &&
+          !isUnderscored && !langAttr->isImplicit() &&
+          langAttr->getLocation().isValid())
+        diag.fixItReplace(SourceRange(langAttr->getLocation()), "cxx");
+    }
+    diagnose(req, diag::cxx_func_cxx_linkage_here, cxxName, langAttr);
+    return true;
+  }
+
   void diagnoseOutcome(MatchOutcome outcome, ValueDecl *req, ValueDecl *cand,
                        ObjCSelector explicitObjCName) {
     // If the candidate was invalid, we've already diagnosed the likely cause of
@@ -4663,6 +4798,11 @@ private:
       hasDiagnosed = true;
       return;
     }
+
+    // Whether the signatures match does not matter for a function the
+    // attribute cannot implement.
+    if (diagnoseCxxFunctionWithoutCxxAttr(req, cand))
+      return;
 
     // `@c @implementation` originals intentionally have a different
     // signature from the C header declaration (safe Swift types vs. unsafe C

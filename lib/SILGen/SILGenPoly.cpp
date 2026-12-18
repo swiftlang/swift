@@ -2475,8 +2475,17 @@ private:
   /// Given an element of an inner pack that we're emitting into,
   /// return a fake ParamInfo for it.
   ParamInfo getInnerPackElementSlot(SILType elementTy) {
-    auto convention =
-      getScalarConventionForPackConvention(getInnerPackConvention());
+    return getPackElementSlot(elementTy, getInnerPackConvention());
+  }
+
+  ParamInfo getPackElementSlot(SILType elementTy,
+                               ParameterConvention packConvention) {
+    auto convention = getScalarConventionForPackConvention(packConvention);
+    // Pack elements are always passed by address.
+    // FIXME: Drop this once packs are opaque values.
+    if (!SGF.silConv.useLoweredAddresses())
+      return ParamInfo(IndirectSlot(SGF.emitTemporaryAllocation(Loc, elementTy)),
+                       convention);
     return ParamInfo(IndirectSlot(elementTy), convention);
   }
 
@@ -2795,8 +2804,8 @@ ManagedValue TranslateArguments::expandPackInnerParam(
     if (!outerParam.isOrigPackExpansion()) {
       // Fake up a lowered parameter as if we could pass just this
       // component.
-      ParamInfo innerComponentParam(IndirectSlot(innerComponentTy),
-        getScalarConventionForPackConvention(innerPackParam.getConvention()));
+      ParamInfo innerComponentParam =
+          getPackElementSlot(innerComponentTy, innerPackParam.getConvention());
 
       ManagedValue innerArg = expandSingleInnerIndirect(innerOrigPatternType,
                                                         innerSubstType,
@@ -2893,8 +2902,8 @@ ManagedValue TranslateArguments::expandPackInnerParam(
 
       // Otherwise, claim the next pack component and process it.
       } else {
-        ParamInfo innerComponentParam(IndirectSlot(innerComponentTy),
-          getScalarConventionForPackConvention(innerPackParam.getConvention()));
+        ParamInfo innerComponentParam =
+            getPackElementSlot(innerComponentTy, innerPackParam.getConvention());
 
         ManagedValue outer = outerParam.projectPackComponent(SGF, Loc);
         ManagedValue inner =
@@ -4874,8 +4883,8 @@ void ResultPlanner::planExpandedIntoDirect(AbstractionPattern innerOrigType,
   // use the indirect path for the tuple and then add a load operation,
   // because we can't do pack loops on scalar tuples in SIL.
   if (innerSubstType->containsPackExpansionType()) {
-    auto temporary =
-      SGF.emitTemporaryAllocation(Loc, outerTupleTy.getObjectType());
+    auto temporary = SGF.emitTemporaryAllocation(
+        Loc, SGF.F.mapTypeIntoEnvironment(outerTupleTy.getObjectType()));
     expandInnerTupleOuterIndirect(innerOrigType, innerSubstType,
                                   outerOrigType, outerSubstType,
                                   ManagedValue::forLValue(temporary));
@@ -5704,17 +5713,15 @@ static void buildThunkBody(SILGenFunction &SGF, SILLocation loc,
       // If we're converting between @isolated(any) types, the isolation
       // value we captured for the output will be what we dug out of the
       // input function.
-      ManagedValue inputErasedIsolation;
       if (outputErasedIsolation) {
-        inputErasedIsolation = outputErasedIsolation;
+        SGF.B.createHopToExecutor(loc, outputErasedIsolation.getValue(),
+                                  /*mandatory*/false);
 
       // Otherwise, if we're statically erasing `@isolated(any)`, we'll need
       // to dig the input isolation out.
       } else {
-        inputErasedIsolation = SGF.emitLoadErasedIsolation(loc, fnValue);
+        (void)SGF.emitHopToErasedIsolation(loc, fnValue);
       }
-      SGF.B.createHopToExecutor(loc, inputErasedIsolation.getValue(),
-                                /*mandatory*/false);
       break;
     }
   }
@@ -6350,11 +6357,12 @@ ManagedValue SILGenFunction::getThunkedAutoDiffLinearMap(
   }
 
   // Create the thunk.
+  auto thunkKind = reorderSelf ? IsThunk : IsReabstractionThunk;
   auto loc = F.getLocation();
   SILGenFunctionBuilder fb(SGM);
   auto *thunk = fb.getOrCreateSharedFunction(
     loc, name, thunkDeclType, F.getActorIsolation(), IsBare, IsTransparent, IsSerialized,
-      ProfileCounter(), IsReabstractionThunk, IsNotDynamic, IsNotDistributed,
+      ProfileCounter(), thunkKind, IsNotDynamic, IsNotDistributed,
       IsNotRuntimeAccessible);
 
   // Partially-apply the thunk to `linearMap` and return the thunked value.

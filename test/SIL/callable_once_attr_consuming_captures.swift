@@ -3,25 +3,23 @@
 // RUN: -enable-experimental-feature OnceFunctions \
 // RUN: -verify
 
-// RUN: %if swift_feature_NoncopyableCasting %{ %target-swift-frontend %s -enable-experimental-feature NoncopyableCasting \
+// RUN: %target-swift-frontend %s \
 // RUN:     -emit-sil -verify \
 // RUN:     -verify-additional-prefix casting- \
 // RUN:     -target %target-future-triple \
 // RUN:     -enable-experimental-feature OnceFunctions \
-// RUN:     -D NONCOPYABLE_CASTING \
-// RUN: %}
+// RUN:     -D NONCOPYABLE_CASTING
 
 // RUN: %target-swift-emit-silgen -module-name test %s \
 // RUN:     -enable-experimental-feature OnceFunctions 2>/dev/null \
 // RUN:   | %FileCheck %s --check-prefix=SILGEN
 
-// RUN: %if swift_feature_NoncopyableCasting %{ %target-swift-emit-silgen -enable-experimental-feature NoncopyableCasting \
+// RUN: %target-swift-emit-silgen \
 // RUN:     -module-name test %s \
 // RUN:     -target %target-future-triple \
 // RUN:     -enable-experimental-feature OnceFunctions \
 // RUN:     -D NONCOPYABLE_CASTING 2>/dev/null \
-// RUN:   | %FileCheck %s --check-prefixes=SILGEN,SILGEN-CASTING \
-// RUN: %}
+// RUN:   | %FileCheck %s --check-prefixes=SILGEN,SILGEN-CASTING
 
 // REQUIRES: swift_feature_OnceFunctions
 

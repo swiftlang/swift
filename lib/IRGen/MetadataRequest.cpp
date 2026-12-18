@@ -678,7 +678,10 @@ static MetadataResponse emitNominalMetadataRef(IRGenFunction &IGF,
       assert(hasKnownSwiftMetadata(IGF.IGM, c) ||
              (IGF.IGM.isEmbeddedWithExistentials() &&
               c->isForeignReferenceType()));
-      metadata = emitIdempotentClassMetadataInitialization(IGF, metadata);
+      // The metadata of a Swift subclass of a C++ foreign reference type is not
+      // a class object.
+      if (!c->getForeignReferenceSuperclassOrSelf())
+        metadata = emitIdempotentClassMetadataInitialization(IGF, metadata);
     }
     auto response = MetadataResponse::forComplete(metadata);
     IGF.setScopedLocalTypeMetadata(theType, response);

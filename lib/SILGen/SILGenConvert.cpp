@@ -49,6 +49,12 @@ SILGenFunction::emitInjectOptional(SILLocation loc,
   // TODO: honor +0 contexts?
   if (optTL.isLoadableOrOpaque(F)) {
     ManagedValue objectResult = generator(SGFContext());
+    // With opaque values, an address-only payload is an object. Aggregating a
+    // borrowed one would forward it with guaranteed ownership, which is not
+    // allowed for address-only values (see "Forwarding Address-Only Values" in
+    // docs/SIL/Ownership.md), so the new enum must own a copy.
+    if (objectResult.getType().isAddressOnly(F))
+      objectResult = objectResult.ensurePlusOne(*this, loc);
     return B.createEnum(loc, objectResult, someDecl, optTy);
   }
 
@@ -719,11 +725,28 @@ ManagedValue SILGenFunction::emitExistentialErasure(
                                                   conformances[0]);
 
       ManagedValue concreteValue = F(SGFContext());
+      ManagedValue embeddedNSErrorArg = concreteValue.copy(*this, loc);
+      auto getEmbeddedNSErrorTy =
+          getConstantInfo(getTypeExpansionContext(),
+                          SILDeclRef(getEmbeddedNSErrorFn))
+              .SILFnType->substGenericArgs(SGM.M,
+                                           getEmbeddedNSErrorSubstitutions,
+                                           getTypeExpansionContext());
+      SILFunctionConventions getEmbeddedNSErrorConv(
+          getEmbeddedNSErrorTy,
+          SILAddressConventions::forFunction(getFunction()));
+      auto param = getEmbeddedNSErrorConv.getParameters()[0];
+      if (embeddedNSErrorArg.getType().isObject() &&
+          getEmbeddedNSErrorConv.isSILIndirect(param)) {
+        auto tmp = emitTemporaryAllocation(loc, embeddedNSErrorArg.getType());
+        embeddedNSErrorArg.forwardInto(*this, loc, tmp);
+        embeddedNSErrorArg = emitManagedBufferWithCleanup(tmp);
+      }
       ManagedValue potentialNSError =
         emitApplyOfLibraryIntrinsic(loc,
                                     getEmbeddedNSErrorFn,
                                     getEmbeddedNSErrorSubstitutions,
-                                    { concreteValue.copy(*this, loc) },
+                                    { embeddedNSErrorArg },
                                     SGFContext())
           .getAsSingleValue(*this, loc);
 

@@ -1,12 +1,12 @@
-// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated %clang-importer-sdk -verify-ignore-unknown -enable-experimental-feature ModernImportedCArraysOnly
+// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated %clang-importer-sdk -verify-ignore-unknown -enable-experimental-feature ImportInlineArraysOnly
 
-// REQUIRES: swift_feature_ModernImportedCArraysOnly
+// REQUIRES: swift_feature_ImportInlineArraysOnly
 // REQUIRES: VENDOR=apple
 
 import ctypes
 
 // Check that we attach `@available` attributes to modern projections as needed.
-// We can only tell by using experimental feature `ModernImportedCArraysOnly`,
+// We can only tell by using experimental feature `ImportInlineArraysOnly`,
 // since the normal one disables itself when the target is too low.
 
 func testStructWithAllHugeArrayFieldsWithoutAvailability(

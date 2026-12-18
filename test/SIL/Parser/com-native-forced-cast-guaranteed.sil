@@ -16,7 +16,7 @@ public class NativeTarget {}
 // CHECK: Non directly forwarding instructions can not forward guaranteed
 sil [ossa] @invalid_borrow : $@convention(thin) (@guaranteed any ISource) -> @owned NativeTarget {
 bb0(%source : @guaranteed $any ISource):
-  %target = unconditional_checked_cast %source : $any ISource to NativeTarget, forwarding: @guaranteed
+  %target = unconditional_checked_cast any ISource in %source : $any ISource to NativeTarget, forwarding: @guaranteed
   %copy = copy_value %target : $NativeTarget
   return %copy : $NativeTarget
 }

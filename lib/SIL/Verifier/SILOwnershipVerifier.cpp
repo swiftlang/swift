@@ -20,6 +20,7 @@
 #include "swift/AST/Module.h"
 #include "swift/AST/SemanticAttrs.h"
 #include "swift/AST/Types.h"
+#include "swift/SIL/ApplySite.h"
 #include "swift/SIL/BasicBlockUtils.h"
 #include "swift/SIL/DynamicCasts.h"
 #include "swift/SIL/OwnershipUtils.h"
@@ -117,7 +118,8 @@ private:
       SILFunctionArgument *arg, ArrayRef<Operand *> regularUsers,
       ArrayRef<Operand *> extendLifetimeUses);
   bool
-  checkYieldWithoutLifetimeEndingUses(MultipleValueInstructionResult *yield,
+  checkYieldWithoutLifetimeEndingUses(SILValue yield,
+                                      CoroutineApplySite coroutine,
                                       ArrayRef<Operand *> regularUsers,
                                       ArrayRef<Operand *> extendLifetimeUses);
   bool checkDeadEnds(SILBasicBlock *block, ArrayRef<Operand *> regularUsers,
@@ -607,8 +609,8 @@ bool SILValueOwnershipChecker::checkFunctionArgWithoutLifetimeEndingUses(
 }
 
 bool SILValueOwnershipChecker::checkYieldWithoutLifetimeEndingUses(
-    MultipleValueInstructionResult *yield, ArrayRef<Operand *> regularUses,
-    ArrayRef<Operand *> extendLifetimeUses) {
+    SILValue yield, CoroutineApplySite coroutine,
+    ArrayRef<Operand *> regularUses, ArrayRef<Operand *> extendLifetimeUses) {
   switch (yield->getOwnershipKind()) {
   case OwnershipKind::Any:
     llvm_unreachable("value with any ownership kind?!");
@@ -616,7 +618,7 @@ bool SILValueOwnershipChecker::checkYieldWithoutLifetimeEndingUses(
   case OwnershipKind::None:
     return true;
   case OwnershipKind::Owned:
-    if (checkDeadEnds(yield->getParent()->getParent(), regularUses,
+    if (checkDeadEnds(yield->getParentBlock(), regularUses,
                       extendLifetimeUses)) {
       return true;
     }
@@ -637,7 +639,7 @@ bool SILValueOwnershipChecker::checkYieldWithoutLifetimeEndingUses(
   // If we have a guaranteed value, make sure that all uses are before our
   // end_yield.
   SmallVector<Operand *, 4> coroutineEndUses;
-  for (auto *use : yield->getParent<BeginApplyInst>()->getEndApplyUses()) {
+  for (auto *use : coroutine.getEndApplyUses()) {
     coroutineEndUses.push_back(use);
   }
 
@@ -670,8 +672,12 @@ bool SILValueOwnershipChecker::checkValueWithoutLifetimeEndingUses(
     }
   }
 
-  if (auto *yield = isaResultOf<BeginApplyInst>(value)) {
-    return checkYieldWithoutLifetimeEndingUses(yield, regularUses,
+  auto coroutine = CoroutineApplySite::forYieldedValue(value);
+  if (!coroutine) {
+    coroutine = CoroutineApplySite::forToken(value);
+  }
+  if (coroutine) {
+    return checkYieldWithoutLifetimeEndingUses(value, coroutine, regularUses,
                                                extendLifetimeUses);
   }
 

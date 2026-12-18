@@ -1320,13 +1320,13 @@ public:
       return;
 
     if (!Ctx.hasScopeID(DS)) {
-      printDebugScope(DS->Parent.dyn_cast<const SILDebugScope *>(), SM);
+      printDebugScope(dyn_cast<const SILDebugScope *>(DS->Parent), SM);
       printDebugScope(DS->InlinedCallSite, SM);
       unsigned ID = Ctx.assignScopeID(DS);
       *this << "sil_scope " << ID << " { ";
       printDebugLocRef(DS->Loc, SM, false);
       *this << " parent ";
-      if (auto *F = DS->Parent.dyn_cast<SILFunction *>())
+      if (auto *F = dyn_cast<SILFunction *>(DS->Parent))
         *this << "@" << F->getName() << " : $" << F->getLoweredFunctionType();
       else {
         auto *PS = cast<const SILDebugScope *>(DS->Parent);
@@ -1858,6 +1858,18 @@ public:
       *this << " !error_count(" << AI->getErrorBBCount().getValue() << ")";
   }
 
+  void visitTryBeginApplyInst(TryBeginApplyInst *AI) {
+    visitApplyInstBase(AI);
+    *this << ", normal " << Ctx.getID(AI->getNormalBB());
+    *this << ", error " << Ctx.getID(AI->getErrorBB());
+    if (AI->getNormalBBCount()) {
+      *this << " !normal_count(" << AI->getNormalBBCount().getValue() << ")";
+    }
+    if (AI->getErrorBBCount()) {
+      *this << " !error_count(" << AI->getErrorBBCount().getValue() << ")";
+    }
+  }
+
   void visitPartialApplyInst(PartialApplyInst *CI) {
     auto fnType = CI->getFunctionType();
     switch (fnType->getCalleeConvention()) {
@@ -2347,6 +2359,7 @@ public:
 
   void visitUnconditionalCheckedCastInst(UnconditionalCheckedCastInst *CI) {
     printCheckedCastInstOptions(CI->getCheckedCastOptions());
+    *this << CI->getSourceFormalType() << " in ";
     *this << getIDAndType(CI->getOperand()) << " to " << CI->getTargetFormalType();
     printForwardingOwnershipKind(CI, CI->getOperand());
   }
@@ -3014,6 +3027,9 @@ public:
       break;
     case DiagnoseKind::MissingSuperInit:
       *this << "[missing_super_init] ";
+      break;
+    case DiagnoseKind::PartiallyInitializedDeinit:
+      *this << "[partially_initialized_deinit] ";
       break;
     }
     *this << getIDAndType(I->getOperand());
@@ -5051,11 +5067,10 @@ void SILDebugScope::print(SourceManager &SM, llvm::raw_ostream &OS,
   OS << "\n";
   OS.indent(Indent + 2);
   OS << " parent: ";
-  if (auto *P = Parent.dyn_cast<const SILDebugScope *>()) {
+  if (auto *P = dyn_cast_if_present<const SILDebugScope *>(Parent)) {
     P->print(SM, OS, Indent + 2);
     OS.indent(Indent + 2);
-  }
-  else if (auto *F = Parent.dyn_cast<SILFunction *>())
+  } else if (auto *F = dyn_cast_if_present<SILFunction *>(Parent))
     OS << "@" << F->getName();
   else
     OS << "nullptr";

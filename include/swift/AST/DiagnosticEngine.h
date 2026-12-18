@@ -626,8 +626,46 @@ namespace swift {
                                          ArrayRef<DiagnosticArgument> Args);
   };
 
-  using WarningGroupBehaviorMap =
-      llvm::MapVector<swift::DiagGroupID, WarningGroupBehaviorRule>;
+  /// An insertion-ordered mapping from `DiagGroupID` identifiers to
+  /// `WarningGroupRule<ValueType>` values.
+  template <typename ValueType>
+  class WarningGroupMap {
+    llvm::MapVector<swift::DiagGroupID, WarningGroupRule<ValueType>> map;
+
+  public:
+    /// Set the value for a group, replacing any existing rule.
+    void set(DiagGroupID groupID, ValueType value) {
+      map.insert_or_assign(groupID, WarningGroupRule<ValueType>(value, groupID));
+    }
+
+    /// Whether a rule exists for the given group.
+    bool contains(DiagGroupID groupID) const { return map.contains(groupID); }
+
+    /// The value configured for the given group, if any.
+    std::optional<ValueType> getValue(DiagGroupID groupID) const {
+      auto it = map.find(groupID);
+      if (it == map.end())
+        return std::nullopt;
+      return it->second.getValue();
+    }
+
+    /// The number of rules in the map.
+    size_t size() const { return map.size(); }
+
+    /// Pointers to all rules, in insertion order.
+    std::vector<const WarningGroupRule<ValueType> *> getRuleRefArray() const {
+      std::vector<const WarningGroupRule<ValueType> *> ruleRefArray;
+      ruleRefArray.reserve(map.size());
+      for (const auto &rule : map)
+        ruleRefArray.push_back(&rule.second);
+      return ruleRefArray;
+    }
+
+    void swap(WarningGroupMap &other) { std::swap(map, other.map); }
+  };
+
+  using WarningGroupBehaviorMap = WarningGroupMap<WarningGroupBehavior>;
+  using WarningGroupAuditMap = WarningGroupMap<bool>;
 
   /// Class to track, map, and remap diagnostic severity and fatality
   ///
@@ -661,6 +699,12 @@ namespace swift {
     /// contains a matching `DiagGroupID`, this significantly simplifies bridging
     /// values of this map to Swift clients.
     WarningGroupBehaviorMap warningGroupBehaviorMap;
+
+    /// A mapping from `DiagGroupID` identifiers to rules indicating whether
+    /// the respective diagnostic groups are being audited. Unlike behaviors,
+    /// auditing can only be controlled from the command line (`-Waudit`),
+    /// not by `@diagnose` annotations.
+    WarningGroupAuditMap warningGroupAuditMap;
 
     /// For compiler-internal purposes only, track which diagnostics should
     /// be ignored completely. For example, this is used by LLDB to
@@ -722,13 +766,12 @@ namespace swift {
     /// Configure the command-line warning group handling
     /// rules (`-Werrr`,`-Wwarning`,`-warnings-as-errors`)
     void setWarningGroupControlRules(
-        const llvm::SmallVector<WarningGroupBehaviorRule, 4> &rules);
+        ArrayRef<WarningGroupBehaviorRule> rules);
 
     /// Add an individual command-line warning group behavior
     void addWarningGroupControl(const DiagGroupID &groupID,
                                 WarningGroupBehavior behavior) {
-      warningGroupBehaviorMap.insert_or_assign(
-          groupID, WarningGroupBehaviorRule(behavior, groupID));
+      warningGroupBehaviorMap.set(groupID, behavior);
     }
 
     const WarningGroupBehaviorMap&
@@ -736,13 +779,24 @@ namespace swift {
       return warningGroupBehaviorMap;
     }
 
+    /// Configure the command-line warning group audit rules (`-Waudit`).
+    /// Rules are applied in order; the last rule affecting a group wins.
+    void setWarningGroupAuditRules(
+        ArrayRef<WarningGroupAuditRule> rules);
+
+    /// Enable or disable auditing for an individual warning group.
+    void addWarningGroupAudit(const DiagGroupID &groupID, bool audited) {
+      warningGroupAuditMap.set(groupID, audited);
+    }
+
+    /// Whether the given warning group is being audited.
+    bool isWarningGroupAudited(DiagGroupID groupID) const {
+      return warningGroupAuditMap.getValue(groupID).value_or(false);
+    }
+
     const std::vector<const WarningGroupBehaviorRule*>
     getWarningGroupBehaviorControlRefArray() const {
-      std::vector<const WarningGroupBehaviorRule*> ruleRefArray;
-      ruleRefArray.reserve(warningGroupBehaviorMap.size());
-      for (const auto &rule: warningGroupBehaviorMap)
-        ruleRefArray.push_back(&rule.second);
-      return ruleRefArray;
+      return warningGroupBehaviorMap.getRuleRefArray();
     }
 
     void resetHadAnyError() {
@@ -767,13 +821,24 @@ namespace swift {
       std::swap(suppressWarnings, other.suppressWarnings);
       std::swap(suppressNotes, other.suppressNotes);
       std::swap(suppressRemarks, other.suppressRemarks);
-      std::swap(warningGroupBehaviorMap, other.warningGroupBehaviorMap);
+      warningGroupBehaviorMap.swap(other.warningGroupBehaviorMap);
+      warningGroupAuditMap.swap(other.warningGroupAuditMap);
       std::swap(fatalErrorOccurred, other.fatalErrorOccurred);
       std::swap(anyErrorOccurred, other.anyErrorOccurred);
       std::swap(previousBehavior, other.previousBehavior);
+      std::swap(assertOnGroupIDs, other.assertOnGroupIDs);
+      std::swap(compilerIgnoredDiagnostics, other.compilerIgnoredDiagnostics);
     }
 
   private:
+    /// Apply `rules` in order, invoking `apply(groupInfo, rule)` for every
+    /// group each rule affects: the group and its subgroups for a rule that
+    /// targets a group, or all groups for a rule that has no group.
+    template <typename ValueType, typename ApplyFn>
+    static void setWarningGroupRules(
+        ArrayRef<WarningGroupRule<ValueType>> rules,
+        ApplyFn apply);
+
     // Make the state movable only
     DiagnosticState(const DiagnosticState &) = delete;
     const DiagnosticState &operator=(const DiagnosticState &) = delete;
@@ -998,13 +1063,26 @@ namespace swift {
     /// In case the vector contains rules affecting the same diagnostic ID
     /// the last rule wins.
     void setWarningGroupControlRules(
-        const llvm::SmallVector<WarningGroupBehaviorRule, 4> &rules) {
+        ArrayRef<WarningGroupBehaviorRule> rules) {
       state.setWarningGroupControlRules(rules);
     }
 
     const WarningGroupBehaviorMap&
     getWarningGroupBehaviorControlMap() const {
       return state.getWarningGroupBehaviorControlMap();
+    }
+
+    /// Apply rules specifying which warning groups are audited
+    /// (`-Waudit <group>`). Rules are applied in order; the last rule
+    /// affecting a group wins.
+    void setWarningGroupAuditRules(
+        ArrayRef<WarningGroupAuditRule> rules) {
+      state.setWarningGroupAuditRules(rules);
+    }
+
+    /// Whether the given warning group is being audited.
+    bool isWarningGroupAudited(DiagGroupID groupID) const {
+      return state.isWarningGroupAudited(groupID);
     }
 
     const std::vector<const WarningGroupBehaviorRule*>

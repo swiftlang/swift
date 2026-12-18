@@ -52,7 +52,7 @@ public func _arrayForceCast<SourceElement, TargetElement>(
   return source.map { $0 as! TargetElement }
 }
 
-@_alwaysEmitIntoClient
+@export(implementation)
 public func _arrayWitnessCast<SourceElement, TargetElement>(
   _ source: Array<SourceElement>,
   _ witness: (SourceElement) -> TargetElement

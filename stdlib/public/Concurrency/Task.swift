@@ -140,7 +140,9 @@ import Swift
 /// ```
 @available(SwiftStdlib 5.1, *)
 @frozen
-public struct Task<Success: Sendable, Failure: Error>: Sendable {
+public struct Task<Success: Sendable, Failure: Error>: @unchecked Sendable {
+  // _task is a reference to the runtime's task object, which synchronizes its own state. So,
+  // sharing it across isolations is safe, even though Builtin.NativeObject is not Sendable.
   @usableFromInline
   @available(SwiftStdlib 5.1, *)
   internal let _task: Builtin.NativeObject
@@ -1133,12 +1135,7 @@ public struct UnsafeCurrentTask {
   @available(StdlibDeploymentTarget 6.5, *)
   @export(implementation)
   public var cancellationReason: CancellationError.Reason? {
-    // Packed encoding: bit 0 is the isCancelled flag; bits 1..3 carry the
-    // `CancellationError.Reason` raw value. One runtime call returns both.
-    let packed = unsafe _taskGetIsCancelledWithReason(_rawTask)
-    guard packed & 1 != 0 else { return nil }
-    let raw = UInt8(truncatingIfNeeded: packed >> 1)
-    return CancellationError.Reason(_rawValue: raw) ?? .unspecified
+    .init(_cancellationStatus: unsafe _taskGetIsCancelledWithReason(_rawTask))
   }
 
   /// Checks if this task is executing in a scope with a task cancellation shield activated by the
@@ -1536,8 +1533,7 @@ internal func _runTaskForBridgedAsyncMethod(@_inheritActorContext _ body: __owne
 /// Uses Task.immediate for reduced scheduling overhead.
 /// Use of this bridging mode is opt-in via `-enable-upcoming-feature ObjCAsyncBridgeImmediateTask`
 @available(SwiftStdlib 6.2, *)
-@_alwaysEmitIntoClient
-@usableFromInline
+@export(implementation)
 internal func _runTaskImmediateForBridgedAsyncMethod(@_inheritActorContext _ body: __owned @Sendable @escaping () async -> Void) {
   Task.immediate(operation: body)
 }

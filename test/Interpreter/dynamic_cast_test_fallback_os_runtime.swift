@@ -18,13 +18,12 @@
 // deployment targets rather than reaching this path. Both halves have to hold
 // for back deployment to be sound; this file covers the half that runs.
 
-// RUN: %target-swift-frontend -emit-ir %s -enable-experimental-feature NoncopyableCasting | %FileCheck %s --check-prefix=IR
-// RUN: %target-run-simple-swift(-enable-experimental-feature NoncopyableCasting) | %FileCheck %s
-// RUN: %target-run-simple-swift(-O -enable-experimental-feature NoncopyableCasting) | %FileCheck %s
+// RUN: %target-swift-frontend -emit-ir %s | %FileCheck %s --check-prefix=IR
+// RUN: %target-run-simple-swift | %FileCheck %s
+// RUN: %target-run-simple-swift(-O) | %FileCheck %s
 
 // REQUIRES: executable_test
 // REQUIRES: use_os_stdlib
-// REQUIRES: swift_feature_NoncopyableCasting
 
 // If this ever starts calling the dedicated entry point, the test has stopped
 // covering what it is for: an OS runtime does not have that symbol, so the

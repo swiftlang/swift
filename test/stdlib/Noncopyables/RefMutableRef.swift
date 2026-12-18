@@ -4,7 +4,6 @@
 // REQUIRES: executable_test
 // REQUIRES: synchronization
 // REQUIRES: swift_feature_Lifetimes
-// XFAIL: swift_test_mode_optimize_none_with_opaque_values
 
 import Builtin
 import Synchronization
@@ -52,7 +51,7 @@ extension Optional where Wrapped: ~Copyable {
   @_lifetime(&self)
   mutating func insert(_ new: consuming Wrapped) -> MutableRef<Wrapped> {
     self = .some(new)
-    return mutate()._consumingUnsafelyUnwrap()
+    return mutate().unsafelyUnwrapped
   }
 }
 

@@ -26,19 +26,19 @@
 using namespace swift;
 
 SourceRange ASTNode::getSourceRange() const {
-  if (const auto *E = this->dyn_cast<Expr*>())
+  if (const auto *E = llvm::dyn_cast<Expr *>(*this))
     return E->getSourceRange();
-  if (const auto *S = this->dyn_cast<Stmt*>())
+  if (const auto *S = llvm::dyn_cast<Stmt *>(*this))
     return S->getSourceRange();
-  if (const auto *D = this->dyn_cast<Decl*>())
+  if (const auto *D = llvm::dyn_cast<Decl *>(*this))
     return D->getSourceRange();
-  if (const auto *P = this->dyn_cast<Pattern*>())
+  if (const auto *P = llvm::dyn_cast<Pattern *>(*this))
     return P->getSourceRange();
-  if (const auto *T = this->dyn_cast<TypeRepr *>())
+  if (const auto *T = llvm::dyn_cast<TypeRepr *>(*this))
     return T->getSourceRange();
-  if (const auto *C = this->dyn_cast<StmtConditionElement *>())
+  if (const auto *C = llvm::dyn_cast<StmtConditionElement *>(*this))
     return C->getSourceRange();
-  if (const auto *I = this->dyn_cast<CaseLabelItem *>()) {
+  if (const auto *I = llvm::dyn_cast<CaseLabelItem *>(*this)) {
     return I->getSourceRange();
   }
   assert(!isNull() && "Null ASTNode doesn't have a source range");
@@ -56,12 +56,12 @@ SourceLoc ASTNode::getEndLoc() const {
 }
 
 DeclContext *ASTNode::getAsDeclContext() const {
-  if (auto *E = this->dyn_cast<Expr*>()) {
+  if (auto *E = dyn_cast_if_present<Expr *>(*this)) {
     if (isa<AbstractClosureExpr>(E))
       return static_cast<AbstractClosureExpr*>(E);
   } else if (isa<Stmt *>(*this)) {
     return nullptr;
-  } else if (auto *D = this->dyn_cast<Decl *>()) {
+  } else if (auto *D = dyn_cast_if_present<Decl *>(*this)) {
     if (isa<DeclContext>(D))
       return cast<DeclContext>(D);
   } else if (getOpaqueValue())
@@ -70,13 +70,13 @@ DeclContext *ASTNode::getAsDeclContext() const {
 }
 
 bool ASTNode::isImplicit() const {
-  if (const auto *E = this->dyn_cast<Expr*>())
+  if (const auto *E = llvm::dyn_cast<Expr *>(*this))
     return E->isImplicit();
-  if (const auto *S = this->dyn_cast<Stmt*>())
+  if (const auto *S = llvm::dyn_cast<Stmt *>(*this))
     return S->isImplicit();
-  if (const auto *D = this->dyn_cast<Decl*>())
+  if (const auto *D = llvm::dyn_cast<Decl *>(*this))
     return D->isImplicit();
-  if (const auto *P = this->dyn_cast<Pattern*>())
+  if (const auto *P = llvm::dyn_cast<Pattern *>(*this))
     return P->isImplicit();
   if (isa<TypeRepr *>(*this))
     return false;
@@ -88,19 +88,19 @@ bool ASTNode::isImplicit() const {
 }
 
 void ASTNode::walk(ASTWalker &Walker) {
-  if (auto *E = this->dyn_cast<Expr*>())
+  if (auto *E = llvm::dyn_cast<Expr *>(*this))
     E->walk(Walker);
-  else if (auto *S = this->dyn_cast<Stmt*>())
+  else if (auto *S = llvm::dyn_cast<Stmt *>(*this))
     S->walk(Walker);
-  else if (auto *D = this->dyn_cast<Decl*>())
+  else if (auto *D = llvm::dyn_cast<Decl *>(*this))
     D->walk(Walker);
-  else if (auto *P = this->dyn_cast<Pattern*>())
+  else if (auto *P = llvm::dyn_cast<Pattern *>(*this))
     P->walk(Walker);
-  else if (auto *T = this->dyn_cast<TypeRepr*>())
+  else if (auto *T = llvm::dyn_cast<TypeRepr *>(*this))
     T->walk(Walker);
-  else if (auto *C = this->dyn_cast<StmtConditionElement *>())
+  else if (auto *C = llvm::dyn_cast<StmtConditionElement *>(*this))
     C->walk(Walker);
-  else if (auto *I = this->dyn_cast<CaseLabelItem *>()) {
+  else if (auto *I = llvm::dyn_cast<CaseLabelItem *>(*this)) {
     if (auto *P = I->getPattern())
       P->walk(Walker);
 
@@ -113,15 +113,15 @@ void ASTNode::walk(ASTWalker &Walker) {
 void ASTNode::dump(raw_ostream &OS, unsigned Indent) const {
   if (isNull())
     OS << "(null)";
-  else if (auto S = dyn_cast<Stmt*>())
+  else if (auto S = llvm::dyn_cast<Stmt *>(*this))
     S->dump(OS, /*context=*/nullptr, Indent);
-  else if (auto E = dyn_cast<Expr*>())
+  else if (auto E = llvm::dyn_cast<Expr *>(*this))
     E->dump(OS, Indent);
-  else if (auto D = dyn_cast<Decl*>())
+  else if (auto D = llvm::dyn_cast<Decl *>(*this))
     D->dump(OS, Indent);
-  else if (auto P = dyn_cast<Pattern*>())
+  else if (auto P = llvm::dyn_cast<Pattern *>(*this))
     P->dump(OS, Indent);
-  else if (auto T = dyn_cast<TypeRepr*>())
+  else if (auto T = llvm::dyn_cast<TypeRepr *>(*this))
     T->print(OS);
   else if (isa<StmtConditionElement *>(*this))
     OS.indent(Indent) << "(statement condition)";

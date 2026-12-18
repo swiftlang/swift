@@ -219,6 +219,13 @@ swift::ClangUSRGenerationRequest::evaluate(Evaluator &evaluator,
   }
 
   if (auto *AFD = dyn_cast<AbstractFunctionDecl>(D)) {
+    // Give a Safe Foreign Function Implementation (SafeFFImpl) a Swift USR,
+    // rather than applying the rules below. It's a Swift function with a Swift
+    // signature. The C function is implemented by the peer that
+    // `_AddSafeFFImplPeer` generates, which gets its USR from the rules below.
+    if (AFD->isSafeFFImpl())
+      return std::nullopt;
+
     // An '@implementation' function shares the USR of the C-family function it
     // implements.
     if (AFD->isObjCImplementation()) {

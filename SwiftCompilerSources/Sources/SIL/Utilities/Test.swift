@@ -159,7 +159,11 @@ public func registerTests() {
     forwardingDefUseTest,
     forwardingUseDefTest,
     rangeTest,
-    addressableTest
+    addressableTest,
+    addressDefUseWalkerTest,
+    addressUseDefWalkerTest,
+    valueDefUseWalkerTest,
+    valueUseDefWalkerTest
   )
 
   registerTestThunk(testThunk)

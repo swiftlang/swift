@@ -718,6 +718,12 @@ void checkDeclCircularity(NominalTypeDecl *decl);
 /// \param D The declaration to check.
 void checkObjCImplementation(Decl *D);
 
+/// The importer makes lvalue reference parameters and the `self` of C++
+/// methods addressable, so that Swift callers pass the C++ object itself.
+/// Mark those of \p fn the same way if it is a `@cxx @implementation`, so
+/// that its body sees the referent rather than a copy.
+void inferCxxImplementationAddressability(AbstractFunctionDecl *fn);
+
 /// Type check whether the given switch statement exhaustively covers
 /// its domain.
 ///
@@ -1149,6 +1155,14 @@ void checkDistributedActor(SourceFile *SF, NominalTypeDecl *decl);
 /// Returns `true` if there was an error.
 bool checkDistributedFunc(FuncDecl *func);
 
+/// Diagnose a 'distributed' function or computed property that is not
+/// isolated to its distributed actor, e.g. because it is isolated to a global
+/// actor or inferred to be 'nonisolated'. An explicit
+/// '@concurrent distributed func' is allowed.
+///
+/// Returns `true` if there was an error.
+bool checkDistributedMemberIsolation(ValueDecl *decl);
+
 /// If `LangOptions::DebugForbidTypecheckPrefixes` is set and the given decl
 /// name starts with any of those prefixes, an llvm fatal error is triggered.
 /// This is for testing purposes.
@@ -1313,6 +1327,10 @@ bool diagnoseInvalidFunctionType(FunctionType *fnTy, SourceLoc loc,
                                  std::optional<FunctionTypeRepr *> repr,
                                  DeclContext *dc,
                                  std::optional<TypeResolutionStage> stage);
+
+/// Emits diagnostics if '_AnyReference' is spelled without the experimental
+/// feature 'AnyReference' enabled. Returns true if a diagnostic was emitted.
+bool diagnoseExperimentalAnyReference(SourceLoc loc, const DeclContext *dc);
 } // namespace TypeChecker
 
 /// Returns the protocol requirement kind of the given declaration.

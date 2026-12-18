@@ -44,6 +44,40 @@ ConformanceCache::lookupConformance(Type type, ProtocolDecl *protocol) {
   return conformance;
 }
 
+std::optional<ProtocolConformanceRef>
+ConformanceCache::checkConformanceWithoutContext(Type type, ProtocolDecl *proto) {
+  auto conformance = lookupConformance(type, proto);
+  if (conformance.isInvalid()) {
+    return ProtocolConformanceRef::forInvalid();
+  }
+
+  auto condReqs = conformance.getConditionalRequirements();
+  if (condReqs.empty())
+    return conformance;
+
+  std::optional<CheckRequirementsResult> reqResult;
+
+  auto cachedCondReqs = CondReqChecks.find(conformance);
+  if (cachedCondReqs == CondReqChecks.end()) {
+    reqResult = checkRequirementsWithoutContext(condReqs);
+    CondReqChecks.insert(std::make_pair(conformance, reqResult));
+  } else {
+    reqResult = cachedCondReqs->second;
+  }
+
+  if (!reqResult.has_value())
+    return std::nullopt;
+
+  switch (*reqResult) {
+  case CheckRequirementsResult::Success:
+    return conformance;
+
+  case CheckRequirementsResult::RequirementFailure:
+  case CheckRequirementsResult::SubstitutionFailure:
+    return ProtocolConformanceRef::forInvalid();
+  }
+}
+
 /// If we have:
 ///
 /// T conv $T0

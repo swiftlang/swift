@@ -1157,7 +1157,7 @@ fillSymbolInfo(CursorSymbolInfo &Symbol, const DeclInfo &DInfo,
       [&](llvm::PointerUnion<const ValueDecl *, const clang::NamedDecl *> D) {
         // Could have junk in from previous failing USR print
         Buffer.clear();
-        if (auto VD = D.dyn_cast<const ValueDecl *>()) {
+        if (auto VD = dyn_cast<const ValueDecl *>(D)) {
           if (SwiftLangSupport::printUSR(VD, OS))
             return;
         } else {
@@ -2243,9 +2243,7 @@ void SwiftLangSupport::getCursorInfo(
     };
 
     performWithParamsToCompletionLikeOperation(
-        InputBuffer.get(), Offset,
-        /*InsertCodeCompletionToken=*/false, Args, fileSystem,
-        CancellationToken,
+        InputBuffer.get(), Offset, Args, fileSystem, CancellationToken,
         [&](CancellableResult<CompletionLikeOperationParams> ParmsResult) {
           ParmsResult.mapAsync<CursorInfoResults>(
               [&](auto &Params, auto DeliverTransformed) {

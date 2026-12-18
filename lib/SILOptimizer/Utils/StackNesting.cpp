@@ -761,6 +761,16 @@ StackNesting::Changes StackNesting::fixNesting(SILFunction *F) {
   // with an empty stack because so does the function.
   runInDominanceOrder(*F, State(), [&](SILBasicBlock *B, State &state) {
 
+    // A try_begin_apply's allocation becomes live on entry to its normal
+    // block.
+    if (auto *predBB = B->getSinglePredecessorBlock()) {
+      if (auto *tbai = dyn_cast<TryBeginApplyInst>(predBB->getTerminator())) {
+        if (tbai->getNormalBB() == B) {
+          state.allocations.emplace_back(tbai);
+        }
+      }
+    }
+
     // We can't use a foreach loop because we sometimes remove the
     // current instruction or add instructions (that we don't want to
     // visit) after it. Advancing the iterator immediately within the
@@ -779,8 +789,10 @@ StackNesting::Changes StackNesting::fixNesting(SILFunction *F) {
       // In the formal presentation, the state change is
       //   state = STATE_PUSH(state, alloc)
       if (auto alloc = I->getStackAllocation()) {
-        // Only handle nested stack allocations.
-        if (I->isStackAllocationNested() == StackAllocationIsNested)
+        // Only handle nested stack allocations. A try_begin_apply's
+        // allocation is pushed on entry to its normal block.
+        if (I->isStackAllocationNested() == StackAllocationIsNested &&
+            !isa<TryBeginApplyInst>(I))
           state.allocations.emplace_back(I);
         continue;
       }

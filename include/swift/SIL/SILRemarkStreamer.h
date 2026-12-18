@@ -42,8 +42,10 @@ private:
   /// If owned by LLVM, this will be non-null.
   llvm::LLVMContext *context;
 
-  /// The remark output stream used to record SIL remarks to a file.
-  std::unique_ptr<llvm::raw_fd_ostream> remarkStream;
+  /// The streams of the records of the other LLVM modules in multi-threaded
+  /// WMO (see SILOptions::AuxOptRecordFiles), which IRGen writes the remarks
+  /// of those modules to.
+  std::vector<llvm::raw_ostream *> auxStreams;
 
   // Source manager for resolving source locations.
   const ASTContext &ctx;
@@ -55,11 +57,24 @@ private:
   toLLVMRemark(const OptRemark::Remark<RemarkT> &remark) const;
 
   SILRemarkStreamer(std::unique_ptr<llvm::remarks::RemarkStreamer> &&streamer,
-                    std::unique_ptr<llvm::raw_fd_ostream> &&stream,
+                    ArrayRef<llvm::raw_ostream *> auxStreams,
                     const ASTContext &Ctx);
 
 public:
-  static std::unique_ptr<SILRemarkStreamer> create(SILModule &silModule);
+  /// Creates a streamer that writes the optimization record of \p silModule to
+  /// \p stream.
+  ///
+  /// The caller owns \p stream and \p auxStreams, and must keep them open
+  /// until the remarks are finalized, at the end of code generation.
+  static std::unique_ptr<SILRemarkStreamer>
+  create(SILModule &silModule, llvm::raw_ostream &stream,
+         ArrayRef<llvm::raw_ostream *> auxStreams);
+
+  /// Returns the path of the optimization record \p filename to store in the
+  /// remarks section of the object file, or none if the object file must not
+  /// refer to the record.
+  static std::optional<std::string>
+  getRemarksSectionFilename(StringRef filename, const ASTContext &Ctx);
 
   ~SILRemarkStreamer();
 
@@ -74,8 +89,12 @@ public:
   /// \c llvm::remarks::RemarkStreamer with the given \c LLVMContext.
   void intoLLVMContext(llvm::LLVMContext &Ctx) &;
 
-  std::unique_ptr<llvm::raw_fd_ostream> releaseStream() {
-    return std::move(remarkStream);
+  /// Whether the underlying streamer was handed to an LLVMContext.
+  bool isInLLVMContext() const { return owner == Owner::LLVM; }
+
+  /// The stream of the record SILOptions::AuxOptRecordFiles[index], if any.
+  llvm::raw_ostream *getAuxStream(unsigned index) const {
+    return index < auxStreams.size() ? auxStreams[index] : nullptr;
   }
 
 public:

@@ -67,7 +67,6 @@ split_embedded_sources(
     NORMAL CommandLine.swift
   EMBEDDED Comparable.swift
   EMBEDDED CompilerProtocols.swift
-  EMBEDDED ConstCell.swift
   EMBEDDED ContiguousArray.swift
   EMBEDDED ContiguousArrayBuffer.swift
   EMBEDDED ContiguouslyStored.swift
@@ -126,6 +125,7 @@ split_embedded_sources(
   EMBEDDED Mirror.swift
     NORMAL Mirrors.swift
   EMBEDDED Misc.swift
+  EMBEDDED MutableCell.swift
   EMBEDDED MutableCollection.swift
   EMBEDDED MutableRef.swift
   EMBEDDED NFC.swift
@@ -384,6 +384,7 @@ list(APPEND swift_stdlib_compile_flags "-enable-experimental-feature" "BorrowAnd
 list(APPEND swift_stdlib_compile_flags "-enable-experimental-feature" "BorrowInout")
 list(APPEND swift_stdlib_compile_flags "-enable-experimental-feature" "RawLayout")
 list(APPEND swift_stdlib_compile_flags "-enable-experimental-feature" "BackDeployFrozenValueTypes")
+list(APPEND swift_stdlib_compile_flags "-enable-experimental-feature" "AnyReference")
 list(APPEND swift_stdlib_compile_flags "-strict-memory-safety")
 
 # For `@DebugDescription`. `SWIFT_HOST_PLUGINS_DIR` is computed once in

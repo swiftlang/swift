@@ -149,10 +149,10 @@ public:
   /// substitutions needed to use the witness from the witness thunk signature
   /// (if any).
   ConcreteDeclRef getDeclRef() const {
-    if (auto stored = storage.dyn_cast<StoredWitness *>())
+    if (auto stored = dyn_cast_if_present<StoredWitness *>(storage))
       return stored->declRef;
 
-    return storage.dyn_cast<ValueDecl *>();
+    return dyn_cast_if_present<ValueDecl *>(storage);
   }
 
   /// Retrieve the witness declaration.
@@ -169,7 +169,7 @@ public:
 
   /// Retrieve the witness thunk generic signature.
   GenericSignature getWitnessThunkSignature() const {
-    if (auto *storedWitness = storage.dyn_cast<StoredWitness *>())
+    if (auto *storedWitness = dyn_cast_if_present<StoredWitness *>(storage))
       return storedWitness->witnessThunkSig;
     return nullptr;
   }
@@ -177,20 +177,20 @@ public:
   /// Retrieve the substitution map that maps the interface types of the
   /// requirement to the interface types of the witness thunk signature.
   SubstitutionMap getRequirementToWitnessThunkSubs() const {
-    if (auto *storedWitness = storage.dyn_cast<StoredWitness *>())
+    if (auto *storedWitness = dyn_cast_if_present<StoredWitness *>(storage))
       return storedWitness->reqToWitnessThunkSigSubs;
     return {};
   }
 
   /// Retrieve the derivative generic signature.
   GenericSignature getDerivativeGenericSignature() const {
-    if (auto *storedWitness = storage.dyn_cast<StoredWitness *>())
+    if (auto *storedWitness = dyn_cast_if_present<StoredWitness *>(storage))
       return storedWitness->derivativeGenSig;
     return GenericSignature();
   }
 
   std::optional<ActorIsolation> getEnterIsolation() const {
-    if (auto *storedWitness = storage.dyn_cast<StoredWitness *>())
+    if (auto *storedWitness = dyn_cast_if_present<StoredWitness *>(storage))
       return storedWitness->enterIsolation;
 
     return std::nullopt;

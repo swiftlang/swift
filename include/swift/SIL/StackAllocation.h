@@ -111,7 +111,7 @@ public:
   SILInstruction *getInstruction() const {
     if (kind != StackAllocationKind::CalleeAllocatedBeginApply)
       return cast<SingleValueInstruction>(value);
-    return cast<MultipleValueInstructionResult>(value)->getParent();
+    return value->getDefiningInstructionOrTerminator();
   }
 
   StackAllocationIsNested_t isNested() const {

@@ -436,9 +436,8 @@ SynthesizeLocalAvailableAttrsRequest::evaluate(Evaluator &evaluator,
 SemanticAvailableAttributes
 Decl::getSemanticAvailableAttrs(bool includeInactive) const {
   // A decl in an @abi gets its availability from the decl it's attached to.
-  auto abiRole = ABIRoleInfo(this);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return abiRole.getCounterpart()->getSemanticAvailableAttrs(includeInactive);
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->getSemanticAvailableAttrs(includeInactive);
 
   // Apply file defaults for availability attributes.
   const_cast<Decl *>(this)->applyFileDefaults();

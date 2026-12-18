@@ -30,6 +30,7 @@
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTMangler.h"
 #include "swift/AST/Builtins.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/CanTypeVisitor.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Decl.h"
@@ -1212,12 +1213,8 @@ SILValue SILGenFunction::emitTemporaryAllocation(SILLocation loc, SILType ty,
       DbgVar = SILDebugVariable(VD->isLet(), 0);
   auto *alloc =
       B.createAllocStack(loc, ty, DbgVar, dynamic, isLexical, isFromVarDecl,
-                         DoesNotUseMoveableValueDebugInfo
-#ifndef NDEBUG
-                         ,
-                         !generateDebugInfo
-#endif
-      );
+                         DoesNotUseMoveableValueDebugInfo,
+                         /*skipVarDeclAssert=*/!generateDebugInfo);
   enterDeallocStackCleanup(alloc);
   return alloc;
 }
@@ -8277,9 +8274,9 @@ RValue RValueEmitter::visitMacroExpansionExpr(MacroExpansionExpr *E,
   else if (auto *MED = E->getSubstituteDecl()) {
     Mangle::ASTMangler mangler(MED->getASTContext());
     MED->forEachExpandedNode([&](ASTNode node) {
-      if (auto *expr = node.dyn_cast<Expr *>())
+      if (auto *expr = dyn_cast<Expr *>(node))
         visit(expr, C);
-      else if (auto *stmt = node.dyn_cast<Stmt *>())
+      else if (auto *stmt = dyn_cast<Stmt *>(node))
         SGF.emitStmt(stmt);
       else
         SGF.visit(cast<Decl *>(node));

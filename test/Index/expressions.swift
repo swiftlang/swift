@@ -75,3 +75,17 @@ class Container {
         _ = Self.NestedType(value: 1)
     }
 }
+
+// CHECK: [[@LINE+1]]:6 | enum(internal)/Swift | CaughtError | [[CaughtError_USR:.*]] | Def
+enum CaughtError: Error {
+  case failed
+}
+
+// CHECK: [[@LINE+1]]:6 | function(internal)/Swift | catchesCaughtError() | [[catchesCaughtError_USR:.*]] | Def
+func catchesCaughtError() {
+  // CHECK: [[@LINE+2]]:13 | enum/Swift | CaughtError | [[CaughtError_USR]] | Ref,RelCont | rel: 1
+  // CHECK-NEXT: RelCont | function/Swift | catchesCaughtError() | [[catchesCaughtError_USR]]
+  do throws(CaughtError) {
+    throw .failed
+  } catch {}
+}

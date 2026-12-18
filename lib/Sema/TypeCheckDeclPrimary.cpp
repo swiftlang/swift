@@ -221,7 +221,7 @@ static void checkInheritanceClause(
   const ExtensionDecl *ext = nullptr;
   const TypeDecl *typeDecl = nullptr;
   const Decl *decl;
-  if ((ext = declUnion.dyn_cast<const ExtensionDecl *>())) {
+  if ((ext = dyn_cast<const ExtensionDecl *>(declUnion))) {
     decl = ext;
 
     // Protocol extensions can only have an inheritance clause
@@ -2420,7 +2420,7 @@ public:
     DeclVisitor<DeclChecker>::visit(decl);
 
     TypeChecker::checkExistentialTypes(decl);
-    diagnoseUnusableForeignTypesInDecl(decl);
+    recordDeclForUnusableForeignTypeCheck(decl);
 
     if (auto VD = dyn_cast<ValueDecl>(decl)) {
       TypeChecker::checkForForbiddenPrefix(Ctx, VD->getBaseName());
@@ -2869,10 +2869,13 @@ public:
     
     checkForEmptyOptionSet(VD);
 
-    // Now check all the accessors.
-    VD->visitEmittedAccessors([&](AccessorDecl *accessor) {
-      visit(accessor);
-    });
+    // Now check all the accessors. ABI-only storage has only implicit
+    // accessors, which are never emitted, so there is nothing to check.
+    if (ABIRoleInfo(VD).providesAPI()) {
+      VD->visitEmittedAccessors([&](AccessorDecl *accessor) {
+        visit(accessor);
+      });
+    }
 
     // If this var decl is a no implicit copy varDecl, error if its type is a
     // move only type. No implicit copy is redundant.
@@ -2951,6 +2954,7 @@ public:
       const auto *Pat = PBD->getPattern(i);
       Pat->forEachVariable([&](VarDecl *var) {
         this->visitBoundVariable(var);
+        TypeChecker::checkDistributedMemberIsolation(var);
 
         auto markVarAndPBDInvalid = [PBD, var] {
           PBD->setInvalid();
@@ -3279,10 +3283,13 @@ public:
       }
     }
 
-    // Now check all the accessors.
-    SD->visitEmittedAccessors([&](AccessorDecl *accessor) {
-      visit(accessor);
-    });
+    // Now check all the accessors. ABI-only storage has only implicit
+    // accessors, which are never emitted, so there is nothing to check.
+    if (ABIRoleInfo(SD).providesAPI()) {
+      SD->visitEmittedAccessors([&](AccessorDecl *accessor) {
+        visit(accessor);
+      });
+    }
   }
 
   void visitTypeAliasDecl(TypeAliasDecl *TAD) {
@@ -3960,6 +3967,42 @@ public:
     return func->getName().isCompoundName("swift_deletedAsyncMethodError", { });
   }
 
+  /// A getter whose result borrows a non-Escapable 'self' cannot be combined
+  /// with a setter: modifying the storage would store a borrow of 'self' back
+  /// into 'self'. Existing .swiftinterface files may contain this pattern, so
+  /// only diagnose source files.
+  void checkBorrowingGetterWithSetter(AccessorDecl *getter) {
+    auto *storage = getter->getStorage();
+    if (storage->getParsedAccessor(AccessorKind::Get) != getter)
+      return;
+
+    auto *SF = getter->getDeclContext()->getParentSourceFile();
+    if (!SF || SF->Kind == SourceFileKind::Interface)
+      return;
+
+    if (!storage->getParsedAccessor(AccessorKind::Set)
+        || storage->getParsedAccessor(AccessorKind::Modify))
+      return;
+
+    auto *dc = storage->getDeclContext();
+    if (!dc->isTypeContext())
+      return;
+
+    auto lifetimeDependencies = getter->getLifetimeDependencies();
+    if (!lifetimeDependencies)
+      return;
+
+    for (auto &lifetimeDependenceInfo : *lifetimeDependencies) {
+      if (!lifetimeDependenceInfo.hasScopeLifetimeParamIndices())
+        continue;
+
+      auto selfType = dc->mapTypeIntoEnvironment(dc->getSelfInterfaceType());
+      if (!selfType->isEscapable())
+        getter->diagnose(diag::lifetime_dependence_borrowing_getter_with_setter);
+      return;
+    }
+  }
+
   void visitFuncDecl(FuncDecl *FD) {
     // Force these requests in case they emit diagnostics.
     (void) FD->getInterfaceType();
@@ -3985,6 +4028,7 @@ public:
 
     TypeChecker::checkDeclAttributes(FD);
     TypeChecker::checkDistributedFunc(FD);
+    TypeChecker::checkDistributedMemberIsolation(FD);
     checkEmbeddedRestrictionsInSignature(FD);
 
     // Untyped throws might need to be diagnosed.
@@ -4034,6 +4078,9 @@ public:
     }
 
     checkExplicitAvailability(FD);
+
+    if (auto *accessor = dyn_cast<AccessorDecl>(FD))
+      checkBorrowingGetterWithSetter(accessor);
 
     // Skip this for accessors, since we should have diagnosed the
     // storage itself.
@@ -4101,6 +4148,7 @@ public:
     }
 
     TypeChecker::checkObjCImplementation(FD);
+    TypeChecker::inferCxxImplementationAddressability(FD);
   }
 
   void visitModuleDecl(ModuleDecl *) { }
@@ -4802,6 +4850,10 @@ void TypeChecker::checkYieldList(YieldList *yields, AbstractFunctionDecl *AFD) {
     ctx.Diags.diagnose(FD->getAsyncLoc(), diag::single_yield_async_unsupported,
                        FD->getAttrs().hasAttribute<ReasyncAttr>() ? "reasync"
                                                                   : "async");
+  }
+
+  if (FD->getSingleYieldType().getType()->is<TupleType>()) {
+    ctx.Diags.diagnose(yieldLoc, diag::single_yield_tuple_unsupported);
   }
 }
 

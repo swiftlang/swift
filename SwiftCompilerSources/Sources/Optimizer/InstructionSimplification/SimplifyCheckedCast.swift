@@ -69,7 +69,7 @@ extension UnconditionalCheckedCastInst : Simplifiable, SILCombineSimplifiable {
 
 private extension UnconditionalCheckedCastInst {
   // Replace
-  //     %1 = unconditional_checked_cast %0 : $@thick T.Type to any P.Type
+  //     %1 = unconditional_checked_cast T.Type in %0 : $@thick T.Type to any P.Type
   // with
   //     %1 = init_existential_metatype %0 : $@thick S.Type, $@thick any P.Type
   // if type T conforms to protocol P.

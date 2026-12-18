@@ -302,6 +302,9 @@ struct SILMoveOnlyWrappedTypeEliminatorVisitor
   bool visitBeginApplyInst(BeginApplyInst *bai) {
     return visitApplySite({bai});
   }
+  bool visitTryBeginApplyInst(TryBeginApplyInst *tbai) {
+    return visitApplySite({tbai});
+  }
   bool visitPartialApplyInst(PartialApplyInst *pai) {
     return visitApplySite({pai});
   }

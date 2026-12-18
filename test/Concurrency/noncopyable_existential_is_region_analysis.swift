@@ -1,7 +1,6 @@
-// RUN: %target-swift-frontend -emit-sil %s -swift-version 6 -target %target-future-triple -enable-experimental-feature NoncopyableCasting -o /dev/null
+// RUN: %target-swift-frontend -emit-sil %s -swift-version 6 -target %target-future-triple -o /dev/null
 
 // REQUIRES: concurrency
-// REQUIRES: swift_feature_NoncopyableCasting
 
 // RegionAnalysis reads the destination of a `checked_cast_addr_br` as operand 1.
 // A `test_only` cast has no destination, so its operand list is just the source

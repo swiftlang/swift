@@ -332,7 +332,7 @@ public:
   ClangImporter &operator=(const ClangImporter &) = delete;
   ClangImporter &operator=(ClangImporter &&) = delete;
 
-  ~ClangImporter();
+  ~ClangImporter() override;
 
   /// Create a new clang::DependencyCollector customized to
   /// ClangImporter's specific uses.
@@ -419,6 +419,15 @@ public:
   StructDecl *
   instantiateCXXClassTemplate(clang::ClassTemplateDecl *decl,
                       ArrayRef<clang::TemplateArgument> arguments) override;
+
+  /// Instantiate `__SwiftSubclassShim<Base, Size, Align>` which provides the
+  /// backing storage for a Swift class which subclasses the C++ foreign
+  /// reference type \p base and adds \p swiftFieldsSize bytes of stored
+  /// properties.
+  const clang::CXXRecordDecl *
+  instantiateForeignReferenceSubclassShim(const clang::CXXRecordDecl *base,
+                                          uint64_t swiftFieldsSize,
+                                          uint64_t swiftFieldsAlign);
 
   ConcreteDeclRef getCXXFunctionTemplateSpecialization(SubstitutionMap subst,
                                                        ValueDecl *decl,
@@ -841,11 +850,17 @@ public:
   ValueDecl *getForwardingSource(const ValueDecl *decl) override;
   ValueDecl *getCalledBaseCxxMethod(const ValueDecl *decl) override;
   bool isMemberSynthesizedPerType(const ValueDecl *decl) override;
+  void defineConstructorIfNeeded(const clang::CXXConstructorDecl *) override;
 
   std::pair<const clang::FunctionDecl *, const clang::FunctionDecl *>
   getForeignReferenceTypeOperations(const clang::RecordDecl *decl) override;
 
-  UnusableForeignType exposesUnusableForeignType(Type type) override;
+  void recordDeclForUnusableForeignTypeCheck(const Decl *D) override;
+
+  void recordExprForUnusableForeignTypeCheck(const Expr *E,
+                                             const DeclContext *DC) override;
+
+  void diagnoseUnusableForeignTypes() override;
 
   const clang::CXXMethodDecl *
   lookupCXXAssignmentOperator(const clang::CXXRecordDecl *decl, bool isMove);
@@ -947,6 +962,22 @@ classifyCxxReferenceParameter(clang::QualType type);
 /// Determine whether the given Clang record declaration has an attribute that
 /// makes it import as a reference types. Does not check its bases, if any.
 bool hasImportReferenceAttr(const clang::RecordDecl *decl);
+
+/// The declaration whose swift_attrs apply to \p decl. That is \p decl itself,
+/// except for a class template specialization that has not been instantiated
+/// yet: it carries none of the attributes of its template, so they are read
+/// from the template's pattern instead. This is only done when that pattern is
+/// known, i.e. when the template has no partial specializations; otherwise the
+/// pattern is only decided on instantiation, and \p decl is returned as is.
+///
+/// A partial specialization that only becomes visible after the answer was
+/// used (e.g. from a module imported later) is not accounted for.
+const clang::Decl *getSwiftAttrSource(const clang::Decl *decl);
+
+/// The swift_attrs that apply to \p decl; see getSwiftAttrSource.
+inline auto getSwiftAttrs(const clang::Decl *decl) {
+  return getSwiftAttrSource(decl)->specific_attrs<clang::SwiftAttrAttr>();
+}
 
 /// Whether any declaration of \p decl carries one of the given swift_attrs.
 /// Within a translation unit a swift_attr propagates to later redeclarations
@@ -1054,6 +1085,16 @@ StringRef getCxxOperatorName(clang::OverloadedOperatorKind op);
 /// The overloaded operator named \p name, e.g. "operator==", if any.
 std::optional<clang::OverloadedOperatorKind> getCxxOperatorKind(StringRef name);
 
+/// If \p type is a `Ref<MutableCell<T>>` or a `Ref<Cell<T>>`, or an optional
+/// one, returns `T` and sets \p isConst.
+Type getCellReferent(Type type, bool &isConst);
+
+/// If \p type, a parameter type of an `@implementation` function, spells the
+/// reference or `__single` pointer \p clangType as a `Ref` of a cell, returns
+/// the imported type of that parameter. An optional `Ref` spells a pointer
+/// that may be null.
+Type getCellParameterProjection(Type type, clang::QualType clangType);
+
 /// Enumerate and import all members of the C++ namespace represented by
 /// \p namespaceEnum, invoking \p emit once for each newly imported member.
 ///
@@ -1100,7 +1141,7 @@ matchSwiftAttr(const clang::Decl *decl,
   if (!decl)
     return std::nullopt;
 
-  for (const auto *swiftAttr : decl->specific_attrs<clang::SwiftAttrAttr>()) {
+  for (const auto *swiftAttr : getSwiftAttrs(decl)) {
     for (const auto &p : patterns) {
       if (swiftAttr->getAttribute() == p.first)
         return p.second;

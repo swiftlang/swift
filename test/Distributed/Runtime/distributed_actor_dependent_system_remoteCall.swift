@@ -15,9 +15,6 @@
 // UNSUPPORTED: use_os_stdlib
 // UNSUPPORTED: back_deployment_runtime
 
-// FIXME(distributed): Distributed actors currently have some issues on windows, isRemote always returns false. rdar://82593574
-// UNSUPPORTED: OS=windows-msvc
-
 // A distributed actor whose `ActorSystem` is a dependent member type of a
 // generic parameter (`Base.ActorSystem`) has no concrete invocation decoder at
 // compile time. Make sure the remote call machinery still works end to end:

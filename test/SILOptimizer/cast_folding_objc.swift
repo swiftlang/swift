@@ -78,7 +78,7 @@ public func castObjCToSwift<T>(_ t: T) -> Int {
 }
 
 // CHECK-LABEL: sil [noinline] {{.*}}@$s17cast_folding_objc37testFailingBridgedCastFromObjCtoSwiftySiSo8NSStringCF
-// CHECK:         unconditional_checked_cast %0 : $NSString to NSNumber
+// CHECK:         unconditional_checked_cast NSString in %0 : $NSString to NSNumber
 // CHECK:       } // end sil function '$s17cast_folding_objc37testFailingBridgedCastFromObjCtoSwiftySiSo8NSStringCF'
 @inline(never)
 public func testFailingBridgedCastFromObjCtoSwift(_ ns: NSString) -> Int {

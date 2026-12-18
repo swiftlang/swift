@@ -101,7 +101,7 @@ none(%2 : @guaranteed $FakeOptional<C>):
 sil [ossa] @enclosing_def_single_introducer : $@convention(thin) (@guaranteed C) -> () {
 entry(%0 : @guaranteed $C):
   %borrow = begin_borrow %0 : $C
-  %cast = unconditional_checked_cast %borrow : $C to D
+  %cast = unconditional_checked_cast C in %borrow : $C to D
   %some = enum $FakeOptional<D>, #FakeOptional.some!enumelt, %cast : $D
   br switch(%some : $FakeOptional<D>)
 

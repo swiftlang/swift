@@ -10,8 +10,9 @@
 
 // The printing implementation differs in asserts and no-asserts builds, it will
 // either print `"Parse.NumFunctionsParsed" 0` or not print it at all. Make sure
-// we don't output any non-zero value.
-// CHECK-NOT: {{"Parse.NumFunctionsParsed" [^0]}}
+// we don't output any non-zero value. The CSV separates the name and the value
+// with a tab.
+// CHECK-NOT: {{"Parse.NumFunctionsParsed".[1-9]}}
 
 // Ensures there is a parse error
 var : Int // expected-error{{expected pattern}}

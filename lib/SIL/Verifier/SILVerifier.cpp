@@ -16,6 +16,7 @@
 
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTSynthesis.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/ExistentialLayout.h"
@@ -400,33 +401,6 @@ public:
   void checkSILInstruction(SILInstruction *I) {}
 };
 
-/// Information about the computed C array projection, if any, attached to a
-/// given stored property.
-struct CArrayProjectionInfo {
-  VarDecl *computedProperty;
-  CArrayProjection storedProjection;
-  CArrayProjection computedProjection;
-  Decl *computedCounterpart;
-
-  static std::optional<CArrayProjectionInfo>
-  forStoredProperty(VarDecl *property) {
-    auto *attr = property->getAttrs().getAttribute<CArrayProjectionAttr>();
-    if (!attr)
-      return std::nullopt;
-    
-    auto *modern = dyn_cast_or_null<VarDecl>(attr->getCounterpart());
-    if (!modern)
-      return std::nullopt;
-
-    auto *modernAttr = modern->getAttrs().getAttribute<CArrayProjectionAttr>();
-    if (!modernAttr)
-      return std::nullopt;
-
-    return CArrayProjectionInfo{modern, attr->getProjection(),
-                                modernAttr->getProjection(),
-                                modernAttr->getCounterpart()};
-  }
-};
 } // end anonymous namespace
 
 namespace {
@@ -543,16 +517,20 @@ void verifyKeyPathComponent(SILModule &M,
     // Modern C array projections use a `stored_property` component with
     // the legacy projection in `getStoredPropertyDecl()`, but the modern
     // projection's type in `getComponentTy()`.
-    auto cArrayInfo = CArrayProjectionInfo::forStoredProperty(property);
-    if (cArrayInfo && baseTy->getTypeOfMember(cArrayInfo->computedProperty)
-                          ->getCanonicalType() == componentTy) {
-      require(cArrayInfo->storedProjection != CArrayProjection::Modern,
+    auto *computedProperty = getDeclForCounterpartCArrayProjection(property);
+    auto storedProjection = getFormalCArrayProjection(property);
+    auto computedProjection = getFormalCArrayProjection(computedProperty);
+    if (storedProjection && computedProjection &&
+        baseTy->getTypeOfMember(computedProperty)->getCanonicalType()
+            == componentTy) {
+      require(*storedProjection != CArrayProjection::Modern,
               "stored property must not be a modern C array projection");
-      require(cArrayInfo->computedProjection == CArrayProjection::Modern,
+      require(*computedProjection == CArrayProjection::Modern,
               "computed property must be a modern C array projection");
-      require(cArrayInfo->computedCounterpart == property,
+      require(getDeclForCounterpartCArrayProjection(computedProperty)
+                  == property,
               "C array counterpart relationship must be reciprocal");
-      require(!cArrayInfo->computedProperty->hasStorage(),
+      require(!computedProperty->hasStorage(),
               "modern projection of a C array must not be stored");
     } else {
       auto fieldTy = baseTy->getTypeOfMember(property)
@@ -859,6 +837,7 @@ struct ImmutableAddressUseVerifier {
       case SILInstructionKind::TryApplyInst:
       case SILInstructionKind::PartialApplyInst:
       case SILInstructionKind::BeginApplyInst:
+      case SILInstructionKind::TryBeginApplyInst:
         return isConsumingOrMutatingApplyUse(use);
       }
     });
@@ -935,6 +914,7 @@ struct ImmutableAddressUseVerifier {
       case SILInstructionKind::TryApplyInst:
       case SILInstructionKind::PartialApplyInst:
       case SILInstructionKind::BeginApplyInst:
+      case SILInstructionKind::TryBeginApplyInst:
         if (isConsumingOrMutatingApplyUse(use))
           return true;
         break;
@@ -1228,6 +1208,9 @@ private:
   /// A cache of the isOperandInValueUse check. When we process an operand, we
   /// fix this for each of its uses.
   llvm::DenseSet<std::pair<SILValue, const Operand *>> isOperandInValueUsesCache;
+
+  /// Debug scopes that have already been checked.
+  llvm::DenseSet<const SILDebugScope *> verifiedDebugScopes;
 
   /// Used for checking all equivalent variables have the same type
   using VarID = std::tuple<const SILDebugScope *, llvm::StringRef, SILLocation>;
@@ -1864,8 +1847,7 @@ public:
     SILType DebugVarTy = *varInfo->Type;
 
     auto *varScope = varInfo->Scope;
-    require(varScope->getParentFunction() == inst->getFunction(),
-            "debug variable scope belongs to a different function");
+    checkDebugScope(varScope);
     if (varInfo->ArgNo)
       require(!varInfo->Name.empty(), "function argument without a name");
 
@@ -2093,6 +2075,20 @@ public:
     return valueType;
   }
 
+  /// Check that \p scope and every parent and inlined call site are valid
+  void checkDebugScope(const SILDebugScope *scope) {
+    if (!scope || !verifiedDebugScopes.insert(scope).second)
+      return;
+    require(scope->getParentFunction() == &F,
+            "debug scope belongs to a different function");
+    checkDebugScope(scope->InlinedCallSite);
+    if (auto *parent = dyn_cast<const SILDebugScope *>(scope->Parent)) {
+      require(parent->InlinedCallSite == scope->InlinedCallSite,
+              "debug scope and its parent are inlined at different call sites");
+      checkDebugScope(parent);
+    }
+  }
+
   void checkInstructionsDebugInfo(SILInstruction *inst) {
     // First verify structural debug info information.
     inst->verifyDebugInfo();
@@ -2101,9 +2097,7 @@ public:
     auto *debugScope = inst->getDebugScope();
     if (debugScope && !maybeScopeless(*inst))
       require(debugScope, "instruction has a location, but no scope");
-    require(!debugScope ||
-                debugScope->getParentFunction() == inst->getFunction(),
-            "debug scope of instruction belongs to a different function");
+    checkDebugScope(debugScope);
 
     checkDebugVariable(inst);
   }
@@ -2127,6 +2121,14 @@ public:
       auto *bai = cast<BeginApplyInst>(baResult->getParent());
       return value == bai->getTokenResult() ||
              value == bai->getCalleeAllocationResult();
+    }
+
+    if (auto *arg = SILArgument::isTerminatorResult(value)) {
+      if (auto *tbai = dyn_cast_or_null<TryBeginApplyInst>(
+              arg->getTerminatorForResult())) {
+        return value == tbai->getTokenArgument() ||
+               value == tbai->getCalleeAllocationArgument();
+      }
     }
 
     if (isa<OpenPackElementInst>(value))
@@ -2602,6 +2604,55 @@ public:
             "cannot call an async function from a non async function");
   }
 
+  void checkTryBeginApplyInst(TryBeginApplyInst *AI) {
+    checkFullApplySite(AI);
+
+    SILFunctionConventions calleeConv(AI->getSubstCalleeType(), fnConv.silConv);
+    require(calleeConv.funcTy->getCoroutineKind() ==
+                SILCoroutineKind::YieldOnce2,
+            "first operand of try_begin_apply must be a yield_once_2 "
+            "coroutine");
+    require(!calleeConv.funcTy->isAsync(),
+            "try_begin_apply cannot call an async coroutine");
+    require(calleeConv.funcTy->hasErrorResult(),
+            "try_begin_apply must call function with error result");
+
+    auto *normalBB = AI->getNormalBB();
+    require(normalBB->getSinglePredecessorBlock() == AI->getParent(),
+            "normal destination of try_begin_apply must have a single "
+            "predecessor");
+    auto yields = calleeConv.getYields();
+    require(normalBB->getNumArguments() == yields.size() + 2,
+            "normal destination of try_begin_apply must take the yields, the "
+            "token and the allocation");
+    for (auto i : indices(yields)) {
+      requireSameType(
+          normalBB->getArgument(i)->getType(),
+          calleeConv.getSILType(yields[i], F.getTypeExpansionContext()),
+          "callee yield type does not match try_begin_apply normal argument "
+          "type");
+    }
+    auto tokenTy = SILType::getSILTokenType(F.getASTContext());
+    requireSameType(AI->getTokenArgument()->getType(), tokenTy,
+                    "try_begin_apply token must have SILToken type");
+    if (F.hasOwnership()) {
+      require(AI->getTokenArgument()->getOwnershipKind() ==
+                  OwnershipKind::Guaranteed,
+              "try_begin_apply token must have guaranteed ownership");
+    }
+    requireSameType(AI->getCalleeAllocationArgument()->getType(),
+                    tokenTy.getAddressType(),
+                    "try_begin_apply allocation must have *SILToken type");
+
+    auto *errorBB = AI->getErrorBB();
+    require(errorBB->getNumArguments() == 1,
+            "error destination of try_begin_apply must take one argument");
+    requireSameType(errorBB->getArgument(0)->getType(),
+                    calleeConv.getSILErrorType(F.getTypeExpansionContext()),
+                    "error destination of try_begin_apply must take argument "
+                    "of error result type");
+  }
+
   void checkAbortApplyInst(AbortApplyInst *AI) {
     require(getAsResultOf<BeginApplyInst>(AI->getOperand())->isBeginApplyToken(),
             "operand of abort_apply must be a begin_apply");
@@ -2614,11 +2665,11 @@ public:
   }
 
   void checkEndApplyInst(EndApplyInst *AI) {
-    require(getAsResultOf<BeginApplyInst>(AI->getOperand())->isBeginApplyToken(),
+    require(AI->getOperand()->isBeginApplyToken(),
             "operand of end_apply must be a begin_apply");
 
-    BeginApplyInst *bai = AI->getBeginApply();
-    SILFunctionConventions calleeConv(bai->getSubstCalleeType(), fnConv.silConv);
+    auto bai = AI->getBeginApply();
+    SILFunctionConventions calleeConv(bai.getSubstCalleeType(), fnConv.silConv);
 
     requireSameType(
       AI->getType(), calleeConv.getSILResultType(F.getTypeExpansionContext()),
@@ -4385,13 +4436,15 @@ public:
 
   void checkDeallocStackInst(DeallocStackInst *DI) {
     auto isTokenFromCalleeAllocatedBeginApply = [](SILValue value) -> bool {
-      auto *inst = value->getDefiningInstruction();
-      if (!inst)
+      auto *inst = value->getDefiningInstructionOrTerminator();
+      if (!inst) {
         return false;
-      auto *bai = dyn_cast<BeginApplyInst>(inst);
-      if (!bai)
+      }
+      auto coroutine = CoroutineApplySite::isa(inst);
+      if (!coroutine) {
         return false;
-      return value == bai->getCalleeAllocationResult();
+      }
+      return value == coroutine.getCalleeAllocation();
     };
     require(isa<SILUndef>(DI->getOperand()) ||
                 isa<AllocStackInst>(DI->getOperand()) ||
@@ -5530,6 +5583,17 @@ public:
                       CI->getOperand()->getType(),
                       CI->getType());
     verifyLocalArchetype(CI, CI->getType().getASTType());
+
+    // The cast examines the operand through its source formal type, so the
+    // operand must be the maximally-abstracted lowering of that formal type,
+    // which is how SILGen produces it. This rejects an operand at the wrong
+    // abstraction level.
+    auto loweredSrcTy = F.getLoweredType(AbstractionPattern::getOpaque(),
+                                         CI->getSourceFormalType());
+    requireSameType(CI->getOperand()->getType().getObjectType(),
+                    loweredSrcTy.getObjectType(),
+                    "unconditional_checked_cast operand must be the "
+                    "maximally-abstracted lowering of its source formal type");
   }
 
   // Make sure that opcodes handled by isRCIdentityPreservingCast cannot cast
@@ -7194,6 +7258,14 @@ public:
                                      SubstFlags::PreservePackExpansionLevel |
                                      SubstFlags::SubstitutePrimaryArchetypes |
                                      SubstFlags::SubstituteLocalArchetypes);
+        // The pack's element types have been lowered with opaque result types
+        // looked through in this function's expansion context, but the
+        // lanewise substitution can produce them again (e.g. via an associated
+        // type whose witness is `some P`).
+        substTargetElementSILType =
+            SILType::getPrimitiveObjectType(substOpaqueTypesWithUnderlyingTypes(
+                substTargetElementSILType.getASTType(),
+                F.getTypeExpansionContext()));
         requireSameType(indexedElementSILType, substTargetElementSILType,
                         "lanewise-substituted pack element type didn't "
                         "match expected element type");
@@ -7764,7 +7836,7 @@ public:
         const SILDebugScope *Tmp = Previous;
         while (Tmp) {
           auto Parent = Tmp->Parent;
-          auto *ParentScope = Parent.dyn_cast<const SILDebugScope *>();
+          auto *ParentScope = dyn_cast<const SILDebugScope *>(Parent);
           if (ParentScope == Cur)
             return true;
           Tmp = ParentScope;

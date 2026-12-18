@@ -655,6 +655,11 @@ OperandOwnershipClassifier::visitTryApplyInst(TryApplyInst *i) {
 }
 
 OperandOwnership
+OperandOwnershipClassifier::visitTryBeginApplyInst(TryBeginApplyInst *i) {
+  return visitFullApply(i);
+}
+
+OperandOwnership
 OperandOwnershipClassifier::visitPartialApplyInst(PartialApplyInst *i) {
   // partial_apply [stack] borrows its operands.
   if (i->isOnStack()) {

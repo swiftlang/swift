@@ -1040,6 +1040,9 @@ int sil_opt_main(ArrayRef<const char *> argv, void *MainAddr) {
   }
   SILMod->setSerializeSILAction([]{});
 
+  // The optimization record stays open until the remarks are finalized, when
+  // the SIL module is destroyed at the end.
+  std::optional<llvm::vfs::OutputFile> OptRecord;
   if (!options.RemarksFilename.empty()) {
     llvm::Expected<llvm::remarks::Format> formatOrErr =
         llvm::remarks::parseFormat(options.RemarksFormat);
@@ -1053,7 +1056,17 @@ int sil_opt_main(ArrayRef<const char *> argv, void *MainAddr) {
       SILOpts.OptRecordFormat = *formatOrErr;
     }
 
-    SILMod->installSILRemarkStreamer();
+    auto File = CI.getASTContext().getOutputBackend().createFile(
+        options.RemarksFilename);
+    if (!File) {
+      CI.getDiags().diagnose(SourceLoc(), diag::cannot_open_file,
+                             options.RemarksFilename,
+                             toString(File.takeError()));
+      HadError = true;
+    } else {
+      OptRecord.emplace(std::move(*File));
+      SILMod->installSILRemarkStreamer(OptRecord->getOS());
+    }
   }
 
   switch (options.OptimizationGroup) {
@@ -1130,6 +1143,16 @@ int sil_opt_main(ArrayRef<const char *> argv, void *MainAddr) {
         !Invocation.getDiagnosticOptions().ShowDiagnosticsAfterFatalError) {
       diags.resetHadAnyError();
       diags.diagnose(SourceLoc(), diag::verify_encountered_fatal);
+      HadError = true;
+    }
+  }
+
+  // Finalize the remarks, then close the optimization record.
+  SILMod.reset();
+  if (OptRecord) {
+    if (auto Err = OptRecord->keep()) {
+      CI.getDiags().diagnose(SourceLoc(), diag::error_closing_output,
+                             OptRecord->getPath(), toString(std::move(Err)));
       HadError = true;
     }
   }

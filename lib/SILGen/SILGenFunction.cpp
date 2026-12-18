@@ -348,8 +348,8 @@ static MacroInfo getMacroInfo(const GeneratedSourceInfo &Info,
   switch (Info.kind) {
   case GeneratedSourceInfo::ExpressionMacroExpansion: {
     auto parent = ASTNode::getFromOpaqueValue(Info.astNode);
-    if (auto expr =
-            cast_or_null<MacroExpansionExpr>(parent.dyn_cast<Expr *>())) {
+    if (auto expr = cast_or_null<MacroExpansionExpr>(
+            dyn_cast<Expr *>(parent))) {
       Result.ExpansionLoc = RegularLocation(expr);
       Result.Name = mangler.mangleMacroExpansion(expr);
     } else {
@@ -2156,8 +2156,7 @@ SILGenFunction::getAddressableBufferInfo(ValueDecl *vd) {
   do {
     auto &found = AddressableBuffers[vd];
 
-    if (auto orig = found.stateOrAlias
-                      .dyn_cast<VarDecl*>()) {
+    if (auto orig = dyn_cast_if_present<VarDecl *>(found.stateOrAlias)) {
       vd = orig;
       continue;
     }

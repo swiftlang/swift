@@ -292,7 +292,9 @@ LANGUAGE_FEATURE(BuiltinGepProjection, 0, "gepProjection Builtin")
 LANGUAGE_FEATURE(BuiltinDereferenceable, 0, "Builtin.dereferenceable")
 LANGUAGE_FEATURE(BuiltinAddTaskLocalValue, 0, "addTaskLocalValue and removeTaskLocalValue builtins")
 LANGUAGE_FEATURE(BuiltinContinuationNonCopyableSuccess, 0, "Builtin.{resume,withUnsafe}*Continuation* relaxed to allow Success: ~Copyable")
-LANGUAGE_FEATURE(BuiltinSplitContinuations, 564, "Split continuation builtins")
+/// Split continuation builtins whose continuations hold an unboxed typed error.
+/// Replaces `BuiltinSplitContinuations`.
+LANGUAGE_FEATURE(BuiltinSplitContinuationsUnboxedError, 564, "Split continuation builtins with unboxed typed errors")
 SUPPRESSIBLE_LANGUAGE_FEATURE(TildeSendable, 518, "~Sendable for explicitly marking non-Sendable types")
 /// Allow the kind of an OS version query function in the
 /// `availability.osversion` semantics attribute.
@@ -304,6 +306,7 @@ LANGUAGE_FEATURE(BorrowInout, 519, "Ref and MutableRef")
 LANGUAGE_FEATURE(BuiltinAllocRawTyped, 0, "Builtin.allocRawTyped/deallocRawTyped")
 LANGUAGE_FEATURE(BuiltinTypedAllocationID, 0, "Builtin.typedAllocationID")
 LANGUAGE_FEATURE(SubscriptParametersWithOwnership, 562, "Ownership of subscript parameters")
+LANGUAGE_FEATURE(NoncopyableCasting, 572, "Dynamic casting of noncopyable values")
 
 // The stdlib's CChar32 is a typealias for UInt32 rather than Unicode.Scalar.
 // Compilers without this feature ship a CxxStdlib overlay that requires
@@ -386,10 +389,6 @@ EXPERIMENTAL_FEATURE(MoveOnlyEnumDeinits, true)
 EXPERIMENTAL_FEATURE(MoveOnlyTuples, true)
 EXPERIMENTAL_FEATURE(MoveOnlyPartialReinitialization, true)
 EXPERIMENTAL_FEATURE(ConsumeSelfInDeinit, true)
-
-// Whether `as?`/`as!`/`is` are permitted from a noncopyable existential
-// value to a concrete type.
-EXPERIMENTAL_FEATURE(NoncopyableCasting, false)
 
 EXPERIMENTAL_FEATURE(AccessLevelOnImport, true)
 
@@ -579,6 +578,10 @@ EXPERIMENTAL_FEATURE(ForeignReferenceTypeSubclassing, true)
 /// Enable C++ existential wrappers for Swift protocol types.
 EXPERIMENTAL_FEATURE(CxxExistentialInterop, false)
 
+/// Emit all initializers of imported Clang modules, as Clang does with
+/// -fmodules, including strong external variable definitions.
+EXPERIMENTAL_FEATURE(EmitAllClangModuleInitializers, true)
+
 /// `yielding borrow`/`yielding mutate` single-yield coroutine accessors
 // TODO: When this is turned on by default, take care of:
 // * "TODO" around line 8100 of lib/Parse/ParseDecl.cpp
@@ -597,7 +600,7 @@ EXPERIMENTAL_FEATURE(CoroutineFunctions, false)
 
 /// Single-yield functions, declared with `-> yield T`, `-> yield borrow T`
 /// or `-> yield inout T`.
-EXPERIMENTAL_FEATURE(SingleYieldFunctions, false)
+EXPERIMENTAL_FEATURE(SingleYieldFunctions, true)
 
 EXPERIMENTAL_FEATURE(AddressableParameters, true)
 SUPPRESSIBLE_EXPERIMENTAL_FEATURE(AddressableTypes, true)
@@ -730,8 +733,7 @@ EXPERIMENTAL_FEATURE(ScopeRestrictions, false)
 /// Builtins for relaxed floating-point operations.
 LANGUAGE_FEATURE(BuiltinRelaxedFP, 0, "Support for Builtin.F[Add,Sub,Mul]Relaxed")
 
-/// Enable usage of `Cell`, `MutableCell`, and `ConstCell` from the standard
-/// library.
+/// Enable usage of `Cell` and `MutableCell` when importing C APIs as Ref/Span.
 EXPERIMENTAL_FEATURE(Cells, true)
 
 /// Extend `@specialized` for `@specialized(exported: true, ...)`.
@@ -747,12 +749,12 @@ SUPPRESSIBLE_EXPERIMENTAL_FEATURE(BackDeployFrozenValueTypes, true)
 /// Import C arrays using newer types like InlineArray. This flag has no effect
 /// if the minimum deployment target is not high enough to guarantee InlineArray
 /// will be available.
-EXPERIMENTAL_FEATURE(ModernImportedCArrays, true)
+EXPERIMENTAL_FEATURE(ImportInlineArrays, true)
 
 /// Import C arrays using newer types like InlineArray. This flag limits the
 /// availability of affected declarations and is not expected to be incorporated
 /// into a future language version.
-EXPERIMENTAL_FEATURE(ModernImportedCArraysOnly, true)
+EXPERIMENTAL_FEATURE(ImportInlineArraysOnly, true)
 
 /// Enables the new move checker (LifetimeResolution) in SIL. Equivalent to
 /// passing `-enable-lifetime-resolution`.
@@ -762,6 +764,9 @@ EXPERIMENTAL_FEATURE_EXCLUDED_FROM_MODULE_INTERFACE(NewMoveChecker, true)
 /// imports as in the legacy projection) in the signatures of `@objc` and `@c`
 /// declarations.
 EXPERIMENTAL_FEATURE(ObjCAttrAllowsCArrays, true)
+
+/// Allow spelling and conforming to `AnyReference`.
+EXPERIMENTAL_FEATURE(AnyReference, true)
 
 /// Coalesce identical Mach-O reflection names at link time.
 EXPERIMENTAL_FEATURE_EXCLUDED_FROM_MODULE_INTERFACE(PoolReflectionNames, true)

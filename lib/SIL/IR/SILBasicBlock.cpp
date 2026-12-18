@@ -214,6 +214,18 @@ SILFunctionArgument *SILBasicBlock::replaceFunctionArgument(
   return NewArg;
 }
 
+/// Trivial block arguments have no ownership, except SILTokenType.
+static ValueOwnershipKind getPhiArgumentOwnership(SILFunction &F, SILType Ty,
+                                                  ValueOwnershipKind Kind) {
+  if (Ty.isObject() && Ty.is<SILTokenType>()) {
+    return Kind;
+  }
+  if (Ty.isTrivial(F)) {
+    return OwnershipKind::None;
+  }
+  return Kind;
+}
+
 /// Replace the ith BB argument with a new one with type Ty (and optional
 /// ValueDecl D).
 SILPhiArgument *SILBasicBlock::replacePhiArgument(unsigned i, SILType Ty,
@@ -224,8 +236,7 @@ SILPhiArgument *SILBasicBlock::replacePhiArgument(unsigned i, SILType Ty,
   assert(!isEntry() && "PHI Arguments can not be in the entry block");
   SILFunction *F = getParent();
   SILModule &M = F->getModule();
-  if (Ty.isTrivial(*F))
-    Kind = OwnershipKind::None;
+  Kind = getPhiArgumentOwnership(*F, Ty, Kind);
 
   assert(ArgumentList[i]->use_empty() && "Expected no uses of the old BB arg!");
 
@@ -273,8 +284,7 @@ SILPhiArgument *SILBasicBlock::createPhiArgument(SILType Ty,
                                                  bool isReborrow,
                                                  bool isEscaping) {
   assert(!isEntry() && "PHI Arguments can not be in the entry block");
-  if (Ty.isTrivial(*getParent()))
-    Kind = OwnershipKind::None;
+  Kind = getPhiArgumentOwnership(*getParent(), Ty, Kind);
   return new (getModule())
       SILPhiArgument(this, Ty, Kind, D, isReborrow, isEscaping);
 }
@@ -285,8 +295,7 @@ SILPhiArgument *SILBasicBlock::insertPhiArgument(unsigned AtArgPos, SILType Ty,
                                                  bool isReborrow,
                                                  bool isEscaping) {
   assert(!isEntry() && "PHI Arguments can not be in the entry block");
-  if (Ty.isTrivial(*getParent()))
-    Kind = OwnershipKind::None;
+  Kind = getPhiArgumentOwnership(*getParent(), Ty, Kind);
   auto *arg =
       new (getModule()) SILPhiArgument(Ty, Kind, D, isReborrow, isEscaping);
   arg->parentBlock = this;
@@ -403,18 +412,17 @@ ScopeCloner::getOrCreateClonedScope(const SILDebugScope *OrigScope) {
     return it->second;
 
   auto ClonedScope = new (NewFn.getModule()) SILDebugScope(*OrigScope);
-  if (OrigScope->InlinedCallSite) {
-    // For inlined functions, we need to rewrite the inlined call site.
-    ClonedScope->InlinedCallSite =
-        getOrCreateClonedScope(OrigScope->InlinedCallSite);
-  } else {
-    if (auto *ParentScope = OrigScope->Parent.dyn_cast<const SILDebugScope *>())
-      ClonedScope->Parent = getOrCreateClonedScope(ParentScope);
-    else
-      ClonedScope->Parent = &NewFn;
-  }
-  // Create an inline scope for the cloned instruction.
-  assert(ClonedScopeCache.find(OrigScope) == ClonedScopeCache.end());
+  // Remap the inlined call site, if any.
+  ClonedScope->InlinedCallSite =
+      getOrCreateClonedScope(OrigScope->InlinedCallSite);
+  // Remap the parent scope.
+  if (auto *ParentScope = dyn_cast<const SILDebugScope *>(OrigScope->Parent))
+    ClonedScope->Parent = getOrCreateClonedScope(ParentScope);
+  else if (!OrigScope->InlinedCallSite)
+    // The root scope of the function. The root scope of an inlined function
+    // keeps the inlined function as its parent.
+    ClonedScope->Parent = &NewFn;
+
   ClonedScopeCache.insert({OrigScope, ClonedScope});
   return ClonedScope;
 }

@@ -40,11 +40,13 @@
 using namespace swift;
 using namespace ide;
 
-std::unique_ptr<llvm::MemoryBuffer>
-swift::ide::makeCodeCompletionMemoryBuffer(const llvm::MemoryBuffer *origBuf,
-                                           unsigned &Offset,
-                                           StringRef bufferIdentifier) {
-
+/// Copy \p origBuf inserting '\0' at \p Offset. The C++ parser lexes the '\0'
+/// as the code completion token. \p Offset is clamped to the size of
+/// \p origBuf.
+static std::unique_ptr<llvm::MemoryBuffer>
+makeCodeCompletionMemoryBuffer(const llvm::MemoryBuffer *origBuf,
+                               unsigned &Offset) {
+  auto bufferIdentifier = origBuf->getBufferIdentifier();
   auto origBuffSize = origBuf->getBufferSize();
   if (Offset > origBuffSize)
     Offset = origBuffSize;
@@ -582,10 +584,19 @@ void swift::ide::IDEInspectionInstance::performOperation(
     swift::CompilerInvocation &Invocation, llvm::ArrayRef<const char *> Args,
     llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> FileSystem,
     llvm::MemoryBuffer *ideInspectionTargetBuffer, unsigned int Offset,
-    DiagnosticConsumer *DiagC,
+    bool InsertCodeCompletionToken, DiagnosticConsumer *DiagC,
     std::shared_ptr<std::atomic<bool>> CancellationFlag,
     llvm::function_ref<void(CancellableResult<IDEInspectionInstanceResult>)>
         Callback) {
+  // Operations that need the code completion token parse a copy of the buffer
+  // with '\0' inserted at the offset.
+  std::unique_ptr<llvm::MemoryBuffer> codeCompletionBuffer;
+  if (InsertCodeCompletionToken) {
+    codeCompletionBuffer =
+        makeCodeCompletionMemoryBuffer(ideInspectionTargetBuffer, Offset);
+    ideInspectionTargetBuffer = codeCompletionBuffer.get();
+  }
+
   // Compute the signature of the invocation.
   llvm::hash_code ArgsHash(0);
   for (auto arg : Args)
@@ -657,8 +668,8 @@ void swift::ide::IDEInspectionInstance::codeComplete(
   // Disable source location resolutions from .swiftsourceinfo file because
   // they're somewhat heavy operations and aren't needed for completion.
   performOperation(
-      Invocation, Args, FileSystem, ideInspectionTargetBuffer, Offset, DiagC,
-      CancellationFlag,
+      Invocation, Args, FileSystem, ideInspectionTargetBuffer, Offset,
+      /*InsertCodeCompletionToken=*/true, DiagC, CancellationFlag,
       [&](CancellableResult<IDEInspectionInstanceResult> CIResult) {
         CIResult.mapAsync<CodeCompleteResult>(
             [&CompletionContext, &CancellationFlag](auto &Result,
@@ -734,8 +745,8 @@ void swift::ide::IDEInspectionInstance::typeContextInfo(
   };
 
   performOperation(
-      Invocation, Args, FileSystem, ideInspectionTargetBuffer, Offset, DiagC,
-      CancellationFlag,
+      Invocation, Args, FileSystem, ideInspectionTargetBuffer, Offset,
+      /*InsertCodeCompletionToken=*/true, DiagC, CancellationFlag,
       [&](CancellableResult<IDEInspectionInstanceResult> CIResult) {
         CIResult.mapAsync<TypeContextInfoResult>(
             [&CancellationFlag](auto &Result, auto DeliverTransformed) {
@@ -802,8 +813,8 @@ void swift::ide::IDEInspectionInstance::conformingMethodList(
   };
 
   performOperation(
-      Invocation, Args, FileSystem, ideInspectionTargetBuffer, Offset, DiagC,
-      CancellationFlag,
+      Invocation, Args, FileSystem, ideInspectionTargetBuffer, Offset,
+      /*InsertCodeCompletionToken=*/true, DiagC, CancellationFlag,
       [&](CancellableResult<IDEInspectionInstanceResult> CIResult) {
         CIResult.mapAsync<ConformingMethodListResults>(
             [&ExpectedTypeNames, &CancellationFlag](auto &Result,
@@ -869,8 +880,8 @@ void swift::ide::IDEInspectionInstance::signatureHelp(
   };
 
   performOperation(
-      Invocation, Args, FileSystem, ideInspectionTargetBuffer, Offset, DiagC,
-      CancellationFlag,
+      Invocation, Args, FileSystem, ideInspectionTargetBuffer, Offset,
+      /*InsertCodeCompletionToken=*/true, DiagC, CancellationFlag,
       [&](CancellableResult<IDEInspectionInstanceResult> CIResult) {
         CIResult.mapAsync<SignatureHelpResults>(
             [&CancellationFlag](auto &Result, auto DeliverTransformed) {
@@ -933,8 +944,8 @@ void swift::ide::IDEInspectionInstance::cursorInfo(
   };
 
   performOperation(
-      Invocation, Args, FileSystem, ideInspectionTargetBuffer, Offset, DiagC,
-      CancellationFlag,
+      Invocation, Args, FileSystem, ideInspectionTargetBuffer, Offset,
+      /*InsertCodeCompletionToken=*/false, DiagC, CancellationFlag,
       [&](CancellableResult<IDEInspectionInstanceResult> CIResult) {
         CIResult.mapAsync<CursorInfoResults>(
             [&CancellationFlag](auto &Result, auto DeliverTransformed) {

@@ -1325,9 +1325,9 @@ shouldReplaceCallByContiguousArrayStorageAnyObject(SILFunction &F,
   auto ty = genericArgs[0]->getCanonicalType();
   if (!ty->getClassDecl() && !ty->isObjCExistentialType())
     return std::nullopt;
-  // C++ foreign reference types have custom release/retain operations and are
-  // not AnyObjects.
-  if (ty->isForeignReferenceType())
+  // C++ foreign reference types and their Swift subclasses have custom
+  // release/retain operations and are not AnyObjects.
+  if (ty->isForeignReferenceTypeOrSubclass())
     return std::nullopt;
 
   auto anyObjectTy = ctxt.getAnyObjectType();

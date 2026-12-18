@@ -578,9 +578,13 @@ void RValue::assignInto(SILGenFunction &SGF, SILLocation loc,
                                        IsNotInitialization);
     } else {
       // With opaque values, a tuple can always be formed and assigned to the
-      // memory.
-      auto tupleTy = destAddr->getType().getObjectType();
-      auto tuple = SGF.B.createTuple(loc, tupleTy, srcMvValues);
+      // memory. The values are the tuple's flattened leaves, so rebuild any
+      // nested tuples (including empty ones, which have no leaves) from the
+      // tuple type.
+      auto tuple = implodeTupleValues<ImplodeKind::Forward>(srcMvValues, SGF,
+                                                            type, loc);
+      assert(tuple.getType() == destAddr->getType().getObjectType() &&
+             "assigned tuple doesn't match the type of its destination");
       SGF.B.createAssign(loc, tuple.forward(SGF), destAddr,
                          AssignOwnershipQualifier::Unknown);
     }

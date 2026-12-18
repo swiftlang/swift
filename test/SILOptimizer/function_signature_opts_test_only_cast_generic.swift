@@ -1,6 +1,4 @@
-// RUN: %target-swift-frontend -emit-sil -O -parse-as-library -module-name Lib -target %target-future-triple -enable-experimental-feature NoncopyableCasting %s | %FileCheck %s
-
-// REQUIRES: swift_feature_NoncopyableCasting
+// RUN: %target-swift-frontend -emit-sil -O -parse-as-library -module-name Lib -target %target-future-triple %s | %FileCheck %s
 
 // Regression test: Ensure that we notice the generic type on the
 // target type of an `is`.

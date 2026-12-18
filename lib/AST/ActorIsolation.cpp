@@ -107,9 +107,9 @@ NominalTypeDecl *ActorIsolation::getActor() const {
 
   Type actorType;
 
-  if (auto *instance = actorInstance.dyn_cast<VarDecl *>()) {
+  if (auto *instance = dyn_cast_if_present<VarDecl *>(actorInstance)) {
     actorType = instance->getTypeInContext();
-  } else if (auto *expr = actorInstance.dyn_cast<Expr *>()) {
+  } else if (auto *expr = dyn_cast_if_present<Expr *>(actorInstance)) {
     actorType = expr->getType()->getRValueType();
   }
 
@@ -129,7 +129,7 @@ VarDecl *ActorIsolation::getActorInstance() const {
   if (silParsed)
     return nullptr;
 
-  return actorInstance.dyn_cast<VarDecl *>();
+  return dyn_cast_if_present<VarDecl *>(actorInstance);
 }
 
 Expr *ActorIsolation::getActorInstanceExpr() const {
@@ -138,7 +138,7 @@ Expr *ActorIsolation::getActorInstanceExpr() const {
   if (silParsed)
     return nullptr;
 
-  return actorInstance.dyn_cast<Expr *>();
+  return dyn_cast_if_present<Expr *>(actorInstance);
 }
 
 bool ActorIsolation::isMainActor() const {

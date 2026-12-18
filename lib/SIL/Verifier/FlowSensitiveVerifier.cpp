@@ -307,6 +307,16 @@ void swift::silverifier::verifyFlowSensitiveRules(SILFunction *F) {
     SILBasicBlock *BB = Worklist.pop_back_val();
     BBState state = visitedBBs[BB];
 
+    // A try_begin_apply's allocation and token become live on entry to its
+    // normal block.
+    if (auto *predBB = BB->getSinglePredecessorBlock()) {
+      if (auto *tbai = dyn_cast<TryBeginApplyInst>(predBB->getTerminator());
+          tbai && tbai->getNormalBB() == BB) {
+        state.Stack.push_back(tbai->getCalleeAllocationArgument());
+        state.handleScopeInst(tbai->getTokenArgument());
+      }
+    }
+
     for (SILInstruction &i : *BB) {
       auto _require = [&](bool value, StringLiteral msg) {
         if (value)
@@ -332,7 +342,8 @@ void swift::silverifier::verifyFlowSensitiveRules(SILFunction *F) {
         }
       }
 
-      if (auto allocation = i.getStackAllocation()) {
+      if (auto allocation = i.getStackAllocation();
+          allocation && !isa<TryBeginApplyInst>(&i)) {
         // Nested stack allocations are pushed on the stack. Non-nested stack
         // allocations are treated as active ops so that we can at least
         // verify their joint post-dominance.
@@ -361,14 +372,9 @@ void swift::silverifier::verifyFlowSensitiveRules(SILFunction *F) {
 
         // First see if we have a begin_inst. In such a case, we need to handle
         // the token result first.
-        if (auto *beginInst =
-                llvm::dyn_cast_if_present<BeginApplyInst>(definingInst)) {
-          // Check if our value is the token result... in such a case, we need
-          // to handle scope ending inst and continue.
-          if (op == beginInst->getTokenResult()) {
-            state.handleScopeEndingUse(op, &i);
-            continue;
-          }
+        if (op->isBeginApplyToken()) {
+          state.handleScopeEndingUse(op, &i);
+          continue;
         }
 
         // Ok, we have some sort of memory. Lets check if our definingInst is

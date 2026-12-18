@@ -275,7 +275,7 @@ const SILDebugScope *GenericCloner::remapScope(const SILDebugScope *DS) {
     return it->second;
 
   auto &M = getBuilder().getModule();
-  auto *ParentFunction = DS->Parent.dyn_cast<SILFunction *>();
+  auto *ParentFunction = dyn_cast<SILFunction *>(DS->Parent);
   if (ParentFunction == &Original)
     ParentFunction = getCloned();
   else if (ParentFunction)
@@ -283,7 +283,7 @@ const SILDebugScope *GenericCloner::remapScope(const SILDebugScope *DS) {
         FuncBuilder, M, ParentFunction, SubsMap,
         Original.getLoweredFunctionType()->getInvocationGenericSignature());
 
-  auto *ParentScope = DS->Parent.dyn_cast<const SILDebugScope *>();
+  auto *ParentScope = dyn_cast<const SILDebugScope *>(DS->Parent);
   auto *RemappedScope =
       new (M) SILDebugScope(DS->Loc, ParentFunction, remapScope(ParentScope),
                             remapScope(DS->InlinedCallSite));

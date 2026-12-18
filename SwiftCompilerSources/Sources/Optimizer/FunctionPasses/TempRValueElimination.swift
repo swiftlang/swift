@@ -248,7 +248,7 @@ private struct UseCollector : AddressDefUseWalker {
     // Only allow uses that cannot destroy their operand. We need to be sure that replacing all the uses
     // with the copy source doesn't destroy the source.
     switch address.instruction {
-    case let beginApply as BeginApplyInst:
+    case let beginApply as any CoroutineApplySite:
       users.append(beginApply)
       // Extend the lifetime of the `alloc_stack` to the 'end_apply'/'abort_apply'.
       users.append(contentsOf: beginApply.token.uses.users)

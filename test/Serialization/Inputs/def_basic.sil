@@ -226,8 +226,8 @@ bb0:
   // CHECK: upcast {{.*}} : $D to $C
   %a = upcast %D : $D to $C
 
-  // CHECK: unconditional_checked_cast {{.*}} : $C to D
-  %5 = unconditional_checked_cast %C : $C to D
+  // CHECK: unconditional_checked_cast C in {{.*}} : $C to D
+  %5 = unconditional_checked_cast C in %C : $C to D
   %6 = tuple ()
   return %6 : $()
 }

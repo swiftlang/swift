@@ -366,7 +366,6 @@ bool swift::onlyAffectsRefCount(SILInstruction *user) {
   switch (user->getKind()) {
   default:
     return false;
-  case SILInstructionKind::CopyValueInst:
   case SILInstructionKind::DestroyValueInst:
   case SILInstructionKind::AutoreleaseValueInst:
   case SILInstructionKind::ReleaseValueInst:
@@ -1029,7 +1028,8 @@ RuntimeEffect swift::getRuntimeEffect(SILInstruction *inst, SILType &impactType)
   case SILInstructionKind::PartialApplyInst:
   case SILInstructionKind::ApplyInst:
   case SILInstructionKind::TryApplyInst:
-  case SILInstructionKind::BeginApplyInst: {
+  case SILInstructionKind::BeginApplyInst:
+  case SILInstructionKind::TryBeginApplyInst: {
     RuntimeEffect rt = RuntimeEffect::NoEffect;
     auto as = ApplySite(inst);
 
@@ -1072,8 +1072,9 @@ RuntimeEffect swift::getRuntimeEffect(SILInstruction *inst, SILType &impactType)
       break;
     }
 
-    if (isa<BeginApplyInst>(inst))
+    if (isa<BeginApplyInst, TryBeginApplyInst>(inst)) {
       rt |= RuntimeEffect::Allocating;
+    }
 
     if (auto *pa = dyn_cast<PartialApplyInst>(inst)) {
       if (pa->isOnStack()) {

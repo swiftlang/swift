@@ -3,11 +3,10 @@
 // Here the existential is always formed from `Other`, so the cast destination is
 // the only reason `Castee<Int>` would need metadata.
 
-// RUN: %target-swift-frontend %s -module-name main -parse-as-library -enable-experimental-feature Embedded -enable-experimental-feature NoncopyableCasting -emit-sil -o - | %FileCheck %s
-// RUN: %target-swift-frontend %s -module-name main -parse-as-library -enable-experimental-feature Embedded -enable-experimental-feature NoncopyableCasting -Osize -emit-sil -o - | %FileCheck %s
+// RUN: %target-swift-frontend %s -module-name main -parse-as-library -enable-experimental-feature Embedded -emit-sil -o - | %FileCheck %s
+// RUN: %target-swift-frontend %s -module-name main -parse-as-library -enable-experimental-feature Embedded -Osize -emit-sil -o - | %FileCheck %s
 
 // REQUIRES: swift_feature_Embedded
-// REQUIRES: swift_feature_NoncopyableCasting
 
 // CHECK-DAG: sil_moveonlydeinit $Castee<Int> {
 

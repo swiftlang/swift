@@ -1,4 +1,10 @@
 // RUN: %target-swift-frontend -sil-verify-all -enable-copy-propagation=requested-passes-only -emit-sil -primary-file %s -o /dev/null -verify
+// RUN: %target-swift-frontend -sil-verify-all -enable-copy-propagation=requested-passes-only -emit-sil -primary-file %s -o /dev/null -verify -enable-sil-opaque-values
+
+// The opaque values RUN line expects exactly the same diagnostics. There,
+// `initializes` properties are local slots in the init accessor body, and the
+// epilog loads them to return their values; DI must not count those loads as
+// uses.
 
 struct Test1 {
   var x: Int // expected-note {{variable defined here}}

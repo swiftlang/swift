@@ -10,10 +10,10 @@
 // RUN: %target-swift-ide-test(mock-sdk: %clang-importer-sdk) -code-completion -source-filename %s -code-completion-token=CLANG_MEMBER2 > %t.compl.txt
 // RUN: %FileCheck %s -check-prefixes=CLANG_MEMBERS2,CLANG_MEMBERS2-LEGACY --input-file %t.compl.txt
 
-// RUN: %target-swift-ide-test(mock-sdk: %clang-importer-sdk) -code-completion -source-filename %s -code-completion-token=CLANG_MEMBER2 -enable-experimental-feature ModernImportedCArraysOnly > %t.compl.txt
+// RUN: %target-swift-ide-test(mock-sdk: %clang-importer-sdk) -code-completion -source-filename %s -code-completion-token=CLANG_MEMBER2 -enable-experimental-feature ImportInlineArraysOnly > %t.compl.txt
 // RUN: %FileCheck %s -check-prefixes=CLANG_MEMBERS2,CLANG_MEMBERS2-MODERN --input-file %t.compl.txt
 
-// REQUIRES: swift_feature_ModernImportedCArraysOnly
+// REQUIRES: swift_feature_ImportInlineArraysOnly
 
 import macros
 import ctypes

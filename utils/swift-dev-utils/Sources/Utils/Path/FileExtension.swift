@@ -28,6 +28,7 @@ public enum FileExtension: String {
   case proto
   case rst
   case s
+  case sil
   case swift
   case swiftmodule
   case td

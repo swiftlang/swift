@@ -15,6 +15,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+import Builtin
 import _SynchronizationShims
 #if canImport(Android)
 import Android
@@ -48,6 +49,10 @@ extension Atomic where Value == UInt32 {
   // woken (or errno on failure); callers typically discard it.
   internal borrowing func _futexWake(count: UInt32) -> UInt32 {
     unsafe _swift_stdlib_futex_wake(.init(_rawAddress), count)
+  }
+
+  internal borrowing func _tsanAcquire() {
+    _swift_stdlib_tsan_acquire(UInt(Builtin.ptrtoint_Word(_rawAddress)))
   }
 }
 
@@ -124,6 +129,9 @@ extension _MutexHandle {
   @available(SwiftStdlib 6.0, *)
   @usableFromInline
   internal borrowing func _lockSlow() {
+    // Every return from this function has acquired the lock in code TSan can't see.
+    defer { storage._tsanAcquire() }
+
     // Before relinquishing control to the kernel to block this particular
     // thread, run a little spin lock to keep this thread busy in the scenario
     // where the current owner thread's critical section is somewhat quick. We

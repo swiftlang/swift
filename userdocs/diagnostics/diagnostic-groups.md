@@ -34,6 +34,7 @@ Or upgrade all warnings except deprecated declaration to errors:
 - <doc:implementation-only-deprecated>
 - <doc:dynamic-exclusivity>
 - <doc:embedded-restrictions>
+- <doc:non-embedded-module-skipped>
 - <doc:existential-type>
 - <doc:explicit-sendable-annotations>
 - <doc:preconcurrency-import>
@@ -66,6 +67,7 @@ Or upgrade all warnings except deprecated declaration to errors:
 - <doc:unnecessary-unsafe>
 - <doc:unsupported-scoped-import>
 - <doc:untyped-throws>
+- <doc:unused-attribute-outside-abi>
 - <doc:unused-import-access>
 - <doc:no-use-throwing-unstructured-task>
 - <doc:no-usage>
@@ -92,6 +94,7 @@ Or upgrade all warnings except deprecated declaration to errors:
 - <doc:implementation-only-deprecated>
 - <doc:dynamic-exclusivity>
 - <doc:embedded-restrictions>
+- <doc:non-embedded-module-skipped>
 - <doc:existential-type>
 - <doc:explicit-sendable-annotations>
 - <doc:preconcurrency-import>
@@ -148,6 +151,7 @@ Or upgrade all warnings except deprecated declaration to errors:
 - <doc:mutable-global-variable>
 - <doc:unsupported-scoped-import>
 - <doc:untyped-throws>
+- <doc:unused-attribute-outside-abi>
 - <doc:unused-import-access>
 - <doc:no-use-throwing-unstructured-task>
 - <doc:no-usage>
@@ -156,3 +160,4 @@ Or upgrade all warnings except deprecated declaration to errors:
 - <doc:useless-conditional-statement>
 - <doc:existential-member-access-limitations>
 - <doc:variable-never-mutated>
+- <doc:witness-from-hidden-import>

@@ -1,8 +1,7 @@
-// RUN: %target-run-simple-swift(-Xfrontend -prespecialize-generic-metadata -target %target-future-triple -enable-experimental-feature NoncopyableCasting -parse-as-library) | %FileCheck %s
-// RUN: %target-run-simple-swift(-O -Xfrontend -prespecialize-generic-metadata -target %target-future-triple -enable-experimental-feature NoncopyableCasting -parse-as-library) | %FileCheck %s
+// RUN: %target-run-simple-swift(-Xfrontend -prespecialize-generic-metadata -target %target-future-triple -parse-as-library) | %FileCheck %s
+// RUN: %target-run-simple-swift(-O -Xfrontend -prespecialize-generic-metadata -target %target-future-triple -parse-as-library) | %FileCheck %s
 
 // REQUIRES: executable_test
-// REQUIRES: swift_feature_NoncopyableCasting
 // UNSUPPORTED: use_os_stdlib
 // UNSUPPORTED: back_deployment_runtime
 

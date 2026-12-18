@@ -463,7 +463,9 @@ public:
   }
 
   /// Like getNumDirectSILResults but @out tuples, which are not flattened in
-  /// the return type, are recursively flattened in the count.
+  /// the return type, are recursively flattened in the count, except results of a
+  /// borrow or mutate accessors which are never flattened, so they
+  /// count as one.
   template <bool _ = false>
   unsigned getNumExpandedDirectSILResults(TypeExpansionContext context) const;
 
@@ -652,6 +654,9 @@ unsigned SILFunctionConventions::getNumExpandedDirectSILResults(
     TypeExpansionContext context) const {
   if (silConv.useLoweredAddresses())
     return funcTy->getNumDirectFormalResults();
+  // A borrow or mutate accessor's single result is kept whole, not flattened.
+  if (hasAddressResult() || hasGuaranteedResult())
+    return getNumDirectSILResults();
   unsigned retval = 0;
   // Worklist of elements to flatten or count.
   SmallVector<SILType, 4> flattenedElements;

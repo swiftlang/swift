@@ -24,19 +24,19 @@ using namespace irgen;
 // FIXME: Everything here brazenly assumes little-endian-ness.
 
 static llvm::Value *forcePayloadValue(EnumPayload::LazyValue &value) {
-  if (auto v = value.dyn_cast<llvm::Value *>())
+  if (auto v = dyn_cast<llvm::Value *>(value))
     return v;
-  
-  auto null = llvm::Constant::getNullValue(value.dyn_cast<llvm::Type*>());
+
+  auto null = llvm::Constant::getNullValue(dyn_cast<llvm::Type *>(value));
   value = null;
   return null;
 }
 
 static llvm::Type *getPayloadType(EnumPayload::LazyValue value) {
-  if (auto t = value.dyn_cast<llvm::Type *>())
+  if (auto t = dyn_cast<llvm::Type *>(value))
     return t;
-  
-  return value.dyn_cast<llvm::Value *>()->getType();
+
+  return dyn_cast<llvm::Value *>(value)->getType();
 }
 
 // Clear bits starting from the most significant until the number
@@ -567,7 +567,7 @@ void EnumPayload::emitScatterBits(IRGenModule &IGM,
     auto partValue = irgen::emitScatterBits(IGM, builder, partMask, value, offset);
 
     // If necessary OR with the existing value.
-    if (auto existingValue = pv.dyn_cast<llvm::Value*>()) {
+    if (auto existingValue = dyn_cast<llvm::Value *>(pv)) {
       if (partType != partValue->getType()) {
         existingValue = builder.CreateBitOrPointerCast(existingValue,
                                                  partValue->getType());
@@ -609,7 +609,7 @@ EnumPayload::emitGatherSpareBits(IRGenFunction &IGF,
   llvm::Value *spareBitValue = nullptr;
   for (auto &pv : PayloadValues) {
     // If this value is zero, it has nothing to add to the spare bits.
-    auto v = pv.dyn_cast<llvm::Value*>();
+    auto v = dyn_cast<llvm::Value *>(pv);
     if (!v) {
       spareBitReader.skip(DL.getTypeSizeInBits(cast<llvm::Type *>(pv)));
       continue;
@@ -673,7 +673,7 @@ void EnumPayload::print(llvm::raw_ostream &OS) {
     OS << '\n';
   }
   for (LazyValue pv : PayloadValues) {
-    if (auto *v = pv.dyn_cast<llvm::Value*>()) {
+    if (auto *v = dyn_cast<llvm::Value *>(pv)) {
       OS << "value: ";
       v->print(OS);
       OS << '\n';

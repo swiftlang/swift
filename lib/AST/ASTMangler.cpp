@@ -105,7 +105,7 @@ bool ASTMangler::tryMangleSubstitution(const Decl *decl) {
   return Mangler::tryMangleSubstitution(decl);
 }
 
-InvertibleProtocolSet ASTMangler::inversesAllowed(const Decl *decl) {
+InvertibleProtocolSet ASTMangler::inversesAllowed(const Decl *decl) const {
   if (!decl)
     return InvertibleProtocolSet::allKnown();
 
@@ -113,13 +113,19 @@ InvertibleProtocolSet ASTMangler::inversesAllowed(const Decl *decl) {
     if (auto *storage = accessor->getStorage())
       decl = storage;
 
+  // The ABI-only decl determines the mangling, so honor the attribute on it
+  // rather than on its API counterpart.
+  if (auto *abiDecl = getABIDecl(decl))
+    decl = abiDecl;
+
   if (auto *attr = decl->getAttrs().getAttribute<PreInverseGenericsAttr>())
     return attr->getAllowedInverses(decl);
 
   return InvertibleProtocolSet::allKnown();
 }
 
-InvertibleProtocolSet ASTMangler::inversesAllowedIn(const DeclContext *ctx) {
+InvertibleProtocolSet
+ASTMangler::inversesAllowedIn(const DeclContext *ctx) const {
   assert(ctx);
   return inversesAllowed(ctx->getInnermostDeclarationDeclContext());
 }
@@ -3841,6 +3847,11 @@ void ASTMangler::appendRequirement(const Requirement &reqt,
 
   switch (reqt.getKind()) {
   case RequirementKind::Layout:
+    // For now, we erase AnyReference at runtime,
+    // just like we do for marker protocols.
+    if (!AllowMarkerProtocols &&
+        reqt.getLayoutConstraint()->isObjectReference())
+      return;
     break;
   case RequirementKind::Conformance: {
     // If we don't allow marker protocols but we have one here, skip it.
@@ -4754,6 +4765,9 @@ void ASTMangler::appendOpParamForLayoutConstraint(LayoutConstraint layout) {
   case LayoutConstraintKind::NativeRefCountedObject:
     appendOperatorParam("N");
     break;
+  case LayoutConstraintKind::ObjectReference:
+    appendOperatorParam("O");
+    break;
   case LayoutConstraintKind::Class:
     appendOperatorParam("C");
     break;
@@ -5017,7 +5031,7 @@ void ASTMangler::appendMacroExpansionContext(
   {
     auto parent = ASTNode::getFromOpaqueValue(generatedSourceInfo->astNode);
     if (auto expr =
-            cast_or_null<MacroExpansionExpr>(parent.dyn_cast<Expr *>())) {
+            cast_or_null<MacroExpansionExpr>(dyn_cast<Expr *>(parent))) {
       outerExpansionLoc = expr->getLoc();
       baseName = expr->getMacroName().getBaseName();
       discriminator = expr->getDiscriminator();
@@ -5227,7 +5241,7 @@ struct CastInfo<To, const DeclOrEnclosingContext>
 } // end namespace llvm
 
 const DeclContext *DeclOrEnclosingContext::getEnclosingContext() const {
-  if (auto decl = dyn_cast<const Decl *>()) {
+  if (auto decl = llvm::dyn_cast<const Decl *>(*this)) {
     return decl->getDeclContext();
   }
 
@@ -5280,7 +5294,7 @@ std::string ASTMangler::mangleAttachedMacroExpansion(
     auto precheckedMangleContext =
         getPrecheckedLocalContextDiscriminator(Context, decl, name);
     if (auto mangleDecl = dyn_cast_or_null<ValueDecl>(
-            precheckedMangleContext.first.dyn_cast<const Decl *>())) {
+            dyn_cast<const Decl *>(precheckedMangleContext.first))) {
       appendContextOf(mangleDecl, nullBase);
     } else {
       appendContext(

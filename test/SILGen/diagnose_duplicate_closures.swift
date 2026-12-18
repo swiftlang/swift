@@ -1,3 +1,5 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values -module-name diagnose_duplicate_closures -verify -disable-ast-verifier -debug-duplicate-closure-discriminators %s
+// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values -module-name diagnose_duplicate_closures -verify -disable-ast-verifier -debug-duplicate-closure-discriminators %s
 // RUN: %target-swift-emit-silgen -verify -disable-ast-verifier -debug-duplicate-closure-discriminators %s > /dev/null
 
 _ = {} // expected-note {{other definition here}}

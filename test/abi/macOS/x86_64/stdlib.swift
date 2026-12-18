@@ -755,6 +755,7 @@ Added: _$sSo19_SwiftStdlibVersionasE6v6_2_0ABvpZMV
 Added: _$sSo19_SwiftStdlibVersionasE6v6_3_0ABvpZMV
 Added: _$sSo19_SwiftStdlibVersionasE6v6_4_0ABvpZMV
 Added: _$sSo19_SwiftStdlibVersionasE6v6_5_0ABvpZMV
+Added: _$sSo19_SwiftStdlibVersionasE6v6_6_0ABvpZMV
 Added: _$ss7Float80V12signalingNaNABvpZMV
 Added: _$ss7Float80V13_exponentBiasSuvpZMV
 Added: _$ss7Float80V13_quietNaNMasks6UInt64VvpZMV
@@ -1380,11 +1381,8 @@ Added: _swift_tupleWitnesses_pod_noninline
 // Recover the dynamic type of a COM interface through ISwiftObject.
 Added: _swift_getCOMDynamicType
 
-// Cell and ConstCell
+// Cell and MutableCell
 Added: _$ss4CellVMa
 Added: _$ss4CellVMn
-Added: _$ss9ConstCellVMa
-Added: _$ss9ConstCellVMn
-
-// Removed: _createOffsetBasedKeyPath
-Removed: _$ss25_createOffsetBasedKeyPath4root5value6offsets03AnydE0CypXp_ypXpSitF
+Added: _$ss11MutableCellVMa
+Added: _$ss11MutableCellVMn

@@ -109,6 +109,16 @@ func missingUnsafeMixed(
   _ c: borrowing CInt // expected-note{{C++ callers may modify parameter 'c' through another reference during the call}}
 ) { b += a + c }
 
+// A method of a value type also gets a note for `self`.
+extension Absorber {
+  // expected-error@+3{{instance method 'absorb' must be marked '@unsafe' to implement C++ function 'absorb'}}{{-1:3-3=@unsafe }}
+  // expected-note@+2{{C++ code may violate exclusive access to 'self' during the call}}
+  @cxx @implementation
+  mutating func absorb(
+    _ x: borrowing CInt // expected-note{{C++ callers may modify parameter 'x' through another reference during the call}}
+  ) { total += x }
+}
+
 // expected-error@+2{{global function 'missingUnsafeUnnamed' must be marked '@unsafe' to implement C++ function 'missingUnsafeUnnamed'}}{{-1:1-1=@unsafe }}
 @cxx @implementation
 func missingUnsafeUnnamed(

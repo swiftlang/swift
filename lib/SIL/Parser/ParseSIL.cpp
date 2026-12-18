@@ -1352,9 +1352,9 @@ bool SILParser::parseSILType(SILType &Result,
   parsedAttrs.parse(P);
 
   // Global functions are implicitly @convention(thin) if not specified otherwise.
-  if (IsFuncDecl && !llvm::any_of(parsedAttrs.Attributes,
-                                  [](TypeOrCustomAttr attr) {
-        if (auto typeAttr = attr.dyn_cast<TypeAttribute*>())
+  if (IsFuncDecl &&
+      !llvm::any_of(parsedAttrs.Attributes, [](TypeOrCustomAttr attr) {
+        if (auto typeAttr = dyn_cast<TypeAttribute *>(attr))
           return isa<ConventionTypeAttr>(typeAttr);
         return false;
       })) {
@@ -3021,6 +3021,7 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
   case SILInstructionKind::BeginApplyInst:
   case SILInstructionKind::PartialApplyInst:
   case SILInstructionKind::TryApplyInst:
+  case SILInstructionKind::TryBeginApplyInst:
     if (parseCallInstruction(InstLoc, Opcode, B, ResultVal))
       return true;
     break;
@@ -4924,6 +4925,9 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
   case SILInstructionKind::UnconditionalCheckedCastInst: {
     CheckedCastInstOptions options = parseCheckedCastInstOptions(nullptr);
 
+    if (parseASTType(SourceType) || parseVerbatim("in"))
+      return true;
+
     if (parseTypedValueRef(Val, B) || parseVerbatim("to") ||
         parseASTType(TargetType))
       return true;
@@ -4935,9 +4939,8 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
 
     auto opaque = Lowering::AbstractionPattern::getOpaque();
     ResultVal = B.createUnconditionalCheckedCast(
-        InstLoc, options, Val,
-        F->getLoweredType(opaque, TargetType), TargetType,
-        forwardingOwnership);
+        InstLoc, options, Val, SourceType,
+        F->getLoweredType(opaque, TargetType), TargetType, forwardingOwnership);
     break;
   }
 
@@ -7573,7 +7576,8 @@ bool SILParser::parseCallInstruction(SILLocation InstLoc,
                  "to not be a coroutine");
       return true;
     }
-  } else if (Opcode == SILInstructionKind::BeginApplyInst) {
+  } else if (Opcode == SILInstructionKind::BeginApplyInst ||
+             Opcode == SILInstructionKind::TryBeginApplyInst) {
     if (FTI->getCoroutineKind() != SILCoroutineKind::YieldOnce &&
         FTI->getCoroutineKind() != SILCoroutineKind::YieldOnce2) {
       P.diagnose(TypeLoc, diag::expected_sil_type_kind,
@@ -7661,7 +7665,8 @@ bool SILParser::parseCallInstruction(SILLocation InstLoc,
         isNested ? *isNested : StackAllocationIsNested);
     break;
   }
-  case SILInstructionKind::TryApplyInst: {
+  case SILInstructionKind::TryApplyInst:
+  case SILInstructionKind::TryBeginApplyInst: {
     Identifier normalBBName, errorBBName;
     SourceLoc normalBBLoc, errorBBLoc;
     if (P.parseToken(tok::comma, diag::expected_tok_in_sil_instr, ",") ||
@@ -7685,6 +7690,12 @@ bool SILParser::parseCallInstruction(SILLocation InstLoc,
 
     SILBasicBlock *normalBB = getBBForReference(normalBBName, normalBBLoc);
     SILBasicBlock *errorBB = getBBForReference(errorBBName, errorBBLoc);
+    if (Opcode == SILInstructionKind::TryBeginApplyInst) {
+      ResultVal = B.createTryBeginApply(InstLoc, FnVal, subs, args, normalBB,
+                                        errorBB, ApplyOpts, nullptr,
+                                        isolationCrossing);
+      break;
+    }
     ResultVal = B.createTryApply(InstLoc, FnVal, subs, args, normalBB, errorBB,
                                  ApplyOpts, nullptr, isolationCrossing);
     break;

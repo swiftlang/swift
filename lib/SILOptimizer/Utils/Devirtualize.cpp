@@ -749,6 +749,8 @@ replaceApplySite(SILBuilder &builder, SILPassManager *pm, SILLocation loc, Apply
     return replaceBeginApplyInst(builder, pm, loc, oldBAI, newFn, newSubs, newArgs,
                                  newArgBorrows);
   }
+  case ApplySiteKind::TryBeginApplyInst:
+    llvm_unreachable("try_begin_apply is not devirtualized");
   case ApplySiteKind::PartialApplyInst: {
     assert(newArgBorrows.empty());
     auto *oldPAI = cast<PartialApplyInst>(oldAS);
@@ -811,6 +813,11 @@ bool swift::canDevirtualizeClassMethod(FullApplySite applySite, ClassDecl *cd,
                           << *applySite.getInstruction());
 
   if (hasReborrowedBorrowAccessorResult(applySite)) {
+    return false;
+  }
+
+  // TODO: Devirtualize try_begin_apply.
+  if (isa<TryBeginApplyInst>(applySite)) {
     return false;
   }
 
@@ -1315,6 +1322,11 @@ static bool isNonGenericThunkOfGenericExternalFunction(SILFunction *thunk) {
 }
 
 static bool canDevirtualizeWitnessMethod(ApplySite applySite, bool isMandatory) {
+  // TODO: Devirtualize try_begin_apply.
+  if (isa<TryBeginApplyInst>(applySite.getInstruction())) {
+    return false;
+  }
+
   SILFunction *f;
   SILWitnessTable *wt;
 

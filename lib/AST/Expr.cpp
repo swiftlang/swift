@@ -2055,7 +2055,7 @@ BraceStmt *ClosureExpr::getExpandedBody() {
     auto macroSourceFile = module->getSourceFileContainingLocation(bufferStart);
 
     if (macroSourceFile->getTopLevelItems().size() == 1) {
-      auto stmt = macroSourceFile->getTopLevelItems()[0].dyn_cast<Stmt *>();
+      auto stmt = dyn_cast<Stmt *>(macroSourceFile->getTopLevelItems()[0]);
       macroExpandedBody = dyn_cast<BraceStmt>(stmt);
     }
   }
@@ -2644,12 +2644,12 @@ SingleValueStmtExpr *SingleValueStmtExpr::createWithWrappedBranches(
     assert(isa<Expr *>(result) || isa<Stmt *>(result));
 
     // Wrap a statement in a SingleValueStmtExpr.
-    if (auto *S = result.dyn_cast<Stmt *>()) {
+    if (auto *S = dyn_cast<Stmt *>(result)) {
       result = SingleValueStmtExpr::createWithWrappedBranches(ctx, S, DC,
                                                               mustBeExpr);
     }
     // Wrap an expression in an implicit 'then <expr>'.
-    if (auto *E = result.dyn_cast<Expr *>())
+    if (auto *E = dyn_cast<Expr *>(result))
       result = ThenStmt::createImplicit(ctx, E);
   }
   return SVE;
@@ -2717,7 +2717,7 @@ bool SingleValueStmtExpr::isLastElementImplicitResult(
   if (isa<Expr *>(elt))
     return true;
 
-  if (auto *S = elt.dyn_cast<Stmt *>()) {
+  if (auto *S = dyn_cast<Stmt *>(elt)) {
     if (mustBeSingleValueStmt) {
       // If this must be a SingleValueStmtExpr, we can eagerly take any
       // exhaustive if, switch, and do statement.
@@ -2749,7 +2749,7 @@ ThenStmt *SingleValueStmtExpr::getThenStmtFrom(BraceStmt *BS) {
    return nullptr;
 
   // Must be the last statement in the brace.
-  return dyn_cast_or_null<ThenStmt>(BS->getLastElement().dyn_cast<Stmt *>());
+  return dyn_cast_or_null<ThenStmt>(dyn_cast<Stmt *>(BS->getLastElement()));
 }
 
 SourceRange SingleValueStmtExpr::getSourceRange() const {
@@ -2821,7 +2821,7 @@ void InterpolatedStringLiteralExpr::forEachSegment(ASTContext &Ctx,
     llvm::function_ref<void(bool, CallExpr *)> callback) {
   auto appendingExpr = getAppendingExpr();
   for (auto stmt : appendingExpr->getBody()->getElements()) {
-    if (auto expr = stmt.dyn_cast<Expr*>()) {
+    if (auto expr = dyn_cast<Expr *>(stmt)) {
       if (auto call = dyn_cast<CallExpr>(expr)) {
         DeclName name;
         if (auto fn = call->getCalledValue()) {
@@ -2850,7 +2850,7 @@ TapExpr::TapExpr(Expr * SubExpr, BraceStmt *Body)
 }
 
 VarDecl * TapExpr::getVar() const {
-  return dyn_cast<VarDecl>(Body->getFirstElement().dyn_cast<Decl *>());
+  return dyn_cast<VarDecl>(dyn_cast<Decl *>(Body->getFirstElement()));
 }
 
 SourceRange TapExpr::getSourceRange() const {
@@ -2911,7 +2911,7 @@ TypeJoinExpr::TypeJoinExpr(llvm::PointerUnion<DeclRefExpr *, TypeBase *> result,
     : Expr(ExprKind::TypeJoin, /*implicit=*/true, Type()), Var(nullptr),
       SVE(SVE) {
 
-  if (auto *varRef = result.dyn_cast<DeclRefExpr *>()) {
+  if (auto *varRef = dyn_cast<DeclRefExpr *>(result)) {
     assert(varRef);
     Var = varRef;
   } else {
@@ -3116,7 +3116,7 @@ Type ThrownErrorDestination::getThrownErrorType() const {
   if (!*this)
     return Type();
 
-  if (auto type = storage.dyn_cast<TypeBase *>())
+  if (auto type = dyn_cast<TypeBase *>(storage))
     return Type(type);
 
   auto conversion = cast<Conversion *>(storage);
@@ -3127,7 +3127,7 @@ Type ThrownErrorDestination::getContextErrorType() const {
   if (!*this)
     return Type();
 
-  if (auto type = storage.dyn_cast<TypeBase *>())
+  if (auto type = dyn_cast<TypeBase *>(storage))
     return Type(type);
 
   auto conversion = cast<Conversion *>(storage);

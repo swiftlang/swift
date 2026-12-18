@@ -13,6 +13,7 @@
 #include "IRGenModule.h"
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ClangModuleLoader.h"
+#include "swift/AST/DiagnosticsIRGen.h"
 #include "swift/AST/Expr.h"
 #include "swift/AST/IRGenOptions.h"
 #include "swift/AST/ImportCache.h"
@@ -192,11 +193,21 @@ public:
   bool shouldVisitImplicitCode() const { return true; }
 };
 
-// Defaulted default constructors don't have a body until Sema defines them.
-bool isUndefinedDefaultedDefaultConstructor(const clang::FunctionDecl *fd) {
-  auto *ctor = dyn_cast<clang::CXXConstructorDecl>(fd);
-  return ctor && ctor->isDefaultConstructor() && ctor->isDefaulted() &&
-         !ctor->isDeleted() && !ctor->doesThisDeclarationHaveABody();
+// Define \p decl if it is an inline C++ constructor that Clang has declared but
+// not defined, such as a defaulted or inheriting constructor, so that its body
+// can be emitted. Diagnoses errors in that definition.
+void defineConstructorIfNeeded(IRGenModule &IGM, const clang::Decl *decl) {
+  auto *ctor = dyn_cast<clang::CXXConstructorDecl>(decl);
+  if (!ctor || ctor->hasBody() || !ctor->isInlined())
+    return;
+
+  auto *loader = IGM.Context.getClangModuleLoader();
+  clang::DiagnosticErrorTrap trap(loader->getClangSema().getDiagnostics());
+  loader->defineConstructorIfNeeded(ctor);
+  if (trap.hasErrorOccurred())
+    IGM.Context.Diags.diagnose(
+        loader->importSourceLocation(ctor->getLocation()),
+        diag::failed_emit_cxx_constructor, ctor->getParent());
 }
 
 // If any (re)declaration of `decl` contains executable code, returns that
@@ -223,10 +234,6 @@ clang::Decl *getDeclWithExecutableCode(clang::Sema &clangSema,
         fd->getDefaultedComparisonKind() !=
             clang::DefaultedComparisonKind::None)
       return fd;
-
-    // Likewise for a defaulted default constructor.
-    if (isUndefinedDefaultedDefaultConstructor(fd))
-      return fd;
   } else if (auto vd = dyn_cast<clang::VarDecl>(decl)) {
     clang::VarDecl *initializingDecl = vd->getInitializingDeclaration();
     if (initializingDecl) {
@@ -249,6 +256,8 @@ void IRGenModule::emitClangDecl(const clang::Decl *decl) {
 
   ClangModuleLoader *clangModuleLoader = Context.getClangModuleLoader();
   auto &clangSema = clangModuleLoader->getClangSema();
+
+  defineConstructorIfNeeded(*this, decl);
 
   // Fast path for the case where `decl` doesn't contain executable code, so it
   // can't reference any other declarations that we would need to emit.
@@ -317,9 +326,7 @@ void IRGenModule::emitClangDecl(const clang::Decl *decl) {
           clangSema.DefineDefaultedComparison(fn->getLocation(), fn, DCK);
       }
 
-      if (isUndefinedDefaultedDefaultConstructor(fn))
-        clangSema.DefineImplicitDefaultConstructor(
-            fn->getLocation(), cast<clang::CXXConstructorDecl>(fn));
+      defineConstructorIfNeeded(*this, fn);
     }
 
     if (clang::Decl *executableDecl =
@@ -377,6 +384,58 @@ void IRGenModule::emitClangDecl(const clang::Decl *decl) {
     }
 
     ClangCodeGen->HandleTopLevelDecl(clang::DeclGroupRef(next));
+  }
+}
+
+void IRGenModule::emitClangModuleInitializers() {
+  if (!Context.LangOpts.EnableCXXInterop)
+    return;
+
+  auto &clangContext = *const_cast<clang::ASTContext *>(ClangASTContext);
+  bool emitStrongExternal =
+      Context.LangOpts.hasFeature(Feature::EmitAllClangModuleInitializers);
+
+  llvm::SmallPtrSet<clang::Module *, 16> visited;
+
+  // Like Clang CodeGen, emit each module's initializers in order and visit an
+  // imported module at its ImportDecl, so initializers run in the order they
+  // would if the headers were included textually.
+  std::function<void(clang::Module *)> visit = [&](auto *mod) {
+    if (!mod || !visited.insert(mod).second)
+      return;
+
+    for (clang::Decl *init : clangContext.getModuleInitializers(mod)) {
+      if (auto *importDecl = dyn_cast<clang::ImportDecl>(init)) {
+        visit(importDecl->getImportedModule());
+        continue;
+      }
+
+      // Clang lists strong external definitions because another TU might
+      // need the symbol, not for their initializers. Emitting them would
+      // duplicate the definition in the library that owns the header.
+      if (auto *var = dyn_cast<clang::VarDecl>(init);
+          var && !emitStrongExternal &&
+          !clang::isDiscardableGVALinkage(
+              clangContext.GetGVALinkageForVariable(var))) {
+        continue;
+      }
+
+      emitClangDecl(init);
+    }
+
+    // Like Clang, skip explicit submodules; they must be imported explicitly.
+    for (clang::Module *submodule : mod->submodules()) {
+      if (!submodule->IsExplicit)
+        visit(submodule);
+    }
+  };
+
+  SmallVector<ImportedModule, 8> imports;
+  getSwiftModule()->getImportedModules(imports,
+                                       ModuleDecl::getImportFilterLocal());
+  for (auto &import : imports) {
+    visit(const_cast<clang::Module *>(
+        import.importedModule->findUnderlyingClangModule()));
   }
 }
 

@@ -1045,7 +1045,7 @@ static ValueDecl *
 handleASTNodeForDerivation(ASTContext &C, DerivedConformance &derived,
                            ASTNode node, bool addNonIsolated = true,
                            bool getterShouldBeImmutableComputed = true) {
-  auto *decl = node.dyn_cast<Decl *>();
+  auto *decl = dyn_cast<Decl *>(node);
   if (!decl)
     return nullptr;
 
@@ -1159,9 +1159,9 @@ swift::deriveRequirementViaMacro(DerivedConformance &derived,
         diag::failed_to_expand_derived_conformance, derived.getProtocolType());
     return nullptr;
   }
-  
+
   expansion->forEachExpandedNode([&](ASTNode node) {
-    auto *decl = node.dyn_cast<Decl *>();
+    auto *decl = dyn_cast<Decl *>(node);
     if (!decl)
       return;
     auto *vDecl = dyn_cast<ValueDecl>(decl);
@@ -1276,6 +1276,8 @@ static void printAvailabilityQuery(llvm::raw_ostream &out,
   out << ", constantResult: ";
   auto constantResult = query.getConstantResult();
   out << (constantResult ? ((*constantResult) ? "true" : "false") : "nil");
+  out << ", mustBeSpecifiedAlone: "
+      << (query.getDomain().mustBeSpecifiedAlone() ? "true" : "false");
   out << ")";
 }
 

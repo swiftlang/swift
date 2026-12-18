@@ -144,7 +144,7 @@ private:
   // instead of (#OpenScopes)*(#Applies).
   struct BBState {
     using DenseAccessSet = llvm::SmallDenseSet<BeginAccessInst *, 4>;
-    using DenseCoroutineSet = llvm::SmallDenseSet<BeginApplyInst *, 4>;
+    using DenseCoroutineSet = llvm::SmallDenseSet<SILInstruction *, 4>;
 
     DenseAccessSet inScopeAccesses;
     DenseCoroutineSet inScopeCoroutines;
@@ -209,7 +209,8 @@ DominatedAccessAnalysis::Result DominatedAccessAnalysis::analyze() && {
         continue;
       }
       if (auto *endApply = dyn_cast<EndApplyInst>(&I)) {
-        bool erased = state.inScopeCoroutines.erase(endApply->getBeginApply());
+        bool erased = state.inScopeCoroutines.erase(
+            endApply->getBeginApply().getInstruction());
         (void)erased;
         assert(erased);
         continue;
@@ -231,6 +232,15 @@ DominatedAccessAnalysis::Result DominatedAccessAnalysis::analyze() && {
       SILBasicBlock *succBB = successors[succIdx].getBB();
       if (succBB == BB)
         continue;
+
+      // A try_begin_apply's coroutine is in scope only in its normal block.
+      if (auto *tbai = dyn_cast<TryBeginApplyInst>(BB->getTerminator());
+          tbai && succIdx == TryApplyInstBase::NormalIdx) {
+        BBState normalState = state;
+        normalState.inScopeCoroutines.insert(tbai);
+        blockStateMap.try_emplace(succBB, std::move(normalState));
+        continue;
+      }
 
       if (succIdx != numSucc - 1)
         blockStateMap.try_emplace(succBB, state);

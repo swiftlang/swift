@@ -18,6 +18,7 @@
 
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/Types.h"
+#include "swift/ClangImporter/ClangImporter.h"
 
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/CanonicalType.h"
@@ -39,11 +40,23 @@ clang::CanQualType IRGenModule::getClangType(SILParameterInfo params,
                                              CanSILFunctionType funcTy) {
   auto paramTy = params.getSILStorageType(getSILModule(), funcTy,
                                           getMaximalTypeExpansionContext());
+  // A `Ref` of a cell is passed like the reference or pointer it spells, as
+  // a pointer to `T`.
+  bool isConst;
+  if (Type referent =
+          importer::getCellReferent(paramTy.getASTType(), isConst)) {
+    auto pointee = getClangType(referent->getCanonicalType());
+    if (isConst)
+      pointee = getClangASTContext().getCanonicalType(pointee.withConst());
+    return getClangASTContext().getPointerType(pointee);
+  }
   auto clangType = getClangType(paramTy);
   // @block_storage types must be @inout_aliasable and have
   // special lowering
   if (!paramTy.is<SILBlockStorageType>()) {
-    if (params.isIndirectMutating()) {
+    // A C++ rvalue reference may be moved from, so it is not const.
+    if (params.isIndirectMutating() ||
+        params.getConvention() == ParameterConvention::Indirect_In_CXX) {
       return getClangASTContext().getPointerType(clangType);
     }
     if (params.isFormalIndirect() &&

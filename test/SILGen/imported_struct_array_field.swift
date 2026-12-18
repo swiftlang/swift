@@ -1,14 +1,14 @@
 // RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values -enable-objc-interop -disable-objc-attr-requires-foundation-module %clang-importer-sdk %s
 // RUN: %target-swift-emit-silgen -enable-objc-interop -disable-objc-attr-requires-foundation-module %clang-importer-sdk %s | %FileCheck %s --check-prefix=LEGACY
 
-// RUN: %target-swift-emit-silgen -enable-objc-interop -disable-objc-attr-requires-foundation-module %clang-importer-sdk %s -enable-experimental-feature ModernImportedCArrays -target %target-has-inline-array-triple | %FileCheck %s --check-prefix=MODERN
-// REQUIRES: swift_feature_ModernImportedCArrays
+// RUN: %target-swift-emit-silgen -enable-objc-interop -disable-objc-attr-requires-foundation-module %clang-importer-sdk %s -enable-experimental-feature ImportInlineArrays -target %target-has-inline-array-triple | %FileCheck %s --check-prefix=MODERN
+// REQUIRES: swift_feature_ImportInlineArrays
 
 import ctypes
 
 // LEGACY-LABEL: sil shared [transparent] [serialized] [ossa] @$sSo27StructWithArrayTypedefFieldV{{[_0-9a-zA-Z]*}}fC : $@convention(method) (Int32, Int32, Int32, Int32, @thin StructWithArrayTypedefField.Type) -> StructWithArrayTypedefField
 // MODERN-LABEL: sil shared [transparent] [serialized]{{ \[available 26.0.0\] | }}[ossa] @$sSo27StructWithArrayTypedefFieldV{{[_0-9a-zA-Z$]*}}fC : $@convention(method) (InlineArray<4, Int32>, @thin StructWithArrayTypedefField.Type) -> StructWithArrayTypedefField
-#if hasFeature(ModernImportedCArrays)
+#if hasFeature(ImportInlineArrays)
 func useImportedArrayTypedefInit() -> StructWithArrayTypedefField {
   return StructWithArrayTypedefField(small: [0, 0, 0, 0])
 }
@@ -24,7 +24,7 @@ func useImportedArrayTypedefInit() -> StructWithArrayTypedefField {
 // MODERN-LABEL: sil hidden [ossa] @$s{{.*}}readAnonymousUnionElement
 // LEGACY-LABEL: sil hidden [ossa] @$s{{.*}}writeAnonymousUnionElement
 // MODERN-LABEL: sil hidden [ossa] @$s{{.*}}writeAnonymousUnionElement
-#if hasFeature(ModernImportedCArrays)
+#if hasFeature(ImportInlineArrays)
 func readAnonymousUnionElement(_ s: StructWithAnonymousUnionArray) -> CChar {
   s.name[0]
 }
@@ -55,7 +55,7 @@ func writeAnonymousUnionElement(_ s: inout StructWithAnonymousUnionArray) {
 // MODERN: [[CAST:%.*]] = unchecked_addr_cast [[FIELD]] to $*InlineArray<4, Int32>
 // MODERN: assign {{%.*}} to [[CAST]]
 // MODERN: end_access [[ACCESS]]
-#if hasFeature(ModernImportedCArrays)
+#if hasFeature(ImportInlineArrays)
 func writeArrayField(_ s: inout StructWithPlainAndArrayFields,
                      _ a: InlineArray<4, CInt>) {
   s.small = a
@@ -71,7 +71,7 @@ func writeArrayField(_ s: inout StructWithPlainAndArrayFields,
 
 // LEGACY-LABEL: sil shared [transparent] [serialized] [ossa] @$sSo24StructWithPointerToArrayV{{[_0-9a-zA-Z]*}}fC : $@convention(method) (Optional<UnsafeMutablePointer<(Int32, Int32, Int32, Int32)>>, Int32, @thin StructWithPointerToArray.Type) -> StructWithPointerToArray
 // MODERN-LABEL: sil shared [transparent] [serialized]{{ \[available 26.0.0\] | }}[ossa] @$sSo24StructWithPointerToArrayV{{[_0-9a-zA-Z$]*}}fC : $@convention(method) (Optional<UnsafeMutablePointer<InlineArray<4, Int32>>>, Int32, @thin StructWithPointerToArray.Type) -> StructWithPointerToArray
-#if hasFeature(ModernImportedCArrays)
+#if hasFeature(ImportInlineArrays)
 func usePointerToArrayInit(
     _ p: UnsafeMutablePointer<InlineArray<4, CInt>>?
 ) -> StructWithPointerToArray {
@@ -86,7 +86,7 @@ func usePointerToArrayInit(
 #endif
 
 // MODERN-LABEL: sil shared [transparent] [serialized]{{ \[available 26.0.0\] | }}[ossa] @$sSo28StructWithPointerToHugeArrayV{{[_0-9a-zA-Z$]*}}fC : $@convention(method) (Optional<UnsafeMutablePointer<InlineArray<5000, Int32>>>, Int32, @thin StructWithPointerToHugeArray.Type) -> StructWithPointerToHugeArray
-#if hasFeature(ModernImportedCArrays)
+#if hasFeature(ImportInlineArrays)
 func usePointerToHugeArrayInit(
     _ p: UnsafeMutablePointer<InlineArray<5000, CInt>>?
 ) -> StructWithPointerToHugeArray {

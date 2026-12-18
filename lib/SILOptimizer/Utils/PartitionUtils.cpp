@@ -193,6 +193,8 @@ void PartitionOp::print(llvm::raw_ostream &os, bool extraSpace) const {
     break;
   case PartitionOpKind::Send: {
     os << "send ";
+    if (getOptions().contains(PartitionOp::Flag::SendDespiteMatchingIsolation))
+      os << "[despite_matching_isolation] ";
     if (extraSpace)
       os << extraSpaceLiteral;
     os << "%%" << getOpArg1();
@@ -203,6 +205,16 @@ void PartitionOp::print(llvm::raw_ostream &os, bool extraSpace) const {
     if (extraSpace)
       os << extraSpaceLiteral;
     os << "%%" << getOpArg1();
+    break;
+  }
+  case PartitionOpKind::UndoSendByOperands: {
+    os << "undo_send_by_operands ";
+    if (extraSpace)
+      os << extraSpaceLiteral;
+    llvm::interleaveComma(getSendingOps()->data(), os, [&](Operand *op) {
+      os << "op#" << op->getOperandNumber() << " of "
+         << getSILInstructionName(op->getUser()->getKind());
+    });
     break;
   }
   case PartitionOpKind::Merge: {
@@ -356,6 +368,26 @@ bool Partition::undoSend(Element val) {
   auto iter1 = elementToRegionMap.find(val);
   assert(iter1 != elementToRegionMap.end());
   return regionToSendingOpMap.erase(iter1->second);
+}
+
+void Partition::undoSendByOperands(SendingOperandSet *sendingOps,
+                                   SendingOperandSetFactory &ptrSetFactory) {
+  SmallVector<Region, 2> unsentRegions;
+  for (auto &[region, regionSendingOps] : regionToSendingOpMap) {
+    if (regionSendingOps->hasEmptyIntersection(sendingOps))
+      continue;
+
+    // Both sets are sorted, so the remaining operands are too.
+    SmallVector<Operand *, 4> remainingOps;
+    llvm::copy_if(*regionSendingOps, std::back_inserter(remainingOps),
+                  [&](Operand *op) { return !sendingOps->count(op); });
+    if (remainingOps.empty())
+      unsentRegions.push_back(region);
+    else
+      regionSendingOps = ptrSetFactory.get(remainingOps);
+  }
+  for (Region region : unsentRegions)
+    regionToSendingOpMap.erase(region);
 }
 
 void Partition::trackNewElement(Element newElt, bool updateHistory) {
@@ -805,9 +837,14 @@ Region Partition::merge(Element fst, Element snd, bool updateHistory) {
   horizontalUpdate(snd, fstRegion, mergedElements);
   auto iter = regionToSendingOpMap.find(sndRegion);
   if (iter != regionToSendingOpMap.end()) {
-    auto operand = iter->second;
+    auto *sndOperands = iter->second;
     regionToSendingOpMap.erase(iter);
-    regionToSendingOpMap.insert({fstRegion, operand});
+    // If fstRegion was also sent, keep the operands that sent either region,
+    // so that undoing one of the sends leaves the region sent by the others.
+    auto [fstIter, inserted] =
+        regionToSendingOpMap.insert({fstRegion, sndOperands});
+    if (!inserted)
+      fstIter->second = fstIter->second->merge(sndOperands);
   }
 
   assert(is_canonical_correct());

@@ -35,6 +35,9 @@ import ArrayTests
 import AssumeIsolated
 import AsyncStreamYield
 import AsyncTree
+#if canImport(_Differentiation)
+import AutoDiffBuildingSimulator
+#endif
 import BinaryFloatingPointConversionFromBinaryInteger
 import BinaryFloatingPointProperties
 import BitCount
@@ -229,7 +232,7 @@ import SubstringTest
 import Suffix
 import SuperChars
 import TaskGroups
-import TaskIsCancelledCancellationScopes
+import TaskCancellation
 import TaskIDBenchmark
 import TaskLocalGet
 import TaskRegistryStress
@@ -265,6 +268,9 @@ register(ArrayTests.benchmarks)
 register(AssumeIsolated.benchmarks)
 register(AsyncStreamYield.benchmarks)
 register(AsyncTree.benchmarks)
+#if canImport(_Differentiation)
+register(AutoDiffBuildingSimulator.benchmarks)
+#endif
 register(BinaryFloatingPointConversionFromBinaryInteger.benchmarks)
 register(BinaryFloatingPointProperties.benchmarks)
 register(BitCount.benchmarks)
@@ -464,7 +470,7 @@ register(SubstringTest.benchmarks)
 register(Suffix.benchmarks)
 register(SuperChars.benchmarks)
 register(TaskGroups.benchmarks)
-register(TaskIsCancelledCancellationScopes.benchmarks)
+register(TaskCancellation.benchmarks)
 register(TaskIDBenchmark.benchmarks)
 register(TaskLocalGet.benchmarks)
 register(TaskRegistryStress.benchmarks)

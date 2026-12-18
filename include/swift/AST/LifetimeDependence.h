@@ -478,7 +478,10 @@ public:
 ///     @_lifetime(...) (Self) -> (Params...) -> Result
 ///
 /// Static methods cannot have lifetime dependencies involving self, so their
-/// lifetime dependencies are attached to the actual interface type.
+/// lifetime dependencies are attached to the actual interface type. The same
+/// goes for imported C++ constructors, whose metatype 'self' has no lifetime
+/// dependence index (see
+/// AbstractFunctionDecl::hasSelfInLifetimeDependenceIndices()).
 ///
 ///     (Self.Type) -> @_lifetime(...) (Params...) -> Result
 class LifetimeDependentInterface {

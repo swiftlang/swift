@@ -572,10 +572,9 @@ static const Decl *relatedDeclForAvailabilityFixit(const Decl *D) {
     D = accessor->getStorage();
   }
 
-  auto abiRole = ABIRoleInfo(D);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart()) {
+  if (auto *api = ABIRoleInfo(D).getAPICounterpart()) {
     // ABI-only decls can't have @available attributes of their own.
-    D = abiRole.getCounterpart();
+    D = api;
   }
 
   return D->getAbstractSyntaxDeclForAttributes();
@@ -870,7 +869,7 @@ static void fixAvailabilityByAddingVersionCheck(
   // let's point to it's initializer. For example, result builder
   // transform captures expressions into implicit variables.
   if (auto *PB =
-          dyn_cast_or_null<PatternBindingDecl>(NodeToWrap.dyn_cast<Decl *>())) {
+          dyn_cast_or_null<PatternBindingDecl>(dyn_cast<Decl *>(NodeToWrap))) {
     if (PB->isImplicit() && PB->getSingleVar()) {
       if (auto *init = PB->getInit(0))
         NodeToWrap = init;
@@ -1962,8 +1961,45 @@ checkExistentialForInvertibleReqs(CanType type) {
   return std::nullopt;
 }
 
-/// Older runtimes won't check for required invertible protocol conformances
-/// at runtime during a cast.
+/// Diagnose a cast involving a type that suppresses \p protocol, if the target
+/// lacks the runtime support for it.
+///
+/// \param fromExistential whether an existential suppresses it in its own
+///        layout (`any P & ~Copyable`), rather than a generic argument
+///        (`Wrapper<NC>`)
+/// \return true if diagnosed
+static bool diagnoseInverseCastingAvailability(InvertibleProtocolKind protocol,
+                                               bool fromExistential,
+                                               SourceRange refLoc,
+                                               const DeclContext *refDC) {
+  std::optional<Diag<AvailabilityDomain, AvailabilityRange>> diag;
+  switch (protocol) {
+  case InvertibleProtocolKind::Copyable:
+    diag = fromExistential
+        ? diag::availability_copyable_existential_casting_only_version_newer
+        : diag::availability_copyable_generics_casting_only_version_newer;
+    break;
+  case InvertibleProtocolKind::Escapable:
+    diag = fromExistential
+        ? diag::availability_escapable_existential_casting_only_version_newer
+        : diag::availability_escapable_generics_casting_only_version_newer;
+    break;
+  case InvertibleProtocolKind::Deinitable:
+    llvm_unreachable("nothing can suppress Deinitable");
+  }
+
+  // Enforce the availability restriction.
+  return TypeChecker::checkAvailability(
+      refLoc,
+      fromExistential
+          ? refDC->getASTContext().getParameterizedExistentialAvailability()
+          : refDC->getASTContext().getNoncopyableGenericsAvailability(),
+      *diag,
+      refDC);
+}
+
+/// Older runtimes can't check for invertible protocol conformances
+/// when casting to/from a generic type.
 ///
 /// \param srcType the source or initial type of the cast
 /// \param refLoc source location of the cast
@@ -1979,43 +2015,36 @@ static bool checkInverseGenericsCastingAvailability(Type srcType,
   // Either a generic argument that suppresses a requirement (`Wrapper<NC>`) or
   // an existential that suppresses one in its own layout (`any P & ~Copyable`).
   // Both need a runtime that understands `InvertedProtocols` requirements.
-  std::optional<InvertibleProtocolKind> missing;
-  bool fromExistential = false;
   if (auto boundTy = dyn_cast<NominalType>(type);
-      boundTy && boundTy->hasGenericArgs())
-    missing = checkGenericArgsForInvertibleReqs(boundTy);
-  if (!missing) {
-    missing = checkExistentialForInvertibleReqs(type);
-    fromExistential = missing.has_value();
+      boundTy && boundTy->hasGenericArgs()) {
+    if (auto missing = checkGenericArgsForInvertibleReqs(boundTy))
+      return diagnoseInverseCastingAvailability(
+          *missing, /*fromExistential=*/false, refLoc, refDC);
   }
-
-  if (missing) {
-    std::optional<Diag<AvailabilityDomain, AvailabilityRange>> diag;
-    switch (*missing) {
-    case InvertibleProtocolKind::Copyable:
-      diag = fromExistential
-          ? diag::availability_copyable_existential_casting_only_version_newer
-          : diag::availability_copyable_generics_casting_only_version_newer;
-      break;
-    case InvertibleProtocolKind::Escapable:
-      diag = fromExistential
-          ? diag::availability_escapable_existential_casting_only_version_newer
-          : diag::availability_escapable_generics_casting_only_version_newer;
-      break;
-    case InvertibleProtocolKind::Deinitable:
-      llvm_unreachable("nothing can suppress Deinitable");
-    }
-
-    // Enforce the availability restriction.
-    return TypeChecker::checkAvailability(
-        refLoc,
-        fromExistential
-            ? refDC->getASTContext().getParameterizedExistentialAvailability()
-            : refDC->getASTContext().getNoncopyableGenericsAvailability(),
-        *diag,
-        refDC);
-  }
+  if (auto missing = checkExistentialForInvertibleReqs(type))
+    return diagnoseInverseCastingAvailability(
+        *missing, /*fromExistential=*/true, refLoc, refDC);
   return false;
+}
+
+/// Older runtimes can't produce the metadata of an existential that suppresses
+/// an invertible protocol in its own layout, which a cast to a type containing
+/// one, such as `any P & ~Copyable` or `(any P & ~Escapable)?`, needs.
+///
+/// \return true if diagnosed
+static bool checkInverseExistentialCastTargetAvailability(
+    Type targetType, SourceRange refLoc, const DeclContext *refDC) {
+  if (!targetType) return false;
+
+  std::optional<InvertibleProtocolKind> missing;
+  targetType->getCanonicalType().findIf([&](CanType component) {
+    missing = checkExistentialForInvertibleReqs(component);
+    return missing.has_value();
+  });
+  if (!missing)
+    return false;
+  return diagnoseInverseCastingAvailability(*missing, /*fromExistential=*/true,
+                                            refLoc, refDC);
 }
 
 /// Emit a suitable diagnostic if this cast would require new runtime
@@ -2051,13 +2080,8 @@ checkNoncopyableCastingAvailability(Type srcType, Type targetType,
   if (!target->isNoncopyable() && !target->isAnyExistentialType())
     return false;
 
-  // Without NoncopyableCasting, we can't reach casts that
-  // aren't supported in old runtimes
-  auto &ctx = refDC->getASTContext();
-  if (!ctx.LangOpts.hasFeature(Feature::NoncopyableCasting))
-    return false;
-
   // Check whether the new runtime support is present
+  auto &ctx = refDC->getASTContext();
   return TypeChecker::checkAvailability(
       refLoc,
       ctx.getDynamicCastTestAvailability(),
@@ -2117,6 +2141,33 @@ static bool checkTypeMetadataAvailabilityForConverted(Type refType,
     return true;
 
   return false;
+}
+
+/// Check the runtime support that a dynamic cast needs. A cast written as a
+/// pattern (`case is T`, `case let t as T`) makes the same runtime call as one
+/// written as an expression (`x is T`, `x as? T`), so both are checked here.
+///
+/// \param srcType the type of the value being cast, or null if it's unknown
+/// \param isCoercion whether the cast was resolved as a coercion
+static void checkDynamicCastAvailability(Type srcType, Type targetType,
+                                         bool isCoercion, SourceRange refLoc,
+                                         const DeclContext *refDC) {
+  // The runtime needs metadata for the target type...
+  bool diagnosed = checkTypeMetadataAvailability(targetType, refLoc, refDC);
+
+  // ... and for the source.
+  diagnosed |=
+      checkTypeMetadataAvailabilityForConverted(srcType, refLoc, refDC);
+
+  // A target containing an existential that suppresses an invertible protocol
+  // needs extended existential support. That's the oldest of the requirements
+  // checked above, so if any of them was diagnosed, meeting it meets this one
+  // too; don't diagnose the same cast again.
+  if (!diagnosed)
+    checkInverseExistentialCastTargetAvailability(targetType, refLoc, refDC);
+
+  if (!isCoercion)
+    checkNoncopyableCastingAvailability(srcType, targetType, refLoc, refDC);
 }
 
 namespace {
@@ -2491,16 +2542,11 @@ public:
       if (!isa<CoerceExpr>(CE)) {
         SourceLoc loc = CE->getCastTypeRepr() ? CE->getCastTypeRepr()->getLoc()
                                               : E->getLoc();
-        checkTypeMetadataAvailability(CE->getCastType(), loc,
-                                      Where.getDeclContext());
-        checkTypeMetadataAvailabilityForConverted(CE->getSubExpr()->getType(),
-                                                  loc, Where.getDeclContext());
         auto *checked = dyn_cast<CheckedCastExpr>(CE);
-        if (!checked || checked->getCastKind() != CheckedCastKind::Coercion) {
-          checkNoncopyableCastingAvailability(
-              CE->getSubExpr()->getType(), CE->getCastType(), loc,
-              Where.getDeclContext());
-        }
+        checkDynamicCastAvailability(
+            CE->getSubExpr()->getType(), CE->getCastType(),
+            checked && checked->getCastKind() == CheckedCastKind::Coercion,
+            loc, Where.getDeclContext());
       }
 
       diagnoseTypeAvailability(CE->getCastTypeRepr(), CE->getCastType(),
@@ -3174,7 +3220,13 @@ public:
   PreWalkResult<Stmt *> walkToStmtPre(Stmt *S) override {
     // `diagnoseStmtAvailability` is called for every statement, so we don't
     // want to walk into any nested statements.
-    return Action::VisitNodeIf(S == TopLevelStmt, S);
+    if (S != TopLevelStmt)
+      return Action::SkipNode(S);
+
+    if (auto *doCatch = dyn_cast<DoCatchStmt>(S))
+      diagnoseCaughtTypeAvailability(doCatch);
+
+    return Action::Continue(S);
   }
 
   PreWalkResult<Expr *> walkToExprPre(Expr *E) override {
@@ -3188,6 +3240,11 @@ public:
   }
 
   PreWalkAction walkToTypeReprPre(TypeRepr *T) override {
+    // Handled by diagnoseCaughtTypeAvailability().
+    if (auto *doCatch = dyn_cast<DoCatchStmt>(TopLevelStmt))
+      if (T == doCatch->getCaughtTypeRepr())
+        return Action::SkipNode();
+
     auto where = ExportContext::forFunctionBody(DC, T->getStartLoc());
     diagnoseTypeReprAvailability(T, where);
     return Action::SkipNode();
@@ -3198,15 +3255,39 @@ public:
       auto where = ExportContext::forFunctionBody(DC, P->getLoc());
       diagnoseTypeAvailability(IP->getCastTypeRepr(), IP->getCastType(),
                                P->getLoc(), where, std::nullopt);
-      // The subject type is absent when the pattern is malformed, as in
-      // `x is _`, where the placeholder is diagnosed on its own.
-      if (IP->hasType() && IP->getCastKind() != CheckedCastKind::Coercion) {
-        checkNoncopyableCastingAvailability(
-            IP->getType(), IP->getCastType(), P->getLoc(), DC);
-      }
+
+      // SILGen can emit a dynamic cast for a cast pattern even when it was
+      // resolved as a coercion. The subject type is absent when the pattern is
+      // malformed, as in `x is _`, where the placeholder is diagnosed on its
+      // own.
+      checkDynamicCastAvailability(
+          IP->hasType() ? IP->getType() : Type(), IP->getCastType(),
+          IP->getCastKind() == CheckedCastKind::Coercion, P->getLoc(), DC);
     }
 
     return Action::Continue(P);
+  }
+
+private:
+  /// Diagnose the caught error type of a `do throws(...)` statement, along
+  /// with its conformance to `Error`, which the `throws` clause requires.
+  void diagnoseCaughtTypeAvailability(DoCatchStmt *doCatch) {
+    auto *typeRepr = doCatch->getCaughtTypeRepr();
+    if (!typeRepr)
+      return;
+
+    auto where = ExportContext::forFunctionBody(DC, typeRepr->getStartLoc());
+    auto type = doCatch->getExplicitCaughtType();
+    if (type && type->hasError())
+      type = Type();
+
+    // If the caught error type is itself unavailable then diagnosing the
+    // availability of its conformance to `Error` would be redundant.
+    if (diagnoseTypeAvailability(typeRepr, type, typeRepr->getLoc(), where))
+      return;
+
+    (void)diagnoseConformanceAvailability(
+        typeRepr->getLoc(), type, DC->getASTContext().getErrorDecl(), where);
   }
 };
 }

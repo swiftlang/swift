@@ -123,7 +123,8 @@ void swift::ide::getSolutionSpecificVarTypes(
     llvm::SmallDenseMap<const VarDecl *, Type> &Result) {
   assert(Result.empty());
   for (auto NT : S.nodeTypes) {
-    if (auto VD = dyn_cast_or_null<VarDecl>(NT.first.dyn_cast<Decl *>())) {
+    if (auto VD =
+            dyn_cast_or_null<VarDecl>(dyn_cast_if_present<Decl *>(NT.first))) {
       Result[VD] = S.simplifyType(NT.second);
     }
   }

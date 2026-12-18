@@ -14,6 +14,7 @@
 #include "clang/Basic/Module.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "swift/AST/ASTContext.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/Module.h"
@@ -356,7 +357,7 @@ bool SymbolGraphASTWalker::walkToDeclPre(Decl *D, CharSourceRange Range) {
 
   // Children folded into a typedef skip the check below, so hidden C array
   // projections have to be filtered out separately.
-  if (BaseDecl && SymbolGraph::isHiddenCArrayProjection(VD))
+  if (BaseDecl && isHiddenCArrayProjection(VD))
     return false;
 
   if (!BaseDecl && !SG->canIncludeDeclAsNode(VD)) {

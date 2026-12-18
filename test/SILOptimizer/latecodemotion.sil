@@ -1408,7 +1408,7 @@ bb0(%0 : $Builtin.NativeObject, %1: $Builtin.NativeObject):
   strong_retain %0: $Builtin.NativeObject
   %2 = function_ref @blocker : $@convention(thin) () -> ()
   apply %2() : $@convention(thin) () -> ()
-	%3 = unconditional_checked_cast %0 : $Builtin.NativeObject to B
+	%3 = unconditional_checked_cast Builtin.NativeObject in %0 : $Builtin.NativeObject to B
   strong_release %0: $Builtin.NativeObject
   %5 = tuple()
   return %5 : $()

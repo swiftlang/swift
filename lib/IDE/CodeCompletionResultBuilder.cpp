@@ -14,6 +14,7 @@
 #include "CodeCompletionDiagnostics.h"
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTDemangler.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/USRGeneration.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/LLVM.h"
@@ -62,12 +63,12 @@ copyAssociatedUSRs(llvm::BumpPtrAllocator &Allocator, const Decl *D) {
       [&](llvm::PointerUnion<const ValueDecl *, const clang::NamedDecl *> OD) {
         llvm::SmallString<128> SS;
         bool Ignored = true;
-        if (auto *OVD = OD.dyn_cast<const ValueDecl *>()) {
+        if (auto *OVD = dyn_cast<const ValueDecl *>(OD)) {
           if (shouldCopyAssociatedUSRForDecl(OVD)) {
             llvm::raw_svector_ostream OS(SS);
             Ignored = printValueDeclUSR(OVD, OS);
           }
-        } else if (auto *OND = OD.dyn_cast<const clang::NamedDecl *>()) {
+        } else if (auto *OND = dyn_cast<const clang::NamedDecl *>(OD)) {
           Ignored = clang::index::generateUSRForDecl(OND, SS);
         }
 
@@ -97,17 +98,11 @@ static NullTerminatedStringRef copySwiftUSR(llvm::BumpPtrAllocator &Allocator,
 
 static bool isSameDeclAfterReconstruction(const Decl *orig,
                                           const Decl *reconstructed) {
-  if (orig == reconstructed)
-    return true;
-
   // The C array projection feature may create two different declarations with
   // the same USR, but they are interchangeable and only one is visible at a
   // time.
-  if (auto origAttr = orig->getAttrs().getAttribute<CArrayProjectionAttr>())
-    if (origAttr->getCounterpart() == reconstructed)
-      return true;
-
-  return false;
+  return orig == reconstructed ||
+         getDeclForCounterpartCArrayProjection(orig) == reconstructed;
 }
 
 /// Tries to reconstruct the provided \p D declaration using \c
@@ -198,7 +193,7 @@ CodeCompletionResult *CodeCompletionResultBuilder::takeResult() {
       if (Sink.LastModule.first == CurrentModule.getOpaqueValue()) {
         ModuleName = Sink.LastModule.second;
       } else {
-        if (auto *C = CurrentModule.dyn_cast<const clang::Module *>()) {
+        if (auto *C = dyn_cast<const clang::Module *>(CurrentModule)) {
           ModuleName =
               NullTerminatedStringRef(C->getFullModuleName(), Allocator);
         } else {

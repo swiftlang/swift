@@ -4156,7 +4156,8 @@ ConstraintSystem::matchDeepEqualityTypes(Type type1, Type type2,
       return SolutionKind::Error;
     if (pct1->getInverses() != pct2->getInverses())
       return SolutionKind::Error;
-    if (pct1->hasExplicitAnyObject() != pct2->hasExplicitAnyObject())
+    if (pct1->hasExplicitAnyObject() != pct2->hasExplicitAnyObject() ||
+        pct1->hasExplicitAnyReference() != pct2->hasExplicitAnyReference())
       return SolutionKind::Error;
     for (unsigned i = 0, e = members1.size(); i < e; ++i) {
       auto member1 = members1[i];
@@ -8368,19 +8369,19 @@ ConstraintSystem::matchTypes(Type type1, Type type2, ConstraintKind kind,
       if (desugar1->isArray() && desugar2->isArray()) {
         // Array -> Array.
         auto elementType = type1->getArrayElementType();
-        if (!elementType->isForeignReferenceType())
+        if (!elementType->isForeignReferenceTypeOrSubclass())
           conversionsOrFixes.push_back(ConversionRestrictionKind::ArrayUpcast);
       } else if (isDictionaryType(desugar1) && isDictionaryType(desugar2)) {
         // Dictionary -> Dictionary.
         auto keyValueTypes = *isDictionaryType(desugar1);
-        if (!keyValueTypes.first->isForeignReferenceType() &&
-            !keyValueTypes.second->isForeignReferenceType())
+        if (!keyValueTypes.first->isForeignReferenceTypeOrSubclass() &&
+            !keyValueTypes.second->isForeignReferenceTypeOrSubclass())
           conversionsOrFixes.push_back(
               ConversionRestrictionKind::DictionaryUpcast);
       } else if (isSetType(desugar1) && isSetType(desugar2)) {
         // Set -> Set.
         auto elementType = *isSetType(desugar1);
-        if (!elementType->isForeignReferenceType())
+        if (!elementType->isForeignReferenceTypeOrSubclass())
           conversionsOrFixes.push_back(ConversionRestrictionKind::SetUpcast);
       }
     }
@@ -10952,6 +10953,7 @@ performMemberLookup(ConstraintKind constraintKind, DeclNameRef memberName,
           result.addUnviable(choice,
                              MemberLookupResult::UR_InstanceMemberOnType);
 
+          // Note: intentionally no return here
         }
       }
 
@@ -11045,6 +11047,29 @@ performMemberLookup(ConstraintKind constraintKind, DeclNameRef memberName,
       result.addUnviable(candidate,
                          MemberLookupResult::UR_UnavailableInExistential);
       return;
+    }
+
+    // For protocol extension members that are called with a concrete
+    // base type, check conditional conformance.
+    //
+    // For now, only do this in non-diagnostic mode. This is a sort of
+    // hacky performance optimization, and it could be better handled
+    // in disjunction pruning if the latter had visibility into the
+    // Self type. Alternatively, if we decide to do this in diagnostic
+    // mode also, we will need to record a fix in fixMemberRef().
+    if (!shouldAttemptFixes()) {
+      if (auto *proto = decl->getDeclContext()->getSelfProtocolDecl()) {
+        if (!instanceTy->isExistentialType()) {
+          if (auto conformance = CC.checkConformanceWithoutContext(instanceTy, proto)) {
+            if (conformance->isInvalid()) {
+              result.addUnviable(
+                  candidate,
+                  MemberLookupResult::UR_ConditionalConformance);
+              return;
+            }
+          }
+        }
+      }
     }
 
     // If we have an rvalue base, make sure that the result isn't 'mutating'
@@ -11617,6 +11642,14 @@ static ConstraintFix *fixMemberRef(
     case MemberLookupResult::UR_UnavailableWithinInitAccessor:
       return AllowInvalidMemberReferenceInInitAccessor::create(cs, memberName,
                                                                locator);
+
+    case MemberLookupResult::UR_ConditionalConformance:
+      // We only produce such results in non-diagnostic mode currently,
+      // because we rely on the existing diagnostic path to diagnose
+      // invalid references otherwise.
+      //
+      // See the comment in performMemberLookup().
+      return nullptr;
     }
   }
 
@@ -16794,6 +16827,7 @@ void ConstraintSystem::addConstraint(Requirement req,
                                      bool prohibitNonisolatedConformance,
                                      PreparedOverloadBuilder *preparedOverload) {
   bool conformsToAnyObject = false;
+  bool conformsToAnyReference = false;
   std::optional<ConstraintKind> kind;
   switch (req.getKind()) {
   case RequirementKind::SameShape: {
@@ -16820,9 +16854,11 @@ void ConstraintSystem::addConstraint(Requirement req,
       }
     }
 
-    // Native classes conform to AnyObject, but foreign reference types do not,
-    // so only imply the AnyObject requirement when the bound isn't an FRT.
-    conformsToAnyObject = !req.getSecondType()->isForeignReferenceType();
+    // Native classes conform to AnyObject, but foreign reference types and
+    // their Swift subclasses do not, so only imply the AnyObject requirement
+    // when the bound is neither.
+    conformsToAnyObject =
+        !req.getSecondType()->isForeignReferenceTypeOrSubclass();
     kind = ConstraintKind::Subtype;
     break;
   }
@@ -16830,10 +16866,13 @@ void ConstraintSystem::addConstraint(Requirement req,
     kind = ConstraintKind::Bind;
     break;
   case RequirementKind::Layout:
-    // Only a class constraint can be modeled as a constraint, and only that can
-    // appear outside of a @_specialize at the moment anyway.
+    // Only class and ObjectReference constraints can be modeled as constraints,
+    // and only those can appear outside of a @_specialize at the moment anyway.
     if (req.getLayoutConstraint()->isClass()) {
       conformsToAnyObject = true;
+      break;
+    } else if (req.getLayoutConstraint()->isObjectReference()) {
+      conformsToAnyReference = true;
       break;
     } else {
       llvm_unreachable("unexpected LayoutConstraint kind");
@@ -16847,9 +16886,11 @@ void ConstraintSystem::addConstraint(Requirement req,
                   isFavored, preparedOverload);
   }
 
-  if (conformsToAnyObject) {
-    auto anyObject = getASTContext().getAnyObjectConstraint();
-    addConstraint(ConstraintKind::ConformsTo, firstType, anyObject, locator,
+  if (conformsToAnyObject || conformsToAnyReference) {
+    auto secondType = conformsToAnyObject
+                          ? getASTContext().getAnyObjectConstraint()
+                          : getASTContext().getAnyReferenceConstraint();
+    addConstraint(ConstraintKind::ConformsTo, firstType, secondType, locator,
                   /*isFavored=*/false, preparedOverload);
   }
 }

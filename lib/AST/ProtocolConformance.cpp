@@ -1208,8 +1208,14 @@ ProtocolConformance::subst(InFlightSubstitution &IFS) const {
         return found;
     }
 
+    SmallVector<Requirement, 1> substCondReqs;
+    for (auto req : getConditionalRequirements()) {
+      substCondReqs.push_back(req.subst(IFS));
+    }
+
     auto *concrete = substType->getASTContext()
-        .getBuiltinConformance(substType, getProtocol(), kind);
+        .getBuiltinConformance(substType, getProtocol(), kind,
+                               substCondReqs);
     return ProtocolConformanceRef(concrete);
   }
 
@@ -1803,10 +1809,16 @@ ProtocolConformance *ProtocolConformance::getCanonicalConformance() {
     // Canonicalize the subject type of the builtin conformance.
     auto &Ctx = getType()->getASTContext();
     auto builtinConformance = cast<BuiltinProtocolConformance>(this);
+    SmallVector<Requirement, 1> condReqs;
+    for (auto req : builtinConformance->getConditionalRequirements()) {
+      condReqs.push_back(req.getCanonical());
+    }
+
     return Ctx.getBuiltinConformance(
       builtinConformance->getType()->getCanonicalType(),
       builtinConformance->getProtocol(),
-      builtinConformance->getBuiltinConformanceKind());
+      builtinConformance->getBuiltinConformanceKind(),
+      condReqs);
   }
 
   case ProtocolConformanceKind::Inherited: {
@@ -1834,10 +1846,13 @@ ProtocolConformance *ProtocolConformance::getCanonicalConformance() {
 }
 
 BuiltinProtocolConformance::BuiltinProtocolConformance(
-    Type conformingType, ProtocolDecl *protocol, BuiltinConformanceKind kind)
+    Type conformingType, ProtocolDecl *protocol, BuiltinConformanceKind kind,
+    ArrayRef<Requirement> condReqs)
     : RootProtocolConformance(ProtocolConformanceKind::Builtin, conformingType),
       protocol(protocol) {
   Bits.BuiltinProtocolConformance.Kind = unsigned(kind);
+  Bits.BuiltinProtocolConformance.NumConditionalRequirements = condReqs.size();
+  std::uninitialized_copy(condReqs.begin(), condReqs.end(), getTrailingObjects());
 }
 
 std::optional<COMIdentityRequirementKind>

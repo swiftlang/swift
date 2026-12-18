@@ -198,3 +198,21 @@ extension SharedConstructed {
 // CHECK:         apply [[CTOR]]
 // CHECK-NOT:     builtin "initializeForeignReferenceSubclassVTables"
 // CHECK:         return
+
+// `Self` in a Swift subclass of a C++ foreign reference type is the static
+// type, since the metadata cannot be loaded from an instance.
+public final class SelfReferencingSub: SubclassableShared {
+  public func makeSelf() -> SelfReferencingSub { return Self.init() }
+  public func returnsSelf() -> Self { return self }
+  public static func staticReturnsSelf() -> Self { return Self.init() }
+}
+// CHECK-LABEL: sil{{.*}} @$s{{.*}}18SelfReferencingSubC04makeB0ACyF : $@convention(method) (@guaranteed SelfReferencingSub) -> @owned SelfReferencingSub
+// CHECK-NOT:     value_metatype
+// CHECK:         metatype $@thin SelfReferencingSub.Type
+// CHECK:         return
+// CHECK-LABEL: sil{{.*}} @$s{{.*}}18SelfReferencingSubC07returnsB0ACyF : $@convention(method) (@guaranteed SelfReferencingSub) -> @owned SelfReferencingSub
+// CHECK:         return
+// CHECK-LABEL: sil{{.*}} @$s{{.*}}18SelfReferencingSubC013staticReturnsB0ACyFZ : $@convention(method) (@thin SelfReferencingSub.Type) -> @owned SelfReferencingSub
+// CHECK-NOT:     value_metatype
+// CHECK:         metatype $@thin SelfReferencingSub.Type
+// CHECK:         return

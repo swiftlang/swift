@@ -770,3 +770,146 @@ bb3:
   %r = tuple ()
   return %r
 }
+
+// getExistingValue: with the second test argument set to true, operands
+// are only replaced if no phi argument is needed.
+// Operands which would need a phi argument stay undef.
+
+// When they agree, the value is propagated.
+
+// CHECK-LABEL: sil @ib_existing_diamond_agree :
+// CHECK:         [[AG_F:%[0-9]+]] = function_ref @use_int64
+// CHECK:         [[AG_L1:%[0-9]+]] = integer_literal $Builtin.Int64, 1
+// CHECK:         apply [[AG_F]]([[AG_L1]])
+// CHECK:       bb1:
+// CHECK-NEXT:    apply [[AG_F]]([[AG_L1]])
+// CHECK:       bb3:
+// CHECK-NEXT:    apply [[AG_F]]([[AG_L1]])
+// CHECK:       } // end sil function 'ib_existing_diamond_agree'
+sil @ib_existing_diamond_agree : $@convention(thin) () -> () {
+bb0:
+  specify_test "instruction_based_ssa_updater false true"
+  %f = function_ref @use_int64 : $@convention(thin) (Builtin.Int64) -> ()
+  %1 = integer_literal $Builtin.Int64, 1
+  fix_lifetime %1
+  %u0 = apply %f(undef) : $@convention(thin) (Builtin.Int64) -> ()
+  cond_br undef, bb1, bb2
+
+bb1:
+  %u1 = apply %f(undef) : $@convention(thin) (Builtin.Int64) -> ()
+  br bb3
+
+bb2:
+  br bb3
+
+bb3:
+  %u2 = apply %f(undef) : $@convention(thin) (Builtin.Int64) -> ()
+  %r = tuple ()
+  return %r
+}
+
+// When the diamond disagrees, undef is kept in bb3.
+
+// CHECK-LABEL: sil @ib_existing_diamond_disagree :
+// CHECK:         [[DI_F:%[0-9]+]] = function_ref @use_int64
+// CHECK:       bb1:
+// CHECK:         [[DI_L2:%[0-9]+]] = integer_literal $Builtin.Int64, 2
+// CHECK:         apply [[DI_F]]([[DI_L2]])
+// CHECK:       bb3:
+// CHECK-NEXT:    apply [[DI_F]](undef)
+// CHECK-NOT:   bb4
+// CHECK:       } // end sil function 'ib_existing_diamond_disagree'
+sil @ib_existing_diamond_disagree : $@convention(thin) () -> () {
+bb0:
+  specify_test "instruction_based_ssa_updater false true"
+  %f = function_ref @use_int64 : $@convention(thin) (Builtin.Int64) -> ()
+  %1 = integer_literal $Builtin.Int64, 1
+  fix_lifetime %1
+  cond_br undef, bb1, bb2
+
+bb1:
+  %2 = integer_literal $Builtin.Int64, 2
+  fix_lifetime %2
+  %u0 = apply %f(undef) : $@convention(thin) (Builtin.Int64) -> ()
+  br bb3
+
+bb2:
+  %3 = integer_literal $Builtin.Int64, 3
+  fix_lifetime %3
+  br bb3
+
+bb3:
+  %u1 = apply %f(undef) : $@convention(thin) (Builtin.Int64) -> ()
+  %r = tuple ()
+  return %r
+}
+
+// The existing value is propagated through a loop as well.
+
+// CHECK-LABEL: sil @ib_existing_loop_agree :
+// CHECK:         [[LA_F:%[0-9]+]] = function_ref @use_int64
+// CHECK:         [[LA_L1:%[0-9]+]] = integer_literal $Builtin.Int64, 1
+// CHECK:       bb1:
+// CHECK-NEXT:    apply [[LA_F]]([[LA_L1]])
+// CHECK:       bb2:
+// CHECK-NEXT:    apply [[LA_F]]([[LA_L1]])
+// CHECK:       bb3:
+// CHECK-NEXT:    apply [[LA_F]]([[LA_L1]])
+// CHECK:       } // end sil function 'ib_existing_loop_agree'
+sil @ib_existing_loop_agree : $@convention(thin) () -> () {
+bb0:
+  specify_test "instruction_based_ssa_updater false true"
+  %f = function_ref @use_int64 : $@convention(thin) (Builtin.Int64) -> ()
+  %1 = integer_literal $Builtin.Int64, 1
+  fix_lifetime %1
+  br bb1
+
+bb1:
+  %u0 = apply %f(undef) : $@convention(thin) (Builtin.Int64) -> ()
+  cond_br undef, bb2, bb3
+
+bb2:
+  %u1 = apply %f(undef) : $@convention(thin) (Builtin.Int64) -> ()
+  br bb1
+
+bb3:
+  %u2 = apply %f(undef) : $@convention(thin) (Builtin.Int64) -> ()
+  %r = tuple ()
+  return %r
+}
+
+// When a back edge has a different value, undef is kept in bb1.
+
+// CHECK-LABEL: sil @ib_existing_loop_disagree :
+// CHECK:         [[LD_F:%[0-9]+]] = function_ref @use_int64
+// CHECK:       bb1:
+// CHECK-NEXT:    apply [[LD_F]](undef)
+// CHECK:       bb2:
+// CHECK:         [[LD_L2:%[0-9]+]] = integer_literal $Builtin.Int64, 2
+// CHECK:         apply [[LD_F]]([[LD_L2]])
+// CHECK:       bb3:
+// CHECK-NEXT:    apply [[LD_F]](undef)
+// CHECK:       } // end sil function 'ib_existing_loop_disagree'
+sil @ib_existing_loop_disagree : $@convention(thin) () -> () {
+bb0:
+  specify_test "instruction_based_ssa_updater false true"
+  %f = function_ref @use_int64 : $@convention(thin) (Builtin.Int64) -> ()
+  %1 = integer_literal $Builtin.Int64, 1
+  fix_lifetime %1
+  br bb1
+
+bb1:
+  %u0 = apply %f(undef) : $@convention(thin) (Builtin.Int64) -> ()
+  cond_br undef, bb2, bb3
+
+bb2:
+  %2 = integer_literal $Builtin.Int64, 2
+  fix_lifetime %2
+  %u1 = apply %f(undef) : $@convention(thin) (Builtin.Int64) -> ()
+  br bb1
+
+bb3:
+  %u2 = apply %f(undef) : $@convention(thin) (Builtin.Int64) -> ()
+  %r = tuple ()
+  return %r
+}

@@ -768,7 +768,7 @@ DeclContext *ContextualPattern::getDeclContext() const {
 }
 
 PatternBindingDecl *ContextualPattern::getPatternBindingDecl() const {
-  return declOrContext.dyn_cast<PatternBindingDecl *>();
+  return dyn_cast<PatternBindingDecl *>(declOrContext);
 }
 
 bool ContextualPattern::allowsInference() const {

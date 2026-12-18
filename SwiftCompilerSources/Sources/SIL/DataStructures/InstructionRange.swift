@@ -279,6 +279,12 @@ extension InstructionRange {
   }
 }
 
+extension Sequence where Element == Instruction {
+  public func atEndOf(_ liverange: InstructionRange) -> LazyFilterSequence<Self> {
+    self.lazy.filter { liverange.isEnd($0) }
+  }
+}
+
 //===--------------------------------------------------------------------===//
 //                              Tests
 //===--------------------------------------------------------------------===//

@@ -960,9 +960,8 @@ IsStaticRequest::evaluate(Evaluator &evaluator, FuncDecl *decl) const {
 bool
 IsDynamicRequest::evaluate(Evaluator &evaluator, ValueDecl *decl) const {
   // ABI-only decls get this from their API decl.
-  auto abiRole = ABIRoleInfo(decl);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return abiRole.getCounterpart()->isDynamic();
+  if (auto *api = ABIRoleInfo(decl).getAPICounterpart())
+    return api->isDynamic();
 
   // If we can't infer dynamic here, don't.
   if (!DeclAttribute::canAttributeAppearOnDecl(DeclAttrKind::Dynamic, decl))
@@ -2789,7 +2788,6 @@ InterfaceTypeRequest::evaluate(Evaluator &eval, ValueDecl *D) const {
 
     auto sig = AFD->getGenericSignature();
     bool hasSelf = AFD->hasImplicitSelfDecl();
-    bool isInstanceMethod = AFD->isInstanceMethod();
 
     AnyFunctionType::ExtInfoBuilder infoBuilder;
 
@@ -2828,6 +2826,11 @@ InterfaceTypeRequest::evaluate(Evaluator &eval, ValueDecl *D) const {
       fn->getYieldInterfaceTypes(yields);
 
     auto lifetimeDependenceInfo = AFD->getLifetimeDependencies();
+    // Lifetime dependencies whose index space includes 'self' go on the outer
+    // function type. Otherwise (static methods and imported C++ constructors)
+    // they only index the inner function type's parameters and result.
+    bool lifetimeDependenciesOnSelfType =
+        AFD->hasSelfInLifetimeDependenceIndices();
 
     // (Args...) -> Result
     Type funcTy;
@@ -2860,9 +2863,8 @@ InterfaceTypeRequest::evaluate(Evaluator &eval, ValueDecl *D) const {
         infoBuilder = infoBuilder.withCoroutine(fd->isCoroutine());
       }
 
-      // Lifetime dependencies only apply to the outer function type for
-      // instance methods.
-      if (lifetimeDependenceInfo.has_value() && !isInstanceMethod) {
+      if (lifetimeDependenceInfo.has_value() &&
+          !lifetimeDependenciesOnSelfType) {
         infoBuilder =
             infoBuilder.withLifetimeDependencies(*lifetimeDependenceInfo);
       }
@@ -2883,7 +2885,8 @@ InterfaceTypeRequest::evaluate(Evaluator &eval, ValueDecl *D) const {
       AnyFunctionType::ExtInfoBuilder selfInfoBuilder;
       addSelfScopes(AFD, selfInfoBuilder, selfParam);
       maybeAddParameterIsolation(selfInfoBuilder, {selfParam});
-      if (lifetimeDependenceInfo.has_value() && isInstanceMethod) {
+      if (lifetimeDependenceInfo.has_value() &&
+          lifetimeDependenciesOnSelfType) {
         selfInfoBuilder =
             selfInfoBuilder.withLifetimeDependencies(*lifetimeDependenceInfo);
       }

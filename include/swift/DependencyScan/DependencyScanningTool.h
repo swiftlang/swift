@@ -34,28 +34,35 @@ struct ScanQueryContext {
   std::unique_ptr<DepScanInMemoryDiagnosticCollector> InMemoryDiagnosticCollector;
   /// A thread-safe serialized diagnostics consumer.
   /// Note, although type-erased, this must be an instance of
-  /// 'ThreadSafeSerializedDiagnosticConsumer' or its SARIF counterpart.
+  /// 'ThreadSafeSerializedDiagnosticConsumer'
   std::unique_ptr<DiagnosticConsumer> SerializedDiagnosticConsumer;
+  /// A thread-safe consumer that serializes diagnostics to SARIF.
+  std::unique_ptr<DiagnosticConsumer> SARIFDiagnosticConsumer;
 
   ScanQueryContext(
       std::unique_ptr<CompilerInstance> ScanInstance,
       std::unique_ptr<DepScanInMemoryDiagnosticCollector>
           InMemoryDiagnosticCollector,
-      std::unique_ptr<DiagnosticConsumer> SerializedDiagnosticConsumer)
+      std::unique_ptr<DiagnosticConsumer> SerializedDiagnosticConsumer,
+      std::unique_ptr<DiagnosticConsumer> SARIFDiagnosticConsumer)
       : ScanInstance(std::move(ScanInstance)),
         InMemoryDiagnosticCollector(std::move(InMemoryDiagnosticCollector)),
-        SerializedDiagnosticConsumer(std::move(SerializedDiagnosticConsumer)) {}
+        SerializedDiagnosticConsumer(std::move(SerializedDiagnosticConsumer)),
+        SARIFDiagnosticConsumer(std::move(SARIFDiagnosticConsumer)) {}
 
   ScanQueryContext(ScanQueryContext &&other)
       : ScanInstance(std::move(other.ScanInstance)),
         InMemoryDiagnosticCollector(
             std::move(other.InMemoryDiagnosticCollector)),
         SerializedDiagnosticConsumer(
-            std::move(other.SerializedDiagnosticConsumer)) {}
+            std::move(other.SerializedDiagnosticConsumer)),
+        SARIFDiagnosticConsumer(std::move(other.SARIFDiagnosticConsumer)) {}
 
   ~ScanQueryContext() {
     if (SerializedDiagnosticConsumer)
       SerializedDiagnosticConsumer->finishProcessing();
+    if (SARIFDiagnosticConsumer)
+      SARIFDiagnosticConsumer->finishProcessing();
   }
 };
 

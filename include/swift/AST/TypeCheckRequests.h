@@ -3956,10 +3956,10 @@ public:
       : pointer(pointer) {}
 
   FreestandingMacroExpansion *getFreestanding() const {
-    return pointer.dyn_cast<FreestandingMacroExpansion *>();
+    return dyn_cast_if_present<FreestandingMacroExpansion *>(pointer);
   }
   CustomAttr *getAttr() const {
-    return pointer.dyn_cast<CustomAttr *>();
+    return dyn_cast_if_present<CustomAttr *>(pointer);
   }
   void *getOpaqueValue() const {
     return pointer.getOpaqueValue();
@@ -5701,6 +5701,26 @@ private:
 
 public:
   bool isCached() const { return true; }
+};
+
+/// Computes the scope parameters that restrict the values of a nominal type.
+class NominalScopeSignatureRequest
+    : public SimpleRequest<
+          NominalScopeSignatureRequest, ScopeSignature(NominalTypeDecl *),
+          RequestFlags::SeparatelyCached | RequestFlags::SplitCached> {
+public:
+  using SimpleRequest::SimpleRequest;
+
+private:
+  friend SimpleRequest;
+
+  ScopeSignature evaluate(Evaluator &evaluator, NominalTypeDecl *decl) const;
+
+public:
+  // Separate caching.
+  bool isCached() const { return true; }
+  std::optional<ScopeSignature> getCachedResult() const;
+  void cacheResult(ScopeSignature signature) const;
 };
 
 class CaptureInfoRequest :

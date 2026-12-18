@@ -3,11 +3,21 @@
 // RUN: %llvm-bcanalyzer -dump %t/optrecordmod.opt.bitstream | %FileCheck -check-prefix=BITSTREAM %s
 // RUN: otool -l %t/opt-record.o | %FileCheck -check-prefix=OBJ %s
 
+/// A relative record path works too: the remarks section stores it as an
+/// absolute path.
+// RUN: %empty-directory(%t/relative)
+// RUN: cd %t/relative && %target-swift-frontend -c -O -wmo -save-optimization-record=bitstream -save-optimization-record-path rel.opt.bitstream %s -module-name optrecordmod -o rel.o
+// RUN: %llvm-bcanalyzer -dump %t/relative/rel.opt.bitstream | %FileCheck -check-prefix=BITSTREAM %s
+// RUN: otool -l %t/relative/rel.o | %FileCheck -check-prefix=OBJ %s
+// RUN: strings - %t/relative/rel.o | %FileCheck -check-prefix=ABSOLUTE %s
+
 // REQUIRES: VENDOR=apple
 
 // Ensure we emitted the appropriate section
 
 // OBJ: sectname __remarks
+
+// ABSOLUTE: /{{.*}}relative/rel.opt.bitstream
 
 // CHECK-NOT: remark
 

@@ -14,6 +14,7 @@
 #define SWIFT_SWIFT_DECL_SYNTHESIZER_H
 
 #include "ImporterImpl.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/Decl.h"
 #include "swift/ClangImporter/ClangImporter.h"
 #include "swift/ClangImporter/ClangImporterRequests.h"
@@ -210,11 +211,8 @@ public:
   ///   }
   /// }
   /// \endcode
-  ///
-  /// \returns a pair of the getter and setter function decls.
-  std::pair<AccessorDecl *, AccessorDecl *>
-  makeUnionFieldAccessors(NominalTypeDecl *importedUnionDecl,
-                          VarDecl *importedFieldDecl);
+  void makeUnionFieldAccessors(NominalTypeDecl *importedUnionDecl,
+                               VarDecl *importedFieldDecl);
 
   /// Build the bitfield getter and setter using Clang.
   ///
@@ -226,11 +224,8 @@ public:
   ///   self->field = newValue;
   /// }
   /// \endcode
-  ///
-  /// \returns a pair of the getter and setter function decls.
-  std::pair<FuncDecl *, FuncDecl *> makeBitFieldAccessors(
-      clang::RecordDecl *structDecl, NominalTypeDecl *importedStructDecl,
-      clang::FieldDecl *fieldDecl, VarDecl *importedFieldDecl);
+  void makeBitFieldAccessors(NominalTypeDecl *importedStructDecl,
+                             VarDecl *importedFieldDecl);
 
   /// Build the indirect field getter and setter.
   ///
@@ -242,10 +237,10 @@ public:
   ///   var __Anonymous_field_1 :           // passed as `anonymousStorageDecl`
   ///           __Unnamed_struct___Anonymous_field_1
   ///   var myField : Int {                 // passed as `importedFieldDecl`
-  ///     get {                             // created, added, and returned
+  ///     get {                             // created and added
   ///       __Anonymous_field_1.myField
   ///     }
-  ///     set(newValue) {                   // created, added, and returned
+  ///     set(newValue) {                   // created and added
   ///       __Anonymous_field_1.myField = newValue
   ///     }
   ///   }
@@ -259,12 +254,9 @@ public:
   ///        use and that this function will install accessors on.
   /// \param anonymousStorageDecl The property that contains the anonymous
   ///        instance that the accessors should forward to.
-  ///
-  /// \returns a pair of getter and setter function decls.
-  std::pair<AccessorDecl *, AccessorDecl *>
-  makeIndirectFieldAccessors(NominalTypeDecl *importedStructDecl,
-                             VarDecl *importedFieldDecl,
-                             VarDecl *anonymousStorageDecl);
+  void makeIndirectFieldAccessors(NominalTypeDecl *importedStructDecl,
+                                  VarDecl *importedFieldDecl,
+                                  VarDecl *anonymousStorageDecl);
 
   /// Turn \p forwardingDecl , one projection of an imported C array variable,
   /// into a computed property whose accessors forward to \p storedDecl , the
@@ -274,21 +266,17 @@ public:
                                 VarDecl *forwardingDecl,
                                 VarDecl *storedDecl);
 
-  /// Mark \p modern and \p counterpart (if non-null) as alternate projections
+  /// Mark \p modern and \p counterpart (if non-null) as counterpart projections
   /// of the same declaration for the purposes of
-  /// \c Feature::ModernImportedCArrays , synthesizing forwarding accessors
+  /// \c Feature::ImportInlineArrays , synthesizing forwarding accessors
   /// between them if needed.
-  ///
-  /// \param addAlternate Whether to also record \p counterpart as an alternate
-  ///        declaration of \p modern . This should be \c false if the caller
-  ///        takes care of adding the counterpart itself.
   ///
   /// \param counterpartProjection What \p counterpart is: either the legacy
   ///        projection, or, for a variable with no legacy projection, the
   ///        hidden \c Builtin.FixedArray property that stores the array, which
   ///        \p modern forwards to.
   void registerCArrayProjections(
-      Decl *modern, Decl *counterpart, bool addAlternate = true,
+      Decl *modern, Decl *counterpart,
       CArrayProjection counterpartProjection = CArrayProjection::Legacy);
 
   /// Build the init(rawValue:) initializer for an imported NS_ENUM.
@@ -398,13 +386,6 @@ public:
   /// Synthesizes a constructor for a functional type imported from C++, which
   /// takes a Swift closure as a single parameter.
   static ConstructorDecl *makeClosureConstructor(NominalTypeDecl *decl);
-
-  /// Synthesize a static factory method for a C++ foreign reference type,
-  /// returning a `CXXMethodDecl*` or `nullptr` if the required constructor or
-  /// allocation function is not found.
-  llvm::SmallVector<clang::CXXMethodDecl *, 4>
-  synthesizeStaticFactoryForCXXForeignRef(
-      const clang::CXXRecordDecl *cxxRecordDecl);
 
   /// Synthesize (and import) a C++ function that performs a `static_cast` from
   /// a pointer to \p derivedClass to a pointer to \p baseClass, i.e.

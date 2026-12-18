@@ -450,6 +450,8 @@ const char *AccessRepresentation::getKindName(AccessStorage::Kind k) {
     return "Unidentified";
   case Argument:
     return "Argument";
+  case ValueToAddress:
+    return "ValueToAddress";
   case Yield:
     return "Yield";
   case BorrowMutateAccessor:
@@ -483,8 +485,7 @@ AccessRepresentation::AccessRepresentation(SILValue base, Kind kind) : value() {
     assert(isa<BeginAccessInst>(base));
     break;
   case Yield:
-    assert(isa<BeginApplyInst>(
-             cast<MultipleValueInstructionResult>(base)->getParent()));
+    assert(CoroutineApplySite::forYieldedValue(base));
     break;
   case BorrowMutateAccessor:
     assert(isa<ApplyInst>(base));
@@ -499,6 +500,8 @@ AccessRepresentation::AccessRepresentation(SILValue base, Kind kind) : value() {
     break;
   case Argument:
     setElementIndex(cast<SILFunctionArgument>(base)->getIndex());
+    break;
+  case ValueToAddress:
     break;
   case Class: {
     setElementIndex(cast<RefElementAddrInst>(base)->getFieldIndex());
@@ -571,6 +574,7 @@ void AccessRepresentation::print(raw_ostream &os) const {
     os << value;
     break;
   case Argument:
+  case ValueToAddress:
     os << value;
     break;
   case Global:
@@ -606,6 +610,7 @@ getReferenceFromBase(SILValue base, AccessRepresentation::Kind kind) {
   case AccessBase::BorrowMutateAccessor:
   case AccessBase::Unidentified:
   case AccessBase::Argument:
+  case AccessBase::ValueToAddress:
   case AccessBase::Global:
     llvm_unreachable("Not object storage");
     break;
@@ -657,6 +662,13 @@ getNonRefNonGlobalDecl(SILValue base, AccessRepresentation::Kind kind) {
   case AccessBase::Argument:
     return cast<SILFunctionArgument>(base)->getDecl();
 
+  case AccessBase::ValueToAddress:
+    if (auto *vta = dyn_cast<ValueToAddressInst>(base))
+      base = getValueToAddressStorage(vta);
+    if (auto *arg = dyn_cast<SILFunctionArgument>(base))
+      return arg->getDecl();
+    return nullptr;
+
   case AccessBase::Yield:
     return nullptr;
 
@@ -696,6 +708,7 @@ const ValueDecl *AccessBase::getDecl() const {
 bool AccessBase::hasLocalOwnershipLifetime() const {
   switch (getKind()) {
   case AccessBase::Argument:
+  case AccessBase::ValueToAddress:
   case AccessBase::Stack:
   case AccessBase::Global:
     return false;
@@ -996,6 +1009,8 @@ AccessStorage::AccessStorage(SILValue base, Kind kind)
     return;
   }
   value = base;
+  if (getKind() == AccessBase::ValueToAddress)
+    value = getValueToAddressStorage(cast<ValueToAddressInst>(base));
   if (auto *decl = dyn_cast_or_null<VarDecl>(getDecl())) {
     setLetAccess(decl->isImmutable());
   }
@@ -1004,6 +1019,21 @@ AccessStorage::AccessStorage(SILValue base, Kind kind)
 void AccessStorage::visitRoots(
     SILFunction *function,
     llvm::function_ref<bool(SILValue)> visitor) const {
+  if (getKind() == ValueToAddress) {
+    SmallVector<SILValue, 4> worklist = {getStorageValue()};
+    while (!worklist.empty()) {
+      for (auto *use : worklist.pop_back_val()->getUses()) {
+        auto *user = use->getUser();
+        if (auto *vta = dyn_cast<ValueToAddressInst>(user)) {
+          visitor(vta);
+        } else if (auto *borrow = dyn_cast<BeginBorrowInst>(user)) {
+          if (!borrow->isFromVarDecl())
+            worklist.push_back(borrow);
+        }
+      }
+    }
+    return;
+  }
   if (SILValue root = getRoot()) {
     visitor(root);
     return;
@@ -2163,19 +2193,14 @@ static bool
 visitApplyOperand(Operand *use, UniqueStorageUseVisitor &visitor,
                   bool (UniqueStorageUseVisitor::*visit)(Operand *)) {
   auto *user = use->getUser();
-  if (auto *bai = dyn_cast<BeginApplyInst>(user)) {
-    if (!(visitor.*visit)(use))
+  if (auto coroutine = CoroutineApplySite::isa(user)) {
+    if (!(visitor.*visit)(use)) {
       return false;
-    SmallVector<Operand *, 2> endApplyUses;
-    SmallVector<Operand *, 2> abortApplyUses;
-    bai->getCoroutineEndPoints(endApplyUses, abortApplyUses);
-    for (auto *endApplyUse : endApplyUses) {
-      if (!(visitor.*visit)(endApplyUse))
-        return false;
     }
-    for (auto *abortApplyUse : abortApplyUses) {
-      if (!(visitor.*visit)(abortApplyUse))
+    for (auto *endUse : coroutine.getEndApplyUses()) {
+      if (!(visitor.*visit)(endUse)) {
         return false;
+      }
     }
     return true;
   }
@@ -2321,6 +2346,7 @@ bool swift::memInstMustInitialize(Operand *memOper) {
     return cast<InitBorrowAddrInst>(memInst)->getDest() == address;
 
   case SILInstructionKind::BeginApplyInst:
+  case SILInstructionKind::TryBeginApplyInst:
   case SILInstructionKind::TryApplyInst:
   case SILInstructionKind::ApplyInst: {
     FullApplySite applySite(memInst);
@@ -2521,6 +2547,9 @@ bool swift::isPossibleFormalAccessStorage(const AccessStorage &storage,
     return false;
   case AccessStorage::Argument:
     // Function arguments are accessed by the caller.
+    return false;
+  case AccessStorage::ValueToAddress:
+    // An argument, accessor result or yield, as above, or a `let`.
     return false;
 
   case AccessStorage::Unidentified:

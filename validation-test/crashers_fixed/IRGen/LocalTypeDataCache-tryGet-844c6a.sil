@@ -1,0 +1,25 @@
+// {"kind":"emit-irgen","signature":"swift::irgen::LocalTypeDataCache::tryGet(swift::irgen::IRGenFunction&, swift::irgen::LocalTypeDataKey, bool, swift::irgen::DynamicMetadataRequest)","signatureNext":"IRGenFunction::tryGetLocalTypeMetadata"}
+// RUN: %target-swift-frontend -emit-irgen -o /dev/null %s
+sil_stage canonical
+
+import Swift
+
+struct c<b> {}
+
+@available(SwiftStdlib 5.9, *)
+class i<each b> {}
+
+sil @a : $@convention(thin) <b> (@thick b.Type) -> ()
+
+// The crash depends on how many entries the nested type adds to the local
+// type data cache: of depths 1-139, only 43, 44, 91 and 92 crash.
+sil @f : $@convention(thin) <each b, j> (@guaranteed i<repeat each b>) -> () {
+bb0(%0 : $i<repeat each b>):
+  %1 = metatype $@thick c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<j>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>.Type
+  %2 = function_ref @a : $@convention(thin) <τ_0_0> (@thick τ_0_0.Type) -> ()
+  %3 = apply %2<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<c<j>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>(%1) : $@convention(thin) <τ_0_0> (@thick τ_0_0.Type) -> ()
+  %4 = metatype $@thick (repeat each b).Type
+  %5 = apply %2<(repeat each b)>(%4) : $@convention(thin) <τ_0_0> (@thick τ_0_0.Type) -> ()
+  %6 = tuple ()
+  return %6 : $()
+}

@@ -88,7 +88,7 @@ AvailabilityScope::createForSourceFile(SourceFile *SF,
         case MacroRole::Peer:
         case MacroRole::Conformance:
         case MacroRole::Extension:
-          if (auto *attachedDecl = originalNode.dyn_cast<Decl *>())
+          if (auto *attachedDecl = dyn_cast<Decl *>(originalNode))
             stopAtNode = const_cast<Decl *>(
                 attachedDecl->getConcreteSyntaxDeclForAttributes());
           break;

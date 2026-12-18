@@ -69,7 +69,7 @@ sil_differentiability_witness [reverse] [parameters 0] [results 0] <T where T : 
 // CHECK-LABEL: sil private [ossa] [opaque] @viaCast{{.*}}TJdSpSr : $@convention(thin) <τ_0_0 where τ_0_0 : Differentiable> (@in_guaranteed τ_0_0.TangentVector) -> @out τ_0_0.TangentVector {
 // CHECK:       bb0([[TANGENT:%.*]] : @guaranteed $τ_0_0.TangentVector):
 // CHECK:         [[TANGENT_COPY:%.*]] = copy_value [[TANGENT]] : $τ_0_0.TangentVector
-// CHECK:         [[CAST_RESULT:%.*]] = unconditional_checked_cast [[TANGENT_COPY]] : $τ_0_0.TangentVector to τ_0_0.TangentVector
+// CHECK:         [[CAST_RESULT:%.*]] = unconditional_checked_cast τ_0_0.TangentVector in [[TANGENT_COPY]] : $τ_0_0.TangentVector to τ_0_0.TangentVector
 // CHECK:         return [[CAST_RESULT]] : $τ_0_0.TangentVector
 
 // LOWERED-LABEL: sil private [ossa] @viaCast{{.*}}TJdSpSr : $@convention(thin)
@@ -79,7 +79,7 @@ sil [ossa] @viaCast : $@convention(thin) <T where T : Differentiable> (@in_guara
 bb0(%0 : @guaranteed $T):
   debug_value %0 : $T, let, name "x", argno 1
   %2 = copy_value %0 : $T
-  %3 = unconditional_checked_cast %2 : $T to T
+  %3 = unconditional_checked_cast T in %2 : $T to T
   return %3 : $T
 }
 

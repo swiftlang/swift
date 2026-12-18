@@ -286,10 +286,10 @@ void ClangValueTypePrinter::printValueTypeDecl(
                                                  typeMetadataFuncGenericParams);
           // Print out global variables for resilient enum
           // cases
-          if (isa<EnumDecl>(typeDecl) && isOpaqueLayout) {
+          auto *enumDecl = dyn_cast<EnumDecl>(typeDecl);
+          if (enumDecl && isOpaqueLayout) {
             auto elementTagMapping =
-                interopContext.getIrABIDetails().getEnumTagMapping(
-                    cast<EnumDecl>(typeDecl));
+                interopContext.getIrABIDetails().getEnumTagMapping(enumDecl);
             os << "// Tags for resilient enum ";
             os << typeDecl->getName().str() << '\n';
             os << "extern \"C\" {\n";
@@ -721,7 +721,7 @@ void ClangValueTypePrinter::printParameterCxxToCUseScaffold(
 void ClangValueTypePrinter::printValueTypeReturnType(
     const NominalTypeDecl *type, OutputLanguageMode outputLang,
     TypeUseKind typeUse, const ModuleDecl *moduleContext) {
-  assert(isa<StructDecl>(type) || isa<EnumDecl>(type));
+  assert((isa<StructDecl, EnumDecl>(type)));
   assert(outputLang == OutputLanguageMode::Cxx);
   // FIXME: make a type use.
   if (outputLang == OutputLanguageMode::Cxx) {
@@ -743,7 +743,7 @@ void ClangValueTypePrinter::printValueTypeReturnScaffold(
     const NominalTypeDecl *type, const ModuleDecl *moduleContext,
     llvm::function_ref<void()> typePrinter,
     llvm::function_ref<void(StringRef)> bodyPrinter) {
-  assert(isa<StructDecl>(type) || isa<EnumDecl>(type));
+  assert((isa<StructDecl, EnumDecl>(type)));
   os << "  return ";
   typePrinter();
   os << "::returnNewValue([&](char * _Nonnull result) "

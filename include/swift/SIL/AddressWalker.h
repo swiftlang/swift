@@ -181,6 +181,7 @@ TransitiveAddressWalker<Impl>::walk(SILValue projectedAddress) {
       case TermKind::ThrowInst:
       case TermKind::YieldInst:
       case TermKind::TryApplyInst:
+      case TermKind::TryBeginApplyInst:
       case TermKind::SwitchEnumAddrInst:
       case TermKind::CheckedCastAddrBranchInst:
         callVisitUse(op);

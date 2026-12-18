@@ -712,3 +712,104 @@ bb3:
   return %11 : $()
 }
 
+
+// An `end_lifetime` of the enum in a case block without payload is removed, like a
+// `destroy_value`: the `switch_enum` itself consumes the enum.
+//
+// CHECK-LABEL: sil [ossa] @forward_borrow_end_lifetime_without_payload :
+// CHECK:       bb0(%0 : @owned $EC):
+// CHECK-NEXT:    switch_enum %0 : $EC, case #EC.K!enumelt: bb1, case #EC.L!enumelt: bb2
+// CHECK:       bb1([[PAYLOAD:%.*]] : @owned $C):
+// CHECK-NEXT:    destroy_value [[PAYLOAD]]
+// CHECK-NEXT:    br bb3
+// CHECK:       bb2:
+// CHECK-NEXT:    br bb3
+// CHECK:       } // end sil function 'forward_borrow_end_lifetime_without_payload'
+sil [ossa] @forward_borrow_end_lifetime_without_payload : $@convention(thin) (@owned EC) -> () {
+bb0(%0 : @owned $EC):
+  %1 = begin_borrow %0 : $EC
+  switch_enum %1 : $EC, case #EC.K!enumelt: bb1, case #EC.L!enumelt: bb2
+
+bb1(%3 : @guaranteed $C):
+  end_borrow %1 : $EC
+  %5 = unchecked_enum_data %0 : $EC, #EC.K!enumelt
+  destroy_value %5 : $C
+  br bb3
+
+bb2:
+  end_borrow %1 : $EC
+  end_lifetime %0 : $EC
+  br bb3
+
+bb3:
+  %11 = tuple ()
+  return %11 : $()
+}
+
+// An `end_lifetime` of the enum in a case block with a trivial payload is removed, too.
+//
+// CHECK-LABEL: sil [ossa] @forward_borrow_end_lifetime_trivial_payload :
+// CHECK:       bb0(%0 : @owned $E):
+// CHECK-NEXT:    switch_enum %0 : $E, case #E.B!enumelt: bb1, case #E.C!enumelt: bb2, case #E.A!enumelt: bb3
+// CHECK:       bb1([[PAYLOAD:%.*]] : @owned $String):
+// CHECK-NEXT:    destroy_value [[PAYLOAD]]
+// CHECK-NEXT:    br bb4
+// CHECK:       bb2({{%.*}} : $Int):
+// CHECK-NEXT:    br bb4
+// CHECK:       bb3:
+// CHECK-NEXT:    br bb4
+// CHECK:       } // end sil function 'forward_borrow_end_lifetime_trivial_payload'
+sil [ossa] @forward_borrow_end_lifetime_trivial_payload : $@convention(thin) (@owned E) -> () {
+bb0(%0 : @owned $E):
+  %1 = begin_borrow %0 : $E
+  switch_enum %1 : $E, case #E.B!enumelt: bb1, case #E.C!enumelt: bb2, case #E.A!enumelt: bb3
+
+bb1(%3 : @guaranteed $String):
+  end_borrow %1 : $E
+  %5 = unchecked_enum_data %0 : $E, #E.B!enumelt
+  destroy_value %5 : $String
+  br bb4
+
+bb2(%8 : $Int):
+  end_borrow %1 : $E
+  end_lifetime %0 : $E
+  br bb4
+
+bb3:
+  end_borrow %1 : $E
+  destroy_value %0 : $E
+  br bb4
+
+bb4:
+  %15 = tuple ()
+  return %15 : $()
+}
+
+// An `end_lifetime` of the enum in a case block with a non-trivial payload is not supported:
+// the owned payload argument would need a lifetime end which does not destroy it.
+//
+// CHECK-LABEL: sil [ossa] @dont_forward_borrow_end_lifetime_payload :
+// CHECK:         begin_borrow
+// CHECK:         switch_enum %1 : $F
+// CHECK:         end_lifetime %0 : $F
+// CHECK:       } // end sil function 'dont_forward_borrow_end_lifetime_payload'
+sil [ossa] @dont_forward_borrow_end_lifetime_payload : $@convention(thin) (@owned F) -> () {
+bb0(%0 : @owned $F):
+  %1 = begin_borrow %0 : $F
+  switch_enum %1 : $F, case #F.X!enumelt: bb1, case #F.Y!enumelt: bb2
+
+bb1(%3 : @guaranteed $String):
+  end_borrow %1 : $F
+  %5 = unchecked_enum_data %0 : $F, #F.X!enumelt
+  destroy_value %5 : $String
+  br bb3
+
+bb2(%8 : @guaranteed $String):
+  end_borrow %1 : $F
+  end_lifetime %0 : $F
+  br bb3
+
+bb3:
+  %12 = tuple ()
+  return %12 : $()
+}

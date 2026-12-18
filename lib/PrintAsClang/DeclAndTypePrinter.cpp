@@ -44,7 +44,6 @@
 #include "swift/IRGen/Linking.h"
 #include "swift/Parse/Lexer.h"
 
-#include "SwiftToClangInteropContext.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/Decl.h"
@@ -145,11 +144,6 @@ class DeclAndTypePrinter::Implementation
     return owningPrinter.M.getASTContext();
   }
 
-  // Returns an implementation that prints to the module's prologue.
-  Implementation getModuleProloguePrinter() {
-    return Implementation(owningPrinter.prologueOS, owningPrinter, outputLang);
-  }
-
 public:
   explicit Implementation(raw_ostream &out, DeclAndTypePrinter &owner,
                           OutputLanguageMode outputLang)
@@ -225,11 +219,9 @@ private:
   /// This method filters out non-ObjC protocols.
   void printProtocols(ArrayRef<ProtocolDecl *> protos) {
     SmallVector<ProtocolDecl *, 4> protosToPrint;
-    std::copy_if(protos.begin(), protos.end(),
-                 std::back_inserter(protosToPrint),
-                 [this](const ProtocolDecl *PD) -> bool {
-      return shouldInclude(PD);
-    });
+    llvm::copy_if(
+        protos, std::back_inserter(protosToPrint),
+        [this](const ProtocolDecl *PD) -> bool { return shouldInclude(PD); });
 
     // Drop protocols from the list that are implied by other protocols.
     ProtocolType::canonicalizeProtocols(protosToPrint);
@@ -321,8 +313,7 @@ private:
         // Conservatively preserve exposable inherited names, including those
         // whose signatures might subsequently be declined by ABI printing.
         if (auto *AFD = dyn_cast<AbstractFunctionDecl>(VD)) {
-          if (!isa<AccessorDecl>(AFD) && !isa<DestructorDecl>(AFD) &&
-              !AFD->isOperator())
+          if (!isa<AccessorDecl, DestructorDecl>(AFD) && !AFD->isOperator())
             preserveName(cxx_translation::getNameForCxx(AFD));
         } else if (auto *var = dyn_cast<VarDecl>(VD)) {
           for (auto kind : {AccessorKind::Get, AccessorKind::Set}) {
@@ -543,8 +534,8 @@ private:
     if (!clangDecl)
       return false;
     if (const auto *rd = dyn_cast<clang::RecordDecl>(clangDecl)) {
-      return !isa<clang::CXXRecordDecl>(rd) ||
-             cast<clang::CXXRecordDecl>(rd)->isPOD();
+      const auto *cxxRD = dyn_cast<clang::CXXRecordDecl>(rd);
+      return !cxxRD || cxxRD->isPOD();
     }
     return false;
   }
@@ -1227,15 +1218,14 @@ private:
       return false;
     auto paramTypes = getCxxParamTypes(funcDecl);
     auto &overloadList = overloads[cxxName];
-    for (const auto &overload : overloadList) {
-      if (overload.cxxParamTypes == paramTypes) {
-        owningPrinter.getCxxDeclEmissionScope()
-            .additionalUnrepresentableDeclarations.insert(
-                {funcDecl,
-                 "An overload with the same C++ parameter types already "
-                 "exists"});
-        return false;
-      }
+    if (llvm::any_of(overloadList, [&](const auto &overload) {
+          return overload.cxxParamTypes == paramTypes;
+        })) {
+      owningPrinter.getCxxDeclEmissionScope()
+          .additionalUnrepresentableDeclarations.insert(
+              {funcDecl, "An overload with the same C++ parameter types "
+                         "already exists"});
+      return false;
     }
     overloadList.push_back({funcDecl, std::move(paramTypes)});
     return true;
@@ -1383,9 +1373,9 @@ private:
 
     // Constructors and methods returning DynamicSelf return
     // instancetype.
+    auto *funcDecl = dyn_cast<FuncDecl>(AFD);
     if (isa<ConstructorDecl>(AFD) ||
-        (isa<FuncDecl>(AFD) &&
-         cast<FuncDecl>(AFD)->getResultInterfaceType()->hasDynamicSelfType() &&
+        (funcDecl && funcDecl->getResultInterfaceType()->hasDynamicSelfType() &&
          !AFD->hasAsync())) {
       if (errorConvention && errorConvention->stripsResultOptionality()) {
         printNullability(OTK_Optional, NullabilityPrintKind::ContextSensitive);
@@ -1462,8 +1452,8 @@ private:
       }
 
       // Zero-parameter initializers with a long selector.
-      if (isa<ConstructorDecl>(AFD) &&
-          cast<ConstructorDecl>(AFD)->isObjCZeroParameterWithLongSelector()) {
+      auto *ctor = dyn_cast<ConstructorDecl>(AFD);
+      if (ctor && ctor->isObjCZeroParameterWithLongSelector()) {
         os << piece;
         continue;
       }
@@ -1894,6 +1884,7 @@ public:
       hasPrintedAnything = true;
     };
 
+    const auto *VD = dyn_cast<ValueDecl>(D);
     for (auto AvAttr : D->getSemanticAvailableAttrs()) {
       auto domain = AvAttr.getDomain();
       if (auto domainDecl = domain.getDecl()) {
@@ -1914,13 +1905,12 @@ public:
       if (domain.isUniversal()) {
         if (AvAttr.isUnconditionallyUnavailable()) {
           // Availability for *
-          if (!AvAttr.getRename().empty() && isa<ValueDecl>(D)) {
+          if (!AvAttr.getRename().empty() && VD) {
             // rename
             maybePrintLeadingSpace();
-            os << "SWIFT_UNAVAILABLE_MSG(\"'"
-               << cast<ValueDecl>(D)->getBaseName()
+            os << "SWIFT_UNAVAILABLE_MSG(\"'" << VD->getBaseName()
                << "' has been renamed to '";
-            printRenameForDecl(os, AvAttr, cast<ValueDecl>(D), false);
+            printRenameForDecl(os, AvAttr, VD, false);
             os << '\'';
             if (!AvAttr.getMessage().empty()) {
               os << ": ";
@@ -2013,7 +2003,6 @@ public:
       case PlatformKind::Swift:
         // FIXME: [runtime availability] Figure out how to support this.
         llvm::report_fatal_error("unsupported platform kind");
-        break;
       case PlatformKind::anyAppleOS:
         plat = "anyappleos";
         break;
@@ -2055,10 +2044,9 @@ public:
           os << ",obsoleted=" << AvAttr.getObsoleted().value().getAsString();
         }
       }
-      if (!AvAttr.getRename().empty() && isa<ValueDecl>(D)) {
-        os << ",message=\"'" << cast<ValueDecl>(D)->getBaseName()
-           << "' has been renamed to '";
-        printRenameForDecl(os, AvAttr, cast<ValueDecl>(D), false);
+      if (!AvAttr.getRename().empty() && VD) {
+        os << ",message=\"'" << VD->getBaseName() << "' has been renamed to '";
+        printRenameForDecl(os, AvAttr, VD, false);
         os << '\'';
         if (!AvAttr.getMessage().empty()) {
           os << ": ";
@@ -3100,7 +3088,7 @@ public:
       if (auto fnTy = ty->lookThroughAllOptionalTypes()
                         ->getAs<AnyFunctionType>())
         if (fnTy->isNoEscape())
-          os << "SWIFT_NOESCAPE ";
+          os << "SWIFT_CLANG_NOESCAPE ";
 
     PrintMultiPartType multiPart(*this);
     visitPart(ty, optionalKind);
@@ -3136,12 +3124,11 @@ static bool isAsyncAlternativeOfOtherDecl(const ValueDecl *VD) {
 
 namespace swift {
 bool isStringNestedType(const ValueDecl *VD, StringRef Typename) {
-  auto ctx = VD->getDeclContext();
-  return VD->hasName() && VD->getName().isSimpleName() &&
-         VD->getBaseIdentifier().str() == Typename &&
-         isa<ExtensionDecl>(ctx->getAsDecl()) &&
-         cast<ExtensionDecl>(ctx->getAsDecl())->getExtendedNominal() ==
-             VD->getASTContext().getStringDecl();
+  if (!VD->hasName() || !VD->getName().isSimpleName() ||
+      VD->getBaseIdentifier().str() != Typename)
+    return false;
+  auto *ED = dyn_cast<ExtensionDecl>(VD->getDeclContext()->getAsDecl());
+  return ED && ED->getExtendedNominal() == VD->getASTContext().getStringDecl();
 }
 } // namespace swift
 
@@ -3175,12 +3162,11 @@ static bool hasExposeAttr(const ValueDecl *VD) {
     // FIXME: Do not expose 'index' methods as the overloads are conflicting.
     // this should either be prohibited in the stdlib module, or the overloads
     // should be renamed automatically or using the expose attribute.
+    const auto *AFD = dyn_cast<AbstractFunctionDecl>(VD);
     if ((ED->getExtendedNominal() == VD->getASTContext().getArrayDecl() ||
          ED->getExtendedNominal() == VD->getASTContext().getStringDecl()) &&
-        (isa<AbstractFunctionDecl>(VD) &&
-         !cast<AbstractFunctionDecl>(VD)->getName().getBaseName().isSpecial() &&
-         cast<AbstractFunctionDecl>(VD)
-             ->getName()
+        (AFD && !AFD->getName().getBaseName().isSpecial() &&
+         AFD->getName()
              .getBaseName()
              .getIdentifier()
              .str()

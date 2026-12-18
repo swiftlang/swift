@@ -716,6 +716,13 @@ bool isDestructorSideEffectFree(SILInstruction *mayRelease,
 
 bool shouldRemoveCondFail(StringRef withMessage, StringRef functionName);
 
+/// Returns the convert_escape_to_noescape that ClosureLifetimeFixup would use
+/// to promote \p pai to a partial_apply [on_stack] given the current SIL, or
+/// nullptr. Prior to ClosureLifetimeFixup, this identifies a non-escaping
+/// closure.
+ConvertEscapeToNoEscapeInst *
+getNonEscapingClosureConversion(PartialApplyInst *pai);
+
 } // end namespace swift
 
 #endif // SWIFT_SILOPTIMIZER_UTILS_INSTOPTUTILS_H

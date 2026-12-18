@@ -1220,7 +1220,7 @@ SolutionCompareResult ConstraintSystem::compareSolutions(
   bool isVarAndNotProtocol2 = false;
 
   auto getWeight = [&](ConstraintLocator *locator) -> unsigned {
-    if (auto *anchor = locator->getAnchor().dyn_cast<Expr *>()) {
+    if (auto *anchor = dyn_cast_if_present<Expr *>(locator->getAnchor())) {
       auto weight = cs.getExprDepth(anchor);
       if (weight)
         return *weight + 1;

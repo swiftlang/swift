@@ -322,8 +322,8 @@ void StmtEmitter::visitBraceStmt(BraceStmt *S) {
 
   bool didDiagnoseUnreachableElements = false;
   for (auto &ESD : S->getElements()) {
-    
-    if (auto D = ESD.dyn_cast<Decl*>()) {
+
+    if (auto D = dyn_cast<Decl *>(ESD)) {
       // Hoisted declarations are emitted at the top level by emitSourceFile().
       if (D->isHoisted())
         continue;
@@ -339,13 +339,13 @@ void StmtEmitter::visitBraceStmt(BraceStmt *S) {
         continue;
       }
     }
-    
+
     // If we ever reach an unreachable point, stop emitting statements and issue
     // an unreachable code diagnostic.
     if (!SGF.B.hasValidInsertionPoint()) {
       // If this is an implicit statement or expression, just skip over it,
       // don't emit a diagnostic here.
-      if (auto *S = ESD.dyn_cast<Stmt*>()) {
+      if (auto *S = dyn_cast<Stmt *>(ESD)) {
         // Return statement in a single-expression closure or function is
         // implicit, but the result isn't. So, skip over return statements
         // that are implicit and either have no results or the result is
@@ -363,7 +363,7 @@ void StmtEmitter::visitBraceStmt(BraceStmt *S) {
         if (S->isImplicit() && !isa<ReturnStmt>(S)) {
           continue;
         }
-      } else if (auto *E = ESD.dyn_cast<Expr*>()) {
+      } else if (auto *E = dyn_cast<Expr *>(ESD)) {
         if (E->isImplicit()) {
           // Some expressions, like `OptionalEvaluationExpr` and
           // `OpenExistentialExpr`, are implicit but may contain non-implicit
@@ -381,14 +381,14 @@ void StmtEmitter::visitBraceStmt(BraceStmt *S) {
           if (!hasDiagnosableDescendant)
             continue;
         }
-      } else if (auto D = ESD.dyn_cast<Decl*>()) {
+      } else if (auto D = dyn_cast<Decl *>(ESD)) {
         // Local declarations aren't unreachable - only their usages can be. To
         // that end, we only care about pattern bindings since their
         // initializer expressions can be unreachable.
         if (!isa<PatternBindingDecl>(D))
           continue;
       }
-      
+
       if (didDiagnoseUnreachableElements)
         continue;
       didDiagnoseUnreachableElements = true;
@@ -423,7 +423,7 @@ void StmtEmitter::visitBraceStmt(BraceStmt *S) {
     }
 
     // Process children.
-    if (auto *S = ESD.dyn_cast<Stmt*>()) {
+    if (auto *S = dyn_cast<Stmt *>(ESD)) {
       visit(S);
       if (isa<ReturnStmt>(S))
         StmtType = ReturnStmtType;
@@ -433,7 +433,7 @@ void StmtEmitter::visitBraceStmt(BraceStmt *S) {
         StmtType = ContinueStmtType;
       if (isa<ThrowStmt>(S))
         StmtType = ThrowStmtType;
-    } else if (auto *E = ESD.dyn_cast<Expr*>()) {
+    } else if (auto *E = dyn_cast<Expr *>(ESD)) {
       SGF.emitIgnoredExpr(E);
     } else {
       auto *D = cast<Decl *>(ESD);

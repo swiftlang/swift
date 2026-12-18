@@ -29,6 +29,7 @@
 #include "swift/Frontend/PrintingDiagnosticConsumer.h"
 #include "swift/FrontendTool/FrontendTool.h"
 #include "swift/DriverTool/DriverTool.h"
+#include "swift/SILOptimizer/PassManager/PassManager.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ConvertUTF.h"
@@ -231,6 +232,139 @@ static llvm::SmallVector<const char *, 32> eraseFirstArg(ArrayRef<const char *> 
   return newArgv;
 }
 
+namespace {
+
+/// The state for re-running a frontend invocation which crashed in a SIL
+/// pass. See `registerSILPassCrashRerunHandler`.
+struct SILPassCrashRerunInfo {
+  std::string executablePath;
+
+  /// The original command line arguments (without response file expansion).
+  std::vector<std::string> args;
+
+  /// True if the command line already contains `-sil-verify-all`.
+  bool hasVerifyAll = false;
+
+  /// True if the command line already contains `-compiler-assertions`.
+  bool hasCompilerAssertions = false;
+
+  /// True if the command line already contains a `-sil-print-before` option.
+  bool hasPrintBefore = false;
+};
+
+} // end anonymous namespace
+
+static SILPassCrashRerunInfo *silPassCrashRerunInfo = nullptr;
+
+/// The signal handler callback which re-runs the frontend if it crashed in a
+/// SIL pass.
+static void rerunInvocationCrashedInSILPass(void *) {
+  SILPassCrashRerunInfo *info = silPassCrashRerunInfo;
+  if (!info)
+    return;
+  // Don't re-run in case the following code crashes (or this handler is
+  // called again for whatever reason).
+  silPassCrashRerunInfo = nullptr;
+
+  int passNumber = SILPassManager::getRunningPassNumber();
+  if (passNumber < 0)
+    return;
+  if (info->hasVerifyAll && info->hasPrintBefore)
+    return;
+  // Don't print the SIL before a module pass: the SIL of the whole module can
+  // be huge. And it's unlikely that a module pass is the culprit, anyway.
+  if (info->hasVerifyAll && SILPassManager::isRunningModulePass())
+    return;
+
+  std::vector<StringRef> newArgs(info->args.begin(), info->args.end());
+
+  // Note: this is a signal handler, but it's not a big deal to do things
+  // which are not async-signal-safe at this point (e.g. allocating memory).
+  // The stack trace printing does such things, too.
+  std::string printBeforeArg;
+  if (!info->hasVerifyAll) {
+    // First try: check if the crash is caused by a SIL verification error
+    // in an earlier pass. Also enable conditional assertions, which might
+    // catch the problem earlier.
+    newArgs.push_back("-sil-verify-all");
+    llvm::errs() << "\nThe compiler crashed in SIL pass #"
+                 << passNumber << ". Re-running the compilation with "
+                 << "-sil-verify-all";
+    if (!info->hasCompilerAssertions) {
+      newArgs.push_back("-compiler-assertions");
+      llvm::errs() << " -compiler-assertions";
+    }
+    llvm::errs() << " (this may take a while):\n";
+  } else {
+    // Second try: we know which pass is the culprit (in case of a SIL
+    // verification error the crash occurs in the verification after the bad
+    // pass). Print the SIL before this pass. Printing the SIL after the pass
+    // is not needed: either the pass crashes or the verifier prints the
+    // invalid function anyway.
+    printBeforeArg = "-sil-print-before=" + std::to_string(passNumber);
+    newArgs.push_back("-Xllvm");
+    newArgs.push_back(printBeforeArg);
+    llvm::errs() << "\nThe compiler crashed in SIL pass #"
+                 << passNumber << ". Re-running the compilation with "
+                 << "-Xllvm " << printBeforeArg << " (this may take a while):\n";
+  }
+  llvm::errs().flush();
+
+  // The re-run crashes as well (presumably). Its own signal handler then
+  // performs the next re-run step.
+  llvm::sys::ExecuteAndWait(info->executablePath, newArgs);
+}
+
+/// Registers a signal handler which re-runs the frontend invocation in case
+/// the compiler crashes in a SIL pass (optimization or mandatory):
+///
+/// * if the command line doesn't contain `-sil-verify-all`, the invocation is
+///   re-run with `-sil-verify-all` (and `-compiler-assertions`, if not already
+///   present).
+/// * otherwise, if the command line doesn't contain a `-sil-print-before`
+///   option, the invocation is re-run with `-Xllvm -sil-print-before=<n>`,
+///   where <n> is the number of the crashing pass. This is not done if the
+///   crashing pass is a module pass, because the SIL of a module can be huge.
+///
+/// This results in at most two re-runs: the second re-run is done by the
+/// signal handler of the first re-run.
+///
+/// The re-runs can be disabled by setting the environment variable
+/// `SWIFT_DISABLE_SIL_PASS_CRASH_RERUN`.
+static void
+registerSILPassCrashRerunHandler(ArrayRef<const char *> expandedArgv,
+                                   ArrayRef<const char *> originalArgv) {
+  if (llvm::sys::Process::GetEnv("SWIFT_DISABLE_SIL_PASS_CRASH_RERUN"))
+    return;
+
+  bool hasVerifyAll = false;
+  bool hasCompilerAssertions = false;
+  bool hasPrintBefore = false;
+  for (const char *arg : expandedArgv) {
+    StringRef a(arg);
+    if (a == "-sil-verify-all")
+      hasVerifyAll = true;
+    if (a == "-compiler-assertions")
+      hasCompilerAssertions = true;
+    if (a.starts_with("-sil-print-before"))
+      hasPrintBefore = true;
+  }
+  if (hasVerifyAll && hasPrintBefore)
+    return;
+
+  auto *info = new SILPassCrashRerunInfo();
+  info->executablePath = getExecutablePath(originalArgv[0]);
+  for (const char *arg : originalArgv) {
+    info->args.push_back(arg);
+  }
+  info->hasVerifyAll = hasVerifyAll;
+  info->hasCompilerAssertions = hasCompilerAssertions;
+  info->hasPrintBefore = hasPrintBefore;
+  silPassCrashRerunInfo = info;
+
+  llvm::sys::AddSignalHandler(rerunInvocationCrashedInSILPass, nullptr);
+}
+
 static int run_driver(StringRef ExecName,
                        ArrayRef<const char *> argv,
                        const ArrayRef<const char *> originalArgv) {
@@ -246,6 +380,7 @@ static int run_driver(StringRef ExecName,
     StringRef FirstArg(argv[1]);
 
     if (FirstArg == "-frontend") {
+      registerSILPassCrashRerunHandler(argv, originalArgv);
       return performFrontend(
           llvm::ArrayRef(argv.data() + 2, argv.data() + argv.size()), argv[0],
           (void *)(intptr_t)getExecutablePath);
@@ -288,6 +423,7 @@ static int run_driver(StringRef ExecName,
     // without a leading "-frontend".
     if (!FirstArg.starts_with("--driver-mode=")
         && ExecName == "swift-frontend") {
+      registerSILPassCrashRerunHandler(argv, originalArgv);
       return performFrontend(
           llvm::ArrayRef(argv.data() + 1, argv.data() + argv.size()), argv[0],
           (void *)(intptr_t)getExecutablePath);

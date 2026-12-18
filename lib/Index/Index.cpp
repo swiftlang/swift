@@ -130,13 +130,15 @@ public:
   SourceFileOrModule(ModuleDecl &Mod) : SFOrMod(&Mod) {}
 
   SourceFile *getAsSourceFile() const {
-    return SFOrMod.dyn_cast<SourceFile *>();
+    return dyn_cast<SourceFile *>(SFOrMod);
   }
 
-  ModuleDecl *getAsModule() const { return SFOrMod.dyn_cast<ModuleDecl *>(); }
+  ModuleDecl *getAsModule() const {
+    return dyn_cast<ModuleDecl *>(SFOrMod);
+  }
 
   ModuleDecl &getModule() const {
-    if (auto SF = SFOrMod.dyn_cast<SourceFile *>())
+    if (auto SF = dyn_cast<SourceFile *>(SFOrMod))
       return *SF->getParentModule();
     return *cast<ModuleDecl *>(SFOrMod);
   }
@@ -151,7 +153,7 @@ public:
   }
 
   StringRef getFilename() const {
-    if (auto *SF = SFOrMod.dyn_cast<SourceFile *>())
+    if (auto *SF = dyn_cast<SourceFile *>(SFOrMod))
       return SF->getFilename();
     return cast<ModuleDecl *>(SFOrMod)->getModuleFilename();
   }
@@ -161,7 +163,7 @@ public:
     constexpr ModuleDecl::ImportFilter ImportFilter =
       ModuleDecl::getImportFilterLocal();
 
-    if (auto *SF = SFOrMod.dyn_cast<SourceFile *>()) {
+    if (auto *SF = dyn_cast<SourceFile *>(SFOrMod)) {
       SF->getImportedModules(Modules, ImportFilter);
     } else {
       cast<ModuleDecl *>(SFOrMod)->getImportedModules(Modules, ImportFilter);
@@ -259,7 +261,7 @@ public:
         hadViableContainer = true;
       };
       if (auto C = MapEntry->second) {
-        if (auto *D = C.dyn_cast<const Decl *>()) {
+        if (auto *D = dyn_cast<const Decl *>(C)) {
           tryContainer(D);
         } else {
           auto *P = cast<const Pattern *>(C);
@@ -364,13 +366,13 @@ private:
       return;
     }
 
-    if (auto *VD = Element.dyn_cast<const VarDecl *>()) {
+    if (auto *VD = dyn_cast<const VarDecl *>(Element)) {
       if (TR)
         Entry.Containers[TR] = VD;
 
       if (E)
         Entry.Containers[E] = VD;
-    } else if (auto *TP = Element.dyn_cast<const TuplePattern *>()) {
+    } else if (auto *TP = dyn_cast<const TuplePattern *>(Element)) {
       forEachPatternElementPreservingIndex(
           TP, [&](PatternElement Element, size_t Index) {
             associatePatternElement(Element, Index, TR, E, Entry);

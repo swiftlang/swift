@@ -526,8 +526,9 @@ SILType SILType::getFieldType(VarDecl *field, TypeConverter &TC,
       TC.getLoweredRValueType(context, origFieldTy, substFieldTy);
 
   // If this type is not a class type, then we propagate "move only"-ness to the
-  // field. Example:
-  if (!getClassDecl() && isMoveOnlyWrapped())
+  // field. A copyable C++ record can have a noncopyable field, which is
+  // already checked and must not be wrapped.
+  if (!getClassDecl() && isMoveOnlyWrapped() && loweredTy->isCopyable())
     loweredTy = SILMoveOnlyWrappedType::get(loweredTy);
 
   if (isAddress() || getClassDecl() != nullptr) {

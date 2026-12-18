@@ -21,6 +21,11 @@
 // REQUIRES: swift_feature_Embedded
 // REQUIRES: swift_feature_CoroutineAccessors
 
+// Coroutine accessors use the callee-allocated (yield_once_2) ABI only on
+// Darwin and Linux. On wasm they use yield_once, so dead slots get the plain
+// dead-method stub instead of the coro stub checked for here.
+// UNSUPPORTED: CPU=wasm32
+
 public class C {
   var _storage: Int = 42
 

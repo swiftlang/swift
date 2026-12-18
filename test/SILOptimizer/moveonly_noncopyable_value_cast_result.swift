@@ -1,7 +1,5 @@
-// RUN: %target-swift-emit-sil %s -target %target-future-triple -sil-verify-all -verify -enable-experimental-feature NoncopyableCasting
-// RUN: %target-swift-emit-sil -O %s -target %target-future-triple -sil-verify-all -verify -enable-experimental-feature NoncopyableCasting
-
-// REQUIRES: swift_feature_NoncopyableCasting
+// RUN: %target-swift-emit-sil %s -target %target-future-triple -sil-verify-all -verify
+// RUN: %target-swift-emit-sil -O %s -target %target-future-triple -sil-verify-all -verify
 
 // A value `x as? T` whose result is non-`Copyable` is cast into a temporary
 // rather than straight into the variable it initializes, so the move checker

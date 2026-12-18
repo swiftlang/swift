@@ -933,11 +933,21 @@ static bool ParseCASArgs(CASOptions &Opts, ArgList &Args,
   return false;
 }
 
+/// Given a feature name written on the command line, returns the current name
+/// if it is the old name of a feature that has been renamed, or \c nullopt
+/// otherwise. (The old name will be treated as the new one with a diagnostic.)
+static std::optional<StringRef> getRenamedFeature(StringRef featureName) {
+  return llvm::StringSwitch<std::optional<StringRef>>(featureName)
+      .Case("ModernImportedCArrays", "ImportInlineArrays")
+      .Case("ModernImportedCArraysOnly", "ImportInlineArraysOnly")
+      .Default(std::nullopt);
+}
+
 /// Additional feature to enable by default when \p specifiedFeature is enabled.
 static std::optional<Feature> getImpliedFeature(Feature specifiedFeature) {
   switch (specifiedFeature) {
-  case Feature::ModernImportedCArrays:
-  case Feature::ModernImportedCArraysOnly:
+  case Feature::ImportInlineArrays:
+  case Feature::ImportInlineArraysOnly:
     return Feature::ObjCAttrAllowsCArrays;
 
   case Feature::StandaloneSwiftAvailability:
@@ -948,6 +958,21 @@ static std::optional<Feature> getImpliedFeature(Feature specifiedFeature) {
   }
 
   llvm_unreachable("unhandled Feature in switch");
+}
+
+/// Whether `feature` is an experimental feature that this compiler was built to
+/// enable by default.
+///
+/// Such a feature is enabled unless the command line mentions it, and it can be
+/// turned off with `-disable-experimental-feature` even where experimental
+/// features are otherwise restricted.
+static bool isOnByDefaultInThisBuild(Feature feature) {
+#if SWIFT_BUILD_SWIFT_SYNTAX && defined(SWIFT_ENABLE_ASTGEN_BY_DEFAULT)
+  // Parse with the swift-syntax parser and ASTGen.
+  if (feature == Feature::ParserASTGen)
+    return true;
+#endif
+  return false;
 }
 
 bool swift::parseFeatureArgs(LangOptions &Opts, llvm::opt::ArgList &Args,
@@ -1001,6 +1026,12 @@ bool swift::parseFeatureArgs(LangOptions &Opts, llvm::opt::ArgList &Args,
       featureMode = std::nullopt;
     }
 
+    if (auto newFeatureName = getRenamedFeature(featureName)) {
+      Diags.diagnose(SourceLoc(), diag::feature_renamed, featureName,
+                     *newFeatureName);
+      featureName = *newFeatureName;
+    }
+
     auto feature = Feature::getUpcomingFeature(featureName);
     if (feature) {
       // Diagnose upcoming features enabled with -enable-experimental-feature.
@@ -1037,9 +1068,12 @@ bool swift::parseFeatureArgs(LangOptions &Opts, llvm::opt::ArgList &Args,
     }
 
     // If this is a known experimental feature, allow it in +Asserts
-    // (non-release) builds for testing purposes.
+    // (non-release) builds for testing purposes. A feature this build turns on
+    // by default can always be turned back off.
+    bool isOptingOutOfDefault =
+        !isEnableFeatureFlag && isOnByDefaultInThisBuild(*feature);
     if (Opts.RestrictNonProductionExperimentalFeatures &&
-        !feature->isAvailableInProduction()) {
+        !feature->isAvailableInProduction() && !isOptingOutOfDefault) {
       Diags.diagnose(SourceLoc(),
                      diag::experimental_not_supported_in_production,
                      featureName);
@@ -1160,6 +1194,12 @@ bool swift::parseFeatureArgs(LangOptions &Opts, llvm::opt::ArgList &Args,
       continue;
     }
   }
+
+  // Turn on ASTGen if this build does so by default, unless the command line
+  // enabled or disabled it explicitly.
+  if (isOnByDefaultInThisBuild(Feature::ParserASTGen) &&
+      !seenFeatures.contains(Feature::ParserASTGen))
+    Opts.enableFeature(Feature::ParserASTGen);
 
   // Map historical flags over to experimental features. We do this for all
   // compilers because that's how existing experimental feature flags work.
@@ -2937,6 +2977,23 @@ static bool temporarilySuppressEmbeddedRestrictionDiagnostics(ArgList &args) {
   return false;
 }
 
+/// Add the prefixes of each -verify-additional-prefix-if-feature that apply
+/// now that the enabled features are known.
+static void resolveConditionalVerifierPrefixes(DiagnosticOptions &Opts,
+                                               const LangOptions &LangOpts) {
+  for (const auto &conditional : Opts.ConditionalDiagnosticVerifierPrefixes) {
+    auto feature = Feature::getUpcomingFeature(conditional.FeatureName);
+    if (!feature)
+      feature = Feature::getExperimentalFeature(conditional.FeatureName);
+    assert(feature && "feature name was checked when parsing the option");
+    const std::string &prefix = LangOpts.hasFeature(*feature)
+                                    ? conditional.OnPrefix
+                                    : conditional.OffPrefix;
+    if (!prefix.empty())
+      Opts.AdditionalDiagnosticVerifierPrefixes.push_back(prefix);
+  }
+}
+
 static bool ParseDiagnosticArgs(DiagnosticOptions &Opts, ArgList &Args,
                                 DiagnosticEngine &Diags) {
   // NOTE: This executes at the beginning of parsing the command line and cannot
@@ -2969,6 +3026,19 @@ static bool ParseDiagnosticArgs(DiagnosticOptions &Opts, ArgList &Args,
     Opts.AdditionalVerifierFiles.push_back(A->getValue());
   for (Arg *A : Args.filtered(OPT_verify_additional_prefix))
     Opts.AdditionalDiagnosticVerifierPrefixes.push_back(A->getValue());
+  for (Arg *A : Args.filtered(OPT_verify_additional_prefix_if_feature)) {
+    SmallVector<StringRef, 3> parts;
+    StringRef(A->getValue()).split(parts, ':');
+    if (parts.size() != 3 || parts[0].empty() ||
+        !(Feature::getUpcomingFeature(parts[0]) ||
+          Feature::getExperimentalFeature(parts[0]))) {
+      Diags.diagnose(SourceLoc(), diag::error_invalid_arg_value,
+                     A->getAsString(Args), A->getValue());
+      return true;
+    }
+    Opts.ConditionalDiagnosticVerifierPrefixes.push_back(
+        {parts[0].str(), parts[1].str(), parts[2].str()});
+  }
 
   Opts.UseColor |=
       Args.hasFlag(OPT_color_diagnostics,
@@ -2993,31 +3063,6 @@ static bool ParseDiagnosticArgs(DiagnosticOptions &Opts, ArgList &Args,
                      arg->getOption().getPrefixedName(), arg->getValue());
       return true;
     }
-  }
-
-  if (const Arg *arg = Args.getLastArg(OPT_serialize_diagnostics_EQ)) {
-    auto format =
-        llvm::StringSwitch<std::optional<DiagnosticOptions::SerializedFormat>>(
-            arg->getValue())
-            .Case("dia", DiagnosticOptions::SerializedFormat::LLVMBitcode)
-            .Case("sarif", DiagnosticOptions::SerializedFormat::SARIF)
-            .Default(std::nullopt);
-    if (!format) {
-      Diags.diagnose(SourceLoc(), diag::error_unsupported_option_argument,
-                     arg->getOption().getPrefixedName(), arg->getValue());
-      return true;
-    }
-
-#if !SWIFT_BUILD_SARIF
-    // Accepting the argument would silently write no log at all.
-    if (*format == DiagnosticOptions::SerializedFormat::SARIF) {
-      Diags.diagnose(SourceLoc(),
-                     diag::error_serialize_diagnostics_sarif_unsupported_build);
-      return true;
-    }
-#endif
-
-    Opts.SerializedDiagnosticsFormat = *format;
   }
 
   for (const Arg *arg: Args.filtered(OPT_emit_macro_expansion_files)) {
@@ -3089,6 +3134,17 @@ static bool ParseDiagnosticArgs(DiagnosticOptions &Opts, ArgList &Args,
       if (groupID && *groupID != DiagGroupID::no_group) {
         Opts.WarningGroupControlRules.emplace_back(
             WarningGroupBehavior::AsWarning, *groupID);
+      } else {
+        Opts.UnknownWarningGroups.push_back(arg->getValue());
+      }
+      break;
+    }
+    case OPT_Waudit:
+    case OPT_Wno_audit: {
+      auto groupID = getDiagGroupIDByName(arg->getValue());
+      if (groupID && *groupID != DiagGroupID::no_group) {
+        Opts.WarningGroupAuditRules.emplace_back(
+            arg->getOption().matches(OPT_Waudit), *groupID);
       } else {
         Opts.UnknownWarningGroups.push_back(arg->getValue());
       }
@@ -3186,6 +3242,7 @@ static void configureDiagnosticEngine(
     Diagnostics.setSuppressRemarks(true);
   }
   Diagnostics.setWarningGroupControlRules(Options.WarningGroupControlRules);
+  Diagnostics.setWarningGroupAuditRules(Options.WarningGroupAuditRules);
   Diagnostics.setPrintDiagnosticNamesMode(Options.PrintDiagnosticNames);
 
   std::string docsPath = Options.DiagnosticDocumentationPath;
@@ -3628,7 +3685,10 @@ static bool ParseSILArgs(SILOptions &Opts, ArgList &Args,
       OPT_disable_previous_implementation_calls_in_dynamic_replacements);
   Opts.ParseStdlib = FEOpts.ParseStdlib;
 
-  Opts.emitTBD = FEOpts.InputsAndOutputs.hasTBDPath();
+  // Embedded Swift computes the TBD file from the SIL after cross-module
+  // optimization, so emitting one must not change what CMO does.
+  Opts.emitTBD = FEOpts.InputsAndOutputs.hasTBDPath() &&
+                 !LangOpts.hasFeature(Feature::Embedded);
 
   if (const Arg *A = Args.getLastArg(OPT_save_optimization_record_EQ)) {
     llvm::Expected<llvm::remarks::Format> formatOrErr =
@@ -3878,6 +3938,14 @@ static bool ParseTBDGenArgs(TBDGenOptions &Opts, ArgList &Args,
   }
   for (auto A : Args.getAllArgValues(OPT_embed_tbd_for_module)) {
     Opts.embedSymbolsFromModules.push_back(StringRef(A).str());
+  }
+
+  // Embedded Swift computes the TBD file from the SIL of this module, which
+  // says nothing about the symbols of other modules.
+  if (!Opts.embedSymbolsFromModules.empty() &&
+      Invocation.getLangOptions().hasFeature(Feature::Embedded)) {
+    Diags.diagnose(SourceLoc(), diag::tbd_embedded_embed_symbols_from_modules);
+    return true;
   }
   return false;
 }
@@ -4756,6 +4824,15 @@ bool CompilerInvocation::parseArgs(
     return true;
   }
 
+#if !SWIFT_BUILD_SARIF
+  // Accepting a SARIF output would silently write no log at all.
+  if (FrontendOpts.InputsAndOutputs.hasSARIFDiagnosticsPath()) {
+    Diags.diagnose(SourceLoc(),
+                   diag::error_serialize_diagnostics_sarif_unsupported_build);
+    return true;
+  }
+#endif
+
   if (!mainExecutablePath.empty()) {
     setMainExecutablePath(mainExecutablePath);
   }
@@ -4771,6 +4848,7 @@ bool CompilerInvocation::parseArgs(
                     ModuleInterfaceOpts, FrontendOpts)) {
     return true;
   }
+  resolveConditionalVerifierPrefixes(DiagnosticOpts, LangOpts);
 
   if (ParseTypeCheckerArgs(TypeCheckerOpts, ParsedArgs, Diags, LangOpts, FrontendOpts)) {
     return true;

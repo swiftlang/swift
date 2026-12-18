@@ -22,6 +22,7 @@ class raw_ostream;
 namespace swift {
 class FileUnit;
 class ModuleDecl;
+class SILModule;
 class TBDGenDescriptor;
 
 /// Options for controlling the exact set of symbols included in the TBD
@@ -115,6 +116,15 @@ std::vector<std::string> getPublicSymbols(TBDGenDescriptor desc);
 
 void writeTBDFile(ModuleDecl *M, llvm::raw_ostream &os,
                   const TBDGenOptions &opts);
+
+/// Computes the public symbols of an Embedded Swift module from its SIL after
+/// cross-module optimization, which decides which declarations get strong
+/// definitions, and writes them as a TBD file to \p os if it is non-null.
+///
+/// Returns the symbols.
+std::vector<std::string> writeTBDFileFromSIL(SILModule &SILMod,
+                                             llvm::raw_ostream *os,
+                                             const TBDGenOptions &opts);
 
 void writeAPIJSONFile(ModuleDecl *M, llvm::raw_ostream &os,
                       const TBDGenOptions &opts, bool PrettyPrint);

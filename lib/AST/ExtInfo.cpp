@@ -148,9 +148,12 @@ void UnexpectedClangTypeError::dump() {
 //    function. Since this happens during SILGen, we may see a "funny" type
 //    like @convention(c) () -> @convention(swift) () -> () at the AST level.
 
-// MARK: - ASTExtInfoBuilder
+// MARK: - ASTExtInfoStorage
 
-void ASTExtInfoBuilder::checkInvariants() const {
+void ASTExtInfoStorage::checkInvariants() const {
+  assert(isThrowing() || !thrownError);
+  assert(hasGlobalActorFromBits(bits) == !globalActor.isNull());
+
   // See [NOTE: ExtInfo-Clang-type-invariant]
   if (auto error = UnexpectedClangTypeError::checkClangType(
           getSILRepresentation(), clangTypeInfo.getType(), false, false)) {
@@ -176,10 +179,11 @@ void ASTExtInfoBuilder::checkInvariants() const {
   }
 }
 
-// MARK: - ASTExtInfo
+// MARK: - ASTExtInfoMethods
 
-ASTExtInfoBuilder ASTExtInfoBuilder::withTypeDependency(TypeDependenceKind kind,
-                                                        Type type) const {
+template <typename Derived>
+Derived ASTExtInfoMethods<Derived>::withTypeDependency(TypeDependenceKind kind,
+                                                       Type type) const {
   SmallVector<TypeDependency, NumTypeDependenceKinds> newTypeDependencies;
   for (auto dependentType : typeDependencies) {
     if (dependentType.getInt() != kind)
@@ -206,18 +210,19 @@ ASTExtInfoBuilder ASTExtInfoBuilder::withTypeDependency(TypeDependenceKind kind,
         newTypeDependencies, AllocationArena::ConstraintSolver);
   }
 
-  return ASTExtInfoBuilder(bits, clangTypeInfo, globalActor, thrownError,
-                           allocated, lifetimeDependencies, scopeSignature);
+  return withField<&ASTExtInfoStorage::typeDependencies>(allocated);
 }
 
-ASTExtInfo ASTExtInfoBuilder::build() const {
-  checkInvariants();
-  return ASTExtInfo(*this);
-}
+template class ASTExtInfoMethods<ASTExtInfoBuilder>;
+template class ASTExtInfoMethods<ASTExtInfo>;
 
-// MARK: - SILExtInfoBuilder
+// MARK: - ASTExtInfoBuilder
 
-void SILExtInfoBuilder::checkInvariants() const {
+ASTExtInfo ASTExtInfoBuilder::build() const { return ASTExtInfo(*this); }
+
+// MARK: - SILExtInfoStorage
+
+void SILExtInfoStorage::checkInvariants() const {
   // See [NOTE: ExtInfo-Clang-type-invariant]
   // [FIXME: Clang-type-plumbing] Strengthen check when UseClangFunctionTypes
   // is removed.
@@ -228,10 +233,9 @@ void SILExtInfoBuilder::checkInvariants() const {
   }
 }
 
-SILExtInfo SILExtInfoBuilder::build() const {
-  checkInvariants();
-  return SILExtInfo(*this);
-}
+// MARK: - SILExtInfoBuilder
+
+SILExtInfo SILExtInfoBuilder::build() const { return SILExtInfo(*this); }
 
 // MARK: - SILExtInfo
 

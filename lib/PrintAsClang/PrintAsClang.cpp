@@ -243,8 +243,8 @@ static void writePrologue(raw_ostream &out, ASTContext &ctx,
 
 static int compareImportModulesByName(const ImportModuleTy *left,
                                       const ImportModuleTy *right, bool isCxx) {
-  auto *leftSwiftModule = left->dyn_cast<ModuleDecl *>();
-  auto *rightSwiftModule = right->dyn_cast<ModuleDecl *>();
+  auto *leftSwiftModule = dyn_cast<ModuleDecl *>(*left);
+  auto *rightSwiftModule = dyn_cast<ModuleDecl *>(*right);
 
   if (leftSwiftModule && !rightSwiftModule)
     return -compareImportModulesByName(right, left, isCxx);
@@ -503,7 +503,7 @@ writeImports(raw_ostream &out, llvm::SmallPtrSetImpl<ImportModuleTy> &imports,
       useCxxImport ? "#pragma clang module import" : "@import";
   StringRef importDirectiveLineEnd = useCxxImport ? "\n" : ";\n";
   for (auto import : sortedImports) {
-    if (auto *swiftModule = import.dyn_cast<ModuleDecl *>()) {
+    if (auto *swiftModule = dyn_cast<ModuleDecl *>(import)) {
       if (useCxxImport) {
         // Do not import Swift modules into the C++ section of the generated
         // header unless explicitly exposed.

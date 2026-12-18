@@ -1,3 +1,5 @@
+// RUN: %target-swift-frontend -o /dev/null -enable-sil-opaque-values -Xllvm -sil-print-types -emit-silgen-ossa %s -module-name test -swift-version 5 -target %target-swift-5.1-abi-triple -parse-stdlib -sil-verify-all
+// RUN: %target-swift-frontend -o /dev/null -enable-sil-opaque-values -Xllvm -sil-print-types -emit-sil %s -module-name test -swift-version 5 -target %target-swift-5.1-abi-triple -parse-stdlib -sil-verify-all
 // RUN: %target-swift-frontend -Xllvm -sil-print-types -emit-silgen %s -module-name test -swift-version 5 -target %target-swift-5.1-abi-triple -parse-stdlib -sil-verify-all | %FileCheck %s
 // REQUIRES: concurrency
 

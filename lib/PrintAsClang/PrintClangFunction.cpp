@@ -458,7 +458,7 @@ public:
   visitValueType(TypeBase *type, const NominalTypeDecl *decl,
                  std::optional<OptionalTypeKind> optionalKind,
                  bool isInOutParam, ArrayRef<Type> genericArgs = {}) {
-    assert(isa<StructDecl>(decl) || isa<EnumDecl>(decl));
+    assert((isa<StructDecl, EnumDecl>(decl)));
 
     // Handle known type names.
     if (printIfKnownSimpleType(decl, optionalKind, isInOutParam))
@@ -700,7 +700,7 @@ static std::string encodeTypeInfo(const T &abiTypeInfo,
         addABIRecordToTypeEncoding(typeEncodingOS, offset, end, t, typeMapping,
                                    moduleContext->getASTContext());
       });
-  return std::move(typeEncodingOS.str());
+  return typeEncoding;
 }
 
 static bool isOptionalObjCExistential(Type ty) {
@@ -871,12 +871,10 @@ static void renameCxxParameterIfNeeded(const AbstractFunctionDecl *FD,
     return;
   // Rename a parameter in an enum method that shadows an existing case name,
   // to avoid a -Wshadow warning in Clang.
-  for (const auto *Case : enumDecl->getAllElements()) {
-    if (Case->getNameStr() == paramName) {
-      paramName = (llvm::Twine(paramName) + "_").str();
-      return;
-    }
-  }
+  if (llvm::any_of(enumDecl->getAllElements(), [&](const auto *Case) {
+        return Case->getNameStr() == paramName;
+      }))
+    paramName = (llvm::Twine(paramName) + "_").str();
 }
 
 /// The lifetime dependency of `FD`'s result, if it has one.
@@ -1054,8 +1052,6 @@ ClangRepresentation DeclAndTypeClangFunctionPrinter::printFunctionSignature(
   ClangSyntaxPrinter(FD->getASTContext(), functionSignatureOS).printIdentifier(name);
   functionSignatureOS << '(';
 
-  bool HasParams = false;
-
   if (kind == FunctionSignatureKind::CFunctionProto) {
     // First, verify that the C++ param types are representable.
     for (auto param : *FD->getParameters()) {
@@ -1170,7 +1166,7 @@ ClangRepresentation DeclAndTypeClangFunctionPrinter::printFunctionSignature(
           functionSignatureOS
               << "SWIFT_ERROR_RESULT void * _Nullable * _Nullable _error";
         });
-    if (needsComma == false)
+    if (!needsComma)
       // Emit 'void' in an empty parameter list for C function declarations.
       functionSignatureOS << "void";
     functionSignatureOS << ')';
@@ -1205,9 +1201,6 @@ ClangRepresentation DeclAndTypeClangFunctionPrinter::printFunctionSignature(
     return false;
   };
   if (params->size()) {
-    if (HasParams)
-      functionSignatureOS << ", ";
-    HasParams = true;
     size_t paramIndex = 1;
     llvm::interleaveComma(
         *params, functionSignatureOS, [&](const ParamDecl *param) {
@@ -1313,7 +1306,7 @@ void DeclAndTypeClangFunctionPrinter::printCxxToCFunctionParameterUse(
     }
 
     if (auto *decl = type->getNominalDecl()) {
-      if ((isa<StructDecl>(decl) || isa<EnumDecl>(decl))) {
+      if (isa<StructDecl, EnumDecl>(decl)) {
         if (!directTypeEncoding.empty()) {
           ClangSyntaxPrinter(moduleContext->getASTContext(), os).printBaseName(moduleContext);
           os << "::" << cxx_synthesis::getCxxImplNamespaceName()
@@ -1843,8 +1836,8 @@ void DeclAndTypeClangFunctionPrinter::printCxxMethod(
   modifiers.isStatic = (isStatic || isConstructor) && !isDefinition;
   modifiers.isInline = true;
   modifiers.isNoexcept = !FD->hasThrows();
-  bool isMutating =
-      isa<FuncDecl>(FD) ? cast<FuncDecl>(FD)->isMutating() : false;
+  auto *funcDecl = dyn_cast<FuncDecl>(FD);
+  bool isMutating = funcDecl && funcDecl->isMutating();
   modifiers.isConst = !isa<ClassDecl>(typeDeclContext) && !isMutating &&
                       !isConstructor && !isStatic;
   modifiers.hasSymbolUSR = !isDefinition;
@@ -1854,7 +1847,7 @@ void DeclAndTypeClangFunctionPrinter::printCxxMethod(
   if (result.isUnsupported())
     return;
 
-  if (const auto *funcDecl = dyn_cast<FuncDecl>(FD)) {
+  if (funcDecl) {
     if (funcDecl->hasThrows() &&
         funcDecl->getResultInterfaceType()->isUninhabited())
       os << " SWIFT_NORETURN_EXCEPT_ERRORS";

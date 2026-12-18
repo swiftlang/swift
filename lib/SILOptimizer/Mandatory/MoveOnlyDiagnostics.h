@@ -201,10 +201,17 @@ public:
       MarkUnresolvedNonCopyableValueInst *markedValue);
 
   /// Try to emit a diagnostic for a load/consume from an
-  /// assignable_but_not_consumable access to a global or a class field. Returns
-  /// false if we did not find something we pattern matched as being either of
-  /// those cases. Returns true if we emitted a diagnostic.
+  /// assignable_but_not_consumable access to a global, a class field, or a
+  /// field of a copyable struct. Returns false if we did not find something we
+  /// pattern matched as being one of those cases. Returns true if we emitted a
+  /// diagnostic.
   bool emitGlobalOrClassFieldLoadedAndConsumed(
+      MarkUnresolvedNonCopyableValueInst *markedValue);
+
+  /// Emit a diagnostic for a consume of \p markedValue, whose storage can't be
+  /// consumed: a global, a class field, a field of a copyable struct, or
+  /// otherwise an escaping closure capture.
+  void emitNonConsumableStorageConsumed(
       MarkUnresolvedNonCopyableValueInst *markedValue);
 
   void

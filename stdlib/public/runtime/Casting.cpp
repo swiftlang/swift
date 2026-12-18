@@ -248,6 +248,10 @@ swift::swift_getMangledTypeName(const Metadata *type) {
 TypeNamePair
 swift::swift_getFunctionFullNameFromMangledName(
     const char *mangledNameStart, uintptr_t mangledNameLength) {
+  // Nesting depth accepted in a distributed target's mangled name,
+  // protects from exhausting the stack during demangling.
+  static constexpr unsigned MaxTargetNameDepth = 256;
+
   llvm::StringRef mangledName(mangledNameStart, mangledNameLength);
 
   auto &cache = MangledToPrettyFunctionNameCache.get();
@@ -270,6 +274,12 @@ swift::swift_getFunctionFullNameFromMangledName(
   // Read-only lookup failed. Demangle and cache the entry.
   std::string demangled;
   StackAllocatedDemangler<1024> Dem;
+  // The only caller of this entry point is `RemoteCallTarget.description`,
+  // whose mangled name arrives from a remote peer and is therefore untrusted.
+  // A distributed target name nests a handful of contexts deep, so cap the
+  // demangler well below its default limit; a crafted name then fails to
+  // demangle and the caller falls back to printing the raw identifier
+  Dem.setDepthLimit(MaxTargetNameDepth);
   NodePointer node = Dem.demangleSymbol(mangledName);
   if (!node) {
     return TypeNamePair{nullptr, 0};

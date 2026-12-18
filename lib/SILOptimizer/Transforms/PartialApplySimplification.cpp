@@ -407,6 +407,13 @@ rewriteKnownCalleeConventionOnly(SILFunction *callee,
                                  tryApply->getErrorBB());
       break;
     }
+    case ApplySiteKind::TryBeginApplyInst: {
+      auto tryBeginApply = cast<TryBeginApplyInst>(site.getInstruction());
+      newInst = B.createTryBeginApply(loc, fr, site.getSubstitutionMap(), args,
+                                      tryBeginApply->getNormalBB(),
+                                      tryBeginApply->getErrorBB());
+      break;
+    }
     }
     site.getInstruction()->replaceAllUsesPairwiseWith(newInst);
     site.getInstruction()->eraseFromParent();
@@ -856,6 +863,14 @@ rewriteKnownCalleeWithExplicitContext(SILFunction *callee,
                                  site.getSubstitutionMap(), newArgs,
                                  tai->getNormalBB(),
                                  tai->getErrorBB());
+      break;
+    }
+    case ApplySiteKind::TryBeginApplyInst: {
+      auto tbai = cast<TryBeginApplyInst>(site.getInstruction());
+      newInst = B.createTryBeginApply(loc, newFunctionRef,
+                                      site.getSubstitutionMap(), newArgs,
+                                      tbai->getNormalBB(),
+                                      tbai->getErrorBB());
       break;
     }
     }

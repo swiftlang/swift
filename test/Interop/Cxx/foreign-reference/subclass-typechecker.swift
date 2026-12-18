@@ -234,3 +234,49 @@ final class CallsConvenienceInit: SharedConstructed {
 final class NoDefaultInitFromFunction: SharedWithFunctionDefaultInit { // expected-error {{class 'NoDefaultInitFromFunction' has no initializers}}
   let x: Int64 = 42
 }
+
+func requiresAnyObject<T: AnyObject>(_: T) {} // expected-note {{where 'T' = 'SwiftSub'}}
+func requiresSwiftSub<T: SwiftSub>(_: T) {}
+protocol RequiresAnyObject: AnyObject {}
+extension SwiftSub: RequiresAnyObject {} // expected-error {{type 'SwiftSub' does not conform to protocol 'RequiresAnyObject'}}
+// expected-error@-1 {{'RequiresAnyObject' requires that 'SwiftSub' be a class type}}
+// expected-note@-2 {{requirement specified as 'Self' : 'AnyObject' [with Self = SwiftSub]}}
+
+func usesAnyObject(_ s: SwiftSub, _ arr: [SwiftSub]) {
+  requiresAnyObject(s) // expected-error {{global function 'requiresAnyObject' requires that 'SwiftSub' be a class type}}
+  requiresSwiftSub(s)
+  let _: AnyObject = s // expected-error {{value of type 'SwiftSub' expected to be instance of class or class-constrained type}}
+  let _: [SubclassableShared] = arr // expected-error {{cannot assign value of type '[SwiftSub]' to type '[SubclassableShared]'}}
+  // expected-note@-1 {{arguments to generic parameter 'Element' ('SwiftSub' and 'SubclassableShared') are expected to be equal}}
+}
+
+struct HasWeakSubclassReference {
+  weak var x: SwiftSub? // expected-error {{'SwiftSub' is incompatible with 'weak' references, because it is a foreign reference type}}
+}
+
+struct HasUnownedSubclassReference {
+  unowned var x: SwiftSub
+}
+
+func weakCapture(_ s: SwiftSub) {
+  _ = { [weak s] in _ = s } // expected-error {{'SwiftSub' is incompatible with 'weak' references, because it is a foreign reference type}}
+  // expected-warning@-1 {{variable 's' was never mutated; consider changing to 'let' constant}}
+}
+
+func downcastToSubclass(_ b: SubclassableShared, _ ob: SubclassableShared?) {
+  _ = b as? SwiftSub // expected-error {{downcast from 'SubclassableShared' to 'SwiftSub' is not supported for foreign reference types}}
+  // expected-warning@-1 {{cast from 'SubclassableShared' to unrelated type 'SwiftSub' always fails}}
+  _ = b as! SwiftSub // expected-error {{downcast from 'SubclassableShared' to 'SwiftSub' is not supported for foreign reference types}}
+  // expected-warning@-1 {{cast from 'SubclassableShared' to unrelated type 'SwiftSub' always fails}}
+  _ = b is SwiftSub // expected-error {{downcast from 'SubclassableShared' to 'SwiftSub' is not supported for foreign reference types}}
+  // expected-warning@-1 {{cast from 'SubclassableShared' to unrelated type 'SwiftSub' always fails}}
+  _ = ob as? SwiftSub // expected-error {{downcast from 'SubclassableShared?' to 'SwiftSub' is not supported for foreign reference types}}
+  // expected-warning@-1 {{cast from 'SubclassableShared?' to unrelated type 'SwiftSub' always fails}}
+}
+
+final class UsesSelf: SubclassableShared {
+  func returnsSelf() -> Self { return self }
+  func makesSelf() -> UsesSelf { return Self.init() }
+  static func staticReturnsSelf() -> Self { return Self.init() }
+  func staticSelfValue() -> UsesSelf { let s: Self = self; return s }
+}

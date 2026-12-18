@@ -725,7 +725,7 @@ static CatchNode getCatchNode(const ASTScopeImpl *scope) {
 /// Check whether the given location precedes the start of the catch location
 /// despite being technically within the catch node's source range.
 static bool locationIsPriorToStartOfCatchScope(SourceLoc loc, CatchNode node) {
-  auto closure = node.dyn_cast<ClosureExpr *>();
+  auto closure = dyn_cast<ClosureExpr *>(node);
   if (!closure)
     return false;
 

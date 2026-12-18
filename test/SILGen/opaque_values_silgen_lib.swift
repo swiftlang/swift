@@ -396,7 +396,7 @@ func f160_callAnyArg() {
 // CHECK:   [[INT_LIT:%.*]] = integer_literal $Builtin.IntLiteral, 42
 // CHECK:   [[INT_TYPE:%.*]] = metatype $@thin Int64.Type
 // CHECK:   [[INT_ARG:%.*]] = apply %{{.*}}([[INT_LIT]], [[INT_TYPE]]) : $@convention(method) (Builtin.IntLiteral, @thin Int64.Type) -> Int64
-// CHECK:   [[INT_CAST:%.*]] = unconditional_checked_cast [[INT_ARG]] : $Int64 to T
+// CHECK:   [[INT_CAST:%.*]] = unconditional_checked_cast Int64 in [[INT_ARG]] : $Int64 to T
 // CHECK:   [[CAST_LIFETIME:%.*]] = move_value [lexical] [var_decl] [[INT_CAST]] : $T
 // CHECK:   [[CAST_BORROW:%.*]] = begin_borrow [[CAST_LIFETIME]] : $T
 // CHECK:   [[RETURN_VAL:%.*]] = copy_value [[CAST_BORROW]] : $T
@@ -416,7 +416,7 @@ func f170_force_convert<T>() -> T {
 // CHECK:   [[INT_LIT:%.*]] = integer_literal $Builtin.IntLiteral, 42
 // CHECK:   [[INT_TYPE:%.*]] = metatype $@thin Int64.Type
 // CHECK:   [[INT_ARG:%.*]] = apply %{{.*}}([[INT_LIT]], [[INT_TYPE]]) : $@convention(method) (Builtin.IntLiteral, @thin Int64.Type) -> Int64
-// CHECK:   [[INT_CAST:%.*]] = unconditional_checked_cast [[INT_ARG]] : $Int64 to any FooP
+// CHECK:   [[INT_CAST:%.*]] = unconditional_checked_cast Int64 in [[INT_ARG]] : $Int64 to any FooP
 // CHECK:   return [[INT_CAST]] : $any FooP
 // CHECK-LABEL: } // end sil function '$ss15f180_return_foos4FooP_pyF'
 func f180_return_foo() -> FooP {

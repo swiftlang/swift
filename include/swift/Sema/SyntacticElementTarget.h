@@ -331,7 +331,7 @@ public:
       return patternBinding->getDeclContext();
 
     case Kind::uninitializedVar: {
-      if (auto *wrappedVar = uninitializedVar.declaration.dyn_cast<VarDecl *>())
+      if (auto *wrappedVar = dyn_cast<VarDecl *>(uninitializedVar.declaration))
         return wrappedVar->getDeclContext();
 
       return uninitializedVar.binding->getInitContext(uninitializedVar.index);
@@ -637,7 +637,7 @@ public:
       return nullptr;
 
     case Kind::uninitializedVar:
-      return uninitializedVar.declaration.dyn_cast<VarDecl *>();
+      return dyn_cast<VarDecl *>(uninitializedVar.declaration);
     }
     llvm_unreachable("invalid case label type");
   }
@@ -654,7 +654,7 @@ public:
       return nullptr;
 
     case Kind::uninitializedVar:
-      return uninitializedVar.declaration.dyn_cast<Pattern *>();
+      return dyn_cast<Pattern *>(uninitializedVar.declaration);
     }
     llvm_unreachable("invalid case label type");
   }
@@ -775,7 +775,7 @@ public:
 
     case Kind::uninitializedVar: {
       if (auto *wrappedVar =
-              uninitializedVar.declaration.dyn_cast<VarDecl *>()) {
+              dyn_cast<VarDecl *>(uninitializedVar.declaration)) {
         return wrappedVar->getSourceRange();
       }
       return cast<Pattern *>(uninitializedVar.declaration)->getSourceRange();
@@ -819,7 +819,7 @@ public:
 
     case Kind::uninitializedVar: {
       if (auto *wrappedVar =
-              uninitializedVar.declaration.dyn_cast<VarDecl *>()) {
+              dyn_cast<VarDecl *>(uninitializedVar.declaration)) {
         return wrappedVar->getLoc();
       }
       return cast<Pattern *>(uninitializedVar.declaration)->getLoc();

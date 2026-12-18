@@ -1,0 +1,103 @@
+// RUN: %target-sil-opt -sil-verify-all=false -enable-sil-verify-all=false -emit-sorted-sil -verify-continue-on-failure -o /dev/null %s 2>&1 | %FileCheck '--implicit-check-not=Begin Error' %s
+
+// REQUIRES: asserts
+
+sil_stage canonical
+
+import Builtin
+
+protocol Error {}
+
+// CHECK-LABEL: Begin Error in function yield_once_callee
+// CHECK:       SIL verification failed: first operand of try_begin_apply must be a yield_once_2 coroutine
+// CHECK-LABEL: End Error in function yield_once_callee
+sil [ossa] @yield_once_callee : $@convention(thin) () -> @error any Error {
+bb0:
+  try_begin_apply undef() : $@yield_once @convention(thin) () -> (@yields Builtin.Int64, @error any Error), normal bb1, error bb2
+
+bb1(%yield : $Builtin.Int64, %token : @guaranteed $Builtin.SILToken, %alloc : $*Builtin.SILToken):
+  end_apply %token as $()
+  dealloc_stack %alloc : $*Builtin.SILToken
+  %t = tuple ()
+  return %t : $()
+
+bb2(%error : @owned $any Error):
+  throw %error : $any Error
+}
+
+// CHECK-LABEL: Begin Error in function wrong_yield_type
+// CHECK:       SIL verification failed: callee yield type does not match try_begin_apply normal argument type
+// CHECK-LABEL: End Error in function wrong_yield_type
+sil [ossa] @wrong_yield_type : $@convention(thin) () -> @error any Error {
+bb0:
+  try_begin_apply undef() : $@yield_once_2 @convention(thin) () -> (@yields Builtin.Int64, @error any Error), normal bb1, error bb2
+
+bb1(%yield : $Builtin.Int32, %token : @guaranteed $Builtin.SILToken, %alloc : $*Builtin.SILToken):
+  end_apply %token as $()
+  dealloc_stack %alloc : $*Builtin.SILToken
+  %t = tuple ()
+  return %t : $()
+
+bb2(%error : @owned $any Error):
+  throw %error : $any Error
+}
+
+// CHECK-LABEL: Begin Error in function begin_apply_of_throwing_coroutine
+// CHECK:       SIL verification failed: begin_apply instruction cannot call function with error result
+// CHECK-LABEL: End Error in function begin_apply_of_throwing_coroutine
+sil [ossa] @begin_apply_of_throwing_coroutine : $@convention(thin) () -> () {
+bb0:
+  (%yield, %token, %alloc) = begin_apply undef() : $@yield_once_2 @convention(thin) () -> (@yields Builtin.Int64, @error any Error)
+  end_apply %token as $()
+  dealloc_stack %alloc : $*Builtin.SILToken
+  %t = tuple ()
+  return %t : $()
+}
+
+// The allocation is pushed on entry to the normal block, so it must be
+// deallocated before anything allocated earlier.
+// CHECK-LABEL: Begin Error in function allocation_out_of_order
+// CHECK:       SIL verification failed: deallocating allocation that is not the top of the stack
+// CHECK-LABEL: End Error in function allocation_out_of_order
+// CHECK-LABEL: Begin Error in function allocation_out_of_order
+// CHECK:       SIL verification failed: return with stack allocs that haven't been deallocated
+// CHECK-LABEL: End Error in function allocation_out_of_order
+sil [ossa] @allocation_out_of_order : $@convention(thin) () -> @error any Error {
+bb0:
+  %stack = alloc_stack $Builtin.Int64
+  try_begin_apply undef() : $@yield_once_2 @convention(thin) () -> (@yields Builtin.Int64, @error any Error), normal bb1, error bb2
+
+bb1(%yield : $Builtin.Int64, %token : @guaranteed $Builtin.SILToken, %alloc : $*Builtin.SILToken):
+  end_apply %token as $()
+  dealloc_stack %stack : $*Builtin.Int64
+  dealloc_stack %alloc : $*Builtin.SILToken
+  %t = tuple ()
+  return %t : $()
+
+bb2(%error : @owned $any Error):
+  dealloc_stack %stack : $*Builtin.Int64
+  throw %error : $any Error
+}
+
+// CHECK-LABEL: Begin Error in function store_borrow_ends_before_end_apply
+// CHECK:       SIL verification failed: Ill formed store_borrow scope
+// CHECK-LABEL: End Error in function store_borrow_ends_before_end_apply
+sil [ossa] @store_borrow_ends_before_end_apply : $@convention(thin) (@guaranteed Builtin.NativeObject) -> @error any Error {
+bb0(%0 : @guaranteed $Builtin.NativeObject):
+  %stack = alloc_stack $Builtin.NativeObject
+  %borrow = store_borrow %0 to %stack : $*Builtin.NativeObject
+  try_begin_apply undef(%borrow) : $@yield_once_2 @convention(thin) (@in_guaranteed Builtin.NativeObject) -> (@yields Builtin.Int64, @error any Error), normal bb1, error bb2
+
+bb1(%yield : $Builtin.Int64, %token : @guaranteed $Builtin.SILToken, %alloc : $*Builtin.SILToken):
+  end_borrow %borrow : $*Builtin.NativeObject
+  end_apply %token as $()
+  dealloc_stack %alloc : $*Builtin.SILToken
+  dealloc_stack %stack : $*Builtin.NativeObject
+  %t = tuple ()
+  return %t : $()
+
+bb2(%error : @owned $any Error):
+  end_borrow %borrow : $*Builtin.NativeObject
+  dealloc_stack %stack : $*Builtin.NativeObject
+  throw %error : $any Error
+}

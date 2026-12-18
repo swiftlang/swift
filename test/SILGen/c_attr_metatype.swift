@@ -1,3 +1,5 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s -module-name c_attr_metatype
+// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values %s -module-name c_attr_metatype
 // RUN: %target-swift-emit-silgen %s -module-name c_attr_metatype | %FileCheck %s
 
 // REQUIRES: objc_interop

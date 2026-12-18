@@ -385,19 +385,6 @@ namespace {
 #define TYPE(Class, Base)
 #include "clang/AST/TypeNodes.inc"
 
-    // Given a loaded type like CInt, look through the type alias sugar that the
-    // stdlib uses to show the underlying type.  We want to import the signature
-    // of the exit(3) libc function as "func exit(Int32)", not as
-    // "func exit(CInt)".
-    static Type unwrapCType(Type T) {
-      // Handle missing or invalid stdlib declarations
-      if (!T || T->hasError())
-        return Type();
-      if (auto *NAT = dyn_cast<TypeAliasType>(T.getPointer()))
-        return NAT->getSinglyDesugaredType();
-      return T;
-    }
-
     ImportResult VisitBuiltinType(const clang::BuiltinType *type) {
       const clang::BuiltinType::Kind kind = type->getKind();
       if (kind == clang::BuiltinType::Void)
@@ -725,13 +712,6 @@ namespace {
         addImportDiagnostic(Diagnostic(diag::bridged_pointer_type_not_found,
                                        pointerKind));
       return {pointerType, ImportHint::None};
-    }
-
-    ImportResult VisitMemberPointer(const clang::MemberPointerType *type) {
-      // FIXME: Member function pointers can be mapped to curried functions,
-      // but only when we can express the notion of a function that does
-      // not capture anything from its enclosing context.
-      return Type();
     }
 
     ImportResult VisitArrayType(const clang::ArrayType *type) {
@@ -4206,12 +4186,9 @@ static Type computeLegacyCArrayTypeImpl(Type modernType,
     // marked as a modern projection with no legacy counterpart to indicate that
     // it cannot be used in legacy projections. Bail out to stop ClangImporter
     // from generating whatever legacy projection was trying to use it.
-    if (auto *nominal = desugaredType->getAnyNominal()) {
-      auto *attr = nominal->getAttrs().getAttribute<CArrayProjectionAttr>();
-      if (attr && attr->getProjection() == CArrayProjection::Modern
-            && !attr->getCounterpart() && !substituteBuiltinStorage)
-        return Type();
-    }
+    if (!substituteBuiltinStorage &&
+        isModernOnlyCArrayProjection(desugaredType->getAnyNominal()))
+      return Type();
 
     // Special case for pointers: If the pointee is a C array that *can't* be
     // imported as a legacy type, we need to map to OpaquePointer.

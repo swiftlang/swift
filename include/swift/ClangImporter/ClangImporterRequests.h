@@ -460,7 +460,7 @@ public:
 
   bool isCached() const { return true; }
 
-  SourceLoc getNearestLoc() const { return SourceLoc(); };
+  SourceLoc getNearestLoc() const { return SourceLoc(); }
 
 private:
   friend SimpleRequest;
@@ -518,7 +518,7 @@ public:
   using SimpleRequest::SimpleRequest;
 
   // Source location
-  SourceLoc getNearestLoc() const { return SourceLoc(); };
+  SourceLoc getNearestLoc() const { return SourceLoc(); }
 
 private:
   friend SimpleRequest;
@@ -537,7 +537,7 @@ public:
   using SimpleRequest::SimpleRequest;
 
   // Source location
-  SourceLoc getNearestLoc() const { return SourceLoc(); };
+  SourceLoc getNearestLoc() const { return SourceLoc(); }
 
 private:
   friend SimpleRequest;
@@ -594,7 +594,6 @@ enum class CxxValueSemanticsKind { Unknown, Copyable, MoveOnly };
 
 struct CxxValueSemanticsDescriptor final {
   const clang::Type *type;
-  ClangImporter::Implementation *importerImpl;
 
   friend llvm::hash_code hash_value(const CxxValueSemanticsDescriptor &desc) {
     return llvm::hash_combine(desc.type);
@@ -667,7 +666,7 @@ public:
   using SimpleRequest::SimpleRequest;
 
   // Source location
-  SourceLoc getNearestLoc() const { return SourceLoc(); };
+  SourceLoc getNearestLoc() const { return SourceLoc(); }
   bool isCached() const;
 
 private:

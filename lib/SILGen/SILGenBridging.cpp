@@ -779,9 +779,15 @@ static ManagedValue emitNativeToCBridgedNonoptionalValue(SILGenFunction &SGF,
 
     // Put the value into memory if necessary.
     assert(v.getOwnershipKind() == OwnershipKind::None || v.hasCleanup());
-    // bridgeAnything always takes an indirect argument as @in. Lacking the SIL
-    // type here, consult the function's lowered-addresses state.
-    if (v.getType().isObject() && SGF.useLoweredAddresses()) {
+    auto bridgeAnythingTy =
+        SGF.getConstantInfo(SGF.getTypeExpansionContext(),
+                            SILDeclRef(bridgeAnything))
+            .SILFnType->substGenericArgs(SGF.SGM.M, subMap,
+                                         SGF.getTypeExpansionContext());
+    SILFunctionConventions bridgeAnythingConv(
+        bridgeAnythingTy, SILAddressConventions::forFunction(SGF.F));
+    auto param = bridgeAnythingConv.getParameters()[0];
+    if (v.getType().isObject() && bridgeAnythingConv.isSILIndirect(param)) {
       auto tmp = SGF.emitTemporaryAllocation(loc, v.getType());
       v.forwardInto(SGF, loc, tmp);
       v = SGF.emitManagedBufferWithCleanup(tmp);
@@ -1554,6 +1560,14 @@ SILFunction *SILGenFunction::emitNativeAsyncToForeignThunk(SILDeclRef thunk) {
       auto argCopy = B.createCopyBlock(loc, arg);
       // If the argument is consumed, we're still responsible for releasing the
       // original.
+      if (input.isConsumedInCallee())
+        emitManagedRValueWithCleanup(arg);
+      arg = argCopy;
+    } else if (argTy.isAddress() && useLoweredAddresses()) {
+      // The closure consumes what it captures, so capture a copy of an
+      // indirect argument rather than the memory the caller passed.
+      auto argCopy = emitTemporaryAllocation(loc, argTy.getObjectType());
+      B.createCopyAddr(loc, arg, argCopy, IsNotTake, IsInitialization);
       if (input.isConsumedInCallee())
         emitManagedRValueWithCleanup(arg);
       arg = argCopy;
@@ -2342,6 +2356,11 @@ void SILGenFunction::emitForeignToNativeThunk(SILDeclRef thunk) {
           param = emitManagedRValueWithCleanup(paramValue);
           break;
         case ParameterConvention::Indirect_In_Guaranteed: {
+          // With opaque values the parameter is an object, not an address.
+          if (!useLoweredAddresses()) {
+            param = emitManagedCopy(fd, paramValue);
+            break;
+          }
           auto tmp = emitTemporaryAllocation(fd, paramValue->getType());
           B.createCopyAddr(fd, paramValue, tmp, IsNotTake, IsInitialization);
           param = emitManagedRValueWithCleanup(tmp);

@@ -6,7 +6,6 @@
 // CHECK:   private typealias PrivateAlias = CBool
 
 // CHECK:   private struct PrivateRec {
-// CHECK:     private init()
 // CHECK:     public init()
 // CHECK:     public func privateRecMethod()
 // CHECK:     public static var PRIVATE_REC_CONST: CBool { get }

@@ -2218,13 +2218,13 @@ bb0(%0 : @guaranteed $KlassWithField):
 // CHECK-NEXT: %%0: TrackableValue. State: TrackableValueState[id: 0][is_no_alias: no][is_sendable: no][region_value_kind: task-isolated].
 // CHECK-NEXT:     Rep Value: %0 = argument of bb0 : $AnyObject
 // CHECK-NEXT: %%1: TrackableValue. State: TrackableValueState[id: 1][is_no_alias: no][is_sendable: no][region_value_kind: disconnected].
-// CHECK-NEXT:     Rep Value:   %1 = unconditional_checked_cast %0 : $AnyObject to NonSendableKlass
-// CHECK-NEXT: require %%0:   %1 = unconditional_checked_cast %0 : $AnyObject to NonSendableKlass
-// CHECK-NEXT: assign_direct %%1 = %%0:   %1 = unconditional_checked_cast %0 : $AnyObject to NonSendableKlass
+// CHECK-NEXT:     Rep Value:   %1 = unconditional_checked_cast AnyObject in %0 : $AnyObject to NonSendableKlass
+// CHECK-NEXT: require %%0:   %1 = unconditional_checked_cast AnyObject in %0 : $AnyObject to NonSendableKlass
+// CHECK-NEXT: assign_direct %%1 = %%0:   %1 = unconditional_checked_cast AnyObject in %0 : $AnyObject to NonSendableKlass
 // CHECK-NEXT: end running test {{.*}} on test_unconditional_checked_cast: sil_regionanalysis_partitionoptranslation with: @instruction[-1]
 sil [ossa] @test_unconditional_checked_cast : $@convention(thin) (@owned AnyObject) -> () {
 bb0(%0 : @owned $AnyObject):
-  %1 = unconditional_checked_cast %0 : $AnyObject to NonSendableKlass
+  %1 = unconditional_checked_cast AnyObject in %0 : $AnyObject to NonSendableKlass
   specify_test "sil_regionanalysis_partitionoptranslation @instruction[-1]"
   destroy_value %1
   %r = tuple ()
@@ -3351,9 +3351,10 @@ bb0(%0 : @guaranteed $NonSendableKlass, %1 : @guaranteed $NonSendableKlass):
 // CHECK-NEXT:     Rep Value: %0 = argument of bb0 : $NonSendableKlass
 // CHECK-NEXT: %%1: TrackableValue. State: TrackableValueState[id: 1][is_no_alias: yes][is_sendable: no][region_value_kind: disconnected].
 // CHECK-NEXT:     Rep Value:   %1 = alloc_stack $NonSendableKlass
-// CHECK-NEXT: %%2: TrackableValue. State: TrackableValueState[id: 2][is_no_alias: no][is_sendable: yes][region_value_kind: disconnected].
+// CHECK-NEXT: %%2: TrackableValue. State: TrackableValueState[id: 2][is_no_alias: yes][is_sendable: no][region_value_kind: disconnected].
 // CHECK-NEXT:     Rep Value:   %4 = alloc_stack $Builtin.UnsafeValueBuffer
 // CHECK-NEXT: require %%1:   begin_unpaired_access [read] [dynamic] %1 : $*NonSendableKlass, %4 : $*Builtin.UnsafeValueBuffer
+// CHECK-NEXT: require %%2:   begin_unpaired_access [read] [dynamic] %1 : $*NonSendableKlass, %4 : $*Builtin.UnsafeValueBuffer
 // CHECK-NEXT: end running test {{.*}} on test_begin_unpaired_access: sil_regionanalysis_partitionoptranslation with: @instruction[-1]
 sil [ossa] @test_begin_unpaired_access : $@convention(thin) (@guaranteed NonSendableKlass) -> () {
 bb0(%0 : @guaranteed $NonSendableKlass):

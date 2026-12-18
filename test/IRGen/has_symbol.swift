@@ -258,3 +258,15 @@ public func testMetatypes() {
 // CHECK:   [[V1:%.*]] = icmp ne ptr @"$s17has_symbol_helper7GenericVMa", null
 // CHECK:   [[RES:%.*]] = and i1 [[V0]], [[V1]]
 // CHECK:   ret i1 [[RES]]
+
+// Sema accepts a query of a declaration that isn't weakly linked in the body of
+// an inlinable function, because a client that links the declaration weakly
+// may inline it. In this module, the query folds to true.
+// CHECK-LABEL: define {{.*}} @"$s4test0A24InlinableNotWeaklyLinkedyyF"()
+// CHECK-NOT:     call i1 @"$ss5print_9separator10terminatoryypd_S2StFTwS"()
+// CHECK:         ret void
+@inlinable public func testInlinableNotWeaklyLinked() {
+  if #_hasSymbol(print(_:separator:terminator:)) {}
+}
+
+// CHECK-NOT: @"$ss5print_9separator10terminatoryypd_S2StFTwS"

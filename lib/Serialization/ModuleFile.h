@@ -602,6 +602,12 @@ public:
     return Core->PublicModuleName;
   }
 
+  /// The names of the modules that decls in this module were originally
+  /// defined in, according to their `@_originallyDefinedIn` attributes.
+  ArrayRef<StringRef> getOriginallyDefinedInModuleNames() const {
+    return Core->OriginallyDefinedInModuleNames;
+  }
+
   StringRef getOSLogStringSectionName() const {
     return Core->OSLogStringSectionName;
   }

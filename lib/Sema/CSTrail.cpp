@@ -830,11 +830,10 @@ void SolverTrail::Change::dump(llvm::raw_ostream &out,
     Update.TypeVar->print(out, PO);
 
     auto parentOrFixed = Update.TypeVar->getImpl().ParentOrFixed;
-    if (auto *parent = parentOrFixed.dyn_cast<TypeVariableType *>()) {
+    if (auto *parent = dyn_cast<TypeVariableType *>(parentOrFixed)) {
       out << " to parent ";
       parent->print(out, PO);
-    }
-    else {
+    } else {
       out << " to fixed type ";
       cast<TypeBase *>(parentOrFixed)->print(out, PO);
     }

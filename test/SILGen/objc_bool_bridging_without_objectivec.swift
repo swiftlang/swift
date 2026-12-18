@@ -1,3 +1,5 @@
+// RUN: %target-swift-frontend -o /dev/null -enable-sil-opaque-values -emit-silgen-ossa -sil-verify-all -parse-stdlib -module-name Swift -enable-objc-interop -target arm64-apple-macosx14 %s
+// RUN: %target-swift-frontend -o /dev/null -enable-sil-opaque-values -emit-sil -sil-verify-all -parse-stdlib -module-name Swift -enable-objc-interop -target arm64-apple-macosx14 %s
 // RUN: %target-swift-frontend -emit-silgen -parse-stdlib -module-name Swift -enable-objc-interop -target arm64-apple-macosx14 %s | %FileCheck %s
 // RUN: %target-swift-frontend -emit-silgen -parse-stdlib -module-name Swift -enable-objc-interop -target x86_64-apple-ios17-simulator %s | %FileCheck %s
 // RUN: %target-swift-frontend -emit-silgen -parse-stdlib -module-name Swift -enable-objc-interop -target arm64_32-apple-watchos10 %s | %FileCheck %s

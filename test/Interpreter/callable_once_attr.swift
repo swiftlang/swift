@@ -1436,5 +1436,181 @@ func testCheckAndForward(_ fail: Bool, _ tag: String) {
 // CHECK-NEXT: Resource(check and forward) deinit
 testCheckAndForward(false, "check and forward")
 
+// An at-most-once closure that the modify accessor of a generic subscript calls
+// on one path and drops on the other. The closure is wrapped in a
+// re-abstraction thunk, whose call is combined once the accessor is inlined.
+
+struct AtMostOnceReplacingWrapper<Value> {
+  var value: Value
+
+  subscript(replacingIf condition: Bool, with newValue: @callable(once) () -> Value) -> Value {
+    get { value }
+    _modify {
+      if condition {
+        value = newValue()
+      }
+      yield &value
+    }
+  }
+}
+
+@inline(never)
+func testModifyReplacingIf(_ condition: Bool, _ tag: String) -> Int {
+  var wrapper = AtMostOnceReplacingWrapper(value: 1)
+  let r = Resource(tag)
+  wrapper[replacingIf: condition, with: { r.use(); return 10 }] += 1
+  return wrapper.value
+}
+
+// CHECK-NEXT: Resource(modify replaced) used
+// CHECK-NEXT: Resource(modify replaced) deinit
+// CHECK-NEXT: 11
+print(testModifyReplacingIf(true, "modify replaced"))
+// CHECK-NEXT: Resource(modify kept) deinit
+// CHECK-NEXT: 2
+print(testModifyReplacingIf(false, "modify kept"))
+
+// A stored at-most-once function that's passed `inout` to a generic function
+// is reabstracted in place. It's moved out of its storage, and whatever the
+// generic function leaves behind is moved back in, without the function being
+// copied or destroyed along the way.
+
+final class Completion {
+  var handler: (@callable(once) () -> Void)?
+
+  func complete() {
+    if let handler = handler.take() {
+      handler()
+    } else {
+      print("no handler")
+    }
+  }
+}
+
+struct Promise: ~Copyable {
+  var handler: (@callable(once) () -> Void)?
+
+  mutating func fulfill() {
+    if let handler = handler.take() {
+      handler()
+    } else {
+      print("no handler")
+    }
+  }
+}
+
+@inline(never)
+func leaveInPlace<T: ~Copyable>(_ value: inout T) {}
+
+@inline(never)
+func leaveInPlaceAndThrow<T: ~Copyable>(_ value: inout T) throws {
+  throw Failure()
+}
+
+@inline(never)
+func testTakeFromClassProperty(_ tag: String) {
+  let completion = Completion()
+  let r = Resource(tag)
+  completion.handler = { r.use() }
+  completion.complete()
+  completion.complete()
+}
+
+// CHECK-NEXT: Resource(class property taken) used
+// CHECK-NEXT: Resource(class property taken) deinit
+// CHECK-NEXT: no handler
+testTakeFromClassProperty("class property taken")
+
+@inline(never)
+func testLeaveInClassProperty(_ call: Bool, _ tag: String) {
+  let completion = Completion()
+  let r = Resource(tag)
+  completion.handler = { r.use() }
+  leaveInPlace(&completion.handler)
+  leaveInPlace(&completion.handler)
+  if call {
+    completion.complete()
+  }
+}
+
+// CHECK-NEXT: Resource(class property left) used
+// CHECK-NEXT: Resource(class property left) deinit
+testLeaveInClassProperty(true, "class property left")
+// CHECK-NEXT: Resource(class property dropped) deinit
+testLeaveInClassProperty(false, "class property dropped")
+
+@inline(never)
+func testThrowWhileInClassProperty(_ tag: String) {
+  let completion = Completion()
+  let r = Resource(tag)
+  completion.handler = { r.use() }
+  do {
+    try leaveInPlaceAndThrow(&completion.handler)
+  } catch {
+    print("caught")
+  }
+  completion.complete()
+}
+
+// CHECK-NEXT: caught
+// CHECK-NEXT: Resource(class property thrown) used
+// CHECK-NEXT: Resource(class property thrown) deinit
+testThrowWhileInClassProperty("class property thrown")
+
+@inline(never)
+func testSwapLocalWithClassProperty(_ first: String, _ second: String) {
+  let completion = Completion()
+  let r1 = Resource(first)
+  let r2 = Resource(second)
+  completion.handler = { r1.use() }
+  var local: (@callable(once) () -> Void)? = { r2.use() }
+  swap(&local, &completion.handler)
+  completion.complete()
+  if let local = local.take() {
+    local()
+  }
+}
+
+// CHECK-NEXT: Resource(swapped in) used
+// CHECK-NEXT: Resource(swapped in) deinit
+// CHECK-NEXT: Resource(swapped out) used
+// CHECK-NEXT: Resource(swapped out) deinit
+testSwapLocalWithClassProperty("swapped out", "swapped in")
+
+@inline(never)
+func testTakeFromField(_ tag: String) {
+  let r = Resource(tag)
+  var promise = Promise(handler: { r.use() })
+  leaveInPlace(&promise.handler)
+  promise.fulfill()
+  promise.fulfill()
+}
+
+// CHECK-NEXT: Resource(field taken) used
+// CHECK-NEXT: Resource(field taken) deinit
+// CHECK-NEXT: no handler
+testTakeFromField("field taken")
+
+@inline(never)
+func callAndReplace(_ f: inout @callable(once) () -> Void) {
+  leaveInPlace(&f)
+  f()
+  f = { print("replacement called") }
+  leaveInPlace(&f)
+}
+
+@inline(never)
+func testInoutParameter(_ tag: String) {
+  let r = Resource(tag)
+  var f: @callable(once) () -> Void = { r.use() }
+  callAndReplace(&f)
+  f()
+}
+
+// CHECK-NEXT: Resource(inout parameter) used
+// CHECK-NEXT: Resource(inout parameter) deinit
+// CHECK-NEXT: replacement called
+testInoutParameter("inout parameter")
+
 print("done")
 // CHECK-NEXT: done

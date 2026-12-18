@@ -191,6 +191,7 @@ bool noncopyable::memInstMustInitialize(Operand *memOper) {
            address;
 
   case SILInstructionKind::BeginApplyInst:
+  case SILInstructionKind::TryBeginApplyInst:
   case SILInstructionKind::TryApplyInst:
   case SILInstructionKind::ApplyInst: {
     FullApplySite applySite(memInst);
@@ -246,6 +247,7 @@ bool noncopyable::memInstMustReinitialize(Operand *memOper) {
     return yield->getYieldInfoForOperand(*memOper).isIndirectInOut();
   }
   case SILInstructionKind::BeginApplyInst:
+  case SILInstructionKind::TryBeginApplyInst:
   case SILInstructionKind::TryApplyInst:
   case SILInstructionKind::ApplyInst: {
     FullApplySite applySite(memInst);
@@ -262,6 +264,13 @@ bool noncopyable::memInstMustReinitialize(Operand *memOper) {
   }
 }
 
+StructElementAddrInst *noncopyable::getFieldOfCopyableStruct(SILValue operand) {
+  auto *sea = dyn_cast<StructElementAddrInst>(operand);
+  if (!sea || sea->getOperand()->getType().isMoveOnly())
+    return nullptr;
+  return sea;
+}
+
 bool noncopyable::memInstMustConsume(Operand *memOper) {
   SILValue address = memOper->get();
 
@@ -273,6 +282,7 @@ bool noncopyable::memInstMustConsume(Operand *memOper) {
 
   case SILInstructionKind::ApplyInst:
   case SILInstructionKind::BeginApplyInst:
+  case SILInstructionKind::TryBeginApplyInst:
   case SILInstructionKind::TryApplyInst: {
     FullApplySite applySite(memInst);
     return applySite.getCaptureConvention(*memOper).isOwnedConventionInCaller();

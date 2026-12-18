@@ -272,6 +272,12 @@ UNINTERESTING_FEATURE(SerializeAbstractTypeLayoutForHiddenTypes)
 UNINTERESTING_FEATURE(EnforceSPIOperatorGroup)
 
 static bool usesFeatureCAttribute(Decl *decl) {
+  // A Safe Foreign Function Implementation (SafeFFImpl) is printed without its
+  // `@c` (see PrintAST::printAttributes), so it doesn't need this feature.
+  if (auto *AFD = dyn_cast<AbstractFunctionDecl>(decl))
+    if (AFD->isSafeFFImpl())
+      return false;
+
   for (auto attr : decl->getAttrs()) {
     if (auto cdeclAttr = dyn_cast<CDeclAttr>(attr))
       if (!cdeclAttr->Underscored)
@@ -558,7 +564,7 @@ UNINTERESTING_FEATURE(BuiltinCancellationHandlerWithReason)
 UNINTERESTING_FEATURE(BuiltinCreateSynchronousDiscardingTask)
 UNINTERESTING_FEATURE(BuiltinAddTaskLocalValue)
 UNINTERESTING_FEATURE(BuiltinContinuationNonCopyableSuccess)
-UNINTERESTING_FEATURE(BuiltinSplitContinuations)
+UNINTERESTING_FEATURE(BuiltinSplitContinuationsUnboxedError)
 UNINTERESTING_FEATURE(CompileTimeValuesPreview)
 UNINTERESTING_FEATURE(LiteralExpressions)
 UNINTERESTING_FEATURE(StrictMemorySafety)
@@ -572,6 +578,7 @@ UNINTERESTING_FEATURE(ImportCxxMembersLazily)
 UNINTERESTING_FEATURE(ImportUnsafeCxxMethodsAsAlwaysUnsafe)
 UNINTERESTING_FEATURE(ForeignReferenceTypeInheritance)
 UNINTERESTING_FEATURE(ForeignReferenceTypeSubclassing)
+UNINTERESTING_FEATURE(EmitAllClangModuleInitializers)
 UNINTERESTING_FEATURE(CxxImplementation)
 UNINTERESTING_FEATURE(GenerateBindingsForNoncopyableTypesInCXX)
 UNINTERESTING_FEATURE(CxxExistentialInterop)
@@ -1013,13 +1020,15 @@ static bool usesFeatureNondeinitableTypes(Decl *decl) {
   return suppressesDeinitable(decl);
 }
 
-UNINTERESTING_FEATURE(ModernImportedCArrays)
-UNINTERESTING_FEATURE(ModernImportedCArraysOnly)
+UNINTERESTING_FEATURE(ImportInlineArrays)
+UNINTERESTING_FEATURE(ImportInlineArraysOnly)
 UNINTERESTING_FEATURE(NewMoveChecker)
 
 static bool usesFeatureObjCAttrAllowsCArrays(Decl *decl) {
   return usesFeatureIndirectly(decl, Feature::ObjCAttrAllowsCArrays);
 }
+
+UNINTERESTING_FEATURE(AnyReference)
 
 // ----------------------------------------------------------------------------
 // MARK: - FeatureSet
@@ -1121,9 +1130,8 @@ FeatureSet swift::getUniqueFeaturesUsed(Decl *decl) {
   Decl *enclosingDecl = decl;
   while (!features.empty()) {
     // If we were in an @abi attribute, collect from the API counterpart.
-    auto abiRole = ABIRoleInfo(enclosingDecl);
-    if (!abiRole.providesAPI() && abiRole.getCounterpart())
-      enclosingDecl = abiRole.getCounterpart();
+    if (auto *api = ABIRoleInfo(enclosingDecl).getAPICounterpart())
+      enclosingDecl = api;
     // Find the next outermost enclosing declaration.
     else if (auto accessor = dyn_cast<AccessorDecl>(enclosingDecl))
       enclosingDecl = accessor->getStorage();

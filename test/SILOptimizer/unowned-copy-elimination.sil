@@ -1,0 +1,670 @@
+// RUN: %target-sil-opt -unowned-copy-elimination %s | %FileCheck %s
+
+sil_stage canonical
+
+import Builtin
+import Swift
+
+class C {
+  var i: Int
+}
+
+struct S {
+  var obj: Builtin.NativeObject
+  var i: Int
+}
+
+class Box {
+  var obj: Builtin.NativeObject
+}
+
+sil_global @global_s : $S
+
+sil [releasenone] @guaranteed_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+sil [releasenone] @guaranteed_struct_user : $@convention(thin) (@guaranteed S) -> ()
+sil [releasenone] @guaranteed_class_user : $@convention(method) (@guaranteed C) -> Int
+sil [releasenone] @guaranteed_optional_and_class_user : $@convention(method) (@guaranteed Optional<AnyObject>, @guaranteed C) -> Int8
+sil @releasing_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+sil @owned_user : $@convention(thin) (@owned Builtin.NativeObject) -> ()
+sil @unowned_user : $@convention(thin) (Builtin.NativeObject) -> ()
+sil [releasenone] @releasenone_unowned_user : $@convention(thin) (Builtin.NativeObject) -> ()
+sil @release_everything : $@convention(thin) () -> ()
+sil [releasenone] @in_guaranteed_user : $@convention(thin) (@in_guaranteed Builtin.NativeObject) -> ()
+
+// The self argument of an `@objc` thunk is passed unowned. Nothing in the liverange of the copy
+// can release the object, so the caller's reference keeps it alive.
+//
+// CHECK-LABEL: sil [ossa] @objc_thunk_self :
+// CHECK:         %1 = unchecked_ownership_conversion %0, @unowned to @guaranteed
+// CHECK-NEXT:    function_ref
+// CHECK:         apply {{.*}}(%1)
+// CHECK-NEXT:    end_borrow %1
+// CHECK-NOT:     destroy_value
+// CHECK:       } // end sil function 'objc_thunk_self'
+sil [ossa] @objc_thunk_self : $@convention(objc_method) (C) -> Int {
+bb0(%0 : @unowned $C):
+  %1 = copy_value %0
+  %2 = function_ref @guaranteed_class_user : $@convention(method) (@guaranteed C) -> Int
+  %3 = apply %2(%1) : $@convention(method) (@guaranteed C) -> Int
+  destroy_value %1
+  return %3
+}
+
+// Multiple arguments of an `@objc` thunk with nested copy lifetimes: the `destroy_value` of the
+// inner copy must not prevent the optimization of the outer copy.
+//
+// CHECK-LABEL: sil [ossa] @objc_thunk_multiple_args :
+// CHECK:         %2 = unchecked_ownership_conversion %0, @unowned to @guaranteed
+// CHECK-NEXT:    %3 = unchecked_ownership_conversion %1, @unowned to @guaranteed
+// CHECK:         apply {{.*}}(%2, %3)
+// CHECK-NEXT:    end_borrow %3
+// CHECK-NEXT:    end_borrow %2
+// CHECK-NOT:     destroy_value
+// CHECK:       } // end sil function 'objc_thunk_multiple_args'
+sil [ossa] @objc_thunk_multiple_args : $@convention(objc_method) (Optional<AnyObject>, C) -> Int8 {
+bb0(%0 : @unowned $Optional<AnyObject>, %1 : @unowned $C):
+  %2 = copy_value %0
+  %3 = copy_value %1
+  %4 = function_ref @guaranteed_optional_and_class_user : $@convention(method) (@guaranteed Optional<AnyObject>, @guaranteed C) -> Int8
+  %5 = apply %4(%2, %3) : $@convention(method) (@guaranteed Optional<AnyObject>, @guaranteed C) -> Int8
+  destroy_value %3
+  destroy_value %2
+  return %5
+}
+
+// A `begin_borrow` of the copy - which is what SILGen emits for an `@objc` thunk - is fine: it is
+// not a lifetime ending use of the copy.
+//
+// CHECK-LABEL: sil [ossa] @unowned_arg_with_begin_borrow :
+// CHECK:         %1 = unchecked_ownership_conversion %0, @unowned to @guaranteed
+// CHECK-NEXT:    %2 = begin_borrow %1
+// CHECK:         end_borrow %2
+// CHECK-NEXT:    end_borrow %1
+// CHECK-NOT:     destroy_value
+// CHECK:       } // end sil function 'unowned_arg_with_begin_borrow'
+sil [ossa] @unowned_arg_with_begin_borrow : $@convention(objc_method) (C) -> Int {
+bb0(%0 : @unowned $C):
+  %1 = copy_value %0
+  %2 = begin_borrow %1
+  %3 = function_ref @guaranteed_class_user : $@convention(method) (@guaranteed C) -> Int
+  %4 = apply %3(%2) : $@convention(method) (@guaranteed C) -> Int
+  end_borrow %2
+  destroy_value %1
+  return %4
+}
+
+// The value is not derived from an owned or guaranteed value at all: `unchecked_bitwise_cast` is
+// unowned. This is the shape which `_StringObject` creates for a bridged string.
+//
+// CHECK-LABEL: sil [ossa] @unowned_bitwise_cast :
+// CHECK:         %2 = unchecked_ownership_conversion %1, @unowned to @guaranteed
+// CHECK-NEXT:    function_ref
+// CHECK:         apply {{.*}}(%2)
+// CHECK-NEXT:    end_borrow %2
+// CHECK-NOT:     destroy_value
+// CHECK:       } // end sil function 'unowned_bitwise_cast'
+sil [ossa] @unowned_bitwise_cast : $@convention(thin) (Builtin.Int64) -> () {
+bb0(%0 : $Builtin.Int64):
+  %1 = unchecked_bitwise_cast %0 to $Builtin.NativeObject
+  %2 = copy_value %1
+  %3 = function_ref @guaranteed_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %4 = apply %3(%2) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  destroy_value %2
+  %5 = tuple ()
+  return %5
+}
+
+// The copy is forwarded into a struct which is passed as a guaranteed argument. All forwarding
+// instructions must be converted from owned to guaranteed.
+//
+// CHECK-LABEL: sil [ossa] @forwarded_into_struct :
+// CHECK:         %2 = unchecked_ownership_conversion %0, @unowned to @guaranteed
+// CHECK:         [[S:%[0-9]+]] = struct $S (%2, %1)
+// CHECK:         apply {{.*}}([[S]])
+// CHECK-NEXT:    end_borrow %2
+// CHECK-NOT:     destroy_value
+// CHECK:       } // end sil function 'forwarded_into_struct'
+sil [ossa] @forwarded_into_struct : $@convention(thin) (Builtin.NativeObject, Int) -> () {
+bb0(%0 : @unowned $Builtin.NativeObject, %1 : $Int):
+  %2 = copy_value %0
+  %3 = struct $S (%2, %1)
+  %4 = function_ref @guaranteed_struct_user : $@convention(thin) (@guaranteed S) -> ()
+  %5 = apply %4(%3) : $@convention(thin) (@guaranteed S) -> ()
+  destroy_value %3
+  %6 = tuple ()
+  return %6
+}
+
+// A `destroy_value` of a value which is copied from the copy is balanced by its own `copy_value`,
+// so it cannot release the object.
+//
+// CHECK-LABEL: sil [ossa] @balanced_destroy_of_inner_copy :
+// CHECK:         %1 = unchecked_ownership_conversion %0, @unowned to @guaranteed
+// CHECK-NEXT:    %2 = copy_value %1
+// CHECK:         destroy_value %2
+// CHECK:         end_borrow %1
+// CHECK-NOT:     destroy_value
+// CHECK:       } // end sil function 'balanced_destroy_of_inner_copy'
+sil [ossa] @balanced_destroy_of_inner_copy : $@convention(thin) (Builtin.NativeObject) -> () {
+bb0(%0 : @unowned $Builtin.NativeObject):
+  %1 = copy_value %0
+  %2 = copy_value %1
+  %3 = function_ref @guaranteed_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %4 = apply %3(%2) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  destroy_value %2
+  %5 = apply %3(%1) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  destroy_value %1
+  %6 = tuple ()
+  return %6
+}
+
+// The liverange spans a control flow diamond and ends with a `destroy_value` in each branch.
+//
+// CHECK-LABEL: sil [ossa] @multiple_destroys :
+// CHECK:         [[B:%[0-9]+]] = unchecked_ownership_conversion %0, @unowned to @guaranteed
+// CHECK:       bb1:
+// CHECK:         end_borrow [[B]]
+// CHECK:       bb2:
+// CHECK:         end_borrow [[B]]
+// CHECK-NOT:     destroy_value
+// CHECK:       } // end sil function 'multiple_destroys'
+sil [ossa] @multiple_destroys : $@convention(thin) (Builtin.NativeObject, Builtin.Int1) -> () {
+bb0(%0 : @unowned $Builtin.NativeObject, %1 : $Builtin.Int1):
+  %2 = copy_value %0
+  %3 = function_ref @guaranteed_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  cond_br %1, bb1, bb2
+
+bb1:
+  %5 = apply %3(%2) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  destroy_value %2
+  br bb3
+
+bb2:
+  destroy_value %2
+  br bb3
+
+bb3:
+  %9 = tuple ()
+  return %9
+}
+
+// Negative test: the called function can release the object, so the copy is needed.
+//
+// CHECK-LABEL: sil [ossa] @dont_optimize_releasing_call :
+// CHECK:         %1 = copy_value %0
+// CHECK:         destroy_value %1
+// CHECK-NOT:     unchecked_ownership_conversion
+// CHECK:       } // end sil function 'dont_optimize_releasing_call'
+sil [ossa] @dont_optimize_releasing_call : $@convention(thin) (Builtin.NativeObject) -> () {
+bb0(%0 : @unowned $Builtin.NativeObject):
+  %1 = copy_value %0
+  %2 = function_ref @releasing_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %3 = apply %2(%1) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  destroy_value %1
+  %4 = tuple ()
+  return %4
+}
+
+// Negative test: an unrelated `destroy_value` in the liverange can release the object.
+//
+// CHECK-LABEL: sil [ossa] @dont_optimize_unrelated_destroy :
+// CHECK:         %2 = copy_value %0
+// CHECK:         destroy_value %2
+// CHECK-NOT:     unchecked_ownership_conversion
+// CHECK:       } // end sil function 'dont_optimize_unrelated_destroy'
+sil [ossa] @dont_optimize_unrelated_destroy : $@convention(thin) (Builtin.NativeObject, @owned Builtin.NativeObject) -> () {
+bb0(%0 : @unowned $Builtin.NativeObject, %1 : @owned $Builtin.NativeObject):
+  %2 = copy_value %0
+  destroy_value %1
+  %4 = function_ref @guaranteed_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %5 = apply %4(%2) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  destroy_value %2
+  %6 = tuple ()
+  return %6
+}
+
+// Negative test: the destroy of a copy of another value can release the object. Only a destroy of
+// a copy of the optimized copy itself is balanced.
+//
+// CHECK-LABEL: sil [ossa] @dont_optimize_destroy_of_unrelated_copy :
+// CHECK:         %4 = copy_value %0
+// CHECK:         destroy_value %4
+// CHECK-NOT:     unchecked_ownership_conversion
+// CHECK:       } // end sil function 'dont_optimize_destroy_of_unrelated_copy'
+sil [ossa] @dont_optimize_destroy_of_unrelated_copy : $@convention(thin) (Builtin.NativeObject, @owned Builtin.NativeObject) -> () {
+bb0(%0 : @unowned $Builtin.NativeObject, %1 : @owned $Builtin.NativeObject):
+  %2 = copy_value %1
+  destroy_value %1
+  %4 = copy_value %0
+  %5 = function_ref @guaranteed_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %6 = apply %5(%4) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  destroy_value %2
+  destroy_value %4
+  %9 = tuple ()
+  return %9
+}
+
+// Negative test: the copy is consumed, so it cannot be replaced by a borrow.
+//
+// CHECK-LABEL: sil [ossa] @dont_optimize_owned_use :
+// CHECK:         %1 = copy_value %0
+// CHECK-NOT:     unchecked_ownership_conversion
+// CHECK:       } // end sil function 'dont_optimize_owned_use'
+sil [ossa] @dont_optimize_owned_use : $@convention(thin) (Builtin.NativeObject) -> () {
+bb0(%0 : @unowned $Builtin.NativeObject):
+  %1 = copy_value %0
+  %2 = function_ref @owned_user : $@convention(thin) (@owned Builtin.NativeObject) -> ()
+  %3 = apply %2(%1) : $@convention(thin) (@owned Builtin.NativeObject) -> ()
+  %4 = tuple ()
+  return %4
+}
+
+// Negative test: the copy is stored into a class property, which is a use the copy's lifetime
+// cannot be converted to a borrow for.
+//
+// CHECK-LABEL: sil [ossa] @dont_optimize_stored_copy :
+// CHECK:         %2 = copy_value %0
+// CHECK-NOT:     unchecked_ownership_conversion
+// CHECK:       } // end sil function 'dont_optimize_stored_copy'
+sil [ossa] @dont_optimize_stored_copy : $@convention(thin) (Builtin.NativeObject, @guaranteed Box) -> () {
+bb0(%0 : @unowned $Builtin.NativeObject, %1 : @guaranteed $Box):
+  %2 = copy_value %0
+  %3 = ref_element_addr %1, #Box.obj
+  store %2 to [assign] %3
+  %5 = tuple ()
+  return %5
+}
+
+// Negative test: this pass doesn't handle copies of owned values. Those are the job of the
+// `copy-to-borrow-optimization` pass.
+//
+// CHECK-LABEL: sil [ossa] @dont_optimize_copy_of_owned :
+// CHECK:         %1 = copy_value %0
+// CHECK-NOT:     unchecked_ownership_conversion
+// CHECK:       } // end sil function 'dont_optimize_copy_of_owned'
+sil [ossa] @dont_optimize_copy_of_owned : $@convention(thin) (@owned Builtin.NativeObject) -> () {
+bb0(%0 : @owned $Builtin.NativeObject):
+  %1 = copy_value %0
+  %2 = function_ref @guaranteed_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %3 = apply %2(%1) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  destroy_value %1
+  destroy_value %0
+  %4 = tuple ()
+  return %4
+}
+
+// The copy of a guaranteed value is only passed to unowned arguments. The last callee may release
+// the object, but then it must retain its unowned argument first.
+//
+// CHECK-LABEL: sil [ossa] @guaranteed_copy_with_unowned_uses :
+// CHECK:         %2 = load_borrow %0
+// CHECK-NEXT:    %3 = unchecked_ownership_conversion %2, @guaranteed to @unowned
+// CHECK-NEXT:    end_borrow %2
+// CHECK:         apply {{%[0-9]+}}(%3)
+// CHECK-NEXT:    apply {{%[0-9]+}}(%3)
+// CHECK-NOT:     copy_value
+// CHECK-NOT:     destroy_value
+// CHECK:       } // end sil function 'guaranteed_copy_with_unowned_uses'
+sil [ossa] @guaranteed_copy_with_unowned_uses : $@convention(thin) (@in_guaranteed Builtin.NativeObject) -> () {
+bb0(%0 : $*Builtin.NativeObject):
+  %1 = function_ref @unowned_user : $@convention(thin) (Builtin.NativeObject) -> ()
+  %2 = load_borrow %0
+  %3 = copy_value %2
+  end_borrow %2
+  debug_value %3, let, name "x"
+  %4 = function_ref @releasenone_unowned_user : $@convention(thin) (Builtin.NativeObject) -> ()
+  %5 = apply %4(%3) : $@convention(thin) (Builtin.NativeObject) -> ()
+  %6 = apply %1(%3) : $@convention(thin) (Builtin.NativeObject) -> ()
+  destroy_value %3
+  %8 = tuple ()
+  return %8
+}
+
+// The copy of an unowned value which is only passed to unowned arguments is replaced by the
+// unowned value itself.
+//
+// CHECK-LABEL: sil [ossa] @unowned_copy_with_unowned_uses :
+// CHECK-NOT:     copy_value
+// CHECK:         apply {{%[0-9]+}}(%0)
+// CHECK-NOT:     destroy_value
+// CHECK:       } // end sil function 'unowned_copy_with_unowned_uses'
+sil [ossa] @unowned_copy_with_unowned_uses : $@convention(thin) (Builtin.NativeObject) -> () {
+bb0(%0 : @unowned $Builtin.NativeObject):
+  %1 = copy_value %0
+  %2 = function_ref @unowned_user : $@convention(thin) (Builtin.NativeObject) -> ()
+  %3 = apply %2(%1) : $@convention(thin) (Builtin.NativeObject) -> ()
+  destroy_value %1
+  %5 = tuple ()
+  return %5
+}
+
+// A copy of an unowned value which only has a debug use is not removed by
+// `removeCopyWithOnlyUnownedUses`, but it's converted to a guaranteed value.
+//
+// CHECK-LABEL: sil [ossa] @unowned_copy_with_only_debug_use :
+// CHECK:         %1 = unchecked_ownership_conversion %0, @unowned to @guaranteed
+// CHECK-NEXT:    debug_value %1
+// CHECK-NEXT:    end_borrow %1
+// CHECK-NOT:     destroy_value
+// CHECK:       } // end sil function 'unowned_copy_with_only_debug_use'
+sil [ossa] @unowned_copy_with_only_debug_use : $@convention(thin) (Builtin.NativeObject) -> () {
+bb0(%0 : @unowned $Builtin.NativeObject):
+  %1 = copy_value %0
+  debug_value %1, let, name "x"
+  destroy_value %1
+  %4 = tuple ()
+  return %4
+}
+
+// Negative test: the object can be released before it is passed to the unowned argument.
+//
+// CHECK-LABEL: sil [ossa] @dont_optimize_release_before_unowned_use :
+// CHECK:         %3 = copy_value %2
+// CHECK:         destroy_value %3
+// CHECK-NOT:     unchecked_ownership_conversion
+// CHECK:       } // end sil function 'dont_optimize_release_before_unowned_use'
+sil [ossa] @dont_optimize_release_before_unowned_use : $@convention(thin) (@in_guaranteed Builtin.NativeObject, @guaranteed Builtin.NativeObject) -> () {
+bb0(%0 : $*Builtin.NativeObject, %1 : @guaranteed $Builtin.NativeObject):
+  %2 = load_borrow %0
+  %3 = copy_value %2
+  end_borrow %2
+  %5 = function_ref @releasing_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %6 = apply %5(%1) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %7 = function_ref @unowned_user : $@convention(thin) (Builtin.NativeObject) -> ()
+  %8 = apply %7(%3) : $@convention(thin) (Builtin.NativeObject) -> ()
+  destroy_value %3
+  %10 = tuple ()
+  return %10
+}
+
+// Negative test: the first unowned use can release the object before the second unowned use.
+//
+// CHECK-LABEL: sil [ossa] @dont_optimize_release_between_unowned_uses :
+// CHECK:         %3 = copy_value %2
+// CHECK:         destroy_value %3
+// CHECK-NOT:     unchecked_ownership_conversion
+// CHECK:       } // end sil function 'dont_optimize_release_between_unowned_uses'
+sil [ossa] @dont_optimize_release_between_unowned_uses : $@convention(thin) (@in_guaranteed Builtin.NativeObject) -> () {
+bb0(%0 : $*Builtin.NativeObject):
+  %1 = function_ref @unowned_user : $@convention(thin) (Builtin.NativeObject) -> ()
+  %2 = load_borrow %0
+  %3 = copy_value %2
+  end_borrow %2
+  %5 = apply %1(%3) : $@convention(thin) (Builtin.NativeObject) -> ()
+  %6 = apply %1(%3) : $@convention(thin) (Builtin.NativeObject) -> ()
+  destroy_value %3
+  %8 = tuple ()
+  return %8
+}
+
+// Negative test: the copy of a guaranteed value has a use which is not unowned.
+//
+// CHECK-LABEL: sil [ossa] @dont_optimize_guaranteed_copy_with_guaranteed_use :
+// CHECK:         %3 = copy_value %2
+// CHECK:         destroy_value %3
+// CHECK-NOT:     unchecked_ownership_conversion
+// CHECK:       } // end sil function 'dont_optimize_guaranteed_copy_with_guaranteed_use'
+sil [ossa] @dont_optimize_guaranteed_copy_with_guaranteed_use : $@convention(thin) (@in_guaranteed Builtin.NativeObject) -> () {
+bb0(%0 : $*Builtin.NativeObject):
+  %1 = function_ref @guaranteed_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %2 = load_borrow %0
+  %3 = copy_value %2
+  end_borrow %2
+  %5 = apply %1(%3) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  destroy_value %3
+  %7 = tuple ()
+  return %7
+}
+
+// A `load [copy]` of a value which is kept alive by the memory location, because nothing in the
+// liverange can release it. The called function may write to the memory, but it cannot release
+// anything.
+//
+// CHECK-LABEL: sil [ossa] @load_copy :
+// CHECK:         %1 = load_borrow %0
+// CHECK-NEXT:    %2 = unchecked_ownership_conversion %1, @guaranteed to @unowned
+// CHECK-NEXT:    end_borrow %1
+// CHECK-NEXT:    %4 = unchecked_ownership_conversion %2, @unowned to @guaranteed
+// CHECK:         apply {{.*}}(%4)
+// CHECK-NEXT:    end_borrow %4
+// CHECK-NOT:     destroy_value
+// CHECK:       } // end sil function 'load_copy'
+sil [ossa] @load_copy : $@convention(thin) (@inout Builtin.NativeObject) -> () {
+bb0(%0 : $*Builtin.NativeObject):
+  %1 = load [copy] %0
+  %2 = function_ref @guaranteed_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %3 = apply %2(%1) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  destroy_value %1
+  %5 = tuple ()
+  return %5
+}
+
+// A `load [copy]` of a struct from a global inside an access scope, which ends before the uses.
+//
+// CHECK-LABEL: sil [ossa] @load_copy_struct_in_access_scope :
+// CHECK:         begin_access [read]
+// CHECK-NEXT:    %2 = load_borrow %1
+// CHECK-NEXT:    %3 = unchecked_ownership_conversion %2, @guaranteed to @unowned
+// CHECK-NEXT:    end_borrow %2
+// CHECK-NEXT:    %5 = unchecked_ownership_conversion %3, @unowned to @guaranteed
+// CHECK-NEXT:    end_access %1
+// CHECK:         apply {{.*}}(%5)
+// CHECK-NEXT:    end_borrow %5
+// CHECK-NOT:     destroy_value
+// CHECK:       } // end sil function 'load_copy_struct_in_access_scope'
+sil [ossa] @load_copy_struct_in_access_scope : $@convention(thin) () -> () {
+bb0:
+  %0 = global_addr @global_s : $*S
+  %1 = begin_access [read] [dynamic] %0
+  %2 = load [copy] %1
+  end_access %1
+  %4 = function_ref @guaranteed_struct_user : $@convention(thin) (@guaranteed S) -> ()
+  %5 = apply %4(%2) : $@convention(thin) (@guaranteed S) -> ()
+  destroy_value %2
+  %7 = tuple ()
+  return %7
+}
+
+// Dead-end destroys don't release anything - neither the one of the load itself nor the one
+// of another value in the dead-end block.
+//
+// CHECK-LABEL: sil [ossa] @load_copy_with_dead_end_block :
+// CHECK:         %3 = load_borrow %0
+// CHECK-NEXT:    %4 = unchecked_ownership_conversion %3, @guaranteed to @unowned
+// CHECK-NEXT:    end_borrow %3
+// CHECK-NEXT:    %6 = unchecked_ownership_conversion %4, @unowned to @guaranteed
+// CHECK:       bb1:
+// CHECK:         apply {{.*}}(%6)
+// CHECK-NEXT:    end_borrow %6
+// CHECK:       bb2:
+// CHECK-NEXT:    destroy_value [dead_end] %1
+// CHECK-NEXT:    end_borrow %6
+// CHECK-NEXT:    unreachable
+// CHECK:       } // end sil function 'load_copy_with_dead_end_block'
+sil [ossa] @load_copy_with_dead_end_block : $@convention(thin) (@inout Builtin.NativeObject, @owned Builtin.NativeObject, Builtin.Int1) -> () {
+bb0(%0 : $*Builtin.NativeObject, %1 : @owned $Builtin.NativeObject, %2 : $Builtin.Int1):
+  %3 = load [copy] %0
+  cond_br %2, bb1, bb2
+
+bb1:
+  %5 = function_ref @guaranteed_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %6 = apply %5(%3) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  destroy_value %3
+  destroy_value %1
+  %9 = tuple ()
+  return %9
+
+bb2:
+  destroy_value [dead_end] %1
+  destroy_value [dead_end] %3
+  unreachable
+}
+
+// Negative test: the called function can release the loaded object.
+//
+// CHECK-LABEL: sil [ossa] @dont_optimize_load_copy_releasing_call :
+// CHECK:         %1 = load [copy] %0
+// CHECK:         destroy_value %1
+// CHECK-NOT:     unchecked_ownership_conversion
+// CHECK:       } // end sil function 'dont_optimize_load_copy_releasing_call'
+sil [ossa] @dont_optimize_load_copy_releasing_call : $@convention(thin) (@inout Builtin.NativeObject) -> () {
+bb0(%0 : $*Builtin.NativeObject):
+  %1 = load [copy] %0
+  %2 = function_ref @releasing_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %3 = apply %2(%1) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  destroy_value %1
+  %5 = tuple ()
+  return %5
+}
+
+// Negative test: the loaded value has an unowned use, but the forwarded value has a guaranteed use
+// after a releasing call.
+//
+// CHECK-LABEL: sil [ossa] @dont_optimize_forwarded_value_with_guaranteed_use :
+// CHECK:         %1 = load [copy] %0
+// CHECK:         destroy_value %4
+// CHECK-NOT:     unchecked_ownership_conversion
+// CHECK:       } // end sil function 'dont_optimize_forwarded_value_with_guaranteed_use'
+sil [ossa] @dont_optimize_forwarded_value_with_guaranteed_use : $@convention(thin) (@inout Builtin.NativeObject) -> () {
+bb0(%0 : $*Builtin.NativeObject):
+  %1 = load [copy] %0
+  %2 = function_ref @releasenone_unowned_user : $@convention(thin) (Builtin.NativeObject) -> ()
+  %3 = apply %2(%1) : $@convention(thin) (Builtin.NativeObject) -> ()
+  %4 = unchecked_ref_cast %1 to $C
+  %5 = function_ref @release_everything : $@convention(thin) () -> ()
+  %6 = apply %5() : $@convention(thin) () -> ()
+  %7 = function_ref @guaranteed_class_user : $@convention(method) (@guaranteed C) -> Int
+  %8 = apply %7(%4) : $@convention(method) (@guaranteed C) -> Int
+  destroy_value %4
+  %10 = tuple ()
+  return %10
+}
+
+// Negative test: the loaded value has an unowned use, but it's also stored to a stack location
+// which is used after a releasing call.
+//
+// CHECK-LABEL: sil [ossa] @dont_optimize_stored_value_with_unowned_use :
+// CHECK:         %1 = load [copy] %0
+// CHECK:         store %1 to [init]
+// CHECK-NOT:     unchecked_ownership_conversion
+// CHECK:       } // end sil function 'dont_optimize_stored_value_with_unowned_use'
+sil [ossa] @dont_optimize_stored_value_with_unowned_use : $@convention(thin) (@inout Builtin.NativeObject) -> () {
+bb0(%0 : $*Builtin.NativeObject):
+  %1 = load [copy] %0
+  %2 = function_ref @releasenone_unowned_user : $@convention(thin) (Builtin.NativeObject) -> ()
+  %3 = apply %2(%1) : $@convention(thin) (Builtin.NativeObject) -> ()
+  %4 = alloc_stack $Builtin.NativeObject
+  store %1 to [init] %4
+  %6 = function_ref @release_everything : $@convention(thin) () -> ()
+  %7 = apply %6() : $@convention(thin) () -> ()
+  %8 = function_ref @in_guaranteed_user : $@convention(thin) (@in_guaranteed Builtin.NativeObject) -> ()
+  %9 = apply %8(%4) : $@convention(thin) (@in_guaranteed Builtin.NativeObject) -> ()
+  destroy_addr %4
+  dealloc_stack %4
+  %12 = tuple ()
+  return %12
+}
+
+// Negative test: the store destroys the old value in the memory location, which is the loaded object.
+//
+// CHECK-LABEL: sil [ossa] @dont_optimize_load_copy_store_assign :
+// CHECK:         %2 = load [copy] %0
+// CHECK:         destroy_value %2
+// CHECK-NOT:     unchecked_ownership_conversion
+// CHECK:       } // end sil function 'dont_optimize_load_copy_store_assign'
+sil [ossa] @dont_optimize_load_copy_store_assign : $@convention(thin) (@inout Builtin.NativeObject, @owned Builtin.NativeObject) -> () {
+bb0(%0 : $*Builtin.NativeObject, %1 : @owned $Builtin.NativeObject):
+  %2 = load [copy] %0
+  store %1 to [assign] %0
+  %4 = function_ref @guaranteed_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %5 = apply %4(%2) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  destroy_value %2
+  %7 = tuple ()
+  return %7
+}
+
+// Negative test: the loaded value is consumed.
+//
+// CHECK-LABEL: sil [ossa] @dont_optimize_load_copy_owned_use :
+// CHECK:         %1 = load [copy] %0
+// CHECK-NOT:     unchecked_ownership_conversion
+// CHECK:       } // end sil function 'dont_optimize_load_copy_owned_use'
+sil [ossa] @dont_optimize_load_copy_owned_use : $@convention(thin) (@inout Builtin.NativeObject) -> () {
+bb0(%0 : $*Builtin.NativeObject):
+  %1 = load [copy] %0
+  %2 = function_ref @owned_user : $@convention(thin) (@owned Builtin.NativeObject) -> ()
+  %3 = apply %2(%1) : $@convention(thin) (@owned Builtin.NativeObject) -> ()
+  %4 = tuple ()
+  return %4
+}
+
+// A `load [copy]` of an Optional which is unwrapped and only passed to unowned uses. The callee may
+// release the object, but nothing _before_ the unowned use can release it.
+//
+// CHECK-LABEL: sil [ossa] @load_copy_with_forwarded_unowned_uses :
+// CHECK:         begin_access [read]
+// CHECK-NEXT:    %2 = load_borrow %1
+// CHECK-NEXT:    %3 = unchecked_ownership_conversion %2, @guaranteed to @unowned
+// CHECK-NEXT:    end_borrow %2
+// CHECK-NEXT:    %5 = unchecked_ownership_conversion %3, @unowned to @guaranteed
+// CHECK-NEXT:    end_access %1
+// CHECK-NEXT:    switch_enum %5
+// CHECK:       bb1([[P:%.*]] : @guaranteed $Builtin.NativeObject):
+// CHECK:         apply {{.*}}([[P]])
+// CHECK-NEXT:    end_borrow %5
+// CHECK-NOT:     destroy_value
+// CHECK:       } // end sil function 'load_copy_with_forwarded_unowned_uses'
+sil [ossa] @load_copy_with_forwarded_unowned_uses : $@convention(thin) (@inout Optional<Builtin.NativeObject>) -> () {
+bb0(%0 : $*Optional<Builtin.NativeObject>):
+  %1 = begin_access [read] [dynamic] %0
+  %2 = load [copy] %1
+  end_access %1
+  switch_enum %2, case #Optional.some!enumelt: bb1, case #Optional.none!enumelt: bb2
+
+bb1(%5 : @owned $Builtin.NativeObject):
+  %6 = function_ref @unowned_user : $@convention(thin) (Builtin.NativeObject) -> ()
+  %7 = apply %6(%5) : $@convention(thin) (Builtin.NativeObject) -> ()
+  destroy_value %5
+  %9 = tuple ()
+  return %9
+
+bb2:
+  unreachable
+}
+
+// Negative test: the object can be released before the unowned use.
+//
+// CHECK-LABEL: sil [ossa] @dont_optimize_load_copy_release_before_unowned_use :
+// CHECK:         %2 = load [copy] %0
+// CHECK-NOT:     unchecked_ownership_conversion
+// CHECK:       } // end sil function 'dont_optimize_load_copy_release_before_unowned_use'
+sil [ossa] @dont_optimize_load_copy_release_before_unowned_use : $@convention(thin) (@inout Builtin.NativeObject, @guaranteed Builtin.NativeObject) -> () {
+bb0(%0 : $*Builtin.NativeObject, %1 : @guaranteed $Builtin.NativeObject):
+  %2 = load [copy] %0
+  %3 = function_ref @releasing_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %4 = apply %3(%1) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %5 = function_ref @unowned_user : $@convention(thin) (Builtin.NativeObject) -> ()
+  %6 = apply %5(%2) : $@convention(thin) (Builtin.NativeObject) -> ()
+  destroy_value %2
+  %8 = tuple ()
+  return %8
+}
+
+// Negative test: a guaranteed use requires the object to be alive for the whole call, but the
+// unowned use before it can release the object.
+//
+// CHECK-LABEL: sil [ossa] @dont_optimize_load_copy_unowned_and_guaranteed_use :
+// CHECK:         %1 = load [copy] %0
+// CHECK-NOT:     unchecked_ownership_conversion
+// CHECK:       } // end sil function 'dont_optimize_load_copy_unowned_and_guaranteed_use'
+sil [ossa] @dont_optimize_load_copy_unowned_and_guaranteed_use : $@convention(thin) (@inout Builtin.NativeObject) -> () {
+bb0(%0 : $*Builtin.NativeObject):
+  %1 = load [copy] %0
+  %2 = function_ref @unowned_user : $@convention(thin) (Builtin.NativeObject) -> ()
+  %3 = apply %2(%1) : $@convention(thin) (Builtin.NativeObject) -> ()
+  %4 = function_ref @guaranteed_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %5 = apply %4(%1) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  destroy_value %1
+  %7 = tuple ()
+  return %7
+}

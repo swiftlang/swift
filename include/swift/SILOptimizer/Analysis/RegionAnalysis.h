@@ -497,6 +497,52 @@ private:
   }
 };
 
+/// How a value is sent, relative to an isolation.
+///
+/// A value is sent if it's ever the target of a `send` operation, if it's
+/// merged into an actor's region, or if it's handed back to the caller through
+/// an `inout sending` parameter or a `sending` result.
+enum class SentValueKind : uint8_t {
+  NotSent,
+
+  /// Sent, but only to regions with the isolation.
+  SentWithinIsolation,
+
+  /// Sent anywhere other than to a region with the isolation: to a `sending`
+  /// parameter, by an instruction that has a different isolation, by a nested
+  /// noncopyable closure that sends it outside of its own isolation, into the
+  /// region of a different actor, or back to the caller.
+  SentOutsideIsolation,
+};
+
+/// How each value in a list of values is sent, relative to an isolation.
+class SentValues {
+  SmallVector<SentValueKind, 8> kinds;
+
+public:
+  explicit SentValues(unsigned size) : kinds(size, SentValueKind::NotSent) {}
+
+  SentValueKind operator[](unsigned index) const { return kinds[index]; }
+
+  bool isSent(unsigned index) const {
+    return kinds[index] != SentValueKind::NotSent;
+  }
+
+  bool isSentOutsideIsolation(unsigned index) const {
+    return kinds[index] == SentValueKind::SentOutsideIsolation;
+  }
+
+  /// Records that the value at \p index is sent, and whether it's sent outside
+  /// of the isolation. A value that's known to be sent outside of the
+  /// isolation stays that way.
+  void markSent(unsigned index, bool outsideIsolation) {
+    if (outsideIsolation)
+      kinds[index] = SentValueKind::SentOutsideIsolation;
+    else if (kinds[index] == SentValueKind::NotSent)
+      kinds[index] = SentValueKind::SentWithinIsolation;
+  }
+};
+
 class RegionAnalysisFunctionInfo {
   using BlockPartitionState = regionanalysisimpl::BlockPartitionState;
   using PartitionOpTranslator = regionanalysisimpl::PartitionOpTranslator;
@@ -520,8 +566,11 @@ class RegionAnalysisFunctionInfo {
   SendingOperandToStateMap sendingOperandToStateMap;
 
   // This is a cache for \c wereValuesEverSent, memoizing both
-  // positive and negative results.
-  llvm::DenseMap<SILValue, bool> sentValuesCache;
+  // positive and negative results, relative to \c sentValuesCacheIsolation.
+  llvm::DenseMap<SILValue, SentValueKind> sentValuesCache;
+
+  // The isolation that \c sentValuesCache is valid for.
+  std::optional<SILIsolationInfo> sentValuesCacheIsolation;
 
   // We make this optional to prevent an issue that we have seen on windows when
   // capturing a field in a closure that is used to initialize a different
@@ -634,18 +683,16 @@ public:
 
   bool isClosureCaptured(SILValue value, Operand *op);
 
-  /// Returns a bit for each of \p values that is set if the value's underlying
-  /// tracked value is ever the target of a `send` operation anywhere in this
-  /// function's body, if the function merges it into an actor's region, or if
-  /// the function hands it back to its caller through an `inout sending`
-  /// parameter or a `sending` result.
+  /// Returns how each of \p values is sent anywhere in this function's body,
+  /// relative to \p isolation.
   ///
   /// This replays the partition-op evaluation over every live block once,
   /// so "sent" here matches what SendNonSendable would report, as
   /// opposed to a purely syntactic search for `Send` operation,
   /// which would not account for elision (e.g. `nonisolated(unsafe)`,
   /// same-actor sends). The results are cached in \c sentValuesCache.
-  llvm::SmallBitVector wereValuesEverSent(ArrayRef<SILValue> values);
+  SentValues wereValuesEverSent(ArrayRef<SILValue> values,
+                                SILIsolationInfo isolation);
 
   SILValue getUnderlyingTrackedValue(SILValue value) {
     return getValueMap().getRepresentative(value);

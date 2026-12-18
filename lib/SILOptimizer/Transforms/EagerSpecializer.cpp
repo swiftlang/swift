@@ -32,8 +32,10 @@
 
 #define DEBUG_TYPE "eager-specializer"
 
+#include "swift/AST/DiagnosticsSIL.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/Type.h"
+#include "swift/Demangling/Demangle.h"
 #include "swift/SIL/GenericSpecializationMangler.h"
 #include "swift/SIL/SILFunction.h"
 #include "swift/SILOptimizer/Analysis/BasicCalleeAnalysis.h"
@@ -519,10 +521,12 @@ emitTypeCheck(SILBasicBlock *FailedTypeCheckBB, SubstitutableType *ParamTy,
   Builder.emitBlock(SuccessBB);
 }
 
-static SubstitutionMap getSingleSubstitutionMap(SILFunction *F, Type Ty) {
-  return SubstitutionMap::get(
-    F->getGenericEnvironment()->getGenericSignature(), Ty,
-    LookUpConformanceInModule());
+/// Returns a substitution map for a builtin which is generic over exactly one
+/// type parameter `<T>`, e.g. `Builtin.ispod`, `Builtin.sizeof` or
+/// `Builtin.canBeClass`.
+static SubstitutionMap getSingleSubstitutionMap(ASTContext &Ctx, Type Ty) {
+  return SubstitutionMap::get(Ctx.getSingleGenericParameterSignature(), Ty,
+                              LookUpConformanceInModule());
 }
 
 void EagerDispatch::emitIsTrivialCheck(SILBasicBlock *FailedTypeCheckBB,
@@ -534,7 +538,7 @@ void EagerDispatch::emitIsTrivialCheck(SILBasicBlock *FailedTypeCheckBB,
   auto GenericMT = Builder.createMetatype(
       Loc, getThickMetatypeType(ContextTy->getCanonicalType()));
   auto BoolTy = SILType::getBuiltinIntegerType(1, Ctx);
-  SubstitutionMap SubMap = getSingleSubstitutionMap(GenericFunc, ContextTy);
+  SubstitutionMap SubMap = getSingleSubstitutionMap(Ctx, ContextTy);
 
   // Emit a check that it is a pod object.
   auto IsPOD = Builder.createBuiltin(Loc, Ctx.getIdentifier("ispod"), BoolTy,
@@ -561,7 +565,7 @@ void EagerDispatch::emitTrivialAndSizeCheck(SILBasicBlock *FailedTypeCheckBB,
 
   auto WordTy = SILType::getBuiltinWordType(Ctx);
   auto BoolTy = SILType::getBuiltinIntegerType(1, Ctx);
-  SubstitutionMap SubMap = getSingleSubstitutionMap(GenericFunc, ContextTy);
+  SubstitutionMap SubMap = getSingleSubstitutionMap(Ctx, ContextTy);
   auto ParamSize = Builder.createBuiltin(Loc, Ctx.getIdentifier("sizeof"),
                                          WordTy, SubMap, { GenericMT });
   auto LayoutSize =
@@ -600,7 +604,7 @@ void EagerDispatch::emitRefCountedObjectCheck(SILBasicBlock *FailedTypeCheckBB,
 
   auto Int8Ty = SILType::getBuiltinIntegerType(8, Ctx);
   auto BoolTy = SILType::getBuiltinIntegerType(1, Ctx);
-  SubstitutionMap SubMap = getSingleSubstitutionMap(GenericFunc, ContextTy);
+  SubstitutionMap SubMap = getSingleSubstitutionMap(Ctx, ContextTy);
 
   // Emit a check that it is a reference-counted object.
   // TODO: Perform this check before all fixed size checks.
@@ -636,7 +640,12 @@ void EagerDispatch::emitRefCountedObjectCheck(SILBasicBlock *FailedTypeCheckBB,
   Builder.emitBlock(IsClassCheckBB);
 
   auto *FRI = Builder.createFunctionRef(Loc, IsClassF);
-  auto IsClassRuntimeCheck = Builder.createApply(Loc, FRI, SubMap,
+  // `_swift_isClassOrObjCExistentialType<T>` has its own generic signature
+  // (which includes the Copyable/Escapable requirements).
+  SubstitutionMap IsClassSubMap = SubstitutionMap::get(
+      IsClassF->getLoweredFunctionType()->getInvocationGenericSignature(),
+      ContextTy, LookUpConformanceInModule());
+  auto IsClassRuntimeCheck = Builder.createApply(Loc, FRI, IsClassSubMap,
                                                  {GenericMT});
   // Extract the i1 from the Bool struct.
   StructDecl *BoolStruct = cast<StructDecl>(Ctx.getBoolDecl());
@@ -911,13 +920,33 @@ void EagerSpecializerTransform::run() {
     // instead to specialize.
     if (SA->getTargetFunction()) {
       targetFunc = SA->getTargetFunction();
-      if (!targetFunc->isDefinition()) {
-        auto &module = FuncBuilder.getModule();
-        bool success = module.loadFunction(targetFunc,
-                                           SILModule::LinkingMode::LinkAll);
-        assert(success);
-      }
       onlyCreatePrespecializations = true;
+      if (!targetFunc->isDefinition() &&
+          !FuncBuilder.getModule().loadFunction(
+              targetFunc, SILModule::LinkingMode::LinkAll)) {
+        // The body of the target function is not available, e.g. because it
+        // is defined in another file in non-WMO mode. We cannot create the
+        // specialization in this compilation unit. For an exported
+        // specialization this is an error, because clients may reference the
+        // specialized symbol, which then would not exist.
+        if (SA->isExported()) {
+          std::string targetName;
+          if (auto *targetDecl = targetFunc->getDeclRef().getDecl())
+            targetName = targetDecl->getName().getBaseName().userFacingName();
+          else
+            targetName = Demangle::demangleSymbolAsString(
+                targetFunc->getName(),
+                Demangle::DemangleOptions::SimplifiedUIDemangleOptions());
+          F.getModule().getASTContext().Diags.diagnose(
+              F.getLocation().getSourceLoc(),
+              diag::specialize_target_body_unavailable, targetName);
+        } else {
+          attrsToRemove.push_back(SA);
+        }
+        SpecializedFuncs.push_back(nullptr);
+        ReInfoVec.emplace_back(ReabstractionInfo(F.getModule()));
+        continue;
+      }
     } else if (targetFunc->getLinkage() == SILLinkage::Shared &&
                !F.isAvailableExternally()) {
       // We have `shared` linkage if we deserialize a public serialized

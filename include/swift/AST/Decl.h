@@ -656,7 +656,7 @@ protected:
     IsDebuggerAlias : 1
   );
 
-  SWIFT_INLINE_BITFIELD(NominalTypeDecl, GenericTypeDecl, 1+1+1+1+1+1,
+  SWIFT_INLINE_BITFIELD(NominalTypeDecl, GenericTypeDecl, 1+1+1+1+1+1+1,
     /// Whether we have already added implicitly-defined initializers
     /// to this declaration.
     AddedImplicitInitializers : 1,
@@ -674,7 +674,10 @@ protected:
     HasDestructor : 1,
 
     /// Whether this type exposes a foreign type that Swift code must not use.
-    NoExposedUnusableForeignTypes : 1
+    NoExposedUnusableForeignTypes : 1,
+
+    /// Whether this type is known to have no scope parameters.
+    NoScopeParams : 1
   );
 
   SWIFT_INLINE_BITFIELD_FULL(ProtocolDecl, NominalTypeDecl, 1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+8,
@@ -1034,7 +1037,7 @@ public:
 
   LLVM_READONLY
   DeclContext *getDeclContext() const {
-    if (auto dc = Context.dyn_cast<DeclContext *>())
+    if (auto dc = dyn_cast<DeclContext *>(Context))
       return dc;
 
     return getDeclContextForModule();
@@ -1074,7 +1077,7 @@ public:
   /// getASTContext - Return the ASTContext that this decl lives in.
   LLVM_READONLY
   ASTContext &getASTContext() const {
-    if (auto dc = Context.dyn_cast<DeclContext *>())
+    if (auto dc = dyn_cast<DeclContext *>(Context))
       return dc->getASTContext();
 
     return *cast<ASTContext *>(Context);
@@ -1554,8 +1557,10 @@ public:
 
   AvailabilityRange getAvailabilityForLinkage() const;
 
-  /// Whether this declaration or one of its outer contexts has the
-  /// @_weakLinked attribute.
+  /// Whether this declaration or one of its outer contexts must be weak linked
+  /// regardless of the deployment target. This is the case if it has the
+  /// @_weakLinked attribute, if it is unavailable, or if it is introduced in a
+  /// dynamic custom availability domain.
   bool isAlwaysWeakImported() const;
 
   /// Whether this declaration is weak-imported from the given module,
@@ -4739,6 +4744,10 @@ class NominalTypeDecl : public GenericTypeDecl, public IterableDeclContext {
   /// kind of type cannot have Objective-C methods.
   bool createObjCMethodLookup();
 
+  bool hasNoScopeParams() const { return Bits.NominalTypeDecl.NoScopeParams; }
+
+  void setHasNoScopeParams() { Bits.NominalTypeDecl.NoScopeParams = true; }
+
   friend class ASTContext;
   friend class MemberLookupTable;
   friend class ConformanceLookupTable;
@@ -4747,6 +4756,7 @@ class NominalTypeDecl : public GenericTypeDecl, public IterableDeclContext {
   friend class IterableDeclContext;
   friend class DirectLookupRequest;
   friend class LookupAllConformancesInContextRequest;
+  friend class NominalScopeSignatureRequest;
   friend ArrayRef<ValueDecl *>
   ValueDecl::getSatisfiedProtocolRequirements(bool Sorted,
                                               NominalTypeDecl *) const;
@@ -4768,6 +4778,7 @@ protected:
     Bits.NominalTypeDecl.HasDestructorComputed = false;
     Bits.NominalTypeDecl.HasDestructor = false;
     Bits.NominalTypeDecl.NoExposedUnusableForeignTypes = false;
+    Bits.NominalTypeDecl.NoScopeParams = false;
     ExtensionGeneration = 0;
   }
 
@@ -5160,6 +5171,9 @@ public:
   /// If you need a more precise answer, ask this Decl's corresponding
   /// Type if it `isEscapable` instead of using this.
   CanBeInvertible::Result canBeEscapable() const;
+
+  /// Get the scope parameters that restrict the values of this type.
+  ScopeSignature getScopeSignature() const;
 
   bool suppressesConformance(KnownProtocolKind kp) const;
 
@@ -6990,7 +7004,7 @@ public:
   PatternBindingDecl *getParentPatternBinding() const {
     if (!Parent)
       return nullptr;
-    return Parent.dyn_cast<PatternBindingDecl *>();
+    return dyn_cast<PatternBindingDecl *>(Parent);
   }
   void setParentPatternBinding(PatternBindingDecl *PBD) {
     assert(PBD);
@@ -7028,7 +7042,7 @@ public:
   Stmt *getParentPatternStmt() const {
     if (!Parent)
       return nullptr;
-    return Parent.dyn_cast<Stmt *>();
+    return dyn_cast<Stmt *>(Parent);
   }
 
   void setParentPatternStmt(Stmt *s) {
@@ -7046,7 +7060,7 @@ public:
   VarDecl *getParentVarDecl() const {
     if (!Parent)
       return nullptr;
-    return Parent.dyn_cast<VarDecl *>();
+    return dyn_cast<VarDecl *>(Parent);
   }
 
   /// Set \p v to be the pattern produced VarDecl that is the parent of this
@@ -7208,7 +7222,7 @@ public:
   CaptureListExpr *getParentCaptureList() const {
     if (!Parent)
       return nullptr;
-    return Parent.dyn_cast<CaptureListExpr *>();
+    return dyn_cast<CaptureListExpr *>(Parent);
   }
 
   /// Set \p v to be the pattern produced VarDecl that is the parent of this
@@ -7742,7 +7756,7 @@ public:
   /// default expression.
   Expr *getStructuralDefaultExpr() const {
     if (auto stored = DefaultValueAndFlags.getPointer())
-      return stored->DefaultArg.dyn_cast<Expr *>();
+      return dyn_cast_if_present<Expr *>(stored->DefaultArg);
     return nullptr;
   }
 
@@ -7752,7 +7766,7 @@ public:
 
   VarDecl *getStoredProperty() const {
     if (auto stored = DefaultValueAndFlags.getPointer())
-      return stored->DefaultArg.dyn_cast<VarDecl *>();
+      return dyn_cast_if_present<VarDecl *>(stored->DefaultArg);
     return nullptr;
   }
 
@@ -10926,6 +10940,16 @@ public:
 
   SpecificDecl *getCounterpart() const {
     return dyn_cast_or_null<SpecificDecl>(getCounterpartUnchecked());
+  }
+
+  /// If this decl is ABI-only (that is, the decl inside an `@abi` attribute),
+  /// returns the decl that provides its API. Otherwise, returns \c nullptr .
+  /// Also returns \c nullptr if the counterpart is missing or is a different
+  /// kind of decl.
+  SpecificDecl *getAPICounterpart() const {
+    if (providesAPI())
+      return nullptr;
+    return getCounterpart();
   }
 
   ABIRole getRole() const {

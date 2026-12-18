@@ -200,12 +200,12 @@ public:
   operator bool() const { return bool(value); }
 
   void print(llvm::raw_ostream &os) const {
-    if (auto *inst = value.dyn_cast<SILInstruction *>()) {
+    if (auto *inst = dyn_cast<SILInstruction *>(value)) {
       os << "ActorRegionIntroducingInst: " << *inst;
       return;
     }
 
-    if (auto *op = value.dyn_cast<Operand *>()) {
+    if (auto *op = dyn_cast<Operand *>(value)) {
       os << "Value from Overwritten Memory. Op Num: " << op->getOperandNumber()
          << ". User: " << *op->getUser();
       return;
@@ -215,13 +215,17 @@ public:
   }
 
   SILValue getValue() const { return cast<SILValue>(value); }
-  SILValue maybeGetValue() const { return value.dyn_cast<SILValue>(); }
+  SILValue maybeGetValue() const {
+    return dyn_cast_if_present<SILValue>(value);
+  }
   bool hasRegionIntroducingInst() const { return isa<SILInstruction *>(value); }
   SILInstruction *getActorRegionIntroducingInst() const {
     return cast<SILInstruction *>(value);
   }
   Operand *getOperand() const { return cast<Operand *>(value); }
-  Operand *maybeGetOperand() const { return value.dyn_cast<Operand *>(); }
+  Operand *maybeGetOperand() const {
+    return dyn_cast_if_present<Operand *>(value);
+  }
 
   bool operator==(SILValue other) const {
     if (hasRegionIntroducingInst())
@@ -596,8 +600,15 @@ struct SendingOperandState {
   /// assignment to the var in a closure.
   bool isClosureCaptured;
 
+  /// Set to true if the operand was sent by a send with the
+  /// SendDespiteMatchingIsolation flag. In such a case, a later use isn't
+  /// squelched when the isolation of the function matches the isolation of the
+  /// sending instruction.
+  bool sentDespiteMatchingIsolation;
+
   SendingOperandState(IsolationHistory history)
-      : isolationInfo(), isolationHistory(history), isClosureCaptured(false) {}
+      : isolationInfo(), isolationHistory(history), isClosureCaptured(false),
+        sentDespiteMatchingIsolation(false) {}
 
   bool merge(SILDynamicMergedIsolationInfo newIsolationInfo) {
     if (!isolationInfo) {
@@ -689,6 +700,10 @@ enum class PartitionOpKind : uint8_t {
   /// no longer sent.
   UndoSend,
 
+  /// Undo only the sends by a set of operands. A region stays sent if other
+  /// operands also sent it. Takes no args.
+  UndoSendByOperands,
+
   /// Require the region of a value to be non-sent, takes one arg.
   Require,
 
@@ -737,6 +752,13 @@ public:
     /// can ignore the use.
     RequireOfMutableBaseOfSendableValue,
 
+    /// This is a send that isn't elided when the sent region shares the
+    /// isolation of the sending instruction, and whose later uses aren't
+    /// squelched when the isolation of the function matches. Used for the
+    /// captures that the body of an isolated noncopyable closure sends, which
+    /// the body treats as disconnected.
+    SendDespiteMatchingIsolation = 1 << 1,
+
     // RegionMergeReason is packed into bits 2-4 (3 bits total).
     // With 3 bits, we can represent 8 values (0-7).
     RegionMergeReasonBitStart = 2,
@@ -765,6 +787,10 @@ public:
     RegionMergeReasonLast = RegionMergeReasonNonisolatedFunction,
   };
 
+  static_assert((uint8_t(Flag::RequireOfMutableBaseOfSendableValue) |
+                 uint8_t(Flag::SendDespiteMatchingIsolation)) <
+                    (1 << unsigned(Flag::RegionMergeReasonBitStart)) &&
+                "Flags overlap the RegionMergeReason bits");
   static_assert((1 << unsigned(Flag::RegionMergeReasonBitStart)) <=
                     unsigned(Flag::RegionMergeReasonFirst) &&
                 "Out of bit region");
@@ -781,6 +807,9 @@ private:
   std::optional<Element> opArg1;
   std::optional<Element> opArg2;
   std::optional<Element> opArg3;
+
+  /// The operands whose sends an UndoSendByOperands op undoes.
+  ImmutablePointerSet<Operand *> *sendingOps = nullptr;
 
   PartitionOpKind opKind;
 
@@ -841,6 +870,14 @@ private:
               Options options = {})
       : source(sourceInst), opKind(opKind), options(options) {}
 
+  PartitionOp(PartitionOpKind opKind,
+              ImmutablePointerSet<Operand *> *sendingOps,
+              SILInstruction *sourceInst)
+      : source(sourceInst), sendingOps(sendingOps), opKind(opKind), options(0) {
+    assert(opKind == PartitionOpKind::UndoSendByOperands && sourceInst &&
+           !sendingOps->empty() && "Only supported for undo_send_by_operands");
+  }
+
   friend class Partition;
 
 public:
@@ -872,12 +909,23 @@ public:
                        sourceInst);
   }
 
-  static PartitionOp Send(Element tgt, Operand *sendingOp) {
-    return PartitionOp(PartitionOpKind::Send, tgt, sendingOp);
+  static PartitionOp Send(Element tgt, Operand *sendingOp,
+                          Options options = {}) {
+    return PartitionOp(PartitionOpKind::Send, tgt, sendingOp, options);
   }
 
   static PartitionOp UndoSend(Element tgt, SILInstruction *unsendingInst) {
     return PartitionOp(PartitionOpKind::UndoSend, tgt, unsendingInst);
+  }
+
+  /// Undo only the sends by \p sendingOps, unlike UndoSend, which undoes every
+  /// send of a value's region. \p unsendingInst is the instruction after which
+  /// the sends are undone.
+  static PartitionOp
+  UndoSendByOperands(ImmutablePointerSet<Operand *> *sendingOps,
+                     SILInstruction *unsendingInst) {
+    return PartitionOp(PartitionOpKind::UndoSendByOperands, sendingOps,
+                       unsendingInst);
   }
 
   static PartitionOp Merge(Element destElement, Element srcElement,
@@ -912,7 +960,8 @@ public:
   bool operator==(const PartitionOp &other) const {
     return opKind == other.opKind && opArg1 == other.opArg1 &&
            opArg2 == other.opArg2 && opArg3 == other.opArg3 &&
-           source == other.source && options == other.options;
+           sendingOps == other.sendingOps && source == other.source &&
+           options == other.options;
   };
 
   bool operator<(const PartitionOp &other) const {
@@ -948,6 +997,9 @@ public:
         return false;
       return *opArg3 < other.opArg3;
     }
+
+    if (sendingOps != other.sendingOps)
+      return std::less<>()(sendingOps, other.sendingOps);
 
     if (source != other.source) {
       return source < other.source;
@@ -998,6 +1050,12 @@ public:
   bool hasSourceInst() const { return isa<SILInstruction *>(source); }
 
   Operand *getSourceOp() const { return cast<Operand *>(source); }
+
+  /// The operands whose sends an UndoSendByOperands op undoes.
+  ImmutablePointerSet<Operand *> *getSendingOps() const {
+    assert(opKind == PartitionOpKind::UndoSendByOperands);
+    return sendingOps;
+  }
 
   SILLocation getSourceLoc() const { return getSourceInst()->getLoc(); }
 
@@ -1095,6 +1153,11 @@ public:
   /// If val was marked as sent, unmark it as sent. Returns true if we found
   /// that \p val was sent. We return false otherwise.
   bool undoSend(Element val);
+
+  /// Remove \p sendingOps from the operands that sent each region. A region
+  /// stays sent if other operands also sent it.
+  void undoSendByOperands(SendingOperandSet *sendingOps,
+                          SendingOperandSetFactory &ptrSetFactory);
 
   /// If \p newElt is not being tracked, create a new region for \p newElt. If
   /// \p newElt is already being tracked, remove it from its old region as well.
@@ -2264,10 +2327,13 @@ public:
       std::tie(sentRegionIsolation, regionHasClosureCapturedElt) = *pairOpt;
 
       auto calleeIsolationInfo = getIsolationInfo(op);
+      bool sendDespiteMatchingIsolation = op.getOptions().contains(
+          PartitionOp::Flag::SendDespiteMatchingIsolation);
 
       // If our callee and region are both actor isolated and part of the same
       // isolation domain, do not treat this as a send.
-      if (calleeIsolationInfo.isActorIsolated() &&
+      if (!sendDespiteMatchingIsolation &&
+          calleeIsolationInfo.isActorIsolated() &&
           sentRegionIsolation.hasSameIsolation(calleeIsolationInfo)) {
         REGIONBASEDISOLATION_VERBOSE_LOG(
             llvm::dbgs() << "    * Note: Eliding send. Reason: "
@@ -2285,23 +2351,27 @@ public:
       // Next see if we are disconnected and have the same isolation. In such a
       // case, if we are not marked explicitly as sending, we do not send
       // since the disconnected value is allowed to be resued after we
-      // return. If we are passed as a sending parameter, we cannot do this.
-      if (auto *sourceInst = Impl::getSourceInst(op)) {
-        if (auto fas = FullApplySite::isa(sourceInst);
-            (!fas || !fas.isSending(*op.getSourceOp())) &&
-            sentRegionIsolation.isDisconnected() && calleeIsolationInfo &&
-            sentRegionIsolation.hasSameIsolation(calleeIsolationInfo)) {
-          REGIONBASEDISOLATION_VERBOSE_LOG(
-              llvm::dbgs()
-              << "    * Note: Eliding send. Reason: disconnected value with "
-                 "matching isolation passed to a non-sending parameter\n");
-          return;
+      // return. If we are passed as a sending parameter, or sent despite
+      // matching isolation, we cannot do this.
+      if (!sendDespiteMatchingIsolation) {
+        if (auto *sourceInst = Impl::getSourceInst(op)) {
+          if (auto fas = FullApplySite::isa(sourceInst);
+              (!fas || !fas.isSending(*op.getSourceOp())) &&
+              sentRegionIsolation.isDisconnected() && calleeIsolationInfo &&
+              sentRegionIsolation.hasSameIsolation(calleeIsolationInfo)) {
+            REGIONBASEDISOLATION_VERBOSE_LOG(
+                llvm::dbgs()
+                << "    * Note: Eliding send. Reason: disconnected value with "
+                   "matching isolation passed to a non-sending parameter\n");
+            return;
+          }
         }
       }
 
       // Mark op.getOpArg1() as sent.
       SendingOperandState &state = operandToStateMap.get(op.getSourceOp());
       state.isClosureCaptured |= regionHasClosureCapturedElt;
+      state.sentDespiteMatchingIsolation |= sendDespiteMatchingIsolation;
       if (!state.merge(sentRegionIsolation)) {
         handleError(UnknownCodePatternError(op));
       }
@@ -2318,6 +2388,9 @@ public:
       p.undoSend(op.getOpArg1());
       return;
     }
+    case PartitionOpKind::UndoSendByOperands:
+      p.undoSendByOperands(op.getSendingOps(), ptrSetFactory);
+      return;
     case PartitionOpKind::Merge: {
       auto destElement = op.getOpArg1();
       auto srcElement = op.getOpArg2();
@@ -2647,10 +2720,12 @@ private:
 
       // If our instruction does not have any isolation info associated with it,
       // it must be nonisolated. See if our function has a matching isolation to
-      // our sent operand. If so, we can squelch this.
+      // our sent operand. If so, we can squelch this, unless the operand was
+      // sent despite the matching isolation.
       auto functionIsolation =
           sentOp->getUser()->getFunction()->getActorIsolation();
       if (functionIsolation.isActorIsolated() &&
+          !operandToStateMap.get(sentOp).sentDespiteMatchingIsolation &&
           SILIsolationInfo::get(sentOp->getUser())
               .hasSameIsolation(functionIsolation)) {
         REGIONBASEDISOLATION_VERBOSE_LOG(

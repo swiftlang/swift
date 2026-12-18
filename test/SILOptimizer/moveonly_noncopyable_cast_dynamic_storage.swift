@@ -1,6 +1,4 @@
-// RUN: %target-swift-emit-sil -verify -target %target-future-triple -enable-experimental-feature NoncopyableCasting -parse-as-library %s -o /dev/null
-
-// REQUIRES: swift_feature_NoncopyableCasting
+// RUN: %target-swift-emit-sil -verify -target %target-future-triple -parse-as-library %s -o /dev/null
 
 // A cast that binds its payload out of non-`Copyable` storage consumes that
 // storage on success. Storage that may not be consumed at all -- a class

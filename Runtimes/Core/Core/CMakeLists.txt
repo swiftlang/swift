@@ -51,7 +51,6 @@ add_library(swiftCore
   CollectionAlgorithms.swift
   Comparable.swift
   CompilerProtocols.swift
-  ConstCell.swift
   Sendable.swift
   ContiguousArray.swift
   ContiguouslyStored.swift
@@ -112,6 +111,7 @@ add_library(swiftCore
   UnicodeScalar.swift # ORDER DEPENDENCY: Must precede Mirrors.swift
   Mirrors.swift
   Misc.swift
+  MutableCell.swift
   MutableCollection.swift
   MutableRef.swift
   NativeDictionary.swift
@@ -347,6 +347,7 @@ target_compile_options(swiftCore PRIVATE
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-enable-experimental-feature BorrowInout>"
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-enable-experimental-feature RawLayout>"
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-enable-experimental-feature BackDeployFrozenValueTypes>"
+  "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-enable-experimental-feature AnyReference>"
   $<$<COMPILE_LANGUAGE:Swift>:-parse-stdlib>
   $<$<COMPILE_LANGUAGE:Swift>:-nostdimport>
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -group-info-path -Xfrontend ${CMAKE_CURRENT_SOURCE_DIR}/GroupInfo.json>"

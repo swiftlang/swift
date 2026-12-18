@@ -52,7 +52,7 @@ static EnumElementDecl *extractEnumElement(DeclContext *DC, SourceLoc UseLoc,
   if (!body || body->getNumElements() != 1)
     return nullptr;
 
-  auto *retStmtRaw = body->getFirstElement().dyn_cast<Stmt *>();
+  auto *retStmtRaw = dyn_cast<Stmt *>(body->getFirstElement());
   auto *retStmt = dyn_cast_or_null<ReturnStmt>(retStmtRaw);
   if (!retStmt)
     return nullptr;

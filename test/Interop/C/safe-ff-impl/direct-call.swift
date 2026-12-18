@@ -32,9 +32,11 @@
 // RUN:   -enable-experimental-feature SafeForeignFunctionImpl -primary-file %t/test.swift %t/caller2.swift | %FileCheck %s --check-prefix=SIL -DFUNCTION=%{same-file-function}
 
 // Same check with the implementation and the caller in different modules, both
-// of which import the C header that declares `foo`.
+// of which import the C header that declares `foo`. The module is emitted with
+// source info, as the driver does by default (#95191).
 // RUN: %target-swift-frontend -emit-module -module-name Test -plugin-path %swift-plugin-dir -I %t \
-// RUN:   -enable-experimental-feature SafeForeignFunctionImpl %t/test.swift -o %t/Test.swiftmodule
+// RUN:   -enable-experimental-feature SafeForeignFunctionImpl %t/test.swift -o %t/Test.swiftmodule \
+// RUN:   -emit-module-source-info-path %t/Test.swiftsourceinfo
 // RUN: %target-swift-frontend -emit-silgen -module-name Caller -plugin-path %swift-plugin-dir -I %t \
 // RUN:   -enable-experimental-feature SafeForeignFunctionImpl %t/caller.swift | %FileCheck %s --check-prefix=SIL -DFUNCTION=%{different-module-function}
 // RUN: %target-swift-frontend -emit-ir -module-name Caller -plugin-path %swift-plugin-dir -I %t \

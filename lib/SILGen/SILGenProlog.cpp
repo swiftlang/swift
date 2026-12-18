@@ -72,7 +72,8 @@ SILValue SILGenFunction::emitSelfDeclForMoveOnlyDeinit(VarDecl *selfDecl) {
   // Mark the value with mark_unresolved_non_copyable_value so we can't escape
   // it.
   SILValue addr;
-  if (selfValue->getType().isObject()) {
+  if (selfValue->getType().isObject() &&
+      !selfValue->getType().isAddressOnly(F)) {
     addr = B.createAllocStack(selfDecl, selfValue->getType(), dv);
     addr = B.createMarkUnresolvedNonCopyableValueInst(
         selfDecl, addr,
@@ -81,8 +82,11 @@ SILValue SILGenFunction::emitSelfDeclForMoveOnlyDeinit(VarDecl *selfDecl) {
   } else {
     // An address-only self is passed @in, so the deinit owns its memory and
     // can use it in place, like any other consumed @in parameter.
+    addr = selfValue;
+    if (addr->getType().isObject())
+      addr = B.createValueToAddress(selfDecl, addr);
     addr = B.createMarkUnresolvedNonCopyableValueInst(
-        selfDecl, selfValue,
+        selfDecl, addr,
         MarkUnresolvedNonCopyableValueInst::CheckKind::ConsumableAndAssignable);
   }
   // drop_deinit invalidates any user-defined struct/enum deinit
@@ -1223,10 +1227,7 @@ private:
 
     // Emit debug information for the argument.
     SILDebugVariable DebugVar(PD->isLet(), ArgNo);
-    if (argrv.getType().isAddress())
-      SGF.B.emitDebugDescription(loc, argrv.getValue(), DebugVar);
-    else
-      SGF.B.emitDebugDescription(loc, argrv.getValue(), DebugVar);
+    SGF.B.emitDebugDescription(loc, argrv.getValue(), DebugVar);
   }
 };
 } // end anonymous namespace
@@ -1589,8 +1590,6 @@ static void emitCaptureArguments(SILGenFunction &SGF,
   SILDebugVariable DbgVar(VD->isLet(), ArgNo);
   if (auto *AllocStack = dyn_cast<AllocStackInst>(arg)) {
     AllocStack->setArgNo(ArgNo);
-  } else if (box || ty.isAddress()) {
-    SGF.B.emitDebugDescription(Loc, arg, DbgVar);
   } else {
     SGF.B.emitDebugDescription(Loc, arg, DbgVar);
   }

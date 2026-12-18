@@ -568,8 +568,8 @@ protected:
     BaseEntitySignature(const Decl *decl);
   };
 
-  static InvertibleProtocolSet inversesAllowed(const Decl *decl);
-  static InvertibleProtocolSet inversesAllowedIn(const DeclContext *ctx);
+  InvertibleProtocolSet inversesAllowed(const Decl *decl) const;
+  InvertibleProtocolSet inversesAllowedIn(const DeclContext *ctx) const;
 
   void appendContextOf(const ValueDecl *decl, BaseEntitySignature &base);
   void appendContextualInverses(const GenericTypeDecl *contextDecl,

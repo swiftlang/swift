@@ -557,11 +557,17 @@ SILGenFunction::emitFlowSensitiveSelfIsolation(SILLocation loc,
   return ManagedValue::forForwardedRValue(*this, call);
 }
 
-SILValue SILGenFunction::emitLoadErasedExecutor(SILLocation loc,
-                                                ManagedValue fn) {
-  // As with emitLoadActorExecutor, we just emit the actor reference
-  // for now and let LowerHopToActor deal with the executor projection.
-  return emitLoadErasedIsolation(loc, fn).getUnmanagedValue();
+ExecutorBreadcrumb SILGenFunction::emitHopToErasedIsolation(SILLocation loc,
+                                                            ManagedValue fn) {
+  // End the borrow of the function before the caller calls it. Calling a
+  // @callee_owned function, such as a once function, consumes it.
+  Scope scope(*this, loc);
+
+  // As with emitLoadActorExecutor, we just hop directly to the actor
+  // reference for now and let LowerHopToActor deal with the executor
+  // projection.
+  auto isolation = emitLoadErasedIsolation(loc, fn);
+  return emitHopToTargetExecutor(loc, isolation.getValue());
 }
 
 ManagedValue

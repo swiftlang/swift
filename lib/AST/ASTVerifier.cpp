@@ -262,7 +262,7 @@ class Verifier : public ASTWalker {
   }
 
   ModuleDecl *getModuleContext() const {
-    if (auto sourceFile = M.dyn_cast<SourceFile *>())
+    if (auto sourceFile = dyn_cast<SourceFile *>(M))
       return sourceFile->getParentModule();
 
     return cast<ModuleDecl *>(M);
@@ -438,7 +438,7 @@ public:
     /// Helper template for dispatching post-visitation.
     template <class T> PostWalkResult<T> dispatchVisitPost(T node) {
       // Verify source ranges if the AST node was parsed from source.
-      auto *SF = M.dyn_cast<SourceFile *>();
+      auto *SF = dyn_cast<SourceFile *>(M);
       if (SF) {
         // If we are inside an implicit BraceStmt, don't verify source
         // locations.  LLDB creates implicit BraceStmts which contain a mix of
@@ -1062,7 +1062,7 @@ public:
 
     DeclContext *getInnermostDC() const {
       for (auto scope : llvm::reverse(Scopes)) {
-        if (auto dc = scope.dyn_cast<DeclContext *>())
+        if (auto dc = dyn_cast<DeclContext *>(scope))
           return dc;
       }
 
@@ -1378,7 +1378,7 @@ public:
       // then the closure should be parented by an Initializer.  Otherwise,
       // it should be parented by the innermost function.
       auto enclosingScope = Scopes[Scopes.size() - 2];
-      auto enclosingDC = enclosingScope.dyn_cast<DeclContext*>();
+      auto enclosingDC = dyn_cast<DeclContext *>(enclosingScope);
       if (enclosingDC && !isa<AbstractClosureExpr>(enclosingDC)){
         auto parentDC = E->getParent();
         if (!isa<Initializer>(parentDC)) {
@@ -3111,7 +3111,7 @@ public:
       // Make sure that the protocol conformances are complete.
       // Only do so within the source file of the nominal type,
       // because anywhere else this can trigger new type-check requests.
-      if (auto sf = M.dyn_cast<SourceFile *>()) {
+      if (auto sf = dyn_cast<SourceFile *>(M)) {
         if (nominal->getParentSourceFile() == sf) {
           for (auto conformance : nominal->getLocalConformances()) {
             verifyConformance(nominal, conformance);

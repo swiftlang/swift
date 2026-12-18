@@ -1190,7 +1190,7 @@ bool ModelASTWalker::handleAttrs(const ParsedDeclAttributes &Attrs) {
 bool ModelASTWalker::handleAttrs(ArrayRef<TypeOrCustomAttr> Attrs) {
   SmallVector<DeclAttributeAndRange, 4> DeclRanges;
   for (auto Attr : Attrs) {
-    if (auto CA = Attr.dyn_cast<CustomAttr*>()) {
+    if (auto CA = dyn_cast<CustomAttr *>(Attr)) {
       DeclRanges.push_back(std::make_pair(CA, CA->getRangeWithAt()));
     } else {
       auto TA = cast<TypeAttribute *>(Attr);

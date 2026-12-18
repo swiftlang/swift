@@ -1473,6 +1473,13 @@ StringRef SerializedASTFile::getPublicModuleName() const {
   return File.getPublicModuleName();
 }
 
+void SerializedASTFile::collectOriginallyDefinedInModuleNames(
+    llvm::SetVector<Identifier> &names) const {
+  auto &ctx = getASTContext();
+  for (auto name : File.getOriginallyDefinedInModuleNames())
+    names.insert(ctx.getIdentifier(name));
+}
+
 version::Version SerializedASTFile::getSwiftInterfaceCompilerVersion() const {
   return File.getSwiftInterfaceCompilerVersion();
 }

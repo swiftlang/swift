@@ -1219,6 +1219,12 @@ public:
   /// imports.
   void collectLinkLibraries(LinkLibraryCallback callback) const;
 
+  /// Collect the names of the modules that decls in this module were
+  /// originally defined in, according to their `@_originallyDefinedIn`
+  /// attributes for the target platform.
+  void collectOriginallyDefinedInModuleNames(
+      llvm::SetVector<Identifier> &names) const;
+
   /// Get the path for the file that this module came from, or an empty
   /// string if this is not applicable.
   StringRef getModuleFilename() const;

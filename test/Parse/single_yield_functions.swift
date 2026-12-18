@@ -1,5 +1,5 @@
 // RUN: %target-typecheck-verify-swift -enable-experimental-feature SingleYieldFunctions -enable-experimental-feature Lifetimes
-// RUN: not %target-swift-frontend -typecheck %s -enable-experimental-feature Lifetimes -disable-experimental-parser-round-trip 2>&1 | %FileCheck %s --check-prefix=NOFLAG
+// RUN: not %target-swift-frontend -typecheck %s -enable-experimental-feature Lifetimes 2>&1 | %FileCheck %s --check-prefix=NOFLAG
 
 // REQUIRES: swift_feature_SingleYieldFunctions
 // REQUIRES: swift_feature_Lifetimes
@@ -32,8 +32,8 @@ func outer() {
 // escaped with backticks.
 struct yield {}
 func returnsYieldType() -> `yield` { return `yield`() }
-func missingYieldType() -> yield {} // expected-error {{expected type for function result}}
-func takesMissingYieldType(_ f: () -> yield) {} // expected-error {{expected type for function result}}
+func missingYieldType() -> yield {} // expected-cparser-error {{expected type for function result}} expected-astgen-error {{expected yielded type in yield type}}
+func takesMissingYieldType(_ f: () -> yield) {} // expected-cparser-error {{expected type for function result}} expected-astgen-error {{expected yielded type in yield type}}
 
 struct Invalid {
   static func +(a: Invalid, b: Invalid) -> yield Klass { fatalError() } // expected-error {{operator functions cannot be single-yield functions}}
@@ -47,13 +47,34 @@ func rethrowing(_ f: () throws -> Void) rethrows -> yield Klass { yield Klass() 
 func asyncYield() async -> yield Klass { yield Klass() } // expected-error {{single-yield functions cannot be 'async'}}
 func asyncThrowing() async throws -> yield Klass { yield Klass() } // expected-error {{single-yield functions cannot be 'async'}}
 
+typealias Pair = (Int, Int)
+
+struct Tuples {
+  var pair = (1, 2)
+  var labeled = (a: 1, b: 2)
+  var unit: Void = ()
+
+  func ownedTuple() -> yield (Int, Int) { yield pair } // expected-error {{single-yield functions cannot yield a tuple}}
+  func borrowTuple() -> yield borrow (Int, Int) { yield pair } // expected-error {{single-yield functions cannot yield a tuple}}
+  mutating func inoutTuple() -> yield inout (Int, Int) { yield &pair } // expected-error {{single-yield functions cannot yield a tuple}}
+  func labeledTuple() -> yield borrow (a: Int, b: Int) { yield labeled } // expected-error {{single-yield functions cannot yield a tuple}}
+  func aliasedTuple() -> yield borrow Pair { yield pair } // expected-error {{single-yield functions cannot yield a tuple}}
+  func void() -> yield borrow Void { yield unit } // expected-error {{single-yield functions cannot yield a tuple}}
+  func parenthesized() -> yield borrow (Int) { yield pair.0 }
+  // FIXME: swift-syntax reads 'yield' followed by '{', '[' or '(' as a
+  // postfix expression even in a coroutine, where it starts a yield statement.
+  func function() -> yield (Int) -> Int { yield { $0 } } // expected-astgen-error {{extra trailing closure passed in call}}
+}
+
 func takesFunction(_ f: () -> yield Klass) {} // expected-error {{single-yield function types are not yet supported}}
 
 func constrained<T: Equatable>(_ t: T) -> yield Bool { yield t == t }
 
 struct G<T> {
   var t: T
-  func genericMethod<U>(_ u: U) -> yield [U] { yield [u] }
+  // FIXME: swift-syntax reads 'yield' followed by '{', '[' or '(' as a
+  // postfix expression even in a coroutine, where it starts a yield statement.
+  func genericMethod<U>(_ u: U) -> yield [U] { yield [u] } // expected-astgen-error {{type 'yield' has no member 'subscript'}}
 }
 
 extension G where T == Int {

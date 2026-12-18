@@ -3,19 +3,19 @@
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
 
-// RUN: %target-swift-frontend -typecheck -verify -verify-ignore-unrelated %t/typecheck.swift -I %t/include -cxx-interoperability-mode=default -Xcc -std=c++23 -enable-experimental-feature ModernImportedCArrays -target %target-has-inline-array-triple -verify-additional-prefix modern-c-array-
-// RUN: %target-swift-frontend -emit-sil %t/codegen.swift -I %t/include -cxx-interoperability-mode=default -Xcc -std=c++23 -enable-experimental-feature ModernImportedCArrays -target %target-has-inline-array-triple -DMODERN_C_ARRAYS -o /dev/null
+// RUN: %target-swift-frontend -typecheck -verify -verify-ignore-unrelated %t/typecheck.swift -I %t/include -cxx-interoperability-mode=default -Xcc -std=c++23 -enable-experimental-feature ImportInlineArrays -target %target-has-inline-array-triple -verify-additional-prefix modern-c-array-
+// RUN: %target-swift-frontend -emit-sil %t/codegen.swift -I %t/include -cxx-interoperability-mode=default -Xcc -std=c++23 -enable-experimental-feature ImportInlineArrays -target %target-has-inline-array-triple -DMODERN_C_ARRAYS -o /dev/null
 
 // RUN: %target-swift-frontend -typecheck -verify -verify-ignore-unrelated %t/typecheck.swift -I %t/include -cxx-interoperability-mode=default -Xcc -std=c++23 -verify-additional-prefix legacy-c-array-
 // RUN: %target-swift-frontend -emit-sil %t/codegen.swift -I %t/include -cxx-interoperability-mode=default -Xcc -std=c++23 -o /dev/null
 
 // Availability can only be tested on Apple platforms.
-// RUN: %if VENDOR=apple %{ %target-swift-frontend -typecheck -verify -verify-ignore-unrelated %t/availability.swift -I %t/include -cxx-interoperability-mode=default -Xcc -std=c++23 -enable-experimental-feature ModernImportedCArraysOnly %}
+// RUN: %if VENDOR=apple %{ %target-swift-frontend -typecheck -verify -verify-ignore-unrelated %t/availability.swift -I %t/include -cxx-interoperability-mode=default -Xcc -std=c++23 -enable-experimental-feature ImportInlineArraysOnly %}
 
-// RUN: %target-swift-ide-test -print-module -module-to-print=CArrays -source-filename=x -I %t/include -cxx-interoperability-mode=default -Xcc -std=c++23 --access-filter-private -enable-experimental-feature ModernImportedCArraysOnly -target %target-has-inline-array-triple | %FileCheck %s %if VENDOR=apple %{ --check-prefixes CHECK,APPLE %}
+// RUN: %target-swift-ide-test -print-module -module-to-print=CArrays -source-filename=x -I %t/include -cxx-interoperability-mode=default -Xcc -std=c++23 --access-filter-private -enable-experimental-feature ImportInlineArraysOnly -target %target-has-inline-array-triple | %FileCheck %s %if VENDOR=apple %{ --check-prefixes CHECK,APPLE %}
 
-// REQUIRES: swift_feature_ModernImportedCArrays
-// REQUIRES: swift_feature_ModernImportedCArraysOnly
+// REQUIRES: swift_feature_ImportInlineArrays
+// REQUIRES: swift_feature_ImportInlineArraysOnly
 
 //--- include/module.modulemap
 module CArrays {
@@ -97,6 +97,20 @@ struct UsingOps : private BaseOps {
   using BaseOps::operator();
 };
 
+// Subscripts inherited from a base class are cloned onto the derived class too,
+// along with their other C array projection.
+struct DerivedSubIndex : SubIndex {};
+
+// This isn't `SubResult` because that subscript is `const`, and inheriting a
+// `const` subscript that returns a pointer currently crashes SILGen (whether or
+// not the pointee is a C array).
+// FIXME: Fold this into `SubResult` once that's fixed.
+struct BaseSubResult {
+  int (*operator[](int index))[4];
+};
+
+struct DerivedSubResult : BaseSubResult {};
+
 // C++23 allows `operator()` to be static.
 struct StaticCallParam {
   static int operator()(int (*array)[4]);
@@ -116,7 +130,8 @@ func test(
     subIndex: SubIndex, subResult: inout SubResult, ops: Ops,
     globalOps: GlobalOps, resultOps: inout ResultOps, callOps: CallOps,
     derivedOps: DerivedOps, usingOps: UsingOps, derefOps: DerefOps,
-    derefRefOps: inout DerefRefOps
+    derefRefOps: inout DerefRefOps, derivedSubIndex: DerivedSubIndex,
+    derivedSubResult: inout DerivedSubResult
 ) {
   _ = subIndex[tuple]
   // expected-modern-c-array-error@-1 {{cannot convert value of type 'UnsafeMutablePointer<(Int32, Int32, Int32, Int32)>' to expected argument type 'UnsafeMutablePointer<[4 of CInt]>' (aka 'UnsafeMutablePointer<InlineArray<4, Int32>>')}}
@@ -208,6 +223,20 @@ func test(
   // expected-modern-c-array-error@-1 {{cannot convert value of type '[4 of CInt]' (aka 'InlineArray<4, Int32>') to specified type '(Int32, Int32, Int32, Int32)'}}
   let _: InlineArray<4, Int32> = derefRefOps.pointee
   // expected-legacy-c-array-error@-1 {{cannot convert value of type '(CInt, CInt, CInt, CInt)' (aka '(Int32, Int32, Int32, Int32)') to specified type 'InlineArray<4, Int32>'}}
+
+  _ = derivedSubIndex[tuple]
+  // expected-modern-c-array-error@-1 {{cannot convert value of type 'UnsafeMutablePointer<(Int32, Int32, Int32, Int32)>' to expected argument type 'UnsafeMutablePointer<[4 of CInt]>' (aka 'UnsafeMutablePointer<InlineArray<4, Int32>>')}}
+  // expected-modern-c-array-note@-2 {{arguments to generic parameter 'Pointee' ('(Int32, Int32, Int32, Int32)' and '[4 of CInt]' (aka 'InlineArray<4, Int32>')) are expected to be equal}}
+  _ = derivedSubIndex[array]
+  // expected-legacy-c-array-error@-1 {{cannot convert value of type 'UnsafeMutablePointer<InlineArray<4, Int32>>' to expected argument type 'UnsafeMutablePointer<(CInt, CInt, CInt, CInt)>' (aka 'UnsafeMutablePointer<(Int32, Int32, Int32, Int32)>')}}
+  // expected-legacy-c-array-note@-2 {{arguments to generic parameter 'Pointee' ('InlineArray<4, Int32>' and '(CInt, CInt, CInt, CInt)' (aka '(Int32, Int32, Int32, Int32)')) are expected to be equal}}
+
+  let _: UnsafeMutablePointer<(Int32, Int32, Int32, Int32)>? = derivedSubResult[0]
+  // expected-modern-c-array-error@-1 {{cannot assign value of type 'UnsafeMutablePointer<[4 of CInt]>?' (aka 'Optional<UnsafeMutablePointer<InlineArray<4, Int32>>>') to type 'UnsafeMutablePointer<(Int32, Int32, Int32, Int32)>?'}}
+  // expected-modern-c-array-note@-2 {{arguments to generic parameter 'Pointee' ('[4 of CInt]' (aka 'InlineArray<4, Int32>') and '(Int32, Int32, Int32, Int32)') are expected to be equal}}
+  let _: UnsafeMutablePointer<InlineArray<4, Int32>>? = derivedSubResult[0]
+  // expected-legacy-c-array-error@-1 {{cannot assign value of type 'UnsafeMutablePointer<(CInt, CInt, CInt, CInt)>?' (aka 'Optional<UnsafeMutablePointer<(Int32, Int32, Int32, Int32)>>') to type 'UnsafeMutablePointer<InlineArray<4, Int32>>?'}}
+  // expected-legacy-c-array-note@-2 {{arguments to generic parameter 'Pointee' ('(CInt, CInt, CInt, CInt)' (aka '(Int32, Int32, Int32, Int32)') and 'InlineArray<4, Int32>') are expected to be equal}}
 }
 
 //--- availability.swift
@@ -266,7 +295,8 @@ func test(
     _ subIndex: SubIndex, _ subResult: inout SubResult, _ ops: Ops,
     _ globalOps: GlobalOps, _ resultOps: inout ResultOps, _ callOps: CallOps,
     _ derivedOps: DerivedOps, _ usingOps: UsingOps, _ derefOps: DerefOps,
-    _ derefRefOps: inout DerefRefOps, _ staticCallParam: StaticCallParam, _ staticCallResult: StaticCallResult
+    _ derefRefOps: inout DerefRefOps, _ staticCallParam: StaticCallParam, _ staticCallResult: StaticCallResult,
+    _ derivedSubIndex: DerivedSubIndex, _ derivedSubResult: inout DerivedSubResult
 ) {
   _ = subIndex[pointer]
   let _: UnsafeMutablePointer<CArray>? = subResult[0]
@@ -294,6 +324,9 @@ func test(
 
   _ = staticCallParam(pointer)
   let _: UnsafeMutablePointer<CArray>? = staticCallResult(0)
+
+  _ = derivedSubIndex[pointer]
+  let _: UnsafeMutablePointer<CArray>? = derivedSubResult[0]
 }
 
 // CHECK-LABEL: struct SubIndex

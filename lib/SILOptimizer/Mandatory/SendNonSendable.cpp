@@ -2401,6 +2401,22 @@ private:
   }
 };
 
+/// Returns true if a capture of \p closure was sent despite the matching
+/// isolation (see PartitionOp::Flag::SendDespiteMatchingIsolation) and
+/// \p closure shares the isolation of \p caller. The notes for an isolated
+/// closure describe a race between the isolation of the closure and the
+/// isolation of its caller, which don't differ here. So diagnose the capture
+/// like a `sending` argument.
+static bool shouldDiagnoseAsSendingCapture(AbstractClosureExpr *closure,
+                                           SILFunction *caller,
+                                           bool sentDespiteMatchingIsolation) {
+  if (!sentDespiteMatchingIsolation)
+    return false;
+  auto closureIsolation = closure->getActorIsolation();
+  return closureIsolation.isActorIsolated() &&
+         closureIsolation == caller->getActorIsolation();
+}
+
 class UseAfterSendDiagnosticInferrer {
   Operand *sendingOp;
   UseAfterSendDiagnosticEmitter diagnosticEmitter;
@@ -2692,7 +2708,10 @@ void UseAfterSendDiagnosticInferrer::infer() {
   // If we have a partial_apply that is actor isolated, see if we found a
   // send error due to us sending a value into the partial apply.
   if (auto *ace = loc.getAsASTNode<AbstractClosureExpr>()) {
-    if (ace->getActorIsolation().isActorIsolated()) {
+    if (ace->getActorIsolation().isActorIsolated() &&
+        !shouldDiagnoseAsSendingCapture(
+            ace, sendingOp->getFunction(),
+            sendingOpToStateMap.get(sendingOp).sentDespiteMatchingIsolation)) {
       if (initForIsolatedPartialApply(sendingOp, ace)) {
         return;
       }
@@ -2881,10 +2900,12 @@ public:
 
   SILFunction *getFunction() const { return getOperand()->getFunction(); }
 
-  SILValue getNeverSentValue() const { return neverSent.dyn_cast<SILValue>(); }
+  SILValue getNeverSentValue() const {
+    return dyn_cast_if_present<SILValue>(neverSent);
+  }
 
   SILInstruction *getNeverSentActorIntroducingInst() const {
-    return neverSent.dyn_cast<SILInstruction *>();
+    return dyn_cast_if_present<SILInstruction *>(neverSent);
   }
 
   /// Return Warning iff the consuming apply's `ApplyExpr` isolation
@@ -3321,6 +3342,10 @@ class SentNeverSendableDiagnosticEmitter {
   /// note emitter so it can recover predecessor exit partitions across joins.
   RegionAnalysisFunctionInfo *info;
 
+  /// True if the value was sent despite sharing the isolation of the sending
+  /// instruction. See PartitionOp::Flag::SendDespiteMatchingIsolation.
+  bool sentDespiteMatchingIsolation;
+
   using SentNeverSendableError = PartitionOpError::SentNeverSendableError;
 
 public:
@@ -3331,7 +3356,9 @@ public:
                           valueMap.getRepresentative(error.sentElement),
                           error.isolationRegionInfo),
         sentElement(error.sentElement), partition(std::move(error.partition)),
-        info(info) {}
+        info(info),
+        sentDespiteMatchingIsolation(error.op->getOptions().contains(
+            PartitionOp::Flag::SendDespiteMatchingIsolation)) {}
 
   /// Gathers diagnostics. Returns false if we emitted a "I don't understand
   /// error". If we emit such an error, we should bail without emitting any
@@ -3347,6 +3374,18 @@ private:
       std::optional<ActorIsolation> actualCallerIsolation = {});
 
   bool initForSendingPartialApply(FullApplySite fas, Operand *pai);
+
+  /// Emits the diagnostic for sending \p op as a `sending` argument, with the
+  /// name of its value if one can be inferred, or else with \p type.
+  void emitSendingNeverSendableToSendingParam(SILLocation loc, Operand *op,
+                                              Type type) {
+    if (auto varName = inferNameHelper(op->get())) {
+      diagnosticEmitter.emitNamedSendingNeverSendableToSendingParam(loc,
+                                                                    *varName);
+      return;
+    }
+    diagnosticEmitter.emitTypedSendingNeverSendableToSendingParam(loc, type);
+  }
 
   std::optional<unsigned>
   getIsolatedValuePartialApplyIndex(PartialApplyInst *pai,
@@ -3607,21 +3646,13 @@ bool SentNeverSendableDiagnosticEmitter::emit() {
         if (initForSendingPartialApply(fas, op))
           return true;
 
-        // See if we can infer a name from the value.
-        if (auto varName = inferNameHelper(op->get())) {
-          diagnosticEmitter.emitNamedSendingNeverSendableToSendingParam(
-              loc, *varName);
-          return true;
-        }
-
         Type type = op->get()->getType().getASTType();
         if (auto *inferredArgExpr =
                 inferArgumentExprFromApplyExpr(sourceApply, fas, op)) {
           type = inferredArgExpr->findOriginalType();
         }
 
-        diagnosticEmitter.emitTypedSendingNeverSendableToSendingParam(loc,
-                                                                      type);
+        emitSendingNeverSendableToSendingParam(loc, op, type);
         return true;
       }
     }
@@ -3668,6 +3699,13 @@ bool SentNeverSendableDiagnosticEmitter::emit() {
   }
 
   if (auto *ace = loc.getAsASTNode<AbstractClosureExpr>()) {
+    if (shouldDiagnoseAsSendingCapture(ace, op->getFunction(),
+                                       sentDespiteMatchingIsolation)) {
+      emitSendingNeverSendableToSendingParam(loc, op,
+                                             op->get()->getType().getASTType());
+      return true;
+    }
+
     if (ace->getActorIsolation().isActorIsolated()) {
       if (initForIsolatedPartialApply(op, ace)) {
         return true;

@@ -19,6 +19,7 @@
 #include "RValue.h"
 #include "SILGenFunction.h"
 #include "Scope.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/PropertyWrappers.h"
@@ -279,6 +280,8 @@ emitApplyOfInitAccessor(SILGenFunction &SGF, SILLocation loc,
   SILValue accessorRef =
       SGF.emitGlobalFunctionRef(loc, SGF.getAccessorDeclRef(accessor));
   auto fnType = accessorRef->getType().castTo<SILFunctionType>();
+  SILFunctionConventions fnConv(fnType,
+                                SILAddressConventions::forFunction(SGF.F));
 
   auto emitFieldReference = [&](VarDecl *field, bool forInit = false) {
     auto fieldTy =
@@ -287,15 +290,19 @@ emitApplyOfInitAccessor(SILGenFunction &SGF, SILLocation loc,
                                          fieldTy.getAddressType());
   };
 
-  // First, let's emit all of the indirect results.
-  for (auto *property : accessor->getInitializedProperties()) {
-    arguments.push_back(emitFieldReference(property, /*forInit=*/true));
-  }
+  // Project the fields in the `initializes` list, in result order.
+  SmallVector<SILValue> initializedFieldAddrs;
+  for (auto *property : accessor->getInitializedProperties())
+    initializedFieldAddrs.push_back(
+        emitFieldReference(property, /*forInit=*/true));
+
+  // With lowered addresses, emit indirect @out results first.
+  if (fnConv.useLoweredAddresses())
+    arguments.append(initializedFieldAddrs.begin(),
+                     initializedFieldAddrs.end());
 
   // `initialValue`
   {
-    SILFunctionConventions fnConv(
-        fnType, SILAddressConventions::forFunction(SGF.F));
     auto startArgIdx = fnConv.getSILArgIndexOfFirstParam();
 
     SmallVector<ManagedValue> initialValues;
@@ -330,7 +337,33 @@ emitApplyOfInitAccessor(SILGenFunction &SGF, SILLocation loc,
     }
   }
 
-  (void)SGF.B.createApply(loc, accessorRef, subs, arguments, ApplyOptions());
+  auto *apply =
+      SGF.B.createApply(loc, accessorRef, subs, arguments, ApplyOptions());
+
+  // Under opaque values, store the directly-returned results
+  // into `initializes` fields of `self`.
+  if (!fnConv.useLoweredAddresses()) {
+    SILValue result = apply;
+    SmallVector<SILValue> results;
+    switch (initializedFieldAddrs.size()) {
+    case 0:
+      break;
+    case 1:
+      results.push_back(result);
+      break;
+    default: {
+      ASSERT(result->getType().is<TupleType>());
+      auto *dti = SGF.B.createDestructureTuple(loc, result);
+      llvm::append_range(results, dti->getAllResults());
+      break;
+    }
+    }
+    ASSERT(results.size() == initializedFieldAddrs.size());
+    for (auto [value, fieldAddr] :
+         llvm::zip_equal(results, initializedFieldAddrs))
+      SGF.B.emitStoreValueOperation(loc, value, fieldAddr,
+                                    StoreOwnershipQualifier::Init);
+  }
 }
 
 static SubstitutionMap getSubstitutionsForPropertyInitializer(
@@ -351,14 +384,6 @@ static SubstitutionMap getSubstitutionsForPropertyInitializer(
   }
 
   return SubstitutionMap();
-}
-
-/// Returns the C array projection of \p decl, or \c std::nullopt if it doesn't
-/// have any C arrays.
-static std::optional<CArrayProjection> getCArrayProjection(Decl *decl) {
-  if (auto cArrayAttr = decl->getAttrs().getAttribute<CArrayProjectionAttr>())
-    return cArrayAttr->getProjection();
-  return std::nullopt;
 }
 
 static void emitImplicitValueConstructor(SILGenFunction &SGF,
@@ -427,7 +452,7 @@ static void emitImplicitValueConstructor(SILGenFunction &SGF,
 
   auto subs = getSubstitutionsForPropertyInitializer(decl, decl);
 
-  auto ctorProjection = getCArrayProjection(ctor);
+  auto ctorProjection = getFormalCArrayProjection(ctor);
   auto convertArgumentForField = [&](VarDecl *field, SILType fieldTy,
                                      RValue &&arg) -> RValue {
     // If the stored property has an attached result builder and its
@@ -446,7 +471,7 @@ static void emitImplicitValueConstructor(SILGenFunction &SGF,
     // If the C array projection of this field does not match the projection of
     // the constructor, bitcast away the resulting type mismatch.
     if (ctorProjection &&
-          getCArrayProjection(field).value_or(*ctorProjection)
+          getFormalCArrayProjection(field).value_or(*ctorProjection)
               != ctorProjection) {
       auto argValue = std::move(arg).getAsSingleValue(SGF, Loc);
 
@@ -1849,9 +1874,15 @@ void SILGenFunction::emitInitAccessor(AccessorDecl *accessor) {
 
   auto accessorTy = F.getLoweredFunctionType();
 
-  auto createArgument = [&](VarDecl *property, SILType type,
-                            bool markUninitialized = false) {
-    auto *arg = ParamDecl::createImplicit(
+  // Gives the body a way to reach `property`: an implicit `inout` stand-in decl
+  // that `visitMemberRefExpr` finds through InitAccessorArgumentMappings.
+  //
+  // - `accesses` properties are always @inout arguments.
+  // - `initializes` properties are [out] memory that DI checks: the @out
+  //    argument with lowered addresses; under opaque values, where the result
+  //    is direct, a local that the epilog loads and returns.
+  auto bindProperty = [&](VarDecl *property, SILType type, bool initializes) {
+    auto *standIn = ParamDecl::createImplicit(
         getASTContext(), property->getBaseIdentifier(),
         property->getBaseIdentifier(), property->getInterfaceType(), accessor,
         ParamSpecifier::InOut);
@@ -1859,24 +1890,27 @@ void SILGenFunction::emitInitAccessor(AccessorDecl *accessor) {
     RegularLocation loc(property);
     loc.markAutoGenerated();
 
-    SILValue argValue = F.begin()->createFunctionArgument(type, arg);
-    if (markUninitialized) {
-      argValue = B.createMarkUninitializedOut(loc, argValue);
-    }
-    
-    VarLocs[arg] = VarLoc(argValue, SILAccessEnforcement::Static);
-    InitAccessorArgumentMappings[property] = arg;
+    SILValue storage = initializes && !useLoweredAddresses()
+                           ? emitTemporaryAllocation(loc, type)
+                           : F.begin()->createFunctionArgument(type, standIn);
+    if (initializes)
+      storage = B.createMarkUninitializedOut(loc, storage);
+
+    VarLocs[standIn] = VarLoc(storage, SILAccessEnforcement::Static);
+    InitAccessorArgumentMappings[property] = standIn;
   };
 
-  // First, emit results, this is our "initializes" properties and
-  // require DI to check that each property is fully initialized.
-  auto initializedProperties = accessor->getInitializedProperties();
-  for (unsigned i = 0, n = initializedProperties.size(); i != n; ++i) {
-    auto *property = initializedProperties[i];
-    auto propertyTy =
-        getSILTypeInContext(accessorTy->getResults()[i], accessorTy);
-    createArgument(property, propertyTy, /*markUninitialized=*/true);
-  }
+  auto bindInitializedProperties = [&] {
+    for (auto [i, property] :
+         llvm::enumerate(accessor->getInitializedProperties()))
+      bindProperty(property,
+                   getSILTypeInContext(accessorTy->getResults()[i], accessorTy),
+                   /*initializes=*/true);
+  };
+
+  // With lowered addresses, the @out results are the first SIL arguments.
+  if (useLoweredAddresses())
+    bindInitializedProperties();
 
   // Collect all of the parameters that represent properties listed by
   // "accesses" attribute. They have to be emitted in order of arguments which
@@ -1899,13 +1933,22 @@ void SILGenFunction::emitInitAccessor(AccessorDecl *accessor) {
         accessedProperties.size());
 
     for (const auto &argument : propertyArgs) {
-      createArgument(*propertyIter, getSILTypeInContext(argument, accessorTy));
+      bindProperty(*propertyIter, getSILTypeInContext(argument, accessorTy),
+                   /*initializes*/ false);
       ++propertyIter;
     }
   }
 
   // Emit `self` argument.
   emitConstructorMetatypeArg(*this, accessor);
+
+  // With opaque values, the results are direct so 'initializes' properties
+  // use locals instead.
+  // - Must be after prolog to avoid having debug info stripped.
+  // - Must be before prepareEpilog, so their deallocations are below ReturnDest
+  //   and they run in the epolog.
+  if (!useLoweredAddresses())
+    bindInitializedProperties();
 
   prepareEpilog(accessor,
                 accessor->getResultInterfaceType(),
@@ -1917,7 +1960,40 @@ void SILGenFunction::emitInitAccessor(AccessorDecl *accessor) {
   // Emit the actual function body as usual
   emitStmt(accessor->getTypecheckedBody());
 
-  emitEpilog(accessor);
+  if (useLoweredAddresses())
+    emitEpilog(accessor);
+  else {
+    // Guarantee that the epilog block has a predecessor
+    if (B.hasValidInsertionPoint())
+      Cleanups.emitBranchAndCleanups(ReturnDest,
+                                     ImplicitReturnLocation(accessor));
+
+    // Build the direct return value
+    SILValue result;
+    {
+      SILGenSavedInsertionPoint savedIP(*this, ReturnDest.getBlock());
+      assert(B.getInsertionBB()->empty() && "Epilog already set up?");
+      SmallVector<SILValue> results;
+      for (auto *property : accessor->getInitializedProperties()) {
+        auto propertyValueAddr =
+            VarLocs[InitAccessorArgumentMappings.lookup(property)].value;
+        auto propertyValue = B.emitLoadValueOperation(
+            loc, propertyValueAddr, LoadOwnershipQualifier::Take);
+        results.push_back(propertyValue);
+      }
+
+      if (results.empty())
+        result = emitEmptyTuple(loc);
+      else if (results.size() == 1)
+        result = results[0];
+      else
+        result = B.createTuple(loc, results);
+    }
+
+    SILLocation returnLoc = emitEpilog(accessor, /*UsesCustomEpilog=*/true);
+    if (B.hasValidInsertionPoint())
+      B.createReturn(returnLoc, result);
+  }
 
   finalizeEmission();
 }

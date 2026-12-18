@@ -62,13 +62,13 @@ Solution::getTargetFor(SyntacticElementTargetKey key) const {
 static bool isViableElement(ASTNode element,
                             bool isForSingleValueStmtCompletion,
                             ConstraintSystem &cs) {
-  if (auto *decl = element.dyn_cast<Decl *>()) {
+  if (auto *decl = dyn_cast_if_present<Decl *>(element)) {
     // - Ignore variable declarations, they are handled by pattern bindings;
     if (isa<VarDecl>(decl))
       return false;
   }
 
-  if (auto *stmt = element.dyn_cast<Stmt *>()) {
+  if (auto *stmt = dyn_cast_if_present<Stmt *>(element)) {
     if (auto *braceStmt = dyn_cast<BraceStmt>(stmt)) {
       // Empty brace statements are not viable because they do not require
       // inference.
@@ -213,6 +213,10 @@ struct SyntacticElementContext : public SyntacticElementContextBase {
   /// A join that should be applied to the elements of a SingleValueStmtExpr.
   NullablePtr<TypeJoinExpr> ElementJoin;
 
+  /// Returns this context as a `PointerUnion`, for use with the LLVM casting
+  /// functions, which are not specialized for derived types.
+  const Base &getBase() const { return *this; }
+
   static SyntacticElementContext forTapExpr(TapExpr *tap) { return {tap}; }
 
   static SyntacticElementContext forFunctionRef(AnyFunctionRef ref) {
@@ -248,17 +252,18 @@ struct SyntacticElementContext : public SyntacticElementContextBase {
   }
 
   DeclContext *getAsDeclContext() const {
-    if (auto *fn = this->dyn_cast<AbstractFunctionDecl *>()) {
+    if (auto *fn = llvm::dyn_cast<AbstractFunctionDecl *>(getBase())) {
       return fn;
-    } else if (auto *closure = this->dyn_cast<AbstractClosureExpr *>()) {
+    } else if (auto *closure =
+                   llvm::dyn_cast<AbstractClosureExpr *>(getBase())) {
       return closure;
-    } else if (auto *SVE = dyn_cast<SingleValueStmtExpr *>()) {
+    } else if (auto *SVE = llvm::dyn_cast<SingleValueStmtExpr *>(getBase())) {
       return SVE->getDeclContext();
-    } else if (auto *EP = dyn_cast<ExprPattern *>()) {
+    } else if (auto *EP = llvm::dyn_cast<ExprPattern *>(getBase())) {
       return EP->getDeclContext();
-    } else if (auto *tap = this->dyn_cast<TapExpr *>()) {
+    } else if (auto *tap = llvm::dyn_cast<TapExpr *>(getBase())) {
       return tap->getVar()->getDeclContext();
-    } else if (auto *CLE = this->dyn_cast<CaptureListExpr *>()) {
+    } else if (auto *CLE = llvm::dyn_cast<CaptureListExpr *>(getBase())) {
       // The capture list is part of the closure's parent context.
       return CLE->getClosureBody()->getParent();
     } else {
@@ -268,25 +273,26 @@ struct SyntacticElementContext : public SyntacticElementContextBase {
 
   NullablePtr<ClosureExpr> getAsClosureExpr() const {
     return dyn_cast_or_null<ClosureExpr>(
-        this->dyn_cast<AbstractClosureExpr *>());
+        llvm::dyn_cast<AbstractClosureExpr *>(getBase()));
   }
 
   NullablePtr<AbstractClosureExpr> getAsAbstractClosureExpr() const {
-    return this->dyn_cast<AbstractClosureExpr *>();
+    return llvm::dyn_cast<AbstractClosureExpr *>(getBase());
   }
 
   NullablePtr<AbstractFunctionDecl> getAsAbstractFunctionDecl() const {
-    return this->dyn_cast<AbstractFunctionDecl *>();
+    return llvm::dyn_cast<AbstractFunctionDecl *>(getBase());
   }
 
   NullablePtr<SingleValueStmtExpr> getAsSingleValueStmtExpr() const {
-    return this->dyn_cast<SingleValueStmtExpr *>();
+    return llvm::dyn_cast<SingleValueStmtExpr *>(getBase());
   }
 
   std::optional<AnyFunctionRef> getAsAnyFunctionRef() const {
-    if (auto *fn = this->dyn_cast<AbstractFunctionDecl *>()) {
+    if (auto *fn = llvm::dyn_cast<AbstractFunctionDecl *>(getBase())) {
       return {fn};
-    } else if (auto *closure = this->dyn_cast<AbstractClosureExpr *>()) {
+    } else if (auto *closure =
+                   llvm::dyn_cast<AbstractClosureExpr *>(getBase())) {
       return {closure};
     } else {
       return std::nullopt;
@@ -294,13 +300,14 @@ struct SyntacticElementContext : public SyntacticElementContextBase {
   }
 
   Stmt *getStmt() const {
-    if (auto *fn = this->dyn_cast<AbstractFunctionDecl *>()) {
+    if (auto *fn = llvm::dyn_cast<AbstractFunctionDecl *>(getBase())) {
       return fn->getBody();
-    } else if (auto *closure = this->dyn_cast<AbstractClosureExpr *>()) {
+    } else if (auto *closure =
+                   llvm::dyn_cast<AbstractClosureExpr *>(getBase())) {
       return closure->getBody();
-    } else if (auto *SVE = dyn_cast<SingleValueStmtExpr *>()) {
+    } else if (auto *SVE = llvm::dyn_cast<SingleValueStmtExpr *>(getBase())) {
       return SVE->getStmt();
-    } else if (auto *tap = this->dyn_cast<TapExpr *>()) {
+    } else if (auto *tap = llvm::dyn_cast<TapExpr *>(getBase())) {
       return tap->getBody();
     } else {
       llvm_unreachable("unsupported kind");
@@ -415,7 +422,7 @@ public:
       return;
     }
 
-    if (auto *stmt = parentElement->getElement().dyn_cast<Stmt *>()) {
+    if (auto *stmt = dyn_cast<Stmt *>(parentElement->getElement())) {
       if (isa<ForEachStmt>(stmt)) {
         visitForEachPattern(pattern, cast<ForEachStmt>(stmt));
         return;
@@ -773,7 +780,7 @@ private:
       errorType = cs.getExplicitCaughtErrorType(catchNode);
 
       if (!errorType) {
-        if (auto *closure = catchNode.dyn_cast<ClosureExpr *>()) {
+        if (auto *closure = dyn_cast<ClosureExpr *>(catchNode)) {
           auto *closureTy =
               cs.simplifyType(cs.getType(closure))->castTo<FunctionType>();
           errorType = closureTy->getEffectiveThrownErrorTypeOrNever();
@@ -904,7 +911,7 @@ private:
         auto *switchStmt = cast<SwitchStmt>(cast<Stmt *>(parent));
         contextualTy = cs.getType(switchStmt->getSubjectExpr());
       } else if (auto doCatch =
-                     dyn_cast_or_null<DoCatchStmt>(parent.dyn_cast<Stmt *>())) {
+                     dyn_cast_or_null<DoCatchStmt>(dyn_cast<Stmt *>(parent))) {
         contextualTy = cs.getCaughtErrorType(doCatch);
 
         // A non-exhaustive do..catch statement is a potential throw site.
@@ -962,13 +969,13 @@ private:
       }
 
       for (auto node : braceStmt->getElements()) {
-        if (auto expr = node.dyn_cast<Expr *>()) {
+        if (auto expr = dyn_cast<Expr *>(node)) {
           auto generatedExpr =
               cs.generateConstraints(expr, context.getAsDeclContext());
           if (!generatedExpr) {
             hadError = true;
           }
-        } else if (auto stmt = node.dyn_cast<Stmt *>()) {
+        } else if (auto stmt = dyn_cast<Stmt *>(node)) {
           visit(stmt);
         } else {
           visitDecl(cast<Decl *>(node));
@@ -1049,7 +1056,7 @@ private:
         }
       }
 
-      if (auto *decl = element.dyn_cast<Decl *>()) {
+      if (auto *decl = dyn_cast<Decl *>(element)) {
         if (auto *PDB = dyn_cast<PatternBindingDecl>(decl)) {
           visitPatternBinding(PDB, elements);
           continue;
@@ -1474,7 +1481,7 @@ bool isConditionOfStmt(ConstraintLocatorBuilder locator) {
     return false;
 
   if (auto closureElt = path.back().getAs<LocatorPathElt::SyntacticElement>())
-    return closureElt->getElement().dyn_cast<Stmt *>();
+    return dyn_cast<Stmt *>(closureElt->getElement());
 
   return false;
 }
@@ -1517,7 +1524,7 @@ ConstraintSystem::simplifySyntacticElementConstraint(
   SyntacticElementConstraintGenerator generator(*this, *context,
                                                 getConstraintLocator(locator));
 
-  if (auto *expr = element.dyn_cast<Expr *>()) {
+  if (auto *expr = dyn_cast<Expr *>(element)) {
     SyntacticElementTarget target(expr, context->getAsDeclContext(),
                                   contextInfo);
 
@@ -1533,14 +1540,14 @@ ConstraintSystem::simplifySyntacticElementConstraint(
 
     setTargetFor(expr, target);
     return SolutionKind::Solved;
-  } else if (auto *stmt = element.dyn_cast<Stmt *>()) {
+  } else if (auto *stmt = dyn_cast<Stmt *>(element)) {
     generator.visit(stmt);
-  } else if (auto *cond = element.dyn_cast<StmtConditionElement *>()) {
+  } else if (auto *cond = dyn_cast<StmtConditionElement *>(element)) {
     if (generateConstraints({*cond}, context->getAsDeclContext()))
       return SolutionKind::Error;
-  } else if (auto *pattern = element.dyn_cast<Pattern *>()) {
+  } else if (auto *pattern = dyn_cast<Pattern *>(element)) {
     generator.visitPattern(pattern, contextInfo);
-  } else if (auto *caseItem = element.dyn_cast<CaseLabelItem *>()) {
+  } else if (auto *caseItem = dyn_cast<CaseLabelItem *>(element)) {
     generator.visitCaseItem(caseItem, contextInfo);
   } else {
     generator.visit(cast<Decl *>(element));
@@ -1880,7 +1887,7 @@ private:
 
   virtual ASTNode visitBraceElement(ASTNode node) {
     auto &cs = solution.getConstraintSystem();
-    if (auto *expr = node.dyn_cast<Expr *>()) {
+    if (auto *expr = dyn_cast<Expr *>(node)) {
       // Rewrite the expression.
       auto target = *cs.getTargetFor(expr);
       if (auto rewrittenTarget = rewriter.rewriteTarget(target)) {
@@ -1889,7 +1896,7 @@ private:
       } else {
         hadError = true;
       }
-    } else if (auto stmt = node.dyn_cast<Stmt *>()) {
+    } else if (auto stmt = dyn_cast<Stmt *>(node)) {
       node = visit(stmt);
     } else {
       visitDecl(cast<Decl *>(node));
@@ -1902,7 +1909,7 @@ private:
 
     // Diagnose defer statement being last one in block.
     if (!braceStmt->empty()) {
-      if (auto stmt = braceStmt->getLastElement().dyn_cast<Stmt *>()) {
+      if (auto stmt = dyn_cast<Stmt *>(braceStmt->getLastElement())) {
         if (auto deferStmt = dyn_cast<DeferStmt>(stmt)) {
           auto &diags = cs.getASTContext().Diags;
           diags
