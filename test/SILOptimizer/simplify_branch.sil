@@ -25,6 +25,15 @@ struct Mixed {
   var c: C
 }
 
+enum IntOrRef {
+  case i(Builtin.Int64)
+  case c(C)
+}
+
+sil @useC : $@convention(thin) (@guaranteed C) -> ()
+sil @barrier : $@convention(thin) () -> ()
+sil @use_int : $@convention(thin) (Builtin.Int64) -> ()
+
 // CHECK-LABEL: sil @merge_blocks_same_location1
 // CHECK:         %0 = integer_literal $Builtin.Int64, 0
 // CHECK:         fix_lifetime %0 : $Builtin.Int64
@@ -135,6 +144,519 @@ bb2:
 
 bb3(%3 : $Builtin.Int64):
   return %3 : $Builtin.Int64
+}
+
+// Phis in a loop which only pass around the same value are replaced by that value.
+// None of the phis can be replaced by just looking at its own incoming values.
+// CHECK-LABEL: sil [ossa] @replace_phi_cycle_with_incoming
+// CHECK:       bb1:
+// CHECK:         function_ref @use_int
+// CHECK-NEXT:    apply %{{[0-9]+}}(%0)
+// CHECK-NEXT:    apply %{{[0-9]+}}(%0)
+// CHECK:         return %0
+// CHECK:       } // end sil function 'replace_phi_cycle_with_incoming'
+sil [ossa] @replace_phi_cycle_with_incoming : $@convention(thin) (Builtin.Int64) -> Builtin.Int64 {
+bb0(%0 : $Builtin.Int64):
+  br bb1(%0 : $Builtin.Int64, %0 : $Builtin.Int64)
+
+bb1(%2 : $Builtin.Int64, %3 : $Builtin.Int64):
+  %4 = function_ref @use_int : $@convention(thin) (Builtin.Int64) -> ()
+  %5 = apply %4(%2) : $@convention(thin) (Builtin.Int64) -> ()
+  %6 = apply %4(%3) : $@convention(thin) (Builtin.Int64) -> ()
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb4(%2 : $Builtin.Int64)
+
+bb3:
+  br bb4(%3 : $Builtin.Int64)
+
+bb4(%10 : $Builtin.Int64):
+  cond_br undef, bb5, bb6
+
+bb5:
+  br bb1(%10 : $Builtin.Int64, %10 : $Builtin.Int64)
+
+bb6:
+  return %10 : $Builtin.Int64
+}
+
+// A phi cycle with two different incoming values must not be replaced.
+// CHECK-LABEL: sil [ossa] @dont_replace_phi_cycle_with_different_incoming
+// CHECK:       bb1([[P1:%[0-9]+]] : $Builtin.Int64, [[P2:%[0-9]+]] : $Builtin.Int64):
+// CHECK:         apply %{{[0-9]+}}([[P1]])
+// CHECK:         apply %{{[0-9]+}}([[P2]])
+// CHECK:       } // end sil function 'dont_replace_phi_cycle_with_different_incoming'
+sil [ossa] @dont_replace_phi_cycle_with_different_incoming : $@convention(thin) (Builtin.Int64, Builtin.Int64) -> Builtin.Int64 {
+bb0(%0 : $Builtin.Int64, %1 : $Builtin.Int64):
+  br bb1(%0 : $Builtin.Int64, %1 : $Builtin.Int64)
+
+bb1(%2 : $Builtin.Int64, %3 : $Builtin.Int64):
+  %4 = function_ref @use_int : $@convention(thin) (Builtin.Int64) -> ()
+  %5 = apply %4(%2) : $@convention(thin) (Builtin.Int64) -> ()
+  %6 = apply %4(%3) : $@convention(thin) (Builtin.Int64) -> ()
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb4(%2 : $Builtin.Int64)
+
+bb3:
+  br bb4(%3 : $Builtin.Int64)
+
+bb4(%10 : $Builtin.Int64):
+  cond_br undef, bb5, bb6
+
+bb5:
+  br bb1(%10 : $Builtin.Int64, %10 : $Builtin.Int64)
+
+bb6:
+  return %10 : $Builtin.Int64
+}
+
+// The phi web of this cycle consists of 32 phis, which is still within the phi budget.
+// CHECK-LABEL: sil [ossa] @replace_phi_cycle_at_budget_limit :
+// CHECK:       bb1:
+// CHECK:         return %0
+// CHECK:       } // end sil function 'replace_phi_cycle_at_budget_limit'
+sil [ossa] @replace_phi_cycle_at_budget_limit : $@convention(thin) (Builtin.Int64) -> Builtin.Int64 {
+bb0(%0 : $Builtin.Int64):
+  br bb1(%0 : $Builtin.Int64, %0 : $Builtin.Int64)
+
+bb1(%1 : $Builtin.Int64, %2 : $Builtin.Int64):
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb4(%1 : $Builtin.Int64, %2 : $Builtin.Int64)
+
+bb3:
+  br bb4(%2 : $Builtin.Int64, %1 : $Builtin.Int64)
+
+bb4(%3 : $Builtin.Int64, %4 : $Builtin.Int64):
+  cond_br undef, bb5, bb6
+
+bb5:
+  br bb7(%3 : $Builtin.Int64, %4 : $Builtin.Int64)
+
+bb6:
+  br bb7(%4 : $Builtin.Int64, %3 : $Builtin.Int64)
+
+bb7(%5 : $Builtin.Int64, %6 : $Builtin.Int64):
+  cond_br undef, bb8, bb9
+
+bb8:
+  br bb10(%5 : $Builtin.Int64, %6 : $Builtin.Int64)
+
+bb9:
+  br bb10(%6 : $Builtin.Int64, %5 : $Builtin.Int64)
+
+bb10(%7 : $Builtin.Int64, %8 : $Builtin.Int64):
+  cond_br undef, bb11, bb12
+
+bb11:
+  br bb13(%7 : $Builtin.Int64, %8 : $Builtin.Int64)
+
+bb12:
+  br bb13(%8 : $Builtin.Int64, %7 : $Builtin.Int64)
+
+bb13(%9 : $Builtin.Int64, %10 : $Builtin.Int64):
+  cond_br undef, bb14, bb15
+
+bb14:
+  br bb16(%9 : $Builtin.Int64, %10 : $Builtin.Int64)
+
+bb15:
+  br bb16(%10 : $Builtin.Int64, %9 : $Builtin.Int64)
+
+bb16(%11 : $Builtin.Int64, %12 : $Builtin.Int64):
+  cond_br undef, bb17, bb18
+
+bb17:
+  br bb19(%11 : $Builtin.Int64, %12 : $Builtin.Int64)
+
+bb18:
+  br bb19(%12 : $Builtin.Int64, %11 : $Builtin.Int64)
+
+bb19(%13 : $Builtin.Int64, %14 : $Builtin.Int64):
+  cond_br undef, bb20, bb21
+
+bb20:
+  br bb22(%13 : $Builtin.Int64, %14 : $Builtin.Int64)
+
+bb21:
+  br bb22(%14 : $Builtin.Int64, %13 : $Builtin.Int64)
+
+bb22(%15 : $Builtin.Int64, %16 : $Builtin.Int64):
+  cond_br undef, bb23, bb24
+
+bb23:
+  br bb25(%15 : $Builtin.Int64, %16 : $Builtin.Int64)
+
+bb24:
+  br bb25(%16 : $Builtin.Int64, %15 : $Builtin.Int64)
+
+bb25(%17 : $Builtin.Int64, %18 : $Builtin.Int64):
+  cond_br undef, bb26, bb27
+
+bb26:
+  br bb28(%17 : $Builtin.Int64, %18 : $Builtin.Int64)
+
+bb27:
+  br bb28(%18 : $Builtin.Int64, %17 : $Builtin.Int64)
+
+bb28(%19 : $Builtin.Int64, %20 : $Builtin.Int64):
+  cond_br undef, bb29, bb30
+
+bb29:
+  br bb31(%19 : $Builtin.Int64, %20 : $Builtin.Int64)
+
+bb30:
+  br bb31(%20 : $Builtin.Int64, %19 : $Builtin.Int64)
+
+bb31(%21 : $Builtin.Int64, %22 : $Builtin.Int64):
+  cond_br undef, bb32, bb33
+
+bb32:
+  br bb34(%21 : $Builtin.Int64, %22 : $Builtin.Int64)
+
+bb33:
+  br bb34(%22 : $Builtin.Int64, %21 : $Builtin.Int64)
+
+bb34(%23 : $Builtin.Int64, %24 : $Builtin.Int64):
+  cond_br undef, bb35, bb36
+
+bb35:
+  br bb37(%23 : $Builtin.Int64, %24 : $Builtin.Int64)
+
+bb36:
+  br bb37(%24 : $Builtin.Int64, %23 : $Builtin.Int64)
+
+bb37(%25 : $Builtin.Int64, %26 : $Builtin.Int64):
+  cond_br undef, bb38, bb39
+
+bb38:
+  br bb40(%25 : $Builtin.Int64, %26 : $Builtin.Int64)
+
+bb39:
+  br bb40(%26 : $Builtin.Int64, %25 : $Builtin.Int64)
+
+bb40(%27 : $Builtin.Int64, %28 : $Builtin.Int64):
+  cond_br undef, bb41, bb42
+
+bb41:
+  br bb43(%27 : $Builtin.Int64, %28 : $Builtin.Int64)
+
+bb42:
+  br bb43(%28 : $Builtin.Int64, %27 : $Builtin.Int64)
+
+bb43(%29 : $Builtin.Int64, %30 : $Builtin.Int64):
+  cond_br undef, bb44, bb45
+
+bb44:
+  br bb46(%29 : $Builtin.Int64, %30 : $Builtin.Int64)
+
+bb45:
+  br bb46(%30 : $Builtin.Int64, %29 : $Builtin.Int64)
+
+bb46(%31 : $Builtin.Int64, %32 : $Builtin.Int64):
+  cond_br undef, bb47, bb48
+
+bb47:
+  br bb1(%31 : $Builtin.Int64, %32 : $Builtin.Int64)
+
+bb48:
+  return %31 : $Builtin.Int64
+}
+
+// The phi web of this cycle consists of 33 phis, which exceeds the phi budget.
+// CHECK-LABEL: sil [ossa] @dont_replace_phi_cycle_exceeding_budget :
+// CHECK:       bb1(%{{[0-9]+}} : $Builtin.Int64, %{{[0-9]+}} : $Builtin.Int64):
+// CHECK:       bb49([[C:%[0-9]+]] : $Builtin.Int64):
+// CHECK:         return [[C]]
+// CHECK:       } // end sil function 'dont_replace_phi_cycle_exceeding_budget'
+sil [ossa] @dont_replace_phi_cycle_exceeding_budget : $@convention(thin) (Builtin.Int64) -> Builtin.Int64 {
+bb0(%0 : $Builtin.Int64):
+  br bb1(%0 : $Builtin.Int64, %0 : $Builtin.Int64)
+
+bb1(%1 : $Builtin.Int64, %2 : $Builtin.Int64):
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb4(%1 : $Builtin.Int64, %2 : $Builtin.Int64)
+
+bb3:
+  br bb4(%2 : $Builtin.Int64, %1 : $Builtin.Int64)
+
+bb4(%3 : $Builtin.Int64, %4 : $Builtin.Int64):
+  cond_br undef, bb5, bb6
+
+bb5:
+  br bb7(%3 : $Builtin.Int64, %4 : $Builtin.Int64)
+
+bb6:
+  br bb7(%4 : $Builtin.Int64, %3 : $Builtin.Int64)
+
+bb7(%5 : $Builtin.Int64, %6 : $Builtin.Int64):
+  cond_br undef, bb8, bb9
+
+bb8:
+  br bb10(%5 : $Builtin.Int64, %6 : $Builtin.Int64)
+
+bb9:
+  br bb10(%6 : $Builtin.Int64, %5 : $Builtin.Int64)
+
+bb10(%7 : $Builtin.Int64, %8 : $Builtin.Int64):
+  cond_br undef, bb11, bb12
+
+bb11:
+  br bb13(%7 : $Builtin.Int64, %8 : $Builtin.Int64)
+
+bb12:
+  br bb13(%8 : $Builtin.Int64, %7 : $Builtin.Int64)
+
+bb13(%9 : $Builtin.Int64, %10 : $Builtin.Int64):
+  cond_br undef, bb14, bb15
+
+bb14:
+  br bb16(%9 : $Builtin.Int64, %10 : $Builtin.Int64)
+
+bb15:
+  br bb16(%10 : $Builtin.Int64, %9 : $Builtin.Int64)
+
+bb16(%11 : $Builtin.Int64, %12 : $Builtin.Int64):
+  cond_br undef, bb17, bb18
+
+bb17:
+  br bb19(%11 : $Builtin.Int64, %12 : $Builtin.Int64)
+
+bb18:
+  br bb19(%12 : $Builtin.Int64, %11 : $Builtin.Int64)
+
+bb19(%13 : $Builtin.Int64, %14 : $Builtin.Int64):
+  cond_br undef, bb20, bb21
+
+bb20:
+  br bb22(%13 : $Builtin.Int64, %14 : $Builtin.Int64)
+
+bb21:
+  br bb22(%14 : $Builtin.Int64, %13 : $Builtin.Int64)
+
+bb22(%15 : $Builtin.Int64, %16 : $Builtin.Int64):
+  cond_br undef, bb23, bb24
+
+bb23:
+  br bb25(%15 : $Builtin.Int64, %16 : $Builtin.Int64)
+
+bb24:
+  br bb25(%16 : $Builtin.Int64, %15 : $Builtin.Int64)
+
+bb25(%17 : $Builtin.Int64, %18 : $Builtin.Int64):
+  cond_br undef, bb26, bb27
+
+bb26:
+  br bb28(%17 : $Builtin.Int64, %18 : $Builtin.Int64)
+
+bb27:
+  br bb28(%18 : $Builtin.Int64, %17 : $Builtin.Int64)
+
+bb28(%19 : $Builtin.Int64, %20 : $Builtin.Int64):
+  cond_br undef, bb29, bb30
+
+bb29:
+  br bb31(%19 : $Builtin.Int64, %20 : $Builtin.Int64)
+
+bb30:
+  br bb31(%20 : $Builtin.Int64, %19 : $Builtin.Int64)
+
+bb31(%21 : $Builtin.Int64, %22 : $Builtin.Int64):
+  cond_br undef, bb32, bb33
+
+bb32:
+  br bb34(%21 : $Builtin.Int64, %22 : $Builtin.Int64)
+
+bb33:
+  br bb34(%22 : $Builtin.Int64, %21 : $Builtin.Int64)
+
+bb34(%23 : $Builtin.Int64, %24 : $Builtin.Int64):
+  cond_br undef, bb35, bb36
+
+bb35:
+  br bb37(%23 : $Builtin.Int64, %24 : $Builtin.Int64)
+
+bb36:
+  br bb37(%24 : $Builtin.Int64, %23 : $Builtin.Int64)
+
+bb37(%25 : $Builtin.Int64, %26 : $Builtin.Int64):
+  cond_br undef, bb38, bb39
+
+bb38:
+  br bb40(%25 : $Builtin.Int64, %26 : $Builtin.Int64)
+
+bb39:
+  br bb40(%26 : $Builtin.Int64, %25 : $Builtin.Int64)
+
+bb40(%27 : $Builtin.Int64, %28 : $Builtin.Int64):
+  cond_br undef, bb41, bb42
+
+bb41:
+  br bb43(%27 : $Builtin.Int64, %28 : $Builtin.Int64)
+
+bb42:
+  br bb43(%28 : $Builtin.Int64, %27 : $Builtin.Int64)
+
+bb43(%29 : $Builtin.Int64, %30 : $Builtin.Int64):
+  cond_br undef, bb44, bb45
+
+bb44:
+  br bb46(%29 : $Builtin.Int64, %30 : $Builtin.Int64)
+
+bb45:
+  br bb46(%30 : $Builtin.Int64, %29 : $Builtin.Int64)
+
+bb46(%31 : $Builtin.Int64, %32 : $Builtin.Int64):
+  cond_br undef, bb47, bb48
+
+bb47:
+  br bb49(%31 : $Builtin.Int64)
+
+bb48:
+  br bb49(%32 : $Builtin.Int64)
+
+bb49(%33 : $Builtin.Int64):
+  cond_br undef, bb50, bb51
+
+bb50:
+  br bb1(%33 : $Builtin.Int64, %33 : $Builtin.Int64)
+
+bb51:
+  return %33 : $Builtin.Int64
+}
+
+// Owned phi cycles are not replaced, because this would require copying the incoming value.
+// CHECK-LABEL: sil [ossa] @dont_replace_owned_phi_cycle
+// CHECK:       bb1(%{{[0-9]+}} : @owned $C):
+// CHECK:       bb4(%{{[0-9]+}} : @owned $C):
+// CHECK:       bb6(%{{[0-9]+}} : @owned $C):
+// CHECK:       } // end sil function 'dont_replace_owned_phi_cycle'
+sil [ossa] @dont_replace_owned_phi_cycle : $@convention(thin) (@owned C) -> @owned C {
+bb0(%0 : @owned $C):
+  br bb1(%0 : $C)
+
+bb1(%2 : @owned $C):
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb4(%2 : $C)
+
+bb3:
+  br bb6(%2 : $C)
+
+bb4(%6 : @owned $C):
+  cond_br undef, bb5, bb7
+
+bb5:
+  br bb1(%6 : $C)
+
+bb6(%9 : @owned $C):
+  br bb4(%9 : $C)
+
+bb7:
+  cond_br undef, bb8, bb9
+
+bb8:
+  br bb6(%6 : $C)
+
+bb9:
+  return %6 : $C
+}
+
+// Reborrow phi cycles are not replaced.
+// CHECK-LABEL: sil [ossa] @dont_replace_reborrow_phi_cycle
+// CHECK:       bb1(%{{[0-9]+}} : @reborrow $C):
+// CHECK:       bb4(%{{[0-9]+}} : @reborrow $C):
+// CHECK:       bb6(%{{[0-9]+}} : @reborrow $C):
+// CHECK:       } // end sil function 'dont_replace_reborrow_phi_cycle'
+sil [ossa] @dont_replace_reborrow_phi_cycle : $@convention(thin) (@owned C) -> () {
+bb0(%0 : @owned $C):
+  %1 = begin_borrow %0 : $C
+  br bb1(%1 : $C)
+
+bb1(%2 : @reborrow $C):
+  %3 = borrowed %2 : $C from (%0 : $C)
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb4(%3 : $C)
+
+bb3:
+  br bb6(%3 : $C)
+
+bb4(%6 : @reborrow $C):
+  %7 = borrowed %6 : $C from (%0 : $C)
+  cond_br undef, bb5, bb7
+
+bb5:
+  br bb1(%7 : $C)
+
+bb6(%9 : @reborrow $C):
+  %10 = borrowed %9 : $C from (%0 : $C)
+  br bb4(%10 : $C)
+
+bb7:
+  cond_br undef, bb8, bb9
+
+bb8:
+  br bb6(%7 : $C)
+
+bb9:
+  fix_lifetime %7 : $C
+  end_borrow %7 : $C
+  destroy_value %0 : $C
+  %r = tuple ()
+  return %r : $()
+}
+
+// Guaranteed phi cycles are not replaced.
+// CHECK-LABEL: sil [ossa] @dont_replace_guaranteed_phi_cycle
+// CHECK:       bb1(%{{[0-9]+}} : @guaranteed $C):
+// CHECK:       bb4(%{{[0-9]+}} : @guaranteed $C):
+// CHECK:       bb6(%{{[0-9]+}} : @guaranteed $C):
+// CHECK:       } // end sil function 'dont_replace_guaranteed_phi_cycle'
+sil [ossa] @dont_replace_guaranteed_phi_cycle : $@convention(thin) (@guaranteed S) -> () {
+bb0(%0 : @guaranteed $S):
+  %1 = struct_extract %0 : $S, #S.c
+  br bb1(%1 : $C)
+
+bb1(%2 : @guaranteed $C):
+  %3 = borrowed %2 : $C from (%0 : $S)
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb4(%3 : $C)
+
+bb3:
+  br bb6(%3 : $C)
+
+bb4(%6 : @guaranteed $C):
+  %7 = borrowed %6 : $C from (%0 : $S)
+  cond_br undef, bb5, bb7
+
+bb5:
+  br bb1(%7 : $C)
+
+bb6(%9 : @guaranteed $C):
+  %10 = borrowed %9 : $C from (%0 : $S)
+  br bb4(%10 : $C)
+
+bb7:
+  cond_br undef, bb8, bb9
+
+bb8:
+  br bb6(%7 : $C)
+
+bb9:
+  fix_lifetime %7 : $C
+  %r = tuple ()
+  return %r : $()
 }
 
 // A re-borrow phi whose incoming operands are all `begin_borrow`s of the same value
@@ -295,8 +817,8 @@ bb3(%4 : $TwoInts):
 // CHECK:       bb3({{%.*}} : @owned $S):
 // CHECK-NEXT:    fix_lifetime
 // CHECK:       } // end sil function 'dont_unwrap_with_other_use'
-sil [ossa] @dont_unwrap_with_other_use : $@convention(thin) (@guaranteed C, @guaranteed C) -> @owned C {
-bb0(%0 : @guaranteed $C, %1 : @guaranteed $C):
+sil [ossa] @dont_unwrap_with_other_use : $@convention(thin) (@guaranteed C, @guaranteed S) -> @owned C {
+bb0(%0 : @guaranteed $C, %1 : @guaranteed $S):
   cond_br undef, bb1, bb2
 
 bb1:
@@ -305,8 +827,7 @@ bb1:
   br bb3(%3 : $S)
 
 bb2:
-  %4 = copy_value %1 : $C
-  %5 = struct $S (%4 : $C)
+  %5 = copy_value %1 : $S
   br bb3(%5 : $S)
 
 bb3(%6 : @owned $S):
@@ -315,12 +836,22 @@ bb3(%6 : @owned $S):
   return %7 : $C
 }
 
-// A `destructure` of which more than one result is used cannot be hoisted.
-// CHECK-LABEL: sil [ossa] @dont_unwrap_multiple_used_destructure_results
-// CHECK:       bb3({{%.*}} : @owned $TwoRefs):
-// CHECK-NEXT:    ({{.*}}) = destructure_struct
-// CHECK:       } // end sil function 'dont_unwrap_multiple_used_destructure_results'
-sil [ossa] @dont_unwrap_multiple_used_destructure_results : $@convention(thin) (@owned C, @owned C) -> () {
+// A `destructure` of which more than one result is used is not an "unwrap". Instead the phi is
+// split into one phi per element - see `Phi.splitAggregate`.
+// CHECK-LABEL: sil [ossa] @split_multiple_used_destructure_results
+// CHECK:       bb1:
+// CHECK-NEXT:    [[S1:%.*]] = struct $TwoRefs (%0 : $C, %1 : $C)
+// CHECK-NEXT:    ([[A1:%.*]], [[B1:%.*]]) = destructure_struct [[S1]]
+// CHECK-NEXT:    br bb3([[A1]] : $C, [[B1]] : $C)
+// CHECK:       bb2:
+// CHECK-NEXT:    [[S2:%.*]] = struct $TwoRefs (%1 : $C, %0 : $C)
+// CHECK-NEXT:    ([[A2:%.*]], [[B2:%.*]]) = destructure_struct [[S2]]
+// CHECK-NEXT:    br bb3([[A2]] : $C, [[B2]] : $C)
+// CHECK:       bb3([[A:%.*]] : @owned $C, [[B:%.*]] : @owned $C):
+// CHECK-NEXT:    destroy_value [[A]] : $C
+// CHECK-NEXT:    destroy_value [[B]] : $C
+// CHECK:       } // end sil function 'split_multiple_used_destructure_results'
+sil [ossa] @split_multiple_used_destructure_results : $@convention(thin) (@owned C, @owned C) -> () {
 bb0(%0 : @owned $C, %1 : @owned $C):
   cond_br undef, bb1, bb2
 
@@ -422,4 +953,402 @@ bb3(%4 : @guaranteed $Mixed):
   %8 = struct_extract %5 : $Mixed, #Mixed.x
   %9 = builtin "add_Int64"(%7 : $Builtin.Int64, %8 : $Builtin.Int64) : $Builtin.Int64
   return %9 : $Builtin.Int64
+}
+
+// The phi is consumed by a `destroy_value` and only field `a` is extracted in a borrow scope.
+// Hoisting the "unwrap" as `destructure_struct` would leak field `b` in the predecessors.
+// CHECK-LABEL: sil [ossa] @dont_unwrap_destroyed_phi_with_non_trivial_other_element
+// CHECK:       bb3({{%.*}} : @owned $TwoRefs):
+// CHECK-NEXT:    begin_borrow
+// CHECK-NEXT:    struct_extract
+// CHECK:       } // end sil function 'dont_unwrap_destroyed_phi_with_non_trivial_other_element'
+sil [ossa] @dont_unwrap_destroyed_phi_with_non_trivial_other_element : $@convention(thin) (@owned TwoRefs, @owned TwoRefs) -> () {
+bb0(%0 : @owned $TwoRefs, %1 : @owned $TwoRefs):
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %1 : $TwoRefs
+  br bb3(%0 : $TwoRefs)
+
+bb2:
+  destroy_value %0 : $TwoRefs
+  br bb3(%1 : $TwoRefs)
+
+bb3(%4 : @owned $TwoRefs):
+  %5 = begin_borrow %4 : $TwoRefs
+  %6 = struct_extract %5 : $TwoRefs, #TwoRefs.a
+  %7 = function_ref @useC : $@convention(thin) (@guaranteed C) -> ()
+  %8 = apply %7(%6) : $@convention(thin) (@guaranteed C) -> ()
+  end_borrow %5 : $TwoRefs
+  destroy_value %4 : $TwoRefs
+  %10 = tuple ()
+  return %10 : $()
+}
+
+// The same for a trivial extracted element: the non-trivial field `c` would be leaked.
+// CHECK-LABEL: sil [ossa] @dont_unwrap_trivial_field_of_destroyed_phi
+// CHECK:       bb3({{%.*}} : @owned $Mixed):
+// CHECK-NEXT:    begin_borrow
+// CHECK-NEXT:    struct_extract
+// CHECK:       } // end sil function 'dont_unwrap_trivial_field_of_destroyed_phi'
+sil [ossa] @dont_unwrap_trivial_field_of_destroyed_phi : $@convention(thin) (@owned Mixed, @owned Mixed) -> Builtin.Int64 {
+bb0(%0 : @owned $Mixed, %1 : @owned $Mixed):
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %1 : $Mixed
+  br bb3(%0 : $Mixed)
+
+bb2:
+  destroy_value %0 : $Mixed
+  br bb3(%1 : $Mixed)
+
+bb3(%4 : @owned $Mixed):
+  %5 = begin_borrow %4 : $Mixed
+  %6 = struct_extract %5 : $Mixed, #Mixed.x
+  end_borrow %5 : $Mixed
+  destroy_value %4 : $Mixed
+  return %6 : $Builtin.Int64
+}
+
+// If all other elements are trivial, a phi which is consumed by a `destroy_value` can be unwrapped.
+// CHECK-LABEL: sil [ossa] @unwrap_destroyed_phi_with_trivial_other_element
+// CHECK:       bb1:
+// CHECK-NEXT:    destroy_value %1 : $Mixed
+// CHECK-NEXT:    ({{%.*}}, [[C1:%.*]]) = destructure_struct %0 : $Mixed
+// CHECK-NEXT:    br bb3([[C1]] : $C)
+// CHECK:       bb3([[A:%.*]] : @owned $C):
+// CHECK-NEXT:    [[B:%.*]] = begin_borrow [[A]] : $C
+// CHECK:         apply {{%.*}}([[B]])
+// CHECK-NEXT:    end_borrow [[B]] : $C
+// CHECK-NEXT:    destroy_value [[A]] : $C
+// CHECK:       } // end sil function 'unwrap_destroyed_phi_with_trivial_other_element'
+sil [ossa] @unwrap_destroyed_phi_with_trivial_other_element : $@convention(thin) (@owned Mixed, @owned Mixed) -> () {
+bb0(%0 : @owned $Mixed, %1 : @owned $Mixed):
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %1 : $Mixed
+  br bb3(%0 : $Mixed)
+
+bb2:
+  destroy_value %0 : $Mixed
+  br bb3(%1 : $Mixed)
+
+bb3(%4 : @owned $Mixed):
+  %5 = begin_borrow %4 : $Mixed
+  %6 = struct_extract %5 : $Mixed, #Mixed.c
+  %7 = function_ref @useC : $@convention(thin) (@guaranteed C) -> ()
+  %8 = apply %7(%6) : $@convention(thin) (@guaranteed C) -> ()
+  end_borrow %5 : $Mixed
+  destroy_value %4 : $Mixed
+  %10 = tuple ()
+  return %10 : $()
+}
+
+// If the unwrapped enum payload is trivial, the `destroy_value` of the phi is removed, because a
+// trivial value cannot be destroyed.
+// CHECK-LABEL: sil [ossa] @unwrap_trivial_payload_of_destroyed_phi
+// CHECK:       bb1:
+// CHECK-NEXT:    destroy_value %1 : $IntOrRef
+// CHECK-NEXT:    [[E1:%.*]] = unchecked_enum_data %0 : $IntOrRef, #IntOrRef.i!enumelt
+// CHECK-NEXT:    br bb3([[E1]] : $Builtin.Int64)
+// CHECK:       bb3([[A:%.*]] : $Builtin.Int64):
+// CHECK-NEXT:    return [[A]] : $Builtin.Int64
+// CHECK:       } // end sil function 'unwrap_trivial_payload_of_destroyed_phi'
+sil [ossa] @unwrap_trivial_payload_of_destroyed_phi : $@convention(thin) (@owned IntOrRef, @owned IntOrRef) -> Builtin.Int64 {
+bb0(%0 : @owned $IntOrRef, %1 : @owned $IntOrRef):
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %1 : $IntOrRef
+  br bb3(%0 : $IntOrRef)
+
+bb2:
+  destroy_value %0 : $IntOrRef
+  br bb3(%1 : $IntOrRef)
+
+bb3(%4 : @owned $IntOrRef):
+  %5 = begin_borrow %4 : $IntOrRef
+  %6 = unchecked_enum_data %5 : $IntOrRef, #IntOrRef.i!enumelt
+  end_borrow %5 : $IntOrRef
+  destroy_value %4 : $IntOrRef
+  return %6 : $Builtin.Int64
+}
+
+// If the unwrapped element is trivial, copies of the phi - and borrow scopes and destroys of
+// those copies - are removed, because a trivial value cannot be copied.
+// CHECK-LABEL: sil [ossa] @unwrap_trivial_payload_of_copied_phi
+// CHECK:       bb1:
+// CHECK-NEXT:    [[E1:%.*]] = unchecked_enum_data %0 : $IntOrRef, #IntOrRef.i!enumelt
+// CHECK-NEXT:    br bb3([[E1]] : $Builtin.Int64)
+// CHECK:       bb3([[A:%.*]] : $Builtin.Int64):
+// CHECK-NEXT:    return [[A]] : $Builtin.Int64
+// CHECK:       } // end sil function 'unwrap_trivial_payload_of_copied_phi'
+sil [ossa] @unwrap_trivial_payload_of_copied_phi : $@convention(thin) (@guaranteed IntOrRef, @guaranteed IntOrRef) -> Builtin.Int64 {
+bb0(%0 : @guaranteed $IntOrRef, %1 : @guaranteed $IntOrRef):
+  cond_br undef, bb1, bb2
+
+bb1:
+  br bb3(%0 : $IntOrRef)
+
+bb2:
+  br bb3(%1 : $IntOrRef)
+
+bb3(%4 : @guaranteed $IntOrRef):
+  %5 = borrowed %4 : $IntOrRef from (%0 : $IntOrRef, %1 : $IntOrRef)
+  %6 = copy_value %5 : $IntOrRef
+  %7 = begin_borrow %6 : $IntOrRef
+  %8 = unchecked_enum_data %7 : $IntOrRef, #IntOrRef.i!enumelt
+  end_borrow %7 : $IntOrRef
+  destroy_value %6 : $IntOrRef
+  return %8 : $Builtin.Int64
+}
+
+// A copy of a guaranteed phi keeps all fields alive - here beyond the lifetime of the owner and
+// over a deinit barrier. Unwrapping would only copy field `a` and shorten the lifetime of `b`.
+// CHECK-LABEL: sil [ossa] @dont_unwrap_copied_phi_with_non_trivial_other_element
+// CHECK:       bb3({{%.*}} : @guaranteed $TwoRefs):
+// CHECK-NEXT:    borrowed
+// CHECK-NEXT:    copy_value {{%.*}} : $TwoRefs
+// CHECK:       } // end sil function 'dont_unwrap_copied_phi_with_non_trivial_other_element'
+sil [ossa] @dont_unwrap_copied_phi_with_non_trivial_other_element : $@convention(thin) (@owned TwoRefs, @owned TwoRefs) -> () {
+bb0(%0 : @owned $TwoRefs, %1 : @owned $TwoRefs):
+  %2 = begin_borrow %0 : $TwoRefs
+  %3 = begin_borrow %1 : $TwoRefs
+  cond_br undef, bb1, bb2
+
+bb1:
+  br bb3(%2 : $TwoRefs)
+
+bb2:
+  br bb3(%3 : $TwoRefs)
+
+bb3(%4 : @guaranteed $TwoRefs):
+  %5 = borrowed %4 : $TwoRefs from (%2 : $TwoRefs, %3 : $TwoRefs)
+  %6 = copy_value %5 : $TwoRefs
+  end_borrow %2 : $TwoRefs
+  end_borrow %3 : $TwoRefs
+  destroy_value %0 : $TwoRefs
+  destroy_value %1 : $TwoRefs
+  %10 = function_ref @barrier : $@convention(thin) () -> ()
+  %11 = apply %10() : $@convention(thin) () -> ()
+  %12 = begin_borrow %6 : $TwoRefs
+  %13 = struct_extract %12 : $TwoRefs, #TwoRefs.a
+  %14 = function_ref @useC : $@convention(thin) (@guaranteed C) -> ()
+  %15 = apply %14(%13) : $@convention(thin) (@guaranteed C) -> ()
+  end_borrow %12 : $TwoRefs
+  destroy_value %6 : $TwoRefs
+  %18 = tuple ()
+  return %18 : $()
+}
+
+// The same, but the copy is nested in a borrow scope of the phi.
+// CHECK-LABEL: sil [ossa] @dont_unwrap_phi_with_copy_in_borrow_scope
+// CHECK:       bb3({{%.*}} : @guaranteed $TwoRefs):
+// CHECK-NEXT:    borrowed
+// CHECK-NEXT:    begin_borrow {{%.*}} : $TwoRefs
+// CHECK-NEXT:    copy_value {{%.*}} : $TwoRefs
+// CHECK:       } // end sil function 'dont_unwrap_phi_with_copy_in_borrow_scope'
+sil [ossa] @dont_unwrap_phi_with_copy_in_borrow_scope : $@convention(thin) (@owned TwoRefs, @owned TwoRefs) -> () {
+bb0(%0 : @owned $TwoRefs, %1 : @owned $TwoRefs):
+  %2 = begin_borrow %0 : $TwoRefs
+  %3 = begin_borrow %1 : $TwoRefs
+  cond_br undef, bb1, bb2
+
+bb1:
+  br bb3(%2 : $TwoRefs)
+
+bb2:
+  br bb3(%3 : $TwoRefs)
+
+bb3(%4 : @guaranteed $TwoRefs):
+  %5 = borrowed %4 : $TwoRefs from (%2 : $TwoRefs, %3 : $TwoRefs)
+  %6 = begin_borrow %5 : $TwoRefs
+  %7 = copy_value %6 : $TwoRefs
+  end_borrow %6 : $TwoRefs
+  end_borrow %2 : $TwoRefs
+  end_borrow %3 : $TwoRefs
+  destroy_value %0 : $TwoRefs
+  destroy_value %1 : $TwoRefs
+  %12 = function_ref @barrier : $@convention(thin) () -> ()
+  %13 = apply %12() : $@convention(thin) () -> ()
+  %14 = begin_borrow %7 : $TwoRefs
+  %15 = struct_extract %14 : $TwoRefs, #TwoRefs.a
+  %16 = function_ref @useC : $@convention(thin) (@guaranteed C) -> ()
+  %17 = apply %16(%15) : $@convention(thin) (@guaranteed C) -> ()
+  end_borrow %14 : $TwoRefs
+  destroy_value %7 : $TwoRefs
+  %20 = tuple ()
+  return %20 : $()
+}
+
+// Unwrapping a guaranteed tuple phi hoists a `tuple_extract` into the predecessors.
+// CHECK-LABEL: sil [ossa] @unwrap_guaranteed_tuple_phi
+// CHECK:       bb1:
+// CHECK-NEXT:    [[E1:%.*]] = tuple_extract %0 : $(C, C), 1
+// CHECK-NEXT:    br bb3([[E1]] : $C)
+// CHECK:       bb3([[A:%.*]] : @guaranteed $C):
+// CHECK-NEXT:    borrowed [[A]] : $C from
+// CHECK:       } // end sil function 'unwrap_guaranteed_tuple_phi'
+sil [ossa] @unwrap_guaranteed_tuple_phi : $@convention(thin) (@guaranteed (C, C), @guaranteed (C, C)) -> () {
+bb0(%0 : @guaranteed $(C, C), %1 : @guaranteed $(C, C)):
+  cond_br undef, bb1, bb2
+
+bb1:
+  br bb3(%0 : $(C, C))
+
+bb2:
+  br bb3(%1 : $(C, C))
+
+bb3(%4 : @guaranteed $(C, C)):
+  %5 = borrowed %4 : $(C, C) from (%0 : $(C, C), %1 : $(C, C))
+  %6 = tuple_extract %5 : $(C, C), 1
+  %7 = function_ref @useC : $@convention(thin) (@guaranteed C) -> ()
+  %8 = apply %7(%6) : $@convention(thin) (@guaranteed C) -> ()
+  %9 = tuple ()
+  return %9 : $()
+}
+
+// A destroyed owned tuple phi can be unwrapped if the other elements are trivial.
+// CHECK-LABEL: sil [ossa] @unwrap_destroyed_tuple_phi_with_trivial_other_element
+// CHECK:       bb1:
+// CHECK-NEXT:    destroy_value %1
+// CHECK-NEXT:    ({{%.*}}, [[C1:%.*]]) = destructure_tuple %0 : $(Builtin.Int64, C)
+// CHECK-NEXT:    br bb3([[C1]] : $C)
+// CHECK:       bb3([[A:%.*]] : @owned $C):
+// CHECK-NEXT:    [[B:%.*]] = begin_borrow [[A]] : $C
+// CHECK:       } // end sil function 'unwrap_destroyed_tuple_phi_with_trivial_other_element'
+sil [ossa] @unwrap_destroyed_tuple_phi_with_trivial_other_element : $@convention(thin) (@owned (Builtin.Int64, C), @owned (Builtin.Int64, C)) -> () {
+bb0(%0 : @owned $(Builtin.Int64, C), %1 : @owned $(Builtin.Int64, C)):
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %1 : $(Builtin.Int64, C)
+  br bb3(%0 : $(Builtin.Int64, C))
+
+bb2:
+  destroy_value %0 : $(Builtin.Int64, C)
+  br bb3(%1 : $(Builtin.Int64, C))
+
+bb3(%4 : @owned $(Builtin.Int64, C)):
+  %5 = begin_borrow %4 : $(Builtin.Int64, C)
+  %6 = tuple_extract %5 : $(Builtin.Int64, C), 1
+  %7 = function_ref @useC : $@convention(thin) (@guaranteed C) -> ()
+  %8 = apply %7(%6) : $@convention(thin) (@guaranteed C) -> ()
+  end_borrow %5 : $(Builtin.Int64, C)
+  destroy_value %4 : $(Builtin.Int64, C)
+  %11 = tuple ()
+  return %11 : $()
+}
+
+// A destroyed owned tuple phi cannot be unwrapped if another element is non-trivial.
+// CHECK-LABEL: sil [ossa] @dont_unwrap_destroyed_tuple_phi_with_non_trivial_other_element
+// CHECK:       bb3({{%.*}} : @owned $(C, C)):
+// CHECK-NEXT:    begin_borrow
+// CHECK-NEXT:    tuple_extract
+// CHECK:       } // end sil function 'dont_unwrap_destroyed_tuple_phi_with_non_trivial_other_element'
+sil [ossa] @dont_unwrap_destroyed_tuple_phi_with_non_trivial_other_element : $@convention(thin) (@owned (C, C), @owned (C, C)) -> () {
+bb0(%0 : @owned $(C, C), %1 : @owned $(C, C)):
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %1 : $(C, C)
+  br bb3(%0 : $(C, C))
+
+bb2:
+  destroy_value %0 : $(C, C)
+  br bb3(%1 : $(C, C))
+
+bb3(%4 : @owned $(C, C)):
+  %5 = begin_borrow %4 : $(C, C)
+  %6 = tuple_extract %5 : $(C, C), 0
+  %7 = function_ref @useC : $@convention(thin) (@guaranteed C) -> ()
+  %8 = apply %7(%6) : $@convention(thin) (@guaranteed C) -> ()
+  end_borrow %5 : $(C, C)
+  destroy_value %4 : $(C, C)
+  %11 = tuple ()
+  return %11 : $()
+}
+
+// A borrow scope of the phi with a use which is not an "unwrap" prevents unwrapping.
+// CHECK-LABEL: sil [ossa] @dont_unwrap_phi_with_other_use_in_borrow_scope
+// CHECK:       bb3({{%.*}} : @guaranteed $S):
+// CHECK-NEXT:    borrowed
+// CHECK-NEXT:    begin_borrow
+// CHECK-NEXT:    fix_lifetime {{%.*}} : $S
+// CHECK:       } // end sil function 'dont_unwrap_phi_with_other_use_in_borrow_scope'
+sil [ossa] @dont_unwrap_phi_with_other_use_in_borrow_scope : $@convention(thin) (@guaranteed S, @guaranteed S) -> () {
+bb0(%0 : @guaranteed $S, %1 : @guaranteed $S):
+  cond_br undef, bb1, bb2
+
+bb1:
+  br bb3(%0 : $S)
+
+bb2:
+  br bb3(%1 : $S)
+
+bb3(%4 : @guaranteed $S):
+  %5 = borrowed %4 : $S from (%0 : $S, %1 : $S)
+  %6 = begin_borrow %5 : $S
+  fix_lifetime %6 : $S
+  %8 = struct_extract %6 : $S, #S.c
+  %9 = function_ref @useC : $@convention(thin) (@guaranteed C) -> ()
+  %10 = apply %9(%8) : $@convention(thin) (@guaranteed C) -> ()
+  end_borrow %6 : $S
+  %12 = tuple ()
+  return %12 : $()
+}
+
+// A copy of the phi with a use which is not an "unwrap" prevents unwrapping.
+// CHECK-LABEL: sil [ossa] @dont_unwrap_phi_with_other_use_of_copy
+// CHECK:       bb3({{%.*}} : @guaranteed $S):
+// CHECK-NEXT:    borrowed
+// CHECK-NEXT:    copy_value {{%.*}} : $S
+// CHECK:       } // end sil function 'dont_unwrap_phi_with_other_use_of_copy'
+sil [ossa] @dont_unwrap_phi_with_other_use_of_copy : $@convention(thin) (@guaranteed S, @guaranteed S) -> @owned S {
+bb0(%0 : @guaranteed $S, %1 : @guaranteed $S):
+  cond_br undef, bb1, bb2
+
+bb1:
+  br bb3(%0 : $S)
+
+bb2:
+  br bb3(%1 : $S)
+
+bb3(%4 : @guaranteed $S):
+  %5 = borrowed %4 : $S from (%0 : $S, %1 : $S)
+  %6 = copy_value %5 : $S
+  %7 = struct_extract %5 : $S, #S.c
+  %8 = function_ref @useC : $@convention(thin) (@guaranteed C) -> ()
+  %9 = apply %8(%7) : $@convention(thin) (@guaranteed C) -> ()
+  return %6 : $S
+}
+
+// Nested borrow scopes of the phi are removed if the unwrapped element is trivial.
+// CHECK-LABEL: sil [ossa] @unwrap_trivial_element_in_nested_borrow_scopes
+// CHECK:       bb1:
+// CHECK-NEXT:    [[E1:%.*]] = struct_extract %0 : $Mixed, #Mixed.x
+// CHECK-NEXT:    br bb3([[E1]] : $Builtin.Int64)
+// CHECK:       bb3([[A:%.*]] : $Builtin.Int64):
+// CHECK-NEXT:    return [[A]] : $Builtin.Int64
+// CHECK:       } // end sil function 'unwrap_trivial_element_in_nested_borrow_scopes'
+sil [ossa] @unwrap_trivial_element_in_nested_borrow_scopes : $@convention(thin) (@guaranteed Mixed, @guaranteed Mixed) -> Builtin.Int64 {
+bb0(%0 : @guaranteed $Mixed, %1 : @guaranteed $Mixed):
+  cond_br undef, bb1, bb2
+
+bb1:
+  br bb3(%0 : $Mixed)
+
+bb2:
+  br bb3(%1 : $Mixed)
+
+bb3(%4 : @guaranteed $Mixed):
+  %5 = borrowed %4 : $Mixed from (%0 : $Mixed, %1 : $Mixed)
+  %6 = begin_borrow %5 : $Mixed
+  %7 = begin_borrow %6 : $Mixed
+  %8 = struct_extract %7 : $Mixed, #Mixed.x
+  end_borrow %7 : $Mixed
+  end_borrow %6 : $Mixed
+  return %8 : $Builtin.Int64
 }

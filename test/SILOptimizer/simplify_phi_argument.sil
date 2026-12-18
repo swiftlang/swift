@@ -16,6 +16,11 @@ struct S {
   var c: C
 }
 
+struct S2 {
+  var a: C
+  var b: C
+}
+
 enum E {
   case a(C)
   case b
@@ -24,6 +29,25 @@ enum E {
 enum E2 {
   case a(C)
   case b(C)
+}
+
+struct T {
+  var i: Builtin.Int64
+  var j: Builtin.Int64
+}
+
+struct M {
+  var c: C
+  var i: Builtin.Int64
+}
+
+struct O {
+  var c: C
+  var o: Optional<C>
+}
+
+struct P {
+  var o: Optional<C>
 }
 
 // A phi which is only used to extract a single struct field is replaced by that field.
@@ -289,4 +313,569 @@ bb2:
 bb3(%5 : @owned $E):
   %6 = unchecked_enum_data %5 : $E, #E.a!enumelt
   return %6 : $C
+}
+
+// If all elements of an owned aggregate phi are used, the phi is split into one phi per element.
+// The hoisted `destructure_tuple` folds with the `tuple` in the predecessors.
+// CHECK-LABEL: sil [ossa] @split_tuple_phi
+// CHECK:       bb1:
+// CHECK-NEXT:    br bb3(%0 : $C, %1 : $C)
+// CHECK:       bb2:
+// CHECK-NEXT:    br bb3(%1 : $C, %0 : $C)
+// CHECK:       bb3([[A:%.*]] : @owned $C, [[B:%.*]] : @owned $C):
+// CHECK-NEXT:    [[T:%.*]] = tuple ([[A]] : $C, [[B]] : $C)
+// CHECK-NEXT:    return [[T]]
+// CHECK:       } // end sil function 'split_tuple_phi'
+sil [ossa] @split_tuple_phi : $@convention(thin) (@owned C, @owned C) -> @owned (C, C) {
+bb0(%0 : @owned $C, %1 : @owned $C):
+  cond_br undef, bb1, bb2
+
+bb1:
+  %2 = tuple (%0 : $C, %1 : $C)
+  br bb3(%2 : $(C, C))
+
+bb2:
+  %3 = tuple (%1 : $C, %0 : $C)
+  br bb3(%3 : $(C, C))
+
+bb3(%4 : @owned $(C, C)):
+  (%5, %6) = destructure_tuple %4 : $(C, C)
+  %7 = tuple (%5 : $C, %6 : $C)
+  return %7 : $(C, C)
+}
+
+// Same as above, but for a `struct` aggregate.
+// CHECK-LABEL: sil [ossa] @split_struct_phi
+// CHECK:       bb1:
+// CHECK-NEXT:    br bb3(%0 : $C, %1 : $C)
+// CHECK:       bb2:
+// CHECK-NEXT:    br bb3(%1 : $C, %0 : $C)
+// CHECK:       bb3([[A:%.*]] : @owned $C, [[B:%.*]] : @owned $C):
+// CHECK-NEXT:    [[T:%.*]] = tuple ([[A]] : $C, [[B]] : $C)
+// CHECK-NEXT:    return [[T]]
+// CHECK:       } // end sil function 'split_struct_phi'
+sil [ossa] @split_struct_phi : $@convention(thin) (@owned C, @owned C) -> @owned (C, C) {
+bb0(%0 : @owned $C, %1 : @owned $C):
+  cond_br undef, bb1, bb2
+
+bb1:
+  %2 = struct $S2 (%0 : $C, %1 : $C)
+  br bb3(%2 : $S2)
+
+bb2:
+  %3 = struct $S2 (%1 : $C, %0 : $C)
+  br bb3(%3 : $S2)
+
+bb3(%4 : @owned $S2):
+  (%5, %6) = destructure_struct %4 : $S2
+  %7 = tuple (%5 : $C, %6 : $C)
+  return %7 : $(C, C)
+}
+
+// If an incoming value is not an aggregate instruction, the hoisted `destructure_tuple` remains
+// in the predecessor. Splitting is still beneficial, because the phi passes the elements directly.
+// CHECK-LABEL: sil [ossa] @split_phi_with_non_aggregate_incoming
+// CHECK:       bb1:
+// CHECK-NEXT:    destroy_value %2
+// CHECK-NEXT:    br bb3(%0 : $C, %1 : $C)
+// CHECK:       bb2:
+// CHECK-NEXT:    destroy_value %0
+// CHECK-NEXT:    destroy_value %1
+// CHECK-NEXT:    ([[A:%.*]], [[B:%.*]]) = destructure_tuple %2
+// CHECK-NEXT:    br bb3([[A]] : $C, [[B]] : $C)
+// CHECK:       bb3({{%.*}} : @owned $C, {{%.*}} : @owned $C):
+// CHECK:       } // end sil function 'split_phi_with_non_aggregate_incoming'
+sil [ossa] @split_phi_with_non_aggregate_incoming : $@convention(thin) (@owned C, @owned C, @owned (C, C)) -> @owned (C, C) {
+bb0(%0 : @owned $C, %1 : @owned $C, %2 : @owned $(C, C)):
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %2 : $(C, C)
+  %3 = tuple (%0 : $C, %1 : $C)
+  br bb3(%3 : $(C, C))
+
+bb2:
+  destroy_value %0 : $C
+  destroy_value %1 : $C
+  br bb3(%2 : $(C, C))
+
+bb3(%4 : @owned $(C, C)):
+  (%5, %6) = destructure_tuple %4 : $(C, C)
+  %7 = tuple (%5 : $C, %6 : $C)
+  return %7 : $(C, C)
+}
+
+// The aggregate cannot be split if it has other uses than the `destructure`, because it would
+// have to be re-formed in the phi's block.
+// CHECK-LABEL: sil [ossa] @dont_split_phi_with_other_uses
+// CHECK:       bb3({{%.*}} : @owned $(C, C)):
+// CHECK-NEXT:    copy_value
+// CHECK:       } // end sil function 'dont_split_phi_with_other_uses'
+sil [ossa] @dont_split_phi_with_other_uses : $@convention(thin) (@owned C, @owned C) -> @owned (C, C) {
+bb0(%0 : @owned $C, %1 : @owned $C):
+  cond_br undef, bb1, bb2
+
+bb1:
+  %2 = tuple (%0 : $C, %1 : $C)
+  br bb3(%2 : $(C, C))
+
+bb2:
+  %3 = tuple (%1 : $C, %0 : $C)
+  br bb3(%3 : $(C, C))
+
+bb3(%4 : @owned $(C, C)):
+  %5 = copy_value %4 : $(C, C)
+  destroy_value %5 : $(C, C)
+  (%6, %7) = destructure_tuple %4 : $(C, C)
+  %8 = tuple (%6 : $C, %7 : $C)
+  return %8 : $(C, C)
+}
+
+// A re-borrow phi must not be split: a `destructure` of a guaranteed value does not end the
+// borrow scope, so the hoisted "unwrap" would not be a borrow introducer.
+// CHECK-LABEL: sil [ossa] @dont_split_reborrow_phi
+// CHECK:       bb3({{%.*}} : @reborrow $(C, C)):
+// CHECK-NEXT:    [[BF:%.*]] = borrowed
+// CHECK-NEXT:    tuple_extract [[BF]] : $(C, C), 0
+// CHECK-NEXT:    tuple_extract [[BF]] : $(C, C), 1
+// CHECK:       } // end sil function 'dont_split_reborrow_phi'
+sil [ossa] @dont_split_reborrow_phi : $@convention(thin) (@guaranteed (C, C), @guaranteed (C, C)) -> () {
+bb0(%0 : @guaranteed $(C, C), %1 : @guaranteed $(C, C)):
+  cond_br undef, bb1, bb2
+
+bb1:
+  %2 = begin_borrow %0 : $(C, C)
+  br bb3(%2 : $(C, C))
+
+bb2:
+  %3 = begin_borrow %1 : $(C, C)
+  br bb3(%3 : $(C, C))
+
+bb3(%4 : @reborrow $(C, C)):
+  %5 = borrowed %4 : $(C, C) from (%0 : $(C, C), %1 : $(C, C))
+  (%6, %7) = destructure_tuple %5 : $(C, C)
+  fix_lifetime %6 : $C
+  fix_lifetime %7 : $C
+  end_borrow %5 : $(C, C)
+  %t = tuple ()
+  return %t : $()
+}
+
+// The "unwrap" may be nested in a `copy_value` of the phi, and a `destroy_value` of the phi does not
+// prevent the hoist. The `copy_value` is re-created on the unwrapped element, because its result
+// type still refers to the aggregate.
+// CHECK-LABEL: sil [ossa] @unwrap_phi_with_copy_and_destroy
+// CHECK:       bb1:
+// CHECK-NEXT:    destroy_value %1 : $C
+// CHECK-NEXT:    br bb3(%0 : $C)
+// CHECK:       bb2:
+// CHECK-NEXT:    destroy_value %0 : $C
+// CHECK-NEXT:    br bb3(%1 : $C)
+// CHECK:       bb3([[A:%.*]] : @owned $C):
+// CHECK-NEXT:    [[CP:%.*]] = copy_value [[A]] : $C
+// CHECK-NEXT:    destroy_value [[A]] : $C
+// CHECK-NEXT:    return [[CP]] : $C
+// CHECK:       } // end sil function 'unwrap_phi_with_copy_and_destroy'
+sil [ossa] @unwrap_phi_with_copy_and_destroy : $@convention(thin) (@owned C, @owned C) -> @owned C {
+bb0(%0 : @owned $C, %1 : @owned $C):
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %1 : $C
+  %2 = struct $S (%0 : $C)
+  br bb3(%2 : $S)
+
+bb2:
+  destroy_value %0 : $C
+  %3 = struct $S (%1 : $C)
+  br bb3(%3 : $S)
+
+bb3(%4 : @owned $S):
+  %5 = copy_value %4 : $S
+  %6 = destructure_struct %5 : $S
+  destroy_value %4 : $S
+  return %6 : $C
+}
+
+// Identical aggregates which feed a phi are sunk into the phi's block. Nested aggregates are sunk
+// step by step, so that the phi is removed completely.
+// CHECK-LABEL: sil [ossa] @sink_identical_nested_structs
+// CHECK:       bb1:
+// CHECK-NEXT:    br bb3
+// CHECK:       bb2:
+// CHECK-NEXT:    br bb3
+// CHECK:       bb3:
+// CHECK-NEXT:    [[S:%.*]] = struct $S (%0 : $C)
+// CHECK-NEXT:    [[T:%.*]] = tuple ([[S]] : $S, %1 : $Builtin.Int64)
+// CHECK-NEXT:    return [[T]] : $(S, Builtin.Int64)
+// CHECK:       } // end sil function 'sink_identical_nested_structs'
+sil [ossa] @sink_identical_nested_structs : $@convention(thin) (@owned C, Builtin.Int64) -> @owned (S, Builtin.Int64) {
+bb0(%0 : @owned $C, %1 : $Builtin.Int64):
+  cond_br undef, bb1, bb2
+
+bb1:
+  %3 = struct $S (%0 : $C)
+  %4 = tuple (%3 : $S, %1 : $Builtin.Int64)
+  br bb3(%4 : $(S, Builtin.Int64))
+
+bb2:
+  %6 = struct $S (%0 : $C)
+  %7 = tuple (%6 : $S, %1 : $Builtin.Int64)
+  br bb3(%7 : $(S, Builtin.Int64))
+
+bb3(%9 : @owned $(S, Builtin.Int64)):
+  return %9 : $(S, Builtin.Int64)
+}
+
+// If the aggregates differ in a single operand, only that operand is passed as phi argument.
+// CHECK-LABEL: sil [ossa] @sink_structs_with_different_operand
+// CHECK:       bb1:
+// CHECK-NEXT:    destroy_value %2
+// CHECK-NEXT:    br bb3(%1 : $C)
+// CHECK:       bb2:
+// CHECK-NEXT:    destroy_value %1
+// CHECK-NEXT:    br bb3(%2 : $C)
+// CHECK:       bb3([[A:%.*]] : @owned $C):
+// CHECK-NEXT:    [[S:%.*]] = struct $S2 (%0 : $C, [[A]] : $C)
+// CHECK-NEXT:    return [[S]] : $S2
+// CHECK:       } // end sil function 'sink_structs_with_different_operand'
+sil [ossa] @sink_structs_with_different_operand : $@convention(thin) (@owned C, @owned C, @owned C) -> @owned S2 {
+bb0(%0 : @owned $C, %1 : @owned $C, %2 : @owned $C):
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %2 : $C
+  %4 = struct $S2 (%0 : $C, %1 : $C)
+  br bb3(%4 : $S2)
+
+bb2:
+  destroy_value %1 : $C
+  %7 = struct $S2 (%0 : $C, %2 : $C)
+  br bb3(%7 : $S2)
+
+bb3(%9 : @owned $S2):
+  return %9 : $S2
+}
+
+// Enums are not sunk.
+// CHECK-LABEL: sil [ossa] @dont_sink_enums
+// CHECK:       bb3({{%.*}} : @owned $E):
+// CHECK:       } // end sil function 'dont_sink_enums'
+sil [ossa] @dont_sink_enums : $@convention(thin) (@owned C, @owned C) -> @owned E {
+bb0(%0 : @owned $C, %1 : @owned $C):
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %1 : $C
+  %4 = enum $E, #E.a!enumelt, %0 : $C
+  br bb3(%4 : $E)
+
+bb2:
+  destroy_value %0 : $C
+  %7 = enum $E, #E.a!enumelt, %1 : $C
+  br bb3(%7 : $E)
+
+bb3(%9 : @owned $E):
+  return %9 : $E
+}
+
+// Don't sink if the aggregates differ in more than one operand.
+// CHECK-LABEL: sil [ossa] @dont_sink_structs_with_two_different_operands
+// CHECK:       bb3({{%.*}} : @owned $S2):
+// CHECK:       } // end sil function 'dont_sink_structs_with_two_different_operands'
+sil [ossa] @dont_sink_structs_with_two_different_operands : $@convention(thin) (@owned C, @owned C) -> @owned S2 {
+bb0(%0 : @owned $C, %1 : @owned $C):
+  cond_br undef, bb1, bb2
+
+bb1:
+  %2 = struct $S2 (%0 : $C, %1 : $C)
+  br bb3(%2 : $S2)
+
+bb2:
+  %4 = struct $S2 (%1 : $C, %0 : $C)
+  br bb3(%4 : $S2)
+
+bb3(%6 : @owned $S2):
+  return %6 : $S2
+}
+
+// Don't sink if an aggregate has other uses.
+// CHECK-LABEL: sil [ossa] @dont_sink_struct_with_other_uses
+// CHECK:       bb3({{%.*}} : @owned $S):
+// CHECK:       } // end sil function 'dont_sink_struct_with_other_uses'
+sil [ossa] @dont_sink_struct_with_other_uses : $@convention(thin) (@owned C) -> @owned S {
+bb0(%0 : @owned $C):
+  cond_br undef, bb1, bb2
+
+bb1:
+  %2 = struct $S (%0 : $C)
+  fix_lifetime %2 : $S
+  br bb3(%2 : $S)
+
+bb2:
+  %4 = struct $S (%0 : $C)
+  br bb3(%4 : $S)
+
+bb3(%6 : @owned $S):
+  return %6 : $S
+}
+
+// The different operand is passed as phi argument, also with more than two predecessors.
+// CHECK-LABEL: sil [ossa] @sink_tuples_with_different_operand
+// CHECK:       bb1:
+// CHECK-NEXT:    destroy_value %1
+// CHECK-NEXT:    destroy_value %2
+// CHECK-NEXT:    br bb5(%0 : $C)
+// CHECK:       bb3:
+// CHECK-NEXT:    destroy_value %0
+// CHECK-NEXT:    destroy_value %2
+// CHECK-NEXT:    br bb5(%1 : $C)
+// CHECK:       bb4:
+// CHECK-NEXT:    destroy_value %0
+// CHECK-NEXT:    destroy_value %1
+// CHECK-NEXT:    br bb5(%2 : $C)
+// CHECK:       bb5([[A:%.*]] : @owned $C):
+// CHECK-NEXT:    [[T:%.*]] = tuple ([[A]] : $C, %3 : $Builtin.Int64)
+// CHECK-NEXT:    return [[T]] : $(C, Builtin.Int64)
+// CHECK:       } // end sil function 'sink_tuples_with_different_operand'
+sil [ossa] @sink_tuples_with_different_operand : $@convention(thin) (@owned C, @owned C, @owned C, Builtin.Int64) -> @owned (C, Builtin.Int64) {
+bb0(%0 : @owned $C, %1 : @owned $C, %2 : @owned $C, %3 : $Builtin.Int64):
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %1 : $C
+  destroy_value %2 : $C
+  %7 = tuple (%0 : $C, %3 : $Builtin.Int64)
+  br bb5(%7 : $(C, Builtin.Int64))
+
+bb2:
+  cond_br undef, bb3, bb4
+
+bb3:
+  destroy_value %0 : $C
+  destroy_value %2 : $C
+  %12 = tuple (%1 : $C, %3 : $Builtin.Int64)
+  br bb5(%12 : $(C, Builtin.Int64))
+
+bb4:
+  destroy_value %0 : $C
+  destroy_value %1 : $C
+  %16 = tuple (%2 : $C, %3 : $Builtin.Int64)
+  br bb5(%16 : $(C, Builtin.Int64))
+
+bb5(%18 : @owned $(C, Builtin.Int64)):
+  return %18 : $(C, Builtin.Int64)
+}
+
+// If the nested aggregates differ, the inner aggregate is sunk via the newly created phi.
+// CHECK-LABEL: sil [ossa] @sink_nested_structs_with_different_operand
+// CHECK:       bb1:
+// CHECK-NEXT:    br bb3(%1 : $Builtin.Int64)
+// CHECK:       bb2:
+// CHECK-NEXT:    br bb3(%2 : $Builtin.Int64)
+// CHECK:       bb3([[A:%.*]] : $Builtin.Int64):
+// CHECK-NEXT:    [[S:%.*]] = struct $M (%0 : $C, [[A]] : $Builtin.Int64)
+// CHECK-NEXT:    [[T:%.*]] = tuple ([[S]] : $M, %1 : $Builtin.Int64)
+// CHECK-NEXT:    return [[T]] : $(M, Builtin.Int64)
+// CHECK:       } // end sil function 'sink_nested_structs_with_different_operand'
+sil [ossa] @sink_nested_structs_with_different_operand : $@convention(thin) (@owned C, Builtin.Int64, Builtin.Int64) -> @owned (M, Builtin.Int64) {
+bb0(%0 : @owned $C, %1 : $Builtin.Int64, %2 : $Builtin.Int64):
+  cond_br undef, bb1, bb2
+
+bb1:
+  %4 = struct $M (%0 : $C, %1 : $Builtin.Int64)
+  %5 = tuple (%4 : $M, %1 : $Builtin.Int64)
+  br bb3(%5 : $(M, Builtin.Int64))
+
+bb2:
+  %7 = struct $M (%0 : $C, %2 : $Builtin.Int64)
+  %8 = tuple (%7 : $M, %1 : $Builtin.Int64)
+  br bb3(%8 : $(M, Builtin.Int64))
+
+bb3(%10 : @owned $(M, Builtin.Int64)):
+  return %10 : $(M, Builtin.Int64)
+}
+
+// Trivial aggregates are sunk, too.
+// CHECK-LABEL: sil [ossa] @sink_trivial_structs
+// CHECK:       bb1:
+// CHECK-NEXT:    br bb3(%1 : $Builtin.Int64)
+// CHECK:       bb2:
+// CHECK-NEXT:    br bb3(%2 : $Builtin.Int64)
+// CHECK:       bb3([[A:%.*]] : $Builtin.Int64):
+// CHECK-NEXT:    [[S:%.*]] = struct $T (%0 : $Builtin.Int64, [[A]] : $Builtin.Int64)
+// CHECK-NEXT:    return [[S]] : $T
+// CHECK:       } // end sil function 'sink_trivial_structs'
+sil [ossa] @sink_trivial_structs : $@convention(thin) (Builtin.Int64, Builtin.Int64, Builtin.Int64) -> T {
+bb0(%0 : $Builtin.Int64, %1 : $Builtin.Int64, %2 : $Builtin.Int64):
+  cond_br undef, bb1, bb2
+
+bb1:
+  %4 = struct $T (%0 : $Builtin.Int64, %1 : $Builtin.Int64)
+  br bb3(%4 : $T)
+
+bb2:
+  %6 = struct $T (%0 : $Builtin.Int64, %2 : $Builtin.Int64)
+  br bb3(%6 : $T)
+
+bb3(%8 : $T):
+  return %8 : $T
+}
+
+// A debug use of an incoming aggregate doesn't prevent sinking.
+// CHECK-LABEL: sil [ossa] @sink_struct_with_debug_use
+// CHECK:       bb1:
+// CHECK-NEXT:    destroy_value %2
+// CHECK-NEXT:    debug_value (%0 : $C, %1 : $C), let, name "s"
+// CHECK:         br bb3(%1 : $C)
+// CHECK:       bb2:
+// CHECK-NEXT:    destroy_value %1
+// CHECK-NEXT:    br bb3(%2 : $C)
+// CHECK:       bb3([[A:%.*]] : @owned $C):
+// CHECK-NEXT:    [[S:%.*]] = struct $S2 (%0 : $C, [[A]] : $C)
+// CHECK-NEXT:    return [[S]] : $S2
+// CHECK:       } // end sil function 'sink_struct_with_debug_use'
+sil [ossa] @sink_struct_with_debug_use : $@convention(thin) (@owned C, @owned C, @owned C) -> @owned S2 {
+bb0(%0 : @owned $C, %1 : @owned $C, %2 : @owned $C):
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %2 : $C
+  %4 = struct $S2 (%0 : $C, %1 : $C)
+  debug_value %4 : $S2, let, name "s"
+  br bb3(%4 : $S2)
+
+bb2:
+  destroy_value %1 : $C
+  %7 = struct $S2 (%0 : $C, %2 : $C)
+  br bb3(%7 : $S2)
+
+bb3(%9 : @owned $S2):
+  return %9 : $S2
+}
+
+// The phi cannot be unwrapped, because the `destroy_value` keeps the other non-trivial element
+// alive. But the aggregates can still be sunk.
+// CHECK-LABEL: sil [ossa] @sink_aggregates_if_unwrap_is_not_possible :
+// CHECK:       bb3([[A:%.*]] : @owned $C):
+// CHECK-NEXT:    [[S:%.*]] = struct $O ([[A]] : $C, %2 : $Optional<C>)
+// CHECK-NEXT:    [[B:%.*]] = begin_borrow [[S]]
+// CHECK-NEXT:    [[E:%.*]] = struct_extract [[B]] : $O, #O.c
+// CHECK-NEXT:    fix_lifetime [[E]]
+// CHECK:         destroy_value [[S]]
+// CHECK:       } // end sil function 'sink_aggregates_if_unwrap_is_not_possible'
+sil [ossa] @sink_aggregates_if_unwrap_is_not_possible : $@convention(thin) (@owned C, @owned C, @owned Optional<C>) -> () {
+bb0(%0 : @owned $C, %1 : @owned $C, %2 : @owned $Optional<C>):
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %1 : $C
+  %4 = struct $O (%0 : $C, %2 : $Optional<C>)
+  br bb3(%4 : $O)
+
+bb2:
+  destroy_value %0 : $C
+  %6 = struct $O (%1 : $C, %2 : $Optional<C>)
+  br bb3(%6 : $O)
+
+bb3(%8 : @owned $O):
+  %9 = begin_borrow %8 : $O
+  %10 = struct_extract %9 : $O, #O.c
+  fix_lifetime %10 : $C
+  end_borrow %9 : $O
+  destroy_value %8 : $O
+  %14 = tuple ()
+  return %14 : $()
+}
+
+// Don't sink if the different operands have different ownership.
+// CHECK-LABEL: sil [ossa] @dont_sink_different_operands_with_different_ownership
+// CHECK:       bb3({{%.*}} : @owned $O):
+// CHECK:       } // end sil function 'dont_sink_different_operands_with_different_ownership'
+sil [ossa] @dont_sink_different_operands_with_different_ownership : $@convention(thin) (@owned C, @owned C) -> @owned O {
+bb0(%0 : @owned $C, %1 : @owned $C):
+  cond_br undef, bb1, bb2
+
+bb1:
+  %3 = enum $Optional<C>, #Optional.some!enumelt, %1 : $C
+  %4 = struct $O (%0 : $C, %3 : $Optional<C>)
+  br bb3(%4 : $O)
+
+bb2:
+  destroy_value %1 : $C
+  %7 = enum $Optional<C>, #Optional.none!enumelt
+  %8 = struct $O (%0 : $C, %7 : $Optional<C>)
+  br bb3(%8 : $O)
+
+bb3(%10 : @owned $O):
+  return %10 : $O
+}
+
+// The owned phi first gets ownership "none", which then allows sinking the aggregates.
+// CHECK-LABEL: sil [ossa] @sink_aggregates_after_canonicalizing_phi_ownership_to_none :
+// CHECK:       bb3([[A:%.*]] : $Optional<C>):
+// CHECK-NEXT:    [[S:%.*]] = struct $P ([[A]] : $Optional<C>)
+// CHECK-NEXT:    return [[S]]
+// CHECK:       } // end sil function 'sink_aggregates_after_canonicalizing_phi_ownership_to_none'
+sil [ossa] @sink_aggregates_after_canonicalizing_phi_ownership_to_none : $@convention(thin) () -> @owned P {
+bb0:
+  cond_br undef, bb1, bb2
+
+bb1:
+  %2 = enum $Optional<C>, #Optional.none!enumelt
+  %3 = struct $P (%2 : $Optional<C>)
+  br bb3(%3 : $P)
+
+bb2:
+  %5 = enum $Optional<C>, #Optional.none!enumelt
+  %6 = struct $P (%5 : $Optional<C>)
+  br bb3(%6 : $P)
+
+bb3(%8 : @owned $P):
+  return %8 : $P
+}
+
+// An owned phi whose incoming values all have no ownership gets no ownership.
+// CHECK-LABEL: sil [ossa] @owned_phi_with_none_incoming_values :
+// CHECK:       bb3([[P:%.*]] : $Optional<C>):
+// CHECK:       } // end sil function 'owned_phi_with_none_incoming_values'
+sil [ossa] @owned_phi_with_none_incoming_values : $@convention(thin) (Builtin.Int1) -> () {
+bb0(%0 : $Builtin.Int1):
+  cond_br %0, bb1, bb2
+
+bb1:
+  %2 = enum $Optional<C>, #Optional.none!enumelt
+  br bb3(%2 : $Optional<C>)
+
+bb2:
+  %4 = enum $Optional<C>, #Optional.none!enumelt
+  br bb3(%4 : $Optional<C>)
+
+bb3(%6 : @owned $Optional<C>):
+  destroy_value %6 : $Optional<C>
+  %8 = tuple ()
+  return %8 : $()
+}
+
+// CHECK-LABEL: sil [ossa] @owned_phi_with_owned_incoming_value :
+// CHECK:       bb3([[P:%.*]] : @owned $Optional<C>):
+// CHECK:         destroy_value [[P]]
+// CHECK:       } // end sil function 'owned_phi_with_owned_incoming_value'
+sil [ossa] @owned_phi_with_owned_incoming_value : $@convention(thin) (Builtin.Int1, @owned C) -> () {
+bb0(%0 : $Builtin.Int1, %1 : @owned $C):
+  cond_br %0, bb1, bb2
+
+bb1:
+  destroy_value %1 : $C
+  %3 = enum $Optional<C>, #Optional.none!enumelt
+  br bb3(%3 : $Optional<C>)
+
+bb2:
+  %5 = enum $Optional<C>, #Optional.some!enumelt, %1 : $C
+  br bb3(%5 : $Optional<C>)
+
+bb3(%7 : @owned $Optional<C>):
+  destroy_value %7 : $Optional<C>
+  %9 = tuple ()
+  return %9 : $()
 }
