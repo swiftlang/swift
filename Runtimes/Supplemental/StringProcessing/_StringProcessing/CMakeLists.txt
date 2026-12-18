@@ -65,6 +65,7 @@ add_library(swift_StringProcessing
   ByteCodeGen.swift
   ByteCodeGen+DSLList.swift
   Optimizations/AutoPossessification.swift
+  Optimizations/Prefilter.swift
   Utility/AsciiBitset.swift
   Utility/AtomicCounter.swift
   Utility/Traced.swift
