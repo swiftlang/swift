@@ -138,7 +138,7 @@ extension Duration {
   
   /// Construct a `Duration` given a duration and scale, taking care so that
   /// exact integer durations are preserved exactly.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal init(_ duration: Double, scale: UInt64) {
     // Split the duration into integral and fractional parts, as we need to
     // handle them slightly differently to ensure that integer values are
@@ -353,7 +353,7 @@ extension Duration: ConvertibleToBytes, ConvertibleFromBytes {}
 
 @available(SwiftStdlib 5.0, *)
 extension Int128 {
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal func multiplied(by other: UInt64) -> Self {
     // Mathematically this is just self * Int128(other), but the optimizer
     // doesn't quite get all the invariants it needs to optimize that as well
@@ -365,7 +365,7 @@ extension Int128 {
     return Int128(_low: tail.low, _high: head)
   }
   
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal func dividedBy1e18() -> (quotient: Self, remainder: Self) {
     let m = Int128(_low: 8336148766501648893, _high: 664613997892457936)
     var q = self.multipliedFullWidth(by: m).high

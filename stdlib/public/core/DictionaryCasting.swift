@@ -57,7 +57,7 @@ public func _dictionaryUpCast<DerivedKey, DerivedValue, BaseKey, BaseValue>(
   }!
 }
 
-@_alwaysEmitIntoClient
+@export(implementation)
 public func _dictionaryWitnessCast<SourceKey, SourceValue, TargetKey, TargetValue>(
   _ source: Dictionary<SourceKey, SourceValue>,
   _ keyWitness: (SourceKey) -> TargetKey,
