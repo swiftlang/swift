@@ -381,7 +381,8 @@ final class Big {
   return a[0] + a[1] + a[2] + a[3]
 }
 
-// An array literal in a loop, read on two paths.
+// An array literal in a loop, read on two paths. The indices are not
+// constant, so that the optimizer can't replace the elements with SSA values.
 // SIL-LABEL: sil hidden [noinline] @$s4main9arrayLoopyS2iF :
 // SIL:         alloc_ref{{.*}} [stack] [tail_elems $Int
 // SIL:       } // end sil function '$s4main9arrayLoopyS2iF'
@@ -389,7 +390,7 @@ final class Big {
   var s = 0
   for i in 0..<n {
     let a = [i, i * 2, i * 3]
-    if isOdd(i) { s += a[1] } else { s += a[2] }
+    if isOdd(i) { s += a[i % 3] } else { s += a[(i + 1) % 3] }
   }
   return s
 }
@@ -468,7 +469,7 @@ run("arrayOfClass") { arrayOfClass(1) }
 run("arrayOfString") { arrayOfString(1) }
 // OUTPUT: arrayMutate: 107 []
 run("arrayMutate") { arrayMutate(2) }
-// OUTPUT: arrayLoop: 26 []
+// OUTPUT: arrayLoop: 19 []
 run("arrayLoop") { arrayLoop(5) }
 // OUTPUT: done
 print("done")

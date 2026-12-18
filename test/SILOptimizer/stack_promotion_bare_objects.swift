@@ -49,6 +49,13 @@ final class StringCell {
 @inline(never) func isOdd(_ i: Int) -> Bool { i & 1 == 1 }
 @inline(never) func sink(_ i: Int) { if i == -12345 { print("unexpected") } }
 
+// Keeps an object in memory: the optimizer can't replace a stored property
+// with SSA values while its address is passed to a function that isn't
+// inlined. Only the property's address is passed, so the object can still be
+// bare. Without this, the optimizer can eliminate an ArrayCell entirely on
+// platforms where all of its Array operations are inlined.
+@inline(never) func touch(_ i: inout Int) { if i == -12345 { print("unexpected") } }
+
 // The object is mutated in a loop and its lifetime ends in one place.
 // SIL-LABEL: sil hidden [noinline] @$s4main9loopCountySiSaySiGF :
 // SIL:         alloc_ref [bare] [stack] $ArrayCell
@@ -61,7 +68,7 @@ final class StringCell {
   for x in a {
     c.a += x
     c.b.append(x)
-    sink(c.a)
+    touch(&c.a)
   }
   return c.a * 100 + c.b.count
 }
@@ -79,7 +86,7 @@ final class StringCell {
     if x < 0 { return c.a }
     c.a += x
     c.b.append(x)
-    sink(c.a)
+    touch(&c.a)
   }
   return c.a * 100 + c.b.count
 }
@@ -115,6 +122,7 @@ struct Wrap {
   var t = (ArrayCell(1, []), 0)
   while t.1 < n {
     t.0.a = t.0.a &* 2
+    touch(&t.0.a)
     t.0.b.append(t.1)
     t.1 += 1
   }
@@ -198,7 +206,7 @@ struct Iter<C: Collection>: IteratorProtocol {
     for j in 0..<i {
       c.a += j
       c.b.append(j)
-      sink(c.a)
+      touch(&c.a)
     }
     t += c.a + c.b.count
   }
