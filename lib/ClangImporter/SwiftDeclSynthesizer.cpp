@@ -3740,6 +3740,7 @@ static bool isSufficientlyTrivial(const clang::CXXRecordDecl *decl) {
 
   // Whether a base or field of this type makes the record non-trivial.
   auto isNonTrivial = [](clang::QualType t) {
+    t = getTransitiveElementOrValueType(t);
     // N.B. Use Type::getAsCXXRecordDecl() rather than reaching for
     // RecordType::getDecl(): the latter can be any declaration of the record,
     // and Swift attributes are not propagated across redeclarations.

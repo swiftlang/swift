@@ -67,6 +67,44 @@ struct MixedBase : Bad {
 template <class T, class U> struct Pair { T a; U b; };
 using UnsafePair = Pair<int *, Bad>;
 
+// expected-note@+1 {{this type has unknown escapability: its member 'ps' is a pointer or reference, and Swift cannot tell whether it owns what it points to}}
+struct HasPointerArray {
+  int *ps[2];
+};
+
+// expected-note@+1 {{this type has unknown escapability: its member 'ps' is a pointer or reference, and Swift cannot tell whether it owns what it points to}}
+struct HasPointerMultiDimArray {
+  int *ps[2][3];
+};
+
+typedef int *PointerArray[2];
+// expected-note@+1 {{this type has unknown escapability: its member 'ps' is a pointer or reference, and Swift cannot tell whether it owns what it points to}}
+struct HasPointerArrayTypedef {
+  PointerArray ps;
+};
+
+// expected-note@+1 {{'Bad' is annotated unsafe in C++}}
+struct HasBadArray {
+  Bad bads[2];
+};
+
+struct HasIntArray {
+  int xs[2];
+};
+
+struct SWIFT_NONESCAPABLE DirectView {
+  const int *p;
+};
+
+struct SWIFT_NONESCAPABLE HasDirectViewArray {
+  DirectView vs[2];
+};
+
+// expected-note@+1 {{this is a non-'Escapable' view whose lifetime dependency Swift cannot track}}
+struct SWIFT_NONESCAPABLE HasIndirectArray {
+  Indirect vs[2];
+};
+
 //--- test.swift
 import Rec
 
@@ -103,4 +141,37 @@ func useMixedBase(_ x: MixedBase) {
 func useUnsafePair(_ x: UnsafePair) {
   _ = x // expected-warning {{expression uses unsafe constructs but is not marked with 'unsafe'}}
   // expected-note@-1 {{reference to parameter 'x' involves unsafe type 'UnsafePair' (aka 'Pair<UnsafeMutablePointer<CInt>, Bad>')}}
+}
+
+func usePointerArray(_ x: HasPointerArray) {
+  _ = x // expected-warning {{expression uses unsafe constructs but is not marked with 'unsafe'}}
+  // expected-note@-1 {{reference to parameter 'x' involves unsafe type 'HasPointerArray'}}
+}
+
+func usePointerMultiDimArray(_ x: HasPointerMultiDimArray) {
+  _ = x // expected-warning {{expression uses unsafe constructs but is not marked with 'unsafe'}}
+  // expected-note@-1 {{reference to parameter 'x' involves unsafe type 'HasPointerMultiDimArray'}}
+}
+
+func usePointerArrayTypedef(_ x: HasPointerArrayTypedef) {
+  _ = x // expected-warning {{expression uses unsafe constructs but is not marked with 'unsafe'}}
+  // expected-note@-1 {{reference to parameter 'x' involves unsafe type 'HasPointerArrayTypedef'}}
+}
+
+func useBadArray(_ x: HasBadArray) {
+  _ = x // expected-warning {{expression uses unsafe constructs but is not marked with 'unsafe'}}
+  // expected-note@-1 {{reference to parameter 'x' involves unsafe type 'HasBadArray'}}
+}
+
+func useIntArray(_ x: HasIntArray) {
+  _ = x
+}
+
+func useDirectViewArray(_ x: borrowing HasDirectViewArray) {
+  _ = x
+}
+
+func useIndirectArray(_ x: borrowing HasIndirectArray) {
+  _ = x // expected-warning {{expression uses unsafe constructs but is not marked with 'unsafe'}}
+  // expected-note@-1 {{reference to parameter 'x' involves unsafe type 'HasIndirectArray'}}
 }

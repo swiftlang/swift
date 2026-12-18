@@ -177,7 +177,7 @@ bool isDirectViewTypeImpl(const clang::Type *type, Evaluator &eval,
     // A base or field that is neither self-contained nor itself a direct view
     // can dangle, which disqualifies the enclosing record.
     auto canDangle = [&](clang::QualType t) {
-      const clang::Type *ty = t.getTypePtr();
+      const clang::Type *ty = getTransitiveElementOrValueType(t).getTypePtr();
       return !isSelfContainedForDirectView(ty, eval) &&
              !isDirectViewTypeImpl(ty, eval, seen);
     };

@@ -6554,7 +6554,9 @@ computeClangTypeEscapability(Evaluator &evaluator,
   auto push = [&](const clang::Type *type,
                   const clang::CXXRecordDecl *demoter,
                   std::optional<Provenance> provenance) {
-    auto desugared = type->getUnqualifiedDesugaredType();
+    auto desugared =
+        getTransitiveElementOrValueType(clang::QualType(type, 0))
+            ->getUnqualifiedDesugaredType();
     auto [it, inserted] = seen.try_emplace(desugared, demoter);
     if (!inserted) {
       // Nothing new unless we can now settle what we could not before.
@@ -6664,13 +6666,6 @@ computeClangTypeEscapability(Evaluator &evaluator,
             importer::CxxUnknownEscapabilityReason::CannotDeriveFromMembers,
             recordDecl, recordDecl);
       }
-    } else if (type->isArrayType()) {
-      auto elemTy = cast<clang::ArrayType>(type)
-                        ->getElementType()
-                        ->getUnqualifiedDesugaredType();
-      maybePushToStack(elemTy);
-    } else if (const auto *vecTy = type->getAs<clang::VectorType>()) {
-      maybePushToStack(vecTy->getElementType()->getUnqualifiedDesugaredType());
     } else if (type->isAnyPointerType() || type->isBlockPointerType() ||
                type->isMemberPointerType() || type->isReferenceType()) {
       // pointer and reference types are currently imported as unknown
@@ -10347,7 +10342,8 @@ computeCxxValueSemantics(Evaluator &evaluator, const clang::Type *type,
         // performs full member-wise copy. Thus, if any member of this type is
         // ~Copyable, the type should also be ~Copyable.
         for (auto field : cxxRecordDecl->fields())
-          maybePushToStack(field->getType()->getUnqualifiedDesugaredType(),
+          maybePushToStack(getTransitiveElementOrValueType(field->getType())
+                               ->getUnqualifiedDesugaredType(),
                            /*isBase=*/false);
         for (auto base : cxxRecordDecl->bases())
           maybePushToStack(base.getType()->getUnqualifiedDesugaredType(),
@@ -10711,7 +10707,7 @@ computeClangDeclExplicitSafety(Evaluator &evaluator,
     }
 
     for (auto *field : recordDecl->fields()) {
-      if (isUnsafe(field->getType()))
+      if (isUnsafe(getTransitiveElementOrValueType(field->getType())))
         return unsafeBecause(importer::CxxUnsafetyReason::UnsafeField, field);
     }
   }
