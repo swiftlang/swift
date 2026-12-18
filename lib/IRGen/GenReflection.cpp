@@ -210,11 +210,19 @@ getRuntimeVersionThatSupportsDemanglingType(CanType type,
     Swift_6_0,
     Swift_6_1,
     Swift_6_2,
+    Swift_6_5,
     Swift_6_6,
 
     // Short-circuit if we find this requirement.
     Latest = Swift_6_6
   };
+
+  // A bare integer type can only appear when mangling a value-parameter
+  // constraint like `where N == <value>`. IRGen can't emit a metadata
+  // accessor for a bare integer type on its own (and would abort if we
+  // asked it to), so never report that a fallback is needed for one.
+  if (isa<IntegerType>(type))
+    return std::nullopt;
 
   VersionRequirement latestRequirement = None;
   auto addRequirement = [&](VersionRequirement req) -> bool {
@@ -226,6 +234,18 @@ getRuntimeVersionThatSupportsDemanglingType(CanType type,
   };
 
   (void) type.findIf([&](CanType t) -> bool {
+    if (auto integerType = dyn_cast<IntegerType>(t)) {
+      // Integer value parameters are mangled into symbolic type references,
+      // but the runtime demangler before Swift 6.5 only handled 32-bit
+      // integers, so values outside that range get garbled on older
+      // runtimes. Fall back to a metadata accessor for those deployment
+      // targets.
+      auto value = integerType->getValue().getSExtValue();
+      if (value > INT32_MAX || value < -INT32_MAX)
+        return addRequirement(Swift_6_5);
+      return false;
+    }
+
     if (auto fn = dyn_cast<AnyFunctionType>(t)) {
       auto isolation = fn->getIsolation();
       auto sendingResult = fn->hasSendingResult();
@@ -339,6 +359,7 @@ getRuntimeVersionThatSupportsDemanglingType(CanType type,
 
   switch (latestRequirement) {
   case Swift_6_6: return llvm::VersionTuple(6, 6);
+  case Swift_6_5: return llvm::VersionTuple(6, 5);
   case Swift_6_2: return llvm::VersionTuple(6, 2);
   case Swift_6_1: return llvm::VersionTuple(6, 1);
   case Swift_6_0: return llvm::VersionTuple(6, 0);
