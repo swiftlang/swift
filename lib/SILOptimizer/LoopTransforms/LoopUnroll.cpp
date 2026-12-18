@@ -733,8 +733,10 @@ static std::optional<UnrollRegion> canUnrollLoop(SILLoop *Loop,
                                                  DeadEndBlocks *deb) {
   UnrollRegion Region(Loop);
   for (auto *Inst : Region.instructions()) {
-    if (!Region.canDuplicate(Inst, deb))
+    if (!Region.canDuplicate(Inst, deb)) {
+      LLVM_DEBUG(llvm::dbgs() << "Not unrolling with instruction that cannot be duplicated:\n" << *Inst);
       return std::nullopt;
+    }
   }
   return Region;
 }
@@ -763,8 +765,10 @@ canAndShouldUnrollLoop(SILLoop *Loop, uint64_t TripCount,
   const bool isPackLoop = isPackIterationLoop(Loop);
   for (auto *Inst : Region.instructions()) {
     // We can unroll a loop if we can duplicate the instructions it holds.
-    if (!Region.canDuplicate(Inst, deb))
+    if (!Region.canDuplicate(Inst, deb)) {
+      LLVM_DEBUG(llvm::dbgs() << "Not unrolling with instruction that cannot be duplicated:\n" << *Inst);
       return std::nullopt;
+    }
     if (instructionInlineCost(*Inst) != InlineCost::Free)
       ++Cost;
     if (auto AI = FullApplySite::isa(Inst)) {
@@ -776,6 +780,7 @@ canAndShouldUnrollLoop(SILLoop *Loop, uint64_t TripCount,
       // called on their pack elements, so don't bail out on their unknown
       // callees.
       if (!Callee && !isPackLoop) {
+        LLVM_DEBUG(llvm::dbgs() << "Not unrolling loop with call to unknown callee:\n" << *AI);
         return std::nullopt;
       }
       if (Callee && getEligibleFunction(AI, InlineSelection::Everything, SRA)) {
@@ -784,8 +789,10 @@ canAndShouldUnrollLoop(SILLoop *Loop, uint64_t TripCount,
         Cost += Callee->size() * InsnsPerBB;
       }
     }
-    if (Cost * TripCount > SILLoopUnrollThreshold)
+    if (Cost * TripCount > SILLoopUnrollThreshold) {
+      LLVM_DEBUG(llvm::dbgs() << "Not unrolling, exceeds cost threshold (" << Cost << " * " << TripCount << " > " << SILLoopUnrollThreshold << ")\n");
       return std::nullopt;
+    }
   }
   return Region;
 }
@@ -998,7 +1005,6 @@ static bool tryToUnrollLoop(SILLoop *Loop, IsSelfRecursiveAnalysis *SRA,
 
   auto Region = canAndShouldUnrollLoop(Loop, CountedExit->TripCount, SRA, deb);
   if (!Region) {
-    LLVM_DEBUG(llvm::dbgs() << "Not unrolling, exceeds cost threshold\n");
     return false;
   }
 
@@ -1031,8 +1037,6 @@ static bool tryToUnrollPackLoop(SILLoop *Loop, DeadEndBlocks *deb,
 
   auto Region = canUnrollLoop(Loop, deb);
   if (!Region) {
-    LLVM_DEBUG(llvm::dbgs() << "Not unrolling, contains instruction(s) that "
-                               "cannot be duplicated\n");
     return false;
   }
 
