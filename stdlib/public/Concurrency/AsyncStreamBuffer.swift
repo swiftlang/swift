@@ -205,8 +205,8 @@ internal final class _AsyncStreamStorage<
     enum YieldAction: ~Copyable {
       case resume(
         consumer: Consumer,
-        element: Element,
-        yieldResult: Continuation.YieldResult
+        element: Element, // Future note: Swift 6 enabled? Replace with Disconnected<Element>
+        yieldResult: Continuation.YieldResult // Future note: Swift 6 enabled? Replace with Disconnected<Continuation.YieldResult>
       )
 
       case none(yieldResult: Continuation.YieldResult)
