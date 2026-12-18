@@ -2041,7 +2041,8 @@ swift::cloneFullApplySiteReplacingCallee(FullApplySite applySite,
                                applySite.getSubstitutionMap(), arguments,
                                options);
   }
-  case FullApplySiteKind::BeginApplyInst: {
+  case FullApplySiteKind::BeginApplyInst:
+  case FullApplySiteKind::TryBeginApplyInst: {
     llvm_unreachable("begin_apply support not implemented?!");
   }
   }

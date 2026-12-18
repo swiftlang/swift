@@ -1808,3 +1808,74 @@ bb0(%0 : @guaranteed $Wrapper):
   return %4 : $String
 }
 
+
+/////////////////////////
+// TryBeginApply Tests //
+/////////////////////////
+
+sil [ossa] @generic_throwing_coroutine : $@yield_once_2 @convention(thin) <T> (@in_guaranteed T) -> (@yields @in_guaranteed T, @error any Error) {
+bb0(%0 : $*T):
+  yield %0 : $*T, resume bb1, unwind bb2
+
+bb1:
+  %r = tuple ()
+  return %r : $()
+
+bb2:
+  unwind
+}
+
+sil [ossa] @generic_throwing_coroutine_caller : $@convention(thin) <T> (@in_guaranteed T) -> @error any Error {
+bb0(%0 : $*T):
+  %f = function_ref @generic_throwing_coroutine : $@yield_once_2 @convention(thin) <T> (@in_guaranteed T) -> (@yields @in_guaranteed T, @error any Error)
+  try_begin_apply %f<T>(%0) : $@yield_once_2 @convention(thin) <T> (@in_guaranteed T) -> (@yields @in_guaranteed T, @error any Error), normal bb1, error bb2
+
+bb1(%yield : $*T, %token : @guaranteed $Builtin.SILToken, %alloc : $*Builtin.SILToken):
+  end_apply %token as $()
+  dealloc_stack %alloc : $*Builtin.SILToken
+  %r = tuple ()
+  return %r : $()
+
+bb2(%error : @owned $any Error):
+  throw %error : $any Error
+}
+
+// The try_begin_apply of a generic coroutine is specialized, and so is a
+// generic function containing one, whose body is cloned.
+//
+// CHECK-LABEL: sil shared [ossa] @$s33generic_throwing_coroutine_callerBi32__Tg5 : $@convention(thin) (Builtin.Int32) -> @error any Error {
+// CHECK:         try_begin_apply {{%[0-9]+}}({{%[0-9]+}}) : $@yield_once_2 @convention(thin) (Builtin.Int32) -> (@yields @in_guaranteed Builtin.Int32, @error any Error), normal bb1, error bb2
+// CHECK-LABEL: } // end sil function '$s33generic_throwing_coroutine_callerBi32__Tg5'
+
+// CHECK-LABEL: sil [ossa] @test_try_begin_apply : $@convention(thin) (Builtin.Int32) -> @error any Error {
+// CHECK:         try_begin_apply {{%[0-9]+}}({{%[0-9]+}}) : $@yield_once_2 @convention(thin) (Builtin.Int32) -> (@yields @in_guaranteed Builtin.Int32, @error any Error), normal bb1, error bb3
+// CHECK:         {{%[0-9]+}} = function_ref @$s33generic_throwing_coroutine_callerBi32__Tg5
+// CHECK-LABEL: } // end sil function 'test_try_begin_apply'
+sil [ossa] @test_try_begin_apply : $@convention(thin) (Builtin.Int32) -> @error any Error {
+bb0(%0 : $Builtin.Int32):
+  %a = alloc_stack $Builtin.Int32
+  store %0 to [trivial] %a : $*Builtin.Int32
+  %f = function_ref @generic_throwing_coroutine : $@yield_once_2 @convention(thin) <T> (@in_guaranteed T) -> (@yields @in_guaranteed T, @error any Error)
+  try_begin_apply %f<Builtin.Int32>(%a) : $@yield_once_2 @convention(thin) <T> (@in_guaranteed T) -> (@yields @in_guaranteed T, @error any Error), normal bb1, error bb3
+
+bb1(%yield : $*Builtin.Int32, %token : @guaranteed $Builtin.SILToken, %alloc : $*Builtin.SILToken):
+  end_apply %token as $()
+  dealloc_stack %alloc : $*Builtin.SILToken
+  %c = function_ref @generic_throwing_coroutine_caller : $@convention(thin) <T> (@in_guaranteed T) -> @error any Error
+  try_apply %c<Builtin.Int32>(%a) : $@convention(thin) <T> (@in_guaranteed T) -> @error any Error, normal bb2, error bb4
+
+bb2(%v : $()):
+  dealloc_stack %a : $*Builtin.Int32
+  %r = tuple ()
+  return %r : $()
+
+bb3(%error : @owned $any Error):
+  br bb5(%error : $any Error)
+
+bb4(%error2 : @owned $any Error):
+  br bb5(%error2 : $any Error)
+
+bb5(%error3 : @owned $any Error):
+  dealloc_stack %a : $*Builtin.Int32
+  throw %error3 : $any Error
+}

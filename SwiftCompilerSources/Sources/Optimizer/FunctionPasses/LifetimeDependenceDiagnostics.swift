@@ -464,7 +464,7 @@ private struct LifetimeVariable {
       self = .init(introducer: vta.operand.value, context)
     case .yield(let result):
       // TODO: bridge VarDecl for FunctionConvention.Yields
-      self = .init(introducer: result, context)
+      self = .init(introducer: result.value, context)
     case .storeBorrow(let sb):
       self = .init(dependent: sb.source, context)
     case .pointer(let ptrToAddr):

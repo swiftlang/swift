@@ -1374,6 +1374,32 @@ SILCloner<ImplClass>::visitTryApplyInst(TryApplyInst *Inst) {
 
 template<typename ImplClass>
 void
+SILCloner<ImplClass>::visitTryBeginApplyInst(TryBeginApplyInst *Inst) {
+  auto Args = getOpValueArray<8>(Inst->getArguments());
+  std::optional<SmallVector<SILLocation, 8>> ArgLocs;
+  if (auto srcLocs = Inst->getArgumentLocs()) {
+    ArgLocs.emplace();
+    ArgLocs->reserve(srcLocs->size());
+    for (auto en : llvm::enumerate(*srcLocs))
+      ArgLocs->push_back(getOpArgumentLocation(en.value(), en.index()));
+  }
+  getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
+  recordClonedInstruction(
+      Inst, getBuilder().createTryBeginApply(
+                getOpLocation(Inst->getLoc()), getOpValue(Inst->getCallee()),
+                getOpSubstitutionMap(Inst->getSubstitutionMap()), Args,
+                getOpBasicBlock(Inst->getNormalBB()),
+                getOpBasicBlock(Inst->getErrorBB()), Inst->getApplyOptions(),
+                GenericSpecializationInformation::create(Inst, getBuilder()),
+                /*isolationCrossing=*/std::nullopt,
+                /*normalCount=*/ProfileCounter(),
+                /*errorCount=*/ProfileCounter(),
+                ArgLocs ? std::optional<ArrayRef<SILLocation>>(*ArgLocs)
+                        : std::nullopt));
+}
+
+template<typename ImplClass>
+void
 SILCloner<ImplClass>::visitPartialApplyInst(PartialApplyInst *Inst) {
   auto Args = getOpValueArray<8>(Inst->getArguments());
   std::optional<SmallVector<SILLocation, 8>> ArgLocs;

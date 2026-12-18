@@ -1564,39 +1564,41 @@ void SILSerializer::writeSILInstruction(const SILInstruction &SI) {
                       SI.getModule().getSourceManager());
     break;
   }
-  case SILInstructionKind::TryApplyInst: {
+  case SILInstructionKind::TryApplyInst:
+  case SILInstructionKind::TryBeginApplyInst: {
     // Format: attributes such as transparent and number of substitutions,
     // the callee's substituted and unsubstituted types, a value for
     // the callee and a list of values for the arguments. Each value in the list
     // is represented with 2 IDs: ValueID and ValueResultNumber. The final two
     // entries in the list are the basic block destinations. The record
     // is followed by the substitution list.
-    const TryApplyInst *AI = cast<TryApplyInst>(&SI);
+    FullApplySite AI(const_cast<SILInstruction *>(&SI));
+    auto *term = cast<TryApplyInstBase>(&SI);
     SmallVector<ValueID, 4> Args;
-    for (auto Arg: AI->getArguments()) {
+    for (auto Arg: AI.getArguments()) {
       Args.push_back(addValueRef(Arg));
     }
-    Args.push_back(BasicBlockMap[AI->getNormalBB()]);
-    Args.push_back(BasicBlockMap[AI->getErrorBB()]);
+    Args.push_back(BasicBlockMap[term->getNormalBB()]);
+    Args.push_back(BasicBlockMap[term->getErrorBB()]);
 
     auto callerIsolation = swift::ActorIsolation::Unspecified;
     auto calleeIsolation = swift::ActorIsolation::Unspecified;
-    if (auto isolationCrossing = AI->getIsolationCrossing()) {
+    if (auto isolationCrossing = AI.getIsolationCrossing()) {
       callerIsolation = isolationCrossing->getCallerIsolation();
       calleeIsolation = isolationCrossing->getCalleeIsolation();
     }
 
     SILInstApplyLayout::emitRecord(
         Out, ScratchRecord, SILAbbrCodes[SILInstApplyLayout::Code],
-        SIL_TRY_APPLY, unsigned(AI->getApplyOptions().toRaw()),
-        unsigned(AI->getArgumentLocs().has_value()),
-        S.addSubstitutionMapRef(AI->getSubstitutionMap()),
-        S.addTypeRef(AI->getCallee()->getType().getRawASTType()),
-        S.addTypeRef(AI->getSubstCalleeType()), addValueRef(AI->getCallee()),
+        isa<TryBeginApplyInst>(&SI) ? SIL_TRY_BEGIN_APPLY : SIL_TRY_APPLY,
+        unsigned(AI.getApplyOptions().toRaw()),
+        unsigned(AI.getArgumentLocs().has_value()),
+        S.addSubstitutionMapRef(AI.getSubstitutionMap()),
+        S.addTypeRef(AI.getCallee()->getType().getRawASTType()),
+        S.addTypeRef(AI.getSubstCalleeType()), addValueRef(AI.getCallee()),
         unsigned(callerIsolation), unsigned(calleeIsolation),
         /*unresolved*/ unsigned(false), Args);
-    writeApplyArgLocs(ApplySite(const_cast<TryApplyInst *>(AI)),
-                      SI.getModule().getSourceManager());
+    writeApplyArgLocs(AI, SI.getModule().getSourceManager());
     break;
   }
   case SILInstructionKind::PartialApplyInst: {

@@ -97,7 +97,7 @@ struct LifetimeDependence : CustomStringConvertible {
       case .access, .local, .global, .unknown:
         break        
       case let .yield(value):
-        precondition(value.definingInstruction is BeginApplyInst)
+        precondition(value.coroutineApplySite != nil)
       case let .owned(value):
         precondition(value.ownership == .owned)
       case let .borrowed(beginBorrow):
@@ -488,16 +488,15 @@ extension LifetimeDependence.Scope {
     }
   }
 
-  private init(yield result: MultipleValueInstructionResult) {
+  private init(yield result: YieldedAddress) {
     // Consider an @in yield an .initialized scope because we must find the destroys.
-    let apply = result.parentInstruction as! FullApplySite
-    if apply.convention(of: result).isIndirectIn {
+    if result.convention.isIndirectIn {
       self = .initialized(.yield(result))
       return
     }
     // @inout arguments belong to the coroutine because they are valid for the duration of the yield, and, if local
     // mutation or reassignment were relevant, then the dependence would be on an access scope instead.
-    self = .yield(result)
+    self = .yield(result.value)
   }
 }
 
@@ -577,8 +576,10 @@ extension LifetimeDependence.Scope {
       return range
     case let .yield(value):
       // This assumes @inout or @in_guaranteed convention.
-      let def = value.definingInstruction!
-      var range = InstructionRange(begin: def, context)
+      let def = value.coroutineApplySite!
+      var range = InstructionRange(begin: def.suspendedBlock == def.parentBlock
+                                     ? def : def.suspendedBlock.instructions.first!,
+                                   context)
       _ = BorrowingInstruction(def)!.visitScopeEndingOperands(context) {
         range.insert($0.instruction)
         return .continueWalk
@@ -1040,7 +1041,7 @@ extension LifetimeDependenceDefUseWalker {
     switch operand.instruction {
     case let ba as BeginAccessInst:
       return walkDownAddressUses(of: ba)
-    case let ba as BeginApplyInst:
+    case let ba as any CoroutineApplySite:
       // visitAppliedUse only calls scopedAddressUse for ~Escapable
       // arguments that are not propagated to a result. Here, we only
       // care about the scope of the call.
@@ -1145,10 +1146,10 @@ extension LifetimeDependenceDefUseWalker {
       return walkDownUses(of: bfi, using: operand)
     case let .storeBorrow(sbi):
       return walkDownAddressUses(of: sbi)
-    case let .beginApply(bai):
+    case .beginApply, .tryBeginApply:
       // First, visit the uses of any non-Escapable yields. The yielded value may be copied and used outside the
       // coroutine scope.  Now, visit the uses of the begin_apply token. This adds the coroutine scope itself to the
-      for yield in bai.yieldedValues {
+      for yield in (borrowInst.instruction as! any CoroutineApplySite).yieldedValues {
         if walkDownUses(of: yield, using: operand) == .abortWalk {
           return .abortWalk
         }
@@ -1375,7 +1376,7 @@ extension LifetimeDependenceDefUseWalker {
     }
     // Regardless of lifetime dependencies, consider the operand to be
     // use for the duration of the call.
-    if apply is BeginApplyInst {
+    if apply is any CoroutineApplySite {
       return scopedAddressUse(of: operand)
     }
     return leafUse(of: operand)
@@ -1651,9 +1652,8 @@ extension LifetimeDependenceUseDefAddressWalker {
       return walkUp(newLifetime: vta.operand.value)
     case let .yield(yieldedAddress):
       // Ignore access scopes for @in or @in_guaranteed yields when all scopes are reads.
-      let apply = yieldedAddress.definingInstruction as! FullApplySite
-      if apply.convention(of: yieldedAddress).isIndirectIn && access.isOnlyReadAccess {
-        return addressIntroducer(yieldedAddress, access: access)
+      if yieldedAddress.convention.isIndirectIn && access.isOnlyReadAccess {
+        return addressIntroducer(yieldedAddress.value, access: access)
       }
     case .storeBorrow(let sb):
       // Walk up through a store into a temporary.

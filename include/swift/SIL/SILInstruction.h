@@ -3556,6 +3556,7 @@ public:
 class EndApplyInst;
 class AbortApplyInst;
 class EndBorrowInst;
+class CoroutineApplySite;
 
 struct EndApplyFilter {
   std::optional<Operand*> operator()(Operand *use) const;
@@ -3685,18 +3686,13 @@ class EndApplyInst
   EndApplyInst(SILDebugLocation debugLoc, SILValue beginApplyToken,
                SILType Ty)
     : UnaryInstructionBase(debugLoc, beginApplyToken, Ty) {
-    assert(isaResultOf<BeginApplyInst>(beginApplyToken) &&
-           isaResultOf<BeginApplyInst>(beginApplyToken)->isBeginApplyToken());
+    assert(beginApplyToken->isBeginApplyToken());
   }
 
 public:
-  MultipleValueInstructionResult *getToken() const {
-    return getAsResultOf<BeginApplyInst>(getOperand());
-  }
+  SILValue getToken() const { return getOperand(); }
 
-  BeginApplyInst *getBeginApply() const {
-    return getToken()->getParent<BeginApplyInst>();
-  }
+  CoroutineApplySite getBeginApply() const;
 };
 
 inline std::optional<Operand*>
@@ -10921,6 +10917,7 @@ public:
     case TermKind::SwitchEnumInst:
     case TermKind::SwitchValueInst:
     case TermKind::TryApplyInst:
+    case TermKind::TryBeginApplyInst:
     case TermKind::AwaitAsyncContinuationInst:
     case TermKind::DynamicMethodBranchInst:
       return true;
@@ -12134,6 +12131,58 @@ class TryApplyInst final
          std::optional<ApplyIsolationCrossing> isolationCrossing,
          ProfileCounter normalCount, ProfileCounter errorCount,
          std::optional<ArrayRef<SILLocation>> argLocs = std::nullopt);
+};
+
+/// TryBeginApplyInst - Represents the beginning of the full application of a
+/// yield_once_2 coroutine that can throw before it yields.
+///
+/// The normal block's arguments are the yielded values, the token and the
+/// callee allocation. The error block's argument is the error.
+class TryBeginApplyInst final
+    : public InstructionBase<
+          SILInstructionKind::TryBeginApplyInst,
+          ApplyInstBase<TryBeginApplyInst, TryApplyInstBase>>,
+      public llvm::TrailingObjects<TryBeginApplyInst, Operand, SILLocation> {
+  friend SILBuilder;
+
+  TryBeginApplyInst(SILDebugLocation debugLoc, SILValue callee,
+                    SILType substCalleeType, SubstitutionMap substitutions,
+                    ArrayRef<SILValue> args,
+                    ArrayRef<SILValue> typeDependentOperands,
+                    std::optional<ArrayRef<SILLocation>> argLocs,
+                    SILBasicBlock *normalBB, SILBasicBlock *errorBB,
+                    ApplyOptions options,
+                    const GenericSpecializationInformation *specializationInfo,
+                    std::optional<ApplyIsolationCrossing> isolationCrossing,
+                    ProfileCounter normalCount, ProfileCounter errorCount);
+
+  static TryBeginApplyInst *
+  create(SILDebugLocation debugLoc, SILValue callee,
+         SubstitutionMap substitutions, ArrayRef<SILValue> args,
+         SILBasicBlock *normalBB, SILBasicBlock *errorBB, ApplyOptions options,
+         SILFunction &parentFunction,
+         const GenericSpecializationInformation *specializationInfo,
+         std::optional<ApplyIsolationCrossing> isolationCrossing,
+         ProfileCounter normalCount, ProfileCounter errorCount,
+         std::optional<ArrayRef<SILLocation>> argLocs = std::nullopt);
+
+public:
+  /// Computes the types and ownership kinds of the normal block's arguments
+  /// for a call from \p parentFunction to \p substCalleeType.
+  static void getNormalBlockArgumentTypes(
+      SILFunction &parentFunction, CanSILFunctionType substCalleeType,
+      SmallVectorImpl<SILType> &types,
+      SmallVectorImpl<ValueOwnershipKind> &ownerships);
+
+  unsigned getNumYields() const {
+    return getSubstCalleeType()->getNumYields();
+  }
+
+  ArrayRef<SILArgument *> getYieldedValues() const;
+
+  SILArgument *getTokenArgument() const;
+
+  SILArgument *getCalleeAllocationArgument() const;
 };
 
 /// DifferentiableFunctionInst - creates a `@differentiable` function-typed

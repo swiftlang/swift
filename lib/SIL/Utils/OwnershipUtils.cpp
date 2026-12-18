@@ -688,10 +688,15 @@ bool BorrowingOperand::hasEmptyRequiredEndingUses() const {
   switch (kind) {
   case BorrowingOperandKind::Invalid:
     llvm_unreachable("Using invalid case");
+  case BorrowingOperandKind::BeginApply:
+    if (auto *tbai = dyn_cast<TryBeginApplyInst>(op->getUser())) {
+      return llvm::any_of(tbai->getNormalBB()->getArguments(),
+                          [](SILArgument *arg) { return !arg->use_empty(); });
+    }
+    LLVM_FALLTHROUGH;
   case BorrowingOperandKind::BeginBorrow:
   case BorrowingOperandKind::BorrowedFrom:
   case BorrowingOperandKind::StoreBorrow:
-  case BorrowingOperandKind::BeginApply:
   case BorrowingOperandKind::BeginAsyncLet:
   case BorrowingOperandKind::PartialApplyStack:
   case BorrowingOperandKind::MarkDependenceNonEscaping:
@@ -758,7 +763,7 @@ bool BorrowingOperand::visitScopeEndingUses(
   }
   case BorrowingOperandKind::BeginApply: {
     bool deadApply = true;
-    for (auto *use : cast<BeginApplyInst>(op->getUser())->getEndApplyUses()) {
+    for (auto *use : CoroutineApplySite(op->getUser()).getEndApplyUses()) {
       deadApply = false;
       if (!visitScopeEnd(use))
         return false;
@@ -891,7 +896,7 @@ SILValue BorrowingOperand::getScopeIntroducingUserResult() const {
     return SILValue();
 
   case BorrowingOperandKind::BeginApply:
-    return cast<BeginApplyInst>(op->getUser())->getTokenResult();
+    return CoroutineApplySite(op->getUser()).getToken();
 
   default:
     return getBorrowIntroducingUserResult();

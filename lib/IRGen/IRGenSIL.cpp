@@ -1596,9 +1596,13 @@ public:
   void visitIndexRawPointerInst(IndexRawPointerInst *i);
 
   void visitBeginApplyInst(BeginApplyInst *i);
+  void visitTryBeginApplyInst(TryBeginApplyInst *i) {
+    // TODO: Emit try_begin_apply.
+    llvm_unreachable("try_begin_apply is not supported in IRGen yet");
+  }
   void visitEndApplyInst(EndApplyInst *i);
   void visitAbortApplyInst(AbortApplyInst *i);
-  void visitEndApply(BeginApplyInst *i, EndApplyInst *ei = nullptr);
+  void visitEndApply(CoroutineApplySite i, EndApplyInst *ei = nullptr);
 
   void visitUnreachableInst(UnreachableInst *i);
   void visitBranchInst(BranchInst *i);
@@ -5241,12 +5245,12 @@ void IRGenSILFunction::visitAbortApplyInst(AbortApplyInst *i) {
   visitEndApply(i->getBeginApply());
 }
 
-void IRGenSILFunction::visitEndApply(BeginApplyInst *i, EndApplyInst *ei) {
-  const auto &coroutine = getLoweredCoroutine(i->getTokenResult());
+void IRGenSILFunction::visitEndApply(CoroutineApplySite i, EndApplyInst *ei) {
+  const auto &coroutine = getLoweredCoroutine(i.getToken());
   bool isAbort = ei == nullptr;
 
   // Lower the return value in the callee's generic context.
-  auto origCalleeType = i->getOrigCalleeType();
+  auto origCalleeType = i.getOrigCalleeType();
   GenericContextScope scope(IGM, origCalleeType->getInvocationGenericSignature());
 
   auto sig = Signature::forCoroutineContinuation(IGM, origCalleeType);

@@ -212,6 +212,15 @@ void swift::getEdgeArgs(TermInst *T, unsigned edgeIdx, SILBasicBlock *newEdgeBB,
     return;
   }
 
+  case SILInstructionKind::TryBeginApplyInst: {
+    // The normal block must have the try_begin_apply as its only predecessor.
+    ASSERT(edgeIdx == 1 && "cannot split the normal edge of try_begin_apply");
+    auto *errorArg = cast<TryBeginApplyInst>(T)->getErrorBB()->getArgument(0);
+    args.push_back(newEdgeBB->createPhiArgument(errorArg->getType(),
+                                                errorArg->getOwnershipKind()));
+    return;
+  }
+
   case SILInstructionKind::YieldInst:
     // The edges from 'yield' never have branch arguments.
     return;

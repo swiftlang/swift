@@ -84,6 +84,11 @@ bool SILInliner::canInlineApplySite(FullApplySite apply) {
     }
   }
 
+  // TODO: Inline try_begin_apply.
+  if (isa<TryBeginApplyInst>(apply)) {
+    return false;
+  }
+
   return true;
 }
 
@@ -703,6 +708,8 @@ void SILInlineCloner::cloneInline(ArrayRef<SILValue> AppliedArgs) {
     endBorrowInsertPts.push_back(&*tai->getErrorBB()->begin());
     break;
   }
+  case FullApplySiteKind::TryBeginApplyInst:
+    llvm_unreachable("try_begin_apply cannot be inlined");
   }
 
   // Then insert end_borrow in our end borrow block and in the throw
@@ -820,6 +827,8 @@ void SILInlineCloner::visitTerminator(SILBasicBlock *BB) {
              && "apply of a function with error result must be non-throwing");
       getBuilder().createUnreachable(Loc);
       return;
+    case FullApplySiteKind::TryBeginApplyInst:
+      llvm_unreachable("try_begin_apply cannot be inlined");
     case FullApplySiteKind::TryApplyInst:
       auto tryAI = cast<TryApplyInst>(Apply);
       auto returnedValue = getMappedValue(TI->getOperand());
@@ -843,6 +852,8 @@ void SILInlineCloner::visitTerminator(SILBasicBlock *BB) {
              && "apply of a function with error result must be non-throwing");
       getBuilder().createUnreachable(Loc);
       return;
+    case FullApplySiteKind::TryBeginApplyInst:
+      llvm_unreachable("try_begin_apply cannot be inlined");
     case FullApplySiteKind::TryApplyInst:
       auto tryAI = cast<TryApplyInst>(Apply);
       getBuilder().createBranch(Loc, tryAI->getErrorBB());
@@ -1430,6 +1441,7 @@ InlineCost swift::instructionInlineCost(SILInstruction &I) {
   case SILInstructionKind::AbortApplyInst:
   case SILInstructionKind::ApplyInst:
   case SILInstructionKind::TryApplyInst:
+  case SILInstructionKind::TryBeginApplyInst:
   case SILInstructionKind::AllocBoxInst:
   case SILInstructionKind::AllocExistentialBoxInst:
   case SILInstructionKind::AllocRefInst:

@@ -752,3 +752,31 @@ bb3:
   %ret = tuple ()
   return %ret : $()
 }
+
+// The callee allocation of a try_begin_apply is live from the start of its
+// normal block.
+//
+// CHECK-LABEL: sil [ossa] @test_try_begin_apply_allocation
+// CHECK:         [[A:%.*]] = alloc_stack $Int
+// CHECK:       bb1({{%.*}} : $Builtin.Int64, [[TOKEN:%.*]] : @guaranteed $Builtin.SILToken, [[ALLOC:%.*]] : $*Builtin.SILToken):
+// CHECK-NEXT:    {{%.*}} = end_apply [[TOKEN]] as $()
+// CHECK-NEXT:    dealloc_stack [[ALLOC]]
+// CHECK-NEXT:    dealloc_stack [[A]]
+// CHECK-LABEL: // end sil function 'test_try_begin_apply_allocation'
+sil [ossa] @test_try_begin_apply_allocation : $@convention(thin) () -> @error any Error {
+bb0:
+  specify_test "stack_nesting_fixup"
+  %a = alloc_stack $Int
+  try_begin_apply undef() : $@yield_once_2 @convention(thin) () -> (@yields Builtin.Int64, @error any Error), normal bb1, error bb2
+
+bb1(%yield : $Builtin.Int64, %token : @guaranteed $Builtin.SILToken, %alloc : $*Builtin.SILToken):
+  end_apply %token as $()
+  dealloc_stack %a : $*Int
+  dealloc_stack %alloc : $*Builtin.SILToken
+  %r = tuple ()
+  return %r : $()
+
+bb2(%e : @owned $any Error):
+  dealloc_stack %a : $*Int
+  throw %e : $any Error
+}

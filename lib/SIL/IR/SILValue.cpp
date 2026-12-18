@@ -196,10 +196,16 @@ bool ValueBase::isGuaranteedForwarding() const {
 }
 
 bool ValueBase::isBeginApplyToken() const {
-  auto *result = isaResultOf<BeginApplyInst>(this);
-  if (!result)
-    return false;
-  return result->isBeginApplyToken();
+  if (auto *result = isaResultOf<BeginApplyInst>(this)) {
+    return result->isBeginApplyToken();
+  }
+  // Only a try_begin_apply token may be a block argument of SILToken type.
+  // This doesn't look at the terminator, which the cloner creates only after
+  // the instructions in its successors.
+  if (isa<SILPhiArgument>(this)) {
+    return getType().isObject() && getType().is<SILTokenType>();
+  }
+  return false;
 }
 
 bool ValueBase::isBorrowAccessorResult() const {
@@ -216,19 +222,17 @@ bool ValueBase::isBorrowAccessorResult() const {
 }
 
 bool ValueBase::isGuaranteedCoroutineYield() const {
-  auto *result = isaResultOf<BeginApplyInst>(this);
-  if (!result)
+  auto *self = const_cast<ValueBase *>(this);
+  auto coroutine = CoroutineApplySite::forYieldedValue(self);
+  if (!coroutine)
     return false;
 
-  // Only the yielded values are interesting; skip the token and the
-  // callee-allocation result.
-  auto *bai = result->getParent<BeginApplyInst>();
-  auto yieldedValues = bai->getYieldedValues();
-  unsigned index = result->getIndex();
-  if (index >= yieldedValues.size())
-    return false;
-
-  return bai->getSubstCalleeConv().getYields()[index].isGuaranteedInCallee();
+  for (unsigned i : range(coroutine.getNumYields())) {
+    if (coroutine.getYieldedValue(i) == self) {
+      return coroutine.getSubstCalleeConv().getYields()[i].isGuaranteedInCallee();
+    }
+  }
+  return false;
 }
 
 bool ValueBase::hasDebugTrace() const {

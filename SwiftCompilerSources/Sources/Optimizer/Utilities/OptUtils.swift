@@ -374,6 +374,16 @@ extension ApplySite {
       beginApply.replace(with: newApply, context)
       return newApply
 
+    case let tryBeginApply as TryBeginApplyInst:
+      let newApply = builder.createTryBeginApply(function: calleeRef,
+                                                 tryBeginApply.substitutionMap,
+                                                 arguments: newArguments,
+                                                 normalBlock: tryBeginApply.normalBlock,
+                                                 errorBlock: tryBeginApply.errorBlock,
+                                                 argumentLocationsFrom: self)
+      context.erase(instruction: tryBeginApply)
+      return newApply
+
     default:
       fatalError("unknown apply")
     }

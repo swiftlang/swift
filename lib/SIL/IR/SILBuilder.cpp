@@ -688,8 +688,10 @@ void SILBuilder::emitScopedBorrowOperation(SILLocation loc, SILValue original,
 }
 
 EndBorrowInst *SILBuilder::createEndBorrow(SILLocation loc, SILValue borrowedValue) {
-  ASSERT(!SILArgument::isTerminatorResult(borrowedValue) &&
-             "terminator results do not have end_borrow");
+  ASSERT((!SILArgument::isTerminatorResult(borrowedValue) ||
+          borrowedValue->isBeginApplyToken()) &&
+         "terminator results do not have end_borrow, except a "
+         "try_begin_apply token");
   ASSERT(!isa<SILFunctionArgument>(borrowedValue) &&
          "Function arguments should never have an end_borrow");
   updateReborrowFlags(borrowedValue);

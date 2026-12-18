@@ -399,6 +399,7 @@ static bool hasOpaqueArchetype(TypeExpansionContext context,
   case SILInstructionKind::PartialApplyInst:
   case SILInstructionKind::TryApplyInst:
   case SILInstructionKind::BeginApplyInst:
+  case SILInstructionKind::TryBeginApplyInst:
     // Check substitution map.
     auto apply = ApplySite(&inst);
     auto subs = apply.getSubstitutionMap();

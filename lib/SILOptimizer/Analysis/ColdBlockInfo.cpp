@@ -117,6 +117,7 @@ static bool isColdTerminator(const TermInst *term) {
   case TermKind::CheckedCastBranchInst:
   case TermKind::CheckedCastAddrBranchInst:
   case TermKind::TryApplyInst:
+  case TermKind::TryBeginApplyInst:
   case TermKind::YieldInst:
   case TermKind::ReturnInst:
   case TermKind::ReturnBorrowInst:

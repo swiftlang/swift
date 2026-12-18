@@ -819,3 +819,33 @@ bb4:
 bb5:
   unreachable
 }
+
+// The token of a try_begin_apply is ended with end_borrow on a dead-end path.
+//
+// CHECK-LABEL: sil [ossa] @try_begin_apply_token_dead_end :
+// CHECK:       bb1({{%[0-9]+}} : $Builtin.Int64, [[TOKEN:%[0-9]+]] : @guaranteed $Builtin.SILToken, {{%[0-9]+}} : $*Builtin.SILToken):
+// CHECK-NEXT:    cond_br undef, bb2, bb3
+// CHECK:       bb2:
+// CHECK-NEXT:    end_borrow [[TOKEN]]
+// CHECK-NEXT:    unreachable
+// CHECK-LABEL: } // end sil function 'try_begin_apply_token_dead_end'
+sil [ossa] @try_begin_apply_token_dead_end : $@convention(thin) () -> @error any Error {
+bb0:
+  specify_test "lifetime_completion"
+  try_begin_apply undef() : $@yield_once_2 @convention(thin) () -> (@yields Builtin.Int64, @error any Error), normal bb1, error bb4
+
+bb1(%yield : $Builtin.Int64, %token : @guaranteed $Builtin.SILToken, %alloc : $*Builtin.SILToken):
+  cond_br undef, bb2, bb3
+
+bb2:
+  unreachable
+
+bb3:
+  end_apply %token as $()
+  dealloc_stack %alloc : $*Builtin.SILToken
+  %r = tuple ()
+  return %r : $()
+
+bb4(%error : @owned $any Error):
+  throw %error : $any Error
+}

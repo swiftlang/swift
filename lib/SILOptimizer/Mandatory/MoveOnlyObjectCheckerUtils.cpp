@@ -624,7 +624,7 @@ bool MoveOnlyObjectCheckerPImpl::eraseMarkWithCopiedOperand(
   //   %copy = copy_value %borrowed_return
   //   %mark = mark_unresolved_noncopyable_value [no_consume_or_assign]
   //   %copy
-  if (isa_and_nonnull<BeginApplyInst>(orig->getDefiningInstruction()) ||
+  if (CoroutineApplySite::forYieldedValue(orig) ||
       isa_and_nonnull<ApplyInst>(orig->getDefiningInstruction())) {
     if (orig->getOwnershipKind() == OwnershipKind::Guaranteed) {
       for (auto *use : markedInst->getConsumingUses()) {

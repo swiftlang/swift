@@ -175,6 +175,7 @@ static bool hasExpectedUsesOfNoEscapePartialApply(Operand *partialApplyUse) {
   case SILInstructionKind::ApplyInst:
   case SILInstructionKind::TryApplyInst:
   case SILInstructionKind::BeginApplyInst:
+  case SILInstructionKind::TryBeginApplyInst:
     // The partial_apply must be passed to a @noescape argument type, but that
     // is already checked by the SIL verifier.
     return true;

@@ -2839,6 +2839,9 @@ protected:
 
       case FullApplySiteKind::TryApplyInst:
         return cast<TryApplyInst>(apply)->getErrorBB()->begin();
+
+      case FullApplySiteKind::TryBeginApplyInst:
+        llvm_unreachable("try_begin_apply is not supported with opaque values");
     }
     llvm_unreachable("covered switch");
   }
@@ -2956,6 +2959,8 @@ void ApplyRewriter::convertApplyWithIndirectResults() {
     // BeginApply does not need to be rewritten. It's argument list is not
     // polluted with indirect results.
     break;
+  case FullApplySiteKind::TryBeginApplyInst:
+    llvm_unreachable("try_begin_apply is not supported with opaque values");
   };
 
   // Replace all results of the original call that remain direct. ApplyRewriter
@@ -3077,7 +3082,8 @@ SILBasicBlock::iterator ApplyRewriter::getResultInsertionPoint() {
     auto *tryApply = cast<TryApplyInst>(apply.getInstruction());
     return tryApply->getNormalBB()->begin();
   }
-  case FullApplySiteKind::BeginApplyInst: {
+  case FullApplySiteKind::BeginApplyInst:
+  case FullApplySiteKind::TryBeginApplyInst: {
     llvm_unreachable("coroutines don't have indirect results");
   }
   }
@@ -4353,6 +4359,10 @@ protected:
 
   void visitBeginApplyInst(BeginApplyInst *bai) {
     CallArgRewriter(bai, pass).rewriteIndirectArgument(use);
+  }
+
+  void visitTryBeginApplyInst(TryBeginApplyInst *tbai) {
+    unimplementedOpaqueUse(tbai);
   }
 
   void visitYieldInst(YieldInst *yield) {
@@ -5969,6 +5979,8 @@ static void rewriteIndirectApply(ApplySite anyApply,
     ApplyRewriter(apply, pass).convertBeginApplyWithOpaqueYield();
     break;
   }
+  case FullApplySiteKind::TryBeginApplyInst:
+    llvm_unreachable("try_begin_apply is not supported with opaque values");
   }
 
   if (!apply.getInstruction()->isDeleted()) {
