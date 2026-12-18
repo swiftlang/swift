@@ -42,7 +42,9 @@ struct HasIter {
   Iter get() const;
 };
 
-// A view projected out of a self-contained type can outlive what it views.
+// A non-escapable view projected out of a self-contained type is not a
+// projection Swift cannot check: its lifetime annotation says it borrows
+// 'self', and Swift enforces that.
 struct SWIFT_NONESCAPABLE Slice {
   const int *p;
 };
@@ -51,7 +53,6 @@ struct SelfContained {
   void *ptr;
   SelfContained(const SelfContained &);
 
-  // expected-note@+1 {{this returns a view into a type that owns its storage}}
   Slice slice() const [[clang::lifetimebound]];
 };
 
@@ -89,9 +90,11 @@ func useIterator(_ h: HasIter) {
 }
 
 func useView(_ s: SelfContained) {
+  // Only the owner's type is unsafe; the accessor itself is not.
   _ = s.__sliceUnsafe() // expected-warning {{expression uses unsafe constructs but is not marked with 'unsafe'}}
-  // expected-note@-1 {{reference to unsafe instance method '__sliceUnsafe()'}}
-  // expected-note@-2 {{reference to parameter 's' involves unsafe type 'SelfContained'}}
+  // expected-note@-1 {{reference to parameter 's' involves unsafe type 'SelfContained'}}
+  // expected-note@-2 {{argument 'self' in call to instance method '__sliceUnsafe' has unsafe type 'SelfContained'}}
+  _ = unsafe s.slice()
 }
 
 func useStdMethod(_ s: IntSet) {
