@@ -2279,8 +2279,10 @@ static SelfTypeKind getSelfTypeKind(DeclContext *dc,
   if (!typeDC->getSelfClassDecl())
     return SelfTypeKind::StaticSelf;
 
-  // For foreign reference types `Self` is a shorthand for the nominal type.
-  if (typeDC->getSelfClassDecl()->isForeignReferenceType())
+  // For foreign reference types and their Swift subclasses `Self` is a
+  // shorthand for the nominal type, since their metadata cannot be loaded from
+  // an instance.
+  if (typeDC->getSelfClassDecl()->getForeignReferenceSuperclassOrSelf())
     return SelfTypeKind::StaticSelf;
 
   // In class methods, 'Self' is the DynamicSelfType and can only appear in
