@@ -833,14 +833,18 @@ bool SILGenModule::canEmitDistributedAccessorBody(FuncDecl *thunk) {
   if (!hasUntypedErrorResult(thunkTy))
     return false;
 
-  // A distributed target cannot return a tuple, so there is at most one
-  // result.
+  // A distributed target cannot return a tuple (Sema diagnoses it, see
+  // `distributed_actor_func_tuple_result`), so there is at most one result.
   SILFunctionConventions thunkConv(thunkTy,
                                    SILAddressConventions::forRawSIL(M));
   if (thunkConv.getNumIndirectSILResults() + thunkConv.getNumDirectSILResults() >
       1)
     return false;
 
+  // Sema diagnoses the parameters of a distributed target which are lowered to
+  // other than one parameter (tuples) or whose abstraction pattern differs from
+  // the one they are decoded at (functions and metatypes), see
+  // `distributed_actor_func_unsupported_param_type`.
   auto params = getDecodedParameters(thunkTy);
   if (params.size() != target->getParameters()->size())
     return false;
