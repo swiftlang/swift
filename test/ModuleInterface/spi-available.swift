@@ -43,6 +43,29 @@ open class SPIOverrideDerived: SPIOverrideBase {
 // CHECK-PRIVATE:      @_spi_available(macOS, introduced: 10.9)
 // CHECK-PRIVATE-NEXT: override open func method()
 
+public struct BackDeployedMemberStruct {}
+
+// The public interface prints `@_spi_available` as unavailable, but it must
+// still build even though `@backDeployed` names the same platform.
+@available(iOS 13.0, *)
+@_spi_available(macOS 10.15, *)
+extension BackDeployedMemberStruct {
+  @backDeployed(before: iOS 99.0, macOS 99.0)
+  public var backDeployedProperty: Bool { true }
+}
+
+// CHECK-PUBLIC:      @available(iOS 13.0, *)
+// CHECK-PUBLIC-NEXT: @available(macOS, unavailable)
+// CHECK-PUBLIC-NEXT: extension Foo::BackDeployedMemberStruct {
+// CHECK-PUBLIC-NEXT:   @backDeployed(before: iOS 99.0, macOS 99.0)
+// CHECK-PUBLIC-NEXT:   public var backDeployedProperty: Swift::Bool {
+
+// CHECK-PRIVATE:      @available(iOS 13.0, *)
+// CHECK-PRIVATE-NEXT: @_spi_available(macOS, introduced: 10.15)
+// CHECK-PRIVATE-NEXT: extension Foo::BackDeployedMemberStruct {
+// CHECK-PRIVATE-NEXT:   @backDeployed(before: iOS 99.0, macOS 99.0)
+// CHECK-PRIVATE-NEXT:   public var backDeployedProperty: Swift::Bool {
+
 @_spi_available(macOS 10.15, *)
 @frozen public struct SPIFrozenStruct: Hashable {
   public var x: Int

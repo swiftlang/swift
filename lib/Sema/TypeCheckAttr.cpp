@@ -6846,8 +6846,12 @@ void AttributeChecker::checkBackDeployedAttrs(
     auto availability = AvailabilityContext::forLocation(
         D->getLoc(), D->getInnermostDeclContext());
 
-    // Unavailable decls cannot be back deployed.
-    if (availability.isUnavailableForDomain(Domain)) {
+    // Unavailable decls cannot be back deployed. Skip this check in
+    // swiftinterfaces, though, since the declaration may have been available
+    // in source. For example, `@_spi_available` is printed as
+    // `@available(..., unavailable)` in public swiftinterfaces.
+    if (availability.isUnavailableForDomain(Domain) &&
+        !D->getDeclContext()->isInSwiftinterface()) {
       diagnose(AtLoc, diag::attr_has_no_effect_on_unavailable_decl, Attr, VD,
                Domain.getRemappedDomain(Ctx));
 
