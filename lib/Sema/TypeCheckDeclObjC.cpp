@@ -4496,70 +4496,110 @@ private:
         dyn_cast_or_null<clang::FunctionDecl>(interface->getClangDecl());
     if (!clangFD)
       return false;
+
     StringRef cxxName = cast<ValueDecl>(interface)->getCDeclName();
-
-    // A @cxx implementation must be the C++ function's one and only
-    // definition. Reject a match to a function that is already defined in the
-    // imported module (e.g. an inline definition in the header): the Swift
-    // body would be a second definition of the same symbol, violating the ODR.
-    //
-    // A function merely declared inline is rejected too: C++ requires an
-    // inline function to be defined in every TU that uses it, which a single
-    // external definition can never satisfy.
-    //
-    // constexpr implies inline and is called out by name.
-    if (clangFD->isDefined() || clangFD->isInlined()) {
-      unsigned reason = clangFD->isDefined()     ? 0
-                        : clangFD->isConstexpr() ? 2
-                                                 : 1;
-      diagnose(cand, diag::cxx_func_defined, cand, cxxName, reason);
+    ArrayRef<ParamDecl *> params =
+        cast<AbstractFunctionDecl>(cand)->getParameters()->getArray();
+    if (diagnoseCxxFuncDefined(clangFD, cand, cxxName) ||
+        diagnoseCxxPureVirtual(clangFD, req, cand) ||
+        diagnoseCxxMutatingMismatch(clangFD, req, cand) ||
+        diagnoseCxxRValueReferences(clangFD, cand, cxxName) ||
+        diagnoseCxxParamOwnership(clangFD, cand, cxxName, params) ||
+        diagnoseCxxRequiresUnsafe(clangFD, cand, cxxName, params))
       return true;
-    }
 
-    if (const auto *method = dyn_cast<clang::CXXMethodDecl>(clangFD)) {
-      // A pure virtual method's vtable slot never names its definition.
-      if (method->isPureVirtual()) {
-        diagnose(cand, diag::cxx_pure_virtual_unsupported, cand, method);
-        auto *loader = req->getASTContext().getClangModuleLoader();
-        diagnose(interface, diag::cxx_pure_virtual_declared_here, method)
-            .highlight({loader->importSourceLocation(method->getBeginLoc()),
-                        loader->importSourceLocation(method->getEndLoc())});
-        return true;
-      }
+    // A warning only.
+    diagnoseReservedSymbolName(clangFD, cand);
 
-      // The importer maps a const method to a non-mutating Swift method and a
-      // non-const one to a `mutating` method (of a value type; the methods of
-      // a foreign reference type, a class, are never `mutating`). The
-      // implementation must agree with the imported declaration on this as on
-      // the rest of the signature.
-      auto *reqFD = dyn_cast<FuncDecl>(req);
-      auto *candFD = dyn_cast<FuncDecl>(cand);
-      if (method->isInstance() && reqFD && candFD &&
-          reqFD->isMutating() != candFD->isMutating()) {
-        unsigned which = candFD->isMutating() ? 2 : method->isConst() ? 1 : 0;
-        diagnose(cand, diag::cxx_mutating_mismatch, cand, which, req);
-        return true;
-      }
-    }
+    return false;
+  }
 
-    // RValue references are not supported: a `T &&` parameter imports as
-    // `consuming`, but the C++ caller destroys the referent after the call
-    // anyway, so a Swift body consuming the value would double-destroy it.
+  // The rules diagnoseInvalidCxxMatch checks follow, in order. A rule that
+  // rejects the match returns true. `req` is the imported declaration of
+  // `clangFD`; `params` are the implementation's parameters, one for each
+  // parameter of `clangFD`.
+
+  /// A @cxx implementation must be the C++ function's one and only definition.
+  /// Reject a match to a function that is already defined in the imported
+  /// module (e.g. an inline definition in the header): the Swift body would be
+  /// a second definition of the same symbol, violating the ODR.
+  ///
+  /// A function merely declared inline is rejected too: C++ requires an inline
+  /// function to be defined in every TU that uses it, which a single external
+  /// definition can never satisfy.
+  ///
+  /// constexpr implies inline and is called out by name.
+  bool diagnoseCxxFuncDefined(const clang::FunctionDecl *clangFD,
+                              ValueDecl *cand, StringRef cxxName) {
+    if (!clangFD->isDefined() && !clangFD->isInlined())
+      return false;
+
+    unsigned reason = clangFD->isDefined() ? 0 : clangFD->isConstexpr() ? 2 : 1;
+    diagnose(cand, diag::cxx_func_defined, cand, cxxName, reason);
+    return true;
+  }
+
+  /// A pure virtual method's vtable slot never names its definition.
+  bool diagnoseCxxPureVirtual(const clang::FunctionDecl *clangFD,
+                              ValueDecl *req, ValueDecl *cand) {
+    const auto *method = dyn_cast<clang::CXXMethodDecl>(clangFD);
+    if (!method || !method->isPureVirtual())
+      return false;
+
+    diagnose(cand, diag::cxx_pure_virtual_unsupported, cand, method);
+    auto *loader = req->getASTContext().getClangModuleLoader();
+    diagnose(getCxxInterface(req), diag::cxx_pure_virtual_declared_here, method)
+        .highlight({loader->importSourceLocation(method->getBeginLoc()),
+                    loader->importSourceLocation(method->getEndLoc())});
+    return true;
+  }
+
+  /// The importer maps a const method to a non-mutating Swift method and a
+  /// non-const one to a `mutating` method (of a value type; the methods of a
+  /// foreign reference type, a class, are never `mutating`). The implementation
+  /// must agree with the imported declaration on this as on the rest of the
+  /// signature.
+  bool diagnoseCxxMutatingMismatch(const clang::FunctionDecl *clangFD,
+                                   ValueDecl *req, ValueDecl *cand) {
+    const auto *method = dyn_cast<clang::CXXMethodDecl>(clangFD);
+    if (!method || !method->isInstance())
+      return false;
+
+    auto *reqFD = dyn_cast<FuncDecl>(req);
+    auto *candFD = dyn_cast<FuncDecl>(cand);
+    if (!reqFD || !candFD || reqFD->isMutating() == candFD->isMutating())
+      return false;
+
+    unsigned which = candFD->isMutating() ? 2 : method->isConst() ? 1 : 0;
+    diagnose(cand, diag::cxx_mutating_mismatch, cand, which, req);
+    return true;
+  }
+
+  /// RValue references are not supported: a `T &&` parameter imports as
+  /// `consuming`, but the C++ caller destroys the referent after the call
+  /// anyway, so a Swift body consuming the value would double-destroy it.
+  bool diagnoseCxxRValueReferences(const clang::FunctionDecl *clangFD,
+                                   ValueDecl *cand, StringRef cxxName) {
     bool usesRValueReferences =
         clangFD->getReturnType()->isRValueReferenceType() ||
         llvm::any_of(clangFD->parameters(), [](const auto *param) {
           return param->getType()->isRValueReferenceType();
         });
-    if (usesRValueReferences) {
-      diagnose(cand, diag::cxx_rvalue_references_unsupported, cand, cxxName);
-      return true;
-    }
+    if (!usesRValueReferences)
+      return false;
 
-    auto *params = cast<AbstractFunctionDecl>(cand)->getParameters();
+    diagnose(cand, diag::cxx_rvalue_references_unsupported, cand, cxxName);
+    return true;
+  }
 
-    // Check value ownership.
-    for (unsigned i = 0, n = params->size(); i != n; ++i) {
-      auto *param = params->get(i);
+  /// A parameter's ownership must fit the C++ parameter: a `const T &` is
+  /// `borrowing`, and a non-trivial class passed by value is neither
+  /// `borrowing` nor `consuming`.
+  bool diagnoseCxxParamOwnership(const clang::FunctionDecl *clangFD,
+                                 ValueDecl *cand, StringRef cxxName,
+                                 ArrayRef<ParamDecl *> params) {
+    for (unsigned i = 0, n = params.size(); i != n; ++i) {
+      auto *param = params[i];
       auto ownership = param->getValueOwnership();
       clang::QualType clangType = clangFD->getParamDecl(i)->getType();
 
@@ -4599,84 +4639,90 @@ private:
         return true;
       }
     }
+    return false;
+  }
 
-    // An lvalue reference parameter is implemented by an `inout` or a
-    // `borrowing` parameter, and the `this` of a method of a C++ value type
-    // by `self`. The optimizer assumes nothing else accesses them during the
-    // call, but C++ code may, e.g. through an aliasing reference or from a
-    // callback, so the implementation must be marked `@unsafe`. Two spellings
-    // are exempt: a foreign reference type, where the parameter or `self` is
-    // the object itself, and a `Ref` of a cell, which carries no such
-    // assumption.
-    if (cand->getExplicitSafety() != ExplicitSafety::Unsafe) {
-      const auto *method = dyn_cast<clang::CXXMethodDecl>(clangFD);
-      bool selfNeedsUnsafe = method && method->isInstance() &&
-                             !isa<clang::CXXConstructorDecl>(method) &&
-                             cand->isInstanceMember() &&
-                             !cand->getDeclContext()
-                                  ->getSelfInterfaceType()
-                                  ->isForeignReferenceType();
+  /// An lvalue reference parameter is implemented by an `inout` or a
+  /// `borrowing` parameter, and the `this` of a method of a C++ value type by
+  /// `self`. The optimizer assumes nothing else accesses them during the call,
+  /// but C++ code may, e.g. through an aliasing reference or from a callback,
+  /// so the implementation must be marked `@unsafe`. Two spellings are exempt:
+  /// a foreign reference type, where the parameter or `self` is the object
+  /// itself, and a `Ref` of a cell, which carries no such assumption.
+  bool diagnoseCxxRequiresUnsafe(const clang::FunctionDecl *clangFD,
+                                 ValueDecl *cand, StringRef cxxName,
+                                 ArrayRef<ParamDecl *> params) {
+    if (cand->getExplicitSafety() == ExplicitSafety::Unsafe)
+      return false;
 
-      SmallVector<unsigned, 4> unsafeParams;
-      for (unsigned i = 0, n = clangFD->getNumParams(); i != n; ++i) {
-        const auto *clangParam = clangFD->getParamDecl(i);
-        const auto *refType =
-            clangParam->getType()->getAs<clang::LValueReferenceType>();
-        if (!refType)
-          continue;
-        auto *param = params->get(i);
-        if (refType->getPointeeType()->isRecordType() &&
-            param->getInterfaceType()->isForeignReferenceType())
-          continue;
-        if (importer::getCellParameterProjection(param->getInterfaceType(),
-                                                 clangParam->getType()))
-          continue;
-        unsafeParams.push_back(i);
-      }
+    const auto *method = dyn_cast<clang::CXXMethodDecl>(clangFD);
+    bool selfNeedsUnsafe = method && method->isInstance() &&
+                           !isa<clang::CXXConstructorDecl>(method) &&
+                           cand->isInstanceMember() &&
+                           !cand->getDeclContext()
+                                ->getSelfInterfaceType()
+                                ->isForeignReferenceType();
 
-      // `self` alone gets a warning in its own group, so that adopters can
-      // control it. This is temporary, until existing implementations are
-      // marked `@unsafe`.
-      if (selfNeedsUnsafe || !unsafeParams.empty()) {
-        SourceLoc insertLoc =
-            cand->getAttributeInsertionLoc(/*forModifier=*/false);
-        if (unsafeParams.empty())
-          diagnose(cand, diag::cxx_self_requires_unsafe, cand, cxxName)
-              .fixItInsert(insertLoc, "@unsafe ");
-        else
-          diagnose(cand, diag::cxx_references_require_unsafe, cand, cxxName)
-              .fixItInsert(insertLoc, "@unsafe ");
-        if (selfNeedsUnsafe) {
-          const auto *fn = dyn_cast<FuncDecl>(cand);
-          diagnose(cand, diag::cxx_self_aliasing, fn && fn->isMutating());
-        }
-      }
-
-      auto *loader = cand->getASTContext().getClangModuleLoader();
-      for (unsigned i : unsafeParams) {
-        const auto *clangParam = clangFD->getParamDecl(i);
-        auto *param = params->get(i);
-        diagnose(param, diag::cxx_reference_param_aliasing, param,
-                 param->isInOut());
-        diagnose(loader->importSourceLocation(clangParam->getLocation()),
-                 diag::cxx_reference_param_declared_here,
-                 clangParam->getIdentifier() != nullptr, clangParam)
-            .highlight(SourceRange(
-                loader->importSourceLocation(clangParam->getBeginLoc()),
-                loader->importSourceLocation(clangParam->getEndLoc())));
-      }
-
-      // A warning for `self` alone does not reject the match.
-      if (!unsafeParams.empty())
-        return true;
+    SmallVector<unsigned, 4> unsafeParams;
+    for (unsigned i = 0, n = clangFD->getNumParams(); i != n; ++i) {
+      const auto *clangParam = clangFD->getParamDecl(i);
+      const auto *refType =
+          clangParam->getType()->getAs<clang::LValueReferenceType>();
+      if (!refType)
+        continue;
+      auto *param = params[i];
+      if (refType->getPointeeType()->isRecordType() &&
+          param->getInterfaceType()->isForeignReferenceType())
+        continue;
+      if (importer::getCellParameterProjection(param->getInterfaceType(),
+                                               clangParam->getType()))
+        continue;
+      unsafeParams.push_back(i);
     }
 
-    // The symbol this implementation will be emitted under must not be one the
-    // Swift runtime reserves (swift_retain etc.). Compute it the same way
-    // SILDeclRef's lowering will: ClangImporter::getMangledName yields asm
-    // labels (with a \01 literal symbol prefix), plain extern "C" names, and
-    // mangled symbols.
-    // Emit a warning only.
+    // `self` alone gets a warning in its own group, so that adopters can
+    // control it. This is temporary, until existing implementations are
+    // marked `@unsafe`.
+    if (selfNeedsUnsafe || !unsafeParams.empty()) {
+      SourceLoc insertLoc =
+          cand->getAttributeInsertionLoc(/*forModifier=*/false);
+      if (unsafeParams.empty())
+        diagnose(cand, diag::cxx_self_requires_unsafe, cand, cxxName)
+            .fixItInsert(insertLoc, "@unsafe ");
+      else
+        diagnose(cand, diag::cxx_references_require_unsafe, cand, cxxName)
+            .fixItInsert(insertLoc, "@unsafe ");
+      if (selfNeedsUnsafe) {
+        const auto *fn = dyn_cast<FuncDecl>(cand);
+        diagnose(cand, diag::cxx_self_aliasing, fn && fn->isMutating());
+      }
+    }
+
+    auto *loader = cand->getASTContext().getClangModuleLoader();
+    for (unsigned i : unsafeParams) {
+      const auto *clangParam = clangFD->getParamDecl(i);
+      auto *param = params[i];
+      diagnose(param, diag::cxx_reference_param_aliasing, param,
+               param->isInOut());
+      diagnose(loader->importSourceLocation(clangParam->getLocation()),
+               diag::cxx_reference_param_declared_here,
+               clangParam->getIdentifier() != nullptr, clangParam)
+          .highlight(SourceRange(
+              loader->importSourceLocation(clangParam->getBeginLoc()),
+              loader->importSourceLocation(clangParam->getEndLoc())));
+    }
+
+    // A warning for `self` alone does not reject the match.
+    return !unsafeParams.empty();
+  }
+
+  /// The symbol this implementation will be emitted under must not be one the
+  /// Swift runtime reserves (swift_retain etc.). Compute it the same way
+  /// SILDeclRef's lowering will. ClangImporter::getMangledName yields asm
+  /// labels (with a \01 literal symbol prefix), plain extern "C" names, and
+  /// mangled symbols.
+  void diagnoseReservedSymbolName(const clang::FunctionDecl *clangFD,
+                                  ValueDecl *cand) {
     llvm::SmallString<64> symbolBuf;
     llvm::raw_svector_ostream os(symbolBuf);
     const auto *importer = static_cast<const ClangImporter *>(
@@ -4685,8 +4731,6 @@ private:
     StringRef symbol = os.str().ltrim('\01');
     if (!canDeclareSymbolName(symbol, cand->getModuleContext()))
       diagnose(cand, diag::reserved_runtime_symbol_name, symbol);
-
-    return false;
   }
 
   /// A matched `@cxx @implementation` is marked `override` exactly when the
