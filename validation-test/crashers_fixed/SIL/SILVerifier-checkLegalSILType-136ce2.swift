@@ -1,5 +1,5 @@
 // {"extraArgs":["-O"],"kind":"emit-sil","signature":"void llvm::function_ref<void (swift::CanType)>::callback_fn<(anonymous namespace)::SILVerifier::checkLegalSILType(swift::SILFunction*, swift::CanType, swift::SILInstruction*)::'lambda'(swift::CanType)>(long, swift::CanType)","signatureNext":"CanType::visit"}
-// RUN: not --crash %target-swift-frontend -emit-sil -O %s
+// RUN: %target-swift-frontend -emit-sil -O %s
 enum a<b> {
   case c(b)
   case d(b, Error)
