@@ -664,10 +664,8 @@ do {
   // expected-cparser-error@-1 {{consecutive statements on a line must be separated by ';'}}
   // expected-cparser-error@-2 {{expected expression}} expected-astgen-error@-2 {{unexpected code '?.bitWidth' in 'do' statement}}
 
-  // FIXME: The type error is likely due to not solving the conjunction before attempting default type var bindings.
   let _ = (switch Bool.random() { case true: Int?.none case false: 1 })?.bitWidth
-  // expected-error@-1 {{failed to produce diagnostic for expression}}
-  // expected-error@-2 {{'switch' may only be used as expression in return, throw, or as the source of an assignment}}
+  // expected-error@-1 {{'switch' may only be used as expression in return, throw, or as the source of an assignment}}
 }
 do {
   let _ = switch Bool.random() { case true: Int?.none case false: 1 }!
