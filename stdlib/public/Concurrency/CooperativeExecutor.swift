@@ -91,7 +91,7 @@ extension ExecutorJob {
       if let allocator {
         unsafe allocator.deallocate(ptr)
       } else {
-        unsafe ptr.deallocate()
+        unsafe UnsafeMutableBufferPointer(start: ptr, count: 1).deallocate()
       }
     }
   }
