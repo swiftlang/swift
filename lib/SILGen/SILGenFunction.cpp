@@ -127,6 +127,16 @@ SILGenFunction::~SILGenFunction() {
          "SILGenFunction did not emit throw destination");
 }
 
+bool SILGenFunction::isUninhabited(Type type) {
+  return type->isUninhabited(SGM.M.getSwiftModule(),
+                             F.getResilienceExpansion());
+}
+
+bool SILGenFunction::isStructurallyUninhabited(Type type) {
+  return type->isStructurallyUninhabited(SGM.M.getSwiftModule(),
+                                         F.getResilienceExpansion());
+}
+
 //===----------------------------------------------------------------------===//
 // Function emission
 //===----------------------------------------------------------------------===//

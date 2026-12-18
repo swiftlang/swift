@@ -2229,7 +2229,7 @@ static ManagedValue emitBuiltinAwaitSplitThrowingContinuation(
        args[3].getValue()});
 
   // A continuation that can't throw has no error successor.
-  bool canThrow = !substErrorType->isUninhabited();
+  bool canThrow = !SGF.isUninhabited(substErrorType);
   SILBasicBlock *resumeBlock = SGF.createBasicBlock();
   SILBasicBlock *errorBlock =
       canThrow ? SGF.createBasicBlock(FunctionSection::Postmatter) : nullptr;

@@ -76,6 +76,33 @@ EnumAddCasesTest.testCrashOnNewLibrary("AddPayloadToSingleton") {
 
 ///////////////////////////////////////////////////////////////////////
 
+func evaluateAddCasesToEmptyCases(_ e: [AddCasesToEmpty]) -> [Int] {
+  return e.map {
+    switch $0 {
+#if AFTER
+    default:
+      fatalError("dummy error for '\(type(of: $0))'")
+#endif
+    }
+  }
+}
+
+EnumAddCasesTest.testCrashOnNewLibrary("AddCasesToEmpty") {
+  do {
+    let s = Starfish()
+
+    if getVersion() == 0 {
+      expectEqual([],
+          evaluateAddCasesToEmptyCases(addCasesToEmptyCases(s)))
+    } else {
+      _ = evaluateAddCasesToEmptyCases(addCasesToEmptyCases(s))
+    }
+  }
+  expectEqual(starfishCount, 0)
+}
+
+///////////////////////////////////////////////////////////////////////
+
 func evaluateAddNoPayloadToSinglePayloadCases(_ s: Starfish,
                                             _ e: [AddNoPayloadToSinglePayload])
     -> [Int] {

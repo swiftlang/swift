@@ -233,3 +233,9 @@ extension ResilientEnumWithUnavailableCaseAndPayload {
     }
   }
 }
+
+// Resilient enum with no cases, which a future version of this module may add
+public enum ResilientEnumWithNoCases {}
+
+// Frozen enum with no cases, which is uninhabited in every version of this module
+@frozen public enum FrozenEnumWithNoCases {}

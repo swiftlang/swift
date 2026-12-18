@@ -1666,7 +1666,7 @@ void SILGenFunction::emitProlog(
   // uninhabited
   if (paramList) {
     for (auto *param : *paramList) {
-      if (param->getTypeInContext()->isStructurallyUninhabited()) {
+      if (isStructurallyUninhabited(param->getTypeInContext())) {
         SILLocation unreachableLoc(param);
         unreachableLoc.markAsPrologue();
         B.createUnreachable(unreachableLoc);

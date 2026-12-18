@@ -6163,7 +6163,7 @@ bool ConstraintSystem::repairFailures(
         bool isSynthesizedArg = arg->isImplicit() && isa<DeclRefExpr>(arg);
         if (!isSynthesizedArg && isForCodeCompletion() &&
             containsIDEInspectionTarget(arg) && !lhs->isVoid() &&
-            !lhs->isUninhabited())
+            !lhs->isUninhabited(DC))
           return true;
       }
     }
@@ -8611,14 +8611,14 @@ ConstraintSystem::matchTypes(Type type1, Type type2, ConstraintKind kind,
   // if/switch expressions.
   if (auto elt = locator.last()) {
     if (kind >= ConstraintKind::Subtype &&
-        (type1->isUninhabited() || type2->isVoid())) {
+        (type1->isUninhabited(DC) || type2->isVoid())) {
       auto *loc = getConstraintLocator(locator);
       bool allowConversion = false;
       switch (getImpliedResultConversionKind(loc)) {
       case ImpliedResultConversionKind::None:
         break;
       case ImpliedResultConversionKind::FromNever:
-        allowConversion = type1->isUninhabited();
+        allowConversion = type1->isUninhabited(DC);
         break;
       case ImpliedResultConversionKind::ToVoid:
         allowConversion = true;

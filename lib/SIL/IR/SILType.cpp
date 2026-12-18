@@ -872,8 +872,13 @@ bool SILAddressConventions::isThrownIndirectlyInSIL(SILType type,
 
 bool SILFunctionType::isNoReturnFunction(SILModule &M,
                                          TypeExpansionContext context) const {
+  // A function returning a resilient enum with no cases may return a value of
+  // a case that a future version of the enum's module adds.
   for (unsigned i = 0, e = getNumResults(); i < e; ++i) {
-    if (getResults()[i].getReturnValueType(M, this, context)->isUninhabited())
+    if (getResults()[i]
+            .getReturnValueType(M, this, context)
+            ->isUninhabited(M.getSwiftModule(),
+                            context.getResilienceExpansion()))
       return true;
   }
 

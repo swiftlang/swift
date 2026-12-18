@@ -196,8 +196,9 @@ namespace {
         : Kind(SpaceKind::Empty), TypeAndVal(Type()), Head(Identifier()),
           Spaces({}) {}
 
-      static Space forType(Type T, DeclName NameForPrinting) {
-        if (T->isStructurallyUninhabited())
+      static Space forType(Type T, DeclName NameForPrinting,
+                           const DeclContext *DC) {
+        if (T->isStructurallyUninhabited(DC))
           return Space();
         return Space(T, NameForPrinting);
       }
@@ -785,10 +786,10 @@ namespace {
       }
 
       /// Splat a tuple type into a set of element type spaces.
-      static void getTupleTypeSpaces(TupleType *tty,
+      static void getTupleTypeSpaces(TupleType *tty, const DeclContext *DC,
                                      SmallVectorImpl<Space> &spaces) {
         for (auto &elt : tty->getElements())
-          spaces.push_back(Space::forType(elt.getType(), elt.getName()));
+          spaces.push_back(Space::forType(elt.getType(), elt.getName(), DC));
       };
 
       // Decompose a type into its component spaces, ignoring any enum
@@ -841,13 +842,13 @@ namespace {
                   auto *tupleTy = payloadTy->getAs<TupleType>();
                   if (tupleTy && isParenLike) {
                     SmallVector<Space, 4> innerSpaces;
-                    Space::getTupleTypeSpaces(tupleTy, innerSpaces);
+                    Space::getTupleTypeSpaces(tupleTy, DC, innerSpaces);
                     constElemSpaces.push_back(Space::forConstructor(
                         tupleTy, Identifier(), innerSpaces));
                     continue;
                   }
                   constElemSpaces.push_back(
-                      Space::forType(payloadTy, param.getLabel()));
+                      Space::forType(payloadTy, param.getLabel(), DC));
                 }
                 return Space::forConstructor(tp, eed->getName(),
                                              constElemSpaces);
@@ -862,7 +863,7 @@ namespace {
         } else if (auto *TTy = tp->castTo<TupleType>()) {
           // Decompose each of the elements into its component type space.
           SmallVector<Space, 4> constElemSpaces;
-          Space::getTupleTypeSpaces(TTy, constElemSpaces);
+          Space::getTupleTypeSpaces(TTy, DC, constElemSpaces);
 
           // Create an empty constructor head for the tuple space.
           arr.push_back(Space::forConstructor(tp, Identifier(),
@@ -981,7 +982,7 @@ namespace {
       // If the type of the scrutinee is uninhabited, we're already dead.
       // Allow any well-typed patterns through.
       auto subjectType = Switch->getSubjectExpr()->getType();
-      if (subjectType && subjectType->isStructurallyUninhabited()) {
+      if (subjectType && subjectType->isStructurallyUninhabited(DC)) {
         return;
       }
 
@@ -1051,7 +1052,7 @@ namespace {
         }
       }
 
-      Space totalSpace = Space::forType(subjectType, Identifier());
+      Space totalSpace = Space::forType(subjectType, Identifier(), DC);
       Space coveredSpace = Space::forDisjunct(spaces);
 
       unsigned minusCount
@@ -1096,8 +1097,19 @@ namespace {
         if (Space::canDecompose(uncovered.getType())) {
           SmallVector<Space, 4> spaces;
           Space::decomposeDisjuncts(DC, uncovered.getType(), {}, spaces);
-          diagnoseMissingCases(RequiresDefault::No, Space::forDisjunct(spaces),
-                               unknownCase, defaultCase);
+          auto decomposed = Space::forDisjunct(spaces);
+          // A resilient enum with no cases is inhabited, but it decomposes
+          // into nothing but unknown cases, which the switch may not be
+          // required to handle.
+          auto *enumDecl = uncovered.getType()->getEnumDecl();
+          if (enumDecl && enumDecl->getAllElements().empty() &&
+              decomposed
+                  .minus(Space::forUnknown(unknownCase == nullptr), DC,
+                         /*&minusCount*/ nullptr)
+                  ->isEmpty())
+            return;
+          diagnoseMissingCases(RequiresDefault::No, decomposed, unknownCase,
+                               defaultCase);
         } else if (!defaultCase) {
           diagnoseMissingCases(Switch->getCases().empty()
                                  ? RequiresDefault::EmptySwitchBody
@@ -1514,13 +1526,13 @@ namespace {
     }
 
     /// Recursively project a pattern into a Space.
-    static Space projectPattern(const Pattern *item) {
+    Space projectPattern(const Pattern *item) {
       switch (item->getKind()) {
       case PatternKind::Any:
-        return Space::forType(item->getType(), Identifier());
+        return Space::forType(item->getType(), Identifier(), DC);
       case PatternKind::Named:
         return Space::forType(item->getType(),
-                              cast<NamedPattern>(item)->getBoundName());
+                              cast<NamedPattern>(item)->getBoundName(), DC);
       case PatternKind::Bool:
         return Space::forBool(cast<BoolPattern>(item)->getValue());
       case PatternKind::Is: {
@@ -1537,7 +1549,7 @@ namespace {
             if (castSubSpace.getKind() == SpaceKind::Type) {
 
               return Space::forType(IP->getType(),
-                                    castSubSpace.getPrintingName());
+                                    castSubSpace.getPrintingName(), DC);
             }
             return castSubSpace;
           }
@@ -1545,7 +1557,7 @@ namespace {
           // With no subpattern coercions are irrefutable.  Project with the
           // original type instead of the cast's target type to maintain
           // consistency with the scrutinee's type.
-          return Space::forType(IP->getType(), Identifier());
+          return Space::forType(IP->getType(), Identifier(), DC);
         }
         case CheckedCastKind::Unresolved:
         case CheckedCastKind::ValueCast:
@@ -1625,7 +1637,7 @@ namespace {
           if (SP->getKind() == PatternKind::Named
               || SP->getKind() == PatternKind::Any) {
             if (auto *TTy = SP->getType()->getAs<TupleType>())
-              Space::getTupleTypeSpaces(TTy, conArgSpace);
+              Space::getTupleTypeSpaces(TTy, DC, conArgSpace);
             else
               conArgSpace.push_back(projectPattern(SP));
           } else if (SP->getKind() == PatternKind::Tuple) {
