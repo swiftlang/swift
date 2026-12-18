@@ -26,7 +26,7 @@ func testTypes() {
 }
 
 func testMissingError() throws() { }
-// expected-error@-1{{expected thrown error type after 'throws('}}
+// expected-cparser-error@-1{{expected thrown error type after 'throws('}} expected-astgen-error@-1{{expected thrown type in throws clause}}
 
 func testRethrowsWithThrownType() rethrows(MyError) { }
 // expected-error@-1{{'rethrows' cannot be combined with a specific thrown error type}}

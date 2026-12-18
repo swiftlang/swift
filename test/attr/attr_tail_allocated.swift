@@ -5,6 +5,7 @@
 // RUN: not %target-swift-frontend -target %target-cpu-apple-macos14 -typecheck %t/main.swift -enable-experimental-feature TailAllocatedAttribute 2>&1 | %FileCheck %s --check-prefix=NOT-EMBEDDED
 // RUN: not %target-swift-frontend -target %target-cpu-apple-macos14 -typecheck %t/main.swift -enable-experimental-feature Embedded 2>&1 | %FileCheck %s --check-prefix=NO-FEATURE
 // RUN: not %target-swift-frontend -target %target-cpu-apple-macos14 -typecheck %t/malformed.swift -enable-experimental-feature Embedded -enable-experimental-feature TailAllocatedAttribute 2>&1 | %FileCheck %s --check-prefix=MALFORMED
+// RUN: %if swift_feature_ParserASTGen %{ not %target-swift-frontend -target %target-cpu-apple-macos14 -typecheck %t/malformed.swift -enable-experimental-feature Embedded -enable-experimental-feature TailAllocatedAttribute -enable-experimental-feature ParserASTGen 2>&1 | %FileCheck %s --check-prefix=MALFORMED %}
 // RUN: %target-swift-frontend -target %target-cpu-apple-macos14 -emit-silgen %t/silgen.swift -module-name m -enable-experimental-feature Embedded -enable-experimental-feature TailAllocatedAttribute -enable-experimental-feature BuiltinModule | %FileCheck %s --check-prefix=SILGEN
 // RUN: not %target-swift-frontend -target %target-cpu-apple-macos14 -emit-silgen %t/silgen.swift -module-name m -enable-experimental-feature Embedded -enable-experimental-feature TailAllocatedAttribute -enable-experimental-feature BuiltinModule -D WRONG 2>&1 | %FileCheck %s --check-prefix=WRONG
 
@@ -18,11 +19,14 @@
 // NOT-EMBEDDED: error: '@_tailAllocated' is only supported in Embedded Swift
 // NO-FEATURE: error: '@_tailAllocated' attribute is only valid when experimental feature TailAllocatedAttribute is enabled
 
-// Malformed arguments are checked with the C++ parser only: like its other
-// attribute conversions, ASTGen doesn't diagnose them yet.
-// MALFORMED: error: expected 'types:' and at least one element type after the counts property in '@_tailAllocated'
-// MALFORMED: error: expected 'types:' and at least one element type after the counts property in '@_tailAllocated'
-// MALFORMED: error: expected 'counts:' and a property name in '@_tailAllocated'
+// Both parsers diagnose malformed arguments at the same locations.
+// MALFORMED: malformed.swift:1:30: error: expected 'types:' and at least one element type after the counts property in '@_tailAllocated'
+// MALFORMED: malformed.swift:6:32: error: expected 'types:' and at least one element type after the counts property in '@_tailAllocated'
+// MALFORMED: malformed.swift:11:17: error: expected 'counts:' and a property name in '@_tailAllocated'
+// MALFORMED: malformed.swift:16:17: error: expected 'counts:' and a property name in '@_tailAllocated'
+// MALFORMED: malformed.swift:21:25: error: expected 'counts:' and a property name in '@_tailAllocated'
+// MALFORMED: malformed.swift:26:49: error: expected ')' in '_tailAllocated' attribute
+// MALFORMED: malformed.swift:31:39: error: expected type
 
 //--- main.swift
 import _Concurrency
@@ -112,6 +116,26 @@ final class NoTypesLabel {
 
 @_tailAllocated(Int)
 final class NoCounts {
+  var count: Int { 0 }
+}
+
+@_tailAllocated()
+final class EmptyArguments {
+  var count: Int { 0 }
+}
+
+@_tailAllocated(counts: 1, types: Int)
+final class CountsNotAProperty {
+  var count: Int { 0 }
+}
+
+@_tailAllocated(counts: count, types: Int, label: Int)
+final class LabeledElementType {
+  var count: Int { 0 }
+}
+
+@_tailAllocated(counts: count, types: 1)
+final class ElementNotAType {
   var count: Int { 0 }
 }
 
