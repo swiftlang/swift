@@ -4102,6 +4102,7 @@ public:
     }
 
     TypeChecker::checkObjCImplementation(FD);
+    TypeChecker::inferCxxImplementationAddressability(FD);
   }
 
   void visitModuleDecl(ModuleDecl *) { }
