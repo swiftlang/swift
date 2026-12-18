@@ -49,7 +49,33 @@ Cache is retained as a compatibility alias.
 Default: 'S:\ObjectStore'
 
 .PARAMETER Mode
-The stage to build: Stage1, Stage2 or Stage2NoAsserts.
+The stage to build, as an alternative to -Steps:
+- Stage1: BuildTools, EarlySwiftDriver and Stage1Compilers.
+- Stage2: CMark, Stage2Compilers, CompilerRuntime, Macros, Tools, Format and
+  PackageManager.
+- Stage2NoAsserts: Stage2NoAssertsCompilers.
+
+.PARAMETER Steps
+The steps to run, in this order, as an alternative to -Mode. BuildMulti.ps1
+runs some of them at the same time, in separate processes:
+- BuildTools: CMark, the tools that run during the build, and libxml2.
+- EarlySwiftDriver: the swift-driver that the Stage1 compilers use.
+- Stage1Compilers: the Stage1 compilers and the bootstrap macros.
+- CMark: CMark, which the Stage2 compilers and the documentation tools use.
+- ConfigureStage2Compilers: libxml2, then configures the Stage2 compilers and
+  generates the options of the compiler, which swift-driver uses.
+- Stage2Compilers: the Stage2 compilers, and libxml2 without
+  ConfigureStage2Compilers.
+- CompilerRuntime: compiler-rt for the SDK architectures.
+- Macros: the Foundation and Testing macros.
+- Tools: the developer tools that only need the SDK and the configured Stage2
+  compilers, including swift-driver and swift-build.
+- Format: swift-format.
+- PackageManager: SwiftPM and SourceKit-LSP.
+- Stage2NoAssertsCompilers: the Stage2 compilers without assertions, and the
+  rest of their toolchain, copied from the Stage2 toolchain.
+Tools needs ConfigureStage2Compilers or Stage2Compilers, the other steps after
+Stage2Compilers need its build tree, and Format and PackageManager need Tools.
 
 .PARAMETER EnableCaching
 Enable build caching using LLVM CAS to speed up rebuilds.
@@ -110,9 +136,9 @@ param
   [Alias("Cache")]
   [System.IO.FileInfo] $ObjectStore = "S:\ObjectStore",
 
-  [Parameter(Mandatory = $true)]
   [ValidateSet("Stage1", "Stage2", "Stage2NoAsserts")]
-  [string] $Mode,
+  [string] $Mode = "",
+  [string[]] $Steps = @(),
 
   [switch] $EnableCaching,
 
@@ -143,6 +169,32 @@ Set-StrictMode -Version 3.0
 if ($AndroidSDKArchitectures.Length -eq 1) { $AndroidSDKArchitectures = $AndroidSDKArchitectures[0].Split(",") }
 
 if ($WindowsSDKArchitectures.Length -eq 1) { $WindowsSDKArchitectures = $WindowsSDKArchitectures[0].Split(",") }
+
+if ($Steps.Length -eq 1) { $Steps = $Steps[0].Split(",") }
+
+$KnownSteps = @(
+  "BuildTools", "EarlySwiftDriver", "Stage1Compilers",
+  "CMark", "ConfigureStage2Compilers", "Stage2Compilers", "CompilerRuntime",
+  "Macros", "Tools", "Format", "PackageManager",
+  "Stage2NoAssertsCompilers"
+)
+if ($Mode -and $Steps) {
+  throw "Cannot set both -Mode and -Steps"
+}
+$Steps = @(switch ($Mode) {
+  "Stage1" { @("BuildTools", "EarlySwiftDriver", "Stage1Compilers") }
+  "Stage2" { @("CMark", "Stage2Compilers", "CompilerRuntime", "Macros", "Tools", "Format", "PackageManager") }
+  "Stage2NoAsserts" { @("Stage2NoAssertsCompilers") }
+  default { $Steps }
+})
+if (-not $Steps) {
+  throw "Expected -Mode or -Steps"
+}
+foreach ($Step in $Steps) {
+  if ($Step -notin $KnownSteps) {
+    throw "Unknown step '$Step', expected one of: $($KnownSteps -join ", ")"
+  }
+}
 
 if ($UseHostToolchain -is [string]) {
   $UseHostToolchain = [System.Convert]::ToBoolean($UseHostToolchain)
@@ -512,24 +564,32 @@ function Build-Compilers([Hashtable] $Platform,
                          [string]    $ToolchainRoot    = "$(Get-InstallDir $BuildConfig $Platform)\Toolchains\$ProductVersion+$Variant",
                          [string]    $RuntimeLocation  = $null,
                          [string]    $DispatchPackage  = $null,
-                         [string]    $CacheScript      = "$SourceCache\swift\cmake\caches\Windows-$($Platform.Architecture.LLVMName).cmake") {
+                         [string]    $CacheScript      = "$SourceCache\swift\cmake\caches\Windows-$($Platform.Architecture.LLVMName).cmake",
+                         [string[]]  $BuildTargets     = @("install-distribution")) {
   New-Item -ItemType Directory -Path $BinaryCache\$($HostPlatform.Triple) -ErrorAction Ignore | Out-Null
+
+  $Bin = Get-ProjectBinaryCache $BuildConfig $Platform $Project
+  Invoke-CMakeConfigure $BuildConfig `
+    -Src $SourceCache\llvm-project\llvm `
+    -Bin $Bin `
+    -InstallTo "$ToolchainRoot\usr" `
+    -Platform $Platform `
+    -Assembler $Assembler `
+    -CCompiler $CCompiler `
+    -CXXCompiler $CXXCompiler `
+    -SwiftCompiler $SwiftCompiler `
+    -SwiftSDK $SwiftSDK `
+    -CacheScript $CacheScript `
+    -Defines (Get-CompilersDefines $Platform $Variant -SwiftSDK $SwiftSDK -DispatchPackage $DispatchPackage)
 
   Invoke-IsolatingEnvVars {
     $env:CMAKE_BUILD_PARALLEL_LEVEL = [Environment]::ProcessorCount + 4
-    Invoke-CMakeProject $BuildConfig `
-      -Src $SourceCache\llvm-project\llvm `
-      -Bin (Get-ProjectBinaryCache $BuildConfig $Platform $Project) `
-      -InstallTo "$ToolchainRoot\usr" `
-      -Platform $Platform `
-      -Assembler $Assembler `
-      -CCompiler $CCompiler `
-      -CXXCompiler $CXXCompiler `
-      -SwiftCompiler $SwiftCompiler `
-      -SwiftSDK $SwiftSDK `
-      -BuildTargets @("install-distribution") `
-      -CacheScript $CacheScript `
-      -Defines (Get-CompilersDefines $Platform $Variant -SwiftSDK $SwiftSDK -DispatchPackage $DispatchPackage)
+    Invoke-CMakeBuild $BuildConfig -Bin $Bin -Platform $Platform -BuildTargets $BuildTargets
+  }
+
+  # The rest of the toolchain only goes along with the installed compilers.
+  if ($BuildTargets -notcontains "install-distribution") {
+    return
   }
 
   Copy-CMarkRuntimeToToolchain $Platform $ToolchainRoot
@@ -1182,17 +1242,21 @@ function Build-DocC([Hashtable] $Platform,
 
 try {
 
-if ($Mode -eq "Stage1") {
-  # ── Build Tools ───────────────────────────────────────────────────────────
+# ── Build Tools ───────────────────────────────────────────────────────────
+if ($Steps -contains "BuildTools") {
   Measure-OperationTime $BuildPlatform Build-CMark { Build-CMark $BuildPlatform }
   Measure-OperationTime $BuildPlatform Build-BuildTools { Build-BuildTools $BuildPlatform }
+  Measure-OperationTime $BuildPlatform Build-XML2 -SummaryVariant "Bootstrap" { Build-XML2 $BuildPlatform -CCompiler "Host.C" -CXXCompiler "Host.CXX" -Phase "Bootstrap" }
+}
 
-  # ── Early Swift Driver ────────────────────────────────────────────────────
+# ── Early Swift Driver ────────────────────────────────────────────────────
+if ($Steps -contains "EarlySwiftDriver") {
   Measure-OperationTime $BuildPlatform Build-SQLite -SummaryVariant "EarlySwiftDriver" { Build-SQLite $BuildPlatform -CCompiler "Host.C" -Phase EarlySwiftDriver }
   Measure-OperationTime $BuildPlatform Build-EarlySwiftDriver { Build-EarlySwiftDriver $BuildPlatform }
+}
 
-  # ── Stage1 Compiler ───────────────────────────────────────────────────────
-  Measure-OperationTime $BuildPlatform Build-XML2 -SummaryVariant "Bootstrap" { Build-XML2 $BuildPlatform -CCompiler "Host.C" -CXXCompiler "Host.CXX" -Phase "Bootstrap" }
+# ── Stage1 Compiler ───────────────────────────────────────────────────────
+if ($Steps -contains "Stage1Compilers") {
   Measure-OperationTime $BuildPlatform Build-Compilers -SummaryVariant "Stage1/Asserts" {
     Build-Compilers $BuildPlatform -Variant "Asserts" -Project Stage1Compilers `
       -CacheScript "$SourceCache\swift\cmake\caches\Windows-Bootstrap-Stage1-$($BuildPlatform.Architecture.LLVMName).cmake" `
@@ -1218,26 +1282,57 @@ if ($Mode -eq "Stage1") {
       -SwiftSDK (Get-PinnedToolchainSDK $BuildConfig -OS $BuildPlatform.OS) `
       -SwiftSyntax_DIR (Get-ProjectCMakeModules $BuildConfig $BuildPlatform Stage1Compilers)
   }
-} elseif ($Mode -eq "Stage2") {
-  # ── Stage2 Compiler ───────────────────────────────────────────────────────
-  Measure-OperationTime $HostPlatform Build-CMark { Build-CMark $HostPlatform }
-  Measure-OperationTime $HostPlatform Build-XML2 -SummaryVariant "Compiler" { Build-XML2 $HostPlatform -CCompiler "Stage1.C" -CXXCompiler "Stage1.CXX" -Phase "Compiler" }
-  Measure-OperationTime $HostPlatform Build-Compilers -SummaryVariant "Stage2/Asserts" {
-    Build-Compilers $HostPlatform -Variant "Asserts" -Project Stage2Compilers `
-      -Assembler "Stage1" `
-      -CCompiler "Stage1.C" `
-      -CXXCompiler "Stage1.CXX" `
-      -SwiftCompiler "Stage1.Swift" `
-      -SwiftSDK (Get-SwiftSDK $BuildConfig -OS $HostPlatform.OS) `
-      -DispatchPackage (Get-ProjectCMakeModules $BuildConfig $HostPlatform DynamicCDispatch)
-  }
+}
 
-  # ── Stage2 Compiler Runtimes ──────────────────────────────────────────────
+# ── CMark ─────────────────────────────────────────────────────────────────
+# The compilers and the documentation tools use it.
+if ($Steps -contains "CMark") {
+  Measure-OperationTime $HostPlatform Build-CMark { Build-CMark $HostPlatform }
+}
+
+# ── Stage2 Compiler ───────────────────────────────────────────────────────
+$Stage2CompilersArgs = @{
+  Variant = "Asserts";
+  Project = [Project]::Stage2Compilers;
+  Assembler = "Stage1";
+  CCompiler = "Stage1.C";
+  CXXCompiler = "Stage1.CXX";
+  SwiftCompiler = "Stage1.Swift";
+  SwiftSDK = (Get-SwiftSDK $BuildConfig -OS $HostPlatform.OS);
+  DispatchPackage = (Get-ProjectCMakeModules $BuildConfig $HostPlatform DynamicCDispatch);
+}
+
+# Configuring the compilers checks libxml2.
+function Build-Stage2CompilersXML2 {
+  Measure-OperationTime $HostPlatform Build-XML2 -SummaryVariant "Compiler" { Build-XML2 $HostPlatform -CCompiler "Stage1.C" -CXXCompiler "Stage1.CXX" -Phase "Compiler" }
+}
+
+if ($Steps -contains "ConfigureStage2Compilers") {
+  Build-Stage2CompilersXML2
+  # The makeOptions tool of swift-driver includes the options of the compiler.
+  Measure-OperationTime $HostPlatform Build-Compilers -SummaryVariant "Stage2/Asserts/Configure" {
+    Build-Compilers $HostPlatform @Stage2CompilersArgs -BuildTargets @("SwiftOptions")
+  }
+}
+
+if ($Steps -contains "Stage2Compilers") {
+  if ($Steps -notcontains "ConfigureStage2Compilers") {
+    Build-Stage2CompilersXML2
+  }
+  Measure-OperationTime $HostPlatform Build-Compilers -SummaryVariant "Stage2/Asserts" {
+    Build-Compilers $HostPlatform @Stage2CompilersArgs
+  }
+}
+
+# ── Stage2 Compiler Runtimes ──────────────────────────────────────────────
+if ($Steps -contains "CompilerRuntime") {
   foreach ($Build in $CompilerRuntimeBuilds) {
     Measure-OperationTime $Build Build-CompilerRuntime { Build-CompilerRuntime $Build -Assembler "Stage1" -Compilers "Stage1" }
   }
+}
 
-  # ── Stage2 Compiler Macros ────────────────────────────────────────────────
+# ── Stage2 Compiler Macros ────────────────────────────────────────────────
+if ($Steps -contains "Macros") {
   Measure-OperationTime $HostPlatform Build-FoundationMacros {
     Build-FoundationMacros $HostPlatform `
       -SwiftCompiler "Stage1.Swift" `
@@ -1250,8 +1345,14 @@ if ($Mode -eq "Stage1") {
       -SwiftSDK (Get-SwiftSDK $BuildConfig -OS $HostPlatform.OS) `
       -SwiftSyntax_DIR (Get-ProjectCMakeModules $BuildConfig $HostPlatform Stage2Compilers)
   }
+}
 
-  # ── Stage2 Toolchain ──────────────────────────────────────────────────────
+# ── Stage2 Toolchain ──────────────────────────────────────────────────────
+# The developer tools build with the Stage1 compilers. The ones of the Tools
+# step only need the SDK and the configured Stage2 compilers, so they can build
+# at the same time as the Stage2 compilers. The others use the swift-syntax of
+# the Stage2 build tree.
+if ($Steps -contains "Tools") {
   Measure-OperationTime $HostPlatform Build-SQLite { Build-SQLite $HostPlatform -CCompiler "Stage1.C" -Phase "" }
   Measure-OperationTime $HostPlatform Build-ToolsSupportCore {
     Build-ToolsSupportCore $HostPlatform `
@@ -1317,22 +1418,10 @@ if ($Mode -eq "Stage1") {
       -Compilers "Stage1" `
       -SwiftSDK (Get-SwiftSDK $BuildConfig -OS $HostPlatform.OS)
   }
-  Measure-OperationTime $HostPlatform Build-PackageManager {
-    Build-PackageManager $HostPlatform `
-      -Compilers "Stage1" `
-      -SwiftSDK (Get-SwiftSDK $BuildConfig -OS $HostPlatform.OS) `
-      -SwiftSyntax_DIR (Get-ProjectCMakeModules $BuildConfig $HostPlatform Stage2Compilers)
-  }
   Measure-OperationTime $HostPlatform Build-Markdown {
     Build-Markdown $HostPlatform `
       -Compilers "Stage1" `
       -SwiftSDK (Get-SwiftSDK $BuildConfig -OS $HostPlatform.OS)
-  }
-  Measure-OperationTime $HostPlatform Build-Format {
-    Build-Format $HostPlatform `
-      -Compilers "Stage1" `
-      -SwiftSDK (Get-SwiftSDK $BuildConfig -OS $HostPlatform.OS) `
-      -SwiftSyntax_DIR (Get-ProjectCMakeModules $BuildConfig $HostPlatform Stage2Compilers)
   }
   Measure-OperationTime $HostPlatform Build-LMDB { Build-LMDB $HostPlatform -CCompiler "Stage1.C" }
   Measure-OperationTime $HostPlatform Build-IndexStoreDB {
@@ -1350,12 +1439,6 @@ if ($Mode -eq "Stage1") {
       -Compilers "Stage1" `
       -SwiftSDK (Get-SwiftSDK $BuildConfig -OS $HostPlatform.OS)
   }
-  Measure-OperationTime $HostPlatform Build-SourceKitLSP {
-    Build-SourceKitLSP $HostPlatform `
-      -Compilers "Stage1" `
-      -SwiftSDK (Get-SwiftSDK $BuildConfig -OS $HostPlatform.OS) `
-      -SwiftSyntax_DIR (Get-ProjectCMakeModules $BuildConfig $HostPlatform Stage2Compilers)
-  }
   Measure-OperationTime $HostPlatform Build-Inspect {
     Build-Inspect $HostPlatform `
       -Compilers "Stage1" `
@@ -1367,8 +1450,34 @@ if ($Mode -eq "Stage1") {
       -Compilers "Stage1" `
       -SwiftSDK (Get-SwiftSDK $BuildConfig -OS $HostPlatform.OS)
   }
-} else {
-  # ── Stage2 NoAsserts Compiler ─────────────────────────────────────────────
+}
+
+if ($Steps -contains "Format") {
+  Measure-OperationTime $HostPlatform Build-Format {
+    Build-Format $HostPlatform `
+      -Compilers "Stage1" `
+      -SwiftSDK (Get-SwiftSDK $BuildConfig -OS $HostPlatform.OS) `
+      -SwiftSyntax_DIR (Get-ProjectCMakeModules $BuildConfig $HostPlatform Stage2Compilers)
+  }
+}
+
+if ($Steps -contains "PackageManager") {
+  Measure-OperationTime $HostPlatform Build-PackageManager {
+    Build-PackageManager $HostPlatform `
+      -Compilers "Stage1" `
+      -SwiftSDK (Get-SwiftSDK $BuildConfig -OS $HostPlatform.OS) `
+      -SwiftSyntax_DIR (Get-ProjectCMakeModules $BuildConfig $HostPlatform Stage2Compilers)
+  }
+  Measure-OperationTime $HostPlatform Build-SourceKitLSP {
+    Build-SourceKitLSP $HostPlatform `
+      -Compilers "Stage1" `
+      -SwiftSDK (Get-SwiftSDK $BuildConfig -OS $HostPlatform.OS) `
+      -SwiftSyntax_DIR (Get-ProjectCMakeModules $BuildConfig $HostPlatform Stage2Compilers)
+  }
+}
+
+# ── Stage2 NoAsserts Compiler ─────────────────────────────────────────────
+if ($Steps -contains "Stage2NoAssertsCompilers") {
   Measure-OperationTime $HostPlatform Build-Compilers -SummaryVariant "Stage2/NoAsserts" {
     Build-Compilers $HostPlatform -Variant "NoAsserts" -Project Stage2CompilersNoAsserts `
       -Assembler "Stage1" `
@@ -1378,7 +1487,6 @@ if ($Mode -eq "Stage1") {
       -SwiftSDK (Get-SwiftSDK $BuildConfig -OS $HostPlatform.OS) `
       -DispatchPackage (Get-ProjectCMakeModules $BuildConfig $HostPlatform DynamicCDispatch)
   }
-
 
   # Only compilers have NoAsserts enabled. Copy the rest of the Toolchain binaries from the Asserts output
   # Use robocopy for efficient copying
@@ -1399,9 +1507,10 @@ if ($Mode -eq "Stage1") {
   }
   $global:LASTEXITCODE = 0
 }
+
 } catch {
   Write-BuildError $_
   exit 1
 } finally {
-  Write-BuildTimings "$BinaryCache\build-timings-BuildToolchain-$Mode.json"
+  Write-BuildTimings "$BinaryCache\build-timings-BuildToolchain-$(if ($Mode) { $Mode } else { $Steps -join "-" }).json"
 }

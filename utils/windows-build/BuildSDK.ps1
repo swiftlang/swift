@@ -57,6 +57,13 @@ Default: Architectures
 The kinds of runtime libraries to build: dynamic, static or both.
 Default: dynamic, static
 
+.PARAMETER Steps
+What to build, by default all of it:
+- CDispatch: the C libdispatch of the dynamic SDK of each architecture, which
+  the Stage2 compilers use, so that they can be configured while the rest of
+  the SDK builds.
+- SDK: the SDK, including the C libdispatch.
+
 .PARAMETER EnableCaching
 Enable build caching using LLVM CAS to speed up rebuilds.
 
@@ -120,6 +127,8 @@ param
   [string[]] $SupportedArchitectures = @(),
   [ValidatePattern("^(dynamic|static)(,(dynamic|static))*$")]
   [string[]] $LinkModes = @("dynamic", "static"),
+  [ValidatePattern("^(CDispatch|SDK)(,(CDispatch|SDK))*$")]
+  [string[]] $Steps = @("CDispatch", "SDK"),
 
   [switch] $EnableCaching,
 
@@ -150,6 +159,8 @@ if ($Architectures.Length -eq 1) { $Architectures = $Architectures[0].Split(",")
 if ($SupportedArchitectures.Length -eq 1) { $SupportedArchitectures = $SupportedArchitectures[0].Split(",") }
 
 if ($LinkModes.Length -eq 1) { $LinkModes = $LinkModes[0].Split(",") }
+
+if ($Steps.Length -eq 1) { $Steps = $Steps[0].Split(",") }
 
 if ($UseHostToolchain -is [string]) {
   $UseHostToolchain = [System.Convert]::ToBoolean($UseHostToolchain)
@@ -1325,125 +1336,138 @@ function Build-Inspect([Hashtable] $Platform,
 
 try {
 
-if ($IncludeDS2) {
-  # The builds of the other platforms share the build tree of this tool.
-  Invoke-Exclusively "RegsGen2" {
-    Measure-OperationTime $BuildPlatform Build-RegsGen2 { Build-RegsGen2 $BuildPlatform }
+if ($Steps -contains "CDispatch") {
+  foreach ($Build in $SDKBuilds) {
+    if (-not $Build.LinkModes.Contains("dynamic")) { continue }
+    $C = if ($Build.OS -eq [OS]::Windows) { "Stage1.C" } else { "Stage1.GNUC" }
+    $CXX = if ($Build.OS -eq [OS]::Windows) { "Stage1.CXX" } else { "Stage1.GNUCXX" }
+    Measure-OperationTime $Build Build-CDispatch -SummaryVariant "Dynamic" {
+      Build-CDispatch $Build -CCompiler $C -CXXCompiler $CXX -Phase "Dynamic"
+    }
   }
 }
 
-if ($OS -eq [OS]::Windows) {
-  Build-SDKDependencies $SDKBuilds -Compilers "Stage1"
-
-  $SDKROOT = Get-SwiftSDK $BuildConfig -OS Windows
-  foreach ($Build in $SDKBuilds) {
-    if ($Build.LinkModes.contains("dynamic")) {
-      Measure-OperationTime $Build Build-SDK -SummaryVariant "Dynamic" {
-        Build-SDK $Build -Context @{
-          SDKIdentifier        = "Windows";
-          Variant              = "Dynamic";
-          Compilers            = "Stage1";
-          Static               = $false;
-          BuildFoundation      = $true;
-          SupplementalRuntimes = $SDKSupplementalRuntimes;
-        }
-      }
-    }
-
-    if ($Build.LinkModes.contains("static")) {
-      Measure-OperationTime $Build Build-SDK -SummaryVariant "Static" {
-        Build-SDK $Build -Context @{
-          SDKIdentifier        = "Windows";
-          Variant              = "Static";
-          Compilers            = "Stage1";
-          Static               = $true;
-          BuildFoundation      = $true;
-          SupplementalRuntimes = $SDKSupplementalRuntimes;
-        }
-      }
-    }
-
-    ConvertTo-ThickLayout -Platform $Build -Resources "${SDKROOT}\usr\lib\swift\windows"        -Filter @("*.lib")
-    ConvertTo-ThickLayout -Platform $Build -Resources "${SDKROOT}\usr\lib\swift_static\windows" -Filter @("*.lib")
-
-  }
-
-  Install-SDK $SDKBuilds
-  Write-SDKSettings Windows
-
-  Write-PlatformInfoPlist Windows
-
-
-  # Copy static dependencies
-  foreach ($Build in $SDKBuilds) {
-    if (-not $Build.LinkModes.Contains("static")) { continue }
-
-    $SwiftResourceDir = "${SDKROOT}\usr\lib\swift_static\$($Build.OS.ToString().ToLowerInvariant())\$($Build.Architecture.LLVMName)"
-    Copy-Item -Force -Path "$(Get-ProjectBinaryCache $BuildConfig $Build brotli)\brotlicommon.lib" -Destination "${SwiftResourceDir}\brotlicommon.lib" | Out-Null
-    Copy-Item -Force -Path "$(Get-ProjectBinaryCache $BuildConfig $Build brotli)\brotlidec.lib" -Destination "${SwiftResourceDir}\brotlidec.lib" | Out-Null
-    Copy-Item -Force -Path "$(Get-ProjectBinaryCache $BuildConfig $Build CURL)\lib\libcurl.lib" -Destination "${SwiftResourceDir}\libcurl.lib" | Out-Null
-    Copy-Item -Force -Path "$(Get-ProjectBinaryCache $BuildConfig $Build XML2)\libxml2s.lib" -Destination "${SwiftResourceDir}\libxml2s.lib" | Out-Null
-    Copy-Item -Force -Path "$(Get-ProjectBinaryCache $BuildConfig $Build ZLib)\libzs.lib" -Destination "${SwiftResourceDir}\libzs.lib" | Out-Null
-  }
-} else {
-  Build-SDKDependencies $SDKBuilds -Compilers "Stage1"
-
-  $SDKROOT = Get-SwiftSDK $BuildConfig -OS Android
-  foreach ($Build in $SDKBuilds) {
-    if ($Build.LinkModes.contains("dynamic")) {
-      Measure-OperationTime $Build Build-SDK -SummaryVariant "Dynamic" {
-        Build-SDK $Build -Context @{
-          SDKIdentifier        = "Android";
-          Variant              = "Dynamic";
-          Compilers            = "Stage1";
-          Static               = $false;
-          BuildFoundation      = $true;
-          SupplementalRuntimes = $SDKSupplementalRuntimes;
-        }
-      }
-    }
-
-    if ($Build.LinkModes.contains("static")) {
-      Measure-OperationTime $Build Build-SDK -SummaryVariant "Static" {
-        Build-SDK $Build -Context @{
-          SDKIdentifier        = "Android";
-          Variant              = "Static";
-          Compilers            = "Stage1";
-          Static               = $true;
-          BuildFoundation      = $true;
-          SupplementalRuntimes = $SDKSupplementalRuntimes;
-        }
-      }
-    }
-
-    ConvertTo-ThickLayout -Platform $Build -Resources "${SDKROOT}\usr\lib\swift\android"        -Filter @("*.a", "*.so")
-    ConvertTo-ThickLayout -Platform $Build -Resources "${SDKROOT}\usr\lib\swift_static\android" -Filter @("*.a", "*.so")
-  }
-
-  Install-SDK $SDKBuilds
-  Write-SDKSettings Android
-
-  Write-PlatformInfoPlist Android
-
-  # Android swift-inspect only supports 64-bit platforms.
-  foreach ($Build in @($SDKBuilds | Where-Object { @("arm64-v8a", "x86_64") -contains $_.Architecture.ABI })) {
-    Measure-OperationTime $Build Build-Inspect {
-      Build-Inspect $Build `
-        -Compilers "Stage1" `
-        -SwiftSDK (Get-SwiftSDK $BuildConfig -OS Android)
+if ($Steps -contains "SDK") {
+  if ($IncludeDS2) {
+    # The builds of the other platforms share the build tree of this tool.
+    Invoke-Exclusively "RegsGen2" {
+      Measure-OperationTime $BuildPlatform Build-RegsGen2 { Build-RegsGen2 $BuildPlatform }
     }
   }
 
-  # Copy static dependencies
-  foreach ($Build in $SDKBuilds) {
-    if (-not $Build.LinkModes.Contains("static")) { continue }
+  if ($OS -eq [OS]::Windows) {
+    Build-SDKDependencies $SDKBuilds -Compilers "Stage1"
 
-    $SwiftResourceDir = "${SDKROOT}\usr\lib\swift_static\$($Build.OS.ToString().ToLowerInvariant())\$($Build.Architecture.LLVMName)"
-    Copy-Item -Force -Path "$(Get-ProjectBinaryCache $BuildConfig $Build brotli)\libbrotlicommon.a" -Destination "${SwiftResourceDir}\libbrotlicommon.a" | Out-Null
-    Copy-Item -Force -Path "$(Get-ProjectBinaryCache $BuildConfig $Build brotli)\libbrotlidec.a" -Destination "${SwiftResourceDir}\libbrotlidec.a" | Out-Null
-    Copy-Item -Force -Path "$(Get-ProjectBinaryCache $BuildConfig $Build CURL)\lib\libcurl.a" -Destination "${SwiftResourceDir}\libcurl.a" | Out-Null
-    Copy-Item -Force -Path "$(Get-ProjectBinaryCache $BuildConfig $Build XML2)\libxml2.a" -Destination "${SwiftResourceDir}\libxml2.a" | Out-Null
-    Copy-Item -Force -Path "$(Get-ProjectBinaryCache $BuildConfig $Build ZLib)\libz.a" -Destination "${SwiftResourceDir}\libz.a" | Out-Null
+    $SDKROOT = Get-SwiftSDK $BuildConfig -OS Windows
+    foreach ($Build in $SDKBuilds) {
+      if ($Build.LinkModes.contains("dynamic")) {
+        Measure-OperationTime $Build Build-SDK -SummaryVariant "Dynamic" {
+          Build-SDK $Build -Context @{
+            SDKIdentifier        = "Windows";
+            Variant              = "Dynamic";
+            Compilers            = "Stage1";
+            Static               = $false;
+            BuildFoundation      = $true;
+            SupplementalRuntimes = $SDKSupplementalRuntimes;
+          }
+        }
+      }
+
+      if ($Build.LinkModes.contains("static")) {
+        Measure-OperationTime $Build Build-SDK -SummaryVariant "Static" {
+          Build-SDK $Build -Context @{
+            SDKIdentifier        = "Windows";
+            Variant              = "Static";
+            Compilers            = "Stage1";
+            Static               = $true;
+            BuildFoundation      = $true;
+            SupplementalRuntimes = $SDKSupplementalRuntimes;
+          }
+        }
+      }
+
+      ConvertTo-ThickLayout -Platform $Build -Resources "${SDKROOT}\usr\lib\swift\windows"        -Filter @("*.lib")
+      ConvertTo-ThickLayout -Platform $Build -Resources "${SDKROOT}\usr\lib\swift_static\windows" -Filter @("*.lib")
+
+    }
+
+    Install-SDK $SDKBuilds
+    Write-SDKSettings Windows
+
+    Write-PlatformInfoPlist Windows
+
+
+    # Copy static dependencies
+    foreach ($Build in $SDKBuilds) {
+      if (-not $Build.LinkModes.Contains("static")) { continue }
+
+      $SwiftResourceDir = "${SDKROOT}\usr\lib\swift_static\$($Build.OS.ToString().ToLowerInvariant())\$($Build.Architecture.LLVMName)"
+      Copy-Item -Force -Path "$(Get-ProjectBinaryCache $BuildConfig $Build brotli)\brotlicommon.lib" -Destination "${SwiftResourceDir}\brotlicommon.lib" | Out-Null
+      Copy-Item -Force -Path "$(Get-ProjectBinaryCache $BuildConfig $Build brotli)\brotlidec.lib" -Destination "${SwiftResourceDir}\brotlidec.lib" | Out-Null
+      Copy-Item -Force -Path "$(Get-ProjectBinaryCache $BuildConfig $Build CURL)\lib\libcurl.lib" -Destination "${SwiftResourceDir}\libcurl.lib" | Out-Null
+      Copy-Item -Force -Path "$(Get-ProjectBinaryCache $BuildConfig $Build XML2)\libxml2s.lib" -Destination "${SwiftResourceDir}\libxml2s.lib" | Out-Null
+      Copy-Item -Force -Path "$(Get-ProjectBinaryCache $BuildConfig $Build ZLib)\libzs.lib" -Destination "${SwiftResourceDir}\libzs.lib" | Out-Null
+    }
+  } else {
+    Build-SDKDependencies $SDKBuilds -Compilers "Stage1"
+
+    $SDKROOT = Get-SwiftSDK $BuildConfig -OS Android
+    foreach ($Build in $SDKBuilds) {
+      if ($Build.LinkModes.contains("dynamic")) {
+        Measure-OperationTime $Build Build-SDK -SummaryVariant "Dynamic" {
+          Build-SDK $Build -Context @{
+            SDKIdentifier        = "Android";
+            Variant              = "Dynamic";
+            Compilers            = "Stage1";
+            Static               = $false;
+            BuildFoundation      = $true;
+            SupplementalRuntimes = $SDKSupplementalRuntimes;
+          }
+        }
+      }
+
+      if ($Build.LinkModes.contains("static")) {
+        Measure-OperationTime $Build Build-SDK -SummaryVariant "Static" {
+          Build-SDK $Build -Context @{
+            SDKIdentifier        = "Android";
+            Variant              = "Static";
+            Compilers            = "Stage1";
+            Static               = $true;
+            BuildFoundation      = $true;
+            SupplementalRuntimes = $SDKSupplementalRuntimes;
+          }
+        }
+      }
+
+      ConvertTo-ThickLayout -Platform $Build -Resources "${SDKROOT}\usr\lib\swift\android"        -Filter @("*.a", "*.so")
+      ConvertTo-ThickLayout -Platform $Build -Resources "${SDKROOT}\usr\lib\swift_static\android" -Filter @("*.a", "*.so")
+    }
+
+    Install-SDK $SDKBuilds
+    Write-SDKSettings Android
+
+    Write-PlatformInfoPlist Android
+
+    # Android swift-inspect only supports 64-bit platforms.
+    foreach ($Build in @($SDKBuilds | Where-Object { @("arm64-v8a", "x86_64") -contains $_.Architecture.ABI })) {
+      Measure-OperationTime $Build Build-Inspect {
+        Build-Inspect $Build `
+          -Compilers "Stage1" `
+          -SwiftSDK (Get-SwiftSDK $BuildConfig -OS Android)
+      }
+    }
+
+    # Copy static dependencies
+    foreach ($Build in $SDKBuilds) {
+      if (-not $Build.LinkModes.Contains("static")) { continue }
+
+      $SwiftResourceDir = "${SDKROOT}\usr\lib\swift_static\$($Build.OS.ToString().ToLowerInvariant())\$($Build.Architecture.LLVMName)"
+      Copy-Item -Force -Path "$(Get-ProjectBinaryCache $BuildConfig $Build brotli)\libbrotlicommon.a" -Destination "${SwiftResourceDir}\libbrotlicommon.a" | Out-Null
+      Copy-Item -Force -Path "$(Get-ProjectBinaryCache $BuildConfig $Build brotli)\libbrotlidec.a" -Destination "${SwiftResourceDir}\libbrotlidec.a" | Out-Null
+      Copy-Item -Force -Path "$(Get-ProjectBinaryCache $BuildConfig $Build CURL)\lib\libcurl.a" -Destination "${SwiftResourceDir}\libcurl.a" | Out-Null
+      Copy-Item -Force -Path "$(Get-ProjectBinaryCache $BuildConfig $Build XML2)\libxml2.a" -Destination "${SwiftResourceDir}\libxml2.a" | Out-Null
+      Copy-Item -Force -Path "$(Get-ProjectBinaryCache $BuildConfig $Build ZLib)\libz.a" -Destination "${SwiftResourceDir}\libz.a" | Out-Null
+    }
   }
 }
 
@@ -1451,5 +1475,5 @@ if ($OS -eq [OS]::Windows) {
   Write-BuildError $_
   exit 1
 } finally {
-  Write-BuildTimings "$BinaryCache\build-timings-BuildSDK-$Platform-$($Architectures -join "-").json"
+  Write-BuildTimings "$BinaryCache\build-timings-BuildSDK-$Platform-$($Architectures -join "-")$(if ($Steps -notcontains "SDK") { "-CDispatch" }).json"
 }
