@@ -52,14 +52,13 @@ void ScopeRef::dump() const {
   llvm::errs() << "\n";
 }
 
-ScopeParamListRepr::ScopeParamListRepr(ArrayRef<Located<ScopeName>> params)
+ScopeParamListRepr::ScopeParamListRepr(ScopeParamNames params)
     : NumParams(params.size()) {
   llvm::uninitialized_copy(params, getTrailingObjects());
 }
 
-ScopeParamListRepr *
-ScopeParamListRepr::create(const ASTContext &ctx,
-                           ArrayRef<Located<ScopeName>> params) {
+ScopeParamListRepr *ScopeParamListRepr::create(const ASTContext &ctx,
+                                               ScopeParamNames params) {
   ASSERT(!params.empty());
   void *mem = ctx.Allocate(totalSizeToAlloc<Located<ScopeName>>(params.size()),
                            alignof(ScopeParamListRepr));

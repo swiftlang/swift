@@ -3,7 +3,7 @@
 // RUN: %target-swift-frontend -typecheck -verify %t/types.swift %t/valid.swift -enable-experimental-feature ScopeRestrictions -enable-experimental-feature ParserValidation -verify-additional-prefix on-
 // RUN: %target-swift-frontend -typecheck -verify %t/types.swift %t/valid.swift -verify-additional-prefix off-
 // RUN: %target-swift-frontend -typecheck -verify %t/types.swift %t/recovery.swift -enable-experimental-feature ScopeRestrictions
-// RUN: %target-swift-frontend -typecheck -verify %t/types.swift %t/feature_off.swift
+// RUN: %target-swift-frontend -typecheck -verify %t/types.swift %t/feature_off.swift -verify-additional-prefix off-
 
 // REQUIRES: swift_feature_ScopeRestrictions
 // REQUIRES: swift_feature_ParserValidation
@@ -11,7 +11,8 @@
 //--- types.swift
 
 struct S {}
-enum NE: ~Escapable {}
+@_scopeParams(s) enum NE: ~Escapable {}
+// expected-off-error@-1:2{{'@_scopeParams' attribute is only valid when experimental feature ScopeRestrictions is enabled}}
 struct Pair {}
 struct Box<T> { var value: T }
 
@@ -169,11 +170,11 @@ struct ScopeParamInit {
 }
 
 @_scopeParams(a) struct ScopeParamStruct {}
-// expected-on-error@-1:2{{explicit scope parameters are not supported on types}}
+// expected-on-error@-1:2{{explicit scope parameters are only supported on non-escapable types}}
 // expected-off-error@-2:2{{'@_scopeParams' attribute is only valid when experimental feature ScopeRestrictions is enabled}}
 
 @_scopeParams(a) enum ScopeParamEnum {}
-// expected-on-error@-1:2{{explicit scope parameters are not supported on types}}
+// expected-on-error@-1:2{{explicit scope parameters are only supported on non-escapable types}}
 // expected-off-error@-2:2{{'@_scopeParams' attribute is only valid when experimental feature ScopeRestrictions is enabled}}
 
 func scopeParamFunctionType(body: @_scopeParams(a) (@_scoped(a) NE) -> @_scoped(a) S) {}

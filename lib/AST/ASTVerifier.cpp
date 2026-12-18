@@ -32,6 +32,7 @@
 #include "swift/AST/Pattern.h"
 #include "swift/AST/PrettyStackTrace.h"
 #include "swift/AST/ProtocolConformance.h"
+#include "swift/AST/ScopeRestrictions.h"
 #include "swift/AST/SourceFile.h"
 #include "swift/AST/Stmt.h"
 #include "swift/AST/TypeCheckRequests.h"
@@ -2554,17 +2555,15 @@ public:
         error("conversion result must be an l-value", E);
 
       {
-        // At the moment, "ABI Safe" means concurrency features can be stripped.
-        // Since we don't know how deeply the stripping is happening, to verify
-        // in a fuzzy way, strip everything to see if they're the same type.
-        auto strippedFrom = fromType->getRValueType()
-                                    ->stripConcurrency(/*recurse*/true,
-                                                       /*dropGlobalActor*/true);
-        auto strippedTo = toType->getRValueType()
-                                ->stripConcurrency(/*recurse*/true,
-                                                   /*dropGlobalActor*/true);
-
-        if (!strippedFrom->isEqual(strippedTo))
+        // At the moment, "ABI Safe" means concurrency features and scopes can
+        // be stripped. Since we don't know how deeply the stripping is
+        // happening, to verify in a fuzzy way, strip everything to see if
+        // they're the same type.
+        auto strip = [](Type ty) {
+          return eraseScopes(ty->getRValueType()->stripConcurrency(
+              /*recurse*/ true, /*dropGlobalActor*/ true));
+        };
+        if (!strip(fromType)->isEqual(strip(toType)))
           error("possibly non-ABI safe conversion", E);
       }
     }

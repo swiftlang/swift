@@ -9370,8 +9370,10 @@ ERROR(scoped_applied_repeatedly, none,
       "scope restrictions cannot be specified more than once", ())
 ERROR(scoped_labeled, none,
       "labeled scope restrictions are not supported", ())
-ERROR(scoped_multiple, none,
-      "multiple scope restrictions are not supported", ())
+ERROR(scoped_arg_count_mismatch, none,
+      "too %select{few|many}0 scope restrictions for %1 "
+      "(got %2, but expected %3)",
+      (bool, Type, unsigned, unsigned))
 ERROR(scoped_function_type_param, none,
       "scopes named by function type parameters are not supported", ())
 ERROR(scoped_nonescapable_in_param_position, none,
@@ -9398,8 +9400,15 @@ ERROR(scoped_elided, none,
 ERROR(scoped_param_scope_unsupported, none,
       "depending on the scope of the type of parameter %0 is not supported",
       (Identifier))
-ERROR(scope_params_unsupported, none,
-      "explicit scope parameters are not supported on types", ())
+ERROR(scope_params_escapable_type, none,
+      "explicit scope parameters are only supported on non-escapable types",
+      ())
+ERROR(scope_params_generic_context, none,
+      "explicit scope parameters are not supported on types in a generic "
+      "context", ())
+ERROR(scope_params_required, none,
+      "non-escapable type %0 must declare its scope parameters with "
+      "'@_scopeParams'", (DeclName))
 ERROR(access_scope_immortal_unsupported, none,
       "binding an access scope to 'immortal' is not supported", ())
 ERROR(access_scope_bound_to_param_unsupported, none,
@@ -9413,6 +9422,9 @@ ERROR(scope_unknown, none,
       "cannot find scope %0", (Identifier))
 ERROR(scope_param_redeclared, none,
       "invalid redeclaration of scope parameter %0", (Identifier))
+ERROR(scope_param_shadows_outer, none,
+      "scope parameter %0 shadows scope parameter from outer scope with the "
+      "same name", (Identifier))
 ERROR(scope_param_unused, none,
       "scope parameter %0 is not used in function signature", (Identifier))
 ERROR(scoped_consuming_param, none,

@@ -579,8 +579,8 @@ private:
   NeverNullType resolveASTFunctionType(FunctionTypeRepr *repr,
                                        TypeResolutionOptions options,
                                        TypeAttrSet *attrs);
-  ArrayRef<Located<ScopeName>> claimScopeParams(TypeAttrSet *attrs,
-                                                TypeResolutionOptions options);
+  ScopeParamNames claimScopeParams(TypeAttrSet *attrs,
+                                   TypeResolutionOptions options);
   SmallVector<AnyFunctionType::Param, 8>
   resolveASTFunctionTypeParams(TupleTypeRepr *inputRepr,
                                TypeResolutionOptions options,
@@ -3833,7 +3833,8 @@ TypeResolver::resolveAttributedType(TypeRepr *repr, TypeResolutionOptions option
   // number of attributes that were actually written.
 
   // Scopes are applied to the types written in the signatures of functions.
-  // Whether \p attr is written where they are, diagnosing it if not.
+  // Check if \p attr is applied to a type in the signature of a function.
+  // Diagnose if the feature isn't enabled or the position isn't allowed.
   auto shouldApplyScopeAttr = [&](TypeAttribute *attr, StringRef spelling) {
     if (!getASTContext().LangOpts.hasFeature(Feature::ScopeRestrictions)) {
       if (!attr->isInvalid()) {
@@ -3860,23 +3861,25 @@ TypeResolver::resolveAttributedType(TypeRepr *repr, TypeResolutionOptions option
     }
     return true;
   };
-  if (auto *scoped = claim<ScopedTypeAttr>(attrs);
-      scoped && shouldApplyScopeAttr(scoped, "@_scoped")) {
-    ty = applyScopedAttr(*options.getScopeBinder(), scoped, ty);
-    if (ty->hasError())
-      scoped->setInvalid();
+  if (auto *scoped = claim<ScopedTypeAttr>(attrs)) {
+    if (shouldApplyScopeAttr(scoped, "@_scoped")) {
+      ty = applyScopedAttr(*options.getScopeBinder(), scoped, ty);
+      if (ty->hasError())
+        scoped->setInvalid();
+    }
   }
   // `@_accessScope` sets the access scope of a `Param`, but that can't be
   // stored in `Type`. We'll claim now and resolve this in
   // `resolveAccessBinding` and `ParamAccessScopesRequest`. Diagnose if result
   // has an access scope though.
-  if (auto *access = claim<AccessScopeTypeAttr>(attrs);
-      access && shouldApplyScopeAttr(access, "@_accessScope") &&
-      options.is(TypeResolverContext::FunctionResult)) {
-    diagnose(access->getAttrLoc(), diag::attr_only_on_parameters,
-             "@_accessScope");
-    access->setInvalid();
-    ty = ErrorType::get(getASTContext());
+  if (auto *access = claim<AccessScopeTypeAttr>(attrs)) {
+    if (shouldApplyScopeAttr(access, "@_accessScope") &&
+        options.is(TypeResolverContext::FunctionResult)) {
+      diagnose(access->getAttrLoc(), diag::attr_only_on_parameters,
+               "@_accessScope");
+      access->setInvalid();
+      ty = ErrorType::get(getASTContext());
+    }
   }
 
   // Handle a type attribute that can only be used in inheritance clauses.
@@ -4555,9 +4558,8 @@ TypeResolver::resolveOpaqueReturnType(TypeRepr *repr, StringRef mangledName,
 
 /// Claim the `@_scopeParams` in \p attrs, returning the scope parameters it
 /// declares, or none if it's diagnosed.
-ArrayRef<Located<ScopeName>>
-TypeResolver::claimScopeParams(TypeAttrSet *attrs,
-                               TypeResolutionOptions options) {
+ScopeParamNames TypeResolver::claimScopeParams(TypeAttrSet *attrs,
+                                               TypeResolutionOptions options) {
   auto *attr = claim<ScopeParamsTypeAttr>(attrs);
   if (!attr)
     return {};
@@ -4981,10 +4983,8 @@ NeverNullType TypeResolver::resolveASTFunctionType(
     clangFnType =
         getASTContext().getClangFunctionType(params, outputTy, representation);
 
-  // A function type's own parameters can't be named, so it only binds the scope
-  // parameters it declares.
-  ScopeSignature scopeSignature(scopeBinder ? scopeBinder->getDeclared().size()
-                                             : 0);
+  ScopeSignature scopeSignature =
+      scopeBinder ? scopeBinder->getSignature() : ScopeSignature();
   auto extInfo = extInfoBuilder.withRepresentation(representation)
                      .withSendable(sendable)
                      .withAsync(repr->isAsync())

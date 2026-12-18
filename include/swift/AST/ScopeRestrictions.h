@@ -142,6 +142,9 @@ public:
   ScopeRepr getScope() const { return Scope; }
 };
 
+/// The names of scope parameters as written, with their locations.
+using ScopeParamNames = ArrayRef<Located<ScopeName>>;
+
 /// The scope parameters declared by a `@_scopeParams` attribute as written, e.g.
 /// `a` and `b` in `@_scopeParams(a, b)`.
 class ScopeParamListRepr final
@@ -150,15 +153,13 @@ class ScopeParamListRepr final
 
   unsigned NumParams;
 
-  explicit ScopeParamListRepr(ArrayRef<Located<ScopeName>> params);
+  explicit ScopeParamListRepr(ScopeParamNames params);
 
 public:
   static ScopeParamListRepr *create(const ASTContext &ctx,
-                                    ArrayRef<Located<ScopeName>> params);
+                                    ScopeParamNames params);
 
-  ArrayRef<Located<ScopeName>> getParams() const {
-    return getTrailingObjects(NumParams);
-  }
+  ScopeParamNames getParams() const { return getTrailingObjects(NumParams); }
 };
 
 /// The number of function types between a position in a type and an enclosing
@@ -204,7 +205,9 @@ public:
 
 /// A reference to a scope from within a type.
 ///
-/// Indexing is explicit `@_scopeParams`, then accesses of `&foo` parameters.
+/// A binder's scope parameters are indexed in order: those of `self`'s type if
+/// it's the outermost, then its `@_scopeParams`, then the accesses something
+/// refers to.
 ///
 /// Uses de Bruijn indexing, not levels, so that it's cheap to pass function
 /// types without rewriting.
@@ -480,11 +483,7 @@ bool scopeRestrictionsEnabled(const DeclContext *dc);
 /// arguments for its declaration's scope parameters.
 bool hasScopeUnsaturatedType(Type ty);
 
-// FIXME: Types that differ only in scopes are reconciled after solving with a
-// cast, which doesn't cover lvalues or function conversions yet.
-/// \p ty without its scopes, which the constraint solver ignores: its nominal
-/// types' scope arguments, and the access scopes of its function types'
-/// parameters.
+/// Get \p ty without any scopes.
 Type eraseScopes(Type ty);
 
 } // end namespace swift
