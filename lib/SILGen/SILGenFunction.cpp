@@ -928,10 +928,17 @@ void SILGenFunction::emitCaptures(SILLocation loc,
       // variable afterward is then caught by the move checker as a double
       // consumption, same as any other noncopyable local.
       if (val->getType().isMoveOnly()) {
-        val = B.createMarkUnresolvedNonCopyableValueInst(
-            loc, val,
-            MarkUnresolvedNonCopyableValueInst::CheckKind::
-                ConsumableAndAssignable);
+        // Taking a value out of a box is marked as a consume that the move
+        // checker rejects. MandatoryAllocBoxToStack permits the consume if it
+        // promotes the box to the stack. Otherwise, something such as an
+        // escaping closure or a non-'Escapable' borrow keeps the box alive, and
+        // the box still destroys its value.
+        auto checkKind = isa<ProjectBoxInst>(val)
+                             ? MarkUnresolvedNonCopyableValueInst::CheckKind::
+                                   NoConsumeOrAssign
+                             : MarkUnresolvedNonCopyableValueInst::CheckKind::
+                                   ConsumableAndAssignable;
+        val = B.createMarkUnresolvedNonCopyableValueInst(loc, val, checkKind);
       }
 
       val = emitLoad(loc, val, tl, SGFContext(), IsTake).forward(*this);

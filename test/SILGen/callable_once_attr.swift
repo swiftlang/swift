@@ -91,8 +91,9 @@ func testClosureWithCapture(f: @callable(once) () -> Void) {
 }
 
 // Captured `var`s go through the same "move at formation" path as `let`s:
-// forming `g` takes `f`'s current value out via [consumable_and_assignable]
-// + load [take]. Reassigning `f` afterward also uses
+// forming `g` takes `f`'s current value out of its box via
+// [no_consume_or_assign] + load [take], which MandatoryAllocBoxToStack permits
+// once it promotes the box. Reassigning `f` afterward uses
 // [consumable_and_assignable] -- at-most-once values always have
 // consuming semantics, even for a plain overwrite -- and does not disturb
 // the value already moved into `g`.
@@ -110,7 +111,7 @@ func testClosureWithCapture(f: @callable(once) () -> Void) {
 // CHECK:  [[F_PARAM_ADDR:%.*]] = mark_unresolved_non_copyable_value [no_consume_or_assign] [[F_PARAM_READ]] : $*@callable(once) @callee_owned () -> ()
 // CHECK:  copy_addr [[F_PARAM_ADDR]] to [init] [[F_PROJ]] : $*@callable(once) @callee_owned () -> ()
 // CHECK:  [[G_PROJ:%.*]] = project_box {{.*}} : ${ let @callable(once) @callee_owned () -> () }, 0
-// CHECK:  [[F_TAKE_ADDR:%.*]] = mark_unresolved_non_copyable_value [consumable_and_assignable] [[F_PROJ]] : $*@callable(once) @callee_owned () -> ()
+// CHECK:  [[F_TAKE_ADDR:%.*]] = mark_unresolved_non_copyable_value [no_consume_or_assign] [[F_PROJ]] : $*@callable(once) @callee_owned () -> ()
 // CHECK:  [[F_VALUE:%.*]] = load [take] [[F_TAKE_ADDR]] : $*@callable(once) @callee_owned () -> ()
 // CHECK:  [[CLOSURE:%.*]] = partial_apply [called_at_most_once] {{.*}}([[F_VALUE]]) : $@convention(thin) (@owned @callable(once) @callee_owned () -> ()) -> ()
 // CHECK:  store [[CLOSURE]] to [init] [[G_PROJ]]

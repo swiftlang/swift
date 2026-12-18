@@ -391,6 +391,15 @@ func spanInLogicalAnd(_ s: String) -> Bool {
   return span[0] == UInt8(ascii: "_") && span[1] == UInt8(ascii: "-")
 }
 
+func consumeNC(_ nc: consuming NCInt) {}
+
+func consumeBorrowedLocalNCDirectly() {
+  let nc = NCInt(0)
+  let ne = nc.neInt
+  _ = ne
+  consumeNC(nc) // expected-error{{non-'Copyable' 'nc' cannot be consumed when captured by an escaping closure or borrowed by a non-'Escapable' type}}
+}
+
 #if ONCE_FUNCTIONS
 // An on-stack at-most-once or exactly-once closure consumes its captures, which is not an escape.
 func runOnce(_ body: @once () -> Void) { body() }
@@ -447,6 +456,34 @@ func consumeNoncopyableNEInOnceClosure(nc: borrowing NCInt) -> Int {
 func captureGenericNEInOnceClosure<T: ~Escapable>(_ t: T, _ use: (borrowing T) -> Void) {
   runOnce { use(t) }
   runCallableOnce { use(t) }
+}
+
+// A once closure can't consume a noncopyable value that a non-Escapable value borrows, the same as a direct consume.
+func consumeLocalNCInOnceClosure() {
+  let nc = NCInt(0)
+  runOnce { consumeNC(nc) }
+}
+
+func consumeBorrowedLocalNCInOnceClosure() {
+  let nc = NCInt(0)
+  let ne = nc.neInt
+  _ = ne
+  runOnce { consumeNC(nc) } // expected-once-error{{non-'Copyable' 'nc' cannot be consumed when captured by an escaping closure or borrowed by a non-'Escapable' type}}
+}
+
+func consumeBorrowedLocalNCInCallableOnceClosure() {
+  let nc = NCInt(0)
+  let ne = nc.neInt
+  _ = ne
+  runCallableOnce { consumeNC(nc) } // expected-once-error{{non-'Copyable' 'nc' cannot be consumed when captured by an escaping closure or borrowed by a non-'Escapable' type}}
+}
+
+func consumeBorrowedLocalNCInOnceClosureThenUseBorrow() -> Int {
+  let nc = NCInt(0)
+  let ne = nc.neInt
+  var value = 0
+  runOnce { consumeNC(nc); value = ne.value } // expected-once-error{{non-'Copyable' 'nc' cannot be consumed when captured by an escaping closure or borrowed by a non-'Escapable' type}}
+  return value
 }
 
 // The closure still carries the dependence of the values it consumes.

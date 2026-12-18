@@ -472,6 +472,66 @@ func testConsumingLetCapturedByLocalFunction() {
   local()
 }
 
+// A closure that outlives the function keeps the box of a binding that it
+// captures alive, so an at-most-once closure can't consume the binding out of
+// the box.
+var storedClosure: (() -> Void)?
+func store(_ fn: @escaping () -> Void) { storedClosure = fn }
+
+func testConsumingLetAlsoCapturedByStoredClosure() {
+  let r = Resource()
+  store { r.peek() }
+  calledAtMostOnce { r.use() } // expected-error {{non-'Copyable' 'r' cannot be consumed when captured by an escaping closure or borrowed by a non-'Escapable' type}}
+}
+
+func testConsumingVarAlsoCapturedByStoredClosure() {
+  var r = Resource()
+  r.change()
+  store { r.peek() }
+  calledAtMostOnce { r.use() } // expected-error {{non-'Copyable' 'r' cannot be consumed when captured by an escaping closure or borrowed by a non-'Escapable' type}}
+}
+
+func testConsumingParameterAlsoCapturedByStoredClosure(r: consuming Resource) {
+  store { r.peek() }
+  calledAtMostOnce { r.use() } // expected-error {{non-'Copyable' 'r' cannot be consumed when captured by an escaping closure or borrowed by a non-'Escapable' type}}
+}
+
+func testCallingAtMostOnceLetAlsoCapturedByStoredClosure(
+  _ make: () -> @callable(once) () -> Void
+) {
+  let f = make()
+  store { _ = type(of: f) }
+  calledAtMostOnce { f() } // expected-error {{non-'Copyable' 'f' cannot be consumed when captured by an escaping closure or borrowed by a non-'Escapable' type}}
+}
+
+func testConsumingAddressOnlyParameterAlsoCapturedByStoredClosure<
+  T: Usable & ~Copyable
+>(_ t: consuming T) {
+  store { t.test() }
+  calledAtMostOnce { t.use() } // expected-error {{non-'Copyable' 't' cannot be consumed when captured by an escaping closure or borrowed by a non-'Escapable' type}}
+}
+
+func testConsumingAddressOnlyVarAlsoCapturedByStoredClosure<
+  T: Usable & ~Copyable
+>(_: T.Type) {
+  var t: T = makeValue()
+  t = makeValue()
+  store { t.test() }
+  calledAtMostOnce { t.use() } // expected-error {{non-'Copyable' 't' cannot be consumed when captured by an escaping closure or borrowed by a non-'Escapable' type}}
+}
+
+func testConsumingAddressOnlyParameterInStoredClosure<T: Usable & ~Copyable>(
+  _ t: consuming T
+) {
+  store { calledAtMostOnce { t.use() } } // expected-error {{non-'Copyable' 't' cannot be consumed when captured by an escaping closure or borrowed by a non-'Escapable' type}}
+}
+
+func testConsumingAddressOnlyVar<T: Usable & ~Copyable>(_: T.Type) {
+  var t: T = makeValue()
+  t = makeValue()
+  calledAtMostOnce { t.use() }
+}
+
 // SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A45ConsumingAddressOnlyLetCapturedByPlainClosureyyxmRi_zlFyyXEfU_ : $@convention(thin) <T where T : ~Copyable> (@in_guaranteed T) -> ()
 // SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A45ConsumingAddressOnlyLetCapturedByPlainClosureyyxmRi_zlFyyXEfU_yyXEOofU_ : $@convention(thin) <T where T : ~Copyable> (@in_guaranteed T) -> ()
 func testConsumingAddressOnlyLetCapturedByPlainClosure<T: ~Copyable>(
