@@ -883,6 +883,12 @@ ConstraintSystem::solve(SyntacticElementTarget &target,
 
     case SolutionResult::TooComplex: {
       diagnoseTooComplex(target.getLoc(), solution);
+
+      // The expression may be simple apart from one mistake that the solver
+      // did not get to, or could not settle on, within its budget. See
+      // whether such a mistake is cheap to find, and point it out.
+      diagnosePossibleCauseOfTooComplex();
+
       return std::nullopt;
     }
 

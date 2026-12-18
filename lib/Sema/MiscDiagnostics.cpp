@@ -3404,11 +3404,10 @@ bool TypeChecker::getDefaultGenericArgumentsString(
 
 /// Diagnose an argument labeling issue, returning true if we successfully
 /// diagnosed the issue.
-bool swift::diagnoseArgumentLabelError(ASTContext &ctx,
-                                       const ArgumentList *argList,
-                                       ArrayRef<Identifier> newNames,
-                                       ParameterContext paramContext,
-                                       InFlightDiagnostic *existingDiag) {
+bool swift::diagnoseArgumentLabelError(
+    ASTContext &ctx, const ArgumentList *argList, ArrayRef<Identifier> newNames,
+    ParameterContext paramContext, InFlightDiagnostic *existingDiag,
+    std::optional<Diag<DiagnosticInfo *>> wrapper) {
   std::optional<InFlightDiagnostic> diagOpt;
   auto getDiag = [&]() -> InFlightDiagnostic & {
     if (existingDiag)
@@ -3521,6 +3520,9 @@ bool swift::diagnoseArgumentLabelError(ASTContext &ctx,
                                      plural, extraStr,
                                      static_cast<unsigned>(paramContext)));
     }
+
+    if (wrapper)
+      diagOpt->wrapIn(*wrapper);
   }
 
   // Emit Fix-Its to correct the names.

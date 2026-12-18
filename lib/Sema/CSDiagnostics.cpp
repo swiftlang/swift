@@ -129,6 +129,12 @@ FailureDiagnostic::emitDiagnostic(ArgTypes &&... Args) const {
   return emitDiagnosticAt(getLoc(), std::forward<ArgTypes>(Args)...);
 }
 
+template <typename Loc, typename... DiagArgTypes, typename... ArgTypes>
+static DiagID getDiagID(const Loc &, Diag<DiagArgTypes...> id,
+                        const ArgTypes &...) {
+  return id.ID;
+}
+
 template <typename... ArgTypes>
 InFlightDiagnostic
 FailureDiagnostic::emitDiagnosticAt(ArgTypes &&... Args) const {
@@ -149,8 +155,18 @@ FailureDiagnostic::emitDiagnosticAt(ArgTypes &&... Args) const {
     break;
   }
 
-  return std::move(DE.diagnose(std::forward<ArgTypes>(Args)...)
-                     .limitBehavior(behaviorLimit));
+  // When looking for the possible cause of a "too complex" error, that error
+  // has been emitted already; attach what the fix has to say as a note.
+  bool asPossibleCause =
+      getConstraintSystem().DiagnosingPossibleCauseOfTooComplex &&
+      DE.declaredDiagnosticKindFor(getDiagID(Args...)) != DiagnosticKind::Note;
+
+  auto diagnostic = DE.diagnose(std::forward<ArgTypes>(Args)...);
+  diagnostic.limitBehavior(behaviorLimit);
+  if (asPossibleCause)
+    diagnostic.wrapIn(diag::expression_too_complex_possible_cause);
+
+  return diagnostic;
 }
 
 Expr *FailureDiagnostic::findParentExpr(const Expr *subExpr) const {
@@ -1183,8 +1199,14 @@ bool LabelingFailure::diagnoseAsError() {
     return false;
 
   auto paramContext = getParameterContextForDiag(getRawAnchor());
+
+  std::optional<Diag<DiagnosticInfo *>> wrapper;
+  if (getConstraintSystem().DiagnosingPossibleCauseOfTooComplex)
+    wrapper = diag::expression_too_complex_possible_cause;
+
   return diagnoseArgumentLabelError(getASTContext(), args, CorrectLabels,
-                                    paramContext);
+                                    paramContext, /*existingDiag=*/nullptr,
+                                    wrapper);
 }
 
 bool LabelingFailure::diagnoseAsNote() {

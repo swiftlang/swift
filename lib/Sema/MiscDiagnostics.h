@@ -97,11 +97,15 @@ namespace swift {
   /// If \p existingDiag is null, the fix-its will be attached to an appropriate
   /// error diagnostic.
   ///
+  /// If \p wrapper is given and \p existingDiag is null, the error diagnostic
+  /// is wrapped in it.
+  ///
   /// \returns true if the issue was diagnosed
-  bool diagnoseArgumentLabelError(ASTContext &ctx, const ArgumentList *argList,
-                                  ArrayRef<Identifier> newNames,
-                                  ParameterContext paramContext,
-                                  InFlightDiagnostic *existingDiag = nullptr);
+  bool diagnoseArgumentLabelError(
+      ASTContext &ctx, const ArgumentList *argList,
+      ArrayRef<Identifier> newNames, ParameterContext paramContext,
+      InFlightDiagnostic *existingDiag = nullptr,
+      std::optional<Diag<DiagnosticInfo *>> wrapper = std::nullopt);
 
   /// If \p assignExpr has a destination expression that refers to a declaration
   /// with a non-owning attribute, such as 'weak' or 'unowned' and the
