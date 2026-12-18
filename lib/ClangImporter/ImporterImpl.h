@@ -3052,6 +3052,10 @@ TinyPtrVector<ValueDecl *> lookupDirectWithoutExtensions(NominalTypeDecl *decl,
 /// Requires that \a record is complete and not dependent.
 bool canDeclareSpecialMembers(const clang::CXXRecordDecl *record);
 
+/// Returns the inner type of \p type, stripped of any nesting of
+/// arrays, _Atomic, _Complex and vector types.
+clang::QualType getTransitiveElementOrValueType(clang::QualType type);
+
 /// Whether \p decl carries one of the given swift_attrs. For a class template
 /// specialization that has not been instantiated yet, this reads the
 /// attributes of its template; see getSwiftAttrSource.
