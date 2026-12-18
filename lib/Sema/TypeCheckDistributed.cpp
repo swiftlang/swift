@@ -964,6 +964,27 @@ static bool checkEmbeddedDistributedFunction(AbstractFunctionDecl *func) {
   return anyMissing;
 }
 
+/// Diagnose a distributed target that has unsupported generic parameters.
+///
+/// We currently do not support value generic generic parameters (`<let N: Int>`) 
+/// or parameter packs (`<each T>`).
+static bool checkDistributedTargetGenericParams(ValueDecl *target,
+                                                bool diagnose) {
+  auto sig = target->getInnermostDeclContext()->getGenericSignatureOfContext();
+  if (!sig)
+    return false;
+
+  for (auto *param : sig.getGenericParams()) {
+    if (param->isValue() || param->isParameterPack()) {
+      if (diagnose)
+        target->diagnose(diag::distributed_actor_func_unsupported_generic_param,
+                         param->isParameterPack(), param, target);
+      return true;
+    }
+  }
+  return false;
+}
+
 bool CheckDistributedFunctionRequest::evaluate(
     Evaluator &evaluator, AbstractFunctionDecl *func) const {
   if (auto *accessor = dyn_cast<AccessorDecl>(func)) {
@@ -988,6 +1009,9 @@ bool CheckDistributedFunctionRequest::evaluate(
   // single targeted diagnostic rather than also tripping the generic
   // "does not conform to serialization requirement" diagnostic.
   if (checkEmbeddedDistributedFunction(func))
+    return true;
+
+  if (checkDistributedTargetGenericParams(func, /*diagnose=*/true))
     return true;
 
   Type serializationReqType =
@@ -1155,6 +1179,9 @@ bool swift::checkDistributedActorProperty(VarDecl *var, bool diagnose) {
                     var->getName());
     return true;
   }
+
+  if (checkDistributedTargetGenericParams(var, diagnose))
+    return true;
 
   auto serializationRequirement =
       getDistributedActorSerializationType(var->getDeclContext());

@@ -187,6 +187,7 @@ public:
     ObjCAsSwiftThunk,
     DistributedThunk,
     DistributedAccessor,
+    DistributedAccessorBody,
     AccessibleFunctionRecord,
     BackDeploymentThunk,
     BackDeploymentFallback,
@@ -309,6 +310,9 @@ public:
   /// Used in Linking when emitting the record.
   std::string mangleDistributedThunkRecord(const AbstractFunctionDecl *thunk);
   std::string mangleDistributedThunk(const AbstractFunctionDecl *thunk);
+  /// Mangling for the SILGen emitted body of the distributed accessor of
+  /// the given distributed thunk.
+  std::string mangleDistributedAccessorBody(const AbstractFunctionDecl *thunk);
 
   /// Mangle a completion handler block implementation function, used for importing ObjC
   /// APIs as async.

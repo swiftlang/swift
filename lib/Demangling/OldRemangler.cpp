@@ -775,6 +775,12 @@ Remangler::mangleDistributedAccessor(Node *node, unsigned depth) {
 }
 
 ManglingError
+Remangler::mangleDistributedAccessorBody(Node *node, unsigned depth) {
+  Buffer << "TwF";
+  return ManglingError::Success;
+}
+
+ManglingError
 Remangler::mangleDynamicallyReplaceableFunctionImpl(Node *node,
                                                     unsigned depth) {
   Buffer << "TI";

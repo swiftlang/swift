@@ -1155,6 +1155,7 @@ void ASTMangler::appendSymbolKind(SymbolKind SKind) {
     case SymbolKind::ObjCAsSwiftThunk: return appendOperator("TO");
     case SymbolKind::DistributedThunk: return appendOperator("TE");
     case SymbolKind::DistributedAccessor: return appendOperator("TF");
+    case SymbolKind::DistributedAccessorBody: return appendOperator("TwF");
     case SymbolKind::AccessibleFunctionRecord: return appendOperator("HF");
     case SymbolKind::BackDeploymentThunk: return appendOperator("Twb");
     case SymbolKind::BackDeploymentFallback: return appendOperator("TwB");
@@ -4933,6 +4934,13 @@ std::string ASTMangler::mangleDistributedThunkRecord(const AbstractFunctionDecl 
 std::string ASTMangler::mangleDistributedThunk(const AbstractFunctionDecl *thunk) {
   beginMangling();
   appendDistributedThunk(thunk, /*asReference=*/false);
+  return finalize();
+}
+std::string
+ASTMangler::mangleDistributedAccessorBody(const AbstractFunctionDecl *thunk) {
+  beginMangling();
+  appendDistributedThunk(thunk, /*asReference=*/false);
+  appendSymbolKind(SymbolKind::DistributedAccessorBody);
   return finalize();
 }
 

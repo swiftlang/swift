@@ -190,6 +190,7 @@ DeclName SILGenModule::getMagicFunctionName(SILDeclRef ref) {
   switch (ref.kind) {
   case SILDeclRef::Kind::Func:
   case SILDeclRef::Kind::DistributedThunk:
+  case SILDeclRef::Kind::DistributedAccessorBody:
     if (auto closure = ref.getAbstractClosureExpr())
       return getMagicFunctionName(closure);
     return getMagicFunctionName(cast<FuncDecl>(ref.getDecl()));
