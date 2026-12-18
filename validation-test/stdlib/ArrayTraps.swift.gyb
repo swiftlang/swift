@@ -170,6 +170,17 @@ ${ArrayTy}Traps.test("${'remove(at:)/%s' % index}")
 %   end
 % end
 
+%   if ArrayTy in ['Array', 'ContiguousArray']:
+${ArrayTy}Traps.test("init(repeating:count:)/overflow").code {
+  // stride(Int) 8 * (2^61+1) overflows the 64-bit tail-alloc size. the backing
+  // It must trap, not under-allocate.
+  let count = _opaqueIdentity((1 << 61) + 1)
+  expectCrashLater()
+  _blackHole(${ArrayTy}<Int>(repeating: 0, count: count))
+}
+%   end
+% end
+
 ArrayTraps.test("unsafeLength")
   .skip(.custom(
     { !_isDebugAssertConfiguration() },
