@@ -56,7 +56,7 @@ public func _setUpCast<DerivedValue, BaseValue>(
   }!
 }
 
-@_alwaysEmitIntoClient
+@export(implementation)
 public func _setWitnessCast<SourceElement, TargetElement>(
   _ source: Set<SourceElement>,
   _ witness: (SourceElement) -> TargetElement

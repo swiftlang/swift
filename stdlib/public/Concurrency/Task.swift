@@ -1538,8 +1538,7 @@ internal func _runTaskForBridgedAsyncMethod(@_inheritActorContext _ body: __owne
 /// Uses Task.immediate for reduced scheduling overhead.
 /// Use of this bridging mode is opt-in via `-enable-upcoming-feature ObjCAsyncBridgeImmediateTask`
 @available(SwiftStdlib 6.2, *)
-@_alwaysEmitIntoClient
-@usableFromInline
+@export(implementation)
 internal func _runTaskImmediateForBridgedAsyncMethod(@_inheritActorContext _ body: __owned @Sendable @escaping () async -> Void) {
   Task.immediate(operation: body)
 }
