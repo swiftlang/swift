@@ -707,7 +707,11 @@ struct MemberLookupResult {
     UR_UnavailableWithinInitAccessor,
 
     /// The module selector in the `DeclNameRef` does not match this candidate.
-    UR_WrongModule
+    UR_WrongModule,
+
+    /// The member was declared in a protocol extension and the conditional
+    /// requirements are not satisfied.
+    UR_ConditionalConformance,
   };
 
   /// This is a list of considered (but rejected) candidates, along with a

@@ -17,6 +17,8 @@
 #ifndef SWIFT_SEMA_CONFORMANCE_CACHE_H
 #define SWIFT_SEMA_CONFORMANCE_CACHE_H
 
+#include "swift/AST/ProtocolConformanceRef.h"
+#include "swift/AST/Requirement.h"
 #include "swift/Basic/OptionSet.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/Support/raw_ostream.h"
@@ -52,6 +54,10 @@ struct ConformanceCache {
   llvm::DenseMap<std::pair<TypeBase *, ProtocolDecl *>, ProtocolConformanceRef>
       Conformances;
 
+  /// A dictionary of cached conditional requirement check results.
+  llvm::DenseMap<ProtocolConformanceRef, std::optional<CheckRequirementsResult>>
+      CondReqChecks;
+
   /// We memoize the computation in the below.
   llvm::DenseMap<std::pair<ConversionBehavior, ProtocolDecl *>, bool>
       ConformanceTransitiveForSupertypeCache;
@@ -63,6 +69,10 @@ struct ConformanceCache {
   /// Check whether the given type conforms to the given protocol and if
   /// so return a valid conformance reference.
   ProtocolConformanceRef lookupConformance(Type type, ProtocolDecl *P);
+
+  /// See the comment in swift::checkConformanceWithoutContext().
+  std::optional<ProtocolConformanceRef>
+  checkConformanceWithoutContext(Type type, ProtocolDecl *proto);
 
   /// Suppose we are given a type T and a protocol P, and U conv T for
   /// some type U; if U conforms to P, does it follow that T conforms to P?

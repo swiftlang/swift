@@ -281,6 +281,15 @@ public:
   }
 };
 
+template<> struct DenseMapInfo<swift::ProtocolConformanceRef> {
+  static unsigned getHashValue(swift::ProtocolConformanceRef Val) {
+    return hash_value(Val);
+  }
+  static bool isEqual(swift::ProtocolConformanceRef LHS, swift::ProtocolConformanceRef RHS) {
+    return LHS == RHS;
+  }
+};
+
 }
 
 #endif // LLVM_SWIFT_AST_PROTOCOLCONFORMANCEREF_H
