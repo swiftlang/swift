@@ -3343,6 +3343,10 @@ void TypeChecker::inferCxxImplementationAddressability(
     AbstractFunctionDecl *fn) {
   if (!fn->getAttrs().hasAttribute<CxxDeclAttr>())
     return;
+  // A safe implementation has a Swift entry point, which its Swift callers
+  // also use; its generated peer has the C++ one.
+  if (fn->isSafeFFImpl())
+    return;
   const auto *interface =
       dyn_cast_or_null<AbstractFunctionDecl>(fn->getImplementedObjCDecl());
   if (!interface)
@@ -4486,21 +4490,14 @@ private:
     return decl;
   }
 
-  /// Extra validity checks for a successfully matched `@cxx @implementation`
-  /// pair. Returns true if an error was diagnosed (the match is invalid).
-  bool diagnoseInvalidCxxMatch(ValueDecl *req, ValueDecl *cand) {
-    if (!cand->getAttrs().hasAttribute<CxxDeclAttr>())
-      return false;
+  // The rules for a matched `@cxx @implementation` pair follow. Each takes the
+  // implementation, the C++ function it implements and that function's C++
+  // name, and returns true if it diagnosed an error. `params` are the
+  // implementation's parameters, indexed like the C++ function's; a safe
+  // implementation has none for a parameter that is only a count.
 
-    // Every check below is about the underlying virtual method the
-    // implementation will provide the body of.
-    const Decl *interface = getCxxInterface(req);
-    const auto *clangFD =
-        dyn_cast_or_null<clang::FunctionDecl>(interface->getClangDecl());
-    if (!clangFD)
-      return false;
-    StringRef cxxName = cast<ValueDecl>(interface)->getCDeclName();
-
+  bool diagnoseCxxFuncDefined(const clang::FunctionDecl *clangFD,
+                              ValueDecl *cand, StringRef cxxName) {
     // A @cxx implementation must be the C++ function's one and only
     // definition. Reject a match to a function that is already defined in the
     // imported module (e.g. an inline definition in the header): the Swift
@@ -4518,33 +4515,87 @@ private:
       diagnose(cand, diag::cxx_func_defined, cand, cxxName, reason);
       return true;
     }
+    return false;
+  }
 
-    if (const auto *method = dyn_cast<clang::CXXMethodDecl>(clangFD)) {
-      // A pure virtual method's vtable slot never names its definition.
-      if (method->isPureVirtual()) {
-        diagnose(cand, diag::cxx_pure_virtual_unsupported, cand, method);
-        auto *loader = req->getASTContext().getClangModuleLoader();
-        diagnose(interface, diag::cxx_pure_virtual_declared_here, method)
-            .highlight({loader->importSourceLocation(method->getBeginLoc()),
-                        loader->importSourceLocation(method->getEndLoc())});
-        return true;
-      }
+  /// \p req is the imported declaration of \p clangFD.
+  bool diagnoseCxxMethod(const clang::FunctionDecl *clangFD, ValueDecl *req,
+                         ValueDecl *cand) {
+    const auto *method = dyn_cast<clang::CXXMethodDecl>(clangFD);
+    if (!method)
+      return false;
 
-      // The importer maps a const method to a non-mutating Swift method and a
-      // non-const one to a `mutating` method (of a value type; the methods of
-      // a foreign reference type, a class, are never `mutating`). The
-      // implementation must agree with the imported declaration on this as on
-      // the rest of the signature.
-      auto *reqFD = dyn_cast<FuncDecl>(req);
-      auto *candFD = dyn_cast<FuncDecl>(cand);
-      if (method->isInstance() && reqFD && candFD &&
-          reqFD->isMutating() != candFD->isMutating()) {
-        unsigned which = candFD->isMutating() ? 2 : method->isConst() ? 1 : 0;
-        diagnose(cand, diag::cxx_mutating_mismatch, cand, which, req);
-        return true;
-      }
+    // A pure virtual method's vtable slot never names its definition.
+    if (method->isPureVirtual()) {
+      diagnose(cand, diag::cxx_pure_virtual_unsupported, cand, method);
+      auto *loader = req->getASTContext().getClangModuleLoader();
+      diagnose(getCxxInterface(req), diag::cxx_pure_virtual_declared_here,
+               method)
+          .highlight({loader->importSourceLocation(method->getBeginLoc()),
+                      loader->importSourceLocation(method->getEndLoc())});
+      return true;
     }
 
+    // The importer maps a const method to a non-mutating Swift method and a
+    // non-const one to a `mutating` method (of a value type; the methods of
+    // a foreign reference type, a class, are never `mutating`). The
+    // implementation must agree with the imported declaration on this as on
+    // the rest of the signature.
+    auto *reqFD = dyn_cast<FuncDecl>(req);
+    auto *candFD = dyn_cast<FuncDecl>(cand);
+    if (method->isInstance() && reqFD && candFD &&
+        reqFD->isMutating() != candFD->isMutating()) {
+      unsigned which = candFD->isMutating() ? 2 : method->isConst() ? 1 : 0;
+      diagnose(cand, diag::cxx_mutating_mismatch, cand, which, req);
+      return true;
+    }
+    return false;
+  }
+
+  /// Extra validity checks for a successfully matched `@cxx @implementation`
+  /// pair. Returns true if an error was diagnosed (the match is invalid).
+  bool diagnoseInvalidCxxMatch(ValueDecl *req, ValueDecl *cand) {
+    if (!cand->getAttrs().hasAttribute<CxxDeclAttr>())
+      return false;
+
+    // Every check below is about the underlying virtual method the
+    // implementation will provide the body of.
+    const Decl *interface = getCxxInterface(req);
+    const auto *clangFD =
+        dyn_cast_or_null<clang::FunctionDecl>(interface->getClangDecl());
+    if (!clangFD)
+      return false;
+    StringRef cxxName = cast<ValueDecl>(interface)->getCDeclName();
+
+    if (diagnoseCxxFuncDefined(clangFD, cand, cxxName) ||
+        diagnoseCxxMethod(clangFD, req, cand) ||
+        diagnoseCxxRValueReferences(clangFD, cand, cxxName))
+      return true;
+
+    ArrayRef<ParamDecl *> params =
+        cast<AbstractFunctionDecl>(cand)->getParameters()->getArray();
+    if (diagnoseCxxParamOwnership(clangFD, cand, cxxName, params) ||
+        diagnoseCxxRequiresUnsafe(clangFD, cand, cxxName, params))
+      return true;
+
+    // The entry point generated for a safe implementation has the symbol
+    // that was checked on the implementation.
+    if (!isSafeFFImplPeer(cand))
+      diagnoseReservedSymbolName(clangFD, cand);
+    return false;
+  }
+
+  /// Whether \p decl was generated by `_AddSafeFFImplPeer`.
+  static bool isSafeFFImplPeer(const ValueDecl *decl) {
+    auto *file = decl->getModuleContext()->getSourceFileContainingLocation(
+        decl->getLoc());
+    CustomAttr *attr = file ? file->getAttachedMacroAttribute() : nullptr;
+    MacroDecl *macro = attr ? attr->getResolvedMacro() : nullptr;
+    return macro && macro->isSafeFFImplMacro();
+  }
+
+  bool diagnoseCxxRValueReferences(const clang::FunctionDecl *clangFD,
+                                   ValueDecl *cand, StringRef cxxName) {
     // RValue references are not supported: a `T &&` parameter imports as
     // `consuming`, but the C++ caller destroys the referent after the call
     // anyway, so a Swift body consuming the value would double-destroy it.
@@ -4557,12 +4608,17 @@ private:
       diagnose(cand, diag::cxx_rvalue_references_unsupported, cand, cxxName);
       return true;
     }
+    return false;
+  }
 
-    auto *params = cast<AbstractFunctionDecl>(cand)->getParameters();
-
+  bool diagnoseCxxParamOwnership(const clang::FunctionDecl *clangFD,
+                                 ValueDecl *cand, StringRef cxxName,
+                                 ArrayRef<ParamDecl *> params) {
     // Check value ownership.
-    for (unsigned i = 0, n = params->size(); i != n; ++i) {
-      auto *param = params->get(i);
+    for (unsigned i = 0, n = params.size(); i != n; ++i) {
+      auto *param = params[i];
+      if (!param)
+        continue;
       auto ownership = param->getValueOwnership();
       clang::QualType clangType = clangFD->getParamDecl(i)->getType();
 
@@ -4602,7 +4658,12 @@ private:
         return true;
       }
     }
+    return false;
+  }
 
+  bool diagnoseCxxRequiresUnsafe(const clang::FunctionDecl *clangFD,
+                                 ValueDecl *cand, StringRef cxxName,
+                                 ArrayRef<ParamDecl *> params) {
     // An lvalue reference parameter is implemented by an `inout` or a
     // `borrowing` parameter, and the `this` of a method of a C++ value type
     // by `self`. The optimizer assumes nothing else accesses them during the
@@ -4640,7 +4701,7 @@ private:
             clangParam->getType()->getAs<clang::LValueReferenceType>();
         if (!refType)
           continue;
-        auto *param = params->get(i);
+        auto *param = params[i];
         if (refType->getPointeeType()->isRecordType() &&
             param->getInterfaceType()->isForeignReferenceType())
           continue;
@@ -4662,7 +4723,11 @@ private:
       if (diagnosed)
         return true;
     }
+    return false;
+  }
 
+  void diagnoseReservedSymbolName(const clang::FunctionDecl *clangFD,
+                                  ValueDecl *cand) {
     // The symbol this implementation will be emitted under must not be one the
     // Swift runtime reserves (swift_retain etc.). Compute it the same way
     // SILDeclRef's lowering will: ClangImporter::getMangledName yields asm
@@ -4677,8 +4742,6 @@ private:
     StringRef symbol = os.str().ltrim('\01');
     if (!canDeclareSymbolName(symbol, cand->getModuleContext()))
       diagnose(cand, diag::reserved_runtime_symbol_name, symbol);
-
-    return false;
   }
 
   /// A matched `@cxx @implementation` is marked `override` exactly when the
@@ -5206,7 +5269,210 @@ public:
                                  {getAttr()->CategoryName});
     fixDeclarationObjCName(diag, decl, ObjCSelector(), correctSelector);
   }
+
+  /// A safe implementation is called by its name, by its entry point as by
+  /// Swift code. A method of a superclass with the same name and type, which
+  /// it cannot override, would make every such call ambiguous, unless that
+  /// method is the safe implementation of a virtual method, which only its
+  /// own entry point calls.
+  bool diagnoseSafeCxxSuperclassConflict(FuncDecl *cand, StringRef cxxName) {
+    auto *classDecl = cand->getDeclContext()->getSelfClassDecl();
+    if (!classDecl)
+      return false;
+
+    Type type = cand->getMethodInterfaceType();
+    for (auto *superclass = classDecl->getSuperclassDecl(); superclass;
+         superclass = superclass->getSuperclassDecl()) {
+      for (auto *member : superclass->lookupDirect(cand->getName())) {
+        auto *method = dyn_cast<FuncDecl>(member);
+        if (!method || method->isStatic() != cand->isStatic() ||
+            !method->getMethodInterfaceType()->isEqual(type) ||
+            method->isSafeFFImplOfVirtualMethod())
+          continue;
+        diagnose(cand, diag::cxx_safe_impl_superclass_conflict, cand, cxxName,
+                 superclass);
+        diagnose(method, diag::decl_declared_here, method);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Checks the safe `@cxx` implementation this checker was created for
+  /// against \p req, the C++ function it implements. Its parameters are not
+  /// those of \p req, so matchRequirements() cannot compare the two. Returns
+  /// true if an error was diagnosed.
+  bool diagnoseSafeCxxImplementation(AbstractFunctionDecl *req) {
+    auto *cand = cast<FuncDecl>(decl);
+    auto *loader = cand->getASTContext().getClangModuleLoader();
+    // A virtual method of a foreign reference type is imported as a thunk.
+    // The method the thunk calls has the C++ declaration.
+    const auto *interface = cast<AbstractFunctionDecl>(getCxxInterface(req));
+    const auto *clangFD = cast<clang::FunctionDecl>(interface->getClangDecl());
+    StringRef cxxName = interface->getCDeclName();
+
+    // A pure virtual method cannot be implemented at all, whatever the
+    // implementation's signature.
+    const auto *method = dyn_cast<clang::CXXMethodDecl>(clangFD);
+    if (method && method->isPureVirtual()) {
+      diagnoseCxxMethod(method, req, cand);
+      return true;
+    }
+
+    // The signature a safe implementation of `req` has.
+    SmallVector<SafeFFImplParam, 8> expectedParams;
+    if (!loader->deriveSafeFFImplParams(interface, expectedParams)) {
+      diagnose(getAttr()->getLocation(),
+               diag::implementation_safe_no_annotations, cand, /*isCxx=*/true);
+      diagnose(interface, diag::cxx_safe_impl_no_signature_here, cxxName);
+      return true;
+    }
+
+    // The generated entry point cannot state a lifetime dependence.
+    if (interface->getInterfaceType()
+            ->castTo<AnyFunctionType>()
+            ->hasLifetimeDependencies()) {
+      diagnose(cand, diag::implementation_safe_cannot_lower, cand,
+               /*isCxx=*/true);
+      return true;
+    }
+
+    auto highlightClangParam = [&](InFlightDiagnostic &&diag,
+                                   const clang::ParmVarDecl *clangParam) {
+      diag.highlight(
+          SourceRange(loader->importSourceLocation(clangParam->getBeginLoc()),
+                      loader->importSourceLocation(clangParam->getEndLoc())));
+    };
+
+    if (diagnoseCxxRValueReferences(clangFD, cand, cxxName))
+      return true;
+
+    Type expectedResult = cast<FuncDecl>(req)->getResultInterfaceType();
+    auto noteExpectedSignature = [&] {
+      std::string signature;
+      llvm::raw_string_ostream os(signature);
+      os << '(';
+      llvm::interleaveComma(
+          expectedParams, os,
+          [&](const SafeFFImplParam &param) { os << param.type; });
+      os << ") -> " << expectedResult;
+      diagnose(interface, diag::cxx_safe_impl_signature_here, cxxName,
+               signature);
+    };
+
+    auto *candParams = cand->getParameters();
+    if (candParams->size() != expectedParams.size()) {
+      diagnose(cand, diag::cxx_safe_impl_param_count_mismatch, cand, cxxName,
+               expectedParams.size());
+      noteExpectedSignature();
+      return true;
+    }
+
+    bool mismatched = false;
+    SmallVector<ParamDecl *, 8> params(clangFD->getNumParams(), nullptr);
+    for (unsigned i = 0, n = expectedParams.size(); i != n; ++i) {
+      const SafeFFImplParam &expected = expectedParams[i];
+      auto *param = candParams->get(i);
+      params[expected.importedIndex] = param;
+
+      const auto *clangParam = clangFD->getParamDecl(expected.importedIndex);
+      clang::QualType clangType = clangParam->getType();
+      bool isConstReference = clangType->isLValueReferenceType() &&
+                              clangType->getPointeeType().isConstQualified();
+      // A C++ reference that is not const imports as `inout`.
+      bool isImportedInOut =
+          interface->getParameters()->get(expected.importedIndex)->isInOut();
+
+      bool hasType = param->getInterfaceType()->isEqual(expected.type);
+      // A parameter that is not transformed is `inout` exactly when the
+      // imported one is; the rules below cover the rest of its ownership, as
+      // for any `@cxx` implementation, and `borrowing` for a const reference.
+      bool hasOwnership =
+          expected.isTransformed
+              ? param->getSpecifier() == ParamSpecifier::Default
+              : isConstReference || param->isInOut() == isImportedInOut;
+      if (hasType && hasOwnership)
+        continue;
+      mismatched = true;
+
+      const auto *repr = param->getTypeRepr();
+      const auto *ownershipRepr = dyn_cast_or_null<OwnershipTypeRepr>(repr);
+      if (!hasType) {
+        auto diag = diagnose(param, diag::cxx_safe_impl_param_type_mismatch,
+                             cand, cxxName, param, expected.type);
+        if (repr)
+          diag.fixItReplace(repr->getSourceRange(), expected.type->getString());
+      } else if (isImportedInOut) {
+        auto diag = diagnose(param, diag::cxx_safe_impl_param_requires_inout,
+                             cand, cxxName, param);
+        if (ownershipRepr)
+          diag.fixItReplace(ownershipRepr->getSpecifierLoc(), "inout");
+        else if (repr)
+          diag.fixItInsert(repr->getStartLoc(), "inout ");
+      } else {
+        auto diag = diagnose(
+            param, diag::cxx_safe_impl_param_ownership_mismatch, cand, cxxName,
+            param, getNameForParamSpecifier(param->getSpecifier()));
+        if (ownershipRepr)
+          diag.fixItRemoveChars(ownershipRepr->getSpecifierLoc(),
+                                ownershipRepr->getBase()->getStartLoc());
+      }
+      highlightClangParam(
+          diagnose(loader->importSourceLocation(clangParam->getLocation()),
+                   diag::cxx_safe_impl_param_declared_here,
+                   clangParam->getIdentifier() != nullptr, clangParam),
+          clangParam);
+    }
+
+    // The entry point returns what the implementation returns.
+    if (!cand->getResultInterfaceType()->isEqual(expectedResult)) {
+      diagnose(cand, diag::cxx_safe_impl_result_type_mismatch, cand, cxxName,
+               expectedResult)
+          .highlight(cand->getResultTypeSourceRange());
+      noteExpectedSignature();
+      mismatched = true;
+    }
+    if (mismatched)
+      return true;
+
+    if (auto mismatch = getAvailabilityMismatch(req, cand)) {
+      diagnoseAvailabilityMismatch(req, cand, *mismatch);
+      return true;
+    }
+
+    if (diagnoseCxxFuncDefined(clangFD, cand, cxxName) ||
+        diagnoseCxxMethod(clangFD, req, cand) ||
+        diagnoseSafeCxxSuperclassConflict(cand, cxxName))
+      return true;
+
+    // `self` has default ownership, as in any `@cxx` implementation: a rule
+    // of C++ representability, which is not checked for a safe implementation.
+    if (cand->isInstanceMember()) {
+      auto selfAccess = cand->getSelfAccessKind();
+      bool isConsuming = selfAccess == SelfAccessKind::Consuming ||
+                         selfAccess == SelfAccessKind::LegacyConsuming;
+      if (isConsuming || selfAccess == SelfAccessKind::Borrowing) {
+        diagnose(cand, diag::cxx_self_ownership_unsupported, cand, isConsuming);
+        return true;
+      }
+    }
+
+    if (diagnoseCxxParamOwnership(clangFD, cand, cxxName, params) ||
+        diagnoseCxxRequiresUnsafe(clangFD, cand, cxxName, params))
+      return true;
+    diagnoseReservedSymbolName(clangFD, cand);
+    if (diagnoseUnretainedForeignResult(req, cand))
+      return true;
+    diagnoseCxxOverrideKeyword(req, cand);
+    return false;
+  }
 };
+}
+
+bool swift::diagnoseSafeCxxImplementation(AbstractFunctionDecl *safeAFD,
+                                          AbstractFunctionDecl *importedAFD) {
+  return ObjCImplementationChecker(safeAFD).diagnoseSafeCxxImplementation(
+      importedAFD);
 }
 
 evaluator::SideEffect TypeCheckObjCImplementationRequest::

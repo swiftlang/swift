@@ -1971,7 +1971,7 @@ diagnoseSwiftifyPeerOverload(AbstractFunctionDecl *safeAFD,
       loc = implAttr->getLocation();
     ctx.Diags.diagnoseWithNotes(
         ctx.Diags.diagnose(loc, diag::implementation_safe_no_annotations,
-                           safeAFD),
+                           safeAFD, /*isCxx=*/false),
         [&]() {
           ctx.Diags.diagnose(importedAFD->getLoc(),
                              diag::implementation_safe_no_swiftify_peer_here);
@@ -2030,21 +2030,39 @@ void swift::attachSafeFFImplPeerMacroIfNeeded(Decl *decl) {
   if (!ctx.LangOpts.hasFeature(Feature::SafeForeignFunctionImpl))
     return;
 
+  // A `@cxx @implementation` qualifies too.
+  bool isCxx = AFD->getAttrs().hasAttribute<CxxDeclAttr>();
   auto *cdeclAttr =
       AFD->getAttrs().getAttribute<CDeclAttr>(/*AllowInvalid=*/true);
-  if (!cdeclAttr || cdeclAttr->Underscored)
+  if (!isCxx && (!cdeclAttr || cdeclAttr->Underscored))
     return;
 
-  Decl *implDecl = AFD->getImplementedObjCDecl();
-  auto *importedAFD = dyn_cast_or_null<AbstractFunctionDecl>(implDecl);
+  // An implementation that could implement any of several overloads, which
+  // the attribute checker diagnoses, implements nothing.
+  auto interfaces = AFD->getAllImplementedObjCDecls();
+  if (interfaces.size() != 1)
+    return;
+  auto *importedAFD = dyn_cast<AbstractFunctionDecl>(interfaces.front());
   if (!importedAFD ||
       !isa_and_nonnull<clang::FunctionDecl>(importedAFD->getClangDecl()))
     return;
 
   // `@c` cannot implement a function with C++ language linkage; the
   // ObjCImplementationChecker diagnoses that, so generate no entry point.
-  if (cast<clang::FunctionDecl>(importedAFD->getClangDecl())
-          ->getLanguageLinkage() == clang::CXXLanguageLinkage)
+  if (!isCxx && cast<clang::FunctionDecl>(importedAFD->getClangDecl())
+                        ->getLanguageLinkage() == clang::CXXLanguageLinkage)
+    return;
+
+  // A static implementation of an instance method, or the reverse, which the
+  // implementation checker diagnoses, implements nothing.
+  if (AFD->isInstanceMember() != importedAFD->isInstanceMember())
+    return;
+
+  // A duplicate implementation, which resolving it has just diagnosed,
+  // implements nothing.
+  if (AFD->getAttrs()
+          .getAttribute<ObjCImplementationAttr>(/*AllowInvalid=*/true)
+          ->isInvalid())
     return;
 
   // A safe-interop result type is not yet supported: the inverse transform
@@ -2066,7 +2084,12 @@ void swift::attachSafeFFImplPeerMacroIfNeeded(Decl *decl) {
   // Now that the user has supplied their own safe `@implementation`, walk
   // the swiftify expansion and diagnose any structural signature mismatch
   // against the safe wrapper.
-  if (diagnoseSwiftifyPeerOverload(AFD, importedAFD))
+  //
+  // A `@cxx` implementation is compared with the signature derived from the
+  // C++ declaration instead, and has to satisfy the rules of `@cxx` before its
+  // entry point is generated.
+  if (isCxx ? diagnoseSafeCxxImplementation(AFD, importedAFD)
+            : diagnoseSwiftifyPeerOverload(AFD, importedAFD))
     return;
 
   // A matching `_SwiftifyImport` peer exists (verified above), so the C
@@ -2225,7 +2248,15 @@ visitObjCImplementationAttr(ObjCImplementationAttr *attr) {
         return;
       }
       auto *cdeclAttr = dyn_cast<CDeclAttr>(langAttr);
-      if (!cdeclAttr || cdeclAttr->Underscored) {
+      if (isa<CxxDeclAttr>(langAttr)) {
+        // `@cxx` is diagnosed in a type context that is not a C++ one.
+        auto *dc = AFD->getDeclContext();
+        if (dc->isTypeContext() && !importer::isClangNamespace(dc) &&
+            !importer::isClangCxxRecord(dc)) {
+          attr->setInvalid();
+          return;
+        }
+      } else if (!cdeclAttr || cdeclAttr->Underscored) {
         diagnoseAndRemoveAttr(attr, diag::implementation_safe_requires_c, AFD);
         return;
       }
@@ -2258,7 +2289,7 @@ visitObjCImplementationAttr(ObjCImplementationAttr *attr) {
         // function could implement any of them.
         diagnose(attr->getLocation(),
                  diag::attr_objc_implementation_func_ambiguous_overload, AFD,
-                 AFD->getCDeclName());
+                 AFD->getCDeclName(), isSafe);
         for (auto *interface : interfaces)
           interface->diagnose(diag::found_candidate);
       }
