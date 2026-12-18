@@ -1243,6 +1243,34 @@ int Demangler::demangleIndex() {
   return -1000;
 }
 
+int64_t Demangler::demangleNatural64() {
+  if (!isDigit(peekChar()))
+    return -1000;
+  uint64_t num = 0;
+  while (true) {
+    char c = peekChar();
+    if (!isDigit(c))
+      break;
+    uint64_t digit = c - '0';
+    if (num > ((uint64_t)INT64_MAX - digit) / 10)
+      return -1000;
+    num = num * 10 + digit;
+    nextChar();
+  }
+  return (int64_t)num;
+}
+
+std::optional<uint64_t> Demangler::demangleIndex64() {
+  if (nextIf('_'))
+    return 0;
+
+  int64_t natural = demangleNatural64();
+  if (natural < 0 || !nextIf('_'))
+    return std::nullopt;
+
+  return (uint64_t)natural + 1;
+}
+
 NodePointer Demangler::demangleIndexAsNode() {
   int Idx = demangleIndex();
   if (Idx >= 0)
@@ -4851,18 +4879,21 @@ NodePointer Demangler::demangleMacroExpansion() {
 }
 
 NodePointer Demangler::demangleIntegerType() {
-  NodePointer integer = nullptr;
+  bool isNegative = nextIf('n');
 
-  switch (peekChar()) {
-  case 'n':
-    nextChar();
-    integer = createNode(Node::Kind::NegativeInteger, -demangleIndex());
-    break;
+  auto index = demangleIndex64();
+  if (!index)
+    return nullptr;
 
-  default:
-    integer = createNode(Node::Kind::Integer, demangleIndex());
-    break;
+  if (isNegative) {
+    // The index may be 2^63; negating it via unsigned
+    // arithmetic would overflow for a signed value.
+    return createType(createNode(Node::Kind::NegativeInteger,
+                                 (int64_t)(-(*index))));
   }
 
-  return createType(integer);
+  // An index of 2^63 has no valid positive value.
+  if (*index > (uint64_t)INT64_MAX)
+    return nullptr;
+  return createType(createNode(Node::Kind::Integer, (int64_t)*index));
 }
