@@ -3316,10 +3316,24 @@ void IRGenSILFunction::visitDifferentiabilityWitnessFunctionInst(
 }
 
 void IRGenSILFunction::visitHasSymbolInst(HasSymbolInst *i) {
-  auto fn = IGM.emitHasSymbolFunction(i->getDecl());
-  llvm::CallInst *call = Builder.CreateCall(fn->getFunctionType(), fn, {});
-
+  auto *decl = i->getDecl();
   Explosion e;
+
+  // A declaration that this module links strongly is assumed to be present,
+  // just as SILGen assumes when it folds such a query outside of a fragile
+  // function. A query in a fragile function can still get here, both when the
+  // module that defines the function links the declaration strongly and when
+  // the function is inlined into a client that does. Fold the query instead of
+  // emitting the shared helper function, whose body must not depend on how the
+  // module that emits it links the declaration.
+  if (!decl->isWeakImported(IGM.getSwiftModule())) {
+    e.add(llvm::ConstantInt::getTrue(IGM.getLLVMContext()));
+    setLoweredValue(i, e);
+    return;
+  }
+
+  auto fn = IGM.emitHasSymbolFunction(decl);
+  llvm::CallInst *call = Builder.CreateCall(fn->getFunctionType(), fn, {});
   e.add(call);
   setLoweredValue(i, e);
 }
