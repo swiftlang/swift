@@ -177,8 +177,9 @@ struct CountedBy: ParamInfo {
   }
 }
 
-/// A C++ lvalue reference, imported as `Unsafe[Mutable]Pointer<T>`. When the value has lifetime
-/// info, it is exposed as `Ref<MutableCell<T>>` (or `Ref<Cell<T>>` for const references).
+/// A C++ lvalue reference or C `__single` pointer, imported as `Unsafe[Mutable]Pointer<T>[?]`.
+/// When the value has lifetime info, it is exposed as `Ref<MutableCell<T>>` (or `Ref<Cell<T>>`
+/// for const pointees), which is Optional if the pointer is.
 struct CxxReference: ParamInfo {
   var pointerIndex: SwiftifyExpr
   // Required by ParamInfo, but unused: it only applies to parameters.
@@ -745,9 +746,11 @@ struct CxxSpanReturnThunkBuilder: SpanBoundsThunkBuilder {
   }
 }
 
-/// Wraps a C++ reference return value, imported as
+/// Wraps a C++ reference or `__single` pointer return value, imported as
 /// `Unsafe[Mutable]Pointer<T>`, in a `Ref<MutableCell<T>>` (or `Ref<Cell<T>>`
-/// for const references). `MutableCell` and `Cell` have the same layout as
+/// for const pointees). A nullable pointer, imported as an Optional or
+/// implicitly unwrapped Optional, is wrapped in an Optional `Ref`.
+/// `MutableCell` and `Cell` have the same layout as
 /// `T`, so the pointer can be rebound. The cells give interior mutability, so
 /// the `Ref` stays sound even when C++ mutates the referenced value while it
 /// is alive. The stdlib types are qualified, because `Ref` and `Cell` are
@@ -758,11 +761,20 @@ struct CxxReferenceReturnThunkBuilder: ForwardingThunkBuilder {
   public let typeMappings: [String: String]?
   public let node: SyntaxProtocol
 
-  // The pointer type, looking through typedefs like `using reference = value_type &`, which
-  // ClangImporter desugars for us.
-  var oldType: TypeSyntax {
-    let type = getSwiftifyExprType(funcDecl, .return)
-    if let desugared = typeMappings?[getUnattributedType(type).description] {
+  var returnType: TypeSyntax {
+    getUnattributedType(getSwiftifyExprType(funcDecl, .return))
+  }
+
+  var isOptional: Bool {
+    returnType.is(OptionalTypeSyntax.self)
+      || returnType.is(ImplicitlyUnwrappedOptionalTypeSyntax.self)
+  }
+
+  // The non-optional pointer type, looking through typedefs like
+  // `using reference = value_type &`, which ClangImporter desugars for us.
+  var pointerType: TypeSyntax {
+    let type = peelOptionalType(returnType).trimmed
+    if let desugared = typeMappings?[type.description] {
       return TypeSyntax("\(raw: desugared)")
     }
     return type
@@ -770,10 +782,10 @@ struct CxxReferenceReturnThunkBuilder: ForwardingThunkBuilder {
 
   var cellType: TypeSyntax {
     get throws {
-      // getCellType looks through Optional, which a reference cannot be.
-      guard oldType.is(IdentifierTypeSyntax.self), let cell = getCellType(oldType) else {
+      // getCellType also looks through Optional, so make sure there is only one.
+      guard pointerType.is(IdentifierTypeSyntax.self), let cell = getCellType(pointerType) else {
         throw DiagnosticError(
-          "expected non-optional Unsafe[Mutable]Pointer<T> type for reference, got '\(oldType.trimmed)'",
+          "expected Unsafe[Mutable]Pointer<T> type for reference, got '\(returnType)'",
           node: node)
       }
       return cell
@@ -784,14 +796,37 @@ struct CxxReferenceReturnThunkBuilder: ForwardingThunkBuilder {
     -> FunctionSignatureSyntax
   {
     assert(returnType == nil)
-    return try base.buildFunctionSignature(argTypes, TypeSyntax("Swift::Ref<\(cellType)>"))
+    let ref = TypeSyntax("Swift::Ref<\(try cellType)>")
+    return try base.buildFunctionSignature(argTypes, isOptional ? TypeSyntax("\(ref)?") : ref)
+  }
+
+  func buildPreReturnStatements() throws -> [CodeBlockItemSyntax.Item] {
+    var res = try base.buildPreReturnStatements()
+    // Bind the non-nil result to `_resultValue` so that the return expression
+    // below can unconditionally construct the `Ref`. The call is parenthesized,
+    // since it may end in a trailing closure (e.g. to unwrap a MutableSpan),
+    // which is not allowed in a `guard` condition.
+    if isOptional {
+      let call = try base.buildFunctionCall([:])
+      res.append(
+        CodeBlockItemSyntax.Item(
+          StmtSyntax(
+            """
+            guard let _resultValue = (\(call)) else {
+              return nil
+            }
+            """)))
+    }
+    return res
   }
 
   func buildFunctionCall(_ pointerArgs: [Int: ExprSyntax]) throws -> ExprSyntax {
-    let call = try base.buildFunctionCall(pointerArgs)
+    // The call was already made by buildPreReturnStatements if the result is optional.
+    assert(!isOptional || pointerArgs.isEmpty)
+    let pointer = isOptional ? "_resultValue" : try base.buildFunctionCall(pointerArgs)
     let cell = try cellType
     return """
-      unsafe _swiftifyOverrideLifetime(Swift::Ref(unsafeAddress: UnsafeRawPointer(\(call)).assumingMemoryBound(to: \(cell).self), borrowing: ()), copying: ())
+      unsafe _swiftifyOverrideLifetime(Swift::Ref(unsafeAddress: UnsafeRawPointer(\(pointer)).assumingMemoryBound(to: \(cell).self), borrowing: ()), copying: ())
       """
   }
 }

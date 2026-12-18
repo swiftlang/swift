@@ -1987,11 +1987,21 @@ importer::getRedundantStableView(const clang::FunctionDecl *decl,
 
   const clang::FunctionDecl *pattern = decl->getTemplateInstantiationPattern();
 
-  // Only a std::span, a __counted_by pointer or a reference can be wrapped in
-  // cells, which C++ can mutate through aliases.
+  // Only a std::span, a __counted_by pointer, a reference or a __single pointer
+  // can be wrapped in cells, which C++ can mutate through aliases.
   if (!pattern || !pattern->getReturnType()->isInstantiationDependentType()) {
     clang::QualType resultType = decl->getReturnType();
-    if (resultType->isLValueReferenceType()) {
+    // A __single pointer is only wrapped if it is imported as an
+    // Unsafe[Mutable]Pointer<T>, i.e. points to a complete object type that is
+    // not a foreign reference type.
+    auto isWrappableSinglePointer = [&] {
+      if (!isSinglePointerType(resultType))
+        return false;
+      clang::QualType pointee = resultType->getPointeeType();
+      return !pointee->isIncompleteType() && !pointee->isFunctionType() &&
+             !clangTypeIsForeignReference(resultType, ctx);
+    };
+    if (resultType->isLValueReferenceType() || isWrappableSinglePointer()) {
       if (decl->isOverloadedOperator())
         return Kind::OverloadedOperator;
     } else {
