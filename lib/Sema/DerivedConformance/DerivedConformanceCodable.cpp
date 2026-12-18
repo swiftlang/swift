@@ -1110,6 +1110,8 @@ deriveBodyEncodable_enum_encode(AbstractFunctionDecl *encodeDecl, void *) {
 
   auto *funcDC = cast<DeclContext>(encodeDecl);
   auto &C = funcDC->getASTContext();
+  auto availabilityContext =
+      availabilityContextForDerivedMembers(conformanceDC);
 
   // We'll want the CodingKeys enum for this type, potentially looking through
   // a typealias.
@@ -1150,13 +1152,15 @@ deriveBodyEncodable_enum_encode(AbstractFunctionDecl *encodeDecl, void *) {
           -> std::tuple<EnumElementDecl *, BraceStmt *> {
         SmallVector<ASTNode, 3> caseStatements;
 
-        if (elt->isUnavailable()) {
-          // This case is not encodable because it is unavailable and therefore
-          // should not be instantiable at runtime. Skipping this case will
-          // result in the SIL pipeline giving the switch a default case for
-          // unexpected values.
+        // This case is not encodable because it can never be instantiated at
+        // runtime. Skipping this case will result in the SIL pipeline giving
+        // the switch a default case for unexpected values. A case that may be
+        // unavailable at runtime must be encodable, because the derived
+        // `init(from:)` decodes it when it is available.
+        SmallVector<AvailabilityQuery, 1> availabilityQueries;
+        if (!checkAvailabilityForElement(elt, availabilityContext,
+                                         availabilityQueries))
           return std::make_tuple(nullptr, nullptr);
-        }
 
         if (!codingKeyCase) {
           // This case should not be encodable, so throw an error if an attempt
@@ -1587,12 +1591,14 @@ deriveBodyDecodable_enum_init(AbstractFunctionDecl *initDecl, void *) {
   //   case bar(x: Int)
   //   case baz(y: String)
   //   @available(*, unavailable) case qux(z: Double)
+  //   @available(iOS 10, *) case quux
   //
   //   // Already derived by this point if possible.
   //   @derived enum CodingKeys : CodingKey {
   //     case bar
   //     case baz
   //     case qux
+  //     case quux
   //
   //     @derived enum BarCodingKeys : CodingKey {
   //       case x
@@ -1604,6 +1610,9 @@ deriveBodyDecodable_enum_init(AbstractFunctionDecl *initDecl, void *) {
   //
   //     @derived enum QuxCodingKeys : CodingKey {
   //       case z
+  //     }
+  //
+  //     @derived enum QuuxCodingKeys : CodingKey {
   //     }
   //   }
   //
@@ -1630,9 +1639,20 @@ deriveBodyDecodable_enum_init(AbstractFunctionDecl *initDecl, void *) {
   //     case .qux:
   //       throw DecodingError.dataCorrupted(
   //         DecodingError.Context(
-  //           codingPath: decoder.codingPath,
+  //           codingPath: container.codingPath,
   //           debugDescription: "Unavailable enum element encountered.")
   //       )
+  //     case .quux:
+  //       guard #available(iOS 10, *) else {
+  //         throw DecodingError.dataCorrupted(
+  //           DecodingError.Context(
+  //             codingPath: container.codingPath,
+  //             debugDescription: "Unavailable enum element encountered.")
+  //         )
+  //       }
+  //       let nestedContainer = try container.nestedContainer(
+  //           keyedBy: QuuxCodingKeys.self, forKey: .quux)
+  //       self = .quux
   //     }
   //   }
 
@@ -1642,6 +1662,8 @@ deriveBodyDecodable_enum_init(AbstractFunctionDecl *initDecl, void *) {
 
   auto *funcDC = cast<DeclContext>(initDecl);
   auto &C = funcDC->getASTContext();
+  auto availabilityContext =
+      availabilityContextForDerivedMembers(conformanceDC);
 
   // We'll want the CodingKeys enum for this type, potentially looking through
   // a typealias.
@@ -1749,23 +1771,41 @@ deriveBodyDecodable_enum_init(AbstractFunctionDecl *initDecl, void *) {
           if (!codingKeyCase)
             return std::make_tuple(nullptr, nullptr);
 
-          if (elt->isUnavailable()) {
-            // generate:
-            //       throw DecodingError.dataCorrupted(
-            //         DecodingError.Context(
-            //           codingPath: decoder.codingPath,
-            //           debugDescription: "...")
-            auto *throwStmt = createThrowCodingErrorStmt(
+          // generate:
+          //       throw DecodingError.dataCorrupted(
+          //         DecodingError.Context(
+          //           codingPath: decoder.codingPath,
+          //           debugDescription: "...")
+          auto createThrowUnavailableStmt = [&]() {
+            return createThrowCodingErrorStmt(
                 C, containerExpr, C.getDecodingErrorDecl(), C.Id_dataCorrupted,
                 std::nullopt, "Unavailable enum element encountered.");
+          };
 
-            auto body =
-                BraceStmt::create(C, SourceLoc(), {throwStmt}, SourceLoc());
+          // An element that can never be instantiated at runtime can't be
+          // decoded.
+          SmallVector<AvailabilityQuery, 1> availabilityQueries;
+          if (!checkAvailabilityForElement(elt, availabilityContext,
+                                           availabilityQueries)) {
+            auto body = BraceStmt::create(
+                C, SourceLoc(), {createThrowUnavailableStmt()}, SourceLoc());
 
             return std::make_tuple(codingKeyCase, body);
           }
 
           llvm::SmallVector<ASTNode, 3> caseStatements;
+
+          // An element that may be unavailable at runtime can only be decoded
+          // when it is available.
+          //
+          // generate:
+          //       guard #available(...) else {
+          //         throw DecodingError.dataCorrupted(...)
+          //       }
+          for (auto const &query : availabilityQueries)
+            caseStatements.push_back(
+                DerivedConformance::createAvailabilityQueryGuard(
+                    C, query, createThrowUnavailableStmt()));
           auto caseIdentifier = caseCodingKeysIdentifier(C, elt);
           auto *caseCodingKeys =
               lookupEvaluatedCodingKeysEnum(C, targetEnum, caseIdentifier);

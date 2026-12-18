@@ -286,7 +286,8 @@ static ValueDecl *deriveComparableViaMacros(DerivedConformance &derived,
   std::string macro;
   auto out = llvm::raw_string_ostream(macro);
   out << "#_deriveComparable("
-      << QuotedString(getEnumTypeInfoString(enumeration)) << ", isResilient: "
+      << QuotedString(getEnumTypeInfoString(enumeration, parentDC))
+      << ", isResilient: "
       << (parentDC->getParentModule()->isResilient() ? "true" : "false") << ")";
   return deriveRequirementViaMacro(
       derived, requirement, macro,

@@ -30,3 +30,32 @@ guard IntKey(stringValue: "zero") == .zero else { fatalError() }
 guard IntKey(stringValue: "one") == nil else { fatalError() }
 guard IntKey(intValue: 0) == .zero else { fatalError() }
 guard IntKey(intValue: 1) == nil else { fatalError() }
+
+enum FutureKey: CodingKey {
+    case present
+    @available(macOS 99, iOS 99, tvOS 99, watchOS 99, visionOS 99, *)
+    case future
+}
+
+guard FutureKey(stringValue: "present") == .present else { fatalError() }
+if #available(macOS 99, iOS 99, tvOS 99, watchOS 99, visionOS 99, *) {
+    guard FutureKey(stringValue: "future") == .future else { fatalError() }
+} else {
+    guard FutureKey(stringValue: "future") == nil else { fatalError() }
+}
+
+enum FutureIntKey: Int, CodingKey {
+    case present = 0
+    @available(macOS 99, iOS 99, tvOS 99, watchOS 99, visionOS 99, *)
+    case future = 1
+}
+
+guard FutureIntKey(stringValue: "present") == .present else { fatalError() }
+guard FutureIntKey(intValue: 0) == .present else { fatalError() }
+if #available(macOS 99, iOS 99, tvOS 99, watchOS 99, visionOS 99, *) {
+    guard FutureIntKey(stringValue: "future") == .future else { fatalError() }
+    guard FutureIntKey(intValue: 1) == .future else { fatalError() }
+} else {
+    guard FutureIntKey(stringValue: "future") == nil else { fatalError() }
+    guard FutureIntKey(intValue: 1) == nil else { fatalError() }
+}
