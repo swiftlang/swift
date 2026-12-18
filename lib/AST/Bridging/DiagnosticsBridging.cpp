@@ -68,6 +68,11 @@ static std::optional<LanguageMode> unbridge(BridgedLanguageMode mode) {
   llvm_unreachable("unhandled language mode");
 }
 
+bool BridgedDiagnosticEngine_pointsToFirstBadToken(
+    BridgedDiagnosticEngine bridgedEngine, swift::DiagID diagID) {
+  return bridgedEngine.unbridged()->isDiagnosticPointsToFirstBadToken(diagID);
+}
+
 void BridgedDiagnosticEngine_diagnose(
     BridgedDiagnosticEngine bridgedEngine, SourceLoc loc, DiagID diagID,
     BridgedArrayRef /*BridgedDiagnosticArgument*/ bridgedArguments,

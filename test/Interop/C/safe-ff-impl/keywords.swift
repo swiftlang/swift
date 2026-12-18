@@ -21,9 +21,9 @@ public func param(_ x: UnsafeBufferPointer<CInt>) {}
 // }}
 
 // FIXME: don't try to look up an invalid name
-// expected-error@+1{{could not find imported function 'func#' matching global function 'func#'; make sure you import the module or header that declares it}}
+// expected-cparser-error@+1{{could not find imported function 'func#' matching global function 'func#'; make sure you import the module or header that declares it}}
 @c @implementation
-// expected-note@+2{{if this name is unavoidable, use backticks to escape it}}
+// expected-cparser-note@+2{{if this name is unavoidable, use backticks to escape it}}
 // expected-error@+1{{keyword 'func' cannot be used as an identifier here}}
 public func func(_ x: UnsafeBufferPointer<CInt>) {}
 

@@ -137,6 +137,19 @@ public:
   /// prefixes.
   std::vector<std::string> AdditionalDiagnosticVerifierPrefixes;
 
+  /// An additional verifier prefix that depends on whether a language feature
+  /// is enabled, from `-verify-additional-prefix-if-feature
+  /// <feature>:<on-prefix>:<off-prefix>`.
+  struct ConditionalVerifierPrefix {
+    std::string FeatureName;
+    std::string OnPrefix;
+    std::string OffPrefix;
+  };
+
+  /// Prefixes to add to AdditionalDiagnosticVerifierPrefixes once the language
+  /// options, and so the enabled features, are known.
+  std::vector<ConditionalVerifierPrefix> ConditionalDiagnosticVerifierPrefixes;
+
   /// Return a hash code of any components from these options that should
   /// contribute to a Swift Bridging PCH hash.
   llvm::hash_code getPCHHashComponents() const {
