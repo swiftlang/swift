@@ -4865,7 +4865,7 @@ void AttributeChecker::visitDiscardableResultAttr(DiscardableResultAttr *attr) {
   if (auto *FD = dyn_cast<FuncDecl>(D)) {
     if (auto result = FD->getResultInterfaceType()) {
       auto resultIsVoid = result->isVoid();
-      if (resultIsVoid || result->isUninhabited()) {
+      if (resultIsVoid || result->isUninhabited(FD)) {
         diagnoseAndRemoveAttr(attr,
                               diag::discardable_result_on_void_never_function,
                               resultIsVoid);

@@ -1841,7 +1841,8 @@ public:
     }
 
     void verifyChecked(UnreachableExpr *E) {
-      if (!E->getSubExpr()->getType()->isStructurallyUninhabited()) {
+      auto *DC = getInnermostDC();
+      if (DC && !E->getSubExpr()->getType()->isStructurallyUninhabited(DC)) {
         Out << "UnreachableExpr must have an uninhabited sub-expression: ";
         E->getSubExpr()->dump(Out);
         abort();

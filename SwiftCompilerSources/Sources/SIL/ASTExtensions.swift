@@ -24,6 +24,13 @@ extension TypeProperties {
     function.bridged.getLoweredType(rawType.bridged, maximallyAbstracted).type.objectType
   }
 
+  /// True if no value of this type can exist in `function`, e.g. `Never`, a case-less enum, or a
+  /// tuple which contains such a type. A case-less enum which is resilient in `function` is not
+  /// uninhabited, because it can gain cases in a future version of its module.
+  public func isStructurallyUninhabited(in function: Function) -> Bool {
+    function.bridged.isStructurallyUninhabitedType(rawType.bridged)
+  }
+
   // Lowers the AST type to a SIL type - in a specific function.
   // In contrast to `loweredType`, this takes `AbstractionPattern` constructed from `function`'s
   // `SubstGenericSignature` into account when getting the lowered type.
@@ -62,12 +69,6 @@ extension NominalTypeDecl {
 }
 
 extension EnumDecl {
-  /// True if all cases of this enum are known in `function`, i.e. it cannot gain cases in a future
-  /// version of its module.
-  public func isEffectivelyExhaustive(in function: Function) -> Bool {
-    function.bridged.isEffectivelyExhaustiveEnumDecl(bridged)
-  }
-
   public func gettingPayloadAddressIsDestructive(in function: Function) -> Bool {
     function.bridged.isDestructiveEnumDecl(bridged)
   }

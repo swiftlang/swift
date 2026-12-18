@@ -914,12 +914,9 @@ bool swift::isRepresentableInLanguage(
 
   if (auto FD = dyn_cast<FuncDecl>(AFD)) {
     Type ResultType = FD->mapTypeIntoEnvironment(FD->getResultInterfaceType());
-    if (!FD->hasAsync() &&
-        !ResultType->hasError() &&
-        !ResultType->isVoid() &&
-        !ResultType->isUninhabited() &&
-        !ResultType->isRepresentableIn(language,
-                                       const_cast<FuncDecl *>(FD))) {
+    if (!FD->hasAsync() && !ResultType->hasError() && !ResultType->isVoid() &&
+        !ResultType->isUninhabitedInDefiningModule() &&
+        !ResultType->isRepresentableIn(language, const_cast<FuncDecl *>(FD))) {
       softenIfAccessNote(AFD, Reason.getAttr(),
        AFD->diagnose(diag::objc_invalid_on_func_result_type,
                      FD, getObjCDiagnosticAttrKind(Reason),

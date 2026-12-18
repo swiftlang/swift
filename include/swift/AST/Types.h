@@ -489,12 +489,32 @@ public:
   /// semantics?
   bool hasReferenceSemantics();
 
-  /// Is this a nominally uninhabited type, such as 'Never'?
-  bool isUninhabited();
+  /// Is this a nominally uninhabited type, such as 'Never', from the point of
+  /// view of code in the given module that has the given resilience expansion?
+  ///
+  /// An enum with no cases is inhabited if it's resilient from that point of
+  /// view, since a future version of its module may add cases.
+  bool isUninhabited(ModuleDecl *useModule, ResilienceExpansion expansion);
 
-  /// Is this an uninhabited type, such as 'Never' or '(Never, Int)'?
-  bool isStructurallyUninhabited();
-  
+  /// Is this a nominally uninhabited type, such as 'Never', from the point of
+  /// view of code in the given context?
+  bool isUninhabited(const DeclContext *useDC);
+
+  /// Is this a nominally uninhabited type, such as 'Never', from the point of
+  /// view of code in the module that defines it? Use this only where there's
+  /// no use site, such as the foreign-language interface of a declaration.
+  bool isUninhabitedInDefiningModule();
+
+  /// Is this an uninhabited type, such as 'Never' or '(Never, Int)', from the
+  /// point of view of code in the given module that has the given resilience
+  /// expansion?
+  bool isStructurallyUninhabited(ModuleDecl *useModule,
+                                 ResilienceExpansion expansion);
+
+  /// Is this an uninhabited type, such as 'Never' or '(Never, Int)', from the
+  /// point of view of code in the given context?
+  bool isStructurallyUninhabited(const DeclContext *useDC);
+
   /// Is this the 'Any' type?
   bool isAny();
 

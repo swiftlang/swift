@@ -669,7 +669,7 @@ clang::QualType ClangTypeConverter::visitEnumType(EnumType *type) {
 
   // Special case: Uninhabited enums are not @objc, so we don't
   // know what to do below, but we can just convert to 'void'.
-  if (type->isUninhabited())
+  if (type->isUninhabitedInDefiningModule())
     return convert(Context.TheEmptyTupleType);
 
   auto ED = type->getDecl();

@@ -402,7 +402,7 @@ void StmtEmitter::visitBraceStmt(BraceStmt *S) {
         if (!S->getElements().empty()) {
           for (auto *arg : SGF.getFunction().getArguments()) {
             auto argTy = arg->getType().getASTType();
-            if (argTy->isStructurallyUninhabited()) {
+            if (SGF.isStructurallyUninhabited(argTy)) {
               // Use the interface type in this diagnostic because the SIL type
               // unpacks tuples. But, the SIL type being exploded means it
               // points directly at the offending tuple element type and we can
@@ -941,7 +941,7 @@ void StmtEmitter::visitReturnStmt(ReturnStmt *S) {
   if (!S->hasResult())
     // Void return.
     SGF.Cleanups.emitBranchAndCleanups(SGF.ReturnDest, Loc);
-  else if (S->getResult()->getType()->isUninhabited())
+  else if (SGF.isUninhabited(S->getResult()->getType()))
     // Never return.
     SGF.emitIgnoredExpr(S->getResult());
   else

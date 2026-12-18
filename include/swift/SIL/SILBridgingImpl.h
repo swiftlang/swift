@@ -1255,8 +1255,8 @@ bool BridgedFunction::isResilientNominalDecl(BridgedDeclObj decl) const {
                                                            getFunction()->getResilienceExpansion());
 }
 
-bool BridgedFunction::isEffectivelyExhaustiveEnumDecl(BridgedDeclObj decl) const {
-  return decl.getAs<swift::EnumDecl>()->isEffectivelyExhaustive(
+bool BridgedFunction::isStructurallyUninhabitedType(BridgedASTType type) const {
+  return type.unbridged()->isStructurallyUninhabited(
       getFunction()->getModule().getSwiftModule(),
       getFunction()->getResilienceExpansion());
 }

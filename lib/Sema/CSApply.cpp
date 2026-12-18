@@ -8070,7 +8070,7 @@ Expr *ExprRewriter::coerceToType(Expr *expr, Type toType,
   }
 
   // Uninhabited types can be coerced to any other type via an UnreachableExpr.
-  if (fromType->isUninhabited())
+  if (fromType->isUninhabited(cs.DC))
     return cs.cacheType(UnreachableExpr::create(ctx, expr, toType));
 
   // "Catch all" coercions.

@@ -2202,7 +2202,7 @@ void StmtChecker::typeCheckASTNode(ASTNode &node) {
             .fixItInsert(CE->getStartLoc(), "do ");
       }
     } else {
-      TypeChecker::checkIgnoredExpr(E);
+      TypeChecker::checkIgnoredExpr(E, DC);
     }
 
     node = E;

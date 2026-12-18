@@ -1145,7 +1145,7 @@ void checkConcurrencyAvailability(SourceRange ReferenceRange,
 ///
 /// An ignored expression is one that is not nested within a larger
 /// expression or statement.
-void checkIgnoredExpr(Expr *E);
+void checkIgnoredExpr(Expr *E, const DeclContext *DC);
 
 /// Type check a 'distributed actor' declaration.
 void checkDistributedActor(SourceFile *SF, NominalTypeDecl *decl);

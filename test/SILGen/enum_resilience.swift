@@ -209,3 +209,118 @@ public func resilientIfCase(_ e: MyResilientEnum) -> Bool {
   case .loki: ()
   }
 }
+
+// A future version of a module may add cases to a resilient enum with no cases,
+// so the enum is inhabited. A function with a parameter of the enum's type
+// runs normally, and a switch with no cases over the enum traps on a value with
+// an unknown case.
+
+// CHECK-LABEL: sil hidden [ossa] @$s15enum_resilience25resilientParameterNoCasesys5Int32V0c1_A0017ResilientEnumWitheF0OF : $@convention(thin) (@in_guaranteed ResilientEnumWithNoCases) -> Int32
+// CHECK-NOT:     unreachable
+// CHECK:         return
+// CHECK-LABEL: } // end sil function '$s15enum_resilience25resilientParameterNoCasesys5Int32V0c1_A0017ResilientEnumWitheF0OF'
+func resilientParameterNoCases(_ e: ResilientEnumWithNoCases) -> Int32 {
+  return 0
+}
+
+// CHECK-LABEL: sil hidden [ossa] @$s15enum_resilience22resilientSwitchNoCasesys5Int32V0c1_A0017ResilientEnumWitheF0OSgF : $@convention(thin) (@in_guaranteed Optional<ResilientEnumWithNoCases>) -> Int32
+// CHECK:         switch_enum_addr {{%.*}} : $*Optional<ResilientEnumWithNoCases>, case #Optional.some!enumelt: [[SOME:bb[0-9]+]], case #Optional.none!enumelt: {{bb[0-9]+}}
+// CHECK:       [[SOME]]:
+// CHECK:         [[METATYPE:%.+]] = metatype $@thick ResilientEnumWithNoCases.Type
+// CHECK-NEXT:    // function_ref
+// CHECK-NEXT:    [[DIAGNOSE:%.+]] = function_ref @$ss27_diagnoseUnexpectedEnumCase
+// CHECK-NEXT:    = apply [[DIAGNOSE]]<ResilientEnumWithNoCases>([[METATYPE]]) : $@convention(thin) <τ_0_0> (@thick τ_0_0.Type) -> Never
+// CHECK-NEXT:    unreachable
+// CHECK-LABEL: } // end sil function '$s15enum_resilience22resilientSwitchNoCasesys5Int32V0c1_A0017ResilientEnumWitheF0OSgF'
+func resilientSwitchNoCases(_ o: ResilientEnumWithNoCases?) -> Int32 {
+  switch o {
+  case .some(let e):
+    switch e {}
+  case .none:
+    return 0
+  }
+}
+
+// CHECK-LABEL: sil hidden [ossa] @$s15enum_resilience29resilientSwitchDefaultNoCasesys5Int32V0c1_A0017ResilientEnumWithfG0OSgF : $@convention(thin) (@in_guaranteed Optional<ResilientEnumWithNoCases>) -> Int32
+// CHECK:         switch_enum_addr {{%.*}} : $*Optional<ResilientEnumWithNoCases>, case #Optional.some!enumelt: [[SOME:bb[0-9]+]], case #Optional.none!enumelt: {{bb[0-9]+}}
+// CHECK:       [[SOME]]:
+// CHECK-NOT:     unreachable
+// CHECK:         integer_literal $Builtin.IntLiteral, 1
+// CHECK-LABEL: } // end sil function '$s15enum_resilience29resilientSwitchDefaultNoCasesys5Int32V0c1_A0017ResilientEnumWithfG0OSgF'
+func resilientSwitchDefaultNoCases(_ o: ResilientEnumWithNoCases?) -> Int32 {
+  switch o {
+  case .some(let e):
+    switch e {
+    default: return 1
+    }
+  case .none:
+    return 0
+  }
+}
+
+// In the module that defines a resilient enum with no cases, the enum is
+// uninhabited except in inlinable code, which a client may inline and then run
+// with a future version of this module.
+
+public enum MyResilientEnumWithNoCases {}
+
+// CHECK-LABEL: sil [ossa] @$s15enum_resilience26parameterNoCasesSameModuleys5Int32VAA019MyResilientEnumWithdE0OF : $@convention(thin) (@in_guaranteed MyResilientEnumWithNoCases) -> Int32
+// CHECK:       bb0(%0 : $*MyResilientEnumWithNoCases):
+// CHECK-NEXT:    [[VALUE:%.*]] = load [trivial] %0
+// CHECK-NEXT:    debug_value [[VALUE]]
+// CHECK-NEXT:    unreachable
+public func parameterNoCasesSameModule(_ e: MyResilientEnumWithNoCases) -> Int32 {
+  return 0
+}
+
+// CHECK-LABEL: sil [serialized] [ossa] @$s15enum_resilience25inlinableParameterNoCases{{.*}} : $@convention(thin) (@in_guaranteed MyResilientEnumWithNoCases) -> Int32
+// CHECK-NOT:     unreachable
+// CHECK:         return
+// CHECK-LABEL: } // end sil function '$s15enum_resilience25inlinableParameterNoCases{{.*}}'
+@inlinable public func inlinableParameterNoCases(_ e: MyResilientEnumWithNoCases) -> Int32 {
+  return 0
+}
+
+// CHECK-LABEL: sil [ossa] @$s15enum_resilience23switchNoCasesSameModule{{.*}} : $@convention(thin) (@in_guaranteed Optional<MyResilientEnumWithNoCases>) -> Int32
+// CHECK:         switch_enum {{%.*}} : $Optional<MyResilientEnumWithNoCases>, case #Optional.some!enumelt: [[SOME:bb[0-9]+]], case #Optional.none!enumelt: {{bb[0-9]+}}
+// CHECK:       [[SOME]]({{%.*}} : $MyResilientEnumWithNoCases):
+// CHECK-NOT:     function_ref
+// CHECK:         ignored_use
+// CHECK-NEXT:    unreachable
+// CHECK-LABEL: } // end sil function '$s15enum_resilience23switchNoCasesSameModule{{.*}}'
+public func switchNoCasesSameModule(_ o: MyResilientEnumWithNoCases?) -> Int32 {
+  switch o {
+  case .some(let e):
+    switch e {}
+  case .none:
+    return 0
+  }
+}
+
+// CHECK-LABEL: sil [serialized] [ossa] @$s15enum_resilience22inlinableSwitchNoCases{{.*}} : $@convention(thin) (@in_guaranteed Optional<MyResilientEnumWithNoCases>) -> Int32
+// CHECK:         switch_enum_addr {{%.*}} : $*Optional<MyResilientEnumWithNoCases>, case #Optional.some!enumelt: [[SOME:bb[0-9]+]], case #Optional.none!enumelt: {{bb[0-9]+}}
+// CHECK:       [[SOME]]:
+// CHECK:         [[METATYPE:%.+]] = metatype $@thick MyResilientEnumWithNoCases.Type
+// CHECK-NEXT:    // function_ref
+// CHECK-NEXT:    [[DIAGNOSE:%.+]] = function_ref @$ss27_diagnoseUnexpectedEnumCase
+// CHECK-NEXT:    = apply [[DIAGNOSE]]<MyResilientEnumWithNoCases>([[METATYPE]]) : $@convention(thin) <τ_0_0> (@thick τ_0_0.Type) -> Never
+// CHECK-NEXT:    unreachable
+// CHECK-LABEL: } // end sil function '$s15enum_resilience22inlinableSwitchNoCases{{.*}}'
+@inlinable public func inlinableSwitchNoCases(_ o: MyResilientEnumWithNoCases?) -> Int32 {
+  switch o {
+  case .some(let e):
+    switch e {}
+  case .none:
+    return 0
+  }
+}
+
+// A frozen enum with no cases can't gain cases, so it's uninhabited.
+
+// CHECK-LABEL: sil hidden [ossa] @$s15enum_resilience22frozenParameterNoCases{{.*}} : $@convention(thin) (FrozenEnumWithNoCases) -> Int32
+// CHECK:       bb0(%0 : $FrozenEnumWithNoCases):
+// CHECK-NEXT:    debug_value %0
+// CHECK-NEXT:    unreachable
+func frozenParameterNoCases(_ e: FrozenEnumWithNoCases) -> Int32 {
+  return 0
+}
