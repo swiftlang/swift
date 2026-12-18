@@ -295,3 +295,32 @@ public enum UnavailableEnum: Int {
   // INIT-NEXT:     }
   // INIT-NEXT:   }
 }
+
+// CHECK-LABEL:  public enum IntroducedAfterDeploymentEnum : Int {
+
+@available(macOS 10.55, *)
+public enum IntroducedAfterDeploymentEnum: Int {
+  case inheritsAvailability = 0
+
+  @available(macOS 10.55, *)
+  case introducedWithEnum = 1
+
+  @available(macOS 10.56, *)
+  case introducedAfterEnum = 2
+
+  // INIT-LABEL:   init?(rawValue: Int) {
+  // INIT-NEXT:     switch rawValue {
+  // INIT-NEXT:     case 0:
+  // INIT-NEXT:       self = {{[A-Za-z]*}}.inheritsAvailability
+  // INIT-NEXT:     case 1:
+  // INIT-NEXT:       self = {{[A-Za-z]*}}.introducedWithEnum
+  // INIT-NEXT:     case 2:
+  // INIT-NEXT:       guard #available(macOS 10.56, *) else {
+  // INIT-NEXT:         return nil
+  // INIT-NEXT:       }
+  // INIT-NEXT:       self = {{[A-Za-z]*}}.introducedAfterEnum
+  // INIT-NEXT:     default:
+  // INIT-NEXT:       return nil
+  // INIT-NEXT:     }
+  // INIT-NEXT:   }
+}
