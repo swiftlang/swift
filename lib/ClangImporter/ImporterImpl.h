@@ -1129,10 +1129,6 @@ public:
         toRawPtrAndError.setInt(Error::NotAFunction);
     }
 
-    bool isAnnotated() const {
-      return toSmartPtrAndError.getInt() != Error::Missing;
-    }
-
     bool isValidated() const {
       return toRawPtrAndError.getInt() != Error::NotYetValidated;
     }
@@ -1777,9 +1773,6 @@ public:
 
   /// Import the given Clang source location into Swift.
   SourceLoc importSourceLoc(clang::SourceLocation loc);
-
-  /// Import the given Clang source range into Swift.
-  SourceRange importSourceRange(clang::SourceRange loc);
 
   /// Import the given Clang preprocessor macro as a Swift value decl.
   ///
