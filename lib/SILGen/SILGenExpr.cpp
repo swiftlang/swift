@@ -1213,12 +1213,8 @@ SILValue SILGenFunction::emitTemporaryAllocation(SILLocation loc, SILType ty,
       DbgVar = SILDebugVariable(VD->isLet(), 0);
   auto *alloc =
       B.createAllocStack(loc, ty, DbgVar, dynamic, isLexical, isFromVarDecl,
-                         DoesNotUseMoveableValueDebugInfo
-#ifndef NDEBUG
-                         ,
-                         !generateDebugInfo
-#endif
-      );
+                         DoesNotUseMoveableValueDebugInfo,
+                         /*skipVarDeclAssert=*/!generateDebugInfo);
   enterDeallocStackCleanup(alloc);
   return alloc;
 }
