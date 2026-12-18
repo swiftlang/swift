@@ -4614,6 +4614,14 @@ printParameterFlags(ASTPrinter &printer, const PrintOptions &options,
   if (!options.excludeAttrKind(TypeAttrKind::NoDerivative) &&
       flags.isNoDerivative())
     printer.printAttrName("@noDerivative ");
+  // Only print `@_addressable` on parameters of Swift declarations. The clang
+  // importer implicitly marks C++ reference parameters as addressable, which
+  // is not expressible in source (e.g. `inout @_addressable T`) and gets
+  // re-derived when the clang declaration is imported again.
+  if (!options.excludeAttrKind(TypeAttrKind::Addressable) &&
+      flags.isAddressable() && param &&
+      !param->getModuleContext()->isNonSwiftModule())
+    printer.printAttrName("@_addressable ");
 
   // `inout` implies `@escaping`
   if (flags.getOwnershipSpecifier() != ParamSpecifier::InOut) {
