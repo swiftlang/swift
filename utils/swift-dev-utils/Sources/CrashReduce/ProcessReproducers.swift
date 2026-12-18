@@ -70,7 +70,7 @@ public actor ProcessReproducers {
     // Check the file round-trips
     do {
       let before = try repoFile.path.read()
-      let repo = try Reproducer.decoding(before)
+      let repo = try Reproducer.decoding(before, as: reproducer.inputKind)
       let after = try? repo?.serialize()
       if after != before {
         throw ReproducerError("""
@@ -87,6 +87,8 @@ public actor ProcessReproducers {
 
   func getCrash(for reproFile: ReproducerFile) async throws -> CrashInfo? {
     let repro = reproFile.reproducer
+    // For now we only support swift inputs
+    guard repro.inputKind == .swift else { return nil }
     if let crashInfo = repro.crashInfo {
       return crashInfo
     }
@@ -182,7 +184,7 @@ public actor ProcessReproducers {
     let subpaths = try FileManager.default.subpathsOfDirectory(
       atPath: outputDir.path.rawPath
     )
-    for file in subpaths where file.hasExtension(.swift) {
+    for file in subpaths where file.hasExtension(.swift, .sil) {
       let absPath = outputDir.path.appending(file)
       do {
         guard let reproFile = try ReproducerFile(from: absPath) else {
