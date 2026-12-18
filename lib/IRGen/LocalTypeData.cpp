@@ -219,12 +219,11 @@ LocalTypeDataCache::tryGet(IRGenFunction &IGF, LocalTypeDataKey key,
 
   auto it = Map.find(key);
   if (it == Map.end()) return MetadataResponse();
-  auto &chain = it->second;
 
   CacheEntry *best = nullptr;
   std::optional<OperationCost> bestCost;
 
-  CacheEntry *next = chain.Root;
+  CacheEntry *next = it->second.Root;
   while (next) {
     CacheEntry *cur = next;
     next = cur->getNext();
@@ -295,8 +294,8 @@ LocalTypeDataCache::tryGet(IRGenFunction &IGF, LocalTypeDataKey key,
     // probably because MetadataPath::followComponent isn't updating
     // sourceKey correctly to lead back to the same key you originally
     // looked up.
-    assert(chain.Root->DefinitionPoint == IGF.getActiveDominancePoint());
-    assert(isa<ConcreteCacheEntry>(chain.Root));
+    ASSERT(Map.at(key).Root->DefinitionPoint == IGF.getActiveDominancePoint());
+    ASSERT(isa<ConcreteCacheEntry>(Map.at(key).Root));
 
     return response;
   }
