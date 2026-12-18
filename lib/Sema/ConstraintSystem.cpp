@@ -739,9 +739,8 @@ ConstraintLocator *ConstraintSystem::getCalleeLocator(
 
   auto getSpecialFnCalleeLoc = [&](Type fnTy) -> ConstraintLocator * {
     fnTy = simplifyType(fnTy);
-    // It's okay for function type to contain type variable(s) e.g.
-    // opened generic function types, but not to be one.
-    assert(!fnTy->is<TypeVariableType>());
+    if (fnTy->is<TypeVariableType>())
+      return nullptr;
 
     // For an apply of a metatype, we have a short-form constructor. Unlike
     // other locators to callees, these are anchored on the apply expression
