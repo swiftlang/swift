@@ -1776,14 +1776,22 @@ std::string emitSafeValueBinding(ClangImporter::Implementation &Impl,
 /// is imported as \p importedAFD, into \p infos, and flag the parameters
 /// referenced purely as another parameter's count (which are dropped from the
 /// forwarding call). \p infos is indexed by clang parameter position
-/// (`clangFD->getNumParams()` entries). Returns false if a parameter has a
-/// bounds annotation that can't be transformed.
+/// (`clangFD->getNumParams()` entries). Returns false if the result has a
+/// `__counted_by` or `__sized_by` annotation, or a parameter has one that can't
+/// be transformed.
 bool deriveParamInfo(ClangImporter::Implementation &Impl,
                      const AbstractFunctionDecl *importedAFD,
                      const clang::FunctionDecl *clangFD,
                      llvm::SmallVectorImpl<SafeFFImplParamInfo> &infos) {
   DLOG_SCOPE("Deriving parameter info\n");
   assert(infos.empty());
+  // A safe result isn't supported yet (#95186). Reject a `__counted_by` or
+  // `__sized_by` result even if _SwiftifyImport keeps it unsafe: if it's made
+  // safe later, the signature changes, which would be a source break.
+  if (clangFD->getReturnType()->getAs<clang::CountAttributedType>()) {
+    DLOG("Annotated result\n");
+    return false;
+  }
   SwiftCountExprEmitter SCEE(Impl, importedAFD);
   for (const clang::ParmVarDecl *clangParam : clangFD->parameters()) {
     SafeFFImplParamInfo info{ClangBoundsInfo::forParam(clangParam)};
