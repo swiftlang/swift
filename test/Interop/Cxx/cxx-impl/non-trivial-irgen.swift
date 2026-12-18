@@ -88,13 +88,13 @@ extension Box {
   // CHECK-WIN-LABEL: define{{.*}} i32 @"?take@Box@@QEBAHUTracked@@@Z"(ptr %0, ptr %1)
   // CHECK: getelementptr inbounds{{.*}} %TSo3BoxV, ptr %0
   // CHECK: getelementptr inbounds{{.*}} %TSo7TrackedV, ptr %1
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public func take(_ t: Tracked) -> Int32 { return base + t.value }
 
   // int Box::add(Tracked t);
   // CHECK-SYSV-LABEL: define{{.*}} i32 @_ZN3Box3addE7Tracked(ptr %0, ptr %1)
   // CHECK-WIN-LABEL: define{{.*}} i32 @"?add@Box@@QEAAHUTracked@@@Z"(ptr %0, ptr %1)
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public mutating func add(_ t: Tracked) -> Int32 {
     base += t.value
     return base
@@ -104,7 +104,7 @@ extension Box {
   // The Microsoft ABI passes `this` before the `sret` pointer.
   // CHECK-SYSV-LABEL: define{{.*}} void @_ZNK3Box7produceEv(ptr noalias sret(%TSo7TrackedV) %0, ptr %1)
   // CHECK-WIN-LABEL: define{{.*}} @"?produce@Box@@QEBA?AUTracked@@XZ"(ptr %0, ptr {{[^,]*}}sret
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public func produce() -> Tracked { return Tracked(base) }
 
   // static Tracked Box::wrap(int v);

@@ -85,7 +85,7 @@ extension MultiDerived {
 
 extension ValueDerived {
   // expected-error@+2{{instance method 'get()' cannot be marked 'override' because the C++ method it overrides belongs to 'ValueBase', which is not a superclass of 'ValueDerived' in Swift}}{{10-19=}}
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public override func get() -> Int32 { return 1 }
 }
 

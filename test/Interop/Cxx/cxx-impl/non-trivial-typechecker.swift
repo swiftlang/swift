@@ -55,16 +55,16 @@ func takesPolymorphic(_ p: Polymorphic) -> Int32 { return p.value + p.tag() }
 // Methods
 
 extension Box {
-  @cxx @implementation
+  @unsafe @cxx @implementation
   func take(_ t: Tracked) -> Int32 { return base + t.value }
 
-  @cxx @implementation
+  @unsafe @cxx @implementation
   mutating func add(_ t: Tracked) -> Int32 {
     base += t.value
     return base
   }
 
-  @cxx @implementation
+  @unsafe @cxx @implementation
   func produce() -> Tracked { return Tracked(base) }
 
   @cxx @implementation
