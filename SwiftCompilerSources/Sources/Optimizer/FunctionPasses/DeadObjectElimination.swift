@@ -1655,7 +1655,8 @@ private extension Value {
 
 private extension AllocStackInst {
   var needsToBePreservedForDebugInfo: Bool {
-    debugVariable != nil || (isLexical && !type.isTrivial(in: parentFunction))
+    debugVariable != nil || (isLexical && !type.isTrivial(in: parentFunction)) ||
+      !uses.users(ofType: DebugValueInst.self).isEmpty
   }
 }
 
