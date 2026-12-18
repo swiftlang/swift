@@ -212,17 +212,10 @@ private func createEndCOWMutationIfNeeded(lifetimeDep: LifetimeDependence, _ con
       }
       scoped = beginAccess
     case let .yield(value):
-      // TODO: Insert end_cow_mutation_addr for an inout yield of try_begin_apply.
-      guard let beginApply = value.definingInstruction as? BeginApplyInst else {
+      guard let yieldedAddress = YieldedAddress(value), yieldedAddress.convention == .indirectInout else {
         return
       }
-      if value == beginApply.token {
-        return
-      }
-      if beginApply.convention(of: value as! MultipleValueInstructionResult) != .indirectInout {
-        return
-      }
-      scoped = beginApply
+      scoped = yieldedAddress.coroutine as! ScopedInstruction
     // None of the below cases can generate a mutable address.
     case .owned, .borrowed, .local, .initialized, .caller, .global, .unknown:
       return
