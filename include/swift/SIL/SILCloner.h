@@ -1188,14 +1188,9 @@ SILCloner<ImplClass>::visitAllocStackInst(AllocStackInst *Inst) {
     dynamicLifetime = HasDynamicLifetime;
   }
   auto *NewInst = getBuilder().createAllocStack(
-      Loc, clonedType, VarInfo,
-      dynamicLifetime, Inst->isLexical(), Inst->isFromVarDecl(),
-      Inst->usesMoveableValueDebugInfo()
-#ifndef NDEBUG
-          ,
-      true
-#endif
-  );
+      Loc, clonedType, VarInfo, dynamicLifetime, Inst->isLexical(),
+      Inst->isFromVarDecl(), Inst->usesMoveableValueDebugInfo(),
+      /*skipVarDeclAssert=*/true);
   NewInst->setStackAllocationIsNested(Inst->isStackAllocationNested());
   recordClonedInstruction(Inst, NewInst);
 }
