@@ -9267,7 +9267,7 @@ ERROR(noncopyable_effectful_getter,none,
 ERROR(noncopyable_enums_do_not_support_indirect,none,
       "non-'Copyable' enum %0 cannot be marked indirect or have indirect cases yet", (Identifier))
 ERROR(noncopyable_objc_enum, none,
-      "non-'Copyable' enums cannot be marked '@objc'", ())
+      "non-'Copyable' enums cannot be marked %0", (DeclAttribute))
 ERROR(moveOnly_not_allowed_here,none,
       "'@_moveOnly' attribute is only valid on structs or enums", ())
 ERROR(moveOnly_deprecated,none,
