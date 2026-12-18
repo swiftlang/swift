@@ -25,7 +25,7 @@ def find_remap_files(path):
 
 
 def apply_edits(path):
-    remap_files = find_remap_files(path)
+    remap_files = list(find_remap_files(path))
     if not remap_files:
         print("No remap files found")
         return 1
