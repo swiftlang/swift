@@ -518,11 +518,21 @@ void DCE::propagateLiveness(SILInstruction *I) {
   case TermKind::CheckedCastBranchInst:
   case TermKind::CheckedCastAddrBranchInst:
   case TermKind::TryApplyInst:
-  case TermKind::TryBeginApplyInst:
   case TermKind::SwitchValueInst:
   case TermKind::YieldInst:
     for (auto &O : I->getAllOperands())
       markValueLive(O.get());
+    return;
+
+  case TermKind::TryBeginApplyInst:
+    for (auto &O : I->getAllOperands())
+      markValueLive(O.get());
+    for (auto *arg : cast<TryBeginApplyInst>(I)->getNormalBB()->getArguments()) {
+      for (auto *depInst : ReverseDependencies.lookup(arg)) {
+        markInstructionLive(depInst);
+      }
+      markReborrowBlocksLive(arg);
+    }
     return;
   }
   llvm_unreachable("corrupt instruction!");
