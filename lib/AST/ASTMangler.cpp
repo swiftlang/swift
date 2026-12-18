@@ -1917,7 +1917,9 @@ void ASTMangler::appendType(Type type, GenericSignature sig,
       auto value = integer->getValue().getSExtValue();
 
       if (integer->isNegative()) {
-        appendOperator("n", Index(-value));
+        // Negate in unsigned arithmetic: Int.min's magnitude 2^63 does
+        // not fit in a signed value, and negating it would overflow.
+        appendOperator("n", Index(-(uint64_t)value));
       } else {
         appendOperator("", Index(value));
       }
