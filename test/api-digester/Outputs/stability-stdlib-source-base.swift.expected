@@ -226,10 +226,12 @@ Func ManagedBufferPointer.withUnsafeMutablePointerToHeader(_:) has generic signa
 Func ManagedBufferPointer.withUnsafeMutablePointerToHeader(_:) is now without rethrows
 Func ManagedBufferPointer.withUnsafeMutablePointers(_:) has generic signature change from <Header, Element, R> to <Header, Element, E, R where E : Swift.Error, Element : ~Copyable, R : ~Copyable>
 Func ManagedBufferPointer.withUnsafeMutablePointers(_:) is now without rethrows
-Func Optional.flatMap(_:) has generic signature change from <Wrapped, U> to <Wrapped, E, U where E : Swift.Error, U : ~Copyable>
+Func Optional.flatMap(_:) has generic signature change from <Wrapped, U> to <Wrapped, U, E where E : Swift.Error, Wrapped : ~Copyable, Wrapped : ~Escapable, U : ~Copyable>
 Func Optional.flatMap(_:) is now without rethrows
-Func Optional.map(_:) has generic signature change from <Wrapped, U> to <Wrapped, E, U where E : Swift.Error, U : ~Copyable>
+Func Optional.flatMap(_:) has self access kind changing from NonMutating to Consuming
+Func Optional.map(_:) has generic signature change from <Wrapped, U> to <Wrapped, U, E where E : Swift.Error, Wrapped : ~Copyable, Wrapped : ~Escapable, U : ~Copyable>
 Func Optional.map(_:) is now without rethrows
+Func Optional.map(_:) has self access kind changing from NonMutating to Consuming
 Func Result.flatMap(_:) has generic signature change from <Success, Failure, NewSuccess where Failure : Swift.Error> to <Success, Failure, NewSuccess where Failure : Swift.Error, NewSuccess : ~Copyable>
 Func Result.flatMapError(_:) has generic signature change from <Success, Failure, NewFailure where Failure : Swift.Error, NewFailure : Swift.Error> to <Success, Failure, NewFailure where Failure : Swift.Error, NewFailure : Swift.Error, Success : ~Copyable>
 Func Result.flatMapError(_:) has self access kind changing from NonMutating to Consuming
@@ -277,7 +279,7 @@ Constructor Dictionary.init(grouping:by:) is now without rethrows
 Struct CollectionOfOne is now with @_addressableForDependencies
 
 
-Accessor Optional.unsafelyUnwrapped.Get() has generic signature change from <Wrapped> to <Wrapped where Wrapped : ~Escapable>
+Accessor Optional.unsafelyUnwrapped.Get() has generic signature change from <Wrapped> to <Wrapped where Wrapped : ~Copyable, Wrapped : ~Escapable>
 Accessor UnsafeBufferPointer.indices.Get() has generic signature change from <Element> to <Element where Element : ~Copyable>
 Accessor UnsafeMutableBufferPointer.indices.Get() has generic signature change from <Element> to <Element where Element : ~Copyable>
 

@@ -47,9 +47,12 @@ extension Container: Copyable where Element: Copyable {}
 // CHECK:   [[REG7:%.*]] = function_ref @$sSr11baseAddressSpyxGSgvg : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable> (UnsafeMutableBufferPointer<τ_0_0>) -> Optional<UnsafeMutablePointer<τ_0_0>>
 // CHECK:   [[REG8:%.*]] = apply [[REG7]]<Element>([[REG5]]) : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable> (UnsafeMutableBufferPointer<τ_0_0>) -> Optional<UnsafeMutablePointer<τ_0_0>>
 // CHECK:   store [[REG8]] to [trivial] [[REG6]]
+// CHECK:   [[LOADED_OPT:%.*]] = load [trivial] [[REG6]]
 // CHECK:   [[REG10:%.*]] = alloc_stack $UnsafeMutablePointer<Element>
-// CHECK:   [[REG11:%.*]] = function_ref @$sSq17unsafelyUnwrappedxvg : $@convention(method) <τ_0_0 where τ_0_0 : ~Escapable> (@in_guaranteed Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
-// CHECK:   [[REG12:%.*]] = apply [[REG11]]<UnsafeMutablePointer<Element>>([[REG10]], [[REG6]]) : $@convention(method) <τ_0_0 where τ_0_0 : ~Escapable> (@in_guaranteed Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
+// CHECK:   [[IN_OPT:%.*]] = alloc_stack $Optional<UnsafeMutablePointer<Element>>
+// CHECK:   store [[LOADED_OPT]] to [trivial] [[IN_OPT]]
+// CHECK:   [[REG11:%.*]] = function_ref @$sSq17unsafelyUnwrappedxvg : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable, τ_0_0 : ~Escapable> (@in Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
+// CHECK:   [[REG12:%.*]] = apply [[REG11]]<UnsafeMutablePointer<Element>>([[REG10]], [[IN_OPT]]) : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable, τ_0_0 : ~Escapable> (@in Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
 // CHECK:   [[REG13:%.*]] = load [trivial] [[REG10]]
 // CHECK:   [[REG14:%.*]] = function_ref @$sSpsRi_zrlE7pointeexvlu : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable> (UnsafeMutablePointer<τ_0_0>) -> UnsafePointer<τ_0_0>
 // CHECK:   [[REG15:%.*]] = apply [[REG14]]<Element>([[REG13]]) : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable> (UnsafeMutablePointer<τ_0_0>) -> UnsafePointer<τ_0_0>
@@ -77,8 +80,11 @@ extension Container: Copyable where Element: Copyable {}
 // CHECK:   [[REG7:%.*]] = apply [[REG6]]<Element>([[REG4]]) : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable> (UnsafeMutableBufferPointer<τ_0_0>) -> Optional<UnsafeMutablePointer<τ_0_0>>
 // CHECK:   store [[REG7]] to [trivial] [[REG5]]
 // CHECK:   [[REG9:%.*]] = alloc_stack $UnsafeMutablePointer<Element>
-// CHECK:   [[REG10:%.*]] = function_ref @$sSq17unsafelyUnwrappedxvg : $@convention(method) <τ_0_0 where τ_0_0 : ~Escapable> (@in_guaranteed Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
-// CHECK:   [[REG11:%.*]] = apply [[REG10]]<UnsafeMutablePointer<Element>>([[REG9]], [[REG5]]) : $@convention(method) <τ_0_0 where τ_0_0 : ~Escapable> (@in_guaranteed Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
+// CHECK:   [[LOADED_OPT:%.*]] = load [trivial] [[REG5]]
+// CHECK:   [[IN_OPT:%.*]] = alloc_stack $Optional<UnsafeMutablePointer<Element>>
+// CHECK:   store [[LOADED_OPT]] to [trivial] [[IN_OPT]]
+// CHECK:   [[REG10:%.*]] = function_ref @$sSq17unsafelyUnwrappedxvg : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable, τ_0_0 : ~Escapable> (@in Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
+// CHECK:   [[REG11:%.*]] = apply [[REG10]]<UnsafeMutablePointer<Element>>([[REG9]], [[IN_OPT]]) : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable, τ_0_0 : ~Escapable> (@in Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
 // CHECK:   [[REG12:%.*]] = load [trivial] [[REG9]]
 // CHECK:   [[REG13:%.*]] = function_ref @$sSpsRi_zrlE7pointeexvau : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable> (UnsafeMutablePointer<τ_0_0>) -> UnsafeMutablePointer<τ_0_0>
 // CHECK:   [[REG14:%.*]] = apply [[REG13]]<Element>([[REG12]]) : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable> (UnsafeMutablePointer<τ_0_0>) -> UnsafeMutablePointer<τ_0_0>
@@ -104,9 +110,12 @@ extension Container: Copyable where Element: Copyable {}
 // CHECK:   [[REG10:%.*]] = apply [[REG9]]<Element>([[REG8]]) : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable> (UnsafeMutableBufferPointer<τ_0_0>) -> Optional<UnsafeMutablePointer<τ_0_0>>
 // CHECK:   [[REG11:%.*]] = alloc_stack $Optional<UnsafeMutablePointer<Element>>
 // CHECK:   store [[REG10]] to [trivial] [[REG11]]
+// CHECK:   [[LOADED_OPT:%.*]] = load [trivial] [[REG11]]
 // CHECK:   [[REG13:%.*]] = alloc_stack $UnsafeMutablePointer<Element>
-// CHECK:   [[REG14:%.*]] = function_ref @$sSq17unsafelyUnwrappedxvg : $@convention(method) <τ_0_0 where τ_0_0 : ~Escapable> (@in_guaranteed Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
-// CHECK:   [[REG15:%.*]] = apply [[REG14]]<UnsafeMutablePointer<Element>>([[REG13]], [[REG11]]) : $@convention(method) <τ_0_0 where τ_0_0 : ~Escapable> (@in_guaranteed Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
+// CHECK:   [[IN_OPT:%.*]] = alloc_stack $Optional<UnsafeMutablePointer<Element>>
+// CHECK:   store [[LOADED_OPT]] to [trivial] [[IN_OPT]]
+// CHECK:   [[REG14:%.*]] = function_ref @$sSq17unsafelyUnwrappedxvg : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable, τ_0_0 : ~Escapable> (@in Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
+// CHECK:   [[REG15:%.*]] = apply [[REG14]]<UnsafeMutablePointer<Element>>([[REG13]], [[IN_OPT]]) : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable, τ_0_0 : ~Escapable> (@in Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
 // CHECK:   [[REG16:%.*]] = load [trivial] [[REG13]]
 // CHECK:   [[REG17:%.*]] = alloc_stack $UnsafeMutablePointer<Element>
 // CHECK:   store [[REG16]] to [trivial] [[REG17]]
@@ -144,9 +153,12 @@ extension Container: Copyable where Element: Copyable {}
 // CHECK:   [[REG11:%.*]] = apply [[REG10]]<Element>([[REG8]]) : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable> (UnsafeMutableBufferPointer<τ_0_0>) -> Optional<UnsafeMutablePointer<τ_0_0>>
 // CHECK:   [[REG12:%.*]] = alloc_stack $Optional<UnsafeMutablePointer<Element>>
 // CHECK:   store [[REG11]] to [trivial] [[REG12]]
+// CHECK:   [[LOADED_OPT:%.*]] = load [trivial] [[REG12]]
 // CHECK:   [[REG14:%.*]] = alloc_stack $UnsafeMutablePointer<Element>
-// CHECK:   [[REG15:%.*]] = function_ref @$sSq17unsafelyUnwrappedxvg : $@convention(method) <τ_0_0 where τ_0_0 : ~Escapable> (@in_guaranteed Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
-// CHECK:   [[REG16:%.*]] = apply [[REG15]]<UnsafeMutablePointer<Element>>([[REG14]], [[REG12]]) : $@convention(method) <τ_0_0 where τ_0_0 : ~Escapable> (@in_guaranteed Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
+// CHECK:   [[IN_OPT:%.*]] = alloc_stack $Optional<UnsafeMutablePointer<Element>>
+// CHECK:   store [[LOADED_OPT]] to [trivial] [[IN_OPT]]
+// CHECK:   [[REG15:%.*]] = function_ref @$sSq17unsafelyUnwrappedxvg : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable, τ_0_0 : ~Escapable> (@in Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
+// CHECK:   [[REG16:%.*]] = apply [[REG15]]<UnsafeMutablePointer<Element>>([[REG14]], [[IN_OPT]]) : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable, τ_0_0 : ~Escapable> (@in Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
 // CHECK:   [[REG17:%.*]] = load [trivial] [[REG14]]
 // CHECK:   [[REG18:%.*]] = alloc_stack $UnsafeMutablePointer<Element>
 // CHECK:   store [[REG17]] to [trivial] [[REG18]]
@@ -208,9 +220,12 @@ public struct CopyableContainer {
 // CHECK:   [[REG7:%.*]] = apply [[REG6]]<S>([[REG5]]) : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable> (UnsafeMutableBufferPointer<τ_0_0>) -> Optional<UnsafeMutablePointer<τ_0_0>>
 // CHECK:   [[REG8:%.*]] = alloc_stack $Optional<UnsafeMutablePointer<S>>
 // CHECK:   store [[REG7]] to [trivial] [[REG8]]
+// CHECK:   [[LOADED_OPT:%.*]] = load [trivial] [[REG8]]
 // CHECK:   [[REG10:%.*]] = alloc_stack $UnsafeMutablePointer<S>
-// CHECK:   [[REG11:%.*]] = function_ref @$sSq17unsafelyUnwrappedxvg : $@convention(method) <τ_0_0 where τ_0_0 : ~Escapable> (@in_guaranteed Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
-// CHECK:   [[REG12:%.*]] = apply [[REG11]]<UnsafeMutablePointer<S>>([[REG10]], [[REG8]]) : $@convention(method) <τ_0_0 where τ_0_0 : ~Escapable> (@in_guaranteed Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
+// CHECK:   [[IN_OPT:%.*]] = alloc_stack $Optional<UnsafeMutablePointer<S>>
+// CHECK:   store [[LOADED_OPT]] to [trivial] [[IN_OPT]]
+// CHECK:   [[REG11:%.*]] = function_ref @$sSq17unsafelyUnwrappedxvg : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable, τ_0_0 : ~Escapable> (@in Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
+// CHECK:   [[REG12:%.*]] = apply [[REG11]]<UnsafeMutablePointer<S>>([[REG10]], [[IN_OPT]]) : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable, τ_0_0 : ~Escapable> (@in Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
 // CHECK:   [[REG13:%.*]] = load [trivial] [[REG10]]
 // CHECK:   [[REG14:%.*]] = alloc_stack $UnsafeMutablePointer<S>
 // CHECK:   store [[REG13]] to [trivial] [[REG14]]
@@ -248,9 +263,12 @@ public struct CopyableContainer {
 // CHECK:   [[REG10:%.*]] = apply [[REG9]]<S>([[REG7]]) : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable> (UnsafeMutableBufferPointer<τ_0_0>) -> Optional<UnsafeMutablePointer<τ_0_0>>
 // CHECK:   [[REG11:%.*]] = alloc_stack $Optional<UnsafeMutablePointer<S>>
 // CHECK:   store [[REG10]] to [trivial] [[REG11]]
+// CHECK:   [[LOADED_OPT:%.*]] = load [trivial] [[REG11]]
 // CHECK:   [[REG13:%.*]] = alloc_stack $UnsafeMutablePointer<S>
-// CHECK:   [[REG14:%.*]] = function_ref @$sSq17unsafelyUnwrappedxvg : $@convention(method) <τ_0_0 where τ_0_0 : ~Escapable> (@in_guaranteed Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
-// CHECK:   [[REG15:%.*]] = apply [[REG14]]<UnsafeMutablePointer<S>>([[REG13]], [[REG11]]) : $@convention(method) <τ_0_0 where τ_0_0 : ~Escapable> (@in_guaranteed Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
+// CHECK:   [[IN_OPT:%.*]] = alloc_stack $Optional<UnsafeMutablePointer<S>>
+// CHECK:   store [[LOADED_OPT]] to [trivial] [[IN_OPT]]
+// CHECK:   [[REG14:%.*]] = function_ref @$sSq17unsafelyUnwrappedxvg : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable, τ_0_0 : ~Escapable> (@in Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
+// CHECK:   [[REG15:%.*]] = apply [[REG14]]<UnsafeMutablePointer<S>>([[REG13]], [[IN_OPT]]) : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable, τ_0_0 : ~Escapable> (@in Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
 // CHECK:   [[REG16:%.*]] = load [trivial] [[REG13]]
 // CHECK:   [[REG17:%.*]] = alloc_stack $UnsafeMutablePointer<S>
 // CHECK:   store [[REG16]] to [trivial] [[REG17]]
@@ -312,9 +330,12 @@ public struct NonCopyableContainer : ~Copyable {
 // CHECK:   [[REG10:%.*]] = apply [[REG9]]<NC>([[REG8]]) : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable> (UnsafeMutableBufferPointer<τ_0_0>) -> Optional<UnsafeMutablePointer<τ_0_0>>
 // CHECK:   [[REG11:%.*]] = alloc_stack $Optional<UnsafeMutablePointer<NC>>
 // CHECK:   store [[REG10]] to [trivial] [[REG11]]
+// CHECK:   [[LOADED_OPT:%.*]] = load [trivial] [[REG11]]
 // CHECK:   [[REG13:%.*]] = alloc_stack $UnsafeMutablePointer<NC>
-// CHECK:   [[REG14:%.*]] = function_ref @$sSq17unsafelyUnwrappedxvg : $@convention(method) <τ_0_0 where τ_0_0 : ~Escapable> (@in_guaranteed Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
-// CHECK:   [[REG15:%.*]] = apply [[REG14]]<UnsafeMutablePointer<NC>>([[REG13]], [[REG11]]) : $@convention(method) <τ_0_0 where τ_0_0 : ~Escapable> (@in_guaranteed Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
+// CHECK:   [[IN_OPT:%.*]] = alloc_stack $Optional<UnsafeMutablePointer<NC>>
+// CHECK:   store [[LOADED_OPT]] to [trivial] [[IN_OPT]]
+// CHECK:   [[REG14:%.*]] = function_ref @$sSq17unsafelyUnwrappedxvg : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable, τ_0_0 : ~Escapable> (@in Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
+// CHECK:   [[REG15:%.*]] = apply [[REG14]]<UnsafeMutablePointer<NC>>([[REG13]], [[IN_OPT]]) : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable, τ_0_0 : ~Escapable> (@in Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
 // CHECK:   [[REG16:%.*]] = load [trivial] [[REG13]]
 // CHECK:   [[REG17:%.*]] = alloc_stack $UnsafeMutablePointer<NC>
 // CHECK:   store [[REG16]] to [trivial] [[REG17]]
@@ -355,9 +376,12 @@ public struct NonCopyableContainer : ~Copyable {
 // CHECK:   [[REG11:%.*]] = apply [[REG10]]<NC>([[REG8]]) : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable> (UnsafeMutableBufferPointer<τ_0_0>) -> Optional<UnsafeMutablePointer<τ_0_0>>
 // CHECK:   [[REG12:%.*]] = alloc_stack $Optional<UnsafeMutablePointer<NC>>
 // CHECK:   store [[REG11]] to [trivial] [[REG12]]
+// CHECK:   [[LOADED_OPT:%.*]] = load [trivial] [[REG12]]
 // CHECK:   [[REG14:%.*]] = alloc_stack $UnsafeMutablePointer<NC>
-// CHECK:   [[REG15:%.*]] = function_ref @$sSq17unsafelyUnwrappedxvg : $@convention(method) <τ_0_0 where τ_0_0 : ~Escapable> (@in_guaranteed Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
-// CHECK:   [[REG16:%.*]] = apply [[REG15]]<UnsafeMutablePointer<NC>>([[REG14]], [[REG12]]) : $@convention(method) <τ_0_0 where τ_0_0 : ~Escapable> (@in_guaranteed Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
+// CHECK:   [[IN_OPT:%.*]] = alloc_stack $Optional<UnsafeMutablePointer<NC>>
+// CHECK:   store [[LOADED_OPT]] to [trivial] [[IN_OPT]]
+// CHECK:   [[REG15:%.*]] = function_ref @$sSq17unsafelyUnwrappedxvg : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable, τ_0_0 : ~Escapable> (@in Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
+// CHECK:   [[REG16:%.*]] = apply [[REG15]]<UnsafeMutablePointer<NC>>([[REG13]], [[IN_OPT]]) : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable, τ_0_0 : ~Escapable> (@in Optional<τ_0_0>) -> @lifetime(copy 0) @out τ_0_0
 // CHECK:   [[REG17:%.*]] = load [trivial] [[REG14]]
 // CHECK:   [[REG18:%.*]] = alloc_stack $UnsafeMutablePointer<NC>
 // CHECK:   store [[REG17]] to [trivial] [[REG18]]
