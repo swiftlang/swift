@@ -15,6 +15,7 @@
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTContextGlobalCache.h"
 #include "swift/AST/AvailabilitySpec.h"
+#include "swift/AST/SourceFile.h"
 #include "swift/Bridging/BasicSwift.h"
 
 using namespace swift;
