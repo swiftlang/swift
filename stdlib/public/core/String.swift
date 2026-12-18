@@ -1164,29 +1164,38 @@ extension String {
     var result = ""
     result.reserveCapacity(utf8.count)
 
-    let scalars = unicodeScalars
-    var iterator = scalars.makeIterator()
+    // Unicode §3.13, Final_Sigma. Each sigma stops either search, so
+    // the total work over all runs of case-ignorable scalars is linear.
+    @inline(never)
+    func isFinalSigma(endingAt end: Index) -> Bool {
+      let scalars = unicodeScalars
 
-    // Unicode §3.13, Final_Sigma. Look past case-ignorable scalars in
-    // the original string. Each sigma stops either search, so the total
-    // work remains linear.
-    func isFinalSigma() -> Bool {
-      func isSignificant(_ scalar: Unicode.Scalar) -> Bool {
-        !scalar.properties.isCaseIgnorable
+      func precededByCasedLetter() -> Bool {
+        var i = scalars.index(before: end)
+        while i > scalars.startIndex {
+          scalars.formIndex(before: &i)
+          if let cased = scalars[i].properties._isCasedForMapping {
+            return cased
+          }
+        }
+        return false
       }
 
-      // The iterator has just consumed the capital sigma.
-      let end = Index(_encodedOffset: iterator._position)
-      let start = scalars.index(before: end)
-      let before = scalars[..<start].last(where: isSignificant)
-      guard before?.properties.isCased == true else { return false }
-
-      let after = scalars[end...].first(where: isSignificant)
-      return after?.properties.isCased != true
+      guard precededByCasedLetter() else { return false }
+      var i = end
+      while i < scalars.endIndex {
+        if let cased = scalars[i].properties._isCasedForMapping {
+          return !cased
+        }
+        scalars.formIndex(after: &i)
+      }
+      return true
     }
 
+    var iterator = unicodeScalars.makeIterator()
     while let scalar = iterator.next() {
-      if scalar == "Σ" && isFinalSigma() {
+      if _slowPath(scalar == "Σ"),
+         isFinalSigma(endingAt: Index(_encodedOffset: iterator._position)) {
         result += "ς"
       } else {
         result += scalar.properties.lowercaseMapping

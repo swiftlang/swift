@@ -608,6 +608,15 @@ extension Unicode.Scalar.Properties {
     _binaryProperties.contains(.isCaseIgnorable)
   }
 
+  /// Whether this scalar is cased, or nil if casing should skip it.
+  /// Look up both properties together. Case_Ignorable takes precedence
+  /// over Cased for scalars with both properties (Unicode §3.13).
+  internal var _isCasedForMapping: Bool? {
+    let properties = _binaryProperties
+    if properties.contains(.isCaseIgnorable) { return nil }
+    return properties.contains(.isCased)
+  }
+
   /// A Boolean value indicating whether the scalar's normalized form differs
   /// from the `lowercaseMapping` of each constituent scalar.
   ///
