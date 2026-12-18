@@ -6,5 +6,4 @@ struct State { var value: MissingType? }
 
 func reproduce(_ state: State) {
   _ = state.value?.member
-  // expected-error@-1 {{failed to produce diagnostic for expression; please submit a bug report}}
 }

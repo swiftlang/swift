@@ -508,10 +508,8 @@ do {
   // expected-cparser-error@-1 {{consecutive statements on a line must be separated by ';'}}
   // expected-cparser-error@-2 {{expected expression}} expected-astgen-error@-2 {{unexpected code '?.bitWidth' in 'do' statement}}
 
-  // FIXME: The type error is likely due to not solving the conjunction before attempting default type var bindings.
   let _ = (if .random() { Int?.none } else { 1 as Int? })?.bitWidth
-  // expected-error@-1 {{failed to produce diagnostic for expression}}
-  // expected-error@-2 {{'if' may only be used as expression in return, throw, or as the source of an assignment}}
+  // expected-error@-1 {{'if' may only be used as expression in return, throw, or as the source of an assignment}}
 }
 do {
   let _ = if .random() { Int?.none } else { 1 as Int? }!

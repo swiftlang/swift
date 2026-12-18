@@ -329,12 +329,11 @@ bool TypeVarBindingProducer::computeNext() {
               !objTy->isVoid() &&
               !objTy->isTypeVariableOrMember()) &&
             !loc->directlyAt<SingleValueStmtExpr>()) {
-          // If T is a type variable, only attempt this if both the
-          // type variable we are trying bindings for, and the type
-          // variable we will attempt to bind, both have the same
-          // polarity with respect to being able to bind lvalues.
           if (auto otherTypeVar = objTy->getAs<TypeVariableType>()) {
-            if (TypeVar->getImpl().canBindToLValue() ==
+            // $T (TypeVar) has to be equally or more l-value capable to be able
+            // to bind to unwrapped `$U`. Which holds for both `$T conv $U?` and
+            // `$U? conv $T` (force unwrap in diagnostic mode).
+            if (TypeVar->getImpl().canBindToLValue() >=
                 otherTypeVar->getImpl().canBindToLValue()) {
               addNewBinding(binding.withType(objTy));
             }
