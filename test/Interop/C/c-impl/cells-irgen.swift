@@ -6,6 +6,9 @@
 // RUN:   -I %S/Inputs \
 // RUN:   %s | %FileCheck %s
 
+// A debug stdlib doesn't inline writes to a cell.
+// REQUIRES: optimized_stdlib
+
 import CCells
 
 // int observe(int *__single _Nonnull a, int *__single _Nonnull b);
