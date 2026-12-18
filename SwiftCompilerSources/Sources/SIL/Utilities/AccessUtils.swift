@@ -76,8 +76,8 @@ public enum AccessBase : CustomStringConvertible, Hashable {
   /// AddressLowering.
   case valueToAddress(ValueToAddressInst)
   
-  /// An indirect result of a `begin_apply`.
-  case yield(MultipleValueInstructionResult)
+  /// An address yielded by a `begin_apply` or a `try_begin_apply`.
+  case yield(YieldedAddress)
 
   /// store_borrow is never the base of a formal access, but calling Value.enclosingScope on an arbitrary address will
   /// return it as the accessBase. A store_borrow always stores into an alloc_stack, but it is handled separately
@@ -110,9 +110,9 @@ public enum AccessBase : CustomStringConvertible, Hashable {
     case let asi as AllocStackInst       : self = .stack(asi)
     case let arg as FunctionArgument     : self = .argument(arg)
     case let ga as GlobalAddrInst        : self = .global(ga.global)
-    case let mvr as MultipleValueInstructionResult:
-      if mvr.parentInstruction is BeginApplyInst && baseAddress.type.isAddress {
-        self = .yield(mvr)
+    case is MultipleValueInstructionResult, is Argument:
+      if let yield = YieldedAddress(baseAddress) {
+        self = .yield(yield)
       } else {
         self = .unidentified
       }
@@ -143,7 +143,7 @@ public enum AccessBase : CustomStringConvertible, Hashable {
       case .tail(let rta):       return rta
       case .argument(let arg):   return arg
       case .valueToAddress(let vta): return vta
-      case .yield(let result):   return result
+      case .yield(let result):   return result.value
       case .storeBorrow(let sb): return sb
       case .pointer(let p):      return p
       case .borrowMutateAccessor(let apply): return apply
@@ -161,7 +161,7 @@ public enum AccessBase : CustomStringConvertible, Hashable {
       case .tail(let rta):     return "tail - \(rta.instance)"
       case .argument(let arg): return "argument - \(arg)"
       case .valueToAddress(let vta): return "valueToAddress - \(vta)"
-      case .yield(let result): return "yield - \(result)"
+      case .yield(let result): return "yield - \(result.value)"
       case .storeBorrow(let sb): return "storeBorrow - \(sb)"
       case .pointer(let p):    return "pointer - \(p)"
       case .borrowMutateAccessor(let apply): return "borrowMutateAccessor - \(apply)"

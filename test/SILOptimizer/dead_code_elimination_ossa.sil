@@ -593,3 +593,25 @@ bb4:
   unreachable
 }
 
+
+// The try_begin_apply stays, but the dead code in its normal block goes away.
+//
+// CHECK-LABEL: sil [ossa] @dce_try_begin_apply :
+// CHECK:       bb1({{%[0-9]+}} : $Builtin.Int64, [[TOKEN:%[0-9]+]] : @guaranteed $Builtin.SILToken, [[ALLOC:%[0-9]+]] : $*Builtin.SILToken):
+// CHECK-NEXT:    end_apply [[TOKEN]] as $()
+// CHECK-NEXT:    dealloc_stack [[ALLOC]]
+// CHECK-LABEL: } // end sil function 'dce_try_begin_apply'
+sil [ossa] @dce_try_begin_apply : $@convention(thin) () -> @error any Error {
+bb0:
+  try_begin_apply undef() : $@yield_once_2 @convention(thin) () -> (@yields Builtin.Int64, @error any Error), normal bb1, error bb2
+
+bb1(%yield : $Builtin.Int64, %token : @guaranteed $Builtin.SILToken, %alloc : $*Builtin.SILToken):
+  %dead = struct $Int64 (%yield : $Builtin.Int64)
+  end_apply %token as $()
+  dealloc_stack %alloc : $*Builtin.SILToken
+  %r = tuple ()
+  return %r : $()
+
+bb2(%error : @owned $any Error):
+  throw %error : $any Error
+}

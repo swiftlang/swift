@@ -266,7 +266,7 @@ extension AccessBase {
     // allows clients to ignore access scopes for the purpose of reaching definitions and lifetimes.
     case argument(FunctionArgument)
     // A yielded @in argument.
-    case yield(MultipleValueInstructionResult)
+    case yield(YieldedAddress)
     // A local variable or @out argument that is assigned once.
     // 'initialAddress' is the first point at which address may be used. Typically the allocation.
     case store(initializingStore: Instruction, initialAddress: Value)
@@ -277,7 +277,7 @@ extension AccessBase {
       case let .argument(arg):
         address = arg
       case let .yield(result):
-        address = result
+        address = result.value
       case let .store(_, initialAddress):
         address = initialAddress
       }
@@ -576,17 +576,16 @@ enum AddressOwnershipLiveRange : CustomStringConvertible {
         return nil
       }
     case let .yield(result):
-      let apply = result.parentInstruction as! BeginApplyInst
-      switch apply.convention(of: result) {
+      switch result.convention {
       case .indirectInGuaranteed:
         var range = InstructionRange(for: address, context)
-        _ = BorrowingInstruction(apply)!.visitScopeEndingOperands(context) {
+        _ = BorrowingInstruction(result.coroutine)!.visitScopeEndingOperands(context) {
           range.insert($0.instruction)
           return .continueWalk
         }
-        return .local(result, range)
+        return .local(result.value, range)
       case .indirectIn, .indirectInout, .indirectInoutAliasable:
-        return computeLocalLiveRange(allocation: result, begin: begin, localReachabilityCache, context)
+        return computeLocalLiveRange(allocation: result.value, begin: begin, localReachabilityCache, context)
       default:
         return nil
       }

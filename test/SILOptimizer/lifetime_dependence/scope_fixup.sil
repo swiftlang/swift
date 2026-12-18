@@ -1587,3 +1587,39 @@ bb0(%0 : $*@callee_guaranteed () -> ()):
   %16 = tuple ()
   return %16
 }
+
+sil @throwing_ne_read : $@yield_once_2 @convention(method) (@guaranteed NCContainer) -> (@yields @guaranteed NE, @error any Error)
+
+// Extend the coroutine scope of a try_begin_apply over the uses of the
+// dependent value, together with the deallocation of the callee allocation.
+//
+// CHECK-LABEL: sil hidden [ossa] @extend_try_begin_apply_scope :
+// CHECK:       bb1([[YIELD:%[0-9]+]] : @guaranteed $NE, [[TOKEN:%[0-9]+]] : @guaranteed $Builtin.SILToken, [[ALLOC:%[0-9]+]] : $*Builtin.SILToken):
+// CHECK-NEXT:    [[MD:%[0-9]+]] = mark_dependence [unresolved] [[YIELD]] on [[TOKEN]]
+// CHECK-NEXT:    [[CP:%[0-9]+]] = copy_value [[MD]]
+// CHECK-NEXT:    // function_ref useNE
+// CHECK-NEXT:    [[USE:%[0-9]+]] = function_ref @useNE
+// CHECK-NEXT:    {{%[0-9]+}} = apply [[USE]]([[CP]])
+// CHECK-NEXT:    destroy_value [[CP]]
+// CHECK-NEXT:    {{%[0-9]+}} = end_apply [[TOKEN]] as $()
+// CHECK-NEXT:    dealloc_stack [[ALLOC]]
+// CHECK-LABEL: } // end sil function 'extend_try_begin_apply_scope'
+sil hidden [ossa] @extend_try_begin_apply_scope : $@convention(thin) (@guaranteed NCContainer) -> @error any Error {
+bb0(%0 : @guaranteed $NCContainer):
+  %1 = function_ref @throwing_ne_read : $@yield_once_2 @convention(method) (@guaranteed NCContainer) -> (@yields @guaranteed NE, @error any Error)
+  try_begin_apply %1(%0) : $@yield_once_2 @convention(method) (@guaranteed NCContainer) -> (@yields @guaranteed NE, @error any Error), normal bb1, error bb2
+
+bb1(%2 : @guaranteed $NE, %3 : @guaranteed $Builtin.SILToken, %4 : $*Builtin.SILToken):
+  %5 = mark_dependence [unresolved] %2 on %3
+  %6 = copy_value %5
+  %7 = end_apply %3 as $()
+  dealloc_stack %4
+  %9 = function_ref @useNE : $@convention(thin) (@guaranteed NE) -> ()
+  %10 = apply %9(%6) : $@convention(thin) (@guaranteed NE) -> ()
+  destroy_value %6
+  %12 = tuple ()
+  return %12
+
+bb2(%13 : @owned $any Error):
+  throw %13
+}

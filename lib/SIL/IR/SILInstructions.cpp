@@ -942,6 +942,44 @@ BeginApplyInst::BeginApplyInst(
   assert(substCalleeTy.castTo<SILFunctionType>()->isCoroutine());
 }
 
+static void getCoroutineApplyResultTypes(
+    SILFunction &parentFunction, CanSILFunctionType substCalleeType,
+    SILFunctionConventions conv, SmallVectorImpl<SILType> &resultTypes,
+    SmallVectorImpl<ValueOwnershipKind> &resultOwnerships) {
+  for (auto &yield : substCalleeType->getYields()) {
+    auto yieldType =
+        conv.getSILType(yield, parentFunction.getTypeExpansionContext());
+    auto argConvention = SILArgumentConvention(yield.getConvention());
+    resultTypes.push_back(yieldType);
+    resultOwnerships.push_back(ValueOwnershipKind(parentFunction, yieldType,
+                                                  argConvention,
+                                                  conv.silConv));
+  }
+
+  auto tokenTy = SILType::getSILTokenType(parentFunction.getASTContext());
+  resultTypes.push_back(tokenTy);
+  // The begin_apply token represents the borrow scope of all owned and
+  // guaranteed call arguments. Although SILToken is (currently) trivially
+  // typed, it must have guaranteed ownership so end_apply and abort_apply will
+  // be recognized as lifetime-ending uses.
+  resultOwnerships.push_back(OwnershipKind::Guaranteed);
+
+  if (substCalleeType->isCalleeAllocatedCoroutine()) {
+    resultTypes.push_back(tokenTy.getAddressType());
+    resultOwnerships.push_back(OwnershipKind::None);
+  }
+}
+
+void TryBeginApplyInst::getNormalBlockArgumentTypes(
+    SILFunction &parentFunction, CanSILFunctionType substCalleeType,
+    SmallVectorImpl<SILType> &types,
+    SmallVectorImpl<ValueOwnershipKind> &ownerships) {
+  SILFunctionConventions conv(
+      substCalleeType, SILAddressConventions::forFunction(parentFunction));
+  getCoroutineApplyResultTypes(parentFunction, substCalleeType, conv, types,
+                               ownerships);
+}
+
 BeginApplyInst *BeginApplyInst::create(
     SILDebugLocation loc, SILValue callee, SubstitutionMap subs,
     ArrayRef<SILValue> args, ApplyOptions options,
@@ -967,29 +1005,8 @@ BeginApplyInst *BeginApplyInst::create(
 
   SmallVector<SILType, 8> resultTypes;
   SmallVector<ValueOwnershipKind, 8> resultOwnerships;
-
-  for (auto &yield : substCalleeType->getYields()) {
-    auto yieldType =
-        conv.getSILType(yield, parentFunction.getTypeExpansionContext());
-    auto argConvention = SILArgumentConvention(yield.getConvention());
-    resultTypes.push_back(yieldType);
-    resultOwnerships.push_back(ValueOwnershipKind(parentFunction, yieldType,
-                                                  argConvention,
-                                                  conv.silConv));
-  }
-
-  auto tokenTy = SILType::getSILTokenType(parentFunction.getASTContext());
-  resultTypes.push_back(tokenTy);
-  // The begin_apply token represents the borrow scope of all owned and
-  // guaranteed call arguments. Although SILToken is (currently) trivially
-  // typed, it must have guaranteed ownership so end_apply and abort_apply will
-  // be recognized as lifetime-ending uses.
-  resultOwnerships.push_back(OwnershipKind::Guaranteed);
-
-  if (substCalleeType->isCalleeAllocatedCoroutine()) {
-    resultTypes.push_back(tokenTy.getAddressType());
-    resultOwnerships.push_back(OwnershipKind::None);
-  }
+  getCoroutineApplyResultTypes(parentFunction, substCalleeType, conv,
+                               resultTypes, resultOwnerships);
 
   SmallVector<SILValue, 32> typeDependentOperands;
   collectTypeDependentOperands(typeDependentOperands, parentFunction,
@@ -1168,6 +1185,61 @@ TryApplyInst::create(SILDebugLocation loc, SILValue callee,
       loc, callee, substCalleeTy, subs, args, typeDependentOperands, argLocs,
       normalBB, errorBB, options, specializationInfo, isolationCrossing,
       normalCount, errorCount);
+}
+
+TryBeginApplyInst::TryBeginApplyInst(
+    SILDebugLocation loc, SILValue callee, SILType substCalleeTy,
+    SubstitutionMap subs, ArrayRef<SILValue> args,
+    ArrayRef<SILValue> typeDependentOperands,
+    std::optional<ArrayRef<SILLocation>> argLocs, SILBasicBlock *normalBB,
+    SILBasicBlock *errorBB, ApplyOptions options,
+    const GenericSpecializationInformation *specializationInfo,
+    std::optional<ApplyIsolationCrossing> isolationCrossing,
+    ProfileCounter normalCount, ProfileCounter errorCount)
+    : InstructionBase(isolationCrossing, loc, callee, substCalleeTy, subs, args,
+                      typeDependentOperands, argLocs, specializationInfo,
+                      normalBB, errorBB, normalCount, errorCount) {
+  setApplyOptions(options);
+}
+
+TryBeginApplyInst *TryBeginApplyInst::create(
+    SILDebugLocation loc, SILValue callee, SubstitutionMap subs,
+    ArrayRef<SILValue> args, SILBasicBlock *normalBB, SILBasicBlock *errorBB,
+    ApplyOptions options, SILFunction &parentFunction,
+    const GenericSpecializationInformation *specializationInfo,
+    std::optional<ApplyIsolationCrossing> isolationCrossing,
+    ProfileCounter normalCount, ProfileCounter errorCount,
+    std::optional<ArrayRef<SILLocation>> argLocs) {
+  SILType substCalleeTy = callee->getType().substGenericArgs(
+      parentFunction.getModule(), subs,
+      parentFunction.getTypeExpansionContext());
+
+  SmallVector<SILValue, 32> typeDependentOperands;
+  collectTypeDependentOperands(typeDependentOperands, parentFunction,
+                               substCalleeTy.getASTType(), subs);
+  bool reserveArgLocs = argLocs.has_value() && !argLocs->empty();
+  void *buffer = allocateTrailingInst<TryBeginApplyInst, Operand, SILLocation>(
+      parentFunction, getNumAllOperands(args, typeDependentOperands),
+      reserveArgLocs ? args.size() : 0);
+  return ::new (buffer) TryBeginApplyInst(
+      loc, callee, substCalleeTy, subs, args, typeDependentOperands, argLocs,
+      normalBB, errorBB, options, specializationInfo, isolationCrossing,
+      normalCount, errorCount);
+}
+
+ArrayRef<SILArgument *> TryBeginApplyInst::getYieldedValues() const {
+  return getNormalBB()->getArguments().take_front(getNumYields());
+}
+
+SILArgument *TryBeginApplyInst::getTokenArgument() const {
+  ASSERT(getNormalBB()->getNumArguments() > getNumYields());
+  return const_cast<SILArgument *>(getNormalBB()->getArgument(getNumYields()));
+}
+
+SILArgument *TryBeginApplyInst::getCalleeAllocationArgument() const {
+  ASSERT(getNormalBB()->getNumArguments() > getNumYields() + 1);
+  return const_cast<SILArgument *>(
+      getNormalBB()->getArgument(getNumYields() + 1));
 }
 
 SILType DifferentiableFunctionInst::getDifferentiableFunctionType(
@@ -2164,6 +2236,7 @@ bool TermInst::isFunctionExiting() const {
   case TermKind::CheckedCastAddrBranchInst:
   case TermKind::UnreachableInst:
   case TermKind::TryApplyInst:
+  case TermKind::TryBeginApplyInst:
   case TermKind::YieldInst:
     return false;
   case TermKind::ReturnInst:
@@ -2194,6 +2267,7 @@ bool TermInst::isProgramTerminating() const {
   case TermKind::ThrowAddrInst:
   case TermKind::UnwindInst:
   case TermKind::TryApplyInst:
+  case TermKind::TryBeginApplyInst:
   case TermKind::YieldInst:
     return false;
   case TermKind::UnreachableInst:
@@ -2221,6 +2295,7 @@ const Operand *TermInst::forwardedOperand() const {
   case TermKind::ThrowAddrInst:
   case TermKind::YieldInst:
   case TermKind::TryApplyInst:
+  case TermKind::TryBeginApplyInst:
   case TermKind::CondBranchInst:
   case TermKind::BranchInst:
   case TermKind::SwitchEnumAddrInst:

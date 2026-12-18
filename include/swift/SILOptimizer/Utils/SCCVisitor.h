@@ -136,6 +136,11 @@ private:
       for (auto &O : cast<TryApplyInst>(Term)->getAllOperands())
         Operands.push_back(O.get());
       return;
+
+    case TermKind::TryBeginApplyInst:
+      for (auto &O : cast<TryBeginApplyInst>(Term)->getAllOperands())
+        Operands.push_back(O.get());
+      return;
     }
   }
 

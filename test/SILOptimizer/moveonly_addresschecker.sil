@@ -1901,3 +1901,36 @@ bb0:
   %10 = tuple ()
   return %10
 }
+
+sil @Outer_yielded_modify_throwing : $@yield_once_2 @convention(method) (@inout Outer) -> (@yields @inout Inner, @error any Error)
+
+// CHECK-LABEL: sil [ossa] @assign_through_mutate_under_try_yield :
+// CHECK:         [[T:%.*]] = apply {{%.*}}({{%.*}}) : $@convention(method) (@inout Inner) -> @inout Token
+// CHECK-NEXT:    destroy_addr [[T]]
+// CHECK-NEXT:    store %1 to [init] [[T]]
+// CHECK-NEXT:    {{%.*}} = end_apply
+// CHECK-LABEL: } // end sil function 'assign_through_mutate_under_try_yield'
+sil [ossa] @assign_through_mutate_under_try_yield : $@convention(thin) (@inout Outer, @owned Token) -> @error any Error {
+bb0(%0 : $*Outer, %1 : @owned $Token):
+  %2 = mark_unresolved_non_copyable_value [consumable_and_assignable] %0
+  %3 = begin_access [modify] [static] %2
+  %4 = function_ref @Outer_yielded_modify_throwing : $@yield_once_2 @convention(method) (@inout Outer) -> (@yields @inout Inner, @error any Error)
+  try_begin_apply %4(%3) : $@yield_once_2 @convention(method) (@inout Outer) -> (@yields @inout Inner, @error any Error), normal bb1, error bb2
+
+bb1(%5 : $*Inner, %6 : @guaranteed $Builtin.SILToken, %7 : $*Builtin.SILToken):
+  %8 = mark_unresolved_non_copyable_value [consumable_and_assignable] %5
+  %9 = function_ref @Inner_t_mutate : $@convention(method) (@inout Inner) -> @inout Token
+  %10 = apply %9(%8) : $@convention(method) (@inout Inner) -> @inout Token
+  %11 = mark_unresolved_non_copyable_value [assignable_but_not_consumable] %10
+  store %1 to [assign] %11
+  %13 = end_apply %6 as $()
+  end_access %3
+  dealloc_stack %7
+  %16 = tuple ()
+  return %16
+
+bb2(%17 : @owned $any Error):
+  end_access %3
+  destroy_value %1
+  throw %17
+}

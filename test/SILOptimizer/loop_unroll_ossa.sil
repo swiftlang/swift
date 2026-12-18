@@ -2290,3 +2290,40 @@ bb6:
   %24 = tuple ()
   return %24 : $()
 }
+
+sil @throwing_coroutine_in_loop : $@yield_once_2 @convention(thin) () -> (@yields Builtin.Int64, @error any Error)
+
+// CHECK-LABEL: sil [ossa] @dont_unroll_loop_with_try_begin_apply :
+// CHECK:       bb3:
+// CHECK-NEXT:    br bb1(
+// CHECK-LABEL: } // end sil function 'dont_unroll_loop_with_try_begin_apply'
+sil [ossa] @dont_unroll_loop_with_try_begin_apply : $@convention(thin) () -> @error any Error {
+bb0:
+  %0 = integer_literal $Builtin.Int64, 0
+  %1 = integer_literal $Builtin.Int64, 1
+  %2 = integer_literal $Builtin.Int64, 2
+  %3 = integer_literal $Builtin.Int1, 1
+  br bb1(%0 : $Builtin.Int64)
+
+bb1(%4 : $Builtin.Int64):
+  %f = function_ref @throwing_coroutine_in_loop : $@yield_once_2 @convention(thin) () -> (@yields Builtin.Int64, @error any Error)
+  try_begin_apply %f() : $@yield_once_2 @convention(thin) () -> (@yields Builtin.Int64, @error any Error), normal bb2, error bb5
+
+bb2(%yield : $Builtin.Int64, %token : @guaranteed $Builtin.SILToken, %alloc : $*Builtin.SILToken):
+  end_apply %token as $()
+  dealloc_stack %alloc : $*Builtin.SILToken
+  %5 = builtin "sadd_with_overflow_Int64"(%4 : $Builtin.Int64, %1 : $Builtin.Int64, %3 : $Builtin.Int1) : $(Builtin.Int64, Builtin.Int1)
+  %6 = tuple_extract %5 : $(Builtin.Int64, Builtin.Int1), 0
+  %7 = builtin "cmp_eq_Int64"(%6 : $Builtin.Int64, %2 : $Builtin.Int64) : $Builtin.Int1
+  cond_br %7, bb4, bb3
+
+bb3:
+  br bb1(%6 : $Builtin.Int64)
+
+bb4:
+  %9 = tuple ()
+  return %9 : $()
+
+bb5(%error : @owned $any Error):
+  throw %error : $any Error
+}

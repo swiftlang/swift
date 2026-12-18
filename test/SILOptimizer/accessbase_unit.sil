@@ -116,3 +116,27 @@ bb0(%0 : $*GenWrapper<T>):
   return %2
 }
 
+
+sil @callee_allocated_coroutine : $@yield_once_2 @convention(thin) () -> @yields @inout Builtin.Int64
+
+// The callee allocation of a begin_apply is not a yield.
+//
+// CHECK-LABEL: begin running test 1 of 2 on test_begin_apply_callee_allocation: compute_access_storage with: %yield
+// CHECK:       Address: (**%1**, %2, %3) = begin_apply %0() : $@yield_once_2 @convention(thin) () -> @yields @inout Builtin.Int64
+// CHECK-NEXT:  Yield (**%1**, %2, %3) = begin_apply %0() : $@yield_once_2 @convention(thin) () -> @yields @inout Builtin.Int64
+// CHECK-NEXT:  end running test 1 of 2 on test_begin_apply_callee_allocation: compute_access_storage with: %yield
+// CHECK-LABEL: begin running test 2 of 2 on test_begin_apply_callee_allocation: compute_access_storage with: %alloc
+// CHECK:       Address: (%1, %2, **%3**) = begin_apply %0() : $@yield_once_2 @convention(thin) () -> @yields @inout Builtin.Int64
+// CHECK-NEXT:  INVALID
+// CHECK-NEXT:  end running test 2 of 2 on test_begin_apply_callee_allocation: compute_access_storage with: %alloc
+sil [ossa] @test_begin_apply_callee_allocation : $@convention(thin) () -> () {
+bb0:
+  %f = function_ref @callee_allocated_coroutine : $@yield_once_2 @convention(thin) () -> @yields @inout Builtin.Int64
+  (%yield, %token, %alloc) = begin_apply %f() : $@yield_once_2 @convention(thin) () -> @yields @inout Builtin.Int64
+  specify_test "compute_access_storage %yield"
+  specify_test "compute_access_storage %alloc"
+  end_apply %token as $()
+  dealloc_stack %alloc : $*Builtin.SILToken
+  %r = tuple ()
+  return %r : $()
+}

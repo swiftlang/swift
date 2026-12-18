@@ -1953,6 +1953,9 @@ llvm::Error SILDeserializer::readSILInstruction(
     case SIL_BEGIN_APPLY:
       RawOpCode = (unsigned)SILInstructionKind::BeginApplyInst;
       break;
+    case SIL_TRY_BEGIN_APPLY:
+      RawOpCode = (unsigned)SILInstructionKind::TryBeginApplyInst;
+      break;
 
     default:
       llvm_unreachable("unexpected apply inst kind");
@@ -2625,7 +2628,8 @@ llvm::Error SILDeserializer::readSILInstruction(
     }
     break;
   }
-  case SILInstructionKind::TryApplyInst: {
+  case SILInstructionKind::TryApplyInst:
+  case SILInstructionKind::TryBeginApplyInst: {
     // Format: attributes such as transparent, the callee's type, a value for
     // the callee and a list of values for the arguments. Each value in the list
     // is represented with 2 IDs: ValueID and ValueResultNumber.  The final
@@ -2671,6 +2675,15 @@ llvm::Error SILDeserializer::readSILInstruction(
       argLocsRef = ArrayRef<SILLocation>(placeholderArgLocs);
     }
 
+    if (OpCode == SILInstructionKind::TryBeginApplyInst) {
+      ResultInst = Builder.createTryBeginApply(
+          Loc, getLocalValue(Builder.maybeGetFunction(), ValID, FnTy),
+          Substitutions, Args, normalBB, errorBB, ApplyOpts, nullptr,
+          IsolationCrossing,
+          /*normalCount=*/ProfileCounter(),
+          /*errorCount=*/ProfileCounter(), argLocsRef);
+      break;
+    }
     ResultInst = Builder.createTryApply(
         Loc, getLocalValue(Builder.maybeGetFunction(), ValID, FnTy),
         Substitutions, Args, normalBB, errorBB, ApplyOpts, nullptr,

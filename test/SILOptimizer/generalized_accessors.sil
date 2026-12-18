@@ -105,3 +105,27 @@ return %13 : $()                            // expected-error {{accessor must yi
 bb5:
 unwind
 }
+
+sil @testTryBeginApplyWithoutYieldOnError : $@yield_once @convention(thin) (TestYield) -> @yields Int64 {
+bb0(%0 : $TestYield):
+try_begin_apply undef() : $@yield_once_2 @convention(thin) () -> (@yields Int64, @error any Error), normal bb1, error bb3 // expected-note {{missing yield when error is thrown}}
+
+bb1(%1 : $Int64, %2 : $Builtin.SILToken, %3 : $*Builtin.SILToken):
+end_apply %2 as $()
+dealloc_stack %3 : $*Builtin.SILToken
+%5 = struct_extract %0 : $TestYield, #TestYield.stored
+yield %5 : $Int64, resume bb2, unwind bb5
+
+bb2:
+br bb4
+
+bb3(%6 : $any Error):
+br bb4
+
+bb4:
+%7 = tuple ()
+return %7 : $()                          // expected-error {{accessor must yield on all paths before returning}}
+
+bb5:
+unwind
+}

@@ -2129,11 +2129,15 @@ static MoveConstraint getMoveConstraint(SILValue addr) {
   }
   case AccessRepresentation::Kind::Yield: {
     auto baseAddr = base.getBaseAddress();
-    auto *bai = cast<BeginApplyInst>(
-        cast<MultipleValueInstructionResult>(baseAddr)->getParent());
-    auto index = *bai->getIndexOfResult(baseAddr);
-    auto info = bai->getSubstCalleeConv().getYieldInfoForOperandIndex(index);
-    return MoveConstraint::forGuaranteed(!info.isConsumedInCaller());
+    auto coroutine = CoroutineApplySite::forYieldedValue(baseAddr);
+    for (unsigned i : range(coroutine.getNumYields())) {
+      if (coroutine.getYieldedValue(i) == baseAddr) {
+        auto info =
+            coroutine.getSubstCalleeConv().getYieldInfoForOperandIndex(i);
+        return MoveConstraint::forGuaranteed(!info.isConsumedInCaller());
+      }
+    }
+    llvm_unreachable("yield access base is not a yielded value");
   }
   case AccessRepresentation::Kind::BorrowMutateAccessor:
     // Conservatively reject for now.

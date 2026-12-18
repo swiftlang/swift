@@ -485,8 +485,7 @@ AccessRepresentation::AccessRepresentation(SILValue base, Kind kind) : value() {
     assert(isa<BeginAccessInst>(base));
     break;
   case Yield:
-    assert(isa<BeginApplyInst>(
-             cast<MultipleValueInstructionResult>(base)->getParent()));
+    assert(CoroutineApplySite::forYieldedValue(base));
     break;
   case BorrowMutateAccessor:
     assert(isa<ApplyInst>(base));
@@ -2194,19 +2193,14 @@ static bool
 visitApplyOperand(Operand *use, UniqueStorageUseVisitor &visitor,
                   bool (UniqueStorageUseVisitor::*visit)(Operand *)) {
   auto *user = use->getUser();
-  if (auto *bai = dyn_cast<BeginApplyInst>(user)) {
-    if (!(visitor.*visit)(use))
+  if (auto coroutine = CoroutineApplySite::isa(user)) {
+    if (!(visitor.*visit)(use)) {
       return false;
-    SmallVector<Operand *, 2> endApplyUses;
-    SmallVector<Operand *, 2> abortApplyUses;
-    bai->getCoroutineEndPoints(endApplyUses, abortApplyUses);
-    for (auto *endApplyUse : endApplyUses) {
-      if (!(visitor.*visit)(endApplyUse))
-        return false;
     }
-    for (auto *abortApplyUse : abortApplyUses) {
-      if (!(visitor.*visit)(abortApplyUse))
+    for (auto *endUse : coroutine.getEndApplyUses()) {
+      if (!(visitor.*visit)(endUse)) {
         return false;
+      }
     }
     return true;
   }
@@ -2352,6 +2346,7 @@ bool swift::memInstMustInitialize(Operand *memOper) {
     return cast<InitBorrowAddrInst>(memInst)->getDest() == address;
 
   case SILInstructionKind::BeginApplyInst:
+  case SILInstructionKind::TryBeginApplyInst:
   case SILInstructionKind::TryApplyInst:
   case SILInstructionKind::ApplyInst: {
     FullApplySite applySite(memInst);

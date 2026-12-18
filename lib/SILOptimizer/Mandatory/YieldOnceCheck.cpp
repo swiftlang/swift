@@ -501,9 +501,10 @@ class YieldOnceCheck : public SILFunctionTransform {
         return;
       }
 
-      // For try-apply instructions, report whether throwing or non-throwing
-      // case doesn't yield.
-      if (auto *tryApply = dyn_cast<TryApplyInst>(conflictingBranch)) {
+      // For try_apply and try_begin_apply instructions, report whether
+      // throwing or non-throwing case doesn't yield.
+      if (isa<TryApplyInst, TryBeginApplyInst>(conflictingBranch)) {
+        auto *tryApply = cast<TryApplyInstBase>(conflictingBranch);
         diagnose(astCtx, tryApply->getLoc().getSourceLoc(),
                  diag::try_branch_doesnt_yield,
                  /*does error case not yield?*/ tryApply->getErrorBB() ==

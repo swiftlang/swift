@@ -212,7 +212,10 @@ private func createEndCOWMutationIfNeeded(lifetimeDep: LifetimeDependence, _ con
       }
       scoped = beginAccess
     case let .yield(value):
-      let beginApply = value.definingInstruction as! BeginApplyInst
+      // TODO: Insert end_cow_mutation_addr for an inout yield of try_begin_apply.
+      guard let beginApply = value.definingInstruction as? BeginApplyInst else {
+        return
+      }
       if value == beginApply.token {
         return
       }
@@ -417,6 +420,10 @@ private struct ExtendableScope {
   var firstInstruction: Instruction {
     switch introducer {
     case let .scoped(scopedInst):
+      // A try_begin_apply's scope begins in its normal block.
+      if let tryBeginApply = scopedInst as? TryBeginApplyInst {
+        return tryBeginApply.normalBlock.instructions.first!
+      }
       return scopedInst
     case let .stackTemporary(initializingStore):
       return initializingStore
@@ -559,7 +566,7 @@ extension ScopeExtension {
       }
 
     case let .yield(yieldedValue):
-      let beginApply = yieldedValue.definingInstruction as! BeginApplyInst
+      let beginApply = yieldedValue.coroutineApplySite!
       gatherYieldExtension(beginApply)
       scopes.push(ExtendableScope(scope, beginInst: beginApply)!)
       return
@@ -610,7 +617,7 @@ extension ScopeExtension {
   /// Unlike LifetimeDependenceInsertion, this does not stop at an argument's "variable introducer" and does not stop at
   /// an addressable parameter. The purpose here is to extend any enclosing OSSA scopes as far as possible to achieve
   /// the longest possible owner lifetime, rather than to find the source-level lvalue for a call argument.
-  mutating func gatherYieldExtension(_ beginApply: BeginApplyInst) {
+  mutating func gatherYieldExtension(_ beginApply: any CoroutineApplySite) {
     // Create a separate ScopeExtension for each operand that the yielded value depends on.
     for operand in beginApply.parameterOperands {
       gatherExtensions(valueOrAddress: operand.value)
@@ -934,7 +941,7 @@ extension ExtendableScope {
   func canExtend(over range: inout InstructionRange, _ context: some Context) -> Bool {
     switch self.scope {
     case let .yield(yieldedValue):
-      return canExtend(beginApply: yieldedValue.definingInstruction as! BeginApplyInst, over: &range, context)
+      return canExtend(beginApply: yieldedValue.coroutineApplySite!, over: &range, context)
     case let .initialized(initializer):
       switch initializer {
       case .argument, .yield:
@@ -949,7 +956,8 @@ extension ExtendableScope {
     }
   }
 
-  func canExtend(beginApply: BeginApplyInst, over range: inout InstructionRange, _ context: some Context) -> Bool {
+  func canExtend(beginApply: any CoroutineApplySite, over range: inout InstructionRange, _ context: some Context)
+    -> Bool {
     let canEndAtBoundary = { (boundaryInst: Instruction) in
       switch beginApply.endReaches(block: boundaryInst.parentBlock, context) {
       case .abortReaches, .endReaches, .deadEndReaches:
@@ -998,7 +1006,7 @@ extension ExtendableScope {
     // Collect the original coroutine frame deallocations before createEndInstructions creates new ones.
     var originalFrameDeallocs = [Instruction]()
     if case let .yield(yieldedValue) = scope,
-       let allocation = (yieldedValue.definingInstruction as! BeginApplyInst).calleeAllocation {
+       let allocation = yieldedValue.coroutineApplySite!.calleeAllocation {
       originalFrameDeallocs = allocation.uses.map { $0.instruction }.filter { $0 is DeallocStackInst }
     }
 
@@ -1069,7 +1077,7 @@ extension ExtendableScope {
     case let .borrowed(beginBorrow):
       return SingleInlineArray(element: builder.createEndBorrow(of: beginBorrow.value))
     case let .yield(yieldedValue):
-      let beginApply = yieldedValue.definingInstruction as! BeginApplyInst
+      let beginApply = yieldedValue.coroutineApplySite!
       // createEnd() returns non-nil because beginApply.endReaches() was checked by canExtend()
       let endInst = beginApply.createEnd(builder, context)!
       var endInsts = SingleInlineArray(element: endInst)
@@ -1117,7 +1125,13 @@ extension ExtendableScope {
   }
 }
 
-private extension BeginApplyInst {
+private enum EndReaches {
+  case endReaches
+  case abortReaches
+  case deadEndReaches
+}
+
+private extension CoroutineApplySite {
   /// Create either an end_apply or abort_apply at the builder's insertion point.
   /// Return nil if it isn't possible.
   func createEnd(_ builder: Builder, _ context: some Context) -> Instruction? {
@@ -1130,16 +1144,10 @@ private extension BeginApplyInst {
     case .endReaches:
       return builder.createEndApply(beginApply: self)
     case .abortReaches:
-      return builder.createAbortApply(beginApply: self)
+      return builder.createAbortApply(beginApply: self as! BeginApplyInst)
     case .deadEndReaches:
       return builder.createEndBorrow(of: self.token)
     }
-  }
-
-  enum EndReaches {
-    case endReaches
-    case abortReaches
-    case deadEndReaches
   }
 
   /// Return the single kind of coroutine termination that reaches 'reachableBlock' or nil.
@@ -1155,7 +1163,7 @@ private extension BeginApplyInst {
         endingBlockMap[index].1.deinitialize()
       }
     }
-    for endInst in endInstructions {
+    for endInst in endApplyUses.users {
       let endKind: EndReaches
       switch endInst {
       case let endApply as EndApplyInst:
@@ -1188,7 +1196,7 @@ private extension BeginApplyInst {
           return .continueWalk
         }
       }
-      if block == self.parentBlock {
+      if block == self.suspendedBlock {
         // the insertion point is not dominated by the coroutine
         return .abortWalk
       }

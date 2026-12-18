@@ -1180,3 +1180,33 @@ bb0(%0 : $XandInt):
   %11 = tuple ()
   return %11 : $()
 }
+
+sil @throwing_inout_yield_coroutine : $@yield_once_2 @convention(thin) (@inout X) -> (@yields @inout X, @error any Error)
+
+// CHECK-LABEL: Address escape information for indirect_argument_escape_to_try_begin_apply_yield:
+// CHECK:       value:  %1 = alloc_stack $X
+// CHECK-NEXT:    ==>   try_begin_apply %{{[0-9]+}}(%1) : $@yield_once_2 @convention(thin) (@inout X) -> (@yields @inout X, @error any Error), normal bb1, error bb2
+// CHECK-NEXT:    ==>   %{{[0-9]+}} = apply %{{[0-9]+}}(%{{[0-9]+}}) : $@convention(thin) (@inout X) -> ()
+// CHECK:       End function indirect_argument_escape_to_try_begin_apply_yield
+sil @indirect_argument_escape_to_try_begin_apply_yield : $@convention(thin) (@guaranteed X) -> @error any Error {
+bb0(%0 : $X):
+  specify_test "address_escape_info"
+  %1 = alloc_stack $X
+  store %0 to %1 : $*X
+  fix_lifetime %1 : $*X
+  %3 = function_ref @throwing_inout_yield_coroutine : $@yield_once_2 @convention(thin) (@inout X) -> (@yields @inout X, @error any Error)
+  try_begin_apply %3(%1) : $@yield_once_2 @convention(thin) (@inout X) -> (@yields @inout X, @error any Error), normal bb1, error bb2
+
+bb1(%4 : $*X, %5 : $Builtin.SILToken, %6 : $*Builtin.SILToken):
+  %7 = function_ref @inout_class_argument : $@convention(thin) (@inout X) -> ()
+  %8 = apply %7(%4) : $@convention(thin) (@inout X) -> ()
+  end_apply %5 as $()
+  dealloc_stack %6 : $*Builtin.SILToken
+  dealloc_stack %1 : $*X
+  %r = tuple ()
+  return %r : $()
+
+bb2(%9 : $any Error):
+  dealloc_stack %1 : $*X
+  throw %9 : $any Error
+}

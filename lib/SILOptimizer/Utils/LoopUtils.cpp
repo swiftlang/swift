@@ -284,6 +284,28 @@ bool swift::canDuplicateRegionInstruction(
     return false;
   }
 
+  // The entire coroutine execution must be within the region.
+  // Note that we don't have to worry about the reverse --- a region which
+  // contains an end_apply or abort_apply of an external begin_apply ---
+  // because that wouldn't be structurally valid in the first place.
+  if (auto BAI = dyn_cast<BeginApplyInst>(I)) {
+    for (auto *Use : BAI->getEndApplyUses()) {
+      auto *User = Use->getUser();
+      assert(isa<EndApplyInst>(User) || isa<AbortApplyInst>(User) ||
+             isa<EndBorrowInst>(User));
+      if (!isInRegion(User))
+        return false;
+    }
+    // The callee allocation is checked below.
+    if (!BAI->isCalleeAllocated()) {
+      return true;
+    }
+  }
+  // TODO: Duplicate try_begin_apply.
+  if (isa<TryBeginApplyInst>(I)) {
+    return false;
+  }
+
   // The deallocation of a stack allocation must be in the region, otherwise the
   // deallocation will be fed by a phi node of two allocations.
   if (auto allocation = I->getStackAllocation()) {
@@ -349,21 +371,6 @@ bool swift::canDuplicateRegionInstruction(
     }
     return true;
   }
-  // The entire coroutine execution must be within the region.
-  // Note that we don't have to worry about the reverse --- a region which
-  // contains an end_apply or abort_apply of an external begin_apply ---
-  // because that wouldn't be structurally valid in the first place.
-  if (auto BAI = dyn_cast<BeginApplyInst>(I)) {
-    for (auto *Use : BAI->getEndApplyUses()) {
-      auto *User = Use->getUser();
-      assert(isa<EndApplyInst>(User) || isa<AbortApplyInst>(User) ||
-             isa<EndBorrowInst>(User));
-      if (!isInRegion(User))
-        return false;
-    }
-    return true;
-  }
-
   if (auto *bi = dyn_cast<BuiltinInst>(I)) {
     if (bi->getBuiltinInfo().ID == BuiltinValueKind::Once)
       return false;

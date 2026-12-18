@@ -188,3 +188,24 @@ bb0(%0 : @noImplicitCopy @guaranteed $NEHolder):
   %16 = tuple ()
   return %16
 }
+
+// A dependence on a try_begin_apply token is limited to the coroutine scope.
+//
+// CHECK-LABEL: sil [ossa] @mark_dependence_on_try_begin_apply_token :
+// CHECK:       bb1({{%[0-9]+}} : $Builtin.Int64, [[TOKEN:%[0-9]+]] : @guaranteed $Builtin.SILToken, {{%[0-9]+}} : $*Builtin.SILToken):
+// CHECK-NEXT:    {{%[0-9]+}} = mark_dependence %0 on [[TOKEN]]
+// CHECK-LABEL: } // end sil function 'mark_dependence_on_try_begin_apply_token'
+sil [ossa] @mark_dependence_on_try_begin_apply_token : $@convention(thin) (@inout Builtin.Int64) -> (Builtin.Int64, @error any Error) {
+bb0(%0 : $*Builtin.Int64):
+  try_begin_apply undef() : $@yield_once_2 @convention(thin) () -> (@yields Builtin.Int64, @error any Error), normal bb1, error bb2
+
+bb1(%yield : $Builtin.Int64, %token : @guaranteed $Builtin.SILToken, %alloc : $*Builtin.SILToken):
+  %md = mark_dependence %0 on %token
+  %value = load [trivial] %md
+  end_apply %token as $()
+  dealloc_stack %alloc
+  return %value
+
+bb2(%error : @owned $any Error):
+  throw %error
+}

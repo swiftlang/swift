@@ -587,3 +587,24 @@ bb0(%0 : $*Builtin.Int64):
   %t = tuple ()
   return %t : $()
 }
+
+sil @takesNoEscapeClosureThrowingCoroutine : $@yield_once_2 @convention(thin) (@owned @callee_owned () -> ()) -> (@yields Int, @error any Error)
+
+// CHECK-LABEL: @partialApplyPassedOffToTryBeginApply
+// CHECK-NEXT: ([modify], [])
+sil private [ossa] @partialApplyPassedOffToTryBeginApply : $@convention(thin) (@inout_aliasable Int, Int) -> @error any Error {
+bb0(%0 : $*Int, %1: $Int):
+  %2 = function_ref @assignsToCapture : $@convention(thin) (@inout_aliasable Int, Int) -> ()
+  %3 = partial_apply %2(%0, %1) : $@convention(thin) (@inout_aliasable Int, Int) -> ()
+  %4 = function_ref @takesNoEscapeClosureThrowingCoroutine : $@yield_once_2 @convention(thin) (@owned @callee_owned () -> ()) -> (@yields Int, @error any Error)
+  try_begin_apply %4(%3) : $@yield_once_2 @convention(thin) (@owned @callee_owned () -> ()) -> (@yields Int, @error any Error), normal bb1, error bb2
+
+bb1(%5 : $Int, %6 : @guaranteed $Builtin.SILToken, %7 : $*Builtin.SILToken):
+  end_apply %6 as $()
+  dealloc_stack %7 : $*Builtin.SILToken
+  %8 = tuple ()
+  return %8 : $()
+
+bb2(%9 : @owned $any Error):
+  throw %9 : $any Error
+}

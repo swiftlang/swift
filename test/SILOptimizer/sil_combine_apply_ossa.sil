@@ -2101,3 +2101,27 @@ bb0(%0 : @guaranteed $Klass):
   %8 = tuple ()
   return %8 : $()
 }
+
+sil @throwing_yield1 : $@yield_once_2 @convention(thin) (Float) -> (@yields Float, @error any Error)
+
+// CHECK-LABEL: sil [ossa] @try_coro_apply_of_partial_apply :
+// CHECK:         [[REF:%[0-9]+]] = function_ref @throwing_yield1 : $@yield_once_2 @convention(thin) (Float) -> (@yields Float, @error any Error)
+// CHECK-NEXT:    try_begin_apply [[REF]](%0) : $@yield_once_2 @convention(thin) (Float) -> (@yields Float, @error any Error), normal bb1, error bb2
+// CHECK-LABEL: } // end sil function 'try_coro_apply_of_partial_apply'
+sil [ossa] @try_coro_apply_of_partial_apply : $@convention(thin) (Float) -> @error any Error {
+bb0(%0 : $Float):
+  %coro = function_ref @throwing_yield1 : $@yield_once_2 @convention(thin) (Float) -> (@yields Float, @error any Error)
+  %pa = partial_apply [callee_guaranteed] %coro(%0) : $@yield_once_2 @convention(thin) (Float) -> (@yields Float, @error any Error)
+  try_begin_apply %pa() : $@yield_once_2 @callee_guaranteed () -> (@yields Float, @error any Error), normal bb1, error bb2
+
+bb1(%float : $Float, %token : @guaranteed $Builtin.SILToken, %alloc : $*Builtin.SILToken):
+  end_apply %token as $()
+  dealloc_stack %alloc : $*Builtin.SILToken
+  destroy_value %pa : $@yield_once_2 @callee_guaranteed () -> (@yields Float, @error any Error)
+  %r = tuple ()
+  return %r : $()
+
+bb2(%error : @owned $any Error):
+  destroy_value %pa : $@yield_once_2 @callee_guaranteed () -> (@yields Float, @error any Error)
+  throw %error : $any Error
+}

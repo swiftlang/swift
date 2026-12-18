@@ -701,7 +701,7 @@ extension InteriorUseWalker: AddressUseVisitor {
 
   mutating func appliedAddressUse(of operand: Operand, by apply: FullApplySite)
     -> WalkResult {
-    if apply is BeginApplyInst {
+    if apply is any CoroutineApplySite {
       return scopedAddressUse(of: operand)
     }
     return leafAddressUse(of: operand)
@@ -714,7 +714,7 @@ extension InteriorUseWalker: AddressUseVisitor {
         return .abortWalk
       }
       return ba.scopeEndingOperands.walk { useVisitor($0) }
-    case let ba as BeginApplyInst:
+    case let ba as any CoroutineApplySite:
       if handleInner(borrowed: ba.token) == .abortWalk {
         return .abortWalk
       }

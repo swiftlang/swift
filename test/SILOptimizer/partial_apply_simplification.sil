@@ -1,5 +1,6 @@
 // RUN: %target-sil-opt -sil-print-types -enable-sil-verify-all %s -partial-apply-simplification | %FileCheck %s
 
+import Builtin
 import Swift
 
 // CHECK-LABEL: sil private @closure_common_uses
@@ -210,3 +211,52 @@ entry(%x : $Int, %y : $*Int):
   return %r : $Int
 }
 
+
+// CHECK-LABEL: sil private @throwing_coroutine_convention_change
+// CHECK-SAME:    : $@yield_once_2 @convention(method) (Int, @in_guaranteed Int) -> (@yields Int, @error any Error) {
+sil private @throwing_coroutine_convention_change : $@yield_once_2 @convention(thin) (Int, @in_guaranteed Int) -> (@yields Int, @error any Error) {
+entry(%x : $Int, %y : $*Int):
+  yield %x : $Int, resume bb1, unwind bb2
+
+bb1:
+  %r = tuple ()
+  return %r : $()
+
+bb2:
+  unwind
+}
+
+sil @throwing_coroutine_consumer : $@convention(thin) (@noescape @callee_guaranteed @yield_once_2 (Int) -> (@yields Int, @error any Error)) -> ()
+
+sil @throwing_coroutine_convention_change_user : $@convention(thin) (@in_guaranteed Int) -> () {
+entry(%y : $*Int):
+  %f = function_ref @throwing_coroutine_convention_change : $@yield_once_2 @convention(thin) (Int, @in_guaranteed Int) -> (@yields Int, @error any Error)
+  %c = partial_apply [callee_guaranteed] [on_stack] %f(%y) : $@yield_once_2 @convention(thin) (Int, @in_guaranteed Int) -> (@yields Int, @error any Error)
+  %g = function_ref @throwing_coroutine_consumer : $@convention(thin) (@noescape @callee_guaranteed @yield_once_2 (Int) -> (@yields Int, @error any Error)) -> ()
+  %r = apply %g(%c) : $@convention(thin) (@noescape @callee_guaranteed @yield_once_2 (Int) -> (@yields Int, @error any Error)) -> ()
+  dealloc_stack %c : $@noescape @callee_guaranteed @yield_once_2 (Int) -> (@yields Int, @error any Error)
+  return %r : $()
+}
+
+// A try_begin_apply of the callee follows the convention change.
+//
+// CHECK-LABEL: sil @throwing_coroutine_convention_change_try_begin_apply
+// CHECK:       bb0([[X:%.*]] : $Int, [[Y:%.*]] : $*Int):
+// CHECK-NEXT:    // function_ref throwing_coroutine_convention_change
+// CHECK-NEXT:    [[F:%.*]] = function_ref @throwing_coroutine_convention_change : $@yield_once_2 @convention(method) (Int, @in_guaranteed Int) -> (@yields Int, @error any Error)
+// CHECK-NEXT:    try_begin_apply [[F]]([[X]], [[Y]]) : $@yield_once_2 @convention(method) (Int, @in_guaranteed Int) -> (@yields Int, @error any Error), normal bb1, error bb2
+// CHECK-LABEL: } // end sil function 'throwing_coroutine_convention_change_try_begin_apply'
+sil @throwing_coroutine_convention_change_try_begin_apply : $@convention(thin) (Int, @in_guaranteed Int) -> @error any Error {
+entry(%x : $Int, %y : $*Int):
+  %f = function_ref @throwing_coroutine_convention_change : $@yield_once_2 @convention(thin) (Int, @in_guaranteed Int) -> (@yields Int, @error any Error)
+  try_begin_apply %f(%x, %y) : $@yield_once_2 @convention(thin) (Int, @in_guaranteed Int) -> (@yields Int, @error any Error), normal bb1, error bb2
+
+bb1(%v : $Int, %token : $Builtin.SILToken, %alloc : $*Builtin.SILToken):
+  end_apply %token as $()
+  dealloc_stack %alloc : $*Builtin.SILToken
+  %r = tuple ()
+  return %r : $()
+
+bb2(%e : $any Error):
+  throw %e : $any Error
+}

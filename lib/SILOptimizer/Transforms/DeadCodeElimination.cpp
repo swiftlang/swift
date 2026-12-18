@@ -440,6 +440,9 @@ void DCE::markTerminatorArgsLive(SILBasicBlock *Pred,
     assert(ArgIndex == 0 && "Expect a single argument!");
     break;
   }
+
+  case TermKind::TryBeginApplyInst:
+    break;
   }
 }
 
@@ -515,6 +518,7 @@ void DCE::propagateLiveness(SILInstruction *I) {
   case TermKind::CheckedCastBranchInst:
   case TermKind::CheckedCastAddrBranchInst:
   case TermKind::TryApplyInst:
+  case TermKind::TryBeginApplyInst:
   case TermKind::SwitchValueInst:
   case TermKind::YieldInst:
     for (auto &O : I->getAllOperands())

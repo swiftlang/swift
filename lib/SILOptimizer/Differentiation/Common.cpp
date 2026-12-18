@@ -126,8 +126,9 @@ void forEachApplyDirectResult(
       resultCallback(directResult);
     break;
   }
-  case FullApplySiteKind::TryApplyInst: {
-    auto *tai = cast<TryApplyInst>(applySite.getInstruction());
+  case FullApplySiteKind::TryApplyInst:
+  case FullApplySiteKind::TryBeginApplyInst: {
+    auto *tai = cast<TryApplyInstBase>(applySite.getInstruction());
     for (auto *succBB : tai->getSuccessorBlocks())
       for (auto *arg : succBB->getArguments())
         resultCallback(arg);
