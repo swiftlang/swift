@@ -748,9 +748,11 @@ struct SwiftifyInfoFunctionPrinter : public SwiftifyInfoPrinter {
     out << ".reference(pointer: .return)";
     refAvailabilityDecl = "Ref";
     // The macro needs to see the pointer type behind typedefs like
-    // `using reference = value_type &`.
-    if (swiftReturnType.getPointer() != swiftReturnType->getDesugaredType())
-      registerTypeMapping(swiftReturnType);
+    // `using reference = value_type &`. It looks through the Optional of a
+    // nullable pointer itself, since the Optional may be spelled `T!`.
+    Type pointerType = swiftReturnType->lookThroughSingleOptionalType();
+    if (pointerType.getPointer() != pointerType->getDesugaredType())
+      registerTypeMapping(pointerType);
   }
 
   // Makes printRefAvailability pass refAvailability, which makes the macro
@@ -1098,19 +1100,22 @@ static bool swiftifyImpl(ClangImporter::Implementation &Self,
     else
       ABORT("Unexpected AbstractFunctionDecl subclass.");
 
-    // A C++ lvalue reference imported as Unsafe[Mutable]Pointer<T> can be
-    // wrapped in Ref<[Mutable]Cell<T>> if it has lifetime info. Functions
-    // returning a reference that are imported as initializers return a copy,
-    // so only plain functions qualify.
+    // A C++ lvalue reference or a __single pointer imported as
+    // Unsafe[Mutable]Pointer<T> can be wrapped in Ref<[Mutable]Cell<T>> if it
+    // has lifetime info. A nullable pointer is wrapped in an Optional.
+    // Functions returning a reference that are imported as initializers return
+    // a copy, so only plain functions qualify.
+    const auto *ClangFunc = dyn_cast<clang::FunctionDecl>(ClangDecl);
     bool returnIsReference = false;
-    if (isa<FuncDecl>(MappedDecl) && clangReturnTy->isLValueReferenceType()) {
+    if (isa<FuncDecl>(MappedDecl) && (clangReturnTy->isLValueReferenceType() ||
+                                      isSinglePointerType(clangReturnTy))) {
       if (!Self.SwiftContext.LangOpts.hasFeature(Feature::Cells))
         DLOG("Reference return value needs the Cells feature\n");
       else if (ConcretePointeeType(swiftReturnTy).isNull())
-        DLOG("Reference return value not imported as a pointer\n");
+        DLOG("Reference return value not imported as a typed pointer\n");
       else if (isNonEscapable(clangReturnTy->getPointeeType()))
         DLOG("Reference to ~Escapable type cannot be stored in a Cell\n");
-      else if (cast<clang::FunctionDecl>(ClangDecl)->isOverloadedOperator())
+      else if (ClangFunc && ClangFunc->isOverloadedOperator())
         // The operator functions are hidden behind subscripts and operators.
         DLOG("Reference returned by an overloaded operator\n");
       else if (!printer.hasReferenceSupport())
@@ -1118,7 +1123,8 @@ static bool swiftifyImpl(ClangImporter::Implementation &Self,
       else
         returnIsReference = true;
       // Clang rejects nullability on references, and API notes cannot add it.
-      ASSERT(!returnIsReference || !swiftReturnTy->getOptionalObjectType());
+      ASSERT(!returnIsReference || clangReturnTy->isPointerType() ||
+             !swiftReturnTy->getOptionalObjectType());
     }
     bool returnValueCanBeNonEscapable =
         returnValueIsNonEscapable || returnHasBoundsInfo || returnIsReference;
@@ -1159,7 +1165,6 @@ static bool swiftifyImpl(ClangImporter::Implementation &Self,
     // foreign reference type instance does. C++ can still mutate the storage
     // through an alias, so the return value must also be wrapped in cells.
     const bool returnIsInCells = returnIsCellSpan || returnIsReference;
-    const auto *ClangFunc = dyn_cast<clang::FunctionDecl>(ClangDecl);
     const bool honorStableView =
         returnIsInCells && ClangFunc && getStableViewAttr(ClangFunc);
     auto isUnstableClassDependence = [&](const ParamDecl *fromParam,

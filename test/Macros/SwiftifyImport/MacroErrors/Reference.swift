@@ -14,9 +14,15 @@ func onParam(_ a: UnsafeMutablePointer<CInt>) -> UnsafeMutablePointer<CInt> {
   a
 }
 
-// expected-error@+1{{expected non-optional Unsafe[Mutable]Pointer<T> type for reference, got 'UnsafeMutablePointer<CInt>?'}}
+// expected-error@+1{{expected Unsafe[Mutable]Pointer<T> type for reference, got 'UnsafeMutablePointer<CInt>??'}}
 @_SwiftifyImport(.reference(pointer: .return), .lifetimeDependence(dependsOn: .param(1), pointer: .return, type: .borrow))
-func optionalReturn(_ a: inout CInt) -> UnsafeMutablePointer<CInt>? {
+func doublyOptionalReturn(_ a: inout CInt) -> UnsafeMutablePointer<CInt>?? {
+  nil
+}
+
+// expected-error@+1{{expected Unsafe[Mutable]Pointer<T> type for reference, got 'UnsafeMutableRawPointer?'}}
+@_SwiftifyImport(.reference(pointer: .return), .lifetimeDependence(dependsOn: .param(1), pointer: .return, type: .borrow))
+func rawReturn(_ a: inout CInt) -> UnsafeMutableRawPointer? {
   nil
 }
 

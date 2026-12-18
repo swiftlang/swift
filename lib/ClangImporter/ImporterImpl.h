@@ -3229,8 +3229,9 @@ enum class RedundantStableView : unsigned {
 };
 
 /// Why SWIFT_STABLE_VIEW on \p decl has no effect: it only affects functions
-/// returning a std::span, a __counted_by pointer or a reference that depends on
-/// a foreign reference type through 'lifetimebound' on 'this' or a parameter.
+/// returning a std::span, a __counted_by pointer, a reference or a __single
+/// pointer that depends on a foreign reference type through 'lifetimebound' on
+/// 'this' or a parameter.
 /// Returns nothing if the annotation is absent or has an effect, and for a
 /// declaration the importer synthesized. In a template instantiation, a result
 /// or source type that depends on a template parameter is not reported, since
@@ -3252,6 +3253,16 @@ inline clang::QualType desugarIfBoundsAttributed(clang::QualType type) {
         break;
     }
   return type;
+}
+
+/// Whether \p type is a `__single` pointer, i.e. one that is either null or
+/// points to a single element. `__terminated_by` and `__counted_by` pointers
+/// are not considered single, even though they may also be spelled `__single`.
+/// The attribute is sugar in attribute-only mode, so it is lost when a
+/// template argument is canonicalized, e.g. in `T *` with `T = int *__single`.
+inline bool isSinglePointerType(clang::QualType type) {
+  return type->isSinglePointerType() && !type->isValueTerminatedType() &&
+         !type->isBoundsAttributedType();
 }
 
 /// Option set enums are sometimes imported as typedefs which assign a name to

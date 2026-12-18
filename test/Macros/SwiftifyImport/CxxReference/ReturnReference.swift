@@ -46,6 +46,22 @@ public struct S {
   public borrowing func cget() -> UnsafePointer<CInt> {
     unsafe UnsafePointer(bitPattern: 8)!
   }
+
+  @_SwiftifyImport(.lifetimeDependence(dependsOn: .self, pointer: .return, type: .borrow), .reference(pointer: .return))
+  public mutating func getOrNull() -> UnsafeMutablePointer<CInt>? {
+    nil
+  }
+}
+
+// Nullable __single pointers return an Optional Ref.
+@_SwiftifyImport(.lifetimeDependence(dependsOn: .param(1), pointer: .return, type: .borrow), .reference(pointer: .return))
+public func optionalRef(_ a: inout CInt) -> UnsafeMutablePointer<CInt>? {
+  nil
+}
+
+@_SwiftifyImport(.lifetimeDependence(dependsOn: .param(1), pointer: .return, type: .borrow), .reference(pointer: .return))
+public func iuoRef(_ a: borrowing CInt) -> UnsafePointer<CInt>! {
+  nil
 }
 
 public func use(_ s: inout S, _ x: inout CInt, _ y: inout CInt) {
@@ -53,6 +69,8 @@ public func use(_ s: inout S, _ x: inout CInt, _ y: inout CInt) {
   r.value.value = 1
   let c: Ref<Cell<CInt>> = s.cget()
   _ = c.value.value
+  let o: Ref<Cell<CInt>>? = iuoRef(y)
+  _ = o?.value.value
 }
 
 //--- expansions.expected
@@ -110,5 +128,39 @@ public func spanAndRef(_ p: Span<CInt>, _ a: inout CInt) -> Swift::Ref<Swift::Mu
   @_alwaysEmitIntoClient @inline(always) @_addressableSelf @_lifetime(borrow self) @_disfavoredOverload
   public borrowing func cget() -> Swift::Ref<Swift::Cell<CInt>> {
     return unsafe _swiftifyOverrideLifetime(Swift::Ref(unsafeAddress: UnsafeRawPointer(unsafe cget()).assumingMemoryBound(to: Swift::Cell<CInt>.self), borrowing: ()), copying: ())
+}
+------------------------------
+@__swiftmacro_4test1SV9getOrNull15_SwiftifyImportfMp_.swift
+------------------------------
+/// This is an auto-generated wrapper for safer interop
+  @_alwaysEmitIntoClient @inline(always) @_lifetime(&self) @_disfavoredOverload
+  public mutating func getOrNull() -> Swift::Ref<Swift::MutableCell<CInt>>? {
+    guard let _resultValue = (unsafe getOrNull()) else {
+      return nil
+    }
+    return unsafe _swiftifyOverrideLifetime(Swift::Ref(unsafeAddress: UnsafeRawPointer(_resultValue).assumingMemoryBound(to: Swift::MutableCell<CInt>.self), borrowing: ()), copying: ())
+}
+------------------------------
+@__swiftmacro_4test11optionalRef15_SwiftifyImportfMp_.swift
+------------------------------
+// Nullable __single pointers return an Optional Ref.
+/// This is an auto-generated wrapper for safer interop
+@_alwaysEmitIntoClient @inline(always) @_lifetime(&a) @_disfavoredOverload
+public func optionalRef(_ a: inout CInt) -> Swift::Ref<Swift::MutableCell<CInt>>? {
+    guard let _resultValue = (unsafe optionalRef(&a)) else {
+      return nil
+    }
+    return unsafe _swiftifyOverrideLifetime(Swift::Ref(unsafeAddress: UnsafeRawPointer(_resultValue).assumingMemoryBound(to: Swift::MutableCell<CInt>.self), borrowing: ()), copying: ())
+}
+------------------------------
+@__swiftmacro_4test6iuoRef15_SwiftifyImportfMp_.swift
+------------------------------
+/// This is an auto-generated wrapper for safer interop
+@_alwaysEmitIntoClient @inline(always) @_lifetime(borrow a) @_disfavoredOverload
+public func iuoRef(_ a: borrowing @_addressable CInt) -> Swift::Ref<Swift::Cell<CInt>>? {
+    guard let _resultValue = (unsafe iuoRef(a)) else {
+      return nil
+    }
+    return unsafe _swiftifyOverrideLifetime(Swift::Ref(unsafeAddress: UnsafeRawPointer(_resultValue).assumingMemoryBound(to: Swift::Cell<CInt>.self), borrowing: ()), copying: ())
 }
 ------------------------------

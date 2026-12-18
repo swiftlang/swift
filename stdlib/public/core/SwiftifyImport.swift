@@ -55,12 +55,13 @@ public enum _SwiftifyInfo {
     /// Can express lifetime dependencies between inputs and outputs of a function.
     /// 'dependsOn' is the input on which the output 'pointer' depends.
     case lifetimeDependence(dependsOn: _SwiftifyExpr, pointer: _SwiftifyExpr, type: _DependenceType)
-    /// Corresponds to a C++ lvalue reference type, imported as `Unsafe[Mutable]Pointer<T>`.
-    /// The pointer is known to be non-null and to point to a single element. Combined with a
-    /// `lifetimeDependence` on the same value, the wrapper exposes it as
-    /// `Ref<MutableCell<T>>` (or `Ref<Cell<T>>` for `const` references).
+    /// Corresponds to a C++ lvalue reference type or a C `__single` pointer, imported as
+    /// `Unsafe[Mutable]Pointer<T>[?]`. The pointer is known to point to a single element, or, if it
+    /// is nullable, to be null. Combined with a `lifetimeDependence` on the same value, the wrapper
+    /// exposes it as `Ref<MutableCell<T>>` (or `Ref<Cell<T>>` for `const` pointees), which is
+    /// Optional if the pointer is.
     /// Currently only supported for `.return`.
-    /// Parameter pointer: the value with reference type.
+    /// Parameter pointer: the value with reference or pointer type.
     case reference(pointer: _SwiftifyExpr)
 }
 

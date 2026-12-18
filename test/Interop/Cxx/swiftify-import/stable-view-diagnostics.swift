@@ -72,14 +72,20 @@ struct SWIFT_IMMORTAL_REFERENCE RefCounted {
 
   IntSpan view() [[clang::lifetimebound]] SWIFT_STABLE_VIEW { return IntSpan(data, 4); }
   int &ref() [[clang::lifetimebound]] SWIFT_STABLE_VIEW { return data[0]; }
+  int *__attribute__((__single__)) single() [[clang::lifetimebound]] SWIFT_STABLE_VIEW { return data; }
 
   // The annotation on the out-of-line definition applies to this declaration.
   IntSpan defined() [[clang::lifetimebound]];
 
-  // expected-warning@+1{{SWIFT_STABLE_VIEW has no effect on 'sized'; it does not return a std::span, a __counted_by pointer or a reference}}
+  // expected-warning@+1{{SWIFT_STABLE_VIEW has no effect on 'sized'; it does not return a std::span, a __counted_by pointer, a reference or a __single pointer}}
   void *__attribute__((__sized_by__(4))) sized() [[clang::lifetimebound]] SWIFT_STABLE_VIEW { return data; }
-  // expected-warning@+1{{SWIFT_STABLE_VIEW has no effect on 'pointer'; it does not return a std::span, a __counted_by pointer or a reference}}
+  // expected-warning@+1{{SWIFT_STABLE_VIEW has no effect on 'pointer'; it does not return a std::span, a __counted_by pointer, a reference or a __single pointer}}
   int *pointer() [[clang::lifetimebound]] SWIFT_STABLE_VIEW { return data; }
+  // A __single pointer that is not imported as an Unsafe[Mutable]Pointer<T> is not wrapped.
+  // expected-warning@+1{{SWIFT_STABLE_VIEW has no effect on 'voidSingle'; it does not return a std::span, a __counted_by pointer, a reference or a __single pointer}}
+  void *__attribute__((__single__)) voidSingle() [[clang::lifetimebound]] SWIFT_STABLE_VIEW { return data; }
+  // expected-warning@+1{{SWIFT_STABLE_VIEW has no effect on 'selfSingle'; it does not return a std::span, a __counted_by pointer, a reference or a __single pointer}}
+  RefCounted *__attribute__((__single__)) selfSingle() [[clang::lifetimebound]] SWIFT_STABLE_VIEW { return this; }
   // expected-warning@+1{{SWIFT_STABLE_VIEW has no effect on 'operator[]'; it is an overloaded operator}}
   int &operator[](int i) [[clang::lifetimebound]] SWIFT_STABLE_VIEW { return data[i]; }
 };
@@ -109,6 +115,8 @@ struct Value {
   // expected-warning@+1{{SWIFT_STABLE_VIEW has no effect on 'Value'; it is a constructor}}
   Value(RefCounted *r [[clang::lifetimebound]]) SWIFT_STABLE_VIEW {}
   Value() {}
+  // expected-warning@+1{{SWIFT_STABLE_VIEW has no effect on 'operator()'; it is an overloaded operator}}
+  int *__attribute__((__single__)) operator()() [[clang::lifetimebound]] SWIFT_STABLE_VIEW { return data; }
 };
 
 // Each source needs to be stable.
@@ -154,6 +162,8 @@ func unwrapped(_ r: RefCounted, _ m: Misplaced, _ b: inout RefBox, _ vb: inout V
   _ = unsafe vb.viewOfValue(nil)
   let _: UnsafeMutableRawPointer! = unsafe r.sized()
   let _: UnsafeMutablePointer<CInt>! = unsafe r.pointer()
+  let _: UnsafeMutableRawPointer! = unsafe r.voidSingle()
+  let _: RefCounted! = r.selfSingle()
   _ = r[0]
   let _: IntSpan = unsafe viewOfPtrRef(&p)
   let _: IntSpan = unsafe noLifetimebound(r)
@@ -193,5 +203,7 @@ func test(_ r: RefCounted, _ v: inout Value, _ b: inout RefBox, _ vb: inout Valu
 @available(SwiftStdlib 6.2, *)
 func ref(_ r: RefCounted, _ v: inout Value) {
   let _: Ref<MutableCell<CInt>> = r.ref()
+  let _: Ref<MutableCell<CInt>>? = r.single()
   let _: Ref<MutableCell<CInt>> = mixed(r, &v)
+  let _: UnsafeMutablePointer<CInt>! = unsafe v()
 }
