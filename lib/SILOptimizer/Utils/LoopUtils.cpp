@@ -235,6 +235,9 @@ class AllAddressUsersInRegion
   llvm::function_ref<bool(SILInstruction *)> isInRegion;
 
 public:
+  /// The addresses derived from the walked address, whose uses are followed.
+  SmallVector<SingleValueInstruction *, 8> derivedAddresses;
+
   AllAddressUsersInRegion(llvm::function_ref<bool(SILInstruction *)> isInRegion)
       : isInRegion(isInRegion) {}
 
@@ -242,6 +245,7 @@ public:
 
   /// Also visit users of projections, which are otherwise only followed.
   TransitiveUseVisitation visitTransitiveUseAsEndPointUse(Operand *use) {
+    derivedAddresses.push_back(cast<SingleValueInstruction>(use->getUser()));
     return TransitiveUseVisitation::BothUserAndUses;
   }
 
@@ -253,7 +257,8 @@ public:
 
 bool swift::canDuplicateRegionInstruction(
     SILInstruction *I, DeadEndBlocks *deb,
-    llvm::function_ref<bool(SILInstruction *)> isInRegion) {
+    llvm::function_ref<bool(SILInstruction *)> isInRegion,
+    llvm::SmallPtrSetImpl<ValueBase *> *DerivedStackAddresses) {
   SinkAddressProjections sinkProj;
   for (auto res : I->getResults()) {
     // If a guaranteed value is used in a dead-end exit block and the enclosing value
@@ -277,10 +282,21 @@ bool swift::canDuplicateRegionInstruction(
     // Uses of a stack allocation inside the region are duplicated alongside it.
     // This includes uses of its projections, which would otherwise be sunk into
     // blocks outside the region.
-    if (I->isAllocatingStack() &&
-        AllAddressUsersInRegion(isInRegion).check(res)) {
-      continue;
+    if (I->isAllocatingStack()) {
+      AllAddressUsersInRegion walker(isInRegion);
+      if (walker.check(res)) {
+        if (DerivedStackAddresses)
+          DerivedStackAddresses->insert(walker.derivedAddresses.begin(),
+                                        walker.derivedAddresses.end());
+        continue;
+      }
+      return false;
     }
+    // If this address is derived from a stack allocation with all derived
+    // addresses in the region, that includes this address and all its derived
+    // addresses, so it can be duplicated.
+    if (DerivedStackAddresses && DerivedStackAddresses->contains(res))
+      continue;
     return false;
   }
 
