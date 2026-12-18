@@ -1111,11 +1111,22 @@ struct Baz {
 }
 sil @foo_method : $@convention(method) (@guaranteed Foo) -> MyInt
 
-// We completely eliminate the alloc_stack here since the alloc_stack are not
-// viewed as user code by dead allocation elimination.
+// The loads are promoted. The alloc_stacks and their stores are kept by dead
+// object elimination, as their debug_values describe the variables.
 //
 // CHECK: sil [ossa] @promote_loads_despite_debug_uses : $@convention(thin) (MyInt, @guaranteed Foo, @guaranteed Baz) -> MyInt {
-// CHECK-NOT: alloc_stack
+// CHECK:      [[PLD_X:%[0-9]+]] = alloc_stack $MyInt
+// CHECK-NEXT: store %0 to [trivial] [[PLD_X]] : $*MyInt
+// CHECK-NEXT: [[PLD_Y:%[0-9]+]] = alloc_stack $Foo
+// CHECK-NEXT: [[PLD_FOO:%[0-9]+]] = copy_value %1 : $Foo
+// CHECK:      store [[PLD_FOO]] to [init] [[PLD_Y]] : $*Foo
+// CHECK-NEXT: [[PLD_Z:%[0-9]+]] = alloc_stack $Baz
+// CHECK-NEXT: [[PLD_BAZ:%[0-9]+]] = copy_value %2 : $Baz
+// CHECK:      store [[PLD_BAZ]] to [init] [[PLD_Z]] : $*Baz
+// CHECK-NEXT: debug_value [[PLD_X]] : $*MyInt, var, name "x", argno 1, expr op_deref
+// CHECK-NEXT: debug_value [[PLD_Y]] : $*Foo, var, name "y", argno 2, expr op_deref
+// CHECK-NEXT: debug_value [[PLD_Z]] : $*Baz, var, name "z", argno 3, expr op_deref
+// CHECK-NOT:  load
 // CHECK: } // end sil function 'promote_loads_despite_debug_uses'
 sil [ossa] @promote_loads_despite_debug_uses : $@convention(thin) (MyInt, @guaranteed Foo, @guaranteed Baz) -> MyInt {
 bb0(%0 : $MyInt, %1 : @guaranteed $Foo, %2 : @guaranteed $Baz):
