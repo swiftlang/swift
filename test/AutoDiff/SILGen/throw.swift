@@ -43,7 +43,6 @@ func catching(input: Float) -> Float {
 // CHECK-LABEL: sil {{.*}} @$s5throw8catching5inputS2f_tFTJpSpSr
 // CHECK: bb0(%[[SEED:.*]] : $Float, %{{.*}} : $_AD__{{.*}}):
 // CHECK:   %[[ZERO:.*]] = float_literal $Builtin.FPIEEE32, 0x0
-// CHECK:   %[[ZERO_ADJ:.*]] = struct $Float (%[[ZERO]] : $Builtin.FPIEEE32)
 // CHECK:   %[[OPT_PULLBACK:.*]] = tuple_extract %{{.*}} : $(_: Optional<@callee_guaranteed (Float) -> Float>), 0
 // The phi of the merge block is "unwrapped": it passes the Optional instead of the 1-element tuple.
 // CHECK:   br [[BB_UNWRAP:bb[0-9]+]](%[[OPT_PULLBACK]] : $Optional<@callee_guaranteed (Float) -> Float>)
@@ -54,8 +53,11 @@ func catching(input: Float) -> Float {
 // CHECK:   %[[CALLEE_ADJ:.*]] = apply %[[PULLBACK]](%[[SEED]]) : $@callee_guaranteed (Float) -> Float
 // CHECK:   %[[FLOAT_CALLEE_ADJ:.*]] = struct_extract %[[CALLEE_ADJ]] : $Float, #Float._value
 // CHECK:   %[[NEW_FLOAT_ADJ:.*]] = builtin "fadd_FPIEEE32"(%[[FLOAT_CALLEE_ADJ]] : $Builtin.FPIEEE32, %[[ZERO]] : $Builtin.FPIEEE32) : $Builtin.FPIEEE32
-// CHECK:   %[[NEW_ADJ:.*]] = struct $Float (%[[NEW_FLOAT_ADJ]] : $Builtin.FPIEEE32)
-// CHECK:   br {{.*}}(%[[NEW_ADJ]] : $Float)
+// CHECK:   br [[BB_MERGE:bb[0-9]+]](%[[NEW_FLOAT_ADJ]] : $Builtin.FPIEEE32)
 // CHECK: [[BB_ERROR]]:
 // Just forward the zero adjoint w/o any accumulation
-// CHECK:   br bb{{.}}(%[[ZERO_ADJ]] : $Float)
+// CHECK:   br [[BB_MERGE]](%[[ZERO]] : $Builtin.FPIEEE32)
+// The `struct $Float` of the adjoints is sunk into the merge block.
+// CHECK: [[BB_MERGE]](%[[ADJ:.*]] : $Builtin.FPIEEE32):
+// CHECK:   %[[RET:.*]] = struct $Float (%[[ADJ]] : $Builtin.FPIEEE32)
+// CHECK:   return %[[RET]] : $Float
