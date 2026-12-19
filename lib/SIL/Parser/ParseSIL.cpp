@@ -182,6 +182,8 @@ bool SILParser::parseSILIdentifier(Identifier &Result, SourceLoc &Loc,
   return false;
 }
 
+/// Parse a contextual keyword: a sil-identifier that must be spelled exactly
+/// as \p name.
 bool SILParser::parseVerbatim(StringRef name) {
   Identifier tok;
   SourceLoc loc;
@@ -196,6 +198,7 @@ bool SILParser::parseVerbatim(StringRef name) {
   return false;
 }
 
+/// sil-profile-counter ::= '(' [0-9]+ ')'
 static bool parseSILProfileCounter(SILParser &SP, ProfileCounter &Counter) {
   uint64_t Count = 0;
   if (SP.P.parseToken(tok::l_paren, diag::expected_tok_in_sil_instr, "(") ||
@@ -212,6 +215,11 @@ static bool startsWithSILProfileCounter(SILParser &SP) {
          (SP.P.Tok.is(tok::comma) && SP.P.peekToken().is(tok::sil_exclamation));
 }
 
+/// Parse the profile counters that may follow the destinations of a
+/// conditional branch.
+///
+/// sil-cond-branch-profile-counters ::=
+///   (','? '!' ('true_count' | 'false_count') sil-profile-counter)*
 static bool parseSILCondBranchProfileCounters(SILParser &SP,
                                               ProfileCounter &TrueCount,
                                               ProfileCounter &FalseCount) {
@@ -576,6 +584,10 @@ using SILOptionalAttrValue = std::optional<std::variant<uint64_t, StringRef>>;
 /// assigned to an integer value using an equal, \p value contains the parsed
 /// value. Otherwise, value is set to the maximum uint64_t.
 ///
+/// sil-optional ::= '[' sil-identifier ('=' sil-optional-value)? ']'
+/// sil-optional-value ::= [0-9]+
+/// sil-optional-value ::= sil-identifier
+///
 /// Example: [alignment=$NUM]
 static bool parseSILOptional(StringRef &parsedName, SourceLoc &parsedNameLoc,
                              SILOptionalAttrValue &parsedValue,
@@ -643,6 +655,10 @@ static bool parseSILOptional(bool &Result, SILParser &SP, StringRef Expected) {
   return false;
 }
 
+// Parse an optional qualifier and translate its name with parseName.
+//
+//   sil-qualifier ::= sil-optional?
+//
 // If the qualifier string is unrecognized, then diagnose and fail.
 //
 // If the qualifier is absent, then succeed and set the result to None.
@@ -776,6 +792,29 @@ struct DeclSILOptional {
 };
 } // end anonymous namespace
 
+/// Parse the attributes of a SIL declaration. An attribute is only recognized
+/// if \p options has somewhere to store it, so the set that is accepted
+/// depends on the kind of declaration being parsed.
+///
+/// decl-sil-attribute-list ::= ('[' decl-sil-attribute ']')*
+/// decl-sil-attribute ::= identifier
+/// decl-sil-attribute ::= 'let'
+/// decl-sil-attribute ::= 'available' sil-version-tuple
+/// decl-sil-attribute ::= 'isolation' string-literal
+/// decl-sil-attribute ::= 'stage' '=' sil-stage
+/// decl-sil-attribute ::= 'asmname' string-literal
+/// decl-sil-attribute ::= 'section' string-literal
+/// decl-sil-attribute ::= 'dynamic_replacement_for' string-literal
+/// decl-sil-attribute ::= 'ref_adhoc_requirement_witness' string-literal
+/// decl-sil-attribute ::= 'objc_replacement_for' string-literal
+/// decl-sil-attribute ::= '_semantics' string-literal
+/// decl-sil-attribute ::=
+///   ('_specialize' | 'specialized') specialize-attribute-arguments
+/// decl-sil-attribute ::= 'clang' sil-dotted-path-without-pound
+///
+/// The first form is an attribute that takes no arguments, such as
+/// 'transparent' or 'ossa'. specialize-attribute-arguments is whatever
+/// Parser::parseSpecializeAttribute() parses.
 static bool parseDeclSILOptional(
   const DeclSILOptional &options, SILParser &SP, SILModule &M) {
   while (SP.P.consumeIf(tok::l_square)) {
@@ -1206,6 +1245,11 @@ static ValueDecl *lookupMember(Parser &P, Type Ty, DeclBaseName Name,
   return Lookup[0];
 }
 
+/// Parse a formal Swift type, as opposed to a lowered sil-type, and resolve it
+/// within \p genericSig, or within the context generic signature if there is
+/// none. No leading '$' is consumed here.
+///
+///   type
 bool SILParser::parseASTType(CanType &result,
                              GenericSignature genericSig,
                              GenericParamList *genericParams,
@@ -1242,6 +1286,11 @@ bool SILParser::parseASTType(CanType &result,
   return false;
 }
 
+/// Parse a formal Swift type or, in its place, the value of a value generic
+/// argument, and resolve it the way parseASTType() does.
+///
+/// type-or-value ::= type
+/// type-or-value ::= '-'? [0-9]+
 bool SILParser::parseASTTypeOrValue(CanType &result,
                                     GenericSignature genericSig,
                                     GenericParamList *genericParams,
@@ -1397,6 +1446,7 @@ bool SILParser::parseSILType(SILType &Result,
   return false;
 }
 
+/// sil-dotted-path ::= '#' sil-dotted-path-without-pound
 bool SILParser::parseSILDottedPath(ValueDecl *&Decl,
                                    SmallVectorImpl<ValueDecl *> &values) {
   if (P.parseToken(tok::pound, diag::expected_sil_constant))
@@ -1404,6 +1454,14 @@ bool SILParser::parseSILDottedPath(ValueDecl *&Decl,
   return parseSILDottedPathWithoutPound(Decl, values);
 }
 
+/// Parse the dotted name of a declaration and look that declaration up.
+///
+/// sil-dotted-path-without-pound ::=
+///   sil-dotted-path-component ('.' sil-dotted-path-component)*
+/// sil-dotted-path-component ::= sil-identifier
+/// sil-dotted-path-component ::= 'subscript'
+/// sil-dotted-path-component ::= 'init'
+/// sil-dotted-path-component ::= 'deinit'
 bool SILParser::parseSILDottedPathWithoutPound(ValueDecl *&Decl,
                                    SmallVectorImpl<ValueDecl *> &values) {
   // Handle sil-dotted-path.
@@ -1803,6 +1861,8 @@ static std::optional<SILInstructionKind> getOpcodeByName(StringRef OpcodeName) {
 
 /// getInstructionKind - This method maps the string form of a SIL instruction
 /// opcode to an enum.
+///
+/// sil-opcode ::= sil-identifier
 bool SILParser::parseSILOpcode(SILInstructionKind &Opcode, SourceLoc &OpcodeLoc,
                                StringRef &OpcodeName) {
   OpcodeLoc = P.Tok.getLoc();
@@ -1820,6 +1880,13 @@ bool SILParser::parseSILOpcode(SILInstructionKind &Opcode, SourceLoc &OpcodeLoc,
   return false;
 }
 
+/// Parse a debug info expression, starting at the 'expr' that introduces it.
+///
+/// debug-var-attr ::= 'expr' debug-info-expr
+/// debug-info-expr ::= di-expr-operand (':' di-expr-operand)*
+/// di-expr-operand ::= 'op_deref'
+/// di-expr-operand ::= 'op_fragment' ':' sil-decl-ref
+/// di-expr-operand ::= 'op_tuple_fragment' ':' sil-type ':' '-'? [0-9]+
 bool SILParser::parseSILDebugInfoExpression(SILDebugInfoExpression &DIExpr) {
   if (P.Tok.getText() != "expr")
     return true;
@@ -1914,6 +1981,20 @@ static bool peekSILDebugLocation(Parser &P) {
   return P.Tok.is(tok::comma) && (T == "loc" || T == "scope" || T == "transform");
 }
 
+/// Parse the attributes that describe a debug variable. Parsing stops in front
+/// of a ', loc', ', scope' or ', transform', which the instruction itself
+/// parses.
+///
+/// sil-debug-var ::= (',' debug-var-attr)*
+/// debug-var-attr ::= 'var'
+/// debug-var-attr ::= 'let'
+/// debug-var-attr ::= 'name' string-literal
+/// debug-var-attr ::= 'argno' [0-9]+
+/// debug-var-attr ::= 'expr' debug-info-expr
+/// debug-var-attr ::= advanced-debug-var-attr
+/// advanced-debug-var-attr ::= 'type' sil-type
+/// advanced-debug-var-attr ::=
+///   '(' 'name' string-literal (',' sil-loc)? (',' sil-scope-ref)? ')'
 bool SILParser::parseSILDebugVar(SILDebugVariable &Var) {
   auto parseVariableName = [&, this](bool Consume) -> bool {
     if (Consume)
@@ -2008,6 +2089,13 @@ bool SILParser::parseSILDebugVar(SILDebugVariable &Var) {
   return false;
 }
 
+/// Parse the block that reconstructs the value of a debug variable, if the
+/// next tokens are ', transform'. A label on the block is only consumed if it
+/// begins with 'bb'.
+///
+/// sil-debug-transform ::= (',' 'transform' debug-transform-block)?
+/// debug-transform-block ::=
+///   '{' sil-identifier? sil-basic-block-arg-list sil-instruction-def* '}'
 bool SILParser::parseSILDebugTransformBlock(SILBasicBlock *&DebugBB,
                                          SILBuilder &B) {
   // Nothing to do if the next tokens aren't ", transform".
@@ -2052,6 +2140,8 @@ bool SILParser::parseSILDebugTransformBlock(SILBasicBlock *&DebugBB,
   return false;
 }
 
+/// sil-bb-args-at-branch ::=
+///   ('(' (sil-typed-valueref (',' sil-typed-valueref)*)? ')')?
 bool SILParser::parseSILBBArgsAtBranch(SmallVector<SILValue, 6> &Args,
                                        SILBuilder &B) {
   if (P.Tok.is(tok::l_paren)) {
@@ -2079,6 +2169,8 @@ bool SILParser::parseSILBBArgsAtBranch(SmallVector<SILValue, 6> &Args,
 
 /// Parse the substitution list for an apply instruction or
 /// specialized protocol conformance.
+///
+/// sil-substitution-list ::= ('<' type (',' type)* '>')?
 bool SILParser::parseSubstitutions(SmallVectorImpl<ParsedSubstitution> &parsed,
                                    GenericSignature GenericSig,
                                    GenericParamList *GenericParams) {
@@ -2273,6 +2365,11 @@ bool SILParser::parseSILLocation(SILLocation &Loc) {
   return false;
 }
 
+/// Parse the number of a previously declared sil_scope and look that scope up.
+/// The caller consumes whichever keyword introduces the number, for instance
+/// the 'scope' of a sil-scope-ref.
+///
+///   [0-9]+
 bool SILParser::parseScopeRef(SILDebugScope *&DS) {
   unsigned Slot;
   SourceLoc SlotLoc = P.Tok.getLoc();
@@ -2287,6 +2384,13 @@ bool SILParser::parseScopeRef(SILDebugScope *&DS) {
   return false;
 }
 
+/// Parse the ownership kind that a forwarding instruction was printed with, if
+/// it has one. If a ',' is consumed that turns out not to introduce
+/// 'forwarding', parsedComma tells the routine that parses the next optional
+/// clause not to expect another.
+///
+/// sil-forwarding-ownership ::=
+///   (',' 'forwarding' ':' sil-value-ownership-kind)?
 bool SILParser::parseForwardingOwnershipKind(
     ValueOwnershipKind &forwardingKind) {
   if (P.Tok.is(tok::comma)) {
@@ -2305,6 +2409,9 @@ bool SILParser::parseForwardingOwnershipKind(
   return false;
 }
 
+/// Parse the operands of a 'tail_elems' attribute.
+///
+/// sil-tail-elems ::= sil-type '*' sil-typed-valueref
 bool SILParser::parseTailElems(SmallVectorImpl<SILType> &ElementTypes,
                                SmallVectorImpl<SILValue> &ElementCounts,
                                SILBuilder &B) {
@@ -2355,6 +2462,7 @@ bool SILParser::parseSILDebugLocation(SILLocation &L, SILBuilder &B) {
   return false;
 }
 
+/// assign-or-init-mode ::= ('[' ('init' | 'set') ']')?
 static bool parseAssignOrInitMode(AssignOrInitInst::Mode &Result,
                                   SILParser &P) {
   StringRef Str;
@@ -2376,6 +2484,8 @@ static bool parseAssignOrInitMode(AssignOrInitInst::Mode &Result,
   return false;
 }
 
+/// assign-or-init-assignments ::= assign-or-init-assigned*
+/// assign-or-init-assigned ::= '[' 'assign' '=' [0-9]+ ']'
 static bool
 parseAssignOrInitAssignments(llvm::SmallVectorImpl<unsigned> &assignments,
                              SILParser &SP) {
@@ -2542,6 +2652,11 @@ static bool parseSILDifferentiabilityWitnessConfigAndFunction(
   return false;
 }
 
+/// Parse a sil-decl-ref and, if one follows, the formal type that selects the
+/// declaration it refers to from among its overloads. If \p FnTypeRequired is
+/// set, a ':' only introduces that type when a function type comes after it.
+///
+/// sil-typed-decl-ref ::= sil-decl-ref (':' type)?
 bool SILParser::parseSILDeclRef(SILDeclRef &Member, bool FnTypeRequired) {
   SourceLoc TyLoc;
   SmallVector<ValueDecl *, 4> values;
@@ -2618,6 +2733,30 @@ bool SILParser::parseSILDeclRef(SILDeclRef &Member, bool FnTypeRequired) {
   return false;
 }
 
+/// Parse one component of a key path pattern. Its kind, the first token of
+/// each production, has already been consumed and is passed in as
+/// \p componentKind.
+///
+/// sil-key-path-pattern-component ::=
+///   'stored_property' sil-dotted-path ':' '$' type
+/// sil-key-path-pattern-component ::=
+///   ('gettable_property' | 'settable_property') '$' type ','
+///   sil-key-path-computed-part (',' sil-key-path-computed-part)*
+/// sil-key-path-pattern-component ::=
+///   ('optional_wrap' | 'optional_chain' | 'optional_force') ':' '$' type
+/// sil-key-path-pattern-component ::=
+///   'tuple_element' '#' [0-9]+ ':' '$' type
+/// sil-key-path-computed-part ::= 'id' sil-function-ref
+/// sil-key-path-computed-part ::= 'id' sil-typed-decl-ref
+/// sil-key-path-computed-part ::= 'id' '#' sil-dotted-path
+/// sil-key-path-computed-part ::= ('getter' | 'setter') sil-function-ref
+/// sil-key-path-computed-part ::=
+///   'indices' '[' sil-key-path-index (',' sil-key-path-index)* ']'
+/// sil-key-path-computed-part ::= 'indices_equals' sil-function-ref
+/// sil-key-path-computed-part ::= 'indices_hash' sil-function-ref
+/// sil-key-path-computed-part ::=
+///   'external' sil-dotted-path sil-substitution-list
+/// sil-key-path-index ::= '%' '$' [0-9]+ ':' '$' type ':' sil-type
 bool
 SILParser::parseKeyPathPatternComponent(KeyPathPatternComponent &component,
                                         SmallVectorImpl<SILType> &operandTypes,
@@ -2908,6 +3047,11 @@ SILParser::parseKeyPathPatternComponent(KeyPathPatternComponent &component,
   }
 }
 
+/// Parse the rest of an instruction once the caller has consumed its opcode,
+/// and create the instruction. In terms of the grammar at
+/// parseSILInstruction(), that is a sil-instruction without its opcode,
+/// followed by a sil-instruction-source-info. The production for each
+/// instruction is given with its description in docs/SIL/Instructions.md.
 bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
                                             SILInstructionKind Opcode,
                                             SourceLoc OpcodeLoc,
@@ -7394,6 +7538,20 @@ bool SILParser::parseSILInstruction(SILBuilder &B) {
   return false;
 }
 
+/// Parse a call and any source info after it, once the caller has consumed
+/// the opcode.
+///
+/// sil-instruction ::= ('apply' | 'begin_apply' | 'partial_apply') sil-apply
+/// sil-terminator ::= ('try_apply' | 'try_begin_apply') sil-apply
+///                    ',' 'normal' sil-identifier ',' 'error' sil-identifier
+/// sil-apply ::= sil-apply-attribute* sil-value-name sil-substitution-list
+///               '(' (sil-value-name (',' sil-value-name)*)? ')' ':' sil-type
+/// sil-apply-attribute ::=
+///   '[' ('nothrow' | 'noasync' | 'callee_guaranteed' | 'isolated_any' |
+///        'nonisolated_nonsending' | 'on_stack' | 'non_nested' |
+///        'called_once' | 'called_at_most_once' | 'unresolved') ']'
+/// sil-apply-attribute ::=
+///   '[' ('callee_isolation' | 'caller_isolation') '=' sil-actor-isolation ']'
 bool SILParser::parseCallInstruction(SILLocation InstLoc,
                                      SILInstructionKind Opcode, SILBuilder &B,
                                      SILInstruction *&ResultVal) {
@@ -7704,6 +7862,7 @@ bool SILParser::parseCallInstruction(SILLocation InstLoc,
   return false;
 }
 
+/// sil-function-ref ::= sil-function-name ':' sil-type
 bool SILParser::parseSILFunctionRef(SILLocation InstLoc,
                                     SILFunction *&ResultFn) {
   Identifier Name;
@@ -8351,6 +8510,9 @@ bool SILParserState::parseSILProperty(Parser &P) {
   return false;
 }
 
+/// Parse the name of a protocol and look up its declaration.
+///
+/// protocol-name ::= sil-identifier
 static ProtocolDecl *parseProtocolDecl(Parser &P, SILParser &SP) {
   Identifier DeclName;
   SourceLoc DeclLoc;
@@ -8514,12 +8676,9 @@ bool SILParserState::parseSILVTable(Parser &P) {
   return false;
 }
 
-/// decl-sil-vtable: [[only in SIL mode]]
-///   'sil_vtable' ClassName decl-sil-vtable-body
-/// decl-sil-vtable-body:
-///   '{' sil-vtable-entry* '}'
-/// sil-vtable-entry:
-///   SILDeclRef ':' SILFunctionName
+/// decl-sil-moveonlydeinit ::=
+///   'sil_moveonlydeinit' decl-sil-attribute-list (sil-identifier | sil-type)
+///   '{' ('nil' | sil-function-name)? '}'
 bool SILParserState::parseSILMoveOnlyDeinit(Parser &parser) {
   parser.consumeToken(tok::kw_sil_moveonlydeinit);
   SILParser moveOnlyDeinitTableState(parser);
@@ -8599,6 +8758,9 @@ bool SILParserState::parseSILMoveOnlyDeinit(Parser &parser) {
   return false;
 }
 
+/// Parse the name of a class and look up its declaration.
+///
+/// class-name ::= sil-identifier
 static ClassDecl *parseClassDecl(Parser &P, SILParser &SP) {
   Identifier DeclName;
   SourceLoc DeclLoc;
@@ -8620,6 +8782,9 @@ static ClassDecl *parseClassDecl(Parser &P, SILParser &SP) {
   return decl;
 }
 
+/// Parse the name of an associated type and look it up in \p proto.
+///
+/// associated-type-name ::= sil-identifier
 static AssociatedTypeDecl *parseAssociatedTypeDecl(Parser &P, SILParser &SP,
                                                    ProtocolDecl *proto) {
   Identifier DeclName;
@@ -8639,6 +8804,7 @@ static AssociatedTypeDecl *parseAssociatedTypeDecl(Parser &P, SILParser &SP,
   return dyn_cast<AssociatedTypeDecl>(VD);
 }
 
+/// associated-type-path ::= sil-identifier ('.' sil-identifier)*
 static bool parseAssociatedTypePath(SILParser &SP,
                                     SmallVectorImpl<Identifier> &path) {
   do {
@@ -8664,6 +8830,8 @@ static bool matchesAssociatedTypePath(CanType assocType,
   }
 }
 
+/// Parse an associated-type-path and find the type it names among the
+/// subjects of the conformance requirements of \p proto.
 static CanType parseAssociatedTypePath(Parser &P, SILParser &SP,
                                        ProtocolDecl *proto) {
   SourceLoc loc = SP.P.Tok.getLoc();
@@ -8692,6 +8860,11 @@ static CanType parseAssociatedTypePath(Parser &P, SILParser &SP,
   return CanType();
 }
 
+/// Parse what remains of a normal-protocol-conformance after the conforming
+/// type and the ':' that follows it.
+///
+/// normal-protocol-conformance ::=
+///   generic-parameter-list? type ':' protocol-name 'module' sil-identifier
 static ProtocolConformanceRef
 parseRootProtocolConformance(Parser &P, SILParser &SP, Type ConformingTy,
                              ProtocolDecl *&proto) {
@@ -8747,6 +8920,10 @@ ProtocolConformanceRef SILParser::parseProtocolConformance(
   return parseProtocolConformanceHelper(proto, genericSig, genericParams);
 }
 
+/// sil-checked-cast-options ::= sil-checked-cast-option*
+/// sil-checked-cast-option ::= '[' 'prohibit_isolated_conformances' ']'
+/// sil-checked-cast-option ::= '[' 'exact' ']'
+/// sil-checked-cast-option ::= '[' 'copy' ']'
 CheckedCastInstOptions SILParser::parseCheckedCastInstOptions(bool *isExact,
                                                               bool *isCopy) {
   CheckedCastInstOptions options;
@@ -8767,6 +8944,9 @@ CheckedCastInstOptions SILParser::parseCheckedCastInstOptions(bool *isExact,
   return options;
 }
 
+/// Parse a protocol-conformance from its type onwards, the
+/// generic-parameter-list having been parsed into \p witnessSig and
+/// \p witnessParams. The grammar is given at parseProtocolConformance().
 ProtocolConformanceRef SILParser::parseProtocolConformanceHelper(
     ProtocolDecl *&proto,
     GenericSignature witnessSig,
@@ -9408,6 +9588,10 @@ bool SILParserState::parseSILDifferentiabilityWitness(Parser &P) {
   return false;
 }
 
+/// sil-coverage-expr ::= [0-9]+
+/// sil-coverage-expr ::= 'zero'
+/// sil-coverage-expr ::=
+///   '(' sil-coverage-expr ('+' | '-') sil-coverage-expr ')'
 std::optional<llvm::coverage::Counter> SILParser::parseSILCoverageExpr(
     llvm::coverage::CounterExpressionBuilder &Builder) {
   if (P.Tok.is(tok::integer_literal)) {
