@@ -68,6 +68,29 @@ using namespace importer;
 #define DLOG_SCOPE(x) do {} while(false);
 #endif
 
+namespace SafeFFImpl {
+/// Whether \p ty has a bounds-safety annotation that SafeFFImpl doesn't
+/// transform yet but might in the future.
+static bool
+isCurrentlyUnsupportedBoundsSafetyAnnotatedType(clang::QualType ty) {
+  // `__ended_by`, `__null_terminated`, and `__terminated_by` may be supported
+  // in the future.
+  if (ty->isDynamicRangePointerType() || ty->isValueTerminatedType())
+    return true;
+  // `__single` and `__counted_by` or `__sized_by` on the same pointer convey
+  // conflicting information, so ideally we wouldn't see both
+  // (swiftlang/llvm-project#15548). For now, let `__counted_by` win, which is
+  // the right answer when the `__single` comes from a typedef:
+  //
+  // ```
+  // typedef int *__single IntTy;
+  // int test(IntTy __counted_by(count) ptr, size_t count);
+  // ```
+  return ty->hasAttr(clang::attr::PtrSingle) &&
+         !ty->getAs<clang::CountAttributedType>();
+}
+} // namespace SafeFFImpl
+
 namespace {
 #ifndef NDEBUG
 struct LogIndentTracker {
@@ -1740,8 +1763,9 @@ std::string emitSafeValueBinding(ClangImporter::Implementation &Impl,
 /// referenced purely as another parameter's count (which are dropped from the
 /// forwarding call). \p infos is indexed by clang parameter position
 /// (`clangFD->getNumParams()` entries). Returns false if the result has a
-/// `__counted_by` or `__sized_by` annotation, or a parameter has one that can't
-/// be transformed.
+/// `__counted_by` or `__sized_by` annotation, if a parameter has one that can't
+/// be transformed, or if the result or a parameter has a bounds-safety
+/// annotation that isn't supported yet.
 bool deriveParamInfo(ClangImporter::Implementation &Impl,
                      const AbstractFunctionDecl *importedAFD,
                      const clang::FunctionDecl *clangFD,
@@ -1749,14 +1773,22 @@ bool deriveParamInfo(ClangImporter::Implementation &Impl,
   DLOG_SCOPE("Deriving parameter info\n");
   assert(infos.empty());
   // A safe result isn't supported yet (#95186). Reject a `__counted_by` or
-  // `__sized_by` result even if _SwiftifyImport keeps it unsafe: if it's made
-  // safe later, the signature changes, which would be a source break.
-  if (clangFD->getReturnType()->getAs<clang::CountAttributedType>()) {
+  // `__sized_by` result, or one with an annotation that isn't supported yet,
+  // even if _SwiftifyImport keeps it unsafe: if it's made safe later, the
+  // signature changes, which would be a source break.
+  clang::QualType resultType = clangFD->getReturnType();
+  if (resultType->getAs<clang::CountAttributedType>() ||
+      SafeFFImpl::isCurrentlyUnsupportedBoundsSafetyAnnotatedType(resultType)) {
     DLOG("Annotated result\n");
     return false;
   }
   SwiftCountExprEmitter SCEE(Impl, importedAFD);
   for (const clang::ParmVarDecl *clangParam : clangFD->parameters()) {
+    if (SafeFFImpl::isCurrentlyUnsupportedBoundsSafetyAnnotatedType(
+            clangParam->getType())) {
+      DLOG("Currently unsupported bounds-safety annotation\n");
+      return false;
+    }
     SafeFFImplParamInfo info{ClangBoundsInfo::forParam(clangParam)};
     if (!info.CAT) {
       infos.push_back(info);
