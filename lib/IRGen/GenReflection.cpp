@@ -868,17 +868,15 @@ protected:
                   CanGenericSignature sig,
                   MangledTypeRefRole role =
                       MangledTypeRefRole::Reflection) {
-    B.addRelativeAddress(IGM.getTypeRef(type, sig, role).first);
-    addBuiltinTypeRefs(type);
+    B.addRelativeAddress(getTypeRefAddress(type, sig, role));
   }
 
-  void
-  addLoweredTypeRef(SILType loweredType,
-                    CanGenericSignature genericSig,
+  llvm::Constant *
+  getTypeRefAddress(CanType type, CanGenericSignature sig,
                     MangledTypeRefRole role = MangledTypeRefRole::Reflection) {
-    B.addRelativeAddress(
-        IGM.getLoweredTypeRef(loweredType, genericSig, role).first);
-    addBuiltinTypeRefs(loweredType.getASTType());
+    auto *address = IGM.getTypeRef(type, sig, role).first;
+    addBuiltinTypeRefs(type);
+    return address;
   }
 
   /// Add a 32-bit relative offset to a mangled nominal type string
@@ -907,7 +905,12 @@ protected:
   emit(std::optional<llvm::function_ref<GetAddrOfEntityFn>> getAddr,
        const char *section) {
     layout();
+    return finish(getAddr, section);
+  }
 
+  llvm::GlobalVariable *
+  finish(std::optional<llvm::function_ref<GetAddrOfEntityFn>> getAddr,
+         const char *section) {
     llvm::GlobalVariable *var;
 
     // Some reflection records have a mangled symbol name, for uniquing
@@ -1349,29 +1352,87 @@ void IRGenModule::emitBuiltinTypeMetadataRecord(CanType builtinType) {
   builder.emit();
 }
 
+class CaptureDescriptorBuilderBase : public ReflectionMetadataBuilder {
+  static constexpr unsigned HeaderFieldCount = 3;
+
+  const bool Deduplicate;
+  IRGenModule::CaptureDescriptorKey Key;
+
+  void emitReference(llvm::Constant *target) {
+    if (target)
+      B.addRelativeAddress(target);
+    else
+      B.addInt32(0);
+  }
+
+protected:
+  CaptureDescriptorBuilderBase(IRGenModule &IGM)
+      : ReflectionMetadataBuilder(IGM),
+        Deduplicate(IGM.Context.LangOpts.hasFeature(
+            Feature::DeduplicateCaptureDescriptors)) {}
+
+  void addHeader(uint32_t captures, uint32_t sources, uint32_t bindings) {
+    for (uint32_t count : {captures, sources, bindings}) {
+      auto *value = llvm::ConstantInt::get(IGM.Int32Ty, count);
+      if (Deduplicate)
+        Key.push_back(value);
+      else
+        B.add(value);
+    }
+  }
+
+  void addCaptureReference(llvm::Constant *target) {
+    if (Deduplicate)
+      Key.push_back(target);
+    else
+      emitReference(target);
+  }
+
+  void addLoweredCaptureType(SILType type, CanGenericSignature sig) {
+    addCaptureReference(
+        IGM.getLoweredTypeRef(type, sig, MangledTypeRefRole::Reflection).first);
+    addBuiltinTypeRefs(type.getASTType());
+  }
+
+public:
+  llvm::GlobalVariable *emit() {
+    auto section = IGM.getCaptureDescriptorMetadataSectionName();
+    if (!Deduplicate)
+      return ReflectionMetadataBuilder::emit(std::nullopt, section);
+
+    // Compare counts and absolute reference targets before emitting the
+    // offsets, which depend on the address of the descriptor itself.
+    layout();
+    auto [entry, inserted] =
+        IGM.CaptureDescriptors.try_emplace(std::move(Key), nullptr);
+    if (!inserted) {
+      B.abandon();
+      return entry->second;
+    }
+    auto fields = llvm::ArrayRef(entry->first);
+    for (auto *count : fields.take_front(HeaderFieldCount))
+      B.add(count);
+    for (auto *target : fields.drop_front(HeaderFieldCount))
+      emitReference(target);
+    return entry->second = finish(std::nullopt, section);
+  }
+};
+
 /// Builds a constant LLVM struct describing the layout of a fixed-size
 /// SIL @box. These look like closure contexts, but without any necessary
 /// bindings or metadata sources, and only a single captured value.
-class BoxDescriptorBuilder : public ReflectionMetadataBuilder {
+class BoxDescriptorBuilder : public CaptureDescriptorBuilderBase {
   SILType BoxedType;
   CanGenericSignature genericSig;
 public:
   BoxDescriptorBuilder(IRGenModule &IGM, SILType BoxedType,
                        CanGenericSignature genericSig)
-      : ReflectionMetadataBuilder(IGM), BoxedType(BoxedType),
+      : CaptureDescriptorBuilderBase(IGM), BoxedType(BoxedType),
         genericSig(genericSig) {}
 
   void layout() override {
-    B.addInt32(1);
-    B.addInt32(0); // Number of sources
-    B.addInt32(0); // Number of generic bindings
-
-    addLoweredTypeRef(BoxedType, genericSig);
-  }
-
-  llvm::GlobalVariable *emit() {
-    auto section = IGM.getCaptureDescriptorMetadataSectionName();
-    return ReflectionMetadataBuilder::emit(std::nullopt, section);
+    addHeader(/*captures*/ 1, /*sources*/ 0, /*bindings*/ 0);
+    addLoweredCaptureType(BoxedType, genericSig);
   }
 };
 
@@ -1383,7 +1444,7 @@ public:
 ///
 /// If the standard library's Mirror type ever gains the ability to reflect
 /// closure contexts, we should use MangledTypeRefRole::Metadata below.
-class CaptureDescriptorBuilder : public ReflectionMetadataBuilder {
+class CaptureDescriptorBuilder : public CaptureDescriptorBuilderBase {
   swift::reflection::MetadataSourceBuilder SourceBuilder;
   CanSILFunctionType OrigCalleeType;
   CanSILFunctionType SubstCalleeType;
@@ -1396,7 +1457,7 @@ public:
                            CanSILFunctionType SubstCalleeType,
                            SubstitutionMap Subs,
                            const HeapLayout &Layout)
-    : ReflectionMetadataBuilder(IGM),
+    : CaptureDescriptorBuilderBase(IGM),
       // TODO: Preserve substitutions, since they may affect representation in
       // the box
       OrigCalleeType(OrigCalleeType->getUnsubstitutedType(IGM.getSILModule())),
@@ -1424,7 +1485,7 @@ public:
 
   void addMetadataSource(Entry::Kind Kind, const reflection::MetadataSource *Source) {
     if (Source == nullptr) {
-      B.addInt32(0);
+      addCaptureReference(nullptr);
     } else {
       SmallString<16> EncodeBuffer;
       llvm::raw_svector_ostream OS(EncodeBuffer);
@@ -1444,7 +1505,7 @@ public:
 
       auto EncodedSource =
         IGM.getAddrOfStringForTypeRef(OS.str(), MangledTypeRefRole::Reflection);
-      B.addRelativeAddress(EncodedSource);
+      addCaptureReference(EncodedSource);
     }
   }
 
@@ -1637,29 +1698,23 @@ public:
     auto CaptureTypes = getCaptureTypes();
     auto MetadataSources = getMetadataSourceMap();
 
-    B.addInt32(CaptureTypes.size());
-    B.addInt32(MetadataSources.size());
-    B.addInt32(Layout.getBindings().size());
+    addHeader(CaptureTypes.size(), MetadataSources.size(),
+              Layout.getBindings().size());
 
     auto sig =
       OrigCalleeType->getInvocationGenericSignature().getCanonicalSignature();
 
     // Now add typerefs of all of the captures.
     for (auto CaptureType : CaptureTypes) {
-      addLoweredTypeRef(CaptureType.mapTypeOutOfEnvironment(), sig);
+      addLoweredCaptureType(CaptureType.mapTypeOutOfEnvironment(), sig);
     }
 
     // Add the pairs that make up the generic param -> metadata source map
     // to the struct.
     for (auto entry : MetadataSources) {
-      addTypeRef(entry.type, sig);
+      addCaptureReference(getTypeRefAddress(entry.type, sig));
       addMetadataSource(entry.kind, entry.source);
     }
-  }
-
-  llvm::GlobalVariable *emit() {
-    auto section = IGM.getCaptureDescriptorMetadataSectionName();
-    return ReflectionMetadataBuilder::emit(std::nullopt, section);
   }
 };
 

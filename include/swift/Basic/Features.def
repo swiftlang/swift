@@ -478,6 +478,9 @@ EXPERIMENTAL_FEATURE(ImplicitLastExprResults, false)
 /// Enable the `@_rawLayout` attribute.
 EXPERIMENTAL_FEATURE(RawLayout, true)
 
+/// Share identical capture descriptors within an IRGen module.
+EXPERIMENTAL_FEATURE_EXCLUDED_FROM_MODULE_INTERFACE(DeduplicateCaptureDescriptors, true)
+
 /// Enables the "embedded" swift mode (no runtime).
 EXPERIMENTAL_FEATURE(Embedded, true)
 
