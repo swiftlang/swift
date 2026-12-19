@@ -505,6 +505,8 @@ StepResult DisjunctionStep::resume(bool prevFailed) {
     // Remember the last successfully solved choice,
     // it would be useful when disjunction is exhausted.
     LastSolvedChoice = {choice, *score};
+    LastSolvedChoiceHasOnlyUnrelatedFixes =
+        CS.RelaxedDiagnosticShortCircuit && activeChoiceHasOnlyUnrelatedFixes();
   }
 
   // Rewind back the constraint system information.
@@ -670,6 +672,16 @@ bool DisjunctionStep::shouldStopAt(const DisjunctionChoice &choice) const {
   bool hasUnavailableOverloads = delta.Data[SK_Unavailable] > 0;
   bool hasFixes = delta.Data[SK_Fix] > 0;
   bool hasAsyncMismatch = delta.Data[SK_AsyncInSyncMismatch] > 0;
+
+  // When looking for the possible cause of an expression that was too
+  // complex, let a choice short-circuit the disjunction as well if all of the
+  // fixes it needed are located elsewhere. Such fixes are most likely needed
+  // no matter which choice is taken here. Otherwise every remaining choice is
+  // attempted, and the rest of the expression is solved again for each of
+  // them, e.g. for each overload of `+` in `[.invalid(...)] + a`.
+  if (CS.RelaxedDiagnosticShortCircuit && LastSolvedChoiceHasOnlyUnrelatedFixes)
+    hasFixes = false;
+
   auto isBeginningOfPartition = choice.isBeginningOfPartition();
 
   // Attempt to short-circuit evaluation of this disjunction only
@@ -680,6 +692,38 @@ bool DisjunctionStep::shouldStopAt(const DisjunctionChoice &choice) const {
   return !hasUnavailableOverloads && !hasFixes && !hasAsyncMismatch &&
          (isBeginningOfPartition ||
           shortCircuitDisjunctionAt(choice, lastChoice));
+}
+
+bool DisjunctionStep::activeChoiceHasOnlyUnrelatedFixes() const {
+  auto *locator = Disjunction->getLocator();
+  auto *anchor = locator ? getAsExpr(locator->getAnchor()) : nullptr;
+  if (!anchor)
+    return false;
+
+  if (Solutions.size() <= NumSolutionsBeforeChoice)
+    return false;
+
+  for (const auto &solution :
+       llvm::ArrayRef(Solutions).slice(NumSolutionsBeforeChoice)) {
+    if (solution.Fixes.size() < NumFixesBeforeChoice)
+      return false;
+
+    for (auto *fix :
+         llvm::ArrayRef(solution.Fixes).slice(NumFixesBeforeChoice)) {
+      auto *fixAnchor = getAsExpr(fix->getLocator()->getAnchor());
+      if (!fixAnchor)
+        return false;
+
+      // A fix anchored at the expression this disjunction belongs to, or at
+      // one of its parents, could be affected by the choice taken here.
+      for (auto *expr = anchor; expr; expr = CS.getParentExpr(expr)) {
+        if (expr == fixAnchor)
+          return false;
+      }
+    }
+  }
+
+  return true;
 }
 
 bool DisjunctionStep::shortCircuitDisjunctionAt(
@@ -712,6 +756,12 @@ bool DisjunctionStep::shortCircuitDisjunctionAt(
 
 bool DisjunctionStep::attempt(const DisjunctionChoice &choice) {
   ++CS.solverState->NumDisjunctionTerms;
+
+  // Solutions only include the fixes recorded since the innermost partial
+  // solution scope was entered.
+  NumFixesBeforeChoice =
+      CS.getFixes().size() - CS.solverState->numPartialSolutionFixes;
+  NumSolutionsBeforeChoice = Solutions.size();
 
   // If the disjunction requested us to, remember which choice we
   // took for it.

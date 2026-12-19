@@ -1428,6 +1428,12 @@ private:
   /// able to emit an error message, or false if none of the fixits worked out.
   bool applySolutionFixes(const Solution &solution);
 
+  /// Emit the given fixes of a solution, grouped by anchor in source order
+  /// and coalesced by locator and kind, returning true if we were able to
+  /// emit an error message.
+  bool diagnoseFixes(const Solution &solution,
+                     ArrayRef<ConstraintFix *> fixesToDiagnose);
+
   /// If there is more than one viable solution, attempt 
   /// to pick the best solution and remove all of the rest.
   ///
@@ -4050,6 +4056,31 @@ public:
   /// Determine if we've already explored too many paths in an
   /// attempt to solve this expression.
   std::pair<bool, SourceRange> isAlreadyTooComplex = {false, SourceRange()};
+
+  /// Whether diagnostic mode is running with relaxed short-circuiting of
+  /// disjunctions, because a regular attempt ran out of budget. Only set by
+  /// \c diagnosePossibleCauseOfTooComplex().
+  bool RelaxedDiagnosticShortCircuit = false;
+
+  /// Whether fixes are being diagnosed as the possible cause of an expression
+  /// that was too complex to type-check, in which case their errors and
+  /// warnings are emitted as notes. Only set by
+  /// \c diagnosePossibleCauseOfTooComplex().
+  bool DiagnosingPossibleCauseOfTooComplex = false;
+
+  /// After an attempt at solving ran out of budget and the "too complex"
+  /// error was emitted, look for a solution with fixes using relaxed
+  /// short-circuiting, and attach what its innermost fixes have to say about
+  /// the first place in source order as notes, if all solutions agree on
+  /// them.
+  void diagnosePossibleCauseOfTooComplex();
+
+  /// Prepare for another attempt at solving after one that ran out of its
+  /// scope or trail budget.
+  ///
+  /// \returns false if another attempt cannot make progress, because
+  /// type checking was cancelled or the expression is out of time or memory.
+  bool restartAfterTooComplex();
 
   /// If optional is not nil, result is guaranteed to point at a valid
   /// location.
