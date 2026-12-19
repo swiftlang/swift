@@ -1762,16 +1762,16 @@ std::string emitSafeValueBinding(ClangImporter::Implementation &Impl,
 /// is imported as \p importedAFD, into \p infos, and flag the parameters
 /// referenced purely as another parameter's count (which are dropped from the
 /// forwarding call). \p infos is indexed by clang parameter position
-/// (`clangFD->getNumParams()` entries). Returns false if the result has a
-/// `__counted_by` or `__sized_by` annotation, if a parameter has one that can't
-/// be transformed, or if the result or a parameter has a bounds-safety
-/// annotation that isn't supported yet.
+/// (`clangFD->getNumParams()` entries). Returns false if there is no safe
+/// signature.
 bool deriveParamInfo(ClangImporter::Implementation &Impl,
                      const AbstractFunctionDecl *importedAFD,
                      const clang::FunctionDecl *clangFD,
                      llvm::SmallVectorImpl<SafeFFImplParamInfo> &infos) {
   DLOG_SCOPE("Deriving parameter info\n");
   assert(infos.empty());
+  ASSERT(importedAFD->getParameters()->size() == clangFD->getNumParams() &&
+         "imported and clang parameter lists should agree");
   // A safe result isn't supported yet (#95186). Reject a `__counted_by` or
   // `__sized_by` result, or one with an annotation that isn't supported yet,
   // even if _SwiftifyImport keeps it unsafe: if it's made safe later, the
@@ -1782,8 +1782,31 @@ bool deriveParamInfo(ClangImporter::Implementation &Impl,
     DLOG("Annotated result\n");
     return false;
   }
+  // Swift currently doesn't allow `~Escapable` types to be returned by default
+  // (unless the `Lifetimes` feature is enabled). If the imported return type is
+  // `~Escapable`, then neither the imported C function nor a safe
+  // `@c @implementation` of it can be declared, so just bail.
+  //
+  // TODO: Relax this when Lifetimes is enabled and when the C function / safe
+  // implementation can express the required lifetime.
+  if (importer::isNonEscapable(Impl.SwiftContext.evaluator,
+                               resultType.getTypePtr(), &Impl)) {
+    DLOG("~Escapable result\n");
+    return false;
+  }
   SwiftCountExprEmitter SCEE(Impl, importedAFD);
   for (const clang::ParmVarDecl *clangParam : clangFD->parameters()) {
+    // SafeFFCall doesn't create a safe wrapper when a parameter is annotated
+    // with `__lifetimebound` (outside its legacy `SafeInteropWrappers` mode),
+    // because `__lifetimebound` doesn't guarantee that the parameter doesn't
+    // also escape some other way. Replicate that rule for now, so that
+    // decoupling SafeFFImpl from SafeFFCall doesn't change the behavior.
+    //
+    // TODO: Consider lifting this restriction for SafeFFImpl.
+    if (clangParam->hasAttr<clang::LifetimeBoundAttr>()) {
+      DLOG("Lifetimebound parameter\n");
+      return false;
+    }
     if (SafeFFImpl::isCurrentlyUnsupportedBoundsSafetyAnnotatedType(
             clangParam->getType())) {
       DLOG("Currently unsupported bounds-safety annotation\n");
@@ -1820,7 +1843,13 @@ bool deriveParamInfo(ClangImporter::Implementation &Impl,
   for (const SafeFFImplParamInfo &info : infos)
     if (std::optional<unsigned> idx = info.getReferencedParamIndex())
       infos[*idx].isElidedBoundsParam = true;
-  return true;
+
+  // Without a `__counted_by` or `__sized_by` parameter, nothing is made safe,
+  // so there's no safe signature: such a C function is implemented with an
+  // unsafe `@c @implementation`.
+  return llvm::any_of(infos, [](const SafeFFImplParamInfo &info) {
+    return info.hasBoundsAnnotation();
+  });
 }
 
 /// Emit the generated peer's `@c @implementation func NAME(PARAMS) -> RET {`
