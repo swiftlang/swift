@@ -347,6 +347,21 @@ struct InoutSelfSpanHolder: ~Escapable {
   } // expected-note{{this use causes the lifetime-dependent value to escape}}
 }
 
+// The move checker rewrites a noncopyable 'self.view' assignment into destroy_addr + store [init].
+@available(Span 0.1, *)
+struct InoutSelfMutableSpanHolder: ~Escapable & ~Copyable {
+  var view: MutableSpan<UInt8>
+  var owned: [UInt8]
+
+  @_lifetime(immortal)
+  init(owned: [UInt8]) { view = MutableSpan(); self.owned = owned }
+
+  @_lifetime(self: copy self)
+  mutating func repoint() { // expected-error{{lifetime-dependent variable 'self' escapes its scope}}
+    view = owned.mutableSpan // expected-note{{it depends on this scoped access to variable 'self'}}
+  } // expected-note{{this use causes the lifetime-dependent value to escape}}
+}
+
 // =============================================================================
 // addressable dependencies
 // =============================================================================

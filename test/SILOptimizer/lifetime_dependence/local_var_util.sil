@@ -152,7 +152,7 @@ sil @useOptionalAONE : $@convention(thin) (@in_guaranteed Optional<AONE>) -> ()
 // CHECK-NEXT: assign: value, hasEscaped: false, store,   destroy_addr %{{.*}} : $*Optional<AONE>
 // CHECK-NEXT: assign: no, hasEscaped: false, apply,   %{{.*}} = apply %{{.*}}(%{{.*}}) : $@convention(thin) (@in_guaranteed Optional<AONE>) -> ()
 // CHECK-NEXT: assign: no, hasEscaped: false, store,   inject_enum_addr %{{.*}} : $*Optional<AONE>, #Optional.some!enumelt
-// CHECK-NEXT: assign: value, hasEscaped: false, store,   copy_addr %0 to [init] %{{.*}} : $*AONE
+// CHECK-NEXT: assign: no, hasEscaped: false, store,   copy_addr %0 to [init] %{{.*}} : $*AONE
 // CHECK-NEXT: ### Modify:   copy_addr %0 to [init] %{{.*}} : $*AONE
 // CHECK-NEXT: ### Reachable access:
 // CHECK-NEXT: store,   inject_enum_addr %{{.*}} : $*Optional<AONE>, #Optional.some!enumelt
@@ -171,6 +171,86 @@ bb0(%0 : $*AONE):
   dealloc_stack %1
   %9 = tuple ()
   return %9
+}
+
+// rdar://194895505: destroying or copying into a field of an inout argument is not a full assignment. After the move
+// checker rewrites a noncopyable 'self.field = value' into destroy_addr + store [init], the stored value's dependent
+// uses must continue to the function exit.
+
+struct NEPair : ~Escapable {
+  var first: NE
+  var second: NE
+}
+
+// CHECK-LABEL: testFieldWriteNotAssign: local_variable_reachable_uses with: %1, @instruction
+// CHECK: ### Access map:
+// CHECK-NEXT: Access map for: %1 = argument of bb0 : $*NEPair
+// CHECK-DAG: assign: no, hasEscaped: false, store,   destroy_addr %{{.*}} : $*NE
+// CHECK-DAG: assign: no, hasEscaped: false, store,   copy_addr %2 to %{{.*}} : $*NE
+// CHECK: ### Modify:   %{{.*}} = begin_access [modify] [static] %1 : $*NEPair
+// CHECK-NEXT: ### Reachable access:
+// CHECK-NEXT: store,   destroy_addr %{{.*}} : $*NE
+// CHECK-NEXT: store,   copy_addr %2 to %{{.*}} : $*NE
+// CHECK-NEXT: outgoingArgument,   return %{{.*}} : $()
+// CHECK-NEXT: testFieldWriteNotAssign: local_variable_reachable_uses with: %1, @instruction
+sil [ossa] @testFieldWriteNotAssign : $@convention(thin) (@owned NE, @inout NEPair, @in_guaranteed NE) -> () {
+bb0(%0 : @owned $NE, %1 : $*NEPair, %2 : $*NE):
+  specify_test "local_variable_reachable_uses %1 @instruction"
+  %3 = begin_access [modify] [static] %1
+  %4 = struct_element_addr %3, #NEPair.first
+  %5 = struct_element_addr %1, #NEPair.first
+  destroy_addr %5
+  store %0 to [init] %4
+  end_access %3
+  %9 = struct_element_addr %1, #NEPair.second
+  copy_addr %2 to %9
+  %11 = tuple ()
+  return %11
+}
+
+// Writing the whole inout argument is a full assignment. The walk stops at the first one.
+//
+// CHECK-LABEL: testArgWriteAssign: local_variable_reachable_uses with: %0, @instruction
+// CHECK: ### Access map:
+// CHECK-NEXT: Access map for: %0 = argument of bb0 : $*NE
+// CHECK-DAG: assign: value, hasEscaped: false, store,   store %1 to [assign] %0 : $*NE
+// CHECK-DAG: assign: value, hasEscaped: false, store,   destroy_addr %0 : $*NE
+// CHECK-DAG: assign: value, hasEscaped: false, store,   copy_addr %2 to [init] %0 : $*NE
+// CHECK: ### Modify:   %{{.*}} = begin_access [modify] [static] %0 : $*NE
+// CHECK-NEXT: ### Reachable access:
+// CHECK-EMPTY:
+// CHECK-NEXT: testArgWriteAssign: local_variable_reachable_uses with: %0, @instruction
+sil [ossa] @testArgWriteAssign : $@convention(thin) (@inout NE, @owned NE, @in_guaranteed NE) -> () {
+bb0(%0 : $*NE, %1 : @owned $NE, %2 : $*NE):
+  specify_test "local_variable_reachable_uses %0 @instruction"
+  %3 = begin_access [modify] [static] %0
+  end_access %3
+  store %1 to [assign] %0
+  destroy_addr %0
+  copy_addr %2 to [init] %0
+  %8 = tuple ()
+  return %8
+}
+
+// Writing the whole box captured by a closure is a full assignment.
+//
+// CHECK-LABEL: testBoxArgWriteAssign: local_variable_reachable_uses with: %0, @instruction
+// CHECK: ### Access map:
+// CHECK-NEXT: Access map for: %0 = argument of bb0 : ${ var NE }
+// CHECK-DAG: assign: value, hasEscaped: false, store,   store %1 to [assign] %{{.*}} : $*NE
+// CHECK: ### Modify:   %{{.*}} = begin_access [modify] [dynamic] %{{.*}} : $*NE
+// CHECK-NEXT: ### Reachable access:
+// CHECK-EMPTY:
+// CHECK-NEXT: testBoxArgWriteAssign: local_variable_reachable_uses with: %0, @instruction
+sil [ossa] @testBoxArgWriteAssign : $@convention(thin) (@guaranteed { var NE }, @owned NE) -> () {
+bb0(%0 : @closureCapture @guaranteed ${ var NE }, %1 : @owned $NE):
+  %2 = project_box %0, 0
+  specify_test "local_variable_reachable_uses %0 @instruction"
+  %3 = begin_access [modify] [dynamic] %2
+  end_access %3
+  store %1 to [assign] %2
+  %6 = tuple ()
+  return %6
 }
 
 class C {}
