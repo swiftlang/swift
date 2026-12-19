@@ -86,11 +86,7 @@ public struct _MutexHandle: ~Copyable {
   @available(SwiftStdlib 6.0, *)
   @usableFromInline
   internal borrowing func _lock() {
-    // Note: We could probably merge this cas into a do/while style loop, but we
-    // really want to perform the strong variant before attempting to do weak
-    // ones in the loop.
-
-    var (exchanged, state) = storage.compareExchange(
+    let (exchanged, initial) = storage.compareExchange(
       expected: Self.unlocked,
       desired: Self.locked,
       successOrdering: .acquiring,
@@ -102,34 +98,22 @@ public struct _MutexHandle: ~Copyable {
       return
     }
 
-    while !exchanged {
-      // If we're not already contended, go ahead and transition the mutex state
-      // into being contended. If when we do this that the value stored there
-      // was unlocked, then we know we unintentionally acquired the lock. A
-      // weird quirk that occurs if this happens is that we go directly from
-      // unlocked -> contended when in fact the lock may not be contended.
-      // We may be able to do another atomic access and change it to locked if
-      // acquired it, but it may cause more problems than just potentially
-      // calling wake with no waiters.
-      if state != Self.contended, storage.exchange(
-        Self.contended,
-        ordering: .acquiring
-      ) == Self.unlocked {
-        // Locked!
-        return
-      }
+    // Contended. Mark the mutex contended before waiting, and after waking
+    // take it the same way, by exchanging in contended. If a woken waiter took
+    // it as locked, another waiter still blocked would never be woken: unlock
+    // only wakes a thread when it sees contended. (Taking it as contended when
+    // nobody else is waiting just costs a spurious wake at unlock.)
+    var state = initial
+    if state != Self.contended {
+      state = storage.exchange(Self.contended, ordering: .acquiring)
+    }
 
-      // Block until unlock has been called. This will return early if the call
-      // to unlock happened between attempting to acquire and attempting to
-      // wait while nobody else managed to acquire it yet.
+    while state != Self.unlocked {
+      // Block until unlock has been called. This returns early if the mutex
+      // is no longer contended (it was unlocked in the meantime).
       storage._wait(expected: Self.contended)
 
-      (exchanged, state) = storage.weakCompareExchange(
-        expected: Self.unlocked,
-        desired: Self.locked,
-        successOrdering: .acquiring,
-        failureOrdering: .relaxed
-      )
+      state = storage.exchange(Self.contended, ordering: .acquiring)
     }
 
     // Locked!
