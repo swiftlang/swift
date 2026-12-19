@@ -29,6 +29,7 @@ public struct FramePointerUnwinder<C: Context, M: MemoryReader>: Sequence, Itera
   var first: Bool
   var isAsync: Bool
   var done: Bool
+  var followAsyncFrames: Bool
 
   #if os(Linux) || os(Android)
   var images: ImageMap?
@@ -46,6 +47,25 @@ public struct FramePointerUnwinder<C: Context, M: MemoryReader>: Sequence, Itera
   public init(context: Context,
               images: ImageMap?,
               memoryReader: MemoryReader) {
+    self.init(context: context,
+              images: images,
+              memoryReader: memoryReader,
+              followAsyncFrames: true)
+  }
+
+  /// If `followAsyncFrames` is false, the unwinder never switches to the
+  /// async context chain, so it returns only the frames on the machine stack.
+  @_specialize(exported: true, kind: full, where C == HostContext, M == UnsafeLocalMemoryReader)
+  #if os(macOS) || os(Linux) || os(Android)
+  @_specialize(exported: true, kind: full, where C == HostContext, M == RemoteMemoryReader)
+  #endif
+  #if os(Linux) || os(Android)
+  @_specialize(exported: true, kind: full, where C == HostContext, M == MemserverMemoryReader)
+  #endif
+  public init(context: Context,
+              images: ImageMap?,
+              memoryReader: MemoryReader,
+              followAsyncFrames: Bool) {
 
     pc = Address(context.programCounter)
     fp = Address(context.framePointer)
@@ -54,6 +74,7 @@ public struct FramePointerUnwinder<C: Context, M: MemoryReader>: Sequence, Itera
     done = false
     asyncContext = 0
     reader = memoryReader
+    self.followAsyncFrames = followAsyncFrames
 
     // On Linux, the unwinder needs images in order to spot async frames
     #if os(Linux) || os(Android)
@@ -87,6 +108,10 @@ public struct FramePointerUnwinder<C: Context, M: MemoryReader>: Sequence, Itera
   @_specialize(exported: true, kind: full, where C == HostContext, M == MemserverMemoryReader)
   #endif
   private mutating func isAsyncPC(_ pc: Address) -> Bool {
+    guard followAsyncFrames else {
+      return false
+    }
+
     // On Linux, we need to examine the PC to see if this is an async frame
     #if os(Linux) || os(Android)
     guard let address = Backtrace.Address(pc) else {
@@ -211,6 +236,14 @@ public struct FramePointerUnwinder<C: Context, M: MemoryReader>: Sequence, Itera
           done = true
           return nil
         }
+
+        #if os(anyAppleOS) && (arch(arm64) || arch(arm64_32) || arch(x86_64))
+        // Clear the async frame flag so that we carry on walking the
+        // machine stack instead.
+        if !followAsyncFrames {
+          next &= ~(1 << 60)
+        }
+        #endif
 
         let strippedNext = stripPtrAuth(next)
         if strippedNext <= strippedFp || pc == 0 {

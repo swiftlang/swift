@@ -61,7 +61,8 @@ typedef int ErrorCode;
 enum class UnwindAlgorithm {
   Auto = 0,
   Fast = 1,
-  Precise = 2
+  Precise = 2,
+  FramePointer = 3
 };
 
 enum class OnOffTty {

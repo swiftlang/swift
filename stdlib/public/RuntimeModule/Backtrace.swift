@@ -92,6 +92,12 @@ public struct Backtrace: CustomStringConvertible, Sendable {
     /// On Darwin and on ELF platforms, this will use EH unwind
     /// information.  On Windows, it will use Win32 API functions.
     case precise
+
+    /// Walk the frame pointers without following async frames.
+    ///
+    /// The result shows the machine stack, including frames inside the
+    /// Swift runtime.  On Windows, this is the same as `.auto`.
+    @_spi(Unwinders) case framePointer
   }
 
   /// Represents an individual frame in a backtrace.
@@ -484,7 +490,7 @@ extension Backtrace {
       // Eventually it would be nice to support using DWARF EH unwind info
       // when doing .precise unwinding, rather than just using the frame
       // pointer unwinder.
-      case .auto, .fast, .precise:
+      case .auto, .fast, .precise, .framePointer:
         #if os(Windows)
         context.withNTContext { ntContext in
           let unwinder =
@@ -511,7 +517,8 @@ extension Backtrace {
         let unwinder =
           FramePointerUnwinder(context: context,
                                images: images,
-                               memoryReader: memoryReader)
+                               memoryReader: memoryReader,
+                               followAsyncFrames: algorithm != .framePointer)
         if let limit = limit {
           let limited = LimitSequence(unwinder,
                                       limit: limit,
