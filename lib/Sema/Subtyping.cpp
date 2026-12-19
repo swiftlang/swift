@@ -182,7 +182,8 @@ bool swift::constraints::isSubclassOf(Type candidateType, Type superclassType) {
 /// existential type. This check is approximate, because it disregards
 /// conditional conformance and parameterized protocol types.
 bool swift::constraints::isSubtypeOfExistentialType(Type candidateType,
-                                                    Type existentialType) {
+                                                    Type existentialType,
+                                                    bool allowMissing) {
   auto layout = existentialType->getExistentialLayout();
 
   if (auto layoutConstraint = layout.getLayoutConstraint()) {
@@ -198,7 +199,7 @@ bool swift::constraints::isSubtypeOfExistentialType(Type candidateType,
 
   return llvm::all_of(layout.getProtocols(), [&](ProtocolDecl *P) {
     auto result = TypeChecker::containsProtocol(candidateType, P,
-                                                /*allowMissing=*/false);
+                                                allowMissing);
     return result.first || result.second;
   });
 }
@@ -820,14 +821,15 @@ ConflictReason swift::constraints::checkConversion(ConformanceCache &cache,
     }
     case ConversionBehavior::Existential:
       // Existential-to-existential conversions.
-      if (!isSubtypeOfExistentialType(lhs, rhs))
+      if (!isSubtypeOfExistentialType(lhs, rhs, /*allowMissing=*/true))
         return ConflictFlag::Existential;
 
       break;
     case ConversionBehavior::ExistentialMetatype:
       // Existential metatype-to-existential metatype conversions.
       if (!isSubtypeOfExistentialType(lhs->getMetatypeInstanceType(),
-                                      rhs->getMetatypeInstanceType())) {
+                                      rhs->getMetatypeInstanceType(),
+                                      /*allowMissing=*/true)) {
         return ConflictFlag::Existential;
       }
 
@@ -915,7 +917,7 @@ ConflictReason swift::constraints::checkConversion(ConformanceCache &cache,
 
     case ConversionBehavior::Existential:
       // Concrete-to-existential conversions.
-      if (!isSubtypeOfExistentialType(lhs, rhs))
+      if (!isSubtypeOfExistentialType(lhs, rhs, /*allowMissing=*/true))
         return ConflictFlag::Existential;
 
       break;
@@ -927,7 +929,8 @@ ConflictReason swift::constraints::checkConversion(ConformanceCache &cache,
 
       // Concrete metatype-to-existential metatype conversions.
       if (!isSubtypeOfExistentialType(lhs->getMetatypeInstanceType(),
-                                      rhs->getMetatypeInstanceType())) {
+                                      rhs->getMetatypeInstanceType(),
+                                      /*allowMissing=*/true)) {
         return ConflictFlag::Existential;
       }
 

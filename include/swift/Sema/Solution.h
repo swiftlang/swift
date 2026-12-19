@@ -27,12 +27,20 @@ namespace swift {
 
 class Type;
 class GenericTypeParamType;
+class LiteralExpr;
 class TypeVariableType;
 
 namespace constraints {
 
 class ConstraintSystem;
 class SyntacticElementTarget;
+
+namespace inference {
+enum class AllowedBindingKind : uint8_t;
+}
+
+/// Which side of a conversion a conflicted type is on.
+enum class ConflictRole : uint8_t { From, To, Unknown };
 
 /// Structure for mapping a type that has been seen in a
 /// conflict, along with potentially sugared diagnostic-printable
@@ -43,12 +51,18 @@ class ConflictedType {
   Type diagnosticType;
   ConstraintLocator *locator;
   ConflictReason reason;
+  inference::AllowedBindingKind kind;
+  ConflictRole role;
+  /// The literal this type is the default of, if any.
+  LiteralExpr *literal;
 
 public:
   ConflictedType(CanType typeKey, Type diagnosticType,
-                 ConstraintLocator *locator, ConflictReason reason)
+                 ConstraintLocator *locator, ConflictReason reason,
+                 inference::AllowedBindingKind kind, ConflictRole role,
+                 LiteralExpr *literal = nullptr)
       : typeKey(typeKey), diagnosticType(diagnosticType), locator(locator),
-        reason(reason) {}
+        reason(reason), kind(kind), role(role), literal(literal) {}
   ConflictedType(const ConflictedType &) = delete;
   ConflictedType &operator=(const ConflictedType &) = delete;
 
@@ -56,6 +70,11 @@ public:
   Type getTypeForDiagnostics() { return diagnosticType; };
   ConstraintLocator *getLoc() { return locator; };
   ConflictReason getReason() { return reason; };
+  inference::AllowedBindingKind getKind() { return kind; };
+  void setKind(inference::AllowedBindingKind newKind) { kind = newKind; }
+  ConflictRole getRole() { return role; };
+  void setRole(ConflictRole newRole) { role = newRole; }
+  LiteralExpr *getLiteral() { return literal; };
 
   void print(llvm::raw_ostream &out);
 };
@@ -65,8 +84,14 @@ public:
 /// Note: it is likely to hold more data with merged types a few
 /// PRs down the road
 struct AmbiguousBindings {
-  llvm::DenseMap<TypeVariableType *, llvm::SmallSetVector<ConflictedType *, 4>>
+  /// Conflicted types per type variable, each type at each locator once.
+  llvm::DenseMap<
+      TypeVariableType *,
+      llvm::SetVector<ConflictedType *, llvm::SmallVector<ConflictedType *, 4>,
+                      llvm::SmallDenseSet<ConflictedType *, 4>>>
       conflictMap;
+  llvm::DenseMap<TypeVariableType *, llvm::SmallSetVector<ConstraintFix *, 4>>
+      inScopeCFixes;
 
   void print(llvm::raw_ostream &out) const;
 };
@@ -293,6 +318,8 @@ public:
   Type getParamType(bool lookThroughAutoclosure = true) const {
     return getParamTypeImpl(FnType, lookThroughAutoclosure);
   }
+
+  /// \returns the raw type, including potentially type variable,
 
   /// \returns The interface type of the parameter which the argument is being
   /// applied to.
@@ -804,14 +831,19 @@ public:
 namespace llvm {
 
 template <>
-struct DenseMapInfo<swift::constraints::ConflictedType> {
-  static unsigned getHashValue(swift::constraints::ConflictedType Val) {
-    return DenseMapInfo<swift::TypeBase *>::getHashValue(
-        Val.getKeyType().getPointer());
+struct DenseMapInfo<swift::constraints::ConflictedType *> {
+  static unsigned getHashValue(swift::constraints::ConflictedType *Val) {
+    return DenseMapInfo<swift::constraints::ConstraintLocator *>::getHashValue(
+        Val->getLoc());
   }
-  static bool isEqual(swift::constraints::ConflictedType LHS,
-                      swift::constraints::ConflictedType RHS) {
-    return LHS.getKeyType().getPointer() == RHS.getKeyType().getPointer();
+  static bool isEqual(swift::constraints::ConflictedType *LHS,
+                      swift::constraints::ConflictedType *RHS) {
+    if (LHS->getLoc() != RHS->getLoc())
+      return false;
+    return LHS->getKeyType()->isEqual(RHS->getKeyType()) ||
+           swift::constraints::isLikelyExactMatch(LHS->getKeyType(),
+                                                  RHS->getKeyType())
+               .value_or(true);
   }
 };
 

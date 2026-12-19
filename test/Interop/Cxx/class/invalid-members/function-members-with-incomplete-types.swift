@@ -209,7 +209,7 @@ func err() {
   gs.overloadsDiffNumArgs(inc) // expected-swift-error {{cannot convert value of type 'Never'}}
                                // expected-swift-error@-1 {{missing argument for parameter #2 in call}}
 
-  let _ = gs + inc    // expected-swift-error {{binary operator '+' cannot be applied}}
+  let _ = gs + inc    // expected-swift-error {{cannot convert between 'GoodStruct' as argument #1 and 'Never' as argument #2}}
 
   let _ = gs.begin()  // expected-swift-error {{'begin()' is unavailable: return type is unavailable in Swift}}
                       // expected-swift-error@-1 {{must be marked with 'unsafe'}}

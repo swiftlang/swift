@@ -44,8 +44,11 @@ std::optional<bool> isLikelyExactMatch(Type first, Type second);
 
 bool isSubclassOf(Type candidateType, Type superclassType);
 
+/// \p allowMissing accepts missing conformances such as Sendable, as the
+/// solver does.
 bool isSubtypeOfExistentialType(Type candidateType,
-                                Type existentialType);
+                                Type existentialType,
+                                bool allowMissing = false);
 
 enum class ConversionBehavior : unsigned {
   /// Most nominal types, archetypes, empty tuple.

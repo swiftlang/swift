@@ -78,6 +78,15 @@ ConformanceCache::checkConformanceWithoutContext(Type type, ProtocolDecl *proto)
   }
 }
 
+bool ConformanceCache::checkProtocolOrLiteralConformance(
+    Type type, ProtocolDecl *protocol) {
+  if (protocol->isSpecificProtocol(
+          KnownProtocolKind::ExpressibleByArrayLiteral) &&
+      (type->isInlineArray() || type->is_InlineArray()))
+    return true;
+  return !lookupConformance(type, protocol).isInvalid();
+}
+
 /// If we have:
 ///
 /// T conv $T0
@@ -218,8 +227,8 @@ bool ConformanceCache::checkTransitiveSupertypeConformance(
   auto behavior = getConversionBehavior(type);
   if (isConformanceTransitiveForSupertype(behavior, proto)) {
     // Unwrap InOut and LValue type.
-    return !lookupConformance(type->getWithoutSpecifierType(), proto)
-        .isInvalid();
+    return checkProtocolOrLiteralConformance(type->getWithoutSpecifierType(),
+                                             proto);
   }
   return true;
 }
@@ -327,8 +336,8 @@ bool ConformanceCache::checkTransitiveSubtypeConformance(
   auto behavior = getConversionBehavior(type);
   if (isConformanceTransitiveForSubtype(behavior, proto)) {
     // Unwrap InOut and LValue type.
-    return !lookupConformance(type->getWithoutSpecifierType(), proto)
-        .isInvalid();
+    return checkProtocolOrLiteralConformance(type->getWithoutSpecifierType(),
+                                             proto);
   }
   return true;
 }

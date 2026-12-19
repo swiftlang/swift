@@ -6,5 +6,5 @@ func f(_: String) -> [UInt8] {
 }
 
 func g(s: String) {
-  let _: [UInt8] = s.map(f) // expected-error {{failed to produce diagnostic for expression; please submit a bug report}}
+  let _: [UInt8] = s.map(f) // expected-error {{cannot convert value of type '(String) -> [UInt8]' to expected argument type '(String.Element) -> T' (aka '(Character) -> T')}}
 }

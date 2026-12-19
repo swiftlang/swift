@@ -74,6 +74,10 @@ struct ConformanceCache {
   std::optional<ProtocolConformanceRef>
   checkConformanceWithoutContext(Type type, ProtocolDecl *proto);
 
+  /// Check whether the given type conforms to the given protocol, also
+  /// accepting literal protocols the solver satisfies without a conformance.
+  bool checkProtocolOrLiteralConformance(Type type, ProtocolDecl *P);
+
   /// Suppose we are given a type T and a protocol P, and U conv T for
   /// some type U; if U conforms to P, does it follow that T conforms to P?
   bool checkTransitiveSubtypeConformance(Type type, ProtocolDecl *proto);

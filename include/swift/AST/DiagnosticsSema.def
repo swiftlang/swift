@@ -396,6 +396,18 @@ ERROR(cannot_convert_argument_value,none,
       "cannot convert value of type %0 to expected argument type %1",
       (Type,Type))
 
+ERROR(cannot_convert_argument_value_general_type,none,
+      "cannot convert value of type %0 for use in overloaded function; changing to %1 reduces ambiguity",
+      (Type,Type))
+
+ERROR(cannot_covert_argument_value_ambiguous_list2,none,
+      "cannot convert value of type %0 due to ambiguous options: both %1 and %2 could be intended",
+      (Type,Type,Type))
+
+ERROR(cannot_convert_argument_value_generic_params,none,
+      "cannot convert value of type %0 for use in overloaded function; looking for a type like %1",
+      (Type,Type))
+
 ERROR(cannot_convert_unresolved_key_path_argument_value,none,
       "cannot convert value of key path type to expected argument type %0",
       (Type))
@@ -428,6 +440,19 @@ ERROR(cannot_convert_argument_value_generic,none,
 ERROR(conflicting_arguments_for_generic_parameter,none,
       "conflicting arguments to generic parameter %0 (%1)",
       (Type, StringRef))
+ERROR(conflicting_types_for_generic_parameter,none,
+      "conflicting types for generic parameter %0 (%1)",
+      (Type, StringRef))
+ERROR(cannot_convert_conflicting_types,none,
+      "cannot convert between %0", (StringRef))
+ERROR(cannot_convert_among_conflicting_types,none,
+      "cannot convert among %0", (StringRef))
+NOTE(conflicting_type_at_another_call_site,none,
+     "%0 at argument #%1 at another call site", (Type, unsigned))
+NOTE(conflicting_type_use,none,
+     "%0 %select{as argument #%2|from the 'then' branch|from the 'else' branch|"
+     "from branch #%2 of the 'if'|from case #%2 of the 'switch'}1",
+     (Type, unsigned, unsigned))
 NOTE(generic_parameter_inferred_from_closure,none,
      "generic parameter %0 inferred as %1 from closure return expression",
      (Type, Type))
