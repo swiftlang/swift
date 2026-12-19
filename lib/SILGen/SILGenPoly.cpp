@@ -7389,7 +7389,7 @@ SILGenFunction::emitVTableThunk(SILDeclRef base,
     SmallVector<SILValue, 4> derivedYields;
     auto tokenAndCleanups = emitBeginApplyWithRethrow(
         loc, derivedRef, SILType::getPrimitiveObjectType(derivedFTy),
-        canUnwindAccessorDeclRef(base), subs, args, derivedYields);
+        /*canUnwind*/ true, subs, args, derivedYields);
     auto token = std::get<0>(tokenAndCleanups);
     auto abortCleanup = std::get<1>(tokenAndCleanups);
     auto allocation = std::get<2>(tokenAndCleanups);
@@ -7914,8 +7914,8 @@ void SILGenFunction::emitProtocolWitness(
   case SILCoroutineKind::YieldOnce2: {
     SmallVector<SILValue, 4> witnessYields;
     auto tokenAndCleanups = emitBeginApplyWithRethrow(
-        loc, witnessFnRef, witnessSILTy, canUnwindAccessorDeclRef(requirement),
-        witnessSubs, args, witnessYields);
+        loc, witnessFnRef, witnessSILTy, /*canUnwind*/ true, witnessSubs, args,
+        witnessYields);
     auto token = std::get<0>(tokenAndCleanups);
     auto abortCleanup = std::get<1>(tokenAndCleanups);
     auto allocation = std::get<2>(tokenAndCleanups);

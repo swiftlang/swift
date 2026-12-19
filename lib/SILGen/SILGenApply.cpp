@@ -5770,7 +5770,7 @@ SILValue SILGenFunction::emitEndApplyWithRethrow(
 void SILGenFunction::emitYield(SILLocation loc,
                                MutableArrayRef<ArgumentSource> valueSources,
                                ArrayRef<AbstractionPattern> origTypes,
-                               JumpDest unwindDest) {
+                               JumpDest unwindDest, bool isSynthesized) {
   assert(valueSources.size() == origTypes.size());
 
   ArgumentScope evalScope(*this, loc);
@@ -5800,15 +5800,39 @@ void SILGenFunction::emitYield(SILLocation loc,
   if (!delayedArgs.empty())
     emitDelayedArguments(*this, delayedArgs, yieldArgs);
 
-  emitRawYield(loc, yieldArgs, unwindDest, /*unique*/ false);
+  // A synthesized accessor body is a forwarder (to another ABI's entry point,
+  // to a requirement from its default implementation, or to the storage it
+  // wraps).  When aborted, it aborts what it accesses, so that the accessor
+  // that was written decides what an abort does.  (Without CoroutineAccessors,
+  // keep the historical behavior of ending the forwarded access normally.)
+  bool forwardsUnwind =
+      isSynthesized &&
+      getASTContext().LangOpts.hasFeature(Feature::CoroutineAccessors);
+  emitRawYield(loc, yieldArgs, unwindDest, /*unique*/ false,
+               /*unwindResumes*/ !isSynthesized && yieldStmtIgnoresUnwind(),
+               forwardsUnwind ? IsForUnwind : NotForUnwind);
 
   evalScope.pop();
+}
+
+/// The spelling decides: `yielding borrow` and `yielding mutate` always run to
+/// completion, while `_read` and `_modify` (even when remapped to the yielding
+/// kinds) skip the code after the `yield` when the caller aborts.  Because the
+/// choice is expressed in the body's control flow, it holds whichever ABI the
+/// accessor is lowered to, and wherever the body is inlined.
+bool SILGenFunction::yieldStmtIgnoresUnwind() {
+  auto *accessor = dyn_cast_or_null<AccessorDecl>(FunctionDC->getAsDecl());
+  return accessor &&
+         requiresFeatureCoroutineAccessors(accessor->getAccessorKind()) &&
+         !accessor->isSpelledWithLegacyCoroutineSyntax();
 }
 
 void SILGenFunction::emitRawYield(SILLocation loc,
                                   ArrayRef<ManagedValue> yieldArgs,
                                   JumpDest unwindDest,
-                                  bool isUniqueYield) {
+                                  bool isUniqueYield,
+                                  bool unwindResumes,
+                                  ForUnwind_t unwindCleanups) {
   SmallVector<SILValue, 4> yieldValues;
   auto yieldInfos = F.getLoweredFunctionType()->getYields();
   for (auto i : indices(yieldArgs)) {
@@ -5831,6 +5855,20 @@ void SILGenFunction::emitRawYield(SILLocation loc,
   // The normal continuation block.
   auto resumeBB = createBasicBlock();
 
+  // If an abort resumes the coroutine, both edges of the yield continue with
+  // the same code.
+  if (unwindResumes) {
+    auto unwindBB = createBasicBlock();
+    auto continueBB = createBasicBlock();
+    B.createYield(loc, yieldValues, resumeBB, unwindBB);
+    B.emitBlock(unwindBB);
+    B.createBranch(loc, continueBB);
+    B.emitBlock(resumeBB);
+    B.createBranch(loc, continueBB);
+    B.emitBlock(continueBB);
+    return;
+  }
+
   // The unwind block.  We can use the dest block we were passed
   // directly if there are no active cleanups between here and it.
   bool requiresSeparateUnwindBB =
@@ -5847,7 +5885,7 @@ void SILGenFunction::emitRawYield(SILLocation loc,
   if (requiresSeparateUnwindBB) {
     SILGenSavedInsertionPoint savedIP(*this, unwindBB,
                                       FunctionSection::Postmatter);
-    Cleanups.emitBranchAndCleanups(unwindDest, loc);
+    Cleanups.emitBranchAndCleanups(unwindDest, loc, {}, unwindCleanups);
   }
 
   // Emit the resumption path.
@@ -7217,22 +7255,6 @@ ManagedValue SILGenFunction::emitAddressorAccessor(
   return ManagedValue::forLValue(address);
 }
 
-bool SILGenFunction::canUnwindAccessorDeclRef(SILDeclRef accessorRef) {
-  auto *accessor =
-      dyn_cast_or_null<AccessorDecl>(accessorRef.getAbstractFunctionDecl());
-  ASSERT(accessor && "only accessors can unwind");
-  auto kind = accessor->getAccessorKind();
-  ASSERT(isYieldingAccessor(kind) && "only yielding accessors can unwind");
-  if (!requiresFeatureCoroutineAccessors(kind)) {
-    // Legacy _read and _modify can unwind, skipping
-    // the second half of the coroutine
-    return true;
-  }
-  // `yielding borrow` and `yielding mutate` coroutines
-  // never unwind; they always run to completion
-  return false;
-}
-
 CleanupHandle
 SILGenFunction::emitCoroutineAccessor(SILLocation loc, SILDeclRef accessor,
                                       SubstitutionMap substitutions,
@@ -7268,7 +7290,10 @@ SILGenFunction::emitCoroutineAccessor(SILLocation loc, SILDeclRef accessor,
 
   emission.addCallSite(loc, std::move(subscriptIndices));
 
-  emission.setCanUnwind(canUnwindAccessorDeclRef(accessor));
+  // An access that exits by unwinding is always aborted.  Whether the
+  // accessor then skips the code after its `yield` is decided by the
+  // accessor's own body; see yieldStmtIgnoresUnwind().
+  emission.setCanUnwind(true);
 
   auto endApplyHandle = emission.applyCoroutine(yields);
 

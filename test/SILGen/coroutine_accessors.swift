@@ -117,7 +117,7 @@ public var irm: Int {
 // CHECK-stable:       end_access [[SELF_ACCESS]]
 // CHECK-stable:       dealloc_stack [[ALLOCATION]]
 // CHECK-stable:     [[UNWIND_BB]]:
-// CHECK-stable:       end_apply [[TOKEN]]
+// CHECK-stable:       abort_apply [[TOKEN]]
 // CHECK-stable:       dealloc_stack [[ALLOCATION]]
 // CHECK-stable:       end_access [[SELF_ACCESS]]
 // CHECK-stable:       unwind
@@ -154,7 +154,7 @@ public var irm: Int {
 // CHECK:      dealloc_stack [[OLD_VALUE_ADDR]]
 // CHECK:      return [[OLD_VALUE]]
 // CHECK:    bb2([[ERROR:%[^,]+]] : @owned $any Error):
-// CHECK:      end_apply [[TOKEN]]
+// CHECK:      abort_apply [[TOKEN]]
 // CHECK:      dealloc_stack [[ALLOCATION]]
 // CHECK:      end_access [[SELF_ACCESS]]
 // CHECK:      dealloc_stack [[NEW_VALUE_ADDR]]

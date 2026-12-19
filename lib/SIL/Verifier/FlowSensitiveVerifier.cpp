@@ -22,6 +22,12 @@ using namespace swift::silverifier;
 
 namespace {
 
+static bool isYieldOnce(SILFunction *F) {
+  auto kind = F->getLoweredFunctionType()->getCoroutineKind();
+  return kind == SILCoroutineKind::YieldOnce ||
+         kind == SILCoroutineKind::YieldOnce2;
+}
+
 enum class CFGState {
   /// No special rules are in play.
   Normal,
@@ -297,6 +303,32 @@ void swift::silverifier::verifyFlowSensitiveRules(SILFunction *F) {
   SmallVector<std::optional<DeadEndRegionState>> deadEndRegionStates;
   deadEndRegionStates.resize(deadEnds.getNumDeadEndRegions());
 
+  // In a yield-once coroutine, a yield's unwind path may join the code after
+  // its resume edge (for a coroutine that runs to completion even when
+  // aborted), but no other code: in particular, not code before the yield.
+  // The joined code is checked as part of the resume path, which has this
+  // state.  (The yield_once rule isn't checked in the raw stage.)
+  llvm::SmallPtrSet<SILBasicBlock *, 16> reachableFromResume;
+  const CFGState resumeCFGState =
+      isYieldOnce(F) && F->getFunctionStage() != SILStage::Raw
+          ? CFGState::YieldOnceResume
+          : CFGState::Normal;
+  if (isYieldOnce(F)) {
+    SmallVector<SILBasicBlock *, 16> resumeWorklist;
+    for (auto &bb : *F)
+      if (auto *yield = dyn_cast<YieldInst>(bb.getTerminator()))
+        resumeWorklist.push_back(yield->getResumeBB());
+    // Don't continue past another yield: its unwind path isn't this
+    // resume path.  (A second yield is diagnosed elsewhere.)
+    while (!resumeWorklist.empty()) {
+      auto *bb = resumeWorklist.pop_back_val();
+      if (reachableFromResume.insert(bb).second &&
+          !isa<YieldInst>(bb->getTerminator()))
+        resumeWorklist.append(bb->getSuccessorBlocks().begin(),
+                              bb->getSuccessorBlocks().end());
+    }
+  }
+
   // Do a traversal of the basic blocks.
   // Note that we intentionally don't verify these properties in blocks
   // that can't be reached from the entry block.
@@ -469,9 +501,7 @@ void swift::silverifier::verifyFlowSensitiveRules(SILFunction *F) {
         } else {
           require(state.CFG != CFGState::YieldUnwind,
                   "encountered 'return' or 'throw' when on unwind path");
-          if (isa<ReturnInst>(term) &&
-              F->getLoweredFunctionType()->getCoroutineKind() ==
-                  SILCoroutineKind::YieldOnce &&
+          if (isa<ReturnInst>(term) && isYieldOnce(F) &&
               F->getFunctionStage() != SILStage::Raw) {
             require(state.CFG == CFGState::YieldOnceResume,
                     "encountered 'return' before yielding a value in "
@@ -493,7 +523,20 @@ void swift::silverifier::verifyFlowSensitiveRules(SILFunction *F) {
       auto successors = term->getSuccessors();
       for (auto i : indices(successors)) {
         SILBasicBlock *succBB = successors[i].getBB();
-        auto succStateRef = move_if(state, i + 1 == successors.size());
+
+        // The unwind path of a yield may join the code that follows its
+        // resumption (for a coroutine that runs to completion even when
+        // aborted), but no other code.  From there on, it is the resume path.
+        std::optional<BBState> joinedResumeState;
+        if (state.CFG == CFGState::YieldUnwind &&
+            reachableFromResume.count(succBB)) {
+          joinedResumeState.emplace(state);
+          joinedResumeState->CFG = resumeCFGState;
+        }
+        auto succStateRef =
+            joinedResumeState
+                ? move_if(*joinedResumeState, true)
+                : move_if(state, i + 1 == successors.size());
 
         // Some successors (currently just `yield`) have state
         // transitions on the edges themselves. Fortunately,
@@ -595,8 +638,7 @@ void swift::silverifier::verifyFlowSensitiveRules(SILFunction *F) {
 
               // We check the yield_once rule in the mandatory analyses,
               // so we can't assert it yet in the raw stage.
-            } else if (F->getLoweredFunctionType()->getCoroutineKind() ==
-                           SILCoroutineKind::YieldOnce &&
+            } else if (isYieldOnce(F) &&
                        F->getFunctionStage() != SILStage::Raw) {
               insertedState.CFG = CFGState::YieldOnceResume;
             }

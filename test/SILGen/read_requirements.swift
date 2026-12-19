@@ -61,7 +61,7 @@ public protocol P1 : ~Copyable {
 // CHECK:      [[FAILURE]]:
 // CHECK:        end_borrow [[VALUE_BORROW]]
 // CHECK:        destroy_value [[VALUE_COPY]]
-// CHECK:        end_apply [[TOKEN]]
+// CHECK:        abort_apply [[TOKEN]]
 // CHECK:        unwind
 // CHECK-LABEL: } // end sil function '$s17read_requirements2P1P4ubgsAA1UVvy'
 
@@ -81,7 +81,7 @@ public protocol P1 : ~Copyable {
 // CHECK:         end_apply [[TOKEN]]
 // CHECK:         end_access [[SELF_ACCESS]]
 // CHECK:       [[FAILURE]]:
-// CHECK:         end_apply [[TOKEN]]
+// CHECK:         abort_apply [[TOKEN]]
 // CHECK:         end_access [[SELF_ACCESS]]
 // CHECK:         unwind
 // CHECK-LABEL: } // end sil function '$s17read_requirements2P1P4ubgsAA1UVvx'
@@ -133,7 +133,7 @@ public protocol P3 : ~Copyable {
 // CHECK:       [[BASIC_BLOCK2]]:
 // CHECK:         end_borrow [[VALUE_BORROW]]
 // CHECK:         destroy_value [[VALUE]]
-// CHECK:         end_apply [[TOKEN]]
+// CHECK:         abort_apply [[TOKEN]]
 // CHECK:         unwind
 // CHECK-LABEL: } // end sil function '$s17read_requirements2P3P2urAA1UVvy'
 }
@@ -236,7 +236,7 @@ public struct ImplAStored : ~Copyable & P1 {
 // CHECK:         end_borrow [[SELF]]
 // CHECK:         return
 // CHECK:       bb2:
-// CHECK:         end_apply [[TOKEN]]
+// CHECK:         abort_apply [[TOKEN]]
 // CHECK:         dealloc_stack [[ALLOCATION]]
 // CHECK:         end_borrow [[SELF]]
 // CHECK:         unwind
@@ -288,7 +288,7 @@ public struct ImplBStored : ~Copyable & P2 {
 // CHECK:         end_borrow [[SELF]]
 // CHECK:         return
 // CHECK:       [[FAILURE]]:
-// CHECK:         end_apply [[TOKEN]]
+// CHECK:         abort_apply [[TOKEN]]
 // CHECK:         dealloc_stack [[ALLOCATION]]
 // CHECK:         end_borrow [[SELF]]
 // CHECK:         unwind
@@ -394,7 +394,7 @@ public struct ImplCStored : ~Copyable & P3 {
 // CHECK:         end_borrow [[SELF]]
 // CHECK:         return
 // CHECK:       [[FAILURE]]:
-// CHECK:         end_apply [[TOKEN]]
+// CHECK:         abort_apply [[TOKEN]]
 // CHECK:         dealloc_stack [[ALLOCATION]]
 // CHECK:         end_borrow [[SELF]]
 // CHECK:         unwind
@@ -494,14 +494,14 @@ struct ImplACoroutineAccessors : ~Copyable & P1 {
 // CHECK:         yield [[VALUE]]
 // CHECK-SAME:             resume [[SUCCESS:bb[0-9]+]]
 // CHECK-SAME:             unwind [[FAILURE:bb[0-9]+]]
-// CHECK:       [[SUCCESS]]:
+// CHECK:       [[CONTINUE:bb[0-9]+]]:
 // CHECK:         end_borrow [[BORROW]]
 // CHECK:         destroy_value [[COPY]]
 // CHECK:         return
 // CHECK:       [[FAILURE]]:
-// CHECK:         end_borrow [[BORROW]]
-// CHECK:         destroy_value [[COPY]]
-// CHECK:         unwind
+// CHECK-NEXT:    br [[CONTINUE]]
+// CHECK:       [[SUCCESS]]:
+// CHECK-NEXT:    br [[CONTINUE]]
 // CHECK-LABEL: } // end sil function '$s17read_requirements23ImplACoroutineAccessorsV4ubgsAA1UVvy'
 // CHECK-LABEL: sil{{.*}} [ossa] @$s17read_requirements23ImplACoroutineAccessorsVAA2P1A2aDP4ubgsAA1UVvrTW : {{.*}} {
 // CHECK:       bb0(
@@ -548,7 +548,7 @@ struct ImplACoroutineAccessors : ~Copyable & P1 {
 // CHECK:       [[FAILURE]]:
 // CHECK:         end_borrow [[VALUE_BORROW]]
 // CHECK:         destroy_value [[VALUE_COPY]]
-// CHECK:         end_apply [[TOKEN]]
+// CHECK:         abort_apply [[TOKEN]]
 // CHECK:         dealloc_stack [[ALLOCATION]]
 // CHECK:         end_borrow [[BORROW]]
 // CHECK:         destroy_value [[COPY]]
@@ -570,7 +570,7 @@ struct ImplACoroutineAccessors : ~Copyable & P1 {
 // CHECK:         end_borrow [[SELF]]
 // CHECK:         return
 // CHECK:       [[FAILURE]]:
-// CHECK:         end_apply [[TOKEN]]
+// CHECK:         abort_apply [[TOKEN]]
 // CHECK:         dealloc_stack [[ALLOCATION]]
 // CHECK:         end_borrow [[SELF]]
 // CHECK:         unwind
@@ -601,14 +601,14 @@ public struct ImplBCoroutineAccessors : ~Copyable & P2 {
 // CHECK:         yield [[VALUE]]
 // CHECK-SAME:             resume [[SUCCESS:bb[0-9]+]]
 // CHECK-SAME:             unwind [[FAILURE:bb[0-9]+]]
-// CHECK:       [[SUCCESS]]:
+// CHECK:       [[CONTINUE:bb[0-9]+]]:
 // CHECK:         end_borrow [[BORROW]]
 // CHECK:         destroy_value [[COPY]]
 // CHECK:         return
 // CHECK:       [[FAILURE]]:
-// CHECK:         end_borrow [[BORROW]]
-// CHECK:         destroy_value [[COPY]]
-// CHECK:         unwind
+// CHECK-NEXT:    br [[CONTINUE]]
+// CHECK:       [[SUCCESS]]:
+// CHECK-NEXT:    br [[CONTINUE]]
 // CHECK-LABEL: } // end sil function '$s17read_requirements23ImplBCoroutineAccessorsV3ursAA1UVvy'
 // CHECK-LABEL: sil{{.*}} [ossa] @$s17read_requirements23ImplBCoroutineAccessorsVAA2P2A2aDP3ursAA1UVvyTW : {{.*}} {
 // CHECK:       bb0(
@@ -626,7 +626,7 @@ public struct ImplBCoroutineAccessors : ~Copyable & P2 {
 // CHECK:         end_borrow [[SELF]]
 // CHECK:         return
 // CHECK:       [[FAILURE]]:
-// CHECK:         end_apply [[TOKEN]]
+// CHECK:         abort_apply [[TOKEN]]
 // CHECK:         dealloc_stack [[ALLOCATION]]
 // CHECK:         end_borrow [[SELF]]
 // CHECK:         unwind
@@ -654,14 +654,14 @@ public struct ImplCCoroutineAccessors : ~Copyable & P3 {
 // CHECK:         yield [[VALUE]]
 // CHECK-SAME:             resume [[SUCCESS:bb[0-9]+]]
 // CHECK-SAME:             unwind [[FAILURE:bb[0-9]+]]
-// CHECK:       [[SUCCESS]]:
+// CHECK:       [[CONTINUE:bb[0-9]+]]:
 // CHECK:         end_borrow [[BORROW]]
 // CHECK:         destroy_value [[COPY]]
 // CHECK:         return
 // CHECK:       [[FAILURE]]:
-// CHECK:         end_borrow [[BORROW]]
-// CHECK:         destroy_value [[COPY]]
-// CHECK:         unwind
+// CHECK-NEXT:    br [[CONTINUE]]
+// CHECK:       [[SUCCESS]]:
+// CHECK-NEXT:    br [[CONTINUE]]
 // CHECK-LABEL: } // end sil function '$s17read_requirements23ImplCCoroutineAccessorsV2urAA1UVvy'
 // ImplCCoroutineAccessors writes `ur` using `yielding borrow`, so `!yield`
 // (vy) is the primary implementation and this `!read` (vr) is only an
@@ -698,7 +698,7 @@ public struct ImplCCoroutineAccessors : ~Copyable & P3 {
 // CHECK-stable:       [[FAILURE]]:
 // CHECK-stable:         end_borrow [[VALUE_BORROW]]
 // CHECK-stable:         destroy_value [[VALUE_COPY]]
-// CHECK-stable:         end_apply [[TOKEN]]
+// CHECK-stable:         abort_apply [[TOKEN]]
 // CHECK-stable:         dealloc_stack [[ALLOCATION]]
 // CHECK-stable:         end_borrow [[BORROW]]
 // CHECK-stable:         destroy_value [[COPY]]
@@ -743,7 +743,7 @@ public struct ImplCCoroutineAccessors : ~Copyable & P3 {
 // CHECK:         end_borrow [[SELF]]
 // CHECK:         return
 // CHECK:       [[FAILURE]]:
-// CHECK:         end_apply [[TOKEN]]
+// CHECK:         abort_apply [[TOKEN]]
 // CHECK:         dealloc_stack [[ALLOCATION]]
 // CHECK:         end_borrow [[SELF]]
 // CHECK:         unwind
@@ -855,7 +855,7 @@ public struct ImplAGetSet : P1 {
 // CHECK:         dealloc_stack [[ALLOCATION]]
 // CHECK:         return
 // CHECK:       [[FAILURE]]:
-// CHECK:         end_apply [[TOKEN]]
+// CHECK:         abort_apply [[TOKEN]]
 // CHECK:         dealloc_stack [[ALLOCATION]]
 // CHECK:         unwind
 // CHECK-LABEL: } // end sil function '$s17read_requirements11ImplAGetSetVAA2P1A2aDP4ubgsAA1UVvyTW'
@@ -918,7 +918,7 @@ public struct ImplBGetSet : P2 {
 // CHECK:         dealloc_stack [[ALLOCATION]]
 // CHECK:         return
 // CHECK:       [[FAILURE]]:
-// CHECK:         end_apply [[TOKEN]]
+// CHECK:         abort_apply [[TOKEN]]
 // CHECK:         dealloc_stack [[ALLOCATION]]
 // CHECK:         unwind
 // CHECK-LABEL: } // end sil function '$s17read_requirements11ImplBGetSetVAA2P2A2aDP3ursAA1UVvyTW'
@@ -1027,7 +1027,7 @@ public struct ImplCGetSet : P3 {
 // CHECK:         dealloc_stack [[ALLOCATION]]
 // CHECK:         return
 // CHECK:       [[FAILURE]]:
-// CHECK:         end_apply [[TOKEN]]
+// CHECK:         abort_apply [[TOKEN]]
 // CHECK:         dealloc_stack [[ALLOCATION]]
 // CHECK:         unwind
 // CHECK-LABEL: } // end sil function '$s17read_requirements11ImplCGetSetVAA2P3A2aDP2urAA1UVvyTW'
@@ -1149,7 +1149,7 @@ public struct ImplAUnsafeAddressors : P1 {
 // CHECK:         dealloc_stack [[ALLOCATION]]
 // CHECK:         return
 // CHECK:       [[FAILURE]]:
-// CHECK:         end_apply [[TOKEN]]
+// CHECK:         abort_apply [[TOKEN]]
 // CHECK:         dealloc_stack [[ALLOCATION]]
 // CHECK:         unwind
 // CHECK-LABEL: } // end sil function '$s17read_requirements21ImplAUnsafeAddressorsVAA2P1A2aDP4ubgsAA1UVvyTW'
@@ -1218,7 +1218,7 @@ public struct ImplBUnsafeAddressors : P2 {
 // CHECK:         dealloc_stack [[ALLOCATION]]
 // CHECK:         return
 // CHECK:       [[FAILURE]]:
-// CHECK:         end_apply [[TOKEN]]
+// CHECK:         abort_apply [[TOKEN]]
 // CHECK:         dealloc_stack [[ALLOCATION]]
 // CHECK:         unwind
 // CHECK-LABEL: } // end sil function '$s17read_requirements21ImplBUnsafeAddressorsVAA2P2A2aDP3ursAA1UVvyTW'
@@ -1343,7 +1343,7 @@ public struct ImplCUnsafeAddressors : P3 {
 // CHECK:         dealloc_stack [[ALLOCATION]]
 // CHECK:         return
 // CHECK:       [[FAILURE]]:
-// CHECK:         end_apply [[TOKEN]]
+// CHECK:         abort_apply [[TOKEN]]
 // CHECK:         dealloc_stack [[ALLOCATION]]
 // CHECK:         unwind
 // CHECK-LABEL: } // end sil function '$s17read_requirements21ImplCUnsafeAddressorsVAA2P3A2aDP2urAA1UVvyTW'

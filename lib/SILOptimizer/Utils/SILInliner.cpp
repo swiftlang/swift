@@ -94,6 +94,43 @@ bool SILInliner::canInlineApplySite(FullApplySite apply) {
 
 namespace {
 
+/// Clones the inlined unwind path of a coroutine that, after an abort, reaches
+/// code that its resume path also reaches.  The copy leaves through the
+/// abort_apply's continuation instead of the end_apply's.
+class InlinedUnwindPathCloner : public SILCloner<InlinedUnwindPathCloner> {
+  friend class SILCloner<InlinedUnwindPathCloner>;
+  friend class SILInstructionVisitor<InlinedUnwindPathCloner>;
+
+  SILBasicBlock *EndApplyReturnBB;
+  SILBasicBlock *AbortApplyReturnBB;
+
+public:
+  InlinedUnwindPathCloner(SILFunction &F, SILBasicBlock *endApplyReturnBB,
+                          SILBasicBlock *abortApplyReturnBB)
+      : SILCloner(F), EndApplyReturnBB(endApplyReturnBB),
+        AbortApplyReturnBB(abortApplyReturnBB) {}
+
+  SILBasicBlock *clone(SILBasicBlock *unwindEntryBB) {
+    cloneReachableBlocks(unwindEntryBB, {EndApplyReturnBB, AbortApplyReturnBB});
+    return remapBasicBlock(unwindEntryBB);
+  }
+
+protected:
+  SILBasicBlock *remapBasicBlock(SILBasicBlock *BB) {
+    if (BB == EndApplyReturnBB)
+      return AbortApplyReturnBB;
+    return SILCloner::remapBasicBlock(BB);
+  }
+
+  /// Values defined outside the cloned region are used as they are.
+  SILValue getMappedValue(SILValue value) {
+    SILBasicBlock *parent = value->getParentBlock();
+    if (!parent || !isBlockCloned(parent))
+      return value;
+    return SILCloner::getMappedValue(value);
+  }
+};
+
 /// Utility class for rewiring control-flow of inlined begin_apply functions.
 class BeginApplySite {
   SILBuilder *Builder;
@@ -107,6 +144,8 @@ class BeginApplySite {
   AbortApplyInst *AbortApply = nullptr;
   SILBasicBlock *AbortApplyBB = nullptr;
   SILBasicBlock *AbortApplyReturnBB = nullptr;
+  // The inlined unwind successor of the callee's yield.
+  SILBasicBlock *UnwindEntryBB = nullptr;
 
   SmallVector<EndBorrowInst *, 2> EndBorrows;
 
@@ -247,6 +286,7 @@ public:
         SILBuilder abortBuilder(AbortApplyBB, Builder->getBuilderContext(),
                                 AbortApply->getDebugScope());
         auto unwindBB = remapBlock(yield->getUnwindBB());
+        UnwindEntryBB = unwindBB;
         for (auto *bbi : guaranteedYields) {
           abortBuilder.createEndBorrow(AbortApply->getLoc(), bbi);
         }
@@ -260,9 +300,16 @@ public:
     // are null, it's because there weren't any of the corresponding
     // instructions in the caller.  That means this entire path is
     // unreachable.
+    //
+    // A coroutine that runs to completion even when aborted reaches 'return'
+    // from its unwind path too.  If the caller only aborts, that is the only
+    // way to reach a 'return'.  If the caller can do either, complete()
+    // separates the paths.
     if (isa<ReturnInst>(terminator) || isa<UnwindInst>(terminator)) {
       ReturnInst *retInst = dyn_cast<ReturnInst>(terminator);
       auto *returnBB = retInst ? EndApplyReturnBB : AbortApplyReturnBB;
+      if (retInst && !EndApplyReturnBB)
+        returnBB = AbortApplyReturnBB;
       if (retInst && EndApply)
         EndApply->replaceAllUsesWith(getMappedValue(retInst->getOperand()));
       if (returnBB) {
@@ -279,6 +326,63 @@ public:
 
     // Otherwise, we just map the instruction normally.
     return false;
+  }
+
+  /// Collect the inlined blocks reachable from \p entryBB without passing
+  /// through the end_apply or abort_apply continuations.  Returns whether the
+  /// end_apply's continuation is reachable.
+  bool collectInlinedRegion(SILBasicBlock *entryBB,
+                            SmallPtrSetImpl<SILBasicBlock *> &region) {
+    SmallVector<SILBasicBlock *, 8> worklist{entryBB};
+    region.insert(entryBB);
+    bool reachesEndApply = false;
+    while (!worklist.empty()) {
+      auto *bb = worklist.pop_back_val();
+      for (auto *succ : bb->getSuccessorBlocks()) {
+        if (succ == EndApplyReturnBB) {
+          reachesEndApply = true;
+          continue;
+        }
+        if (succ == AbortApplyReturnBB)
+          continue;
+        if (region.insert(succ).second)
+          worklist.push_back(succ);
+      }
+    }
+    return reachesEndApply;
+  }
+
+  /// If the inlined unwind path reaches the end_apply's continuation (because
+  /// the callee runs to completion even when aborted), give the unwind path
+  /// its own copy of that code, which continues after the abort_apply.
+  void separateUnwindPath() {
+    SmallPtrSet<SILBasicBlock *, 8> unwindPath;
+    if (!collectInlinedRegion(UnwindEntryBB, unwindPath))
+      return;
+
+    auto *originalUnwindEntryBB = UnwindEntryBB;
+    InlinedUnwindPathCloner cloner(*EndApplyBB->getParent(), EndApplyReturnBB,
+                                   AbortApplyReturnBB);
+    UnwindEntryBB = cloner.clone(originalUnwindEntryBB);
+    auto *abortBranch = cast<BranchInst>(AbortApplyBB->getTerminator());
+    SILBuilderWithScope(abortBranch)
+        .createBranch(abortBranch->getLoc(), UnwindEntryBB);
+    abortBranch->eraseFromParent();
+
+    // Remove what is no longer reachable of the original unwind path.  Some of
+    // it may still be reachable: where it joins the resume path, or from code
+    // before the yield (e.g. a shared trap).
+    SmallVector<SILBasicBlock *, 8> worklist{originalUnwindEntryBB};
+    while (!worklist.empty()) {
+      auto *bb = worklist.pop_back_val();
+      if (!unwindPath.count(bb) || !bb->pred_empty())
+        continue;
+      unwindPath.erase(bb);
+      SmallVector<SILBasicBlock *, 4> succs(bb->getSuccessorBlocks().begin(),
+                                            bb->getSuccessorBlocks().end());
+      bb->removeDeadBlock();
+      worklist.append(succs.begin(), succs.end());
+    }
   }
 
   /// Complete the begin_apply-specific inlining work. Delete vestiges of the
@@ -359,6 +463,11 @@ public:
     for (EndBorrowInst *endBorrow : EndBorrows) {
       endBorrow->eraseFromParent();
     }
+
+    // Done last, after lifetime completion, so that no value it removes is
+    // still waiting to be completed.  The copy it makes is complete already.
+    if (HasYield && EndApply && AbortApply)
+      separateUnwindPath();
 
     assert(!BeginApply->hasUsesOfAnyResult());
   }

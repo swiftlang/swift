@@ -392,8 +392,10 @@ void IRGenThunk::emit() {
     // %allocation = call token @llvm.coro.alloca.alloc.i64(i64 %size, i32 16)
     // %allocation_handle = call ptr @llvm.coro.alloca.get(token %allocation)
     // WE ARE HERE:
-    // call ptr (...) @llvm.coro.suspend.retcon(...callee's yields...)
-    // call swiftcc void %continuation(ptr noalias %callee_frame, ptr %allocator)
+    // %resume = call {ptr, i1} (...) @llvm.coro.suspend.retcon(...yields...)
+    // %is_unwind = extractvalue {ptr, i1} %resume, 1
+    // call swiftcc void %continuation(ptr noalias %callee_frame, ptr %allocator,
+    //                                 i1 %is_unwind)
     // call void @llvm.coro.alloca.free(token %allocation)
     // call void @llvm.coro.end(ptr %3, i1 false, token none)
     // unreachable
@@ -413,11 +415,11 @@ void IRGenThunk::emit() {
     while (!result.empty()) {
       yieldArgs.push_back(result.claimNext());
     }
-    IGF.Builder.CreateIntrinsicCall(llvm::Intrinsic::coro_suspend_retcon,
-                                    {IGF.IGM.CoroAllocatorPtrTy}, yieldArgs);
+    // Forward whether this is an unwind resumption to the callee.
+    auto *isUnwind = emitCalleeAllocatedCoroutineSuspend(IGF, yieldArgs);
     IGF.Builder.CreateCall(
-        callee,
-        {emission->getCoroStaticFrame().getAddress().getAddress(), allocator});
+        callee, {emission->getCoroStaticFrame().getAddress().getAddress(),
+                 allocator, isUnwind});
     Temporaries.destroyAll(IGF);
     emitDeallocYieldOnce2CoroutineFrame(IGF, emission->getCoroStaticFrame());
     IGF.Builder.CreateIntrinsicCall(

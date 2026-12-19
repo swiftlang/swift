@@ -33,3 +33,37 @@ bb0(%0 : @guaranteed $Klass):
   %t = tuple()
   return %t
 }
+
+// A yield-once coroutine that runs to completion even when aborted: the unwind
+// path of its yield joins the code after the resume edge, which returns.
+sil @unwind_joins_resume : $@yield_once_2 @convention(thin) () -> @yields Builtin.Int32 {
+bb0:
+  %0 = integer_literal $Builtin.Int32, 1
+  yield %0 : $Builtin.Int32, resume bb1, unwind bb2
+bb1:
+  br bb3
+bb2:
+  br bb3
+bb3:
+  %r = tuple ()
+  return %r : $()
+}
+
+// The unwind path may branch: one side joins the resume path, and the other
+// stays on the unwind path and unwinds.
+sil @unwind_branches_to_join_or_unwind : $@yield_once @convention(thin) (Builtin.Int1) -> @yields Builtin.Int32 {
+bb0(%0 : $Builtin.Int1):
+  %1 = integer_literal $Builtin.Int32, 1
+  yield %1 : $Builtin.Int32, resume bb1, unwind bb2
+bb1:
+  br bb3
+bb2:
+  cond_br %0, bb5, bb4
+bb5:
+  br bb3
+bb3:
+  %r = tuple ()
+  return %r : $()
+bb4:
+  unwind
+}

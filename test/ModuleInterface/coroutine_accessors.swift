@@ -80,22 +80,15 @@ public protocol P1 {
   @_borrowed subscript(i: Int) -> Int { get set }
 }
 
-// The requirement is written identically with or without the feature, so the
-// availability guard's two branches print identically -- for both the
-// property and the subscript.
+// The requirement is written identically with or without the feature: its
+// `yielding` accessors are synthesized, not written.  So it needs no `#if`,
+// for either the property or the subscript.
 
 // CHECK:      public protocol P1 {
-// CHECK:        #if compiler(>=5.3) && $CoroutineAccessors
-// CHECK-NEXT:   @_borrowed var value: Swift::Int { get set }
-// CHECK-NEXT:   #else
-// CHECK-NEXT:   @_borrowed var value: Swift::Int { get set }
-// CHECK-NEXT:   #endif
-// CHECK-NEXT:   #if compiler(>=5.3) && $CoroutineAccessors
+// CHECK-NOT:    #if
+// CHECK:        @_borrowed var value: Swift::Int { get set }
 // CHECK-NEXT:   @_borrowed subscript(i: Swift::Int) -> Swift::Int { get set }
-// CHECK-NEXT:   #else
-// CHECK-NEXT:   @_borrowed subscript(i: Swift::Int) -> Swift::Int { get set }
-// CHECK-NEXT:   #endif
-// CHECK:      }
+// CHECK-NEXT: }
 
 
 // === A concrete struct type ===
@@ -183,6 +176,104 @@ public struct Inlinable {
 // CHECK-NEXT:   }
 // CHECK-NEXT:   #endif
 // CHECK:      }
+
+// === Accessors written with the legacy keywords ===
+
+public struct Legacy {
+  @usableFromInline var x = 0
+  public init() {}
+  @inlinable public var value: Int {
+    get { x }
+    _modify { yield &x; x += 1 }
+  }
+  @inlinable public var view: Int {
+    _read { yield x }
+  }
+  public var opaque: Int {
+    get { x }
+    _modify { yield &x }
+  }
+  public var readSet: Int {
+    _read { yield x }
+    set { x = newValue }
+  }
+  @inlinable public subscript(i: Int) -> Int {
+    _read { yield x }
+    _modify { yield &x }
+  }
+}
+
+// With CoroutineAccessors, `_read`/`_modify` are another spelling of
+// `yielding borrow`/`yielding mutate`.  They keep that spelling in the
+// interface, which every compiler understands, so they need no `#if`: turning
+// on the feature doesn't change the interface of code that doesn't use the new
+// spelling.
+
+// CHECK:      public struct Legacy {
+// CHECK-NOT:    #if
+// CHECK:        @inlinable public var value: Swift::Int {
+// CHECK-NEXT:     get { x }
+// CHECK-NEXT:     _modify { yield &x; x += 1 }
+// CHECK-NEXT:   }
+// CHECK-NEXT:   @inlinable public var view: Swift::Int {
+// CHECK-NEXT:     _read { yield x }
+// CHECK-NEXT:   }
+// CHECK-NEXT:   public var opaque: Swift::Int {
+// CHECK-NEXT:     get
+// CHECK-NEXT:     _modify
+// CHECK-NEXT:   }
+// CHECK-NEXT:   public var readSet: Swift::Int {
+// CHECK-NEXT:     _read
+// CHECK-NEXT:     set
+// CHECK-NEXT:   }
+// CHECK-NEXT:   @inlinable public subscript(i: Swift::Int) -> Swift::Int {
+// CHECK-NEXT:     _read { yield x }
+// CHECK-NEXT:     _modify { yield &x }
+// CHECK-NEXT:   }
+// CHECK-NEXT: }
+
+open class LegacyClass {
+  public var x = 0
+  public init() {}
+  open var v: Int {
+    _read { yield x }
+    _modify { yield &x }
+  }
+}
+
+// CHECK:      open class LegacyClass {
+// CHECK-NOT:    #if
+// CHECK:        open var v: Swift::Int {
+// CHECK-NEXT:     _read
+// CHECK-NEXT:     _modify
+// CHECK-NEXT:   }
+// CHECK:      }
+
+// Mixing the spellings still needs the feature, so it gets an `#if`.  Only
+// the accessor written `yielding` is respelled for older compilers.
+
+public struct Mixed {
+  var x = 0
+  public init() {}
+  public var v: Int {
+    _read { yield x }
+    yielding mutate { yield &x }
+  }
+}
+
+// CHECK:      public struct Mixed {
+// CHECK:        #if compiler(>=5.3) && $CoroutineAccessors
+// CHECK-NEXT:   public var v: Swift::Int {
+// CHECK-NEXT:     _read
+// CHECK-NEXT:     yielding mutate
+// CHECK-NEXT:   }
+// CHECK-NEXT:   #else
+// CHECK-NEXT:   public var v: Swift::Int {
+// CHECK-NEXT:     _read
+// CHECK-NEXT:     _modify
+// CHECK-NEXT:   }
+// CHECK-NEXT:   #endif
+// CHECK-NEXT: }
 
 // === Protocol requirements declared with coroutine accessors ===
 

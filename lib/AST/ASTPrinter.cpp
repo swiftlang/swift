@@ -2867,8 +2867,11 @@ void PrintAST::printSelfAccessKindModifiersIfNeeded(const FuncDecl *FD) {
 /// legacy `_read`/`_modify` keyword so it can be correctly inlined.
 static bool printsWithLegacyCoroutineKeyword(const AccessorDecl *accessor,
                                              const PrintOptions &options) {
+  // An accessor written `_read`/`_modify` keeps that spelling, which every
+  // compiler understands, so it needs no `#if`.
   return requiresFeatureCoroutineAccessors(accessor->getAccessorKind()) &&
-         options.SuppressCoroutineAccessors;
+         (options.SuppressCoroutineAccessors ||
+          accessor->isSpelledWithLegacyCoroutineSyntax());
 }
 
 static AccessorKind getLegacyCoroutineAccessorKind(AccessorKind kind) {

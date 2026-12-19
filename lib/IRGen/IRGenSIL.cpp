@@ -5269,8 +5269,10 @@ void IRGenSILFunction::visitEndApply(CoroutineApplySite i, EndApplyInst *ei) {
 
   llvm::CallInst *call = nullptr;
   if (coroutine.isCalleeAllocated()) {
-    call = Builder.CreateCall(
-        callee, {coroutine.getBuffer().getAddress(), coroutine.getAllocator()});
+    call = Builder.CreateCall(callee,
+                              {coroutine.getBuffer().getAddress(),
+                               coroutine.getAllocator(),
+                               llvm::ConstantInt::get(IGM.Int1Ty, isAbort)});
   } else {
     call = Builder.CreateCall(callee,
                               {coroutine.getBuffer().getAddress(),

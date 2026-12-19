@@ -973,3 +973,148 @@ bb1(%yield : $Builtin.Int32, %token : @guaranteed $Builtin.SILToken, %alloc : $*
 bb2(%error : @owned $any Error):
   throw %error : $any Error
 }
+
+// A coroutine that runs to completion even when aborted: the unwind edge of
+// its yield joins the code after its resume edge, which ends in `return`.
+sil [transparent] [ossa] @completing_yield_once_2 : $@yield_once_2 @convention(thin) () -> @yields Builtin.Int32 {
+entry:
+  %marker = function_ref @marker : $@convention(thin) (Builtin.Int32) -> ()
+  %pre = integer_literal $Builtin.Int32, 10
+  apply %marker(%pre) : $@convention(thin) (Builtin.Int32) -> ()
+  yield %pre : $Builtin.Int32, resume resume_block, unwind unwind_block
+
+unwind_block:
+  br continue
+
+resume_block:
+  br continue
+
+continue:
+  %post = integer_literal $Builtin.Int32, 20
+  apply %marker(%post) : $@convention(thin) (Builtin.Int32) -> ()
+  %retval = tuple ()
+  return %retval : $()
+}
+
+// When the caller can both end and abort the coroutine, each gets its own
+// copy of the code after the yield, which continues after that end_apply or
+// abort_apply.
+// CHECK-LABEL: sil [ossa] @begin_apply_completing_end_or_abort :
+// CHECK-NOT:     begin_apply
+// CHECK:         [[I10:%.*]] = integer_literal $Builtin.Int32, 10
+// CHECK:         apply {{%.*}}([[I10]])
+// CHECK:         cond_br %0, [[END:bb[0-9]+]], [[ABORT:bb[0-9]+]]
+// CHECK:       [[END]]:
+// CHECK-NEXT:    [[I20:%.*]] = integer_literal $Builtin.Int32, 20
+// CHECK-NEXT:    apply {{%.*}}([[I20]])
+// CHECK-NEXT:    tuple ()
+// CHECK-NEXT:    [[I1:%.*]] = integer_literal $Builtin.Int32, 1
+// CHECK-NEXT:    apply {{%.*}}([[I1]])
+// CHECK:       [[ABORT]]:
+// CHECK-NEXT:    [[I20B:%.*]] = integer_literal $Builtin.Int32, 20
+// CHECK-NEXT:    apply {{%.*}}([[I20B]])
+// CHECK-NEXT:    tuple ()
+// CHECK-NEXT:    [[I2:%.*]] = integer_literal $Builtin.Int32, 2
+// CHECK-NEXT:    apply {{%.*}}([[I2]])
+// CHECK-LABEL: } // end sil function 'begin_apply_completing_end_or_abort'
+sil [ossa] @begin_apply_completing_end_or_abort : $@convention(thin) (Builtin.Int1) -> () {
+entry(%flag : $Builtin.Int1):
+  %marker = function_ref @marker : $@convention(thin) (Builtin.Int32) -> ()
+  %callee = function_ref @completing_yield_once_2 : $@yield_once_2 @convention(thin) () -> @yields Builtin.Int32
+  (%value, %token, %allocation) = begin_apply %callee() : $@yield_once_2 @convention(thin) () -> @yields Builtin.Int32
+  cond_br %flag, end, abort
+
+end:
+  end_apply %token as $()
+  dealloc_stack %allocation : $*Builtin.SILToken
+  %one = integer_literal $Builtin.Int32, 1
+  apply %marker(%one) : $@convention(thin) (Builtin.Int32) -> ()
+  br exit
+
+abort:
+  abort_apply %token
+  dealloc_stack %allocation : $*Builtin.SILToken
+  %two = integer_literal $Builtin.Int32, 2
+  apply %marker(%two) : $@convention(thin) (Builtin.Int32) -> ()
+  br exit
+
+exit:
+  %retval = tuple ()
+  return %retval : $()
+}
+
+// When the caller only aborts, the code after the yield continues after the
+// abort_apply.
+// CHECK-LABEL: sil [ossa] @begin_apply_completing_abort_only :
+// CHECK-NOT:     begin_apply
+// CHECK-NOT:     unreachable
+// CHECK:         [[I20:%.*]] = integer_literal $Builtin.Int32, 20
+// CHECK:         apply {{%.*}}([[I20]])
+// CHECK:         [[I2:%.*]] = integer_literal $Builtin.Int32, 2
+// CHECK:         apply {{%.*}}([[I2]])
+// CHECK-LABEL: } // end sil function 'begin_apply_completing_abort_only'
+sil [ossa] @begin_apply_completing_abort_only : $@convention(thin) () -> () {
+entry:
+  %marker = function_ref @marker : $@convention(thin) (Builtin.Int32) -> ()
+  %callee = function_ref @completing_yield_once_2 : $@yield_once_2 @convention(thin) () -> @yields Builtin.Int32
+  (%value, %token, %allocation) = begin_apply %callee() : $@yield_once_2 @convention(thin) () -> @yields Builtin.Int32
+  abort_apply %token
+  dealloc_stack %allocation : $*Builtin.SILToken
+  %two = integer_literal $Builtin.Int32, 2
+  apply %marker(%two) : $@convention(thin) (Builtin.Int32) -> ()
+  %retval = tuple ()
+  return %retval : $()
+}
+
+sil @make_class : $@convention(thin) () -> @owned SomeClass
+sil @use_class : $@convention(thin) (@guaranteed SomeClass) -> ()
+
+// The unwind path joins the resume path after creating and consuming an owned
+// value.
+sil [transparent] [ossa] @completing_owned_on_unwind : $@yield_once_2 @convention(thin) () -> @yields Builtin.Int32 {
+entry:
+  %v = integer_literal $Builtin.Int32, 1
+  yield %v : $Builtin.Int32, resume resume_block, unwind unwind_block
+unwind_block:
+  %make = function_ref @make_class : $@convention(thin) () -> @owned SomeClass
+  %o = apply %make() : $@convention(thin) () -> @owned SomeClass
+  %use = function_ref @use_class : $@convention(thin) (@guaranteed SomeClass) -> ()
+  apply %use(%o) : $@convention(thin) (@guaranteed SomeClass) -> ()
+  destroy_value %o : $SomeClass
+  br continue
+resume_block:
+  br continue
+continue:
+  %r = tuple ()
+  return %r : $()
+}
+
+// The caller ends the coroutine three ways, including an end_borrow on a
+// dead-end path, which needs lifetime completion of the inlined values.
+// CHECK-LABEL: sil [ossa] @begin_apply_completing_three_ends :
+// CHECK-NOT:     begin_apply
+// CHECK:         function_ref @make_class
+// CHECK:         destroy_value
+// CHECK-LABEL: } // end sil function 'begin_apply_completing_three_ends'
+sil [ossa] @begin_apply_completing_three_ends : $@convention(thin) (Builtin.Int1, Builtin.Int1) -> () {
+entry(%flag : $Builtin.Int1, %flag2 : $Builtin.Int1):
+  %callee = function_ref @completing_owned_on_unwind : $@yield_once_2 @convention(thin) () -> @yields Builtin.Int32
+  (%value, %token, %allocation) = begin_apply %callee() : $@yield_once_2 @convention(thin) () -> @yields Builtin.Int32
+  cond_br %flag, end, other
+other:
+  cond_br %flag2, abort, dead
+dead:
+  end_borrow %token : $Builtin.SILToken
+  unreachable
+end:
+  end_apply %token as $()
+  dealloc_stack %allocation : $*Builtin.SILToken
+  br exit
+abort:
+  abort_apply %token
+  dealloc_stack %allocation : $*Builtin.SILToken
+  br exit
+exit:
+  %retval = tuple ()
+  return %retval : $()
+}

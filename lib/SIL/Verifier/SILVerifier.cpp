@@ -2656,12 +2656,9 @@ public:
   void checkAbortApplyInst(AbortApplyInst *AI) {
     require(getAsResultOf<BeginApplyInst>(AI->getOperand())->isBeginApplyToken(),
             "operand of abort_apply must be a begin_apply");
-    auto *mvi = getAsResultOf<BeginApplyInst>(AI->getOperand());
-    auto *bai = cast<BeginApplyInst>(mvi->getParent());
-    // `abort_apply` is valid for legacy `_read`/`_modify` accessors
-    // It is never valid for `yielding borrow`/`yielding mutate`
-    require(!bai->getSubstCalleeType()->isCalleeAllocatedCoroutine(),
-            "abort_apply of callee-allocated yield-once coroutine!?");
+    // `abort_apply` is valid for both coroutine ABIs.  Whether the callee runs
+    // the code after its `yield` when aborted is decided by the callee's own
+    // body (its unwind successor), not by the caller.
   }
 
   void checkEndApplyInst(EndApplyInst *AI) {
