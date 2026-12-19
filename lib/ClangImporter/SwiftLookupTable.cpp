@@ -1960,7 +1960,7 @@ void importer::addEntryToLookupTable(SwiftLookupTable &table,
   bumpCounter(swiftCtx, &Counters::LookupTableDeclsVisited);
 
   // Determine whether this declaration is suppressed in Swift.
-  if (shouldSuppressDeclImport(named)) {
+  if (shouldSuppressDeclImport(nameImporter.getClangSema(), named)) {
     bumpCounter(swiftCtx, &Counters::LookupTableDeclsSuppressed);
     return;
   }
