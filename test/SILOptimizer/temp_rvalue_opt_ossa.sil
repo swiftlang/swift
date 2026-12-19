@@ -128,14 +128,17 @@ sil_global @globalString : $String
 // CHECK: bb0(%0 : $*GS<B>, %1 : $*GS<B>):
 // CHECK:   [[A1:%.*]] = struct_element_addr %0 : $*GS<B>, #GS._value
 // CHECK:   [[V1:%.*]] = load [trivial] [[A1]] : $*Builtin.Int64
-// CHECK-NOT: alloc_stack
-// CHECK-NOT: copy_addr
-// CHECK:   debug_value %1
-// CHECK:   [[A2:%.*]] = struct_element_addr %1 : $*GS<B>, #GS._value
-// CHECK:   [[V2:%.*]] = load [trivial] [[A2]] : $*Builtin.Int64
-// CHECK:   %{{.*}} = builtin "cmp_slt_Int64"([[V1]] : $Builtin.Int64, [[V2]] : $Builtin.Int64) : $Builtin.Int1
-// CHECK-NOT: destroy_addr
-// CHECK-NOT: dealloc_stack
+// CHECK-OPT-NOT: alloc_stack
+// CHECK-OPT-NOT: copy_addr
+// CHECK-OPT:   debug_value %1
+// CHECK-OPT:   [[A2:%.*]] = struct_element_addr %1 : $*GS<B>, #GS._value
+// CHECK-OPT:   [[V2:%.*]] = load [trivial] [[A2]] : $*Builtin.Int64
+// CHECK-OPT:   %{{.*}} = builtin "cmp_slt_Int64"([[V1]] : $Builtin.Int64, [[V2]] : $Builtin.Int64) : $Builtin.Int1
+// CHECK-OPT-NOT: destroy_addr
+// CHECK-OPT-NOT: dealloc_stack
+// CHECK-ONONE-NEXT: [[RS_T:%[0-9]+]] = alloc_stack $GS<B>
+// CHECK-ONONE-NEXT: copy_addr %1 to [init] [[RS_T]] : $*GS<B>
+// CHECK-ONONE-NEXT: debug_value [[RS_T]] : $*GS<B>, let, name "x", expr op_deref
 // CHECK: return %{{.*}} : $()
 // CHECK-LABEL: } // end sil function 'rvalue_simple'
 sil [ossa] @rvalue_simple : $@convention(thin) <B> (@in_guaranteed GS<B>, @inout GS<B>) -> () {
@@ -1901,8 +1904,11 @@ bb3:
 }
 
 // CHECK-LABEL: sil [ossa] @preserve_debug_var :
-// CHECK:         %1 = struct_element_addr %0
-// CHECK:         debug_value %1 : $*Klass, let, name "x"
+// CHECK-OPT:        %1 = struct_element_addr %0
+// CHECK-OPT:        debug_value %1 : $*Klass, let, name "x"
+// CHECK-ONONE:      [[PDV_X:%[0-9]+]] = alloc_stack $Klass, let, name "x"
+// CHECK-ONONE-NEXT: [[PDV_S:%[0-9]+]] = struct_element_addr %0
+// CHECK-ONONE-NEXT: copy_addr [[PDV_S]] to [init] [[PDV_X]] : $*Klass
 // CHECK-LABEL: } // end sil function 'preserve_debug_var'
 sil [ossa] @preserve_debug_var : $@convention(thin) (@inout NonTrivialStruct) -> () {
 bb0(%0 : $*NonTrivialStruct):
@@ -1917,9 +1923,13 @@ bb0(%0 : $*NonTrivialStruct):
 }
 
 // CHECK-LABEL: sil [ossa] @move_debug_value :
-// CHECK-NOT:     alloc_stack
-// CHECK:         %2 = struct_element_addr
-// CHECK:         debug_value %2 : $*Klass, let, name "x"
+// CHECK-OPT-NOT:    alloc_stack
+// CHECK-OPT:        %2 = struct_element_addr
+// CHECK-OPT:        debug_value %2 : $*Klass, let, name "x"
+// CHECK-ONONE:      [[MDV_T:%[0-9]+]] = alloc_stack $Klass
+// CHECK-ONONE:      debug_value [[MDV_T]] : $*Klass, let, name "x", expr op_deref
+// CHECK-ONONE-NEXT: [[MDV_S:%[0-9]+]] = struct_element_addr %0
+// CHECK-ONONE-NEXT: copy_addr [[MDV_S]] to [init] [[MDV_T]] : $*Klass
 // CHECK-LABEL: } // end sil function 'move_debug_value'
 sil [ossa] @move_debug_value : $@convention(thin) (@inout NonTrivialStruct) -> () {
 bb0(%0 : $*NonTrivialStruct):
@@ -1977,8 +1987,11 @@ bb0(%0 : $*Klass):
 }
 
 // CHECK-LABEL: sil [ossa] @debug_value_outside_liverange :
-// CHECK-NOT:     alloc_stack
-// CHECK-NOT:     copy_addr
+// CHECK-OPT-NOT:    alloc_stack
+// CHECK-OPT-NOT:    copy_addr
+// CHECK-ONONE:      [[DVO_TAIL:%[0-9]+]] = ref_tail_addr [immutable]
+// CHECK-ONONE-NEXT: [[DVO_T:%[0-9]+]] = alloc_stack $(Int, S2)
+// CHECK-ONONE-NEXT: copy_addr [[DVO_TAIL]] to [init] [[DVO_T]] : $*(Int, S2)
 // CHECK-LABEL: } // end sil function 'debug_value_outside_liverange'
 sil [ossa] @debug_value_outside_liverange : $@convention(thin) (@owned Klass) -> @owned S2 {
 bb0(%0 : @owned $Klass):

@@ -74,7 +74,7 @@ private func tryEliminate(copy: CopyLikeInstruction, keepDebugInfo: Bool, _ cont
     return
   }
 
-  if keepDebugInfo, allocStack.isFromVarDecl || allocStack.isLexical {
+  if keepDebugInfo, allocStack.isFromVarDecl || allocStack.isLexical || allocStack.debugVariable != nil {
     return
   }
 
@@ -83,6 +83,10 @@ private func tryEliminate(copy: CopyLikeInstruction, keepDebugInfo: Bool, _ cont
 
   // Scan all uses of the `allocStack` to verify only the `copy` is writing to it.
   guard allocStackUses.collectUses(of: allocStack) else {
+    return
+  }
+
+  if keepDebugInfo, !allocStackUses.debugUses.isEmpty {
     return
   }
 

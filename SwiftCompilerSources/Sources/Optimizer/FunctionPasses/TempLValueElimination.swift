@@ -79,7 +79,10 @@ private func tryEliminate(copy: CopyLikeInstruction, keepDebugInfo: Bool, _ cont
     return
   }
 
-  if keepDebugInfo, allocStack.isFromVarDecl || allocStack.isLexical {
+  if keepDebugInfo,
+     allocStack.isFromVarDecl || allocStack.isLexical || allocStack.debugVariable != nil ||
+       !allocStack.uses.users(ofType: DebugValueInst.self).isEmpty
+  {
     return
   }
   let isTrivial = allocStack.type.isTrivial(in: copy.parentFunction)
