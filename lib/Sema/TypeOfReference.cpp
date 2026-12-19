@@ -2352,6 +2352,62 @@ Type ConstraintSystem::getEffectiveOverloadType(ConstraintLocator *locator,
   return type;
 }
 
+/// In diagnostic mode, also try removing T(...) from around its sole argument
+/// when the selected initializer is init(rawValue:). The ordinary binding
+/// remains available whenever the surrounding expression needs its result.
+static bool bindRawRepresentableInit(ConstraintSystem &cs, Type boundType,
+                                     Type openedType,
+                                     ConstraintLocator *locator) {
+  auto *fn = openedType->getAs<FunctionType>();
+  if (!fn || fn->getNumParams() != 1 ||
+      fn->getParams()[0].getLabel() != cs.getASTContext().Id_rawValue)
+    return false;
+
+  auto anchor = locator->getAnchor();
+  auto *call = getAsExpr<CallExpr>(anchor);
+  if (call) {
+    if (!cs.isTypeReference(call->getFn()))
+      return false;
+  } else {
+    if (auto *dot = getAsExpr<UnresolvedDotExpr>(anchor)) {
+      if (!cs.isTypeReference(dot->getBase()))
+        return false;
+    } else if (!isExpr<UnresolvedMemberExpr>(anchor)) {
+      return false;
+    }
+    call = getAsExpr<CallExpr>(cs.includingParentApply(anchor));
+  }
+  auto *arg = call ? call->getArgs()->getUnlabeledUnaryExpr() : nullptr;
+  if (!arg || call->isImplicit() || call->getArgs()->getRParenLoc().isInvalid())
+    return false;
+
+  auto instanceTy = fn->getResult()->lookThroughSingleOptionalType();
+  if (instanceTy->isTypeVariableOrMember())
+    return false;
+  if (fn->getResult()->getOptionalObjectType() &&
+      isa_and_nonnull<ForceValueExpr, BindOptionalExpr>(
+          cs.getSemanticsProvidingParentExpr(call)))
+    return false;
+  auto rawTy = isRawRepresentable(cs, instanceTy);
+  if (!rawTy || !rawTy->isEqual(fn->getParams()[0].getPlainType()))
+    return false;
+
+  // Include the argument type in the binding so the solver can revisit it
+  // after the argument has been inferred.
+  auto argTy = cs.getType(arg)->getRValueType();
+  auto *identity =
+      FunctionType::get(AnyFunctionType::Param::bodyAccess(argTy),
+                        /*yields=*/{}, instanceTy, FunctionType::ExtInfo());
+  auto *fix = new (cs.getAllocator())
+      RemoveRedundantRawRepresentableInit(cs, cs.getConstraintLocator(call));
+  auto *removeInit = Constraint::createFixed(cs, ConstraintKind::Bind, fix,
+                                             boundType, identity, locator);
+  auto *keepInit = Constraint::create(cs, ConstraintKind::Bind, boundType,
+                                      openedType, locator);
+  cs.addDisjunctionConstraint({keepInit, removeInit}, locator);
+  return true;
+}
+
 void ConstraintSystem::bindOverloadType(const SelectedOverload &overload,
                                         Type boundType,
                                         ConstraintLocator *locator,
@@ -2366,6 +2422,10 @@ void ConstraintSystem::bindOverloadType(const SelectedOverload &overload,
       // function returning T? and function returning T).
       buildDisjunctionForImplicitlyUnwrappedOptional(boundType, ty, locator);
     } else {
+      if (shouldAttemptFixes() &&
+          isa_and_nonnull<ConstructorDecl>(choice.getDeclOrNull()) &&
+          bindRawRepresentableInit(*this, boundType, ty, locator))
+        return;
       // Add the type binding constraint.
       addConstraint(ConstraintKind::Bind, boundType, ty, locator);
     }
