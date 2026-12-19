@@ -822,6 +822,52 @@ sil [ossa] @simplest_begin_apply_yield_once_2 : $@convention(thin) () -> () {
   return %retval : $()
 }
 
+sil [transparent] [ossa] @throwing_yield_once_2 : $@yield_once_2 @convention(thin) (Builtin.Int1, @owned any Error) -> (@yields Builtin.Int32, @error any Error) {
+bb0(%0 : $Builtin.Int1, %1 : @owned $any Error):
+  cond_br %0, bb1, bb2
+
+bb1:
+  throw %1
+
+bb2:
+  destroy_value %1
+  %v = integer_literal $Builtin.Int32, 0
+  yield %v : $Builtin.Int32, resume bb3, unwind bb4
+
+bb3:
+  %r = tuple ()
+  return %r : $()
+
+bb4:
+  unwind
+}
+
+// A begin_apply [nothrow] never takes the coroutine's throw.
+// CHECK-LABEL: sil [ossa] @nothrow_begin_apply_of_throwing_yield_once_2 :
+// CHECK:       bb0([[FAIL:%.*]] : $Builtin.Int1, [[ERROR:%.*]] : @owned $any Error):
+// CHECK-NEXT:    cond_br [[FAIL]], [[THROW:bb[0-9]+]], [[YIELD:bb[0-9]+]]
+// CHECK:       [[THROW]]:
+// CHECK-NEXT:    destroy_value [dead_end] [[ERROR]]
+// CHECK-NEXT:    unreachable
+// CHECK:       [[YIELD]]:
+// CHECK-NEXT:    destroy_value [[ERROR]]
+// CHECK-NEXT:    [[VALUE:%.*]] = integer_literal $Builtin.Int32, 0
+// CHECK-NEXT:    // function_ref marker
+// CHECK-NEXT:    [[MARKER:%.*]] = function_ref @marker
+// CHECK-NEXT:    apply [[MARKER]]([[VALUE]])
+// CHECK-LABEL: } // end sil function 'nothrow_begin_apply_of_throwing_yield_once_2'
+sil [ossa] @nothrow_begin_apply_of_throwing_yield_once_2 : $@convention(thin) (Builtin.Int1, @owned any Error) -> () {
+bb0(%0 : $Builtin.Int1, %1 : @owned $any Error):
+  %callee = function_ref @throwing_yield_once_2 : $@yield_once_2 @convention(thin) (Builtin.Int1, @owned any Error) -> (@yields Builtin.Int32, @error any Error)
+  (%value, %token, %allocation) = begin_apply [nothrow] %callee(%0, %1) : $@yield_once_2 @convention(thin) (Builtin.Int1, @owned any Error) -> (@yields Builtin.Int32, @error any Error)
+  %marker = function_ref @marker : $@convention(thin) (Builtin.Int32) -> ()
+  %m = apply %marker(%value) : $@convention(thin) (Builtin.Int32) -> ()
+  end_apply %token as $()
+  dealloc_stack %allocation : $*Builtin.SILToken
+  %retval = tuple ()
+  return %retval : $()
+}
+
 // Just make sure that inlining doesn't produce invalid SIL
 // CHECK-LABEL: sil [ossa] @co_routine_lifetime_completion :
 // CHECK:         function_ref @co_routine :

@@ -42,7 +42,10 @@ struct Invalid {
 struct E: Error {}
 
 func throwing() throws -> yield Klass { yield Klass() }
-func typedThrowing() throws(E) -> yield Klass { yield Klass() }
+func typedThrowing() throws(E) -> yield Klass { yield Klass() } // expected-error {{single-yield functions throwing 'E' are not supported yet}}
+func genericTypedThrowing<Failure: Error>(_ f: () throws(Failure) -> Void) throws(Failure) -> yield Klass { yield Klass() } // expected-error {{single-yield functions throwing 'Failure' are not supported yet}}
+func anyErrorThrowing() throws(any Error) -> yield Klass { yield Klass() }
+func neverThrowing() throws(Never) -> yield Klass { yield Klass() }
 func rethrowing(_ f: () throws -> Void) rethrows -> yield Klass { yield Klass() }
 func asyncYield() async -> yield Klass { yield Klass() } // expected-error {{single-yield functions cannot be 'async'}}
 func asyncThrowing() async throws -> yield Klass { yield Klass() } // expected-error {{single-yield functions cannot be 'async'}}
