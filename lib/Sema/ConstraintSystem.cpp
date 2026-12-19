@@ -4368,6 +4368,22 @@ std::optional<Identifier> constraints::getOperatorName(Expr *expr) {
   return std::nullopt;
 }
 
+bool constraints::isOrCanBeLValueType(Type type) {
+  if (auto *typeVar = type->getAs<TypeVariableType>()) {
+    return typeVar->getImpl().canBindToLValue();
+  }
+  return type->is<LValueType>();
+}
+
+Type constraints::getSingleYieldCallType(AnyFunctionType *fnType,
+                                         Type callExprType) {
+  auto yield = fnType->getSingleYield();
+  if (yield.isInOut() && isOrCanBeLValueType(callExprType)) {
+    return LValueType::get(yield.getType());
+  }
+  return yield.getType();
+}
+
 bool constraints::isPatternMatchingOperator(ASTNode node) {
   auto *expr = getAsExpr(node);
   if (!expr) return false;

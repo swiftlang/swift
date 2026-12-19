@@ -3637,8 +3637,16 @@ PotentialBindings::inferFromRelational(Constraint *constraint) {
 
   if (type->is<InOutType>() && !TypeVar->getImpl().canBindToInOut())
     type = LValueType::get(type->getInOutObjectType());
-  if (type->is<LValueType>() && !TypeVar->getImpl().canBindToLValue())
+  if (type->is<LValueType>() && !TypeVar->getImpl().canBindToLValue()) {
+    // A call that converts to an lvalue, like the operand of `&`, is an
+    // lvalue only if its callee yields `inout`, so wait for the callee.
+    if (kind == AllowedBindingKind::Subtypes &&
+        TypeVar->getImpl().isCallResult()) {
+      DEBUG_BAILOUT("Call result might yield inout");
+      return std::nullopt;
+    }
     type = type->getRValueType();
+  }
 
   // BindParam constraints are not reflexive and must be treated specially.
   if (constraint->getKind() == ConstraintKind::BindParam) {

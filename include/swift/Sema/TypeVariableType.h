@@ -224,6 +224,10 @@ public:
   /// function call.
   bool isFunctionResult() const;
 
+  /// Determine whether this type variable represents the type of a call
+  /// expression.
+  bool isCallResult() const;
+
   /// Determine whether this type variable represents a type of the ternary
   /// operator.
   bool isTernary() const;
