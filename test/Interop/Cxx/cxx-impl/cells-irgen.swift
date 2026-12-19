@@ -10,6 +10,9 @@
 
 // REQUIRES: swift_feature_CxxImplementation
 
+// A debug stdlib doesn't inline writes to a cell.
+// REQUIRES: optimized_stdlib
+
 import Cells
 
 // int observe(int &a, int &b);
