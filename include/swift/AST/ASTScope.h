@@ -412,9 +412,6 @@ protected:
   /// seems out of place here.
   virtual NullablePtr<const ASTScopeImpl> getLookupLimit() const;
 
-  NullablePtr<const ASTScopeImpl>
-  ancestorWithDeclSatisfying(function_ref<bool(const Decl *)> predicate) const;
-
   /// Whether this scope terminates lookup of labeled statements in the
   /// children below it, because one cannot perform a "break" or a "continue"
   /// in a child that goes outside of this scope.

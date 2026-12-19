@@ -7330,6 +7330,8 @@ static bool conformsToDifferentiable(Type type,
   auto &ctx = type->getASTContext();
   auto *differentiableProto =
       ctx.getProtocol(KnownProtocolKind::Differentiable);
+  if (!differentiableProto)
+    return false;
   auto conf = checkConformance(type, differentiableProto);
   if (conf.isInvalid())
     return false;

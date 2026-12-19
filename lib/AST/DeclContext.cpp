@@ -323,12 +323,12 @@ DeclContext *DeclContext::getParentForLookup() const {
     // generic parameters not present in the protocol's generic signature.
     return getModuleScopeContext();
   }
-  if (isa<NominalTypeDecl>(this)) {
-    // If we are inside a nominal type that is inside a protocol,
-    // skip the protocol.
-    if (getParent()->getSelfProtocolDecl())
-      return getModuleScopeContext();
+  if (isUnsupportedNestedNominal()) {
+    // If we are inside a nominal type that is inside a protocol or generic
+    // function, go to the top level.
+    return getModuleScopeContext();
   }
+
   return getParent();
 }
 
@@ -1886,6 +1886,20 @@ bool DeclContext::isInSpecializeExtensionContext() const {
 
 bool DeclContext::isUnsupportedNestedProtocol() const {
   return isa<ProtocolDecl>(this) && getParent()->isGenericContext();
+}
+
+bool DeclContext::isUnsupportedNestedNominal() const {
+  if (!isa<NominalTypeDecl>(this))
+    return false;
+
+  auto *parent = getParent();
+  if (parent->isLocalContext() && parent->isGenericContext())
+    return true;
+
+  if (parent->getSelfProtocolDecl())
+    return true;
+
+  return false;
 }
 
 bool DeclContext::isAlwaysAvailableConformanceContext() const {

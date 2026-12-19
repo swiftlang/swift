@@ -5479,7 +5479,7 @@ namespace {
     bool shouldAddNullSuperclass() { return false; }
 
     CanType getSuperclassTypeForMetadata() {
-      return getSuperclassForMetadata(IGM, type, /*useArchetypes=*/false);
+      return getSuperclassForMetadata(IGM, type);
     }
 
     llvm::Constant *getSuperclassMetadata(CanType superclass) {

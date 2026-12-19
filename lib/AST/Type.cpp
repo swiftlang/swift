@@ -2720,7 +2720,7 @@ bool TypeBase::satisfiesObjectReferenceConstraint() {
   return layout && (layout->isObjectReference() || layout->isClass());
 }
 
-Type TypeBase::getSuperclass(bool useArchetypes) {
+Type TypeBase::getSuperclass() {
   auto *nominalDecl = getAnyNominal();
   auto *classDecl = dyn_cast_or_null<ClassDecl>(nominalDecl);
 
@@ -2768,18 +2768,15 @@ Type TypeBase::getSuperclass(bool useArchetypes) {
 
   // Gather substitutions from the self type, and apply them to the original
   // superclass type to form the substituted superclass type.
-  auto subMap = getContextSubstitutionMap(classDecl,
-                                          (useArchetypes
-                                           ? classDecl->getGenericEnvironment()
-                                           : nullptr));
+  auto subMap = getContextSubstitutionMap(classDecl);
   return superclassTy.subst(subMap);
 }
 
-Type TypeBase::getRootClass(bool useArchetypes) {
+Type TypeBase::getRootClass() {
   Type iterator = this;
   assert(iterator);
 
-  while (auto superclass = iterator->getSuperclass(useArchetypes)) {
+  while (auto superclass = iterator->getSuperclass()) {
     iterator = superclass;
   }
 
@@ -2891,10 +2888,8 @@ public:
                llvm::dbgs() << "\nto subst type:\n";
                substType->print(llvm::dbgs()););
     
-    auto origSubMap = origType->getContextSubstitutionMap(
-        decl, decl->getGenericEnvironment());
-    auto substSubMap = substType->getContextSubstitutionMap(
-        decl, decl->getGenericEnvironment());
+    auto origSubMap = origType->getContextSubstitutionMap(decl);
+    auto substSubMap = substType->getContextSubstitutionMap(decl);
 
     auto genericSig = decl->getGenericSignature();
     

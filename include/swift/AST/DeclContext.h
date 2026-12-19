@@ -626,6 +626,10 @@ public:
   /// context.
   bool isUnsupportedNestedProtocol() const;
 
+  /// Returns whether this declaration context is a nominal type in an unsupported
+  /// context.
+  bool isUnsupportedNestedNominal() const;
+
   /// Get the most optimal resilience expansion for code in this context.
   /// If the body is able to be inlined into functions in other resilience
   /// domains, this ensures that only sufficiently-conservative access patterns

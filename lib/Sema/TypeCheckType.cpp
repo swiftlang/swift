@@ -453,8 +453,7 @@ Type TypeResolution::resolveTypeInContext(TypeDecl *typeDecl,
   }
 
   // Finally, substitute the base type into the member type.
-  return TypeChecker::substMemberTypeWithBase(
-      typeDecl, selfType, /*useArchetypes=*/false);
+  return TypeChecker::substMemberTypeWithBase(typeDecl, selfType);
 }
 
 namespace {
@@ -7220,9 +7219,7 @@ NeverNullType TypeResolver::buildProtocolType(
   return MetatypeType::get(instanceType, storedRepr);
 }
 
-Type TypeChecker::substMemberTypeWithBase(TypeDecl *member,
-                                          Type baseTy,
-                                          bool useArchetypes) {
+Type TypeChecker::substMemberTypeWithBase(TypeDecl *member, Type baseTy) {
   Type sugaredBaseTy = baseTy;
 
   // For type members of a base class, make sure we use the right
@@ -7230,7 +7227,7 @@ Type TypeChecker::substMemberTypeWithBase(TypeDecl *member,
   // type, we have an invalid extension, so do nothing.
   if (!baseTy->is<ErrorType>()) {
     if (auto *ownerClass = member->getDeclContext()->getSelfClassDecl()) {
-      baseTy = baseTy->getSuperclassForDecl(ownerClass, useArchetypes);
+      baseTy = baseTy->getSuperclassForDecl(ownerClass);
     }
   }
 

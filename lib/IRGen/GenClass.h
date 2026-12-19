@@ -88,8 +88,7 @@ namespace irgen {
 
   ClassDecl *getSuperclassDeclForMetadata(IRGenModule &IGM, ClassDecl *theClass);
   CanType getSuperclassForMetadata(IRGenModule &IGM, ClassDecl *theClass);
-  CanType getSuperclassForMetadata(IRGenModule &IGM, CanType theClass,
-                                   bool useArchetypes = true);
+  CanType getSuperclassForMetadata(IRGenModule &IGM, CanType theClass);
 
   enum class ClassMetadataStrategy {
     /// Does the given class have resilient ancestry, or is the class itself
