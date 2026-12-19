@@ -211,9 +211,37 @@ class Haiku(GenericUnix):
         super(Haiku, self)
 
 
+class DryRun(Toolchain):
+    def __init__(self, expects_distcc, expects_sccache, prefix='/dry/run'):
+        super(DryRun, self)
+
+        self.expects_distcc = expects_distcc
+        self.expects_sccache = expects_sccache
+        self.prefix = prefix
+
+    def find_tool(self, *names):
+        candidate = None
+        for name in names:
+            if ((not self.expects_sccache and name in ["sccache"]) or
+                  (not self.expects_distcc and name in ["distcc", "distcc-pump", "pump"])):
+                continue
+            else:
+                candidate = name
+                break
+
+        if candidate:
+          return os.path.join(self.prefix, candidate)
+        else:
+          return None
+
+
 def host_toolchain(**kwargs):
     sys = platform.system()
-    if sys == 'Darwin':
+    if kwargs.pop('dry_run', False):
+        return DryRun(
+            kwargs.pop('expects_distcc', False),
+            kwargs.pop('expects_sccache', False))
+    elif sys == 'Darwin':
         return MacOSX(kwargs.pop('xcrun_toolchain', 'default'))
     elif sys == 'Linux':
         return Linux()
