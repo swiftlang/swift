@@ -1,7 +1,6 @@
 // In the module graph, changing a type nested in an extension must change the
-// node of `Outer`, which clients of `Outer.Background` depend on. Today neither
-// that node nor the module's fingerprint changes.
-// XFAIL: *
+// node of `Outer`, which clients of `Outer.Background` depend on. The module's
+// fingerprint doesn't change, so nothing else tells them.
 
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
