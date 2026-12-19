@@ -6886,6 +6886,13 @@ ParserStatus Parser::parseDecl(bool IsAtStartOfLineOrPreviousHadSemi,
   StructureMarkerRAII ParsingDecl(*this, Tok.getLoc(),
                                   StructureMarkerKind::Declaration);
 
+  // Hash the header of this declaration, starting with its attributes. If
+  // the declaration has a member list, parseMemberDeclList caches the hash.
+  // Like a body fingerprint, the hash doesn't depend on whether this is a
+  // primary file, so a graph doesn't change when the primary files do.
+  DeclHeaderHashes.push_back(StableHasher::defaultHasher());
+  SWIFT_DEFER { DeclHeaderHashes.pop_back(); };
+
   // Parse attributes.
   DeclAttributes Attributes;
   if (Tok.hasComment() && shouldAttachCommentToDecl())
@@ -7773,6 +7780,18 @@ bool Parser::parseMemberDeclList(SourceLoc &LBLoc, SourceLoc &RBLoc,
                                   FingerprintAndMembers{std::nullopt, {}});
     return true;
   }
+
+  // The '{' is the last token of the header. Cache the header's hash for the
+  // dependency graph, then stop hashing the members into this header or any
+  // outer one.
+  if (!DeclHeaderHashes.empty()) {
+    StableHasher headerHash{DeclHeaderHashes.back()};
+    Context.evaluator.cacheOutput(
+        DeclHeaderFingerprintRequest{IDC},
+        std::optional<Fingerprint>(Fingerprint{std::move(headerHash)}));
+  }
+  llvm::SaveAndRestore<SmallVector<StableHasher, 2>> HeaderHashes(
+      DeclHeaderHashes, SmallVector<StableHasher, 2>());
 
   // Record '{' '}' to the current hash, nothing else.
   recordTokenHash("}");
