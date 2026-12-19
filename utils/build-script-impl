@@ -100,6 +100,7 @@ KNOWN_SETTINGS=(
     linux-archs                                   ""                "The Linux target architecture(s)"
     linux-static-archs                            ""                "The fully static Linux target architecture(s)"
     build-linux-static                            ""                "set to build Swift stdlibs for statically linked Linux"
+    build-alpine                                  ""                "set to build Swift for native Alpine Linux (musl)"
 
     ## Darwin Options
     darwin-crash-reporter-client                  ""                "whether to enable CrashReporter integration, default is 1 on Darwin platforms, 0 otherwise"
@@ -583,6 +584,25 @@ function set_build_options_for_host() {
         linux-armv7)
             SWIFT_HOST_TRIPLE="armv7-unknown-linux-gnueabihf"
             llvm_target_arch="ARM"
+            ;;
+        linux-aarch64 | linux-x86_64)
+            if [[ "${BUILD_ALPINE}" ]] ; then
+                case ${architecture} in
+                    aarch64)
+                        SWIFT_HOST_TRIPLE="aarch64-alpine-linux-musl"
+                        llvm_target_arch="AArch64"
+                        ;;
+                    x86_64)
+                        SWIFT_HOST_TRIPLE="x86_64-alpine-linux-musl"
+                        llvm_target_arch="X86"
+                        ;;
+                esac
+                swift_cmake_options+=(
+                    "-DSWIFT_SDK_LINUX_ARCH_${architecture}_TRIPLE:STRING=${SWIFT_HOST_TRIPLE}"
+                    "-DCMAKE_EXE_LINKER_FLAGS:STRING=-Wl,-z,stack-size=8388608"
+                    "-DSWIFT_USE_LINKER:STRING=lld"
+                )
+            fi
             ;;
         macosx-*            | \
         iphoneos-*          | \
@@ -1470,6 +1490,11 @@ function swift_c_flags() {
     case $host in
         linux-static-*)
             echo -n " -D_GNU_SOURCE -DHAVE_DECL_PROGRAM_INVOCATION_SHORT_NAME"
+            ;;
+        linux-aarch64 | linux-x86_64)
+            if [[ "${BUILD_ALPINE}" ]] ; then
+                echo -n " -D_GNU_SOURCE"
+            fi
             ;;
         openbsd-aarch64)
             if [[ "${OPENBSD_BTCFI}" ]]; then

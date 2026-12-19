@@ -1397,6 +1397,9 @@ def create_argument_parser():
     option('--build-linux-static', toggle_true,
            help='build Swift stdlibs for fully static Linux')
 
+    option('--build-alpine', toggle_true,
+           help='build Swift for native Alpine Linux (musl)')
+
     option('--skip-build-linux', toggle_false('build_linux'),
            help='skip building Swift stdlibs for Linux')
 
