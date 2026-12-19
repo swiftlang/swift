@@ -57,9 +57,11 @@
 #include "swift/Basic/SourceManager.h"
 #include "swift/Basic/UUID.h" // for COM
 #include "swift/ClangImporter/ClangImporter.h"
+#include "swift/ClangImporter/ClangImporterRequests.h"
 #include "swift/Parse/Lexer.h"
 #include "swift/Parse/ParseDeclName.h"
 #include "swift/Sema/IDETypeChecking.h"
+#include "clang/AST/Attr.h"
 #include "clang/AST/Decl.h"
 #include "clang/Basic/CharInfo.h"
 #include "clang/Basic/TargetInfo.h"
@@ -1881,6 +1883,60 @@ static void diagnoseParamTypeMismatches(ASTContext &ctx,
   }
 }
 
+/// Asserts that the declaration a safe implementation of \p importedAFD is
+/// expected to match, if there is one, is the same as one of the
+/// \p swiftifyPeers, the wrappers that safe implementations are compared with.
+static void
+verifyExpectedSafeFFImplDecl(AbstractFunctionDecl *importedAFD,
+                             ArrayRef<AbstractFunctionDecl *> swiftifyPeers) {
+  ASTContext &ctx = importedAFD->getASTContext();
+  // The legacy SafeInteropWrappers mode generates different wrappers.
+  if (ctx.LangOpts.hasFeature(Feature::SafeInteropWrappers))
+    return;
+
+  auto *clangFD = cast<clang::FunctionDecl>(importedAFD->getClangDecl());
+  FuncDecl *expected = evaluateOrDefault(
+      ctx.evaluator, ExpectedSafeFFImplDeclRequest{importedAFD}, nullptr);
+  if (swiftifyPeers.empty()) {
+    // The expected declaration doesn't depend on whether wrappers are
+    // generated.
+    bool noWrappers =
+        ctx.LangOpts.DisableSafeInteropWrappers ||
+        llvm::any_of(clangFD->specific_attrs<clang::SwiftAttrAttr>(),
+                     [](const clang::SwiftAttrAttr *attr) {
+                       return attr->getAttribute() == "no_safe_wrapper";
+                     });
+    ASSERT((!expected || noWrappers) &&
+           "expected declaration for a C function without a safe wrapper");
+    return;
+  }
+  // SafeFFImpl rejects some C functions that SafeFFCall makes only partly
+  // safe, such as one with an annotated result, or with an annotated pointer
+  // that SafeFFCall leaves unsafe. Those have a wrapper but no expected
+  // SafeFFImpl declaration.
+  if (!expected)
+    return;
+
+  auto isExpected = [&](AbstractFunctionDecl *peer) {
+    auto *peerFunc = dyn_cast<FuncDecl>(peer);
+    if (!peerFunc || peerFunc->getName() != expected->getName() ||
+        peer->getParameters()->size() != expected->getParameters()->size() ||
+        !peerFunc->getResultInterfaceType()->isEqual(
+            expected->getResultInterfaceType()))
+      return false;
+    for (auto [peerParam, expectedParam] :
+         llvm::zip_equal(*peer->getParameters(), *expected->getParameters())) {
+      if (!peerParam->getInterfaceType()->isEqual(
+              expectedParam->getInterfaceType()) ||
+          peerParam->getSpecifier() != expectedParam->getSpecifier())
+        return false;
+    }
+    return true;
+  };
+  ASSERT(llvm::any_of(swiftifyPeers, isExpected) &&
+         "expected declaration matches no safe wrapper");
+}
+
 /// Walk the macro-expanded peers of \p importedAFD, find the
 /// `@_SwiftifyImport`-generated safe wrapper(s), and compare their signatures
 /// against the user's safe `@implementation` function \p safeAFD.
@@ -1956,6 +2012,12 @@ diagnoseSwiftifyPeerOverload(AbstractFunctionDecl *safeAFD,
   // a parameter-count mismatch against the first peer overall.
   SmallVector<AbstractFunctionDecl *, 2> swiftifyPeers;
   collectSwiftifyPeers(importedAFD, peerBuffers, sourceMgr, swiftifyPeers);
+
+  // Temporary check to make sure that `ExpectedSafeFFImplDeclRequest`
+  // can synthesize the correct FunctionDecl type just like SafeFFCall does.
+  // This will be removed once we fully decouple SafeFFImpl from SafeFFCall.
+  if (CONDITIONAL_ASSERT_enabled())
+    verifyExpectedSafeFFImplDecl(importedAFD, swiftifyPeers);
 
   // No `_SwiftifyImport` peer means the matching C function carries no
   // `__counted_by`/`__sized_by`/`noescape` annotations, so there is nothing
