@@ -9,16 +9,18 @@
 // RUN: %target-verify-safe-ff-impl %t/test.swift -import-bridging-header %t/test.h -verify-additional-file %t/test.h -enable-experimental-feature SafeForeignFunctionImpl
 
 // Checks the errors for `@c @implementation` functions with safe parameter
-// or result types that implement C functions SafeFFImpl doesn't support.
+// or result types that implement C functions SafeFFImpl doesn't support,
+// and, where the peer macro is expanded, that it expands to nothing.
 //
 // Each test function is named after its C declaration, followed for some by
 // its Swift implementation's result type:
 //
-//   <attribute>_<pointee>_<mut|const>[_ne][_<count>][_<lifetime>][_<result>]
-//       [_impl_<result>]
+//   <attribute>_<pointee>_<mut|const>[_ne][_<count>][_<lifetime>]
+//       [_<unnamed>][_<result>][_impl_<result>]
 //
-// Except for `owner_lifetimebound`, <result> and `impl_<result>`, the parts
-// describe the first parameter, which is a pointer.
+// Except for `owner_lifetimebound`, `other_unnamed`, <result> and
+// `impl_<result>`, the parts describe the first parameter, which is a
+// pointer.
 //
 // - <attribute>: `cb` for `__counted_by`, `sb` for `__sized_by`, `sbon` for
 //   `__sized_by_or_null`, `single` for `__single`, `ended_by` for
@@ -34,6 +36,8 @@
 //   `const int *end` does; with the others, nothing does.
 // - <lifetime>: `lifetimebound` if the parameter is `__lifetimebound`, or
 //   `owner_lifetimebound` if `int *owner __lifetimebound` follows `int n`.
+// - <unnamed>: `unnamed` if the parameter has no name, or `other_unnamed` if
+//   an unnamed `int` parameter follows `int n`.
 // - <result>: `result_cb` for a `const int * __counted_by(n)` result.
 //   Omitted for a `void` or an unannotated pointer result.
 // - `impl_<result>`: `impl_optional_result` if the Swift implementation's
@@ -117,6 +121,20 @@ public func unannotated_int_const_impl_safe_result(_ p: UnsafePointer<CInt>!, _ 
 // }}
 public func unannotated_int_const_ne(_ p: Span<CInt>, _ n: CInt) {}
 
+@c @implementation
+// expected-error@+1{{cannot generate a C entry point for safe-interop '@implementation' of global function 'cb_int_const_ne_unnamed'; its parameters do not correspond to the generated safe wrapper}}
+public func cb_int_const_ne_unnamed(_ p: Span<CInt>) {}
+// expected-expansion@-1:56{{
+//   expected-remark@1{{macro content: ||}}
+// }}
+
+@c @implementation
+// expected-error@+1{{cannot generate a C entry point for safe-interop '@implementation' of global function 'cb_int_const_ne_other_unnamed'; its parameters do not correspond to the generated safe wrapper}}
+public func cb_int_const_ne_other_unnamed(_ p: Span<CInt>, _ x: CInt) {}
+// expected-expansion@-1:73{{
+//   expected-remark@1{{macro content: ||}}
+// }}
+
 //--- test.h
 #include <ptrcheck.h>
 #include <lifetimebound.h>
@@ -171,3 +189,33 @@ void unannotated_int_const(const int *p, int n);
 const int *unannotated_int_const_impl_safe_result(const int *p, int n);
 
 void unannotated_int_const_ne(const int * __noescape p, int n); // #unannotated_int_const_ne
+
+void cb_int_const_ne_unnamed(const int * __counted_by(n) __noescape, int n);
+// expected-expansion@-1:75{{
+//   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
+//   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_disfavoredOverload public func cb_int_const_ne_unnamed(_ _cb_int_const_ne_unnamed_param0: Span<CInt>) {|}}
+//   expected-remark@3{{macro content: |    let _cb_int_const_ne_unnamed_param1 = CInt(exactly: _cb_int_const_ne_unnamed_param0.count)!|}}
+//   expected-remark@4{{macro content: |    let __cb_int_const_ne_unnamed_param0Ptr = _cb_int_const_ne_unnamed_param0.withUnsafeBufferPointer {|}}
+//   expected-remark@5{{macro content: |        unsafe $0|}}
+//   expected-remark@6{{macro content: |    }|}}
+//   expected-remark@7{{macro content: |    defer {|}}
+//   expected-remark@8{{macro content: |        _fixLifetime(_cb_int_const_ne_unnamed_param0)|}}
+//   expected-remark@9{{macro content: |    }|}}
+//   expected-remark@10{{macro content: |    return unsafe cb_int_const_ne_unnamed(__cb_int_const_ne_unnamed_param0Ptr.baseAddress, _cb_int_const_ne_unnamed_param1)|}}
+//   expected-remark@11{{macro content: |}|}}
+// }}
+
+void cb_int_const_ne_other_unnamed(const int * __counted_by(n) __noescape p, int n, int);
+// expected-expansion@-1:88{{
+//   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
+//   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_disfavoredOverload public func cb_int_const_ne_other_unnamed(_ _cb_int_const_ne_other_unnamed_param0: Span<CInt>, _ _cb_int_const_ne_other_unnamed_param2: CInt) {|}}
+//   expected-remark@3{{macro content: |    let _cb_int_const_ne_other_unnamed_param1 = CInt(exactly: _cb_int_const_ne_other_unnamed_param0.count)!|}}
+//   expected-remark@4{{macro content: |    let __cb_int_const_ne_other_unnamed_param0Ptr = _cb_int_const_ne_other_unnamed_param0.withUnsafeBufferPointer {|}}
+//   expected-remark@5{{macro content: |        unsafe $0|}}
+//   expected-remark@6{{macro content: |    }|}}
+//   expected-remark@7{{macro content: |    defer {|}}
+//   expected-remark@8{{macro content: |        _fixLifetime(_cb_int_const_ne_other_unnamed_param0)|}}
+//   expected-remark@9{{macro content: |    }|}}
+//   expected-remark@10{{macro content: |    return unsafe cb_int_const_ne_other_unnamed(__cb_int_const_ne_other_unnamed_param0Ptr.baseAddress, _cb_int_const_ne_other_unnamed_param1, _cb_int_const_ne_other_unnamed_param2)|}}
+//   expected-remark@11{{macro content: |}|}}
+// }}
