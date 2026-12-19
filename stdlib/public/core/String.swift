@@ -1164,8 +1164,42 @@ extension String {
     var result = ""
     result.reserveCapacity(utf8.count)
 
-    for scalar in unicodeScalars {
-      result += scalar.properties.lowercaseMapping
+    // Unicode §3.13, Final_Sigma. Each sigma stops either search, so
+    // the total work over all runs of case-ignorable scalars is linear.
+    @inline(never)
+    func isFinalSigma(endingAt end: Index) -> Bool {
+      let scalars = unicodeScalars
+
+      func precededByCasedLetter() -> Bool {
+        var i = scalars.index(before: end)
+        while i > scalars.startIndex {
+          scalars.formIndex(before: &i)
+          if let cased = scalars[i].properties._isCasedForMapping {
+            return cased
+          }
+        }
+        return false
+      }
+
+      guard precededByCasedLetter() else { return false }
+      var i = end
+      while i < scalars.endIndex {
+        if let cased = scalars[i].properties._isCasedForMapping {
+          return !cased
+        }
+        scalars.formIndex(after: &i)
+      }
+      return true
+    }
+
+    var iterator = unicodeScalars.makeIterator()
+    while let scalar = iterator.next() {
+      if _slowPath(scalar == "Σ"),
+         isFinalSigma(endingAt: Index(_encodedOffset: iterator._position)) {
+        result += "ς"
+      } else {
+        result += scalar.properties.lowercaseMapping
+      }
     }
 
     return result
