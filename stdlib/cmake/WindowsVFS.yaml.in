@@ -36,6 +36,12 @@ roots:
       - name: SwiftUCRT.h
         type: file
         external-contents: "@PROJECT_SOURCE_DIR@\\public\\Platform\\SwiftUCRT.h"
+      - name: SwiftFloat.h
+        type: file
+        external-contents: "@PROJECT_SOURCE_DIR@\\public\\Platform\\SwiftFloat.h"
+      - name: SwiftFloatUndef.h
+        type: file
+        external-contents: "@PROJECT_SOURCE_DIR@\\public\\Platform\\SwiftFloatUndef.h"
   - name: "@VCToolsInstallDir@\\include"
     type: directory
     contents:

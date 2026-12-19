@@ -661,13 +661,16 @@ void GetWindowsFileMappings(
 
     UCRTInclude.assign(UCRTInjection);
     llvm::sys::path::remove_filename(UCRTInclude);
-    llvm::SmallString<261> SwiftUCRT{UCRTInclude};
-    llvm::sys::path::append(SwiftUCRT, "SwiftUCRT.h");
-    AuxiliaryFile = GetPlatformAuxiliaryFile("windows", "SwiftUCRT.h", VFS,
-                                             SearchPathOpts);
-    if (!AuxiliaryFile.empty())
-      fileMapping.redirectedFiles.emplace_back(std::string(SwiftUCRT),
-                                               AuxiliaryFile);
+    for (StringRef Header :
+         {"SwiftUCRT.h", "SwiftFloat.h", "SwiftFloatUndef.h"}) {
+      llvm::SmallString<261> Injection{UCRTInclude};
+      llvm::sys::path::append(Injection, Header);
+      AuxiliaryFile =
+          GetPlatformAuxiliaryFile("windows", Header, VFS, SearchPathOpts);
+      if (!AuxiliaryFile.empty())
+        fileMapping.redirectedFiles.emplace_back(std::string(Injection),
+                                                 AuxiliaryFile);
+    }
   }
 
   llvm::SmallString<261> VCToolsInclude;

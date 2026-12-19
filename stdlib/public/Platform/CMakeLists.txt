@@ -583,6 +583,8 @@ if(WINDOWS IN_LIST SWIFT_SDKS)
   swift_install_in_component(FILES
       ucrt.modulemap
       SwiftUCRT.h
+      SwiftFloat.h
+      SwiftFloatUndef.h
       SwiftWinRT.h
       WinSDK.apinotes
       vcruntime.apinotes
