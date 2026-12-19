@@ -350,8 +350,10 @@ public:
     // Add the deallocating destructor to the vtable just for the purpose
     // that it is referenced and cannot be eliminated by dead function removal.
     // In reality, the deallocating destructor is referenced directly from
-    // the HeapMetadata for the class.
-    {
+    // the HeapMetadata for the class. A Swift subclass of a C++ foreign
+    // reference type has neither.
+    auto superclass = theClass->getSuperclassDecl();
+    if (!superclass || !superclass->isForeignReferenceType()) {
       auto *dtor = theClass->getDestructor();
       SILDeclRef dtorRef(dtor, SILDeclRef::Kind::Deallocator);
       auto *dtorFn = SGM.getFunction(dtorRef, NotForDefinition);

@@ -272,6 +272,8 @@ public:
 
   std::string mangleNominalType(const NominalTypeDecl *decl);
 
+  std::string mangleForeignReferenceSubclassDestroyFieldsThunk(const ClassDecl *decl);
+
   std::string mangleVTableThunk(const FuncDecl *Base,
                                 const FuncDecl *Derived);
 
