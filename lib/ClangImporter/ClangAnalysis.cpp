@@ -603,6 +603,15 @@ getReturnTypeAsRecordDeclPtr(const clang::NamedDecl *ND) {
   return retTy->getPointeeType()->getAsRecordDecl();
 }
 
+/// Returns the convention given by SWIFT_RETURNED_AS_(UN)RETAINED_BY_DEFAULT
+/// on \p decl itself, ignoring its bases.
+static std::optional<ResultConvention>
+getDefaultReturnConvention(const clang::Decl *decl) {
+  return importer::matchSwiftAttr<ResultConvention>(
+      decl, {{"returned_as_unretained_by_default", ResultConvention::Unowned},
+             {"returned_as_retained_by_default", ResultConvention::Owned}});
+}
+
 static void diagnoseMissingReturnsRetained(ClangImporter::Implementation &Impl,
                                            const ValueDecl *func,
                                            SourceLoc callSiteLoc) {
@@ -645,8 +654,7 @@ static void diagnoseMissingReturnsRetained(ClangImporter::Implementation &Impl,
   if (!info.isReference() || info.isImmortal())
     return; // recordDecl is not a shared reference type
 
-  if (importer::matchSwiftAttr<bool>(
-          info.getDecl(), {{"returned_as_unretained_by_default", true}}))
+  if (getDefaultReturnConvention(info.getDecl()))
     return;
 
   // If this returns OSMetaClassBase or one of its subclasses, rely on libkern's
@@ -682,9 +690,7 @@ swift::importer::getOwnershipOfReturnedFRT(const clang::NamedDecl *decl,
     return ResultConvention::Owned;
 
   if (auto *recordDecl = getReturnTypeAsRecordDeclPtr(decl)) {
-    if (auto convention = importer::matchSwiftAttr<ResultConvention>(
-            recordDecl,
-            {{"returned_as_unretained_by_default", ResultConvention::Unowned}}))
+    if (auto convention = getDefaultReturnConvention(recordDecl))
       return convention;
 
     if (auto convention = getLibkernOwnershipOfReturnedFRT(decl, ctx))
@@ -696,15 +702,14 @@ swift::importer::getOwnershipOfReturnedFRT(const clang::NamedDecl *decl,
     //        methods we use)
     if (auto *cxxRecordDecl = dyn_cast<clang::CXXRecordDecl>(recordDecl);
         cxxRecordDecl && cxxRecordDecl->hasDefinition()) {
-      auto hasAttr = false;
-      cxxRecordDecl->forallBases([&hasAttr](auto *base) {
-        hasAttr =
-            hasAttr || importer::matchSwiftAttr<bool>(
-                           base, {{"returned_as_unretained_by_default", true}});
+      std::optional<ResultConvention> baseConvention;
+      cxxRecordDecl->forallBases([&baseConvention](auto *base) {
+        if (!baseConvention)
+          baseConvention = getDefaultReturnConvention(base);
         return true;
       });
-      if (hasAttr)
-        return ResultConvention::Unowned;
+      if (baseConvention)
+        return baseConvention;
     }
   }
 

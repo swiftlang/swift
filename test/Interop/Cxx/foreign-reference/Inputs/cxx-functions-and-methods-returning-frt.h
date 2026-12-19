@@ -464,6 +464,89 @@ void bRelease(DefaultOwnershipInheritance::BaseTypeNonDefault *v) {};
 void dRetain(DefaultOwnershipInheritance::DerivedTypeNonDefault *v) {};
 void dRelease(DefaultOwnershipInheritance::DerivedTypeNonDefault *v) {};
 
+namespace DefaultRetainedOwnership {
+
+struct __attribute__((swift_attr("import_reference")))
+__attribute__((swift_attr("retain:retainDefRetained")))
+__attribute__((swift_attr("release:releaseDefRetained")))
+__attribute__((swift_attr("returned_as_retained_by_default"))) RefTyDefRetained {};
+
+RefTyDefRetained *returnRefTyDefRetained() { return new RefTyDefRetained(); }
+RefTyDefRetained *returnRefTyDefRetainedAnnotatedUnretained()
+    __attribute__((swift_attr("returns_unretained"))) {
+  return new RefTyDefRetained();
+}
+
+struct __attribute__((swift_attr("import_reference")))
+__attribute__((swift_attr("retain:retainDefRetainedBase")))
+__attribute__((swift_attr("release:releaseDefRetainedBase")))
+__attribute__((swift_attr("returned_as_retained_by_default"))) RetainedBase {};
+
+struct __attribute__((swift_attr("import_reference")))
+__attribute__((swift_attr("retain:retainDefRetainedDerived")))
+__attribute__((swift_attr("release:releaseDefRetainedDerived")))
+__attribute__((swift_attr("returned_as_retained_by_default")))
+RetainedDerived : public RetainedBase {};
+
+struct __attribute__((swift_attr("import_reference")))
+__attribute__((swift_attr("retain:retainDefUnretainedBase")))
+__attribute__((swift_attr("release:releaseDefUnretainedBase")))
+__attribute__((swift_attr("returned_as_unretained_by_default"))) UnretainedBase {};
+
+struct __attribute__((swift_attr("import_reference")))
+__attribute__((swift_attr("retain:retainDefRetainedOverUnretained")))
+__attribute__((swift_attr("release:releaseDefRetainedOverUnretained")))
+__attribute__((swift_attr("returned_as_retained_by_default")))
+RetainedOverUnretained : public UnretainedBase {};
+
+RetainedBase *returnRetainedBase() { return new RetainedBase(); }
+RetainedDerived *returnRetainedDerived() { return new RetainedDerived(); }
+RetainedOverUnretained *returnRetainedOverUnretained() {
+  return new RetainedOverUnretained();
+}
+
+} // namespace DefaultRetainedOwnership
+
+void retainDefRetained(DefaultRetainedOwnership::RefTyDefRetained *v) {};
+void releaseDefRetained(DefaultRetainedOwnership::RefTyDefRetained *v) {};
+
+void retainDefRetainedBase(DefaultRetainedOwnership::RetainedBase *v) {};
+void releaseDefRetainedBase(DefaultRetainedOwnership::RetainedBase *v) {};
+
+void retainDefRetainedDerived(DefaultRetainedOwnership::RetainedDerived *v) {};
+void releaseDefRetainedDerived(DefaultRetainedOwnership::RetainedDerived *v) {};
+
+void retainDefUnretainedBase(DefaultRetainedOwnership::UnretainedBase *v) {};
+void releaseDefUnretainedBase(DefaultRetainedOwnership::UnretainedBase *v) {};
+
+void retainDefRetainedOverUnretained(
+    DefaultRetainedOwnership::RetainedOverUnretained *v) {};
+void releaseDefRetainedOverUnretained(
+    DefaultRetainedOwnership::RetainedOverUnretained *v) {};
+
+namespace ConflictingDefaultOwnership {
+
+struct __attribute__((swift_attr("import_reference")))
+__attribute__((swift_attr("retain:retainConflictingDefault")))
+__attribute__((swift_attr("release:releaseConflictingDefault")))
+__attribute__((swift_attr("returned_as_retained_by_default")))
+__attribute__((swift_attr("returned_as_unretained_by_default")))
+RetainedAndUnretained {};
+// expected-error@-1 {{multiple conflicting annotations found on 'RetainedAndUnretained'}}
+// expected-note@-4 {{SWIFT_RETURNED_AS_RETAINED_BY_DEFAULT annotation found here}}
+// expected-note@-4 {{SWIFT_RETURNED_AS_UNRETAINED_BY_DEFAULT annotation found here}}
+
+RetainedAndUnretained *returnRetainedAndUnretained() {
+  return new RetainedAndUnretained();
+}
+
+} // namespace ConflictingDefaultOwnership
+
+void retainConflictingDefault(
+    ConflictingDefaultOwnership::RetainedAndUnretained *v) {};
+void releaseConflictingDefault(
+    ConflictingDefaultOwnership::RetainedAndUnretained *v) {};
+
 namespace SourceLocationCaching {
 
 struct __attribute__((swift_attr("import_reference")))
