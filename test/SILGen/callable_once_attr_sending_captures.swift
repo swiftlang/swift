@@ -57,7 +57,7 @@ func testSendingVarCapture(_ ns: sending NS) {
 // CHECK-LABEL: sil hidden [ossa] @$s35callable_once_attr_sending_captures23testConsumingAndSending3boxyAA3BoxVn_tF : $@convention(thin) (@sil_sending @owned Box) -> () {
 // CHECK:  [[BOX_PROJ:%.*]] = project_box {{.*}} : ${ let Box }, 0
 // CHECK:  [[CLOSURE_REF:%.*]] = function_ref @$s35callable_once_attr_sending_captures23testConsumingAndSending3boxyAA3BoxVn_tFyyXEOofU_ : $@convention(thin) (@sil_sending @owned Box) -> ()
-// CHECK:  [[BOX_TAKE_ADDR:%.*]] = mark_unresolved_non_copyable_value [consumable_and_assignable] [[BOX_PROJ]] : $*Box
+// CHECK:  [[BOX_TAKE_ADDR:%.*]] = mark_unresolved_non_copyable_value [no_consume_or_assign] [[BOX_PROJ]] : $*Box
 // CHECK:  [[BOX_VALUE:%.*]] = load [take] [[BOX_TAKE_ADDR]] : $*Box
 // CHECK:  partial_apply [called_at_most_once] [[CLOSURE_REF]]([[BOX_VALUE]]) : $@convention(thin) (@sil_sending @owned Box) -> ()
 // CHECK: } // end sil function '$s35callable_once_attr_sending_captures23testConsumingAndSending3boxyAA3BoxVn_tF'
