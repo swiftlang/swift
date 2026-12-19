@@ -17,6 +17,17 @@
 // RUN: %target-codesign %t/main-O
 // RUN: %target-run %t/main-O | %FileCheck %s
 
+// The same with the swiftcorocc convention, where it is supported.
+// RUN: %if CPU=arm64 %{ %target-swift-frontend -c -enable-callee-allocated-coro-abi -enable-arm64-corocc -Onone -parse-stdlib -module-name Coro %t/Coro.sil -o %t/Coro-corocc-Onone.o %}
+// RUN: %if CPU=arm64 %{ %target-build-swift -Onone %t/main.swift %t/Coro-corocc-Onone.o -o %t/main-corocc-Onone %}
+// RUN: %if CPU=arm64 %{ %target-codesign %t/main-corocc-Onone %}
+// RUN: %if CPU=arm64 %{ %target-run %t/main-corocc-Onone | %FileCheck %s %}
+
+// RUN: %if CPU=arm64 %{ %target-swift-frontend -c -enable-callee-allocated-coro-abi -enable-arm64-corocc -O -parse-stdlib -module-name Coro %t/Coro.sil -o %t/Coro-corocc-O.o %}
+// RUN: %if CPU=arm64 %{ %target-build-swift -O %t/main.swift %t/Coro-corocc-O.o -o %t/main-corocc-O %}
+// RUN: %if CPU=arm64 %{ %target-codesign %t/main-corocc-O %}
+// RUN: %if CPU=arm64 %{ %target-run %t/main-corocc-O | %FileCheck %s %}
+
 // REQUIRES: executable_test
 
 //--- main.swift

@@ -1,6 +1,25 @@
-// RUN: %target-swift-frontend -emit-irgen %s \
+// RUN: %target-swift-frontend -emit-irgen %s -parse-stdlib \
 // RUN:     -enable-callee-allocated-coro-abi \
 // RUN: | %FileCheck %s
+
+// On arm64e, the continuation is called through a signed pointer.
+// RUN: %if CODEGENERATOR=AArch64 %{ %swift -target arm64e-apple-macos15.0 -emit-irgen %s -parse-stdlib -module-name m -enable-callee-allocated-coro-abi | %FileCheck %s --check-prefixes=CHECK,PTRAUTH %}
+
+// With the swiftcorocc convention, the allocator is null.
+// RUN: %if CODEGENERATOR=AArch64 %{ %swift -target arm64-apple-macos15.0 -emit-irgen %s -parse-stdlib -module-name m -enable-callee-allocated-coro-abi -enable-arm64-corocc | %FileCheck %s --check-prefix=COROCC %}
+
+// After LLVM splits the coroutine, its continuation still branches on the
+// flag, on each target and calling convention.
+// RUN: %target-swift-frontend -emit-ir -Onone %s -parse-stdlib -enable-callee-allocated-coro-abi | %FileCheck %s --check-prefix=SPLIT
+// RUN: %target-swift-frontend -emit-ir -O %s -parse-stdlib -enable-callee-allocated-coro-abi | %FileCheck %s --check-prefix=SPLIT
+// RUN: %if CODEGENERATOR=AArch64 %{ %swift -target arm64e-apple-macos15.0 -emit-ir -O %s -parse-stdlib -module-name m -enable-callee-allocated-coro-abi | %FileCheck %s --check-prefix=SPLIT %}
+// RUN: %if CODEGENERATOR=AArch64 %{ %swift -target arm64-apple-macos15.0 -emit-ir -O %s -parse-stdlib -module-name m -enable-callee-allocated-coro-abi -enable-arm64-corocc | %FileCheck %s --check-prefix=SPLIT %}
+// RUN: %if CODEGENERATOR=AArch64 %{ %swift -target arm64_32-apple-watchos11.0 -emit-ir -O %s -parse-stdlib -module-name m -enable-callee-allocated-coro-abi | %FileCheck %s --check-prefix=SPLIT %}
+// RUN: %if CODEGENERATOR=AArch64 %{ %swift -target aarch64-unknown-linux-gnu -emit-ir -O %s -parse-stdlib -module-name m -enable-callee-allocated-coro-abi | %FileCheck %s --check-prefix=SPLIT %}
+// RUN: %if CODEGENERATOR=X86 %{ %swift -target x86_64-apple-macos15.0 -emit-ir -O %s -parse-stdlib -module-name m -enable-callee-allocated-coro-abi | %FileCheck %s --check-prefix=SPLIT %}
+// RUN: %if CODEGENERATOR=X86 %{ %swift -target x86_64-unknown-linux-gnu -emit-ir -O %s -parse-stdlib -module-name m -enable-callee-allocated-coro-abi | %FileCheck %s --check-prefix=SPLIT %}
+// RUN: %if CODEGENERATOR=X86 %{ %swift -target x86_64-unknown-windows-msvc -emit-ir -O %s -parse-stdlib -module-name m -enable-callee-allocated-coro-abi | %FileCheck %s --check-prefix=SPLIT %}
+// RUN: %if CODEGENERATOR=ARM %{ %swift -target armv7-unknown-linux-gnueabihf -emit-ir -O %s -parse-stdlib -module-name m -enable-callee-allocated-coro-abi | %FileCheck %s --check-prefix=SPLIT %}
 
 // A callee-allocated (yield_once_2) coroutine's continuation takes the
 // allocator and an i1 that is true when the caller is aborting (unwinding)
@@ -10,7 +29,6 @@
 sil_stage canonical
 
 import Builtin
-import Swift
 
 sil @resumed : $@convention(thin) () -> ()
 sil @unwound : $@convention(thin) () -> ()
@@ -24,6 +42,13 @@ sil @unwound : $@convention(thin) () -> ()
 // CHECK:       [[UNWIND]]:
 // CHECK:         call swiftcc void @unwound()
 // CHECK:       }
+
+// SPLIT:       define internal {{swift(coro)?cc}} void @coro.resume.0(ptr noalias {{.*}}, ptr {{.*}}swiftcoro {{.*}}, i1 [[IS_UNWIND:%.*]])
+// SPLIT:         br i1 [[IS_UNWIND]], label %[[UNWIND:[0-9]+]], label %[[RESUME:[0-9]+]]
+// SPLIT:       [[RESUME]]:
+// SPLIT-NEXT:    {{(tail )?}}call swiftcc void @resumed()
+// SPLIT:       [[UNWIND]]:
+// SPLIT-NEXT:    {{(tail )?}}call swiftcc void @unwound()
 sil @coro : $@yield_once_2 @convention(thin) (Builtin.Int32) -> @yields Builtin.Int32 {
 bb0(%0 : $Builtin.Int32):
   yield %0 : $Builtin.Int32, resume bb1, unwind bb2
@@ -43,6 +68,7 @@ bb2:
 
 // CHECK-LABEL: define{{.*}} void @end(
 // CHECK:         call swiftcc void %{{.*}}(ptr noalias %{{.*}}, ptr swiftcoro {{.*}}, i1 false)
+// PTRAUTH-SAME:    [ "ptrauth"(i32 0, i64 %{{.*}}) ]
 // CHECK:       }
 sil @end : $@convention(thin) (Builtin.Int32) -> () {
 bb0(%0 : $Builtin.Int32):
@@ -56,6 +82,7 @@ bb0(%0 : $Builtin.Int32):
 
 // CHECK-LABEL: define{{.*}} void @abort(
 // CHECK:         call swiftcc void %{{.*}}(ptr noalias %{{.*}}, ptr swiftcoro {{.*}}, i1 true)
+// PTRAUTH-SAME:    [ "ptrauth"(i32 0, i64 %{{.*}}) ]
 // CHECK:       }
 sil @abort : $@convention(thin) (Builtin.Int32) -> () {
 bb0(%0 : $Builtin.Int32):
@@ -66,3 +93,12 @@ bb0(%0 : $Builtin.Int32):
   %ret = tuple ()
   return %ret : $()
 }
+
+// COROCC-LABEL: define swiftcorocc { ptr, i32 } @coro(
+// COROCC:         [[RESUMED:%.*]] = call { ptr, i1 } (...) @llvm.coro.suspend.retcon.sl_p0i1s(i32 %{{.*}})
+// COROCC:         extractvalue { ptr, i1 } [[RESUMED]], 1
+// COROCC-LABEL: declare swiftcorocc void @"{{.*}}"(ptr noalias, ptr swiftcoro, i1)
+// COROCC-LABEL: define{{.*}} void @end(
+// COROCC:         call swiftcorocc void %{{.*}}(ptr noalias %{{.*}}, ptr swiftcoro null, i1 false)
+// COROCC-LABEL: define{{.*}} void @abort(
+// COROCC:         call swiftcorocc void %{{.*}}(ptr noalias %{{.*}}, ptr swiftcoro null, i1 true)
