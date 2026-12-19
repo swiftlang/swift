@@ -107,10 +107,11 @@ device in order to execute it.
 
 You can use the `adb push` command to copy build products from your Linux
 environment to your Android device. If you haven't already installed `adb`,
-you may do so via `apt-get`:
+you may do so with your distribution's package manager:
 
 ```
-$ sudo apt-get install android-tools-adb
+$ sudo apt-get install android-tools-adb  # Debian/Ubuntu
+$ sudo zypper install android-tools       # openSUSE
 ```
 
 Once you have `adb` installed, verify your device is connected and is
