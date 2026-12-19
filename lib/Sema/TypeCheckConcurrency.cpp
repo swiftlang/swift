@@ -7013,10 +7013,13 @@ static InferredActorIsolation computeActorIsolation(Evaluator &evaluator,
     case ActorIsolation::NonisolatedConcurrent:
     case ActorIsolation::NonisolatedUnsafe:
       // Instance stored properties of a nominal type cannot be inferred
-      // non-isolated; they take their type's isolation.
+      // non-isolated; they take their type's isolation. Lazy backing storage
+      // still preserves explicit `nonisolated(unsafe)` from the original
+      // property.
       if (auto var = dyn_cast<VarDecl>(value)) {
         if (!var->isStatic() && var->hasStorage() &&
-            var->getDeclContext()->getSelfNominalTypeDecl())
+            var->getDeclContext()->getSelfNominalTypeDecl() &&
+            !(inferred.isNonisolatedUnsafe() && var->isLazyStorageProperty()))
           return ActorIsolation::forUnspecified().withPreconcurrency(
               inferred.preconcurrency());
       }
@@ -7358,6 +7361,16 @@ bool HasIsolatedSelfRequest::evaluate(
     }
 
     value = accessor->getStorage();
+  }
+
+  // For lazy storage properties, consider the original variable declaration.
+  if (auto var = dyn_cast<VarDecl>(value)) {
+    if (var->isLazyStorageProperty()) {
+      if (auto originalVar = var->getOriginalVarForBackingStorage()) {
+        return evaluateOrDefault(evaluator,
+                                 HasIsolatedSelfRequest{originalVar}, false);
+      }
+    }
   }
 
   // If there is an isolated parameter, then "self" is not isolated.
