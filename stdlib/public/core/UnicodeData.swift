@@ -234,6 +234,9 @@ func _swift_stdlib_getComposition(_ x: UInt32, _ y: UInt32) -> UInt32
 @_extern(c)
 var _swift_stdlib_nfd_decompositions: UnsafePointer<UInt8>?
 
+@_extern(c)
+func _swift_stdlib_isNFCStarter(_ scalar: UInt32) -> Bool
+
 //===----------------------------------------------------------------------===//
 // Grapheme Breaking
 //===----------------------------------------------------------------------===//
