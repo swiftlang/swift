@@ -4,4 +4,5 @@
 
 ### Iterating over Elements
 
-- ``Swift/AsyncStream/Iterator/next()``
+- ``next(isolation:)``
+- ``next()``
