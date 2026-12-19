@@ -14,7 +14,7 @@ whose parameters correspond to the stored properties.
 If all imported members have default values, Swift also provides a default initializer
 that takes no arguments. For example, given the following C structure:
 
-```occ
+```c
 struct Color {
     float r, g, b;
 };
@@ -41,7 +41,7 @@ declared unions, a C union imported as a Swift structure still behaves like a C 
 For example, consider a C union named `SchroedingersCat` that has an `isAlive` and
 an `isDead` field:
 
-```occ
+```c
 union SchroedingersCat {
     bool isAlive;
     bool isDead;
@@ -99,7 +99,7 @@ For example, consider a C structure named `Cake` that contains the fields `layer
 and `height` nested within an unnamed union type, and a field `toppings` of an unnamed
 struct type:
 
-```occ
+```c
 struct Cake {
     union {
         int layers;
