@@ -1,0 +1,33 @@
+REQUIRES: rsync
+UNSUPPORTED: OS=windows-msvc
+
+RUN: %empty-directory(%t)
+
+# ssh sometimes fails to connect for transient reasons, before it has run the
+# command. remote-run retries when such failures happen.
+
+# Fail once, then succeed.
+RUN: %debug-remote-run sh -c 'if test -e %t/flag; then echo recovered; else touch %t/flag; echo "banner exchange: Connection to 127.0.0.1 port 22: invalid format" >&2; exit 255; fi' >%t/recovered.out.txt 2>%t/recovered.err.txt
+RUN: %FileCheck -check-prefix CHECK-RECOVERED %s < %t/recovered.out.txt
+RUN: test -f %t/recovered.err.txt -a ! -s %t/recovered.err.txt
+
+# Give up after three attempts, and report the failure from the final attempt.
+RUN: not %debug-remote-run sh -c 'echo attempt >> %t/always.count.txt; echo "banner exchange: Connection to 127.0.0.1 port 22: invalid format" >&2; exit 255' 2>%t/always.err.txt
+RUN: %FileCheck -check-prefix CHECK-ATTEMPTS %s < %t/always.count.txt
+RUN: %FileCheck -check-prefix CHECK-REPORT %s < %t/always.err.txt
+
+# Don't retry a command that actually fails.
+RUN: not %debug-remote-run sh -c 'echo attempt >> %t/own.count.txt; echo "banner exchange: Connection to 127.0.0.1 port 22: invalid format" >&2; exit 1' 2>%t/own.err.txt
+RUN: %FileCheck -check-prefix CHECK-ONCE %s < %t/own.count.txt
+RUN: %FileCheck -check-prefix CHECK-REPORT %s < %t/own.err.txt
+
+CHECK-RECOVERED: {{^recovered$}}
+
+CHECK-ATTEMPTS-COUNT-3: {{^attempt$}}
+CHECK-ATTEMPTS-NOT: attempt
+
+CHECK-REPORT: {{^banner exchange: Connection to 127.0.0.1 port 22: invalid format$}}
+CHECK-REPORT-NOT: banner exchange
+
+CHECK-ONCE: {{^attempt$}}
+CHECK-ONCE-NOT: attempt
