@@ -5239,6 +5239,7 @@ function Build-Build([Hashtable] $Platform,
           };
       ArgumentParser_DIR = (Get-ProjectCMakeModules $Platform ArgumentParser);
       LLBuild_DIR = (Get-ProjectCMakeModules $Platform LLBuild);
+      SwiftCollections_DIR = (Get-ProjectCMakeModules $Platform Collections);
       SwiftDriver_DIR = (Get-ProjectCMakeModules $Platform Driver);
       SwiftSystem_DIR = (Get-ProjectCMakeModules $Platform System);
       SwiftSubprocess_DIR = (Get-ProjectCMakeModules $Platform Subprocess);
