@@ -1,4 +1,4 @@
-// RUN: %target-typecheck-verify-swift -localization-path %S/Inputs -locale en -disable-experimental-feature ParserASTGen
+// RUN: %target-typecheck-verify-swift -localization-path %S/Inputs -locale en %disable_astgen_if_supported
 // These tests use lexer/parser diagnostics, which ASTGen does not localize.
 
 _ = "HI!
