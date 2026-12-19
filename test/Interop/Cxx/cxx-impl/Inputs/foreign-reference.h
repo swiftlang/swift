@@ -63,6 +63,14 @@ Node *_Nonnull returnsUnannotatedNode(Node *_Nonnull n);
 // function returning one is rejected like an unannotated pointer return.
 Node &returnsNodeByRef();
 
+// A method of a value type, implemented without `@unsafe`, that returns a
+// foreign reference type unannotated.
+
+struct NodeHolder {
+  Node *_Nonnull node;
+  Node *_Nonnull unannotatedNode() const;
+};
+
 // A foreign reference type returned unretained by default
 
 struct Leaf;

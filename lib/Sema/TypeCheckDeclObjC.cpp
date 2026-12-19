@@ -4609,28 +4609,15 @@ private:
     // the object itself, and a `Ref` of a cell, which carries no such
     // assumption.
     if (cand->getExplicitSafety() != ExplicitSafety::Unsafe) {
-      bool diagnosed = false;
-      auto diagnoseMissingUnsafe = [&] {
-        if (diagnosed)
-          return;
-        diagnose(cand, diag::cxx_references_require_unsafe, cand, cxxName)
-            .fixItInsert(cand->getAttributeInsertionLoc(/*forModifier=*/false),
-                         "@unsafe ");
-        diagnosed = true;
-      };
-
       const auto *method = dyn_cast<clang::CXXMethodDecl>(clangFD);
-      if (method && method->isInstance() &&
-          !isa<clang::CXXConstructorDecl>(method) && cand->isInstanceMember() &&
-          !cand->getDeclContext()
-               ->getSelfInterfaceType()
-               ->isForeignReferenceType()) {
-        diagnoseMissingUnsafe();
-        const auto *fn = dyn_cast<FuncDecl>(cand);
-        diagnose(cand, diag::cxx_self_aliasing, fn && fn->isMutating());
-      }
+      bool selfNeedsUnsafe = method && method->isInstance() &&
+                             !isa<clang::CXXConstructorDecl>(method) &&
+                             cand->isInstanceMember() &&
+                             !cand->getDeclContext()
+                                  ->getSelfInterfaceType()
+                                  ->isForeignReferenceType();
 
-      auto *loader = cand->getASTContext().getClangModuleLoader();
+      SmallVector<unsigned, 4> unsafeParams;
       for (unsigned i = 0, n = clangFD->getNumParams(); i != n; ++i) {
         const auto *clangParam = clangFD->getParamDecl(i);
         const auto *refType =
@@ -4644,8 +4631,31 @@ private:
         if (importer::getCellParameterProjection(param->getInterfaceType(),
                                                  clangParam->getType()))
           continue;
+        unsafeParams.push_back(i);
+      }
 
-        diagnoseMissingUnsafe();
+      // `self` alone gets a warning in its own group, so that adopters can
+      // control it. This is temporary, until existing implementations are
+      // marked `@unsafe`.
+      if (selfNeedsUnsafe || !unsafeParams.empty()) {
+        SourceLoc insertLoc =
+            cand->getAttributeInsertionLoc(/*forModifier=*/false);
+        if (unsafeParams.empty())
+          diagnose(cand, diag::cxx_self_requires_unsafe, cand, cxxName)
+              .fixItInsert(insertLoc, "@unsafe ");
+        else
+          diagnose(cand, diag::cxx_references_require_unsafe, cand, cxxName)
+              .fixItInsert(insertLoc, "@unsafe ");
+        if (selfNeedsUnsafe) {
+          const auto *fn = dyn_cast<FuncDecl>(cand);
+          diagnose(cand, diag::cxx_self_aliasing, fn && fn->isMutating());
+        }
+      }
+
+      auto *loader = cand->getASTContext().getClangModuleLoader();
+      for (unsigned i : unsafeParams) {
+        const auto *clangParam = clangFD->getParamDecl(i);
+        auto *param = params->get(i);
         diagnose(param, diag::cxx_reference_param_aliasing, param,
                  param->isInOut());
         diagnose(loader->importSourceLocation(clangParam->getLocation()),
@@ -4656,7 +4666,8 @@ private:
                 loader->importSourceLocation(clangParam->getEndLoc())));
       }
 
-      if (diagnosed)
+      // A warning for `self` alone does not reject the match.
+      if (!unsafeParams.empty())
         return true;
     }
 
