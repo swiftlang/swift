@@ -1242,33 +1242,6 @@ Decl *ClangImporter::Implementation::forEachCArrayProjectionImpl(
   return modernDecl;
 }
 
-/// Returns true if every field of \p decl that is non-trivial to copy is an
-/// address-discriminated __ptrauth field, looking through nested structs.
-static bool
-isNonTrivialDueToAddressDiversifiedPtrAuth(const clang::RecordDecl *decl) {
-  if (!decl->isCompleteDefinition())
-    return true;
-
-  for (auto *field : decl->fields()) {
-    if (!field->getType().isNonTrivialToPrimitiveCopy()) {
-      continue;
-    }
-    // Look through nested structs.
-    if (field->getType().isNonTrivialToPrimitiveCopy() ==
-        clang::QualType::PCK_Struct) {
-      auto *nested = field->getType()->getAsRecordDecl();
-      if (nested && isNonTrivialDueToAddressDiversifiedPtrAuth(nested))
-        continue;
-      return false;
-    }
-    if (field->getType().isNonTrivialToPrimitiveCopy() !=
-        clang::QualType::PCK_PtrAuth) {
-      return false;
-    }
-  }
-  return true;
-}
-
 namespace {
   /// Search the member tables for this class and its superclasses and try to
   /// identify the nearest VarDecl that serves as a base for an override.  We
@@ -3016,25 +2989,106 @@ namespace {
         return nullptr;
       }
 
+      // Classify why a C/C++ record is non-trivial to copy or destroy.
+      // This determines whether we can import the struct and under which
+      // feature flags.
+      enum class NonTrivialCause {
+        Trivial,
+        PtrAuthOnly,
+        ARCStrongOnly,
+        HasWeak,
+        HasCUnion,
+        UserProvidedCxx,
+        Other
+      };
+
+      // Recursively walk a record's fields (and C++ bases) to determine
+      // the cause of non-triviality. Returns the "worst" cause found.
+      bool cxxInteropEnabled =
+          Impl.SwiftContext.LangOpts.EnableCXXInterop;
+      auto classifyNonTrivialRecord =
+          [cxxInteropEnabled](const clang::RecordDecl *decl,
+             auto &self) -> NonTrivialCause {
+            if (!decl->isCompleteDefinition())
+              return NonTrivialCause::Other;
+
+            if (auto *cxxDecl = dyn_cast<clang::CXXRecordDecl>(decl)) {
+              if (cxxInteropEnabled) {
+                if (cxxDecl->hasNonTrivialCopyConstructor() ||
+                    cxxDecl->hasNonTrivialDestructor())
+                  return NonTrivialCause::UserProvidedCxx;
+              } else {
+                if (cxxDecl->hasUserDeclaredCopyConstructor() ||
+                    cxxDecl->hasUserDeclaredDestructor())
+                  return NonTrivialCause::UserProvidedCxx;
+              }
+            }
+
+            // Reject types with non-trivial fields inside unions.
+            if (decl->hasNonTrivialToPrimitiveCopyCUnion() ||
+                decl->hasNonTrivialToPrimitiveDestructCUnion())
+              return NonTrivialCause::HasCUnion;
+
+            auto cause = NonTrivialCause::Trivial;
+
+            auto dominated = [](NonTrivialCause a,
+                                NonTrivialCause b) -> NonTrivialCause {
+              return a > b ? a : b;
+            };
+
+            // Walk C++ base classes.
+            if (auto *cxxDecl = dyn_cast<clang::CXXRecordDecl>(decl)) {
+              for (auto &base : cxxDecl->bases()) {
+                auto *baseRecord =
+                    base.getType()->getAsCXXRecordDecl();
+                if (!baseRecord)
+                  return NonTrivialCause::Other;
+                cause = dominated(cause, self(baseRecord, self));
+                if (cause >= NonTrivialCause::HasWeak)
+                  return cause;
+              }
+            }
+
+            for (auto *field : decl->fields()) {
+              auto fieldType = field->getType();
+              auto pck = fieldType.isNonTrivialToPrimitiveCopy();
+
+              switch (pck) {
+              case clang::QualType::PCK_Trivial:
+              case clang::QualType::PCK_VolatileTrivial:
+                break;
+              case clang::QualType::PCK_PtrAuth:
+                cause = dominated(cause, NonTrivialCause::PtrAuthOnly);
+                break;
+              case clang::QualType::PCK_ARCStrong:
+                cause = dominated(cause, NonTrivialCause::ARCStrongOnly);
+                break;
+              case clang::QualType::PCK_ARCWeak:
+                return NonTrivialCause::HasWeak;
+              case clang::QualType::PCK_Struct: {
+                auto *inner = fieldType->getAsRecordDecl();
+                if (!inner)
+                  return NonTrivialCause::Other;
+                cause = dominated(cause, self(inner, self));
+                if (cause >= NonTrivialCause::HasWeak)
+                  return cause;
+                break;
+              }
+              }
+            }
+
+            return cause;
+          };
+
       bool isNonTrivialPtrAuth = false;
-      // FIXME: We should actually support strong ARC references and similar in
-      // C structs. That'll require some SIL and IRGen work, though.
+      bool hasArcFields = false;
       if (decl->isNonTrivialToPrimitiveCopy() ||
           decl->isNonTrivialToPrimitiveDestroy()) {
-        isNonTrivialPtrAuth = Impl.SwiftContext.SILOpts
-                                  .EnableImportPtrauthFieldFunctionPointers &&
-                              isNonTrivialDueToAddressDiversifiedPtrAuth(decl);
-        if (!isNonTrivialPtrAuth) {
-          // Note that there is a third predicate related to these,
-          // isNonTrivialToPrimitiveDefaultInitialize. That one's not important
-          // for us because Swift never "trivially default-initializes" a struct
-          // (i.e. uses whatever bits were lying around as an initial value).
-
-          // FIXME: It would be nice to instead import the declaration but mark
-          // it as unavailable, but then it might get used as a type for an
-          // imported function and the developer would be able to use it without
-          // referencing the name, which would sidestep our availability
-          // diagnostics.
+        auto cause = classifyNonTrivialRecord(decl, classifyNonTrivialRecord);
+        switch (cause) {
+        case NonTrivialCause::Trivial:
+        case NonTrivialCause::HasCUnion:
+        case NonTrivialCause::Other:
           Impl.addImportDiagnostic(
               decl,
               Diagnostic(
@@ -3042,6 +3096,48 @@ namespace {
                   Impl.SwiftContext.AllocateCopy(decl->getNameAsString())),
               decl->getLocation());
           return nullptr;
+
+        case NonTrivialCause::HasWeak:
+          Impl.addImportDiagnostic(
+              decl,
+              Diagnostic(
+                  diag::record_non_trivial_weak_ref,
+                  Impl.SwiftContext.AllocateCopy(decl->getNameAsString())),
+              decl->getLocation());
+          return nullptr;
+
+        case NonTrivialCause::UserProvidedCxx:
+          break;
+
+        case NonTrivialCause::PtrAuthOnly:
+          if (Impl.SwiftContext.SILOpts
+                  .EnableImportPtrauthFieldFunctionPointers) {
+            isNonTrivialPtrAuth = true;
+          } else {
+            Impl.addImportDiagnostic(
+                decl,
+                Diagnostic(
+                    diag::record_non_trivial_copy_destroy,
+                    Impl.SwiftContext.AllocateCopy(decl->getNameAsString())),
+                decl->getLocation());
+            return nullptr;
+          }
+          break;
+
+        case NonTrivialCause::ARCStrongOnly:
+          if (Impl.SwiftContext.LangOpts.hasFeature(
+                  Feature::ImportCStructsWithArcFields)) {
+            hasArcFields = true;
+          } else {
+            Impl.addImportDiagnostic(
+                decl,
+                Diagnostic(
+                    diag::record_non_trivial_strong_ref,
+                    Impl.SwiftContext.AllocateCopy(decl->getNameAsString())),
+                decl->getLocation());
+            return nullptr;
+          }
+          break;
         }
       }
 
@@ -3293,6 +3389,13 @@ namespace {
             auto varDecl = dyn_cast<clang::VarDecl>(nd);
             // Static fields don't affect the memberwise initializer.
             if (!(varDecl && varDecl->isStaticDataMember())) {
+              // For structs with ARC fields, a partial import is a
+              // correctness bug — the layout would be wrong. Bail out
+              // entirely rather than importing a subset of fields.
+              if (hasArcFields) {
+                eraseCacheOnBailOut();
+                return nullptr;
+              }
               // We don't know what this member is.
               // Assume it may be important in C.
               hasUnreferenceableStorage = true;
