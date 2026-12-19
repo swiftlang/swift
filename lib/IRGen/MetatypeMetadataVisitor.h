@@ -42,6 +42,7 @@ public:
 
   void embeddedLayout() {
     // The embedded layout consists of:
+    // -2 : mangled type name or null (see addEmbeddedMetadataHeader)
     // -1 : vwt
     //  0 : metadata flags
     super::layout();

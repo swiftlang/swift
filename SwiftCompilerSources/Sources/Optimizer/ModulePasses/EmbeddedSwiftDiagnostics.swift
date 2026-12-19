@@ -261,10 +261,9 @@ private struct FunctionChecker {
        }
 
     // The value-form checked casts (e.g. a class-bound `any P` downcast to a
-    // concrete class, `x as? C`) are lowered to an isa/metadata-pointer
-    // comparison. If the target class has a non-unique definition, the
-    // allocating module and this module may see different metadata records, so
-    // the cast silently fails at runtime. Diagnose it.
+    // concrete class, `x as? C`) compare the object's metadata with the
+    // target's, which needs a name comparison if the target's metadata is not
+    // unique.
     case let ccb as CheckedCastBranchInst:
       checkCastTargetUniqueness(ccb.targetFormalType, in: instruction)
 
@@ -362,20 +361,16 @@ private struct FunctionChecker {
     }
   }
 
-  // A class `as?`/`as!` downcast compares type-metadata pointers at runtime.
   // In Embedded Swift a type's metadata is emitted with a non-unique
-  // definition unless the type is `@export(interface)` (or defined in the main
-  // module), so an object allocated in one module and downcast in another can
-  // compare against a different metadata record and the cast silently fails.
-  // Warn about casting to such a type here (rdar://179424428).
+  // definition unless the type is `@export(interface)`, so an object allocated
+  // in one module and downcast in another can carry a different metadata record
+  // than the one the cast compares against. Such casts fall back to comparing
+  // the types' mangled names, which is slower than comparing addresses. Hint
+  // at `@export(interface)` (rdar://179424428, rdar://185587733).
+  //
+  // This only covers casts across a module boundary to non-generic classes,
+  // the case where `@export(interface)` makes the metadata unique.
   mutating func checkCastTargetUniqueness(_ targetType: CanonicalType, in instruction: Instruction) {
-    // Only class metadata identity is at stake: `swift_dynamicCastClass`
-    // compares isa pointers. Struct/enum casts don't rely on a unique metadata
-    // record the same way.
-    //
-    // Generic classes are exempt: their metadata is instantiated on demand
-    // through the runtime metadata accessor, which uniques it, so the redundant
-    // per-module definitions still resolve to a single record at runtime.
     guard targetType.isClass,
           !targetType.isGenericAtAnyLevel,
           let nominal = targetType.nominal,
@@ -383,7 +378,7 @@ private struct FunctionChecker {
     else {
       return
     }
-    diagnose(Violation(.embedded_swift_cast_to_nonunique_type, targetType.rawType, in: instruction),
+    diagnose(Violation(.perf_hint_cast_to_nonunique_type, targetType.rawType, in: instruction),
              popCallStack: false)
   }
 

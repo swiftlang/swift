@@ -5751,6 +5751,46 @@ void irgen::emitClassMetadata(IRGenModule &IGM, ClassDecl *classDecl,
   }
 }
 
+bool IRGenModule::hasUniqueEmbeddedMetadata(CanType type) const {
+  assert(isEmbeddedWithExistentials());
+
+  // An exported specialization is defined only by its owning module; all other
+  // modules reference that definition.
+  if (SpecializedAttr::getExportedTypeSpecializationOwner(type))
+    return true;
+
+  // Structural metadata (tuples, functions, existentials, metatypes) is emitted
+  // on demand by every module that uses it.
+  auto *nominal = type->getAnyNominal();
+  if (!nominal)
+    return false;
+
+  // Only `@export(interface)` types have their metadata emitted exclusively by
+  // their defining module. Generic types are never `Interface`: every module
+  // emits the specializations it uses.
+  return nominal->getEffectiveCodeGenerationModel() ==
+         CodeGenerationModel::Interface;
+}
+
+llvm::Constant *IRGenModule::getAddrOfEmbeddedMetadataTypeName(CanType type) {
+  if (hasUniqueEmbeddedMetadata(type))
+    return llvm::ConstantPointerNull::get(Int8PtrTy);
+
+  // A flat mangling has no symbolic references, so every module produces the
+  // same string for the same type.
+  auto mangling = IRGenMangler(Context).mangleTypeForFlatUniqueTypeRef(
+      CanGenericSignature(), type);
+  return getAddrOfGlobalString(mangling.String);
+}
+
+/// Add the header that precedes the value witness table in all Embedded Swift
+/// type metadata (see MetadataAdjustmentIndex::EmbeddedWithExistentials).
+static void addEmbeddedMetadataHeader(IRGenModule &IGM,
+                                      ConstantStructBuilder &B, CanType type) {
+  assert(IGM.isEmbeddedWithExistentials());
+  B.add(IGM.getAddrOfEmbeddedMetadataTypeName(type));
+}
+
 static void emitEmbeddedVTable(IRGenModule &IGM, CanType classTy,
                                SILVTable *vtable) {
   SILType classType = SILType::getPrimitiveObjectType(classTy);
@@ -5772,6 +5812,7 @@ static void emitEmbeddedVTable(IRGenModule &IGM, CanType classTy,
 
   FixedClassMetadataBuilder builder(IGM, classDecl, init, fragileLayout,
                                     vtable);
+  addEmbeddedMetadataHeader(IGM, init, classTy);
   builder.layoutEmbedded(classTy);
   bool canBeConstant = true;
 
@@ -6469,6 +6510,8 @@ void irgen::emitStructMetadata(IRGenModule &IGM, StructDecl *structDecl) {
   } else {
     StructMetadataBuilder builder(IGM, structDecl, init);
     if (hasEmbeddedExistentialFeature) {
+      addEmbeddedMetadataHeader(
+          IGM, init, structDecl->getDeclaredType()->getCanonicalType());
       builder.embeddedLayout();
     } else {
       builder.layout();
@@ -6500,6 +6543,7 @@ void irgen::emitSpecializedGenericStructMetadata(IRGenModule &IGM, CanType type,
 
   SpecializedGenericStructMetadataBuilder builder(IGM, type, decl, init);
   if (IGM.isEmbeddedWithExistentials()) {
+    addEmbeddedMetadataHeader(IGM, init, type);
     builder.embeddedLayout();
   } else {
     builder.layout();
@@ -6562,6 +6606,7 @@ void irgen::emitLazyTupleMetadata(IRGenModule &IGM, CanType tupleTy) {
   bool canBeConstant = true;
 
   TupleMetadataBuilder builder(IGM, tupleTy, init);
+  addEmbeddedMetadataHeader(IGM, init, tupleTy);
   builder.embeddedLayout();
 
   IGM.defineTypeMetadata(tupleTy, isPattern, canBeConstant,
@@ -6621,6 +6666,7 @@ void irgen::emitLazyFunctionMetadata(IRGenModule &IGM, CanType funTy) {
   bool canBeConstant = true;
 
   FunctionMetadataBuilder builder(IGM, funTy, init);
+  addEmbeddedMetadataHeader(IGM, init, funTy);
   builder.embeddedLayout();
 
   IGM.defineTypeMetadata(funTy, isPattern, canBeConstant,
@@ -6702,6 +6748,7 @@ void irgen::emitLazyExistentialMetadata(IRGenModule &IGM, CanType existentialTy)
   bool canBeConstant = true;
 
   ExistentialMetadataBuilder builder(IGM, existentialTy, init);
+  addEmbeddedMetadataHeader(IGM, init, existentialTy);
   builder.embeddedLayout();
 
   IGM.defineTypeMetadata(existentialTy, isPattern, canBeConstant,
@@ -6760,6 +6807,7 @@ void irgen::emitLazyMetatypeMetadata(IRGenModule &IGM, CanType metatypeTy) {
   bool canBeConstant = true;
 
   MetatypeMetadataBuilder builder(IGM, cast<MetatypeType>(metatypeTy), init);
+  addEmbeddedMetadataHeader(IGM, init, metatypeTy);
   builder.embeddedLayout();
 
   IGM.defineTypeMetadata(metatypeTy, isPattern, canBeConstant,
@@ -7159,6 +7207,8 @@ void irgen::emitEnumMetadata(IRGenModule &IGM, EnumDecl *theEnum) {
   } else {
     EnumMetadataBuilder builder(IGM, theEnum, init);
     if (hasEmbeddedExistentialFeature) {
+      addEmbeddedMetadataHeader(IGM, init,
+                                theEnum->getDeclaredType()->getCanonicalType());
       builder.embeddedLayout();
     } else {
       builder.layout();
@@ -7190,6 +7240,7 @@ void irgen::emitSpecializedGenericEnumMetadata(IRGenModule &IGM, CanType type,
   SpecializedGenericEnumMetadataBuilder builder(IGM, type, decl, init);
 
   if (IGM.isEmbeddedWithExistentials()) {
+    addEmbeddedMetadataHeader(IGM, init, type);
     builder.embeddedLayout();
   } else {
     builder.layout();
@@ -7766,9 +7817,10 @@ void irgen::emitForeignTypeMetadata(IRGenModule &IGM, NominalTypeDecl *decl) {
   if (auto classDecl = dyn_cast<ClassDecl>(decl)) {
     if (classDecl->isForeignReferenceType()) {
       ForeignReferenceTypeMetadataBuilder builder(IGM, classDecl, init);
-      if (isEmbedded)
+      if (isEmbedded) {
+        addEmbeddedMetadataHeader(IGM, init, type);
         builder.embeddedLayout();
-      else
+      } else
         builder.layout();
 
       IGM.defineTypeMetadata(type, /*isPattern=*/false,
@@ -7793,9 +7845,10 @@ void irgen::emitForeignTypeMetadata(IRGenModule &IGM, NominalTypeDecl *decl) {
     assert(isa<ClangModuleUnit>(structDecl->getModuleScopeContext()));
 
     ForeignStructMetadataBuilder builder(IGM, structDecl, init);
-    if (isEmbedded)
+    if (isEmbedded) {
+      addEmbeddedMetadataHeader(IGM, init, type);
       builder.embeddedLayout();
-    else
+    } else
       builder.layout();
 
     IGM.defineTypeMetadata(type, /*isPattern=*/false,
@@ -7807,9 +7860,10 @@ void irgen::emitForeignTypeMetadata(IRGenModule &IGM, NominalTypeDecl *decl) {
     assert(enumDecl->hasClangNode());
 
     ForeignEnumMetadataBuilder builder(IGM, enumDecl, init);
-    if (isEmbedded)
+    if (isEmbedded) {
+      addEmbeddedMetadataHeader(IGM, init, type);
       builder.embeddedLayout();
-    else
+    } else
       builder.layout();
 
     IGM.defineTypeMetadata(type, /*isPattern=*/false,

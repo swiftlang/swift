@@ -1798,6 +1798,17 @@ FUNCTION(GetCOMDynamicType, Swift, swift_getCOMDynamicType, C_CC, AlwaysAvailabl
          EFFECT(RuntimeEffect::Casting),
          UNKNOWN_MEMEFFECTS)
 
+// bool swift_isSameTypeMetadata(const Metadata *lhs, const Metadata *rhs);
+// Embedded Swift only: whether two, possibly non-unique, type metadata
+// pointers denote the same type.
+FUNCTION(IsSameTypeMetadata, Swift, swift_isSameTypeMetadata, C_CC,
+         AlwaysAvailable,
+         RETURNS(Int1Ty),
+         ARGS(TypeMetadataPtrTy, TypeMetadataPtrTy),
+         ATTRS(NoUnwind, WillReturn),
+         EFFECT(RuntimeEffect::NoEffect),
+         MEMEFFECTS(ReadOnly))
+
 // void *swift_dynamicCastClass(void*, void*);
 FUNCTION(DynamicCastClass, Swift, swift_dynamicCastClass, C_CC, AlwaysAvailable,
          RETURNS(Int8PtrTy),
