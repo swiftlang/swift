@@ -739,3 +739,74 @@ func vTempArg() { vBorrowNC(vPassBorrowNC(vMakeNCValue()), vOther()) }
 // CHECK:       bb2:
 // CHECK-LABEL: } // end sil function '$s2sy10vYieldTempyAA6VKlassCXyyF'
 func vYieldTemp() -> yield borrow VKlass { yield vMakeK() }
+
+struct Failure: Error {}
+
+extension Counter {
+  // A throwing single-yield function throws only before it yields.
+  // CHECK-LABEL: sil hidden [ossa] @$s2sy7CounterV20throwingBorrowedTextyySSXySbKF : $@yield_once_2 @convention(method) (Bool, @guaranteed Counter) -> (@yields @guaranteed String, @error any Error) {
+  // CHECK:         cond_br {{%.*}}, [[THROW:bb[0-9]+]], [[YIELD:bb[0-9]+]]
+  // CHECK:       [[THROW]]:
+  // CHECK:         throw
+  // CHECK:       [[YIELD]]:
+  // CHECK-NEXT:    [[TEXT:%.*]] = struct_extract {{%.*}}, #Counter.text
+  // CHECK-NEXT:    yield [[TEXT]], resume
+  // CHECK-LABEL: } // end sil function '$s2sy7CounterV20throwingBorrowedTextyySSXySbKF'
+  func throwingBorrowedText(_ fail: Bool) throws -> yield borrow String {
+    if fail {
+      throw Failure()
+    }
+    yield text
+  }
+}
+
+// A call to a throwing single-yield function is a try_begin_apply. Its error
+// edge has no coroutine to end.
+// CHECK-LABEL: sil hidden [ossa] @$s2sy16testThrowingCallyyAA7CounterVKF : $@convention(thin) (@guaranteed Counter) -> @error any Error {
+// CHECK:         [[FN:%.*]] = function_ref @$s2sy7CounterV20throwingBorrowedTextyySSXySbKF
+// CHECK-NEXT:    try_begin_apply [[FN]]({{%.*}}, {{%.*}}) : {{.*}}, normal [[NORMAL:bb[0-9]+]], error [[ERROR:bb[0-9]+]]
+// CHECK:       [[NORMAL]]([[TEXT:%.*]] : @guaranteed $String, [[TOKEN:%.*]] : @guaranteed $Builtin.SILToken, [[ALLOC:%.*]] : $*Builtin.SILToken):
+// CHECK-NEXT:    [[COPY:%.*]] = copy_value [[TEXT]]
+// CHECK-NEXT:    end_apply [[TOKEN]] as $()
+// CHECK-NEXT:    // function_ref
+// CHECK-NEXT:    [[USE:%.*]] = function_ref @$s2sy9useStringyySSF
+// CHECK-NEXT:    apply [[USE]]([[COPY]])
+// CHECK-NEXT:    destroy_value [[COPY]]
+// CHECK-NEXT:    dealloc_stack [[ALLOC]]
+// CHECK:       [[ERROR]]([[E:%.*]] : @owned $any Error):
+// CHECK-NEXT:    end_formal_scope
+// CHECK-NEXT:    throw [[E]]
+// CHECK-LABEL: } // end sil function '$s2sy16testThrowingCallyyAA7CounterVKF'
+func testThrowingCall(_ c: Counter) throws {
+  useString(try c.throwingBorrowedText(false))
+}
+
+func rethrowingText(_ body: () throws -> String) rethrows -> yield String {
+  yield try body()
+}
+
+// A call that doesn't rethrow is a nothrow begin_apply.
+// CHECK-LABEL: sil hidden [ossa] @$s2sy29testRethrowingNonthrowingCallSSyF : $@convention(thin) () -> @owned String {
+// CHECK:         [[FN:%.*]] = function_ref @$s2sy14rethrowingTextyySSnXySSyKXEKF
+// CHECK-NEXT:    ([[TEXT:%.*]], [[TOKEN:%.*]], [[ALLOC:%.*]]) = begin_apply [nothrow] [[FN]]({{%.*}})
+// CHECK-NEXT:    end_apply [[TOKEN]] as $()
+// CHECK-NEXT:    dealloc_stack [[ALLOC]]
+// CHECK-NEXT:    return [[TEXT]]
+// CHECK-LABEL: } // end sil function '$s2sy29testRethrowingNonthrowingCallSSyF'
+func testRethrowingNonthrowingCall() -> String {
+  rethrowingText { "" }
+}
+
+// CHECK-LABEL: sil hidden [ossa] @$s2sy26testRethrowingThrowingCallSSyKF : $@convention(thin) () -> (@owned String, @error any Error) {
+// CHECK:         [[FN:%.*]] = function_ref @$s2sy14rethrowingTextyySSnXySSyKXEKF
+// CHECK-NEXT:    try_begin_apply [[FN]]({{%.*}}) : {{.*}}, normal [[NORMAL:bb[0-9]+]], error [[ERROR:bb[0-9]+]]
+// CHECK:       [[NORMAL]]([[TEXT:%.*]] : @owned $String, [[TOKEN:%.*]] : @guaranteed $Builtin.SILToken, [[ALLOC:%.*]] : $*Builtin.SILToken):
+// CHECK-NEXT:    end_apply [[TOKEN]] as $()
+// CHECK-NEXT:    dealloc_stack [[ALLOC]]
+// CHECK-NEXT:    return [[TEXT]]
+// CHECK:       [[ERROR]]([[E:%.*]] : @owned $any Error):
+// CHECK-NEXT:    throw [[E]]
+// CHECK-LABEL: } // end sil function '$s2sy26testRethrowingThrowingCallSSyKF'
+func testRethrowingThrowingCall() throws -> String {
+  try rethrowingText { throw Failure() }
+}

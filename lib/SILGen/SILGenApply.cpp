@@ -1766,15 +1766,46 @@ static void emitRawApply(SILGenFunction &SGF,
 
   auto resultType = substFnConv.getSILResultType(SGF.getTypeExpansionContext());
 
-  // If the function is a coroutine, we need to use 'begin_apply'.
   if (substFnType->isCoroutine()) {
-    assert(!substFnType->hasErrorResult());
-    auto apply =
-        SGF.B.createBeginApply(loc, fnValue, subs, argValues, ApplyOptions(),
-                               /*specializationInfo=*/nullptr,
-                               /*isolationCrossing=*/std::nullopt, argLocsRef);
-    for (auto result : apply->getAllResults())
-      rawResults.push_back(result);
+    // Use 'begin_apply' for a coroutine that can't throw, or for a call to a
+    // rethrowing coroutine that is known not to throw.
+    if (!substFnType->hasErrorResult() ||
+        options.contains(ApplyFlags::DoesNotThrow)) {
+      auto apply = SGF.B.createBeginApply(
+          loc, fnValue, subs, argValues,
+          substFnType->hasErrorResult()
+              ? ApplyOptions(ApplyFlags::DoesNotThrow)
+              : ApplyOptions(),
+          /*specializationInfo=*/nullptr,
+          /*isolationCrossing=*/std::nullopt, argLocsRef);
+      for (auto result : apply->getAllResults())
+        rawResults.push_back(result);
+      return;
+    }
+
+    // Otherwise use 'try_begin_apply'. Its normal block takes the yields, the
+    // token and the allocation.
+    SILBasicBlock *normalBB = SGF.createBasicBlock();
+    SmallVector<SILType, 4> types;
+    SmallVector<ValueOwnershipKind, 4> ownerships;
+    TryBeginApplyInst::getNormalBlockArgumentTypes(SGF.F, substFnType, types,
+                                                   ownerships);
+    for (auto i : indices(types)) {
+      rawResults.push_back(normalBB->createPhiArgument(types[i], ownerships[i]));
+    }
+
+    SILBasicBlock *errorBB = SGF.getTryApplyErrorDest(
+        loc, substFnType, prevExecutor,
+        substFnConv.getSILErrorType(SGF.getTypeExpansionContext()),
+        /*suppressErrorPath=*/false);
+
+    SGF.B.createTryBeginApply(loc, fnValue, subs, argValues, normalBB, errorBB,
+                              ApplyOptions(), /*specializationInfo=*/nullptr,
+                              /*isolationCrossing=*/std::nullopt,
+                              /*normalCount=*/ProfileCounter(),
+                              /*errorCount=*/ProfileCounter(), argLocsRef);
+
+    SGF.B.emitBlock(normalBB);
     return;
   }
 

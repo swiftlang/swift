@@ -10173,6 +10173,8 @@ ERROR(single_yield_async_unsupported,none,
       "single-yield functions cannot be '%0'", (StringRef))
 ERROR(single_yield_tuple_unsupported,none,
       "single-yield functions cannot yield a tuple", ())
+ERROR(single_yield_typed_throws_unsupported,none,
+      "single-yield functions throwing %0 are not supported yet", (Type))
 ERROR(single_yield_function_type_unsupported,none,
       "single-yield function types are not yet supported", ())
 ERROR(yield_type_invalid_position,none,
