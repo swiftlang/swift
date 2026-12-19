@@ -236,7 +236,8 @@ func canConvertToStoreBorrow(store: StoreInst,
                              _ context: FunctionPassContext) -> Bool
 {
   guard store.storeOwnership == .initialize,
-        let allocStack = store.destination as? AllocStackInst
+        let allocStack = store.destination as? AllocStackInst,
+        !allocStack.hasDynamicLifetime
   else {
     return false
   }
