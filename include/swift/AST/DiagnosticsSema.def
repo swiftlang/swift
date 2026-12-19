@@ -2381,6 +2381,10 @@ ERROR(cxx_rvalue_references_unsupported,none,
 ERROR(cxx_references_require_unsafe,none,
       "%kind0 must be marked '@unsafe' to implement C++ function '%1'",
       (ValueDecl *, StringRef))
+GROUPED_WARNING(cxx_self_requires_unsafe,CxxImplementationUnsafeSelf,none,
+                "%kind0 should be marked '@unsafe' to implement C++ function "
+                "'%1'",
+                (ValueDecl *, StringRef))
 NOTE(cxx_reference_param_aliasing,none,
      "C++ callers may %select{modify %kind0 through another reference during "
      "the call|violate exclusive access to 'inout' %kind0}1",
