@@ -1236,6 +1236,63 @@ public protocol FloatingPoint: SignedNumeric, Strideable, Hashable
   ///
   /// [spec]: http://ieeexplore.ieee.org/servlet/opac?punumber=4610933
   var isCanonical: Bool { get }
+  
+  /// Adds `b` to `a`, with relaxed floating-point semantics.
+  ///
+  /// Relaxed floating-point semantics permits the compiler to apply algebraic
+  /// transformations that apply to the real numbers, but which may perturb the
+  /// precise rounding of floating-point results. The compiler is allowed to
+  /// assume that operations are associative and that the sign of zero does not
+  /// have semantic meaning. It is permitted (but not required) to form fused
+  /// multiply add operations out of separate add or subtract and multiply
+  /// operations.
+  ///
+  /// Concrete types may not implement relaxed semantics; when a type that does
+  /// not implement `&+=`, it will behave like a `+=` operator.
+  ///
+  /// - Parameters:
+  ///   - a: A numeric value.
+  ///   - b: The value to add to `a`.
+  @available(StdlibDeploymentTarget 6.6, *)
+  static func &+=(a: inout Self, b: Self)
+  
+  /// Subtracts `b` from `a`, with relaxed floating-point semantics.
+  ///
+  /// Relaxed floating-point semantics permits the compiler to apply algebraic
+  /// transformations that apply to the real numbers, but which may perturb the
+  /// precise rounding of floating-point results. The compiler is allowed to
+  /// assume that operations are associative and that the sign of zero does not
+  /// have semantic meaning. It is permitted (but not required) to form fused
+  /// multiply add operations out of separate add or subtract and multiply
+  /// operations.
+  ///
+  /// Concrete types may not implement relaxed semantics; when a type that does
+  /// not implement `&-=`, it will behave like a `-=` operator.
+  ///
+  /// - Parameters:
+  ///   - a: A numeric value.
+  ///   - b: The value to subtract from `a`.
+  @available(StdlibDeploymentTarget 6.6, *)
+  static func &-=(a: inout Self, b: Self)
+  
+  /// Multiplies `a` by `b`, with relaxed floating-point semantics.
+  ///
+  /// Relaxed floating-point semantics permits the compiler to apply algebraic
+  /// transformations that apply to the real numbers, but which may perturb the
+  /// precise rounding of floating-point results. The compiler is allowed to
+  /// assume that operations are associative and that the sign of zero does not
+  /// have semantic meaning. It is permitted (but not required) to form fused
+  /// multiply add operations out of separate add or subtract and multiply
+  /// operations.
+  ///
+  /// Concrete types may not implement relaxed semantics; when a type that does
+  /// not implement `&*=`, it will behave like a `*=` operator.
+  ///
+  /// - Parameters:
+  ///   - a: A numeric value.
+  ///   - b: The value to multiply into `a`.
+  @available(StdlibDeploymentTarget 6.6, *)
+  static func &*=(a: inout Self, b: Self)
 }
 
 /// The sign of a floating-point value.
@@ -1482,6 +1539,89 @@ extension FloatingPoint {
   @_transparent
   public static func >= (lhs: Self, rhs: Self) -> Bool {
     return rhs.isLessThanOrEqualTo(lhs)
+  }
+  
+  // Default implementations of relaxed operators simply delegate to
+  // the strict operators. Individual types override to implement relaxed
+  // arithmetic.
+  @available(StdlibDeploymentTarget 6.6, *)
+  @export(implementation) @_transparent
+  public static func &+=(a: inout Self, b: Self) { a += b }
+  
+  @available(StdlibDeploymentTarget 6.6, *)
+  @export(implementation) @_transparent
+  public static func &-=(a: inout Self, b: Self) { a -= b }
+  
+  @available(StdlibDeploymentTarget 6.6, *)
+  @export(implementation) @_transparent
+  public static func &*=(a: inout Self, b: Self) { a *= b }
+  
+  /// The sum of `a` and `b` evaluated with relaxed floating-point semantics.
+  ///
+  /// Relaxed floating-point semantics permits the compiler to apply algebraic
+  /// transformations that apply to the real numbers, but which may perturb the
+  /// precise rounding of floating-point results. The compiler is allowed to
+  /// assume that operations are associative and that the sign of zero does not
+  /// have semantic meaning. It is permitted (but not required) to form fused
+  /// multiply add operations out of separate add or subtract and multiply
+  /// operations.
+  ///
+  /// Concrete types may not implement relaxed semantics; when a type does
+  /// not implement `&+=`, `&+` will behave like a `+` operator.
+  ///
+  /// - Parameters:
+  ///   - a: The first addend.
+  ///   - b: The second addend.
+  @available(StdlibDeploymentTarget 6.6, *)
+  @export(implementation) @_transparent
+  public static func &+(a: Self, b: Self) -> Self {
+    var result = a; result &+= b; return result
+  }
+  
+  /// The difference of `a` and `b` evaluated with relaxed floating-point
+  /// semantics.
+  ///
+  /// Relaxed floating-point semantics permits the compiler to apply algebraic
+  /// transformations that apply to the real numbers, but which may perturb the
+  /// precise rounding of floating-point results. The compiler is allowed to
+  /// assume that operations are associative and that the sign of zero does not
+  /// have semantic meaning. It is permitted (but not required) to form fused
+  /// multiply add operations out of separate add or subtract and multiply
+  /// operations.
+  ///
+  /// Concrete types may not implement relaxed semantics; when a type does
+  /// not implement `&-=`, `&-` will behave like a `-` operator.
+  ///
+  /// - Parameters:
+  ///   - a: The minuend.
+  ///   - b: The subtrahend.
+  @available(StdlibDeploymentTarget 6.6, *)
+  @export(implementation) @_transparent
+  public static func &-(lhs: Self, rhs: Self) -> Self {
+    var result = lhs; result &-= rhs; return result
+  }
+  
+  /// The product of `a` and `b` evaluated with relaxed floating-point
+  /// semantics.
+  ///
+  /// Relaxed floating-point semantics permits the compiler to apply algebraic
+  /// transformations that apply to the real numbers, but which may perturb the
+  /// precise rounding of floating-point results. The compiler is allowed to
+  /// assume that operations are associative and that the sign of zero does not
+  /// have semantic meaning. It is permitted (but not required) to form fused
+  /// multiply add operations out of separate add or subtract and multiply
+  /// operations.
+  ///
+  /// Concrete types may not implement relaxed semantics; when a type does
+  /// not implement `&*=`, `&*` will behave like a `*` operator.
+  ///
+  /// - Parameters:
+  ///   - a: The first multiplicand.
+  ///   - b: The second multiplicand.
+  @available(StdlibDeploymentTarget 6.6, *)
+  @export(implementation) @_transparent
+  public static func &*(lhs: Self, rhs: Self) -> Self {
+    var result = lhs; result &*= rhs; return result
   }
 }
 
