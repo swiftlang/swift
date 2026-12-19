@@ -591,7 +591,12 @@ static bool usesFeatureScopeRestrictions(Decl *decl) { return false; }
 
 static bool usesFeatureCoroutineAccessors(Decl *decl) {
   auto accessorDeclUsesFeatureCoroutineAccessors = [](AccessorDecl *accessor) {
-    return requiresFeatureCoroutineAccessors(accessor->getAccessorKind());
+    // A `_read`/`_modify` accessor is printed with that spelling, which needs
+    // no feature.  Neither does a synthesized accessor, which isn't printed
+    // (e.g. the `yielding mutate` synthesized for `{ _read set }`).
+    return requiresFeatureCoroutineAccessors(accessor->getAccessorKind()) &&
+           !accessor->isSpelledWithLegacyCoroutineSyntax() &&
+           !accessor->isImplicit();
   };
   switch (decl->getKind()) {
   case DeclKind::Var: {
