@@ -102,7 +102,7 @@ public:
       // instance, is imported both at module scope and as a member of the
       // enclosing struct.
       for (auto *alternate : impl.getAlternateDecls(projection)) {
-        if (alternate->getBaseName() == name &&
+        if (alternate && alternate->getBaseName() == name &&
             alternate->getDeclContext() == imported->getDeclContext())
           addExactly(alternate);
       }
@@ -1234,28 +1234,6 @@ TinyPtrVector<ValueDecl *> ClangRecordMemberLookup::evaluate(
           Importer.importBaseMemberDecl(imported, inheritingDecl, inheritance);
       if (!clonedImported)
         continue;
-
-      // Alternate declarations are recorded against the base class's
-      // declaration, so they have to be cloned separately.
-      for (auto *importedProjection :
-               getDeclsForAllCArrayProjections(imported)) {
-        auto clonedImportedProjection =
-            getDeclForCArrayProjectionMatching(clonedImported,
-                                               importedProjection);
-        if (!clonedImportedProjection)
-          continue;
-
-        for (auto *alternate :
-                Importer.Impl.getAlternateDecls(importedProjection)) {
-          if (alternate->getBaseName() != name.getBaseName() ||
-              alternate->getDeclContext() != imported->getDeclContext())
-            continue;
-          if (auto *clonedAlternate = Importer.importBaseMemberDecl(
-                  alternate, inheritingDecl, inheritance))
-            Importer.Impl.addAlternateDecl(clonedImportedProjection,
-                                           clonedAlternate);
-        }
-      }
 
       collector.add(clonedImported);
     } else {

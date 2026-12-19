@@ -53,9 +53,11 @@
 #include "clang/Serialization/ModuleFileExtension.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/EnumeratedArray.h"
 #include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/PointerIntPair.h"
 #include "llvm/ADT/PointerUnion.h"
+#include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/TinyPtrVector.h"
@@ -337,6 +339,39 @@ enum class FactoryAsInitKind {
   /// Treat as an initializer.
   AsInitializer
 };
+
+/// The relationship an alternate declaration has to the primary declaration
+/// it's attached to.
+enum class AlternateDeclKind : uint8_t {
+  /// The struct wrapping an error code enum.
+  ErrorWrapper,
+  /// The deprecated file-scope alias of an enumerator of an unscoped enum
+  /// nested in a C record.
+  EnumeratorAlias,
+  /// The Swift operator synthesized from a function imported from a C++
+  /// operator.
+  OperatorWrapper,
+  /// The `__<name>Unsafe` migration stub of an unsafe C++ method.
+  UnsafeMethodStub,
+  /// The class method form of an Objective-C instance method of a root class.
+  /// A root class's class object inherits from its instance methods, so Swift
+  /// also imports them as class methods.
+  InstanceMethodAsClassMethod,
+  /// The property or subscript synthesized from a function or method imported
+  /// as an accessor. Used when there is no specific Clang-side declaration for
+  /// the storage itself, just one for each of the accessors.
+  ImplicitStorage,
+
+  First = ErrorWrapper,
+  Last = ImplicitStorage
+};
+
+/// Returns a range which iterates over every \c AlternateDeclKind .
+static inline auto allAlternateDeclKinds() {
+  return llvm::enum_seq_inclusive(
+      AlternateDeclKind::First, AlternateDeclKind::Last,
+      llvm::force_iteration_on_noniterable_enum);
+}
 
 namespace importer {
 struct PlatformAvailability {
@@ -1459,12 +1494,6 @@ public:
   bool isAmbiguouslyOverridden(const clang::CXXRecordDecl *Record,
                                const clang::CXXMethodDecl *Method);
 
-private:
-  /// A mapping from imported declarations to their "alternate" declarations,
-  /// for cases where a single Clang declaration is imported to two
-  /// different Swift declarations.
-  llvm::DenseMap<Decl *, TinyPtrVector<ValueDecl *>> AlternateDecls;
-
 public:
   /// Keep track of initializer declarations that correspond to
   /// imported methods.
@@ -1488,21 +1517,37 @@ public:
   /// structs.
   llvm::DenseMap<const StructDecl *, EnumDecl *> ErrorCodeEnums;
 
-  /// Retrieve the alternative declaration for the given imported
-  /// Swift declaration.
-  ArrayRef<ValueDecl *> getAlternateDecls(Decl *decl) {
+  /// A collection of the alternate declarations for a given primary.
+  ///
+  /// Iterating directly on \c AltDecls will return the elements in
+  /// \c AlternateDeclKind order, with \c nullptr for kinds that don't exist.
+  /// The array can be indexed by an \c AlternateDeclKind .
+  using AltDecls = llvm::EnumeratedArray<ValueDecl *, AlternateDeclKind>;
+
+private:
+  /// A mapping from imported declarations to their "alternate" declarations,
+  /// for cases where a single Clang declaration is imported to two
+  /// different Swift declarations.
+  llvm::DenseMap<Decl *, AltDecls> AlternateDecls;
+  const AltDecls emptyAltDecls = {};
+
+public:
+  /// Retrieve the alternative declarations for the given imported Swift
+  /// declaration.
+  const AltDecls &getAlternateDecls(Decl *decl) const {
     auto known = AlternateDecls.find(decl);
-    if (known == AlternateDecls.end()) return {};
+    if (known == AlternateDecls.end())
+      return emptyAltDecls;
     return known->second;
   }
 
-  /// Add an alternative decl
-  void addAlternateDecl(Decl *forDecl, ValueDecl *altDecl) {
-    auto &vec = AlternateDecls[forDecl];
-    for (auto alt : vec)
-      if (alt == altDecl)
-        return;
-    vec.push_back(altDecl);
+  /// Set the alternative decl of the given kind. A declaration can only have
+  /// one alternate of each kind.
+  void insertAlternateDecl(Decl *forDecl, ValueDecl *altDecl,
+                           AlternateDeclKind kind) {
+    auto &slot = AlternateDecls[forDecl][kind];
+    ASSERT(!slot && "declaration already has an alternate of this kind");
+    slot = altDecl;
   }
 
   /// The maximum access level a declaration can have while still being
@@ -2850,6 +2895,10 @@ namespace importer {
 /// Whether this is a forward declaration of a type. We ignore forward
 /// declarations in certain cases, and instead process the real declarations.
 bool isForwardDeclOfType(const clang::Decl *decl);
+
+/// Whether \p decl is an \c AbstractStorageDecl implicitly created from a clang
+/// function that was imported as an accessor.
+bool isImplicitStorageFromAccessor(Decl *decl);
 
 /// Checks whether this type is bool or is a C++ enum with a bool underlying
 /// type.

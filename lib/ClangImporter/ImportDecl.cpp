@@ -2647,7 +2647,8 @@ namespace {
 
           // Add the 'Code' enum to the error wrapper.
           errorWrapper->addMember(enumDecl);
-          Impl.addAlternateDecl(enumDecl, errorWrapper);
+          Impl.insertAlternateDecl(
+              enumDecl, errorWrapper, AlternateDeclKind::ErrorWrapper);
 
           // Stash the 'Code' enum so we can find it later.
           Impl.ErrorCodeEnums[errorWrapper] = enumDecl;
@@ -3918,7 +3919,8 @@ namespace {
                 alias->getAttrs().add(attr);
               }
 
-              Impl.addAlternateDecl(result, alias);
+              Impl.insertAlternateDecl(
+                  result, alias, AlternateDeclKind::EnumeratorAlias);
             }
           }
         }
@@ -4339,7 +4341,8 @@ namespace {
         LLVM_FALLTHROUGH;
       default:
         auto opFuncDecl = synthesizer.makeOperator(func, cxxOperatorKind);
-        Impl.addAlternateDecl(func, opFuncDecl);
+        Impl.insertAlternateDecl(
+            func, opFuncDecl, AlternateDeclKind::OperatorWrapper);
 
         Impl.markUnavailable(
             func, (Twine("use ") + clang::getOperatorSpelling(cxxOperatorKind) +
@@ -5335,7 +5338,8 @@ namespace {
 
       // importDeclImpl() finalizes every alternate declaration, and
       // loadAllMembers() adds the stub to the record's members.
-      Impl.addAlternateDecl(swiftDecl, stub);
+      Impl.insertAlternateDecl(
+          swiftDecl, stub, AlternateDeclKind::UnsafeMethodStub);
     }
 
     Decl *VisitCXXMethodDecl(const clang::CXXMethodDecl *decl) {
@@ -6494,7 +6498,9 @@ namespace {
           if (auto imported = importObjCMethodDecl(decl, dc,
                                                    /*forceClassMethod=*/true,
                                                    /*accessor*/ std::nullopt))
-            Impl.addAlternateDecl(result, cast<ValueDecl>(imported));
+            Impl.insertAlternateDecl(
+                result, cast<ValueDecl>(imported),
+                AlternateDeclKind::InstanceMethodAsClassMethod);
         }
       }
 
@@ -8492,7 +8498,8 @@ SwiftDeclConverter::getImplicitProperty(ImportedName importedName,
                                               swiftSetter);
 
   // Make the property the alternate declaration for the getter.
-  Impl.addAlternateDecl(swiftGetter, property);
+  Impl.insertAlternateDecl(
+      swiftGetter, property, AlternateDeclKind::ImplicitStorage);
 
   return property;
 }
@@ -9132,7 +9139,7 @@ SwiftDeclConverter::importSubscript(Decl *decl,
 
   // Check whether we've already created a subscript operation for
   // this getter/setter pair.
-  if (auto subscript = Impl.Subscripts[{getter, setter}]) {
+  if (auto subscript = Impl.Subscripts.lookup({getter, setter})) {
     return subscript->getDeclContext() == decl->getDeclContext() ? subscript
                                                                  : nullptr;
   }
@@ -9164,7 +9171,7 @@ SwiftDeclConverter::importSubscript(Decl *decl,
   if (setter) {
     // Whether there is an existing read-only subscript for which
     // we have now found a setter.
-    SubscriptDecl *existingSubscript = Impl.Subscripts[{getter, nullptr}];
+    auto existingSubscript = Impl.Subscripts.lookup({getter, nullptr});
 
     // Are the getter and the setter in the same type.
     getterAndSetterInSameType =
@@ -9274,7 +9281,9 @@ SwiftDeclConverter::importSubscript(Decl *decl,
         subscript, setter, elementTy, dc, setterIndex);
 
   // Record the subscript as an alternative declaration.
-  Impl.addAlternateDecl(associateWithSetter ? setter : getter, subscript);
+  Impl.insertAlternateDecl(
+      associateWithSetter ? setter : getter, subscript,
+      AlternateDeclKind::ImplicitStorage);
 
   subscript->setIsSetterMutating(false);
   ClangImporter::Implementation::makeComputed(subscript, getterThunk,
@@ -9802,7 +9811,8 @@ void SwiftDeclConverter::importNonOverriddenMirroredMethods(DeclContext *dc,
         members.push_back(importedProjection);
 
         for (auto alternate : Impl.getAlternateDecls(importedProjection)) {
-          if (imported->getDeclContext() == alternate->getDeclContext())
+          if (alternate &&
+                  imported->getDeclContext() == alternate->getDeclContext())
             members.push_back(alternate);
         }
       }
@@ -10676,7 +10686,7 @@ void ClangImporter::Implementation::applyAvailabilityFloor(Decl *decl) {
   applyAvailableAttribute(decl, getAvailabilityFloor(decl));
 }
 
-static bool isImplicitStorageFromAccessor(Decl *mappedDecl) {
+bool importer::isImplicitStorageFromAccessor(Decl *mappedDecl) {
   // All (imported) subscripts are implicitly created from accessors.
   if (isa<SubscriptDecl>(mappedDecl))
     return true;
@@ -11112,7 +11122,7 @@ static void finalizeDeclAndAlternates(ClangImporter::Implementation &impl,
   for (auto alternate : impl.getAlternateDecls(result)) {
     // Don't re-finalize the storage even if it's an alternate of an accessor;
     // the caller will do that.
-    if (alternate != storage)
+    if (alternate && alternate != storage)
       finalizeImportedDecl(impl, ClangDecl, alternate);
   }
 }
@@ -11601,7 +11611,8 @@ ClangImporter::Implementation::importMirroredDecl(const clang::NamedDecl *decl,
 
       // Update the alternate declaration as well.
       for (auto alternate : getAlternateDecls(resultProjection))
-        updateMirroredDecl(alternate);
+        if (alternate)
+          updateMirroredDecl(alternate);
 
       // Map the Clang attributes onto Swift attributes.
       finalizeImportedDecl(*this, decl, resultProjection);
@@ -12351,7 +12362,7 @@ bool ClangImporter::Implementation::addMemberAndAlternatesToExtension(
       ext->addMember(memberProjection);
 
     for (auto alternate : getAlternateDecls(memberProjection)) {
-      if (alternate->getDeclContext() == ext)
+      if (alternate && alternate->getDeclContext() == ext)
         if (!isa<AccessorDecl>(alternate))
           ext->addMember(alternate);
     }
@@ -12447,7 +12458,7 @@ void ClangImporter::Implementation::insertMembersAndAlternates(
     for (auto *projection : getDeclsForAllCArrayProjections(member)) {
       // If there are alternate declarations for this member, add them.
       for (auto alternate : getAlternateDecls(projection)) {
-        if (alternate->getDeclContext() == expectedDC &&
+        if (alternate && alternate->getDeclContext() == expectedDC &&
             knownAlternateMembers.insert(alternate).second) {
           members.push_back(alternate);
         }
@@ -12457,7 +12468,8 @@ void ClangImporter::Implementation::insertMembersAndAlternates(
       // those.
       addAuxiliaryDecls(projection);
       for (auto alternate : getAlternateDecls(projection))
-        addAuxiliaryDecls(alternate);
+        if (alternate)
+          addAuxiliaryDecls(alternate);
 
       // Add the member (last, for historical reasons).
       if (!suppressed && projection->getDeclContext() == expectedDC)
