@@ -2975,11 +2975,57 @@ ConstraintSystem::SolutionKind ConstraintSystem::matchFunctionSendability(
   auto func1Sendable = dep1 ? isSendableCapture(dep1) : func1->isSendable();
   auto func2Sendable = dep2 ? isSendableCapture(dep2) : func2->isSendable();
 
-  if (func1Sendable != func2Sendable) {
+  // Exact matches on compatibility-marked types shortcut here: identical
+  // types need no bridging, and pairs that differ only in sendability
+  // and the compatibility bit record DeepEquality so the LValue-cast
+  // path can apply (sendability and the bit are ABI-irrelevant). This
+  // mirrors what the old adjustment left behind, stripped and matching,
+  // without giving up the preserved attributes. Pairs without the bit
+  // run the original logic below.
+  if (kind < ConstraintKind::Subtype &&
+      (func1->isPreconcurrency() || func2->isPreconcurrency())) {
+    if (func1->isEqual(func2))
+      return SolutionKind::Solved;
+
+    auto erased1 = func1->stripConcurrency(/*recurse=*/true,
+                                           /*dropGlobalActor=*/false);
+    auto erased2 = func2->stripConcurrency(/*recurse=*/true,
+                                           /*dropGlobalActor=*/false);
+    if (erased1->isEqual(erased2)) {
+      addConversionRestriction(func1, func2,
+                               ConversionRestrictionKind::DeepEquality);
+      return SolutionKind::Solved;
+    }
+    // Otherwise fall through: the remaining matchers (isolation,
+    // parameters) fail or fix the genuine differences as before, and a
+    // sendability fix is recorded below only when the declared
+    // attributes actually differ, since only then is the fix applicable.
+  }
+
+  // A compatibility-marked target waives its sendability requirement, as
+  // the old adjustment stripped it away. Sources keep declared
+  // sendability: a preserved `@Sendable` satisfies requirements.
+  bool toSendable = func2->isPreconcurrency() ? false : func2Sendable;
+
+  if (func1Sendable != toSendable) {
     // A @Sendable function can be a subtype of a non-@Sendable function.
-    if (kind < ConstraintKind::Subtype || func2Sendable) {
-      if (AddSendableAttribute::attempt(*this, kind, func1, func2, locator))
+    if (kind < ConstraintKind::Subtype || toSendable) {
+      // The fix is only applicable when the simplified types actually
+      // differ in sendability. Without that, an exact match has nothing
+      // to bridge with, so fail; a conversion with matching declared
+      // sendability is already satisfied. The stripped comparison above
+      // can only disagree with the declared attributes for
+      // compatibility-marked pairs, so this guard leaves all other
+      // behavior unchanged.
+      if ((func1->isPreconcurrency() || func2->isPreconcurrency()) &&
+          simplifyType(func1)->isSendableType() ==
+              simplifyType(func2)->isSendableType()) {
+        if (kind < ConstraintKind::Subtype)
+          return SolutionKind::Error;
+      } else if (AddSendableAttribute::attempt(*this, kind, func1, func2,
+                                               locator)) {
         return SolutionKind::Error;
+      }
     }
   }
   return SolutionKind::Solved;
