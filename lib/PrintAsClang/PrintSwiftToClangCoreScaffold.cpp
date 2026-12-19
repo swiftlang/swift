@@ -283,8 +283,11 @@ void printPrimitiveGenericTypeTraits(raw_ostream &os, ASTContext &astContext,
 }
 
 static void printSwiftExistentialTypeMethodDefs(raw_ostream &os) {
-  os << "#if defined(SWIFT_CXX_EXISTENTIAL_INTEROP) && "
-        "__cplusplus >= 201703L\n";
+  // Mirrors the shim's __cplusplus gate so the same generated header still
+  // compiles as C++14 (which never declares the wrappers). No
+  // defined(SWIFT_CXX_EXISTENTIAL_INTEROP) check: this text is only emitted
+  // when the feature is on, and then the #define above always precedes it.
+  os << "#if __cplusplus >= 201703L\n";
   os << "// Out-of-line SwiftExistentialType methods.\n";
   os << "// Needs the complete VWT declared above.\n\n";
 
@@ -380,9 +383,11 @@ static void printSwiftExistentialTypeMethodDefs(raw_ostream &os) {
   os << "SWIFT_INLINE_THUNK\n";
   os << cls << "::" << "SwiftExistentialType(\n";
   os << "    const " << cls << " &other) noexcept\n";
-  os << "    : Storage(other), _type(other._type) {\n";
+  os << "    : Storage(other) {\n";
   os << "  static_assert(ExistentialTagTraits<Tags...>::IsCopyable,\n";
   os << "      \"copying a ~Copyable existential; Tags contain NonCopyable\");\n";
+  os << "  // _type lives in the payload base; set it before VWT use.\n";
+  os << "  _type = other._type;\n";
   os << "  _getVWT()->initializeBufferWithCopyOfBuffer(\n";
   os << "      _buffer, const_cast<void **>(other._buffer), _type);\n";
   os << "}\n\n";
@@ -392,9 +397,11 @@ static void printSwiftExistentialTypeMethodDefs(raw_ostream &os) {
   os << "SWIFT_INLINE_THUNK\n";
   os << cls << "::" << "SwiftExistentialType(\n";
   os << "    " << cls << " &&other) noexcept\n";
-  os << "    : Storage(other), _type(other._type) {\n";
+  os << "    : Storage(other) {\n";
   os << "  static_assert(ExistentialTagTraits<Tags...>::IsCopyable,\n";
   os << "      \"moving a ~Copyable existential; Tags contain NonCopyable\");\n";
+  os << "  // _type lives in the payload base; set it before VWT use.\n";
+  os << "  _type = other._type;\n";
   os << "  _getVWT()->initializeBufferWithCopyOfBuffer(\n";
   os << "      _buffer, other._buffer, _type);\n";
   os << "}\n\n";
@@ -460,25 +467,7 @@ static void printSwiftExistentialTypeMethodDefs(raw_ostream &os) {
   os << "  return result;\n";
   os << "}\n\n";
 
-  // SwiftClassExistentialType: implicit conversion to Any
-  llvm::StringLiteral clsTmplPrefix("template <typename... Tags>\n");
-  llvm::StringLiteral clsCls("SwiftClassExistentialType<Tags...>");
-  os << clsTmplPrefix;
-  os << "SWIFT_INLINE_THUNK\n";
-  os << clsCls << "::operator SwiftExistentialType<>() const noexcept {\n";
-  os << "  SwiftExistentialType<> result(\n";
-  os << "      typename SwiftExistentialType<>::uninit_t{});\n";
-  os << "  if (!_value)\n";
-  os << "    _swift_stdlib_reportFatalError(\"fatal error\", 11,\n";
-  os << "        \"cannot convert null class existential to Any\", 44, 0);\n";
-  os << "  result._type = swift_getObjectType(\n";
-  os << "      reinterpret_cast<void *>(_value));\n";
-  os << "  result._buffer[0] = reinterpret_cast<void *>(_value);\n";
-  os << "  _retainClassValue(_value);\n";
-  os << "  return result;\n";
-  os << "}\n\n";
-
-  os << "#endif // SWIFT_CXX_EXISTENTIAL_INTEROP && __cplusplus >= 201703L\n\n";
+  os << "#endif // __cplusplus >= 201703L\n\n";
 }
 
 void swift::printSwiftToClangCoreScaffold(SwiftToClangInteropContext &ctx,
