@@ -172,6 +172,11 @@ public:
   bool isRValue() const & { return StoredKind == Kind::RValue; }
   bool isLValue() const & { return StoredKind == Kind::LValue; }
 
+  bool isTupleLiteral() const & {
+    return isExpr() &&
+           isa<TupleExpr>(asKnownExpr()->getSemanticsProvidingExpr());
+  }
+
   /// Whether this argument is for a default argument that should be delayed.
   /// Note that this will return false for caller-side default arguments which
   /// are emitted directly.
