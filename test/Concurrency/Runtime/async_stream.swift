@@ -16,7 +16,7 @@ import _Concurrency
 import StdlibUnittest
 
 struct SomeError: Error, Equatable {
-  var value = Int.random(in: 0..<100)
+  var value: Int = 0
 }
 
 class NotSendable {}
@@ -377,7 +377,7 @@ final class UncheckedExpectation: @unchecked Sendable {
             continuation.onTermination = { @Sendable _ in expectation.fulfilled = true }
           }
         }
-        
+
         scopedLifetime(expectation)
 
         expectTrue(expectation.fulfilled)
@@ -392,7 +392,7 @@ final class UncheckedExpectation: @unchecked Sendable {
             continuation.finish()
           }
         }
-        
+
         scopedLifetime(expectation)
 
         expectTrue(expectation.fulfilled)
@@ -412,7 +412,7 @@ final class UncheckedExpectation: @unchecked Sendable {
             }
           }
         }
-        
+
         scopedLifetime(expectation)
 
         expectTrue(expectation.fulfilled)
@@ -432,10 +432,184 @@ final class UncheckedExpectation: @unchecked Sendable {
             }
           }
         }
-        
+
         scopedLifetime(expectation)
 
         expectTrue(expectation.fulfilled)
+      }
+
+      tests.test("finish(throwing:) from onTermination on cancellation throws the error passed to finish(throwing:)") {
+        let thrownError = SomeError()
+
+        let (controlStream, controlContinuation) = AsyncStream<Int>.makeStream()
+        var controlIterator = controlStream.makeAsyncIterator()
+
+        let task = Task { @MainActor () -> Error? in
+          let stream = AsyncThrowingStream<Int, Error> { continuation in
+            continuation.onTermination = { termination in
+              if case .cancelled = termination {
+                continuation.finish(throwing: thrownError)
+              } else {
+                expectUnreachable("expected `.cancelled` termination reason got `.finished(Failure)`")
+              }
+            }
+          }
+          controlContinuation.yield(1)
+          do {
+            for try await _ in stream {}
+            return nil
+          } catch {
+            return error
+          }
+        }
+
+        expectEqual(await controlIterator.next(isolation: #isolation), 1)
+        task.cancel()
+
+        let caught = await task.value
+        if let failure = caught as? SomeError {
+          expectEqual(failure, thrownError)
+        } else {
+          expectUnreachable("expected SomeError, got \(String(describing: caught))")
+        }
+      }
+
+      tests.test("finish(throwing:) from onTermination keeps the first error when called twice") {
+        let firstError = SomeError(value: 1)
+        let secondError = SomeError(value: 2)
+
+        let (controlStream, controlContinuation) = AsyncStream<Int>.makeStream()
+        var controlIterator = controlStream.makeAsyncIterator()
+
+        let task = Task { @MainActor () -> Error? in
+          let stream = AsyncThrowingStream<Int, Error> { continuation in
+            continuation.onTermination = { termination in
+              if case .cancelled = termination {
+                // Only the first finish(throwing:) should decide the outcome
+                continuation.finish(throwing: firstError)
+                continuation.finish(throwing: secondError)
+              } else {
+                expectUnreachable("expected `.cancelled` termination reason got `.finished(Failure)`")
+              }
+            }
+          }
+          controlContinuation.yield(1)
+          do {
+            for try await _ in stream {}
+            return nil
+          } catch {
+            return error
+          }
+        }
+
+        expectEqual(await controlIterator.next(isolation: #isolation), 1)
+        task.cancel()
+
+        let caught = await task.value
+        if let failure = caught as? SomeError {
+          expectEqual(failure, firstError)
+        } else {
+          expectUnreachable("expected SomeError, got \(String(describing: caught))")
+        }
+      }
+
+      // A `next()` that arrives while the stream is in the `.terminating` state,
+      // but before the `onTermination` handler has called `finish(throwing:)`
+      // must not finalize the termination as it would drop the handler-supplied error.
+      //
+      // Which consumer observes that error is deliberately NOT specified: the
+      // handler-supplied error goes to whichever consumer is resumed first. When
+      // cancellation wins the race against the cancelled task's own `next()`
+      // registration, termination begins from a state with no waiting consumer,
+      // so a concurrent `next()` that parks while terminating is resumed first
+      // and receives the error; the cancelled task then sees `nil`. Both
+      // orderings are valid. What the stream does guarantee is that the failure
+      // is delivered to exactly one consumer and never silently dropped.
+      tests.test("finish(throwing:) from onTermination is delivered to exactly one consumer") {
+        let thrownError = SomeError()
+
+        let (outcomeStream, outcomeContinuation) = AsyncStream<Error?>.makeStream()
+
+        let (stream, continuation) = AsyncThrowingStream<Void, Error>.makeStream()
+        continuation.onTermination = { termination in
+          Task.immediateDetached {
+            do {
+              for try await _ in stream {}
+              outcomeContinuation.yield(nil)
+            } catch {
+              outcomeContinuation.yield(error)
+            }
+            outcomeContinuation.finish()
+          }
+          continuation.finish(throwing: thrownError)
+        }
+
+        let task = Task.immediate { @MainActor in
+          do {
+            for try await _ in stream {}
+            outcomeContinuation.yield(nil)
+          } catch {
+            outcomeContinuation.yield(error)
+          }
+        }
+
+        task.cancel()
+
+        let outcome = await outcomeStream
+          .compactMap { $0 as? SomeError }
+          .reduce(into: [SomeError]()) { $0.append($1) }
+
+        expectEqual(outcome.count, 1)
+        expectEqual(outcome.first, thrownError)
+      }
+
+      tests.test("finish(throwing:) from onTermination keeps the first error when alredy finished") {
+        let firstError = SomeError(value: 1)
+        let secondError = SomeError(value: 2)
+
+        let stream = AsyncThrowingStream<Void, Error> { continuation in
+          // Finish the stream with `firstError`
+          continuation.finish(throwing: firstError)
+          continuation.onTermination = { termination in
+            if case .finished = termination {
+              // The stream is alredy finished,
+              // calling `finish(throwing:)` again shoule be a no-op
+              continuation.finish(throwing: secondError)
+            } else {
+              expectUnreachable("expected `.finished` termination reason got `.cancelled`")
+            }
+          }
+        }
+
+        do {
+          for try await _ in stream {}
+          expectUnreachable("expected thrown error")
+        } catch {
+          if let error = error as? SomeError {
+            expectEqual(error, firstError)
+          } else {
+            expectUnreachable("expected SomeError, got \(String(describing: error))")
+          }
+        }
+      }
+
+      tests.test("onTermination handler is released after the stream terminates") {
+        let (stream, continuation) = AsyncStream<Int>.makeStream()
+        var iterator = stream.makeAsyncIterator()
+
+        // Terminate the stream first
+        continuation.finish()
+
+        // Setting the handler now stores it in the terminal state, but never calls it
+        continuation.onTermination = { _ in
+          fatalError("Unexpectedly triggered termination handler")
+        }
+
+        expectNil(await iterator.next(isolation: #isolation))
+
+        // Per the documented `onTermination` contract, the handler is released
+        // once the stream has reached its terminal state
+        expectTrue(continuation.onTermination == nil)
       }
 
       tests.test("continuation equality") {
@@ -488,6 +662,97 @@ final class UncheckedExpectation: @unchecked Sendable {
         // Ensure the consuming Tasks both complete
         _ = await consumer1.value
         _ = await consumer2.value
+      }
+
+      tests.test("finish behavior with multiple consumers throwing") {
+        let (stream, continuation) = AsyncThrowingStream<Int, Error>.makeStream()
+        let (controlStream, controlContinuation) = AsyncStream<Int>.makeStream()
+        var controlIterator = controlStream.makeAsyncIterator()
+
+        func makeConsumingTaskWithIndex(_ index: Int) -> Task<Void, Never> {
+          Task { @MainActor in
+            controlContinuation.yield(index)
+            do {
+              for try await i in stream {
+                controlContinuation.yield(i)
+              }
+            } catch {
+              expectUnreachable("unexpected error thrown")
+            }
+          }
+        }
+
+        // Set up multiple consumers
+        let consumer1 = makeConsumingTaskWithIndex(1)
+        expectEqual(await controlIterator.next(isolation: #isolation), 1)
+
+        let consumer2 = makeConsumingTaskWithIndex(2)
+        expectEqual(await controlIterator.next(isolation: #isolation), 2)
+
+        // Ensure both consumers are suspended
+        await MainActor.run {}
+
+        // Terminate the stream while both consumers are suspended
+        continuation.finish()
+
+        // Ensure both consumers complete
+        _ = await consumer1.value
+        _ = await consumer2.value
+      }
+
+      tests.test("finish(throwing:) behavior with multiple consumers") {
+        let thrownError = SomeError()
+        var errorCount = 0
+        var nilCount = 0
+
+        let (stream, continuation) = AsyncThrowingStream<Int, Error>.makeStream()
+        var iterator = stream.makeAsyncIterator()
+
+        let (controlStream, controlContinuation) = AsyncStream<Int>.makeStream()
+        var controlIterator = controlStream.makeAsyncIterator()
+
+        func makeConsumingTaskWithIndex(_ index: Int) -> Task<Void, Never> {
+          Task { @MainActor in
+            controlContinuation.yield(index)
+            do {
+              if let element = try await iterator.next(isolation: #isolation) {
+                controlContinuation.yield(element)
+              } else {
+                nilCount += 1
+              }
+            } catch {
+              errorCount += 1
+              if let failure = error as? SomeError {
+                expectEqual(failure, thrownError)
+              } else {
+                expectUnreachable("unexpected error type")
+              }
+            }
+          }
+        }
+
+        // Set up multiple consumers
+        let consumer1 = makeConsumingTaskWithIndex(1)
+        expectEqual(await controlIterator.next(isolation: #isolation), 1)
+
+        let consumer2 = makeConsumingTaskWithIndex(2)
+        expectEqual(await controlIterator.next(isolation: #isolation), 2)
+
+        // Ensure both consumers are suspended
+        await MainActor.run {}
+
+        // Terminate the stream with `thrownError`
+        // while both consumers are suspended
+        continuation.finish(throwing: thrownError)
+
+        // Ensure both consumers complete
+        _ = await consumer1.value
+        _ = await consumer2.value
+
+        // Ensure that one consumer throws the error
+        // while the other returns `nil`
+        expectEqual(errorCount, 1)
+        expectEqual(nilCount, 1)
       }
 
       // MARK: - Buffering Policies
@@ -1044,22 +1309,90 @@ final class UncheckedExpectation: @unchecked Sendable {
         expectTrue(errExpectation.fulfilled)
       }
 
-      tests.test("onTermination called once") {
-        nonisolated(unsafe) var counter = 0
-        let (_, continuation) = AsyncStream<String>.makeStream()
-        continuation.onTermination = { @Sendable _ in counter += 1 }
+      tests.test("onTermination not called after stream is terminal") {
+        nonisolated(unsafe) var terminationCounter = 0
+        let (stream, continuation) = AsyncStream<Void>.makeStream()
+
+        // Finish the stream
         continuation.finish()
-        continuation.finish() // handler should be cleared
-        expectEqual(counter, 1)
+
+        // Assign a new termination handler
+        // after the stream has been terminated
+        continuation.onTermination = { _ in
+          terminationCounter += 1
+        }
+
+        // Finish the terminated stream again
+        continuation.finish()
+
+        // The stream calls its `onTermination` handler at most once.
+        // Since the assignment occurred after the call to `finish()`,
+        // this should be a no-op.
+        expectEqual(terminationCounter, 0)
+
+        withExtendedLifetime(stream) {}
       }
 
-      tests.test("onTermination called once throwing") {
-        nonisolated(unsafe) var counter = 0
-        let (_, continuation) = AsyncThrowingStream<String, Error>.makeStream()
-        continuation.onTermination = { @Sendable _ in counter += 1 }
+      tests.test("onTermination not called after stream is terminal throwing") {
+        nonisolated(unsafe) var terminationCounter = 0
+        let (stream, continuation) = AsyncThrowingStream<Void, Error>.makeStream()
+
+        // Finish the stream
         continuation.finish()
-        continuation.finish() // handler should be cleared
-        expectEqual(counter, 1)
+
+        // Assign a new termination handler
+        // after the stream has been terminated
+        continuation.onTermination = { _ in
+          terminationCounter += 1
+        }
+
+        // Finish the terminated stream again
+        continuation.finish()
+
+        // The stream calls its `onTermination` handler at most once.
+        // Since the assignment occurred after the call to `finish()`,
+        // this should be a no-op.
+        expectEqual(terminationCounter, 0)
+
+        withExtendedLifetime(stream) {}
+      }
+
+      tests.test("onTermination assigned during termination not called with a call to finish()") {
+        nonisolated(unsafe) var terminationCounter = 0
+        let (stream, continuation) = AsyncStream<Void>.makeStream()
+
+        continuation.onTermination = { _ in
+          terminationCounter += 1
+          continuation.onTermination = { _ in
+            terminationCounter += 1
+          }
+          continuation.finish()
+        }
+
+        continuation.finish()
+
+        expectEqual(terminationCounter, 1)
+
+        withExtendedLifetime(stream) {}
+      }
+
+      tests.test("onTermination assigned during termination not called with a call to finish(throwing:)") {
+        nonisolated(unsafe) var terminationCounter = 0
+        let (stream, continuation) = AsyncThrowingStream<Void, Error>.makeStream()
+
+        continuation.onTermination = { _ in
+          terminationCounter += 1
+          continuation.onTermination = { _ in
+            terminationCounter += 1
+          }
+          continuation.finish(throwing: SomeError())
+        }
+
+        continuation.finish()
+
+        expectEqual(terminationCounter, 1)
+
+        withExtendedLifetime(stream) {}
       }
 
       // MARK: - for try await
