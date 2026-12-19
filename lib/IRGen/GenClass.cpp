@@ -48,6 +48,7 @@
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <limits>
@@ -863,8 +864,13 @@ static llvm::Value *stackPromote(IRGenFunction &IGF,
     if (ElemAlign > ClassAlign)
       return nullptr;
 
-    TotalSize = TotalSize.roundUpToAlignment(ElemAlign);
-    TotalSize += ElemFTI.getFixedStride() * CI->getValue().getZExtValue();
+    // Decline promotion if there's an overflow.
+    bool overflowed = false;
+    TotalSize = Size(llvm::SaturatingMultiplyAdd(
+        ElemFTI.getFixedStride().getValue(), CI->getValue().getZExtValue(),
+        TotalSize.roundUpToAlignment(ElemAlign).getValue(), &overflowed));
+    if (overflowed)
+      return nullptr;
   }
   if (TotalSize > Size(StackAllocSize))
     return nullptr;
@@ -888,6 +894,30 @@ std::pair<llvm::Value *, llvm::Value *>
 irgen::appendSizeForTailAllocatedArrays(IRGenFunction &IGF,
                                     llvm::Value *size, llvm::Value *alignMask,
                                     TailArraysRef TailArrays) {
+  // Perform overflow-checked arithemtics.
+  llvm::Value *overflow = nullptr;
+  auto checked = [&](llvm::Intrinsic::ID op, llvm::Value *a,
+                     llvm::Value *b) -> llvm::Value * {
+    assert(op == llvm::Intrinsic::umul_with_overflow ||
+           op == llvm::Intrinsic::uadd_with_overflow);
+    // When both operands are constants that provably do not overflow,
+    // omit the overflow check.
+    if (auto *ca = dyn_cast<llvm::ConstantInt>(a))
+      if (auto *cb = dyn_cast<llvm::ConstantInt>(b)) {
+        bool ov = false;
+        (void)(op == llvm::Intrinsic::umul_with_overflow
+                   ? ca->getValue().umul_ov(cb->getValue(), ov)
+                   : ca->getValue().uadd_ov(cb->getValue(), ov));
+        if (!ov)
+          return op == llvm::Intrinsic::umul_with_overflow
+                     ? IGF.Builder.CreateMul(a, b)
+                     : IGF.Builder.CreateAdd(a, b);
+      }
+    llvm::Value *v = IGF.Builder.CreateIntrinsicCall(op, {IGF.IGM.SizeTy}, {a, b});
+    llvm::Value *bit = IGF.Builder.CreateExtractValue(v, 1);
+    overflow = overflow ? IGF.Builder.CreateOr(overflow, bit) : bit;
+    return IGF.Builder.CreateExtractValue(v, 0);
+  };
   for (const auto &TailArray : TailArrays) {
     SILType ElemTy = TailArray.first;
     llvm::Value *Count = TailArray.second;
@@ -897,15 +927,17 @@ irgen::appendSizeForTailAllocatedArrays(IRGenFunction &IGF,
     // Align up to the tail-allocated array.
     llvm::Value *ElemStride = ElemTI.getStride(IGF, ElemTy);
     llvm::Value *ElemAlignMask = ElemTI.getAlignmentMask(IGF, ElemTy);
-    size = IGF.Builder.CreateAdd(size, ElemAlignMask);
+    size = checked(llvm::Intrinsic::uadd_with_overflow, size, ElemAlignMask);
     llvm::Value *InvertedMask = IGF.Builder.CreateNot(ElemAlignMask);
     size = IGF.Builder.CreateAnd(size, InvertedMask);
-
     // Add the size of the tail allocated array.
-    llvm::Value *AllocSize = IGF.Builder.CreateMul(ElemStride, Count);
-    size = IGF.Builder.CreateAdd(size, AllocSize);
+    llvm::Value *AllocSize =
+        checked(llvm::Intrinsic::umul_with_overflow, ElemStride, Count);
+    size = checked(llvm::Intrinsic::uadd_with_overflow, size, AllocSize);
     alignMask = IGF.Builder.CreateOr(alignMask, ElemAlignMask);
   }
+  if (overflow)
+    IGF.emitConditionalTrap(overflow, "tail-allocated array size overflow");
   return {size, alignMask};
 }
 
