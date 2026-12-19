@@ -80,6 +80,11 @@ public distributed actor MyActor {
   // Combination of direct and indirect arguments involving generic arguments.
   distributed func genericArgs<T: Codable, U: Codable>(_: T, _: [U]) {
   }
+
+  // `sending` arguments are passed at +1 (`@in` and `@owned`), so the target
+  // takes ownership of the decoded values.
+  distributed func sendingArgs<T: Codable>(_: sending T, _: sending Obj, _: Int) {
+  }
 }
 
 @available(SwiftStdlib 5.7, *)
