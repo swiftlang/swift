@@ -853,6 +853,20 @@ void inferMacCatalystAvailabilityFromIOS(
   Availabilities.insert({MacCatalystDomainName, Inferred});
 }
 
+void removeInheritedPlatformAvailabilities(
+    llvm::StringMap<Availability> &Availabilities,
+    PlatformKind ActivePlatform) {
+  auto BasePlatform = basePlatformForExtensionPlatform(ActivePlatform);
+  auto removeIfInherited = [&](PlatformKind Platform) {
+    if (Platform == BasePlatform ||
+        !inheritsAvailabilityFromPlatform(ActivePlatform, Platform))
+      return;
+    Availabilities.erase(Availability::getDomainDescription(
+        AvailabilityDomain::forPlatform(Platform)));
+  };
+#define AVAILABILITY_PLATFORM(X, PrettyName) removeIfInherited(PlatformKind::X);
+#include "swift/AST/PlatformKinds.def"
+}
 } // end anonymous namespace
 
 void Symbol::serializeAvailabilityMixin(llvm::json::OStream &OS) const {
@@ -868,6 +882,8 @@ void Symbol::serializeAvailabilityMixin(llvm::json::OStream &OS) const {
            ActivePlatform == PlatformKind::macCatalystApplicationExtension)
     inferMacCatalystAvailabilityFromIOS(Availabilities,
                                         Graph->Walker.Options.Target);
+  if (ActivePlatform)
+    removeInheritedPlatformAvailabilities(Availabilities, *ActivePlatform);
 
   // If we were asked to filter the availability platforms for the output graph,
   // perform that filtering here.
