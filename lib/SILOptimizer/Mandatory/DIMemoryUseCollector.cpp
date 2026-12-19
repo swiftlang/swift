@@ -460,8 +460,12 @@ static void getPathStringToElementRec(TypeExpansionContext context,
 
 ValueDecl *
 DIMemoryObjectInfo::getPathStringToElement(unsigned Element,
-                                           std::string &Result) const {
+                                           std::string &Result,
+                                           bool *isLet) const {
   auto &Module = MemoryInst->getModule();
+
+  if (isLet)
+    *isLet = isNonDelegatingInit() ? false : IsLet;
 
   if (isAnyInitSelf())
     Result = "self";
@@ -493,6 +497,8 @@ DIMemoryObjectInfo::getPathStringToElement(unsigned Element,
           getPathStringToElementRec(expansionContext,
                                     *MemoryInst->getFunction(), FieldType,
                                     Element, Result);
+          if (isLet)
+            *isLet = VD->isLet();
           return VD;
         }
         Element -= NumFieldElements;
@@ -501,8 +507,11 @@ DIMemoryObjectInfo::getPathStringToElement(unsigned Element,
       for (auto *property : NTD->getInitAccessorProperties()) {
         auto *init = property->getAccessor(AccessorKind::Init);
         if (init->getInitializedProperties().empty()) {
-          if (Element == 0)
+          if (Element == 0) {
+            if (isLet)
+              *isLet = !property->getAccessor(AccessorKind::Set);
             return property;
+          }
           --Element;
         }
       }
@@ -1164,6 +1173,11 @@ void ElementUseCollector::collectUses(SILValue Pointer, unsigned BaseEltNo) {
     // operands) based on the case of the enum value.
     if (isa<SelectEnumAddrInst>(User) || isa<SwitchEnumAddrInst>(User)) {
       trackUse(DIMemoryUse(User, DIUseKind::Load, BaseEltNo, 1));
+      continue;
+    }
+
+    if (isa<ExistentialMetatypeInst>(User)) {
+      addElementUses(BaseEltNo, PointeeType, User, DIUseKind::Load);
       continue;
     }
 
