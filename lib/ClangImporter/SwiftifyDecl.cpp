@@ -2030,16 +2030,16 @@ bool emitArgumentBindings(llvm::raw_ostream &os,
 }
 
 void emitForwardingCall(llvm::raw_ostream &os, ArrayRef<CallArg> callArgs,
-                        const AbstractFunctionDecl *safeDecl,
-                        const AbstractFunctionDecl *importedAFD,
-                        Type resultTy) {
+                        const AbstractFunctionDecl *safeDecl, Type resultTy) {
   bool forwardsUnsafe =
       safeDecl->getExplicitSafety() == ExplicitSafety::Unsafe ||
       (resultTy && resultTy->isUnsafe()) ||
       llvm::any_of(callArgs, [](const CallArg &arg) { return arg.isUnsafe; });
   os << "    " << (resultTy ? "return " : "")
      << (forwardsUnsafe ? "unsafe " : "");
-  printSwiftIdentifier(importedAFD->getBaseIdentifier(), os);
+  // The C entry point calls the safe original, so call it by its own name. For
+  // `@c`, that's also the imported function's base name.
+  printSwiftIdentifier(safeDecl->getBaseIdentifier(), os);
   os << "(";
   llvm::interleaveComma(callArgs, os);
   os << ")\n}";
@@ -2149,7 +2149,7 @@ std::string SafeFFImplMacro::expandAttached(ASTContext &ctx,
     DLOG("Could not bind arguments\n");
     return cannotLower(safeDecl);
   }
-  emitForwardingCall(os, callArgs, safeDecl, importedAFD, resultTy);
+  emitForwardingCall(os, callArgs, safeDecl, resultTy);
   return result;
 }
 
