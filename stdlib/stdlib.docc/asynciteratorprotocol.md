@@ -4,10 +4,10 @@
 
 ### Declaring AsyncIterator Topography
 
-- ``Swift/AsyncIteratorProtocol/Element``
-- ``Swift/AsyncIteratorProtocol/Failure``
+- ``Element``
+- ``Failure``
 
 ### Producing AsyncIterator Values
 
-- ``Swift/AsyncIteratorProtocol/next(isolation:)``
-- ``Swift/AsyncIteratorProtocol/next()``
+- ``next(isolation:)``
+- ``next()``
