@@ -276,6 +276,33 @@ FRONTEND_STATISTIC(AST, NumDependencies)
 FRONTEND_STATISTIC(AST, NumIncrementalDependencies)
 FRONTEND_STATISTIC(AST, NumMacroPluginDependencies)
 
+/// Number of provided (`isProvides`) declaration nodes emitted into the
+/// fine-grained dependency graph (interface aspect only, excluding the
+/// `sourceFileProvide` root node 0).
+/// This metric should ideally only capture declarations that must be emitted
+/// into the fine-grained graph. It should not include declarations that cannot
+/// invalidate dependents.
+FRONTEND_STATISTIC(AST, NumDepGraphProvidedDecls)
+
+/// Number of provided (`isProvides`) interface-aspect declaration nodes in the
+/// fine-grained dependency graph that have both a fingerprint and an arc
+/// `sourceFileProvide interface (node 0) -> declaration interface`.
+/// Downstream dependents can invalidate entirely from a fingerprint, so a
+/// source file interface (node 0) should not invalidate those dependents.
+FRONTEND_STATISTIC(AST, NumDepGraphFingerprintedDeclsWithSourceArc)
+
+/// Number of non-exported (i.e. private/fileprivate) declarations emitted into
+/// a module dependency graph (.swiftmodule) when `-enable-private-imports`
+/// is not enabled.
+/// If this measurement increases unexpectedly, check that a swiftmodule
+/// isn't including nodes that clients can't be aware of.
+FRONTEND_STATISTIC(AST, NumDepGraphNonExportedPrivateModuleDecls)
+
+/// Number of non-exported internal declarations emitted into a module
+/// dependency graph (.swiftmodule) when neither `-enable-testing` nor
+/// `-enable-private-imports` is enabled.
+FRONTEND_STATISTIC(AST, NumDepGraphNonExportedInternalModuleDecls)
+
 /// Number of top-level, dynamic, and member names referenced in this frontend
 /// job's source file, as tracked by the AST context's referenced-name tracker.
 FRONTEND_STATISTIC(AST, NumReferencedTopLevelNames)
