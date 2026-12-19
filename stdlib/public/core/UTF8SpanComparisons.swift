@@ -37,7 +37,7 @@ extension UTF8Span {
         return false
       }
     }
-    guard scalars.next() == nil else {
+    guard otherScalars.next() == nil else {
       return false
     }
     return true
@@ -58,7 +58,7 @@ extension UTF8Span {
         return false
       }
     }
-    guard chars.next() == nil else {
+    guard otherChars.next() == nil else {
       return false
     }
     return true
