@@ -3274,6 +3274,23 @@ namespace {
                                                   Impl.SwiftContext.LangOpts))
           continue;
 
+        // A foreign reference type's fields feed no synthesized initializer,
+        // so leave them (and their types) to member lookup and
+        // loadStorageMembers(). Non-escapable fields still take the eager path
+        // below, which diagnoses them.
+        if (isa<ClassDecl>(result) && decl->hasNameForLinkage()) {
+          const clang::FieldDecl *fd = nullptr;
+          if (auto *field = dyn_cast<clang::FieldDecl>(nd))
+            fd = field;
+          else if (auto *ind = dyn_cast<clang::IndirectFieldDecl>(nd))
+            fd = ind->getAnonField();
+          if (fd && (isNonEscapable || decl->isAnonymousStructOrUnion() ||
+                     !importer::isNonEscapable(Impl.SwiftContext.evaluator,
+                                               fd->getType().getTypePtr(),
+                                               &Impl)))
+            continue;
+        }
+
         Decl *member = Impl.importDecl(nd, getActiveSwiftVersion());
 
         if (auto *field = dyn_cast<clang::FieldDecl>(nd))
@@ -4360,9 +4377,15 @@ namespace {
       if (decl->isDeleted())
         return nullptr;
 
-      if (!decl->isTemplated()) {
-        // Resolve a deferred exception specification before Swift lowers this
-        // function's type.
+      // With -use-clang-function-types the Clang type, exception spec
+      // included, is part of the SIL type, so resolve a deferred spec before
+      // Swift lowers it. Otherwise only IRGen reads it (see isCxxNoThrow), and
+      // resolving it here is costly, e.g. for defaulted comparison operators.
+      // Constructors are still resolved here so that invalid default member
+      // initializers are diagnosed when the constructor is imported.
+      if ((Impl.SwiftContext.LangOpts.UseClangFunctionTypes ||
+           isa<clang::CXXConstructorDecl>(decl)) &&
+          !decl->isTemplated()) {
         if (auto *fpt = decl->getType()->getAs<clang::FunctionProtoType>()) {
           if (clang::isUnresolvedExceptionSpec(fpt->getExceptionSpecType())) {
             (void)Impl.getClangSema().ResolveExceptionSpec(decl->getLocation(),

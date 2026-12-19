@@ -5864,13 +5864,11 @@ bool IRGenModule::isCxxNoThrow(clang::FunctionDecl *fd, bool defaultNoThrow) {
   auto *fpt = fd->getType()->getAs<clang::FunctionProtoType>();
   if (!fpt)
     return defaultNoThrow;
-  if (fpt->getExceptionSpecType() ==
-      clang::ExceptionSpecificationType::EST_Unevaluated) {
-    // Clang might not have evaluated the exception spec for
-    // a constructor, so force the evaluation of it.
+  if (clang::isUnresolvedExceptionSpec(fpt->getExceptionSpecType())) {
+    // Clang computes the exception specs of implicit and defaulted members,
+    // and instantiates those of template members, only when needed.
     auto &clangSema = Context.getClangModuleLoader()->getClangSema();
-    clangSema.EvaluateImplicitExceptionSpec(fd->getLocation(), fd);
-    fpt = fd->getType()->getAs<clang::FunctionProtoType>();
+    fpt = clangSema.ResolveExceptionSpec(fd->getLocation(), fpt);
     if (!fpt)
       return defaultNoThrow;
   }
