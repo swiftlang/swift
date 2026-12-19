@@ -481,7 +481,8 @@
                 "declAttributes": [
                   "Transparent"
                 ],
-                "accessorKind": "get"
+                "accessorKind": "get",
+                "funcSelfKind": "NonMutating"
               },
               {
                 "kind": "Accessor",
@@ -516,7 +517,8 @@
                 "declAttributes": [
                   "Transparent"
                 ],
-                "accessorKind": "set"
+                "accessorKind": "set",
+                "funcSelfKind": "NonMutating"
               },
               {
                 "kind": "Accessor",
@@ -537,7 +539,8 @@
                 "declAttributes": [
                   "Transparent"
                 ],
-                "accessorKind": "_modify"
+                "accessorKind": "_modify",
+                "funcSelfKind": "NonMutating"
               }
             ]
           },
@@ -585,7 +588,8 @@
                 "declAttributes": [
                   "Transparent"
                 ],
-                "accessorKind": "get"
+                "accessorKind": "get",
+                "funcSelfKind": "NonMutating"
               },
               {
                 "kind": "Accessor",
@@ -612,7 +616,8 @@
                 "declAttributes": [
                   "Transparent"
                 ],
-                "accessorKind": "set"
+                "accessorKind": "set",
+                "funcSelfKind": "NonMutating"
               },
               {
                 "kind": "Accessor",
@@ -633,7 +638,8 @@
                 "declAttributes": [
                   "Transparent"
                 ],
-                "accessorKind": "_modify"
+                "accessorKind": "_modify",
+                "funcSelfKind": "NonMutating"
               }
             ]
           }
@@ -852,7 +858,8 @@
                 "declAttributes": [
                   "Inlinable"
                 ],
-                "accessorKind": "get"
+                "accessorKind": "get",
+                "funcSelfKind": "NonMutating"
               }
             ]
           }
@@ -1011,7 +1018,8 @@
                 "declAttributes": [
                   "Transparent"
                 ],
-                "accessorKind": "get"
+                "accessorKind": "get",
+                "funcSelfKind": "NonMutating"
               },
               {
                 "kind": "Accessor",
@@ -1038,7 +1046,8 @@
                 "declAttributes": [
                   "Transparent"
                 ],
-                "accessorKind": "set"
+                "accessorKind": "set",
+                "funcSelfKind": "Mutating"
               },
               {
                 "kind": "Accessor",
@@ -1059,7 +1068,8 @@
                 "declAttributes": [
                   "Transparent"
                 ],
-                "accessorKind": "_modify"
+                "accessorKind": "_modify",
+                "funcSelfKind": "Mutating"
               }
             ]
           },
@@ -1260,7 +1270,8 @@
                 "genericSig": "<τ_0_0 where τ_0_0 : cake.ProWithAssociatedType>",
                 "sugared_genericSig": "<Self where Self : cake.ProWithAssociatedType>",
                 "isFromExtension": true,
-                "accessorKind": "get"
+                "accessorKind": "get",
+                "funcSelfKind": "NonMutating"
               }
             ]
           }
@@ -1353,7 +1364,8 @@
                 "sugared_genericSig": "<Self where Self : cake.SubsContainer>",
                 "protocolReq": true,
                 "reqNewWitnessTableEntry": true,
-                "accessorKind": "get"
+                "accessorKind": "get",
+                "funcSelfKind": "NonMutating"
               }
             ]
           },
@@ -1409,7 +1421,8 @@
                 "sugared_genericSig": "<Self where Self : cake.SubsContainer>",
                 "protocolReq": true,
                 "reqNewWitnessTableEntry": true,
-                "accessorKind": "get"
+                "accessorKind": "get",
+                "funcSelfKind": "NonMutating"
               },
               {
                 "kind": "Accessor",
@@ -1442,7 +1455,8 @@
                 "sugared_genericSig": "<Self where Self : cake.SubsContainer>",
                 "protocolReq": true,
                 "reqNewWitnessTableEntry": true,
-                "accessorKind": "set"
+                "accessorKind": "set",
+                "funcSelfKind": "Mutating"
               },
               {
                 "kind": "Accessor",
@@ -1470,7 +1484,8 @@
                 "protocolReq": true,
                 "implicit": true,
                 "reqNewWitnessTableEntry": true,
-                "accessorKind": "_modify"
+                "accessorKind": "_modify",
+                "funcSelfKind": "Mutating"
               }
             ]
           }
