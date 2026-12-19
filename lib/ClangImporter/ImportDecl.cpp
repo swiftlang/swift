@@ -2923,6 +2923,23 @@ namespace {
       return NTD && NTD->hasNoExposedUnusableForeignTypes();
     }
 
+    /// Whether \p base has been completely imported as a type that does not
+    /// make records derived from it expose an unusable foreign type.
+    bool isImportedAsDefinitelyUsableBase(const clang::RecordDecl *base) {
+      if (isImportedAsDefinitelyUsable(base))
+        return true;
+      auto D = Impl.findImportedDecl(
+          Impl.getImportedDeclsKey(base, getVersionWithoutProjection()),
+          /*requireCompletelyImported=*/true);
+      auto *NTD = D ? dyn_cast_or_null<NominalTypeDecl>(*D) : nullptr;
+      if (!NTD)
+        return false;
+      auto unusable = Impl.UnusableForeignTypes.lookup(NTD);
+      return unusable && unusable.getDecl() == NTD &&
+             !UnusableForeignType::isInheritedByDerivedClasses(
+                 unusable.getReason());
+    }
+
     /// Whether \p field is known not to expose an unusable foreign type.
     bool isFieldDefinitelyUsable(const clang::FieldDecl *field) {
       auto ty = field->getType().getCanonicalType();
@@ -3143,8 +3160,21 @@ namespace {
         Impl.resetRecordInfo(decl);
       };
 
-      if (getCxxValueSemanticsKind(declTy, Impl) !=
-          CxxValueSemanticsKind::Copyable) {
+      // A record that is usable only as a base class is copyable if its
+      // derived records can copy their base class subobjects. It is recorded
+      // as unusable here, before the end of this function checks whether it
+      // is usable.
+      auto valueSemanticsKind = getCxxValueSemanticsKind(declTy, Impl);
+      if (valueSemanticsKind == CxxValueSemanticsKind::Unknown &&
+          isUsableOnlyAsBase(declTy, Impl)) {
+        valueSemanticsKind =
+            getCxxValueSemanticsKind(declTy, Impl, /*asBase=*/true);
+        Impl.UnusableForeignTypes[result] = UnusableForeignType(
+            result,
+            findProtectedSpecialMember(cast<clang::CXXRecordDecl>(decl))
+                ->reason);
+      }
+      if (valueSemanticsKind != CxxValueSemanticsKind::Copyable) {
         result->addAttribute(new (Impl.SwiftContext)
                                  MoveOnlyAttr(/*Implicit=*/true));
         addSuppressedProtocol(result, KnownProtocolKind::Copyable);
@@ -3171,7 +3201,7 @@ namespace {
             if (auto *baseRecordDecl = base.getType()->getAsCXXRecordDecl()) {
               Impl.importDecl(baseRecordDecl, getVersionWithoutProjection());
               if (definitelyUsable &&
-                  !isImportedAsDefinitelyUsable(baseRecordDecl))
+                  !isImportedAsDefinitelyUsableBase(baseRecordDecl))
                 definitelyUsable = false;
             }
 
@@ -3647,7 +3677,11 @@ namespace {
       diagnoseCxxValueSemantics(declTy, Impl);
 
       auto valueSemanticsKind = getCxxValueSemanticsKind(declTy, Impl);
-      if (valueSemanticsKind == CxxValueSemanticsKind::Unknown) {
+      // A record that is usable only as a base class is still imported, so
+      // that records derived from it can use its members, but VisitRecordDecl
+      // records it as unusable.
+      if (valueSemanticsKind == CxxValueSemanticsKind::Unknown &&
+          !isUsableOnlyAsBase(declTy, Impl)) {
 
         HeaderLoc loc(decl->getLocation());
         if (hasUnsafeAPIAttr(decl))
