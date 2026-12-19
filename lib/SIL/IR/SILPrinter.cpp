@@ -473,6 +473,9 @@ void SILDeclRef::print(raw_ostream &OS) const {
   case SILDeclRef::Kind::DistributedThunk:
     // Already handled in the LocKind::Decl branch above.
     break;
+  case SILDeclRef::Kind::DistributedAccessorBody:
+    OS << "!distributed_accessor_body";
+    break;
   }
 
   if (isForeign)

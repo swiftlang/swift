@@ -106,8 +106,11 @@ class DeadFunctionAndGlobalElimination {
 
     // Distributed functions are looked up by name at runtime via the
     // accessible-function registry. Distributed thunks (TWTE) are dispatched
-    // through the witness table by the distributed accessor. Neither kind
-    // is necessarily referenced from SIL, so both must be kept alive.
+    // through the witness table by the distributed accessor. The bodies of the
+    // distributed accessors emitted by SILGen (TETwF) are marked as distributed
+    // thunks too, they are only called by the accessor entry point which IRGen
+    // emits. None of these is necessarily referenced from SIL, so all of them
+    // must be kept alive.
     if (F->isDistributed() || F->isThunk() == IsDistributedThunk)
       return true;
 

@@ -2044,6 +2044,14 @@ public:
                                                     DeclContext *ofChild,
                                                     bool fromAnonymousContext);
   llvm::Constant *getAddrOfGenericEnvironment(CanGenericSignature signature);
+  /// The generic environment of a distributed target, which only contains the
+  /// requirements the runtime can check against the decoded key arguments.
+  llvm::Constant *
+  getAddrOfDistributedTargetGenericEnvironment(CanGenericSignature signature);
+  llvm::Constant *
+  getAddrOfGenericEnvironment(StringRef symbolName, CanGenericSignature signature,
+                              ArrayRef<Requirement> reqs,
+                              ArrayRef<InverseRequirement> inverses);
   llvm::Constant *getAddrOfProtocolRequirementsBaseDescriptor(
                                                   ProtocolDecl *proto);
   llvm::GlobalValue *defineProtocolRequirementsBaseDescriptor(

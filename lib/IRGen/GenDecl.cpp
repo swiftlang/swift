@@ -5167,7 +5167,10 @@ void IRGenModule::emitAccessibleFunction(StringRef sectionName,
     signature = signature.withoutMarkerProtocols();
 
     genericEnvironment =
-        getAddrOfGenericEnvironment(signature.getCanonicalSignature());
+        func.isDistributed()
+            ? getAddrOfDistributedTargetGenericEnvironment(
+                  signature.getCanonicalSignature())
+            : getAddrOfGenericEnvironment(signature.getCanonicalSignature());
   }
   fields.addRelativeAddressOrNull(genericEnvironment);
 

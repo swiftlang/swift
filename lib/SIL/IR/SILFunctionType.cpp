@@ -3679,6 +3679,7 @@ static CanSILFunctionType getNativeSILFunctionType(
     }
 
     case SILDeclRef::Kind::AsyncEntryPoint:
+    case SILDeclRef::Kind::DistributedAccessorBody:
       return getSILFunctionTypeForConventions(
           DefaultConventions(NormalParameterConvention::Guaranteed));
     case SILDeclRef::Kind::EntryPoint:
@@ -4746,6 +4747,7 @@ static ObjCSelectorFamily getObjCSelectorFamily(SILDeclRef c) {
   case SILDeclRef::Kind::EntryPoint:
   case SILDeclRef::Kind::AsyncEntryPoint:
   case SILDeclRef::Kind::DistributedThunk:
+  case SILDeclRef::Kind::DistributedAccessorBody:
     llvm_unreachable("Unexpected Kind of foreign SILDeclRef");
   }
 
@@ -5120,8 +5122,9 @@ TypeConverter::getDeclRefRepresentation(SILDeclRef c) {
   // FIXME: Assert that there is a native entry point
   // available. There's no great way to do this.
 
-  // Protocol witnesses are called using the witness calling convention.
-  if (c.hasDecl()) {
+  // Protocol witnesses are called using the witness calling convention. 
+  // The accessor body of a distributed protocol requirement cannot be a witness.
+  if (c.hasDecl() && !c.isDistributedAccessorBody()) {
     if (auto proto = dyn_cast<ProtocolDecl>(c.getDecl()->getDeclContext())) {
       // Use the regular method convention for foreign-to-native thunks.
       if (c.isForeignToNativeThunk())
@@ -5157,6 +5160,7 @@ TypeConverter::getDeclRefRepresentation(SILDeclRef c) {
       return SILFunctionTypeRepresentation::Method;
 
     case SILDeclRef::Kind::AsyncEntryPoint:
+    case SILDeclRef::Kind::DistributedAccessorBody:
       return SILFunctionTypeRepresentation::Thin;
     case SILDeclRef::Kind::EntryPoint:
       return SILFunctionTypeRepresentation::CFunctionPointer;
@@ -5561,6 +5565,7 @@ static AbstractFunctionDecl *getBridgedFunction(SILDeclRef declRef) {
   case SILDeclRef::Kind::IVarDestroyer:
   case SILDeclRef::Kind::EntryPoint:
   case SILDeclRef::Kind::AsyncEntryPoint:
+  case SILDeclRef::Kind::DistributedAccessorBody:
     return nullptr;
   }
   llvm_unreachable("bad SILDeclRef kind");
