@@ -99,3 +99,36 @@ func consumingSwitchSubject3(ncp: consuming NCPair) {
       break
     }
 }
+
+class K {}
+
+struct C {
+    var k: K
+
+    consuming func c() {}
+}
+
+// CHECK-LABEL: sil {{.*}}@${{.*}}22consumingCopyableChain
+func consumingCopyableChain(c: consuming C?) {
+    // CHECK:   [[BOX_ACCESS:%.*]] = begin_access [deinit] [unknown] {{.*}} : $*@moveOnly Optional<C>
+    // CHECK:   [[BOX_MARK:%.*]] = mark_unresolved_non_copyable_value [assignable_but_not_consumable] [[BOX_ACCESS]]
+    // CHECK:   [[UNWRAPPED:%.*]] = moveonlywrapper_to_copyable_addr [[BOX_MARK]]
+    // CHECK:   [[OPT_ACCESS:%.*]] = begin_access [deinit] [static] [no_nested_conflict] [[UNWRAPPED]]
+    // CHECK:   cond_br {{.*}}, [[SOME_BB:bb[0-9]+]], [[NONE_BB:bb[0-9]+]]
+    // CHECK: [[SOME_BB]]:
+    // CHECK:   [[PAYLOAD_ADDR:%.*]] = unchecked_inplace_enum_data_addr [[OPT_ACCESS]]
+    // CHECK:   [[PAYLOAD:%.*]] = load [take] [[PAYLOAD_ADDR]]
+    // CHECK:   apply {{.*}}([[PAYLOAD]]) : ${{.*}} (@owned C)
+    // CHECK-NOT: destroy_addr
+    // CHECK-NOT: destroy_value
+    // CHECK:   end_access [[OPT_ACCESS]]
+    // CHECK-NEXT: end_access [[BOX_ACCESS]]
+    // CHECK-NOT: destroy_addr
+    // CHECK-NOT: destroy_value
+    // CHECK:   br
+    // CHECK: [[NONE_BB]]:
+    // CHECK:   destroy_addr [[OPT_ACCESS]]
+    // CHECK-NEXT: end_access [[OPT_ACCESS]]
+
+    c?.c()
+}
