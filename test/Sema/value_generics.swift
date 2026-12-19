@@ -255,3 +255,20 @@ func valueOnlyExpansion<each U>(_: ValueOnly<repeat each U>) {}
 
 func inlineArrayExpansion<each U>(_: InlineArray<repeat each U, Int>) {}
 // expected-error@-1 {{pack expansion 'repeat each U' can only appear in a function parameter list, tuple element, or generic argument of a variadic type}}
+
+// A known value in an integer generic argument should be diagnosed as such.
+func memberAsCount(_: InlineArray<MemoryLayout<Int>.size, UInt8>) {}
+// expected-error@-1 {{cannot use static property 'size' as an integer generic argument}}
+func memberAsSugarCount(_: [MemoryLayout<Int>.size of UInt8]) {}
+// expected-error@-1 {{cannot use static property 'size' as an integer generic argument}}
+func memberAsElement(_: InlineArray<1, MemoryLayout<Int>.size>) {}
+// expected-error@-1 {{static property 'size' is not a member type of 'MemoryLayout<Int>'}}
+
+let runtimeCount = 4
+func variableAsCount(_: A<runtimeCount>) {}
+// expected-error@-1 {{'runtimeCount' as an integer generic argument}}
+
+func memberBeforePack(_: ValueAndPack<MemoryLayout<Int>.size, Int, String>) {}
+// expected-error@-1 {{cannot use static property 'size' as an integer generic argument}}
+func memberAfterPack(_: PackAndValue<Int, String, MemoryLayout<Int>.size>) {}
+// expected-error@-1 {{cannot use static property 'size' as an integer generic argument}}
