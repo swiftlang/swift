@@ -571,6 +571,12 @@ lookupClangConstructors(ClangImporter::Implementation &Impl,
   } else if (auto *structDecl = dyn_cast<StructDecl>(recordDecl)) {
     if (auto *closureInit = Impl.lookupAndImportClosureInit(structDecl))
       collector.add(closureInit);
+    for (auto *init : Impl.lookupAndImportUnionFieldInits(structDecl))
+      collector.add(init);
+    if (auto *zeroInit = Impl.lookupAndImportZeroInit(structDecl))
+      collector.add(zeroInit);
+    if (auto *memberwiseInit = Impl.lookupAndImportMemberwiseInit(structDecl))
+      collector.add(memberwiseInit);
   }
 
   return result;
@@ -845,6 +851,7 @@ ClangImporter::Implementation::lookupAndImportFRTFactories(ClassDecl *Record) {
     return {};
 
   auto &info = getRecordInfo(Record);
+  ASSERT(info.nominal == Record && "FRT factories cached for another type");
   if (info.synthesizedInits.isLoaded())
     return info.synthesizedInits.getElements();
 
@@ -893,17 +900,6 @@ ClangImporter::Implementation::lookupAndImportClosureInit(StructDecl *Struct) {
   return ctor;
 }
 
-/// Whether \a record's C++ default constructor is imported, including an
-/// implicit one that is not declared yet (see declareImplicitConstructors()).
-static bool hasImportedDefaultConstructor(const clang::CXXRecordDecl *record) {
-  if (!record->hasDefaultConstructor())
-    return false;
-  if (!record->ctors().empty())
-    return true;
-  return record->needsImplicitDefaultConstructor() &&
-         importer::canDeclareSpecialMembers(record);
-}
-
 /// Mark \a fd, which returns a non-escapable value, as unsafe, and cache an
 /// immortal lifetime dependence for its result. This also prevents the
 /// implicit single-parameter lifetime-dependence inference from running for it.
@@ -933,14 +929,25 @@ getFieldProperties(ClangImporter::Implementation &Impl, StructDecl *Struct) {
   return properties;
 }
 
-void ClangImporter::Implementation::synthesizeUnionFieldInits(
+llvm::ArrayRef<ValueDecl *>
+ClangImporter::Implementation::lookupAndImportUnionFieldInits(
     StructDecl *Struct) {
   if (!cast<clang::RecordDecl>(Struct->getClangDecl())->isUnion())
-    return;
+    return {};
+
+  auto &info = getRecordInfo(Struct);
+  ASSERT(info.nominal == Struct && "union field inits cached for another type");
+  if (info.synthesizedInits.isLoaded())
+    return info.synthesizedInits.getElements();
+
+  // From this point onward, if we return early, future calls to this function
+  // will return no initializers.
+  info.synthesizedInits.setEmpty();
 
   bool isNonEscapable = Struct->getAttrs().hasAttribute<NonEscapableAttr>();
   SwiftDeclSynthesizer synth{*this};
 
+  SmallVector<ValueDecl *, 4> inits;
   for (auto *field : getFieldProperties(*this, Struct)) {
     if (cast<clang::FieldDecl>(field->getClangDecl())->isBitField())
       continue;
@@ -966,26 +973,41 @@ void ClangImporter::Implementation::synthesizeUnionFieldInits(
         });
 
     applyAvailabilityFloor(ctor);
+    inits.push_back(ctor);
   }
+
+  return info.synthesizedInits.setElements(SwiftContext, inits);
 }
 
-void ClangImporter::Implementation::synthesizeZeroInit(StructDecl *Struct) {
+ConstructorDecl *
+ClangImporter::Implementation::lookupAndImportZeroInit(StructDecl *Struct) {
   auto *record = cast<clang::RecordDecl>(Struct->getClangDecl());
+  auto &info = getRecordInfo(record);
+  if (info.zeroInit.isLoaded())
+    return info.zeroInit.get();
+
+  // From this point onward, if we return early, future calls to this function
+  // will return null.
+  info.zeroInit.set(nullptr);
+
   auto *cxxRecord = dyn_cast<clang::CXXRecordDecl>(record);
 
   bool needsEmptyInitializer = true;
   if (cxxRecord && SwiftContext.LangOpts.EnableCXXInterop) {
+    // Clang has declared a default constructor (possibly a constructor
+    // template) iff it has one that it does not still need to declare.
+    declareImplicitConstructors(cxxRecord);
+    bool hasDeclaredDefaultCtor = cxxRecord->hasDefaultConstructor() &&
+                                  !cxxRecord->needsImplicitDefaultConstructor();
     needsEmptyInitializer = cxxRecord->isCompleteDefinition() &&
-                            !cxxRecord->isAbstract() &&
-                            !hasImportedDefaultConstructor(cxxRecord);
+                            !cxxRecord->isAbstract() && !hasDeclaredDefaultCtor;
   }
 
   // TODO: builtin "zeroInitializer" does not work with non-escapable
   // types yet. Don't generate an initializer.
-  if (!getRecordInfo(record).hasZeroInitializableStorage ||
-      !needsEmptyInitializer ||
+  if (!info.hasZeroInitializableStorage || !needsEmptyInitializer ||
       Struct->getAttrs().hasAttribute<NonEscapableAttr>())
-    return;
+    return nullptr;
 
   // Add default constructor for the struct if compiling in C mode.
   // If we're compiling for C++:
@@ -1011,11 +1033,21 @@ void ClangImporter::Implementation::synthesizeZeroInit(StructDecl *Struct) {
   }
 
   Struct->addMember(defaultCtor);
+  info.zeroInit.set(defaultCtor);
+  return defaultCtor;
 }
 
-void ClangImporter::Implementation::synthesizeMemberwiseInits(
+ConstructorDecl *ClangImporter::Implementation::lookupAndImportMemberwiseInit(
     StructDecl *Struct) {
   auto *record = cast<clang::RecordDecl>(Struct->getClangDecl());
+  auto &info = getRecordInfo(record);
+  if (info.memberwiseInit.isLoaded())
+    return info.memberwiseInit.get();
+
+  // From this point onward, if we return early, future calls to this function
+  // will return null.
+  info.memberwiseInit.set(nullptr);
+
   auto *cxxRecord = dyn_cast<clang::CXXRecordDecl>(record);
 
   bool forceMemberwiseInitializer = false;
@@ -1035,14 +1067,13 @@ void ClangImporter::Implementation::synthesizeMemberwiseInits(
   // (C++ [dcl.init.aggr]) has the same effect.
   bool isAggregate = record->isCompleteDefinition() &&
                      (!cxxRecord || cxxRecord->isAggregate());
-  bool canInitMembers =
-      getRecordInfo(record).hasMemberwiseInitializer && isAggregate;
+  bool canInitMembers = info.hasMemberwiseInitializer && isAggregate;
   if (!canInitMembers && !forceMemberwiseInitializer)
-    return;
+    return nullptr;
 
   auto members = getFieldProperties(*this, Struct);
   if (members.empty() && !forceMemberwiseInitializer)
-    return;
+    return nullptr;
 
   SmallVector<VarDecl *, 4> legacyMembers;
   bool needsLegacyMemberwiseCtor = false;
@@ -1108,6 +1139,8 @@ void ClangImporter::Implementation::synthesizeMemberwiseInits(
       });
 
   applyAvailabilityFloor(valueCtor);
+  info.memberwiseInit.set(valueCtor);
+  return valueCtor;
 }
 
 TinyPtrVector<ValueDecl *> ClangRecordMemberLookup::evaluate(
