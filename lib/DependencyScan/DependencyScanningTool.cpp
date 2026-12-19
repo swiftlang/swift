@@ -246,6 +246,10 @@ static swiftscan_dependency_graph_t generateHollowDiagnosticOutput(
                                           nullptr,
                                           c_string_utils::create_null(),
                                           c_string_utils::create_null(),
+                                          c_string_utils::create_null(),
+                                          c_string_utils::create_null(),
+                                          c_string_utils::create_null(),
+                                          c_string_utils::create_null(),
                                           c_string_utils::create_null()};
   hollowMainModuleInfo->details = hollowDetails;
 
