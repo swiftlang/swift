@@ -91,8 +91,14 @@ static Type applyElementTypeToBinding(Type containerTy, Type elementTy) {
   auto *decl = boundTy->getDecl();
   if (decl == ctx.getArrayDecl())
     return ArraySliceType::get(elementTy);
-  else if (decl == ctx.getSetDecl())
+  else if (decl == ctx.getSetDecl()) {
+    // Set requires 'Element: Hashable'. Do not form an invalid type such
+    // as Set<Any>. Keep the original binding, so that the solver can find
+    // another solution, for example an array upcast of the result.
+    if (isKnownNonHashable(elementTy))
+      return containerTy;
     return NominalType::get(decl, /*parent=*/Type(), {elementTy}, ctx);
+  }
 
   return containerTy;
 }
