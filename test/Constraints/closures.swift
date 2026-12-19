@@ -1391,6 +1391,24 @@ func test_generic_closure_parameter_requirement_failure<Item: Idable>(
   // expected-error@-1 {{generic struct 'TestInput' requires that 'Item.ID' conform to 'Collection'}}
 }
 
+// https://github.com/swiftlang/swift/issues/94676
+// Generic requirement failures associated with a closure result type that was
+// inferred from an unbound generic type in the contextual type should be
+// diagnosed.
+protocol Issue94676P {}
+struct Issue94676S<T: Issue94676P> {
+  init(_: T) {}
+}
+
+func test_contextual_closure_result_requirement_failure() {
+  let _: () -> Issue94676S = { Issue94676S(1) }
+  // expected-error@-1 {{generic struct 'Issue94676S' requires that 'Int' conform to 'Issue94676P'}}
+  let _: (Int) -> Issue94676S? = { Issue94676S($0) }
+  // expected-error@-1 {{generic struct 'Issue94676S' requires that 'Int' conform to 'Issue94676P'}}
+  let _: () -> (Issue94676S, Int) = { (Issue94676S(1), 1) }
+  // expected-error@-1 {{generic struct 'Issue94676S' requires that 'Int' conform to 'Issue94676P'}}
+}
+
 // Since implicit result implies `()` it should be allowed to be converted to e.g. `Void` and `Any`
 func test_implicit_result_conversions() {
   func test_optional(_ x: Int) {
