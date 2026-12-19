@@ -382,7 +382,7 @@ func takesNode(_ x: Ref<MutableCell<CInt>>, _ n: Node) -> CInt { return 0 }
 
 
 // Rejected without `@unsafe`, as without a cell: a reference spelled with
-// the projection, and the `self` of a value type.
+// the projection. The `self` of a value type gets a warning.
 
 // expected-error@+2{{global function 'mixedSpellings' must be marked '@unsafe' to implement C++ function 'mixedSpellings'}}{{-1:1-1=@unsafe }}
 @cxx @implementation
@@ -392,7 +392,7 @@ func mixedSpellings(
 ) -> CInt { return 0 }
 
 extension Rejections {
-  // expected-error@+3{{instance method 'addTo' must be marked '@unsafe' to implement C++ function 'addTo'}}{{-1:3-3=@unsafe }}
+  // expected-warning@+3{{instance method 'addTo' should be marked '@unsafe' to implement C++ function 'addTo'}}{{-1:3-3=@unsafe }}
   // expected-note@+2{{C++ code may modify 'self' through another reference during the call}}
   @cxx @implementation
   func addTo(_ x: Ref<MutableCell<CInt>>) {}

@@ -93,16 +93,16 @@ extension Counter {
 }
 
 
-// An instance method of a value type must be `@unsafe`: C++ code may reach
-// `self` another way during the call.
+// An instance method of a value type should be `@unsafe`: C++ code may reach
+// `self` another way during the call. Without it, only a warning.
 
 extension UnsafeSelf {
-  // expected-error@+3{{instance method 'read()' must be marked '@unsafe' to implement C++ function 'read'}}{{-1:3-3=@unsafe }}
+  // expected-warning@+3{{instance method 'read()' should be marked '@unsafe' to implement C++ function 'read'}}{{-1:3-3=@unsafe }}
   // expected-note@+2{{C++ code may modify 'self' through another reference during the call}}
   @cxx @implementation
   func read() -> Int32 { return value }
 
-  // expected-error@+3{{instance method 'write' must be marked '@unsafe' to implement C++ function 'write'}}{{-1:3-3=@unsafe }}
+  // expected-warning@+3{{instance method 'write' should be marked '@unsafe' to implement C++ function 'write'}}{{-1:3-3=@unsafe }}
   // expected-note@+2{{C++ code may violate exclusive access to 'self' during the call}}
   @cxx @implementation
   mutating func write(_ v: Int32) { value = v }

@@ -83,6 +83,16 @@ func returnsUnannotatedNode(_ n: Node) -> Node { return n }
 @cxx @implementation
 func returnsNodeByRef() -> Node { fatalError() }
 
+// The missing `@unsafe` for `self` is only a warning, so the result is still
+// checked.
+extension NodeHolder {
+  // expected-warning@+4{{instance method 'unannotatedNode()' should be marked '@unsafe' to implement C++ function 'unannotatedNode'}}{{-1:3-3=@unsafe }}
+  // expected-note@+3{{C++ code may modify 'self' through another reference during the call}}
+  // expected-error@+2{{instance method 'unannotatedNode()' cannot implement C++ function 'unannotatedNode' because it returns a foreign reference type without a 'SWIFT_RETURNS_RETAINED' annotation, which is not yet supported}}
+  @cxx @implementation
+  func unannotatedNode() -> Node { return node }
+}
+
 // expected-error@+2{{global function 'returnsLeaf' cannot implement C++ function 'returnsLeaf' because it returns a foreign reference type without a 'SWIFT_RETURNS_RETAINED' annotation, which is not yet supported}}
 @cxx @implementation
 func returnsLeaf(_ l: Leaf) -> Leaf { return l }
