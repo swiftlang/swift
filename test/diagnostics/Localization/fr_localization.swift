@@ -1,7 +1,7 @@
 // RUN: %empty-directory(%t)
 // RUN: swift-serialize-diagnostics --input-file-path=%S/Inputs/fr.strings --output-directory=%t/
 // RUN: swift-serialize-diagnostics --input-file-path=%S/Inputs/en.strings --output-directory=%t/
-// RUN: %target-typecheck-verify-swift -localization-path %t -locale fr -disable-experimental-feature ParserASTGen
+// RUN: %target-typecheck-verify-swift -localization-path %t -locale fr %disable_astgen_if_supported
 // These tests use lexer/parser diagnostics, which ASTGen does not localize.
 
 _ = "HI!
