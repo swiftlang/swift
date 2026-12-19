@@ -16,6 +16,7 @@
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/RawComment.h"
 #include "swift/AST/USRGeneration.h"
+#include "swift/Basic/Platform.h"
 #include "swift/Basic/PrimitiveParsing.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/Basic/Unicode.h"
@@ -779,12 +780,110 @@ void getInheritedAvailabilities(const Decl *D,
   }
 }
 
+/// Infers visionOS availability for a declaration from its iOS availability,
+/// unless the declaration has explicit visionOS availability.
+void inferVisionOSAvailabilityFromIOS(
+    llvm::StringMap<Availability> &Availabilities, const ASTContext &Ctx) {
+  auto VisionOSDomain = AvailabilityDomain::forPlatform(PlatformKind::visionOS);
+  auto VisionOSDomainName = Availability::getDomainDescription(VisionOSDomain);
+  // Explicit visionOS availability
+  if (Availabilities.contains(VisionOSDomainName))
+    return;
+
+  auto IOSDomain = AvailabilityDomain::forPlatform(PlatformKind::iOS);
+  auto IOSAvailability =
+      Availabilities.find(Availability::getDomainDescription(IOSDomain));
+  // No iOS availability
+  if (IOSAvailability == Availabilities.end())
+    return;
+
+  auto remap =
+      [&](std::optional<llvm::VersionTuple> Version,
+          AvailabilityVersionKind Kind) -> std::optional<llvm::VersionTuple> {
+    if (!Version)
+      return std::nullopt;
+    return IOSDomain.getRemappedDomainAndRange(*Version, Kind, Ctx)
+        .getRange()
+        .getRawMinimumVersion();
+  };
+
+  Availability Inferred = IOSAvailability->getValue();
+  Inferred.Domain = VisionOSDomainName;
+  Inferred.Introduced =
+      remap(Inferred.Introduced, AvailabilityVersionKind::Introduced);
+  Inferred.Deprecated =
+      remap(Inferred.Deprecated, AvailabilityVersionKind::Deprecated);
+  Inferred.Obsoleted =
+      remap(Inferred.Obsoleted, AvailabilityVersionKind::Obsoleted);
+  Availabilities.insert({VisionOSDomainName, Inferred});
+}
+
+/// Infers Mac Catalyst availability for a declaration from its iOS availability,
+/// unless the declaration has explicit Mac Catalyst availability.
+void inferMacCatalystAvailabilityFromIOS(
+    llvm::StringMap<Availability> &Availabilities, const llvm::Triple &Target) {
+  auto MacCatalystDomainName = Availability::getDomainDescription(
+      AvailabilityDomain::forPlatform(PlatformKind::macCatalyst));
+  // Explicit Mac Catalyst availability
+  if (Availabilities.contains(MacCatalystDomainName))
+    return;
+
+  auto IOSAvailability = Availabilities.find(Availability::getDomainDescription(
+      AvailabilityDomain::forPlatform(PlatformKind::iOS)));
+  // No iOS availability
+  if (IOSAvailability == Availabilities.end())
+    return;
+
+  // Mac Catalyst inherits iOS availability without any remapping.
+  // However, the minimum available version is 13.1,
+  // so clamp the inherited availability to this minimum version.
+  auto MinimumVersion = minimumAvailableOSVersionForTriple(Target);
+  auto clamp = [&](std::optional<llvm::VersionTuple> Version)
+      -> std::optional<llvm::VersionTuple> {
+    if (!Version || !MinimumVersion)
+      return Version;
+    return std::max(*Version, *MinimumVersion);
+  };
+
+  Availability Inferred = IOSAvailability->getValue();
+  Inferred.Domain = MacCatalystDomainName;
+  Inferred.Introduced = clamp(Inferred.Introduced);
+  Inferred.Deprecated = clamp(Inferred.Deprecated);
+  Inferred.Obsoleted = clamp(Inferred.Obsoleted);
+  Availabilities.insert({MacCatalystDomainName, Inferred});
+}
+
+void removeInheritedPlatformAvailabilities(
+    llvm::StringMap<Availability> &Availabilities,
+    PlatformKind ActivePlatform) {
+  auto BasePlatform = basePlatformForExtensionPlatform(ActivePlatform);
+  auto removeIfInherited = [&](PlatformKind Platform) {
+    if (Platform == BasePlatform ||
+        !inheritsAvailabilityFromPlatform(ActivePlatform, Platform))
+      return;
+    Availabilities.erase(Availability::getDomainDescription(
+        AvailabilityDomain::forPlatform(Platform)));
+  };
+#define AVAILABILITY_PLATFORM(X, PrettyName) removeIfInherited(PlatformKind::X);
+#include "swift/AST/PlatformKinds.def"
+}
 } // end anonymous namespace
 
 void Symbol::serializeAvailabilityMixin(llvm::json::OStream &OS) const {
   llvm::StringMap<Availability> Availabilities;
   getInheritedAvailabilities(D, Availabilities,
                              Graph->Walker.Options.ActivePlatform);
+
+  auto ActivePlatform = Graph->Walker.Options.ActivePlatform;
+  if (ActivePlatform == PlatformKind::visionOS ||
+      ActivePlatform == PlatformKind::visionOSApplicationExtension)
+    inferVisionOSAvailabilityFromIOS(Availabilities, D->getASTContext());
+  else if (ActivePlatform == PlatformKind::macCatalyst ||
+           ActivePlatform == PlatformKind::macCatalystApplicationExtension)
+    inferMacCatalystAvailabilityFromIOS(Availabilities,
+                                        Graph->Walker.Options.Target);
+  if (ActivePlatform)
+    removeInheritedPlatformAvailabilities(Availabilities, *ActivePlatform);
 
   // If we were asked to filter the availability platforms for the output graph,
   // perform that filtering here.

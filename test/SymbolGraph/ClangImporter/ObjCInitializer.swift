@@ -18,10 +18,10 @@ framework module ObjCInitializer [system] {
 @interface NSScrubberLayoutAttributes : NSObject <NSCopying>
 
 // This initializer gets imported twice - once as `init(forItemAt:)` and once as
-// `init(forItemAtIndex:)`. Make sure one of them gets a synthesized USR
+// `init(forItemAtIndex:)`, its Swift 2 name. The Swift 2 name is obsoleted in
+// every supported language mode, so only `init(forItemAt:)` is included.
 // CHECK:     "precise": "c:objc(cs)NSScrubberLayoutAttributes(cm)layoutAttributesForItemAtIndex:"
 // CHECK-NOT: "precise": "c:objc(cs)NSScrubberLayoutAttributes(cm)layoutAttributesForItemAtIndex:"
-// SYNTH:     "precise": "c:objc(cs)NSScrubberLayoutAttributes(cm)layoutAttributesForItemAtIndex:::SYNTHESIZED::c:objc(cs)NSScrubberLayoutAttributes",
 // SYNTH-NOT: "precise": "c:objc(cs)NSScrubberLayoutAttributes(cm)layoutAttributesForItemAtIndex:::SYNTHESIZED::c:objc(cs)NSScrubberLayoutAttributes",
 + (instancetype)layoutAttributesForItemAtIndex:(NSInteger)index;
 
