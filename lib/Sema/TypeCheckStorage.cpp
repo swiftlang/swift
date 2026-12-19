@@ -1012,12 +1012,96 @@ IsSetterMutatingRequest::evaluate(Evaluator &evaluator,
   llvm_unreachable("bad storage kind");
 }
 
+bool swift::hasScopedReadCoroutineDependence(AbstractStorageDecl *storage) {
+  auto *readAccessor = storage->getAccessor(AccessorKind::Read);
+  if (!readAccessor)
+    readAccessor = storage->getAccessor(AccessorKind::YieldingBorrow);
+  if (!readAccessor)
+    return false;
+  auto lifetimeDependencies = readAccessor->getLifetimeDependencies();
+  if (!lifetimeDependencies)
+    return false;
+  return llvm::any_of(*lifetimeDependencies, [](auto &lifetimeDependenceInfo) {
+    return lifetimeDependenceInfo.hasScopeLifetimeParamIndices();
+  });
+}
+
+bool swift::takesOverriddenOpaqueReadOwnership(AbstractStorageDecl *storage) {
+  return storage->getDeclContext()->getSelfClassDecl() &&
+         storage->getReadImpl() != ReadImplKind::Inherited;
+}
+
+/// Returns true if the storage is in a resilient module and visible outside it:
+/// public, `@usableFromInline`, or package. Another module in the same package
+/// can call package storage across a resilience boundary.
+static bool hasStableABI(const AbstractStorageDecl *storage) {
+  if (storage->getModuleContext()->getResilienceStrategy() !=
+      ResilienceStrategy::Resilient)
+    return false;
+
+  return isExported(storage) == ExportedLevel::Exported ||
+         storage
+             ->getFormalAccessScope(/*useDC=*/nullptr,
+                                    /*treatUsableFromInlineAsPublic=*/true)
+             .isPackage();
+}
+
+bool swift::canProvideOpaqueRead(AbstractStorageDecl *storage,
+                                OpaqueReadOwnership required) {
+  switch (required) {
+  case OpaqueReadOwnership::YieldingBorrow:
+    // A read coroutine can be synthesized from any read implementation.
+    return true;
+  case OpaqueReadOwnership::Owned:
+  case OpaqueReadOwnership::OwnedOrBorrowed:
+    // A getter cannot be synthesized from a scoped read coroutine, or (not yet)
+    // from a borrow accessor.
+    return !hasScopedReadCoroutineDependence(storage) &&
+           !storage->getAccessor(AccessorKind::Borrow);
+  case OpaqueReadOwnership::Borrow:
+    // A borrow accessor cannot be synthesized.
+    return storage->getAccessor(AccessorKind::Borrow) != nullptr;
+  }
+  llvm_unreachable("bad OpaqueReadOwnership");
+}
+
+static OpaqueReadOwnership
+computeOwnOpaqueReadOwnership(AbstractStorageDecl *storage);
+
 OpaqueReadOwnership
 OpaqueReadOwnershipRequest::evaluate(Evaluator &evaluator,
                                      AbstractStorageDecl *storage) const {
   if (auto *api = ABIRoleInfo(storage).getAPICounterpart())
     return api->getOpaqueReadOwnership();
 
+  auto ownership = computeOwnOpaqueReadOwnership(storage);
+
+  // A class member override takes the opaque read ownership of the storage it
+  // overrides, so that dispatch through the base reaches the override. If it
+  // can't provide those accessors, checkSingleOverride diagnoses it.
+  if (!takesOverriddenOpaqueReadOwnership(storage))
+    return ownership;
+  auto *base = storage->getOverriddenDecl();
+  if (!base)
+    return ownership;
+  auto baseOwnership = base->getOpaqueReadOwnership();
+  if (!canProvideOpaqueRead(storage, baseOwnership))
+    return ownership;
+
+  // Compilers before rdar://192958686 gave a stable-ABI override vtable entries
+  // for its own accessors, so keep those too.
+  //
+  // FIXME: Except a borrow accessor. No OpaqueReadOwnership has both a read
+  // coroutine and a borrow accessor.
+  if (!hasStableABI(storage) || ownership == baseOwnership ||
+      ownership == OpaqueReadOwnership::Borrow)
+    return baseOwnership;
+  ASSERT(canProvideOpaqueRead(storage, OpaqueReadOwnership::OwnedOrBorrowed));
+  return OpaqueReadOwnership::OwnedOrBorrowed;
+}
+
+static OpaqueReadOwnership
+computeOwnOpaqueReadOwnership(AbstractStorageDecl *storage) {
   enum class DiagKind {
     BorrowedAttr,
     NoncopyableType
@@ -1040,20 +1124,8 @@ OpaqueReadOwnershipRequest::evaluate(Evaluator &evaluator,
 
   // A '_read' or 'yielding borrow' coroutine whose yielded value has a scoped
   // lifetime dependence borrows its source, so the opaque read is a borrow.
-  auto *readAccessor = storage->getAccessor(AccessorKind::Read);
-  if (!readAccessor)
-    readAccessor = storage->getAccessor(AccessorKind::YieldingBorrow);
-  if (readAccessor) {
-    auto lifetimeDependencies = readAccessor->getLifetimeDependencies();
-    if (lifetimeDependencies.has_value() && !lifetimeDependencies->empty()) {
-      for (auto &lifetimeDependenceInfo : *lifetimeDependencies) {
-        if (lifetimeDependenceInfo.hasScopeLifetimeParamIndices()) {
-          // A scoped lifetime dependence borrows its source.
-          return OpaqueReadOwnership::YieldingBorrow;
-        }
-      }
-    }
-  }
+  if (hasScopedReadCoroutineDependence(storage))
+    return OpaqueReadOwnership::YieldingBorrow;
 
   // A 'yielding borrow' protocol requirement keeps a borrowing opaque read, like
   // '@_borrowed', so the read-coroutine spellings stay symmetric in a protocol's
@@ -3024,22 +3096,8 @@ static bool requiresCorrespondingLegacyCoroutineAccessorImpl(
     }
   }
 
-  // If this module is not resilient, we don't need to preserve a stable ABI,
-  // so emit only the new (yield_once_2) ABI.
-  if (storage->getModuleContext()->getResilienceStrategy() !=
-      ResilienceStrategy::Resilient)
-    return false;
-
-  // Storage that isn't visible outside its module has no ABI to keep stable.
-  // "Visible outside the module" means public/`@usableFromInline` (which
-  // isExported reports as Exported) or package: a separately-compiled module in
-  // the same package can call it across a resilience boundary, so it needs the
-  // stable (underscored) ABI too.
-  if (isExported(storage) != ExportedLevel::Exported &&
-      !storage
-           ->getFormalAccessScope(/*useDC=*/nullptr,
-                                  /*treatUsableFromInlineAsPublic=*/true)
-           .isPackage())
+  // Emit only the new (yield_once_2) ABI if there's no ABI to keep stable.
+  if (!hasStableABI(storage))
     return false;
 
   // The yielding accessor is not present, so we won't emit a legacy
