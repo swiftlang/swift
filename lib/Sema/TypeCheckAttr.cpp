@@ -2854,10 +2854,16 @@ void AttributeChecker::visitCxxDeclAttr(CxxDeclAttr *attr) {
              attr->getAttrName());
 
   // @cxx may appear on a global function or on a function declared in a Swift
-  // extension of an imported C++ namespace or C++ record.
+  // extension of an imported C++ namespace or C++ record. An instance method
+  // may also be declared in an extension of a `Ref` of a cell of the record,
+  // which is then its `self`.
   auto *dc = D->getDeclContext();
+  bool isConstCell;
+  const auto *fn = dyn_cast<FuncDecl>(D);
+  bool hasCellSelf = fn && fn->isInstanceMember() &&
+                     importer::getCellSelfRecord(dc, isConstCell);
   if (dc->isTypeContext() && !importer::isClangNamespace(dc) &&
-      !importer::isClangCxxRecord(dc))
+      !importer::isClangCxxRecord(dc) && !hasCellSelf)
     diagnose(attr->getLocation(), diag::cxx_invalid_context, attr);
 
   // Reject using both @cxx and @objc on the same decl.

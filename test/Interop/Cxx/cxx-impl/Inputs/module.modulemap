@@ -8,6 +8,11 @@ module CImplementation {
   requires cplusplus
 }
 
+module CellSelf {
+  header "cell-self.h"
+  requires cplusplus
+}
+
 module Cells {
   header "cells.h"
   requires cplusplus

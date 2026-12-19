@@ -2586,9 +2586,13 @@ static void emitEntryPointArgumentsCOrObjC(IRGenSILFunction &IGF,
                                              selfTI.getBestKnownAlignment()));
     } else {
       // The `self` of a foreign reference type is a reference to the C++
-      // object: `this` is its value.
-      ASSERT(selfArg->getType().isForeignReferenceType() &&
-             "direct C++ method self must be a foreign reference");
+      // object, and a `Ref` of a cell is a pointer to it: `this` is its
+      // value.
+      bool isConstCell;
+      ASSERT((selfArg->getType().isForeignReferenceType() ||
+              importer::getCellReferent(selfArg->getType().getASTType(),
+                                        isConstCell)) &&
+             "direct C++ method self must be a foreign reference or a cell");
       Explosion self;
       self.add(thisValue);
       IGF.setLoweredExplosion(selfArg, self);
