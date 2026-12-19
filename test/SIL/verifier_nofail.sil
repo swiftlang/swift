@@ -33,3 +33,17 @@ bb0(%0 : @guaranteed $Klass):
   %t = tuple()
   return %t
 }
+
+sil [ossa] @nonescaping_mark_dependence_trivial_value : $@convention(thin) (Builtin.RawPointer, @guaranteed Klass) -> () {
+bb0(%0 : $Builtin.RawPointer, %1 : @guaranteed $Klass):
+  %2 = mark_dependence [nonescaping] %0 : $Builtin.RawPointer on %1 : $Klass
+  %3 = tuple ()
+  return %3 : $()
+}
+
+sil [ossa] @nonescaping_mark_dependence_address : $@convention(thin) (@in_guaranteed Klass, @guaranteed Klass) -> () {
+bb0(%0 : $*Klass, %1 : @guaranteed $Klass):
+  %2 = mark_dependence [nonescaping] %0 : $*Klass on %1 : $Klass
+  %3 = tuple ()
+  return %3 : $()
+}

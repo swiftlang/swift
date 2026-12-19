@@ -2710,13 +2710,15 @@ public:
     require(F.hasOwnership(), "Only valid when OSSA is enabled");
   }
 
-  void checkMarkDependencInst(MarkDependenceInst *MDI) {
+  void checkMarkDependenceInst(MarkDependenceInst *MDI) {
     require(isa<SILUndef>(MDI->getValue()) || MDI->getValue() != MDI->getBase(),
             "mark_dependence operands must be distinct");
     if (MDI->isNonEscaping()) {
       require(F.hasOwnership(), "mark_dependence [nonescaping] requires OSSA");
-      require(MDI->getOwnershipKind() == OwnershipKind::Owned,
-              "mark_dependence [nonescaping] must be an owned value");
+      require(MDI->getOwnershipKind() == OwnershipKind::Owned ||
+                  MDI->getOwnershipKind() == OwnershipKind::None,
+              "mark_dependence [nonescaping] must be owned or have no "
+              "ownership");
     }
   }
 

@@ -212,6 +212,34 @@ bb0(%0 : @owned $@noescape @once @callee_owned () -> ()):
 sil @borrow_called_exactly_once : $@convention(thin) (@guaranteed @noescape @once @callee_owned () -> ()) -> ()
 sil @consume_called_exactly_once : $@convention(thin) (@owned @noescape @once @callee_owned () -> ()) -> ()
 
+// CHECK-LABEL: Begin Error in function mark_dependence_on_itself
+// CHECK:       SIL verification failed: mark_dependence operands must be distinct
+// CHECK-LABEL: End Error in function mark_dependence_on_itself
+sil [ossa] @mark_dependence_on_itself : $@convention(thin) (@owned C) -> @owned C {
+bb0(%0 : @owned $C):
+  %1 = mark_dependence %0 : $C on %0 : $C
+  return %1 : $C
+}
+
+// CHECK-LABEL: Begin Error in function nonescaping_mark_dependence_without_ossa
+// CHECK:       SIL verification failed: mark_dependence [nonescaping] requires OSSA
+// CHECK-LABEL: End Error in function nonescaping_mark_dependence_without_ossa
+sil @nonescaping_mark_dependence_without_ossa : $@convention(thin) (@owned C, @guaranteed C) -> @owned C {
+bb0(%0 : $C, %1 : $C):
+  %2 = mark_dependence [nonescaping] %0 : $C on %1 : $C
+  return %2 : $C
+}
+
+// CHECK-LABEL: Begin Error in function nonescaping_mark_dependence_guaranteed
+// CHECK:       SIL verification failed: mark_dependence [nonescaping] must be owned or have no ownership
+// CHECK-LABEL: End Error in function nonescaping_mark_dependence_guaranteed
+sil [ossa] @nonescaping_mark_dependence_guaranteed : $@convention(thin) (@guaranteed C, @guaranteed C) -> () {
+bb0(%0 : @guaranteed $C, %1 : @guaranteed $C):
+  %2 = mark_dependence [nonescaping] %0 : $C on %1 : $C
+  %3 = tuple ()
+  return %3 : $()
+}
+
 // CHECK-LABEL: Begin Error in function private_without_body
 // CHECK: SIL verification failed: internal/private function must have a body
 // CHECK: End Error in function private_without_body
