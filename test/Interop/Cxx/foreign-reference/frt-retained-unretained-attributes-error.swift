@@ -44,6 +44,12 @@ let _ = DefaultOwnershipInheritance.createDerivedType2()
 let _ = DefaultOwnershipInheritance.createBaseTypeNonDefault() // expected-warning {{cannot infer ownership of foreign reference value returned by 'createBaseTypeNonDefault()'}}
 let _ = DefaultOwnershipInheritance.createDerivedTypeNonDefault() // expected-warning {{cannot infer ownership of foreign reference value returned by 'createDerivedTypeNonDefault()'}}
 let _ = DefaultOwnershipInheritance.createDerivedTypeNonDefaultUnretained()
+let _ = DefaultRetainedOwnership.returnRefTyDefRetained()
+let _ = DefaultRetainedOwnership.returnRefTyDefRetainedAnnotatedUnretained()
+let _ = DefaultRetainedOwnership.returnRetainedBase()
+let _ = DefaultRetainedOwnership.returnRetainedDerived()
+let _ = DefaultRetainedOwnership.returnRetainedOverUnretained()
+let _ = ConflictingDefaultOwnership.returnRetainedAndUnretained()
 let  _ = SourceLocationCaching.FactoryA.make() // expected-warning {{cannot infer ownership of foreign reference value returned by 'make()'}}
 let  _ = SourceLocationCaching.FactoryB.make() // expected-warning {{cannot infer ownership of foreign reference value returned by 'make()'}}
 

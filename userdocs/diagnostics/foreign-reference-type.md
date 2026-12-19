@@ -46,3 +46,17 @@ Objective-C and Objective-C++ methods can be similarly annotated:
 // Returns an unretained (+0) object
 - (MyFRT *)getExistingObject SWIFT_RETURNS_UNRETAINED;
 ```
+
+If most functions returning a given FRT use the same convention, you can instead
+set a default on the type itself.
+A function-level annotation takes precedence over the type's default.
+
+```cpp
+// Functions returning MyRetainedFRT* are assumed to return +1 unless annotated otherwise
+struct SWIFT_SHARED_REFERENCE(retain, release)
+    SWIFT_RETURNED_AS_RETAINED_BY_DEFAULT MyRetainedFRT {};
+
+// Functions returning MyUnretainedFRT* are assumed to return +0 unless annotated otherwise
+struct SWIFT_SHARED_REFERENCE(retain, release)
+    SWIFT_RETURNED_AS_UNRETAINED_BY_DEFAULT MyUnretainedFRT {};
+```
