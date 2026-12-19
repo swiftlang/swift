@@ -1,7 +1,8 @@
 // RUN: %target-sil-opt -sil-print-types -sil-moved-async-var-dbginfo-propagator -enable-sil-verify-all %s 2>&1 | %FileCheck %s
 
 // Test that when the MovedAsyncVarDbgInfoPropagator creates undef debug_values
-// from an alloc_box at a merge point, the undef uses the variable's type
+// from an alloc_box at a funclet edge after a merge point, the undef uses the
+// variable's type
 // ($Builtin.Int64) rather than the box type (${ var Builtin.Int64 }).
 
 // The verifier would otherwise catch a mismatched variable type.
@@ -30,10 +31,11 @@ sil_scope 2 { parent @test_alloc_box_undef_addr_only : $@convention(thin) @async
 // CHECK:   hop_to_executor
 // CHECK-NEXT: debug_value [moveable_value_debuginfo] [[BOX]] : ${ var Builtin.Int64 }
 //
-// At the merge, bb2 (alloc_box) is the first predecessor. The alloc_box and
-// debug_value disagree, so the pass creates an undef from the alloc_box.
+// At the funclet edge after the merge, the alloc_box and the debug_value disagree, so the pass
+// creates an undef from the alloc_box.
 // The type must be $Builtin.Int64, NOT ${ var Builtin.Int64 }.
 // CHECK: [[MERGE:bb[0-9]+]]:
+// CHECK-NEXT: hop_to_executor
 // CHECK-NEXT: debug_value [moveable_value_debuginfo] undef : $Builtin.Int64
 // CHECK: } // end sil function 'test_alloc_box_undef'
 sil @test_alloc_box_undef : $@convention(thin) @async (Builtin.Int64) -> () {
@@ -58,6 +60,7 @@ bb2:
   br bb3, scope 1
 
 bb3:
+  hop_to_executor %ex : $Optional<Builtin.Executor>, scope 1
   strong_release %1 : ${ var Builtin.Int64 }, scope 1
   %r = tuple (), scope 1
   return %r : $(), scope 1
@@ -83,6 +86,7 @@ bb3:
 // CHECK-NEXT: debug_value [moveable_value_debuginfo] [[BOX]] : ${ var Any }, var, name "k", type $Any
 //
 // CHECK: [[MERGE:bb[0-9]+]]:
+// CHECK-NEXT: hop_to_executor
 // CHECK-NEXT: debug_value [moveable_value_debuginfo] undef : $*Any, var, name "k", expr op_deref
 // CHECK: } // end sil function 'test_alloc_box_undef_addr_only'
 sil @test_alloc_box_undef_addr_only : $@convention(thin) @async (@in Any) -> () {
@@ -107,6 +111,7 @@ bb2:
   br bb3, scope 2
 
 bb3:
+  hop_to_executor %ex : $Optional<Builtin.Executor>, scope 2
   strong_release %1 : ${ var Any }, scope 2
   %r = tuple (), scope 2
   return %r : $(), scope 2

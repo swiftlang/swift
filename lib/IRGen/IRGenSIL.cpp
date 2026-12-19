@@ -826,32 +826,8 @@ public:
       llvm::Value *Var = Variable.first;
       DominancePoint VarDominancePoint = Variable.second;
       if (getActiveDominancePoint() == VarDominancePoint ||
-          isActiveDominancePointDominatedBy(VarDominancePoint)) {
-        bool ExtendedLifetime = emitLifetimeExtendingUse(Var);
-        if (!ExtendedLifetime)
-          continue;
-
-        // Propagate dbg.values for Var into the current basic block. Note
-        // that this shouldn't be necessary. LiveDebugValues should be doing
-        // this but can't in general because it currently only tracks register
-        // locations.
-        llvm::BasicBlock *BB =
-            isa<llvm::Instruction>(Var)
-                ? cast<llvm::Instruction>(Var)->getParent()
-                : &cast<llvm::Argument>(Var)->getParent()->getEntryBlock();
-        llvm::BasicBlock *CurBB = Builder.GetInsertBlock();
-        if (BB == CurBB)
-          // The current basic block must be a successor of the dbg.value().
-          continue;
-
-        llvm::SmallVector<llvm::DbgVariableRecord *, 4> DbgValues;
-        llvm::findDbgValues(Var, DbgValues);
-        for (auto *DVR : DbgValues)
-          if (DVR->getParent() == BB)
-            IGM.DebugInfo->getBuilder().insertDbgValue(
-                DVR->getValue(), DVR->getVariable(), DVR->getExpression(),
-                DVR->getDebugLoc(), CurBB->getFirstInsertionPt());
-      }
+          isActiveDominancePointDominatedBy(VarDominancePoint))
+        emitLifetimeExtendingUse(Var);
     }
   }
 

@@ -34,7 +34,6 @@ target_sources(swiftSILOptimizer PRIVATE
   MoveOnlyTempAllocationFromLetTester.cpp
   MoveOnlyTypeUtils.cpp
   MoveOnlyUtils.cpp
-  MovedAsyncVarDebugInfoPropagator.cpp
   NestedSemanticFunctionCheck.cpp
   OptimizeHopToExecutor.cpp
   PerformanceDiagnostics.cpp

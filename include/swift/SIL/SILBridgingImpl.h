@@ -831,6 +831,17 @@ BridgedLocation BridgedLocation::getPrologueLocation() const {
   loc.markAsPrologue();
   return swift::SILDebugLocation(loc, getLoc().getScope());
 }
+BridgedLocation BridgedLocation::getRegularLocation() const {
+  swift::SILLocation l = getLoc().getLocation();
+  switch (l.getKind()) {
+    case swift::SILLocation::ReturnKind:
+    case swift::SILLocation::ImplicitReturnKind:
+    case swift::SILLocation::ArtificialUnreachableKind:
+      return swift::SILDebugLocation(swift::RegularLocation(l), getLoc().getScope());
+    default:
+      return *this;
+  }
+}
 BridgedLocation BridgedLocation::withScopeOf(BridgedLocation other) const {
   return swift::SILDebugLocation(getLoc().getLocation(), other.getLoc().getScope());
 }
@@ -1916,8 +1927,20 @@ bool BridgedInstruction::AllocStackInst_usesMoveableValueDebugInfo() const {
   return getAs<swift::AllocStackInst>()->usesMoveableValueDebugInfo();
 }
 
+void BridgedInstruction::AllocStackInst_invalidateVarInfo() const {
+  getAs<swift::AllocStackInst>()->invalidateVarInfo();
+}
+
 bool BridgedInstruction::AllocStackInst_isLexical() const {
   return getAs<swift::AllocStackInst>()->isLexical();
+}
+
+bool BridgedInstruction::AllocBoxInst_usesMoveableValueDebugInfo() const {
+  return getAs<swift::AllocBoxInst>()->usesMoveableValueDebugInfo();
+}
+
+void BridgedInstruction::AllocBoxInst_invalidateVarInfo() const {
+  getAs<swift::AllocBoxInst>()->invalidateVarInfo();
 }
 
 bool BridgedInstruction::AllocBoxInst_hasDynamicLifetime() const {
@@ -2526,6 +2549,12 @@ BridgedSILDebugVariable BridgedInstruction::DebugValue_getVarInfo() const {
 BridgedType BridgedInstruction::DebugValue_getVarType() const {
   return getAs<swift::DebugValueInst>()->getVarType();
 }
+bool BridgedInstruction::DebugValue_usesMoveableValueDebugInfo() const {
+  return getAs<swift::DebugValueInst>()->usesMoveableValueDebugInfo();
+}
+void BridgedInstruction::DebugValue_setUsesMoveableValueDebugInfo() const {
+  getAs<swift::DebugValueInst>()->setUsesMoveableValueDebugInfo();
+}
 
 OptionalBridgedBasicBlock BridgedInstruction::DebugValue_getDebugReconstructionBlock() const {
   return {getAs<swift::DebugValueInst>()->getDebugReconstructionBlock()};
@@ -2958,15 +2987,7 @@ swift::SILBuilder BridgedBuilder::unbridged() const {
 }
 
 swift::SILLocation BridgedBuilder::regularLoc() const {
-  auto l = loc.getLoc().getLocation();
-  switch (l.getKind()) {
-    case swift::SILLocation::ReturnKind:
-    case swift::SILLocation::ImplicitReturnKind:
-    case swift::SILLocation::ArtificialUnreachableKind:
-      return swift::RegularLocation(l);
-    default:
-      return l;
-  }
+  return loc.getRegularLocation().getLoc().getLocation();
 }
 
 swift::SILLocation BridgedBuilder::returnLoc() const {

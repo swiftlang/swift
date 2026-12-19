@@ -107,6 +107,7 @@ private func registerSwiftPasses() {
   registerPass(lateOnoneSimplificationPass, { lateOnoneSimplificationPass.run($0) })
   registerPass(debugReconstructionBlockSimplificationPass, { debugReconstructionBlockSimplificationPass.run($0) })
   registerPass(cleanupDebugStepsPass, { cleanupDebugStepsPass.run($0) })
+  registerPass(movedAsyncVarDebugInfoPropagator, { movedAsyncVarDebugInfoPropagator.run($0) })
   registerPass(namedReturnValueOptimization, { namedReturnValueOptimization.run($0) })
   registerPass(stripObjectHeadersPass, { stripObjectHeadersPass.run($0) })
   registerPass(deadAccessScopeElimination, { deadAccessScopeElimination.run($0) })
