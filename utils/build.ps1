@@ -5077,6 +5077,7 @@ roots:
           _SwiftFoundation_SourceDIR        = "$SourceCache\swift-foundation";
           _SwiftFoundationICU_SourceDIR     = "$SourceCache\swift-foundation-icu";
           _SwiftCollections_SourceDIR       = "$SourceCache\swift-collections";
+          _SwiftSystem_SourceDIR            = "$SourceCache\swift-system";
           SwiftFoundation_MACRO             = "$(Get-ProjectBinaryCache $BuildPlatform BootstrapFoundationMacros)\bin";
         }
         $PlatformDefines = if ($Platform.OS -eq [OS]::Windows) {
