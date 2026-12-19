@@ -8,6 +8,10 @@
 // REQUIRES: optimized_stdlib
 // REQUIRES: OS=macosx
 
+// This test measures heap growth, which ASan invalidates by keeping freed memory in quarantine.
+// UNSUPPORTED: asan
+// UNSUPPORTED: executable_test_asan
+
 // Objects to which a weak reference is formed must not be stack promoted.
 //
 // Forming a weak reference allocates a side table for the object. The object
