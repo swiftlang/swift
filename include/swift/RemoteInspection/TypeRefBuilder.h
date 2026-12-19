@@ -1615,6 +1615,7 @@ private:
   // TypeRefBuilder struct, to isolate its template-ness from the rest of
   // TypeRefBuilder.
   unsigned PointerSize;
+  bool ObjCInterop = true;
   RefDemangler TypeRefDemangler;
   UnderlyingTypeReader OpaqueUnderlyingTypeReader;
 
@@ -1641,6 +1642,7 @@ public:
       : Flavor(flavor), TC(*this), EDF(externalDescriptorFinder),
         RDF(*this, externalCache),
         PointerSize(sizeof(typename Runtime::StoredPointer)),
+        ObjCInterop(Runtime::ObjCInterop),
         TypeRefDemangler([this, &reader](RemoteRef<char> string,
                                          bool useOpaqueTypeSymbolicReferences)
                              -> Demangle::Node * {
@@ -1778,6 +1780,8 @@ private:
   std::optional<uint64_t> multiPayloadEnumPointerMask;
 
 public:
+  bool targetHasObjCInterop() const { return ObjCInterop; }
+
   /// Retrieve the MPE pointer mask from the target
   // If it can't read it, it will make an educated guess
   // Note: This is a pointer-sized value stored in a uint64_t
