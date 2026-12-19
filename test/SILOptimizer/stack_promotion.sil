@@ -21,6 +21,10 @@ class YY {
 
 class C {}
 
+class WeakHolder {
+  @_hasStorage weak var w: C?
+}
+
 struct S {
   let c: C
 }
@@ -1367,4 +1371,72 @@ bb0(%0 : $@thick T.Type):
   destroy_value %1
   %3 = tuple ()
   return %3
+}
+
+// Forming a weak reference to an object gives it a side table, which a stack
+// object would leak. Don't promote.
+// CHECK-LABEL: sil [ossa] @weak_reference_to_object :
+// CHECK:         alloc_ref $XX
+// CHECK-NOT:     dealloc_stack_ref
+// CHECK-LABEL: } // end sil function 'weak_reference_to_object'
+sil [ossa] @weak_reference_to_object : $@convention(thin) () -> Int32 {
+bb0:
+  %0 = alloc_ref $XX
+  %1 = alloc_stack $@sil_weak Optional<XX>
+  %2 = begin_borrow %0
+  %3 = enum $Optional<XX>, #Optional.some!enumelt, %2
+  store_weak %3 to [init] %1
+  %5 = ref_element_addr %2, #XX.x
+  %6 = load [trivial] %5
+  end_borrow %2
+  destroy_addr %1
+  dealloc_stack %1
+  destroy_value %0
+  return %6
+}
+
+sil [ossa] @form_weak_reference : $@convention(thin) (@guaranteed XX) -> () {
+bb0(%0 : @guaranteed $XX):
+  %1 = alloc_stack $@sil_weak Optional<XX>
+  %2 = enum $Optional<XX>, #Optional.some!enumelt, %0
+  store_weak %2 to [init] %1
+  destroy_addr %1
+  dealloc_stack %1
+  %r = tuple ()
+  return %r
+}
+
+// The weak reference is formed in a callee, which doesn't let the object
+// escape otherwise.
+// CHECK-LABEL: sil [ossa] @weak_reference_in_callee :
+// CHECK:         alloc_ref $XX
+// CHECK-NOT:     dealloc_stack_ref
+// CHECK-LABEL: } // end sil function 'weak_reference_in_callee'
+sil [ossa] @weak_reference_in_callee : $@convention(thin) () -> () {
+bb0:
+  %0 = alloc_ref $XX
+  %1 = function_ref @form_weak_reference : $@convention(thin) (@guaranteed XX) -> ()
+  %2 = apply %1(%0) : $@convention(thin) (@guaranteed XX) -> ()
+  destroy_value %0
+  %r = tuple ()
+  return %r
+}
+
+// Storing to a weak field of the object doesn't form a weak reference to the
+// object itself.
+// CHECK-LABEL: sil [ossa] @weak_field_of_object :
+// CHECK:         alloc_ref [stack] $WeakHolder
+// CHECK:         dealloc_stack_ref
+// CHECK-LABEL: } // end sil function 'weak_field_of_object'
+sil [ossa] @weak_field_of_object : $@convention(thin) (@guaranteed C) -> () {
+bb0(%0 : @guaranteed $C):
+  %1 = alloc_ref $WeakHolder
+  %2 = begin_borrow %1
+  %3 = ref_element_addr %2, #WeakHolder.w
+  %4 = enum $Optional<C>, #Optional.some!enumelt, %0
+  store_weak %4 to [init] %3
+  end_borrow %2
+  destroy_value %1
+  %r = tuple ()
+  return %r
 }
