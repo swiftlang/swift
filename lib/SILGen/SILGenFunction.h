@@ -2194,7 +2194,6 @@ public:
       PreparedArguments &&optionalSubscripts,
       SILType addressType, bool isOnSelfParameter);
 
-  bool canUnwindAccessorDeclRef(SILDeclRef accessorRef);
   CleanupHandle emitCoroutineAccessor(SILLocation loc, SILDeclRef accessor,
                                       SubstitutionMap substitutions,
                                       ArgumentSource &&optionalSelfValue,
@@ -2404,9 +2403,16 @@ public:
 
   void emitYield(SILLocation loc, MutableArrayRef<ArgumentSource> yieldValues,
                  ArrayRef<AbstractionPattern> origTypes,
-                 JumpDest unwindDest);
+                 JumpDest unwindDest, bool isSynthesized);
   void emitRawYield(SILLocation loc, ArrayRef<ManagedValue> yieldArgs,
-                    JumpDest unwindDest, bool isUniqueYield);
+                    JumpDest unwindDest, bool isUniqueYield,
+                    bool unwindResumes = false,
+                    ForUnwind_t unwindCleanups = NotForUnwind);
+
+  /// Whether a `yield` statement written in the function being emitted
+  /// continues with the code after it even when the caller aborts the
+  /// coroutine.
+  bool yieldStmtIgnoresUnwind();
 
   RValue emitAnyHashableErasure(SILLocation loc,
                                 ManagedValue value,

@@ -230,10 +230,10 @@ public var irm: Int {
 // CHECK-SAME:               )
 // CHECK:               [[RESUMED:%[^,]+]] = call { ptr, i1 } (...) @llvm.coro.suspend.retcon.sl_p0i1s([[INT]] [[S_FIELD__I]])
 // CHECK:               [[IS_UNWIND:%[^,]+]] = extractvalue { ptr, i1 } [[RESUMED]], 1
+// The body runs to completion even when aborted, so both edges of the yield
+// continue with the same code.
 // CHECK:               br i1 [[IS_UNWIND]], label %[[UNWIND:[^,]+]], label %[[NORMAL:[^,]+]]
-// CHECK:             [[NORMAL]]:
-// CHECK:               br label %coro.end
-// CHECK:             [[UNWIND]]:
+// CHECK:             [[CONTINUE:[0-9]+]]:
 // CHECK:               br label %coro.end
 // CHECK:             coro.end:
 // CHECK:               call void @llvm.coro.end(
@@ -242,6 +242,10 @@ public var irm: Int {
 // CHECK-SAME:              token none
 // CHECK-SAME:          )
 // CHECK:               unreachable
+// CHECK:             [[UNWIND]]:
+// CHECK:               br label %[[CONTINUE]]
+// CHECK:             [[NORMAL]]:
+// CHECK:               br label %[[CONTINUE]]
 // CHECK:           }
   yielding borrow {
     yield _i
@@ -275,13 +279,15 @@ public var irm: Int {
 // CHECK-SAME:          )
 // CHECK:               [[IS_UNWIND:%[^,]+]] = extractvalue { ptr, i1 } [[RESUMED]], 1
 // CHECK:               br i1 [[IS_UNWIND]], label %[[UNWIND:[^,]+]], label %[[NORMAL:[^,]+]]
-// CHECK:             [[NORMAL]]:
-// CHECK:               br label %coro.end
-// CHECK:             [[UNWIND]]:
+// CHECK:             [[CONTINUE:[0-9]+]]:
 // CHECK:               br label %coro.end
 // CHECK:             coro.end:
 // CHECK:               call void @llvm.coro.end(ptr [[HANDLE]], i1 false, token none)
 // CHECK:               unreachable
+// CHECK:             [[UNWIND]]:
+// CHECK:               br label %[[CONTINUE]]
+// CHECK:             [[NORMAL]]:
+// CHECK:               br label %[[CONTINUE]]
 // CHECK:           }
   yielding mutate {
     yield &_i

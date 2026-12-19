@@ -1020,7 +1020,8 @@ void StmtEmitter::visitYieldStmt(YieldStmt *S) {
 
   FullExpr fullExpr(SGF.Cleanups, CleanupLocation(S));
 
-  SGF.emitYield(S, sources, origTypes, SGF.CoroutineUnwindDest);
+  SGF.emitYield(S, sources, origTypes, SGF.CoroutineUnwindDest,
+                /*isSynthesized*/ S->isImplicit());
 }
 
 void StmtEmitter::visitThenStmt(ThenStmt *S) {
