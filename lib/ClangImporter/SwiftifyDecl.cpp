@@ -2212,6 +2212,14 @@ std::string SafeFFImplMacro::expandAttached(ASTContext &ctx,
     return cannotLower(safeDecl);
   }
 
+  // The peer refers to every parameter by name.
+  if (llvm::any_of(*targetParams, [](const ParamDecl *param) {
+        return param->getName().empty();
+      })) {
+    DLOG("Unnamed parameter\n");
+    return cannotLower(safeDecl);
+  }
+
   llvm::SmallVector<SafeFFImplParamInfo, 16> infos;
   if (!deriveParamInfo(Impl, importedAFD, clangFD, infos))
     return cannotLower(safeDecl);
