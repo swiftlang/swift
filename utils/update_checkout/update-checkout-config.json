@@ -193,7 +193,7 @@
                 "swift-docc-render-artifact": "main",
                 "swift-docc-symbolkit": "main",
                 "swift-markdown": "main",
-                "swift-nio": "2.92.2",
+                "swift-nio": "2.106.1",
                 "swift-experimental-string-processing": "main",
                 "swift-sdk-generator": "main",
                 "wasi-libc": "wasi-sdk-34",
