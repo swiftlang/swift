@@ -606,6 +606,54 @@ void Decl::attachInternalMacro(MacroDecl *macro, MacroRole role) {
   getModuleContext()->recordMacroIntroducedNames(this, customAttr, macro, role);
 }
 
+bool Decl::isAttachedMacroRoleApplicable(MacroRole role) const {
+  switch (role) {
+#define FREESTANDING_MACRO_ROLE(Name, Description) case MacroRole::Name:
+#define ATTACHED_MACRO_ROLE(Name, Description, MangledChar)
+#include "swift/Basic/MacroRoles.def"
+    llvm_unreachable("Invalid macro role for attached macro");
+
+  case MacroRole::Accessor:
+    // Only var decls and subscripts have accessors.
+    return isa<AbstractStorageDecl>(this) && !isa<ParamDecl>(this);
+
+  case MacroRole::MemberAttribute:
+  case MacroRole::Member:
+    // Nominal types and extensions can have members.
+    return isa<NominalTypeDecl>(this) || isa<ExtensionDecl>(this);
+
+  case MacroRole::Peer:
+    // Peer macros are allowed on everything except parameters.
+    return !isa<ParamDecl>(this);
+
+  case MacroRole::Conformance:
+  case MacroRole::Extension:
+    // Only primary declarations of nominal types
+    return isa<NominalTypeDecl>(this);
+
+  case MacroRole::Preamble:
+    // FIXME: Preamble macros are not expanded on variables, only functions.
+  case MacroRole::Body:
+    // Only function declarations or computed variables with an implicit getter
+    // (no explicit getter, no setter).
+    if (isa<AbstractFunctionDecl>(this))
+      return true;
+
+    if (auto *var = dyn_cast<VarDecl>(this)) {
+      if (!var->hasStorage() && !var->isSettable(/*useDC=*/nullptr)) {
+        // Disallow body macros on vars with an explicit getter — the macro
+        // should be attached directly to the getter accessor instead.
+        auto *getter = var->getParsedAccessor(AccessorKind::Get);
+        return !getter || getter->isImplicitGetter();
+      }
+    }
+
+    return false;
+  }
+
+  llvm_unreachable("Unhandled macro role");
+}
+
 unsigned Decl::getAttachedMacroDiscriminator(DeclBaseName macroName,
                                              MacroRole role,
                                              const CustomAttr *attr) const {
@@ -632,11 +680,8 @@ unsigned Decl::getAttachedMacroDiscriminator(DeclBaseName macroName,
     if (role == MacroRole::Body) {
       if (auto *accessor = dyn_cast<AccessorDecl>(this)) {
         if (auto *var = dyn_cast<VarDecl>(accessor->getStorage())) {
-          if (!var->hasStorage() && !var->isSettable(/*useDC=*/nullptr)) {
-            auto *getter = var->getParsedAccessor(AccessorKind::Get);
-            if (!getter || getter->isImplicitGetter()) {
-              return var->getAttachedMacroDiscriminator(macroName, role, attr);
-            }
+          if (var->isAttachedMacroRoleApplicable(role)) {
+            return var->getAttachedMacroDiscriminator(macroName, role, attr);
           }
         }
       }

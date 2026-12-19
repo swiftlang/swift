@@ -45,11 +45,13 @@ func test () async {
   let _: Int = TL.$number.get()
 }
 
-@TaskLocal // expected-error{{'accessor' macro cannot be attached to global function ('test')}}
+@TaskLocal // expected-error{{'@TaskLocal' can only be applied to properties}}
 func test() {}
 
 class X {
-  @TaskLocal // expected-error{{'accessor' macro cannot be attached to static method ('test')}}
+  @TaskLocal // expected-error{{'@TaskLocal' can only be applied to properties}}
   static func test() {
   }
 }
+
+@TaskLocal struct NotAProperty {} // expected-error{{'@TaskLocal' can only be applied to properties}}
