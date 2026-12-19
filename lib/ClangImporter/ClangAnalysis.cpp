@@ -383,6 +383,8 @@ class ForeignReferenceTypeChecker {
   /// Whether \p base is non-null and has an offset of zero from \c checkedDecl.
   bool isPresentAndAtOffsetZero(const clang::CXXRecordDecl *base) const {
     ASSERT(checkedDecl);
+    if (checkedDecl->isInvalidDecl())
+      return false;
     if (base == nullptr)
       return false;
     auto &clangCtx = checkedDecl->getASTContext();
