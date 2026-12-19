@@ -356,16 +356,10 @@ ValueOwnershipKind::ValueOwnershipKind(const SILFunction &F, SILType Type,
   switch (Convention) {
   case SILArgumentConvention::Indirect_In_CXX:
   case SILArgumentConvention::Indirect_In_Guaranteed:
-    value = moduleConventions.isTypeIndirectForIndirectParamConvention(
-                Type.getASTType())
-                ? OwnershipKind::None
-                : OwnershipKind::Guaranteed;
+    value = Type.isAddress() ? OwnershipKind::None : OwnershipKind::Guaranteed;
     break;
   case SILArgumentConvention::Indirect_In:
-    value = moduleConventions.isTypeIndirectForIndirectParamConvention(
-                Type.getASTType())
-                ? OwnershipKind::None
-                : OwnershipKind::Owned;
+    value = Type.isAddress() ? OwnershipKind::None : OwnershipKind::Owned;
     break;
   case SILArgumentConvention::Indirect_Inout:
   case SILArgumentConvention::Indirect_InoutAliasable:

@@ -64,3 +64,19 @@ func passPackThrows<each T>(_ f: @escaping () throws -> (repeat each T)) throws 
 // CHECK:         dealloc_stack [[SLOT]]
 // CHECK:         throw [[ERR]]
 // CHECK-LABEL: } // end sil function '$sxxQp_QSis5Error_pIgkzo_xxQp_tsAA_pIegrzo_RvzlTR'
+
+// A reabstraction thunk from a direct opaque tuple result to a pack result
+// stores the tuple before moving its elements into the pack.
+
+struct Holder<U> { var f: () -> U }
+
+func unwrapPack<each T>(_ h: Holder<(repeat each T)>) -> () -> (repeat each T) { h.f }
+
+// CHECK-LABEL: sil shared [transparent] [serialized] [reabstraction_thunk] [ossa] [opaque] @$sxxQp_tIegr_xxQp_QSiIegk_RvzlTR :
+// CHECK:       bb0({{%.*}} : $*Pack{repeat each T}, [[FN:%.*]] : @guaranteed $@callee_guaranteed () -> @out (repeat each T)):
+// CHECK:         [[SLOT:%.*]] = alloc_stack $(repeat each T)
+// CHECK:         [[RESULT:%.*]] = apply [[FN]]()
+// CHECK-NEXT:    store [[RESULT]] to [init] [[SLOT]]
+// CHECK:         [[ELT:%.*]] = tuple_pack_element_addr {{%.*}} of [[SLOT]]
+// CHECK:         load [take] [[ELT]]
+// CHECK-LABEL: } // end sil function '$sxxQp_tIegr_xxQp_QSiIegk_RvzlTR'
