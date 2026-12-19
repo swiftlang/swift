@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.24)
+cmake_minimum_required(VERSION 3.29)
 
 
 #  set_property(GLOBAL PROPERTY GLOBAL_DEPENDS_DEBUG_MODE 1)
@@ -52,12 +52,7 @@ set(SWIFT_ASM_EXT S)
 set(SWIFT_ASM_AVAILABLE YES)
 if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64")
-    if(CMAKE_VERSION VERSION_LESS "3.26")
-      message(WARNING "We can't build assembly language for ARM64 until CMake 3.26")
-      set(SWIFT_ASM_AVAILABLE NO)
-    else()
-      set(SWIFT_ASM_DIALECT ASM_MARMASM)
-    endif()
+    set(SWIFT_ASM_DIALECT ASM_MARMASM)
   else()
     set(SWIFT_ASM_DIALECT ASM_MASM)
   endif()
@@ -1684,6 +1679,10 @@ endif()
 if(SWIFT_ENABLE_DISPATCH)
   include(Libdispatch)
 endif()
+
+# Keep C/C++ linker flags away from swiftc. Do this after Libdispatch, which
+# forwards CMAKE_SHARED_LINKER_FLAGS to its external project.
+swift_restrict_linker_flags_to_non_swift_targets()
 
 # Add all of the subdirectories, where we actually do work.
 add_subdirectory(include)

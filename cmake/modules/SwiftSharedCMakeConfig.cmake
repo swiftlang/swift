@@ -417,3 +417,39 @@ macro(swift_common_sanitizer_config)
 
   endif()
 endmacro()
+
+# With CMP0157 NEW, CMake passes CMAKE_{SHARED,MODULE}_LINKER_FLAGS (and their
+# per-configuration variants) to swiftc when Swift is the link language of a
+# library. These hold flags for the C/C++ compiler driver, e.g. -fuse-ld=lld or
+# -Wl,--gdb-index added by HandleLLVMOptions, which swiftc doesn't accept. With
+# CMP0157 OLD they were never passed to swiftc. Preserve that behavior by moving
+# them to directory link options which don't apply when linking with Swift.
+#
+# Only targets created after calling this in the current directory or its
+# subdirectories are affected.
+function(swift_restrict_linker_flags_to_non_swift_targets)
+  if(CMAKE_CONFIGURATION_TYPES)
+    set(configs ${CMAKE_CONFIGURATION_TYPES})
+  else()
+    set(configs ${CMAKE_BUILD_TYPE})
+  endif()
+
+  foreach(kind SHARED MODULE)
+    set(condition "$<STREQUAL:$<TARGET_PROPERTY:TYPE>,${kind}_LIBRARY>,$<NOT:$<LINK_LANGUAGE:Swift>>")
+
+    string(STRIP "${CMAKE_${kind}_LINKER_FLAGS}" flags)
+    if(flags)
+      add_link_options("$<$<AND:${condition}>:SHELL:${flags}>")
+    endif()
+    set(CMAKE_${kind}_LINKER_FLAGS "" PARENT_SCOPE)
+
+    foreach(config ${configs})
+      string(TOUPPER "${config}" config_upper)
+      string(STRIP "${CMAKE_${kind}_LINKER_FLAGS_${config_upper}}" flags)
+      if(flags)
+        add_link_options("$<$<AND:$<CONFIG:${config}>,${condition}>:SHELL:${flags}>")
+      endif()
+      set(CMAKE_${kind}_LINKER_FLAGS_${config_upper} "" PARENT_SCOPE)
+    endforeach()
+  endforeach()
+endfunction()
