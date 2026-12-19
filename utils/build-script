@@ -953,7 +953,8 @@ def main_normal():
 
     cmake = CMake(args=args, toolchain=toolchain)
     toolchain.cmake = cmake.get_cmake_path(source_root=SWIFT_SOURCE_ROOT,
-                                           build_root=SWIFT_BUILD_ROOT)
+                                           build_root=SWIFT_BUILD_ROOT,
+                                           dry_run=args.dry_run)
     args.cmake = toolchain.cmake
 
     # Create the build script invocation.

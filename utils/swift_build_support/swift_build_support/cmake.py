@@ -294,7 +294,7 @@ class CMake(object):
 
     # Get the path to CMake to use for the build, this builds CMake if a new enough
     # version is not available.
-    def get_cmake_path(self, source_root, build_root):
+    def get_cmake_path(self, source_root, build_root, dry_run):
         cmake_source_dir = os.path.join(source_root, 'cmake')
         if not os.path.isdir(cmake_source_dir):
             return self.toolchain.cmake
@@ -319,6 +319,9 @@ class CMake(object):
             if cmake_installed_version >= cmake_required_version:
                 return self.toolchain.cmake
 
-        # The pre-installed CMake isn't new enough. Build one from our sources
-        # and return the path to that.
-        return self.build_cmake(source_root, build_root)
+        if dry_run:
+            return cmake_built_path
+        else:
+            # The pre-installed CMake isn't new enough. Build one from our sources
+            # and return the path to that.
+            return self.build_cmake(source_root, build_root)
