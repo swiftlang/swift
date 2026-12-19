@@ -527,37 +527,18 @@ GenericTypeOrExtensionScope::getLookupLimitForDecl() const {
 
 NullablePtr<const ASTScopeImpl>
 NominalTypeScope::getLookupLimitForDecl() const {
-  // If a protocol is (invalidly) nested in a generic context,
-  // do not look in to those outer generic contexts,
-  // as types found there may contain implicitly inferred generic parameters.
-  if (isa<ProtocolDecl>(decl) && decl->getDeclContext()->isGenericContext())
+  if (decl->isUnsupportedNestedProtocol() ||
+      decl->isUnsupportedNestedNominal())
     return getLookupParent();
 
   // Otherwise, nominals can be nested inside anything but a ProtocolDecl.
-  return ancestorWithDeclSatisfying(
-      [&](const Decl *const d) -> bool {
-        if (auto *dc = dyn_cast<DeclContext>(d))
-          return dc->getSelfProtocolDecl();
-        return false;
-      });
+  return nullptr;
 }
 
 NullablePtr<const ASTScopeImpl> ExtensionScope::getLookupLimitForDecl() const {
   // Extensions can only be legally nested in a SourceFile,
   // so any other kind of Decl is illegal
   return parentIfNotChildOfTopScope();
-}
-
-NullablePtr<const ASTScopeImpl> ASTScopeImpl::ancestorWithDeclSatisfying(
-    function_ref<bool(const Decl *)> predicate) const {
-  for (NullablePtr<const ASTScopeImpl> s = getParent(); s;
-       s = s.get()->getParent()) {
-    if (Decl *d = s.get()->getDeclIfAny().getPtrOrNull()) {
-      if (predicate(d))
-        return s;
-    }
-  }
-  return nullptr;
 }
 
 #pragma mark isLabeledStmtLookupTerminator implementations

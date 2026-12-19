@@ -105,9 +105,12 @@ class SubVariadic : SuperVariadic { }
 
 func testClassInGenericFunc<T>(t: T) {
   class A { init(t: T) {} } // expected-error {{type 'A' cannot be nested in generic function 'testClassInGenericFunc(t:)'}}
+  // expected-error@-1 {{cannot find type 'T' in scope}}
   class B : A {} // expected-error {{type 'B' cannot be nested in generic function 'testClassInGenericFunc(t:)'}}
 
-  _ = B(t: t) // expected-error {{'B' cannot be constructed because it has no accessible initializers}}
+  _ = B(t: t)
+  // expected-error@-1 {{cannot convert value of type 'T' to expected argument type 'Float'}}
+  // expected-error@-2 {{incorrect argument label in call (have 't:', expected 'float:')}}
 }
 
 

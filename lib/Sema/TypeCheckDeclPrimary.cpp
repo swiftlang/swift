@@ -3383,7 +3383,7 @@ public:
 
       // We don't support protocols nested in generic contexts.
       // This includes protocols nested in other protocols.
-      if (isa<ProtocolDecl>(NTD) && DC->isGenericContext()) {
+      if (NTD->isUnsupportedNestedProtocol()) {
         if (auto *OuterPD = DC->getSelfProtocolDecl())
           NTD->diagnose(diag::unsupported_nested_protocol_in_protocol, NTD,
                         OuterPD);
@@ -3393,31 +3393,22 @@ public:
         NTD->setInvalid();
         return;
       }
-
-      // We don't support nested types in protocols.
-      if (auto proto = dyn_cast<ProtocolDecl>(parentDecl)) {
-        if (DC->getExtendedProtocolDecl()) {
-          NTD->diagnose(diag::unsupported_type_nested_in_protocol_extension, NTD,
-                        proto);
-        } else {
-          NTD->diagnose(diag::unsupported_type_nested_in_protocol, NTD, proto);
-        }
-        NTD->setInvalid();
-      }
     }
 
-    // We don't support nested types in generic functions yet.
-    if (NTD->isGenericContext()) {
-      if (DC->isLocalContext() && DC->isGenericContext()) {
-        // A local generic context is a generic function.
-        if (auto AFD = dyn_cast<AbstractFunctionDecl>(DC)) {
-          NTD->diagnose(diag::unsupported_type_nested_in_generic_function, NTD,
-                        AFD);
-        } else {
-          NTD->diagnose(diag::unsupported_type_nested_in_generic_closure, NTD);
-        }
-        NTD->setInvalid();
+    // We don't support nested types in protocols or generic functions.
+    if (NTD->isUnsupportedNestedNominal()) {
+      if (auto *proto = DC->getExtendedProtocolDecl()) {
+        NTD->diagnose(diag::unsupported_type_nested_in_protocol_extension, NTD,
+                      proto);
+      } else if (auto *proto = dyn_cast<ProtocolDecl>(DC)) {
+        NTD->diagnose(diag::unsupported_type_nested_in_protocol, NTD, proto);
+      } else if (auto AFD = dyn_cast<AbstractFunctionDecl>(DC)) {
+        NTD->diagnose(diag::unsupported_type_nested_in_generic_function, NTD,
+                      AFD);
+      } else {
+        NTD->diagnose(diag::unsupported_type_nested_in_generic_closure, NTD);
       }
+      NTD->setInvalid();
     }
   }
 
