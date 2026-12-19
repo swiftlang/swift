@@ -1,0 +1,23 @@
+module PimplOwners {
+  header "pimpl-owners.h"
+  requires cplusplus
+  export *
+}
+
+module PimplPerson {
+  header "pimpl-person.h"
+  requires cplusplus
+  export *
+}
+
+module PimplSharedMember {
+  header "pimpl-shared-member.h"
+  requires cplusplus
+  export *
+}
+
+module PimplOwnerKinds {
+  header "pimpl-owner-kinds.h"
+  requires cplusplus
+  export *
+}

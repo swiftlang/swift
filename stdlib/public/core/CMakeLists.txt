@@ -137,6 +137,7 @@ split_embedded_sources(
   EMBEDDED OptionSet.swift
   EMBEDDED Optional.swift
   EMBEDDED OutputStream.swift
+  EMBEDDED Pimpl.swift
     NORMAL PlaygroundDisplay.swift
   EMBEDDED Pointer.swift
   EMBEDDED Policy.swift
