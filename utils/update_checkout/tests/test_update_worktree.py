@@ -83,6 +83,43 @@ class WorktreeTestCase(scheme_mock.SchemeMockTestCase):
             ]
         )
 
+    def test_worktree_updates_to_remote_tracking_tip(self):
+        repo_path = os.path.join(self.local_path, "repo1")
+        call_quietly(
+            ["git", "commit", "--allow-empty", "-m", "remote advance 1"],
+            cwd=repo_path,
+        )
+        call_quietly(
+            ["git", "commit", "--allow-empty", "-m", "remote advance 2"],
+            cwd=repo_path,
+        )
+        remote_tip = call_quietly(["git", "rev-parse", "HEAD"], cwd=repo_path).strip()
+        call_quietly(["git", "push", "origin", "main"], cwd=repo_path)
+        call_quietly(["git", "reset", "--hard", "HEAD~2"], cwd=repo_path)
+
+        output = self.call(
+            [
+                self.update_checkout_path,
+                "--config",
+                self.config_path,
+                "--source-root",
+                self.worktree_path,
+                "--scheme",
+                "main",
+            ]
+        )
+
+        worktree_repo_path = os.path.join(self.worktree_path, "repo1")
+        worktree_head = call_quietly(
+            ["git", "rev-parse", "HEAD"], cwd=worktree_repo_path
+        ).strip()
+        self.assertEqual(worktree_head, remote_tip)
+        self.assertIn(
+            "Warning: could not check out 'main' as a branch; "
+            "using a detached HEAD.",
+            output,
+        )
+
     def setUp(self):
         super(WorktreeTestCase, self).setUp()
         self.worktree_path = os.path.join(self.workspace, WORKTREE_NAME)
