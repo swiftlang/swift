@@ -526,9 +526,10 @@ public:
           return true;
       }
 
-      // If SIL opaque values are disabled, we always need a temporary to
-      // reconstitute an address-only tuple.
-      if (SGF.silConv.useLoweredAddresses())
+      // Reconstitute an indirect address-only tuple in a temporary: under
+      // opaque values, an element containing a pack arrives as an address.
+      if (SGF.silConv.isTypeIndirectForIndirectParamConvention(
+              substTL.getLoweredType().getASTType()))
         return true;
 
       // Otherwise, we don't need a temporary.
@@ -1251,8 +1252,12 @@ static void makeArgument(Type ty, ParamDecl *decl,
   }
 
   auto loweredTy = SGF.getLoweredTypeForFunctionArgument(ty);
-  // FIXME: Drop the pack case once packs are opaque values.
-  if (decl->isInOut() || loweredTy.is<SILPackType>())
+  auto fnConv = SGF.F.getConventions();
+  auto param = fnConv.getParamInfoForSILArg(SGF.F.begin()->getNumArguments());
+  // FIXME: Drop the pack case once packs are opaque values, and the indirect
+  // case once parameters containing packs are opaque values.
+  if (decl->isInOut() || loweredTy.is<SILPackType>() ||
+      fnConv.isSILIndirect(param))
     loweredTy = SILType::getPrimitiveAddressType(loweredTy.getASTType());
   auto arg = SGF.F.begin()->createFunctionArgument(loweredTy, decl);
   args.push_back(arg);

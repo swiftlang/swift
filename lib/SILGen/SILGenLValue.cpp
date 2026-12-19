@@ -2536,7 +2536,9 @@ public:
 static ManagedValue
 makeBaseConsumableMaterializedRValue(SILGenFunction &SGF,
                                      SILLocation loc, ManagedValue base) {
-  if (!SGF.useLoweredAddresses()
+  bool isIndirect = SGF.silConv.isTypeIndirectForIndirectParamConvention(
+      base.getType().getASTType());
+  if (!isIndirect
       && base.getType().isTrivial(SGF.F)
       && base.getType().isAddress()
       && !base.isLValue()) {
@@ -2550,7 +2552,7 @@ makeBaseConsumableMaterializedRValue(SILGenFunction &SGF,
 
   if (base.isLValue()
       || (isBorrowed && base.getType().isAddress())) {
-    if (SGF.useLoweredAddresses()) {
+    if (isIndirect) {
       auto tmp = SGF.emitTemporaryAllocation(loc, base.getType());
       SGF.B.createCopyAddr(loc, base.getValue(), tmp, IsNotTake,
                            IsInitialization);
@@ -2562,7 +2564,7 @@ makeBaseConsumableMaterializedRValue(SILGenFunction &SGF,
   }
 
   if (!base.getType().isAddress() || isBorrowed) {
-    if (SGF.useLoweredAddresses()) {
+    if (isIndirect) {
       auto tmp = SGF.emitTemporaryAllocation(loc, base.getType());
       if (isBorrowed)
         base.copyInto(SGF, loc, tmp);
@@ -2681,7 +2683,9 @@ namespace {
 
       auto setValue =
         std::move(value).getAsSingleValue(SGF, origType, loweredTy);
-      if (SGF.useLoweredAddresses() && !setValue.getType().isAddress()) {
+      if (SGF.silConv.isTypeIndirectForIndirectParamConvention(
+              setValue.getType().getASTType()) &&
+          !setValue.getType().isAddress()) {
         setValue = setValue.materialize(SGF, loc);
       }
 
@@ -4898,13 +4902,15 @@ LValue SILGenLValue::visitKeyPathApplicationExpr(KeyPathApplicationExpr *e,
                     ? SGFAccessKind::BorrowedAddressRead
                     : SGFAccessKind::ReadWrite);
   } else {
-    // Under opaque values, the object form is chosen because the
-    // intrinsic's base parameter is non-indirect.
+    // Under opaque values, the object form is chosen when the intrinsic's
+    // base parameter is non-indirect.
     // For all the other kinds, we want the emit the base as an address
     // r-value; we don't support key paths for storage with mutating read
     // operations.
-    subAccess = SGF.F.hasLoweredAddresses() ? SGFAccessKind::BorrowedAddressRead
-                                            : SGFAccessKind::BorrowedObjectRead;
+    auto baseTy = e->getBase()->getType()->getRValueType()->getCanonicalType();
+    subAccess = SGF.silConv.isTypeIndirectForIndirectParamConvention(baseTy)
+                    ? SGFAccessKind::BorrowedAddressRead
+                    : SGFAccessKind::BorrowedObjectRead;
   }
 
   // For now, just ignore any options we were given.
