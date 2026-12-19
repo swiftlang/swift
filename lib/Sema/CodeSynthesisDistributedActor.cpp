@@ -402,8 +402,8 @@ deriveBodyDistributed_thunk(AbstractFunctionDecl *thunk, void *context) {
 
   auto func = static_cast<FuncDecl *>(context);
   auto funcDC = func->getDeclContext();
-  assert(funcDC->getSelfNominalTypeDecl() &&
-         funcDC->getSelfNominalTypeDecl()->isDistributedActor() &&
+  ASSERT(funcDC->isTypeContext() &&
+         funcDC->getSelfTypeInContext()->isDistributedActor() &&
          "Distributed function must be part of distributed actor");
 
   auto *selfNominal = funcDC->getSelfNominalTypeDecl();
@@ -1115,8 +1115,8 @@ deriveBodyDistributed_resolvableProxyAdapterThunk(AbstractFunctionDecl *thunk,
 
   auto func = static_cast<FuncDecl *>(context);
   auto funcDC = func->getDeclContext();
-  assert(funcDC->getSelfNominalTypeDecl() &&
-         funcDC->getSelfNominalTypeDecl()->isDistributedActor() &&
+  ASSERT(funcDC->isTypeContext() &&
+         funcDC->getSelfTypeInContext()->isDistributedActor() &&
          "Distributed function must be part of distributed actor");
 
   auto selfDecl = thunk->getImplicitSelfDecl();

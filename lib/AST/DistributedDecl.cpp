@@ -153,13 +153,26 @@ Type swift::getConcreteReplacementForProtocolActorSystemType(
   }
 
   /// === Maybe the value is declared in a protocol?
-  if (DC->getSelfProtocolDecl()) {
-    GenericSignature signature;
-    if (auto *genericContext = anyValue->getAsGenericContext()) {
-      signature = genericContext->getGenericSignature();
-    } else {
-      signature = DC->getGenericSignatureOfContext();
+  if (auto *proto = DC->getSelfProtocolDecl()) {
+    auto signature =
+        anyValue->getInnermostDeclContext()->getGenericSignatureOfContext();
+    ASSERT(signature && "protocol or protocol extension member must have a "
+                        "generic signature");
+
+    // If `Self` is same-type constrained to a concrete type (e.g.
+    // `extension Greeter where Self == Concrete` or `Self == GenericActor<Sys>`),
+    // look up `ActorSystem` through `concreteSelf`'s `DistributedActor`
+    // conformance directly.
+    auto selfType = proto->getSelfInterfaceType();
+    if (auto concreteSelf = signature->getConcreteType(selfType)) {
+      auto conformance = lookupConformance(concreteSelf, DA);
+      if (conformance.isInvalid())
+        return Type();
+      return conformance.getTypeWitnessByName(C.Id_ActorSystem);
     }
+
+    if (!signature->requiresProtocol(selfType, DA))
+      return Type();
 
     auto ActorSystemAssocType =
         DA->getAssociatedType(C.Id_ActorSystem)->getDeclaredInterfaceType();
