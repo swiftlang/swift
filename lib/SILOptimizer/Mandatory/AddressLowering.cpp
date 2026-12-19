@@ -435,8 +435,14 @@ static bool isStoreCopy(SILValue value) {
     // The store may not be in the coroutine's range. The result would be
     // attempting to access invalid storage.
     SmallVector<SILValue, 4> roots;
-    findGuaranteedReferenceRoots(source, /*lookThroughNestedBorrows=*/true,
-                                 roots);
+    if (isa<ApplyInst>(source)) {
+      // The guaranteed result of a borrow accessor is a borrow introducer, so
+      // it is its own root. Don't look through to the call's operands:
+      roots.push_back(source);
+    } else {
+      findGuaranteedReferenceRoots(source, /*lookThroughNestedBorrows=*/true,
+                                   roots);
+    }
     // TODO: Rather than checking whether the store is out of range of any
     // guaranteed root's SSAPrunedLiveness, instead check whether it is out of
     // range of ExtendedLiveness of the borrow introducers:
