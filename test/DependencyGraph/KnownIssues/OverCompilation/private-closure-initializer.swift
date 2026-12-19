@@ -1,9 +1,6 @@
 // Editing the initializer closure of a top-level `private` global with an
 // explicit type must not recompile any other file or change `A.swiftmodule`.
-// Today the parser hashes the closure tokens into `Node 0`, causing a
-// cross-module rebuild cascade.
 // rdar://183343273.
-// XFAIL: *
 
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
