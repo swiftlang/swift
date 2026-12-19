@@ -602,6 +602,12 @@ protected:
 
   int demangleNatural();
   int demangleIndex();
+  // Returns values in the range [0, INT64_MAX]. Returns `-1000` if 
+  // the input is malformed or the value would be outside the range.
+  int64_t demangleNatural64();
+  // Returns values in the range [0, INT64_MAX+1]. Returns `std::nullopt` if 
+  // the input is malformed or the index would be outside the range.
+  std::optional<uint64_t> demangleIndex64();
   NodePointer demangleIndexAsNode();
   NodePointer demangleDependentConformanceIndex();
   NodePointer demangleIdentifier();

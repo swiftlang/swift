@@ -7,3 +7,23 @@ MULTI-NODE-ERROR: <<invalid type>>
 RUN: %swift-demangle -type SSIeAghrx_ | %FileCheck %s --check-prefix=PARSE-ERROR
 PARSE-ERROR: <<invalid type>>
 
+RUN: %swift-demangle -type '$2147483648_' | %FileCheck %s --check-prefix=LARGE-INT
+LARGE-INT: 2147483649
+
+RUN: %swift-demangle -type '$n2147483648_' | %FileCheck %s --check-prefix=LARGE-NEG-INT
+LARGE-NEG-INT: -2147483649
+
+RUN: %swift-demangle -type '$9223372036854775806_' | %FileCheck %s --check-prefix=INT64-MAX
+INT64-MAX: 9223372036854775807
+
+RUN: %swift-demangle -type '$n9223372036854775807_' | %FileCheck %s --check-prefix=INT64-MIN
+INT64-MIN: -9223372036854775808
+
+RUN: %swift-demangle -type '$9223372036854775807_' | %FileCheck %s --check-prefix=OUT-OF-RANGE-POS
+OUT-OF-RANGE-POS: <<invalid type>>
+
+RUN: %swift-demangle -type '$18446744073709551624' | %FileCheck %s --check-prefix=NATURAL-OVERFLOW
+NATURAL-OVERFLOW: <<invalid type>>
+
+RUN: %swift-demangle -type '$n18446744073709551624_' | %FileCheck %s --check-prefix=NEG-NATURAL-OVERFLOW
+NEG-NATURAL-OVERFLOW: <<invalid type>>
