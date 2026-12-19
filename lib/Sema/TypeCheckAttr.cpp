@@ -2047,6 +2047,15 @@ void swift::attachSafeFFImplPeerMacroIfNeeded(Decl *decl) {
           ->getLanguageLinkage() == clang::CXXLanguageLinkage)
     return;
 
+  // The safe wrapper may take Span<[Mutable]Cell<T>> parameters, which the
+  // inverse transform does not support yet.
+  // FIXME: support Cell span parameters in `@_AddSafeFFImplPeer`.
+  if (ctx.LangOpts.hasFeature(Feature::SafeInteropCellSpanParameters)) {
+    ctx.Diags.diagnose(AFD->getLoc(),
+                       diag::implementation_safe_cell_span_parameters, AFD);
+    return;
+  }
+
   // A safe-interop result type is not yet supported: the inverse transform
   // emits no result conversion, so the generated C entry point would forward
   // to itself (infinite recursion). Diagnose and stop before attaching the

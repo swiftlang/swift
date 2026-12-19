@@ -63,6 +63,13 @@ public enum _SwiftifyInfo {
     /// Currently only supported for `.return`.
     /// Parameter pointer: the value with reference or pointer type.
     case reference(pointer: _SwiftifyExpr)
+    /// Exposes a `nonescaping` `countedBy`/`countedByOrNull` pointer or `std::span` parameter as
+    /// `Span<MutableCell<T>>` (or `Span<Cell<T>>` for `const` elements) instead of
+    /// `inout MutableSpan<T>` (or `Span<T>`), so that callers can pass aliased buffers. This suits
+    /// C++ APIs, which are expected to handle aliasing since C++ has no exclusivity. The
+    /// parameter must not be the source or the target of a `lifetimeDependence`.
+    /// Parameter pointer: index of the parameter.
+    case cellSpan(pointer: _SwiftifyExpr)
 }
 
 /// Generates a safe wrapper for function with Unsafe[Mutable][Raw]Pointer[?] or std::span arguments.
@@ -86,8 +93,8 @@ public enum _SwiftifyInfo {
 /// Parameter refAvailability: availability of `Ref` and `Cell`/`MutableCell`, applied to wrappers
 /// returning a `Ref`. When passed, a lifetime-dependent `std::span` or `countedBy`/
 /// `countedByOrNull` return value is exposed as `Span<MutableCell<T>>` (or `Span<Cell<T>>` for
-/// `const` elements), and this availability is applied to the wrapper. An empty string adds no
-/// availability attribute.
+/// `const` elements), and this availability is applied to the wrapper. It is also applied to
+/// wrappers with `cellSpan` parameters. An empty string adds no availability attribute.
 #if hasFeature(Macros)
 @attached(peer, names: overloaded)
 public macro _SwiftifyImport(_ paramInfo: _SwiftifyInfo...,
