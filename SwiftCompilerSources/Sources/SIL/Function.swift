@@ -562,6 +562,11 @@ extension Function {
     return bridged.hasUnsafeNonEscapableResult()
   }
 
+  /// True for a borrow accessor whose result inherits the lifetime dependence of 'self' (see @_dereferencing).
+  public var isDereferencing: Bool {
+    return bridged.isDereferencing()
+  }
+
   public var hasResultDependence: Bool {
     convention.resultDependencies != nil
   }

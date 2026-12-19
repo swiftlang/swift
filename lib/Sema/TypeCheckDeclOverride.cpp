@@ -1803,6 +1803,7 @@ namespace  {
     UNINTERESTING_ATTR(Safe)
     UNINTERESTING_ATTR(AddressableForDependencies)
     UNINTERESTING_ATTR(UnsafeSelfDependentResult)
+    UNINTERESTING_ATTR(Dereferencing)
     UNINTERESTING_ATTR(Diagnose)
 #undef UNINTERESTING_ATTR
 

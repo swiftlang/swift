@@ -6,7 +6,9 @@
 // RUN:   -target %target-swift-6.2-abi-triple \
 // RUN:   -disable-availability-checking \
 // RUN:   -enable-experimental-feature Lifetimes \
-// RUN:   -enable-experimental-feature BorrowAndMutateAccessors
+// RUN:   -enable-experimental-feature BorrowAndMutateAccessors \
+// RUN:   -enable-experimental-feature AddressableParameters \
+// RUN:   -enable-experimental-feature AddressableTypes
 
 // Check which value each dependence is rooted at.
 //
@@ -18,10 +20,14 @@
 // RUN:   -disable-availability-checking \
 // RUN:   -enable-experimental-feature Lifetimes \
 // RUN:   -enable-experimental-feature BorrowAndMutateAccessors \
+// RUN:   -enable-experimental-feature AddressableParameters \
+// RUN:   -enable-experimental-feature AddressableTypes \
 // RUN:   -Xllvm -sil-print-after=lifetime-dependence-insertion 2>&1 | %FileCheck %s
 
 // REQUIRES: swift_feature_Lifetimes
 // REQUIRES: swift_feature_BorrowAndMutateAccessors
+// REQUIRES: swift_feature_AddressableParameters
+// REQUIRES: swift_feature_AddressableTypes
 
 struct Wrapped {
   var span: Span<Int> {
@@ -436,6 +442,350 @@ struct ElementSpan<Element: ~Copyable>: ~Copyable, ~Escapable {
 
 extension ElementSpan: ElementContainer where Element: ~Copyable {}
 
+// MARK: - @_dereferencing
+
+// A value borrowed from the result of a @_dereferencing accessor inherits the dependence of the accessor's 'self'.
+
+// SILGen borrows a noncopyable referent in place, so the span inherits the dependence of 'ref'.
+struct NCItems: ~Copyable {
+  var items: [Int]
+
+  var span: Span<Int> {
+    @_lifetime(borrow self)
+    get { items.span }
+  }
+
+  @_lifetime(borrow self)
+  func itemsSpan() -> Span<Int> { items.span }
+}
+
+struct PointerRef<T: ~Copyable>: ~Escapable {
+  let pointer: UnsafePointer<T>
+
+  @_lifetime(borrow owner)
+  init(unsafeAddress pointer: UnsafePointer<T>, borrowing owner: borrowing T) {
+    unsafe self.pointer = pointer
+  }
+
+  var value: T {
+    @_dereferencing
+    borrow { unsafe pointer.pointee }
+  }
+}
+
+@_lifetime(copy ref)
+func noncopyableReferent(_ ref: PointerRef<NCItems>) -> Span<Int> {
+  ref.value.span
+}
+
+// SILGen borrows a noncopyable method 'self' with a load [copy], which the move-only checker rewrites to a borrow.
+@_lifetime(copy ref)
+func noncopyableReferentMethod(_ ref: PointerRef<NCItems>) -> Span<Int> {
+  ref.value.itemsSpan()
+}
+
+struct ItemsAndCount {
+  var items: [Int]
+  var count: Int
+}
+
+// A loadable 'self' makes the accessor return a guaranteed object. SILGen projects 'items' from it in place rather than
+// from a copy, so the span inherits the dependence of 'ref'.
+struct ObjectRef: ~Escapable {
+  let pointer: UnsafePointer<ItemsAndCount>
+
+  @_lifetime(borrow owner)
+  init(unsafeAddress pointer: UnsafePointer<ItemsAndCount>, borrowing owner: borrowing ItemsAndCount) {
+    unsafe self.pointer = pointer
+  }
+
+  var value: ItemsAndCount {
+    @_dereferencing
+    borrow { unsafe pointer.pointee }
+  }
+}
+
+@_lifetime(copy ref)
+func objectRefValue(_ ref: ObjectRef) -> Span<Int> {
+  ref.value.items.span
+}
+
+// MARK: - Ref.value
+
+// rdar://195167236: Ref.value returns the referent, not memory inside the Ref. A value borrowed through it inherits the
+// Ref's dependence rather than depending on the Ref itself.
+
+// CHECK-LABEL: sil hidden [ossa] @$s4test16refArgumentValueys4SpanVySiGs3RefVySaySiGGF : $@convention(thin) (@guaranteed Ref<Array<Int>>) -> @lifetime(copy 0) @owned Span<Int> {
+// CHECK: [[SPAN:%.*]] = apply %{{.*}} : $@convention(method) <τ_0_0> (@guaranteed Array<τ_0_0>) -> @lifetime(borrow 0) @owned Span<τ_0_0>
+// CHECK-NOT: mark_dependence [unresolved] [[SPAN]]
+// CHECK-LABEL: } // end sil function '$s4test16refArgumentValueys4SpanVySiGs3RefVySaySiGGF'
+@_lifetime(copy ref)
+func refArgumentValue(_ ref: Ref<[Int]>) -> Span<Int> {
+  ref.value.span
+}
+
+// The Ref's own dependence on 'array' remains.
+//
+// CHECK-LABEL: sil hidden [ossa] @$s4test13localRefValueys4SpanVySiGSaySiGF : $@convention(thin) (@guaranteed Array<Int>) -> @lifetime(borrow 0) @owned Span<Int> {
+// CHECK: mark_dependence_addr [unresolved] %{{.*}} on %0
+// CHECK: [[SPAN:%.*]] = apply %{{.*}} : $@convention(method) <τ_0_0> (@guaranteed Array<τ_0_0>) -> @lifetime(borrow 0) @owned Span<τ_0_0>
+// CHECK-NOT: mark_dependence [unresolved] [[SPAN]]
+// CHECK-LABEL: } // end sil function '$s4test13localRefValueys4SpanVySiGSaySiGF'
+@_lifetime(borrow array)
+func localRefValue(_ array: borrowing [Int]) -> Span<Int> {
+  let ref = Ref(array)
+  return ref.value.span
+}
+
+@_lifetime(borrow array)
+func temporaryRefValue(_ array: borrowing [Int]) -> Span<Int> {
+  Ref(array).value.span
+}
+
+@_lifetime(copy ref)
+func noncopyableRefValue(_ ref: Ref<UniqueArray<Int>>) -> Span<Int> {
+  ref.value.span
+}
+
+// A copy of the referent is independent of the Ref.
+func copyOutOfRef(_ ref: Ref<[Int]>) -> [Int] {
+  ref.value
+}
+
+func copyOutOfLocalRef() -> [Int] {
+  let local = [1, 2, 3]
+  return Ref(local).value
+}
+
+// The copy is used after the mutation, but the access to 'array' only covers the copy itself.
+func copyOutOfScopedRef() -> [Int] {
+  var array = [1, 2, 3]
+  let copy: [Int]
+  do {
+    let ref = Ref(array)
+    copy = ref.value
+  }
+  array.append(4)
+  return copy
+}
+
+// SILGen borrows the referent in place, so an addressable dependence is on the referent's memory.
+
+@_addressableForDependencies
+struct InlineInt {
+  var value: Int
+
+  var span: Span<Int> {
+    @_lifetime(borrow self)
+    get { fatalError() }
+  }
+}
+
+@_lifetime(copy ref)
+func inlineRefValue(_ ref: Ref<InlineInt>) -> Span<Int> {
+  ref.value.span
+}
+
+@_lifetime(borrow array)
+func addressableSpan(_ array: borrowing @_addressable [Int]) -> Span<Int> { array.span }
+
+@_lifetime(copy ref)
+func addressableRefValue(_ ref: Ref<[Int]>) -> Span<Int> {
+  addressableSpan(ref.value)
+}
+
+// A copy of the referent is independent of the Ref, so a value borrowed from the copy cannot outlive the copy.
+
+@_lifetime(copy ref)
+func copiedRefValue(_ ref: Ref<[Int]>) -> Span<Int> {
+  let copy = ref.value // expected-note {{it depends on the lifetime of variable 'copy'}}
+  return copy.span // expected-error {{lifetime-dependent value escapes its scope}}
+  // expected-note @-1{{this use causes the lifetime-dependent value to escape}}
+}
+
+@_lifetime(copy ref)
+func copiedInlineRefValue(_ ref: Ref<InlineInt>) -> Span<Int> {
+  let copy = ref.value // expected-note {{it depends on the lifetime of variable 'copy'}}
+  return copy.span // expected-error {{lifetime-dependent value escapes its scope}}
+  // expected-note @-1{{this use causes the lifetime-dependent value to escape}}
+}
+
+@_lifetime(copy ref)
+func addressableCopiedRefValue(_ ref: Ref<[Int]>) -> Span<Int> {
+  let copy = ref.value // expected-note {{it depends on the lifetime of variable 'copy'}}
+  return addressableSpan(copy) // expected-error {{lifetime-dependent value escapes its scope}}
+  // expected-note @-1{{this use causes the lifetime-dependent value to escape}}
+}
+
+// The result of a borrow accessor on the referent is within the referent's borrow scope.
+
+@_lifetime(copy ref)
+func refValueBorrowAccessor(_ ref: Ref<GuaranteedBox>) -> Span<Int> {
+  ref.value.array.span
+}
+
+@_lifetime(copy ref)
+func refValueAddressBorrowAccessor(_ ref: Ref<GenericBox<[Int]>>) -> Span<Int> {
+  ref.value.value.span
+}
+
+// FIXME: A tuple element of the referent is within the referent's borrow scope, so the span could inherit the Ref's
+// dependence. Neither SILGen nor the derivation follows a tuple element after the dereference.
+@_lifetime(copy ref)
+func refValueTupleElement(_ ref: Ref<([Int], Int)>) -> Span<Int> { // expected-note {{it depends on the lifetime of argument 'ref'}}
+  ref.value.0.span // expected-error {{lifetime-dependent value escapes its scope}}
+} // expected-note {{this use causes the lifetime-dependent value to escape}}
+
+// Arguments and method 'self' borrow the referent in place, like the base of a getter.
+
+@_lifetime(borrow items)
+func spanOf(_ items: borrowing [Int]) -> Span<Int> { items.span }
+
+@_lifetime(copy ref)
+func refValueArgument(_ ref: Ref<[Int]>) -> Span<Int> {
+  spanOf(ref.value)
+}
+
+extension ItemsAndCount {
+  @_lifetime(borrow self)
+  func itemsSpan() -> Span<Int> { items.span }
+}
+
+@_lifetime(copy ref)
+func refValueMethod(_ ref: Ref<ItemsAndCount>) -> Span<Int> {
+  ref.value.itemsSpan()
+}
+
+// A value yielded from a coroutine on the referent depends on the coroutine, not on the Ref.
+
+extension ItemsAndCount {
+  var yieldedSpan: Span<Int> {
+    @_lifetime(borrow self)
+    _read { yield items.span }
+  }
+}
+
+func refValueYieldInScope(_ ref: Ref<ItemsAndCount>) -> Int {
+  ref.value.yieldedSpan[0]
+}
+
+@_lifetime(copy ref)
+func refValueYieldEscapes(_ ref: Ref<ItemsAndCount>) -> Span<Int> {
+  ref.value.yieldedSpan // expected-error {{lifetime-dependent value escapes its scope}}
+  // expected-note @-1{{it depends on the lifetime of this parent value}}
+} // expected-note {{this use causes the lifetime-dependent value to escape}}
+
+// Only the referent is borrowed in place, so the access to 'local' ends before the call, and the referent may be
+// borrowed while 'local' is modified.
+
+@_lifetime(copy ref)
+func varRefValue(_ ref: Ref<[Int]>) -> Span<Int> {
+  var local = ref
+  local = ref
+  return local.value.span
+}
+
+@_lifetime(ref: copy ref)
+func replaceRef(_ span: Span<Int>, _ ref: inout Ref<[Int]>) {}
+
+func refValueWithInoutRef(_ ref: Ref<[Int]>) {
+  var local = ref
+  replaceRef(local.value.span, &local)
+}
+
+struct RefHolder: ~Escapable {
+  let base: Ref<[Int]>
+  var view: Span<Int>
+
+  @_lifetime(copy base)
+  init(base: Ref<[Int]>) {
+    self.base = base
+    self.view = Span()
+  }
+
+  @_lifetime(self: copy self)
+  mutating func refresh() {
+    view = base.value.span
+  }
+}
+
+// The move checker rewrites the assignment to 'view' into destroy_addr + store [init].
+struct NoncopyableRefHolder: ~Escapable, ~Copyable {
+  let base: Ref<[Int]>
+  var view: Span<Int>
+
+  @_lifetime(copy base)
+  init(base: Ref<[Int]>) {
+    self.base = base
+    self.view = Span()
+  }
+
+  @_lifetime(self: copy self)
+  mutating func refresh() {
+    view = base.value.span
+  }
+}
+
+// LifetimeDependenceScopeFixup extends the access to 'array' over the span's uses.
+func refValueUsedInScope() -> Int {
+  var array = [1, 2, 3]
+  let first: Int
+  do {
+    let ref = Ref(array)
+    let span = ref.value.span
+    first = span[0]
+  }
+  array.append(4)
+  return first
+}
+
+// The span outlives the Ref but not 'array'.
+func refValueOutlivesRef() -> Int {
+  var array = [1, 2, 3]
+  array.append(4)
+  let span: Span<Int>
+  do {
+    let ref = Ref(array)
+    span = ref.value.span
+  }
+  return span[0]
+}
+
+// MARK: - Span subscripts
+
+// rdar://178846338: Span's element subscripts return memory outside the Span. A value borrowed through them inherits
+// the Span's dependence.
+
+@_lifetime(borrow span)
+func refOfFirstBorrowing<T: ~Copyable>(_ span: borrowing Span<T>) -> Ref<T> {
+  Ref(span[0])
+}
+
+@_lifetime(copy span)
+func refOfFirstCopying<T: ~Copyable>(_ span: Span<T>) -> Ref<T> {
+  Ref(span[0])
+}
+
+@_lifetime(copy span)
+func spanElementSpan(_ span: Span<[Int]>) -> Span<Int> {
+  span[0].span
+}
+
+@_lifetime(copy span)
+func spanUncheckedElementSpan(_ span: Span<[Int]>) -> Span<Int> {
+  unsafe span[unchecked: 0].span
+}
+
+@_lifetime(copy span)
+func spanElementBorrowAccessor(_ span: Span<GuaranteedBox>) -> Span<Int> {
+  span[0].array.span
+}
+
+@_lifetime(copy span)
+func spanElementMethod(_ span: Span<ItemsAndCount>) -> Span<Int> {
+  span[0].itemsSpan()
+}
+
 // MARK: - Rejected
 
 // The base is a local: the accessor's result is only valid while that local is,
@@ -480,6 +830,163 @@ func escapingAccessorAddressResultOfLocal<T: ~Escapable>(
 ) -> T {
   let local = x // expected-error {{lifetime-dependent variable 'local' escapes its scope}}
   return local.inner // expected-note {{this use causes the lifetime-dependent value to escape}}
+}
+
+// A value borrowed through PointerRef.value depends on 'ref', not 'other'.
+@_lifetime(borrow other)
+func noncopyableReferentWrongDependence(_ ref: PointerRef<NCItems>, _ other: borrowing [Int]) -> Span<Int> {
+  // expected-note @-1 {{it depends on the lifetime of argument 'ref'}}
+  ref.value.span // expected-error {{lifetime-dependent value escapes its scope}}
+} // expected-note {{this use causes the lifetime-dependent value to escape}}
+
+@_lifetime(borrow other)
+func noncopyableReferentMethodWrongDependence(_ ref: PointerRef<NCItems>, _ other: borrowing [Int]) -> Span<Int> {
+  // expected-note @-1 {{it depends on the lifetime of argument 'ref'}}
+  ref.value.itemsSpan() // expected-error {{lifetime-dependent value escapes its scope}}
+} // expected-note {{this use causes the lifetime-dependent value to escape}}
+
+// A value borrowed through ObjectRef.value depends on 'ref', not 'other'.
+@_lifetime(borrow other)
+func objectRefWrongDependence(_ ref: ObjectRef, _ other: borrowing [Int]) -> Span<Int> {
+  // expected-note @-1 {{it depends on the lifetime of argument 'ref'}}
+  ref.value.items.span // expected-error {{lifetime-dependent value escapes its scope}}
+} // expected-note {{this use causes the lifetime-dependent value to escape}}
+
+// A value borrowed through Ref.value depends on 'ref', not 'other'.
+@_lifetime(borrow other)
+func refArgumentWrongDependence(_ ref: Ref<[Int]>, _ other: borrowing [Int]) -> Span<Int> {
+  // expected-note @-1 {{it depends on the lifetime of argument 'ref'}}
+  ref.value.span // expected-error {{lifetime-dependent value escapes its scope}}
+} // expected-note {{this use causes the lifetime-dependent value to escape}}
+
+@_lifetime(borrow other)
+func noncopyableRefWrongDependence(_ ref: Ref<UniqueArray<Int>>, _ other: borrowing [Int]) -> Span<Int> {
+  // expected-note @-1 {{it depends on the lifetime of argument 'ref'}}
+  ref.value.span // expected-error {{lifetime-dependent value escapes its scope}}
+} // expected-note {{this use causes the lifetime-dependent value to escape}}
+
+@_lifetime(borrow other)
+func refValueArgumentWrongDependence(_ ref: Ref<[Int]>, _ other: borrowing [Int]) -> Span<Int> {
+  // expected-note @-1 {{it depends on the lifetime of argument 'ref'}}
+  spanOf(ref.value) // expected-error {{lifetime-dependent value escapes its scope}}
+} // expected-note {{this use causes the lifetime-dependent value to escape}}
+
+@_lifetime(borrow other)
+func refValueMethodWrongDependence(_ ref: Ref<ItemsAndCount>, _ other: borrowing [Int]) -> Span<Int> {
+  // expected-note @-1 {{it depends on the lifetime of argument 'ref'}}
+  ref.value.itemsSpan() // expected-error {{lifetime-dependent value escapes its scope}}
+} // expected-note {{this use causes the lifetime-dependent value to escape}}
+
+@_lifetime(borrow other)
+func refValueBorrowAccessorWrongDependence(_ ref: Ref<GuaranteedBox>, _ other: borrowing [Int]) -> Span<Int> {
+  // expected-note @-1 {{it depends on the lifetime of argument 'ref'}}
+  ref.value.array.span // expected-error {{lifetime-dependent value escapes its scope}}
+} // expected-note {{this use causes the lifetime-dependent value to escape}}
+
+@_lifetime(borrow other)
+func refValueAddressBorrowAccessorWrongDependence(_ ref: Ref<GenericBox<[Int]>>, _ other: borrowing [Int]) -> Span<Int> {
+  // expected-note @-1 {{it depends on the lifetime of argument 'ref'}}
+  ref.value.value.span // expected-error {{lifetime-dependent value escapes its scope}}
+} // expected-note {{this use causes the lifetime-dependent value to escape}}
+
+// The access to a MutableSpan enforces exclusivity on its elements, so they remain scoped to the MutableSpan.
+@_lifetime(copy span)
+func mutableSpanElementSpan(_ span: borrowing MutableSpan<[Int]>) -> Span<Int> {
+  // expected-note @-1 {{it depends on the lifetime of argument 'span'}}
+  span[0].span // expected-error {{lifetime-dependent value escapes its scope}}
+} // expected-note {{this use causes the lifetime-dependent value to escape}}
+
+// A value borrowed through a Span subscript depends on 'span', not 'other'.
+@_lifetime(borrow other)
+func spanElementWrongDependence(_ span: Span<[Int]>, _ other: borrowing [Int]) -> Span<Int> {
+  // expected-note @-1 {{it depends on the lifetime of argument 'span'}}
+  span[0].span // expected-error {{lifetime-dependent value escapes its scope}}
+} // expected-note {{this use causes the lifetime-dependent value to escape}}
+
+// A value borrowed through Ref.value inherits the Ref's dependence on 'local'.
+@_lifetime(borrow other)
+func refOfLocalEscapes(_ other: borrowing [Int]) -> Span<Int> {
+  let local = [1, 2, 3] // expected-note {{it depends on the lifetime of variable 'local'}}
+  return Ref(local).value.span // expected-error {{lifetime-dependent value escapes its scope}}
+  // expected-note @-1 {{this use causes the lifetime-dependent value to escape}}
+}
+
+// The access to 'array' must cover the span's last use, so it conflicts with the mutation.
+func refValueUsedAfterMutation() -> Int {
+  var array = [1, 2, 3]
+  let span: Span<Int>
+  do {
+    let ref = Ref(array) // expected-note {{conflicting access is here}}
+    span = ref.value.span
+  }
+  array.append(4) // expected-error {{overlapping accesses to 'array', but modification requires exclusive access; consider copying to a local variable}}
+  return span[0]
+}
+
+// A span of the referent is used during the call, so the access to 'array' must cover the call.
+
+func takeSpanAndInout(_ span: Span<Int>, _ array: inout [Int]) {}
+func takeSpanAndClosure(_ span: Span<Int>, _ modify: () -> ()) {}
+
+func refValueSpanWithInoutOwner() {
+  var array = [1, 2, 3]
+  let ref = Ref(array) // expected-note {{conflicting access is here}}
+  takeSpanAndInout(ref.value.span, &array) // expected-error {{overlapping accesses to 'array', but modification requires exclusive access; consider copying to a local variable}}
+}
+
+func temporaryRefValueSpanWithInoutOwner() {
+  var array = [1, 2, 3]
+  takeSpanAndInout(Ref(array).value.span, &array) // expected-error {{overlapping accesses to 'array', but modification requires exclusive access; consider copying to a local variable}} expected-note {{conflicting access is here}}
+}
+
+func refValueSpanWithCapturingClosure() {
+  var array = [1, 2, 3]
+  let ref = Ref(array) // expected-note {{conflicting access is here}}
+  takeSpanAndClosure(ref.value.span) { array.append(4) } // expected-error {{overlapping accesses to 'array', but modification requires exclusive access; consider copying to a local variable}}
+}
+
+func takeSpanAndInoutMatrix(_ span: Span<Int>, _ matrix: inout [[Int]]) {}
+
+func spanElementSpanWithInoutOwner() {
+  var matrix = [[1], [2]]
+  takeSpanAndInoutMatrix(matrix.span[0].span, &matrix) // expected-error {{overlapping accesses to 'matrix', but modification requires exclusive access; consider copying to a local variable}} expected-note {{conflicting access is here}}
+}
+
+// Nothing depends on a by-value argument, so the referent is copied, and the access to the owner ends before the call.
+
+func takeValueAndInout(_ items: [Int], _ array: inout [Int]) {}
+
+func temporaryRefValueWithInoutOwner() {
+  var array = [1, 2, 3]
+  takeValueAndInout(Ref(array).value, &array)
+}
+
+func temporaryRefValueWithMutatingMethod() {
+  var string = "abc"
+  string.append(Ref(string).value)
+}
+
+func takeRowAndInoutMatrix(_ row: [Int], _ matrix: inout [[Int]]) {}
+
+func spanElementWithInoutOwner() {
+  var matrix = [[1], [2]]
+  takeRowAndInoutMatrix(matrix.span[0], &matrix)
+}
+
+func spanElementWithMutatingMethod() {
+  var names = ["a", "b"]
+  names[1].append(names.span[0])
+}
+
+// A copy of the referent is independent, so the access to 'array' ends before the call.
+func copiedRefValueWithInoutOwner() {
+  var array = [1, 2, 3]
+  let copy: [Int]
+  do {
+    let ref = Ref(array)
+    copy = ref.value
+  }
+  takeValueAndInout(copy, &array)
 }
 
 struct Composite: ~Copyable {

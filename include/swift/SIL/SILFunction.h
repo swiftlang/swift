@@ -513,6 +513,10 @@ private:
   /// lifetime-dependence on an argument.
   unsigned HasUnsafeNonEscapableResult : 1;
 
+  /// If true, this borrow accessor returns the referent of a shared borrow held
+  /// by 'self', so a borrow of its result inherits the dependence of 'self'.
+  unsigned IsDereferencing : 1;
+
   /// True, if this function or a caller (transitively) has a performance
   /// constraint.
   /// If true, optimizations must not introduce new runtime calls or metadata
@@ -882,6 +886,10 @@ public:
   void setHasUnsafeNonEscapableResult(bool value) {
     HasUnsafeNonEscapableResult = value;
   }
+
+  bool isDereferencing() const { return IsDereferencing; }
+
+  void setIsDereferencing(bool value) { IsDereferencing = value; }
 
   /// Returns true if this is a reabstraction thunk of escaping function type
   /// whose single argument is a potentially non-escaping closure. i.e. the

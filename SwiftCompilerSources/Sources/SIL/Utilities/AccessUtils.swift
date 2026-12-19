@@ -977,8 +977,97 @@ extension Function {
 }
 
 //===--------------------------------------------------------------------===//
+//                              Access uses
+//===--------------------------------------------------------------------===//
+
+/// Visits the uses of every address that has the same access base as `address`.
+///
+/// This is the inverse of `Value.accessBase` and `Value.accessPath`, so it
+/// finds all the uses of that storage that share the same accessBase.
+///
+/// This refines AddressDefUseWalker to follow `address_to_pointer` to each `pointer_to_address` whose
+/// `originatingAddress` is the same address.
+public func visitAccessUses(of address: Value, _ context: some Context,
+                            _ visitor: (Operand) -> WalkResult) -> WalkResult {
+  return withoutActuallyEscaping(visitor) { visitor in
+    var walker = AccessUseWalker(context, visitor: visitor)
+    defer { walker.deinitialize() }
+    return walker.walkDownUses(ofAddress: address, path: UnusedWalkingPath())
+  }
+}
+
+private struct AccessUseWalker: AddressDefUseWalker {
+  let visitor: (Operand) -> WalkResult
+  // Each address_to_pointer starts its own PointerToAddressFinder walk. When the pointers of several address_to_pointer
+  // of the same address merge at a phi, each of those walks finds the pointer_to_address.
+  var walkedPointerToAddresses: InstructionSet
+
+  init(_ context: some Context, visitor: @escaping (Operand) -> WalkResult) {
+    self.visitor = visitor
+    self.walkedPointerToAddresses = InstructionSet(context)
+  }
+
+  mutating func deinitialize() {
+    walkedPointerToAddresses.deinitialize()
+  }
+
+  mutating func walkDown(address operand: Operand, path: UnusedWalkingPath) -> WalkResult {
+    guard let addressToPointer = operand.instruction as? AddressToPointerInst else {
+      return walkDownDefault(address: operand, path: path)
+    }
+    if visitor(operand) == .abortWalk {
+      return .abortWalk
+    }
+    var finder = PointerToAddressFinder()
+    _ = finder.walkDownUses(ofValue: addressToPointer, path: SmallProjectionPath())
+    for pointerToAddress in finder.pointerToAddresses {
+      if let originatingAddress = pointerToAddress.originatingAddress, originatingAddress == addressToPointer.address,
+         walkedPointerToAddresses.insert(pointerToAddress),
+         walkDownUses(ofAddress: pointerToAddress, path: path) == .abortWalk {
+        return .abortWalk
+      }
+    }
+    return .continueWalk
+  }
+
+  mutating func leafUse(address: Operand, path: UnusedWalkingPath) -> WalkResult {
+    return visitor(address)
+  }
+
+  // A mark_dependence whose base is the address does not forward it.
+  mutating func unmatchedPath(address: Operand, path: UnusedWalkingPath) -> WalkResult {
+    return visitor(address)
+  }
+}
+
+/// Finds the pointer_to_address instructions that a pointer reaches, including through phis. This is a superset of the
+/// instructions whose PointerToAddressInst.originatingAddress walks back to the pointer, so the caller checks
+/// originatingAddress for each one.
+private struct PointerToAddressFinder: ValueDefUseWalker {
+  var walkDownCache = WalkerCache<SmallProjectionPath>()
+  var pointerToAddresses = SingleInlineArray<PointerToAddressInst>()
+
+  mutating func leafUse(value: Operand, path: SmallProjectionPath) -> WalkResult {
+    if let pointerToAddress = value.instruction as? PointerToAddressInst, path.isEmpty {
+      pointerToAddresses.append(pointerToAddress)
+    }
+    return .continueWalk
+  }
+}
+
+//===--------------------------------------------------------------------===//
 //                              Tests
 //===--------------------------------------------------------------------===//
+
+let accessUsesTest = Test("access_uses") {
+  function, arguments, context in
+  let address = arguments.takeValue()
+  print("Access uses: \(address)")
+  _ = visitAccessUses(of: address, context) {
+    print("  use: \($0)")
+    return .continueWalk
+  }
+}
 
 let getAccessBaseTest = Test("swift_get_access_base") {
   function, arguments, context in

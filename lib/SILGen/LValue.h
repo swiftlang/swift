@@ -679,6 +679,17 @@ struct LLVM_LIBRARY_VISIBILITY LValueToPointerFormalAccess : FormalAccess {
   void finishImpl(SILGenFunction &SGF) override;
 };
 
+/// Returns true if `lookup` reads storage whose borrow accessor is marked
+/// `@_dereferencing`.
+bool isDereferencingLookup(LookupExpr *lookup);
+
+/// Returns true if `e` reads the result of a `@_dereferencing` borrow
+/// accessor, possibly through stored properties of structs or other borrow
+/// accessors. When such a value is the source of a scoped lifetime dependence,
+/// SILGen borrows it in place instead of copying it, because a dependence on a
+/// copy would not inherit the accessor's lifetime dependence.
+bool isDereferencedBorrow(Expr *e);
+
 } // namespace Lowering
 } // namespace swift
 
