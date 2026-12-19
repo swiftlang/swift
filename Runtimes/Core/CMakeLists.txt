@@ -43,7 +43,11 @@ list(APPEND CMAKE_MODULE_PATH
   ${SwiftCore_CMAKE_MODULES_DIR}
   "${CMAKE_SOURCE_DIR}/../cmake/modules")
 
-include(CMakeWorkarounds)
+if(POLICY CMP0238)
+  cmake_policy(SET CMP0238 NEW)
+else()
+  include(CMakeWorkarounds)
+endif()
 
 include(SwiftProjectVersion)
 project(SwiftCore

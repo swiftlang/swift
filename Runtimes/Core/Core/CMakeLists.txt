@@ -322,6 +322,7 @@ endif()
 
 set_target_properties(swiftCore PROPERTIES
   Swift_MODULE_NAME Swift
+  Swift_COMPILATION_MODE wholemodule
   LINKER_LANGUAGE CXX)
 if(NOT BUILD_SHARED_LIBS AND CMAKE_STATIC_LIBRARY_PREFIX_Swift)
   set_target_properties(swiftCore PROPERTIES
