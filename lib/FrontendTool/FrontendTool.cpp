@@ -2191,6 +2191,32 @@ static bool generateReproducer(CompilerInstance &Instance,
   if (hadError)
     return true;
 
+  // `-debug-module-self-key` embeds the cache key of the compilation into the
+  // debug info, which requires caching. Pass the key of the original
+  // compilation explicitly instead so the reproducer emits the same debug info.
+  // The key is a CAS ID on the command-line, so it is imported into the CAS of
+  // the reproducer as well.
+  std::string debugModuleKey;
+  if (Instance.getInvocation().getIRGenOptions().DebugModuleSelfKey) {
+    if (auto baseKey = Instance.getCompilerBaseKey()) {
+      auto key = createCompileJobCacheKeyForOutput(upstream, *baseKey, 0);
+      if (!key) {
+        diags.diagnose(SourceLoc(), diag::error_cas,
+                       "compute debug module cache key",
+                       toString(key.takeError()));
+        return true;
+      }
+      auto imported = db->first->importObject(upstream, *key);
+      if (!imported) {
+        diags.diagnose(SourceLoc(), diag::error_cas,
+                       "import debug module cache key",
+                       toString(imported.takeError()));
+        return true;
+      }
+      debugModuleKey = db->first->getID(*imported).toString();
+    }
+  }
+
   // Drop all the options that no longer applies.
   auto dropArg = [&newArgs](StringRef arg, bool hasArg = true) {
     for (auto it = newArgs.begin(); it != newArgs.end();) {
@@ -2213,6 +2239,7 @@ static bool generateReproducer(CompilerInstance &Instance,
   // The input files are read from disk, so their content no longer contributes
   // to the cache key and the compilation can't be cached.
   dropArg("-cache-compile-job", false);
+  dropArg("-debug-module-self-key", false);
 
   // Now upgrade the entire command-line.
   for (auto &arg : newArgs) {
@@ -2239,6 +2266,10 @@ static bool generateReproducer(CompilerInstance &Instance,
   // are still loaded from the CAS, which caching used to take care of.
   newArgs.push_back("-cas-fs-input-overlay");
   newArgs.push_back("-module-import-from-cas");
+  if (!debugModuleKey.empty()) {
+    newArgs.push_back("-debug-module-path");
+    newArgs.push_back(debugModuleKey.c_str());
+  }
 
   // Write shell script.
   llvm::SmallString<256> scriptPath(reproDir);
