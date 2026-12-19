@@ -2,7 +2,7 @@
 
 // REQUIRES: VENDOR=apple
 
-@available(SwiftStdlib 6.1, *)
+@available(SwiftStdlib 6.3, *)
 actor Bar<T> {
   isolated deinit {}
 }
