@@ -274,7 +274,9 @@ public:
       return true;
     }
 
-    assert(!isa<ThrowInst>(terminator) &&
+    assert((!isa<ThrowInst>(terminator) ||
+            BeginApply->getSubstCalleeType()->getCoroutineKind() ==
+                SILCoroutineKind::YieldOnce2) &&
            "Unexpected throw instruction in yield_once function");
 
     // Otherwise, we just map the instruction normally.

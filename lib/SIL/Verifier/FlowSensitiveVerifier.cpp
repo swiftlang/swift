@@ -31,6 +31,16 @@ enum class CFGState {
   YieldUnwind
 };
 
+/// Whether to track the resume edge of 'yield' in \p F.
+static bool tracksYieldOnceResume(SILFunction *F) {
+  if (F->getFunctionStage() == SILStage::Raw) {
+    return false;
+  }
+  auto kind = F->getLoweredFunctionType()->getCoroutineKind();
+  return kind == SILCoroutineKind::YieldOnce ||
+         kind == SILCoroutineKind::YieldOnce2;
+}
+
 struct BBState {
   std::vector<SILValue> Stack;
 
@@ -469,6 +479,10 @@ void swift::silverifier::verifyFlowSensitiveRules(SILFunction *F) {
         } else {
           require(state.CFG != CFGState::YieldUnwind,
                   "encountered 'return' or 'throw' when on unwind path");
+          if (isa<ThrowInst, ThrowAddrInst>(term)) {
+            require(state.CFG != CFGState::YieldOnceResume,
+                    "encountered 'throw' after 'yield' in coroutine");
+          }
           if (isa<ReturnInst>(term) &&
               F->getLoweredFunctionType()->getCoroutineKind() ==
                   SILCoroutineKind::YieldOnce &&
@@ -595,9 +609,7 @@ void swift::silverifier::verifyFlowSensitiveRules(SILFunction *F) {
 
               // We check the yield_once rule in the mandatory analyses,
               // so we can't assert it yet in the raw stage.
-            } else if (F->getLoweredFunctionType()->getCoroutineKind() ==
-                           SILCoroutineKind::YieldOnce &&
-                       F->getFunctionStage() != SILStage::Raw) {
+            } else if (tracksYieldOnceResume(F)) {
               insertedState.CFG = CFGState::YieldOnceResume;
             }
           }

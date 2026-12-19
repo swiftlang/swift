@@ -4846,6 +4846,15 @@ void TypeChecker::checkYieldList(YieldList *yields, AbstractFunctionDecl *AFD) {
   if (FD->getSingleYieldType().getType()->is<TupleType>()) {
     ctx.Diags.diagnose(yieldLoc, diag::single_yield_tuple_unsupported);
   }
+
+  // Typed throws are unsupported for now.
+  if (auto thrownType = FD->getEffectiveThrownErrorType()) {
+    if (!(*thrownType)->isErrorExistentialType()) {
+      ctx.Diags.diagnose(FD->getThrowsLoc(),
+                         diag::single_yield_typed_throws_unsupported,
+                         *thrownType);
+    }
+  }
 }
 
 std::optional<unsigned>
