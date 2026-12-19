@@ -42,6 +42,24 @@ bb2(%error : @owned $any Error):
   throw %error : $any Error
 }
 
+// CHECK-LABEL: Begin Error in function wrong_yield_ownership
+// CHECK:       SIL verification failed: callee yield ownership does not match try_begin_apply normal argument ownership
+// CHECK-LABEL: End Error in function wrong_yield_ownership
+sil [ossa] @wrong_yield_ownership : $@convention(thin) () -> @error any Error {
+bb0:
+  try_begin_apply undef() : $@yield_once_2 @convention(thin) () -> (@yields @guaranteed Builtin.NativeObject, @error any Error), normal bb1, error bb2
+
+bb1(%yield : @owned $Builtin.NativeObject, %token : @guaranteed $Builtin.SILToken, %alloc : $*Builtin.SILToken):
+  destroy_value %yield : $Builtin.NativeObject
+  end_apply %token as $()
+  dealloc_stack %alloc : $*Builtin.SILToken
+  %t = tuple ()
+  return %t : $()
+
+bb2(%error : @owned $any Error):
+  throw %error : $any Error
+}
+
 // CHECK-LABEL: Begin Error in function begin_apply_of_throwing_coroutine
 // CHECK:       SIL verification failed: begin_apply instruction cannot call function with error result
 // CHECK-LABEL: End Error in function begin_apply_of_throwing_coroutine
