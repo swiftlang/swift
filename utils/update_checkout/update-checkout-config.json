@@ -255,7 +255,7 @@
                 "curl": "curl-8_9_1",
                 "libxml2": "v2.11.5",
                 "zlib": "v1.3.1",
-                "brotli": "v1.2.0",
+                "brotli": "v1.2.1",
                 "mimalloc": "v3.0.3",
                 "swift-subprocess": "0.4",
                 "boringssl": "817ab07ebb53da35afea409ab9328f578492832d"
