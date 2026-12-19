@@ -27,6 +27,7 @@
 #include "swift/AST/Expr.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/GenericSignature.h"
+#include "swift/AST/LifetimeDependence.h"
 #include "swift/AST/NameLookupRequests.h"
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/TypeCheckRequests.h"
@@ -43,6 +44,13 @@ static void adjustFunctionTypeForOverride(Type &type) {
   auto fnType = type->castTo<AnyFunctionType>();
   auto extInfo = fnType->getExtInfo();
   extInfo = extInfo.withThrows(false, Type());
+  // Drop lifetime dependencies, so that a declaration that differs only in
+  // its dependencies is an override rather than a new declaration. The
+  // dependencies of an override are checked separately (see
+  // overrideLifetimesMatch). Only static methods carry dependencies here;
+  // instance method dependencies are on the dropped 'Self' clause.
+  extInfo =
+      extInfo.withLifetimeDependencies(ArrayRef<LifetimeDependenceInfo>());
   if (!fnType->getExtInfo().isEqualTo(extInfo, useClangTypes(fnType)))
     type = fnType->withExtInfo(extInfo);
 }
@@ -1957,6 +1965,45 @@ checkOverrideAvailability(ValueDecl *override, ValueDecl *base) {
   return result;
 }
 
+/// Determine whether an override has the same lifetime dependencies as the
+/// overridden declaration.
+///
+/// A caller dispatching through the base relies on the base's dependencies, so
+/// an override with a dependency that the base lacks can lead to
+/// use-after-free. An override with fewer dependencies is safe, but is also
+/// rejected; allowing it later would be source compatible.
+///
+/// The base's type is substituted with the subclass's generic arguments, so a
+/// dependency whose target becomes Escapable is ignored, as in override type
+/// matching.
+static bool overrideLifetimesMatch(AbstractFunctionDecl *overrideFn,
+                                   AbstractFunctionDecl *baseFn) {
+  Type overrideType = overrideFn->getMethodInterfaceType();
+  Type baseType = baseFn->getMethodInterfaceType();
+  if (overrideType->hasError() || baseType->hasError())
+    return true;
+
+  if (baseType->hasTypeParameter()) {
+    auto subs = SubstitutionMap::getOverrideSubstitutions(baseFn, overrideFn);
+    baseType = baseType.subst(subs);
+  }
+  // Map into the override's generic environment so that the remaining type
+  // parameters' Escapable-ness is known.
+  auto *overrideFnType = overrideFn->mapTypeIntoEnvironment(overrideType)
+                             ->castTo<AnyFunctionType>();
+  auto *baseFnType =
+      overrideFn->mapTypeIntoEnvironment(baseType)->castTo<AnyFunctionType>();
+
+  // Override matching requires the same parameters. Accessors match through
+  // their storage, which has the same indices.
+  ASSERT(overrideFnType->getNumParams() == baseFnType->getNumParams());
+
+  LifetimeDependentInterface overrideInterface(overrideFn, overrideFnType);
+  LifetimeDependentInterface baseInterface(baseFn, baseFnType);
+  return overrideInterface.canConvertTo(baseInterface) &&
+         baseInterface.canConvertTo(overrideInterface);
+}
+
 static bool checkSingleOverride(ValueDecl *override, ValueDecl *base) {
   // This can happen with circular inheritance.
   // FIXME: This shouldn't be possible once name lookup goes through the
@@ -2042,6 +2089,32 @@ static bool checkSingleOverride(ValueDecl *override, ValueDecl *base) {
       diags.diagnose(overrideASD, diag::override_with_more_effects, overrideASD,
                      "throwing");
       return true;
+    }
+
+    // A class member override has the same opaque read ownership as the
+    // overridden storage (see OpaqueReadOwnershipRequest), unless it cannot
+    // provide the overridden storage's opaque read accessors. Then dispatch
+    // through the base would not reach the override.
+    //
+    // This runs while computing the override's overridden declarations, so it
+    // must not request the override's own opaque read ownership.
+    if (overrideASD->getDeclContext()->getSelfClassDecl()) {
+      auto baseOwnership = baseASD->getOpaqueReadOwnership();
+      if (!canProvideOpaqueRead(overrideASD, baseOwnership)) {
+        if (baseOwnership == OpaqueReadOwnership::Borrow) {
+          diags.diagnose(overrideASD, diag::override_needs_borrow_accessor,
+                         overrideASD);
+        } else {
+          bool hasBorrowAccessor =
+              overrideASD->getAccessor(AccessorKind::Borrow) != nullptr;
+          ASSERT(hasBorrowAccessor ||
+                 hasScopedReadCoroutineDependence(overrideASD));
+          diags.diagnose(overrideASD, diag::override_needs_getter, overrideASD,
+                         hasBorrowAccessor);
+        }
+        diags.diagnose(baseASD, diag::property_override_here);
+        return true;
+      }
     }
 
     // Make sure that if we're overriding a `@dynamicMemberLookup` subscript, it
@@ -2196,6 +2269,13 @@ static bool checkSingleOverride(ValueDecl *override, ValueDecl *base) {
         !cast<AbstractFunctionDecl>(base)->hasAsync()) {
       diags.diagnose(override, diag::override_with_more_effects, override,
                      "async");
+      diags.diagnose(base, diag::overridden_here);
+    }
+
+    // The override's lifetime dependencies must match the base's.
+    if (!overrideLifetimesMatch(overrideFn, baseFn)) {
+      diags.diagnose(override, diag::override_lifetime_dependence_mismatch,
+                     override);
       diags.diagnose(base, diag::overridden_here);
     }
 
