@@ -131,12 +131,11 @@ protected:
   }
 
   /// The fingerprint of the \c topLevel node of a declaration that isn't a
-  /// type or an extension, such as a function. None, unless a subclass
-  /// provides one.
+  /// type or an extension. A function's fingerprint covers its header, through
+  /// the '{' of its body. Other declarations have none. A subclass can add to
+  /// it.
   virtual std::optional<Fingerprint>
-  getFingerprintOfValue(const ValueDecl *value) {
-    return std::nullopt;
-  }
+  getFingerprintOfValue(const ValueDecl *value);
 
 private:
   /// The fingerprints of the extensions in this graph, by extended type. An
