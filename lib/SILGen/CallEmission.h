@@ -1080,6 +1080,7 @@ private:
     SmallVector<ManagedValue, 2> results;
 
     SGF.emitOptionalEvaluation(eval, eval->getType(), results, SGFContext(),
+                               eval->getSubExpr(),
       [&](SmallVectorImpl<ManagedValue> &results, SGFContext C) {
         // Recurse.
         auto values = finishOriginalExpr(SGF, eval->getSubExpr());

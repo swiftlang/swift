@@ -101,3 +101,15 @@ func testAddressableNoncopyableBinding(box: borrowing NoncopyableBox) -> Int {
         return 0
     }
 }
+
+protocol AddressableConsumer {
+    @_addressableSelf consuming func consume() -> Int
+}
+
+// CHECK-LABEL: sil {{.*}}@$s{{.*}}23testConsumedAddressable{{[^ ]*}} :
+// CHECK-SAME:    $@convention(thin) <T where T : AddressableConsumer> (@in T) -> Int
+// CHECK:         begin_access [deinit]
+// CHECK:         apply {{.*}} : $@convention(witness_method: AddressableConsumer) <τ_0_0 where τ_0_0 : AddressableConsumer> (@in τ_0_0) -> Int
+func testConsumedAddressable<T: AddressableConsumer>(_ t: consuming T) -> Int {
+    t.consume()
+}

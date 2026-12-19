@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2014 - 2017 Apple Inc. and the Swift project authors
+// Copyright (c) 2014 - 2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -2813,6 +2813,10 @@ SILValue
 SILGenFunction::getVariableAddressableBuffer(VarDecl *decl,
                                              SILLocation curLoc,
                                              ValueOwnership ownership) {
+  if (decl->getTypeInContext()->is<ReferenceStorageType>()) {
+    return SILValue();
+  }
+
   // For locals, we might be able to retroactively produce a local addressable
   // representation. 
   auto foundVarLoc = VarLocs.find(decl);
@@ -2899,9 +2903,11 @@ SILGenFunction::getVariableAddressableBuffer(VarDecl *decl,
     SavedInsertionPointRAII save(B);
     auto *addressableBuffer = getAddressableBufferInfo(decl);
 
-    assert(addressableBuffer
-           && addressableBuffer->insertPoint
-           && "didn't find an insertion point for the addressable buffer");
+    // A variable bound by a catch clause or shared by several case labels has
+    // no insertion point for an addressable buffer.
+    if (!addressableBuffer || !addressableBuffer->insertPoint) {
+      return SILValue();
+    }
     B.setInsertionPoint(addressableBuffer->insertPoint);
     auto allocStackTy = fullyAbstractedTy;
     if (value->getType().isMoveOnlyWrapped()) {
@@ -2921,7 +2927,20 @@ SILGenFunction::getVariableAddressableBuffer(VarDecl *decl,
     if (isa<ParamDecl>(decl)) {
       B.setInsertionPoint(allocStack->getNextInstruction());
     } else if (auto inst = value->getDefiningInstruction()) {
-      B.setInsertionPoint(inst->getParent(), std::next(inst->getIterator()));
+      // The store has to follow both the value and the buffer.
+      auto *allocInst = cast<AllocStackInst>(allocStack);
+      SILInstruction *insertAfter = inst;
+      if (allocInst->getParent() == inst->getParent()) {
+        for (auto &next : llvm::make_range(std::next(inst->getIterator()),
+                                           inst->getParent()->end())) {
+          if (&next == allocInst) {
+            insertAfter = allocInst;
+            break;
+          }
+        }
+      }
+      B.setInsertionPoint(insertAfter->getParent(),
+                          std::next(insertAfter->getIterator()));
     } else if (auto arg = dyn_cast<SILArgument>(value)) {
       if (auto farg = dyn_cast<SILFunctionArgument>(value);
           farg && farg->isClosureCapture()) {

@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2014 - 2025 Apple Inc. and the Swift project authors
+// Copyright (c) 2014 - 2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -393,7 +393,11 @@ extension LifetimeDependence.Scope {
     case .global:
       // TODO: When AccessBase directly stores GlobalAccessBase, we don't need a check here and don't need to pass
       // 'address' in to this function.
-      if let ga = GlobalAccessBase(address: address) {
+      // 'address' may project a part of the global, such as a field or the wrapped value of an optional.
+      var rootWalker = ProjectionRootWalker()
+      _ = rootWalker.walkUp(address: address, path: UnusedWalkingPath())
+      let ga = rootWalker.root.flatMap({ GlobalAccessBase(address: $0) })
+      if let ga {
         self = .global(ga)
       } else {
         self = .unknown(accessBase.address ?? address)
@@ -671,16 +675,26 @@ extension LifetimeDependence.Scope {
     case .argument, .yield:
       return nil
     case let .store(initializingStore, initialAddr):
-      guard initialAddr is AllocStackInst else {
+      let allocStack: AllocStackInst
+      if let asi = initialAddr as? AllocStackInst {
+        allocStack = asi
+      } else if let storeBorrow = initialAddr as? StoreBorrowInst {
+        allocStack = storeBorrow.allocStack
+      } else {
         return nil
       }
       var isAddressable = false
       var deallocInsts = SingleInlineArray<DeallocStackInst>()
-      for use in initialAddr.uses {
+      for use in allocStack.uses {
         let inst = use.instruction
         switch inst {
         case let apply as ApplySite:
           isAddressable = isAddressable || apply.isAddressable(operand: use)
+        case let storeBorrow as StoreBorrowInst:
+          // The addressable argument is a projection of the store_borrow.
+          var walker = AddressableApplyUseWalker()
+          _ = walker.walkDownUses(ofAddress: storeBorrow, path: UnusedWalkingPath())
+          isAddressable = isAddressable || walker.foundAddressableUse
         case let dealloc as DeallocStackInst:
           deallocInsts.append(dealloc)
         default:
@@ -1842,6 +1856,29 @@ let lifetimeDependenceRootTest = FunctionTest("lifetime_dependence_root") {
     print("root: \(root)")
   }
   walker.deinitialize()
+}
+
+// Finds the address at the root of a chain of projections.
+private struct ProjectionRootWalker: AddressUseDefWalker {
+  var root: Value?
+
+  mutating func rootDef(address: Value, path: UnusedWalkingPath) -> WalkResult {
+    root = address
+    return .continueWalk
+  }
+}
+
+// Finds an apply that takes an address (or its projection) as an addressable argument.
+private struct AddressableApplyUseWalker: AddressDefUseWalker {
+  var foundAddressableUse = false
+
+  mutating func leafUse(address: Operand, path: UnusedWalkingPath) -> WalkResult {
+    if let apply = address.instruction as? ApplySite, apply.isAddressable(operand: address) {
+      foundAddressableUse = true
+      return .abortWalk
+    }
+    return .continueWalk
+  }
 }
 
 // SIL Unit tests
