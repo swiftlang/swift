@@ -71,6 +71,11 @@ namespace swift {
 
     SILPassManager *getPassManager() const { return PM; }
 
+    /// Whether the pass manager records the functions whose bodies are
+    /// deserialized while this module pass or closure group pass runs (see
+    /// `SILPassManager::popDeserializedFunction`).
+    virtual bool recordsDeserializedFunctions() const { return false; }
+
     irgen::IRGenModule *getIRGenModule() {
       auto *Mod = PM->getIRGenModule();
       assert(Mod && "Expecting a valid module");

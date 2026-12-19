@@ -453,6 +453,11 @@ public:
   void didDeserialize(ModuleDecl *mod, SILFunction *fn) override {
     pm.get()->notifyAnalysisOfFunction(fn);
   }
+
+  /// Observe that we deserialized a function body.
+  void didDeserializeFunctionBody(ModuleDecl *mod, SILFunction *fn) override {
+    pm.get()->notifyDeserializedFunctionBody(fn);
+  }
 };
 
 } // end anonymous namespace
@@ -1090,11 +1095,15 @@ std::chrono::nanoseconds
 SILPassManager::runTransformBody(SILTransform *T,
                                  llvm::function_ref<void()> run) {
   swiftPassInvocation.startMultiFunctionPassRun(T);
+  isRecordingDeserializedFunctions = T->recordsDeserializedFunctions();
 
   llvm::sys::TimePoint<> StartTime = std::chrono::system_clock::now();
   assert(analysesUnlocked() && "Expected all analyses to be unlocked!");
   run();
   assert(analysesUnlocked() && "Expected all analyses to be unlocked!");
+
+  isRecordingDeserializedFunctions = false;
+  deserializedFunctions.clear();
 
   if (!CurrentPassHasInvalidated &&
       Mod->hasInstructionsScheduledForDeletion()) {
