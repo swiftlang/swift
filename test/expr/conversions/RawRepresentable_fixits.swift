@@ -10,9 +10,37 @@ do {
     static var Bingo: Mask { Mask(1) }
   }
 
-  // FIXME: No fix-it. Could be '= Mask(rawValue: 0)' or '= []'.
+  func takeMask(_: Mask) {}
+  func returnMask() -> Mask {
+    return 0
+    // expected-error@-1:12 {{cannot convert return expression of type 'Int' to return type 'Mask'}}{{12-13=[]}}
+  }
+
+  // An integer literal '0' is replaced with an empty option set.
   let _: Mask = 0
+  // expected-error@-1:17 {{cannot convert value of type 'Int' to specified type 'Mask'}}{{17-18=[]}}
+  let _: Mask = 0x0
+  // expected-error@-1:17 {{cannot convert value of type 'Int' to specified type 'Mask'}}{{17-20=[]}}
+  let _: Mask? = 0
+  // expected-error@-1:18 {{cannot convert value of type 'Int' to specified type 'Mask'}}{{18-19=[]}}
+  takeMask(0)
+  // expected-error@-1:12 {{cannot convert value of type 'Int' to expected argument type 'Mask'}}{{12-13=[]}}
+  var mask = Mask.Bingo
+  mask = 0
+  // expected-error@-1:10 {{cannot assign value of type 'Int' to type 'Mask'}}{{10-11=[]}}
+
+  // Only a zero literal has an unambiguous replacement.
+  let _: Mask = 1
   // expected-error@-1:17 {{cannot convert value of type 'Int' to specified type 'Mask'}}{{none}}
+
+  struct Raw : RawRepresentable {
+    init(rawValue: UInt) {}
+    var rawValue: UInt { 0 }
+  }
+
+  // Only option sets can be spelled as an empty array literal.
+  let _: Raw = 0
+  // expected-error@-1:16 {{cannot convert value of type 'Int' to specified type 'Raw'}}{{none}}
 }
 
 do {

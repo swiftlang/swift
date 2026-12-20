@@ -731,6 +731,10 @@ public:
   bool tryIntegerCastFixIts(InFlightDiagnostic &diagnostic) const;
 
 protected:
+  /// Try to add a fix-it that replaces an integer literal `0` with `[]`
+  /// when it is converted to a type that conforms to `OptionSet`.
+  bool tryZeroLiteralToOptionSetFixIt(InFlightDiagnostic &diagnostic) const;
+
   /// Try to add a fix-it when converting between a collection and its slice
   /// type, such as String <-> Substring or (eventually) Array <-> ArraySlice
   bool trySequenceSubsequenceFixIts(InFlightDiagnostic &diagnostic) const;

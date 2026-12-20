@@ -3341,6 +3341,9 @@ void ContextualFailure::tryFixIts(InFlightDiagnostic &diagnostic) const {
   if (trySequenceSubsequenceFixIts(diagnostic))
     return;
 
+  if (tryZeroLiteralToOptionSetFixIt(diagnostic))
+    return;
+
   if (tryIntegerCastFixIts(diagnostic))
     return;
 
@@ -3562,6 +3565,20 @@ bool ContextualFailure::diagnoseYieldByReferenceMismatch() const {
     emitDiagnostic(diag::cannot_yield_rvalue_by_reference, exprType,
                    contextualType);
   }
+  return true;
+}
+
+bool ContextualFailure::tryZeroLiteralToOptionSetFixIt(
+    InFlightDiagnostic &diagnostic) const {
+  auto *literal = getAsExpr<IntegerLiteralExpr>(getAnchor());
+  if (!literal || !literal->getRawValue().isZero())
+    return false;
+
+  if (!conformsToKnownProtocol(getToType(), KnownProtocolKind::OptionSet))
+    return false;
+
+  // An empty option set is spelled as an empty array literal.
+  diagnostic.fixItReplace(literal->getSourceRange(), "[]");
   return true;
 }
 
