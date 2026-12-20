@@ -54,6 +54,22 @@ extension GamePlayer where Self == GenericFishPlayer<LocalTestingDistributedActo
   }
 }
 
+/// 'Self' is bound to a generic distributed actor whose 'ActorSystem' stays
+/// generic: the 'ActorSystem' type witness is a type parameter, which must not
+/// be returned as if it were a concrete actor system.
+protocol GamePlayer2: DistributedActor {}
+extension GenericFishPlayer: GamePlayer2 {}
+
+extension GamePlayer2 {
+  // CHECK-LABEL: sil hidden [thunk] [distributed]{{.*}}@$s{{.*}}11GamePlayer2P{{.*}}21describeGenericSystem{{.*}}TE
+  distributed func describeGenericSystem<Sys>() -> String
+    where Self == GenericFishPlayer<Sys>,
+          Sys.ActorID == LocalTestingDistributedActorSystem.ActorID,
+          Sys.SerializationRequirement == any Codable {
+    "\(Self.self)"
+  }
+}
+
 #if VERIFY_ISOLATION
 distributed actor ScoredFishPlayer: GamePlayer {
   typealias ActorSystem = LocalTestingDistributedActorSystem

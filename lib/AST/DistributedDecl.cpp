@@ -168,7 +168,16 @@ Type swift::getConcreteReplacementForProtocolActorSystemType(
       auto conformance = lookupConformance(concreteSelf, DA);
       if (conformance.isInvalid())
         return Type();
-      return conformance.getTypeWitnessByName(C.Id_ActorSystem);
+      auto actorSystemTy = conformance.getTypeWitnessByName(C.Id_ActorSystem);
+      if (actorSystemTy && actorSystemTy->hasTypeParameter()) {
+        // The witness may mention type parameters, e.g. for
+        // `Self == GenericActor<Sys>`. Only return it if the signature makes
+        // it concrete.
+        actorSystemTy = signature.getReducedType(actorSystemTy);
+        if (actorSystemTy->hasTypeParameter())
+          return Type();
+      }
+      return actorSystemTy;
     }
 
     if (!signature->requiresProtocol(selfType, DA))
