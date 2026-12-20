@@ -14,7 +14,7 @@ public func cb_opaque_mut(_ x: UnsafeRawBufferPointer) {}
 
 @c @implementation
 // expected-error@-1{{cannot lower safe-interop '@implementation' of global function 'cb_opaque_mut_compound' to a C signature}} {{children:
-//   expected-note@#cb_opaque_mut_compound{{no safe wrapper was generated for the matching C declaration}}
+//   expected-note@#cb_opaque_mut_compound{{no safe-interop signature can be derived from the declaration of 'cb_opaque_mut_compound'}}
 // }}
 public func cb_opaque_mut_compound(_ x: UnsafeRawBufferPointer, _ size: CInt, _ len: CInt) {}
 
@@ -24,7 +24,7 @@ public func cbon_opaque_mut(_ x: UnsafeRawBufferPointer) {}
 
 @c @implementation
 // expected-error@-1{{cannot lower safe-interop '@implementation' of global function 'cbon_opaque_mut_compound' to a C signature}} {{children:
-//   expected-note@#cbon_opaque_mut_compound{{no safe wrapper was generated for the matching C declaration}}
+//   expected-note@#cbon_opaque_mut_compound{{no safe-interop signature can be derived from the declaration of 'cbon_opaque_mut_compound'}}
 // }}
 public func cbon_opaque_mut_compound(_ x: UnsafeRawBufferPointer, _ size: CInt, _ len: CInt) {}
 
