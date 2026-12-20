@@ -55,8 +55,8 @@ public func cb_int_mut_deref(_ p: UnsafeMutableBufferPointer<CInt>) {}
 public func cb_int_const_result_cb_impl_optional_result(_ p: UnsafeBufferPointer<CInt>) -> UnsafeBufferPointer<CInt>? {}
 
 @c @implementation
-// expected-error@+3{{'@implementation' global function 'cb_int_const_ne_result_cb' has result type 'UnsafePointer<CInt>?' (aka 'Optional<UnsafePointer<Int32>>'), but the corresponding safe wrapper has result type 'UnsafeBufferPointer<CInt>' (aka 'UnsafeBufferPointer<Int32>')}} {{children:
-//   expected-note@#cb_int_const_ne_result_cb-wrapper{{this safe wrapper was synthesized for the matching C declaration}}
+// expected-error@-1{{cannot lower safe-interop '@implementation' of global function 'cb_int_const_ne_result_cb' to a C signature}} {{children:
+//   expected-note@#cb_int_const_ne_result_cb{{no safe-interop signature can be derived from the declaration of 'cb_int_const_ne_result_cb'}}
 // }}
 public func cb_int_const_ne_result_cb(_ p: Span<CInt>) -> UnsafePointer<CInt>! {}
 
@@ -78,7 +78,7 @@ public func sbon_int_mut(_ p: UnsafeMutableRawBufferPointer) {}
 
 @c @implementation
 // expected-error@-1{{cannot lower safe-interop '@implementation' of global function 'single_int_const' to a C signature}} {{children:
-//   expected-note@#single_int_const{{no safe wrapper was generated for the matching C declaration}}
+//   expected-note@#single_int_const{{no safe-interop signature can be derived from the declaration of 'single_int_const'}}
 // }}
 public func single_int_const(_ p: UnsafeBufferPointer<CInt>) {}
 
@@ -88,19 +88,19 @@ public func ended_by_int_const(_ p: UnsafeBufferPointer<CInt>) {}
 
 @c @implementation
 // expected-error@-1{{cannot lower safe-interop '@implementation' of global function 'null_terminated_char_const' to a C signature}} {{children:
-//   expected-note@#null_terminated_char_const{{no safe wrapper was generated for the matching C declaration}}
+//   expected-note@#null_terminated_char_const{{no safe-interop signature can be derived from the declaration of 'null_terminated_char_const'}}
 // }}
 public func null_terminated_char_const(_ s: UnsafeBufferPointer<CChar>) {}
 
 @c @implementation
 // expected-error@-1{{cannot lower safe-interop '@implementation' of global function 'terminated_by_int_const' to a C signature}} {{children:
-//   expected-note@#terminated_by_int_const{{no safe wrapper was generated for the matching C declaration}}
+//   expected-note@#terminated_by_int_const{{no safe-interop signature can be derived from the declaration of 'terminated_by_int_const'}}
 // }}
 public func terminated_by_int_const(_ p: UnsafeBufferPointer<CInt>) {}
 
 @c @implementation
 // expected-error@-1{{cannot lower safe-interop '@implementation' of global function 'unsafe_indexable_int_const' to a C signature}} {{children:
-//   expected-note@#unsafe_indexable_int_const{{no safe wrapper was generated for the matching C declaration}}
+//   expected-note@#unsafe_indexable_int_const{{no safe-interop signature can be derived from the declaration of 'unsafe_indexable_int_const'}}
 // }}
 public func unsafe_indexable_int_const(_ p: UnsafeBufferPointer<CInt>, _ n: CInt) {}
 
@@ -117,19 +117,19 @@ public func unannotated_int_const_impl_safe_result(_ p: UnsafePointer<CInt>!, _ 
 
 @c @implementation
 // expected-error@-1{{cannot lower safe-interop '@implementation' of global function 'unannotated_int_const_ne' to a C signature}} {{children:
-//   expected-note@#unannotated_int_const_ne{{no safe wrapper was generated for the matching C declaration}}
+//   expected-note@#unannotated_int_const_ne{{no safe-interop signature can be derived from the declaration of 'unannotated_int_const_ne'}}
 // }}
 public func unannotated_int_const_ne(_ p: Span<CInt>, _ n: CInt) {}
 
 @c @implementation
-// expected-error@+1{{cannot generate a C entry point for safe-interop '@implementation' of global function 'cb_int_const_ne_unnamed'; its parameters do not correspond to the generated safe wrapper}}
+// expected-error@+1{{cannot generate a C entry point for safe-interop '@implementation' of global function 'cb_int_const_ne_unnamed'}}
 public func cb_int_const_ne_unnamed(_ p: Span<CInt>) {}
 // expected-expansion@-1:56{{
 //   expected-remark@1{{macro content: ||}}
 // }}
 
 @c @implementation
-// expected-error@+1{{cannot generate a C entry point for safe-interop '@implementation' of global function 'cb_int_const_ne_other_unnamed'; its parameters do not correspond to the generated safe wrapper}}
+// expected-error@+1{{cannot generate a C entry point for safe-interop '@implementation' of global function 'cb_int_const_ne_other_unnamed'}}
 public func cb_int_const_ne_other_unnamed(_ p: Span<CInt>, _ x: CInt) {}
 // expected-expansion@-1:73{{
 //   expected-remark@1{{macro content: ||}}
@@ -150,10 +150,9 @@ const int * __counted_by(n) cb_int_const_result_cb_impl_optional_result(const in
 //   expected-remark@5{{macro content: |}|}}
 // }}
 
-const int * __counted_by(n) cb_int_const_ne_result_cb(const int * __counted_by(n) __noescape p, int n);
+const int * __counted_by(n) cb_int_const_ne_result_cb(const int * __counted_by(n) __noescape p, int n); // #cb_int_const_ne_result_cb
 // expected-expansion@-1:102{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   #cb_int_const_ne_result_cb-wrapper@2
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_disfavoredOverload public func cb_int_const_ne_result_cb(_ p: Span<CInt>) -> UnsafeBufferPointer<CInt> {|}}
 //   expected-remark@3{{macro content: |    let n = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    let _pPtr = p.withUnsafeBufferPointer {|}}

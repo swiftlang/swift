@@ -4,8 +4,8 @@
 // RUN: %empty-directory(%t)
 // RUN: split-file --leading-lines %s %t
 
-// The expected notes point into the SafeFFCall wrappers of the C functions,
-// so test.h is verified too, including the wrappers.
+// The expected notes point at the C declarations, so test.h is verified too,
+// including the SafeFFCall wrappers of the C functions.
 // RUN: %target-verify-safe-ff-impl %t/test.swift -import-bridging-header %t/test.h -verify-additional-file %t/test.h -enable-experimental-feature SafeForeignFunctionImpl
 
 // Checks the errors for `@c @implementation` functions with safe parameter
@@ -42,54 +42,58 @@
 //     is Optional;
 //   - `impl_wrong_label`: a label, `x`, on a parameter that has none;
 //   - `impl_dropped_counts`: it drops counts that must be kept;
-//   - `impl_swapped`: its parameters are swapped.
+//   - `impl_swapped`: its parameters are swapped;
+//   - `impl_early_adopter`: it's spelled `@_objcImplementation`, and takes a
+//     buffer pointer instead of a span. It should be an error, not a warning;
+//     once that spelling is rejected for SafeFFImpl (#95735), this case can
+//     go.
 
 //--- test.swift
 @c @implementation
-// expected-error@+3{{'@implementation' global function 'cb_int_mut_impl_unsafe_buffer_pointer' parameter 1 has type 'UnsafeBufferPointer<CInt>' (aka 'UnsafeBufferPointer<Int32>'), but the corresponding safe wrapper has parameter type 'UnsafeMutableBufferPointer<CInt>' (aka 'UnsafeMutableBufferPointer<Int32>')}} {{children:
-//   expected-note@#cb_int_mut_impl_unsafe_buffer_pointer-wrapper{{this safe wrapper was synthesized for the matching C declaration}}
+// expected-error@+3{{'@implementation' global function 'cb_int_mut_impl_unsafe_buffer_pointer' parameter 1 has type 'UnsafeBufferPointer<CInt>' (aka 'UnsafeBufferPointer<Int32>'), but the matching C declaration requires 'UnsafeMutableBufferPointer<CInt>' (aka 'UnsafeMutableBufferPointer<Int32>')}} {{children:
+//   expected-note@#cb_int_mut_impl_unsafe_buffer_pointer{{'cb_int_mut_impl_unsafe_buffer_pointer' can be implemented in Swift as '@c @implementation func cb_int_mut_impl_unsafe_buffer_pointer(_ p: UnsafeMutableBufferPointer<CInt>)'}}
 // }}
 public func cb_int_mut_impl_unsafe_buffer_pointer(_ p: UnsafeBufferPointer<CInt>) {}
 
 @c @implementation
-// expected-error@+3{{'@implementation' global function 'cb_int_mut_ne_impl_span' parameter 1 has type 'Span<CInt>' (aka 'Span<Int32>'), but the corresponding safe wrapper has parameter type 'MutableSpan<CInt>' (aka 'MutableSpan<Int32>')}} {{children:
-//   expected-note@#cb_int_mut_ne_impl_span-wrapper{{this safe wrapper was synthesized for the matching C declaration}}
+// expected-error@+3{{'@implementation' global function 'cb_int_mut_ne_impl_span' parameter 1 has type 'Span<CInt>' (aka 'Span<Int32>'), but the matching C declaration requires 'MutableSpan<CInt>' (aka 'MutableSpan<Int32>')}} {{children:
+//   expected-note@#cb_int_mut_ne_impl_span{{'cb_int_mut_ne_impl_span' can be implemented in Swift as '@c @implementation func cb_int_mut_ne_impl_span(_ p: inout MutableSpan<CInt>)'}}
 // }}
 public func cb_int_mut_ne_impl_span(_ p: Span<CInt>) {}
 
 @c @implementation
-// expected-error@+3{{'@implementation' global function 'cb_int_mut_ne_impl_consuming' parameter 1 is declared 'consuming', but the corresponding safe wrapper parameter is 'inout'}} {{children:
-//   expected-note@#cb_int_mut_ne_impl_consuming-wrapper{{this safe wrapper was synthesized for the matching C declaration}}
+// expected-error@+3{{'@implementation' global function 'cb_int_mut_ne_impl_consuming' parameter 1 is declared 'consuming', but the matching C declaration requires 'inout'}} {{children:
+//   expected-note@#cb_int_mut_ne_impl_consuming{{'cb_int_mut_ne_impl_consuming' can be implemented in Swift as '@c @implementation func cb_int_mut_ne_impl_consuming(_ p: inout MutableSpan<CInt>)'}}
 // }}
 public func cb_int_mut_ne_impl_consuming(_ p: consuming MutableSpan<CInt>) {}
 
 @c @implementation
-// expected-error@+3{{'@implementation' global function 'cb_int_const_ne_impl_unsafe_buffer_pointer' parameter 1 has type 'UnsafeBufferPointer<CInt>' (aka 'UnsafeBufferPointer<Int32>'), but the corresponding safe wrapper has parameter type 'Span<CInt>' (aka 'Span<Int32>')}} {{children:
-//   expected-note@#cb_int_const_ne_impl_unsafe_buffer_pointer-wrapper{{this safe wrapper was synthesized for the matching C declaration}}
+// expected-error@+3{{'@implementation' global function 'cb_int_const_ne_impl_unsafe_buffer_pointer' parameter 1 has type 'UnsafeBufferPointer<CInt>' (aka 'UnsafeBufferPointer<Int32>'), but the matching C declaration requires 'Span<CInt>' (aka 'Span<Int32>')}} {{children:
+//   expected-note@#cb_int_const_ne_impl_unsafe_buffer_pointer{{'cb_int_const_ne_impl_unsafe_buffer_pointer' can be implemented in Swift as '@c @implementation func cb_int_const_ne_impl_unsafe_buffer_pointer(_ p: Span<CInt>)'}}
 // }}
 public func cb_int_const_ne_impl_unsafe_buffer_pointer(_ p: UnsafeBufferPointer<CInt>) {}
 
 @c @implementation
-// expected-error@+3{{'@implementation' global function 'cb_int_const_ne_impl_inout_mutable_span' parameter 1 has type 'MutableSpan<CInt>' (aka 'MutableSpan<Int32>'), but the corresponding safe wrapper has parameter type 'Span<CInt>' (aka 'Span<Int32>')}} {{children:
-//   expected-note@#cb_int_const_ne_impl_inout_mutable_span-wrapper{{this safe wrapper was synthesized for the matching C declaration}}
+// expected-error@+3{{'@implementation' global function 'cb_int_const_ne_impl_inout_mutable_span' parameter 1 has type 'MutableSpan<CInt>' (aka 'MutableSpan<Int32>'), but the matching C declaration requires 'Span<CInt>' (aka 'Span<Int32>')}} {{children:
+//   expected-note@#cb_int_const_ne_impl_inout_mutable_span{{'cb_int_const_ne_impl_inout_mutable_span' can be implemented in Swift as '@c @implementation func cb_int_const_ne_impl_inout_mutable_span(_ p: Span<CInt>)'}}
 // }}
 public func cb_int_const_ne_impl_inout_mutable_span(_ p: inout MutableSpan<CInt>) {}
 
 @c @implementation
-// expected-error@+3{{'@implementation' global function 'cb_int_const_ne_impl_inout' parameter 1 is declared 'inout', but the corresponding safe wrapper parameter is 'default'}} {{children:
-//   expected-note@#cb_int_const_ne_impl_inout-wrapper{{this safe wrapper was synthesized for the matching C declaration}}
+// expected-error@+3{{'@implementation' global function 'cb_int_const_ne_impl_inout' parameter 1 is declared 'inout', but the matching C declaration requires 'default'}} {{children:
+//   expected-note@#cb_int_const_ne_impl_inout{{'cb_int_const_ne_impl_inout' can be implemented in Swift as '@c @implementation func cb_int_const_ne_impl_inout(_ p: Span<CInt>)'}}
 // }}
 public func cb_int_const_ne_impl_inout(_ p: inout Span<CInt>) {}
 
 @c @implementation
-// expected-error@+3{{'@implementation' global function 'cb_int_const_ne_impl_element_int' parameter 1 has type 'Span<Int>', but the corresponding safe wrapper has parameter type 'Span<CInt>' (aka 'Span<Int32>')}} {{children:
-//   expected-note@#cb_int_const_ne_impl_element_int-wrapper{{this safe wrapper was synthesized for the matching C declaration}}
+// expected-error@+3{{'@implementation' global function 'cb_int_const_ne_impl_element_int' parameter 1 has type 'Span<Int>', but the matching C declaration requires 'Span<CInt>' (aka 'Span<Int32>')}} {{children:
+//   expected-note@#cb_int_const_ne_impl_element_int{{'cb_int_const_ne_impl_element_int' can be implemented in Swift as '@c @implementation func cb_int_const_ne_impl_element_int(_ p: Span<CInt>)'}}
 // }}
 public func cb_int_const_ne_impl_element_int(_ p: Span<Int>) {}
 
 @c @implementation
-// expected-error@+3{{'@implementation' global function 'cb_int_const_ne_impl_raw_span' parameter 1 has type 'RawSpan', but the corresponding safe wrapper has parameter type 'Span<CInt>' (aka 'Span<Int32>')}} {{children:
-//   expected-note@#cb_int_const_ne_impl_raw_span-wrapper{{this safe wrapper was synthesized for the matching C declaration}}
+// expected-error@+3{{'@implementation' global function 'cb_int_const_ne_impl_raw_span' parameter 1 has type 'RawSpan', but the matching C declaration requires 'Span<CInt>' (aka 'Span<Int32>')}} {{children:
+//   expected-note@#cb_int_const_ne_impl_raw_span{{'cb_int_const_ne_impl_raw_span' can be implemented in Swift as '@c @implementation func cb_int_const_ne_impl_raw_span(_ p: Span<CInt>)'}}
 // }}
 public func cb_int_const_ne_impl_raw_span(_ p: RawSpan) {}
 
@@ -98,53 +102,53 @@ public func cb_int_const_ne_impl_raw_span(_ p: RawSpan) {}
 public func cb_int_const_ne_impl_wrong_label(x p: Span<CInt>) {}
 
 @c @implementation
-// expected-error@+3{{'@implementation' global function 'cb_int_const_ne_impl_optional' parameter 1 has type 'Span<CInt>?' (aka 'Optional<Span<Int32>>'), but the corresponding safe wrapper has parameter type 'Span<CInt>' (aka 'Span<Int32>')}} {{children:
-//   expected-note@#cb_int_const_ne_impl_optional-wrapper{{this safe wrapper was synthesized for the matching C declaration}}
+// expected-error@+3{{'@implementation' global function 'cb_int_const_ne_impl_optional' parameter 1 has type 'Span<CInt>?' (aka 'Optional<Span<Int32>>'), but the matching C declaration requires 'Span<CInt>' (aka 'Span<Int32>')}} {{children:
+//   expected-note@#cb_int_const_ne_impl_optional{{'cb_int_const_ne_impl_optional' can be implemented in Swift as '@c @implementation func cb_int_const_ne_impl_optional(_ p: Span<CInt>)'}}
 // }}
 public func cb_int_const_ne_impl_optional(_ p: Span<CInt>?) {}
 
 @c @implementation
-// expected-error@+6{{'@implementation' global function 'cb_int_const_ne_two_impl_swapped' parameter 1 has type 'UnsafeBufferPointer<CInt>' (aka 'UnsafeBufferPointer<Int32>'), but the corresponding safe wrapper has parameter type 'Span<CInt>' (aka 'Span<Int32>')}} {{children:
-//   expected-note@#cb_int_const_ne_two_impl_swapped-wrapper{{this safe wrapper was synthesized for the matching C declaration}}
+// expected-error@+6{{'@implementation' global function 'cb_int_const_ne_two_impl_swapped' parameter 1 has type 'UnsafeBufferPointer<CInt>' (aka 'UnsafeBufferPointer<Int32>'), but the matching C declaration requires 'Span<CInt>' (aka 'Span<Int32>')}} {{children:
+//   expected-note@#cb_int_const_ne_two_impl_swapped{{'cb_int_const_ne_two_impl_swapped' can be implemented in Swift as '@c @implementation func cb_int_const_ne_two_impl_swapped(_ a: Span<CInt>, _ b: UnsafeBufferPointer<CInt>)'}}
 // }}
-// expected-error@+3{{'@implementation' global function 'cb_int_const_ne_two_impl_swapped' parameter 2 has type 'Span<CInt>' (aka 'Span<Int32>'), but the corresponding safe wrapper has parameter type 'UnsafeBufferPointer<CInt>' (aka 'UnsafeBufferPointer<Int32>')}} {{children:
-//   expected-note@#cb_int_const_ne_two_impl_swapped-wrapper{{this safe wrapper was synthesized for the matching C declaration}}
+// expected-error@+3{{'@implementation' global function 'cb_int_const_ne_two_impl_swapped' parameter 2 has type 'Span<CInt>' (aka 'Span<Int32>'), but the matching C declaration requires 'UnsafeBufferPointer<CInt>' (aka 'UnsafeBufferPointer<Int32>')}} {{children:
+//   expected-note@#cb_int_const_ne_two_impl_swapped{{'cb_int_const_ne_two_impl_swapped' can be implemented in Swift as '@c @implementation func cb_int_const_ne_two_impl_swapped(_ a: Span<CInt>, _ b: UnsafeBufferPointer<CInt>)'}}
 // }}
 public func cb_int_const_ne_two_impl_swapped(_ b: UnsafeBufferPointer<CInt>, _ a: Span<CInt>) {}
 
 @c @implementation
-// expected-error@+3{{'@implementation' global function 'cb_int_const_ne_nonnull_impl_optional' parameter 1 has type 'Span<CInt>?' (aka 'Optional<Span<Int32>>'), but the corresponding safe wrapper has parameter type 'Span<CInt>' (aka 'Span<Int32>')}} {{children:
-//   expected-note@#cb_int_const_ne_nonnull_impl_optional-wrapper{{this safe wrapper was synthesized for the matching C declaration}}
+// expected-error@+3{{'@implementation' global function 'cb_int_const_ne_nonnull_impl_optional' parameter 1 has type 'Span<CInt>?' (aka 'Optional<Span<Int32>>'), but the matching C declaration requires 'Span<CInt>' (aka 'Span<Int32>')}} {{children:
+//   expected-note@#cb_int_const_ne_nonnull_impl_optional{{'cb_int_const_ne_nonnull_impl_optional' can be implemented in Swift as '@c @implementation func cb_int_const_ne_nonnull_impl_optional(_ p: Span<CInt>)'}}
 // }}
 public func cb_int_const_ne_nonnull_impl_optional(_ p: Span<CInt>?) {}
 
 @c @implementation
-// expected-error@+3{{'@implementation' global function 'cb_int_const_ne_nullable_impl_optional' parameter 1 has type 'Span<CInt>?' (aka 'Optional<Span<Int32>>'), but the corresponding safe wrapper has parameter type 'Span<CInt>' (aka 'Span<Int32>')}} {{children:
-//   expected-note@#cb_int_const_ne_nullable_impl_optional-wrapper{{this safe wrapper was synthesized for the matching C declaration}}
+// expected-error@+3{{'@implementation' global function 'cb_int_const_ne_nullable_impl_optional' parameter 1 has type 'Span<CInt>?' (aka 'Optional<Span<Int32>>'), but the matching C declaration requires 'Span<CInt>' (aka 'Span<Int32>')}} {{children:
+//   expected-note@#cb_int_const_ne_nullable_impl_optional{{'cb_int_const_ne_nullable_impl_optional' can be implemented in Swift as '@c @implementation func cb_int_const_ne_nullable_impl_optional(_ p: Span<CInt>)'}}
 // }}
 public func cb_int_const_ne_nullable_impl_optional(_ p: Span<CInt>?) {}
 
 @c @implementation
-// expected-error@+3{{'@implementation' global function 'cbon_int_mut_ne_nullable_impl_non_optional' parameter 1 has type 'MutableSpan<CInt>' (aka 'MutableSpan<Int32>'), but the corresponding safe wrapper has parameter type 'MutableSpan<CInt>?' (aka 'Optional<MutableSpan<Int32>>')}} {{children:
-//   expected-note@#cbon_int_mut_ne_nullable_impl_non_optional-wrapper{{this safe wrapper was synthesized for the matching C declaration}}
+// expected-error@+3{{'@implementation' global function 'cbon_int_mut_ne_nullable_impl_non_optional' parameter 1 has type 'MutableSpan<CInt>' (aka 'MutableSpan<Int32>'), but the matching C declaration requires 'MutableSpan<CInt>?' (aka 'Optional<MutableSpan<Int32>>')}} {{children:
+//   expected-note@#cbon_int_mut_ne_nullable_impl_non_optional{{'cbon_int_mut_ne_nullable_impl_non_optional' can be implemented in Swift as '@c @implementation func cbon_int_mut_ne_nullable_impl_non_optional(_ p: inout MutableSpan<CInt>?)'}}
 // }}
 public func cbon_int_mut_ne_nullable_impl_non_optional(_ p: inout MutableSpan<CInt>) {}
 
 @c @implementation
-// expected-error@+3{{'@implementation' global function 'cbon_int_const_impl_optional' parameter 1 has type 'UnsafeBufferPointer<CInt>?' (aka 'Optional<UnsafeBufferPointer<Int32>>'), but the corresponding safe wrapper has parameter type 'UnsafeBufferPointer<CInt>' (aka 'UnsafeBufferPointer<Int32>')}} {{children:
-//   expected-note@#cbon_int_const_impl_optional-wrapper{{this safe wrapper was synthesized for the matching C declaration}}
+// expected-error@+3{{'@implementation' global function 'cbon_int_const_impl_optional' parameter 1 has type 'UnsafeBufferPointer<CInt>?' (aka 'Optional<UnsafeBufferPointer<Int32>>'), but the matching C declaration requires 'UnsafeBufferPointer<CInt>' (aka 'UnsafeBufferPointer<Int32>')}} {{children:
+//   expected-note@#cbon_int_const_impl_optional{{'cbon_int_const_impl_optional' can be implemented in Swift as '@c @implementation func cbon_int_const_impl_optional(_ p: UnsafeBufferPointer<CInt>)'}}
 // }}
 public func cbon_int_const_impl_optional(_ p: UnsafeBufferPointer<CInt>?) {}
 
 @c @implementation
-// expected-error@+3{{'@implementation' global function 'cbon_int_const_ne_nonnull_impl_optional' parameter 1 has type 'Span<CInt>?' (aka 'Optional<Span<Int32>>'), but the corresponding safe wrapper has parameter type 'Span<CInt>' (aka 'Span<Int32>')}} {{children:
-//   expected-note@#cbon_int_const_ne_nonnull_impl_optional-wrapper{{this safe wrapper was synthesized for the matching C declaration}}
+// expected-error@+3{{'@implementation' global function 'cbon_int_const_ne_nonnull_impl_optional' parameter 1 has type 'Span<CInt>?' (aka 'Optional<Span<Int32>>'), but the matching C declaration requires 'Span<CInt>' (aka 'Span<Int32>')}} {{children:
+//   expected-note@#cbon_int_const_ne_nonnull_impl_optional{{'cbon_int_const_ne_nonnull_impl_optional' can be implemented in Swift as '@c @implementation func cbon_int_const_ne_nonnull_impl_optional(_ p: Span<CInt>)'}}
 // }}
 public func cbon_int_const_ne_nonnull_impl_optional(_ p: Span<CInt>?) {}
 
 @c @implementation
-// expected-error@+3{{'@implementation' global function 'cbon_int_const_ne_nullable_impl_non_optional' parameter 1 has type 'Span<CInt>' (aka 'Span<Int32>'), but the corresponding safe wrapper has parameter type 'Span<CInt>?' (aka 'Optional<Span<Int32>>')}} {{children:
-//   expected-note@#cbon_int_const_ne_nullable_impl_non_optional-wrapper{{this safe wrapper was synthesized for the matching C declaration}}
+// expected-error@+3{{'@implementation' global function 'cbon_int_const_ne_nullable_impl_non_optional' parameter 1 has type 'Span<CInt>' (aka 'Span<Int32>'), but the matching C declaration requires 'Span<CInt>?' (aka 'Optional<Span<Int32>>')}} {{children:
+//   expected-note@#cbon_int_const_ne_nullable_impl_non_optional{{'cbon_int_const_ne_nullable_impl_non_optional' can be implemented in Swift as '@c @implementation func cbon_int_const_ne_nullable_impl_non_optional(_ p: Span<CInt>?)'}}
 // }}
 public func cbon_int_const_ne_nullable_impl_non_optional(_ p: Span<CInt>) {}
 
@@ -153,22 +157,28 @@ public func cbon_int_const_ne_nullable_impl_non_optional(_ p: Span<CInt>) {}
 public func sb_void_mut_compound_impl_dropped_counts(_ p: UnsafeMutableRawBufferPointer) {}
 
 @c @implementation
-// expected-error@+3{{'@implementation' global function 'sb_byte_const_ne_impl_span' parameter 1 has type 'Span<CUnsignedChar>' (aka 'Span<UInt8>'), but the corresponding safe wrapper has parameter type 'RawSpan'}} {{children:
-//   expected-note@#sb_byte_const_ne_impl_span-wrapper{{this safe wrapper was synthesized for the matching C declaration}}
+// expected-error@+3{{'@implementation' global function 'sb_byte_const_ne_impl_span' parameter 1 has type 'Span<CUnsignedChar>' (aka 'Span<UInt8>'), but the matching C declaration requires 'RawSpan'}} {{children:
+//   expected-note@#sb_byte_const_ne_impl_span{{'sb_byte_const_ne_impl_span' can be implemented in Swift as '@c @implementation func sb_byte_const_ne_impl_span(_ p: RawSpan)'}}
 // }}
 public func sb_byte_const_ne_impl_span(_ p: Span<CUnsignedChar>) {}
 
 @c @implementation
-// expected-error@+3{{'@implementation' global function 'sb_opaque_mut_impl_unsafe_mutable_raw_buffer_pointer' parameter 1 has type 'UnsafeMutableRawBufferPointer', but the corresponding safe wrapper has parameter type 'UnsafeRawBufferPointer'}} {{children:
-//   expected-note@#sb_opaque_mut_impl_unsafe_mutable_raw_buffer_pointer-wrapper{{this safe wrapper was synthesized for the matching C declaration}}
+// expected-error@+3{{'@implementation' global function 'sb_opaque_mut_impl_unsafe_mutable_raw_buffer_pointer' parameter 1 has type 'UnsafeMutableRawBufferPointer', but the matching C declaration requires 'UnsafeRawBufferPointer'}} {{children:
+//   expected-note@#sb_opaque_mut_impl_unsafe_mutable_raw_buffer_pointer{{'sb_opaque_mut_impl_unsafe_mutable_raw_buffer_pointer' can be implemented in Swift as '@c @implementation func sb_opaque_mut_impl_unsafe_mutable_raw_buffer_pointer(_ p: UnsafeRawBufferPointer)'}}
 // }}
 public func sb_opaque_mut_impl_unsafe_mutable_raw_buffer_pointer(_ p: UnsafeMutableRawBufferPointer) {}
 
 @c @implementation
-// expected-error@+3{{'@implementation' global function 'sb_opaque_mut_ne_impl_inout_mutable_raw_span' parameter 1 has type 'MutableRawSpan', but the corresponding safe wrapper has parameter type 'RawSpan'}} {{children:
-//   expected-note@#sb_opaque_mut_ne_impl_inout_mutable_raw_span-wrapper{{this safe wrapper was synthesized for the matching C declaration}}
+// expected-error@+3{{'@implementation' global function 'sb_opaque_mut_ne_impl_inout_mutable_raw_span' parameter 1 has type 'MutableRawSpan', but the matching C declaration requires 'RawSpan'}} {{children:
+//   expected-note@#sb_opaque_mut_ne_impl_inout_mutable_raw_span{{'sb_opaque_mut_ne_impl_inout_mutable_raw_span' can be implemented in Swift as '@c @implementation func sb_opaque_mut_ne_impl_inout_mutable_raw_span(_ p: RawSpan)'}}
 // }}
 public func sb_opaque_mut_ne_impl_inout_mutable_raw_span(_ p: inout MutableRawSpan) {}
+
+@c @_objcImplementation
+// expected-error@+3{{'@implementation' global function 'cb_int_const_ne_impl_early_adopter' parameter 1 has type 'UnsafeBufferPointer<CInt>' (aka 'UnsafeBufferPointer<Int32>'), but the matching C declaration requires 'Span<CInt>' (aka 'Span<Int32>')}} {{children:
+//   expected-note@#cb_int_const_ne_impl_early_adopter{{'cb_int_const_ne_impl_early_adopter' can be implemented in Swift as '@c @implementation func cb_int_const_ne_impl_early_adopter(_ p: Span<CInt>)'}}
+// }}
+public func cb_int_const_ne_impl_early_adopter(_ p: UnsafeBufferPointer<CInt>) {}
 
 //--- test.h
 #define __counted_by(x) __attribute__((__counted_by__(x)))
@@ -178,20 +188,18 @@ public func sb_opaque_mut_ne_impl_inout_mutable_raw_span(_ p: inout MutableRawSp
 #define __noescape __attribute__((noescape))
 struct fwd_t;
 
-void cb_int_mut_impl_unsafe_buffer_pointer(int * __counted_by(n) p, int n);
+void cb_int_mut_impl_unsafe_buffer_pointer(int * __counted_by(n) p, int n); // #cb_int_mut_impl_unsafe_buffer_pointer
 // expected-expansion@-1:74{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   #cb_int_mut_impl_unsafe_buffer_pointer-wrapper@2
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @_disfavoredOverload public func cb_int_mut_impl_unsafe_buffer_pointer(_ p: UnsafeMutableBufferPointer<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let n = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    return unsafe cb_int_mut_impl_unsafe_buffer_pointer(p.baseAddress, n)|}}
 //   expected-remark@5{{macro content: |}|}}
 // }}
 
-void cb_int_mut_ne_impl_span(int * __counted_by(n) __noescape p, int n);
+void cb_int_mut_ne_impl_span(int * __counted_by(n) __noescape p, int n); // #cb_int_mut_ne_impl_span
 // expected-expansion@-1:71{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   #cb_int_mut_ne_impl_span-wrapper@2
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public func cb_int_mut_ne_impl_span(_ p: inout MutableSpan<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let n = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    let _pPtr = p.withUnsafeMutableBufferPointer {|}}
@@ -204,10 +212,9 @@ void cb_int_mut_ne_impl_span(int * __counted_by(n) __noescape p, int n);
 //   expected-remark@11{{macro content: |}|}}
 // }}
 
-void cb_int_mut_ne_impl_consuming(int * __counted_by(n) __noescape p, int n);
+void cb_int_mut_ne_impl_consuming(int * __counted_by(n) __noescape p, int n); // #cb_int_mut_ne_impl_consuming
 // expected-expansion@-1:76{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   #cb_int_mut_ne_impl_consuming-wrapper@2
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public func cb_int_mut_ne_impl_consuming(_ p: inout MutableSpan<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let n = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    let _pPtr = p.withUnsafeMutableBufferPointer {|}}
@@ -220,10 +227,9 @@ void cb_int_mut_ne_impl_consuming(int * __counted_by(n) __noescape p, int n);
 //   expected-remark@11{{macro content: |}|}}
 // }}
 
-void cb_int_const_ne_impl_unsafe_buffer_pointer(const int * __counted_by(n) __noescape p, int n);
+void cb_int_const_ne_impl_unsafe_buffer_pointer(const int * __counted_by(n) __noescape p, int n); // #cb_int_const_ne_impl_unsafe_buffer_pointer
 // expected-expansion@-1:96{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   #cb_int_const_ne_impl_unsafe_buffer_pointer-wrapper@2
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_disfavoredOverload public func cb_int_const_ne_impl_unsafe_buffer_pointer(_ p: Span<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let n = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    let _pPtr = p.withUnsafeBufferPointer {|}}
@@ -236,10 +242,9 @@ void cb_int_const_ne_impl_unsafe_buffer_pointer(const int * __counted_by(n) __no
 //   expected-remark@11{{macro content: |}|}}
 // }}
 
-void cb_int_const_ne_impl_inout_mutable_span(const int * __counted_by(n) __noescape p, int n);
+void cb_int_const_ne_impl_inout_mutable_span(const int * __counted_by(n) __noescape p, int n); // #cb_int_const_ne_impl_inout_mutable_span
 // expected-expansion@-1:93{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   #cb_int_const_ne_impl_inout_mutable_span-wrapper@2
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_disfavoredOverload public func cb_int_const_ne_impl_inout_mutable_span(_ p: Span<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let n = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    let _pPtr = p.withUnsafeBufferPointer {|}}
@@ -252,10 +257,9 @@ void cb_int_const_ne_impl_inout_mutable_span(const int * __counted_by(n) __noesc
 //   expected-remark@11{{macro content: |}|}}
 // }}
 
-void cb_int_const_ne_impl_inout(const int * __counted_by(n) __noescape p, int n);
+void cb_int_const_ne_impl_inout(const int * __counted_by(n) __noescape p, int n); // #cb_int_const_ne_impl_inout
 // expected-expansion@-1:80{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   #cb_int_const_ne_impl_inout-wrapper@2
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_disfavoredOverload public func cb_int_const_ne_impl_inout(_ p: Span<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let n = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    let _pPtr = p.withUnsafeBufferPointer {|}}
@@ -268,10 +272,9 @@ void cb_int_const_ne_impl_inout(const int * __counted_by(n) __noescape p, int n)
 //   expected-remark@11{{macro content: |}|}}
 // }}
 
-void cb_int_const_ne_impl_element_int(const int * __counted_by(n) __noescape p, int n);
+void cb_int_const_ne_impl_element_int(const int * __counted_by(n) __noescape p, int n); // #cb_int_const_ne_impl_element_int
 // expected-expansion@-1:86{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   #cb_int_const_ne_impl_element_int-wrapper@2
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_disfavoredOverload public func cb_int_const_ne_impl_element_int(_ p: Span<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let n = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    let _pPtr = p.withUnsafeBufferPointer {|}}
@@ -284,10 +287,9 @@ void cb_int_const_ne_impl_element_int(const int * __counted_by(n) __noescape p, 
 //   expected-remark@11{{macro content: |}|}}
 // }}
 
-void cb_int_const_ne_impl_raw_span(const int * __counted_by(n) __noescape p, int n);
+void cb_int_const_ne_impl_raw_span(const int * __counted_by(n) __noescape p, int n); // #cb_int_const_ne_impl_raw_span
 // expected-expansion@-1:83{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   #cb_int_const_ne_impl_raw_span-wrapper@2
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_disfavoredOverload public func cb_int_const_ne_impl_raw_span(_ p: Span<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let n = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    let _pPtr = p.withUnsafeBufferPointer {|}}
@@ -315,10 +317,9 @@ void cb_int_const_ne_impl_wrong_label(const int * __counted_by(n) __noescape p, 
 //   expected-remark@11{{macro content: |}|}}
 // }}
 
-void cb_int_const_ne_impl_optional(const int * __counted_by(n) __noescape p, int n);
+void cb_int_const_ne_impl_optional(const int * __counted_by(n) __noescape p, int n); // #cb_int_const_ne_impl_optional
 // expected-expansion@-1:83{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   #cb_int_const_ne_impl_optional-wrapper@2
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_disfavoredOverload public func cb_int_const_ne_impl_optional(_ p: Span<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let n = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    let _pPtr = p.withUnsafeBufferPointer {|}}
@@ -331,10 +332,9 @@ void cb_int_const_ne_impl_optional(const int * __counted_by(n) __noescape p, int
 //   expected-remark@11{{macro content: |}|}}
 // }}
 
-void cb_int_const_ne_two_impl_swapped(const int * __counted_by(n) __noescape a, const int * __counted_by(m) b, int n, int m);
+void cb_int_const_ne_two_impl_swapped(const int * __counted_by(n) __noescape a, const int * __counted_by(m) b, int n, int m); // #cb_int_const_ne_two_impl_swapped
 // expected-expansion@-1:124{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   #cb_int_const_ne_two_impl_swapped-wrapper@2
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_disfavoredOverload public func cb_int_const_ne_two_impl_swapped(_ a: Span<CInt>, _ b: UnsafeBufferPointer<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let n = CInt(exactly: a.count)!|}}
 //   expected-remark@4{{macro content: |    let m = CInt(exactly: b.count)!|}}
@@ -348,10 +348,9 @@ void cb_int_const_ne_two_impl_swapped(const int * __counted_by(n) __noescape a, 
 //   expected-remark@12{{macro content: |}|}}
 // }}
 
-void cb_int_const_ne_nonnull_impl_optional(const int * _Nonnull __counted_by(n) __noescape p, int n);
+void cb_int_const_ne_nonnull_impl_optional(const int * _Nonnull __counted_by(n) __noescape p, int n); // #cb_int_const_ne_nonnull_impl_optional
 // expected-expansion@-1:100{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   #cb_int_const_ne_nonnull_impl_optional-wrapper@2
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_disfavoredOverload public func cb_int_const_ne_nonnull_impl_optional(_ p: Span<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let n = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    let _pPtr = p.withUnsafeBufferPointer {|}}
@@ -364,10 +363,9 @@ void cb_int_const_ne_nonnull_impl_optional(const int * _Nonnull __counted_by(n) 
 //   expected-remark@11{{macro content: |}|}}
 // }}
 
-void cb_int_const_ne_nullable_impl_optional(const int * _Nullable __counted_by(n) __noescape p, int n);
+void cb_int_const_ne_nullable_impl_optional(const int * _Nullable __counted_by(n) __noescape p, int n); // #cb_int_const_ne_nullable_impl_optional
 // expected-expansion@-1:102{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   #cb_int_const_ne_nullable_impl_optional-wrapper@2
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_disfavoredOverload public func cb_int_const_ne_nullable_impl_optional(_ p: Span<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let n = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    let _pPtr = p.withUnsafeBufferPointer {|}}
@@ -380,10 +378,9 @@ void cb_int_const_ne_nullable_impl_optional(const int * _Nullable __counted_by(n
 //   expected-remark@11{{macro content: |}|}}
 // }}
 
-void cbon_int_mut_ne_nullable_impl_non_optional(int * _Nullable __counted_by_or_null(n) __noescape p, int n);
+void cbon_int_mut_ne_nullable_impl_non_optional(int * _Nullable __counted_by_or_null(n) __noescape p, int n); // #cbon_int_mut_ne_nullable_impl_non_optional
 // expected-expansion@-1:108{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   #cbon_int_mut_ne_nullable_impl_non_optional-wrapper@2
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public func cbon_int_mut_ne_nullable_impl_non_optional(_ p: inout MutableSpan<CInt>?) {|}}
 //   expected-remark@3{{macro content: |    let n = CInt(exactly: p?.count ?? 0)!|}}
 //   expected-remark@4{{macro content: |    let _pPtr = p?.withUnsafeMutableBufferPointer {|}}
@@ -396,10 +393,9 @@ void cbon_int_mut_ne_nullable_impl_non_optional(int * _Nullable __counted_by_or_
 //   expected-remark@11{{macro content: |}|}}
 // }}
 
-void cbon_int_const_impl_optional(const int * __counted_by_or_null(n) p, int n);
+void cbon_int_const_impl_optional(const int * __counted_by_or_null(n) p, int n); // #cbon_int_const_impl_optional
 // expected-expansion@-1:79{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   #cbon_int_const_impl_optional-wrapper@2
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @_disfavoredOverload public func cbon_int_const_impl_optional(_ p: UnsafeBufferPointer<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let n = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    return unsafe cbon_int_const_impl_optional(p.baseAddress, n)|}}
@@ -407,10 +403,9 @@ void cbon_int_const_impl_optional(const int * __counted_by_or_null(n) p, int n);
 // }}
 
 // expected-warning@+1{{combining '__counted_by_or_null' and '_Nonnull'; did you mean '__counted_by' instead?}}
-void cbon_int_const_ne_nonnull_impl_optional(const int * _Nonnull __counted_by_or_null(n) __noescape p, int n);
+void cbon_int_const_ne_nonnull_impl_optional(const int * _Nonnull __counted_by_or_null(n) __noescape p, int n); // #cbon_int_const_ne_nonnull_impl_optional
 // expected-expansion@-1:110{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   #cbon_int_const_ne_nonnull_impl_optional-wrapper@2
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_disfavoredOverload public func cbon_int_const_ne_nonnull_impl_optional(_ p: Span<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let n = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    let _pPtr = p.withUnsafeBufferPointer {|}}
@@ -423,10 +418,9 @@ void cbon_int_const_ne_nonnull_impl_optional(const int * _Nonnull __counted_by_o
 //   expected-remark@11{{macro content: |}|}}
 // }}
 
-void cbon_int_const_ne_nullable_impl_non_optional(const int * _Nullable __counted_by_or_null(n) __noescape p, int n);
+void cbon_int_const_ne_nullable_impl_non_optional(const int * _Nullable __counted_by_or_null(n) __noescape p, int n); // #cbon_int_const_ne_nullable_impl_non_optional
 // expected-expansion@-1:116{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   #cbon_int_const_ne_nullable_impl_non_optional-wrapper@2
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_disfavoredOverload public func cbon_int_const_ne_nullable_impl_non_optional(_ p: Span<CInt>?) {|}}
 //   expected-remark@3{{macro content: |    let n = CInt(exactly: p?.count ?? 0)!|}}
 //   expected-remark@4{{macro content: |    let _pPtr = p?.withUnsafeBufferPointer {|}}
@@ -456,10 +450,9 @@ void sb_void_mut_compound_impl_dropped_counts(void * __sized_by(size * len) p, i
 //   expected-remark@13{{macro content: |}|}}
 // }}
 
-void sb_byte_const_ne_impl_span(const unsigned char * __sized_by(n) __noescape p, int n);
+void sb_byte_const_ne_impl_span(const unsigned char * __sized_by(n) __noescape p, int n); // #sb_byte_const_ne_impl_span
 // expected-expansion@-1:88{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   #sb_byte_const_ne_impl_span-wrapper@2
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_disfavoredOverload public func sb_byte_const_ne_impl_span(_ p: RawSpan) {|}}
 //   expected-remark@3{{macro content: |    let n = CInt(exactly: p.byteCount)!|}}
 //   expected-remark@4{{macro content: |    let _pPtr = p.withUnsafeBytes {|}}
@@ -472,20 +465,18 @@ void sb_byte_const_ne_impl_span(const unsigned char * __sized_by(n) __noescape p
 //   expected-remark@11{{macro content: |}|}}
 // }}
 
-void sb_opaque_mut_impl_unsafe_mutable_raw_buffer_pointer(struct fwd_t * __sized_by(n) p, int n);
+void sb_opaque_mut_impl_unsafe_mutable_raw_buffer_pointer(struct fwd_t * __sized_by(n) p, int n); // #sb_opaque_mut_impl_unsafe_mutable_raw_buffer_pointer
 // expected-expansion@-1:96{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   #sb_opaque_mut_impl_unsafe_mutable_raw_buffer_pointer-wrapper@2
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @_disfavoredOverload public func sb_opaque_mut_impl_unsafe_mutable_raw_buffer_pointer(_ p: UnsafeRawBufferPointer) {|}}
 //   expected-remark@3{{macro content: |    let n = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    return unsafe sb_opaque_mut_impl_unsafe_mutable_raw_buffer_pointer(OpaquePointer(p.baseAddress), n)|}}
 //   expected-remark@5{{macro content: |}|}}
 // }}
 
-void sb_opaque_mut_ne_impl_inout_mutable_raw_span(struct fwd_t * __sized_by(n) __noescape p, int n);
+void sb_opaque_mut_ne_impl_inout_mutable_raw_span(struct fwd_t * __sized_by(n) __noescape p, int n); // #sb_opaque_mut_ne_impl_inout_mutable_raw_span
 // expected-expansion@-1:99{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   #sb_opaque_mut_ne_impl_inout_mutable_raw_span-wrapper@2
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_disfavoredOverload public func sb_opaque_mut_ne_impl_inout_mutable_raw_span(_ p: RawSpan) {|}}
 //   expected-remark@3{{macro content: |    let n = CInt(exactly: p.byteCount)!|}}
 //   expected-remark@4{{macro content: |    let _pPtr = p.withUnsafeBytes {|}}
@@ -495,5 +486,20 @@ void sb_opaque_mut_ne_impl_inout_mutable_raw_span(struct fwd_t * __sized_by(n) _
 //   expected-remark@8{{macro content: |        _fixLifetime(p)|}}
 //   expected-remark@9{{macro content: |    }|}}
 //   expected-remark@10{{macro content: |    return unsafe sb_opaque_mut_ne_impl_inout_mutable_raw_span(OpaquePointer(_pPtr.baseAddress), n)|}}
+//   expected-remark@11{{macro content: |}|}}
+// }}
+
+void cb_int_const_ne_impl_early_adopter(const int * __counted_by(n) __noescape p, int n); // #cb_int_const_ne_impl_early_adopter
+// expected-expansion@-1:88{{
+//   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
+//   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_disfavoredOverload public func cb_int_const_ne_impl_early_adopter(_ p: Span<CInt>) {|}}
+//   expected-remark@3{{macro content: |    let n = CInt(exactly: p.count)!|}}
+//   expected-remark@4{{macro content: |    let _pPtr = p.withUnsafeBufferPointer {|}}
+//   expected-remark@5{{macro content: |        unsafe $0|}}
+//   expected-remark@6{{macro content: |    }|}}
+//   expected-remark@7{{macro content: |    defer {|}}
+//   expected-remark@8{{macro content: |        _fixLifetime(p)|}}
+//   expected-remark@9{{macro content: |    }|}}
+//   expected-remark@10{{macro content: |    return unsafe cb_int_const_ne_impl_early_adopter(_pPtr.baseAddress, n)|}}
 //   expected-remark@11{{macro content: |}|}}
 // }}
