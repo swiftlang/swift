@@ -232,6 +232,14 @@ bool fixDeclarationObjCName(InFlightDiagnostic &diag, const Decl *decl,
                             ObjCSelector name, ObjCSelector targetName,
                             bool ignoreImpliedName = false);
 
+/// Checks the safe `@c @implementation` function \p safeAFD, whose signature
+/// uses safe-interop types, against the C function \p importedAFD it
+/// implements: its signature must be the one derived from the C declaration.
+///
+/// \returns true if an error was diagnosed.
+bool diagnoseSafeFFImplSignature(AbstractFunctionDecl *safeAFD,
+                                 AbstractFunctionDecl *importedAFD);
+
 } // end namespace swift
 
 #endif // SWIFT_SEMA_TYPE_CHECK_OBJC_H

@@ -34,6 +34,7 @@
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/StringExtras.h"
 #include "swift/ClangImporter/ClangImporter.h"
+#include "swift/ClangImporter/ClangImporterRequests.h"
 #include "swift/Parse/Lexer.h"
 
 #include "clang/AST/DeclCXX.h"
@@ -5286,7 +5287,107 @@ public:
                                  {getAttr()->CategoryName});
     fixDeclarationObjCName(diag, decl, ObjCSelector(), correctSelector);
   }
+
+  /// Checks that the safe `@c @implementation` this ObjCImplementationChecker
+  /// was created for has the expected declaration of \p importedAFD, the
+  /// imported C function it implements. Its parameters are not those of
+  /// \p importedAFD, so matchRequirements() cannot compare the two. Returns
+  /// true if an error was diagnosed.
+  bool diagnoseSafeFFImplSignature(AbstractFunctionDecl *importedAFD) {
+    auto *safeFD = cast<FuncDecl>(decl);
+    ASTContext &ctx = safeFD->getASTContext();
+    // Use ctx.Diags rather than this class's `diagnose`, which turns errors
+    // into warnings for the early-adopter `@_objcImplementation` spelling. If
+    // this check fails, no C entry point is generated, so a warning would leave
+    // the C symbol missing until link time. This can use `diagnose` once that
+    // spelling is rejected for SafeFFImpl (#95735).
+    DiagnosticEngine &diags = ctx.Diags;
+    FuncDecl *expected = evaluateOrDefault(
+        ctx.evaluator, ExpectedSafeFFImplDeclRequest{importedAFD}, nullptr);
+    if (!expected) {
+      diags.diagnoseWithNotes(
+          diags.diagnose(getAttr()->getLocation(),
+                         diag::implementation_safe_no_annotations, safeFD),
+          [&] {
+            diags.diagnose(importedAFD,
+                           diag::implementation_safe_no_signature_here,
+                           importedAFD);
+          });
+      return true;
+    }
+
+    // Each error has a note showing the expected declaration.
+    auto noteExpected = [&] {
+      std::string printed;
+      llvm::raw_string_ostream os(printed);
+      PrintOptions options = PrintOptions::printForDiagnostics(
+          AccessLevel::Private, ctx.TypeCheckerOpts.PrintFullConvention);
+      options.PrintAccess = false;
+      // Keep the declaration on one line, so the note can quote it.
+      options.PrintLongAttrsOnSeparateLines = false;
+      expected->print(os, options);
+      diags.diagnose(importedAFD, diag::implementation_safe_signature_here,
+                     importedAFD, printed);
+    };
+
+    auto *safeParams = safeFD->getParameters();
+    auto *expectedParams = expected->getParameters();
+    if (safeParams->size() != expectedParams->size()) {
+      diags.diagnoseWithNotes(
+          diags.diagnose(safeFD, diag::implementation_safe_param_count_mismatch,
+                         safeFD, safeParams->size(), expectedParams->size()),
+          noteExpected);
+      return true;
+    }
+
+    bool diagnosed = false;
+    for (unsigned i = 0, n = safeParams->size(); i != n; ++i) {
+      auto *safeParam = safeParams->get(i);
+      auto *expectedParam = expectedParams->get(i);
+      Type safeType = safeParam->getInterfaceType();
+      Type expectedType = expectedParam->getInterfaceType();
+      if (!safeType->isEqual(expectedType)) {
+        diags.diagnoseWithNotes(
+            diags.diagnose(safeParam,
+                           diag::implementation_safe_param_type_mismatch,
+                           safeFD, i + 1, safeType, expectedType),
+            noteExpected);
+        diagnosed = true;
+        continue;
+      }
+      // The types can match while the parameter is passed differently, e.g. a
+      // `MutableSpan` that must be `inout`.
+      if (safeParam->getSpecifier() == expectedParam->getSpecifier())
+        continue;
+      diags.diagnoseWithNotes(
+          diags.diagnose(
+              safeParam, diag::implementation_safe_param_ownership_mismatch,
+              safeFD, i + 1,
+              getNameForParamSpecifier(safeParam->getSpecifier()),
+              getNameForParamSpecifier(expectedParam->getSpecifier())),
+          noteExpected);
+      diagnosed = true;
+    }
+
+    // The generated entry point returns what the implementation returns.
+    Type safeResult = safeFD->getResultInterfaceType();
+    Type expectedResult = expected->getResultInterfaceType();
+    if (!safeResult->isEqual(expectedResult)) {
+      diags.diagnoseWithNotes(
+          diags.diagnose(safeFD, diag::implementation_safe_result_type_mismatch,
+                         safeFD, safeResult, expectedResult),
+          noteExpected);
+      diagnosed = true;
+    }
+    return diagnosed;
+  }
 };
+}
+
+bool swift::diagnoseSafeFFImplSignature(AbstractFunctionDecl *safeAFD,
+                                        AbstractFunctionDecl *importedAFD) {
+  return ObjCImplementationChecker(safeAFD).diagnoseSafeFFImplSignature(
+      importedAFD);
 }
 
 evaluator::SideEffect TypeCheckObjCImplementationRequest::
