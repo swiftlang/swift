@@ -264,18 +264,6 @@ public:
   bool operator!=(Identifier RHS) const { return !(*this==RHS); }
 
   bool operator<(Identifier RHS) const { return Pointer < RHS.Pointer; }
-  
-  static Identifier getEmptyKey() {
-    uintptr_t Val = static_cast<uintptr_t>(-1);
-    Val <<= NumLowBitsAvailable;
-    return Identifier((const char*)Val);
-  }
-
-  static Identifier getTombstoneKey() {
-    uintptr_t Val = static_cast<uintptr_t>(-2);
-    Val <<= NumLowBitsAvailable;
-    return Identifier((const char*)Val);
-  }
 
 #endif // #ifdef NOT_COMPILED_WITH_SWIFT_PURE_BRIDGING_MODE
 
