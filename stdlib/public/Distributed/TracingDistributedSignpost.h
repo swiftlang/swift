@@ -58,6 +58,7 @@ namespace distributed {
 namespace trace {
 
 extern os_log_t DistributedRemoteCallsLog;
+extern os_log_t DistributedRemoteCallsCompactLog;
 extern swift::once_t LogsToken;
 extern bool TracingEnabled;
 
@@ -88,7 +89,9 @@ inline bool distributed_trace_is_enabled() {
   if (!runtime::trace::tracingReady())
     return false;
   swift::once(LogsToken, setupLogs, nullptr);
-  return TracingEnabled && os_signpost_enabled(DistributedRemoteCallsLog);
+  return TracingEnabled &&
+         (os_signpost_enabled(DistributedRemoteCallsLog) ||
+          os_signpost_enabled(DistributedRemoteCallsCompactLog));
 }
 
 // ==== ------------------------------------------------------------------------
@@ -144,12 +147,12 @@ inline uint64_t distributed_encode_arguments_begin(HeapObject *localTargetActor,
                                                    size_t argumentCount) {
   ENSURE_LOGS(0);
 
-  if (!os_signpost_enabled(DistributedRemoteCallsLog))
+  if (!os_signpost_enabled(DistributedRemoteCallsCompactLog))
     return 0;
 
-  auto id = os_signpost_id_generate(DistributedRemoteCallsLog);
+  auto id = os_signpost_id_generate(DistributedRemoteCallsCompactLog);
   os_signpost_interval_begin(
-      DistributedRemoteCallsLog, id,
+      DistributedRemoteCallsCompactLog, id,
       SWIFT_LOG_DISTRIBUTED_OUTBOUND_ENCODE_ARGUMENTS_NAME,
       "actor=%p"
       " target=%{public}s"
@@ -167,11 +170,11 @@ inline void distributed_encode_arguments_end(uint64_t intervalId,
 
   ENSURE_LOGS();
 
-  if (!os_signpost_enabled(DistributedRemoteCallsLog))
+  if (!os_signpost_enabled(DistributedRemoteCallsCompactLog))
     return;
 
   os_signpost_interval_end(
-      DistributedRemoteCallsLog, intervalId,
+      DistributedRemoteCallsCompactLog, intervalId,
       SWIFT_LOG_DISTRIBUTED_OUTBOUND_ENCODE_ARGUMENTS_NAME,
       "success=%{bool}d"
       " errorType=%{public}s",
@@ -231,12 +234,12 @@ inline uint64_t distributed_decode_arguments_begin(HeapObject *localTargetActor,
                                                    const char *targetIdentifier) {
   ENSURE_LOGS(0);
 
-  if (!os_signpost_enabled(DistributedRemoteCallsLog))
+  if (!os_signpost_enabled(DistributedRemoteCallsCompactLog))
     return 0;
 
-  auto id = os_signpost_id_generate(DistributedRemoteCallsLog);
+  auto id = os_signpost_id_generate(DistributedRemoteCallsCompactLog);
   os_signpost_interval_begin(
-      DistributedRemoteCallsLog, id,
+      DistributedRemoteCallsCompactLog, id,
       SWIFT_LOG_DISTRIBUTED_INBOUND_DECODE_ARGUMENTS_NAME,
       "actor=%p"
       " target=%{public}s",
@@ -253,11 +256,11 @@ inline void distributed_decode_arguments_end(uint64_t intervalId,
 
   ENSURE_LOGS();
 
-  if (!os_signpost_enabled(DistributedRemoteCallsLog))
+  if (!os_signpost_enabled(DistributedRemoteCallsCompactLog))
     return;
 
   os_signpost_interval_end(
-      DistributedRemoteCallsLog, intervalId,
+      DistributedRemoteCallsCompactLog, intervalId,
       SWIFT_LOG_DISTRIBUTED_INBOUND_DECODE_ARGUMENTS_NAME,
       "argumentCount=%ld"
       " success=%{bool}d"
@@ -271,12 +274,12 @@ inline uint64_t distributed_invoke_target_begin(HeapObject *localTargetActor,
                                                 const char *targetIdentifier) {
   ENSURE_LOGS(0);
 
-  if (!os_signpost_enabled(DistributedRemoteCallsLog))
+  if (!os_signpost_enabled(DistributedRemoteCallsCompactLog))
     return 0;
 
-  auto id = os_signpost_id_generate(DistributedRemoteCallsLog);
+  auto id = os_signpost_id_generate(DistributedRemoteCallsCompactLog);
   os_signpost_interval_begin(
-      DistributedRemoteCallsLog, id,
+      DistributedRemoteCallsCompactLog, id,
       SWIFT_LOG_DISTRIBUTED_INBOUND_INVOKE_TARGET_NAME,
       "actor=%p"
       " target=%{public}s",
@@ -292,11 +295,11 @@ inline void distributed_invoke_target_end(uint64_t intervalId,
 
   ENSURE_LOGS();
 
-  if (!os_signpost_enabled(DistributedRemoteCallsLog))
+  if (!os_signpost_enabled(DistributedRemoteCallsCompactLog))
     return;
 
   os_signpost_interval_end(
-      DistributedRemoteCallsLog, intervalId,
+      DistributedRemoteCallsCompactLog, intervalId,
       SWIFT_LOG_DISTRIBUTED_INBOUND_INVOKE_TARGET_NAME,
       "success=%{bool}d"
       " errorType=%{public}s",
@@ -312,12 +315,12 @@ inline void distributed_find_accessible_function(const char *targetName,
                                                  const void *funcPtr) {
   ENSURE_LOGS();
 
-  if (!os_signpost_enabled(DistributedRemoteCallsLog))
+  if (!os_signpost_enabled(DistributedRemoteCallsCompactLog))
     return;
 
-  auto id = os_signpost_id_generate(DistributedRemoteCallsLog);
+  auto id = os_signpost_id_generate(DistributedRemoteCallsCompactLog);
   os_signpost_event_emit(
-      DistributedRemoteCallsLog, id,
+      DistributedRemoteCallsCompactLog, id,
       SWIFT_LOG_DISTRIBUTED_INBOUND_FIND_ACCESSIBLE_FUNCTION_NAME,
       "targetName=%{public}.*s"
       " accessibleFunctionRecord=%p"
@@ -336,12 +339,12 @@ inline void distributed_invoke_result_handler(HeapObject *localTargetActor,
                                               const char *errorType) {
   ENSURE_LOGS();
 
-  if (!os_signpost_enabled(DistributedRemoteCallsLog))
+  if (!os_signpost_enabled(DistributedRemoteCallsCompactLog))
     return;
 
-  auto id = os_signpost_id_generate(DistributedRemoteCallsLog);
+  auto id = os_signpost_id_generate(DistributedRemoteCallsCompactLog);
   os_signpost_event_emit(
-      DistributedRemoteCallsLog, id,
+      DistributedRemoteCallsCompactLog, id,
       SWIFT_LOG_DISTRIBUTED_INBOUND_INVOKE_RESULT_HANDLER_NAME,
       "actor=%p"
       " target=%{public}s"
