@@ -98,7 +98,7 @@ extension HiddenNS {
 
 extension HiddenStruct {
   // CHECK-DAG: define hidden {{.*}}i32 @_ZNK12HiddenStruct3getEv(
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public func get() -> Int32 { value }
 }
 
@@ -106,11 +106,11 @@ extension VisibleStruct {
   // DEFAULT-DAG: define{{( protected)?}} {{.*}}i32 @_ZNK13VisibleStruct3getEv(
   // TESTING-DAG: define{{( protected)?}} {{.*}}i32 @_ZNK13VisibleStruct3getEv(
   // FVIS-HIDDEN-DAG: define hidden {{.*}}i32 @_ZNK13VisibleStruct3getEv(
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public func get() -> Int32 { value }
 
   // CHECK-DAG: define hidden {{.*}}i32 @_ZNK13VisibleStruct9hiddenGetEv(
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public func hiddenGet() -> Int32 { value }
 }
 

@@ -64,7 +64,7 @@ extension HiddenNS {
 }
 
 extension HiddenStruct {
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public func get() -> Int32 { value }
   // expected-warning@-1 {{instance method 'get()' is declared 'public' but will not be exported, because C++ function 'HiddenStruct::get' has hidden visibility}}{{3-10=}}
 }
