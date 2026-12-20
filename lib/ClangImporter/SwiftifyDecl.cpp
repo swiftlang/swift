@@ -2012,6 +2012,12 @@ synthesizeExpectedSafeFFImplDecl(ClangImporter::Implementation &Impl,
       importedFD->getResultInterfaceType(), dc);
   decl->setImplicitlyUnwrappedOptional(
       importedFD->isImplicitlyUnwrappedOptional());
+  // Explicit, like the attributes the user writes, so that a diagnostic that
+  // prints the declaration shows them.
+  decl->getAttrs().add(new (ctx) CDeclAttr(/*Name=*/"", /*Implicit=*/false,
+                                           /*Underscored=*/false));
+  decl->getAttrs().add(new (ctx) ObjCImplementationAttr(
+      Identifier(), SourceLoc(), SourceRange()));
   return decl;
 }
 
