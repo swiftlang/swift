@@ -8,8 +8,8 @@
 
 //--- test.swift
 @c @implementation
-// expected-error@+3{{'@implementation' global function 'mismatch' has result type 'Bool', but the corresponding safe wrapper has result type 'CInt' (aka 'Int32')}} {{children:
-//   expected-note@#mismatch-wrapper{{this safe wrapper was synthesized for the matching C declaration}}
+// expected-error@+3{{'@implementation' global function 'mismatch' has result type 'Bool', but the matching C declaration requires 'CInt' (aka 'Int32')}} {{children:
+//   expected-note@#mismatch{{'mismatch' can be implemented in Swift as '@c @implementation func mismatch(_ x: UnsafeBufferPointer<CInt>) -> CInt'}}
 // }}
 public func mismatch(_ x: UnsafeBufferPointer<CInt>) -> Bool {
   return x.count > 0
@@ -17,27 +17,29 @@ public func mismatch(_ x: UnsafeBufferPointer<CInt>) -> Bool {
 
 // FIXME: add note about noescape
 @c @implementation
-// expected-error@+3{{'@implementation' global function 'escapability_mismatch' parameter 1 has type 'Span<CInt>' (aka 'Span<Int32>'), but the corresponding safe wrapper has parameter type 'UnsafeBufferPointer<CInt>' (aka 'UnsafeBufferPointer<Int32>')}} {{children:
-//   expected-note@#escapability_mismatch-wrapper{{this safe wrapper was synthesized for the matching C declaration}}
+// expected-error@+3{{'@implementation' global function 'escapability_mismatch' parameter 1 has type 'Span<CInt>' (aka 'Span<Int32>'), but the matching C declaration requires 'UnsafeBufferPointer<CInt>' (aka 'UnsafeBufferPointer<Int32>')}} {{children:
+//   expected-note@#escapability_mismatch{{'escapability_mismatch' can be implemented in Swift as '@c @implementation func escapability_mismatch(_ x: UnsafeBufferPointer<CInt>)'}}
 // }}
 public func escapability_mismatch(_ x: Span<CInt>) {}
 
 @c @implementation
-// expected-error@+3{{'@implementation' global function 'ownership_mismatch' parameter 1 is declared 'borrowing', but the corresponding safe wrapper parameter is 'inout'}} {{children:
-//   expected-note@#ownership_mismatch-wrapper{{this safe wrapper was synthesized for the matching C declaration}}
+// expected-error@+3{{'@implementation' global function 'ownership_mismatch' parameter 1 is declared 'borrowing', but the matching C declaration requires 'inout'}} {{children:
+//   expected-note@#ownership_mismatch{{'ownership_mismatch' can be implemented in Swift as '@c @implementation func ownership_mismatch(_ x: inout MutableSpan<CInt>)'}}
 // }}
 public func ownership_mismatch(_ x: borrowing MutableSpan<CInt>) {}
 
 
 @c @implementation
 // expected-error@-1{{cannot lower safe-interop '@implementation' of global function 'unannotated' to a C signature}} {{children:
-//   expected-note@#unannotated{{no safe wrapper was generated for the matching C declaration}}
+//   expected-note@#unannotated{{no safe-interop signature can be derived from the declaration of 'unannotated'}}
 // }}
 public func unannotated(_ p: UnsafeBufferPointer<CInt>, _ len: CInt) {}
 
 // FIXME: look up other functions with the same base name and diagnose further
 @c @implementation
-// expected-error@+1{{'@implementation' global function 'unelided_count' does not match any safe wrapper generated for the matching C declaration}}
+// expected-error@+3{{'@implementation' global function 'unelided_count' has 2 parameters, but the matching C declaration requires 1}} {{children:
+//   expected-note@#unelided_count{{'unelided_count' can be implemented in Swift as '@c @implementation func unelided_count(_ x: Span<CInt>)'}}
+// }}
 public func unelided_count(_ x: Span<CInt>, _ len: CInt) {}
 
 // FIXME: add return buffer support
@@ -49,30 +51,27 @@ public func buffer_return(_ x: UnsafeBufferPointer<CInt>) -> UnsafeBufferPointer
 #define __counted_by(x) __attribute__((__counted_by__(x)))
 #define __noescape __attribute__((noescape))
 
-int mismatch(const int *__counted_by(len) x, int len);
+int mismatch(const int *__counted_by(len) x, int len); // #mismatch
 // expected-expansion@-1:53{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   #mismatch-wrapper@2
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @_disfavoredOverload public func mismatch(_ x: UnsafeBufferPointer<CInt>) -> CInt {|}}
 //   expected-remark@3{{macro content: |    let len = CInt(exactly: x.count)!|}}
 //   expected-remark@4{{macro content: |    return unsafe mismatch(x.baseAddress, len)|}}
 //   expected-remark@5{{macro content: |}|}}
 // }}
 
-void escapability_mismatch(const int *__counted_by(len) x, int len);
+void escapability_mismatch(const int *__counted_by(len) x, int len); // #escapability_mismatch
 // expected-expansion@-1:67{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   #escapability_mismatch-wrapper@2
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @_disfavoredOverload public func escapability_mismatch(_ x: UnsafeBufferPointer<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let len = CInt(exactly: x.count)!|}}
 //   expected-remark@4{{macro content: |    return unsafe escapability_mismatch(x.baseAddress, len)|}}
 //   expected-remark@5{{macro content: |}|}}
 // }}
 
-void ownership_mismatch(int * _Nonnull __counted_by(len) __noescape x, int len);
+void ownership_mismatch(int * _Nonnull __counted_by(len) __noescape x, int len); // #ownership_mismatch
 // expected-expansion@-1:79{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   #ownership_mismatch-wrapper@2
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(x: copy x) @_disfavoredOverload public func ownership_mismatch(_ x: inout MutableSpan<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let len = CInt(exactly: x.count)!|}}
 //   expected-remark@4{{macro content: |    let _xPtr = x.withUnsafeMutableBufferPointer {|}}
@@ -87,7 +86,7 @@ void ownership_mismatch(int * _Nonnull __counted_by(len) __noescape x, int len);
 
 void unannotated(int *p, int len); // #unannotated
 
-void unelided_count(const int * _Nonnull __counted_by(len) __noescape x, int len);
+void unelided_count(const int * _Nonnull __counted_by(len) __noescape x, int len); // #unelided_count
 // expected-expansion@-1:81{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_disfavoredOverload public func unelided_count(_ x: Span<CInt>) {|}}

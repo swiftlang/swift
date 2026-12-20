@@ -4,14 +4,8 @@
 // RUN: %empty-directory(%t)
 // RUN: split-file --leading-lines %s %t
 
-// Check the errors for the implementations. The diagnostics in test.h, which
-// include remarks for the SafeFFCall wrappers of the C declarations, are
-// ignored here.
-// RUN: %target-verify-safe-ff-impl %t/test.swift -import-bridging-header %t/test.h -verify-ignore-unrelated -enable-experimental-feature SafeForeignFunctionImpl
-
-// Check the diagnostics in test.h. header_diagnostics.swift uses none of the C
-// functions, so no wrapper is expanded.
-// RUN: %target-verify-safe-ff-impl %t/header_diagnostics.swift -import-bridging-header %t/test.h -verify-additional-file %t/test.h -enable-experimental-feature SafeForeignFunctionImpl
+// The notes point at the C declarations, so test.h is verified too.
+// RUN: %target-verify-safe-ff-impl-diagnostics %t/test.swift -import-bridging-header %t/test.h -verify-additional-file %t/test.h -enable-experimental-feature SafeForeignFunctionImpl
 
 // Checks that safe `@c @implementation` functions are rejected when the C
 // function has a bounds annotation that SafeFFImpl doesn't support, on the
@@ -41,143 +35,125 @@
 //   `const int * __single`.
 
 //--- test.swift
-// expected-error@+2{{cannot generate a C entry point for safe-interop '@implementation' of global function 'result_cb_int_mut_deref'; its parameters do not correspond to the generated safe wrapper}}
+// expected-error@+3{{cannot lower safe-interop '@implementation' of global function 'result_cb_int_mut_deref' to a C signature}} {{children:
+//   expected-note@#result_cb_int_mut_deref{{no safe-interop signature can be derived from the declaration of 'result_cb_int_mut_deref'}}
+// }}
 @c @implementation
 public func result_cb_int_mut_deref(_ q: Span<CInt>, _ len: UnsafeMutablePointer<CInt>!) -> UnsafeMutablePointer<CInt>! {
   fatalError()
 }
-// expected-expansion@-1:2{{
-//   expected-remark@1{{macro content: ||}}
-// }}
 
-// expected-error@+2{{cannot generate a C entry point for safe-interop '@implementation' of global function 'result_cb_opaque_mut'; its parameters do not correspond to the generated safe wrapper}}
+// expected-error@+3{{cannot lower safe-interop '@implementation' of global function 'result_cb_opaque_mut' to a C signature}} {{children:
+//   expected-note@#result_cb_opaque_mut{{no safe-interop signature can be derived from the declaration of 'result_cb_opaque_mut'}}
+// }}
 @c @implementation
 public func result_cb_opaque_mut(_ q: Span<CInt>, _ m: CInt) -> OpaquePointer! {
   fatalError()
 }
-// expected-expansion@-1:2{{
-//   expected-remark@1{{macro content: ||}}
-// }}
 
-// expected-error@+2{{cannot generate a C entry point for safe-interop '@implementation' of global function 'result_cbon_int_mut_deref'; its parameters do not correspond to the generated safe wrapper}}
+// expected-error@+3{{cannot lower safe-interop '@implementation' of global function 'result_cbon_int_mut_deref' to a C signature}} {{children:
+//   expected-note@#result_cbon_int_mut_deref{{no safe-interop signature can be derived from the declaration of 'result_cbon_int_mut_deref'}}
+// }}
 @c @implementation
 public func result_cbon_int_mut_deref(_ q: Span<CInt>, _ len: UnsafeMutablePointer<CInt>!) -> UnsafeMutablePointer<CInt>! {
   fatalError()
 }
-// expected-expansion@-1:2{{
-//   expected-remark@1{{macro content: ||}}
-// }}
 
-// expected-error@+2{{cannot generate a C entry point for safe-interop '@implementation' of global function 'result_cbon_opaque_mut'; its parameters do not correspond to the generated safe wrapper}}
+// expected-error@+3{{cannot lower safe-interop '@implementation' of global function 'result_cbon_opaque_mut' to a C signature}} {{children:
+//   expected-note@#result_cbon_opaque_mut{{no safe-interop signature can be derived from the declaration of 'result_cbon_opaque_mut'}}
+// }}
 @c @implementation
 public func result_cbon_opaque_mut(_ q: Span<CInt>, _ m: CInt) -> OpaquePointer! {
   fatalError()
 }
-// expected-expansion@-1:2{{
-//   expected-remark@1{{macro content: ||}}
-// }}
 
-// expected-error@+2{{cannot generate a C entry point for safe-interop '@implementation' of global function 'result_sb_int_mut'; its parameters do not correspond to the generated safe wrapper}}
+// expected-error@+3{{cannot lower safe-interop '@implementation' of global function 'result_sb_int_mut' to a C signature}} {{children:
+//   expected-note@#result_sb_int_mut{{no safe-interop signature can be derived from the declaration of 'result_sb_int_mut'}}
+// }}
 @c @implementation
 public func result_sb_int_mut(_ q: Span<CInt>, _ m: CInt) -> UnsafeMutablePointer<CInt>! {
   fatalError()
 }
-// expected-expansion@-1:2{{
-//   expected-remark@1{{macro content: ||}}
-// }}
 
-// expected-error@+2{{cannot generate a C entry point for safe-interop '@implementation' of global function 'result_sbon_int_mut'; its parameters do not correspond to the generated safe wrapper}}
+// expected-error@+3{{cannot lower safe-interop '@implementation' of global function 'result_sbon_int_mut' to a C signature}} {{children:
+//   expected-note@#result_sbon_int_mut{{no safe-interop signature can be derived from the declaration of 'result_sbon_int_mut'}}
+// }}
 @c @implementation
 public func result_sbon_int_mut(_ q: Span<CInt>, _ m: CInt) -> UnsafeMutablePointer<CInt>! {
   fatalError()
 }
-// expected-expansion@-1:2{{
-//   expected-remark@1{{macro content: ||}}
-// }}
 
-// expected-error@+2{{cannot generate a C entry point for safe-interop '@implementation' of global function 'cb_int_mut_deref'; its parameters do not correspond to the generated safe wrapper}}
+// expected-error@+3{{cannot lower safe-interop '@implementation' of global function 'cb_int_mut_deref' to a C signature}} {{children:
+//   expected-note@#cb_int_mut_deref{{no safe-interop signature can be derived from the declaration of 'cb_int_mut_deref'}}
+// }}
 @c @implementation
 public func cb_int_mut_deref(_ p: UnsafeMutablePointer<CInt>!, _ len: UnsafeMutablePointer<CInt>!, _ q: Span<CInt>) {}
-// expected-expansion@-1:119{{
-//   expected-remark@1{{macro content: ||}}
-// }}
 
-// expected-error@+2{{cannot generate a C entry point for safe-interop '@implementation' of global function 'cb_opaque_mut'; its parameters do not correspond to the generated safe wrapper}}
+// expected-error@+3{{cannot lower safe-interop '@implementation' of global function 'cb_opaque_mut' to a C signature}} {{children:
+//   expected-note@#cb_opaque_mut{{no safe-interop signature can be derived from the declaration of 'cb_opaque_mut'}}
+// }}
 @c @implementation
 public func cb_opaque_mut(_ p: OpaquePointer!, _ m: CInt, _ q: Span<CInt>) {}
-// expected-expansion@-1:78{{
-//   expected-remark@1{{macro content: ||}}
-// }}
 
-// expected-error@+2{{cannot generate a C entry point for safe-interop '@implementation' of global function 'sb_int_mut'; its parameters do not correspond to the generated safe wrapper}}
+// expected-error@+3{{cannot lower safe-interop '@implementation' of global function 'sb_int_mut' to a C signature}} {{children:
+//   expected-note@#sb_int_mut{{no safe-interop signature can be derived from the declaration of 'sb_int_mut'}}
+// }}
 @c @implementation
 public func sb_int_mut(_ p: UnsafeMutablePointer<CInt>!, _ m: CInt, _ q: Span<CInt>) {}
-// expected-expansion@-1:88{{
-//   expected-remark@1{{macro content: ||}}
-// }}
 
-// expected-error@+2{{cannot generate a C entry point for safe-interop '@implementation' of global function 'single_int_const'; its parameters do not correspond to the generated safe wrapper}}
+// expected-error@+3{{cannot lower safe-interop '@implementation' of global function 'single_int_const' to a C signature}} {{children:
+//   expected-note@#single_int_const{{no safe-interop signature can be derived from the declaration of 'single_int_const'}}
+// }}
 @c @implementation
 public func single_int_const(_ p: UnsafePointer<CInt>!, _ q: Span<CInt>) {}
-// expected-expansion@-1:76{{
-//   expected-remark@1{{macro content: ||}}
-// }}
 
-// expected-error@+2{{cannot generate a C entry point for safe-interop '@implementation' of global function 'ended_by_int_const'; its parameters do not correspond to the generated safe wrapper}}
+// expected-error@+3{{cannot lower safe-interop '@implementation' of global function 'ended_by_int_const' to a C signature}} {{children:
+//   expected-note@#ended_by_int_const{{no safe-interop signature can be derived from the declaration of 'ended_by_int_const'}}
+// }}
 @c @implementation
 public func ended_by_int_const(_ p: UnsafePointer<CInt>!, _ end: UnsafePointer<CInt>!, _ q: Span<CInt>) {}
-// expected-expansion@-1:107{{
-//   expected-remark@1{{macro content: ||}}
-// }}
 
-// expected-error@+2{{cannot generate a C entry point for safe-interop '@implementation' of global function 'terminated_by_int_const'; its parameters do not correspond to the generated safe wrapper}}
+// expected-error@+3{{cannot lower safe-interop '@implementation' of global function 'terminated_by_int_const' to a C signature}} {{children:
+//   expected-note@#terminated_by_int_const{{no safe-interop signature can be derived from the declaration of 'terminated_by_int_const'}}
+// }}
 @c @implementation
 public func terminated_by_int_const(_ p: UnsafePointer<CInt>!, _ q: Span<CInt>) {}
-// expected-expansion@-1:83{{
-//   expected-remark@1{{macro content: ||}}
-// }}
 
-// expected-error@+2{{cannot generate a C entry point for safe-interop '@implementation' of global function 'null_terminated_char_const'; its parameters do not correspond to the generated safe wrapper}}
+// expected-error@+3{{cannot lower safe-interop '@implementation' of global function 'null_terminated_char_const' to a C signature}} {{children:
+//   expected-note@#null_terminated_char_const{{no safe-interop signature can be derived from the declaration of 'null_terminated_char_const'}}
+// }}
 @c @implementation
 public func null_terminated_char_const(_ p: UnsafePointer<CChar>!, _ q: Span<CInt>) {}
-// expected-expansion@-1:87{{
-//   expected-remark@1{{macro content: ||}}
-// }}
 
-// expected-error@+2{{cannot generate a C entry point for safe-interop '@implementation' of global function 'single_int_const_typedef'; its parameters do not correspond to the generated safe wrapper}}
+// expected-error@+3{{cannot lower safe-interop '@implementation' of global function 'single_int_const_typedef' to a C signature}} {{children:
+//   expected-note@#single_int_const_typedef{{no safe-interop signature can be derived from the declaration of 'single_int_const_typedef'}}
+// }}
 @c @implementation
 public func single_int_const_typedef(_ p: UnsafePointer<CInt>!, _ q: Span<CInt>) {}
-// expected-expansion@-1:84{{
-//   expected-remark@1{{macro content: ||}}
-// }}
 
-// expected-error@+2{{cannot generate a C entry point for safe-interop '@implementation' of global function 'result_single_int_const'; its parameters do not correspond to the generated safe wrapper}}
+// expected-error@+3{{cannot lower safe-interop '@implementation' of global function 'result_single_int_const' to a C signature}} {{children:
+//   expected-note@#result_single_int_const{{no safe-interop signature can be derived from the declaration of 'result_single_int_const'}}
+// }}
 @c @implementation
 public func result_single_int_const(_ q: Span<CInt>) -> UnsafePointer<CInt>! { fatalError() }
-// expected-expansion@-1:94{{
-//   expected-remark@1{{macro content: ||}}
-// }}
 
-// expected-error@+2{{cannot generate a C entry point for safe-interop '@implementation' of global function 'result_ended_by_int_const'; its parameters do not correspond to the generated safe wrapper}}
+// expected-error@+3{{cannot lower safe-interop '@implementation' of global function 'result_ended_by_int_const' to a C signature}} {{children:
+//   expected-note@#result_ended_by_int_const{{no safe-interop signature can be derived from the declaration of 'result_ended_by_int_const'}}
+// }}
 @c @implementation
 public func result_ended_by_int_const(_ q: Span<CInt>, _ end: UnsafePointer<CInt>!) -> UnsafePointer<CInt>! { fatalError() }
-// expected-expansion@-1:125{{
-//   expected-remark@1{{macro content: ||}}
-// }}
 
-// expected-error@+2{{cannot generate a C entry point for safe-interop '@implementation' of global function 'result_terminated_by_int_const'; its parameters do not correspond to the generated safe wrapper}}
+// expected-error@+3{{cannot lower safe-interop '@implementation' of global function 'result_terminated_by_int_const' to a C signature}} {{children:
+//   expected-note@#result_terminated_by_int_const{{no safe-interop signature can be derived from the declaration of 'result_terminated_by_int_const'}}
+// }}
 @c @implementation
 public func result_terminated_by_int_const(_ q: Span<CInt>) -> UnsafePointer<CInt>! { fatalError() }
-// expected-expansion@-1:101{{
-//   expected-remark@1{{macro content: ||}}
-// }}
 
-// expected-error@+2{{cannot generate a C entry point for safe-interop '@implementation' of global function 'result_null_terminated_char_const'; its parameters do not correspond to the generated safe wrapper}}
+// expected-error@+3{{cannot lower safe-interop '@implementation' of global function 'result_null_terminated_char_const' to a C signature}} {{children:
+//   expected-note@#result_null_terminated_char_const{{no safe-interop signature can be derived from the declaration of 'result_null_terminated_char_const'}}
+// }}
 @c @implementation
 public func result_null_terminated_char_const(_ q: Span<CInt>) -> UnsafePointer<CChar>! { fatalError() }
-// expected-expansion@-1:105{{
-//   expected-remark@1{{macro content: ||}}
-// }}
 
 //--- test.h
 #include <ptrcheck.h>
@@ -186,41 +162,38 @@ public func result_null_terminated_char_const(_ q: Span<CInt>) -> UnsafePointer<
 struct fwd_t;
 typedef const int * __single sptr_t;
 
-int * __counted_by(*len) result_cb_int_mut_deref(const int * __counted_by(n) __noescape q, int n, int *len);
+int * __counted_by(*len) result_cb_int_mut_deref(const int * __counted_by(n) __noescape q, int n, int *len); // #result_cb_int_mut_deref
 
-struct fwd_t * __counted_by(m) result_cb_opaque_mut(const int * __counted_by(n) __noescape q, int n, int m);
+struct fwd_t * __counted_by(m) result_cb_opaque_mut(const int * __counted_by(n) __noescape q, int n, int m); // #result_cb_opaque_mut
 
-int * __counted_by_or_null(*len) result_cbon_int_mut_deref(const int * __counted_by(n) __noescape q, int n, int *len);
+int * __counted_by_or_null(*len) result_cbon_int_mut_deref(const int * __counted_by(n) __noescape q, int n, int *len); // #result_cbon_int_mut_deref
 
-struct fwd_t * __counted_by_or_null(m) result_cbon_opaque_mut(const int * __counted_by(n) __noescape q, int n, int m);
+struct fwd_t * __counted_by_or_null(m) result_cbon_opaque_mut(const int * __counted_by(n) __noescape q, int n, int m); // #result_cbon_opaque_mut
 
-int * __sized_by(m) result_sb_int_mut(const int * __counted_by(n) __noescape q, int n, int m);
+int * __sized_by(m) result_sb_int_mut(const int * __counted_by(n) __noescape q, int n, int m); // #result_sb_int_mut
 
-int * __sized_by_or_null(m) result_sbon_int_mut(const int * __counted_by(n) __noescape q, int n, int m);
+int * __sized_by_or_null(m) result_sbon_int_mut(const int * __counted_by(n) __noescape q, int n, int m); // #result_sbon_int_mut
 
-void cb_int_mut_deref(int * __counted_by(*len) p, int *len, const int * __counted_by(n) __noescape q, int n);
+void cb_int_mut_deref(int * __counted_by(*len) p, int *len, const int * __counted_by(n) __noescape q, int n); // #cb_int_mut_deref
 
-void cb_opaque_mut(struct fwd_t * __counted_by(m) p, int m, const int * __counted_by(n) __noescape q, int n);
+void cb_opaque_mut(struct fwd_t * __counted_by(m) p, int m, const int * __counted_by(n) __noescape q, int n); // #cb_opaque_mut
 
-void sb_int_mut(int * __sized_by(m) p, int m, const int * __counted_by(n) __noescape q, int n);
+void sb_int_mut(int * __sized_by(m) p, int m, const int * __counted_by(n) __noescape q, int n); // #sb_int_mut
 
-void single_int_const(const int * __single p, const int * __counted_by(n) __noescape q, int n);
+void single_int_const(const int * __single p, const int * __counted_by(n) __noescape q, int n); // #single_int_const
 
-void ended_by_int_const(const int * __ended_by(end) p, const int *end, const int * __counted_by(n) __noescape q, int n);
+void ended_by_int_const(const int * __ended_by(end) p, const int *end, const int * __counted_by(n) __noescape q, int n); // #ended_by_int_const
 
-void terminated_by_int_const(const int * __terminated_by(-1) p, const int * __counted_by(n) __noescape q, int n);
+void terminated_by_int_const(const int * __terminated_by(-1) p, const int * __counted_by(n) __noescape q, int n); // #terminated_by_int_const
 
-void null_terminated_char_const(const char * __null_terminated p, const int * __counted_by(n) __noescape q, int n);
+void null_terminated_char_const(const char * __null_terminated p, const int * __counted_by(n) __noescape q, int n); // #null_terminated_char_const
 
-void single_int_const_typedef(sptr_t p, const int * __counted_by(n) __noescape q, int n);
+void single_int_const_typedef(sptr_t p, const int * __counted_by(n) __noescape q, int n); // #single_int_const_typedef
 
-const int * __single result_single_int_const(const int * __counted_by(n) __noescape q, int n);
+const int * __single result_single_int_const(const int * __counted_by(n) __noescape q, int n); // #result_single_int_const
 
-const int * __ended_by(end) result_ended_by_int_const(const int * __counted_by(n) __noescape q, int n, const int *end);
+const int * __ended_by(end) result_ended_by_int_const(const int * __counted_by(n) __noescape q, int n, const int *end); // #result_ended_by_int_const
 
-const int * __terminated_by(-1) result_terminated_by_int_const(const int * __counted_by(n) __noescape q, int n);
+const int * __terminated_by(-1) result_terminated_by_int_const(const int * __counted_by(n) __noescape q, int n); // #result_terminated_by_int_const
 
-const char * __null_terminated result_null_terminated_char_const(const int * __counted_by(n) __noescape q, int n);
-
-//--- header_diagnostics.swift
-// Intentionally empty: see the RUN lines.
+const char * __null_terminated result_null_terminated_char_const(const int * __counted_by(n) __noescape q, int n); // #result_null_terminated_char_const
