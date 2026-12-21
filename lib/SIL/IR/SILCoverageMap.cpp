@@ -17,8 +17,8 @@
 
 #include "swift/SIL/SILCoverageMap.h"
 #include "swift/Basic/Assertions.h"
-#include "swift/SIL/SILModule.h"
 #include "llvm/ADT/STLExtras.h"
+#include "swift/SIL/SILModule.h"
 
 using namespace swift;
 
@@ -54,7 +54,7 @@ SILCoverageMap::create(SILModule &M, SourceFile *ParentSourceFile,
 }
 
 SILCoverageMap::SILCoverageMap(SourceFile *ParentSourceFile, uint64_t Hash)
-    : ParentSourceFile(ParentSourceFile), Hash(Hash) {}
+  : ParentSourceFile(ParentSourceFile), Hash(Hash) {}
 
 SILCoverageMap::~SILCoverageMap() {}
 
