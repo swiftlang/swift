@@ -47,6 +47,9 @@
 //     buffer pointer instead of a span. It should be an error, not a warning;
 //     once that spelling is rejected for SafeFFImpl (#95735), this case can
 //     go.
+//
+// The test functions whose C function has no bounds annotations are named
+// after their C declaration instead.
 
 //--- test.swift
 @c @implementation
@@ -179,6 +182,25 @@ public func sb_opaque_mut_ne_impl_inout_mutable_raw_span(_ p: inout MutableRawSp
 //   expected-note@#cb_int_const_ne_impl_early_adopter{{'cb_int_const_ne_impl_early_adopter' can be implemented in Swift as '@c @implementation func cb_int_const_ne_impl_early_adopter(_ p: Span<CInt>)'}}
 // }}
 public func cb_int_const_ne_impl_early_adopter(_ p: UnsafeBufferPointer<CInt>) {}
+
+@c @implementation
+// expected-error@-1{{cannot lower safe-interop '@implementation' of global function 'unannotated_int_const' to a C signature}} {{children:
+//   expected-note@#unannotated_int_const{{no safe-interop signature can be derived from the declaration of 'unannotated_int_const'}}
+// }}
+public func unannotated_int_const(_ p: UnsafeBufferPointer<CInt>) {}
+
+// The selector error is #95187.
+@c @implementation
+// expected-error@+3{{global function cannot be marked '@c' because its result type cannot be represented in C}}
+// expected-note@+2{{Swift structs cannot be represented in C}}
+// expected-error@+1{{selector 'unannotated_int_const_impl_safe_result::' for global function 'unannotated_int_const_impl_safe_result' not found in header; did you mean 'unannotated_int_const_impl_safe_result'?}}
+public func unannotated_int_const_impl_safe_result(_ p: UnsafePointer<CInt>!, _ n: CInt) -> UnsafeBufferPointer<CInt> {}
+
+@c @implementation
+// expected-error@-1{{cannot lower safe-interop '@implementation' of global function 'unannotated_int_const_ne' to a C signature}} {{children:
+//   expected-note@#unannotated_int_const_ne{{no safe-interop signature can be derived from the declaration of 'unannotated_int_const_ne'}}
+// }}
+public func unannotated_int_const_ne(_ p: Span<CInt>, _ n: CInt) {}
 
 //--- test.h
 #define __counted_by(x) __attribute__((__counted_by__(x)))
@@ -503,3 +525,9 @@ void cb_int_const_ne_impl_early_adopter(const int * __counted_by(n) __noescape p
 //   expected-remark@10{{macro content: |    return unsafe cb_int_const_ne_impl_early_adopter(_pPtr.baseAddress, n)|}}
 //   expected-remark@11{{macro content: |}|}}
 // }}
+
+void unannotated_int_const(const int *p, int n); // #unannotated_int_const
+
+const int *unannotated_int_const_impl_safe_result(const int *p, int n);
+
+void unannotated_int_const_ne(const int * __noescape p, int n); // #unannotated_int_const_ne
