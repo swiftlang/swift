@@ -214,6 +214,10 @@ namespace irgen {
 
   Address emitAllocYieldOnceCoroutineBuffer(IRGenFunction &IGF);
   void emitDeallocYieldOnceCoroutineBuffer(IRGenFunction &IGF, Address buffer);
+  void emitYieldOnceCoroutineEntry(IRGenFunction &IGF,
+                                   CanSILFunctionType fnType,
+                                   llvm::Value *buffer,
+                                   llvm::Constant *prototype = nullptr);
   void
   emitYieldOnceCoroutineEntry(IRGenFunction &IGF,
                               CanSILFunctionType coroutineType,

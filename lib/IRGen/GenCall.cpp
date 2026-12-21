@@ -5237,11 +5237,11 @@ static void emitRetconCoroutineEntry(
     IRGenFunction &IGF, CanSILFunctionType fnType, llvm::Value *buffer,
     llvm::Intrinsic::ID idIntrinsic, Size bufferSize, Alignment bufferAlignment,
     ArrayRef<llvm::Value *> extraArguments, llvm::Constant *allocFn,
-    llvm::Constant *deallocFn, ArrayRef<llvm::Value *> finalArguments) {
-  auto prototype =
-    IGF.IGM.getOpaquePtr(
-      IGF.IGM.getAddrOfContinuationPrototype(fnType,
-                                             fnType->getInvocationGenericSignature()));
+    llvm::Constant *deallocFn, ArrayRef<llvm::Value *> finalArguments,
+    llvm::Constant *prototype = nullptr) {
+  if (!prototype)
+    prototype = IGF.IGM.getOpaquePtr(IGF.IGM.getAddrOfContinuationPrototype(
+        fnType, fnType->getInvocationGenericSignature()));
   // Call the right 'llvm.coro.id.retcon' variant.
   SmallVector<llvm::Value *, 8> arguments;
   arguments.push_back(
@@ -5349,12 +5349,12 @@ void irgen::emitAsyncFunctionEntry(IRGenFunction &IGF,
   IGF.setupAsync(asyncContextIndex);
 }
 
-void irgen::emitYieldOnceCoroutineEntry(
-    IRGenFunction &IGF, CanSILFunctionType fnType,
-    NativeCCEntryPointArgumentEmission &emission) {
+void irgen::emitYieldOnceCoroutineEntry(IRGenFunction &IGF,
+                                        CanSILFunctionType fnType,
+                                        llvm::Value *buffer,
+                                        llvm::Constant *prototype) {
   // Use free as our deallocator.
   auto deallocFn = IGF.IGM.getOpaquePtr(IGF.IGM.getFreeFn());
-  auto *buffer = emission.getCoroutineBuffer();
   llvm::SmallVector<llvm::Value *, 2> finalArgs;
   llvm::Constant *allocFn = nullptr;
   if (IGF.getOptions().EmitTypeMallocForCoroFrame) {
@@ -5376,8 +5376,14 @@ void irgen::emitYieldOnceCoroutineEntry(
                            llvm::Intrinsic::coro_id_retcon_once,
                            getYieldOnceCoroutineBufferSize(IGF.IGM),
                            getYieldOnceCoroutineBufferAlignment(IGF.IGM), {},
-                           allocFn, deallocFn, finalArgs);
+                           allocFn, deallocFn, finalArgs, prototype);
+}
 
+void irgen::emitYieldOnceCoroutineEntry(
+    IRGenFunction &IGF, CanSILFunctionType fnType,
+    NativeCCEntryPointArgumentEmission &emission) {
+  auto *buffer = emission.getCoroutineBuffer();
+  emitYieldOnceCoroutineEntry(IGF, fnType, buffer);
 }
 
 void irgen::emitYieldManyCoroutineEntry(

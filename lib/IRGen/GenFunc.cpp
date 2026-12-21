@@ -1323,13 +1323,6 @@ public:
   virtual ~PartialApplicationForwarderEmission() {}
 };
 
-static Size getYieldOnceCoroutineBufferSize(IRGenModule &IGM) {
-  return NumWords_YieldOnceBuffer * IGM.getPointerSize();
-}
-static Alignment getYieldOnceCoroutineBufferAlignment(IRGenModule &IGM) {
-  return IGM.getPointerAlignment();
-}
-
 class SyncPartialApplicationForwarderEmission
     : public PartialApplicationForwarderEmission {
   using super = PartialApplicationForwarderEmission;
@@ -1649,63 +1642,9 @@ public:
           unsubstType->mapTypeOutOfEnvironment()->getCanonicalType()),
         origType->getInvocationGenericSignature()));
 
-    
-    // Use free as our allocator.
-    auto deallocFn = subIGF.IGM.getOpaquePtr(subIGF.IGM.getFreeFn());
-
-    // Call the right 'llvm.coro.id.retcon' variant.
     llvm::Value *buffer = origParams.claimNext();
-    llvm::Value *id;
-    if (subIGF.IGM.getOptions().EmitTypeMallocForCoroFrame) {
-      auto mallocTypeId = subIGF.getMallocTypeId();
-      llvm::Constant *coroAllocFn;
-      if (subIGF.IGM.isTypedAllocationAvailable()) {
-        coroAllocFn =
-            subIGF.IGM.getOpaquePtr(subIGF.IGM.getCoroFrameAllocTypedFn());
-        deallocFn =
-            subIGF.IGM.getOpaquePtr(getCoroFrameDeallocTypedStubFn(subIGF));
-      } else {
-        // Use swift_coroFrameAllocStub to emit our allocator.
-        coroAllocFn =
-            subIGF.IGM.getOpaquePtr(getCoroFrameAllocStubFn(subIGF.IGM));
-      }
-      id = subIGF.Builder.CreateIntrinsicCall(
-        llvm::Intrinsic::coro_id_retcon_once,
-        {llvm::ConstantInt::get(
-             subIGF.IGM.Int32Ty,
-             getYieldOnceCoroutineBufferSize(subIGF.IGM).getValue()),
-         llvm::ConstantInt::get(
-             subIGF.IGM.Int32Ty,
-             getYieldOnceCoroutineBufferAlignment(subIGF.IGM).getValue()),
-         buffer, prototype, coroAllocFn, deallocFn, mallocTypeId});
-    } else {
-      // Use malloc as our allocator.
-      auto allocFn = subIGF.IGM.getOpaquePtr(subIGF.IGM.getMallocFn());
-      id = subIGF.Builder.CreateIntrinsicCall(
-        llvm::Intrinsic::coro_id_retcon_once,
-        {llvm::ConstantInt::get(
-             subIGF.IGM.Int32Ty,
-             getYieldOnceCoroutineBufferSize(subIGF.IGM).getValue()),
-         llvm::ConstantInt::get(
-             subIGF.IGM.Int32Ty,
-             getYieldOnceCoroutineBufferAlignment(subIGF.IGM).getValue()),
-         buffer, prototype, allocFn, deallocFn});
-    }
 
-    // Call 'llvm.coro.begin', just for consistency with the normal pattern.
-    // This serves as a handle that we can pass around to other intrinsics.
-    auto hdl = subIGF.Builder.CreateIntrinsicCall(
-        llvm::Intrinsic::coro_begin,
-        {id, llvm::ConstantPointerNull::get(subIGF.IGM.Int8PtrTy)});
-
-    // Set the coroutine handle; this also flags that is a coroutine so that
-    // e.g. dynamic allocas use the right code generation.
-    subIGF.setCoroutineHandle(hdl);
-
-    auto *pt = subIGF.Builder.IRBuilderBase::CreateAlloca(
-        subIGF.IGM.Int1Ty,
-        /*array size*/ nullptr, "earliest insert point");
-    subIGF.setEarliestInsertionPoint(pt);
+    emitYieldOnceCoroutineEntry(subIGF, origType, buffer, prototype);
   }
 
   void gatherArgumentsFromApply() override {
