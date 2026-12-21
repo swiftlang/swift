@@ -262,12 +262,16 @@ static bool isStringToken(const clang::Token &tok) {
          tok.is(clang::tok::utf8_string_literal);
 }
 
+namespace {
+
 // Describes the kind of string literal we're importing.
 enum class MappedStringLiteralKind {
   CString,  // "string"
   NSString, // @"string"
   CFString  // CFSTR("string")
 };
+
+} // end anonymous namespace
 
 static ValueDecl *importStringLiteral(ClangImporter::Implementation &Impl,
                                       DeclContext *DC,

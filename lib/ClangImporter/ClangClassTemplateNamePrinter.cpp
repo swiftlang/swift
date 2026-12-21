@@ -20,6 +20,8 @@
 using namespace swift;
 using namespace swift::importer;
 
+namespace {
+
 struct TemplateInstantiationNamePrinter
     : clang::TypeVisitor<TemplateInstantiationNamePrinter, std::string> {
   NameImporter *nameImporter;
@@ -269,6 +271,8 @@ struct TemplateArgumentPrinter
     }
   }
 };
+
+} // end anonymous namespace
 
 std::string swift::importer::printClassTemplateSpecializationName(
     const clang::ClassTemplateSpecializationDecl *decl,
