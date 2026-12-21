@@ -7121,7 +7121,6 @@ void IRGenSILFunction::emitDebugInfoAfterAllocStack(AllocStackInst *i,
       VarInfo->Scope->getInlinedFunction()->isTransparent())
     return;
 
-  VarDecl *Decl = i->getDecl();
   auto *DS = VarInfo->Scope;
 
   // Describe the underlying alloca. This way an llvm.dbg.declare intrinsic
@@ -7169,15 +7168,6 @@ void IRGenSILFunction::emitDebugInfoAfterAllocStack(AllocStackInst *i,
         VarInfo->DIExpr.prependElements(
             {SILDIExprElement::createOperator(SILDIExprOperator::Dereference)});
       }
-
-  // Ignore compiler-generated patterns but not optional bindings.
-  if (Decl) {
-    if (auto *Pattern = Decl->getParentPattern()) {
-      if (Pattern->isImplicit() &&
-          Pattern->getKind() != PatternKind::OptionalSome)
-        return;
-    }
-  }
 
   if (DbgTy.getType() && IGM.DebugInfo) {
     SILType SILTy;
@@ -7477,14 +7467,6 @@ void IRGenSILFunction::visitAllocBoxInst(swift::AllocBoxInst *i) {
   setLoweredBox(i, boxWithAddr);
 
   if (i->getDebugScope()->getInlinedFunction()->isTransparent())
-    return;
-
-  // FIXME: This is a workaround to not produce local variables for
-  // capture list arguments like "[weak self]". The better solution
-  // would be to require all variables to be described with a
-  // SILDebugValue(Addr) and then not describe capture list
-  // arguments.
-  if (Name == IGM.Context.Id_self.str())
     return;
 
   assert(i->getBoxType()->getLayout()->getFields().size() == 1 &&
