@@ -34,9 +34,10 @@ extension BeginBorrowInst : OnoneSimplifiable, SILCombineSimplifiable {
       //   %1 = enum $NonTrivialEnum, #NonTrivialEnum.trivialCase!enumelt        // ownership = none
       //   %2 = begin_borrow %1
       // ```
+      // Such borrow scopes are removed by `removeBorrowOfNoneValue`.
       break
     }
-    removeBorrowOfThinFunction(beginBorrow: self, context)
+    removeBorrowOfNoneValue(beginBorrow: self, context)
   }
 }
 
@@ -152,17 +153,54 @@ private func tryReplaceInnerBorrowScope(beginBorrow: BeginBorrowInst, _ context:
   return true
 }
 
-private func removeBorrowOfThinFunction(beginBorrow: BeginBorrowInst, _ context: SimplifyContext) {
-  guard let thin2thickFn = beginBorrow.borrowedValue as? ThinToThickFunctionInst,
+/// Removes the borrow scope of a value which has "none" ownership, e.g. a `thin_to_thick_function`
+/// (or a `convert_function` of it) or an aggregate of such values:
+/// ```
+///   %1 = thin_to_thick_function %0
+///   %2 = convert_function %1         // ownership: none
+///   %3 = struct $S (%2)              // ownership: none
+///   %4 = begin_borrow [lexical] %3
+///   // ... uses of %4
+///   end_borrow %4
+/// ```
+/// ->
+/// ```
+///   %1 = thin_to_thick_function %0
+///   %2 = convert_function %1
+///   %3 = struct $S (%2)
+///   // ... uses of %3
+/// ```
+/// Such values don't need a lifetime and are compatible with guaranteed values. Therefore the
+/// `begin_borrow` is not needed. This enables e.g. folding a `struct_extract` of the `struct`.
+private func removeBorrowOfNoneValue(beginBorrow: BeginBorrowInst, _ context: SimplifyContext) {
+  let borrowedValue = beginBorrow.borrowedValue
+  guard borrowedValue.ownership == .none,
         // For simplicity don't go into the trouble of removing reborrow phi arguments.
-        beginBorrow.uses.filter(usersOfType: BranchInst.self).isEmpty else
-  {
+        beginBorrow.uses.filter(usersOfType: BranchInst.self).isEmpty,
+        // An instruction which produces a guaranteed value regardless of its operand ownership, e.g.
+        // `implicitactor_to_opaqueisolation_cast`, needs a borrow scope for its result.
+        !beginBorrow.uses.contains(where: { $0.instruction.hasGuaranteedResultOwnership }),
+        // Don't remove the borrow if the "none" ownership is faked by an `unchecked_ownership`.
+        // Checked last, because it's the most expensive check.
+        borrowedValue.hasGenuineNoneOwnership(context)
+  else {
     return
   }
-  // `thin_to_thick_function` has "none" ownership and is compatible with guaranteed values.
-  // Therefore the `begin_borrow` is not needed.
-  beginBorrow.uses.ignore(usersOfType: EndBorrowInst.self).replaceAll(with: thin2thickFn, context)
+  beginBorrow.uses.ignore(usersOfType: EndBorrowInst.self).replaceAll(with: borrowedValue, context)
   context.erase(instructionIncludingAllUsers: beginBorrow)
+}
+
+private extension Instruction {
+  /// True if this is not a borrow introducer, but its result has "guaranteed" ownership even if
+  /// the operand has "none" ownership.
+  var hasGuaranteedResultOwnership: Bool {
+    switch self {
+    case is BorrowedFromInst, is FunctionExtractIsolationInst, is ImplicitActorToOpaqueIsolationCastInst:
+      return true
+    default:
+      return false
+    }
+  }
 }
 
 /// Replace
