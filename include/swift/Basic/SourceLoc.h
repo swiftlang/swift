@@ -96,6 +96,9 @@ public:
     return SourceLoc();
   }
 
+  bool operator==(const SourceLoc &RHS) const { return RHS.Pointer == Pointer; }
+  bool operator!=(const SourceLoc &RHS) const { return !operator==(RHS); }
+
 // Not imported into Swift in pure bridging mode.
 #ifdef NOT_COMPILED_WITH_SWIFT_PURE_BRIDGING_MODE
 
@@ -106,9 +109,6 @@ public:
   explicit operator bool() const { return isValid(); }
 
   operator llvm::SMLoc() const { return llvm::SMLoc::getFromPointer(Pointer); }
-
-  bool operator==(const SourceLoc &RHS) const { return RHS.Pointer == Pointer; }
-  bool operator!=(const SourceLoc &RHS) const { return !operator==(RHS); }
 
   /// Print out the SourceLoc.  If this location is in the same buffer
   /// as specified by \c LastBufferID, then we don't print the filename.  If
