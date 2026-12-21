@@ -21,12 +21,14 @@
 
 #define SWIFT_LOG_DISTRIBUTED_SUBSYSTEM "com.apple.swift.distributed"
 #define SWIFT_LOG_DISTRIBUTED_REMOTE_CALLS_CATEGORY "RemoteCalls"
+#define SWIFT_LOG_DISTRIBUTED_REMOTE_CALLS_COMPACT_CATEGORY "RemoteCalls.Compact"
 
 namespace swift {
 namespace distributed {
 namespace trace {
 
 os_log_t DistributedRemoteCallsLog;
+os_log_t DistributedRemoteCallsCompactLog;
 swift::once_t LogsToken;
 bool TracingEnabled;
 
@@ -40,6 +42,9 @@ void setupLogs(void *unused) {
   DistributedRemoteCallsLog =
       os_log_create(SWIFT_LOG_DISTRIBUTED_SUBSYSTEM,
                     SWIFT_LOG_DISTRIBUTED_REMOTE_CALLS_CATEGORY);
+  DistributedRemoteCallsCompactLog =
+      os_log_create(SWIFT_LOG_DISTRIBUTED_SUBSYSTEM,
+                    SWIFT_LOG_DISTRIBUTED_REMOTE_CALLS_COMPACT_CATEGORY);
 }
 
 } // namespace trace
