@@ -1113,8 +1113,7 @@ case TypeKind::Id:
       return ProtocolCompositionType::get(ctx,
                                           substMembers,
                                           pc->getInverses(),
-                                          pc->hasExplicitAnyObject(),
-                                          pc->hasExplicitAnyReference());
+                                          pc->getExplicitLayoutKind());
     }
 
     case TypeKind::ParameterizedProtocol: {

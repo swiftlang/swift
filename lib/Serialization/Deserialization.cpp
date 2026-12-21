@@ -8599,9 +8599,14 @@ Expected<Type> DESERIALIZE_TYPE(PROTOCOL_COMPOSITION_TYPE)(
   if (hasInverseDeinitable)
     inverses.insert(InvertibleProtocolKind::Deinitable);
 
+  auto explicitLayoutKind = LayoutConstraintKind::UnknownLayout;
+  if (hasExplicitAnyObject)
+    explicitLayoutKind = LayoutConstraintKind::Class;
+  else if (hasExplicitAnyReference)
+    explicitLayoutKind = LayoutConstraintKind::ObjectReference;
+
   return ProtocolCompositionType::get(MF.getContext(), protocols, inverses,
-                                      hasExplicitAnyObject,
-                                      hasExplicitAnyReference);
+                                      explicitLayoutKind);
 }
 
 Expected<Type> DESERIALIZE_TYPE(PARAMETERIZED_PROTOCOL_TYPE)(

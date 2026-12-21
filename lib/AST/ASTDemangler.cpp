@@ -910,8 +910,10 @@ Type ASTBuilder::createProtocolCompositionType(
 
   // FIXME: move-only generics
   InvertibleProtocolSet inverses;
-  Type composition = ProtocolCompositionType::get(Ctx, members, inverses,
-                                                  isClassBound);
+  Type composition = ProtocolCompositionType::get(
+      Ctx, members, inverses,
+      isClassBound ? LayoutConstraintKind::Class
+                   : LayoutConstraintKind::UnknownLayout);
   if (forRequirement)
     return composition;
 
@@ -1207,8 +1209,12 @@ Type ASTBuilder::createConstrainedExistentialType(
     }
   }
 
-  return ExistentialType::get(ProtocolCompositionType::get(
-      Ctx, members, inverses, hasExplicitAnyObject));
+  auto explicitLayoutKind = hasExplicitAnyObject
+                                ? LayoutConstraintKind::Class
+                                : LayoutConstraintKind::UnknownLayout;
+
+  return ExistentialType::get(
+      ProtocolCompositionType::get(Ctx, members, inverses, explicitLayoutKind));
 }
 
 Type ASTBuilder::createSymbolicExtendedExistentialType(NodePointer shapeNode,
@@ -1313,8 +1319,7 @@ static Requirement inverseAsRequirement(const InverseRequirement &inverseReq) {
   ASTContext &ctx = inverseReq.subject->getASTContext();
   InvertibleProtocolSet inverses;
   inverses.insert(inverseReq.getKind());
-  Type constraintType = ProtocolCompositionType::get(
-      ctx, { }, inverses, /*hasExplicitAnyObject=*/false);
+  Type constraintType = ProtocolCompositionType::get(ctx, {}, inverses);
   return Requirement(
       RequirementKind::Conformance, inverseReq.subject, constraintType);
 }

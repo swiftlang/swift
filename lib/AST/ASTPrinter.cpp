@@ -9278,8 +9278,7 @@ static void getSyntacticInheritanceClause(const ProtocolDecl *proto,
     singleton.insert(ip);
 
     auto inverseTy = ProtocolCompositionType::get(
-        ctx, ArrayRef<Type>(), singleton,
-        /*hasExplicitAnyObject=*/false);
+        ctx, ArrayRef<Type>(), singleton);
     Results.emplace_back(TypeLoc::withoutLoc(inverseTy),
                          ProtocolConformanceOptions());
   }
@@ -9306,8 +9305,7 @@ static Type stripParameterizedProtocolArgs(Type type) {
       return ProtocolCompositionType::get(
           type->getASTContext(), processedMembers,
           compositionType->getInverses(),
-          compositionType->hasExplicitAnyObject(),
-          compositionType->hasExplicitAnyReference());
+          compositionType->getExplicitLayoutKind());
     }
     return type;
   }
@@ -9366,8 +9364,7 @@ swift::getInheritedForPrinting(
         if (!printableInverses.empty()) {
           auto inversesTy = ProtocolCompositionType::get(decl->getASTContext(),
                                                          /*members=*/{},
-                                                         printableInverses,
-                                                         /*anyObject=*/false);
+                                                         printableInverses);
           Results.push_back(InheritedEntry(TypeLoc::withoutLoc(inversesTy)));
         }
         continue;

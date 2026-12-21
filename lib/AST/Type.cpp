@@ -1340,8 +1340,7 @@ Type TypeBase::stripConcurrency(bool recurse, bool dropGlobalActor,
       return ProtocolCompositionType::get(
           getASTContext(), newMembers,
           protocolCompositionType->getInverses(),
-          protocolCompositionType->hasExplicitAnyObject(),
-          protocolCompositionType->hasExplicitAnyReference());
+          protocolCompositionType->getExplicitLayoutKind());
     }
 
     return Type(this);
@@ -1964,8 +1963,7 @@ using ParameterizedProtocolMap =
 static void addProtocols(Type T, SmallVectorImpl<ProtocolDecl *> &Protocols,
                          ParameterizedProtocolMap &Parameterized,
                          Type &Superclass, InvertibleProtocolSet &Inverses,
-                         bool &HasExplicitAnyObject,
-                         bool &HasExplicitAnyReference) {
+                         LayoutConstraintKind &ExplicitLayoutKind) {
   if (auto Proto = T->getAs<ProtocolType>()) {
     Protocols.push_back(Proto->getDecl());
     return;
@@ -1973,11 +1971,14 @@ static void addProtocols(Type T, SmallVectorImpl<ProtocolDecl *> &Protocols,
 
   if (auto PC = T->getAs<ProtocolCompositionType>()) {
     Inverses.insertAll(PC->getInverses());
-    HasExplicitAnyObject |= PC->hasExplicitAnyObject();
-    HasExplicitAnyReference |= PC->hasExplicitAnyReference();
+    // 'AnyObject' implies 'AnyReference'.
+    auto kind = PC->getExplicitLayoutKind();
+    if (kind != LayoutConstraintKind::UnknownLayout &&
+        ExplicitLayoutKind != LayoutConstraintKind::Class)
+      ExplicitLayoutKind = kind;
     for (auto P : PC->getMembers()) {
       addProtocols(P, Protocols, Parameterized, Superclass, Inverses,
-                   HasExplicitAnyObject, HasExplicitAnyReference);
+                   ExplicitLayoutKind);
     }
     return;
   }
@@ -2272,8 +2273,7 @@ CanType TypeBase::computeCanonicalType() {
     assert(!CanProtos.empty() && "Non-canonical empty composition?");
     const ASTContext &C = CanProtos[0]->getASTContext();
     Type Composition = ProtocolCompositionType::get(
-        C, CanProtos, PCT->getInverses(), PCT->hasExplicitAnyObject(),
-        PCT->hasExplicitAnyReference());
+        C, CanProtos, PCT->getInverses(), PCT->getExplicitLayoutKind());
     Result = Composition.getPointer();
     break;
   }
@@ -4558,10 +4558,8 @@ CanExistentialType CanExistentialType::get(CanType constraint) {
 void ProtocolCompositionType::Profile(llvm::FoldingSetNodeID &ID,
                                       ArrayRef<Type> Members,
                                       InvertibleProtocolSet Inverses,
-                                      bool HasExplicitAnyObject,
-                                      bool HasExplicitAnyReference) {
-  ID.AddBoolean(HasExplicitAnyObject);
-  ID.AddBoolean(HasExplicitAnyReference);
+                                      LayoutConstraintKind ExplicitLayoutKind) {
+  ID.AddInteger(static_cast<uint8_t>(ExplicitLayoutKind));
   for (auto T : Members)
     ID.AddPointer(T.getPointer());
   for (auto IP : Inverses)
@@ -4629,8 +4627,7 @@ bool ProtocolCompositionType::requiresClass() {
 
 /// Constructs a protocol composition corresponding to the `Any` type.
 Type ProtocolCompositionType::theAnyType(const ASTContext &C) {
-  return ProtocolCompositionType::get(C, {}, /*Inverses=*/{},
-                                      /*HasExplicitAnyObject=*/false);
+  return ProtocolCompositionType::get(C, {}, /*Inverses=*/{});
 }
 
 /// Constructs a protocol composition corresponding to the `any ~Copyable &
@@ -4641,27 +4638,26 @@ Type ProtocolCompositionType::theUnconstrainedAnyType(const ASTContext &C) {
   // Nothing can suppress Deinitable yet.
   auto inverses = InvertibleProtocolSet::allKnown();
   inverses.remove(InvertibleProtocolKind::Deinitable);
-  return ProtocolCompositionType::get(C, {}, inverses,
-                                      /*HasExplicitAnyObject=*/false);
+  return ProtocolCompositionType::get(C, {}, inverses);
 }
 
 /// Constructs a protocol composition containing the `AnyObject` constraint.
 Type ProtocolCompositionType::theAnyObjectType(const ASTContext &C) {
-  return ProtocolCompositionType::get(C, {}, /*Inverses=*/{},
-                                      /*HasExplicitAnyObject=*/true);
+  return ProtocolCompositionType::get(
+      C, {}, /*Inverses=*/{},
+      /*ExplicitLayoutKind=*/LayoutConstraintKind::Class);
 }
 
 /// Constructs a protocol composition containing the `AnyReference` constraint.
 Type ProtocolCompositionType::theAnyReferenceType(const ASTContext &C) {
-  return ProtocolCompositionType::get(C, {}, /*Inverses=*/{},
-                                      /*HasExplicitAnyObject=*/false,
-                                      /*HasExplicitAnyReference=*/true);
+  return ProtocolCompositionType::get(
+      C, {}, /*Inverses=*/{},
+      /*ExplicitLayoutKind=*/LayoutConstraintKind::ObjectReference);
 }
 
 Type ProtocolCompositionType::getInverseOf(const ASTContext &C,
                                            InvertibleProtocolKind IP) {
-  return ProtocolCompositionType::get(C, {}, /*Inverses=*/{IP},
-                                      /*HasExplicitAnyObject=*/false);
+  return ProtocolCompositionType::get(C, {}, /*Inverses=*/{IP});
 }
 
 Type ProtocolCompositionType::withoutMarkerProtocols() const {
@@ -4675,28 +4671,26 @@ Type ProtocolCompositionType::withoutMarkerProtocols() const {
     return Type(const_cast<ProtocolCompositionType *>(this));
 
   return ProtocolCompositionType::get(getASTContext(), newMembers,
-                                      getInverses(), hasExplicitAnyObject(),
-                                      hasExplicitAnyReference());
+                                      getInverses(), getExplicitLayoutKind());
 }
 
-Type ProtocolCompositionType::get(
-    const ASTContext &C, ArrayRef<Type> Members, InvertibleProtocolSet Inverses,
-    bool HasExplicitAnyObject,
-    bool HasExplicitAnyReference) {
-
-  // AnyObject implies AnyReference
-  if (HasExplicitAnyObject)
-    HasExplicitAnyReference = false;
+Type ProtocolCompositionType::get(const ASTContext &C, ArrayRef<Type> Members,
+                                  InvertibleProtocolSet Inverses,
+                                  LayoutConstraintKind ExplicitLayoutKind) {
+  // Any class layout is stated as 'AnyObject'.
+  if (LayoutConstraintInfo::isClass(ExplicitLayoutKind))
+    ExplicitLayoutKind = LayoutConstraintKind::Class;
 
   // Fast path for 'AnyObject', 'AnyReference', 'Any', and '~Copyable'.
   if (Members.empty()) {
-    return build(C, Members, Inverses, HasExplicitAnyObject, HasExplicitAnyReference);
+    return build(C, Members, Inverses, ExplicitLayoutKind);
   }
 
   // Whether this composition has an `AnyObject`, `AnyReference` or protocol-inverse member
   // that is not reflected in the Members array.
-  auto haveExtraMember = [&]{
-    return HasExplicitAnyObject || HasExplicitAnyReference || !Inverses.empty();
+  auto haveExtraMember = [&] {
+    return ExplicitLayoutKind != LayoutConstraintKind::UnknownLayout ||
+           !Inverses.empty();
   };
 
   // If there's a single member and no layout constraint or inverses,
@@ -4707,7 +4701,7 @@ Type ProtocolCompositionType::get(
 
   for (Type t : Members) {
     if (!t->isCanonical())
-      return build(C, Members, Inverses, HasExplicitAnyObject, HasExplicitAnyReference);
+      return build(C, Members, Inverses, ExplicitLayoutKind);
   }
 
   Type Superclass;
@@ -4715,7 +4709,7 @@ Type ProtocolCompositionType::get(
   ParameterizedProtocolMap Parameterized;
   for (Type t : Members) {
     addProtocols(t, Protocols, Parameterized, Superclass, Inverses,
-                 HasExplicitAnyObject, HasExplicitAnyReference);
+                 ExplicitLayoutKind);
   }
 
   // Form the set of canonical component types.
@@ -4723,8 +4717,7 @@ Type ProtocolCompositionType::get(
 
   // The presence of a superclass constraint makes AnyObject redundant.
   if (Superclass) {
-    HasExplicitAnyObject = false;
-    HasExplicitAnyReference = false;
+    ExplicitLayoutKind = LayoutConstraintKind::UnknownLayout;
     CanTypes.push_back(Superclass->getCanonicalType());
   }
 
@@ -4747,18 +4740,17 @@ Type ProtocolCompositionType::get(
     CanTypes.push_back(proto->getDeclaredInterfaceType());
   }
 
-  // AnyObject or class-constrained protocol makes AnyReference redundant.
-  if (HasExplicitAnyReference &&
-      (HasExplicitAnyObject || llvm::any_of(Protocols, [](ProtocolDecl *proto) {
-         return proto->requiresClass();
-       })))
-    HasExplicitAnyReference = false;
+  // A class-constrained protocol makes AnyReference redundant.
+  if (ExplicitLayoutKind == LayoutConstraintKind::ObjectReference &&
+      llvm::any_of(Protocols,
+                   [](ProtocolDecl *proto) { return proto->requiresClass(); }))
+    ExplicitLayoutKind = LayoutConstraintKind::UnknownLayout;
 
   // If one member remains with no extra members, return that type.
   if (CanTypes.size() == 1 && !haveExtraMember())
     return CanTypes.front();
 
-  return build(C, CanTypes, Inverses, HasExplicitAnyObject, HasExplicitAnyReference);
+  return build(C, CanTypes, Inverses, ExplicitLayoutKind);
 }
 
 CanType ProtocolCompositionType::getMinimalCanonicalType() const {
@@ -5598,11 +5590,8 @@ bool TypeBase::hasSimpleTypeRepr() const {
     }
 
     // And finally, AnyObject or AnyReference.
-    ASSERT(!(composition->hasExplicitAnyObject() &&
-             composition->hasExplicitAnyReference()) &&
-           "AnyObject implies AnyReference");
-    if (composition->hasExplicitAnyObject() ||
-        composition->hasExplicitAnyReference())
+    if (composition->getExplicitLayoutKind() !=
+        LayoutConstraintKind::UnknownLayout)
       ++memberCount;
 
     // Almost always, this will be > 1.

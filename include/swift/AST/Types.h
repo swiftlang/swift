@@ -128,6 +128,11 @@ enum : unsigned {
   NumTypeKindBits = countBitsUsed(static_cast<unsigned>(TypeKind::Last_Type))
 };
 
+enum : unsigned {
+  NumLayoutConstraintKindBits =
+      countBitsUsed(static_cast<unsigned>(LayoutConstraintKind::LastLayout))
+};
+
 enum class BuiltinTypeKind : std::underlying_type<TypeKind>::type;
   
 /// The result of a type trait check.
@@ -301,16 +306,13 @@ protected:
     Representation : 2
   );
 
-  SWIFT_INLINE_BITFIELD_FULL(ProtocolCompositionType, TypeBase, 1+1+30,
-    /// Whether we have an explicitly-stated class constraint not
+  SWIFT_INLINE_BITFIELD_FULL(ProtocolCompositionType, TypeBase, 32,
+    /// Whether we have an explicitly-stated class or AnyReference constraint not
     /// implied by any of our members.
-    HasExplicitAnyObject : 1,
-    /// Whether we have an explicitly-stated AnyReference constraint not
-    /// implied by any of our members.
-    HasExplicitAnyReference : 1,
+    ExplicitLayoutKind : NumLayoutConstraintKindBits,
 
     /// The number of protocols being composed.
-    Count : 30
+    Count : 32 - NumLayoutConstraintKindBits
   );
 
   SWIFT_INLINE_BITFIELD_FULL(ParameterizedProtocolType, TypeBase, 32,
@@ -6813,7 +6815,7 @@ class ProtocolCompositionType final : public TypeBase,
 
   // The inverse constraints `& ~IP` that are part of this composition.
   InvertibleProtocolSet Inverses;
-  
+
 public:
   /// Retrieve an instance of a protocol composition type with the
   /// given set of members.
@@ -6825,13 +6827,10 @@ public:
   /// The list of members consists of zero or more ProtocolType,
   /// ProtocolCompositionType, ParameterizedProtocolType, together with at
   /// most one ClassType.
-  ///
-  /// HasExplicitAnyObject is the 'AnyObject' member.
-  /// HasExplicitAnyReference is the 'AnyReference' member.
   static Type get(const ASTContext &C, ArrayRef<Type> Members,
-                  InvertibleProtocolSet Inverses, bool HasExplicitAnyObject,
-                  bool HasExplicitAnyReference =
-                      false);
+                  InvertibleProtocolSet Inverses,
+                  LayoutConstraintKind ExplicitLayoutKind =
+                      LayoutConstraintKind::UnknownLayout);
 
   /// Constructs a protocol composition corresponding to the `Any` type.
   static Type theAnyType(const ASTContext &C);
@@ -6868,7 +6867,7 @@ public:
   ///
   /// Note that the list of members is not sufficient to uniquely identify
   /// a protocol composition type; you also have to look at
-  /// hasExplicitAnyObject().
+  /// getExplicitLayoutKind() and getInverses().
   ArrayRef<Type> getMembers() const {
     return getTrailingObjects(
         static_cast<size_t>(Bits.ProtocolCompositionType.Count));
@@ -6878,27 +6877,34 @@ public:
   bool hasInverse() const { return !Inverses.empty(); }
 
   void Profile(llvm::FoldingSetNodeID &ID) {
-    Profile(ID, getMembers(), getInverses(), hasExplicitAnyObject(),
-            hasExplicitAnyReference());
+    Profile(ID, getMembers(), getInverses(), getExplicitLayoutKind());
   }
 
   static void Profile(llvm::FoldingSetNodeID &ID, ArrayRef<Type> Members,
-                      InvertibleProtocolSet Inverses, bool HasExplicitAnyObject,
-                      bool HasExplicitAnyReference);
+                      InvertibleProtocolSet Inverses,
+                      LayoutConstraintKind ExplicitLayoutKind);
 
   /// True if the composition requires the concrete conforming type to
   /// be a class, either via a directly-stated superclass constraint or
   /// one of its member protocols being class-constrained.
   bool requiresClass();
 
-  /// True if the class requirement is stated directly via '& AnyReference'.
+  /// The kind of the layout constraint stated directly via '& AnyObject' or 
+  /// '& AnyReference', or UnknownLayout if there is none.
+  LayoutConstraintKind getExplicitLayoutKind() const {
+    return static_cast<LayoutConstraintKind>(
+        Bits.ProtocolCompositionType.ExplicitLayoutKind);
+  }
+
+  /// True if the reference requirement is stated directly via
+  /// '& AnyReference'.
   bool hasExplicitAnyReference() const {
-    return Bits.ProtocolCompositionType.HasExplicitAnyReference;
+    return getExplicitLayoutKind() == LayoutConstraintKind::ObjectReference;
   }
 
   /// True if the class requirement is stated directly via '& AnyObject'.
   bool hasExplicitAnyObject() const {
-    return Bits.ProtocolCompositionType.HasExplicitAnyObject;
+    return getExplicitLayoutKind() == LayoutConstraintKind::Class;
   }
 
   /// Produce a new type (potentially not be a protoocl composition)
@@ -6911,21 +6917,23 @@ public:
   }
   
 private:
-  static ProtocolCompositionType *build(const ASTContext &C,
-                                        ArrayRef<Type> Members,
-                                        InvertibleProtocolSet Inverses,
-                                        bool HasExplicitAnyObject,
-                                        bool HasExplicitAnyReference);
+  static ProtocolCompositionType *
+  build(const ASTContext &C, ArrayRef<Type> Members,
+        InvertibleProtocolSet Inverses,
+        LayoutConstraintKind ExplicitLayoutKind);
 
   ProtocolCompositionType(const ASTContext *ctx, ArrayRef<Type> members,
                           InvertibleProtocolSet inverses,
-                          bool hasExplicitAnyObject,
-                          bool hasExplicitAnyReference,
+                          LayoutConstraintKind explicitLayoutKind,
                           RecursiveTypeProperties properties)
       : TypeBase(TypeKind::ProtocolComposition, /*Context=*/ctx, properties),
         Inverses(inverses) {
-    Bits.ProtocolCompositionType.HasExplicitAnyObject = hasExplicitAnyObject;
-    Bits.ProtocolCompositionType.HasExplicitAnyReference = hasExplicitAnyReference;
+    ASSERT((explicitLayoutKind == LayoutConstraintKind::UnknownLayout ||
+            explicitLayoutKind == LayoutConstraintKind::Class ||
+            explicitLayoutKind == LayoutConstraintKind::ObjectReference) &&
+           "only AnyObject or AnyReference layouts are allowed");
+    Bits.ProtocolCompositionType.ExplicitLayoutKind =
+        static_cast<unsigned>(explicitLayoutKind);
     Bits.ProtocolCompositionType.Count = members.size();
     std::uninitialized_copy(members.begin(), members.end(),
                             getTrailingObjects());

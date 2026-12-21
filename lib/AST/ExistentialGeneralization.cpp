@@ -110,8 +110,7 @@ private:
     }
     return ProtocolCompositionType::get(ctx, newMembers,
                                         origType->getInverses(),
-                                        origType->hasExplicitAnyObject(),
-                                        origType->hasExplicitAnyReference());
+                                        origType->getExplicitLayoutKind());
   }
 
   // Generalize the type arguments of nominal types.

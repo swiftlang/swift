@@ -3008,8 +3008,7 @@ public:
         TC.Context,
         substMembers,
         pct->getInverses(),
-        pct->hasExplicitAnyObject(),
-        pct->hasExplicitAnyReference()));
+        pct->getExplicitLayoutKind()));
   }
 
   /// Visit a tuple pattern.  Note that, because of vanishing tuples,

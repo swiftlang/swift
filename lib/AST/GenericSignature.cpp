@@ -826,9 +826,13 @@ Type GenericSignatureImpl::getUpperBound(Type type,
   auto layout = getLayoutConstraint(type);
   bool hasExplicitAnyReference = layout && layout->isObjectReference();
 
-  return ProtocolCompositionType::get(ctx, types, inverses,
-                                      hasExplicitAnyObject,
-                                      hasExplicitAnyReference);
+  auto explicitLayoutKind = LayoutConstraintKind::UnknownLayout;
+  if (hasExplicitAnyObject)
+    explicitLayoutKind = LayoutConstraintKind::Class;
+  else if (hasExplicitAnyReference)
+    explicitLayoutKind = LayoutConstraintKind::ObjectReference;
+
+  return ProtocolCompositionType::get(ctx, types, inverses, explicitLayoutKind);
 }
 
 Type GenericSignatureImpl::getExistentialType(Type paramTy) const {

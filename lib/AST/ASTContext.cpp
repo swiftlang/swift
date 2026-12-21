@@ -5054,19 +5054,18 @@ ClassType::ClassType(ClassDecl *D, Type parent, ArrayRef<Type> args,
                      RecursiveTypeProperties properties)
   : NominalType(TypeKind::Class, D, parent, args, ctx, properties) {}
 
-ProtocolCompositionType *ProtocolCompositionType::build(
-    const ASTContext &C, ArrayRef<Type> Members, InvertibleProtocolSet Inverses,
-    bool HasExplicitAnyObject, bool HasExplicitAnyReference) {
-  ASSERT(Members.size() != 1 || HasExplicitAnyObject ||
-         HasExplicitAnyReference || !Inverses.empty());
-  ASSERT(!(HasExplicitAnyObject && HasExplicitAnyReference) &&
-         "AnyObject implies AnyReference");
+ProtocolCompositionType *
+ProtocolCompositionType::build(const ASTContext &C, ArrayRef<Type> Members,
+                               InvertibleProtocolSet Inverses,
+                               LayoutConstraintKind ExplicitLayoutKind) {
+  ASSERT(Members.size() != 1 ||
+         ExplicitLayoutKind != LayoutConstraintKind::UnknownLayout ||
+         !Inverses.empty());
 
   // Check to see if we've already seen this protocol composition before.
   llvm::FoldingSetInsertToken InsertToken;
   llvm::FoldingSetNodeID ID;
-  ProtocolCompositionType::Profile(ID, Members, Inverses, HasExplicitAnyObject,
-                                   HasExplicitAnyReference);
+  ProtocolCompositionType::Profile(ID, Members, Inverses, ExplicitLayoutKind);
 
   bool isCanonical = true;
   RecursiveTypeProperties properties;
@@ -5087,8 +5086,8 @@ ProtocolCompositionType *ProtocolCompositionType::build(
   auto size = totalSizeToAlloc<Type>(Members.size());
   auto mem = C.Allocate(size, alignof(ProtocolCompositionType), arena);
   auto compTy = new (mem) ProtocolCompositionType(
-      isCanonical ? &C : nullptr, Members, Inverses, HasExplicitAnyObject,
-      HasExplicitAnyReference, properties);
+      isCanonical ? &C : nullptr, Members, Inverses, ExplicitLayoutKind,
+      properties);
   C.getImpl().getArena(arena).ProtocolCompositionTypes.insert(compTy,
                                                               InsertToken);
   return compTy;
